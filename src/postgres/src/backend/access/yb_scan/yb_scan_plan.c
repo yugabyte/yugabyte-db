@@ -28,7 +28,6 @@
 
 #include <limits.h>
 
-#include "access/transam.h"
 #include "access/yb_scan_plan.h"
 #include "catalog/pg_type.h"
 #include "utils/lsyscache.h"
@@ -83,21 +82,6 @@ YbIsIntegerInRange(Datum value, Oid value_typid, int min, int max)
 }
 
 /*
- * Resolve a type to the type actually used for storage, i.e. peel off any
- * user-defined domain. getBaseType() is a syscache lookup, so skip it below
- * FirstNormalObjectId -- the normal OID generator never assigns below it.
- * Domains created by initdb are therefore out of scope and do not push down.
- *
- * Scan keys carry declared types, so the helpers below resolve both operands
- * on entry and compare base types only.
- */
-static Oid
-YbGetBaseType(Oid typid)
-{
-	return typid < FirstNormalObjectId ? typid : getBaseType(typid);
-}
-
-/*
  * Determine whether an equality between two types needs further recheck.  For
  * now, this only flags cases where the storage column type is smaller than the
  * value type.  Through YbIsValueOutOfRange, the same pairs also decide whether
@@ -142,8 +126,8 @@ YbShouldRecheckEquality(Oid column_typid, Oid value_typid)
 	 * than int4 just as int2 is.  Without this, row IN would keep a tuple
 	 * whose value does not fit the column.
 	 */
-	column_typid = YbGetBaseType(column_typid);
-	value_typid = YbGetBaseType(value_typid);
+	column_typid = getBaseType(column_typid);
+	value_typid = getBaseType(value_typid);
 
 	switch (column_typid)
 	{
@@ -166,8 +150,8 @@ bool
 YbIsValueOutOfRange(Oid col_typid, Oid val_typid, Datum val)
 {
 	/* Resolved for YbIsIntegerInRange below, not just for the callee. */
-	col_typid = YbGetBaseType(col_typid);
-	val_typid = YbGetBaseType(val_typid);
+	col_typid = getBaseType(col_typid);
+	val_typid = getBaseType(val_typid);
 
 	return (YbShouldRecheckEquality(col_typid, val_typid) &&
 			!YbIsIntegerInRange(val, val_typid,
@@ -188,8 +172,8 @@ YbIsScanCompatible(Oid column_typid,
 				   Datum value)
 {
 	/* So that a domain takes its base type's case in the switch below. */
-	column_typid = YbGetBaseType(column_typid);
-	value_typid = YbGetBaseType(value_typid);
+	column_typid = getBaseType(column_typid);
+	value_typid = getBaseType(value_typid);
 
 	if (column_typid == value_typid)
 		return true;

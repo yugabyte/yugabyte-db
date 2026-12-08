@@ -252,6 +252,9 @@ public class TestPgStatStatements extends BasePgExplainAnalyzeTest {
   /*
    * Helper method to verify that docdbSeeks equals the sum of read and write metrics seeks.
    * Executes EXPLAIN ANALYZE and extracts the metrics to perform the verification.
+   * EXPLAIN runs on a new connection, so the query that produced the expected values must
+   * have run on a new connection too: a backend reads a catalog row the first time it needs
+   * it, such as the types of an index condition, and that read counts as a seek.
    */
   private void verifyMetrics(String query, long expectedDocdbSeeks,
           long expectedDocdbNexts, long expectedDocdbPrevs) throws Exception {
@@ -328,7 +331,8 @@ public class TestPgStatStatements extends BasePgExplainAnalyzeTest {
   @Test
   public void testSelectRpcStats() throws Exception {
     setUpConnMgrRoundRobinMode();
-    try (Statement stmt = connection.createStatement()) {
+    try (Connection conn = getConnectionBuilder().connect();
+         Statement stmt = conn.createStatement()) {
       String selectQuery = String.format("SELECT * FROM %s_%%d WHERE " +
           "c1 < 100 AND c4 = CONCAT('ab', 'c')", TABLE_NAME);
 
@@ -454,7 +458,8 @@ public class TestPgStatStatements extends BasePgExplainAnalyzeTest {
   @Test
   public void testUpdateRpcStats() throws Exception {
     setUpConnMgrRoundRobinMode();
-    try (Statement stmt = connection.createStatement()) {
+    try (Connection conn = getConnectionBuilder().connect();
+         Statement stmt = conn.createStatement()) {
       String updateQuery = String.format("UPDATE %s_%%d SET " +
           "c1 = c1 * 10 WHERE c1 < 100 AND c4 = CONCAT('ab', 'c')", TABLE_NAME);
 
@@ -526,7 +531,8 @@ public class TestPgStatStatements extends BasePgExplainAnalyzeTest {
   @Test
   public void testDeleteRpcStats() throws Exception {
     setUpConnMgrRoundRobinMode();
-    try (Statement stmt = connection.createStatement()) {
+    try (Connection conn = getConnectionBuilder().connect();
+         Statement stmt = conn.createStatement()) {
       String deleteQuery = String.format("DELETE FROM %s_%%d WHERE " +
           "c1 > 100 AND c4 = CONCAT('ab', 'c')", TABLE_NAME);
 
