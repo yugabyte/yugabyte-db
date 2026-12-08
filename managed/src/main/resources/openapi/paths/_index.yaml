@@ -1,0 +1,5644 @@
+'/customers/{cUUID}/auth/group-mappings':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: listMappings
+    summary: List Group Mappings
+    description: Get list of all OIDC and LDAP Group Mappings.
+    tags:
+      - Authentication
+    responses:
+      '200':
+        $ref: "../components/responses/AuthGroupToRolesMappingResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+  put:
+    operationId: updateGroupMappings
+    summary: Create Group Mappings
+    description: Map LDAP and OIDC groups to YBA roles
+    tags:
+      - Authentication
+    requestBody:
+      $ref: "../components/requestBodies/AuthGroupToRolesMappingReq.yaml"
+    responses:
+      '200':
+        description: Operation Successfull
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: GroupMapping
+      auditTargetId: cUUID.toString()
+      auditActionType: Set
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: super_admin_actions
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/auth/group-mappings/{gUUID}':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: gUUID
+      in: path
+      description: Group UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  delete:
+    operationId: deleteGroupMappings
+    summary: Delete Group Mappings
+    description: Delete LDAP and OIDC group mapping
+    tags:
+      - Authentication
+    responses:
+      '200':
+        description: OK
+      '400':
+        description: Invalid input
+      '404':
+        description: Not found
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: GroupMapping
+      auditTargetId: gUUID.toString()
+      auditActionType: Delete
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: super_admin_actions
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/backups/page':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: pageListBackups
+    summary: List universe backups.
+    description: |
+      Returns universe backups for the specified customer with pagination and optional filters.
+      Only full (base) backups are returned. Use `pageListIncrementalBackups` to list incrementals
+      in a backup chain.
+      WARNING: This is a preview API that could change.
+    tags:
+      - Backup and Restore
+    requestBody:
+      $ref: "../components/requestBodies/BackupPagedReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/BackupPagedResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/backups/{bUUID}/increments/page':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: bUUID
+      in: path
+      description: Backup UUID of any backup in the incremental chain
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: pageListIncrementalBackups
+    summary: List incremental backups for a backup chain.
+    description: |
+      Returns backups in the incremental chain for the specified backup, including the full
+      (base) backup. Pass either the full backup UUID or any incremental backup UUID in the chain.
+      `pageListBackups` returns only full backups; use this API to retrieve incrementals.
+      Rows are ordered by create time. The order is descending by default.
+      WARNING: This is a preview API that could change.
+    tags:
+      - Backup and Restore
+    requestBody:
+      $ref: "../components/requestBodies/IncrementalBackupPagedReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/IncrementalBackupPagedResp.yaml"
+      '400':
+        description: Invalid input
+      '404':
+        description: Customer or backup not found
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/backup-schedules':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: createBackupSchedule
+    summary: Create a backup schedule
+    description: |
+      Creates a backup schedule and returns the task that sets it up (resource_uuid is the new
+      schedule's UUID). The request checks the spec, that the universe and the storage
+      configuration exist, that the configuration is ACTIVE and that the name is free among the
+      universe's schedules. As in v1, the task creates the schedule, in state CREATING, once it
+      holds the universe lock; until then, get answers 404 for resource_uuid, so follow the task.
+      The task checks the name again, then that the configuration's storage can be used, from YBA
+      unless yb.backup.skip_config_based_preflight_validation is set for the universe, and from
+      the universe for YB-Controller backups. It upgrades YB-Controller on the universe when it is
+      older than YBA's, and for point_in_time_restore sets the history retention the backups need.
+      It then makes the schedule ACTIVE. If the task fails, no schedule is left, so the name is
+      free for a retry; the failed task's error says why. If YBA restarts while the create task
+      runs, the schedule is left in ERROR; delete it (DELETE
+      /customers/{cUUID}/backup-schedules/{bsUUID}) before creating one with the same name. A
+      point-in-time-restore schedule whose task fails after changing the universe's history
+      retention is left in ERROR; deleting it restores the retention. Only YSQL and YCQL
+      schedules can be created; each keyspaces entry needs its keyspace. Retry with the same
+      Idempotency-Key to get the task of a request whose response was lost.
+    tags:
+      - Backup Schedule
+    requestBody:
+      $ref: "../components/requestBodies/BackupScheduleCreateReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: 'Invalid input, such as an interval shorter than an hour, an invalid cron expression, an incremental interval not shorter than the full backups'' interval, a REDIS backup_type or a keyspaces entry without its keyspace'
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no backup permission on the universe'
+      '404':
+        description: 'The customer has no universe with universe_uuid, or no storage configuration with storage_config_uuid'
+      '409':
+        description: 'error.code is BACKUP_SCHEDULE_NAME_CONFLICT when the universe already has a schedule with this name, with error.backup_schedule_uuid and error.backup_schedule_state naming it when it is a backup schedule (names are unique across all schedule types of the universe), and STORAGE_CONFIG_NOT_ACTIVE when the storage configuration is being validated or deleted'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      auditTargetType: Schedule
+      auditTargetId: obj.getResourceUuid().toString()
+      auditActionType: CreateBackupSchedule
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: backup_restore
+        resourceLocation:
+          path: universe_uuid
+          sourceType: request_body
+    x-yba-api-idempotent: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/backup-schedules/page':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: pageListBackupSchedules
+    summary: List backup schedules (paged)
+    description: |
+      Returns the customer's backup schedules, in every state, of all its universes. Rows are
+      ordered by name (case-insensitive), then UUID.
+    tags:
+      - Backup Schedule
+    requestBody:
+      $ref: "../components/requestBodies/BackupSchedulePagedReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/BackupSchedulePagedResp.yaml"
+      '400':
+        description: 'Invalid input, such as a limit outside 1-500'
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no read permission on the customer'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/backup-schedules/{bsUUID}':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: bsUUID
+      in: path
+      description: Backup schedule UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: getBackupSchedule
+    summary: Get a backup schedule
+    description: |
+      Returns a backup schedule: what it backs up, where, how often and for how long, with its
+      state and when its next backups are due.
+    tags:
+      - Backup Schedule
+    responses:
+      '200':
+        $ref: "../components/responses/BackupScheduleResp.yaml"
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no read permission on the customer'
+      '404':
+        description: The customer has no backup schedule with this UUID
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+  put:
+    operationId: editBackupSchedule
+    summary: Edit a backup schedule
+    description: |
+      Edits a backup schedule and returns the task that applies the edit (resource_uuid is the
+      schedule's UUID). The spec replaces the stored one, but only the frequency (an interval or a
+      cron expression), the incremental interval and the retention can change; every other field
+      must equal the schedule's, as getBackupSchedule returns it, where an omitted option counts as
+      false and an omitted min_backups_to_retain as 3. Incremental backups can't be turned on or
+      off, and a retention can't be removed. A changed retention also changes the expiry of the
+      schedule's completed backups. Only schedules of the CreateBackup task can be edited, not
+      those of the older BackupUniverse and MultiTableBackup tasks. Only an ACTIVE or PAUSED
+      schedule can be edited; one in ERROR can only be deleted. A schedule the YBA Kubernetes
+      operator manages is edited through its custom resource, not here. The schedule keeps its state; it
+      is EDITING while the task runs. For point_in_time_restore the task also sets the history
+      retention the new frequency needs. If the task fails before the schedule moves to EDITING,
+      the schedule keeps its state; if it fails after, it is left in ERROR. Retry with the same
+      Idempotency-Key to get the task of a request whose response was lost.
+    tags:
+      - Backup Schedule
+    requestBody:
+      $ref: "../components/requestBodies/BackupScheduleEditReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: 'Invalid input, such as a change to a field other than the frequency, incremental interval and retention, turning incremental backups on or off, removing the retention, an interval shorter than an hour, an invalid cron expression, or a schedule of an older backup task'
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no update permission on the universe or the customer'
+      '404':
+        description: The customer has no backup schedule with this UUID
+      '409':
+        description: 'error.code is BACKUP_SCHEDULE_BUSY when the schedule is CREATING, EDITING or DELETING, an edit or delete task of it is queued or running, or a task holds it (error.backup_schedule_state), BACKUP_SCHEDULE_NOT_EDITABLE when it is in ERROR or an older YBA left it in an internal paused state (shown as PAUSED; retrying doesn''t help), BACKUP_SCHEDULE_OPERATOR_CONTROLLED when the YBA Kubernetes operator manages it (error.backup_schedule_uuid; edit its custom resource), and UNIVERSE_LOCKED when the schedule has point_in_time_restore and a task holds its universe (error.universe_uuid).'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      auditTargetType: Schedule
+      auditTargetId: obj.getResourceUuid().toString()
+      auditActionType: EditBackupSchedule
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: update
+        resourceLocation:
+          path: universe_uuid
+          sourceType: request_body
+      - requiredPermission:
+          resourceType: other
+          action: update
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-idempotent: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+  delete:
+    operationId: deleteBackupSchedule
+    summary: Delete a backup schedule
+    description: |
+      Deletes a backup schedule and returns the task that does it (resource_uuid is the schedule's
+      UUID). The backups the schedule took are kept; they expire by their own retention. An
+      ACTIVE, PAUSED or ERROR schedule can be deleted, except one an older YBA left in an internal
+      paused state (shown as PAUSED). The schedule is DELETING while the task
+      runs and gone (404) once it succeeds; for point_in_time_restore the task first lowers the
+      universe's history retention to what its other schedules need. If the task fails before it
+      changes the schedule (for example, another task holds the universe), the schedule is left as
+      it was; if it fails later, the schedule is left in ERROR. Either can be deleted again.
+      Deleting a schedule that a delete task is already deleting, or is queued to delete, returns
+      that task. A schedule the YBA Kubernetes operator manages is deleted through its custom
+      resource, not here. A schedule whose universe no longer exists, which only an older YBA can
+      leave, can't be deleted here (404). Retry with the same Idempotency-Key to get the task of a
+      request whose response was lost.
+    tags:
+      - Backup Schedule
+    responses:
+      '200':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no update permission on the schedule''s universe or no delete permission on the customer'
+      '404':
+        description: 'The customer has no backup schedule with this UUID, or the schedule''s universe no longer exists'
+      '409':
+        description: 'error.code is BACKUP_SCHEDULE_BUSY when the schedule is CREATING or EDITING, DELETING with no delete task to return, an edit task of it is queued or running, or a task holds it (error.backup_schedule_state), BACKUP_SCHEDULE_BACKUP_RUNNING while a backup the schedule started runs (error.task_uuid), BACKUP_SCHEDULE_NOT_EDITABLE when an older YBA left it in an internal paused state (shown as PAUSED; retrying doesn''t help), BACKUP_SCHEDULE_OPERATOR_CONTROLLED when the YBA Kubernetes operator manages it (error.backup_schedule_uuid; delete its custom resource), and UNIVERSE_LOCKED when the schedule has point_in_time_restore and a task holds its universe (error.universe_uuid).'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      auditTargetType: Schedule
+      auditTargetId: obj.getResourceUuid().toString()
+      auditActionType: DeleteBackupSchedule
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: update
+        resourceLocation:
+          path: owner_uuid
+          sourceType: db
+          dbClass: com.yugabyte.yw.models.Schedule.class
+          identifier: backup-schedules
+          columnName: schedule_uuid
+      - requiredPermission:
+          resourceType: other
+          action: delete
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-idempotent: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/backup-schedules/{bsUUID}/pause':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: bsUUID
+      in: path
+      description: Backup schedule UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: pauseBackupSchedule
+    summary: Pause a backup schedule
+    description: |
+      Pauses an ACTIVE backup schedule: it takes no backups until it is resumed. A backup that is
+      already running finishes. Pausing a PAUSED schedule changes nothing. Returns the schedule.
+      A schedule the YBA Kubernetes operator manages is paused through its custom resource, not
+      here.
+    tags:
+      - Backup Schedule
+    responses:
+      '200':
+        $ref: "../components/responses/BackupScheduleResp.yaml"
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no update permission on the customer'
+      '404':
+        description: The customer has no backup schedule with this UUID
+      '409':
+        description: 'error.code is BACKUP_SCHEDULE_BUSY when the schedule is CREATING, EDITING or DELETING, a delete task of it is queued or running, or a task holds it (error.backup_schedule_state), BACKUP_SCHEDULE_NOT_EDITABLE when it is in ERROR, and BACKUP_SCHEDULE_OPERATOR_CONTROLLED when the YBA Kubernetes operator manages it (error.backup_schedule_uuid; change its custom resource).'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      auditTargetType: Schedule
+      auditTargetId: bsUUID.toString()
+      auditActionType: StopPeriodicBackup
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: update
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+    x-yba-no-request-body: true
+'/customers/{cUUID}/backup-schedules/{bsUUID}/resume':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: bsUUID
+      in: path
+      description: Backup schedule UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: resumeBackupSchedule
+    summary: Resume a backup schedule
+    description: |
+      Resumes a PAUSED backup schedule. With run_backup_now, a full or incremental backup that came
+      due while the schedule was paused runs at the next scheduler run; otherwise the schedule waits
+      for its next due time. run_backup_now applies only to schedules of the CreateBackup task;
+      older BackupUniverse and MultiTableBackup schedules just resume. Resuming an ACTIVE schedule changes nothing, and run_backup_now is then
+      ignored. Returns the schedule. A schedule the YBA Kubernetes operator manages is resumed
+      through its custom resource, not here.
+    tags:
+      - Backup Schedule
+    requestBody:
+      $ref: "../components/requestBodies/BackupScheduleResumeReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/BackupScheduleResp.yaml"
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no update permission on the customer'
+      '404':
+        description: The customer has no backup schedule with this UUID
+      '409':
+        description: 'error.code is BACKUP_SCHEDULE_BUSY when the schedule is CREATING, EDITING or DELETING, or a delete task of it is queued or running (error.backup_schedule_state), BACKUP_SCHEDULE_NOT_EDITABLE when it is in ERROR or an older YBA left it in an internal paused state (shown as PAUSED; retrying doesn''t help), and BACKUP_SCHEDULE_OPERATOR_CONTROLLED when the YBA Kubernetes operator manages it (error.backup_schedule_uuid; change its custom resource).'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      auditTargetType: Schedule
+      auditTargetId: bsUUID.toString()
+      auditActionType: StartPeriodicBackup
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: update
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+/ybc/gflags-metadata:
+  get:
+    operationId: listYbcGflagsMetadata
+    summary: List YBC Gflags metadata
+    description: Get list of all YBC gflags and related metadata.
+    tags:
+      - Backup and Restore
+    responses:
+      '200':
+        $ref: "../components/responses/YbcGflagsResp.yaml"
+      '404':
+        description: Not found
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/certificates':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: createCertificate
+    summary: Add a certificate
+    description: 'Adds a certificate to the customer, such as the root CA for node-to-node and client-to-node encryption in transit. A SelfSigned certificate is a CA certificate with its private key; YBA uses it to sign node and client certificates. The caller either uploads the CA and its key, or omits both and YBA generates them, so that the key never leaves YBA.'
+    tags:
+      - Certificate
+    requestBody:
+      $ref: "../components/requestBodies/CertificateCreateReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/CertificateResp.yaml"
+      '400':
+        description: 'Invalid input, such as content that isn''t PEM, only one of cert_content and key_content, lifetime_years with an uploaded CA or outside 1-100, or (unless yb.tls.enable_config_validation is off) a certificate that isn''t a valid CA or a key that doesn''t match it'
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer (including a customer that doesn''t exist), or the caller''s role has no create permission on the customer'
+      '409':
+        description: The customer already has a certificate with this label
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      auditTargetType: Certificate
+      auditTargetId: obj.getUuid().toString()
+      auditActionType: Create
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: create
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-idempotent: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/auto-yba-backups':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: GetContinuousBackup
+    summary: Get Continuous Backup
+    description: Get details of the continuous backup configuration
+    tags:
+      - Continuous Backup
+    responses:
+      '200':
+        description: successful operation
+        $ref: "../components/responses/ContinuousBackupResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+  post:
+    operationId: CreateContinuousBackup
+    summary: Create Continous Backup
+    description: Create a continuous backup configuration
+    tags:
+      - Continuous Backup
+    requestBody:
+      $ref: "../components/requestBodies/ContinuousBackupCreateReq.yaml"
+    responses:
+      '200':
+        description: successful operation
+        $ref: "../components/responses/ContinuousBackupResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: ContinuousBackup
+      auditTargetId: 'null'
+      auditActionType: Create
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: SUPER_ADMIN_ACTIONS
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/auto-yba-backups/restore':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: RestoreContinuousBackup
+    summary: Restore Continuous Backup
+    description: Restore a backup from a continuous backup configuration
+    tags:
+      - Continuous Backup
+    requestBody:
+      $ref: "../components/requestBodies/ContinuousBackupRestoreReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: ContinuousBackup
+      auditTargetId: 'null'
+      auditActionType: Restore
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: SUPER_ADMIN_ACTIONS
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/auto-yba-backups/{bUUID}':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: bUUID
+      in: path
+      description: Continuous Backup UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  put:
+    operationId: EditContinuousBackup
+    summary: Edit Continuous Backup config
+    description: Edit continuous backup config
+    tags:
+      - Continuous Backup
+    requestBody:
+      $ref: "../components/requestBodies/ContinuousBackupCreateReq.yaml"
+    responses:
+      '200':
+        description: successful operation
+        $ref: "../components/responses/ContinuousBackupResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: ContinuousBackup
+      auditTargetId: bUUID.toString()
+      auditActionType: Edit
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: SUPER_ADMIN_ACTIONS
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+  delete:
+    operationId: DeleteContinuousBackup
+    summary: Delete Continuous Backup config
+    description: Delete continuous backup config
+    tags:
+      - Continuous Backup
+    responses:
+      '200':
+        description: successful operation
+        $ref: "../components/responses/ContinuousBackupResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: ContinuousBackup
+      auditTargetId: bUUID.toString()
+      auditActionType: Edit
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: SUPER_ADMIN_ACTIONS
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+/customers:
+  post:
+    operationId: registerCustomer
+    summary: Register a customer
+    description: 'Creates a customer and its primary user, and returns an API token for that user. The first customer on a YBA instance can be registered without authentication, and its user becomes a SuperAdmin. Further customers can only be registered by a SuperAdmin on a multi-tenant YBA instance (yb.multiTenant), and their users are Admins.'
+    tags:
+      - Customer
+    requestBody:
+      $ref: "../components/requestBodies/CustomerRegistrationReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/CustomerRegistrationResp.yaml"
+      '400':
+        description: 'Invalid input, such as a password that violates the password policy'
+      '401':
+        description: Customers already exist and the request has no valid API token
+      '403':
+        description: Customers already exist and the caller is not a SuperAdmin
+      '409':
+        description: 'A customer already exists on a single-tenant or SSO-enabled YBA instance, or a user with this email already exists'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Customer
+      auditTargetId: obj.getCustomerUuid().toString()
+      auditActionType: Register
+    x-yba-api-authz:
+      noAuthz: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/api-token':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  put:
+    operationId: generateApiToken
+    summary: Generate an API token
+    description: 'Generates a new API token for the calling user and returns it. The previous token stops working. The caller authenticates with an API token or a session token (from login), and must belong to the customer.'
+    tags:
+      - Customer
+    requestBody:
+      $ref: "../components/requestBodies/ApiTokenReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/UserApiTokenResp.yaml"
+      '401':
+        description: The request has no valid API or session token
+      '403':
+        description: The caller does not belong to this customer
+      '404':
+        description: Customer not found
+      '409':
+        description: 'api_token_version is not the caller''s current API token version, e.g. because the token was rotated concurrently'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      auditTargetType: Customer
+      auditTargetId: cUUID.toString()
+      auditActionType: GenerateApiToken
+    x-yba-api-authz:
+      noAuthz: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/host-cloud-info':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: getHostCloudInfo
+    summary: Get the YBA host's cloud info
+    description: 'Returns the public cloud and region that YBA runs on, and the instance metadata used to create a provider in the host''s VPC. Replaces the v1 host_info.'
+    tags:
+      - Customer
+    responses:
+      '200':
+        $ref: "../components/responses/HostCloudInfoResp.yaml"
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer (including a customer that doesn''t exist), or the caller''s role has no read permission on the customer'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/customer-configs/page':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: pageListCustomerConfigs
+    summary: List customer configurations (paged)
+    description: |
+      Returns customer configurations for the specified customer with pagination.
+      WARNING: This is a preview API that could change.
+    tags:
+      - Customer Configuration
+    requestBody:
+      $ref: "../components/requestBodies/CustomerConfigPagedReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/CustomerConfigPagedResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/dr-configs/page':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: pageListDrConfigs
+    summary: List disaster recovery configurations.
+    description: |
+      Returns disaster recovery configurations for the specified universe (as source or target)
+      with pagination.
+      WARNING: This is a preview API that could change.
+    tags:
+      - Disaster Recovery
+    requestBody:
+      $ref: "../components/requestBodies/DrConfigPagedReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/DrConfigPagedResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: READ
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/dr-configs/{drUUID}/tables/page':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: drUUID
+      in: path
+      description: DR config UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: pageListDrConfigTables
+    summary: List DR config table replication details.
+    description: |
+      Returns paginated table replication details for the specified DR config.
+      WARNING: This is a preview API that could change.
+    tags:
+      - Disaster Recovery
+    requestBody:
+      $ref: "../components/requestBodies/DrConfigTableDetailPagedReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/DrConfigTableDetailPagedResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: READ
+        resourceLocation:
+          path: source_universe_uuid
+          sourceType: db
+          dbClass: com.yugabyte.yw.models.XClusterConfig.class
+          identifier: dr-configs
+          columnName: dr_config_uuid
+      - requiredPermission:
+          resourceType: universe
+          action: READ
+        resourceLocation:
+          path: target_universe_uuid
+          sourceType: db
+          dbClass: com.yugabyte.yw.models.XClusterConfig.class
+          identifier: dr-configs
+          columnName: dr_config_uuid
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/dr-configs/{drUUID}/databases/page':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: drUUID
+      in: path
+      description: DR config UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: pageListDrConfigDatabases
+    summary: List DR config database replication details.
+    description: |
+      Returns paginated database replication details for the specified DB-scoped DR config.
+      WARNING: This is a preview API that could change.
+    tags:
+      - Disaster Recovery
+    requestBody:
+      $ref: "../components/requestBodies/DrConfigDbDetailPagedReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/DrConfigDbDetailPagedResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: READ
+        resourceLocation:
+          path: source_universe_uuid
+          sourceType: db
+          dbClass: com.yugabyte.yw.models.XClusterConfig.class
+          identifier: dr-configs
+          columnName: dr_config_uuid
+      - requiredPermission:
+          resourceType: universe
+          action: READ
+        resourceLocation:
+          path: target_universe_uuid
+          sourceType: db
+          dbClass: com.yugabyte.yw.models.XClusterConfig.class
+          identifier: dr-configs
+          columnName: dr_config_uuid
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/kms-configs/page':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: pageListKmsConfigs
+    summary: List KMS configurations (paged)
+    description: |
+      Returns KMS configurations for the specified customer with pagination.
+      WARNING: This is a preview API that could change.
+    tags:
+      - Encryption at rest
+    requestBody:
+      $ref: "../components/requestBodies/KmsConfigPagedReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/KmsConfigPagedResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/providers/{providerUUID}/image-bundles/page':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: providerUUID
+      in: path
+      description: Provider UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: pageListImageBundles
+    summary: List image bundles (paged)
+    description: |
+      Returns image bundles for the specified provider with pagination.
+      WARNING: This is a preview API that could change.
+    tags:
+      - Image Bundle
+    requestBody:
+      $ref: "../components/requestBodies/ImageBundlePagedReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/ImageBundlePagedResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/providers/{providerUUID}/image-bundles/{iBUUID}':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: providerUUID
+      in: path
+      description: Provider UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: iBUUID
+      in: path
+      description: Image Bundle UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: getImageBundle
+    summary: Get an image bundle
+    description: |
+      Returns a single image bundle for the specified provider.
+      WARNING: This is a preview API that could change.
+    tags:
+      - Image Bundle
+    responses:
+      '200':
+        $ref: "../components/responses/ImageBundleResp.yaml"
+      '400':
+        description: Invalid input
+      '404':
+        description: Provider or image bundle not found
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/yba-backups':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: CreateYbaBackup
+    summary: Create YBA Backup
+    description: Trigger a one time backup of YBA to the desired storage location
+    tags:
+      - Isolated Backup
+    requestBody:
+      $ref: "../components/requestBodies/IsolatedBackupCreateReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: IsolatedBackup
+      auditTargetId: 'null'
+      auditActionType: Create
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: SUPER_ADMIN_ACTIONS
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/yba-backups/restore':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: RestoreYbaBackup
+    summary: Restore YBA Backup
+    description: Trigger a one time restore of YBA from the desired storage location
+    tags:
+      - Isolated Backup
+    requestBody:
+      $ref: "../components/requestBodies/IsolatedBackupRestoreReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: IsolatedBackup
+      auditTargetId: 'null'
+      auditActionType: Restore
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: SUPER_ADMIN_ACTIONS
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/job-schedules/{jUUID}':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: jUUID
+      in: path
+      description: Job Schedule UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: GetJobSchedule
+    summary: Get Job Schedule
+    description: 'WARNING: This is a preview API that could change.'
+    tags:
+      - Job Scheduler
+    responses:
+      '200':
+        description: successful operation
+        $ref: "../components/responses/JobScheduleResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+  delete:
+    operationId: DeleteJobSchedule
+    summary: Delete Job Schedule
+    description: 'WARNING: This is a preview API that could change.'
+    tags:
+      - Job Scheduler
+    responses:
+      '200':
+        description: successful operation
+        $ref: "../components/responses/JobScheduleResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: JobSchedule
+      auditTargetId: jUUID.toString()
+      auditActionType: Delete
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+  put:
+    operationId: UpdateJobSchedule
+    summary: Update Job Schedule
+    description: 'WARNING: This is a preview API that could change.'
+    tags:
+      - Job Scheduler
+    requestBody:
+      $ref: "../components/requestBodies/JobScheduleUpdateReq.yaml"
+    responses:
+      '200':
+        description: successful operation
+        $ref: "../components/responses/JobScheduleResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: JobSchedule
+      auditTargetId: jUUID.toString()
+      auditActionType: Update
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/job-schedules/page':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: PageListJobSchedules
+    summary: List Job Schedules (paginated)
+    description: 'WARNING: This is a preview API that could change.'
+    tags:
+      - Job Scheduler
+    requestBody:
+      $ref: "../components/requestBodies/JobSchedulePagedReq.yaml"
+    responses:
+      '200':
+        description: successful operation
+        $ref: "../components/responses/JobSchedulePagedResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/job-schedules/{jUUID}/job-instances/page':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: jUUID
+      in: path
+      description: Job Schedule UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: PageListJobInstances
+    summary: List Job Instances (paginated)
+    description: 'WARNING: This is a preview API that could change.'
+    tags:
+      - Job Scheduler
+    requestBody:
+      $ref: "../components/requestBodies/JobInstancePagedReq.yaml"
+    responses:
+      '200':
+        description: successful operation
+        $ref: "../components/responses/JobInstancePagedResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/job-schedules/{jUUID}/snooze':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: jUUID
+      in: path
+      description: Job Schedule UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: SnoozeJobSchedule
+    summary: Snooze Job Schedule
+    description: 'WARNING: This is a preview API that could change.'
+    tags:
+      - Job Scheduler
+    requestBody:
+      $ref: "../components/requestBodies/JobScheduleSnoozeReq.yaml"
+    responses:
+      '200':
+        description: successful operation
+        $ref: "../components/responses/JobScheduleResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: JobSchedule
+      auditTargetId: jUUID.toString()
+      auditActionType: Update
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+/host-info:
+  get:
+    operationId: GetPrometheusHostInfo
+    summary: Get Prometheus host info
+    description: Get the Url for the Prometheus instance of the current YBA
+    tags:
+      - Metrics
+    responses:
+      '200':
+        description: successful operation
+        $ref: "../components/responses/PrometheusHostInfoResp.yaml"
+      '400':
+        description: Client Error
+      '500':
+        description: Server Error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      noAuthz: true
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: internal
+'/customers/{cUUID}/perf-advisor-endpoints':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: listPerfAdvisorEndpoints
+    summary: List Perf Advisor Endpoints
+    description: List the external Perf Advisor destinations configured for this customer
+    tags:
+      - Perf Advisor Endpoint
+    responses:
+      '200':
+        $ref: "../components/responses/PerfAdvisorEndpointListResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2026.1.0.0
+    x-yba-api-visibility: preview
+  post:
+    operationId: createPerfAdvisorEndpoint
+    summary: Create Perf Advisor Endpoint
+    description: |
+      Create an external Perf Advisor destination. Both of its endpoints are probed from a
+      collector before the endpoint is stored, so a destination that cannot be reached or that
+      rejects these credentials is an error here rather than a registration that can only fail.
+    tags:
+      - Perf Advisor Endpoint
+    requestBody:
+      $ref: "../components/requestBodies/PerfAdvisorEndpointReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/PerfAdvisorEndpointResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: PerfAdvisorEndpoint
+      auditTargetId: 'null'
+      auditActionType: CreatePerfAdvisorEndpoint
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: create
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2026.1.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/perf-advisor-endpoints/validate':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: validatePerfAdvisorEndpoint
+    summary: Validate a Perf Advisor Endpoint
+    description: |
+      Probe a destination's metrics and collection endpoints from a collector without storing
+      anything. Returns a result per endpoint so a caller can show each problem against the input
+      that caused it.
+    tags:
+      - Perf Advisor Endpoint
+    requestBody:
+      $ref: "../components/requestBodies/PerfAdvisorEndpointReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/PerfAdvisorEndpointValidationResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2026.1.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/perf-advisor-endpoints/{peUUID}':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: peUUID
+      in: path
+      description: Perf Advisor Endpoint UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: getPerfAdvisorEndpoint
+    summary: Get a Perf Advisor Endpoint
+    description: Get one external Perf Advisor destination
+    tags:
+      - Perf Advisor Endpoint
+    responses:
+      '200':
+        $ref: "../components/responses/PerfAdvisorEndpointResp.yaml"
+      '400':
+        description: Invalid input
+      '404':
+        description: Not found
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2026.1.0.0
+    x-yba-api-visibility: preview
+  put:
+    operationId: editPerfAdvisorEndpoint
+    summary: Edit a Perf Advisor Endpoint
+    description: |
+      Edit an external Perf Advisor destination. The new settings are probed before they are
+      stored, and then pushed to every collector already holding this endpoint, so a universe
+      already sending here picks them up without waiting for the next sync.
+    tags:
+      - Perf Advisor Endpoint
+    requestBody:
+      $ref: "../components/requestBodies/PerfAdvisorEndpointReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/PerfAdvisorEndpointResp.yaml"
+      '400':
+        description: Invalid input
+      '404':
+        description: Not found
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: PerfAdvisorEndpoint
+      auditTargetId: peUUID.toString()
+      auditActionType: EditPerfAdvisorEndpoint
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: update
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2026.1.0.0
+    x-yba-api-visibility: preview
+  delete:
+    operationId: deletePerfAdvisorEndpoint
+    summary: Delete a Perf Advisor Endpoint
+    description: |
+      Delete an external Perf Advisor destination. Refused while any universe is still registered
+      against it, and the universes are named in the error.
+    tags:
+      - Perf Advisor Endpoint
+    responses:
+      '200':
+        description: successful operation
+      '400':
+        description: Invalid input
+      '404':
+        description: Not found
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: PerfAdvisorEndpoint
+      auditTargetId: peUUID.toString()
+      auditActionType: DeletePerfAdvisorEndpoint
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: delete
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2026.1.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/pitr-configs/page':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: pageListPitrConfigs
+    summary: List PITR configurations (paged)
+    description: |
+      Returns PITR configurations for the specified universe with pagination.
+      WARNING: This is a preview API that could change.
+    tags:
+      - PITR
+    requestBody:
+      $ref: "../components/requestBodies/PitrConfigPagedReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/PitrConfigPagedResp.yaml"
+      '400':
+        description: Invalid input
+      '404':
+        description: Customer or universe not found
+      '429':
+        description: Another PITR list request is already in progress
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: READ
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/restores/page':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: pageListRestores
+    summary: List universe restores.
+    description: |
+      Returns universe backup restore events for the specified customer with pagination and optional filters.
+      WARNING: This is a preview API that could change.
+    tags:
+      - Backup and Restore
+    requestBody:
+      $ref: "../components/requestBodies/RestorePagedReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/RestorePagedResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/restores/{rUUID}/keyspaces/page':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: rUUID
+      in: path
+      description: Restore UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: pageListRestoreKeyspaces
+    summary: List keyspaces for a universe restore.
+    description: |
+      Returns the keyspaces for the specified restore with pagination.
+      WARNING: This is a preview API that could change.
+    tags:
+      - Backup and Restore
+    requestBody:
+      $ref: "../components/requestBodies/RestoreKeyspacePagedReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/RestoreKeyspacePagedResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+/login:
+  post:
+    operationId: login
+    summary: Log in
+    description: 'Logs a user in with email and password and returns a session token, to be sent in the X-AUTH-TOKEN header. LDAP users log in the same way when LDAP is enabled. With SSO enabled and yb.security.allow_local_login_with_sso off, only local SuperAdmins can log in; other local users and LDAP users are refused. Does not set cookies.'
+    tags:
+      - Session
+    requestBody:
+      $ref: "../components/requestBodies/LoginReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/SessionResp.yaml"
+      '400':
+        description: 'Invalid input, or an error from the LDAP server'
+      '401':
+        description: 'Invalid credentials, or local login is not permitted while SSO is enabled'
+      '500':
+        description: Server error
+    security: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      noAuthz: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/storage-configs':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: createStorageConfig
+    summary: Create a storage configuration
+    description: |
+      Creates a backup storage configuration and returns the task that checks it. The request runs
+      only the checks that need no storage: the spec, including the secrets its credentials need,
+      and that the name is free. The configuration is saved in state VALIDATING, and the task
+      (resource_uuid is the configuration's UUID) checks, unless yb.storage_config.skip_validation
+      is set, the locations and that YBA can write, read, list and delete a test object at each
+      location with the given credentials, within yb.storage_config.validation_timeout. When the
+      check passes, the task succeeds and the configuration becomes ACTIVE. When it fails, YBA
+      deletes the configuration and the task fails with an error message that starts with the error
+      code: STORAGE_CONFIG_INVALID for a malformed location or host found without reaching the
+      storage, STORAGE_VALIDATION_FAILED when YBA reached the storage, or tried to, and it refused
+      the configuration, e.g. with access denied or no such bucket, and STORAGE_PROVIDER_UNAVAILABLE
+      when the provider throttled or failed the check (HTTP 429 or 5xx), a request to it timed out
+      or the check didn't finish in time, which is worth retrying. STORAGE_VALIDATION_BUSY means YBA
+      was already running as many storage checks as it allows; retry later. The message goes on with
+      the provider's HTTP status and error code when it answered, and the other failures. Retry with
+      the same Idempotency-Key to get the task of a request whose response was lost.
+    tags:
+      - Storage Config
+    requestBody:
+      $ref: "../components/requestBodies/StorageConfigCreateReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: 'Invalid input, such as a missing secret, a blank name, a region listed twice or a location longer than allowed. error.code is STORAGE_CONFIG_INVALID, with error.errors listing the failures by field, for a field constraint of the stored configuration.'
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no create permission on the customer'
+      '409':
+        description: The customer already has a storage configuration with this name. error.code is STORAGE_CONFIG_NAME_CONFLICT and error.storage_config_uuid names the existing configuration.
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      auditTargetType: CustomerConfig
+      auditTargetId: obj.getResourceUuid().toString()
+      auditActionType: Create
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: create
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-idempotent: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/storage-configs/page':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: pageListStorageConfigs
+    summary: List storage configurations (paged)
+    description: |
+      Returns the customer's storage configurations, without their secrets, with what uses each
+      one (info.usage). Rows are ordered by name (case-insensitive), then UUID.
+    tags:
+      - Storage Config
+    requestBody:
+      $ref: "../components/requestBodies/StorageConfigPagedReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/StorageConfigPagedResp.yaml"
+      '400':
+        description: 'Invalid input, such as a limit outside 1-500'
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no read permission on the customer'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/storage-configs/validate':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: validateStorageConfig
+    summary: Validate a storage configuration
+    description: |
+      Checks a storage configuration without creating it, and returns the task that checks the
+      storage. The request runs the same checks as createStorageConfig, including that the name is
+      free. The task then checks, unless yb.storage_config.skip_validation is set, the locations and
+      that YBA can write, read, list and delete a test object at each location with the given
+      credentials. The task succeeds if and only if the storage check of a create would pass; when
+      it fails, its error message starts with the same error codes as the createStorageConfig task.
+      The task has no resource, and YBA keeps the configuration only in memory while the task runs:
+      a task interrupted by a YBA restart fails.
+    tags:
+      - Storage Config
+    requestBody:
+      $ref: "../components/requestBodies/StorageConfigValidateReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: 'Invalid input, such as a missing secret, a blank name, a region listed twice or a location longer than allowed. error.code is STORAGE_CONFIG_INVALID, with error.errors listing the failures by field, for a field constraint of the stored configuration.'
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no create permission on the customer'
+      '409':
+        description: The customer already has a storage configuration with this name. error.code is STORAGE_CONFIG_NAME_CONFLICT and error.storage_config_uuid names the existing configuration.
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: create
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-idempotent: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/storage-configs/{scUUID}':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: scUUID
+      in: path
+      description: Storage configuration UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: getStorageConfig
+    summary: Get a storage configuration
+    description: |
+      Returns a storage configuration, without its secrets, with what uses it (info.usage). Early
+      access: when the runtime flag yb.api.conditional_get.enabled is set, the response carries an
+      ETag, to send in If-None-Match (304 Not Modified while the configuration and what uses it are
+      unchanged) or in the If-Match of editStorageConfig.
+    tags:
+      - Storage Config
+    responses:
+      '200':
+        $ref: "../components/responses/StorageConfigResp.yaml"
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no read permission on the customer'
+      '404':
+        description: The customer has no storage configuration with this UUID
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-conditional-get:
+      provider: api.v2.handlers.StorageConfigRevisionProvider
+      resourcePathSegment: storage-configs
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+  put:
+    operationId: editStorageConfig
+    summary: Edit a storage configuration
+    description: |
+      Edits a storage configuration and returns the task that applies the edit (resource_uuid is
+      the configuration's UUID). The spec replaces the stored one, except that a secret left out
+      keeps the stored value, as long as the credential type stays the same; an Azure region's SAS
+      token is kept by region. The storage type and backup location can't change. The request runs
+      only the checks that need no storage, as createStorageConfig does. The configuration stays
+      ACTIVE, and in use with its stored settings, while the task checks the edited one: unless
+      only the name changed, or yb.storage_config.skip_validation is set, the task checks the
+      locations and that YBA can write, read, list and delete a test object at each location with
+      the edited credentials, within yb.storage_config.validation_timeout. When the check passes,
+      the task applies the edit; when it fails, nothing changes and the task fails with the same
+      error codes as the createStorageConfig task. It also fails with STORAGE_CONFIG_CHANGED when
+      the configuration was changed or deleted after the request, and with
+      STORAGE_CONFIG_NAME_CONFLICT when another configuration took the new name meanwhile. The
+      edited configuration waits for the task in memory, as its secrets aren't stored in the task:
+      a task interrupted by a YBA restart fails, and the configuration keeps its stored settings.
+      Early access: when yb.api.conditional_get.enabled is set, If-Match takes the ETag of
+      getStorageConfig, and a configuration changed since then, or whose usage changed, is answered
+      412.
+    tags:
+      - Storage Config
+    parameters:
+      - name: If-Match
+        in: header
+        description: 'ETag of getStorageConfig: edit only if the configuration is unchanged since. Honoured only when the runtime flag yb.api.conditional_get.enabled is set.'
+        schema:
+          type: string
+        required: false
+    requestBody:
+      $ref: "../components/requestBodies/StorageConfigEditReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: 'Invalid input, such as a missing secret that the stored configuration can''t provide, a changed storage type or backup location, a blank name or a region listed twice. error.code is STORAGE_CONFIG_INVALID, with error.errors listing the failures by field, for a field constraint of the stored configuration.'
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no update permission on the customer'
+      '404':
+        description: The customer has no storage configuration with this UUID
+      '409':
+        description: 'error.code is STORAGE_CONFIG_NAME_CONFLICT when another configuration has the new name (error.storage_config_uuid names it), STORAGE_CONFIG_NOT_ACTIVE when the configuration is still VALIDATING or QUEUED_FOR_DELETION (error.storage_config_state), and STORAGE_CONFIG_EDIT_IN_PROGRESS while the task of an earlier edit runs (error.task_uuid).'
+      '412':
+        description: The configuration changed since the ETag in If-Match. error.code is STORAGE_CONFIG_REVISION_MISMATCH.
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      auditTargetType: CustomerConfig
+      auditTargetId: obj.getResourceUuid().toString()
+      auditActionType: Update
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: update
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-idempotent: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+  delete:
+    operationId: deleteStorageConfig
+    summary: Delete a storage configuration
+    description: |
+      Deletes a storage configuration and returns the task that does it (resource_uuid is the
+      configuration's UUID). The request is refused (409 STORAGE_CONFIG_IN_USE) while a backup
+      stored with the configuration runs or is being stopped, while a backup schedule, a DR configuration or YBA's
+      continuous backup uses it, and, unless delete_backups is set, while completed backups, or
+      backups whose delete failed, are stored with it; the task
+      checks again before it deletes anything, and fails with the same error code if the
+      configuration came into use meanwhile. Without delete_backups, the task removes the
+      configuration, so when it succeeds the configuration is gone (404), unless backups stored
+      with it are still being deleted: then it stays QUEUED_FOR_DELETION until they're done. Its
+      failed and stopped backups stay in YBA's list without a configuration, as with the v1
+      delete. With delete_backups, the task queues the
+      configuration's backups for deletion and the configuration as QUEUED_FOR_DELETION; YBA's
+      backup garbage collector then deletes the backups, from YBA and from the storage, and removes
+      the configuration once none of them is still being deleted, so the task's success means
+      queued, not removed. Deleting a configuration that a delete already queued, or that a delete
+      task is already deleting, returns that delete's task, whatever delete_backups is. A backup
+      that a request accepted just before the delete task ran, and whose task hasn't started
+      writing yet, isn't seen by the checks; that backup then fails, as with the v1 delete.
+    tags:
+      - Storage Config
+    parameters:
+      - name: delete_backups
+        in: query
+        description: 'Also delete the backups stored with the configuration, from YBA and from the storage. Without it, a configuration with completed backups, or backups whose delete failed, can''t be deleted.'
+        schema:
+          type: boolean
+          default: false
+        required: false
+    responses:
+      '200':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no delete permission on the customer'
+      '404':
+        description: The customer has no storage configuration with this UUID
+      '409':
+        description: 'error.code is STORAGE_CONFIG_IN_USE when the configuration is in use: error.usage lists the universes, schedules and DR configurations using it (as info.usage does), and error.running_backups, error.completed_backups and error.failed_to_delete_backups count its running (or stopping) and completed backups and those whose delete failed (the last two block only without delete_backups), and error.continuous_backup is true when YBA''s continuous backup uses it. STORAGE_CONFIG_NOT_ACTIVE when the configuration is still VALIDATING, or QUEUED_FOR_DELETION with no delete task to return (the record of the delete that queued it has been cleaned up), with error.storage_config_state; and STORAGE_CONFIG_EDIT_IN_PROGRESS while the task of an edit runs (error.task_uuid).'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      auditTargetType: CustomerConfig
+      auditTargetId: obj.getResourceUuid().toString()
+      auditActionType: Delete
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: delete
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-idempotent: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/support-bundle/components':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: listSupportBundleComponents
+    summary: List support bundle components
+    description: List all component types available for support bundle collection.
+    tags:
+      - Support Bundle
+    responses:
+      '200':
+        $ref: "../components/responses/SupportBundleComponentsResp.yaml"
+      '400':
+        description: Invalid input
+      '404':
+        description: Not found
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/support-bundles':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: createSupportBundle
+    summary: Create support bundle
+    description: Create a support bundle for the specified universe.
+    tags:
+      - Support Bundle
+    requestBody:
+      $ref: "../components/requestBodies/SupportBundleCreateReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '404':
+        description: Not found
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: SupportBundle
+      auditTargetId: obj.getResourceUuid().toString()
+      auditActionType: Create
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: debug
+        resourceLocation:
+          path: UNIVERSES
+          sourceType: ENDPOINT
+        checkOnlyPermission: false
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/support-bundles/page':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: pageListSupportBundles
+    summary: List support bundles (paged)
+    description: |
+      Returns support bundles for the specified universe with pagination.
+      WARNING: This is a preview API that could change.
+    tags:
+      - Support Bundle
+    requestBody:
+      $ref: "../components/requestBodies/SupportBundlePagedReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/SupportBundlePagedResp.yaml"
+      '400':
+        description: Invalid input
+      '404':
+        description: Customer or universe not found
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: read
+        resourceLocation:
+          path: UNIVERSES
+          sourceType: ENDPOINT
+        checkOnlyPermission: false
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/support-bundles/estimate-size':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: estimateSupportBundleSize
+    summary: Estimate support bundle size
+    description: Estimate support bundle size for the given payload on a universe. V2 responses use logical component names from specs (e.g. UniverseLogs) as inner map keys.
+    tags:
+      - Support Bundle
+    requestBody:
+      $ref: "../components/requestBodies/SupportBundleCreateReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/SupportBundleSizeEstimateResp.yaml"
+      '400':
+        description: Invalid input
+      '404':
+        description: Not found
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: read
+        resourceLocation:
+          path: UNIVERSES
+          sourceType: ENDPOINT
+        checkOnlyPermission: false
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: internal
+'/customers/{cUUID}/universes/{uniUUID}/support-bundles/{sbUUID}':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: sbUUID
+      in: path
+      description: Support bundle UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: getSupportBundle
+    summary: Get support bundle
+    description: Get a support bundle from a universe.
+    tags:
+      - Support Bundle
+    responses:
+      '200':
+        $ref: "../components/responses/SupportBundleResp.yaml"
+      '400':
+        description: Invalid input
+      '404':
+        description: Not found
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: read
+        resourceLocation:
+          path: UNIVERSES
+          sourceType: ENDPOINT
+        checkOnlyPermission: false
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+  delete:
+    operationId: deleteSupportBundle
+    summary: Delete support bundle
+    description: Delete a support bundle from a universe.
+    tags:
+      - Support Bundle
+    responses:
+      '200':
+        description: OK
+      '400':
+        description: Invalid input
+      '404':
+        description: Not found
+      '409':
+        description: Support bundle is still being collected
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: SupportBundle
+      auditTargetId: sbUUID.toString()
+      auditActionType: Delete
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: read
+        resourceLocation:
+          path: UNIVERSES
+          sourceType: ENDPOINT
+        checkOnlyPermission: false
+      - requiredPermission:
+          resourceType: other
+          action: delete
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/support-bundles/{sbUUID}/download':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: sbUUID
+      in: path
+      description: Support bundle UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: downloadSupportBundle
+    summary: Download support bundle
+    description: |
+      Download a completed support bundle archive.
+
+      The archive can be large, so generated clients hand back the raw HTTP response
+      instead of buffering it. Callers read the archive from the response body and are
+      responsible for closing it once done.
+    tags:
+      - Support Bundle
+    responses:
+      '200':
+        description: Support bundle archive
+        content:
+          application/x-compressed:
+            schema:
+              type: string
+              format: binary
+      '404':
+        description: Not found
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: read
+        resourceLocation:
+          path: UNIVERSES
+          sourceType: ENDPOINT
+        checkOnlyPermission: false
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-stream-response: true
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/support-bundles/yba':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: createYbaSupportBundle
+    summary: Create YBA-only support bundle
+    description: Create a support bundle from YBA host script components (YBAComponent) without requiring a universe.
+    tags:
+      - Support Bundle
+    requestBody:
+      $ref: "../components/requestBodies/SupportBundleCreateReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '404':
+        description: Not found
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: SupportBundle
+      auditTargetId: obj.getResourceUuid().toString()
+      auditActionType: Create
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: create
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/support-bundles/yba/page':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: pageListYbaSupportBundles
+    summary: List YBA-only support bundles (paged)
+    description: |
+      Returns support bundles collected from the YBA platform host without a universe, with
+      pagination.
+      WARNING: This is a preview API that could change.
+    tags:
+      - Support Bundle
+    requestBody:
+      $ref: "../components/requestBodies/SupportBundlePagedReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/SupportBundlePagedResp.yaml"
+      '400':
+        description: Invalid input
+      '404':
+        description: Customer not found
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/support-bundles/yba/estimate-size':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: estimateYbaSupportBundleSize
+    summary: Estimate YBA-only support bundle size
+    description: Estimate support bundle size for YBA host script components without a universe.
+    tags:
+      - Support Bundle
+    requestBody:
+      $ref: "../components/requestBodies/SupportBundleCreateReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/SupportBundleSizeEstimateResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: internal
+'/customers/{cUUID}/support-bundles/yba/{sbUUID}':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: sbUUID
+      in: path
+      description: Support bundle UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: getYbaSupportBundle
+    summary: Get YBA-only support bundle
+    description: Get a YBA-only support bundle by UUID.
+    tags:
+      - Support Bundle
+    responses:
+      '200':
+        $ref: "../components/responses/SupportBundleResp.yaml"
+      '400':
+        description: Invalid input
+      '404':
+        description: Not found
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+  delete:
+    operationId: deleteYbaSupportBundle
+    summary: Delete YBA-only support bundle
+    description: Delete a YBA-only support bundle.
+    tags:
+      - Support Bundle
+    responses:
+      '200':
+        description: OK
+      '400':
+        description: Invalid input
+      '404':
+        description: Not found
+      '409':
+        description: Support bundle is still being collected
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: SupportBundle
+      auditTargetId: sbUUID.toString()
+      auditActionType: Delete
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: delete
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/support-bundles/yba/{sbUUID}/download':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: sbUUID
+      in: path
+      description: Support bundle UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: downloadYbaSupportBundle
+    summary: Download YBA-only support bundle
+    description: |
+      Download a completed YBA-only support bundle archive.
+
+      The archive can be large, so generated clients hand back the raw HTTP response
+      instead of buffering it. Callers read the archive from the response body and are
+      responsible for closing it once done.
+    tags:
+      - Support Bundle
+    responses:
+      '200':
+        description: Support bundle archive
+        content:
+          application/x-compressed:
+            schema:
+              type: string
+              format: binary
+      '404':
+        description: Not found
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-stream-response: true
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/tasks/page':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: pageListTasks
+    summary: List customer tasks (paged)
+    description: |
+      Returns customer tasks with pagination and optional filters.
+      WARNING: This is a preview API that could change.
+    tags:
+      - Task
+    requestBody:
+      $ref: "../components/requestBodies/TaskPagedReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/TaskPagedResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/tasks/{tUUID}/retry':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: tUUID
+      in: path
+      description: Task UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: retryTask
+    summary: Retry a failed task
+    description: |
+      Queues a retry of a previously failed, retry-capable Universe or Provider task.
+      WARNING: This is a preview API that could change.
+    tags:
+      - Task
+    requestBody:
+      $ref: "../components/requestBodies/TaskRetryReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: CustomerTask
+      auditTargetId: tUUID.toString()
+      auditActionType: Retry
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: task_params_universe_uuid
+          sourceType: db
+          dbClass: com.yugabyte.yw.models.TaskInfo.class
+          identifier: tasks
+          columnName: uuid
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/tasks/{tUUID}/rollback':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: tUUID
+      in: path
+      description: Task UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: rollbackTask
+    summary: Rollback a failed task
+    description: |
+      Queues a task to rollback a previously failed, rollback-capable task and restore the
+      universe to its prior state.
+      WARNING: This is a preview API that could change.
+    tags:
+      - Task
+    requestBody:
+      $ref: "../components/requestBodies/TaskRollbackReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: 'The task cannot be rolled back, or the operator owns the resource'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: CustomerTask
+      auditTargetId: tUUID.toString()
+      auditActionType: Rollback
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: task_params_universe_uuid
+          sourceType: db
+          dbClass: com.yugabyte.yw.models.TaskInfo.class
+          identifier: tasks
+          columnName: uuid
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/telemetry-provider/types':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+    - name: exportType
+      in: query
+      description: Filter by export type (logs or metrics)
+      schema:
+        type: string
+        enum:
+          - logs
+          - metrics
+      required: false
+  get:
+    operationId: listTelemetryProviderTypes
+    summary: List Available Telemetry Provider Types
+    description: Get list of all available telemetry provider types with their capabilities
+    tags:
+      - Telemetry Provider
+    responses:
+      '200':
+        description: successful operation
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                $ref: "../components/schemas/TelemetryProviderTypeInfo.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2025.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: getUniverse
+    summary: Get a YugabyteDB Universe
+    description: |-
+      Get details of a single YugabyteDB Universe.
+      Early access: when the runtime flag yb.api.conditional_get.enabled is set, this endpoint supports conditional requests. Send a previously returned ETag in If-None-Match to get 304 Not Modified if the universe is unchanged. Fields derived from related resources (for example DR configs or pricing) may be stale in that case.
+    tags:
+      - Universe
+    responses:
+      '200':
+        $ref: "../components/responses/UniverseResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: READ
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-conditional-get:
+      provider: com.yugabyte.yw.common.http.conditional.UniverseRevisionProvider
+      resourcePathSegment: universes
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+  put:
+    operationId: editUniverse
+    summary: Edit a YugabyteDB Universe
+    description: Edit the clusters of a single YugabyteDB Universe.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseEditReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '409':
+        description: Request conflicts with the current state of the universe
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: UpdateClusters
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: UNIVERSES
+          sourceType: ENDPOINT
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+  delete:
+    operationId: deleteUniverse
+    summary: Delete a universe
+    description: Delete Universe.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseDeleteReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: Delete
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: DELETE
+        resourceLocation:
+          path: UNIVERSES
+          sourceType: ENDPOINT
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: createUniverse
+    summary: Create a YugabyteDB Universe
+    description: Create all the clusters of a YugabyteDB universe.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseCreateReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: obj.getResourceUuid().toString()
+      auditActionType: CreateCluster
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: CREATE
+        resourceLocation:
+          path: UNIVERSE_UUID
+          sourceType: REQUEST_BODY
+        checkOnlyPermission: false
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/page':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: pageListUniverses
+    summary: List universes
+    description: |
+      Returns universes for the specified customer
+      WARNING: This is a preview API that could change.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniversePagedReq.yaml"
+    responses:
+      '200':
+        description: successful operation
+        $ref: "../components/responses/UniversePagedResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: READ
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/clusters':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: addCluster
+    summary: Add a cluster to a YugabyteDB Universe
+    description: Add a cluster (eg. read replica cluster) to a YugabyteDB universe.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/ClusterAddReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: CreateReadOnlyCluster
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: UNIVERSES
+          sourceType: ENDPOINT
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/clusters/{clsUUID}':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: clsUUID
+      in: path
+      description: Cluster UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: isForceDelete
+      in: query
+      description: Whether to force delete the cluster
+      schema:
+        type: boolean
+        default: false
+      required: false
+  delete:
+    operationId: deleteCluster
+    summary: Delete an additional cluster(s) of a YugabyteDB Universe
+    description: Delete an additional cluster (eg. read replica cluster) of a YugabyteDB universe. Primary cluster is deleted along with Universe.
+    tags:
+      - Universe
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: DeleteReadOnlyCluster
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: UNIVERSES
+          sourceType: ENDPOINT
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/fetch-universe-resources':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: getUniverseResources
+    summary: Get resource utilisation of a YugabyteDB Universe
+    description: Fetches an estimate of pricing and cpu/memory/storage resource utilisation for the Universe. This is meant to be used before creating the Universe.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseCreateReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/UniverseResourceDetailsResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Customer
+      auditTargetId: cUUID.toString()
+      auditActionType: GetUniverseResources
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: READ
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-since: 2025.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/fetch-universe-resources-per-provider':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: getUniverseResourcesPerProvider
+    summary: Get per-provider resource utilisation of a YugabyteDB Universe
+    description: Fetches an estimate of pricing and cpu/memory/storage resource utilisation for each provider in the Universe. This is meant to be used before creating the Universe.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseCreateReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/UniverseResourcesPerProviderResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: READ
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/gflags':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: editGFlags
+    summary: Edit GFlags
+    description: 'Queues a task to edit GFlags of a universe. The input set of GFlags will replace any existing GFlags in the universe. Refer [YB-Master configuration flags](https://docs.yugabyte.com/preview/reference/configuration/yb-master/#configuration-flags) and [YB-TServer configuration flags](https://docs.yugabyte.com/preview/reference/configuration/yb-tserver/#configuration-flags).'
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseEditGFlagsReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: UpgradeGFlags
+      taskUuid: obj.getTaskUuid()
+      additionalDetails: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2.20.2.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/upgrade/software':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: startSoftwareUpgrade
+    summary: Upgrade YugabyteDB version
+    description: Queues a task to perform a YugabyteDB Software upgrade.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseSoftwareUpgradeReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: UpgradeSoftware
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/upgrade/software/finalize':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: finalizeSoftwareUpgrade
+    summary: Finalize the Upgrade YugabyteDB
+    description: Queues a task to perform finalize of a YugabyteDB Software upgrade.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseSoftwareUpgradeFinalize.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: UpgradeSoftware
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+  get:
+    operationId: getFinalizeSoftwareUpgradeInfo
+    summary: Get finalize information on the YugabyteDB upgrade
+    description: Get finalize info of a YugabyteDB Software upgrade.
+    tags:
+      - Universe
+    responses:
+      '200':
+        $ref: "../components/responses/UniverseSoftwareUpgradeFinalizeResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/upgrade/third-party-software':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: startThirdPartySoftwareUpgrade
+    summary: Upgrade third party software
+    description: Queues a task to perform a third party software upgrade.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseThirdPartySoftwareUpgradeReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: ThirdpartySoftwareUpgrade
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/upgrade/node-agent':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: upgradeNodeAgent
+    summary: Upgrade node agents
+    description: |
+      Upgrade node agents in a universe. Optionally restrict the upgrade to a list of node names
+      and/or supply a certificate UUID. If node_names is omitted, all live nodes are upgraded.
+      WARNING: This is a preview API that could change.
+    tags:
+      - Node Agent
+    requestBody:
+      $ref: "../components/requestBodies/NodeAgentUpgradeReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: Upgrade
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2025.2.7.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/upgrade/software/rollback':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: rollbackSoftwareUpgrade
+    summary: Rollback YugabyteDB version
+    description: Queues a task to rollback a YugabyteDB Software upgrade.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseRollbackUpgradeReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: RollbackUpgrade
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/upgrade/software/resume-canary':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: resumeCanarySoftwareUpgrade
+    summary: Resume canary software upgrade
+    description: Queues a task to resume a paused canary software upgrade.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseResumeCanaryUpgradeReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: UpgradeSoftware
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2026.1.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/upgrade/software/precheck':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: precheckSoftwareUpgrade
+    summary: Precheck YugabyteDB version upgrade
+    description: Queues a task to perform a precheck for a YugabyteDB Software upgrade.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseSoftwareUpgradePrecheckReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/UniverseSoftwareUpgradePrecheckResponse.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/restart':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: restartUniverse
+    summary: Restart a YugabyteDB Universe
+    description: Restart a YugabyteDB Universe.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseRestartReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: Restart
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/systemd':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: systemdEnable
+    summary: Migrate to Systemd controlled services
+    description: |
+      Use Systemd to control YugabyteDB services for this universe. This is a 1 way migration from
+      cron-based service management to systemd, and will involve a rolling restart of the universe.
+
+      This is not supported for on prem manual provisioned universes or kubernetes universes.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseSystemdEnableReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input or the universe is already is already using systemd services
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: UpgradeSystemd
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/encryption/in-transit':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: encryptionInTransitToggle
+    summary: Enable or disable encryption in transit
+    description: |
+      Enable or disable encryption in transit. Encryption in transit can be both node to node or
+      node to client.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseEncryptionInTransitReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: UpgradeTLS
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/encryption/in-transit/rotate':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: encryptionInTransitCertRotate
+    summary: Rotate TLS Certs
+    description: Rotate the certs used for encryption in transit.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseCertRotateReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: UpgradeCerts
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/kubernetes-overrides':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: editKubernetesOverrides
+    summary: Edit Kubernetes Helm Overrides
+    description: |
+      Update the kubernetes helm override values. This can be used to add custom settings to
+      kubernetes resources managed by YugabyteDB Anywhere. These override values can apply globally
+      to a universe or per AZ.
+
+      See https://github.com/yugabyte/charts/blob/master/stable/yugabyte/values.yaml for possible
+      override options.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseKubernetesOverridesReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: UpgradeKubernetesOverrides
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/detach':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+  post:
+    operationId: detachUniverse
+    summary: Detach universe
+    description: Export universe metadata to a tgz file from (source) YBA
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/DetachUniverseReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/DetachUniverseResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: Detach
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: read
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2025.2.0.0
+    x-yba-api-visibility: preview
+  delete:
+    operationId: rollbackDetachUniverse
+    summary: Rollback detach universe
+    description: |
+      Invoke this from the YBA that should reclaim ownership of a universe that is currently in a detached
+      state (ie. if this API has been invoked on the universe POST /customers/{cUUID}/universes/{uniUUID}/detach,
+      on that YBA instance). A Universe can be managed only by a single instance of YBA at any time. So,
+      for cases where the universe was attached to another YBA
+      (ie. using POST /customers/{cUUID}/universes/{uniUUID}/attach), only isForceRollback=true
+      can be used to rollback the detach operation in such case.
+    tags:
+      - Universe
+    parameters:
+      - name: isForceRollback
+        in: query
+        description: Force rollback without checking current owner or detached state.
+        schema:
+          type: boolean
+          default: false
+        required: false
+    responses:
+      '200':
+        description: Successfully rolled back detach universe operation
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: RollbackDetach
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: update
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2025.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/attach':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+  post:
+    operationId: attachUniverse
+    summary: Attach universe
+    description: Import universe metadata to (destination) YBA using a given tgz file
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/AttachUniverseReq.yaml"
+    responses:
+      '200':
+        description: Successfully attached universe.
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: Attach
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: create
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-multipart: true
+    x-yba-api-since: 2025.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/attach-detach-metadata':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+  delete:
+    operationId: deleteAttachDetachMetadata
+    summary: Delete attach/detach metadata
+    description: Delete metadata of a universe from (source) YBA
+    tags:
+      - Universe
+    responses:
+      '200':
+        description: Successfully deleted attach/detach metadata of universe
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: DeleteAttachDetachMetadata
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: read
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2025.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/query-log-config':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: configureQueryLogging
+    summary: Configure Query Log for YugabyteDB Universe
+    description: |
+      Use the POST /customers/{cUUID}/universes/{uniUUID}/export-telemetry-configs API instead.
+      Configure Query Log for a YugabyteDB Universe.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseQueryLogsExportReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: ModifyQueryLogging
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2025.2.0.0
+    x-yba-api-visibility: internal
+'/customers/{cUUID}/universes/{uniUUID}/metrics-export-config':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+  post:
+    operationId: configureMetricsExport
+    summary: Configure metrics export - deprecated
+    description: |
+      Use the POST /customers/{cUUID}/universes/{uniUUID}/export-telemetry-configs API instead.
+      Configure metrics export from a universe to a metrics export telemetry provider.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/ConfigureMetricsExportReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: ConfigureMetricsExport
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2026.1.2.0
+    x-yba-api-visibility: deprecated
+'/customers/{cUUID}/universes/{uniUUID}/export-telemetry-configs':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+  post:
+    operationId: configureExportTelemetryConfig
+    summary: Configure export telemetry configs (unified API)
+    description: |
+      Configure all telemetry export configs (audit logs, query logs, metrics) for a universe
+      in a single idempotent API. Replaces the separate audit_log_config, query-log-config,
+      and metrics-export-config APIs.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/ExportTelemetryConfigReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: ConfigureExportTelemetryConfig
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2026.1.2.0
+    x-yba-api-visibility: preview
+  get:
+    operationId: getExportTelemetryConfig
+    summary: Get configured export telemetry configs for a universe
+    description: |
+      Returns the currently configured telemetry export configs (audit logs, query logs,
+      metrics) for a universe. A null sub-config indicates that export is disabled.
+    tags:
+      - Universe
+    responses:
+      '200':
+        $ref: "../components/responses/ExportTelemetryConfigResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: READ
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-since: 2026.1.2.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/operator-import':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+  post:
+    operationId: operatorImportUniverse
+    summary: Import universe to operator
+    description: Import universe to operator
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseOperatorImportReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: OperatorImportUniverse
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: UNIVERSES
+          sourceType: ENDPOINT
+        checkOnlyPermission: false
+    x-yba-api-since: 2025.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/cross-cloud-federation':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+  post:
+    operationId: manageCrossCloudFederation
+    summary: Enable or disable cross-cloud federated IAM on a universe
+    description: 'Configures (enable) or tears down (disable) cross-cloud federated IAM on all nodes of an existing universe. On enable, the universe''s provider must have federated IAM enabled with an audience set.'
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseCrossCloudFederationReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: ManageCrossCloudFederation
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: UNIVERSES
+          sourceType: ENDPOINT
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2026.1.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/operator-import/precheck':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+  post:
+    operationId: operatorImportUniversePrecheck
+    summary: Precheck universe import to operator
+    description: Run precheck to ensure the universe can be imported to the operator
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseOperatorImportReq.yaml"
+    responses:
+      '200':
+        description: Successfully prechecked universe import to operator.
+      '400':
+        description: Universe and its related resources are not in a valid state to be imported to the operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: UNIVERSES
+          sourceType: ENDPOINT
+        checkOnlyPermission: false
+    x-yba-api-since: 2025.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/run-script':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+  post:
+    operationId: runScript
+    summary: Run a script on database nodes
+    description: |
+      Execute a bash script on one or more nodes in the universe. The script can be provided
+      inline as content or as a path to a file on the YugabyteDB Anywhere node. Results including stdout,
+      stderr, and exit codes are returned for each node.
+
+      This API requires the runtime configuration `yb.node_script.enabled` to be set to true
+      for the universe.
+
+      **Important**: Scripts are executed remotely on database nodes via SSH or Node Agent. Once a
+      script starts executing on a node, it cannot be cancelled remotely. If this API times out or
+      fails while waiting for results, scripts that have already started may continue running on
+      the remote nodes until completion. For this reason, scripts should ideally be:
+      - **Short-lived**: Avoid long-running operations
+      - **Idempotent**: Safe to run multiple times if retried
+      - **Self-terminating**: Include appropriate timeouts within the script itself
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/RunScriptReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/RunScriptResp.yaml"
+      '400':
+        description: Invalid input or feature not enabled
+      '403':
+        description: 'Feature not enabled for this universe, or resource is controlled by the Kubernetes operator'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: TROUBLESHOOT
+        resourceLocation:
+          path: UNIVERSES
+          sourceType: ENDPOINT
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2026.1.0.0
+    x-yba-api-visibility: internal
+'/customers/{cUUID}/universes/{uniUUID}/file-collections':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+  post:
+    operationId: createFileCollection
+    summary: Collect files from database nodes
+    description: |
+      Collect specified files from one or more nodes in the universe. Files can be collected
+      by specifying individual file paths or directory paths. The files are packaged into a
+      tar.gz archive on each database node.
+
+      This API requires the runtime configuration `yb.node_script.enabled` to be set to true
+      for the universe.
+
+      **Important**: The response includes `collection_uuid` which can be used with the
+      download and cleanup endpoints. The tar files are stored on the database nodes and
+      can be downloaded using GET /file-collections/{collectionUUID}/download.
+
+      **Security**: This API is restricted to localhost access only. It can only be called from
+      the same machine where YugabyteDB Anywhere is running.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/CollectFilesReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/CollectFilesResp.yaml"
+      '400':
+        description: Invalid input or feature not enabled
+      '403':
+        description: 'Feature not enabled for this universe or not accessed from localhost, or resource is controlled by the Kubernetes operator'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: CreateFileCollection
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: TROUBLESHOOT
+        resourceLocation:
+          path: UNIVERSES
+          sourceType: ENDPOINT
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2026.1.0.0
+    x-yba-api-visibility: internal
+'/customers/{cUUID}/universes/{uniUUID}/file-collections/{collectionUUID}/download':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+    - name: collectionUUID
+      in: path
+      description: Collection UUID returned by create file collection API
+      schema:
+        type: string
+        format: uuid
+      required: true
+  get:
+    operationId: downloadFileCollection
+    summary: Download collected files
+    description: |
+      Download previously collected files from database nodes. Use the collection_uuid
+      returned by the create file collection API (POST /file-collections) to identify
+      which files to download.
+
+      This API downloads the tar.gz archives from each database node and streams them
+      back to the client as a combined archive.
+
+      **Note**: By default, this API does NOT have localhost restriction and can be
+      called from any authorized client. However, if cleanup_db_nodes_after=true is specified,
+      localhost restriction applies since it modifies files on database nodes.
+    tags:
+      - Universe
+    parameters:
+      - name: cleanup_db_nodes_after
+        in: query
+        description: |
+          If true, automatically delete the collected files from DB nodes after successful download.
+          This is equivalent to calling DELETE /file-collections/{collectionUUID} with
+          delete_from_db_nodes=true after the download completes.
+          Default is false (files remain on DB nodes until explicitly deleted).
+          **Security**: When this is set to true, localhost restriction applies.
+        schema:
+          type: boolean
+          default: false
+        required: false
+    responses:
+      '200':
+        description: Binary tar.gz archive containing all collected files
+        content:
+          application/gzip:
+            schema:
+              type: string
+              format: binary
+      '400':
+        description: Collection not found or already cleaned up
+      '403':
+        description: 'Feature not enabled for this universe, or cleanup_db_nodes_after=true but not accessed from localhost, or resource is controlled by the Kubernetes operator'
+      '404':
+        description: Collection not found
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: DownloadFileCollection
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: DEBUG
+        resourceLocation:
+          path: UNIVERSES
+          sourceType: ENDPOINT
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2026.1.0.0
+    x-yba-api-visibility: internal
+'/customers/{cUUID}/universes/{uniUUID}/file-collections/{collectionUUID}':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      required: true
+    - name: collectionUUID
+      in: path
+      description: Collection UUID returned by create file collection API
+      schema:
+        type: string
+        format: uuid
+      required: true
+  delete:
+    operationId: deleteFileCollection
+    summary: Delete collected files from database nodes and/or YBA
+    description: |
+      Delete tar archives created by the create file collection API. By default, this only
+      deletes files from DB nodes. Use `delete_from_yba=true` to also remove downloaded
+      files from YBA local storage.
+
+      Use this API when you are done downloading the collected files and want to free up
+      disk space on the database nodes and/or YBA server.
+
+      **Security**: This API can only be called from localhost (the YBA server itself).
+      This restriction exists because it modifies files on database nodes.
+    tags:
+      - Universe
+    parameters:
+      - name: delete_from_db_nodes
+        in: query
+        description: Whether to delete tar files from database nodes
+        schema:
+          type: boolean
+          default: true
+        required: false
+      - name: delete_from_yba
+        in: query
+        description: Whether to delete downloaded files from YBA local storage
+        schema:
+          type: boolean
+          default: false
+        required: false
+    responses:
+      '200':
+        $ref: "../components/responses/CleanupCollectionResp.yaml"
+      '400':
+        description: Collection not found or already cleaned up
+      '403':
+        description: 'API not called from localhost or feature not enabled, or resource is controlled by the Kubernetes operator'
+      '404':
+        description: Collection not found
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: DeleteFileCollection
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: TROUBLESHOOT
+        resourceLocation:
+          path: UNIVERSES
+          sourceType: ENDPOINT
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2026.1.0.0
+    x-yba-api-visibility: internal
+'/customers/{cUUID}/universes/{uniUUID}/proxy-config':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: updateProxyConfig
+    summary: Update proxy configuration
+    description: |
+      Queues a task to update HTTP/HTTPS proxy settings for nodes in the universe.
+      Supports universe-level proxy_config and per-availability-zone overrides via
+      az_networking.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseUpdateProxyConfigReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '404':
+        description: Customer or Universe or Cluster not found
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: UpdateProxyConfig
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2026.1.2.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/resize-nodes':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: resizeNodes
+    summary: Resize nodes in YBDB Universe.
+    description: |
+      Update the nodes' size. Size can include the instance type and number/size of disks, in
+      addition to updating related gflags and cgroups to match the resize.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseResizeNodesReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: ResizeNode
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2024.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/validate-kubernetes-overrides':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: validateKubernetesOverrides
+    summary: Validate Kubernetes Helm Overrides
+    description: |
+      Validate the kubernetes helm override values for universe.
+      See https://github.com/yugabyte/charts/blob/master/stable/yugabyte/values.yaml for possible
+      override options.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseValidateKubernetesOverridesReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/YBAValidationResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-since: 2026.1.2.0
+    x-yba-api-visibility: internal
+'/customers/{cUUID}/universes/{uniUUID}/check-resize-capabilities':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: checkResizeOptions
+    summary: Check available resize options for cluster node settings
+    description: |
+      Given proposed node settings for a cluster, returns which operations can be used to apply
+      them. Possible values are FULL_MOVE (edit universe with full node replacement),
+      SMART_RESIZE (in-place instance resize in rolling fashion)
+      and SMART_RESIZE_NON_RESTART (in-place disk update without restart).
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/CheckResizeOptionsReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/CheckResizeOptionsResponse.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: READ
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/vm-image':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: editVMImage
+    summary: Edit VM images for nodes.
+    description: Queues a task to edit VM images of a universe nodes
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseVMImageUpgradeReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: Invalid input
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: UpgradeVmImage
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/users':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: createUser
+    summary: Add a user
+    description: 'Adds a local user with a system role to the customer. SuperAdmin users can''t be created this way. With generate_api_token, the response also carries an API token for the new user.'
+    tags:
+      - User
+    requestBody:
+      $ref: "../components/requestBodies/UserCreateReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/UserCreationResp.yaml"
+      '400':
+        description: 'Invalid input, such as an invalid email, a missing role, the SuperAdmin role, or a password that violates the password policy'
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer (including a customer that doesn''t exist), or the caller''s role has no create permission on users'
+      '409':
+        description: 'A user with this email already exists, or OIDC SSO creates users automatically on this YBA'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      auditTargetType: User
+      auditTargetId: obj.getUser().getInfo().getUuid().toString()
+      auditActionType: Create
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: user
+          action: create
+        resourceLocation:
+          path: users
+          sourceType: endpoint
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+/yba-info:
+  get:
+    operationId: GetYBAInstanceInfo
+    summary: Get YBAInstance info
+    description: Get YBA Instance info
+    tags:
+      - YBA Instance
+    responses:
+      '200':
+        description: successful operation
+        $ref: "../components/responses/YBAInfoResp.yaml"
+      '400':
+        description: Client Error
+      '500':
+        description: Server Error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      noAuthz: true
+    x-yba-api-since: 2025.2.0.0
+    x-yba-api-visibility: internal

@@ -1,0 +1,18 @@
+# third-party-extensions/postgresql_anonymizer/tests/yb_schedule_1
+#
+####################################################################################################
+# postgresql_anonymizer Extension Testsuite
+####################################################################################################
+test: yb.port.initialize
+test: yb.port.anon_catalog
+test: yb.port.catalog_views
+test: yb.port.copy
+test: yb.port.test_custom_values
+test: yb.port.destruction
+test: yb.port.detection
+test: yb.port.drop_objects
+test: yb.port.dropped_columns
+test: yb.port.dummy
+test: yb.port.elevation_via_operator
+test: yb.port.faking
+test: yb.port.foreign_keys

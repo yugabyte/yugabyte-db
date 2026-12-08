@@ -1,0 +1,9 @@
+    {
+        "hideGenerationTimestamp": "true",
+        "packageName": "v1",
+        "structPrefix": "true",
+        "isGoSubmodule": "true",
+        "gitHost": "github.com",
+        "gitUserId": "yugabyte",
+        "gitRepoId": "platform-go-client"
+    }

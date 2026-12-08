@@ -1,0 +1,28 @@
+title: ClusterInfo
+description: Universe Cluster Info. Part of the Response payload UniverseInfo that describes system generated properties of a Cluster.
+type: object
+properties:
+  uuid:
+    description: cluster uuid
+    type: string
+    format: uuid
+    example: 19ebde21-d537-47dc-8fab-3edc243c6f68
+  geo_partitioned:
+    description: Whether universe is treated as geo partitioned (i.e. tablespaces are created).
+    type: boolean
+    example: false
+    x-yba-api-visibility: internal
+  spot_price:
+    description: TBD
+    type: number
+    format: double
+    example: 12.3
+    x-yba-api-visibility: internal
+  load_balancers:
+    description: The load balancers that YBA manages for this cluster.
+    type: array
+    items:
+      $ref: "./ManagedLoadBalancerInfo.yaml"
+    readOnly: true
+    x-yba-api-since: 2.31.0.0
+    x-yba-api-visibility: preview

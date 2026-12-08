@@ -1,0 +1,17 @@
+.DS_Store
+.idea/
+target/
+*.iml
+**/*.rs.bk
+*.o
+*.so
+*.a
+cmake*/
+.direnv
+pgrx-examples/*/target
+/bin
+rustup-init.sh
+.claude/
+.codex/
+.agents/
+tmp/

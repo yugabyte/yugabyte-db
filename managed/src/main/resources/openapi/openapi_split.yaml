@@ -1,0 +1,85 @@
+openapi: 3.0.0
+info:
+  title: YugabyteDB Anywhere V2 APIs
+  description: An improved set of APIs for managing YugabyteDB Anywhere
+  contact:
+    name: YugabyteDB Anywhere Support
+    url: 'https://docs.yugabyte.com'
+    email: support@yugabyte.com
+  license:
+    name: Polyform Free Trial License 1.0.0
+    url: 'https://github.com/yugabyte/yugabyte-db/blob/master/licenses/POLYFORM-FREE-TRIAL-LICENSE-1.0.0.txt'
+  version: v2
+servers:
+  - description: API endpoint of YBA server
+    url: '{protocol}://{host_port}/api/v2'
+    variables:
+      protocol:
+        enum:
+          - http
+          - https
+        default: http
+      host_port:
+        default: 'localhost:9000'
+tags:
+  - name: Authentication
+    description: Authentication operations on YBA
+  - name: Backup Schedule
+    description: Scheduled universe backups
+  - name: Backup and Restore
+    description: Operations related to universe backup and restore
+  - name: Certificate
+    description: Certificate management
+  - name: Continuous Backup
+    description: CRUD operations for Continuous YBA Backups
+  - name: Customer
+    description: Customer management
+  - name: Customer Configuration
+    description: Customer configuration management
+  - name: Disaster Recovery
+    description: Disaster recovery configuration management
+  - name: Encryption at rest
+    description: Encryption at rest management
+  - name: Image Bundle
+    description: Image bundle management
+  - name: Isolated Backup
+    description: Isolated backup/restore of YBA to local filesystem
+  - name: Job Scheduler
+    description: Job Scheduler
+  - name: Metrics
+    description: CRUD operations for YBA metrics
+  - name: Node Agent
+    description: Node agent operations
+  - name: PITR
+    description: Point-in-time recovery configuration management
+  - name: Perf Advisor Endpoint
+    description: CRUD operations for external Perf Advisor destinations
+  - name: Session
+    description: Session management
+  - name: Storage Config
+    description: Backup storage configuration management
+  - name: Support Bundle
+    description: Support bundle management for universes
+  - name: Task
+    description: Customer task management
+  - name: Telemetry Provider
+    description: Operations for Telemetry Providers
+  - name: Universe
+    description: CRUD operations for a Universe
+  - name: User
+    description: User management
+  - name: YBA Instance
+    description: YBA Instance operations
+paths:
+  $ref: "paths/_index.yaml"
+components:
+  securitySchemes:
+    apiKeyAuth:
+      type: apiKey
+      name: X-AUTH-YW-API-TOKEN
+      in: header
+    authTokenAuth:
+      type: apiKey
+      name: X-AUTH-TOKEN
+      in: header
+      description: Session token returned by login

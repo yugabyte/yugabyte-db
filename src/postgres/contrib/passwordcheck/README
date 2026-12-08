@@ -1,0 +1,76 @@
+passwordcheck_extra
+===================
+
+Development
+-----------
+
+passwordcheck_extra is a fork of passwordcheck, contrib module to check
+a password quality using a fork of PostgreSQL core.
+
+There are two ways to compile and install the code:
+1) Copy it as contrib/passwordcheck_extra in PostgreSQL code and use the
+following command:
+make install
+2) Include PostgreSQL libraries in LD_LIBRARY_PATH and use the following
+command:
+make USE_PGXS=1
+make USE_PGXS=1 install
+
+Regression tests can be run as follows:
+1) Module copied in contrib of PostgreSQL:
+make check
+make installcheck # Run on existing server
+2) Module managed independently, needs a server already running.
+make installcheck USE_PGXS=1 # Run on existing server
+
+In order to install it, install the library to server, add the following
+parameter value to postgresql.conf and restart server.
+shared_preload_libraries = '$libdir/passwordcheck'
+
+Features
+--------
+
+This module strengthens the minimum password requirement it should have
+at creation with a user-defined policy:
+- passwordcheck.special_chars, to define a list of special characters
+  with the password needing at least one. Default is "!@#$%^&*()_+{}|<>?=".
+- passwordcheck.restrict_lower, to enforce the use of at least one
+  lower-case character.
+- passwordcheck.restrict_upper, to enforce the use of at least one
+  upper-case character.
+- passwordcheck.restrict_numbers, to enforce the use of at least
+  one number.
+- passwordcheck.restrict_special, to enforce the use of at least
+  one special character listed in \"passwordcheck.special_chars\".
+- passwordcheck.minimum_length, minimum length of password allowed.
+  Default is 8, which likely sucks.
+- passwordcheck.maximum_length, maximum length of password allowed.
+  Default is 15, which definitely sucks, but it is useful for tests.
+
+YB note:
+passwordcheck has been replaced by passwordcheck_extra.
+However the name of the plugin continues to be passwordcheck because the team
+decided that it will be confusing to have two plugins for the same function.
+
+This directory is pg_plugins' passwordcheck_extra at the commit recorded for
+it in src/lint/upstream_repositories.csv, with these changes:
+
+* passwordcheck.c is a symlink to passwordcheck_extra.c.
+* All occurrences of "_extra" are removed, as the name of the plugin is
+  unchanged. The module's GUCs are therefore passwordcheck.* (not
+  passwordcheck_extra.*), and the module reserves the "passwordcheck" GUC
+  prefix, as upstream PG's passwordcheck does.
+* Other YB changes to passwordcheck_extra.c are marked with "YB" comments.
+* Tests from upstream PG's passwordcheck (with some changes) and
+  passwordcheck_extra are also run.
+
+To update from pg_plugins, apply its changes since the recorded commit with
+the changes above, and update the commit in src/lint/upstream_repositories.csv.
+
+Because passwordcheck.c is a symlink, a PG merge cannot apply upstream PG's
+passwordcheck.c changes to this module. Review them by hand. Apply a change to
+passwordcheck_extra.c only if it applies to this module, such as an interface
+or build change, or a message about a check this module also makes, and mark
+it with a "YB" comment, as for any YB change to upstream code. Do not add
+settings that duplicate this module's own, such as PG's
+passwordcheck.min_password_length.

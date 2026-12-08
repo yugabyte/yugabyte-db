@@ -1,0 +1,55 @@
+---
+
+stages:
+  - lint
+  - build
+  - test
+  - deploy
+  - release
+
+image: postgres:14
+
+
+# Prevent Gitlab-CI from launching 2 pipelines for each MR#
+# https://docs.gitlab.com/ee/ci/yaml/workflow.html#switch-between-branch-pipelines-and-merge-request-pipelines
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+include:
+  - local: .gitlab/job_templates/audit.yml
+  - local: .gitlab/job_templates/doc.yml
+  - local: .gitlab/job_templates/smoke_tests.yml
+  ## Default PG version is ALWAYS built and tested
+  - local: .gitlab/job_templates/build_and_test_pgver.yml
+    inputs:
+      always: 'yes'   # this is a string not a boolean
+      pgver: pg14
+  ## Other PG versions are built and tested only on the `main` branch
+  - local: .gitlab/job_templates/build_and_test_pgver.yml
+    inputs:
+      pgver: pg15
+  - local: .gitlab/job_templates/build_and_test_pgver.yml
+    inputs:
+      pgver: pg16
+  - local: .gitlab/job_templates/build_and_test_pgver.yml
+    inputs:
+      pgver: pg17
+  - local: .gitlab/job_templates/build_and_test_pgver.yml
+    inputs:
+      pgver: pg18
+  ## automatic SAST from Gitlab.com
+  - template: Security/SAST.gitlab-ci.yml
+  ## Tests coverage
+  - local: .gitlab/job_templates/coverage.yml
+    inputs:
+      pgver: pg17
+  ## Dalibo Specific jobs
+  - local: dalibo/.gitlab-ci.yml
+    rules:
+      - exists:
+          - dalibo/.gitlab-ci.yml

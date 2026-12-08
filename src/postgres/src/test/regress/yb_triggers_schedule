@@ -1,0 +1,14 @@
+# src/test/regress/yb_triggers_schedule
+#
+####################################################################################################
+# Triggers Testsuites
+####################################################################################################
+# Dependency for `yb.port.triggers`
+test: yb.port.test_setup
+
+test: yb.port.triggers
+test: yb.orig.triggers
+test: yb.orig.transition_tables
+test: yb.port.event_trigger
+test: yb.orig.event_trigger_login
+test: yb.orig.event_trigger

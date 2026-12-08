@@ -1,0 +1,25 @@
+title: ClusterNetworkingSpec
+description: The network settings configured at top-level are uniform settings for both tserver and master nodes. Granular settings for tserver and master (honoured if dedicated_nodes is true or this is k8s cluster) are available for certain network settings. Granular settings can also be overridden per Availability Zone. Part of ClusterSpec.
+type: object
+allOf:
+  - $ref: "./AvailabilityZoneNetworking.yaml"
+  - properties:
+      enable_exposing_service:
+        description: Whether to create a load balancer service for this cluster. Defaults to NONE.
+        default: NONE
+        allOf:
+          - $ref: "./ExposingServiceState.yaml"
+      enable_lb:
+        description: Create target groups if enabled. Used by YBM.
+        type: boolean
+        example: false
+        x-yba-api-visibility: internal
+      managed_load_balancer:
+        description: 'Load balancers that YBA creates, manages and deletes. Set it when the universe is created, or turn it on or off later with an edit of the universe. Do not combine with enable_lb.'
+        $ref: "./ManagedLoadBalancerSpec.yaml"
+        x-yba-api-since: 2.31.0.0
+        x-yba-api-visibility: preview
+      az_networking:
+        description: Granular network settings overridden per Availability Zone identified by AZ uuid.
+        additionalProperties:
+          $ref: "./AvailabilityZoneNetworking.yaml"

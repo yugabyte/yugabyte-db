@@ -1,0 +1,850 @@
+# Russian message translation file for pg_waldump
+# Copyright (C) 2017 PostgreSQL Global Development Group
+# This file is distributed under the same license as the PostgreSQL package.
+# SPDX-FileCopyrightText: 2017, 2018, 2019, 2020, 2022, 2023, 2024, 2025, 2026 Alexander Lakhin <a.lakhin@postgrespro.ru>
+msgid ""
+msgstr ""
+"Project-Id-Version: pg_waldump (PostgreSQL) 10\n"
+"Report-Msgid-Bugs-To: pgsql-bugs@lists.postgresql.org\n"
+"POT-Creation-Date: 2026-11-07 09:43+0200\n"
+"PO-Revision-Date: 2026-10-11 11:41+0300\n"
+"Last-Translator: Alexander Lakhin <exclusion@gmail.com>\n"
+"Language-Team: Russian <pgsql-ru-general@postgresql.org>\n"
+"Language: ru\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && "
+"n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
+
+#: ../../../src/common/logging.c:293 ../../../src/common/logging.c:295
+#, c-format
+msgid "error: "
+msgstr "ошибка: "
+
+#: ../../../src/common/logging.c:302 ../../../src/common/logging.c:304
+#, c-format
+msgid "warning: "
+msgstr "предупреждение: "
+
+#: ../../../src/common/logging.c:315 ../../../src/common/logging.c:317
+#, c-format
+msgid "detail: "
+msgstr "подробности: "
+
+#: ../../../src/common/logging.c:324 ../../../src/common/logging.c:326
+#, c-format
+msgid "hint: "
+msgstr "подсказка: "
+
+#: ../../common/fe_memutils.c:41 ../../common/fe_memutils.c:81
+#: ../../common/fe_memutils.c:104 ../../common/fe_memutils.c:167
+#, c-format
+msgid "out of memory\n"
+msgstr "нехватка памяти\n"
+
+#: ../../common/fe_memutils.c:98 ../../common/fe_memutils.c:159
+#, c-format
+msgid "cannot duplicate null pointer (internal error)\n"
+msgstr "попытка дублирования нулевого указателя (внутренняя ошибка)\n"
+
+#: ../../common/fe_memutils.c:209
+#, c-format
+msgid "invalid memory allocation request size %zu + %zu\n"
+msgstr "недопустимый размер в запросе на выделение памяти: %zu + %zu\n"
+
+#: ../../common/fe_memutils.c:228
+#, c-format
+msgid "invalid memory allocation request size %zu * %zu\n"
+msgstr "недопустимый размер в запросе на выделение памяти: %zu * %zu\n"
+
+#: ../../common/file_utils.c:69 ../../common/file_utils.c:370
+#: ../../common/file_utils.c:428 ../../common/file_utils.c:502 pg_waldump.c:193
+#: pg_waldump.c:648
+#, c-format
+msgid "could not open file \"%s\": %m"
+msgstr "не удалось открыть файл \"%s\": %m"
+
+#: ../../common/file_utils.c:75
+#, c-format
+msgid "could not synchronize file system for file \"%s\": %m"
+msgstr "не удалось синхронизировать с ФС файл \"%s\": %m"
+
+#: ../../common/file_utils.c:123 ../../common/file_utils.c:588
+#, c-format
+msgid "could not stat file \"%s\": %m"
+msgstr "не удалось получить информацию о файле \"%s\": %m"
+
+#: ../../common/file_utils.c:133 ../../common/file_utils.c:243
+#, c-format
+msgid "this build does not support sync method \"%s\""
+msgstr "эта сборка программы не поддерживает метод синхронизации \"%s\""
+
+#: ../../common/file_utils.c:156 ../../common/file_utils.c:304
+#: pg_waldump.c:1252 pg_waldump.c:1286
+#, c-format
+msgid "could not open directory \"%s\": %m"
+msgstr "не удалось открыть каталог \"%s\": %m"
+
+#: ../../common/file_utils.c:174 ../../common/file_utils.c:338
+#, c-format
+msgid "could not read directory \"%s\": %m"
+msgstr "не удалось прочитать каталог \"%s\": %m"
+
+#: ../../common/file_utils.c:440 ../../common/file_utils.c:510
+#, c-format
+msgid "could not fsync file \"%s\": %m"
+msgstr "не удалось синхронизировать с ФС файл \"%s\": %m"
+
+#: ../../common/file_utils.c:520
+#, c-format
+msgid "could not rename file \"%s\" to \"%s\": %m"
+msgstr "не удалось переименовать файл \"%s\" в \"%s\": %m"
+
+#: archive_waldump.c:143 pg_waldump.c:1300 pg_waldump.c:1330
+#, c-format
+msgid "could not open file \"%s\""
+msgstr "не удалось открыть файл \"%s\""
+
+#: archive_waldump.c:188
+#, c-format
+msgid "could not find WAL in archive \"%s\""
+msgstr "не удалось найти WAL в архиве \"%s\""
+
+#: archive_waldump.c:205
+#, c-format
+msgid "invalid WAL segment size in WAL file from archive \"%s\" (%u byte)"
+msgid_plural ""
+"invalid WAL segment size in WAL file from archive \"%s\" (%u bytes)"
+msgstr[0] ""
+"WAL-файл \"%s\" из архива содержит неверный размер сегмента WAL (%u байт)"
+msgstr[1] ""
+"WAL-файл \"%s\" из архива содержит неверный размер сегмента WAL (%u байта)"
+msgstr[2] ""
+"WAL-файл \"%s\" из архива содержит неверный размер сегмента WAL (%u байт)"
+
+#: archive_waldump.c:209 pg_waldump.c:252
+#, c-format
+msgid "The WAL segment size must be a power of two between 1 MB and 1 GB."
+msgstr ""
+"Размер сегмента WAL должен задаваться степенью 2 в интервале от 1 МБ до 1 ГБ."
+
+#: archive_waldump.c:291 pg_waldump.c:654
+#, c-format
+msgid "could not close file \"%s\": %m"
+msgstr "не удалось закрыть файл \"%s\": %m"
+
+#: archive_waldump.c:367
+#, c-format
+msgid ""
+"WAL segment \"%s\" in archive \"%s\" is too short: read %zu of %zu bytes"
+msgstr ""
+"сегмент WAL \"%s\" в архиве \"%s\" слишком мал: прочитано %zu из %zu байт"
+
+#: archive_waldump.c:371
+#, c-format
+msgid ""
+"unexpected end of archive \"%s\" while reading \"%s\": read %zu of %zu bytes"
+msgstr ""
+"неожиданный конец архива \"%s\" при чтении \"%s\": прочитано %zu из %zu байт"
+
+#: archive_waldump.c:503
+#, c-format
+msgid "could not close file \"%s/%s\": %m"
+msgstr "не удалось закрыть файл \"%s/%s\": %m"
+
+#: archive_waldump.c:516
+#, c-format
+msgid "could not find WAL \"%s\" in archive \"%s\""
+msgstr "не удалось найти WAL \"%s\" в архиве \"%s\""
+
+#: archive_waldump.c:548 pg_waldump.c:259
+#, c-format
+msgid "could not read file \"%s\": %m"
+msgstr "не удалось прочитать файл \"%s\": %m"
+
+#: archive_waldump.c:595 pg_waldump.c:131
+#, c-format
+msgid "could not create directory \"%s\": %m"
+msgstr "не удалось создать каталог \"%s\": %m"
+
+#: archive_waldump.c:622
+#, c-format
+msgid "could not create file \"%s\": %m"
+msgstr "не удалось создать файл \"%s\": %m"
+
+#: archive_waldump.c:626
+#, c-format
+msgid "could not set permissions on file \"%s\": %m"
+msgstr "не удалось установить права доступа для файла \"%s\": %m"
+
+#: archive_waldump.c:651
+#, c-format
+msgid "could not write to file \"%s/%s\": %m"
+msgstr "не удалось записать в файл \"%s/%s\": %m"
+
+#: archive_waldump.c:743
+#, c-format
+msgid "ignoring duplicate WAL \"%s\" found in archive \"%s\""
+msgstr "игнорируется повторяющийся WAL \"%s\", найденный в архиве \"%s\""
+
+#: archive_waldump.c:779
+#, c-format
+msgid "unexpected state while parsing tar file"
+msgstr "неожиданное состояние при разборе tar-файла"
+
+#: pg_waldump.c:140
+#, c-format
+msgid "directory \"%s\" exists but is not empty"
+msgstr "каталог \"%s\" существует, но он не пуст"
+
+#: pg_waldump.c:144
+#, c-format
+msgid "could not access directory \"%s\": %m"
+msgstr "ошибка при обращении к каталогу \"%s\": %m"
+
+#: pg_waldump.c:248
+#, c-format
+msgid "invalid WAL segment size in WAL file \"%s\" (%u byte)"
+msgid_plural "invalid WAL segment size in WAL file \"%s\" (%u bytes)"
+msgstr[0] "WAL-файл \"%s\" содержит неверный размер сегмента WAL (%u байт)"
+msgstr[1] "WAL-файл \"%s\" содержит неверный размер сегмента WAL (%u байта)"
+msgstr[2] "WAL-файл \"%s\" содержит неверный размер сегмента WAL (%u байт)"
+
+#: pg_waldump.c:262
+#, c-format
+msgid "could not read file \"%s\": read %d of %d"
+msgstr "не удалось прочитать файл \"%s\" (прочитано байт: %d из %d)"
+
+#: pg_waldump.c:324
+#, c-format
+msgid "could not locate WAL file \"%s\""
+msgstr "не удалось найти файл WAL \"%s\""
+
+#: pg_waldump.c:326
+#, c-format
+msgid "could not find any WAL file"
+msgstr "не удалось найти ни одного файла WAL"
+
+#: pg_waldump.c:393
+#, c-format
+msgid "could not find file \"%s\": %m"
+msgstr "не удалось найти файл \"%s\": %m"
+
+#: pg_waldump.c:433
+#, c-format
+msgid "could not read from file \"%s\", offset %d: %m"
+msgstr "не удалось прочитать файл \"%s\" по смещению %d: %m"
+
+#: pg_waldump.c:437
+#, c-format
+msgid "could not read from file \"%s\", offset %d: read %d of %d"
+msgstr ""
+"не удалось прочитать файл \"%s\" по смещению %d (прочитано байт: %d из %d)"
+
+#: pg_waldump.c:631
+#, c-format
+msgid "%s"
+msgstr "%s"
+
+#: pg_waldump.c:639
+#, c-format
+msgid "invalid fork number: %u"
+msgstr "неверный номер слоя: %u"
+
+#: pg_waldump.c:651
+#, c-format
+msgid "could not write file \"%s\": %m"
+msgstr "не удалось записать файл \"%s\": %m"
+
+#: pg_waldump.c:895
+#, c-format
+msgid ""
+"%s decodes and displays PostgreSQL write-ahead logs for debugging.\n"
+"\n"
+msgstr ""
+"%s декодирует и показывает журналы предзаписи PostgreSQL для целей отладки.\n"
+"\n"
+
+#: pg_waldump.c:897
+#, c-format
+msgid "Usage:\n"
+msgstr "Использование:\n"
+
+#: pg_waldump.c:898
+#, c-format
+msgid "  %s [OPTION]... [STARTSEG [ENDSEG]]\n"
+msgstr "  %s [ПАРАМЕТР]... [НАЧАЛЬНЫЙ_СЕГМЕНТ [КОНЕЧНЫЙ_СЕГМЕНТ]]\n"
+
+#: pg_waldump.c:899
+#, c-format
+msgid ""
+"\n"
+"Options:\n"
+msgstr ""
+"\n"
+"Параметры:\n"
+
+#: pg_waldump.c:900
+#, c-format
+msgid ""
+"  -b, --bkp-details      output detailed information about backup blocks\n"
+msgstr ""
+"  -b, --bkp-details      вывести подробную информацию о копиях страниц\n"
+
+#: pg_waldump.c:901
+#, c-format
+msgid ""
+"  -B, --block=N          with --relation, only show records that modify "
+"block N\n"
+msgstr ""
+"  -B, --block=N          в сочетании с --relation указывает выводить только\n"
+"                         записи, в которых меняется блок N\n"
+
+# well-spelled: ПОЗЗАП
+#: pg_waldump.c:902
+#, c-format
+msgid "  -e, --end=RECPTR       stop reading at WAL location RECPTR\n"
+msgstr ""
+"  -e, --end=ПОЗЗАП       прекратить чтение в заданной позиции записи в WAL\n"
+
+#: pg_waldump.c:903
+#, c-format
+msgid "  -f, --follow           keep retrying after reaching end of WAL\n"
+msgstr ""
+"  -f, --follow           повторять попытки чтения по достижении конца WAL\n"
+
+# well-spelled: МНГР
+#: pg_waldump.c:904
+#, c-format
+msgid ""
+"  -F, --fork=FORK        only show records that modify blocks in fork FORK;\n"
+"                         valid names are main, fsm, vm, init\n"
+msgstr ""
+"  -F, --fork=СЛОЙ        выводить только записи, в которых меняются блоки в "
+"СЛОЕ\n"
+"                         с именем из списка: main, fsm, vm, init\n"
+
+#: pg_waldump.c:906
+#, c-format
+msgid "  -n, --limit=N          number of records to display\n"
+msgstr "  -n, --limit=N          число выводимых записей\n"
+
+# skip-rule: space-before-period
+#: pg_waldump.c:907
+#, c-format
+msgid ""
+"  -p, --path=PATH        a tar archive or a directory in which to find WAL "
+"segment files or\n"
+"                         a directory with a pg_wal subdirectory containing "
+"such files\n"
+"                         (default: current directory, ./pg_wal, $PGDATA/"
+"pg_wal)\n"
+msgstr ""
+"  -p, --path=ПУТЬ        tar-архив или каталог, где нужно искать файлы "
+"сегментов WAL,\n"
+"                         или каталог с подкаталогом pg_wal, содержащим такие "
+"файлы\n"
+"                         (по умолчанию: текущий каталог, ./pg_wal, $PGDATA/"
+"pg_wal)\n"
+
+#: pg_waldump.c:910
+#, c-format
+msgid "  -q, --quiet            do not print any output, except for errors\n"
+msgstr "  -q, --quiet            не выводить никаких сообщений, кроме ошибок\n"
+
+# well-spelled: МНГР
+#: pg_waldump.c:911
+#, c-format
+msgid ""
+"  -r, --rmgr=RMGR        only show records generated by resource manager "
+"RMGR;\n"
+"                         use --rmgr=list to list valid resource manager "
+"names\n"
+msgstr ""
+"  -r, --rmgr=МНГР        выводить записи только менеджера ресурсов МНГР;\n"
+"                         для просмотра списка доступных менеджеров ресурсов\n"
+"                         укажите --rmgr=list\n"
+
+#: pg_waldump.c:913
+#, c-format
+msgid ""
+"  -R, --relation=T/D/R   only show records that modify blocks in relation T/"
+"D/R\n"
+msgstr ""
+"  -R, --relation=T/D/R   выводить только записи, в которых меняются блоки\n"
+"                         в отношении T/D/R\n"
+
+# well-spelled: ПОЗЗАП
+#: pg_waldump.c:914
+#, c-format
+msgid "  -s, --start=RECPTR     start reading at WAL location RECPTR\n"
+msgstr ""
+"  -s, --start=ПОЗЗАП     начать чтение с заданной позиции записи в WAL\n"
+
+# well-spelled: ЛВР
+#: pg_waldump.c:915
+#, c-format
+msgid ""
+"  -t, --timeline=TLI     timeline from which to read WAL records\n"
+"                         (default: 1 or the value used in STARTSEG)\n"
+msgstr ""
+"  -t, --timeline=ЛВР     линия времени, записи которой будут прочитаны\n"
+"                         (по умолчанию: 1 или линия, определяемая "
+"аргументом\n"
+"                         НАЧАЛЬНЫЙ_СЕГМЕНТ)\n"
+
+#: pg_waldump.c:917
+#, c-format
+msgid "  -V, --version          output version information, then exit\n"
+msgstr "  -V, --version          показать версию и выйти\n"
+
+#: pg_waldump.c:918
+#, c-format
+msgid "  -w, --fullpage         only show records with a full page write\n"
+msgstr ""
+"  -w, --fullpage         выводить только записи, содержащие полные страницы\n"
+
+#: pg_waldump.c:919
+#, c-format
+msgid "  -x, --xid=XID          only show records with transaction ID XID\n"
+msgstr ""
+"  -x, --xid=XID          выводить только записи с заданным\n"
+"                         идентификатором транзакции\n"
+
+#: pg_waldump.c:920
+#, c-format
+msgid ""
+"  -z, --stats[=record]   show statistics instead of records\n"
+"                         (optionally, show per-record statistics)\n"
+msgstr ""
+"  -z, --stats[=record]   показывать статистику вместо записей\n"
+"                         (также возможно получить статистику по записям)\n"
+
+#: pg_waldump.c:922
+#, c-format
+msgid "  --save-fullpage=DIR    save full page images to DIR\n"
+msgstr ""
+"  --save-fullpage=ПУТЬ   записывать полные образы страниц в заданный "
+"каталог\n"
+
+#: pg_waldump.c:923
+#, c-format
+msgid "  -?, --help             show this help, then exit\n"
+msgstr "  -?, --help             показать эту справку и выйти\n"
+
+#: pg_waldump.c:924
+#, c-format
+msgid ""
+"\n"
+"Report bugs to <%s>.\n"
+msgstr ""
+"\n"
+"Об ошибках сообщайте по адресу <%s>.\n"
+
+#: pg_waldump.c:925
+#, c-format
+msgid "%s home page: <%s>\n"
+msgstr "Домашняя страница %s: <%s>\n"
+
+#: pg_waldump.c:1027
+#, c-format
+msgid "no arguments specified"
+msgstr "аргументы не указаны"
+
+#: pg_waldump.c:1043
+#, c-format
+msgid "invalid block number: \"%s\""
+msgstr "неверный номер блока: \"%s\""
+
+#: pg_waldump.c:1052 pg_waldump.c:1150
+#, c-format
+msgid "invalid WAL location: \"%s\""
+msgstr "неверная позиция в WAL: \"%s\""
+
+#: pg_waldump.c:1065
+#, c-format
+msgid "invalid fork name: \"%s\""
+msgstr "неверное имя слоя: \"%s\""
+
+#: pg_waldump.c:1073 pg_waldump.c:1176
+#, c-format
+msgid "invalid value \"%s\" for option %s"
+msgstr "неверное значение \"%s\" для параметра %s"
+
+#: pg_waldump.c:1104
+#, c-format
+msgid "custom resource manager \"%s\" does not exist"
+msgstr "пользовательский менеджер ресурсов \"%s\" не существует"
+
+#: pg_waldump.c:1125
+#, c-format
+msgid "resource manager \"%s\" does not exist"
+msgstr "менеджер ресурсов \"%s\" не существует"
+
+#: pg_waldump.c:1140
+#, c-format
+msgid "invalid relation specification: \"%s\""
+msgstr "неверное указание отношения: \"%s\""
+
+#: pg_waldump.c:1141
+#, c-format
+msgid "Expecting \"tablespace OID/database OID/relation filenode\"."
+msgstr ""
+"Ожидается \"OID табл. пространства/OID базы данных/файловый узел отношения\"."
+
+#: pg_waldump.c:1183
+#, c-format
+msgid "%s must be in range %u..%u"
+msgstr "значение %s должно быть в диапазоне %u..%u"
+
+#: pg_waldump.c:1198
+#, c-format
+msgid "invalid transaction ID specification: \"%s\""
+msgstr "неверное указание ID транзакции: \"%s\""
+
+#: pg_waldump.c:1213
+#, c-format
+msgid "unrecognized value for option %s: %s"
+msgstr "нераспознанное значение параметра %s: %s"
+
+#: pg_waldump.c:1230
+#, c-format
+msgid "option %s requires option %s to be specified"
+msgstr "параметр %s требует указания параметра %s"
+
+#: pg_waldump.c:1237
+#, c-format
+msgid "too many command-line arguments (first is \"%s\")"
+msgstr "слишком много аргументов командной строки (первый: \"%s\")"
+
+#: pg_waldump.c:1274
+#, c-format
+msgid ""
+"unnecessary command-line arguments specified with tar archive (first is "
+"\"%s\")"
+msgstr ""
+"лишние аргументы командной строки переданы с tar-архивом (первый: \"%s\")"
+
+#: pg_waldump.c:1310
+#, c-format
+msgid "start WAL location %X/%08X is not inside file \"%s\""
+msgstr "начальная позиция в WAL %X/%08X находится не в файле \"%s\""
+
+#: pg_waldump.c:1337
+#, c-format
+msgid "ENDSEG %s is before STARTSEG %s"
+msgstr "КОНЕЧНЫЙ_СЕГМЕНТ %s меньше, чем НАЧАЛЬНЫЙ_СЕГМЕНТ %s"
+
+#: pg_waldump.c:1351
+#, c-format
+msgid "end WAL location %X/%08X is not inside file \"%s\""
+msgstr "конечная позиция в WAL %X/%08X находится не в файле \"%s\""
+
+#: pg_waldump.c:1364
+#, c-format
+msgid "no start WAL location given"
+msgstr "начальная позиция в WAL не задана"
+
+#: pg_waldump.c:1371
+#, c-format
+msgid "--follow is not supported when reading from a tar archive"
+msgstr "--follow не поддерживается при чтении из tar-архива"
+
+#: pg_waldump.c:1409
+#, c-format
+msgid "out of memory while allocating a WAL reading processor"
+msgstr "не удалось выделить память для чтения WAL"
+
+#: pg_waldump.c:1425
+#, c-format
+msgid "could not find a valid record after %X/%08X: %s"
+msgstr "не удалось найти корректную запись после %X/%08X: %s"
+
+#: pg_waldump.c:1428
+#, c-format
+msgid "could not find a valid record after %X/%08X"
+msgstr "не удалось найти корректную запись после %X/%08X"
+
+#: pg_waldump.c:1439
+#, c-format
+msgid "first record is after %X/%08X, at %X/%08X, skipping over %u byte"
+msgid_plural ""
+"first record is after %X/%08X, at %X/%08X, skipping over %u bytes"
+msgstr[0] ""
+"первая запись обнаружена после %X/%08X, в позиции %X/%08X, пропускается %u "
+"байт"
+msgstr[1] ""
+"первая запись обнаружена после %X/%08X, в позиции %X/%08X, пропускается %u "
+"байта"
+msgstr[2] ""
+"первая запись обнаружена после %X/%08X, в позиции %X/%08X, пропускается %u "
+"байт"
+
+#: pg_waldump.c:1527
+#, c-format
+msgid "error in WAL record at %X/%08X: %s"
+msgstr "ошибка в записи WAL в позиции %X/%08X: %s"
+
+#: pg_waldump.c:1545
+#, c-format
+msgid "Try \"%s --help\" for more information."
+msgstr "Для дополнительной информации попробуйте \"%s --help\"."
+
+#: xlogreader.c:624
+#, c-format
+msgid "invalid record offset at %X/%08X: expected at least %u, got %u"
+msgstr ""
+"неверное смещение записи в позиции %X/%08X: ожидалось минимум %u, получено %u"
+
+#: xlogreader.c:633
+#, c-format
+msgid "contrecord is requested by %X/%08X"
+msgstr "в позиции %X/%08X запрошено продолжение записи"
+
+#: xlogreader.c:674 xlogreader.c:1149
+#, c-format
+msgid "invalid record length at %X/%08X: expected at least %u, got %u"
+msgstr ""
+"неверная длина записи в позиции %X/%08X: ожидалось минимум %u, получено %u"
+
+#: xlogreader.c:764
+#, c-format
+msgid "there is no contrecord flag at %X/%08X"
+msgstr "нет флага contrecord в позиции %X/%08X"
+
+#: xlogreader.c:777
+#, c-format
+msgid "invalid contrecord length %u (expected %lld) at %X/%08X"
+msgstr "неверная длина contrecord: %u (ожидалась %lld) в позиции %X/%08X"
+
+#: xlogreader.c:1157
+#, c-format
+msgid "invalid resource manager ID %u at %X/%08X"
+msgstr "неверный ID менеджера ресурсов %u в позиции %X/%08X"
+
+#: xlogreader.c:1170 xlogreader.c:1186
+#, c-format
+msgid "record with incorrect prev-link %X/%08X at %X/%08X"
+msgstr "запись с неверной ссылкой назад %X/%08X в позиции %X/%08X"
+
+#: xlogreader.c:1224
+#, c-format
+msgid "incorrect resource manager data checksum in record at %X/%08X"
+msgstr ""
+"некорректная контрольная сумма данных менеджера ресурсов в записи в позиции "
+"%X/%08X"
+
+#: xlogreader.c:1258
+#, c-format
+msgid "invalid magic number %04X in WAL segment %s, LSN %X/%08X, offset %u"
+msgstr ""
+"неверное магическое число %04X в сегменте WAL %s, LSN %X/%08X, смещение %u"
+
+#: xlogreader.c:1273 xlogreader.c:1315
+#, c-format
+msgid "invalid info bits %04X in WAL segment %s, LSN %X/%08X, offset %u"
+msgstr ""
+"неверные информационные биты %04X в сегменте WAL %s, LSN %X/%08X, смещение %u"
+
+#: xlogreader.c:1289
+#, c-format
+msgid ""
+"WAL file is from different database system: WAL file database system "
+"identifier is %<PRIu64>, pg_control database system identifier is %<PRIu64>"
+msgstr ""
+"файл WAL принадлежит другой СУБД: в нём указан идентификатор системы БД "
+"%<PRIu64>, а идентификатор системы pg_control: %<PRIu64>"
+
+#: xlogreader.c:1297
+#, c-format
+msgid ""
+"WAL file is from different database system: incorrect segment size in page "
+"header"
+msgstr ""
+"файл WAL принадлежит другой СУБД: некорректный размер сегмента в заголовке "
+"страницы"
+
+#: xlogreader.c:1303
+#, c-format
+msgid ""
+"WAL file is from different database system: incorrect XLOG_BLCKSZ in page "
+"header"
+msgstr ""
+"файл WAL принадлежит другой СУБД: некорректный XLOG_BLCKSZ в заголовке "
+"страницы"
+
+#: xlogreader.c:1335
+#, c-format
+msgid "unexpected pageaddr %X/%08X in WAL segment %s, LSN %X/%08X, offset %u"
+msgstr ""
+"неожиданный pageaddr %X/%08X в сегменте WAL %s, LSN %X/%08X, смещение %u"
+
+#: xlogreader.c:1361
+#, c-format
+msgid ""
+"out-of-sequence timeline ID %u (after %u) in WAL segment %s, LSN %X/%08X, "
+"offset %u"
+msgstr ""
+"нарушение последовательности ID линии времени %u (после %u) в сегменте WAL "
+"%s, LSN %X/%08X, смещение %u"
+
+#: xlogreader.c:1792
+#, c-format
+msgid "out-of-order block_id %u at %X/%08X"
+msgstr "идентификатор блока %u идёт не по порядку в позиции %X/%08X"
+
+#: xlogreader.c:1816
+#, c-format
+msgid "BKPBLOCK_HAS_DATA set, but no data included at %X/%08X"
+msgstr "BKPBLOCK_HAS_DATA установлен, но данных в позиции %X/%08X нет"
+
+#: xlogreader.c:1823
+#, c-format
+msgid "BKPBLOCK_HAS_DATA not set, but data length is %d at %X/%08X"
+msgstr ""
+"BKPBLOCK_HAS_DATA не установлен, но длина данных равна %d в позиции %X/%08X"
+
+#: xlogreader.c:1859
+#, c-format
+msgid ""
+"BKPIMAGE_HAS_HOLE set, but hole offset %d length %d block image length %d at "
+"%X/%08X"
+msgstr ""
+"BKPIMAGE_HAS_HOLE установлен, но для пропуска заданы смещение %d и длина %d "
+"при длине образа блока %d в позиции %X/%08X"
+
+#: xlogreader.c:1875
+#, c-format
+msgid "BKPIMAGE_HAS_HOLE not set, but hole offset %d length %d at %X/%08X"
+msgstr ""
+"BKPIMAGE_HAS_HOLE не установлен, но для пропуска заданы смещение %d и длина "
+"%d в позиции %X/%08X"
+
+#: xlogreader.c:1889
+#, c-format
+msgid "BKPIMAGE_COMPRESSED set, but block image length %d at %X/%08X"
+msgstr ""
+"BKPIMAGE_COMPRESSED установлен, но длина образа блока равна %d в позиции %X/"
+"%08X"
+
+#: xlogreader.c:1904
+#, c-format
+msgid ""
+"neither BKPIMAGE_HAS_HOLE nor BKPIMAGE_COMPRESSED set, but block image "
+"length is %d at %X/%08X"
+msgstr ""
+"ни BKPIMAGE_HAS_HOLE, ни BKPIMAGE_COMPRESSED не установлены, но длина образа "
+"блока равна %d в позиции %X/%08X"
+
+#: xlogreader.c:1920
+#, c-format
+msgid "BKPBLOCK_SAME_REL set but no previous rel at %X/%08X"
+msgstr ""
+"BKPBLOCK_SAME_REL установлен, но предыдущее отношение не задано в позиции %X/"
+"%08X"
+
+#: xlogreader.c:1932
+#, c-format
+msgid "invalid block_id %u at %X/%08X"
+msgstr "неверный идентификатор блока %u в позиции %X/%08X"
+
+#: xlogreader.c:1999
+#, c-format
+msgid "record with invalid length at %X/%08X"
+msgstr "запись с неверной длиной в позиции %X/%08X"
+
+#: xlogreader.c:2025
+#, c-format
+msgid "could not locate backup block with ID %d in WAL record"
+msgstr "не удалось найти копию блока с ID %d в записи журнала WAL"
+
+#: xlogreader.c:2109
+#, c-format
+msgid "could not restore image at %X/%08X with invalid block %d specified"
+msgstr ""
+"не удалось восстановить образ в позиции %X/%08X с указанным неверным блоком "
+"%d"
+
+#: xlogreader.c:2116
+#, c-format
+msgid "could not restore image at %X/%08X with invalid state, block %d"
+msgstr ""
+"не удалось восстановить образ в позиции %X/%08X с неверным состоянием, блок "
+"%d"
+
+#: xlogreader.c:2143 xlogreader.c:2160
+#, c-format
+msgid ""
+"could not restore image at %X/%08X compressed with %s not supported by "
+"build, block %d"
+msgstr ""
+"не удалось восстановить образ в позиции %X/%08X, сжатый методом %s, который "
+"не поддерживается этой сборкой, блок %d"
+
+#: xlogreader.c:2169
+#, c-format
+msgid ""
+"could not restore image at %X/%08X compressed with unknown method, block %d"
+msgstr ""
+"не удалось восстановить образ в позиции %X/%08X, сжатый неизвестным методом, "
+"блок %d"
+
+#: xlogreader.c:2177
+#, c-format
+msgid "could not decompress image at %X/%08X, block %d"
+msgstr "не удалось распаковать образ в позиции %X/%08X, блок %d"
+
+#, c-format
+#~ msgid "out of memory while trying to decode a record of length %u"
+#~ msgstr "не удалось выделить память для декодирования записи длины %u"
+
+#, c-format
+#~ msgid "record length %u at %X/%X too long"
+#~ msgstr "длина записи %u в позиции %X/%X слишком велика"
+
+#, c-format
+#~ msgid "invalid timeline specification: \"%s\""
+#~ msgstr "неверное указание линии времени: \"%s\""
+
+#, c-format
+#~ msgid "invalid record offset at %X/%X"
+#~ msgstr "неверное смещение записи: %X/%X"
+
+#, c-format
+#~ msgid "missing contrecord at %X/%X"
+#~ msgstr "нет записи contrecord в %X/%X"
+
+#~ msgid ""
+#~ "\n"
+#~ "Report bugs to <pgsql-bugs@lists.postgresql.org>.\n"
+#~ msgstr ""
+#~ "\n"
+#~ "Об ошибках сообщайте по адресу <pgsql-bugs@lists.postgresql.org>.\n"
+
+#~ msgid "%s: FATAL:  "
+#~ msgstr "%s: СБОЙ:  "
+
+#~ msgid "could not parse \"%s\" as a transaction ID"
+#~ msgstr "не удалось разобрать в \"%s\" идентификатор транзакции"
+
+#~ msgid "could not parse limit \"%s\""
+#~ msgstr "не удалось разобрать предел в \"%s\""
+
+#~ msgid "could not parse start WAL location \"%s\""
+#~ msgstr "не удалось разобрать начальную позицию в WAL \"%s\""
+
+#~ msgid "could not parse timeline \"%s\""
+#~ msgstr "не удалось разобрать линию времени в \"%s\""
+
+#~ msgid "could not seek in log file %s to offset %u: %s"
+#~ msgstr "не удалось переместиться в файле журнала %s к смещению %u: %s"
+
+#~ msgid "fatal: "
+#~ msgstr "важно: "
+
+#~ msgid "not enough data in file \"%s\""
+#~ msgstr "недостаточно данных в файле \"%s\""
+
+#~ msgid "path \"%s\" could not be opened: %s"
+#~ msgstr "не удалось открыть путь \"%s\": %s"

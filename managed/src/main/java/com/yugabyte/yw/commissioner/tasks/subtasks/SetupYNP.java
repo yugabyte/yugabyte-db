@@ -1,0 +1,167 @@
+// Copyright (c) YugabyteDB, Inc.
+
+package com.yugabyte.yw.commissioner.tasks.subtasks;
+
+import com.google.common.collect.ImmutableList;
+import com.yugabyte.yw.commissioner.BaseTaskDependencies;
+import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
+import com.yugabyte.yw.common.NodeAgentManager;
+import com.yugabyte.yw.common.NodeUniverseContext;
+import com.yugabyte.yw.common.NodeUniverseManager;
+import com.yugabyte.yw.common.ShellProcessContext;
+import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.config.ProviderConfKeys;
+import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.models.NodeAgent;
+import com.yugabyte.yw.models.NodeAgent.ArchType;
+import com.yugabyte.yw.models.NodeAgent.OSType;
+import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.NodeDetails;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.Arrays;
+import java.util.List;
+import java.util.UUID;
+import javax.inject.Inject;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
+
+@Slf4j
+public class SetupYNP extends NodeTaskBase {
+  private final NodeAgentManager nodeAgentManager;
+  private final ShellProcessContext defaultShellContext =
+      ShellProcessContext.builder().useSshConnectionOnly(true).logCmdOutput(true).build();
+
+  @Inject
+  protected SetupYNP(
+      BaseTaskDependencies baseTaskDependencies,
+      NodeUniverseManager nodeUniverseManager,
+      NodeAgentManager nodeAgentManager,
+      RuntimeConfGetter confGetter) {
+    super(baseTaskDependencies);
+    this.nodeAgentManager = nodeAgentManager;
+  }
+
+  public static class Params extends NodeTaskParams {
+    public String nodeAgentInstallDir;
+    public String sshUser;
+    public UUID customerUuid;
+    public boolean sudoAccess;
+  }
+
+  @Override
+  protected Params taskParams() {
+    return (Params) taskParams;
+  }
+
+  @Override
+  public int getRetryLimit() {
+    return 2;
+  }
+
+  void removeNodeAgentDirectory(NodeUniverseContext nodeContext, String nodeAgentHome) {
+    List<String> command = getCommand("/bin/bash", "-c", "rm -rf", nodeAgentHome);
+    log.info("Clearing node-agent directory: {}", command);
+    nodeUniverseManager.runCommand(nodeContext, command).isSuccess();
+  }
+
+  private Path getNodeAgentPackagePath(NodeUniverseContext nodeContext) {
+    String output =
+        nodeUniverseManager
+            .runCommand(nodeContext, Arrays.asList("uname", "-sm"))
+            .processErrors()
+            .extractRunCommandOutput();
+    if (StringUtils.isBlank(output)) {
+      throw new RuntimeException("Unknown OS and Arch output: " + output);
+    }
+    // Output is like Linux x86_64.
+    String[] parts = output.split("\\s+", 2);
+    if (parts.length != 2) {
+      throw new RuntimeException("Unknown OS and Arch output: " + output);
+    }
+    return nodeAgentManager.getNodeAgentPackagePath(
+        OSType.parse(parts[0].trim()), ArchType.parse(parts[1].trim()));
+  }
+
+  @Override
+  public void run() {
+    ShellProcessContext shellContext = defaultShellContext.toBuilder().build();
+    Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
+    NodeDetails node = universe.getNodeOrBadRequest(taskParams().nodeName);
+    if (taskParams().sshUser != null) {
+      shellContext = shellContext.toBuilder().sshUser(taskParams().sshUser).build();
+    }
+    Provider provider = Util.getProviderByAz(node.azUuid);
+    // Bound the remote setup commands so a hung upload or extraction fails the subtask instead of
+    // blocking the universe task forever (PLAT-22154).
+    shellContext =
+        shellContext.toBuilder()
+            .timeoutSecs(
+                confGetter.getConfForScope(provider, ProviderConfKeys.ynpSetupTimeout).toSeconds())
+            .build();
+    NodeUniverseContext nodeContext =
+        NodeUniverseContext.of(universe, node, shellContext, taskParams().userIntent);
+
+    String customTmpDirectory =
+        confGetter.getConfForScope(provider, ProviderConfKeys.remoteTmpDirectory);
+    Path ynpStagingDir = Paths.get(customTmpDirectory, "ynp");
+    Path targetPackagePath = ynpStagingDir.resolve(Paths.get("release", "node-agent.tgz"));
+    Path nodeAgentHomePath = Paths.get(taskParams().nodeAgentInstallDir, NodeAgent.NODE_AGENT_DIR);
+
+    // Clean up the previous stale data.
+    NodeAgent.maybeGetByIp(node.cloudInfo.private_ip).ifPresent(nodeAgentManager::purge);
+    removeNodeAgentDirectory(nodeContext, nodeAgentHomePath.toString());
+    Path packagePath = getNodeAgentPackagePath(nodeContext);
+    // Clean and create the staging path where the node agent release will be uploaded.
+    StringBuilder sb = new StringBuilder();
+    sb.append("rm -rf ").append(ynpStagingDir);
+    sb.append(" && mkdir -m 777 -p ").append(ynpStagingDir);
+
+    List<String> command = getCommand("/bin/bash", "-c", sb.toString());
+    log.info("Creating staging directory: {}", command);
+    nodeUniverseManager.runCommand(nodeContext, command).processErrors();
+
+    // Create the release path and upload file as the current SSH user.
+    command =
+        ImmutableList.<String>builder()
+            .add("mkdir", "-p")
+            .add(targetPackagePath.getParent().toString())
+            .build();
+    log.info("Creating release path in staging directory: {}", command);
+
+    nodeUniverseManager.runCommand(nodeContext, command).processErrors();
+    log.info("Uploading {} to {}", packagePath, targetPackagePath);
+    nodeUniverseManager.uploadFileToNode(
+        nodeContext, packagePath.toString(), targetPackagePath.toString(), "755");
+
+    Path nodeAgentInstallPath = nodeAgentHomePath.getParent();
+
+    sb.setLength(0);
+    // Remove existing node agent folder.
+    sb.append("rm -rf ").append(nodeAgentHomePath);
+    // Create the node agent home directory.
+    sb.append(" && mkdir -m 755 -p ").append(nodeAgentInstallPath);
+    // Extract only the installer file.
+    sb.append(" && tar --no-same-owner -zxf ").append(targetPackagePath);
+    sb.append(" --strip-components=1 --exclude='*/devops' -C ").append(ynpStagingDir);
+    // Move the node-agent source folder to the right location.
+    sb.append(" && mv -f ").append(ynpStagingDir);
+    sb.append(" ").append(nodeAgentHomePath);
+    // Change the owner to the current user.
+    sb.append(" && chown -R $(id -u):$(id -g) ").append(nodeAgentHomePath);
+    sb.append(" && chmod 755 ").append(nodeAgentHomePath);
+    command = getCommand("/bin/bash", "-c", sb.toString());
+    nodeUniverseManager
+        .runCommand(nodeContext, command)
+        .processErrors("Extracting node-agent failed");
+  }
+
+  private List<String> getCommand(String... args) {
+    ImmutableList.Builder<String> commandBuilder = ImmutableList.builder();
+    if (taskParams().sudoAccess) {
+      commandBuilder.add("sudo", "-H");
+    }
+    return commandBuilder.add(args).build();
+  }
+}

@@ -1,0 +1,105 @@
+---
+title: Prepare to upgrade universes with a new version of YugabyteDB
+headerTitle: Prepare to upgrade a universe
+linkTitle: Prepare to upgrade
+description: Review changes that may affect your automation when upgrading universes.
+headcontent: Review changes that may affect your automation
+menu:
+  v2025.1_yugabyte-platform:
+    identifier: upgrade-software-prepare
+    parent: upgrade-software
+    weight: 10
+type: docs
+---
+
+## Upgrade limitations
+
+Before starting an upgrade, note the following: 
+
+- It is strongly recommended to upgrade to the latest minor version of every release.
+
+    For example, if you are upgrading from v2.20.2.0, and the latest release in the v2024.2 release series is v2024.2.8.0, then you should upgrade to v2024.2.8.0 (and not v2024.2.1.0 or v2024.2.0.0).
+
+- Upgrades must be to a chronologically later release - you cannot upgrade to a version that was released before the one you are currently running. For example, if you are running v2024.2.8.0 (released February 23, 2026), you cannot upgrade to v2025.2.1.0 (released February 12, 2026).
+
+- Upgrades are not supported between preview and stable versions.
+
+## Determine the type of upgrade to perform
+
+- If you are upgrading a universe running v2024.2.2 or earlier to v2025.1 or later:
+
+  1. Perform a [regular upgrade](../upgrade-software-install/) to the latest release in the v2024.2 series.
+  1. Perform a [YSQL major upgrade](../ysql-major-upgrade-yba/).
+
+- If you are upgrading a universe running v2024.2.3 or later to v2025.1 or later:
+
+  1. Perform a [YSQL major upgrade](../ysql-major-upgrade-yba/).
+
+- If you are performing any other upgrade:
+
+  1. Perform a [regular upgrade](../upgrade-software-install/).
+
+## Verify software requirements for nodes
+
+Make sure the universe nodes meet the software requirements for running the version of YugabyteDB you are installing.
+
+Refer to [Software requirements for database nodes](../../prepare/server-nodes-software/).
+
+## Upgrade the operating system
+
+If your universe is running on a [deprecated OS](../../../reference/configuration/operating-systems/), you need to update your OS before you can upgrade to the next major release of YugabyteDB. Refer to [Patch and upgrade the Linux operating system](../upgrade-nodes/).
+
+## cron-based universes
+
+cron and root-level systemd have been deprecated in favor of user-level systemd with node agent for management of universe nodes.
+
+In particular, cron-based universes are not supported in YugabyteDB Anywhere v2025.2 and later.
+
+To update your universes to use systemd:
+
+- If you are running YugabyteDB Anywhere v2024.2.2 or later, navigate to **Universe>Actions>Upgrade to Systemd**.
+
+- If you are running YugabyteDB Anywhere v2024.2.1 or earlier, [upgrade YugabyteDB Anywhere](../../upgrade/) to the latest version in the {{<release "2024.2">}} series, then navigate to **Universe>Actions>Upgrade to Systemd**.
+
+## Node agent
+
+YugabyteDB Anywhere v2025.2 and later require universes have node agent running on their nodes. Before you can upgrade to v2025.2 or later, all your universes must be using node agent. (Note that this does not apply to universes deployed on Kubernetes.)
+
+To upgrade a universe to node agent, first make sure the universe is not cron-based and if necessary [update the universe to systemd](#cron-based-universes). Then navigate to the universe and click **Actions>More>Install Node Agent**. If installation fails on a node, make sure the node satisfies the [prerequisites](../../prepare/server-nodes-software/) and re-try the install.
+
+You can configure YugabyteDB Anywhere to automatically update universes to node agent in the background. Refer to [Prepare to upgrade YugabyteDB Anywhere](../../upgrade/prepare-to-upgrade/#node-agent).
+
+## Transparent hugepages
+
+Transparent hugepages (THP) should be enabled on nodes for optimal performance. If an on-premises universe does not have the required THP settings, follow the boot disk replacement procedure in [node patching](../../manage-deployments/upgrade-nodes/) when the provider has privileged access. THP settings are applied in step 3 when the node is provisioned again. When YugabyteDB Anywhere does not have privileged access, re-run [node-agent-provision.sh](../../prepare/server-nodes-software/software-on-prem/#run-the-provisioning-script).
+
+## Backups and point-in-time-recovery
+
+- Backups
+
+  - Backups taken on a newer version cannot be restored to universes running a previous version.
+  - Backups taken during the upgrade cannot be restored to universes running a previous version.
+  - Backups taken before the upgrade _can_ be used for restore to the new version.
+
+- [Point-in-time-recovery](../../back-up-restore-universes/pitr/) (PITR)
+
+  When you start the [upgrade](../upgrade-software-install/#perform-the-upgrade), the PITR change history is invalidated. This means that after an upgrade starts, you will no longer be able to access or restore to any time before the upgrade was started - _regardless of the outcome of the upgrade_.
+
+  During the [monitoring phase](../upgrade-software-install/#monitor-the-universe) (that is, after upgrading but before finalizing or rolling back), any attempt to perform any PITR-based actions (such as rewind or clone a database to a point in time, back up and restore a database with PITR, or inspect a database at a point in time) will fail.
+
+  After [finalizing](../upgrade-software-install/#finalize-an-upgrade) or [rolling back](../upgrade-software-install/#roll-back-an-upgrade) the upgrade, PITR-based actions become available again. However, keep in mind the following:
+
+  - After finalizing, you cannot perform a PITR-based action targeting a time before the upgrade was started.
+  - After rollback, you cannot perform a PITR-based action targeting a time before the upgrade was started.
+
+## Review major changes in previous YugabyteDB releases
+
+{{< warning title="For YugabyteDB upgrades in YugabyteDB Anywhere" >}}
+You can only upgrade from a stable version to another stable version, or from a preview version to another preview version. Optionally, you can set a runtime flag `yb.skip_version_checks`, to skip all YugabyteDB version checks during upgrades. For more information, contact {{% support-platform %}}.
+{{< /warning >}}
+
+Before starting the upgrade, review the following major changes in previous YugabyteDB releases. Depending on the upgrade you are planning, you may need to make changes to your automation.
+
+### pgvector
+
+If your database uses the [pgvector](../../../additional-features/pg-extensions/extension-pgvector/) `vector` extension, follow the steps in [Upgrading](../../../additional-features/pg-extensions/extension-pgvector/#upgrading) before you upgrade.

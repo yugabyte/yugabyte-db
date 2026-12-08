@@ -1,0 +1,18 @@
+# third-party-extensions/postgresql_anonymizer/tests/yb_schedule_2
+#
+####################################################################################################
+# postgresql_anonymizer Extension Testsuite
+####################################################################################################
+test: yb.port.fdw
+test: yb.port.generalization
+test: yb.port.generated_columns
+test: yb.port.get_function_schema
+test: yb.port.hashing
+test: yb.port.identity
+test: yb.port.image_blur
+test: yb.port.injection
+test: yb.port.k_anonymity
+test: yb.port.ldp
+test: masking_cursors
+test: yb.port.masking_foreign_tables
+test: yb.port.masking_prepared_statements

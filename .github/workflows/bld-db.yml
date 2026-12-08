@@ -1,0 +1,60 @@
+name: "bld-db"
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    # All files should be covered by one of the bld-* workflows.
+    # If you add ignored paths here, make sure they are covered by one of the other bld-* workflows.
+    paths-ignore:
+      - '.agents/**'
+      - '.arc*'
+      - '.clang-format'
+      - '.clang-tidy'
+      - '.claude/**'
+      - '.cursor/**'
+      - '.editorconfig'
+      - '.fossa-*.yml'
+      - '.git-blame-ignore-revs'
+      - '.github/**'
+      - '.gitignore'
+      - '.lint'
+      - 'architecture/**'
+      - build-support/lint.py
+      - CONTRIBUTORS.md
+      - 'cloud/**'
+      - code_style.xml
+      - 'community/**'
+      - 'docs/**'
+      - Doxyfile
+      - LICENSE.md
+      - 'licenses/**'
+      - 'managed/**'
+      - NOTICE.txt
+      - '**/*.md'
+      - '**/README*'
+      - '**/*typedefs.list'
+      - 'sample/**'
+      - 'src/lint/**'
+      # Keep these last: GitHub applies these patterns in order, and the last match wins, so these
+      # bring back the files under managed/ that tests use, from FILES_USED_BY_TESTS in
+      # python/yugabyte/source_files.py.
+      - '!managed/devops/bin/yb_backup.py'
+      - '!managed/download_ybc.sh'
+      - '!managed/src/main/resources/ybc_version.conf'
+
+# The jenkins environment requires approval, so the job waits until a yugabyte-dev member
+# approves it. A newer run for the same PR cancels the older one, if it is still waiting.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  bld-db:
+    environment: jenkins
+    runs-on: ybdbghr
+    steps:
+      - name: Build Trigger
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+        run: ybbld "$PR_NUMBER" "$PR_SHA" DB

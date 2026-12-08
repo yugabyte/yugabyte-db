@@ -1,0 +1,168 @@
+           conname           
+-----------------------------
+ part_uniq_const_pkey
+ part_uniq_const_unique
+ part_uniq_const_v1_not_null
+ part_uniq_const_v3_not_null
+(4 rows)
+
+ tableoid | c1 | c2  | c3  | c4  
+----------+----+-----+-----+-----
+ level2_0 |  1 | 2_0 | 2_0 | 
+ level1_0 |  2 | 1_0 | 1_0 | 
+ level2_1 |  2 | 2_1 | 2_1 | 2_1
+ level0   |    | 0   |     | 
+ level1_1 |    | 1_1 |     | 1_1
+(5 rows)
+
+ tableoid | c1 | c2  | c3  | c4  
+----------+----+-----+-----+-----
+ level2_0 |  1 | 2_0 | 2_0 | 
+ level1_0 |  2 | 1_0 | 1_0 | 
+ level2_1 |  2 | 2_1 | 2_1 | 2_1
+(3 rows)
+
+ tableoid | c1 | c2  | c3  | c4  
+----------+----+-----+-----+-----
+ level2_1 |  2 | 2_1 | 2_1 | 2_1
+ level1_1 |    | 1_1 |     | 1_1
+(2 rows)
+
+  typname  | enumlabel |  oid  | enumsortorder 
+-----------+-----------+-------+---------------
+ overflow  | A         | 16676 |             1
+ overflow  | B         | 16679 |           1.5
+ overflow  | C         | 16681 |          1.75
+ overflow  | D         | 16683 |         1.875
+ overflow  | E         | 16685 |        1.9375
+ overflow  | F         | 16687 |       1.96875
+ overflow  | G         | 16689 |      1.984375
+ overflow  | H         | 16691 |     1.9921875
+ overflow  | I         | 16693 |     1.9960938
+ overflow  | J         | 16695 |     1.9980469
+ overflow  | K         | 16697 |     1.9990234
+ overflow  | L         | 16699 |     1.9995117
+ overflow  | M         | 16701 |     1.9997559
+ overflow  | N         | 16703 |     1.9998779
+ overflow  | O         | 16705 |      1.999939
+ overflow  | P         | 16707 |     1.9999695
+ overflow  | Q         | 16709 |     1.9999847
+ overflow  | R         | 16711 |     1.9999924
+ overflow  | S         | 16713 |     1.9999962
+ overflow  | T         | 16715 |     1.9999981
+ overflow  | U         | 16717 |      1.999999
+ overflow  | V         | 16719 |     1.9999995
+ overflow  | W         | 16721 |     1.9999998
+ overflow  | X         | 16723 |     1.9999999
+ overflow  | Z         | 16678 |             2
+ underflow | A         | 16726 |             1
+ underflow | C         | 16773 |     1.0000001
+ underflow | D         | 16771 |     1.0000002
+ underflow | E         | 16769 |     1.0000005
+ underflow | F         | 16767 |      1.000001
+ underflow | G         | 16765 |     1.0000019
+ underflow | H         | 16763 |     1.0000038
+ underflow | I         | 16761 |     1.0000076
+ underflow | J         | 16759 |     1.0000153
+ underflow | K         | 16757 |     1.0000305
+ underflow | L         | 16755 |      1.000061
+ underflow | M         | 16753 |     1.0001221
+ underflow | N         | 16751 |     1.0002441
+ underflow | O         | 16749 |     1.0004883
+ underflow | P         | 16747 |     1.0009766
+ underflow | Q         | 16745 |     1.0019531
+ underflow | R         | 16743 |     1.0039062
+ underflow | S         | 16741 |     1.0078125
+ underflow | T         | 16739 |      1.015625
+ underflow | U         | 16737 |       1.03125
+ underflow | V         | 16735 |        1.0625
+ underflow | W         | 16733 |         1.125
+ underflow | X         | 16731 |          1.25
+ underflow | Y         | 16729 |           1.5
+ underflow | Z         | 16728 |             2
+(50 rows)
+
+INSERT 0 1
+ parc1 | parc2 | parc3 | parc4 | parc5 |  chc1   | parc9 | parc10 
+-------+-------+-------+-------+-------+---------+-------+--------
+     2 | 2_FOO |     7 |   2.2 |       | 2_fooch |   3.3 |      5
+     1 | FOO   |     6 |   1.1 |       | fooch   |   2.2 |      5
+(2 rows)
+
+                                Table "public.par"
+ Column |  Type   | Collation | Nullable |                Default                 
+--------+---------+-----------+----------+----------------------------------------
+ parc1  | integer |           |          | 
+ parc2  | text    |           |          | 'def'::text
+ parc3  | integer |           |          | generated always as (parc1 + 5) stored
+ parc4  | real    |           | not null | 
+ parc5  | text    |           |          | 
+ parc9  | real    |           | not null | 
+ parc10 | integer |           |          | 5
+Number of child tables: 1 (Use \d+ to list them.)
+
+                                Table "public.ch"
+ Column |  Type   | Collation | Nullable |                Default                 
+--------+---------+-----------+----------+----------------------------------------
+ parc1  | integer |           |          | 
+ parc2  | text    |           |          | 'def'::text
+ parc3  | integer |           |          | generated always as (parc1 + 5) stored
+ parc4  | real    |           | not null | 
+ parc5  | text    |           |          | 
+ chc1   | text    |           | not null | 
+ parc9  | real    |           | not null | 
+ parc10 | integer |           |          | 5
+Indexes:
+    "ch_pkey" PRIMARY KEY, lsm (chc1 HASH)
+Inherits:
+    par
+
+ attname | attnum | attislocal 
+---------+--------+------------
+ parc1   |      1 | f
+ parc2   |      2 | f
+ parc3   |      3 | f
+ parc4   |      4 | t
+ parc5   |      5 | t
+ chc1    |      6 | t
+ parc9   |      7 | f
+ parc10  |      8 | f
+(8 rows)
+
+INSERT 0 1
+ parc1 | parc2 | parc3 | chc1 |   chc2   | parc5  | parc6 |    parc7    
+-------+-------+-------+------+----------+--------+-------+-------------
+     3 | 3_FOO |   3.3 |   30 | 3_CH_2   | 3_CH_5 |   3.3 | CH_C7_DEF
+     2 | 2_FOO |   2.2 |   20 | 2_CH_2   | 2_CH_5 |   2.2 | CH_C7_DEF
+     1 | 1_FOO |   1.1 |   10 | CH_1_FOO |        |       | PAR2_C7_DEF
+(3 rows)
+
+                      Table "public.inh2_ch"
+ Column |     Type     | Collation | Nullable |      Default      
+--------+--------------+-----------+----------+-------------------
+ parc1  | integer      |           |          | 
+ parc2  | text         |           |          | 
+ parc3  | real         |           |          | 
+ chc1   | integer      |           | not null | 
+ chc2   | text         |           |          | 
+ parc5  | text         |           |          | 
+ parc6  | numeric(8,1) |           |          | 
+ parc7  | text         |           |          | 'CH_C7_DEF'::text
+Indexes:
+    "inh2_ch_pkey" PRIMARY KEY, lsm (chc1 HASH)
+Inherits:
+    inh2_par1
+    inh2_par2
+
+ attname | attnum | attislocal 
+---------+--------+------------
+ parc1   |      1 | f
+ parc2   |      2 | f
+ parc3   |      3 | f
+ chc1    |      4 | t
+ chc2    |      5 | t
+ parc5   |      6 | f
+ parc6   |      7 | f
+ parc7   |      8 | f
+(8 rows)
+

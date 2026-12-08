@@ -1,0 +1,7 @@
+# PostgreSQL Anonymizer (anon) extension
+comment = 'Anonymization & Data Masking for PostgreSQL'
+default_version = '@CARGO_VERSION@'
+#directory='extension/anon'
+relocatable = false
+superuser = true
+module_pathname = '$libdir/anon'
