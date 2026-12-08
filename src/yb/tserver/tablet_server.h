@@ -487,6 +487,10 @@ class TabletServer : public DbServerBase, public TabletServerIf {
 
   PgClientServiceImpl* TEST_GetPgClientService();
 
+  TabletServiceImplPtr TEST_GetTabletServerService() const {
+    return tablet_server_service_.lock();
+  }
+
   PgClientServiceMockImpl* TEST_GetPgClientServiceMock();
 
   RemoteBootstrapServiceImpl* GetRemoteBootstrapService() {

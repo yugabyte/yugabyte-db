@@ -86,6 +86,10 @@ message TransactionStatePB {
   // tablet's leader clears it once the persistence gate has passed the commit, so it never reaches
   // the WAL or any follower.
   optional OriginationInfoPB origination_info = 17;
+
+  // Relevant only in COMMITTED and SEALED status. ASH metadata of the committing request, so that
+  // every replica, including a later leader, attributes the APPLYING requests it sends.
+  optional AshMetadataPB ash_metadata = 18;
 }
 
 message TruncatePB {
