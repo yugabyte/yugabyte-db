@@ -999,7 +999,11 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesForConsistentCDC(
       return res;
     }
 
-    committed_op_id_index = GetCommittedAndMajorityReplicatedIndex().first;
+    // Ops after majority_replicated_op_id_index commit after the caller's safe time, so this call
+    // cannot ship them. Reading them would chase new commits, which under heavy writes can last
+    // until the deadline.
+    committed_op_id_index = std::min(
+        GetCommittedAndMajorityReplicatedIndex().first, majority_replicated_op_id_index);
     pending_messages = committed_op_id_index < majority_replicated_op_id_index;
     res.have_more_messages = HaveMoreMessages(pending_messages);
 

@@ -1670,5 +1670,44 @@ TEST_F(CDCSDKConsistentStreamTest, TestGetChangesDoesNotSpinOnClosedSegmentPendi
   ASSERT_EQ(changes.record_count[1], 2);
 }
 
+// Under heavy writes, new ops keep committing while GetChanges reads the WAL in batches. The read
+// must stop at the ops its safe time can cover instead of chasing new commits until the deadline,
+// which would return an empty response.
+TEST_F(CDCSDKConsistentStreamTest, TestGetChangesDoesNotChaseNewCommits) {
+  constexpr int kNumRows = 10;
+
+  auto tablets = ASSERT_RESULT(SetUpWithOneTablet(1, 1, false));
+  const auto& tablet_id = tablets[0].tablet_id();
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStream());
+  ASSERT_OK(WriteRows(0, kNumRows, &test_cluster_));
+
+  // Read one op per batch, so that the read takes many passes.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_consensus_max_batch_size_bytes) = 1;
+
+  // Commit a new row every time GetChanges reads the commit index.
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  std::atomic<bool> write_on_read{true};
+  int next_row = kNumRows;
+  SyncPointScope sync_point;
+  sync_point->SetCallBack(
+      "PeerMessageQueue::GetCommittedAndMajorityReplicatedIndex", [&](void* arg) {
+        if (*static_cast<TabletId*>(arg) == tablet_id && write_on_read) {
+          ASSERT_OK(WriteRowsWithConn(next_row, next_row + 1, &test_cluster_, &conn));
+          ++next_row;
+        }
+      });
+  sync_point->EnableProcessing();
+
+  auto change_resp = ASSERT_RESULT(GetChangesFromCDC(stream_id, tablets));
+  write_on_read = false;
+
+  int record_count[8] = {};
+  for (const auto& record : change_resp.cdc_sdk_proto_records()) {
+    UpdateRecordCount(record, record_count);
+  }
+  // Rows written during the call commit after its safe time, so only the earlier rows ship.
+  ASSERT_EQ(record_count[1], kNumRows);
+}
+
 }  // namespace cdc
 }  // namespace yb
