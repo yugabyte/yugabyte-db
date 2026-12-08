@@ -94,6 +94,8 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
   @Test
   public void testOneOrTwoAdmins() throws Exception {
     try (Statement setupStatement = connection.createStatement()) {
+      // One tablet, so each read meets the other txn's insert on a tablet its own txn already
+      // wrote, where the isolation level comes from tablet metadata (#1572).
       setupStatement.execute(
           "create table staff(" +
           "  name text constraint staff_name primary key, " +
@@ -104,7 +106,7 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
           "              'Sales', " +
           "              'Marketing', " +
           "              'Developer'))" +
-          "  );");
+          "  ) SPLIT INTO 1 TABLETS;");
       setupStatement.execute(
           "insert into staff(name, job) values" +
           "  ('Mary',  'Manager')," +
@@ -157,9 +159,7 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
         statement2.execute("insert into staff(name, job) values('Bert', 'Admin');");
 
         final boolean useCount = i % 2 == 0;
-        // On the tablet it already wrote, each read's isolation level comes from tablet metadata
-        // (#1572). Each read conflicts with the other txn's insert, so at most one txn may get
-        // through.
+        // Each read conflicts with the other txn's insert, so at most one may succeed (#1572).
         final int success1 = checkAssertion("connection 1", statement1, useCount);
         final int success2 = checkAssertion("connection 2", statement2, useCount);
         assertTrue("Both SERIALIZABLE reads succeeded in iteration " + i,
