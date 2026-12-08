@@ -1880,6 +1880,7 @@ public class Util {
         u -> {
           UniverseDefinitionTaskParams universeDetails = u.getUniverseDetails();
           universeDetails.updateInProgress = true;
+          universeDetails.lockingTaskUUID = null;
           universeDetails.updateSucceeded = false;
           u.setUniverseDetails(universeDetails);
         };
@@ -1891,6 +1892,7 @@ public class Util {
         u -> {
           UniverseDefinitionTaskParams universeDetails = u.getUniverseDetails();
           universeDetails.updateInProgress = false;
+          universeDetails.lockingTaskUUID = null;
           universeDetails.updateSucceeded = true;
           u.setUniverseDetails(universeDetails);
         };

@@ -2570,6 +2570,24 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + " may take to reach the backup storage before it fails as timed out.",
           ConfDataType.DurationType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Duration> universeUnlockRetryTimeout =
+      new ConfKeyInfo<>(
+          "yb.task.universe_unlock_retry_timeout",
+          ScopeType.GLOBAL,
+          "Universe unlock retry timeout",
+          "How long a task keeps retrying to release its universe lock after the release fails"
+              + " before it gives up and leaves the universe locked.",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Duration> staleUniverseLockSweepInterval =
+      new ConfKeyInfo<>(
+          "yb.task.stale_universe_lock_sweep_interval",
+          ScopeType.GLOBAL,
+          "Stale universe lock sweep interval",
+          "How often YBA releases universe locks still held by tasks that have already finished."
+              + " Takes effect on restart. 0 disables the sweep.",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Duration> taskExecutorShutdownMaxWaitTime =
       new ConfKeyInfo<>(
           "yb.task_executor.shutdown_max_wait_time",

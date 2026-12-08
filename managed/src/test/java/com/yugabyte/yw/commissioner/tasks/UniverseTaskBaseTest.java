@@ -16,14 +16,18 @@ import static org.hamcrest.Matchers.not;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -44,6 +48,7 @@ import com.yugabyte.yw.common.NodeUIApiHelper;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformExecutorFactory;
 import com.yugabyte.yw.common.ShellResponse;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.nodeui.DumpEntitiesResponse;
@@ -59,8 +64,10 @@ import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.NodeInstance;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
+import com.yugabyte.yw.models.RuntimeConfigEntry;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.Universe.UniverseUpdaterConfig;
 import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
 import com.yugabyte.yw.models.helpers.LoadBalancerConfig;
 import com.yugabyte.yw.models.helpers.LoadBalancerPlacement;
@@ -78,6 +85,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicInteger;
 import junitparams.JUnitParamsRunner;
 import junitparams.Parameters;
 import org.junit.Before;
@@ -85,6 +93,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.Mock;
+import org.mockito.MockedStatic;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
 import play.libs.Json;
@@ -803,6 +812,67 @@ public class UniverseTaskBaseTest extends FakeDBApplication {
     node.cloudInfo.private_ip = privateIp;
     node.masterHttpPort = 7000;
     return node;
+  }
+
+  private UUID createLockedUniverse() {
+    Customer customer = ModelFactory.testCustomer();
+    UUID universeUUID =
+        ModelFactory.createUniverse("unlock-retry", customer.getId()).getUniverseUUID();
+    Universe.saveDetails(
+        universeUUID,
+        u -> {
+          UniverseDefinitionTaskParams details = u.getUniverseDetails();
+          details.updateInProgress = true;
+          details.lockingTaskUUID = UUID.randomUUID();
+          u.setUniverseDetails(details);
+        });
+    UniverseTaskParams params = new UniverseTaskParams();
+    params.setUniverseUUID(universeUUID);
+    universeTaskBase.setTaskParams(params);
+    universeTaskBase.setUserTaskUUID(UUID.randomUUID());
+    universeTaskBase
+        .getOrCreateExecutionContext()
+        .lockUniverse(universeUUID, UniverseUpdaterConfig.builder().freezeUniverse(false).build());
+    return universeUUID;
+  }
+
+  @Test
+  public void testUnlockRetriesTransientFailure() {
+    UUID universeUUID = createLockedUniverse();
+    AtomicInteger attempts = new AtomicInteger();
+    try (MockedStatic<Universe> universeMock = mockStatic(Universe.class, CALLS_REAL_METHODS)) {
+      universeMock
+          .when(() -> Universe.saveDetails(eq(universeUUID), any(), eq(false)))
+          .thenAnswer(
+              invocation -> {
+                if (attempts.getAndIncrement() == 0) {
+                  throw new RuntimeException("RDSEED persistently failed to produce entropy");
+                }
+                return invocation.callRealMethod();
+              });
+      universeTaskBase.unlockUniverseForUpdate(universeUUID);
+    }
+    assertEquals(2, attempts.get());
+    UniverseDefinitionTaskParams details =
+        Universe.getOrBadRequest(universeUUID).getUniverseDetails();
+    assertFalse(details.updateInProgress);
+    assertNull(details.lockingTaskUUID);
+    assertFalse(universeTaskBase.getOrCreateExecutionContext().isUniverseLocked(universeUUID));
+  }
+
+  @Test
+  public void testUnlockGivesUpAfterRetryTimeout() {
+    RuntimeConfigEntry.upsertGlobal(GlobalConfKeys.universeUnlockRetryTimeout.getKey(), "0s");
+    UUID universeUUID = createLockedUniverse();
+    try (MockedStatic<Universe> universeMock = mockStatic(Universe.class, CALLS_REAL_METHODS)) {
+      universeMock
+          .when(() -> Universe.saveDetails(eq(universeUUID), any(), eq(false)))
+          .thenThrow(new RuntimeException("RDSEED persistently failed to produce entropy"));
+      assertThrows(
+          RuntimeException.class, () -> universeTaskBase.unlockUniverseForUpdate(universeUUID));
+    }
+    assertTrue(Universe.getOrBadRequest(universeUUID).getUniverseDetails().updateInProgress);
+    assertTrue(universeTaskBase.getOrCreateExecutionContext().isUniverseLocked(universeUUID));
   }
 
   private class TestUniverseTaskBase extends UniverseTaskBase {

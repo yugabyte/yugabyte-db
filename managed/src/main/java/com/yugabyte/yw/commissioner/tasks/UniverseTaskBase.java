@@ -1194,6 +1194,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
         }
         TaskType owner = getTaskExecutor().getTaskType(UniverseTaskBase.this.getClass());
         universeDetails.updateInProgress = false;
+        universeDetails.lockingTaskUUID = null;
         if (updaterConfig.isFreezeUniverse()) {
           // The below fields are set inside isFreezeUniverse conditional block in locking updater.
           if (owner != universeDetails.updatingTask
@@ -1289,6 +1290,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     UniverseDefinitionTaskParams universeDetails = universe.getUniverseDetails();
     // This locks the universe.
     universeDetails.updateInProgress = true;
+    universeDetails.lockingTaskUUID = getUserTaskUUID();
     if (updaterConfig.isFreezeUniverse()) {
       universeDetails.updatingTask = owner;
       universeDetails.updatingTaskUUID = getUserTaskUUID();
@@ -1725,10 +1727,38 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     // Update the progress flag to false irrespective of the version increment failure.
     // Universe version in master does not need to be updated as this does not change
     // the Universe state. It simply sets updateInProgress flag to false.
-    Universe universe = Universe.saveDetails(universeUUID, updater, false);
+    Universe universe = saveUnlockWithRetry(universeUUID, updater);
     executionContext.unlockUniverse(universeUUID);
     log.info("Unlocked universe {} for updates.", universeUUID);
     return universe;
+  }
+
+  // A failed release leaves the universe locked after the task ends, so a transient error (a
+  // database error, or the random source failing while the universe is loaded) is retried until
+  // yb.task.universe_unlock_retry_timeout. The sleep is not abort-aware because the unlock also
+  // runs while a task is being aborted.
+  private Universe saveUnlockWithRetry(UUID universeUUID, UniverseUpdater updater) {
+    long deadlineMs =
+        System.currentTimeMillis()
+            + confGetter.getGlobalConf(GlobalConfKeys.universeUnlockRetryTimeout).toMillis();
+    int attempt = 0;
+    while (true) {
+      try {
+        return Universe.saveDetails(universeUUID, updater, false);
+      } catch (RuntimeException e) {
+        if (System.currentTimeMillis() >= deadlineMs) {
+          throw e;
+        }
+        long delayMs = Util.getExponentialBackoffDelayMs(1000, 15000, attempt++);
+        log.warn("Failed to unlock universe {}, retrying in {}ms", universeUUID, delayMs, e);
+        try {
+          Thread.sleep(delayMs);
+        } catch (InterruptedException ie) {
+          Thread.currentThread().interrupt();
+          throw e;
+        }
+      }
+    }
   }
 
   public SubTaskGroup getUpdateParentTaskParamsTask(Consumer<TaskInfo> taskInfoConsumer) {

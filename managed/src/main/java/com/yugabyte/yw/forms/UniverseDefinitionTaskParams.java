@@ -152,6 +152,12 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
   // UUID of task which set updateInProgress flag.
   @DeltaRetainLatest @ApiModelProperty public UUID updatingTaskUUID = null;
 
+  // UUID of the task holding updateInProgress. Unlike updatingTaskUUID, it is set by every task
+  // lock and cleared by every unlock, so a lock left behind by a finished task can be released.
+  @DeltaRetainLatest
+  @ApiModelProperty(hidden = true)
+  public UUID lockingTaskUUID = null;
+
   // This tracks that if latest operation on this universe has successfully completed. This flag is
   // reset each time a new operation on the universe starts, and is set at the very end of that
   // operation.
