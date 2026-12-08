@@ -80,9 +80,14 @@ namespace master {
 //
 class SCOPED_CAPABILITY ScopedLeaderSharedLock {
  public:
-  // Creates a new shared lock, acquiring the catalog manager's leader_mutex_
-  // for reading in the process. The lock is released when this object is
-  // destroyed.
+  // Tries to acquire the catalog manager's leader_mutex_ for reading, without blocking. The
+  // mutex is acquired only if the catalog manager is running and this master is the ready leader
+  // and no catalog load is in progress; otherwise the constructor returns without it. The caller
+  // must test the result, e.g., with CheckIsInitializedAndIsLeaderOrRespond, before relying on the
+  // lock. If acquired, the mutex is released by Unlock() or when this object is destroyed.
+  //
+  // The ACQUIRE_SHARED annotation is unconditional because the analysis cannot express a
+  // constructor that may fail to acquire; it tracks only that this object is in scope.
   //
   // 'catalog' must outlive this object.
   ScopedLeaderSharedLock(
@@ -92,6 +97,8 @@ class SCOPED_CAPABILITY ScopedLeaderSharedLock {
       const char* function_name) ACQUIRE_SHARED(catalog->leader_mutex_) :
       ScopedLeaderSharedLock(catalog, OpId::kUnknownTerm, file_name, line_number, function_name) {}
 
+  // Same as the constructor above, and the lock passes only if the current leader term is
+  // expected_term.
   ScopedLeaderSharedLock(
       CatalogManager* catalog,
       int64_t expected_term,

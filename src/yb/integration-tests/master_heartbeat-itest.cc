@@ -699,6 +699,7 @@ TEST_F(MasterHeartbeatITestOneTServer, FullReportContinutation) {
 
 class MasterHeartbeatITestThreeMasters : public YBMiniClusterTestBase<MiniCluster> {
   void SetUp() override {
+    YBMiniClusterTestBase<MiniCluster>::SetUp();
     MiniClusterOptions opts;
     opts.num_tablet_servers = 1;
     opts.num_masters = 3;
@@ -707,8 +708,8 @@ class MasterHeartbeatITestThreeMasters : public YBMiniClusterTestBase<MiniCluste
   }
 };
 
-// The lock-free leader check used for heartbeat tablet reports passes on the leader, and fails on
-// a master that loses leadership while it holds the leader lock.
+// CheckLeaderRoleAndReadyTerm passes on the leader, and fails on a master that loses leadership
+// while it holds the leader lock.
 TEST_F(MasterHeartbeatITestThreeMasters, LeaderRoleAndReadyTermFollowsLeadership) {
   auto check_all_masters = [this](master::MiniMaster* leader) {
     ASSERT_OK(leader->master()->WaitUntilCatalogManagerIsLeaderAndReadyForTests());
@@ -729,8 +730,8 @@ TEST_F(MasterHeartbeatITestThreeMasters, LeaderRoleAndReadyTermFollowsLeadership
   auto* leader = ASSERT_RESULT(cluster_->GetLeaderMiniMaster());
   ASSERT_NO_FATALS(check_all_masters(leader));
 
-  // The mini cluster's simulated network puts the only TServer in the same group as the first two
-  // masters; a leader elsewhere cannot reach it, and teardown's cluster check would then time out.
+  // The new leader must be one of the first two masters. The mini cluster's simulated network lets
+  // only those reach the TServer, and the cluster check at teardown fails if the leader cannot.
   auto* successor = cluster_->mini_master(leader == cluster_->mini_master(0) ? 1 : 0);
   {
     // Held across the step-down, like a heartbeat that started while this master was the leader.
@@ -739,7 +740,7 @@ TEST_F(MasterHeartbeatITestThreeMasters, LeaderRoleAndReadyTermFollowsLeadership
     ASSERT_OK(StepDown(leader->tablet_peer(), successor->permanent_uuid(), ForceStepDown::kTrue));
     ASSERT_OK(WaitFor([leader]() -> Result<bool> {
       return !leader->catalog_manager().CheckIsLeaderAndReady().ok();
-    }, 10s, "old leader fails the locked leader check"));
+    }, 10s, "old leader fails CheckIsLeaderAndReady"));
     auto s = leader->catalog_manager_impl().CheckLeaderRoleAndReadyTerm();
     ASSERT_TRUE(s.IsIllegalState()) << s;
     ASSERT_STR_CONTAINS(s.message().ToBuffer(), "Not the leader");

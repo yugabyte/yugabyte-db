@@ -1370,12 +1370,13 @@ TEST_F(MasterTest, ValidateReplicationInfoRequiresTserversOnStorageTier) {
   ASSERT_FALSE(resp.has_error()) << resp.ShortDebugString();
 }
 
-// The master Raft config rides on a heartbeat only while the TServer's config index is behind.
+// The TSHeartbeat response has master_config only if the config_index in the request is lower than
+// the committed_op_index of the master's committed Raft config.
 TEST_F(MasterTest, HeartbeatMasterConfigOnlyWhenBehind) {
-  const char* kTsUUID = "my-ts-uuid";
+  const char* kTServerUuid = "my-ts-uuid";
 
   TSToMasterCommonPB common;
-  common.mutable_ts_instance()->set_permanent_uuid(kTsUUID);
+  common.mutable_ts_instance()->set_permanent_uuid(kTServerUuid);
   common.mutable_ts_instance()->set_instance_seqno(1);
   const auto universe_uuid =
       ASSERT_RESULT(mini_master_->catalog_manager().GetClusterConfig()).universe_uuid();

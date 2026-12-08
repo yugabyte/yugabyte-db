@@ -71,6 +71,8 @@ MasterClusterHandler* MasterServiceBase::handler(MasterClusterHandler*) {
 
 YsqlManager* MasterServiceBase::handler(YsqlManager*) { return &server_->ysql_manager_impl(); }
 
+// NO_THREAD_SAFETY_ANALYSIS on both overloads: they release the caller's leader lock through a
+// pointer, and only when hold_catalog_lock is false, which the analysis cannot express.
 Status HandleLockAndCallFunction(
     const std::function<Status()>& f,
     HoldCatalogLock hold_catalog_lock,

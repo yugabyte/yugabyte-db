@@ -1174,7 +1174,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
     // Set the current committed config.
   Status GetCurrentConfig(consensus::ConsensusStatePB *cpb) const override;
 
-  // Lock-free committed_op_index of the sys catalog's committed config.
+  // Returns the committed_op_index of the sys catalog's committed config. Does not take the Raft
+  // state lock.
   Result<int64_t> GetCommittedConfigIndex() const;
 
   // Return OK if this CatalogManager is a leader in a consensus configuration and if
@@ -1183,8 +1184,13 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // initialized before calling this method.
   Status CheckIsLeaderAndReady() const override;
 
-  // Lock-free: this master's sys catalog role is LEADER and leader_ready_term_ is its term. These
-  // are the checks CheckIsLeaderAndReady adds to a passed ScopedLeaderSharedLock; use inside one.
+  // Returns OK if the catalog manager is running and not in shell mode, the sys catalog tablet
+  // peer's consensus is available, this master's role in the active Raft config is LEADER, and its
+  // current term equals leader_ready_term_. Takes neither the Raft state lock nor state_lock_.
+  //
+  // Precondition: the caller holds a ScopedLeaderSharedLock that passed (IsInitializedAndIsLeader()
+  // returned true); the annotation checks only that it is held. Under such a lock this agrees with
+  // CheckIsLeaderAndReady, which uses the committed config.
   Status CheckLeaderRoleAndReadyTerm() const REQUIRES_SHARED(leader_mutex_);
 
   Status IsEpochValid(const LeaderEpoch& epoch) const;
@@ -2259,10 +2265,10 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   // This method is submitted to 'leader_initialization_pool_' by
   // ElectedAsLeaderCb above. It:
-  // 1) Acquired 'lock_'
+  // 1) Acquired 'mutex_'
   // 2) Runs the various Visitors defined below
-  // 3) Releases 'lock_' and if successful, updates 'leader_ready_term_'
-  // to true (under state_lock_).
+  // 3) Releases 'mutex_' and, if successful, sets 'leader_ready_term_' to the loaded term
+  //    while still holding leader_mutex_ exclusively.
   void LoadSysCatalogDataTask();
 
   // This method checks that resource such as keyspace is available for GrantRevokePermission
@@ -2922,12 +2928,11 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
     kClosing
   };
 
-  // Lock protecting state_, leader_ready_term_
+  // Lock protecting state_. Writers of state_ hold it; GetStateLockFree() reads without it.
   mutable simple_spinlock state_lock_;
   std::atomic<State> state_ GUARDED_BY(state_lock_);
 
-  // Lock-free read of state_; writers hold state_lock_.
-  State StateNoLock() const NO_THREAD_SAFETY_ANALYSIS { return state_.load(); }
+  State GetStateLockFree() const NO_THREAD_SAFETY_ANALYSIS { return state_.load(); }
 
   // Used to defer Master<->TabletServer work from reactor threads onto a thread where
   // blocking behavior is permissible.
@@ -2946,6 +2951,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // data structures. This is used to "fence" client and tablet server requests
   // that depend on the in-memory state until this master can respond
   // correctly.
+  // Written only with leader_mutex_ held exclusively, so it does not change while a
+  // ScopedLeaderSharedLock is held. Not reset when leadership is lost.
   std::atomic<int64_t> leader_ready_term_ = -1;
 
   // See catalog_loaded_term().
