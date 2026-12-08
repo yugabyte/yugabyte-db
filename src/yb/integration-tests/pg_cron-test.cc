@@ -1280,8 +1280,8 @@ TEST_F(PgCronCatalogVersionTest, JobWorkerProcedureIsLaggingAcrossCommits) {
     }
     if (!std::get<1>(rows.front())) {
       const auto s = WaitFor(job_done, 5s * kTimeMultiplier, "Wait for the job worker to finish");
-      ASSERT_OK(s) << "Job worker " << worker_pid << " not lagging in sample " << samples
-                   << ", backends:\n" << DumpBackends(cron_conn);
+      ASSERT_TRUE(s.ok()) << s << ": job worker " << worker_pid << " not lagging in sample "
+                          << samples << ", backends:\n" << DumpBackends(cron_conn);
       break;
     }
     ++samples;
