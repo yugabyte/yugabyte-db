@@ -1,0 +1,3 @@
+bin/
+yba_mcp-*
+internal/manifest/data/*.json
