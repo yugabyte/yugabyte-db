@@ -2425,13 +2425,20 @@ Status CatalogManager::CheckIsLeaderAndReady() const {
 
 Status CatalogManager::CheckLeaderRoleAndReadyTerm() const {
   AssertLeaderLockAcquiredForReading();
-  const auto state = StateNoLock();
+  const auto state = GetStateLockFree();
   if (PREDICT_FALSE(state != kRunning)) {
     return STATUS_FORMAT(ServiceUnavailable,
         "Catalog manager is shutting down. State: $0", state);
   }
 
-  const auto [role, term] = VERIFY_RESULT(tablet_peer()->GetRaftConsensus())->GetRoleAndTerm();
+  if (master_->opts().IsShellMode()) {
+    return STATUS_FORMAT(IllegalState,
+        "Catalog manager of $0 is in shell mode, not the leader", master_->fs_manager()->uuid());
+  }
+  auto tablet_peer = sys_catalog_->tablet_peer();
+  SCHECK(tablet_peer, IllegalState, "Node $0 peer not initialized.",
+         master_->fs_manager()->uuid());
+  const auto [role, term] = VERIFY_RESULT(tablet_peer->GetRaftConsensus())->GetRoleAndTerm();
   if (PREDICT_FALSE(role != PeerRole::LEADER)) {
     return STATUS_FORMAT(
         IllegalState, "Not the leader. Role: $0, term: $1", PeerRole_Name(role), term);
@@ -6263,6 +6270,8 @@ Status CatalogManager::GetPlacementLocalTransactionStatusTablets(
   return Status::OK();
 }
 
+// NO_THREAD_SAFETY_ANALYSIS: the analysis cannot follow the leader lock through the conditional
+// lock.Unlock() calls before a retry of the loop.
 Status CatalogManager::GetTransactionStatusTablets(
     const GetTransactionStatusTabletsRequestPB* req,
     GetTransactionStatusTabletsResponsePB* resp,
