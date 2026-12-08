@@ -863,11 +863,14 @@ DROP TABLE transitive;
 -- generated column in the primary key (_gen) and as an equivalent expression
 -- index (_expr).  :R iterates the two tables; BitmapScan(:R) hints whichever
 -- index applies.
--- Type guard.  The bucket hashes c, an int.  "c = 5::bigint" uses the
--- cross-type int4/int8 "=", and yb_hash_code hashes 5::int4 and 5::int8
--- differently, so the bigint constant is converted to int before it is
--- substituted and the arm derives the bucket of 5.  Both rows (5 and 6) are
--- returned.
+-- Type guard.  The bucket hashes c, an int, and yb_hash_code hashes 5::int4
+-- and 5::int8 differently.  An arm comparing c to an integer of another width
+-- uses a cross-type "=", so its constant is converted to int before it is
+-- substituted: "c = 5::bigint" (narrowing) and "c = 5::smallint" (widening)
+-- derive the bucket of 5, and both rows (5 and 6) are returned.  A narrowing
+-- constant outside int's range, "c = 4294967301::bigint", equals no row and
+-- derives nothing; only row 6 is returned.  The other cross-type cases are in
+-- the section on cross-type values at the end of this file.
 CREATE TABLE guard_type_gen (
     c int,
     bucket_id int GENERATED ALWAYS AS (yb_hash_code(c) % 5) STORED,
@@ -883,8 +886,11 @@ CREATE INDEX NONCONCURRENTLY ON guard_type_expr ((yb_hash_code(c) % 5) ASC, c AS
 \set ECHO none
 INSERT INTO guard_type_gen(c) VALUES (5), (6), (7);
 INSERT INTO guard_type_expr(c) VALUES (5), (6), (7);
+\set Q1 '5::bigint'
+\set Q2 '5::smallint'
+\set Q3 '4294967301::bigint'
 \set Rnext :abs_srcdir '/yb_commands/bitmap_hint_from_R.sql'
-\set query ':P :hint SELECT c FROM :R WHERE c = 6 OR c = 5::bigint ORDER BY c;'
+\set query ':P :hint SELECT c FROM :R WHERE c = 6 OR c = :Q ORDER BY c;'
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
@@ -916,6 +922,62 @@ EXPLAIN (COSTS OFF) /*+BitmapScan(guard_type_expr)*/ SELECT c FROM guard_type_ex
                      Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code(('5'::bigint)::integer) % 5)) AND (c = '5'::bigint))
 (9 rows)
 
+EXPLAIN (COSTS OFF) /*+BitmapScan(guard_type_gen)*/ SELECT c FROM guard_type_gen WHERE c = 6 OR c = 5::smallint ORDER BY c;
+                                                                            QUERY PLAN                                                                             
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: c
+   ->  YB Bitmap Table Scan on guard_type_gen
+         Recheck Cond: (((bucket_id = (yb_hash_code(6) % 5)) AND (c = 6)) OR ((bucket_id = (yb_hash_code(('5'::smallint)::integer) % 5)) AND (c = '5'::smallint)))
+         ->  BitmapOr
+               ->  Bitmap Index Scan on guard_type_gen_pkey
+                     Index Cond: ((bucket_id = (yb_hash_code(6) % 5)) AND (c = 6))
+               ->  Bitmap Index Scan on guard_type_gen_pkey
+                     Index Cond: ((bucket_id = (yb_hash_code(('5'::smallint)::integer) % 5)) AND (c = '5'::smallint))
+(9 rows)
+
+EXPLAIN (COSTS OFF) /*+BitmapScan(guard_type_expr)*/ SELECT c FROM guard_type_expr WHERE c = 6 OR c = 5::smallint ORDER BY c;
+                                                                                        QUERY PLAN                                                                                         
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: c
+   ->  YB Bitmap Table Scan on guard_type_expr
+         Recheck Cond: ((((yb_hash_code(c) % 5) = (yb_hash_code(6) % 5)) AND (c = 6)) OR (((yb_hash_code(c) % 5) = (yb_hash_code(('5'::smallint)::integer) % 5)) AND (c = '5'::smallint)))
+         ->  BitmapOr
+               ->  Bitmap Index Scan on guard_type_expr_expr_c_idx
+                     Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code(6) % 5)) AND (c = 6))
+               ->  Bitmap Index Scan on guard_type_expr_expr_c_idx
+                     Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code(('5'::smallint)::integer) % 5)) AND (c = '5'::smallint))
+(9 rows)
+
+EXPLAIN (COSTS OFF) /*+BitmapScan(guard_type_gen)*/ SELECT c FROM guard_type_gen WHERE c = 6 OR c = 4294967301::bigint ORDER BY c;
+                                               QUERY PLAN                                                
+---------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: c
+   ->  YB Bitmap Table Scan on guard_type_gen
+         Recheck Cond: (((bucket_id = (yb_hash_code(6) % 5)) AND (c = 6)) OR (c = '4294967301'::bigint))
+         ->  BitmapOr
+               ->  Bitmap Index Scan on guard_type_gen_pkey
+                     Index Cond: ((bucket_id = (yb_hash_code(6) % 5)) AND (c = 6))
+               ->  Bitmap Index Scan on guard_type_gen_pkey
+                     Index Cond: (c = '4294967301'::bigint)
+(9 rows)
+
+EXPLAIN (COSTS OFF) /*+BitmapScan(guard_type_expr)*/ SELECT c FROM guard_type_expr WHERE c = 6 OR c = 4294967301::bigint ORDER BY c;
+                                                     QUERY PLAN                                                      
+---------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: c
+   ->  YB Bitmap Table Scan on guard_type_expr
+         Recheck Cond: ((((yb_hash_code(c) % 5) = (yb_hash_code(6) % 5)) AND (c = 6)) OR (c = '4294967301'::bigint))
+         ->  BitmapOr
+               ->  Bitmap Index Scan on guard_type_expr_expr_c_idx
+                     Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code(6) % 5)) AND (c = 6))
+               ->  Bitmap Index Scan on guard_type_expr_expr_c_idx
+                     Index Cond: (c = '4294967301'::bigint)
+(9 rows)
+
 /*+BitmapScan(guard_type_gen)*/ SELECT c FROM guard_type_gen WHERE c = 6 OR c = 5::bigint ORDER BY c;
  c 
 ---
@@ -925,493 +987,20 @@ EXPLAIN (COSTS OFF) /*+BitmapScan(guard_type_expr)*/ SELECT c FROM guard_type_ex
 
 /*+BitmapScan(guard_type_expr)*/ SELECT c FROM guard_type_expr WHERE c = 6 OR c = 5::bigint ORDER BY c;
 (output identical to previous)
+/*+BitmapScan(guard_type_gen)*/ SELECT c FROM guard_type_gen WHERE c = 6 OR c = 5::smallint ORDER BY c;
+(output identical to previous)
+/*+BitmapScan(guard_type_expr)*/ SELECT c FROM guard_type_expr WHERE c = 6 OR c = 5::smallint ORDER BY c;
+(output identical to previous)
+/*+BitmapScan(guard_type_gen)*/ SELECT c FROM guard_type_gen WHERE c = 6 OR c = 4294967301::bigint ORDER BY c;
+ c 
+---
+ 6
+(1 row)
+
+/*+BitmapScan(guard_type_expr)*/ SELECT c FROM guard_type_expr WHERE c = 6 OR c = 4294967301::bigint ORDER BY c;
+(output identical to previous)
+\unset Q3
 DROP TABLE guard_type_gen, guard_type_expr;
--- An integer of another width is converted to the column's type before it is
--- substituted.  Widening always fits.  A narrowing constant that does not fit
--- equals no row and derives nothing.  A narrowing parameter or join value that
--- does not fit is guarded to NULL, and the original equality matches no row.
-CREATE TABLE int_b8 (c bigint);
-CREATE INDEX NONCONCURRENTLY int_b8_idx ON int_b8 ((yb_hash_code(c) % 5) ASC, c ASC);
-CREATE TABLE int_i4 (c int);
-CREATE INDEX NONCONCURRENTLY int_i4_idx ON int_i4 ((yb_hash_code(c) % 5) ASC, c ASC);
-INSERT INTO int_b8 VALUES (5), (6), (7);
-INSERT INTO int_i4 VALUES (5), (6), (7);
-ANALYZE int_b8, int_i4;
--- Widening: an int constant, and an int parameter in a generic plan
-\set query ':P /*+ IndexScan(int_b8 int_b8_idx) */ SELECT c FROM int_b8 WHERE c = 5;'
-\i :run_query
-\set _echo_run_query :ECHO
-\set ECHO none
-EXPLAIN (COSTS OFF) /*+ IndexScan(int_b8 int_b8_idx) */ SELECT c FROM int_b8 WHERE c = 5;
-                                      QUERY PLAN                                       
----------------------------------------------------------------------------------------
- Index Scan using int_b8_idx on int_b8
-   Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code((5)::bigint) % 5)) AND (c = 5))
-(2 rows)
-
-/*+ IndexScan(int_b8 int_b8_idx) */ SELECT c FROM int_b8 WHERE c = 5;
- c 
----
- 5
-(1 row)
-
-SET plan_cache_mode = force_generic_plan;
-PREPARE int_widen(int) AS
-    /*+ IndexScan(int_b8 int_b8_idx) */ SELECT c FROM int_b8 WHERE c = $1;
-\set query ':P EXECUTE int_widen(5);'
-\i :run_query
-\set _echo_run_query :ECHO
-\set ECHO none
-EXPLAIN (COSTS OFF) EXECUTE int_widen(5);
-                                       QUERY PLAN                                        
------------------------------------------------------------------------------------------
- Index Scan using int_b8_idx on int_b8
-   Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code(($1)::bigint) % 5)) AND (c = $1))
-(2 rows)
-
-EXECUTE int_widen(5);
- c 
----
- 5
-(1 row)
-
--- Narrowing constant: one that fits, one that does not
-\set query ':P /*+ IndexScan(int_i4 int_i4_idx) */ SELECT c FROM int_i4 WHERE c = 5::bigint;'
-\i :run_query
-\set _echo_run_query :ECHO
-\set ECHO none
-EXPLAIN (COSTS OFF) /*+ IndexScan(int_i4 int_i4_idx) */ SELECT c FROM int_i4 WHERE c = 5::bigint;
-                                                 QUERY PLAN                                                 
-------------------------------------------------------------------------------------------------------------
- Index Scan using int_i4_idx on int_i4
-   Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code(('5'::bigint)::integer) % 5)) AND (c = '5'::bigint))
-(2 rows)
-
-/*+ IndexScan(int_i4 int_i4_idx) */ SELECT c FROM int_i4 WHERE c = 5::bigint;
- c 
----
- 5
-(1 row)
-
-\set query ':P /*+ IndexScan(int_i4 int_i4_idx) */ SELECT c FROM int_i4 WHERE c = 4294967301::bigint;'
-\i :run_query
-\set _echo_run_query :ECHO
-\set ECHO none
-EXPLAIN (COSTS OFF) /*+ IndexScan(int_i4 int_i4_idx) */ SELECT c FROM int_i4 WHERE c = 4294967301::bigint;
-                QUERY PLAN                
-------------------------------------------
- Index Scan using int_i4_idx on int_i4
-   Index Cond: (c = '4294967301'::bigint)
-(2 rows)
-
-/*+ IndexScan(int_i4 int_i4_idx) */ SELECT c FROM int_i4 WHERE c = 4294967301::bigint;
- c 
----
-(0 rows)
-
--- Narrowing parameter in a generic plan: a value that fits, one that does not
-PREPARE int_narrow(bigint) AS
-    /*+ IndexScan(int_i4 int_i4_idx) */ SELECT c FROM int_i4 WHERE c = $1;
-\set query ':P EXECUTE int_narrow(5);'
-\i :run_query
-\set _echo_run_query :ECHO
-\set ECHO none
-EXPLAIN (COSTS OFF) EXECUTE int_narrow(5);
-                                                                                           QUERY PLAN                                                                                            
--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Index Scan using int_i4_idx on int_i4
-   Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code(CASE WHEN (($1 >= '-2147483648'::bigint) AND ($1 <= '2147483647'::bigint)) THEN ($1)::integer ELSE NULL::integer END) % 5)) AND (c = $1))
-(2 rows)
-
-EXECUTE int_narrow(5);
- c 
----
- 5
-(1 row)
-
-\set query ':P EXECUTE int_narrow(4294967301);'
-\i :run_query
-\set _echo_run_query :ECHO
-\set ECHO none
-EXPLAIN (COSTS OFF) EXECUTE int_narrow(4294967301);
-                                                                                           QUERY PLAN                                                                                            
--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Index Scan using int_i4_idx on int_i4
-   Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code(CASE WHEN (($1 >= '-2147483648'::bigint) AND ($1 <= '2147483647'::bigint)) THEN ($1)::integer ELSE NULL::integer END) % 5)) AND (c = $1))
-(2 rows)
-
-EXECUTE int_narrow(4294967301);
- c 
----
-(0 rows)
-
-DEALLOCATE int_widen;
-DEALLOCATE int_narrow;
-RESET plan_cache_mode;
--- Joins: an int column to the bigint bucket key, a bigint column to the int one
-CREATE TABLE int_ref (id int PRIMARY KEY, r4 int, r8 bigint);
-INSERT INTO int_ref VALUES (1, 5, 5), (2, 7, 4294967301);
-ANALYZE int_ref;
-\set hint '/*+ Leading((int_ref int_b8)) NestLoop(int_ref int_b8) IndexScan(int_b8 int_b8_idx) */'
-\set query ':P :hint SELECT int_ref.id, int_b8.c FROM int_ref JOIN int_b8 ON int_b8.c = int_ref.r4 ORDER BY int_ref.id;'
-\i :run_query
-\set _echo_run_query :ECHO
-\set ECHO none
-EXPLAIN (COSTS OFF) /*+ Leading((int_ref int_b8)) NestLoop(int_ref int_b8) IndexScan(int_b8 int_b8_idx) */ SELECT int_ref.id, int_b8.c FROM int_ref JOIN int_b8 ON int_b8.c = int_ref.r4 ORDER BY int_ref.id;
-                                                     QUERY PLAN                                                      
----------------------------------------------------------------------------------------------------------------------
- Sort
-   Sort Key: int_ref.id
-   ->  Nested Loop
-         ->  Seq Scan on int_ref
-         ->  Index Scan using int_b8_idx on int_b8
-               Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code((int_ref.r4)::bigint) % 5)) AND (c = int_ref.r4))
-(6 rows)
-
-/*+ Leading((int_ref int_b8)) NestLoop(int_ref int_b8) IndexScan(int_b8 int_b8_idx) */ SELECT int_ref.id, int_b8.c FROM int_ref JOIN int_b8 ON int_b8.c = int_ref.r4 ORDER BY int_ref.id;
- id | c 
-----+---
-  1 | 5
-  2 | 7
-(2 rows)
-
-\set hint '/*+ Leading((int_ref int_i4)) NestLoop(int_ref int_i4) IndexScan(int_i4 int_i4_idx) */'
-\set query ':P :hint SELECT int_ref.id, int_i4.c FROM int_ref JOIN int_i4 ON int_i4.c = int_ref.r8 ORDER BY int_ref.id;'
-\i :run_query
-\set _echo_run_query :ECHO
-\set ECHO none
-EXPLAIN (COSTS OFF) /*+ Leading((int_ref int_i4)) NestLoop(int_ref int_i4) IndexScan(int_i4 int_i4_idx) */ SELECT int_ref.id, int_i4.c FROM int_ref JOIN int_i4 ON int_i4.c = int_ref.r8 ORDER BY int_ref.id;
-                                                                                                                 QUERY PLAN                                                                                                                  
----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Sort
-   Sort Key: int_ref.id
-   ->  Nested Loop
-         ->  Seq Scan on int_ref
-         ->  Index Scan using int_i4_idx on int_i4
-               Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code(CASE WHEN ((int_ref.r8 >= '-2147483648'::bigint) AND (int_ref.r8 <= '2147483647'::bigint)) THEN (int_ref.r8)::integer ELSE NULL::integer END) % 5)) AND (c = int_ref.r8))
-(6 rows)
-
-/*+ Leading((int_ref int_i4)) NestLoop(int_ref int_i4) IndexScan(int_i4 int_i4_idx) */ SELECT int_ref.id, int_i4.c FROM int_ref JOIN int_i4 ON int_i4.c = int_ref.r8 ORDER BY int_ref.id;
- id | c 
-----+---
-  1 | 5
-(1 row)
-
--- The same joins under Batched Nested Loop, which batches the converted outer
--- value
-\set hint '/*+ Leading((int_ref int_b8)) YbBatchedNL(int_ref int_b8) IndexScan(int_b8 int_b8_idx) */'
-\set query ':P :hint SELECT int_ref.id, int_b8.c FROM int_ref JOIN int_b8 ON int_b8.c = int_ref.r4 ORDER BY int_ref.id;'
-\i :run_query
-\set _echo_run_query :ECHO
-\set ECHO none
-EXPLAIN (COSTS OFF) /*+ Leading((int_ref int_b8)) YbBatchedNL(int_ref int_b8) IndexScan(int_b8 int_b8_idx) */ SELECT int_ref.id, int_b8.c FROM int_ref JOIN int_b8 ON int_b8.c = int_ref.r4 ORDER BY int_ref.id;
-                                                                                                                                   QUERY PLAN                                                                                                                                   
---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Sort
-   Sort Key: int_ref.id
-   ->  YB Batched Nested Loop Join
-         Join Filter: (int_b8.c = int_ref.r4)
-         ->  Seq Scan on int_ref
-         ->  Index Scan using int_b8_idx on int_b8
-               Index Cond: (ROW((yb_hash_code(c) % 5), c) = ANY (ARRAY[ROW((yb_hash_code((int_ref.r4)::bigint) % 5), int_ref.r4), ROW((yb_hash_code(($1)::bigint) % 5), $1), ROW((yb_hash_code(($2)::bigint) % 5), $2), ..., ROW((yb_hash_code(($1023)::bigint) % 5), $1023)]))
-(7 rows)
-
-/*+ Leading((int_ref int_b8)) YbBatchedNL(int_ref int_b8) IndexScan(int_b8 int_b8_idx) */ SELECT int_ref.id, int_b8.c FROM int_ref JOIN int_b8 ON int_b8.c = int_ref.r4 ORDER BY int_ref.id;
- id | c 
-----+---
-  1 | 5
-  2 | 7
-(2 rows)
-
-\set hint '/*+ Leading((int_ref int_i4)) YbBatchedNL(int_ref int_i4) IndexScan(int_i4 int_i4_idx) */'
-\set query ':P :hint SELECT int_ref.id, int_i4.c FROM int_ref JOIN int_i4 ON int_i4.c = int_ref.r8 ORDER BY int_ref.id;'
-\i :run_query
-\set _echo_run_query :ECHO
-\set ECHO none
-EXPLAIN (COSTS OFF) /*+ Leading((int_ref int_i4)) YbBatchedNL(int_ref int_i4) IndexScan(int_i4 int_i4_idx) */ SELECT int_ref.id, int_i4.c FROM int_ref JOIN int_i4 ON int_i4.c = int_ref.r8 ORDER BY int_ref.id;
-                                                                                                                                                                                                                                                                                                                                                              QUERY PLAN                                                                                                                                                                                                                                                                                                                                                              
---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Sort
-   Sort Key: int_ref.id
-   ->  YB Batched Nested Loop Join
-         Join Filter: (int_i4.c = int_ref.r8)
-         ->  Seq Scan on int_ref
-         ->  Index Scan using int_i4_idx on int_i4
-               Index Cond: (ROW((yb_hash_code(c) % 5), c) = ANY (ARRAY[ROW((yb_hash_code(CASE WHEN ((int_ref.r8 >= '-2147483648'::bigint) AND (int_ref.r8 <= '2147483647'::bigint)) THEN (int_ref.r8)::integer ELSE NULL::integer END) % 5), int_ref.r8), ROW((yb_hash_code(CASE WHEN (($1 >= '-2147483648'::bigint) AND ($1 <= '2147483647'::bigint)) THEN ($1)::integer ELSE NULL::integer END) % 5), $1), ROW((yb_hash_code(CASE WHEN (($2 >= '-2147483648'::bigint) AND ($2 <= '2147483647'::bigint)) THEN ($2)::integer ELSE NULL::integer END) % 5), $2), ..., ROW((yb_hash_code(CASE WHEN (($1023 >= '-2147483648'::bigint) AND ($1023 <= '2147483647'::bigint)) THEN ($1023)::integer ELSE NULL::integer END) % 5), $1023)]))
-(7 rows)
-
-/*+ Leading((int_ref int_i4)) YbBatchedNL(int_ref int_i4) IndexScan(int_i4 int_i4_idx) */ SELECT int_ref.id, int_i4.c FROM int_ref JOIN int_i4 ON int_i4.c = int_ref.r8 ORDER BY int_ref.id;
- id | c 
-----+---
-  1 | 5
-(1 row)
-
-SET plan_cache_mode = force_generic_plan;
--- A parameter inside an expression: COALESCE($1, 0) is an int
-PREPARE int_coalesce(int) AS
-    /*+ IndexScan(int_b8 int_b8_idx) */ SELECT c FROM int_b8 WHERE c = COALESCE($1, 0);
-\set query ':P EXECUTE int_coalesce(5);'
-\i :run_query
-\set _echo_run_query :ECHO
-\set ECHO none
-EXPLAIN (COSTS OFF) EXECUTE int_coalesce(5);
-                                                    QUERY PLAN                                                     
--------------------------------------------------------------------------------------------------------------------
- Index Scan using int_b8_idx on int_b8
-   Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code((COALESCE($1, 0))::bigint) % 5)) AND (c = COALESCE($1, 0)))
-(2 rows)
-
-EXECUTE int_coalesce(5);
- c 
----
- 5
-(1 row)
-
--- A value of the column's type is preferred over one that needs a conversion
-PREPARE int_prefer(bigint, int) AS
-    /*+ IndexScan(int_i4 int_i4_idx) */ SELECT c FROM int_i4 WHERE c = $1 AND c = $2;
-\set query ':P EXECUTE int_prefer(5, 5);'
-\i :run_query
-\set _echo_run_query :ECHO
-\set ECHO none
-EXPLAIN (COSTS OFF) EXECUTE int_prefer(5, 5);
-                                     QUERY PLAN                                      
--------------------------------------------------------------------------------------
- Result
-   One-Time Filter: ($1 = $2)
-   ->  Index Scan using int_i4_idx on int_i4
-         Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code($2) % 5)) AND (c = $2))
-(4 rows)
-
-EXECUTE int_prefer(5, 5);
- c 
----
- 5
-(1 row)
-
-DEALLOCATE int_coalesce;
-DEALLOCATE int_prefer;
-RESET plan_cache_mode;
--- smallint column: int and bigint values narrow to it
-CREATE TABLE int_i2 (c smallint);
-CREATE INDEX NONCONCURRENTLY int_i2_idx ON int_i2 ((yb_hash_code(c) % 5) ASC, c ASC);
-INSERT INTO int_i2 VALUES (5), (6), (7);
-ANALYZE int_i2;
-\set query ':P /*+ IndexScan(int_i2 int_i2_idx) */ SELECT c FROM int_i2 WHERE c = 5;'
-\i :run_query
-\set _echo_run_query :ECHO
-\set ECHO none
-EXPLAIN (COSTS OFF) /*+ IndexScan(int_i2 int_i2_idx) */ SELECT c FROM int_i2 WHERE c = 5;
-                                       QUERY PLAN                                        
------------------------------------------------------------------------------------------
- Index Scan using int_i2_idx on int_i2
-   Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code((5)::smallint) % 5)) AND (c = 5))
-(2 rows)
-
-/*+ IndexScan(int_i2 int_i2_idx) */ SELECT c FROM int_i2 WHERE c = 5;
- c 
----
- 5
-(1 row)
-
-\set query ':P /*+ IndexScan(int_i2 int_i2_idx) */ SELECT c FROM int_i2 WHERE c = 70000;'
-\i :run_query
-\set _echo_run_query :ECHO
-\set ECHO none
-EXPLAIN (COSTS OFF) /*+ IndexScan(int_i2 int_i2_idx) */ SELECT c FROM int_i2 WHERE c = 70000;
-              QUERY PLAN               
----------------------------------------
- Index Scan using int_i2_idx on int_i2
-   Index Cond: (c = 70000)
-(2 rows)
-
-/*+ IndexScan(int_i2 int_i2_idx) */ SELECT c FROM int_i2 WHERE c = 70000;
- c 
----
-(0 rows)
-
-SET plan_cache_mode = force_generic_plan;
-PREPARE int_narrow2(bigint) AS
-    /*+ IndexScan(int_i2 int_i2_idx) */ SELECT c FROM int_i2 WHERE c = $1;
-\set query ':P EXECUTE int_narrow2(5);'
-\i :run_query
-\set _echo_run_query :ECHO
-\set ECHO none
-EXPLAIN (COSTS OFF) EXECUTE int_narrow2(5);
-                                                                                       QUERY PLAN                                                                                        
------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Index Scan using int_i2_idx on int_i2
-   Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code(CASE WHEN (($1 >= '-32768'::bigint) AND ($1 <= '32767'::bigint)) THEN ($1)::smallint ELSE NULL::smallint END) % 5)) AND (c = $1))
-(2 rows)
-
-EXECUTE int_narrow2(5);
- c 
----
- 5
-(1 row)
-
-\set query ':P EXECUTE int_narrow2(70000);'
-\i :run_query
-\set _echo_run_query :ECHO
-\set ECHO none
-EXPLAIN (COSTS OFF) EXECUTE int_narrow2(70000);
-                                                                                       QUERY PLAN                                                                                        
------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Index Scan using int_i2_idx on int_i2
-   Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code(CASE WHEN (($1 >= '-32768'::bigint) AND ($1 <= '32767'::bigint)) THEN ($1)::smallint ELSE NULL::smallint END) % 5)) AND (c = $1))
-(2 rows)
-
-EXECUTE int_narrow2(70000);
- c 
----
-(0 rows)
-
--- smallint parameter widening to a bigint column
-PREPARE int_widen2(smallint) AS
-    /*+ IndexScan(int_b8 int_b8_idx) */ SELECT c FROM int_b8 WHERE c = $1;
-\set query ':P EXECUTE int_widen2(5);'
-\i :run_query
-\set _echo_run_query :ECHO
-\set ECHO none
-EXPLAIN (COSTS OFF) EXECUTE int_widen2(5);
-                                       QUERY PLAN                                        
------------------------------------------------------------------------------------------
- Index Scan using int_b8_idx on int_b8
-   Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code(($1)::bigint) % 5)) AND (c = $1))
-(2 rows)
-
-EXECUTE int_widen2(5);
- c 
----
- 5
-(1 row)
-
-DEALLOCATE int_narrow2;
-DEALLOCATE int_widen2;
-RESET plan_cache_mode;
--- Stored generated bucket column (GH#36121): a constant, a parameter, joins
--- and a DELETE
-CREATE TABLE int_gen (id int PRIMARY KEY, k bigint,
-    bk int GENERATED ALWAYS AS (yb_hash_code(k) % 5) STORED);
-CREATE INDEX NONCONCURRENTLY int_gen_idx ON int_gen (bk ASC, k ASC);
-INSERT INTO int_gen SELECT i, i % 10 FROM generate_series(1, 40) i;
-ANALYZE int_gen;
-\set query ':P /*+ IndexScan(int_gen int_gen_idx) */ SELECT count(*) FROM int_gen WHERE k = 5;'
-\i :run_query
-\set _echo_run_query :ECHO
-\set ECHO none
-EXPLAIN (COSTS OFF) /*+ IndexScan(int_gen int_gen_idx) */ SELECT count(*) FROM int_gen WHERE k = 5;
-                                QUERY PLAN                                
---------------------------------------------------------------------------
- Finalize Aggregate
-   ->  Index Scan using int_gen_idx on int_gen
-         Index Cond: ((bk = (yb_hash_code((5)::bigint) % 5)) AND (k = 5))
-         Partial Aggregate: true
-(4 rows)
-
-/*+ IndexScan(int_gen int_gen_idx) */ SELECT count(*) FROM int_gen WHERE k = 5;
- count 
--------
-     4
-(1 row)
-
-SET plan_cache_mode = force_generic_plan;
-PREPARE int_gen_p(int) AS
-    /*+ IndexScan(int_gen int_gen_idx) */ SELECT count(*) FROM int_gen WHERE k = $1;
-\set query ':P EXECUTE int_gen_p(5);'
-\i :run_query
-\set _echo_run_query :ECHO
-\set ECHO none
-EXPLAIN (COSTS OFF) EXECUTE int_gen_p(5);
-                                 QUERY PLAN                                 
-----------------------------------------------------------------------------
- Finalize Aggregate
-   ->  Index Scan using int_gen_idx on int_gen
-         Index Cond: ((bk = (yb_hash_code(($1)::bigint) % 5)) AND (k = $1))
-         Partial Aggregate: true
-(4 rows)
-
-EXECUTE int_gen_p(5);
- count 
--------
-     4
-(1 row)
-
-DEALLOCATE int_gen_p;
-RESET plan_cache_mode;
-\set hint '/*+ Leading((int_ref int_gen)) NestLoop(int_ref int_gen) IndexScan(int_gen int_gen_idx) */'
-\set query ':P :hint SELECT int_ref.id, count(*) FROM int_ref JOIN int_gen ON int_gen.k = int_ref.r4 GROUP BY int_ref.id ORDER BY int_ref.id;'
-\i :run_query
-\set _echo_run_query :ECHO
-\set ECHO none
-EXPLAIN (COSTS OFF) /*+ Leading((int_ref int_gen)) NestLoop(int_ref int_gen) IndexScan(int_gen int_gen_idx) */ SELECT int_ref.id, count(*) FROM int_ref JOIN int_gen ON int_gen.k = int_ref.r4 GROUP BY int_ref.id ORDER BY int_ref.id;
-                                               QUERY PLAN                                               
---------------------------------------------------------------------------------------------------------
- GroupAggregate
-   Group Key: int_ref.id
-   ->  Sort
-         Sort Key: int_ref.id
-         ->  Nested Loop
-               ->  Seq Scan on int_ref
-               ->  Index Scan using int_gen_idx on int_gen
-                     Index Cond: ((bk = (yb_hash_code((int_ref.r4)::bigint) % 5)) AND (k = int_ref.r4))
-(8 rows)
-
-/*+ Leading((int_ref int_gen)) NestLoop(int_ref int_gen) IndexScan(int_gen int_gen_idx) */ SELECT int_ref.id, count(*) FROM int_ref JOIN int_gen ON int_gen.k = int_ref.r4 GROUP BY int_ref.id ORDER BY int_ref.id;
- id | count 
-----+-------
-  1 |     4
-  2 |     4
-(2 rows)
-
-\set hint '/*+ Leading((int_ref int_gen)) YbBatchedNL(int_ref int_gen) IndexScan(int_gen int_gen_idx) */'
-\set query ':P :hint SELECT int_ref.id, count(*) FROM int_ref JOIN int_gen ON int_gen.k = int_ref.r4 GROUP BY int_ref.id ORDER BY int_ref.id;'
-\i :run_query
-\set _echo_run_query :ECHO
-\set ECHO none
-EXPLAIN (COSTS OFF) /*+ Leading((int_ref int_gen)) YbBatchedNL(int_ref int_gen) IndexScan(int_gen int_gen_idx) */ SELECT int_ref.id, count(*) FROM int_ref JOIN int_gen ON int_gen.k = int_ref.r4 GROUP BY int_ref.id ORDER BY int_ref.id;
-                                                                                                                            QUERY PLAN                                                                                                                             
--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- GroupAggregate
-   Group Key: int_ref.id
-   ->  Sort
-         Sort Key: int_ref.id
-         ->  YB Batched Nested Loop Join
-               Join Filter: (int_gen.k = int_ref.r4)
-               ->  Seq Scan on int_ref
-               ->  Index Scan using int_gen_idx on int_gen
-                     Index Cond: (ROW(bk, k) = ANY (ARRAY[ROW((yb_hash_code((int_ref.r4)::bigint) % 5), int_ref.r4), ROW((yb_hash_code(($1)::bigint) % 5), $1), ROW((yb_hash_code(($2)::bigint) % 5), $2), ..., ROW((yb_hash_code(($1023)::bigint) % 5), $1023)]))
-(9 rows)
-
-/*+ Leading((int_ref int_gen)) YbBatchedNL(int_ref int_gen) IndexScan(int_gen int_gen_idx) */ SELECT int_ref.id, count(*) FROM int_ref JOIN int_gen ON int_gen.k = int_ref.r4 GROUP BY int_ref.id ORDER BY int_ref.id;
- id | count 
-----+-------
-  1 |     4
-  2 |     4
-(2 rows)
-
-\set query ':P /*+ IndexScan(int_gen int_gen_idx) */ WITH d AS (DELETE FROM int_gen WHERE k = 9 RETURNING id) SELECT count(*) FROM d;'
-\i :run_query
-\set _echo_run_query :ECHO
-\set ECHO none
-EXPLAIN (COSTS OFF) /*+ IndexScan(int_gen int_gen_idx) */ WITH d AS (DELETE FROM int_gen WHERE k = 9 RETURNING id) SELECT count(*) FROM d;
-                                    QUERY PLAN                                    
-----------------------------------------------------------------------------------
- Aggregate
-   CTE d
-     ->  Delete on int_gen
-           ->  Index Scan using int_gen_idx on int_gen
-                 Index Cond: ((bk = (yb_hash_code((9)::bigint) % 5)) AND (k = 9))
-   ->  CTE Scan on d
-(6 rows)
-
-/*+ IndexScan(int_gen int_gen_idx) */ WITH d AS (DELETE FROM int_gen WHERE k = 9 RETURNING id) SELECT count(*) FROM d;
- count 
--------
-     4
-(1 row)
-
-DROP TABLE int_b8, int_i4, int_i2, int_gen, int_ref;
 -- Positive control.  Here c is varchar and one arm compares it to a text
 -- constant.  text is binary-coercible to varchar (same representation), so
 -- substituting the constant is safe and the derivation SHOULD still happen --
@@ -1878,15 +1467,19 @@ EXPLAIN (COSTS OFF) /*+ BitmapScan(demo_or) */ SELECT count(*) FROM demo_or WHER
 DROP TABLE demo_or;
 RESET yb_enable_bitmapscan;
 RESET enable_bitmapscan;
--- Substitution requires the const to have the column's type: a double
--- precision const in place of a real column derives an index condition the
--- stored row fails.  (see GH#33908)
+-- Cross-type values (GH#33908, GH#36121).  Deriving the bucket substitutes
+-- the value a column equals into the bucket expression, which must see that
+-- value as the stored datum.  So the value must be binary-coercible to the
+-- column's type, or the expression reads its datum as the wrong type.
+--
+-- Other types: a value of another type derives nothing.
+SET enable_seqscan = off;
+-- A real column with a double precision constant: the expression index on
+-- v::double precision would derive an index condition the stored row fails.
 CREATE TABLE t_xtype (id int PRIMARY KEY, v real);
 CREATE INDEX t_xtype_v ON t_xtype ((v::double precision));
 INSERT INTO t_xtype VALUES (1, 81);
 ANALYZE t_xtype;
-SET enable_seqscan = off;
--- real column vs double precision const
 \set query ':P SELECT v FROM t_xtype WHERE v = 81.0;'
 \i :run_query
 \set _echo_run_query :ECHO
@@ -1905,5 +1498,632 @@ SELECT v FROM t_xtype WHERE v = 81.0;
  81
 (1 row)
 
-RESET enable_seqscan;
 DROP TABLE t_xtype;
+-- A timestamp column with a date constant: substituted into
+-- date_trunc('day', ts), the date datum would be read as a timestamp.
+CREATE TABLE t_xdate (id int PRIMARY KEY, ts timestamp,
+    d timestamp GENERATED ALWAYS AS (date_trunc('day', ts)) STORED);
+CREATE INDEX NONCONCURRENTLY t_xdate_idx ON t_xdate (d ASC, ts ASC);
+INSERT INTO t_xdate SELECT i, timestamp '2024-01-01' + (i || ' hours')::interval
+    FROM generate_series(1, 48) i;
+ANALYZE t_xdate;
+\set query ':P SELECT count(*) FROM t_xdate WHERE ts = ''2024-01-02''::date;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) SELECT count(*) FROM t_xdate WHERE ts = '2024-01-02'::date;
+                     QUERY PLAN                     
+----------------------------------------------------
+ Aggregate
+   ->  Index Only Scan using t_xdate_idx on t_xdate
+         Index Cond: (ts = '01-02-2024'::date)
+(3 rows)
+
+SELECT count(*) FROM t_xdate WHERE ts = '2024-01-02'::date;
+ count 
+-------
+     1
+(1 row)
+
+DROP TABLE t_xdate;
+RESET enable_seqscan;
+-- Integers: an integer of another width is converted to the column's type
+-- before it is substituted.  Widening always fits.  A narrowing constant
+-- outside the column's range equals no row and derives nothing.  A narrowing
+-- parameter or join value is guarded: outside the column's range it becomes
+-- NULL, and the original equality matches no row.
+--
+-- One table per column type, each with the bucket as a stored generated column
+-- in an index (the shape in GH#36121) and as an expression index.  :R hints
+-- each of the two indexes.
+CREATE TABLE xint_i2 (c smallint,
+    bk int GENERATED ALWAYS AS (yb_hash_code(c) % 5) STORED);
+CREATE TABLE xint_i4 (c int,
+    bk int GENERATED ALWAYS AS (yb_hash_code(c) % 5) STORED);
+CREATE TABLE xint_i8 (c bigint,
+    bk int GENERATED ALWAYS AS (yb_hash_code(c) % 5) STORED);
+CREATE INDEX NONCONCURRENTLY xint_i2_gen ON xint_i2 (bk ASC, c ASC);
+CREATE INDEX NONCONCURRENTLY xint_i2_expr ON xint_i2 ((yb_hash_code(c) % 5) ASC, c ASC);
+CREATE INDEX NONCONCURRENTLY xint_i4_gen ON xint_i4 (bk ASC, c ASC);
+CREATE INDEX NONCONCURRENTLY xint_i4_expr ON xint_i4 ((yb_hash_code(c) % 5) ASC, c ASC);
+CREATE INDEX NONCONCURRENTLY xint_i8_gen ON xint_i8 (bk ASC, c ASC);
+CREATE INDEX NONCONCURRENTLY xint_i8_expr ON xint_i8 ((yb_hash_code(c) % 5) ASC, c ASC);
+INSERT INTO xint_i2(c) VALUES (5), (6), (7);
+INSERT INTO xint_i4(c) VALUES (5), (6), (7);
+INSERT INTO xint_i8(c) VALUES (5), (6), (7);
+ANALYZE xint_i2, xint_i4, xint_i8;
+\unset R3
+-- Constants, every pair of widths.  :Q is the value.
+\set Q1 '5::smallint'
+\set Q2 '5::bigint'
+\set R1 '/*+ IndexScan(xint_i4 xint_i4_gen) */'
+\set R2 '/*+ IndexScan(xint_i4 xint_i4_expr) */'
+\set query ':P :R SELECT c FROM xint_i4 WHERE c = :Q;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) /*+ IndexScan(xint_i4 xint_i4_gen) */ SELECT c FROM xint_i4 WHERE c = 5::smallint;
+                                         QUERY PLAN                                          
+---------------------------------------------------------------------------------------------
+ Index Scan using xint_i4_gen on xint_i4
+   Index Cond: ((bk = (yb_hash_code(('5'::smallint)::integer) % 5)) AND (c = '5'::smallint))
+(2 rows)
+
+EXPLAIN (COSTS OFF) /*+ IndexScan(xint_i4 xint_i4_expr) */ SELECT c FROM xint_i4 WHERE c = 5::smallint;
+                                                   QUERY PLAN                                                   
+----------------------------------------------------------------------------------------------------------------
+ Index Scan using xint_i4_expr on xint_i4
+   Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code(('5'::smallint)::integer) % 5)) AND (c = '5'::smallint))
+(2 rows)
+
+EXPLAIN (COSTS OFF) /*+ IndexScan(xint_i4 xint_i4_gen) */ SELECT c FROM xint_i4 WHERE c = 5::bigint;
+                                       QUERY PLAN                                        
+-----------------------------------------------------------------------------------------
+ Index Scan using xint_i4_gen on xint_i4
+   Index Cond: ((bk = (yb_hash_code(('5'::bigint)::integer) % 5)) AND (c = '5'::bigint))
+(2 rows)
+
+EXPLAIN (COSTS OFF) /*+ IndexScan(xint_i4 xint_i4_expr) */ SELECT c FROM xint_i4 WHERE c = 5::bigint;
+                                                 QUERY PLAN                                                 
+------------------------------------------------------------------------------------------------------------
+ Index Scan using xint_i4_expr on xint_i4
+   Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code(('5'::bigint)::integer) % 5)) AND (c = '5'::bigint))
+(2 rows)
+
+/*+ IndexScan(xint_i4 xint_i4_gen) */ SELECT c FROM xint_i4 WHERE c = 5::smallint;
+ c 
+---
+ 5
+(1 row)
+
+/*+ IndexScan(xint_i4 xint_i4_expr) */ SELECT c FROM xint_i4 WHERE c = 5::smallint;
+(output identical to previous)
+/*+ IndexScan(xint_i4 xint_i4_gen) */ SELECT c FROM xint_i4 WHERE c = 5::bigint;
+(output identical to previous)
+/*+ IndexScan(xint_i4 xint_i4_expr) */ SELECT c FROM xint_i4 WHERE c = 5::bigint;
+(output identical to previous)
+\set Q1 '5'
+\set Q2 '5::bigint'
+\set R1 '/*+ IndexScan(xint_i2 xint_i2_gen) */'
+\set R2 '/*+ IndexScan(xint_i2 xint_i2_expr) */'
+\set query ':P :R SELECT c FROM xint_i2 WHERE c = :Q;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) /*+ IndexScan(xint_i2 xint_i2_gen) */ SELECT c FROM xint_i2 WHERE c = 5;
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Index Scan using xint_i2_gen on xint_i2
+   Index Cond: ((bk = (yb_hash_code((5)::smallint) % 5)) AND (c = 5))
+(2 rows)
+
+EXPLAIN (COSTS OFF) /*+ IndexScan(xint_i2 xint_i2_expr) */ SELECT c FROM xint_i2 WHERE c = 5;
+                                       QUERY PLAN                                        
+-----------------------------------------------------------------------------------------
+ Index Scan using xint_i2_expr on xint_i2
+   Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code((5)::smallint) % 5)) AND (c = 5))
+(2 rows)
+
+EXPLAIN (COSTS OFF) /*+ IndexScan(xint_i2 xint_i2_gen) */ SELECT c FROM xint_i2 WHERE c = 5::bigint;
+                                        QUERY PLAN                                        
+------------------------------------------------------------------------------------------
+ Index Scan using xint_i2_gen on xint_i2
+   Index Cond: ((bk = (yb_hash_code(('5'::bigint)::smallint) % 5)) AND (c = '5'::bigint))
+(2 rows)
+
+EXPLAIN (COSTS OFF) /*+ IndexScan(xint_i2 xint_i2_expr) */ SELECT c FROM xint_i2 WHERE c = 5::bigint;
+                                                 QUERY PLAN                                                  
+-------------------------------------------------------------------------------------------------------------
+ Index Scan using xint_i2_expr on xint_i2
+   Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code(('5'::bigint)::smallint) % 5)) AND (c = '5'::bigint))
+(2 rows)
+
+/*+ IndexScan(xint_i2 xint_i2_gen) */ SELECT c FROM xint_i2 WHERE c = 5;
+ c 
+---
+ 5
+(1 row)
+
+/*+ IndexScan(xint_i2 xint_i2_expr) */ SELECT c FROM xint_i2 WHERE c = 5;
+(output identical to previous)
+/*+ IndexScan(xint_i2 xint_i2_gen) */ SELECT c FROM xint_i2 WHERE c = 5::bigint;
+(output identical to previous)
+/*+ IndexScan(xint_i2 xint_i2_expr) */ SELECT c FROM xint_i2 WHERE c = 5::bigint;
+(output identical to previous)
+\set Q1 '5::smallint'
+\set Q2 '5'
+\set R1 '/*+ IndexScan(xint_i8 xint_i8_gen) */'
+\set R2 '/*+ IndexScan(xint_i8 xint_i8_expr) */'
+\set query ':P :R SELECT c FROM xint_i8 WHERE c = :Q;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) /*+ IndexScan(xint_i8 xint_i8_gen) */ SELECT c FROM xint_i8 WHERE c = 5::smallint;
+                                         QUERY PLAN                                         
+--------------------------------------------------------------------------------------------
+ Index Scan using xint_i8_gen on xint_i8
+   Index Cond: ((bk = (yb_hash_code(('5'::smallint)::bigint) % 5)) AND (c = '5'::smallint))
+(2 rows)
+
+EXPLAIN (COSTS OFF) /*+ IndexScan(xint_i8 xint_i8_expr) */ SELECT c FROM xint_i8 WHERE c = 5::smallint;
+                                                  QUERY PLAN                                                   
+---------------------------------------------------------------------------------------------------------------
+ Index Scan using xint_i8_expr on xint_i8
+   Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code(('5'::smallint)::bigint) % 5)) AND (c = '5'::smallint))
+(2 rows)
+
+EXPLAIN (COSTS OFF) /*+ IndexScan(xint_i8 xint_i8_gen) */ SELECT c FROM xint_i8 WHERE c = 5;
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Index Scan using xint_i8_gen on xint_i8
+   Index Cond: ((bk = (yb_hash_code((5)::bigint) % 5)) AND (c = 5))
+(2 rows)
+
+EXPLAIN (COSTS OFF) /*+ IndexScan(xint_i8 xint_i8_expr) */ SELECT c FROM xint_i8 WHERE c = 5;
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ Index Scan using xint_i8_expr on xint_i8
+   Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code((5)::bigint) % 5)) AND (c = 5))
+(2 rows)
+
+/*+ IndexScan(xint_i8 xint_i8_gen) */ SELECT c FROM xint_i8 WHERE c = 5::smallint;
+ c 
+---
+ 5
+(1 row)
+
+/*+ IndexScan(xint_i8 xint_i8_expr) */ SELECT c FROM xint_i8 WHERE c = 5::smallint;
+(output identical to previous)
+/*+ IndexScan(xint_i8 xint_i8_gen) */ SELECT c FROM xint_i8 WHERE c = 5;
+(output identical to previous)
+/*+ IndexScan(xint_i8 xint_i8_expr) */ SELECT c FROM xint_i8 WHERE c = 5;
+(output identical to previous)
+-- Narrowing constants outside the column's range
+\set Q1 '70000'
+\set Q2 '4294967301::bigint'
+\set R1 '/*+ IndexScan(xint_i2 xint_i2_gen) */'
+\set R2 '/*+ IndexScan(xint_i2 xint_i2_expr) */'
+\set query ':P :R SELECT c FROM xint_i2 WHERE c = :Q;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) /*+ IndexScan(xint_i2 xint_i2_gen) */ SELECT c FROM xint_i2 WHERE c = 70000;
+               QUERY PLAN                
+-----------------------------------------
+ Index Scan using xint_i2_gen on xint_i2
+   Index Cond: (c = 70000)
+(2 rows)
+
+EXPLAIN (COSTS OFF) /*+ IndexScan(xint_i2 xint_i2_expr) */ SELECT c FROM xint_i2 WHERE c = 70000;
+                QUERY PLAN                
+------------------------------------------
+ Index Scan using xint_i2_expr on xint_i2
+   Index Cond: (c = 70000)
+(2 rows)
+
+EXPLAIN (COSTS OFF) /*+ IndexScan(xint_i2 xint_i2_gen) */ SELECT c FROM xint_i2 WHERE c = 4294967301::bigint;
+                QUERY PLAN                
+------------------------------------------
+ Index Scan using xint_i2_gen on xint_i2
+   Index Cond: (c = '4294967301'::bigint)
+(2 rows)
+
+EXPLAIN (COSTS OFF) /*+ IndexScan(xint_i2 xint_i2_expr) */ SELECT c FROM xint_i2 WHERE c = 4294967301::bigint;
+                QUERY PLAN                
+------------------------------------------
+ Index Scan using xint_i2_expr on xint_i2
+   Index Cond: (c = '4294967301'::bigint)
+(2 rows)
+
+/*+ IndexScan(xint_i2 xint_i2_gen) */ SELECT c FROM xint_i2 WHERE c = 70000;
+ c 
+---
+(0 rows)
+
+/*+ IndexScan(xint_i2 xint_i2_expr) */ SELECT c FROM xint_i2 WHERE c = 70000;
+(output identical to previous)
+/*+ IndexScan(xint_i2 xint_i2_gen) */ SELECT c FROM xint_i2 WHERE c = 4294967301::bigint;
+(output identical to previous)
+/*+ IndexScan(xint_i2 xint_i2_expr) */ SELECT c FROM xint_i2 WHERE c = 4294967301::bigint;
+(output identical to previous)
+-- Parameters in a generic plan, for the guarded narrowing cases: bigint to
+-- int and int to smallint, each with a value inside and one outside the
+-- column's range.
+SET plan_cache_mode = force_generic_plan;
+PREPARE xint_i4_gen(bigint) AS
+    /*+ IndexScan(xint_i4 xint_i4_gen) */ SELECT c FROM xint_i4 WHERE c = $1;
+PREPARE xint_i4_expr(bigint) AS
+    /*+ IndexScan(xint_i4 xint_i4_expr) */ SELECT c FROM xint_i4 WHERE c = $1;
+PREPARE xint_i2_gen(int) AS
+    /*+ IndexScan(xint_i2 xint_i2_gen) */ SELECT c FROM xint_i2 WHERE c = $1;
+PREPARE xint_i2_expr(int) AS
+    /*+ IndexScan(xint_i2 xint_i2_expr) */ SELECT c FROM xint_i2 WHERE c = $1;
+\set Q1 '5'
+\set Q2 '4294967301'
+\set R1 'xint_i4_gen'
+\set R2 'xint_i4_expr'
+\set query ':P EXECUTE :R(:Q);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) EXECUTE xint_i4_gen(5);
+                                                                                  QUERY PLAN                                                                                  
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using xint_i4_gen on xint_i4
+   Index Cond: ((bk = (yb_hash_code(CASE WHEN (($1 >= '-2147483648'::bigint) AND ($1 <= '2147483647'::bigint)) THEN ($1)::integer ELSE NULL::integer END) % 5)) AND (c = $1))
+(2 rows)
+
+EXPLAIN (COSTS OFF) EXECUTE xint_i4_expr(5);
+                                                                                           QUERY PLAN                                                                                            
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using xint_i4_expr on xint_i4
+   Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code(CASE WHEN (($1 >= '-2147483648'::bigint) AND ($1 <= '2147483647'::bigint)) THEN ($1)::integer ELSE NULL::integer END) % 5)) AND (c = $1))
+(2 rows)
+
+EXPLAIN (COSTS OFF) EXECUTE xint_i4_gen(4294967301);
+                                                                                  QUERY PLAN                                                                                  
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using xint_i4_gen on xint_i4
+   Index Cond: ((bk = (yb_hash_code(CASE WHEN (($1 >= '-2147483648'::bigint) AND ($1 <= '2147483647'::bigint)) THEN ($1)::integer ELSE NULL::integer END) % 5)) AND (c = $1))
+(2 rows)
+
+EXPLAIN (COSTS OFF) EXECUTE xint_i4_expr(4294967301);
+                                                                                           QUERY PLAN                                                                                            
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using xint_i4_expr on xint_i4
+   Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code(CASE WHEN (($1 >= '-2147483648'::bigint) AND ($1 <= '2147483647'::bigint)) THEN ($1)::integer ELSE NULL::integer END) % 5)) AND (c = $1))
+(2 rows)
+
+EXECUTE xint_i4_gen(5);
+ c 
+---
+ 5
+(1 row)
+
+EXECUTE xint_i4_expr(5);
+(output identical to previous)
+EXECUTE xint_i4_gen(4294967301);
+ c 
+---
+(0 rows)
+
+EXECUTE xint_i4_expr(4294967301);
+(output identical to previous)
+\set Q2 '70000'
+\set R1 'xint_i2_gen'
+\set R2 'xint_i2_expr'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) EXECUTE xint_i2_gen(5);
+                                                                         QUERY PLAN                                                                          
+-------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using xint_i2_gen on xint_i2
+   Index Cond: ((bk = (yb_hash_code(CASE WHEN (($1 >= '-32768'::integer) AND ($1 <= 32767)) THEN ($1)::smallint ELSE NULL::smallint END) % 5)) AND (c = $1))
+(2 rows)
+
+EXPLAIN (COSTS OFF) EXECUTE xint_i2_expr(5);
+                                                                                   QUERY PLAN                                                                                   
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using xint_i2_expr on xint_i2
+   Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code(CASE WHEN (($1 >= '-32768'::integer) AND ($1 <= 32767)) THEN ($1)::smallint ELSE NULL::smallint END) % 5)) AND (c = $1))
+(2 rows)
+
+EXPLAIN (COSTS OFF) EXECUTE xint_i2_gen(70000);
+                                                                         QUERY PLAN                                                                          
+-------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using xint_i2_gen on xint_i2
+   Index Cond: ((bk = (yb_hash_code(CASE WHEN (($1 >= '-32768'::integer) AND ($1 <= 32767)) THEN ($1)::smallint ELSE NULL::smallint END) % 5)) AND (c = $1))
+(2 rows)
+
+EXPLAIN (COSTS OFF) EXECUTE xint_i2_expr(70000);
+                                                                                   QUERY PLAN                                                                                   
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using xint_i2_expr on xint_i2
+   Index Cond: (((yb_hash_code(c) % 5) = (yb_hash_code(CASE WHEN (($1 >= '-32768'::integer) AND ($1 <= 32767)) THEN ($1)::smallint ELSE NULL::smallint END) % 5)) AND (c = $1))
+(2 rows)
+
+EXECUTE xint_i2_gen(5);
+ c 
+---
+ 5
+(1 row)
+
+EXECUTE xint_i2_expr(5);
+(output identical to previous)
+EXECUTE xint_i2_gen(70000);
+ c 
+---
+(0 rows)
+
+EXECUTE xint_i2_expr(70000);
+(output identical to previous)
+DEALLOCATE xint_i4_gen;
+DEALLOCATE xint_i4_expr;
+DEALLOCATE xint_i2_gen;
+DEALLOCATE xint_i2_expr;
+-- A parameter inside an expression: COALESCE($1, 0) is an int
+PREPARE xint_coalesce(int) AS
+    /*+ IndexScan(xint_i8 xint_i8_gen) */ SELECT c FROM xint_i8 WHERE c = COALESCE($1, 0);
+\set query ':P EXECUTE xint_coalesce(5);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) EXECUTE xint_coalesce(5);
+                                           QUERY PLAN                                           
+------------------------------------------------------------------------------------------------
+ Index Scan using xint_i8_gen on xint_i8
+   Index Cond: ((bk = (yb_hash_code((COALESCE($1, 0))::bigint) % 5)) AND (c = COALESCE($1, 0)))
+(2 rows)
+
+EXECUTE xint_coalesce(5);
+ c 
+---
+ 5
+(1 row)
+
+-- A value of the column's type is preferred over one that needs a conversion
+PREPARE xint_prefer(bigint, int) AS
+    /*+ IndexScan(xint_i4 xint_i4_gen) */ SELECT c FROM xint_i4 WHERE c = $1 AND c = $2;
+\set query ':P EXECUTE xint_prefer(5, 5);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) EXECUTE xint_prefer(5, 5);
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Result
+   One-Time Filter: ($1 = $2)
+   ->  Index Scan using xint_i4_gen on xint_i4
+         Index Cond: ((bk = (yb_hash_code($2) % 5)) AND (c = $2))
+(4 rows)
+
+EXECUTE xint_prefer(5, 5);
+ c 
+---
+ 5
+(1 row)
+
+DEALLOCATE xint_coalesce;
+DEALLOCATE xint_prefer;
+RESET plan_cache_mode;
+-- Joins: the value comes from another table.  :Q is the join method.
+CREATE TABLE xint_ref (id int PRIMARY KEY, r4 int, r8 bigint);
+INSERT INTO xint_ref VALUES (1, 5, 5), (2, 7, 7), (3, 70000, 4294967301);
+ANALYZE xint_ref;
+-- int to bigint (widening)
+\set Q1 '/*+ Leading((r t)) NestLoop(r t) IndexScan(t xint_i8_gen) */'
+\set Q2 '/*+ Leading((r t)) YbBatchedNL(r t) IndexScan(t xint_i8_gen) */'
+\set query ':P :Q SELECT r.id, t.c FROM xint_ref r JOIN xint_i8 t ON t.c = r.r4 ORDER BY r.id;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) /*+ Leading((r t)) NestLoop(r t) IndexScan(t xint_i8_gen) */ SELECT r.id, t.c FROM xint_ref r JOIN xint_i8 t ON t.c = r.r4 ORDER BY r.id;
+                                      QUERY PLAN                                      
+--------------------------------------------------------------------------------------
+ Sort
+   Sort Key: r.id
+   ->  Nested Loop
+         ->  Seq Scan on xint_ref r
+         ->  Index Scan using xint_i8_gen on xint_i8 t
+               Index Cond: ((bk = (yb_hash_code((r.r4)::bigint) % 5)) AND (c = r.r4))
+(6 rows)
+
+EXPLAIN (COSTS OFF) /*+ Leading((r t)) YbBatchedNL(r t) IndexScan(t xint_i8_gen) */ SELECT r.id, t.c FROM xint_ref r JOIN xint_i8 t ON t.c = r.r4 ORDER BY r.id;
+                                                                                                                   QUERY PLAN                                                                                                                    
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: r.id
+   ->  YB Batched Nested Loop Join
+         Join Filter: (t.c = r.r4)
+         ->  Seq Scan on xint_ref r
+         ->  Index Scan using xint_i8_gen on xint_i8 t
+               Index Cond: (ROW(bk, c) = ANY (ARRAY[ROW((yb_hash_code((r.r4)::bigint) % 5), r.r4), ROW((yb_hash_code(($1)::bigint) % 5), $1), ROW((yb_hash_code(($2)::bigint) % 5), $2), ..., ROW((yb_hash_code(($1023)::bigint) % 5), $1023)]))
+(7 rows)
+
+/*+ Leading((r t)) NestLoop(r t) IndexScan(t xint_i8_gen) */ SELECT r.id, t.c FROM xint_ref r JOIN xint_i8 t ON t.c = r.r4 ORDER BY r.id;
+ id | c 
+----+---
+  1 | 5
+  2 | 7
+(2 rows)
+
+/*+ Leading((r t)) YbBatchedNL(r t) IndexScan(t xint_i8_gen) */ SELECT r.id, t.c FROM xint_ref r JOIN xint_i8 t ON t.c = r.r4 ORDER BY r.id;
+(output identical to previous)
+-- bigint to int and int to smallint (narrowing)
+\set Q1 '/*+ Leading((r t)) NestLoop(r t) IndexScan(t xint_i4_gen) */'
+\set Q2 '/*+ Leading((r t)) YbBatchedNL(r t) IndexScan(t xint_i4_gen) */'
+\set query ':P :Q SELECT r.id, t.c FROM xint_ref r JOIN xint_i4 t ON t.c = r.r8 ORDER BY r.id;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) /*+ Leading((r t)) NestLoop(r t) IndexScan(t xint_i4_gen) */ SELECT r.id, t.c FROM xint_ref r JOIN xint_i4 t ON t.c = r.r8 ORDER BY r.id;
+                                                                                            QUERY PLAN                                                                                            
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: r.id
+   ->  Nested Loop
+         ->  Seq Scan on xint_ref r
+         ->  Index Scan using xint_i4_gen on xint_i4 t
+               Index Cond: ((bk = (yb_hash_code(CASE WHEN ((r.r8 >= '-2147483648'::bigint) AND (r.r8 <= '2147483647'::bigint)) THEN (r.r8)::integer ELSE NULL::integer END) % 5)) AND (c = r.r8))
+(6 rows)
+
+EXPLAIN (COSTS OFF) /*+ Leading((r t)) YbBatchedNL(r t) IndexScan(t xint_i4_gen) */ SELECT r.id, t.c FROM xint_ref r JOIN xint_i4 t ON t.c = r.r8 ORDER BY r.id;
+                                                                                                                                                                                                                                                                                                                                        QUERY PLAN                                                                                                                                                                                                                                                                                                                                         
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: r.id
+   ->  YB Batched Nested Loop Join
+         Join Filter: (t.c = r.r8)
+         ->  Seq Scan on xint_ref r
+         ->  Index Scan using xint_i4_gen on xint_i4 t
+               Index Cond: (ROW(bk, c) = ANY (ARRAY[ROW((yb_hash_code(CASE WHEN ((r.r8 >= '-2147483648'::bigint) AND (r.r8 <= '2147483647'::bigint)) THEN (r.r8)::integer ELSE NULL::integer END) % 5), r.r8), ROW((yb_hash_code(CASE WHEN (($1 >= '-2147483648'::bigint) AND ($1 <= '2147483647'::bigint)) THEN ($1)::integer ELSE NULL::integer END) % 5), $1), ROW((yb_hash_code(CASE WHEN (($2 >= '-2147483648'::bigint) AND ($2 <= '2147483647'::bigint)) THEN ($2)::integer ELSE NULL::integer END) % 5), $2), ..., ROW((yb_hash_code(CASE WHEN (($1023 >= '-2147483648'::bigint) AND ($1023 <= '2147483647'::bigint)) THEN ($1023)::integer ELSE NULL::integer END) % 5), $1023)]))
+(7 rows)
+
+/*+ Leading((r t)) NestLoop(r t) IndexScan(t xint_i4_gen) */ SELECT r.id, t.c FROM xint_ref r JOIN xint_i4 t ON t.c = r.r8 ORDER BY r.id;
+ id | c 
+----+---
+  1 | 5
+  2 | 7
+(2 rows)
+
+/*+ Leading((r t)) YbBatchedNL(r t) IndexScan(t xint_i4_gen) */ SELECT r.id, t.c FROM xint_ref r JOIN xint_i4 t ON t.c = r.r8 ORDER BY r.id;
+(output identical to previous)
+\set Q1 '/*+ Leading((r t)) NestLoop(r t) IndexScan(t xint_i2_gen) */'
+\set Q2 '/*+ Leading((r t)) YbBatchedNL(r t) IndexScan(t xint_i2_gen) */'
+\set query ':P :Q SELECT r.id, t.c FROM xint_ref r JOIN xint_i2 t ON t.c = r.r4 ORDER BY r.id;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) /*+ Leading((r t)) NestLoop(r t) IndexScan(t xint_i2_gen) */ SELECT r.id, t.c FROM xint_ref r JOIN xint_i2 t ON t.c = r.r4 ORDER BY r.id;
+                                                                                   QUERY PLAN                                                                                    
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: r.id
+   ->  Nested Loop
+         ->  Seq Scan on xint_ref r
+         ->  Index Scan using xint_i2_gen on xint_i2 t
+               Index Cond: ((bk = (yb_hash_code(CASE WHEN ((r.r4 >= '-32768'::integer) AND (r.r4 <= 32767)) THEN (r.r4)::smallint ELSE NULL::smallint END) % 5)) AND (c = r.r4))
+(6 rows)
+
+EXPLAIN (COSTS OFF) /*+ Leading((r t)) YbBatchedNL(r t) IndexScan(t xint_i2_gen) */ SELECT r.id, t.c FROM xint_ref r JOIN xint_i2 t ON t.c = r.r4 ORDER BY r.id;
+                                                                                                                                                                                                                                                                                                      QUERY PLAN                                                                                                                                                                                                                                                                                                       
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: r.id
+   ->  YB Batched Nested Loop Join
+         Join Filter: (t.c = r.r4)
+         ->  Seq Scan on xint_ref r
+         ->  Index Scan using xint_i2_gen on xint_i2 t
+               Index Cond: (ROW(bk, c) = ANY (ARRAY[ROW((yb_hash_code(CASE WHEN ((r.r4 >= '-32768'::integer) AND (r.r4 <= 32767)) THEN (r.r4)::smallint ELSE NULL::smallint END) % 5), r.r4), ROW((yb_hash_code(CASE WHEN (($1 >= '-32768'::integer) AND ($1 <= 32767)) THEN ($1)::smallint ELSE NULL::smallint END) % 5), $1), ROW((yb_hash_code(CASE WHEN (($2 >= '-32768'::integer) AND ($2 <= 32767)) THEN ($2)::smallint ELSE NULL::smallint END) % 5), $2), ..., ROW((yb_hash_code(CASE WHEN (($1023 >= '-32768'::integer) AND ($1023 <= 32767)) THEN ($1023)::smallint ELSE NULL::smallint END) % 5), $1023)]))
+(7 rows)
+
+/*+ Leading((r t)) NestLoop(r t) IndexScan(t xint_i2_gen) */ SELECT r.id, t.c FROM xint_ref r JOIN xint_i2 t ON t.c = r.r4 ORDER BY r.id;
+ id | c 
+----+---
+  1 | 5
+  2 | 7
+(2 rows)
+
+/*+ Leading((r t)) YbBatchedNL(r t) IndexScan(t xint_i2_gen) */ SELECT r.id, t.c FROM xint_ref r JOIN xint_i2 t ON t.c = r.r4 ORDER BY r.id;
+(output identical to previous)
+-- An index on the bucket alone, as in GH#36121.  The derived bucket condition
+-- drives the scan and the original equality is only a filter.  For a narrowing
+-- parameter outside the column's range, the guard's NULL reaches yb_hash_code,
+-- which is not strict, so the scan reads the bucket of NULL; the filter then
+-- drops every row.  DML gets the same derived condition.
+CREATE TABLE xint_bk (id int PRIMARY KEY, c int,
+    bk int GENERATED ALWAYS AS (yb_hash_code(c) % 5) STORED);
+CREATE INDEX NONCONCURRENTLY xint_bk_idx ON xint_bk (bk ASC, id ASC);
+INSERT INTO xint_bk SELECT i, i % 10 FROM generate_series(1, 40) i;
+ANALYZE xint_bk;
+SET plan_cache_mode = force_generic_plan;
+PREPARE xint_bk_p(bigint) AS
+    /*+ IndexScan(xint_bk xint_bk_idx) */ SELECT count(*) FROM xint_bk WHERE c = $1;
+\set query ':P EXECUTE xint_bk_p(5);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) EXECUTE xint_bk_p(5);
+                                                                             QUERY PLAN                                                                              
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Finalize Aggregate
+   ->  Index Scan using xint_bk_idx on xint_bk
+         Index Cond: (bk = (yb_hash_code(CASE WHEN (($1 >= '-2147483648'::bigint) AND ($1 <= '2147483647'::bigint)) THEN ($1)::integer ELSE NULL::integer END) % 5))
+         Storage Filter: (c = $1)
+         Partial Aggregate: true
+(5 rows)
+
+EXECUTE xint_bk_p(5);
+ count 
+-------
+     4
+(1 row)
+
+\set query ':P EXECUTE xint_bk_p(4294967301);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) EXECUTE xint_bk_p(4294967301);
+                                                                             QUERY PLAN                                                                              
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Finalize Aggregate
+   ->  Index Scan using xint_bk_idx on xint_bk
+         Index Cond: (bk = (yb_hash_code(CASE WHEN (($1 >= '-2147483648'::bigint) AND ($1 <= '2147483647'::bigint)) THEN ($1)::integer ELSE NULL::integer END) % 5))
+         Storage Filter: (c = $1)
+         Partial Aggregate: true
+(5 rows)
+
+EXECUTE xint_bk_p(4294967301);
+ count 
+-------
+     0
+(1 row)
+
+DEALLOCATE xint_bk_p;
+RESET plan_cache_mode;
+\set query ':P /*+ IndexScan(xint_bk xint_bk_idx) */ WITH u AS (UPDATE xint_bk SET c = c WHERE c = 5::bigint RETURNING id) SELECT count(*) FROM u;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) /*+ IndexScan(xint_bk xint_bk_idx) */ WITH u AS (UPDATE xint_bk SET c = c WHERE c = 5::bigint RETURNING id) SELECT count(*) FROM u;
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Aggregate
+   CTE u
+     ->  Update on xint_bk
+           ->  Index Scan using xint_bk_idx on xint_bk
+                 Index Cond: (bk = (yb_hash_code(('5'::bigint)::integer) % 5))
+                 Storage Filter: (c = '5'::bigint)
+   ->  CTE Scan on u
+(7 rows)
+
+/*+ IndexScan(xint_bk xint_bk_idx) */ WITH u AS (UPDATE xint_bk SET c = c WHERE c = 5::bigint RETURNING id) SELECT count(*) FROM u;
+ count 
+-------
+     4
+(1 row)
+
+\set query ':P /*+ IndexScan(xint_bk xint_bk_idx) */ WITH d AS (DELETE FROM xint_bk WHERE c = 9::bigint RETURNING id) SELECT count(*) FROM d;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) /*+ IndexScan(xint_bk xint_bk_idx) */ WITH d AS (DELETE FROM xint_bk WHERE c = 9::bigint RETURNING id) SELECT count(*) FROM d;
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Aggregate
+   CTE d
+     ->  Delete on xint_bk
+           ->  Index Scan using xint_bk_idx on xint_bk
+                 Index Cond: (bk = (yb_hash_code(('9'::bigint)::integer) % 5))
+                 Storage Filter: (c = '9'::bigint)
+   ->  CTE Scan on d
+(7 rows)
+
+/*+ IndexScan(xint_bk xint_bk_idx) */ WITH d AS (DELETE FROM xint_bk WHERE c = 9::bigint RETURNING id) SELECT count(*) FROM d;
+ count 
+-------
+     4
+(1 row)
+
+DROP TABLE xint_i2, xint_i4, xint_i8, xint_ref, xint_bk;

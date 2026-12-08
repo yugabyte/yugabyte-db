@@ -5615,7 +5615,8 @@ yb_find_eq_const_for_var_in_clauses(Var *var, List *clauses)
 		/*
 		 * The Const is substituted in place of the Var, so it must be
 		 * non-null (a Var = NULL binding does not pin the column to a value)
-		 * and must have the column's type --- see
+		 * and must have the column's type or be an integer of another width,
+		 * which yb_expr_as_var_type converts --- see
 		 * yb_safe_to_substitute_for_var.
 		 */
 		if (IsA(leftop, Var) && IsA(rightop, Const) &&

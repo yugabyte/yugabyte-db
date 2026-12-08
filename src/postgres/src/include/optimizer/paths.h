@@ -218,8 +218,6 @@ extern bool is_redundant_derived_clause(RestrictInfo *rinfo, List *clauselist);
 extern bool is_redundant_with_indexclauses(RestrictInfo *rinfo,
 										   List *indexclauses);
 extern EquivalenceMember *yb_find_ec_member_for_var(PlannerInfo *root, Var *var, Index relid, Index target_relid);
-extern bool yb_safe_to_substitute_for_var(Expr *expr, Var *var);
-extern Expr *yb_expr_as_var_type(Expr *expr, Var *var);
 extern EquivalenceClass *yb_get_eclass_for_hash_code(PlannerInfo *root, IndexOptInfo *index);
 
 /*
@@ -313,6 +311,8 @@ extern bool ybFindProhibitedJoin(PlannerInfo *root, NodeTag joinTag, Relids join
 extern void ybBuildRelOptInfoString(PlannerInfo *root, RelOptInfo *relOptInfo, StringInfoData *buf);
 extern void ybBuildRelidsString(PlannerInfo *root, Relids relids, StringInfoData *buf);
 extern void ybTraceCheapestPaths(RelOptInfo *rel, char *msg);
+extern bool yb_safe_to_substitute_for_var(Expr *expr, Var *var);
+extern Expr *yb_expr_as_var_type(Expr *expr, Var *var);
 extern Relids yb_get_batched_relids(NestPath *nest);
 extern Relids yb_get_unbatched_relids(NestPath *nest);
 extern bool yb_is_outer_inner_batched(Path *outer, Path *inner);

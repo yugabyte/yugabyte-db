@@ -265,11 +265,14 @@ DROP TABLE transitive;
 -- index (_expr).  :R iterates the two tables; BitmapScan(:R) hints whichever
 -- index applies.
 
--- Type guard.  The bucket hashes c, an int.  "c = 5::bigint" uses the
--- cross-type int4/int8 "=", and yb_hash_code hashes 5::int4 and 5::int8
--- differently, so the bigint constant is converted to int before it is
--- substituted and the arm derives the bucket of 5.  Both rows (5 and 6) are
--- returned.
+-- Type guard.  The bucket hashes c, an int, and yb_hash_code hashes 5::int4
+-- and 5::int8 differently.  An arm comparing c to an integer of another width
+-- uses a cross-type "=", so its constant is converted to int before it is
+-- substituted: "c = 5::bigint" (narrowing) and "c = 5::smallint" (widening)
+-- derive the bucket of 5, and both rows (5 and 6) are returned.  A narrowing
+-- constant outside int's range, "c = 4294967301::bigint", equals no row and
+-- derives nothing; only row 6 is returned.  The other cross-type cases are in
+-- the section on cross-type values at the end of this file.
 CREATE TABLE guard_type_gen (
     c int,
     bucket_id int GENERATED ALWAYS AS (yb_hash_code(c) % 5) STORED,
@@ -281,126 +284,14 @@ CREATE INDEX NONCONCURRENTLY ON guard_type_expr ((yb_hash_code(c) % 5) ASC, c AS
 \set R2 'guard_type_expr'
 \set query 'INSERT INTO :R(c) VALUES (5), (6), (7);'
 \i :run_query
+\set Q1 '5::bigint'
+\set Q2 '5::smallint'
+\set Q3 '4294967301::bigint'
 \set Rnext :abs_srcdir '/yb_commands/bitmap_hint_from_R.sql'
-\set query ':P :hint SELECT c FROM :R WHERE c = 6 OR c = 5::bigint ORDER BY c;'
+\set query ':P :hint SELECT c FROM :R WHERE c = 6 OR c = :Q ORDER BY c;'
 \i :run_query
+\unset Q3
 DROP TABLE guard_type_gen, guard_type_expr;
-
--- An integer of another width is converted to the column's type before it is
--- substituted.  Widening always fits.  A narrowing constant that does not fit
--- equals no row and derives nothing.  A narrowing parameter or join value that
--- does not fit is guarded to NULL, and the original equality matches no row.
-CREATE TABLE int_b8 (c bigint);
-CREATE INDEX NONCONCURRENTLY int_b8_idx ON int_b8 ((yb_hash_code(c) % 5) ASC, c ASC);
-CREATE TABLE int_i4 (c int);
-CREATE INDEX NONCONCURRENTLY int_i4_idx ON int_i4 ((yb_hash_code(c) % 5) ASC, c ASC);
-INSERT INTO int_b8 VALUES (5), (6), (7);
-INSERT INTO int_i4 VALUES (5), (6), (7);
-ANALYZE int_b8, int_i4;
--- Widening: an int constant, and an int parameter in a generic plan
-\set query ':P /*+ IndexScan(int_b8 int_b8_idx) */ SELECT c FROM int_b8 WHERE c = 5;'
-\i :run_query
-SET plan_cache_mode = force_generic_plan;
-PREPARE int_widen(int) AS
-    /*+ IndexScan(int_b8 int_b8_idx) */ SELECT c FROM int_b8 WHERE c = $1;
-\set query ':P EXECUTE int_widen(5);'
-\i :run_query
--- Narrowing constant: one that fits, one that does not
-\set query ':P /*+ IndexScan(int_i4 int_i4_idx) */ SELECT c FROM int_i4 WHERE c = 5::bigint;'
-\i :run_query
-\set query ':P /*+ IndexScan(int_i4 int_i4_idx) */ SELECT c FROM int_i4 WHERE c = 4294967301::bigint;'
-\i :run_query
--- Narrowing parameter in a generic plan: a value that fits, one that does not
-PREPARE int_narrow(bigint) AS
-    /*+ IndexScan(int_i4 int_i4_idx) */ SELECT c FROM int_i4 WHERE c = $1;
-\set query ':P EXECUTE int_narrow(5);'
-\i :run_query
-\set query ':P EXECUTE int_narrow(4294967301);'
-\i :run_query
-DEALLOCATE int_widen;
-DEALLOCATE int_narrow;
-RESET plan_cache_mode;
--- Joins: an int column to the bigint bucket key, a bigint column to the int one
-CREATE TABLE int_ref (id int PRIMARY KEY, r4 int, r8 bigint);
-INSERT INTO int_ref VALUES (1, 5, 5), (2, 7, 4294967301);
-ANALYZE int_ref;
-\set hint '/*+ Leading((int_ref int_b8)) NestLoop(int_ref int_b8) IndexScan(int_b8 int_b8_idx) */'
-\set query ':P :hint SELECT int_ref.id, int_b8.c FROM int_ref JOIN int_b8 ON int_b8.c = int_ref.r4 ORDER BY int_ref.id;'
-\i :run_query
-\set hint '/*+ Leading((int_ref int_i4)) NestLoop(int_ref int_i4) IndexScan(int_i4 int_i4_idx) */'
-\set query ':P :hint SELECT int_ref.id, int_i4.c FROM int_ref JOIN int_i4 ON int_i4.c = int_ref.r8 ORDER BY int_ref.id;'
-\i :run_query
--- The same joins under Batched Nested Loop, which batches the converted outer
--- value
-\set hint '/*+ Leading((int_ref int_b8)) YbBatchedNL(int_ref int_b8) IndexScan(int_b8 int_b8_idx) */'
-\set query ':P :hint SELECT int_ref.id, int_b8.c FROM int_ref JOIN int_b8 ON int_b8.c = int_ref.r4 ORDER BY int_ref.id;'
-\i :run_query
-\set hint '/*+ Leading((int_ref int_i4)) YbBatchedNL(int_ref int_i4) IndexScan(int_i4 int_i4_idx) */'
-\set query ':P :hint SELECT int_ref.id, int_i4.c FROM int_ref JOIN int_i4 ON int_i4.c = int_ref.r8 ORDER BY int_ref.id;'
-\i :run_query
-SET plan_cache_mode = force_generic_plan;
--- A parameter inside an expression: COALESCE($1, 0) is an int
-PREPARE int_coalesce(int) AS
-    /*+ IndexScan(int_b8 int_b8_idx) */ SELECT c FROM int_b8 WHERE c = COALESCE($1, 0);
-\set query ':P EXECUTE int_coalesce(5);'
-\i :run_query
--- A value of the column's type is preferred over one that needs a conversion
-PREPARE int_prefer(bigint, int) AS
-    /*+ IndexScan(int_i4 int_i4_idx) */ SELECT c FROM int_i4 WHERE c = $1 AND c = $2;
-\set query ':P EXECUTE int_prefer(5, 5);'
-\i :run_query
-DEALLOCATE int_coalesce;
-DEALLOCATE int_prefer;
-RESET plan_cache_mode;
--- smallint column: int and bigint values narrow to it
-CREATE TABLE int_i2 (c smallint);
-CREATE INDEX NONCONCURRENTLY int_i2_idx ON int_i2 ((yb_hash_code(c) % 5) ASC, c ASC);
-INSERT INTO int_i2 VALUES (5), (6), (7);
-ANALYZE int_i2;
-\set query ':P /*+ IndexScan(int_i2 int_i2_idx) */ SELECT c FROM int_i2 WHERE c = 5;'
-\i :run_query
-\set query ':P /*+ IndexScan(int_i2 int_i2_idx) */ SELECT c FROM int_i2 WHERE c = 70000;'
-\i :run_query
-SET plan_cache_mode = force_generic_plan;
-PREPARE int_narrow2(bigint) AS
-    /*+ IndexScan(int_i2 int_i2_idx) */ SELECT c FROM int_i2 WHERE c = $1;
-\set query ':P EXECUTE int_narrow2(5);'
-\i :run_query
-\set query ':P EXECUTE int_narrow2(70000);'
-\i :run_query
--- smallint parameter widening to a bigint column
-PREPARE int_widen2(smallint) AS
-    /*+ IndexScan(int_b8 int_b8_idx) */ SELECT c FROM int_b8 WHERE c = $1;
-\set query ':P EXECUTE int_widen2(5);'
-\i :run_query
-DEALLOCATE int_narrow2;
-DEALLOCATE int_widen2;
-RESET plan_cache_mode;
--- Stored generated bucket column (GH#36121): a constant, a parameter, joins
--- and a DELETE
-CREATE TABLE int_gen (id int PRIMARY KEY, k bigint,
-    bk int GENERATED ALWAYS AS (yb_hash_code(k) % 5) STORED);
-CREATE INDEX NONCONCURRENTLY int_gen_idx ON int_gen (bk ASC, k ASC);
-INSERT INTO int_gen SELECT i, i % 10 FROM generate_series(1, 40) i;
-ANALYZE int_gen;
-\set query ':P /*+ IndexScan(int_gen int_gen_idx) */ SELECT count(*) FROM int_gen WHERE k = 5;'
-\i :run_query
-SET plan_cache_mode = force_generic_plan;
-PREPARE int_gen_p(int) AS
-    /*+ IndexScan(int_gen int_gen_idx) */ SELECT count(*) FROM int_gen WHERE k = $1;
-\set query ':P EXECUTE int_gen_p(5);'
-\i :run_query
-DEALLOCATE int_gen_p;
-RESET plan_cache_mode;
-\set hint '/*+ Leading((int_ref int_gen)) NestLoop(int_ref int_gen) IndexScan(int_gen int_gen_idx) */'
-\set query ':P :hint SELECT int_ref.id, count(*) FROM int_ref JOIN int_gen ON int_gen.k = int_ref.r4 GROUP BY int_ref.id ORDER BY int_ref.id;'
-\i :run_query
-\set hint '/*+ Leading((int_ref int_gen)) YbBatchedNL(int_ref int_gen) IndexScan(int_gen int_gen_idx) */'
-\set query ':P :hint SELECT int_ref.id, count(*) FROM int_ref JOIN int_gen ON int_gen.k = int_ref.r4 GROUP BY int_ref.id ORDER BY int_ref.id;'
-\i :run_query
-\set query ':P /*+ IndexScan(int_gen int_gen_idx) */ WITH d AS (DELETE FROM int_gen WHERE k = 9 RETURNING id) SELECT count(*) FROM d;'
-\i :run_query
-DROP TABLE int_b8, int_i4, int_i2, int_gen, int_ref;
 
 -- Positive control.  Here c is varchar and one arm compares it to a text
 -- constant.  text is binary-coercible to varchar (same representation), so
@@ -612,18 +503,169 @@ DROP TABLE demo_or;
 RESET yb_enable_bitmapscan;
 RESET enable_bitmapscan;
 
--- Substitution requires the const to have the column's type: a double
--- precision const in place of a real column derives an index condition the
--- stored row fails.  (see GH#33908)
+-- Cross-type values (GH#33908, GH#36121).  Deriving the bucket substitutes
+-- the value a column equals into the bucket expression, which must see that
+-- value as the stored datum.  So the value must be binary-coercible to the
+-- column's type, or the expression reads its datum as the wrong type.
+--
+-- Other types: a value of another type derives nothing.
+SET enable_seqscan = off;
+-- A real column with a double precision constant: the expression index on
+-- v::double precision would derive an index condition the stored row fails.
 CREATE TABLE t_xtype (id int PRIMARY KEY, v real);
 CREATE INDEX t_xtype_v ON t_xtype ((v::double precision));
 INSERT INTO t_xtype VALUES (1, 81);
 ANALYZE t_xtype;
-SET enable_seqscan = off;
-
--- real column vs double precision const
 \set query ':P SELECT v FROM t_xtype WHERE v = 81.0;'
 \i :run_query
-
-RESET enable_seqscan;
 DROP TABLE t_xtype;
+-- A timestamp column with a date constant: substituted into
+-- date_trunc('day', ts), the date datum would be read as a timestamp.
+CREATE TABLE t_xdate (id int PRIMARY KEY, ts timestamp,
+    d timestamp GENERATED ALWAYS AS (date_trunc('day', ts)) STORED);
+CREATE INDEX NONCONCURRENTLY t_xdate_idx ON t_xdate (d ASC, ts ASC);
+INSERT INTO t_xdate SELECT i, timestamp '2024-01-01' + (i || ' hours')::interval
+    FROM generate_series(1, 48) i;
+ANALYZE t_xdate;
+\set query ':P SELECT count(*) FROM t_xdate WHERE ts = ''2024-01-02''::date;'
+\i :run_query
+DROP TABLE t_xdate;
+RESET enable_seqscan;
+
+-- Integers: an integer of another width is converted to the column's type
+-- before it is substituted.  Widening always fits.  A narrowing constant
+-- outside the column's range equals no row and derives nothing.  A narrowing
+-- parameter or join value is guarded: outside the column's range it becomes
+-- NULL, and the original equality matches no row.
+--
+-- One table per column type, each with the bucket as a stored generated column
+-- in an index (the shape in GH#36121) and as an expression index.  :R hints
+-- each of the two indexes.
+CREATE TABLE xint_i2 (c smallint,
+    bk int GENERATED ALWAYS AS (yb_hash_code(c) % 5) STORED);
+CREATE TABLE xint_i4 (c int,
+    bk int GENERATED ALWAYS AS (yb_hash_code(c) % 5) STORED);
+CREATE TABLE xint_i8 (c bigint,
+    bk int GENERATED ALWAYS AS (yb_hash_code(c) % 5) STORED);
+CREATE INDEX NONCONCURRENTLY xint_i2_gen ON xint_i2 (bk ASC, c ASC);
+CREATE INDEX NONCONCURRENTLY xint_i2_expr ON xint_i2 ((yb_hash_code(c) % 5) ASC, c ASC);
+CREATE INDEX NONCONCURRENTLY xint_i4_gen ON xint_i4 (bk ASC, c ASC);
+CREATE INDEX NONCONCURRENTLY xint_i4_expr ON xint_i4 ((yb_hash_code(c) % 5) ASC, c ASC);
+CREATE INDEX NONCONCURRENTLY xint_i8_gen ON xint_i8 (bk ASC, c ASC);
+CREATE INDEX NONCONCURRENTLY xint_i8_expr ON xint_i8 ((yb_hash_code(c) % 5) ASC, c ASC);
+INSERT INTO xint_i2(c) VALUES (5), (6), (7);
+INSERT INTO xint_i4(c) VALUES (5), (6), (7);
+INSERT INTO xint_i8(c) VALUES (5), (6), (7);
+ANALYZE xint_i2, xint_i4, xint_i8;
+
+\unset R3
+-- Constants, every pair of widths.  :Q is the value.
+\set Q1 '5::smallint'
+\set Q2 '5::bigint'
+\set R1 '/*+ IndexScan(xint_i4 xint_i4_gen) */'
+\set R2 '/*+ IndexScan(xint_i4 xint_i4_expr) */'
+\set query ':P :R SELECT c FROM xint_i4 WHERE c = :Q;'
+\i :run_query
+\set Q1 '5'
+\set Q2 '5::bigint'
+\set R1 '/*+ IndexScan(xint_i2 xint_i2_gen) */'
+\set R2 '/*+ IndexScan(xint_i2 xint_i2_expr) */'
+\set query ':P :R SELECT c FROM xint_i2 WHERE c = :Q;'
+\i :run_query
+\set Q1 '5::smallint'
+\set Q2 '5'
+\set R1 '/*+ IndexScan(xint_i8 xint_i8_gen) */'
+\set R2 '/*+ IndexScan(xint_i8 xint_i8_expr) */'
+\set query ':P :R SELECT c FROM xint_i8 WHERE c = :Q;'
+\i :run_query
+-- Narrowing constants outside the column's range
+\set Q1 '70000'
+\set Q2 '4294967301::bigint'
+\set R1 '/*+ IndexScan(xint_i2 xint_i2_gen) */'
+\set R2 '/*+ IndexScan(xint_i2 xint_i2_expr) */'
+\set query ':P :R SELECT c FROM xint_i2 WHERE c = :Q;'
+\i :run_query
+
+-- Parameters in a generic plan, for the guarded narrowing cases: bigint to
+-- int and int to smallint, each with a value inside and one outside the
+-- column's range.
+SET plan_cache_mode = force_generic_plan;
+PREPARE xint_i4_gen(bigint) AS
+    /*+ IndexScan(xint_i4 xint_i4_gen) */ SELECT c FROM xint_i4 WHERE c = $1;
+PREPARE xint_i4_expr(bigint) AS
+    /*+ IndexScan(xint_i4 xint_i4_expr) */ SELECT c FROM xint_i4 WHERE c = $1;
+PREPARE xint_i2_gen(int) AS
+    /*+ IndexScan(xint_i2 xint_i2_gen) */ SELECT c FROM xint_i2 WHERE c = $1;
+PREPARE xint_i2_expr(int) AS
+    /*+ IndexScan(xint_i2 xint_i2_expr) */ SELECT c FROM xint_i2 WHERE c = $1;
+\set Q1 '5'
+\set Q2 '4294967301'
+\set R1 'xint_i4_gen'
+\set R2 'xint_i4_expr'
+\set query ':P EXECUTE :R(:Q);'
+\i :run_query
+\set Q2 '70000'
+\set R1 'xint_i2_gen'
+\set R2 'xint_i2_expr'
+\i :run_query
+DEALLOCATE xint_i4_gen;
+DEALLOCATE xint_i4_expr;
+DEALLOCATE xint_i2_gen;
+DEALLOCATE xint_i2_expr;
+-- A parameter inside an expression: COALESCE($1, 0) is an int
+PREPARE xint_coalesce(int) AS
+    /*+ IndexScan(xint_i8 xint_i8_gen) */ SELECT c FROM xint_i8 WHERE c = COALESCE($1, 0);
+\set query ':P EXECUTE xint_coalesce(5);'
+\i :run_query
+-- A value of the column's type is preferred over one that needs a conversion
+PREPARE xint_prefer(bigint, int) AS
+    /*+ IndexScan(xint_i4 xint_i4_gen) */ SELECT c FROM xint_i4 WHERE c = $1 AND c = $2;
+\set query ':P EXECUTE xint_prefer(5, 5);'
+\i :run_query
+DEALLOCATE xint_coalesce;
+DEALLOCATE xint_prefer;
+RESET plan_cache_mode;
+
+-- Joins: the value comes from another table.  :Q is the join method.
+CREATE TABLE xint_ref (id int PRIMARY KEY, r4 int, r8 bigint);
+INSERT INTO xint_ref VALUES (1, 5, 5), (2, 7, 7), (3, 70000, 4294967301);
+ANALYZE xint_ref;
+-- int to bigint (widening)
+\set Q1 '/*+ Leading((r t)) NestLoop(r t) IndexScan(t xint_i8_gen) */'
+\set Q2 '/*+ Leading((r t)) YbBatchedNL(r t) IndexScan(t xint_i8_gen) */'
+\set query ':P :Q SELECT r.id, t.c FROM xint_ref r JOIN xint_i8 t ON t.c = r.r4 ORDER BY r.id;'
+\i :run_query
+-- bigint to int and int to smallint (narrowing)
+\set Q1 '/*+ Leading((r t)) NestLoop(r t) IndexScan(t xint_i4_gen) */'
+\set Q2 '/*+ Leading((r t)) YbBatchedNL(r t) IndexScan(t xint_i4_gen) */'
+\set query ':P :Q SELECT r.id, t.c FROM xint_ref r JOIN xint_i4 t ON t.c = r.r8 ORDER BY r.id;'
+\i :run_query
+\set Q1 '/*+ Leading((r t)) NestLoop(r t) IndexScan(t xint_i2_gen) */'
+\set Q2 '/*+ Leading((r t)) YbBatchedNL(r t) IndexScan(t xint_i2_gen) */'
+\set query ':P :Q SELECT r.id, t.c FROM xint_ref r JOIN xint_i2 t ON t.c = r.r4 ORDER BY r.id;'
+\i :run_query
+
+-- An index on the bucket alone, as in GH#36121.  The derived bucket condition
+-- drives the scan and the original equality is only a filter.  For a narrowing
+-- parameter outside the column's range, the guard's NULL reaches yb_hash_code,
+-- which is not strict, so the scan reads the bucket of NULL; the filter then
+-- drops every row.  DML gets the same derived condition.
+CREATE TABLE xint_bk (id int PRIMARY KEY, c int,
+    bk int GENERATED ALWAYS AS (yb_hash_code(c) % 5) STORED);
+CREATE INDEX NONCONCURRENTLY xint_bk_idx ON xint_bk (bk ASC, id ASC);
+INSERT INTO xint_bk SELECT i, i % 10 FROM generate_series(1, 40) i;
+ANALYZE xint_bk;
+SET plan_cache_mode = force_generic_plan;
+PREPARE xint_bk_p(bigint) AS
+    /*+ IndexScan(xint_bk xint_bk_idx) */ SELECT count(*) FROM xint_bk WHERE c = $1;
+\set query ':P EXECUTE xint_bk_p(5);'
+\i :run_query
+\set query ':P EXECUTE xint_bk_p(4294967301);'
+\i :run_query
+DEALLOCATE xint_bk_p;
+RESET plan_cache_mode;
+\set query ':P /*+ IndexScan(xint_bk xint_bk_idx) */ WITH u AS (UPDATE xint_bk SET c = c WHERE c = 5::bigint RETURNING id) SELECT count(*) FROM u;'
+\i :run_query
+\set query ':P /*+ IndexScan(xint_bk xint_bk_idx) */ WITH d AS (DELETE FROM xint_bk WHERE c = 9::bigint RETURNING id) SELECT count(*) FROM d;'
+\i :run_query
+DROP TABLE xint_i2, xint_i4, xint_i8, xint_ref, xint_bk;

@@ -3806,97 +3806,6 @@ get_common_eclass_indexes(PlannerInfo *root, Relids relids1, Relids relids2)
 	return bms_int_members(rel1ecs, rel2ecs);
 }
 
-static bool
-yb_is_integer_type(Oid typid)
-{
-	return typid == INT2OID || typid == INT4OID || typid == INT8OID;
-}
-
-static Const *
-yb_make_integer_const(Oid typid, int64 value)
-{
-	if (typid == INT8OID)
-		return makeConst(INT8OID, -1, InvalidOid, sizeof(int64),
-						 Int64GetDatum(value), false, FLOAT8PASSBYVAL);
-	Assert(typid == INT4OID);
-	return makeConst(INT4OID, -1, InvalidOid, sizeof(int32),
-					 Int32GetDatum((int32) value), false, true);
-}
-
-/*
- * yb_expr_as_var_type
- *	  Return expr, which yb_safe_to_substitute_for_var accepted for var, as a
- *	  value of var's type.
- *
- * A binary-coercible expr is returned as is.  An integer of another width is
- * cast to var's type, the value the cross-type integer equality compares
- * against: the generation expression must see the stored value, and
- * yb_hash_code, for one, hashes 5::int4 and 5::int8 differently.  Widening
- * never fails.  Narrowing fails for a value outside var's range, which equals
- * no row: a constant was range-checked already, and anything else becomes
- *
- *	  CASE WHEN expr BETWEEN <var type min> AND <var type max>
- *		   THEN expr::<var type> END
- *
- * whose NULL is harmless, because the original equality stays in the plan and
- * matches no row for such a value.
- */
-Expr *
-yb_expr_as_var_type(Expr *expr, Var *var)
-{
-	Oid			exprtype = exprType((Node *) expr);
-	Node	   *cast;
-	int64		min;
-	int64		max;
-	Expr	   *ge;
-	Expr	   *le;
-	CaseWhen   *when;
-	CaseExpr   *caseexpr;
-
-	if (IsBinaryCoercible(exprtype, var->vartype))
-		return expr;
-
-	Assert(yb_is_integer_type(exprtype) && yb_is_integer_type(var->vartype));
-	cast = coerce_to_target_type(NULL, (Node *) copyObject(expr), exprtype,
-								 var->vartype, -1, COERCION_EXPLICIT,
-								 COERCE_IMPLICIT_CAST, -1);
-	Assert(cast != NULL);
-
-	if (IsA(expr, Const) || get_typlen(var->vartype) > get_typlen(exprtype))
-		return (Expr *) cast;
-
-	min = var->vartype == INT2OID ? SHRT_MIN : INT_MIN;
-	max = var->vartype == INT2OID ? SHRT_MAX : INT_MAX;
-	ge = make_opclause(get_opfamily_member(INTEGER_BTREE_FAM_OID, exprtype,
-										   exprtype,
-										   BTGreaterEqualStrategyNumber),
-					   BOOLOID, false, (Expr *) copyObject(expr),
-					   (Expr *) yb_make_integer_const(exprtype, min),
-					   InvalidOid, InvalidOid);
-	le = make_opclause(get_opfamily_member(INTEGER_BTREE_FAM_OID, exprtype,
-										   exprtype,
-										   BTLessEqualStrategyNumber),
-					   BOOLOID, false, (Expr *) copyObject(expr),
-					   (Expr *) yb_make_integer_const(exprtype, max),
-					   InvalidOid, InvalidOid);
-	set_opfuncid((OpExpr *) ge);
-	set_opfuncid((OpExpr *) le);
-
-	when = makeNode(CaseWhen);
-	when->expr = make_andclause(list_make2(ge, le));
-	when->result = (Expr *) cast;
-	when->location = -1;
-
-	caseexpr = makeNode(CaseExpr);
-	caseexpr->casetype = var->vartype;
-	caseexpr->casecollid = InvalidOid;
-	caseexpr->arg = NULL;
-	caseexpr->args = list_make1(when);
-	caseexpr->defresult = (Expr *) makeNullConst(var->vartype, -1, InvalidOid);
-	caseexpr->location = -1;
-	return (Expr *) caseexpr;
-}
-
 /*
  * ec_build_derives_hash
  *	  Construct the auxiliary hash table for derived clause lookups.
@@ -4176,6 +4085,108 @@ ec_search_derived_clause_for_ems(PlannerInfo *root, EquivalenceClass *ec,
 }
 
 /*
+ * yb_is_integer_type
+ *	  True for int2, int4 and int8.
+ */
+static bool
+yb_is_integer_type(Oid typid)
+{
+	return typid == INT2OID || typid == INT4OID || typid == INT8OID;
+}
+
+/*
+ * yb_make_integer_const
+ *	  Make a non-null int4 or int8 Const holding value.
+ */
+static Const *
+yb_make_integer_const(Oid typid, int64 value)
+{
+	if (typid == INT8OID)
+		return makeConst(INT8OID, -1, InvalidOid, sizeof(int64),
+						 Int64GetDatum(value), false, FLOAT8PASSBYVAL);
+	Assert(typid == INT4OID);
+	return makeConst(INT4OID, -1, InvalidOid, sizeof(int32),
+					 Int32GetDatum((int32) value), false, true);
+}
+
+/*
+ * yb_expr_as_var_type
+ *	  Return expr, which yb_safe_to_substitute_for_var accepted for var, in the
+ *	  form to substitute for var.
+ *
+ * A binary-coercible expr is returned as is, keeping its own type (a text
+ * constant for a varchar var).  An integer of another width is cast to var's
+ * type, the value the cross-type integer equality compares against: the
+ * generation expression must see the stored value, and yb_hash_code, for one,
+ * hashes 5::int4 and 5::int8 differently.  Widening never fails.  Narrowing
+ * fails for a value outside var's range, which equals no row: a constant was
+ * range-checked already, and anything else becomes
+ *
+ *	  CASE WHEN expr BETWEEN <var type min> AND <var type max>
+ *		   THEN expr::<var type> END
+ *
+ * whose NULL is harmless, because the original equality stays in the plan and
+ * matches no row for such a value.  That holds even where the NULL reaches a
+ * non-strict function such as yb_hash_code and the derived condition matches
+ * some rows.
+ */
+Expr *
+yb_expr_as_var_type(Expr *expr, Var *var)
+{
+	Oid			exprtype = exprType((Node *) expr);
+	Node	   *cast;
+	int64		min;
+	int64		max;
+	Expr	   *ge;
+	Expr	   *le;
+	CaseWhen   *when;
+	CaseExpr   *caseexpr;
+
+	if (IsBinaryCoercible(exprtype, var->vartype))
+		return expr;
+
+	Assert(yb_is_integer_type(exprtype) && yb_is_integer_type(var->vartype));
+	cast = coerce_to_target_type(NULL, (Node *) copyObject(expr), exprtype,
+								 var->vartype, -1, COERCION_EXPLICIT,
+								 COERCE_IMPLICIT_CAST, -1);
+	Assert(cast != NULL);
+
+	if (IsA(expr, Const) || get_typlen(var->vartype) > get_typlen(exprtype))
+		return (Expr *) cast;
+
+	min = var->vartype == INT2OID ? SHRT_MIN : INT_MIN;
+	max = var->vartype == INT2OID ? SHRT_MAX : INT_MAX;
+	ge = make_opclause(get_opfamily_member(INTEGER_BTREE_FAM_OID, exprtype,
+										   exprtype,
+										   BTGreaterEqualStrategyNumber),
+					   BOOLOID, false, (Expr *) copyObject(expr),
+					   (Expr *) yb_make_integer_const(exprtype, min),
+					   InvalidOid, InvalidOid);
+	le = make_opclause(get_opfamily_member(INTEGER_BTREE_FAM_OID, exprtype,
+										   exprtype,
+										   BTLessEqualStrategyNumber),
+					   BOOLOID, false, (Expr *) copyObject(expr),
+					   (Expr *) yb_make_integer_const(exprtype, max),
+					   InvalidOid, InvalidOid);
+	set_opfuncid((OpExpr *) ge);
+	set_opfuncid((OpExpr *) le);
+
+	when = makeNode(CaseWhen);
+	when->expr = make_andclause(list_make2(ge, le));
+	when->result = (Expr *) cast;
+	when->location = -1;
+
+	caseexpr = makeNode(CaseExpr);
+	caseexpr->casetype = var->vartype;
+	caseexpr->casecollid = InvalidOid;
+	caseexpr->arg = NULL;
+	caseexpr->args = list_make1(when);
+	caseexpr->defresult = (Expr *) makeNullConst(var->vartype, -1, InvalidOid);
+	caseexpr->location = -1;
+	return (Expr *) caseexpr;
+}
+
+/*
  * yb_safe_to_substitute_for_var
  *	  True if a clause "var = expr" lets expr stand in for var inside an index
  *	  generation expression.
@@ -4184,7 +4195,7 @@ ec_search_derived_clause_for_ems(PlannerInfo *root, EquivalenceClass *ec,
  * binary-coercible to var's type, or the generation expression reads its
  * datum as the wrong type (a float8 const where a float4 var sat).  The one
  * exception is an integer of another width, which yb_expr_as_var_type
- * converts; a constant too wide for var's type is rejected instead, since it
+ * converts; a constant outside var's range is rejected instead, since it
  * equals no row.
  */
 bool

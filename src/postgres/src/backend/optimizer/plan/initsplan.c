@@ -4629,7 +4629,7 @@ yb_try_derive_equal_from_ec(PlannerInfo *root, Index rti, Index target_rti,
 		 * plan time, so restrict to allowlisted shapes guaranteed non-NULL on
 		 * non-NULL inputs.  The one substituted input that can be NULL for a
 		 * non-NULL value is the narrowing guard of yb_expr_as_var_type, for
-		 * a value outside the column's range; the original equality matches
+		 * a value outside the column's range.  The original equality matches
 		 * no row for that value, so the derived condition cannot lose one.
 		 */
 		Node	   *folded = yb_safely_fold_substituted(root, substituted);
