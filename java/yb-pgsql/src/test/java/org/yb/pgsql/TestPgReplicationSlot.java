@@ -3550,6 +3550,44 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     conn.close();
   }
 
+  // A client stops streaming while the walsender is still decoding a later transaction, then runs
+  // SQL on the same connection.
+  @Test
+  public void testSqlAfterStoppingStreamMidTransaction() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t1 (a int primary key, b text)");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_stop_mid_txn", "test_decoding");
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO t1 VALUES (1, 'abcd')");
+      // Large enough that the walsender is still decoding it when the client stops.
+      stmt.execute("INSERT INTO t1 SELECT i, 'efgh' FROM generate_series(2, 10001) i");
+    }
+
+    PGReplicationStream stream = replConnection.replicationStream()
+                                     .logical()
+                                     .withSlotName("test_stop_mid_txn")
+                                     .withStartPosition(LogSequenceNumber.valueOf(0L))
+                                     .withSlotOption("include-xids", false)
+                                     .start();
+    assertEquals(
+        Arrays.asList(
+            "BEGIN",
+            "table public.t1: INSERT: a[integer]:1 b[text]:'abcd'",
+            "COMMIT"),
+        receiveStringMessages(stream, 3));
+    stream.close();
+
+    try (Statement stmt = conn.createStatement()) {
+      assertOneRow(stmt, "SELECT count(*) FROM t1", 10001L);
+    }
+    conn.close();
+  }
+
   @Test
   public void testDynamicTableAdditionForTablesCreatedAfterStreamCreation() throws Exception {
     final boolean txnDdl = isTransactionalDdlEnabled();
