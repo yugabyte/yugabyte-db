@@ -70,6 +70,7 @@ class CDCSDKConsumptionConsistentChangesTest : public CDCSDKYsqlTest {
   void TestColocatedUpdateWithIndex(bool use_pk_as_index);
   void TestColocatedUpdateAffectingNoRows(bool use_multi_shard);
   void TestDmlAndDropTableInTxnBlock(bool transactional_ddl);
+  void TestStreamEnumLabelsAfterAlterType(bool transactional_ddl);
 
   void TestStoppedSlotRetainsWalIntentsAndHistory(bool pub_refresh);
   void TestExplcictCheckpointMovementAfterDDL(bool no_activity_post_ddl);
@@ -8011,6 +8012,89 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestAckTransactionWithNoChangesTo
       "SELECT (confirmed_flush_lsn - '0/0')::bigint FROM pg_replication_slots "
       "WHERE slot_name = '$0'", kSlotName)));
   ASSERT_GT(static_cast<uint64_t>(confirmed_flush_lsn), acknowledged_lsn);
+}
+
+// ALTER TYPE ... RENAME VALUE and ADD VALUE write only pg_enum. The rows written after them must be
+// streamed with the labels they were written with (#36954).
+void CDCSDKConsumptionConsistentChangesTest::TestStreamEnumLabelsAfterAlterType(
+    bool transactional_ddl) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) =
+      transactional_ddl;
+  ToggleDDLMode(/* use_legacy = */ false);
+
+  ASSERT_OK(SetUpWithParams(1, 1, false /* colocated */, true));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  constexpr auto kEnumTableName = "enum_table";
+  ASSERT_OK(conn.Execute("CREATE TYPE mood AS ENUM ('sad', 'ok')"));
+  ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0 (id int PRIMARY KEY, m mood)", kEnumTableName));
+  ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 REPLICA IDENTITY DEFAULT", kEnumTableName));
+  constexpr auto kPubName = "pub";
+  ASSERT_OK(conn.ExecuteFormat("CREATE PUBLICATION $0 FOR TABLE $1", kPubName, kEnumTableName));
+  constexpr auto kSlotName = "test_slot";
+  ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(kSlotName));
+
+  constexpr auto kLastId = 987654;
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (1, 'sad')", kEnumTableName));
+  ASSERT_OK(conn.Execute("ALTER TYPE mood RENAME VALUE 'sad' TO 'blue'"));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (2, 'blue')", kEnumTableName));
+  ASSERT_OK(conn.Execute("ALTER TYPE mood ADD VALUE 'happy'"));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES ($1, 'happy')", kEnumTableName, kLastId));
+
+  const auto conn_str = Format(
+      "host=$0 port=$1 dbname=$2 user=postgres", test_cluster_.pg_host_port_.host(),
+      test_cluster_.pg_host_port_.port(), test_namespace_name);
+  std::vector<std::string> inserted_rows;
+  ASSERT_OK(pgwrapper::StreamSlotAndAcknowledge(
+      conn_str, kSlotName, kPubName, std::to_string(kLastId),
+      MonoDelta::FromSeconds(60) * kTimeMultiplier, &inserted_rows));
+  ASSERT_EQ(
+      inserted_rows,
+      (std::vector<std::string>{"1,sad", "2,blue", Format("$0,happy", kLastId)}));
+}
+
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestStreamEnumLabelsAfterAlterType) {
+  TestStreamEnumLabelsAfterAlterType(/* transactional_ddl = */ false);
+}
+
+TEST_F(
+    CDCSDKConsumptionConsistentChangesTest,
+    TestStreamEnumLabelsAfterAlterTypeWithTransactionalDdl) {
+  TestStreamEnumLabelsAfterAlterType(/* transactional_ddl = */ true);
+}
+
+// With transactional DDL, a row written after ALTER TYPE ... RENAME VALUE in the same transaction
+// must be streamed with the new label, although the walsender has cached the old one for the row
+// written before it.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestStreamEnumLabelAfterRenameInTxnBlock) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) = true;
+  ToggleDDLMode(/* use_legacy = */ false);
+
+  ASSERT_OK(SetUpWithParams(1, 1, false /* colocated */, true));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  constexpr auto kEnumTableName = "enum_table";
+  ASSERT_OK(conn.Execute("CREATE TYPE mood AS ENUM ('sad', 'ok')"));
+  ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0 (id int PRIMARY KEY, m mood)", kEnumTableName));
+  ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 REPLICA IDENTITY DEFAULT", kEnumTableName));
+  constexpr auto kPubName = "pub";
+  ASSERT_OK(conn.ExecuteFormat("CREATE PUBLICATION $0 FOR TABLE $1", kPubName, kEnumTableName));
+  constexpr auto kSlotName = "test_slot";
+  ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(kSlotName));
+
+  constexpr auto kLastId = 987654;
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (1, 'sad')", kEnumTableName));
+  ASSERT_OK(conn.Execute("ALTER TYPE mood RENAME VALUE 'sad' TO 'blue'"));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES ($1, 'blue')", kEnumTableName, kLastId));
+  ASSERT_OK(conn.Execute("COMMIT"));
+
+  const auto conn_str = Format(
+      "host=$0 port=$1 dbname=$2 user=postgres", test_cluster_.pg_host_port_.host(),
+      test_cluster_.pg_host_port_.port(), test_namespace_name);
+  std::vector<std::string> inserted_rows;
+  ASSERT_OK(pgwrapper::StreamSlotAndAcknowledge(
+      conn_str, kSlotName, kPubName, std::to_string(kLastId),
+      MonoDelta::FromSeconds(60) * kTimeMultiplier, &inserted_rows));
+  ASSERT_EQ(inserted_rows, (std::vector<std::string>{"1,sad", Format("$0,blue", kLastId)}));
 }
 
 // Releasing a paused slot lets it stream as a pub-refresh slot again. A paused slot whose catalog

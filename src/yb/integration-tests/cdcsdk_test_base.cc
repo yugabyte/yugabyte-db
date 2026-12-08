@@ -74,13 +74,14 @@ std::string GenerateRandomReplicationSlotName() {
 }
 
 int NumberOfCatalogTablesBeingPolledByCDC() {
-  return 4 + (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl
+  return 5 + (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl
                   ? static_cast<int>(kTxnDdlCatalogTableOids.size())
                   : 0);
 }
 
 void AddCatalogTableIdsPolledByCDC(PgOid database_oid, std::unordered_set<TableId>* table_ids) {
   table_ids->insert(GetPgsqlTableId(database_oid, kPgClassTableOid));
+  table_ids->insert(GetPgsqlTableId(database_oid, kPgEnumTableOid));
   table_ids->insert(GetPgsqlTableId(database_oid, kPgPublicationRelOid));
   table_ids->insert(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
   table_ids->insert(GetPgsqlTableId(database_oid, kPgPublicationOid));

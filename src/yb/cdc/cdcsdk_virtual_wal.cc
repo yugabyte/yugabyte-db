@@ -313,10 +313,12 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
     auto namespace_id = stream->GetNamespaceId();
     pg_database_oid_ = VERIFY_RESULT(GetPgsqlDatabaseOid(namespace_id));
     pg_class_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgClassTableOid);
+    pg_enum_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgEnumTableOid);
     pg_publication_rel_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgPublicationRelOid);
     pg_replication_origin_table_id_ = GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid);
     pg_publication_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgPublicationOid);
     table_list.emplace(pg_class_table_id_);
+    table_list.emplace(pg_enum_table_id_);
     table_list.emplace(pg_publication_rel_table_id_);
     table_list.emplace(pg_replication_origin_table_id_);
     table_list.emplace(pg_publication_table_id_);
@@ -329,7 +331,7 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
           GetPgsqlTableId(pg_database_oid_, kPgPublicationRelPrpubidIndexOid);
       table_list.emplace(pg_publication_rel_prpubid_index_table_id_);
     }
-    VLOG_WITH_PREFIX(1) << "Successfully added the catalog tables pg_class"
+    VLOG_WITH_PREFIX(1) << "Successfully added the catalog tables pg_class, pg_enum"
                         << (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl
                                 ? ", pg_attribute, pg_namespace, pg_publication_rel_prpubid_index"
                                 : "")
@@ -844,9 +846,9 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
             << ", explicit_alter_publication_detected: " << explicit_alter_pub_detected;
         break;
       }
-      // When detecting DDL from catalog DML, eligible pg_class/pg_attribute/pg_namespace records
-      // fall through so they can be converted into synthetic DDL records below. A pg_namespace
-      // record has no published table to check. We also allow BEGIN/COMMIT
+      // When detecting DDL from catalog DML, eligible pg_class/pg_attribute/pg_namespace/pg_enum
+      // records fall through so they can be converted into synthetic DDL records below. A
+      // pg_namespace or pg_enum record has no published table to check. We also allow BEGIN/COMMIT
       // from sys-catalog tables to fall through too otherwise in some cases, the synthetic DDL
       // record won't have a BEGIN/COMMIT if the txn didn't involve any user tablets.
       // For example: auto commit ALTER TABLE ADD COLUMN needs an enclosing BEGIN/COMMIT to be
@@ -856,6 +858,7 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
             record->row_message().op() == RowMessage_Op_COMMIT ||
             (IsDmlOnPgCatalogTableForDetectingDDL(record) &&
              (record->row_message().table_id() == pg_namespace_table_id_ ||
+              record->row_message().table_id() == pg_enum_table_id_ ||
               VERIFY_RESULT(GetPublishedTableIdFromPgCatalogRecord(record)))))) {
         continue;
       }
@@ -2060,7 +2063,8 @@ std::vector<TabletId> CDCSDKVirtualWAL::GetTabletIdsFromVirtualWAL() {
 }
 
 bool CDCSDKVirtualWAL::IsCatalogTableEligibleForCDC(const TableId& table_id) const {
-  return table_id == pg_class_table_id_ || table_id == pg_publication_rel_table_id_ ||
+  return table_id == pg_class_table_id_ || table_id == pg_enum_table_id_ ||
+         table_id == pg_publication_rel_table_id_ ||
          table_id == pg_replication_origin_table_id_ || table_id == pg_publication_table_id_ ||
          (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl &&
           std::ranges::any_of(kTxnDdlCatalogTableOids, [&](uint32_t table_oid) {
@@ -2089,9 +2093,9 @@ bool CDCSDKVirtualWAL::IsDmlOnPgCatalogTableForDetectingDDL(
     return false;
   }
 
-  // ALTER SCHEMA ... RENAME TO writes only pg_namespace. With packed-row, its UPDATE is reported
-  // as an INSERT.
-  if (table_id == pg_namespace_table_id_) {
+  // ALTER SCHEMA ... RENAME TO writes only pg_namespace, and ALTER TYPE ... RENAME VALUE /
+  // ADD VALUE only pg_enum. With packed-row, an UPDATE is reported as an INSERT.
+  if (table_id == pg_namespace_table_id_ || table_id == pg_enum_table_id_) {
     return row_message.op() == RowMessage_Op_UPDATE || row_message.op() == RowMessage_Op_INSERT;
   }
   return table_id == pg_attribute_table_id_;
@@ -2170,6 +2174,14 @@ CDCSDKVirtualWAL::PubRefreshTrigger CDCSDKVirtualWAL::DeterminePubRefreshFromMas
     }
 
     return PubRefreshTrigger::kPublicationUpdated;
+  } else if (table_id == pg_enum_table_id_) {
+    // With transactional DDL, the change is shipped as a DDL record instead.
+    if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl ||
+        (record->row_message().op() != RowMessage_Op_INSERT &&
+         record->row_message().op() != RowMessage_Op_UPDATE)) {
+      return PubRefreshTrigger::kNone;
+    }
+    return PubRefreshTrigger::kEnumLabelChanged;
   }
 
   if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl &&
@@ -2177,15 +2189,16 @@ CDCSDKVirtualWAL::PubRefreshTrigger CDCSDKVirtualWAL::DeterminePubRefreshFromMas
     return PubRefreshTrigger::kNone;
   }
 
-  // We should only receive records corresponding to pg_class, pg_attribute and pg_namespace (when
-  // detecting DDL from catalog DML), pg_publication_rel, pg_replication_origin and pg_publication
-  // tables. Only possibility of reaching here is when a DDL record is sent from sys catalog tablet,
-  // for ex: when a new slot is created, the existing slot sees the CHANGE_METADATA_OP used for
-  // setting retention barriers and sends a DDL record.
+  // We should only receive records corresponding to pg_class, pg_enum, pg_attribute and
+  // pg_namespace (when detecting DDL from catalog DML), pg_publication_rel, pg_replication_origin
+  // and pg_publication tables. Only possibility of reaching here is when a DDL record is sent from
+  // sys catalog tablet, for ex: when a new slot is created, the existing slot sees the
+  // CHANGE_METADATA_OP used for setting retention barriers and sends a DDL record.
   LOG_IF(DFATAL, record->row_message().op() != RowMessage_Op_DDL)
       << "Records from an unexpected table: " << table_id
       << " received from sys catalog tablet in virtual WAL."
       << " pg_class_table_id_ = " << pg_class_table_id_
+      << " pg_enum_table_id_ = " << pg_enum_table_id_
       << " pg_attribute_table_id_ = " << pg_attribute_table_id_
       << " pg_namespace_table_id_ = " << pg_namespace_table_id_
       << " pg_publication_rel_table_id_ = " << pg_publication_rel_table_id_
@@ -2202,9 +2215,13 @@ Status CDCSDKVirtualWAL::AddSyntheticDDLRecordFromCatalogDML(
   const auto& row_message = record->row_message();
 
   // A pg_namespace change doesn't name the tables in the schema, so its DDL record has no table
-  // ID. The walsender then invalidates its cache entries for all tables.
+  // ID. The walsender then invalidates its cache entries for all tables. A pg_enum change doesn't
+  // name the tables using the type either, and changes no table's schema: its DDL record carries
+  // pg_enum itself, for the walsender to drop only its cached enum labels.
   std::optional<TableId> affected_table_id;
-  if (row_message.table_id() != pg_namespace_table_id_) {
+  if (row_message.table_id() == pg_enum_table_id_) {
+    affected_table_id = pg_enum_table_id_;
+  } else if (row_message.table_id() != pg_namespace_table_id_) {
     affected_table_id = VERIFY_RESULT(GetPublishedTableIdFromPgCatalogRecord(record));
 
     // Caller must ensure that the code never reaches here if this is not a catalog DML record.

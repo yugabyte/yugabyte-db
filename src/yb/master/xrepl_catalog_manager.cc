@@ -679,8 +679,9 @@ std::string CDCStreamInfosAsString(const std::vector<CDCStreamInfoPointer>& cdc_
 }
 
 bool IsCatalogTableEligibleForCDC(uint32_t table_oid) {
-  return table_oid == kPgClassTableOid || table_oid == kPgPublicationRelOid ||
-         table_oid == kPgReplicationOriginOid || table_oid == kPgPublicationOid ||
+  return table_oid == kPgClassTableOid || table_oid == kPgEnumTableOid ||
+         table_oid == kPgPublicationRelOid || table_oid == kPgReplicationOriginOid ||
+         table_oid == kPgPublicationOid ||
          (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl &&
           std::ranges::find(kTxnDdlCatalogTableOids, table_oid) != kTxnDdlCatalogTableOids.end());
 }
@@ -726,6 +727,7 @@ Result<std::vector<TableId>> GetCatalogTableIdsPolledByLogicalReplication(
   auto database_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(namespace_id));
   std::vector<TableId> table_ids;
   table_ids.push_back(GetPgsqlTableId(database_oid, kPgClassTableOid));
+  table_ids.push_back(GetPgsqlTableId(database_oid, kPgEnumTableOid));
   if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) {
     for (const auto table_oid : kTxnDdlCatalogTableOids) {
       table_ids.push_back(GetPgsqlTableId(database_oid, table_oid));
@@ -1377,7 +1379,7 @@ Status CatalogManager::CreateNewCDCStreamForNamespace(
     auto catalog_table_ids =
         VERIFY_RESULT(GetCatalogTableIdsPolledByLogicalReplication(namespace_id));
     table_ids.insert(table_ids.end(), catalog_table_ids.begin(), catalog_table_ids.end());
-    VLOG_WITH_FUNC(1) << "Added the catalog tables pg_class"
+    VLOG_WITH_FUNC(1) << "Added the catalog tables pg_class, pg_enum"
                       << (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl
                               ? ", pg_attribute, pg_namespace, pg_publication_rel_prpubid_index"
                               : "")
