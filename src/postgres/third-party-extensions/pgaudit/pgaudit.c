@@ -5,7 +5,7 @@
  * object level logging, and fully-qualified object names for all DML and DDL
  * statements where possible (See README.md for details).
  *
- * Copyright (c) 2014-2025, PostgreSQL Global Development Group
+ * Copyright (c) 2014-2026, PostgreSQL Global Development Group
  *------------------------------------------------------------------------------
  */
 #include "postgres.h"
@@ -225,7 +225,6 @@ static char *auditRole = NULL;
 #define OBJECT_TYPE_MATVIEW         "MATERIALIZED VIEW"
 #define OBJECT_TYPE_COMPOSITE_TYPE  "COMPOSITE TYPE"
 #define OBJECT_TYPE_FOREIGN_TABLE   "FOREIGN TABLE"
-#define OBJECT_TYPE_PROPGRAPH       "PROPERTY GRAPH"
 #define OBJECT_TYPE_FUNCTION        "FUNCTION"
 
 #define OBJECT_TYPE_UNKNOWN         "UNKNOWN"
@@ -268,6 +267,7 @@ typedef struct
     List *rangeTabls;           /* Tables in query tracking rows */
     List *permInfos;            /* Permission info rows for each table involved
                                    in the query */
+    bool permsPending;          /* Next permission check is this event's own */
 } AuditEvent;
 
 /*
@@ -1116,27 +1116,12 @@ log_select_dml(Oid auditOid, List *rangeTabls, List *permInfos)
             continue;
 
         /*
-         * Views and property graphs are expanded into subqueries during
-         * rewriting but keep their relkind and perminfoindex so permissions
-         * on the view/graph are still checked here.
+         * Views are expanded into subqueries during rewriting but keep their
+         * relkind and perminfoindex so permissions on the view are still
+         * checked here.
          */
-        /*
-         * YB_TODO_PG19MERGE: pull in the latest pgaudit (tag 19.0,
-         * ee057ae20ec67997746aa10771d696c6406d7270). It includes pgaudit commit
-         * 1276f0b0d44f9ef72954be94cc30714b7678136a, which reverts property graph
-         * support to match the upstream PG SQL/PGQ revert. Then drop this
-         * #ifdef RELKIND_PROPGRAPH and the one in the relkind switch below.
-         */
-#ifdef RELKIND_PROPGRAPH
         Assert(rte->rtekind == RTE_RELATION ||
-               (rte->rtekind == RTE_SUBQUERY &&
-                (rte->relkind == RELKIND_VIEW ||
-                 rte->relkind == RELKIND_PROPGRAPH)));
-#else
-        Assert(rte->rtekind == RTE_RELATION ||
-               (rte->rtekind == RTE_SUBQUERY &&
-                rte->relkind == RELKIND_VIEW));
-#endif
+               (rte->rtekind == RTE_SUBQUERY && rte->relkind == RELKIND_VIEW));
 
         found = true;
 
@@ -1265,13 +1250,6 @@ log_select_dml(Oid auditOid, List *rangeTabls, List *permInfos)
             case RELKIND_MATVIEW:
                 auditEventStack->auditEvent.objectType = OBJECT_TYPE_MATVIEW;
                 break;
-
-            /* YB_TODO_PG19MERGE: see the RELKIND_PROPGRAPH TODO above. */
-#ifdef RELKIND_PROPGRAPH
-            case RELKIND_PROPGRAPH:
-                auditEventStack->auditEvent.objectType = OBJECT_TYPE_PROPGRAPH;
-                break;
-#endif
 
             default:
                 auditEventStack->auditEvent.objectType = OBJECT_TYPE_UNKNOWN;
@@ -1481,6 +1459,7 @@ pgaudit_ExecutorStart_hook(QueryDesc *queryDesc, int eflags)
     {
         /* Push the audit event onto the stack */
         stackItem = stack_push();
+        stackItem->auditEvent.permsPending = true;
 
         /* Initialize command using queryDesc->operation */
         switch (queryDesc->operation)
@@ -1545,6 +1524,9 @@ pgaudit_ExecutorStart_hook(QueryDesc *queryDesc, int eflags)
      */
     if (stackItem)
     {
+        /* Checks made after ExecutorStart are not this event's own */
+        stackItem->auditEvent.permsPending = false;
+
         MemoryContextSetParent(stackItem->contextAudit,
                                queryDesc->estate->es_query_cxt);
 
@@ -1563,12 +1545,36 @@ pgaudit_ExecutorCheckPerms_hook(List *rangeTabls,
                                 bool ereport_on_violation)
 {
     /*
+     * Only audit the top stack item's own check, i.e. the first one made by its
+     * ExecutorStart or by COPY.  Consume it even when not auditing so a later
+     * check cannot be mistaken for it.
+     *
+     * Any other check runs on behalf of something other than the statement on
+     * top of the stack, so auditing it would attribute the relations to that
+     * statement, or fail when the stack is empty.  Since PostgreSQL 19 the RI
+     * fast path checks from FK triggers, which may fire after the statement's
+     * own check or be deferred to COMMIT.  RI_Initial_Check() also checks while
+     * the utility command's stack item is on top.  The queries these go on to
+     * run, if any, are audited normally.
+     */
+    bool ownCheck = auditEventStack != NULL &&
+                    auditEventStack->auditEvent.permsPending;
+
+    if (ownCheck)
+        auditEventStack->auditEvent.permsPending = false;
+
+    /*
      * Only do audit work when an executor-driven class is enabled or object
      * auditing via pgaudit.role might apply.  This short-circuits the role
      * lookup and per-statement DML processing for configurations such as
      * pgaudit.log = 'ddl, role'.
+     *
+     * Also skip checks that are not enforcing.  A caller passing
+     * ereport_on_violation false is asking whether it may proceed, not
+     * executing a statement against the relations, so there is nothing to
+     * audit.
      */
-    if (audit_executor_enabled() &&
+    if (ownCheck && audit_executor_enabled() && ereport_on_violation &&
         !IsAbortedTransactionBlockState() && !IsParallelWorker())
     {
         /* Get the audit oid if the role exists */
@@ -1578,7 +1584,7 @@ pgaudit_ExecutorCheckPerms_hook(List *rangeTabls,
         if (auditOid != InvalidOid || auditLogBitmap != 0)
         {
             /* If auditLogRows is on, wait for rows processed to be set */
-            if (auditLogRows && auditEventStack != NULL)
+            if (auditLogRows)
             {
                 /* Check if the top item is SELECT/INSERT for CREATE TABLE AS */
                 if (auditEventStack->auditEvent.commandTag == T_SelectStmt &&
@@ -1595,20 +1601,25 @@ pgaudit_ExecutorCheckPerms_hook(List *rangeTabls,
                 }
                 else
                 {
+                    MemoryContext contextOld;
+
                     /*
                      * Save auditOid, rangeTabls, and permInfos to call
-                     * log_select_dml() in pgaudit_ExecutorEnd_hook() later.
+                     * log_select_dml() in pgaudit_ExecutorEnd_hook() later, or
+                     * in pgaudit_ProcessUtility_hook() for COPY.  Copy the
+                     * lists into the stack item's context since they belong to
+                     * the caller, which may free them before the statement
+                     * completes.
                      */
+                    contextOld = MemoryContextSwitchTo(auditEventStack->contextAudit);
                     auditEventStack->auditEvent.auditOid = auditOid;
-                    auditEventStack->auditEvent.rangeTabls = rangeTabls;
-                    auditEventStack->auditEvent.permInfos = permInfos;
+                    auditEventStack->auditEvent.rangeTabls = copyObject(rangeTabls);
+                    auditEventStack->auditEvent.permInfos = copyObject(permInfos);
+                    MemoryContextSwitchTo(contextOld);
                 }
             }
             else
-            {
-                STACK_NOT_EMPTY();
                 log_select_dml(auditOid, rangeTabls, permInfos);
-            }
         }
     }
 
@@ -1771,6 +1782,8 @@ pgaudit_ProcessUtility_hook(PlannedStmt *pstmt,
         stackItem->auditEvent.logStmtLevel = GetCommandLogLevel(pstmt->utilityStmt);
         stackItem->auditEvent.commandTag = nodeTag(pstmt->utilityStmt);
         stackItem->auditEvent.command = CreateCommandTag(pstmt->utilityStmt);
+        stackItem->auditEvent.permsPending =
+            stackItem->auditEvent.commandTag == T_CopyStmt;
         command_text_set(&stackItem->auditEvent, queryString,
                          pstmt->stmt_location, pstmt->stmt_len);
 
