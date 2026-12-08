@@ -421,14 +421,10 @@ public class UniverseCRUDHandler {
   // Existing nodes of providers the edit keeps: the new intent has no spec for the others.
   private static List<NodeDetails> getNodesOfKeptProviders(
       Collection<NodeDetails> nodes, Cluster cluster, Cluster currentCluster) {
-    Set<UUID> keptAZs = new HashSet<>();
-    Set<UUID> newProviders = new HashSet<>(cluster.userIntent.getAllProviderUUIDs());
-    for (UUID providerUUID : currentCluster.userIntent.getAllProviderUUIDs()) {
-      if (newProviders.contains(providerUUID)) {
-        keptAZs.addAll(PlacementInfoUtil.getAzUUIDs(currentCluster.placementInfo, providerUUID));
-      }
-    }
-    return nodes.stream().filter(n -> keptAZs.contains(n.getAzUuid())).toList();
+    Set<UUID> newProviders = cluster.userIntent.getAllProviderUUIDs();
+    return nodes.stream()
+        .filter(n -> newProviders.contains(currentCluster.getProviderUUIDForNode(n)))
+        .toList();
   }
 
   /**

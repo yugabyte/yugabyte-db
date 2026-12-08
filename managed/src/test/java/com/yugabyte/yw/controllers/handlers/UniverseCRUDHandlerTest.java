@@ -1243,8 +1243,9 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
             specProviderCluster(p1, UUID.randomUUID())));
   }
 
-  // The full spec comparison used to treat any difference as a provider change. Only the set of
-  // provider IDs matters now; the other fields are checked separately, and rejecting changes to
+  // The full spec comparison used to treat any difference as a provider change
+  // (except for k8s properties). Only the set of provider IDs matters now;
+  // the other fields are checked separately, and rejecting changes to
   // non-editable ones is tracked in https://yugabyte.atlassian.net/browse/PLAT-24294.
   @Test
   public void haveSameProviderIds_ignoresOtherSpecFields() {
