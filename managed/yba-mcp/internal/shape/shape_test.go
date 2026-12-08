@@ -241,3 +241,31 @@ func TestItemNearBudgetIsReturned(t *testing.T) {
 		t.Errorf("want one item:\n%.300s", out)
 	}
 }
+
+// Field names from the model can be characters that JSON writes as six bytes. The note is
+// bounded by its JSON size, so even the unmeasured returns stay in the budget.
+func TestEscapedNoteStaysInBudget(t *testing.T) {
+	fields := []string{strings.Repeat("<", 990)}
+	for _, req := range []Request{
+		{Offset: 5, Fields: fields, Budget: MinBudget},
+		{Fields: fields, Budget: MinBudget},
+	} {
+		out := `[{"a":"` + strings.Repeat("x", 3*MinBudget) + `"}]`
+		if s := Fit(out, req); len(s) > MinBudget {
+			t.Errorf("offset %d: %d bytes, budget %d", req.Offset, len(s), MinBudget)
+		}
+	}
+}
+
+func TestPageReturnsOutputID(t *testing.T) {
+	out := "[" + strings.Repeat(`{"a":"`+strings.Repeat("x", 500)+`"},`, 20) + "1]"
+	s, more := FitPage(out, Request{Budget: MinBudget, OutputID: "abc"})
+	if !more || !strings.Contains(s, `"output_id": "abc"`) ||
+		!strings.Contains(s, "this output_id") {
+		t.Errorf("more=%t\n%s", more, s)
+	}
+	s, _ = FitPage(out, Request{Budget: 1 << 20, Offset: 1, OutputID: "abc"})
+	if strings.Contains(s, "output_id") {
+		t.Errorf("a last page has no later pages, so no output_id:\n%s", s)
+	}
+}
