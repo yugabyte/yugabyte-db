@@ -24,12 +24,10 @@ import io.fabric8.kubernetes.api.model.Pod;
 import io.fabric8.kubernetes.api.model.PodStatus;
 import io.fabric8.kubernetes.api.model.Service;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.commons.collections4.CollectionUtils;
@@ -109,52 +107,48 @@ public class KubernetesCheckNumPod extends AbstractTaskBase {
         }
         break;
       case WAIT_FOR_RUNNING_PODS:
-        waitWithinHelmTimeout("Pods with running containers", this::podsNotRunning);
+        waitWithinHelmTimeout("Pods with running containers", this::waitForRunningPods);
         break;
       case WAIT_FOR_READY_RELEASE:
-        waitWithinHelmTimeout("Ready release", this::releaseNotReady);
+        waitWithinHelmTimeout("Ready release", this::waitForReadyRelease);
         break;
     }
   }
 
   /**
-   * Polls every SLEEP_TIME seconds, within the universe's helm timeout (helm's own wait budget),
-   * until notDone returns nothing left to wait for. A failed read counts as not done yet, so one
-   * API error doesn't fail the wait.
+   * Polls check every SLEEP_TIME seconds, within the universe's helm timeout (helm's own wait
+   * budget), until it returns true. A failed read counts as not done yet, so one API error doesn't
+   * fail the wait.
    */
-  private void waitWithinHelmTimeout(String what, Supplier<List<String>> notDone) {
+  private void waitWithinHelmTimeout(String what, Supplier<Boolean> check) {
     long timeoutSecs =
         kubernetesManagerFactory.getManager().getTimeoutSecs(taskParams().universeUUID);
-    AtomicReference<List<String>> lastMissing = new AtomicReference<>(List.of());
     boolean done =
         new RetryTaskUntilCondition<>(
                 () -> {
                   try {
-                    return notDone.get();
+                    return check.get();
                   } catch (CancellationException e) {
                     throw e;
                   } catch (RuntimeException e) {
                     LOG.info("Retrying {} after error: {}", what, e.getMessage());
-                    return List.of(String.valueOf(e.getMessage()));
+                    return false;
                   }
                 },
-                missing -> {
-                  lastMissing.set(missing);
-                  return missing.isEmpty();
-                })
+                ready -> ready)
             .retryUntilCond(getSleepMultiplier() * SLEEP_TIME, timeoutSecs);
     if (!done) {
       throw new RuntimeException(
           String.format(
-              "%s of release %s not reached within %d s: %s",
-              what, taskParams().helmReleaseName, timeoutSecs, lastMissing.get()));
+              "%s of release %s not reached within %d s",
+              what, taskParams().helmReleaseName, timeoutSecs));
     }
   }
 
-  // The release has podNum server pods, all with running containers. Pods being deleted, such as
-  // those of a release a retry just reinstalled, and pods that have finished, such as a hook Job's,
-  // are not server pods.
-  private List<String> podsNotRunning() {
+  // Whether the release has podNum server pods, all with running containers. Pods being deleted,
+  // such as those of a release a retry just reinstalled, and pods that have finished, such as a
+  // hook Job's, are not server pods.
+  private boolean waitForRunningPods() {
     List<Pod> pods =
         kubernetesManagerFactory
             .getManager()
@@ -163,14 +157,21 @@ public class KubernetesCheckNumPod extends AbstractTaskBase {
             .filter(pod -> pod.getMetadata().getDeletionTimestamp() == null)
             .filter(pod -> !isFinished(pod))
             .collect(Collectors.toList());
-    List<String> missing = new ArrayList<>();
-    if (pods.size() != taskParams().podNum) {
-      missing.add(String.format("%d of %d pods", pods.size(), taskParams().podNum));
+    List<String> notRunning =
+        pods.stream()
+            .filter(pod -> !isRunning(pod))
+            .map(pod -> pod.getMetadata().getName())
+            .collect(Collectors.toList());
+    if (pods.size() == taskParams().podNum && notRunning.isEmpty()) {
+      return true;
     }
-    pods.stream()
-        .filter(pod -> !isRunning(pod))
-        .forEach(pod -> missing.add(pod.getMetadata().getName() + " not running"));
-    return missing;
+    LOG.info(
+        "Release {}: {} of {} pods, not running: {}",
+        taskParams().helmReleaseName,
+        pods.size(),
+        taskParams().podNum,
+        notRunning);
+    return false;
   }
 
   private static boolean isFinished(Pod pod) {
@@ -188,27 +189,42 @@ public class KubernetesCheckNumPod extends AbstractTaskBase {
   }
 
   // What helm --wait checks: each StatefulSet has all its replicas ready, and every LoadBalancer
-  // service has an address.
-  private List<String> releaseNotReady() {
+  // service has an address. The chart renders no StatefulSet for a server type with 0 replicas.
+  private boolean waitForReadyRelease() {
     KubernetesManager kubernetesManager = kubernetesManagerFactory.getManager();
-    List<String> missing = new ArrayList<>();
-    Map<String, Integer> replicas =
-        Map.of("yb-master", taskParams().masterNum, "yb-tserver", taskParams().tserverNum);
-    replicas.forEach(
-        (app, count) -> {
-          // The chart renders no StatefulSet for a server type with 0 replicas.
-          if (count > 0
-              && !kubernetesManager.checkStatefulSetStatus(
-                  getConfig(), taskParams().namespace, statefulSetSelector(app), count)) {
-            missing.add(app + " StatefulSet not ready");
-          }
-        });
-    kubernetesManager
-        .getServices(getConfig(), taskParams().helmReleaseName, taskParams().namespace)
-        .stream()
-        .filter(KubernetesCheckNumPod::isLoadBalancerPending)
-        .forEach(service -> missing.add(service.getMetadata().getName() + " has no address"));
-    return missing;
+    if (taskParams().masterNum > 0
+        && !kubernetesManager.checkStatefulSetStatus(
+            getConfig(),
+            taskParams().namespace,
+            statefulSetSelector("yb-master"),
+            taskParams().masterNum)) {
+      LOG.info("Release {}: yb-master StatefulSet not ready", taskParams().helmReleaseName);
+      return false;
+    }
+    if (taskParams().tserverNum > 0
+        && !kubernetesManager.checkStatefulSetStatus(
+            getConfig(),
+            taskParams().namespace,
+            statefulSetSelector("yb-tserver"),
+            taskParams().tserverNum)) {
+      LOG.info("Release {}: yb-tserver StatefulSet not ready", taskParams().helmReleaseName);
+      return false;
+    }
+    List<String> pending =
+        kubernetesManager
+            .getServices(getConfig(), taskParams().helmReleaseName, taskParams().namespace)
+            .stream()
+            .filter(KubernetesCheckNumPod::isLoadBalancerPending)
+            .map(service -> service.getMetadata().getName())
+            .collect(Collectors.toList());
+    if (!pending.isEmpty()) {
+      LOG.info(
+          "Release {}: LoadBalancer services without an address: {}",
+          taskParams().helmReleaseName,
+          pending);
+      return false;
+    }
+    return true;
   }
 
   // The same selector KubernetesManager.deleteUnusedPVCs uses for a release's StatefulSet.

@@ -226,17 +226,17 @@ public class CreateKubernetesUniverse extends KubernetesTaskBase {
       // A tserver readiness probe can't pass before the placement is written, so helm must not
       // wait for Ready.
       List<Cluster> readClusters = taskParams().getReadOnlyClusters();
-      if (hasTserverReadinessProbe(primaryCluster)
-          || readClusters.stream().anyMatch(this::hasTserverReadinessProbe)) {
-        skipHelmReadyWait();
-      }
+      boolean helmWaitForReady =
+          !hasTserverReadinessProbe(primaryCluster)
+              && readClusters.stream().noneMatch(this::hasTserverReadinessProbe);
 
       createPodsTask(
           universe.getName(),
           placement,
           masterAddresses,
           false, /*isReadOnlyCluster*/
-          taskParams().isEnableYbc());
+          taskParams().isEnableYbc(),
+          helmWaitForReady);
 
       createSingleKubernetesExecutorTask(
           universe.getName(),
@@ -280,7 +280,8 @@ public class CreateKubernetesUniverse extends KubernetesTaskBase {
             readClusterPlacement,
             masterAddresses,
             true,
-            taskParams().isEnableYbc());
+            taskParams().isEnableYbc(),
+            helmWaitForReady);
         createSingleKubernetesExecutorTask(
             universe.getName(),
             KubernetesCommandExecutor.CommandType.POD_INFO,
@@ -351,7 +352,8 @@ public class CreateKubernetesUniverse extends KubernetesTaskBase {
                     // Use taskParams here since updated universe details are not available
                     // during subtasks creation.
                     taskParams().isEnableYbc(),
-                    stableYbcVersion);
+                    stableYbcVersion,
+                    helmWaitForReady);
       }
 
       createRecordNodeExporterTlsTask(primaryCluster.userIntent.ybSoftwareVersion);
@@ -362,11 +364,13 @@ public class CreateKubernetesUniverse extends KubernetesTaskBase {
           allTserversAdded /* newTservers */,
           nonRestartMasterGflagUpgrade);
 
-      createWaitForSkippedHelmReadyWaitTask(
-          universe.getName(), placement, false /* isReadOnlyCluster */);
-      if (readClusterPlacement != null) {
-        createWaitForSkippedHelmReadyWaitTask(
-            universe.getName(), readClusterPlacement, true /* isReadOnlyCluster */);
+      if (!helmWaitForReady) {
+        createWaitForReadyReleasesTask(
+            universe.getName(), placement, false /* isReadOnlyCluster */);
+        if (readClusterPlacement != null) {
+          createWaitForReadyReleasesTask(
+              universe.getName(), readClusterPlacement, true /* isReadOnlyCluster */);
+        }
       }
 
       if (confGetter.getConfForScope(

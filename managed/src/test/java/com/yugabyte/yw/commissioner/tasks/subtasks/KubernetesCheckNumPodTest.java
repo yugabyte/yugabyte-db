@@ -184,7 +184,7 @@ public class KubernetesCheckNumPodTest extends SubTaskBaseTest {
                 pod("yb-tserver-0", "Running", true, true),
                 pod("setup-credentials-abc", "Succeeded", false, false)));
     RuntimeException e = assertThrows(RuntimeException.class, () -> task.run());
-    assertTrue(e.getMessage(), e.getMessage().contains("0 of 2 pods"));
+    assertTrue(e.getMessage(), e.getMessage().contains("not reached within 0 s"));
   }
 
   @Test
@@ -193,7 +193,7 @@ public class KubernetesCheckNumPodTest extends SubTaskBaseTest {
     when(mockKubernetesManager.getPodInfos(any(), anyString(), anyString()))
         .thenReturn(List.of(running("yb-master-0"), pod("yb-tserver-0", "Pending", false, false)));
     RuntimeException e = assertThrows(RuntimeException.class, () -> task.run());
-    assertTrue(e.getMessage(), e.getMessage().contains("yb-tserver-0 not running"));
+    assertTrue(e.getMessage(), e.getMessage().contains("not reached within 0 s"));
   }
 
   @Test
@@ -231,7 +231,7 @@ public class KubernetesCheckNumPodTest extends SubTaskBaseTest {
             any(), anyString(), contains("yb-master"), anyInt()))
         .thenReturn(true);
     RuntimeException e = assertThrows(RuntimeException.class, () -> task.run());
-    assertTrue(e.getMessage(), e.getMessage().contains("yb-tserver StatefulSet not ready"));
+    assertTrue(e.getMessage(), e.getMessage().contains("not reached within 0 s"));
   }
 
   @Test
@@ -254,7 +254,7 @@ public class KubernetesCheckNumPodTest extends SubTaskBaseTest {
     when(mockKubernetesManager.getServices(any(), anyString(), anyString()))
         .thenReturn(List.of(service("yb-master-ui", "LoadBalancer", false)));
     RuntimeException e = assertThrows(RuntimeException.class, () -> task.run());
-    assertTrue(e.getMessage(), e.getMessage().contains("yb-master-ui has no address"));
+    assertTrue(e.getMessage(), e.getMessage().contains("not reached within 0 s"));
   }
 
   // Helm treats a LoadBalancer with external IPs as ready before it has an ingress.

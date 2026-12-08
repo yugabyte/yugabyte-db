@@ -450,7 +450,11 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         break;
       case HELM_INSTALL:
         overridesFile = this.generateHelmOverride();
-        logSkippedReadyWait();
+        if (!taskParams().waitForReady) {
+          log.info(
+              "Installing release {} without waiting for its pods to be Ready",
+              taskParams().helmReleaseName);
+        }
         kubernetesManagerFactory
             .getManager()
             .helmInstall(
@@ -470,7 +474,11 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         // Only required for specific upgrade rollback task
         PgDataOwnershipPostRenderer.PostRenderer postRenderer =
             maybeCreatePgDataOwnershipPostRenderer(overridesFile);
-        logSkippedReadyWait();
+        if (!taskParams().waitForReady) {
+          log.info(
+              "Upgrading release {} without waiting for its pods to be Ready",
+              taskParams().helmReleaseName);
+        }
         try {
           kubernetesManagerFactory
               .getManager()
@@ -2223,15 +2231,6 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     Map<String, Object> certs =
         certificates instanceof Map ? (Map<String, Object>) certificates : Map.of();
     CertificateHelper.verifyFipsCertManagerKey(certs.get("algorithm"), certs.get("keySize"));
-  }
-
-  private void logSkippedReadyWait() {
-    if (!taskParams().waitForReady) {
-      log.info(
-          "Running helm for release {} without waiting for its pods to be Ready: the tserver"
-              + " readiness probe needs the placement, which is written later",
-          taskParams().helmReleaseName);
-    }
   }
 
   private Map<String, Object> buildMergedHelmValues(String overridesFile) {

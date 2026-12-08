@@ -701,6 +701,16 @@ public class ShellKubernetesManager extends KubernetesManager {
     return isStatefulSetReady(getStatefulSetStatus(config, namespace, labelSelector), replicaCount);
   }
 
+  // Ready means the StatefulSet has exactly replicaCount pods and all of them are ready. Missing
+  // status fields parse as -1: Kubernetes omits readyReplicas when it is 0, and older clusters do
+  // not report availableReplicas, so either ready count is accepted.
+  private static boolean isStatefulSetReady(Map<String, Integer> status, int replicaCount) {
+    return status.get("replicas") == replicaCount
+        && (replicaCount == 0
+            || status.get("readyReplicas") == replicaCount
+            || status.get("availableReplicas") == replicaCount);
+  }
+
   // Returns the StatefulSet's replicas, readyReplicas and availableReplicas.
   private Map<String, Integer> getStatefulSetStatus(
       Map<String, String> config, String namespace, String labelSelector) {
