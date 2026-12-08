@@ -103,7 +103,9 @@ func (s *Server) MCP() *mcp.Server {
 		s.runRead)
 	mcp.AddTool(srv, &mcp.Tool{Name: "yba_get_task", Annotations: ro,
 		Description: "Get the status of one YBA task by its UUID: status, percent, and " +
-			"title. Use it to follow a task that a write started. " +
+			"title, and for a failed or aborted task the error of each failed subtask. Use " +
+			"it to follow a task that a write started. For a large result, pass 'fields', " +
+			"for example [\"status\",\"percent\",\"title\"]. " +
 			`Example: {"target":"prod","task_uuid":"0e5c3b4e-...."}`}, s.getTask)
 	return srv
 }
@@ -480,8 +482,9 @@ var uuidRE = regexp.MustCompile(
 	`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 type taskIn struct {
-	Target   string `json:"target,omitempty" jsonschema:"target name from yba_list_targets"`
-	TaskUUID string `json:"task_uuid" jsonschema:"UUID of the YBA task"`
+	Target   string   `json:"target,omitempty" jsonschema:"target name from yba_list_targets"`
+	TaskUUID string   `json:"task_uuid" jsonschema:"UUID of the YBA task"`
+	Fields   []string `json:"fields,omitempty" jsonschema:"dot paths to keep, for a large task"`
 }
 
 func (s *Server) getTask(ctx context.Context, _ *mcp.CallToolRequest,
@@ -493,31 +496,30 @@ func (s *Server) getTask(ctx context.Context, _ *mcp.CallToolRequest,
 	if err != nil {
 		return errResult("%v", err), nil, nil
 	}
-	c, key, err := s.resolve([]string{"task", "list"})
+	c, key, err := s.resolve([]string{"task", "describe"})
 	if err != nil {
 		return errResult("%v", err), nil, nil
 	}
 	if cl := s.classes.Of(key); cl != classes.Read {
 		return errResult("%q is class %s", key, cl), nil, nil
 	}
-	// YBA task UUIDs are lower case, and the CLI compares them exactly.
+	// YBA prints task UUIDs in lower case; use the same form.
 	id := strings.ToLower(in.TaskUUID)
 	args, err := BuildArgs(c, map[string]any{"uuid": id}, tg.Config)
 	if err != nil {
 		return errResult("%v", err), nil, nil
 	}
-	out, errRes := s.exec(ctx, tg, args)
+	out, warn, errRes := s.execWarn(ctx, tg, args)
 	if errRes != nil {
 		return errRes, nil, nil
 	}
-	// For an unknown UUID the CLI prints an empty task and exits 0.
-	if !strings.Contains(out, id) {
-		// The CLI filters the task list that YBA returns, which holds only the newest tasks
-		// (yb.customer_task_db_query_limit, default 2000).
-		return errResult("task %s is not in the newest tasks on target %s; it does not "+
-			"exist, or it is older than the task list limit", id, tg.Name), nil, nil
+	// The CLI warns on stderr, and still exits 0, when it cannot read the failed subtasks.
+	note := ""
+	if warn != "" {
+		note = "the CLI warned: " + warn + " "
 	}
-	return textResult(false, shape.Fit(out, shape.Request{Budget: s.budget})), nil, nil
+	return textResult(false, shape.Fit(out, shape.Request{Fields: in.Fields, Note: note,
+		Budget: s.budget})), nil, nil
 }
 
 // The CLI prints the HTTP status of a failed API call, for example "401 Unauthorized".
@@ -526,9 +528,25 @@ var authErrRE = regexp.MustCompile(`\b(401 Unauthorized|403 Forbidden)\b`)
 // exec runs the CLI. It returns the output, or an error result for a failed run.
 func (s *Server) exec(ctx context.Context, tg targets.Target,
 	args []string) (string, *mcp.CallToolResult) {
+	out, _, errRes := s.execWarn(ctx, tg, args)
+	return out, errRes
+}
+
+// execWarn is exec, and also returns what the CLI wrote to stderr on a run that worked, such
+// as a warning.
+func (s *Server) execWarn(ctx context.Context, tg targets.Target,
+	args []string) (string, string, *mcp.CallToolResult) {
 	res, err := s.run.Run(ctx, "", args)
 	if err != nil {
-		return "", errResult("yba on target %s (%s): %v", tg.Name, tg.Host, err)
+		hint := ""
+		switch {
+		case strings.Contains(err.Error(), "free CLI slot"):
+			hint = "\nHint: other calls hold every CLI slot; try again shortly."
+		case strings.Contains(err.Error(), "timed out"):
+			hint = "\nHint: the YBA host may not answer, or the output is large. For a " +
+				"list, pass filter flags (see yba_get_command_help)."
+		}
+		return "", "", errResult("yba on target %s (%s): %v%s", tg.Name, tg.Host, err, hint)
 	}
 	if res.ExitCode != 0 {
 		hint := ""
@@ -536,22 +554,22 @@ func (s *Server) exec(ctx context.Context, tg targets.Target,
 			hint = "\nHint: check the API token and the RBAC role of the user in the " +
 				"target's config file. The user can run 'yba auth' again."
 		}
-		return "", errResult("yba exited with code %d on target %s (%s):\n%s%s",
+		return "", "", errResult("yba exited with code %d on target %s (%s):\n%s%s",
 			res.ExitCode, tg.Name, tg.Host, strings.TrimSpace(res.Stderr), hint)
 	}
 	if res.Over {
-		return "", errResult("the output is over the %d-byte read limit. Narrow it with "+
+		return "", "", errResult("the output is over the %d-byte read limit. Narrow it with "+
 			"filter flags (see yba_get_command_help).", s.run.OutputCap)
 	}
 	if strings.TrimSpace(res.Stdout) == "" {
 		// On no match, list commands log [] to stderr and print nothing to stdout.
 		msg := strings.TrimSpace(res.Stderr)
 		if msg == "" || strings.Contains(msg, "[]") {
-			return "[]", nil
+			return "[]", "", nil
 		}
-		return "no output; the CLI said:\n" + msg, nil
+		return "no output; the CLI said:\n" + msg, "", nil
 	}
-	return res.Stdout, nil
+	return res.Stdout, strings.TrimSpace(res.Stderr), nil
 }
 
 // NewHelpHome makes the empty HOME for help calls, so they never read a user config.

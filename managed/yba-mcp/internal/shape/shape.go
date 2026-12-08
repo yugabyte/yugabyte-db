@@ -153,9 +153,17 @@ func fitArray(arr []any, req Request, note string) (string, bool) {
 		} else {
 			p.NextOffset = 0
 		}
-		p.Note = note + fmt.Sprintf("item %d alone is over the response budget. Pass "+
-			"'fields' with the paths you need. Outline of the item: %s", req.Offset,
-			marshalCompact(o))
+		// A next_offset skips this item, so the note says how to get it.
+		skip, how := "", fmt.Sprintf("call again with offset %d", req.Offset)
+		if p.Truncated {
+			skip = ", and next_offset skips it"
+			if req.OutputID != "" {
+				how += " and this output_id"
+			}
+		}
+		p.Note = note + fmt.Sprintf("item %d alone is over the response budget%s. To get it, "+
+			"%s and 'fields' with the paths you need. Outline of the item: %s", req.Offset,
+			skip, how, marshalCompact(o))
 		return marshal(p)
 	}), more
 }
