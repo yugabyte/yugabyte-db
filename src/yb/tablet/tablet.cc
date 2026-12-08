@@ -1348,16 +1348,26 @@ Status Tablet::OpenKeyValueTablet() {
     db->SetAllowCompactionFailures(allow_compaction_failures);
   }
 
-  // Don't allow reads at timestamps lower than the highest history cutoff of a past compaction.
   auto regular_flushed_frontier = regular_db_->GetFlushedFrontier();
   const docdb::ConsensusFrontier* consensus_frontier = nullptr;
+  docdb::HistoryCutoff history_cutoff;
   if (regular_flushed_frontier) {
     consensus_frontier = down_cast<const docdb::ConsensusFrontier*>(regular_flushed_frontier.get());
-    retention_policy_->SeedHistoryCutoffFromFlushedFrontier(
-        consensus_frontier->history_cutoff());
+    history_cutoff = consensus_frontier->history_cutoff();
   }
 
   RETURN_NOT_OK(vector_indexes_->Open(consensus_frontier));
+
+  // Don't allow reads at timestamps lower than the highest history cutoff of a past compaction,
+  // of the regular DB or of a vector index.
+  if (auto vector_indexes = vector_indexes_->List()) {
+    for (const auto& vector_index : *vector_indexes) {
+      if (auto frontier = vector_index->GetFlushedFrontier()) {
+        history_cutoff.MakeAtLeast(frontier->history_cutoff());
+      }
+    }
+  }
+  retention_policy_->SeedHistoryCutoffFromFlushedFrontier(history_cutoff);
 
   LOG_WITH_PREFIX(INFO)
       << "Successfully opened a RocksDB database at " << metadata()->rocksdb_dir();
@@ -8178,46 +8188,6 @@ Status Tablet::GetSafeTimeReadOperationData(
 }
 
 // ------------------------------------------------------------------------------------------------
-
-Result<ScopedReadOperation> ScopedReadOperation::Create(
-    AbstractTablet* tablet,
-    RequireLease require_lease,
-    ReadHybridTime read_time) {
-  if (!read_time) {
-    read_time = ReadHybridTime::SingleTime(VERIFY_RESULT(tablet->SafeTime(require_lease)));
-  }
-  auto* retention_policy = tablet->RetentionPolicy();
-  if (retention_policy) {
-    RETURN_NOT_OK(retention_policy->RegisterReaderTimestamp(read_time.read));
-  }
-  return ScopedReadOperation(tablet, read_time);
-}
-
-ScopedReadOperation::ScopedReadOperation(
-    AbstractTablet* tablet, const ReadHybridTime& read_time)
-    : tablet_(tablet), read_time_(read_time) {
-}
-
-ScopedReadOperation::~ScopedReadOperation() {
-  Reset();
-}
-
-void ScopedReadOperation::operator=(ScopedReadOperation&& rhs) {
-  Reset();
-  tablet_ = rhs.tablet_;
-  read_time_ = rhs.read_time_;
-  rhs.tablet_ = nullptr;
-}
-
-void ScopedReadOperation::Reset() {
-  if (tablet_) {
-    auto* retention_policy = tablet_->RetentionPolicy();
-    if (retention_policy) {
-      retention_policy->UnregisterReaderTimestamp(read_time_.read);
-    }
-    tablet_ = nullptr;
-  }
-}
 
 Result<google::protobuf::RepeatedPtrField<tablet::FilePB>> ListFiles(const std::string& dir) {
   std::vector<std::string> files;

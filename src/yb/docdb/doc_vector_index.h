@@ -68,6 +68,11 @@ struct DocVectorIndexInsertEntry {
   // the chunk when the index stores payloads, so search can resolve rows without reading the
   // reverse mapping, see DocVectorIndex::StoresPayload.
   KeyBuffer ybctid;
+
+  // Hybrid time at or after which the row is visible, and the write id that orders the writes of a
+  // batch at it. Goes into the payload with the ybctid, so a search can tell whether the vector is
+  // visible at its read time.
+  DocHybridTime write_time;
 };
 
 struct DocVectorIndexSearchResultEntry {
@@ -201,9 +206,15 @@ class DocVectorIndex {
   // Whether the indexed table writes the reverse mapping, see TableWritesReverseMapping.
   virtual bool HasReverseMapping() const = 0;
 
+  // Whether the vector with the specified value is eligible for the index, see
+  // DocVectorIndexInsertEntry::value. Ineligible vectors are not added to the index. E.g. a zero
+  // vector is not eligible for a cosine index, as the cosine distance to it is not defined.
+  virtual Result<bool> IsEligibleVector(Slice value) const = 0;
+
   virtual Result<DocVectorIndexViewPtr> CreateImmutableView() = 0;
 
-  virtual Status Insert(
+  // Returns the number of inserted entries, ineligible vectors are skipped.
+  virtual Result<size_t> Insert(
       const DocVectorIndexInsertEntries& entries, const InsertOptions& options) = 0;
 
   // Returns an estimate, derived from the underlying vector index implementation, of the number

@@ -14,9 +14,12 @@
 #include "yb/client/snapshot_test_util.h"
 #include "yb/client/table.h"
 
+#include "yb/common/schema.h"
+
 #include "yb/docdb/doc_vector_index.h"
 
 #include "yb/dockv/doc_key.h"
+#include "yb/dockv/doc_vector_id.h"
 
 #include "yb/gutil/strings/util.h"
 
@@ -1361,6 +1364,107 @@ TEST_F(PgVectorIndexUtilTest, StoredPayloadTracksVectorDeletions) {
     ASSERT_EQ(ASSERT_RESULT(query()), "[2, 4, 5, 1]");
     ASSERT_TRUE(ASSERT_RESULT(HasVectorDeletion()));
   }
+}
+
+// The payload of a vector stores the hybrid time and write id its row became visible at: the
+// backfill time for a row written before the index, the time of the row in the regular DB
+// otherwise, also after the writes are replayed from the log.
+TEST_F(PgVectorIndexUtilTest, StoredPayloadWriteTime) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+
+  auto conn = ASSERT_RESULT(MakeTable());
+  ASSERT_OK(InsertRows(conn, 1, 2));
+  ASSERT_OK(CreateIndex(conn));
+  ASSERT_OK(WaitNoBackgroundInserts(WaitForIntents::kFalse, 30s * kTimeMultiplier));
+  ASSERT_OK(InsertRows(conn, 3, 3));
+  ASSERT_OK(InsertRows(conn, 4, 4));
+  ASSERT_OK(conn.Execute("UPDATE test SET embedding = '[100, 200, 300]' WHERE id = 3"));
+  // The rows of a transaction share the hybrid time and differ in the write id.
+  ASSERT_OK(InsertRows(conn, 5, 6));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+
+  DisableFlushOnShutdown(*cluster_, true);
+  ASSERT_OK(RestartCluster());
+
+  using RowTimes = std::map<std::string, std::vector<DocHybridTime>>;
+  RowTimes vector_times;
+  for (const auto& index : ListVectorIndexes(cluster_.get())) {
+    ASSERT_OK(index->Flush());
+    ASSERT_OK(index->WaitForFlush());
+    auto view = ASSERT_RESULT(index->CreateImmutableView());
+    auto min_write_time = HybridTime::kMax;
+    ASSERT_OK(view->ForEachVector(make_lw_function(
+        [&vector_times, &min_write_time](const docdb::DocVectorIndexEntry& entry) -> Status {
+      auto payload = VERIFY_RESULT(dockv::DecodeDocVectorIndexPayload(entry.payload));
+      vector_times[payload.ybctid.ToBuffer()].push_back(payload.write_time);
+      min_write_time.MakeAtMost(payload.write_time.hybrid_time());
+      return Status::OK();
+    })));
+
+    // Every chunk with vectors records the earliest of their write times in the manifest.
+    auto metadata = ASSERT_RESULT(
+        vector_index::VectorLSMMetadataLoad(Env::Default(), index->path()));
+    auto min_vector = HybridTime::kMax;
+    for (const auto& chunk : metadata.chunks) {
+      if (chunk.serial_no()) {
+        ASSERT_NE(chunk.min_vector_hybrid_time(), 0) << chunk.ShortDebugString();
+        min_vector.MakeAtMost(HybridTime(chunk.min_vector_hybrid_time()));
+      }
+    }
+    ASSERT_EQ(min_vector, min_write_time);
+  }
+
+  // Times of the packed rows and of the updates of the vector column.
+  RowTimes row_times;
+  for (const auto& peer : ASSERT_RESULT(ListTabletPeersForTableName(cluster_.get(), "test"))) {
+    auto tablet = ASSERT_RESULT(peer->shared_tablet());
+    auto embedding_id = ASSERT_RESULT(tablet->metadata()->schema()->ColumnIdByName("embedding"));
+    std::unique_ptr<rocksdb::Iterator> iter(
+        tablet->regular_db()->NewIterator(rocksdb::ReadOptions()));
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      if (iter->key().starts_with(dockv::KeyEntryTypeAsChar::kVectorIndexMetadata)) {
+        continue;
+      }
+      dockv::SubDocKey key;
+      ASSERT_OK(key.FullyDecodeFrom(iter->key()));
+      const auto& subkeys = key.subkeys();
+      if (subkeys.empty() || (subkeys.size() == 1 && subkeys[0].GetColumnId() == embedding_id)) {
+        row_times[key.doc_key().Encode().ToStringBuffer()].push_back(key.doc_hybrid_time());
+      }
+    }
+    ASSERT_OK(iter->status());
+  }
+
+  std::set<DocHybridTime> backfill_times;
+  std::vector<DocHybridTime> transaction_times;
+  ASSERT_EQ(vector_times.size(), 6);
+  for (auto& [ybctid, times] : vector_times) {
+    dockv::DocKey doc_key;
+    ASSERT_OK(doc_key.FullyDecodeFrom(ybctid));
+    auto id = doc_key.hashed_group().at(0).GetInt64();
+    SCOPED_TRACE(Format("id: $0", id));
+    auto& expected = row_times[ybctid];
+    std::ranges::sort(times);
+    std::ranges::sort(expected);
+    if (id <= 2) {
+      ASSERT_EQ(times.size(), 1);
+      ASSERT_EQ(expected.size(), 1);
+      ASSERT_LT(expected[0], times[0]);
+      backfill_times.insert(times[0]);
+    } else {
+      // The update of row 3 leaves its old vector in the index.
+      ASSERT_EQ(times.size(), id == 3 ? 2 : 1);
+      ASSERT_EQ(AsString(times), AsString(expected));
+      if (id >= 5) {
+        transaction_times.push_back(times[0]);
+      }
+    }
+  }
+  ASSERT_EQ(backfill_times.size(), 1) << AsString(backfill_times);
+  ASSERT_EQ(backfill_times.begin()->write_id(), kMinWriteId);
+  ASSERT_EQ(transaction_times.size(), 2);
+  ASSERT_EQ(transaction_times[0].hybrid_time(), transaction_times[1].hybrid_time());
+  ASSERT_NE(transaction_times[0].write_id(), transaction_times[1].write_id());
 }
 
 // A table without vector indexes takes the single-shard fast path for an autocommit single-row

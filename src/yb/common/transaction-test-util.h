@@ -40,6 +40,8 @@ class TransactionStatusManagerMock : public TransactionStatusManager {
     return std::nullopt;
   }
 
+  void FilterUncleanableTxns(TransactionIdSet& ids) override {}
+
   void RequestStatusAt(const StatusRequest& request) override;
 
   void Commit(const TransactionId& txn_id, HybridTime commit_time) {
