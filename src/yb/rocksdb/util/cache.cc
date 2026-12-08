@@ -36,9 +36,10 @@
 
 #include "yb/util/cache_metrics.h"
 #include "yb/util/enums.h"
+#include "yb/util/flag_validators.h"
+#include "yb/util/flags.h"
 #include "yb/util/metrics.h"
 #include "yb/util/random_util.h"
-#include "yb/util/flags.h"
 
 using std::shared_ptr;
 
@@ -54,6 +55,18 @@ DEFINE_UNKNOWN_bool(cache_overflow_single_touch, true,
 DEFINE_NON_RUNTIME_bool(cache_overflow_multi_touch, true,
     "Whether the multi touch cache can grow past its share into space that the single touch cache "
     "is not using. Single touch insertions take that space back when the cache is full.");
+
+DEFINE_NON_RUNTIME_string(db_block_cache_type, "lru",
+    "Replacement policy of the shared RocksDB block cache and of each RocksDB table cache (the "
+    "cache of open SST file readers). lru: LRU with separate single-touch and multi-touch pools, "
+    "each shard behind a mutex. concurrent_lru: the same pools, but hits take the shard mutex in "
+    "shared mode, Release takes no lock and LRU order is approximate. hyper_clock: lock-free "
+    "CLOCK cache ported from upstream RocksDB's HyperClockCache. It has a single pool, reported "
+    "as multi-touch usage. concurrent_lru and hyper_clock scale better when many threads read "
+    "the same blocks or files.");
+DEFINE_validator(db_block_cache_type,
+    FLAG_IN_SET_VALIDATOR("lru", "concurrent_lru", "hyper_clock"));
+TAG_FLAG(db_block_cache_type, advanced);
 
 DEFINE_NON_RUNTIME_double(concurrent_lru_cache_promote_distance_ratio, 0.25,
     "For --db_block_cache_type=concurrent_lru: a hit moves its entry to the newest end of its LRU "
@@ -1710,6 +1723,20 @@ shared_ptr<Cache> NewConcurrentLRUCache(size_t capacity, int num_shard_bits) {
   }
   return std::make_shared<ShardedLRUCache<ConcurrentLRUCache>>(
       capacity, num_shard_bits, false /* strict_capacity_limit */);
+}
+
+shared_ptr<Cache> NewCacheOfConfiguredType(
+    size_t capacity, int num_shard_bits, size_t hyper_clock_estimated_entry_charge,
+    size_t hyper_clock_min_avg_entry_charge) {
+  if (FLAGS_db_block_cache_type == "hyper_clock") {
+    return NewHyperClockCache(
+        capacity, num_shard_bits, /* strict_capacity_limit= */ false,
+        hyper_clock_estimated_entry_charge, hyper_clock_min_avg_entry_charge);
+  }
+  if (FLAGS_db_block_cache_type == "concurrent_lru") {
+    return NewConcurrentLRUCache(capacity, num_shard_bits);
+  }
+  return NewLRUCache(capacity, num_shard_bits);
 }
 
 }  // namespace rocksdb

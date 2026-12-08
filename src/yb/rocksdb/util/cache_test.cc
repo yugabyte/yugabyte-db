@@ -29,6 +29,7 @@
 #include <gtest/gtest.h>
 
 #include "yb/rocksdb/cache.h"
+#include "yb/rocksdb/db/table_cache.h"
 #include "yb/rocksdb/util/coding.h"
 
 #include "yb/util/flags.h"
@@ -47,6 +48,7 @@ DECLARE_bool(cache_overflow_single_touch);
 DECLARE_bool(cache_overflow_multi_touch);
 DECLARE_uint32(concurrent_lru_cache_evict_max_steps);
 DECLARE_bool(TEST_lru_cache_use_concurrent_shard);
+DECLARE_string(db_block_cache_type);
 
 namespace rocksdb {
 
@@ -1546,6 +1548,38 @@ TEST_F(CacheTest, ConcurrentStress) {
   }
   // Destroying the cache frees what is left, and every entry is freed exactly once.
   ASSERT_EQ(inserted.load(), stress_freed.load());
+}
+
+namespace {
+
+void NoopDeleter(const Slice&, void*) {}
+
+}  // namespace
+
+// DBImpl charges each open table reader 1. Built the way DBImpl builds it, a table cache of every
+// type must keep open all the readers that fit in its capacity, not close some to make room.
+TEST(TableCacheTypeTest, KeepsEveryReaderThatFits) {
+  google::FlagSaver flag_saver;
+  // DBImpl's table cache capacity with the default max_open_files, and the default shard count.
+  constexpr size_t kCapacity = 4990;
+  constexpr int kNumShardBits = 4;
+  // Far enough under capacity that no shard fills up.
+  constexpr int kNumReaders = 3000;
+  for (const auto* type : {"lru", "concurrent_lru", "hyper_clock"}) {
+    SCOPED_TRACE(type);
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_block_cache_type) = type;
+    auto cache = TableCache::NewCache(kCapacity, kNumShardBits);
+    for (int i = 0; i != kNumReaders; ++i) {
+      ASSERT_OK(cache->Insert(
+          EncodeKey(i), kDefaultQueryId, EncodeValue(i), /* charge= */ 1, &NoopDeleter));
+    }
+    ASSERT_EQ(cache->GetUsage(), static_cast<size_t>(kNumReaders));
+    for (int i = 0; i != kNumReaders; ++i) {
+      auto* handle = cache->Lookup(EncodeKey(i), kDefaultQueryId);
+      ASSERT_NE(handle, nullptr) << "reader " << i;
+      cache->Release(handle);
+    }
+  }
 }
 
 }  // namespace rocksdb

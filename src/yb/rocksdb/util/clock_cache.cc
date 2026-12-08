@@ -3569,20 +3569,19 @@ class HyperClockCache final : public Cache {
 
 std::shared_ptr<Cache> NewHyperClockCache(
     size_t capacity, int num_shard_bits, bool strict_capacity_limit,
-    size_t estimated_entry_charge) {
+    size_t estimated_entry_charge, size_t min_avg_entry_charge) {
   if (num_shard_bits < 0 || num_shard_bits > kSharedLRUCacheMaxNumShardBits) {
     return nullptr;
   }
   using clock_cache::AutoHyperClockTable;
   using clock_cache::FixedHyperClockTable;
   using clock_cache::HyperClockCache;
-  // Upstream defaults.
+  // Upstream default.
   constexpr int kEvictionEffortCap = 30;
-  constexpr size_t kMinAvgEntryCharge = 450;
   if (estimated_entry_charge == 0) {
     return std::make_shared<HyperClockCache<AutoHyperClockTable>>(
         capacity, num_shard_bits, strict_capacity_limit,
-        AutoHyperClockTable::Opts(kMinAvgEntryCharge, kEvictionEffortCap));
+        AutoHyperClockTable::Opts(min_avg_entry_charge, kEvictionEffortCap));
   }
   return std::make_shared<HyperClockCache<FixedHyperClockTable>>(
       capacity, num_shard_bits, strict_capacity_limit,
