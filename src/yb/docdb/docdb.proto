@@ -127,6 +127,14 @@ message KeyValueWriteBatchPB {
   // id of the batch, so the apply skips it when the subtransaction is rolled back. Set by the
   // leader, like delete_vector_ids_after_rows.
   optional bool delete_vector_ids_with_subtransaction = 21;
+
+  // When true, every replica derives this batch's storage write ID from the Raft operation
+  // index as (kBackfillWriteIdFloor | index) instead of the positional per-batch counter, so
+  // distinct fixed-hybrid-time index-backfill candidates for one key remain distinct physical
+  // versions across leader apply, follower apply, and WAL replay (#33444). The marker is
+  // replicated with the batch: replay never depends on runtime flag values. Only set for
+  // non-transactional, all-backfill YSQL insert batches written at a fixed hybrid time.
+  optional bool use_raft_index_for_write_id = 22;
 }
 
 message PerDbFilterPB {
