@@ -922,8 +922,7 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
           kubernetesStatusUpdater.updateUniverseState(k8ResourceDetails, UniverseState.EDITING);
           taskUUID = toggleTlsYbUniverse(universeDetails, cust, ybUniverse);
           // After the TLS toggle, which turns on the node-to-node encryption this needs.
-        } else if (!currentUserIntent.useNodeToNodeClientCerts
-            && Boolean.TRUE.equals(ybUniverse.getSpec().getUseNodeToNodeClientCerts())) {
+        } else if (operatorUtils.shouldEnableNodeToNodeClientCerts(currentUserIntent, ybUniverse)) {
           log.info("Enabling node-to-node client certificates");
           kubernetesStatusUpdater.createYBUniverseEventStatus(
               universe, k8ResourceDetails, TaskType.EnableNodeToNodeClientCerts.name());

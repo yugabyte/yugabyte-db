@@ -1239,6 +1239,8 @@ public class OperatorUtils {
     log.trace("certificate mismatch: {}", mismatch);
     mismatch = mismatch || shouldToggleTls(currentUserIntent, ybUniverse);
     log.trace("tls parameters mismatch: {}", mismatch);
+    mismatch = mismatch || shouldEnableNodeToNodeClientCerts(currentUserIntent, ybUniverse);
+    log.trace("node-to-node client certs mismatch: {}", mismatch);
     mismatch = mismatch || shouldUpdateEncryptionAtRest(u, ybUniverse);
     log.trace("encryption at rest mismatch: {}", mismatch);
     mismatch = mismatch || shouldUpdateTelemetry(u, ybUniverse);
@@ -1786,6 +1788,13 @@ public class OperatorUtils {
             != ybUniverse.getSpec().getEnableNodeToNodeEncrypt()
         || currentUserIntent.enableClientToNodeEncrypt
             != ybUniverse.getSpec().getEnableClientToNodeEncrypt();
+  }
+
+  // Only off to on: the CRD rejects turning it off.
+  public boolean shouldEnableNodeToNodeClientCerts(
+      UserIntent currentUserIntent, YBUniverse ybUniverse) {
+    return !currentUserIntent.useNodeToNodeClientCerts
+        && Boolean.TRUE.equals(ybUniverse.getSpec().getUseNodeToNodeClientCerts());
   }
 
   /*--- Backup and Scheduled backup helper methods ---*/
