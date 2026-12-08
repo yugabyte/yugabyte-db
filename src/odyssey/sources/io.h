@@ -50,7 +50,6 @@ static inline char *od_io_error(od_io_t *io)
 static inline int od_io_prepare(od_io_t *io, machine_io_t *io_obj,
 				int readahead)
 {
-	io->io = io_obj;
 	int rc;
 	rc = od_readahead_prepare(&io->readahead, readahead);
 	if (rc == -1) {
@@ -73,6 +72,9 @@ static inline int od_io_prepare(od_io_t *io, machine_io_t *io_obj,
 	io->on_write = machine_cond_create();
 	if (io->on_write == NULL)
 		return -1;
+
+	io->io = io_obj;
+
 	return 0;
 }
 
@@ -113,7 +115,11 @@ static inline int od_io_read_start(od_io_t *io)
 
 static inline int od_io_read_stop(od_io_t *io)
 {
-	return machine_read_stop(io->io);
+	if (io->io != NULL) {
+		return machine_read_stop(io->io);
+	}
+
+	return 0;
 }
 
 static inline int od_io_write_start(od_io_t *io)
@@ -126,8 +132,9 @@ static inline int od_io_write_stop(od_io_t *io)
 	return machine_write_stop(io->io);
 }
 
-static inline int od_io_read(od_io_t *io, char *dest, int size,
-			     uint32_t time_ms)
+/* YB */
+static inline int yb_od_io_read_impl(od_io_t *io, char *dest, int size,
+				     uint32_t *time_ms, bool yb_total_timeout)
 {
 	int read_started = 0;
 	int pos = 0;
@@ -161,7 +168,27 @@ static inline int od_io_read(od_io_t *io, char *dest, int size,
 			machine_cond_signal(io->on_read);
 
 		for (;;) {
-			rc = machine_cond_wait(io->on_read, time_ms);
+			/* YB */
+			uint64_t yb_wait_start_us = 0;
+			if (yb_total_timeout && *time_ms != UINT32_MAX) {
+				if (*time_ms == 0) {
+					snprintf(io->yb_error, sizeof(io->yb_error),
+						 "read timeout expired");
+					yb_machine_errno_set(ETIMEDOUT);
+					return -1;
+				}
+				yb_wait_start_us = machine_time_us();
+			}
+			rc = machine_cond_wait(io->on_read, *time_ms);
+			/* YB */
+			if (yb_wait_start_us != 0) {
+				uint64_t yb_waited_ms =
+					(machine_time_us() - yb_wait_start_us + 999) /
+					1000;
+				*time_ms = yb_waited_ms >= *time_ms ?
+						   0 :
+						   *time_ms - (uint32_t)yb_waited_ms;
+			}
 			if (rc == -1)
 				return -1;
 
@@ -201,11 +228,26 @@ static inline int od_io_read(od_io_t *io, char *dest, int size,
 	return 0;
 }
 
+/* YB */
+static inline int od_io_read(od_io_t *io, char *dest, int size,
+			     uint32_t time_ms)
+{
+	return yb_od_io_read_impl(io, dest, size, &time_ms, false);
+}
+
+/* YB */
+static inline int yb_od_io_read_total(od_io_t *io, char *dest, int size,
+				      uint32_t *time_left_ms)
+{
+	return yb_od_io_read_impl(io, dest, size, time_left_ms, true);
+}
+
 static inline machine_msg_t *od_read_startup(od_io_t *io, uint32_t time_ms)
 {
 	uint32_t header;
 	int rc;
-	rc = od_io_read(io, (char *)&header, sizeof(header), time_ms);
+	/* YB */
+	rc = yb_od_io_read_total(io, (char *)&header, sizeof(header), &time_ms);
 	if (rc == -1)
 		return NULL;
 
@@ -218,7 +260,7 @@ static inline machine_msg_t *od_read_startup(od_io_t *io, uint32_t time_ms)
 		return NULL;
 
 	machine_msg_t *msg;
-	msg = machine_msg_create(sizeof(header) + size);
+	msg = machine_msg_create(sizeof(header) + size + 1 /* for extra 0 */);
 	if (msg == NULL)
 		return NULL;
 
@@ -226,8 +268,11 @@ static inline machine_msg_t *od_read_startup(od_io_t *io, uint32_t time_ms)
 	dest = machine_msg_data(msg);
 	memcpy(dest, &header, sizeof(header));
 	dest += sizeof(header);
+	/* zero-terminate for possible not terminated strings */
+	dest[size] = '\0';
 
-	rc = od_io_read(io, dest, size, time_ms);
+	/* YB */
+	rc = yb_od_io_read_total(io, dest, size, &time_ms);
 	if (rc == -1) {
 		machine_msg_free(msg);
 		return NULL;
@@ -237,13 +282,15 @@ static inline machine_msg_t *od_read_startup(od_io_t *io, uint32_t time_ms)
 }
 
 static inline machine_msg_t *yb_od_read_limited(od_io_t *io, uint32_t time_ms,
-						uint32_t max_size)
+						uint32_t max_size,
+						bool total_timeout)
 {
 	kiwi_header_t header;
 	int rc;
 	/* YB: Reset custom error */
 	io->yb_error[0] = '\0';
-	rc = od_io_read(io, (char *)&header, sizeof(header), time_ms);
+	rc = yb_od_io_read_impl(io, (char *)&header, sizeof(header), &time_ms,
+				total_timeout);
 	if (rc == -1)
 		return NULL;
 
@@ -274,7 +321,7 @@ static inline machine_msg_t *yb_od_read_limited(od_io_t *io, uint32_t time_ms,
 	memcpy(dest, &header, sizeof(header));
 	dest += sizeof(header);
 
-	rc = od_io_read(io, dest, size, time_ms);
+	rc = yb_od_io_read_impl(io, dest, size, &time_ms, total_timeout);
 	if (rc == -1) {
 		machine_msg_free(msg);
 		return NULL;
@@ -285,12 +332,12 @@ static inline machine_msg_t *yb_od_read_limited(od_io_t *io, uint32_t time_ms,
 
 static inline machine_msg_t *od_read(od_io_t *io, uint32_t time_ms)
 {
-	return yb_od_read_limited(io, time_ms, UINT32_MAX);
+	return yb_od_read_limited(io, time_ms, UINT32_MAX, false);
 }
 
 static inline machine_msg_t *yb_od_read_auth(od_io_t *io, uint32_t time_ms)
 {
-	return yb_od_read_limited(io, time_ms, PG_MAX_AUTH_TOKEN_LENGTH);
+	return yb_od_read_limited(io, time_ms, PG_MAX_AUTH_TOKEN_LENGTH, true);
 }
 
 /*

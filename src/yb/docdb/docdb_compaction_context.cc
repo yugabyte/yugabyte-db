@@ -59,6 +59,12 @@ DEFINE_RUNTIME_bool(docdb_keep_unmerged_column_tombstones_over_packed_row, true,
     "old behavior of garbage-collecting such tombstones, which resurrects deleted column "
     "values.");
 
+DEFINE_RUNTIME_uint32(xcluster_colocated_missing_schema_rows_retention_sec, 24 * 3600,
+    "On an xCluster target, compaction keeps rows of a colocated table with no schema until they "
+    "are this many seconds below the history cutoff. The target gets an index's backfill rows "
+    "before it runs the CREATE INDEX, so set this above the longest expected backfill. "
+    "0 disables.");
+
 METRIC_DEFINE_counter(tablet, docdb_column_tombstones_kept_unmerged,
     "Unmerged Column Tombstones Kept over Packed Row",
     yb::MetricUnit::kKeys,
@@ -180,11 +186,15 @@ class PackedRowData {
   }
 
   bool active_coprefix_missing_schema_has_table_tombstone() const {
-    return active_coprefix_missing_schema_has_table_tombstone_;
+    return !active_coprefix_missing_schema_table_tombstone_ht_.is_min();
   }
 
-  void set_active_coprefix_missing_schema_has_table_tombstone() {
-    active_coprefix_missing_schema_has_table_tombstone_ = true;
+  const EncodedDocHybridTime& active_coprefix_missing_schema_table_tombstone_ht() const {
+    return active_coprefix_missing_schema_table_tombstone_ht_;
+  }
+
+  void set_active_coprefix_missing_schema_table_tombstone(const EncodedDocHybridTime& doc_ht) {
+    active_coprefix_missing_schema_table_tombstone_ht_.MakeAtLeast(doc_ht);
   }
 
   bool can_start_packing() const {
@@ -241,7 +251,7 @@ class PackedRowData {
 
   Status ProcessPackedRow(
       Slice internal_key, size_t doc_key_size, Slice full_value, size_t control_fields_size,
-      const ValueControlFields& control_fields, Slice intent_doc_ht,
+      const ValueControlFields& control_fields,
       const EncodedDocHybridTime& encoded_row_doc_ht, size_t new_doc_key_serial,
       RepackAllowed repack_allowed) {
     VLOG_WITH_FUNC(4)
@@ -261,7 +271,6 @@ class PackedRowData {
     // replaces the CDR stamp among them (ProcessLivenessColumn). They are kept decoded and encoded
     // only when the packer is created, so replacing a field does not depend on the encoding.
     row_control_fields_ = control_fields;
-    row_intent_doc_ht_.Assign(intent_doc_ht);
     row_cdr_doc_ht_ = encoded_row_doc_ht;
     encoded_doc_ht_ = encoded_row_doc_ht;
     repack_allowed_ = repack_allowed;
@@ -294,7 +303,6 @@ class PackedRowData {
     // to move onto the packed row or it will be lost at the first compaction.
     row_control_fields_ = {};
     row_control_fields_.cdr_metadata = liveness_control_fields.cdr_metadata;
-    row_intent_doc_ht_.Reset();
     row_cdr_doc_ht_ = encoded_doc_ht;
     encoded_doc_ht_ = encoded_doc_ht;
     old_value_slice_ = Slice();
@@ -406,20 +414,9 @@ class PackedRowData {
       new_packing_.packed_row_version = old_packing_.packed_row_version;
     }
     RETURN_NOT_OK(InitPacker());
-    switch (*old_packing_.packed_row_version) {
-      case dockv::PackedRowVersion::kV1:
-        CreateOldRowDecoderHelper<dockv::PackedRowDecoderV1>();
-        return Status::OK();
-      case dockv::PackedRowVersion::kV2:
-        CreateOldRowDecoderHelper<dockv::PackedRowDecoderV2>();
-        return Status::OK();
-    }
-    return dockv::UnexpectedPackedRowVersionStatus(*old_packing_.packed_row_version);
-  }
-
-  template <class Decoder>
-  void CreateOldRowDecoderHelper() {
-    old_row_decoder_.emplace<Decoder>(*old_packing_.schema_packing, old_value_slice_.data());
+    old_row_decoder_ = dockv::MakePackedRowDecoder(
+        *old_packing_.packed_row_version, *old_packing_.schema_packing, old_value_slice_.data());
+    return Status::OK();
   }
 
   Status InitPacker() {
@@ -435,8 +432,7 @@ class PackedRowData {
         packed_row_version = dockv::PackedRowVersion::kV1;
       }
       control_fields_buffer_.clear();
-      row_control_fields_.AppendEncodedWithIntentDocHt(
-          row_intent_doc_ht_.AsSlice(), &control_fields_buffer_);
+      row_control_fields_.AppendEncoded(&control_fields_buffer_);
       switch (packed_row_version) {
         case dockv::PackedRowVersion::kV1:
           InitPackerHelper<dockv::RowPackerV1>();
@@ -564,7 +560,7 @@ class PackedRowData {
     }
     RETURN_NOT_OK(Flush());
 
-    active_coprefix_missing_schema_has_table_tombstone_ = false;
+    active_coprefix_missing_schema_table_tombstone_ht_ = DocHybridTime::EncodedMin();
 
     auto packing = GetCompactionSchemaInfo(coprefix);
     if (!packing.ok()) {
@@ -600,7 +596,6 @@ class PackedRowData {
   SchemaPackingProvider* schema_packing_provider_; // Owned externally.
 
   ValueControlFields row_control_fields_;
-  EncodedDocHybridTime row_intent_doc_ht_;
   EncodedDocHybridTime row_cdr_doc_ht_;
   size_t doc_key_serial_ = std::numeric_limits<size_t>::max();
   KeyBuffer key_;
@@ -628,10 +623,11 @@ class PackedRowData {
   // True if the active coprefix is for a table that does not exist.
   bool active_coprefix_missing_schema_ = false;
 
-  // True if a table-level tombstone has been seen for the current missing-schema coprefix.
-  // When set, row-level tombstones for this coprefix are redundant and can be dropped.
+  // Newest table-level tombstone kept for the current missing-schema coprefix, min if none.
+  // When there is one, row-level tombstones for this coprefix are redundant and can be dropped.
   // Otherwise, we keep the row-level tombstones to not reveal older data for this coprefix.
-  bool active_coprefix_missing_schema_has_table_tombstone_ = false;
+  EncodedDocHybridTime active_coprefix_missing_schema_table_tombstone_ht_ =
+      DocHybridTime::EncodedMin();
 
   CompactionSchemaInfo new_packing_;
   std::optional<dockv::RowPackerVariant> packer_;
@@ -767,10 +763,15 @@ class VectorMetadataFilter {
 
     // Make sure extracted entry matches the specified key.
     if (!entry || !entry.key.starts_with(key.Prefix(dockv::kEncodedDocVectorKeyStaticSize))) {
-      // No mapping entry for the tombstone: either it was already removed, e.g. by an earlier
-      // iteration of this post-split compaction, or it will be written when a committed transaction
-      // is applied. Such a transaction started before the tombstone was written. A kept tombstone
-      // is removed later by a regular compaction, like any other tombstone.
+      // No mapping entry for the tombstone. Either it was already removed, e.g. by an earlier
+      // iteration of this post-split compaction, or the transaction which wrote the vector is
+      // committed but not applied yet and writes the entry at apply time, below the tombstone.
+      // That transaction started before the tombstone was written and counts as running until it
+      // is applied, so min running is not newer than its start: a tombstone which is not older
+      // than min running is kept, and is removed later by a regular compaction. On an xCluster
+      // target, min running is kMin while the tablet holds external intents of such a transaction.
+      // On a non-transactional target, a regular compaction can remove the tombstone before
+      // the apply, see GH #38648.
       EncodedDocHybridTime encoded_doc_ht;
       RETURN_NOT_OK(DocHybridTime::EncodedFromEnd(key, &encoded_doc_ht));
       const auto keep = encoded_doc_ht >= encoded_min_running_ht_;
@@ -871,6 +872,19 @@ std::unique_ptr<VectorMetadataFilter> CreateVectorMetadataFilter(
       vector_metadata_iterator_provider);
 }
 
+HybridTime MissingSchemaHistoryCutoff(const HistoryRetentionDirective& retention) {
+  const auto history_cutoff = retention.history_cutoff.primary_cutoff_ht;
+  const uint64_t retention_us = FLAGS_xcluster_colocated_missing_schema_rows_retention_sec *
+                                MonoTime::kMicrosecondsPerSecond;
+  if (!retention.is_transactional_xcluster_target || retention_us == 0 ||
+      history_cutoff.is_special()) {
+    return history_cutoff;
+  }
+  const auto cutoff_us = history_cutoff.GetPhysicalValueMicros();
+  return cutoff_us > retention_us ? HybridTime::FromMicros(cutoff_us - retention_us)
+                                  : HybridTime::kMin;
+}
+
 class DocDBCompactionFeed : public rocksdb::CompactionFeed, public PackedRowFeed {
  public:
   DocDBCompactionFeed(
@@ -888,6 +902,8 @@ class DocDBCompactionFeed : public rocksdb::CompactionFeed, public PackedRowFeed
         // Use max write id, to be sure that entries with hybrid time equals to history cutoff
         // would not be garbage collected.
         encoded_history_cutoff_information_(retention_directive_.history_cutoff),
+        encoded_missing_schema_cutoff_(
+            MissingSchemaHistoryCutoff(retention_directive_), kMaxWriteId),
         key_bounds_(key_bounds),
         // We use min write id for two fields below to correctly handle entries with
         // matching hybrid time.
@@ -1010,6 +1026,25 @@ class DocDBCompactionFeed : public rocksdb::CompactionFeed, public PackedRowFeed
     return ht >= encoded_min_other_data_ht_;
   }
 
+  // DecodeDocKeyAndSubKeyEnds pushes no doc-key end for the empty DocKey of a table tombstone,
+  // leaving only the coprefix end.
+  Result<bool> IsTableTombstone(Slice value) const {
+    return sub_key_ends_.size() == 1 && VERIFY_RESULT(dockv::Value::IsTombstoned(value));
+  }
+
+  // An xCluster target gets an index's backfill rows before it runs the CREATE INDEX, so they
+  // have no schema yet. Keep such rows up to xcluster_colocated_missing_schema_rows_retention_sec
+  // below the history cutoff, unless a table tombstone covers them.
+  bool InXClusterMissingSchemaRetentionWindow(
+      dockv::KeyEntryType key_type, const EncodedDocHybridTime& doc_ht,
+      const EncodedDocHybridTime& history_cutoff) const {
+    return key_type == dockv::KeyEntryType::kColocationId &&
+           packed_row_.active_coprefix_missing_schema() &&
+           doc_ht <= history_cutoff &&
+           doc_ht > encoded_missing_schema_cutoff_ &&
+           doc_ht > packed_row_.active_coprefix_missing_schema_table_tombstone_ht();
+  }
+
   inline Expiration CalcExpiration(
       bool is_ttl_row, const Expiration& popped_exp, MonoDelta ttl,
       LazyHybridTime* doc_ht) {
@@ -1045,6 +1080,7 @@ class DocDBCompactionFeed : public rocksdb::CompactionFeed, public PackedRowFeed
   rocksdb::CompactionFeed& next_feed_;
   const HistoryRetentionDirective retention_directive_;
   EncodedHistoryCutoff encoded_history_cutoff_information_;
+  const EncodedDocHybridTime encoded_missing_schema_cutoff_;
   const KeyBounds* key_bounds_;
   const EncodedDocHybridTime encoded_min_other_data_ht_;
   const EncodedDocHybridTime encoded_repack_min_ht_;
@@ -1348,6 +1384,14 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
     chosen_doc_ht =
         retention_directive_.history_cutoff.cotables_cutoff_ht;
   }
+  if (InXClusterMissingSchemaRetentionWindow(key_type, encoded_doc_ht, encoded_chosen_doc_ht)) {
+    // Record the time of a table tombstone at or below the cutoff, so the window still honors it.
+    if (VERIFY_RESULT(IsTableTombstone(value))) {
+      packed_row_.set_active_coprefix_missing_schema_table_tombstone(encoded_doc_ht);
+    }
+    // Use the lower cutoff, so the check below keeps this entry.
+    encoded_chosen_doc_ht = encoded_missing_schema_cutoff_;
+  }
   VLOG_WITH_FUNC(4) << "Chosen hybrid time cutoff: " << encoded_chosen_doc_ht.ToString();
 
   if (encoded_doc_ht > encoded_chosen_doc_ht) {
@@ -1374,20 +1418,16 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
     // During partial compaction, removing tombstones may expose older records from SST files not
     // included in this compaction. This is relevant because cotable_id/colocation_id can be
     // reused. For example: https://github.com/yugabyte/yugabyte-db/issues/28314.
-    auto value_slice = value;
-    RETURN_NOT_OK(ValueControlFields::Decode(&value_slice));
-    if (value_slice.starts_with(dockv::ValueEntryTypeAsChar::kTombstone) &&
-        CanHaveOtherDataBefore(encoded_doc_ht)) {
+    if (CanHaveOtherDataBefore(encoded_doc_ht)) {
       // If a table-level tombstone (empty DocKey) is present, it masks all row-level data,
-      // making individual row tombstones redundant. We detect table tombstones via
-      // sub_key_ends_.size() == 1: DecodeDocKeyAndSubKeyEnds skips the doc-key end for table
-      // tombstones, leaving only the coprefix end.
-      if (sub_key_ends_.size() == 1) {
-        packed_row_.set_active_coprefix_missing_schema_has_table_tombstone();
+      // making individual row tombstones redundant.
+      if (VERIFY_RESULT(IsTableTombstone(value))) {
+        packed_row_.set_active_coprefix_missing_schema_table_tombstone(encoded_doc_ht);
         VLOG_WITH_FUNC(3) << "Active coprefix missing schema: keeping table-level tombstone";
         return ForwardToNextFeed(internal_key, value);
       }
-      if (!packed_row_.active_coprefix_missing_schema_has_table_tombstone()) {
+      if (!packed_row_.active_coprefix_missing_schema_has_table_tombstone() &&
+          VERIFY_RESULT(dockv::Value::IsTombstoned(value))) {
         // Having a row-level tombstone without a table-level tombstone for a missing-schema
         // coprefix is not generally expected. However, let's be conservative here and keep
         // the row-level tombstone. Maybe some info/warning would be useful here.
@@ -1604,20 +1644,19 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
     new_value_buffer_.Append(value_slice);
     new_value = new_value_buffer_.AsSlice();
     within_merge_block_ = false;
-  } else if (IsPackedRow(value_type)) {
-    return packed_row_.ProcessPackedRow(
-        internal_key, sub_key_ends_.back(), value, value_slice.data() - value.data(),
-        control_fields, intent_doc_ht, encoded_doc_ht, doc_key_serial_,
-        RepackAllowed(encoded_doc_ht > encoded_repack_min_ht_));
-  } else if (!intent_doc_ht.empty()) {
-    // Cleanup intent doc hybrid time when we don't need it anymore.
-    // See https://github.com/yugabyte/yugabyte-db/issues/4535 for details.
-    new_value_buffer_.Clear();
-
-    // We are reusing the existing encoded value without decoding/encoding it.
-    control_fields.AppendEncoded(&new_value_buffer_);
-    new_value_buffer_.Append(value_slice);
-    new_value = new_value_buffer_.AsSlice();
+  } else {
+    if (!intent_doc_ht.empty()) {
+      // Cleanup intent doc hybrid time when we don't need it anymore, packed rows included.
+      // See https://github.com/yugabyte/yugabyte-db/issues/4535 for details.
+      // Applying a transaction puts the intent doc hybrid time at the start of the value.
+      new_value = Slice(intent_doc_ht.end(), value.end());
+    }
+    if (IsPackedRow(value_type)) {
+      return packed_row_.ProcessPackedRow(
+          internal_key, sub_key_ends_.back(), new_value, new_value.size() - value_slice.size(),
+          control_fields, encoded_doc_ht, doc_key_serial_,
+          RepackAllowed(encoded_doc_ht > encoded_repack_min_ht_));
+    }
   }
 
   // Counted here rather than at the decision above because the TTL-expiry branch drops the entry
@@ -1830,7 +1869,8 @@ HistoryRetentionDirective ManualHistoryRetentionPolicy::GetRetentionDirective() 
   LOG(INFO) << "Retention directive from manual policy " << history_cutoff_;
   return { history_cutoff_,
           table_ttl_.load(std::memory_order_acquire),
-          ShouldRetainDeleteMarkersInMajorCompaction::kFalse };
+          ShouldRetainDeleteMarkersInMajorCompaction::kFalse,
+          is_transactional_xcluster_target_.load(std::memory_order_acquire) };
 }
 
 // TODO(Sanket): Is this even used anywhere?
@@ -1852,6 +1892,10 @@ void ManualHistoryRetentionPolicy::SetHistoryCutoff(HistoryCutoff history_cutoff
 
 void ManualHistoryRetentionPolicy::SetTableTTLForTests(MonoDelta ttl) {
   table_ttl_.store(ttl, std::memory_order_release);
+}
+
+void ManualHistoryRetentionPolicy::SetIsTransactionalXClusterTargetForTests(bool value) {
+  is_transactional_xcluster_target_.store(value, std::memory_order_release);
 }
 
 HistoryCutoff ConstructMinCutoff(HistoryCutoff a, HistoryCutoff b) {
