@@ -19,11 +19,10 @@ import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
 
 /**
- * Runs upstream PostgreSQL regress tests that need no YB changes (scheduled under their upstream
- * names).
+ * Runs upstream PostgreSQL regress tests scheduled under their upstream names.
  */
 @RunWith(value=YBTestRunner.class)
-public class TestPgRegressUpstreamUnchanged extends BasePgRegressTestPorted {
+public class TestPgRegressUpstream extends BasePgRegressTestPorted {
   @Override
   public int getTestMethodTimeoutSec() {
     return 1800;
@@ -45,6 +44,6 @@ public class TestPgRegressUpstreamUnchanged extends BasePgRegressTestPorted {
 
   @Test
   public void schedule() throws Exception {
-    runPgRegressTest("yb_pg_regress_upstream_unchanged_schedule");
+    runPgRegressTest("yb_pg_regress_upstream_schedule");
   }
 }

@@ -1,9 +1,8 @@
-# src/test/regress/yb_pg_regress_upstream_unchanged_schedule
+# src/test/regress/yb_pg_regress_upstream_schedule
 #
 ####################################################################################################
-# This suite runs upstream PostgreSQL regress tests exactly as upstream ships them: each test is
-# scheduled under its upstream name, with no yb.port copy.  Tests are listed in the same relative
-# order as in parallel_schedule.
+# This suite runs upstream PostgreSQL regress tests under their upstream names, with no yb.port
+# copy.  Tests are listed in the same relative order as in parallel_schedule.
 ####################################################################################################
 test: yb.port.test_setup
 test: oid
