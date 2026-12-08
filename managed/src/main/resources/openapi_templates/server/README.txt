@@ -231,3 +231,27 @@ openapi_public.yaml as is.
 Example:
 
 x-yba-no-request-body: true
+
+13. x-yba-api-added-optional-param (at parameter level)
+Optional, boolean. Mark an optional parameter added to an operation that has already shipped. The
+generated Java client (openapi_templates/clients/v2/libraries/jersey2/api.mustache) then keeps the
+operation's previous method, without the parameter, as an overload that sends it as null, so
+existing callers still compile. The template emits one overload per marked parameter, so an
+operation may have only one, and it must not be the operation's first parameter.
+
+Example (components/parameters/RunOnlyPrechecks.yaml):
+
+x-yba-api-added-optional-param: true
+
+14. x-yba-api-audit-param (at parameter level)
+Optional, boolean. Records a query parameter in the audit entry of an operation that has
+x-yba-api-audit. The audit payload is otherwise only the request body, and the audited API call
+is the path without the query string. The generated code adds the parameter's value under
+"query_params" in the payload (ApiControllerUtils.withAuditParam). A null or false value is left
+out, so a boolean flag appears only when it is turned on. Don't
+mark a parameter that carries a secret: the payload is redacted only for the paths in
+RedactingService.SECRET_PATHS_FOR_LOGS.
+
+Example (components/parameters/RunOnlyPrechecks.yaml):
+
+x-yba-api-audit-param: true
