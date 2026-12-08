@@ -163,6 +163,14 @@ public class UpdateOOMServiceTaskTest extends CommissionerBaseTest {
         new AdditionalServicesStateData.EarlyoomConfig();
     earlyoomConfig.setAvailMemoryTermKb(2024);
     earlyoomConfig.setAvailMemoryTermPercent(15);
+    // Start from a user opt-out, so turning earlyoom on has to clear the flag.
+    AdditionalServicesStateData optedOut = new AdditionalServicesStateData();
+    optedOut.setEarlyoomEnabled(false);
+    optedOut.setEarlyoomDisabledByUser(true);
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> u.getUniverseDetails().additionalServicesStateData = optedOut);
     AdditionalServicesStateData data = new AdditionalServicesStateData();
     data.setEarlyoomEnabled(true);
     data.setEarlyoomConfig(earlyoomConfig);
