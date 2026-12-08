@@ -3554,9 +3554,13 @@
   post:
     operationId: addCluster
     summary: Add a cluster to a YugabyteDB Universe
-    description: Add a cluster (eg. read replica cluster) to a YugabyteDB universe.
+    description: |
+      Add a cluster (eg. read replica cluster) to a YugabyteDB universe.
+      Kubernetes universes don't support run_only_prechecks; the request is rejected with 400.
     tags:
       - Universe
+    parameters:
+      - $ref: "../components/parameters/RunOnlyPrechecks.yaml"
     requestBody:
       $ref: "../components/requestBodies/ClusterAddReq.yaml"
     responses:
@@ -3878,6 +3882,8 @@
     description: Queues a task to perform finalize of a YugabyteDB Software upgrade.
     tags:
       - Universe
+    parameters:
+      - $ref: "../components/parameters/RunOnlyPrechecks.yaml"
     requestBody:
       $ref: "../components/requestBodies/UniverseSoftwareUpgradeFinalize.yaml"
     responses:
@@ -5417,6 +5423,7 @@
     description: |
       Update the nodes' size. Size can include the instance type and number/size of disks, in
       addition to updating related gflags and cgroups to match the resize.
+      Kubernetes universes don't support run_only_prechecks; the request is rejected with 400.
     tags:
       - Universe
     parameters:

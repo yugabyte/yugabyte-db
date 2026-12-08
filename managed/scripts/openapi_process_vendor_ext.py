@@ -54,6 +54,8 @@ X_YBA_API_STREAM_RESPONSE = "x-yba-api-stream-response"
 X_YBA_API_CONDITIONAL_GET = "x-yba-api-conditional-get"
 X_YBA_API_IDEMPOTENT = "x-yba-api-idempotent"
 X_YBA_API_IDEMPOTENCY_KEY = "x-yba-api-idempotency-key"
+X_YBA_API_ADDED_OPTIONAL_PARAM = "x-yba-api-added-optional-param"
+X_YBA_API_AUDIT_PARAM = "x-yba-api-audit-param"
 # The header parameter x-yba-api-idempotent expands to, and what it adds to the responses.
 IDEMPOTENCY_KEY_PARAM_PATH = ("../src/main/resources/openapi/components/parameters/"
                               "IdempotencyKey.yaml")
@@ -75,6 +77,8 @@ X_YBA_API_EXTENSIONS = frozenset([
     X_YBA_API_CONDITIONAL_GET,
     X_YBA_API_IDEMPOTENT,
     X_YBA_API_IDEMPOTENCY_KEY,
+    X_YBA_API_ADDED_OPTIONAL_PARAM,
+    X_YBA_API_AUDIT_PARAM,
 ])
 DEPRECATED_MSG_FMT = "<b style=\"color:#ff0000\">Deprecated since YBA version {}.</b></p>"
 PREVIEW_MSG_FMT = ("<b style=\"color:#FFA500\">WARNING: This is a preview API in YBA version {}"

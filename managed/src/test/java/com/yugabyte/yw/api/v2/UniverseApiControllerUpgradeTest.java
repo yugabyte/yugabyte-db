@@ -52,6 +52,7 @@ import com.yugabyte.yba.v2.client.models.UniverseUpdateProxyConfigClustersInner;
 import com.yugabyte.yba.v2.client.models.UpdateProxyConfigSpec;
 import com.yugabyte.yba.v2.client.models.YBATask;
 import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
+import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
@@ -71,6 +72,7 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ProviderSpecification;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UpgradeTaskParams;
+import com.yugabyte.yw.models.Audit;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Release;
@@ -248,11 +250,35 @@ public class UniverseApiControllerUpgradeTest extends UniverseTestBase {
     when(mockUpgradeUniverseHandler.toggleTls(any(), eq(customer), eq(universe)))
         .thenReturn(taskUUID);
     UniverseEditEncryptionInTransit req = new UniverseEditEncryptionInTransit();
-    apiClient.encryptionInTransitToggle(
-        customer.getUuid(), universe.getUniverseUUID(), req, true);
+    apiClient.encryptionInTransitToggle(customer.getUuid(), universe.getUniverseUUID(), req, true);
     ArgumentCaptor<TlsToggleParams> captor = ArgumentCaptor.forClass(TlsToggleParams.class);
     verify(mockUpgradeUniverseHandler).toggleTls(captor.capture(), eq(customer), eq(universe));
     assertTrue(captor.getValue().isRunOnlyPrechecks());
+  }
+
+  @Test
+  public void testV2RunOnlyPrechecksQueryParamIsAudited() throws ApiException {
+    UUID taskUUID = UUID.randomUUID();
+    when(mockUpgradeUniverseHandler.toggleTls(any(), eq(customer), eq(universe)))
+        .thenReturn(taskUUID);
+    apiClient.encryptionInTransitToggle(
+        customer.getUuid(),
+        universe.getUniverseUUID(),
+        new UniverseEditEncryptionInTransit(),
+        true);
+    JsonNode payload = Audit.getFromTaskUUID(taskUUID).getPayload();
+    assertTrue(payload.get("query_params").get("run_only_prechecks").asBoolean());
+  }
+
+  @Test
+  public void testV2UnsetRunOnlyPrechecksIsNotAudited() throws ApiException {
+    UUID taskUUID = UUID.randomUUID();
+    when(mockUpgradeUniverseHandler.toggleTls(any(), eq(customer), eq(universe)))
+        .thenReturn(taskUUID);
+    apiClient.encryptionInTransitToggle(
+        customer.getUuid(), universe.getUniverseUUID(), new UniverseEditEncryptionInTransit());
+    // The server applies the spec default (false), which is left out of the audit.
+    assertFalse(Audit.getFromTaskUUID(taskUUID).getPayload().has("query_params"));
   }
 
   @Test
@@ -332,6 +358,23 @@ public class UniverseApiControllerUpgradeTest extends UniverseTestBase {
         .finalizeUpgrade(captor.capture(), eq(customer), eq(universe));
     FinalizeUpgradeParams params = captor.getValue();
     assertEquals(req.getUpgradeSystemCatalog(), params.upgradeSystemCatalog);
+  }
+
+  @Test
+  public void testV2UniverseFinalizeRunOnlyPrechecksQueryParam() throws ApiException {
+    UUID taskUUID = UUID.randomUUID();
+    when(mockUpgradeUniverseHandler.finalizeUpgrade(any(), eq(customer), eq(universe)))
+        .thenReturn(taskUUID);
+    apiClient.finalizeSoftwareUpgrade(
+        customer.getUuid(),
+        universe.getUniverseUUID(),
+        true,
+        new UniverseSoftwareUpgradeFinalize());
+    ArgumentCaptor<FinalizeUpgradeParams> captor =
+        ArgumentCaptor.forClass(FinalizeUpgradeParams.class);
+    verify(mockUpgradeUniverseHandler)
+        .finalizeUpgrade(captor.capture(), eq(customer), eq(universe));
+    assertTrue(captor.getValue().isRunOnlyPrechecks());
   }
 
   @Test
@@ -867,6 +910,33 @@ public class UniverseApiControllerUpgradeTest extends UniverseTestBase {
             () -> apiClient.resizeNodes(customer.getUuid(), universe.getUniverseUUID(), req, null));
     assertEquals(422, ex.getCode());
     assertThat(ex.getResponseBody(), containsString("multicloud"));
+  }
+
+  @Test
+  public void testV2ResizeNodesRunOnlyPrechecksRejectedForKubernetes() {
+    Universe k8sUniverse =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.getPrimaryCluster().userIntent.providerType = CloudType.kubernetes;
+              u.setUniverseDetails(details);
+            });
+    UniverseResizeNodes req =
+        new UniverseResizeNodes()
+            .addClustersItem(
+                new UniverseResizeNodesCluster()
+                    .uuid(k8sUniverse.getUniverseDetails().getPrimaryCluster().uuid));
+
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () ->
+                apiClient.resizeNodes(
+                    customer.getUuid(), k8sUniverse.getUniverseUUID(), req, true));
+    assertEquals(400, ex.getCode());
+    assertThat(ex.getResponseBody(), containsString("run_only_prechecks"));
+    verify(mockUpgradeUniverseHandler, never()).resizeNode(any(), any(), any());
   }
 
   @Test

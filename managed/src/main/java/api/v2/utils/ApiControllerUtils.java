@@ -55,6 +55,37 @@ public class ApiControllerUtils {
     return idempotencyService.execute(request, operation);
   }
 
+  public static final String AUDIT_QUERY_PARAMS_FIELD = "query_params";
+
+  /**
+   * Returns the audit payload with a query parameter marked {@code x-yba-api-audit-param} added
+   * under {@value #AUDIT_QUERY_PARAMS_FIELD}. Called by the generated code. A null or false value
+   * is left out, so a boolean flag shows up only on requests that turned it on, not on every
+   * request that got the spec default. Query parameters go in their own object because a body field
+   * can share the name (UniverseSoftwareUpgradeStart has a deprecated run_only_prechecks). The
+   * request's parsed body is never modified.
+   */
+  public static JsonNode withAuditParam(JsonNode payload, String name, Object value) {
+    if (value == null || Boolean.FALSE.equals(value)) {
+      return payload;
+    }
+    ObjectNode result;
+    if (payload == null || payload.isNull() || payload.isMissingNode()) {
+      result = Json.newObject();
+    } else if (payload instanceof ObjectNode objectPayload) {
+      result = objectPayload.deepCopy();
+    } else {
+      result = Json.newObject();
+      result.set("body", payload);
+    }
+    JsonNode existing = result.get(AUDIT_QUERY_PARAMS_FIELD);
+    ObjectNode queryParams =
+        existing instanceof ObjectNode existingParams ? existingParams : Json.newObject();
+    queryParams.set(name, Json.toJson(value));
+    result.set(AUDIT_QUERY_PARAMS_FIELD, queryParams);
+    return result;
+  }
+
   protected ObjectMapper mapper =
       Json.mapper()
           .copy()

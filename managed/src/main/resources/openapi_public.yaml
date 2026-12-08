@@ -4103,9 +4103,16 @@ paths:
       summary: Add a cluster to a YugabyteDB Universe
       description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
         version 2024.2.0.0 that could change.</b></p>Add a cluster (eg. read replica
-        cluster) to a YugabyteDB universe.'
+        cluster) to a YugabyteDB universe.
+
+        Kubernetes universes don''t support run_only_prechecks; the request is rejected
+        with 400.
+
+        '
       tags:
       - Universe
+      parameters:
+      - $ref: '#/components/parameters/RunOnlyPrechecks'
       requestBody:
         $ref: '#/components/requestBodies/ClusterAddReq'
       responses:
@@ -4444,6 +4451,8 @@ paths:
         of a YugabyteDB Software upgrade.'
       tags:
       - Universe
+      parameters:
+      - $ref: '#/components/parameters/RunOnlyPrechecks'
       requestBody:
         $ref: '#/components/requestBodies/UniverseSoftwareUpgradeFinalize'
       responses:
@@ -5719,6 +5728,9 @@ paths:
         can include the instance type and number/size of disks, in
 
         addition to updating related gflags and cgroups to match the resize.
+
+        Kubernetes universes don''t support run_only_prechecks; the request is rejected
+        with 400.
 
         '
       tags:
@@ -16389,6 +16401,8 @@ components:
       schema:
         type: boolean
         default: false
+      x-yba-api-added-optional-param: true
+      x-yba-api-audit-param: true
     IdempotencyKey:
       name: Idempotency-Key
       in: header

@@ -181,7 +181,11 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
   }
 
   public YBATask finalizeSoftwareUpgrade(
-      Request request, UUID cUUID, UUID uniUUID, UniverseSoftwareUpgradeFinalize upgradeStart)
+      Request request,
+      UUID cUUID,
+      UUID uniUUID,
+      UniverseSoftwareUpgradeFinalize upgradeStart,
+      Boolean runOnlyPrechecks)
       throws JsonProcessingException {
     Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
@@ -190,6 +194,7 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
         UniverseDefinitionTaskParamsMapper.INSTANCE.toFinalizeUpgradeParams(
             universe.getUniverseDetails(), request);
     UniverseSoftwareFinalizeMapper.INSTANCE.copyToV1FinalizeUpgradeParams(upgradeStart, v1Params);
+    v1Params.runOnlyPrechecks = Boolean.TRUE.equals(runOnlyPrechecks);
 
     UUID taskUuid = v1Handler.finalizeUpgrade(v1Params, customer, universe);
     // construct a v2 Task to return from here
@@ -645,14 +650,15 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
   }
 
   public YBATask resizeNodes(
-      Request request,
-      UUID cUUID,
-      UUID uniUUID,
-      UniverseResizeNodes spec,
-      Boolean runOnlyPrechecks)
+      Request request, UUID cUUID, UUID uniUUID, UniverseResizeNodes spec, Boolean runOnlyPrechecks)
       throws JsonProcessingException {
     Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
+    // The Kubernetes resize task (UpdateKubernetesDiskSize) has no prechecks-only mode.
+    if (Boolean.TRUE.equals(runOnlyPrechecks) && Util.isKubernetesBasedUniverse(universe)) {
+      throw new PlatformServiceException(
+          BAD_REQUEST, "run_only_prechecks is not supported for Kubernetes universes.");
+    }
 
     ResizeNodeParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toResizeNodeParams(
