@@ -32,6 +32,7 @@
 
 #include "yb/rpc/rpc.h"
 
+#include "yb/util/absl_mutex.h"
 #include "yb/util/debug/lock_debug.h"
 #include "yb/util/math_util.h"
 #include "yb/util/shared_lock.h"
@@ -157,7 +158,7 @@ class PermissionsManager final {
   void SetSecurityConfigOnLoadUnlocked(SysConfigInfo* security_config)
       REQUIRES(mutex_);
 
-  using MutexType = rw_spinlock;
+  using MutexType = CatalogManagerMutexType;
   MutexType& mutex() RETURN_CAPABILITY(mutex_) {
     return mutex_;
   }

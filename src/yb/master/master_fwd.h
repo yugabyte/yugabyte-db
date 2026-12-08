@@ -36,6 +36,7 @@
 
 namespace yb {
 
+class AbslMutex;
 class HostPort;
 struct HostPortHash;
 
@@ -160,6 +161,13 @@ using DbOidToCatalogVersionMap = std::map<uint32_t, PgCatalogVersion>;
 using RelIdToAttributesMap = std::unordered_map<uint32_t, std::vector<PgAttributePB>>;
 using RelTypeOIDMap = std::unordered_map<uint32_t, uint32_t>;
 class CatalogManager;
+
+// Lock type of CatalogManager::mutex_ and PermissionsManager::mutex_.
+//
+// A blocking lock, not rw_spinlock: rw_spinlock waiters poll every microsecond (nanosleep) and
+// never block. When thousands of RPC threads queue behind a long shared holder, such as a backup
+// repack, the polling uses most of the CPU, which slows the holder and lengthens the stall.
+using CatalogManagerMutexType = AbslMutex;
 
 } // namespace master
 } // namespace yb

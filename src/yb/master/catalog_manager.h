@@ -88,6 +88,7 @@
 #include "yb/server/monitored_task.h"
 #include "yb/tserver/tablet_peer_lookup.h"
 
+#include "yb/util/absl_mutex.h"
 #include "yb/util/async_task_util.h"
 #include "yb/util/debug/lock_debug.h"
 #include "yb/util/locks.h"
@@ -2206,7 +2207,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // easy to make a "gettable set".
 
   // Lock protecting the various in memory storage structures.
-  using MutexType = rw_spinlock;
+  using MutexType = CatalogManagerMutexType;
   using SharedLock = NonRecursiveSharedLock<MutexType>;
   using LockGuard = std::lock_guard<MutexType>;
   mutable MutexType mutex_;
