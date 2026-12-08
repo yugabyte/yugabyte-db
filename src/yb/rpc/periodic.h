@@ -130,6 +130,10 @@ class PeriodicTimer : public std::enable_shared_from_this<PeriodicTimer> {
   // Does nothing if the timer is stopped.
   void Snooze(MonoDelta next_task_delta = MonoDelta());
 
+  // Like Snooze(next_task_delta), but also honors a delay shorter than GetMinimumPeriod(): if the
+  // task would otherwise run late, starts a new callback loop that runs it on time.
+  void Reschedule(MonoDelta next_task_delta);
+
   // Stops the timer.
   //
   // Stopping is asynchronous; that is, it is still possible for the task to

@@ -131,6 +131,11 @@ struct ElectionResult {
   // At least one voter had a higher term than the candidate.
   std::optional<ConsensusTerm> higher_term;
 
+  // A real (not pre-) election was lost only because voters had already voted for another
+  // candidate in this term; the rest of the denials, if any, are RPC failures such as a dead
+  // former leader. Another candidate is running in the same term, so a quick retry is safe.
+  bool split_vote = false;
+
   // Human-readable explanation of the vote result, if any.
   std::string message;
 
@@ -237,6 +242,11 @@ class LeaderElection : public RefCountedThreadSafe<LeaderElection> {
 
   // Whether we have responded via the callback yet.
   bool has_responded_ = false;
+
+  // Denials because the voter had already voted for another candidate, and denials for any reason
+  // other than that or an RPC failure. Used to set ElectionResult::split_vote.
+  size_t already_voted_denials_ = 0;
+  size_t other_denials_ = 0;
 
   // Election request to send to voters.
   const VoteRequestPB request_;

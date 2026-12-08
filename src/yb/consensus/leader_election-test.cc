@@ -152,10 +152,9 @@ class LeaderElectionTest : public YBTest {
   // grant / deny / error responses.
   // num_grant must be at least 1, for the candidate to vote for itself.
   // num_grant + num_deny + num_error must add up to an odd number.
-  LeaderElectionPtr SetUpElectionWithGrantDenyErrorVotes(ConsensusTerm election_term,
-                                                                     int num_grant,
-                                                                     int num_deny,
-                                                                     int num_error);
+  LeaderElectionPtr SetUpElectionWithGrantDenyErrorVotes(
+      ConsensusTerm election_term, int num_grant, int num_deny, int num_error,
+      ConsensusErrorPB::Code deny_code = ConsensusErrorPB::LAST_OPID_TOO_OLD);
 
   const string tablet_id_;
   string candidate_uuid_;
@@ -311,7 +310,8 @@ LeaderElectionPtr LeaderElectionTest::SetUpElectionWithHighTermVoter(ConsensusTe
 }
 
 LeaderElectionPtr LeaderElectionTest::SetUpElectionWithGrantDenyErrorVotes(
-    ConsensusTerm election_term, int num_grant, int num_deny, int num_error) {
+    ConsensusTerm election_term, int num_grant, int num_deny, int num_error,
+    ConsensusErrorPB::Code deny_code) {
   const int kNumVoters = num_grant + num_deny + num_error;
   CHECK_GE(num_grant, 1);       // Gotta vote for yourself.
   CHECK_EQ(1, kNumVoters % 2);  // RaftConfig size must be odd.
@@ -335,8 +335,8 @@ LeaderElectionPtr LeaderElectionTest::SetUpElectionWithGrantDenyErrorVotes(
       response.set_responder_uuid(voter_uuids_[voter_index]);
       response.set_responder_term(election_term);
       response.set_vote_granted(false);
-      response.mutable_consensus_error()->set_code(ConsensusErrorPB::LAST_OPID_TOO_OLD);
-      StatusToPB(STATUS(InvalidArgument, "Last OpId"),
+      response.mutable_consensus_error()->set_code(deny_code);
+      StatusToPB(STATUS(InvalidArgument, "Denied"),
           response.mutable_consensus_error()->mutable_status());
       --num_deny;
     } else if (num_error > 0) {
@@ -482,6 +482,7 @@ TEST_F(LeaderElectionTest, TestWithDenyVotes) {
   ASSERT_EQ(ElectionVote::kDenied, result_->decision);
   ASSERT_FALSE(result_->higher_term);
   ASSERT_TRUE(result_->message.empty());
+  ASSERT_FALSE(result_->split_vote);
   LOG(INFO) << "Election denied.";
 
   pool_->Wait(); // Wait for the election callbacks to finish before we destroy proxies.
@@ -502,7 +503,38 @@ TEST_F(LeaderElectionTest, TestWithErrorVotes) {
   ASSERT_EQ(ElectionVote::kDenied, result_->decision);
   ASSERT_FALSE(result_->higher_term);
   ASSERT_TRUE(result_->message.empty());
+  ASSERT_FALSE(result_->split_vote);
   LOG(INFO) << "Election denied.";
+
+  pool_->Wait(); // Wait for the election callbacks to finish before we destroy proxies.
+}
+
+// Voters that already voted for another candidate in this term mean a split vote.
+TEST_F(LeaderElectionTest, TestSplitVote) {
+  const ConsensusTerm kElectionTerm = 2;
+  auto election = SetUpElectionWithGrantDenyErrorVotes(
+      kElectionTerm, /* num_grant= */ 2, /* num_deny= */ 3, /* num_error= */ 0,
+      ConsensusErrorPB::ALREADY_VOTED);
+  election->Run();
+
+  latch_.Wait();
+  ASSERT_EQ(ElectionVote::kDenied, result_->decision);
+  ASSERT_TRUE(result_->split_vote);
+
+  pool_->Wait(); // Wait for the election callbacks to finish before we destroy proxies.
+}
+
+// Any other kind of denial means the loss was not only a split vote.
+TEST_F(LeaderElectionTest, TestSplitVoteWithOtherDenial) {
+  const ConsensusTerm kElectionTerm = 2;
+  auto election = SetUpElectionWithGrantDenyErrorVotes(
+      kElectionTerm, /* num_grant= */ 1, /* num_deny= */ 1, /* num_error= */ 1,
+      ConsensusErrorPB::ALREADY_VOTED);
+  election->Run();
+
+  latch_.Wait();
+  ASSERT_EQ(ElectionVote::kDenied, result_->decision);
+  ASSERT_FALSE(result_->split_vote);
 
   pool_->Wait(); // Wait for the election callbacks to finish before we destroy proxies.
 }

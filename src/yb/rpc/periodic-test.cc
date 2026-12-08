@@ -25,6 +25,7 @@
 
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/periodic.h"
+#include "yb/util/backoff_waiter.h"
 #include "yb/util/countdown_latch.h"
 #include "yb/util/dist_trace.h"
 #include "yb/util/dist_trace_test_util.h"
@@ -170,6 +171,24 @@ TEST_P(JitteredPeriodicTimerTest, TestStartWithDelta) {
   ASSERT_EVENTUALLY([&](){
     ASSERT_GT(counter_, 0);
   });
+}
+
+TEST_F(PeriodicTimerTest, TestRescheduleEarlier) {
+  // With a long period, the pending callback runs seconds away, so only a new callback loop can run
+  // the task in time.
+  std::atomic<int64_t> counter{0};
+  auto timer = PeriodicTimer::Create(
+      messenger_.get(), [&counter] { counter++; }, MonoDelta::FromSeconds(10));
+  timer->Start();
+
+  const auto start = MonoTime::Now();
+  timer->Reschedule(MonoDelta::FromMilliseconds(period_ms_ / 4));
+  ASSERT_OK(WaitFor([&counter] { return counter > 0; }, MonoDelta::FromSeconds(5), "Task ran"));
+  ASSERT_LT(MonoTime::Now() - start, MonoDelta::FromSeconds(2));
+
+  timer->Stop();
+  // Quiesce the reactors before 'counter' goes away.
+  messenger_->Shutdown();
 }
 
 TEST_F(PeriodicTimerTest, TestCallbackRestartsTimer) {

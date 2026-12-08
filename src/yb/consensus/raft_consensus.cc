@@ -109,7 +109,8 @@ TAG_FLAG(leader_failure_max_missed_heartbeat_periods, advanced);
 DEFINE_RUNTIME_double(leader_failure_detection_max_jitter_fraction, 0.25,
     "Maximum random delay a follower adds to the leader failure timeout, as a fraction of "
     "raft_heartbeat_interval_ms. Spreads out the followers' elections after the leader fails, so "
-    "that their votes don't split. 0 disables the jitter.");
+    "that their votes don't split. Also the minimum delay before a candidate retries an election "
+    "it lost to a split vote. 0 disables the jitter.");
 TAG_FLAG(leader_failure_detection_max_jitter_fraction, advanced);
 DEFINE_validator(leader_failure_detection_max_jitter_fraction, FLAG_GE_VALUE_VALIDATOR(0.0));
 
@@ -3815,7 +3816,11 @@ void RaftConsensus::DoElectionCallback(const LeaderElectionData& data,
     //   finish another one is triggered already.
     // We ignore the status as we don't want to fail if we the timer is
     // disabled.
-    SnoozeFailureDetector(ALLOW_LOGGING, LeaderElectionExpBackoffDeltaUnlocked());
+    if (result.decision == ElectionVote::kDenied && result.split_vote) {
+      RescheduleFailureDetector(SplitVoteRetryDelay());
+    } else {
+      SnoozeFailureDetector(ALLOW_LOGGING, LeaderElectionExpBackoffDeltaUnlocked());
+    }
 
     if (!result.preelections_not_supported_by_uuid.empty()) {
       disable_pre_elections_until_ =
@@ -4037,6 +4042,13 @@ void RaftConsensus::SnoozeFailureDetector(AllowLogging allow_logging, MonoDelta 
   }
 }
 
+void RaftConsensus::RescheduleFailureDetector(MonoDelta delta) {
+  if (PREDICT_TRUE(FLAGS_enable_leader_failure_detection)) {
+    LOG_WITH_PREFIX(INFO) << "Rescheduling leader timeout detection in " << delta;
+    failure_detector_->Reschedule(delta);
+  }
+}
+
 MonoDelta RaftConsensus::MinimumElectionTimeout() const {
   int32_t failure_timeout = FLAGS_leader_failure_max_missed_heartbeat_periods *
       FLAGS_raft_heartbeat_interval_ms;
@@ -4053,6 +4065,22 @@ MonoDelta RaftConsensus::RandomizedElectionTimeout() const {
       FLAGS_leader_failure_detection_max_jitter_fraction * FLAGS_raft_heartbeat_interval_ms;
   const auto jitter_ms = RandomUniformReal(0.0, max_jitter_ms);
   return MinimumElectionTimeout() + MonoDelta::FromMilliseconds(jitter_ms);
+}
+
+MonoDelta RaftConsensus::SplitVoteRetryDelay() const {
+  // Vote withholding doesn't apply here: the leader has been silent for at least
+  // MinimumElectionTimeout(), so a retry needs no more than the time for the competing candidates
+  // to finish their own elections. The candidates lost at about the same moment, so the window
+  // widens by a heartbeat interval per failed election to keep their retries apart.
+  const double heartbeat_ms = FLAGS_raft_heartbeat_interval_ms;
+  const double min_ms = FLAGS_leader_failure_detection_max_jitter_fraction * heartbeat_ms;
+  const auto failed_elections =
+      failed_elections_since_stable_leader_.load(std::memory_order_acquire) + 1;
+  const double max_ms = std::max(
+      min_ms,
+      std::min<double>(min_ms + heartbeat_ms * failed_elections,
+                       MinimumElectionTimeout().ToMilliseconds()));
+  return MonoDelta::FromMilliseconds(RandomUniformReal(min_ms, max_ms));
 }
 
 MonoDelta RaftConsensus::LeaderElectionExpBackoffDeltaUnlocked() {

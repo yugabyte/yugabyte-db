@@ -1884,9 +1884,9 @@ constexpr int kFailoverTestHeartbeatMs = NonTsanVsTsan(500, 1000);
 constexpr int kFailoverTestMissedHeartbeatPeriods = 6;
 constexpr int kFailoverTestMinElectionTimeoutMs =
     kFailoverTestHeartbeatMs * kFailoverTestMissedHeartbeatPeriods;
-// A slow failover is rare but not impossible: both followers' random timeouts can still land within
-// an RPC hop of each other. Without the jitter most kills were slow, so allowing a third of the
-// iterations keeps both false failures and missed regressions rare.
+// A slow failover is rare but not impossible: two candidates can still time out or retry within an
+// RPC hop of each other. Before the fixes for #40577 most kills were slow, so allowing a third of
+// the iterations keeps both false failures and missed regressions rare.
 constexpr int kFailoverTestIterations = 10;
 constexpr int kFailoverTestMaxSlowFailovers = 3;
 
@@ -2002,6 +2002,20 @@ TEST_F(RaftConsensusITest, FailoverTimeAfterLeaderKill) {
       kFailoverTestMinElectionTimeoutMs / 2);
   int slow_failovers = 0;
   ASSERT_NO_FATALS(CountSlowFailovers(kMaxJitterFraction, max_failover_time, &slow_failovers));
+  ASSERT_LE(slow_failovers, kFailoverTestMaxSlowFailovers)
+      << "Failovers slower than " << max_failover_time << " out of " << kFailoverTestIterations;
+}
+
+// Same as FailoverTimeAfterLeaderKill, but without the election timeout jitter, so the followers
+// time out together and most failovers hit a split vote. The losing candidates retry within a
+// heartbeat interval instead of after another election timeout.
+TEST_F(RaftConsensusITest, FailoverTimeAfterSplitVote) {
+  const auto max_failover_time = MonoDelta::FromMilliseconds(
+      kFailoverTestMinElectionTimeoutMs + kFailoverTestHeartbeatMs +
+      kFailoverTestMinElectionTimeoutMs / 2);
+  int slow_failovers = 0;
+  ASSERT_NO_FATALS(CountSlowFailovers(/* max_jitter_fraction= */ 0, max_failover_time,
+                                      &slow_failovers));
   ASSERT_LE(slow_failovers, kFailoverTestMaxSlowFailovers)
       << "Failovers slower than " << max_failover_time << " out of " << kFailoverTestIterations;
 }

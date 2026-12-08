@@ -239,6 +239,8 @@ void LeaderElection::CheckForDecision() {
       LOG_WITH_PREFIX(INFO) << "Election decided. Result: candidate "
                 << ((decision == ElectionVote::kGranted) ? "won." : "lost.");
       result_.decision = decision;
+      result_.split_vote = decision == ElectionVote::kDenied && !result_.preelection &&
+                           already_voted_denials_ > 0 && other_denials_ == 0;
     }
     // Check whether to respond. This can happen as a result of either getting
     // a majority vote or of something invalidating the election, like
@@ -280,6 +282,7 @@ void LeaderElection::VoteResponseRpcCallback(const std::string& voter_uuid,
       LOG_WITH_PREFIX(WARNING) << "Tablet error from VoteRequest() call to peer "
                    << voter_uuid << ": "
                    << StatusFromPB(state->response.error().status()).ToString();
+      ++other_denials_;
       RecordVoteUnlocked(voter_uuid, ElectionVote::kDenied);
 
     // If the peer changed their IP address, we shouldn't count this vote since
@@ -287,6 +290,7 @@ void LeaderElection::VoteResponseRpcCallback(const std::string& voter_uuid,
     } else if (PREDICT_FALSE(voter_uuid != state->response.responder_uuid())) {
       LOG_WITH_PREFIX(DFATAL) << "Received vote response from peer we thought had UUID "
                   << voter_uuid << ", but its actual UUID is " << state->response.responder_uuid();
+      ++other_denials_;
       RecordVoteUnlocked(voter_uuid, ElectionVote::kDenied);
 
     // Node does not support preelection
@@ -385,6 +389,12 @@ void LeaderElection::HandleVoteDeniedUnlocked(const string& voter_uuid, const Vo
 
   LOG_WITH_PREFIX(INFO) << "Vote denied by peer " << voter_uuid << ". Message: "
             << StatusFromPB(state.response.consensus_error().status()).ToString();
+  if (state.response.has_consensus_error() &&
+      state.response.consensus_error().code() == ConsensusErrorPB::ALREADY_VOTED) {
+    ++already_voted_denials_;
+  } else {
+    ++other_denials_;
+  }
   RecordVoteUnlocked(voter_uuid, ElectionVote::kDenied);
 }
 
