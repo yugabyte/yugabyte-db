@@ -79,16 +79,15 @@ YBA uses the cloud configuration information in a provider to deploy and manage 
 
 YBA supports three major types of provider configurations:
 
-1. On-premises.
+1. On-premises (private cloud, bare metal, AWS, Azure, or GCP).
 1. Public Cloud (AWS, GCP, or Azure).
 1. Kubernetes (for example, VMware Tanzu, Red Hat OpenShift, or Managed Kubernetes Service).
 
-| | On-premises | Cloud | Kubernetes |
-| :--- | :--- | :--- | :--- |
-| Advantages | Maximum flexibility | Maximum automation | It's&nbsp;Kubernetes |
-| Platforms | Private cloud, bare metal,<br>AWS, Azure, GCP | AWS, Azure, GCP | Kubernetes |
-| Permissions for YBA | Minimal sudo access during provisioning | Cloud and OS permissions | As required for Kubernetes |
-| Node&nbsp;provisioning | Manually created, with automatic provisioning using a script | Automatically created and provisioned | Via Helm |
+| | Platforms | Permissions for YBA | Node&nbsp;provisioning | Advantages |
+| :--- | :--- | :--- | :--- | :--- |
+| On-premises | Private&nbsp;cloud, bare metal,<br>AWS, Azure, GCP | SSH during provisioning only if you grant [privileged access](../prepare/server-nodes-software/software-on-prem-auto/). Otherwise none. | You create the VMs.<br>YBA provisions them over SSH, or you run the [provisioning script](../prepare/server-nodes-software/software-on-prem/). | Maximum flexibility |
+| Cloud | AWS, Azure, GCP | Cloud and OS permissions | Automatically created and provisioned | Maximum automation |
+| Kubernetes | Kubernetes | As required for Kubernetes | Via Helm | It's&nbsp;Kubernetes |
 
 ### On-premises
 
@@ -102,6 +101,8 @@ Use this option for any of the following situations:
 - Any other cases where you must retain control over creating the VMs and/or Linux OS, and can't give this control to YBA.
 
 With the on-premises provider, after creating VMs manually (that is, outside of YBA), you will add them to your on-premises provider's free pool of servers. Subsequently, when creating the universe, database nodes are taken from the on-premises provider's free pool of servers and added to the universe.
+
+Whether YBA provisions the VM depends on the access you grant. Refer to [On-premises provisioning](../prepare/server-nodes-software/software-on-prem-legacy/).
 
 ### Public cloud
 

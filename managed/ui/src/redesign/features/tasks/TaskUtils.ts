@@ -306,6 +306,9 @@ export const getIsDbUpgradeTask = (task: Task): boolean =>
 export const getIsDbUpgradePrecheckTask = (task: Task): boolean =>
   task.type === TaskType.SOFTWARE_UPGRADE && getIsPreCheckTask(task);
 
+export const getIsLinuxUpgradePrecheckTask = (task: Task): boolean =>
+  task.type === TaskType.VM_IMAGE_UPGRADE && getIsPreCheckTask(task);
+
 export const getIsDbUpgradeRollbackTask = (task: Task): boolean =>
   task.type === TaskType.ROLLBACK_UPGRADE;
 

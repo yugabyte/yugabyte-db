@@ -75,6 +75,8 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
 
   protected int leaderBacklistWaitTimeMs;
   protected boolean reconcilePgDataOwnershipToRoot = false;
+  // Set when upgradePodsTask queues a tserver roll that adds tservers to the leader blacklist.
+  private boolean leaderBlacklistQueued = false;
   public static final String K8S_NODE_YW_DATA_DIR = "/mnt/disk0/yw-data";
   protected final KubernetesManagerFactory kubernetesManagerFactory;
 
@@ -94,6 +96,10 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
   @Override
   protected boolean isBlacklistLeaders() {
     return false; // TODO: Modify blacklist is disabled by default for k8s now for some reason.
+  }
+
+  protected boolean isLeaderBlacklistQueued() {
+    return leaderBlacklistQueued;
   }
 
   protected boolean isSkipPrechecks() {
@@ -478,6 +484,27 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       throw new RuntimeException("Parsing overrides failed!", e.getCause());
     }
 
+    // The AZs that deploy into each AZ's namespace, which the AZs in one Kubernetes cluster share
+    // with the new naming style. The namespace and pull secret subtasks of all of them then apply
+    // the same labels. AZs in other clusters have their own namespace of the same name.
+    Map<String, PlacementInfo> placementPerNamespace = new HashMap<>();
+    Map<UUID, PlacementInfo> namespacePlacementPerAZ = new HashMap<>();
+    for (Entry<UUID, Map<String, String>> entry : newPlacement.configs.entrySet()) {
+      String clusterNamespace =
+          KubernetesUtil.getKubernetesNamespace(
+              isMultiAz,
+              taskParams().nodePrefix,
+              isMultiAz ? AvailabilityZone.get(entry.getKey()).getCode() : null,
+              entry.getValue(),
+              taskParams().useNewHelmNamingStyle,
+              isReadOnlyCluster,
+              true /* addKubeClusterPrefix */);
+      PlacementInfo namespacePlacement =
+          placementPerNamespace.computeIfAbsent(clusterNamespace, ns -> new PlacementInfo());
+      PlacementInfoUtil.addPlacementZone(entry.getKey(), namespacePlacement);
+      namespacePlacementPerAZ.put(entry.getKey(), namespacePlacement);
+    }
+
     for (Entry<UUID, Map<String, String>> entry : newPlacement.configs.entrySet()) {
       UUID azUUID = entry.getKey();
       String azCode = isMultiAz ? AvailabilityZone.get(azUUID).getCode() : null;
@@ -602,6 +629,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
               createKubernetesExecutorTask(
                   universeName,
                   KubernetesCommandExecutor.CommandType.CREATE_NAMESPACE,
+                  namespacePlacementPerAZ.get(azUUID),
                   azCode,
                   config,
                   isReadOnlyCluster));
@@ -612,6 +640,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
             createKubernetesExecutorTask(
                 universeName,
                 KubernetesCommandExecutor.CommandType.APPLY_SECRET,
+                namespacePlacementPerAZ.get(azUUID),
                 azCode,
                 config,
                 isReadOnlyCluster));
@@ -1426,7 +1455,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
                       Function.identity(), serversToUpdate::get, (a, b) -> a, LinkedHashMap::new));
     }
 
-    if (serverType == ServerType.TSERVER && !edit) {
+    if (serverType == ServerType.TSERVER) {
       // clear blacklist
       clearLeaderBlacklistIfAvailable(SubTaskGroupType.ConfigureUniverse);
     }
@@ -1518,8 +1547,9 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
               softwareVersion,
               false);
         }
-        if (serverType == ServerType.TSERVER && !edit) {
-          addLeaderBlackListIfAvailable(nodeList, SubTaskGroupType.ConfigureUniverse);
+        if (serverType == ServerType.TSERVER) {
+          leaderBlacklistQueued |=
+              addLeaderBlackListIfAvailable(nodeList, SubTaskGroupType.ConfigureUniverse);
         }
         if (commandType == CommandType.POD_DELETE) {
           addParallelTasks(
@@ -1650,7 +1680,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
           createSetActiveUniverseKeysTask().setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
         }
 
-        if (serverType == ServerType.TSERVER && !edit) {
+        if (serverType == ServerType.TSERVER) {
           removeFromLeaderBlackListIfAvailable(nodeList, SubTaskGroupType.ConfigureUniverse);
         }
         // Create post upgrade subtasks
@@ -2092,7 +2122,6 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     return podsToRemove;
   }
 
-  // Create Kubernetes Executor task for creating the namespaces and pull secrets.
   public KubernetesCommandExecutor createKubernetesExecutorTask(
       String universeName,
       KubernetesCommandExecutor.CommandType commandType,
@@ -2100,7 +2129,20 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       Map<String, String> config,
       boolean isReadOnlyCluster) {
     return createKubernetesExecutorTask(
-        universeName, commandType, null, az, null, null, config, null, null, isReadOnlyCluster);
+        universeName, commandType, null, az, config, isReadOnlyCluster);
+  }
+
+  // Create Kubernetes Executor task for creating the namespaces and pull secrets. pi holds the AZs
+  // that deploy into the namespace, whose helm commonLabels the namespace and pull secret get.
+  public KubernetesCommandExecutor createKubernetesExecutorTask(
+      String universeName,
+      KubernetesCommandExecutor.CommandType commandType,
+      PlacementInfo pi,
+      String az,
+      Map<String, String> config,
+      boolean isReadOnlyCluster) {
+    return createKubernetesExecutorTask(
+        universeName, commandType, pi, az, null, null, config, null, null, isReadOnlyCluster);
   }
 
   public KubernetesCommandExecutor createKubernetesExecutorTask(

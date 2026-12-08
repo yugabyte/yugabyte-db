@@ -11,6 +11,7 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
@@ -18,6 +19,7 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.test.Helpers.contentAsString;
@@ -35,8 +37,10 @@ import com.yugabyte.yba.v2.client.models.AvailabilityZoneNodeSpec;
 import com.yugabyte.yba.v2.client.models.CheckResizeOptionsResp;
 import com.yugabyte.yba.v2.client.models.CheckResizeOptionsSpec;
 import com.yugabyte.yba.v2.client.models.ClusterNodeSpec;
+import com.yugabyte.yba.v2.client.models.ClusterPartitionSpec;
 import com.yugabyte.yba.v2.client.models.ClusterPerProcessNodeSpec;
 import com.yugabyte.yba.v2.client.models.ClusterPerProviderSpec;
+import com.yugabyte.yba.v2.client.models.ClusterPlacementSpec;
 import com.yugabyte.yba.v2.client.models.ClusterSpec;
 import com.yugabyte.yba.v2.client.models.ClusterStorageBase;
 import com.yugabyte.yba.v2.client.models.ClusterStorageSpec;
@@ -70,6 +74,7 @@ import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
+import com.yugabyte.yw.forms.UniverseConfigureTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.AZOverrides;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.PerProcessDetails;
@@ -83,6 +88,7 @@ import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
 import io.ebean.DB;
 import java.io.IOException;
@@ -471,6 +477,26 @@ public class UniverseApiControllerTest extends UniverseTestBase {
     validateUniverseCreateSpec(universeCreateSpec, v1CreateParams);
   }
 
+  // Placing the universe in two providers that are copies of each other puts the same
+  // cloud:region:zone in the placement twice. The master would reject that, so YBA must answer 400
+  // and not submit the task.
+  @Test
+  public void testCreateUniverseV2MultiproviderDuplicateZones() throws ApiException, IOException {
+    setNewUIEnabled();
+    UniverseCreateSpec universeCreateSpec =
+        getUniverseCreateSpecV2DuplicateZones(createDuplicateProvider());
+    stubGFlagsValidation();
+    when(mockRuntimeConfig.getInt("yb.universe.otel_collector_metrics_port")).thenReturn(8889);
+
+    ApiException e =
+        assertThrows(
+            ApiException.class,
+            () -> universeApi().createUniverse(customer.getUuid(), universeCreateSpec));
+
+    assertDuplicateZoneRejected(e);
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any());
+  }
+
   @Test
   public void testCreateUniverseV2WithAzPerProcessOverrides() throws ApiException, IOException {
     UniverseApi api = new UniverseApi();
@@ -641,6 +667,115 @@ public class UniverseApiControllerTest extends UniverseTestBase {
 
     // validate that the Universe create params matches properties specified in the createSpec
     validateUniverseCreateSpec(universeCreateSpec, v1CreateParams);
+  }
+
+  @Test
+  public void testCreateUniverseV2PartitionedReadReplicaWithPlainPrimary()
+      throws ApiException, IOException {
+    AtomicReference<UniverseDefinitionTaskParams> paramsRef = new AtomicReference<>();
+    UniverseCreateSpec universeCreateSpec = getUniverseCreateSpecWithRRV2();
+    ClusterSpec rrClusterSpec = universeCreateSpec.getSpec().getClusters().get(1);
+    List<ClusterPartitionSpec> rrPartitions = new ArrayList<>();
+    for (int i = 0; i < 2; i++) {
+      rrPartitions.add(
+          new ClusterPartitionSpec()
+              .name("rr" + i)
+              .defaultPartition(i == 0)
+              .tablespaceName("rr_tablespace" + i)
+              .replicationFactor(3)
+              .placement(
+                  new ClusterPlacementSpec().cloudList(List.of(placementFromProvider(i, 3, 3)))));
+    }
+    rrClusterSpec.setPartitionsSpec(rrPartitions);
+    rrClusterSpec.setNumNodes(6);
+    setNewUIEnabled();
+
+    // The read replica is configured on its own partitions, not with the plain primary's path.
+    setupUniverse(universeCreateSpec, paramsRef::set);
+    UniverseDefinitionTaskParams v1CreateParams = paramsRef.get();
+    assertThat(v1CreateParams.getPrimaryCluster().isGeoPartitioned(), is(false));
+    assertThat(v1CreateParams.getReadOnlyClusters().get(0).isGeoPartitioned(), is(true));
+    assertThat(((UniverseConfigureTaskParams) v1CreateParams).newUI, is(false));
+  }
+
+  private UniverseCreateSpec getGeoPrimaryWithPlainReadReplicaCreateSpec() {
+    UniverseCreateSpec universeCreateSpec = getUniverseCreateSpecV2Geo(false);
+    ClusterSpec rrClusterSpec = getUniverseCreateSpecWithRRV2().getSpec().getClusters().get(1);
+    universeCreateSpec.getSpec().addClustersItem(rrClusterSpec);
+    return universeCreateSpec;
+  }
+
+  @Test
+  public void testCreateUniverseV2GeoPrimaryInitsReadReplicaDefaultPartition()
+      throws ApiException, IOException {
+    UniverseCreateSpec universeCreateSpec = getGeoPrimaryWithPlainReadReplicaCreateSpec();
+    universeCreateSpec
+        .getSpec()
+        .getClusters()
+        .get(1)
+        .setPlacementSpec(
+            new ClusterPlacementSpec().cloudList(List.of(placementFromProvider(0, 3, 3))));
+    setNewUIEnabled();
+    AtomicReference<UniverseDefinitionTaskParams> paramsRef = new AtomicReference<>();
+    setupUniverse(universeCreateSpec, paramsRef::set);
+
+    UniverseDefinitionTaskParams.Cluster readReplica = paramsRef.get().getReadOnlyClusters().get(0);
+    assertThat(readReplica.getPartitions(), hasSize(1));
+    UniverseDefinitionTaskParams.PartitionInfo partition = readReplica.getPartitions().get(0);
+    assertThat(partition.isDefaultPartition(), is(true));
+    assertThat(partition.getReplicationFactor(), is(3));
+  }
+
+  @Test
+  public void testCreateUniverseV2ReadReplicaDefaultPartitionDropsDefaultRegion()
+      throws ApiException, IOException {
+    UniverseCreateSpec universeCreateSpec = getGeoPrimaryWithPlainReadReplicaCreateSpec();
+    PlacementCloud rrCloud = placementFromProvider(0, 3, 3);
+    rrCloud.setDefaultRegion(rrCloud.getRegionList().get(0).getUuid());
+    universeCreateSpec
+        .getSpec()
+        .getClusters()
+        .get(1)
+        .setPlacementSpec(new ClusterPlacementSpec().cloudList(List.of(rrCloud)));
+    setNewUIEnabled();
+    AtomicReference<UniverseDefinitionTaskParams> paramsRef = new AtomicReference<>();
+    setupUniverse(universeCreateSpec, paramsRef::set);
+
+    UniverseDefinitionTaskParams.Cluster readReplica = paramsRef.get().getReadOnlyClusters().get(0);
+    assertThat(readReplica.getPartitions(), hasSize(1));
+    PlacementInfo partitionPlacement = readReplica.getPartitions().get(0).getPlacement();
+    assertThat(partitionPlacement == readReplica.placementInfo, is(false));
+    partitionPlacement.cloudList.forEach(cloud -> assertThat(cloud.defaultRegion, nullValue()));
+  }
+
+  @Test
+  public void testCreateUniverseV2GeoPrimaryReadReplicaWithoutPlacement() {
+    UniverseCreateSpec universeCreateSpec = getGeoPrimaryWithPlainReadReplicaCreateSpec();
+    setNewUIEnabled();
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () -> new UniverseApi().createUniverse(customer.getUuid(), universeCreateSpec));
+    assertEquals(400, ex.getCode());
+    assertThat(ex.getResponseBody(), containsString("Placement should be provided"));
+  }
+
+  @Test
+  public void testCreateUniverseV2PartitionsWithDefaultRegion() throws ApiException, IOException {
+    UniverseCreateSpec universeCreateSpec = getUniverseCreateSpecV2Geo(false);
+    PlacementCloud placementCloud = placementFromProvider(0, 5, 3);
+    placementCloud.setDefaultRegion(placementCloud.getRegionList().get(0).getUuid());
+    universeCreateSpec
+        .getSpec()
+        .getClusters()
+        .get(0)
+        .setPlacementSpec(new ClusterPlacementSpec().cloudList(List.of(placementCloud)));
+
+    // A v2 request with partitions takes the partitions path, so the default-region guard of the
+    // v1 path does not apply.
+    AtomicReference<UniverseDefinitionTaskParams> paramsRef = new AtomicReference<>();
+    setupUniverse(universeCreateSpec, paramsRef::set);
+    assertThat(((UniverseConfigureTaskParams) paramsRef.get()).newUI, is(true));
   }
 
   @Test
@@ -938,6 +1073,15 @@ public class UniverseApiControllerTest extends UniverseTestBase {
                                     .leaderPreference(replacedAz.getLeaderPreference())
                                     .leaderAffinity(true)))));
     clusterSpec.getPlacementSpec().setCloudList(List.of(primaryCloud, secondCloud));
+    // A multi-provider placement is only supported on the partitions path, so send it as the
+    // default partition, as the new UI does.
+    clusterSpec.setPartitionsSpec(
+        List.of(
+            new ClusterPartitionSpec()
+                .name("Default")
+                .defaultPartition(true)
+                .replicationFactor(clusterSpec.getReplicationFactor())
+                .placement(clusterSpec.getPlacementSpec())));
 
     UniverseResourcesPerProvider universeResourcesPerProvider =
         new UniverseApi().getUniverseResourcesPerProvider(customer.getUuid(), universeCreateSpec);
