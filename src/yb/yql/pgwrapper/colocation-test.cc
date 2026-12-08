@@ -10,16 +10,26 @@
 // or implied.  See the License for the specific language governing permissions and limitations
 // under the License.
 
+#include <array>
+#include <atomic>
+
 #include "yb/client/yb_table_name.h"
 #include "yb/common/pgsql_error.h"
+#include "yb/common/wire_protocol.h"
+#include "yb/master/catalog_entity_info.pb.h"
 #include "yb/master/master_client.pb.h"
 #include "yb/master/master_ddl.pb.h"
 #include "yb/master/master_ddl.proxy.h"
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/env.h"
+#include "yb/util/scope_exit.h"
 #include "yb/util/status_format.h"
 #include "yb/util/test_macros.h"
+#include "yb/util/test_thread_holder.h"
+#include "yb/util/test_util.h"
 #include "yb/yql/pgwrapper/libpq_test_base.h"
 #include "yb/yql/pgwrapper/libpq_utils.h"
+#include "yb/yql/pgwrapper/pg_test_utils.h"
 
 namespace yb {
 namespace pgwrapper {
@@ -33,6 +43,36 @@ class ColocatedDBTest : public LibPqTestBase {
     PGConn conn = VERIFY_RESULT(ConnectToDB("yugabyte"));
     RETURN_NOT_OK(conn.ExecuteFormat("CREATE DATABASE $0 WITH COLOCATION = true", db_name));
     return ConnectToDB(db_name);
+  }
+
+  Result<master::ListTablesResponsePB_TableInfo> GetTableFromMasterLeader(
+      const std::string& db_name, const std::string& table_name) {
+    master::ListTablesRequestPB req;
+    master::ListTablesResponsePB resp;
+    req.mutable_namespace_()->set_name(db_name);
+    req.mutable_namespace_()->set_database_type(YQL_DATABASE_PGSQL);
+    req.set_include_not_running(true);
+    auto proxy = cluster_->GetLeaderMasterProxy<master::MasterDdlProxy>();
+    rpc::RpcController controller;
+    controller.set_timeout(MonoDelta::FromSeconds(10 * kTimeMultiplier));
+    RETURN_NOT_OK(proxy.ListTables(req, &resp, &controller));
+    if (resp.has_error()) {
+      return StatusFromPB(resp.error().status());
+    }
+    for (const auto& table : resp.tables()) {
+      if (table.name() == table_name) {
+        return table;
+      }
+    }
+    return STATUS_FORMAT(NotFound, "Table $0 not found in $1", table_name, db_name);
+  }
+
+  // A failed lookup counts as false, so that it can be polled across a master leader change.
+  bool TableHasState(
+      const std::string& db_name, const std::string& table_name,
+      master::SysTablesEntryPB::State state) {
+    auto table = GetTableFromMasterLeader(db_name, table_name);
+    return table.ok() && table->state() == state;
   }
 };
 
@@ -368,6 +408,247 @@ TEST_F(ColocatedTablesWithTablespacesTest, ColocatedPartitionedTableWithTablespa
   AssertLocation("p2", "colodb", placement_rack2);
 }
 
+// Colocated + tablespaces feature on; no geo placement setup needed.
+class ImplicitTablegroupOidTest : public ColocatedDBTest {
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    ColocatedDBTest::UpdateMiniClusterOptions(options);
+    options->extra_master_flags.push_back(
+        "--ysql_yb_enable_colocated_tables_with_tablespaces=true");
+    options->extra_tserver_flags.push_back(
+        "--ysql_yb_enable_colocated_tables_with_tablespaces=true");
+  }
+};
+
+// Exercise YbResolveNextTablegroup via yb_binary_restore + set_next_*.
+TEST_F(ImplicitTablegroupOidTest, ImplicitTablegroupOidPreserve) {
+  constexpr auto kDbName = "implicit_tg_db";
+  constexpr uint32_t kRestoreOid = 22001;
+  constexpr uint32_t kDefaultOid = 22002;
+
+  auto conn = ASSERT_RESULT(CreateColocatedDB(kDbName));
+  // YbResolveNextTablegroup (colocation_restore_* / preserved OID) runs only under
+  // yb_binary_restore or IsBinaryUpgrade; this unit test uses the backup-restore path.
+  ASSERT_OK(conn.Execute("SET yb_binary_restore = true"));
+
+  // Under yb_binary_restore, CREATE TABLE consumes next pg_type + array OIDs
+  // (yb_ignore_pg_class_oids defaults to true, so heap/index OIDs are optional).
+  uint32_t next_type_oid = 23000;
+  auto set_next_table_type_oids = [&]() -> Status {
+    RETURN_NOT_OK(conn.FetchFormat(
+        "SELECT binary_upgrade_set_next_pg_type_oid($0)", next_type_oid++));
+    RETURN_NOT_OK(conn.FetchFormat(
+        "SELECT binary_upgrade_set_next_array_pg_type_oid($0)", next_type_oid++));
+    return Status::OK();
+  };
+
+  auto grpname = [&conn](const std::string& rel) -> Result<std::string> {
+    return conn.FetchRow<std::string>(Format(
+        "SELECT grpname FROM pg_yb_tablegroup WHERE oid = "
+        "(SELECT tablegroup_oid FROM yb_table_properties('$0'::regclass))",
+        rel));
+  };
+  auto grpoid = [&conn](const std::string& rel) -> Result<PgOid> {
+    return conn.FetchRow<PGOid>(
+        Format("SELECT tablegroup_oid FROM yb_table_properties('$0'::regclass)", rel));
+  };
+
+  // No tablespace + set_next(N) non-default -> colocation_restore_N.
+  ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kRestoreOid));
+  ASSERT_OK(set_next_table_type_oids());
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (k int PRIMARY KEY, v int)"));
+  ASSERT_EQ(ASSERT_RESULT(grpname("t1")), Format("colocation_restore_$0", kRestoreOid));
+  ASSERT_EQ(ASSERT_RESULT(grpoid("t1")), kRestoreOid);
+
+  // Group N already exists -> reuse.
+  ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kRestoreOid));
+  ASSERT_OK(set_next_table_type_oids());
+  ASSERT_OK(conn.Execute("CREATE TABLE t1b (k int PRIMARY KEY)"));
+  ASSERT_EQ(ASSERT_RESULT(grpoid("t1b")), kRestoreOid);
+
+  // CREATE INDEX + set_next -> same group.
+  ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kRestoreOid));
+  ASSERT_OK(conn.Execute("CREATE INDEX t1_v_idx ON t1 (v)"));
+  ASSERT_EQ(ASSERT_RESULT(grpoid("t1_v_idx")), kRestoreOid);
+
+  // Index without set_next, parent in colocation_restore_* -> follows parent.
+  ASSERT_OK(conn.Execute("CREATE INDEX t1_k_idx ON t1 (k)"));
+  ASSERT_EQ(ASSERT_RESULT(grpoid("t1_k_idx")), kRestoreOid);
+
+  // set_next + default(true) -> default with OID N.
+  ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kDefaultOid));
+  ASSERT_OK(conn.Fetch("SELECT binary_upgrade_set_next_tablegroup_default(true)"));
+  ASSERT_OK(set_next_table_type_oids());
+  ASSERT_OK(conn.Execute("CREATE TABLE t_def (k int PRIMARY KEY)"));
+  ASSERT_EQ(ASSERT_RESULT(grpname("t_def")), "default");
+  ASSERT_EQ(ASSERT_RESULT(grpoid("t_def")), kDefaultOid);
+
+  // Tablespace set -> colocation_<ts> (not restore name).
+  ASSERT_OK(conn.Execute("CREATE TABLESPACE tsp_implicit LOCATION '/dne_implicit_tg'"));
+  ASSERT_OK(set_next_table_type_oids());
+  ASSERT_OK(conn.Execute("CREATE TABLE t_ts (k int PRIMARY KEY) TABLESPACE tsp_implicit"));
+  auto ts_grp = ASSERT_RESULT(grpname("t_ts"));
+  ASSERT_TRUE(ts_grp.starts_with("colocation_")) << ts_grp;
+  ASSERT_FALSE(ts_grp.starts_with("colocation_restore_")) << ts_grp;
+
+  // No set_next / backup-restore off -> default fallthrough.
+  ASSERT_OK(conn.Execute("SET yb_binary_restore = false"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t_plain (k int PRIMARY KEY)"));
+  ASSERT_EQ(ASSERT_RESULT(grpname("t_plain")), "default");
+  ASSERT_EQ(ASSERT_RESULT(grpoid("t_plain")), kDefaultOid);
+}
+
+// Partition UNIQUE dump/restore for both pg_dump shapes, with the leaf in colocation_<ts>
+// and the unique index in default:
+// 1) ONLY-leaf UNIQUE -> CREATE UNIQUE INDEX WITH (colocation_id=...) + USING INDEX
+// 2) UNIQUE on partitioned parent -> leaf child has parentidx; set_next_tablegroup_oid
+//    (+ default) and set_next_colocation_id, no CREATE UNIQUE INDEX
+TEST_F(ImplicitTablegroupOidTest, PartitionUniquePreservesTablegroupOid) {
+  constexpr auto kDbName = "part_uniq_tg_db";
+  constexpr auto kLeafOnlyIdx = "parent_p1_b_key";
+  auto conn = ASSERT_RESULT(CreateColocatedDB(kDbName));
+
+  ASSERT_OK(conn.Execute("CREATE TABLESPACE tsp_part LOCATION '/dne_part_uniq_tg'"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE parent (a int, b int) PARTITION BY RANGE (a)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE parent_p1 PARTITION OF parent FOR VALUES FROM (0) TO (100) "
+      "TABLESPACE tsp_part"));
+  ASSERT_OK(conn.Execute(
+      "ALTER TABLE ONLY parent_p1 ADD CONSTRAINT parent_p1_b_key UNIQUE (b)"));
+  // Partition key must be included in a UNIQUE on the partitioned parent.
+  ASSERT_OK(conn.Execute(
+      "ALTER TABLE parent ADD CONSTRAINT parent_ab_key UNIQUE (a, b)"));
+
+  const auto part_grp = ASSERT_RESULT(conn.FetchRow<std::string>(
+      "SELECT grpname FROM pg_yb_tablegroup WHERE oid = "
+      "(SELECT tablegroup_oid FROM yb_table_properties('parent_p1'::regclass))"));
+  ASSERT_TRUE(part_grp.starts_with("colocation_")) << part_grp;
+  ASSERT_FALSE(part_grp.starts_with("colocation_restore_")) << part_grp;
+
+  const auto parent_child_idx = ASSERT_RESULT(conn.FetchRow<std::string>(
+      "SELECT c.relname FROM pg_class c "
+      "JOIN pg_index i ON i.indexrelid = c.oid "
+      "JOIN pg_constraint con ON con.conindid = c.oid "
+      "WHERE i.indrelid = 'parent_p1'::regclass AND con.contype = 'u' "
+      "AND c.relname <> 'parent_p1_b_key'"));
+
+  auto idx_props = [&conn](const std::string& idx) -> Result<std::pair<PgOid, PgOid>> {
+    const auto tg = VERIFY_RESULT(conn.FetchRow<PGOid>(
+        Format("SELECT tablegroup_oid FROM yb_table_properties('$0'::regclass)", idx)));
+    const auto colo = VERIFY_RESULT(conn.FetchRow<PGOid>(
+        Format("SELECT colocation_id FROM yb_table_properties('$0'::regclass)", idx)));
+    return std::make_pair(tg, colo);
+  };
+  auto expect_default_group = [&conn](const std::string& idx) {
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(Format(
+        "SELECT grpname FROM pg_yb_tablegroup WHERE oid = "
+        "(SELECT tablegroup_oid FROM yb_table_properties('$0'::regclass))",
+        idx))),
+              "default");
+  };
+
+  expect_default_group(kLeafOnlyIdx);
+  expect_default_group(parent_child_idx);
+
+  const auto leaf_props = ASSERT_RESULT(idx_props(kLeafOnlyIdx));
+  const auto child_props = ASSERT_RESULT(idx_props(parent_child_idx));
+  const auto leaf_tg_oid = leaf_props.first;
+  const auto leaf_colo_id = leaf_props.second;
+  const auto child_tg_oid = child_props.first;
+  const auto child_colo_id = child_props.second;
+  const auto part_tg_oid = ASSERT_RESULT(conn.FetchRow<PGOid>(
+      "SELECT tablegroup_oid FROM yb_table_properties('parent_p1'::regclass)"));
+  ASSERT_NE(leaf_tg_oid, part_tg_oid);
+  ASSERT_NE(child_tg_oid, part_tg_oid);
+
+  {
+    const auto dump_file = GetTestPath("part_uniq_tg_db.sql");
+    const auto hostport = cluster_->ysql_hostport(0);
+    const auto cmd = Format(
+        "$0 --include-yb-metadata --schema-only --dbname=$1 --file=$2 -h $3 -p $4",
+        GetPgToolPath("ysql_dump"), kDbName, dump_file, hostport.host(), hostport.port());
+    LOG(INFO) << "Running dump: " << cmd;
+    ASSERT_EQ(system(cmd.c_str()), 0);
+
+    faststring dump_bytes;
+    ASSERT_OK(ReadFileToString(Env::Default(), dump_file, &dump_bytes));
+    const auto dump = dump_bytes.ToString();
+
+    auto section_before = [&](const std::string& name_marker,
+                              const std::string& constraint_marker) -> Result<std::string> {
+      const auto constraint_pos = dump.find(constraint_marker);
+      if (constraint_pos == std::string::npos) {
+        return STATUS_FORMAT(NotFound, "missing constraint marker in dump:\n$0", dump);
+      }
+      const auto section_pos = dump.rfind(name_marker, constraint_pos);
+      if (section_pos == std::string::npos) {
+        return STATUS_FORMAT(NotFound, "missing section marker in dump:\n$0", dump);
+      }
+      return dump.substr(section_pos, constraint_pos - section_pos);
+    };
+
+    // ONLY-leaf: tablegroup preamble + CREATE UNIQUE INDEX WITH (colocation_id=...).
+    {
+      const auto section = ASSERT_RESULT(section_before(
+          "Name: parent_p1 parent_p1_b_key", "ADD CONSTRAINT parent_p1_b_key UNIQUE"));
+      ASSERT_STR_CONTAINS(
+          section, Format("binary_upgrade_set_next_tablegroup_oid('$0'", leaf_tg_oid));
+      ASSERT_STR_CONTAINS(section, "binary_upgrade_set_next_tablegroup_default(true)");
+      ASSERT_STR_CONTAINS(section, Format("WITH (colocation_id=$0)", leaf_colo_id));
+    }
+
+    // Parent UNIQUE child: both set_next_*, no CREATE UNIQUE INDEX.
+    {
+      const auto section = ASSERT_RESULT(section_before(
+          Format("Name: parent_p1 $0", parent_child_idx),
+          Format("ADD CONSTRAINT $0 UNIQUE", parent_child_idx)));
+      ASSERT_STR_CONTAINS(
+          section, Format("binary_upgrade_set_next_tablegroup_oid('$0'", child_tg_oid));
+      ASSERT_STR_CONTAINS(section, "binary_upgrade_set_next_tablegroup_default(true)");
+      ASSERT_STR_CONTAINS(
+          section, Format("yb_binary_upgrade_set_next_colocation_id('$0'", child_colo_id));
+      ASSERT_EQ(section.find("CREATE UNIQUE INDEX"), std::string::npos) << section;
+    }
+  }
+
+  // Restore each dump shape under yb_binary_restore.
+  // No ONLY: ALTER TABLE ONLY ... DROP CONSTRAINT stays AT_DropConstraint and trips
+  // Assert in YBCPrepareAlterTableCmd; without ONLY it becomes AT_DropConstraintRecurse.
+  ASSERT_OK(conn.Execute("ALTER TABLE parent_p1 DROP CONSTRAINT parent_p1_b_key"));
+  ASSERT_OK(conn.Execute("ALTER TABLE parent DROP CONSTRAINT parent_ab_key"));
+  ASSERT_OK(conn.Execute("SET yb_binary_restore = true"));
+
+  ASSERT_OK(conn.FetchFormat(
+      "SELECT binary_upgrade_set_next_tablegroup_oid($0)", leaf_tg_oid));
+  ASSERT_OK(conn.Fetch("SELECT binary_upgrade_set_next_tablegroup_default(true)"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "CREATE UNIQUE INDEX $0 ON parent_p1 (b) WITH (colocation_id=$1)",
+      kLeafOnlyIdx, leaf_colo_id));
+  ASSERT_OK(conn.ExecuteFormat(
+      "ALTER TABLE ONLY parent_p1 ADD CONSTRAINT $0 UNIQUE USING INDEX $0", kLeafOnlyIdx));
+
+  ASSERT_OK(conn.FetchFormat(
+      "SELECT binary_upgrade_set_next_tablegroup_oid($0)", child_tg_oid));
+  ASSERT_OK(conn.Fetch("SELECT binary_upgrade_set_next_tablegroup_default(true)"));
+  ASSERT_OK(conn.FetchFormat(
+      "SELECT yb_binary_upgrade_set_next_colocation_id($0)", child_colo_id));
+  ASSERT_OK(conn.ExecuteFormat(
+      "ALTER TABLE ONLY parent_p1 ADD CONSTRAINT $0 UNIQUE (a, b)", parent_child_idx));
+  ASSERT_OK(conn.Execute("SET yb_binary_restore = false"));
+
+  auto expect_preserved = [&](const std::string& idx, PgOid tg_oid, PgOid colo_id) {
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGOid>(Format(
+                  "SELECT tablegroup_oid FROM yb_table_properties('$0'::regclass)", idx))),
+              tg_oid);
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGOid>(Format(
+                  "SELECT colocation_id FROM yb_table_properties('$0'::regclass)", idx))),
+              colo_id);
+    expect_default_group(idx);
+  };
+  expect_preserved(kLeafOnlyIdx, leaf_tg_oid, leaf_colo_id);
+  expect_preserved(parent_child_idx, child_tg_oid, child_colo_id);
+}
+
 TEST_F(ColocatedDBTest, MasterFailoverRetryAddTableToTablet) {
   const std::string db_name = "test_db";
   auto conn = ASSERT_RESULT(CreateColocatedDB(db_name));
@@ -398,6 +679,67 @@ TEST_F(ColocatedDBTest, MasterFailoverRetryAddTableToTablet) {
   insertion_thread.join();
   ASSERT_OK(s);
   ASSERT_OK(conn.Execute("INSERT INTO test_tbl1 values (1, 1)"));
+}
+
+// Each colocated table which a new master leader loads as PREPARING becomes RUNNING once its own
+// AddTableToTablet finishes, also when another table on the same tablet is PREPARING too. See issue
+// #38982.
+TEST_F(ColocatedDBTest, MasterFailoverPromotesEachPreparingTable) {
+  const std::string db_name = "test_db";
+  auto conn = ASSERT_RESULT(CreateColocatedDB(db_name));
+  // The first colocated table creates the colocation tablet. Create it up front, so that both
+  // tables below join the same tablet.
+  ASSERT_OK(conn.Execute("CREATE TABLE t_first (key INT PRIMARY KEY)"));
+
+  ASSERT_OK(cluster_->SetFlagOnMasters("TEST_stuck_add_tablet_to_table_task_enabled", "true"));
+  std::array<std::atomic<int32_t>, 2> create_table_pids{};
+  std::atomic<size_t> num_created_tables{0};
+  TestThreadHolder thread_holder;
+  for (size_t i = 0; i != create_table_pids.size(); ++i) {
+    thread_holder.AddThreadFunctor(
+        [this, &db_name, i, &pid = create_table_pids[i], &num_created_tables] {
+      auto conn = ASSERT_RESULT(ConnectToDB(db_name));
+      pid = ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT pg_backend_pid()"));
+      // The two concurrent DDLs conflict when the second one commits, after its table was created.
+      for (;;) {
+        auto status = conn.ExecuteFormat("CREATE TABLE t$0 (key INT PRIMARY KEY, value INT)", i);
+        if (!IsSerializeAccessError(status)) {
+          ASSERT_OK(status);
+          break;
+        }
+        LOG(INFO) << "Retrying CREATE TABLE t" << i << ": " << status;
+      }
+      ++num_created_tables;
+    });
+  }
+  // CREATE TABLE waits for the table to become RUNNING. Kill it on failure, so the thread can be
+  // joined.
+  auto kill_create_tables = ScopeExit([&create_table_pids] {
+    if (!HasFailure()) {
+      return;
+    }
+    for (const auto& pid : create_table_pids) {
+      if (pid) {
+        kill(pid, SIGKILL);
+      }
+    }
+  });
+
+  ASSERT_OK(WaitFor([this, &db_name] {
+    return TableHasState(db_name, "t0", master::SysTablesEntryPB::PREPARING) &&
+           TableHasState(db_name, "t1", master::SysTablesEntryPB::PREPARING);
+  }, MonoDelta::FromSeconds(30 * kTimeMultiplier), "Both tables PREPARING"));
+
+  ASSERT_OK(cluster_->SetFlagOnMasters("TEST_stuck_add_tablet_to_table_task_enabled", "false"));
+  ASSERT_OK(cluster_->StepDownMasterLeaderAndWaitForNewLeader());
+
+  ASSERT_OK(WaitFor([&num_created_tables, &create_table_pids] {
+    return num_created_tables == create_table_pids.size();
+  }, MonoDelta::FromSeconds(30 * kTimeMultiplier), "Both tables created"));
+  thread_holder.JoinAll();
+  for (const auto* table : {"t0", "t1"}) {
+    ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (1, 1)", table));
+  }
 }
 
 TEST_F(ColocatedDBTest, ListColocatedTables) {
