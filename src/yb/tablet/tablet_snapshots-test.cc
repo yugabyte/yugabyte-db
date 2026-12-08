@@ -22,6 +22,7 @@
 #include <gtest/gtest.h>
 
 #include "yb/common/ql_protocol_util.h"
+#include "yb/common/snapshot.h"
 #include "yb/common/wire_protocol-test-util.h"
 
 #include "yb/docdb/consensus_frontier.h"
@@ -45,6 +46,7 @@
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/env.h"
+#include "yb/util/env_util.h"
 #include "yb/util/format.h"
 #include "yb/util/logging_test_util.h"
 #include "yb/util/metrics.h"
@@ -997,6 +999,44 @@ TEST_F(TabletTierSnapshotsTest, RestorePutsSstFilesBackOnTheirTierPath) {
   ASSERT_GT(ASSERT_RESULT(NumRecords(harness_->tablet())), num_records);
 }
 
+// The copy of a snapshot that a restore of the sequences data reads has the SST files of each tier
+// path linked on the disk of that path, and is opened with its directories as the db paths.
+TEST_F(TabletTierSnapshotsTest, RestoreToTemporaryLinksSstFilesOfEveryTierPath) {
+  const auto snapshot_id = TxnSnapshotId::GenerateRandom();
+  ASSERT_OK(WriteSstFileToEachTierPath());
+  const auto restore_at = harness_->clock()->Now();
+  ASSERT_OK(WriteRowAndFlush(3));
+  ASSERT_OK(CheckSstFilesPerTierPath(harness_->tablet(), 1, 2));
+  ASSERT_OK(ReplicateSnapshotOperation(
+      tserver::TabletSnapshotOpRequestPB::CREATE_ON_TABLET, snapshot_id.ToString(),
+      kSnapshotOpIndexBase + 1));
+
+  // The second pass has to replace what the first one left on both disks.
+  for (int pass = 0; pass != 2; ++pass) {
+    SCOPED_TRACE(Format("Pass $0", pass));
+    const auto temp_dir = ASSERT_RESULT(
+        harness_->tablet()->snapshots().RestoreToTemporary(snapshot_id, restore_at));
+    const auto temp_dirs = metadata()->TierPathDirs(temp_dir);
+    ASSERT_EQ(temp_dirs.size(), 2);
+    ASSERT_EQ(NumSstFiles(temp_dirs[kHomePathId]), 1);
+    ASSERT_EQ(NumSstFiles(temp_dirs[kOtherPathId]), 2);
+
+    rocksdb::Options rocksdb_options;
+    harness_->tablet()->InitRocksDBOptions(
+        &rocksdb_options, "TMP: ", docdb::StorageDbType::kRegular);
+    rocksdb_options.compaction_style = rocksdb::kCompactionStyleNone;
+    rocksdb_options.db_paths.clear();
+    for (const auto& dir : temp_dirs) {
+      rocksdb_options.db_paths.emplace_back(dir, std::numeric_limits<uint64_t>::max());
+    }
+    // Fails when a file is not in the db path that the MANIFEST has for it.
+    auto db = ASSERT_RESULT(rocksdb::DB::Open(rocksdb_options, temp_dir));
+    std::vector<rocksdb::LiveFileMetaData> files;
+    db->GetLiveFilesMetaData(&files);
+    ASSERT_EQ(files.size(), 3);
+  }
+}
+
 // The MANIFEST of a snapshot has the path ids of the tablet it was taken on. A tablet with the
 // tier paths in another order, e.g. a clone, has the files of the snapshot under other path ids.
 TEST_F(TabletTierSnapshotsTest, RestoreFindsSstFilesOnAnotherTierPath) {
@@ -1017,7 +1057,9 @@ TEST_F(TabletTierSnapshotsTest, RestoreFindsSstFilesOnAnotherTierPath) {
   ASSERT_EQ(ASSERT_RESULT(NumRecords(harness_->tablet())), num_records);
 }
 
-// The files a restore replaces are gone from every tier path, not only from the home one.
+// The files a restore replaces are gone from every tier path, not only from the home one. The
+// restore has to delete them: RocksDB removes at open only a file whose number no live file has,
+// so a file with the number of a restored one would stay where it is.
 TEST_F(TabletTierSnapshotsTest, RestoreDropsNewerSstFilesOfEveryTierPath) {
   ASSERT_OK(WriteRowAndFlush(1));
   ASSERT_OK(CreateSnapshot(kSnapshotOpIndexBase + 1));
@@ -1029,6 +1071,20 @@ TEST_F(TabletTierSnapshotsTest, RestoreDropsNewerSstFilesOfEveryTierPath) {
   ASSERT_OK(CheckSstFilesPerTierPath(harness_->tablet(), 1, 1));
   const auto other_tier_path = metadata()->tier_paths()[kOtherPathId].path;
   ASSERT_EQ(NumSstFiles(other_tier_path), 1);
+
+  // A file on the other tier path with the number of the file that the snapshot has on the home
+  // one, as a flush leaves after an earlier restore took the file numbers back.
+  const auto snapshot_dir = SnapshotDirs()[kHomePathId];
+  std::vector<std::string> snapshot_files;
+  ASSERT_OK(test_env_->GetChildren(snapshot_dir, ExcludeDots::kTrue, &snapshot_files));
+  for (const auto& file : snapshot_files) {
+    if (file.find(".sst") != std::string::npos) {
+      ASSERT_OK(env_util::CopyFile(
+          test_env_.get(), JoinPathSegments(snapshot_dir, file),
+          JoinPathSegments(other_tier_path, file)));
+    }
+  }
+  ASSERT_EQ(NumSstFiles(other_tier_path), 2);
 
   ASSERT_OK(ReplicateSnapshotOperation(
       tserver::TabletSnapshotOpRequestPB::RESTORE_ON_TABLET, kSnapshotId,

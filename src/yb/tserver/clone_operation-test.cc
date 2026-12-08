@@ -320,5 +320,56 @@ TEST_F_EX(CloneOperationTest, CloneWithSstFilesOnSeveralDisks, CloneOperationTie
   ASSERT_EQ(AsString(ASSERT_RESULT(NumSstFilesPerTierPath(target_tablet))), "[1, 1]");
 }
 
+// A clone whose tablet has no tier path on a disk the source snapshot has SST files on could
+// neither restore from those files nor delete them. It is rejected, and leaves no snapshot
+// directory behind on any disk.
+TEST_F_EX(
+    CloneOperationTest, CloneWithoutTierPathOfSnapshotIsRejected,
+    CloneOperationTieredStorageTest) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_expect_clone_apply_failure) = true;
+
+  auto source_tablet = ASSERT_RESULT(
+      mini_server_->server()->tablet_manager()->GetTablet(kTabletId));
+  auto& source_meta = *source_tablet->tablet_metadata();
+  FsManager* const fs = source_meta.fs_manager();
+  Env* const env = fs->env();
+  const auto tier_paths = source_meta.tier_paths();
+  ASSERT_EQ(tier_paths.size(), 2);
+
+  ASSERT_OK(WriteSingleRowAndFlush(source_tablet, 1, 11, "key1"));
+  ASSERT_OK(ASSERT_RESULT(source_tablet->shared_tablet())->SetTierMigrationTarget(
+      tier_paths[1].tier, 1 /* target_path_id */));
+  ASSERT_OK(WriteSingleRowAndFlush(source_tablet, 2, 22, "key2"));
+  ASSERT_EQ(AsString(ASSERT_RESULT(NumSstFilesPerTierPath(source_tablet))), "[1, 1]");
+  ASSERT_OK(CreateSnapshot(kSourceSnapshotId));
+  const auto source_snapshot_dirs =
+      source_meta.TierPathDirs(GetSnapshotDir(source_tablet, kSourceSnapshotId));
+  ASSERT_EQ(source_snapshot_dirs.size(), 2);
+
+  // As after a restart with tiered storage turned off: a new tablet gets no tier paths, while the
+  // source keeps the ones in its superblock.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tiered_storage) = false;
+  ASSERT_OK(Clone(kSeqNo));
+  ASSERT_EQ(source_meta.LastAttemptedCloneSeqNo(), kSeqNo);
+  ASSERT_NOK(mini_server_->server()->tablet_manager()->GetTablet(kTargetTabletId));
+
+  for (const auto& dir : source_snapshot_dirs) {
+    ASSERT_TRUE(env->FileExists(dir)) << dir;
+  }
+  const auto target_snapshot_name = kTargetSnapshotId.ToString();
+  for (const auto& data_root_dir : fs->GetDataRootDirs()) {
+    ASSERT_OK(env->Walk(
+        data_root_dir, Env::PRE_ORDER,
+        [&target_snapshot_name](
+            Env::FileType /* type */, const std::string& dirname,
+            const std::string& basename) -> Status {
+          SCHECK_NE(
+              basename, target_snapshot_name, IllegalState,
+              Format("Target snapshot directory left in $0", dirname));
+          return Status::OK();
+        }));
+  }
+}
+
 } // namespace tserver
 } // namespace yb

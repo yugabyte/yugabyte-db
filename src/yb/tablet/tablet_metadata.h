@@ -55,6 +55,8 @@
 #include "yb/gutil/macros.h"
 #include "yb/gutil/ref_counted.h"
 
+#include "yb/rocksdb/rocksdb_fwd.h"
+
 #include "yb/tablet/tablet_fwd.h"
 #include "yb/tablet/metadata.pb.h"
 
@@ -471,6 +473,11 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
   // like the home one, so no directory can be derived for it. Just {dir} for a tablet with a
   // single tier path, or when dir is not under the home data root.
   std::vector<std::string> TierPathDirs(const std::string& dir) const;
+
+  // Makes options->db_paths list tier_paths(), for a regular DB directory of this tablet that is
+  // patched or opened outside of Tablet::OpenRegularDB. Returns false and leaves the options as
+  // they are for a tablet with a single tier path or none: the DB dir is the only db path then.
+  bool SetTierDbPaths(rocksdb::Options* options) const;
 
   std::string target_storage_tier() const EXCLUDES(data_mutex_);
   uint32_t target_tier_path_id() const EXCLUDES(data_mutex_);

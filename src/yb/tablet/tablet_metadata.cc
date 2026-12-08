@@ -2702,6 +2702,18 @@ std::vector<std::string> RaftGroupMetadata::TierPathDirs(const std::string& dir)
   return result;
 }
 
+bool RaftGroupMetadata::SetTierDbPaths(rocksdb::Options* options) const {
+  const auto& tier_paths = this->tier_paths();
+  if (tier_paths.size() <= 1) {
+    return false;
+  }
+  options->db_paths.clear();
+  for (const auto& tier_path : tier_paths) {
+    options->db_paths.emplace_back(tier_path.path, std::numeric_limits<uint64_t>::max());
+  }
+  return true;
+}
+
 Result<std::string> RaftGroupMetadata::TopSnapshotsDir() const {
   auto result = snapshots_dir();
   RETURN_NOT_OK_PREPEND(

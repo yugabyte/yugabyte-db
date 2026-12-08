@@ -3766,7 +3766,9 @@ TEST_P(PgVectorIndexColocationOnlyTest, FlushFailureFailsCheckpoint) {
     ASSERT_NOK_STR_CONTAINS(
         tablet->Flush(tablet::FlushMode::kSync, rocksdb::FlushReason::kTestOnly), kInjectedError);
     ASSERT_NOK_STR_CONTAINS(
-        tablet->snapshots().CreateCheckpoint(GetTestPath(Format("checkpoint_$0", num_rows))),
+        tablet->snapshots().CreateCheckpoint(
+            GetTestPath(Format("checkpoint_$0", num_rows)),
+            tablet::TabletSnapshots::UseTierPathDirs::kFalse),
         kInjectedError);
 
     sync_point->DisableProcessing();

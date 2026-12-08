@@ -117,14 +117,15 @@ class TabletSnapshots : public TabletComponent {
   // The checkpoint hard-links the SST files of the regular DB, which works only within a disk. So
   // with kTrue the files on tier path i go to entry i of metadata().TierPathDirs(dir) instead of
   // dir, and the caller has to handle those directories along with dir. With kFalse the checkpoint
-  // fails when an SST file is not on the home tier path.
+  // fails when an SST file is not on the home tier path. Has no default, so that every caller
+  // states which of the two it gets.
   YB_STRONGLY_TYPED_BOOL(UseTierPathDirs);
   Status CreateCheckpoint(
       const std::string& dir,
+      UseTierPathDirs use_tier_path_dirs,
       CreateCheckpointIn create_checkpoint_in = CreateCheckpointIn::kSubDir,
       UseTryLock use_try_lock = UseTryLock::kFalse,
-      SkipVectorIndexFlush skip_vector_index_flush = SkipVectorIndexFlush::kFalse,
-      UseTierPathDirs use_tier_path_dirs = UseTierPathDirs::kFalse);
+      SkipVectorIndexFlush skip_vector_index_flush = SkipVectorIndexFlush::kFalse);
 
   // Returns the location of the last rocksdb checkpoint. Used for tests only.
   std::string TEST_LastRocksDBCheckpointDir() { return TEST_last_rocksdb_checkpoint_dir_; }

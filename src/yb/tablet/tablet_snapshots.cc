@@ -511,9 +511,7 @@ Status TabletSnapshots::Create(const CreateSnapshotData& data) {
 
   // Note: checkpoint::CreateCheckpoint() calls DisableFileDeletions()/EnableFileDeletions()
   //       for the RocksDB object.
-  s = CreateCheckpoint(
-      tmp_snapshot_dir, CreateCheckpointIn::kSubDir, UseTryLock::kFalse,
-      SkipVectorIndexFlush::kFalse, UseTierPathDirs::kTrue);
+  s = CreateCheckpoint(tmp_snapshot_dir, UseTierPathDirs::kTrue);
   if (PREDICT_FALSE(!s.ok())) {
     LOG_WITH_PREFIX(WARNING) << "Cannot create RocksDB checkpoint: " << s;
     return s.CloneAndPrepend("Cannot create RocksDB checkpoint");
@@ -889,13 +887,7 @@ Status TabletSnapshots::RestoreCheckpoint(
     rocksdb::Options rocksdb_options;
     tablet().InitRocksDBOptions(
         &rocksdb_options, LogPrefix(), docdb::StorageDbType::kRegular);
-    if (tier_paths.size() > 1) {
-      rocksdb_options.db_paths.clear();
-      for (const auto& tier_path : tier_paths) {
-        rocksdb_options.db_paths.emplace_back(
-            tier_path.path, std::numeric_limits<uint64_t>::max());
-      }
-    }
+    metadata().SetTierDbPaths(&rocksdb_options);
     docdb::RocksDBPatcher patcher(db_dir, rocksdb_options);
 
     RETURN_NOT_OK(patcher.Load());
@@ -1444,9 +1436,9 @@ Status TabletSnapshots::Delete(const SnapshotOperation& operation) {
 }
 
 Status TabletSnapshots::CreateCheckpoint(
-    const std::string& dir, CreateCheckpointIn create_checkpoint_in,
-    TabletSnapshots::UseTryLock use_try_lock, SkipVectorIndexFlush skip_vector_index_flush,
-    UseTierPathDirs use_tier_path_dirs) {
+    const std::string& dir, UseTierPathDirs use_tier_path_dirs,
+    CreateCheckpointIn create_checkpoint_in, TabletSnapshots::UseTryLock use_try_lock,
+    SkipVectorIndexFlush skip_vector_index_flush) {
   ScopedRWOperation scoped_read_operation(&pending_op_counter_blocking_rocksdb_shutdown_start());
   RETURN_NOT_OK(scoped_read_operation);
 

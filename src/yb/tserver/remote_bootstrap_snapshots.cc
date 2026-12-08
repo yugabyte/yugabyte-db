@@ -13,6 +13,7 @@
 
 #include "yb/tserver/remote_bootstrap_snapshots.h"
 
+#include <algorithm>
 #include <unordered_set>
 
 #include "yb/fs/fs_manager.h"
@@ -101,12 +102,14 @@ Status RemoteBootstrapSnapshotsComponent::DownloadInto(
 
   // Used to skip snapshot files from a failed download in a previous iteration of the loop.
   std::unordered_set<SnapshotId> failed_snapshot_ids;
+  bool found_snapshot_file = false;
   for (auto const& file_pb : kv_store.snapshot_files()) {
     // If we specified a snapshot_id, we should only download files relevant to the given snapshot.
     // Otherwise, download all snapshot files.
     if (snapshot_id != nullptr && *snapshot_id != file_pb.snapshot_id()) {
       continue;
     }
+    found_snapshot_file = true;
 
     // If we specified a snapshot directory to download the files into, otherwise use the file's
     // snapshot id.
@@ -122,6 +125,12 @@ Status RemoteBootstrapSnapshotsComponent::DownloadInto(
   // to download.
   if (snapshot_id != nullptr && !failed_snapshot_ids.empty()) {
     return STATUS(InternalError, "Failed to download all files for snapshot", *snapshot_id);
+  }
+  // A snapshot always has files. The source lists none for a snapshot it does not have, and for
+  // one it cannot send, see RemoteBootstrapSnapshotsSource::Init. Without this the RFT flow would
+  // report a transfer that got nothing as done.
+  if (snapshot_id != nullptr && !found_snapshot_file) {
+    return STATUS(NotFound, "Source has no files to send for snapshot", *snapshot_id);
   }
 
   return Status::OK();
@@ -195,15 +204,19 @@ Status RemoteBootstrapSnapshotsSource::Init() {
     }
 
     // TODO(tiered_storage): send the SST files a snapshot keeps on the other tier paths, see
-    // RaftGroupMetadata::TierPathDirs. Until then fail rather than send a part of the snapshot.
+    // RaftGroupMetadata::TierPathDirs. Until then such a snapshot is left out rather than sent in
+    // part. It does not fail the session: a replica runs without the snapshot, as it does after
+    // a snapshot download that failed (#4745), and a transfer of that very snapshot fails in
+    // RemoteBootstrapSnapshotsComponent::DownloadInto, which gets no file for it.
     const auto tier_path_dirs = metadata->TierPathDirs(snapshot_dir);
-    for (size_t i = 1; i < tier_path_dirs.size(); ++i) {
-      const auto& tier_path_dir = tier_path_dirs[i];
-      SCHECK(
-          tier_path_dir.empty() || !metadata->fs_manager()->env()->FileExists(tier_path_dir),
-          IllegalState,
-          Format("Remote bootstrap of snapshot $0 is not supported: it has SST files in $1",
-                 snapshot_dir, tier_path_dir));
+    const auto tier_path_dir_it = std::find_if(
+        tier_path_dirs.begin() + 1, tier_path_dirs.end(), [&metadata](const std::string& dir) {
+          return !dir.empty() && metadata->fs_manager()->env()->FileExists(dir);
+        });
+    if (tier_path_dir_it != tier_path_dirs.end()) {
+      LOG(WARNING) << "Not sending snapshot " << snapshot_dir << ": it has SST files in "
+                   << *tier_path_dir_it << ", which remote bootstrap does not send yet";
+      continue;
     }
 
     RETURN_NOT_OK(AddDirToSnapshotFiles(
