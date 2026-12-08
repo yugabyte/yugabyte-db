@@ -53,8 +53,9 @@ DEFINE_NON_RUNTIME_int32(ysql_tablespace_info_refresh_secs, 30,
 
 DEFINE_RUNTIME_int32(ysql_ddl_post_processing_failed_verification_retry_secs, 300,
     "Frequency in seconds at which the master leader will re-trigger DDL verification for "
-    "YSQL DDL transactions in kDdlPostProcessingFailed state. A value of -1 disables this "
-    "background task.");
+    "YSQL DDL transactions in kDdlPostProcessingFailed state. Every fifth time, it also "
+    "re-triggers DDL verification for the tables that YSQL DDL transactions have marked. A "
+    "value of -1 disables this background task.");
 
 DECLARE_bool(create_initial_sys_catalog_snapshot);
 DECLARE_bool(enable_ysql);
@@ -744,6 +745,10 @@ void YsqlManager::RetriggerDdlPostProcessingFailedVerificationPeriodically() {
   }
 
   catalog_manager_.TriggerDdlVerificationForPostProcessingFailedTxns(epoch);
+  // Scanning all tables costs more, so do it less often.
+  if (++ddl_verification_retrigger_runs_ % 5 == 0) {
+    catalog_manager_.TriggerDdlVerificationForMarkedTables(epoch);
+  }
 
   ScheduleDdlPostProcessingFailedVerificationRetriggerTask();
 }

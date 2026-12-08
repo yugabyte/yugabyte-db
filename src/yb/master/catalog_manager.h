@@ -573,13 +573,12 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   // If YsqlDdlVerificationState already exists for 'txn', update it by adding an entry for 'table'.
   // Otherwise, create a new YsqlDdlVerificationState for 'txn' with an entry for 'table'.
-  // Returns true if a new YsqlDdlVerificationState was created. Otherwise sets txn_state, if given,
-  // to the outcome of txn known to the existing YsqlDdlVerificationState.
+  // Returns true if a new YsqlDdlVerificationState was created.
   bool CreateOrUpdateDdlTxnVerificationState(
-      const TableInfoPtr& table, const TransactionMetadata& txn, TxnState* txn_state = nullptr)
+      const TableInfoPtr& table, const TransactionMetadata& txn)
       EXCLUDES(ddl_txn_verifier_mutex_);
 
-  // Fails if the DDL verifier already knows whether txn committed or aborted.
+  // Fails if the DDL verifier already knows the outcome of txn.
   Status CheckDdlTxnOutcomeUnknown(const TransactionMetadata& txn)
       EXCLUDES(ddl_txn_verifier_mutex_);
 
@@ -683,9 +682,10 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       EXCLUDES(ddl_txn_verifier_mutex_);
 
   Status TriggerDdlVerificationIfNeeded(const TransactionMetadata& txn, const LeaderEpoch& epoch);
-  // Like the above for the transaction txn that table is marked by. If the verifier has no state
-  // for txn, schedules the verification of txn for table instead, so that a mark left behind gets
-  // cleared. The caller must hold a lock on table.
+  // Like the above for the transaction txn that table is marked by, so that a mark left behind gets
+  // cleared: if the verifier has no state for txn, schedules the verification of txn for table, and
+  // if the verifier is post-processing txn, processes the tables of txn again. The caller must hold
+  // a lock on table.
   Status TriggerDdlVerificationIfNeeded(
       const TableInfoPtr& table, const TransactionMetadata& txn, const LeaderEpoch& epoch)
       EXCLUDES(ddl_txn_verifier_mutex_);
@@ -695,6 +695,10 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // Invokes TriggerDdlVerificationIfNeeded for each DDL transaction whose verification state is
   // kDdlPostProcessingFailed.
   void TriggerDdlVerificationForPostProcessingFailedTxns(const LeaderEpoch& epoch);
+
+  // Invokes the above TriggerDdlVerificationIfNeeded for each table marked by a DDL transaction.
+  void TriggerDdlVerificationForMarkedTables(const LeaderEpoch& epoch)
+      EXCLUDES(ddl_txn_verifier_mutex_);
 
   // Test-only: current YsqlDdlVerificationState for txn, or nullopt if not in the verifier map.
   std::optional<YsqlDdlVerificationState> TEST_GetYsqlDdlVerificationState(

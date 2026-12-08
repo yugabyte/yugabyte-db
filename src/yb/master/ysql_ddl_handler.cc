@@ -113,8 +113,7 @@ Status CatalogManager::ScheduleYsqlTxnVerification(
     const TableInfoPtr& table, const TransactionMetadata& txn,
     const LeaderEpoch& epoch) {
 
-  TxnState txn_state = TxnState::kUnknown;
-  bool new_transaction = CreateOrUpdateDdlTxnVerificationState(table, txn, &txn_state);
+  bool new_transaction = CreateOrUpdateDdlTxnVerificationState(table, txn);
 
   if (FLAGS_TEST_disable_ysql_ddl_txn_verification) {
     LOG(INFO) << "Skip scheduling table " << table->ToString() << " for transaction verification "
@@ -125,27 +124,11 @@ Status CatalogManager::ScheduleYsqlTxnVerification(
   if (new_transaction) {
     return ScheduleVerifyTransaction(table, txn, epoch);
   }
-
-  if (txn_state == TxnState::kCommitted || txn_state == TxnState::kAborted) {
-    // The outcome of txn became known after the request that changed this table passed
-    // CheckDdlTxnOutcomeUnknown, so the verifier may have processed the tables of txn without this
-    // one. Process them again so that this table is rolled back or forward too.
-    LOG(INFO) << "Transaction " << txn << " is already " << txn_state << ", processing table "
-              << table->ToString() << " again";
-    return background_tasks_thread_pool_->SubmitFunc(
-        [this, table, pb_txn_id = txn.transaction_id.AsSlice().ToBuffer(),
-         is_committed = txn_state == TxnState::kCommitted, epoch]() {
-          WARN_NOT_OK(
-              YsqlDdlTxnCompleteCallback(
-                  table, pb_txn_id, is_committed, epoch, "ScheduleYsqlTxnVerification"),
-              Format("YsqlDdlTxnCompleteCallback failed, table: $0", table->id()));
-        });
-  }
   return Status::OK();
 }
 
 bool CatalogManager::CreateOrUpdateDdlTxnVerificationState(
-    const TableInfoPtr& table, const TransactionMetadata& txn, TxnState* txn_state) {
+    const TableInfoPtr& table, const TransactionMetadata& txn) {
   LockGuard lock(ddl_txn_verifier_mutex_);
   auto state = FindOrNull(ysql_ddl_txn_verfication_state_map_, txn.transaction_id);
   if (state) {
@@ -161,9 +144,6 @@ bool CatalogManager::CreateOrUpdateDdlTxnVerificationState(
     if (std::none_of(state->tables.begin(), state->tables.end(),
                      [&table](const TableInfoPtr& t) { return t->id() == table->id(); })) {
       state->tables.push_back(table);
-    }
-    if (txn_state) {
-      *txn_state = state->txn_state;
     }
     return false;
   }
@@ -1040,8 +1020,7 @@ void CatalogManager::RemoveDdlRollbackToSubTxnState(const TableId& table_id, Tra
 Status CatalogManager::CheckDdlTxnOutcomeUnknown(const TransactionMetadata& txn) {
   LockGuard lock(ddl_txn_verifier_mutex_);
   const auto* verifier_state = FindOrNull(ysql_ddl_txn_verfication_state_map_, txn.transaction_id);
-  if (verifier_state && (verifier_state->txn_state == TxnState::kCommitted ||
-                         verifier_state->txn_state == TxnState::kAborted)) {
+  if (verifier_state && verifier_state->txn_state != TxnState::kUnknown) {
     return STATUS_FORMAT(
         IllegalState, "DDL transaction $0 is already $1, its DDL verification is in progress",
         txn.transaction_id, verifier_state->txn_state);
@@ -1051,10 +1030,35 @@ Status CatalogManager::CheckDdlTxnOutcomeUnknown(const TransactionMetadata& txn)
 
 Status CatalogManager::TriggerDdlVerificationIfNeeded(
     const TableInfoPtr& table, const TransactionMetadata& txn, const LeaderEpoch& epoch) {
-  bool has_verifier_state;
+  bool has_verifier_state = false;
+  std::optional<TxnState> post_processing_txn_state;
   {
     LockGuard lock(ddl_txn_verifier_mutex_);
-    has_verifier_state = ysql_ddl_txn_verfication_state_map_.contains(txn.transaction_id);
+    const auto* verifier_state =
+        FindOrNull(ysql_ddl_txn_verfication_state_map_, txn.transaction_id);
+    if (verifier_state) {
+      has_verifier_state = true;
+      if (verifier_state->state == YsqlDdlVerificationState::kDdlPostProcessing) {
+        post_processing_txn_state = verifier_state->txn_state;
+      }
+    }
+  }
+
+  if (post_processing_txn_state && !FLAGS_TEST_disable_ysql_ddl_txn_verification) {
+    // The table may have been added to the transaction after the verifier took the tables to
+    // process. Process the tables of the transaction again: the ones already processed are
+    // skipped.
+    std::optional<bool> is_committed;
+    if (*post_processing_txn_state != TxnState::kNoChange) {
+      is_committed = *post_processing_txn_state == TxnState::kCommitted;
+    }
+    return background_tasks_thread_pool_->SubmitFunc(
+        [this, table, pb_txn_id = txn.transaction_id.AsSlice().ToBuffer(), is_committed, epoch]() {
+          WARN_NOT_OK(
+              YsqlDdlTxnCompleteCallback(
+                  table, pb_txn_id, is_committed, epoch, "TriggerDdlVerificationIfNeeded"),
+              Format("YsqlDdlTxnCompleteCallback failed, table: $0", table->id()));
+        });
   }
 
   if (has_verifier_state) {
@@ -1216,6 +1220,30 @@ void CatalogManager::TriggerDdlVerificationForPostProcessingFailedTxns(const Lea
         TriggerDdlVerificationIfNeeded(txn_meta, epoch),
         Format(
             "Failed to re-trigger DDL verification for transaction $0", txn_meta.transaction_id));
+  }
+}
+
+void CatalogManager::TriggerDdlVerificationForMarkedTables(const LeaderEpoch& epoch) {
+  for (const auto& table : GetTables(GetTablesMode::kRunning)) {
+    if (table->GetTableType() != PGSQL_TABLE_TYPE ||
+        !table->LockForRead()->has_ysql_ddl_txn_verifier_state()) {
+      continue;
+    }
+    // TriggerDdlVerificationIfNeeded needs a lock on the table, and must not take a read lock
+    // again from under a read lock.
+    auto l = table->LockForWrite();
+    if (!l->has_ysql_ddl_txn_verifier_state()) {
+      continue;
+    }
+    auto txn = TransactionMetadata::FromPB(l->pb.transaction());
+    if (!txn.ok()) {
+      LOG(WARNING) << "Invalid DDL transaction on table " << table->ToString() << ": "
+                   << txn.status();
+      continue;
+    }
+    WARN_NOT_OK(
+        TriggerDdlVerificationIfNeeded(table, *txn, epoch),
+        Format("Failed to trigger DDL verification for table $0", table->ToString()));
   }
 }
 

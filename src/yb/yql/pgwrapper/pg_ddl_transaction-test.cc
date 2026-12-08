@@ -579,6 +579,39 @@ TEST_F(PgDdlTransactionMiniClusterTest, DdlOnTableMarkedByUntrackedTxn) {
   ASSERT_OK(conn2.Execute("ALTER TABLE t ADD COLUMN a INT"));
 }
 
+// The background retry also clears a mark left by a DDL transaction that the verifier does not
+// track, when no other DDL comes to the table (#39702).
+TEST_F(PgDdlTransactionMiniClusterTest, BackgroundRetryClearsUntrackedMark) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_ddl_transaction_wait_for_ddl_verification) = false;
+  auto client = ASSERT_RESULT(cluster_->CreateClient());
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY)"));
+  const auto table_id = ASSERT_RESULT(GetTableIdByTableName(client.get(), kDatabase, "t"));
+  auto& catalog_manager = ASSERT_RESULT(cluster_->GetLeaderMiniMaster())->catalog_manager_impl();
+  auto table = catalog_manager.GetTableInfo(table_id);
+  auto wait_for_no_mark = [&table](const std::string& description) {
+    return LoggedWaitFor(
+        [&table]() { return !table->LockForRead()->has_ysql_ddl_txn_verifier_state(); },
+        MonoDelta::FromSeconds(60) * kTimeMultiplier, description);
+  };
+  ASSERT_OK(wait_for_no_mark("Wait for the CREATE TABLE verification to finish"));
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t ADD COLUMN a INT"));
+  const auto txn =
+      ASSERT_RESULT(TransactionMetadata::FromPB(table->LockForRead()->pb.transaction()));
+  // Make the verifier forget the transaction while t is still marked by it.
+  catalog_manager.RemoveDdlTransactionState(table_id, {txn.transaction_id});
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+  ASSERT_TRUE(table->LockForRead()->has_ysql_ddl_txn_verifier_state());
+
+  // Untracked marks are looked for on every fifth retry.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_ddl_post_processing_failed_verification_retry_secs) = 1;
+  ASSERT_OK(wait_for_no_mark("Wait for the background retry to clear the mark on t"));
+  // The rollback removed column a from the DocDB schema.
+  ASSERT_OK(conn.Execute("ALTER TABLE t ADD COLUMN a INT"));
+}
+
 TEST_F(PgDdlTransactionTest, TestRenameIndexAndTruncateInTxn) {
   auto conn = ASSERT_RESULT(Connect());
 
