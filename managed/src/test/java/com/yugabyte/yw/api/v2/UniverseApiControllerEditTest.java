@@ -69,6 +69,7 @@ import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
+import com.yugabyte.yw.forms.ITaskParams;
 import com.yugabyte.yw.forms.UniverseConfigureTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
@@ -1460,6 +1461,41 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
             .getClusterByUuid(addTask.getResourceUuid())
             .userIntent
             .isManagedLoadBalancerEnabled());
+  }
+
+  @Test
+  public void testAddReadReplicaRunOnlyPrechecks() throws ApiException {
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.ReadOnlyClusterCreate);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseConfigureTaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+
+    new UniverseApi()
+        .addCluster(customer.getUuid(), universeUuid, getReadReplicaClusterAddSpec(), true);
+
+    ArgumentCaptor<UniverseConfigureTaskParams> captor =
+        ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.ReadOnlyClusterCreate), captor.capture());
+    assertTrue(captor.getValue().isRunOnlyPrechecks());
+  }
+
+  @Test
+  public void testAddReadReplicaRunOnlyPrechecksRejectedForKubernetes() {
+    Universe k8sUniverse = setupKubernetesUniverseInDB();
+
+    ApiException e =
+        assertThrows(
+            ApiException.class,
+            () ->
+                new UniverseApi()
+                    .addCluster(
+                        customer.getUuid(),
+                        k8sUniverse.getUniverseUUID(),
+                        getReadReplicaClusterAddSpec(),
+                        true));
+    assertEquals(400, e.getCode());
+    assertThat(e.getResponseBody(), containsString("run_only_prechecks"));
+    verify(mockCommissioner, never())
+        .submit(eq(TaskType.ReadOnlyKubernetesClusterCreate), any(ITaskParams.class));
   }
 
   @Test

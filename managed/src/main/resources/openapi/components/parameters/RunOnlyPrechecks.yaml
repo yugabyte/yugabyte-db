@@ -7,3 +7,4 @@ required: false
 schema:
   type: boolean
   default: false
+x-yba-api-added-optional-param: true

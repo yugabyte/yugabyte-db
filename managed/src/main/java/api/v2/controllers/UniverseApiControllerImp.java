@@ -148,8 +148,13 @@ public class UniverseApiControllerImp extends UniverseApiControllerImpInterface 
 
   @Override
   public YBATask addCluster(
-      Request request, UUID cUUID, UUID uniUUID, ClusterAddSpec clusterAddSpec) throws Exception {
-    return universeHandler.addCluster(request, cUUID, uniUUID, clusterAddSpec);
+      Request request,
+      UUID cUUID,
+      UUID uniUUID,
+      ClusterAddSpec clusterAddSpec,
+      Boolean runOnlyPrechecks)
+      throws Exception {
+    return universeHandler.addCluster(request, cUUID, uniUUID, clusterAddSpec, runOnlyPrechecks);
   }
 
   @Override
@@ -204,9 +209,14 @@ public class UniverseApiControllerImp extends UniverseApiControllerImpInterface 
 
   @Override
   public YBATask finalizeSoftwareUpgrade(
-      Request request, UUID cUUID, UUID uniUUID, UniverseSoftwareUpgradeFinalize finalizeInfo)
+      Request request,
+      UUID cUUID,
+      UUID uniUUID,
+      Boolean runOnlyPrechecks,
+      UniverseSoftwareUpgradeFinalize finalizeInfo)
       throws Exception {
-    return universeUpgradeHandler.finalizeSoftwareUpgrade(request, cUUID, uniUUID, finalizeInfo);
+    return universeUpgradeHandler.finalizeSoftwareUpgrade(
+        request, cUUID, uniUUID, finalizeInfo, runOnlyPrechecks);
   }
 
   @Override
@@ -501,11 +511,7 @@ public class UniverseApiControllerImp extends UniverseApiControllerImpInterface 
 
   @Override
   public YBATask resizeNodes(
-      Request request,
-      UUID cUUID,
-      UUID uniUUID,
-      UniverseResizeNodes spec,
-      Boolean runOnlyPrechecks)
+      Request request, UUID cUUID, UUID uniUUID, UniverseResizeNodes spec, Boolean runOnlyPrechecks)
       throws Exception {
     return universeUpgradeHandler.resizeNodes(request, cUUID, uniUUID, spec, runOnlyPrechecks);
   }
