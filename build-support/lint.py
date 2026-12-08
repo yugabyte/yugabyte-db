@@ -330,7 +330,14 @@ _PERL_NAMED_GROUP = re.compile(r"(?<!\\)((?:\\\\)*)\(\?<([A-Za-z_]\w*)>")
 def _parse_perl_regex(raw_regex: str) -> re.Pattern:
     """Convert a Perl-style ``/pattern/flags`` string (as used in .lint) into a Python pattern."""
     delim = raw_regex[0]
-    end = raw_regex.rfind(delim)
+    # Like arcanist (PHP's preg_match), end the pattern at the first unescaped delimiter, even
+    # inside [...].  Ending it at a later delimiter would let a regex that arcanist rejects with
+    # "Unknown modifier" compile here.
+    end = 1
+    while end < len(raw_regex) and raw_regex[end] != delim:
+        end += 2 if raw_regex[end] == "\\" else 1
+    if end >= len(raw_regex):
+        raise ValueError(f"no ending delimiter {delim!r} in {raw_regex!r}")
     # arcanist (PHP/PCRE) accepts both (?P<name>...) and (?<name>...); Python's re only accepts
     # the first, so rewrite the second.
     body = _PERL_NAMED_GROUP.sub(r"\1(?P<\2>", raw_regex[1:end])

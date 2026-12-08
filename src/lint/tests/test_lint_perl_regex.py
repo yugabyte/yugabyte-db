@@ -19,6 +19,7 @@ Run with `python3 -m pytest src/lint/tests/`.
 
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -60,6 +61,16 @@ def test_other_constructs_are_left_alone(body):
 def test_an_escaped_backslash_before_a_group_still_rewrites_the_group():
     # \\ is a literal backslash, so the ( after it opens a group.
     assert lint._parse_perl_regex(r"/\\(?<x>y)/").pattern == r"\\(?P<x>y)"
+
+
+def test_an_escaped_delimiter_stays_in_the_pattern():
+    assert lint._parse_perl_regex(r"/[a\/-]+/m").pattern == r"[a\/-]+"
+
+
+def test_an_unescaped_delimiter_ends_the_pattern_even_inside_a_class():
+    # As in PHP, the pattern is "[a", and "-]+/m" would be modifiers.
+    with pytest.raises(re.error):
+        lint._parse_perl_regex("/[a/-]+/m")
 
 
 def test_eslint_ui_regex_reads_eslint_stylish_output():
