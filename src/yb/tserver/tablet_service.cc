@@ -212,6 +212,10 @@ DEFINE_test_flag(bool, block_backfill_before_index_map, false,
     "If true, BackfillIndex will block right before looking up the index_map. "
     "Used to test the race between table drop and backfill to repro GH#29830.");
 
+DEFINE_test_flag(bool, fail_index_backfill_ordering_generation_update, false,
+    "Fail UpdateIndexBackfillOrderingGeneration RPCs, to exercise activation-failure handling "
+    "of SKIP_ALL unique-index backfill jobs.");
+
 DEFINE_RUNTIME_int32(index_backfill_wait_for_old_txns_ms, 0,
     "Index backfill needs to wait for transactions that started before the "
     "WRITE_AND_DELETE phase to commit or abort before choosing a time for "
@@ -801,6 +805,103 @@ void TabletServiceAdminImpl::SubmitChangeMetadataOnLeader(
       MakeRpcOperationCompletionCallback(std::move(*context), resp, server_->Clock()));
 
   // Submit the change metadata op. The RPC will be responded to asynchronously.
+  tablet.peer->Submit(std::move(operation), tablet.leader_term);
+}
+
+void TabletServiceAdminImpl::UpdateIndexBackfillOrderingGeneration(
+    const tablet::ChangeMetadataRequestPB* req, ChangeMetadataResponsePB* resp,
+    rpc::RpcContext context) {
+  if (!CheckUuidMatchOrRespond(
+          server_->tablet_manager(), "UpdateIndexBackfillOrderingGeneration", req, resp,
+          &context)) {
+    return;
+  }
+  DVLOG(3) << "Received UpdateIndexBackfillOrderingGeneration RPC: " << req->DebugString();
+
+  if (PREDICT_FALSE(FLAGS_TEST_fail_index_backfill_ordering_generation_update)) {
+    // OPERATION_NOT_SUPPORTED is in the task's no-retry set, so the failure reaches the
+    // backfill job immediately instead of after the retry budget.
+    SetupErrorAndRespond(
+        resp->mutable_error(),
+        STATUS(NotSupported, "TEST: failing ordering-generation update"),
+        TabletServerErrorPB::OPERATION_NOT_SUPPORTED, &context);
+    return;
+  }
+
+  server::UpdateClock(*req, server_->Clock());
+
+  // Leader-only, like BackfillDone: the operation must be Raft-replicated so every replica
+  // persists the generation.
+  auto tablet =
+      LookupLeaderTabletOrRespond(server_->tablet_peer_lookup(), req->tablet_id(), resp, &context);
+  if (!tablet) {
+    return;
+  }
+
+  // The record is one per tablet. Refuse here, before Raft, an activation that would displace
+  // another index's active generation (two SKIP_ALL builds sharing a colocated tablet, which
+  // eligibility excludes): apply cannot reject, so this is where the collision fails closed.
+  // A stale release for a different table is answered OK without an op -- it has nothing to
+  // release, and the generation it would have clobbered keeps protecting its owner.
+  const auto& generation_op = req->index_backfill_ordering_generation();
+  const auto current = tablet.tablet->metadata()->index_backfill_ordering_generation();
+  if (current.active && current.table_id != generation_op.table_id()) {
+    if (generation_op.activate()) {
+      SetupErrorAndRespond(
+          resp->mutable_error(),
+          STATUS_FORMAT(
+              IllegalState,
+              "Tablet $0 already holds an active index-backfill ordering generation for table $1; "
+              "cannot activate one for table $2",
+              req->tablet_id(), current.table_id, generation_op.table_id()),
+          TabletServerErrorPB::OPERATION_NOT_SUPPORTED, &context);
+      return;
+    }
+    LOG(INFO) << "Ignoring ordering-generation release for table " << generation_op.table_id()
+              << " on tablet " << req->tablet_id() << ": active generation belongs to table "
+              << current.table_id;
+    context.RespondSuccess();
+    return;
+  }
+
+  // An activation must carry the read time the backfill writes at: the tablet derives SKIP_ALL
+  // for a batch only when its external hybrid time equals the generation's, so a generation
+  // without one could never own a write, and re-activating an active generation at a different
+  // read time would describe one build's marked versions with another's window. A job resumed
+  // after master failover re-activates at the persisted read time, which passes.
+  if (generation_op.activate()) {
+    const auto backfill_read_ht = HybridTime::FromPB(generation_op.backfill_read_ht());
+    if (!backfill_read_ht.is_valid()) {
+      SetupErrorAndRespond(
+          resp->mutable_error(),
+          STATUS_FORMAT(
+              InvalidArgument,
+              "Index-backfill ordering generation activation for table $0 on tablet $1 carries "
+              "no backfill read time",
+              generation_op.table_id(), req->tablet_id()),
+          TabletServerErrorPB::OPERATION_NOT_SUPPORTED, &context);
+      return;
+    }
+    if (current.active && current.backfill_read_ht != backfill_read_ht) {
+      SetupErrorAndRespond(
+          resp->mutable_error(),
+          STATUS_FORMAT(
+              IllegalState,
+              "Tablet $0 already holds an active index-backfill ordering generation for table $1 "
+              "at read time $2; cannot re-activate it at read time $3",
+              req->tablet_id(), current.table_id, current.backfill_read_ht, backfill_read_ht),
+          TabletServerErrorPB::OPERATION_NOT_SUPPORTED, &context);
+      return;
+    }
+  }
+
+  auto operation = std::make_unique<ChangeMetadataOperation>(
+      tablet.tablet, tablet.peer->log());
+  operation->AllocateRequest(*req);
+
+  operation->set_completion_callback(
+      MakeRpcOperationCompletionCallback(std::move(context), resp, server_->Clock()));
+
   tablet.peer->Submit(std::move(operation), tablet.leader_term);
 }
 
