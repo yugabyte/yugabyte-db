@@ -2224,11 +2224,11 @@ CronBackgroundWorker(Datum main_arg)
 #endif
 
 	/* Prepare to execute the query. */
-	/* YB Note: Always read the latest entries in the catalog */
-	YbEnsureFreshCatalog();
 	SetCurrentStatementStartTimestamp();
 	debug_query_string = command;
 	pgstat_report_activity(STATE_RUNNING, command);
+	/* YB Note: Always read the latest entries in the catalog */
+	YbEnsureFreshCatalog();
 	StartTransactionCommand();
 	if (StatementTimeout > 0)
 		enable_timeout_after(STATEMENT_TIMEOUT, StatementTimeout);

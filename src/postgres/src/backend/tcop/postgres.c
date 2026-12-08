@@ -5423,7 +5423,7 @@ YbRefreshCacheBetweenStatements(uint64_t catalog_master_version, bool is_retry)
 	PG_END_TRY();
 }
 
-static void
+void
 YBCheckSharedCatalogCacheVersion()
 {
 	/*
