@@ -63,6 +63,7 @@ class SystemTablet : public tablet::AbstractTablet {
 
   Status HandlePgsqlReadRequest(const docdb::ReadOperationData& read_operation_data,
                                 bool is_explicit_request_read_time,
+                                const tablet::TableInfoPtr& table_info,
                                 const PgsqlReadRequestMsg& pgsql_read_request,
                                 const TransactionMetadataMsg& transaction_metadata,
                                 const SubTransactionMetadataMsg& subtransaction_metadata,
