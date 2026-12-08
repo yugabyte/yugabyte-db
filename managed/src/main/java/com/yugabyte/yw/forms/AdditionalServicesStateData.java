@@ -2,6 +2,8 @@
 
 package com.yugabyte.yw.forms;
 
+import com.yugabyte.yw.models.common.YbaApi;
+import com.yugabyte.yw.models.common.YbaApi.YbaApiVisibility;
 import io.swagger.annotations.ApiModel;
 import io.swagger.annotations.ApiModelProperty;
 import java.util.Map;
@@ -53,6 +55,7 @@ public class AdditionalServicesStateData {
   @ApiModelProperty(
       value = "YbaApi Internal. Earlyoom was disabled by the user",
       accessMode = ApiModelProperty.AccessMode.READ_ONLY)
+  @YbaApi(visibility = YbaApiVisibility.INTERNAL, sinceYBAVersion = "2026.2.0.0")
   private boolean earlyoomDisabledByUser;
 
   @ApiModelProperty("Configuration per provider")
