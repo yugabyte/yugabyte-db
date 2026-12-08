@@ -111,7 +111,10 @@ public class TestPgPasswordValidity extends BasePgSQLTest {
     }
 
     Map<Path, byte[]> saved = rewriteConfigFiles(text -> text + "yb_password_validity = '20d'\n");
-    try (Connection admin = getConnectionBuilder().withUser("pv_reload_admin").connect();
+    // Bypass the connection manager: the session must stay on one backend across the reloads, or a
+    // pooled backend that missed the first reload never sees its value.
+    try (Connection admin = getConnectionBuilder().withUser("pv_reload_admin")
+             .withConnectionEndpoint(ConnectionEndpoint.POSTGRES).connect();
          Statement adminStmt = admin.createStatement();
          Statement stmt = connection.createStatement()) {
       reloadConfigFiles();
