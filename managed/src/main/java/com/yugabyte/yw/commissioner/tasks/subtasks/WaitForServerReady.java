@@ -77,7 +77,6 @@ public class WaitForServerReady extends ServerSubTaskBase {
     }
 
     boolean isStalled() {
-      Duration elapsed = stopwatch.elapsed();
       return stallTimeout.compareTo(Duration.ZERO) > 0
           && sinceProgress().compareTo(stallTimeout) > 0;
     }
