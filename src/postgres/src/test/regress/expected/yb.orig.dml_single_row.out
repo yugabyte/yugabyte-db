@@ -4624,11 +4624,26 @@ UPDATE sr_ret_gen SET a = 2, b = 3 WHERE k = 1 RETURNING g, sr_ret_gen;
 CREATE TABLE sr_ret_big (k int PRIMARY KEY, v int, doc jsonb);
 INSERT INTO sr_ret_big VALUES (1, 0,
 	jsonb_build_object('x', repeat(md5('x'), 31250)));  -- 1 MB json, i.e. '{"x": "9dd4.....67a6"}'
+EXPLAIN (COSTS OFF) UPDATE sr_ret_big SET v = 1 WHERE k = 1 RETURNING md5(doc::text), length(doc::text);
+       QUERY PLAN        
+-------------------------
+ Update on sr_ret_big
+   ->  Result sr_ret_big
+(2 rows)
+
 UPDATE sr_ret_big SET v = 1 WHERE k = 1 RETURNING md5(doc::text), length(doc::text);
                md5                | length  
 ----------------------------------+---------
  71fb5a9dbe32904c4ba08fdfb9d0b999 | 1000009
 (1 row)
+
+EXPLAIN (COSTS OFF) UPDATE sr_ret_big SET doc = jsonb_build_object('x', repeat(md5('y'), 31250)) WHERE k = 1
+	RETURNING md5(doc::text);
+       QUERY PLAN        
+-------------------------
+ Update on sr_ret_big
+   ->  Result sr_ret_big
+(2 rows)
 
 UPDATE sr_ret_big SET doc = jsonb_build_object('x', repeat(md5('y'), 31250)) WHERE k = 1
 	RETURNING md5(doc::text);
@@ -4646,6 +4661,13 @@ SELECT md5(doc::text) FROM sr_ret_big;
 -- An unconstrained numeric SET value: DocDB stores 1.50 as 1.5 (GH#29099).
 CREATE TABLE sr_ret_numv (k int PRIMARY KEY, n numeric);
 INSERT INTO sr_ret_numv VALUES (1, 0);
+EXPLAIN (COSTS OFF) UPDATE sr_ret_numv SET n = 1.50 WHERE k = 1 RETURNING n;
+        QUERY PLAN        
+--------------------------
+ Update on sr_ret_numv
+   ->  Result sr_ret_numv
+(2 rows)
+
 UPDATE sr_ret_numv SET n = 1.50 WHERE k = 1 RETURNING n;
   n  
 -----
@@ -4677,7 +4699,7 @@ UPDATE sr_ret_trg SET v = 1 WHERE k = 1 RETURNING sr_ret_trg;
  (1,1,6)
 (1 row)
 
--- A row security policy with only WITH CHECK, which runs before the write.
+-- A row security policy, whose WITH CHECK runs before the write.
 CREATE TABLE sr_ret_rls (k int PRIMARY KEY, v int, w int);
 INSERT INTO sr_ret_rls VALUES (1, 0, 6);
 ALTER TABLE sr_ret_rls ENABLE ROW LEVEL SECURITY;
@@ -4814,6 +4836,13 @@ CALL check_fast_path_txn('UPDATE sr_ret_v42 SET v = 3 WHERE k = 1 RETURNING note
 -- A view column that is the table's whole row.
 CREATE VIEW sr_ret_v42r WITH (check_option = cascaded) AS
 	SELECT k, v, sr_ret_vt AS r FROM sr_ret_vt WHERE tenant = 42;
+EXPLAIN (COSTS OFF) UPDATE sr_ret_v42r SET v = 4 WHERE k = 1 RETURNING r;
+       QUERY PLAN       
+------------------------
+ Update on sr_ret_vt
+   ->  Result sr_ret_vt
+(2 rows)
+
 UPDATE sr_ret_v42r SET v = 4 WHERE k = 1 RETURNING r;
      r      
 ------------
@@ -4854,6 +4883,13 @@ UPDATE sr_ret_vn_local SET v = 6 RETURNING note;
 ------
  n
 (1 row)
+
+EXPLAIN (COSTS OFF) UPDATE sr_ret_vn_cascaded SET v = 7 RETURNING note;
+       QUERY PLAN       
+------------------------
+ Update on sr_ret_vt
+   ->  Result sr_ret_vt
+(2 rows)
 
 UPDATE sr_ret_vn_cascaded SET v = 7 RETURNING note;
  note 

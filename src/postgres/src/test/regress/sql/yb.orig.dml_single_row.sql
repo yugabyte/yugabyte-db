@@ -1592,13 +1592,17 @@ UPDATE sr_ret_gen SET a = 2, b = 3 WHERE k = 1 RETURNING g, sr_ret_gen;
 CREATE TABLE sr_ret_big (k int PRIMARY KEY, v int, doc jsonb);
 INSERT INTO sr_ret_big VALUES (1, 0,
 	jsonb_build_object('x', repeat(md5('x'), 31250)));  -- 1 MB json, i.e. '{"x": "9dd4.....67a6"}'
+EXPLAIN (COSTS OFF) UPDATE sr_ret_big SET v = 1 WHERE k = 1 RETURNING md5(doc::text), length(doc::text);
 UPDATE sr_ret_big SET v = 1 WHERE k = 1 RETURNING md5(doc::text), length(doc::text);
+EXPLAIN (COSTS OFF) UPDATE sr_ret_big SET doc = jsonb_build_object('x', repeat(md5('y'), 31250)) WHERE k = 1
+	RETURNING md5(doc::text);
 UPDATE sr_ret_big SET doc = jsonb_build_object('x', repeat(md5('y'), 31250)) WHERE k = 1
 	RETURNING md5(doc::text);
 SELECT md5(doc::text) FROM sr_ret_big;
 -- An unconstrained numeric SET value: DocDB stores 1.50 as 1.5 (GH#29099).
 CREATE TABLE sr_ret_numv (k int PRIMARY KEY, n numeric);
 INSERT INTO sr_ret_numv VALUES (1, 0);
+EXPLAIN (COSTS OFF) UPDATE sr_ret_numv SET n = 1.50 WHERE k = 1 RETURNING n;
 UPDATE sr_ret_numv SET n = 1.50 WHERE k = 1 RETURNING n;
 SELECT n FROM sr_ret_numv;
 -- An AFTER STATEMENT trigger keeps the single-row path.
@@ -1609,7 +1613,7 @@ CREATE TRIGGER sr_ret_trg_t AFTER UPDATE ON sr_ret_trg FOR EACH STATEMENT
 	EXECUTE FUNCTION sr_ret_trg_fn();
 EXPLAIN (COSTS OFF) UPDATE sr_ret_trg SET v = 1 WHERE k = 1 RETURNING sr_ret_trg;
 UPDATE sr_ret_trg SET v = 1 WHERE k = 1 RETURNING sr_ret_trg;
--- A row security policy with only WITH CHECK, which runs before the write.
+-- A row security policy, whose WITH CHECK runs before the write.
 CREATE TABLE sr_ret_rls (k int PRIMARY KEY, v int, w int);
 INSERT INTO sr_ret_rls VALUES (1, 0, 6);
 ALTER TABLE sr_ret_rls ENABLE ROW LEVEL SECURITY;
@@ -1659,6 +1663,7 @@ CALL check_fast_path_txn('UPDATE sr_ret_v42 SET v = 3 WHERE k = 1 RETURNING note
 -- A view column that is the table's whole row.
 CREATE VIEW sr_ret_v42r WITH (check_option = cascaded) AS
 	SELECT k, v, sr_ret_vt AS r FROM sr_ret_vt WHERE tenant = 42;
+EXPLAIN (COSTS OFF) UPDATE sr_ret_v42r SET v = 4 WHERE k = 1 RETURNING r;
 UPDATE sr_ret_v42r SET v = 4 WHERE k = 1 RETURNING r;
 CREATE VIEW sr_ret_v42sb WITH (security_barrier, check_option = cascaded) AS
 	SELECT k, v, note FROM sr_ret_vt WHERE tenant = 42;
@@ -1673,6 +1678,7 @@ CREATE VIEW sr_ret_vn_cascaded WITH (check_option = cascaded) AS
 	SELECT * FROM sr_ret_vn WHERE k = 1;
 EXPLAIN (COSTS OFF) UPDATE sr_ret_vn_local SET v = 6 RETURNING note;
 UPDATE sr_ret_vn_local SET v = 6 RETURNING note;
+EXPLAIN (COSTS OFF) UPDATE sr_ret_vn_cascaded SET v = 7 RETURNING note;
 UPDATE sr_ret_vn_cascaded SET v = 7 RETURNING note;
 SELECT * FROM sr_ret_vt;
 
