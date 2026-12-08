@@ -325,18 +325,31 @@ TEST_F(TServerLeaderInfoHeartbeatDataProviderITest, LeaderInfoOnlyForLedTablets)
       [this]() -> Result<bool> {
         size_t leaders = 0;
         for (const auto& tablet_server : cluster_->mini_tablet_servers()) {
-          std::set<TabletId> hosted;
-          std::set<TabletId> led;
-          for (const auto& peer :
-               tablet_server->server()->tablet_manager()->GetTabletPeersWithTableId(
-                   test_table_id_)) {
-            hosted.insert(peer->tablet_id());
-            if (VERIFY_RESULT(peer->GetRaftConsensus())->role() == PeerRole::LEADER) {
-              led.insert(peer->tablet_id());
+          const auto peers = tablet_server->server()->tablet_manager()->GetTabletPeersWithTableId(
+              test_table_id_);
+          // The leader term of each tablet that this tserver leads.
+          const auto led_terms = [&peers]() -> Result<std::map<TabletId, int64_t>> {
+            std::map<TabletId, int64_t> result;
+            for (const auto& peer : peers) {
+              const auto term = VERIFY_RESULT(peer->GetRaftConsensus())->LeaderTerm();
+              if (term != OpId::kUnknownTerm) {
+                result.emplace(peer->tablet_id(), term);
+              }
             }
+            return result;
+          };
+          std::set<TabletId> hosted;
+          for (const auto& peer : peers) {
+            hosted.insert(peer->tablet_id());
+          }
+          const auto led = VERIFY_RESULT(led_terms());
+          const auto req = BuildRequest(tablet_server.get());
+          // The same leaders in the same terms: no leader change while the request was built.
+          if (VERIFY_RESULT(led_terms()) != led) {
+            return false;
           }
           std::set<TabletId> reported;
-          for (const auto& info : BuildRequest(tablet_server.get()).leader_info()) {
+          for (const auto& info : req.leader_info()) {
             if (!hosted.contains(info.tablet_id())) {
               continue;
             }
@@ -346,7 +359,7 @@ TEST_F(TServerLeaderInfoHeartbeatDataProviderITest, LeaderInfoOnlyForLedTablets)
             }
             reported.insert(info.tablet_id());
           }
-          if (reported != led) {
+          if (!std::ranges::equal(reported, led | std::views::keys)) {
             return false;
           }
           leaders += led.size();

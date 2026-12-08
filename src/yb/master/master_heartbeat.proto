@@ -269,6 +269,8 @@ message TSHeartbeatRequestPB {
 
   optional uint32 xcluster_config_version = 18;
 
+  // Sent only for the tablets that this tserver leads. The master must not depend on entries
+  // from non-leaders.
   repeated TabletLeaderMetricsPB leader_info = 19;
 
   repeated FullCompactionStatusPB full_compaction_statuses = 20;
