@@ -2897,3 +2897,73 @@ def test_a_wait_for_another_tasks_extraction_is_lock_wait_not_extraction(
 def test_an_archive_missing_on_the_spark_path_fails_the_task(worker: WorkerSide) -> None:
     with pytest.raises(IOError, match="Archive not found"):
         rts.initialize_remote_task(worker.conf, {})
+
+
+def make_zstd_the_workers_archive(worker: WorkerSide, tmp_path: Any) -> None:
+    tree = tmp_path / 'tree-on-the-driver'
+    yb_dist_tests.create_zstd_archive(['a-file'], worker.driver_archive, cwd=str(tree))
+    with open(worker.driver_archive, 'rb') as archive_file:
+        worker.conf.archive_sha256sum = hashlib.sha256(archive_file.read()).hexdigest()
+    shutil.copyfile(worker.driver_archive, worker.archive_path)
+
+
+@pytest.mark.skipif(shutil.which('flock') is None, reason="the untar script needs flock")
+@pytest.mark.skipif(shutil.which('zstd') is None, reason="needs the zstd program")
+def test_a_zstd_archive_is_recognized_and_extracted(worker: WorkerSide, tmp_path: Any) -> None:
+    make_zstd_the_workers_archive(worker, tmp_path)
+    setup_times = rts.initialize_remote_task(worker.conf, {})
+    assert setup_times.extracted
+    with open(os.path.join(worker.conf.yb_src_root, 'a-file')) as extracted_file:
+        assert extracted_file.read() == 'content'
+    assert worker.tree_sha() == worker.conf.archive_sha256sum
+
+
+@pytest.mark.skipif(shutil.which('flock') is None, reason="the untar script needs flock")
+@pytest.mark.skipif(shutil.which('zstd') is None, reason="needs the zstd program")
+@pytest.mark.skipif(os.path.exists('/usr/local/bin/zstd'),
+                    reason="the untar script looks in /usr/local/bin whatever PATH says")
+def test_a_zstd_archive_fails_the_task_on_a_worker_without_zstd(
+        monkeypatch: pytest.MonkeyPatch, worker: WorkerSide, tmp_path: Any, capfd: Any) -> None:
+    make_zstd_the_workers_archive(worker, tmp_path)
+    # A PATH with everything the untar script runs, except zstd.
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    for program in ('awk', 'bash', 'chmod', 'cp', 'flock', 'mkdir', 'mv', 'od', 'rm', 'sha256sum',
+                    'shasum', 'tar', 'tr'):
+        program_path = shutil.which(program)
+        if program_path is not None:
+            (bin_dir / program).symlink_to(program_path)
+    monkeypatch.setenv('PATH', str(bin_dir))
+    with pytest.raises(subprocess.CalledProcessError):
+        rts.initialize_remote_task(worker.conf, {})
+    assert "is compressed with zstd, which this host does not have" in capfd.readouterr().err
+    assert worker.tree_sha() is None
+
+
+@pytest.mark.parametrize('requested, has_zstd, expected', [
+    (None, True, False),
+    ('', True, False),
+    ('gzip', True, False),
+    ('zstd', True, True),
+    (' ZSTD ', True, True),
+    ('zstd', False, False),
+    ('lz4', True, False),
+])
+def test_zstd_is_used_only_when_asked_for_and_present(
+        monkeypatch: pytest.MonkeyPatch, requested: Optional[str], has_zstd: bool,
+        expected: bool) -> None:
+    if requested is None:
+        monkeypatch.delenv(yb_dist_tests.ARCHIVE_COMPRESSION_ENV_VAR, raising=False)
+    else:
+        monkeypatch.setenv(yb_dist_tests.ARCHIVE_COMPRESSION_ENV_VAR, requested)
+    monkeypatch.setattr(yb_dist_tests.shutil, 'which',
+                        lambda program: '/usr/bin/zstd' if has_zstd else None)
+    assert yb_dist_tests.use_zstd_for_archive() == expected
+
+
+@pytest.mark.skipif(shutil.which('zstd') is None, reason="needs the zstd program")
+def test_a_tar_failure_fails_the_zstd_archive(tmp_path: Any) -> None:
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        yb_dist_tests.create_zstd_archive(
+            ['no-such-file'], str(tmp_path / 'archive'), cwd=str(tmp_path))
+    assert error.value.cmd[0] == 'tar'
