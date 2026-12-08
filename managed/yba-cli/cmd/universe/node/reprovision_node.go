@@ -50,5 +50,4 @@ var reprovisionNodeCmd = &cobra.Command{
 
 func init() {
 	reprovisionNodeCmd.Flags().SortFlags = false
-	addForceFlag(reprovisionNodeCmd)
 }

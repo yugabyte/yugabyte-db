@@ -49,5 +49,4 @@ var replaceNodeCmd = &cobra.Command{
 
 func init() {
 	replaceNodeCmd.Flags().SortFlags = false
-	addForceFlag(replaceNodeCmd)
 }

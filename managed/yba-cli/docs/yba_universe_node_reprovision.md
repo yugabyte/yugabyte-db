@@ -20,8 +20,7 @@ yba universe node reprovision --name <universe-name> --node-name <node-name>
 ### Options
 
 ```
-  -f, --force   [Optional] Bypass the prompt for non-interactive usage.
-  -h, --help    help for reprovision
+  -h, --help   help for reprovision
 ```
 
 ### Options inherited from parent commands
