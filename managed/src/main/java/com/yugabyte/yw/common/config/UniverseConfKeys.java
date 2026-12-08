@@ -845,6 +845,16 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "Controls the max time for server to finish locally bootstrapping",
           ConfDataType.DurationType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Duration> waitForServerReadyStallTimeout =
+      new ConfKeyInfo<>(
+          "yb.checks.wait_for_server_ready.stall_timeout",
+          ScopeType.UNIVERSE,
+          "Wait for server ready stall timeout",
+          "Fail waiting for the server to be ready if the number of running tablets has not"
+              + " reached a new high for this long. Zero disables the check, leaving only the"
+              + " timeout.",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Long> checkMemoryTimeoutSecs =
       new ConfKeyInfo<>(
           "yb.dbmem.checks.timeout",
