@@ -4382,6 +4382,7 @@ typedef struct YbSubstituteContext
 	PlannerInfo *root;
 	Index		rti;
 	Index		target_rti;
+	bool		hash_only;		/* see yb_expr_hashes_only_vars */
 	bool		failed;			/* Set to true if any Var couldn't be
 								 * substituted */
 } YbSubstituteContext;
@@ -4408,7 +4409,8 @@ yb_substitute_ec_members_mutator(Node *node, void *context)
 		{
 			EquivalenceMember *ec_member = yb_find_ec_member_for_var(ctx->root, var,
 																	 ctx->rti,
-																	 ctx->target_rti);
+																	 ctx->target_rti,
+																	 ctx->hash_only);
 
 			if (ec_member != NULL)
 				return (Node *) yb_expr_as_var_type(ec_member->em_expr, var);
@@ -4437,6 +4439,7 @@ yb_try_substitute_ec_members(PlannerInfo *root, Expr *expr, Index rti,
 	context.root = root;
 	context.rti = rti;
 	context.target_rti = target_rti;
+	context.hash_only = yb_expr_hashes_only_vars(expr);
 	context.failed = false;
 
 	result = (Expr *) yb_substitute_ec_members_mutator((Node *) expr, &context);
@@ -4515,41 +4518,7 @@ yb_make_derived_restrictinfo(PlannerInfo *root, OpExpr *clause)
 static bool
 yb_expr_safe_to_derive(Expr *expr)
 {
-	if (expr == NULL)
-		return false;
-
-	/* The expression itself may be wrapped in a no-op cast. */
-	while (expr && IsA(expr, RelabelType))
-		expr = ((RelabelType *) expr)->arg;
-
-	if (IsA(expr, FuncExpr) &&
-		((FuncExpr *) expr)->funcid == F_YB_HASH_CODE)
-		return true;
-
-	/* yb_hash_code(...) % const */
-	if (IsA(expr, OpExpr))
-	{
-		OpExpr	   *op = (OpExpr *) expr;
-		Node	   *lhs;
-		Node	   *rhs;
-
-		/* int4 modulus operator oid */
-		if (op->opno != 530 || list_length(op->args) != 2)
-			return false;
-		lhs = (Node *) linitial(op->args);
-		rhs = (Node *) lsecond(op->args);
-		while (lhs && IsA(lhs, RelabelType))
-			lhs = (Node *) ((RelabelType *) lhs)->arg;
-		while (rhs && IsA(rhs, RelabelType))
-			rhs = (Node *) ((RelabelType *) rhs)->arg;
-		if (lhs && IsA(lhs, FuncExpr) &&
-			((FuncExpr *) lhs)->funcid == F_YB_HASH_CODE &&
-			rhs && IsA(rhs, Const) &&
-			!((Const *) rhs)->constisnull)
-			return true;
-	}
-
-	return false;
+	return yb_hash_code_of_expr(expr) != NULL;
 }
 
 /*

@@ -40,6 +40,7 @@
 #include "catalog/pg_opfamily.h"
 #include "commands/defrem.h"
 #include "parser/parse_coerce.h"
+#include "utils/fmgroids.h"
 
 
 static EquivalenceMember *make_eq_member(EquivalenceClass *ec,
@@ -4190,12 +4191,107 @@ yb_expr_as_var_type(Expr *expr, Var *var)
 }
 
 /*
+ * yb_hash_code_of_expr
+ *	  If expr is yb_hash_code(...) or yb_hash_code(...) % <non-null const>,
+ *	  possibly under no-op casts, return the yb_hash_code call; otherwise
+ *	  NULL.
+ */
+FuncExpr *
+yb_hash_code_of_expr(Expr *expr)
+{
+	while (expr && IsA(expr, RelabelType))
+		expr = ((RelabelType *) expr)->arg;
+
+	if (expr && IsA(expr, OpExpr))
+	{
+		OpExpr	   *op = (OpExpr *) expr;
+		Node	   *rhs;
+
+		/* int4 modulus operator oid */
+		if (op->opno != 530 || list_length(op->args) != 2)
+			return NULL;
+		rhs = (Node *) lsecond(op->args);
+		while (rhs && IsA(rhs, RelabelType))
+			rhs = (Node *) ((RelabelType *) rhs)->arg;
+		if (!rhs || !IsA(rhs, Const) || ((Const *) rhs)->constisnull)
+			return NULL;
+		expr = (Expr *) linitial(op->args);
+		while (expr && IsA(expr, RelabelType))
+			expr = ((RelabelType *) expr)->arg;
+	}
+
+	if (expr && IsA(expr, FuncExpr) &&
+		((FuncExpr *) expr)->funcid == F_YB_HASH_CODE)
+		return (FuncExpr *) expr;
+	return NULL;
+}
+
+/*
+ * yb_expr_hashes_only_vars
+ *	  True if expr is a yb_hash_code bucket whose arguments are all plain
+ *	  columns, so a column's value is seen only through yb_hash_code.
+ */
+bool
+yb_expr_hashes_only_vars(Expr *expr)
+{
+	FuncExpr   *hash = yb_hash_code_of_expr(expr);
+	ListCell   *lc;
+
+	if (hash == NULL)
+		return false;
+
+	foreach(lc, hash->args)
+	{
+		Node	   *arg = (Node *) lfirst(lc);
+
+		while (arg && IsA(arg, RelabelType))
+			arg = (Node *) ((RelabelType *) arg)->arg;
+		if (!arg || !IsA(arg, Var))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * yb_hash_code_normalizes
+ *	  True if yb_hash_code hashes equal values of the type identically,
+ *	  although the type has no equalimage.
+ *
+ * yb_hash_code hashes the DocDB key encoding (YBCAppendDatumToKey), which
+ * normalizes these types before encoding: numeric drops its display scale
+ * (YbDatumToDecimalText uses numeric_normalize), bpchar drops trailing spaces
+ * (YbDatumToBPChar), and every float NaN becomes one NaN (AppendToKey uses
+ * CanonicalizeFloat/CanonicalizeDouble).  The encoding keeps the sign of a
+ * float zero, so 0 and -0 still hash differently (GH#23815).  A bpchar under a
+ * nondeterministic collation can equal a value with other bytes, so it is not
+ * covered.
+ */
+static bool
+yb_hash_code_normalizes(Oid typid, Oid collation)
+{
+	switch (typid)
+	{
+		case NUMERICOID:
+		case FLOAT4OID:
+		case FLOAT8OID:
+			return true;
+		case BPCHAROID:
+			return !OidIsValid(collation) ||
+				get_collation_isdeterministic(collation);
+		default:
+			return false;
+	}
+}
+
+/*
  * yb_safe_to_substitute_for_var
  *	  True if a clause "var = expr" lets expr stand in for var inside an index
  *	  generation expression.
  *
  * opfamilies are the families of the equality operator that binds var to
- * expr, and collation is its collation.  The caller substitutes
+ * expr, and collation is its collation.  hash_only says that the generation
+ * expression sees var only as a yb_hash_code argument
+ * (yb_expr_hashes_only_vars).  The caller substitutes
  * yb_expr_as_var_type(expr, var).
  *
  * expr must be binary-coercible to var's type, or the generation expression
@@ -4210,12 +4306,14 @@ yb_expr_as_var_type(Expr *expr, Var *var)
  * support function certifies that for the equality of its own opfamily, so
  * the binding equality must belong to that family; a coarser user-defined
  * equality (say, on absolute value) would otherwise pass.  bpchar is
- * excluded even though its equalimage returns true: 'a' and 'a  ' compare
- * equal, but octet_length() tells them apart.
+ * excluded even where its equalimage returns true (before PG commit
+ * 18740523a4a removed it): 'a' and 'a  ' compare equal, but octet_length()
+ * tells them apart.  Under hash_only, a type that yb_hash_code normalizes is
+ * accepted without equalimage, since yb_hash_code is all that sees the value.
  */
 bool
 yb_safe_to_substitute_for_var(Expr *expr, Var *var, Oid collation,
-							  List *opfamilies)
+							  List *opfamilies, bool hash_only)
 {
 	Oid			exprtype = exprType((Node *) expr);
 	Oid			opclass;
@@ -4233,9 +4331,6 @@ yb_safe_to_substitute_for_var(Expr *expr, Var *var, Oid collation,
 			return false;
 	}
 
-	if (getBaseType(var->vartype) == BPCHAROID)
-		return false;
-
 	/*
 	 * The equalimage check of upstream eager aggregation
 	 * (create_grouping_expr_infos) and btree deduplication
@@ -4249,6 +4344,13 @@ yb_safe_to_substitute_for_var(Expr *expr, Var *var, Oid collation,
 
 	opfamily = get_opclass_family(opclass);
 	if (!list_member_oid(opfamilies, opfamily))
+		return false;
+
+	if (hash_only && yb_hash_code_normalizes(getBaseType(var->vartype),
+											 collation))
+		return true;
+
+	if (getBaseType(var->vartype) == BPCHAROID)
 		return false;
 
 	opcintype = get_opclass_input_type(opclass);
@@ -4268,10 +4370,12 @@ yb_safe_to_substitute_for_var(Expr *expr, Var *var, Oid collation,
  *   When target_rti != 0: looks for a var from target_rti in the same EC as var
  *   Prefers a member of var's type over an integer of another width, which
  *   yb_expr_as_var_type has to convert (and guard, when narrowing).
+ *   hash_only is passed to yb_safe_to_substitute_for_var.
  *   Returns NULL if no suitable substitution is found.
  */
 EquivalenceMember *
-yb_find_ec_member_for_var(PlannerInfo *root, Var *var, Index rti, Index target_rti)
+yb_find_ec_member_for_var(PlannerInfo *root, Var *var, Index rti, Index target_rti,
+						  bool hash_only)
 {
 	ListCell   *lc;
 
@@ -4310,7 +4414,8 @@ yb_find_ec_member_for_var(PlannerInfo *root, Var *var, Index rti, Index target_r
 			if (!candidate ||
 				!yb_safe_to_substitute_for_var(em->em_expr, var,
 											   ec->ec_collation,
-											   ec->ec_opfamilies))
+											   ec->ec_opfamilies,
+											   hash_only))
 				continue;
 
 			if (IsBinaryCoercible(exprType((Node *) em->em_expr), var->vartype))

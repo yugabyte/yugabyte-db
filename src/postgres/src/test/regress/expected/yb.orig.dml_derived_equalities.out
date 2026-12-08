@@ -2127,3 +2127,461 @@ EXPLAIN (COSTS OFF) /*+ IndexScan(xint_bk xint_bk_idx) */ WITH d AS (DELETE FROM
 (1 row)
 
 DROP TABLE xint_i2, xint_i4, xint_i8, xint_ref, xint_bk;
+-- Values of the column's type that are equal but not identical (GH#40556).
+-- The value must be identical to every stored value it equals, or the bucket
+-- expression can tell them apart.  The btree equalimage support function
+-- certifies that for a type's default equality; numeric, float, interval and
+-- jsonb lack it, and bpchar is excluded by name.  The one exception is a
+-- yb_hash_code bucket of plain columns: yb_hash_code hashes the DocDB key
+-- encoding, which drops numeric display scale and bpchar padding.
+SET enable_seqscan = off;
+-- Stored generated columns, as in the GH#36121 report.  An expression that
+-- sees numeric display scale (scale, a cast to text before hashing), interval
+-- units or a number inside jsonb does not derive, and every row is returned.
+-- :Q is the table and the value.
+CREATE TABLE same_num (id int PRIMARY KEY, k numeric,
+    g int GENERATED ALWAYS AS (scale(k)) STORED);
+CREATE TABLE same_numt (id int PRIMARY KEY, k numeric,
+    g int GENERATED ALWAYS AS (yb_hash_code(k::text) % 5) STORED);
+CREATE TABLE same_ivl (id int PRIMARY KEY, k interval,
+    g numeric GENERATED ALWAYS AS (extract(day FROM k)) STORED);
+CREATE TABLE same_jsb (id int PRIMARY KEY, k jsonb,
+    g text GENERATED ALWAYS AS (k::text) STORED);
+CREATE INDEX NONCONCURRENTLY ON same_num (g ASC);
+CREATE INDEX NONCONCURRENTLY ON same_numt (g ASC);
+CREATE INDEX NONCONCURRENTLY ON same_ivl (g ASC);
+CREATE INDEX NONCONCURRENTLY ON same_jsb (g ASC);
+INSERT INTO same_num VALUES (1, 1), (2, 1.0), (3, 1.00);
+INSERT INTO same_numt VALUES (1, 1), (2, 1.0), (3, 1.00);
+INSERT INTO same_ivl VALUES (1, '1 day'), (2, '24 hours');
+INSERT INTO same_jsb VALUES (1, '{"a": 1}'), (2, '{"a": 1.0}');
+ANALYZE same_num, same_numt, same_ivl, same_jsb;
+\set Q1 'same_num WHERE k = 1'
+\set Q2 'same_numt WHERE k = 1'
+\set Q3 'same_ivl WHERE k = ''1 day'''
+\set Q4 'same_jsb WHERE k = ''{"a": 1}'''
+\set query ':P SELECT id FROM :Q ORDER BY id;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) SELECT id FROM same_num WHERE k = 1 ORDER BY id;
+                 QUERY PLAN                 
+--------------------------------------------
+ Sort
+   Sort Key: id
+   ->  Seq Scan on same_num
+         Disabled: true
+         Storage Filter: (k = '1'::numeric)
+(5 rows)
+
+EXPLAIN (COSTS OFF) SELECT id FROM same_numt WHERE k = 1 ORDER BY id;
+                 QUERY PLAN                 
+--------------------------------------------
+ Sort
+   Sort Key: id
+   ->  Seq Scan on same_numt
+         Disabled: true
+         Storage Filter: (k = '1'::numeric)
+(5 rows)
+
+EXPLAIN (COSTS OFF) SELECT id FROM same_ivl WHERE k = '1 day' ORDER BY id;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Sort
+   Sort Key: id
+   ->  Seq Scan on same_ivl
+         Disabled: true
+         Storage Filter: (k = '@ 1 day'::interval)
+(5 rows)
+
+EXPLAIN (COSTS OFF) SELECT id FROM same_jsb WHERE k = '{"a": 1}' ORDER BY id;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Sort
+   Sort Key: id
+   ->  Seq Scan on same_jsb
+         Disabled: true
+         Storage Filter: (k = '{"a": 1}'::jsonb)
+(5 rows)
+
+SELECT id FROM same_num WHERE k = 1 ORDER BY id;
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+SELECT id FROM same_numt WHERE k = 1 ORDER BY id;
+(output identical to previous)
+SELECT id FROM same_ivl WHERE k = '1 day' ORDER BY id;
+ id 
+----
+  1
+  2
+(2 rows)
+
+SELECT id FROM same_jsb WHERE k = '{"a": 1}' ORDER BY id;
+(output identical to previous)
+\unset Q4
+\unset Q3
+DROP TABLE same_num, same_numt, same_ivl, same_jsb;
+-- yb_hash_code buckets of numeric, bpchar and float columns still derive.
+-- numeric and bpchar return every row.  float returns only the 0 row: the
+-- DocDB encoding keeps the sign of zero, so -0 hashes to another bucket
+-- (GH#23815).  :Q is the table and the value.
+CREATE TABLE same_hnum (id int PRIMARY KEY, k numeric,
+    g int GENERATED ALWAYS AS (yb_hash_code(k) % 5) STORED);
+CREATE TABLE same_hbpc (id int PRIMARY KEY, k bpchar,
+    g int GENERATED ALWAYS AS (yb_hash_code(k) % 5) STORED);
+CREATE TABLE same_hflt (id int PRIMARY KEY, k float8,
+    g int GENERATED ALWAYS AS (yb_hash_code(k) % 5) STORED);
+CREATE INDEX NONCONCURRENTLY ON same_hnum (g ASC, k ASC);
+CREATE INDEX NONCONCURRENTLY ON same_hbpc (g ASC, k ASC);
+CREATE INDEX NONCONCURRENTLY ON same_hflt (g ASC, k ASC);
+INSERT INTO same_hnum VALUES (1, 1), (2, 1.0), (3, 1.00);
+INSERT INTO same_hbpc VALUES (1, 'a'), (2, 'a  ');
+INSERT INTO same_hflt VALUES (1, 0), (2, '-0');
+ANALYZE same_hnum, same_hbpc, same_hflt;
+\set Q1 'same_hnum WHERE k = 1'
+\set Q2 'same_hbpc WHERE k = ''a'''
+\set Q3 'same_hflt WHERE k = 0'
+\set query ':P SELECT id FROM :Q ORDER BY id;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) SELECT id FROM same_hnum WHERE k = 1 ORDER BY id;
+                                     QUERY PLAN                                      
+-------------------------------------------------------------------------------------
+ Sort
+   Sort Key: id
+   ->  Index Scan using same_hnum_g_k_idx on same_hnum
+         Index Cond: ((g = (yb_hash_code('1'::numeric) % 5)) AND (k = '1'::numeric))
+(4 rows)
+
+EXPLAIN (COSTS OFF) SELECT id FROM same_hbpc WHERE k = 'a' ORDER BY id;
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
+ Sort
+   Sort Key: id
+   ->  Index Scan using same_hbpc_g_k_idx on same_hbpc
+         Index Cond: ((g = (yb_hash_code('a'::bpchar) % 5)) AND (k = 'a'::bpchar))
+(4 rows)
+
+EXPLAIN (COSTS OFF) SELECT id FROM same_hflt WHERE k = 0 ORDER BY id;
+                                              QUERY PLAN                                               
+-------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: id
+   ->  Index Scan using same_hflt_g_k_idx on same_hflt
+         Index Cond: ((g = (yb_hash_code('0'::double precision) % 5)) AND (k = '0'::double precision))
+(4 rows)
+
+SELECT id FROM same_hnum WHERE k = 1 ORDER BY id;
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+SELECT id FROM same_hbpc WHERE k = 'a' ORDER BY id;
+ id 
+----
+  1
+  2
+(2 rows)
+
+SELECT id FROM same_hflt WHERE k = 0 ORDER BY id;
+ id 
+----
+  1
+(1 row)
+
+\unset Q3
+-- The numeric bucket from a parameter, a join value and an OR arm.  :Q is the
+-- join method.
+SET plan_cache_mode = force_generic_plan;
+PREPARE same_hnum_p(numeric) AS SELECT id FROM same_hnum WHERE k = $1 ORDER BY id;
+\set query ':P EXECUTE same_hnum_p(1.00);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) EXECUTE same_hnum_p(1.00);
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Sort
+   Sort Key: id
+   ->  Index Scan using same_hnum_g_k_idx on same_hnum
+         Index Cond: ((g = (yb_hash_code($1) % 5)) AND (k = $1))
+(4 rows)
+
+EXECUTE same_hnum_p(1.00);
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+DEALLOCATE same_hnum_p;
+RESET plan_cache_mode;
+CREATE TABLE same_hnum_ref (id int PRIMARY KEY, r numeric);
+INSERT INTO same_hnum_ref VALUES (1, 1.00);
+ANALYZE same_hnum_ref;
+\set Q1 '/*+ Leading((r t)) NestLoop(r t) IndexScan(t same_hnum_g_k_idx) */'
+\set Q2 '/*+ Leading((r t)) YbBatchedNL(r t) IndexScan(t same_hnum_g_k_idx) */'
+\set query ':P :Q SELECT t.id FROM same_hnum_ref r JOIN same_hnum t ON t.k = r.r ORDER BY t.id;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) /*+ Leading((r t)) NestLoop(r t) IndexScan(t same_hnum_g_k_idx) */ SELECT t.id FROM same_hnum_ref r JOIN same_hnum t ON t.k = r.r ORDER BY t.id;
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Sort
+   Sort Key: t.id
+   ->  Nested Loop
+         ->  Seq Scan on same_hnum_ref r
+               Disabled: true
+         ->  Index Scan using same_hnum_g_k_idx on same_hnum t
+               Index Cond: ((g = (yb_hash_code(r.r) % 5)) AND (k = r.r))
+(7 rows)
+
+EXPLAIN (COSTS OFF) /*+ Leading((r t)) YbBatchedNL(r t) IndexScan(t same_hnum_g_k_idx) */ SELECT t.id FROM same_hnum_ref r JOIN same_hnum t ON t.k = r.r ORDER BY t.id;
+                                                                                              QUERY PLAN                                                                                              
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: t.id
+   ->  YB Batched Nested Loop Join
+         Join Filter: (t.k = r.r)
+         ->  Seq Scan on same_hnum_ref r
+               Disabled: true
+         ->  Index Scan using same_hnum_g_k_idx on same_hnum t
+               Index Cond: (ROW(g, k) = ANY (ARRAY[ROW((yb_hash_code(r.r) % 5), r.r), ROW((yb_hash_code($1) % 5), $1), ROW((yb_hash_code($2) % 5), $2), ..., ROW((yb_hash_code($1023) % 5), $1023)]))
+(8 rows)
+
+/*+ Leading((r t)) NestLoop(r t) IndexScan(t same_hnum_g_k_idx) */ SELECT t.id FROM same_hnum_ref r JOIN same_hnum t ON t.k = r.r ORDER BY t.id;
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+/*+ Leading((r t)) YbBatchedNL(r t) IndexScan(t same_hnum_g_k_idx) */ SELECT t.id FROM same_hnum_ref r JOIN same_hnum t ON t.k = r.r ORDER BY t.id;
+(output identical to previous)
+SET yb_enable_bitmapscan = true;
+SET enable_bitmapscan = true;
+\set hint '/*+ BitmapScan(same_hnum same_hnum_g_k_idx) */'
+\set query ':P :hint SELECT id FROM same_hnum WHERE k = 1.0 OR (k = 5 AND id = 3) ORDER BY id;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) /*+ BitmapScan(same_hnum same_hnum_g_k_idx) */ SELECT id FROM same_hnum WHERE k = 1.0 OR (k = 5 AND id = 3) ORDER BY id;
+                                                                QUERY PLAN                                                                
+------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: id
+   ->  YB Bitmap Table Scan on same_hnum
+         Storage Filter: ((k = 1.0) OR ((k = '5'::numeric) AND (id = 3)))
+         Recheck Cond: (((g = (yb_hash_code(1.0) % 5)) AND (k = 1.0)) OR ((g = (yb_hash_code('5'::numeric) % 5)) AND (k = '5'::numeric)))
+         ->  BitmapOr
+               ->  Bitmap Index Scan on same_hnum_g_k_idx
+                     Index Cond: ((g = (yb_hash_code(1.0) % 5)) AND (k = 1.0))
+               ->  Bitmap Index Scan on same_hnum_g_k_idx
+                     Index Cond: ((g = (yb_hash_code('5'::numeric) % 5)) AND (k = '5'::numeric))
+(10 rows)
+
+/*+ BitmapScan(same_hnum same_hnum_g_k_idx) */ SELECT id FROM same_hnum WHERE k = 1.0 OR (k = 5 AND id = 3) ORDER BY id;
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+RESET yb_enable_bitmapscan;
+RESET enable_bitmapscan;
+DROP TABLE same_hnum, same_hnum_ref, same_hbpc, same_hflt;
+-- Expression indexes: numeric 1.0 vs 1.00, char(3) vs char(1), and bpchar
+-- with the same type and typmod but different padding.  The last case is a
+-- positive control: varchar(n) stores what it compares, so a value with a
+-- different typmod still derives.  :Q is the condition.
+CREATE TABLE same_expr (id int PRIMARY KEY, n numeric, c char(3), b bpchar,
+    v varchar(3));
+CREATE INDEX same_expr_n ON same_expr ((n::text));
+CREATE INDEX same_expr_c ON same_expr ((octet_length(c)));
+CREATE INDEX same_expr_b ON same_expr ((octet_length(b)));
+CREATE INDEX same_expr_v ON same_expr ((octet_length(v)));
+INSERT INTO same_expr VALUES (1, 1.0, 'a', 'a  ', 'ab');
+ANALYZE same_expr;
+\set Q1 'n = 1.00'
+\set Q2 'c = ''a''::char(1)'
+\set Q3 'b = ''a'''
+\set Q4 'v = ''ab''::varchar(5)'
+\set query ':P SELECT id FROM same_expr WHERE :Q;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) SELECT id FROM same_expr WHERE n = 1.00;
+          QUERY PLAN          
+------------------------------
+ Seq Scan on same_expr
+   Disabled: true
+   Storage Filter: (n = 1.00)
+(3 rows)
+
+EXPLAIN (COSTS OFF) SELECT id FROM same_expr WHERE c = 'a'::char(1);
+                QUERY PLAN                 
+-------------------------------------------
+ Seq Scan on same_expr
+   Disabled: true
+   Storage Filter: (c = 'a'::character(1))
+(3 rows)
+
+EXPLAIN (COSTS OFF) SELECT id FROM same_expr WHERE b = 'a';
+             QUERY PLAN              
+-------------------------------------
+ Seq Scan on same_expr
+   Disabled: true
+   Storage Filter: (b = 'a'::bpchar)
+(3 rows)
+
+EXPLAIN (COSTS OFF) SELECT id FROM same_expr WHERE v = 'ab'::varchar(5);
+                 QUERY PLAN                 
+--------------------------------------------
+ Seq Scan on same_expr
+   Disabled: true
+   Storage Filter: ((v)::text = 'ab'::text)
+(3 rows)
+
+SELECT id FROM same_expr WHERE n = 1.00;
+ id 
+----
+  1
+(1 row)
+
+SELECT id FROM same_expr WHERE c = 'a'::char(1);
+(output identical to previous)
+SELECT id FROM same_expr WHERE b = 'a';
+(output identical to previous)
+SELECT id FROM same_expr WHERE v = 'ab'::varchar(5);
+(output identical to previous)
+\unset Q4
+\unset Q3
+DROP TABLE same_expr;
+-- A coarser user-defined equality on int4 (absolute value) binds x =# 5 to a
+-- stored -5.  int4's default equalimage holds, but the binding equality is
+-- not the default one, so neither the EC nor the OR-arm path derives.
+CREATE SCHEMA yb_abs;
+SET search_path = yb_abs, public;
+CREATE FUNCTION abs_lt(int4, int4) RETURNS bool LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN abs($1) < abs($2); END';
+CREATE FUNCTION abs_le(int4, int4) RETURNS bool LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN abs($1) <= abs($2); END';
+CREATE FUNCTION abs_eq(int4, int4) RETURNS bool LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN abs($1) = abs($2); END';
+CREATE FUNCTION abs_ge(int4, int4) RETURNS bool LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN abs($1) >= abs($2); END';
+CREATE FUNCTION abs_gt(int4, int4) RETURNS bool LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN abs($1) > abs($2); END';
+CREATE FUNCTION abs_cmp(int4, int4) RETURNS int4 LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN btint4cmp(abs($1), abs($2)); END';
+CREATE OPERATOR <# (LEFTARG = int4, RIGHTARG = int4, FUNCTION = abs_lt);
+CREATE OPERATOR <=# (LEFTARG = int4, RIGHTARG = int4, FUNCTION = abs_le);
+CREATE OPERATOR =# (LEFTARG = int4, RIGHTARG = int4, FUNCTION = abs_eq,
+    COMMUTATOR = =#, RESTRICT = eqsel, JOIN = eqjoinsel, MERGES);
+CREATE OPERATOR >=# (LEFTARG = int4, RIGHTARG = int4, FUNCTION = abs_ge);
+CREATE OPERATOR ># (LEFTARG = int4, RIGHTARG = int4, FUNCTION = abs_gt);
+CREATE OPERATOR CLASS abs_int4_ops FOR TYPE int4 USING btree AS
+    OPERATOR 1 <#, OPERATOR 2 <=#, OPERATOR 3 =#, OPERATOR 4 >=#,
+    OPERATOR 5 >#, FUNCTION 1 abs_cmp(int4, int4);
+-- EC path
+CREATE TABLE t_abs (id int PRIMARY KEY, x int);
+CREATE INDEX t_abs_idx ON t_abs ((x * 10));
+INSERT INTO t_abs VALUES (1, -5), (2, 7);
+ANALYZE t_abs;
+\set query ':P SELECT id FROM t_abs WHERE x =# 5;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) SELECT id FROM t_abs WHERE x =# 5;
+     QUERY PLAN     
+--------------------
+ Seq Scan on t_abs
+   Disabled: true
+   Filter: (x =# 5)
+(3 rows)
+
+SELECT id FROM t_abs WHERE x =# 5;
+ id 
+----
+  1
+(1 row)
+
+-- OR-arm path; the built-in = derives in the same query shape
+CREATE TABLE t_abs_or (k int PRIMARY KEY, id int, x int);
+CREATE INDEX t_abs_or_idx ON t_abs_or ((yb_hash_code(x) % 5) ASC, id ASC);
+INSERT INTO t_abs_or VALUES (1, 1, -5), (2, 2, 7);
+ANALYZE t_abs_or;
+SET yb_enable_bitmapscan = true;
+SET enable_bitmapscan = true;
+\set hint '/*+ BitmapScan(t_abs_or t_abs_or_idx) */'
+\set query ':P :hint SELECT id FROM t_abs_or WHERE (x = -5 AND id = 1) OR (x = 7 AND id = 2) ORDER BY id;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) /*+ BitmapScan(t_abs_or t_abs_or_idx) */ SELECT id FROM t_abs_or WHERE (x = -5 AND id = 1) OR (x = 7 AND id = 2) ORDER BY id;
+                                                                              QUERY PLAN                                                                              
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: id
+   ->  YB Bitmap Table Scan on t_abs_or
+         Storage Filter: (((x = '-5'::integer) AND (id = 1)) OR ((x = 7) AND (id = 2)))
+         Recheck Cond: ((((yb_hash_code(x) % 5) = (yb_hash_code('-5'::integer) % 5)) AND (id = 1)) OR (((yb_hash_code(x) % 5) = (yb_hash_code(7) % 5)) AND (id = 2)))
+         ->  BitmapOr
+               ->  Bitmap Index Scan on t_abs_or_idx
+                     Index Cond: (((yb_hash_code(x) % 5) = (yb_hash_code('-5'::integer) % 5)) AND (id = 1))
+               ->  Bitmap Index Scan on t_abs_or_idx
+                     Index Cond: (((yb_hash_code(x) % 5) = (yb_hash_code(7) % 5)) AND (id = 2))
+(10 rows)
+
+/*+ BitmapScan(t_abs_or t_abs_or_idx) */ SELECT id FROM t_abs_or WHERE (x = -5 AND id = 1) OR (x = 7 AND id = 2) ORDER BY id;
+ id 
+----
+  1
+  2
+(2 rows)
+
+\set query ':P :hint SELECT id FROM t_abs_or WHERE (x =# 5 AND id = 1) OR (x =# -7 AND id = 2) ORDER BY id;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) /*+ BitmapScan(t_abs_or t_abs_or_idx) */ SELECT id FROM t_abs_or WHERE (x =# 5 AND id = 1) OR (x =# -7 AND id = 2) ORDER BY id;
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Sort
+   Sort Key: id
+   ->  YB Bitmap Table Scan on t_abs_or
+         Filter: (((x =# 5) AND (id = 1)) OR ((x =# '-7'::integer) AND (id = 2)))
+         ->  BitmapOr
+               ->  Bitmap Index Scan on t_abs_or_idx
+                     Index Cond: (id = 1)
+               ->  Bitmap Index Scan on t_abs_or_idx
+                     Index Cond: (id = 2)
+(9 rows)
+
+/*+ BitmapScan(t_abs_or t_abs_or_idx) */ SELECT id FROM t_abs_or WHERE (x =# 5 AND id = 1) OR (x =# -7 AND id = 2) ORDER BY id;
+ id 
+----
+  1
+  2
+(2 rows)
+
+RESET yb_enable_bitmapscan;
+RESET enable_bitmapscan;
+RESET search_path;
+SET client_min_messages = warning;
+DROP SCHEMA yb_abs CASCADE;
+RESET client_min_messages;
+RESET enable_seqscan;
