@@ -360,11 +360,9 @@ public class UniverseManagementHandler extends ApiControllerUtils {
                 () ->
                     new PlatformServiceException(
                         INTERNAL_SERVER_ERROR, "Cannot find primary cluster in db"));
-    boolean isRREdited =
+    boolean isRRListed =
         universeEditSpec.getClusters().stream()
-            .filter(c -> !c.getUuid().equals(primaryV2Cluster.getUuid()))
-            .findAny()
-            .isPresent();
+            .anyMatch(c -> !c.getUuid().equals(primaryV2Cluster.getUuid()));
     boolean isPrimaryEdited =
         universeEditSpec.getClusters().stream()
             .anyMatch(c -> c.getUuid().equals(primaryV2Cluster.getUuid()));
@@ -372,6 +370,9 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     UniverseDefinitionTaskParams v1DefnParams =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toV1UniverseDefinitionTaskParamsFromEditSpec(
             universeEditSpec, dbUniverse.getUniverseDetails());
+    // dbUniverse.getUniverseDetails() was the MapStruct @MappingTarget above, so it already holds
+    // the request. Compare and validate against the stored universe instead.
+    Universe storedUniverse = Universe.getOrBadRequest(dbUniverse.getUniverseUUID());
     UniverseConfigureTaskParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toUniverseConfigureTaskParams(
             v1DefnParams, request);
@@ -382,6 +383,14 @@ public class UniverseManagementHandler extends ApiControllerUtils {
       clearNonDedicatedFields(cluster.userIntent);
     }
     log.debug("Edit Universe translated to v1 spec: {}", prettyPrint(v1Params));
+    // Universe-wide settings such as networking_spec.assign_public_ip reach the read replica's
+    // intent without the read replica being listed in clusters. Configure it anyway, or its nodes
+    // keep the old setting while its stored intent says the new one.
+    boolean isRREdited =
+        isRRListed
+            || v1Params.getReadOnlyClusters().stream()
+                .anyMatch(
+                    c -> UniverseCRUDHandler.areNodeSettingsChanged(v1Params, storedUniverse, c));
 
     // edit universe with v1 spec
     v1Params.clusterOperation = UniverseConfigureTaskParams.ClusterOperationType.EDIT;
@@ -409,9 +418,6 @@ public class UniverseManagementHandler extends ApiControllerUtils {
       PlacementInfoUtil.validateNoZoneDuplicates(
           v1Params.getReadOnlyClusters().get(0).getOverallPlacement());
     }
-    // dbUniverse.getUniverseDetails() was the MapStruct @MappingTarget above, so it already holds
-    // the request. Validate against the snapshot taken before that mapping.
-    Universe storedUniverse = Universe.getOrBadRequest(dbUniverse.getUniverseUUID());
     universeCRUDHandler.checkCanEdit(customer, storedUniverse);
     universeCRUDHandler.checkTaskParamsForUpdate(storedUniverse, customer, v1Params, false);
 
