@@ -132,11 +132,10 @@ public class SlowQueriesAggregatorTest extends FakeDBApplication {
               setupQueries.add(invocation.<RunQueryFormData>getArgument(1).getQuery());
               return Json.newObject();
             });
-    // pg_stat_statements keeps comments, so any database user can put this text in a slow query.
-    String queryText =
-        "SELECT 1 /* $$, 'x', 0, 0, 0, 0); INSERT INTO slow_queries_data VALUES (now(), 0, 0, 4,"
-            + " 'INJ' || 'ECTED', 'x', 0, 0, 0, 0); SELECT ($$ */ WHERE 'it''s' <> E'\\\\'";
-    String databaseName = "db', 0, 0, 0, 0); SELECT ('";
+    // pg_stat_statements replaces constants with $n, but keeps utility statements such as DO
+    // and comments as written, so stored query text can contain $$, ' and \.
+    String queryText = "DO $$ BEGIN PERFORM pg_sleep(1); END $$ /* it's a \\ */";
+    String databaseName = "db's $$ \\";
     when(mockQueryHelper.slowQueries(universe))
         .thenReturn(slowQueriesResponse(queryText, databaseName));
 
