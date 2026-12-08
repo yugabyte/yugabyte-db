@@ -1882,15 +1882,19 @@ TEST_F(RaftConsensusITest, FailoverTimeAfterLeaderKill) {
   constexpr int kMissedHeartbeatPeriods = 6;
   // Matches the default max jitter in RaftConsensus::RandomizedElectionTimeout().
   constexpr double kMaxJitterFraction = 0.25;
-  const int kIterations = AllowSlowTests() ? 10 : 5;
-  // A split vote is still possible when both followers' random timeouts land within an RPC round
-  // trip of each other, so tolerate one slow failover.
-  constexpr int kMaxSlowFailovers = 1;
+  // A split vote is still possible when both followers' random timeouts land within an RPC hop of
+  // each other (a few percent of kills). Without the jitter most kills split, so a threshold of a
+  // third of the iterations keeps both false failures and missed regressions rare.
+  constexpr int kIterations = 10;
+  constexpr int kMaxSlowFailovers = 3;
+  // Successful writes to wait for before each kill.
+  constexpr int64_t kMinWrites = 10;
 
-  // Longest election timeout plus slack for the election itself. A split vote costs at least one
-  // more minimum election timeout, so this bound separates the cases.
+  // Longest election timeout plus slack for the election and slow test hosts. A split vote costs
+  // another minimum election timeout (3 s), so put the bound halfway into that gap.
+  constexpr int kMinElectionTimeoutMs = kHeartbeatMs * kMissedHeartbeatPeriods;
   const auto max_failover_time = MonoDelta::FromMilliseconds(
-      kHeartbeatMs * (kMissedHeartbeatPeriods + kMaxJitterFraction) + 2 * kHeartbeatMs);
+      kMinElectionTimeoutMs + kHeartbeatMs * kMaxJitterFraction + kMinElectionTimeoutMs / 2);
 
   ASSERT_NO_FATALS(BuildAndStart(
       {
@@ -1932,15 +1936,18 @@ TEST_F(RaftConsensusITest, FailoverTimeAfterLeaderKill) {
     vector<TServerDetails*> followers;
     GetOnlyLiveFollowerReplicas(tablet_id_, &followers);
     ASSERT_EQ(followers.size(), static_cast<size_t>(FLAGS_num_replicas - 1));
-    // Let writes flow so that the followers' failure detectors are snoozed by the same requests.
+    // Kill the leader only while writes are flowing, so that the followers' failure detectors are
+    // snoozed by the same requests.
     const auto writes_before = successful_writes.load(std::memory_order_relaxed);
-    SleepFor(MonoDelta::FromMilliseconds(4 * kHeartbeatMs));
-    ASSERT_GT(successful_writes.load(std::memory_order_relaxed), writes_before)
-        << "No writes in flight before killing the leader";
+    ASSERT_OK(WaitFor([&] {
+      return successful_writes.load(std::memory_order_relaxed) >= writes_before + kMinWrites;
+    }, 30s, "Writes in flight before killing the leader"));
 
     auto* leader_ets = cluster_->tablet_server_by_uuid(leader->uuid());
-    const auto kill_time = MonoTime::Now();
     leader_ets->Shutdown();
+    // Taken after Shutdown() returns, so a slow shutdown (which keeps the leader heartbeating)
+    // can't make a failover look slow.
+    const auto kill_time = MonoTime::Now();
 
     TServerDetails* new_leader = nullptr;
     ASSERT_OK(WaitFor([&]() -> Result<bool> {
@@ -1964,8 +1971,11 @@ TEST_F(RaftConsensusITest, FailoverTimeAfterLeaderKill) {
       LOG(WARNING) << "Slow failover: " << failover_time << " > " << max_failover_time;
     }
 
+    // Start the next iteration with all replicas caught up to the new leader.
     ASSERT_OK(leader_ets->Restart());
-    ASSERT_OK(WaitForServersToAgree(60s, tablet_servers_, tablet_id_, 1));
+    const auto leader_index = ASSERT_RESULT(GetLastOpIdForReplica(
+        tablet_id_, new_leader, consensus::RECEIVED_OPID, 10s)).index;
+    ASSERT_OK(WaitForServersToAgree(60s, tablet_servers_, tablet_id_, leader_index));
   }
 
   thread_holder.Stop();
