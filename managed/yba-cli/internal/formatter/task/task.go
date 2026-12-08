@@ -111,9 +111,12 @@ func (c *Context) Target() string {
 
 // Status fetches the task state
 func (c *Context) Status() string {
-	taskStatus := c.t.GetStatus()
+	return colorStatus(c.t.GetStatus())
+}
+
+func colorStatus(taskStatus string) string {
 	switch taskStatus {
-	case util.FailureTaskStatus:
+	case util.FailureTaskStatus, util.AbortedTaskStatus:
 		return formatter.Colorize(taskStatus, formatter.RedColor)
 	case util.SuccessTaskStatus:
 		return formatter.Colorize(taskStatus, formatter.GreenColor)
