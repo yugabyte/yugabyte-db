@@ -3106,6 +3106,9 @@ public class UniverseCRUDHandler {
               universe.getUniverseDetails().nodePrefix, taskParams.nodePrefix));
     }
 
+    // Ahead of the update options check, which reports a TLS-only change as having no changes.
+    checkEncryptionInTransitUnchanged(universe, taskParams);
+
     for (Cluster cluster : taskParams.clusters) {
       cluster.userIntent.setManagedLoadBalancer(
           ManagedLoadBalancerUtil.getEditedSetting(
@@ -3365,6 +3368,32 @@ public class UniverseCRUDHandler {
               .collect(Collectors.toSet());
       if (CollectionUtils.isNotEmpty(toBeAdded)) {
         newCluster.validateProxyConfig(newIntent, toBeAdded);
+      }
+    }
+  }
+
+  /**
+   * TLS changes go through the TLS toggle task, which updates every cluster and the certificates
+   * together. An edit applies them only to the nodes it adds or rolls; on Kubernetes it also
+   * deletes the TLS Secrets that the master pods it doesn't roll still mount.
+   */
+  private static void checkEncryptionInTransitUnchanged(
+      Universe universe, UniverseDefinitionTaskParams taskParams) {
+    for (Cluster newCluster : taskParams.clusters) {
+      UserIntent curIntent = universe.getCluster(newCluster.uuid).userIntent;
+      UserIntent newIntent = newCluster.userIntent;
+      if (curIntent.enableNodeToNodeEncrypt != newIntent.enableNodeToNodeEncrypt
+          || curIntent.enableClientToNodeEncrypt != newIntent.enableClientToNodeEncrypt) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            String.format(
+                "Cannot change encryption in transit through EditUniverse (node-to-node from %s"
+                    + " to %s, client-to-node from %s to %s). Use the TLS toggle (upgrade/tls)"
+                    + " API instead.",
+                curIntent.enableNodeToNodeEncrypt,
+                newIntent.enableNodeToNodeEncrypt,
+                curIntent.enableClientToNodeEncrypt,
+                newIntent.enableClientToNodeEncrypt));
       }
     }
   }

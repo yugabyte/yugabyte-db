@@ -2609,6 +2609,49 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
         result, "Cannot change node prefix (from yb-tc-Test universe to new_prefix)");
   }
 
+  @Test
+  public void testUniverseUpdateK8sChangeClientToNodeEncryptFail() {
+    Universe u = setUpUniverse(CloudType.kubernetes);
+    u =
+        Universe.saveDetails(
+            u.getUniverseUUID(),
+            univ -> {
+              UserIntent intent = univ.getUniverseDetails().getPrimaryCluster().userIntent;
+              intent.enableClientToNodeEncrypt = true;
+              intent.enableNodeToNodeEncrypt = false;
+            });
+    // The TLS change rides along with a real edit.
+    u = addNode(u);
+    u.getUniverseDetails().getPrimaryCluster().userIntent.enableClientToNodeEncrypt = false;
+    String url = "/api/customers/" + customer.getUuid() + "/universes/" + u.getUniverseUUID();
+    JsonNode bodyJson = Json.toJson(u.getUniverseDetails());
+    Result result =
+        assertPlatformException(
+            () -> doRequestWithAuthTokenAndBody("PUT", url, authToken, bodyJson));
+    assertErrorResponse(
+        result,
+        "Cannot change encryption in transit through EditUniverse (node-to-node from false to"
+            + " false, client-to-node from true to false)");
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any());
+    assertTrue(storedPrimaryIntent(u).enableClientToNodeEncrypt);
+  }
+
+  @Test
+  public void testUniverseUpdateOnlyNodeToNodeEncryptChangedFail() {
+    Universe u = setUpUniverse();
+    u.getUniverseDetails().getPrimaryCluster().userIntent.enableNodeToNodeEncrypt = true;
+    String url = "/api/customers/" + customer.getUuid() + "/universes/" + u.getUniverseUUID();
+    JsonNode bodyJson = Json.toJson(u.getUniverseDetails());
+    Result result =
+        assertPlatformException(
+            () -> doRequestWithAuthTokenAndBody("PUT", url, authToken, bodyJson));
+    // Not "No changes that could be applied by EditUniverse".
+    assertErrorResponse(
+        result,
+        "Cannot change encryption in transit through EditUniverse (node-to-node from false to"
+            + " true, client-to-node from false to false)");
+  }
+
   private Universe addNode(Universe u) {
     return Universe.saveDetails(
         u.getUniverseUUID(),
