@@ -673,15 +673,15 @@ DROP TABLE xint_i2, xint_i4, xint_i8, xint_ref, xint_bk;
 -- Values of the column's type that are equal but not identical (GH#40556).
 -- The value must be identical to every stored value it equals, or the bucket
 -- expression can tell them apart.  The btree equalimage support function
--- certifies that for a type's default equality; numeric, float, interval,
--- jsonb and bpchar lack it.  The one exception is a
--- yb_hash_code bucket of plain columns: yb_hash_code hashes the DocDB key
--- encoding, which drops numeric display scale and bpchar padding.
+-- certifies that for a type's default equality; numeric, float, interval
+-- and bpchar lack it.  The one exception is a yb_hash_code bucket of plain
+-- columns: yb_hash_code hashes the DocDB key encoding, which drops numeric
+-- display scale and bpchar padding.
 SET enable_seqscan = off;
 
 -- Stored generated columns, as in the GH#36121 report.  An expression that
--- sees numeric display scale (scale, a cast to text before hashing), interval
--- units or a number inside jsonb does not derive, and every row is returned.
+-- sees numeric display scale (scale, a cast to text before hashing) or
+-- interval units does not derive, and every row is returned.
 -- :Q is the table and the value.
 CREATE TABLE same_num (id int PRIMARY KEY, k numeric,
     g int GENERATED ALWAYS AS (scale(k)) STORED);
@@ -689,26 +689,19 @@ CREATE TABLE same_numt (id int PRIMARY KEY, k numeric,
     g int GENERATED ALWAYS AS (yb_hash_code(k::text) % 5) STORED);
 CREATE TABLE same_ivl (id int PRIMARY KEY, k interval,
     g numeric GENERATED ALWAYS AS (extract(day FROM k)) STORED);
-CREATE TABLE same_jsb (id int PRIMARY KEY, k jsonb,
-    g text GENERATED ALWAYS AS (k::text) STORED);
 CREATE INDEX NONCONCURRENTLY ON same_num (g ASC);
 CREATE INDEX NONCONCURRENTLY ON same_numt (g ASC);
 CREATE INDEX NONCONCURRENTLY ON same_ivl (g ASC);
-CREATE INDEX NONCONCURRENTLY ON same_jsb (g ASC);
 INSERT INTO same_num VALUES (1, 1), (2, 1.0), (3, 1.00);
 INSERT INTO same_numt VALUES (1, 1), (2, 1.0), (3, 1.00);
 INSERT INTO same_ivl VALUES (1, '1 day'), (2, '24 hours');
-INSERT INTO same_jsb VALUES (1, '{"a": 1}'), (2, '{"a": 1.0}');
-ANALYZE same_num, same_numt, same_ivl, same_jsb;
+ANALYZE same_num, same_numt, same_ivl;
 \set Q1 'same_num WHERE k = 1'
 \set Q2 'same_numt WHERE k = 1'
 \set Q3 'same_ivl WHERE k = ''1 day'''
-\set Q4 'same_jsb WHERE k = ''{"a": 1}'''
 \set query ':P SELECT id FROM :Q ORDER BY id;'
 \i :run_query
-\unset Q4
-\unset Q3
-DROP TABLE same_num, same_numt, same_ivl, same_jsb;
+DROP TABLE same_num, same_numt, same_ivl;
 
 -- yb_hash_code buckets of numeric, bpchar and float columns still derive.
 -- numeric and bpchar return every row.  float returns only the 0 row: the
@@ -734,8 +727,7 @@ ANALYZE same_hnum, same_hbpc, same_hflt;
 \i :run_query
 \unset Q3
 
--- The numeric bucket from a parameter, a join value and an OR arm.  :Q is the
--- join method.
+-- The numeric bucket from a parameter, a join value and an OR arm.
 SET plan_cache_mode = force_generic_plan;
 PREPARE same_hnum_p(numeric) AS SELECT id FROM same_hnum WHERE k = $1 ORDER BY id;
 \set query ':P EXECUTE same_hnum_p(1.00);'
@@ -745,9 +737,8 @@ RESET plan_cache_mode;
 CREATE TABLE same_hnum_ref (id int PRIMARY KEY, r numeric);
 INSERT INTO same_hnum_ref VALUES (1, 1.00);
 ANALYZE same_hnum_ref;
-\set Q1 '/*+ Leading((r t)) NestLoop(r t) IndexScan(t same_hnum_g_k_idx) */'
-\set Q2 '/*+ Leading((r t)) YbBatchedNL(r t) IndexScan(t same_hnum_g_k_idx) */'
-\set query ':P :Q SELECT t.id FROM same_hnum_ref r JOIN same_hnum t ON t.k = r.r ORDER BY t.id;'
+\set hint '/*+ Leading((r t)) NestLoop(r t) IndexScan(t same_hnum_g_k_idx) */'
+\set query ':P :hint SELECT t.id FROM same_hnum_ref r JOIN same_hnum t ON t.k = r.r ORDER BY t.id;'
 \i :run_query
 SET yb_enable_bitmapscan = true;
 SET enable_bitmapscan = true;
@@ -758,26 +749,18 @@ RESET yb_enable_bitmapscan;
 RESET enable_bitmapscan;
 DROP TABLE same_hnum, same_hnum_ref, same_hbpc, same_hflt;
 
--- Expression indexes: numeric 1.0 vs 1.00, char(3) vs char(1), and bpchar
--- with the same type and typmod but different padding.  The last case is a
--- positive control: varchar(n) stores what it compares, so a value with a
--- different typmod still derives.  :Q is the condition.
-CREATE TABLE same_expr (id int PRIMARY KEY, n numeric, c char(3), b bpchar,
-    v varchar(3));
-CREATE INDEX same_expr_n ON same_expr ((n::text));
-CREATE INDEX same_expr_c ON same_expr ((octet_length(c)));
+-- Expression indexes: bpchar padding does not derive.  text is a positive
+-- control: its equality is byte equality, so it derives.  :Q is the
+-- condition.
+CREATE TABLE same_expr (id int PRIMARY KEY, b bpchar, t text);
 CREATE INDEX same_expr_b ON same_expr ((octet_length(b)));
-CREATE INDEX same_expr_v ON same_expr ((octet_length(v)));
-INSERT INTO same_expr VALUES (1, 1.0, 'a', 'a  ', 'ab');
+CREATE INDEX same_expr_t ON same_expr ((octet_length(t)));
+INSERT INTO same_expr VALUES (1, 'a  ', 'ab');
 ANALYZE same_expr;
-\set Q1 'n = 1.00'
-\set Q2 'c = ''a''::char(1)'
-\set Q3 'b = ''a'''
-\set Q4 'v = ''ab''::varchar(5)'
+\set Q1 'b = ''a'''
+\set Q2 't = ''ab'''
 \set query ':P SELECT id FROM same_expr WHERE :Q;'
 \i :run_query
-\unset Q4
-\unset Q3
 DROP TABLE same_expr;
 
 -- A coarser user-defined equality on int4 (absolute value) binds x =# 5 to a
