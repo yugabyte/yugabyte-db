@@ -86,7 +86,11 @@ In the **SSH Port** field, provide the port number of SSH client connections.
 
 In the **SSH Keypair Name** field, provide the name of the key pair.
 
-Use the **SSH Private Key Content** field to upload the private key PEM file for that SSH user.
+Use the **SSH Private Key Content** field to upload the private key PEM file available to the SSH user for gaining access via SSH into your instances.
+
+{{< tip title="SSH access" >}}
+Passwordless sudo is required for privileged access. Leave these fields empty when you use the [provisioning script](../../prepare/server-nodes-software/software-on-prem/).
+{{< /tip >}}
 
 ### Advanced
 
