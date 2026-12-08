@@ -311,6 +311,7 @@ Improper use can compromise replication consistency and lead to data divergence.
 - DDLs related to `PUBLICATION` and `SUBSCRIPTION` are not supported.
 - Rewinding of sequences (for example, restarting a sequence so it will repeat values) is discouraged because it may not be fully rolled back during unplanned failovers.
 - The `TRUNCATE` command is supported.
+  If automatic mode replication was set up on a version earlier than v2025.1.1, `TRUNCATE` is not replicated after you upgrade. Drop and re-create replication to enable it.
 - While Automatic mode is active, you can only `CREATE`, `DROP`, or `ALTER` the following extensions: file_fdw, fuzzystrmatch, pgcrypto, postgres_fdw, sslinfo, uuid-ossp, hypopg, pg_stat_monitor, and pgaudit. All other extensions must be created _before_ setting up automatic mode. For pg_partman, refer to [pg_partman and xCluster](../../../additional-features/pg-extensions/extension-pgpartman/#xcluster).
 - [pgvector](../../../additional-features/pg-extensions/extension-pgvector/) indexes are not supported.
 - [Materialized views](../../../explore/ysql-language-features/advanced-features/views/#materialized-views) are replicated.
@@ -323,7 +324,7 @@ Improper use can compromise replication consistency and lead to data divergence.
 
 - You cannot run [ALTER TABLE DDLs that involve table rewrites](../../../api/ysql/the-sql-language/statements/ddl_alter_table/#alter-table-operations-that-involve-a-table-rewrite) (including those that rewrite only the associated indexes, or both the table and associated indexes) while replication is running. You will need to drop replication, perform those DDL(s) on the source universe, then create replication again.
 
-- The `TRUNCATE` command is not supported.
+- The `TRUNCATE` command is not supported. Use DELETE to remove the rows.
 
 - `CREATE TABLE AS` and `SELECT INTO DDL` statements are not supported. You can work around this by breaking the DDL into a `CREATE TABLE` followed by `INSERT SELECT`.
 
@@ -355,7 +356,7 @@ Improper use can compromise replication consistency and lead to data divergence.
 
   While xCluster is active, user-defined composite, enum, and range types and arrays of those types should not be created, altered, or dropped. Create these types before xCluster is set up. If you need to modify these types, you must first drop xCluster replication, make the necessary changes, and then re-enable xCluster via [bootstrap](#replication-bootstrapping).
 
-- The `TRUNCATE` command is not supported.
+- The `TRUNCATE` command is not supported. Use DELETE to remove the rows.
 
 - `CREATE TABLE AS` and `SELECT INTO DDL` statements are not supported. You can work around this by breaking the DDL into a `CREATE TABLE` followed by `INSERT SELECT`.
 
