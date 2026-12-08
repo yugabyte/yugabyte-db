@@ -105,6 +105,10 @@ DEFINE_UNKNOWN_double(leader_failure_max_missed_heartbeat_periods, 6.0,
               "The value passed to this flag may be fractional.");
 TAG_FLAG(leader_failure_max_missed_heartbeat_periods, advanced);
 
+DEFINE_test_flag(double, leader_failure_detection_max_jitter_fraction, -1.0,
+    "If non-negative, overrides the maximum election timeout jitter, as a fraction of "
+    "raft_heartbeat_interval_ms. 0 disables the jitter.");
+
 DEFINE_UNKNOWN_int32(leader_failure_exp_backoff_max_delta_ms, 20 * 1000,
              "Maximum time to sleep in between leader election retries, in addition to the "
              "regular timeout. When leader election fails the interval in between retries "
@@ -4005,6 +4009,9 @@ void RaftConsensus::NonTrackedRoundReplicationFinished(ConsensusRound* round,
 
 void RaftConsensus::EnableFailureDetector(MonoDelta delta) {
   if (PREDICT_TRUE(FLAGS_enable_leader_failure_detection)) {
+    if (!delta.Initialized()) {
+      delta = RandomizedElectionTimeout();
+    }
     failure_detector_->Start(delta);
   }
 }
@@ -4023,7 +4030,7 @@ void RaftConsensus::SnoozeFailureDetector(AllowLogging allow_logging, MonoDelta 
     }
 
     if (!delta.Initialized()) {
-      delta = MinimumElectionTimeout();
+      delta = RandomizedElectionTimeout();
     }
     failure_detector_->Snooze(delta);
   }
@@ -4034,6 +4041,20 @@ MonoDelta RaftConsensus::MinimumElectionTimeout() const {
       FLAGS_raft_heartbeat_interval_ms;
 
   return MonoDelta::FromMilliseconds(failure_timeout);
+}
+
+MonoDelta RaftConsensus::RandomizedElectionTimeout() const {
+  // Never below MinimumElectionTimeout(): voters withhold their votes for that long after the
+  // last leader message (withhold_votes_until_). The jitter scales with the heartbeat interval
+  // rather than the timeout so that a large leader_failure_max_missed_heartbeat_periods does not
+  // stretch failover further.
+  constexpr double kMaxJitterFraction = 0.25;
+  const auto max_jitter_fraction = FLAGS_TEST_leader_failure_detection_max_jitter_fraction >= 0
+      ? FLAGS_TEST_leader_failure_detection_max_jitter_fraction
+      : kMaxJitterFraction;
+  const auto max_jitter_ms = max_jitter_fraction * FLAGS_raft_heartbeat_interval_ms;
+  const auto jitter_ms = RandomUniformReal(0.0, max_jitter_ms);
+  return MinimumElectionTimeout() + MonoDelta::FromMilliseconds(jitter_ms);
 }
 
 MonoDelta RaftConsensus::LeaderElectionExpBackoffDeltaUnlocked() {

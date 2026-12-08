@@ -630,7 +630,7 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // and when the local peer steps down as leader.
   //
   // If 'delta' is set, it is used as the initial failure period. Otherwise,
-  // the minimum election timeout is used.
+  // RandomizedElectionTimeout() is used.
   //
   // If the failure detector is already registered, has no effect.
   void EnableFailureDetector(MonoDelta delta = MonoDelta());
@@ -642,8 +642,7 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
 
   // "Reset" the failure detector to indicate leader activity.
   // When this is called a failure is guaranteed not to be detected
-  // before 'FLAGS_leader_failure_max_missed_heartbeat_periods' *
-  // 'FLAGS_raft_heartbeat_interval_ms' has elapsed, unless 'delta' is set, in
+  // before RandomizedElectionTimeout() has elapsed, unless 'delta' is set, in
   // which case its value is used as the next failure period.
   // If 'allow_logging' is set to ALLOW_LOGGING, then this method
   // will print a log message when called.
@@ -654,6 +653,11 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // Return the minimum election timeout. Due to backoff and random
   // jitter, election timeouts may be longer than this.
   MonoDelta MinimumElectionTimeout() const;
+
+  // Returns MinimumElectionTimeout() plus a random delay of up to a quarter of a heartbeat
+  // interval, so that followers that last heard from the leader at the same moment don't time out
+  // together.
+  MonoDelta RandomizedElectionTimeout() const;
 
   // Calculates a snooze delta for leader election.
   // The delta increases exponentially with the difference
