@@ -47,6 +47,14 @@ public class AdditionalServicesStateData {
 
   @ApiModelProperty private boolean earlyoomEnabled;
 
+  // Set by YBA, never taken from a request. Tells a user opt-out apart from a universe created
+  // while enable_earlyoom_by_default was off: both store earlyoomEnabled = false, but only the
+  // latter may get earlyoom on OS upgrade.
+  @ApiModelProperty(
+      value = "YbaApi Internal. Earlyoom was disabled by the user",
+      accessMode = ApiModelProperty.AccessMode.READ_ONLY)
+  private boolean earlyoomDisabledByUser;
+
   @ApiModelProperty("Configuration per provider")
   private Map<UUID, PerProviderState> perProviderConfig;
 

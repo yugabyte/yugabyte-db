@@ -186,6 +186,11 @@ public class UpdateOOMServiceTaskTest extends CommissionerBaseTest {
     defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
     assertTrue(
         defaultUniverse.getUniverseDetails().additionalServicesStateData.isEarlyoomEnabled());
+    assertFalse(
+        defaultUniverse
+            .getUniverseDetails()
+            .additionalServicesStateData
+            .isEarlyoomDisabledByUser());
     assertEquals(
         earlyoomConfig,
         defaultUniverse.getUniverseDetails().additionalServicesStateData.getEarlyoomConfig());
@@ -229,6 +234,11 @@ public class UpdateOOMServiceTaskTest extends CommissionerBaseTest {
     defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
     assertFalse(
         defaultUniverse.getUniverseDetails().additionalServicesStateData.isEarlyoomEnabled());
+    assertTrue(
+        defaultUniverse
+            .getUniverseDetails()
+            .additionalServicesStateData
+            .isEarlyoomDisabledByUser());
     assertEquals(
         earlyoomConfig,
         defaultUniverse.getUniverseDetails().additionalServicesStateData.getEarlyoomConfig());

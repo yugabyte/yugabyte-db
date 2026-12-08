@@ -6,7 +6,6 @@ import static com.yugabyte.yw.common.ApiUtils.getTestUserIntent;
 import static com.yugabyte.yw.models.TaskInfo.State.Success;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -52,6 +51,7 @@ import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.forms.AdditionalServicesStateData;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
@@ -1477,6 +1477,31 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
 
   @Test
   public void testVMImageUpgradeEnableEarlyoom() {
+    assertEarlyoomEnabledOnUpgrade(null, true);
+  }
+
+  @Test
+  public void testVMImageUpgradeEnablesEarlyoomOffByDefault() {
+    // Created while enable_earlyoom_by_default was off.
+    AdditionalServicesStateData data = new AdditionalServicesStateData();
+    data.setEarlyoomEnabled(false);
+    assertEarlyoomEnabledOnUpgrade(data, true);
+  }
+
+  @Test
+  public void testVMImageUpgradeKeepsEarlyoomDisabledByUser() {
+    AdditionalServicesStateData data = new AdditionalServicesStateData();
+    data.setEarlyoomEnabled(false);
+    data.setEarlyoomDisabledByUser(true);
+    assertEarlyoomEnabledOnUpgrade(data, false);
+  }
+
+  private void assertEarlyoomEnabledOnUpgrade(
+      AdditionalServicesStateData initialState, boolean expectEnabled) {
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> u.getUniverseDetails().additionalServicesStateData = initialState);
+    defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
     ImageBundleDetails ibDetails = new ImageBundleDetails();
     ibDetails.setArch(Architecture.x86_64);
     ImageBundleDetails.BundleInfo bundleInfoRegion1 = new ImageBundleDetails.BundleInfo();
@@ -1523,16 +1548,15 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
     TaskInfo taskInfo = submitTask(taskParams, defaultUniverse.getVersion());
     assertEquals(Success, taskInfo.getTaskState());
 
-    List<TaskInfo> subTasks = taskInfo.getSubTasks();
     long configureOOMTasks =
-        subTasks.stream()
+        taskInfo.getSubTasks().stream()
             .filter(t -> t.getTaskType() == TaskType.ConfigureOOMServiceOnNode)
             .count();
-    assertEquals(defaultUniverse.getNodes().size(), configureOOMTasks);
+    assertEquals(expectEnabled ? defaultUniverse.getNodes().size() : 0, configureOOMTasks);
     defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
-    assertNotNull(defaultUniverse.getUniverseDetails().additionalServicesStateData);
-    assertTrue(
-        defaultUniverse.getUniverseDetails().additionalServicesStateData.isEarlyoomEnabled());
+    AdditionalServicesStateData finalState =
+        defaultUniverse.getUniverseDetails().additionalServicesStateData;
+    assertEquals(expectEnabled, finalState != null && finalState.isEarlyoomEnabled());
   }
 
   @Test

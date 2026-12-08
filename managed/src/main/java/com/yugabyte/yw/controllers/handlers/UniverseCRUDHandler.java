@@ -1207,8 +1207,11 @@ public class UniverseCRUDHandler {
       UpdateOOMServiceState.EarlyoomEnablementState enablementState =
           UpdateOOMServiceState.getEarlyoomEnablementState(confGetter, taskParams, customer);
 
-      if (enablementState.isInstallationPossible()
-          && taskParams.additionalServicesStateData == null) {
+      if (taskParams.additionalServicesStateData != null) {
+        // The client chose the state explicitly, so a disabled earlyoom is a user opt-out.
+        taskParams.additionalServicesStateData.setEarlyoomDisabledByUser(
+            !taskParams.additionalServicesStateData.isEarlyoomEnabled());
+      } else if (enablementState.isInstallationPossible()) {
         AdditionalServicesStateData servicesStateData = new AdditionalServicesStateData();
         servicesStateData.setEarlyoomConfig(enablementState.getConfig());
         servicesStateData.setEarlyoomEnabled(enablementState.isEnableByDefault());
