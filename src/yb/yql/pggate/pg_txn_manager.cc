@@ -78,34 +78,6 @@ DECLARE_bool(disable_global_object_locks);
 
 namespace {
 
-// Local copies that can be modified.
-uint64_t txn_priority_highpri_upper_bound = yb::kHighPriTxnUpperBound;
-uint64_t txn_priority_highpri_lower_bound = yb::kHighPriTxnLowerBound;
-
-uint64_t txn_priority_regular_upper_bound = yb::kRegularTxnUpperBound;
-uint64_t txn_priority_regular_lower_bound = yb::kRegularTxnLowerBound;
-
-// Converts double value in range 0..1 to uint64_t value in range [minValue, maxValue]
-uint64_t ConvertBound(long double value, uint64_t minValue, uint64_t maxValue) {
-  if (value <= 0.0) {
-    return minValue;
-  }
-
-  if (value >= 1.0) {
-    return maxValue;
-  }
-
-  return minValue + value * (maxValue - minValue);
-}
-
-uint64_t ConvertRegularPriorityTxnBound(double value) {
-  return ConvertBound(value, yb::kRegularTxnLowerBound, yb::kRegularTxnUpperBound);
-}
-
-uint64_t ConvertHighPriorityTxnBound(double value) {
-  return ConvertBound(value, yb::kHighPriTxnLowerBound, yb::kHighPriTxnUpperBound);
-}
-
 // Convert uint64_t value in range [minValue, maxValue] to double value in range 0..1
 double ToTxnPriority(uint64_t value, uint64_t minValue, uint64_t maxValue) {
   if (value <= minValue) {
@@ -117,28 +89,6 @@ double ToTxnPriority(uint64_t value, uint64_t minValue, uint64_t maxValue) {
   }
 
   return static_cast<double>(value - minValue) / (maxValue - minValue);
-}
-
-} // namespace
-
-extern "C" {
-
-void YBCAssignTransactionPriorityLowerBound(double newval, void* extra) {
-  txn_priority_regular_lower_bound = ConvertRegularPriorityTxnBound(newval);
-  txn_priority_highpri_lower_bound = ConvertHighPriorityTxnBound(newval);
-  // YSQL layer checks (guc.c) should ensure this.
-  DCHECK_LE(txn_priority_regular_lower_bound, txn_priority_regular_upper_bound);
-  DCHECK_LE(txn_priority_highpri_lower_bound, txn_priority_highpri_upper_bound);
-  DCHECK_LE(txn_priority_regular_lower_bound, txn_priority_highpri_lower_bound);
-}
-
-void YBCAssignTransactionPriorityUpperBound(double newval, void* extra) {
-  txn_priority_regular_upper_bound = ConvertRegularPriorityTxnBound(newval);
-  txn_priority_highpri_upper_bound = ConvertHighPriorityTxnBound(newval);
-  // YSQL layer checks (guc.c) should ensure this.
-  DCHECK_LE(txn_priority_regular_lower_bound, txn_priority_regular_upper_bound);
-  DCHECK_LE(txn_priority_highpri_lower_bound, txn_priority_highpri_upper_bound);
-  DCHECK_LE(txn_priority_regular_upper_bound, txn_priority_highpri_lower_bound);
 }
 
 } // namespace
@@ -444,27 +394,19 @@ Status PgTxnManager::SetReadOnlyStmt(bool read_only_stmt) {
 }
 
 uint64_t PgTxnManager::NewPriority(YbcTxnPriorityRequirement txn_priority_requirement) {
-  VLOG(1) << "txn_priority_requirement: " << txn_priority_requirement
-          << " txn_priority_highpri_lower_bound: " << txn_priority_highpri_lower_bound
-          << " txn_priority_highpri_upper_bound: " << txn_priority_highpri_upper_bound
-          << " txn_priority_regular_lower_bound: " << txn_priority_regular_lower_bound
-          << " txn_priority_regular_upper_bound: " << txn_priority_regular_upper_bound;
   if (txn_priority_requirement == kHighestPriority) {
     return yb::kHighPriTxnUpperBound;
   }
 
   if (txn_priority_requirement == kLowestPriority) {
-    // Ignores the priority bound GUCs on purpose: must stay below every other priority, including
-    // the regular range.
+    // Must stay below every other priority, including the regular range.
     return yb::kRegularTxnLowerBound;
   }
 
   if (txn_priority_requirement == kHigherPriorityRange) {
-    return RandomUniformInt(txn_priority_highpri_lower_bound,
-                            txn_priority_highpri_upper_bound);
+    return RandomUniformInt(yb::kHighPriTxnLowerBound, yb::kHighPriTxnUpperBound);
   }
-  return RandomUniformInt(txn_priority_regular_lower_bound,
-                          txn_priority_regular_upper_bound);
+  return RandomUniformInt(yb::kRegularTxnLowerBound, yb::kRegularTxnUpperBound);
 }
 
 Status PgTxnManager::CalculateIsolation(

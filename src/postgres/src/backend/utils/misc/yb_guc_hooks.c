@@ -43,13 +43,6 @@
 #include "utils/syscache.h"
 #include "utils/varlena.h"
 
-/*
- * Defined in guc_tables.c next to the generated table; extern'd here because
- * the transaction-priority bound check hooks below cross-read the two bounds.
- */
-extern double yb_transaction_priority_lower_bound;
-extern double yb_transaction_priority_upper_bound;
-
 /* True while InitializeGUCOptions() initializes the GUCs one by one */
 bool		yb_initializing_guc_options = false;
 
@@ -97,8 +90,8 @@ yb_show_maxconnections(void)
 	return buf;
 }
 
-static void
-yb_warn_transaction_priority_bound_deprecated(GucSource source)
+bool
+check_yb_transaction_priority_bound(double *newval, void **extra, GucSource source)
 {
 	/* Warn only where a user set it: not at startup, nor again in each parallel worker. */
 	if (source != PGC_S_DEFAULT && !InitializingParallelWorker)
@@ -106,33 +99,6 @@ yb_warn_transaction_priority_bound_deprecated(GucSource source)
 				(errmsg("the parameters \"yb_transaction_priority_lower_bound\" and "
 						"\"yb_transaction_priority_upper_bound\" are deprecated and "
 						"have no effect")));
-}
-
-bool
-check_transaction_priority_lower_bound(double *newval, void **extra, GucSource source)
-{
-	if (*newval > yb_transaction_priority_upper_bound)
-	{
-		GUC_check_errdetail("must be less than or equal to yb_transaction_priority_upper_bound (%f).",
-							yb_transaction_priority_upper_bound);
-		return false;
-	}
-
-	yb_warn_transaction_priority_bound_deprecated(source);
-	return true;
-}
-
-bool
-check_transaction_priority_upper_bound(double *newval, void **extra, GucSource source)
-{
-	if (*newval < yb_transaction_priority_lower_bound)
-	{
-		GUC_check_errdetail("must be greater than or equal to yb_transaction_priority_lower_bound (%f).",
-							yb_transaction_priority_lower_bound);
-		return false;
-	}
-
-	yb_warn_transaction_priority_bound_deprecated(source);
 	return true;
 }
 

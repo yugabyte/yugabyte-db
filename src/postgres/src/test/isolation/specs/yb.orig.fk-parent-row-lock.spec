@@ -23,8 +23,8 @@ step "s1_commit"	{ COMMIT; }
 step "s1_select"	{ SELECT * FROM parent; SELECT * FROM child ORDER BY k; }
 
 session "s2"
-# The wait queues schedules set yb_max_query_layer_retries to 0. Without wait queues, the
-# conflicting statement has to be retried until s1 commits.
+# The wait queues schedules set yb_max_query_layer_retries to 0. Let s2's statement be retried if
+# it hits a conflict after its wait.
 setup			{ SET yb_max_query_layer_retries = 60; }
 step "s2_insert_child"	{ INSERT INTO child VALUES (2, 1); }
 step "s2_delete_parent"	{ DELETE FROM parent WHERE k = 1; }
