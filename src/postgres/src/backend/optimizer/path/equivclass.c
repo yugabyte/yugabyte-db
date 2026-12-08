@@ -4319,11 +4319,9 @@ yb_hash_code_normalizes(Oid typid, Oid collation)
  * scale, float -0, a nondeterministic collation.  The btree equalimage
  * support function certifies that for the equality of its own opfamily, so
  * the binding equality must belong to that family; a coarser user-defined
- * equality (say, on absolute value) would otherwise pass.  bpchar is
- * excluded even where its equalimage returns true (before PG commit
- * 18740523a4a removed it): 'a' and 'a  ' compare equal, but octet_length()
- * tells them apart.  Under hash_only, a type that yb_hash_code normalizes is
- * accepted without equalimage, since yb_hash_code is all that sees the value.
+ * equality (say, on absolute value) would otherwise pass.  Under hash_only,
+ * a type that yb_hash_code normalizes is accepted without equalimage, since
+ * yb_hash_code is all that sees the value.
  */
 bool
 yb_safe_to_substitute_for_var(Expr *expr, Var *var, Oid collation,
@@ -4363,9 +4361,6 @@ yb_safe_to_substitute_for_var(Expr *expr, Var *var, Oid collation,
 	if (hash_only && yb_hash_code_normalizes(getBaseType(var->vartype),
 											 collation))
 		return true;
-
-	if (getBaseType(var->vartype) == BPCHAROID)
-		return false;
 
 	opcintype = get_opclass_input_type(opclass);
 	equalimageproc = get_opfamily_proc(opfamily, opcintype, opcintype,

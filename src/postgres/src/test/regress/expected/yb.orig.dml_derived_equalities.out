@@ -2130,8 +2130,8 @@ DROP TABLE xint_i2, xint_i4, xint_i8, xint_ref, xint_bk;
 -- Values of the column's type that are equal but not identical (GH#40556).
 -- The value must be identical to every stored value it equals, or the bucket
 -- expression can tell them apart.  The btree equalimage support function
--- certifies that for a type's default equality; numeric, float, interval and
--- jsonb lack it, and bpchar is excluded by name.  The one exception is a
+-- certifies that for a type's default equality; numeric, float, interval,
+-- jsonb and bpchar lack it.  The one exception is a
 -- yb_hash_code bucket of plain columns: yb_hash_code hashes the DocDB key
 -- encoding, which drops numeric display scale and bpchar padding.
 SET enable_seqscan = off;
