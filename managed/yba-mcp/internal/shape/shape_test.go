@@ -269,3 +269,20 @@ func TestPageReturnsOutputID(t *testing.T) {
 		t.Errorf("a last page has no later pages, so no output_id:\n%s", s)
 	}
 }
+
+// An item over the budget comes back as an outline, and next_offset moves past it. The note
+// must say how to get that item, or a model that follows next_offset skips it for good.
+func TestOversizedItemNoteNamesItsOffset(t *testing.T) {
+	big := `{"a":"` + strings.Repeat("x", 3*MinBudget) + `"}`
+	s, more := FitPage("[1,"+big+",2]", Request{Offset: 1, Budget: MinBudget, OutputID: "id1"})
+	if !more || !strings.Contains(s, "next_offset skips it") ||
+		!strings.Contains(s, "call again with offset 1 and this output_id and 'fields'") {
+		t.Errorf("more=%t\n%s", more, s)
+	}
+	// As the last item there is no next_offset, so the note does not mention one.
+	s, more = FitPage("[1,"+big+"]", Request{Offset: 1, Budget: MinBudget, OutputID: "id1"})
+	if more || strings.Contains(s, "next_offset") ||
+		!strings.Contains(s, "call again with offset 1 and 'fields'") {
+		t.Errorf("last item: more=%t\n%s", more, s)
+	}
+}
