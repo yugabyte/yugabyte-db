@@ -1,7 +1,6 @@
 package com.yugabyte.yw.commissioner;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.google.common.annotations.VisibleForTesting;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.yugabyte.yw.common.PlatformScheduler;
@@ -149,8 +148,7 @@ public class SlowQueriesAggregator {
   }
 
   // An E'' literal reads backslashes the same whatever standard_conforming_strings is set to.
-  @VisibleForTesting
-  static String toEscapeStringLiteral(String value) {
+  private static String toEscapeStringLiteral(String value) {
     return "E'" + value.replace("\\", "\\\\").replace("'", "''") + "'";
   }
 }
