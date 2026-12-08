@@ -181,6 +181,16 @@ public class TaskMapperTest {
   }
 
   @Test
+  public void everyV2ExportTypeIsAServerType() {
+    for (ExportType v : ExportType.values()) {
+      boolean isServer =
+          Arrays.stream(com.yugabyte.yw.models.helpers.telemetry.ExportType.values())
+              .anyMatch(t -> t.name().equals(v.toString()));
+      assertTrue(v + " must be in the server ExportType enum", isServer);
+    }
+  }
+
+  @Test
   public void toTask_keepsOnlyPublicExportTypes() {
     ArrayNode values = Json.newArray();
     Arrays.stream(com.yugabyte.yw.models.helpers.telemetry.ExportType.values())
