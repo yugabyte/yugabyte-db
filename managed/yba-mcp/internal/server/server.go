@@ -7,6 +7,8 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -30,6 +32,7 @@ import (
 type Server struct {
 	Version  string
 	ix       *manifest.Index
+	root     map[string]bool // names of the root command's flags
 	classes  *classes.File
 	targets  targets.Registry
 	run      *runner.Runner
@@ -59,8 +62,12 @@ const MinResult = 8000
 // the max size of a tool result, in bytes.
 func New(version string, m *manifest.Manifest, cf *classes.File, reg targets.Registry,
 	r *runner.Runner, helpHome string, budget int) *Server {
-	return &Server{Version: version, ix: manifest.NewIndex(m), classes: cf, targets: reg,
-		run: r, helpHome: helpHome, budget: budget, cache: map[string]cached{}}
+	root := map[string]bool{}
+	for _, f := range m.GlobalFlags {
+		root[f.Name] = true
+	}
+	return &Server{Version: version, ix: manifest.NewIndex(m), root: root, classes: cf,
+		targets: reg, run: r, helpHome: helpHome, budget: budget, cache: map[string]cached{}}
 }
 
 // MCP returns the MCP server with all read-only tools registered.
@@ -86,10 +93,10 @@ func (s *Server) MCP() *mcp.Server {
 		Description: "Run one read command of the yba CLI on a target and return its JSON " +
 			"output. Pass filter flags to keep the output small, and 'fields' to keep only " +
 			"the paths you need in each item. A result over the size budget comes back as " +
-			"a page with total, truncated and next_offset; call again with that offset for " +
-			"more. For backup list, backup restore list, backup schedule list, alert list, " +
-			"and alert policy list, always pass a filter, because the server fetches every " +
-			"page. Examples: " +
+			"a page with total, truncated, next_offset and output_id; call again with that " +
+			"offset and output_id for more. For backup list, backup restore list, backup " +
+			"schedule list, alert list, and alert policy list, always pass a filter, because " +
+			"the server fetches every page. Examples: " +
 			`{"target":"prod","command":["universe","describe"],"flags":{"name":"u1"}}, ` +
 			`{"target":"prod","command":["universe","list"],"fields":["name",` +
 			`"universeUUID","universeDetails.clusters.userIntent.ybSoftwareVersion"]}`},
@@ -241,18 +248,14 @@ func (s *Server) getHelp(ctx context.Context, _ *mcp.CallToolRequest,
 		class = "command group; pick one of its subcommands"
 	}
 	head := fmt.Sprintf("%s\n%s\n", class, flagSummary(c))
-	body := dropRootFlags(runner.StripANSI(res.Stdout), c)
+	body := dropRootFlags(runner.StripANSI(res.Stdout), s.root)
 	return textResult(false, shape.CutText(head+body, s.budget)), nil, nil
 }
 
-// dropRootFlags removes the root flags (--host, --apiToken, ...) from the "Global Flags"
-// section of a help text. The model cannot set them, and they are most of the text. The
-// flags that a parent group passes down stay.
-func dropRootFlags(help string, c *manifest.Command) string {
-	allowed := map[string]bool{}
-	for _, f := range c.Flags {
-		allowed[f.Name] = !classes.ReservedFlags[f.Name]
-	}
+// dropRootFlags removes the root flags (--host, --apiToken, ...) and the reserved flags from
+// the "Global Flags" section of a help text. The model cannot set them, and they are most of
+// the text. The flags that a parent group passes down stay, for leaves and groups alike.
+func dropRootFlags(help string, root map[string]bool) string {
 	var out []string
 	in, keep := false, false
 	for _, line := range strings.Split(help, "\n") {
@@ -266,7 +269,7 @@ func dropRootFlags(help string, c *manifest.Command) string {
 				in = false
 			} else {
 				if m := flagNameRE.FindStringSubmatch(line); m != nil {
-					keep = allowed[m[1]]
+					keep = !root[m[1]] && !classes.ReservedFlags[m[1]]
 				}
 				if keep {
 					out = append(out, line)
@@ -300,7 +303,7 @@ func flagSummary(c *manifest.Command) string {
 		out += "required flags: " + strings.Join(req, ", ") + "\n"
 	}
 	if len(blocked) > 0 {
-		out += "flags the server sets, not the model: " + strings.Join(blocked, ", ") + "\n"
+		out += "flags the model cannot set: " + strings.Join(blocked, ", ") + "\n"
 	}
 	return out
 }
@@ -311,7 +314,9 @@ type runIn struct {
 	Flags   map[string]any `json:"flags,omitempty" jsonschema:"flag name to a value or a list"`
 	Fields  []string       `json:"fields,omitempty" jsonschema:"dot paths to keep in each item"`
 	Offset  int            `json:"offset,omitempty" jsonschema:"first item, from next_offset"`
-	Limit   int            `json:"limit,omitempty" jsonschema:"max items to return"`
+	// OutputID ties a later page to the CLI output of its first page.
+	OutputID string `json:"output_id,omitempty" jsonschema:"output_id from the earlier page"`
+	Limit    int    `json:"limit,omitempty" jsonschema:"max items to return"`
 }
 
 // BuildArgs checks flags against the manifest and builds the argv. The model never sets a
@@ -395,7 +400,11 @@ func (s *Server) runRead(ctx context.Context, _ *mcp.CallToolRequest,
 		return errResult("offset and limit must not be negative"), nil, nil
 	}
 	ck := cacheKey(tg, args)
-	out, reused, errRes := s.cachedExec(ctx, tg, args, ck, in.Offset > 0)
+	reuse := ""
+	if in.Offset > 0 && in.OutputID != "" {
+		reuse = ck + "\x00" + in.OutputID
+	}
+	out, reused, errRes := s.cachedExec(ctx, tg, args, reuse)
 	if errRes != nil {
 		return errRes, nil, nil
 	}
@@ -404,11 +413,13 @@ func (s *Server) runRead(ctx context.Context, _ *mcp.CallToolRequest,
 		note = "the CLI ran again for this page, so items may have moved since the earlier " +
 			"pages. "
 	}
-	text, more := shape.FitPage(out, shape.Request{Fields: in.Fields,
-		Offset: in.Offset, Limit: in.Limit, Budget: s.budget, Note: note})
-	// Only an output with later pages is kept, so that those pages reuse it.
+	id := outputID(out)
+	text, more := shape.FitPage(out, shape.Request{Fields: in.Fields, Offset: in.Offset,
+		Limit: in.Limit, Budget: s.budget, Note: note, OutputID: id})
+	// Only an output with later pages is kept, so that those pages reuse it. The key holds
+	// the output id, so a newer run of the same call never replaces an output in use.
 	if more && !reused {
-		s.store(ck, out)
+		s.store(ck+"\x00"+id, out)
 	}
 	return textResult(false, text), nil, nil
 }
@@ -423,10 +434,16 @@ func cacheKey(tg targets.Target, args []string) string {
 	return strings.Join(append([]string{tg.Name, tg.Host, stamp}, args...), "\x00")
 }
 
-// cachedExec runs the CLI, or returns the output of the same call from the last minute when
-// reuse is set. A first page always runs the CLI, so it is never stale.
-func (s *Server) cachedExec(ctx context.Context, tg targets.Target, args []string, key string,
-	reuse bool) (string, bool, *mcp.CallToolResult) {
+// outputID names a CLI output by its content.
+func outputID(out string) string {
+	h := sha256.Sum256([]byte(out))
+	return hex.EncodeToString(h[:6])
+}
+
+// cachedExec runs the CLI, or returns the cached output under key from the last minute when
+// key is set. A first page has no key and always runs the CLI, so it is never stale.
+func (s *Server) cachedExec(ctx context.Context, tg targets.Target, args []string,
+	key string) (string, bool, *mcp.CallToolResult) {
 	now := time.Now()
 	s.mu.Lock()
 	for k, c := range s.cache {
@@ -436,7 +453,7 @@ func (s *Server) cachedExec(ctx context.Context, tg targets.Target, args []strin
 	}
 	c, ok := s.cache[key]
 	s.mu.Unlock()
-	if reuse && ok {
+	if key != "" && ok {
 		return c.out, true, nil
 	}
 	out, errRes := s.exec(ctx, tg, args)
