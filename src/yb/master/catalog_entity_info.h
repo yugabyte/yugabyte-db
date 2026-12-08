@@ -360,6 +360,8 @@ class TabletInfo : public MetadataCowWrapper<PersistentTabletInfo> {
   void UpdateReplicaInfo(const std::string& ts_uuid, const TabletReplicaDriveInfo& drive_info);
 
   // Applies a heartbeat leader_info entry under one lock: lease decision, valid-leader time, write.
+  // The caller computes ht_lease_expired_too_long with IsHtLeaseExpiredForTooLong and the master
+  // clock, so TabletInfo needs no clock.
   void ProcessLeaderInfo(
       const std::string& ts_uuid, consensus::LeaderLeaseStatus leader_lease_status,
       MicrosTime ht_lease_exp, bool ht_lease_expired_too_long);
