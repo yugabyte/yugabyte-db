@@ -1001,6 +1001,7 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesForConsistentCDC(
 
     committed_op_id_index = GetCommittedAndMajorityReplicatedIndex().first;
     pending_messages = committed_op_id_index < majority_replicated_op_id_index;
+    res.have_more_messages = HaveMoreMessages(pending_messages);
 
     if (repl_index) {
       *repl_index = committed_op_id_index;
