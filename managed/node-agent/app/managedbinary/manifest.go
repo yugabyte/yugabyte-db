@@ -87,10 +87,12 @@ func (b *Binary) validate() error {
 	if b.ReportedVersion == "" || strings.ContainsAny(b.ReportedVersion, " \t\r\n") {
 		return fmt.Errorf("reported_version %q must be one non-empty word", b.ReportedVersion)
 	}
-	// Catches a version bump that did not update reported_version.
-	if !strings.HasPrefix(b.Version, b.ReportedVersion) {
-		return fmt.Errorf(
-			"reported_version %s is not a prefix of version %s", b.ReportedVersion, b.Version)
+	// Catches a version bump that did not update reported_version. Only a letters-only suffix
+	// such as -fips may differ, so 0.165.1-1 and 0.165.1 do not match 0.165.1-10-fips.
+	if !regexp.MustCompile(`^` + regexp.QuoteMeta(b.ReportedVersion) + `(-[a-z]+)?$`).
+		MatchString(b.Version) {
+		return fmt.Errorf("version %s is not reported_version %s plus an optional letters-only"+
+			" suffix", b.Version, b.ReportedVersion)
 	}
 	for _, platform := range supportedPlatforms {
 		if _, ok := b.Packages[platform]; !ok {
@@ -117,8 +119,8 @@ func (b *Binary) validate() error {
 	return nil
 }
 
-// containsVersion reports whether name holds version as a whole token, so 0.165.1-1 does not
-// match 0.165.1-10 or 0.165.1-1-fips.
+// containsVersion reports whether name holds version after a '_' or '-' (or the start) and
+// before a '_' or '.' (or the end), so 0.165.1-1 does not match 0.165.1-10 or 0.165.1-1-fips.
 func containsVersion(name, version string) bool {
 	return regexp.MustCompile(`(^|[_-])` + regexp.QuoteMeta(version) + `([_.]|$)`).
 		MatchString(name)
