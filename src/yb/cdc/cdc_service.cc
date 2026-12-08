@@ -173,8 +173,7 @@ DEFINE_RUNTIME_uint32(cdcsdk_tablet_not_of_interest_timeout_secs, 4 * 60 * 60,
                       "Timeout after which it can be inferred that tablet is not of interest "
                       "for the stream");
 
-DEFINE_RUNTIME_uint32(
-    cdcsdk_slot_active_time_update_interval_secs, 300,
+DEFINE_RUNTIME_uint32(cdcsdk_slot_active_time_update_interval_secs, 300,
     "How often each tserver saves the active time of each replication slot bound to a "
     "publication in the slot's cdc_state row. A slot's active time is the latest active time "
     "of its tablets. The tablets of such a slot expire only when the whole slot goes unread for "

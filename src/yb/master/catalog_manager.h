@@ -1884,12 +1884,13 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const std::vector<TableInfoPtr>& eligible_tables_info) REQUIRES(mutex_);
 
   // This method finds the intersection of tables between the qualified & unqualified table list of
-  // a stream to find unprocessed unqualified tables that needs to be removed from the stream.
+  // a stream to find unprocessed unqualified tables that needs to be removed from the stream. For a
+  // stream bound to a publication, every table in the unqualified list is unprocessed.
   void FindAllUnproccesedUnqualifiedTablesInCDCSDKStream(
       const xrepl::StreamId& stream_id,
       const google::protobuf::RepeatedPtrField<std::string>& qualified_table_ids,
       const google::protobuf::RepeatedPtrField<std::string>& unqualified_table_ids,
-      const std::vector<TableInfoPtr>& eligible_tables_info);
+      const std::vector<TableInfoPtr>& eligible_tables_info, bool is_publications_bound_stream);
 
   Status ValidateCDCSDKRequestProperties(
       const CreateCDCStreamRequestPB& req, const std::string& source_type_option_value,

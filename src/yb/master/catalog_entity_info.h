@@ -1255,10 +1255,14 @@ class CdcsdkPublicationDdlStateInfo
 
   const TransactionId& transaction_id() const { return transaction_id_; }
 
-  // Checks if this is an in-memory record that the cleanup of tables dropped from the publication
-  // adds while it changes the publication's slots (see
-  // CatalogManager::CleanUpPublicationDroppedTables).
-  bool is_publication_dropped_tables_cleanup_record() const { return transaction_id_.IsNil(); }
+  // Checks if this is an in-memory record that locks the publication while tables are removed from
+  // its slots. Two places add one:
+  // - the cleanup of tables dropped from the publication (see
+  // CatalogManager::CleanUpPublicationDroppedTables),
+  // - a request to remove a table from one of its slots, sent for an expired table or by the
+  // yb-admin command remove_user_table_from_change_data_stream (see
+  // CatalogManager::AddTableForRemovalFromCDCSDKStream).
+  bool is_publication_table_cleanup_record() const { return transaction_id_.IsNil(); }
 
   // Set when PG aborts the DDL while its AlterPublicationModifyTables RPC is still running, e.g.
   // after PG timed out waiting for the RPC. Before writing AWAITING_COMMIT, the RPC checks this
