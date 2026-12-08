@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -75,7 +77,9 @@ func serveCmd(args []string) {
 	cli := fs.String("cli-path", "", "yba CLI binary (default: the one next to yba-mcp)")
 	reg := fs.String("target-file", targets.DefaultPath, "target registry file")
 	preview := fs.Bool("preview", false, "allow preview commands (YBA_FF_PREVIEW=true)")
-	timeout := fs.Duration("call-timeout", 60*time.Second, "per-call timeout")
+	// Below the 60s request timeout of common MCP clients, so the model gets this server's
+	// error with its hint, not a generic client timeout.
+	timeout := fs.Duration("call-timeout", 45*time.Second, "per-call timeout")
 	maxResult := fs.Int("max-result", 40000, "max size of one tool result, in bytes, "+
 		"at least 8000; keep it under the AI client's limit")
 	_ = fs.Parse(args)
@@ -104,7 +108,10 @@ func serveCmd(args []string) {
 	// The read limit only protects memory; the result budget is what the model gets.
 	r := runner.New(*cli, *preview, *timeout, 32<<20, 4)
 	s := server.New(Version, man, cf, targets.Registry{Path: *reg}, r, home, *maxResult)
-	if err := s.MCP().Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+	// On SIGINT or SIGTERM, Run returns, so the deferred cleanup of the help HOME runs.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := s.MCP().Run(ctx, &mcp.StdioTransport{}); err != nil {
 		log.Printf("server stopped: %v", err)
 	}
 }
