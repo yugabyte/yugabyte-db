@@ -2063,13 +2063,9 @@ std::vector<TabletId> CDCSDKVirtualWAL::GetTabletIdsFromVirtualWAL() {
 }
 
 bool CDCSDKVirtualWAL::IsCatalogTableEligibleForCDC(const TableId& table_id) const {
-  return table_id == pg_class_table_id_ || table_id == pg_enum_table_id_ ||
-         table_id == pg_publication_rel_table_id_ ||
-         table_id == pg_replication_origin_table_id_ || table_id == pg_publication_table_id_ ||
-         (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl &&
-          std::ranges::any_of(kTxnDdlCatalogTableOids, [&](uint32_t table_oid) {
-            return table_id == GetPgsqlTableId(pg_database_oid_, table_oid);
-          }));
+  const auto catalog_table_ids = GetLogicalReplicationCatalogTableIds(
+      pg_database_oid_, FLAGS_ysql_yb_enable_replication_slot_transactional_ddl);
+  return std::ranges::find(catalog_table_ids, table_id) != catalog_table_ids.end();
 }
 
 bool CDCSDKVirtualWAL::IsDmlOnPgCatalogTableForDetectingDDL(

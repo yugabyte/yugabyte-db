@@ -4963,19 +4963,9 @@ bool CDCServiceImpl::IsCDCSDKSnapshotBootstrapRequest(const CDCSDKCheckpointPB& 
 
 Result<std::vector<TableId>> CDCServiceImpl::GetStreamableCatalogTables(
     const NamespaceId& namespace_id) {
-  std::vector<TableId> table_ids;
-  auto pg_database_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(namespace_id));
-  table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgClassTableOid));
-  table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgEnumTableOid));
-  if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) {
-    for (const auto table_oid : kTxnDdlCatalogTableOids) {
-      table_ids.push_back(GetPgsqlTableId(pg_database_oid, table_oid));
-    }
-  }
-  table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgPublicationRelOid));
-  table_ids.push_back(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
-  table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgPublicationOid));
-  return table_ids;
+  return GetLogicalReplicationCatalogTableIds(
+      VERIFY_RESULT(GetPgsqlDatabaseOid(namespace_id)),
+      FLAGS_ysql_yb_enable_replication_slot_transactional_ddl);
 }
 
 Result<bool> CDCServiceImpl::IsStreamableCatalogTable(
