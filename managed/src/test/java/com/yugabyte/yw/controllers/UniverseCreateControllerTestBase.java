@@ -54,8 +54,10 @@ import com.yugabyte.yw.common.ReleaseContainer;
 import com.yugabyte.yw.common.ReleaseManager;
 import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
 import com.yugabyte.yw.common.utils.Pair;
+import com.yugabyte.yw.forms.AdditionalServicesStateData;
 import com.yugabyte.yw.forms.NodeInstanceFormData;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
@@ -419,6 +421,91 @@ public abstract class UniverseCreateControllerTestBase extends UniverseControlle
     assertThat(th.getTargetName(), allOf(notNullValue(), equalTo("SingleUserUniverse")));
     assertThat(th.getType(), allOf(notNullValue(), equalTo(CustomerTask.TaskType.Create)));
     assertAuditEntry(1, customer.getUuid());
+  }
+
+  @Test
+  public void testUniverseCreateWithClientEarlyoomDisabled() {
+    ObjectNode services = Json.newObject().put("earlyoomEnabled", false);
+    AdditionalServicesStateData data = createUniverseWithEarlyoomState(services);
+    assertFalse(data.isEarlyoomEnabled());
+    assertTrue(data.isEarlyoomDisabledByUser());
+  }
+
+  @Test
+  public void testUniverseCreateWithClientEarlyoomEnabledOverwritesDisabledByUser() {
+    ObjectNode services =
+        Json.newObject().put("earlyoomEnabled", true).put("earlyoomDisabledByUser", true);
+    AdditionalServicesStateData data = createUniverseWithEarlyoomState(services);
+    assertTrue(data.isEarlyoomEnabled());
+    assertFalse(data.isEarlyoomDisabledByUser());
+  }
+
+  @Test
+  public void testUniverseCreateWithDefaultEarlyoomOn() {
+    stubEarlyoomByDefault(true);
+    AdditionalServicesStateData data = createUniverseWithEarlyoomState(null);
+    assertTrue(data.isEarlyoomEnabled());
+    assertFalse(data.isEarlyoomDisabledByUser());
+  }
+
+  @Test
+  public void testUniverseCreateWithDefaultEarlyoomOff() {
+    stubEarlyoomByDefault(false);
+    AdditionalServicesStateData data = createUniverseWithEarlyoomState(null);
+    assertFalse(data.isEarlyoomEnabled());
+    assertFalse(data.isEarlyoomDisabledByUser());
+  }
+
+  // Every scope here reads the mocked config, so the reference.conf default does not apply.
+  private void stubEarlyoomByDefault(boolean enabled) {
+    when(mockRuntimeConfig.getBoolean(ProviderConfKeys.enableEarlyoomByDefaultForProvider.getKey()))
+        .thenReturn(enabled);
+  }
+
+  /**
+   * Creates an AWS universe, sending {@code additionalServicesStateData} when it is not null, and
+   * returns the state that create hands to the CreateUniverse task.
+   */
+  private AdditionalServicesStateData createUniverseWithEarlyoomState(ObjectNode servicesJson) {
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.CreateUniverse);
+    ArgumentCaptor<UniverseDefinitionTaskParams> paramsCaptor =
+        ArgumentCaptor.forClass(UniverseDefinitionTaskParams.class);
+    when(mockCommissioner.submit(eq(TaskType.CreateUniverse), paramsCaptor.capture()))
+        .thenReturn(fakeTaskUUID);
+
+    Provider p = ModelFactory.awsProvider(customer);
+    String accessKeyCode = "someKeyCode";
+    AccessKey.create(p.getUuid(), accessKeyCode, new AccessKey.KeyInfo());
+    Region r = Region.create(p, "region-1", "PlacementRegion 1", "default-image");
+    AvailabilityZone.createOrThrow(r, "az-1", "PlacementAZ 1", "subnet-1");
+    AvailabilityZone.createOrThrow(r, "az-2", "PlacementAZ 2", "subnet-2");
+    InstanceType i =
+        InstanceType.upsert(
+            p.getUuid(), "c3.xlarge", 10, 5.5, new InstanceType.InstanceTypeDetails());
+
+    ObjectNode bodyJson = Json.newObject();
+    ObjectNode userIntentJson =
+        Json.newObject()
+            .put("universeName", "EarlyoomUniverse")
+            .put("instanceType", i.getInstanceTypeCode())
+            .put("replicationFactor", 3)
+            .put("numNodes", 3)
+            .put("provider", p.getUuid().toString())
+            .put("accessKeyCode", accessKeyCode)
+            .put("enableYCQL", "false")
+            .put("ybSoftwareVersion", "0.0.0.1-b1");
+    userIntentJson.set("regionList", Json.newArray().add(r.getUuid().toString()));
+    userIntentJson.set("deviceInfo", createValidDeviceInfo(Common.CloudType.aws));
+    setClustersAndNodeDetailsSet(
+        bodyJson, userIntentJson, placement(p, 2), i.getInstanceTypeCode());
+    if (servicesJson != null) {
+      bodyJson.set("additionalServicesStateData", servicesJson);
+    }
+
+    assertOk(sendCreateRequest(bodyJson));
+    AdditionalServicesStateData data = paramsCaptor.getValue().additionalServicesStateData;
+    assertNotNull(data);
+    return data;
   }
 
   @Test
