@@ -4506,22 +4506,6 @@ yb_make_derived_restrictinfo(PlannerInfo *root, OpExpr *clause)
 }
 
 /*
- * yb_expr_safe_to_derive
- *	  True if expr matches one of the allowlisted index-expression shapes.
- *	  Used to gate derivation when the substituted side cannot be
- *	  const-folded at plan time.
- *
- *	  Currently allows yb_hash_code(...) and yb_hash_code(...) % const_int,
- *	  matching the cases the derived-equalities feature was built around
- *	  (sharding/bucket helpers).  Other shapes can be added here as needed.
- */
-static bool
-yb_expr_safe_to_derive(Expr *expr)
-{
-	return yb_hash_code_of_expr(expr) != NULL;
-}
-
-/*
  * yb_safely_fold_substituted
  *	  Constant-fold and null-check the substituted side of a derived
  *	  equality.  Returns the folded Node on success, NULL if the

@@ -315,7 +315,7 @@ extern void ybTraceCheapestPaths(RelOptInfo *rel, char *msg);
 extern bool yb_safe_to_substitute_for_var(Expr *expr, Var *var,
 										 Oid collation, List *opfamilies,
 										 bool hash_only);
-extern FuncExpr *yb_hash_code_of_expr(Expr *expr);
+extern FuncExpr *yb_expr_safe_to_derive(Expr *expr);
 extern bool yb_expr_hashes_only_vars(Expr *expr);
 extern Expr *yb_expr_as_var_type(Expr *expr, Var *var);
 extern Relids yb_get_batched_relids(NestPath *nest);

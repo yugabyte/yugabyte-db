@@ -4191,38 +4191,52 @@ yb_expr_as_var_type(Expr *expr, Var *var)
 }
 
 /*
- * yb_hash_code_of_expr
- *	  If expr is yb_hash_code(...) or yb_hash_code(...) % <non-null const>,
- *	  possibly under no-op casts, return the yb_hash_code call; otherwise
- *	  NULL.
+ * yb_expr_safe_to_derive
+ *	  If expr matches one of the allowlisted index-expression shapes, return
+ *	  its yb_hash_code call; otherwise NULL.  Used to gate derivation when the
+ *	  substituted side cannot be const-folded at plan time.
+ *
+ *	  Currently allows yb_hash_code(...) and yb_hash_code(...) % const_int,
+ *	  matching the cases the derived-equalities feature was built around
+ *	  (sharding/bucket helpers).  Other shapes can be added here as needed.
  */
 FuncExpr *
-yb_hash_code_of_expr(Expr *expr)
+yb_expr_safe_to_derive(Expr *expr)
 {
+	if (expr == NULL)
+		return NULL;
+
+	/* The expression itself may be wrapped in a no-op cast. */
 	while (expr && IsA(expr, RelabelType))
 		expr = ((RelabelType *) expr)->arg;
 
-	if (expr && IsA(expr, OpExpr))
+	if (IsA(expr, FuncExpr) &&
+		((FuncExpr *) expr)->funcid == F_YB_HASH_CODE)
+		return (FuncExpr *) expr;
+
+	/* yb_hash_code(...) % const */
+	if (IsA(expr, OpExpr))
 	{
 		OpExpr	   *op = (OpExpr *) expr;
+		Node	   *lhs;
 		Node	   *rhs;
 
 		/* int4 modulus operator oid */
 		if (op->opno != 530 || list_length(op->args) != 2)
 			return NULL;
+		lhs = (Node *) linitial(op->args);
 		rhs = (Node *) lsecond(op->args);
+		while (lhs && IsA(lhs, RelabelType))
+			lhs = (Node *) ((RelabelType *) lhs)->arg;
 		while (rhs && IsA(rhs, RelabelType))
 			rhs = (Node *) ((RelabelType *) rhs)->arg;
-		if (!rhs || !IsA(rhs, Const) || ((Const *) rhs)->constisnull)
-			return NULL;
-		expr = (Expr *) linitial(op->args);
-		while (expr && IsA(expr, RelabelType))
-			expr = ((RelabelType *) expr)->arg;
+		if (lhs && IsA(lhs, FuncExpr) &&
+			((FuncExpr *) lhs)->funcid == F_YB_HASH_CODE &&
+			rhs && IsA(rhs, Const) &&
+			!((Const *) rhs)->constisnull)
+			return (FuncExpr *) lhs;
 	}
 
-	if (expr && IsA(expr, FuncExpr) &&
-		((FuncExpr *) expr)->funcid == F_YB_HASH_CODE)
-		return (FuncExpr *) expr;
 	return NULL;
 }
 
@@ -4234,7 +4248,7 @@ yb_hash_code_of_expr(Expr *expr)
 bool
 yb_expr_hashes_only_vars(Expr *expr)
 {
-	FuncExpr   *hash = yb_hash_code_of_expr(expr);
+	FuncExpr   *hash = yb_expr_safe_to_derive(expr);
 	ListCell   *lc;
 
 	if (hash == NULL)
