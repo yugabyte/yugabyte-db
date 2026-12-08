@@ -271,7 +271,7 @@ To install earlyoom on universes you create after you change these settings:
 
 YugabyteDB Anywhere installs and starts earlyoom while it provisions the nodes. With the default settings, earlyoom acts when available memory falls to 5% of the node and prefers PostgreSQL processes.
 
-To change the arguments earlyoom runs with, set the config key `yb.node_agent.earlyoom_default_args` at Global, Customer, or Provider scope. The new arguments apply to universes you create afterward. The value replaces the default arguments, `-m 5 -r 240 --prefer 'postgres' -K`, so include every option you want earlyoom to use. YugabyteDB Anywhere reads the `-m`, `-M`, `--prefer`, `-r`, and `-K` options from this value. For example, `-m 10 -r 240 --prefer 'postgres' -K` makes earlyoom act when available memory falls to 10%. For a description of each option, refer to the [earlyoom command line options](https://github.com/yugabyte/earlyoom/tree/yb-master#command-line-options).
+earlyoom runs with the arguments `-m 5 -r 240 --prefer 'postgres' -K`. For a description of each option, refer to the [earlyoom command line options](https://github.com/yugabyte/earlyoom/tree/yb-master#command-line-options). To use different arguments, contact {{% support-platform %}}. The new arguments apply to universes you create afterward.
 
 To install earlyoom on an existing universe on AWS, GCP, Azure, or OCI, also set **Whether to install and enable earlyoom during OS upgrade** (config key `yb.node_agent.enable_earlyoom_on_os_upgrade`) to true, then [upgrade the Linux version](../../manage-deployments/upgrade-nodes-csp/#upgrade-linux-version). The upgrade installs earlyoom when **Enable earlyoom by default** is true and the universe does not already run it.
 
