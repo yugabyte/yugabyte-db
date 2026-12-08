@@ -82,7 +82,9 @@ struct CollectedVector {
 // invisible, which is also what the search path does with it.
 // Compaction cannot drop a vector referenced at the read time: VectorMergeFilter drops a vector
 // only when its reverse mapping entry is gone, not just tombstoned, and regular compaction removes
-// a tombstone only below the history cutoff, which the read time is registered at or above.
+// a tombstone only below the history cutoff, which the read time is registered at or above. An
+// index without the reverse mapping drops vectors by their deletions at or below its deletions
+// cutoff, which is at or below that history cutoff too.
 class VectorIndexChecker {
  public:
   VectorIndexChecker(
@@ -102,12 +104,7 @@ class VectorIndexChecker {
     SCHECK(VERIFY_RESULT(vector_index_.BackfillDone()), TryAgain,
            "Vector index backfill is in progress");
 
-    auto read_ht = VERIFY_RESULT(tablet_.SafeTime(RequireLease::kFalse));
-    if (auto* participant = tablet_.transaction_participant()) {
-      auto min_running_ht = participant->MinRunningHybridTime();
-      SCHECK_NE(min_running_ht, HybridTime::kInvalid, TryAgain, "Transactions are not loaded yet");
-      read_ht = std::min(read_ht, min_running_ht.Decremented());
-    }
+    auto read_ht = VERIFY_RESULT(tablet_.SafeTimeBelowRunningTransactions());
     // Keeps the history at read_ht from being compacted away during the check.
     auto read_operation = ScopedReadOperation::Create(
         &tablet_, RequireLease::kFalse, ReadHybridTime::SingleTime(read_ht));

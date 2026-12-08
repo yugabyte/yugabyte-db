@@ -823,6 +823,10 @@ class Tablet : public AbstractTablet,
     return transaction_participant_.get();
   }
 
+  // Returns the safe time, kept below the start of every running transaction, so every write at or
+  // below it is applied. TryAgain until the transactions are loaded.
+  Result<HybridTime> SafeTimeBelowRunningTransactions();
+
   // Returns true if the tablet was created after a split but it has not yet had data from it's
   // parent which are now outside of its key range removed.
   Result<bool> StillHasOrphanedPostSplitData();

@@ -33,6 +33,7 @@
 #include "yb/rocksdb/write_batch.h"
 
 #include "yb/vector_index/vector_index_fwd.h"
+#include "yb/vector_index/vector_lsm_deletions.h"
 
 namespace yb {
 namespace docdb {
@@ -299,6 +300,14 @@ class VectorIndexesUpdater {
   // at the same time, and the vector index feed is gated by it.
   Status Feed(
       rocksdb::DirectWriteHandler& handler, Slice key, Slice value, DocHybridTime write_time);
+
+  // Adds the deletions of ids, vector ids one after another, to the indexes without the reverse
+  // mapping: compaction has nothing else to drop their deleted vectors by. write_ht is the time the
+  // deletions are stored at, like the reverse mapping tombstones, and gates the indexes as it does
+  // the rows, see IntentApplyShouldUpdateVectorIndex. deletion_ht is the local time of the
+  // operation, see VectorLSMOptions::deletions_cutoff.
+  Status DeleteVectors(Slice ids, HybridTime write_ht, HybridTime deletion_ht);
+
   Status Complete();
 
   // Whether an index this update applies to takes the row with the specified key, written at
@@ -344,6 +353,7 @@ class VectorIndexesUpdater {
   struct IndexBatch {
     // TODO(#30819 vector_index) Optimize memory management
     DocVectorIndexInsertEntries entries;
+    vector_index::VectorLSMDeletionList deletions;
     // Got a row to apply to the index, possibly with a NULL vector, see Complete.
     bool should_apply = false;
   };

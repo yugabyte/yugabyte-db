@@ -337,8 +337,7 @@ class XClusterWriteImplementation : public XClusterWriteInterface {
       }
       auto& write_batch = *op_tablet_request.request->mutable_write_batch();
       // Empty batch level ids tombstone nothing but mark the tablet as having vector deletions, so
-      // its searches check their candidates. Tables without the reverse mapping send only empty
-      // ids, see DocWriteBatch::MarkVectorDeletion.
+      // its searches check their candidates.
       write_batch.dup_delete_vector_ids(Slice());
       if (delete_vector_ids.empty()) {
         continue;

@@ -939,8 +939,8 @@ TEST_F(PgVectorIndexUtilTest, SstDump) {
       output);
 }
 
-// With vector_index_store_payload enabled the vector index writes no reverse mapping entries
-// at all, neither on insert nor on delete.
+// With vector_index_store_payload enabled the vector index writes no reverse mapping entries, only
+// the tombstones of deleted and replaced vectors, see PgsqlWriteOperation::FillRemovedVectorId.
 TEST_F(PgVectorIndexUtilTest, SstDumpStoredYbctid) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
 
@@ -954,10 +954,15 @@ TEST_F(PgVectorIndexUtilTest, SstDumpStoredYbctid) {
   ASSERT_OK(conn.Execute("DELETE FROM test WHERE id = 2"));
   ASSERT_OK(conn.Execute("UPDATE test SET embedding = '[10, 20, 30]' WHERE id = 4"));
 
-  // Neither the deleted vector of row 2 nor the vector replaced by the update of row 4 add a
-  // reverse mapping entry.
+  // The deleted vector of row 2 and the vector replaced by the update of row 4 add only
+  // tombstones.
   ASSERT_OK(cluster_->FlushTablets());
-  ASSERT_STR_EQ_VERBOSE_TRIMMED("", ASSERT_RESULT(DumpSingleTabletReverseMapping()));
+  ASSERT_STR_EQ_VERBOSE_TRIMMED(
+      R"#(
+          vector_0 -> DEL
+          vector_1 -> DEL
+      )#",
+      ASSERT_RESULT(DumpSingleTabletReverseMapping()));
 
   // Search resolves rows from the ybctids stored in the vector index and skips both the deleted
   // row and the vector left behind by the update, because it fetches the row they point to.
@@ -1130,7 +1135,8 @@ TEST_F(PgVectorIndexUtilTest, IndexCheckStoredPayload) {
 }
 
 // The reverse mapping decision is fixed for the table, so an index created after the gflag is
-// turned off still stores payloads and the table keeps writing no reverse mapping entries.
+// turned off still stores payloads and the table keeps writing no reverse mapping entries, only the
+// tombstones of deleted vectors.
 TEST_F(PgVectorIndexUtilTest, StoredYbctidFixedForTable) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
 
@@ -1147,12 +1153,13 @@ TEST_F(PgVectorIndexUtilTest, StoredYbctidFixedForTable) {
   ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
   ASSERT_OK(cluster_->FlushTablets());
 
-  ASSERT_STR_EQ_VERBOSE_TRIMMED("", ASSERT_RESULT(DumpSingleTabletReverseMapping()));
+  ASSERT_STR_EQ_VERBOSE_TRIMMED(
+      "vector_0 -> DEL", ASSERT_RESULT(DumpSingleTabletReverseMapping()));
 }
 
-// A table created with vector_index_store_payload writes no reverse mapping, so compaction cannot
-// detect deleted vectors of its index and keeps them. Search skips them anyway, because the rows
-// their stored ybctids point to are gone.
+// A table created with vector_index_store_payload writes no reverse mapping, so compaction drops
+// the deleted vectors of its index only once their deletions are at or below the history cutoff.
+// Search skips them anyway, because the rows their stored ybctids point to are gone.
 TEST_F(PgVectorIndexUtilTest, SearchSkipsDeletedVectorsWithStoredYbctid) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
   // The range DELETE below is planned as a seq scan.
@@ -1173,8 +1180,6 @@ TEST_F(PgVectorIndexUtilTest, SearchSkipsDeletedVectorsWithStoredYbctid) {
   ASSERT_OK(conn.ExecuteFormat("DELETE FROM test WHERE id <= $0", kNumDeletedRows));
   ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
 
-  // TODO(vector_index): the deleted vectors are expected to be removed by compaction once
-  // deletions are delivered to the vector index, see VectorMergeFilter::DoFilter.
   ASSERT_OK(index.Compact());
   ASSERT_OK(index.WaitForCompaction());
   ASSERT_EQ(ASSERT_RESULT(index.TotalEntries()), kNumRows);
@@ -1185,6 +1190,72 @@ TEST_F(PgVectorIndexUtilTest, SearchSkipsDeletedVectorsWithStoredYbctid) {
   auto rows = ASSERT_RESULT(conn.FetchRows<int64_t>(query));
   std::ranges::sort(rows);
   ASSERT_EQ(AsString(rows), "[6, 7, 8, 9, 10]");
+}
+
+// A table created with vector_index_store_payload writes no reverse mapping, so its indexes get the
+// deletions of their vectors, and compaction drops deleted and replaced vectors, backfilled ones
+// included. After a restart the deletions are loaded with their chunks.
+TEST_F(PgVectorIndexUtilTest, CompactionDropsDeletedVectorsWithoutReverseMapping) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 0;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+
+  constexpr size_t kNumRows = 10;
+  constexpr size_t kNumBackfilledRows = kNumRows / 2;
+  auto conn = ASSERT_RESULT(MakeTable());
+  ASSERT_OK(InsertRows(conn, 1, kNumBackfilledRows));
+  ASSERT_OK(CreateIndex(conn));
+  ASSERT_OK(WaitNoBackgroundInserts(WaitForIntents::kFalse, 30s * kTimeMultiplier));
+  ASSERT_OK(InsertRows(conn, kNumBackfilledRows + 1, kNumRows));
+
+  // Delete a backfilled and an inserted row, and replace the vectors of two others the same way.
+  const auto before_deletions = cluster_->mini_master(0)->Now();
+  for (auto id : {size_t{1}, kNumRows}) {
+    ASSERT_OK(conn.ExecuteFormat("DELETE FROM test WHERE id = $0", id));
+  }
+  for (auto id : {size_t{2}, kNumRows - 1}) {
+    ASSERT_OK(conn.ExecuteFormat(
+        "UPDATE test SET embedding = '[100, 100, 100]' WHERE id = $0", id));
+  }
+  ASSERT_OK(WaitNoBackgroundInserts(WaitForIntents::kTrue, 30s * kTimeMultiplier));
+  const auto deletion_time = cluster_->mini_master(0)->Now();
+  {
+    auto vector_indexes = ListVectorIndexes(cluster_.get());
+    ASSERT_EQ(vector_indexes.size(), 1);
+    auto& index = *vector_indexes.front();
+    ASSERT_FALSE(index.HasReverseMapping());
+    ASSERT_OK(index.Flush());
+    ASSERT_OK(index.WaitForFlush());
+  }
+
+  ASSERT_OK(RestartCluster());
+  conn = ASSERT_RESULT(Connect());
+  auto vector_indexes = ListVectorIndexes(cluster_.get());
+  ASSERT_EQ(vector_indexes.size(), 1);
+  auto& index = *vector_indexes.front();
+  // The cutoff stays at the minimum until the transactions are loaded.
+  ASSERT_OK(WaitFor([&index, deletion_time]() -> Result<bool> {
+    return VERIFY_RESULT(index.context().DeletionsCutoff()) > deletion_time;
+  }, 30s * kTimeMultiplier, "Deletions cutoff above the deletions"));
+  ASSERT_OK(index.Compact());
+  ASSERT_OK(index.WaitForCompaction());
+
+  ASSERT_EQ(ASSERT_RESULT(VectorIndexInconsistencies()), "");
+  ASSERT_EQ(ASSERT_RESULT(index.TotalEntries()), kNumRows - 2);
+  const auto query = Format(
+      "SELECT id FROM test ORDER BY embedding $0 '[0, 0, 0]' LIMIT $1",
+      pgwrapper::DistanceOpName(distance_kind_), kNumRows);
+  auto rows = ASSERT_RESULT(conn.FetchRows<int64_t>(query));
+  std::ranges::sort(rows);
+  ASSERT_EQ(AsString(rows), "[2, 3, 4, 5, 6, 7, 8, 9]");
+
+  // The vectors live before the deletions are gone, so the tablet keeps refusing such reads after
+  // a restart. The indexes must not outlive their tablet server.
+  vector_indexes.clear();
+  ASSERT_OK(RestartCluster());
+  conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.ExecuteFormat(
+      "SET yb_read_time TO $0", before_deletions.GetPhysicalValueMicros()));
+  ASSERT_NOK_STR_CONTAINS(conn.FetchRows<int64_t>(query), "Snapshot too old");
 }
 
 // An index which stores payloads on a table which writes the reverse mapping drops deleted vectors

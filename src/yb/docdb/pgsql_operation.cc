@@ -2495,12 +2495,9 @@ Status PgsqlWriteOperation::FillRemovedVectorId(
   if (!old_vector_value) {
     return Status::OK();
   }
-  // A table which writes no reverse mapping has nothing to tombstone: its indexes store the ybctid
-  // with every vector, so search detects the deletion by fetching the row it points to.
-  if (!doc_read_context_->schema().table_properties().writes_vector_reverse_mapping()) {
-    data.doc_write_batch->MarkVectorDeletion();
-    return Status::OK();
-  }
+  // A table which writes no reverse mapping gets tombstones with nothing behind them, which regular
+  // compactions drop, while its vector indexes get the deletions, see
+  // VectorIndexesUpdater::DeleteVectors.
   auto vector_value = dockv::EncodedDocVectorValue::FromSlice(old_vector_value->binary_value());
   VLOG_WITH_FUNC(4) << "Old vector id: " << AsString(vector_value.DecodeId());
   data.doc_write_batch->DeleteVectorId(VERIFY_RESULT(vector_value.DecodeId()));
