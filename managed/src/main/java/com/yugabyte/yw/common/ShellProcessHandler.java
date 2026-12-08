@@ -79,7 +79,8 @@ public class ShellProcessHandler {
   // Reads the output that is kept in memory, a thread per stream. It has no bound and no queue: a
   // reader that had to wait for a thread would leave its process blocked on a full pipe. A read
   // can't be interrupted, so a reader whose pipe is held open by a process that outlived the
-  // command keeps its thread until that process exits.
+  // command keeps its thread until that process writes or exits. Once the command has exited, the
+  // JDK closes the pipe after that read returns, so a later write by that process fails.
   private final ExecutorService outputReaders;
 
   static final Pattern PYTHON_ERROR_PAT =
@@ -555,8 +556,8 @@ public class ShellProcessHandler {
     private final Future<?> readDone;
     private long size;
     private long skippedBytes;
-    // Set once getReader has returned: what is read after that is discarded, so that a process
-    // that keeps writing doesn't grow the buffer, while the pipe is still drained.
+    // Set once getReader has returned: what is read after that is discarded, so that it doesn't
+    // grow the buffer.
     private boolean done;
 
     OutputCollector(ExecutorService readers, InputStream stream, long maxBytes) {
