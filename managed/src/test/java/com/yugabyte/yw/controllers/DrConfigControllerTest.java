@@ -1822,8 +1822,8 @@ public class DrConfigControllerTest extends PlatformGuiceApplicationBaseTest {
     DrConfig drConfig = createDrConfigForPitrParamsEdit();
     DrConfigEditForm form = new DrConfigEditForm();
     form.webhookUrls = List.of("https://example.com/hook");
-    UUID taskUUID = buildTaskInfo(null, TaskType.EditDrConfigParams);
-    when(mockCommissioner.submit(any(), any())).thenReturn(taskUUID);
+    when(mockCommissioner.submit(any(), any()))
+        .thenAnswer(invocation -> buildTaskInfo(null, TaskType.EditDrConfigParams));
 
     List<State> states = List.of(State.Replicating, State.Paused, State.Halted);
     for (State state : states) {
