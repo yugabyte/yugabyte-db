@@ -100,6 +100,10 @@ void TServerMetricsHeartbeatDataProvider::AddData(
 void TServerMetricsHeartbeatDataProvider::OnHeartbeatResponse(
     const master::TSHeartbeatResponsePB& resp) {
   if (resp.tablet_metadata_processed()) {
+    for (const auto& tablet_id : resp.tablet_metadata_not_applied()) {
+      pending_storage_metadata_.erase(tablet_id);
+      pending_full_compaction_status_.erase(tablet_id);
+    }
     for (auto& [tablet_id, storage_metadata] : pending_storage_metadata_) {
       acked_storage_metadata_[tablet_id] = std::move(storage_metadata);
     }
