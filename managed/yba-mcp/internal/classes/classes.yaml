@@ -288,6 +288,7 @@ commands:
   storage-config s3 list: read
   storage-config s3 update: write
   task abort: write
+  task describe: read
   task list: read
   task retry: write
   telemetry-provider awscloudwatch create: write

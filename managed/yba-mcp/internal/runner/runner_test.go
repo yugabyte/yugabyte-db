@@ -29,8 +29,9 @@ func TestCleanEnvAndArgs(t *testing.T) {
 	t.Setenv("YBA_APITOKEN", "leak")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "leak")
 	t.Setenv("VAULT_TOKEN", "leak")
+	t.Setenv("GODEBUG", "fips140=on")
 	cli := fakeCLI(t, `echo "args=$*"; env | grep -E '^(YBA_|AWS_|VAULT_)' | sort; `+
-		`test -n "$PATH" || echo no-path; echo err >&2; exit 3`)
+		`test -n "$PATH" || echo no-path; echo "GODEBUG=$GODEBUG"; echo err >&2; exit 3`)
 	r := New(cli, true, 5*time.Second, 1024, 2)
 	res, err := r.Run(context.Background(), "", []string{"universe", "list", "--name=a b"})
 	if err != nil {
@@ -39,7 +40,7 @@ func TestCleanEnvAndArgs(t *testing.T) {
 	if res.ExitCode != 3 || strings.TrimSpace(res.Stderr) != "err" {
 		t.Errorf("exit %d stderr %q", res.ExitCode, res.Stderr)
 	}
-	want := "args=universe list --name=a b\nYBA_FF_PREVIEW=true\n"
+	want := "args=universe list --name=a b\nYBA_FF_PREVIEW=true\nGODEBUG=fips140=on\n"
 	if res.Stdout != want {
 		t.Errorf("stdout %q, want %q", res.Stdout, want)
 	}
