@@ -27,6 +27,9 @@ class TabletContext {
 
   // See log::Log::WalState.
   virtual log::WalEntryState WalState(const OpId& op_id) = 0;
+
+  // Whether the owner failed, so the tablet never completes startup.
+  virtual bool Failed() const = 0;
 };
 
 // Context of a tablet not owned by a TabletPeer, e.g. one opened by a tool or a test.
@@ -35,6 +38,10 @@ class StandaloneTabletContext : public TabletContext {
   // There is no WAL to wait for, so flushes are not constrained.
   log::WalEntryState WalState(const OpId&) override {
     return log::WalEntryState::kDurable;
+  }
+
+  bool Failed() const override {
+    return false;
   }
 
   static StandaloneTabletContext& Instance() {

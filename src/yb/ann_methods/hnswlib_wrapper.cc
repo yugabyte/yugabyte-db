@@ -318,9 +318,10 @@ class HnswlibIndex :
         options_.dimensions * sizeof(Scalar));
   }
 
-  Result<VectorIndexIfPtr<Vector, DistanceResult>> DoSaveIndex(const std::string& path) {
+  Result<VectorIndexIfPtr<Vector, DistanceResult>> DoSaveIndex(
+      const std::string& path, std::span<const vector_index::VectorLSMDeletion> deletions) {
     return ImportYbHnsw<Vector, DistanceResult>(
-        *hnsw_, path, block_cache_, options_, this->payloads());
+        *hnsw_, path, block_cache_, options_, this->payloads(), deletions);
   }
 
   Status DoLoadIndex(const std::string& path, size_t) {

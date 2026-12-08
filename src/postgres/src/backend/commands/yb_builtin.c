@@ -25,9 +25,7 @@
 
 #include <limits.h>
 #include <math.h>
-#ifdef HAVE_SYS_RESOURCE_H
 #include <sys/resource.h>
-#endif
 #ifdef HAVE_SYS_SELECT_H
 #include <sys/select.h>
 #endif
@@ -40,9 +38,6 @@
 #include "catalog/pg_type_d.h"
 #include "funcapi.h"
 #include "pg_yb_utils.h"
-#ifndef HAVE_GETRUSAGE
-#include "rusagestub.h"
-#endif
 #include "utils/builtins.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 
@@ -84,6 +79,7 @@ yb_heap_stats(PG_FUNCTION_ARGS)
 					   "Postgres current allocated bytes", INT8OID, -1, 0);
 	TupleDescInitEntry(tupdesc, (AttrNumber) 7,
 					   "PGGate current allocated bytes", INT8OID, -1, 0);
+	TupleDescFinalize(tupdesc);
 	BlessTupleDesc(tupdesc);
 
 	if (yb_enable_memory_tracking)
@@ -143,6 +139,7 @@ yb_getrusage(PG_FUNCTION_ARGS)
 	TupleDescInitEntry(tupdesc, (AttrNumber) 14, "nsignals", INT8OID, -1, 0);
 	TupleDescInitEntry(tupdesc, (AttrNumber) 15, "nvcsw", INT8OID, -1, 0);
 	TupleDescInitEntry(tupdesc, (AttrNumber) 16, "nivcsw", INT8OID, -1, 0);
+	TupleDescFinalize(tupdesc);
 	BlessTupleDesc(tupdesc);
 
 	/*
@@ -157,9 +154,9 @@ yb_getrusage(PG_FUNCTION_ARGS)
 	 */
 	memset(isnull, 0, sizeof(isnull));
 	isnull[0] = true;
-	values[0] = Int64GetDatum(NAN);
+	values[0] = Int64GetDatum(0);
 	isnull[1] = true;
-	values[1] = Int64GetDatum(NAN);
+	values[1] = Int64GetDatum(0);
 	values[2] = Int64GetDatum(r.ru_maxrss);
 	values[3] = Int64GetDatum(r.ru_ixrss);
 	values[4] = Int64GetDatum(r.ru_idrss);
@@ -213,7 +210,7 @@ yb_mem_usage_sql(PG_FUNCTION_ARGS)
 	char		s[1024];
 	int64		usage = MemoryContextStatsUsage(TopMemoryContext, 100);
 
-	sprintf(s, "SQL layer memory usage = %ld bytes", usage);
+	sprintf(s, "SQL layer memory usage = %lld bytes", (long long) usage);
 	PG_RETURN_TEXT_P(cstring_to_text(s));
 }
 

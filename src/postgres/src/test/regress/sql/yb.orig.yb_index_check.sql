@@ -429,12 +429,12 @@ DROP ROLE rls_part_user;
 
 -- In multi-snapshot mode, yb_index_check() takes a new snapshot for each batch,
 -- which parallel mode does not allow, so the function is PARALLEL UNSAFE: with
--- force_parallel_mode on, the plan has no Gather and the check succeeds.
+-- debug_parallel_query on, the plan has no Gather and the check succeeds.
 CREATE TABLE idxcheck_parallel (k int PRIMARY KEY, v int);
 CREATE INDEX idxcheck_parallel_v_idx ON idxcheck_parallel (v);
 INSERT INTO idxcheck_parallel SELECT i, i FROM generate_series(1, 10) i;
-SET force_parallel_mode = on;
+SET debug_parallel_query = on;
 EXPLAIN (COSTS OFF) SELECT yb_index_check('idxcheck_parallel_v_idx'::regclass);
 SELECT yb_index_check('idxcheck_parallel_v_idx'::regclass);
-RESET force_parallel_mode;
+RESET debug_parallel_query;
 DROP TABLE idxcheck_parallel;

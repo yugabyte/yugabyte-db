@@ -920,6 +920,10 @@ class Tablet : public AbstractTablet,
     return key_bounds_;
   }
 
+  const docdb::EncodedPartitionBounds& encoded_partition_bounds() const {
+    return encoded_partition_bounds_;
+  }
+
   docdb::DocDB doc_db(TabletMetrics* metrics = nullptr) const {
     return {
         .regular = regular_db_.get(),
@@ -1184,6 +1188,13 @@ class Tablet : public AbstractTablet,
   // full compaction.
   bool IsEligibleForFullCompaction();
 
+  // Returns ServiceUnavailable until DoEnableCompactions enables compactions, e.g. during startup.
+  Status CheckCompactionsEnabled() const;
+
+  // Waits until DoEnableCompactions enables compactions, which a tablet completing startup does
+  // soon. Fails if the tablet shuts down, or if its peer fails and so never completes startup.
+  Status WaitCompactionsEnabled(CoarseTimePoint deadline) const;
+
   // Verifies the data on this tablet for consistency. Returns status OK if checks pass.
   Status VerifyDataIntegrity();
 
@@ -1383,7 +1394,6 @@ class Tablet : public AbstractTablet,
  private:
   friend class Iterator;
   friend class TabletPeerTest;
-  friend class ScopedReadOperation;
   friend class TabletComponent;
 
   class RocksDbListener;
@@ -1671,6 +1681,10 @@ class Tablet : public AbstractTablet,
   };
   State state_ = kInitialized;
 
+  // Set by DoEnableCompactions. RocksDB instances are opened with compactions disabled, e.g. at
+  // startup and when a restore reopens them.
+  std::atomic<bool> compactions_enabled_{false};
+
   // Fault hooks. In production code, these will always be nullptr.
   std::shared_ptr<CompactionFaultHooks> compaction_hooks_;
   std::shared_ptr<FlushFaultHooks> flush_hooks_;
@@ -1946,44 +1960,6 @@ class Tablet : public AbstractTablet,
   std::atomic<bool> TEST_disable_flush_on_shutdown_{false};
 
   DISALLOW_COPY_AND_ASSIGN(Tablet);
-};
-
-// A helper class to manage read transactions. Grabs and registers a read point with the tablet
-// when created, and deregisters the read point when this object is destructed.
-// TODO: should reference the tablet as a shared pointer (make sure there are no reference cycles.)
-class ScopedReadOperation {
- public:
-  ScopedReadOperation() : tablet_(nullptr) {}
-  ScopedReadOperation(ScopedReadOperation&& rhs)
-      : tablet_(rhs.tablet_), read_time_(rhs.read_time_) {
-    rhs.tablet_ = nullptr;
-  }
-
-  void operator=(ScopedReadOperation&& rhs);
-
-  static Result<ScopedReadOperation> Create(
-      AbstractTablet* tablet,
-      RequireLease require_lease,
-      ReadHybridTime read_time);
-
-  ScopedReadOperation(const ScopedReadOperation&) = delete;
-  void operator=(const ScopedReadOperation&) = delete;
-
-  ~ScopedReadOperation();
-
-  const ReadHybridTime& read_time() const { return read_time_; }
-
-  Status status() const { return status_; }
-
-  void Reset();
-
- private:
-  explicit ScopedReadOperation(
-      AbstractTablet* tablet, const ReadHybridTime& read_time);
-
-  AbstractTablet* tablet_;
-  ReadHybridTime read_time_;
-  Status status_;
 };
 
 bool IsSchemaVersionCompatible(

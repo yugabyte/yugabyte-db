@@ -184,20 +184,11 @@ public class TestPgListenNotify extends BasePgListenNotifyTest {
     // connection, a later backend switch replays yb_read_time together with the other session
     // GUCs in one multi-statement query, which runs in an implicit transaction block, and the
     // check against setting yb_read_time inside a transaction block rejects it (GH #35719).
-    if (isTestRunningWithConnectionManager()) {
-      setConnMgrReversibleStickinessExclusions("listen");
-      try (Connection conn = getConnectionBuilder().connect()) {
-        waitForCondition(conn,
-            "SELECT CASE WHEN current_setting('yb_conn_mgr_listen_permanent_sticky') = 'on'"
-            + " THEN 1 ELSE 0 END");
-      }
-    }
+    setConnMgrReversibleStickinessExclusions("listen");
     try {
       runDisallowListenWithYbReadTime();
     } finally {
-      if (isTestRunningWithConnectionManager()) {
-        setConnMgrReversibleStickinessExclusions("");
-      }
+      setConnMgrReversibleStickinessExclusions("");
     }
   }
 
@@ -307,6 +298,40 @@ public class TestPgListenNotify extends BasePgListenNotifyTest {
       // Poll session 2 for notifications.
       waitForNotification(conn2, channel, payload);
       LOG.info("Session 2 received notification on channel '" + channel + "'");
+    }
+  }
+
+  /**
+   * Validates that Postgres does not restart when the only listening backend on a node is
+   * killed with SIGKILL. The postmaster cleans up the LISTEN state of the killed backend, and
+   * an error in that cleanup makes the postmaster exit.
+   */
+  @Test
+  public void testNoPostmasterRestartAfterSoloListenerCrash() throws Exception {
+    final String startTimeQuery = "SELECT pg_postmaster_start_time()::text";
+
+    String startTimeBefore;
+    try (Connection conn = getConnectionBuilder().withTServer(0).connect();
+         Statement stmt = conn.createStatement()) {
+      startTimeBefore = getSingleRow(stmt, startTimeQuery).getString(0);
+    }
+
+    // Start the only listener on the node, then crash it.
+    Connection listenerConn = getConnectionBuilder().withTServer(0).connect();
+    try (Statement stmt = listenerConn.createStatement()) {
+      stmt.execute("LISTEN c");
+    }
+    int listenerPid = getPgBackendPid(listenerConn);
+    ProcessUtil.signalProcess(listenerPid, "KILL");
+    LOG.info("Sent SIGKILL to the listener (pid " + listenerPid + ")");
+
+    // Give the postmaster a moment to clean up the crashed backend.
+    Thread.sleep(Timeouts.adjustTimeoutSecForBuildType(2000));
+
+    try (Connection conn = getConnectionBuilder().withTServer(0).connect();
+         Statement stmt = conn.createStatement()) {
+      assertEquals("Postgres restarted after the listener crash",
+          startTimeBefore, getSingleRow(stmt, startTimeQuery).getString(0));
     }
   }
 
@@ -689,7 +714,7 @@ public class TestPgListenNotify extends BasePgListenNotifyTest {
       // Failed before then, the first LISTEN would leave an empty listener list, and the joining
       // LISTEN would start its own poller instead of joining.
       waitForCondition(admin, "SELECT (EXISTS (SELECT 1 FROM pg_stat_activity"
-          + " WHERE query = '" + joinQuery + "' AND wait_event = 'BgWorkerStartup'))::int");
+          + " WHERE query = '" + joinQuery + "' AND wait_event = 'BgworkerStartup'))::int");
 
       if (cancelFirst)
         cancelListen(admin, firstQuery);
@@ -1727,6 +1752,53 @@ public class TestPgListenNotify extends BasePgListenNotifyTest {
   }
 
   /**
+   * A listener not subscribed to a replayed transaction must still receive later notifications
+   * on its own channel exactly once.
+   */
+  @Test
+  public void testUnsubscribedListenerAfterPollerReplay() throws Exception {
+    final String myChannel = "chan_mine";
+    final String otherChannel = "chan_other";
+    final int otherNotifies = 20;
+
+    try (Connection listenerConn = getConnectionBuilder().withTServer(0).connect();
+         Connection notifierConn = getConnectionBuilder().withTServer(0).connect()) {
+      try (Statement stmt = listenerConn.createStatement()) {
+        stmt.execute("LISTEN " + myChannel);
+      }
+
+      try {
+        setFatalAfterNotifsQueueWriteFlag(true);
+        Thread.sleep(2000);
+
+        // Poller writes this txn, crashes before acking it, restarts and writes it again.
+        try (Statement stmt = notifierConn.createStatement()) {
+          stmt.execute("BEGIN");
+          for (int i = 0; i < otherNotifies; i++) {
+            stmt.execute("NOTIFY " + otherChannel + ", 'other_" + i + "'");
+          }
+          stmt.execute("COMMIT");
+        }
+        waitAndAssertNoNotifications(listenerConn,
+            "Listener is not subscribed to " + otherChannel);
+      } finally {
+        setFatalAfterNotifsQueueWriteFlag(false);
+      }
+      Thread.sleep(2000);
+
+      // Everything on the listener's own channel after the replay must arrive.
+      for (int i = 0; i < 3; i++) {
+        final String payload = "mine_" + i;
+        try (Statement stmt = notifierConn.createStatement()) {
+          stmt.execute("NOTIFY " + myChannel + ", '" + payload + "'");
+        }
+        List<PGNotification> received = waitForNotification(listenerConn, myChannel, payload);
+        assertEquals("Expected exactly one delivery of " + payload, 1, received.size());
+      }
+    }
+  }
+
+  /**
    * A replayed transaction is written at the queue head, not where the first write was, so the
    * filler entries that pad out a page fall at different positions. Duplicate detection must not
    * count them: here the first write fits on its page and a replay must cross a page, so a count
@@ -1888,6 +1960,8 @@ public class TestPgListenNotify extends BasePgListenNotifyTest {
     final String channel = "relisten_replay";
 
     try {
+      // Keep A on one backend under Connection Manager; UNLISTEN would otherwise unstick it.
+      setConnMgrReversibleStickinessExclusions("listen");
       // The poller now crashes after every queue write, before the CDC ack, so it keeps
       // replaying the same transaction.
       setFatalAfterNotifsQueueWriteFlag(true);
@@ -1913,6 +1987,7 @@ public class TestPgListenNotify extends BasePgListenNotifyTest {
       }
     } finally {
       setFatalAfterNotifsQueueWriteFlag(false);
+      setConnMgrReversibleStickinessExclusions("");
     }
 
     verifyListenNotifyWorks();
@@ -2509,8 +2584,28 @@ public class TestPgListenNotify extends BasePgListenNotifyTest {
   }
 
   private void setConnMgrReversibleStickinessExclusions(String value) throws Exception {
+    if (!isTestRunningWithConnectionManager()) {
+      return;
+    }
     for (HostAndPort tserver : miniCluster.getTabletServers().keySet()) {
       setServerFlag(tserver, "ysql_yb_conn_mgr_reversible_stickiness_exclusions", value);
+    }
+    Set<String> expected = new HashSet<>();
+    for (String token : value.split(",")) {
+      if (!token.trim().isEmpty()) {
+        expected.add("yb_conn_mgr_" + token.trim().toLowerCase() + "_permanent_sticky");
+      }
+    }
+    try (Connection conn = getConnectionBuilder().connect();
+         Statement stmt = conn.createStatement()) {
+      TestUtils.waitFor(() -> {
+        Set<String> on = new HashSet<>();
+        for (Row row : getRowList(stmt, "SELECT name FROM pg_settings"
+            + " WHERE name LIKE 'yb_conn_mgr_%_permanent_sticky' AND setting = 'on'")) {
+          on.add(row.getString(0));
+        }
+        return on.equals(expected);
+      }, 30000);
     }
   }
 
