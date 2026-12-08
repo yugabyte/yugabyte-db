@@ -749,6 +749,53 @@ SELECT * FROM tt_sr ORDER BY id;
 
 DROP TABLE tt_sr;
 ----------------------------------------------------------------------
+-- Section 15: INSERT ON CONFLICT routing rows to batched and non-batched
+-- partitions
+----------------------------------------------------------------------
+-- Partitions with a BEFORE ROW or a non-FK AFTER ROW trigger are not
+-- batched, so a row routed to one of them flushes the pending batch first.
+SET yb_insert_on_conflict_read_batch_size = 1024;
+CREATE TABLE tt_iocb (id int, r text, v int, PRIMARY KEY (id, r))
+  PARTITION BY LIST (r);
+CREATE TABLE tt_iocb_a PARTITION OF tt_iocb FOR VALUES IN ('a');
+CREATE TABLE tt_iocb_b PARTITION OF tt_iocb FOR VALUES IN ('b');
+-- Column layout differs from the root
+CREATE TABLE tt_iocb_c (xdrop int, v int, r text, id int, PRIMARY KEY (id, r));
+ALTER TABLE tt_iocb_c DROP COLUMN xdrop;
+ALTER TABLE tt_iocb ATTACH PARTITION tt_iocb_c FOR VALUES IN ('c');
+CREATE FUNCTION tt_iocb_row() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER tt_iocb_b_before BEFORE INSERT ON tt_iocb_b
+  FOR EACH ROW EXECUTE FUNCTION tt_iocb_row();
+CREATE TRIGGER tt_iocb_c_after AFTER INSERT ON tt_iocb_c
+  FOR EACH ROW EXECUTE FUNCTION tt_iocb_row();
+CREATE TRIGGER tt_iocb_ins AFTER INSERT ON tt_iocb
+  REFERENCING NEW TABLE AS new_table
+  FOR EACH STATEMENT EXECUTE FUNCTION tt_log_insert();
+INSERT INTO tt_iocb VALUES (1, 'a', 10), (2, 'b', 20), (3, 'a', 30), (4, 'c', 40)
+  ON CONFLICT DO NOTHING;
+NOTICE:  tt_log_insert: tg_op=INSERT, new_table=(1,a,10), (2,b,20), (3,a,30), (4,c,40)
+INSERT INTO tt_iocb VALUES (1, 'a', 11), (5, 'c', 50), (3, 'a', 31), (6, 'b', 60)
+  ON CONFLICT (id, r) DO UPDATE SET v = excluded.v;
+NOTICE:  tt_log_insert: tg_op=INSERT, new_table=(5,c,50), (6,b,60)
+SELECT * FROM tt_iocb ORDER BY id;
+ id | r | v  
+----+---+----
+  1 | a | 11
+  2 | b | 20
+  3 | a | 31
+  4 | c | 40
+  5 | c | 50
+  6 | b | 60
+(6 rows)
+
+DROP TABLE tt_iocb;
+DROP FUNCTION tt_iocb_row();
+RESET yb_insert_on_conflict_read_batch_size;
+----------------------------------------------------------------------
 -- Cleanup
 ----------------------------------------------------------------------
 DROP TABLE tt_test;
