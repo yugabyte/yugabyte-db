@@ -10,7 +10,11 @@ import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertThat;
 import static org.junit.Assert.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import ch.qos.logback.classic.Level;
@@ -25,6 +29,8 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -34,8 +40,13 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import junit.framework.TestCase;
 import org.apache.commons.io.FileUtils;
@@ -345,6 +356,75 @@ public class ShellProcessHandlerTest extends TestCase {
         throw new IOException("read failed");
       }
     };
+  }
+
+  @Test
+  public void testOutputReadAfterTheDeadlineIsDiscarded() throws Exception {
+    ExecutorService readers = Executors.newCachedThreadPool();
+    PipedOutputStream writer = new PipedOutputStream();
+    try {
+      ShellProcessHandler.OutputCollector collector =
+          new ShellProcessHandler.OutputCollector(
+              readers, new PipedInputStream(writer), Long.MAX_VALUE);
+      writer.write("first\n".getBytes());
+      writer.flush();
+      // The pipe stays open, so this gives up at the deadline and returns what was read.
+      try (BufferedReader reader =
+          collector.getReader("cmd", System.currentTimeMillis() + 1000, false /*destroyed*/)) {
+        assertEquals("first", reader.readLine());
+      }
+      // The pipe is still drained, so this write doesn't block, but nothing more is kept.
+      writer.write(new byte[1024 * 1024]);
+      writer.flush();
+      assertEquals(0, collector.bufferedBytes());
+    } finally {
+      writer.close();
+      readers.shutdownNow();
+    }
+  }
+
+  @Test
+  public void testRejectedOutputReaderKillsTheProcess() throws Exception {
+    ThreadPoolExecutor shutDown =
+        new ThreadPoolExecutor(0, 1, 1, TimeUnit.SECONDS, new SynchronousQueue<>());
+    shutDown.shutdown();
+    PlatformExecutorFactory executorFactory = mock(PlatformExecutorFactory.class);
+    when(executorFactory.createExecutor(
+            anyString(),
+            anyInt(),
+            anyInt(),
+            any(Duration.class),
+            any(BlockingQueue.class),
+            any(ThreadFactory.class)))
+        .thenReturn(shutDown);
+    ShellProcessHandler handler =
+        new ShellProcessHandler(
+            mockConfig,
+            runtimeConfGetter,
+            new ShellLogsManager(
+                mockPlatformScheduler, mockRuntimeConfigFactory, runtimeConfGetter),
+            executorFactory);
+    Path pidFile = Paths.get(TMP_STORAGE_PATH, "rejected.pid");
+    String testCmd = String.format("echo -n $$ > %s; exec sleep 60", pidFile);
+
+    long startMs = System.currentTimeMillis();
+    ShellResponse response =
+        handler.run(
+            List.of(createTestShellScript(testCmd)),
+            ShellProcessContext.builder().sensitiveOutput(true).build());
+    assertTrue(System.currentTimeMillis() - startMs < 10000);
+    assertNotEquals(0, response.code);
+
+    // The kill can land before the script writes its pid, and then nothing was left running.
+    if (Files.exists(pidFile)) {
+      long pid = Long.parseLong(new String(Files.readAllBytes(pidFile)).trim());
+      for (int i = 0;
+          i < 50 && ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false);
+          i++) {
+        Thread.sleep(100);
+      }
+      assertFalse(ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false));
+    }
   }
 
   @Test

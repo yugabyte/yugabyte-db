@@ -46,6 +46,7 @@ import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -262,10 +263,15 @@ public class ShellProcessHandler {
       OutputCollector outputCollector = null;
       OutputCollector errorCollector = null;
       if (outputInMemory) {
-        outputCollector =
-            new OutputCollector(outputReaders, process.getInputStream(), Long.MAX_VALUE);
-        errorCollector =
-            new OutputCollector(outputReaders, process.getErrorStream(), getMaxLogMsgSize());
+        try {
+          outputCollector =
+              new OutputCollector(outputReaders, process.getInputStream(), Long.MAX_VALUE);
+          errorCollector =
+              new OutputCollector(outputReaders, process.getErrorStream(), getMaxLogMsgSize());
+        } catch (RejectedExecutionException e) {
+          // The pool is shut down with YBA. As an IOException, the catch below kills the process.
+          throw new IOException("No thread to read the output of '" + description + "'", e);
+        }
       }
       boolean timedOut =
           waitForProcessExit(process, description, tempOutputFile, tempErrorFile, endTimeMs);
@@ -549,6 +555,9 @@ public class ShellProcessHandler {
     private final Future<?> readDone;
     private long size;
     private long skippedBytes;
+    // Set once getReader has returned: what is read after that is discarded, so that a process
+    // that keeps writing doesn't grow the buffer, while the pipe is still drained.
+    private boolean done;
 
     OutputCollector(ExecutorService readers, InputStream stream, long maxBytes) {
       this.maxBytes = maxBytes;
@@ -566,7 +575,15 @@ public class ShellProcessHandler {
               });
     }
 
+    @VisibleForTesting
+    synchronized long bufferedBytes() {
+      return size;
+    }
+
     private synchronized void append(byte[] chunk) {
+      if (done) {
+        return;
+      }
       chunks.addLast(chunk);
       size += chunk.length;
       while (chunks.size() > 1 && size - chunks.getFirst().length >= maxBytes) {
@@ -577,9 +594,10 @@ public class ShellProcessHandler {
     }
 
     /**
-     * Called once the process has exited. A process that outlived the command, such as one that
-     * ignored the kill, can still hold the stream open, so this waits only until deadlineMs, shared
-     * by stdout and stderr, and then returns what was read.
+     * Called once the process has exited. A process that outlived the command and is no longer its
+     * descendant, such as one started in the background by a subshell that has exited, can still
+     * hold the stream open, so this waits only until deadlineMs, shared by stdout and stderr, and
+     * then returns what was read.
      *
      * @param destroyed the process was killed, which closes its streams, so a failed read is
      *     expected and what was read is returned. Otherwise a failed read fails the command, as a
@@ -603,12 +621,16 @@ public class ShellProcessHandler {
       List<InputStream> streams = new ArrayList<>();
       long skip;
       synchronized (this) {
+        done = true;
         chunks.forEach(chunk -> streams.add(new ByteArrayInputStream(chunk)));
         skip = Math.max(0, size - maxBytes);
         if (skippedBytes + skip > 0) {
           log.warn(
               "Skipped first {} bytes because max_msg_size= {}", skippedBytes + skip, maxBytes);
         }
+        // The returned reader holds the chunks now.
+        chunks.clear();
+        size = 0;
       }
       InputStream in = new SequenceInputStream(Collections.enumeration(streams));
       in.skipNBytes(skip);
