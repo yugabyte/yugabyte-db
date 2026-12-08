@@ -34,10 +34,9 @@ import java.io.InputStreamReader;
 import java.io.SequenceInputStream;
 import java.time.Duration;
 import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.Deque;
+import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -186,8 +185,13 @@ public class ShellProcessHandler {
             : context.getDescription();
     response.description = description;
 
-    // Sensitive output is kept in memory, so that no shell_process file holds it.
-    boolean outputInMemory = context.isSensitiveOutput();
+    // Sensitive output is kept in memory, so that no shell_process file holds it, unless that is
+    // turned off. Either way none of it is logged: a line of it, such as query text, can contain
+    // "[app]".
+    boolean sensitiveOutput = context.isSensitiveOutput();
+    boolean outputInMemory =
+        sensitiveOutput
+            && confGetter.getGlobalConf(GlobalConfKeys.keepSensitiveShellOutputInMemory);
     File tempOutputFile = null;
     File tempErrorFile = null;
     long startMs = 0;
@@ -246,9 +250,10 @@ public class ShellProcessHandler {
             waitForProcessExit(process, description, outputCollector, errorCollector, endTimeMs);
       } else {
         timedOut =
-            waitForProcessExit(process, description, tempOutputFile, tempErrorFile, endTimeMs);
+            waitForProcessExit(
+                process, description, tempOutputFile, tempErrorFile, !sensitiveOutput, endTimeMs);
       }
-      boolean logCmdOutput = context.isLogCmdOutput();
+      boolean logCmdOutput = context.isLogCmdOutput() && !sensitiveOutput;
       try (BufferedReader outputStream =
               outputInMemory
                   ? outputCollector.getReader()
@@ -432,7 +437,12 @@ public class ShellProcessHandler {
   // Returns true if the process was aborted because it exceeded endTimeMs, false if it exited on
   // its own.
   private static boolean waitForProcessExit(
-      Process process, String description, File outFile, File errFile, long endTimeMs)
+      Process process,
+      String description,
+      File outFile,
+      File errFile,
+      boolean logAppLines,
+      long endTimeMs)
       throws IOException, InterruptedException {
     boolean timedOut = false;
     try (FileInputStream outputInputStream = new FileInputStream(outFile);
@@ -444,8 +454,8 @@ public class ShellProcessHandler {
       while (!waitFor(process, Duration.ofSeconds(1), Duration.ofMillis(500))) {
         // read a limited number of lines so that we don't
         // get stuck infinitely without getting to the time check
-        tailStream(outputStream, 10000 /*maxLines*/);
-        tailStream(errorStream, 10000 /*maxLines*/);
+        tailStream(outputStream, 10000 /*maxLines*/, logAppLines);
+        tailStream(errorStream, 10000 /*maxLines*/, logAppLines);
         if (endTimeMs > 0 && (System.currentTimeMillis() >= endTimeMs)) {
           log.warn("Aborting command {} forcibly because it took too long", description);
           timedOut = true;
@@ -454,15 +464,14 @@ public class ShellProcessHandler {
         }
       }
       // check for any remaining lines
-      tailStream(outputStream);
-      tailStream(errorStream);
+      tailStream(outputStream, logAppLines);
+      tailStream(errorStream, logAppLines);
     }
     return timedOut;
   }
 
   // Same as above for output kept in memory, which is read as it is written so that the process
-  // doesn't block on a full pipe. Its "[app]" lines are not logged, as a line of it, such as query
-  // text, can contain "[app]".
+  // doesn't block on a full pipe. Its "[app]" lines are not logged.
   private static boolean waitForProcessExit(
       Process process,
       String description,
@@ -505,11 +514,12 @@ public class ShellProcessHandler {
     while (outCollector.readAvailable() | errCollector.readAvailable()) {}
   }
 
-  private static void tailStream(BufferedReader br) throws IOException {
-    tailStream(br, 0 /*maxLines*/);
+  private static void tailStream(BufferedReader br, boolean logAppLines) throws IOException {
+    tailStream(br, 0 /*maxLines*/, logAppLines);
   }
 
-  private static void tailStream(BufferedReader br, long maxLines) throws IOException {
+  private static void tailStream(BufferedReader br, long maxLines, boolean logAppLines)
+      throws IOException {
 
     String line;
     long count = 0;
@@ -518,7 +528,7 @@ public class ShellProcessHandler {
     // of logging, it is ok to log partial lines.
     while ((line = br.readLine()) != null) {
       line = line.trim();
-      if (line.contains("[app]")) {
+      if (logAppLines && line.contains("[app]")) {
         log.info(line);
       }
       count++;
@@ -604,12 +614,21 @@ public class ShellProcessHandler {
       if (skippedBytes + skip > 0) {
         log.warn("Skipped first {} bytes because max_msg_size= {}", skippedBytes + skip, maxBytes);
       }
-      List<InputStream> streams = new ArrayList<>();
-      chunks.forEach(chunk -> streams.add(new ByteArrayInputStream(chunk)));
-      // The returned reader holds the chunks now.
-      chunks.clear();
-      size = 0;
-      InputStream in = new SequenceInputStream(Collections.enumeration(streams));
+      // Each chunk is released once the reader has moved past it, so that the chunks are not all
+      // held next to the String the caller builds from them.
+      Enumeration<InputStream> rest =
+          new Enumeration<>() {
+            @Override
+            public boolean hasMoreElements() {
+              return !chunks.isEmpty();
+            }
+
+            @Override
+            public InputStream nextElement() {
+              return new ByteArrayInputStream(chunks.removeFirst());
+            }
+          };
+      InputStream in = new SequenceInputStream(rest);
       in.skipNBytes(skip);
       return new BufferedReader(new InputStreamReader(in));
     }

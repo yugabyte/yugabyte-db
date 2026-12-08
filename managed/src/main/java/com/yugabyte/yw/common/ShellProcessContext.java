@@ -32,7 +32,7 @@ public class ShellProcessContext {
   // Whether to log stdout&stderr to application.log or not.
   boolean logCmdOutput;
   // The output holds data such as users' query text: it is kept in memory instead of in output
-  // files, and its "[app]" lines are not logged.
+  // files, and none of it is logged, whatever logCmdOutput is.
   boolean sensitiveOutput;
   // Executed command is logged with trace level, in case it's set to true. Otherwise info.
   boolean traceLogging;

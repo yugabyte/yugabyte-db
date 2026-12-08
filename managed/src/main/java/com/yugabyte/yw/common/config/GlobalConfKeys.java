@@ -609,6 +609,16 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + "getting truncated in application log then increase this limit",
           ConfDataType.BytesType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> keepSensitiveShellOutputInMemory =
+      new ConfKeyInfo<>(
+          "yb.logs.shell.keep_sensitive_output_in_memory",
+          ScopeType.GLOBAL,
+          "Keep Sensitive Shell Output In Memory",
+          "Read the output of shell commands that is not logged, such as that of the slow query"
+              + " commands, into memory instead of writing it to output files in the tmp folder."
+              + " When off, that output is written to the files, and is still not logged.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Duration> kmsRefreshInterval =
       new ConfKeyInfo<>(
           "yb.kms.refresh_interval",

@@ -78,6 +78,8 @@ public class ShellProcessHandlerTest extends TestCase {
         .thenReturn(Duration.ofSeconds(2));
     when(runtimeConfGetter.getGlobalConf(eq(GlobalConfKeys.nodeAgentServerRequestLogLevel)))
         .thenReturn(-1);
+    when(runtimeConfGetter.getGlobalConf(eq(GlobalConfKeys.keepSensitiveShellOutputInMemory)))
+        .thenReturn(true);
     ShellLogsManager shellLogsManager =
         new ShellLogsManager(mockPlatformScheduler, mockRuntimeConfigFactory, runtimeConfGetter);
     shellProcessHandler = new ShellProcessHandler(mockConfig, runtimeConfGetter, shellLogsManager);
@@ -398,6 +400,32 @@ public class ShellProcessHandlerTest extends TestCase {
     ShellProcessContext sensitive = ShellProcessContext.builder().sensitiveOutput(true).build();
     assertTrue(loggedRun(command, unlogged).contains("[app] sentinel_output"));
     assertFalse(loggedRun(command, sensitive).contains("sentinel_output"));
+    // Not even when logCmdOutput is set as well.
+    ShellProcessContext sensitiveLogged =
+        ShellProcessContext.builder().sensitiveOutput(true).logCmdOutput(true).build();
+    assertFalse(loggedRun(command, sensitiveLogged).contains("sentinel_output"));
+  }
+
+  @Test
+  public void testSensitiveOutputWithMemoryTurnedOffUsesFilesAndIsNotLogged() throws IOException {
+    when(runtimeConfGetter.getGlobalConf(eq(GlobalConfKeys.keepSensitiveShellOutputInMemory)))
+        .thenReturn(false);
+    File logsDir = new File(TMP_STORAGE_PATH, "shell_logs");
+    when(runtimeConfGetter.getGlobalConf(eq(GlobalConfKeys.ybTmpDirectoryPath)))
+        .thenReturn(logsDir.getAbsolutePath());
+    when(mockConfig.hasPath(ShellLogsManager.YB_LOGS_SHELL_OUTPUT_RETENTION_HOURS_KEY))
+        .thenReturn(true);
+    when(mockConfig.getInt(ShellLogsManager.YB_LOGS_SHELL_OUTPUT_RETENTION_HOURS_KEY))
+        .thenReturn(1);
+    List<String> command = List.of(createTestShellScript("echo '[app] sentinel_''output'"));
+    ShellProcessContext sensitive =
+        ShellProcessContext.builder().sensitiveOutput(true).logCmdOutput(true).build();
+
+    assertFalse(loggedRun(command, sensitive).contains("sentinel_output"));
+    assertEquals(2, logsDir.list().length);
+    ShellResponse response = shellProcessHandler.run(command, sensitive);
+    assertEquals(0, response.code);
+    assertEquals("[app] sentinel_output", response.message);
   }
 
   private String loggedRun(List<String> command, ShellProcessContext context) {
