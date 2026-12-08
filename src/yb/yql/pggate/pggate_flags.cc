@@ -63,8 +63,12 @@ DEFINE_test_flag(bool, ysql_disable_transparent_cache_refresh_retry, false,
     "Never transparently retry commands that fail with cache version mismatch error");
 
 DEFINE_test_flag(bool, ysql_start_signal_accepting_thread, false,
-    "Start a thread named yb_sig_test in every backend after pggate init, with the postgres "
+    "Start a thread named yb_sig_test in every backend during pggate init, with the postgres "
     "signals unblocked, so that tests can deliver a signal to a non-main thread.");
+
+DEFINE_test_flag(int32, ysql_pggate_init_delay_ms, 0,
+    "Sleep this long at the end of pggate init in every backend, while the main thread still "
+    "blocks the postgres signals.");
 
 DEFINE_test_flag(int64, inject_delay_between_prepare_ybctid_execute_batch_ybctid_ms, 0,
     "Inject delay between creation and dispatch of RPC ops for testing");

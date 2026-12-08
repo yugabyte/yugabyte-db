@@ -111,6 +111,7 @@ DEFINE_RUNTIME_PG_FLAG(bool, yb_user_ddls_preempt_auto_analyze, true,
     "yb_enable_invalidation_messages is enabled.");
 
 DECLARE_bool(TEST_ash_debug_aux);
+DECLARE_int32(TEST_ysql_pggate_init_delay_ms);
 DECLARE_bool(TEST_ysql_start_signal_accepting_thread);
 
 /* Constants for replication slot LSN types */
@@ -185,6 +186,20 @@ inline std::optional<Bound> MakeBound(YbcPgBoundType type, uint16_t value) {
   return Bound{.value = value, .is_inclusive = (type == YB_YQL_BOUND_VALID_INCLUSIVE)};
 }
 
+// Stands in for a thread that a library starts from the main thread with the postgres signals
+// unblocked, such as boost::asio's resolver thread. It unblocks them itself because it is started
+// while the caller has them blocked.
+Status StartSignalAcceptingTestThread() {
+  static ThreadPtr thread;
+  thread = VERIFY_RESULT(Thread::Make("test", "yb_sig_test", [] {
+    CHECK_OK(ThreadSignalMaskUnblock(kYsqlHandledSignals));
+    for (;;) {
+      pause();
+    }
+  }));
+  return Status::OK();
+}
+
 Status InitPgGateImpl(
     YbcPgTypeEntities type_entities, const YbcPgCallbacks& pg_callbacks,
     YbcPgAshConfig& ash_config, const YbcPgInitPostgresInfo& init_postgres_info,
@@ -211,6 +226,15 @@ Status InitPgGateImpl(
   pgapi = VERIFY_RESULT(PgApiImpl::Make(
       type_entities, pg_callbacks, init_postgres_info, ash_config, session_stats,
       is_binary_upgrade)).release();
+
+  if (FLAGS_TEST_ysql_start_signal_accepting_thread) {
+    RETURN_NOT_OK(StartSignalAcceptingTestThread());
+  }
+  // The caller holds the postgres signals blocked on the main thread, so a process-directed
+  // signal sent during this sleep can only land on a thread that leaves them unblocked.
+  if (FLAGS_TEST_ysql_pggate_init_delay_ms > 0) {
+    SleepFor(MonoDelta::FromMilliseconds(FLAGS_TEST_ysql_pggate_init_delay_ms));
+  }
 
   VLOG(1) << "PgGate open";
   return Status::OK();
@@ -527,28 +551,13 @@ YbcStatus YBCInitPgGate(
     YbcPgTypeEntities type_entities, const YbcPgCallbacks *pg_callbacks,
     const YbcPgInitPostgresInfo *init_postgres_info, YbcPgAshConfig *ash_config,
     YbcPgExecStatsState *session_stats, bool is_binary_upgrade) {
-  auto status = WithMaskedYsqlSignals(
+  return ToYBCStatus(WithMaskedYsqlSignals(
       [&type_entities, pg_callbacks, init_postgres_info, ash_config, session_stats,
        is_binary_upgrade] {
         return InitPgGateImpl(
             type_entities, *pg_callbacks, *ash_config, *init_postgres_info, *session_stats,
             is_binary_upgrade);
-  });
-  if (status.ok() && FLAGS_TEST_ysql_start_signal_accepting_thread) {
-    // Started outside WithMaskedYsqlSignals, so it inherits the main thread's mask.
-    static ThreadPtr signal_accepting_thread;
-    auto thread = Thread::Make("test", "yb_sig_test", [] {
-      for (;;) {
-        pause();
-      }
-    });
-    if (thread.ok()) {
-      signal_accepting_thread = std::move(*thread);
-    } else {
-      status = thread.status();
-    }
-  }
-  return ToYBCStatus(std::move(status));
+  }));
 }
 
 void YBCSetupPgBackendCgroup(YbcPgOid dboid) {

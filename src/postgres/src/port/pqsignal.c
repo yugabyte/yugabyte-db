@@ -253,7 +253,9 @@ pqsignal(int signo, pqsigfunc func)
  * The forwarded signal carries SI_QUEUE so that it keeps the original sender's
  * PID and UID, which die() reports: the kernel refuses a kill()-style si_code
  * sent from another thread.  Hardware faults are not forwarded, since
- * returning would re-run the faulting instruction.
+ * returning would re-run the faulting instruction.  Nor is SIGABRT: abort()
+ * raises it on the failing thread, and YbCriticalSignalHandler() must log that
+ * thread's stack, not the main thread's.
  *
  * Returns true if the signal was forwarded and the handler must not run here.
  */
@@ -263,6 +265,9 @@ yb_forward_signal_to_main_thread(int signo, siginfo_t *info)
 	siginfo_t	forwarded;
 
 	if (likely(syscall(SYS_gettid) == MyProcPid))
+		return false;
+
+	if (signo == SIGABRT)
 		return false;
 
 	if (info->si_code > 0 &&
