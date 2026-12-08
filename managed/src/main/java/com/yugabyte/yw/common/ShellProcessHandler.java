@@ -45,8 +45,8 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.regex.Matcher;
@@ -68,20 +68,18 @@ import play.libs.Json;
 public class ShellProcessHandler {
 
   private static final Duration DESTROY_GRACE_TIMEOUT = Duration.ofMinutes(5);
+  // How long, in total, to wait for the output that is kept in memory once the process has exited.
   @VisibleForTesting static Duration OUTPUT_READ_TIMEOUT = Duration.ofSeconds(10);
-  // Reads the output that is kept in memory. Cached, so that a reader is always free for a new
-  // process; idle threads are reused.
-  private static final ExecutorService OUTPUT_READERS =
-      Executors.newCachedThreadPool(
-          new ThreadFactoryBuilder()
-              .setNameFormat("shell-output-reader-%d")
-              .setDaemon(true)
-              .build());
 
   private final Config appConfig;
   private final RuntimeConfGetter confGetter;
   private final boolean cloudLoggingEnabled;
   private final ShellLogsManager shellLogsManager;
+  // Reads the output that is kept in memory, a thread per stream. It has no bound and no queue: a
+  // reader that had to wait for a thread would leave its process blocked on a full pipe. A read
+  // can't be interrupted, so a reader whose pipe is held open by a process that outlived the
+  // command keeps its thread until that process exits.
+  private final ExecutorService outputReaders;
 
   static final Pattern PYTHON_ERROR_PAT =
       Pattern.compile("(<yb-python-error>)(.*?)(</yb-python-error>)", Pattern.DOTALL);
@@ -100,11 +98,25 @@ public class ShellProcessHandler {
 
   @Inject
   public ShellProcessHandler(
-      Config appConfig, RuntimeConfGetter confGetter, ShellLogsManager shellLogsManager) {
+      Config appConfig,
+      RuntimeConfGetter confGetter,
+      ShellLogsManager shellLogsManager,
+      PlatformExecutorFactory executorFactory) {
     this.appConfig = appConfig;
     this.confGetter = confGetter;
     this.cloudLoggingEnabled = appConfig.getBoolean("yb.cloud.enabled");
     this.shellLogsManager = shellLogsManager;
+    this.outputReaders =
+        executorFactory.createExecutor(
+            "shell_output_readers",
+            0 /* corePoolSize */,
+            Integer.MAX_VALUE /* maxPoolSize */,
+            Duration.ofMinutes(1) /* keepAliveTime */,
+            new SynchronousQueue<>(),
+            new ThreadFactoryBuilder()
+                .setNameFormat("shell-output-reader-%d")
+                .setDaemon(true)
+                .build());
   }
 
   public ShellResponse run(
@@ -197,7 +209,7 @@ public class ShellProcessHandler {
             : context.getDescription();
     response.description = description;
 
-    // Sensitive output is kept in memory only, so that no copy of it is left on disk.
+    // Sensitive output is kept in memory, so that no shell_process file holds it.
     boolean outputInMemory = context.isSensitiveOutput();
     File tempOutputFile = null;
     File tempErrorFile = null;
@@ -245,24 +257,27 @@ public class ShellProcessHandler {
       if (context.getUuid() != null) {
         Util.setPID(context.getUuid(), process);
       }
-      // We will only read last 20MB of process stderr file.
+      // We only read the last yb.logs.max_msg_size of stderr.
       // stdout has `data` so we wont limit that.
       OutputCollector outputCollector = null;
       OutputCollector errorCollector = null;
       if (outputInMemory) {
-        outputCollector = new OutputCollector(process.getInputStream(), Long.MAX_VALUE);
-        errorCollector = new OutputCollector(process.getErrorStream(), getMaxLogMsgSize());
+        outputCollector =
+            new OutputCollector(outputReaders, process.getInputStream(), Long.MAX_VALUE);
+        errorCollector =
+            new OutputCollector(outputReaders, process.getErrorStream(), getMaxLogMsgSize());
       }
       boolean timedOut =
           waitForProcessExit(process, description, tempOutputFile, tempErrorFile, endTimeMs);
+      long readDeadlineMs = System.currentTimeMillis() + OUTPUT_READ_TIMEOUT.toMillis();
       boolean logCmdOutput = context.isLogCmdOutput();
       try (BufferedReader outputStream =
               outputInMemory
-                  ? outputCollector.getReader(description)
+                  ? outputCollector.getReader(description, readDeadlineMs, timedOut)
                   : getLastNReader(tempOutputFile, Long.MAX_VALUE);
           BufferedReader errorStream =
               outputInMemory
-                  ? errorCollector.getReader(description)
+                  ? errorCollector.getReader(description, readDeadlineMs, timedOut)
                   : getLastNReader(tempErrorFile, getMaxLogMsgSize())) {
         if (logCmdOutput) {
           log.debug("Proc stdout for '{}' :", response.description);
@@ -525,7 +540,8 @@ public class ShellProcessHandler {
    * Reads a process's stdout or stderr into memory on its own thread, so that the process never
    * blocks on a full pipe. Keeps only the last maxBytes, as getLastNReader does for files.
    */
-  private static class OutputCollector {
+  @VisibleForTesting
+  static class OutputCollector {
     // Kept as the chunks read, so that the output, which can be many MB, is never copied to grow
     // a buffer, and the start of it is dropped a chunk at a time.
     private final Deque<byte[]> chunks = new ArrayDeque<>();
@@ -534,10 +550,10 @@ public class ShellProcessHandler {
     private long size;
     private long skippedBytes;
 
-    OutputCollector(InputStream stream, long maxBytes) {
+    OutputCollector(ExecutorService readers, InputStream stream, long maxBytes) {
       this.maxBytes = maxBytes;
       this.readDone =
-          OUTPUT_READERS.submit(
+          readers.submit(
               () -> {
                 try (stream) {
                   byte[] buffer = new byte[65536];
@@ -561,21 +577,28 @@ public class ShellProcessHandler {
     }
 
     /**
-     * Called once the process has exited. A descendant that still holds the stream open, such as a
-     * process that ignored the kill, would block reading forever, so this waits for it only for
-     * OUTPUT_READ_TIMEOUT and then returns what was read.
+     * Called once the process has exited. A process that outlived the command, such as one that
+     * ignored the kill, can still hold the stream open, so this waits only until deadlineMs, shared
+     * by stdout and stderr, and then returns what was read.
+     *
+     * @param destroyed the process was killed, which closes its streams, so a failed read is
+     *     expected and what was read is returned. Otherwise a failed read fails the command, as a
+     *     failed read of an output file does.
      */
-    BufferedReader getReader(String description) throws InterruptedException, IOException {
+    BufferedReader getReader(String description, long deadlineMs, boolean destroyed)
+        throws InterruptedException, IOException {
       try {
-        readDone.get(OUTPUT_READ_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        readDone.get(Math.max(0, deadlineMs - System.currentTimeMillis()), TimeUnit.MILLISECONDS);
       } catch (TimeoutException e) {
         log.warn(
-            "Output of '{}' is still open {} after the process exited, using what was read",
+            "Output of '{}' was still open {} after the process exited, using what was read",
             description,
             OUTPUT_READ_TIMEOUT);
-        readDone.cancel(true);
       } catch (ExecutionException e) {
-        log.warn("Failed to read output of '{}'", description, e.getCause());
+        if (!destroyed) {
+          throw new IOException("Failed to read the output of '" + description + "'", e.getCause());
+        }
+        log.warn("Failed to read the output of killed '{}'", description, e.getCause());
       }
       List<InputStream> streams = new ArrayList<>();
       long skip;

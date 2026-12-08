@@ -9,6 +9,7 @@ import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertThat;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
 
@@ -20,8 +21,10 @@ import com.typesafe.config.Config;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.RuntimeConfigFactory;
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -31,6 +34,8 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.stream.Collectors;
 import junit.framework.TestCase;
 import org.apache.commons.io.FileUtils;
@@ -53,6 +58,8 @@ public class ShellProcessHandlerTest extends TestCase {
   @Mock PlatformScheduler mockPlatformScheduler;
 
   @Mock RuntimeConfGetter runtimeConfGetter;
+
+  @Mock ShutdownHookHandler shutdownHookHandler;
 
   static String TMP_STORAGE_PATH = "/tmp/yugaware_tests/spht_certs";
   static final String COMMAND_OUTPUT_LOGS_DELETE = "yb.logs.cmdOutputDelete";
@@ -77,7 +84,12 @@ public class ShellProcessHandlerTest extends TestCase {
         .thenReturn(-1);
     ShellLogsManager shellLogsManager =
         new ShellLogsManager(mockPlatformScheduler, mockRuntimeConfigFactory, runtimeConfGetter);
-    shellProcessHandler = new ShellProcessHandler(mockConfig, runtimeConfGetter, shellLogsManager);
+    shellProcessHandler =
+        new ShellProcessHandler(
+            mockConfig,
+            runtimeConfGetter,
+            shellLogsManager,
+            new PlatformExecutorFactory(mockConfig, shutdownHookHandler));
   }
 
   @After
@@ -297,20 +309,62 @@ public class ShellProcessHandlerTest extends TestCase {
   }
 
   @Test
+  public void testFailedReadOfSensitiveOutputFailsTheCommand() throws Exception {
+    ExecutorService readers = Executors.newCachedThreadPool();
+    try {
+      long deadlineMs = System.currentTimeMillis() + 5000;
+      ShellProcessHandler.OutputCollector collector =
+          new ShellProcessHandler.OutputCollector(readers, failingAfterOneByte(), Long.MAX_VALUE);
+      IOException e =
+          assertThrows(
+              IOException.class, () -> collector.getReader("cmd", deadlineMs, false /*destroyed*/));
+      assertEquals("read failed", e.getCause().getMessage());
+
+      // Killing a process closes its streams, so then a failed read is expected and what was read
+      // is used.
+      ShellProcessHandler.OutputCollector killed =
+          new ShellProcessHandler.OutputCollector(readers, failingAfterOneByte(), Long.MAX_VALUE);
+      try (BufferedReader reader = killed.getReader("cmd", deadlineMs, true /*destroyed*/)) {
+        assertEquals("x", reader.readLine());
+      }
+    } finally {
+      readers.shutdownNow();
+    }
+  }
+
+  private static InputStream failingAfterOneByte() {
+    return new InputStream() {
+      private boolean sent;
+
+      @Override
+      public int read() throws IOException {
+        if (!sent) {
+          sent = true;
+          return 'x';
+        }
+        throw new IOException("read failed");
+      }
+    };
+  }
+
+  @Test
   public void testSensitiveOutputDoesNotWaitForAProcessHoldingItOpen() throws IOException {
     // The subshell exits at once, so the sleep is no longer a descendant of the command, and it
     // keeps the command's stdout and stderr open after the command exits.
     Path pidFile = Paths.get(TMP_STORAGE_PATH, "orphan.pid");
     String testCmd = String.format("echo output; (sleep 60 & echo -n $! > %s)", pidFile);
     Duration readTimeout = ShellProcessHandler.OUTPUT_READ_TIMEOUT;
-    ShellProcessHandler.OUTPUT_READ_TIMEOUT = Duration.ofSeconds(1);
+    ShellProcessHandler.OUTPUT_READ_TIMEOUT = Duration.ofSeconds(3);
     try {
       long startMs = System.currentTimeMillis();
       ShellResponse response =
           shellProcessHandler.run(
               List.of(createTestShellScript(testCmd)),
               ShellProcessContext.builder().sensitiveOutput(true).build());
-      assertTrue(System.currentTimeMillis() - startMs < 10000);
+      // One wait of OUTPUT_READ_TIMEOUT shared by stdout and stderr, not one each.
+      long durationMs = System.currentTimeMillis() - startMs;
+      assertTrue(durationMs >= 3000);
+      assertTrue(durationMs < 5500);
       assertEquals(0, response.code);
       assertEquals("output", response.message);
     } finally {
