@@ -957,8 +957,9 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     assertThat(intent.getProviderSpecification(providerUuid).getInstanceTags(), is(newTags));
   }
 
+  // Tags sent only at the cluster level apply to every provider of the cluster.
   @Test
-  public void testEditUniverseV2RejectsInstanceTagsDifferentFromStoredProviderTags()
+  public void testEditUniverseV2AppliesClusterInstanceTagsToProviderSpecs()
       throws ApiException, IOException {
     UUID multicloudUniverseUuid = setupUniverse(true);
     UUID primaryUuid =
@@ -966,23 +967,69 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
             .getUniverseDetails()
             .getPrimaryCluster()
             .uuid;
-    UniverseEditSpec universeEditSpec =
-        new UniverseEditSpec()
-            .expectedUniverseVersion(-1)
-            .clusters(
-                List.of(
-                    new ClusterEditSpec()
-                        .uuid(primaryUuid)
-                        .addProviderSpecsItem(new ClusterPerProviderSpec().provider(providerUuid))
-                        .instanceTags(Map.of("new-tag", "new-value"))));
+    Map<String, String> newTags = Map.of("new-tag", "new-value");
 
-    assertSingleProviderFieldsRejected(
-        () ->
-            new UniverseApi()
-                .editUniverse(customer.getUuid(), multicloudUniverseUuid, universeEditSpec),
-        "instance_tags");
-    verify(mockCommissioner, never())
-        .submit(eq(TaskType.EditUniverse), any(UniverseDefinitionTaskParams.class));
+    UserIntent intent =
+        editMulticloudPrimary(
+            new ClusterEditSpec()
+                .uuid(primaryUuid)
+                .addProviderSpecsItem(new ClusterPerProviderSpec().provider(providerUuid))
+                .instanceTags(newTags),
+            multicloudUniverseUuid);
+
+    assertThat(intent.instanceTags, anEmptyMap());
+    assertThat(intent.getProviderSpecification(providerUuid).getInstanceTags(), is(newTags));
+  }
+
+  @Test
+  public void testEditUniverseV2AppliesClusterInstanceTagsToEveryProvider()
+      throws ApiException, IOException {
+    setNewUIEnabled();
+    Provider duplicate = createDuplicateProvider();
+    UUID multiUniverseUuid = setupMultiproviderUniverse(duplicate);
+    UUID primaryUuid =
+        Universe.getOrBadRequest(multiUniverseUuid).getUniverseDetails().getPrimaryCluster().uuid;
+    Map<String, String> newTags = Map.of("new-tag", "new-value");
+
+    UserIntent intent =
+        editMulticloudPrimary(
+            new ClusterEditSpec().uuid(primaryUuid).instanceTags(newTags), multiUniverseUuid);
+
+    assertThat(intent.getProviderSpecification(providerUuid).getInstanceTags(), is(newTags));
+    assertThat(intent.getProviderSpecification(duplicate.getUuid()).getInstanceTags(), is(newTags));
+  }
+
+  // An onprem provider can't have tags: it is left out of both the check and the cluster tags.
+  @Test
+  public void testEditUniverseV2SkipsProvidersWithoutInstanceTags()
+      throws ApiException, IOException {
+    setNewUIEnabled();
+    Provider duplicate = createDuplicateProvider();
+    UUID multiUniverseUuid = setupMultiproviderUniverse(duplicate);
+    UniverseDefinitionTaskParams details =
+        Universe.getOrBadRequest(multiUniverseUuid).getUniverseDetails();
+    Map<String, String> onpremTags =
+        details
+            .getPrimaryCluster()
+            .userIntent
+            .getProviderSpecification(duplicate.getUuid())
+            .getInstanceTags();
+    duplicate.setCode(Common.CloudType.onprem.name());
+    duplicate.save();
+    Map<String, String> newTags = Map.of("new-tag", "new-value");
+
+    // Matches the tags of the aws provider only.
+    UserIntent intent =
+        editMulticloudPrimary(
+            new ClusterEditSpec()
+                .uuid(details.getPrimaryCluster().uuid)
+                .addProviderSpecsItem(
+                    new ClusterPerProviderSpec().provider(providerUuid).instanceTags(newTags))
+                .instanceTags(newTags),
+            multiUniverseUuid);
+    assertThat(intent.getProviderSpecification(providerUuid).getInstanceTags(), is(newTags));
+    assertThat(
+        intent.getProviderSpecification(duplicate.getUuid()).getInstanceTags(), is(onpremTags));
   }
 
   // On a cluster with several providers, the tags must match every one of them.
