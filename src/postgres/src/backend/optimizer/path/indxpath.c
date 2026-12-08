@@ -5615,22 +5615,26 @@ yb_find_eq_const_for_var_in_clauses(Var *var, List *clauses)
 		/*
 		 * The Const is substituted in place of the Var, so it must be
 		 * non-null (a Var = NULL binding does not pin the column to a value)
-		 * and must have the column's type or be an integer of another width,
-		 * which yb_expr_as_var_type converts --- see
-		 * yb_safe_to_substitute_for_var.
+		 * and must be a value yb_safe_to_substitute_for_var accepts: of the
+		 * column's type or an integer of another width, and identical to
+		 * every stored value it equals.
 		 */
 		if (IsA(leftop, Var) && IsA(rightop, Const) &&
 			((Var *) leftop)->varno == var->varno &&
 			((Var *) leftop)->varattno == var->varattno &&
 			!((Const *) rightop)->constisnull &&
-			yb_safe_to_substitute_for_var((Expr *) rightop, var))
+			yb_safe_to_substitute_for_var((Expr *) rightop, var,
+										  opexpr->inputcollid,
+										  get_mergejoin_opfamilies(opexpr->opno)))
 			return (Expr *) rightop;
 
 		if (IsA(rightop, Var) && IsA(leftop, Const) &&
 			((Var *) rightop)->varno == var->varno &&
 			((Var *) rightop)->varattno == var->varattno &&
 			!((Const *) leftop)->constisnull &&
-			yb_safe_to_substitute_for_var((Expr *) leftop, var))
+			yb_safe_to_substitute_for_var((Expr *) leftop, var,
+										  opexpr->inputcollid,
+										  get_mergejoin_opfamilies(opexpr->opno)))
 			return (Expr *) leftop;
 	}
 	return NULL;

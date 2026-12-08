@@ -311,7 +311,8 @@ extern bool ybFindProhibitedJoin(PlannerInfo *root, NodeTag joinTag, Relids join
 extern void ybBuildRelOptInfoString(PlannerInfo *root, RelOptInfo *relOptInfo, StringInfoData *buf);
 extern void ybBuildRelidsString(PlannerInfo *root, Relids relids, StringInfoData *buf);
 extern void ybTraceCheapestPaths(RelOptInfo *rel, char *msg);
-extern bool yb_safe_to_substitute_for_var(Expr *expr, Var *var);
+extern bool yb_safe_to_substitute_for_var(Expr *expr, Var *var,
+										 Oid collation, List *opfamilies);
 extern Expr *yb_expr_as_var_type(Expr *expr, Var *var);
 extern Relids yb_get_batched_relids(NestPath *nest);
 extern Relids yb_get_unbatched_relids(NestPath *nest);

@@ -669,3 +669,118 @@ RESET plan_cache_mode;
 \set query ':P /*+ IndexScan(xint_bk xint_bk_idx) */ WITH d AS (DELETE FROM xint_bk WHERE c = 9::bigint RETURNING id) SELECT count(*) FROM d;'
 \i :run_query
 DROP TABLE xint_i2, xint_i4, xint_i8, xint_ref, xint_bk;
+
+-- Values of the column's type that are equal but not identical (GH#40556).
+-- The value must be identical to every stored value it equals, or the index
+-- expression can tell them apart: numeric display scale, float -0, interval
+-- units, numbers inside jsonb, bpchar padding.  The btree equalimage support
+-- function certifies that for a type's default equality; none of these types
+-- has it except bpchar, which is excluded by name.  So none of them derives,
+-- and each query returns every row it matches.
+SET enable_seqscan = off;
+-- A stored generated column on each type, as in the GH#36121 report
+CREATE TABLE same_num (id int PRIMARY KEY, k numeric,
+    g int GENERATED ALWAYS AS (scale(k)) STORED);
+CREATE INDEX NONCONCURRENTLY ON same_num (g ASC);
+INSERT INTO same_num VALUES (1, 1), (2, 1.0), (3, 1.00);
+-- yb_hash_code hashes the DocDB encoding, which keeps the sign of zero
+-- (GH#23815), so 0 and -0 land in different buckets.
+CREATE TABLE same_flt (id int PRIMARY KEY, k float8,
+    g int GENERATED ALWAYS AS (yb_hash_code(k) % 5) STORED);
+CREATE INDEX NONCONCURRENTLY ON same_flt (g ASC);
+INSERT INTO same_flt VALUES (1, 0), (2, '-0');
+CREATE TABLE same_ivl (id int PRIMARY KEY, k interval,
+    g numeric GENERATED ALWAYS AS (extract(day FROM k)) STORED);
+CREATE INDEX NONCONCURRENTLY ON same_ivl (g ASC);
+INSERT INTO same_ivl VALUES (1, '1 day'), (2, '24 hours');
+CREATE TABLE same_jsb (id int PRIMARY KEY, k jsonb,
+    g text GENERATED ALWAYS AS (k::text) STORED);
+CREATE INDEX NONCONCURRENTLY ON same_jsb (g ASC);
+INSERT INTO same_jsb VALUES (1, '{"a": 1}'), (2, '{"a": 1.0}');
+ANALYZE same_num, same_flt, same_ivl, same_jsb;
+\set query ':P SELECT id FROM same_num WHERE k = 1 ORDER BY id;'
+\i :run_query
+\set query ':P SELECT id FROM same_flt WHERE k = 0 ORDER BY id;'
+\i :run_query
+\set query ':P SELECT id FROM same_ivl WHERE k = ''1 day'' ORDER BY id;'
+\i :run_query
+\set query ':P SELECT id FROM same_jsb WHERE k = ''{"a": 1}'' ORDER BY id;'
+\i :run_query
+DROP TABLE same_num, same_flt, same_ivl, same_jsb;
+-- Expression indexes: numeric 1.0 vs 1.00, char(3) vs char(1), and bpchar
+-- with the same type and typmod but different padding
+CREATE TABLE same_expr (id int PRIMARY KEY, n numeric, c char(3), b bpchar);
+CREATE INDEX same_expr_n ON same_expr ((n::text));
+CREATE INDEX same_expr_c ON same_expr ((octet_length(c)));
+CREATE INDEX same_expr_b ON same_expr ((octet_length(b)));
+INSERT INTO same_expr VALUES (1, 1.0, 'a', 'a  ');
+ANALYZE same_expr;
+\set query ':P SELECT id FROM same_expr WHERE n = 1.00;'
+\i :run_query
+\set query ':P SELECT id FROM same_expr WHERE c = ''a''::char(1);'
+\i :run_query
+\set query ':P SELECT id FROM same_expr WHERE b = ''a'';'
+\i :run_query
+DROP TABLE same_expr;
+-- Positive control: varchar(n) stores what it compares, so a constant with a
+-- different typmod still derives.
+CREATE TABLE same_vc (s varchar(3));
+CREATE INDEX same_vc_idx ON same_vc ((octet_length(s)));
+INSERT INTO same_vc VALUES ('ab');
+ANALYZE same_vc;
+\set query ':P SELECT s FROM same_vc WHERE s = ''ab''::varchar(5);'
+\i :run_query
+DROP TABLE same_vc;
+
+-- A coarser user-defined equality on int4 (absolute value) binds x =# 5 to a
+-- stored -5.  int4's default equalimage holds, but the binding equality is
+-- not the default one, so neither the EC nor the OR-arm path derives.
+CREATE SCHEMA yb_abs;
+SET search_path = yb_abs, public;
+CREATE FUNCTION abs_lt(int4, int4) RETURNS bool LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN abs($1) < abs($2); END';
+CREATE FUNCTION abs_le(int4, int4) RETURNS bool LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN abs($1) <= abs($2); END';
+CREATE FUNCTION abs_eq(int4, int4) RETURNS bool LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN abs($1) = abs($2); END';
+CREATE FUNCTION abs_ge(int4, int4) RETURNS bool LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN abs($1) >= abs($2); END';
+CREATE FUNCTION abs_gt(int4, int4) RETURNS bool LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN abs($1) > abs($2); END';
+CREATE FUNCTION abs_cmp(int4, int4) RETURNS int4 LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN btint4cmp(abs($1), abs($2)); END';
+CREATE OPERATOR <# (LEFTARG = int4, RIGHTARG = int4, FUNCTION = abs_lt);
+CREATE OPERATOR <=# (LEFTARG = int4, RIGHTARG = int4, FUNCTION = abs_le);
+CREATE OPERATOR =# (LEFTARG = int4, RIGHTARG = int4, FUNCTION = abs_eq,
+    COMMUTATOR = =#, RESTRICT = eqsel, JOIN = eqjoinsel, MERGES);
+CREATE OPERATOR >=# (LEFTARG = int4, RIGHTARG = int4, FUNCTION = abs_ge);
+CREATE OPERATOR ># (LEFTARG = int4, RIGHTARG = int4, FUNCTION = abs_gt);
+CREATE OPERATOR CLASS abs_int4_ops FOR TYPE int4 USING btree AS
+    OPERATOR 1 <#, OPERATOR 2 <=#, OPERATOR 3 =#, OPERATOR 4 >=#,
+    OPERATOR 5 >#, FUNCTION 1 abs_cmp(int4, int4);
+-- EC path
+CREATE TABLE t_abs (id int PRIMARY KEY, x int);
+CREATE INDEX t_abs_idx ON t_abs ((x * 10));
+INSERT INTO t_abs VALUES (1, -5), (2, 7);
+ANALYZE t_abs;
+\set query ':P SELECT id FROM t_abs WHERE x =# 5;'
+\i :run_query
+-- OR-arm path; the built-in = derives in the same query shape
+CREATE TABLE t_abs_or (k int PRIMARY KEY, id int, x int);
+CREATE INDEX t_abs_or_idx ON t_abs_or ((yb_hash_code(x) % 5) ASC, id ASC);
+INSERT INTO t_abs_or VALUES (1, 1, -5), (2, 2, 7);
+ANALYZE t_abs_or;
+SET yb_enable_bitmapscan = true;
+SET enable_bitmapscan = true;
+\set hint '/*+ BitmapScan(t_abs_or t_abs_or_idx) */'
+\set query ':P :hint SELECT id FROM t_abs_or WHERE (x = -5 AND id = 1) OR (x = 7 AND id = 2) ORDER BY id;'
+\i :run_query
+\set query ':P :hint SELECT id FROM t_abs_or WHERE (x =# 5 AND id = 1) OR (x =# -7 AND id = 2) ORDER BY id;'
+\i :run_query
+RESET yb_enable_bitmapscan;
+RESET enable_bitmapscan;
+RESET search_path;
+SET client_min_messages = warning;
+DROP SCHEMA yb_abs CASCADE;
+RESET client_min_messages;
+RESET enable_seqscan;

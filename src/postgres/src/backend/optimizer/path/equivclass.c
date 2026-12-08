@@ -34,8 +34,11 @@
 #include "utils/lsyscache.h"
 
 /* YB includes */
+#include "access/nbtree.h"
 #include "access/yb_scan_plan.h"
+#include "catalog/pg_am.h"
 #include "catalog/pg_opfamily.h"
+#include "commands/defrem.h"
 #include "parser/parse_coerce.h"
 
 
@@ -4191,27 +4194,71 @@ yb_expr_as_var_type(Expr *expr, Var *var)
  *	  True if a clause "var = expr" lets expr stand in for var inside an index
  *	  generation expression.
  *
- * The caller substitutes yb_expr_as_var_type(expr, var).  expr must be
- * binary-coercible to var's type, or the generation expression reads its
- * datum as the wrong type (a float8 const where a float4 var sat).  The one
- * exception is an integer of another width, which yb_expr_as_var_type
- * converts; a constant outside var's range is rejected instead, since it
- * equals no row.
+ * opfamilies are the families of the equality operator that binds var to
+ * expr, and collation is its collation.  The caller substitutes
+ * yb_expr_as_var_type(expr, var).
+ *
+ * expr must be binary-coercible to var's type, or the generation expression
+ * reads its datum as the wrong type (a float8 const where a float4 var sat).
+ * The one exception is an integer of another width, which
+ * yb_expr_as_var_type converts; a constant outside var's range is rejected
+ * instead, since it equals no row.
+ *
+ * expr must also be identical to every stored value it equals, or the
+ * generation expression can see what the equality ignores: numeric display
+ * scale, float -0, a nondeterministic collation.  The btree equalimage
+ * support function certifies that for the equality of its own opfamily, so
+ * the binding equality must belong to that family; a coarser user-defined
+ * equality (say, on absolute value) would otherwise pass.  bpchar is
+ * excluded even though its equalimage returns true: 'a' and 'a  ' compare
+ * equal, but octet_length() tells them apart.
  */
 bool
-yb_safe_to_substitute_for_var(Expr *expr, Var *var)
+yb_safe_to_substitute_for_var(Expr *expr, Var *var, Oid collation,
+							  List *opfamilies)
 {
 	Oid			exprtype = exprType((Node *) expr);
+	Oid			opclass;
+	Oid			opfamily;
+	Oid			opcintype;
+	Oid			equalimageproc;
 
-	if (IsBinaryCoercible(exprtype, var->vartype))
-		return true;
+	if (!IsBinaryCoercible(exprtype, var->vartype))
+	{
+		if (!yb_is_integer_type(exprtype) || !yb_is_integer_type(var->vartype))
+			return false;
+		if (IsA(expr, Const) && !((Const *) expr)->constisnull &&
+			YbIsValueOutOfRange(var->vartype, exprtype,
+								((Const *) expr)->constvalue))
+			return false;
+	}
 
-	if (!yb_is_integer_type(exprtype) || !yb_is_integer_type(var->vartype))
+	if (getBaseType(var->vartype) == BPCHAROID)
 		return false;
 
-	return !(IsA(expr, Const) && !((Const *) expr)->constisnull &&
-			 YbIsValueOutOfRange(var->vartype, exprtype,
-								 ((Const *) expr)->constvalue));
+	/*
+	 * The equalimage check of upstream eager aggregation
+	 * (create_grouping_expr_infos) and btree deduplication
+	 * (_bt_allequalimage), resolved through the default btree opclass instead
+	 * of the typcache: under YB the typcache gives the lsm family, which has
+	 * no equalimage.
+	 */
+	opclass = GetDefaultOpClass(var->vartype, BTREE_AM_OID);
+	if (!OidIsValid(opclass))
+		return false;
+
+	opfamily = get_opclass_family(opclass);
+	if (!list_member_oid(opfamilies, opfamily))
+		return false;
+
+	opcintype = get_opclass_input_type(opclass);
+	equalimageproc = get_opfamily_proc(opfamily, opcintype, opcintype,
+									   BTEQUALIMAGE_PROC);
+	if (!OidIsValid(equalimageproc))
+		return false;
+
+	return DatumGetBool(OidFunctionCall1Coll(equalimageproc, collation,
+											 ObjectIdGetDatum(opcintype)));
 }
 
 /*
@@ -4260,7 +4307,10 @@ yb_find_ec_member_for_var(PlannerInfo *root, Var *var, Index rti, Index target_r
 			else
 				candidate = em->em_is_const;
 
-			if (!candidate || !yb_safe_to_substitute_for_var(em->em_expr, var))
+			if (!candidate ||
+				!yb_safe_to_substitute_for_var(em->em_expr, var,
+											   ec->ec_collation,
+											   ec->ec_opfamilies))
 				continue;
 
 			if (IsBinaryCoercible(exprType((Node *) em->em_expr), var->vartype))
