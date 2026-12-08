@@ -56,9 +56,7 @@ Before patching or upgrading the operating system, verify that the Linux version
 Starting in v2026.2.0.0, for an OCI universe, the target Linux version also has to meet the following requirements:
 
 - On first boot, the image must authorize the SSH public key that OCI places in the instance metadata. Images from OCI already do this. After an in-place upgrade, YugabyteDB Anywhere reconnects to the node using the universe's existing SSH key.
-- For a node replacement onto an OCI Marketplace image, the [OCI compartment](../../configure-yugabyte-platform/oci/#cloud-info) where YugabyteDB Anywhere creates the universe's instances is subscribed to that exact image version. Accept the image terms in the OCI Console. A subscription to an earlier version of the same listing doesn't cover the target version, and YugabyteDB Anywhere doesn't accept the terms for you.
-
-<!-- QUESTION: Does the exact-version subscription rule apply to AlmaLinux Partner Image Catalog listings as well as OCI Marketplace listings? -->
+- For a node replacement, the [OCI compartment](../../configure-yugabyte-platform/oci/#cloud-info) where YugabyteDB Anywhere creates the universe's instances is subscribed to that exact image version. This includes each AlmaLinux OS 9 version that YugabyteDB Anywhere manages. Accept the image terms in the OCI Console. A subscription to an earlier version of the same listing doesn't cover the target version, and YugabyteDB Anywhere doesn't accept the terms for you.
 
 {{< warning title="Azure SSH user restriction" >}}
 
@@ -72,17 +70,13 @@ To apply an operating system patch or upgrade, do the following:
 
 1. Navigate to your universe, click **Actions**, and choose **Upgrade Linux Version**.
 
-1. Select the target version.
-
-    <!-- QUESTION: The procedure used to let you pick a different Linux version for a read replica. The dialog has one Target Version, and on OCI that version is applied to every cluster, including read replicas. Confirm the per-replica control is gone for AWS, GCP, and Azure as well, and that one target is correct when the primary and the read replica currently use different versions. -->
+1. Select the target version. The dialog applies that version to every cluster in the universe, including read replicas. To use a different Linux version for each cluster, set `imageBundles` in the YugabyteDB Anywhere API.
 
 1. Set **Rolling Restart Delay Between Servers (secs)**.
 
     (Not applicable for node replacement on OCI, see [Upgrade an OCI universe](#upgrade-an-oci-universe).)
 
-1. Optionally click **Run Pre-check Only**.
-
-    <!-- QUESTION: Run Pre-check Only is on the shared dialog for every cloud except an OCI node replacement. Confirm the pre-check is meaningful on AWS, GCP, and Azure, or this step should say OCI only. -->
+1. Optionally click **Run Pre-check Only**. The dialog shows this on every cloud, and hides it for an OCI node replacement.
 
 1. Click **Upgrade**.
 
@@ -92,11 +86,11 @@ When finished, you can confirm all nodes in the universe are running correctly i
 
 The following applies starting in v2026.2.0.0. OCI Linux upgrades are performed using the following methods, depending on the current image and the target image, in every region where the universe has nodes.
 
-<!-- QUESTION: The source note lists a 2026.1.4 backport as TBA. These sections are qualified as starting in v2026.2.0.0. Confirm that a 2026.1 backport should not be documented yet. -->
-
 ### Run an in-place upgrade
 
 In-place upgrades are used when both images are Oracle platform images, such as Oracle Linux, or custom images built from platform images.
+
+OCI doesn't support boot volume replacement for Marketplace images in general, but it doesn't reject every image. Set the universe runtime configuration `yb.oci.allow_boot_volume_replace_for_marketplace_based_images` to `true` only when you have confirmed that OCI allows a boot volume replacement from the current image to the target image, or when the saved record of an image is wrong or missing. That setting skips the Marketplace check, and the upgrade runs in place. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/).
 
 YugabyteDB Anywhere replaces each node's boot volume with one built from the target image, one node at a time. The instance, its private IP, its node name, and its data volumes stay the same. The new boot volume keeps the previous boot volume's size and encryption key.
 
@@ -114,25 +108,19 @@ To upgrade in-place, do the following:
 
 YugabyteDB Anywhere stops the database processes and the instance, replaces the boot volume, starts the instance, re-provisions the operating system, and validates the node. After every node succeeds, it records the new Linux version and deletes the old boot volumes.
 
-You can't change the operating system family in place (for example, from AlmaLinux to Ubuntu). OCI rejects a boot volume replacement onto a different operating system.
+You can't change the operating system family in place (for example, from AlmaLinux to Ubuntu). OCI rejects a boot volume replacement onto a different operating system. A [node replacement](#replace-the-nodes) can change the operating system family.
 
-<!-- QUESTION: Can a node replacement change the operating system family? The source note says the phase 1 limitation "OS migration is not supported" no longer applies, except for an in-place change of OS family. -->
-
-If a replacement fails, OCI returns that instance to its previous boot volume. The old boot volumes are kept until the upgrade completes, so the node can be recovered. Retrying the task skips nodes that already finished, and doesn't replace a boot volume that OCI has already replaced.
-
-<!-- QUESTION: The API flag forceVMImageUpgrade re-images a node that is already on the target image. It is not documented. Say if support wants it documented. -->
+If a replacement fails, OCI normally returns that instance to its previous boot volume. The rollback isn't guaranteed. If it doesn't succeed, the instance is left with no boot volume attached. Reattach the previous boot volume before you retry. That volume stays detached until the upgrade completes. Retrying the task skips nodes that already finished, and doesn't replace a boot volume that OCI has already replaced.
 
 ### Replace the nodes
 
-Node replacement is used when the current image or the target image is an OCI Marketplace image, or a custom image built from one.
+A universe that uses a Linux version managed by YugabyteDB Anywhere is upgraded by replacing the nodes, unless you set the runtime configuration described in [Run an in-place upgrade](#run-an-in-place-upgrade). Those versions are AlmaLinux OS 9 images from the Partner Image Catalog, and YugabyteDB Anywhere treats them as Marketplace images. Node replacement is also used when the current image or the target image is any other OCI Marketplace image, or a custom image built from one.
+
+A node replacement can change the operating system family. The target operating system has to be one YugabyteDB Anywhere can provision, and the Linux version needs the right SSH user and the same CPU architecture.
 
 YugabyteDB Anywhere creates a new instance from the target image for each node, moves the data onto it, and removes the old node. The new nodes have new private IP addresses and names. The task is an Edit Universe task. **Rolling Restart Delay** and **Run Pre-check Only** aren't available for node replacement.
 
-<!-- QUESTION: Are YBA-managed AlmaLinux OS 9 Partner Image Catalog images Marketplace images? If they are, a default OCI universe always takes the node-replacement path, and that should be the first sentence of this section and of the OCI provider page. -->
-
-Before a node replacement, update anything that uses a node IP address or node name, such as client connection settings, load balancers, firewall rules, and monitoring.
-
-<!-- QUESTION: When the provider has a DNS Zone OCID, does YugabyteDB Anywhere update the A records during the node replacement and delete the records for the old node names? -->
+Before a node replacement, update anything that refers to a node IP address or node name directly, such as client connection settings, load balancers, firewall rules, and monitoring. When the provider has a DNS zone, YugabyteDB Anywhere keeps one DNS record set for the universe. The replacement adds the new node IP addresses to that record set and removes the old ones. Clients that use the universe DNS name don't need a change.
 
 To upgrade using node replacement, do the following:
 
@@ -144,7 +132,7 @@ To upgrade using node replacement, do the following:
 
 1. Click **Upgrade**.
 
-The [OCI compartment](../../configure-yugabyte-platform/oci/#cloud-info) where YugabyteDB Anywhere creates the universe's instances must already be subscribed to that exact Marketplace image version. Accept the image terms in the OCI Console. The upgrade fails when it creates the first new node if that compartment isn't subscribed.
+The [OCI compartment](../../configure-yugabyte-platform/oci/#cloud-info) where YugabyteDB Anywhere creates the universe's instances must already be subscribed to that exact image version, including each new AlmaLinux OS 9 version. Accept the image terms in the OCI Console. The upgrade fails when it creates the first new node if that compartment isn't subscribed.
 
 ### Images added before v2026.2
 
@@ -160,6 +148,4 @@ If you attempt to perform an upgrade using a Linux version that doesn't include 
 
     If the provider credentials can't read the image, or OCI couldn't be reached due to a temporary issue, you can try **Upgrade Linux Version** again.
 
-    If a base image was deleted, OCI can't answer, and any later attempt will fail. Add a new Linux version from an image OCI can still describe. Set the universe runtime configuration `yb.oci.allow_boot_volume_replace_for_marketplace_based_images` to `true` only when the saved record of that image is wrong or missing. That setting skips this check. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/).
-
-<!-- QUESTION: The page now matches the runtime-flag description: set the flag only when the saved record of that image is wrong or missing. The Upgrade Linux Version dialog still says to set it when you have verified the images are eligible for an in-place upgrade. Confirm the page should keep the flag description. -->
+    If a base image was deleted, OCI can't answer, and any later attempt will fail. Add a new Linux version from an image OCI can still describe. When the saved record of the image is wrong or missing, you can instead set `yb.oci.allow_boot_volume_replace_for_marketplace_based_images` as described in [Run an in-place upgrade](#run-an-in-place-upgrade).

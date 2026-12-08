@@ -119,11 +119,7 @@ Specify the instance to use for the universe nodes:
 - Choose the OCI **Volume Type** between Balanced, Higher Performance, and Lower Cost. The default is Balanced. These types apply to block-volume instance types.
 - Before v2026.2.0.0, NVMe (local disk) instance types are not supported. Choose a remote block-volume instance type.
 
-  Starting in v2026.2.0.0, Dense I/O and HPC instance types use the local NVMe disks that come with the instance type. Volume type, volume count, and volume size are fixed, and you can't change them. Data on those disks is wiped if the node is stopped, rebooted, or fails. You can't pause the universe, resize its disks, change its instance type, or upgrade its Linux version in place. Refer to [Ephemeral disks](../../../deploy/checklist/#oci-local-nvme).
-
-<!-- QUESTION: The source note names DenseIO. The product also treats HPC instance types as local NVMe, including Flex and both VM and bare metal. Confirm the set to document. -->
-<!-- QUESTION: An in-place Linux upgrade is rejected for these instance types. Is a node-replacement Linux upgrade (Edit Universe) also blocked? -->
-<!-- QUESTION: Changing the instance type is rejected. Is a full move the supported way to change it, and should the procedure say so? -->
+  Starting in v2026.2.0.0, Dense I/O and HPC instance types use the local NVMe disks that come with the instance type. Volume type, volume count, and volume size are fixed, and you can't change them. Data on those disks is wiped if the node is stopped, rebooted, or fails. You can't pause the universe or resize its disks, and you can't change the instance type or Linux version in place. Refer to [Ephemeral disks](../../../deploy/checklist/#oci-local-nvme).
 
 #### Kubernetes
 

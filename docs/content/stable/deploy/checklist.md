@@ -206,8 +206,6 @@ However, if performance is not your primary concern, network-attached storage of
 
 Starting in YugabyteDB Anywhere v2026.2.0.0, a universe on a Dense I/O or HPC instance type stores database data on the local NVMe disks that come with that instance type. You don't choose a block volume type (Balanced, Higher Performance, or Lower Cost), and you can't change the disk count or size. The estimated cost includes that local NVMe capacity.
 
-<!-- QUESTION: The source note names DenseIO and calls out pricing. The product also treats HPC instance types as local NVMe, including Flex and both VM and bare metal. Confirm that set, and whether the cost sentence should stay. -->
-
 Data on these disks is wiped if the node is stopped, rebooted, or fails.
 
 <!-- QUESTION: The create-universe pages use this same sentence: data is wiped if the node is stopped, rebooted, or fails. Confirm that includes a stop from the OCI Console. Pause is already described as unsupported. -->
@@ -216,10 +214,13 @@ On these universes, YugabyteDB Anywhere doesn't support the following:
 
 - Pausing the universe
 - Increasing the disk size
-- Changing the instance type
+- Changing the instance type in place
 - Upgrading the Linux version in place
 
-<!-- QUESTION: An in-place Linux upgrade is rejected for ephemeral storage. Is a node-replacement Linux upgrade (Edit Universe) also blocked? Changing the instance type in place is rejected. The vertical-scaling section tells readers to use a full move for ephemeral disks in general, and points OCI readers at these limits rather than an Edit Universe procedure. Confirm whether editing the universe onto a new instance type is supported for OCI local NVMe. -->
+To change the instance type, edit the universe and select the new instance type. YugabyteDB Anywhere adds new nodes and removes the old ones.
+
+To change the Linux version, use **Upgrade Linux Version**. When the current or target image is a Marketplace image, including the AlmaLinux images YugabyteDB Anywhere manages, that dialog replaces the nodes. An Oracle platform image is upgraded in place, which these instance types don't support. Replacing the nodes for a platform image is available through the API.
+
 <!-- QUESTION: This section opens with an Early Access tag (IDEA-2298). OCI Dense I/O in v2026.2 is GA. Should the OCI subsection sit outside that tag? -->
 
 #### Key considerations and risks
@@ -276,7 +277,7 @@ Working with ephemeral storage requires careful attention to standard operationa
 
 In YugabyteDB Anywhere, you perform OS patching for on-premises universes via scripts that call YugabyteDB Anywhere APIs. See [Patch and upgrade the Linux operating system](../../yugabyte-platform/manage-deployments/upgrade-nodes/) for that workflow.
 
-For an OCI universe that does not use Dense I/O or HPC instance types, starting in v2026.2.0.0, use [Upgrade Linux Version](../../yugabyte-platform/manage-deployments/upgrade-nodes-csp/#upgrade-an-oci-universe). For Dense I/O and HPC instance types, an in-place Linux upgrade isn't supported. See [OCI local NVMe](#oci-local-nvme).
+Starting in v2026.2.0.0, use [Upgrade Linux Version](../../yugabyte-platform/manage-deployments/upgrade-nodes-csp/#upgrade-an-oci-universe) for an OCI universe. On Dense I/O and HPC instance types the upgrade can't replace the boot volume in place. When the image is a Marketplace image, including the AlmaLinux images YugabyteDB Anywhere manages, that dialog replaces the nodes. See [OCI local NVMe](#oci-local-nvme).
 
 When patching or performing maintenance, if you must reboot the OS on a node, be sure to drain or remove the node from the cluster first. The recommended approach is to remove and then re-add the node.
 
@@ -303,7 +304,7 @@ In YugabyteDB Anywhere, the [Upgrade Database Version](../../yugabyte-platform/m
 
 - [Vertical scaling](../../explore/linear-scalability/horizontal-vs-vertical-scaling/#vertical-scale-up) (Instance type change to add memory, CPU or storage): You cannot detach and re-attach ephemeral disks to a new VM. Instead, perform a full move: add new nodes, and then remove the old ones.
 
-    On OCI Dense I/O and HPC universes, changing the instance type in place isn't supported. See [OCI local NVMe](#oci-local-nvme).
+    On OCI Dense I/O and HPC universes, changing the instance type in place isn't supported. Edit the universe and select the new instance type. YugabyteDB Anywhere adds new nodes and removes the old ones. See [OCI local NVMe](#oci-local-nvme).
 
     For YugabyteDB Anywhere on-premises universes, vertical scaling is a manual operation:
 

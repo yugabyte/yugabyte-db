@@ -158,11 +158,9 @@ The image also decides how a later [Linux upgrade](../../manage-deployments/upgr
 - An Oracle platform image, such as Oracle Linux, or a custom image built from one, is upgraded in place. The instance, private IP address, and node name stay the same.
 - An OCI Marketplace image, or a custom image built from one, is upgraded by replacing the nodes. The new nodes have new private IP addresses and names.
 
-<!-- QUESTION: Are YBA-managed AlmaLinux OS 9 Partner Image Catalog images Marketplace images (node replacement) or platform images (in-place)? That choice is the path a default OCI universe takes. -->
+The AlmaLinux OS 9 images that YugabyteDB Anywhere manages come from the Partner Image Catalog. YugabyteDB Anywhere treats them as Marketplace images, so a universe that uses one is upgraded by replacing the nodes. To upgrade one of these images in place, see [Run an in-place upgrade](../../manage-deployments/upgrade-nodes-csp/#run-an-in-place-upgrade).
 
-To edit custom Linux versions, remove Linux versions, and set a version as the default to use when creating universes, click **...** for the version you want to modify. Add a new Linux version when the image changes. Don't edit a Linux version that a universe is already using.
-
-<!-- QUESTION: Can the image OCID of a Linux version be edited while a universe uses it, or does the UI block that edit? -->
+To edit custom Linux versions, remove Linux versions, and set a version as the default to use when creating universes, click **...** for the version you want to modify. Add a new Linux version when the image changes. YugabyteDB Anywhere rejects a change to the image of a Linux version that a universe is using. You can add that image for a new region. The global runtime configuration `yb.edit_provider.new.allow_used_bundle_edit` allows the edit. Universes that already use that Linux version keep the previous image. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/).
 
 ### SSH Key Pairs
 
@@ -223,6 +221,4 @@ While logged into the OCI Console, go to **Compute > Partner Images** (or **Mark
 
 Do this in every region where you intend to deploy database clusters.
 
-A subscription covers one image version. Subscribing to an earlier version of the same listing doesn't cover a later version. Accept the image terms in the OCI Console for the compartment where YugabyteDB Anywhere creates the universe's instances. YugabyteDB Anywhere doesn't accept the terms for you. A [node replacement](../../manage-deployments/upgrade-nodes-csp/#replace-the-nodes) onto a Marketplace image that compartment isn't subscribed to fails when the first new node is created.
-
-<!-- QUESTION: Does this exact-version rule apply to the AlmaLinux Partner Image Catalog listings, or only to OCI Marketplace listings? -->
+A subscription covers one image version. This includes each AlmaLinux OS 9 Partner Image Catalog listing, not only other Marketplace listings. Subscribing to an earlier version of the same listing doesn't cover a later version. YugabyteDB Anywhere moves its managed Linux versions to newer AlmaLinux versions, so accept the terms for each new version in the OCI Console, in the compartment where YugabyteDB Anywhere creates the universe's instances. YugabyteDB Anywhere doesn't accept the terms for you. Without that subscription, creating a universe and a [node replacement](../../manage-deployments/upgrade-nodes-csp/#replace-the-nodes) both fail when the first new node is created.
