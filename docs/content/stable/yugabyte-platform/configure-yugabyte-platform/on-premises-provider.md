@@ -20,9 +20,15 @@ With [non-privileged access](../../prepare/server-nodes-software/software-on-pre
 
 ## Create a provider
 
-Create an on-premises provider as follows:
+{{< tip title="Non-privileged access" >}}
 
-1. Click **Create Config** to open the **OnPrem Provider Configuration** page.
+The provisioning script can create the provider when it prepares a node. Refer to [Automatic provisioning without privileged access](../../prepare/server-nodes-software/software-on-prem/).
+
+{{< /tip >}}
+
+You can create an on-premises provider manually as follows:
+
+1. Click **Create Config > Legacy Provisioning** to open the **OnPrem Provider Configuration** page.
 
     ![Create On-Premises provider](/images/yb-platform/config/yba-onp-config-create.png)
 
@@ -73,6 +79,8 @@ Set these fields for [privileged access](../../prepare/server-nodes-software/sof
 In the **SSH User** field, enter the name of a user with passwordless sudo on your instances. This SSH user cannot be named `yugabyte`. YugabyteDB Anywhere signs in as the user you enter here, then creates a `yugabyte` user to run the database processes.
 
 Leave **Manually Provision Nodes** off (under **Advanced**). (Off is the default.)
+
+![Manually provision nodes](/images/yb-platform/config/yba-onp-config-manually.png)
 
 In the **SSH Port** field, provide the port number of SSH client connections.
 
