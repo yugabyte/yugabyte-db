@@ -158,6 +158,31 @@ void SetupKeyValueBatch(const tserver::WriteRequestMsg& client_request, LWWriteP
   }
 }
 
+// A marked fixed-hybrid-time batch stores every regular record at the same
+// (hybrid time, write id), so it must be non-transactional and free of duplicate unversioned
+// keys -- a duplicate would silently collapse two logical candidates into one physical
+// version, which is exactly what the marker exists to prevent. Validated before Raft
+// submission so the write fails cleanly.
+Status ValidateRaftIndexWriteIdBatch(const docdb::LWKeyValueWriteBatchPB& write_batch) {
+  if (!write_batch.use_raft_index_for_write_id()) {
+    return Status::OK();
+  }
+
+  SCHECK(
+      !write_batch.has_transaction() && !write_batch.has_subtransaction(), InvalidArgument,
+      "A fixed-hybrid-time write batch cannot be transactional");
+  // External-transaction applies bypass the write-ID override in the batch writer, so they
+  // would get positional write IDs below the floor inside a marked batch. Unreachable from
+  // the pgsql backfill path; rejected to keep the marked domain closed to direct clients.
+  SCHECK(
+      write_batch.apply_external_transactions().empty(), InvalidArgument,
+      "A fixed-hybrid-time write batch cannot apply external transactions");
+  SCHECK(
+      !docdb::HasDuplicateWriteKeys(write_batch), InvalidArgument,
+      "A fixed-hybrid-time write batch cannot contain duplicate unversioned keys");
+  return Status::OK();
+}
+
 template <class Code, class Resp>
 bool CheckSchemaVersion(
     TableInfo* table_info, int schema_version,
@@ -358,6 +383,12 @@ void WriteQuery::DoStartSynchronization(const Status& status) {
 
   if (!status.ok()) {
     Cancel(status);
+    return;
+  }
+
+  auto validation_status = ValidateRaftIndexWriteIdBatch(request().write_batch());
+  if (!validation_status.ok()) {
+    Cancel(validation_status);
     return;
   }
 
