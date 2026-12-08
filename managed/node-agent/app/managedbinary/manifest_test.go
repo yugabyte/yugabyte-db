@@ -123,7 +123,7 @@ func TestParseInvalid(t *testing.T) {
 		{"empty version", []string{"version: 0.165.1-1-fips", "version: ''"}, "", "version: is empty"},
 		{"version is a path", []string{"version: 0.165.1-1-fips", "version: ../x"}, "", "not a plain"},
 		{"no reported version", []string{"reported_version: 0.165.1-1", "reported_version: ''"},
-			"", "reported_version"},
+			"", "one non-empty word"},
 		{"reported version has a space",
 			[]string{"reported_version: 0.165.1-1", "reported_version: 0.165.1-1 x"},
 			"", "one non-empty word"},
