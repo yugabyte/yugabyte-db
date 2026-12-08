@@ -213,7 +213,7 @@ class MasterHeartbeatServiceImpl : public MasterServiceBase, public MasterHeartb
       const TSDescriptorPtr& ts_desc,
       const NodeInstancePB& ts_instance,
       const TabletReportPB* report_ptr,
-      const TabletInfoPtr* reported_tablet_infos,
+      std::span<const TabletInfoPtr> reported_tablet_infos,
       const LeaderEpoch& epoch,
       TabletReportUpdatesPB* report_update,
       rpc::RpcContext* rpc);
@@ -235,7 +235,7 @@ class MasterHeartbeatServiceImpl : public MasterServiceBase, public MasterHeartb
   std::pair<MasterHeartbeatServiceImpl::ReportedTablets, std::vector<TabletId>>
       GetReportedAndOrphanedTablets(
           const RepeatedPtrField<ReportedTabletPB>& updated_tablets,
-          const TabletInfoPtr* updated_tablet_infos);
+          std::span<const TabletInfoPtr> updated_tablet_infos);
 
   bool ProcessCommittedConsensusState(
       const TSDescriptorPtr& ts_desc,
@@ -536,6 +536,9 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
     // One catalog lookup per heartbeat for the tablet report and the metrics below: the shared
     // lock taken per tablet is the master's hot spot with thousands of tservers.
     std::vector<TabletId> tablet_ids;
+    tablet_ids.reserve(
+        (req->has_tablet_report() ? req->tablet_report().updated_tablets_size() : 0) +
+        req->storage_metadata_size() + req->full_compaction_statuses_size());
     if (req->has_tablet_report()) {
       for (const auto& reported : req->tablet_report().updated_tablets()) {
         tablet_ids.push_back(reported.tablet_id());
@@ -557,11 +560,13 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
       }
     }
     auto tablets = catalog_manager_->GetTabletInfos(tablet_ids);
+    DCHECK_EQ(tablets.size(), tablet_ids.size());
+    const std::span<const TabletInfoPtr> all_tablets(tablets);
 
     auto process_tablet_report_result = ProcessTabletReport(
         ts_desc, req->common().ts_instance(),
-        req->has_tablet_report() ? &req->tablet_report() : nullptr, tablets.data(),
-        l.epoch(),
+        req->has_tablet_report() ? &req->tablet_report() : nullptr,
+        all_tablets.first(num_reported_tablets), l.epoch(),
         resp->mutable_tablet_report(), &rpc);
     if (!process_tablet_report_result.ok()) {
       rpc.RespondFailure(
@@ -586,23 +591,34 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
         for (auto& info : req->leader_info()) {
           id_to_leader_metrics[info.tablet_id()] = info;
         }
-        size_t idx = num_reported_tablets;
-        for (const auto& metadata : req->storage_metadata()) {
+        // The same order as the tablet ids were added in above.
+        const auto metadata_tablets =
+            all_tablets.subspan(num_reported_tablets, req->storage_metadata_size());
+        const auto compaction_tablets =
+            all_tablets.subspan(num_reported_tablets + req->storage_metadata_size());
+        DCHECK_EQ(std::ssize(compaction_tablets), req->full_compaction_statuses_size());
+        for (int i = 0; i < req->storage_metadata_size(); ++i) {
+          const auto& metadata = req->storage_metadata(i);
           std::optional<TabletLeaderMetricsPB> leader_metrics;
           auto iter = id_to_leader_metrics.find(metadata.tablet_id());
           if (iter != id_to_leader_metrics.end()) {
             leader_metrics = iter->second;
           }
-          ProcessTabletMetadata(ts_desc->id(), tablets[idx++], metadata, leader_metrics);
+          const auto& tablet = metadata_tablets[i];
+          DCHECK(!tablet || tablet->id() == metadata.tablet_id());
+          ProcessTabletMetadata(ts_desc->id(), tablet, metadata, leader_metrics);
         }
 
         // Only process the full compaction statuses if we have plenty of time to process the work
         // (> 50% of timeout).
         safe_time_left = CoarseMonoClock::Now() + (FLAGS_heartbeat_rpc_timeout_ms * 1ms / 2);
         if (rpc.GetClientDeadline() > safe_time_left) {
-          for (const auto& full_compaction_status : req->full_compaction_statuses()) {
+          for (int i = 0; i < req->full_compaction_statuses_size(); ++i) {
+            const auto& full_compaction_status = req->full_compaction_statuses(i);
+            const auto& tablet = compaction_tablets[i];
+            DCHECK(!tablet || tablet->id() == full_compaction_status.tablet_id());
             ProcessTabletReplicaFullCompactionStatus(
-                ts_desc->permanent_uuid(), tablets[idx++], full_compaction_status);
+                ts_desc->permanent_uuid(), tablet, full_compaction_status);
           }
         }
       }
@@ -683,7 +699,8 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
 std::pair<MasterHeartbeatServiceImpl::ReportedTablets, std::vector<TabletId>>
     MasterHeartbeatServiceImpl::GetReportedAndOrphanedTablets(
     const RepeatedPtrField<ReportedTabletPB>& updated_tablets,
-    const TabletInfoPtr* updated_tablet_infos) {
+    std::span<const TabletInfoPtr> updated_tablet_infos) {
+  DCHECK_EQ(std::ssize(updated_tablet_infos), updated_tablets.size());
   MasterHeartbeatServiceImpl::ReportedTablets reported_tablets;
   std::vector<TabletId> orphaned_tablets;
 
@@ -756,7 +773,7 @@ Result<bool> MasterHeartbeatServiceImpl::ProcessTabletReport(
     const TSDescriptorPtr& ts_desc,
     const NodeInstancePB& ts_instance,
     const TabletReportPB* report_ptr,
-    const TabletInfoPtr* reported_tablet_infos,
+    std::span<const TabletInfoPtr> reported_tablet_infos,
     const LeaderEpoch& epoch,
     TabletReportUpdatesPB* report_update,
     rpc::RpcContext* rpc) {
