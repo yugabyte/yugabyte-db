@@ -154,6 +154,11 @@ DEFINE_RUNTIME_uint32(cdcsdk_wal_reads_deadline_buffer_secs, 5,
     "This flag determines the buffer time from the deadline at which we must stop reading the WAL "
     "messages and start processing the records we have read till now.");
 
+DEFINE_RUNTIME_uint32(cdcsdk_commit_index_poll_interval_ms, 1,
+    "How long CDC WAL reads sleep between checks of the committed op id while waiting for "
+    "replicated ops to commit. Checking without a sleep takes the consensus queue lock nonstop, "
+    "starving the commit path, which needs that lock to renew the leader lease.");
+
 DEFINE_test_flag(bool, cdc_hit_deadline_on_wal_read, false,
     "When set, we will return from ReadReplicatedMessagesForConsistentCDC() without reading any "
     "WAL message due to approaching deadline.");
@@ -175,10 +180,6 @@ METRIC_DEFINE_gauge_int64(tablet, in_progress_ops, "Leader Operations in Progres
                           "peers.");
 
 const auto kCDCConsumerCheckpointInterval = FLAGS_cdc_checkpoint_opid_interval_ms * 1ms;
-
-// How long CDC WAL reads sleep between checks of committed_op_id. Checking in a tight loop takes
-// queue_lock_ nonstop, starving the commit path, which needs that lock to renew the leader lease.
-constexpr auto kCommitIndexPollInterval = 1ms;
 
 std::string MajorityReplicatedData::ToString() const {
   return Format(
@@ -1007,7 +1008,7 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesForConsistentCDC(
 
     if (last_op_id.index >= committed_op_id_index && !fetch_single_entry) {
       if (pending_messages) {
-        SleepFor(kCommitIndexPollInterval);
+        SleepFor(FLAGS_cdcsdk_commit_index_poll_interval_ms * 1ms);
         continue;
       } else {
         // Nothing to read.
@@ -1054,6 +1055,15 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesInSegmentForCDC(
   int64_t committed_op_id_index = -1;
   int64_t last_replicated_op_id_index = -1;
   bool pending_messages;
+
+  // Returns false once the segment is committed; otherwise sleeps before the next check.
+  auto wait_for_segment_commit = [&] {
+    if (segment_last_index <= committed_op_id_index) {
+      return false;
+    }
+    SleepFor(FLAGS_cdcsdk_commit_index_poll_interval_ms * 1ms);
+    return true;
+  };
 
   do {
     // We wait till committed_op_id_index becomes >= last index of the segment that contains the
@@ -1121,11 +1131,7 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesInSegmentForCDC(
       segment_last_index =
           VERIFY_RESULT(log_cache_.GetMaxReplicateIndexFromSegmentFooter(current_segment_num));
     }
-
-    if (segment_last_index > committed_op_id_index) {
-      SleepFor(kCommitIndexPollInterval);
-    }
-  } while (segment_last_index > committed_op_id_index);
+  } while (wait_for_segment_commit());
 
   auto consistent_stream_safe_time =
       VERIFY_RESULT(log_cache_.GetMinStartTimeRunningTxnsFromSegmentFooter(current_segment_num));
