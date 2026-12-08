@@ -10,6 +10,7 @@ import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.commissioner.tasks.payload.NodeAgentRpcPayload;
 import com.yugabyte.yw.common.NodeAgentClient;
 import com.yugabyte.yw.common.NodeManager.NodeCommandType;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.ShellProcessContext;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.Util;
@@ -39,11 +40,12 @@ public class ManageOtelCollector extends NodeTaskBase {
   //
   // The -fips suffix selects the build made with GOFIPS140=v1.0.0, the FIPS 140-3 validated Go
   // Cryptographic Module (CMVP certificate #5247), which also defaults the binary to
-  // GODEBUG=fips140=on. It is a separate artifact from the bare 0.145.0 rather than a
+  // GODEBUG=fips140=on. It is a separate artifact from the bare 0.165.1-1 rather than a
   // replacement, published from the same collector manifest by the unified-otelcol workflow in
   // yugabyte-cloud, so the suffix is part of the version string and not a build flag here.
-  // The -1 is a rebuild of 0.145.0 with Go 1.27.3 and patched Go dependencies (PLAT-22934).
-  public static String OtelCollectorVersion = "0.145.0-1-fips";
+  // The number after the dash is the YB rebuild count; published artifacts are immutable, so any
+  // rebuild bumps it. 0.165.1-1 carries brotli v1.2.7 (CVE-2026-111497) and Prometheus 0.315.1.
+  public static String OtelCollectorVersion = "0.165.1-1-fips";
   public static String OtelCollectorPlatform = "linux";
 
   private final NodeAgentRpcPayload nodeAgentRpcPayload;
@@ -185,7 +187,8 @@ public class ManageOtelCollector extends NodeTaskBase {
         String.format("if [ -f \"%s\" ]; then echo present; else echo absent; fi", serviceFilePath);
     ShellResponse result =
         nodeUniverseManager.runCommand(
-            node, universe, Arrays.asList("bash", "-c", checkCmd), shellContext);
+            NodeUniverseContext.of(universe, node, shellContext),
+            Arrays.asList("bash", "-c", checkCmd));
     // result.isSuccess() means the command executed, not the file exists.
     if (!result.isSuccess()) {
       throw new RuntimeException(

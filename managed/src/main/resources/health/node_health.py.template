@@ -55,10 +55,21 @@ from datetime import datetime, timedelta, timezone
 from collections import Counter, defaultdict
 
 NODE_INFO = '{{NODE_INFO}}'
+SCRIPT_FINGERPRINT = '{{SCRIPT_FINGERPRINT}}'
 
 MASTER = "yb-master"
 TSERVER = "yb-tserver"
 POSTMASTER = "yb-postmaster"
+# Marks proportional_memory_kb that could not be read. Negative so it can't be mistaken for a
+# real value; _merge_proc_results keeps it through summation.
+PSS_UNAVAILABLE = -1
+PSS_INTERVAL_SLACK_SECS = 10
+# /proc/<pid>/status fields used for the PSS approximation when PSS is not collected.
+RSS_BREAKDOWN_KEYS = {
+    'RssAnon:': 'rss_anon_kb',
+    'RssShmem:': 'rss_shmem_kb',
+    'RssFile:': 'rss_file_kb'
+}
 POSTGRES = "postgres"
 OTEL_COLLECTOR = "otelcol-contrib"
 OTEL_COLLECTOR_HEALTH_ENDPOINT = "http://localhost:13133/health"
@@ -95,7 +106,8 @@ MAX_TRIES = 2
 MIN_OPEN_FILES = 1048576
 MIN_PROCESSES = 64000
 
-PER_PROCESS_VERSION = 4
+# Bump when a section of the state file changes shape; files of other versions are dropped.
+STATE_VERSION = 5
 
 DEFAULT_SSL_VERSION = "TLSv1_2"
 SSL_PROTOCOL_TO_SSL_VERSION = {
@@ -512,11 +524,15 @@ class Report:
             logging.info("Not writing metrics to a file.")
             return
 
-        # Write to the log file.
+        # node_exporter reads the file every scrape: replace it whole, so that a scrape never sees
+        # it half-written. It only reads *.prom files, so it skips the temporary one.
         path = file
-        file = open(file, 'w+')
-        file.write(self.to_prom_format())
-        file.close()
+        tmp_path = path + '.tmp'
+        with open(tmp_path, 'w') as tmp_file:
+            tmp_file.write(self.to_prom_format())
+        # A new file gets the umask's mode; node_exporter may run as another user.
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, path)
         logging.info("Wrote %d metric family(ies) to %s",
                      len([m for e in self.entries if e.metrics for m in e.metrics]), path)
 
@@ -554,6 +570,7 @@ class Report:
     def as_json(self):
         j = {
             "timestamp_iso": self.start_ts,
+            "script_fingerprint": SCRIPT_FINGERPRINT,
             "data": [entry.as_json() for entry in self.entries]
         }
         return json.dumps(j, indent=2)
@@ -677,10 +694,11 @@ class NodeChecker():
                  ssl_protocol, enable_connection_pooling, enable_ysql, enable_ysql_auth,
                  master_http_port, tserver_http_port, ysql_server_http_port, node_version,
                  is_ybc_enabled, ybc_port, time_drift_wrn_threshold, time_drift_err_threshold,
-                 otel_enabled, temp_output_file, ddl_atomicity_check, master_leader_url,
+                 otel_enabled, state_file, ddl_atomicity_check, master_leader_url,
                  master_rpc_port, tserver_rpc_port, verbose, clock_service_required,
                  enable_earlyoom, topk_other_processes, topk_mem_threshold_percent, check_thp,
-                 ybdb_inbuilt_ybc, yba_ynp_version):
+                 ybdb_inbuilt_ybc, yba_ynp_version, pss_collection_interval_secs=0,
+                 metrics_only=False):
         self.node = node
         self.node_name = node_name
         self.node_identifier = node_identifier
@@ -714,7 +732,7 @@ class NodeChecker():
         self.time_drift_err_threshold = time_drift_err_threshold
         self.additional_info = {}
         self.otel_enabled = otel_enabled
-        self.temp_output_file = temp_output_file
+        self.state_file = state_file
         self.ddl_atomicity_check = ddl_atomicity_check
         self.master_leader_url = master_leader_url
         self.enable_earlyoom = enable_earlyoom
@@ -724,28 +742,20 @@ class NodeChecker():
         self.check_thp = check_thp
         self.ybdb_inbuilt_ybc = ybdb_inbuilt_ybc
         self.yba_ynp_version = yba_ynp_version
-        self.prev_process_results = self._load_previous_per_process_results(temp_output_file)
+        self.pss_collection_interval_secs = pss_collection_interval_secs
+        self.metrics_only = metrics_only
+        self.textfile_collector_present = None
+        # One file carries state between runs for every check that needs it, a section each.
+        # Sections a run doesn't touch are kept as they were.
+        prev_state = load_json_file(state_file)
+        if prev_state.get("version") != STATE_VERSION:
+            prev_state = {}
+        self.state = dict(prev_state, version=STATE_VERSION)
+        self.prev_process_results = prev_state.get("processes", {})
         self.current_process_results = {}
 
-    def _load_previous_per_process_results(self, temp_output_file):
-        try:
-            with open(temp_output_file) as f:
-                js = json.load(f)
-                if 'version' in js and js['version'] == PER_PROCESS_VERSION:
-                    return js
-                self.verbose_log("skipping prev stats because of version")
-                return {}
-        except Exception as ie:
-            logging.error("Failed to load prev per process results: {}".format(str(ie)))
-            return {}
-
-    def _dump_per_process_results(self):
-         try:
-            with open(self.temp_output_file, 'w') as f:
-                self.current_process_results['version'] = PER_PROCESS_VERSION
-                json.dump(self.current_process_results, f)
-         except Exception as ie:
-            logging.error("Failed to write current per process results: {}".format(str(ie)))
+    def _save_state(self):
+        write_json_file(self.state_file, self.state)
 
     def _new_entry(self, message, process=None):
         return Entry(message, self.node, process, self.node_name, self.node_identifier)
@@ -1581,6 +1591,17 @@ class NodeChecker():
 
         return ysqlsh_cmd
 
+    def _run_ysqlsh_connect_query(self, e, metric, ysqlsh_cmd):
+        # Tuples only and no-alignment.
+        cmd = "{} -t -A -c \"SELECT 1\"".format(ysqlsh_cmd)
+        errors = []
+        output = self._check_output(cmd).strip()
+        if '1' not in [line.strip() for line in output.splitlines()]:
+            errors = [output]
+        is_error = len(errors) > 0
+        metric.add_value(0 if is_error else 1)
+        return e.fill_and_return_entry(errors, has_error=is_error, metrics=[metric])
+
     def check_ysqlsh_connect(self):
         logging.info("Checking ysqlsh works for node {} with port {}"
                     .format(self.node, self.ysql_port))
@@ -1593,15 +1614,7 @@ class NodeChecker():
             metric.add_value(0)
             return e.fill_and_return_entry([str(re)], has_error=True, metrics=[metric])
 
-        cmd = "{} -c \"\\\\conninfo\"".format(ysqlsh_cmd)
-
-        errors = []
-        output = self._check_output(cmd).strip()
-        if 'You are connected to database' not in output:
-            errors = [output]
-        is_error = len(errors) > 0
-        metric.add_value(0 if is_error else 1)
-        return e.fill_and_return_entry(errors, has_error=is_error, metrics=[metric])
+        return self._run_ysqlsh_connect_query(e, metric, ysqlsh_cmd)
 
     def check_ysqlsh_conn_mgr_connect(self):
         logging.info("Checking ysqlsh works for node {} with internal port {}"
@@ -1616,15 +1629,7 @@ class NodeChecker():
             metric.add_value(0)
             return e.fill_and_return_entry([str(re)], has_error=True, metrics=[metric])
 
-        cmd = "{} -c \"\\\\conninfo\"".format(ysqlsh_cmd)
-
-        errors = []
-        output = self._check_output(cmd).strip()
-        if 'You are connected to database' not in output:
-            errors = [output]
-        is_error = len(errors) > 0
-        metric.add_value(0 if is_error else 1)
-        return e.fill_and_return_entry(errors, has_error=is_error, metrics=[metric])
+        return self._run_ysqlsh_connect_query(e, metric, ysqlsh_cmd)
 
     def kill_spawned_postgres_workers(self):
         postmaster_pid = self.get_process_pid_by_name(POSTMASTER)
@@ -2144,6 +2149,109 @@ class NodeChecker():
         msgs.append("%s ms" % drift_ms)
         return e.fill_and_return_entry(msgs, metrics=metrics)
 
+    def _is_textfile_collector_present(self):
+        # Same condition as check_node_metrics_collection. When it is false YBA publishes the
+        # metrics of the full run, because the metrics-only run's textfile is never scraped.
+        if self.textfile_collector_present is None:
+            output = self.get_command_for_process("node_exporter")
+            self.textfile_collector_present = (
+                not check_for_errors(output)
+                and 'node_exporter' in output
+                and '--collector.textfile.directory=' in output)
+        return self.textfile_collector_present
+
+    def _is_pss_source(self):
+        # The per-minute metrics-only run feeds the graphs through the textfile, so the full run
+        # skips PSS, unless nothing scrapes that textfile
+        # (k8s case or on-prem node with a customer-managed node_exporter).
+        return (self.is_k8s or (self.metrics_only == self._is_textfile_collector_present()))
+
+    def _is_pss_collection_due(self):
+        if not self._is_pss_source() or self.pss_collection_interval_secs < 0:
+            return False
+        if self.pss_collection_interval_secs == 0:
+            return True
+        last = self.prev_process_results.get(POSTMASTER, {}).get('pss_collected_at')
+        if last is None:
+            return True
+        elapsed = time.time() - last
+        # The slack keeps run-to-run jitter from pushing an interval equal to the health check
+        # period to every second run. A negative elapsed means the clock went back.
+        return not (0 <= elapsed < self.pss_collection_interval_secs - PSS_INTERVAL_SLACK_SECS)
+
+    def _get_root_start_time(self, res):
+        for pid_info in res['process_map'].values():
+            if pid_info.get('is_root'):
+                return pid_info['stats'].get('start_time')
+        return None
+
+    def _get_pss_values(self, res):
+        """PSS values for the postgres tree, None where they could not be read."""
+        total = res['total_stat']['proportional_memory_kb']
+        backend_pss = []
+        unavailable = False
+        for pid_info in res['process_map'].values():
+            if not pid_info.get('is_root'):
+                pss = pid_info['stats']['proportional_memory_kb']
+                if pss < 0:
+                    unavailable = True
+                elif pss > 0:
+                    backend_pss.append(pss)
+        values = {
+            'start_time': self._get_root_start_time(res),
+            # Negative means PSS could not be read for at least one pid. A partial sum would
+            # under-report, and a max or p95 over a subset is biased the same way, so skip all
+            # three.
+            'total': total if total >= 0 and not unavailable else None,
+            'backend_max': None,
+            'backend_p95': None
+        }
+        if unavailable:
+            return values
+        if backend_pss:
+            values['backend_max'] = max(backend_pss)
+            values['backend_p95'] = get_nearest_rank_percentile(backend_pss, 0.95)
+        else:
+            # No backends running, as opposed to PSS being unreadable.
+            values['backend_max'] = 0
+            values['backend_p95'] = 0
+        return values
+
+    def _is_pss_approximation_due(self):
+        # Cheap estimate from /proc/<pid>/status, reported in place of PSS when PSS collection
+        # is disabled. Same source rules as PSS, so both runs don't write the series.
+        return self.pss_collection_interval_secs < 0 and self._is_pss_source()
+
+    def _get_pss_approximation(self, res):
+        """sum(RssAnon) + max(RssShmem) + max(RssFile) over the postgres tree, in kb.
+
+        Anonymous memory is mostly private, so it is summed. Shared memory (shared_buffers,
+        DSM) and file-backed pages (binary, libraries) are mapped into every process, so
+        taking the max counts them once. It can be off either way: the union of shared pages
+        touched by all processes can be larger than the max, while anonymous pages still
+        shared copy-on-write with the postmaster are counted in every process, and pages shared
+        with processes outside the tree (libc) count in full rather than proportionally.
+        0 if postgres is not running, matching _get_pss_values. None if not available.
+        """
+        stats = [pid_info['stats'] for pid_info in res['process_map'].values()]
+        if not stats:
+            return 0
+        if any(s.get('rss_anon_kb', 0) < 0 for s in stats):
+            return None
+        return (sum(s.get('rss_anon_kb', 0) for s in stats)
+                + max(s.get('rss_shmem_kb', 0) for s in stats)
+                + max(s.get('rss_file_kb', 0) for s in stats))
+
+    def _get_last_pss_values(self, prev, res):
+        if not self._is_pss_source() or self.pss_collection_interval_secs < 0:
+            return None
+        last = prev.get('pss_values')
+        start_time = self._get_root_start_time(res)
+        # Don't carry values over a postgres restart.
+        if last and start_time is not None and last.get('start_time') == start_time:
+            return last
+        return None
+
     def check_process_stats(self, process_name):
         metrics = [Metric.from_definition(YB_PROCESS_CPU_SECONDS_TOTAL),
                    Metric.from_definition(YB_PROCESS_MEMORY_KB),
@@ -2153,10 +2261,31 @@ class NodeChecker():
         e = self._new_metric_entry("Per-process check", process_name)
         process = Label("process", process_name)
         try:
-            res = self._load_per_process_metrics(process_name)
+            # Stamped before the load: walking the postgres tree can take longer than the slack
+            # in _is_pss_collection_due, which would skip a run that is due.
+            started_at = time.time()
+            with_pss = process_name == POSTMASTER and self._is_pss_collection_due()
+            res = self._load_per_process_metrics(process_name, with_pss)
+            pss = None
+            if process_name == POSTMASTER:
+                # A run that skips PSS reports the last collected values. Omitting the series
+                # leaves a gap in the YBA UI graphs, whose window is a single query step.
+                if with_pss:
+                    res['pss_collected_at'] = started_at
+                    pss = self._get_pss_values(res)
+                else:
+                    prev = self.prev_process_results.get(POSTMASTER, {})
+                    pss = self._get_last_pss_values(prev, res)
+                    # Values dropped (postgres restarted or down) also drop the timestamp, so
+                    # the next run collects for the new postmaster instead of waiting out the
+                    # interval with nothing to report.
+                    res['pss_collected_at'] = (prev.get('pss_collected_at')
+                                               if pss is not None else None)
+                res['pss_values'] = pss
             stat = res['total_stat']
             self.current_process_results[process_name] = res
-            self._dump_per_process_results()
+            self.state["processes"] = self.current_process_results
+            self._save_state()
             ticks = int(os.sysconf("SC_CLK_TCK"))
             metrics[0].add_value(stat['user_cpu_seconds'] // ticks, labels=[process,
                                                                             Label('type', 'user')])
@@ -2164,8 +2293,14 @@ class NodeChecker():
                                  labels=[process, Label('type', 'system')])
             metrics[1].add_value(stat['resident_memory_kb'], labels=[process,
                                                                         Label('type', 'resident')])
-            metrics[1].add_value(stat['proportional_memory_kb'], labels=[
-                process, Label('type', 'proportional')])
+            if pss and pss['total'] is not None:
+                metrics[1].add_value(pss['total'], labels=[
+                    process, Label('type', 'proportional')])
+            if process_name == POSTMASTER and self._is_pss_approximation_due():
+                pss_approximation = self._get_pss_approximation(res)
+                if pss_approximation is not None:
+                    metrics[1].add_value(pss_approximation, labels=[
+                        process, Label('type', 'proportional_approximation')])
             metrics[1].add_value(stat['virtual_memory_kb'], labels=[process,
                                                                        Label('type', 'virtual')])
             metrics[2].add_value(stat['io_write_kb'], labels=[process,
@@ -2173,21 +2308,11 @@ class NodeChecker():
             metrics[2].add_value(stat['io_read_kb'], labels=[process,
                                                                 Label('type', 'read')])
             metrics[3].add_value(stat['open_files'], labels=[process])
-            if process_name == POSTMASTER:
-                backend_pss = []
-                for pid_info in res['process_map'].values():
-                    if not pid_info.get('is_root'):
-                        pss = pid_info['stats']['proportional_memory_kb']
-                        if pss > 0:
-                            backend_pss.append(pss)
+            if pss and pss['backend_max'] is not None:
                 metric_max = Metric.from_definition(YB_POSTGRES_BACKEND_PSS_MAX_KB)
                 metric_p95 = Metric.from_definition(YB_POSTGRES_BACKEND_PSS_P95_KB)
-                if backend_pss:
-                    metric_max.add_value(max(backend_pss))
-                    metric_p95.add_value(get_nearest_rank_percentile(backend_pss, 0.95))
-                else:
-                    metric_max.add_value(0)
-                    metric_p95.add_value(0)
+                metric_max.add_value(pss['backend_max'])
+                metric_p95.add_value(pss['backend_p95'])
                 metrics.extend([metric_max, metric_p95])
             return e.fill_and_return_entry([], has_error=False, metrics=metrics)
         except Exception as ex:
@@ -2442,7 +2567,7 @@ class NodeChecker():
         used_pids = []
         for proc in self.current_process_results.keys():
             proc_results = self.current_process_results[proc]
-            if proc != "version" and "process_map" in proc_results.keys():
+            if "process_map" in proc_results.keys():
                 used_pids.extend(list(proc_results['process_map'].keys()))
         result = {}
         cmd = "ps -eo pid,ppid,comm,%mem --sort=-%mem"
@@ -2473,7 +2598,7 @@ class NodeChecker():
         return result
 
 
-    def _load_per_process_metrics(self, process_name):
+    def _load_per_process_metrics(self, process_name, with_pss=False):
         root_pid = self.get_process_pid_by_name(process_name)
         if root_pid is None:
             return {
@@ -2487,10 +2612,12 @@ class NodeChecker():
             if postgre_pid is not None:
                 pid_list.remove(postgre_pid)
                 pid_list = [p for p in pid_list if p not in self._get_subprocess_pids(postgre_pid)]
-        return self._load_per_process_metrics_by_pids(process_name, root_pid, pid_list)
+        return self._load_per_process_metrics_by_pids(
+            process_name, root_pid, pid_list, with_pss=with_pss)
 
 
-    def _load_per_process_metrics_by_pids(self, process_name, root_pid, pid_list):
+    def _load_per_process_metrics_by_pids(self, process_name, root_pid, pid_list,
+                                          with_pss=False):
         total_stat = self._get_empty_proc_results()
         prev_process_map = {}
         if process_name in self.prev_process_results.keys():
@@ -2504,7 +2631,7 @@ class NodeChecker():
             stat = self._get_empty_proc_results()
             start_time = None
             try:
-                stat = self._get_process_stats_by_pid(cur_pid)
+                stat = self._get_process_stats_by_pid(cur_pid, with_pss)
                 start_time = stat['start_time']
             except Exception as e:
                 logging.exception("Unexpected error in _load_per_process_metrics_by_pids")
@@ -2551,7 +2678,11 @@ class NodeChecker():
             'resident_memory_kb': 0,
             'proportional_memory_kb': 0,
             'virtual_memory_kb': 0,
-            'open_files': 0
+            'open_files': 0,
+            # RssAnon/RssShmem/RssFile from /proc/<pid>/status, read only on runs without PSS.
+            'rss_anon_kb': 0,
+            'rss_shmem_kb': 0,
+            'rss_file_kb': 0
         }
 
     def _invert_prev_pid_stats(self, stat):
@@ -2561,19 +2692,41 @@ class NodeChecker():
 
     def _clear_gauge_stats(self, stat):
         for k in ['resident_memory_kb', 'virtual_memory_kb', 'proportional_memory_kb',
-                  'open_files']:
+                  'open_files', 'rss_anon_kb', 'rss_shmem_kb', 'rss_file_kb']:
             stat[k] = 0
 
     def _merge_proc_results(self, stat1, stat2):
         res = {}
         for key in stat1.keys():
-            if key in stat2.keys():
+            if key == 'proportional_memory_kb' and (
+                    stat1[key] < 0 or stat2.get(key, 0) < 0):
+                res[key] = PSS_UNAVAILABLE
+            elif key in stat2.keys():
                 res[key] = stat1[key] + stat2[key]
             else:
                 res[key] = stat1[key]
         return res
 
-    def _get_process_stats_by_pid(self, pid):
+    def _fill_rss_breakdown_from_statm(self, pid, res):
+        """RSS breakdown for kernels before 4.5, whose status has no RssAnon/RssShmem/RssFile.
+
+        statm gives resident and shared pages, both plain counter reads. Before 4.5 the kernel
+        counts shmem pages as file pages, so shared is RssFile + RssShmem and resident - shared
+        is RssAnon. Shared goes into rss_file_kb and rss_shmem_kb stays 0, so the estimate takes
+        max(RssFile + RssShmem) instead of max(RssShmem) + max(RssFile), which is smaller or
+        equal.
+        """
+        fields = self._check_output('cat /proc/{}/statm'.format(pid)).split()
+        if len(fields) < 3 or not (fields[1].isdigit() and fields[2].isdigit()):
+            res['rss_anon_kb'] = PSS_UNAVAILABLE
+            return
+        page_kb = os.sysconf('SC_PAGE_SIZE') // 1024
+        resident, shared = int(fields[1]), int(fields[2])
+        res['rss_anon_kb'] = max(resident - shared, 0) * page_kb
+        res['rss_shmem_kb'] = 0
+        res['rss_file_kb'] = shared * page_kb
+
+    def _get_process_stats_by_pid(self, pid, with_pss=False):
         res = self._get_empty_proc_results()
         cmd = 'cat /proc/{}/stat'.format(pid)
         stat = self._check_output(cmd).strip()
@@ -2584,23 +2737,53 @@ class NodeChecker():
             res['virtual_memory_kb'] = int(stat_list[22]) // 1024
             res['start_time'] = int(stat_list[21])
 
-        cmd = 'cat /proc/{}/smaps'.format(pid)
+        # PSS needs a page table walk under the mmap lock, so only collect it when requested.
+        # Otherwise VmRSS from status is a plain counter read.
+        if with_pss:
+            # smaps_rollup appeared in Linux 4.14. Before that, smaps lists the same Rss: and
+            # Pss: fields per mapping, and the loop below sums them. It costs the same page
+            # table walk, with more output to parse.
+            cmd = ('if [ -e /proc/{0}/smaps_rollup ]; then cat /proc/{0}/smaps_rollup; '
+                   'else cat /proc/{0}/smaps; fi').format(pid)
+            rss_key, pss_key = 'Rss:', 'Pss:'
+        else:
+            cmd = 'cat /proc/{}/status'.format(pid)
+            rss_key, pss_key = 'VmRSS:', None
         stat = self._check_output(cmd).strip()
-        if "permission denied" in stat.lower():
-            # This is less precise, but we cannot use smaps for processes with diff user.
+        rss_found = False
+        pss_found = False
+        rss_breakdown_found = set()
+        for line in stat.split('\n'):
+            lst = line.split()
+            if len(lst) < 3:
+                continue
+            if lst[0] == rss_key:
+                res['resident_memory_kb'] += int(lst[1])
+                rss_found = True
+            elif lst[0] == pss_key:
+                res['proportional_memory_kb'] += int(lst[1])
+                pss_found = True
+            elif not with_pss and lst[0] in RSS_BREAKDOWN_KEYS:
+                res[RSS_BREAKDOWN_KEYS[lst[0]]] = int(lst[1])
+                rss_breakdown_found.add(lst[0])
+        if with_pss and not pss_found:
+            # A backend that exited since we listed it is not a failure to read PSS. Its mm is
+            # released at exit, so status has no VmRSS, though /proc/<pid>/stat still answers
+            # until the postmaster reaps the zombie. A live process always has VmRSS.
+            status = self._check_output('cat /proc/{}/status'.format(pid))
+            if any(line.startswith('VmRSS:') for line in status.split('\n')):
+                res['proportional_memory_kb'] = PSS_UNAVAILABLE
+        if (not with_pss and rss_found
+                and len(rss_breakdown_found) < len(RSS_BREAKDOWN_KEYS)):
+            # Live process without the breakdown (Linux < 4.5).
+            self._fill_rss_breakdown_from_statm(pid, res)
+        if not rss_found:
+            # smaps_rollup and smaps are unreadable for processes of another user.
+            # Less precise, but works for any process.
             psstat = self._check_output("ps -o rss -p {} --no-headers".format(pid)).strip()
             lst = psstat.split(' ')
             if len(lst) > 0 and lst[0].isdigit():
                 res['resident_memory_kb'] += int(lst[0])
-        else:
-            stat_list = stat.split('\n')
-            for stat in stat_list:
-                lst = stat.split(' ')
-                if len(lst) > 0:
-                    if lst[0] == 'Pss:':
-                        res['proportional_memory_kb'] += int(lst[len(lst) - 2])
-                    if lst[0] == 'Rss:':
-                        res['resident_memory_kb'] += int(lst[len(lst) - 2])
 
         cmd = 'cat /proc/{}/io'.format(pid)
         stat = self._check_output(cmd).strip()
@@ -2770,6 +2953,7 @@ class NodeChecker():
               0 = last run failed or never executed
           - yb_node_maintenance_service_last_run_seconds{service=...}
               Unix timestamp (seconds) of the last completed run, 0 if never.
+        While a run is in progress, both come from the last completed run this check saw.
         """
         logging.info("Checking YB node maintenance services on node {}".format(self.node))
         e = self._new_metric_entry("YB node maintenance services")
@@ -2777,6 +2961,10 @@ class NodeChecker():
         status_metric = Metric.from_definition(YB_NODE_MAINTENANCE_SERVICE_STATUS)
         last_run_metric = Metric.from_definition(YB_NODE_MAINTENANCE_SERVICE_LAST_RUN_SECONDS)
         msgs = []
+        # systemd resets Result and clears ExecMainExitTimestamp when a run starts, so a run in
+        # progress says nothing about the previous one. Keep the last completed run on disk.
+        state = self.state.get("maintenance_services", {})
+        new_state = dict(state)
         for unit in services:
             service_label = Label("service", unit)
             user_scope = self._discover_systemd_unit_scope(unit)
@@ -2797,7 +2985,8 @@ class NodeChecker():
             # parser drops that token, so it is only belt and braces.
             cmd = ("TZ=UTC LC_ALL=C systemctl {scope}show {unit} --no-pager "
                    "--property=LoadState,Result,ExecMainExitTimestamp,"
-                   "ActiveState,SubState 2>&1").format(scope=scope_flag, unit=unit)
+                   "InactiveExitTimestamp,ActiveState,SubState 2>&1").format(
+                       scope=scope_flag, unit=unit)
             output = self._check_output(cmd)
             props = {}
             for line in output.splitlines():
@@ -2814,6 +3003,27 @@ class NodeChecker():
                     unit, scope_label, load_state))
                 continue
 
+            active_state = props.get("ActiveState", "")
+            if active_state in ("activating", "active", "deactivating", "reloading"):
+                # The timers fire in the same second as this check, so this is common.
+                last = state.get(unit)
+                if isinstance(last, dict) and {"status", "last_run"} <= set(last):
+                    status_metric.add_value(last["status"], [service_label])
+                    last_run_metric.add_value(last["last_run"], [service_label])
+                    msgs.append("{}: running in {} scope; last completed run at {} {}".format(
+                        unit, scope_label, last["last_run"],
+                        "succeeded" if last["status"] == 1 else "failed"))
+                else:
+                    # No completed run seen yet: report when this one started, not "never ran".
+                    start_ts_raw = props.get("InactiveExitTimestamp", "")
+                    start_epoch = (parse_systemctl_timestamp(start_ts_raw) if start_ts_raw
+                                   else int(time.time()))
+                    status_metric.add_value(0, [service_label])
+                    last_run_metric.add_value(start_epoch, [service_label])
+                    msgs.append("{}: running in {} scope, no completed run recorded".format(
+                        unit, scope_label))
+                continue
+
             exit_ts_raw = props.get("ExecMainExitTimestamp", "")
             last_run_epoch = parse_systemctl_timestamp(exit_ts_raw)
             last_run_metric.add_value(last_run_epoch, [service_label])
@@ -2824,15 +3034,20 @@ class NodeChecker():
                 status_metric.add_value(0, [service_label])
                 msgs.append("{}: never executed in {} scope (Result={})".format(
                     unit, scope_label, result))
-            elif result == "success":
-                status_metric.add_value(1, [service_label])
+                continue
+            status = 1 if result == "success" else 0
+            status_metric.add_value(status, [service_label])
+            new_state[unit] = {"status": status, "last_run": last_run_epoch}
+            if status == 1:
                 msgs.append("{}: ok in {} scope (last run at {})".format(
                     unit, scope_label, exit_ts_raw))
             else:
-                status_metric.add_value(0, [service_label])
                 msgs.append("{}: failed in {} scope (Result={}, last run at {})".format(
                     unit, scope_label, result, exit_ts_raw))
 
+        if new_state != state:
+            self.state["maintenance_services"] = new_state
+            self._save_state()
         return e.fill_and_return_entry(msgs, has_error=False,
                                        metrics=[status_metric, last_run_metric])
 
@@ -2881,6 +3096,30 @@ def parse_rfc3339_utc(value):
     else:
         fmt = "%Y-%m-%dT%H:%M:%S"
     return int(datetime.strptime(text, fmt).replace(tzinfo=timezone.utc).timestamp())
+
+
+def load_json_file(path):
+    """Returns the dict stored at path, or an empty one if it is missing or unreadable."""
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError) as ex:
+        if not isinstance(ex, FileNotFoundError):
+            logging.warning("Ignoring unreadable %s: %s", path, ex)
+        return {}
+
+
+def write_json_file(path, data):
+    # Two health checks can overlap: write a private file, then swap it in.
+    tmp_path = "{}.{}.tmp".format(path, os.getpid())
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp_path, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp_path, path)
+    except OSError as ex:
+        logging.warning("Could not write %s: %s", path, ex)
 
 
 def parse_systemctl_timestamp(value):
@@ -3277,6 +3516,7 @@ class NodeInfo:
         self.topk_mem_threshold_percent = data["topKMemThresholdPercent"]
         self.check_thp = data["checkTHP"]
         self.ybdb_inbuilt_ybc = data["ybdbInbuiltYbc"]
+        self.pss_collection_interval_secs = data.get("postgresPssCollectionIntervalSecs", 0)
 
 
 # Health check output says what failed, never why. The log goes to <yb_home>/metrics/logs, a
@@ -3401,9 +3641,10 @@ def main():
                         help='Output file to which the metrics will be written to.')
     parser.add_argument('--retry_interval_secs', type=int, required=False, default=30,
                         help='Time to wait between retries of failed checks.')
-    parser.add_argument('--temp_output_file', type=str, default="{{TMP_DIR}}/process_stats.json",
-                        required=False, help='Temporary output file to which the process '
-                                             'stats will be written to.')
+    # --temp_output_file is the old name, kept for callers that still pass it.
+    parser.add_argument('--state_file', '--temp_output_file', dest='state_file', type=str,
+                        default="{{TMP_DIR}}/health_check_state.json", required=False,
+                        help='File that keeps the state checks carry from one run to the next.')
     parser.add_argument('--ddl_atomicity_check', type=bool, default=False, required=False,
                         help='In case we want to get only metrics as an output.')
     parser.add_argument('--master_leader_url', type=str, default="", required=False,
@@ -3437,10 +3678,11 @@ def main():
         n.ssl_protocol, n.enable_connection_pooling, n.enable_ysql, n.enable_ysql_auth,
         n.master_http_port, n.tserver_http_port, n.ysql_server_http_port, n.yb_version,
         n.is_ybc_enabled, n.ybc_port, n.time_drift_wrn_threshold, n.time_drift_err_threshold,
-        n.otel_enabled, args.temp_output_file, args.ddl_atomicity_check, args.master_leader_url,
+        n.otel_enabled, args.state_file, args.ddl_atomicity_check, args.master_leader_url,
         n.master_rpc_port, n.tserver_rpc_port, args.verbose, n.clockSyncServiceRequired,
         n.enable_earlyoom, n.topk_other_processes, n.topk_mem_threshold_percent, n.check_thp,
-        n.ybdb_inbuilt_ybc, args.yba_ynp_version)
+        n.ybdb_inbuilt_ybc, args.yba_ynp_version, n.pss_collection_interval_secs,
+        metrics_only=args.metrics_only)
 
     coordinator.add_precheck(checker, "check_openssl_availability")
 

@@ -38,9 +38,13 @@ import com.yugabyte.yw.common.ReleaseManager;
 import com.yugabyte.yw.common.ReleasesUtils;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfService;
+import com.yugabyte.yw.models.Audit;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
+import com.yugabyte.yw.models.Release;
+import com.yugabyte.yw.models.ReleaseArtifact;
+import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -243,6 +247,7 @@ public class ReleaseControllerTest extends FakeDBApplication {
     assertEquals(OK, result.status());
     assertTrue(json.get("success").asBoolean());
     assertAuditEntry(1, customer.getUuid());
+    assertEquals("2.17.1.0-foo", Audit.getAll(customer.getUuid()).get(0).getTargetID());
   }
 
   @Test
@@ -546,6 +551,81 @@ public class ReleaseControllerTest extends FakeDBApplication {
     assertEquals(expectedReleaseMetadata.getValue().state, DISABLED);
     assertValue(json, "state", "DISABLED");
     assertAuditEntry(1, customer.getUuid());
+  }
+
+  @Test
+  public void testUpdateInUseRedesignedReleaseState() {
+    Release release = createInUseRelease();
+    ObjectNode body = Json.newObject();
+    body.put("state", "DISABLED");
+    assertOk(updateRelease(customer.getUuid(), release.getVersion(), body));
+    assertEquals(Release.ReleaseState.DISABLED, Release.get(release.getReleaseUUID()).getState());
+
+    body.put("state", "ACTIVE");
+    assertOk(updateRelease(customer.getUuid(), release.getVersion(), body));
+    assertEquals(Release.ReleaseState.ACTIVE, Release.get(release.getReleaseUUID()).getState());
+    assertAuditEntry(2, customer.getUuid());
+  }
+
+  @Test
+  public void testUpdateInUseRedesignedReleaseRejectsDelete() {
+    Release release = createInUseRelease();
+    ObjectNode body = Json.newObject();
+    body.put("state", "DELETED");
+    Result result =
+        assertPlatformException(
+            () -> updateRelease(customer.getUuid(), release.getVersion(), body));
+    assertBadRequest(result, "cannot change state of in-use release");
+    assertEquals(Release.ReleaseState.ACTIVE, Release.get(release.getReleaseUUID()).getState());
+    assertAuditEntry(0, customer.getUuid());
+  }
+
+  @Test
+  public void testUpdateRedesignedReleaseRejectsStateOutsideLegacyEnum() {
+    Release release = createRedesignedRelease("2.21.0.1");
+    for (String state : new String[] {"INCOMPLETE", "foo"}) {
+      ObjectNode body = Json.newObject();
+      body.put("state", state);
+      Result result =
+          assertPlatformException(
+              () -> updateRelease(customer.getUuid(), release.getVersion(), body));
+      assertBadRequest(result, "Invalid release state: " + state);
+      assertEquals(Release.ReleaseState.ACTIVE, Release.get(release.getReleaseUUID()).getState());
+    }
+    assertAuditEntry(0, customer.getUuid());
+  }
+
+  @Test
+  public void testUpdateLegacyReleaseRejectsUnknownState() {
+    ReleaseManager.ReleaseMetadata metadata = ReleaseManager.ReleaseMetadata.create("0.0.1");
+    when(mockReleaseManager.getReleaseByVersion("0.0.1"))
+        .thenReturn(
+            new ReleaseContainer(metadata, mockCloudUtilFactory, mockConfig, mockReleasesUtils));
+    ObjectNode body = Json.newObject();
+    body.put("state", "foo");
+    Result result = assertPlatformException(() -> updateRelease(customer.getUuid(), "0.0.1", body));
+    assertBadRequest(result, "Invalid release state: foo");
+    assertAuditEntry(0, customer.getUuid());
+  }
+
+  private Release createInUseRelease() {
+    Universe universe = ModelFactory.createUniverse(customer.getId());
+    return createRedesignedRelease(
+        universe.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion);
+  }
+
+  private Release createRedesignedRelease(String version) {
+    Release release = Release.create(version, "STS");
+    release.addArtifact(
+        ReleaseArtifact.create(
+            "sha256", ReleaseArtifact.Platform.LINUX, Architecture.x86_64, "url"));
+    assertEquals(Release.ReleaseState.ACTIVE, release.getState());
+    when(mockReleaseManager.getReleaseByVersion(release.getVersion()))
+        .thenReturn(
+            new ReleaseContainer(release, mockCloudUtilFactory, mockConfig, mockReleasesUtils));
+    when(mockReleasesUtils.releaseToReleaseMetadata(any()))
+        .thenReturn(ReleaseManager.ReleaseMetadata.create(release.getVersion()));
+    return release;
   }
 
   @Test
