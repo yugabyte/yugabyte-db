@@ -331,6 +331,7 @@
 | "Follower lag check timeout" | "yb.checks.follower_lag.timeout" | "UNIVERSE" | "Controls the max time out when performing follower lag checks" | "Duration" |
 | "Max threshold for follower lag" | "yb.checks.follower_lag.max_threshold" | "UNIVERSE" | "The maximum time that we allow a tserver to be behind its peers" | "Duration" |
 | "Wait for server ready timeout" | "yb.checks.wait_for_server_ready.timeout" | "UNIVERSE" | "Controls the max time for server to finish locally bootstrapping" | "Duration" |
+| "Wait for server ready stall timeout" | "yb.checks.wait_for_server_ready.stall_timeout" | "UNIVERSE" | "Fail waiting for the server to be ready if the number of tablets not running has not reached a new low for this long. Zero disables the check, leaving only the timeout." | "Duration" |
 | "Memory check timeout" | "yb.dbmem.checks.timeout" | "UNIVERSE" | "Timeout for memory check in secs" | "Long" |
 | "CPU cgroup precheck timeout" | "yb.checks.cpu_cgroup.timeout" | "UNIVERSE" | "Timeout (in seconds) for the CPU cgroup precheck script executed on each on-prem node" | "Long" |
 | "Wait time before doing restore during xCluster setup task" | "yb.xcluster.sleep_time_before_restore" | "UNIVERSE" | "The amount of time to sleep (wait) before executing restore subtask during xCluster setup; it is useful because xCluster setup also drops the database before restore and the sleep makes sure the drop operation has reached all the nodes" | "Duration" |

@@ -467,6 +467,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     private final boolean blacklistLeaders;
     private final int leaderBacklistWaitTimeMs;
     private final Duration waitForServerReadyTimeout;
+    private final Duration waitForServerReadyStallTimeout;
     private final boolean followerLagCheckEnabled;
     private boolean loadBalancerOff = false;
     private final Map<UUID, UniverseUpdaterConfig> lockedUniverses = new ConcurrentHashMap<>();
@@ -487,6 +488,9 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
       waitForServerReadyTimeout =
           confGetter.getConfForScope(universe, UniverseConfKeys.waitForServerReadyTimeout);
+
+      waitForServerReadyStallTimeout =
+          confGetter.getConfForScope(universe, UniverseConfKeys.waitForServerReadyStallTimeout);
     }
 
     public boolean isLoadBalancerOff() {
@@ -503,6 +507,10 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
     public Duration getWaitForServerReadyTimeout() {
       return waitForServerReadyTimeout;
+    }
+
+    public Duration getWaitForServerReadyStallTimeout() {
+      return waitForServerReadyStallTimeout;
     }
 
     public void lockUniverse(UUID universeUUID, UniverseUpdaterConfig config) {
@@ -3201,6 +3209,8 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     params.nodeName = node.nodeName;
     params.serverType = serverType;
     params.waitTimeMs = getOrCreateExecutionContext().getWaitForServerReadyTimeout().toMillis();
+    params.stallTimeoutMs =
+        getOrCreateExecutionContext().getWaitForServerReadyStallTimeout().toMillis();
     WaitForServerReady task = createTask(WaitForServerReady.class);
     task.initialize(params);
     return task;
