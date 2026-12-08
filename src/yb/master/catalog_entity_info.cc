@@ -136,6 +136,10 @@ string TabletReplica::ToString() const {
 void TabletReplica::UpdateFrom(const TabletReplica& source) {
   state = source.state;
   role = source.role;
+  // Lease state is kept only for the leader.
+  if (role != PeerRole::LEADER) {
+    leader_lease_info = TabletLeaderLeaseInfo();
+  }
   member_type = source.member_type;
   should_disable_lb_move = source.should_disable_lb_move;
   fs_data_dir = source.fs_data_dir;
