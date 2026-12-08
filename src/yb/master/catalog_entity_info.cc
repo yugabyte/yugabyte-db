@@ -144,7 +144,6 @@ void TabletReplica::UpdateFrom(const TabletReplica& source) {
   should_disable_lb_move = source.should_disable_lb_move;
   fs_data_dir = source.fs_data_dir;
   UpdateStorageTierInfo(&source);
-  full_compaction_status = source.full_compaction_status;
   time_updated = MonoTime::Now();
 }
 

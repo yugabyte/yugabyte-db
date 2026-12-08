@@ -1200,6 +1200,10 @@ class HeartbeatMetadataTest : public MasterHeartbeatITest {
     return tablet->GetReplicaLocations()->at(ts_uuid_);
   }
 
+  static std::vector<TabletId> NotApplied(const master::TSHeartbeatResponsePB& resp) {
+    return {resp.tablet_metadata_not_applied().begin(), resp.tablet_metadata_not_applied().end()};
+  }
+
   master::TabletInfos tablets_;
   master::TSDescriptorPtr ts_;
   TabletServerId ts_uuid_;
@@ -1361,7 +1365,7 @@ TEST_F(HeartbeatLeaderInfoTest, TabletMetadataProcessedOnlyWhenProcessed) {
 }
 
 // Storage metadata for a tablet the master holds no replica entry for yet (the tablet report that
-// adds it has not arrived) is dropped, so the response must not confirm it.
+// adds it has not arrived) is dropped, so the response must name that tablet as not applied.
 TEST_F(HeartbeatLeaderInfoTest, TabletMetadataNotConfirmedWhenReplicaUnknown) {
   const uint64_t kSstFilesSize = 12345;
   auto replicas_with_ts = followed_->GetReplicaLocations();
@@ -1372,16 +1376,20 @@ TEST_F(HeartbeatLeaderInfoTest, TabletMetadataNotConfirmedWhenReplicaUnknown) {
   master::TSHeartbeatRequestPB req;
   AddStorageMetadata(&req, led_->id(), kSstFilesSize);
   AddStorageMetadata(&req, followed_->id(), kSstFilesSize);
-  ASSERT_FALSE(ASSERT_RESULT(SendHeartbeatForResponse(&req)).tablet_metadata_processed());
+  auto resp = ASSERT_RESULT(SendHeartbeatForResponse(&req));
+  ASSERT_TRUE(resp.tablet_metadata_processed());
+  ASSERT_EQ(NotApplied(resp), std::vector<TabletId>{followed_->id()});
   ASSERT_EQ(Replica(led_).drive_info.sst_files_size, kSstFilesSize);
   ASSERT_FALSE(followed_->GetReplicaLocations()->contains(ts_uuid_));
 
   followed_->SetReplicaLocations(std::make_shared<master::TabletReplicaMap>(*replicas_with_ts));
-  ASSERT_TRUE(ASSERT_RESULT(SendHeartbeatForResponse(&req)).tablet_metadata_processed());
+  resp = ASSERT_RESULT(SendHeartbeatForResponse(&req));
+  ASSERT_TRUE(resp.tablet_metadata_processed());
+  ASSERT_TRUE(NotApplied(resp).empty());
   ASSERT_EQ(Replica(followed_).drive_info.sst_files_size, kSstFilesSize);
 }
 
-// Same for full_compaction_statuses, which the tserver sends on change under the same bit.
+// Same for full_compaction_statuses, which the tserver sends on change too.
 TEST_F(HeartbeatLeaderInfoTest, FullCompactionStatusNotConfirmedWhenReplicaUnknown) {
   const uint64_t kCompactionTime = 0x1234567;
   auto replicas_with_ts = followed_->GetReplicaLocations();
@@ -1392,16 +1400,52 @@ TEST_F(HeartbeatLeaderInfoTest, FullCompactionStatusNotConfirmedWhenReplicaUnkno
   master::TSHeartbeatRequestPB req;
   AddFullCompactionStatus(&req, led_->id(), kCompactionTime);
   AddFullCompactionStatus(&req, followed_->id(), kCompactionTime);
-  ASSERT_FALSE(ASSERT_RESULT(SendHeartbeatForResponse(&req)).tablet_metadata_processed());
+  auto resp = ASSERT_RESULT(SendHeartbeatForResponse(&req));
+  ASSERT_TRUE(resp.tablet_metadata_processed());
+  ASSERT_EQ(NotApplied(resp), std::vector<TabletId>{followed_->id()});
   ASSERT_EQ(
       Replica(led_).full_compaction_status.last_full_compaction_time.ToUint64(), kCompactionTime);
   ASSERT_FALSE(followed_->GetReplicaLocations()->contains(ts_uuid_));
 
   followed_->SetReplicaLocations(std::make_shared<master::TabletReplicaMap>(*replicas_with_ts));
-  ASSERT_TRUE(ASSERT_RESULT(SendHeartbeatForResponse(&req)).tablet_metadata_processed());
+  resp = ASSERT_RESULT(SendHeartbeatForResponse(&req));
+  ASSERT_TRUE(resp.tablet_metadata_processed());
+  ASSERT_TRUE(NotApplied(resp).empty());
   ASSERT_EQ(
       Replica(followed_).full_compaction_status.last_full_compaction_time.ToUint64(),
       kCompactionTime);
+}
+
+// A tserver from before the on-change protocol sends every entry in every heartbeat and does not
+// read tablet_metadata_processed or tablet_metadata_not_applied. The master keeps no state about
+// what it confirmed, so it applies each heartbeat as it comes.
+TEST_F(HeartbeatLeaderInfoTest, TabletMetadataAppliedWhenResponseIgnored) {
+  auto replicas_with_ts = followed_->GetReplicaLocations();
+  auto replicas_without_ts = std::make_shared<master::TabletReplicaMap>(*replicas_with_ts);
+  ASSERT_EQ(replicas_without_ts->erase(ts_uuid_), 1);
+  followed_->SetReplicaLocations(replicas_without_ts);
+
+  // Same entries each time, with new values; nothing depends on the earlier responses.
+  for (uint64_t value : {1000, 2000, 3000}) {
+    if (value == 2000) {
+      followed_->SetReplicaLocations(
+          std::make_shared<master::TabletReplicaMap>(*replicas_with_ts));
+    }
+    master::TSHeartbeatRequestPB req;
+    AddStorageMetadata(&req, led_->id(), value);
+    AddStorageMetadata(&req, followed_->id(), value);
+    AddFullCompactionStatus(&req, led_->id(), value);
+    AddFullCompactionStatus(&req, followed_->id(), value);
+    ASSERT_OK(SendHeartbeat(&req));
+
+    ASSERT_EQ(Replica(led_).drive_info.sst_files_size, value);
+    ASSERT_EQ(Replica(led_).full_compaction_status.last_full_compaction_time.ToUint64(), value);
+    if (value >= 2000) {
+      ASSERT_EQ(Replica(followed_).drive_info.sst_files_size, value);
+      ASSERT_EQ(
+          Replica(followed_).full_compaction_status.last_full_compaction_time.ToUint64(), value);
+    }
+  }
 }
 
 TEST_F(HeartbeatLeaderInfoTest, LeaderInfoAppliedWithoutStorageMetadata) {
@@ -1567,6 +1611,43 @@ TEST_F(HeartbeatLeaderInfoTest, LeaseResetWhenLeaderStepsDown) {
 
   ASSERT_EQ(Replica(led_).role, PeerRole::FOLLOWER);
   ASSERT_EQ(Lease(led_), master::TabletLeaderLeaseInfo{});
+}
+
+// The tserver sends a full compaction status only when it changes, so the master must keep the
+// stored status across a tablet report that changes only the role.
+TEST_F(HeartbeatLeaderInfoTest, FullCompactionStatusKeptAcrossRoleChange) {
+  const uint64_t kCompactionTime = 0x1234567;
+  master::TSHeartbeatRequestPB req;
+  AddFullCompactionStatus(&req, led_->id(), kCompactionTime);
+  ASSERT_OK(SendHeartbeat(&req));
+  const auto status = Replica(led_).full_compaction_status;
+  ASSERT_EQ(status.full_compaction_state, tablet::IDLE);
+
+  // The next term, with no leader yet.
+  auto cstate = led_->LockForRead()->pb.committed_consensus_state();
+  cstate.clear_leader_uuid();
+  cstate.set_current_term(cstate.current_term() + 1);
+  master::TSHeartbeatRequestPB report_req;
+  AddTabletReport(&report_req, led_, cstate);
+  ASSERT_OK(SendHeartbeat(&report_req));
+
+  ASSERT_EQ(Replica(led_).role, PeerRole::FOLLOWER);
+  ASSERT_EQ(Replica(led_).full_compaction_status, status);
+}
+
+// Same for a tablet report that rebuilds the replica map.
+TEST_F(HeartbeatLeaderInfoTest, FullCompactionStatusKeptAcrossRebuild) {
+  const uint64_t kCompactionTime = 0x1234567;
+  master::TSHeartbeatRequestPB req;
+  AddFullCompactionStatus(&req, led_->id(), kCompactionTime);
+  ASSERT_OK(SendHeartbeat(&req));
+  const auto status = Replica(led_).full_compaction_status;
+  ASSERT_EQ(status.full_compaction_state, tablet::IDLE);
+
+  const auto before = led_->GetReplicaLocations();
+  ASSERT_OK(ReportNewTerm(led_, ts_uuid_));
+  ASSERT_NE(led_->GetReplicaLocations(), before);
+  ASSERT_EQ(Replica(led_).full_compaction_status, status);
 }
 
 // Live tservers: leader_info travels in real heartbeats and the master's lease state follows a

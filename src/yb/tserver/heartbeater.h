@@ -88,7 +88,8 @@ class Heartbeater {
   void set_master_addresses(server::MasterAddressesPtr master_addresses);
   HostPort get_master_leader_hostport();
 
-  // tablet_metadata_processed from the last successful heartbeat response, if there was one.
+  // Whether the last successful heartbeat response, if there was one, confirmed all the tablet
+  // metadata: tablet_metadata_processed with no tablet_metadata_not_applied.
   std::optional<bool> TEST_last_tablet_metadata_processed() const;
 
   // Number of successful heartbeat responses that did not confirm the tablet metadata.

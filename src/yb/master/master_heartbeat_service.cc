@@ -606,12 +606,14 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
         DCHECK_EQ(std::ssize(compaction_tablets), req->full_compaction_statuses_size());
         // Replica entries come from tablet reports, which are chunked; metadata for a tablet not
         // yet reported finds none and the tserver resends it.
-        bool all_applied = true;
+        bool processed = true;
         for (int i = 0; i < req->storage_metadata_size(); ++i) {
           const auto& metadata = req->storage_metadata(i);
           const auto& tablet = metadata_tablets[i];
           DCHECK(!tablet || tablet->id() == metadata.tablet_id());
-          all_applied &= ProcessTabletMetadata(ts_desc->id(), tablet, metadata);
+          if (!ProcessTabletMetadata(ts_desc->id(), tablet, metadata)) {
+            resp->add_tablet_metadata_not_applied(metadata.tablet_id());
+          }
         }
         for (int i = 0; i < req->leader_info_size(); ++i) {
           const auto& info = req->leader_info(i);
@@ -628,13 +630,15 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
             const auto& full_compaction_status = req->full_compaction_statuses(i);
             const auto& tablet = compaction_tablets[i];
             DCHECK(!tablet || tablet->id() == full_compaction_status.tablet_id());
-            all_applied &= ProcessTabletReplicaFullCompactionStatus(
-                ts_desc->permanent_uuid(), tablet, full_compaction_status);
+            if (!ProcessTabletReplicaFullCompactionStatus(
+                    ts_desc->permanent_uuid(), tablet, full_compaction_status)) {
+              resp->add_tablet_metadata_not_applied(full_compaction_status.tablet_id());
+            }
           }
         } else if (!req->full_compaction_statuses().empty()) {
-          all_applied = false;
+          processed = false;
         }
-        resp->set_tablet_metadata_processed(all_applied);
+        resp->set_tablet_metadata_processed(processed);
       }
     }
 
@@ -1538,6 +1542,7 @@ void MasterHeartbeatServiceImpl::UpdateTabletReplicasAfterConfigChange(
     auto replica = CreateNewReplicaForLocalMemory(ts_desc, &consensus_state, report, replica_state);
     if (existing_replica) {
       replica.UpdateDriveInfo(existing_replica->drive_info);
+      replica.full_compaction_status = existing_replica->full_compaction_status;
       // Lease state is kept only for the leader.
       if (replica.role == PeerRole::LEADER) {
         replica.UpdateLeaderLeaseInfo(existing_replica->leader_lease_info);

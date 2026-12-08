@@ -348,11 +348,13 @@ message TSHeartbeatResponsePB {
   // on top of it.
   optional YsqlCatalogPrefetchLoadPB ysql_catalog_prefetch_load = 37;
 
-  // Set when the master applied every entry of the request's storage_metadata. The tserver only
-  // sends storage metadata that changed since the master last applied it, so until it sees this it
-  // keeps resending (older masters, a master that skipped the metadata for lack of time, or one
-  // that does not know a tablet or its replica on this tserver yet).
+  // Set when the master processed the request's storage_metadata and full_compaction_statuses. The
+  // tserver only sends entries that changed since the master last applied them, so until it sees
+  // this it keeps resending (older masters, or a master that skipped the entries for lack of time).
   optional bool tablet_metadata_processed = 39;
+  // With tablet_metadata_processed: the tablets whose entry the master could not apply, because
+  // it does not know the tablet or its replica on this tserver yet. The tserver sends them again.
+  repeated bytes tablet_metadata_not_applied = 40;
 
   optional encryption.UniverseKeyRegistryPB universe_key_registry = 11;
 

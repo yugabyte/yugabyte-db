@@ -418,6 +418,13 @@ class TServerStorageMetadataHeartbeatDataProviderITest
     return resp;
   }
 
+  // Processed, but the master could not apply the entries of this tablet.
+  static master::TSHeartbeatResponsePB AckedExcept(const TabletId& tablet_id) {
+    auto resp = Acked();
+    resp.add_tablet_metadata_not_applied(tablet_id);
+    return resp;
+  }
+
   static master::TSHeartbeatResponsePB FullReportRequested() {
     master::TSHeartbeatResponsePB resp;
     resp.set_needs_full_tablet_report(true);
@@ -548,6 +555,25 @@ TEST_F(TServerStorageMetadataHeartbeatDataProviderITest, ResentOnlyForChangedTab
   ASSERT_TRUE(AllEmpty(Heartbeat(Acked(), Acked())));
 }
 
+// A tablet that the master names as not applied is sent again alone; the other entries of the same
+// heartbeat are confirmed.
+TEST_F(TServerStorageMetadataHeartbeatDataProviderITest, OnlyNotAppliedTabletResent) {
+  const auto not_applied = *TestTablets(0).begin();
+  auto all = Heartbeat(Unacked(), AckedExcept(not_applied));
+  ASSERT_NO_FATALS(AssertAllTablets(all));
+
+  // Only the tservers that host the tablet have its entries.
+  std::vector<Sent> only_not_applied;
+  for (size_t i = 0; i < providers_.size(); ++i) {
+    only_not_applied.push_back(
+        TestTablets(i).contains(not_applied)
+            ? Sent{.storage = {not_applied}, .compaction = {not_applied}} : Sent{});
+  }
+  ASSERT_EQ(Heartbeat(Acked(), AckedExcept(not_applied)), only_not_applied);
+  ASSERT_EQ(Heartbeat(Acked(), Acked()), only_not_applied);
+  ASSERT_TRUE(AllEmpty(Heartbeat(Acked(), Acked())));
+}
+
 TEST_F(TServerStorageMetadataHeartbeatDataProviderITest, ResentAfterFullReport) {
   auto all = Heartbeat(Unacked(), Acked());
   ASSERT_NO_FATALS(AssertAllTablets(all));
@@ -563,6 +589,14 @@ TEST_F(TServerStorageMetadataHeartbeatDataProviderITest, AlwaysSentWhenDisabled)
   auto all = Heartbeat(Unacked(), Acked());
   ASSERT_NO_FATALS(AssertAllTablets(all));
   ASSERT_EQ(Heartbeat(Acked(), Acked()), all);
+}
+
+// The provider compares these messages field by field to find a change. A field that is added
+// here must be added to the comparison in TServerMetricsHeartbeatDataProvider too
+// (StorageMetadataChanged, and the full compaction status check in DoAddData).
+TEST(TServerStorageMetadataOnChangeTest, ComparedFieldsCoverTheMessages) {
+  ASSERT_EQ(master::TabletDriveStorageMetadataPB::descriptor()->field_count(), 8);
+  ASSERT_EQ(master::FullCompactionStatusPB::descriptor()->field_count(), 3);
 }
 
 }  // namespace tserver

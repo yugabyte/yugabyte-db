@@ -88,6 +88,7 @@ DEFINE_test_flag(bool, tserver_disable_catalog_refresh_on_heartbeat, false,
 
 DECLARE_bool(enable_db_history_retention_pins);
 DECLARE_bool(skip_fields_moved_to_xcluster_guarded_info);
+DECLARE_bool(TEST_running_test);
 
 using yb::master::GetLeaderMasterRpc;
 using yb::rpc::RpcController;
@@ -546,10 +547,14 @@ Status HeartbeatPoller::TryHeartbeat() {
     // the last heartbeat response. This invalidates resp so we should use last_hb_response_ instead
     // below (hence using the nested scope for resp until here).
     last_hb_response_.Swap(&resp);
-    TEST_last_tablet_metadata_processed_.store(
-        last_hb_response_.tablet_metadata_processed() ? 1 : 0, std::memory_order_release);
-    if (!last_hb_response_.tablet_metadata_processed()) {
-      TEST_num_tablet_metadata_unprocessed_.fetch_add(1, std::memory_order_release);
+    if (PREDICT_FALSE(FLAGS_TEST_running_test)) {
+      const bool all_confirmed = last_hb_response_.tablet_metadata_processed() &&
+                                 last_hb_response_.tablet_metadata_not_applied().empty();
+      TEST_last_tablet_metadata_processed_.store(
+          all_confirmed ? 1 : 0, std::memory_order_release);
+      if (!all_confirmed) {
+        TEST_num_tablet_metadata_unprocessed_.fetch_add(1, std::memory_order_release);
+      }
     }
     heartbeat_rtt_ = end_time.GetDeltaSince(start_time);
     server_.SetMasterHeartbeatInfo({
