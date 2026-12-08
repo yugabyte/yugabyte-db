@@ -1,0 +1,541 @@
+/*
+ * Copyright (c) YugabyteDB, Inc.
+ */
+
+// Package server exposes the yba CLI as MCP tools.
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/yugabyte/yugabyte-db/managed/yba-mcp/internal/classes"
+	"github.com/yugabyte/yugabyte-db/managed/yba-mcp/internal/manifest"
+	"github.com/yugabyte/yugabyte-db/managed/yba-mcp/internal/runner"
+	"github.com/yugabyte/yugabyte-db/managed/yba-mcp/internal/shape"
+	"github.com/yugabyte/yugabyte-db/managed/yba-mcp/internal/targets"
+)
+
+// Server holds the state shared by all tool calls.
+type Server struct {
+	Version  string
+	ix       *manifest.Index
+	classes  *classes.File
+	targets  targets.Registry
+	run      *runner.Runner
+	helpHome string
+	budget   int
+
+	mu    sync.Mutex
+	cache map[string]cached
+}
+
+// cached is the full output of a recent read, kept so that later pages do not call YBA again.
+type cached struct {
+	out string
+	at  time.Time
+}
+
+const (
+	cacheTTL = 60 * time.Second
+	// maxCached bounds the memory that cached outputs use (each is up to the read limit).
+	maxCached = 4
+)
+
+// MinResult is the smallest result budget. An error result holds up to 4 KiB of CLI stderr.
+const MinResult = 8000
+
+// New builds a server. helpHome is an empty directory used as HOME for help calls. budget is
+// the max size of a tool result, in bytes.
+func New(version string, m *manifest.Manifest, cf *classes.File, reg targets.Registry,
+	r *runner.Runner, helpHome string, budget int) *Server {
+	return &Server{Version: version, ix: manifest.NewIndex(m), classes: cf, targets: reg,
+		run: r, helpHome: helpHome, budget: budget, cache: map[string]cached{}}
+}
+
+// MCP returns the MCP server with all read-only tools registered.
+func (s *Server) MCP() *mcp.Server {
+	srv := mcp.NewServer(&mcp.Implementation{Name: "yba-mcp", Version: s.Version}, nil)
+	ro := &mcp.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: boolPtr(false),
+		OpenWorldHint: boolPtr(true)}
+	local := &mcp.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: boolPtr(false),
+		OpenWorldHint: boolPtr(false)}
+	mcp.AddTool(srv, &mcp.Tool{Name: "yba_list_targets", Annotations: local,
+		Description: "List the registered YugabyteDB Anywhere (YBA) targets: name, host, and " +
+			"CLI config path. Call it first when the user did not name a YBA. Never returns " +
+			"tokens."}, s.listTargets)
+	mcp.AddTool(srv, &mcp.Tool{Name: "yba_search_commands", Annotations: local,
+		Description: "Search the yba CLI commands by words in the path, alias, or summary. " +
+			"Each hit has its class: read (yba_run_read runs it), write, or denied. " +
+			`Examples: {"query":"universe list"}, {"query":"backup schedule"}`}, s.search)
+	mcp.AddTool(srv, &mcp.Tool{Name: "yba_get_command_help", Annotations: local,
+		Description: "Show the help text and flags of one yba command. Use it before " +
+			"yba_run_read to find the filter flags. " +
+			`Example: {"command":["universe","describe"]}`}, s.getHelp)
+	mcp.AddTool(srv, &mcp.Tool{Name: "yba_run_read", Annotations: ro,
+		Description: "Run one read command of the yba CLI on a target and return its JSON " +
+			"output. Pass filter flags to keep the output small, and 'fields' to keep only " +
+			"the paths you need in each item. A result over the size budget comes back as " +
+			"a page with total, truncated and next_offset; call again with that offset for " +
+			"more. For backup list, backup restore list, backup schedule list, alert list, " +
+			"and alert policy list, always pass a filter, because the server fetches every " +
+			"page. Examples: " +
+			`{"target":"prod","command":["universe","describe"],"flags":{"name":"u1"}}, ` +
+			`{"target":"prod","command":["universe","list"],"fields":["name",` +
+			`"universeUUID","universeDetails.clusters.userIntent.ybSoftwareVersion"]}`},
+		s.runRead)
+	mcp.AddTool(srv, &mcp.Tool{Name: "yba_get_task", Annotations: ro,
+		Description: "Get the status of one YBA task by its UUID: status, percent, and " +
+			"title. Use it to follow a task that a write started. " +
+			`Example: {"target":"prod","task_uuid":"0e5c3b4e-...."}`}, s.getTask)
+	return srv
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+func textResult(isErr bool, text string) *mcp.CallToolResult {
+	return &mcp.CallToolResult{IsError: isErr,
+		Content: []mcp.Content{&mcp.TextContent{Text: text}}}
+}
+
+// errResult can quote the model's input, so it is cut to the smallest result budget. That
+// still holds the 4 KiB stderr tail, where the CLI prints its error.
+func errResult(format string, a ...any) *mcp.CallToolResult {
+	return textResult(true, shape.CutText(fmt.Sprintf(format, a...), MinResult))
+}
+
+// jsonResult returns v as indented JSON, fitted to the result budget.
+func (s *Server) jsonResult(v any) *mcp.CallToolResult {
+	if out := indent(v); len(out) <= s.budget {
+		return textResult(false, out)
+	}
+	b, _ := json.Marshal(v)
+	return textResult(false, shape.Fit(string(b), shape.Request{Budget: s.budget}))
+}
+
+func indent(v any) string {
+	b, _ := json.MarshalIndent(v, "", "  ")
+	return string(b)
+}
+
+type listTargetsIn struct{}
+
+func (s *Server) listTargets(ctx context.Context, _ *mcp.CallToolRequest,
+	_ listTargetsIn) (*mcp.CallToolResult, any, error) {
+	ts, err := s.targets.List()
+	if err != nil {
+		return errResult("%v", err), nil, nil
+	}
+	if len(ts) == 0 {
+		return errResult("no targets are registered. The user runs " +
+			"'yba-mcp targets add <name> <yba-cli config file>' in a terminal."), nil, nil
+	}
+	return s.jsonResult(ts), nil, nil
+}
+
+// resolve maps a model path to a visible command.
+func (s *Server) resolve(path []string) (*manifest.Command, string, error) {
+	c, err := s.ix.Resolve(path)
+	if err != nil {
+		return nil, "", fmt.Errorf("%v; use yba_search_commands", err)
+	}
+	key := manifest.Key(c.Path)
+	if classes.IsExcluded(key) {
+		return nil, "", fmt.Errorf("command %q is not available in yba-mcp", key)
+	}
+	return c, key, nil
+}
+
+type searchIn struct {
+	Query string `json:"query" jsonschema:"words to match in the command path, alias, or summary"`
+	Limit int    `json:"limit,omitempty" jsonschema:"max results, default 20, max 50"`
+}
+
+type searchHit struct {
+	Command []string      `json:"command"`
+	Aliases []string      `json:"aliases,omitempty"`
+	Summary string        `json:"summary,omitempty"`
+	Class   classes.Class `json:"class"`
+	score   int
+}
+
+func (s *Server) search(ctx context.Context, _ *mcp.CallToolRequest,
+	in searchIn) (*mcp.CallToolResult, any, error) {
+	terms := strings.Fields(strings.ToLower(in.Query))
+	if len(terms) == 0 {
+		return errResult("query is empty"), nil, nil
+	}
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 20
+	} else if limit > 50 {
+		limit = 50
+	}
+	hits := []searchHit{}
+	for _, c := range s.ix.Leaves() {
+		key := manifest.Key(c.Path)
+		if classes.IsExcluded(key) {
+			continue
+		}
+		lk := strings.ToLower(key)
+		hay := strings.ToLower(key + " " + strings.Join(c.Aliases, " ") + " " + c.Short)
+		score := 0
+		for _, t := range terms {
+			if strings.Contains(lk, t) {
+				score += 3
+			} else if strings.Contains(hay, t) {
+				score++
+			}
+		}
+		if score > 0 {
+			hits = append(hits, searchHit{Command: c.Path, Aliases: c.Aliases, Summary: c.Short,
+				Class: s.classes.Of(key), score: score})
+		}
+	}
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].score != hits[j].score {
+			return hits[i].score > hits[j].score
+		}
+		return manifest.Key(hits[i].Command) < manifest.Key(hits[j].Command)
+	})
+	if len(hits) > limit {
+		hits = hits[:limit]
+	}
+	// Drop the lowest hits until the result fits; search has no offset to page with.
+	for len(hits) > 1 && len(indent(hits)) > s.budget {
+		hits = hits[:len(hits)-1]
+	}
+	return s.jsonResult(hits), nil, nil
+}
+
+type helpIn struct {
+	Command []string `json:"command" jsonschema:"command path, e.g. [\"universe\",\"describe\"]"`
+}
+
+func (s *Server) getHelp(ctx context.Context, _ *mcp.CallToolRequest,
+	in helpIn) (*mcp.CallToolResult, any, error) {
+	c, key, err := s.resolve(in.Command)
+	if err != nil {
+		return errResult("%v", err), nil, nil
+	}
+	res, err := s.run.Run(ctx, s.helpHome, append(append([]string{}, c.Path...), "--help"))
+	if err != nil {
+		return errResult("help failed: %v", err), nil, nil
+	}
+	if res.ExitCode != 0 {
+		return errResult("help failed with code %d:\n%s", res.ExitCode,
+			strings.TrimSpace(res.Stderr)), nil, nil
+	}
+	class := fmt.Sprintf("class: %s", s.classes.Of(key))
+	if !c.Leaf {
+		class = "command group; pick one of its subcommands"
+	}
+	head := fmt.Sprintf("%s\n%s\n", class, flagSummary(c))
+	body := dropRootFlags(runner.StripANSI(res.Stdout), c)
+	return textResult(false, shape.CutText(head+body, s.budget)), nil, nil
+}
+
+// dropRootFlags removes the root flags (--host, --apiToken, ...) from the "Global Flags"
+// section of a help text. The model cannot set them, and they are most of the text. The
+// flags that a parent group passes down stay.
+func dropRootFlags(help string, c *manifest.Command) string {
+	allowed := map[string]bool{}
+	for _, f := range c.Flags {
+		allowed[f.Name] = !classes.ReservedFlags[f.Name]
+	}
+	var out []string
+	in, keep := false, false
+	for _, line := range strings.Split(help, "\n") {
+		if line == "Global Flags:" {
+			in = true
+			out = append(out, "Flags from the parent command:")
+			continue
+		}
+		if in {
+			if strings.TrimSpace(line) == "" || (line[0] != ' ' && line[0] != '\t') {
+				in = false
+			} else {
+				if m := flagNameRE.FindStringSubmatch(line); m != nil {
+					keep = allowed[m[1]]
+				}
+				if keep {
+					out = append(out, line)
+				}
+				continue
+			}
+		}
+		out = append(out, line)
+	}
+	text := strings.Join(out, "\n")
+	text = strings.Replace(text, "Flags from the parent command:\n\n", "", 1)
+	return strings.TrimSuffix(strings.TrimRight(text, "\n"), "Flags from the parent command:")
+}
+
+var flagNameRE = regexp.MustCompile(`^\s+(?:-\w, )?--([\w-]+)`)
+
+// flagSummary names the required flags and the listed flags that the model cannot set. The
+// help text below it describes every other flag.
+func flagSummary(c *manifest.Command) string {
+	var req, blocked []string
+	for _, f := range c.Flags {
+		switch {
+		case classes.ReservedFlags[f.Name]:
+			blocked = append(blocked, "--"+f.Name)
+		case f.Required:
+			req = append(req, "--"+f.Name)
+		}
+	}
+	out := ""
+	if len(req) > 0 {
+		out += "required flags: " + strings.Join(req, ", ") + "\n"
+	}
+	if len(blocked) > 0 {
+		out += "flags the server sets, not the model: " + strings.Join(blocked, ", ") + "\n"
+	}
+	return out
+}
+
+type runIn struct {
+	Target  string         `json:"target,omitempty" jsonschema:"target from yba_list_targets"`
+	Command []string       `json:"command" jsonschema:"command path, e.g. [\"universe\",\"list\"]"`
+	Flags   map[string]any `json:"flags,omitempty" jsonschema:"flag name to a value or a list"`
+	Fields  []string       `json:"fields,omitempty" jsonschema:"dot paths to keep in each item"`
+	Offset  int            `json:"offset,omitempty" jsonschema:"first item, from next_offset"`
+	Limit   int            `json:"limit,omitempty" jsonschema:"max items to return"`
+}
+
+// BuildArgs checks flags against the manifest and builds the argv. The model never sets a
+// reserved flag; the server adds --config and -o json.
+func BuildArgs(c *manifest.Command, flags map[string]any, cfg string) ([]string, error) {
+	known := map[string]manifest.Flag{}
+	for _, f := range c.Flags {
+		known[f.Name] = f
+	}
+	args := append([]string{}, c.Path...)
+	names := make([]string, 0, len(flags))
+	for n := range flags {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		name := strings.TrimLeft(n, "-")
+		f, ok := known[name]
+		if !ok || classes.ReservedFlags[name] {
+			return nil, fmt.Errorf("flag --%s is not allowed on %q; see yba_get_command_help",
+				name, manifest.Key(c.Path))
+		}
+		switch v := flags[n].(type) {
+		case string:
+			args = append(args, "--"+name+"="+v)
+		case bool:
+			args = append(args, fmt.Sprintf("--%s=%t", name, v))
+		case float64:
+			// 'f' keeps a large whole number out of exponent form, which pflag rejects.
+			args = append(args, "--"+name+"="+strconv.FormatFloat(v, 'f', -1, 64))
+		case []any:
+			if f.Type != "stringArray" && f.Type != "strings" {
+				return nil, fmt.Errorf("flag --%s takes one value, not a list", name)
+			}
+			for _, e := range v {
+				es, ok := e.(string)
+				if !ok {
+					return nil, fmt.Errorf("flag --%s: list items must be strings", name)
+				}
+				args = append(args, "--"+name+"="+es)
+			}
+		default:
+			return nil, fmt.Errorf("flag --%s has an unsupported value type", name)
+		}
+	}
+	return append(args, "--config", cfg, "-o", "json"), nil
+}
+
+func (s *Server) runRead(ctx context.Context, _ *mcp.CallToolRequest,
+	in runIn) (*mcp.CallToolResult, any, error) {
+	c, key, err := s.resolve(in.Command)
+	if err != nil {
+		return errResult("%v", err), nil, nil
+	}
+	if !c.Leaf {
+		return errResult("%q is a command group; pick one of its subcommands with "+
+			"yba_search_commands", key), nil, nil
+	}
+	if cl := s.classes.Of(key); cl != classes.Read {
+		return errResult("%q is class %s; yba_run_read runs only reads", key, cl), nil, nil
+	}
+	tg, err := s.targets.Pick(in.Target)
+	if err != nil {
+		return errResult("%v", err), nil, nil
+	}
+	for n := range in.Flags {
+		if name := strings.TrimLeft(n, "-"); classes.UnreviewedFileFlag(key, name) {
+			return errResult("flag --%s names a file and is not reviewed for reads", name),
+				nil, nil
+		}
+	}
+	args, err := BuildArgs(c, in.Flags, tg.Config)
+	if err != nil {
+		return errResult("%v", err), nil, nil
+	}
+	if s.classes.PromptsPerPage(key) {
+		// Skips the "List more entries" prompt; the CLI then fetches every page.
+		args = append(args, "--force")
+	}
+	if in.Offset < 0 || in.Limit < 0 {
+		return errResult("offset and limit must not be negative"), nil, nil
+	}
+	ck := cacheKey(tg, args)
+	out, reused, errRes := s.cachedExec(ctx, tg, args, ck, in.Offset > 0)
+	if errRes != nil {
+		return errRes, nil, nil
+	}
+	note := ""
+	if in.Offset > 0 && !reused {
+		note = "the CLI ran again for this page, so items may have moved since the earlier " +
+			"pages. "
+	}
+	text, more := shape.FitPage(out, shape.Request{Fields: in.Fields,
+		Offset: in.Offset, Limit: in.Limit, Budget: s.budget, Note: note})
+	// Only an output with later pages is kept, so that those pages reuse it.
+	if more && !reused {
+		s.store(ck, out)
+	}
+	return textResult(false, text), nil, nil
+}
+
+// cacheKey names a CLI call. The config file's time and size are in it, so a new login into
+// the same file does not reuse the output of the old one.
+func cacheKey(tg targets.Target, args []string) string {
+	stamp := ""
+	if fi, err := os.Stat(tg.Config); err == nil {
+		stamp = fmt.Sprintf("%d/%d", fi.ModTime().UnixNano(), fi.Size())
+	}
+	return strings.Join(append([]string{tg.Name, tg.Host, stamp}, args...), "\x00")
+}
+
+// cachedExec runs the CLI, or returns the output of the same call from the last minute when
+// reuse is set. A first page always runs the CLI, so it is never stale.
+func (s *Server) cachedExec(ctx context.Context, tg targets.Target, args []string, key string,
+	reuse bool) (string, bool, *mcp.CallToolResult) {
+	now := time.Now()
+	s.mu.Lock()
+	for k, c := range s.cache {
+		if now.Sub(c.at) > cacheTTL {
+			delete(s.cache, k)
+		}
+	}
+	c, ok := s.cache[key]
+	s.mu.Unlock()
+	if reuse && ok {
+		return c.out, true, nil
+	}
+	out, errRes := s.exec(ctx, tg, args)
+	return out, false, errRes
+}
+
+// store keeps out for later pages. The minute starts when the CLI has returned.
+func (s *Server) store(key, out string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for len(s.cache) >= maxCached {
+		oldest := ""
+		for k, c := range s.cache {
+			if oldest == "" || c.at.Before(s.cache[oldest].at) {
+				oldest = k
+			}
+		}
+		delete(s.cache, oldest)
+	}
+	s.cache[key] = cached{out: out, at: time.Now()}
+}
+
+var uuidRE = regexp.MustCompile(
+	`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+type taskIn struct {
+	Target   string `json:"target,omitempty" jsonschema:"target name from yba_list_targets"`
+	TaskUUID string `json:"task_uuid" jsonschema:"UUID of the YBA task"`
+}
+
+func (s *Server) getTask(ctx context.Context, _ *mcp.CallToolRequest,
+	in taskIn) (*mcp.CallToolResult, any, error) {
+	if !uuidRE.MatchString(in.TaskUUID) {
+		return errResult("task_uuid %q is not a UUID", in.TaskUUID), nil, nil
+	}
+	tg, err := s.targets.Pick(in.Target)
+	if err != nil {
+		return errResult("%v", err), nil, nil
+	}
+	c, key, err := s.resolve([]string{"task", "list"})
+	if err != nil {
+		return errResult("%v", err), nil, nil
+	}
+	if cl := s.classes.Of(key); cl != classes.Read {
+		return errResult("%q is class %s", key, cl), nil, nil
+	}
+	// YBA task UUIDs are lower case, and the CLI compares them exactly.
+	id := strings.ToLower(in.TaskUUID)
+	args, err := BuildArgs(c, map[string]any{"uuid": id}, tg.Config)
+	if err != nil {
+		return errResult("%v", err), nil, nil
+	}
+	out, errRes := s.exec(ctx, tg, args)
+	if errRes != nil {
+		return errRes, nil, nil
+	}
+	// For an unknown UUID the CLI prints an empty task and exits 0.
+	if !strings.Contains(out, id) {
+		// The CLI filters the task list that YBA returns, which holds only the newest tasks
+		// (yb.customer_task_db_query_limit, default 2000).
+		return errResult("task %s is not in the newest tasks on target %s; it does not "+
+			"exist, or it is older than the task list limit", id, tg.Name), nil, nil
+	}
+	return textResult(false, shape.Fit(out, shape.Request{Budget: s.budget})), nil, nil
+}
+
+// The CLI prints the HTTP status of a failed API call, for example "401 Unauthorized".
+var authErrRE = regexp.MustCompile(`\b(401 Unauthorized|403 Forbidden)\b`)
+
+// exec runs the CLI. It returns the output, or an error result for a failed run.
+func (s *Server) exec(ctx context.Context, tg targets.Target,
+	args []string) (string, *mcp.CallToolResult) {
+	res, err := s.run.Run(ctx, "", args)
+	if err != nil {
+		return "", errResult("yba on target %s (%s): %v", tg.Name, tg.Host, err)
+	}
+	if res.ExitCode != 0 {
+		hint := ""
+		if authErrRE.MatchString(res.Stderr) {
+			hint = "\nHint: check the API token and the RBAC role of the user in the " +
+				"target's config file. The user can run 'yba auth' again."
+		}
+		return "", errResult("yba exited with code %d on target %s (%s):\n%s%s",
+			res.ExitCode, tg.Name, tg.Host, strings.TrimSpace(res.Stderr), hint)
+	}
+	if res.Over {
+		return "", errResult("the output is over the %d-byte read limit. Narrow it with "+
+			"filter flags (see yba_get_command_help).", s.run.OutputCap)
+	}
+	if strings.TrimSpace(res.Stdout) == "" {
+		// On no match, list commands log [] to stderr and print nothing to stdout.
+		msg := strings.TrimSpace(res.Stderr)
+		if msg == "" || strings.Contains(msg, "[]") {
+			return "[]", nil
+		}
+		return "no output; the CLI said:\n" + msg, nil
+	}
+	return res.Stdout, nil
+}
+
+// NewHelpHome makes the empty HOME for help calls, so they never read a user config.
+func NewHelpHome() (string, error) { return os.MkdirTemp("", "yba-mcp-help-") }
