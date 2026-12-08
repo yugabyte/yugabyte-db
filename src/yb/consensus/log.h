@@ -622,7 +622,8 @@ class Log : public RefCountedThreadSafe<Log> {
   // With the append drain on thread-per-core shards (--tserver_thread_per_core_wal_on_shard),
   // whether the next appends may block their thread in fsync: a segment roll (it syncs the segment
   // it closes, slow while a RocksDB flush keeps the disk busy) or an fsync that is due in line.
-  // Such a drain runs on the append pool instead, since a blocked shard stalls every call it serves.
+  // Such a drain runs on the append pool instead, since a blocked shard stalls every call it
+  // serves.
   bool AppendMayBlock();
 
   // DoSync flushes the dirty log segment data to disk by executing fsync on the current active log

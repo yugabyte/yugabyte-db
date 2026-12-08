@@ -425,7 +425,8 @@ class UringEventLoop : public EventLoop, public AsyncIoBackend {
     int rc = io_uring_submit(&ring_);
     LOG_IF(DFATAL, rc < 0 && rc != -EINTR) << "io_uring_submit failed: " << ErrnoToString(-rc);
     if (rc >= 0 && iowq_aff_pending_) {
-      // The kernel creates a thread's io-wq on its first submission and rejects the affinity before.
+      // The kernel creates a thread's io-wq on its first submission and rejects the affinity
+      // before.
       iowq_aff_pending_ = false;
       rc = io_uring_register_iowq_aff(&ring_, sizeof(iowq_aff_), &iowq_aff_);
       LOG_IF(WARNING, rc < 0) << "io_uring_register_iowq_aff failed: " << ErrnoToString(-rc);

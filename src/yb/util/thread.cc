@@ -796,7 +796,7 @@ const cpu_set_t& ProcessCpuSet() {
     CPU_ZERO(&set);
     if (sched_getaffinity(0, sizeof(set), &set) != 0) {
       PLOG(WARNING) << "sched_getaffinity";
-      for (long i = 0; i < std::min<long>(CPU_SETSIZE, sysconf(_SC_NPROCESSORS_ONLN)); ++i) {
+      for (int64_t i = 0; i < std::min<int64_t>(CPU_SETSIZE, sysconf(_SC_NPROCESSORS_ONLN)); ++i) {
         CPU_SET(i, &set);
       }
     }

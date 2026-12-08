@@ -31,11 +31,6 @@
 //
 
 #include "yb/rpc/reactor.h"
-#include "yb/rpc/thread_per_core.h"
-
-#include "yb/util/async_io.h"
-#include "yb/util/coro/fiber.h"
-#include "yb/util/debug/long_operation_tracker.h"
 
 #include <netinet/in.h>
 #include <stdlib.h>
@@ -65,10 +60,14 @@
 #include "yb/rpc/rpc_introspection.pb.h"
 #include "yb/rpc/rpc_metrics.h"
 #include "yb/rpc/server_event.h"
+#include "yb/rpc/thread_per_core.h"
 
+#include "yb/util/async_io.h"
 #include "yb/util/atomic.h"
 #include "yb/util/cgroups.h"
+#include "yb/util/coro/fiber.h"
 #include "yb/util/countdown_latch.h"
+#include "yb/util/debug/long_operation_tracker.h"
 #include "yb/util/errno.h"
 #include "yb/util/flags.h"
 #include "yb/util/format.h"

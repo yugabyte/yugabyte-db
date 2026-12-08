@@ -69,7 +69,8 @@ Reactor* CurrentShard();
 // rather than on a callback pool (--tserver_thread_per_core_callbacks_on_shard).
 bool OutboundCallbacksOnShard();
 
-// Whether reactor (shard) threads pin themselves to a CPU each (--tserver_thread_per_core_pin_shards).
+// Whether reactor (shard) threads pin themselves to a CPU each
+// (--tserver_thread_per_core_pin_shards).
 bool PinShardsToCpus();
 
 // Whether an outbound call issued on a shard prefers a connection that shard owns

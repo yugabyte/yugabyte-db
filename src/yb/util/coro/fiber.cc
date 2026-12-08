@@ -20,7 +20,6 @@
 #include <map>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -31,6 +30,8 @@
 #include "yb/util/logging.h"
 #include "yb/util/stack_trace.h"
 #include "yb/util/status.h"
+#include "yb/util/status_log.h"
+#include "yb/util/thread.h"
 #include "yb/util/trace.h"
 
 DEFINE_RUNTIME_uint32(fiber_lock_yield_us, 200,
@@ -359,7 +360,8 @@ void Fiber::ReleaseStack() {
 void Fiber::AllocateStack() {
 #if YB_CORO_HAS_FIBERS
   auto page_size = PageSize();
-  auto size = (FLAGS_fiber_stack_size_kb * 1024 + page_size - 1) / page_size * page_size + page_size;
+  auto size =
+      (FLAGS_fiber_stack_size_kb * 1024 + page_size - 1) / page_size * page_size + page_size;
   std::tie(stack_base_, stack_size_) = stack_pool.Get(size);
   ++live_fibers;
 
@@ -625,7 +627,8 @@ class ParkProfile {
     site.max_ns = std::max(site.max_ns, ns);
     if (!reporter_started_) {
       reporter_started_ = true;
-      std::thread([this] { ReportLoop(); }).detach();
+      WARN_NOT_OK(Thread::Make("fiber", "park_profile", [this] { ReportLoop(); }),
+                  "Failed to start the fiber park profile reporter");
     }
   }
 

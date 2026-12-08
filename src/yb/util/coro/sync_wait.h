@@ -88,10 +88,11 @@ class AsyncScope {
       ++outstanding_;
     }
     if constexpr (std::is_void_v<T>) {
-      coro::Spawn(executor, std::move(task), [this, cb = std::forward<Callback>(callback)]() mutable {
-        cb();
-        Release();
-      });
+      coro::Spawn(
+          executor, std::move(task), [this, cb = std::forward<Callback>(callback)]() mutable {
+            cb();
+            Release();
+          });
     } else {
       coro::Spawn(
           executor, std::move(task), [this, cb = std::forward<Callback>(callback)](T&& v) mutable {
