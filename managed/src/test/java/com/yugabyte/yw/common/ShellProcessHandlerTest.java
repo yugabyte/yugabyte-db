@@ -29,6 +29,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -318,8 +319,36 @@ public class ShellProcessHandlerTest extends TestCase {
     assertEquals(8000000 + 8000000 / 99, response.message.length());
   }
 
+  @Test(timeout = 10000)
+  public void testOutputCollectorReadsABoundedAmountPerCall() throws IOException {
+    // A stream that never runs dry, like a pipe that a process keeps full: each call must return,
+    // so that the loop that waits for the process gets to its time check.
+    InputStream endless =
+        new InputStream() {
+          @Override
+          public int available() {
+            return 1 << 20;
+          }
+
+          @Override
+          public int read() {
+            return 'x';
+          }
+
+          @Override
+          public int read(byte[] b, int off, int len) {
+            Arrays.fill(b, off, off + len, (byte) 'x');
+            return len;
+          }
+        };
+    ShellProcessHandler.OutputCollector collector =
+        new ShellProcessHandler.OutputCollector(endless, 1000);
+    assertTrue(collector.readAvailable());
+    assertTrue(collector.readAvailable());
+  }
+
   @Test
-  public void testFailedReadOfSensitiveOutputFailsTheCommand() {
+  public void testOutputCollectorPropagatesReadFailure() {
     InputStream failing =
         new InputStream() {
           @Override

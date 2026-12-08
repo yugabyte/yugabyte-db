@@ -474,17 +474,17 @@ public class ShellProcessHandler {
     while (true) {
       boolean read = outCollector.readAvailable() | errCollector.readAvailable();
       if (!process.isAlive()) {
-        // All the process wrote is in the pipes now, or in the copy of them the JDK keeps when it
-        // closes them, so reading what is available gets all of it. Nothing waits for the pipes to
-        // close: until the JDK closes them, a process that outlived the command can hold them open.
-        outCollector.readAvailable();
-        errCollector.readAvailable();
+        readRest(outCollector, errCollector);
         return false;
       }
       if (endTimeMs > 0 && System.currentTimeMillis() >= endTimeMs) {
         log.warn("Aborting command {} forcibly because it took too long", description);
-        // This closes the pipes: what was not read by now is lost.
-        destroyForcibly(process, description);
+        // Process.destroyForcibly would also close the pipes. Killing through the process handle
+        // leaves them open, so that what the process wrote before it was killed is still read.
+        process.descendants().forEach(ProcessHandle::destroyForcibly);
+        process.toHandle().destroyForcibly();
+        process.waitFor(DESTROY_GRACE_TIMEOUT.getSeconds(), TimeUnit.SECONDS);
+        readRest(outCollector, errCollector);
         return true;
       }
       if (read) {
@@ -494,6 +494,15 @@ public class ShellProcessHandler {
         pollMs = Math.min(pollMs * 2, MAX_OUTPUT_POLL_MS);
       }
     }
+  }
+
+  // Called once the process has exited. All it wrote is in the pipes now, or in the copy of them
+  // the JDK keeps when it closes them, so reading what is available gets all of it. Nothing waits
+  // for the pipes to close: until the JDK closes them, a process that outlived the command can hold
+  // them open. Once the JDK has closed them, what is left is that copy, so this ends.
+  private static void readRest(OutputCollector outCollector, OutputCollector errCollector)
+      throws IOException {
+    while (outCollector.readAvailable() | errCollector.readAvailable()) {}
   }
 
   private static void tailStream(BufferedReader br) throws IOException {
@@ -561,19 +570,21 @@ public class ShellProcessHandler {
       this.maxBytes = maxBytes;
     }
 
-    /** Returns whether anything was read. */
+    /**
+     * Reads at most one buffer of what is available, so that a process that keeps the pipe full
+     * doesn't keep the caller from its timeout check. Returns whether anything was read.
+     */
     boolean readAvailable() throws IOException {
-      boolean read = false;
-      int available;
-      while ((available = stream.available()) > 0) {
-        int n = stream.read(buffer, 0, Math.min(available, buffer.length));
-        if (n <= 0) {
-          break;
-        }
-        append(Arrays.copyOf(buffer, n));
-        read = true;
+      int available = stream.available();
+      if (available <= 0) {
+        return false;
       }
-      return read;
+      int n = stream.read(buffer, 0, Math.min(available, buffer.length));
+      if (n <= 0) {
+        return false;
+      }
+      append(Arrays.copyOf(buffer, n));
+      return true;
     }
 
     private void append(byte[] chunk) {
