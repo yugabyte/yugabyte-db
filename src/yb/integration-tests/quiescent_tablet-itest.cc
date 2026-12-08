@@ -54,6 +54,7 @@ DECLARE_bool(TEST_assert_remote_bootstrap_happens_from_same_zone);
 DECLARE_bool(TEST_asyncrpc_finished_set_timedout);
 DECLARE_bool(TEST_check_broadcast_address);
 DECLARE_bool(TEST_simulate_abrupt_server_restart);
+DECLARE_double(leader_failure_max_missed_heartbeat_periods);
 DECLARE_int32(quiescent_tablet_idle_sec);
 DECLARE_int32(replication_factor);
 
@@ -401,6 +402,84 @@ TEST_F(QuiescentTabletTest, TableWalRetention) {
   std::this_thread::sleep_for(FLAGS_quiescent_tablet_idle_sec * 3s);
   for (const auto& peer : TablePeers()) {
     ASSERT_FALSE(peer->IsQuiescent());
+  }
+}
+
+// A replica that went quiescent while its WAL still holds ops overwritten by a new leader must not
+// apply them on restart.
+TEST_F(QuiescentTabletTest, RestartWithOverwrittenOps) {
+  constexpr int kNumRows = 20;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_leader_failure_max_missed_heartbeat_periods) = 10.0;
+  ASSERT_NO_FATALS(WriteRows(0, kNumRows));
+  ASSERT_OK(WaitAllQuiescent());
+
+  const auto tablet_id = TablePeers().front()->tablet_id();
+  size_t leader_idx = 0;
+  auto* leader_ts = GetLeaderForTablet(mini_cluster(), tablet_id, &leader_idx);
+  ASSERT_NE(leader_ts, nullptr);
+  auto leader_consensus = ASSERT_RESULT(
+      ASSERT_RESULT(leader_ts->server()->tablet_manager()->GetTablet(tablet_id))
+          ->GetRaftConsensus());
+  const auto leader_term = leader_consensus->LeaderTerm();
+  ASSERT_GT(leader_term, 0);
+  std::vector<std::shared_ptr<consensus::RaftConsensus>> followers;
+  for (size_t i = 0; i != num_tablet_servers(); ++i) {
+    if (i == leader_idx) {
+      continue;
+    }
+    auto peer = ASSERT_RESULT(
+        mini_cluster()->mini_tablet_server(i)->server()->tablet_manager()->GetTablet(tablet_id));
+    followers.push_back(ASSERT_RESULT(peer->GetRaftConsensus()));
+    followers.back()->TEST_RejectMode(consensus::RejectMode::kNonEmpty);
+  }
+
+  // Each row is a separate op. The ops for the isolated tablet stay on its leader and fail.
+  {
+    TestThreadHolder thread_holder;
+    for (int i = kNumRows; i != 2 * kNumRows; ++i) {
+      thread_holder.AddThreadFunctor([this, i] {
+        auto session = client_->NewSession(2s * kTimeMultiplier);
+        WARN_NOT_OK(
+            PutKeyValue(session.get(), Format("key_$0", i), Format("value_$0", i)), "Write failed");
+      });
+    }
+  }
+  ASSERT_GE(
+      leader_consensus->GetLastReceivedOpId().index,
+      leader_consensus->GetLastCommittedOpId().index + 2);
+  leader_consensus.reset();
+
+  leader_ts->Shutdown();
+  for (const auto& follower : followers) {
+    ASSERT_OK(LoggedWaitFor(
+        [&follower, leader_term]() -> Result<bool> {
+          return follower->ConsensusState(consensus::CONSENSUS_CONFIG_ACTIVE, nullptr)
+                     .current_term() > leader_term;
+        },
+        30s * kTimeMultiplier, "Follower advances term"));
+    follower->TEST_RejectMode(consensus::RejectMode::kNone);
+  }
+  followers.clear();
+
+  // The old leader rejoins, its ops are overwritten, and it writes a marker at the new leader's op.
+  ASSERT_OK(leader_ts->RestartStoppedServer(tserver::WaitTabletsBootstrapped::kTrue));
+  auto old_leader = ASSERT_RESULT(leader_ts->server()->tablet_manager()->GetTablet(tablet_id));
+  ASSERT_OK(LoggedWaitFor(
+      [&old_leader, leader_term] {
+        return old_leader->log()->quiescent_marker_op_id().term > leader_term;
+      },
+      30s * kTimeMultiplier, "Old leader writes marker"));
+  old_leader.reset();
+  ASSERT_OK(leader_ts->Restart(tserver::WaitTabletsBootstrapped::kTrue));
+
+  std::vector<std::string> dumps;
+  for (size_t i = 0; i != num_tablet_servers(); ++i) {
+    auto peer = ASSERT_RESULT(
+        mini_cluster()->mini_tablet_server(i)->server()->tablet_manager()->GetTablet(tablet_id));
+    dumps.push_back(ASSERT_RESULT(peer->shared_tablet())->TEST_DocDBDumpStr());
+  }
+  for (size_t i = 1; i != dumps.size(); ++i) {
+    ASSERT_EQ(dumps[i], dumps[0]) << "Replica " << i;
   }
 }
 

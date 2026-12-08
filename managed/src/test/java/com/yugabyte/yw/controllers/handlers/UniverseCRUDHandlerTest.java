@@ -3,6 +3,7 @@
 package com.yugabyte.yw.controllers.handlers;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
@@ -32,6 +33,7 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.PerProcessDetails;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntentOverrides;
+import com.yugabyte.yw.forms.UniverseTaskParams;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.AvailabilityZoneDetails;
 import com.yugabyte.yw.models.AvailabilityZoneDetails.AZCloudInfo;
@@ -171,6 +173,40 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
         ArgumentCaptor.forClass(UniverseDefinitionTaskParams.class);
     verify(mockCommissioner).submit(any(TaskType.class), captor.capture());
     assertTrue(captor.getValue().otelCollectorEnabled);
+  }
+
+  // Cluster-wide node settings must be compared even when the old and new intents share no
+  // provider; only the per-provider ones depend on a shared provider.
+  @Test
+  public void areNodeSettingsChangedWithNoSharedProvider() {
+    Universe universe = ModelFactory.createUniverse(customer.getId());
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u ->
+                u.getUniverseDetails().getPrimaryCluster().userIntent.provider =
+                    provider.getUuid().toString());
+    Cluster currentCluster = universe.getUniverseDetails().getPrimaryCluster();
+    Provider otherProvider = ModelFactory.gcpProvider(customer);
+
+    UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
+    Cluster cluster = new Cluster(ClusterType.PRIMARY, currentCluster.userIntent.clone());
+    cluster.uuid = currentCluster.uuid;
+    cluster.userIntent.provider = otherProvider.getUuid().toString();
+    assertTrue(
+        Collections.disjoint(
+            currentCluster.userIntent.getAllProviderUUIDs(),
+            cluster.userIntent.getAllProviderUUIDs()));
+    assertFalse(UniverseCRUDHandler.areNodeSettingsChanged(taskParams, universe, cluster));
+
+    cluster.userIntent.assignPublicIP = !currentCluster.userIntent.assignPublicIP;
+    assertTrue(UniverseCRUDHandler.areNodeSettingsChanged(taskParams, universe, cluster));
+
+    cluster.userIntent.assignPublicIP = currentCluster.userIntent.assignPublicIP;
+    taskParams.communicationPorts = new UniverseTaskParams.CommunicationPorts();
+    taskParams.communicationPorts.masterHttpPort =
+        universe.getUniverseDetails().communicationPorts.masterHttpPort + 1;
+    assertTrue(UniverseCRUDHandler.areNodeSettingsChanged(taskParams, universe, cluster));
   }
 
   @Test
@@ -459,6 +495,29 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
     universeCRUDHandler.createCluster(customer, universe, taskParams);
 
     verify(mockCommissioner).submit(eq(TaskType.ReadOnlyClusterCreate), any());
+  }
+
+  @Test
+  public void createReadReplicaRejectsVersionDifferentFromPrimary() {
+    Universe universe =
+        ModelFactory.createFromConfig(provider, "rr-version", "r1-az1-3-3;r1-az2-0-0");
+    UniverseDefinitionTaskParams taskParams = readReplicaOnly(configureReadReplica(universe));
+    String primaryVersion =
+        universe.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion;
+    taskParams.getReadOnlyClusters().get(0).userIntent.ybSoftwareVersion = "2.20.0.0-b1";
+
+    PlatformServiceException ex =
+        assertThrows(
+            PlatformServiceException.class,
+            () -> universeCRUDHandler.createCluster(customer, universe, taskParams));
+
+    assertEquals(BAD_REQUEST, ex.getHttpStatus());
+    assertEquals(
+        "Software version should be the same for primary and readonly replica "
+            + primaryVersion
+            + " vs 2.20.0.0-b1",
+        ex.getUserVisibleMessage());
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any());
   }
 
   @Test

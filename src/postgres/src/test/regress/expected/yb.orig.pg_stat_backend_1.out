@@ -1,8 +1,8 @@
 --
 -- Test pg_stat backend functions.
 --
--- Avoid outputting pid, dbid, catalog_version since those can vary between
--- runs.
+-- Avoid outputting beid, pid, dbid, catalog_version since those can vary
+-- between runs.
 --
 -- With Connection Manager, the output depends on yb.orig.pg_stat running
 -- right before this test in yb_pg_stat_schedule: its test_db and colocated_db
