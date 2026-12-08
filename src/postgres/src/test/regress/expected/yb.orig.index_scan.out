@@ -2283,12 +2283,12 @@ INSERT INTO pk_alter SELECT NULL, i % 3, i % 6, i % 7, i FROM generate_series(0,
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Sort (actual rows=6.00 loops=1)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Sort (actual rows=6 loops=1)
    Sort Key: v
    Sort Method: quicksort
-   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=6.00 loops=1)
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=6 loops=1)
          Index Cond: (ROW(k1, k2) < ROW(1, 2))
          Rows Removed by Index Recheck: 2
 (6 rows)
@@ -2311,12 +2311,12 @@ ALTER TABLE pk_alter DROP COLUMN c1;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Sort (actual rows=6.00 loops=1)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Sort (actual rows=6 loops=1)
    Sort Key: v
    Sort Method: quicksort
-   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=6.00 loops=1)
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=6 loops=1)
          Index Cond: (ROW(k1, k2) < ROW(1, 2))
          Rows Removed by Index Recheck: 2
 (6 rows)
@@ -2337,12 +2337,12 @@ SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k2) >= (2, 1) ORDER BY v;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Sort (actual rows=4.00 loops=1)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Sort (actual rows=4 loops=1)
    Sort Key: v
    Sort Method: quicksort
-   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=4.00 loops=1)
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=4 loops=1)
          Index Cond: (ROW(k1, k2) >= ROW(2, 1))
 (5 rows)
 
@@ -2362,12 +2362,12 @@ ALTER TABLE pk_alter DROP COLUMN c2;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Sort (actual rows=6.00 loops=1)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Sort (actual rows=6 loops=1)
    Sort Key: v
    Sort Method: quicksort
-   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=6.00 loops=1)
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=6 loops=1)
          Index Cond: (ROW(k1, k2) < ROW(1, 2))
          Rows Removed by Index Recheck: 2
 (6 rows)
@@ -2388,12 +2388,12 @@ SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k2) >= (2, 1) ORDER BY v;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Sort (actual rows=4.00 loops=1)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Sort (actual rows=4 loops=1)
    Sort Key: v
    Sort Method: quicksort
-   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=4.00 loops=1)
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=4 loops=1)
          Index Cond: (ROW(k1, k2) >= ROW(2, 1))
 (5 rows)
 
@@ -2423,12 +2423,12 @@ HINT:  See https://github.com/yugabyte/yugabyte-db/issues/19860. Set 'ysql_suppr
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k3, k2) < (1, 1, 2) ORDER BY v;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Sort (actual rows=8.00 loops=1)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Sort (actual rows=8 loops=1)
    Sort Key: v
    Sort Method: quicksort
-   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=8.00 loops=1)
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=8 loops=1)
          Index Cond: (ROW(k1, k3, k2) < ROW(1, 1, 2))
 (5 rows)
 
@@ -2450,12 +2450,12 @@ SELECT * FROM pk_alter WHERE (k1, k3, k2) < (1, 1, 2) ORDER BY v;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k3) >= (2, 1) ORDER BY v;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Sort (actual rows=2.00 loops=1)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Sort (actual rows=2 loops=1)
    Sort Key: v
    Sort Method: quicksort
-   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=2.00 loops=1)
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=2 loops=1)
          Index Cond: (ROW(k1, k3) >= ROW(2, 1))
 (5 rows)
 
@@ -2477,12 +2477,12 @@ HINT:  See https://github.com/yugabyte/yugabyte-db/issues/19860. Set 'ysql_suppr
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;
-                      QUERY PLAN                       
--------------------------------------------------------
- Sort (actual rows=6.00 loops=1)
+                     QUERY PLAN                     
+----------------------------------------------------
+ Sort (actual rows=6 loops=1)
    Sort Key: v
    Sort Method: quicksort
-   ->  Seq Scan on pk_alter (actual rows=6.00 loops=1)
+   ->  Seq Scan on pk_alter (actual rows=6 loops=1)
          Filter: (ROW(k1, k2) < ROW(1, 2))
          Rows Removed by Filter: 6
 (6 rows)
@@ -2509,12 +2509,12 @@ HINT:  See https://github.com/yugabyte/yugabyte-db/issues/19860. Set 'ysql_suppr
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (c3, k1) < (93, 0) ORDER BY v;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Sort (actual rows=3.00 loops=1)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Sort (actual rows=3 loops=1)
    Sort Key: v
    Sort Method: quicksort
-   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=3.00 loops=1)
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=3 loops=1)
          Index Cond: (ROW(c3, k1) < ROW(93, 0))
 (5 rows)
 
@@ -2531,12 +2531,12 @@ SELECT * FROM pk_alter WHERE (c3, k1) < (93, 0) ORDER BY v;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (c3, k1) >= (99, 2) ORDER BY v;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Sort (actual rows=2.00 loops=1)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Sort (actual rows=2 loops=1)
    Sort Key: v
    Sort Method: quicksort
-   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=2.00 loops=1)
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=2 loops=1)
          Index Cond: (ROW(c3, k1) >= ROW(99, 2))
 (5 rows)
 
@@ -2561,12 +2561,12 @@ HINT:  See https://github.com/yugabyte/yugabyte-db/issues/19860. Set 'ysql_suppr
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k2, v) <= (1, 3, 10) ORDER BY v;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Sort (actual rows=7.00 loops=1)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Sort (actual rows=7 loops=1)
    Sort Key: v
    Sort Method: quicksort
-   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=7.00 loops=1)
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=7 loops=1)
          Index Cond: (ROW(k1, k2, v) <= ROW(1, 3, 10))
          Rows Removed by Index Recheck: 1
 (6 rows)
@@ -2588,12 +2588,12 @@ SELECT * FROM pk_alter WHERE (k1, k2, v) <= (1, 3, 10) ORDER BY v;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k2, v) > (1, 3, 10) ORDER BY v;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Sort (actual rows=5.00 loops=1)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Sort (actual rows=5 loops=1)
    Sort Key: v
    Sort Method: quicksort
-   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=5.00 loops=1)
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=5 loops=1)
          Index Cond: (ROW(k1, k2, v) > ROW(1, 3, 10))
          Rows Removed by Index Recheck: 3
 (6 rows)
@@ -2615,10 +2615,10 @@ SELECT * FROM pk_alter WHERE (k1, k2, v) > (1, 3, 10) ORDER BY v;
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k2) < (2, 0) AND (k1, k2) >= (1, 1) ORDER BY v;
                                    QUERY PLAN                                   
 --------------------------------------------------------------------------------
- Sort (actual rows=3.00 loops=1)
+ Sort (actual rows=3 loops=1)
    Sort Key: v
    Sort Method: quicksort
-   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=3.00 loops=1)
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=3 loops=1)
          Index Cond: ((ROW(k1, k2) < ROW(2, 0)) AND (ROW(k1, k2) >= ROW(1, 1)))
          Rows Removed by Index Recheck: 5
 (6 rows)
@@ -2636,12 +2636,12 @@ SELECT * FROM pk_alter WHERE (k1, k2) < (2, 0) AND (k1, k2) >= (1, 1) ORDER BY v
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE k2 > 1 AND (k1, k2, v) <= (1, 3, 10) ORDER BY v;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Sort (actual rows=4.00 loops=1)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Sort (actual rows=4 loops=1)
    Sort Key: v
    Sort Method: quicksort
-   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=4.00 loops=1)
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=4 loops=1)
          Index Cond: ((ROW(k1, k2, v) <= ROW(1, 3, 10)) AND (k2 > 1))
          Rows Removed by Index Recheck: 1
 (6 rows)
@@ -2662,12 +2662,12 @@ SELECT * FROM pk_alter WHERE k2 > 1 AND (k1, k2, v) <= (1, 3, 10) ORDER BY v;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE k1 = 1 AND (k2, v) < (3, 10) ORDER BY v;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Sort (actual rows=2.00 loops=1)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Sort (actual rows=2 loops=1)
    Sort Key: v
    Sort Method: quicksort
-   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=2.00 loops=1)
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=2 loops=1)
          Index Cond: ((k1 = 1) AND (ROW(k2, v) < ROW(3, 10)))
          Rows Removed by Index Recheck: 2
 (6 rows)
@@ -2692,12 +2692,12 @@ HINT:  See https://github.com/yugabyte/yugabyte-db/issues/19860. Set 'ysql_suppr
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k2, v) <= (1, 3, 10) ORDER BY v;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Sort (actual rows=7.00 loops=1)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Sort (actual rows=7 loops=1)
    Sort Key: v
    Sort Method: quicksort
-   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=7.00 loops=1)
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=7 loops=1)
          Index Cond: (ROW(k1, k2, v) <= ROW(1, 3, 10))
          Rows Removed by Index Recheck: 1
 (6 rows)
@@ -2719,12 +2719,12 @@ SELECT * FROM pk_alter WHERE (k1, k2, v) <= (1, 3, 10) ORDER BY v;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k2, v) > (1, 3, 10) ORDER BY v;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Sort (actual rows=5.00 loops=1)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Sort (actual rows=5 loops=1)
    Sort Key: v
    Sort Method: quicksort
-   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=5.00 loops=1)
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=5 loops=1)
          Index Cond: (ROW(k1, k2, v) > ROW(1, 3, 10))
          Rows Removed by Index Recheck: 3
 (6 rows)
@@ -2744,12 +2744,12 @@ SELECT * FROM pk_alter WHERE (k1, k2, v) > (1, 3, 10) ORDER BY v;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE k1 = 1 AND (k2, v) < (3, 10) ORDER BY v;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Sort (actual rows=2.00 loops=1)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Sort (actual rows=2 loops=1)
    Sort Key: v
    Sort Method: quicksort
-   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=2.00 loops=1)
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=2 loops=1)
          Index Cond: ((k1 = 1) AND (ROW(k2, v) < ROW(3, 10)))
          Rows Removed by Index Recheck: 2
 (6 rows)
@@ -2775,9 +2775,9 @@ HINT:  See https://github.com/yugabyte/yugabyte-db/issues/19860. Set 'ysql_suppr
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (v, v) < (3, 3) ORDER BY v;
-                              QUERY PLAN                               
------------------------------------------------------------------------
- Index Scan using pk_alter_pkey on pk_alter (actual rows=3.00 loops=1)
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Index Scan using pk_alter_pkey on pk_alter (actual rows=3 loops=1)
    Index Cond: (ROW(v, v) < ROW(3, 3))
 (2 rows)
 
@@ -2801,9 +2801,9 @@ INSERT INTO pk_alter SELECT i % 10, i, i FROM generate_series(1, 50) i;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (x, y) < (3, 3) ORDER BY x, y;
-                                 QUERY PLAN                                 
-----------------------------------------------------------------------------
- Index Scan using pk_alter_1_pkey on pk_alter_1 (actual rows=15.00 loops=1)
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Index Scan using pk_alter_1_pkey on pk_alter_1 (actual rows=15 loops=1)
    Index Cond: (ROW(x, y) < ROW(3, 3))
 (2 rows)
 
@@ -2840,12 +2840,12 @@ INSERT INTO sec_alter SELECT i % 5, i % 3, NULLIF(i % 4, 0), i FROM generate_ser
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) /*+ IndexScan(sec_alter sec_alter_cb) */ SELECT * FROM sec_alter WHERE (c, b) < (2, 1) ORDER BY v;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Sort (actual rows=4.00 loops=1)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Sort (actual rows=4 loops=1)
    Sort Key: v
    Sort Method: quicksort
-   ->  Index Scan using sec_alter_cb on sec_alter (actual rows=4.00 loops=1)
+   ->  Index Scan using sec_alter_cb on sec_alter (actual rows=4 loops=1)
          Index Cond: (ROW(c, b) < ROW(2, 1))
          Rows Removed by Index Recheck: 2
 (6 rows)
@@ -2864,17 +2864,16 @@ EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) /*+ IndexScan(sec_alter se
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) /*+ IndexOnlyScan(sec_alter sec_alter_cb) */ SELECT c, b FROM sec_alter WHERE (c, b) >= (2, 1) ORDER BY c, b;
-                                    QUERY PLAN                                    
-----------------------------------------------------------------------------------
- Incremental Sort (actual rows=5.00 loops=1)
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Sort (actual rows=5 loops=1)
    Sort Key: c, b
-   Presorted Key: c
-   Full-sort Groups: 1  Sort Method: quicksort
-   ->  Index Only Scan using sec_alter_cb on sec_alter (actual rows=5.00 loops=1)
+   Sort Method: quicksort
+   ->  Index Only Scan using sec_alter_cb on sec_alter (actual rows=5 loops=1)
          Index Cond: (ROW(c, b) >= ROW(2, 1))
          Rows Removed by Index Recheck: 1
          Heap Fetches: 0
-(8 rows)
+(7 rows)
 
 /*+ IndexOnlyScan(sec_alter sec_alter_cb) */ SELECT c, b FROM sec_alter WHERE (c, b) >= (2, 1) ORDER BY c, b;
  c | b 
