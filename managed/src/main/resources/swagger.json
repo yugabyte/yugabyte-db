@@ -1022,7 +1022,8 @@
             "DB_K8S_DATA_VOLUME_USAGE",
             "NODE_METRICS_COLLECTION_FAILURE",
             "HEALTH_CHECK_NOT_RUNNING",
-            "YBA_SCHEDULER_NOT_RUNNING"
+            "YBA_SCHEDULER_NOT_RUNNING",
+            "TSERVER_FOLLOWER_LAG"
           ],
           "type" : "string"
         },
@@ -1232,7 +1233,8 @@
             "DB_K8S_DATA_VOLUME_USAGE",
             "NODE_METRICS_COLLECTION_FAILURE",
             "HEALTH_CHECK_NOT_RUNNING",
-            "YBA_SCHEDULER_NOT_RUNNING"
+            "YBA_SCHEDULER_NOT_RUNNING",
+            "TSERVER_FOLLOWER_LAG"
           ],
           "type" : "string"
         },
@@ -1538,7 +1540,8 @@
             "DB_K8S_DATA_VOLUME_USAGE",
             "NODE_METRICS_COLLECTION_FAILURE",
             "HEALTH_CHECK_NOT_RUNNING",
-            "YBA_SCHEDULER_NOT_RUNNING"
+            "YBA_SCHEDULER_NOT_RUNNING",
+            "TSERVER_FOLLOWER_LAG"
           ],
           "type" : "string"
         },
