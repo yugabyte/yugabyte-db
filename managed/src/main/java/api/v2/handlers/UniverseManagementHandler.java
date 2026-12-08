@@ -365,6 +365,9 @@ public class UniverseManagementHandler extends ApiControllerUtils {
             .filter(c -> !c.getUuid().equals(primaryV2Cluster.getUuid()))
             .findAny()
             .isPresent();
+    boolean isPrimaryEdited =
+        universeEditSpec.getClusters().stream()
+            .anyMatch(c -> c.getUuid().equals(primaryV2Cluster.getUuid()));
     // map universeEditSpec to v1 universe details
     UniverseDefinitionTaskParams v1DefnParams =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toV1UniverseDefinitionTaskParamsFromEditSpec(
@@ -396,6 +399,15 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     Cluster primaryCluster = v1Params.getPrimaryCluster();
     for (Cluster readOnlyCluster : dbUniverse.getUniverseDetails().getReadOnlyClusters()) {
       UniverseCRUDHandler.validateConsistency(primaryCluster, readOnlyCluster);
+    }
+    // Since we are starting edit task directly instead of calling UniverseCRUDHandler,
+    // have to validate it here.
+    if (isPrimaryEdited) {
+      PlacementInfoUtil.validateNoZoneDuplicates(primaryCluster.getOverallPlacement());
+    }
+    if (isRREdited && !v1Params.getReadOnlyClusters().isEmpty()) {
+      PlacementInfoUtil.validateNoZoneDuplicates(
+          v1Params.getReadOnlyClusters().get(0).getOverallPlacement());
     }
     // dbUniverse.getUniverseDetails() was the MapStruct @MappingTarget above, so it already holds
     // the request. Validate against the snapshot taken before that mapping.
