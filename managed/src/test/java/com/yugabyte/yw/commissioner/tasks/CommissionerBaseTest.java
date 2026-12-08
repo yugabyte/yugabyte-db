@@ -41,6 +41,7 @@ import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.CallHome;
 import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.Common;
+import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.DefaultExecutorServiceProvider;
 import com.yugabyte.yw.commissioner.ExecutorServiceProvider;
 import com.yugabyte.yw.commissioner.TaskExecutor;
@@ -67,6 +68,7 @@ import com.yugabyte.yw.common.NodeAgentClient;
 import com.yugabyte.yw.common.NodeAgentManager;
 import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.NodeUIApiHelper;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.NodeUniverseManager;
 import com.yugabyte.yw.common.PlatformExecutorFactory;
 import com.yugabyte.yw.common.PlatformGuiceApplicationBaseTest;
@@ -82,12 +84,14 @@ import com.yugabyte.yw.common.SoftwareUpgradeHelper;
 import com.yugabyte.yw.common.SwamperHelper;
 import com.yugabyte.yw.common.TableManager;
 import com.yugabyte.yw.common.TableManagerYb;
+import com.yugabyte.yw.common.TestHelper;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.YcqlQueryExecutor;
 import com.yugabyte.yw.common.YsqlQueryExecutor;
 import com.yugabyte.yw.common.alerts.AlertConfigurationService;
 import com.yugabyte.yw.common.alerts.AlertDefinitionService;
 import com.yugabyte.yw.common.alerts.AlertService;
+import com.yugabyte.yw.common.audit.AuditService;
 import com.yugabyte.yw.common.backuprestore.BackupHelper;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
@@ -119,6 +123,7 @@ import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.CustomerTask.TargetType;
 import com.yugabyte.yw.models.NodeAgent;
 import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.ProviderDetails;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.RuntimeConfigEntry;
 import com.yugabyte.yw.models.TaskInfo;
@@ -126,12 +131,14 @@ import com.yugabyte.yw.models.TaskInfo.State;
 import com.yugabyte.yw.models.TelemetryProvider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.YugawareProperty;
+import com.yugabyte.yw.models.helpers.CrossCloudFederationTarget;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.KnownAlertLabels;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.exporters.metrics.MetricsExportConfig;
 import com.yugabyte.yw.models.helpers.exporters.metrics.UniverseMetricsExporterConfig;
+import com.yugabyte.yw.models.helpers.provider.AWSCloudInfo;
 import com.yugabyte.yw.models.helpers.telemetry.DataDogConfig;
 import com.yugabyte.yw.models.helpers.telemetry.ProviderType;
 import io.prometheus.metrics.core.metrics.Gauge;
@@ -172,11 +179,16 @@ import org.pac4j.core.context.session.SessionStore;
 import org.pac4j.play.CallbackController;
 import org.pac4j.play.store.PlayCacheSessionStore;
 import org.slf4j.LoggerFactory;
+import org.yb.WireProtocol.AppStatusPB;
+import org.yb.WireProtocol.AppStatusPB.ErrorCode;
 import org.yb.client.AreNodesSafeToTakeDownResponse;
 import org.yb.client.GetMasterClusterConfigResponse;
 import org.yb.client.ListLiveTabletServersResponse;
+import org.yb.client.PromoteAutoFlagsResponse;
 import org.yb.client.YBClientApi;
 import org.yb.master.CatalogEntityInfo;
+import org.yb.master.MasterClusterOuterClass.PromoteAutoFlagsResponsePB;
+import org.yb.master.MasterTypes.MasterErrorPB;
 import org.yb.util.TabletServerInfo;
 import play.Application;
 import play.Environment;
@@ -196,7 +208,7 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
   protected ConfigHelper mockConfigHelper = mock(ConfigHelper.class);
   protected AWSInitializer mockAWSInitializer = mock(AWSInitializer.class);
   protected GCPInitializer mockGCPInitializer = mock(GCPInitializer.class);
-  protected YBClientService mockYBClient = mock(YBClientService.class);
+  protected YBClientService mockYBClient = TestHelper.mockYBClientService();
   protected NodeManager mockNodeManager = mock(NodeManager.class);
   protected DnsManager mockDnsManager = mock(DnsManager.class);
   protected TableManager mockTableManager = mock(TableManager.class);
@@ -280,6 +292,50 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
   protected Histogram capacityReservationHistogram;
   protected CapacityReservationMetrics reservationMetrics =
       Mockito.mock(CapacityReservationMetrics.class);
+
+  /** An upgraded node-agent, as the OTEL install payload requires. */
+  protected static NodeAgent upgradedNodeAgent(String ip) {
+    NodeAgent nodeAgent = new NodeAgent();
+    nodeAgent.setUuid(UUID.randomUUID());
+    nodeAgent.setIp(ip);
+    nodeAgent.setVersion(Util.getYbaVersion());
+    return nodeAgent;
+  }
+
+  /** Gives defaultProvider (AWS) a GCS federation target and marks the universe configured. */
+  protected Universe enableFederatedIam(Universe universe) {
+    if (defaultProvider.getDetails().getCloudInfo() == null) {
+      defaultProvider.getDetails().setCloudInfo(new ProviderDetails.CloudInfo());
+    }
+    if (defaultProvider.getDetails().getCloudInfo().aws == null) {
+      defaultProvider.getDetails().getCloudInfo().aws = new AWSCloudInfo();
+    }
+    defaultProvider.getDetails().getCloudInfo().aws.enableFederatedIam = true;
+    defaultProvider.getDetails().getCloudInfo().aws.crossCloudFederationTargets =
+        Collections.singletonList(
+            CrossCloudFederationTarget.of(
+                CloudType.gcp,
+                "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p"
+                    + "/providers/aws",
+                null));
+    defaultProvider.save();
+    return Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> u.getUniverseDetails().getPrimaryCluster().userIntent.setFederationConfigured(true));
+  }
+
+  /** The sorted names of the nodes a task ran ManageCloudFederation on. */
+  protected static List<String> federatedNodeNames(TaskInfo taskInfo) {
+    return taskInfo.getSubTasks().stream()
+        .filter(t -> t.getTaskType() == TaskType.ManageCloudFederation)
+        .map(t -> t.getTaskParams().get("nodeName").asText())
+        .sorted()
+        .collect(Collectors.toList());
+  }
+
+  protected static List<String> sortedNodeNames(Collection<NodeDetails> nodes) {
+    return nodes.stream().map(n -> n.nodeName).sorted().collect(Collectors.toList());
+  }
 
   @Before
   public void setUpBase() {
@@ -398,9 +454,13 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
     when(mockBaseTaskDependencies.getNodeUniverseManager()).thenReturn(mockNodeUniverseManager);
     lenient().when(mockKubernetesManagerFactory.getManager()).thenReturn(mockKubernetesManager);
     when(mockBaseTaskDependencies.getNodeAgentClient()).thenReturn(mockNodeAgentClient);
+    lenient()
+        .when(mockNodeAgentClient.getAndUpgradeOrThrow(anyString()))
+        .thenAnswer(inv -> upgradedNodeAgent(inv.getArgument(0)));
     when(mockBaseTaskDependencies.getImageBundleUtil()).thenReturn(imageBundleUtil);
     when(mockBaseTaskDependencies.getRestoreManagerYb()).thenReturn(restoreManagerYb);
     when(mockBaseTaskDependencies.getAutoFlagUtil()).thenReturn(mockAutoFlagUtil);
+    when(mockBaseTaskDependencies.getAuditService()).thenReturn(mock(AuditService.class));
     releaseMetadata =
         ReleaseManager.ReleaseMetadata.create("1.0.0.0-b1").withFilePath("/fakedb-x86_64.tar.gz");
     ybcReleaseMetadata =
@@ -413,10 +473,12 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
         .thenReturn(ybcReleaseMetadata);
     ShellResponse response = ShellResponse.create(0, "Command output: Linux x86_64");
     lenient()
-        .when(mockNodeUniverseManager.runCommand(any(), any(), anyList(), any()))
+        .when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList()))
         .thenReturn(response);
     lenient()
-        .when(mockNodeUniverseManager.runCommand(any(), any(), anyList(), any(), anyBoolean()))
+        .when(
+            mockNodeUniverseManager.runCommand(
+                any(NodeUniverseContext.class), anyList(), anyBoolean()))
         .thenReturn(response);
     lenient().when(mockNodeAgentManager.getSoftwareVersion()).thenReturn("2.25.1.0-PRE_RELEASE");
     NodeAgentManager.InstallerFiles.InstallerFilesBuilder builder =
@@ -1149,7 +1211,7 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
     shellResponse2.message = "Command output:\\nLocale is present";
     shellResponse2.code = 0;
     lenient()
-        .when(mockNodeUniverseManager.runCommand(any(), any(), eq(command), any()))
+        .when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), eq(command)))
         .thenReturn(shellResponse2);
   }
 
@@ -1163,40 +1225,53 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
     lenient()
         .when(
             mockNodeUniverseManager.runCommand(
-                any(),
-                any(),
+                any(NodeUniverseContext.class),
                 ArgumentMatchers.<List<String>>argThat(
                     cmd ->
                         cmd != null
                             && !cmd.isEmpty()
                             && "bash".equals(cmd.get(0))
                             && cmd.stream()
-                                .anyMatch(arg -> arg != null && arg.contains("python3"))),
-                any()))
+                                .anyMatch(arg -> arg != null && arg.contains("python3")))))
         .thenReturn(response);
   }
 
   protected void mockClockSyncResponse(NodeUniverseManager nodeUniverseManager) {
-    when(mockNodeUniverseManager.runCommand(any(), any(), any()))
-        .thenReturn(
-            ShellResponse.create(0, ShellResponse.RUN_COMMAND_OUTPUT_PREFIX + "/usr/bin/chronyc"))
-        .thenReturn(
-            ShellResponse.create(
-                ShellResponse.ERROR_CODE_SUCCESS,
-                ShellResponse.RUN_COMMAND_OUTPUT_PREFIX
-                    + "Reference ID    : A9FEA9FE (metadata.google.internal)\n"
-                    + "    Stratum         : 3\n"
-                    + "    Ref time (UTC)  : Mon Jun 12 16:18:24 2023\n"
-                    + "    System time     : 0.000000003 seconds slow of NTP time\n"
-                    + "    Last offset     : +0.000019514 seconds\n"
-                    + "    RMS offset      : 0.000011283 seconds\n"
-                    + "    Frequency       : 99.154 ppm slow\n"
-                    + "    Residual freq   : +0.009 ppm\n"
-                    + "    Skew            : 0.106 ppm\n"
-                    + "    Root delay      : 0.000162946 seconds\n"
-                    + "    Root dispersion : 0.000101734 seconds\n"
-                    + "    Update interval : 32.3 seconds\n"
-                    + "    Leap status     : Normal"));
+    ShellResponse chronycPresent =
+        ShellResponse.create(0, ShellResponse.RUN_COMMAND_OUTPUT_PREFIX + "/usr/bin/chronyc");
+    ShellResponse chronycTracking =
+        ShellResponse.create(
+            ShellResponse.ERROR_CODE_SUCCESS,
+            ShellResponse.RUN_COMMAND_OUTPUT_PREFIX
+                + "Reference ID    : A9FEA9FE (metadata.google.internal)\n"
+                + "    Stratum         : 3\n"
+                + "    Ref time (UTC)  : Mon Jun 12 16:18:24 2023\n"
+                + "    System time     : 0.000000003 seconds slow of NTP time\n"
+                + "    Last offset     : +0.000019514 seconds\n"
+                + "    RMS offset      : 0.000011283 seconds\n"
+                + "    Frequency       : 99.154 ppm slow\n"
+                + "    Residual freq   : +0.009 ppm\n"
+                + "    Skew            : 0.106 ppm\n"
+                + "    Root delay      : 0.000162946 seconds\n"
+                + "    Root dispersion : 0.000101734 seconds\n"
+                + "    Update interval : 32.3 seconds\n"
+                + "    Leap status     : Normal");
+    // Only chronyc commands. A blanket stub would also answer uname -sm, which SetupYNP parses
+    // as the node OS.
+    lenient()
+        .when(
+            nodeUniverseManager.runCommand(
+                any(NodeUniverseContext.class),
+                ArgumentMatchers.<List<String>>argThat(
+                    cmd -> cmd != null && cmd.stream().anyMatch(arg -> "chronyc".equals(arg)))))
+        .thenAnswer(
+            inv -> {
+              List<String> cmd = inv.getArgument(1);
+              if (cmd.contains("tracking")) {
+                return chronycTracking;
+              }
+              return chronycPresent;
+            });
   }
 
   protected void setMockLiveTabletServers(YBClientApi mockClient, Universe universe) {
@@ -1676,5 +1751,22 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
 
   Map<String, String> toLabelMap(Labels labels) {
     return labels.stream().collect(Collectors.toMap(Label::getName, Label::getValue));
+  }
+
+  protected static final String TSERVERS_NOT_UPGRADED_MESSAGE =
+      "Cannot promote AutoFlags before all yb-tservers have been upgraded to the current version";
+
+  protected static PromoteAutoFlagsResponse promoteAutoFlagsErrorResponse(
+      ErrorCode code, String message) {
+    return new PromoteAutoFlagsResponse(
+        0,
+        "uuid",
+        PromoteAutoFlagsResponsePB.newBuilder()
+            .setError(
+                MasterErrorPB.newBuilder()
+                    .setStatus(AppStatusPB.newBuilder().setCode(code).setMessage(message).build())
+                    .setCode(MasterErrorPB.Code.UNKNOWN_ERROR)
+                    .build())
+            .build());
   }
 }

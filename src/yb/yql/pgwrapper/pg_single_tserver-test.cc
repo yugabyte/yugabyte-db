@@ -18,18 +18,33 @@
 
 #include "yb/consensus/log.h"
 
+#include "yb/docdb/consensus_frontier.h"
+
+#include "yb/gutil/strings/escaping.h"
 #include "yb/gutil/strings/split.h"
 
+#include "yb/rocksdb/db.h"
+
+#include "yb/rpc/local_call.h"
+#include "yb/rpc/messenger.h"
+#include "yb/rpc/rpc_context.h"
+#include "yb/rpc/rpc_controller.h"
+
 #include "yb/tablet/tablet.h"
+#include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_peer.h"
 #include "yb/tablet/transaction_participant.h"
 
 #include "yb/tserver/mini_tablet_server.h"
 #include "yb/tserver/tablet_server.h"
+#include "yb/tserver/tablet_service.h"
+#include "yb/tserver/tserver.messages.h"
 #include "yb/tserver/ts_tablet_manager.h"
+#include "yb/tserver/tserver_service.proxy.h"
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/countdown_latch.h"
+#include "yb/util/errno.h"
 #include "yb/util/hdr_histogram.h"
 #include "yb/util/logging_test_util.h"
 #include "yb/util/metrics_writer.h"
@@ -37,13 +52,16 @@
 #include "yb/util/random_util.h"
 #include "yb/util/range.h"
 #include "yb/util/status_format.h"
+#include "yb/util/stol_utils.h"
 #include "yb/util/stopwatch.h"
 #include "yb/util/string_case.h"
 #include "yb/util/string_util.h"
+#include "yb/util/sync_point.h"
 #include "yb/util/test_thread_holder.h"
 #include "yb/util/to_stream.h"
 
 #include "yb/yql/pggate/pggate_flags.h"
+#include "yb/yql/pggate/util/pg_wire.h"
 
 #include "yb/yql/pgwrapper/pg_mini_test_base.h"
 #include "yb/yql/pgwrapper/pg_test_utils.h"
@@ -55,8 +73,9 @@ DECLARE_bool(never_fsync);
 DECLARE_bool(rocksdb_use_logging_iterator);
 DECLARE_bool(TEST_disable_flush_on_shutdown);
 DECLARE_bool(TEST_skip_applying_truncate);
-DECLARE_bool(TEST_store_apply_state_without_apply_op_id);
+DECLARE_bool(TEST_store_apply_state_without_apply_op_id_and_log_ht);
 DECLARE_bool(use_fast_backward_scan);
+DECLARE_bool(ysql_catalog_preload_additional_tables);
 DECLARE_bool(ysql_enable_auto_analyze);
 DECLARE_bool(ysql_enable_packed_row_for_colocated_table);
 DECLARE_bool(ysql_enable_packed_row);
@@ -64,6 +83,7 @@ DECLARE_bool(ysql_use_packed_row_v2);
 DECLARE_bool(ysql_use_packed_row_v2);
 DECLARE_bool(ysql_yb_enable_alter_table_rewrite);
 DECLARE_double(TEST_transaction_ignore_applying_probability);
+DECLARE_int32(master_max_concurrent_ysql_catalog_prefetches);
 DECLARE_int32(max_prevs_to_avoid_seek);
 DECLARE_bool(rocksdb_disable_compactions);
 DECLARE_int32(rocksdb_level0_file_num_compaction_trigger);
@@ -85,6 +105,15 @@ METRIC_DECLARE_histogram(handler_latency_yb_tserver_TabletServerService_Write);
 METRIC_DECLARE_entity(table);
 
 DEFINE_RUNTIME_int32(TEST_scan_reads, 3, "Number of reads in scan tests");
+DEFINE_test_flag(int32, direct_read_threads, 4, "Threads in DirectReadBenchmark.");
+DEFINE_test_flag(string, direct_read_cpus, "",
+    "CPUs for DirectReadBenchmark threads, e.g. 0-3 or 0,4,8,12. Thread i is pinned to the i-th "
+    "CPU of the list, modulo its size. Empty means no pinning. Linux only.");
+DEFINE_test_flag(int32, direct_read_seconds, 10, "Duration of DirectReadBenchmark.");
+DEFINE_test_flag(int32, direct_read_retention_pause_us, 0,
+    "If not zero, a DirectReadBenchmark thread calls GetRetentionDirective on the tablet in a "
+    "loop, pausing this long between calls, or not at all if negative.");
+DECLARE_bool(TEST_enable_sync_points);
 DECLARE_bool(skip_prefix_locks);
 DECLARE_bool(docdb_ht_filter_conflict_with_committed);
 
@@ -380,6 +409,202 @@ TEST_F_EX(PgSingleTServerTest, SmallRead, PgMiniBigPrefetchTest) {
   constexpr int kReads = 1;
 
   Run(kRows, kBlockSize, kReads);
+}
+
+namespace {
+
+Result<std::vector<int>> ParseCpuList(const std::string& str) {
+  std::vector<int> result;
+  for (const auto& part : StringSplit(str, ',')) {
+    if (part.empty()) {
+      continue;
+    }
+    auto dash = part.find('-');
+    auto first = VERIFY_RESULT(CheckedStoi(part.substr(0, dash)));
+    auto last = dash == std::string::npos
+        ? first : VERIFY_RESULT(CheckedStoi(part.substr(dash + 1)));
+    for (auto cpu = first; cpu <= last; ++cpu) {
+      result.push_back(cpu);
+    }
+  }
+  return result;
+}
+
+Status PinCurrentThread(int cpu) {
+#ifdef __linux__
+  SCHECK_BOUNDS(cpu, 0, CPU_SETSIZE - 1, InvalidArgument, "CPU out of range");
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  CPU_SET(cpu, &set);
+  if (sched_setaffinity(0, sizeof(set), &set) != 0) {
+    return STATUS_FROM_ERRNO(Format("Pin to CPU $0", cpu), errno);
+  }
+#endif
+  return Status::OK();
+}
+
+// Serves the read the way a local RPC call would, but on the calling thread.
+Status DirectRead(
+    tserver::TabletServiceImpl& service, rpc::Messenger& messenger,
+    const tserver::ReadRequestMsg& req) {
+  static const rpc::RemoteMethod kReadMethod("yb.tserver.TabletServerService", "Read");
+  ThreadSafeArena arena;
+  auto& resp = *arena.NewArenaObject<tserver::ReadResponseMsg>();
+  rpc::RpcController controller;
+  controller.set_timeout(10s);
+  std::atomic<bool> done{false};
+  auto call = std::make_shared<rpc::LocalOutboundCall>(
+      kReadMethod, /* outbound_call_metrics= */ nullptr, rpc::AnyMessagePtr(&resp), &controller,
+      messenger.rpc_metrics(), [&done] { done.store(true, std::memory_order_release); },
+      /* callback_thread_pool= */ nullptr);
+  RETURN_NOT_OK(call->SetRequestParam(
+      rpc::AnyMessageConstPtr(&req), /* sidecars= */ nullptr, /* mem_tracker= */ nullptr));
+  call->SetQueued();
+  [[maybe_unused]] auto sent = call->SetSent();
+  rpc::RpcContext context(call->CreateLocalInboundCall(
+      /* call_state_listener_factory= */ nullptr, /* buffers_holder= */ nullptr));
+  service.Read(&req, &resp, std::move(context));
+  while (!done.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  if (resp.has_error()) {
+    return STATUS_FORMAT(RuntimeError, "Read failed: $0", resp.error().ShortDebugString());
+  }
+  // An RPC-level failure responds without filling the response.
+  SCHECK_EQ(resp.pgsql_batch().size(), 1U, RuntimeError, "Read failed at RPC level");
+  return Status::OK();
+}
+
+void SetReadKey(tserver::ReadRequestMsg& req, Slice key) {
+  auto& batch = req.mutable_pgsql_batch()->front();
+  batch.mutable_ybctid_column_value()->mutable_value()->ref_binary_value(key);
+  batch.mutable_batch_arguments()->front().mutable_ybctid()->mutable_value()
+      ->ref_binary_value(key);
+}
+
+} // namespace
+
+// Point reads that call TabletServiceImpl::Read directly from the benchmark threads, without
+// Postgres, the RPC layer or thread pools, so that per-read shared state in the tserver dominates.
+TEST_F(PgSingleTServerTest, DirectReadBenchmark) {
+  constexpr int kRows = RegularBuildVsDebugVsSanitizers(100000, 10000, 1000);
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE kv (k INT, v INT, PRIMARY KEY (k HASH)) SPLIT INTO 1 TABLETS"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO kv SELECT i, i FROM generate_series(1, $0) i", kRows));
+  ASSERT_OK(cluster_->FlushTablets());
+  auto table_id = ASSERT_RESULT(GetTableIDFromTableName("kv"));
+
+  tserver::ReadRequestPB captured;
+  {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_sync_points) = true;
+    SyncPointScope sync_point;
+    sync_point->SetCallBack("TabletServiceImpl::Read", [&captured, &table_id](void* arg) {
+      auto& req = *static_cast<tserver::ReadRequestMsg*>(arg);
+      if (!req.pgsql_batch().empty() && req.pgsql_batch().front().table_id() == table_id) {
+        req.ToGoogleProtobuf(&captured);
+      }
+    });
+    sync_point->EnableProcessing();
+    ASSERT_OK(conn.Fetch("SELECT v FROM kv WHERE k = 1"));
+  }
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_sync_points) = false;
+  ASSERT_EQ(captured.pgsql_batch_size(), 1) << captured.ShortDebugString();
+  // The benchmark threads replace the key in the ybctid batch argument.
+  ASSERT_EQ(captured.pgsql_batch(0).batch_arguments_size(), 1) << captured.ShortDebugString();
+  ASSERT_TRUE(captured.pgsql_batch(0).has_ybctid_column_value()) << captured.ShortDebugString();
+  LOG(INFO) << "Captured read: " << captured.ShortDebugString();
+
+  auto* server = cluster_->mini_tablet_server(0)->server();
+  auto service = server->TEST_GetTabletServerService();
+  ASSERT_NE(service, nullptr);
+  auto& messenger = *server->messenger();
+
+  std::vector<std::string> keys;
+  for (const auto& hex : ASSERT_RESULT(conn.FetchRows<std::string>(
+           "SELECT encode(ybctid, 'hex') FROM kv"))) {
+    keys.push_back(a2b_hex(hex));
+  }
+  ASSERT_EQ(keys.size(), kRows);
+
+  // A replayed read keeps the captured hash code, so check over RPC that other keys still find
+  // their rows. The row count leads the rows sidecar.
+  auto proxy = cluster_->GetTServerProxy<tserver::TabletServerServiceProxy>(0);
+  for (const auto& key : {keys.front(), keys.back()}) {
+    ThreadSafeArena arena;
+    tserver::ReadRequestMsg req(&arena, captured);
+    SetReadKey(req, key);
+    tserver::ReadRequestPB req_pb;
+    req.ToGoogleProtobuf(&req_pb);
+    tserver::ReadResponsePB resp;
+    rpc::RpcController controller;
+    controller.set_timeout(10s);
+    ASSERT_OK(proxy.Read(req_pb, &resp, &controller));
+    ASSERT_FALSE(resp.has_error()) << resp.ShortDebugString();
+    ASSERT_EQ(resp.pgsql_batch_size(), 1) << resp.ShortDebugString();
+    auto rows_data = ASSERT_RESULT(
+        controller.ExtractSidecar(resp.pgsql_batch(0).rows_data_sidecar()));
+    auto cursor = rows_data.AsSlice();
+    ASSERT_EQ(ASSERT_RESULT(pggate::PgWire::CheckedReadNumber<int64_t>(&cursor)), 1);
+  }
+
+  auto cpus = ASSERT_RESULT(ParseCpuList(FLAGS_TEST_direct_read_cpus));
+  std::atomic<size_t> total_reads{0};
+  std::atomic<size_t> failed_reads{0};
+  TestThreadHolder thread_holder;
+  auto& stop = thread_holder.stop_flag();
+  for (int i = 0; i != FLAGS_TEST_direct_read_threads; ++i) {
+    thread_holder.AddThreadFunctor(
+        [i, &cpus, &captured, &keys, &stop, &total_reads, &failed_reads, &service, &messenger] {
+      if (!cpus.empty()) {
+        ASSERT_OK(PinCurrentThread(cpus[i % cpus.size()]));
+      }
+      ThreadSafeArena arena;
+      tserver::ReadRequestMsg req(&arena, captured);
+      std::minstd_rand rng(i + 1);
+      size_t reads = 0;
+      while (!stop.load(std::memory_order_acquire)) {
+        SetReadKey(req, keys[rng() % keys.size()]);
+        auto status = DirectRead(*service, messenger, req);
+        if (!status.ok()) {
+          if (failed_reads.fetch_add(1) == 0) {
+            LOG(WARNING) << "Read failed: " << status;
+          }
+        }
+        ++reads;
+      }
+      total_reads += reads;
+    });
+  }
+  std::atomic<size_t> retention_calls{0};
+  if (FLAGS_TEST_direct_read_retention_pause_us != 0) {
+    tablet::TabletPtr tablet;
+    for (const auto& peer : ListTabletPeers(cluster_.get(), ListPeersFilter::kAll)) {
+      if (peer->tablet_metadata()->table_id() == table_id) {
+        tablet = ASSERT_RESULT(peer->shared_tablet());
+      }
+    }
+    ASSERT_NE(tablet, nullptr);
+    thread_holder.AddThreadFunctor([tablet, &stop, &retention_calls] {
+      auto pause = std::chrono::microseconds(FLAGS_TEST_direct_read_retention_pause_us);
+      while (!stop.load(std::memory_order_acquire)) {
+        tablet->RetentionPolicy()->GetRetentionDirective();
+        ++retention_calls;
+        if (pause.count() > 0) {
+          std::this_thread::sleep_for(pause);
+        }
+      }
+    });
+  }
+  auto duration = MonoDelta::FromSeconds(FLAGS_TEST_direct_read_seconds);
+  thread_holder.WaitAndStop(duration.ToSteadyDuration());
+  LOG(INFO) << "Direct reads: threads=" << FLAGS_TEST_direct_read_threads
+            << " cpus=" << FLAGS_TEST_direct_read_cpus
+            << " reads/s=" << total_reads.load() / duration.ToSeconds()
+            << " retention_calls/s=" << retention_calls.load() / duration.ToSeconds()
+            << " failed=" << failed_reads.load();
+  ASSERT_EQ(failed_reads.load(), 0);
 }
 
 namespace {
@@ -2332,8 +2557,8 @@ TEST_F(PgSingleTServerTest, ApplyLargeTransactionAfterRestartWithoutFlush) {
   ASSERT_EQ(sum, -kNumRows * (kNumRows + 1) / 2);
 }
 
-// Older releases stored the apply state of a large transaction without its apply op id. A tserver
-// that finds such a state on restart must resume and complete the apply.
+// Older releases stored the apply state of a large transaction without its apply op id and log
+// hybrid time. A tserver that finds such a state on restart must resume and complete the apply.
 TEST_F(PgSingleTServerTest, ApplyLargeTransactionAfterRestartWithoutStoredApplyOpId) {
   constexpr int kApplyBatchRecords = 10;
   constexpr int kNumRows = 50;
@@ -2346,7 +2571,7 @@ TEST_F(PgSingleTServerTest, ApplyLargeTransactionAfterRestartWithoutStoredApplyO
   auto tablet = ASSERT_RESULT(peers.front()->shared_tablet());
 
   // Apply only the first batch, and store the apply state for the rest the way older releases did.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_store_apply_state_without_apply_op_id) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_store_apply_state_without_apply_op_id_and_log_ht) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_and_skip_apply_intents_task_loop_ms) = 10;
   ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
   ASSERT_OK(conn.ExecuteFormat(
@@ -2357,7 +2582,7 @@ TEST_F(PgSingleTServerTest, ApplyLargeTransactionAfterRestartWithoutStoredApplyO
     return VERIFY_RESULT(tablet->TEST_CountDBRecords(docdb::StorageDbType::kRegular)) >
            static_cast<size_t>(kApplyBatchRecords);
   }, 10s * kTimeMultiplier, "First apply batch"));
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_store_apply_state_without_apply_op_id) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_store_apply_state_without_apply_op_id_and_log_ht) = false;
   const auto tablet_id = tablet->tablet_id();
   peers.clear();
   tablet.reset();
@@ -2376,6 +2601,17 @@ TEST_F(PgSingleTServerTest, ApplyLargeTransactionAfterRestartWithoutStoredApplyO
   // Make the finished apply durable, then restart without flushing: the later row must come back
   // from the WAL, and the loader must find no pending apply.
   ASSERT_OK(cluster_->FlushTablets());
+  // Without log hybrid time, the resumed apply must still give the regular DB files a valid largest
+  // hybrid time.
+  peers = ASSERT_RESULT(ListTabletPeersForTableName(cluster_.get(), "test"));
+  tablet = ASSERT_RESULT(peers.front()->shared_tablet());
+  for (const auto& file : tablet->regular_db()->GetLiveFilesMetaData()) {
+    ASSERT_TRUE(file.largest.user_frontier) << file.ToString();
+    auto ht = down_cast<docdb::ConsensusFrontier&>(*file.largest.user_frontier).hybrid_time();
+    ASSERT_TRUE(ht.is_valid()) << file.ToString();
+  }
+  peers.clear();
+  tablet.reset();
   conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.ExecuteFormat("INSERT INTO test VALUES ($0, $1)", kNumRows + 2, -(kNumRows + 2)));
   StringWaiterLogSink pending_applies_sink("pending applies");
@@ -2404,9 +2640,24 @@ class PgSmallRpcWorkersTest : public PgSingleTServerTest {
 
     PgSingleTServerTest::SetUp();
   }
+
+  void TestManyYsqlConnections();
 };
 
-TEST_F_EX(PgSingleTServerTest, ManyYsqlConnections, PgSmallRpcWorkersTest) {
+// Reproduces the pile-up behind issue #36104: preloading gives each connection a large catalog
+// read and a prefetch limit of one serializes those reads, so the connections are released
+// together and reach the rest of startup at the same instant with few RPC workers to serve them.
+class PgThrottledCatalogPrefetchTest : public PgSmallRpcWorkersTest {
+ protected:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_catalog_preload_additional_tables) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_master_max_concurrent_ysql_catalog_prefetches) = 1;
+
+    PgSmallRpcWorkersTest::SetUp();
+  }
+};
+
+void PgSmallRpcWorkersTest::TestManyYsqlConnections() {
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("CREATE TABLE test (key BIGINT PRIMARY KEY, value BIGINT)"));
   // The version increment is used to make sure that all the new connections which will be created
@@ -2441,6 +2692,15 @@ TEST_F_EX(PgSingleTServerTest, ManyYsqlConnections, PgSmallRpcWorkersTest) {
     ASSERT_OK(conn.Execute("ALTER TABLE test DROP COLUMN v2"));
     std::this_thread::sleep_for(1s);
   }
+}
+
+TEST_F_EX(PgSingleTServerTest, ManyYsqlConnections, PgSmallRpcWorkersTest) {
+  TestManyYsqlConnections();
+}
+
+TEST_F_EX(PgSingleTServerTest, ManyYsqlConnectionsWithThrottledCatalogPrefetch,
+          PgThrottledCatalogPrefetchTest) {
+  TestManyYsqlConnections();
 }
 
 TEST_F(PgSingleTServerTest, IterKeyInvalidationDuringBackwardScan) {

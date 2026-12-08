@@ -56,8 +56,9 @@ class PgSessionGuard;
 
 #define PG_CLIENT_SESSION_METHODS \
     (AlterDatabase) \
+    (AlterPublicationAddTables) \
     (AlterTable) \
-    (BackfillIndex) \
+    (StartTableBackfill) \
     (CreateDatabase) \
     (CreateReplicationSlot) \
     (CreateTable) \
@@ -68,6 +69,7 @@ class PgSessionGuard;
     (DropTablegroup) \
     (FetchData) \
     (RollbackToSubTransaction) \
+    (RestartTransactionForRetry) \
     (TruncateTable) \
     (WaitForBackendsCatalogVersion) \
     (AcquireAdvisoryLock) \
@@ -90,6 +92,7 @@ class PgSessionGuard;
 // If such method responds with error Status, it will be handled by the upper layer that will fill
 // response with error status and call context.RespondSuccess.
 #define PG_CLIENT_SESSION_ASYNC_METHODS \
+    (BackfillIndex) \
     (FinishTransaction) \
     /**/
 
@@ -131,6 +134,7 @@ struct PgClientSessionContext {
   const std::string& instance_uuid;
   docdb::ObjectLockOwnerRegistry* lock_owner_registry;
   const TransactionManagerProvider transaction_manager_provider;
+  const TabletServerIf& tablet_server;
 #ifdef __linux__
   TServerCgroupManager* cgroup_manager;
 #endif
@@ -146,6 +150,7 @@ class PgClientSession final {
   using SharedThisSource = std::shared_ptr<void>;
 
  public:
+  class Impl;
   using TransactionBuilder = std::function<client::YBTransactionPtr(
       IsDDL, TransactionFullLocality, CoarseTimePoint, client::ForceCreateTransaction)>;
 
@@ -236,7 +241,6 @@ BOOST_PP_SEQ_FOR_EACH(
   #undef PG_CLIENT_SESSION_METHOD_DECLARE_IMPL
 
  private:
-  class Impl;
   std::unique_ptr<Impl> impl_;
 };
 

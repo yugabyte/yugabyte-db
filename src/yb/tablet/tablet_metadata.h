@@ -32,6 +32,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -133,6 +134,9 @@ struct TableInfo {
   // See TableInfoPB::vector_index_deactivated_ht. Invalid while the vector index is active.
   HybridTime vector_index_deactivated_ht;
 
+  // See TableInfoPB::vector_reverse_mapping_repair_pending.
+  bool vector_reverse_mapping_repair_pending = false;
+
   // Public ctor with private argument to allow std::make_shared, but prevent public usage.
   TableInfo(const std::string& log_prefix,
             TableType table_type,
@@ -215,6 +219,8 @@ struct TableInfo {
   static TableInfoPtr TEST_Create(Args&&... args) {
     return TEST_CreateWithLogPrefix("TEST: ", std::forward<Args>(args)...);
   }
+
+  void EraseDeletedColumnsInSchema();
 
  private:
   Status DoLoadFromPB(Primary primary, const TableInfoPB& pb);
@@ -381,6 +387,10 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
   Result<TableInfoPtr> GetTableInfo(TableIdView table_id) const;
   Result<TableInfoPtr> GetTableInfoUnlocked(TableIdView table_id) const REQUIRES(data_mutex_);
 
+  // Unlike GetTableInfo, cheap when the table is missing: debug builds format all tables into the
+  // NotFound status.
+  bool HasTable(const TableId& table_id) const EXCLUDES(data_mutex_);
+
   Result<TableInfoPtr> GetTableInfo(ColocationId colocation_id) const;
   Result<TableInfoPtr> GetTableInfoUnlocked(ColocationId colocation_id) const REQUIRES(data_mutex_);
 
@@ -475,6 +485,11 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
   std::string vector_index_dir(const PgVectorIdxOptionsPB& vector_index_options) const;
   // Storage dirs of the vector indexes this tablet lists.
   std::vector<std::string> vector_index_dirs() const;
+  // Deletes the storage dir of each "vi-*" name in storage_names, see
+  // docdb::GetVectorIndexStorageName, whose index this tablet does not list, with its removal mark.
+  // Ignores other names. DeleteTabletData destroys only the storages of listed indexes.
+  // Best effort.
+  void DeleteUnlistedVectorIndexStorages(const std::vector<std::string>& storage_names) const;
 
   const std::string& lower_bound_key() const { return kv_store_.lower_bound_key; }
   const std::string& upper_bound_key() const { return kv_store_.upper_bound_key; }
@@ -646,7 +661,8 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
       HybridTime ht,
       const TableId& pg_table_id,
       const SkipTableTombstoneCheck skip_table_tombstone_check,
-      const google::protobuf::RepeatedPtrField<dockv::SchemaPackingPB>& old_schema_packings)
+      const google::protobuf::RepeatedPtrField<dockv::SchemaPackingPB>& old_schema_packings,
+      bool vector_reverse_mapping_repair_pending = false)
       EXCLUDES(data_mutex_);
 
   void RemoveTable(const TableId& table_id, const OpId& op_id);
@@ -859,12 +875,23 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
 
   OpId MinUnflushedChangeMetadataOpId() const;
 
+  // See TableInfoPB::vector_reverse_mapping_repair_pending. Does not flush the superblock.
+  Status SetVectorReverseMappingRepairPending(const TableId& table_id, bool pending)
+      EXCLUDES(data_mutex_);
+
   // Called to update related metadata when index table backfilling is complete.
   // Returns kStatusNotFound if table is not found in kv_store, in other case returns kStatusOk.
   Status OnBackfillDone(const TableId& table_id, uint64_t birth_time = 0)
       EXCLUDES(data_mutex_);
   Status OnBackfillDone(const OpId& op_id, const TableId& table_id,
                         uint64_t birth_time = 0) EXCLUDES(data_mutex_);
+
+  // Called to finalize the birth_time of a nonconcurrently built index (see
+  // IndexInfoPB.birth_time_state). birth_time 0 leaves the index without a birth_time.
+  Status OnNonConcurrentIndexDone(const TableId& table_id, uint64_t birth_time)
+      EXCLUDES(data_mutex_);
+  Status OnNonConcurrentIndexDone(const OpId& op_id, const TableId& table_id,
+                                  uint64_t birth_time) EXCLUDES(data_mutex_);
 
   // Updates related meta data as a reaction for post split compaction completed. Returns true
   // if any field has been updated and a flush may be required.
@@ -924,6 +951,9 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
   Status OnBackfillDoneUnlocked(const TableId& table_id, uint64_t birth_time = 0)
       REQUIRES(data_mutex_);
 
+  Status OnNonConcurrentIndexDoneUnlocked(const TableId& table_id, uint64_t birth_time)
+      REQUIRES(data_mutex_);
+
   Status SetTableInfoUnlocked(const TableInfoMap::iterator& it,
                               const TableInfoPtr& new_table_info) REQUIRES(data_mutex_);
 
@@ -975,7 +1005,8 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
   std::string wal_dir_ GUARDED_BY(data_mutex_);
 
   // The current state of remote bootstrap for the tablet.
-  TabletDataState tablet_data_state_ GUARDED_BY(data_mutex_) = TABLET_DATA_UNKNOWN;
+  // Written under data_mutex_, read without it.
+  std::atomic<TabletDataState> tablet_data_state_{TABLET_DATA_UNKNOWN};
 
   // Record of the last opid logged by the tablet before it was last tombstoned. Has no meaning for
   // non-tombstoned tablets.
@@ -997,7 +1028,8 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
 
   bool is_under_cdc_sdk_replication_ GUARDED_BY(data_mutex_) = false;
 
-  bool hidden_ GUARDED_BY(data_mutex_) = false;
+  // Written under data_mutex_, read without it.
+  std::atomic<bool> hidden_{false};
 
   HybridTime restoration_hybrid_time_ GUARDED_BY(data_mutex_) = HybridTime::kMin;
 

@@ -28,18 +28,21 @@
 #include "yb/util/status.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_util.h"
+#include "yb/util/thread_restrictions.h"
 #include "yb/util/tsan_util.h"
 
 
 namespace yb::rpc {
 
-// Stands in for a real RPC, recording the trace context active in SendRpc().
+// Stands in for a real RPC, recording the trace context and whether waiting is allowed in
+// SendRpc() and Finished().
 class TraceObservingRpcCommand : public RpcCommand {
  public:
   explicit TraceObservingRpcCommand(CoarseTimePoint deadline) : deadline_(deadline) {}
 
   void SendRpc() override {
     observed_ = dist_trace::GetActiveSpanContext();
+    send_wait_allowed_ = ThreadRestrictions::IsWaitAllowed();
     sent_.CountDown();
   }
 
@@ -47,6 +50,7 @@ class TraceObservingRpcCommand : public RpcCommand {
 
   void Finished(const Status& status) override {
     finished_observed_ = dist_trace::GetActiveSpanContext();
+    finished_wait_allowed_ = ThreadRestrictions::IsWaitAllowed();
     finished_status_ = status;
     sent_.CountDown();
   }
@@ -65,15 +69,21 @@ class TraceObservingRpcCommand : public RpcCommand {
 
   const Status& finished_status() const { return finished_status_; }
 
+  bool TEST_SendWaitAllowed() const { return send_wait_allowed_; }
+
+  bool TEST_FinishedWaitAllowed() const { return finished_wait_allowed_; }
+
  private:
   const CoarseTimePoint deadline_;
   CountDownLatch sent_{1};
   std::optional<dist_trace::trace::SpanContext> observed_;
   std::optional<dist_trace::trace::SpanContext> finished_observed_;
   Status finished_status_;
+  bool send_wait_allowed_ = false;
+  bool finished_wait_allowed_ = false;
 };
 
-class RpcRetrierTraceTest : public YBTest {
+class RpcRetrierTest : public YBTest {
  public:
   void SetUp() override {
     YBTest::SetUp();
@@ -94,13 +104,14 @@ class RpcRetrierTraceTest : public YBTest {
 
   std::unique_ptr<Messenger> messenger_;
   std::unique_ptr<ProxyCache> proxy_cache_;
+};
 
+class RpcRetrierTraceTest : public RpcRetrierTest {
  private:
   dist_trace::ScopedTestDistTrace dist_trace_;
 };
 
-// Construct a retrier under an active trace context: the reactor thread re-sends under that
-// context.
+// Construct a retrier under an active trace context: the retry re-sends under that context.
 TEST_F(RpcRetrierTraceTest, TraceContextCarriedAcrossRetry) {
   const auto expected = dist_trace::MakeTestSpanContext(0x3c);
   const auto deadline = Deadline();
@@ -176,7 +187,7 @@ TEST_F(RpcRetrierTraceTest, TraceContextCarriedToAbortFinished) {
   ASSERT_EQ(rpc->finished_observed()->span_id(), expected.span_id());
 }
 
-// Construct a retrier with no active trace context: the reactor thread re-sends with none.
+// Construct a retrier with no active trace context: the retry re-sends with none.
 TEST_F(RpcRetrierTraceTest, NoTraceContextCarriedWhenNoneActive) {
   const auto deadline = Deadline();
 
@@ -188,6 +199,33 @@ TEST_F(RpcRetrierTraceTest, NoTraceContextCarriedWhenNoneActive) {
   ASSERT_OK(rpc->finished_status());
 
   ASSERT_FALSE(rpc->observed().has_value());
+
+  retrier.Abort();
+}
+
+// Retries fire on a reactor, where waiting is not allowed, but SendRpc and Finished may block.
+TEST_F(RpcRetrierTest, RetrySendRunsOffReactor) {
+  const auto deadline = Deadline();
+  auto rpc = std::make_shared<TraceObservingRpcCommand>(deadline);
+  RpcRetrier retrier(deadline, messenger_.get(), proxy_cache_.get());
+
+  ASSERT_OK(retrier.DelayedRetry(rpc.get(), STATUS(TryAgain, "Retry me")));
+  ASSERT_TRUE(rpc->WaitForSend());
+  ASSERT_OK(rpc->finished_status());
+  ASSERT_TRUE(rpc->TEST_SendWaitAllowed());
+
+  retrier.Abort();
+}
+
+TEST_F(RpcRetrierTest, DeadlineFinishedRunsOffReactor) {
+  const auto deadline = CoarseMonoClock::Now() - MonoDelta::FromSeconds(1);
+  auto rpc = std::make_shared<TraceObservingRpcCommand>(deadline);
+  RpcRetrier retrier(deadline, messenger_.get(), proxy_cache_.get());
+
+  ASSERT_OK(retrier.DelayedRetry(rpc.get(), STATUS(TryAgain, "Retry me")));
+  ASSERT_TRUE(rpc->WaitForSend());
+  ASSERT_TRUE(rpc->finished_status().IsTimedOut()) << rpc->finished_status();
+  ASSERT_TRUE(rpc->TEST_FinishedWaitAllowed());
 
   retrier.Abort();
 }
