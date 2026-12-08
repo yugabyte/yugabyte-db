@@ -797,30 +797,8 @@ public class PlacementInfoUtil {
         LOG.debug("Device info has changed from {} to {}", currentDeviceInfo, newDeviceInfo);
         return true;
       }
-      if (UniverseCRUDHandler.isAwsArnChanged(cluster, currentCluster, provider)) {
-        return true;
-      }
-      if (UniverseCRUDHandler.areCommunicationPortsChanged(taskParams, universe)) {
-        LOG.debug(
-            "communicationPorts has changed from {} to {}",
-            universe.getUniverseDetails().communicationPorts,
-            taskParams.communicationPorts);
-        return true;
-      }
-      if (currentCluster.userIntent.assignPublicIP != cluster.userIntent.assignPublicIP) {
-        LOG.debug(
-            "assignPublicIP has changed from {} to {}",
-            currentCluster.userIntent.assignPublicIP,
-            cluster.userIntent.assignPublicIP);
-        return true;
-      }
-      if (!Objects.equals(
-          currentCluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid()),
-          cluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid()))) {
-        LOG.debug(
-            "imageBundleUUID has changed from {} to {}",
-            currentCluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid()),
-            cluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid()));
+      if (UniverseCRUDHandler.areNodeSettingsChanged(
+          taskParams, universe, cluster, currentCluster, provider)) {
         return true;
       }
     }
@@ -1645,35 +1623,22 @@ public class PlacementInfoUtil {
       }
 
       boolean deviceChanged = false;
-      boolean imageBundleChanged = false;
       boolean instanceTypeChanged = false;
       for (NodeDetails nodeDetails : taskParams.nodeDetailsSet) {
         DeviceInfo oldDevice = oldCluster.userIntent.evaluateDeviceInfoForNode(nodeDetails);
         DeviceInfo newDevice = newCluster.userIntent.evaluateDeviceInfoForNode(nodeDetails);
         deviceChanged = deviceChanged || !Objects.equals(oldDevice, newDevice);
-        Provider provider =
-            Provider.getOrBadRequest(newCluster.getProviderUUIDForNode(nodeDetails));
         String oldInstanceType = oldCluster.userIntent.getInstanceTypeForNode(nodeDetails);
         String newInstanceType = newCluster.userIntent.getInstanceTypeForNode(nodeDetails);
         instanceTypeChanged =
             instanceTypeChanged || !Objects.equals(oldInstanceType, newInstanceType);
-
-        UUID oldImageBunldeUUID =
-            oldCluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid());
-        UUID newImageBunldeUUID =
-            newCluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid());
-        imageBundleChanged =
-            imageBundleChanged || !Objects.equals(oldImageBunldeUUID, newImageBunldeUUID);
       }
 
       if (!newCluster.areTagsSame(oldCluster)
           || deviceChanged
           || instanceTypeChanged
           || UniverseCRUDHandler.isKubernetesNodeSpecUpdate(oldCluster, newCluster)
-          || UniverseCRUDHandler.isAwsArnChanged(oldCluster, newCluster)
-          || UniverseCRUDHandler.areCommunicationPortsChanged(taskParams, universe)
-          || imageBundleChanged
-          || existingIntent.assignPublicIP != userIntent.assignPublicIP) {
+          || UniverseCRUDHandler.areNodeSettingsChanged(taskParams, universe, newCluster)) {
         throw new UnsupportedOperationException(
             "Cannot change anything but placement if replication factor is altered.");
       }
