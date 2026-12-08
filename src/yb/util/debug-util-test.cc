@@ -577,6 +577,41 @@ TEST_F(DebugUtilTest, LongOperationTracker) {
   }
 }
 
+TEST_F(DebugUtilTest, LongOperationTrackerInline) {
+  TestLogSink log_sink;
+  google::AddLogSink(&log_sink);
+  auto se = ScopeExit([&log_sink] {
+    google::RemoveLogSink(&log_sink);
+  });
+
+  {
+    ScopedInlineLongOperationTracking inline_tracking;
+    {
+      LongOperationTracker tracker("InlineFast", 1000ms);
+    }
+    {
+      LongOperationTracker tracker("InlineSlow", 50ms);
+      LongOperationTracker moved(std::move(tracker));
+      std::this_thread::sleep_for(200ms);
+    }
+    LongOperationTracker assigned;
+    assigned = LongOperationTracker("InlineAssigned", 50ms);
+    std::this_thread::sleep_for(200ms);
+    // Replacing a late operation reports it.
+    assigned = LongOperationTracker();
+  }
+  // Leave time for a checker thread report, which inline operations must not get.
+  std::this_thread::sleep_for(500ms);
+
+  if (IsSanitizer()) {
+    ASSERT_EQ(log_sink.MessagesSize(), 0);
+    return;
+  }
+  ASSERT_EQ(log_sink.MessagesSize(), 2);
+  ASSERT_STR_CONTAINS(log_sink.MessageAt(0), "InlineSlow took a long time");
+  ASSERT_STR_CONTAINS(log_sink.MessageAt(1), "InlineAssigned took a long time");
+}
+
 // Stress concurrent registration and completion of tracked operations to exercise the
 // lock-free intake path of LongOperationTrackerHelper and reference transfer to the checker
 // thread.

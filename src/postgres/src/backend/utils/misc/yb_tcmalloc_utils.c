@@ -39,6 +39,7 @@
 #include "storage/procarray.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
+#include "utils/timestamp.h"
 #include "utils/tuplestore.h"
 #include "yb/yql/pggate/util/ybc_util.h"
 #include "yb/yql/pggate/ybc_pggate.h"
@@ -48,8 +49,11 @@ int			yb_log_heap_snapshot_on_exit_threshold = -1;
 int			yb_startup_free_memory_release_threshold = 0;
 int			yb_tcmalloc_skip_subrelease_short_interval = 0;
 int			yb_tcmalloc_skip_subrelease_long_interval = 0;
+int			yb_tcmalloc_release_after_statement_min_interval = 1000;
 bool		yb_tcmalloc_release_after_statement = true;
 bool		yb_tcmalloc_drain_cpu_caches_after_statement = false;
+
+static TimestampTz yb_last_release_after_statement = 0;
 
 static void YbLogHeapSnapshotProcExit(int status, Datum arg);
 
@@ -374,10 +378,24 @@ YbReleaseFreeMemoryAfterStartup(void)
  * caches to the central free lists, which can free whole spans for the
  * release to return.  It visits every size class on every CPU that the
  * backend ran on, which costs tens of microseconds per statement.
+ *
+ * Backends running short statements back to back skip both for
+ * yb_tcmalloc_release_after_statement_min_interval after a release.  The
+ * memory a skipped statement freed stays until a later statement releases it.
  */
 void
 YbReleaseTCMallocMemoryAfterStatement(void)
 {
+	if (yb_tcmalloc_release_after_statement_min_interval > 0)
+	{
+		TimestampTz now = GetCurrentTimestamp();
+
+		if (!TimestampDifferenceExceeds(yb_last_release_after_statement, now,
+										yb_tcmalloc_release_after_statement_min_interval))
+			return;
+		yb_last_release_after_statement = now;
+	}
+
 	if (yb_tcmalloc_drain_cpu_caches_after_statement)
 		YBCTCMallocDrainCpuCaches();
 	if (yb_tcmalloc_release_after_statement)

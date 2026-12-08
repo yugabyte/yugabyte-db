@@ -119,8 +119,8 @@ class TabletServiceImpl : public TabletServerServiceIf, public ReadTabletProvide
                   ImportDataResponsePB* resp,
                   rpc::RpcContext context) override;
 
-  void UpdateTransaction(const UpdateTransactionRequestPB* req,
-                         UpdateTransactionResponsePB* resp,
+  void UpdateTransaction(const LWUpdateTransactionRequestPB* req,
+                         LWUpdateTransactionResponsePB* resp,
                          rpc::RpcContext context) override;
 
   void GetTransactionStatus(const GetTransactionStatusRequestPB* req,

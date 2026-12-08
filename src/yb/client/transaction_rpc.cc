@@ -24,9 +24,11 @@
 
 #include "yb/common/transaction.h"
 
+#include "yb/rpc/lightweight_message.h"
 #include "yb/rpc/rpc.h"
 #include "yb/rpc/rpc_controller.h"
 
+#include "yb/tserver/tserver_service.messages.h"
 #include "yb/tserver/tserver_service.pb.h"
 #include "yb/tserver/tserver_service.proxy.h"
 
@@ -89,12 +91,49 @@ class TransactionRpcBase : public rpc::Rpc, public internal::TabletRpc {
   }
 
   virtual void InvokeCallback(const Status& status) = 0;
-  virtual const TabletId& tablet_id() const = 0;
+  virtual TabletIdView tablet_id() const = 0;
   virtual void InvokeAsync(tserver::TabletServerServiceProxy* proxy,
                            rpc::RpcController* controller,
                            rpc::ResponseCallback callback) = 0;
 
   internal::TabletInvoker invoker_;
+};
+
+template <class Req, class Resp>
+class PBMessages {
+ public:
+  using RequestArg = Req*;
+
+  explicit PBMessages(Req* req) {
+    req_.Swap(req);
+  }
+
+  Req& req() { return req_; }
+  const Req& req() const { return req_; }
+  Resp& resp() { return resp_; }
+  const Resp& resp() const { return resp_; }
+
+ private:
+  Req req_;
+  Resp resp_;
+};
+
+template <class Req, class Resp>
+class LWMessages {
+ public:
+  using RequestArg = std::shared_ptr<Req>;
+
+  explicit LWMessages(std::shared_ptr<Req> req)
+      : req_(std::move(req)), resp_(req_->arena().template NewArenaObject<Resp>()) {}
+
+  Req& req() { return *req_; }
+  const Req& req() const { return *req_; }
+  Resp& resp() { return *resp_; }
+  const Resp& resp() const { return *resp_; }
+
+ private:
+  std::shared_ptr<Req> req_;
+  Resp* resp_;
 };
 
 // UpdateTransactionRpc is used to call UpdateTransaction remote method of appropriate tablet.
@@ -104,70 +143,72 @@ class TransactionRpc : public TransactionRpcBase {
   TransactionRpc(CoarseTimePoint deadline,
                  internal::RemoteTablet* tablet,
                  YBClient* client,
-                 typename Traits::Request* req,
+                 typename Traits::Messages::RequestArg req,
                  typename Traits::Callback callback)
       : TransactionRpcBase(deadline, tablet, client),
+        messages_(std::move(req)),
         callback_(std::move(callback)) {
-    req_.Swap(req);
     TRACE_TO(trace_, Traits::kName);
   }
 
   virtual ~TransactionRpc() {}
 
   TabletServerErrorPtr response_error() const override {
-    return TabletServerErrorPtr(resp_.has_error() ? &resp_.error() : nullptr);
+    const auto& resp = messages_.resp();
+    return TabletServerErrorPtr(resp.has_error() ? &resp.error() : nullptr);
   }
 
   bool RefreshMetaCacheWithResponse() override {
     if constexpr (tserver::HasTabletConsensusInfo<typename Traits::Response>::value) {
-      DCHECK(client::internal::CheckIfConsensusInfoUnexpectedlyMissing(req_, resp_));
-      if (resp_.has_tablet_consensus_info()) {
-        return GetInvoker().RefreshTabletInfoWithConsensusInfo(resp_.tablet_consensus_info());
+      const auto& resp = messages_.resp();
+      DCHECK(client::internal::CheckIfConsensusInfoUnexpectedlyMissing(messages_.req(), resp));
+      if (resp.has_tablet_consensus_info()) {
+        return GetInvoker().RefreshTabletInfoWithConsensusInfo(resp.tablet_consensus_info());
       }
       VLOG(1) << "Partial refresh of tablet for " << Traits::kName
               << " RPC failed because the response did not "
-                 "have a tablet_consensus_info: " << AsString(resp_);
+                 "have a tablet_consensus_info: " << AsString(resp);
     }
     return false;
   }
 
   void SetRequestRaftConfigOpidIndex(int64_t opid_index) override {
     if constexpr (tserver::HasRaftConfigOpidIndex<typename Traits::Request>::value) {
-      req_.set_raft_config_opid_index(opid_index);
+      messages_.req().set_raft_config_opid_index(opid_index);
     }
   }
 
  private:
-  const std::string& tablet_id() const override {
-    return req_.tablet_id();
+  TabletIdView tablet_id() const override {
+    return messages_.req().tablet_id();
   }
 
   std::string ToString() const override {
-    return Format("$0: $1, retrier: $2", Traits::kName, req_, retrier());
+    return Format("$0: $1, retrier: $2", Traits::kName, messages_.req(), retrier());
   }
 
   void InvokeCallback(const Status& status) override {
-    Traits::CallCallback(callback_, status, req_, resp_);
+    Traits::CallCallback(callback_, status, messages_.req(), messages_.resp());
   }
 
   void InvokeAsync(tserver::TabletServerServiceProxy* proxy,
                    rpc::RpcController* controller,
                    rpc::ResponseCallback callback) override {
-    Traits::InvokeAsync(proxy, &req_, &resp_, controller, std::move(callback));
+    Traits::InvokeAsync(
+        proxy, &messages_.req(), &messages_.resp(), controller, std::move(callback));
   }
 
-  typename Traits::Request req_;
-  typename Traits::Response resp_;
+  typename Traits::Messages messages_;
   typename Traits::Callback callback_;
 };
 
 template <class Req>
 void PrepareRequest(Req& req, rpc::RpcController& controller) {}
 
-void PrepareRequest(tserver::UpdateTransactionRequestPB& req, rpc::RpcController& controller) {
+void PrepareRequest(tserver::LWUpdateTransactionRequestPB& req, rpc::RpcController& controller) {
   if (req.state().status() == TransactionStatus::CREATED) {
     auto id = TransactionId::GenerateRandom();
-    req.mutable_state()->set_transaction_id(id.data(), id.size());
+    req.mutable_state()->dup_transaction_id(id.AsSlice());
   }
 }
 
@@ -183,7 +224,7 @@ void PrepareRequest(tserver::GetTransactionStatusRequestPB& req, rpc::RpcControl
     callback(status, request, response)
 
 #define TRANSACTION_RPC_TRAITS_CALL_CALLBACK(entry) \
-  BOOST_PP_CAT(TRANSACTION_RPC_TRAITS_CALL_CALLBACK_HELPER_, BOOST_PP_TUPLE_ELEM(2, 1, entry))()
+  BOOST_PP_CAT(TRANSACTION_RPC_TRAITS_CALL_CALLBACK_HELPER_, BOOST_PP_TUPLE_ELEM(3, 1, entry))()
 
 #define TRANSACTION_RPC_TRAITS(i, data, entry) \
 struct TRANSACTION_RPC_TRAITS_NAME(entry) { \
@@ -191,6 +232,7 @@ struct TRANSACTION_RPC_TRAITS_NAME(entry) { \
   typedef TRANSACTION_RPC_REQUEST_PB(entry) Request; \
   typedef TRANSACTION_RPC_RESPONSE_PB(entry) Response; \
   typedef TRANSACTION_RPC_CALLBACK(entry) Callback; \
+  typedef BOOST_PP_CAT(TRANSACTION_RPC_MESSAGE_KIND(entry), Messages)<Request, Response> Messages; \
   \
   static void CallCallback( \
       const Callback& callback, const Status& status, const Request& request, \
@@ -204,6 +246,10 @@ struct TRANSACTION_RPC_TRAITS_NAME(entry) { \
                           rpc::RpcController* controller, \
                           rpc::ResponseCallback callback) { \
     PrepareRequest(*request, *controller); \
+    /* A lightweight response is not cleared by parsing, and is reused across retries. */ \
+    if constexpr (rpc::IsLightweightMessage<Response>) { \
+      response->Clear(); \
+    } \
     proxy->BOOST_PP_CAT(TRANSACTION_RPC_NAME(entry), Async)( \
         *request, response, controller, std::move(callback)); \
   } \
@@ -217,7 +263,7 @@ BOOST_PP_SEQ_FOR_EACH(TRANSACTION_RPC_TRAITS, ~, TRANSACTION_RPCS)
 
 #define TRANSACTION_RPC_BODY(entry) { \
   return std::make_shared<TransactionRpc<TRANSACTION_RPC_TRAITS_NAME(entry)>>( \
-      deadline, tablet, client, req, std::move(callback)); \
+      deadline, tablet, client, std::move(req), std::move(callback)); \
   }
 
 BOOST_PP_SEQ_FOR_EACH(TRANSACTION_RPC_FUNCTION, TRANSACTION_RPC_BODY, TRANSACTION_RPCS)

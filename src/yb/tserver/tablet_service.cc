@@ -1563,8 +1563,8 @@ void TabletServiceImpl::VerifyTableRowRange(
   context.RespondSuccess();
 }
 
-void TabletServiceImpl::UpdateTransaction(const UpdateTransactionRequestPB* req,
-                                          UpdateTransactionResponsePB* resp,
+void TabletServiceImpl::UpdateTransaction(const LWUpdateTransactionRequestPB* req,
+                                          LWUpdateTransactionResponsePB* resp,
                                           rpc::RpcContext context) {
   TRACE("UpdateTransaction");
 
@@ -1591,8 +1591,14 @@ void TabletServiceImpl::UpdateTransaction(const UpdateTransactionRequestPB* req,
     tablet.FillTabletPeer(std::move(peer_tablet));
     tablet.leader_term = OpId::kUnknownTerm;
   } else {
-    tablet = LookupLeaderTabletOrRespond(
-        server_->tablet_peer_lookup(), req->tablet_id(), resp, &context);
+    // LookupLeaderTabletOrRespond would copy the tablet id into a std::string.
+    auto leader = LookupLeaderTablet(server_->tablet_peer_lookup(), req->tablet_id(), resp);
+    if (!leader.ok()) {
+      SetupErrorAndRespond(resp->mutable_error(), leader.status(), &context);
+      return;
+    }
+    resp->clear_error();
+    tablet = std::move(*leader);
   }
   if (!tablet) {
     return;
@@ -1606,7 +1612,7 @@ void TabletServiceImpl::UpdateTransaction(const UpdateTransactionRequestPB* req,
     }
     TEST_SYNC_POINT_CALLBACK(
         "TabletServiceImpl::UpdateTransaction::BeforeStampedCommitAppend",
-        const_cast<UpdateTransactionRequestPB*>(req));
+        const_cast<LWUpdateTransactionRequestPB*>(req));
   }
 
   auto state = std::make_unique<tablet::UpdateTxnOperation>(tablet.tablet);

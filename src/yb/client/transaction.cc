@@ -35,11 +35,13 @@
 #include "yb/common/transaction.h"
 #include "yb/common/transaction_error.h"
 
+#include "yb/rpc/lightweight_message.h"
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/rpc.h"
 #include "yb/rpc/scheduler.h"
 
 #include "yb/tserver/tserver_error.h"
+#include "yb/tserver/tserver_service.messages.h"
 #include "yb/tserver/tserver_service.pb.h"
 
 #include "yb/util/atomic.h"
@@ -1628,12 +1630,12 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       std::optional<SubtxnSet> aborted_set_for_rollback_heartbeat = std::nullopt,
       const TabletStates& tablets_with_locks = {},
       const std::optional<TransactionMetadata>& background_transaction = std::nullopt) {
-    tserver::UpdateTransactionRequestPB req;
-    req.set_tablet_id(status_tablet->tablet_id());
-    req.set_propagated_hybrid_time(manager_->Now().ToUint64());
+    auto req = rpc::MakeSharedMessage<tserver::LWUpdateTransactionRequestPB>();
+    req->dup_tablet_id(status_tablet->tablet_id());
+    req->set_propagated_hybrid_time(manager_->Now().ToUint64());
 
-    auto& state = *req.mutable_state();
-    state.set_transaction_id(metadata_.transaction_id.data(), metadata_.transaction_id.size());
+    auto& state = *req->mutable_state();
+    state.dup_transaction_id(metadata_.transaction_id.AsSlice());
     state.set_status(status);
 
     auto start = start_.load(std::memory_order_acquire);
@@ -1642,13 +1644,13 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
 
       if (!PREDICT_FALSE(FLAGS_disable_heartbeat_send_involved_tablets)) {
         for (const auto& [tablet_id, _] : tablets_with_locks) {
-          state.add_tablets(tablet_id);
+          state.add_dup_tablets(tablet_id);
         }
       }
     }
     auto* local_ts = manager_->client()->GetLocalTabletServer();
     if (local_ts) {
-      state.set_host_node_uuid(local_ts->permanent_uuid());
+      state.dup_host_node_uuid(local_ts->permanent_uuid());
     }
 
     if (aborted_set_for_rollback_heartbeat) {
@@ -1676,7 +1678,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
         deadline,
         status_tablet.get(),
         manager_->client(),
-        &req,
+        std::move(req),
         std::move(callback));
   }
 
@@ -1708,13 +1710,13 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       return;
     }
 
-    tserver::UpdateTransactionRequestPB req;
-    req.set_tablet_id(status_tablet_->tablet_id());
-    req.set_propagated_hybrid_time(manager_->Now().ToUint64());
-    auto& state = *req.mutable_state();
-    state.set_transaction_id(metadata_.transaction_id.data(), metadata_.transaction_id.size());
+    auto req = rpc::MakeSharedMessage<tserver::LWUpdateTransactionRequestPB>();
+    req->dup_tablet_id(status_tablet_->tablet_id());
+    req->set_propagated_hybrid_time(manager_->Now().ToUint64());
+    auto& state = *req->mutable_state();
+    state.dup_transaction_id(metadata_.transaction_id.AsSlice());
     state.set_status(seal_only ? TransactionStatus::SEALED : TransactionStatus::COMMITTED);
-    state.mutable_tablets()->Reserve(narrow_cast<int>(tablets_.size()));
+    state.mutable_tablets()->reserve(tablets_.size());
     if (origin_id_) {
       state.set_xrepl_origin_id(origin_id_);
     }
@@ -1726,7 +1728,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       if (!seal_only && !tablet.second.has_metadata) {
         continue;
       }
-      state.add_tablets(tablet.first);
+      state.add_dup_tablets(tablet.first);
       if (seal_only) {
         state.add_tablet_batches(tablet.second.num_batches);
       }
@@ -1757,9 +1759,9 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
             deadline,
             status_tablet,
             manager_->client(),
-            &req,
+            std::move(req),
             [this, transaction](const auto& status, const auto& req, const auto& resp) {
-              this->CommitDone(status, resp, transaction);
+              this->CommitDone(status, PropagatedHybridTime(resp), transaction);
             }),
         &commit_handle_);
 
@@ -1895,8 +1897,15 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     return true;
   }
 
+  static HybridTime PropagatedHybridTime(const tserver::LWUpdateTransactionResponsePB& response) {
+    return response.has_propagated_hybrid_time()
+        ? HybridTime(response.propagated_hybrid_time()) : HybridTime::kInvalid;
+  }
+
+  // Takes the propagated hybrid time instead of the response, because the response does not
+  // outlive the RPC, while the Waiter may run after it.
   void CommitDone(const Status& status,
-                  const tserver::UpdateTransactionResponsePB& response,
+                  HybridTime propagated_hybrid_time,
                   const YBTransactionPtr& transaction) {
     TRACE_TO(trace_, __func__);
 
@@ -1905,13 +1914,17 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     {
       std::lock_guard lock(mutex_);
       if (CheckWaitAbortOnOldStatusTablet(
-          "Commit", Waiter(std::bind(&Impl::CommitDone, this, status, response, transaction)))) {
+          "Commit",
+          Waiter(std::bind(
+              &Impl::CommitDone, this, status, propagated_hybrid_time, transaction)))) {
         return;
       }
 
       VLOG_WITH_PREFIX(1) << "Committed: " << status;
 
-      UpdateClock(response, manager_);
+      if (propagated_hybrid_time.is_valid()) {
+        manager_->UpdateClock(propagated_hybrid_time);
+      }
       manager_->rpcs().Unregister(&commit_handle_);
 
       actual_status = status.IsAlreadyPresent() ? Status::OK() : status;
@@ -2271,8 +2284,10 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     MonoDelta timeout;
     if (status != TransactionStatus::CREATED && status != TransactionStatus::PROMOTED) {
       if (FLAGS_transaction_disable_heartbeat_in_tests) {
-        HeartbeatDone(Status::OK(), /* request= */ {}, /* response= */ {}, status, transaction,
-                      send_to_new_tablet);
+        HeartbeatDone(
+            Status::OK(), rpc::empty_message<tserver::LWUpdateTransactionRequestPB>(),
+            rpc::empty_message<tserver::LWUpdateTransactionResponsePB>(), status, transaction,
+            send_to_new_tablet);
         return;
       }
       timeout = std::chrono::microseconds(FLAGS_transaction_heartbeat_usec);
@@ -2357,8 +2372,8 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
   }
 
   void HeartbeatDone(Status status,
-                     const tserver::UpdateTransactionRequestPB& request,
-                     const tserver::UpdateTransactionResponsePB& response,
+                     const tserver::LWUpdateTransactionRequestPB& request,
+                     const tserver::LWUpdateTransactionResponsePB& response,
                      TransactionStatus transaction_status,
                      const YBTransactionPtr& transaction,
                      SendHeartbeatToNewTablet send_to_new_tablet) {
@@ -2570,7 +2585,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
 
     std::vector<TabletId> participant_tablets;
     std::function<void(TabletId)> start_location_update;
-    tserver::UpdateTransactionRequestPB req;
+    std::shared_ptr<tserver::LWUpdateTransactionRequestPB> req;
     {
       UniqueLock lock(mutex_);
 
@@ -2610,10 +2625,11 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
         transaction_status_move_tablets_.erase(tablet_id);
       }
 
-      auto& state = *req.mutable_state();
-      state.set_transaction_id(metadata_.transaction_id.data(), metadata_.transaction_id.size());
+      req = rpc::MakeSharedMessage<tserver::LWUpdateTransactionRequestPB>();
+      auto& state = *req->mutable_state();
+      state.dup_transaction_id(metadata_.transaction_id.AsSlice());
       state.set_status(TransactionStatus::PROMOTING);
-      state.add_tablets(status_tablet_->tablet_id());
+      state.add_dup_tablets(status_tablet_->tablet_id());
       state.set_start_time(start_.load(std::memory_order_acquire));
     }
 
@@ -2627,7 +2643,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
   void LookupTabletForTransactionStatusLocationUpdate(
       std::shared_ptr<YBTransaction> transaction,
       const TransactionId& id,
-      const tserver::UpdateTransactionRequestPB& request_template,
+      const std::shared_ptr<const tserver::LWUpdateTransactionRequestPB>& request_template,
       const TabletId& tablet_id) EXCLUDES(mutex_) {
     TRACE_TO(trace_, __func__);
     manager_->client()->LookupTabletById(
@@ -2655,16 +2671,16 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       const TransactionId& id,
       const TabletId &tablet_id,
       internal::RemoteTabletPtr participant_tablet,
-      const tserver::UpdateTransactionRequestPB& request_template) {
-    auto request = request_template;
-    request.set_propagated_hybrid_time(manager_->Now().ToUint64());
-    request.set_tablet_id(tablet_id);
+      const std::shared_ptr<const tserver::LWUpdateTransactionRequestPB>& request_template) {
+    auto request = rpc::SharedMessage<tserver::LWUpdateTransactionRequestPB>(*request_template);
+    request->set_propagated_hybrid_time(manager_->Now().ToUint64());
+    request->dup_tablet_id(tablet_id);
 
     return UpdateTransaction(
         TransactionRpcDeadline(),
         participant_tablet.get(),
         manager_->client(),
-        &request,
+        std::move(request),
         [this, transaction = std::move(transaction), id, tablet_id, participant_tablet,
          request_template](const Status& status, auto&&...) mutable {
           UpdateTransactionPromotingDone(
@@ -2676,7 +2692,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       const Result<internal::RemoteTabletPtr>& result,
       std::shared_ptr<YBTransaction> transaction,
       const TransactionId& id,
-      const tserver::UpdateTransactionRequestPB& request_template,
+      const std::shared_ptr<const tserver::LWUpdateTransactionRequestPB>& request_template,
       const TabletId& tablet_id) EXCLUDES(mutex_) {
     TRACE_TO(trace_, __func__);
     VLOG_WITH_PREFIX(1) << "Lookup tablet done: " << yb::ToString(result);

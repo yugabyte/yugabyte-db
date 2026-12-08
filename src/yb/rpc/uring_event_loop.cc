@@ -62,6 +62,10 @@
 DEFINE_RUNTIME_uint32(rpc_io_uring_entries, 4096,
     "Number of submission/completion queue entries for each io_uring RPC event loop ring.");
 
+DEFINE_NON_RUNTIME_bool(rpc_io_uring_coop_taskrun, true,
+    "Create io_uring event loops with IORING_SETUP_COOP_TASKRUN, so that completions do not "
+    "interrupt a running reactor. Ignored by kernels that do not support it.");
+
 DEFINE_test_flag(bool, rpc_fail_io_uring_init, false,
     "Fail io_uring ring creation with EPERM, as under kernel.io_uring_disabled.");
 
@@ -108,8 +112,23 @@ int EventsFromPollResult(int res) {
 class UringEventLoop : public EventLoop, public AsyncIoBackend {
  public:
   UringEventLoop() {
-    init_rc_ = FLAGS_TEST_rpc_fail_io_uring_init
-        ? -EPERM : io_uring_queue_init(FLAGS_rpc_io_uring_entries, &ring_, 0 /* flags */);
+    if (FLAGS_TEST_rpc_fail_io_uring_init) {
+      init_rc_ = -EPERM;
+    } else {
+      // Without COOP_TASKRUN, a completion raised on another CPU interrupts the running shard with
+      // an IPI to run its task work. With it, the work waits until the shard enters io_uring;
+      // TASKRUN_FLAG makes the non-blocking peek in Reap enter when work is waiting. Kernels
+      // before 5.19 reject the flags with EINVAL.
+      init_rc_ = -EINVAL;
+      if (FLAGS_rpc_io_uring_coop_taskrun) {
+        init_rc_ = io_uring_queue_init(
+            FLAGS_rpc_io_uring_entries, &ring_,
+            IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG);
+      }
+      if (init_rc_ == -EINVAL) {
+        init_rc_ = io_uring_queue_init(FLAGS_rpc_io_uring_entries, &ring_, 0 /* flags */);
+      }
+    }
     ring_initialized_ = init_rc_ == 0;
   }
 
@@ -192,6 +211,11 @@ class UringEventLoop : public EventLoop, public AsyncIoBackend {
 
     void DoUpdateEvents(int events) {
       if (!active_) {
+        return;
+      }
+      // TcpStream updates the mask after every send, mostly to the same value: an armed poll
+      // already watches it, and re-arming would cost a cancel and an add.
+      if (armed_ && events == events_) {
         return;
       }
       events_ = events;
@@ -525,8 +549,11 @@ void UringEventLoop::Reap() {
 }
 
 void UringEventLoop::WaitForEvents(bool block) {
-  // Flush all pending SQEs (polls, file IO) before waiting.
-  Submit();
+  // Flush all pending SQEs (polls, file IO) before waiting. A blocking wait submits them in the
+  // same io_uring_enter, except before the first submission, whose io-wq affinity Submit sets.
+  if (!block || iowq_aff_pending_) {
+    Submit();
+  }
 
   struct __kernel_timespec ts{.tv_sec = 0, .tv_nsec = 0};
   struct __kernel_timespec* ts_ptr = &ts;
@@ -549,7 +576,9 @@ void UringEventLoop::WaitForEvents(bool block) {
     if (on_release_) {
       on_release_();
     }
-    io_uring_wait_cqe_timeout(&ring_, &cqe, ts_ptr);
+    int rc = io_uring_submit_and_wait_timeout(&ring_, &cqe, 1, ts_ptr, nullptr);
+    YB_LOG_IF_EVERY_N(WARNING, rc < 0 && rc != -ETIME && rc != -EINTR && rc != -EAGAIN, 100)
+        << "io_uring_submit_and_wait_timeout failed: " << ErrnoToString(-rc);
     if (on_acquire_) {
       on_acquire_();
     }

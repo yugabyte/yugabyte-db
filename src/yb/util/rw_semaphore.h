@@ -31,6 +31,10 @@
 //
 #pragma once
 
+#include <sched.h>
+
+#include <atomic>
+
 #include <boost/smart_ptr/detail/yield_k.hpp>
 #include "yb/util/logging.h"
 
@@ -64,56 +68,42 @@ class rw_semaphore {
   static constexpr int64_t kInvalidThreadId = -1;
 #endif
  public:
-  rw_semaphore() : state_(0) {}
-  ~rw_semaphore() {}
+  rw_semaphore() = default;
+  ~rw_semaphore() = default;
 
   void lock_shared() {
     int loop_count = 0;
-    Atomic32 cur_state = base::subtle::NoBarrier_Load(&state_);
-    while (true) {
-      Atomic32 expected = cur_state & kNumReadersMask;   // I expect no write lock
-      Atomic32 try_new_state = expected + 1;          // Add me as reader
-      cur_state = base::subtle::Acquire_CompareAndSwap(&state_, expected, try_new_state);
-      if (cur_state == expected)
-        break;
-      // Either was already locked by someone else, or CAS failed.
-      boost::detail::yield(loop_count++);
+    // Readers register with one fetch_add, so concurrent readers never retry because of each
+    // other. A reader that finds the write flag backs out and waits for the writer to finish.
+    while (state_.fetch_add(1, std::memory_order_acquire) & kWriteFlag) {
+      state_.fetch_sub(1, std::memory_order_relaxed);
+      do {
+        Backoff(loop_count++);
+      } while (is_write_locked());
     }
   }
 
   void unlock_shared() {
-    int loop_count = 0;
-    Atomic32 cur_state = base::subtle::NoBarrier_Load(&state_);
-    while (true) {
-      DCHECK_GT(cur_state & kNumReadersMask, 0)
+    DCHECK_GT(state_.load(std::memory_order_relaxed) & kNumReadersMask, 0U)
         << "unlock_shared() called when there are no shared locks held";
-      Atomic32 expected = cur_state;           // I expect a write lock and other readers
-      Atomic32 try_new_state = expected - 1;   // Drop me as reader
-      cur_state = base::subtle::Release_CompareAndSwap(&state_, expected, try_new_state);
-      if (cur_state == expected)
-        break;
-      // Either was already locked by someone else, or CAS failed.
-      boost::detail::yield(loop_count++);
-    }
+    state_.fetch_sub(1, std::memory_order_release);
   }
 
   // Tries to acquire a write lock, if no one else has it.
   // This function retries on CAS failure and waits for readers to complete.
   bool try_lock() {
     int loop_count = 0;
-    Atomic32 cur_state = base::subtle::NoBarrier_Load(&state_);
+    auto cur_state = state_.load(std::memory_order_relaxed);
     while (true) {
       // someone else has already the write lock
-      if (cur_state & kWriteFlag)
+      if (cur_state & kWriteFlag) {
         return false;
-
-      Atomic32 expected = cur_state & kNumReadersMask;   // I expect some 0+ readers
-      Atomic32 try_new_state = kWriteFlag | expected;    // I want to lock the other writers
-      cur_state = base::subtle::Acquire_CompareAndSwap(&state_, expected, try_new_state);
-      if (cur_state == expected)
+      }
+      if (state_.compare_exchange_weak(
+              cur_state, cur_state | kWriteFlag, std::memory_order_relaxed)) {
         break;
-      // Either was already locked by someone else, or CAS failed.
-      boost::detail::yield(loop_count++);
+      }
+      Backoff(loop_count++);
     }
 
     WaitPendingReaders();
@@ -123,17 +113,18 @@ class rw_semaphore {
 
   void lock() {
     int loop_count = 0;
-    Atomic32 cur_state = base::subtle::NoBarrier_Load(&state_);
+    auto cur_state = state_.load(std::memory_order_relaxed);
     while (true) {
-      Atomic32 expected = cur_state & kNumReadersMask;   // I expect some 0+ readers
-      Atomic32 try_new_state = kWriteFlag | expected;    // I want to lock the other writers
-      // Note: we use NoBarrier here because we'll do the Acquire barrier down below
-      // in WaitPendingReaders
-      cur_state = base::subtle::NoBarrier_CompareAndSwap(&state_, expected, try_new_state);
-      if (cur_state == expected)
-        break;
-      // Either was already locked by someone else, or CAS failed.
-      boost::detail::yield(loop_count++);
+      if (!(cur_state & kWriteFlag)) {
+        // The acquire barrier is in WaitPendingReaders.
+        if (state_.compare_exchange_weak(
+                cur_state, cur_state | kWriteFlag, std::memory_order_relaxed)) {
+          break;
+        }
+      } else {
+        cur_state = state_.load(std::memory_order_relaxed);
+      }
+      Backoff(loop_count++);
     }
 
     WaitPendingReaders();
@@ -145,34 +136,51 @@ class rw_semaphore {
   }
 
   void unlock() {
-    // I expect to be the only writer
-    DCHECK_EQ(base::subtle::NoBarrier_Load(&state_), kWriteFlag);
+    DCHECK(is_write_locked());
 
 #ifndef NDEBUG
     writer_tid_ = kInvalidThreadId; // Invalid tid.
 #endif // NDEBUG
 
     ResetLockHolderStack();
-    // Reset: no writers & no readers.
-    Release_Store(&state_, 0);
+    // Readers that are backing out may still have their increment in the count, so clear only
+    // the flag.
+    state_.fetch_and(kNumReadersMask, std::memory_order_release);
   }
 
   // Return true if the lock is currently held for write by any thread.
   // See simple_semaphore::is_locked() for details about where this is useful.
   bool is_write_locked() const {
-    return base::subtle::NoBarrier_Load(&state_) & kWriteFlag;
+    return state_.load(std::memory_order_relaxed) & kWriteFlag;
   }
 
   // Return true if the lock is currently held, either for read or write
   // by any thread.
   // See simple_semaphore::is_locked() for details about where this is useful.
   bool is_locked() const {
-    return base::subtle::NoBarrier_Load(&state_);
+    return state_.load(std::memory_order_relaxed);
   }
 
  private:
-  static const uint32_t kNumReadersMask = 0x7fffffff;
-  static const uint32_t kWriteFlag = 1 << 31;
+  static constexpr uint32_t kNumReadersMask = 0x7fffffff;
+  static constexpr uint32_t kWriteFlag = 1U << 31;
+
+  // Spins first, then yields the CPU, and sleeps only after a long wait. Boost's yield(k) sleeps
+  // on every retry after the first, and on a busy node such a sleep lasts hundreds of
+  // microseconds, so a reader that merely lost a CAS race to another reader stalled that long.
+  static void Backoff(int loop_count) {
+    if (loop_count < 64) {
+#if defined(__x86_64__)
+      __builtin_ia32_pause();
+#elif defined(__aarch64__)
+      asm volatile("yield");
+#endif
+    } else if (loop_count < 1024) {
+      sched_yield();
+    } else {
+      boost::detail::yield(loop_count);
+    }
+  }
 
 #ifdef RW_SEMAPHORE_TRACK_HOLDER
   StackTrace writer_stack_;
@@ -191,13 +199,13 @@ class rw_semaphore {
 
   void WaitPendingReaders() {
     int loop_count = 0;
-    while ((base::subtle::Acquire_Load(&state_) & kNumReadersMask) > 0) {
-      boost::detail::yield(loop_count++);
+    while ((state_.load(std::memory_order_acquire) & kNumReadersMask) > 0) {
+      Backoff(loop_count++);
     }
   }
 
  private:
-  volatile Atomic32 state_;
+  std::atomic<uint32_t> state_{0};
 #ifndef NDEBUG
   void AssignWriterTid();
 

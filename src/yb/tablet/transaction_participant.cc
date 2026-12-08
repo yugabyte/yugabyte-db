@@ -39,6 +39,7 @@
 
 #include "yb/rocksdb/options.h"
 
+#include "yb/rpc/lightweight_message.h"
 #include "yb/rpc/poller.h"
 
 #include "yb/server/clock.h"
@@ -54,6 +55,7 @@
 #include "yb/tablet/transaction_status_resolver.h"
 #include "yb/tablet/write_post_apply_metadata_task.h"
 
+#include "yb/tserver/tserver_service.messages.h"
 #include "yb/tserver/tserver_service.pb.h"
 
 #include "yb/util/algorithm_util.h"
@@ -1141,13 +1143,13 @@ class TransactionParticipant::Impl
 
   void DoNotifyApplied(client::YBClient* client, const TabletId& status_tablet,
                        const TransactionId& transaction_id) {
-    tserver::UpdateTransactionRequestPB req;
-    req.set_tablet_id(status_tablet);
-    req.set_propagated_hybrid_time(participant_context_.Now().ToUint64());
-    auto& state = *req.mutable_state();
-    state.set_transaction_id(transaction_id.data(), transaction_id.size());
+    auto req = rpc::MakeSharedMessage<tserver::LWUpdateTransactionRequestPB>();
+    req->dup_tablet_id(status_tablet);
+    req->set_propagated_hybrid_time(participant_context_.Now().ToUint64());
+    auto& state = *req->mutable_state();
+    state.dup_transaction_id(transaction_id.AsSlice());
     state.set_status(TransactionStatus::APPLIED_IN_ONE_OF_INVOLVED_TABLETS);
-    state.add_tablets(participant_context_.tablet_id());
+    state.add_dup_tablets(participant_context_.tablet_id());
 
     auto handle = rpcs_.Prepare();
     if (handle != rpcs_.InvalidHandle()) {
@@ -1155,11 +1157,11 @@ class TransactionParticipant::Impl
           TransactionRpcDeadline(),
           /*tablet=*/nullptr,
           client,
-          &req,
+          std::move(req),
           GuardedByWeak(weak_from_this(), [this, handle](
               const Status& status,
-              const tserver::UpdateTransactionRequestPB& req,
-              const tserver::UpdateTransactionResponsePB& resp) {
+              const tserver::LWUpdateTransactionRequestPB& req,
+              const tserver::LWUpdateTransactionResponsePB& resp) {
             client::UpdateClock(resp, &participant_context_);
             rpcs_.Unregister(handle);
             LOG_IF_WITH_PREFIX(WARNING, !status.ok()) << "Failed to send applied: " << status;
@@ -1855,8 +1857,6 @@ class TransactionParticipant::Impl
  private:
   class AbortCheckTimeTag;
   class StartTimeTag;
-  class FirstWriteTimeTag;
-  class ApplyOpIdTag;
 
   using Transactions = boost::multi_index_container<RunningTransactionPtr,
       boost::multi_index::indexed_by <
@@ -1882,21 +1882,22 @@ class TransactionParticipant::Impl
     HybridTime first_write_ht;
   };
 
-  using RecentlyAppliedTransactions = boost::multi_index_container<AppliedTransactionState,
-      boost::multi_index::indexed_by <
-          boost::multi_index::ordered_unique <
-              boost::multi_index::tag<ApplyOpIdTag>,
-              boost::multi_index::member <
-                  AppliedTransactionState, OpId, &AppliedTransactionState::apply_op_id>
-          >,
-          boost::multi_index::ordered_non_unique <
-              boost::multi_index::tag<FirstWriteTimeTag>,
-              boost::multi_index::member <
-                  AppliedTransactionState, HybridTime, &AppliedTransactionState::first_write_ht>
-          >
-      >,
-      MemTrackerAllocator<AppliedTransactionState>
-  >;
+  // Sorted by apply_op_id, with first_write_ht strictly increasing too: an entry with a lower
+  // apply_op_id and a first_write_ht at least as high as another's never decides a minimum,
+  // because every threshold that keeps it keeps the other one too. So the minimum first_write_ht
+  // of the entries at or above a threshold is that of the first one. Applies mostly finish in
+  // apply_op_id order, so inserts land at the back.
+  using RecentlyAppliedTransactions =
+      std::deque<AppliedTransactionState, MemTrackerAllocator<AppliedTransactionState>>;
+
+  static auto FirstAppliedAtOrAfter(
+      const RecentlyAppliedTransactions& recently_applied, const OpId& op_id) {
+    return std::lower_bound(
+        recently_applied.begin(), recently_applied.end(), op_id,
+        [](const AppliedTransactionState& state, const OpId& id) {
+          return state.apply_op_id < id;
+        });
+  }
 
   void LoadFinished(Status load_status) EXCLUDES(status_resolvers_mutex_) override {
     // The start_latch will be hit either from a CountDown from Start, or from Shutdown, so make
@@ -2689,38 +2690,31 @@ class TransactionParticipant::Impl
       first_write_ht = transaction.start_ht();
     }
 
-    // We only care about the min first_write_ht, while cleaning out all entries with apply_op_id
-    // less than progressively higher boundaries, so entries with apply_op_id lower and higher
-    // first_write_ht than the entry with the lowest first_write_ht are irrelevant. Likewise, if
-    // apply_op_id is higher and first_write_ht is lower than the lowest first_write_ht entry, the
-    // lowest first_write_ht entry is now irrelevant and can be cleaned up.
-
-    int64_t cleaned = 0;
-    if (!recently_applied_.empty()) {
-      auto& index = recently_applied_.get<FirstWriteTimeTag>();
-
-      auto itr = index.begin();
-      if (first_write_ht >= itr->first_write_ht && apply_op_id <= itr->apply_op_id) {
-        VLOG_WITH_PREFIX(2)
-            << "Not adding recently applied transaction: "
-            << "first_write_ht=" << first_write_ht << " (min=" << itr->first_write_ht << "), "
-            << "apply_op_id=" << apply_op_id << " (min=" << itr->apply_op_id << ")";
-        return;
-      }
-
-      cleaned = EraseElementsUntil(
-          index,
-          [first_write_ht, &apply_op_id](const AppliedTransactionState& state) {
-            return first_write_ht > state.first_write_ht || apply_op_id < state.apply_op_id;
-          });
+    auto& applied = recently_applied_;
+    auto pos = FirstAppliedAtOrAfter(applied, apply_op_id);
+    if (pos != applied.end() && pos->first_write_ht <= first_write_ht) {
+      VLOG_WITH_PREFIX(2)
+          << "Not adding recently applied transaction: "
+          << "first_write_ht=" << first_write_ht << " (next=" << pos->first_write_ht << "), "
+          << "apply_op_id=" << apply_op_id << " (next=" << pos->apply_op_id << ")";
+      return;
     }
+    // Drop the entries the new one makes irrelevant: the ones right before it in apply order whose
+    // first_write_ht is not lower.
+    auto erase_from = pos;
+    while (erase_from != applied.begin() &&
+           std::prev(erase_from)->first_write_ht >= first_write_ht) {
+      --erase_from;
+    }
+    const int64_t cleaned = pos - erase_from;
+    pos = applied.erase(erase_from, pos);
 
     VLOG_WITH_PREFIX(2)
         << "Adding recently applied transaction: "
         << "first_write_ht=" << first_write_ht << " apply_op_id=" << apply_op_id
         << " (cleaned " << cleaned << ")";
-    recently_applied_.insert(
-        AppliedTransactionState{.apply_op_id = apply_op_id, .first_write_ht = first_write_ht});
+    applied.insert(
+        pos, AppliedTransactionState{.apply_op_id = apply_op_id, .first_write_ht = first_write_ht});
     metric_wal_replayable_applied_transactions_->IncrementBy(1 - static_cast<int64_t>(cleaned));
     UpdateMinReplayTxnFirstWriteTimeIfNeeded();
     TEST_SYNC_POINT_CALLBACK(
@@ -2737,12 +2731,13 @@ class TransactionParticipant::Impl
       return min_replay_txn_first_write_ht_.load(std::memory_order_acquire);
     }
 
-    auto recently_applied_copy =
-        persist ? RecentlyAppliedTransactions() : RecentlyAppliedTransactions(recently_applied_);
-    auto& recently_applied = persist ? recently_applied_ : recently_applied_copy;
+    if (!persist) {
+      // Same result as cleaning a copy, without copying the container under mutex_.
+      return GetMinReplayTxnFirstWriteTime(recently_applied_, threshold);
+    }
 
-    auto cleaned = CleanRecentlyAppliedTransactions(recently_applied, threshold);
-    if (persist && cleaned > 0) {
+    auto cleaned = CleanRecentlyAppliedTransactions(recently_applied_, threshold);
+    if (cleaned > 0) {
       metric_wal_replayable_applied_transactions_->DecrementBy(cleaned);
       VLOG_WITH_PREFIX(1) << "Cleaned recently applied transactions with threshold: " << threshold
                           << ", cleaned " << cleaned
@@ -2750,7 +2745,7 @@ class TransactionParticipant::Impl
       UpdateMinReplayTxnFirstWriteTimeIfNeeded();
     }
 
-    return GetMinReplayTxnFirstWriteTime(recently_applied);
+    return GetMinReplayTxnFirstWriteTime(recently_applied_);
   }
 
   int64_t CleanRecentlyAppliedTransactions(
@@ -2759,14 +2754,23 @@ class TransactionParticipant::Impl
       return 0;
     }
 
-    return EraseElementsUntil(
-        recently_applied.get<ApplyOpIdTag>(),
-        [&threshold](const AppliedTransactionState& state) {
-          return state.apply_op_id >= threshold;
-        });
+    auto end = FirstAppliedAtOrAfter(recently_applied, threshold);
+    const int64_t cleaned = end - recently_applied.begin();
+    recently_applied.erase(recently_applied.begin(), end);
+    return cleaned;
   }
 
-  HybridTime GetMinReplayTxnFirstWriteTime(RecentlyAppliedTransactions& recently_applied) {
+  // The smallest first_write_ht among the entries that CleanRecentlyAppliedTransactions with
+  // `threshold` would keep, or kMax if it would keep none.
+  static HybridTime MinAppliedFirstWriteTime(
+      const RecentlyAppliedTransactions& recently_applied, const OpId& threshold) {
+    auto it = threshold.valid() ? FirstAppliedAtOrAfter(recently_applied, threshold)
+                                : recently_applied.begin();
+    return it == recently_applied.end() ? HybridTime::kMax : it->first_write_ht;
+  }
+
+  HybridTime GetMinReplayTxnFirstWriteTime(
+      const RecentlyAppliedTransactions& recently_applied, const OpId& threshold = OpId()) {
     if (!FLAGS_use_bootstrap_intent_ht_filter) {
       return HybridTime::kInvalid;
     }
@@ -2777,9 +2781,7 @@ class TransactionParticipant::Impl
     }
 
     auto min_running_ht = min_running_ht_.load(std::memory_order_acquire);
-    auto applied_min_ht = recently_applied.empty()
-        ? HybridTime::kMax
-        : (*recently_applied.get<FirstWriteTimeTag>().begin()).first_write_ht;
+    auto applied_min_ht = MinAppliedFirstWriteTime(recently_applied, threshold);
 
     applied_min_ht.MakeAtMost(min_running_ht);
     // It is possible for the calculated value to be less than the current value, because we use

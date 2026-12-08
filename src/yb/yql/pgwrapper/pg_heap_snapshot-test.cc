@@ -101,6 +101,8 @@ TEST_F(PgHeapSnapshotTest, YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(TestYsqlHeapSnap
 TEST_F(PgHeapSnapshotTest, YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(TCMallocReleaseAfterStatement)) {
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("SET work_mem = '1GB'"));
+  // Each sort must be followed by its own release.
+  ASSERT_OK(conn.Execute("SET yb_tcmalloc_release_after_statement_min_interval = 0"));
   // Sorts about 100 MB in memory and frees it when the statement ends.
   auto page_heap_free_after_sort = [&conn]() -> Result<int64_t> {
     RETURN_NOT_OK(conn.Fetch(

@@ -50,6 +50,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include <boost/intrusive/list.hpp>
@@ -939,6 +940,18 @@ Status ThreadJoiner::Join() {
 #endif
 
   return STATUS_FORMAT(Aborted, "Timed out after $0 joining on $1", waited, thread_->name_);
+}
+
+int64_t Thread::InitCachedThreadId() {
+#if defined(__linux__)
+  static std::once_flag atfork_registered;
+  std::call_once(atfork_registered, [] {
+    pthread_atfork(nullptr, nullptr, [] { cached_thread_id_ = 0; });
+  });
+  return syscall(SYS_gettid);
+#else
+  return UniqueThreadId();
+#endif
 }
 
 Thread::Thread(std::string category, std::string name, ThreadFunctor functor)

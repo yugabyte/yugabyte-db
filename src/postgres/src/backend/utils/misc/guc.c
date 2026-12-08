@@ -6619,6 +6619,20 @@ static struct config_int ConfigureNamesInt[] =
 	},
 
 	{
+		{"yb_tcmalloc_release_after_statement_min_interval", PGC_SUSET, RESOURCES_MEM,
+			gettext_noop("Minimum time between two releases of free TCMalloc "
+						 "memory after statements in one backend."),
+			gettext_noop("Statements that end sooner skip the release, which "
+						 "costs tens of microseconds. 0 releases after every "
+						 "statement."),
+			GUC_UNIT_MS | GUC_NOT_IN_SAMPLE
+		},
+		&yb_tcmalloc_release_after_statement_min_interval,
+		1000, 0, INT_MAX,
+		NULL, NULL, NULL
+	},
+
+	{
 		{"yb_startup_free_memory_release_threshold", PGC_SIGHUP, RESOURCES_MEM,
 			gettext_noop("When a backend finishes connection startup, return "
 						 "the free memory held by TCMalloc to the operating "

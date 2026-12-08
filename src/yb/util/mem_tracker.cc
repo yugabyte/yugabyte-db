@@ -496,15 +496,29 @@ void MemTracker::DoUpdateConsumption() {
 }
 
 bool MemTracker::MaybeUpdateConsumption(bool force) {
+  if (!poll_children_consumption_functors_ && !consumption_functor_) {
+    return false;
+  }
+  const auto now = CoarseMonoClock::now();
+
   if (poll_children_consumption_functors_) {
-    poll_children_consumption_functors_();
+    auto next_poll = next_children_poll_.load(std::memory_order_relaxed);
+    if (force) {
+      poll_children_consumption_functors_();
+    } else if (now >= next_poll &&
+               next_children_poll_.compare_exchange_strong(
+                   next_poll,
+                   now + std::chrono::microseconds(
+                       FLAGS_mem_tracker_update_consumption_interval_us),
+                   std::memory_order_relaxed)) {
+      poll_children_consumption_functors_();
+    }
   }
 
   if (!consumption_functor_) {
     return false;
   }
 
-  auto now = CoarseMonoClock::now();
   if (force || now > next_consumption_update_ || ShouldForceUpdateConsumption()) {
     DoUpdateConsumption();
     return true;

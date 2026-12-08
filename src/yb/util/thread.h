@@ -42,6 +42,7 @@
 
 #include "yb/gutil/atomicops.h"
 #include "yb/gutil/callback.h"
+#include "yb/gutil/port.h"
 #include "yb/gutil/ref_counted.h"
 
 #include "yb/util/countdown_latch.h"
@@ -303,7 +304,11 @@ class Thread : public RefCountedThreadSafe<Thread> {
   // unique and stable thread ID, not necessarily the system thread ID.
   static int64_t CurrentThreadId() {
 #if defined(__linux__)
-    return syscall(SYS_gettid);
+    // gettid has no vDSO fast path, and hot paths call this on every operation.
+    if (PREDICT_FALSE(cached_thread_id_ == 0)) {
+      cached_thread_id_ = InitCachedThreadId();
+    }
+    return cached_thread_id_;
 #else
     return UniqueThreadId();
 #endif
@@ -340,6 +345,12 @@ class Thread : public RefCountedThreadSafe<Thread> {
 
   // Function object that wraps the user-supplied function to run in a separate thread.
   typedef std::function<void()> ThreadFunctor;
+
+  // Reads the thread ID and, once per process, registers a fork handler that clears the cache in
+  // the child, whose only thread has a new ID (PG backends fork from the postmaster).
+  static int64_t InitCachedThreadId();
+
+  static inline thread_local int64_t cached_thread_id_ = 0;
 
   Thread(std::string category, std::string name, ThreadFunctor functor);
 

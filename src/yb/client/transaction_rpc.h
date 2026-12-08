@@ -16,6 +16,7 @@
 #pragma once
 
 #include <functional>
+#include <memory>
 
 #include <boost/preprocessor/empty.hpp>
 #include <boost/preprocessor/seq/for_each.hpp>
@@ -32,15 +33,19 @@ namespace yb {
 
 class HybridTime;
 
+// The third element selects the message types: PB for the full protobufs, LW for the lightweight
+// ones. An LW request is passed as a shared_ptr that owns its arena, e.g. one made by
+// rpc::MakeSharedMessage; the response is allocated on that arena.
 #define TRANSACTION_RPCS \
-    ((UpdateTransaction, WITH_REQUEST)) \
-    ((GetTransactionStatus, WITHOUT_REQUEST)) \
-    ((GetTransactionStatusAtParticipant, WITHOUT_REQUEST)) \
-    ((AbortTransaction, WITHOUT_REQUEST)) \
-    ((UpdateTransactionWaitingForStatus, WITHOUT_REQUEST)) \
-    ((ProbeTransactionDeadlock, WITH_REQUEST))
+    ((UpdateTransaction, WITH_REQUEST, LW)) \
+    ((GetTransactionStatus, WITHOUT_REQUEST, PB)) \
+    ((GetTransactionStatusAtParticipant, WITHOUT_REQUEST, PB)) \
+    ((AbortTransaction, WITHOUT_REQUEST, PB)) \
+    ((UpdateTransactionWaitingForStatus, WITHOUT_REQUEST, PB)) \
+    ((ProbeTransactionDeadlock, WITH_REQUEST, PB))
 
-#define TRANSACTION_RPC_NAME(entry) BOOST_PP_TUPLE_ELEM(2, 0, entry)
+#define TRANSACTION_RPC_NAME(entry) BOOST_PP_TUPLE_ELEM(3, 0, entry)
+#define TRANSACTION_RPC_MESSAGE_KIND(entry) BOOST_PP_TUPLE_ELEM(3, 2, entry)
 
 namespace client {
 
@@ -50,9 +55,19 @@ namespace client {
 // client - YBClient that should be used to send this request.
 
 #define TRANSACTION_RPC_CALLBACK(rpc) BOOST_PP_CAT(TRANSACTION_RPC_NAME(rpc), Callback)
-#define TRANSACTION_RPC_REQUEST_PB(rpc) tserver::BOOST_PP_CAT(TRANSACTION_RPC_NAME(rpc), RequestPB)
-#define TRANSACTION_RPC_RESPONSE_PB(rpc) \
-    tserver::BOOST_PP_CAT(TRANSACTION_RPC_NAME(rpc), ResponsePB)
+#define TRANSACTION_RPC_MESSAGE_PREFIX_PB
+#define TRANSACTION_RPC_MESSAGE_PREFIX_LW LW
+#define TRANSACTION_RPC_MESSAGE(rpc, suffix) \
+    tserver::BOOST_PP_CAT( \
+        BOOST_PP_CAT(TRANSACTION_RPC_MESSAGE_PREFIX_, TRANSACTION_RPC_MESSAGE_KIND(rpc)), \
+        BOOST_PP_CAT(TRANSACTION_RPC_NAME(rpc), suffix))
+#define TRANSACTION_RPC_REQUEST_PB(rpc) TRANSACTION_RPC_MESSAGE(rpc, RequestPB)
+#define TRANSACTION_RPC_RESPONSE_PB(rpc) TRANSACTION_RPC_MESSAGE(rpc, ResponsePB)
+
+#define TRANSACTION_RPC_REQUEST_ARG_PB(rpc) TRANSACTION_RPC_REQUEST_PB(rpc)*
+#define TRANSACTION_RPC_REQUEST_ARG_LW(rpc) std::shared_ptr<TRANSACTION_RPC_REQUEST_PB(rpc)>
+#define TRANSACTION_RPC_REQUEST_ARG(rpc) \
+    BOOST_PP_CAT(TRANSACTION_RPC_REQUEST_ARG_, TRANSACTION_RPC_MESSAGE_KIND(rpc))(rpc)
 
 #define TRANSACTION_RPC_OPTIONAL_REQUEST_HELPER_WITH_REQUEST(entry) \
   const TRANSACTION_RPC_REQUEST_PB(entry)&,
@@ -60,7 +75,7 @@ namespace client {
 #define TRANSACTION_RPC_OPTIONAL_REQUEST_HELPER_WITHOUT_REQUEST(entry)
 
 #define TRANSACTION_RPC_OPTIONAL_REQUEST_PB(entry) \
-  BOOST_PP_CAT(TRANSACTION_RPC_OPTIONAL_REQUEST_HELPER_, BOOST_PP_TUPLE_ELEM(2, 1, entry))(entry)
+  BOOST_PP_CAT(TRANSACTION_RPC_OPTIONAL_REQUEST_HELPER_, BOOST_PP_TUPLE_ELEM(3, 1, entry))(entry)
 
 #define TRANSACTION_RPC_SEMICOLON(rpc) ; // NOLINT
 
@@ -73,7 +88,7 @@ namespace client {
       CoarseTimePoint deadline, \
       internal::RemoteTablet* tablet, \
       YBClient* client, \
-      TRANSACTION_RPC_REQUEST_PB(entry)* req, \
+      TRANSACTION_RPC_REQUEST_ARG(entry) req, \
       TRANSACTION_RPC_CALLBACK(entry) callback) data(entry) \
 
 BOOST_PP_SEQ_FOR_EACH(TRANSACTION_RPC_FUNCTION, TRANSACTION_RPC_SEMICOLON, TRANSACTION_RPCS)

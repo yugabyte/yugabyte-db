@@ -3756,6 +3756,10 @@ ConsensusStatePB RaftConsensus::GetConsensusStateFromCache() const {
   return state_->GetConsensusStateFromCache();
 }
 
+int64_t RaftConsensus::CommittedConfigOpIdIndexFromCache() const {
+  return state_->CommittedConfigOpIdIndexFromCache();
+}
+
 RaftConfigPB RaftConsensus::CommittedConfig() const {
   auto lock = state_->LockForRead();
   return state_->GetCommittedConfigUnlocked();

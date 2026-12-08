@@ -457,6 +457,11 @@ DEFINE_RUNTIME_PG_FLAG(bool, yb_tcmalloc_release_after_statement, true,
     "ysql_yb_tcmalloc_skip_subrelease_short_interval or "
     "ysql_yb_tcmalloc_skip_subrelease_long_interval keep them for recent demand.");
 
+DEFINE_RUNTIME_PG_FLAG(int32, yb_tcmalloc_release_after_statement_min_interval, 1000,
+    "Minimum time, in milliseconds, between two releases of free TCMalloc memory after "
+    "statements in one YSQL backend. Statements that end sooner skip the release. 0 releases "
+    "after every statement.");
+
 DEFINE_RUNTIME_PG_FLAG(bool, yb_tcmalloc_drain_cpu_caches_after_statement, false,
     "After each statement, return the objects cached in the TCMalloc per-CPU caches of the YSQL "
     "backend to the central free lists.");

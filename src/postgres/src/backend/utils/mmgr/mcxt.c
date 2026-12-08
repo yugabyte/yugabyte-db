@@ -103,11 +103,21 @@ YbPgGetCurRssPssMemUsage(int pid, int64_t *rss, int64_t *pss)
 	if (!yb_enable_memory_tracking)
 		return;
 #ifdef __linux__
-	char		path[20];
+	char		path[32];
 	char		line[256];
 
-	snprintf(path, 20, "/proc/%d/smaps", pid);
+	/*
+	 * smaps_rollup (Linux 4.14+) has the same sums as smaps, computed in one
+	 * page-table walk and without formatting a block of text per mapping.
+	 */
+	snprintf(path, sizeof(path), "/proc/%d/smaps_rollup", pid);
 	FILE	   *fp = fopen(path, "r");
+
+	if (fp == NULL)
+	{
+		snprintf(path, sizeof(path), "/proc/%d/smaps", pid);
+		fp = fopen(path, "r");
+	}
 
 	/*
 	 * smaps contains multiple lines for each memory region. Each group of lines
@@ -122,7 +132,8 @@ YbPgGetCurRssPssMemUsage(int pid, int64_t *rss, int64_t *pss)
 	 * Pss:                 281 kB
 	 * ...
 	 *
-	 * We need to sum each of the RSS and PSS lines.
+	 * We need to sum each of the RSS and PSS lines. smaps_rollup has a single
+	 * group, so the same loop reads it.
 	 */
 	if (fp == NULL)
 		return;					/* Can't open */

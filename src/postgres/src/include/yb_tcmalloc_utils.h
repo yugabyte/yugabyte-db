@@ -28,6 +28,7 @@ extern int	yb_log_heap_snapshot_on_exit_threshold;
 extern int	yb_startup_free_memory_release_threshold;
 extern int	yb_tcmalloc_skip_subrelease_short_interval;
 extern int	yb_tcmalloc_skip_subrelease_long_interval;
+extern int	yb_tcmalloc_release_after_statement_min_interval;
 extern bool yb_tcmalloc_release_after_statement;
 extern bool yb_tcmalloc_drain_cpu_caches_after_statement;
 

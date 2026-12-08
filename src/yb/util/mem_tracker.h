@@ -496,6 +496,9 @@ class MemTracker : public std::enable_shared_from_this<MemTracker> {
   const ConsumptionFunctor consumption_functor_;
 
   PollChildrenConsumptionFunctors poll_children_consumption_functors_;
+  // Every Consume and Release reaches the root, so its children are polled at most once per
+  // update interval: they refresh no more often than that, and checking each one reads the clock.
+  std::atomic<CoarseTimePoint> next_children_poll_{CoarseTimePoint::min()};
   const std::string descr_;
   std::shared_ptr<MemTracker> parent_;
   CoarseTimePoint next_consumption_update_ = CoarseTimePoint::min();

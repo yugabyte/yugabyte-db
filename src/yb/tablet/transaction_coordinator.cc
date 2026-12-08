@@ -56,6 +56,7 @@
 #include "yb/tablet/operations/update_txn_operation.h"
 #include "yb/tablet/tablet_metrics.h"
 
+#include "yb/tserver/tserver_service.messages.h"
 #include "yb/tserver/tserver_service.pb.h"
 
 #include "yb/util/atomic.h"
@@ -1711,13 +1712,13 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
     }
     VLOG_WITH_PREFIX(3) << "Notify applying: " << action.ToString();
 
-    tserver::UpdateTransactionRequestPB req;
-    req.set_tablet_id(action.tablet);
-    req.set_propagated_hybrid_time(now.ToUint64());
-    auto& state = *req.mutable_state();
-    state.set_transaction_id(action.transaction.data(), action.transaction.size());
+    auto req = rpc::MakeSharedMessage<tserver::LWUpdateTransactionRequestPB>();
+    req->dup_tablet_id(action.tablet);
+    req->set_propagated_hybrid_time(now.ToUint64());
+    auto& state = *req->mutable_state();
+    state.dup_transaction_id(action.transaction.AsSlice());
     state.set_status(TransactionStatus::APPLYING);
-    state.add_tablets(context_.tablet_id());
+    state.add_dup_tablets(context_.tablet_id());
     state.set_commit_hybrid_time(action.commit_time.ToUint64());
     state.set_sealed(action.sealed);
     if (action.xrepl_origin_id) {
@@ -1731,11 +1732,11 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
           deadline,
           nullptr /* remote_tablet */,
           context_.client_future().get(),
-          &req,
+          std::move(req),
           [this, handle, action]
               (const Status& status,
-               const tserver::UpdateTransactionRequestPB& req,
-               const tserver::UpdateTransactionResponsePB& resp) {
+               const tserver::LWUpdateTransactionRequestPB& req,
+               const tserver::LWUpdateTransactionResponsePB& resp) {
             ApplyingReplicated(handle, action, status, resp);
           });
       (**handle).SendRpc();
@@ -1744,7 +1745,7 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
 
   void ApplyingReplicated(
       const rpc::Rpcs::Handle& handle, const NotifyApplyingData& action,
-      const Status& status, const tserver::UpdateTransactionResponsePB& resp) {
+      const Status& status, const tserver::LWUpdateTransactionResponsePB& resp) {
     client::UpdateClock(resp, &context_);
     // Prevent Rpcs::CompleteShutdown from destroying the coordinator while it could be
     // used through `this`.

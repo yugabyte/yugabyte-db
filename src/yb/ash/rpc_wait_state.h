@@ -47,7 +47,7 @@ class MetadataSerializer : public rpc::MetadataSerializer {
   uint8_t* SerializeToArray(uint8_t* out) override;
 
  private:
-  AshMetadataPB metadata_;
+  AshMetadata metadata_;
   size_t serialized_size_ = 0;
   const rpc::MetadataSerializationMode mode_;
 };

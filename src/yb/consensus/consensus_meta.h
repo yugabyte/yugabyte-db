@@ -75,6 +75,12 @@ class ConsensusStateCache {
   void set_config(const RaftConfigPB& config) {
     std::lock_guard lock(mutex_);
     config_ = config;
+    config_committed_op_index_.store(config.committed_op_index(), std::memory_order_release);
+  }
+
+  // config().committed_op_index() without copying the config.
+  int64_t config_committed_op_index() const {
+    return config_committed_op_index_.load(std::memory_order_acquire);
   }
 
   std::string leader_uuid() const {
@@ -104,6 +110,8 @@ class ConsensusStateCache {
   RaftConfigPB config_;
   std::string leader_uuid_;
   int64_t current_term_;
+
+  std::atomic<int64_t> config_committed_op_index_{0};
 };
 
 // Provides methods to read, write, and persist consensus-related metadata.
@@ -223,6 +231,12 @@ class ConsensusMetadata {
   // It is possible for the current leader to not be a member of the committed configuration;
   // in such case the leader_uuid of the returned ConsensusStatePB is cleared. This is thread safe.
   ConsensusStatePB GetConsensusStateFromCache() const;
+
+  // The committed config's committed_op_index from the cache. Clients send theirs with every
+  // request, and the full state is only needed when the client's is older.
+  int64_t CommittedConfigOpIdIndexFromCache() const {
+    return committed_consensus_state_cache_.config_committed_op_index();
+  }
 
   // Merge the committed consensus state from the source node during remote
   // bootstrap.

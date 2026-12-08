@@ -103,9 +103,8 @@ rpc::AnyMessagePtr CallStateListener::mutable_message() {
 MetadataSerializer::MetadataSerializer(rpc::MetadataSerializationMode mode)
   : mode_(mode) {
   if (const auto& wait_state = ash::WaitStateInfo::CurrentWaitState()) {
-    const auto metadata = wait_state->metadata();
-    metadata.ToPB(&metadata_);
-    serialized_size_ = metadata_.ByteSizeLong();
+    metadata_ = wait_state->metadata();
+    serialized_size_ = metadata_.SerializedSize();
   }
 }
 
@@ -128,7 +127,7 @@ uint8_t* MetadataSerializer::SerializeToArray(uint8_t* out) {
     return out;
   }
 
-  return metadata_.SerializeWithCachedSizesToArray(out);
+  return metadata_.SerializeToArray(out);
 }
 
 } // namespace yb::ash

@@ -80,6 +80,7 @@ service TabletServerService {
   rpc ImportData(ImportDataRequestPB) returns (ImportDataResponsePB);
   rpc UpdateTransaction(UpdateTransactionRequestPB) returns (UpdateTransactionResponsePB) {
     option (yb.rpc.send_metadata) = true;
+    option (yb.rpc.lightweight_method).sides = BOTH;
   }
   // Returns transaction status at coordinator, i.e. PENDING, ABORTED, COMMITTED etc.
   rpc GetTransactionStatus(GetTransactionStatusRequestPB) returns (GetTransactionStatusResponsePB);

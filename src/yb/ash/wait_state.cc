@@ -15,6 +15,9 @@
 
 #include <arpa/inet.h>
 
+#include <google/protobuf/io/coded_stream.h>
+#include <google/protobuf/wire_format_lite.h>
+
 #include "yb/common/common.messages.h"
 #include "yb/common/common.pb.h"
 
@@ -351,6 +354,124 @@ void AshMetadata::TopLevelNodeIdToPB(AshMetadataPB* pb) const {
 
 void AshMetadata::TopLevelNodeIdToPB(LWAshMetadataPB* pb) const {
   pb->dup_top_level_node_id(top_level_node_id.AsSlice());
+}
+
+namespace {
+
+using WireFormatLite = google::protobuf::internal::WireFormatLite;
+using CodedOutput = google::protobuf::io::CodedOutputStream;
+
+// Field numbers of AshMetadataPB and HostPortPB (common.proto, common_net.proto).
+constexpr int kRootRequestIdField = 1;
+constexpr int kClientHostPortField = 2;
+constexpr int kTopLevelNodeIdField = 3;
+constexpr int kRpcRequestIdField = 4;
+constexpr int kQueryIdField = 5;
+constexpr int kAddrFamilyField = 7;
+constexpr int kDatabaseIdField = 8;
+constexpr int kPidField = 9;
+constexpr int kUserIdField = 10;
+constexpr int kPlanIdField = 11;
+constexpr int kHostPortHostField = 1;
+constexpr int kHostPortPortField = 2;
+
+// All fields above are below 16, so every tag takes one byte.
+constexpr size_t kTagSize = 1;
+
+size_t LengthDelimitedSize(size_t len) {
+  return kTagSize + CodedOutput::VarintSize32(static_cast<uint32_t>(len)) + len;
+}
+
+uint8_t* WriteLengthDelimited(int field, const void* data, size_t len, uint8_t* out) {
+  out = WireFormatLite::WriteTagToArray(field, WireFormatLite::WIRETYPE_LENGTH_DELIMITED, out);
+  out = CodedOutput::WriteVarint32ToArray(static_cast<uint32_t>(len), out);
+  memcpy(out, data, len);
+  return out + len;
+}
+
+size_t HostPortSize(const HostPort& host_port) {
+  return LengthDelimitedSize(host_port.host().size()) +
+         kTagSize + WireFormatLite::UInt32Size(host_port.port());
+}
+
+} // namespace
+
+size_t AshMetadata::SerializedSize() const {
+  size_t size = 0;
+  if (!root_request_id.IsNil()) {
+    size += LengthDelimitedSize(root_request_id.size());
+  }
+  if (client_host_port != HostPort()) {
+    size += LengthDelimitedSize(HostPortSize(client_host_port));
+  }
+  if (!top_level_node_id.IsNil()) {
+    size += LengthDelimitedSize(top_level_node_id.size());
+  }
+  if (rpc_request_id != 0) {
+    size += kTagSize + WireFormatLite::Int64Size(rpc_request_id);
+  }
+  if (query_id != 0) {
+    size += kTagSize + WireFormatLite::UInt64Size(query_id);
+  }
+  if (addr_family != AF_UNSPEC) {
+    size += kTagSize + WireFormatLite::UInt32Size(addr_family);
+  }
+  if (database_id != 0) {
+    size += kTagSize + WireFormatLite::UInt32Size(database_id);
+  }
+  if (pid != 0) {
+    size += kTagSize + WireFormatLite::Int32Size(pid);
+  }
+  if (user_id != 0) {
+    size += kTagSize + WireFormatLite::UInt32Size(user_id);
+  }
+  if (plan_id != 0) {
+    size += kTagSize + WireFormatLite::UInt64Size(plan_id);
+  }
+  return size;
+}
+
+// Fields go out in field-number order, as protobuf writes them.
+uint8_t* AshMetadata::SerializeToArray(uint8_t* out) const {
+  if (!root_request_id.IsNil()) {
+    out = WriteLengthDelimited(
+        kRootRequestIdField, root_request_id.data(), root_request_id.size(), out);
+  }
+  if (client_host_port != HostPort()) {
+    out = WireFormatLite::WriteTagToArray(
+        kClientHostPortField, WireFormatLite::WIRETYPE_LENGTH_DELIMITED, out);
+    out = CodedOutput::WriteVarint32ToArray(
+        static_cast<uint32_t>(HostPortSize(client_host_port)), out);
+    const auto& host = client_host_port.host();
+    out = WriteLengthDelimited(kHostPortHostField, host.data(), host.size(), out);
+    out = WireFormatLite::WriteUInt32ToArray(kHostPortPortField, client_host_port.port(), out);
+  }
+  if (!top_level_node_id.IsNil()) {
+    out = WriteLengthDelimited(
+        kTopLevelNodeIdField, top_level_node_id.data(), top_level_node_id.size(), out);
+  }
+  if (rpc_request_id != 0) {
+    out = WireFormatLite::WriteInt64ToArray(kRpcRequestIdField, rpc_request_id, out);
+  }
+  if (query_id != 0) {
+    out = WireFormatLite::WriteUInt64ToArray(kQueryIdField, query_id, out);
+  }
+  if (addr_family != AF_UNSPEC) {
+    out = WireFormatLite::WriteUInt32ToArray(kAddrFamilyField, addr_family, out);
+  }
+  if (database_id != 0) {
+    out = WireFormatLite::WriteUInt32ToArray(kDatabaseIdField, database_id, out);
+  }
+  if (pid != 0) {
+    out = WireFormatLite::WriteInt32ToArray(kPidField, pid, out);
+  }
+  if (user_id != 0) {
+    out = WireFormatLite::WriteUInt32ToArray(kUserIdField, user_id, out);
+  }
+  if (plan_id != 0) {
+    out = WireFormatLite::WriteUInt64ToArray(kPlanIdField, plan_id, out);
+  }
+  return out;
 }
 
 std::string AshMetadata::ToString() const {

@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <queue>
+#include <utility>
 #include <vector>
 
 #include "yb/util/debug-util.h"
@@ -49,6 +50,8 @@ struct LongOperationTracker::TrackedOperation :
 };
 
 namespace {
+
+thread_local bool inline_tracking = false;
 
 using TrackedOperationPtr = scoped_refptr<LongOperationTracker::TrackedOperation>;
 
@@ -247,35 +250,64 @@ class LongOperationTrackerHelper {
 
 LongOperationTracker::LongOperationTracker() = default;
 
-LongOperationTracker::LongOperationTracker(const char* message, MonoDelta duration)
-    : tracked_operation_(LongOperationTrackerHelper::Instance().Register(message, duration)) {
+LongOperationTracker::LongOperationTracker(const char* message, MonoDelta duration) {
+  if (!inline_tracking) {
+    tracked_operation_ = LongOperationTrackerHelper::Instance().Register(message, duration);
+    return;
+  }
+  if (IsSanitizer()) {
+    return;
+  }
+  inline_message_ = message;
+  inline_start_ = CoarseMonoClock::now();
+  inline_deadline_ = inline_start_ + duration * kTimeMultiplier;
 }
 
 LongOperationTracker::~LongOperationTracker() {
-  if (!tracked_operation_) {
-    return;
-  }
-  auto now = CoarseMonoClock::now();
-  if (now > tracked_operation_->time) {
-    LOG(WARNING) << tracked_operation_->message << " took a long time: "
-                 << MonoDelta(now - tracked_operation_->start);
+  if (tracked_operation_) {
+    auto now = CoarseMonoClock::now();
+    if (now > tracked_operation_->time) {
+      LOG(WARNING) << tracked_operation_->message << " took a long time: "
+                   << MonoDelta(now - tracked_operation_->start);
+    }
+  } else if (inline_message_) {
+    auto now = CoarseMonoClock::now();
+    if (now > inline_deadline_) {
+      LOG(WARNING) << inline_message_ << " took a long time: " << MonoDelta(now - inline_start_);
+    }
   }
 }
 
-LongOperationTracker::LongOperationTracker(LongOperationTracker&& rhs) = default;
+LongOperationTracker::LongOperationTracker(LongOperationTracker&& rhs)
+    : tracked_operation_(std::move(rhs.tracked_operation_)),
+      inline_message_(std::exchange(rhs.inline_message_, nullptr)),
+      inline_start_(rhs.inline_start_),
+      inline_deadline_(rhs.inline_deadline_) {
+  // scoped_refptr's move constructor clears the source, unlike its move assignment.
+}
 
 LongOperationTracker& LongOperationTracker::operator=(LongOperationTracker&& rhs) {
   if (this != &rhs) {
-    // scoped_refptr move assignment does not clear the source, so move through a temporary that
-    // steals rhs's pointer, then let it release our previous operation.
-    scoped_refptr<TrackedOperation> temp(std::move(rhs.tracked_operation_));
-    tracked_operation_.swap(temp);
+    // Destroy our current operation first, so that it reports if it ran too long.
+    LongOperationTracker temp(std::move(rhs));
+    Swap(&temp);
   }
   return *this;
 }
 
 void LongOperationTracker::Swap(LongOperationTracker* rhs) {
   tracked_operation_.swap(rhs->tracked_operation_);
+  std::swap(inline_message_, rhs->inline_message_);
+  std::swap(inline_start_, rhs->inline_start_);
+  std::swap(inline_deadline_, rhs->inline_deadline_);
+}
+
+ScopedInlineLongOperationTracking::ScopedInlineLongOperationTracking()
+    : previous_(std::exchange(inline_tracking, true)) {
+}
+
+ScopedInlineLongOperationTracking::~ScopedInlineLongOperationTracking() {
+  inline_tracking = previous_;
 }
 
 } // namespace yb

@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include <array>
 #include <set>
 
 #include "yb/gutil/casts.h"
@@ -182,26 +183,40 @@ auto HandleCall(InboundCallPtr call, F f) {
 }
 
 // Tracks local calls being handled, and times out the ones that can time out.
+//
+// Split into stripes by call instance id: every local call enqueues and completes here, from all
+// shards at once, and a single lock was the shards' largest blocking site.
 class LocalYBInboundCallTracker : public InboundCall::CallProcessedListener {
  public:
   explicit LocalYBInboundCallTracker(Scheduler& scheduler) : scheduler_(scheduler) {}
 
-  void Enqueue(const LocalYBInboundCallPtr& call) EXCLUDES(lock_);
-  void CallProcessed(InboundCall* call) override EXCLUDES(lock_);
+  void Enqueue(const LocalYBInboundCallPtr& call);
+  void CallProcessed(InboundCall* call) override;
   Status DumpRunningRpcs(const DumpRunningRpcsRequestPB& req, DumpRunningRpcsResponsePB* resp);
 
  private:
-  void ScheduleTimeoutCheck(CoarseTimePoint deadline) REQUIRES(lock_);
-  void CheckTimeouts(ScheduledTaskId task_id, const Status& status) EXCLUDES(lock_);
+  struct alignas(CACHELINE_SIZE) Stripe {
+    std::mutex lock;
+    std::unordered_map<int64_t, LocalYBInboundCallWeakPtr> calls_being_handled GUARDED_BY(lock);
+
+    // Deadlines and instance ids of the calls that can time out.
+    std::set<std::pair<CoarseTimePoint, int64_t>> deadlines GUARDED_BY(lock);
+    CoarseTimePoint next_timeout_check GUARDED_BY(lock) = CoarseTimePoint::max();
+    ScheduledTaskId timeout_check_task GUARDED_BY(lock) = kUninitializedScheduledTaskId;
+  };
+
+  static constexpr size_t kNumStripes = 64;
+
+  Stripe& StripeFor(int64_t instance_id) {
+    return stripes_[static_cast<uint64_t>(instance_id) % kNumStripes];
+  }
+
+  void ScheduleTimeoutCheck(Stripe& stripe, CoarseTimePoint deadline) REQUIRES(stripe.lock);
+  void CheckTimeouts(Stripe& stripe, ScheduledTaskId task_id, const Status& status)
+      EXCLUDES(stripe.lock);
 
   Scheduler& scheduler_;
-  std::mutex lock_;
-  std::unordered_map<int64_t, LocalYBInboundCallWeakPtr> calls_being_handled_ GUARDED_BY(lock_);
-
-  // Deadlines and instance ids of the calls that can time out.
-  std::set<std::pair<CoarseTimePoint, int64_t>> deadlines_ GUARDED_BY(lock_);
-  CoarseTimePoint next_timeout_check_ GUARDED_BY(lock_) = CoarseTimePoint::max();
-  ScheduledTaskId timeout_check_task_ GUARDED_BY(lock_) = kUninitializedScheduledTaskId;
+  std::array<Stripe, kNumStripes> stripes_;
 };
 
 } // namespace rpc

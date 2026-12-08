@@ -27,11 +27,13 @@
 
 #include "yb/gutil/thread_annotations.h"
 
+#include "yb/rpc/lightweight_message.h"
 #include "yb/rpc/rpc.h"
 #include "yb/rpc/rpc_fwd.h"
 
 #include "yb/server/clock.h"
 
+#include "yb/tserver/tserver_service.messages.h"
 #include "yb/tserver/tserver_service.pb.h"
 
 #include "yb/util/atomic.h"
@@ -455,11 +457,11 @@ class RemoteDeadlockResolver : public std::enable_shared_from_this<RemoteDeadloc
   void IncPgSessionReqVersion(
       const TransactionId& id, const TabletId& status_tablet,
       const std::string& err_msg, PgSessionRequestVersion pg_session_req_version) {
-    tserver::UpdateTransactionRequestPB req;
-    req.set_propagated_hybrid_time(client_->Clock()->Now().ToUint64());
-    req.set_tablet_id(status_tablet);
-    auto* state = req.mutable_state();
-    state->set_transaction_id(id.data(), id.size());
+    auto req = rpc::MakeSharedMessage<tserver::LWUpdateTransactionRequestPB>();
+    req->set_propagated_hybrid_time(client_->Clock()->Now().ToUint64());
+    req->dup_tablet_id(status_tablet);
+    auto* state = req->mutable_state();
+    state->dup_transaction_id(id.AsSlice());
     state->set_status(TransactionStatus::PENDING);
     StatusToPB(
         STATUS_EC_FORMAT(
@@ -472,7 +474,7 @@ class RemoteDeadlockResolver : public std::enable_shared_from_this<RemoteDeadloc
             TransactionRpcDeadline(),
             /*tablet=*/nullptr,
             client_,
-            &req,
+            std::move(req),
             [shared_this = shared_from(this), txn_id = id]
                 (const auto& status, const auto& req, const auto& resp) {
               VLOG_WITH_FUNC(1) << "Increment PgSessionReqVersion for deadlocked txn " << txn_id

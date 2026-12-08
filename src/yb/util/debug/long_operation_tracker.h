@@ -32,6 +32,12 @@ namespace yb {
 // Registering an operation with a duration shorter than 200ms additionally wakes the checker
 // thread, so that the stack trace warning is not skipped when such an operation expires and
 // completes between two scans.
+//
+// Operations started on a thread inside ScopedInlineLongOperationTracking are only checked when
+// they finish, without the checker thread: such threads (thread-per-core shards) interleave many
+// operations on fibers, so a dump of the thread's stack would show some other operation, and
+// registering every Read and Raft update with the checker thread cost more than the operations'
+// own bookkeeping.
 class LongOperationTracker {
  public:
   LongOperationTracker(const char* message, MonoDelta duration);
@@ -51,6 +57,24 @@ class LongOperationTracker {
 
  private:
   scoped_refptr<TrackedOperation> tracked_operation_;
+
+  // Set instead of tracked_operation_ for operations tracked inline.
+  const char* inline_message_ = nullptr;
+  CoarseTimePoint inline_start_;
+  CoarseTimePoint inline_deadline_;
+};
+
+// Makes LongOperationTrackers created on the calling thread track inline while alive.
+class ScopedInlineLongOperationTracking {
+ public:
+  ScopedInlineLongOperationTracking();
+  ~ScopedInlineLongOperationTracking();
+
+  ScopedInlineLongOperationTracking(const ScopedInlineLongOperationTracking&) = delete;
+  void operator=(const ScopedInlineLongOperationTracking&) = delete;
+
+ private:
+  bool previous_;
 };
 
 

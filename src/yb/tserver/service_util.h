@@ -281,7 +281,10 @@ void FillTabletConsensusInfoIfRequestOpIdStale(
     tablet::TabletPeerPtr peer, const Req* req, Resp* resp) {
   if constexpr (HasTabletConsensusInfo<Resp>::value) {
     auto outgoing_tablet_consensus_info = resp->mutable_tablet_consensus_info();
-    if (auto consensus = peer->GetRaftConsensus()) {
+    auto consensus = peer->GetRaftConsensus();
+    // Most clients are up to date: compare before copying the consensus state.
+    if (consensus &&
+        req->raft_config_opid_index() < consensus.get()->CommittedConfigOpIdIndexFromCache()) {
       auto cstate = consensus.get()->GetConsensusStateFromCache();
       if (cstate.has_config() &&
           req->raft_config_opid_index() < cstate.config().committed_op_index()) {

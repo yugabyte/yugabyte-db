@@ -129,6 +129,24 @@ static YbcAshQueryPlanPair qp_pair_to_be_popped_before_push =
  * yb_ash_parse_qp_pair    – the qp_pair saved by the hook so that
  *   exec_parse_message can pop it on exit.
  */
+/*
+ * Per-PID cache of the memory usage stored in samples. Reading a backend's
+ * memory usage walks its page tables, and the collector stores up to
+ * yb_ash_sample_size samples per tick, many from the same backends. A slot is
+ * picked by PID; a collision only costs a fresh read.
+ */
+#define YB_ASH_MEM_CACHE_SIZE 1024
+#define YB_ASH_MEM_CACHE_TTL_MS 10000
+
+typedef struct YbAshMemCacheEntry
+{
+	int			pid;
+	TimestampTz read_time;
+	int64_t		pss_mem_bytes;
+} YbAshMemCacheEntry;
+
+static YbAshMemCacheEntry yb_ash_mem_cache[YB_ASH_MEM_CACHE_SIZE];
+
 static bool yb_ash_in_parse_message = false;
 static bool yb_ash_parse_qp_pushed = false;
 static YbcAshQueryPlanPair yb_ash_parse_qp_pair =
@@ -201,6 +219,7 @@ static void YbAshMaybeReplaceSample(PGPROC *proc, const YbcWaitEventInfo *info, 
 static YbcWaitEventInfo YbGetWaitEventInfo(const PGPROC *proc);
 static void copy_pgproc_sample_fields(PGPROC *proc, const YbcWaitEventInfo *info, int index);
 static void copy_non_pgproc_sample_fields(TimestampTz sample_time, int index);
+static int64_t YbAshGetPssMemBytes(int pid, TimestampTz now);
 static void YbAshIncrementCircularBufferIndex(void);
 static YbcAshSample *YbAshGetNextCircularBufferSlot(void);
 
@@ -1148,8 +1167,6 @@ static void
 copy_non_pgproc_sample_fields(TimestampTz sample_time, int index)
 {
 	YbcAshSample *cb_sample = &yb_ash->circular_buffer[index];
-	int64_t		rss_mem_bytes = 0;
-	int64_t		pss_mem_bytes = 0;
 
 	/* top_level_node_id is constant for all PG samples */
 	Assert(YbGetLocalTServerUuid() != NULL);
@@ -1160,8 +1177,30 @@ copy_non_pgproc_sample_fields(TimestampTz sample_time, int index)
 	cb_sample->rpc_request_id = 0;
 	cb_sample->sample_time = sample_time;
 
-	YbPgGetCurRssPssMemUsage(cb_sample->metadata.pid, &rss_mem_bytes, &pss_mem_bytes);
-	cb_sample->metadata.pss_mem_bytes = (pss_mem_bytes != -1) ? pss_mem_bytes : rss_mem_bytes;
+	cb_sample->metadata.pss_mem_bytes =
+		YbAshGetPssMemBytes(cb_sample->metadata.pid, sample_time);
+}
+
+/*
+ * PSS of the backend, or RSS where PSS is unavailable, at most
+ * YB_ASH_MEM_CACHE_TTL_MS old.
+ */
+static int64_t
+YbAshGetPssMemBytes(int pid, TimestampTz now)
+{
+	YbAshMemCacheEntry *entry = &yb_ash_mem_cache[(uint32) pid % YB_ASH_MEM_CACHE_SIZE];
+	int64_t		rss_mem_bytes;
+	int64_t		pss_mem_bytes;
+
+	if (entry->pid == pid &&
+		!TimestampDifferenceExceeds(entry->read_time, now, YB_ASH_MEM_CACHE_TTL_MS))
+		return entry->pss_mem_bytes;
+
+	YbPgGetCurRssPssMemUsage(pid, &rss_mem_bytes, &pss_mem_bytes);
+	entry->pid = pid;
+	entry->read_time = now;
+	entry->pss_mem_bytes = (pss_mem_bytes != -1) ? pss_mem_bytes : rss_mem_bytes;
+	return entry->pss_mem_bytes;
 }
 
 /*

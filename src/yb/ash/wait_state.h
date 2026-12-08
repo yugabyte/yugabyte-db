@@ -371,6 +371,11 @@ struct AshMetadata {
 
   std::string ToString() const;
 
+  // The AshMetadataPB wire encoding of ToPB's result, written without building the message.
+  // Outbound RPCs send it in every header. wait_state-test checks it against the protobuf.
+  size_t SerializedSize() const;
+  uint8_t* SerializeToArray(uint8_t* out) const;
+
   void UpdateFrom(const AshMetadata& other) {
     if (!other.root_request_id.IsNil()) {
       root_request_id = other.root_request_id;

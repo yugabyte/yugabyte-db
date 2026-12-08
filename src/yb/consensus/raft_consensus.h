@@ -224,6 +224,9 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // This method is thread safe.
   ConsensusStatePB GetConsensusStateFromCache() const;
 
+  // GetConsensusStateFromCache().config().committed_op_index(), without the copy.
+  int64_t CommittedConfigOpIdIndexFromCache() const;
+
   RaftConfigPB CommittedConfig() const override;
   RaftConfigPB CommittedConfigUnlocked() const;
 

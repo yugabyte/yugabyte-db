@@ -1181,6 +1181,7 @@ void WaitForAsyncWriteRpc::OnKeyLookup(const Result<internal::RemoteTabletPtr>& 
   req_.set_tablet_id(tablet_id);
   VLOG(4) << "WaitForAsyncWriteRpc resolved key " << Slice(partition_key_).ToDebugHexString()
           << " to tablet " << tablet_id << " (tracking " << tracking_tablet_id_ << ")";
+  tablet_invoker_.ResetTo(*result);
   tablet_invoker_.Execute(tablet_id, /*leader_only=*/true);
 }
 

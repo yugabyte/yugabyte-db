@@ -46,6 +46,7 @@
 #include "yb/tserver/tablet_server.h"
 #include "yb/tserver/tserver.messages.h"
 #include "yb/tserver/tserver.pb.h"
+#include "yb/tserver/tserver_service.messages.h"
 #include "yb/tserver/tserver_xcluster_context_if.h"
 
 #include "yb/util/backoff_waiter.h"
@@ -245,14 +246,14 @@ class XClusterPersistenceGateTest : public PgMiniTestBase {
           is_commit ? "TabletServiceImpl::UpdateTransaction::BeforeStampedCommitAppend"
                     : "TabletServiceImpl::PerformWrite",
           [this, is_commit, database_oid](void* arg) {
-            const auto database_oid_seen = is_commit
-                                           ? static_cast<tserver::UpdateTransactionRequestPB*>(arg)
-                                                 ->state()
-                                                 .origination_info()
-                                                 .database_oid()
-                                           : static_cast<tserver::WriteRequestMsg*>(arg)
-                                                 ->origination_info()
-                                                 .database_oid();
+            const auto database_oid_seen =
+                is_commit ? static_cast<tserver::LWUpdateTransactionRequestPB*>(arg)
+                                ->state()
+                                .origination_info()
+                                .database_oid()
+                          : static_cast<tserver::WriteRequestMsg*>(arg)
+                                ->origination_info()
+                                .database_oid();
             if (database_oid_seen != database_oid || paused_.exchange(true)) {
               return;
             }

@@ -66,6 +66,39 @@ TEST(WaitStateTest, TestToAndFromPB) {
   testToAndFromPB();
 }
 
+TEST(WaitStateTest, SerializeMatchesProtobuf) {
+  std::vector<AshMetadata> cases;
+  cases.push_back(AshMetadata{});
+  for (int i = 0; i < 100; ++i) {
+    cases.push_back(GenerateRandomMetadata());
+  }
+  // Each field alone, to catch a wrong presence check or field number.
+  auto full = GenerateRandomMetadata();
+  full.addr_family = AF_INET6;
+  full.pid = -1;
+  cases.push_back(AshMetadata{.root_request_id = full.root_request_id});
+  cases.push_back(AshMetadata{.top_level_node_id = full.top_level_node_id});
+  cases.push_back(AshMetadata{.query_id = full.query_id});
+  cases.push_back(AshMetadata{.plan_id = full.plan_id});
+  cases.push_back(AshMetadata{.pid = full.pid});
+  cases.push_back(AshMetadata{.database_id = full.database_id});
+  cases.push_back(AshMetadata{.user_id = full.user_id});
+  cases.push_back(AshMetadata{.rpc_request_id = full.rpc_request_id});
+  cases.push_back(AshMetadata{.client_host_port = full.client_host_port});
+  cases.push_back(AshMetadata{.addr_family = full.addr_family});
+  cases.push_back(full);
+  for (const auto& meta : cases) {
+    AshMetadataPB pb;
+    meta.ToPB(&pb);
+    const auto expected = pb.SerializeAsString();
+    ASSERT_EQ(meta.SerializedSize(), expected.size()) << meta.ToString();
+    std::string actual(expected.size(), '\0');
+    auto* end = meta.SerializeToArray(pointer_cast<uint8_t*>(actual.data()));
+    ASSERT_EQ(end - pointer_cast<uint8_t*>(actual.data()), std::ssize(expected));
+    ASSERT_EQ(actual, expected) << meta.ToString();
+  }
+}
+
 TEST(WaitStateTest, TestUpdate) {
   AshMetadata meta1 = GenerateRandomMetadata();
   const AshMetadata meta1_copy = meta1;

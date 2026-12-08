@@ -339,6 +339,10 @@ ConsensusStatePB ReplicaState::GetConsensusStateFromCache() const {
   return cmeta_->GetConsensusStateFromCache();
 }
 
+int64_t ReplicaState::CommittedConfigOpIdIndexFromCache() const {
+  return cmeta_->CommittedConfigOpIdIndexFromCache();
+}
+
 PeerRole ReplicaState::GetActiveRoleUnlocked() const {
   DCHECK(IsLocked());
   return cmeta_->active_role();

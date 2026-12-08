@@ -1188,12 +1188,19 @@ Status Log::DoAppend(LogEntryBatch* entry_batch, SkipWalWrite skip_wal_write) {
 
     int64_t start_offset = active_segment_->written_offset();
 
-    LOG_SLOW_EXECUTION(WARNING, 50, "Append to log took a long time") {
+    // Wall time only: LOG_SLOW_EXECUTION reads thread CPU time with two getrusage calls per
+    // append, which was 135k syscalls/s per node with WAL appends on shards.
+    const auto append_start = CoarseMonoClock::now();
+    {
       SCOPED_LATENCY_METRIC(metrics_, append_latency);
       LongOperationTracker long_operation_tracker(
           "Log append", FLAGS_consensus_log_scoped_watch_delay_append_threshold_ms * 1ms);
 
       RETURN_NOT_OK(active_segment_->WriteEntryBatch(entry_batch_data));
+    }
+    const auto append_time = CoarseMonoClock::now() - append_start;
+    if (append_time > 50ms) {
+      LOG_WITH_PREFIX(WARNING) << "Append to log took a long time: " << MonoDelta(append_time);
     }
 
     if (metrics_) {

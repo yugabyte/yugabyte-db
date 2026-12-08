@@ -190,6 +190,11 @@ void TabletInvoker::Reset() {
   assign_new_leader_ = false;
 }
 
+void TabletInvoker::ResetTo(RemoteTabletPtr tablet) {
+  Reset();
+  tablet_ = std::move(tablet);
+}
+
 void TabletInvoker::Execute(TabletIdView tablet_id, bool leader_only) {
   if (tablet_id_.empty()) {
     if (!tablet_id.empty()) {
@@ -304,7 +309,11 @@ void TabletInvoker::Execute(TabletIdView tablet_id, bool leader_only) {
 
   VLOG(2) << "Tablet " << tablet_id_ << ": Sending " << command_->ToString() << " to replica "
           << current_ts_->ToString();
-  int64_t opid_index = client_->GetRaftConfigOpidIndex(tablet_id_);
+  // The cache keeps one RemoteTablet per tablet id, so tablet_ holds the same index the cache
+  // lookup would return, without taking the cache's lock.
+  int64_t opid_index = tablet_ && !FLAGS_TEST_always_return_consensus_info_for_succeeded_rpc
+      ? tablet_->raft_config_opid_index()
+      : client_->GetRaftConfigOpidIndex(tablet_id_);
   rpc_->SetRequestRaftConfigOpidIndex(opid_index);
 
   // Keep a refon trace, since it is possible that we receive reply before returning from async rpc,

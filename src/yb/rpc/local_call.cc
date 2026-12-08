@@ -191,65 +191,71 @@ void LocalYBInboundCall::TimeOut() {
 }
 
 void LocalYBInboundCallTracker::CallProcessed(InboundCall* call) {
-  std::lock_guard lg(lock_);
   CHECK_NOTNULL(call);
-  calls_being_handled_.erase(call->instance_id());
-  deadlines_.erase({call->GetClientDeadline(), call->instance_id()});
+  auto& stripe = StripeFor(call->instance_id());
+  std::lock_guard lg(stripe.lock);
+  stripe.calls_being_handled.erase(call->instance_id());
+  stripe.deadlines.erase({call->GetClientDeadline(), call->instance_id()});
 }
 
 void LocalYBInboundCallTracker::Enqueue(const LocalYBInboundCallPtr& call) {
   CHECK_NOTNULL(call)->SetCallProcessedListener(this);
-  std::lock_guard lg(lock_);
-  calls_being_handled_.emplace(call->instance_id(), call);
+  auto& stripe = StripeFor(call->instance_id());
+  std::lock_guard lg(stripe.lock);
+  stripe.calls_being_handled.emplace(call->instance_id(), call);
   if (call->can_time_out()) {
     const auto deadline = call->GetClientDeadline();
-    deadlines_.emplace(deadline, call->instance_id());
-    ScheduleTimeoutCheck(deadline);
+    stripe.deadlines.emplace(deadline, call->instance_id());
+    ScheduleTimeoutCheck(stripe, deadline);
   }
 }
 
-void LocalYBInboundCallTracker::ScheduleTimeoutCheck(CoarseTimePoint deadline) {
+void LocalYBInboundCallTracker::ScheduleTimeoutCheck(Stripe& stripe, CoarseTimePoint deadline) {
   // Checking a bit after the deadline lets the coarse clock reach it too. Otherwise the caller
   // could retry, reusing the buffers that the handler still uses.
   constexpr auto kCheckDelay = 10ms;
   const auto check_time = deadline + kCheckDelay;
-  if (check_time >= next_timeout_check_) {
+  if (check_time >= stripe.next_timeout_check) {
     return;
   }
-  if (timeout_check_task_ != kUninitializedScheduledTaskId) {
-    scheduler_.Abort(timeout_check_task_);
+  if (stripe.timeout_check_task != kUninitializedScheduledTaskId) {
+    scheduler_.Abort(stripe.timeout_check_task);
   }
-  next_timeout_check_ = check_time;
-  timeout_check_task_ = scheduler_.Schedule(
-      [this](ScheduledTaskId task_id, const Status& status) { CheckTimeouts(task_id, status); },
+  stripe.next_timeout_check = check_time;
+  stripe.timeout_check_task = scheduler_.Schedule(
+      [this, &stripe](ScheduledTaskId task_id, const Status& status) {
+        CheckTimeouts(stripe, task_id, status);
+      },
       ToSteady(check_time));
 }
 
-void LocalYBInboundCallTracker::CheckTimeouts(ScheduledTaskId task_id, const Status& status) {
+void LocalYBInboundCallTracker::CheckTimeouts(
+    Stripe& stripe, ScheduledTaskId task_id, const Status& status) {
   if (!status.ok()) {
     return;
   }
   std::vector<LocalYBInboundCallPtr> expired_calls;
   {
-    std::lock_guard lg(lock_);
-    if (task_id != timeout_check_task_) {
+    std::lock_guard lg(stripe.lock);
+    if (task_id != stripe.timeout_check_task) {
       // Was rescheduled to an earlier time while this task was starting.
       return;
     }
-    timeout_check_task_ = kUninitializedScheduledTaskId;
-    next_timeout_check_ = CoarseTimePoint::max();
+    stripe.timeout_check_task = kUninitializedScheduledTaskId;
+    stripe.next_timeout_check = CoarseTimePoint::max();
     const auto now = CoarseMonoClock::now();
-    while (!deadlines_.empty() && deadlines_.begin()->first <= now) {
-      auto it = calls_being_handled_.find(deadlines_.begin()->second);
-      if (it != calls_being_handled_.end()) {
+    auto& deadlines = stripe.deadlines;
+    while (!deadlines.empty() && deadlines.begin()->first <= now) {
+      auto it = stripe.calls_being_handled.find(deadlines.begin()->second);
+      if (it != stripe.calls_being_handled.end()) {
         if (auto call = it->second.lock()) {
           expired_calls.push_back(std::move(call));
         }
       }
-      deadlines_.erase(deadlines_.begin());
+      deadlines.erase(deadlines.begin());
     }
-    if (!deadlines_.empty()) {
-      ScheduleTimeoutCheck(deadlines_.begin()->first);
+    if (!deadlines.empty()) {
+      ScheduleTimeoutCheck(stripe, deadlines.begin()->first);
     }
   }
   for (const auto& call : expired_calls) {
@@ -259,16 +265,18 @@ void LocalYBInboundCallTracker::CheckTimeouts(ScheduledTaskId task_id, const Sta
 
 Status LocalYBInboundCallTracker::DumpRunningRpcs(
     const DumpRunningRpcsRequestPB& req, DumpRunningRpcsResponsePB* resp) {
-  decltype(calls_being_handled_) active_calls;
-  {
-    std::lock_guard lg(lock_);
-    active_calls = calls_being_handled_;
+  std::vector<LocalYBInboundCallWeakPtr> active_calls;
+  for (auto& stripe : stripes_) {
+    std::lock_guard lg(stripe.lock);
+    for (const auto& [_, weak_call] : stripe.calls_being_handled) {
+      active_calls.push_back(weak_call);
+    }
   }
   auto* local_calls = resp->mutable_local_calls();
   local_calls->set_remote_ip("local calls");
   local_calls->set_state(RpcConnectionPB::StateType::RpcConnectionPB_StateType_OPEN);
   local_calls->mutable_calls_in_flight()->Reserve(yb::narrow_cast<int>(active_calls.size()));
-  for (const auto& [_, weak_call] : active_calls) {
+  for (const auto& weak_call : active_calls) {
     if (auto ptr = weak_call.lock()) {
       ptr->DumpPB(req, local_calls->add_calls_in_flight());
     }

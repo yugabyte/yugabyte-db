@@ -150,6 +150,8 @@ class TabletInvoker {
 
   // Clear per-tablet state so the next Execute can target a different tablet.
   void Reset();
+  // Reset to target `tablet`, already resolved by the caller, so Execute skips the lookup by id.
+  void ResetTo(RemoteTabletPtr tablet);
 
   // Returns true when whole operation is finished, false otherwise.
   bool Done(Status* status);

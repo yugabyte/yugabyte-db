@@ -194,6 +194,8 @@ class ReplicaState {
   // This method is thread safe.
   ConsensusStatePB GetConsensusStateFromCache() const;
 
+  int64_t CommittedConfigOpIdIndexFromCache() const;
+
   // Returns the currently active Raft role.
   PeerRole GetActiveRoleUnlocked() const;
 

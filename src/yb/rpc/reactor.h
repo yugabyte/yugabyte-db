@@ -168,6 +168,9 @@ class Reactor {
   // Causes AsyncHandler() to be called on the reactor thread. We should never need to call this
   // function from the reactor thread.
   void WakeThread() EXCLUDES_REACTOR_THREAD;
+  // Wakes the loop only if it is blocked, or about to block, waiting for events. Callers must
+  // first publish their work through a flag that PrepareToBlock checks.
+  void WakeThreadIfSleeping();
 
   // Drop all connections with remote address. Used in tests with broken connectivity.
   void DropIncomingWithRemoteAddress(const IpAddress& address) ON_REACTOR_THREAD;
@@ -285,6 +288,11 @@ class Reactor {
   // Runs queued coroutines and posted tasks; the event loop's pre-block hook. Returns true if work
   // remains, so the loop polls instead of blocking.
   bool RunQueuedWork() ON_REACTOR_THREAD;
+  // The pre-block hook: runs queued work, then marks the loop as sleeping unless other threads
+  // queued more in the meantime. Returns true if the loop must not block.
+  bool PrepareToBlock() ON_REACTOR_THREAD;
+  // Runs the tasks queued by ScheduleReactorTask, or starts shutting down.
+  void RunPendingTasks() ON_REACTOR_THREAD;
   // Moves the items other threads queued into urgent_run_queue_ and run_queue_ (at its front or
   // back).
   void TakeRemoteRunItems(bool to_front) ON_REACTOR_THREAD;
@@ -425,6 +433,14 @@ class Reactor {
 
   // Tasks to be run within the reactor thread.
   ReactorTasks pending_tasks_ GUARDED_BY(pending_tasks_mtx_);
+  // Whether pending_tasks_ may be non-empty; the loop checks it before blocking.
+  std::atomic<bool> pending_tasks_pending_{false};
+
+  // Set by the reactor thread just before the loop blocks, and cleared when it wakes or when a
+  // poster wakes it. A post to an awake reactor skips the eventfd write: the reactor sees the
+  // post's pending flag before it blocks. Posters and PrepareToBlock order their flag store and
+  // the other's load with seq_cst fences.
+  std::atomic<bool> sleeping_{false};
 
   // ----------------------------------------------------------------------------------------------
   // Fields protected by outbound_queue_mtx_

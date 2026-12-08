@@ -35,6 +35,7 @@
 
 #include "yb/util/async_io.h"
 #include "yb/util/coro/fiber.h"
+#include "yb/util/debug/long_operation_tracker.h"
 
 #include <netinet/in.h>
 #include <stdlib.h>
@@ -44,6 +45,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 
@@ -277,7 +279,10 @@ Reactor::Reactor(Messenger* messenger,
   // the busy-reactors gauge reflects reactors actively processing rather than idle-waiting.
   loop_->SetBusyCallbacks(
       [this] { DecrementGauge(messenger_.rpc_metrics()->busy_reactors); },
-      [this] { IncrementGauge(messenger_.rpc_metrics()->busy_reactors); });
+      [this] {
+        sleeping_.store(false, std::memory_order_relaxed);
+        IncrementGauge(messenger_.rpc_metrics()->busy_reactors);
+      });
 
   VLOG_WITH_PREFIX(1) << "Create reactor (event loop backend: " << loop_->BackendName()
                       << ") with keep alive_time: " << yb::ToString(connection_keepalive_time_)
@@ -312,7 +317,7 @@ Status Reactor::Init() {
 
   loop_->SetPreBlockHook([this] {
     ReactorThreadRoleGuard guard;
-    return RunQueuedWork();
+    return PrepareToBlock();
   });
 
   // Register the timer watcher.
@@ -504,6 +509,38 @@ void Reactor::WakeThread() {
   async_->Send();
 }
 
+void Reactor::WakeThreadIfSleeping() {
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (sleeping_.load(std::memory_order_relaxed) &&
+      sleeping_.exchange(false, std::memory_order_relaxed)) {
+    async_->Send();
+  }
+}
+
+bool Reactor::PrepareToBlock() {
+  if (pending_tasks_pending_.load(std::memory_order_acquire) &&
+      state() == ReactorState::kRunning) {
+    RunPendingTasks();
+    // Shutdown began while the tasks ran; the loop may already be breaking.
+    if (PREDICT_FALSE(HasReactorStartedClosing(state()))) {
+      return true;
+    }
+  }
+  if (RunQueuedWork()) {
+    return true;
+  }
+  sleeping_.store(true, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  // While closing, AsyncHandler takes the pending tasks; StartShutdown always writes the eventfd.
+  if (remote_run_queue_pending_.load(std::memory_order_relaxed) ||
+      (pending_tasks_pending_.load(std::memory_order_relaxed) &&
+       state() == ReactorState::kRunning)) {
+    sleeping_.store(false, std::memory_order_relaxed);
+    return true;
+  }
+  return false;
+}
+
 void Reactor::CheckReadyToStop() {
   bool all_connections_idle;
   {
@@ -545,7 +582,10 @@ void Reactor::CheckReadyToStop() {
 // new outbound Transfer ready to send.
 void Reactor::AsyncHandler(int revents) {
   VLOG_WITH_PREFIX_AND_FUNC(4) << "Events: " << revents;
+  RunPendingTasks();
+}
 
+void Reactor::RunPendingTasks() {
   auto scope_exit = ScopeExit([this] {
     // Thread safety analysis does not realize that this scope exit closure only runs in this
     // function that is already running on reactor thread.
@@ -558,6 +598,7 @@ void Reactor::AsyncHandler(int revents) {
   {
     std::lock_guard pending_tasks_lock(pending_tasks_mtx_);
     pending_tasks_being_processed_.swap(pending_tasks_);
+    pending_tasks_pending_.store(false, std::memory_order_relaxed);
   }
 
   if (PREDICT_FALSE(HasReactorStartedClosing(state()))) {
@@ -778,6 +819,10 @@ void Reactor::RunThread() {
     coro::ScopedCurrentExecutor scoped_executor(&executor_);
     ScopedCurrentShard scoped_shard(this);
     ScopedAsyncIo scoped_async_io(loop_->async_io());
+    std::optional<ScopedInlineLongOperationTracking> inline_tracking;
+    if (ThreadPerCoreEnabled()) {
+      inline_tracking.emplace();
+    }
     loop_->Run();
   }
   CloseRunQueues();
@@ -814,11 +859,11 @@ void Reactor::EnqueueRunItem(RunItem item) {
     queued_run_items_.fetch_add(1, std::memory_order_relaxed);
     return;
   }
-  bool wake = false;
+  bool queued = false;
   {
     std::lock_guard lock(remote_run_queue_mtx_);
     if (!run_queues_closed_) {
-      wake = remote_run_queue_.empty();
+      queued = true;
       remote_run_queue_.push_back(item);
       if (item.urgent) {
         remote_urgent_pending_.store(true, std::memory_order_release);
@@ -828,9 +873,9 @@ void Reactor::EnqueueRunItem(RunItem item) {
       item = RunItem{};
     }
   }
-  if (wake) {
-    WakeThread();
-  } else if (item.handle || item.task) {
+  if (queued) {
+    WakeThreadIfSleeping();
+  } else {
     ExecuteRunItem(item);
   }
 }
@@ -1243,11 +1288,13 @@ Status Reactor::ScheduleReactorTask(ReactorTaskPtr task, bool even_if_not_runnin
   // task should never be null, so not using an SCHECK here.
   CHECK_NOTNULL(task);
   bool was_empty;
+  bool running;
   {
     // Even though state_ is atomic, we still need to take the lock to make sure state_
     // and pending_tasks_ are being modified in a consistent way.
     std::lock_guard pending_tasks_lock(pending_tasks_mtx_);
     auto current_state = state();
+    running = current_state == ReactorState::kRunning;
     bool failure = even_if_not_running ? current_state == ReactorState::kClosed
                                        : current_state != ReactorState::kRunning;
     if (failure) {
@@ -1264,8 +1311,12 @@ Status Reactor::ScheduleReactorTask(ReactorTaskPtr task, bool even_if_not_runnin
     }
     was_empty = pending_tasks_.empty();
     pending_tasks_.push_back(std::move(task));
+    pending_tasks_pending_.store(true, std::memory_order_relaxed);
   }
-  if (was_empty) {
+  if (running) {
+    WakeThreadIfSleeping();
+  } else if (was_empty) {
+    // PrepareToBlock leaves tasks to AsyncHandler unless the reactor is running.
     WakeThread();
   }
 

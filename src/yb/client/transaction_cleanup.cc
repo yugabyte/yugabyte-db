@@ -20,9 +20,11 @@
 
 #include "yb/server/clock.h"
 
+#include "yb/tserver/tserver_service.messages.h"
 #include "yb/tserver/tserver_service.proxy.h"
 
 #include "yb/util/logging.h"
+#include "yb/util/memory/arena.h"
 #include "yb/util/result.h"
 
 using namespace std::literals;
@@ -86,14 +88,14 @@ class TransactionCleanup : public std::enable_shared_from_this<TransactionCleanu
                                  << status;
         continue;
       }
-      calls_.emplace_back();
+      calls_.emplace_back(&arena_);
       auto& call = calls_.back();
 
       auto& request = call.request;
-      request.set_tablet_id(tablet_id);
+      request.dup_tablet_id(tablet_id);
       request.set_propagated_hybrid_time(now);
       auto& state = *request.mutable_state();
-      state.set_transaction_id(transaction_id_.data(), transaction_id_.size());
+      state.dup_transaction_id(transaction_id_.AsSlice());
       state.set_status(type_ == CleanupType::kImmediate ? TransactionStatus::IMMEDIATE_CLEANUP
                                                         : TransactionStatus::GRACEFUL_CLEANUP);
       state.set_sealed(sealed_);
@@ -114,8 +116,10 @@ class TransactionCleanup : public std::enable_shared_from_this<TransactionCleanu
   }
 
   struct Call {
-    tserver::UpdateTransactionRequestPB request;
-    tserver::UpdateTransactionResponsePB response;
+    explicit Call(ThreadSafeArena* arena) : request(arena), response(arena) {}
+
+    tserver::LWUpdateTransactionRequestPB request;
+    tserver::LWUpdateTransactionResponsePB response;
     rpc::RpcController controller;
   };
 
@@ -126,6 +130,8 @@ class TransactionCleanup : public std::enable_shared_from_this<TransactionCleanu
   const CleanupType type_;
 
   std::mutex mutex_;
+  // Holds the messages of calls_, so must outlive it.
+  ThreadSafeArena arena_;
   boost::container::stable_vector<Call> calls_ GUARDED_BY(mutex_);
 };
 
