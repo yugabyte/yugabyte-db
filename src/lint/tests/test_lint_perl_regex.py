@@ -68,9 +68,25 @@ def test_an_escaped_delimiter_stays_in_the_pattern():
 
 
 def test_an_unescaped_delimiter_ends_the_pattern_even_inside_a_class():
-    # As in PHP, the pattern is "[a", and "-]+/m" would be modifiers.
-    with pytest.raises(re.error):
+    # As in PHP, the pattern is "[a", and "-]+/m" are modifiers.
+    with pytest.raises(ValueError, match="'-'"):
         lint._parse_perl_regex("/[a/-]+/m")
+
+
+def test_an_unknown_modifier_raises_even_if_the_pattern_compiles():
+    # PHP reports "Unknown modifier 'b'".  The pattern "a" alone would compile.
+    with pytest.raises(ValueError, match="'b'"):
+        lint._parse_perl_regex("/a/b/m")
+
+
+def test_a_pcre_modifier_without_a_translation_raises():
+    with pytest.raises(ValueError, match="'x'"):
+        lint._parse_perl_regex("/a b/x")
+
+
+def test_supported_modifiers_set_their_flags():
+    flags = lint._parse_perl_regex("/a/ims").flags
+    assert flags & re.IGNORECASE and flags & re.MULTILINE and flags & re.DOTALL
 
 
 def test_eslint_ui_regex_reads_eslint_stylish_output():

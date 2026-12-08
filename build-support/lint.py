@@ -327,12 +327,17 @@ def run_golint(linter: Linter, files: list[str]) -> list[Message]:
 _PERL_NAMED_GROUP = re.compile(r"(?<!\\)((?:\\\\)*)\(\?<([A-Za-z_]\w*)>")
 
 
+_PERL_FLAGS = {"i": re.IGNORECASE, "m": re.MULTILINE, "s": re.DOTALL}
+
+
 def _parse_perl_regex(raw_regex: str) -> re.Pattern:
     """Convert a Perl-style ``/pattern/flags`` string (as used in .lint) into a Python pattern."""
     delim = raw_regex[0]
     # Like arcanist (PHP's preg_match), end the pattern at the first unescaped delimiter, even
-    # inside [...].  Ending it at a later delimiter would let a regex that arcanist rejects with
-    # "Unknown modifier" compile here.
+    # inside [...], and reject a modifier after it that is not in _PERL_FLAGS.  A regex that
+    # arcanist rejects with "Unknown modifier" then fails here too.  So does one with a PCRE
+    # modifier that has no translation here, such as x, rather than compiling to a different
+    # pattern.
     end = 1
     while end < len(raw_regex) and raw_regex[end] != delim:
         end += 2 if raw_regex[end] == "\\" else 1
@@ -341,14 +346,11 @@ def _parse_perl_regex(raw_regex: str) -> re.Pattern:
     # arcanist (PHP/PCRE) accepts both (?P<name>...) and (?<name>...); Python's re only accepts
     # the first, so rewrite the second.
     body = _PERL_NAMED_GROUP.sub(r"\1(?P<\2>", raw_regex[1:end])
-    flags_str = raw_regex[end + 1:]
     re_flags = 0
-    if "i" in flags_str:
-        re_flags |= re.IGNORECASE
-    if "s" in flags_str:
-        re_flags |= re.DOTALL
-    if "m" in flags_str:
-        re_flags |= re.MULTILINE
+    for flag in raw_regex[end + 1:]:
+        if flag not in _PERL_FLAGS:
+            raise ValueError(f"unsupported modifier {flag!r} in {raw_regex!r}")
+        re_flags |= _PERL_FLAGS[flag]
     return re.compile(body, re_flags)
 
 
