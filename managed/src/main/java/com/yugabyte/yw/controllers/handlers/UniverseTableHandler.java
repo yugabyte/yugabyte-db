@@ -161,15 +161,35 @@ public class UniverseTableHandler {
     List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> tableInfoList =
         response.getTableInfoList();
 
-    return getTableInfoRespFromTableInfo(
-        universe,
-        tableInfoList,
-        includeParentTableInfo,
-        excludeColocatedTables,
-        includeColocatedParentTables,
-        xClusterSupportedOnly,
-        false /* includePostgresSystemTables */,
-        includeMatviewTables);
+    List<TableInfoResp> tableInfoRespList =
+        getTableInfoRespFromTableInfo(
+            universe,
+            tableInfoList,
+            includeParentTableInfo,
+            excludeColocatedTables,
+            includeColocatedParentTables,
+            xClusterSupportedOnly,
+            false /* includePostgresSystemTables */,
+            includeMatviewTables);
+
+    // The table picker does not offer an index on a materialized view unless materialized views
+    // are offered too. This filter lives here rather than in getTableInfoRespFromTableInfo so that
+    // the details of a config that already replicates such an index still resolve.
+    if (xClusterSupportedOnly && !includeMatviewTables) {
+      Set<UUID> matviewTableUuids =
+          tableInfoList.stream()
+              .filter(TableInfoUtil::isMatviewTable)
+              .map(tableInfo -> getUUIDRepresentation(tableInfo.getId().toStringUtf8()))
+              .collect(Collectors.toSet());
+      tableInfoRespList =
+          tableInfoRespList.stream()
+              .filter(
+                  tableInfoResp ->
+                      tableInfoResp.mainTableUUID == null
+                          || !matviewTableUuids.contains(tableInfoResp.mainTableUUID))
+              .collect(Collectors.toList());
+    }
+    return tableInfoRespList;
   }
 
   public List<TableInfoResp> getTableInfoRespFromTableInfo(

@@ -38,6 +38,10 @@ TAG_FLAG(ysql_disable_index_backfill, advanced);
 DEPRECATE_FLAG(bool, enable_pg_savepoints, "04_2024");
 DEPRECATE_FLAG(bool, ysql_yb_disable_ddl_transaction_block_for_read_committed, "09_2026");
 
+// pggate packs inserted rows with this version too.
+DEFINE_RUNTIME_AUTO_bool(ysql_use_packed_row_v2, kExternal, false, true,
+    "Whether to use packed row V2 when row packing is enabled.");
+
 DEFINE_RUNTIME_AUTO_bool(enable_automatic_tablet_splitting, kExternal, false, true,
     "If false, disables automatic tablet splitting driven from the yb-master side, and in this "
     "case the value of tserver's ysql_num_tablets is recommended to be set to -1.");
@@ -128,6 +132,11 @@ DEFINE_RUNTIME_PG_PREVIEW_FLAG(bool, yb_enable_replication_slot_exclusive_lock, 
     "Acquire a cluster-wide exclusive advisory lock while a replication slot is "
     "in use so that only one consumer can use it at a time across the universe.");
 
+DEFINE_test_flag(bool, cdcsdk_enable_publication_scoped_replication_slots, false,
+    "When enabled, a replication slot can be bound to a publication, and it then retains "
+    "resources only for the tables of that publication instead of all the tables of the "
+    "database.");
+
 DEFINE_RUNTIME_PG_FLAG(int32, yb_replication_slot_wait_max_retries, 0,
     "Maximum number of advisory-lock RPC timeout retries for "
     "DROP_REPLICATION_SLOT ... WAIT before giving up with an error. "
@@ -142,7 +151,8 @@ DEFINE_RUNTIME_bool(enable_table_rewrite_for_cdcsdk_table, true,
     "When set, CDC will not block DDLs causing table rewrites. Also records from the re-written "
     "tablets will be streamed by CDC after finishing the streaming of data from older tablets.");
 
-DEFINE_test_flag(bool, ysql_yb_enable_replication_slot_transactional_ddl, false,
+DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_enable_replication_slot_transactional_ddl,
+    kLocalPersisted, false, true,
     "When set, logical replication with transactional DDL support is enabled.");
 
 DEFINE_NON_RUNTIME_bool(TEST_hide_details_for_pg_regress, false,
@@ -291,19 +301,22 @@ DEFINE_RUNTIME_bool(pg_client_use_shared_memory, !yb::kIsMac,
 DEFINE_NON_RUNTIME_bool(enable_object_lock_fastpath, !yb::kIsMac,
     "Whether to use shared memory fastpath for shared object locks.");
 
-DEFINE_NON_RUNTIME_bool(ysql_enable_concurrent_ddl, kEnableDdlTransactionBlocks,
-    "[This is an advanced flag, avoid using it unless recommended by Yugabyte "
-    "support.] Use this flag to toggle support for concurrent DDLs.");
-DEFINE_validator(ysql_enable_concurrent_ddl,
-    FLAG_REQUIRES_FLAG_VALIDATOR(enable_object_locking_for_table_locks),
-    FLAG_REQUIRED_BY_FLAG_VALIDATOR(enable_object_locking_for_table_locks));
+DEFINE_NON_RUNTIME_bool(ysql_enable_concurrent_ddl, true,
+    "Takes effect only when enable_object_locking_for_table_locks is true and "
+    "disable_global_object_locks is false. When true, DDLs on unrelated objects run "
+    "concurrently, and object locks order DDLs on related objects. When false, the DDLs in a "
+    "database that increment the catalog version run one at a time, even on unrelated objects. "
+    "These do not wait: DDLs that do not increment the catalog version, ANALYZEs from the "
+    "auto-analyze service, CREATE DATABASE, and DDLs replayed from a ysql_dump script "
+    "(yb_binary_restore). Any other DDL that increments the catalog version of every database, "
+    "such as one that changes a shared catalog, waits only for the DDLs in the database it runs "
+    "in. Set the same "
+    "value on every tserver: a DDL on a tserver where it is true does not wait.");
 
 DEFINE_validator(enable_object_locking_for_table_locks,
     FLAG_REQUIRES_FLAG_VALIDATOR(ysql_yb_ddl_transaction_block_enabled),
-    FLAG_REQUIRES_FLAG_VALIDATOR(ysql_enable_concurrent_ddl),
     FLAG_REQUIRES_FLAG_VALIDATOR(ysql_yb_enable_invalidation_messages),
     FLAG_REQUIRES_NONZERO_FLAG_VALIDATOR(refresh_waiter_timeout_ms),
-    FLAG_REQUIRED_BY_FLAG_VALIDATOR(ysql_enable_concurrent_ddl),
     FLAG_REQUIRED_BY_FLAG_VALIDATOR(ysql_yb_ddl_transaction_block_enabled),
     FLAG_DELAYED_COND_VALIDATOR(
         !_value || ::yb::flags_internal::compare_greater_equal(
@@ -444,7 +457,8 @@ DEFINE_RUNTIME_int32(db_history_retention_pin_min_txn_age_sec, 300,
     "value must be less than timestamp_history_retention_interval_sec to prevent "
     "snapshot too old errors.");
 
-DEFINE_RUNTIME_PG_FLAG(bool, yb_enable_listen_notify, false, "Enable YSQL LISTEN/NOTIFY.");
+DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_enable_listen_notify, kLocalPersisted, false, true,
+    "Enable YSQL LISTEN/NOTIFY.");
 DEFINE_RUNTIME_PG_FLAG(int32, yb_test_notify_queue_max_pages, 0,
     "When positive, artificially limits the NOTIFY queue to this many pages for testing.");
 DEFINE_RUNTIME_AUTO_bool(ysql_enable_auto_analyze_infra, kLocalPersisted, false, true,

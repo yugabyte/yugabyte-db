@@ -208,7 +208,8 @@ struct TierReconcileResult {
   // The pass's verdict changed status.state. A change made under the pass by
   // SetTierMigrationTarget is not counted: that call reports its own.
   bool state_changed = false;
-  // A split child whose post-split compaction has not run yet: nothing scanned or scheduled.
+  // A split child whose RocksDB parent data has not been compacted away yet: nothing scanned or
+  // scheduled. The reconciler counts these and reports them through its metrics.
   bool awaiting_post_split_compaction = false;
 };
 
@@ -593,6 +594,7 @@ class Tablet : public AbstractTablet,
   Status HandlePgsqlReadRequest(
       const docdb::ReadOperationData& read_operation_data,
       bool is_explicit_request_read_time,
+      const TableInfoPtr& table_info,
       const PgsqlReadRequestMsg& pgsql_read_request,
       const TransactionMetadataMsg& transaction_metadata,
       const SubTransactionMetadataMsg& subtransaction_metadata,
@@ -603,6 +605,7 @@ class Tablet : public AbstractTablet,
       TabletMetrics* metrics,
       const docdb::ReadOperationData& read_operation_data,
       bool is_explicit_request_read_time,
+      const TableInfo& table_info,
       const PgsqlReadRequestMsg& pgsql_read_request,
       const TransactionMetadataMsg& transaction_metadata,
       const SubTransactionMetadataMsg& subtransaction_metadata,
@@ -681,6 +684,10 @@ class Tablet : public AbstractTablet,
   // This means that full compactions can now garbage collect delete markers.
   Status MarkBackfillDone(
       const OpId& op_id, const TableId& table_id = "", uint64_t birth_time = 0);
+
+  // Used to finalize the birth_time of a nonconcurrently built index on its tablets.
+  Status MarkNonConcurrentIndexDone(
+      const OpId& op_id, const TableId& table_id, uint64_t birth_time);
 
   // Change wal_retention_secs in the metadata.
   Status AlterWalRetentionSecs(ChangeMetadataOperation* operation);
@@ -913,6 +920,10 @@ class Tablet : public AbstractTablet,
   // bounds are initialized as it is supposed that these key bounds are setup during tablet split.
   const docdb::KeyBounds& key_bounds() const {
     return key_bounds_;
+  }
+
+  const docdb::EncodedPartitionBounds& encoded_partition_bounds() const {
+    return encoded_partition_bounds_;
   }
 
   docdb::DocDB doc_db(TabletMetrics* metrics = nullptr) const {
@@ -1179,6 +1190,13 @@ class Tablet : public AbstractTablet,
   // full compaction.
   bool IsEligibleForFullCompaction();
 
+  // Returns ServiceUnavailable until DoEnableCompactions enables compactions, e.g. during startup.
+  Status CheckCompactionsEnabled() const;
+
+  // Waits until DoEnableCompactions enables compactions, which a tablet completing startup does
+  // soon. Fails if the tablet shuts down, or if its peer fails and so never completes startup.
+  Status WaitCompactionsEnabled(CoarseTimePoint deadline) const;
+
   // Verifies the data on this tablet for consistency. Returns status OK if checks pass.
   Status VerifyDataIntegrity();
 
@@ -1337,7 +1355,7 @@ class Tablet : public AbstractTablet,
   void CleanupIntentFiles();
 
   void TEST_SleepBeforeApplyIntents(MonoDelta value) {
-    TEST_sleep_before_apply_intents_ = value;
+    TEST_sleep_before_apply_intents_.store(value, std::memory_order_relaxed);
   }
 
   void TEST_SleepBeforeDeleteIntentsFile(MonoDelta value) {
@@ -1378,7 +1396,6 @@ class Tablet : public AbstractTablet,
  private:
   friend class Iterator;
   friend class TabletPeerTest;
-  friend class ScopedReadOperation;
   friend class TabletComponent;
 
   class RocksDbListener;
@@ -1434,6 +1451,9 @@ class Tablet : public AbstractTablet,
       const PgsqlReadRequestMsg& pgsql_read_request, size_t row_count) const;
 
   const std::string* NextReadPartitionKey(const PgsqlReadRequestMsg& pgsql_read_request) const;
+
+  bool SwitchToNextTablet(
+    const PgsqlReadRequestMsg& pgsql_read_request, const PgsqlResponseMsg& response) const;
 
   Status TriggerManualCompactionSyncUnsafe(
       rocksdb::CompactionReason reason,
@@ -1543,6 +1563,10 @@ class Tablet : public AbstractTablet,
   // True when a post-split compaction should be (re)scheduled: split child with RocksDB parent
   // data still present, or with a vector index post-split compaction still required.
   bool NeedPostSplitCompaction();
+
+  // Split child whose RocksDB parent data has not been compacted away yet. The RocksDB half of
+  // NeedPostSplitCompaction(); the tier migration pass waits on this alone.
+  bool HasUncompactedRocksDbParentData() const;
 
   template <class PB>
   Result<IsolationLevel> DoGetIsolationLevel(const PB& transaction);
@@ -1658,6 +1682,10 @@ class Tablet : public AbstractTablet,
     kShutdown
   };
   State state_ = kInitialized;
+
+  // Set by DoEnableCompactions. RocksDB instances are opened with compactions disabled, e.g. at
+  // startup and when a restore reopens them.
+  std::atomic<bool> compactions_enabled_{false};
 
   // Fault hooks. In production code, these will always be nullptr.
   std::shared_ptr<CompactionFaultHooks> compaction_hooks_;
@@ -1829,6 +1857,8 @@ class Tablet : public AbstractTablet,
 
   IsSysCatalogTablet is_sys_catalog_;
   TransactionsEnabled txns_enabled_;
+  // Primary table's is_transactional, fixed for the table's lifetime.
+  const bool is_transactional_table_;
 
   // Serial token on TabletInitData::intent_cleanup_pool for intent SST file cleanup and for the
   // regular DB flushes requested by the intents DB flush filter. Null without a transaction
@@ -1929,49 +1959,11 @@ class Tablet : public AbstractTablet,
   mutable simple_spinlock cdcsdk_retention_barrier_lock_;
   MonoTime cdcsdk_block_barrier_revision_start_time_ = MonoTime::Now();
 
-  MonoDelta TEST_sleep_before_apply_intents_;
+  std::atomic<MonoDelta> TEST_sleep_before_apply_intents_{MonoDelta::kZero};
   MonoDelta TEST_sleep_before_delete_intents_file_;
   std::atomic<bool> TEST_disable_flush_on_shutdown_{false};
 
   DISALLOW_COPY_AND_ASSIGN(Tablet);
-};
-
-// A helper class to manage read transactions. Grabs and registers a read point with the tablet
-// when created, and deregisters the read point when this object is destructed.
-// TODO: should reference the tablet as a shared pointer (make sure there are no reference cycles.)
-class ScopedReadOperation {
- public:
-  ScopedReadOperation() : tablet_(nullptr) {}
-  ScopedReadOperation(ScopedReadOperation&& rhs)
-      : tablet_(rhs.tablet_), read_time_(rhs.read_time_) {
-    rhs.tablet_ = nullptr;
-  }
-
-  void operator=(ScopedReadOperation&& rhs);
-
-  static Result<ScopedReadOperation> Create(
-      AbstractTablet* tablet,
-      RequireLease require_lease,
-      ReadHybridTime read_time);
-
-  ScopedReadOperation(const ScopedReadOperation&) = delete;
-  void operator=(const ScopedReadOperation&) = delete;
-
-  ~ScopedReadOperation();
-
-  const ReadHybridTime& read_time() const { return read_time_; }
-
-  Status status() const { return status_; }
-
-  void Reset();
-
- private:
-  explicit ScopedReadOperation(
-      AbstractTablet* tablet, const ReadHybridTime& read_time);
-
-  AbstractTablet* tablet_;
-  ReadHybridTime read_time_;
-  Status status_;
 };
 
 bool IsSchemaVersionCompatible(

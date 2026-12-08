@@ -523,7 +523,8 @@ Status ReleaseLockGloballyAt(
   controller.set_timeout(rpc_timeout);
   auto req = ReleaseRequestFor<master::ReleaseObjectLocksGlobalRequestPB>(
       session_host_uuid, owner, lease_epoch, clock, apply_after);
-  return proxy->ReleaseObjectLocksGlobal(req, &resp, &controller);
+  RETURN_NOT_OK(proxy->ReleaseObjectLocksGlobal(req, &resp, &controller));
+  return ResponseStatus(resp);
 }
 
 Status ReleaseLockGlobally(
@@ -2283,8 +2284,15 @@ TEST_F_EX(ObjectLockTest, AcquireAndReleaseDDLLockAcrossMasterFailover, MultiMas
   DumpMasterAndTServerLocks(cluster_.get(), "Before step down");
   LOG(INFO) << "Stepping down from " << leader_master1->ToString();
   ASSERT_OK(cluster_->StepDownMasterLeader());
+  // Graceful step down may be delayed, so the old leader can still report itself as leader.
+  master::MiniMaster* leader_master2 = nullptr;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        leader_master2 = VERIFY_RESULT(cluster_->GetLeaderMiniMaster());
+        return leader_master2 != leader_master1;
+      },
+      kTimeout, "Wait for master leader change"));
   ASSERT_OK(cluster_->WaitForTabletServerCount(num_ts));
-  auto* leader_master2 = ASSERT_RESULT(cluster_->GetLeaderMiniMaster());
   auto master_local_lock_manager2 = leader_master2->master()
                                         ->catalog_manager_impl()
                                         ->object_lock_info_manager()
@@ -2491,11 +2499,36 @@ TEST_F(ExternalObjectLockTestOneTS, ReleaseBlocksUntilBootstrap) {
 
   auto added_ts = cluster_->tablet_server(1);
   auto added_ts_proxy = cluster_->GetTServerProxy<tserver::TabletServerServiceProxy>(1);
-  auto future = ReleaseLockAtAsync(
-      &added_ts_proxy, ts->uuid(), kTxn1, kLeaseEpoch, /* clock */ nullptr,
-      /* apply_after */ std::nullopt, MonoDelta::FromSeconds(10));
-  ASSERT_OK(LogWaiter(added_ts, "Waiting until object lock manager is bootstrapped")
-                .WaitFor(MonoDelta::FromSeconds(2)));
+  // Register before sending the release, the tserver may log this right away.
+  LogWaiter log_waiter(added_ts, "Waiting until object lock manager is bootstrapped");
+  // The lease refresher starts only after initdb on the new tserver, so the release must outlive
+  // initdb.
+  std::future<Result<tserver::ReleaseObjectLockResponsePB>> future;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        if (!future.valid()) {
+          future = ReleaseLockAtAsync(
+              &added_ts_proxy, ts->uuid(), kTxn1, kLeaseEpoch, /* clock */ nullptr,
+              /* apply_after */ std::nullopt, 60s * kTimeMultiplier);
+        }
+        if (log_waiter.IsEventOccurred()) {
+          return true;
+        }
+        if (future.wait_for(100ms) != std::future_status::ready) {
+          return false;
+        }
+        // The tserver may still be starting up (e.g. the RPC server comes up before the lock
+        // manager is created); resend on such errors.
+        auto result = future.get();
+        SCHECK(!result.ok(), IllegalState, "Release completed before lock manager bootstrap");
+        const auto& s = result.status();
+        if (s.IsNetworkError() || s.IsServiceUnavailable() || s.IsTimedOut() ||
+            (s.IsIllegalState() && s.message().Contains("TSLocalLockManager not found"))) {
+          return false;
+        }
+        return s;
+      },
+      30s * kTimeMultiplier, "Wait for release to block until bootstrap"));
   ASSERT_EQ(future.wait_for(0s), std::future_status::timeout)
       << "Expected release request to block at tserver that has not acquired a lease yet";
 

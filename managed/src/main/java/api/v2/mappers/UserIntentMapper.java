@@ -612,13 +612,25 @@ public interface UserIntentMapper {
     if (clusterNodeSpec == null) {
       return userIntent;
     }
-    userIntent.instanceType = clusterNodeSpec.getInstanceType();
-    userIntent.deviceInfo = storageSpecToDeviceInfo(clusterNodeSpec.getStorageSpec());
-    userIntent.setCgroupSize(clusterNodeSpec.getCgroupSize());
-    userIntent.masterK8SNodeResourceSpec =
-        toV1K8SNodeResourceSpec(clusterNodeSpec.getK8sMasterResourceSpec());
-    userIntent.tserverK8SNodeResourceSpec =
-        toV1K8SNodeResourceSpec(clusterNodeSpec.getK8sTserverResourceSpec());
+    // An omitted instance type, storage spec, cgroup size or k8s resource spec keeps the stored
+    // one, so a partial node_spec edit doesn't reset it.
+    if (clusterNodeSpec.getInstanceType() != null) {
+      userIntent.instanceType = clusterNodeSpec.getInstanceType();
+    }
+    if (clusterNodeSpec.getStorageSpec() != null) {
+      userIntent.deviceInfo = storageSpecToDeviceInfo(clusterNodeSpec.getStorageSpec());
+    }
+    if (clusterNodeSpec.getCgroupSize() != null) {
+      userIntent.setCgroupSize(clusterNodeSpec.getCgroupSize());
+    }
+    if (clusterNodeSpec.getK8sMasterResourceSpec() != null) {
+      userIntent.masterK8SNodeResourceSpec =
+          toV1K8SNodeResourceSpec(clusterNodeSpec.getK8sMasterResourceSpec());
+    }
+    if (clusterNodeSpec.getK8sTserverResourceSpec() != null) {
+      userIntent.tserverK8SNodeResourceSpec =
+          toV1K8SNodeResourceSpec(clusterNodeSpec.getK8sTserverResourceSpec());
+    }
 
     // fill user intent overrides
     if (clusterNodeSpec.getMaster() != null
@@ -954,17 +966,6 @@ public interface UserIntentMapper {
               toV1ManagedLoadBalancerConfig(clusterNetworkingEditSpec.getManagedLoadBalancer())));
     }
     return userIntent;
-  }
-
-  // Used by ClusterMapper.deepCopyInheritableClusterEditSpec when inheriting
-  // primary ClusterSpec networking into ClusterEditSpec.
-  default ClusterNetworkingEditSpec toClusterNetworkingEditSpec(ClusterNetworkingSpec source) {
-    if (source == null) {
-      return null;
-    }
-    ClusterNetworkingEditSpec editSpec = new ClusterNetworkingEditSpec();
-    editSpec.setEnableExposingService(source.getEnableExposingService());
-    return editSpec;
   }
 
   default UserIntent fillUserIntentFromUpdateProxyConfigSpec(
