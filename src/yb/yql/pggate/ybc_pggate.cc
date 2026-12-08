@@ -1981,7 +1981,8 @@ YbcStatus YBCGetDocDBKeySize(uint64_t data, const YbcPgTypeEntity *typeentity,
   }
 
   QLValue val;
-  Status status = pggate::PgValueToPB(typeentity, data, is_null, val.mutable_value());
+  Status status = pggate::PgValueToPB(
+      typeentity, data, is_null, val.mutable_value(), &pggate::DatumToYbInBackend);
   if (!status.IsOk()) {
     return ToYBCStatus(status);
   }
@@ -1998,7 +1999,8 @@ YbcStatus YBCAppendDatumToKey(uint64_t data, const YbcPgTypeEntity *typeentity,
                               size_t *bytes_written) {
   QLValue val;
 
-  Status status = pggate::PgValueToPB(typeentity, data, is_null, val.mutable_value());
+  Status status = pggate::PgValueToPB(
+      typeentity, data, is_null, val.mutable_value(), &pggate::DatumToYbInBackend);
   if (!status.IsOk()) {
     return ToYBCStatus(status);
   }

@@ -1,6 +1,7 @@
 # src/backend/exports-common.txt
 # Functions to be exported by postgres DLLs
 YbgInit
+YbgSetDecimalInfinityNanEnabledHook
 
 # YbgStatus API
 YbgStatusErrorReportingError
@@ -37,6 +38,7 @@ YbgExprType
 YbgExprTypmod
 YbgExprCollation
 YbgEvalExpr
+YbgDatumToData
 YbgSplitArrayDatum
 
 # Relation sampling

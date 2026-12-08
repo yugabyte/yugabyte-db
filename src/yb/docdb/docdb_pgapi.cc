@@ -45,6 +45,7 @@
 using std::string;
 
 DECLARE_bool(cdc_disable_sending_composite_values);
+DECLARE_bool(ysql_yb_enable_decimal_infinity_nan);
 
 namespace yb::docdb {
 
@@ -76,8 +77,23 @@ using pggate::PgValueToDatum;
     range_elmalign = range_elemalign; \
   } while (0);
 
+namespace {
+
+bool DecimalInfinityNanEnabled() {
+  return FLAGS_ysql_yb_enable_decimal_infinity_nan;
+}
+
+} // namespace
+
 Status DocPgInit(const std::string& postgres_executable_path) {
   PG_RETURN_NOT_OK(YbgInit(postgres_executable_path.c_str()));
+  YbgSetDecimalInfinityNanEnabledHook(&DecimalInfinityNanEnabled);
+  return Status::OK();
+}
+
+Status DocPgDatumToData(
+    const YbcPgTypeEntity* type_entity, uint64_t datum, void* ybdata, int64_t* bytes) {
+  PG_RETURN_NOT_OK(YbgDatumToData(type_entity, datum, ybdata, bytes));
   return Status::OK();
 }
 

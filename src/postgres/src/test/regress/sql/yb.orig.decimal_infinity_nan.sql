@@ -32,5 +32,15 @@ INSERT INTO dec_special_idx VALUES
   (4, '-Infinity');
 SELECT k, d FROM dec_special_idx ORDER BY d DESC, k;
 
+-- Pushed-down single-row UPDATE: DocDB evaluates the expression and converts
+-- the special result itself.
+CREATE TABLE dec_special_upd (k int PRIMARY KEY, d numeric);
+INSERT INTO dec_special_upd VALUES (1, 'Infinity'), (2, 1);
+EXPLAIN (COSTS OFF) UPDATE dec_special_upd SET d = d + 1 WHERE k = 1;
+UPDATE dec_special_upd SET d = d + 1 WHERE k = 1;
+UPDATE dec_special_upd SET d = d * 'NaN'::numeric WHERE k = 2;
+SELECT k, d FROM dec_special_upd ORDER BY k;
+
 DROP TABLE dec_special_pk;
 DROP TABLE dec_special_idx;
+DROP TABLE dec_special_upd;
