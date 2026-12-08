@@ -376,7 +376,7 @@ def run_script_and_regex(linter: Linter, files: list[str]) -> list[Message]:
             msgs.append(Message(
                 path,
                 int(line) if line and line.isdigit() else None,
-                gd.get("severity", "error"),  # arcanist's default, too
+                gd.get("severity", "error"),
                 gd.get("name", linter.name),
                 gd.get("message", output.strip()),
                 linter.name,
