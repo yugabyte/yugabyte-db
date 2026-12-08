@@ -711,7 +711,7 @@ To try the optimization, see [Faster writes to new tables](../../../explore/tran
 ##### yb_enable_new_relation_fastpath_write
 
 {{% tags/wrap %}}
-{{<tags/feature/ea idea="2337">}}
+
 Default: `on`
 {{% /tags/wrap %}}
 
@@ -726,11 +726,13 @@ Can be set using the [--ysql_yb_enable_new_relation_fastpath_write](#ysql-yb-ena
 ##### yb_enable_new_relation_fastpath_write_in_txn_blocks
 
 {{% tags/wrap %}}
-{{<tags/feature/tp idea="2337">}}
-Default: `off`
+
+Default: `on`
 {{% /tags/wrap %}}
 
-Extends [yb_enable_new_relation_fastpath_write](#yb-enable-new-relation-fastpath-write) to explicit transaction blocks. Requires that setting to be on, [transactional DDL](../../../architecture/transactions/transactional-ddl/) to be enabled, and [Read Committed isolation](../../../architecture/transactions/read-committed/).
+Extends [yb_enable_new_relation_fastpath_write](#yb-enable-new-relation-fastpath-write) to explicit transaction blocks. Requires that setting to be on, [transactional DDL](../../../architecture/transactions/transactional-ddl/) to be enabled, and Read Committed or Repeatable Read isolation. Serializable transactions get the optimization only for statements run on their own.
+
+Default is `on` in v2026.2 and later, and `off` in earlier releases.
 
 Do not enable this setting through [ysql_pg_conf_csv](#ysql-pg-conf-csv) while transactional DDL is off: the setting reads back as on, but writes continue on the normal path and no error is reported. Use the [--ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks](#ysql-yb-enable-new-relation-fastpath-write-in-txn-blocks) flag instead, which is validated at startup.
 
@@ -2842,7 +2844,7 @@ Enables concurrent replication of multiple write operations in a transaction. Wr
 ##### --ysql_yb_enable_new_relation_fastpath_write
 
 {{% tags/wrap %}}
-{{<tags/feature/ea idea="2337">}}
+
 Default: `true`
 {{% /tags/wrap %}}
 
@@ -2853,14 +2855,15 @@ See also the `yb_enable_new_relation_fastpath_write` configuration parameter. If
 ##### --ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks
 
 {{% tags/wrap %}}
-{{<tags/feature/tp idea="2337">}}
-{{<tags/feature/restart-needed>}}
-Default: `false`
+
+Default: `true`
 {{% /tags/wrap %}}
 
 Cluster-wide equivalent of the [yb_enable_new_relation_fastpath_write_in_txn_blocks](#yb-enable-new-relation-fastpath-write-in-txn-blocks) configuration parameter. Extends the new-table write optimization to explicit transaction blocks.
 
-This is a preview flag, so it also needs to be added to the [allowed_preview_flags_csv](#allowed-preview-flags-csv) list.
+Requires `--ysql_yb_ddl_transaction_block_enabled` ([transactional DDL](../../../architecture/transactions/transactional-ddl/)) to be true. If you turn off transactional DDL, set this flag to false as well.
+
+Default is `true` in v2026.2 and later. In earlier releases, it is a preview flag that defaults to `false` and must be added to the [allowed_preview_flags_csv](#allowed-preview-flags-csv) list.
 
 See also the `yb_enable_new_relation_fastpath_write_in_txn_blocks` configuration parameter. If both flag and parameter are set, the parameter takes precedence.
 
