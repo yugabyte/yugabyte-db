@@ -285,6 +285,16 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + " appear in the UI list.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> supportBundleRedesignEnabled =
+      new ConfKeyInfo<>(
+          "yb.ui.feature_flags.support_bundle_redesign",
+          ScopeType.GLOBAL,
+          "Enable the Redesigned Support Bundle UI",
+          "Temporary flag for developing the redesigned support bundle UI. The UI shows it only"
+              + " when yb.support_bundle.ui_v2_enabled is also true. To be removed when the"
+              + " redesign ships behind yb.support_bundle.ui_v2_enabled alone.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL, ConfKeyTags.FEATURE_FLAG));
   public static final ConfKeyInfo<List> supportBundleExtraYbAdminCommands =
       new ConfKeyInfo<>(
           "yb.support_bundle.extra_yb_admin_commands",
@@ -1146,12 +1156,32 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           "Path to the tmp directory to be used by YBA",
           ConfDataType.StringType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> nodeAgentRestrictJwtRoutes =
+      new ConfKeyInfo<>(
+          "yb.node_agent.restrict_jwt_routes",
+          ScopeType.GLOBAL,
+          "Restrict Node Agent Token Routes",
+          "Allow requests authenticated with a node agent token only on the endpoints the node"
+              + " agent calls, for its own customer, node agent and node IP. The checks that the"
+              + " token's user is in the agent's customer and that a node add or validate names"
+              + " the agent's own IP always apply",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Duration> nodeAgentTokenLifetime =
       new ConfKeyInfo<>(
           "yb.node_agent.client.token_lifetime",
           ScopeType.GLOBAL,
           "Node Agent Token Lifetime",
           "Lifetime of token used by node agent clients",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Duration> nodeAgentServerMaxTokenLifetime =
+      new ConfKeyInfo<>(
+          "yb.node_agent.server.max_token_lifetime",
+          ScopeType.GLOBAL,
+          "Node Agent Server Max Token Lifetime",
+          "Longest lifetime (exp - iat) YBA accepts on a token signed by a node agent. Node"
+              + " agents sign 10-minute tokens, so a value below that rejects every node agent",
           ConfDataType.DurationType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Integer> nodeAgentServerPort =

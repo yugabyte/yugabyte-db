@@ -38,7 +38,7 @@
 #include "utils/snapmgr.h"
 #include "utils/varlena.h"
 #include "utils/wait_event.h"
-#include "yb/yql/pggate/ybc_gflags.h"
+#include "yb/yql/pggate/util/ybc_guc.h"
 
 static MemoryContext virtual_wal_context = NULL;
 static MemoryContext cached_records_context = NULL;
@@ -103,6 +103,7 @@ typedef struct YbUnackedTransactionInfo
 	TransactionId xid;
 	XLogRecPtr	begin_lsn;
 	XLogRecPtr	commit_lsn;
+	bool		skipped;
 } YBUnackedTransactionInfo;
 
 /*
@@ -153,10 +154,11 @@ static void PreProcessBeforeFetchingNextBatch();
 
 static void TrackUnackedTransaction(YbVirtualWalRecord *record);
 static void AddAbortedSubtxnSets(YbcPgChangeRecordBatch *batch);
-static void AckFilteredTransactions(void);
+static void AckFilteredOrSkippedTransactions(void);
 static XLogRecPtr CalculateRestartLSN(XLogRecPtr confirmed_flush);
 static void CleanupAckedTransactions(XLogRecPtr confirmed_flush);
 
+static bool YbIsInVirtualWalContext(MemoryContext context);
 static Oid *YBCGetTableOids(List *tables);
 static void YBCRefreshReplicaIdentities(Oid *table_oids, int num_tables);
 static void ValidateReplicaIdentities(Oid *table_oids, int num_tables);
@@ -284,10 +286,37 @@ YBCInitVirtualWal(List *yb_publication_names)
 		pfree(slot_hash_range);
 }
 
+/* Is context virtual_wal_context or one of its descendants? */
+static bool
+YbIsInVirtualWalContext(MemoryContext context)
+{
+	if (virtual_wal_context == NULL)
+		return false;
+
+	for (; context != NULL; context = context->parent)
+		if (context == virtual_wal_context)
+			return true;
+
+	return false;
+}
+
 void
 YBCDestroyVirtualWal()
 {
+	MemoryContext caller_context = CurrentMemoryContext;
+
 	YBCDestroyVirtualWalForCDC();
+
+	/*
+	 * On the error path CurrentMemoryContext can be inside the subtree being
+	 * freed: YBCReadRecord starts transactions while cached_records_context
+	 * is current, and the AbortCurrentTransaction in error recovery returns
+	 * to that context (AtCleanup_Memory restores priorContext).  Leave the
+	 * subtree before deleting it, and don't switch back into it afterwards.
+	 */
+	if (YbIsInVirtualWalContext(caller_context))
+		caller_context = TopMemoryContext;
+	MemoryContextSwitchTo(TopMemoryContext);
 
 	if (unacked_txn_list_context)
 		MemoryContextDelete(unacked_txn_list_context);
@@ -301,11 +330,14 @@ YBCDestroyVirtualWal()
 	if (virtual_wal_context)
 		MemoryContextDelete(virtual_wal_context);
 
+	/* A later destroy, e.g. from an error path, must not free these again. */
 	unacked_txn_list_context = NULL;
 	cached_records_context = NULL;
 	virtual_wal_context = NULL;
 	decode_record_context = NULL;
+	unacked_transactions = NIL;
 	aborted_subtxn_sets_context = NULL;
+
 	/*
 	 * Reset cached_records to avoid dangling pointer. The memory it pointed
 	 * to was freed when cached_records_context was deleted above.
@@ -324,6 +356,8 @@ YBCDestroyVirtualWal()
 
 	/* Reset catalog snapshot set by InitVirtualWal. */
 	YbResetVirtualWalCatalogSnapshot();
+
+	MemoryContextSwitchTo(caller_context);
 }
 
 static List *
@@ -350,7 +384,8 @@ YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables)
 		 * it targets all the tables present in the database and it uses
 		 * publish_via_partition_root = false (default).
 		 */
-		tables = GetAllTablesPublicationRelations(false /* pubviaroot */ );
+		tables = GetAllPublicationRelations(InvalidOid, RELKIND_RELATION,
+											false /* pubviaroot */ );
 		*yb_is_pub_all_tables = true;
 	}
 
@@ -436,7 +471,7 @@ static void
 YbSetVirtualWalCatalogSnapshot(uint64_t read_time_ht, uint64_t in_txn_limit_ht,
 							   const char *docdb_txn_id)
 {
-	if (*YBCGetGFlags()->TEST_ysql_yb_enable_replication_slot_transactional_ddl)
+	if (yb_enable_replication_slot_transactional_ddl)
 	{
 		uint64_t	read_time = read_time_ht;
 		const uint32_t *aborted_subtxn_set;
@@ -477,7 +512,7 @@ YbSetVirtualWalCatalogSnapshot(uint64_t read_time_ht, uint64_t in_txn_limit_ht,
 static void
 YbResetVirtualWalCatalogSnapshot(void)
 {
-	if (*YBCGetGFlags()->TEST_ysql_yb_enable_replication_slot_transactional_ddl)
+	if (yb_enable_replication_slot_transactional_ddl)
 		YBCResetHistoricalReadContextAndInvalidateRelcache();
 	else
 		YBCResetYbReadTimeAndInvalidateRelcache();
@@ -638,7 +673,7 @@ YBCReadRecord(List *publication_names)
 		 * set: a table list refresh below invalidates the caches directly,
 		 * otherwise the record follows the next records returned.
 		 */
-		if (*YBCGetGFlags()->TEST_ysql_yb_enable_replication_slot_transactional_ddl &&
+		if (yb_enable_replication_slot_transactional_ddl &&
 			explicit_alter_publication_detected &&
 			TransactionIdIsValid(publication_refresh_record.xid))
 		{
@@ -661,7 +696,7 @@ YBCReadRecord(List *publication_names)
 			uint64_t	in_txn_limit = PG_UINT64_MAX;
 			const char *docdb_txn_id = "";
 
-			if (*YBCGetGFlags()->TEST_ysql_yb_enable_replication_slot_transactional_ddl &&
+			if (yb_enable_replication_slot_transactional_ddl &&
 				publication_refresh_record_time != 0)
 			{
 				in_txn_limit = publication_refresh_record_time;
@@ -671,7 +706,7 @@ YBCReadRecord(List *publication_names)
 			if (!is_in_txn)
 				StartTransactionCommand();
 
-			if (!*YBCGetGFlags()->TEST_ysql_yb_enable_replication_slot_transactional_ddl)
+			if (!yb_enable_replication_slot_transactional_ddl)
 				Assert(yb_read_time <= publication_refresh_time);
 
 			elog(DEBUG2,
@@ -714,7 +749,7 @@ YBCReadRecord(List *publication_names)
 			explicit_alter_publication_detected = false;
 		}
 
-		AckFilteredTransactions();
+		AckFilteredOrSkippedTransactions();
 
 		Assert(CurrentMemoryContext == cached_records_context);
 		YBCGetCDCConsistentChanges(MyReplicationSlot->data.yb_stream_id,
@@ -786,7 +821,7 @@ PreProcessBeforeFetchingNextBatch()
 	int			microsecs;
 
 	/* Log the summary of time spent in processing the previous batch. */
-	if (log_min_messages <= DEBUG1 &&
+	if (log_min_messages[MyBackendType] <= DEBUG1 &&
 		last_getconsistentchanges_response_receipt_time != 0)
 	{
 		TimestampDifference(last_getconsistentchanges_response_receipt_time,
@@ -870,6 +905,7 @@ TrackUnackedTransaction(YbVirtualWalRecord *record)
 				Assert(last_txn_begin_lsn != InvalidXLogRecPtr);
 				transaction->begin_lsn = last_txn_begin_lsn;
 				transaction->commit_lsn = record->lsn;
+				transaction->skipped = false;
 
 				unacked_transactions = lappend(unacked_transactions, transaction);
 				break;
@@ -974,28 +1010,82 @@ YBCTrackFilteredTransaction(XLogRecPtr commit_lsn)
 }
 
 /*
+ * Mark a streamed transaction that the client never receives: one the output
+ * plugin skipped as empty, such as one that changed only unpublished tables of
+ * a colocated tablet, or one with no changes to decode. The client never
+ * acknowledges it.
+ */
+void
+YBCTrackSkippedTransaction(TransactionId xid)
+{
+	for (int i = list_length(unacked_transactions) - 1; i >= 0; i--)
+	{
+		YBUnackedTransactionInfo *txn = list_nth(unacked_transactions, i);
+
+		if (txn->xid == xid)
+		{
+			txn->skipped = true;
+			return;
+		}
+	}
+
+	/*
+	 * Only a client that acknowledged an LSN it hadn't received yet can have
+	 * removed it.
+	 */
+	elog(DEBUG1, "Skipped transaction %u is no longer unacknowledged", xid);
+}
+
+/*
  * Acknowledge the transactions dropped by the decoder since the last
- * GetConsistentChanges call.
+ * GetConsistentChanges call, and the skipped transactions whose preceding
+ * transactions are all acknowledged. Otherwise a skipped transaction is
+ * acknowledged only by the client's acknowledgement of a later one.
  */
 static void
-AckFilteredTransactions(void)
+AckFilteredOrSkippedTransactions(void)
 {
+	XLogRecPtr	slot_confirmed_flush;
 	XLogRecPtr	confirmed_flush;
+	XLogRecPtr	skipped_commit_lsn = InvalidXLogRecPtr;
 	XLogRecPtr	restart_lsn;
-
-	if (last_filtered_commit_lsn == InvalidXLogRecPtr)
-		return;
+	ListCell   *lc;
 
 	SpinLockAcquire(&MyReplicationSlot->mutex);
-	confirmed_flush = MyReplicationSlot->data.confirmed_flush;
+	slot_confirmed_flush = MyReplicationSlot->data.confirmed_flush;
 	SpinLockRelease(&MyReplicationSlot->mutex);
 
-	confirmed_flush = Max(confirmed_flush, last_filtered_commit_lsn);
+	confirmed_flush = slot_confirmed_flush;
+	if (last_filtered_commit_lsn > confirmed_flush)
+	{
+		elog(DEBUG1,
+			 "Acking transactions filtered by the decoder upto commit_lsn "
+			 UINT64_FORMAT,
+			 last_filtered_commit_lsn);
+		confirmed_flush = last_filtered_commit_lsn;
+	}
+	last_filtered_commit_lsn = InvalidXLogRecPtr;
 
-	elog(DEBUG1,
-		 "Acking transactions filtered by the decoder upto commit_lsn %lu "
-		 "using confirmed_flush %lu",
-		 last_filtered_commit_lsn, confirmed_flush);
+	foreach(lc, unacked_transactions)
+	{
+		YBUnackedTransactionInfo *txn = (YBUnackedTransactionInfo *) lfirst(lc);
+
+		if (txn->commit_lsn <= confirmed_flush)
+			continue;
+		if (!txn->skipped)
+			break;
+		skipped_commit_lsn = txn->commit_lsn;
+		confirmed_flush = skipped_commit_lsn;
+	}
+
+	if (skipped_commit_lsn != InvalidXLogRecPtr)
+		elog(DEBUG1,
+			 "Acking transactions the client never received upto commit_lsn "
+			 UINT64_FORMAT,
+			 skipped_commit_lsn);
+
+	if (confirmed_flush == slot_confirmed_flush)
+		return;
 
 	restart_lsn = YBCCalculatePersistAndGetRestartLSN(confirmed_flush);
 
@@ -1004,12 +1094,6 @@ AckFilteredTransactions(void)
 	if (restart_lsn != InvalidXLogRecPtr)
 		MyReplicationSlot->data.restart_lsn = restart_lsn;
 	SpinLockRelease(&MyReplicationSlot->mutex);
-
-	/*
-	 * Reset the last filtered commit_lsn to prevent unncessary rpcs to VWAL
-	 * when nothing was filtered.
-	 */
-	last_filtered_commit_lsn = InvalidXLogRecPtr;
 }
 
 XLogRecPtr
@@ -1046,7 +1130,7 @@ YBCCalculatePersistAndGetRestartLSN(XLogRecPtr confirmed_flush)
 		return restart_lsn_hint;
 	}
 
-	elog(DEBUG1, "Updating confirmed_flush to %lu and restart_lsn_hint to %lu",
+	elog(DEBUG1, "Updating confirmed_flush to " UINT64_FORMAT " and restart_lsn_hint to " UINT64_FORMAT,
 		 confirmed_flush, restart_lsn_hint);
 
 	YBCUpdateAndPersistLSN(MyReplicationSlot->data.yb_stream_id,

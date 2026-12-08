@@ -1113,7 +1113,7 @@ class PgLibPqReadFromSysCatalogTest : public PgLibPqTest {
         break;
       }
       LOG(INFO) << "ITERATION " << i;
-      RETURN_NOT_OK(BumpCatalogVersion(1, &conn, i % 2 == 1 ? "NOSUPERUSER" : "SUPERUSER"));
+      RETURN_NOT_OK(BumpCatalogVersion(1, &conn, i % 2 == 1 ? "NOCREATEDB" : "CREATEDB"));
       LOG(INFO) << "Fetching CatalogVersion. Expecting " << i + ver_orig;
       uint64_t ver = 0;
       RETURN_NOT_OK(client->GetYsqlDBCatalogMasterVersion("postgres", &ver));
@@ -2580,6 +2580,9 @@ TEST_F_EX(PgLibPqTest, NumberOfInitialRpcs, PgLibPqTestRF1) {
     return result;
   };
 
+  // Keep the bootstrap's master RPCs out of the measured window.
+  ASSERT_OK(WaitForListenNotifyBootstrap());
+
   const auto rpcs_before = ASSERT_RESULT(get_master_inbound_rpcs_succeed());
   ASSERT_RESULT(Connect());
   const auto rpcs_during = ASSERT_RESULT(get_master_inbound_rpcs_succeed()) - rpcs_before;
@@ -3454,6 +3457,84 @@ TEST_F_EX(PgLibPqTest,
   ASSERT_EQ(row, (decltype(row){"SELECT pg_stat_statements_reset()", "Terminated by SIGKILL"}));
 }
 
+// The postmaster does not release AIO state, so a backend killed while holding any must restart
+// every child. test_aio leaves that state outside a critical section and without locks, so the AIO
+// check can validate that the postmaster refuses the cleanup.
+namespace {
+
+constexpr auto kAioStateWarning = "cannot cleanup after a process that left AIO state behind";
+
+Status WaitForPgSleep(PGConn* conn, int32_t pid) {
+  return WaitFor([conn, pid]() -> Result<bool> {
+    auto wait_event = VERIFY_RESULT(conn->FetchRow<std::string>(Format(
+        "SELECT COALESCE(wait_event, '') FROM pg_stat_activity WHERE pid = $0", pid)));
+    return wait_event == "PgSleep";
+  }, 30s * kTimeMultiplier, Format("Backend $0 to sleep", pid));
+}
+
+Status WaitForRestart(PGConn* conn) {
+  return WaitFor([conn]() -> Result<bool> {
+    return !conn->Fetch("SELECT 1").ok();
+  }, 30s * kTimeMultiplier, "Postmaster to restart all children");
+}
+
+} // namespace
+
+TEST_F(PgLibPqTest, TestPgBackendKillWithAioHandle) {
+  auto conn = ASSERT_RESULT(Connect());
+  auto other_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE EXTENSION test_aio"));
+  const auto pid = ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT pg_backend_pid()"));
+
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([&conn] {
+    // handle_get() keeps its handle until the statement ends.
+    ASSERT_NOK(conn.Fetch("SELECT handle_get(), pg_sleep(600)"));
+  });
+  ASSERT_OK(WaitForPgSleep(&other_conn, pid));
+
+  LogWaiter log_waiter(cluster_->tablet_server(0), kAioStateWarning);
+  ASSERT_EQ(kill(pid, SIGKILL), 0);
+  ASSERT_OK(log_waiter.WaitFor(30s * kTimeMultiplier));
+  thread_holder.JoinAll();
+  ASSERT_OK(WaitForRestart(&other_conn));
+}
+
+TEST_F(PgLibPqTest, TestPgBackendKillInAioBatchMode) {
+  auto conn = ASSERT_RESULT(Connect());
+  auto other_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE EXTENSION test_aio"));
+  const auto pid = ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT pg_backend_pid()"));
+
+  // Batch mode stays on until the transaction ends.
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Fetch("SELECT batch_start()"));
+
+  LogWaiter log_waiter(cluster_->tablet_server(0), kAioStateWarning);
+  ASSERT_EQ(kill(pid, SIGKILL), 0);
+  ASSERT_OK(log_waiter.WaitFor(30s * kTimeMultiplier));
+  ASSERT_OK(WaitForRestart(&other_conn));
+}
+
+TEST_F(PgLibPqTest, TestPgBackendKillAfterAioHandleReleased) {
+  auto conn = ASSERT_RESULT(Connect());
+  auto other_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE EXTENSION test_aio"));
+  const auto pid = ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT pg_backend_pid()"));
+  ASSERT_OK(conn.Fetch("SELECT handle_get_release()"));
+
+  LogWaiter log_waiter(cluster_->tablet_server(0), kAioStateWarning);
+  ASSERT_EQ(kill(pid, SIGKILL), 0);
+
+  // The dead backend leaves pg_stat_activity only if the postmaster cleaned up after it; a restart
+  // would instead break other_conn and fail the wait.
+  ASSERT_OK(WaitFor([&other_conn, pid]() -> Result<bool> {
+    return VERIFY_RESULT(other_conn.FetchRow<int64_t>(Format(
+        "SELECT COUNT(*) FROM pg_stat_activity WHERE pid = $0", pid))) == 0;
+  }, 30s * kTimeMultiplier, Format("Backend $0 to be cleaned up", pid)));
+  ASSERT_FALSE(log_waiter.IsEventOccurred());
+}
+
 TEST_F_EX(PgLibPqTest,
           YB_DISABLE_TEST_IN_TSAN(TestWebserverKill),
           PgLibPqYSQLBackendCrash) {
@@ -3850,6 +3931,14 @@ class PgOidCollisionTestBase : public PgLibPqTest {
     }
     ASSERT_OK(cluster_->Restart());
   }
+
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgLibPqTest::UpdateMiniClusterOptions(options);
+    // The tests assert exact OIDs from the global allocator. The bootstrap's CREATE TABLE draws
+    // from that allocator at runtime, and a wait cannot give those OIDs back.
+    options->extra_master_flags.emplace_back("--ysql_yb_enable_listen_notify=false");
+  }
+
   bool ysql_enable_create_database_oid_collision_retry = true;
 };
 
@@ -4301,7 +4390,12 @@ TEST_F(PgLibPqTest, CatalogCacheMemoryLeak) {
   const string& index_name
 ) {
   static const std::regex table_name_regex(
-    "(pg_publication_namespace|"
+    "(pg_propgraph_label_property|"
+    "pg_propgraph_element_label|"
+    "pg_propgraph_element|"
+    "pg_propgraph_property|"
+    "pg_propgraph_label|"
+    "pg_publication_namespace|"
     "pg_foreign_data_wrapper|"
     "pg_largeobject_metadata|"
     "pg_replication_origin|"
@@ -5987,25 +6081,37 @@ class PgLibPqBlockDangerousRolesTest : public PgLibPqTest {
 };
 
 TEST_F_EX(PgLibPqTest, BlockDangerousRoles, PgLibPqBlockDangerousRolesTest) {
+  // Without ADMIN OPTION on a role, admin's grant of it fails PG's own check, whose error has the
+  // same error code as the dangerous-role check's, so match the messages.
+  constexpr auto kNoAdminOptionError = "permission denied to grant role";
+  constexpr auto kDangerousRoleError = "read/write data/files roles are disabled";
   PGConn conn_yugabyte = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn_yugabyte.Execute("CREATE USER admin WITH CREATEROLE ROLE yb_db_admin"));
+  // Create admin as a member of yb_db_admin. "IN ROLE yb_db_admin" adds admin to
+  // yb_db_admin; the similar-looking "ROLE yb_db_admin" would do the opposite and add
+  // yb_db_admin to admin.
+  ASSERT_OK(conn_yugabyte.Execute("CREATE USER admin WITH CREATEROLE IN ROLE yb_db_admin"));
   PGConn conn_admin = ASSERT_RESULT(ConnectToDBAsUser("" /* db_name */, "admin"));
   ASSERT_OK(conn_admin.Execute("CREATE ROLE r"));
 
   for (const auto& granted_role : {"pg_read_all_data", "pg_write_all_data", "pg_read_server_files",
                                    "pg_write_server_files", "pg_execute_server_program"}) {
     LOG(INFO) << "granted_role: " << granted_role;
-    ASSERT_NOK_PG_ERROR_CODE(conn_admin.ExecuteFormat("GRANT $0 TO r", granted_role),
-                             YBPgErrorCode::YB_PG_INSUFFICIENT_PRIVILEGE);
-    ASSERT_OK(conn_yugabyte.ExecuteFormat("GRANT $0 to r", granted_role));
+    // Without ADMIN OPTION, the grant fails before reaching the dangerous-role check.
+    ASSERT_NOK_STR_CONTAINS(conn_admin.ExecuteFormat("GRANT $0 TO r", granted_role),
+                            kNoAdminOptionError);
+    ASSERT_OK(conn_yugabyte.ExecuteFormat("GRANT $0 TO admin WITH ADMIN OPTION", granted_role));
+    ASSERT_NOK_STR_CONTAINS(conn_admin.ExecuteFormat("GRANT $0 TO r", granted_role),
+                            kDangerousRoleError);
+    // GRANTED BY admin, because a non-superuser can only revoke grants made by itself.
+    ASSERT_OK(conn_yugabyte.ExecuteFormat("GRANT $0 to r GRANTED BY admin", granted_role));
     ASSERT_OK(conn_admin.ExecuteFormat("REVOKE $0 FROM r", granted_role));
     // Avoid catalog version mismatch by refreshing session.
     conn_yugabyte.Reset();
     for (const auto& option : {"IN ROLE", "IN GROUP"}) {
       LOG(INFO) << "option: " << option;
-      ASSERT_NOK_PG_ERROR_CODE(conn_admin.ExecuteFormat("CREATE ROLE invalid WITH $0 $1",
-                                                        option, granted_role),
-                               YBPgErrorCode::YB_PG_INSUFFICIENT_PRIVILEGE);
+      ASSERT_NOK_STR_CONTAINS(conn_admin.ExecuteFormat("CREATE ROLE invalid WITH $0 $1",
+                                                       option, granted_role),
+                              kDangerousRoleError);
       ASSERT_OK(conn_yugabyte.ExecuteFormat("CREATE ROLE \"invalid$0$1\" WITH $0 $1",
                                             option, granted_role));
     }
@@ -6016,10 +6122,18 @@ TEST_F_EX(PgLibPqTest, BlockDangerousRoles, PgLibPqBlockDangerousRolesTest) {
     }
   }
 
-  for (const auto& granted_role : {"pg_checkpoint", "pg_read_all_stats", "yb_db_admin", "admin"}) {
+  // The flag blocks only the five roles above: admin can still grant other predefined roles,
+  // yb_db_admin, and an ordinary role.
+  for (const auto& granted_role : {"pg_checkpoint", "pg_read_all_stats", "yb_db_admin"}) {
     LOG(INFO) << "granted_role: " << granted_role;
+    ASSERT_NOK_STR_CONTAINS(conn_admin.ExecuteFormat("GRANT $0 TO r", granted_role),
+                            kNoAdminOptionError);
+    ASSERT_OK(conn_yugabyte.ExecuteFormat("GRANT $0 TO admin WITH ADMIN OPTION", granted_role));
     ASSERT_OK(conn_admin.ExecuteFormat("GRANT $0 TO r", granted_role));
   }
+  // admin created u, so it already has ADMIN OPTION on it.
+  ASSERT_OK(conn_admin.Execute("CREATE ROLE u"));
+  ASSERT_OK(conn_admin.Execute("GRANT u TO r"));
 
   // Avoid catalog version mismatch by refreshing session.
   conn_admin.Reset();
@@ -6390,17 +6504,6 @@ TEST_F(PgLibPqTest, InconsistentIndexRead) {
   thread_holder.WaitAndStop(std::chrono::seconds(30));
 }
 
-class PgLibPqTestTableLocksDisabled : public PgLibPqTest {
- protected:
-  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
-    // TODO(#28742): Fix interaction with ysql_yb_ddl_transaction_block_enabled here.
-    // Enabling table locks+concurrent DDLs causes the ConcurrentAnalyzeWithDDL fail.
-    ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ true);
-    ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ true);
-    PgLibPqTest::UpdateMiniClusterOptions(options);
-  }
-};
-
 // Widens the read-restart uncertainty window and warms PG catalog caches at connect time so
 // the InconsistentUpdateReadNonPrefixKey test is not derailed by sanitizer-amplified per-backend
 // catalog warm-up: under SAN the first DML on a fresh connection pays 100s of ms loading
@@ -6483,7 +6586,7 @@ TEST_F_EX(PgLibPqTest, InconsistentUpdateReadNonPrefixKey, PgLibPqInconsistentRe
 // An unclean retry of ANALYZE having set SecurityRestrictionContext, in_progress_list_len, or
 // other variables causes assertion failure in StartTransactionCommand, making
 // its connection FATAL. So, retries on `ANALYZE` are disabled.
-TEST_F_EX(PgLibPqTest, ConcurrentAnalyzeWithDDL, PgLibPqTestTableLocksDisabled) {
+TEST_F(PgLibPqTest, ConcurrentAnalyzeWithDDL) {
   auto conn = ASSERT_RESULT(Connect());
   auto conn2 = ASSERT_RESULT(Connect());
 
@@ -6971,6 +7074,177 @@ TEST_F(PgLibPqTestDropTableIfExistsCascadeRetry, DropTableIfExistsCascadeRetryCr
   // The fact that this SELECT succeeds proves that the table exists in BOTH
   // the PostgreSQL catalog and DocDB (no split-brain corruption).
   ASSERT_OK(conn.FetchMatrix("SELECT * FROM drop_retry_test_crash", 0, 1));
+}
+
+class PgLibPqTestTxnDdlCommitRetry : public PgLibPqTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgLibPqTest::UpdateMiniClusterOptions(options);
+    for (auto* flags : {&options->extra_master_flags, &options->extra_tserver_flags}) {
+      flags->insert(flags->end(), {
+          "--enable_object_locking_for_table_locks=true",
+          "--ysql_yb_ddl_transaction_block_enabled=true",
+          "--ysql_enable_concurrent_ddl=true",
+          "--ysql_yb_enable_ddl_savepoint_support=true",
+          "--yb_enable_read_committed_isolation=true",
+      });
+    }
+  }
+
+  struct Isolation {
+    std::string name;
+    std::string suffix;
+    // Whether a statement that changed the catalog is retried in an explicit block.
+    bool retry_allowed_in_block;
+  };
+  const std::vector<Isolation> kIsolations = {
+      {"read committed", "rc", true}, {"repeatable read", "rr", false}};
+};
+
+// Test for #37717: a retryable error raised while committing a statement that
+// ran DDL outside a transaction block must reach the client, and must not leave
+// pg_class.relchecks out of step with the table's CHECK constraints.
+// yb_test_fail_next_ddl = 5 (kConflict) and 6 (kDeadlock) raise the error at
+// the start of YBCommitTransactionContainingDDL; 7 (kConflict) and 8 (kDeadlock)
+// raise it in place of an error from the commit RPC, after the DDL transaction
+// state has been cleared.  Each mode runs the ALTER on its own, inside a DO
+// block, and inside a function called by a SELECT, under both READ COMMITTED
+// and REPEATABLE READ: a retry would re-run the whole statement, DDL included,
+// with the same stale caches.  (Under REPEATABLE READ, only the SELECT is
+// retried by default.)
+TEST_F(PgLibPqTestTxnDdlCommitRetry, AddCheckConstraintCommitRetry) {
+  struct FailMode {
+    int mode;
+    std::string error;
+  };
+  struct StmtForm {
+    std::string name;
+    std::string format;  // $0 is the table.
+    bool returns_rows;
+  };
+  auto conn = ASSERT_RESULT(Connect());
+  // Runs the statements under test, all through the simple query protocol so
+  // that every form goes through the same retry path.
+  auto stmt_conn = ASSERT_RESULT(Connect(/* simple_query_protocol = */ true));
+  const auto run = [&stmt_conn](const std::string& stmt, bool returns_rows) {
+    return returns_rows ? ResultToStatus(stmt_conn.Fetch(stmt)) : stmt_conn.Execute(stmt);
+  };
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION add_check(tbl text) RETURNS void LANGUAGE plpgsql AS $$ BEGIN "
+      "EXECUTE format('ALTER TABLE %I ADD CONSTRAINT c CHECK (a > 0) NOT VALID', tbl); "
+      "END $$"));
+  const std::vector<StmtForm> kForms = {
+      {"alter", "ALTER TABLE $0 ADD CONSTRAINT c CHECK (a > 0) NOT VALID", false},
+      {"do", "DO $$$$ BEGIN ALTER TABLE $0 ADD CONSTRAINT c CHECK (a > 0) NOT VALID; END $$$$",
+       false},
+      {"func", "SELECT add_check('$0')", true}};
+  for (const auto& [isolation, suffix, _] : kIsolations) {
+    ASSERT_OK(stmt_conn.ExecuteFormat("SET default_transaction_isolation = '$0'", isolation));
+    for (const auto& [mode, error] : std::vector<FailMode>{
+             {5, "failed DDL operation with conflict as requested"},
+             {6, "failed DDL operation with deadlock as requested"},
+             {7, "failed DDL commit with conflict as requested"},
+             {8, "failed DDL commit with deadlock as requested"}}) {
+      for (const auto& form : kForms) {
+        SCOPED_TRACE(Format(
+            "$0, yb_test_fail_next_ddl = $1, statement: $2", isolation, mode, form.name));
+        const auto table = Format("t$0_$1_$2", mode, form.name, suffix);
+        const auto stmt = Format(form.format, table);
+        const auto check_query = Format(
+            "SELECT relchecks, (SELECT count(*) FROM pg_constraint "
+            "WHERE conrelid = '$0'::regclass AND contype = 'c') "
+            "FROM pg_class WHERE oid = '$0'::regclass", table);
+        ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0 (a INT)", table));
+
+        // The failed commit must not be retried internally: the PG-side
+        // transaction is not aborted before such a retry, and the re-run used
+        // to see the failed attempt's constraint in the backend's caches and
+        // set relchecks to 2.
+        ASSERT_OK(stmt_conn.ExecuteFormat("SET yb_test_fail_next_ddl = $0", mode));
+        ASSERT_NOK_STR_CONTAINS(run(stmt, form.returns_rows), error);
+        auto [relchecks, check_rows] =
+            ASSERT_RESULT((conn.FetchRow<int16_t, int64_t>(check_query)));
+        ASSERT_EQ(relchecks, 0);
+        ASSERT_EQ(check_rows, 0);
+
+        // Running the statement again works and leaves the catalog consistent.
+        ASSERT_OK(run(stmt, form.returns_rows));
+        std::tie(relchecks, check_rows) =
+            ASSERT_RESULT((conn.FetchRow<int16_t, int64_t>(check_query)));
+        ASSERT_EQ(relchecks, 1);
+        ASSERT_EQ(check_rows, 1);
+        ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (1)", table));
+      }
+    }
+  }
+}
+
+// Test for #37717 in an explicit transaction block: the first statement after
+// BEGIN calls a function that runs an ALTER and then, once, raises a retryable
+// error (read restart, kConflict or kDeadlock).  In READ COMMITTED the retry
+// rolls back the statement's internal subtransaction first, so it is allowed
+// and must commit a consistent catalog.  In REPEATABLE READ the retry would
+// restart the transaction without aborting the PG-side transaction, with no
+// internal subtransaction to roll back, so it must be refused, and the session
+// must stay usable.
+TEST_F(PgLibPqTestTxnDdlCommitRetry, AddCheckConstraintRetryInBlock) {
+  struct ErrorCode {
+    std::string sqlstate;
+    std::string name;
+  };
+  auto conn = ASSERT_RESULT(Connect());
+  // Runs the statements under test through the simple query protocol.
+  auto stmt_conn = ASSERT_RESULT(Connect(/* simple_query_protocol = */ true));
+  // nextval is not rolled back, so the error is raised by the first attempt
+  // only, however the retry treats the PG-side state.
+  ASSERT_OK(conn.Execute("CREATE SEQUENCE fail_once CACHE 1"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION add_check_then_fail(tbl text, code text) RETURNS void "
+      "LANGUAGE plpgsql AS $$ BEGIN "
+      "EXECUTE format('ALTER TABLE %I ADD CONSTRAINT c CHECK (a > 0) NOT VALID', tbl); "
+      "IF nextval('fail_once') = 1 THEN "
+      "RAISE EXCEPTION 'injected retryable error' USING ERRCODE = code; "
+      "END IF; "
+      "END $$"));
+  for (const auto& [isolation, suffix, retry_allowed] : kIsolations) {
+    for (const auto& [sqlstate, error_name] : std::vector<ErrorCode>{
+             {"YB002", "read_restart"}, {"YB003", "conflict"}, {"YB004", "deadlock"}}) {
+      SCOPED_TRACE(Format("$0, $1", isolation, error_name));
+      const auto table = Format("tb_$0_$1", suffix, error_name);
+      const auto check_query = Format(
+          "SELECT relchecks, (SELECT count(*) FROM pg_constraint "
+          "WHERE conrelid = '$0'::regclass AND contype = 'c') "
+          "FROM pg_class WHERE oid = '$0'::regclass", table);
+      ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0 (a INT)", table));
+      ASSERT_OK(ResultToStatus(stmt_conn.Fetch("SELECT setval('fail_once', 1, false)")));
+
+      ASSERT_OK(stmt_conn.ExecuteFormat("BEGIN ISOLATION LEVEL $0", isolation));
+      const auto select_status = ResultToStatus(stmt_conn.FetchFormat(
+          "SELECT add_check_then_fail('$0', '$1')", table, sqlstate));
+      if (retry_allowed) {
+        ASSERT_OK(select_status);
+        ASSERT_OK(stmt_conn.Execute("COMMIT"));
+      } else {
+        ASSERT_NOK_STR_CONTAINS(select_status, "injected retryable error");
+        ASSERT_OK(stmt_conn.Execute("ROLLBACK"));
+      }
+      auto [relchecks, check_rows] =
+          ASSERT_RESULT((conn.FetchRow<int16_t, int64_t>(check_query)));
+      ASSERT_EQ(relchecks, check_rows);
+      ASSERT_EQ(check_rows, retry_allowed ? 1 : 0);
+
+      // The session stays usable, and the table ends up with the constraint.
+      if (!retry_allowed) {
+        ASSERT_OK(stmt_conn.ExecuteFormat(
+            "ALTER TABLE $0 ADD CONSTRAINT c CHECK (a > 0) NOT VALID", table));
+        std::tie(relchecks, check_rows) =
+            ASSERT_RESULT((conn.FetchRow<int16_t, int64_t>(check_query)));
+        ASSERT_EQ(relchecks, 1);
+        ASSERT_EQ(check_rows, 1);
+      }
+      ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (1)", table));
+    }
+  }
 }
 
 class PgMinimalPrefetchStaleRelcacheTest : public PgLibPqTest {

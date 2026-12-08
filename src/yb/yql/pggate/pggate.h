@@ -465,6 +465,7 @@ class PgApiImpl {
   //------------------------------------------------------------------------------------------------
   // All DML statements
   Status DmlAppendTarget(PgStatement *handle, PgExpr *expr, bool is_for_secondary_index);
+  Status DmlAppendAggregateTarget(PgStatement *handle, PgExpr *expr, int index);
 
   Status DmlAppendQual(
       PgStatement *handle, PgExpr *expr, uint32_t serialization_version,
@@ -650,7 +651,7 @@ class PgApiImpl {
   Status FetchRequestedYbctids(PgStatement *handle, const YbcPgExecParameters *exec_params,
                                YbcConstSliceVector ybctids);
 
-  Status BindYbctids(PgStatement* handle, int n, uintptr_t* ybctids);
+  Status BindYbctids(PgStatement* handle, int n, uint64_t* ybctids);
 
   bool IsValidYbctid(uint64_t ybctid);
 
@@ -888,6 +889,13 @@ class PgApiImpl {
       const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode,
       const YbcReplicationSlotHashRange* slot_hash_range, uint64_t active_pid,
       const std::vector<PgOid>& publication_oids, bool pub_all_tables);
+
+  // Called from ALTER PUBLICATION ... ADD TABLE / SET TABLE before the DDL commits, so that CDC
+  // retention barriers are in place on the newly covered tables before the membership change
+  // becomes visible.
+  Status AlterPublicationAddTables(
+      PgOid database_oid, const std::string& publication_name,
+      const std::vector<PgObjectId>& tables_to_add);
 
   Result<cdc::UpdatePublicationTableListResponsePB> UpdatePublicationTableList(
       const std::string& stream_id, const std::vector<PgObjectId>& table_ids,

@@ -166,7 +166,7 @@ class CdcUpgradeTest : public UpgradeTestBase {
     std::unordered_map<std::string, std::string> options;
     cdc::StreamModeTransactional transactional(false);
     RETURN_NOT_OK(client->GetCDCStream(stream_id, &ns_id, &table_ids, &options, &transactional));
-    for (auto table_oid : {kPgAttributeTableOid, kPgPublicationRelPrpubidIndexOid}) {
+    for (auto table_oid : kTxnDdlCatalogTableOids) {
       if (std::ranges::find(table_ids, GetPgsqlTableId(db_oid, table_oid)) == table_ids.end()) {
         return false;
       }
@@ -210,21 +210,6 @@ class CdcUpgradeTest : public UpgradeTestBase {
         daemon->AddExtraFlag(flag, "true");
       }
     }
-  }
-
-  // The masters aren't restarted, so their CDC services keep the stream metadata they cached, as
-  // they would when an AutoFlag is promoted.
-  Status EnableTxnDdlReplication() {
-    constexpr auto kFlag = "TEST_ysql_yb_enable_replication_slot_transactional_ddl";
-    for (auto* daemon : cluster_->daemons()) {
-      daemon->AddExtraFlag(kFlag, "true");
-    }
-    RETURN_NOT_OK(cluster_->SetFlagOnMasters(kFlag, "true"));
-    RETURN_NOT_OK(RestartAllTServersInCurrentVersion(kNoDelayBetweenNodes));
-    // The restart doesn't wait for postgres, and the walsender connections go to tserver 0.
-    return WaitFor(
-        [this]() { return cluster_->ConnectToDB(kDbName, 0 /* tserver_index */).ok(); }, 60s,
-        "Waiting for postgres on tserver 0");
   }
 
   // Creates pub-refresh slots in the old version, streams from the first, and upgrades without
@@ -338,6 +323,10 @@ class CdcUpgradeTest : public UpgradeTestBase {
     return pgwrapper::PGConnBuilder(settings).Connect(/*simple_query_protocol=*/true);
   }
 };
+
+// TODO(#37894): after pg19 becomes master, remove DefaultBehaviorAfterUpgrade,
+// FlagEnabledInOldVersion and RollbackBeforeFinalize. They are meaningful only with a
+// 2024.2 (PG11) source.
 
 // In 2024.x without the flag, USE_SNAPSHOT returns hybrid time format.
 // After upgrade and finalization, EXPORT_SNAPSHOT returns snapshot ID format.
@@ -454,7 +443,6 @@ void CdcUpgradeTest::TestImplicitSlotDecodesTxnDdlAfterUpgrade() {
   ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (26, 'value_26', 26)", kTableName));
 
   ASSERT_OK(FinalizeUpgrade());
-  ASSERT_OK(EnableTxnDdlReplication());
   ASSERT_NOK_STR_CONTAINS(
       StreamAndAcknowledge(kSlot, "value_26", 60s, IgnoreReadTime::kTrue, nullptr),
       "prepare_replication_slots_for_transactional_ddl");
@@ -509,7 +497,6 @@ void CdcUpgradeTest::TestPausedPubRefreshSlotConvertedToImplicit() {
   ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (26, 'value_26', 26)", kTableName));
 
   ASSERT_OK(FinalizeUpgrade());
-  ASSERT_OK(EnableTxnDdlReplication());
   ASSERT_OK(RunYbAdmin("prepare_replication_slots_for_transactional_ddl", ""));
   ASSERT_NOK_STR_CONTAINS(
       StreamAndAcknowledge(kUnpausedSlot, "value_26", 60s, IgnoreReadTime::kTrue, nullptr),
@@ -536,7 +523,7 @@ void CdcUpgradeTest::TestPausedPubRefreshSlotConvertedToImplicit() {
 
 class CdcUpgradeFrom2026_1Test : public CdcUpgradeTest {
  public:
-  CdcUpgradeFrom2026_1Test() : CdcUpgradeTest(kBuild_2026_1_2_0) {}
+  CdcUpgradeFrom2026_1Test() : CdcUpgradeTest(kBuild_2_31_0_1900) {}
 };
 
 TEST_F(CdcUpgradeFrom2026_1Test, ImplicitSlotDecodesTxnDdlAfterUpgrade) {

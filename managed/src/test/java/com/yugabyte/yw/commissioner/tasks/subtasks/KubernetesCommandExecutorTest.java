@@ -9,6 +9,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThat;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -25,6 +26,11 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.inject.Bindings.bind;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -63,6 +69,7 @@ import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
+import com.yugabyte.yw.models.helpers.provider.KubernetesInfo;
 import io.fabric8.kubernetes.api.model.Pod;
 import io.fabric8.kubernetes.api.model.PodList;
 import io.fabric8.kubernetes.api.model.Service;
@@ -87,6 +94,7 @@ import org.mockito.ArgumentCaptor;
 import org.pac4j.core.context.session.SessionStore;
 import org.pac4j.play.CallbackController;
 import org.pac4j.play.store.PlayCacheSessionStore;
+import org.slf4j.LoggerFactory;
 import org.yaml.snakeyaml.Yaml;
 import play.Application;
 import play.inject.guice.GuiceApplicationBuilder;
@@ -504,7 +512,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             expectedProviderUUID.capture(),
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     assertEquals(ybSoftwareVersion, expectedYbSoftwareVersion.getValue());
     assertEquals(config, expectedConfig.getValue());
     assertEquals(defaultProvider.getUuid(), expectedProviderUUID.getValue());
@@ -518,6 +528,36 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
 
     // TODO implement exposeAll false case
     assertEquals(getExpectedOverrides(true), overrides);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> imageOverrides(Map<String, Object> overrides) {
+    return (Map<String, Object>) overrides.get("Image");
+  }
+
+  // A provider needs no pull secret: universes on one without it neither get a secret applied to
+  // their namespace nor reference one from their pods.
+  @Test
+  public void testNoPullSecretIsNotAppliedOrPassedToHelm() throws IOException {
+    createExecutor(KubernetesCommandExecutor.CommandType.APPLY_SECRET, /* set namespace */ true)
+        .run();
+    verify(kubernetesManager, never()).applySecret(any(), any(), any(), any());
+    assertFalse(imageOverrides(runHelmInstallAndReadOverrides(null)).containsKey("pullSecretName"));
+  }
+
+  @Test
+  public void testPullSecretIsAppliedAndPassedToHelm() throws IOException {
+    KubernetesInfo k8sInfo = CloudInfoInterface.get(defaultProvider);
+    k8sInfo.setKubernetesImagePullSecretName("pull-sec");
+    k8sInfo.setKubernetesPullSecret("/keys/pull-sec");
+    defaultProvider.save();
+
+    createExecutor(KubernetesCommandExecutor.CommandType.APPLY_SECRET, /* set namespace */ true)
+        .run();
+    verify(kubernetesManager, times(1))
+        .applySecret(any(), eq(namespace), eq("/keys/pull-sec"), any());
+    assertEquals(
+        "pull-sec", imageOverrides(runHelmInstallAndReadOverrides(null)).get("pullSecretName"));
   }
 
   // The key defaults to on.
@@ -607,10 +647,70 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
     kubernetesCommandExecutor.run();
     ArgumentCaptor<String> expectedOverrideFile = ArgumentCaptor.forClass(String.class);
     verify(kubernetesManager, times(1))
-        .helmInstall(any(), any(), any(), any(), any(), any(), expectedOverrideFile.capture());
+        .helmInstall(
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     try (InputStream is = new FileInputStream(new File(expectedOverrideFile.getValue()))) {
       return new Yaml().loadAs(is, Map.class);
     }
+  }
+
+  @Test
+  public void testHelmInstallReadReplicaWithCustomResourcesHasNoMasterResources()
+      throws IOException {
+    RuntimeConfigEntry.upsertGlobal(GlobalConfKeys.usek8sCustomResources.getKey(), "true");
+    UniverseDefinitionTaskParams.UserIntent rrIntent =
+        getTestUserIntent(defaultRegion, defaultProvider, instanceType, numNodes);
+    rrIntent.replicationFactor = 1;
+    rrIntent.ybSoftwareVersion = ybSoftwareVersion;
+    rrIntent.masterK8SNodeResourceSpec = null;
+    rrIntent.tserverK8SNodeResourceSpec = new K8SNodeResourceSpec();
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            ApiUtils.mockUniverseUpdaterWithReadReplica(
+                rrIntent, defaultUniverse.getUniverseDetails().getPrimaryCluster().placementInfo));
+
+    KubernetesCommandExecutor kubernetesCommandExecutor =
+        createExecutor(
+            KubernetesCommandExecutor.CommandType.HELM_INSTALL, /* set namespace */ true);
+    kubernetesCommandExecutor.taskParams().isReadOnlyCluster = true;
+    kubernetesCommandExecutor.run();
+
+    ArgumentCaptor<String> expectedOverrideFile = ArgumentCaptor.forClass(String.class);
+    verify(kubernetesManager, times(1))
+        .helmInstall(
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
+    Map<String, Object> overrides;
+    try (InputStream is = new FileInputStream(new File(expectedOverrideFile.getValue()))) {
+      overrides = new Yaml().loadAs(is, Map.class);
+    }
+    Map<String, Object> resourceOverrides = (Map<String, Object>) overrides.get("resource");
+    assertFalse(resourceOverrides.containsKey("master"));
+    assertTrue(resourceOverrides.containsKey("tserver"));
+    assertNull(
+        kubernetesCommandExecutor
+            .taskParams()
+            .universeDetails
+            .getReadOnlyClusters()
+            .get(0)
+            .userIntent
+            .getMasterK8SNodeResourceSpec(defaultProvider.getUuid()));
   }
 
   @Test
@@ -636,7 +736,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             expectedProviderUUID.capture(),
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     assertEquals(ybSoftwareVersion, expectedYbSoftwareVersion.getValue());
     assertEquals(config, expectedConfig.getValue());
     assertEquals(defaultProvider.getUuid(), expectedProviderUUID.getValue());
@@ -682,7 +784,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             any(UUID.class),
             any(String.class),
             any(String.class),
-            overrideFile.capture());
+            overrideFile.capture(),
+            isNull(),
+            eq(true));
     try (InputStream is = new FileInputStream(overrideFile.getValue())) {
       return new Yaml().loadAs(is, Map.class);
     }
@@ -763,7 +867,8 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             any(String.class),
             any(String.class),
             overrideFile.capture(),
-            isNull());
+            isNull(),
+            eq(true));
     Map<String, Object> overrides;
     try (InputStream is = new FileInputStream(overrideFile.getValue())) {
       overrides = new Yaml().loadAs(is, Map.class);
@@ -773,6 +878,52 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
       assertEquals("true", gflags.get("yb_enable_read_committed_isolation"));
       assertEquals("yb_enable_cbo=on", gflags.get(GFlagsUtil.YSQL_PG_CONF_CSV));
     }
+  }
+
+  private KubernetesCommandExecutor executorWaitingForReady(
+      KubernetesCommandExecutor.CommandType commandType, boolean waitForReady) {
+    KubernetesCommandExecutor executor =
+        createExecutor(
+            commandType, defaultUniverse.getUniverseDetails().getPrimaryCluster().placementInfo);
+    executor.taskParams().namespace = namespace;
+    executor.taskParams().waitForReady = waitForReady;
+    return executor;
+  }
+
+  @Test
+  public void testHelmInstallWithoutReadyWait() {
+    executorWaitingForReady(KubernetesCommandExecutor.CommandType.HELM_INSTALL, false).run();
+    verify(kubernetesManager, times(1))
+        .helmInstall(any(), any(), any(), any(), any(), any(), any(), isNull(), eq(false));
+    verify(kubernetesManager, times(0))
+        .helmInstall(any(), any(), any(), any(), any(), any(), any(), isNull(), eq(true));
+  }
+
+  @Test
+  public void testHelmUpgradeWithoutReadyWait() {
+    executorWaitingForReady(KubernetesCommandExecutor.CommandType.HELM_UPGRADE, false).run();
+    verify(kubernetesManager, times(1))
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull(), eq(false));
+    verify(kubernetesManager, times(0))
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), any(), eq(true));
+  }
+
+  // Params saved by a YBA without this field must keep helm's wait: read stored task JSON that has
+  // no waitForReady key, as a retry after an upgrade does.
+  @Test
+  public void testHelmUpgradeWaitsForReadyByDefault() {
+    KubernetesCommandExecutor executor =
+        createExecutor(
+            KubernetesCommandExecutor.CommandType.HELM_UPGRADE,
+            defaultUniverse.getUniverseDetails().getPrimaryCluster().placementInfo);
+    executor.taskParams().namespace = namespace;
+    ObjectNode storedParams = (ObjectNode) Json.toJson(executor.taskParams());
+    storedParams.remove("waitForReady");
+    executor.initialize(Json.fromJson(storedParams, KubernetesCommandExecutor.Params.class));
+    assertTrue(executor.taskParams().waitForReady);
+    executor.run();
+    verify(kubernetesManager, times(1))
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull(), eq(true));
   }
 
   @Test
@@ -815,7 +966,8 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
               any(String.class),
               any(String.class),
               overrideFile.capture(),
-              isNull());
+              isNull(),
+              eq(true));
       Map<String, Object> overrides;
       try (InputStream is = new FileInputStream(overrideFile.getValue())) {
         overrides = new Yaml().loadAs(is, Map.class);
@@ -865,7 +1017,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             expectedProviderUUID.capture(),
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     assertEquals(ybSoftwareVersion, expectedYbSoftwareVersion.getValue());
     assertEquals(config, expectedConfig.getValue());
     assertEquals(defaultProvider.getUuid(), expectedProviderUUID.getValue());
@@ -909,7 +1063,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             expectedProviderUUID.capture(),
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     assertEquals(ybSoftwareVersion, expectedYbSoftwareVersion.getValue());
     assertEquals(config, expectedConfig.getValue());
     assertEquals(defaultProvider.getUuid(), expectedProviderUUID.getValue());
@@ -955,7 +1111,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             expectedProviderUUID.capture(),
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     assertEquals(ybSoftwareVersion, expectedYbSoftwareVersion.getValue());
     assertEquals(defaultProvider.getUuid(), expectedProviderUUID.getValue());
     assertEquals(config, expectedConfig.getValue());
@@ -1005,7 +1163,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             expectedProviderUUID.capture(),
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     assertEquals(ybSoftwareVersion, expectedYbSoftwareVersion.getValue());
     assertEquals(defaultProvider.getUuid(), expectedProviderUUID.getValue());
     assertEquals(config, expectedConfig.getValue());
@@ -1055,7 +1215,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             expectedProviderUUID.capture(),
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     assertEquals(ybSoftwareVersion, expectedYbSoftwareVersion.getValue());
     assertEquals(defaultProvider.getUuid(), expectedProviderUUID.getValue());
     assertEquals(config, expectedConfig.getValue());
@@ -1105,7 +1267,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             expectedProviderUUID.capture(),
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     assertEquals(ybSoftwareVersion, expectedYbSoftwareVersion.getValue());
     assertEquals(defaultProvider.getUuid(), expectedProviderUUID.getValue());
     assertEquals(config, expectedConfig.getValue());
@@ -1144,7 +1308,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             expectedProviderUUID.capture(),
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     assertEquals(ybSoftwareVersion, expectedYbSoftwareVersion.getValue());
     assertEquals(defaultProvider.getUuid(), expectedProviderUUID.getValue());
     assertEquals(config, expectedConfig.getValue());
@@ -1223,7 +1389,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             expectedProviderUUID.capture(),
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     assertEquals(ybSoftwareVersion, expectedYbSoftwareVersion.getValue());
     assertEquals(config, expectedConfig.getValue());
     assertEquals(defaultProvider.getUuid(), expectedProviderUUID.getValue());
@@ -1281,7 +1449,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             expectedProviderUUID.capture(),
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     assertEquals(ybSoftwareVersion, expectedYbSoftwareVersion.getValue());
     assertEquals(config, expectedConfig.getValue());
     assertEquals(defaultProvider.getUuid(), expectedProviderUUID.getValue());
@@ -1339,7 +1509,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             expectedProviderUUID.capture(),
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     assertEquals(ybSoftwareVersion, expectedYbSoftwareVersion.getValue());
     assertEquals(config, expectedConfig.getValue());
     assertEquals(defaultProvider.getUuid(), expectedProviderUUID.getValue());
@@ -1386,7 +1558,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             expectedProviderUUID.capture(),
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     assertEquals(ybSoftwareVersion, expectedYbSoftwareVersion.getValue());
     assertEquals(config, expectedConfig.getValue());
     assertEquals(defaultProvider.getUuid(), expectedProviderUUID.getValue());
@@ -1437,7 +1611,8 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
     PlatformServiceException e =
         assertThrows(PlatformServiceException.class, kubernetesCommandExecutor::run);
     assertTrue(e.getMessage(), e.getMessage().contains("algorithm Ed25519"));
-    verify(kubernetesManager, never()).helmInstall(any(), any(), any(), any(), any(), any(), any());
+    verify(kubernetesManager, never())
+        .helmInstall(any(), any(), any(), any(), any(), any(), any(), isNull(), eq(true));
   }
 
   @Test
@@ -1477,13 +1652,97 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
 
     ArgumentCaptor<String> expectedOverrideFile = ArgumentCaptor.forClass(String.class);
     verify(kubernetesManager, times(1))
-        .helmInstall(any(), any(), any(), any(), any(), any(), expectedOverrideFile.capture());
+        .helmInstall(
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     Yaml yaml = new Yaml();
     InputStream is = new FileInputStream(new File(expectedOverrideFile.getValue()));
     Map<String, Object> overrides = yaml.loadAs(is, Map.class);
     Map<String, Object> gflags = (Map<String, Object>) overrides.get("gflags");
     assertEquals("true", ((Map<String, Object>) gflags.get("master")).get("openssl_require_fips"));
     assertEquals("true", ((Map<String, Object>) gflags.get("tserver")).get("openssl_require_fips"));
+  }
+
+  private static final String LDAP_OVERRIDES =
+      "gflags:\n  tserver:\n    ycql_ldap_bind_passwd: dummy-bind-pass\n";
+
+  private KubernetesCommandExecutor helmInstallTask(Map<String, Object> universeOverrides) {
+    when(kubernetesManager.helmShowValues(any(), any())).thenReturn("tls:\n  enabled: false\n");
+    defaultUniverse = updateUniverseDetails("dev");
+    KubernetesCommandExecutor kubernetesCommandExecutor =
+        AbstractTaskBase.createTask(KubernetesCommandExecutor.class);
+    KubernetesCommandExecutor.Params params = new KubernetesCommandExecutor.Params();
+    params.ybSoftwareVersion = ybSoftwareVersion;
+    params.providerUUID = defaultProvider.getUuid();
+    params.commandType = KubernetesCommandExecutor.CommandType.HELM_INSTALL;
+    params.config = config;
+    params.universeName = defaultUniverse.getName();
+    params.helmReleaseName = defaultUniverse.getUniverseDetails().nodePrefix;
+    params.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    params.universeConfig = defaultUniverse.getConfig();
+    params.universeDetails = defaultUniverse.getUniverseDetails();
+    params.namespace = namespace;
+    params.universeOverrides = universeOverrides;
+    kubernetesCommandExecutor.initialize(params);
+    return kubernetesCommandExecutor;
+  }
+
+  private static List<ILoggingEvent> captureTraceLogs(Runnable runnable) {
+    Logger logger = (Logger) LoggerFactory.getLogger(KubernetesCommandExecutor.class);
+    Level level = logger.getLevel();
+    ListAppender<ILoggingEvent> appender = new ListAppender<>();
+    appender.start();
+    logger.addAppender(appender);
+    logger.setLevel(Level.TRACE);
+    try {
+      runnable.run();
+    } finally {
+      logger.detachAppender(appender);
+      logger.setLevel(level);
+    }
+    return appender.list;
+  }
+
+  private static void assertNoLogMentions(List<ILoggingEvent> events, String secret) {
+    for (ILoggingEvent event : events) {
+      assertFalse(event.getFormattedMessage(), event.getFormattedMessage().contains(secret));
+    }
+  }
+
+  @Test
+  public void testHelmInstallTraceLogsNoOverrideSecrets() {
+    KubernetesCommandExecutor task = helmInstallTask(HelmUtils.convertYamlToMap(LDAP_OVERRIDES));
+    List<ILoggingEvent> events = captureTraceLogs(task::run);
+    verify(kubernetesManager, times(1))
+        .helmInstall(any(), any(), any(), any(), any(), any(), any(), isNull(), eq(true));
+    assertTrue(
+        events.stream()
+            .anyMatch(e -> e.getFormattedMessage().startsWith("Running validations on merged")));
+    assertNoLogMentions(events, "dummy-bind-pass");
+  }
+
+  @Test
+  public void testUnserializableOverridesErrorLogsNoOverrideSecrets() {
+    Map<String, Object> universeOverrides =
+        new HashMap<>(HelmUtils.convertYamlToMap(LDAP_OVERRIDES));
+    // Jackson can't serialize a plain Object, so the overrides fail to convert.
+    universeOverrides.put("unserializable", new Object());
+    KubernetesCommandExecutor task = helmInstallTask(universeOverrides);
+    List<ILoggingEvent> events =
+        captureTraceLogs(() -> assertThrows(RuntimeException.class, task::run));
+    verify(kubernetesManager, never())
+        .helmInstall(any(), any(), any(), any(), any(), any(), any(), isNull(), eq(true));
+    assertTrue(
+        events.stream()
+            .anyMatch(e -> e.getFormattedMessage().startsWith("Error in writing overrides map")));
+    assertNoLogMentions(events, "dummy-bind-pass");
   }
 
   @Test
@@ -1525,7 +1784,16 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
 
     ArgumentCaptor<String> expectedOverrideFile = ArgumentCaptor.forClass(String.class);
     verify(kubernetesManager, times(1))
-        .helmInstall(any(), any(), any(), any(), any(), any(), expectedOverrideFile.capture());
+        .helmInstall(
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     Yaml yaml = new Yaml();
     InputStream is = new FileInputStream(new File(expectedOverrideFile.getValue()));
     Map<String, Object> overrides = yaml.loadAs(is, Map.class);
@@ -1567,7 +1835,16 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
 
     ArgumentCaptor<String> expectedOverrideFile = ArgumentCaptor.forClass(String.class);
     verify(kubernetesManager, times(1))
-        .helmInstall(any(), any(), any(), any(), any(), any(), expectedOverrideFile.capture());
+        .helmInstall(
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     Yaml yaml = new Yaml();
     InputStream is = new FileInputStream(new File(expectedOverrideFile.getValue()));
     Map<String, Object> overrides = yaml.loadAs(is, Map.class);
@@ -1600,7 +1877,7 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
 
     ArgumentCaptor<String> overrideFile = ArgumentCaptor.forClass(String.class);
     verify(kubernetesManager, times(1))
-        .helmUpgrade(any(), any(), any(), any(), any(), overrideFile.capture(), isNull());
+        .helmUpgrade(any(), any(), any(), any(), any(), overrideFile.capture(), isNull(), eq(true));
     Map<String, Object> overrides;
     try (InputStream is = new FileInputStream(overrideFile.getValue())) {
       overrides = new Yaml().loadAs(is, Map.class);
@@ -1647,7 +1924,8 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
       kubernetesCommandExecutor.initialize(params);
       assertThrows(PlatformServiceException.class, kubernetesCommandExecutor::run);
     }
-    verify(kubernetesManager, never()).helmInstall(any(), any(), any(), any(), any(), any(), any());
+    verify(kubernetesManager, never())
+        .helmInstall(any(), any(), any(), any(), any(), any(), any(), isNull(), eq(true));
   }
 
   @Test
@@ -1677,7 +1955,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             expectedProviderUUID.capture(),
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     assertEquals(ybSoftwareVersion, expectedYbSoftwareVersion.getValue());
     assertEquals(config, expectedConfig.getValue());
     assertEquals(defaultProvider.getUuid(), expectedProviderUUID.getValue());
@@ -1764,7 +2044,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             expectedProviderUUID.capture(),
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     assertEquals(ybSoftwareVersion, expectedYbSoftwareVersion.getValue());
     assertEquals(defaultProvider.getUuid(), expectedProviderUUID.getValue());
     assertEquals(config, expectedConfig.getValue());
@@ -1808,7 +2090,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             expectedProviderUUID.capture(),
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     assertEquals(ybSoftwareVersion, expectedYbSoftwareVersion.getValue());
     assertEquals(config, expectedConfig.getValue());
     assertEquals(defaultProvider.getUuid(), expectedProviderUUID.getValue());
@@ -1847,7 +2131,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             expectedProviderUUID.capture(),
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     assertEquals(ybSoftwareVersion, expectedYbSoftwareVersion.getValue());
     assertEquals(config, expectedConfig.getValue());
     assertEquals(defaultProvider.getUuid(), expectedProviderUUID.getValue());
@@ -1940,7 +2226,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             any(UUID.class),
             any(String.class),
             any(String.class),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
 
     Yaml yaml = new Yaml();
     InputStream is = new FileInputStream(new File(expectedOverrideFile.getValue()));
@@ -2332,7 +2620,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             expectedProviderUUID.capture(),
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     verify(kubernetesManager, times(1))
         .getServices(
             expectedConfig.capture(), expectedNodePrefix.capture(), expectedNamespace.capture());
@@ -2391,7 +2681,8 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             eq(defaultUniverse.getUniverseDetails().nodePrefix),
             eq(namespace),
             any(String.class),
-            isNull());
+            isNull(),
+            eq(true));
   }
 
   @Test
@@ -2466,7 +2757,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             any(UUID.class),
             any(String.class),
             any(String.class),
-            overrideFile.capture());
+            overrideFile.capture(),
+            isNull(),
+            eq(true));
 
     // The override YAML uses snakeyaml java-type tags for exporter classes that the default Yaml
     // ctor can't resolve, so assert on the raw text instead of parsing the document.
@@ -2537,7 +2830,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             any(UUID.class),
             any(String.class),
             any(String.class),
-            overrideFile.capture());
+            overrideFile.capture(),
+            isNull(),
+            eq(true));
     String overridesYaml =
         FileUtils.readFileToString(new File(overrideFile.getValue()), Charset.defaultCharset());
     List<String> pgConfLines =
@@ -2601,7 +2896,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             any(UUID.class),
             any(String.class),
             any(String.class),
-            overrideFile.capture());
+            overrideFile.capture(),
+            isNull(),
+            eq(true));
     // Exporter classes carry java-type tags the default Yaml ctor can't resolve, so match the raw
     // text. Only tservers get pgaudit entries, so a line with both values shows they were merged.
     String overridesYaml =
@@ -2671,7 +2968,9 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             any(UUID.class),
             any(String.class),
             any(String.class),
-            overrideFile.capture());
+            overrideFile.capture(),
+            isNull(),
+            eq(true));
 
     String overridesYaml =
         FileUtils.readFileToString(new File(overrideFile.getValue()), Charset.defaultCharset());

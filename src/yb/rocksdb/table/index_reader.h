@@ -254,6 +254,10 @@ class MultiLevelIndexReader : public IndexReader {
     return top_level_index_block_->NumRestarts();
   }
 
+  const Block& TEST_GetTopLevelBlock() const {
+    return *top_level_index_block_;
+  }
+
  private:
   size_t size() const override { return top_level_index_block_->size(); }
 

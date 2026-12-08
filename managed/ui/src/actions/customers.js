@@ -584,20 +584,11 @@ export function addCertificateReset() {
   };
 }
 
-export function retrieveClientCertificate(certUUID, config) {
-  const cUUID = localStorage.getItem('customerId');
-  const request = axios.post(`${ROOT_URL}/customers/${cUUID}/certificates/${certUUID}`, config);
-  return {
-    type: FETCH_CLIENT_CERT,
-    payload: request
-  };
-}
-
 export function fetchRootCertificate(certUUID) {
   const url = `${getCustomerEndpoint()}/certificates/${certUUID}/download`;
   const request = axios.get(url);
   return {
-    type: FETCH_CLIENT_CERT, // Reuse client cert action type b/c we don't have a reducer case yet
+    type: FETCH_CLIENT_CERT,
     payload: request
   };
 }
