@@ -2731,11 +2731,13 @@ Status UpdateAllTServers<ReleaseObjectLockRequestPB>::AfterRpcs() {
   // Persist before releasing locally: otherwise a conflicting acquire could be persisted while this
   // lock still is, and a new leader's lock manager bootstrap fails on the conflict.
   RETURN_NOT_OK(DoPersistRequestUnlocked(l));
+#ifndef NDEBUG
   {
     auto txn_id = txn_id_;
     DEBUG_ONLY_TEST_SYNC_POINT_CALLBACK(
         "UpdateAllTServers<ReleaseObjectLockRequestPB>::AfterRpcs:BeforeLocalRelease", &txn_id);
   }
+#endif
   auto local_lock_manager = object_lock_info_manager_.ts_local_lock_manager();
   Status status;
   if (PREDICT_FALSE(FLAGS_TEST_fail_master_local_release_once)) {
