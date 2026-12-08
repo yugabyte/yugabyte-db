@@ -1,8 +1,9 @@
 # src/test/regress/yb_pg_regress_upstream_schedule
 #
 ####################################################################################################
-# This suite runs upstream PostgreSQL regress tests under their upstream names, with no yb.port
-# copy.  Tests are listed in the same relative order as in parallel_schedule.
+# This suite runs upstream PostgreSQL regress tests under their upstream names.  Only the first
+# test, yb.port.test_setup, is a YB port: polymorphism and hash_part use tables it creates.  The
+# other tests are listed in the same relative order as in parallel_schedule.
 ####################################################################################################
 test: yb.port.test_setup
 test: oid
