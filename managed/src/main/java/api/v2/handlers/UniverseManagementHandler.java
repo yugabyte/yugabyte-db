@@ -676,11 +676,21 @@ public class UniverseManagementHandler extends ApiControllerUtils {
   }
 
   public YBATask addCluster(
-      Request request, UUID cUUID, UUID uniUUID, ClusterAddSpec clusterAddSpec) {
+      Request request,
+      UUID cUUID,
+      UUID uniUUID,
+      ClusterAddSpec clusterAddSpec,
+      Boolean runOnlyPrechecks) {
     Customer customer = Customer.getOrNotFound(cUUID);
     Universe dbUniverse = Universe.getOrBadRequest(uniUUID, customer);
     boolean primaryUsesPartitions =
         usePartitionsPath(ClusterType.PRIMARY, dbUniverse.getUniverseDetails());
+    // The Kubernetes read replica task (ReadOnlyKubernetesClusterCreate) has no prechecks-only
+    // mode.
+    if (Boolean.TRUE.equals(runOnlyPrechecks) && Util.isKubernetesBasedUniverse(dbUniverse)) {
+      throw new PlatformServiceException(
+          BAD_REQUEST, "run_only_prechecks is not supported for Kubernetes universes.");
+    }
     log.info("Add cluster to Universe with v2 spec: {}", prettyPrint(clusterAddSpec));
 
     UniverseConfigureTaskParams v1Params =
@@ -688,6 +698,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
             dbUniverse.getUniverseDetails(), request);
     v1Params.clusterOperation = UniverseConfigureTaskParams.ClusterOperationType.CREATE;
     v1Params.currentClusterType = ClusterType.ASYNC;
+    v1Params.runOnlyPrechecks = Boolean.TRUE.equals(runOnlyPrechecks);
     // to construct the new v1 cluster, start with a copy of primary cluster
     Cluster primaryCluster = dbUniverse.getUniverseDetails().getPrimaryCluster();
     Cluster newReadReplica = new Cluster(ClusterType.ASYNC, primaryCluster.userIntent.clone());

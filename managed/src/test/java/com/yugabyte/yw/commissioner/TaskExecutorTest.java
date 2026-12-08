@@ -19,6 +19,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -37,10 +38,12 @@ import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.typesafe.config.Config;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
+import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.TaskExecutor.RunnableTask;
 import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
 import com.yugabyte.yw.commissioner.TaskExecutor.TaskCache;
 import com.yugabyte.yw.commissioner.TaskExecutor.TaskExecutionListener;
+import com.yugabyte.yw.commissioner.TaskExecutor.TaskParams;
 import com.yugabyte.yw.common.CustomWsClientFactory;
 import com.yugabyte.yw.common.CustomWsClientFactoryProvider;
 import com.yugabyte.yw.common.PlatformGuiceApplicationBaseTest;
@@ -53,6 +56,7 @@ import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.DummyRuntimeConfigFactoryImpl;
 import com.yugabyte.yw.common.config.RuntimeConfigFactory;
 import com.yugabyte.yw.common.ha.PlatformReplicationManager;
+import com.yugabyte.yw.forms.ResizeNodeParams;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.YBAError;
@@ -262,6 +266,32 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
     public void run() {}
   }
 
+  static class PrecheckTask extends AbstractTaskBase implements SupportsRunOnlyPrechecks {
+    @Inject
+    PrecheckTask(BaseTaskDependencies baseTaskDependencies) {
+      super(baseTaskDependencies);
+    }
+
+    @Override
+    public void run() {}
+
+    @Override
+    public boolean isRunOnlyPrechecks() {
+      return false;
+    }
+
+    @Override
+    public void runOnlyPrechecks() {}
+  }
+
+  private PrecheckTask mockPrecheckTask(boolean runOnlyPrechecks) {
+    PrecheckTask task = spy(app.injector().instanceOf(PrecheckTask.class));
+    doReturn("PrecheckTask").when(task).getName();
+    doReturn(mapper.createObjectNode()).when(task).getTaskParams();
+    doReturn(runOnlyPrechecks).when(task).isRunOnlyPrechecks();
+    return task;
+  }
+
   @Before
   public void setup() {
     taskExecutor = spy(app.injector().instanceOf(TaskExecutor.class));
@@ -290,6 +320,77 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
     List<TaskInfo> subTaskInfos = taskInfo.getSubTasks();
     assertEquals(0, subTaskInfos.size());
     assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+  }
+
+  @Test
+  public void testRunOnlyPrechecksRejectedForTaskWithoutSupport() {
+    ResizeNodeParams params = new ResizeNodeParams();
+    params.setUniverseUUID(UUID.randomUUID());
+    params.runOnlyPrechecks = true;
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class,
+            () ->
+                taskExecutor.createRunnableTask(
+                    TaskParams.builder()
+                        .taskType(TaskType.UpdateKubernetesDiskSize)
+                        .taskParams(params)
+                        .build()));
+    assertEquals(BAD_REQUEST, e.getHttpStatus());
+    verify(taskExecutor, never()).createTaskInfo(any(), any(), any());
+  }
+
+  @Test
+  public void testRunOnlyPrechecksAcceptedForTaskWithSupport() {
+    ResizeNodeParams params = new ResizeNodeParams();
+    params.setUniverseUUID(UUID.randomUUID());
+    params.runOnlyPrechecks = true;
+    RunnableTask taskRunner =
+        taskExecutor.createRunnableTask(
+            TaskParams.builder().taskType(TaskType.ResizeNode).taskParams(params).build());
+    assertNotNull(taskRunner);
+  }
+
+  @Test
+  public void testRunOnlyPrechecksRunsPrechecksOnlyForTopLevelTask() {
+    PrecheckTask task = mockPrecheckTask(true);
+    // A subtask whose params were copied from the parent still runs normally.
+    PrecheckTask subTask = mockPrecheckTask(true);
+    AtomicReference<UUID> taskUUIDRef = new AtomicReference<>();
+    doAnswer(
+            inv -> {
+              RunnableTask runnable = taskExecutor.getRunnableTask(taskUUIDRef.get());
+              SubTaskGroup subTasksGroup = taskExecutor.createSubTaskGroup("test");
+              subTasksGroup.addSubTask(subTask);
+              runnable.addSubTaskGroup(subTasksGroup);
+              runnable.runSubTasks();
+              return null;
+            })
+        .when(task)
+        .runOnlyPrechecks();
+
+    RunnableTask taskRunner = taskExecutor.createRunnableTask(task, null);
+    taskUUIDRef.set(taskRunner.getTaskUUID());
+    UUID taskUUID = taskExecutor.submit(taskRunner, Executors.newFixedThreadPool(1));
+    TaskInfo taskInfo = waitForTask(taskUUID);
+
+    assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+    verify(task, times(1)).runOnlyPrechecks();
+    verify(task, never()).run();
+    verify(subTask, times(1)).run();
+    verify(subTask, never()).runOnlyPrechecks();
+  }
+
+  @Test
+  public void testTaskWithPrecheckSupportRunsNormallyWithoutFlag() {
+    PrecheckTask task = mockPrecheckTask(false);
+    RunnableTask taskRunner = taskExecutor.createRunnableTask(task, null);
+    UUID taskUUID = taskExecutor.submit(taskRunner, Executors.newFixedThreadPool(1));
+    TaskInfo taskInfo = waitForTask(taskUUID);
+
+    assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+    verify(task, times(1)).run();
+    verify(task, never()).runOnlyPrechecks();
   }
 
   @Test

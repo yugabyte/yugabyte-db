@@ -395,8 +395,7 @@ public class TaskExecutor {
         && !(task instanceof SupportsRunOnlyPrechecks precheckTask
             && precheckTask.supportsRunOnlyPrechecks())) {
       throw new PlatformServiceException(
-          BAD_REQUEST,
-          "Task " + params.getTaskType() + " doesn't support running only prechecks");
+          BAD_REQUEST, "Task " + params.getTaskType() + " doesn't support running only prechecks");
     }
     return createRunnableTask(task, params.getTaskUuid(), taskParams.getPreviousTaskUUID());
   }
