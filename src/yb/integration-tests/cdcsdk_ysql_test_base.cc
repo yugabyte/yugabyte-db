@@ -1963,9 +1963,11 @@ Result<int64> CDCSDKYsqlTest::GetChangeRecordCount(
           tablet_ids.erase(find(tablet_ids.begin(), tablet_ids.end(), tablet_ids[i]));
 
           break;
-        } else if (status.IsNotFound() &&
-                   change_resp.error().code() == CDCErrorPB::TABLET_NOT_FOUND) {
-          // "Not leader" (e.g. leader moved mid-read) or tablet not yet on the leader.
+        } else if ((status.IsNotFound() &&
+                    change_resp.error().code() == CDCErrorPB::TABLET_NOT_FOUND) ||
+                   status.IsLeaderNotReadyToServe()) {
+          // "Not leader" (e.g. leader moved mid-read), tablet not yet on the leader, or a new
+          // leader (e.g. after a restart) has not yet replicated its first op.
           LOG(INFO) << "Retrying GetChanges on " << tablet_ids[i] << ": " << status;
           break;
         } else {
