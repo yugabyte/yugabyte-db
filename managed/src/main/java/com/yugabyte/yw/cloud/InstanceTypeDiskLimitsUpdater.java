@@ -26,7 +26,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
 import javax.inject.Singleton;
@@ -45,7 +44,7 @@ public class InstanceTypeDiskLimitsUpdater {
   private final AZUCloudImpl azuCloudImpl;
   private final AWSCloudImpl awsCloudImpl;
 
-  // One thread, so lookups for several providers do not hit the cloud APIs at the same time.
+  // One thread, so backfills for several providers do not hit the cloud APIs at the same time.
   private final ExecutorService executor;
 
   // Providers whose backfill finished. A failed cloud call is not recorded, so the next universe
@@ -54,9 +53,6 @@ public class InstanceTypeDiskLimitsUpdater {
 
   // Providers with a backfill waiting or running, so a burst of creates queues only one.
   private final Set<UUID> backfillQueued = ConcurrentHashMap.newKeySet();
-
-  // Codes waiting for an update, by provider, so repeated refreshes queue one job each.
-  private final Map<UUID, Set<String>> pendingUpdates = new ConcurrentHashMap<>();
 
   @Inject
   public InstanceTypeDiskLimitsUpdater(
@@ -75,46 +71,18 @@ public class InstanceTypeDiskLimitsUpdater {
   }
 
   /**
-   * Fetches and saves the limits of the given AWS instance types on a background thread, so the
-   * cloud calls do not add to the caller's latency. Callers check {@link
+   * Fetches and saves the limits of the given AWS instance types. Callers check {@link
    * ProviderConfKeys#storeInstanceTypeDiskLimits} first.
    */
-  public void updateAwsInBackground(Provider provider, Set<String> instanceTypeCodes) {
+  public void updateAws(Provider provider, Set<String> instanceTypeCodes) {
     if (instanceTypeCodes.isEmpty()) {
       return;
     }
-    UUID providerUuid = provider.getUuid();
-    // Set when no update was pending for the provider. Otherwise the codes join the queued job.
-    AtomicBoolean firstPending = new AtomicBoolean();
-    pendingUpdates.compute(
-        providerUuid,
-        (k, pending) -> {
-          if (pending == null) {
-            firstPending.set(true);
-            return new HashSet<>(instanceTypeCodes);
-          }
-          pending.addAll(instanceTypeCodes);
-          return pending;
-        });
-    if (!firstPending.get()) {
-      return;
-    }
-    boolean queued =
-        enqueue(
-            "update",
-            providerUuid,
-            () -> {
-              Set<String> codes = pendingUpdates.remove(providerUuid);
-              if (codes != null) {
-                Provider.maybeGet(providerUuid)
-                    .ifPresent(
-                        p ->
-                            saveAwsLimits(
-                                p, InstanceType.getInstanceTypes(providerUuid, codes), true));
-              }
-            });
-    if (!queued) {
-      pendingUpdates.remove(providerUuid);
+    try {
+      saveAwsLimits(provider, InstanceType.getInstanceTypes(provider.getUuid(), instanceTypeCodes));
+    } catch (Exception e) {
+      log.warn(
+          "Failed to update disk limits of instance types for provider {}", provider.getUuid(), e);
     }
   }
 
@@ -192,7 +160,7 @@ public class InstanceTypeDiskLimitsUpdater {
         if (CloudType.gcp.toString().equals(provider.getCode())) {
           saveGcpLimits(missing);
         } else if (CloudType.aws.toString().equals(provider.getCode())) {
-          saveAwsLimits(provider, missing, false);
+          saveAwsLimits(provider, missing);
         } else if (CloudType.azu.toString().equals(provider.getCode())) {
           saveAzureLimits(provider, missing);
         }
@@ -211,24 +179,18 @@ public class InstanceTypeDiskLimitsUpdater {
     return details != null && CollectionUtils.isEmpty(details.baselineDiskLimits);
   }
 
-  /**
-   * Loads the row again right before the limits are set on it, so an edit made to the instance type
-   * since it was first loaded is kept. Returns null if the row or its details are gone.
-   */
-  private static InstanceType reload(InstanceType instanceType) {
-    InstanceType current =
-        InstanceType.get(
-            instanceType.getIdKey().getProviderUuid(), instanceType.getInstanceTypeCode());
-    return current == null || current.getInstanceTypeDetails() == null ? null : current;
+  private static void saveLimits(
+      UUID providerUuid, String instanceTypeCode, List<BaselineDiskLimit> limits) {
+    if (!InstanceType.updateBaselineDiskLimits(providerUuid, instanceTypeCode, limits)) {
+      log.debug(
+          "Did not save disk limits of instance type {} for provider {}: the type is gone or has"
+              + " no details",
+          instanceTypeCode,
+          providerUuid);
+    }
   }
 
-  /**
-   * @param skipResetRows true for types from a pricing refresh. Every completed refresh sets
-   *     tenancy on the types it stores, so a null tenancy means another refresh has reset the row
-   *     and not yet rewritten it. That refresh queues its own update.
-   */
-  private void saveAwsLimits(
-      Provider provider, List<InstanceType> instanceTypes, boolean skipResetRows) {
+  private void saveAwsLimits(Provider provider, List<InstanceType> instanceTypes) {
     Map<String, InstanceType> remaining = new HashMap<>();
     for (InstanceType instanceType : instanceTypes) {
       if (instanceType.getInstanceTypeDetails() != null) {
@@ -251,17 +213,11 @@ public class InstanceTypeDiskLimitsUpdater {
         if (instanceType == null || entry.getValue().isEmpty()) {
           continue;
         }
-        InstanceType current = reload(instanceType);
-        if (current == null
-            || (skipResetRows && current.getInstanceTypeDetails().tenancy == null)) {
-          continue;
-        }
         AWSCloudImpl.DiskLimits diskLimits = entry.getValue();
         BaselineDiskLimit baseline = new BaselineDiskLimit();
         baseline.throughputMBps = diskLimits.getThroughputMBps();
         baseline.iops = diskLimits.getIops();
-        current.getInstanceTypeDetails().baselineDiskLimits = Collections.singletonList(baseline);
-        current.save();
+        saveLimits(provider.getUuid(), entry.getKey(), Collections.singletonList(baseline));
       }
     }
   }
@@ -277,11 +233,8 @@ public class InstanceTypeDiskLimitsUpdater {
       if (limits.isEmpty()) {
         continue;
       }
-      InstanceType current = reload(instanceType);
-      if (current != null) {
-        current.getInstanceTypeDetails().baselineDiskLimits = limits;
-        current.save();
-      }
+      saveLimits(
+          instanceType.getIdKey().getProviderUuid(), instanceType.getInstanceTypeCode(), limits);
     }
   }
 
@@ -306,12 +259,9 @@ public class InstanceTypeDiskLimitsUpdater {
           azuCloudImpl.getInstanceTypeDiskLimits(
               provider, region.getCode(), new HashSet<>(remaining.keySet()));
       for (Map.Entry<String, BaselineDiskLimit> entry : limits.entrySet()) {
-        InstanceType instanceType = remaining.remove(entry.getKey());
-        InstanceType current = instanceType == null ? null : reload(instanceType);
-        if (current != null) {
-          current.getInstanceTypeDetails().baselineDiskLimits =
-              Collections.singletonList(entry.getValue());
-          current.save();
+        if (remaining.remove(entry.getKey()) != null) {
+          saveLimits(
+              provider.getUuid(), entry.getKey(), Collections.singletonList(entry.getValue()));
         }
       }
     }

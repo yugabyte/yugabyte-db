@@ -162,7 +162,7 @@ public class AWSInitializer extends AbstractInitializer {
     try {
       if (runtimeConfGetter.getConfForScope(
           provider, ProviderConfKeys.storeInstanceTypeDiskLimits)) {
-        instanceTypeDiskLimitsUpdater.updateAwsInBackground(
+        instanceTypeDiskLimitsUpdater.updateAws(
             provider,
             context.getAvailableInstances().stream()
                 .map(productAttrs -> productAttrs.get("instanceType"))

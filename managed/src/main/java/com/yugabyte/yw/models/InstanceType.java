@@ -17,6 +17,7 @@ import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import io.ebean.DB;
 import io.ebean.ExpressionList;
 import io.ebean.Finder;
 import io.ebean.Junction;
@@ -222,6 +223,30 @@ public class InstanceType extends Model {
     validateInstanceType(providerUuid, instanceType);
     instanceType.save();
     return instanceType;
+  }
+
+  /**
+   * Sets baselineDiskLimits in the stored details without writing the rest of the details, so a
+   * change made to the row by another writer is kept. The read and the write happen in one
+   * statement.
+   *
+   * @return false if no row was updated: the row is gone or has no details
+   */
+  public static boolean updateBaselineDiskLimits(
+      UUID providerUuid, String instanceTypeCode, List<BaselineDiskLimit> limits) {
+    // instance_type_details is json, and jsonb_set needs jsonb.
+    String sql =
+        "UPDATE instance_type SET instance_type_details = cast(jsonb_set("
+            + "cast(instance_type_details as jsonb), '{baselineDiskLimits}',"
+            + " cast(:limits as jsonb)) as json)"
+            + " WHERE provider_uuid = :providerUuid AND instance_type_code = :code"
+            + " AND jsonb_typeof(cast(instance_type_details as jsonb)) = 'object'";
+    return DB.sqlUpdate(sql)
+            .setParameter("limits", Json.toJson(limits).toString())
+            .setParameter("providerUuid", providerUuid)
+            .setParameter("code", instanceTypeCode)
+            .execute()
+        > 0;
   }
 
   /**

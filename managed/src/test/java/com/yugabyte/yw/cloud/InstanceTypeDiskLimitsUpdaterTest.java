@@ -6,7 +6,6 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -20,7 +19,6 @@ import com.yugabyte.yw.cloud.PublicCloudConstants.StorageType;
 import com.yugabyte.yw.cloud.aws.AWSCloudImpl;
 import com.yugabyte.yw.cloud.azu.AZUCloudImpl;
 import com.yugabyte.yw.cloud.gcp.GCPDiskLimits;
-import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.PlatformExecutorFactory;
@@ -34,8 +32,6 @@ import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import java.util.Collections;
 import java.util.List;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import org.junit.Before;
 import org.junit.Test;
@@ -69,12 +65,6 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
     if (throughputMBps != null || iops != null) {
       details.baselineDiskLimits = Collections.singletonList(limits(null, throughputMBps, iops));
     }
-    return details;
-  }
-
-  private static InstanceTypeDetails refreshedDetails() {
-    InstanceTypeDetails details = new InstanceTypeDetails();
-    details.tenancy = PublicCloudConstants.Tenancy.Shared;
     return details;
   }
 
@@ -329,22 +319,20 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
   }
 
   @Test
-  public void testUpdateAwsEmptyTypesSkipsCloudCall() throws Exception {
+  public void testUpdateAwsEmptyTypesSkipsCloudCall() {
     Provider provider = awsProviderWithRegions("us-west-2");
-    updater.updateAwsInBackground(provider, Collections.emptySet());
-    updater.awaitBackgroundUpdates();
+    updater.updateAws(provider, Collections.emptySet());
     verify(mockAWSCloudImpl, never()).getInstanceTypeDiskLimits(any(), any(), any());
   }
 
   @Test
-  public void testUpdateAwsInBackgroundFailureIsSwallowed() throws Exception {
+  public void testUpdateAwsFailureIsSwallowed() {
     Provider provider = awsProviderWithRegions("us-west-2");
     InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, details(null, null));
     when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), any(), any()))
         .thenThrow(new RuntimeException("UnauthorizedOperation"));
 
-    updater.updateAwsInBackground(provider, ImmutableSet.of("c5.large"));
-    updater.awaitBackgroundUpdates();
+    updater.updateAws(provider, ImmutableSet.of("c5.large"));
 
     assertNull(load(provider, "c5.large").baselineDiskLimits);
   }
@@ -367,41 +355,17 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
   }
 
   @Test
-  public void testUpdateAwsInBackground() throws Exception {
+  public void testUpdateAws() {
     Provider provider = awsProviderWithRegions("us-west-2");
-    InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, refreshedDetails());
+    InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, details(null, null));
     when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), eq("us-west-2"), any()))
         .thenReturn(ImmutableMap.of("c5.large", new AWSCloudImpl.DiskLimits(81.25, 4000)));
 
-    updater.updateAwsInBackground(provider, ImmutableSet.of("c5.large"));
-    updater.awaitBackgroundUpdates();
+    updater.updateAws(provider, ImmutableSet.of("c5.large"));
 
     assertEquals(
         Collections.singletonList(limits(null, 81.25, 4000)),
         load(provider, "c5.large").baselineDiskLimits);
-  }
-
-  @Test
-  public void testUpdateAwsSkipsRowsResetByRefresh() throws Exception {
-    Provider provider = awsProviderWithRegions("us-west-2");
-    InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, refreshedDetails());
-    // Reset by a refresh that has not rewritten it yet.
-    InstanceType.upsert(provider.getUuid(), "m5.large", 2, 8.0, new InstanceTypeDetails());
-    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), eq("us-west-2"), any()))
-        .thenReturn(
-            ImmutableMap.of(
-                "c5.large", new AWSCloudImpl.DiskLimits(81.25, 4000),
-                "m5.large", new AWSCloudImpl.DiskLimits(81.25, 3600)));
-
-    updater.updateAwsInBackground(provider, ImmutableSet.of("c5.large", "m5.large"));
-    updater.awaitBackgroundUpdates();
-
-    assertEquals(
-        Collections.singletonList(limits(null, 81.25, 4000)),
-        load(provider, "c5.large").baselineDiskLimits);
-    InstanceTypeDetails reset = load(provider, "m5.large");
-    assertNull(reset.baselineDiskLimits);
-    assertNull(reset.tenancy);
   }
 
   @Test
@@ -430,35 +394,5 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
 
     verify(mockAWSCloudImpl, never()).getInstanceTypeDiskLimits(any(), any(), any());
     assertNull(load(provider, "x2iedn.xlarge").baselineDiskLimits);
-  }
-
-  @Test
-  public void testRepeatedAwsUpdatesAreMerged() throws Exception {
-    Provider blocker = ModelFactory.newProvider(customer, CloudType.aws, "Blocker");
-    Region.create(blocker, "us-west-2", "us-west-2", "default-image");
-    Provider provider = awsProviderWithRegions("us-west-2");
-    InstanceType.upsert(blocker.getUuid(), "c5.large", 2, 4.0, details(null, null));
-    InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, details(null, null));
-    InstanceType.upsert(provider.getUuid(), "m5.large", 2, 8.0, details(null, null));
-    CountDownLatch release = new CountDownLatch(1);
-    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(
-            argThat(p -> p.getUuid().equals(blocker.getUuid())), any(), any()))
-        .thenAnswer(
-            invocation -> {
-              release.await(30, TimeUnit.SECONDS);
-              return Collections.emptyMap();
-            });
-
-    updater.updateAwsInBackground(blocker, ImmutableSet.of("c5.large"));
-    updater.updateAwsInBackground(provider, ImmutableSet.of("c5.large"));
-    updater.updateAwsInBackground(provider, ImmutableSet.of("m5.large"));
-    release.countDown();
-    updater.awaitBackgroundUpdates();
-
-    verify(mockAWSCloudImpl, times(1))
-        .getInstanceTypeDiskLimits(
-            argThat(p -> p.getUuid().equals(provider.getUuid())),
-            eq("us-west-2"),
-            eq(ImmutableSet.of("c5.large", "m5.large")));
   }
 }

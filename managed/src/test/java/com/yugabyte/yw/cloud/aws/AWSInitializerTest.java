@@ -10,7 +10,6 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableMap;
-import com.yugabyte.yw.cloud.InstanceTypeDiskLimitsUpdater;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
@@ -130,12 +129,11 @@ public class AWSInitializerTest extends FakeDBApplication {
   }
 
   @Test
-  public void testAWSInitializerSavesDiskLimits() throws Exception {
+  public void testAWSInitializerSavesDiskLimits() {
     when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), eq("us-east-2"), any()))
         .thenReturn(ImmutableMap.of("c6a.4xlarge", new AWSCloudImpl.DiskLimits(1250.0, 40000)));
     awsInitializer = app.injector().instanceOf(AWSInitializer.class);
     awsInitializer.initialize(customer.getUuid(), defaultProvider.getUuid());
-    app.injector().instanceOf(InstanceTypeDiskLimitsUpdater.class).awaitBackgroundUpdates();
 
     ArgumentCaptor<Set<String>> captor = ArgumentCaptor.forClass(Set.class);
     verify(mockAWSCloudImpl).getInstanceTypeDiskLimits(any(), eq("us-east-2"), captor.capture());
@@ -151,12 +149,11 @@ public class AWSInitializerTest extends FakeDBApplication {
   }
 
   @Test
-  public void testAWSInitializerDiskLimitsFailureDoesNotFail() throws Exception {
+  public void testAWSInitializerDiskLimitsFailureDoesNotFail() {
     when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), any(), any()))
         .thenThrow(new RuntimeException("UnauthorizedOperation"));
     awsInitializer = app.injector().instanceOf(AWSInitializer.class);
     awsInitializer.initialize(customer.getUuid(), defaultProvider.getUuid());
-    app.injector().instanceOf(InstanceTypeDiskLimitsUpdater.class).awaitBackgroundUpdates();
 
     InstanceType c6a4x = InstanceType.get(defaultProvider.getUuid(), "c6a.4xlarge");
     assertNull(c6a4x.getInstanceTypeDetails().baselineDiskLimits);
