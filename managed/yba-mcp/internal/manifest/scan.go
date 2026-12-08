@@ -52,7 +52,8 @@ type Manifest struct {
 
 // keptEnv lists the parent variables the CLI gets. Every other variable is dropped, so cloud
 // credentials (AWS_*, GOOGLE_*, AZURE_*, OCI_*, VAULT_*) and YBA_* never reach the CLI.
-var keptEnv = []string{"HOME=", "USER=", "PATH=", "TMPDIR=", "TZ=", "LANG=", "LC_",
+// GODEBUG passes so that GODEBUG=fips140=on turns on FIPS mode in the CLI.
+var keptEnv = []string{"HOME=", "USER=", "PATH=", "TMPDIR=", "TZ=", "LANG=", "LC_", "GODEBUG=",
 	"HTTP_PROXY=", "HTTPS_PROXY=", "NO_PROXY=", "http_proxy=", "https_proxy=", "no_proxy=",
 	"SSL_CERT_FILE=", "SSL_CERT_DIR="}
 
