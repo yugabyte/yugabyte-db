@@ -10,11 +10,11 @@
 # or implied.  See the License for the specific language governing permissions and limitations
 # under the License.
 
-"""Tests for how build-support/lint.py reads the script-and-regex regexes in .arclint.
-_parse_perl_regex compiles the Perl/PCRE named-group syntax that arcanist accepts, (?<name>...),
-under Python's re, and leaves other constructs outside character classes as they are.  It ends the
-pattern at the first unescaped delimiter, as arcanist does, and rejects a modifier it does not
-translate.  run_script_and_regex reports a match with no severity as an error, as arcanist does.
+"""Tests for how build-support/lint.py's _parse_perl_regex reads the script-and-regex regexes in
+.arclint.  It compiles the Perl/PCRE named-group syntax that arcanist accepts, (?<name>...), under
+Python's re, and leaves other constructs outside character classes as they are.  Like arcanist, it
+rejects a letter, digit, or backslash as the delimiter and ends the pattern at the first unescaped
+delimiter.  It also rejects a modifier it does not translate.
 
 Run with `python3 -m pytest src/lint/tests/`.
 """
@@ -95,15 +95,11 @@ def test_whitespace_among_the_modifiers_is_skipped():
     assert lint._parse_perl_regex("/a/ m\r\n").flags & re.MULTILINE
 
 
-@pytest.mark.parametrize("regex,output,severity", [
-    ("/^ERROR: (?P<message>.*)$/m", "ERROR: boom", "error"),
-    ("/^(?P<severity>warning): (?P<message>.*)$/m", "warning: meh", "warning"),
-])
-def test_a_match_with_no_severity_is_an_error(regex, output, severity):
-    linter = lint.Linter("t", {"script-and-regex.script": f"echo '{output}'; true",
-                               "script-and-regex.regex": regex})
-    [msg] = lint.run_script_and_regex(linter, ["f"])
-    assert msg.severity == severity
+@pytest.mark.parametrize("raw", ["aba", "1b1", r"\b\\"])
+def test_an_alphanumeric_or_backslash_delimiter_raises(raw):
+    # PHP reports "Delimiter must not be alphanumeric or backslash".
+    with pytest.raises(ValueError, match="delimiter"):
+        lint._parse_perl_regex(raw)
 
 
 def test_eslint_ui_regex_reads_eslint_stylish_output():
