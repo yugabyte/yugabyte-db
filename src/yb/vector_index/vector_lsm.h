@@ -111,6 +111,9 @@ using VectorLSMMergeFilterPtr = std::unique_ptr<VectorLSMMergeFilter>;
 // VectorLSMChunkPB::vectors_normalized.
 YB_STRONGLY_TYPED_BOOL(VectorsNormalized);
 
+// Returns the hybrid time the vector with the payload was written at, invalid when unknown.
+using VectorWriteTimeExtractor = std::function<Result<HybridTime>(Slice payload)>;
+
 template<IndexableVectorType Vector,
          ValidDistanceResultType DistanceResult>
 struct VectorLSMOptions {
@@ -141,6 +144,9 @@ struct VectorLSMOptions {
   // with the passed cutoff, as a regular DB compaction records its history cutoff. Reads below it
   // could miss the vectors the compaction removed.
   CompactionFrontierFactory compaction_frontier = {};
+  // Without it, the vectors written above the hybrid time filter of their chunk stay, see
+  // VectorLSMChunkPB::hybrid_time_filter.
+  VectorWriteTimeExtractor write_time_extractor = {};
   std::string file_extension;
   MetricEntityPtr metric_entity;
   size_t block_cache_capacity = 0;
@@ -195,7 +201,10 @@ class VectorLSM {
   // Returns the (smallest, largest) frontiers over the in-memory state that has not been flushed
   // to disk yet (the mutable chunk and immutable chunks not yet in the manifest).
   storage::UserFrontierRange GetInMemoryFrontiers();
-  storage::FlushAbility GetFlushAbility();
+  // include_without_entries is not used yet: a mutable chunk has new data only with entries or
+  // deletions.
+  storage::FlushAbility GetFlushAbility(
+      storage::IncludeMemTableWithoutEntries include_without_entries);
 
   // Returns terminal failure without waiting for in-flight saves.
   Status GetFlushStatus() const;
@@ -391,7 +400,13 @@ class VectorLSM {
   Status CreateNewMutableChunk(
       size_t num_entries, const VectorLSMInsertContext& context) REQUIRES(mutex_);
 
-  Result<std::vector<VectorIndexPtr>> AllIndexes() const EXCLUDES(mutex_);
+  struct ChunkIndex {
+    VectorIndexPtr index;
+    // See VectorLSMChunkPB::hybrid_time_filter, invalid when not set.
+    HybridTime hybrid_time_filter = HybridTime::kInvalid;
+  };
+
+  Result<std::vector<ChunkIndex>> AllIndexes() const EXCLUDES(mutex_);
 
   // Creates new file metadata for the vector index file and attaches to the one.
   VectorLSMFileMetaDataPtr CreateVectorLSMFileMetaData(
