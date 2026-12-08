@@ -47,7 +47,7 @@ It ships with the `yba` CLI of the same version. Phase 1 is read-only.
 | `yba_search_commands` | Searches CLI commands. Each hit has a class: read, write, or denied. |
 | `yba_get_command_help` | Help text and allowed flags of one command. |
 | `yba_run_read` | Runs one read command with `-o json`. Takes `fields`, `offset` and `limit`. |
-| `yba_get_task` | Status of one task by UUID. |
+| `yba_get_task` | Status of one task by UUID, with the errors of its failed subtasks. |
 
 ## Flags of `yba-mcp serve`
 
@@ -64,8 +64,8 @@ It ships with the `yba` CLI of the same version. Phase 1 is read-only.
 - The server runs the CLI with argv only (no shell) and stdin from the null device. The CLI
   gets only an allowlist of variables (HOME, USER, PATH, TMPDIR, TZ, locale, proxy, CA and
   GODEBUG), so cloud credentials and `YBA_*` variables in the environment never reach it. With
-  `--preview`, the server sets `YBA_FF_PREVIEW` itself. The server adds
-  `--config <target file> -o json` itself.
+  `--preview`, the server sets `YBA_FF_PREVIEW` itself. It also adds
+  `--config <target file> -o json`.
 - The model cannot set `--host`, `--apiToken`, `--config`, `--directory`, `--ca-cert`,
   `--insecure`, `--output`, or `--force`.
 - `internal/classes/classes.yaml` gives the reviewed class of every CLI command. A command with
