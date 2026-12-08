@@ -31,6 +31,7 @@ DEFINE_RUNTIME_uint64(connectivity_check_interval_ms, 60000,
     "Milliseconds interval to check connectivity between cluster nodes");
 
 DECLARE_int32(heartbeat_interval_ms);
+DECLARE_int32(heartbeat_rpc_timeout_ms);
 
 using namespace std::literals;
 
@@ -40,7 +41,8 @@ namespace {
 
 class ClusterState {
  public:
-  void UpdateNode(const ConnectivityEntryPB& node_info) {
+  // since_seen: how long ago the node was last heard from, for a row not built from a fresh reply.
+  void UpdateNode(const ConnectivityEntryPB& node_info, MonoDelta since_seen = MonoDelta::kZero) {
     VLOG(2) << Format("Update node $0", node_info);
     auto now = WallClock()->Now();
     if (!now.ok()) {
@@ -50,9 +52,18 @@ class ClusterState {
     std::lock_guard lock(mutex_);
     auto& node_info_ref = nodes_[node_info.uuid()];
     auto last_seen = node_info.last_failure().empty()
-        ? now->time_point : node_info_ref.last_seen_us_since_epoch();
+        ? now->time_point - since_seen.ToMicroseconds() : node_info_ref.last_seen_us_since_epoch();
     node_info_ref = node_info;
     node_info_ref.set_last_seen_us_since_epoch(last_seen);
+  }
+
+  // The TServer hears only from the master leader, so the row of a previous leader is never
+  // updated.
+  void RemoveOtherMasters(const std::string& uuid) {
+    std::lock_guard lock(mutex_);
+    std::erase_if(nodes_, [&uuid](const auto& node) {
+      return node.second.server_type() == ServerType::MASTER && node.first != uuid;
+    });
   }
 
   ConnectivityStateResponsePB ToPB() {
@@ -152,13 +163,15 @@ class ConnectivityPoller::Impl {
   }
 
   Status Poll() {
-    // Alive if a heartbeat succeeded within half the poll interval, at least a few heartbeats.
+    // Alive if a heartbeat succeeded within half the poll interval, and at least within the time
+    // one heartbeat can take without a failure.
     Status result;
     const auto master = server_.GetMasterHeartbeatInfo();
     if (!master.uuid.empty()) {
       const auto since_heartbeat = MonoTime::Now() - master.time;
       const auto alive_window = MonoDelta::FromMilliseconds(std::max<uint64_t>(
-          FLAGS_connectivity_check_interval_ms / 2, 3 * FLAGS_heartbeat_interval_ms));
+          FLAGS_connectivity_check_interval_ms / 2,
+          FLAGS_heartbeat_interval_ms + FLAGS_heartbeat_rpc_timeout_ms));
       ConnectivityEntryPB master_node_info;
       master_node_info.set_server_type(ServerType::MASTER);
       master_node_info.set_uuid(master.uuid);
@@ -172,7 +185,11 @@ class ConnectivityPoller::Impl {
       }
       master_node_info.set_ping_us(master.rtt.ToMicroseconds());
       HostPortToPB(master.host_port, master_node_info.mutable_endpoint());
-      cluster_state_->UpdateNode(master_node_info);
+      cluster_state_->RemoveOtherMasters(master.uuid);
+      cluster_state_->UpdateNode(master_node_info, since_heartbeat);
+    } else if (!master.last_failure.ok()) {
+      // No heartbeat succeeded yet, so there is no master row to put the failure in.
+      result = master.last_failure.CloneAndPrepend("No successful master heartbeat yet");
     }
 
     for (const auto& known : server_.GetKnownTServers()) {

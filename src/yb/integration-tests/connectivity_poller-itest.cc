@@ -129,6 +129,9 @@ TEST_F_EX(ConnectivityPollerITest, MasterLeaderChange, ConnectivityPollerITest3M
   }
   ASSERT_EQ(ASSERT_RESULT(cluster_->StepDownMasterLeader(new_leader)), new_leader);
   ASSERT_OK(WaitForMasterEntry(ts, new_leader, /*alive=*/true, 60s * kTimeMultiplier));
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    return !VERIFY_RESULT(GetConnectivityEntry(ts, old_leader)).has_value();
+  }, 30s * kTimeMultiplier, "Wait for the row of the old master leader to be removed"));
 }
 
 TEST_F_EX(ConnectivityPollerITest, MasterStaysAliveWithShortInterval,
