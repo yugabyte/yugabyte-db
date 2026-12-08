@@ -2,6 +2,7 @@
 
 package com.yugabyte.yw.commissioner.tasks.subtasks;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -268,5 +269,27 @@ public class KubernetesCheckNumPodTest extends SubTaskBaseTest {
     when(mockKubernetesManager.getServices(any(), anyString(), anyString()))
         .thenReturn(List.of(withExternalIp));
     task.run();
+  }
+
+  // A read error is retried, and when the wait runs out the last one is the timeout's cause.
+  @Test
+  public void testTimeoutKeepsLastReadErrorAsCause() {
+    init(KubernetesCheckNumPod.CommandType.WAIT_FOR_READY_RELEASE, 0);
+    when(mockKubernetesManager.checkStatefulSetStatus(any(), anyString(), anyString(), anyInt()))
+        .thenThrow(new RuntimeException("statefulsets is forbidden"));
+    RuntimeException e = assertThrows(RuntimeException.class, () -> task.run());
+    assertTrue(e.getMessage(), e.getMessage().contains("not reached within 0 s"));
+    assertEquals("statefulsets is forbidden", e.getCause().getMessage());
+  }
+
+  // An unsupported operation can't succeed on a retry, so it fails the wait at once.
+  @Test
+  public void testUnsupportedOperationFailsAtOnce() {
+    init(KubernetesCheckNumPod.CommandType.WAIT_FOR_READY_RELEASE, 2);
+    when(mockKubernetesManager.checkStatefulSetStatus(any(), anyString(), anyString(), anyInt()))
+        .thenThrow(new UnsupportedOperationException("Not implemented"));
+    assertThrows(UnsupportedOperationException.class, () -> task.run());
+    verify(mockKubernetesManager, times(1))
+        .checkStatefulSetStatus(any(), anyString(), anyString(), anyInt());
   }
 }

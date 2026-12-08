@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.commons.collections4.CollectionUtils;
@@ -118,20 +119,25 @@ public class KubernetesCheckNumPod extends AbstractTaskBase {
   /**
    * Polls check every SLEEP_TIME seconds, within the universe's helm timeout (helm's own wait
    * budget), until it returns true. A failed read counts as not done yet, so one API error doesn't
-   * fail the wait.
+   * fail the wait; the last one becomes the timeout's cause. An unsupported operation can't succeed
+   * on a retry, so it fails the wait at once.
    */
   private void waitWithinHelmTimeout(String what, Supplier<Boolean> check) {
     long timeoutSecs =
         kubernetesManagerFactory.getManager().getTimeoutSecs(taskParams().universeUUID);
+    AtomicReference<RuntimeException> lastError = new AtomicReference<>();
     boolean done =
         new RetryTaskUntilCondition<>(
                 () -> {
                   try {
-                    return check.get();
-                  } catch (CancellationException e) {
+                    boolean ready = check.get();
+                    lastError.set(null);
+                    return ready;
+                  } catch (CancellationException | UnsupportedOperationException e) {
                     throw e;
                   } catch (RuntimeException e) {
                     LOG.info("Retrying {} after error: {}", what, e.getMessage());
+                    lastError.set(e);
                     return false;
                   }
                 },
@@ -141,7 +147,8 @@ public class KubernetesCheckNumPod extends AbstractTaskBase {
       throw new RuntimeException(
           String.format(
               "%s of release %s not reached within %d s",
-              what, taskParams().helmReleaseName, timeoutSecs));
+              what, taskParams().helmReleaseName, timeoutSecs),
+          lastError.get());
     }
   }
 
