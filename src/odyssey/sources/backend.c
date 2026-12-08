@@ -525,7 +525,7 @@ char *yb_encode_client_cert(od_client_t *client, int *arg_len)
 		return NULL;
 	}
 
-	int encoded_len = pg_b64_encode((char *)client->yb_client_cert_der,
+	int encoded_len = pg_b64_encode((const uint8_t *)client->yb_client_cert_der,
 					client->yb_client_cert_der_len, encoded,
 					dst_len);
 	if (encoded_len < 0) {
@@ -577,7 +577,7 @@ char *yb_encode_server_cert_hash(od_client_t *client, int *encoded_cert_len)
 	if (encoded == NULL)
 		return NULL;
 
-	int encoded_len = pg_b64_encode((char *)hash, hash_len, encoded,
+	int encoded_len = pg_b64_encode(hash, hash_len, encoded,
 					dst_len);
 	if (encoded_len < 0) {
 		free(encoded);
@@ -818,7 +818,7 @@ static inline int od_backend_startup(od_server_t *server,
 
 	od_client_t *external_client = client->yb_external_client;
 	int argc = 0;
-	const int max_default_args = 22;
+	const int max_default_args = 28;
 	int num_startup_args =
 		external_client ? external_client->yb_startup_settings.size : 0;
 	char *yb_client_cert = NULL;
@@ -895,7 +895,30 @@ static inline int od_backend_startup(od_server_t *server,
 			yb_kiwi_set_fe_arg(&argv[argc++], yb_server_cert_hash,
 					   yb_server_cert_hash_len);
 		}
+
+		/* send the logical client's addr/port to the auth backend. */
+		if (external_client->yb_ycm_client_addr[0] != '\0') {
+			yb_kiwi_set_fe_arg(
+				&argv[argc++],
+				YB_NAME_AND_SIZEOF(YB_YCM_CLIENT_ADDR));
+			yb_kiwi_set_fe_arg(
+				&argv[argc++], external_client->yb_ycm_client_addr,
+				strlen(external_client->yb_ycm_client_addr) + 1);
+			yb_kiwi_set_fe_arg(
+				&argv[argc++],
+				YB_NAME_AND_SIZEOF(YB_YCM_CLIENT_PORT));
+			yb_kiwi_set_fe_arg(
+				&argv[argc++], external_client->yb_ycm_client_port,
+				strlen(external_client->yb_ycm_client_port) + 1);
+		}
 	}
+
+	/*
+	 * Must follow every reserved parameter: Postgres rejects reserved names
+	 * after it, which is where the logical client's settings go.
+	 */
+	yb_kiwi_set_fe_arg(&argv[argc++], YB_NAME_AND_SIZEOF(YB_YCM_INTERNAL_END));
+	yb_kiwi_set_fe_arg(&argv[argc++], "", 1);
 
 	/* We only allocated max_default_args spaces for these variables, so assert that */
 	assert(argc <= max_default_args);
@@ -1059,6 +1082,9 @@ static inline int od_backend_startup(od_server_t *server,
 					machine_msg_free(msg);
 					return rc;
 				}
+				yb_client_param_status_sent(
+					client->yb_external_client, name,
+					name_len, value, value_len);
 			}
 
 			if (is_authenticating) {
@@ -1614,7 +1640,8 @@ int od_backend_update_parameter(od_server_t *server, char *context, char *data,
 		return -1;
 	}
 
-	if (!server_only && flags & YB_PARAM_STATUS_REPORT_ENABLED) {
+	if (!server_only && flags & YB_PARAM_STATUS_REPORT_ENABLED &&
+	    !yb_client_param_status_seen(client, name, value, value_len)) {
 		/* Send ParameterStatus to client if GUC_REPORT is enabled */
 		int rc = yb_send_parameter_status_async(
 			&server->relay, name, name_len, value, value_len);
@@ -1623,6 +1650,8 @@ int od_backend_update_parameter(od_server_t *server, char *context, char *data,
 				 "Unable to send ParameterStatus to client");
 			return -1;
 		}
+		yb_client_param_status_sent(client, name, name_len, value,
+					    value_len);
 	}
 
 	/* connection manager does not track role-dependent parameters */

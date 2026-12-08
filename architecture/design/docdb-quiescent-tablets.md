@@ -56,7 +56,7 @@ The file is `quiescent_marker` in the WAL directory, next to the bootstrap state
 
 ## Entering the mode
 
-A replica enters the mode after nothing was appended to its log for `quiescent_tablet_idle_sec` (default 600). `TSTabletManager` keeps a priority queue of tablets ordered by when each could enter the mode: its last append time plus the idle period. A background task wakes for the earliest one, and at least once a minute, or once per idle period if that is shorter, to pick up new tablets and `quiescent_tablet_idle_sec` raised from 0. It starts only after the tserver has processed a master heartbeat response: until then xCluster reports no WAL retention, so a producer tablet could delete WAL that its consumer still needs. Queued check times are not recomputed when a flag changes, so lowering `quiescent_tablet_idle_sec` or enabling `enable_quiescent_tablets` reaches an existing tablet at its next queued check, up to one old idle period later. It calls `TabletPeer::MaybeEnterQuiescentMode` for each due tablet, which tries to enter and returns the tablet's next check time. A failed attempt is retried after another idle period.
+A replica enters the mode after nothing was appended to its log for `quiescent_tablet_idle_sec` (default 86400, 24 hours). `TSTabletManager` keeps a priority queue of tablets ordered by when each could enter the mode: its last append time plus the idle period. A background task wakes for the earliest one, and at least once a minute, or once per idle period if that is shorter, to pick up new tablets and `quiescent_tablet_idle_sec` raised from 0. It starts only after the tserver has processed a master heartbeat response: until then xCluster reports no WAL retention, so a producer tablet could delete WAL that its consumer still needs. Queued check times are not recomputed when a flag changes, so lowering `quiescent_tablet_idle_sec` or enabling `enable_quiescent_tablets` reaches an existing tablet at its next queued check, up to one old idle period later. It calls `TabletPeer::MaybeEnterQuiescentMode` for each due tablet, which tries to enter and returns the tablet's next check time. A failed attempt is retried after another idle period.
 
 **Preconditions**, all checked on the replica in `TabletPeer::EnterQuiescentMode`:
 
@@ -149,7 +149,7 @@ A CDC or xCluster stream created on a quiescent tablet reads ops after L. One th
 
 Open questions:
 
-- [ ] Default for `quiescent_tablet_idle_sec`. Each entry flushes memtables and so creates small SST files. A tablet written about once per idle period enters and leaves the mode every period; at once per 10 minutes that costs too little to back off the idle threshold.
+- [x] Default for `quiescent_tablet_idle_sec`: 24 hours, a conservative start while the feature bakes in master. Each entry flushes memtables and so creates small SST files. A tablet written about once per idle period enters and leaves the mode every period.
 - [ ] With `durable_wal_write=false`, a peer can ack L before fsync. After an OS crash it may lose L and need remote bootstrap. Is that acceptable as the fallback?
 - [ ] Allow CDC and xCluster streams whose checkpoints are all at or past L. Reads from checkpoint L also need the lookup of L.
 - [ ] Add a flag that keeps segments for debugging with `log-dump`. The marker already allows segments up to L to remain.

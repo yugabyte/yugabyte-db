@@ -33,6 +33,7 @@
 #include "catalog/catalog.h"
 #include "catalog/heap.h"
 #include "catalog/indexing.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_attribute.h"
 #include "catalog/pg_auth_members_d.h"
 #include "catalog/pg_authid_d.h"
@@ -750,7 +751,7 @@ YbIsIocPushdownCapableRel(ResultRelInfo *resultRelInfo, ModifyTable *node)
 		 resultRelInfo->ri_TrigDesc->numtriggers > 0))
 		return false;
 
-	pk_oid = RelationGetPrimaryKeyIndex(rel);
+	pk_oid = RelationGetPrimaryKeyIndex(rel, false /* deferrable_ok */ );
 	if (!OidIsValid(pk_oid))
 		return false;
 
@@ -1285,11 +1286,9 @@ YbExecInsertRow(ResultRelInfo *resultRelInfo, TupleTableSlot *slot,
 	YBCExecuteInsert(rel, slot, ONCONFLICT_NONE);
 
 	if (resultRelInfo->ri_NumIndices > 0)
-		ExecInsertIndexTuples(resultRelInfo, slot, estate,
-							  false /* update */ ,
-							  false /* noDupErr */ ,
-							  NULL /* specConflict */ ,
-							  NIL /* arbiterIndexes */ );
+		ExecInsertIndexTuples(resultRelInfo, estate, 0 /* options */ , slot,
+							  NIL /* arbiterIndexes */ ,
+							  NULL /* specConflict */ );
 }
 
 /*
@@ -1307,7 +1306,7 @@ YbExecBlindDeleteRow(ResultRelInfo *resultRelInfo, TupleTableSlot *slot,
 {
 	Relation	rel = resultRelInfo->ri_RelationDesc;
 
-	Assert(OidIsValid(RelationGetPrimaryKeyIndex(rel)));
+	Assert(OidIsValid(RelationGetPrimaryKeyIndex(rel, false /* deferrable_ok */ )));
 
 	slot_getallattrs(slot);
 
@@ -1506,14 +1505,8 @@ YBCExecuteUpdate(ResultRelInfo *resultRelInfo,
 
 	/*
 	 * For system tables, mark tuple pair for invalidation from system caches
-	 * at next command boundary.
-	 *
-	 * Some system updates are marked as in-place update (i.e. overwrite), for
-	 * them we will invalidate the new tuple at next command boundary instead.
-	 * See heap_inplace_update().
-	 *
-	 * Do these now so if there is an error with update we will re-query to get
-	 * the correct state from the master.
+	 * at next command boundary. Do this now so if there is an error with the
+	 * update we will re-query to get the correct state from the master.
 	 */
 	if (IsCatalogRelation(rel))
 	{
@@ -1915,6 +1908,33 @@ YBCRelInfoGetSecondaryIndicesCount(ResultRelInfo *resultRelInfo)
 	}
 
 	return count;
+}
+
+/*
+ * Returns whether inserting a row writes exactly one entry to each secondary
+ * index.
+ */
+bool
+YbSecondaryIndicesGetOneEntryPerRow(ResultRelInfo *resultRelInfo)
+{
+	for (int i = 0; i < resultRelInfo->ri_NumIndices; i++)
+	{
+		Relation	index = resultRelInfo->ri_IndexRelationDescs[i];
+		IndexInfo  *indexInfo = resultRelInfo->ri_IndexRelationInfo[i];
+
+		if (index->rd_index->indisprimary)
+			continue;
+
+		/*
+		 * Partial and not-yet-ready indexes skip rows, ybgin writes one entry
+		 * per key, and DocDB writes ybhnsw entries along with the row.
+		 */
+		if (indexInfo->ii_Predicate != NIL || !indexInfo->ii_ReadyForInserts ||
+			indexInfo->ii_Am != LSM_AM_OID)
+			return false;
+	}
+
+	return true;
 }
 
 /*

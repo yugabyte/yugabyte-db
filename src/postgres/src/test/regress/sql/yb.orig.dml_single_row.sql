@@ -32,6 +32,7 @@ CREATE TABLE single_row (k int primary key, v1 int, v2 int);
 EXPLAIN (COSTS FALSE) DELETE FROM single_row WHERE k = 1;
 EXPLAIN (COSTS FALSE) DELETE FROM single_row WHERE k = 1 RETURNING k;
 EXPLAIN (COSTS FALSE) DELETE FROM single_row WHERE k = 1 RETURNING v1;
+EXPLAIN (COSTS FALSE) DELETE FROM single_row WHERE k = 1 RETURNING old.v1, new.v1;
 EXPLAIN (COSTS FALSE) DELETE FROM single_row WHERE k IN (1);
 -- Below statements should all NOT USE single-row.
 EXPLAIN (COSTS FALSE) DELETE FROM single_row;
@@ -52,6 +53,7 @@ EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = 3 + 2 WHERE k = 1;
 EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = power(2, 3 - 1) WHERE k = 1;
 EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = 1 WHERE k = 1 RETURNING v2;
 EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = 1 WHERE k = 1 RETURNING *;
+EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = 1 WHERE k = 1 RETURNING new.v1;
 EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = CASE WHEN random() < 0.1 THEN 0 ELSE 1 END WHERE k = 1;
 
 -- Below statements should all NOT USE single-row.
@@ -72,6 +74,13 @@ EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = power(2, 3 - k) WHERE k = 1;
 EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = 1 WHERE k % 2 = 0;
 EXPLAIN (COSTS FALSE) UPDATE single_row SET v2 = CASE WHEN v1 % 2 = 0 THEN v2 * 3 ELSE v2 *2 END WHERE k = 1;
 EXPLAIN (COSTS FALSE) UPDATE single_row SET v2 = CASE v1 WHEN 1 THEN v2 * 2 ELSE v2 END WHERE k = 1;
+EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = 1 WHERE k = 1 RETURNING old.v1;
+EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = 1 WHERE k = 1 RETURNING (SELECT old.v1);
+CREATE VIEW single_row_view AS SELECT k, v1, 1 AS one FROM single_row;
+SET yb_pg_stat_plans_track TO none; -- plan ID hashing does not support old/new of a view expression yet
+EXPLAIN (COSTS FALSE) UPDATE single_row_view SET v1 = 1 WHERE k = 1 RETURNING old.one;
+RESET yb_pg_stat_plans_track;
+DROP VIEW single_row_view;
 -- Nullable identity SET must not corrupt the identity column (GH-33845).
 -- With pushdown disabled, the identity target falls back to the non-single-row path.
 EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = 2, v2 = v2 WHERE k = 1;
@@ -153,6 +162,9 @@ UPDATE single_row SET v1 = v1 + 1 WHERE k = 1 RETURNING v1;
 SELECT * FROM single_row;
 
 UPDATE single_row SET v1 = v1 + 1, v2 = 4 WHERE k = 1 RETURNING v2;
+SELECT * FROM single_row;
+
+UPDATE single_row SET v1 = 6 WHERE k = 1 RETURNING old.v1, new.v1;
 SELECT * FROM single_row;
 
 DELETE FROM single_row WHERE k = 1 RETURNING k;
@@ -986,6 +998,32 @@ INSERT INTO pk_nn_drop VALUES (5, 10, 20);
 \i :run_query
 SELECT * FROM pk_nn_drop ORDER BY k;
 
+-- Test NOT NULL constraint enforcement on a stored generated column in
+-- single-row UPDATE: the column is not in the SET list, but it is recomputed
+-- from columns that are, so it must still be checked.
+CREATE TABLE gen_nn (k int PRIMARY KEY, a int, b int,
+    g int GENERATED ALWAYS AS (a + b) STORED NOT NULL);
+-- The dropped column makes the leaf's attribute numbers differ from the root's.
+CREATE TABLE gen_nn_part (k int, dropme int, a int, b int,
+    g int GENERATED ALWAYS AS (a + b) STORED NOT NULL, PRIMARY KEY (k))
+    PARTITION BY RANGE (k);
+ALTER TABLE gen_nn_part DROP COLUMN dropme;
+CREATE TABLE gen_nn_part1 PARTITION OF gen_nn_part FOR VALUES FROM (1) TO (100);
+INSERT INTO gen_nn VALUES (5, 1, 2);
+INSERT INTO gen_nn_part VALUES (5, 1, 2);
+-- All plans should USE single-row.  The first two updates should fail because
+-- g becomes NULL; the third should succeed.
+\set Q1 'a = NULL, b = 5'
+\set Q2 'a = 1, b = NULL'
+\set Q3 'a = 3, b = 4'
+\set R1 'gen_nn'
+\set R2 'gen_nn_part'
+\set query ':P UPDATE :R SET :Q WHERE k = 5;'
+\i :run_query
+\unset Q3
+SELECT * FROM gen_nn ORDER BY k;
+SELECT * FROM gen_nn_part ORDER BY k;
+
 -- Test single-shard transactions in a partition table.
 -- The absence of flushes and storage scans in the EXPLAIN plan indicate the use
 -- of single-shard transactions.
@@ -1147,6 +1185,8 @@ DROP TABLE p_test;
 DROP TABLE pk;
 DROP TABLE pk_nn;
 DROP TABLE pk_nn_drop;
+DROP TABLE gen_nn;
+DROP TABLE gen_nn_part;
 DROP TABLE t_simple;
 DROP TABLE t_temp;
 DROP TYPE rt;

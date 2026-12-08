@@ -1794,8 +1794,8 @@ Result<GetChangesResponsePB> CDCSDKYsqlTest::GetChangesFromCDC(
         RpcController get_changes_rpc;
         auto status = cdc_proxy_->GetChanges(change_req, &resp, &get_changes_rpc);
 
-        if (status.ok() && change_resp.has_error()) {
-          status = StatusFromPB(change_resp.error().status());
+        if (status.ok() && resp.has_error()) {
+          status = StatusFromPB(resp.error().status());
         }
 
         // Retry only on LeaderNotReadyToServe or NotFound errors
@@ -1804,6 +1804,7 @@ Result<GetChangesResponsePB> CDCSDKYsqlTest::GetChangesFromCDC(
           return false;
         }
 
+        RETURN_NOT_OK(status);
         change_resp = resp;
         return true;
       },
@@ -2134,6 +2135,8 @@ CDCSDKYsqlTest::GetAllPendingTxnsFromVirtualWAL(
           resp.records.push_back(change_resp.cdc_sdk_proto_records(i));
           UpdateRecordCount(change_resp.cdc_sdk_proto_records(i), count);
         }
+        resp.aborted_subtxns.insert(
+            change_resp.aborted_subtxns().begin(), change_resp.aborted_subtxns().end());
 
         begin_records = count[6];
         commit_records = count[7];
@@ -2980,7 +2983,9 @@ void CDCSDKYsqlTest::CompareExpirationTime(
               return true;
             }
           } else {
-            if (current_expiry_time >= prev_leader_expiry_time) {
+            // The old and the new leader each compute the expiry from their own clock read, so
+            // the values differ slightly.
+            if (current_expiry_time + FLAGS_max_clock_skew_usec * 1us >= prev_leader_expiry_time) {
               LOG(INFO) << "The expiration time for the current LEADER is: "
                         << current_expiry_time.time_since_epoch().count()
                         << ", and the previous LEADER expiration time should be: "
@@ -4489,7 +4494,7 @@ void CDCSDKYsqlTest::CheckRecordsConsistencyFromVWAL(
     }
 
     if (record.row_message().op() == RowMessage::DDL &&
-        FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl && in_transaction) {
+        FLAGS_ysql_yb_enable_replication_slot_transactional_ddl && in_transaction) {
       ASSERT_EQ(record.row_message().commit_time(), prev_commit_time);
       ASSERT_EQ(record.row_message().pg_transaction_id(), prev_txn_id);
       ASSERT_TRUE(record.row_message().has_pg_lsn());

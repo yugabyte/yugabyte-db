@@ -100,7 +100,7 @@ public class TestAuthPassthrough extends BaseYsqlConnMgr {
     ConnMgrLogTailer tailer = ConnMgrLogTailer.create(miniCluster, TSERVER_IDX);
     Set<String> serverIds = new HashSet<>();
     Pattern serverIdPattern =
-        Pattern.compile("\\[\\S+ (\\S+)\\] \\(yb auth passthrough\\)");
+        Pattern.compile("\\[\\S+ (\\S+) \\S+\\] \\(yb auth passthrough\\)");
 
     for (int iteration = 0; iteration < 5; iteration++) {
       tailer.skipToEnd();
@@ -159,6 +159,31 @@ public class TestAuthPassthrough extends BaseYsqlConnMgr {
              .connect();
         Statement statement = connection.createStatement()) {
       statement.executeQuery("SELECT 1");
+    }
+  }
+
+  // One control backend parses every login's startup "options" with getopt. A login whose options
+  // end in a flag-only switch (-e) must not leave getopt state for the next login to resume from.
+  @Test
+  public void testStartupOptionsAcrossLogins() throws Exception {
+    final String searchPath = "getopt_test";
+    for (int i = 0; i < 20; i++) {
+      assertEquals("\"$user\", public", showSearchPathWithOptions("-e"));
+      assertEquals(searchPath, showSearchPathWithOptions("-c search_path=" + searchPath));
+    }
+  }
+
+  private String showSearchPathWithOptions(String options) throws Exception {
+    try (Connection connection = getConnectionBuilder()
+             .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+             .withUser(TEST_USERNAME)
+             .withPassword(TEST_PASSWORD)
+             .withOptions(options)
+             .connect();
+         Statement statement = connection.createStatement();
+         ResultSet rs = statement.executeQuery("SHOW search_path")) {
+      assertTrue(rs.next());
+      return rs.getString(1);
     }
   }
 
