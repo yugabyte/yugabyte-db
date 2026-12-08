@@ -36,8 +36,8 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
     Map<String, String> flagMap = super.getTServerFlags();
     // Disable skip_prefix_locks because serialize is used in the test
     flagMap.put("skip_prefix_locks", "false");
-    // This test expects one of two conflicting transactions to be killed immediately in each
-    // iteration. Therefore, we run it in fail-on-conflict concurrency control.
+    // Both conflicting reads run on one thread, so one of the transactions must be killed at once
+    // rather than wait on the other. Therefore, we run it in fail-on-conflict concurrency control.
     // TODO(wait-queues): https://github.com/yugabyte/yugabyte-db/issues/17871
     setFailOnConflictFlags(flagMap);
     return flagMap;
@@ -176,9 +176,8 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
 
       LOG.info("Stats: numSelectSuccess1=" + numSelectSuccess1 +
                ", numSelectSuccess2=" + numSelectSuccess2);
-      // Fail-on-Conflict fairness is not checked: YSQL user tables default to Wait-on-Conflict.
-      // Each side winning at least once only shows that the winner is not fixed, e.g. by
-      // non-random priorities.
+      // Catches a connection that always loses. The win split (Fail-on-Conflict fairness) is not
+      // checked.
       assertGreaterThan("Connection 1 never won", numSelectSuccess1, 0);
       assertGreaterThan("Connection 2 never won", numSelectSuccess2, 0);
     }
