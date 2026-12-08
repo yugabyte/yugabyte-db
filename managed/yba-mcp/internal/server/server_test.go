@@ -31,7 +31,8 @@ func testManifest() *manifest.Manifest {
 		}
 		return c
 	}
-	return &manifest.Manifest{Commands: []manifest.Command{
+	root := []manifest.Flag{{Name: "apiToken"}, {Name: "host"}, {Name: "output"}}
+	return &manifest.Manifest{GlobalFlags: root, Commands: []manifest.Command{
 		{Path: []string{}},
 		{Path: []string{"universe"}},
 		leaf("universe list", "name:string", "path:string"),
@@ -223,21 +224,23 @@ func TestPagingUsesCache(t *testing.T) {
 	args := map[string]any{"command": []any{"universe", "list"}}
 	out, isErr := call(t, cs, "yba_run_read", args)
 	var p struct {
-		Total      int  `json:"total"`
-		Returned   int  `json:"returned"`
-		NextOffset int  `json:"next_offset"`
-		Truncated  bool `json:"truncated"`
+		Total      int    `json:"total"`
+		Returned   int    `json:"returned"`
+		NextOffset int    `json:"next_offset"`
+		OutputID   string `json:"output_id"`
+		Truncated  bool   `json:"truncated"`
 	}
 	if err := json.Unmarshal([]byte(out), &p); err != nil || isErr || !p.Truncated ||
 		p.Total != 40 || p.NextOffset != p.Returned || len(out) > 2000 {
 		t.Fatalf("first page: %v %+v\n%s", err, p, out)
 	}
-	args["offset"] = p.NextOffset
+	args["offset"], args["output_id"] = p.NextOffset, p.OutputID
 	if out, _ = call(t, cs, "yba_run_read", args); !strings.Contains(out, `"u`+
 		fmt.Sprint(p.NextOffset)+`"`) || runs() != 1 {
 		t.Errorf("second page: runs=%d\n%s", runs(), out)
 	}
 	delete(args, "offset")
+	delete(args, "output_id")
 	call(t, cs, "yba_run_read", args)
 	if runs() != 2 {
 		t.Errorf("first page must run the CLI again: runs=%d", runs())
@@ -268,6 +271,57 @@ X`)
 		!strings.Contains(out, "Flags from the parent command:\n  -n, --name string") ||
 		!strings.Contains(out, "from the parent group.") {
 		t.Errorf("help:\n%s", out)
+	}
+}
+
+// A group has no flags in the manifest, but its help keeps the flags its parent passes down.
+func TestGroupHelpKeepsParentFlags(t *testing.T) {
+	cs := session(t, `cat <<'X'
+Usage:
+  yba universe [command]
+
+Global Flags:
+      --host string       YBA host.
+  -n, --name string       Universe name.
+X`)
+	out, _ := call(t, cs, "yba_get_command_help", map[string]any{"command": []any{"universe"}})
+	if strings.Contains(out, "--host") || !strings.Contains(out, "--name") {
+		t.Errorf("group help:\n%s", out)
+	}
+}
+
+// Each first page names its own output. A caller that pages with an older output_id keeps
+// getting that output, even after a newer run of the same call.
+func TestPagesFollowTheirOutput(t *testing.T) {
+	count := filepath.Join(t.TempDir(), "runs")
+	cs := session(t, `echo x >> `+count+`; n=$(wc -l < `+count+`); printf '['; i=0; `+
+		`while [ $i -lt 40 ]; do [ $i -gt 0 ] && printf ','; `+
+		`printf '{"name":"r%d-u%d","pad":"%0100d"}' $n $i 0; i=$((i+1)); done; echo ']'`)
+	first := func() (int, string) {
+		out, _ := call(t, cs, "yba_run_read", map[string]any{"command": []any{"universe", "list"}})
+		var p struct {
+			NextOffset int    `json:"next_offset"`
+			OutputID   string `json:"output_id"`
+		}
+		if err := json.Unmarshal([]byte(out), &p); err != nil || p.OutputID == "" {
+			t.Fatalf("first page: %v\n%s", err, out)
+		}
+		return p.NextOffset, p.OutputID
+	}
+	off, id1 := first()
+	if _, id2 := first(); id2 == id1 {
+		t.Fatal("two different outputs have the same output_id")
+	}
+	page := func(id string) string {
+		out, _ := call(t, cs, "yba_run_read", map[string]any{
+			"command": []any{"universe", "list"}, "offset": off, "output_id": id})
+		return out
+	}
+	if out := page(id1); !strings.Contains(out, `"r1-u`) || strings.Contains(out, "ran again") {
+		t.Errorf("page of the first output:\n%s", out)
+	}
+	if out := page("stale"); !strings.Contains(out, "ran again") {
+		t.Errorf("an unknown output_id must run the CLI again and say so:\n%s", out)
 	}
 }
 
@@ -325,9 +379,15 @@ func TestLimitPagesUseCache(t *testing.T) {
 	count := filepath.Join(t.TempDir(), "runs")
 	cs := session(t, `echo x >> `+count+`; echo '[{"n":1},{"n":2},{"n":3}]'`)
 	args := map[string]any{"command": []any{"universe", "list"}, "limit": 1}
-	call(t, cs, "yba_run_read", args)
-	args["offset"] = 1
 	out, _ := call(t, cs, "yba_run_read", args)
+	var p struct {
+		OutputID string `json:"output_id"`
+	}
+	if err := json.Unmarshal([]byte(out), &p); err != nil {
+		t.Fatal(err)
+	}
+	args["offset"], args["output_id"] = 1, p.OutputID
+	out, _ = call(t, cs, "yba_run_read", args)
 	b, _ := os.ReadFile(count)
 	if runs := strings.Count(string(b), "x"); runs != 1 || strings.Contains(out, "ran again") {
 		t.Errorf("runs=%d\n%s", runs, out)
@@ -374,12 +434,13 @@ func TestIndentedPagesUseCache(t *testing.T) {
 	args := map[string]any{"command": []any{"universe", "list"}}
 	out, _ := call(t, cs, "yba_run_read", args)
 	var p struct {
-		NextOffset int `json:"next_offset"`
+		NextOffset int    `json:"next_offset"`
+		OutputID   string `json:"output_id"`
 	}
 	if err := json.Unmarshal([]byte(out), &p); err != nil || p.NextOffset == 0 {
 		t.Fatalf("first page must be paged: %v\n%s", err, out)
 	}
-	args["offset"] = p.NextOffset
+	args["offset"], args["output_id"] = p.NextOffset, p.OutputID
 	out, _ = call(t, cs, "yba_run_read", args)
 	b, _ := os.ReadFile(count)
 	if runs := strings.Count(string(b), "x"); runs != 1 || strings.Contains(out, "ran again") {
@@ -412,9 +473,10 @@ func TestErrorTextIsCut(t *testing.T) {
 	}
 }
 
-// The CLI prints its error last, after any warnings; the error result must keep it.
+// The CLI prints its error last, after any warnings; the error result must keep it. The
+// warnings are over the 4 KiB stderr tail, so the tail cap runs too.
 func TestErrorKeepsCLIErrorLine(t *testing.T) {
-	cs := session(t, `i=0; while [ $i -lt 100 ]; do echo "warning line $i of some text" >&2; `+
+	cs := session(t, `i=0; while [ $i -lt 200 ]; do echo "warning line $i of some text" >&2; `+
 		`i=$((i+1)); done; echo "Error: 404 Not Found: universe u1" >&2; exit 1`)
 	out, isErr := call(t, cs, "yba_run_read", map[string]any{"command": []any{"universe", "list"}})
 	if !isErr || !strings.Contains(out, "404 Not Found") {

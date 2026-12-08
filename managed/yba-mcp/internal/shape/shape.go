@@ -2,9 +2,9 @@
  * Copyright (c) YugabyteDB, Inc.
  */
 
-// Package shape fits CLI output into the response budget of a tool result. It cuts only at
-// whole array items or at line ends, so JSON output stays valid JSON and the model always
-// knows what was left out.
+// Package shape fits CLI output into the response budget of a tool result. It cuts JSON only
+// at whole array items, so JSON output stays valid JSON. It cuts other text at a line end when
+// it has one. A marker or note always says what was left out.
 package shape
 
 import (
@@ -25,6 +25,9 @@ type Request struct {
 	Limit  int      // max array items to return; 0 means no limit
 	Budget int      // max size of the result text, in bytes
 	Note   string   // added to the note of a page
+	// OutputID names the CLI output. A page with later pages returns it, and the caller
+	// passes it back to get later pages of the same output.
+	OutputID string
 }
 
 // Page is the result for an array that did not fit, or for a request with an offset.
@@ -34,12 +37,26 @@ type Page struct {
 	Total      int    `json:"total"`
 	Offset     int    `json:"offset"`
 	NextOffset int    `json:"next_offset,omitempty"`
+	OutputID   string `json:"output_id,omitempty"`
 	Truncated  bool   `json:"truncated"`
 	Note       string `json:"note,omitempty"`
 }
 
-// maxNote bounds the note, which can quote field names from the request.
+// maxNote bounds the JSON size of the note, which can quote field names from the request.
 const maxNote = 1000
+
+// capNote cuts the note until its JSON form fits maxNote. JSON writes some characters, such as
+// "<", as six bytes, so the raw length is not enough.
+func capNote(note string) string {
+	if len(marshalCompact(note)) <= maxNote {
+		return note
+	}
+	note = strings.ToValidUTF8(note[:min(len(note), maxNote)], "")
+	for len(marshalCompact(note+"... ")) > maxNote {
+		note = strings.ToValidUTF8(note[:len(note)*3/4], "")
+	}
+	return note + "... "
+}
 
 // Fit returns the text to send to the model for the CLI output out. The text is never over
 // the budget.
@@ -68,9 +85,7 @@ func FitPage(out string, req Request) (string, bool) {
 		note += fmt.Sprintf("no item has the field(s) %s; check the names in an unfiltered "+
 			"result. ", strings.Join(missing, ", "))
 	}
-	if len(note) > maxNote {
-		note = strings.ToValidUTF8(note[:maxNote], "") + "... "
-	}
+	note = capNote(note)
 	if arr, ok := v.([]any); ok {
 		return fitArray(arr, req, note)
 	}
@@ -109,7 +124,7 @@ func fitArray(arr []any, req Request, note string) (string, bool) {
 	}
 	// A first guess from the item sizes; the loop below measures the real page.
 	room := req.Budget - len(marshal(Page{Total: len(arr), Offset: req.Offset,
-		NextOffset: len(arr), Truncated: true, Note: note})) - 400
+		NextOffset: len(arr), OutputID: req.OutputID, Truncated: true, Note: note})) - 400
 	used, n := 0, 0
 	for i := req.Offset; i < len(arr); i++ {
 		if req.Limit > 0 && n >= req.Limit {
@@ -126,14 +141,16 @@ func fitArray(arr []any, req Request, note string) (string, bool) {
 	// deeper indent inside the page than in the guess.
 	// Measure at least one item: the guess is rough, and one item may still fit.
 	for n = max(n, 1); n > 0; n-- {
-		if s := page(arr, req.Offset, n, note); len(s) <= req.Budget {
+		if s := page(arr, req.Offset, n, note, req.OutputID); len(s) <= req.Budget {
 			return s, req.Offset+n < len(arr)
 		}
 	}
 	more := req.Offset+1 < len(arr)
 	return withOutline(Outline(arr[req.Offset]), req.Budget, func(o any) string {
 		p.NextOffset, p.Truncated = req.Offset+1, req.Offset+1 < len(arr)
-		if !p.Truncated {
+		if p.Truncated {
+			p.OutputID = req.OutputID
+		} else {
 			p.NextOffset = 0
 		}
 		p.Note = note + fmt.Sprintf("item %d alone is over the response budget. Pass "+
@@ -143,15 +160,20 @@ func fitArray(arr []any, req Request, note string) (string, bool) {
 	}), more
 }
 
-// page builds the page of the n items from offset on.
-func page(arr []any, offset, n int, note string) string {
+// page builds the page of the n items from offset on. id is the output_id of a page with
+// later pages.
+func page(arr []any, offset, n int, note, id string) string {
 	end := offset + n
 	p := Page{Items: arr[offset:end], Returned: n, Total: len(arr), Offset: offset}
 	if end < len(arr) {
-		p.NextOffset, p.Truncated = end, true
+		p.NextOffset, p.OutputID, p.Truncated = end, id, true
+		with := ""
+		if id != "" {
+			with = " and this output_id"
+		}
 		p.Note = note + fmt.Sprintf("showing items %d to %d of %d. Call again with offset "+
-			"%d for more, or pass 'fields' to get more items per call.", offset, end-1,
-			len(arr), end)
+			"%d%s for more, or pass 'fields' to get more items per call.", offset, end-1,
+			len(arr), end, with)
 	} else {
 		p.Note = strings.TrimSpace(note)
 	}
