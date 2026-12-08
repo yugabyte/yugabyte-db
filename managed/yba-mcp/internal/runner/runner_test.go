@@ -27,7 +27,10 @@ func fakeCLI(t *testing.T, body string) string {
 func TestCleanEnvAndArgs(t *testing.T) {
 	t.Setenv("YBA_HOST", "http://wrong")
 	t.Setenv("YBA_APITOKEN", "leak")
-	cli := fakeCLI(t, `echo "args=$*"; env | grep '^YBA_' | sort; echo err >&2; exit 3`)
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "leak")
+	t.Setenv("VAULT_TOKEN", "leak")
+	cli := fakeCLI(t, `echo "args=$*"; env | grep -E '^(YBA_|AWS_|VAULT_)' | sort; `+
+		`test -n "$PATH" || echo no-path; echo err >&2; exit 3`)
 	r := New(cli, true, 5*time.Second, 1024, 2)
 	res, err := r.Run(context.Background(), "", []string{"universe", "list", "--name=a b"})
 	if err != nil {
@@ -60,6 +63,19 @@ func TestOutputCapAndTimeout(t *testing.T) {
 	if _, err := r.Run(ctx, "", nil); !errors.Is(err, context.DeadlineExceeded) ||
 		strings.Contains(err.Error(), "timed out after") {
 		t.Fatalf("caller cancel: %v", err)
+	}
+}
+
+// The timeout counts the wait for a free slot, so a queued call cannot outlast it.
+func TestTimeoutCoversSlotWait(t *testing.T) {
+	r := New(fakeCLI(t, `sleep 2`), false, 300*time.Millisecond, 100, 1)
+	r.sem <- struct{}{} // another call holds the only slot
+	defer func() { <-r.sem }()
+	start := time.Now()
+	_, err := r.Run(context.Background(), "", nil)
+	if err == nil || !strings.Contains(err.Error(), "timed out") ||
+		time.Since(start) > time.Second {
+		t.Fatalf("slot wait: %v after %s", err, time.Since(start))
 	}
 }
 
