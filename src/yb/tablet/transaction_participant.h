@@ -158,6 +158,8 @@ class TransactionParticipant : public TransactionStatusManager {
 
   std::optional<TransactionLocalState> LocalTxnData(const TransactionId& id) override;
 
+  void FilterUncleanableTxns(TransactionIdSet& ids) override;
+
   void RequestStatusAt(const StatusRequest& request) override;
 
   void Abort(const TransactionId& id, TransactionStatusCallback callback) override;
@@ -245,10 +247,6 @@ class TransactionParticipant : public TransactionStatusManager {
       CoarseTimePoint deadline, TransactionId* exclude_txn_id = nullptr);
 
   void IgnoreAllTransactionsStartedBefore(HybridTime limit);
-
-  // Update transaction metadata to change the status tablet for the given transaction.
-  Status UpdateTransactionPromoting(
-      const TransactionId& transaction_id, const TabletId& new_status_tablet);
 
   std::string DumpTransactions() const;
 

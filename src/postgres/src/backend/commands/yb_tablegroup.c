@@ -42,6 +42,7 @@
 #include "catalog/indexing.h"
 #include "catalog/namespace.h"
 #include "catalog/objectaccess.h"
+#include "catalog/pg_database.h"
 #include "catalog/pg_depend.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_tablespace.h"
@@ -110,7 +111,7 @@ CreateTableGroup(YbCreateTableGroupStmt *stmt)
 		 * Check that user has create privs on the database to allow creation
 		 * of a new tablegroup.
 		 */
-		aclresult = pg_database_aclcheck(MyDatabaseId, GetUserId(), ACL_CREATE);
+		aclresult = object_aclcheck(DatabaseRelationId, MyDatabaseId, GetUserId(), ACL_CREATE);
 		if (aclresult != ACLCHECK_OK)
 			aclcheck_error(aclresult, OBJECT_DATABASE,
 						   get_database_name(MyDatabaseId));
@@ -386,7 +387,7 @@ YbLockImplicitTablegroup(Oid tablespaceoid)
 			 */
 			SET_LOCKTAG_OBJECT(tag, MyDatabaseId, YbTablegroupRelationId,
 							   grp_oid, 0);
-			if (LockHeldByMe(&tag, AccessShareLock))
+			if (LockHeldByMe(&tag, AccessShareLock, false))
 				return grp_oid;
 			LockDatabaseObject(YbTablegroupRelationId, grp_oid, 0,
 							   AccessShareLock);
@@ -473,7 +474,7 @@ owns_relation_in_tablegroup(Oid grp_oid)
 
 		if (depform->classid == RelationRelationId &&
 			SearchSysCacheExists1(RELOID, ObjectIdGetDatum(depform->objid)) &&
-			pg_class_ownercheck(depform->objid, GetUserId()))
+			object_ownercheck(RelationRelationId, depform->objid, GetUserId()))
 		{
 			result = true;
 			break;
@@ -506,8 +507,8 @@ YbLockImplicitTablegroupForMove(Oid grp_oid, Oid new_tablespaceoid)
 					   grp_oid, 0);
 	SET_LOCKTAG_OBJECT(tablespace_tag, MyDatabaseId, TableSpaceRelationId,
 					   new_tablespaceoid, 0);
-	if (LockHeldByMe(&grp_tag, AccessExclusiveLock) &&
-		LockHeldByMe(&tablespace_tag, AccessExclusiveLock))
+	if (LockHeldByMe(&grp_tag, AccessExclusiveLock, false) &&
+		LockHeldByMe(&tablespace_tag, AccessExclusiveLock, false))
 		return false;
 
 	/* Otherwise any user could block creates and drops in the tablegroup. */
@@ -767,7 +768,7 @@ AlterTablegroupOwner(const char *grpname, Oid newOwnerId)
 			aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_YBTABLEGROUP, grpname);
 
 		/* Must be able to become new owner */
-		check_is_member_of_role(GetUserId(), newOwnerId);
+		check_can_set_role(GetUserId(), newOwnerId);
 
 		memset(repl_null, false, sizeof(repl_null));
 		memset(repl_repl, false, sizeof(repl_repl));

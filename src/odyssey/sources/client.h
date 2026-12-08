@@ -66,6 +66,8 @@ struct od_client {
 	kiwi_vars_t yb_vars_startup;
 	/* YB: vars set through SET statements */
 	kiwi_vars_t yb_vars_session;
+	/* YB: last ParameterStatus value sent to the client, per GUC */
+	kiwi_vars_t yb_vars_reported;
 	kiwi_key_t key;
 
 	od_server_t *server;
@@ -176,6 +178,7 @@ static inline void od_client_init(od_client_t *client)
 	kiwi_vars_init(&client->yb_startup_settings, false);
 	kiwi_vars_init(&client->yb_vars_startup, false);
 	kiwi_vars_init(&client->yb_vars_session, true);
+	kiwi_vars_init(&client->yb_vars_reported, false);
 	kiwi_key_init(&client->key);
 
 	od_io_init(&client->io);
@@ -226,6 +229,7 @@ static inline void od_client_free(od_client_t *client)
 	kiwi_be_startup_free(&client->startup);
 	yb_kiwi_vars_free(&client->yb_vars_startup);
 	yb_kiwi_vars_free(&client->yb_vars_session);
+	yb_kiwi_vars_free(&client->yb_vars_reported);
 	yb_kiwi_vars_free(&client->yb_startup_settings);
 	if (client->deploy_err) {
 		free(client->deploy_err);
@@ -257,6 +261,63 @@ static inline void od_client_free(od_client_t *client)
 	}
 	od_client_free(client);
  }
+
+static inline bool yb_client_param_status_seen(od_client_t *client, char *name,
+					       char *value, int value_len)
+{
+	kiwi_var_t *var = yb_kiwi_vars_get(&client->yb_vars_reported, name);
+	return var != NULL && var->value_len == value_len &&
+	       memcmp(var->value, value, value_len) == 0;
+}
+
+static inline void yb_client_param_status_sent(od_client_t *client, char *name,
+					       int name_len, char *value,
+					       int value_len)
+{
+	kiwi_var_t *var = yb_kiwi_vars_get(&client->yb_vars_reported, name);
+	if (var == NULL)
+		yb_kiwi_var_push(&client->yb_vars_reported, name, name_len,
+				 value, value_len);
+	else if (yb_kiwi_var_set(var, value, value_len) == -1)
+		yb_kiwi_vars_remove_if_exists(&client->yb_vars_reported, name,
+					      name_len);
+}
+
+/*
+ * YB: machine_time_us() is cached per loop step, and time_accept comes from the
+ * acceptor thread's clock. A worker still on a step that began before the
+ * accept can read an earlier time, which must not wrap around.
+ */
+static inline uint64_t yb_od_client_login_elapsed_ms(od_client_t *client)
+{
+	uint64_t now_us = machine_time_us();
+	return now_us > client->time_accept ?
+		       (now_us - client->time_accept) / 1000 :
+		       0;
+}
+
+/* YB */
+static inline uint32_t yb_od_client_login_time_left_ms(od_client_t *client)
+{
+	uint32_t timeout_ms = client->config_listen->client_login_timeout;
+	if (timeout_ms == UINT32_MAX)
+		return timeout_ms;
+	uint64_t elapsed_ms = yb_od_client_login_elapsed_ms(client);
+	return elapsed_ms >= timeout_ms ? 0 : timeout_ms - (uint32_t)elapsed_ms;
+}
+
+/*
+ * YB: Call right after a login read. A read with no login time left still
+ * returns a message whose bytes were already buffered, so a client that keeps
+ * the buffer full of packets the login loop skips is caught by the time check,
+ * not by the read.
+ */
+static inline bool yb_od_client_login_timed_out(od_client_t *client,
+						machine_msg_t *msg)
+{
+	return (msg == NULL && machine_timedout()) ||
+	       yb_od_client_login_time_left_ms(client) == 0;
+}
 
 static inline od_retcode_t od_client_notify_read(od_client_t *client)
 {

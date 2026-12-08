@@ -21,6 +21,17 @@ If `<commit>` is missing, stop and ask the user.
 
 If no `<branches>` are provided, ask the user which release branches to target before invoking the script. Do **not** rely on the script's interactive prompt mode — Claude Code's Bash tool cannot answer interactive `read -p` prompts and the run will hang. For the candidate list, see the supported release series at <https://docs.yugabyte.com/stable/releases/ybdb-releases/> — the release branch name is the series without the leading `v` (`v2025.2` → `2025.2`). Backport to the branches that actually carry the affected code.
 
+For a security fix, including a dependency bump made for a CVE, `src/AGENTS.md` § Security and customer-sensitive changes sets the targets. Propose that list, also when the user passed a shorter one, and let the user confirm it. To find the point-release branches of a series, with `<upstream>` being the remote whose URL is `yugabyte/yugabyte-db`:
+
+```
+git ls-remote --heads <upstream> '<series>.*'          # e.g. 2025.2.10
+git ls-remote --tags <upstream> 'v<series>.<n>.0'      # empty: not shipped yet
+git fetch <upstream> <series> <series>.<n>
+git log -1 --format=%cs "$(git merge-base <upstream>/<series> <upstream>/<series>.<n>)"   # when it was cut
+```
+
+List a point-release branch right after its series branch so its cherry-pick chains from there.
+
 ```
 $ARGUMENTS
 ```

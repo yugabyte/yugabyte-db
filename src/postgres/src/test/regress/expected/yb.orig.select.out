@@ -522,50 +522,50 @@ DEALLOCATE myplan;
 set plan_cache_mode = 'force_generic_plan';
 PREPARE myplan AS SELECT * FROM reverse_scan_test LIMIT $1 OFFSET $2;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, DIST ON) EXECUTE myplan(null, 0);
-                          QUERY PLAN                          
---------------------------------------------------------------
- Limit (actual rows=14 loops=1)
-   ->  Seq Scan on reverse_scan_test (actual rows=14 loops=1)
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Limit (actual rows=14.00 loops=1)
+   ->  Seq Scan on reverse_scan_test (actual rows=14.00 loops=1)
          Storage Table Read Requests: 1
          Storage Table Read Ops: 3
          Storage Table Rows Scanned: 14
 (5 rows)
 
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, DIST ON) EXECUTE myplan(null, 1);
-                          QUERY PLAN                          
---------------------------------------------------------------
- Limit (actual rows=13 loops=1)
-   ->  Seq Scan on reverse_scan_test (actual rows=14 loops=1)
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Limit (actual rows=13.00 loops=1)
+   ->  Seq Scan on reverse_scan_test (actual rows=14.00 loops=1)
          Storage Table Read Requests: 1
          Storage Table Read Ops: 3
          Storage Table Rows Scanned: 14
 (5 rows)
 
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, DIST ON) EXECUTE myplan(8, 2);
-                          QUERY PLAN                          
---------------------------------------------------------------
- Limit (actual rows=8 loops=1)
-   ->  Seq Scan on reverse_scan_test (actual rows=10 loops=1)
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Limit (actual rows=8.00 loops=1)
+   ->  Seq Scan on reverse_scan_test (actual rows=10.00 loops=1)
          Storage Table Read Requests: 1
          Storage Table Read Ops: 3
          Storage Table Rows Scanned: 10
 (5 rows)
 
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, DIST ON) EXECUTE myplan(5, 3);
-                         QUERY PLAN                          
--------------------------------------------------------------
- Limit (actual rows=5 loops=1)
-   ->  Seq Scan on reverse_scan_test (actual rows=8 loops=1)
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Limit (actual rows=5.00 loops=1)
+   ->  Seq Scan on reverse_scan_test (actual rows=8.00 loops=1)
          Storage Table Read Requests: 1
          Storage Table Read Ops: 3
          Storage Table Rows Scanned: 8
 (5 rows)
 
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, DIST ON) EXECUTE myplan(2, 4);
-                         QUERY PLAN                          
--------------------------------------------------------------
- Limit (actual rows=2 loops=1)
-   ->  Seq Scan on reverse_scan_test (actual rows=6 loops=1)
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Limit (actual rows=2.00 loops=1)
+   ->  Seq Scan on reverse_scan_test (actual rows=6.00 loops=1)
          Storage Table Read Requests: 1
          Storage Table Read Ops: 3
          Storage Table Rows Scanned: 6
@@ -574,7 +574,7 @@ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, DIST ON) EXECUTE myplan(2,
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, DIST ON) EXECUTE myplan(0, 5);
                       QUERY PLAN                      
 ------------------------------------------------------
- Limit (actual rows=0 loops=1)
+ Limit (actual rows=0.00 loops=1)
    ->  Seq Scan on reverse_scan_test (never executed)
 (2 rows)
 
@@ -620,7 +620,7 @@ EXPLAIN (SUMMARY OFF, TIMING OFF, COSTS OFF) SELECT DISTINCT att.attname as name
                ->  Nested Loop
                      ->  Index Scan using pg_attribute_relid_attnum_index on pg_attribute att
                            Index Cond: (attnum > 0)
-                           Filter: (attisdropped IS FALSE)
+                           Storage Filter: (NOT attisdropped)
                      ->  Memoize
                            Cache Key: att.atttypid
                            Cache Mode: logical
@@ -676,11 +676,11 @@ order by a.a;
                                    QUERY PLAN                                    
 ---------------------------------------------------------------------------------
  Sort
-   Output: a.a, ((SubPlan 1))
+   Output: a.a, ((SubPlan expr_1))
    Sort Key: a.a
    ->  Seq Scan on public.a
-         Output: a.a, (SubPlan 1)
-         SubPlan 1
+         Output: a.a, (SubPlan expr_1)
+         SubPlan expr_1
            ->  Aggregate
                  Output: sum(c.c)
                  ->  Hash Join
@@ -759,12 +759,12 @@ order by a.a;
                                    QUERY PLAN                                    
 ---------------------------------------------------------------------------------
  Sort
-   Output: a.a, ((SubPlan 1))
+   Output: a.a, ((SubPlan expr_1))
    Sort Key: a.a
    ->  Seq Scan on public.a
-         Output: a.a, (SubPlan 1)
+         Output: a.a, (SubPlan expr_1)
          Storage Filter: (a.a = ANY ('{1,2}'::integer[]))
-         SubPlan 1
+         SubPlan expr_1
            ->  Aggregate
                  Output: sum(c.c)
                  ->  Hash Join
@@ -886,7 +886,8 @@ JOIN (
                      Index Cond: (site_id = 1)
                      Storage Index Filter: (recorded_at IS NULL)
    ->  Seq Scan on site s
-(7 rows)
+         Disabled: true
+(8 rows)
 
 DROP TABLE site;
 DROP TABLE address;

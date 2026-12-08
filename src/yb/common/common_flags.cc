@@ -38,6 +38,10 @@ TAG_FLAG(ysql_disable_index_backfill, advanced);
 DEPRECATE_FLAG(bool, enable_pg_savepoints, "04_2024");
 DEPRECATE_FLAG(bool, ysql_yb_disable_ddl_transaction_block_for_read_committed, "09_2026");
 
+// pggate packs inserted rows with this version too.
+DEFINE_RUNTIME_AUTO_bool(ysql_use_packed_row_v2, kExternal, false, true,
+    "Whether to use packed row V2 when row packing is enabled.");
+
 DEFINE_RUNTIME_AUTO_bool(enable_automatic_tablet_splitting, kExternal, false, true,
     "If false, disables automatic tablet splitting driven from the yb-master side, and in this "
     "case the value of tserver's ysql_num_tablets is recommended to be set to -1.");
@@ -302,9 +306,11 @@ DEFINE_NON_RUNTIME_bool(ysql_enable_concurrent_ddl, true,
     "disable_global_object_locks is false. When true, DDLs on unrelated objects run "
     "concurrently, and object locks order DDLs on related objects. When false, the DDLs in a "
     "database that increment the catalog version run one at a time, even on unrelated objects. "
-    "DDLs that do not increment the catalog version and ANALYZEs from the auto-analyze service "
-    "do not wait. A DDL that increments the catalog version of every database, such as one that "
-    "changes a shared catalog, waits only for the DDLs in the database it runs in. Set the same "
+    "These do not wait: DDLs that do not increment the catalog version, ANALYZEs from the "
+    "auto-analyze service, CREATE DATABASE, and DDLs replayed from a ysql_dump script "
+    "(yb_binary_restore). Any other DDL that increments the catalog version of every database, "
+    "such as one that changes a shared catalog, waits only for the DDLs in the database it runs "
+    "in. Set the same "
     "value on every tserver: a DDL on a tserver where it is true does not wait.");
 
 DEFINE_validator(enable_object_locking_for_table_locks,

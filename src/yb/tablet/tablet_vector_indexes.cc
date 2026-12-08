@@ -527,7 +527,9 @@ Status TabletVectorIndexes::DoCreateIndex(
 
   has_vector_indexes_ = true;
   if (vector_indexes_map_.count(index_table.table_id)) {
-    LOG(DFATAL) << "Vector index for " << index_table.table_id << " already exists";
+    // The master re-sends AddTableToTablet for a PREPARING table on every sys catalog reload
+    // (master failover, PITR restore), so the index can already be here.
+    VLOG_WITH_PREFIX(1) << "Vector index for " << index_table.table_id << " already exists";
     return Status::OK();
   }
   RSTATUS_DCHECK_EQ(index_table.table_id, index_table.index_info->table_id(), InvalidArgument,
@@ -646,9 +648,11 @@ class VectorIndexBackfillContext {
 
   void Add(Slice ybctid, Slice value) {
     ybctids_.push_back(arena_.DupSlice(ybctid));
+    // The row is written at or below the backfill time, so the vector is visible from it.
     entries_.emplace_back(docdb::DocVectorIndexInsertEntry {
       .value = ValueBuffer(value),
       .ybctid = store_payload_ ? KeyBuffer(ybctid) : KeyBuffer(),
+      .write_time = backfill_time(),
     });
   }
 
@@ -658,8 +662,8 @@ class VectorIndexBackfillContext {
     arena_.Reset(ResetMode::kKeepLast);
   }
 
-  HybridTime backfill_ht() const {
-    return backfill_ht_;
+  DocHybridTime backfill_time() const {
+    return DocHybridTime(backfill_ht_, kMinWriteId);
   }
 
   const auto& entries() const {
@@ -734,8 +738,8 @@ class VectorIndexBackfillHelper : public VectorIndexBackfillContext {
     };
     auto num_entries = entries().size();
     TEST_SYNC_POINT_CALLBACK("VectorIndexBackfillHelper::Flush:NumEntries", &num_entries);
-    RETURN_NOT_OK_PREPEND(index.Insert(entries(), options), "Insert entries");
-    index.metrics().backfill_inserted_entries->IncrementBy(num_entries);
+    auto num_inserted = VERIFY_RESULT_PREPEND(index.Insert(entries(), options), "Insert entries");
+    index.metrics().backfill_inserted_entries->IncrementBy(num_inserted);
     num_entries_ += num_entries;
 
     if (!next_ybctid.empty()) {
@@ -772,7 +776,7 @@ void ReverseMappingBackfiller::Apply(Tablet& tablet, const VectorIndexBackfillCo
 Status ReverseMappingBackfiller::Apply(rocksdb::DirectWriteHandler& handler) {
   DCHECK_ONLY_NOTNULL(context_);
 
-  const auto backfill_ht = context_->backfill_ht();
+  const auto backfill_time = context_->backfill_time();
   const auto& entries = context_->entries();
   const auto& ybctids = context_->ybctids();
   DCHECK_EQ(entries.size(), ybctids.size());
@@ -780,7 +784,7 @@ Status ReverseMappingBackfiller::Apply(rocksdb::DirectWriteHandler& handler) {
   // Backfiller always uses legacy format, while table-owned vector reverse mapping uses v1 format.
   for (size_t i = 0; i != ybctids.size(); ++i) {
     docdb::DocVectorIndex::ApplyReverseEntry(
-        handler, ybctids[i], entries[i].value.AsSlice(), DocHybridTime(backfill_ht, 0));
+        handler, ybctids[i], entries[i].value.AsSlice(), backfill_time);
   }
   return Status::OK();
 }

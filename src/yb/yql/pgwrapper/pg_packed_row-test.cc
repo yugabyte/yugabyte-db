@@ -14,6 +14,7 @@
 #include <atomic>
 #include <optional>
 
+#include "yb/client/client-test-util.h"
 #include "yb/client/snapshot_test_util.h"
 
 #include "yb/common/ddl_mode-test-util.h"
@@ -25,6 +26,7 @@
 
 #include "yb/integration-tests/packed_row_test_base.h"
 
+#include "yb/master/catalog_manager.h"
 #include "yb/master/mini_master.h"
 
 #include "yb/rocksdb/db/db_impl.h"
@@ -1445,6 +1447,7 @@ TEST_P(PgPackedRowTestDisableTableLocks, StaleWriterDuringMultiColumnAdd) {
   auto writer = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("CREATE TABLE test(key INT PRIMARY KEY, value INT) SPLIT INTO 1 TABLETS"));
   ASSERT_OK(writer.Execute("INSERT INTO test VALUES (1, 1)"));
+  const auto table_id = ASSERT_RESULT(GetTableIdByTableName(client_.get(), "yugabyte", "test"));
 
   // Tablets get the new schema version before the catalog version is incremented.
   ASSERT_OK(conn.ExecuteFormat("SET yb_test_delay_next_ddl = $0", ToMilliseconds(kDdlDelay)));
@@ -1463,6 +1466,9 @@ TEST_P(PgPackedRowTestDisableTableLocks, StaleWriterDuringMultiColumnAdd) {
     RETURN_NOT_OK(writer.Execute("ROLLBACK"));
     return status.ToString().find("schema version mismatch") != std::string::npos;
   }, kDdlDelay / 2, "Waiting for schema version mismatch"));
+  // The master returns the old schema version until it handles the tablets' alter responses.
+  ASSERT_OK(ASSERT_RESULT(catalog_manager_impl())->WaitForAlterTableToFinish(
+      table_id, CoarseMonoClock::now() + kDdlDelay / 2));
   ASSERT_OK(writer.Execute("INSERT INTO test VALUES (2, 2)"));
   // Otherwise the insert could have used the new catalog.
   ASSERT_FALSE(ddl_done);

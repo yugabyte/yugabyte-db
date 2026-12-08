@@ -27,6 +27,7 @@
 #include "postgres.h"
 
 #include "commands/explain.h"
+#include "commands/explain_state.h"
 #include "utils/guc.h"
 #include "utils/timestamp.h"
 
@@ -36,8 +37,6 @@
 
 #define YbQpmIsEnabled() (yb_qpm_configuration.track != YB_QPM_TRACK_NONE)
 
-extern Size YbQpmShmemSize(void);
-extern void YbQpmShmemInit(void);
 extern void YbQpmInit(void);
 
 extern char *YbQpmExplainPlan(QueryDesc *queryDesc, ExplainFormat format);

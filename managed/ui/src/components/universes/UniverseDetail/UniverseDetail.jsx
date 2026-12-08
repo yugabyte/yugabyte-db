@@ -48,6 +48,10 @@ import {
 import { SecurityMenu } from '../SecurityModal/SecurityMenu';
 import { UniverseLevelBackup } from '../../backupv2/Universe/UniverseLevelBackup';
 import { UniverseSupportBundleModal } from '../UniverseSupportBundle/UniverseSupportBundleModal';
+import {
+  isSupportBundleRedesignEnabled,
+  SupportBundleReadyWatcher
+} from '../../../redesign/features/universe/universe-actions/support-bundle';
 import { XClusterReplication } from '../../xcluster/XClusterReplication';
 import { EnablePerfAdvisorModal } from '../../../redesign/features/universe/universe-actions/enable-perf-advisor/EnablePerfAdvisorModal';
 import { PaRegistrationMode } from '../../../redesign/features/PerfAdvisor/api';
@@ -99,7 +103,7 @@ import {
   isUniverseRevampExperienceEnabled
 } from '@app/redesign/features-v2/onboarding/universe-revamp/helper-methods';
 import { SettingsTabTitleWithPopover } from '@app/redesign/features-v2/onboarding/universe-revamp/popovers/DetailSettingsPopover';
-import { BeforeProceedWithNewModal } from '@app/redesign/features-v2/onboarding/universe-revamp/modals/BeforeProceedWithNewModal';
+import { SameFeaturesNewHomeModal } from '@app/redesign/features-v2/onboarding/universe-revamp/modals/SameFeaturesNewHomeModal';
 import {
   TourStep,
   dismissTourStep,
@@ -195,7 +199,7 @@ class UniverseDetail extends Component {
       showAlert: false,
       actionsDropdownOpen: false,
       refetchedUniverseDetails: false,
-      showBeforeProceedModal: true,
+      showSameFeaturesModal: true,
       isOnboardingExperienceEnabled: isOnboardingNewExperienceEnabled()
     };
   }
@@ -680,6 +684,9 @@ class UniverseDetail extends Component {
       runtimeConfigs?.data,
       currentUser?.data?.role
     );
+    // The audit-log section is for a user's first visit with the new UI on.
+    const showAuditLogSection =
+      isV2EditUniverseUIEnabled === true && !isTourStepDismissed(TourStep.BeforeProceed);
 
     if (
       getPromiseState(currentUniverse).isLoading() ||
@@ -2419,6 +2426,12 @@ class UniverseDetail extends Component {
             closeModal={closeModal}
           />
         )}
+        {isSupportBundleRedesignEnabled(runtimeConfigs?.data?.configEntries) && (
+          <SupportBundleReadyWatcher
+            universeUuid={currentUniverse.data.universeUUID}
+            universeNodeCount={currentUniverse.data.universeDetails?.nodeDetailsSet?.length ?? 0}
+          />
+        )}
 
         <Measure onMeasure={this.onResize.bind(this)}>
           <YBTabsWithLinksPanel
@@ -2433,19 +2446,27 @@ class UniverseDetail extends Component {
             {[...tabElements, <div title={actionMenuButtons} />]}
           </YBTabsWithLinksPanel>
         </Measure>
-        {isV2EditUniverseUIEnabled && (
-          <BeforeProceedWithNewModal
-            open={
-              isTourProgressReady() &&
-              this.state.showBeforeProceedModal &&
-              !isTourStepDismissed(TourStep.BeforeProceed)
-            }
-            onClose={() => {
+        <SameFeaturesNewHomeModal
+          open={
+            isTourProgressReady() &&
+            // Wait for the flag so the modal does not open as one variant and switch to the other.
+            isV2EditUniverseUIEnabled !== undefined &&
+            this.state.showSameFeaturesModal &&
+            (showAuditLogSection ||
+              ((showClassicMetrics || showQueries) &&
+                !isTourStepDismissed(TourStep.MonitoringMoved)))
+          }
+          showAuditLogSection={showAuditLogSection}
+          showMetrics={showClassicMetrics}
+          showQueries={showQueries}
+          onClose={() => {
+            if (showAuditLogSection) {
               dismissTourStep(TourStep.BeforeProceed);
-              this.setState({ showBeforeProceedModal: false });
-            }}
-          />
-        )}
+            }
+            dismissTourStep(TourStep.MonitoringMoved);
+            this.setState({ showSameFeaturesModal: false });
+          }}
+        />
       </Grid>
     );
   }

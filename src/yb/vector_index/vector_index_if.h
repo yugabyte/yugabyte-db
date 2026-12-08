@@ -181,6 +181,12 @@ class VectorIndexWriterIf {
   virtual void InsertDeletions(std::span<const VectorLSMDeletion> deletions) {
     LOG(DFATAL) << "Vector deletions are not supported";
   }
+
+  // Takes deletions sorted by vector id, such as the ones a compaction keeps, without the hash map
+  // of InsertDeletions. The index must have no deletions yet, and must not be searched before.
+  virtual Status SetSortedDeletions(VectorLSMDeletionList deletions) {
+    return STATUS(NotSupported, "Vector deletions are not supported");
+  }
 };
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
