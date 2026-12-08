@@ -146,16 +146,17 @@ namespace {
 Atomic64 released_memory_since_gc;
 
 #if YB_TCMALLOC_ENABLED
-// Root consumption leaves out free page heap bytes by default, so it can't tell whether free
-// memory is pushing the process over its limit. The TCMalloc heap size counts them.
-bool TCMallocHeapAboveSoftLimit() {
+// How far the TCMalloc heap is above the root soft limit, or a value <= 0 if it is not or there is
+// no limit. Root consumption leaves out free page heap bytes by default, so it can't tell whether
+// free memory is pushing the process over its limit. The TCMalloc heap size counts them.
+int64_t TCMallocHeapBytesAboveSoftLimit() {
   const auto& root = MemTracker::GetRootTracker();
   if (!root->has_limit()) {
-    return false;
+    return 0;
   }
   const auto soft_limit = FLAGS_TEST_tcmalloc_gc_soft_limit_bytes >= 0
       ? FLAGS_TEST_tcmalloc_gc_soft_limit_bytes : root->soft_limit();
-  return GetTCMallocCurrentHeapSizeBytes() > soft_limit;
+  return GetTCMallocCurrentHeapSizeBytes() - soft_limit;
 }
 #endif
 
@@ -816,7 +817,9 @@ bool MemTracker::GcTcmallocIfNeeded() {
   // A burst release holds the page heap lock throughout and stalls every thread that allocates
   // from the page heap, so leave the release to the background thread unless memory is short.
   const bool background_release = TCMallocBackgroundReleaseEnabled();
-  if (background_release && !TCMallocHeapAboveSoftLimit()) {
+  const int64_t bytes_above_soft_limit =
+      background_release ? TCMallocHeapBytesAboveSoftLimit() : 0;
+  if (background_release && bytes_above_soft_limit <= 0) {
     return false;
   }
   TRACE_EVENT0("process", "MemTracker::GcTcmallocIfNeeded");
@@ -840,7 +843,10 @@ bool MemTracker::GcTcmallocIfNeeded() {
     // The heap is above the soft limit. TCMalloc keeps free pages that its demand over the last
     // tcmalloc_skip_subrelease_*_interval_secs says may be reused soon, and those are often the
     // recently freed pages that pushed the heap over the limit, so release them too.
-    TCMallocReleaseMemoryToSystemIgnoringRecentDemand(extra);
+    // Release only what puts the heap back under the soft limit and leave the rest to the
+    // background thread: extra does not depend on how far the heap is over the limit, and can be
+    // gigabytes after a large eviction, which would hold the page heap lock for seconds.
+    TCMallocReleaseMemoryToSystemIgnoringRecentDemand(std::min(extra, bytes_above_soft_limit));
   } else {
     TCMallocReleaseMemoryToSystem(extra);
   }

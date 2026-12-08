@@ -552,6 +552,48 @@ TEST(MemTrackerTest, TcMallocBackgroundReleaseAboveSoftLimit) {
   root->Release(1_MB + 1);
   ASSERT_LT(GetTCMallocPageHeapFreeBytes(), overhead_after);
 }
+
+TEST(MemTrackerTest, TcMallocBackgroundReleaseAboveSoftLimitReleasesOnlyExcess) {
+  constexpr int64_t kReleaseRate = 16_MB;
+  constexpr int64_t kBytesAboveLimit = 4_MB;
+  ASSERT_OK(SET_FLAG(tcmalloc_background_release_rate_bytes_per_sec, kReleaseRate));
+  ASSERT_OK(StartTCMallocBackgroundThread());
+  auto se = ScopeExit([] {
+    CHECK_OK(SET_FLAG(tcmalloc_background_release_rate_bytes_per_sec, int64_t{0}));
+    CHECK_OK(SET_FLAG(TEST_tcmalloc_gc_soft_limit_bytes, int64_t{-1}));
+  });
+  // Pause the background release, so that only the thread that frees memory can release it.
+  tcmalloc::MallocExtension::SetBackgroundReleaseRate(
+      tcmalloc::MallocExtension::BytesPerSecond{0});
+
+  auto root = MemTracker::GetRootTracker();
+  MemTracker::TEST_SetReleasedMemorySinceGC(0);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_mem_tracker_tcmalloc_gc_release_bytes) = 1_MB;
+  std::vector<std::unique_ptr<char[]>> allocs;
+  for (int i = 0; i != 8; ++i) {
+    allocs.emplace_back(new char[4_MB]);
+    VLOG(8) << static_cast<void*>(allocs.back().get());
+  }
+  auto overhead_before = GetTCMallocPageHeapFreeBytes();
+  allocs.clear();
+  auto overhead_after = GetTCMallocPageHeapFreeBytes();
+  LOG(INFO) << "Overhead before free: " << overhead_before << ", after free: " << overhead_after;
+  ASSERT_GT(overhead_after, overhead_before + 16_MB);
+
+  const int64_t soft_limit = GetTCMallocCurrentHeapSizeBytes() - kBytesAboveLimit;
+  ASSERT_OK(SET_FLAG(TEST_tcmalloc_gc_soft_limit_bytes, soft_limit));
+  // A release can be skipped once, when an earlier release released more than it asked for.
+  ASSERT_OK(WaitFor(
+      [root, soft_limit] {
+        root->Release(1_MB + 1);
+        return GetTCMallocCurrentHeapSizeBytes() <= soft_limit;
+      },
+      10s, "Release puts the heap back under the soft limit"));
+  // Free memory beyond what put the heap under the limit is left to the background thread.
+  auto overhead_released = GetTCMallocPageHeapFreeBytes();
+  LOG(INFO) << "Overhead after release: " << overhead_released;
+  ASSERT_GT(overhead_released, overhead_after - 12_MB);
+}
 #endif
 
 #endif
