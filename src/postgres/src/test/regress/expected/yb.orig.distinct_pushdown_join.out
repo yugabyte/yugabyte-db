@@ -19,15 +19,15 @@ INSERT INTO t (SELECT 10, i%3, i, i/3 FROM GENERATE_SERIES(1, 1000) AS i);
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT t1.r1, t2.r1 FROM t t1 CROSS JOIN t t2;
-                                     QUERY PLAN                                     
-------------------------------------------------------------------------------------
- Nested Loop (actual rows=4 loops=1)
-   ->  Unique (actual rows=2 loops=1)
-         ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3 loops=1)
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ Nested Loop (actual rows=4.00 loops=1)
+   ->  Unique (actual rows=2.00 loops=1)
+         ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3.00 loops=1)
                Distinct Keys: t1.r1
-   ->  Materialize (actual rows=2 loops=2)
-         ->  Unique (actual rows=2 loops=1)
-               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=3 loops=1)
+   ->  Materialize (actual rows=2.00 loops=2)
+         ->  Unique (actual rows=2.00 loops=1)
+               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=3.00 loops=1)
                      Distinct Keys: t2.r1
 (8 rows)
 
@@ -46,16 +46,16 @@ SELECT DISTINCT t1.r1, t2.r1 FROM t t1 CROSS JOIN t t2;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT t1.r1 FROM t t1 INNER JOIN t t2 USING (r1);
-                                     QUERY PLAN                                     
-------------------------------------------------------------------------------------
- Merge Join (actual rows=2 loops=1)
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ Merge Join (actual rows=2.00 loops=1)
    Merge Cond: (t1.r1 = t2.r1)
-   ->  Unique (actual rows=2 loops=1)
-         ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3 loops=1)
+   ->  Unique (actual rows=2.00 loops=1)
+         ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3.00 loops=1)
                Distinct Keys: t1.r1
-   ->  Materialize (actual rows=2 loops=1)
-         ->  Unique (actual rows=2 loops=1)
-               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=3 loops=1)
+   ->  Materialize (actual rows=2.00 loops=1)
+         ->  Unique (actual rows=2.00 loops=1)
+               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=3.00 loops=1)
                      Distinct Keys: t2.r1
 (9 rows)
 
@@ -72,18 +72,18 @@ SELECT DISTINCT t1.r1 FROM t t1 INNER JOIN t t2 USING (r1);
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT t1.r1 FROM t t1 INNER JOIN t t2 ON t1.r1 = t2.r2;
-                                     QUERY PLAN                                     
-------------------------------------------------------------------------------------
- Unique (actual rows=1 loops=1)
-   ->  Merge Join (actual rows=3 loops=1)
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ Unique (actual rows=1.00 loops=1)
+   ->  Merge Join (actual rows=3.00 loops=1)
          Merge Cond: (t1.r1 = t2.r2)
-         ->  Unique (actual rows=2 loops=1)
-               ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3 loops=1)
+         ->  Unique (actual rows=2.00 loops=1)
+               ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3.00 loops=1)
                      Distinct Keys: t1.r1
-         ->  Sort (actual rows=7 loops=1)
+         ->  Sort (actual rows=7.00 loops=1)
                Sort Key: t2.r2
                Sort Method: quicksort
-               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=7 loops=1)
+               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=7.00 loops=1)
                      Distinct Keys: t2.r1, t2.r2
 (11 rows)
 
@@ -99,18 +99,18 @@ SELECT DISTINCT t1.r1 FROM t t1 INNER JOIN t t2 ON t1.r1 = t2.r2;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT t1.r1 FROM t t1 LEFT JOIN t t2 ON t1.r1 = t2.r2;
-                                     QUERY PLAN                                     
-------------------------------------------------------------------------------------
- Unique (actual rows=2 loops=1)
-   ->  Merge Left Join (actual rows=4 loops=1)
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ Unique (actual rows=2.00 loops=1)
+   ->  Merge Left Join (actual rows=4.00 loops=1)
          Merge Cond: (t1.r1 = t2.r2)
-         ->  Unique (actual rows=2 loops=1)
-               ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3 loops=1)
+         ->  Unique (actual rows=2.00 loops=1)
+               ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3.00 loops=1)
                      Distinct Keys: t1.r1
-         ->  Sort (actual rows=7 loops=1)
+         ->  Sort (actual rows=7.00 loops=1)
                Sort Key: t2.r2
                Sort Method: quicksort
-               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=7 loops=1)
+               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=7.00 loops=1)
                      Distinct Keys: t2.r1, t2.r2
 (11 rows)
 
@@ -127,18 +127,18 @@ SELECT DISTINCT t1.r1 FROM t t1 LEFT JOIN t t2 ON t1.r1 = t2.r2;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT t1.r1 FROM t t1 RIGHT JOIN t t2 ON t1.r1 = t2.r2;
-                                     QUERY PLAN                                     
-------------------------------------------------------------------------------------
- HashAggregate (actual rows=2 loops=1)
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ HashAggregate (actual rows=2.00 loops=1)
    Group Key: t1.r1
-   ->  Hash Right Join (actual rows=7 loops=1)
+   ->  Hash Right Join (actual rows=7.00 loops=1)
          Hash Cond: (t1.r1 = t2.r2)
-         ->  Unique (actual rows=2 loops=1)
-               ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3 loops=1)
+         ->  Unique (actual rows=2.00 loops=1)
+               ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3.00 loops=1)
                      Distinct Keys: t1.r1
-         ->  Hash (actual rows=7 loops=1)
+         ->  Hash (actual rows=7.00 loops=1)
                Buckets: 1024 (originally 1024)  Original Batches: 1
-               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=7 loops=1)
+               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=7.00 loops=1)
                      Distinct Keys: t2.r1, t2.r2
 (11 rows)
 
@@ -155,18 +155,18 @@ SELECT DISTINCT t1.r1 FROM t t1 RIGHT JOIN t t2 ON t1.r1 = t2.r2;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT t1.r1, t2.r2 FROM t t1 FULL JOIN t t2 ON t1.r1 = t2.r2;
-                                     QUERY PLAN                                     
-------------------------------------------------------------------------------------
- HashAggregate (actual rows=4 loops=1)
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ HashAggregate (actual rows=4.00 loops=1)
    Group Key: t1.r1, t2.r2
-   ->  Hash Full Join (actual rows=8 loops=1)
+   ->  Hash Full Join (actual rows=8.00 loops=1)
          Hash Cond: (t1.r1 = t2.r2)
-         ->  Unique (actual rows=2 loops=1)
-               ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3 loops=1)
+         ->  Unique (actual rows=2.00 loops=1)
+               ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3.00 loops=1)
                      Distinct Keys: t1.r1
-         ->  Hash (actual rows=7 loops=1)
+         ->  Hash (actual rows=7.00 loops=1)
                Buckets: 1024 (originally 1024)  Original Batches: 1
-               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=7 loops=1)
+               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=7.00 loops=1)
                      Distinct Keys: t2.r1, t2.r2
 (11 rows)
 
@@ -186,17 +186,17 @@ SELECT DISTINCT t1.r1, t2.r2 FROM t t1 FULL JOIN t t2 ON t1.r1 = t2.r2;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT t1.r1 FROM t t1 JOIN t t2 ON t1.r1 < t2.r2;
-                                     QUERY PLAN                                     
-------------------------------------------------------------------------------------
- Unique (actual rows=1 loops=1)
-   ->  Nested Loop (actual rows=2 loops=1)
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ Unique (actual rows=1.00 loops=1)
+   ->  Nested Loop (actual rows=2.00 loops=1)
          Join Filter: (t1.r1 < t2.r2)
          Rows Removed by Join Filter: 12
-         ->  Unique (actual rows=2 loops=1)
-               ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3 loops=1)
+         ->  Unique (actual rows=2.00 loops=1)
+               ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3.00 loops=1)
                      Distinct Keys: t1.r1
-         ->  Materialize (actual rows=7 loops=2)
-               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=7 loops=1)
+         ->  Materialize (actual rows=7.00 loops=2)
+               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=7.00 loops=1)
                      Distinct Keys: t2.r1, t2.r2
 (10 rows)
 
@@ -211,16 +211,16 @@ SELECT DISTINCT t1.r1 FROM t t1 JOIN t t2 ON t1.r1 < t2.r2;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT t2.r1 FROM t t1 JOIN t t2 ON t1.r1 < t2.r2;
-                                     QUERY PLAN                                     
-------------------------------------------------------------------------------------
- Unique (actual rows=2 loops=1)
-   ->  Nested Loop (actual rows=4 loops=1)
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ Unique (actual rows=2.00 loops=1)
+   ->  Nested Loop (actual rows=4.00 loops=1)
          Join Filter: (t1.r1 < t2.r2)
          Rows Removed by Join Filter: 17
-         ->  Distinct Index Scan using t_pkey on t t2 (actual rows=7 loops=1)
+         ->  Distinct Index Scan using t_pkey on t t2 (actual rows=7.00 loops=1)
                Distinct Keys: t2.r1, t2.r2
-         ->  Materialize (actual rows=3 loops=7)
-               ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3 loops=1)
+         ->  Materialize (actual rows=3.00 loops=7)
+               ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3.00 loops=1)
                      Distinct Keys: t1.r1
 (9 rows)
 
@@ -237,19 +237,19 @@ SELECT DISTINCT t2.r1 FROM t t1 JOIN t t2 ON t1.r1 < t2.r2;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 FROM t WHERE r2 IN (SELECT r1 FROM t);
-                                        QUERY PLAN                                         
--------------------------------------------------------------------------------------------
- HashAggregate (actual rows=2 loops=1)
+                                          QUERY PLAN                                          
+----------------------------------------------------------------------------------------------
+ HashAggregate (actual rows=2.00 loops=1)
    Group Key: t.r1
-   ->  Hash Semi Join (actual rows=2 loops=1)
+   ->  Hash Semi Join (actual rows=2.00 loops=1)
          Hash Cond: (t.r2 = t_1.r1)
-         ->  Unique (actual rows=6 loops=1)
-               ->  Distinct Index Scan using t_pkey on t (actual rows=7 loops=1)
+         ->  Unique (actual rows=6.00 loops=1)
+               ->  Distinct Index Scan using t_pkey on t (actual rows=7.00 loops=1)
                      Distinct Keys: t.r1, t.r2
-         ->  Hash (actual rows=2 loops=1)
+         ->  Hash (actual rows=2.00 loops=1)
                Buckets: 1024 (originally 1024)  Original Batches: 1
-               ->  Unique (actual rows=2 loops=1)
-                     ->  Distinct Index Scan using t_pkey on t t_1 (actual rows=3 loops=1)
+               ->  Unique (actual rows=2.00 loops=1)
+                     ->  Distinct Index Scan using t_pkey on t t_1 (actual rows=3.00 loops=1)
                            Distinct Keys: t_1.r1
 (12 rows)
 
@@ -301,46 +301,46 @@ EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT t1.r1 * RANDOM() FR
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) /*+MergeJoin(t1 t2)*/ SELECT DISTINCT r1 FROM t t1 JOIN t t2 USING (r1);
-                                     QUERY PLAN                                     
-------------------------------------------------------------------------------------
- Merge Join (actual rows=2 loops=1)
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ Merge Join (actual rows=2.00 loops=1)
    Merge Cond: (t1.r1 = t2.r1)
-   ->  Unique (actual rows=2 loops=1)
-         ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3 loops=1)
+   ->  Unique (actual rows=2.00 loops=1)
+         ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3.00 loops=1)
                Distinct Keys: t1.r1
-   ->  Materialize (actual rows=2 loops=1)
-         ->  Unique (actual rows=2 loops=1)
-               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=3 loops=1)
+   ->  Materialize (actual rows=2.00 loops=1)
+         ->  Unique (actual rows=2.00 loops=1)
+               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=3.00 loops=1)
                      Distinct Keys: t2.r1
 (9 rows)
 
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) /*+HashJoin(t1 t2)*/ SELECT DISTINCT r1 FROM t t1 JOIN t t2 USING (r1);
-                                     QUERY PLAN                                     
-------------------------------------------------------------------------------------
- Hash Join (actual rows=2 loops=1)
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ Hash Join (actual rows=2.00 loops=1)
    Hash Cond: (t1.r1 = t2.r1)
-   ->  Unique (actual rows=2 loops=1)
-         ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3 loops=1)
+   ->  Unique (actual rows=2.00 loops=1)
+         ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3.00 loops=1)
                Distinct Keys: t1.r1
-   ->  Hash (actual rows=2 loops=1)
+   ->  Hash (actual rows=2.00 loops=1)
          Buckets: 1024 (originally 1024)  Original Batches: 1
-         ->  Unique (actual rows=2 loops=1)
-               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=3 loops=1)
+         ->  Unique (actual rows=2.00 loops=1)
+               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=3.00 loops=1)
                      Distinct Keys: t2.r1
 (10 rows)
 
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) /*+Nestloop(t1 t2)*/ SELECT DISTINCT r1 FROM t t1 JOIN t t2 USING (r1);
-                                     QUERY PLAN                                     
-------------------------------------------------------------------------------------
- Nested Loop (actual rows=2 loops=1)
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ Nested Loop (actual rows=2.00 loops=1)
    Join Filter: (t1.r1 = t2.r1)
    Rows Removed by Join Filter: 2
-   ->  Unique (actual rows=2 loops=1)
-         ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3 loops=1)
+   ->  Unique (actual rows=2.00 loops=1)
+         ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3.00 loops=1)
                Distinct Keys: t1.r1
-   ->  Materialize (actual rows=2 loops=2)
-         ->  Unique (actual rows=2 loops=1)
-               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=3 loops=1)
+   ->  Materialize (actual rows=2.00 loops=2)
+         ->  Unique (actual rows=2.00 loops=1)
+               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=3.00 loops=1)
                      Distinct Keys: t2.r1
 (10 rows)
 
@@ -365,15 +365,15 @@ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) /*+Nestloop(t1 t2)*/ SELEC
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT t1.r1 FROM t t1 JOIN t t2 ON t1.r1 = t2.r2 WHERE t1.r1 + RANDOM() < 5;
                                          QUERY PLAN                                          
 ---------------------------------------------------------------------------------------------
- HashAggregate (actual rows=1 loops=1)
+ HashAggregate (actual rows=1.00 loops=1)
    Group Key: t1.r1
-   ->  Hash Join (actual rows=3000 loops=1)
+   ->  Hash Join (actual rows=3000.00 loops=1)
          Hash Cond: (t1.r1 = t2.r2)
-         ->  Seq Scan on t t1 (actual rows=1000 loops=1)
+         ->  Seq Scan on t t1 (actual rows=1000.00 loops=1)
                Storage Filter: (((r1)::double precision + random()) < '5'::double precision)
-         ->  Hash (actual rows=7 loops=1)
+         ->  Hash (actual rows=7.00 loops=1)
                Buckets: 1024 (originally 1024)  Original Batches: 1
-               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=7 loops=1)
+               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=7.00 loops=1)
                      Distinct Keys: t2.r1, t2.r2
 (10 rows)
 
@@ -390,20 +390,20 @@ SELECT DISTINCT t1.r1 FROM t t1 JOIN t t2 ON t1.r1 = t2.r2 WHERE t1.r1 + RANDOM(
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT t1.r1 FROM t t1 JOIN t t2 USING (r1) JOIN t t3 USING (r1) WHERE t3.r1 + RANDOM() < 5;
                                                   QUERY PLAN                                                   
 ---------------------------------------------------------------------------------------------------------------
- Unique (actual rows=1 loops=1)
-   ->  Merge Join (actual rows=1000 loops=1)
+ Unique (actual rows=1.00 loops=1)
+   ->  Merge Join (actual rows=1000.00 loops=1)
          Merge Cond: (t2.r1 = t1.r1)
-         ->  Unique (actual rows=2 loops=1)
-               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=3 loops=1)
+         ->  Unique (actual rows=2.00 loops=1)
+               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=3.00 loops=1)
                      Distinct Keys: t2.r1
-         ->  Materialize (actual rows=1000 loops=1)
-               ->  Merge Join (actual rows=1000 loops=1)
+         ->  Materialize (actual rows=1000.00 loops=1)
+               ->  Merge Join (actual rows=1000.00 loops=1)
                      Merge Cond: (t1.r1 = t3.r1)
-                     ->  Unique (actual rows=2 loops=1)
-                           ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3 loops=1)
+                     ->  Unique (actual rows=2.00 loops=1)
+                           ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3.00 loops=1)
                                  Distinct Keys: t1.r1
-                     ->  Materialize (actual rows=1000 loops=1)
-                           ->  Index Scan using t_pkey on t t3 (actual rows=1000 loops=1)
+                     ->  Materialize (actual rows=1000.00 loops=1)
+                           ->  Index Scan using t_pkey on t t3 (actual rows=1000.00 loops=1)
                                  Storage Filter: (((r1)::double precision + random()) < '5'::double precision)
 (15 rows)
 
@@ -421,16 +421,16 @@ SELECT DISTINCT t1.r1 FROM t t1 JOIN t t2 USING (r1) JOIN t t3 USING (r1) WHERE 
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT t1.r1, t2.r1 FROM t t1 JOIN t t2 USING (r1);
-                                     QUERY PLAN                                     
-------------------------------------------------------------------------------------
- Merge Join (actual rows=2 loops=1)
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ Merge Join (actual rows=2.00 loops=1)
    Merge Cond: (t1.r1 = t2.r1)
-   ->  Unique (actual rows=2 loops=1)
-         ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3 loops=1)
+   ->  Unique (actual rows=2.00 loops=1)
+         ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3.00 loops=1)
                Distinct Keys: t1.r1
-   ->  Materialize (actual rows=2 loops=1)
-         ->  Unique (actual rows=2 loops=1)
-               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=3 loops=1)
+   ->  Materialize (actual rows=2.00 loops=1)
+         ->  Unique (actual rows=2.00 loops=1)
+               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=3.00 loops=1)
                      Distinct Keys: t2.r1
 (9 rows)
 
@@ -447,16 +447,16 @@ SELECT DISTINCT t1.r1, t2.r1 FROM t t1 JOIN t t2 USING (r1);
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT t2.r1, t1.r1 FROM t t1 JOIN t t2 USING (r1);
-                                     QUERY PLAN                                     
-------------------------------------------------------------------------------------
- Merge Join (actual rows=2 loops=1)
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ Merge Join (actual rows=2.00 loops=1)
    Merge Cond: (t1.r1 = t2.r1)
-   ->  Unique (actual rows=2 loops=1)
-         ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3 loops=1)
+   ->  Unique (actual rows=2.00 loops=1)
+         ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3.00 loops=1)
                Distinct Keys: t1.r1
-   ->  Materialize (actual rows=2 loops=1)
-         ->  Unique (actual rows=2 loops=1)
-               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=3 loops=1)
+   ->  Materialize (actual rows=2.00 loops=1)
+         ->  Unique (actual rows=2.00 loops=1)
+               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=3.00 loops=1)
                      Distinct Keys: t2.r1
 (9 rows)
 
@@ -473,16 +473,16 @@ SELECT DISTINCT t2.r1, t1.r1 FROM t t1 JOIN t t2 USING (r1);
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT t1.r1, t2.r1, t2.r2 FROM t t1 JOIN t t2 USING (r1);
-                                     QUERY PLAN                                     
-------------------------------------------------------------------------------------
- Merge Join (actual rows=6 loops=1)
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ Merge Join (actual rows=6.00 loops=1)
    Merge Cond: (t2.r1 = t1.r1)
-   ->  Unique (actual rows=6 loops=1)
-         ->  Distinct Index Scan using t_pkey on t t2 (actual rows=7 loops=1)
+   ->  Unique (actual rows=6.00 loops=1)
+         ->  Distinct Index Scan using t_pkey on t t2 (actual rows=7.00 loops=1)
                Distinct Keys: t2.r1, t2.r2
-   ->  Materialize (actual rows=4 loops=1)
-         ->  Unique (actual rows=2 loops=1)
-               ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3 loops=1)
+   ->  Materialize (actual rows=4.00 loops=1)
+         ->  Unique (actual rows=2.00 loops=1)
+               ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3.00 loops=1)
                      Distinct Keys: t1.r1
 (9 rows)
 
@@ -503,17 +503,17 @@ SELECT DISTINCT t1.r1, t2.r1, t2.r2 FROM t t1 JOIN t t2 USING (r1);
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT t2.r2, t1.r1, t2.r1 FROM t t1 JOIN t t2 USING (r1);
-                                     QUERY PLAN                                     
-------------------------------------------------------------------------------------
- Merge Join (actual rows=6 loops=1)
-   Merge Cond: (t1.r1 = t2.r1)
-   ->  Unique (actual rows=2 loops=1)
-         ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3 loops=1)
-               Distinct Keys: t1.r1
-   ->  Materialize (actual rows=6 loops=1)
-         ->  Unique (actual rows=6 loops=1)
-               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=7 loops=1)
-                     Distinct Keys: t2.r1, t2.r2
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ Merge Join (actual rows=6.00 loops=1)
+   Merge Cond: (t2.r1 = t1.r1)
+   ->  Unique (actual rows=6.00 loops=1)
+         ->  Distinct Index Scan using t_pkey on t t2 (actual rows=7.00 loops=1)
+               Distinct Keys: t2.r1, t2.r2
+   ->  Materialize (actual rows=4.00 loops=1)
+         ->  Unique (actual rows=2.00 loops=1)
+               ->  Distinct Index Scan using t_pkey on t t1 (actual rows=3.00 loops=1)
+                     Distinct Keys: t1.r1
 (9 rows)
 
 SELECT DISTINCT t2.r2, t1.r1, t2.r1 FROM t t1 JOIN t t2 USING (r1);
@@ -534,16 +534,16 @@ SELECT DISTINCT t2.r2, t1.r1, t2.r1 FROM t t1 JOIN t t2 USING (r1);
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT t1.r2 FROM t t1 JOIN t t2 USING (r2) WHERE t2.r2 = 2;
-                                     QUERY PLAN                                     
-------------------------------------------------------------------------------------
- Nested Loop (actual rows=1 loops=1)
-   ->  Unique (actual rows=1 loops=1)
-         ->  Distinct Index Scan using t_pkey on t t1 (actual rows=2 loops=1)
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ Nested Loop (actual rows=1.00 loops=1)
+   ->  Unique (actual rows=1.00 loops=1)
+         ->  Distinct Index Scan using t_pkey on t t1 (actual rows=2.00 loops=1)
                Index Cond: (r2 = 2)
                Distinct Keys: t1.r1
-   ->  Materialize (actual rows=1 loops=1)
-         ->  Unique (actual rows=1 loops=1)
-               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=2 loops=1)
+   ->  Materialize (actual rows=1.00 loops=1)
+         ->  Unique (actual rows=1.00 loops=1)
+               ->  Distinct Index Scan using t_pkey on t t2 (actual rows=2.00 loops=1)
                      Index Cond: (r2 = 2)
                      Distinct Keys: t2.r1
 (10 rows)
@@ -561,15 +561,15 @@ SELECT DISTINCT t1.r2 FROM t t1 JOIN t t2 USING (r2) WHERE t2.r2 = 2;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) /*+ Seqscan(t1) */ SELECT DISTINCT t1.r1 FROM t t1 JOIN t t2 USING (r1) WHERE t2.r1 = 1;
-                                        QUERY PLAN                                        
-------------------------------------------------------------------------------------------
- Unique (actual rows=1 loops=1)
-   ->  Nested Loop (actual rows=1000 loops=1)
-         ->  Seq Scan on t t1 (actual rows=1000 loops=1)
+                                         QUERY PLAN                                          
+---------------------------------------------------------------------------------------------
+ Limit (actual rows=1.00 loops=1)
+   ->  Nested Loop (actual rows=1.00 loops=1)
+         ->  Seq Scan on t t1 (actual rows=1.00 loops=1)
                Storage Filter: (r1 = 1)
-         ->  Materialize (actual rows=1 loops=1000)
-               ->  Unique (actual rows=1 loops=1)
-                     ->  Distinct Index Scan using t_pkey on t t2 (actual rows=2 loops=1)
+         ->  Materialize (actual rows=1.00 loops=1)
+               ->  Unique (actual rows=1.00 loops=1)
+                     ->  Distinct Index Scan using t_pkey on t t2 (actual rows=1.00 loops=1)
                            Index Cond: (r1 = 1)
                            Distinct Keys: t2.r1
 (9 rows)
@@ -593,45 +593,45 @@ INSERT INTO th (SELECT 10, i%3, 2-i%3, i, i/3 FROM GENERATE_SERIES(1, 1000) AS i
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) /*+MergeJoin(t1 t2)*/ SELECT DISTINCT h1, h2 FROM th t1 JOIN th t2 USING (h1, h2);
-                                   QUERY PLAN                                   
---------------------------------------------------------------------------------
- Merge Join (actual rows=6 loops=1)
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
+ Merge Join (actual rows=6.00 loops=1)
    Merge Cond: ((t1.h1 = t2.h1) AND (t1.h2 = t2.h2))
-   ->  Sort (actual rows=6 loops=1)
+   ->  Sort (actual rows=6.00 loops=1)
          Sort Key: t1.h1, t1.h2
          Sort Method: quicksort
-         ->  Distinct Index Scan using th_pkey on th t1 (actual rows=6 loops=1)
+         ->  Distinct Index Scan using th_pkey on th t1 (actual rows=6.00 loops=1)
                Distinct Keys: t1.h1, t1.h2
-   ->  Sort (actual rows=6 loops=1)
+   ->  Sort (actual rows=6.00 loops=1)
          Sort Key: t2.h1, t2.h2
          Sort Method: quicksort
-         ->  Distinct Index Scan using th_pkey on th t2 (actual rows=6 loops=1)
+         ->  Distinct Index Scan using th_pkey on th t2 (actual rows=6.00 loops=1)
                Distinct Keys: t2.h1, t2.h2
 (12 rows)
 
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) /*+HashJoin(t1 t2)*/ SELECT DISTINCT h1, h2 FROM th t1 JOIN th t2 USING (h1, h2);
-                                   QUERY PLAN                                   
---------------------------------------------------------------------------------
- Hash Join (actual rows=6 loops=1)
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
+ Hash Join (actual rows=6.00 loops=1)
    Hash Cond: ((t1.h1 = t2.h1) AND (t1.h2 = t2.h2))
-   ->  Distinct Index Scan using th_pkey on th t1 (actual rows=6 loops=1)
+   ->  Distinct Index Scan using th_pkey on th t1 (actual rows=6.00 loops=1)
          Distinct Keys: t1.h1, t1.h2
-   ->  Hash (actual rows=6 loops=1)
+   ->  Hash (actual rows=6.00 loops=1)
          Buckets: 1024 (originally 1024)  Original Batches: 1
-         ->  Distinct Index Scan using th_pkey on th t2 (actual rows=6 loops=1)
+         ->  Distinct Index Scan using th_pkey on th t2 (actual rows=6.00 loops=1)
                Distinct Keys: t2.h1, t2.h2
 (8 rows)
 
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) /*+Nestloop(t1 t2)*/ SELECT DISTINCT h1, h2 FROM th t1 JOIN th t2 USING (h1, h2);
-                                   QUERY PLAN                                   
---------------------------------------------------------------------------------
- Nested Loop (actual rows=6 loops=1)
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
+ Nested Loop (actual rows=6.00 loops=1)
    Join Filter: ((t1.h1 = t2.h1) AND (t1.h2 = t2.h2))
    Rows Removed by Join Filter: 30
-   ->  Distinct Index Scan using th_pkey on th t1 (actual rows=6 loops=1)
+   ->  Distinct Index Scan using th_pkey on th t1 (actual rows=6.00 loops=1)
          Distinct Keys: t1.h1, t1.h2
-   ->  Materialize (actual rows=6 loops=6)
-         ->  Distinct Index Scan using th_pkey on th t2 (actual rows=6 loops=1)
+   ->  Materialize (actual rows=6.00 loops=6)
+         ->  Distinct Index Scan using th_pkey on th t2 (actual rows=6.00 loops=1)
                Distinct Keys: t2.h1, t2.h2
 (8 rows)
 
@@ -668,45 +668,45 @@ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) /*+Nestloop(t1 t2)*/ SELEC
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) /*+MergeJoin(th t)*/ SELECT DISTINCT th.h1, th.h2 FROM th JOIN t ON th.h1 = t.r1 AND th.h2 = t.r2;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Merge Join (actual rows=6 loops=1)
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Merge Join (actual rows=6.00 loops=1)
    Merge Cond: ((t.r1 = th.h1) AND (t.r2 = th.h2))
-   ->  Unique (actual rows=6 loops=1)
-         ->  Distinct Index Scan using t_pkey on t (actual rows=7 loops=1)
+   ->  Unique (actual rows=6.00 loops=1)
+         ->  Distinct Index Scan using t_pkey on t (actual rows=7.00 loops=1)
                Distinct Keys: t.r1, t.r2
-   ->  Sort (actual rows=6 loops=1)
+   ->  Sort (actual rows=6.00 loops=1)
          Sort Key: th.h1, th.h2
          Sort Method: quicksort
-         ->  Distinct Index Scan using th_pkey on th (actual rows=6 loops=1)
+         ->  Distinct Index Scan using th_pkey on th (actual rows=6.00 loops=1)
                Distinct Keys: th.h1, th.h2
 (10 rows)
 
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) /*+HashJoin(th t)*/ SELECT DISTINCT th.h1, th.h2 FROM th JOIN t ON th.h1 = t.r1 AND th.h2 = t.r2;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Hash Join (actual rows=6 loops=1)
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Hash Join (actual rows=6.00 loops=1)
    Hash Cond: ((t.r1 = th.h1) AND (t.r2 = th.h2))
-   ->  Unique (actual rows=6 loops=1)
-         ->  Distinct Index Scan using t_pkey on t (actual rows=7 loops=1)
+   ->  Unique (actual rows=6.00 loops=1)
+         ->  Distinct Index Scan using t_pkey on t (actual rows=7.00 loops=1)
                Distinct Keys: t.r1, t.r2
-   ->  Hash (actual rows=6 loops=1)
+   ->  Hash (actual rows=6.00 loops=1)
          Buckets: 1024 (originally 1024)  Original Batches: 1
-         ->  Distinct Index Scan using th_pkey on th (actual rows=6 loops=1)
+         ->  Distinct Index Scan using th_pkey on th (actual rows=6.00 loops=1)
                Distinct Keys: th.h1, th.h2
 (9 rows)
 
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) /*+Nestloop(th t)*/ SELECT DISTINCT th.h1, th.h2 FROM th JOIN t ON th.h1 = t.r1 AND th.h2 = t.r2;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Nested Loop (actual rows=6 loops=1)
-   Join Filter: ((th.h1 = t.r1) AND (th.h2 = t.r2))
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Nested Loop (actual rows=6.00 loops=1)
+   Join Filter: ((t.r1 = th.h1) AND (t.r2 = th.h2))
    Rows Removed by Join Filter: 30
-   ->  Unique (actual rows=6 loops=1)
-         ->  Distinct Index Scan using t_pkey on t (actual rows=7 loops=1)
+   ->  Unique (actual rows=6.00 loops=1)
+         ->  Distinct Index Scan using t_pkey on t (actual rows=7.00 loops=1)
                Distinct Keys: t.r1, t.r2
-   ->  Materialize (actual rows=6 loops=6)
-         ->  Distinct Index Scan using th_pkey on th (actual rows=6 loops=1)
+   ->  Materialize (actual rows=6.00 loops=6)
+         ->  Distinct Index Scan using th_pkey on th (actual rows=6.00 loops=1)
                Distinct Keys: th.h1, th.h2
 (9 rows)
 
@@ -729,16 +729,16 @@ DROP TABLE th;
 -- Secondary index only scan.
 CREATE INDEX irv ON t(v, r1);
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT v FROM t t1 JOIN t t2 USING (v);
-                                    QUERY PLAN                                    
-----------------------------------------------------------------------------------
- Hash Join (actual rows=334 loops=1)
+                                     QUERY PLAN                                      
+-------------------------------------------------------------------------------------
+ Hash Join (actual rows=334.00 loops=1)
    Hash Cond: (t1.v = t2.v)
-   ->  Distinct Index Only Scan using irv on t t1 (actual rows=334 loops=1)
+   ->  Distinct Index Only Scan using irv on t t1 (actual rows=334.00 loops=1)
          Distinct Keys: t1.v
          Heap Fetches: 0
-   ->  Hash (actual rows=334 loops=1)
+   ->  Hash (actual rows=334.00 loops=1)
          Buckets: 1024 (originally 1024)  Original Batches: 1
-         ->  Distinct Index Only Scan using irv on t t2 (actual rows=334 loops=1)
+         ->  Distinct Index Only Scan using irv on t t2 (actual rows=334.00 loops=1)
                Distinct Keys: t2.v
                Heap Fetches: 0
 (10 rows)
@@ -751,11 +751,11 @@ DROP INDEX irv;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT s.r1 FROM (SELECT DISTINCT r1 FROM t WHERE r1 = r2) s;
-                                QUERY PLAN                                 
----------------------------------------------------------------------------
- Unique (actual rows=1 loops=1)
-   ->  Unique (actual rows=1 loops=1)
-         ->  Distinct Index Scan using t_pkey on t (actual rows=2 loops=1)
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Unique (actual rows=1.00 loops=1)
+   ->  Unique (actual rows=1.00 loops=1)
+         ->  Distinct Index Scan using t_pkey on t (actual rows=2.00 loops=1)
                Distinct Keys: t.r1, t.r2
                Storage Filter: (r1 = r2)
 (5 rows)
@@ -772,12 +772,12 @@ SELECT DISTINCT s.r1 FROM (SELECT DISTINCT r1 FROM t WHERE r1 = r2) s;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT s.r1 FROM (SELECT DISTINCT r1, r2 FROM t) s;
-                                   QUERY PLAN                                    
----------------------------------------------------------------------------------
- Unique (actual rows=2 loops=1)
-   ->  Subquery Scan on s (actual rows=6 loops=1)
-         ->  Unique (actual rows=6 loops=1)
-               ->  Distinct Index Scan using t_pkey on t (actual rows=7 loops=1)
+                                     QUERY PLAN                                     
+------------------------------------------------------------------------------------
+ Unique (actual rows=2.00 loops=1)
+   ->  Subquery Scan on s (actual rows=6.00 loops=1)
+         ->  Unique (actual rows=6.00 loops=1)
+               ->  Distinct Index Scan using t_pkey on t (actual rows=7.00 loops=1)
                      Distinct Keys: t.r1, t.r2
 (5 rows)
 
@@ -800,19 +800,20 @@ CREATE INDEX distinct_expr_a_idx ON distinct_expr (a ASC);
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT s.a FROM (SELECT DISTINCT a, a + 1 FROM distinct_expr) s ORDER BY 1;
-                                                        QUERY PLAN                                                         
----------------------------------------------------------------------------------------------------------------------------
- Subquery Scan on s (actual rows=5 loops=1)
-   ->  Unique (actual rows=5 loops=1)
-         ->  Sort (actual rows=5 loops=1)
-               Sort Key: distinct_expr.a, ((distinct_expr.a + 1))
-               Sort Method: quicksort
-               ->  Result distinct_expr (actual rows=5 loops=1)
-                     ->  Unique (actual rows=5 loops=1)
-                           ->  Distinct Index Only Scan using distinct_expr_a_idx on distinct_expr (actual rows=5 loops=1)
+                                                          QUERY PLAN                                                          
+------------------------------------------------------------------------------------------------------------------------------
+ Sort (actual rows=5.00 loops=1)
+   Sort Key: s.a
+   Sort Method: quicksort
+   ->  Subquery Scan on s (actual rows=5.00 loops=1)
+         ->  HashAggregate (actual rows=5.00 loops=1)
+               Group Key: distinct_expr.a, (distinct_expr.a + 1)
+               ->  Result distinct_expr (actual rows=5.00 loops=1)
+                     ->  Unique (actual rows=5.00 loops=1)
+                           ->  Distinct Index Only Scan using distinct_expr_a_idx on distinct_expr (actual rows=5.00 loops=1)
                                  Distinct Keys: distinct_expr.a
                                  Heap Fetches: 0
-(10 rows)
+(11 rows)
 
 SELECT DISTINCT s.a FROM (SELECT DISTINCT a, a + 1 FROM distinct_expr) s ORDER BY 1;
  a 
@@ -830,10 +831,10 @@ SELECT DISTINCT s.a FROM (SELECT DISTINCT a, a + 1 FROM distinct_expr) s ORDER B
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT s.a FROM (SELECT a FROM distinct_expr) s ORDER BY 1;
-                                            QUERY PLAN                                             
----------------------------------------------------------------------------------------------------
- Unique (actual rows=5 loops=1)
-   ->  Distinct Index Only Scan using distinct_expr_a_idx on distinct_expr (actual rows=5 loops=1)
+                                              QUERY PLAN                                              
+------------------------------------------------------------------------------------------------------
+ Unique (actual rows=5.00 loops=1)
+   ->  Distinct Index Only Scan using distinct_expr_a_idx on distinct_expr (actual rows=5.00 loops=1)
          Distinct Keys: distinct_expr.a
          Heap Fetches: 0
 (4 rows)
@@ -854,10 +855,10 @@ SELECT DISTINCT s.a FROM (SELECT a FROM distinct_expr) s ORDER BY 1;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT s2.a FROM (SELECT DISTINCT s1.a FROM (SELECT DISTINCT a FROM distinct_expr) s1) s2 ORDER BY 1;
-                                            QUERY PLAN                                             
----------------------------------------------------------------------------------------------------
- Unique (actual rows=5 loops=1)
-   ->  Distinct Index Only Scan using distinct_expr_a_idx on distinct_expr (actual rows=5 loops=1)
+                                              QUERY PLAN                                              
+------------------------------------------------------------------------------------------------------
+ Unique (actual rows=5.00 loops=1)
+   ->  Distinct Index Only Scan using distinct_expr_a_idx on distinct_expr (actual rows=5.00 loops=1)
          Distinct Keys: distinct_expr.a
          Heap Fetches: 0
 (4 rows)
@@ -881,13 +882,13 @@ CREATE INDEX distinct_expr_a_expr_idx
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT s.a FROM (SELECT DISTINCT a, a + 1 FROM distinct_expr) s ORDER BY 1;
-                                                        QUERY PLAN                                                        
---------------------------------------------------------------------------------------------------------------------------
- Subquery Scan on s (actual rows=5 loops=1)
-   ->  Unique (actual rows=5 loops=1)
-         ->  Result distinct_expr (actual rows=5 loops=1)
-               ->  Unique (actual rows=5 loops=1)
-                     ->  Distinct Index Only Scan using distinct_expr_a_expr_idx on distinct_expr (actual rows=5 loops=1)
+                                                         QUERY PLAN                                                          
+-----------------------------------------------------------------------------------------------------------------------------
+ Subquery Scan on s (actual rows=5.00 loops=1)
+   ->  Unique (actual rows=5.00 loops=1)
+         ->  Result distinct_expr (actual rows=5.00 loops=1)
+               ->  Unique (actual rows=5.00 loops=1)
+                     ->  Distinct Index Only Scan using distinct_expr_a_expr_idx on distinct_expr (actual rows=5.00 loops=1)
                            Distinct Keys: distinct_expr.a
                            Heap Fetches: 0
 (7 rows)
@@ -915,12 +916,12 @@ ANALYZE td;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT s.a FROM (SELECT DISTINCT x::INT4 AS a FROM td) s ORDER BY 1;
-                                       QUERY PLAN                                        
------------------------------------------------------------------------------------------
- Unique (actual rows=5 loops=1)
-   ->  Result td (actual rows=5 loops=1)
-         ->  Unique (actual rows=5 loops=1)
-               ->  Distinct Index Only Scan using td_x_idx on td (actual rows=5 loops=1)
+                                         QUERY PLAN                                         
+--------------------------------------------------------------------------------------------
+ Unique (actual rows=5.00 loops=1)
+   ->  Result td (actual rows=5.00 loops=1)
+         ->  Unique (actual rows=5.00 loops=1)
+               ->  Distinct Index Only Scan using td_x_idx on td (actual rows=5.00 loops=1)
                      Distinct Keys: td.x
                      Heap Fetches: 0
 (6 rows)
@@ -948,12 +949,12 @@ ANALYZE distinct_collate;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT s.x FROM (SELECT DISTINCT a COLLATE "C" AS x FROM distinct_collate) s ORDER BY 1;
-                                                     QUERY PLAN                                                      
----------------------------------------------------------------------------------------------------------------------
- Unique (actual rows=5 loops=1)
-   ->  Result distinct_collate (actual rows=5 loops=1)
-         ->  Unique (actual rows=5 loops=1)
-               ->  Distinct Index Only Scan using distinct_collate_c_idx on distinct_collate (actual rows=5 loops=1)
+                                                       QUERY PLAN                                                       
+------------------------------------------------------------------------------------------------------------------------
+ Unique (actual rows=5.00 loops=1)
+   ->  Result distinct_collate (actual rows=5.00 loops=1)
+         ->  Unique (actual rows=5.00 loops=1)
+               ->  Distinct Index Only Scan using distinct_collate_c_idx on distinct_collate (actual rows=5.00 loops=1)
                      Distinct Keys: distinct_collate.a
                      Heap Fetches: 0
 (6 rows)
@@ -988,18 +989,18 @@ ANALYZE distinct_inner;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT o.k FROM distinct_outer o, (SELECT DISTINCT a FROM distinct_inner) s ORDER BY 1;
-                                                         QUERY PLAN                                                          
------------------------------------------------------------------------------------------------------------------------------
- Unique (actual rows=2 loops=1)
-   ->  Nested Loop (actual rows=6 loops=1)
-         ->  Unique (actual rows=2 loops=1)
-               ->  Distinct Index Only Scan using distinct_outer_k_idx on distinct_outer o (actual rows=2 loops=1)
+                                                           QUERY PLAN                                                           
+--------------------------------------------------------------------------------------------------------------------------------
+ Unique (actual rows=2.00 loops=1)
+   ->  Nested Loop (actual rows=6.00 loops=1)
+         ->  Unique (actual rows=2.00 loops=1)
+               ->  Distinct Index Only Scan using distinct_outer_k_idx on distinct_outer o (actual rows=2.00 loops=1)
                      Distinct Keys: o.k
                      Heap Fetches: 0
-         ->  Materialize (actual rows=3 loops=2)
-               ->  Subquery Scan on s (actual rows=3 loops=1)
-                     ->  Unique (actual rows=3 loops=1)
-                           ->  Distinct Index Only Scan using distinct_inner_a_idx on distinct_inner (actual rows=3 loops=1)
+         ->  Materialize (actual rows=3.00 loops=2)
+               ->  Subquery Scan on s (actual rows=3.00 loops=1)
+                     ->  Unique (actual rows=3.00 loops=1)
+                           ->  Distinct Index Only Scan using distinct_inner_a_idx on distinct_inner (actual rows=3.00 loops=1)
                                  Distinct Keys: distinct_inner.a
                                  Heap Fetches: 0
 (12 rows)
@@ -1017,20 +1018,20 @@ SELECT DISTINCT o.k FROM distinct_outer o, (SELECT DISTINCT a FROM distinct_inne
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT o.k, s.a FROM distinct_outer o, (SELECT DISTINCT a FROM distinct_inner) s ORDER BY 1, 2;
-                                                      QUERY PLAN                                                       
------------------------------------------------------------------------------------------------------------------------
- Sort (actual rows=6 loops=1)
+                                                         QUERY PLAN                                                         
+----------------------------------------------------------------------------------------------------------------------------
+ Sort (actual rows=6.00 loops=1)
    Sort Key: o.k, distinct_inner.a
    Sort Method: quicksort
-   ->  Nested Loop (actual rows=6 loops=1)
-         ->  Unique (actual rows=2 loops=1)
-               ->  Distinct Index Only Scan using distinct_outer_k_idx on distinct_outer o (actual rows=2 loops=1)
-                     Distinct Keys: o.k
+   ->  Nested Loop (actual rows=6.00 loops=1)
+         ->  Unique (actual rows=3.00 loops=1)
+               ->  Distinct Index Only Scan using distinct_inner_a_idx on distinct_inner (actual rows=3.00 loops=1)
+                     Distinct Keys: distinct_inner.a
                      Heap Fetches: 0
-         ->  Materialize (actual rows=3 loops=2)
-               ->  Unique (actual rows=3 loops=1)
-                     ->  Distinct Index Only Scan using distinct_inner_a_idx on distinct_inner (actual rows=3 loops=1)
-                           Distinct Keys: distinct_inner.a
+         ->  Materialize (actual rows=2.00 loops=3)
+               ->  Unique (actual rows=2.00 loops=1)
+                     ->  Distinct Index Only Scan using distinct_outer_k_idx on distinct_outer o (actual rows=2.00 loops=1)
+                           Distinct Keys: o.k
                            Heap Fetches: 0
 (13 rows)
 
@@ -1051,16 +1052,16 @@ SELECT DISTINCT o.k, s.a FROM distinct_outer o, (SELECT DISTINCT a FROM distinct
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT o.k, s.a FROM distinct_outer o, (SELECT DISTINCT a FROM distinct_inner) s WHERE o.k = s.a ORDER BY 1, 2;
-                                                 QUERY PLAN                                                  
--------------------------------------------------------------------------------------------------------------
- Merge Join (actual rows=2 loops=1)
+                                                   QUERY PLAN                                                   
+----------------------------------------------------------------------------------------------------------------
+ Merge Join (actual rows=2.00 loops=1)
    Merge Cond: (o.k = distinct_inner.a)
-   ->  Unique (actual rows=2 loops=1)
-         ->  Distinct Index Only Scan using distinct_outer_k_idx on distinct_outer o (actual rows=2 loops=1)
+   ->  Unique (actual rows=2.00 loops=1)
+         ->  Distinct Index Only Scan using distinct_outer_k_idx on distinct_outer o (actual rows=2.00 loops=1)
                Distinct Keys: o.k
                Heap Fetches: 0
-   ->  Unique (actual rows=3 loops=1)
-         ->  Distinct Index Only Scan using distinct_inner_a_idx on distinct_inner (actual rows=3 loops=1)
+   ->  Unique (actual rows=3.00 loops=1)
+         ->  Distinct Index Only Scan using distinct_inner_a_idx on distinct_inner (actual rows=3.00 loops=1)
                Distinct Keys: distinct_inner.a
                Heap Fetches: 0
 (10 rows)
@@ -1073,30 +1074,33 @@ SELECT DISTINCT o.k, s.a FROM distinct_outer o, (SELECT DISTINCT a FROM distinct
 (2 rows)
 
 -- Handle propagated uniqkeys from the nullable side of a left join.
+-- YBTODO: Redundant grouping in this query due to GHI #34714
 \set query ':P SELECT DISTINCT o.k, s.a FROM distinct_outer o LEFT JOIN (SELECT DISTINCT a FROM distinct_inner) s ON o.k = s.a AND s.a = 1 ORDER BY 1, 2;'
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT o.k, s.a FROM distinct_outer o LEFT JOIN (SELECT DISTINCT a FROM distinct_inner) s ON o.k = s.a AND s.a = 1 ORDER BY 1, 2;
-                                                       QUERY PLAN                                                        
--------------------------------------------------------------------------------------------------------------------------
- Sort (actual rows=2 loops=1)
+                                                            QUERY PLAN                                                            
+----------------------------------------------------------------------------------------------------------------------------------
+ Sort (actual rows=2.00 loops=1)
    Sort Key: o.k, distinct_inner.a
    Sort Method: quicksort
-   ->  Hash Right Join (actual rows=2 loops=1)
-         Hash Cond: (distinct_inner.a = o.k)
-         ->  Unique (actual rows=1 loops=1)
-               ->  Distinct Index Only Scan using distinct_inner_a_idx on distinct_inner (actual rows=1 loops=1)
-                     Index Cond: (a = 1)
-                     Distinct Keys: distinct_inner.a
-                     Heap Fetches: 0
-         ->  Hash (actual rows=2 loops=1)
-               Buckets: 1024 (originally 1024)  Original Batches: 1
-               ->  Unique (actual rows=2 loops=1)
-                     ->  Distinct Index Only Scan using distinct_outer_k_idx on distinct_outer o (actual rows=2 loops=1)
-                           Distinct Keys: o.k
+   ->  HashAggregate (actual rows=2.00 loops=1)
+         Group Key: o.k, distinct_inner.a
+         ->  Hash Right Join (actual rows=2.00 loops=1)
+               Hash Cond: (distinct_inner.a = o.k)
+               ->  Unique (actual rows=1.00 loops=1)
+                     ->  Distinct Index Only Scan using distinct_inner_a_idx on distinct_inner (actual rows=1.00 loops=1)
+                           Index Cond: (a = 1)
+                           Distinct Keys: distinct_inner.a
                            Heap Fetches: 0
-(16 rows)
+               ->  Hash (actual rows=2.00 loops=1)
+                     Buckets: 1024 (originally 1024)  Original Batches: 1
+                     ->  Unique (actual rows=2.00 loops=1)
+                           ->  Distinct Index Only Scan using distinct_outer_k_idx on distinct_outer o (actual rows=2.00 loops=1)
+                                 Distinct Keys: o.k
+                                 Heap Fetches: 0
+(18 rows)
 
 SELECT DISTINCT o.k, s.a FROM distinct_outer o LEFT JOIN (SELECT DISTINCT a FROM distinct_inner) s ON o.k = s.a AND s.a = 1 ORDER BY 1, 2;
  k | a 
@@ -1111,18 +1115,18 @@ SELECT DISTINCT o.k, s.a FROM distinct_outer o LEFT JOIN (SELECT DISTINCT a FROM
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT s.x FROM (SELECT k FROM distinct_outer UNION SELECT a FROM distinct_inner) s(x) ORDER BY 1;
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- Sort (actual rows=3 loops=1)
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Sort (actual rows=3.00 loops=1)
    Sort Key: distinct_outer.k
    Sort Method: quicksort
-   ->  HashAggregate (actual rows=3 loops=1)
+   ->  HashAggregate (actual rows=3.00 loops=1)
          Group Key: distinct_outer.k
-         ->  HashAggregate (actual rows=3 loops=1)
+         ->  HashAggregate (actual rows=3.00 loops=1)
                Group Key: distinct_outer.k
-               ->  Append (actual rows=2000 loops=1)
-                     ->  Seq Scan on distinct_outer (actual rows=1000 loops=1)
-                     ->  Seq Scan on distinct_inner (actual rows=1000 loops=1)
+               ->  Append (actual rows=2000.00 loops=1)
+                     ->  Seq Scan on distinct_outer (actual rows=1000.00 loops=1)
+                     ->  Seq Scan on distinct_inner (actual rows=1000.00 loops=1)
 (10 rows)
 
 SELECT DISTINCT s.x FROM (SELECT k FROM distinct_outer UNION SELECT a FROM distinct_inner) s(x) ORDER BY 1;
@@ -1151,14 +1155,14 @@ ANALYZE t2;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) /*+ Set(enable_mergejoin off) Set(enable_hashjoin off) Set(enable_material off) */ SELECT DISTINCT t2.pk FROM t1 JOIN t2 ON t1.col_int_key = t2.col_int WHERE t2.pk < 5;
                                          QUERY PLAN                                          
 ---------------------------------------------------------------------------------------------
- Unique (actual rows=2 loops=1)
-   ->  YB Batched Nested Loop Join (actual rows=2 loops=1)
-         Join Filter: (t1.col_int_key = t2.col_int)
+ Unique (actual rows=2.00 loops=1)
+   ->  YB Batched Nested Loop Join (actual rows=2.00 loops=1)
+         Join Filter: (t2.col_int = t1.col_int_key)
          Sort Keys: t2.pk
-         ->  Index Scan using t2_pkey on t2 (actual rows=4 loops=1)
+         ->  Index Scan using t2_pkey on t2 (actual rows=4.00 loops=1)
                Index Cond: (pk < 5)
-         ->  Unique (actual rows=2 loops=1)
-               ->  Distinct Index Scan using t1_pkey on t1 (actual rows=2 loops=1)
+         ->  Unique (actual rows=2.00 loops=1)
+               ->  Distinct Index Scan using t1_pkey on t1 (actual rows=2.00 loops=1)
                      Index Cond: (col_int_key = ANY (ARRAY[t2.col_int, $1, $2, ..., $1023]))
                      Distinct Keys: t1.col_int_key
 (10 rows)

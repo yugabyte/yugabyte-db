@@ -60,9 +60,6 @@ extern int	yb_ash_sample_size;
 typedef bool (*YbAshTrackNestedQueries) (void);
 extern YbAshTrackNestedQueries yb_ash_track_nested_queries;
 
-extern Size YbAshShmemSize(void);
-extern void YbAshShmemInit(void);
-
 extern void YbAshRegister(void);
 extern void YbAshMain(Datum main_arg);
 

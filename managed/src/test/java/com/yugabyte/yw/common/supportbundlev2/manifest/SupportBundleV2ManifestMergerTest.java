@@ -58,9 +58,10 @@ import play.mvc.Http.Status;
  * Selection is exercised against the manifest that actually ships, so a manifest edit that would
  * make the server disagree with the CLI fails here. Expected membership is read back out of the
  * parsed manifest rather than hardcoded, so adding a component to a group is not also a test edit.
- * Only {@link #applicationLogsAndUniverseLogsProduceFullSpecs} and {@link
- * #singleFilesMemberGoesThroughTheFileListBuilder} assert exact argv, since those pin the builder
- * dispatch.
+ * Only {@link #applicationLogsAndUniverseLogsProduceFullSpecs}, {@link
+ * #singleFilesMemberGoesThroughTheFileListBuilder} and {@link
+ * #clusterConfigPassesThroughAndNodeHealthLogsIsAFilesSpec} assert exact argv, since those pin the
+ * builder dispatch.
  */
 public class SupportBundleV2ManifestMergerTest {
 
@@ -79,6 +80,7 @@ public class SupportBundleV2ManifestMergerTest {
           "TabletMeta",
           "TabletReport",
           "NodeAgent",
+          "NodeHealthLogs",
           "CoreFiles",
           "YbcLogs",
           "PrometheusMetrics");
@@ -93,8 +95,8 @@ public class SupportBundleV2ManifestMergerTest {
           "PerfAdvisor",
           "K8sInfo");
 
-  /** Present in every merged request, in the sorted order the merger emits. */
-  private static final List<String> UNCONDITIONAL_TYPES =
+  /** The types the four request flags add, in the sorted order the merger emits. */
+  private static final List<String> SCRIPT_GROUP_TYPES =
       Arrays.asList("BashComponent", "YCQLComponent", "YSQLComponent", "YbAdminComponent");
 
   private static final OffsetDateTime END_DATE =
@@ -197,11 +199,12 @@ public class SupportBundleV2ManifestMergerTest {
 
   @Test
   public void allComponentsSelectedProducesEveryEnabledGroupMember() {
-    SupportBundleCreateSpec merged = merger.mergeIfNeeded(request(ALL_REQUESTED_COMPONENTS));
+    SupportBundleCreateSpec merged =
+        merger.mergeIfNeeded(requestWithScriptGroups(ALL_REQUESTED_COMPONENTS));
 
     assertEquals(enabledMembers("Files"), filesNames(merged));
     assertEquals(List.of("ApplicationLogs"), ybaNames(merged));
-    assertUnconditionalGroups(merged);
+    assertAllScriptGroups(merged);
 
     List<String> components = componentNames(merged);
     assertTrue(
@@ -219,13 +222,14 @@ public class SupportBundleV2ManifestMergerTest {
     assertNoLegacyFilesNames(components);
   }
 
+  /** The CLI sends no spec lists when only globals are selected, so it reaches the fill. */
   @Test
   public void onlyGlobalComponentsSelectedLeavesFilesEmpty() {
     SupportBundleCreateSpec merged = merger.mergeIfNeeded(request(ALL_GLOBAL_COMPONENTS));
 
     assertEquals(List.of("ApplicationLogs"), ybaNames(merged));
     assertTrue(isEmpty(merged.getFilesComponentSpecs()));
-    assertUnconditionalGroups(merged);
+    assertNoScriptGroups(merged);
 
     List<String> components = componentNames(merged);
     assertFalse(components.contains("FilesComponent"));
@@ -242,17 +246,27 @@ public class SupportBundleV2ManifestMergerTest {
   }
 
   /**
-   * ClusterConfig reaches its v1 component; NodeHealthLogs is dropped until support_bundle_utils.sh
-   * has it.
+   * ClusterConfig reaches its v1 component; NodeHealthLogs becomes a Files spec, so v1's collector
+   * doesn't also run. Its argv comes from the generic builder, as the CLI builds it.
    */
   @Test
-  public void clusterConfigPassesThroughAndNodeHealthLogsIsDropped() {
+  public void clusterConfigPassesThroughAndNodeHealthLogsIsAFilesSpec() {
     SupportBundleCreateSpec merged =
         merger.mergeIfNeeded(request(List.of("ClusterConfig", "NodeHealthLogs")));
 
     List<String> components = componentNames(merged);
     assertTrue(components.contains("ClusterConfig"));
+    assertTrue(components.contains("FilesComponent"));
     assertFalse(components.contains("NodeHealthLogs"));
+    assertEquals(List.of("NodeHealthLogs"), filesNames(merged));
+    assertEquals(
+        List.of(
+            "create_node_health_logs_bundle",
+            "--node_home_dir",
+            "",
+            "--remote_tar_path",
+            "/tmp/node-health-logs-${bundleUuid}-${nodeName}.tar.gz"),
+        merged.getFilesComponentSpecs().get(0).getParams());
   }
 
   /** Which globals are v1 collectors comes from the enum and the manifest, not a list in code. */
@@ -268,7 +282,7 @@ public class SupportBundleV2ManifestMergerTest {
                             name,
                             !SupportBundleV2ManifestLoader.YBA_GLOBAL_GROUP.equals(group),
                             SupportBundleV2ManifestLoader.isV1GlobalComponent(shippedSpec, name))));
-    // Node-level names the manifest doesn't script, v2's YBA runner, and a non-component.
+    // A node-level Files member, v2's runners, and a non-component.
     for (String name :
         List.of("NodeHealthLogs", "FilesComponent", "YBAComponent", "NotAComponent")) {
       assertFalse(name, SupportBundleV2ManifestLoader.isV1GlobalComponent(shippedSpec, name));
@@ -288,7 +302,7 @@ public class SupportBundleV2ManifestMergerTest {
 
     assertEquals(filesMembers, filesNames(merged));
     assertTrue(isEmpty(merged.getYbaComponentSpecs()));
-    assertUnconditionalGroups(merged);
+    assertNoScriptGroups(merged);
 
     List<String> components = componentNames(merged);
     assertTrue(components.contains("FilesComponent"));
@@ -306,16 +320,8 @@ public class SupportBundleV2ManifestMergerTest {
     SupportBundleCreateSpec merged =
         merger.mergeIfNeeded(request(List.of("ApplicationLogs", "UniverseLogs")));
 
-    assertEquals(
-        List.of(
-            "BashComponent",
-            "FilesComponent",
-            "YBAComponent",
-            "YCQLComponent",
-            "YSQLComponent",
-            "YbAdminComponent"),
-        componentNames(merged));
-    assertUnconditionalGroups(merged);
+    assertEquals(List.of("FilesComponent", "YBAComponent"), componentNames(merged));
+    assertNoScriptGroups(merged);
 
     assertEquals(1, merged.getFilesComponentSpecs().size());
     FilesComponentSpec universeLogs = merged.getFilesComponentSpecs().get(0);
@@ -371,13 +377,84 @@ public class SupportBundleV2ManifestMergerTest {
   }
 
   @Test
-  public void emptyComponentsLeavesOnlyTheUnconditionalGroups() {
-    SupportBundleCreateSpec merged = merger.mergeIfNeeded(request(List.of()));
+  public void emptyComponentsWithEveryFlagOnLeavesOnlyTheScriptGroups() {
+    SupportBundleCreateSpec merged = merger.mergeIfNeeded(requestWithScriptGroups(List.of()));
 
-    assertUnconditionalGroups(merged);
+    assertAllScriptGroups(merged);
     assertTrue(isEmpty(merged.getFilesComponentSpecs()));
     assertTrue(isEmpty(merged.getYbaComponentSpecs()));
-    assertEquals(UNCONDITIONAL_TYPES, componentNames(merged));
+    assertEquals(SCRIPT_GROUP_TYPES, componentNames(merged));
+  }
+
+  @Test
+  public void emptyComponentsWithoutFlagsLeavesNothing() {
+    SupportBundleCreateSpec merged = merger.mergeIfNeeded(request(List.of()));
+
+    assertNoScriptGroups(merged);
+    assertEquals(List.of(), componentNames(merged));
+  }
+
+  /** Every on/off combination of the four flags: a group comes exactly when its flag is on. */
+  @Test
+  public void eachScriptGroupComesOnlyWithItsFlag() {
+    SupportBundleCreateSpec baseline = merger.mergeIfNeeded(request(ALL_REQUESTED_COMPONENTS));
+    for (int mask = 0; mask < 16; mask++) {
+      boolean bash = (mask & 1) != 0;
+      boolean ysql = (mask & 2) != 0;
+      boolean ycql = (mask & 4) != 0;
+      boolean ybAdmin = (mask & 8) != 0;
+      String combo = String.format("bash=%s ysql=%s ycql=%s ybadmin=%s", bash, ysql, ycql, ybAdmin);
+
+      SupportBundleCreateSpec merged =
+          merger.mergeIfNeeded(
+              withFlags(request(ALL_REQUESTED_COMPONENTS), bash, ysql, ycql, ybAdmin));
+
+      assertEquals(
+          combo,
+          bash ? enabledMembers("Bash") : List.of(),
+          names(merged.getBashComponentSpecs(), BashComponentSpec::getComponentName));
+      assertEquals(
+          combo,
+          ysql ? enabledMembers("YSQL") : List.of(),
+          names(merged.getYsqlComponentSpecs(), YSQLComponentSpec::getComponentName));
+      assertEquals(
+          combo,
+          ycql ? enabledMembers("YCQL") : List.of(),
+          names(merged.getYcqlComponentSpecs(), YCQLComponentSpec::getComponentName));
+      assertEquals(
+          combo,
+          ybAdmin ? enabledMembers("YbAdmin") : List.of(),
+          names(merged.getYbAdminComponentSpecs(), YbAdminComponentSpec::getComponentName));
+      List<String> components = componentNames(merged);
+      assertEquals(combo, bash, components.contains("BashComponent"));
+      assertEquals(combo, ysql, components.contains("YSQLComponent"));
+      assertEquals(combo, ycql, components.contains("YCQLComponent"));
+      assertEquals(combo, ybAdmin, components.contains("YbAdminComponent"));
+      // Nothing else depends on the flags.
+      assertEquals(combo, filesNames(baseline), filesNames(merged));
+      assertEquals(combo, ybaNames(baseline), ybaNames(merged));
+      assertEquals(
+          combo,
+          componentNames(baseline),
+          components.stream().filter(type -> !SCRIPT_GROUP_TYPES.contains(type)).collect(toList()));
+    }
+  }
+
+  /** Omitted and false are the same, and naming a group type doesn't stand in for its flag. */
+  @Test
+  public void omittedAndFalseFlagsBothDropTheGroups() {
+    List<String> named = new ArrayList<>(ALL_REQUESTED_COMPONENTS);
+    named.addAll(SCRIPT_GROUP_TYPES);
+
+    SupportBundleCreateSpec omitted =
+        merger.mergeIfNeeded(withFlags(request(named), null, null, null, null));
+    SupportBundleCreateSpec off =
+        merger.mergeIfNeeded(withFlags(request(named), false, false, false, false));
+
+    assertNoScriptGroups(omitted);
+    assertNoScriptGroups(off);
+    assertEquals(componentNames(omitted), componentNames(off));
+    assertEquals(filesNames(omitted), filesNames(off));
   }
 
   @Test
@@ -406,7 +483,7 @@ public class SupportBundleV2ManifestMergerTest {
     SupportBundleCreateSpec merged = merger.mergeIfNeeded(request(List.of("YBAComponent")));
 
     assertTrue(isEmpty(merged.getYbaComponentSpecs()));
-    assertEquals(UNCONDITIONAL_TYPES, componentNames(merged));
+    assertEquals(List.of(), componentNames(merged));
   }
 
   // -----------------------------------------------------------------------------------------------
@@ -446,6 +523,39 @@ public class SupportBundleV2ManifestMergerTest {
     assertSame(partial, merged);
     assertTrue(isEmpty(merged.getFilesComponentSpecs()));
     assertEquals(List.of("UniverseLogs"), componentNames(merged));
+  }
+
+  /** A request with specs (the CLI's) is used as sent, so the flags neither drop nor add. */
+  @Test
+  public void flagsAreIgnoredWhenTheRequestCarriesSpecs() {
+    SupportBundleCreateSpec bashSpecs =
+        withFlags(request(List.of("BashComponent")), false, false, false, false)
+            .addBashComponentSpecsItem(
+                new BashComponentSpec()
+                    .componentName("collect_data_dir_map")
+                    .scriptPath("bin/support_bundle_utils.sh"));
+
+    SupportBundleCreateSpec mergedBash = merger.mergeIfNeeded(bashSpecs);
+
+    assertSame(bashSpecs, mergedBash);
+    assertEquals(
+        List.of("collect_data_dir_map"),
+        names(mergedBash.getBashComponentSpecs(), BashComponentSpec::getComponentName));
+    assertEquals(List.of("BashComponent"), componentNames(mergedBash));
+
+    SupportBundleCreateSpec filesSpecs =
+        withFlags(request(List.of("FilesComponent")), true, true, true, true)
+            .addFilesComponentSpecsItem(
+                new FilesComponentSpec()
+                    .componentName("UniverseLogs")
+                    .scriptPath("bin/support_bundle_utils.sh")
+                    .params(List.of("create_universe_logs_bundle")));
+
+    SupportBundleCreateSpec mergedFiles = merger.mergeIfNeeded(filesSpecs);
+
+    assertSame(filesSpecs, mergedFiles);
+    assertNoScriptGroups(mergedFiles);
+    assertEquals(List.of("FilesComponent"), componentNames(mergedFiles));
   }
 
   // -----------------------------------------------------------------------------------------------
@@ -582,7 +692,9 @@ public class SupportBundleV2ManifestMergerTest {
     SupportBundleV2ManifestMerger fixtureMerger = mergerForFixture(FIXTURE_MANIFEST);
 
     SupportBundleCreateSpec merged =
-        fixtureMerger.mergeIfNeeded(request(List.of("UniverseLogs", "GFlags", "YbaMetadata")));
+        fixtureMerger.mergeIfNeeded(
+            request(List.of("UniverseLogs", "GFlags", "YbaMetadata"))
+                .customBashScriptsEnabled(true));
 
     assertEquals(List.of("UniverseLogs", "GFlags"), filesNames(merged));
     assertEquals(
@@ -592,7 +704,7 @@ public class SupportBundleV2ManifestMergerTest {
     assertTrue(componentNames(merged).contains("YbaMetadata"));
   }
 
-  /** Named components ignore enabled: false; members added without being named follow it. */
+  /** Named components ignore enabled: false; members a flag adds follow it. */
   @Test
   public void disabledMembersAreDroppedOnlyWhenTheRequestDidNotNameThem() throws Exception {
     String shipped =
@@ -611,7 +723,7 @@ public class SupportBundleV2ManifestMergerTest {
                 "yb_admin_commands"));
 
     SupportBundleCreateSpec merged =
-        disabledMerger.mergeIfNeeded(request(ALL_REQUESTED_COMPONENTS));
+        disabledMerger.mergeIfNeeded(requestWithScriptGroups(ALL_REQUESTED_COMPONENTS));
 
     assertTrue(filesNames(merged).contains("Instance"));
     assertEquals(List.of("ApplicationLogs"), ybaNames(merged));
@@ -628,6 +740,9 @@ public class SupportBundleV2ManifestMergerTest {
     assertEquals(
         membersExcept("YbAdmin", "yb_admin_commands"),
         names(merged.getYbAdminComponentSpecs(), YbAdminComponentSpec::getComponentName));
+    // A flag whose group has no enabled member left adds nothing, not even the type.
+    assertFalse(componentNames(merged).contains("YCQLComponent"));
+    assertFalse(componentNames(merged).contains("YbAdminComponent"));
   }
 
   @Test
@@ -910,7 +1025,8 @@ public class SupportBundleV2ManifestMergerTest {
     // Without a timeoutSecs of its own a query member gets 300 s, not the scripts' 3600 s.
     assertEquals(300L, fixtureMerger.queryTimeoutSecs("ysql_new_queries"));
     assertEquals(60L, fixtureMerger.queryTimeoutSecs("ysql_yugabyte_queries"));
-    SupportBundleCreateSpec merged = fixtureMerger.mergeIfNeeded(request(List.of("YSQLComponent")));
+    SupportBundleCreateSpec merged =
+        fixtureMerger.mergeIfNeeded(request(List.of()).customYsqlQueriesEnabled(true));
     assertTrue(
         names(merged.getYsqlComponentSpecs(), YSQLComponentSpec::getComponentName)
             .contains("ysql_new_queries"));
@@ -960,7 +1076,7 @@ public class SupportBundleV2ManifestMergerTest {
     assertEquals(Optional.empty(), fixtureMerger.ybAdminArgs("ysql_yugabyte_queries"));
     assertEquals(Optional.empty(), fixtureMerger.ybAdminArgs("no_such_yb_admin"));
     SupportBundleCreateSpec merged =
-        fixtureMerger.mergeIfNeeded(request(List.of("YbAdminComponent")));
+        fixtureMerger.mergeIfNeeded(request(List.of()).ybadminCommandsEnabled(true));
     assertEquals(
         tabletArgs,
         merged.getYbAdminComponentSpecs().stream()
@@ -998,6 +1114,19 @@ public class SupportBundleV2ManifestMergerTest {
         .components(componentTypes(componentNames))
         .startDate(START_DATE)
         .endDate(END_DATE);
+  }
+
+  private static SupportBundleCreateSpec requestWithScriptGroups(List<String> componentNames) {
+    return withFlags(request(componentNames), true, true, true, true);
+  }
+
+  private static SupportBundleCreateSpec withFlags(
+      SupportBundleCreateSpec request, Boolean bash, Boolean ysql, Boolean ycql, Boolean ybAdmin) {
+    return request
+        .customBashScriptsEnabled(bash)
+        .customYsqlQueriesEnabled(ysql)
+        .customYcqlQueriesEnabled(ycql)
+        .ybadminCommandsEnabled(ybAdmin);
   }
 
   private static List<SupportBundleComponentType> componentTypes(List<String> componentNames) {
@@ -1055,7 +1184,17 @@ public class SupportBundleV2ManifestMergerTest {
     return result;
   }
 
-  private void assertUnconditionalGroups(SupportBundleCreateSpec merged) {
+  private static void assertNoScriptGroups(SupportBundleCreateSpec merged) {
+    assertTrue(isEmpty(merged.getBashComponentSpecs()));
+    assertTrue(isEmpty(merged.getYsqlComponentSpecs()));
+    assertTrue(isEmpty(merged.getYcqlComponentSpecs()));
+    assertTrue(isEmpty(merged.getYbAdminComponentSpecs()));
+    for (String type : SCRIPT_GROUP_TYPES) {
+      assertFalse(type, componentNames(merged).contains(type));
+    }
+  }
+
+  private void assertAllScriptGroups(SupportBundleCreateSpec merged) {
     assertEquals(
         enabledMembers("Bash"),
         names(merged.getBashComponentSpecs(), BashComponentSpec::getComponentName));
@@ -1068,7 +1207,7 @@ public class SupportBundleV2ManifestMergerTest {
     assertEquals(
         enabledMembers("YbAdmin"),
         names(merged.getYbAdminComponentSpecs(), YbAdminComponentSpec::getComponentName));
-    assertTrue(componentNames(merged).containsAll(UNCONDITIONAL_TYPES));
+    assertTrue(componentNames(merged).containsAll(SCRIPT_GROUP_TYPES));
   }
 
   private void assertNoLegacyFilesNames(List<String> components) {

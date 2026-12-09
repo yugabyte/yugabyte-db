@@ -287,25 +287,29 @@ func (o {{classname}}) MarshalJSON() ([]byte, error) {
 {{/vendorExtensions.x-go-generate-marshal-json}}
 func (o {{classname}}) ToMap() (map[string]interface{}, error) {
 	toSerialize := {{#isArray}}make([]interface{}, len(o.Items)){{/isArray}}{{^isArray}}map[string]interface{}{}{{/isArray}}
-	{{#parent}}
-	{{^isMap}}
+	{{! Yugabyte modification: serialize the parent under the same conditions as the struct
+	    embed at the top of this file. Upstream uses parent, which is unset for an allOf with
+	    no discriminator, and also skips models with isMap set, which these models have. Both
+	    dropped the embedded fields, for example offset and limit of every *PagedQuerySpec. }}
+	{{#parentModel.name}}
 	{{^isArray}}
-	serialized{{parent}}, err{{parent}} := json.Marshal(o.{{parent}})
-	if err{{parent}} != nil {
-		return map[string]interface{}{}, err{{parent}}
+	{{#parentModel}}
+	serialized{{{classname}}}, err{{{classname}}} := json.Marshal(o.{{{classname}}})
+	if err{{{classname}}} != nil {
+		return map[string]interface{}{}, err{{{classname}}}
 	}
-	err{{parent}} = json.Unmarshal([]byte(serialized{{parent}}), &toSerialize)
-	if err{{parent}} != nil {
-		return map[string]interface{}{}, err{{parent}}
+	err{{{classname}}} = json.Unmarshal([]byte(serialized{{{classname}}}), &toSerialize)
+	if err{{{classname}}} != nil {
+		return map[string]interface{}{}, err{{{classname}}}
 	}
+	{{/parentModel}}
 	{{/isArray}}
-	{{/isMap}}
 	{{#isArray}}
 	for i, item := range o.Items {
 		toSerialize[i] = item
 	}
 	{{/isArray}}
-	{{/parent}}
+	{{/parentModel.name}}
 	{{#vars}}
 	{{! if argument is nullable, only serialize it if it is set}}
 	{{#isNullable}}

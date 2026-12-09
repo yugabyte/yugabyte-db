@@ -69,6 +69,9 @@ public class PauseUniverse extends UniverseTaskBase {
       log.error(msg);
       throw new RuntimeException(msg);
     }
+    if (isFirstTry()) {
+      checkNodeInstancesExistForPause(universe);
+    }
     super.createPrecheckTasks(universe);
   }
 

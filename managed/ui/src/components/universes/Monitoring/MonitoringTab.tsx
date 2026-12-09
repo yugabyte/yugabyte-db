@@ -8,7 +8,6 @@ import { YBLoading } from '../../common/indicators';
 import { RegisterYBAToPerfAdvisor } from '../AttachUniverseToPerfAdvisor/RegisterYBAToPerfAdvisor';
 import { usePerfAdvisorRuntimeConfigs } from '../AttachUniverseToPerfAdvisor/usePerfAdvisorRuntimeConfigs';
 import { MetricsContainerWidthContext } from '../../metrics/MetricsContainerWidthContext';
-import { MonitoringMovedTip } from './MonitoringMovedTip';
 import {
   MetricsSubTab,
   MonitoringItem,
@@ -266,14 +265,6 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
             />
           ))}
         </YBTabs>
-        {!isNavCollapsed && (
-          <Box sx={{ marginLeft: '16px' }}>
-            <MonitoringMovedTip
-              showClusterLoadRows={showPaClusterLoad}
-              showDatabasesRow={showPaDatabases}
-            />
-          </Box>
-        )}
       </Box>
 
       <Box ref={contentRef} sx={{ flex: 1, minWidth: 0, ml: 2, pt: 2 }}>

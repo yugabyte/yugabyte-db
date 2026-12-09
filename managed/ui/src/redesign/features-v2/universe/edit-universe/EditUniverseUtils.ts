@@ -12,6 +12,7 @@ import {
   ClusterSpecClusterType,
   NodeDetailsDedicatedTo,
   NodeProxyConfig,
+  PlacementAZ,
   PlacementRegion,
   Universe
 } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
@@ -36,7 +37,7 @@ import { ProxyAdvancedProps } from '../create-universe/steps/advanced-settings/d
 import { getInferredOutageCount, inferResilience } from '../create-universe/CreateUniverseUtils';
 import { NodeAvailabilityProps } from '../create-universe/steps/nodes-availability/dtos';
 import { REPLICATION_FACTOR } from '../create-universe/fields/FieldNames';
-import { AZ_NOT_PREFERRED } from '../create-universe/helpers/constants';
+import { getAzRankGetter, getClusterAzs } from './leaderPreference';
 
 export const getClusterByType = (universeData: Universe, type: ClusterSpecClusterType) => {
   return universeData.spec?.clusters.find((cluster) => cluster.cluster_type === type);
@@ -79,7 +80,7 @@ export const getProviderIcon = (providerCode?: string) => {
 };
 
 export const isKubernetesCluster = (cluster?: ClusterSpec): boolean =>
-  cluster?.placement_spec?.cloud_list?.[0]?.code === CloudType.kubernetes;
+  (cluster?.placement_spec?.cloud_list ?? []).some((cloud) => cloud.code === CloudType.kubernetes);
 
 export const isKubernetesUniverse = (universeData: Universe): boolean => {
   const primaryCluster = getClusterByType(universeData, ClusterSpecClusterType.PRIMARY);
@@ -118,6 +119,12 @@ export function withUniverseResource<T extends object>(permission: T, universeUU
   return { ...permission, onResource: universeUUID };
 }
 
+/** Nodes across every region and AZ of one placement cloud. */
+export const countNodesInCloud = (cloud: ClusterPlacementSpec['cloud_list'][number]): number =>
+  (cloud.region_list ?? [])
+    .flatMap((region) => region.az_list ?? [])
+    .reduce((sum, az) => sum + (az.num_nodes_in_az ?? 0), 0);
+
 export const countRegionsAzsAndNodes = (placementSpec: ClusterPlacementSpec | undefined) => {
   let totalRegions = 0;
   let totalAzs = 0;
@@ -139,9 +146,15 @@ export const countRegionsAzsAndNodes = (placementSpec: ClusterPlacementSpec | un
 
 /** Maps API placement to nodes-availability form `availabilityZones` (by region code). */
 export const placementSpecToAvailabilityZones = (
-  placement: ClusterPlacementSpec
+  placement: ClusterPlacementSpec,
+  /** All AZs of the cluster (geo partitions included); defaults to this placement's own. */
+  clusterAzs?: PlacementAZ[]
 ): NodeAvailabilityProps['availabilityZones'] =>
   placement.cloud_list.reduce<NodeAvailabilityProps['availabilityZones']>((acc, cloud) => {
+    const rankOf = getAzRankGetter(
+      clusterAzs ??
+        placement.cloud_list.flatMap((c) => c.region_list ?? []).flatMap((r) => r.az_list ?? [])
+    );
     cloud.region_list?.forEach((region) => {
       const regionKey = region.code ?? region.uuid ?? '';
       if (!regionKey) return;
@@ -149,7 +162,7 @@ export const placementSpecToAvailabilityZones = (
         name: az.name ?? '',
         uuid: az.uuid ?? `${regionKey}-${index}`,
         nodeCount: az.num_nodes_in_az ?? 0,
-        preffered: az.leader_preference ?? AZ_NOT_PREFERRED
+        preffered: rankOf(az)
       }));
     });
     return acc;
@@ -161,7 +174,7 @@ export const getNodeAvailabilityDefaultsFromClusterPlacement = (
   placement: ClusterPlacementSpec,
   replicationFactorOverride?: number
 ): NodeAvailabilityProps => ({
-  availabilityZones: placementSpecToAvailabilityZones(placement),
+  availabilityZones: placementSpecToAvailabilityZones(placement, getClusterAzs(cluster)),
   useDedicatedNodes: !!cluster.node_spec?.dedicated_nodes,
   [REPLICATION_FACTOR]: replicationFactorOverride ?? cluster.replication_factor ?? 1
 });
@@ -216,9 +229,14 @@ export const getDedicatedCountsForPlacementRegion = (
 };
 
 /** Master nodes in a single AZ from universe node details. */
-export const countNodesInAzByType = (universeData: Universe, azUuid: string | undefined, nodeType: NodeDetailsDedicatedTo) => {
+export const countNodesInAzByType = (
+  universeData: Universe,
+  azUuid: string | undefined,
+  nodeType: NodeDetailsDedicatedTo
+) => {
   if (!azUuid) return 0;
-  return filter(universeData?.info?.node_details_set, { az_uuid: azUuid, dedicated_to: nodeType }).length;
+  return filter(universeData?.info?.node_details_set, { az_uuid: azUuid, dedicated_to: nodeType })
+    .length;
 };
 
 export const getResilientType = (
@@ -445,11 +463,15 @@ export const countMasterAndTServerNodesByPlacementRegion = (
   });
 };
 
-export const getPlacementSpecFromCluster = (cluster: ClusterSpec | ClusterPartitionSpec): ClusterPlacementSpec | null => {
-  if('partitions_spec' in cluster && cluster.partitions_spec) {
-    return cluster.partitions_spec.find((partition) => partition.default_partition)?.placement ?? null;
+export const getPlacementSpecFromCluster = (
+  cluster: ClusterSpec | ClusterPartitionSpec
+): ClusterPlacementSpec | null => {
+  if ('partitions_spec' in cluster && cluster.partitions_spec) {
+    return (
+      cluster.partitions_spec.find((partition) => partition.default_partition)?.placement ?? null
+    );
   }
-  if('placement_spec' in cluster && cluster.placement_spec) {
+  if ('placement_spec' in cluster && cluster.placement_spec) {
     return cluster.placement_spec;
   }
   if ('placement' in cluster && cluster.placement) {
@@ -548,7 +570,11 @@ export function getDedicatedClusterDisplayNodeTotal(
   } else {
     const placement = getPlacementSpecFromCluster(cluster);
     if (placement) {
-      ({ tserver, master } = getDedicatedTserverMasterDisplayCounts(universeData, cluster, placement));
+      ({ tserver, master } = getDedicatedTserverMasterDisplayCounts(
+        universeData,
+        cluster,
+        placement
+      ));
     } else {
       const fromDetails = countMasterAndTServerNodes(universeData, cluster);
       tserver = fromDetails[NodeDetailsDedicatedTo.TSERVER] ?? 0;
@@ -577,6 +603,17 @@ export function useIsUniverseEditActionDisabled() {
   const isUniverseReady = useIsUniverseReady();
   const { isK8OperatorEditBlocked = false } = useEditUniverseContext();
   return !isUniverseReady || isK8OperatorEditBlocked;
+}
+
+/**
+ * Placement edits also need the current provider set's regions: while providerRegions is the
+ * last loaded set (loading or failed after a provider change), Edit Placement would open
+ * without the new provider's regions.
+ */
+export function useIsPlacementEditDisabled() {
+  const isEditActionDisabled = useIsUniverseEditActionDisabled();
+  const { isProviderRegionsStale = false } = useEditUniverseContext();
+  return isEditActionDisabled || isProviderRegionsStale;
 }
 
 export function useK8OperatorEditBlockedTooltip(): string {

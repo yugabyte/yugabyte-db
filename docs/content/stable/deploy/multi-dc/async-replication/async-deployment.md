@@ -112,7 +112,7 @@ When completed, proceed to [Verify replication](#verify-replication).
 
 ## Verify replication
 
-You can verify replication by stopping the workload and comparing row counts (or sample records) between the source and target universes.
+You can verify replication by stopping the workload and comparing row counts (or sample records) between the source and target universes. For a row-level comparison at a single point in time, compare [get_table_hash](../../../../admin/yb-admin/#get-table-hash) output from both universes at the same *read-ht*.
 
 ### Unidirectional replication
 

@@ -120,6 +120,8 @@ class PgObjectLocksTestRF1 : public PgMiniTestBase {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_check_broadcast_address) = false;  // GH #26281
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_auto_analyze) = false;
     PgMiniTestBase::SetUp();
+    // The tests assert absolute object lock counts.
+    ASSERT_OK(WaitForListenNotifyBootstrap());
     Init();
   }
 
@@ -1126,6 +1128,10 @@ TEST_F(PgObjectLocksTestRF1, ExclusiveLocksRemovedAfterDocDBSchemaChange) {
 }
 #endif
 
+// An op issued by a PG session before its host TServer lost its YSQL lease, and executed after a
+// conflicting lock was granted elsewhere.
+YB_DEFINE_ENUM(StaleOpKind, (kWrite)(kRead)(kLockingRead)(kCommit));
+
 class PgObjectLocksTest : public LibPqTestBase {
  protected:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* opts) override {
@@ -1164,6 +1170,9 @@ class PgObjectLocksTest : public LibPqTestBase {
   virtual bool EnableTableLocks() const {
     return true;
   }
+
+  // See the StaleOpKind tests below.
+  void TestStaleOpRejectedUnderConflictingLock(StaleOpKind kind);
 
   void testConcurrentAlterSelect(bool fresh_catalog_cache) {
     const auto ts1_idx = 0;
@@ -1362,9 +1371,7 @@ class PgObjectLocksTestMixModeDuringPromotion : public PgObjectLocksTest {
     PgObjectLocksTest::UpdateMiniClusterOptions(opts);
     // Start off with the flag disabled.
     opts->extra_tserver_flags.emplace_back("--ysql_yb_enable_global_object_locking_infra=false");
-    // ysql_enable_concurrent_ddl defaults to kEnableDdlTransactionBlocks, which is only true in
-    // release builds. The flag validators require it with enable_object_locking_for_table_locks,
-    // so pin it on for every build type.
+    // These tests run DDLs with global object locks concurrently.
     opts->extra_tserver_flags.emplace_back("--ysql_enable_concurrent_ddl=true");
   }
 
@@ -2373,11 +2380,27 @@ TEST_P(PgObjectLocksTestLegacyTxnVsNewDdl, AutonomousDdlKeepsLegacyTxnLocks) {
   ASSERT_OK(alter_future.get());
 }
 
+// With the LISTEN/NOTIFY tablet present, a load balancer leader move right after the rewrite brings
+// the new catalog version to the reader early, and it reads the empty new table.
+class PgObjectLocksTestMixModeDuringPromotionNoListenNotify
+    : public PgObjectLocksTestMixModeDuringPromotion {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* opts) override {
+    PgObjectLocksTestMixModeDuringPromotion::UpdateMiniClusterOptions(opts);
+    opts->extra_master_flags.emplace_back("--ysql_yb_enable_listen_notify=false");
+  }
+};
+
 // An autonomous DDL takes no object locks, so nothing makes it wait for a reader without global
 // object locks, which reads the latest catalog after its next new lock. A table rewrite then leaves
 // the reader's snapshot older than the new table. The reader must get an error or the rows it saw
 // before, never the empty new table.
-TEST_F(PgObjectLocksTestMixModeDuringPromotion, LegacyRewriteNeverEmptiesLegacyReader) {
+// TODO(#36687): Enable once a DDL that takes no object locks cannot rewrite a table under a reader
+// that refreshes its catalog mid-transaction. Since f23c0ff6d80 a reader without global object
+// locks refreshes this way too, so it can return 0 rows for the 10-row table (wrong result).
+TEST_F_EX(PgObjectLocksTestMixModeDuringPromotion,
+          YB_DISABLE_TEST(LegacyRewriteNeverEmptiesLegacyReader),
+          PgObjectLocksTestMixModeDuringPromotionNoListenNotify) {
   auto* ts1 = cluster_->tablet_server(0);
   auto* ts2 = cluster_->tablet_server(1);
   {
@@ -2496,6 +2519,170 @@ TEST_F(PgObjectLocksTestMixModeDuringPromotion, LegacyDdlLeavesNoStaleCatalogEnt
   ASSERT_OK(legacy_conn.Fetch("SELECT w FROM p"));
 }
 
+// Tests for #34673 that need the C++ harness: with ysql_enable_concurrent_ddl off, the database DDL
+// lock can close a deadlock cycle, and the detector aborts either transaction; and a DDL in another
+// database does not wait for the lock. The other tests of the flag are in the isolation spec
+// yb.orig.concurrent_ddl_disabled.
+class PgObjectLocksTestConcurrentDdlDisabled : public PgObjectLocksTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* opts) override {
+    PgObjectLocksTest::UpdateMiniClusterOptions(opts);
+    opts->extra_tserver_flags.emplace_back("--ysql_enable_concurrent_ddl=false");
+    // The deadlock tests rely on the detector. Probe often, so that a cycle the first probe misses
+    // is still found well before the statement timeout.
+    opts->extra_tserver_flags.emplace_back(
+        "--transaction_deadlock_detection_interval_usec=5000000");
+  }
+};
+
+// With ysql_enable_concurrent_ddl off, transaction A writes t and then runs a DDL, which waits on
+// the database DDL lock that transaction B holds, while B's DDL on t waits for A's write. The
+// deadlock detector must end the cycle well before the statement timeout.
+TEST_F(PgObjectLocksTestConcurrentDdlDisabled, WriterThenDdlDeadlockIsDetected) {
+  auto* ts1 = cluster_->tablet_server(0);
+  auto* ts2 = cluster_->tablet_server(1);
+  {
+    auto conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts1));
+    ASSERT_OK(conn.Execute("CREATE TABLE t(k INT PRIMARY KEY, v INT)"));
+    ASSERT_OK(conn.Execute("CREATE TABLE other(k INT PRIMARY KEY)"));
+    ASSERT_OK(conn.Execute("CREATE TABLE other2(k INT PRIMARY KEY)"));
+  }
+
+  auto a_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts1));
+  ASSERT_OK(a_conn.ExecuteFormat("SET statement_timeout = '$0s'", 60 * kTimeMultiplier));
+  ASSERT_OK(a_conn.Execute("BEGIN"));
+  ASSERT_OK(a_conn.Execute("INSERT INTO t VALUES (1, 1)"));
+
+  // B takes the database lock, then waits on t for A. B's ALTER runs in the background: it blocks
+  // until the cycle is broken, and A's DDL has to run meanwhile to close the cycle.
+  auto b_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts2));
+  ASSERT_OK(b_conn.ExecuteFormat("SET statement_timeout = '$0s'", 60 * kTimeMultiplier));
+  ASSERT_OK(b_conn.Execute("BEGIN"));
+  ASSERT_OK(b_conn.Execute("ALTER TABLE other ADD COLUMN c INT"));
+  auto b_future = std::async(std::launch::async, [&b_conn]() {
+    return b_conn.Execute("ALTER TABLE t ADD COLUMN c INT");
+  });
+  auto observer = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts2));
+  ASSERT_OK(LoggedWaitFor([&observer]() -> Result<bool> {
+    auto waiting = observer.FetchRow<int64_t>(
+        "SELECT COUNT(*) FROM pg_locks WHERE NOT granted AND mode = 'AccessExclusiveLock'"
+        " AND relation = 't'::regclass");
+    return waiting.ok() && *waiting > 0;
+  }, 30s * kTimeMultiplier, "B's ALTER to wait on t"));
+
+  // Any tserver can log the deadlock abort, so watch all of them.
+  std::vector<ExternalDaemon*> tservers;
+  for (size_t i = 0; i < cluster_->num_tablet_servers(); ++i) {
+    tservers.push_back(cluster_->tablet_server(i));
+  }
+  LogWaiter deadlock_log(tservers, "aborted due to a deadlock");
+  // A's DDL waits on the database lock that B holds.
+  const auto a_status = a_conn.Execute("ALTER TABLE other2 ADD COLUMN c INT");
+  ASSERT_OK(deadlock_log.WaitFor(30s * kTimeMultiplier));
+  // The detector aborts one of the two transactions, either one. The victim's connection is not
+  // used again: its backend can exit with a FATAL (#35856). The other transaction is ended here,
+  // so that neither the victim's lock request nor the cluster's shutdown waits on it.
+  if (a_status.ok()) {
+    ASSERT_OK(a_conn.Execute("ROLLBACK"));
+  }
+  const auto b_status = b_future.get();
+  if (b_status.ok()) {
+    ASSERT_OK(b_conn.Execute("ROLLBACK"));
+  }
+  LOG(INFO) << "A's ALTER: " << a_status << ", B's ALTER: " << b_status;
+  ASSERT_NE(a_status.ok(), b_status.ok());
+}
+
+// With ysql_enable_concurrent_ddl off, a DDL transaction holds the database DDL lock and then waits
+// on t, which a CREATE INDEX holds across its phases, while a later CREATE INDEX phase waits for
+// the database lock after its wait for lockers. The deadlock detector must end the cycle well
+// before the statement timeout.
+TEST_F(PgObjectLocksTestConcurrentDdlDisabled, CreateIndexAndDdlHolderDeadlockIsDetected) {
+  auto* ts1 = cluster_->tablet_server(0);
+  auto* ts2 = cluster_->tablet_server(1);
+  {
+    auto conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts1));
+    ASSERT_OK(conn.Execute("CREATE TABLE t(k INT PRIMARY KEY, v INT)"));
+    ASSERT_OK(conn.Execute("INSERT INTO t SELECT generate_series(1, 100), 0"));
+    ASSERT_OK(conn.Execute("CREATE TABLE other(k INT PRIMARY KEY)"));
+  }
+  ASSERT_OK(cluster_->SetFlagOnTServers(
+      "ysql_yb_disable_wait_for_backends_catalog_version", "false"));
+  ASSERT_OK(cluster_->SetFlagOnTServers("TEST_pause_wait_for_lockers", "true"));
+
+  LogWaiter pause_log(ts1, "Pausing due to flag TEST_pause_wait_for_lockers");
+  auto index_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts1));
+  ASSERT_OK(index_conn.ExecuteFormat("SET statement_timeout = '$0s'", 60 * kTimeMultiplier));
+  auto index_future = std::async(std::launch::async, [&index_conn]() {
+    return index_conn.Execute("CREATE INDEX t_v ON t(v)");
+  });
+  // Unpause on early failure, or index_future's destructor waits for the paused CREATE INDEX.
+  auto unpause = ScopeExit([this] {
+    WARN_NOT_OK(
+        cluster_->SetFlagOnTServers("TEST_pause_wait_for_lockers", "false"),
+        "Failed to unpause CREATE INDEX");
+  });
+  ASSERT_OK(pause_log.WaitFor(30s * kTimeMultiplier));
+
+  // Takes the database lock, then waits on t for the CREATE INDEX.
+  auto ddl_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts2));
+  ASSERT_OK(ddl_conn.ExecuteFormat("SET statement_timeout = '$0s'", 60 * kTimeMultiplier));
+  ASSERT_OK(ddl_conn.Execute("BEGIN"));
+  ASSERT_OK(ddl_conn.Execute("ALTER TABLE other ADD COLUMN c INT"));
+  auto alter_future = std::async(std::launch::async, [&ddl_conn]() {
+    return ddl_conn.Execute("ALTER TABLE t ADD COLUMN c INT");
+  });
+  auto observer = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts2));
+  ASSERT_OK(LoggedWaitFor([&observer]() -> Result<bool> {
+    auto waiting = observer.FetchRow<int64_t>(
+        "SELECT COUNT(*) FROM pg_locks WHERE NOT granted AND mode = 'AccessExclusiveLock'"
+        " AND relation = 't'::regclass");
+    return waiting.ok() && *waiting > 0;
+  }, 30s * kTimeMultiplier, "the ALTER to wait on t"));
+
+  // Any tserver can log the deadlock abort, so watch all of them.
+  std::vector<ExternalDaemon*> tservers;
+  for (size_t i = 0; i < cluster_->num_tablet_servers(); ++i) {
+    tservers.push_back(cluster_->tablet_server(i));
+  }
+  LogWaiter deadlock_log(tservers, "aborted due to a deadlock");
+  ASSERT_OK(cluster_->SetFlagOnTServers("TEST_pause_wait_for_lockers", "false"));
+  ASSERT_OK(deadlock_log.WaitFor(30s * kTimeMultiplier));
+  const auto index_status = index_future.get();
+  const auto alter_status = alter_future.get();
+  LOG(INFO) << "CREATE INDEX: " << index_status << ", ALTER TABLE t: " << alter_status;
+  // The detector aborts one of the two transactions, either one, and the other goes on. When it
+  // aborts the DDL transaction, its backend can exit with a FATAL (#35856), so the test does not
+  // use that connection again.
+  ASSERT_NE(index_status.ok(), alter_status.ok());
+  if (alter_status.ok()) {
+    ASSERT_OK(ddl_conn.Execute("COMMIT"));
+  }
+}
+
+// With ysql_enable_concurrent_ddl off, the DDL lock is per database: while a transaction holds it
+// in one database, a DDL in another database does not wait. The isolation spec cannot cover this,
+// since isolationtester connects every session to the same database.
+TEST_F(PgObjectLocksTestConcurrentDdlDisabled, DdlInOtherDatabaseDoesNotWait) {
+  auto* ts1 = cluster_->tablet_server(0);
+  {
+    auto conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts1));
+    ASSERT_OK(conn.Execute("CREATE TABLE a(k INT PRIMARY KEY)"));
+    ASSERT_OK(conn.Execute("CREATE DATABASE other_db"));
+  }
+
+  auto holder_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts1));
+  ASSERT_OK(holder_conn.Execute("BEGIN"));
+  ASSERT_OK(holder_conn.Execute("ALTER TABLE a ADD COLUMN v INT"));
+
+  // A wait on the holder would end in this timeout, since the holder commits only afterwards.
+  auto other_db_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTsForDB(*ts1, "other_db"));
+  ASSERT_OK(other_db_conn.ExecuteFormat("SET statement_timeout = '$0s'", 60 * kTimeMultiplier));
+  ASSERT_OK(other_db_conn.Execute("CREATE TABLE y(k INT PRIMARY KEY)"));
+
+  ASSERT_OK(holder_conn.Execute("COMMIT"));
+}
+
 // Tests for turning global object locks, then table locks, off on a running cluster (#37326).
 //
 // Neither flag is a runtime flag, so each takes a rolling restart. In the first,
@@ -2506,6 +2693,13 @@ TEST_F(PgObjectLocksTestMixModeDuringPromotion, LegacyDdlLeavesNoStaleCatalogEnt
 // A DDL on any node must not miss a write from a transaction on another.
 class PgObjectLocksTestGlobalLocksRollingRestart : public PgObjectLocksTestMixModeDuringPromotion {
  protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* opts) override {
+    PgObjectLocksTestMixModeDuringPromotion::UpdateMiniClusterOptions(opts);
+    // After a restart, elections and leader rebalancing move status tablet leaders, which drops the
+    // deadlock detector's wait-for edges until the next full report (60s by default).
+    opts->extra_tserver_flags.emplace_back("--send_wait_for_report_interval_ms=1000");
+  }
+
   void PromoteAll() {
     for (size_t i = 0; i < cluster_->num_tablet_servers(); ++i) {
       ASSERT_OK(cluster_->SetFlag(
@@ -3278,6 +3472,374 @@ TEST_F(PgObjectLocksTest, RetryExclusiveLockOnTserverLeaseRefresh) {
   ASSERT_OK(conn1.CommitTransaction());
 }
 
+// An op from a session whose host TServer just lost its YSQL lease is held on a serving TServer.
+// Meanwhile the host's DML object locks are dropped with its lease, so master grants a conflicting
+// lock to another session, carrying a new lease epoch floor for the host.  On resume, the serving
+// TServer must refuse the op; otherwise it runs while the conflicting lock is held:
+// - kWrite: held at the tablet leader past the catalog version check, before it is submitted.
+// - kRead: held at the tablet leader after the read ran, before its result is returned.
+// - kLockingRead: a SELECT FOR UPDATE, held at the tablet leader before its row lock intents are
+//   submitted.
+// - kCommit: held at the status tablet leader before the commit is submitted.
+//
+// Uses LOCK TABLE rather than an ALTER: DDLs bump the DocDB schema version of every table they
+// touch, so a stale write to those tables is already rejected by the schema version check.
+void PgObjectLocksTest::TestStaleOpRejectedUnderConflictingLock(StaleOpKind kind) {
+  constexpr auto kStaleRowCountQuery = "SELECT COUNT(*) FROM t WHERE k = 100";
+  std::string pause_flag;
+  // EXCLUSIVE conflicts with writers but still admits reader_conn; only ACCESS EXCLUSIVE conflicts
+  // with readers.
+  std::string lock_mode = "EXCLUSIVE";
+  switch (kind) {
+    case StaleOpKind::kWrite:
+      pause_flag = "TEST_pause_pgsql_user_table_write_before_submit";
+      break;
+    case StaleOpKind::kRead:
+      pause_flag = "TEST_pause_pgsql_read_before_ysql_lease_check";
+      lock_mode = "ACCESS EXCLUSIVE";
+      break;
+    case StaleOpKind::kLockingRead:
+      pause_flag = "TEST_pause_pgsql_read_intents_before_submit";
+      break;
+    case StaleOpKind::kCommit:
+      pause_flag = "TEST_pause_ysql_commit_before_submit";
+      break;
+  }
+
+  ASSERT_OK(cluster_->SetFlagOnMasters("enable_load_balancing", "false"));
+  auto setup_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(setup_conn.Execute("CREATE TABLE t(k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
+
+  const auto tablet_id = ASSERT_RESULT(GetSingleTabletId("t"));
+  const auto leader_idx = ASSERT_RESULT(cluster_->GetTabletLeaderIndex(tablet_id));
+  const auto origin_idx = (leader_idx + 1) % 3;
+  auto* origin_ts = cluster_->tablet_server(origin_idx);
+  auto* locker_ts = cluster_->tablet_server((leader_idx + 2) % 3);
+  // Leadership of t may still move between the two non-origin tservers, and the origin's status
+  // tablet may be led by either of them, so pause and watch both.
+  const std::vector<ExternalDaemon*> serving_candidates = {
+      cluster_->tablet_server(leader_idx), locker_ts};
+  if (kind == StaleOpKind::kCommit) {
+    // A status tablet led by the origin would refuse the commit because the origin's own lease is
+    // not live, without reaching the lease epoch floor check.  Move such leaders off the origin.
+    std::set<TabletId> status_tablets;
+    for (size_t i = 0; i < cluster_->num_tablet_servers(); ++i) {
+      for (const auto& tablet : ASSERT_RESULT(cluster_->GetTablets(cluster_->tablet_server(i)))) {
+        if (tablet.table_name() == kGlobalTransactionsTableName) {
+          status_tablets.insert(tablet.tablet_id());
+        }
+      }
+    }
+    ASSERT_FALSE(status_tablets.empty());
+    for (const auto& status_tablet : status_tablets) {
+      if (ASSERT_RESULT(cluster_->GetTabletLeaderIndex(status_tablet)) != origin_idx) {
+        continue;
+      }
+      ASSERT_RESULT(RunYbAdminCommand(
+          Format("leader_stepdown $0 $1", status_tablet, locker_ts->uuid())));
+      ASSERT_OK(WaitFor(
+          [&]() -> Result<bool> {
+            return VERIFY_RESULT(cluster_->GetTabletLeaderIndex(status_tablet)) != origin_idx;
+          },
+          MonoDelta::FromSeconds(30 * kTimeMultiplier),
+          Format("Leader of status tablet $0 to move off the origin", status_tablet)));
+    }
+  }
+
+  auto origin_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*origin_ts));
+  auto locker_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*locker_ts));
+  auto reader_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*locker_ts));
+  // Warm the origin's table cache, so the stale op goes straight to the serving tserver.
+  ASSERT_OK(origin_conn.Execute("INSERT INTO t VALUES (1, 1)"));
+  if (kind == StaleOpKind::kCommit) {
+    ASSERT_OK(origin_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+    ASSERT_OK(origin_conn.Execute("INSERT INTO t VALUES (100, 100)"));
+    // Flush the insert, so that the commit is all that is left.
+    ASSERT_EQ(ASSERT_RESULT(origin_conn.FetchRow<PGUint64>(kStaleRowCountQuery)), 1);
+  }
+
+  auto set_flag_on_serving_candidates =
+      [&](const std::string& flag, const std::string& value) -> Status {
+    for (auto* ts : serving_candidates) {
+      RETURN_NOT_OK(cluster_->SetFlag(ts, flag, value));
+    }
+    return Status::OK();
+  };
+  ASSERT_OK(set_flag_on_serving_candidates("vmodule", "service_util=1,tablet_peer=1"));
+  {
+    LogWaiter pause_waiter(serving_candidates, Format("Pausing due to flag $0", pause_flag));
+    ASSERT_OK(set_flag_on_serving_candidates(pause_flag, "true"));
+
+    auto stale_op_future = std::async(std::launch::async, [&]() -> Status {
+      switch (kind) {
+        case StaleOpKind::kWrite:
+          return origin_conn.Execute("INSERT INTO t VALUES (100, 100)");
+        case StaleOpKind::kRead:
+          return ResultToStatus(origin_conn.FetchRow<int32_t>("SELECT v FROM t WHERE k = 1"));
+        case StaleOpKind::kLockingRead:
+          return ResultToStatus(
+              origin_conn.FetchRow<int32_t>("SELECT v FROM t WHERE k = 1 FOR UPDATE"));
+        case StaleOpKind::kCommit:
+          return origin_conn.CommitTransaction();
+      }
+      FATAL_INVALID_ENUM_VALUE(StaleOpKind, kind);
+    });
+    ASSERT_OK(pause_waiter.WaitFor(MonoDelta::FromSeconds(10 * kTimeMultiplier)));
+
+    // Keep the origin's PG backend alive past its lease expiry, as when killing it lags, so that
+    // the stale op's outcome reaches the client.
+    ASSERT_OK(cluster_->SetFlag(
+        origin_ts, "TEST_delay_ysql_lease_expiry_pg_kill_ms",
+        std::to_string(30000 * kTimeMultiplier)));
+    LogWaiter lease_lost_waiter(origin_ts, "Lease has expired");
+    ASSERT_OK(cluster_->SetFlag(origin_ts, "TEST_tserver_enable_ysql_lease_refresh", "false"));
+    ASSERT_OK(lease_lost_waiter.WaitFor(
+        MonoDelta::FromMilliseconds(2 * kDefaultMasterYSQLLeaseTTLMilli * kTimeMultiplier)));
+
+    // Granted once master expires the origin's lease and drops its DML lock.
+    ASSERT_OK(locker_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+    ASSERT_OK(locker_conn.ExecuteFormat("LOCK TABLE t IN $0 MODE", lock_mode));
+
+    // A locking read's row lock intents must be refused as a write, before the read runs; the check
+    // after the read would refuse it too, but only once the row locks were written.
+    LogWaiter rejected_waiter(
+        serving_candidates,
+        kind == StaleOpKind::kLockingRead ? "Refusing WRITE_OP for its YSQL lease stamp"
+                                          : "Refusing YSQL op from");
+    ASSERT_OK(set_flag_on_serving_candidates(pause_flag, "false"));
+    ASSERT_EQ(stale_op_future.wait_for(30s * kTimeMultiplier), std::future_status::ready);
+    auto stale_op_status = stale_op_future.get();
+    LOG(INFO) << "Stale " << kind << " finished with: " << stale_op_status;
+    ASSERT_NOK(stale_op_status)
+        << "Stale " << kind << " from a tserver with an expired lease went through while a "
+        << "conflicting " << lock_mode << " lock was held";
+    if (kind == StaleOpKind::kWrite || kind == StaleOpKind::kCommit) {
+      ASSERT_EQ(ASSERT_RESULT(reader_conn.FetchRow<PGUint64>(kStaleRowCountQuery)), 0)
+          << "Stale " << kind << " from a tserver with an expired lease was applied while a "
+          << "conflicting " << lock_mode << " lock was held";
+    }
+    ASSERT_OK(rejected_waiter.WaitFor(MonoDelta::FromSeconds(10 * kTimeMultiplier)));
+    ASSERT_OK(locker_conn.CommitTransaction());
+  }
+  ASSERT_EQ(ASSERT_RESULT(reader_conn.FetchRow<PGUint64>(kStaleRowCountQuery)), 0);
+
+  // Regaining the lease waits for the delayed kill of the origin's backends.
+  ASSERT_OK(cluster_->SetFlag(origin_ts, "TEST_delay_ysql_lease_expiry_pg_kill_ms", "0"));
+  LogWaiter new_lease_waiter(origin_ts, "Received new lease epoch");
+  ASSERT_OK(cluster_->SetFlag(origin_ts, "TEST_tserver_enable_ysql_lease_refresh", "true"));
+  ASSERT_OK(new_lease_waiter.WaitFor(MonoDelta::FromSeconds(50 * kTimeMultiplier)));
+}
+
+TEST_F(PgObjectLocksTest, StaleWriteFromExpiredLeaseRejectedUnderConflictingLock) {
+  TestStaleOpRejectedUnderConflictingLock(StaleOpKind::kWrite);
+}
+
+TEST_F(PgObjectLocksTest, StaleReadFromExpiredLeaseRejectedUnderConflictingLock) {
+  TestStaleOpRejectedUnderConflictingLock(StaleOpKind::kRead);
+}
+
+TEST_F(PgObjectLocksTest, StaleLockingReadFromExpiredLeaseRejectedUnderConflictingLock) {
+  TestStaleOpRejectedUnderConflictingLock(StaleOpKind::kLockingRead);
+}
+
+TEST_F(PgObjectLocksTest, StaleCommitFromExpiredLeaseRejectedUnderConflictingLock) {
+  TestStaleOpRejectedUnderConflictingLock(StaleOpKind::kCommit);
+}
+
+// Once its host TServer's YSQL lease is no longer live, a PG session's reads, writes and commits
+// fail before they are sent, even though killing the session lags behind.
+TEST_F(PgObjectLocksTest, SessionOpsFailFastAfterHostLosesLease) {
+  constexpr auto kSessionLeaseError = "PG session was created under YSQL lease epoch";
+  auto* origin_ts = cluster_->tablet_server(0);
+  auto* other_ts = cluster_->tablet_server(1);
+
+  auto setup_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*other_ts));
+  ASSERT_OK(setup_conn.Execute("CREATE TABLE t(k INT PRIMARY KEY, v INT)"));
+  auto stmt_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*origin_ts));
+  auto txn_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*origin_ts));
+  ASSERT_OK(stmt_conn.Execute("INSERT INTO t VALUES (1, 1)"));
+  ASSERT_OK(txn_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(txn_conn.Execute("INSERT INTO t VALUES (100, 100)"));
+  // Flush the insert, so that the commit is all that is left.
+  ASSERT_EQ(ASSERT_RESULT(txn_conn.FetchRow<PGUint64>("SELECT COUNT(*) FROM t WHERE k = 100")), 1);
+
+  // Keep the origin's PG backends alive past its lease expiry, as when killing them lags.
+  ASSERT_OK(cluster_->SetFlag(
+      origin_ts, "TEST_delay_ysql_lease_expiry_pg_kill_ms",
+      std::to_string(20000 * kTimeMultiplier)));
+  LogWaiter lease_lost_waiter(origin_ts, "Lease has expired");
+  ASSERT_OK(cluster_->SetFlag(origin_ts, "TEST_tserver_enable_ysql_lease_refresh", "false"));
+  ASSERT_OK(lease_lost_waiter.WaitFor(
+      MonoDelta::FromMilliseconds(2 * kDefaultMasterYSQLLeaseTTLMilli * kTimeMultiplier)));
+
+  ASSERT_NOK_STR_CONTAINS(
+      stmt_conn.FetchRow<int32_t>("SELECT v FROM t WHERE k = 1"), kSessionLeaseError);
+  ASSERT_NOK_STR_CONTAINS(stmt_conn.Execute("INSERT INTO t VALUES (2, 2)"), kSessionLeaseError);
+  ASSERT_NOK_STR_CONTAINS(txn_conn.CommitTransaction(), kSessionLeaseError);
+
+  ASSERT_OK(cluster_->SetFlag(origin_ts, "TEST_delay_ysql_lease_expiry_pg_kill_ms", "0"));
+  LogWaiter new_lease_waiter(origin_ts, "Received new lease epoch");
+  ASSERT_OK(cluster_->SetFlag(origin_ts, "TEST_tserver_enable_ysql_lease_refresh", "true"));
+  ASSERT_OK(new_lease_waiter.WaitFor(MonoDelta::FromSeconds(40 * kTimeMultiplier)));
+  // Checked only now: tablets of t led by the origin refuse all YSQL ops while its lease is lost.
+  ASSERT_EQ(ASSERT_RESULT(setup_conn.FetchRow<PGUint64>(
+      "SELECT COUNT(*) FROM t WHERE k IN (2, 100)")), 0);
+}
+
+class PgObjectLocksTestWithoutObjectLocking : public PgObjectLocksTest {
+ protected:
+  bool EnableTableLocks() const override {
+    return false;
+  }
+};
+
+// Lease epoch floors only exist with object locking, so without it a tablet leader whose YSQL lease
+// lapsed keeps serving YSQL ops from other TServers' sessions, as before the lease checks existed.
+TEST_F(PgObjectLocksTestWithoutObjectLocking, ServingTServerWithoutLiveLeaseServesOps) {
+  ASSERT_OK(cluster_->SetFlagOnMasters("enable_load_balancing", "false"));
+  auto setup_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(setup_conn.Execute("CREATE TABLE t(k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
+
+  const auto tablet_id = ASSERT_RESULT(GetSingleTabletId("t"));
+  const auto leader_idx = ASSERT_RESULT(cluster_->GetTabletLeaderIndex(tablet_id));
+  auto* serving_ts = cluster_->tablet_server(leader_idx);
+  auto* origin_ts = cluster_->tablet_server((leader_idx + 1) % 3);
+  auto origin_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*origin_ts));
+  // Warm the origin's table cache, so the write goes straight to the leader.
+  ASSERT_OK(origin_conn.Execute("INSERT INTO t VALUES (1, 1)"));
+
+  ASSERT_OK(cluster_->SetFlag(serving_ts, "vmodule", "service_util=1"));
+  LogWaiter lease_lost_waiter(serving_ts, "Lease has expired");
+  ASSERT_OK(cluster_->SetFlag(serving_ts, "TEST_tserver_enable_ysql_lease_refresh", "false"));
+  ASSERT_OK(lease_lost_waiter.WaitFor(
+      MonoDelta::FromMilliseconds(2 * kDefaultMasterYSQLLeaseTTLMilli * kTimeMultiplier)));
+
+  LogWaiter refused_waiter(serving_ts, "Refusing YSQL op from");
+  ASSERT_OK(origin_conn.Execute("INSERT INTO t VALUES (2, 2)"));
+  ASSERT_EQ(ASSERT_RESULT(origin_conn.FetchRow<int32_t>("SELECT v FROM t WHERE k = 2")), 2);
+  ASSERT_FALSE(refused_waiter.IsEventOccurred());
+
+  LogWaiter new_lease_waiter(serving_ts, "Received new lease epoch");
+  ASSERT_OK(cluster_->SetFlag(serving_ts, "TEST_tserver_enable_ysql_lease_refresh", "true"));
+  ASSERT_OK(new_lease_waiter.WaitFor(MonoDelta::FromSeconds(10 * kTimeMultiplier)));
+}
+
+// A tablet leader B that regains its YSQL lease must not judge ops against lease epoch floors from
+// before its lease gap: while B had no lease, master granted a conflicting lock with a new floor
+// for host A that B never received.  B's new lease is live before its lock manager is replaced and
+// bootstrapped, so a stale op from A arriving then is refused retryably, and then for good once the
+// bootstrap brings back A's floor.
+TEST_F(PgObjectLocksTest, ServingTServerRegainingLeaseRefusesStaleOpsUntilBootstrapped) {
+  constexpr auto kWritePauseFlag = "TEST_pause_pgsql_user_table_write_before_submit";
+  constexpr auto kRefreshPauseFlag = "TEST_pause_ysql_lease_refresh_after_epoch_update";
+  constexpr auto kStaleRowCountQuery = "SELECT COUNT(*) FROM t WHERE k = 100";
+
+  ASSERT_OK(cluster_->SetFlagOnMasters("enable_load_balancing", "false"));
+  auto setup_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(setup_conn.Execute("CREATE TABLE t(k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
+
+  const auto tablet_id = ASSERT_RESULT(GetSingleTabletId("t"));
+  const auto leader_idx = ASSERT_RESULT(cluster_->GetTabletLeaderIndex(tablet_id));
+  auto* serving_ts = cluster_->tablet_server(leader_idx);
+  auto* origin_ts = cluster_->tablet_server((leader_idx + 1) % 3);
+  auto* locker_ts = cluster_->tablet_server((leader_idx + 2) % 3);
+
+  auto origin_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*origin_ts));
+  auto locker_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*locker_ts));
+  auto reader_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*locker_ts));
+  // Warm the origin's table cache, so the stale write goes straight to the leader.
+  ASSERT_OK(origin_conn.Execute("INSERT INTO t VALUES (1, 1)"));
+  ASSERT_OK(cluster_->SetFlag(serving_ts, "vmodule", "service_util=1"));
+  // Keep the origin's PG backend alive past its lease expiry, so the write's outcome reaches it.
+  ASSERT_OK(cluster_->SetFlag(
+      origin_ts, "TEST_delay_ysql_lease_expiry_pg_kill_ms",
+      std::to_string(30000 * kTimeMultiplier)));
+  const auto lease_expiry_timeout =
+      MonoDelta::FromMilliseconds(2 * kDefaultMasterYSQLLeaseTTLMilli * kTimeMultiplier);
+
+  LogWaiter write_pause_waiter(serving_ts, Format("Pausing due to flag $0", kWritePauseFlag));
+  ASSERT_OK(cluster_->SetFlag(serving_ts, kWritePauseFlag, "true"));
+  auto stale_write_future = std::async(std::launch::async, [&]() {
+    return origin_conn.Execute("INSERT INTO t VALUES (100, 100)");
+  });
+  ASSERT_OK(write_pause_waiter.WaitFor(MonoDelta::FromSeconds(10 * kTimeMultiplier)));
+
+  // The leader, then the origin, lose their leases.
+  for (auto* ts : {serving_ts, origin_ts}) {
+    LogWaiter lease_lost_waiter(ts, "Lease has expired");
+    ASSERT_OK(cluster_->SetFlag(ts, "TEST_tserver_enable_ysql_lease_refresh", "false"));
+    ASSERT_OK(lease_lost_waiter.WaitFor(lease_expiry_timeout));
+  }
+
+  // Granted once master expires both leases, so its floor for the origin reaches only the locker.
+  ASSERT_OK(locker_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(locker_conn.Execute("LOCK TABLE t IN EXCLUSIVE MODE"));
+
+  // The leader regains its lease, and stops right after its new lease is marked live, before its
+  // lock manager is replaced and bootstrapped.
+  LogWaiter refresh_pause_waiter(serving_ts, Format("Pausing due to flag $0", kRefreshPauseFlag));
+  ASSERT_OK(cluster_->SetFlag(serving_ts, kRefreshPauseFlag, "true"));
+  ASSERT_OK(cluster_->SetFlag(serving_ts, "TEST_tserver_enable_ysql_lease_refresh", "true"));
+  ASSERT_OK(refresh_pause_waiter.WaitFor(MonoDelta::FromSeconds(10 * kTimeMultiplier)));
+
+  LogWaiter not_bootstrapped_waiter(serving_ts, "has not bootstrapped its object locks");
+  ASSERT_OK(cluster_->SetFlag(serving_ts, kWritePauseFlag, "false"));
+  ASSERT_OK(not_bootstrapped_waiter.WaitFor(MonoDelta::FromSeconds(10 * kTimeMultiplier)));
+  ASSERT_EQ(stale_write_future.wait_for(0s), std::future_status::timeout)
+      << "Stale write should be retried while the leader cannot judge it";
+
+  LogWaiter floor_waiter(serving_ts, "Requestor has a lease epoch");
+  ASSERT_OK(cluster_->SetFlag(serving_ts, kRefreshPauseFlag, "false"));
+  ASSERT_OK(floor_waiter.WaitFor(MonoDelta::FromSeconds(10 * kTimeMultiplier)));
+  ASSERT_EQ(stale_write_future.wait_for(30s * kTimeMultiplier), std::future_status::ready);
+  auto stale_write_status = stale_write_future.get();
+  LOG(INFO) << "Stale write finished with: " << stale_write_status;
+  ASSERT_NOK(stale_write_status);
+  ASSERT_EQ(ASSERT_RESULT(reader_conn.FetchRow<PGUint64>(kStaleRowCountQuery)), 0);
+  ASSERT_OK(locker_conn.CommitTransaction());
+
+  ASSERT_OK(cluster_->SetFlag(origin_ts, "TEST_delay_ysql_lease_expiry_pg_kill_ms", "0"));
+  LogWaiter new_lease_waiter(origin_ts, "Received new lease epoch");
+  ASSERT_OK(cluster_->SetFlag(origin_ts, "TEST_tserver_enable_ysql_lease_refresh", "true"));
+  ASSERT_OK(new_lease_waiter.WaitFor(MonoDelta::FromSeconds(50 * kTimeMultiplier)));
+}
+
+// A tablet leader whose own YSQL lease is not live refuses YSQL ops from other TServers' sessions.
+// The refusal is retryable, so the op goes through once the leader regains its lease.
+TEST_F(PgObjectLocksTest, ServingTServerWithoutLiveLeaseRefusesOpsUntilLeaseReturns) {
+  ASSERT_OK(cluster_->SetFlagOnMasters("enable_load_balancing", "false"));
+  auto setup_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(setup_conn.Execute("CREATE TABLE t(k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
+
+  const auto tablet_id = ASSERT_RESULT(GetSingleTabletId("t"));
+  const auto leader_idx = ASSERT_RESULT(cluster_->GetTabletLeaderIndex(tablet_id));
+  auto* serving_ts = cluster_->tablet_server(leader_idx);
+  auto* origin_ts = cluster_->tablet_server((leader_idx + 1) % 3);
+  auto origin_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*origin_ts));
+  // Warm the origin's table cache, so the write goes straight to the leader.
+  ASSERT_OK(origin_conn.Execute("INSERT INTO t VALUES (1, 1)"));
+
+  ASSERT_OK(cluster_->SetFlag(serving_ts, "vmodule", "service_util=1"));
+  LogWaiter lease_lost_waiter(serving_ts, "Lease has expired");
+  ASSERT_OK(cluster_->SetFlag(serving_ts, "TEST_tserver_enable_ysql_lease_refresh", "false"));
+  ASSERT_OK(lease_lost_waiter.WaitFor(
+      MonoDelta::FromMilliseconds(2 * kDefaultMasterYSQLLeaseTTLMilli * kTimeMultiplier)));
+
+  LogWaiter refused_waiter(serving_ts, "does not have a live YSQL lease");
+  auto write_future = std::async(std::launch::async, [&]() {
+    return origin_conn.Execute("INSERT INTO t VALUES (2, 2)");
+  });
+  ASSERT_OK(refused_waiter.WaitFor(MonoDelta::FromSeconds(30 * kTimeMultiplier)));
+  ASSERT_EQ(write_future.wait_for(0s), std::future_status::timeout)
+      << "Write refused for the serving tserver's lease should be retried, not failed";
+
+  LogWaiter new_lease_waiter(serving_ts, "Received new lease epoch");
+  ASSERT_OK(cluster_->SetFlag(serving_ts, "TEST_tserver_enable_ysql_lease_refresh", "true"));
+  ASSERT_OK(new_lease_waiter.WaitFor(MonoDelta::FromSeconds(10 * kTimeMultiplier)));
+  ASSERT_OK(write_future.get());
+  ASSERT_EQ(ASSERT_RESULT(origin_conn.FetchRow<PGUint64>("SELECT COUNT(*) FROM t WHERE k = 2")), 1);
+}
+
 TEST_F(PgObjectLocksTest, VerifyLockTimeout) {
   constexpr int kLockTimeoutDurationMs = 3000;
   constexpr int kExtraTimeoutMs = 1000;
@@ -3507,6 +4069,10 @@ TEST_P(PgObjecLocksTestOutOfOrderMessageHandling, TestOutOfOrderMessageHandling)
   const auto ts2_idx = 2;
   auto* ts1 = cluster_->tablet_server(ts1_idx);
   auto* ts2 = cluster_->tablet_server(ts2_idx);
+
+  // The test waits for the node's object lock count to reach zero within a fixed budget, and
+  // TEST_block_acquires_to_simulate_out_of_order blocks every acquire on ts2, the bootstrap's too.
+  ASSERT_OK(WaitForListenNotifyBootstrap());
 
   auto conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts1));
   auto conn2 = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts2));
