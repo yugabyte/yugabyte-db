@@ -960,6 +960,11 @@ YbAshSetClientAddr(void)
 
 	if (YbHasConnMgrLogicalClientAddr())
 	{
+		/*
+		 * Ysql Connection Manager doesn't support IPv6 clients yet. IPv6 is
+		 * still parsed, as pg_stat_activity and inet_client_addr() do for the
+		 * same address, so that ASH needs no change once it does.
+		 */
 		if (inet_pton(AF_INET, yb_ycm_internal_client_addr,
 					  addr.client_addr) == 1)
 			addr.addr_family = AF_INET;
