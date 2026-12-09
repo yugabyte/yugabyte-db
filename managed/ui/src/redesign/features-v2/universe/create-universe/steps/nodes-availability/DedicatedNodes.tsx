@@ -1,4 +1,5 @@
 import { useContext } from 'react';
+import { useRuntimeConfigValues } from '@app/redesign/features-v2/universe/create-universe/helpers/utils';
 import { useFormContext } from 'react-hook-form';
 import { Trans, useTranslation } from 'react-i18next';
 import { StyledProps } from '@material-ui/core';
@@ -9,7 +10,6 @@ import { getNodeCount } from '../../CreateUniverseUtils';
 import { CreateUniverseContext, CreateUniverseContextMethods } from '../../CreateUniverseContext';
 import { REPLICATION_FACTOR, AVAILABILITY_ZONES_BY_PROVIDER } from '../../fields/FieldNames';
 import {
-  ENABLE_MULTI_PROVIDER_CREATE,
   includesKubernetesCloud,
   isMultiProvider
 } from '../../helpers/providerConfigurations';
@@ -67,8 +67,9 @@ export const DedicatedNode = ({ noAccordion }: { noAccordion?: boolean }) => {
     | AvailabilityZonesByProvider
     | undefined;
   const useDedicatedNodes = watch('useDedicatedNodes');
+  const { enableMultiProviderUi } = useRuntimeConfigValues();
   const multiPlacement =
-    ENABLE_MULTI_PROVIDER_CREATE && isMultiProvider(generalSettings);
+    enableMultiProviderUi && isMultiProvider(generalSettings);
   const nodeCount = multiPlacement
     ? getNodeCountFromByProvider(byProvider)
     : getNodeCount(availabilityZones);

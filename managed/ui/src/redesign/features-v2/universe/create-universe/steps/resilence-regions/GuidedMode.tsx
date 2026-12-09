@@ -1,4 +1,5 @@
 import { useContext, useState } from 'react';
+import { useRuntimeConfigValues } from '@app/redesign/features-v2/universe/create-universe/helpers/utils';
 import { Trans, useTranslation } from 'react-i18next';
 import { useFormContext } from 'react-hook-form';
 import pluralize from 'pluralize';
@@ -11,7 +12,6 @@ import { ResilienceRequirementCard } from './ResilienceRequirementCard';
 import { CreateUniverseContext, CreateUniverseContextMethods } from '../../CreateUniverseContext';
 import { CloudType } from '@app/redesign/helpers/dtos';
 import {
-  ENABLE_MULTI_PROVIDER_CREATE,
   getPrimaryProvider,
   isMultiProvider
 } from '../../helpers/providerConfigurations';
@@ -126,7 +126,8 @@ export const GuidedMode = () => {
   const isK8s =
     generalSettings?.cloud === CloudType.kubernetes ||
     getPrimaryProvider(generalSettings)?.code === CloudType.kubernetes;
-  const multiProvider = ENABLE_MULTI_PROVIDER_CREATE && isMultiProvider(generalSettings);
+  const { enableMultiProviderUi } = useRuntimeConfigValues();
+  const multiProvider = enableMultiProviderUi && isMultiProvider(generalSettings);
   const resilienceFactor = watch(RESILIENCE_FACTOR);
   const faultToleranceType = watch(FAULT_TOLERANCE_TYPE);
   const isNone = faultToleranceType === FaultToleranceType.NONE;

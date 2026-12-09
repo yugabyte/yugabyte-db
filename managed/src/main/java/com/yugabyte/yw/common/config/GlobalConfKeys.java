@@ -2216,6 +2216,15 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + " or storage config that already has it set keeps working regardless.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> enableMultiProviderUi =
+      new ConfKeyInfo<>(
+          "yb.ui.feature_flags.enable_multi_provider_ui",
+          ScopeType.GLOBAL,
+          "Enable Multi-Provider Universe Creation UI",
+          "Shows the multi-provider selection and per-provider placement and hardware steps in the"
+              + " create universe wizard. Display only; the universe API is unaffected.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Boolean> enableS3BackupProxy =
       new ConfKeyInfo<>(
           "yb.ui.feature_flags.enable_s3_backup_proxy",

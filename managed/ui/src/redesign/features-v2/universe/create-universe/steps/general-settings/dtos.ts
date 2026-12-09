@@ -32,6 +32,6 @@ export interface GeneralSettingsProps {
    * `string[]` when Span is on (max 3, one config per code).
    */
   [CLOUD]: string | string[];
-  /** Multi-provider General UI mode (ignored when ENABLE_MULTI_PROVIDER_CREATE is false). */
+  /** Multi-provider General UI mode (ignored when yb.ui.feature_flags.enable_multi_provider_ui is off). */
   [SPAN_ACROSS_PROVIDERS]?: boolean;
 }

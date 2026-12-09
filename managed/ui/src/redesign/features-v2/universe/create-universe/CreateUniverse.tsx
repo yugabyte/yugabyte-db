@@ -7,6 +7,7 @@
  * http://github.com/YugaByte/yugabyte-db/blob/master/licenses/POLYFORM-FREE-TRIAL-LICENSE-1.0.0.txt
  */
 
+import { useRuntimeConfigValues } from '@app/redesign/features-v2/universe/create-universe/helpers/utils';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 import { useMethods } from 'react-use';
@@ -42,7 +43,6 @@ import YBLogo from '../../../assets/yb_logo.svg';
 import Close from '../../../assets/close rounded.svg';
 import { CircularProgress } from '@material-ui/core';
 import {
-  ENABLE_MULTI_PROVIDER_CREATE,
   getPrimaryProvider,
   isMultiProvider
 } from './helpers/providerConfigurations';
@@ -111,9 +111,10 @@ export function CreateUniverse() {
   const isK8s =
     generalSettings?.cloud === CloudType.kubernetes ||
     getPrimaryProvider(generalSettings)?.code === CloudType.kubernetes;
+  const { enableMultiProviderUi } = useRuntimeConfigValues();
   const multiHardwareIncomplete =
     activeStep === CreateUniverseSteps.INSTANCE &&
-    ENABLE_MULTI_PROVIDER_CREATE &&
+    enableMultiProviderUi &&
     isMultiProvider(generalSettings) &&
     !areAllProvidersInstanceConfigured(
       generalSettings?.providerConfigurations ?? [],

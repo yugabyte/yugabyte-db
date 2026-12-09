@@ -1,4 +1,5 @@
 import { useContext } from 'react';
+import { useRuntimeConfigValues } from '@app/redesign/features-v2/universe/create-universe/helpers/utils';
 import { mui } from '@yugabyte-ui-library/core';
 import { useFormContext } from 'react-hook-form';
 import { NodeAvailabilityProps } from './dtos';
@@ -7,7 +8,6 @@ import { useTranslation } from 'react-i18next';
 import { CreateUniverseContext, CreateUniverseContextMethods } from '../../CreateUniverseContext';
 import { CloudType } from '@app/redesign/helpers/dtos';
 import {
-  ENABLE_MULTI_PROVIDER_CREATE,
   getPrimaryProvider,
   getProviderConfigurations,
   isMultiProvider
@@ -46,8 +46,9 @@ export const TotalNodeCount = () => {
   const isK8s =
     generalSettings?.cloud === CloudType.kubernetes ||
     getPrimaryProvider(generalSettings)?.code === CloudType.kubernetes;
+  const { enableMultiProviderUi } = useRuntimeConfigValues();
   const multiPlacement =
-    ENABLE_MULTI_PROVIDER_CREATE && isMultiProvider(generalSettings);
+    enableMultiProviderUi && isMultiProvider(generalSettings);
   const providers = getProviderConfigurations(generalSettings);
 
   const { watch } = useFormContext<NodeAvailabilityProps>();
