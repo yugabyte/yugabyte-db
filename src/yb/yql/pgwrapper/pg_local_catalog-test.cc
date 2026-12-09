@@ -2198,9 +2198,16 @@ TEST_F(PgLocalCatalogApplyTest, GapReturnedWhenFromMismatch) {
 TEST_F(PgLocalCatalogApplyTest, ReseedTriggersRebootstrap) {
   const auto p = ASSERT_RESULT(CatchUp());
   ASSERT_TRUE(p.valid());
+  const auto bootstraps_before = CopyCounter(METRIC_local_catalog_bootstraps);
   ASSERT_OK(PushToCopy(
       OpId::Min(), OpId::Min(), /* reseed_required= */ true, /* leader_term= */ 1));
-  ASSERT_OK(WaitForCopyState(CopyState::kBootstrapping));
+  // Wait for the bootstrap counter rather than the kBootstrapping state: the reseed worker can
+  // finish rebootstrap before WaitForCopyState starts, in which case the state is already kOpen.
+  ASSERT_OK(WaitFor(
+      [this, bootstraps_before] {
+        return CopyCounter(METRIC_local_catalog_bootstraps) > bootstraps_before;
+      },
+      30s * kTimeMultiplier, "Reseed triggers rebootstrap"));
   ASSERT_OK(WaitForCopyState(CopyState::kOpen));
   const auto after = Copy().applied_op_id();
   ASSERT_TRUE(after.valid());
@@ -2376,10 +2383,11 @@ TEST_F(PgLocalCatalogApplyTest, OverlappingPushesAreIdempotent) {
   });
 
   // Thread 1: push with from=P, to=next. Passes the position check then pauses.
+  Status result1, result2;
   TestThreadHolder thread_holder;
-  thread_holder.AddThreadFunctor([this, p, next] {
+  thread_holder.AddThreadFunctor([this, p, next, &result1] {
     auto resp = PushToCopy(p, next);
-    LOG_IF(WARNING, !resp.ok()) << "Push 1 error (expected): " << resp.status();
+    result1 = resp.ok() ? Status::OK() : resp.status();
   });
   ASSERT_OK(WaitFor(
       [&paused] { return paused.size() >= 1; },
@@ -2387,9 +2395,9 @@ TEST_F(PgLocalCatalogApplyTest, OverlappingPushesAreIdempotent) {
 
   // Thread 2: same batch, still passes from==P (P unchanged), also pauses.
   TestThreadHolder thread_holder2;
-  thread_holder2.AddThreadFunctor([this, p, next] {
+  thread_holder2.AddThreadFunctor([this, p, next, &result2] {
     auto resp = PushToCopy(p, next);
-    LOG_IF(WARNING, !resp.ok()) << "Push 2 error (expected): " << resp.status();
+    result2 = resp.ok() ? Status::OK() : resp.status();
   });
   ASSERT_OK(WaitFor(
       [&paused] { return paused.size() >= 2; },
@@ -2402,6 +2410,10 @@ TEST_F(PgLocalCatalogApplyTest, OverlappingPushesAreIdempotent) {
   thread_holder.JoinAll();
   thread_holder2.JoinAll();
 
+  ASSERT_NE(result1.ok(), result2.ok())
+      << "Expected exactly one push to succeed; result1=" << result1 << " result2=" << result2;
+  const Status& bad = result1.ok() ? result2 : result1;
+  ASSERT_TRUE(bad.IsServiceUnavailable()) << bad;
   ASSERT_EQ(Copy().applied_op_id(), next);
 }
 
