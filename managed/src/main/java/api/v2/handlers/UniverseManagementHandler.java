@@ -84,6 +84,7 @@ import com.yugabyte.yw.common.kms.util.EncryptionAtRestUtil;
 import com.yugabyte.yw.common.metrics.MetricService;
 import com.yugabyte.yw.common.operator.utils.KubernetesEnvironmentVariables;
 import com.yugabyte.yw.common.operator.utils.OperatorUtils;
+import com.yugabyte.yw.common.operator.utils.UniverseImporter;
 import com.yugabyte.yw.common.rbac.PermissionInfo.Action;
 import com.yugabyte.yw.common.rbac.PermissionInfo.ResourceType;
 import com.yugabyte.yw.common.rbac.RoleBindingUtil;
@@ -386,11 +387,9 @@ public class UniverseManagementHandler extends ApiControllerUtils {
                 () ->
                     new PlatformServiceException(
                         INTERNAL_SERVER_ERROR, "Cannot find primary cluster in db"));
-    boolean isRREdited =
+    boolean isRRListed =
         universeEditSpec.getClusters().stream()
-            .filter(c -> !c.getUuid().equals(primaryV2Cluster.getUuid()))
-            .findAny()
-            .isPresent();
+            .anyMatch(c -> !c.getUuid().equals(primaryV2Cluster.getUuid()));
     boolean isPrimaryEdited =
         universeEditSpec.getClusters().stream()
             .anyMatch(c -> c.getUuid().equals(primaryV2Cluster.getUuid()));
@@ -445,6 +444,17 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     if (oldGeoPartitioned) {
       checkOldGeoPartitionedConversionAllowed(dbUniverse, v1Params);
     }
+    // dbUniverse.getUniverseDetails() was the MapStruct @MappingTarget above, so it already holds
+    // the request. Compare and validate against the stored universe instead.
+    Universe storedUniverse = Universe.getOrBadRequest(dbUniverse.getUniverseUUID());
+    // Universe-wide settings such as networking_spec.assign_public_ip reach the read replica's
+    // intent without the read replica being listed in clusters. Configure it anyway, or its nodes
+    // keep the old setting while its stored intent says the new one.
+    boolean isRREdited =
+        isRRListed
+            || v1Params.getReadOnlyClusters().stream()
+                .anyMatch(
+                    c -> UniverseCRUDHandler.areNodeSettingsChanged(v1Params, storedUniverse, c));
 
     // edit universe with v1 spec
     v1Params.clusterOperation = UniverseConfigureTaskParams.ClusterOperationType.EDIT;
@@ -481,9 +491,6 @@ public class UniverseManagementHandler extends ApiControllerUtils {
       PlacementInfoUtil.validateNoZoneDuplicates(
           v1Params.getReadOnlyClusters().get(0).getOverallPlacement());
     }
-    // dbUniverse.getUniverseDetails() was the MapStruct @MappingTarget above, so it already holds
-    // the request. Validate against the snapshot taken before that mapping.
-    Universe storedUniverse = Universe.getOrBadRequest(dbUniverse.getUniverseUUID());
     universeCRUDHandler.checkCanEdit(customer, storedUniverse);
     universeCRUDHandler.checkTaskParamsForUpdate(storedUniverse, customer, v1Params, false);
 
@@ -1016,7 +1023,6 @@ public class UniverseManagementHandler extends ApiControllerUtils {
         platformPaths, releaseManager, swamperHelper, configHelper, ysqlQueryExecutor, confGetter);
   }
 
-  @Transactional
   public void deleteAttachDetachMetadata(Request request, UUID customerUUID, UUID universeUUID)
       throws IOException {
     checkAttachDetachEnabled();
@@ -1029,25 +1035,11 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     validateUniverseVersionForAttachDetach(dbVersion);
 
     // Delete metadata is allowed if universe is detached, or if this YBA instance is not the
-    // universe owner (i.e. universe is attached elsewhere)
+    // universe owner (i.e. universe is attached elsewhere). The ownership check queries the
+    // universe over YSQL, so it runs before the transaction.
     if (universe.getUniverseDetails().universeDetached
         || !Util.isUniverseOwner(universe, configHelper, ysqlQueryExecutor, confGetter)) {
-      List<Schedule> schedules =
-          Schedule.getAllSchedulesByOwnerUUIDAndType(
-              universe.getUniverseUUID(), TaskType.CreateBackup);
-
-      for (Schedule schedule : schedules) {
-        log.info("Deleting schedule: {}... of universe: {}", schedule, universeUUID);
-        schedule.delete();
-      }
-
-      List<NodeInstance> nodeInstances = NodeInstance.listByUniverse(universe.getUniverseUUID());
-      for (NodeInstance nodeInstance : nodeInstances) {
-        log.info("Deleting node instance: {}", nodeInstance);
-        nodeInstance.delete();
-      }
-      Universe.delete(universe.getUniverseUUID());
-      metricService.markSourceRemoved(customer.getUuid(), universe.getUniverseUUID());
+      deleteUniverseMetadata(customer, universe);
     } else {
       throw new PlatformServiceException(
           BAD_REQUEST,
@@ -1057,7 +1049,29 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     }
   }
 
+  /** Deletes the universe with its backup schedules and node instances, all or nothing. */
   @Transactional
+  private void deleteUniverseMetadata(Customer customer, Universe universe) {
+    UUID universeUUID = universe.getUniverseUUID();
+    List<Schedule> schedules =
+        Schedule.getAllSchedulesByOwnerUUIDAndType(universeUUID, TaskType.CreateBackup);
+    for (Schedule schedule : schedules) {
+      log.info("Deleting schedule: {}... of universe: {}", schedule, universeUUID);
+      schedule.delete();
+    }
+
+    List<NodeInstance> nodeInstances = NodeInstance.listByUniverse(universeUUID);
+    for (NodeInstance nodeInstance : nodeInstances) {
+      log.info("Deleting node instance: {}", nodeInstance);
+      nodeInstance.delete();
+    }
+    Universe.delete(universeUUID);
+    metricService.markSourceRemoved(customer.getUuid(), universeUUID);
+  }
+
+  // Not @Transactional: the owner check and the owner update are YSQL calls to the universe, which
+  // must not run while a YBA DB transaction is open, and a YBA DB rollback can't undo them anyway.
+  // Each Universe.saveDetails below commits on its own.
   public void rollbackDetachUniverse(
       Request request, UUID customerUUID, UUID universeUUID, Boolean isForceRollback)
       throws IOException {
@@ -1397,6 +1411,10 @@ public class UniverseManagementHandler extends ApiControllerUtils {
                   + " operator.",
               kmsConfig.getKeyProvider()));
     }
+
+    // Throws for a per-AZ gflags entry the operator can't resolve by AZ code. Checking here keeps
+    // it from failing the import halfway through.
+    UniverseImporter.getPerAZGFlagsByAzCode(universe);
     log.info("Universe {} precheck for operator import success", universe.getName());
   }
 

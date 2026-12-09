@@ -845,6 +845,16 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "Controls the max time for server to finish locally bootstrapping",
           ConfDataType.DurationType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Duration> waitForServerReadyStallTimeout =
+      new ConfKeyInfo<>(
+          "yb.checks.wait_for_server_ready.stall_timeout",
+          ScopeType.UNIVERSE,
+          "Wait for server ready stall timeout",
+          "Fail waiting for the server to be ready if neither the number of running tablets has"
+              + " reached a new high nor the number of tablets not running a new low for this"
+              + " long. Zero disables the check, leaving only the timeout.",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Long> checkMemoryTimeoutSecs =
       new ConfKeyInfo<>(
           "yb.dbmem.checks.timeout",
@@ -1680,6 +1690,26 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
               + " uncapped.",
           ConfDataType.IntegerType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> otelCollectorFastDisable =
+      new ConfKeyInfo<>(
+          "yb.universe.otel_collector_fast_disable",
+          ScopeType.UNIVERSE,
+          "Fast disable of OpenTelemetry Collector",
+          "On a universe with the OpenTelemetry Collector installed: if true, turning off all"
+              + " telemetry export stops the collector without reinstalling its package. If false,"
+              + " YBA runs the full collector install on every node to stop it.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Boolean> otelCollectorStopRootUnit =
+      new ConfKeyInfo<>(
+          "yb.universe.otel_collector_stop_root_unit",
+          ScopeType.UNIVERSE,
+          "Stop root-level OpenTelemetry Collector unit",
+          "If true, node agent stops and disables a root-level otel-collector unit that runs the"
+              + " YBA collector, on each collector install or disable. If false, node agent does"
+              + " not touch the root-level unit.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<String> masterLogsAdditionalDropPatterns =
       new ConfKeyInfo<>(
           "yb.universe.telemetry.master_logs_additional_drop_patterns",

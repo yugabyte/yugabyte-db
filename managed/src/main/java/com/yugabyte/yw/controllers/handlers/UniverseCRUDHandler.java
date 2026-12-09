@@ -256,11 +256,7 @@ public class UniverseCRUDHandler {
                 != currentCluster.userIntent.enableExposingService
             || ManagedLoadBalancerUtil.isChanged(currentCluster, cluster);
 
-    boolean nodeSettingsChanges =
-        isAwsArnChanged(cluster, currentCluster)
-            || areCommunicationPortsChanged(taskParams, universe)
-            || currentCluster.userIntent.assignPublicIP != cluster.userIntent.assignPublicIP
-            || imageBundleChanged(currentCluster, cluster);
+    boolean nodeSettingsChanges = areNodeSettingsChanged(taskParams, universe, cluster);
 
     for (NodeDetails node : nodesInCluster) {
       if (node.state == NodeState.ToBeAdded || node.state == NodeState.ToBeRemoved) {
@@ -295,17 +291,77 @@ public class UniverseCRUDHandler {
     return result;
   }
 
-  private static boolean imageBundleChanged(Cluster currentCluster, Cluster cluster) {
-    return !getProviderToBundleMap(cluster.userIntent)
-        .equals(getProviderToBundleMap(currentCluster.userIntent));
+  /**
+   * Settings that can only be applied to a cluster by replacing its nodes: the cluster-wide ones,
+   * plus the per-provider ones for every provider in both the old and new cluster states.
+   */
+  public static boolean areNodeSettingsChanged(
+      UniverseDefinitionTaskParams taskParams, Universe universe, Cluster cluster) {
+    Cluster currentCluster = universe.getCluster(cluster.uuid);
+    if (areClusterNodeSettingsChanged(taskParams, universe, cluster, currentCluster)) {
+      return true;
+    }
+    Set<UUID> providerUUIDs = new HashSet<>(cluster.userIntent.getAllProviderUUIDs());
+    providerUUIDs.retainAll(currentCluster.userIntent.getAllProviderUUIDs());
+    for (UUID providerUUID : providerUUIDs) {
+      if (areProviderNodeSettingsChanged(
+          cluster, currentCluster, Provider.getOrBadRequest(providerUUID))) {
+        return true;
+      }
+    }
+    return false;
   }
 
-  private static Map<UUID, UUID> getProviderToBundleMap(UserIntent userIntent) {
-    Map<UUID, UUID> result = new HashMap<>();
-    for (UUID providerUUID : userIntent.getAllProviderUUIDs()) {
-      result.put(providerUUID, userIntent.getImageBundleUUIDForProvider(providerUUID));
+  /**
+   * Checks whether there are some changes in settings, that could be only applied by fully
+   * replacing node. This doesn't contain fields like instance type, because there is an alternative
+   * to FULL_MOVE for those fields.
+   */
+  public static boolean areNodeSettingsChanged(
+      UniverseDefinitionTaskParams taskParams,
+      Universe universe,
+      Cluster cluster,
+      Cluster currentCluster,
+      Provider provider) {
+    return areClusterNodeSettingsChanged(taskParams, universe, cluster, currentCluster)
+        || areProviderNodeSettingsChanged(cluster, currentCluster, provider);
+  }
+
+  private static boolean areClusterNodeSettingsChanged(
+      UniverseDefinitionTaskParams taskParams,
+      Universe universe,
+      Cluster cluster,
+      Cluster currentCluster) {
+    if (areCommunicationPortsChanged(taskParams, universe)) {
+      LOG.debug(
+          "communicationPorts has changed from {} to {}",
+          universe.getUniverseDetails().communicationPorts,
+          taskParams.communicationPorts);
+      return true;
     }
-    return result;
+    if (currentCluster.userIntent.assignPublicIP != cluster.userIntent.assignPublicIP) {
+      LOG.debug(
+          "assignPublicIP has changed from {} to {}",
+          currentCluster.userIntent.assignPublicIP,
+          cluster.userIntent.assignPublicIP);
+      return true;
+    }
+    return false;
+  }
+
+  private static boolean areProviderNodeSettingsChanged(
+      Cluster cluster, Cluster currentCluster, Provider provider) {
+    if (isAwsArnChanged(cluster, currentCluster, provider)) {
+      return true;
+    }
+    UUID currentBundle =
+        currentCluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid());
+    UUID newBundle = cluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid());
+    if (!Objects.equals(currentBundle, newBundle)) {
+      LOG.debug("imageBundleUUID has changed from {} to {}", currentBundle, newBundle);
+      return true;
+    }
+    return false;
   }
 
   private static boolean isProviderSpecificationsChanged(Cluster cluster, Cluster currentCluster) {
@@ -400,16 +456,6 @@ public class UniverseCRUDHandler {
       }
     }
     return true;
-  }
-
-  public static boolean isAwsArnChanged(Cluster cluster, Cluster currentCluster) {
-    for (UUID providerUUID : cluster.userIntent.getAllProviderUUIDs()) {
-      Provider provider = Provider.getOrBadRequest(providerUUID);
-      if (isAwsArnChanged(cluster, currentCluster, provider)) {
-        return true;
-      }
-    }
-    return false;
   }
 
   public static boolean isAwsArnChanged(
@@ -1577,6 +1623,9 @@ public class UniverseCRUDHandler {
   public UUID update(Customer customer, Universe u, UniverseDefinitionTaskParams taskParams) {
     checkCanEdit(customer, u);
     checkTaskParamsForUpdate(u, customer, taskParams, true);
+    // The checks above reject a change to any node's gflags. This also drops changes that don't
+    // reach a node, such as to the legacy gflags maps of a cluster with specificGFlags.
+    GFlagsUtil.keepStoredGFlags(taskParams.clusters, u);
     if (u.isYbcEnabled()) {
       taskParams.installYbc = true;
       taskParams.setEnableYbc(true);
@@ -2154,6 +2203,10 @@ public class UniverseCRUDHandler {
     // TODO fix all other places where cluster at index 0 is assumed to be the primary cluster.
     taskParams.clusters.add(0, primaryCluster);
     validateConsistency(primaryCluster, readOnlyCluster);
+    // The new nodes join a universe already running the primary's version, so any other version,
+    // including a disabled release, can't be installed on them.
+    checkEquals(
+        c -> c.userIntent.ybSoftwareVersion, primaryCluster, readOnlyCluster, "Software version");
 
     if (readOnlyCluster.userIntent.provider != null) {
       // Oldstyle universe.
@@ -2652,6 +2705,7 @@ public class UniverseCRUDHandler {
   public UUID updateDiskSize(
       Customer customer, Universe universe, DiskIncreaseFormData taskParams) {
     LOG.info("Disk Size Increase {} for {}.", customer.getUuid(), universe.getUniverseUUID());
+    GFlagsUtil.keepStoredGFlags(taskParams.clusters, universe);
     if (taskParams.size == 0) {
       throw new PlatformServiceException(BAD_REQUEST, "Size cannot be 0.");
     }
@@ -3228,50 +3282,6 @@ public class UniverseCRUDHandler {
             mappings.put("volume size", d -> d.volumeSize); // We can edit volume size for k8s.
           }
           verifyDeviceUnchanged(newDeviceInfo, curDeviceInfo, mappings, nodeDetails.nodeName);
-          Map<String, String> curMasterGFlags =
-              GFlagsUtil.getGFlagsForNode(
-                  nodeDetails,
-                  UniverseTaskBase.ServerType.MASTER,
-                  curCluster,
-                  universeDetails.clusters);
-          Map<String, String> curTserverGFlags =
-              GFlagsUtil.getGFlagsForNode(
-                  nodeDetails,
-                  UniverseTaskBase.ServerType.TSERVER,
-                  curCluster,
-                  universeDetails.clusters);
-          List<Cluster> newClusters = new ArrayList<>();
-          newClusters.add(newCluster); // There is only one cluster in update taskParams.
-          universe.getUniverseDetails().clusters.stream()
-              .filter(c -> !c.uuid.equals(newCluster.uuid))
-              .forEach(newClusters::add);
-          Map<String, String> newMasterGFlags =
-              GFlagsUtil.getGFlagsForNode(
-                  nodeDetails, UniverseTaskBase.ServerType.MASTER, newCluster, newClusters);
-          Map<String, String> newTserverGFlags =
-              GFlagsUtil.getGFlagsForNode(
-                  nodeDetails, UniverseTaskBase.ServerType.TSERVER, newCluster, newClusters);
-          if (!Objects.equals(curMasterGFlags, newMasterGFlags)) {
-            throw new PlatformServiceException(
-                BAD_REQUEST,
-                String.format(
-                    "Cannot change master gflags for existing node %s"
-                        + " through EditUniverse: from %s to %s",
-                    nodeDetails.nodeName,
-                    redactGFlags(curMasterGFlags, curIntent),
-                    redactGFlags(newMasterGFlags, curIntent)));
-          }
-          if (!Objects.equals(curTserverGFlags, newTserverGFlags)) {
-            throw new PlatformServiceException(
-                BAD_REQUEST,
-                String.format(
-                    "Cannot change tserver gflags for existing node %s"
-                        + " through EditUniverse: from %s to %s",
-                    nodeDetails.nodeName,
-                    redactGFlags(curTserverGFlags, curIntent),
-                    redactGFlags(newTserverGFlags, curIntent)));
-          }
-
           if (!Objects.equals(curIntent.useSystemd, newIntent.useSystemd)) {
             throw new PlatformServiceException(
                 BAD_REQUEST,
@@ -3302,10 +3312,60 @@ public class UniverseCRUDHandler {
                 BAD_REQUEST,
                 String.format(
                     "Cannot change multi-tenancy config for existing node %s"
-                        + " through EditUniverse",
+                        + " through EditUniverse: from %s to %s",
                     nodeDetails.nodeName,
                     curIntent.getMultiTenancy(),
                     newIntent.getMultiTenancy()));
+          }
+        }
+        // New nodes too: a full move or a new AZ would otherwise apply the request's gflags
+        // to the new nodes and store them, which only the gflags upgrade API may do.
+        if (nodeDetails.state != NodeState.ToBeRemoved) {
+          String nodeState = nodeDetails.state == NodeState.ToBeAdded ? "new" : "existing";
+          Map<String, String> curMasterGFlags =
+              GFlagsUtil.getGFlagsForNode(
+                  nodeDetails,
+                  UniverseTaskBase.ServerType.MASTER,
+                  curCluster,
+                  universeDetails.clusters);
+          Map<String, String> curTserverGFlags =
+              GFlagsUtil.getGFlagsForNode(
+                  nodeDetails,
+                  UniverseTaskBase.ServerType.TSERVER,
+                  curCluster,
+                  universeDetails.clusters);
+          List<Cluster> newClusters = new ArrayList<>();
+          newClusters.add(newCluster); // There is only one cluster in update taskParams.
+          universe.getUniverseDetails().clusters.stream()
+              .filter(c -> !c.uuid.equals(newCluster.uuid))
+              .forEach(newClusters::add);
+          Map<String, String> newMasterGFlags =
+              GFlagsUtil.getGFlagsForNode(
+                  nodeDetails, UniverseTaskBase.ServerType.MASTER, newCluster, newClusters);
+          Map<String, String> newTserverGFlags =
+              GFlagsUtil.getGFlagsForNode(
+                  nodeDetails, UniverseTaskBase.ServerType.TSERVER, newCluster, newClusters);
+          if (!Objects.equals(curMasterGFlags, newMasterGFlags)) {
+            throw new PlatformServiceException(
+                BAD_REQUEST,
+                String.format(
+                    "Cannot change master gflags for %s node %s through EditUniverse, use"
+                        + " the gflags upgrade API: from %s to %s",
+                    nodeState,
+                    nodeDetails.nodeName,
+                    redactGFlags(curMasterGFlags, curIntent),
+                    redactGFlags(newMasterGFlags, curIntent)));
+          }
+          if (!Objects.equals(curTserverGFlags, newTserverGFlags)) {
+            throw new PlatformServiceException(
+                BAD_REQUEST,
+                String.format(
+                    "Cannot change tserver gflags for %s node %s through EditUniverse, use"
+                        + " the gflags upgrade API: from %s to %s",
+                    nodeState,
+                    nodeDetails.nodeName,
+                    redactGFlags(curTserverGFlags, curIntent),
+                    redactGFlags(newTserverGFlags, curIntent)));
           }
         }
       }

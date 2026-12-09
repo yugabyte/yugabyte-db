@@ -1,5 +1,5 @@
 import { useContext } from 'react';
-import { getAzRankGetter, getClusterAzs } from '../leaderPreference';
+import { getAzRankGetter, getClusterAzs, placementAzs } from '../leaderPreference';
 import { ExistingAz } from '../../create-universe/utils/placementAndAvailability';
 import { EditPlacementContext, EditPlacementContextMethods } from './EditPlacementContext';
 import {
@@ -198,6 +198,15 @@ export const getExistingAzs = (
   );
 };
 
+/** True if an AZ of the cluster outside `placementSpec` (e.g. another geo partition) is excluded from leader affinity. */
+const hasExcludedAzOutside = (
+  cluster: ClusterSpec,
+  placementSpec: ClusterPlacementSpec
+): boolean => {
+  const edited = new Set(placementAzs(placementSpec).map((az) => az.uuid));
+  return getClusterAzs(cluster).some((az) => !edited.has(az.uuid) && az.leader_affinity === false);
+};
+
 export const buildPrimaryPlacementEditPayload = (
   universeData: Universe,
   resilience: ResilienceAndRegionsProps,
@@ -212,7 +221,8 @@ export const buildPrimaryPlacementEditPayload = (
     resilience,
     nodesAndAvailability?.availabilityZones,
     nodesAndAvailability,
-    getExistingAzs(primaryCluster.placement_spec, primaryCluster)
+    getExistingAzs(primaryCluster.placement_spec, primaryCluster),
+    hasExcludedAzOutside(primaryCluster, primaryCluster.placement_spec)
   );
 
   return {
@@ -266,7 +276,8 @@ export const buildGeoPartitionPlacementEditPayload = (
     resilience,
     nodesAndAvailability?.availabilityZones,
     nodesAndAvailability,
-    getExistingAzs(selectedPartition.placement, primaryCluster)
+    getExistingAzs(selectedPartition.placement, primaryCluster),
+    hasExcludedAzOutside(primaryCluster, selectedPartition.placement)
   );
   const updatedPlacement = buildPlacementSpecFromRegionList(selectedPartition.placement, regionList);
   const effectiveReplicationFactor = getEffectiveReplicationFactorForResilience(
