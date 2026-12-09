@@ -14,28 +14,23 @@ import com.yugabyte.yw.common.pa.PerfAdvisorClient.CollectionMode;
  */
 public enum PaRegistrationMode {
   /** Collected and stored locally; no metrics in YBA's Prometheus. */
-  BASIC(CollectionMode.LOCAL, false, true),
+  BASIC(CollectionMode.LOCAL, false),
 
   /** Collected and stored locally, and remote-written into YBA's Prometheus. */
-  ADVANCED(CollectionMode.LOCAL, true, true),
+  ADVANCED(CollectionMode.LOCAL, true),
 
   /** Collected locally and forwarded to an external Perf Advisor; nothing is kept here. */
-  ONLINE(CollectionMode.ONLINE, false, true),
+  ONLINE(CollectionMode.ONLINE, false),
 
   /** Nothing collected; PA only keeps universe details to graph YBA's metrics. */
-  OFF(CollectionMode.LOCAL, false, false);
+  OFF(CollectionMode.OFF, false);
 
   private final CollectionMode collectionMode;
   private final boolean metricsExportToPrometheusEnabled;
-  private final boolean advancedMetricsCollectionEnabled;
 
-  PaRegistrationMode(
-      CollectionMode collectionMode,
-      boolean metricsExportToPrometheusEnabled,
-      boolean advancedMetricsCollectionEnabled) {
+  PaRegistrationMode(CollectionMode collectionMode, boolean metricsExportToPrometheusEnabled) {
     this.collectionMode = collectionMode;
     this.metricsExportToPrometheusEnabled = metricsExportToPrometheusEnabled;
-    this.advancedMetricsCollectionEnabled = advancedMetricsCollectionEnabled;
   }
 
   public CollectionMode getCollectionMode() {
@@ -44,10 +39,6 @@ public enum PaRegistrationMode {
 
   public boolean isMetricsExportToPrometheusEnabled() {
     return metricsExportToPrometheusEnabled;
-  }
-
-  public boolean isAdvancedMetricsCollectionEnabled() {
-    return advancedMetricsCollectionEnabled;
   }
 
   /** Whether a destination has to be chosen, and PA will reject the registration without one. */
@@ -62,7 +53,7 @@ public enum PaRegistrationMode {
 
   /** Whether the universe has Perf Advisor troubleshooting, rather than collection OFF. */
   public boolean collects() {
-    return advancedMetricsCollectionEnabled;
+    return this != OFF;
   }
 
   /**
@@ -73,7 +64,7 @@ public enum PaRegistrationMode {
     if (metadata.getCollectionMode() == CollectionMode.ONLINE) {
       return ONLINE;
     }
-    if (!metadata.isAdvancedMetricsCollectionEnabled()) {
+    if (metadata.getCollectionMode() == CollectionMode.OFF) {
       return OFF;
     }
     return metadata.isMetricsExportToPrometheusEnabled() ? ADVANCED : BASIC;

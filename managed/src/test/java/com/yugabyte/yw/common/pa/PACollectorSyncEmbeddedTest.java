@@ -21,6 +21,7 @@ import com.yugabyte.yw.models.ScopedRuntimeConfig;
 import com.yugabyte.yw.models.Universe;
 import java.io.IOException;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
@@ -154,9 +155,7 @@ public class PACollectorSyncEmbeddedTest extends FakeDBApplication {
     RecordedRequest register = embeddedPa.takeRequest(30, TimeUnit.SECONDS);
     assertThat(register.getMethod(), equalTo("PUT"));
     assertThat(register.getPath(), containsString("/universes/" + universe.getUniverseUUID()));
-    assertThat(
-        register.getBody().readUtf8(),
-        containsString("\"advanced_metrics_collection_enabled\":false"));
+    assertThat(register.getBody().readUtf8(), containsString("\"collection_mode\":\"OFF\""));
     awaitCollector(universe);
     assertThat(
         Universe.getOrBadRequest(universe.getUniverseUUID())
@@ -190,8 +189,7 @@ public class PACollectorSyncEmbeddedTest extends FakeDBApplication {
     unregister(universe, true);
     RecordedRequest off = embeddedPa.takeRequest(30, TimeUnit.SECONDS);
     assertThat(off.getMethod(), equalTo("PUT"));
-    assertThat(
-        off.getBody().readUtf8(), containsString("\"advanced_metrics_collection_enabled\":false"));
+    assertThat(off.getBody().readUtf8(), containsString("\"collection_mode\":\"OFF\""));
     assertThat(
         Universe.getOrBadRequest(universe.getUniverseUUID())
             .getUniverseDetails()
@@ -244,6 +242,37 @@ public class PACollectorSyncEmbeddedTest extends FakeDBApplication {
     expectOffRemoval(universe);
   }
 
+  @Test
+  public void testAModeUnknownToYbaDoesNotStopTheOffRemoval() throws Exception {
+    Universe universe = ModelFactory.createUniverse("plain", customer.getId());
+    registerForAdvancedMetrics(universe);
+
+    String newer =
+        "{\"info\": {\"universe_uuid\": \""
+            + UUID.randomUUID()
+            + "\"}, \"spec\": {\"customer_uuid\": \""
+            + customer.getUuid()
+            + "\", \"collection_mode\": \"A_NEWER_MODE\"}}";
+    embeddedPa.enqueue(
+        new MockResponse()
+            .setHeader("Content-Type", "application/json")
+            .setBody(
+                "{\"entities\": ["
+                    + newer
+                    + ", "
+                    + offRegistration(universe)
+                    + "], \"has_next\": false}"));
+    embeddedPa.enqueue(
+        new MockResponse()
+            .setHeader("Content-Type", "application/json")
+            .setBody(offRegistration(universe)));
+    embeddedPa.enqueue(new MockResponse().setBody("{}"));
+    setAdvancedMetrics(false);
+
+    expectOffRemoval(universe);
+    assertThat(embeddedPa.takeRequest(1, TimeUnit.SECONDS), nullValue());
+  }
+
   private void registerForAdvancedMetrics(Universe universe) throws InterruptedException {
     embeddedPa.enqueue(new MockResponse().setBody("{}"));
     embeddedPa.enqueue(new MockResponse().setBody("{}"));
@@ -258,8 +287,7 @@ public class PACollectorSyncEmbeddedTest extends FakeDBApplication {
         + universe.getUniverseUUID()
         + "\"}, \"spec\": {\"customer_uuid\": \""
         + customer.getUuid()
-        + "\", \"collection_mode\": \"LOCAL\","
-        + " \"advanced_metrics_collection_enabled\": false}}";
+        + "\", \"collection_mode\": \"OFF\"}}";
   }
 
   private MockResponse offList(Universe universe) {
