@@ -408,6 +408,14 @@ Status PgVectorIndexTestBase::WaitNoBackgroundInserts(
   return WaitFor(cond, 30s * kTimeMultiplier, "Wait no background inserts");
 }
 
+Status PgVectorIndexTestBase::CompactVectorIndexes() {
+  for (const auto& index : ListVectorIndexes(cluster_.get())) {
+    RETURN_NOT_OK(index->Compact());
+    RETURN_NOT_OK(index->WaitForCompaction());
+  }
+  return Status::OK();
+}
+
 Result<std::vector<tserver::VectorIndexReplicaCheckPB>>
     PgVectorIndexTestBase::VerifyVectorIndexes() {
   std::vector<tserver::VectorIndexReplicaCheckPB> result;

@@ -156,9 +156,6 @@ DEFINE_test_flag(bool, vector_index_exact, false,
 DEFINE_test_flag(bool, vector_index_skip_manifest_update_during_shutdown, false,
     "Whether VectorLSM manifest update should be skipped after shutdown has been initiated");
 
-DEFINE_test_flag(bool, vector_index_insert_ineligible_vectors, false,
-    "Insert ineligible vectors into vector indexes.");
-
 DEFINE_test_flag(uint64, vector_index_delay_saving_first_chunk_ms, 0,
     "Delay saving the first chunk in VectorLSM for specified amount of milliseconds");
 
@@ -1829,13 +1826,6 @@ Status VectorLSM<Vector, DistanceResult>::CreateCheckpoint(const std::string& ou
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 Status VectorLSM<Vector, DistanceResult>::Insert(
     std::vector<InsertEntry> entries, const VectorLSMInsertContext& context) {
-  // normalized_vector_index_traits is set only for a cosine index, and a cosine index must not get
-  // zero vectors: the cosine distance to a zero vector is not defined, and the index would rank it
-  // at distance 1, ahead of farther vectors. DocVectorIndex leaves them out before they get here,
-  // see DocVectorIndex::IsEligibleVector.
-  DCHECK(!options_.normalized_vector_index_traits ||
-         FLAGS_TEST_vector_index_insert_ineligible_vectors ||
-         std::ranges::none_of(entries, IsZeroVector<Vector>, &InsertEntry::vector));
   VLOG_WITH_PREFIX_AND_FUNC(5)
       << "entries: " << entries.size() << ", frontier: " << AsString(context.frontiers);
 
@@ -3301,7 +3291,7 @@ class VectorLSM<Vector, DistanceResult>::MergingIterator {
   using ValueType = typename VectorIndex::IteratorValue;
 
   MergingIterator(
-      const LSM& lsm, const ImmutableChunkPtrs& chunks, VectorLSMMergeFilter& filter,
+      const LSM& lsm, const ImmutableChunkPtrs& chunks, VectorLSMMergeFilter<Vector>& filter,
       CompactionDeletions& deletions)
       : lsm_(lsm), chunks_(chunks), filter_(filter), deletions_(deletions),
         outer_it_(chunks_.begin()) {
@@ -3434,7 +3424,7 @@ class VectorLSM<Vector, DistanceResult>::MergingIterator {
         inner_it_->Next();
         continue;
       }
-      auto decision = filter_.Filter(current_value.vector_id, current_value.payload);
+      auto decision = filter_.Filter(current_value);
       if (decision == storage::FilterDecision::kKeep) {
         value_ = std::move(current_value);
         if (!(*outer_it_)->vectors_normalized) {
@@ -3468,7 +3458,7 @@ class VectorLSM<Vector, DistanceResult>::MergingIterator {
 
   const LSM& lsm_;
   const ImmutableChunkPtrs& chunks_;
-  VectorLSMMergeFilter& filter_;
+  VectorLSMMergeFilter<Vector>& filter_;
   CompactionDeletions& deletions_;
   Iterator outer_it_;
   std::unique_ptr<InnerIterator> inner_it_;

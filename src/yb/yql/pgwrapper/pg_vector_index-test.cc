@@ -1150,6 +1150,16 @@ TEST_P(PgVectorIndexTest, CosineZeroVectors) {
   }
   // Every replica holds the vector.
   ASSERT_EQ(num_ineligible_vectors, NumTabletServers());
+  ASSERT_EQ(ASSERT_RESULT(query(10)), "2; 5; 3; 8; 6");
+
+  // Compaction drops such vectors (GH#40614).
+  ASSERT_OK(cluster_->FlushTablets());
+  ASSERT_OK(CompactVectorIndexes());
+  ASSERT_EQ(ASSERT_RESULT(query(10)), "2; 5; 3; 6");
+  for (const auto& check : ASSERT_RESULT(VerifyVectorIndexes())) {
+    ASSERT_EQ(check.result().inconsistencies_size(), 0) << check.ShortDebugString();
+    ASSERT_EQ(check.result().num_ineligible_vectors(), 0) << check.ShortDebugString();
+  }
 }
 
 // Unlike cosine, L2 distance is defined for a zero vector, so it is eligible for the index.
@@ -1158,6 +1168,13 @@ TEST_P(PgVectorIndexTest, L2ZeroVectors) {
   auto conn = ASSERT_RESULT(MakeIndex());
   ASSERT_OK(conn.Execute(
       "INSERT INTO test VALUES (1, '[1, 0, 0]'), (2, '[0, 0, 0]'), (3, '[0, 2, 0]')"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchAllAsString(
+      "SELECT id FROM test" + IndexQuerySuffix("[0.1, 0, 0]", 5))), "2; 1; 3");
+  ASSERT_EQ(ASSERT_RESULT(VectorIndexInconsistencies()), "");
+
+  // Compaction keeps it too.
+  ASSERT_OK(cluster_->FlushTablets());
+  ASSERT_OK(CompactVectorIndexes());
   ASSERT_EQ(ASSERT_RESULT(conn.FetchAllAsString(
       "SELECT id FROM test" + IndexQuerySuffix("[0.1, 0, 0]", 5))), "2; 1; 3");
   ASSERT_EQ(ASSERT_RESULT(VectorIndexInconsistencies()), "");
@@ -1798,10 +1815,7 @@ void PgVectorIndexPkRoutingTest::TestTenants(const TenantsOptions& options) {
       kTable, kNumTenants - 1, kRowsPerTenant, 2 * kRowsPerTenant - 1));
   ASSERT_OK(cluster_->FlushTablets());
   ASSERT_NO_FATALS(check(2 * kRowsPerTenant));
-  for (const auto& index : ListVectorIndexes(cluster_.get())) {
-    ASSERT_OK(index->Compact());
-    ASSERT_OK(index->WaitForCompaction());
-  }
+  ASSERT_OK(CompactVectorIndexes());
   ASSERT_NO_FATALS(check(2 * kRowsPerTenant));
 
   // The vector of a deleted row stays in the index, so the filter removes it.
