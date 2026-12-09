@@ -195,6 +195,9 @@ public class NodeAgentPollerTest extends FakeDBApplication {
     Path nodeAgentPackage = Paths.get("/tmp/node_agent-2.13.0.0-b12-linux-amd64.tar.gz");
     FileUtils.touch(nodeAgentPackage.toFile());
     when(mockNodeAgentClient.executeCommand(any(), any())).thenReturn(shellResponse);
+    // Duplicate unit check: only a user-level unit.
+    when(mockNodeAgentClient.executeCommand(any(), any(), any()))
+        .thenReturn(ShellResponse.create(0, "LoadState=not-found\nUserUnitEnabled=yes\n"));
     when(mockNodeAgentClient.waitForServerReady(any(), any()))
         .thenAnswer(
             inv ->
@@ -445,7 +448,7 @@ public class NodeAgentPollerTest extends FakeDBApplication {
   @Test
   public void testUpgradeBlockedByDuplicateServerUnit() throws Exception {
     mockUpgradeClientResponses();
-    when(mockNodeAgentClient.executeCommand(any(), any()))
+    when(mockNodeAgentClient.executeCommand(any(), any(), any()))
         .thenReturn(
             ShellResponse.create(
                 0,
@@ -473,6 +476,13 @@ public class NodeAgentPollerTest extends FakeDBApplication {
     pollerTask.waitForUpgrade();
     nodeAgent = NodeAgent.getOrBadRequest(customer.getUuid(), nodeAgentUuid);
     assertEquals(State.READY, nodeAgent.getState());
+    // A check that fails (e.g. the owner's home cannot be resolved) refuses the upgrade too.
+    when(mockNodeAgentClient.executeCommand(any(), any(), any()))
+        .thenReturn(ShellResponse.create(1, "stat: cannot statx"));
+    e =
+        assertThrows(
+            IllegalStateException.class, () -> nodeAgentPoller.upgradeNodeAgent(nodeAgentUuid));
+    assertTrue(e.getMessage().contains("Unable to check for duplicate units"));
     verify(mockNodeAgentClient, times(0)).uploadFile(any(), any(), any(), any(), anyInt(), any());
     verify(mockNodeAgentClient, times(0)).startUpgrade(any(), any());
   }
@@ -481,7 +491,7 @@ public class NodeAgentPollerTest extends FakeDBApplication {
   public void testUpgradeWithSystemLevelUnitOnly() throws Exception {
     mockUpgradeClientResponses();
     // A root install runs only the system-level unit.
-    when(mockNodeAgentClient.executeCommand(any(), any()))
+    when(mockNodeAgentClient.executeCommand(any(), any(), any()))
         .thenReturn(
             ShellResponse.create(
                 0, "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\n"));
