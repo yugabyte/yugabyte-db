@@ -978,7 +978,10 @@ Status SysCatalogPusher::SendToTargets(CycleState* cycle) {
       target.done = true;
     }
     // A copy told to reseed is replaced, so nothing more is pushed to it this cycle.
+    // Clear state so the reply's {0,0} position is not used as the next From: with an unknown
+    // position the next cycle builds a normal (non-reseed) batch from cycle->end.
     if (reseed) {
+      target.state = TargetState();
       target.done = true;
     }
     if (needs_push(target)) {
