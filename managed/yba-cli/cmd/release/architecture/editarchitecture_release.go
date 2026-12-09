@@ -79,17 +79,14 @@ var editArchitectureReleaseCmd = &cobra.Command{
 		}
 
 		releaseExistingArch := requestedRelease.GetArtifacts()
-		var requestedArchitecture ybaclient.Artifact
 		requestedArchitectureIndex := -1
 
 		for i, v := range releaseExistingArch {
 			if strings.Compare(v.GetPlatform(), "LINUX") == 0 &&
 				strings.Compare(v.GetArchitecture(), strings.ToLower(architecture)) == 0 {
-				requestedArchitecture = v
 				requestedArchitectureIndex = i
 				break
 			} else if strings.Compare(v.GetPlatform(), "KUBERNETES") == 0 {
-				requestedArchitecture = v
 				requestedArchitectureIndex = i
 				break
 			}
@@ -109,21 +106,16 @@ var editArchitectureReleaseCmd = &cobra.Command{
 			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 
+		// Keep every artifact unchanged except for the fields set on the edited one.
+		artifacts := util.KeepReleaseArtifacts(releaseExistingArch)
 		if !util.IsEmptyString(sha256) {
 			logrus.Debug("Updating SHA256\n")
-			requestedArchitecture.SetSha256(sha256)
-			releaseExistingArch[requestedArchitectureIndex] = requestedArchitecture
+			artifacts[requestedArchitectureIndex].Sha256 = sha256
 		}
 
-		req := util.UpdateReleaseArtifactsRequest{
-			State:        requestedRelease.GetState(),
-			ReleaseTag:   requestedRelease.GetReleaseTag(),
-			ReleaseDate:  util.ReleaseDateSecs(requestedRelease.GetReleaseDateMsecs()),
-			ReleaseNotes: requestedRelease.GetReleaseNotes(),
-			Artifacts:    releaseExistingArch,
-		}
+		req := util.UpdateReleaseRequest{Artifacts: artifacts}
 
-		rUpdate, err := authAPI.UpdateReleaseArtifactsRest(requestedRelease.GetReleaseUuid(), req)
+		rUpdate, err := authAPI.UpdateNewReleaseRest(requestedRelease.GetReleaseUuid(), req)
 		if err != nil {
 			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}

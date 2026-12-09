@@ -97,27 +97,20 @@ var addArchitectureReleaseCmd = &cobra.Command{
 			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 
-		artifact := ybaclient.Artifact{
-			Platform:      strings.ToUpper(platform),
-			Architecture:  strings.ToLower(architecture),
-			PackageFileId: fileID,
-			Sha256:        sha256,
-			PackageUrl:    url,
-		}
+		// Keep the existing artifacts unchanged and send every field of the new one.
+		artifacts := append(
+			util.KeepReleaseArtifacts(requestedRelease.GetArtifacts()),
+			util.UpdateReleaseArtifact{
+				Platform:      strings.ToUpper(platform),
+				Architecture:  strings.ToLower(architecture),
+				PackageFileID: fileID,
+				Sha256:        sha256,
+				PackageURL:    url,
+			})
 
-		addArtifact := requestedRelease.GetArtifacts()
-		addArtifact = append(addArtifact, artifact)
-		requestedRelease.SetArtifacts(addArtifact)
+		req := util.UpdateReleaseRequest{Artifacts: artifacts}
 
-		req := util.UpdateReleaseArtifactsRequest{
-			State:        requestedRelease.GetState(),
-			ReleaseTag:   requestedRelease.GetReleaseTag(),
-			ReleaseDate:  util.ReleaseDateSecs(requestedRelease.GetReleaseDateMsecs()),
-			ReleaseNotes: requestedRelease.GetReleaseNotes(),
-			Artifacts:    addArtifact,
-		}
-
-		rUpdate, err := authAPI.UpdateReleaseArtifactsRest(requestedRelease.GetReleaseUuid(), req)
+		rUpdate, err := authAPI.UpdateNewReleaseRest(requestedRelease.GetReleaseUuid(), req)
 		if err != nil {
 			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}

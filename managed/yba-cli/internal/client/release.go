@@ -75,22 +75,6 @@ func (a *AuthAPIClient) UpdateNewReleaseRest(
 	rUUID string,
 	reqBody util.UpdateReleaseRequest,
 ) (ybaclient.YBPSuccess, error) {
-	return a.updateReleaseRest(rUUID, reqBody)
-}
-
-// UpdateReleaseArtifactsRest updates a release and its artifacts with a body that leaves out an
-// unset release date; see util.UpdateReleaseArtifactsRequest.
-func (a *AuthAPIClient) UpdateReleaseArtifactsRest(
-	rUUID string,
-	reqBody util.UpdateReleaseArtifactsRequest,
-) (ybaclient.YBPSuccess, error) {
-	return a.updateReleaseRest(rUUID, reqBody)
-}
-
-func (a *AuthAPIClient) updateReleaseRest(
-	rUUID string,
-	reqBody any,
-) (ybaclient.YBPSuccess, error) {
 	errorTag := fmt.Errorf("Release, Operation: Update")
 
 	reqBytes, err := json.Marshal(reqBody)
