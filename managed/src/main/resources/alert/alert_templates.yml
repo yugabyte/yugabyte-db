@@ -1274,6 +1274,110 @@ templates:
 
         {{ $labels.affected_volumes }}
 
+  NODE_DISK_THROUGHPUT_BASELINE:
+    name: DB node disk throughput at instance baseline
+    universeType: VM
+    description: Node disk read and write throughput, as a percentage of the instance type's
+      baseline disk throughput, is above threshold
+    queryTemplate: count by (universe_uuid) ((sum by (universe_uuid, node_name)
+      (rate(node_disk_read_bytes_total{universe_uuid="__universeUuid__", device!~"(loop|ram|sr|dm-|md).*"}[5m]))
+      + sum by (universe_uuid, node_name)
+      (rate(node_disk_written_bytes_total{universe_uuid="__universeUuid__", device!~"(loop|ram|sr|dm-|md).*"}[5m])))
+      / on (universe_uuid, node_name) max by (universe_uuid, node_name)
+      (ybp_universe_node_disk_baseline_throughput{universe_uuid="__universeUuid__"})
+      * 100 {{ query_condition }} {{ query_threshold }})
+    createForNewCustomer: true
+    defaultThresholdMap:
+      WARNING:
+        paramName: yb.alert.max_node_disk_baseline_pct_warn
+    targetType: UNIVERSE
+    defaultDurationSec: 600
+    defaultThresholdCondition: GREATER_THAN
+    defaultThresholdUnit: PERCENT
+    thresholdMaxValue: 100.0
+    thresholdUnitName: '%'
+    testAlertSettings:
+      customValue: 1.0
+      generateValueFromThreshold: false
+    labels:
+      affected_node_names: >-
+        {{ range $index, $element := query "(sum by (universe_uuid, node_name)
+        (rate(node_disk_read_bytes_total{universe_uuid='{{ $labels.universe_uuid }}', device!~'(loop|ram|sr|dm-|md).*'}[5m]))
+        + sum by (universe_uuid, node_name)
+        (rate(node_disk_written_bytes_total{universe_uuid='{{ $labels.universe_uuid }}', device!~'(loop|ram|sr|dm-|md).*'}[5m])))
+        / on (universe_uuid, node_name) max by (universe_uuid, node_name)
+        (ybp_universe_node_disk_baseline_throughput{universe_uuid='{{ $labels.universe_uuid }}'})
+        * 100 {{ query_condition }} {{ query_threshold }}" }}{{if $index}},{{end}}{{ $element.Labels.node_name }}{{ end }}
+      affected_nodes: >-
+        {{ range $index, $element := query "max by (universe_uuid, node_name, instance_type)
+        (ybp_universe_node_disk_baseline_throughput{universe_uuid='{{ $labels.universe_uuid }}'})
+        and on (universe_uuid, node_name) ((sum by (universe_uuid, node_name)
+        (rate(node_disk_read_bytes_total{universe_uuid='{{ $labels.universe_uuid }}', device!~'(loop|ram|sr|dm-|md).*'}[5m]))
+        + sum by (universe_uuid, node_name)
+        (rate(node_disk_written_bytes_total{universe_uuid='{{ $labels.universe_uuid }}', device!~'(loop|ram|sr|dm-|md).*'}[5m])))
+        / on (universe_uuid, node_name) max by (universe_uuid, node_name)
+        (ybp_universe_node_disk_baseline_throughput{universe_uuid='{{ $labels.universe_uuid }}'})
+        * 100 {{ query_condition }} {{ query_threshold }})" }}{{if $index}}, {{end}}{{ $element.Labels.node_name }}
+        ({{ $element.Labels.instance_type }}, baseline {{ $element.Value | humanize }}B/s){{ end }}
+    annotations:
+      summary: >-
+        Disk throughput on {{ $value | printf "%.0f" }} node(s) of universe '{{ $labels.source_name }}'
+        is above {{ $labels.threshold }}% of the instance type's baseline disk throughput.
+
+        Affected nodes: {{ $labels.affected_nodes }}
+
+  NODE_DISK_IOPS_BASELINE:
+    name: DB node disk IOPS at instance baseline
+    universeType: VM
+    description: Node disk read and write IOPS, as a percentage of the instance type's
+      baseline disk IOPS, is above threshold
+    queryTemplate: count by (universe_uuid) ((sum by (universe_uuid, node_name)
+      (rate(node_disk_reads_completed_total{universe_uuid="__universeUuid__", device!~"(loop|ram|sr|dm-|md).*"}[5m]))
+      + sum by (universe_uuid, node_name)
+      (rate(node_disk_writes_completed_total{universe_uuid="__universeUuid__", device!~"(loop|ram|sr|dm-|md).*"}[5m])))
+      / on (universe_uuid, node_name) max by (universe_uuid, node_name)
+      (ybp_universe_node_disk_baseline_iops{universe_uuid="__universeUuid__"})
+      * 100 {{ query_condition }} {{ query_threshold }})
+    createForNewCustomer: true
+    defaultThresholdMap:
+      WARNING:
+        paramName: yb.alert.max_node_disk_baseline_pct_warn
+    targetType: UNIVERSE
+    defaultDurationSec: 600
+    defaultThresholdCondition: GREATER_THAN
+    defaultThresholdUnit: PERCENT
+    thresholdMaxValue: 100.0
+    thresholdUnitName: '%'
+    testAlertSettings:
+      customValue: 1.0
+      generateValueFromThreshold: false
+    labels:
+      affected_node_names: >-
+        {{ range $index, $element := query "(sum by (universe_uuid, node_name)
+        (rate(node_disk_reads_completed_total{universe_uuid='{{ $labels.universe_uuid }}', device!~'(loop|ram|sr|dm-|md).*'}[5m]))
+        + sum by (universe_uuid, node_name)
+        (rate(node_disk_writes_completed_total{universe_uuid='{{ $labels.universe_uuid }}', device!~'(loop|ram|sr|dm-|md).*'}[5m])))
+        / on (universe_uuid, node_name) max by (universe_uuid, node_name)
+        (ybp_universe_node_disk_baseline_iops{universe_uuid='{{ $labels.universe_uuid }}'})
+        * 100 {{ query_condition }} {{ query_threshold }}" }}{{if $index}},{{end}}{{ $element.Labels.node_name }}{{ end }}
+      affected_nodes: >-
+        {{ range $index, $element := query "max by (universe_uuid, node_name, instance_type)
+        (ybp_universe_node_disk_baseline_iops{universe_uuid='{{ $labels.universe_uuid }}'})
+        and on (universe_uuid, node_name) ((sum by (universe_uuid, node_name)
+        (rate(node_disk_reads_completed_total{universe_uuid='{{ $labels.universe_uuid }}', device!~'(loop|ram|sr|dm-|md).*'}[5m]))
+        + sum by (universe_uuid, node_name)
+        (rate(node_disk_writes_completed_total{universe_uuid='{{ $labels.universe_uuid }}', device!~'(loop|ram|sr|dm-|md).*'}[5m])))
+        / on (universe_uuid, node_name) max by (universe_uuid, node_name)
+        (ybp_universe_node_disk_baseline_iops{universe_uuid='{{ $labels.universe_uuid }}'})
+        * 100 {{ query_condition }} {{ query_threshold }})" }}{{if $index}}, {{end}}{{ $element.Labels.node_name }}
+        ({{ $element.Labels.instance_type }}, baseline {{ $element.Value | humanize }} IOPS){{ end }}
+    annotations:
+      summary: >-
+        Disk IOPS on {{ $value | printf "%.0f" }} node(s) of universe '{{ $labels.source_name }}'
+        is above {{ $labels.threshold }}% of the instance type's baseline disk IOPS.
+
+        Affected nodes: {{ $labels.affected_nodes }}
+
   NODE_FILE_DESCRIPTORS_USAGE:
     name: DB node file descriptors usage
     description: Node file descriptors usage percentage is above threshold
