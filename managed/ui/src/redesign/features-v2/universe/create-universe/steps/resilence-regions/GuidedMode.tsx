@@ -1,5 +1,5 @@
 import { useContext, useState } from 'react';
-import { useRuntimeConfigValues } from '@app/redesign/features-v2/universe/create-universe/helpers/utils';
+import { useRuntimeConfigValues } from '../../helpers/utils';
 import { Trans, useTranslation } from 'react-i18next';
 import { useFormContext } from 'react-hook-form';
 import pluralize from 'pluralize';

@@ -4,7 +4,7 @@ import {
   useMemo,
   type HTMLAttributes
 } from 'react';
-import { useRuntimeConfigValues } from '@app/redesign/features-v2/universe/create-universe/helpers/utils';
+import { useRuntimeConfigValues } from '../../helpers/utils';
 import { CloudIconBox } from '../../helpers/CloudIconBox';
 import { isEmpty, uniqBy } from 'lodash';
 import { useQueries, useQuery } from 'react-query';

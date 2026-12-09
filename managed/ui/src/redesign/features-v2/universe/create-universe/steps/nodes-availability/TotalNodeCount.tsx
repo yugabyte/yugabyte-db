@@ -1,5 +1,5 @@
 import { useContext } from 'react';
-import { useRuntimeConfigValues } from '@app/redesign/features-v2/universe/create-universe/helpers/utils';
+import { useRuntimeConfigValues } from '../../helpers/utils';
 import { mui } from '@yugabyte-ui-library/core';
 import { useFormContext } from 'react-hook-form';
 import { NodeAvailabilityProps } from './dtos';

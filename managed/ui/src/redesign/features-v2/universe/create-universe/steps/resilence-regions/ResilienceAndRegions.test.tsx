@@ -42,8 +42,7 @@ vi.mock('react-i18next', () => ({
 }));
 
 // The multi-provider flag is a runtime config; the multi-provider tests below need it on.
-vi.mock('../../helpers/utils', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../helpers/utils')>()),
+vi.mock('../../helpers/utils', () => ({
   useRuntimeConfigValues: () => ({ enableMultiProviderUi: true, enablePrimaryRf9: false })
 }));
 

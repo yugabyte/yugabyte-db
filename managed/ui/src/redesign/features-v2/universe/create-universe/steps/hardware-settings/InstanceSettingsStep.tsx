@@ -1,5 +1,5 @@
 import { forwardRef, useContext } from 'react';
-import { useRuntimeConfigValues } from '@app/redesign/features-v2/universe/create-universe/helpers/utils';
+import { useRuntimeConfigValues } from '../../helpers/utils';
 import {
   CreateUniverseContext,
   CreateUniverseContextMethods,
