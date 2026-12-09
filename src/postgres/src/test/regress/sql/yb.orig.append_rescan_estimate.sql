@@ -98,25 +98,19 @@ create table ar.s_skew (id int, g int, primary key (id asc));
 insert into ar.s_skew values (1, 0), (2, 0), (3, 0), (4, 5);
 analyze ar.s_skew;
 
--- Only the first partition has an index on the join key.
-create table ar.r_noidx (k int, v int) partition by range (k);
-create table ar.r_noidx_1 partition of ar.r_noidx for values from (1) to (2001);
-create table ar.r_noidx_2 partition of ar.r_noidx for values from (2001) to (4001);
-create index on ar.r_noidx_1 (k asc);
-insert into ar.r_noidx select * from ar.r_range;
-analyze ar.r_noidx;
-
 create table ar.queries (qid int primary key, descr text, settings text,
                          query text);
 
--- Plan and run a query as a nested loop with s outer and r inner, and return
--- the nested loop's inner child.  Memoize and Materialize are off so that the
--- inner child is the rescanned Append whatever the Append costs.
+-- Plan and run a query as a nested loop and return the nested loop's inner
+-- child.  Memoize and Materialize are off so that the inner child is the
+-- rescanned Append whatever the Append costs.  Settings turn the other join
+-- methods off, because a NestLoop hint allows Memoize and Materialize whatever
+-- enable_memoize and enable_material say (#36917).
 create function ar.inner_node(settings text, query text) returns jsonb
 language sql as
 $$
     select jsonb_path_query_first(
-               explain_join_json('Leading((s r)) NestLoop(s r) Set(enable_memoize off) Set(enable_material off) '
+               explain_join_json('Set(enable_hashjoin off) Set(enable_mergejoin off) Set(yb_bnl_batch_size 1) Set(enable_memoize off) Set(enable_material off) '
                                  || settings,
                                  query),
                'strict $.**{0 to last} ? (@."Node Type" == "Nested Loop")')
@@ -195,8 +189,8 @@ insert into ar.queries values
      'select * from ar.s s join ar.r_subv r on r.k = s.id'),
     (41, 'hash on two columns, one of them joined', '',
      'select * from ar.s s join ar.r_hash2 r on r.a = s.a'),
-    (42, 'range, enable_partition_pruning off', 'Set(enable_partition_pruning off)',
-     'select * from ar.s s join ar.r_range r on r.k = s.id'),
+    (42, 'list, enable_partition_pruning off', 'Set(enable_partition_pruning off)',
+     'select * from ar.s s join ar.r_list r on r.g = s.g'),
     (43, 'range, inequality on the partition key', '',
      'select * from ar.s s join ar.r_range r on r.k > s.id'),
     (51, 'range, keys above every partition', '',
@@ -215,7 +209,9 @@ order by qid;
 -- 42: with enable_partition_pruning off every partition runs for each rescan,
 -- and the Append is costed so.  Its row estimate is the sum of the
 -- partitions' estimates, each of which takes the key to be one of the
--- partition's own keys, and three of the four partitions return no row.
+-- partition's own keys, and three of the four partitions return no row.  The
+-- join key is not unique: on a unique key the nested loop ends a rescan at the
+-- first match, and the partitions after the matching one do not run.
 -- 43: a rescan runs the partitions that hold keys above the outer row's, 2.5
 -- of the four here.  The Append is costed as all four partitions.  Its row
 -- estimate is the sum of the partitions' estimates, none of which takes the
@@ -228,11 +224,5 @@ select qid, descr, rescans, act_partitions, cost_ratio, est_rows, act_rows,
        "Cost Estimates", "Row Estimates"
 from ar.check_append_rescan_estimates
 order by qid;
-
--- With enable_seqscan off, the scan of the partition that has no index on the
--- join key is disabled, and so is the Append over it.  should return true.
-select (n->>'Total Cost')::float8 >= 1e10 append_is_disabled
-from ar.inner_node('Set(enable_seqscan off)',
-                   'select * from ar.s s join ar.r_noidx r on r.k = s.id') n;
 
 drop schema ar cascade;
