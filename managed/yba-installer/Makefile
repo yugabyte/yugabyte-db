@@ -74,7 +74,7 @@ YBDB_BINARY_URL ?= https://s3.us-west-2.amazonaws.com/downloads.yugabyte.com/rel
 # Perf Advisor collects table DDL with ysql_dump, which nothing else on a yba-installer host
 # provides. We repackage just ysql_dump and the YugabyteDB C++ runtime it links against out of a
 # YBDB release, rather than shipping the whole release.
-YSQL_DUMP_YBDB_VERSION ?= 2026.1.0.0-b118
+YSQL_DUMP_YBDB_VERSION ?= 2026.1.3.2-b1
 YSQL_DUMP_YBDB_RELEASE ?= $(shell echo $(YSQL_DUMP_YBDB_VERSION) | sed 's/-b.*//')
 YSQL_DUMP_YBDB_PLATFORM ?= $(if $(filter arm64,$(GOARCH)),el8-aarch64,linux-x86_64)
 YSQL_DUMP_YBDB_BINARY_NAME ?= yugabyte-$(YSQL_DUMP_YBDB_VERSION)-$(YSQL_DUMP_YBDB_PLATFORM).tar.gz
