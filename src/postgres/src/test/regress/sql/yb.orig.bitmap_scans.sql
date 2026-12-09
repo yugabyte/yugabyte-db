@@ -581,3 +581,53 @@ RESET yb_fetch_size_limit;
 RESET yb_fetch_row_limit;
 RESET yb_enable_base_scans_cost_model;
 RESET enable_bitmapscan;
+
+--
+-- #37394: no two inputs of a BitmapAnd apply the same clause
+--
+-- A Bitmap Index Scan can apply a clause as a Storage Index Filter.  Its row
+-- estimate counts the clause then.  A BitmapAnd multiplies the estimates of
+-- its inputs, so it must not have two inputs that apply the same clause.
+CREATE TABLE bm_filter (k INT, a INT, b INT, v CHAR(1000), PRIMARY KEY (k ASC));
+INSERT INTO bm_filter
+    SELECT i, (i * 31) % 1000, (i * 47) % 1000, i::text
+    FROM generate_series(1, 10000) i;
+CREATE INDEX bm_filter_a ON bm_filter (a ASC);
+CREATE INDEX bm_filter_b_av ON bm_filter (b ASC) INCLUDE (a, v);
+ANALYZE bm_filter;
+
+SET yb_enable_cbo = on;
+-- Compare the bitmap scans with each other only.
+SET enable_seqscan = off;
+SET enable_indexscan = off;
+\set query 'SELECT a, b, v FROM bm_filter WHERE a BETWEEN 100 AND 199'
+
+-- bm_filter_b_av has all the columns of the query.  A scan of it can apply
+-- the range on a as a filter only.  bm_filter_a applies the range already.
+EXPLAIN (COSTS OFF) :query;
+
+-- bm_filter_b_av can apply both ranges.  It has the range on a in common
+-- with bm_filter_a.
+EXPLAIN (COSTS OFF) :query AND b < 500;
+
+-- Each arm of a BitmapOr on bm_filter_b_av applies the range on a.
+EXPLAIN (COSTS OFF) :query AND (b < 200 OR b >= 800);
+
+-- Both indexes apply c = 0 as a filter, so the scan uses one of them.
+-- Without c = 0 the inputs have no clause in common, and the BitmapAnd stays.
+CREATE TABLE bm_shared (k INT, a INT, b INT, c INT, v CHAR(1000), PRIMARY KEY (k ASC));
+INSERT INTO bm_shared
+    SELECT i, i % 100, i / 100, (i % 100 + i / 100) % 2, i::text
+    FROM generate_series(0, 9999) i;
+CREATE INDEX bm_shared_a ON bm_shared (a ASC) INCLUDE (c);
+CREATE INDEX bm_shared_b ON bm_shared (b ASC) INCLUDE (c);
+ANALYZE bm_shared;
+EXPLAIN (COSTS OFF) SELECT * FROM bm_shared WHERE a < 10 AND b < 10 AND c = 0;
+SELECT count(*) FROM bm_shared WHERE a < 10 AND b < 10 AND c = 0;
+EXPLAIN (COSTS OFF) SELECT * FROM bm_shared WHERE a < 10 AND b < 10;
+
+RESET enable_indexscan;
+RESET enable_seqscan;
+RESET yb_enable_cbo;
+DROP TABLE bm_filter;
+DROP TABLE bm_shared;

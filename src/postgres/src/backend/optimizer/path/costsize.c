@@ -8973,6 +8973,14 @@ yb_remove_or_quals_implied_by_indexclauses(List *qual_clauses,
 	return qual_clauses;
 }
 
+/*
+ * yb_bitmap_index_selectivity
+ *	  Selectivity of a bitmap index scan of the path.
+ *
+ * It counts the index conditions and the clauses that the scan applies as
+ * storage filters.  choose_bitmap_and() needs to know those filters, so they
+ * are saved in path->yb_bitmap_idx_filters.
+ */
 static Selectivity
 yb_bitmap_index_selectivity(IndexPath *path,
 							PlannerInfo *root,
@@ -9022,7 +9030,8 @@ yb_bitmap_index_selectivity(IndexPath *path,
 		list_free(index_colrefs);
 	}
 
-	all_index_quals = list_concat(index_remote_quals, index_conds);
+	path->yb_bitmap_idx_filters = index_remote_quals;
+	all_index_quals = list_concat_copy(index_remote_quals, index_conds);
 
 	/*
 	 * As in genericcostestimate(), a partial index's predicate counts when
