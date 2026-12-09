@@ -34,6 +34,7 @@
 #include "yb/util/pg_util.h"
 #include "yb/util/result.h"
 #include "yb/util/status_format.h"
+#include "yb/util/subprocess.h"
 #include "yb/util/test_util.h"
 #include "yb/util/to_stream.h"
 #include "yb/util/tsan_util.h"
@@ -229,8 +230,7 @@ class PgWrapperTest : public PgWrapperTestHelper<ConnectionStrategy<false, false
     verify(
         "", "log_min_messages='foo'", "", "",
         "invalid value.*log_min_messages.*"
-        "Available values:.* "
-        "info, notice, warning, error, log, fatal, panic",
+        "Unrecognized log level",
         "");
 
     // HBA validation
@@ -575,6 +575,34 @@ TEST_F(PgWrapperOneNodeClusterTest, TestPgStatUserTablesPersistence) {
       last_analyze_time_after_restart.ToMicroseconds());
 }
 
+class PgWrapperLocalhostTest : public PgWrapperOneNodeClusterTest {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgWrapperOneNodeClusterTest::UpdateMiniClusterOptions(options);
+    // Bind to 127.0.0.1, which is what "localhost" resolves to.
+    options->bind_to_unique_loopback_addresses = false;
+    options->wait_for_tservers_to_accept_ysql_connections = true;
+  }
+};
+
+// With no host given, YB's libpq must connect to localhost over TCP rather than to a Unix socket in
+// DEFAULT_PGSOCKET_DIR: the tserver puts its socket in a per-tserver directory instead.
+TEST_F(PgWrapperLocalhostTest, ConnectWithoutHost) {
+  ASSERT_EQ(pg_ts->bind_host(), "127.0.0.1");
+  // Go through env so that PGHOST and PGHOSTADDR from the test's environment can't supply a host.
+  const std::vector<std::string> argv{
+      "/usr/bin/env", "-u", "PGHOST", "-u", "PGHOSTADDR",
+      GetPostgresInstallRoot() + "/bin/ysqlsh",
+      "-p", std::to_string(pg_ts->ysql_port()),
+      "-U", "yugabyte",
+      "-X", "-A", "-t",
+      "-c", "SELECT 1"};
+  Subprocess proc(argv.front(), argv);
+  std::string out, err;
+  ASSERT_OK_PREPEND(proc.Call(&out, &err), Format("ysqlsh stderr: $0", err));
+  ASSERT_EQ(boost::trim_copy(out), "1");
+}
+
 class PgWrapperSingleNodeLongTxnTest : public PgWrapperOneNodeClusterTest {
  public:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
@@ -876,6 +904,7 @@ TEST_F(PgWrapperFlagsTest, YB_DISABLE_TEST_IN_TSAN(VerifyGFlagRuntimeTag)) {
 
   // Verify changing non-runtime flag fails
   ASSERT_NOK(SetFlagOnAllTServers("max_connections", "47"));
+  ASSERT_NOK(SetFlagOnAllTServers("ysql_conn_mgr_sequence_support_mode", "session"));
 }
 
 class PgWrapperOverrideFlagsTest : public PgWrapperFlagsTest {
@@ -1213,8 +1242,7 @@ TEST_F(PgWrapperCoDependentFlagsTest, ValidateCoDependentFlags) {
   ASSERT_NO_FATALS(expect_err(
       {{"enable_object_locking_for_table_locks", "true"}},
       "enable_object_locking_for_table_locks"));
-  // Object locking requires both transactional DDL and concurrent DDL, so all three have to move
-  // together, in any order.
+  // Object locking requires transactional DDL, so the two have to move together, in any order.
   ASSERT_NO_FATALS(expect_ok({
       {"enable_object_locking_for_table_locks", "true"},
       {"ysql_yb_ddl_transaction_block_enabled", "true"},
@@ -1224,6 +1252,12 @@ TEST_F(PgWrapperCoDependentFlagsTest, ValidateCoDependentFlags) {
       {"ysql_yb_ddl_transaction_block_enabled", "true"},
       {"ysql_enable_concurrent_ddl", "true"},
       {"enable_object_locking_for_table_locks", "true"},
+  }));
+  // Object locking with concurrent DDL off runs DDLs in a database one at a time.
+  ASSERT_NO_FATALS(expect_ok({
+      {"enable_object_locking_for_table_locks", "true"},
+      {"ysql_yb_ddl_transaction_block_enabled", "true"},
+      {"ysql_enable_concurrent_ddl", "false"},
   }));
   ASSERT_EQ(ASSERT_RESULT(ts->GetFlag("enable_object_locking_for_table_locks")), "false");
   ASSERT_EQ(ASSERT_RESULT(ts->GetFlag("ysql_yb_ddl_transaction_block_enabled")), "false");
@@ -1321,6 +1355,11 @@ TEST_F(PgWrapperCoDependentFlagsTest, ValidateCoDependentFlags) {
   // FLAG_IN_SET_VALIDATOR
   ASSERT_NO_FATALS(expect_err({{"otel_internal_log_level", "nope"}}, "otel_internal_log_level"));
   ASSERT_NO_FATALS(expect_ok({{"otel_internal_log_level", "warning"}}));
+  ASSERT_NO_FATALS(expect_err(
+      {{"ysql_conn_mgr_sequence_support_mode", "pooled"}}, "ysql_conn_mgr_sequence_support_mode"));
+  ASSERT_NO_FATALS(expect_ok({{"ysql_conn_mgr_sequence_support_mode", "session"}}));
+  ASSERT_NO_FATALS(expect_ok(
+      {{"ysql_conn_mgr_sequence_support_mode", "pooled_with_currval_lastval"}}));
 
   // FLAG_GT_VALUE_VALIDATOR
   ASSERT_NO_FATALS(expect_err({{"pg_client_heartbeat_interval_ms", "500"}},

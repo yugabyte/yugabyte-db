@@ -38,6 +38,7 @@ import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.typesafe.config.Config;
 import com.yugabyte.yw.cloud.AbstractInitializer;
+import com.yugabyte.yw.cloud.InstanceTypeDiskLimitsUpdater;
 import com.yugabyte.yw.cloud.PublicCloudConstants;
 import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
 import com.yugabyte.yw.common.PlatformServiceException;
@@ -56,6 +57,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.UUID;
+import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
@@ -75,6 +77,8 @@ public class AWSInitializer extends AbstractInitializer {
   @Inject Config config;
 
   @Inject RuntimeConfGetter runtimeConfGetter;
+
+  @Inject InstanceTypeDiskLimitsUpdater instanceTypeDiskLimitsUpdater;
 
   /**
    * Entry point to initialize AWS. This will create the various InstanceTypes and their
@@ -154,6 +158,20 @@ public class AWSInitializer extends AbstractInitializer {
       LOG.info("Successfully stored pricing info for region {}", region.getCode());
     }
     LOG.info("Successfully finished parsing pricing info.");
+
+    try {
+      if (runtimeConfGetter.getConfForScope(
+          provider, ProviderConfKeys.storeInstanceTypeDiskLimits)) {
+        instanceTypeDiskLimitsUpdater.updateAws(
+            provider,
+            context.getAvailableInstances().stream()
+                .map(productAttrs -> productAttrs.get("instanceType"))
+                .collect(Collectors.toSet()));
+      }
+    } catch (Exception e) {
+      LOG.warn(
+          "Failed to update disk limits of instance types for provider {}", provider.getUuid(), e);
+    }
   }
 
   /**

@@ -13,6 +13,7 @@ package com.yugabyte.yw.common;
 import static com.yugabyte.yw.common.Util.getDataDirectoryPath;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.typesafe.config.Config;
@@ -64,6 +65,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -107,6 +109,14 @@ public class SupportBundleUtil {
     SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd");
     Date dateToday = sdf.parse(sdf.format(new Date()));
     return dateToday;
+  }
+
+  /**
+   * Truncates a date to midnight local time. Needed when comparing a caller-supplied instant
+   * against dates parsed out of log file names, which carry no time of day.
+   */
+  public Date getDateWithoutTime(Date date) {
+    return new DateTime(date).withTimeAtStartOfDay().toDate();
   }
 
   public Date getDateFromBundleFileName(String fileName) throws ParseException {
@@ -474,7 +484,8 @@ public class SupportBundleUtil {
 
     String fileErrorMessage =
         errorMessage + System.lineSeparator() + ExceptionUtils.getStackTrace(e);
-    writeStringToFile(fileErrorMessage, localFilePath);
+    // The exception message can quote the failed command's output.
+    writeKubectlOutputToFile(fileErrorMessage, localFilePath);
   }
 
   public enum KubernetesResourceType {
@@ -574,15 +585,19 @@ public class SupportBundleUtil {
     }
   }
 
+  /**
+   * For the metadata JSON, which the tree redaction has already handled; it can still carry the
+   * telemetry exporter credentials (PLAT-22613). Raw kubectl/helm output goes through
+   * writeKubectlOutputToFile instead, which also redacts the gflags.
+   */
   public boolean writeStringToFile(String message, String localFilePath, boolean append) {
+    return write(RedactingService.redactTelemetryCredentials(message), localFilePath, append);
+  }
+
+  private boolean write(String content, String localFilePath, boolean append) {
     try {
-      // Bundle files hold raw kubectl/helm output -- "helm get values" and the pod specs both
-      // inline the telemetry exporter credentials (PLAT-22613).
       FileUtils.writeStringToFile(
-          new File(localFilePath),
-          RedactingService.redactTelemetryCredentials(message),
-          Charset.forName("UTF-8"),
-          append);
+          new File(localFilePath), content, Charset.forName("UTF-8"), append);
       return true;
     } catch (IOException e) {
       log.error("Failed writing output string to file: ", e);
@@ -592,6 +607,31 @@ public class SupportBundleUtil {
 
   public boolean writeStringToFile(String message, String localFilePath) {
     return writeStringToFile(message, localFilePath, false);
+  }
+
+  /**
+   * Writes raw kubectl/helm output, which carries the universe gflags ("helm get values" always,
+   * and the pod specs as container args with charts before PLAT-13974) and the telemetry
+   * credentials. The gflags are redacted as KubernetesManager redacts kubectl output for the log,
+   * with the passes that can run past an unclosed value one line at a time. That redaction cuts an
+   * HBA line from ldapbindpasswd to its end, so it is not for the metadata JSON, which the tree
+   * redaction has already handled.
+   */
+  public boolean writeKubectlOutputToFile(String output, String localFilePath) {
+    String redacted;
+    try {
+      // NativeKubernetesManager returns null for these commands; the file is left empty.
+      redacted =
+          RedactingService.redactTelemetryCredentials(
+              RedactingService.redactShellOutput(
+                  Objects.toString(output, ""), RedactionTarget.LOGS));
+    } catch (RuntimeException e) {
+      log.error(
+          "Failed to redact the output for {}; leaving it out of the bundle.", localFilePath, e);
+      withholdFile(Paths.get(localFilePath));
+      return false;
+    }
+    return write(redacted, localFilePath, false);
   }
 
   /**
@@ -658,7 +698,7 @@ public class SupportBundleUtil {
 
         String resourceOutput =
             kubernetesManager.getServiceAccountPermissions(config, roleData, kubectlOutputFormat);
-        writeStringToFile(resourceOutput, localFilePath);
+        writeKubectlOutputToFile(resourceOutput, localFilePath);
       } catch (Exception e) {
         logK8sError(
             String.format(
@@ -1120,7 +1160,8 @@ public class SupportBundleUtil {
    * @param bundlePath The path to the support bundle directory
    * @param universe The universe object for which support bundle is created
    */
-  private void redactSensitiveFilesInBundle(String bundlePath, Universe universe) {
+  @VisibleForTesting
+  void redactSensitiveFilesInBundle(String bundlePath, Universe universe) {
     try {
       Path bundleDir = Paths.get(bundlePath);
       if (!Files.exists(bundleDir)) {
@@ -1138,7 +1179,7 @@ public class SupportBundleUtil {
             .forEach(path -> redactSensitiveFile(path, universe));
       }
     } catch (Exception e) {
-      log.warn("Error while redacting sensitive files in bundle: ", e);
+      log.error("Failed to redact the server.conf files in {}", bundlePath, e);
     }
   }
 
@@ -1164,7 +1205,25 @@ public class SupportBundleUtil {
               ? "PostgreSQL log"
               : "server.conf");
     } catch (Exception e) {
-      log.warn("Error while redacting file {}: ", filePath, e);
+      log.error("Failed to redact {}; leaving its contents out of the bundle.", filePath, e);
+      withholdFile(filePath);
+    }
+  }
+
+  /** Replaces a file that could not be redacted, or deletes it if that fails too. */
+  private static void withholdFile(Path filePath) {
+    try {
+      FileUtils.writeStringToFile(
+          filePath.toFile(),
+          "Contents withheld: redaction failed, see the YBA log.\n",
+          StandardCharsets.UTF_8);
+    } catch (Exception e) {
+      log.error("Failed to withhold {}; deleting it.", filePath, e);
+      try {
+        Files.deleteIfExists(filePath);
+      } catch (Exception e2) {
+        log.error("Failed to delete unredacted file {}", filePath, e2);
+      }
     }
   }
 }

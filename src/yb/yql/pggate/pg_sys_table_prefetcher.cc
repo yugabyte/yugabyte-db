@@ -49,6 +49,8 @@
 #include "yb/yql/pggate/pggate_flags.h"
 #include "yb/yql/pggate/util/ybc_util.h"
 
+#include "yb/util/strongly_typed_bool.h"
+
 DEFINE_NON_RUNTIME_bool(ysql_enable_read_request_caching, true, "Enable read request caching");
 DEFINE_NON_RUNTIME_uint32(pg_cache_response_renew_soft_lifetime_limit_ms, 3 * 60 * 1000,
     "Lifetime limit for response cache soft renewing process");
@@ -68,6 +70,10 @@ static_assert(static_cast<int>(YB_YQL_PREFETCH_KIND_HIGH_PRIORITY) ==
               static_cast<int>(YSQL_CATALOG_PREFETCH_HIGH_PRIORITY));
 
 namespace {
+
+// Whether this prefetch has already been served a request, which is what stops a
+// later round from asking to be sent away.
+YB_STRONGLY_TYPED_BOOL(PrefetchHasStarted);
 
 using ColumnIdsContainer = std::vector<int>;
 using DataHolder = std::shared_ptr<std::remove_const_t<PrefetchedDataHolder::element_type>>;
@@ -243,12 +249,21 @@ auto TemporaryClearInsignificantFields(LWPgsqlReadRequestPB& req) {
   const auto metrics_capture =
     req.has_metrics_capture() ? std::optional(req.metrics_capture()) : std::nullopt;
   req.clear_metrics_capture();
-  return ScopeExit([&req, stmt_id, metrics_capture] () {
+  // Unlike catalog_prefetch_kind above, this one is cleared. It says where the request falls in
+  // its own prefetch rather than what it asks for, and the same tables requested first by one
+  // prefetch and second by another must still share an entry.
+  const auto continuation = req.has_catalog_prefetch_continuation()
+      ? std::optional(req.catalog_prefetch_continuation()) : std::nullopt;
+  req.clear_catalog_prefetch_continuation();
+  return ScopeExit([&req, stmt_id, metrics_capture, continuation] () {
     if (stmt_id) {
       req.set_stmt_id(*stmt_id);
     }
     if (metrics_capture) {
       req.set_metrics_capture(*metrics_capture);
+    }
+    if (continuation) {
+      req.set_catalog_prefetch_continuation(*continuation);
     }
   });
 }
@@ -332,17 +347,22 @@ class VersionInfoWriter {
   FATAL_INVALID_ENUM_VALUE(PrefetchingCacheMode, mode);
 }
 
+// prefetch_has_started suppresses the ask once this prefetch has been served anything, so the
+// decision is taken once, on its opening round. Being sent away discards everything fetched so
+// far -- PgSysTablePrefetcher::Prefetch resets its state -- and the opening round is the one
+// round with nothing to discard.
 [[nodiscard]] PgSession::CacheOptions BuildCacheOptions(
     yb::ThreadSafeArena* arena, const ReadHybridTime& catalog_read_time,
     const std::vector<OperationInfo>& ops, const PrefetcherOptions::CachingInfo& caching_info,
-    bool completes_connection_prefetch) {
+    PrefetchHasStarted prefetch_has_started) {
   return {
       .key_group = caching_info.db_oid,
       .key_value = BuildCacheKey(arena, catalog_read_time, ops, caching_info.version_info),
       .lifetime_threshold_ms = GetCacheLifetimeThreshold(caching_info.mode),
       .catalog_version = caching_info.version_info.version,
       .lookup_only = caching_info.mode == PrefetchingCacheMode::TRUST_CACHE_LOOKUP_ONLY,
-      .completes_connection_prefetch = completes_connection_prefetch
+      .send_away_if_fill_in_flight =
+          caching_info.send_away_if_fill_in_flight && !prefetch_has_started
   };
 }
 
@@ -361,15 +381,18 @@ auto MakeGenerator(const std::vector<OperationInfo>& ops) {
 
 Result<rpc::CallResponsePtr> Run(
     yb::ThreadSafeArena* arena, PgSession* session, const std::vector<OperationInfo>& ops,
-    const PrefetcherOptions& options, bool completes_connection_prefetch) {
+    const PrefetcherOptions& options, bool completes_connection_prefetch,
+    PrefetchHasStarted prefetch_has_started) {
   PgDocResponse response(
       VERIFY_RESULT(session->RunAsync(
           make_lw_function(MakeGenerator(ops)),
           options.caching_info
               ? std::optional(BuildCacheOptions(
                   arena, session->catalog_read_time(), ops, *options.caching_info,
-                  completes_connection_prefetch))
-              : std::nullopt)),
+                  prefetch_has_started))
+              : std::nullopt,
+          {.part_of_connection_prefetch = options.part_of_connection_prefetch,
+           .completes_connection_prefetch = completes_connection_prefetch})),
       {TableType::SYSTEM, IsForWritePgDoc::kFalse, IsOpBuffered::kFalse,
        SingleRelationOid(ops, [](const OperationInfo& info) {
          return info.table->pg_table_id().object_oid; })});
@@ -400,11 +423,12 @@ class Loader {
  public:
   Loader(PgSession* session, const std::shared_ptr<ThreadSafeArena>& arena,
          size_t estimated_size, const PrefetcherOptions& options,
-         bool completes_connection_prefetch)
+         bool completes_connection_prefetch, bool continuation)
       : session_(session),
         arena_(arena),
         options_(options),
-        completes_connection_prefetch_(completes_connection_prefetch) {
+        completes_connection_prefetch_(completes_connection_prefetch),
+        continuation_(continuation) {
     op_info_.reserve(estimated_size);
   }
 
@@ -435,6 +459,8 @@ class Loader {
     // master decides admission from the operations in pgsql_batch, so a copy on the index request
     // would be read by nobody.
     req.set_catalog_prefetch_kind(static_cast<YsqlCatalogPrefetchKindPB>(options_.kind));
+    // Set on the operation for the same reason as the kind: the master reads pgsql_batch.
+    req.set_catalog_prefetch_continuation(continuation_);
     // All catalog reads of one round go to the sys catalog tablet in a single RPC, and DocDB
     // checks each read's size limit against the whole RPC response. The same limit on every
     // read therefore caps the combined response of the round.
@@ -471,6 +497,9 @@ class Loader {
   // Load data from all prepared operations and place the result into data_container
   Status Load(DataContainer* data_container) {
     VLOG(2) << "Loader::Load";
+    // continuation_ says this is a later request of the same connection prefetch; a round after
+    // the first is a later round of this request. Either one means the prefetch has started.
+    auto prefetch_has_started = PrefetchHasStarted(continuation_);
     while (!op_info_.empty()) {
       if (yb_debug_log_catcache_events) {
         std::set<std::string> table_names;
@@ -480,7 +509,9 @@ class Loader {
         LOG(INFO) << "Initiating prefetching for tables " << yb::ToString(table_names);
       }
       auto response = VERIFY_RESULT(
-          Run(arena_.get(), session_, op_info_, options_, completes_connection_prefetch_));
+          Run(arena_.get(), session_, op_info_, options_, completes_connection_prefetch_,
+              prefetch_has_started));
+      prefetch_has_started = PrefetchHasStarted::kTrue;
       Status remove_predicate_status;
       ResultFunctorAdapter<bool, OperationInfo&> remove_predicate(
           &remove_predicate_status,
@@ -517,6 +548,7 @@ class Loader {
   std::shared_ptr<ThreadSafeArena> arena_;
   const PrefetcherOptions options_;
   const bool completes_connection_prefetch_;
+  const bool continuation_;
 };
 
 } // namespace
@@ -530,7 +562,8 @@ std::string PrefetcherOptions::CachingInfo::ToString() const {
 }
 
 std::string PrefetcherOptions::ToString() const {
-  return YB_STRUCT_TO_STRING(caching_info, fetch_row_limit, kind, fetch_size_limit);
+  return YB_STRUCT_TO_STRING(
+      caching_info, fetch_row_limit, kind, fetch_size_limit, part_of_connection_prefetch);
 }
 
 class PgSysTablePrefetcher::Impl {
@@ -590,7 +623,7 @@ class PgSysTablePrefetcher::Impl {
               registered_for_loading_.end(),
               [](const auto& lhs, const auto& rhs) { return lhs.table_id < rhs.table_id; });
     Loader loader(session, arena_, registered_for_loading_.size(), options_,
-                  completes_connection_prefetch);
+                  completes_connection_prefetch, served_a_request_);
     PgObjectId prev_table_id;
     for (const auto& item : registered_for_loading_) {
       // Load table once in spite of the fact it might be registered for preloading multiple times.
@@ -600,7 +633,12 @@ class PgSysTablePrefetcher::Impl {
       }
     }
     registered_for_loading_.clear();
-    return loader.Load(&data_);
+    RETURN_NOT_OK(loader.Load(&data_));
+    // Only after one has been served. A request that failed left nothing behind, and
+    // PgSysTablePrefetcher::Prefetch throws this object away on failure anyway, so the next
+    // attempt starts over and its opening request is a new prefetch again.
+    served_a_request_ = true;
+    return Status::OK();
   }
 
   const PrefetcherOptions& options() const {
@@ -612,6 +650,9 @@ class PgSysTablePrefetcher::Impl {
   boost::container::small_vector<RegisteredItem, 64> registered_for_loading_;
   DataContainer data_;
   const PrefetcherOptions options_;
+  // Whether a request of this prefetch has already been served, so the master can tell the
+  // opening request of a prefetch from the ones that continue work it has already admitted.
+  bool served_a_request_ = false;
 };
 
 PgSysTablePrefetcher::PgSysTablePrefetcher(const PrefetcherOptions& options)

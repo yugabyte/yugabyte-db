@@ -3,6 +3,7 @@ package com.yugabyte.yw.models.helpers.exporters.metrics;
 import static io.swagger.annotations.ApiModelProperty.AccessMode.READ_WRITE;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.yugabyte.yw.models.helpers.MetricCollectionLevel;
 import io.swagger.annotations.ApiModel;
 import io.swagger.annotations.ApiModelProperty;
@@ -43,6 +44,8 @@ public class MetricsExportConfig {
       example =
           "[\"MASTER_EXPORT\", \"TSERVER_EXPORT\", \"YSQL_EXPORT\", \"CQL_EXPORT\","
               + " \"NODE_EXPORT\", \"NODE_AGENT_EXPORT\", \"OTEL_EXPORT\"]")
+  // EnumSet, not Jackson's default HashSet, so targets read from JSON come back in enum order.
+  @JsonDeserialize(as = EnumSet.class)
   private Set<ScrapeConfigTargetType> scrapeConfigTargets =
       EnumSet.allOf(ScrapeConfigTargetType.class);
 

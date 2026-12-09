@@ -12,10 +12,8 @@ import {
   PlacementAZ,
   PlacementRegion
 } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
-import {
-  AZ_NOT_PREFERRED,
-  AZ_PREFFERED_HIGHEST_RANK
-} from '../../create-universe/helpers/constants';
+import { AZ_NOT_PREFERRED, AZ_PREFFERED_HIGHEST_RANK } from '../../create-universe/helpers/constants';
+import { getAzRankGetter } from '../leaderPreference';
 import {
   countRegionsAzsAndNodes,
   countNodesInAzByType,
@@ -23,7 +21,7 @@ import {
   getDedicatedTserverMasterDisplayCounts,
   getResilientType,
   useEditUniverseContext,
-  useIsUniverseEditActionDisabled,
+  useIsPlacementEditDisabled,
   withUniverseResource
 } from '../EditUniverseUtils';
 import { K8OperatorEditBlockedTooltip } from '../K8OperatorEditBlockedTooltip';
@@ -37,6 +35,9 @@ import { PreferredInfoModal } from '@app/redesign/features-v2/universe/create-un
 import EditIcon from '@app/redesign/assets/edit2.svg';
 import PreferredRankStarIcon from '@app/redesign/assets/preferred-rank-star.svg';
 import HelpCircleIcon from '@app/redesign/assets/help-circle.svg';
+import { ENABLE_ADD_PROVIDER_EDIT } from '../../create-universe/helpers/providerConfigurations';
+import { getNodeCountByProvider } from '../edit-provider/providerEditUtils';
+import { ProviderDivider, ProviderGlyph } from '../edit-provider/ProviderGlyph';
 
 export type ClusterInstanceCardEditMenuItem = {
   id: string;
@@ -109,15 +110,11 @@ const regionTableDetailPanelProps = ({ row }: { row: { getIsExpanded: () => bool
   }
 });
 
-const isAzPreferred = (az: PlacementAZ) =>
-  az.leader_affinity === true && (az.leader_preference ?? AZ_NOT_PREFERRED) > AZ_NOT_PREFERRED;
-
-const PreferredAzTag: FC<{ az: PlacementAZ }> = ({ az }) => {
+const PreferredAzTag: FC<{ rank: number }> = ({ rank }) => {
   const { t } = useTranslation('translation', { keyPrefix: 'editUniverse.placement' });
   const theme = useTheme();
-  const rank = az.leader_preference ?? AZ_NOT_PREFERRED;
 
-  if (isAzPreferred(az)) {
+  if (rank > AZ_NOT_PREFERRED) {
     return (
       <YBTag
         size="medium"
@@ -184,7 +181,7 @@ export const ClusterInstanceCard: FC<ClusterInstanceCardProps> = ({
 }) => {
   const { t } = useTranslation('translation', { keyPrefix: 'editUniverse.placement' });
   const { universeData } = useEditUniverseContext();
-  const isEditActionDisabled = useIsUniverseEditActionDisabled();
+  const isEditActionDisabled = useIsPlacementEditDisabled();
   const [showPreferredInfoModal, setShowPreferredInfoModal] = useState(false);
   if (!universeData) return null;
   const universeUUID = universeData.info?.universe_uuid;
@@ -198,7 +195,19 @@ export const ClusterInstanceCard: FC<ClusterInstanceCardProps> = ({
   const isReadReplicaCluster = cluster.cluster_type === ClusterSpecClusterType.ASYNC;
   const dedicatedFromSpec = !!cluster.node_spec?.dedicated_nodes;
   const regionList = placement.cloud_list.map((cloud) => cloud.region_list).flat();
-  const hasPreferredAz = regionList.some((region) => (region.az_list ?? []).some(isAzPreferred));
+  // Flattening drops each region's cloud; keep it for the per-row provider icon.
+  const regionCloudCode = new Map(
+    placement.cloud_list.flatMap((cloud) =>
+      (cloud.region_list ?? []).map((region) => [region, cloud.code] as const)
+    )
+  );
+  const showProviders =
+    ENABLE_ADD_PROVIDER_EDIT && new Set(placement.cloud_list.map((cloud) => cloud.code)).size > 1;
+  const rankOf = getAzRankGetter(regionList.flatMap((region) => region?.az_list ?? []));
+  // Leader preference only applies to the primary cluster.
+  const hasPreferredAz =
+    !isReadReplicaCluster &&
+    regionList.some((region) => (region?.az_list ?? []).some((az) => rankOf(az) > AZ_NOT_PREFERRED));
 
   const dedicatedDisplayTotals = getDedicatedTserverMasterDisplayCounts(
     universeData,
@@ -237,7 +246,7 @@ export const ClusterInstanceCard: FC<ClusterInstanceCardProps> = ({
     Header: () => <PreferredColumnHeader onHelpClick={() => setShowPreferredInfoModal(true)} />,
     // eslint-disable-next-line react/display-name
     Cell: ({ row: azRow }: { row: { original: PlacementAZ } }) => (
-      <PreferredAzTag az={azRow.original} />
+      <PreferredAzTag rank={rankOf(azRow.original)} />
     )
   };
 
@@ -493,7 +502,25 @@ export const ClusterInstanceCard: FC<ClusterInstanceCardProps> = ({
                   masters: dedicatedDisplayTotals.master,
                   keyPrefix: 'editUniverse.placement'
                 })
-              : regionStats.totalNodes}
+              : showProviders
+                ? (
+                    <Box
+                      component="span"
+                      data-testid="total-nodes-by-provider"
+                      sx={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                    >
+                      {regionStats.totalNodes} (
+                      {getNodeCountByProvider(placement).map(({ code, count }, index) => (
+                        <Fragment key={code}>
+                          {index > 0 && ' + '}
+                          <ProviderGlyph code={code} />
+                          {count}
+                        </Fragment>
+                      ))}
+                      )
+                    </Box>
+                  )
+                : regionStats.totalNodes}
           </StyledValue>
         </Box>
       </StyledClusterInfo>
@@ -516,6 +543,12 @@ export const ClusterInstanceCard: FC<ClusterInstanceCardProps> = ({
               // eslint-disable-next-line react/display-name
               Cell: ({ cell }: any) => (
                 <Box sx={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  {showProviders && (
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: '8px', mr: '2px' }}>
+                      <ProviderGlyph code={regionCloudCode.get(cell.row.original)} />
+                      <ProviderDivider />
+                    </Box>
+                  )}
                   <span>{getFlagFromRegion(cell.row.original.code)}</span>
                   <span>{cell.row.original.code}</span>
                 </Box>

@@ -23,6 +23,13 @@
 /* ----------------
  *		pg_yb_password_history definition.  cpp turns this into
  *		typedef struct FormData_pg_yb_password_history
+ *
+ * The DocDB range key is (pwdhstrole, pwdhstchangetime), so a forward scan
+ * returns one role's rows in ascending pwdhstchangetime order.  The reuse code
+ * depends on this ordering.  NOTE: for system catalogs the storage key column
+ * order follows the struct declaration order below, not the order in
+ * DECLARE_UNIQUE_INDEX_PKEY (see YBCAddSysCatalogColumns in yb_bootstrap.c) --
+ * do not reorder these fields.
  * ----------------
  */
 CATALOG(pg_yb_password_history,8118,YbPasswordHistoryRelationId) BKI_SHARED_RELATION BKI_ROWTYPE_OID(8119,YbPasswordHistoryRelation_Rowtype_Id) BKI_SCHEMA_MACRO
@@ -42,6 +49,6 @@ CATALOG(pg_yb_password_history,8118,YbPasswordHistoryRelationId) BKI_SHARED_RELA
  */
 typedef FormData_pg_yb_password_history *Form_pg_yb_password_history;
 
-DECLARE_UNIQUE_INDEX_PKEY(pg_yb_password_history_pwdhstrole_pwdhstchangetime_index, 8120, YbPasswordHistoryPwdhstrolePwdhstchangetimeIndexId, on pg_yb_password_history using btree(pwdhstrole oid_ops, pwdhstchangetime timestamptz_ops));
+DECLARE_UNIQUE_INDEX_PKEY(pg_yb_password_history_pwdhstrole_pwdhstchangetime_index, 8120, YbPasswordHistoryPwdhstrolePwdhstchangetimeIndexId, pg_yb_password_history, btree(pwdhstrole oid_ops, pwdhstchangetime timestamptz_ops));
 
 #endif							/* PG_YB_PASSWORD_HISTORY_H */

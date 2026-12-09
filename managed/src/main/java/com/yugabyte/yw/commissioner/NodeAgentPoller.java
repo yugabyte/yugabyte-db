@@ -439,7 +439,7 @@ public class NodeAgentPoller {
         log.info("Starting remote upgrade for node agent {}", nodeAgent);
         // Set up the config and symlink on the remote node agent.
         nodeAgentClient.startUpgrade(nodeAgent, upgradeParam);
-        log.info("Completed remote upgrade for node agent", nodeAgent);
+        log.info("Completed remote upgrade for node agent {}", nodeAgent);
         // Point the node agent to the new cert and key locally.
         // At this point, the node agent is still with old cert and key.
         // So, this client has to trust both old and new certs.
@@ -654,11 +654,13 @@ public class NodeAgentPoller {
   }
 
   public boolean versionMatched(NodeAgent nodeAgent) {
-    String ybaVersion = Util.getYbaVersion();
-    boolean versionMatched = Util.areYbVersionsEqual(ybaVersion, nodeAgent.getVersion(), true);
+    boolean versionMatched = nodeAgent.isOnYbaVersion();
     publishMetric(nodeAgent, NODE_AGENT_VERSION_MISMATCH_GAUGE, versionMatched ? 0 : 1);
     if (!versionMatched) {
-      log.debug("YBA version is {}. Version mismatched for node agent {}", ybaVersion, nodeAgent);
+      log.debug(
+          "YBA version is {}. Version mismatched for node agent {}",
+          Util.getYbaVersion(),
+          nodeAgent);
     }
     return versionMatched;
   }

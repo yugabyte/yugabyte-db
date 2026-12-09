@@ -132,6 +132,7 @@ DECLARE_int64(rocksdb_compact_flush_rate_limit_bytes_per_sec);
 DECLARE_string(fs_data_dirs);
 DECLARE_string(use_private_ip);
 DECLARE_bool(TEST_enable_ysql_operation_lease_expiry_check);
+DECLARE_bool(ysql_lease_reject_stale_ops);
 DECLARE_string(pgsql_proxy_bind_address);
 DECLARE_uint64(TEST_pg_auth_key);
 
@@ -255,6 +256,10 @@ Status MiniCluster::StartAsync(
   // pg process. The background ysql lease checker can call a method on a null pointer. This is only
   // an issue in the test harness so we disable the tserver's ysql op lease check for miniclusters.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_ysql_operation_lease_expiry_check) = false;
+  // Only tservers that run postgres start a YSQL lease refresher, and miniclusters usually run
+  // postgres on one tserver only. The others never hold a live lease, so they would refuse every
+  // YSQL op on the tablets they lead.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_lease_reject_stale_ops) = false;
 
   // This dictates the RF of newly created tables.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_replication_factor) = options_.num_tablet_servers >= 3 ? 3 : 1;
@@ -461,11 +466,14 @@ Status MiniCluster::AddTabletServer(
           GetTabletServerFsRoot(new_idx), ts_rpc_port, extra_opts, new_idx);
   } else {
     std::vector<std::string> dirs;
+    auto opts = extra_opts;
     for (int i = 0; i < options_.num_drives; ++i) {
       dirs.push_back(GetTabletServerDrive(new_idx, i));
+      if (i < narrow_cast<int>(options_.ts_drive_storage_tiers.size())) {
+        opts.fs_opts.tier_by_path[dirs.back()] = options_.ts_drive_storage_tiers[i];
+      }
     }
-    tablet_server = std::make_shared<MiniTabletServer>(
-          dirs, dirs, ts_rpc_port, extra_opts, new_idx);
+    tablet_server = std::make_shared<MiniTabletServer>(dirs, dirs, ts_rpc_port, opts, new_idx);
   }
 
   // set the master addresses
@@ -640,6 +648,40 @@ Result<TabletServerId> MiniCluster::StepDownMasterLeader(const std::string& new_
 
   RETURN_NOT_OK(StepDown(leader_mini_master->tablet_peer(), new_leader_uuid, ForceStepDown::kTrue));
   return actual_new_leader_uuid;
+}
+
+Status MiniCluster::StepDownMasterLeaderAndWaitForNewLeader(
+    const TabletServerId& new_leader_uuid, MonoDelta timeout) {
+  const auto old_leader_uuid = VERIFY_RESULT(GetLeaderMiniMaster())->permanent_uuid();
+  if (old_leader_uuid == new_leader_uuid) {
+    return Status::OK();
+  }
+  auto leader_moved = [&]() -> Result<bool> {
+    const auto leader_uuid = VERIFY_RESULT(GetLeaderMiniMaster())->permanent_uuid();
+    return new_leader_uuid.empty() ? leader_uuid != old_leader_uuid
+                                   : leader_uuid == new_leader_uuid;
+  };
+  return WaitFor([&]() -> Result<bool> {
+    if (VERIFY_RESULT(leader_moved())) {
+      return true;
+    }
+    const auto stepped_down_uuid = VERIFY_RESULT(GetLeaderMiniMaster())->permanent_uuid();
+    auto result = StepDownMasterLeader(new_leader_uuid);
+    if (!result.ok()) {
+      LOG(INFO) << "Master leader step down failed, retrying: " << result.status();
+      return false;
+    }
+    // Transfer is asynchronous; wait only until leadership leaves the stepped down master, the
+    // outer loop retries if another master won.
+    auto status = WaitFor([&]() -> Result<bool> {
+      return VERIFY_RESULT(GetLeaderMiniMaster())->permanent_uuid() != stepped_down_uuid;
+    }, 10s * kTimeMultiplier, "Wait for master leader to move");
+    if (!status.ok()) {
+      LOG(INFO) << status;
+      return false;
+    }
+    return leader_moved();
+  }, timeout, Format("Step down master leader to $0", new_leader_uuid));
 }
 
 
@@ -1238,6 +1280,17 @@ Result<std::vector<tablet::TabletPeerPtr>> ListTabletPeersForTableName(
       cluster, VERIFY_RESULT(FindTableId(cluster, table_name)), filter);
 }
 
+Result<std::vector<tablet::TabletPeerPtr>> WaitForTableNumPeers(
+    MiniCluster* cluster, const std::string& table_name, size_t num_peers, MonoDelta timeout,
+    ListPeersFilter filter) {
+  std::vector<tablet::TabletPeerPtr> peers;
+  RETURN_NOT_OK(WaitFor([&]() -> Result<bool> {
+    peers = VERIFY_RESULT(ListTabletPeersForTableName(cluster, table_name, filter));
+    return peers.size() == num_peers;
+  }, timeout, Format("Table $0 has $1 peers", table_name, num_peers)));
+  return peers;
+}
+
 Result<std::vector<tablet::TabletPtr>> ListTabletsForTableName(
     MiniCluster* cluster, const std::string& table_name, ListPeersFilter filter) {
   return PeersToTablets(VERIFY_RESULT(ListTabletPeersForTableName(cluster, table_name, filter)));
@@ -1789,32 +1842,53 @@ Status InvokeSplitTabletRpcAndWaitForDataCompacted(
 }
 
 Status WaitAllReplicasSynchronizedWithLeader(
-    MiniCluster* cluster, CoarseTimePoint deadline) {
-  auto leaders = ListTabletPeers(cluster, ListPeersFilter::kLeaders);
-  std::unordered_map<TabletId, int64_t> last_committed_idx;
-  for (const auto& peer : leaders) {
-    auto idx = VERIFY_RESULT(peer->GetConsensus())->GetLastCommittedOpId().index;
-    last_committed_idx.emplace(peer->tablet_id(), idx);
-    LOG(INFO) << "Committed op id for " << peer->tablet_id() << ": " << idx;
+    MiniCluster* cluster, CoarseTimePoint deadline,
+    RequireLeaderIsReady require_leader_is_ready, WaitForApplied wait_for_applied) {
+  std::unordered_map<TabletId, std::vector<tablet::TabletPeerPtr>> tablet_peers;
+  for (auto& peer : ListTabletPeers(cluster, ListPeersFilter::kAll)) {
+    tablet_peers[peer->tablet_id()].push_back(std::move(peer));
   }
-  auto non_leaders = ListTabletPeers(cluster, ListPeersFilter::kNonLeaders);
-  for (const auto& peer : non_leaders) {
-    auto it = last_committed_idx.find(peer->tablet_id());
-    if (it == last_committed_idx.end()) {
-      return STATUS_FORMAT(IllegalState, "Unknown committed op id for $0", peer->tablet_id());
-    }
+  for (const auto& [tablet_id, peers] : tablet_peers) {
+    int64_t committed_idx = -1;
     RETURN_NOT_OK(Wait(
-        [idx = it->second, peer]() -> Result<bool> {
-          return VERIFY_RESULT(peer->GetConsensus())->GetLastCommittedOpId().index >= idx;
+        [&peers, &committed_idx, require_leader_is_ready]() -> Result<bool> {
+          // Two peers may match during a leader change; take the higher index.
+          for (const auto& peer : peers) {
+            auto peer_consensus = VERIFY_RESULT(peer->GetConsensus());
+            const auto leader_status = peer_consensus->GetLeaderStatus();
+            if (require_leader_is_ready
+                    ? leader_status == consensus::LeaderStatus::LEADER_AND_READY
+                    : leader_status != consensus::LeaderStatus::NOT_LEADER) {
+              committed_idx =
+                  std::max(committed_idx, peer_consensus->GetLastCommittedOpId().index);
+            }
+          }
+          return committed_idx >= 0;
         },
-        deadline,
-        Format("Wait T $0 P $1 commit $2", peer->tablet_id(), peer->permanent_uuid(), it->second)));
+        deadline, Format("Wait leader of $0", tablet_id)));
+    LOG(INFO) << "Committed op id for " << tablet_id << ": " << committed_idx;
+    const char* const action = wait_for_applied ? "apply" : "commit";
+    for (const auto& peer : peers) {
+      RETURN_NOT_OK(Wait(
+          [committed_idx, &peer, wait_for_applied]() -> Result<bool> {
+            auto peer_consensus = VERIFY_RESULT(peer->GetConsensus());
+            const auto idx = wait_for_applied ? peer_consensus->GetLastAppliedOpId().index
+                                              : peer_consensus->GetLastCommittedOpId().index;
+            return idx >= committed_idx;
+          },
+          deadline,
+          Format("Wait T $0 P $1 $2 $3", tablet_id, peer->permanent_uuid(), action,
+                 committed_idx)));
+    }
   }
   return Status::OK();
 }
 
-Status WaitAllReplicasSynchronizedWithLeader(MiniCluster* cluster, CoarseDuration timeout) {
-  return WaitAllReplicasSynchronizedWithLeader(cluster, CoarseMonoClock::Now() + timeout);
+Status WaitAllReplicasSynchronizedWithLeader(
+    MiniCluster* cluster, CoarseDuration timeout, RequireLeaderIsReady require_leader_is_ready,
+    WaitForApplied wait_for_applied) {
+  return WaitAllReplicasSynchronizedWithLeader(
+      cluster, CoarseMonoClock::Now() + timeout, require_leader_is_ready, wait_for_applied);
 }
 
 Status WaitForAnySstFiles(tablet::TabletPeerPtr peer, MonoDelta timeout) {

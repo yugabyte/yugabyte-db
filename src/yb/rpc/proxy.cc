@@ -144,16 +144,7 @@ ThreadPool* Proxy::GetCallbackThreadPool(
   if (force_run_callback_on_reactor) {
     return nullptr;
   }
-  switch (invoke_callback_mode) {
-    case InvokeCallbackMode::kReactorThread:
-      return nullptr;
-      break;
-    case InvokeCallbackMode::kThreadPoolNormal:
-      return &context_->CallbackThreadPool(ServicePriority::kNormal);
-    case InvokeCallbackMode::kThreadPoolHigh:
-      return &context_->CallbackThreadPool(ServicePriority::kHigh);
-  }
-  FATAL_INVALID_ENUM_VALUE(InvokeCallbackMode, invoke_callback_mode);
+  return CallbackThreadPoolForMode(*context_, invoke_callback_mode);
 }
 
 bool Proxy::PrepareCall(AnyMessageConstPtr req, RpcController* controller) {
@@ -422,6 +413,18 @@ ProxyBase::ProxyBase(const std::string& service_name, ProxyMetricsFactory metric
                      const MonoDelta& resolve_cache_timeout)
     : proxy_(cache->GetProxy(remote, protocol, resolve_cache_timeout)),
       metrics_(cache->GetMetrics(service_name, metrics_factory)) {
+}
+
+ThreadPool* CallbackThreadPoolForMode(ProxyContext& context, InvokeCallbackMode mode) {
+  switch (mode) {
+    case InvokeCallbackMode::kReactorThread:
+      return nullptr;
+    case InvokeCallbackMode::kThreadPoolNormal:
+      return &context.CallbackThreadPool(ServicePriority::kNormal);
+    case InvokeCallbackMode::kThreadPoolHigh:
+      return &context.CallbackThreadPool(ServicePriority::kHigh);
+  }
+  FATAL_INVALID_ENUM_VALUE(InvokeCallbackMode, mode);
 }
 
 }  // namespace rpc

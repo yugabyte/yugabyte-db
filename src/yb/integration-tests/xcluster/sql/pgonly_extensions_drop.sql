@@ -10,8 +10,6 @@ DROP EXTENSION "uuid-ossp";
 
 DROP EXTENSION hypopg;
 
-DROP EXTENSION pg_stat_monitor;
-
 DROP EXTENSION pgaudit;
 
 -- Extensions that create new types

@@ -2,6 +2,7 @@ package com.yugabyte.yw.cloud.aws;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -16,6 +17,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.mvc.Http.Status.BAD_REQUEST;
 
+import com.yugabyte.yw.cloud.CloudAPI;
 import com.yugabyte.yw.common.CloudUtil.Protocol;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
@@ -28,7 +30,9 @@ import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.ProviderDetails;
 import com.yugabyte.yw.models.ProviderDetails.CloudInfo;
 import com.yugabyte.yw.models.Region;
+import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
 import com.yugabyte.yw.models.helpers.NLBHealthCheckConfiguration;
+import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeID;
 import com.yugabyte.yw.models.helpers.provider.AWSCloudInfo;
 import java.util.ArrayList;
@@ -55,7 +59,10 @@ import software.amazon.awssdk.services.ec2.model.CreateKeyPairRequest;
 import software.amazon.awssdk.services.ec2.model.CreateSecurityGroupRequest;
 import software.amazon.awssdk.services.ec2.model.DescribeImagesRequest;
 import software.amazon.awssdk.services.ec2.model.DescribeImagesResponse;
+import software.amazon.awssdk.services.ec2.model.DescribeInstanceTypeOfferingsRequest;
+import software.amazon.awssdk.services.ec2.model.DescribeInstanceTypeOfferingsResponse;
 import software.amazon.awssdk.services.ec2.model.DescribeInstanceTypesRequest;
+import software.amazon.awssdk.services.ec2.model.DescribeInstanceTypesResponse;
 import software.amazon.awssdk.services.ec2.model.DescribeInstancesRequest;
 import software.amazon.awssdk.services.ec2.model.DescribeKeyPairsRequest;
 import software.amazon.awssdk.services.ec2.model.DescribeSecurityGroupsRequest;
@@ -64,8 +71,13 @@ import software.amazon.awssdk.services.ec2.model.DescribeSubnetsRequest;
 import software.amazon.awssdk.services.ec2.model.DescribeSubnetsResponse;
 import software.amazon.awssdk.services.ec2.model.DescribeVpcsRequest;
 import software.amazon.awssdk.services.ec2.model.DescribeVpcsResponse;
+import software.amazon.awssdk.services.ec2.model.EbsInfo;
+import software.amazon.awssdk.services.ec2.model.EbsOptimizedInfo;
 import software.amazon.awssdk.services.ec2.model.Ec2Exception;
 import software.amazon.awssdk.services.ec2.model.Image;
+import software.amazon.awssdk.services.ec2.model.InstanceTypeInfo;
+import software.amazon.awssdk.services.ec2.model.InstanceTypeOffering;
+import software.amazon.awssdk.services.ec2.model.LocationType;
 import software.amazon.awssdk.services.ec2.model.SecurityGroup;
 import software.amazon.awssdk.services.ec2.model.Subnet;
 import software.amazon.awssdk.services.ec2.model.Vpc;
@@ -379,6 +391,204 @@ public class AWSCloudImplTest extends FakeDBApplication {
         true,
         awsCloudImpl.dryRunDescribeInstanceTypesOrBadRequest(
             defaultProvider, defaultRegion.getCode()));
+  }
+
+  @Test
+  public void testGetInstanceTypeDiskLimits() {
+    when(mockEC2Client.describeInstanceTypeOfferings(
+            any(DescribeInstanceTypeOfferingsRequest.class)))
+        .thenReturn(offerings(null, "m5.2xlarge", "c5.large", "t2.micro", "r5.large"));
+    when(mockEC2Client.describeInstanceTypes(any(DescribeInstanceTypesRequest.class)))
+        .thenReturn(
+            DescribeInstanceTypesResponse.builder()
+                .instanceTypes(
+                    instanceTypeInfo("m5.2xlarge", 287.5, 12000),
+                    instanceTypeInfo("c5.large", 81.25, 4000),
+                    InstanceTypeInfo.builder()
+                        .instanceType("t2.micro")
+                        .ebsInfo(EbsInfo.builder().build())
+                        .build())
+                .build());
+    Mockito.doReturn(mockEC2Client).when(awsCloudImpl).getEC2Client(any(), anyString());
+
+    Map<String, AWSCloudImpl.DiskLimits> limits =
+        awsCloudImpl.getInstanceTypeDiskLimits(
+            defaultProvider,
+            defaultRegion.getCode(),
+            new HashSet<>(Arrays.asList("m5.2xlarge", "c5.large", "t2.micro", "x9.unknown")));
+
+    // x9.unknown is not offered in the region.
+    assertEquals(3, limits.size());
+    assertEquals(new AWSCloudImpl.DiskLimits(287.5, 12000), limits.get("m5.2xlarge"));
+    assertEquals(new AWSCloudImpl.DiskLimits(81.25, 4000), limits.get("c5.large"));
+    assertTrue(limits.get("t2.micro").isEmpty());
+    ArgumentCaptor<DescribeInstanceTypeOfferingsRequest> offeringsCaptor =
+        ArgumentCaptor.forClass(DescribeInstanceTypeOfferingsRequest.class);
+    verify(mockEC2Client).describeInstanceTypeOfferings(offeringsCaptor.capture());
+    assertEquals(LocationType.REGION, offeringsCaptor.getValue().locationType());
+    assertEquals(1000, offeringsCaptor.getValue().maxResults().intValue());
+    ArgumentCaptor<DescribeInstanceTypesRequest> captor =
+        ArgumentCaptor.forClass(DescribeInstanceTypesRequest.class);
+    verify(mockEC2Client).describeInstanceTypes(captor.capture());
+    DescribeInstanceTypesRequest request = captor.getValue();
+    assertEquals(
+        new HashSet<>(Arrays.asList("m5.2xlarge", "c5.large", "t2.micro")),
+        new HashSet<>(request.instanceTypesAsStrings()));
+    assertTrue(request.filters().isEmpty());
+    assertNull(request.maxResults());
+  }
+
+  @Test
+  public void testGetInstanceTypeDiskLimitsChunksAt100() {
+    Set<String> instanceTypes = new HashSet<>();
+    for (int i = 0; i < 150; i++) {
+      instanceTypes.add("m" + i + ".large");
+    }
+    when(mockEC2Client.describeInstanceTypeOfferings(
+            any(DescribeInstanceTypeOfferingsRequest.class)))
+        .thenReturn(offerings(null, instanceTypes.toArray(new String[0])));
+    when(mockEC2Client.describeInstanceTypes(any(DescribeInstanceTypesRequest.class)))
+        .thenReturn(DescribeInstanceTypesResponse.builder().build());
+    Mockito.doReturn(mockEC2Client).when(awsCloudImpl).getEC2Client(any(), anyString());
+
+    awsCloudImpl.getInstanceTypeDiskLimits(defaultProvider, defaultRegion.getCode(), instanceTypes);
+
+    ArgumentCaptor<DescribeInstanceTypesRequest> captor =
+        ArgumentCaptor.forClass(DescribeInstanceTypesRequest.class);
+    verify(mockEC2Client, times(2)).describeInstanceTypes(captor.capture());
+    List<String> first = captor.getAllValues().get(0).instanceTypesAsStrings();
+    List<String> second = captor.getAllValues().get(1).instanceTypesAsStrings();
+    assertEquals(100, first.size());
+    assertEquals(50, second.size());
+    Set<String> requested = new HashSet<>(first);
+    requested.addAll(second);
+    assertEquals(instanceTypes, requested);
+  }
+
+  @Test
+  public void testGetInstanceTypeDiskLimitsInvalidTypePropagates() {
+    when(mockEC2Client.describeInstanceTypeOfferings(
+            any(DescribeInstanceTypeOfferingsRequest.class)))
+        .thenReturn(offerings(null, "m5.2xlarge", "m8azn.12xlarge"));
+    when(mockEC2Client.describeInstanceTypes(any(DescribeInstanceTypesRequest.class)))
+        .thenThrow(
+            Ec2Exception.builder()
+                .awsErrorDetails(AwsErrorDetails.builder().errorCode("InvalidInstanceType").build())
+                .message("The following supplied instance types do not exist")
+                .build());
+    Mockito.doReturn(mockEC2Client).when(awsCloudImpl).getEC2Client(any(), anyString());
+
+    assertThrows(
+        Ec2Exception.class,
+        () ->
+            awsCloudImpl.getInstanceTypeDiskLimits(
+                defaultProvider,
+                defaultRegion.getCode(),
+                new HashSet<>(Arrays.asList("m5.2xlarge", "m8azn.12xlarge"))));
+    verify(mockEC2Client).describeInstanceTypes(any(DescribeInstanceTypesRequest.class));
+  }
+
+  @Test
+  public void testGetInstanceTypeDiskLimitsOtherErrorPropagates() {
+    when(mockEC2Client.describeInstanceTypeOfferings(
+            any(DescribeInstanceTypeOfferingsRequest.class)))
+        .thenReturn(offerings(null, "m5.2xlarge"));
+    when(mockEC2Client.describeInstanceTypes(any(DescribeInstanceTypesRequest.class)))
+        .thenThrow(
+            Ec2Exception.builder()
+                .awsErrorDetails(
+                    AwsErrorDetails.builder().errorCode("UnauthorizedOperation").build())
+                .message("not authorized")
+                .build());
+    Mockito.doReturn(mockEC2Client).when(awsCloudImpl).getEC2Client(any(), anyString());
+
+    assertThrows(
+        Ec2Exception.class,
+        () ->
+            awsCloudImpl.getInstanceTypeDiskLimits(
+                defaultProvider, defaultRegion.getCode(), Collections.singleton("m5.2xlarge")));
+    verify(mockEC2Client).describeInstanceTypes(any(DescribeInstanceTypesRequest.class));
+  }
+
+  @Test
+  public void testGetInstanceTypeDiskLimitsOfferingsPagination() {
+    when(mockEC2Client.describeInstanceTypeOfferings(
+            any(DescribeInstanceTypeOfferingsRequest.class)))
+        .thenReturn(offerings("page2", "m5.2xlarge"))
+        .thenReturn(offerings(null, "c5.large"));
+    when(mockEC2Client.describeInstanceTypes(any(DescribeInstanceTypesRequest.class)))
+        .thenReturn(
+            DescribeInstanceTypesResponse.builder()
+                .instanceTypes(
+                    instanceTypeInfo("m5.2xlarge", 287.5, 12000),
+                    instanceTypeInfo("c5.large", 81.25, 4000))
+                .build());
+    Mockito.doReturn(mockEC2Client).when(awsCloudImpl).getEC2Client(any(), anyString());
+
+    Map<String, AWSCloudImpl.DiskLimits> limits =
+        awsCloudImpl.getInstanceTypeDiskLimits(
+            defaultProvider,
+            defaultRegion.getCode(),
+            new HashSet<>(Arrays.asList("m5.2xlarge", "c5.large")));
+
+    assertEquals(2, limits.size());
+    ArgumentCaptor<DescribeInstanceTypeOfferingsRequest> offeringsCaptor =
+        ArgumentCaptor.forClass(DescribeInstanceTypeOfferingsRequest.class);
+    verify(mockEC2Client, times(2)).describeInstanceTypeOfferings(offeringsCaptor.capture());
+    assertNull(offeringsCaptor.getAllValues().get(0).nextToken());
+    assertEquals("page2", offeringsCaptor.getAllValues().get(1).nextToken());
+    ArgumentCaptor<DescribeInstanceTypesRequest> captor =
+        ArgumentCaptor.forClass(DescribeInstanceTypesRequest.class);
+    verify(mockEC2Client).describeInstanceTypes(captor.capture());
+    assertEquals(
+        new HashSet<>(Arrays.asList("m5.2xlarge", "c5.large")),
+        new HashSet<>(captor.getValue().instanceTypesAsStrings()));
+  }
+
+  @Test
+  public void testGetInstanceTypeDiskLimitsEmpty() {
+    Mockito.doReturn(mockEC2Client).when(awsCloudImpl).getEC2Client(any(), anyString());
+    assertTrue(
+        awsCloudImpl
+            .getInstanceTypeDiskLimits(
+                defaultProvider, defaultRegion.getCode(), Collections.emptySet())
+            .isEmpty());
+    verify(mockEC2Client, never())
+        .describeInstanceTypeOfferings(any(DescribeInstanceTypeOfferingsRequest.class));
+    verify(mockEC2Client, never()).describeInstanceTypes(any(DescribeInstanceTypesRequest.class));
+  }
+
+  private static DescribeInstanceTypeOfferingsResponse offerings(
+      String nextToken, String... instanceTypes) {
+    return DescribeInstanceTypeOfferingsResponse.builder()
+        .instanceTypeOfferings(
+            Arrays.stream(instanceTypes)
+                .map(
+                    instanceType ->
+                        InstanceTypeOffering.builder()
+                            .instanceType(instanceType)
+                            .locationType(LocationType.REGION)
+                            .build())
+                .collect(Collectors.toList()))
+        .nextToken(nextToken)
+        .build();
+  }
+
+  private static InstanceTypeInfo instanceTypeInfo(
+      String instanceType, double baselineThroughputMBps, int baselineIops) {
+    return InstanceTypeInfo.builder()
+        .instanceType(instanceType)
+        .ebsInfo(
+            EbsInfo.builder()
+                .ebsOptimizedInfo(
+                    EbsOptimizedInfo.builder()
+                        .baselineThroughputInMBps(baselineThroughputMBps)
+                        .baselineIops(baselineIops)
+                        .maximumThroughputInMBps(baselineThroughputMBps * 4)
+                        .maximumIops(baselineIops * 4)
+                        .build())
+                .build())
+        .build();
   }
 
   @Test
@@ -967,5 +1177,46 @@ public class AWSCloudImplTest extends FakeDBApplication {
             .targetGroups()
             .get(0)
             .targetGroupArn());
+  }
+
+  @Test
+  public void describeNodeDataDiskSpecIsInstanceOnlyWithoutEbsDataVolumes() {
+    // PLAT-23245: an instance-store node has only its root EBS volume.
+    Mockito.doReturn(mockEC2Client).when(awsCloudImpl).getEC2Client(any(), anyString());
+    software.amazon.awssdk.services.ec2.model.Instance instance =
+        software.amazon.awssdk.services.ec2.model.Instance.builder()
+            .instanceId("i-1")
+            .instanceType("c5d.large")
+            .rootDeviceName("/dev/xvda")
+            .blockDeviceMappings(
+                software.amazon.awssdk.services.ec2.model.InstanceBlockDeviceMapping.builder()
+                    .deviceName("/dev/xvda")
+                    .ebs(
+                        software.amazon.awssdk.services.ec2.model.EbsInstanceBlockDevice.builder()
+                            .volumeId("vol-root")
+                            .build())
+                    .build())
+            .build();
+    when(mockEC2Client.describeInstances(
+            any(software.amazon.awssdk.services.ec2.model.DescribeInstancesRequest.class)))
+        .thenReturn(
+            software.amazon.awssdk.services.ec2.model.DescribeInstancesResponse.builder()
+                .reservations(
+                    software.amazon.awssdk.services.ec2.model.Reservation.builder()
+                        .instances(instance)
+                        .build())
+                .build());
+    NodeDetails node = new NodeDetails();
+    node.nodeName = "n1";
+    node.cloudInfo = new CloudSpecificInfo();
+    node.cloudInfo.region = "us-west-2";
+    node.cloudInfo.id = "i-1";
+
+    CloudAPI.NodeDiskSpec spec = awsCloudImpl.describeNodeDataDiskSpec(defaultProvider, node).get();
+    assertFalse(spec.hasDataDisks());
+    assertEquals("c5d.large", spec.getInstanceType());
+    verify(mockEC2Client, never())
+        .describeVolumes(
+            any(software.amazon.awssdk.services.ec2.model.DescribeVolumesRequest.class));
   }
 }

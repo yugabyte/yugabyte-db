@@ -12,7 +12,10 @@
 //
 #pragma once
 
+#include <functional>
 #include <memory>
+
+#include "yb/common/common.fwd.h"
 
 #include "yb/gutil/ref_counted.h"
 
@@ -20,6 +23,7 @@
 
 #include "yb/util/enums.h"
 #include "yb/util/math_util.h"
+#include "yb/util/status_fwd.h"
 #include "yb/util/strongly_typed_bool.h"
 
 namespace yb::tablet {
@@ -47,18 +51,20 @@ class ChangeMetadataOperation;
 class CloneOperation;
 class Operation;
 class OperationFilter;
+class PersistenceGate;
 class SnapshotCoordinator;
 class SnapshotOperation;
 class SplitOperation;
+class TabletContext;
 class TabletMetrics;
 class TabletMetricsHolder;
 class TabletSnapshots;
 class TabletSplitter;
-class TabletVectorIndexes;
 class TabletStatusListener;
-class TransactionIntentApplier;
+class TabletVectorIndexes;
 class TransactionCoordinator;
 class TransactionCoordinatorContext;
+class TransactionIntentApplier;
 class TransactionParticipant;
 class TransactionParticipantContext;
 class TransactionStatePB;
@@ -72,11 +78,14 @@ class WriteQuery;
 class WriteQueryContext;
 
 struct CreateSnapshotData;
-struct DocDbOpIds;
+struct DocDbPersistentState;
+struct VectorIndexPersistentState;
 struct PgsqlReadRequestResult;
+struct TierMigrationStatus;
 struct QLReadRequestResult;
 struct RemoveIntentsData;
 struct TabletInitData;
+struct TierMigrationHooks;
 struct TransactionApplyData;
 struct TransactionStatusInfo;
 
@@ -110,5 +119,8 @@ struct CDCRetentionBarrierMoveSelector {
   bool move_cdc_sdk_min_checkpoint_op_id = true;
   bool move_cdc_sdk_safe_time = true;
 };
+
+// Returns an error if a YSQL op with the given YSQL lease stamp must not be replicated.
+using YsqlLeaseCheckFunc = std::function<Status(const LWYsqlLeaseStampPB& stamp)>;
 
 } // namespace yb::tablet
