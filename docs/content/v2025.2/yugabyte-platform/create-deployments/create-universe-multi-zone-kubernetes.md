@@ -77,6 +77,12 @@ Complete the **Instance Configuration** section for **TServer** and **Master** a
 - **Memory(GiB)** - specify the memory allocation of the TServer and Master.
 - **Volume Info** - specify the number of volumes multiplied by size for the TServer and Master. The default is 1 x 100GB.
 
+{{< note title="TServer memory headroom" >}}
+
+**Memory(GiB)** is the pod memory. In v2025.2.8.0 and later, YugabyteDB Anywhere sets `memoryLimitHardPercentage` to 70% for the TServer, so the TServer process uses 70% of that memory and PostgreSQL and other processes in the same pod have the rest. The master runs in its own pod and stays at 85%.
+
+{{< /note >}}
+
 YugabyteDB supports ARM instances, which are specified using Helm overrides. See [Helm Overrides](#helm-overrides).
 
 ### Security Configurations
@@ -168,6 +174,8 @@ nodeSelector:
   iam.gke.io/gke-metadata-server-enabled: "true"
 ```
 
+For end-to-end GCS backup setup on GKE (Workload Identity, storage configuration, and persistence), see [Kubernetes backups (GKE)](../../back-up-restore-universes/configure-backup-storage/#kubernetes-backups-gke) and the GCP **Kubernetes** tab in [Permissions to back up and restore](../../prepare/cloud-permissions/cloud-permissions-storage/).
+
 If you don't provide namespace names for each zone/region during [provider creation](../../configure-yugabyte-platform/kubernetes/), add the names using the following steps:
 
 1. Add the Kubernetes service account to the namespaces where the pods are created.
@@ -177,7 +185,11 @@ To enable the GKE service account service at the provider level, refer to [Overr
 
 #### EKS service account
 
-In AWS, you can attach a service account to database pods; the account can then be used to access storage. The service account used for the database pods should have annotations for the IAM role. The service account to be used can be applied to the DB pods as helm override with provider/universe level overrides. The IAM role used should be sufficient to access S3 storage.
+In AWS, you can attach a service account to database pods; the account can then be used to access storage. The service account used for the database pods should have annotations for the IAM role. The service account to be used can be applied to the DB pods as a Helm override with provider- or universe-level overrides. The IAM role used should be sufficient to access S3 storage.
+
+{{< note title="Use IRSA for pod access to S3" >}}
+Don't rely on IAM roles attached to EKS worker nodes for S3 access from database pods. Use IRSA on the database pod service account. See [Kubernetes backups (EKS)](../../back-up-restore-universes/configure-backup-storage/#kubernetes-backups-eks) and the AWS **Kubernetes** tab in [Permissions to back up and restore](../../prepare/cloud-permissions/cloud-permissions-storage/).
+{{< /note >}}
 
 To enable IAM roles for S3, set the **Use S3 IAM roles attached to DB node for Backup/Restore** Universe Configuration option (config key `yb.backup.s3.use_db_nodes_iam_role_for_backup`) to true. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/).
 
@@ -191,6 +203,8 @@ tserver:
 ```
 
 To enable the EKS service account service at the provider level, refer to [Overrides](../../configure-yugabyte-platform/kubernetes/#overrides).
+
+Save these overrides in YBA (or Operator `kubernetesOverrides`) so they persist across upgrades — see [Make backup settings persistent on Kubernetes](../../back-up-restore-universes/configure-backup-storage/#make-backup-settings-persistent-on-kubernetes).
 
 #### Readiness probes
 

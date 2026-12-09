@@ -17,12 +17,19 @@
         "awsHostedZoneName" : {
           "type" : "string"
         },
+        "crossCloudFederationTargets" : {
+          "description" : "WARNING: This is a preview API that could change. Storage clouds this provider's DB nodes can be given federated access to, at most one entry per cloud. A node uses the entry for a cloud it is not itself running on.",
+          "items" : {
+            "$ref" : "#/definitions/CrossCloudFederationTarget"
+          },
+          "type" : "array"
+        },
         "enableFederatedIam" : {
           "description" : "Enable GCS-on-AWS cross-cloud federated IAM on this provider's DB nodes (GCP Workload Identity Federation). Requires the federated IAM audience below.",
           "type" : "boolean"
         },
         "federatedIamAudience" : {
-          "description" : "GCP Workload Identity Federation audience (//iam.googleapis.com/projects/.../providers/...), used when federated IAM is enabled. The DB node renders the external_account credential from it.",
+          "description" : "Deprecated: use crossCloudFederationTargets. GCP Workload Identity Federation audience (//iam.googleapis.com/projects/.../providers/...), used when federated IAM is enabled. The DB node renders the external_account credential from it.",
           "type" : "string"
         },
         "hostVpcId" : {
@@ -1007,7 +1014,15 @@
             "YBA_K8S_CPU_USAGE",
             "YBA_K8S_MEMORY_USAGE",
             "YBA_K8S_DISK_USAGE",
-            "OTEL_COLLECTOR_RESTART"
+            "OTEL_COLLECTOR_RESTART",
+            "NODE_EXPORTER_TLS_ROOT_NODES",
+            "NODE_EXPORTER_ROOT_NON_UNIVERSE",
+            "DB_K8S_CPU_USAGE",
+            "DB_K8S_MEMORY_USAGE",
+            "DB_K8S_DATA_VOLUME_USAGE",
+            "NODE_METRICS_COLLECTION_FAILURE",
+            "HEALTH_CHECK_NOT_RUNNING",
+            "YBA_SCHEDULER_NOT_RUNNING"
           ],
           "type" : "string"
         },
@@ -1209,7 +1224,15 @@
             "YBA_K8S_CPU_USAGE",
             "YBA_K8S_MEMORY_USAGE",
             "YBA_K8S_DISK_USAGE",
-            "OTEL_COLLECTOR_RESTART"
+            "OTEL_COLLECTOR_RESTART",
+            "NODE_EXPORTER_TLS_ROOT_NODES",
+            "NODE_EXPORTER_ROOT_NON_UNIVERSE",
+            "DB_K8S_CPU_USAGE",
+            "DB_K8S_MEMORY_USAGE",
+            "DB_K8S_DATA_VOLUME_USAGE",
+            "NODE_METRICS_COLLECTION_FAILURE",
+            "HEALTH_CHECK_NOT_RUNNING",
+            "YBA_SCHEDULER_NOT_RUNNING"
           ],
           "type" : "string"
         },
@@ -1507,7 +1530,15 @@
             "YBA_K8S_CPU_USAGE",
             "YBA_K8S_MEMORY_USAGE",
             "YBA_K8S_DISK_USAGE",
-            "OTEL_COLLECTOR_RESTART"
+            "OTEL_COLLECTOR_RESTART",
+            "NODE_EXPORTER_TLS_ROOT_NODES",
+            "NODE_EXPORTER_ROOT_NON_UNIVERSE",
+            "DB_K8S_CPU_USAGE",
+            "DB_K8S_MEMORY_USAGE",
+            "DB_K8S_DATA_VOLUME_USAGE",
+            "NODE_METRICS_COLLECTION_FAILURE",
+            "HEALTH_CHECK_NOT_RUNNING",
+            "YBA_SCHEDULER_NOT_RUNNING"
           ],
           "type" : "string"
         },
@@ -2317,6 +2348,11 @@
           "readOnly" : true,
           "type" : "string"
         },
+        "taskDiff" : {
+          "description" : "Task Diff",
+          "readOnly" : true,
+          "type" : "object"
+        },
         "taskUUID" : {
           "description" : "Task UUID",
           "format" : "uuid",
@@ -2554,10 +2590,12 @@
           "type" : "boolean"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -2684,6 +2722,7 @@
             "StopNodeInUniverse",
             "StartNodeInUniverse",
             "AddNodeToUniverse",
+            "RollbackAddNodeToUniverse",
             "RemoveNodeFromUniverse",
             "RebootNodeInUniverse",
             "ReleaseInstanceFromUniverse",
@@ -2720,7 +2759,11 @@
             "ProvisionUniverseNodes",
             "DeleteCustomerConfig",
             "DeleteCustomerStorageConfig",
+            "DeleteStorageConfig",
+            "EditStorageConfig",
+            "ValidateStorageConfig",
             "ResizeNode",
+            "RollbackResizeNode",
             "CreateTableSpacesInUniverse",
             "ThirdpartySoftwareUpgrade",
             "ModifyAuditLoggingConfig",
@@ -2953,6 +2996,7 @@
             "CheckShellConnectivity",
             "CheckGlibc",
             "CheckCpuCgroup",
+            "CheckOCIImageEligibility",
             "CheckOpentelemetryOperator",
             "PGUpgradeTServerCheck",
             "CleanUpPGUpgradeDataDir",
@@ -2966,6 +3010,7 @@
             "CreateTableSpaces",
             "ManageOtelCollector",
             "ManageCloudFederation",
+            "ConfigureNodeExporterTls",
             "UpdateAndPersistAuditLoggingConfig",
             "UpdateAndPersistQueryLoggingConfig",
             "UpdateAndPersistMetricsExportConfig",
@@ -3014,6 +3059,8 @@
             "FetchServerConf",
             "DoCapacityReservation",
             "DeleteCapacityReservation",
+            "EnsureManagedLoadBalancer",
+            "DeleteManagedLoadBalancer",
             "DisablePitrConfig",
             "EnablePitrConfig",
             "UpdateAndPersistKubernetesImmutableYbc",
@@ -3028,7 +3075,9 @@
             "UpdateParentTaskParams",
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
-            "RunUpgradeNodeAgent"
+            "RunUpgradeNodeAgent",
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -3073,8 +3122,6 @@
         "installOtelCollector",
         "kubernetesUpgradeSupported",
         "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis",
         "upgradeOption"
       ],
       "type" : "object"
@@ -3945,10 +3992,12 @@
           "type" : "integer"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -4020,8 +4069,6 @@
         "backupUUID",
         "creatingUser",
         "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis",
         "storageConfigUUID",
         "universeUUID"
       ],
@@ -4567,10 +4614,12 @@
           "type" : "integer"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -4693,11 +4742,47 @@
         "creatingUser",
         "fullBackup",
         "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis",
         "storageConfigUUID",
         "timeTakenPartial"
       ],
+      "type" : "object"
+    },
+    "BaselineDiskLimit" : {
+      "description" : "Baseline disk limits of an instance across all attached disks",
+      "properties" : {
+        "iops" : {
+          "description" : "Baseline disk IOPS.",
+          "format" : "int32",
+          "type" : "integer"
+        },
+        "storageType" : {
+          "description" : "Storage type for this entry. Null when the limits apply to every storage type of the instance.",
+          "enum" : [
+            "IO1",
+            "IO2",
+            "GP2",
+            "GP3",
+            "Scratch",
+            "Persistent",
+            "Hyperdisk_Balanced",
+            "Hyperdisk_Extreme",
+            "StandardSSD_LRS",
+            "Premium_LRS",
+            "PremiumV2_LRS",
+            "UltraSSD_LRS",
+            "OCI_Balanced",
+            "OCI_HigherPerformance",
+            "OCI_LowerCost",
+            "Local"
+          ],
+          "type" : "string"
+        },
+        "throughputMBps" : {
+          "description" : "Baseline disk throughput, in MB/s.",
+          "format" : "double",
+          "type" : "number"
+        }
+      },
       "type" : "object"
     },
     "BashComponentSpec" : {
@@ -4711,7 +4796,7 @@
           "type" : "string"
         },
         "params" : {
-          "description" : "Arguments appended after the script (entrypoint + flags), e.g. [collect_top_stats, --remote_tar_path, /tmp/top.tar.gz, ...].",
+          "description" : "Arguments appended after the script (entrypoint + flags), e.g. [collect_top_ps_pmap_stats, --remote_tar_path, /tmp/top.tar.gz, ...].",
           "items" : {
             "type" : "string"
           },
@@ -4722,7 +4807,7 @@
           "type" : "string"
         },
         "scriptPath" : {
-          "description" : "Path on the YBA host to the script file to execute on the node (e.g. bin/node_utils.sh). May be relative to yb.devops.home.",
+          "description" : "Path on the YBA host to the script file to execute on the node (e.g. bin/support_bundle_utils.sh). May be relative to yb.devops.home.",
           "type" : "string"
         },
         "timeoutSecs" : {
@@ -4907,10 +4992,12 @@
           "type" : "string"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -4964,9 +5051,7 @@
       "required" : [
         "creatingUser",
         "platformUrl",
-        "s3Bucket",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis"
+        "s3Bucket"
       ],
       "type" : "object"
     },
@@ -5134,6 +5219,11 @@
     },
     "BundleInfo" : {
       "properties" : {
+        "isImageMarketplaceBased" : {
+          "description" : "WARNING: This is a preview API that could change. Whether ybImage is an OCI Marketplace image or a custom image built from one. Set by YBA for OCI bundles, and left unset when YBA cannot tell; any value in a request is ignored.",
+          "readOnly" : true,
+          "type" : "boolean"
+        },
         "sshPortOverride" : {
           "description" : "sshPortOverride for the bundle. <b style=\"color:#ff0000\">Deprecated since YBA version 2.20.3.0.</b> Use imageBundles.details.sshUser instead.",
           "format" : "int32",
@@ -5613,10 +5703,12 @@
           "type" : "boolean"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -5743,6 +5835,7 @@
             "StopNodeInUniverse",
             "StartNodeInUniverse",
             "AddNodeToUniverse",
+            "RollbackAddNodeToUniverse",
             "RemoveNodeFromUniverse",
             "RebootNodeInUniverse",
             "ReleaseInstanceFromUniverse",
@@ -5779,7 +5872,11 @@
             "ProvisionUniverseNodes",
             "DeleteCustomerConfig",
             "DeleteCustomerStorageConfig",
+            "DeleteStorageConfig",
+            "EditStorageConfig",
+            "ValidateStorageConfig",
             "ResizeNode",
+            "RollbackResizeNode",
             "CreateTableSpacesInUniverse",
             "ThirdpartySoftwareUpgrade",
             "ModifyAuditLoggingConfig",
@@ -6012,6 +6109,7 @@
             "CheckShellConnectivity",
             "CheckGlibc",
             "CheckCpuCgroup",
+            "CheckOCIImageEligibility",
             "CheckOpentelemetryOperator",
             "PGUpgradeTServerCheck",
             "CleanUpPGUpgradeDataDir",
@@ -6025,6 +6123,7 @@
             "CreateTableSpaces",
             "ManageOtelCollector",
             "ManageCloudFederation",
+            "ConfigureNodeExporterTls",
             "UpdateAndPersistAuditLoggingConfig",
             "UpdateAndPersistQueryLoggingConfig",
             "UpdateAndPersistMetricsExportConfig",
@@ -6073,6 +6172,8 @@
             "FetchServerConf",
             "DoCapacityReservation",
             "DeleteCapacityReservation",
+            "EnsureManagedLoadBalancer",
+            "DeleteManagedLoadBalancer",
             "DisablePitrConfig",
             "EnablePitrConfig",
             "UpdateAndPersistKubernetesImmutableYbc",
@@ -6087,7 +6188,9 @@
             "UpdateParentTaskParams",
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
-            "RunUpgradeNodeAgent"
+            "RunUpgradeNodeAgent",
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -6132,8 +6235,6 @@
         "platformUrl",
         "selfSignedClientCertRotate",
         "selfSignedServerCertRotate",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis",
         "upgradeOption"
       ],
       "type" : "object"
@@ -6236,10 +6337,12 @@
           "type" : "string"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -6278,9 +6381,7 @@
       },
       "required" : [
         "creatingUser",
-        "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis"
+        "platformUrl"
       ],
       "type" : "object"
     },
@@ -6855,14 +6956,7 @@
       },
       "required" : [
         "certPath",
-        "compressor",
-        "serverCert",
-        "serverCertExpirySecs",
-        "serverCertLocalPath",
-        "serverKey",
-        "serverKeyLocalPath",
-        "signerPrivateKey",
-        "signerPublicKey"
+        "serverCertExpirySecs"
       ],
       "type" : "object"
     },
@@ -7025,10 +7119,12 @@
           "type" : "integer"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -7063,9 +7159,7 @@
       },
       "required" : [
         "creatingUser",
-        "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis"
+        "platformUrl"
       ],
       "type" : "object"
     },
@@ -7128,6 +7222,39 @@
       },
       "required" : [
         "tablespaceInfos"
+      ],
+      "type" : "object"
+    },
+    "CrossCloudFederationTarget" : {
+      "properties" : {
+        "audience" : {
+          "description" : "Token audience. For a gcp target this is the GCP Workload Identity Federation audience (//iam.googleapis.com/projects/.../providers/...); for an aws target it is the audience requested for the node's web-identity token.",
+          "type" : "string"
+        },
+        "roleArn" : {
+          "description" : "AWS role assumed via AssumeRoleWithWebIdentity. Required when targetCloud is aws, unused otherwise: reaching GCS binds the node's identity to the bucket directly, with no intermediate role.",
+          "type" : "string"
+        },
+        "targetCloud" : {
+          "description" : "Storage cloud this entry grants access to. Only aws (S3) and gcp (GCS) are supported today.",
+          "enum" : [
+            "unknown",
+            "aws",
+            "gcp",
+            "azu",
+            "oci",
+            "docker",
+            "onprem",
+            "kubernetes",
+            "local",
+            "other"
+          ],
+          "type" : "string"
+        }
+      },
+      "required" : [
+        "audience",
+        "targetCloud"
       ],
       "type" : "object"
     },
@@ -7394,10 +7521,11 @@
           "type" : "string"
         },
         "state" : {
-          "description" : "state of the customerConfig. Possible values are Active, QueuedForDeletion.",
+          "description" : "state of the customerConfig. Possible values are Active, QueuedForDeletion, Validating.",
           "enum" : [
             "Active",
-            "QueuedForDeletion"
+            "QueuedForDeletion",
+            "Validating"
           ],
           "readOnly" : true,
           "type" : "string"
@@ -7470,10 +7598,11 @@
           "type" : "string"
         },
         "state" : {
-          "description" : "state of the customerConfig. Possible values are Active, QueuedForDeletion.",
+          "description" : "state of the customerConfig. Possible values are Active, QueuedForDeletion, Validating.",
           "enum" : [
             "Active",
-            "QueuedForDeletion"
+            "QueuedForDeletion",
+            "Validating"
           ],
           "readOnly" : true,
           "type" : "string"
@@ -8408,6 +8537,9 @@
         "reportInterval" : {
           "format" : "int32",
           "type" : "integer"
+        },
+        "sigkillOnly" : {
+          "type" : "boolean"
         }
       },
       "type" : "object"
@@ -8658,7 +8790,7 @@
           "type" : "string"
         },
         "scriptPath" : {
-          "description" : "Path on the YBA host to the script file to execute on the node (e.g. bin/node_utils.sh). May be relative to yb.devops.home.",
+          "description" : "Path on the YBA host to the script file to execute on the node (e.g. bin/support_bundle_utils.sh). May be relative to yb.devops.home.",
           "type" : "string"
         },
         "timeoutSecs" : {
@@ -8854,10 +8986,12 @@
           "type" : "boolean"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -8984,6 +9118,7 @@
             "StopNodeInUniverse",
             "StartNodeInUniverse",
             "AddNodeToUniverse",
+            "RollbackAddNodeToUniverse",
             "RemoveNodeFromUniverse",
             "RebootNodeInUniverse",
             "ReleaseInstanceFromUniverse",
@@ -9020,7 +9155,11 @@
             "ProvisionUniverseNodes",
             "DeleteCustomerConfig",
             "DeleteCustomerStorageConfig",
+            "DeleteStorageConfig",
+            "EditStorageConfig",
+            "ValidateStorageConfig",
             "ResizeNode",
+            "RollbackResizeNode",
             "CreateTableSpacesInUniverse",
             "ThirdpartySoftwareUpgrade",
             "ModifyAuditLoggingConfig",
@@ -9253,6 +9392,7 @@
             "CheckShellConnectivity",
             "CheckGlibc",
             "CheckCpuCgroup",
+            "CheckOCIImageEligibility",
             "CheckOpentelemetryOperator",
             "PGUpgradeTServerCheck",
             "CleanUpPGUpgradeDataDir",
@@ -9266,6 +9406,7 @@
             "CreateTableSpaces",
             "ManageOtelCollector",
             "ManageCloudFederation",
+            "ConfigureNodeExporterTls",
             "UpdateAndPersistAuditLoggingConfig",
             "UpdateAndPersistQueryLoggingConfig",
             "UpdateAndPersistMetricsExportConfig",
@@ -9314,6 +9455,8 @@
             "FetchServerConf",
             "DoCapacityReservation",
             "DeleteCapacityReservation",
+            "EnsureManagedLoadBalancer",
+            "DeleteManagedLoadBalancer",
             "DisablePitrConfig",
             "EnablePitrConfig",
             "UpdateAndPersistKubernetesImmutableYbc",
@@ -9328,7 +9471,9 @@
             "UpdateParentTaskParams",
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
-            "RunUpgradeNodeAgent"
+            "RunUpgradeNodeAgent",
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -9374,8 +9519,6 @@
         "creatingUser",
         "kubernetesUpgradeSupported",
         "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis",
         "upgradeOption",
         "upgradeSystemCatalog"
       ],
@@ -9383,6 +9526,13 @@
     },
     "GCPCloudInfo" : {
       "properties" : {
+        "crossCloudFederationTargets" : {
+          "description" : "WARNING: This is a preview API that could change. Storage clouds this provider's DB nodes can be given federated access to, at most one entry per cloud. A node uses the entry for a cloud it is not itself running on.",
+          "items" : {
+            "$ref" : "#/definitions/CrossCloudFederationTarget"
+          },
+          "type" : "array"
+        },
         "destVpcId" : {
           "type" : "string"
         },
@@ -9391,7 +9541,7 @@
           "type" : "boolean"
         },
         "federatedIamAudience" : {
-          "description" : "Audience requested from GCP for the web-identity token, used when federated IAM is enabled.",
+          "description" : "Deprecated: use crossCloudFederationTargets. Audience requested from GCP for the web-identity token, used when federated IAM is enabled.",
           "type" : "string"
         },
         "federatedIamRoleArn" : {
@@ -9715,10 +9865,12 @@
           "type" : "boolean"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -9851,6 +10003,7 @@
             "StopNodeInUniverse",
             "StartNodeInUniverse",
             "AddNodeToUniverse",
+            "RollbackAddNodeToUniverse",
             "RemoveNodeFromUniverse",
             "RebootNodeInUniverse",
             "ReleaseInstanceFromUniverse",
@@ -9887,7 +10040,11 @@
             "ProvisionUniverseNodes",
             "DeleteCustomerConfig",
             "DeleteCustomerStorageConfig",
+            "DeleteStorageConfig",
+            "EditStorageConfig",
+            "ValidateStorageConfig",
             "ResizeNode",
+            "RollbackResizeNode",
             "CreateTableSpacesInUniverse",
             "ThirdpartySoftwareUpgrade",
             "ModifyAuditLoggingConfig",
@@ -10120,6 +10277,7 @@
             "CheckShellConnectivity",
             "CheckGlibc",
             "CheckCpuCgroup",
+            "CheckOCIImageEligibility",
             "CheckOpentelemetryOperator",
             "PGUpgradeTServerCheck",
             "CleanUpPGUpgradeDataDir",
@@ -10133,6 +10291,7 @@
             "CreateTableSpaces",
             "ManageOtelCollector",
             "ManageCloudFederation",
+            "ConfigureNodeExporterTls",
             "UpdateAndPersistAuditLoggingConfig",
             "UpdateAndPersistQueryLoggingConfig",
             "UpdateAndPersistMetricsExportConfig",
@@ -10181,6 +10340,8 @@
             "FetchServerConf",
             "DoCapacityReservation",
             "DeleteCapacityReservation",
+            "EnsureManagedLoadBalancer",
+            "DeleteManagedLoadBalancer",
             "DisablePitrConfig",
             "EnablePitrConfig",
             "UpdateAndPersistKubernetesImmutableYbc",
@@ -10195,7 +10356,9 @@
             "UpdateParentTaskParams",
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
-            "RunUpgradeNodeAgent"
+            "RunUpgradeNodeAgent",
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -10239,8 +10402,6 @@
         "kubernetesUpgradeSupported",
         "masterGFlags",
         "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis",
         "tserverGFlags",
         "upgradeOption"
       ],
@@ -10606,14 +10767,14 @@
           "type" : "string"
         },
         "providerUuid" : {
+          "description" : "Provider of the cluster, for multi-provider clusters.",
           "format" : "uuid",
           "type" : "string"
         }
       },
       "required" : [
         "clusterUuid",
-        "imageBundleUuid",
-        "providerUuid"
+        "imageBundleUuid"
       ],
       "type" : "object"
     },
@@ -10766,6 +10927,13 @@
             "aarch64"
           ],
           "type" : "string"
+        },
+        "baselineDiskLimits" : {
+          "description" : "Baseline disk limits of the instance. An entry with no storage type applies to every storage type.",
+          "items" : {
+            "$ref" : "#/definitions/BaselineDiskLimit"
+          },
+          "type" : "array"
         },
         "tenancy" : {
           "description" : "Tenancy for the instance.",
@@ -11285,10 +11453,12 @@
           "type" : "boolean"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -11418,6 +11588,7 @@
             "StopNodeInUniverse",
             "StartNodeInUniverse",
             "AddNodeToUniverse",
+            "RollbackAddNodeToUniverse",
             "RemoveNodeFromUniverse",
             "RebootNodeInUniverse",
             "ReleaseInstanceFromUniverse",
@@ -11454,7 +11625,11 @@
             "ProvisionUniverseNodes",
             "DeleteCustomerConfig",
             "DeleteCustomerStorageConfig",
+            "DeleteStorageConfig",
+            "EditStorageConfig",
+            "ValidateStorageConfig",
             "ResizeNode",
+            "RollbackResizeNode",
             "CreateTableSpacesInUniverse",
             "ThirdpartySoftwareUpgrade",
             "ModifyAuditLoggingConfig",
@@ -11687,6 +11862,7 @@
             "CheckShellConnectivity",
             "CheckGlibc",
             "CheckCpuCgroup",
+            "CheckOCIImageEligibility",
             "CheckOpentelemetryOperator",
             "PGUpgradeTServerCheck",
             "CleanUpPGUpgradeDataDir",
@@ -11700,6 +11876,7 @@
             "CreateTableSpaces",
             "ManageOtelCollector",
             "ManageCloudFederation",
+            "ConfigureNodeExporterTls",
             "UpdateAndPersistAuditLoggingConfig",
             "UpdateAndPersistQueryLoggingConfig",
             "UpdateAndPersistMetricsExportConfig",
@@ -11748,6 +11925,8 @@
             "FetchServerConf",
             "DoCapacityReservation",
             "DeleteCapacityReservation",
+            "EnsureManagedLoadBalancer",
+            "DeleteManagedLoadBalancer",
             "DisablePitrConfig",
             "EnablePitrConfig",
             "UpdateAndPersistKubernetesImmutableYbc",
@@ -11762,7 +11941,9 @@
             "UpdateParentTaskParams",
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
-            "RunUpgradeNodeAgent"
+            "RunUpgradeNodeAgent",
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -11806,8 +11987,6 @@
         "creatingUser",
         "kubernetesUpgradeSupported",
         "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis",
         "universeOverrides",
         "upgradeOption"
       ],
@@ -12064,10 +12243,12 @@
           "type" : "boolean"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -12194,6 +12375,7 @@
             "StopNodeInUniverse",
             "StartNodeInUniverse",
             "AddNodeToUniverse",
+            "RollbackAddNodeToUniverse",
             "RemoveNodeFromUniverse",
             "RebootNodeInUniverse",
             "ReleaseInstanceFromUniverse",
@@ -12230,7 +12412,11 @@
             "ProvisionUniverseNodes",
             "DeleteCustomerConfig",
             "DeleteCustomerStorageConfig",
+            "DeleteStorageConfig",
+            "EditStorageConfig",
+            "ValidateStorageConfig",
             "ResizeNode",
+            "RollbackResizeNode",
             "CreateTableSpacesInUniverse",
             "ThirdpartySoftwareUpgrade",
             "ModifyAuditLoggingConfig",
@@ -12463,6 +12649,7 @@
             "CheckShellConnectivity",
             "CheckGlibc",
             "CheckCpuCgroup",
+            "CheckOCIImageEligibility",
             "CheckOpentelemetryOperator",
             "PGUpgradeTServerCheck",
             "CleanUpPGUpgradeDataDir",
@@ -12476,6 +12663,7 @@
             "CreateTableSpaces",
             "ManageOtelCollector",
             "ManageCloudFederation",
+            "ConfigureNodeExporterTls",
             "UpdateAndPersistAuditLoggingConfig",
             "UpdateAndPersistQueryLoggingConfig",
             "UpdateAndPersistMetricsExportConfig",
@@ -12524,6 +12712,8 @@
             "FetchServerConf",
             "DoCapacityReservation",
             "DeleteCapacityReservation",
+            "EnsureManagedLoadBalancer",
+            "DeleteManagedLoadBalancer",
             "DisablePitrConfig",
             "EnablePitrConfig",
             "UpdateAndPersistKubernetesImmutableYbc",
@@ -12538,7 +12728,9 @@
             "UpdateParentTaskParams",
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
-            "RunUpgradeNodeAgent"
+            "RunUpgradeNodeAgent",
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -12585,8 +12777,6 @@
         "creatingUser",
         "kubernetesUpgradeSupported",
         "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis",
         "upgradeOption",
         "useYbdbInbuiltYbc"
       ],
@@ -12987,6 +13177,27 @@
         "hasPrev",
         "totalCount"
       ],
+      "type" : "object"
+    },
+    "ManagedLoadBalancerConfig" : {
+      "description" : "Load balancers that YBA creates and manages for a cluster",
+      "properties" : {
+        "dnsNames" : {
+          "description" : "DNS names that clients use to reach the load balancers, for example db.example.com or *.db.example.com. YBA adds them, and the load balancer address, to the server certs that its self-signed CA signs for the nodes behind the load balancers. IP addresses are rejected. In an edit, leaving this out keeps the current names, and an empty list clears them. To change the names, the setting must also set enablePrivate to true.",
+          "items" : {
+            "type" : "string"
+          },
+          "type" : "array"
+        },
+        "enablePrivate" : {
+          "description" : "Create a private L4 load balancer in each region of the cluster",
+          "type" : "boolean"
+        },
+        "enablePublic" : {
+          "description" : "Create a public L4 load balancer in each region of the cluster. Not supported yet. Must be false.",
+          "type" : "boolean"
+        }
+      },
       "type" : "object"
     },
     "MasterInfo" : {
@@ -13463,10 +13674,12 @@
           "type" : "integer"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -13589,8 +13802,6 @@
         "creatingUser",
         "fullBackup",
         "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis",
         "storageConfigUUID",
         "timeTakenPartial"
       ],
@@ -14988,8 +15199,15 @@
     },
     "OnPremCloudInfo" : {
       "properties" : {
+        "crossCloudFederationTargets" : {
+          "description" : "WARNING: This is a preview API that could change. Storage clouds this provider's DB nodes can reach with federated IAM, at most one entry per cloud. A node uses the entry for a cloud it is not itself running on, and is left alone when there is none - so add an entry per storage cloud the nodes must actually reach.",
+          "items" : {
+            "$ref" : "#/definitions/CrossCloudFederationTarget"
+          },
+          "type" : "array"
+        },
         "enableFederatedIam" : {
-          "description" : "WARNING: This is a preview API that could change. Enable GCS-on-AWS cross-cloud federated IAM on this provider's DB nodes (nodes must be AWS VMs).",
+          "description" : "WARNING: This is a preview API that could change. Enable cross-cloud federated IAM on this provider's DB nodes. Each node is given access to the storage clouds it is not running on, per crossCloudFederationTargets.",
           "type" : "boolean"
         },
         "enableMultiTenancy" : {
@@ -14997,7 +15215,7 @@
           "type" : "boolean"
         },
         "federatedIamAudience" : {
-          "description" : "WARNING: This is a preview API that could change. GCP Workload Identity Federation audience used when federated IAM is enabled.",
+          "description" : "WARNING: This is a preview API that could change. Deprecated: use crossCloudFederationTargets. GCP Workload Identity Federation audience used when federated IAM is enabled.",
           "type" : "string"
         },
         "useClockbound" : {
@@ -16239,6 +16457,12 @@
           "minimum" : 1,
           "type" : "integer"
         },
+        "max_num_replicas" : {
+          "description" : "Maximum replicas",
+          "format" : "int32",
+          "minimum" : 1,
+          "type" : "integer"
+        },
         "min_num_replicas" : {
           "description" : "Minimum replicas",
           "format" : "int32",
@@ -16435,19 +16659,29 @@
           ],
           "type" : "string"
         },
+        "maxFileSize" : {
+          "description" : "WARNING: This is a preview API that could change. Maximum size of the active application log file before it is rolled over, for example \"1024MB\" or \"1GB\". Minimum 256MB.",
+          "example" : "1024MB",
+          "type" : "string"
+        },
         "maxHistory" : {
+          "description" : "Number of rolled-over log files to keep.",
           "format" : "int32",
           "minimum" : 0,
           "type" : "integer"
         },
         "rolloverPattern" : {
+          "description" : "Rollover pattern of the application log file.",
+          "type" : "string"
+        },
+        "totalSizeCap" : {
+          "description" : "WARNING: This is a preview API that could change. Total size of retained application log archives, for example \"20GB\". Archives are deleted oldest first once this is exceeded, so on a high volume node this binds before maxHistory and retains fewer days than maxHistory allows. Minimum 5GB.",
+          "example" : "20GB",
           "type" : "string"
         }
       },
       "required" : [
-        "level",
-        "maxHistory",
-        "rolloverPattern"
+        "level"
       ],
       "type" : "object"
     },
@@ -16990,10 +17224,12 @@
           "type" : "boolean"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -17120,6 +17356,7 @@
             "StopNodeInUniverse",
             "StartNodeInUniverse",
             "AddNodeToUniverse",
+            "RollbackAddNodeToUniverse",
             "RemoveNodeFromUniverse",
             "RebootNodeInUniverse",
             "ReleaseInstanceFromUniverse",
@@ -17156,7 +17393,11 @@
             "ProvisionUniverseNodes",
             "DeleteCustomerConfig",
             "DeleteCustomerStorageConfig",
+            "DeleteStorageConfig",
+            "EditStorageConfig",
+            "ValidateStorageConfig",
             "ResizeNode",
+            "RollbackResizeNode",
             "CreateTableSpacesInUniverse",
             "ThirdpartySoftwareUpgrade",
             "ModifyAuditLoggingConfig",
@@ -17389,6 +17630,7 @@
             "CheckShellConnectivity",
             "CheckGlibc",
             "CheckCpuCgroup",
+            "CheckOCIImageEligibility",
             "CheckOpentelemetryOperator",
             "PGUpgradeTServerCheck",
             "CleanUpPGUpgradeDataDir",
@@ -17402,6 +17644,7 @@
             "CreateTableSpaces",
             "ManageOtelCollector",
             "ManageCloudFederation",
+            "ConfigureNodeExporterTls",
             "UpdateAndPersistAuditLoggingConfig",
             "UpdateAndPersistQueryLoggingConfig",
             "UpdateAndPersistMetricsExportConfig",
@@ -17450,6 +17693,8 @@
             "FetchServerConf",
             "DoCapacityReservation",
             "DeleteCapacityReservation",
+            "EnsureManagedLoadBalancer",
+            "DeleteManagedLoadBalancer",
             "DisablePitrConfig",
             "EnablePitrConfig",
             "UpdateAndPersistKubernetesImmutableYbc",
@@ -17464,7 +17709,9 @@
             "UpdateParentTaskParams",
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
-            "RunUpgradeNodeAgent"
+            "RunUpgradeNodeAgent",
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -17507,8 +17754,6 @@
         "creatingUser",
         "kubernetesUpgradeSupported",
         "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis",
         "upgradeOption"
       ],
       "type" : "object"
@@ -17708,10 +17953,12 @@
           "type" : "boolean"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -17838,6 +18085,7 @@
             "StopNodeInUniverse",
             "StartNodeInUniverse",
             "AddNodeToUniverse",
+            "RollbackAddNodeToUniverse",
             "RemoveNodeFromUniverse",
             "RebootNodeInUniverse",
             "ReleaseInstanceFromUniverse",
@@ -17874,7 +18122,11 @@
             "ProvisionUniverseNodes",
             "DeleteCustomerConfig",
             "DeleteCustomerStorageConfig",
+            "DeleteStorageConfig",
+            "EditStorageConfig",
+            "ValidateStorageConfig",
             "ResizeNode",
+            "RollbackResizeNode",
             "CreateTableSpacesInUniverse",
             "ThirdpartySoftwareUpgrade",
             "ModifyAuditLoggingConfig",
@@ -18107,6 +18359,7 @@
             "CheckShellConnectivity",
             "CheckGlibc",
             "CheckCpuCgroup",
+            "CheckOCIImageEligibility",
             "CheckOpentelemetryOperator",
             "PGUpgradeTServerCheck",
             "CleanUpPGUpgradeDataDir",
@@ -18120,6 +18373,7 @@
             "CreateTableSpaces",
             "ManageOtelCollector",
             "ManageCloudFederation",
+            "ConfigureNodeExporterTls",
             "UpdateAndPersistAuditLoggingConfig",
             "UpdateAndPersistQueryLoggingConfig",
             "UpdateAndPersistMetricsExportConfig",
@@ -18168,6 +18422,8 @@
             "FetchServerConf",
             "DoCapacityReservation",
             "DeleteCapacityReservation",
+            "EnsureManagedLoadBalancer",
+            "DeleteManagedLoadBalancer",
             "DisablePitrConfig",
             "EnablePitrConfig",
             "UpdateAndPersistKubernetesImmutableYbc",
@@ -18182,7 +18438,9 @@
             "UpdateParentTaskParams",
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
-            "RunUpgradeNodeAgent"
+            "RunUpgradeNodeAgent",
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -18225,8 +18483,6 @@
         "creatingUser",
         "kubernetesUpgradeSupported",
         "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis",
         "upgradeOption"
       ],
       "type" : "object"
@@ -18818,10 +19074,12 @@
           "type" : "boolean"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -18954,6 +19212,7 @@
             "StopNodeInUniverse",
             "StartNodeInUniverse",
             "AddNodeToUniverse",
+            "RollbackAddNodeToUniverse",
             "RemoveNodeFromUniverse",
             "RebootNodeInUniverse",
             "ReleaseInstanceFromUniverse",
@@ -18990,7 +19249,11 @@
             "ProvisionUniverseNodes",
             "DeleteCustomerConfig",
             "DeleteCustomerStorageConfig",
+            "DeleteStorageConfig",
+            "EditStorageConfig",
+            "ValidateStorageConfig",
             "ResizeNode",
+            "RollbackResizeNode",
             "CreateTableSpacesInUniverse",
             "ThirdpartySoftwareUpgrade",
             "ModifyAuditLoggingConfig",
@@ -19223,6 +19486,7 @@
             "CheckShellConnectivity",
             "CheckGlibc",
             "CheckCpuCgroup",
+            "CheckOCIImageEligibility",
             "CheckOpentelemetryOperator",
             "PGUpgradeTServerCheck",
             "CleanUpPGUpgradeDataDir",
@@ -19236,6 +19500,7 @@
             "CreateTableSpaces",
             "ManageOtelCollector",
             "ManageCloudFederation",
+            "ConfigureNodeExporterTls",
             "UpdateAndPersistAuditLoggingConfig",
             "UpdateAndPersistQueryLoggingConfig",
             "UpdateAndPersistMetricsExportConfig",
@@ -19284,6 +19549,8 @@
             "FetchServerConf",
             "DoCapacityReservation",
             "DeleteCapacityReservation",
+            "EnsureManagedLoadBalancer",
+            "DeleteManagedLoadBalancer",
             "DisablePitrConfig",
             "EnablePitrConfig",
             "UpdateAndPersistKubernetesImmutableYbc",
@@ -19298,7 +19565,9 @@
             "UpdateParentTaskParams",
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
-            "RunUpgradeNodeAgent"
+            "RunUpgradeNodeAgent",
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -19343,8 +19612,6 @@
         "kubernetesUpgradeSupported",
         "masterGFlags",
         "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis",
         "tserverGFlags",
         "upgradeOption"
       ],
@@ -19698,10 +19965,12 @@
           "type" : "boolean"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -19828,6 +20097,7 @@
             "StopNodeInUniverse",
             "StartNodeInUniverse",
             "AddNodeToUniverse",
+            "RollbackAddNodeToUniverse",
             "RemoveNodeFromUniverse",
             "RebootNodeInUniverse",
             "ReleaseInstanceFromUniverse",
@@ -19864,7 +20134,11 @@
             "ProvisionUniverseNodes",
             "DeleteCustomerConfig",
             "DeleteCustomerStorageConfig",
+            "DeleteStorageConfig",
+            "EditStorageConfig",
+            "ValidateStorageConfig",
             "ResizeNode",
+            "RollbackResizeNode",
             "CreateTableSpacesInUniverse",
             "ThirdpartySoftwareUpgrade",
             "ModifyAuditLoggingConfig",
@@ -20097,6 +20371,7 @@
             "CheckShellConnectivity",
             "CheckGlibc",
             "CheckCpuCgroup",
+            "CheckOCIImageEligibility",
             "CheckOpentelemetryOperator",
             "PGUpgradeTServerCheck",
             "CleanUpPGUpgradeDataDir",
@@ -20110,6 +20385,7 @@
             "CreateTableSpaces",
             "ManageOtelCollector",
             "ManageCloudFederation",
+            "ConfigureNodeExporterTls",
             "UpdateAndPersistAuditLoggingConfig",
             "UpdateAndPersistQueryLoggingConfig",
             "UpdateAndPersistMetricsExportConfig",
@@ -20158,6 +20434,8 @@
             "FetchServerConf",
             "DoCapacityReservation",
             "DeleteCapacityReservation",
+            "EnsureManagedLoadBalancer",
+            "DeleteManagedLoadBalancer",
             "DisablePitrConfig",
             "EnablePitrConfig",
             "UpdateAndPersistKubernetesImmutableYbc",
@@ -20172,7 +20450,9 @@
             "UpdateParentTaskParams",
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
-            "RunUpgradeNodeAgent"
+            "RunUpgradeNodeAgent",
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -20215,8 +20495,6 @@
         "creatingUser",
         "kubernetesUpgradeSupported",
         "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis",
         "upgradeOption"
       ],
       "type" : "object"
@@ -20444,10 +20722,12 @@
           "type" : "integer"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -20497,8 +20777,6 @@
       "required" : [
         "creatingUser",
         "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis",
         "universeUUID"
       ],
       "type" : "object"
@@ -20849,10 +21127,12 @@
           "type" : "integer"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -20892,9 +21172,7 @@
       },
       "required" : [
         "creatingUser",
-        "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis"
+        "platformUrl"
       ],
       "type" : "object"
     },
@@ -21288,10 +21566,12 @@
           "type" : "boolean"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -21418,6 +21698,7 @@
             "StopNodeInUniverse",
             "StartNodeInUniverse",
             "AddNodeToUniverse",
+            "RollbackAddNodeToUniverse",
             "RemoveNodeFromUniverse",
             "RebootNodeInUniverse",
             "ReleaseInstanceFromUniverse",
@@ -21454,7 +21735,11 @@
             "ProvisionUniverseNodes",
             "DeleteCustomerConfig",
             "DeleteCustomerStorageConfig",
+            "DeleteStorageConfig",
+            "EditStorageConfig",
+            "ValidateStorageConfig",
             "ResizeNode",
+            "RollbackResizeNode",
             "CreateTableSpacesInUniverse",
             "ThirdpartySoftwareUpgrade",
             "ModifyAuditLoggingConfig",
@@ -21687,6 +21972,7 @@
             "CheckShellConnectivity",
             "CheckGlibc",
             "CheckCpuCgroup",
+            "CheckOCIImageEligibility",
             "CheckOpentelemetryOperator",
             "PGUpgradeTServerCheck",
             "CleanUpPGUpgradeDataDir",
@@ -21700,6 +21986,7 @@
             "CreateTableSpaces",
             "ManageOtelCollector",
             "ManageCloudFederation",
+            "ConfigureNodeExporterTls",
             "UpdateAndPersistAuditLoggingConfig",
             "UpdateAndPersistQueryLoggingConfig",
             "UpdateAndPersistMetricsExportConfig",
@@ -21748,6 +22035,8 @@
             "FetchServerConf",
             "DoCapacityReservation",
             "DeleteCapacityReservation",
+            "EnsureManagedLoadBalancer",
+            "DeleteManagedLoadBalancer",
             "DisablePitrConfig",
             "EnablePitrConfig",
             "UpdateAndPersistKubernetesImmutableYbc",
@@ -21762,7 +22051,9 @@
             "UpdateParentTaskParams",
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
-            "RunUpgradeNodeAgent"
+            "RunUpgradeNodeAgent",
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -21805,8 +22096,6 @@
         "creatingUser",
         "kubernetesUpgradeSupported",
         "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis",
         "upgradeOption"
       ],
       "type" : "object"
@@ -22119,6 +22408,7 @@
             "StopNodeInUniverse",
             "StartNodeInUniverse",
             "AddNodeToUniverse",
+            "RollbackAddNodeToUniverse",
             "RemoveNodeFromUniverse",
             "RebootNodeInUniverse",
             "ReleaseInstanceFromUniverse",
@@ -22155,7 +22445,11 @@
             "ProvisionUniverseNodes",
             "DeleteCustomerConfig",
             "DeleteCustomerStorageConfig",
+            "DeleteStorageConfig",
+            "EditStorageConfig",
+            "ValidateStorageConfig",
             "ResizeNode",
+            "RollbackResizeNode",
             "CreateTableSpacesInUniverse",
             "ThirdpartySoftwareUpgrade",
             "ModifyAuditLoggingConfig",
@@ -22388,6 +22682,7 @@
             "CheckShellConnectivity",
             "CheckGlibc",
             "CheckCpuCgroup",
+            "CheckOCIImageEligibility",
             "CheckOpentelemetryOperator",
             "PGUpgradeTServerCheck",
             "CleanUpPGUpgradeDataDir",
@@ -22401,6 +22696,7 @@
             "CreateTableSpaces",
             "ManageOtelCollector",
             "ManageCloudFederation",
+            "ConfigureNodeExporterTls",
             "UpdateAndPersistAuditLoggingConfig",
             "UpdateAndPersistQueryLoggingConfig",
             "UpdateAndPersistMetricsExportConfig",
@@ -22449,6 +22745,8 @@
             "FetchServerConf",
             "DoCapacityReservation",
             "DeleteCapacityReservation",
+            "EnsureManagedLoadBalancer",
+            "DeleteManagedLoadBalancer",
             "DisablePitrConfig",
             "EnablePitrConfig",
             "UpdateAndPersistKubernetesImmutableYbc",
@@ -22463,7 +22761,9 @@
             "UpdateParentTaskParams",
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
-            "RunUpgradeNodeAgent"
+            "RunUpgradeNodeAgent",
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -22558,6 +22858,7 @@
               "StopNodeInUniverse",
               "StartNodeInUniverse",
               "AddNodeToUniverse",
+              "RollbackAddNodeToUniverse",
               "RemoveNodeFromUniverse",
               "RebootNodeInUniverse",
               "ReleaseInstanceFromUniverse",
@@ -22594,7 +22895,11 @@
               "ProvisionUniverseNodes",
               "DeleteCustomerConfig",
               "DeleteCustomerStorageConfig",
+              "DeleteStorageConfig",
+              "EditStorageConfig",
+              "ValidateStorageConfig",
               "ResizeNode",
+              "RollbackResizeNode",
               "CreateTableSpacesInUniverse",
               "ThirdpartySoftwareUpgrade",
               "ModifyAuditLoggingConfig",
@@ -22827,6 +23132,7 @@
               "CheckShellConnectivity",
               "CheckGlibc",
               "CheckCpuCgroup",
+              "CheckOCIImageEligibility",
               "CheckOpentelemetryOperator",
               "PGUpgradeTServerCheck",
               "CleanUpPGUpgradeDataDir",
@@ -22840,6 +23146,7 @@
               "CreateTableSpaces",
               "ManageOtelCollector",
               "ManageCloudFederation",
+              "ConfigureNodeExporterTls",
               "UpdateAndPersistAuditLoggingConfig",
               "UpdateAndPersistQueryLoggingConfig",
               "UpdateAndPersistMetricsExportConfig",
@@ -22888,6 +23195,8 @@
               "FetchServerConf",
               "DoCapacityReservation",
               "DeleteCapacityReservation",
+              "EnsureManagedLoadBalancer",
+              "DeleteManagedLoadBalancer",
               "DisablePitrConfig",
               "EnablePitrConfig",
               "UpdateAndPersistKubernetesImmutableYbc",
@@ -22902,7 +23211,9 @@
               "UpdateParentTaskParams",
               "SaveSoftwareUpgradeProgress",
               "CheckDuplicateInstance",
-              "RunUpgradeNodeAgent"
+              "RunUpgradeNodeAgent",
+              "CreateYbStorageDatabase",
+              "WaitForRpcClientCert"
             ],
             "type" : "string"
           },
@@ -23151,6 +23462,7 @@
             "StopNodeInUniverse",
             "StartNodeInUniverse",
             "AddNodeToUniverse",
+            "RollbackAddNodeToUniverse",
             "RemoveNodeFromUniverse",
             "RebootNodeInUniverse",
             "ReleaseInstanceFromUniverse",
@@ -23187,7 +23499,11 @@
             "ProvisionUniverseNodes",
             "DeleteCustomerConfig",
             "DeleteCustomerStorageConfig",
+            "DeleteStorageConfig",
+            "EditStorageConfig",
+            "ValidateStorageConfig",
             "ResizeNode",
+            "RollbackResizeNode",
             "CreateTableSpacesInUniverse",
             "ThirdpartySoftwareUpgrade",
             "ModifyAuditLoggingConfig",
@@ -23420,6 +23736,7 @@
             "CheckShellConnectivity",
             "CheckGlibc",
             "CheckCpuCgroup",
+            "CheckOCIImageEligibility",
             "CheckOpentelemetryOperator",
             "PGUpgradeTServerCheck",
             "CleanUpPGUpgradeDataDir",
@@ -23433,6 +23750,7 @@
             "CreateTableSpaces",
             "ManageOtelCollector",
             "ManageCloudFederation",
+            "ConfigureNodeExporterTls",
             "UpdateAndPersistAuditLoggingConfig",
             "UpdateAndPersistQueryLoggingConfig",
             "UpdateAndPersistMetricsExportConfig",
@@ -23481,6 +23799,8 @@
             "FetchServerConf",
             "DoCapacityReservation",
             "DeleteCapacityReservation",
+            "EnsureManagedLoadBalancer",
+            "DeleteManagedLoadBalancer",
             "DisablePitrConfig",
             "EnablePitrConfig",
             "UpdateAndPersistKubernetesImmutableYbc",
@@ -23495,7 +23815,9 @@
             "UpdateParentTaskParams",
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
-            "RunUpgradeNodeAgent"
+            "RunUpgradeNodeAgent",
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -23831,10 +24153,12 @@
           "type" : "boolean"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -23961,6 +24285,7 @@
             "StopNodeInUniverse",
             "StartNodeInUniverse",
             "AddNodeToUniverse",
+            "RollbackAddNodeToUniverse",
             "RemoveNodeFromUniverse",
             "RebootNodeInUniverse",
             "ReleaseInstanceFromUniverse",
@@ -23997,7 +24322,11 @@
             "ProvisionUniverseNodes",
             "DeleteCustomerConfig",
             "DeleteCustomerStorageConfig",
+            "DeleteStorageConfig",
+            "EditStorageConfig",
+            "ValidateStorageConfig",
             "ResizeNode",
+            "RollbackResizeNode",
             "CreateTableSpacesInUniverse",
             "ThirdpartySoftwareUpgrade",
             "ModifyAuditLoggingConfig",
@@ -24230,6 +24559,7 @@
             "CheckShellConnectivity",
             "CheckGlibc",
             "CheckCpuCgroup",
+            "CheckOCIImageEligibility",
             "CheckOpentelemetryOperator",
             "PGUpgradeTServerCheck",
             "CleanUpPGUpgradeDataDir",
@@ -24243,6 +24573,7 @@
             "CreateTableSpaces",
             "ManageOtelCollector",
             "ManageCloudFederation",
+            "ConfigureNodeExporterTls",
             "UpdateAndPersistAuditLoggingConfig",
             "UpdateAndPersistQueryLoggingConfig",
             "UpdateAndPersistMetricsExportConfig",
@@ -24291,6 +24622,8 @@
             "FetchServerConf",
             "DoCapacityReservation",
             "DeleteCapacityReservation",
+            "EnsureManagedLoadBalancer",
+            "DeleteManagedLoadBalancer",
             "DisablePitrConfig",
             "EnablePitrConfig",
             "UpdateAndPersistKubernetesImmutableYbc",
@@ -24305,7 +24638,9 @@
             "UpdateParentTaskParams",
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
-            "RunUpgradeNodeAgent"
+            "RunUpgradeNodeAgent",
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -24354,8 +24689,6 @@
         "creatingUser",
         "kubernetesUpgradeSupported",
         "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis",
         "upgradeOption",
         "upgradeSystemCatalog",
         "ybSoftwareVersion"
@@ -25030,10 +25363,12 @@
           "type" : "boolean"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -25160,6 +25495,7 @@
             "StopNodeInUniverse",
             "StartNodeInUniverse",
             "AddNodeToUniverse",
+            "RollbackAddNodeToUniverse",
             "RemoveNodeFromUniverse",
             "RebootNodeInUniverse",
             "ReleaseInstanceFromUniverse",
@@ -25196,7 +25532,11 @@
             "ProvisionUniverseNodes",
             "DeleteCustomerConfig",
             "DeleteCustomerStorageConfig",
+            "DeleteStorageConfig",
+            "EditStorageConfig",
+            "ValidateStorageConfig",
             "ResizeNode",
+            "RollbackResizeNode",
             "CreateTableSpacesInUniverse",
             "ThirdpartySoftwareUpgrade",
             "ModifyAuditLoggingConfig",
@@ -25429,6 +25769,7 @@
             "CheckShellConnectivity",
             "CheckGlibc",
             "CheckCpuCgroup",
+            "CheckOCIImageEligibility",
             "CheckOpentelemetryOperator",
             "PGUpgradeTServerCheck",
             "CleanUpPGUpgradeDataDir",
@@ -25442,6 +25783,7 @@
             "CreateTableSpaces",
             "ManageOtelCollector",
             "ManageCloudFederation",
+            "ConfigureNodeExporterTls",
             "UpdateAndPersistAuditLoggingConfig",
             "UpdateAndPersistQueryLoggingConfig",
             "UpdateAndPersistMetricsExportConfig",
@@ -25490,6 +25832,8 @@
             "FetchServerConf",
             "DoCapacityReservation",
             "DeleteCapacityReservation",
+            "EnsureManagedLoadBalancer",
+            "DeleteManagedLoadBalancer",
             "DisablePitrConfig",
             "EnablePitrConfig",
             "UpdateAndPersistKubernetesImmutableYbc",
@@ -25504,7 +25848,9 @@
             "UpdateParentTaskParams",
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
-            "RunUpgradeNodeAgent"
+            "RunUpgradeNodeAgent",
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -25547,8 +25893,6 @@
         "creatingUser",
         "kubernetesUpgradeSupported",
         "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis",
         "upgradeOption"
       ],
       "type" : "object"
@@ -25619,10 +25963,12 @@
           "type" : "string"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -25679,8 +26025,6 @@
       "required" : [
         "creatingUser",
         "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis",
         "tableDetails",
         "tableType",
         "tableUUID"
@@ -25992,6 +26336,7 @@
               "FinalizeUpgrade",
               "RollbackUpgrade",
               "RollbackEditUniverse",
+              "RollbackAddNodeToUniverse",
               "GFlagsUpgrade",
               "KubernetesOverridesUpgrade",
               "EditKubernetesUniverse",
@@ -26004,6 +26349,7 @@
               "UpgradeSoftware",
               "UpgradeVMImage",
               "ResizeNode",
+              "RollbackResizeNode",
               "UpdateCert",
               "UpdateDiskSize",
               "UpgradeGflags",
@@ -26076,6 +26422,7 @@
               "OperatorImport",
               "RegisterWithPACollector",
               "UnregisterFromPACollector",
+              "Validate",
               "Unknown"
             ],
             "type" : "string"
@@ -26416,10 +26763,12 @@
           "type" : "boolean"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -26546,6 +26895,7 @@
             "StopNodeInUniverse",
             "StartNodeInUniverse",
             "AddNodeToUniverse",
+            "RollbackAddNodeToUniverse",
             "RemoveNodeFromUniverse",
             "RebootNodeInUniverse",
             "ReleaseInstanceFromUniverse",
@@ -26582,7 +26932,11 @@
             "ProvisionUniverseNodes",
             "DeleteCustomerConfig",
             "DeleteCustomerStorageConfig",
+            "DeleteStorageConfig",
+            "EditStorageConfig",
+            "ValidateStorageConfig",
             "ResizeNode",
+            "RollbackResizeNode",
             "CreateTableSpacesInUniverse",
             "ThirdpartySoftwareUpgrade",
             "ModifyAuditLoggingConfig",
@@ -26815,6 +27169,7 @@
             "CheckShellConnectivity",
             "CheckGlibc",
             "CheckCpuCgroup",
+            "CheckOCIImageEligibility",
             "CheckOpentelemetryOperator",
             "PGUpgradeTServerCheck",
             "CleanUpPGUpgradeDataDir",
@@ -26828,6 +27183,7 @@
             "CreateTableSpaces",
             "ManageOtelCollector",
             "ManageCloudFederation",
+            "ConfigureNodeExporterTls",
             "UpdateAndPersistAuditLoggingConfig",
             "UpdateAndPersistQueryLoggingConfig",
             "UpdateAndPersistMetricsExportConfig",
@@ -26876,6 +27232,8 @@
             "FetchServerConf",
             "DoCapacityReservation",
             "DeleteCapacityReservation",
+            "EnsureManagedLoadBalancer",
+            "DeleteManagedLoadBalancer",
             "DisablePitrConfig",
             "EnablePitrConfig",
             "UpdateAndPersistKubernetesImmutableYbc",
@@ -26890,7 +27248,9 @@
             "UpdateParentTaskParams",
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
-            "RunUpgradeNodeAgent"
+            "RunUpgradeNodeAgent",
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -26934,8 +27294,6 @@
         "forceAll",
         "kubernetesUpgradeSupported",
         "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis",
         "upgradeOption"
       ],
       "type" : "object"
@@ -27133,10 +27491,12 @@
           "type" : "boolean"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -27263,6 +27623,7 @@
             "StopNodeInUniverse",
             "StartNodeInUniverse",
             "AddNodeToUniverse",
+            "RollbackAddNodeToUniverse",
             "RemoveNodeFromUniverse",
             "RebootNodeInUniverse",
             "ReleaseInstanceFromUniverse",
@@ -27299,7 +27660,11 @@
             "ProvisionUniverseNodes",
             "DeleteCustomerConfig",
             "DeleteCustomerStorageConfig",
+            "DeleteStorageConfig",
+            "EditStorageConfig",
+            "ValidateStorageConfig",
             "ResizeNode",
+            "RollbackResizeNode",
             "CreateTableSpacesInUniverse",
             "ThirdpartySoftwareUpgrade",
             "ModifyAuditLoggingConfig",
@@ -27532,6 +27897,7 @@
             "CheckShellConnectivity",
             "CheckGlibc",
             "CheckCpuCgroup",
+            "CheckOCIImageEligibility",
             "CheckOpentelemetryOperator",
             "PGUpgradeTServerCheck",
             "CleanUpPGUpgradeDataDir",
@@ -27545,6 +27911,7 @@
             "CreateTableSpaces",
             "ManageOtelCollector",
             "ManageCloudFederation",
+            "ConfigureNodeExporterTls",
             "UpdateAndPersistAuditLoggingConfig",
             "UpdateAndPersistQueryLoggingConfig",
             "UpdateAndPersistMetricsExportConfig",
@@ -27593,6 +27960,8 @@
             "FetchServerConf",
             "DoCapacityReservation",
             "DeleteCapacityReservation",
+            "EnsureManagedLoadBalancer",
+            "DeleteManagedLoadBalancer",
             "DisablePitrConfig",
             "EnablePitrConfig",
             "UpdateAndPersistKubernetesImmutableYbc",
@@ -27607,7 +27976,9 @@
             "UpdateParentTaskParams",
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
-            "RunUpgradeNodeAgent"
+            "RunUpgradeNodeAgent",
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -27652,8 +28023,6 @@
         "enableNodeToNodeEncrypt",
         "kubernetesUpgradeSupported",
         "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis",
         "upgradeOption"
       ],
       "type" : "object"
@@ -27996,10 +28365,12 @@
           "type" : "boolean"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -28126,6 +28497,7 @@
             "StopNodeInUniverse",
             "StartNodeInUniverse",
             "AddNodeToUniverse",
+            "RollbackAddNodeToUniverse",
             "RemoveNodeFromUniverse",
             "RebootNodeInUniverse",
             "ReleaseInstanceFromUniverse",
@@ -28162,7 +28534,11 @@
             "ProvisionUniverseNodes",
             "DeleteCustomerConfig",
             "DeleteCustomerStorageConfig",
+            "DeleteStorageConfig",
+            "EditStorageConfig",
+            "ValidateStorageConfig",
             "ResizeNode",
+            "RollbackResizeNode",
             "CreateTableSpacesInUniverse",
             "ThirdpartySoftwareUpgrade",
             "ModifyAuditLoggingConfig",
@@ -28395,6 +28771,7 @@
             "CheckShellConnectivity",
             "CheckGlibc",
             "CheckCpuCgroup",
+            "CheckOCIImageEligibility",
             "CheckOpentelemetryOperator",
             "PGUpgradeTServerCheck",
             "CleanUpPGUpgradeDataDir",
@@ -28408,6 +28785,7 @@
             "CreateTableSpaces",
             "ManageOtelCollector",
             "ManageCloudFederation",
+            "ConfigureNodeExporterTls",
             "UpdateAndPersistAuditLoggingConfig",
             "UpdateAndPersistQueryLoggingConfig",
             "UpdateAndPersistMetricsExportConfig",
@@ -28456,6 +28834,8 @@
             "FetchServerConf",
             "DoCapacityReservation",
             "DeleteCapacityReservation",
+            "EnsureManagedLoadBalancer",
+            "DeleteManagedLoadBalancer",
             "DisablePitrConfig",
             "EnablePitrConfig",
             "UpdateAndPersistKubernetesImmutableYbc",
@@ -28470,7 +28850,9 @@
             "UpdateParentTaskParams",
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
-            "RunUpgradeNodeAgent"
+            "RunUpgradeNodeAgent",
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -28503,10 +28885,7 @@
       "required" : [
         "clusters",
         "creatingUser",
-        "newUI",
-        "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis"
+        "platformUrl"
       ],
       "type" : "object"
     },
@@ -28678,10 +29057,12 @@
           "type" : "boolean"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -28808,6 +29189,7 @@
             "StopNodeInUniverse",
             "StartNodeInUniverse",
             "AddNodeToUniverse",
+            "RollbackAddNodeToUniverse",
             "RemoveNodeFromUniverse",
             "RebootNodeInUniverse",
             "ReleaseInstanceFromUniverse",
@@ -28844,7 +29226,11 @@
             "ProvisionUniverseNodes",
             "DeleteCustomerConfig",
             "DeleteCustomerStorageConfig",
+            "DeleteStorageConfig",
+            "EditStorageConfig",
+            "ValidateStorageConfig",
             "ResizeNode",
+            "RollbackResizeNode",
             "CreateTableSpacesInUniverse",
             "ThirdpartySoftwareUpgrade",
             "ModifyAuditLoggingConfig",
@@ -29077,6 +29463,7 @@
             "CheckShellConnectivity",
             "CheckGlibc",
             "CheckCpuCgroup",
+            "CheckOCIImageEligibility",
             "CheckOpentelemetryOperator",
             "PGUpgradeTServerCheck",
             "CleanUpPGUpgradeDataDir",
@@ -29090,6 +29477,7 @@
             "CreateTableSpaces",
             "ManageOtelCollector",
             "ManageCloudFederation",
+            "ConfigureNodeExporterTls",
             "UpdateAndPersistAuditLoggingConfig",
             "UpdateAndPersistQueryLoggingConfig",
             "UpdateAndPersistMetricsExportConfig",
@@ -29138,6 +29526,8 @@
             "FetchServerConf",
             "DoCapacityReservation",
             "DeleteCapacityReservation",
+            "EnsureManagedLoadBalancer",
+            "DeleteManagedLoadBalancer",
             "DisablePitrConfig",
             "EnablePitrConfig",
             "UpdateAndPersistKubernetesImmutableYbc",
@@ -29152,7 +29542,9 @@
             "UpdateParentTaskParams",
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
-            "RunUpgradeNodeAgent"
+            "RunUpgradeNodeAgent",
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -29185,9 +29577,7 @@
       "required" : [
         "clusters",
         "creatingUser",
-        "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis"
+        "platformUrl"
       ],
       "type" : "object"
     },
@@ -29360,10 +29750,12 @@
           "type" : "boolean"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -29490,6 +29882,7 @@
             "StopNodeInUniverse",
             "StartNodeInUniverse",
             "AddNodeToUniverse",
+            "RollbackAddNodeToUniverse",
             "RemoveNodeFromUniverse",
             "RebootNodeInUniverse",
             "ReleaseInstanceFromUniverse",
@@ -29526,7 +29919,11 @@
             "ProvisionUniverseNodes",
             "DeleteCustomerConfig",
             "DeleteCustomerStorageConfig",
+            "DeleteStorageConfig",
+            "EditStorageConfig",
+            "ValidateStorageConfig",
             "ResizeNode",
+            "RollbackResizeNode",
             "CreateTableSpacesInUniverse",
             "ThirdpartySoftwareUpgrade",
             "ModifyAuditLoggingConfig",
@@ -29759,6 +30156,7 @@
             "CheckShellConnectivity",
             "CheckGlibc",
             "CheckCpuCgroup",
+            "CheckOCIImageEligibility",
             "CheckOpentelemetryOperator",
             "PGUpgradeTServerCheck",
             "CleanUpPGUpgradeDataDir",
@@ -29772,6 +30170,7 @@
             "CreateTableSpaces",
             "ManageOtelCollector",
             "ManageCloudFederation",
+            "ConfigureNodeExporterTls",
             "UpdateAndPersistAuditLoggingConfig",
             "UpdateAndPersistQueryLoggingConfig",
             "UpdateAndPersistMetricsExportConfig",
@@ -29820,6 +30219,8 @@
             "FetchServerConf",
             "DoCapacityReservation",
             "DeleteCapacityReservation",
+            "EnsureManagedLoadBalancer",
+            "DeleteManagedLoadBalancer",
             "DisablePitrConfig",
             "EnablePitrConfig",
             "UpdateAndPersistKubernetesImmutableYbc",
@@ -29834,7 +30235,9 @@
             "UpdateParentTaskParams",
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
-            "RunUpgradeNodeAgent"
+            "RunUpgradeNodeAgent",
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -29866,9 +30269,7 @@
       },
       "required" : [
         "clusters",
-        "creatingUser",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis"
+        "creatingUser"
       ],
       "type" : "object"
     },
@@ -30149,6 +30550,13 @@
           "$ref" : "#/definitions/UniverseResourceDetails",
           "description" : "Universe resource details"
         },
+        "resourcesPerProvider" : {
+          "additionalProperties" : {
+            "$ref" : "#/definitions/UniverseResourceDetails"
+          },
+          "description" : "WARNING: This is a preview API that could change.  Universe resource details per provider",
+          "type" : "object"
+        },
         "sampleAppCommandTxt" : {
           "description" : "Sample command",
           "type" : "string"
@@ -30208,35 +30616,6 @@
           "type" : "string"
         }
       },
-      "type" : "object"
-    },
-    "UpdateLoadBalancerConfig" : {
-      "properties" : {
-        "firstTry" : {
-          "type" : "boolean"
-        },
-        "name" : {
-          "type" : "string"
-        },
-        "retryLimit" : {
-          "format" : "int32",
-          "type" : "integer"
-        },
-        "sleepMultiplier" : {
-          "format" : "int32",
-          "type" : "integer"
-        },
-        "taskInfo" : {
-          "type" : "string"
-        }
-      },
-      "required" : [
-        "firstTry",
-        "name",
-        "retryLimit",
-        "sleepMultiplier",
-        "taskInfo"
-      ],
       "type" : "object"
     },
     "UpdatePitrConfigParams" : {
@@ -30316,10 +30695,12 @@
           "type" : "integer"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -30354,9 +30735,7 @@
       },
       "required" : [
         "creatingUser",
-        "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis"
+        "platformUrl"
       ],
       "type" : "object"
     },
@@ -30563,10 +30942,12 @@
           "type" : "boolean"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -30693,6 +31074,7 @@
             "StopNodeInUniverse",
             "StartNodeInUniverse",
             "AddNodeToUniverse",
+            "RollbackAddNodeToUniverse",
             "RemoveNodeFromUniverse",
             "RebootNodeInUniverse",
             "ReleaseInstanceFromUniverse",
@@ -30729,7 +31111,11 @@
             "ProvisionUniverseNodes",
             "DeleteCustomerConfig",
             "DeleteCustomerStorageConfig",
+            "DeleteStorageConfig",
+            "EditStorageConfig",
+            "ValidateStorageConfig",
             "ResizeNode",
+            "RollbackResizeNode",
             "CreateTableSpacesInUniverse",
             "ThirdpartySoftwareUpgrade",
             "ModifyAuditLoggingConfig",
@@ -30962,6 +31348,7 @@
             "CheckShellConnectivity",
             "CheckGlibc",
             "CheckCpuCgroup",
+            "CheckOCIImageEligibility",
             "CheckOpentelemetryOperator",
             "PGUpgradeTServerCheck",
             "CleanUpPGUpgradeDataDir",
@@ -30975,6 +31362,7 @@
             "CreateTableSpaces",
             "ManageOtelCollector",
             "ManageCloudFederation",
+            "ConfigureNodeExporterTls",
             "UpdateAndPersistAuditLoggingConfig",
             "UpdateAndPersistQueryLoggingConfig",
             "UpdateAndPersistMetricsExportConfig",
@@ -31023,6 +31411,8 @@
             "FetchServerConf",
             "DoCapacityReservation",
             "DeleteCapacityReservation",
+            "EnsureManagedLoadBalancer",
+            "DeleteManagedLoadBalancer",
             "DisablePitrConfig",
             "EnablePitrConfig",
             "UpdateAndPersistKubernetesImmutableYbc",
@@ -31037,7 +31427,9 @@
             "UpdateParentTaskParams",
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
-            "RunUpgradeNodeAgent"
+            "RunUpgradeNodeAgent",
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -31080,8 +31472,6 @@
         "creatingUser",
         "kubernetesUpgradeSupported",
         "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis",
         "upgradeOption"
       ],
       "type" : "object"
@@ -31178,6 +31568,10 @@
           "format" : "int64",
           "type" : "integer"
         },
+        "managedLoadBalancer" : {
+          "$ref" : "#/definitions/ManagedLoadBalancerConfig",
+          "description" : "WARNING: This is a preview API that could change. Load balancers that YBA creates, manages and deletes. Set when the universe is created. An edit can turn it on or off. When it turns it on, YBA takes over the load balancer that the zones of a region name with lbName. At create, it must enable at least one load balancer; in an edit, one that enables none turns it off and leaving it out keeps it."
+        },
         "masterDeviceInfo" : {
           "$ref" : "#/definitions/DeviceInfo",
           "description" : "Device specification that is used for master nodes in current cluster (in dedicated masters mode)"
@@ -31272,6 +31666,10 @@
           "type" : "string"
         },
         "useHostname" : {
+          "type" : "boolean"
+        },
+        "useNodeToNodeClientCerts" : {
+          "description" : "WARNING: This is a preview API that could change. Servers require a client cert on RPC (node_to_node_encryption_use_client_certificates). Supported only on Kubernetes universes whose node-to-node encryption uses a cert-manager (K8SCertManager) root CA; VM universes and Kubernetes universes with other root CA types are not supported. Can only be set at universe creation.",
           "type" : "boolean"
         },
         "useSpotInstance" : {
@@ -31809,10 +32207,12 @@
           "type" : "boolean"
         },
         "sleepAfterMasterRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
         "sleepAfterTServerRestartMillis" : {
+          "description" : "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA uses the value stored with the universe, or the runtime config when none is stored.",
           "format" : "int32",
           "type" : "integer"
         },
@@ -31947,6 +32347,7 @@
             "StopNodeInUniverse",
             "StartNodeInUniverse",
             "AddNodeToUniverse",
+            "RollbackAddNodeToUniverse",
             "RemoveNodeFromUniverse",
             "RebootNodeInUniverse",
             "ReleaseInstanceFromUniverse",
@@ -31983,7 +32384,11 @@
             "ProvisionUniverseNodes",
             "DeleteCustomerConfig",
             "DeleteCustomerStorageConfig",
+            "DeleteStorageConfig",
+            "EditStorageConfig",
+            "ValidateStorageConfig",
             "ResizeNode",
+            "RollbackResizeNode",
             "CreateTableSpacesInUniverse",
             "ThirdpartySoftwareUpgrade",
             "ModifyAuditLoggingConfig",
@@ -32216,6 +32621,7 @@
             "CheckShellConnectivity",
             "CheckGlibc",
             "CheckCpuCgroup",
+            "CheckOCIImageEligibility",
             "CheckOpentelemetryOperator",
             "PGUpgradeTServerCheck",
             "CleanUpPGUpgradeDataDir",
@@ -32229,6 +32635,7 @@
             "CreateTableSpaces",
             "ManageOtelCollector",
             "ManageCloudFederation",
+            "ConfigureNodeExporterTls",
             "UpdateAndPersistAuditLoggingConfig",
             "UpdateAndPersistQueryLoggingConfig",
             "UpdateAndPersistMetricsExportConfig",
@@ -32277,6 +32684,8 @@
             "FetchServerConf",
             "DoCapacityReservation",
             "DeleteCapacityReservation",
+            "EnsureManagedLoadBalancer",
+            "DeleteManagedLoadBalancer",
             "DisablePitrConfig",
             "EnablePitrConfig",
             "UpdateAndPersistKubernetesImmutableYbc",
@@ -32291,7 +32700,9 @@
             "UpdateParentTaskParams",
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
-            "RunUpgradeNodeAgent"
+            "RunUpgradeNodeAgent",
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -32338,8 +32749,6 @@
         "forceVMImageUpgrade",
         "kubernetesUpgradeSupported",
         "platformUrl",
-        "sleepAfterMasterRestartMillis",
-        "sleepAfterTServerRestartMillis",
         "upgradeOption",
         "ybSoftwareVersion"
       ],
@@ -45261,7 +45670,7 @@
         ]
       },
       "get" : {
-        "description" : "Available since YBA version 2.2.0.0.",
+        "description" : "Available since YBA version 2.2.0.0. Early access: when the runtime flag yb.api.conditional_get.enabled is set, this endpoint supports conditional requests. Send a previously returned ETag in If-None-Match to get 304 Not Modified if the universe is unchanged. Fields derived from related resources (for example DR configs or pricing) may be stale in that case.",
         "operationId" : "getUniverse",
         "parameters" : [
           {
@@ -48392,7 +48801,7 @@
     },
     "/api/v1/customers/{cUUID}/universes/{uniUUID}/update_lb_config" : {
       "put" : {
-        "description" : "WARNING: This is a preview API that could change.",
+        "description" : "WARNING: This is a preview API that could change. Queues a task that updates the load balancers a universe uses. YBA does not create these load balancers. Send the current universe definition with `universeUUID` set to the universe in the path. For each existing cluster, YBA saves `userIntent.enableLB`, each region's `lbFQDN` and each zone's `lbName`. YBA registers the nodes in `nodeDetailsSet` on those load balancers and removes them from load balancers no longer named.",
         "operationId" : "updateLoadBalancerConfig",
         "parameters" : [
           {
@@ -48413,13 +48822,21 @@
             "in" : "query",
             "name" : "request",
             "required" : false
+          },
+          {
+            "in" : "body",
+            "name" : "UpdateLoadBalancerConfigRequest",
+            "required" : true,
+            "schema" : {
+              "$ref" : "#/definitions/UniverseDefinitionTaskParams"
+            }
           }
         ],
         "responses" : {
           "200" : {
             "description" : "successful operation",
             "schema" : {
-              "$ref" : "#/definitions/UpdateLoadBalancerConfig"
+              "$ref" : "#/definitions/YBPTask"
             }
           }
         },
@@ -48427,7 +48844,7 @@
           "200" : {
             "description" : "successful operation",
             "schema" : {
-              "$ref" : "#/definitions/UpdateLoadBalancerConfig"
+              "$ref" : "#/definitions/YBPTask"
             }
           }
         },

@@ -11,6 +11,7 @@
 // under the License.
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -29,6 +30,8 @@
 #include "opentelemetry/trace/tracer.h"
 #include "opentelemetry/proto/collector/trace/v1/trace_service.pb.h"
 
+#include "yb/common/ddl_mode-test-util.h"
+
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/proxy.h"
 #include "yb/rpc/remote_method.h"
@@ -38,10 +41,12 @@
 #include "yb/gutil/strings/escaping.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/dist_trace.h"
+#include "yb/util/dist_trace_test_util.h"
 #include "yb/util/enums.h"
 #include "yb/util/format.h"
 #include "yb/util/logging_test_util.h"
 #include "yb/util/net/sockaddr.h"
+#include "yb/util/net/socket.h"
 #include "yb/util/random_util.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/status.h"
@@ -56,9 +61,11 @@
 
 DECLARE_string(otel_collector_traces_endpoint);
 DECLARE_string(otel_internal_log_level);
+DECLARE_int32(ysql_yb_otel_log_throttle_interval_secs);
 DECLARE_uint32(otel_batch_max_queue_size);
 DECLARE_uint32(otel_batch_schedule_delay_ms);
 DECLARE_uint32(otel_batch_max_export_batch_size);
+METRIC_DECLARE_counter(handler_latency_yb_master_MasterDdl_ReleaseObjectLocksGlobal);
 
 namespace yb::pgwrapper {
 
@@ -72,30 +79,12 @@ namespace otlp_trace = opentelemetry::proto::trace::v1;
 static constexpr auto kOtelBatchMaxQueueSize = 4096;
 static constexpr auto kOtelBatchMaxExportBatchSize = 512;
 static constexpr auto kOtelBatchScheduleDelayMs = 100;
+// Pinned at cluster start so TestLostMessageLockReleaseNotTraced can compute the acquire deadline.
+static constexpr auto kPgClientExtraTimeoutMs = 2000;
 static const auto kSharedMemoryPerformSpanName =
     tserver::GetSharedMemSpanName(tserver::PgSharedExchangeReqType::PERFORM);
 static const auto kSharedMemoryObjectLockSpanName =
     tserver::GetSharedMemSpanName(tserver::PgSharedExchangeReqType::ACQUIRE_OBJECT_LOCK);
-
-// Sets otel_collector_traces_endpoint for the object's lifetime, keeping g_dist_trace_enabled
-// in sync (google::FlagSaver restores the flag without rerunning its callback).
-class TEST_ScopedSetOtelCollectorEndpoint {
- public:
-  explicit TEST_ScopedSetOtelCollectorEndpoint(const std::string& endpoint)
-      : saved_endpoint_(FLAGS_otel_collector_traces_endpoint) {
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_otel_collector_traces_endpoint) = endpoint;
-    ANNOTATE_UNPROTECTED_WRITE(dist_trace::internal::g_dist_trace_enabled) = !endpoint.empty();
-  }
-
-  ~TEST_ScopedSetOtelCollectorEndpoint() {
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_otel_collector_traces_endpoint) = saved_endpoint_;
-    ANNOTATE_UNPROTECTED_WRITE(dist_trace::internal::g_dist_trace_enabled) =
-        !saved_endpoint_.empty();
-  }
-
- private:
-  std::string saved_endpoint_;
-};
 
 YB_DEFINE_ENUM(QueryExecMode, (kFetch)(kExecute));
 YB_STRONGLY_TYPED_BOOL(IsUtility);
@@ -111,6 +100,7 @@ struct ExpectedSpan {
 struct TraceparentInfo {
   std::string full;
   std::string trace_id;
+  std::string span_id;
 };
 
 struct TestQuery {
@@ -189,14 +179,138 @@ std::string RandomHexString(int num_bytes) {
   return result;
 }
 
-TraceparentInfo GenerateTraceparent() {
+TraceparentInfo GenerateTraceparentWithFlags(std::string_view flags) {
   auto trace_id = RandomHexString(16);
   auto parent_id = RandomHexString(8);
   return {
-      .full = Format("00-$0-$1-01", trace_id, parent_id),
+      .full = Format("00-$0-$1-$2", trace_id, parent_id, flags),
       .trace_id = trace_id,
+      .span_id = parent_id,
   };
 }
+
+TraceparentInfo GenerateTraceparent() {
+  return GenerateTraceparentWithFlags("01");
+}
+
+// Minimal wire-protocol client for what libpq cannot send: an Execute with a row limit, which
+// suspends the portal so later Execute+Sync cycles run without a Bind.
+class RawPgConn {
+ public:
+  Status Connect(const HostPort& host_port, const std::string& user, const std::string& db) {
+    auto endpoint = VERIFY_RESULT(ParseEndpoint(host_port.ToString(), 0));
+    RETURN_NOT_OK(socket_.Init(0));
+    RETURN_NOT_OK(socket_.Connect(endpoint));
+    std::string body;
+    AppendInt32(&body, 3 << 16);  // protocol 3.0
+    AppendCString(&body, "user");
+    AppendCString(&body, user);
+    AppendCString(&body, "database");
+    AppendCString(&body, db);
+    body.push_back(0);
+    RETURN_NOT_OK(Send(0, body));
+    return ReadUntilReadyForQuery();
+  }
+
+  Status SimpleQuery(const std::string& sql) {
+    std::string body;
+    AppendCString(&body, sql);
+    RETURN_NOT_OK(Send('Q', body));
+    return ReadUntilReadyForQuery();
+  }
+
+  Status Parse(const std::string& stmt, const std::string& query) {
+    std::string body;
+    AppendCString(&body, stmt);
+    AppendCString(&body, query);
+    AppendInt16(&body, 0);  // no parameter types
+    RETURN_NOT_OK(Send('P', body));
+    RETURN_NOT_OK(Send('S', ""));
+    return ReadUntilReadyForQuery();
+  }
+
+  Status BindExecute(const std::string& portal, const std::string& stmt, int32_t max_rows) {
+    std::string body;
+    AppendCString(&body, portal);
+    AppendCString(&body, stmt);
+    AppendInt16(&body, 0);  // no parameter format codes
+    AppendInt16(&body, 0);  // no parameters
+    AppendInt16(&body, 0);  // no result format codes
+    RETURN_NOT_OK(Send('B', body));
+    return Execute(portal, max_rows);
+  }
+
+  Status Execute(const std::string& portal, int32_t max_rows) {
+    std::string body;
+    AppendCString(&body, portal);
+    AppendInt32(&body, max_rows);
+    RETURN_NOT_OK(Send('E', body));
+    RETURN_NOT_OK(Send('S', ""));
+    return ReadUntilReadyForQuery();
+  }
+
+ private:
+  static void AppendInt32(std::string* out, int32_t value) {
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      out->push_back(static_cast<char>((value >> shift) & 0xff));
+    }
+  }
+
+  static void AppendInt16(std::string* out, int16_t value) {
+    out->push_back(static_cast<char>((value >> 8) & 0xff));
+    out->push_back(static_cast<char>(value & 0xff));
+  }
+
+  static void AppendCString(std::string* out, const std::string& value) {
+    out->append(value);
+    out->push_back(0);
+  }
+
+  static int32_t ReadInt32(const uint8_t* buf) {
+    return (buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3];
+  }
+
+  MonoTime Deadline() const { return MonoTime::NowPlus(30s * kTimeMultiplier); }
+
+  // type 0 is the startup message, which has no type byte.
+  Status Send(char type, const std::string& body) {
+    std::string msg;
+    if (type) {
+      msg.push_back(type);
+    }
+    AppendInt32(&msg, narrow_cast<int32_t>(body.size() + 4));
+    msg += body;
+    return socket_.BlockingWrite(
+        pointer_cast<const uint8_t*>(msg.data()), msg.size(), Deadline());
+  }
+
+  Status ReadUntilReadyForQuery() {
+    for (;;) {
+      uint8_t header[5];
+      RETURN_NOT_OK(socket_.BlockingRecv(header, sizeof(header), Deadline()));
+      std::string body(ReadInt32(header + 1) - 4, 0);
+      if (!body.empty()) {
+        RETURN_NOT_OK(socket_.BlockingRecv(
+            pointer_cast<uint8_t*>(body.data()), body.size(), Deadline()));
+      }
+      switch (header[0]) {
+        case 'Z':
+          return Status::OK();
+        case 'E':
+          return STATUS_FORMAT(QLError, "Server error: $0", body);
+        case 'R':
+          if (ReadInt32(pointer_cast<const uint8_t*>(body.data())) != 0) {
+            return STATUS(NotSupported, "Only trust authentication is supported");
+          }
+          break;
+        default:
+          break;
+      }
+    }
+  }
+
+  Socket socket_;
+};
 
 class OtlpHttpCollector {
   // All executor node span names produced by YbGetExecNodeSpanName() in execProcnode.c.
@@ -362,6 +476,32 @@ class OtlpHttpCollector {
     return false;
   }
 
+  // Records the spans of each request, and answers HTTP 503 to requests from this service only.
+  // Webserver sends no other error code.
+  void FailExportsFrom(std::string service_name) EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    failing_service_ = std::move(service_name);
+  }
+
+  size_t CountSpansFromService(std::string_view service_name) const EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    size_t count = 0;
+    for (const auto& [_, trace] : traces_) {
+      count += std::count_if(trace.spans.begin(), trace.spans.end(),
+          [service_name](const Span& span) { return span.service_name == service_name; });
+    }
+    return count;
+  }
+
+  bool HasSpanFromService(const std::string& trace_id, std::string_view service_name) const
+      EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    auto it = traces_.find(trace_id);
+    return it != traces_.end() &&
+           std::any_of(it->second.spans.begin(), it->second.spans.end(),
+               [service_name](const Span& span) { return span.service_name == service_name; });
+  }
+
   bool HasSpanWithNamePrefix(const std::string& trace_id, std::string_view prefix) const
       EXCLUDES(mutex_) {
     std::lock_guard lock(mutex_);
@@ -448,12 +588,27 @@ class OtlpHttpCollector {
 
   std::optional<Span> FindRpcSpanWithTableName(
       const std::string& trace_id, std::string_view table_name) const EXCLUDES(mutex_) {
-    return FindSpanWithNamePrefixAndTableName(trace_id, "rpc ", table_name);
+    // Only the pggate-published Perform span; the tserver's tablet Read/Write spans carry
+    // rpc.table_names too and must not satisfy this lookup.
+    return FindSpanWithNamePrefixAndTableName(
+        trace_id, "rpc yb.tserver.PgClientService.", table_name);
   }
 
   std::optional<Span> FindSpanWithNamePrefixAndTableName(
       const std::string& trace_id, std::string_view span_name_prefix,
       std::string_view table_name) const EXCLUDES(mutex_) {
+    return FindSpanWithNamePrefixAndAttr(
+        trace_id, span_name_prefix, "rpc.table_names",
+        [table_name](const std::string& names) {
+          return names.find(table_name) != std::string::npos;
+        });
+  }
+
+  // First span whose name starts with span_name_prefix and whose string attribute `key` is
+  // present and satisfies `match`.
+  std::optional<Span> FindSpanWithNamePrefixAndAttr(
+      const std::string& trace_id, std::string_view span_name_prefix, const std::string& key,
+      const std::function<bool(const std::string&)>& match) const EXCLUDES(mutex_) {
     std::lock_guard lock(mutex_);
     auto it = traces_.find(trace_id);
     if (it == traces_.end()) return std::nullopt;
@@ -461,9 +616,8 @@ class OtlpHttpCollector {
       if (!span.op_name.starts_with(span_name_prefix)) {
         continue;
       }
-      auto table_names_it = span.str_attrs.find("rpc.table_names");
-      if (table_names_it != span.str_attrs.end() &&
-          table_names_it->second.find(table_name) != std::string::npos) {
+      auto attr_it = span.str_attrs.find(key);
+      if (attr_it != span.str_attrs.end() && match(attr_it->second)) {
         return span;
       }
     }
@@ -510,6 +664,82 @@ class OtlpHttpCollector {
         },
         kOtelBatchScheduleDelayMs * kTimeMultiplier * 30ms,
         Format("$0 '$1' span(s) in trace '$2'", expected_count, span_op_name, trace_id));
+  }
+
+  size_t CountSpansInTrace(std::string_view trace_id, std::string_view span_op_name) const
+      EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    auto it = traces_.find(std::string(trace_id));
+    if (it == traces_.end()) return 0;
+    return std::count_if(
+        it->second.spans.begin(), it->second.spans.end(),
+        [span_op_name](const Span& s) { return s.op_name == span_op_name; });
+  }
+
+  std::vector<std::string> TraceIds() const EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    std::vector<std::string> ids;
+    for (const auto& [trace_id, _] : traces_) {
+      ids.push_back(trace_id);
+    }
+    return ids;
+  }
+
+  size_t NumTraces() const EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    return traces_.size();
+  }
+
+  // Waits for a trace whose root carries query_text; a sampled query's trace id is not known up
+  // front.
+  Result<Trace> WaitForTraceWithQueryText(std::string_view query_text) const EXCLUDES(mutex_) {
+    Trace found;
+    RETURN_NOT_OK(WaitFor(
+        [this, query_text, &found]() -> Result<bool> {
+          std::lock_guard lock(mutex_);
+          for (const auto& [_, trace] : traces_) {
+            if (trace.query_text == query_text) {
+              found = trace;
+              return true;
+            }
+          }
+          return false;
+        },
+        kOtelBatchScheduleDelayMs * kTimeMultiplier * 30ms,
+        Format("trace for query '$0'", query_text)));
+    return found;
+  }
+
+  // Waits until at least expected_count traces carry query_text on their root.
+  Result<std::vector<Trace>> WaitForTracesWithQueryText(
+      std::string_view query_text, size_t expected_count) const EXCLUDES(mutex_) {
+    std::vector<Trace> found;
+    RETURN_NOT_OK(WaitFor(
+        [this, query_text, expected_count, &found]() -> Result<bool> {
+          std::lock_guard lock(mutex_);
+          found.clear();
+          for (const auto& [_, trace] : traces_) {
+            if (trace.query_text == query_text) {
+              found.push_back(trace);
+            }
+          }
+          return found.size() >= expected_count;
+        },
+        kOtelBatchScheduleDelayMs * kTimeMultiplier * 30ms,
+        Format("$0 trace(s) for query '$1'", expected_count, query_text)));
+    return found;
+  }
+
+  std::optional<Span> FindRootSpan(const std::string& trace_id) const EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    auto it = traces_.find(trace_id);
+    if (it == traces_.end()) return std::nullopt;
+    for (const auto& span : it->second.spans) {
+      if (span.op_name == "query") {
+        return span;
+      }
+    }
+    return std::nullopt;
   }
 
   // Waits until each name in child_op_names has a span whose parent_span_id
@@ -684,15 +914,17 @@ class OtlpHttpCollector {
       return;
     }
 
-    RecordSpans(request);
-    resp->code = 200;
+    resp->code = RecordSpans(request) ? 503 : 200;
   }
 
-  void RecordSpans(const otlp::ExportTraceServiceRequest& request) {
+  // Returns whether the request comes from failing_service_.
+  bool RecordSpans(const otlp::ExportTraceServiceRequest& request) {
     std::lock_guard lock(mutex_);
+    bool fail = false;
     for (const auto& resource_spans : request.resource_spans()) {
       const auto service_name =
           FindStringAttribute(resource_spans.resource().attributes(), "service.name");
+      fail = fail || (!failing_service_.empty() && service_name == failing_service_);
       for (const auto& traces : resource_spans.scope_spans()) {
         for (const auto& span : traces.spans()) {
           const auto trace_id = b2a_hex(span.trace_id());
@@ -738,6 +970,7 @@ class OtlpHttpCollector {
         }
       }
     }
+    return fail;
   }
 
   mutable std::mutex mutex_;
@@ -745,6 +978,7 @@ class OtlpHttpCollector {
   TraceMap traces_ GUARDED_BY(mutex_);
   std::string endpoint_;
   std::unique_ptr<Webserver> server_;
+  std::string failing_service_ GUARDED_BY(mutex_);
 };
 
 class DistTraceTest : public LibPqTestBase {
@@ -773,11 +1007,13 @@ class DistTraceTest : public LibPqTestBase {
     // Force object locks over the exchange (fastpath produces no request, hence no span).
     options->extra_tserver_flags.push_back("--enable_object_lock_fastpath=false");
     options->extra_tserver_flags.push_back(
+        Format("--pg_client_extra_timeout_ms=$0", kPgClientExtraTimeoutMs));
+    options->extra_tserver_flags.push_back(
         Format("--pg_client_use_shared_memory=$0", UsePgClientSharedMemory()));
     if (UsePgClientSharedMemory()) {
       // Object locking defaults off in debug builds; the AcquireObjectLock exchange needs it on.
-      options->extra_tserver_flags.push_back("--enable_object_locking_for_table_locks=true");
-      options->extra_tserver_flags.push_back("--ysql_yb_ddl_transaction_block_enabled=true");
+      ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ false);
+      ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ false);
     }
   }
 
@@ -953,6 +1189,16 @@ class DistTraceTest : public LibPqTestBase {
     return trace;
   }
 
+  Status SetSampleRate(const std::string& rate) {
+    RETURN_NOT_OK(cluster_->SetFlagOnTServers("ysql_yb_dist_trace_sample_rate", rate));
+    return WaitFor(
+        [this, &rate]() -> Result<bool> {
+          return VERIFY_RESULT(conn_->FetchRow<std::string>(
+              "SHOW yb_dist_trace_sample_rate")) == rate;
+        },
+        30s * kTimeMultiplier, Format("yb_dist_trace_sample_rate = $0", rate));
+  }
+
   Status CreateTable(const std::string& table_name, int num_rows = 20) {
     RETURN_NOT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (id int, val text)", table_name));
     RETURN_NOT_OK(conn_->ExecuteFormat(
@@ -995,16 +1241,53 @@ class DistTraceTest : public LibPqTestBase {
   Result<Span> WaitForSpanWithTableName(
       const std::string& trace_id, std::string_view span_name_prefix,
       std::string_view table_name) const {
+    return WaitForSpanWithAttr(
+        trace_id, span_name_prefix, "rpc.table_names",
+        [table_name](const std::string& names) {
+          return names.find(table_name) != std::string::npos;
+        });
+  }
+
+  // Waits for a span whose name starts with span_name_prefix and whose string attribute `key`
+  // satisfies `match`.
+  Result<Span> WaitForSpanWithAttr(
+      const std::string& trace_id, std::string_view span_name_prefix, const std::string& key,
+      const std::function<bool(const std::string&)>& match) const {
     std::optional<Span> span;
     RETURN_NOT_OK(WaitFor(
         [&]() -> Result<bool> {
-          span = collector_.FindSpanWithNamePrefixAndTableName(
-              trace_id, span_name_prefix, table_name);
+          span = collector_.FindSpanWithNamePrefixAndAttr(trace_id, span_name_prefix, key, match);
           return span.has_value();
         },
         kOtelBatchScheduleDelayMs * kTimeMultiplier * 50ms,
-        Format("$0 span with table name '$1' to appear", span_name_prefix, table_name)));
+        Format("$0 span with attribute $1 to appear", span_name_prefix, key)));
     return *span;
+  }
+
+  Result<Span> WaitForSpanWithAttr(
+      const std::string& trace_id, std::string_view span_name_prefix, const std::string& key,
+      const std::string& value) const {
+    return WaitForSpanWithAttr(
+        trace_id, span_name_prefix, key,
+        [&value](const std::string& actual) { return actual == value; });
+  }
+
+  Result<std::string> FetchTableOid(const std::string& table_name) {
+    // TODO (#30816): FetchRow<T> for non-string types fails on simple query protocol connections
+    return conn_->FetchRow<std::string>(
+        Format("SELECT oid::text FROM pg_class WHERE relname = '$0'", table_name));
+  }
+
+  // The YB table id, as Perform requests carry it.
+  Result<std::string> FetchYbTableId(const std::string& table_name) {
+    auto table_oid = VERIFY_RESULT(FetchTableOid(table_name));
+    return GetPgsqlTableId(
+        static_cast<uint32_t>(db_oid_), static_cast<uint32_t>(std::stoul(table_oid)));
+  }
+
+  Result<std::vector<std::string>> FetchTabletIds(const std::string& table_name) {
+    return conn_->FetchRows<std::string>(
+        Format("SELECT tablet_id FROM yb_local_tablets WHERE table_name = '$0'", table_name));
   }
 
   std::vector<std::string>& CaptureWarnings() {
@@ -1055,6 +1338,11 @@ class DistTraceRpcTest : public DistTraceTest {
   bool UsePgClientSharedMemory() const override {
     return false;
   }
+
+  void ConfigureDistTraceOptions(ExternalMiniClusterOptions* options) override {
+    DistTraceTest::ConfigureDistTraceOptions(options);
+    options->extra_tserver_flags.push_back("--ysql_beta_feature_tablegroup=true");
+  }
 };
 
 class DistTraceRpcTimeoutTest : public DistTraceRpcTest {
@@ -1077,6 +1365,222 @@ class DistTraceTxnHeartbeatTest : public DistTraceTest {
     // heartbeats are the only UpdateTransaction the transaction could produce.
     options->extra_tserver_flags.push_back("--TEST_disable_proactive_txn_cleanup_on_abort=true");
   }
+};
+
+// Counts the lines matching a pattern in the output of one daemon, including its postgres logs.
+class DaemonLogCounter : public ExternalDaemon::StringListener {
+ public:
+  DaemonLogCounter(ExternalDaemon* daemon, std::string pattern)
+      : daemon_(daemon), pattern_(std::move(pattern)) {
+    daemon_->SetLogListener(this);
+  }
+
+  ~DaemonLogCounter() {
+    daemon_->RemoveLogListener(this);
+  }
+
+  void Handle(const GStringPiece& s) override {
+    if (s.find(pattern_) != GStringPiece::npos) {
+      ++count_;
+    }
+  }
+
+  int Count() const { return count_; }
+
+  Status WaitForCount(int count) {
+    return WaitFor(
+        [this, count] { return count_ >= count; }, 30s * kTimeMultiplier,
+        Format("$0 lines with '$1'", count, pattern_));
+  }
+
+ private:
+  ExternalDaemon* const daemon_;
+  const std::string pattern_;
+  std::atomic<int> count_{0};
+};
+
+// Runs traced statements against a collector that cannot take one process's spans, and checks that
+// a runtime change of ysql_yb_otel_log_throttle_interval_secs reaches that process.
+class DistTraceOtelLogThrottleTest : public DistTraceTest {
+ protected:
+  void ConfigureDistTraceOptions(ExternalMiniClusterOptions* options) override {
+    auto endpoint = ASSERT_RESULT(StartCollector());
+    for (auto* flags : {&options->extra_tserver_flags, &options->extra_master_flags}) {
+      AppendFlagToAllowedPreviewFlagsCsv(*flags, "otel_collector_traces_endpoint");
+      flags->push_back(Format("--otel_collector_traces_endpoint=$0", endpoint));
+      flags->push_back("--otel_batch_max_export_batch_size=1");
+      flags->push_back("--ysql_yb_otel_log_throttle_interval_secs=3600");
+    }
+  }
+
+  // Returns the collector URL.
+  virtual Result<std::string> StartCollector() = 0;
+
+  // Returns once the collector has seen every span or the statements have returned. The last
+  // throttled message can still be in flight, so do not build an exact count on it.
+  virtual Status WaitForSpansProcessed(const std::vector<std::string>& trace_ids) = 0;
+
+  // Returns how many throttled messages the process under test has produced so far, logged or
+  // suppressed. No other process in LoggingDaemon() produces them, so its matching lines are the
+  // throttler's output alone.
+  virtual size_t Messages() = 0;
+
+  virtual ExternalDaemon* LoggingDaemon() { return cluster_->tablet_server(0); }
+
+  virtual Status RunTracedStatement(PGConn* conn, const TraceparentInfo& traceparent) {
+    return ResultToStatus(conn->FetchFormat("/*traceparent='$0'*/ SELECT 1", traceparent.full));
+  }
+
+  // Postgres backends get the new value through the GUC, after yb-tserver rewrites the PG conf.
+  virtual Status SetInterval(PGConn* conn, const std::string& secs) {
+    RETURN_NOT_OK(cluster_->SetFlagOnTServers("ysql_yb_otel_log_throttle_interval_secs", secs));
+    return WaitFor(
+        [conn, &secs]() -> Result<bool> {
+          return VERIFY_RESULT(conn->FetchRow<std::string>(
+              "SHOW yb_otel_log_throttle_interval_secs")) == secs;
+        },
+        30s * kTimeMultiplier, Format("yb_otel_log_throttle_interval_secs = $0", secs));
+  }
+
+  Status RunTracedStatements(PGConn* conn) {
+    std::vector<std::string> trace_ids;
+    for (int i = 0; i < kStatements; ++i) {
+      auto traceparent = GenerateTraceparent();
+      RETURN_NOT_OK(RunTracedStatement(conn, traceparent));
+      trace_ids.push_back(std::move(traceparent.trace_id));
+    }
+    ++batches_;
+    return WaitForSpansProcessed(trace_ids);
+  }
+
+  // Each phase reads the line count before the message count. A message counted after that read
+  // is logged after it too, so the expected count is a lower bound on the lines that follow.
+  void TestIntervalChange(const std::string& pattern) {
+    DaemonLogCounter counter(LoggingDaemon(), pattern);
+
+    // The process logs the first message of its 3600s window and suppresses the rest.
+    auto conn1 = ASSERT_RESULT(Connect());
+    ASSERT_OK(RunTracedStatements(&conn1));
+    ASSERT_OK(counter.WaitForCount(1));
+    ASSERT_EQ(counter.Count(), 1);
+
+    ASSERT_OK(SetInterval(&conn1, "0"));
+    ASSERT_NO_FATALS(RunAndExpectEveryMessageLogged(&counter, &conn1));
+
+    // A new backend's spawn env still holds 3600, so this checks that it reads the GUC.
+    auto conn2 = ASSERT_RESULT(Connect());
+    ASSERT_NO_FATALS(RunAndExpectEveryMessageLogged(&counter, &conn2));
+  }
+
+  void RunAndExpectEveryMessageLogged(DaemonLogCounter* counter, PGConn* conn) {
+    auto lines_before = counter->Count();
+    auto messages_before = Messages();
+    ASSERT_OK(RunTracedStatements(conn));
+    // A throttled process logs at most one line, which cannot cover kStatements messages.
+    ASSERT_OK(counter->WaitForCount(
+        narrow_cast<int>(lines_before + Messages() - messages_before)));
+  }
+
+  size_t batches_ = 0;
+  static constexpr int kStatements = 10;
+};
+
+// Accepts connections and never replies. The backend export thread blocks on its first span, so
+// with a one-span queue the backend drops every later span. yb-tserver keeps the default
+// otel_batch_max_queue_size, which these queries cannot fill, so every drop is the backend's.
+class DistTraceStalledCollectorTest : public DistTraceOtelLogThrottleTest {
+ protected:
+  void ConfigureDistTraceOptions(ExternalMiniClusterOptions* options) override {
+    DistTraceOtelLogThrottleTest::ConfigureDistTraceOptions(options);
+    options->extra_tserver_flags.push_back("--otel_ysql_batch_max_queue_size=1");
+  }
+
+  Result<std::string> StartCollector() override {
+    RETURN_NOT_OK(stalled_collector_.Init(0));
+    RETURN_NOT_OK(stalled_collector_.BindAndListen(
+        VERIFY_RESULT(ParseEndpoint("127.0.0.1:0", 0)), 128 /* listen_queue_size */));
+    Endpoint endpoint;
+    RETURN_NOT_OK(stalled_collector_.GetSocketAddress(&endpoint));
+    return Format("http://$0/v1/traces", endpoint);
+  }
+
+  // The backend drops a span inside the call that ends it, so the query has dropped its spans by
+  // the time it returns.
+  Status WaitForSpansProcessed(const std::vector<std::string>&) override {
+    return Status::OK();
+  }
+
+  // Each query drops at least one span.
+  size_t Messages() override { return batches_ * kStatements; }
+
+  void DoBeforeTearDown() override {
+    // Blocked exports would hold up daemon shutdown until they time out. Closing the listener
+    // resets the connections it never accepted.
+    WARN_NOT_OK(stalled_collector_.Close(), "Failed to close the stalled collector");
+    DistTraceOtelLogThrottleTest::DoBeforeTearDown();
+  }
+
+ private:
+  Socket stalled_collector_;
+};
+
+// Records every span and fails only the postgres backends' exports. yb-tserver exports the same
+// traces without failures, so every failure line in its output is a backend's. The exporter
+// retries only when built with WITH_OTLP_RETRY_PREVIEW, which thirdparty leaves off.
+class DistTraceFailingCollectorTest : public DistTraceOtelLogThrottleTest {
+ protected:
+  Result<std::string> StartCollector() override {
+    collector_.FailExportsFrom(std::string(FailingService()));
+    return collector_.Url();
+  }
+
+  virtual std::string_view FailingService() const { return "ysql"; }
+
+  // The root span ends last, and the export thread sends one span per batch in order.
+  Status WaitForSpansProcessed(const std::vector<std::string>& trace_ids) override {
+    return WaitFor(
+        [this, &trace_ids] {
+          return std::all_of(trace_ids.begin(), trace_ids.end(), [this](const auto& trace_id) {
+            return collector_.HasSpanWithName(trace_id, "query");
+          });
+        },
+        30s * kTimeMultiplier, "Root spans of all queries at the collector");
+  }
+
+  // With one span per batch, each span is one failed export.
+  size_t Messages() override { return collector_.CountSpansFromService(FailingService()); }
+};
+
+// Fails only yb-master's exports. Traced DDLs reach yb-master, which reads the runtime flag
+// directly.
+class DistTraceFailingMasterCollectorTest : public DistTraceFailingCollectorTest {
+ protected:
+  std::string_view FailingService() const override { return "Master"; }
+
+  ExternalDaemon* LoggingDaemon() override { return cluster_->master(); }
+
+  Status RunTracedStatement(PGConn* conn, const TraceparentInfo& traceparent) override {
+    RETURN_NOT_OK(conn->ExecuteFormat(
+        "SET yb_dist_tracecontext = 'traceparent=''$0'''", traceparent.full));
+    return conn->ExecuteFormat("CREATE TABLE throttle_$0 (k int PRIMARY KEY)", next_table_++);
+  }
+
+  Status WaitForSpansProcessed(const std::vector<std::string>& trace_ids) override {
+    return WaitFor(
+        [this, &trace_ids] {
+          return std::all_of(trace_ids.begin(), trace_ids.end(), [this](const auto& trace_id) {
+            return collector_.HasSpanFromService(trace_id, FailingService());
+          });
+        },
+        30s * kTimeMultiplier, "yb-master spans of all DDLs at the collector");
+  }
+
+  Status SetInterval(PGConn*, const std::string& secs) override {
+    return cluster_->SetFlagOnMasters("ysql_yb_otel_log_throttle_interval_secs", secs);
+  }
+
+ private:
+  int next_table_ = 0;
 };
 
 class DistTraceConnMgrTest : public LibPqTestBase {
@@ -1153,6 +1657,13 @@ TEST_F(DistTraceTest, TestGucPriorityOverComment) {
   ASSERT_EQ(warnings.size(), 1);
   ASSERT_STR_CONTAINS(warnings.back(),
       "yb_dist_tracecontext GUC takes priority");
+
+  // The comment is parsed before the GUC is considered, so a malformed one reports its own
+  // error instead of the priority warning.
+  ASSERT_OK(conn_->FetchFormat(
+      "/*traceparent='$0'*/ SELECT 1;", kInvalidTraceparentValues[0]));
+  ASSERT_EQ(warnings.size(), 2);
+  ASSERT_STR_CONTAINS(warnings.back(), "traceparent format is invalid");
 }
 
 TEST_F(DistTraceTest, TestTraceparentGucSetLocal) {
@@ -1741,7 +2252,7 @@ TEST_F(DistTraceTest, TestExtendedQueryProtocolComment) {
       MakeExpectedTrace(query, tp.trace_id,
           {{SpanType::kRoot, 1},
            {SpanType::kExtParse, 1},
-           {SpanType::kParse, 2},
+           {SpanType::kParse, 1},
            {SpanType::kRewrite, 1},
            {SpanType::kExtBind, 1},
            {SpanType::kPlan, 1},
@@ -1767,7 +2278,7 @@ TEST_F(DistTraceTest, TestExtendedQueryProtocolGuc) {
       MakeExpectedTrace(query, tp.trace_id,
           {{SpanType::kRoot, 1},
            {SpanType::kExtParse, 1},
-           {SpanType::kParse, 2},
+           {SpanType::kParse, 1},
            {SpanType::kRewrite, 1},
            {SpanType::kExtBind, 1},
            {SpanType::kPlan, 1},
@@ -1779,6 +2290,311 @@ TEST_F(DistTraceTest, TestExtendedQueryProtocolGuc) {
   }));
 }
 
+// The comment traceparent is part of the stored statement text, so every later
+// Bind/Execute/Sync cycle is parented to it too, regardless of the sample rate.
+TEST_F(DistTraceTest, TestExtendedQueryProtocolPreparedStatementReuse) {
+  auto ext_conn = ASSERT_RESULT(Connect(false /* simple_query_protocol */));
+  auto tp = GenerateTraceparent();
+  const auto query = Format("/*traceparent='$0'*/ SELECT 1", tp.full);
+
+  ASSERT_OK(ext_conn.Prepare("stmt", query));
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_OK(ext_conn.FetchPrepared("stmt"));
+  }
+
+  ASSERT_OK(collector_.VerifySpanCountInTrace(tp.trace_id, "ext.parse", 1));
+  ASSERT_OK(collector_.VerifySpanCountInTrace(tp.trace_id, "ext.bind", 3));
+  ASSERT_OK(collector_.VerifySpanCountInTrace(tp.trace_id, "ext.execute", 3));
+  ASSERT_OK(collector_.VerifySpanCountInTrace(tp.trace_id, "query", 4));
+  ASSERT_EQ(collector_.NumTraces(), 1);
+  ASSERT_EQ(collector_.CountSpansInTrace(tp.trace_id, "query"), 4);
+
+  // Parse and each execution are separate cycles, each under its own root.
+  const auto parse_root_id =
+      collector_.FindSpansByName(tp.trace_id, "ext.parse")[0].parent_span_id;
+  std::unordered_set<std::string> bind_roots, execute_roots;
+  for (const auto& span : collector_.FindSpansByName(tp.trace_id, "ext.bind")) {
+    ASSERT_NE(span.parent_span_id, parse_root_id);
+    bind_roots.insert(span.parent_span_id);
+  }
+  for (const auto& span : collector_.FindSpansByName(tp.trace_id, "ext.execute")) {
+    execute_roots.insert(span.parent_span_id);
+  }
+  ASSERT_EQ(bind_roots.size(), 3);
+  ASSERT_EQ(bind_roots, execute_roots);
+
+  // Dropping the statement frees the stored span context with the plan source.
+  ASSERT_OK(ext_conn.Execute("DEALLOCATE stmt"));
+  ASSERT_OK(ext_conn.Fetch("SELECT 2"));
+}
+
+// With a sampled GUC set, sampling is not consulted: every cycle gets its own root under the
+// GUC parent.
+TEST_F(DistTraceTest, TestExtendedQueryProtocolGucTracesEveryCycle) {
+  auto ext_conn = ASSERT_RESULT(Connect(false /* simple_query_protocol */));
+  auto tp = GenerateTraceparent();
+  ASSERT_OK(ext_conn.ExecuteFormat("SET yb_dist_tracecontext = 'traceparent=''$0'''", tp.full));
+  constexpr size_t kNumExecutions = 2;
+
+  ASSERT_OK(ext_conn.Prepare("stmt", "SELECT 3"));
+  ASSERT_OK(collector_.VerifySpanCountInTrace(tp.trace_id, "ext.parse", 1));
+
+  for (size_t i = 0; i < kNumExecutions; ++i) {
+    ASSERT_OK(ext_conn.FetchPrepared("stmt"));
+  }
+
+  ASSERT_OK(collector_.VerifySpanCountInTrace(tp.trace_id, "ext.bind", kNumExecutions));
+  ASSERT_OK(collector_.VerifySpanCountInTrace(tp.trace_id, "ext.execute", kNumExecutions));
+  ASSERT_OK(collector_.VerifySpanCountInTrace(tp.trace_id, "query", 1 + kNumExecutions));
+  for (const auto& root : collector_.FindSpansByName(tp.trace_id, "query")) {
+    ASSERT_EQ(root.parent_span_id, tp.span_id);
+    ASSERT_EQ(root.query_text, "SELECT 3");
+  }
+}
+
+// Sampling is off by default: queries without a traceparent produce no trace.
+TEST_F(DistTraceTest, TestNoSamplingByDefault) {
+  auto ext_conn = ASSERT_RESULT(Connect(false /* simple_query_protocol */));
+  ASSERT_OK(conn_->Fetch("SELECT 4"));
+  ASSERT_OK(ext_conn.Prepare("stmt", "SELECT 5"));
+  ASSERT_OK(ext_conn.FetchPrepared("stmt"));
+  ASSERT_OK(collector_.VerifyNoTracesEmitted());
+}
+
+// A Bind+Execute+Sync batch draws once. Without that, a dropped Bind lets Execute draw again
+// and a winning second draw yields a trace with ext.execute but no ext.bind.
+TEST_F(DistTraceTest, TestOneSampleDrawPerCycle) {
+  auto ext_conn = ASSERT_RESULT(Connect(false /* simple_query_protocol */));
+  constexpr size_t kNumExecutions = 40;
+
+  ASSERT_OK(SetSampleRate("0.5"));
+  ASSERT_OK(ext_conn.Prepare("stmt", "SELECT 18"));
+  for (size_t i = 0; i < kNumExecutions; ++i) {
+    ASSERT_OK(ext_conn.FetchPrepared("stmt"));
+  }
+
+  ASSERT_OK(collector_.WaitForTracesWithQueryText("SELECT 18", 1));
+  size_t traces_with_execute = 0;
+  for (const auto& trace_id : collector_.TraceIds()) {
+    if (collector_.CountSpansInTrace(trace_id, "ext.execute") > 0) {
+      ++traces_with_execute;
+      ASSERT_EQ(collector_.CountSpansInTrace(trace_id, "ext.bind"), 1) << trace_id;
+    }
+  }
+  ASSERT_GE(traces_with_execute, 1);
+}
+
+// A traceparent whose sampled flag is clear (-00) means the caller is not tracing: no trace
+// through the GUC or a comment. The GUC keeps its priority, so a -00 GUC also silences a
+// sampled comment traceparent.
+TEST_F(DistTraceTest, TestUnsampledTraceparentNotTraced) {
+  auto tp = GenerateTraceparentWithFlags("00");
+  ASSERT_OK(conn_->ExecuteFormat("SET yb_dist_tracecontext = 'traceparent=''$0'''", tp.full));
+  ASSERT_OK(conn_->Fetch("SELECT 14"));
+  ASSERT_OK(conn_->Execute("RESET yb_dist_tracecontext"));
+  auto query = Format("/*traceparent='$0'*/ SELECT 15", tp.full);
+  ASSERT_OK(conn_->Fetch(query));
+
+  ASSERT_OK(conn_->ExecuteFormat("SET yb_dist_tracecontext = 'traceparent=''$0'''", tp.full));
+  const auto& warnings = CaptureWarnings();
+  auto sampled_tp = GenerateTraceparent();
+  ASSERT_OK(conn_->Fetch(Format("/*traceparent='$0'*/ SELECT 24", sampled_tp.full)));
+  ASSERT_OK(collector_.VerifyNoTracesEmitted());
+  ASSERT_EQ(warnings.size(), 1);
+  ASSERT_STR_CONTAINS(warnings.back(), "yb_dist_tracecontext GUC takes priority");
+}
+
+// The rate is a runtime tserver flag; a change reaches sessions that are already open.
+TEST_F(DistTraceTest, TestSampleRateFlagChangeReachesOpenSession) {
+  ASSERT_OK(SetSampleRate("1"));
+  ASSERT_OK(conn_->Fetch("SELECT 6"));
+  ASSERT_RESULT(collector_.WaitForTraceWithQueryText("SELECT 6"));
+
+  ASSERT_OK(SetSampleRate("0"));
+  ASSERT_OK(conn_->Fetch("SELECT 7"));
+  ASSERT_OK(collector_.VerifyQueryNotTraced("SELECT 7"));
+}
+
+// --- Sampling tests: rate 1, so every traceparent-less cycle is traced ---
+
+class DistTraceSamplingTest : public DistTraceTest {
+ protected:
+  void ConfigureDistTraceOptions(ExternalMiniClusterOptions* options) override {
+    DistTraceTest::ConfigureDistTraceOptions(options);
+    options->extra_tserver_flags.push_back("--ysql_yb_dist_trace_sample_rate=1");
+  }
+};
+
+// A sampled root starts a new trace: no parent.
+TEST_F(DistTraceSamplingTest, TestSimpleQuerySampled) {
+  ASSERT_OK(conn_->Fetch("SELECT 8"));
+  auto trace = ASSERT_RESULT(collector_.WaitForTraceWithQueryText("SELECT 8"));
+  ASSERT_OK(collector_.VerifyTraceContainsOpName(trace.trace_id, "execute"));
+  auto root = collector_.FindRootSpan(trace.trace_id);
+  ASSERT_TRUE(root.has_value());
+  ASSERT_TRUE(root->parent_span_id.empty());
+}
+
+// Parse and each sampled execution are separate traces; every root carries the query text.
+TEST_F(DistTraceSamplingTest, TestPreparedStatementExecutionsAreSeparateTraces) {
+  auto ext_conn = ASSERT_RESULT(Connect(false /* simple_query_protocol */));
+  const std::string query = "SELECT 9";
+  constexpr size_t kNumExecutions = 3;
+
+  ASSERT_OK(ext_conn.Prepare("stmt", query));
+  auto parse_trace = ASSERT_RESULT(collector_.WaitForTraceWithQueryText(query));
+  ASSERT_OK(collector_.VerifySpanCountInTrace(parse_trace.trace_id, "ext.parse", 1));
+
+  for (size_t i = 0; i < kNumExecutions; ++i) {
+    ASSERT_OK(ext_conn.FetchPrepared("stmt"));
+  }
+
+  auto traces = ASSERT_RESULT(collector_.WaitForTracesWithQueryText(query, 1 + kNumExecutions));
+  size_t num_parses = 0, num_executions = 0;
+  for (const auto& trace : traces) {
+    auto root = collector_.FindRootSpan(trace.trace_id);
+    ASSERT_TRUE(root.has_value());
+    ASSERT_TRUE(root->parent_span_id.empty());
+    ASSERT_EQ(collector_.CountSpansInTrace(trace.trace_id, "query"), 1);
+    if (collector_.CountSpansInTrace(trace.trace_id, "ext.parse") == 1) {
+      ++num_parses;
+      ASSERT_EQ(collector_.CountSpansInTrace(trace.trace_id, "ext.bind"), 0);
+    } else {
+      ++num_executions;
+      ASSERT_OK(collector_.VerifySpanCountInTrace(trace.trace_id, "ext.bind", 1));
+      ASSERT_OK(collector_.VerifySpanCountInTrace(trace.trace_id, "ext.execute", 1));
+    }
+  }
+  ASSERT_EQ(num_parses, 1);
+  ASSERT_EQ(num_executions, kNumExecutions);
+}
+
+// A comment traceparent in the stored statement text parents every execution.
+TEST_F(DistTraceSamplingTest, TestCommentTraceparentParentsExecutions) {
+  auto ext_conn = ASSERT_RESULT(Connect(false /* simple_query_protocol */));
+  auto tp = GenerateTraceparent();
+  constexpr size_t kNumExecutions = 2;
+
+  ASSERT_OK(ext_conn.Prepare("stmt", Format("/*traceparent='$0'*/ SELECT 10", tp.full)));
+  ASSERT_OK(collector_.VerifySpanCountInTrace(tp.trace_id, "ext.parse", 1));
+  const auto parse_root_id =
+      collector_.FindSpansByName(tp.trace_id, "ext.parse")[0].parent_span_id;
+
+  for (size_t i = 0; i < kNumExecutions; ++i) {
+    ASSERT_OK(ext_conn.FetchPrepared("stmt"));
+  }
+
+  ASSERT_OK(collector_.VerifySpanCountInTrace(tp.trace_id, "query", 1 + kNumExecutions));
+  ASSERT_OK(collector_.VerifySpanCountInTrace(tp.trace_id, "ext.execute", kNumExecutions));
+  size_t num_executions = 0;
+  for (const auto& root : collector_.FindSpansByName(tp.trace_id, "query")) {
+    ASSERT_EQ(root.parent_span_id, tp.span_id);
+    if (root.span_id == parse_root_id) {
+      continue;
+    }
+    ++num_executions;
+    size_t binds = 0, executes = 0;
+    for (const auto& child : collector_.FindSpansByParent(tp.trace_id, root.span_id)) {
+      binds += child.op_name == "ext.bind";
+      executes += child.op_name == "ext.execute";
+    }
+    ASSERT_EQ(binds, 1);
+    ASSERT_EQ(executes, 1);
+  }
+  ASSERT_EQ(num_executions, kNumExecutions);
+}
+
+// With sampling on, a -00 traceparent still means no trace: the caller's decision is honoured
+// and the query is not drawn. A query without a traceparent on the same session is sampled.
+TEST_F(DistTraceSamplingTest, TestUnsampledTraceparentNotSampled) {
+  auto tp = GenerateTraceparentWithFlags("00");
+  ASSERT_OK(conn_->ExecuteFormat("SET yb_dist_tracecontext = 'traceparent=''$0'''", tp.full));
+  ASSERT_OK(conn_->Fetch("SELECT 16"));
+  ASSERT_OK(conn_->Execute("RESET yb_dist_tracecontext"));
+  auto query = Format("/*traceparent='$0'*/ SELECT 17", tp.full);
+  ASSERT_OK(conn_->Fetch(query));
+  ASSERT_OK(conn_->Fetch("SELECT 25"));
+
+  ASSERT_OK(collector_.WaitForTraceWithQueryText("SELECT 25"));
+  ASSERT_OK(collector_.VerifyQueryNotTraced("SELECT 16"));
+  ASSERT_OK(collector_.VerifyQueryNotTraced(query));
+  ASSERT_EQ(collector_.CountSpansInTrace(tp.trace_id, "query"), 0);
+}
+
+// A row-limited Execute suspends the portal. The first cycle has Bind+Execute, each later
+// Execute+Sync is its own cycle: a separate trace with the query text and no Bind.
+TEST_F(DistTraceSamplingTest, TestSuspendedPortalExecuteCyclesAreSeparateTraces) {
+  const std::string query = "SELECT g FROM generate_series(1, 8) g";
+  constexpr size_t kNumFetches = 4;
+  RawPgConn raw;
+  ASSERT_OK(raw.Connect(cluster_->ysql_hostport(0), PGConnSettings::kDefaultUser, "yugabyte"));
+  // Portals do not survive the end of a transaction.
+  ASSERT_OK(raw.SimpleQuery("BEGIN"));
+
+  ASSERT_OK(raw.Parse("stmt", query));
+  auto parse_trace = ASSERT_RESULT(collector_.WaitForTraceWithQueryText(query));
+  ASSERT_OK(collector_.VerifySpanCountInTrace(parse_trace.trace_id, "ext.parse", 1));
+
+  ASSERT_OK(raw.BindExecute("ptl", "stmt", 2));
+  for (size_t i = 1; i < kNumFetches; ++i) {
+    ASSERT_OK(raw.Execute("ptl", 2));
+  }
+  ASSERT_OK(raw.SimpleQuery("COMMIT"));
+
+  auto traces = ASSERT_RESULT(collector_.WaitForTracesWithQueryText(query, 1 + kNumFetches));
+  size_t num_binds = 0, num_executes = 0;
+  for (const auto& trace : traces) {
+    auto root = collector_.FindRootSpan(trace.trace_id);
+    ASSERT_TRUE(root.has_value());
+    ASSERT_TRUE(root->parent_span_id.empty());
+    if (trace.trace_id == parse_trace.trace_id) {
+      continue;
+    }
+    ASSERT_OK(collector_.VerifySpanCountInTrace(trace.trace_id, "ext.execute", 1));
+    num_executes += collector_.CountSpansInTrace(trace.trace_id, "ext.execute");
+    num_binds += collector_.CountSpansInTrace(trace.trace_id, "ext.bind");
+  }
+  ASSERT_EQ(num_executes, kNumFetches);
+  ASSERT_EQ(num_binds, 1);
+}
+
+// Connections the tserver opens internally (tserver-key auth) are not sampled; a traceparent
+// they carry is still honored.
+TEST_F(DistTraceSamplingTest, TestInternalConnectionNotSampled) {
+  auto* ts = cluster_->tserver_daemons()[0];
+  auto auth_key = ASSERT_RESULT(GetPostgresAuthKey(ts));
+  auto internal = ASSERT_RESULT(CreateInternalPGConnBuilder(
+      HostPort(ts->bind_host(), ts->ysql_port()), "yugabyte", PGConnSettings::kDefaultUser,
+      auth_key, /* deadline= */ std::nullopt).Connect());
+
+  ASSERT_OK(internal.Fetch("SELECT 21"));
+  ASSERT_OK(collector_.VerifyQueryNotTraced("SELECT 21"));
+
+  auto tp = GenerateTraceparent();
+  ASSERT_OK(internal.ExecuteFormat("SET yb_dist_tracecontext = 'traceparent=''$0'''", tp.full));
+  ASSERT_OK(internal.Fetch("SELECT 22"));
+  ASSERT_OK(collector_.VerifyTraceContainsOpName(tp.trace_id, "query"));
+}
+
+class DistTraceSamplingConnMgrTest : public DistTraceSamplingTest {
+ protected:
+  void ConfigureDistTraceOptions(ExternalMiniClusterOptions* options) override {
+    DistTraceSamplingTest::ConfigureDistTraceOptions(options);
+    options->enable_ysql_conn_mgr = true;
+  }
+};
+
+// Conn-mgr backends authenticate with the tserver key like internal connections, but their
+// client queries are sampled.
+TEST_F(DistTraceSamplingConnMgrTest,
+       YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(TestSimpleQuerySampledViaConnMgr)) {
+  ASSERT_OK(conn_->Fetch("SELECT 23"));
+  auto trace = ASSERT_RESULT(collector_.WaitForTraceWithQueryText("SELECT 23"));
+  auto root = collector_.FindRootSpan(trace.trace_id);
+  ASSERT_TRUE(root.has_value());
+  ASSERT_TRUE(root->parent_span_id.empty());
+}
+
 // --- SPI tracing tests ---
 // Verifies that SQL executed via the Server Programming Interface (SPI) - the
 // internal API used by PL/pgSQL functions and triggers - produces "spi.query"
@@ -1787,11 +2603,12 @@ TEST_F(DistTraceTest, TestExtendedQueryProtocolGuc) {
 // Basic check: a PL/pgSQL function with a single SPI query produces one
 // "spi.query" span under the root trace.
 TEST_F(DistTraceTest, TestSpiTracingBasic) {
+  ASSERT_OK(CreateTable("yb_spi_basic_t", 1));
   ASSERT_OK(conn_->Execute(
       "CREATE OR REPLACE FUNCTION yb_spi_trace_basic() RETURNS integer AS $$"
       " DECLARE v integer;"
       " BEGIN"
-      "   SELECT 1 INTO v;"
+      "   SELECT id INTO v FROM yb_spi_basic_t;"
       "   RETURN v;"
       " END;"
       " $$ LANGUAGE plpgsql"));
@@ -1804,24 +2621,25 @@ TEST_F(DistTraceTest, TestSpiTracingBasic) {
 
   // The spi.query span should carry the SQL executed via SPI in its
   // "spi.query.text" attribute. plpgsql strips the "INTO v" target, so the
-  // recorded statement contains the "SELECT 1" expression it ran.
+  // recorded statement still contains the "yb_spi_basic_t" it ran against.
   auto spi_span = collector_.FindSpanByNamePrefix(tp.trace_id, "spi.query");
   ASSERT_TRUE(spi_span.has_value()) << "spi.query span not found";
   auto statement_it = spi_span->str_attrs.find("spi.query.text");
   ASSERT_NE(statement_it, spi_span->str_attrs.end())
       << "spi.query.text attribute missing on spi.query span";
-  ASSERT_STR_CONTAINS(statement_it->second, "SELECT 1");
+  ASSERT_STR_CONTAINS(statement_it->second, "yb_spi_basic_t");
 }
 
 // Verifies that a function making N SPI calls produces at least N "spi.query" spans.
 TEST_F(DistTraceTest, TestSpiTracingMultipleQueriesProduceMultipleSpans) {
+  ASSERT_OK(CreateTable("yb_spi_multi_t", 3));
   ASSERT_OK(conn_->Execute(
       "CREATE OR REPLACE FUNCTION yb_spi_trace_multi() RETURNS void AS $$"
       " DECLARE v integer;"
       " BEGIN"
-      "   SELECT 1 INTO v;"
-      "   SELECT 2 INTO v;"
-      "   SELECT 3 INTO v;"
+      "   SELECT id INTO v FROM yb_spi_multi_t WHERE id = 1;"
+      "   SELECT id INTO v FROM yb_spi_multi_t WHERE id = 2;"
+      "   SELECT id INTO v FROM yb_spi_multi_t WHERE id = 3;"
       " END;"
       " $$ LANGUAGE plpgsql"));
 
@@ -1835,11 +2653,12 @@ TEST_F(DistTraceTest, TestSpiTracingMultipleQueriesProduceMultipleSpans) {
 // Verifies that nested PL/pgSQL functions each produce "spi.query" spans,
 // all under the same root trace.
 TEST_F(DistTraceTest, TestSpiTracingNestedFunctions) {
+  ASSERT_OK(CreateTable("yb_spi_nested_t", 1));
   ASSERT_OK(conn_->Execute(
       "CREATE OR REPLACE FUNCTION yb_spi_trace_inner() RETURNS integer AS $$"
       " DECLARE v integer;"
       " BEGIN"
-      "   SELECT 42 INTO v;"
+      "   SELECT id INTO v FROM yb_spi_nested_t;"
       "   RETURN v;"
       " END;"
       " $$ LANGUAGE plpgsql"));
@@ -1847,7 +2666,7 @@ TEST_F(DistTraceTest, TestSpiTracingNestedFunctions) {
       "CREATE OR REPLACE FUNCTION yb_spi_trace_outer() RETURNS integer AS $$"
       " DECLARE v integer;"
       " BEGIN"
-      "   SELECT yb_spi_trace_inner() INTO v;"
+      "   SELECT yb_spi_trace_inner() INTO v FROM yb_spi_nested_t;"
       "   RETURN v;"
       " END;"
       " $$ LANGUAGE plpgsql"));
@@ -1856,8 +2675,8 @@ TEST_F(DistTraceTest, TestSpiTracingNestedFunctions) {
   ASSERT_OK(conn_->ExecuteFormat("SET yb_dist_tracecontext = 'traceparent=''$0'''", tp.full));
   ASSERT_OK(conn_->Fetch("SELECT yb_spi_trace_outer()"));
 
-  // Outer function: 1 spi.query for "SELECT yb_spi_trace_inner() INTO v"
-  // Inner function: 1 spi.query for "SELECT 42 INTO v"
+  // Outer function: 1 spi.query for "SELECT yb_spi_trace_inner() INTO v FROM yb_spi_nested_t"
+  // Inner function: 1 spi.query for "SELECT id INTO v FROM yb_spi_nested_t"
   ASSERT_OK(VerifySpiSpanCount(tp.trace_id, 2));
 }
 
@@ -1912,11 +2731,12 @@ TEST_F(DistTraceTest, TestSpiTracingErrorHandledGracefully) {
 
 // Verifies that get_cached_plan and execute appear as child spans of spi.query.
 TEST_F(DistTraceTest, TestSpiTracingChildSpans) {
+  ASSERT_OK(CreateTable("yb_spi_child_t", 1));
   ASSERT_OK(conn_->Execute(
       "CREATE OR REPLACE FUNCTION yb_spi_trace_child_spans() RETURNS integer AS $$"
       " DECLARE v integer;"
       " BEGIN"
-      "   SELECT 1 INTO v;"
+      "   SELECT id INTO v FROM yb_spi_child_t;"
       "   RETURN v;"
       " END;"
       " $$ LANGUAGE plpgsql"));
@@ -1947,6 +2767,8 @@ TEST_F(DistTraceTest, TestSharedMemoryPerformSpanForRead) {
   ASSERT_NE(table_names_it, span.str_attrs.end())
       << "rpc.table_names attribute missing on shared memory span";
   ASSERT_STR_CONTAINS(table_names_it->second, kTableName);
+  // Trace-tagged request fields are drained onto the shmem span by hand, not by a proxy stub.
+  ASSERT_EQ(span.str_attrs["req.ops.*.read.table_id"], ASSERT_RESULT(FetchYbTableId(kTableName)));
 }
 
 TEST_F(DistTraceTest, TestSharedMemoryPerformSpanForWrite) {
@@ -1958,7 +2780,7 @@ TEST_F(DistTraceTest, TestSharedMemoryPerformSpanForWrite) {
       "SET yb_dist_tracecontext = 'traceparent=''$0'''", tp.full));
 
   ASSERT_OK(conn_->ExecuteFormat(
-      "INSERT INTO $0 VALUES (100, 'traced_insert')", kTableName));
+      "INSERT INTO $0 SELECT g, 'traced_insert' FROM generate_series(100, 104) g", kTableName));
 
   auto span = ASSERT_RESULT(WaitForSpanWithTableName(
       tp.trace_id, kSharedMemoryPerformSpanName, kTableName));
@@ -1968,6 +2790,9 @@ TEST_F(DistTraceTest, TestSharedMemoryPerformSpanForWrite) {
   ASSERT_NE(table_names_it, span.str_attrs.end())
       << "rpc.table_names attribute missing on shared memory span";
   ASSERT_STR_CONTAINS(table_names_it->second, kTableName);
+  // The five write ops share one table_id, so the merged attribute holds just that value.
+  ASSERT_EQ(
+      span.str_attrs["req.ops.*.write.table_id"], ASSERT_RESULT(FetchYbTableId(kTableName)));
 }
 
 TEST_F(DistTraceRpcTest, TestRpcSpans) {
@@ -2005,6 +2830,35 @@ TEST_F(DistTraceRpcTest, TestRpcSpanReachesTabletServerAndMaster) {
 
   ASSERT_EQ(server_span.str_attrs["rpc.system"], "yb_rpc");
 
+  // The generated proxy stub drains the request's trace-tagged fields onto the client span.
+  const auto table_id = ASSERT_RESULT(FetchYbTableId("rpc_crossing_test"));
+  ASSERT_OK(WaitForSpanWithAttr(
+      tp.trace_id, "rpc yb.tserver.PgClientService.Perform", "req.ops.*.read.table_id",
+      table_id));
+
+  // The tserver's Read to the tablet carries tablet_id, a bytes field emitted as text.
+  const auto tablet_ids = ASSERT_RESULT(FetchTabletIds("rpc_crossing_test"));
+  ASSERT_FALSE(tablet_ids.empty());
+  auto read_span = ASSERT_RESULT(WaitForSpanWithAttr(
+      tp.trace_id, "rpc yb.tserver.TabletServerService.Read", "req.tablet_id",
+      [&tablet_ids](const std::string& tablet_id) {
+        return std::find(tablet_ids.begin(), tablet_ids.end(), tablet_id) != tablet_ids.end();
+      }));
+  ASSERT_EQ(read_span.service_name, "TabletServer");
+  ASSERT_EQ(read_span.str_attrs["rpc.table_names"], Format("rpc_crossing_test($0)", table_id));
+
+  // A bulk insert is one Perform with many write ops on the same table; the per-op table_id tags
+  // merge into one attribute holding the single distinct id. The tserver's Write to the tablet
+  // carries rpc.table_names like its Read does.
+  ASSERT_OK(conn_->Execute(
+      "INSERT INTO rpc_crossing_test SELECT g, 'bulk' FROM generate_series(1000, 1099) g"));
+  ASSERT_OK(WaitForSpanWithAttr(
+      tp.trace_id, "rpc yb.tserver.PgClientService.Perform", "req.ops.*.write.table_id",
+      table_id));
+  ASSERT_OK(WaitForSpanWithAttr(
+      tp.trace_id, "rpc yb.tserver.TabletServerService.Write", "rpc.table_names",
+      Format("rpc_crossing_test($0)", table_id)));
+
   // CREATE TABLE runs the master RPC synchronously on the tserver's handler thread.
   ASSERT_OK(conn_->Execute(
       "CREATE TABLE master_crossing_test (id int PRIMARY KEY, val text)"));
@@ -2012,6 +2866,24 @@ TEST_F(DistTraceRpcTest, TestRpcSpanReachesTabletServerAndMaster) {
   ASSERT_OK(collector_.WaitForRemoteChildSpan(
       tp.trace_id, "rpc yb.master.",
       "TabletServer" /* client_service */, "Master" /* server_service */));
+
+  // Only colocated reads embed the index as index_request (a regular table scans the index as
+  // its own read op); the tserver resolves the index name from its table cache for the Read span.
+  ASSERT_OK(conn_->Execute("CREATE TABLEGROUP rpc_crossing_tg"));
+  ASSERT_OK(conn_->Execute(
+      "CREATE TABLE rpc_crossing_coloc (id int, val text) TABLEGROUP rpc_crossing_tg"));
+  ASSERT_OK(conn_->Execute("INSERT INTO rpc_crossing_coloc VALUES (1, 'row_1')"));
+  ASSERT_OK(conn_->Execute("CREATE INDEX rpc_crossing_coloc_val_idx ON rpc_crossing_coloc(val)"));
+  const auto coloc_table_id = ASSERT_RESULT(FetchYbTableId("rpc_crossing_coloc"));
+  const auto index_id = ASSERT_RESULT(FetchYbTableId("rpc_crossing_coloc_val_idx"));
+  auto tp_idx = GenerateTraceparent();
+  ASSERT_OK(conn_->ExecuteFormat(
+      "SET yb_dist_tracecontext = 'traceparent=''$0'''", tp_idx.full));
+  ASSERT_OK(conn_->Execute("SET enable_seqscan = off"));
+  ASSERT_OK(conn_->Fetch("SELECT * FROM rpc_crossing_coloc WHERE val = 'row_1'"));
+  ASSERT_OK(WaitForSpanWithAttr(
+      tp_idx.trace_id, "rpc yb.tserver.TabletServerService.Read", "rpc.table_names",
+      Format("rpc_crossing_coloc($0), rpc_crossing_coloc_val_idx($1)", coloc_table_id, index_id)));
 }
 
 // Runs a traced INSERT with TEST_perform_async_error set, which fails Perform after its handler
@@ -2065,6 +2937,13 @@ TEST_F(DistTraceTest, TestSharedMemorySpansReachTabletServer) {
   ASSERT_OK(collector_.WaitForRemoteChildSpan(
       tp.trace_id, kSharedMemoryObjectLockSpanName,
       "ysql" /* client_service */, "TabletServer" /* server_service */));
+
+  // AcquireObjectLock's oids are trace-tagged; the SELECT takes ACCESS SHARE on the table.
+  auto lock_span = ASSERT_RESULT(WaitForSpanWithAttr(
+      tp.trace_id, kSharedMemoryObjectLockSpanName, "req.lock_oid.relation_oid",
+      ASSERT_RESULT(FetchTableOid(kTableName))));
+  ASSERT_EQ(lock_span.str_attrs["req.lock_oid.database_oid"], std::to_string(db_oid_));
+  ASSERT_EQ(lock_span.str_attrs["req.lock_type"], "ACCESS_SHARE_LOCK");
 }
 
 // A too-large request falls back to RPC: no shmem span, attributes land on the RPC span.
@@ -2194,11 +3073,112 @@ TEST_F(DistTraceTest, TestBackfillBackendJoinsQueryTrace) {
 
   ASSERT_EQ(backend_span.trace_id, tp.trace_id);
   ASSERT_EQ(backend_span.op_name, "query");
+
+  // BackfillIndex is a plain-protobuf RPC; its stub drains req.tablet_id without lightweight types.
+  const auto tablet_ids = ASSERT_RESULT(FetchTabletIds("backfill_trace_test"));
+  ASSERT_OK(WaitForSpanWithAttr(
+      tp.trace_id, "rpc yb.tserver.TabletServerAdminService.BackfillIndex", "req.tablet_id",
+      [&tablet_ids](const std::string& tablet_id) {
+        return std::find(tablet_ids.begin(), tablet_ids.end(), tablet_id) != tablet_ids.end();
+      }));
+}
+
+// The tracer provider uses a parent-based sampler: a span under an unsampled (-00) remote
+// parent is not recorded, while a span under a sampled parent or with no parent is.
+TEST_F(DistTraceRpcTest, TestSpanUnderUnsampledParentIsDropped) {
+  google::FlagSaver flag_saver;
+  dist_trace::ScopedTestDistTrace endpoint_setter(collector_.Url());
+  dist_trace::InitDistTrace("ysql" /* service_name */, "dist-trace-sampler-test");
+  auto cleanup = ScopeExit([] {
+    dist_trace::ShutdownDistTrace();
+  });
+
+  using opentelemetry::trace::SpanContext;
+  using opentelemetry::trace::SpanId;
+  using opentelemetry::trace::TraceFlags;
+  using opentelemetry::trace::TraceId;
+  auto start_under = [](const SpanContext& parent) {
+    opentelemetry::trace::StartSpanOptions options;
+    options.parent = parent;
+    return dist_trace::GetDistTracer()->StartSpan("child", options);
+  };
+  std::array<uint8_t, TraceId::kSize> trace_id_bytes;
+  trace_id_bytes.fill(0x11);
+  std::array<uint8_t, SpanId::kSize> span_id_bytes;
+  span_id_bytes.fill(0x11);
+  auto make_parent = [&](uint8_t flags) {
+    return SpanContext(
+        TraceId(opentelemetry::nostd::span<const uint8_t, TraceId::kSize>(
+            trace_id_bytes.data(), trace_id_bytes.size())),
+        SpanId(opentelemetry::nostd::span<const uint8_t, SpanId::kSize>(
+            span_id_bytes.data(), span_id_bytes.size())),
+        TraceFlags(flags), /* is_remote */ true);
+  };
+  const auto sampled_parent = make_parent(TraceFlags::kIsSampled);
+  const auto unsampled_parent = make_parent(0);
+
+  auto dropped = start_under(unsampled_parent);
+  ASSERT_FALSE(dropped->IsRecording());
+  ASSERT_FALSE(dropped->GetContext().IsSampled());
+  ASSERT_EQ(dropped->GetContext().trace_id(), sampled_parent.trace_id());
+
+  auto recorded = start_under(sampled_parent);
+  ASSERT_TRUE(recorded->IsRecording());
+  ASSERT_TRUE(recorded->GetContext().IsSampled());
+
+  auto root = dist_trace::GetDistTracer()->StartSpan("root");
+  ASSERT_TRUE(root->IsRecording());
+  ASSERT_TRUE(root->GetContext().IsSampled());
+}
+
+// Every global object-lock release is followed by a second one at the acquire deadline, in case an
+// acquire retry landed late. That deadline release must not join and stretch the DDL's trace.
+TEST_F(DistTraceTest, TestLostMessageLockReleaseNotTraced) {
+  static constexpr auto kReleaseSpan = "rpc yb.master.MasterService.ReleaseObjectLocksGlobal";
+  // The second release fires lock_timeout + pg_client_extra_timeout_ms after the acquire.
+  static constexpr auto kLockTimeout = 3s * kTimeMultiplier;
+  static constexpr auto kPgClientExtraTimeout = kPgClientExtraTimeoutMs * 1ms;
+  static constexpr auto kAcquireDeadline = kLockTimeout + kPgClientExtraTimeout;
+
+  // First catalog access on a fresh connection preloads the relcache; keep that out of the timing.
+  ASSERT_OK(conn_->Fetch("SELECT 1 FROM pg_class LIMIT 1"));
+
+  auto tp = GenerateTraceparent();
+  ASSERT_OK(conn_->ExecuteFormat("SET lock_timeout = '$0s'", kLockTimeout.count()));
+  ASSERT_OK(conn_->ExecuteFormat("SET yb_dist_tracecontext = 'traceparent=''$0'''", tp.full));
+  const auto ddl_start = std::chrono::steady_clock::now();
+  ASSERT_OK(conn_->Execute("CREATE TABLE lost_release_test (id int PRIMARY KEY)"));
+
+  // The detached release leaves no span, so count its arrivals on the master instead.
+  auto master_releases = [this]() -> Result<int64_t> {
+    int64_t result = 0;
+    for (auto* master : cluster_->master_daemons()) {
+      result += VERIFY_RESULT(master->GetMetric<int64>(
+          &METRIC_ENTITY_server, "yb.master",
+          &METRIC_handler_latency_yb_master_MasterDdl_ReleaseObjectLocksGlobal, "total_count"));
+    }
+    return result;
+  };
+
+  ASSERT_OK(collector_.VerifySpanCountInTrace(tp.trace_id, kReleaseSpan, 1));
+  SleepFor(kOtelBatchScheduleDelayMs * kTimeMultiplier * 5ms);
+  const auto releases_after_ddl = collector_.FindSpansByName(tp.trace_id, kReleaseSpan).size();
+  const auto master_releases_after_ddl = ASSERT_RESULT(master_releases());
+  // The acquire happened after ddl_start, so a baseline taken before the deadline cannot already
+  // contain the deadline release.
+  ASSERT_LT(std::chrono::steady_clock::now() - ddl_start, kAcquireDeadline)
+      << "baseline taken after the acquire deadline, a leaked release would go unnoticed";
+
+  SleepFor(kAcquireDeadline + kOtelBatchScheduleDelayMs * kTimeMultiplier * 10ms);
+  ASSERT_GT(ASSERT_RESULT(master_releases()), master_releases_after_ddl)
+      << "the deadline release never reached the master";
+  ASSERT_EQ(collector_.FindSpansByName(tp.trace_id, kReleaseSpan).size(), releases_after_ddl)
+      << "the deadline release joined the DDL trace";
 }
 
 TEST_F(DistTraceRpcTest, TestOtelInternalMessagesAreLogged) {
   google::FlagSaver flag_saver;
-  TEST_ScopedSetOtelCollectorEndpoint endpoint_setter(collector_.Url());
+  dist_trace::ScopedTestDistTrace endpoint_setter(collector_.Url());
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_otel_internal_log_level) = "debug";
 
   static constexpr auto kError = "otel internal error";
@@ -2229,7 +3209,7 @@ TEST_F(DistTraceRpcTest, TestOtelInternalMessagesAreLogged) {
 
 TEST_F(DistTraceRpcTest, TestOtelInternalLogLevelDefaultsToInfo) {
   google::FlagSaver flag_saver;
-  TEST_ScopedSetOtelCollectorEndpoint endpoint_setter(collector_.Url());
+  dist_trace::ScopedTestDistTrace endpoint_setter(collector_.Url());
 
   static constexpr auto kError = "otel default internal error";
   static constexpr auto kInfo = "otel default internal info";
@@ -2255,7 +3235,7 @@ TEST_F(DistTraceRpcTest, TestOtelInternalLogLevelDefaultsToInfo) {
 
 TEST_F(DistTraceRpcTest, TestOtelInternalLogLevelGFlagControlsSdkFiltering) {
   google::FlagSaver flag_saver;
-  TEST_ScopedSetOtelCollectorEndpoint endpoint_setter(collector_.Url());
+  dist_trace::ScopedTestDistTrace endpoint_setter(collector_.Url());
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_otel_internal_log_level) = "error";
 
   static constexpr auto kError = "otel error threshold internal error";
@@ -2286,7 +3266,7 @@ TEST_F(DistTraceRpcTest, TestOtelInternalLogLevelGFlagControlsSdkFiltering) {
 
 TEST_F(DistTraceRpcTest, TestOtelInternalLogLevelNoneSuppressesAllMessages) {
   google::FlagSaver flag_saver;
-  TEST_ScopedSetOtelCollectorEndpoint endpoint_setter(collector_.Url());
+  dist_trace::ScopedTestDistTrace endpoint_setter(collector_.Url());
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_otel_internal_log_level) = "none";
 
   static constexpr auto kError = "otel none threshold internal error";
@@ -2313,6 +3293,125 @@ TEST_F(DistTraceRpcTest, TestOtelInternalLogLevelNoneSuppressesAllMessages) {
   ASSERT_EQ(warning_waiter.GetEventCount(), 0);
   ASSERT_EQ(info_waiter.GetEventCount(), 0);
   ASSERT_EQ(debug_waiter.GetEventCount(), 0);
+}
+
+// Each kind of dropped-span or export-failure message logs at most once per
+// ysql_yb_otel_log_throttle_interval_secs, with a suppressed count. Messages that differ only in
+// per-call detail share a window, and different failures get their own. Other SDK messages are not
+// throttled.
+TEST_F(DistTraceRpcTest, TestOtelLogThrottle) {
+  google::FlagSaver flag_saver;
+  dist_trace::ScopedTestDistTrace endpoint_setter(collector_.Url());
+
+  struct ThrottledKind {
+    std::string regex;
+    // Each message of a kind is the same failure with different per-call detail.
+    std::vector<std::string> messages;
+  };
+  const std::vector<ThrottledKind> kinds = {
+      {"W.*queue is full - dropping span.*",
+       {"BatchSpanProcessor queue is full - dropping span."}},
+      {"E.*Session state: connection failed.*",
+       {"[OTLP HTTP Client] Session state: connection failed.Failed to connect after 0 ms",
+        "[OTLP HTTP Client] Session state: connection failed.Failed to connect after 1 ms"}},
+      {"E.*Session state: SSL handshake failed.*",
+       {"[OTLP HTTP Client] Session state: SSL handshake failed.certificate expired"}},
+      {"E.*Export failed, Status:500.*",
+       {"[OTLP HTTP Client] Export failed, Status:500, Header:\tdate: 1,Body:",
+        "[OTLP HTTP Client] Export failed, Status:500, Header:\tdate: 2,Body:"}},
+      {"E.*Export failed, Status:400.*",
+       {"[OTLP HTTP Client] Export failed, Status:400, Header:\tdate: 1,Body:"}},
+      {"E.*ERROR: Export .* trace span\\(s\\) error: 1.*",
+       {"[OTLP TRACE HTTP Exporter] ERROR: Export 5 trace span(s) error: 1",
+        "[OTLP TRACE HTTP Exporter] ERROR: Export 7 trace span(s) error: 1"}},
+      {"E.*ERROR: Export .* trace span\\(s\\) error: 2.*",
+       {"[OTLP TRACE HTTP Exporter] ERROR: Export 5 trace span(s) error: 2"}},
+  };
+  static constexpr auto kOtherWarning = "otel unthrottled internal warning";
+  static constexpr auto kOtherError = "otel unthrottled internal error";
+  static constexpr int kCount = 100;
+
+  std::vector<std::unique_ptr<RegexWaiterLogSink>> kind_waiters;
+  std::vector<std::unique_ptr<RegexWaiterLogSink>> suppressed_waiters;
+  for (const auto& kind : kinds) {
+    kind_waiters.push_back(std::make_unique<RegexWaiterLogSink>(kind.regex));
+    suppressed_waiters.push_back(std::make_unique<RegexWaiterLogSink>(Format(
+        "$0\\[suppressed $1 similar messages\\].*", kind.regex,
+        kCount * kind.messages.size())));
+  }
+  RegexWaiterLogSink other_warning_waiter(Format("W.*$0.*", kOtherWarning));
+  RegexWaiterLogSink other_error_waiter(Format("E.*$0.*", kOtherError));
+
+  dist_trace::InitDistTrace("ysql" /* service_name */, "dist-trace-otel-log-throttle-test");
+  auto cleanup = ScopeExit([] {
+    dist_trace::ShutdownDistTrace();
+  });
+
+  // The SDK logs the dropped-span message as a warning and the export failures as errors.
+  auto log_sdk_message = [](const std::string& message) {
+    if (message.starts_with("BatchSpanProcessor")) {
+      OTEL_INTERNAL_LOG_WARN(message);
+    } else {
+      OTEL_INTERNAL_LOG_ERROR(message);
+    }
+  };
+  auto log_throttled = [&] {
+    for (const auto& kind : kinds) {
+      for (const auto& message : kind.messages) {
+        log_sdk_message(message);
+      }
+    }
+  };
+  auto assert_counts = [&](int logged, int suppressed) {
+    for (size_t i = 0; i < kinds.size(); ++i) {
+      SCOPED_TRACE(kinds[i].regex);
+      ASSERT_EQ(kind_waiters[i]->GetEventCount(), logged);
+      ASSERT_EQ(suppressed_waiters[i]->GetEventCount(), suppressed);
+    }
+  };
+
+  // Logging at interval 0 starts every window now. A kind with two messages logs both.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_otel_log_throttle_interval_secs) = 0;
+  log_throttled();
+  for (size_t i = 0; i < kinds.size(); ++i) {
+    ASSERT_EQ(kind_waiters[i]->GetEventCount(), std::ssize(kinds[i].messages));
+  }
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_otel_log_throttle_interval_secs) = 3600;
+  for (size_t i = 0; i < kinds.size(); ++i) {
+    kind_waiters[i] = std::make_unique<RegexWaiterLogSink>(kinds[i].regex);
+  }
+  for (int i = 0; i < kCount; ++i) {
+    log_throttled();
+    OTEL_INTERNAL_LOG_WARN(kOtherWarning);
+    OTEL_INTERNAL_LOG_ERROR(kOtherError);
+  }
+  ASSERT_EQ(other_warning_waiter.GetEventCount(), kCount);
+  ASSERT_EQ(other_error_waiter.GetEventCount(), kCount);
+  ASSERT_NO_FATALS(assert_counts(0 /* logged */, 0 /* suppressed */));
+
+  // The next message of each kind reports what its own window suppressed.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_otel_log_throttle_interval_secs) = 0;
+  for (const auto& kind : kinds) {
+    log_sdk_message(kind.messages.front());
+  }
+  ASSERT_NO_FATALS(assert_counts(1 /* logged */, 1 /* suppressed */));
+}
+
+TEST_F(DistTraceStalledCollectorTest, TestDroppedSpanLogIntervalChange) {
+  TestIntervalChange("queue is full - dropping span");
+}
+
+TEST_F(DistTraceFailingCollectorTest, TestExportFailureLogIntervalChange) {
+  TestIntervalChange("[OTLP TRACE HTTP Exporter] ERROR: Export");
+}
+
+TEST_F(DistTraceFailingCollectorTest, TestHttpClientFailureLogIntervalChange) {
+  TestIntervalChange("[OTLP HTTP Client] Export failed, Status:503");
+}
+
+TEST_F(DistTraceFailingMasterCollectorTest, TestMasterExportFailureLogIntervalChange) {
+  TestIntervalChange("[OTLP HTTP Client] Export failed, Status:503");
 }
 
 // A multi-row scan must emit exactly one executor-node span (not one per
@@ -2405,7 +3504,7 @@ TEST_F(DistTraceRpcTest, TestCursorFetchEmitsNodeSpanPerMessage) {
 
 TEST_F(DistTraceRpcTest, TestErroredRpcSpanStatus) {
   google::FlagSaver flag_saver;
-  TEST_ScopedSetOtelCollectorEndpoint endpoint_setter(collector_.Url());
+  dist_trace::ScopedTestDistTrace endpoint_setter(collector_.Url());
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_otel_batch_schedule_delay_ms) = kOtelBatchScheduleDelayMs;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_otel_batch_max_export_batch_size) =
       kOtelBatchMaxExportBatchSize;
@@ -2622,6 +3721,41 @@ TEST_F(DistTraceRpcTest, TestRpcSpanTableNamesAfterPkRewriteOnPublishedTable) {
   ASSERT_EQ(
       ASSERT_RESULT(conn_->FetchRow<std::string>(
           "SELECT count(*)::text FROM pk_rewrite_test")), "2");
+}
+
+// Catalog reads issued from PortalStart (ASH plan-id hashing on a cold cache) must sit under
+// the execute span, not directly under the root query span.
+TEST_F(DistTraceRpcTest, TestExecuteSpanCoversPortalStart) {
+  ASSERT_OK(conn_->Execute(
+      "CREATE TABLE customer (c_id int, c_d_id int, c_w_id int, c_first text, c_last text, "
+      "c_balance numeric, PRIMARY KEY ((c_w_id, c_d_id) HASH, c_id))"));
+  ASSERT_OK(conn_->Execute(
+      "INSERT INTO customer SELECT i % 3000, (i / 3000) % 10, 1, 'first_'||i, 'last_'||i, 100.0 "
+      "FROM generate_series(1, 30000) i"));
+
+  // A fresh backend has cold catalog caches, so the lookups happen inside this query.
+  auto fresh_conn = ASSERT_RESULT(Connect(true /* simple_query_protocol */));
+  // The plan-id hash is only computed when plan tracking is on; pg19 defaults it to none.
+  ASSERT_OK(fresh_conn.Execute("SET yb_pg_stat_plans_track = 'all'"));
+  auto tp = GenerateTraceparent();
+  ASSERT_OK(fresh_conn.FetchFormat(
+      "SELECT c_first, c_last, c_balance FROM customer "
+      "WHERE c_w_id = 1 AND c_d_id = 1 AND c_id = 42 /*traceparent='$0'*/", tp.full));
+
+  // The root span ends last, so once it has arrived every child span is in the collector too.
+  ASSERT_OK(collector_.VerifySpanCountInTrace(tp.trace_id, "query", 1));
+  auto root = collector_.FindSpansByName(tp.trace_id, "query").front();
+  auto execute_spans = collector_.FindSpansByName(tp.trace_id, "execute");
+  ASSERT_EQ(execute_spans.size(), 1);
+
+  size_t under_execute = 0;
+  for (const auto& span : collector_.FindSpansByNamePrefix(tp.trace_id, "rpc ")) {
+    if (span.service_name != "ysql") continue;
+    ASSERT_NE(span.parent_span_id, root.span_id)
+        << span.op_name << " is a direct child of the root query span";
+    under_execute += span.parent_span_id == execute_spans.front().span_id;
+  }
+  ASSERT_GT(under_execute, 0) << "no RPC span parented to execute";
 }
 
 TEST_F(DistTraceConnMgrTest,

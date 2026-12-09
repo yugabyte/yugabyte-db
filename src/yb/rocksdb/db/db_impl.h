@@ -63,6 +63,7 @@
 
 namespace yb {
 class Cgroup;
+class PriorityThreadPoolSuspender;
 }  // namespace yb
 
 namespace rocksdb {
@@ -170,6 +171,11 @@ class DBImpl : public DB {
                               const int output_level,
                               const int output_path_id = -1) override;
 
+  using DB::ScheduleDBPathMove;
+  Status ScheduleDBPathMove(
+      ColumnFamilyHandle* column_family, uint64_t file_number, uint32_t target_path_id,
+      DBPathMoveCompactionCallback callback) override;
+
   virtual Status PauseBackgroundWork() override;
   virtual Status ContinueBackgroundWork() override;
 
@@ -231,6 +237,8 @@ class DBImpl : public DB {
                             const Slice* begin, const Slice* end);
 
   void GetLiveFilesMetaData(std::vector<LiveFileMetaData>* metadata) override;
+  void GetLiveFileNumbersNotOnPath(uint32_t path_id, std::vector<uint64_t>* out) override;
+  size_t EvictTableReaders() override;
 
   yb::storage::FrontierInfo GetFrontiers(yb::storage::FrontierKinds kinds) override;
 
@@ -238,10 +246,11 @@ class DBImpl : public DB {
       yb::storage::UserFrontierPtr frontier,
       FrontierModificationMode mode) override;
 
-  FlushAbility GetFlushAbility() override;
+  FlushAbility GetFlushAbility(IncludeMemTableWithoutEntries include_without_entries) override;
 
   yb::storage::UserFrontierPtr GetMutableMemTableFrontier(
-      yb::storage::UpdateUserValueType type) override;
+      yb::storage::UpdateUserValueType type,
+      IncludeMemTableWithoutEntries include_without_entries) override;
 
   // Obtains the meta data of the specified column family of the DB.
   // STATUS(NotFound, "") will be returned if the current DB does not have
@@ -595,11 +604,19 @@ class DBImpl : public DB {
 
   class ThreadPoolTask;
 
+  class CompactionTaskBase;
+  friend class CompactionTaskBase;
+
   class CompactionTask;
   friend class CompactionTask;
 
   class FlushTask;
   friend class FlushTask;
+
+  struct DBPathMoveCompactionContext;
+
+  class DBPathMoveCompactionTask;
+  friend class DBPathMoveCompactionTask;
 
   class TaskPriorityUpdater;
   friend class TaskPriorityUpdater;
@@ -659,6 +676,27 @@ class DBImpl : public DB {
       Version* version, const std::vector<std::string>& input_file_names,
       const int output_level, int output_path_id, JobContext* job_context,
       LogBuffer* log_buffer);
+
+  // Looks up the SST a db path move was scheduled for and, if it is still live, not held by any
+  // compaction and not already on target_path_id, claims it the way a compaction claims its
+  // inputs: marks it being_compacted and takes a ref on the version it was found in, so the
+  // FileMetaData stays valid while the move runs with mutex_ released. Fills in `context` only on
+  // success. Called by DBPathMoveCompactionTask when it starts running, never when it is
+  // scheduled. Caller must hold mutex_.
+  Status PickDBPathMoveCompaction(
+      ColumnFamilyData* cfd, uint64_t file_number, uint32_t target_path_id,
+      DBPathMoveCompactionContext& context);
+
+  // Performs the copy and the MANIFEST update for a picked db path move. Runs on a background
+  // thread and acquires mutex_ itself; must be called without it held. Always ends with
+  // ReleaseDBPathMoveCompaction, whether or not the move completed.
+  Status ExecuteDBPathMoveCompaction(
+      const DBPathMoveCompactionContext& context, yb::PriorityThreadPoolSuspender* suspender);
+
+  // Undoes PickDBPathMoveCompaction: clears the being_compacted claim on the source file and drops
+  // the version ref, like Compaction::ReleaseCompactionFiles plus ~Compaction. Called exactly once
+  // per successful pick, on every outcome. Caller must hold mutex_.
+  void ReleaseDBPathMoveCompaction(const DBPathMoveCompactionContext& context);
 
   ColumnFamilyData* GetColumnFamilyDataByName(const std::string& cf_name);
 
@@ -939,7 +977,9 @@ class DBImpl : public DB {
 
   // Those tasks are managed by thread pool.
   // And we remove them from this set, when they are processed/aborted by thread pool.
-  std::unordered_set<CompactionTask*> compaction_tasks_;
+  // Holds both regular compactions and db path move compactions, so that shutdown, the exclusive
+  // manual-compaction barrier and priority updates account for db path moves too.
+  std::unordered_set<ThreadPoolTask*> compaction_tasks_;
 
   // stores the total number of compactions that are currently running
   int num_total_running_compactions_;
@@ -1006,8 +1046,8 @@ class DBImpl : public DB {
 
   // A flag indicating whether the current rocksdb database has any
   // data that is not yet persisted into either WAL or SST file.
-  // Used when disableWAL is true.
-  bool has_unpersisted_data_;
+  // Used when disableWAL is true. Also set by UpdateFrontiers.
+  std::atomic<bool> has_unpersisted_data_;
 
   static const int KEEP_LOG_FILE_NUM = 1000;
   // MSVC version 1800 still does not have constexpr for ::max()

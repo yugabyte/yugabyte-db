@@ -80,7 +80,15 @@ public class TestPgMemoryGC extends BasePgSQLTest {
     for (int i = 0; i < (TestUtils.isReleaseBuild() ? 50 : 5); i++) {
       accessStatementsEndpoint();
 
-      final long rssAfter = getRssForPid(webserverPid);
+      // The webserver frees the response and runs tcmalloc GC only after sending the response,
+      // so the client may observe RSS before that completes.
+      long rssAfter = getRssForPid(webserverPid);
+      for (int retry = 0;
+           retry < 50 && rssAfter - rssBefore >= RSS_ACCEPTED_DIFF_AFTER_GC_KILOBYTES;
+           retry++) {
+        Thread.sleep(100);
+        rssAfter = getRssForPid(webserverPid);
+      }
       logRss("YSQL webserver", webserverPid, rssBefore, rssAfter);
       assertLessThan(
           "Freed bytes should be recycled when GC threshold is reached",
@@ -123,8 +131,16 @@ public class TestPgMemoryGC extends BasePgSQLTest {
   }
 
   private int getWebserverPid() throws Exception {
-    Process p = Runtime.getRuntime().exec(
-      new String[] {"/bin/sh", "-c", "pgrep -f 'YSQL webserver'"});
+    // Restrict to children of this cluster's postmaster: concurrently running tests have their
+    // own YSQL webservers.
+    int backendPid;
+    try (Statement stmt = connection.createStatement()) {
+      ResultSet rs = stmt.executeQuery("SELECT pg_backend_pid()");
+      rs.next();
+      backendPid = rs.getInt(1);
+    }
+    Process p = Runtime.getRuntime().exec(new String[] {"/bin/sh", "-c", String.format(
+        "pgrep -P $(ps -o ppid= -p %d) -f 'YSQL webserver'", backendPid)});
     BufferedReader input = new BufferedReader(new InputStreamReader(p.getInputStream()));
     String line = input.readLine();
     return Integer.parseInt(line);

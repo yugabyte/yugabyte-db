@@ -36,9 +36,12 @@
 #include <string>
 
 #include "yb/client/client_fwd.h"
+#include "yb/client/request_id_allocator.h"
 
+#include "yb/common/cdr_metadata.h"
 #include "yb/common/common_fwd.h"
 #include "yb/common/common_types.pb.h"
+#include "yb/common/origination_info.h"
 #include "yb/common/pgsql_protocol.pb.h"
 #include "yb/common/pgsql_protocol.messages.h"
 
@@ -127,20 +130,39 @@ class YBOperation {
   // Resets tablet, so it will be re-resolved on applying this operation.
   void ResetTablet();
 
-  std::optional<RetryableRequestId> request_id() const {
-    return request_id_;
+  const internal::RequestIdAllocation& retryable_request() const {
+    return retryable_request_;
   }
 
-  void set_request_id(RetryableRequestId id) {
-    request_id_ = id;
+  void set_retryable_request(const internal::RequestIdAllocation& request) {
+    retryable_request_ = request;
   }
 
-  void reset_request_id() {
-    request_id_.reset();
+  void reset_retryable_request() {
+    retryable_request_ = {};
   }
 
   // Returns the partition key of the operation.
   virtual Status GetPartitionKey(std::string* partition_key) const = 0;
+
+  // Splits an operation whose rows span several table partitions into parts within one partition
+  // each. Returns an empty vector when the operation does not need splitting.
+  virtual Result<std::vector<YBOperationPtr>> SplitByPartitions() {
+    return std::vector<YBOperationPtr>();
+  }
+
+  // Whether all rows of the operation belong to partition.
+  virtual Result<bool> FitsPartition(const dockv::Partition& partition) const {
+    return true;
+  }
+
+  // Invoked when the RPC carrying this operation has completed successfully.
+  virtual void Executed() {}
+
+  // The original operation that SplitByPartitions divided into parts, also for a part divided again
+  // on a retry, or this operation itself. Use only to identify the operation: the original
+  // operation could be already destroyed.
+  virtual const YBOperation* SplitOrigin() const { return this; }
 
   // Whether this is an operation on one of the YSQL system catalog tables.
   bool IsYsqlCatalogOp() const;
@@ -174,9 +196,10 @@ class YBOperation {
 
   std::optional<PartitionListVersion> partition_list_version_;
 
-  // Persist retryable request ID across internal retries within the same YBSession
-  // to prevent duplicate writes due to internal retries.
-  std::optional<RetryableRequestId> request_id_;
+  // The retryable request the op was sent with, kept across the internal retries of the session,
+  // so that a retry is sent with the same id and the server rejects the duplicate. The batcher
+  // that owns the op finishes it.
+  internal::RequestIdAllocation retryable_request_;
 
   DISALLOW_COPY_AND_ASSIGN(YBOperation);
 };
@@ -481,10 +504,16 @@ class YBPgsqlOpSidecarBase : public YBPgsqlOp {
 };
 
 class YBPgsqlWriteOp : public YBPgsqlOpSidecarBase {
+ private:
+  class PrivateTag {};
+
  public:
   YBPgsqlWriteOp(
       const YBTablePtr& table, const ThreadSafeArenaPtr& arena, rpc::Sidecars& sidecars,
       LWPgsqlWriteRequestPB* request = nullptr);
+
+  // Creates a part of the split origin, with the given request.
+  YBPgsqlWriteOp(const YBPgsqlWriteOp& origin, LWPgsqlWriteRequestPB* request, PrivateTag);
 
   // Note: to avoid memory copy, this PgsqlWriteRequestPB is moved into tserver WriteRequestPB
   // when the request is sent to tserver. It is restored after response is received from tserver
@@ -504,10 +533,24 @@ class YBPgsqlWriteOp : public YBPgsqlOpSidecarBase {
   const HybridTime& write_time() const { return write_time_; }
   void SetWriteTime(const HybridTime& value) { write_time_ = value; }
 
-  uint32_t XreplOriginId() const { return xrepl_origin_id_; }
-  void SetXreplOriginId(uint32_t value) { xrepl_origin_id_ = value; }
+  const CdrMetadata& cdr_metadata() const { return cdr_metadata_; }
+  void SetCdrMetadata(const CdrMetadata& value) { cdr_metadata_ = value; }
+
+  const OriginationInfo& origination_info() const { return origination_info_; }
+  void SetOriginationInfo(const OriginationInfo& value) { origination_info_ = value; }
 
   Status GetPartitionKey(std::string* partition_key) const override;
+
+  Result<std::vector<YBOperationPtr>> SplitByPartitions() override;
+
+  Result<bool> FitsPartition(const dockv::Partition& partition) const override;
+
+  void Executed() override;
+
+  const YBOperation* SplitOrigin() const override;
+
+  // The number of rows the operation writes.
+  size_t NumRows() const;
 
   static YBPgsqlWriteOpPtr NewInsert(
       const YBTablePtr& table, const ThreadSafeArenaPtr& arena, rpc::Sidecars* sidecars);
@@ -522,13 +565,18 @@ class YBPgsqlWriteOp : public YBPgsqlOpSidecarBase {
   Type type() const override { return PGSQL_WRITE; }
 
  private:
+  struct SplitTarget;
+
   LWPgsqlWriteRequestPB* request_;
   bool own_request_;
+  // Shared by an operation divided into parts by SplitByPartitions and all of its parts.
+  std::shared_ptr<SplitTarget> split_target_;
   // Whether this operation should be run as a single row txn.
   // Else could be distributed transaction (or non-transactional) depending on target table type.
   bool is_single_row_txn_ = false;
   HybridTime write_time_;
-  uint32_t xrepl_origin_id_ = 0;
+  CdrMetadata cdr_metadata_;
+  OriginationInfo origination_info_;
 };
 
 class YBPgsqlReadOp : public YBPgsqlOpSidecarBase {
@@ -559,6 +607,9 @@ class YBPgsqlReadOp : public YBPgsqlOpSidecarBase {
     yb_consistency_level_ = yb_consistency_level;
   }
 
+  bool force_snapshot_read() const { return force_snapshot_read_; }
+  void set_force_snapshot_read() { force_snapshot_read_ = true; }
+
   std::vector<ColumnSchema> MakeColumnSchemasFromRequest() const;
 
   bool should_apply_intents(IsolationLevel isolation_level) override;
@@ -568,6 +619,10 @@ class YBPgsqlReadOp : public YBPgsqlOpSidecarBase {
 
   Status GetPartitionKey(std::string* partition_key) const override;
 
+  // Table behind request_->index_request(); resolved only when the request is being traced.
+  void set_index_table(const YBTablePtr& table) { index_table_ = table; }
+  const YBTablePtr& index_table() const { return index_table_; }
+
  protected:
   Type type() const override { return PGSQL_READ; }
   OpGroup group() const override;
@@ -576,9 +631,11 @@ class YBPgsqlReadOp : public YBPgsqlOpSidecarBase {
   LWPgsqlReadRequestPB* request_;
   bool own_request_;
   YBConsistencyLevel yb_consistency_level_ = YBConsistencyLevel::STRONG;
+  bool force_snapshot_read_ = false;
   ReadHybridTime used_read_time_;
   // The tablet that served this operation.
   TabletId used_tablet_;
+  YBTablePtr index_table_;
 };
 
 class YBPgsqlLockOp : public YBPgsqlOp {

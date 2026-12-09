@@ -143,6 +143,29 @@ export const runtimeConfigQueryKey = {
   providerScope: (providerUuid: string) => [...runtimeConfigQueryKey.ALL, 'provider', providerUuid]
 };
 
+export const supportBundleQueryKey = {
+  ALL: ['supportBundle'],
+  list: (universeUuid: string, useV2Api: boolean, page: number) => [
+    ...supportBundleQueryKey.ALL,
+    'list',
+    universeUuid,
+    useV2Api,
+    page
+  ],
+  estimate: (universeUuid: string, spec: unknown) => [
+    ...supportBundleQueryKey.ALL,
+    'estimate',
+    universeUuid,
+    spec
+  ],
+  detail: (universeUuid: string, bundleUuid: string) => [
+    ...supportBundleQueryKey.ALL,
+    'detail',
+    universeUuid,
+    bundleUuid
+  ]
+};
+
 export const instanceTypeQueryKey = {
   ALL: ['instanceType'],
   provider: (providerUuid: string) => [...instanceTypeQueryKey.ALL, 'provider', providerUuid]

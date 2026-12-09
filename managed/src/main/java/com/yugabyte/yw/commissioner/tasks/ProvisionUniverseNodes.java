@@ -13,7 +13,6 @@ import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
-import com.yugabyte.yw.commissioner.tasks.upgrade.VMImageUpgrade.RuntimeInfo;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ShellProcessContext;
 import com.yugabyte.yw.common.Util;
@@ -195,8 +194,14 @@ public class ProvisionUniverseNodes extends UpgradeTaskBase {
                     String.format(
                         "Node %s is running a user-level node agent (%s is %s under the %s user)."
                             + " A user-level node agent is not managed by YugabyteDB Anywhere"
-                            + " provisioning.",
-                        n.getNodeName(), NODE_AGENT_SERVICE, activeState, YB_USER));
+                            + " provisioning. Stop and disable it by running 'systemctl --user"
+                            + " disable --now %s' as the %s user on the node, and retry.",
+                        n.getNodeName(),
+                        NODE_AGENT_SERVICE,
+                        activeState,
+                        YB_USER,
+                        NODE_AGENT_SERVICE,
+                        YB_USER));
               }
             },
             shellContext)
@@ -252,6 +257,7 @@ public class ProvisionUniverseNodes extends UpgradeTaskBase {
                   false /* remove master from quorum */,
                   false /* deconfigure */,
                   false /* flushTablets */,
+                  false /* ignoreStopError */,
                   SubTaskGroupType.StoppingNodeProcesses);
               // Intentionally short-lived: it flips to Reprovisioning right below. Persisting
               // Stopped here is the point at which the node leaves Live, so a retry that fails
@@ -313,6 +319,13 @@ public class ProvisionUniverseNodes extends UpgradeTaskBase {
                         updateRuntimeInfo(
                             RuntimeInfo.class,
                             info -> info.provisionedNodeUuids.add(singleNode.get(0).nodeUuid)));
+          }
+          // Re-provisioning moves each exporter to the user-level unit; having done every node, the
+          // task may decide the universe's node_exporter scheme.
+          if (getNodeNames()
+              .containsAll(
+                  universe.getNodes().stream().map(n -> n.nodeName).collect(Collectors.toSet()))) {
+            createUpdateNodeExporterTlsTask(universe);
           }
           createUpdateUniverseFieldsTask(u -> u.getUniverseDetails().installNodeAgent = false)
               .setSubTaskGroupType(SubTaskGroupType.Configuring);

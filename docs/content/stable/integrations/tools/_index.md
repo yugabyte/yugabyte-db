@@ -49,13 +49,6 @@ Because YugabyteDB is compatible with PostgreSQL and Cassandra, you can use thir
   </li>
 
   <li>
-    <a href="libredb-studio/">
-      <img src="/images/develop/tools/libredb-studio/libredb-studio-icon.png">
-      LibreDB Studio
-    </a>
-  </li>
-
-  <li>
     <a href="metabase/">
       <img src="/images/section_icons/develop/ecosystem/metabase.png">
       Metabase
@@ -92,13 +85,30 @@ Because YugabyteDB is compatible with PostgreSQL and Cassandra, you can use thir
 
 </ul>
 
+### Community submitted
+
+{{< note title="Community" >}}
+The following integration guides were contributed by members of the YugabyteDB community. See [Support](../#support) for more information.
+{{< /note >}}
+
+<ul class="nav yb-pills">
+
+  <li>
+    <a href="libredb-studio/">
+      <img src="/images/develop/tools/libredb-studio/libredb-studio-icon.png">
+      LibreDB Studio
+    </a>
+  </li>
+
+</ul>
+
 ## YugabyteDB prerequisites
 
 To use these tools with YugabyteDB, you should have a cluster up and running, and you will need to know the connection parameters required by the client to connect to your cluster.
 
 To create a local cluster, follow the steps in [Quick start](/stable/quick-start/macos/).
 
-To create a cluster in YugabyteDB Aeon, follow the steps in [Create a cluster](/stable/yugabyte-cloud/cloud-quickstart/). In addition, do the following:
+To create a cluster in YugabyteDB Aeon, follow the steps in [Create a cluster](/stable/yugabyte-cloud/cloud-basics/create-clusters/). In addition, do the following:
 
 - [Download the cluster certificate](/stable/yugabyte-cloud/cloud-secure-clusters/cloud-authentication/#download-your-cluster-certificate); YugabyteDB Aeon requires the use of TLS
 - [Add your computer to the cluster IP allow list](/stable/yugabyte-cloud/cloud-secure-clusters/add-connections/); this allows your computer to access the cluster

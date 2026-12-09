@@ -360,3 +360,104 @@ SELECT process_work3();
 -- Check the final state of the table
 SELECT * FROM audit_log3 ORDER BY id;
 SELECT COUNT(*) FROM users3;
+
+-- #34485: a function replaced after a savepoint must run its old definition
+-- after ROLLBACK TO.
+BEGIN;
+CREATE OR REPLACE FUNCTION f_34485_a() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 401; END $$;
+SELECT f_34485_a();
+SAVEPOINT sp1;
+CREATE OR REPLACE FUNCTION f_34485_a() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 402; END $$;
+SELECT f_34485_a();
+ROLLBACK TO SAVEPOINT sp1;
+SELECT f_34485_a();
+ROLLBACK;
+
+-- Same, with the function created before the transaction.
+CREATE FUNCTION f_34485_b() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 401; END $$;
+CREATE FUNCTION f_34485_b_other() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;
+SELECT f_34485_b();
+BEGIN;
+SAVEPOINT sp1;
+CREATE OR REPLACE FUNCTION f_34485_b() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 402; END $$;
+CREATE OR REPLACE FUNCTION f_34485_b_other() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 2; END $$;
+SELECT f_34485_b();
+ROLLBACK TO SAVEPOINT sp1;
+SELECT f_34485_b();
+ROLLBACK;
+SELECT f_34485_b();
+
+-- Same, with the replacement undone by an exception block instead of
+-- ROLLBACK TO.
+BEGIN;
+DO $d$
+BEGIN
+  CREATE OR REPLACE FUNCTION f_34485_b() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 403; END $$;
+  RAISE NOTICE 'inside block: %', f_34485_b();
+  RAISE EXCEPTION 'undo';
+EXCEPTION WHEN raise_exception THEN
+  RAISE NOTICE 'after block: %', f_34485_b();
+END $d$;
+SELECT f_34485_b();
+ROLLBACK;
+
+-- Same, with the replacement undone by aborting the whole transaction.
+BEGIN;
+CREATE OR REPLACE FUNCTION f_34485_b() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 404; END $$;
+SELECT f_34485_b();
+ROLLBACK;
+SELECT f_34485_b();
+
+-- #39406: ROLLBACK TO SAVEPOINT over a DDL that alters the DocDB table outside
+-- ALTER TABLE's own path (a rename, SET SCHEMA, creating a partition next to
+-- a default partition, or a column dropped with its type) must invalidate the
+-- table cache entry. The FOR ALL TABLES publication, created in this session,
+-- makes it process a relcache-wide invalidation, after which it no longer
+-- drops a table cache entry when it processes that table's relcache
+-- invalidation.
+CREATE TABLE t_39406 (k int PRIMARY KEY, a int);
+CREATE SCHEMA s_39406;
+CREATE TYPE ty_39406 AS (x int);
+CREATE TABLE td_39406 (k int PRIMARY KEY, c ty_39406, v int);
+CREATE TABLE tp_39406 (k int, v int) PARTITION BY RANGE (k);
+CREATE TABLE tp_39406_def PARTITION OF tp_39406 DEFAULT;
+CREATE PUBLICATION pub_39406 FOR ALL TABLES;
+BEGIN;
+SAVEPOINT s1;
+ALTER TABLE t_39406 RENAME COLUMN a TO a2;
+INSERT INTO t_39406 VALUES (1, 1);
+ROLLBACK TO SAVEPOINT s1;
+INSERT INTO t_39406 VALUES (2, 2);
+COMMIT;
+BEGIN;
+SAVEPOINT s1;
+ALTER TABLE t_39406 RENAME TO t2_39406;
+INSERT INTO t2_39406 VALUES (3, 3);
+ROLLBACK TO SAVEPOINT s1;
+UPDATE t_39406 SET a = 20 WHERE k = 2;
+COMMIT;
+BEGIN;
+SAVEPOINT s1;
+ALTER TABLE t_39406 SET SCHEMA s_39406;
+INSERT INTO s_39406.t_39406 VALUES (4, 4);
+ROLLBACK TO SAVEPOINT s1;
+INSERT INTO t_39406 VALUES (5, 5);
+COMMIT;
+SELECT * FROM t_39406 ORDER BY k;
+BEGIN;
+SAVEPOINT s1;
+CREATE TABLE tp_39406_1 PARTITION OF tp_39406 FOR VALUES FROM (0) TO (10);
+INSERT INTO tp_39406 VALUES (100, 1);
+ROLLBACK TO SAVEPOINT s1;
+INSERT INTO tp_39406 VALUES (5, 1);
+COMMIT;
+SELECT tableoid::regclass, * FROM tp_39406 ORDER BY k;
+BEGIN;
+SAVEPOINT s1;
+DROP TYPE ty_39406 CASCADE;
+INSERT INTO td_39406 VALUES (1, 1);
+ROLLBACK TO SAVEPOINT s1;
+INSERT INTO td_39406 VALUES (2, ROW(2), 2);
+COMMIT;
+SELECT * FROM td_39406 ORDER BY k;
+DROP PUBLICATION pub_39406;

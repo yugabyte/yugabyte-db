@@ -12,16 +12,12 @@ import json
 import logging
 import socket
 import requests
-import os
-import re
-import shlex
 
 from ybops.common.exceptions import YBOpsRuntimeError
 from ybops.cloud.common.cloud import AbstractCloud, InstanceState
 from ybops.cloud.azure.command import AzureNetworkCommand, AzureInstanceCommand, \
     AzureAccessCommand, AzureQueryCommand, AzureDnsCommand
 from ybops.cloud.azure.utils import AzureCloudAdmin, create_resource_group
-from ybops.utils.remote_shell import RemoteShell
 from azure.identity import DefaultAzureCredential
 from azure.core.exceptions import ClientAuthenticationError
 
@@ -282,32 +278,34 @@ class AzureCloud(AbstractCloud):
     def stop_instance(self, host_info):
         return self.get_admin().deallocate_instance(host_info['name'])
 
-    def expand_file_system(self, args, connect_options):
-        remote_shell = RemoteShell(connect_options)
-        mount_points = self.get_mount_points_csv(args).split(',')
-        for mount_point in mount_points:
-            quoted_mount_point = shlex.quote(mount_point)
-            source = remote_shell.check_exec_command(
-                "findmnt -rn -M {} -o SOURCE".format(quoted_mount_point)).strip()
-            if not source:
-                raise YBOpsRuntimeError(
-                    "Could not find a mounted device for {}".format(mount_point))
-            device_path = remote_shell.check_exec_command(
-                "readlink -f -- {}".format(shlex.quote(source))).strip()
-            device_name = os.path.basename(device_path)
-            if not re.fullmatch(r"(sd[a-z]+|nvme[0-9]+n[0-9]+)", device_name):
-                raise YBOpsRuntimeError(
-                    "Unsupported Azure data disk {} for mount point {}".format(
-                        device_path, mount_point))
+    @staticmethod
+    def _disk_rescan_command(device_name, size_gb):
+        """Shell command that makes the guest kernel pick up a resized Azure managed disk and
+        fails unless the device reaches size_gb GiB within DISK_RESIZE_TIMEOUT_SEC.
 
-            # Both SCSI and NVMe Azure managed disks expose a sysfs rescan entry.
-            rescan_command = \
-                "sudo bash -c 'echo 1 > /sys/class/block/{}/device/rescan' " \
-                "&& sudo fdisk -l /dev/{}".format(device_name, device_name)
-            remote_shell.check_exec_command(rescan_command)
-            logging.info("Expanding file system with mount point: {}".format(mount_point))
-            remote_shell.check_exec_command(
-                'sudo xfs_growfs {}'.format(quoted_mount_point))
+        SCSI disks (sdX) expose a per-device 'rescan' attribute. NVMe namespaces (nvmeXnY) do
+        not: a rescan is requested from the owning controller through 'rescan_controller'. The
+        namespace's 'device' link points at the controller without native multipath and at the
+        NVMe subsystem with it, so fall back to rescanning every controller in the latter case.
+        The NVMe rescan only queues the scan.
+        """
+        if device_name.startswith("nvme"):
+            rescan_script = (
+                "ctrl=$(readlink -f /sys/class/block/{dev}/device); "
+                "if [ -w \"$ctrl/rescan_controller\" ]; then "
+                "echo 1 > \"$ctrl/rescan_controller\"; "
+                "else for f in /sys/class/nvme/*/rescan_controller; do echo 1 > \"$f\"; done; fi"
+            ).format(dev=device_name)
+        else:
+            rescan_script = "echo 1 > /sys/class/block/{dev}/device/rescan".format(
+                dev=device_name)
+        return "{} && sudo fdisk -l /dev/{}".format(
+            AbstractCloud._wait_for_disk_size_command(device_name, size_gb, rescan_script),
+            device_name)
+
+    def expand_file_system(self, args, connect_options):
+        self._rescan_and_expand_file_system(
+            args, connect_options, r"(sd[a-z]+|nvme[0-9]+n[0-9]+)", self._disk_rescan_command)
 
     def normalize_instance_state(self, instance_state):
         if instance_state:

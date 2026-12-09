@@ -19,11 +19,15 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Base64;
+import java.util.Collections;
+import java.util.List;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
 
 @Data
 @EqualsAndHashCode(callSuper = true)
@@ -238,13 +242,30 @@ public class LokiConfig extends TelemetryProviderConfig {
       builder.header("X-Scope-OrgID", organizationID);
     }
     if (authType == AuthCredentials.AuthType.BasicAuth) {
-      builder.header(
-          "Authorization",
-          "Basic "
-              + Base64.getEncoder()
-                  .encodeToString(
-                      (basicAuth.getUsername() + ":" + basicAuth.getPassword()).getBytes()));
+      builder.header("Authorization", "Basic " + basicAuthCredential());
     }
     return builder.build();
+  }
+
+  @Override
+  public List<String> secretValues() {
+    if (basicAuth == null || StringUtils.isEmpty(basicAuth.getPassword())) {
+      return Collections.emptyList();
+    }
+    // The exporter sends "Authorization: Basic base64(user:password)".
+    return nonEmpty(
+        basicAuth.getPassword(),
+        basicAuth.getUsername() + ":" + basicAuth.getPassword(),
+        basicAuthCredential());
+  }
+
+  /** base64(user:password), as sent after "Basic " in the Authorization header. */
+  public String basicAuthCredential() {
+    return Base64.getEncoder()
+        .encodeToString(
+            (removeLineBreaks(basicAuth.getUsername())
+                    + ":"
+                    + removeLineBreaks(basicAuth.getPassword()))
+                .getBytes(StandardCharsets.UTF_8));
   }
 }

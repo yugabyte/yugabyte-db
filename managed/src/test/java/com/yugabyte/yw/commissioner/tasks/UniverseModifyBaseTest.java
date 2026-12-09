@@ -25,8 +25,11 @@ import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleClusterServerCtl;
 import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.NodeManager;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.PlacementInfoUtil;
+import com.yugabyte.yw.common.ProviderInitializer;
 import com.yugabyte.yw.common.ShellResponse;
+import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.forms.NodeInstanceFormData;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
@@ -102,6 +105,47 @@ public abstract class UniverseModifyBaseTest extends CommissionerBaseTest {
     dummyShellResponse.code = ShellResponse.ERROR_CODE_SUCCESS;
     preflightResponse = new ShellResponse();
     preflightResponse.message = "{\"test\": true}";
+    mockNodeCommands();
+    mockClient = mock(YBClientApi.class);
+    when(mockClient.waitForServer(any(), anyLong())).thenReturn(true);
+    when(mockYBClient.getUniverseClient(any())).thenReturn(mockClient);
+    when(mockYBClient.getClient(any(), any())).thenReturn(mockClient);
+    lenient()
+        .doAnswer(
+            inv -> {
+              ObjectNode res = newObject();
+              res.put("response", "success");
+              return res;
+            })
+        .when(mockYsqlQueryExecutor)
+        .executeQueryInNodeShell(any(), any(), any(), anyBoolean(), anyBoolean());
+    // Create hooks
+    hook1 =
+        Hook.create(
+            defaultCustomer.getUuid(),
+            "hook1",
+            Hook.ExecutionLang.Python,
+            "HOOK\nTEXT\n",
+            true,
+            null);
+    hook2 =
+        Hook.create(
+            defaultCustomer.getUuid(),
+            "hook2",
+            Hook.ExecutionLang.Bash,
+            "HOOK\nTEXT\n",
+            true,
+            null);
+    hookScope1 =
+        HookScope.create(defaultCustomer.getUuid(), HookScope.TriggerType.PreNodeProvision);
+    hookScope2 =
+        HookScope.create(defaultCustomer.getUuid(), HookScope.TriggerType.PostNodeProvision);
+    hookScope1.addHook(hook1);
+    hookScope2.addHook(hook2);
+  }
+
+  /** The node commands of VMs that exist and work; a test can restore them after overriding. */
+  protected void mockNodeCommands() {
     AtomicInteger masterIpCnt = new AtomicInteger();
     when(mockNodeManager.nodeCommand(any(), any()))
         .then(
@@ -142,42 +186,6 @@ public abstract class UniverseModifyBaseTest extends CommissionerBaseTest {
               }
               return dummyShellResponse;
             });
-    mockClient = mock(YBClientApi.class);
-    when(mockClient.waitForServer(any(), anyLong())).thenReturn(true);
-    when(mockYBClient.getUniverseClient(any())).thenReturn(mockClient);
-    when(mockYBClient.getClient(any(), any())).thenReturn(mockClient);
-    lenient()
-        .doAnswer(
-            inv -> {
-              ObjectNode res = newObject();
-              res.put("response", "success");
-              return res;
-            })
-        .when(mockYsqlQueryExecutor)
-        .executeQueryInNodeShell(any(), any(), any(), anyBoolean(), anyBoolean());
-    // Create hooks
-    hook1 =
-        Hook.create(
-            defaultCustomer.getUuid(),
-            "hook1",
-            Hook.ExecutionLang.Python,
-            "HOOK\nTEXT\n",
-            true,
-            null);
-    hook2 =
-        Hook.create(
-            defaultCustomer.getUuid(),
-            "hook2",
-            Hook.ExecutionLang.Bash,
-            "HOOK\nTEXT\n",
-            true,
-            null);
-    hookScope1 =
-        HookScope.create(defaultCustomer.getUuid(), HookScope.TriggerType.PreNodeProvision);
-    hookScope2 =
-        HookScope.create(defaultCustomer.getUuid(), HookScope.TriggerType.PostNodeProvision);
-    hookScope1.addHook(hook1);
-    hookScope2.addHook(hook2);
   }
 
   protected void mockCommonForEditUniverseBasedTasks(Universe universe) {
@@ -227,7 +235,8 @@ public abstract class UniverseModifyBaseTest extends CommissionerBaseTest {
       lenient()
           .when(
               mockNodeUniverseManager.runCommand(
-                  any(), any(), eq(Arrays.asList("echo", "command-execution-test")), any()))
+                  any(NodeUniverseContext.class),
+                  eq(Arrays.asList("echo", "command-execution-test"))))
           .thenReturn(ShellResponse.create(0, "Command output:\ncommand-execution-test"));
       // setCheckNodesAreSafeToTakeDown(mockClient);
       setMockLiveTabletServers(mockClient, universe);
@@ -256,19 +265,20 @@ public abstract class UniverseModifyBaseTest extends CommissionerBaseTest {
     // create default universe
     UniverseDefinitionTaskParams.UserIntent userIntent =
         new UniverseDefinitionTaskParams.UserIntent();
+    ProviderInitializer pi =
+        TestUtils.getProviderInitializerForTests(userIntent, provider.getUuid());
+    Common.CloudType providerType = provider.getCloudCode();
     userIntent.numNodes = numNodes;
     userIntent.ybSoftwareVersion = "yb-version";
-    userIntent.accessKeyCode = "default-key";
+    pi.setAccessCode("default-key");
     userIntent.replicationFactor = 3;
     userIntent.regionList = ImmutableList.of(region.getUuid());
-    if (provider.getCloudCode() == Common.CloudType.azu) {
-      userIntent.instanceType = "Standard_D2as_v4";
+    if (providerType == Common.CloudType.azu) {
+      pi.setInstanceType("Standard_D2as_v4");
     } else {
-      userIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
+      pi.setInstanceType(ApiUtils.UTIL_INST_TYPE);
     }
-    Common.CloudType providerType = Common.CloudType.valueOf(provider.getCode());
-    userIntent.providerType = providerType;
-    userIntent.provider = provider.getUuid().toString();
+    pi.setProviderType(providerType);
     userIntent.universeName = universeName;
     userIntent.useSystemd = true;
     if (providerType == Common.CloudType.onprem) {
@@ -280,7 +290,7 @@ public abstract class UniverseModifyBaseTest extends CommissionerBaseTest {
     gflags.put("foo", "bar");
     userIntent.masterGFlags = gflags;
     userIntent.tserverGFlags = gflags;
-    userIntent.deviceInfo = ApiUtils.getDummyDeviceInfo(1, 100);
+    pi.setDeviceInfo(ApiUtils.getDummyDeviceInfo(1, 100));
     Universe result = createUniverse(universeName, defaultCustomer.getId(), providerType);
     result =
         Universe.saveDetails(
@@ -334,15 +344,16 @@ public abstract class UniverseModifyBaseTest extends CommissionerBaseTest {
     userIntent.numNodes = 3;
     userIntent.replicationFactor = 3;
     userIntent.ybSoftwareVersion = "yb-version";
-    userIntent.accessKeyCode = "default-key";
-    userIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
     userIntent.regionList = new ArrayList<>(primaryCluster.userIntent.regionList);
     userIntent.enableYSQL = true;
-    Common.CloudType providerType = Common.CloudType.valueOf(provider.getCode());
-    userIntent.providerType = providerType;
-    userIntent.provider = provider.getUuid().toString();
     userIntent.universeName = universeName;
     userIntent.useSystemd = true;
+    TestUtils.initUserIntent(
+        userIntent,
+        provider,
+        ApiUtils.UTIL_INST_TYPE,
+        ApiUtils.getDummyDeviceInfo(1, 100),
+        "default-key");
 
     Region region = Region.getByProvider(provider.getUuid()).get(0);
     PlacementInfo pi = new PlacementInfo();

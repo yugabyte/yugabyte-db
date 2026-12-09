@@ -1733,23 +1733,10 @@ debugging_remote_compilation() {
   [[ ${YB_DEBUG_REMOTE_COMPILATION:-undefined} == "1" ]]
 }
 
-cmd_line_to_env_vars_for_remote_cmd() {
-  YB_ENCODED_REMOTE_CMD_LINE=""
-  # This must match the separator in remote_cmd.sh.
-  declare -r ARG_SEPARATOR=$'=:\t:='
-  for arg in "$@"; do
-    # The separator used here must match the separator used in remote_cmd.sh.
-    YB_ENCODED_REMOTE_CMD_LINE+=$arg$ARG_SEPARATOR
-  done
-  # This variable must be accessible to remote_cmd.sh on the other side of ssh.
-  export YB_ENCODED_REMOTE_CMD_LINE
-}
-
 run_remote_cmd() {
   local build_host=$1
   local executable=$2
   shift 2
-  cmd_line_to_env_vars_for_remote_cmd "$@"
   local ssh_args=(
     "$build_host"
     "$YB_BUILD_SUPPORT_DIR/remote_cmd.sh"
@@ -1757,11 +1744,38 @@ run_remote_cmd() {
     "$PATH"
     "$executable"
   )
-  if debugging_remote_compilation; then
-    ( set -x; ssh "${ssh_args[@]}" ) 2>&1
-  else
-    ssh "${ssh_args[@]}"
+  # remote_cmd.sh reads the argument count and the arguments from stdin, each followed by NUL.
+  printf '%s\0' "$#" "$@" 2>/dev/null | (
+    if debugging_remote_compilation; then
+      exec 2>&1
+      set -x
+    fi
+    ssh -T "${ssh_args[@]}"
+  )
+}
+
+# Switches YB_SRC_ROOT and the build parent directories to the /net/<host>/... name of the source
+# root. Returns 1 if the source root has no such name or a build root was given explicitly.
+# shellcheck disable=SC2120
+use_net_name_of_src_root() {
+  expect_no_args "$#"
+  if [[ $YB_SRC_ROOT == /net/* ]]; then
+    return 0
   fi
+  if [[ -n ${predefined_build_root:-} ]]; then
+    return 1
+  fi
+  local net_src_root
+  net_src_root=$( cd "$YB_SRC_ROOT" && pwd -P ) || return 1
+  if [[ $net_src_root != /net/* ]]; then
+    net_src_root=/net/${HOSTNAME%%.*}$net_src_root
+  fi
+  if [[ ! $net_src_root -ef $YB_SRC_ROOT ]]; then
+    return 1
+  fi
+  log "Using '$net_src_root' instead of '$YB_SRC_ROOT' as the source root for remote compilation."
+  set_yb_src_root "$net_src_root"
+  set_build_parent_dirs
 }
 
 configure_remote_compilation() {
@@ -1769,9 +1783,12 @@ configure_remote_compilation() {
     fatal "Invalid value of the YB_REMOTE_COMPILATION environment variable: can be '0', '1', or" \
           "'auto'. Actual value: ${YB_REMOTE_COMPILATION:-undefined}."
   fi
+  if [[ ${YB_REMOTE_COMPILATION:-} == "1" ]]; then
+    use_net_name_of_src_root || true
+  fi
   # Automatically set YB_REMOTE_COMPILATION in an NFS GCP environment.
   if [[ ${YB_REMOTE_COMPILATION:-auto} == "auto" ]]; then
-    if is_running_on_gcp && is_src_root_on_nfs; then
+    if is_running_on_gcp && { is_src_root_on_nfs || use_net_name_of_src_root; }; then
       log "Automatically enabling remote compilation (running in an NFS GCP environment). " \
           "Use YB_REMOTE_COMPILATION=0 (or the --no-remote ybd option) to disable this behavior."
       YB_REMOTE_COMPILATION=1
@@ -1944,7 +1961,7 @@ find_or_download_ysql_snapshots() {
   # Just one snapshot for now.
   # (disabling a code checker error about a singular loop iteration)
   # shellcheck disable=SC2043
-  for ver in "2025.1.0.0-pg15-12-5"; do
+  for ver in "2.33.0.0-b129"; do
     for bt in "release" "sanitizers" "mac"; do
       local name="${prefix}_${ver}_${bt}"
       if [[ ! -d "$YSQL_SNAPSHOTS_DIR_PARENT/$name" ]]; then
@@ -2237,13 +2254,14 @@ activate_virtualenv() {
 
   log "Activating python virtual env"
 
-  # Symlink the requirements files into the top level build directory
-  # We assume $YB_SRC_ROOT/build is already created by initialize_yugabyte_bash_common having
-  # already been called.
-  [[ -f "${YB_SRC_ROOT}/build/requirements.txt" ]] \
-    || ln -sf "${YB_SRC_ROOT}/requirements.txt" "${YB_SRC_ROOT}/build/"
-  [[ -f "${YB_SRC_ROOT}/build/requirements_frozen.txt" ]] \
-    || ln -sf "${YB_SRC_ROOT}/requirements_frozen.txt" "${YB_SRC_ROOT}/build/"
+  # Symlink the requirements files into the directory that holds the virtualenv, which is where
+  # yb_activate_virtualenv looks for them. This is $YB_SRC_ROOT/build, or the external build parent
+  # directory when YB_USE_EXTERNAL_BUILD_ROOT=1.
+  mkdir -p "${virtualenv_parent_dir}"
+  [[ -f "${virtualenv_parent_dir}/requirements.txt" ]] \
+    || ln -sf "${YB_SRC_ROOT}/requirements.txt" "${virtualenv_parent_dir}/"
+  [[ -f "${virtualenv_parent_dir}/requirements_frozen.txt" ]] \
+    || ln -sf "${YB_SRC_ROOT}/requirements_frozen.txt" "${virtualenv_parent_dir}/"
 
   yb_activate_virtualenv "${virtualenv_parent_dir}"
 
@@ -2708,14 +2726,18 @@ else
   declare -i -r SIGUSR1_EXIT_CODE=138  # 128 + 10
 fi
 
-# Parent directory for build directories of all build types.
-YB_BUILD_INTERNAL_PARENT_DIR=$YB_SRC_ROOT/build
-YB_BUILD_EXTERNAL_PARENT_DIR=${YB_SRC_ROOT}__build
-if [[ ${YB_USE_EXTERNAL_BUILD_ROOT:-} == "1" ]]; then
-  YB_BUILD_PARENT_DIR=$YB_BUILD_EXTERNAL_PARENT_DIR
-else
-  YB_BUILD_PARENT_DIR=$YB_BUILD_INTERNAL_PARENT_DIR
-fi
+# Sets the parent directory for build directories of all build types.
+set_build_parent_dirs() {
+  YB_BUILD_INTERNAL_PARENT_DIR=$YB_SRC_ROOT/build
+  YB_BUILD_EXTERNAL_PARENT_DIR=${YB_SRC_ROOT}__build
+  if [[ ${YB_USE_EXTERNAL_BUILD_ROOT:-} == "1" ]]; then
+    YB_BUILD_PARENT_DIR=$YB_BUILD_EXTERNAL_PARENT_DIR
+  else
+    YB_BUILD_PARENT_DIR=$YB_BUILD_INTERNAL_PARENT_DIR
+  fi
+}
+
+set_build_parent_dirs
 
 if [[ ! -d $YB_BUILD_SUPPORT_DIR ]]; then
   fatal "Could not determine YB source directory from '${BASH_SOURCE[0]}':" \

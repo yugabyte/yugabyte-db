@@ -42,6 +42,7 @@ import java.util.Map;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.yb.util.Pair;
 import org.yb.ysqlconnmgr.PgWireProtocol.PgMessage;
 
 /**
@@ -63,6 +64,7 @@ import org.yb.ysqlconnmgr.PgWireProtocol.PgMessage;
  * sync()                                 S      Z
  * query(sql)                             Q      (T? D* C | I)+ Z
  * functionCall(oid)                      F      V Z
+ * raw(type, body)                        type   E (needs an expectError)
  * copyData(s) / copyDone() / copyFail()  d c f  nothing / C / E
  * </pre>
  *
@@ -70,7 +72,8 @@ import org.yb.ysqlconnmgr.PgWireProtocol.PgMessage;
  * boundaries: a step's expectation is read at the next boundary at or after it.
  * A pipeline whose trailing steps expect a response that no boundary reads
  * fails, unless it declares {@code allowUnreadTail()}. NoticeResponse and
- * ParameterStatus are skipped everywhere.
+ * ParameterStatus are skipped everywhere; the ParameterStatus ones are
+ * available afterwards from {@link PipelineResult#parameterStatuses()}.
  *
  * <pre>
  * try (WireConn c = rawConnBuilder().connect()) {
@@ -93,7 +96,7 @@ public class Pipeline {
 
   private enum Kind {
     PARSE, BIND, DESCRIBE, EXECUTE, CLOSE, SYNC, QUERY, FUNCTION_CALL, COPY_DATA, COPY_DONE,
-    COPY_FAIL, PAUSE
+    COPY_FAIL, PAUSE, RAW
   }
 
   private enum CopyOverride { NONE, COPY_IN, COPY_OUT, IGNORED }
@@ -144,6 +147,7 @@ public class Pipeline {
   private final WireConn conn;
   private final List<Step> steps = new ArrayList<>();
   private final List<PgMessage> transcript = new ArrayList<>();
+  private final List<Pair<String, String>> parameterStatuses = new ArrayList<>();
   private boolean skipMode;
   private boolean allowUnreadTail;
   private PgMessage pushback;
@@ -233,6 +237,11 @@ public class Pipeline {
         bytes(() -> PgWireProtocol.buildFunctionCall(functionOid)));
     last().boundary = !last().skipped;
     return this;
+  }
+
+  public Pipeline raw(char type, byte[] body) {
+    return add(Kind.RAW, "raw(" + type + ")", "raw(" + type + ")",
+        bytes(() -> PgWireProtocol.buildRaw(type, body)));
   }
 
   // ---- Building: COPY -------------------------------------------------------
@@ -354,6 +363,11 @@ public class Pipeline {
   // ---- Running --------------------------------------------------------------
 
   public PipelineResult run() throws Exception {
+    for (Step step : steps) {
+      if (step.kind == Kind.RAW && !step.skipped && !step.expectsError) {
+        throw new IllegalStateException(step.call + " needs an expectError");
+      }
+    }
     LOG.info("sent   {}", sentNotation());
     LOG.info("expect {}", expectedNotation());
 
@@ -626,6 +640,9 @@ public class Pipeline {
         }
         transcript.add(msg);
         LOG.debug("received {}", describe(msg));
+        if (msg.type == BE_PARAMETER_STATUS) {
+          parameterStatuses.add(PgWireProtocol.parseParameterStatus(msg.body));
+        }
       }
       if (currentStep != null) {
         currentStep.received.add(msg);
@@ -743,6 +760,8 @@ public class Pipeline {
         return msg.typeToString() + " \"" + PgWireProtocol.parseCommandComplete(msg.body) + "\"";
       case BE_DATA_ROW:
         return msg.typeToString() + " " + PgWireProtocol.parseDataRow(msg.body);
+      case BE_PARAMETER_STATUS:
+        return msg.typeToString() + " " + PgWireProtocol.parseParameterStatus(msg.body);
       default:
         return msg.typeToString();
     }
@@ -755,7 +774,7 @@ public class Pipeline {
         rowsByLabel.put(step.label, step.dataRows);
       }
     }
-    return new PipelineResult(rowsByLabel);
+    return new PipelineResult(rowsByLabel, parameterStatuses);
   }
 
   // ---- Building helpers -----------------------------------------------------
@@ -808,6 +827,7 @@ public class Pipeline {
       case DESCRIBE:
       case EXECUTE:
       case CLOSE:
+      case RAW:
         return true;
       default:
         return false;

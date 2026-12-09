@@ -125,6 +125,7 @@ Cobertura
 Codepen
 Cognito
 Cohesity
+cooldown
 colocated
 colocating
 colocation
@@ -686,6 +687,7 @@ starrers
 storable
 storages
 strace
+Streamable
 strikethrough
 strikethroughs
 stunnel
@@ -781,6 +783,7 @@ Truststore
 truthy
 TServer
 TServers
+Tsuga
 Twilio
 Twitter
 TypeScript

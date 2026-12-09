@@ -61,6 +61,20 @@ public class TestPgRegressTablespaces extends BasePgRegressTest {
     builder.perTServerFlags(perTserverZonePlacementFlags);
     builder.numTservers(perTserverZonePlacementFlags.size());
     builder.addMasterFlags(masterFlags);
+    // The schedule exercises the tablespace storage_tier option, which is behind the
+    // tiered-storage preview flag.
+    builder.addCommonFlag("enable_tiered_storage", "true");
+    builder.addCommonFlag("allowed_preview_flags_csv", "enable_tiered_storage");
+    // Widen the race in which the load balancer adds replicas to an RF1 transaction status table
+    // of a dropped tablespace (its placement falls back to RF3 until the table is deleted):
+    // WAL sync latency delays the ADD_SERVER commit past the remote bootstrap snapshot, so the
+    // new replica gets a config without itself, and the sleep before opening it lets the leader
+    // assign hybrid times to later operations before the new replica starts.
+    builder.addMasterFlag("TEST_delay_delete_txn_table_with_missing_tablespace_ms", "10000");
+    builder.addCommonTServerFlag("TEST_sleep_before_open_remote_bootstrapped_tablet_ms", "1000");
+    builder.addCommonTServerFlag("log_inject_latency", "true");
+    builder.addCommonTServerFlag("log_inject_latency_ms_mean", "20");
+    builder.addCommonTServerFlag("log_inject_latency_ms_stddev", "0");
   }
 
   @Override

@@ -309,6 +309,10 @@ class OutboundCall : public RpcCall {
   // Returns true if the state transition was successful.
   WARN_UNUSED_RESULT bool SetSent();
 
+  // True once the whole request has been handed to the socket, even if the call failed later.
+  // A call that times out mid-transfer stays false although the rest of its request is still sent.
+  bool WasSent() const { return was_sent_; }
+
   // Outbound call could be moved to final state only once,
   // so only one of SetFinished/SetTimedOut/SetFailed/SetResponse can be called.
 
@@ -350,11 +354,7 @@ class OutboundCall : public RpcCall {
     conn_id_ = value;
     hostname_ = hostname;
     if (otel_span_) {
-      if (hostname) {
-        otel_span_->SetAttribute("server.address", *hostname);
-      }
       const auto& remote = value.remote();
-      otel_span_->SetAttribute("server.port", static_cast<int64_t>(remote.port()));
       otel_span_->SetAttribute("network.peer.address", remote.address().to_string());
       otel_span_->SetAttribute("network.peer.port", static_cast<int64_t>(remote.port()));
     }
@@ -456,6 +456,8 @@ class OutboundCall : public RpcCall {
 
  protected:
   friend class RpcController;
+
+  void DoSetTimedOut(Status status) EXCLUDES(mtx_);
 
   // See appropriate comments in CallResponse.
   virtual Result<RefCntSlice> ExtractSidecar(size_t idx) const;
@@ -578,6 +580,7 @@ class OutboundCall : public RpcCall {
   std::atomic<ActiveCallState> active_call_state_{ActiveCallState::kNotAdded};
 
   std::atomic<CoarseTimePoint> sent_time_{CoarseTimePoint::min()};
+  std::atomic<bool> was_sent_{false};
   std::atomic<CoarseTimePoint> trigger_callback_time_{CoarseTimePoint::min()};
   std::atomic<CoarseTimePoint> invoke_callback_time_{CoarseTimePoint::min()};
 

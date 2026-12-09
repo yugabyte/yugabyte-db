@@ -16,7 +16,6 @@ import com.google.common.collect.ImmutableSet;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.logging.LogUtil;
-import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.models.filters.TaskFilter;
 import io.ebean.Expr;
 import io.ebean.ExpressionList;
@@ -192,6 +191,9 @@ public class CustomerTask extends Model {
     @EnumValue("RollbackEditUniverse")
     RollbackEditUniverse,
 
+    @EnumValue("RollbackAddNodeToUniverse")
+    RollbackAddNodeToUniverse,
+
     @EnumValue("GFlagsUpgrade")
     GFlagsUpgrade,
 
@@ -229,6 +231,9 @@ public class CustomerTask extends Model {
 
     @EnumValue("ResizeNode")
     ResizeNode,
+
+    @EnumValue("RollbackResizeNode")
+    RollbackResizeNode,
 
     @Deprecated
     @EnumValue("UpdateCert")
@@ -466,6 +471,9 @@ public class CustomerTask extends Model {
     @EnumValue("UnregisterFromPACollector")
     UnregisterFromPACollector,
 
+    @EnumValue("Validate")
+    Validate,
+
     @JsonEnumDefaultValue
     Unknown;
 
@@ -488,6 +496,8 @@ public class CustomerTask extends Model {
           return completed ? "Decommissioned" : "Decommissioning";
         case ResizeNode:
           return completed ? "Resized Node" : "Resizing Node";
+        case RollbackResizeNode:
+          return completed ? "Rolled back node resize" : "Rolling back node resize";
         case Replace:
           return completed ? "Replaced Node" : "Replacing Node";
         case Resume:
@@ -500,6 +510,8 @@ public class CustomerTask extends Model {
           return completed ? "Updated" : "Updating";
         case Delete:
           return completed ? "Deleted" : "Deleting";
+        case Validate:
+          return completed ? "Validated" : "Validating";
         case Edit:
           return completed ? "Edited" : "Editing";
         case Sync:
@@ -518,6 +530,8 @@ public class CustomerTask extends Model {
           return completed ? "Rolled back upgrade" : "Rolling back upgrade";
         case RollbackEditUniverse:
           return completed ? "Rolled back edit universe" : "Rolling back edit universe";
+        case RollbackAddNodeToUniverse:
+          return completed ? "Rolled back add node" : "Rolling back add node";
         case SystemdUpgrade:
           return completed ? "Upgraded to Systemd" : "Upgrading to Systemd";
         case GFlagsUpgrade:
@@ -678,8 +692,8 @@ public class CustomerTask extends Model {
           return completed ? "Enabled node agent on" : "Enabling node agent on";
         case ManageCrossCloudFederation:
           return completed
-              ? "Updated cross-cloud federated IAM on"
-              : "Updating cross-cloud federated IAM on";
+              ? "Updated cross-cloud federated access on"
+              : "Updating cross-cloud federated access on";
         case CloneNamespace:
           return completed ? "Cloned Namespace" : "Cloning Namespace";
         case UpdateOOMServiceState:
@@ -734,6 +748,8 @@ public class CustomerTask extends Model {
           return "Restart";
         case ReprovisionNode:
           return "Re-provision";
+        case ManageCrossCloudFederation:
+          return "Update Cross-Cloud Federated Access";
         default:
           return toFriendlyTypeName();
       }
@@ -1108,27 +1124,23 @@ public class CustomerTask extends Model {
         .orElse("Unknown");
   }
 
+  /**
+   * Target-local deletion rules. Ownership by any universe (updatingTaskUUID,
+   * placementModificationTaskUuid, retry/rollback chain) is checked by
+   * CustomerTaskDeletionValidator, which calls this.
+   */
   @JsonIgnore
   public boolean isDeletable() {
-    if (targetType.isUniverseTarget()) {
-      Optional<Universe> optional = Universe.maybeGet(targetUUID);
-      if (!optional.isPresent()) {
-        return true;
-      }
-      if (upgradeCustomerTasksSet.contains(type)) {
-        LOG.debug("Universe task {} is not deletable as it is an upgrade task.", targetUUID);
-        return false;
-      }
-      UniverseDefinitionTaskParams taskParams = optional.get().getUniverseDetails();
-      if (taskUUID.equals(taskParams.updatingTaskUUID)) {
-        LOG.debug("Universe task {} is not deletable", targetUUID);
-        return false;
-      }
-      if (taskUUID.equals(taskParams.placementModificationTaskUuid)) {
-        LOG.debug("Universe task {} is not deletable", targetUUID);
-        return false;
-      }
-    } else if (targetType == TargetType.Provider) {
+    // The UI reads the latest upgrade, finalize and rollback task of a universe, and a successful
+    // upgrade can stay in PreFinalize longer than the task retention period. Once the universe is
+    // gone, nothing reads it.
+    if (upgradeCustomerTasksSet.contains(type)
+        && Universe.maybeGet(targetUUID).isPresent()
+        && isLatestOfTypeForTarget()) {
+      LOG.debug("Universe task {} is not deletable as it is the latest {} task.", taskUUID, type);
+      return false;
+    }
+    if (targetType == TargetType.Provider) {
       Optional<Provider> optional = Provider.maybeGet(targetUUID);
       if (!optional.isPresent()) {
         return true;
@@ -1144,6 +1156,18 @@ public class CustomerTask extends Model {
       }
     }
     return true;
+  }
+
+  private boolean isLatestOfTypeForTarget() {
+    return find.query()
+        .where()
+        .eq("target_uuid", targetUUID)
+        .eq("type", type)
+        .orderBy("create_time desc")
+        .setMaxRows(1)
+        .findOneOrEmpty()
+        .map(latest -> latest.getTaskUUID().equals(taskUUID))
+        .orElse(true);
   }
 
   public static List<CustomerTask> findByTargetUUIDsAndTypesSince(

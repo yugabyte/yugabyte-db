@@ -17,6 +17,7 @@
 #include "yb/common/schema.h"
 #include "yb/common/transaction.h"
 #include "yb/common/txn_error_injection.h"
+#include "yb/common/ysql_utils.h"
 
 #include "yb/common/transaction_error.h"
 #include "yb/dockv/doc_key.h"
@@ -42,6 +43,7 @@
 #include "yb/tserver/tserver.messages.h"
 
 #include "yb/util/countdown_latch.h"
+#include "yb/util/debug-util.h"
 #include "yb/util/debug/trace_event.h"
 #include "yb/util/flags.h"
 #include "yb/util/range.h"
@@ -49,6 +51,14 @@
 #include "yb/util/trace.h"
 
 using namespace std::literals;
+
+DEFINE_test_flag(bool, pause_pgsql_read_intents_before_submit, false,
+    "Pause the intent write of YSQL reads that carry a YSQL lease stamp and take row locks or run "
+    "under serializable isolation, before it is submitted.");
+
+DEFINE_test_flag(bool, pause_pgsql_read_before_ysql_lease_check, false,
+    "Pause YSQL reads that carry a YSQL lease stamp after they are executed and before the stamp "
+    "is checked.");
 
 DEFINE_test_flag(int32, transactional_read_delay_ms, 0,
                  "Amount of time to delay between transaction status check and reading start.");
@@ -78,11 +88,19 @@ DEFINE_test_flag(bool, disable_index_birth_time_check, false,
     "If set, don't reject reads at ysql index when read time < index birth time.");
 
 DECLARE_bool(backfill_index_check_snapshot_too_old);
+DECLARE_uint32(max_pending_async_write_checks_per_tablet);
 
 namespace yb {
 namespace tserver {
 
 namespace {
+
+// Whether the database of YSQL table table_id is the target of automatic mode xCluster replication.
+// The namespace id comes from the table id, since tablet metadata may not have it.
+Result<bool> IsXClusterAutomaticModeTarget(TabletServerIf& server, const TableId& table_id) {
+  return server.IsXClusterAutomaticModeTarget(
+      VERIFY_RESULT(GetNamespaceIdFromYsqlTableId(table_id)));
+}
 
 void HandleRedisReadRequestAsync(
     tablet::AbstractTablet* tablet,
@@ -214,6 +232,10 @@ class ReadQuery : public std::enable_shared_from_this<ReadQuery>, public rpc::Th
   ReadResponseMsg* resp_;
   rpc::RpcContext context_;
 
+  // Token from ReadTabletProvider::AdmitRead. Destroying it releases this read's admission, so it
+  // must outlive the asynchronous part of the read -- hence a member rather than a local.
+  std::shared_ptr<void> admission_;
+
   std::shared_ptr<tablet::AbstractTablet> abstract_tablet_;
   // Leader tablet peer resolved for this read, populated progressively as the read path narrows it
   // down (initial metadata lookup, leader lookup, or the serving-tablet fallback). Retained so the
@@ -326,6 +348,8 @@ Status ReadQuery::PreferLeaderNotReady(const Status& status) {
   return leader_status.ok() ? status : leader_status;
 }
 
+// TODO: DoPerform is too long to follow. Split it up, e.g. move out the request checks and the
+// intent write for locking and serializable reads.
 Status ReadQuery::DoPerform() {
   if (req_->include_trace()) {
     context_.EnsureTraceCreated();
@@ -333,6 +357,14 @@ Status ReadQuery::DoPerform() {
   ADOPT_TRACE(context_.trace());
   TRACE("Start Read");
   TRACE_EVENT1("tserver", "TabletServiceImpl::Read", "tablet_id", req_->tablet_id().ToBuffer());
+
+  // Held for the life of this ReadQuery, which covers the scan and the encoding of the
+  // response -- the work an admission limit exists to bound. It does not cover sending the
+  // response, which RespondSuccess queues with the RPC layer for the reactor to write: a
+  // send that takes a long time holds an RPC buffer, not taking up an admission slot. Storing
+  // this in a local variable would release it when this function returns, which is too early,
+  // since a read can reschedule itself while waiting for safe time.
+  admission_ = VERIFY_RESULT(read_tablet_provider_.AdmitRead(*req_));
 
   IsolationLevel isolation_level;
   {
@@ -359,7 +391,12 @@ Status ReadQuery::DoPerform() {
 #endif
   }
 
-  const auto serializable_isolation = isolation_level == IsolationLevel::SERIALIZABLE_ISOLATION;
+  const auto force_snapshot_read = req_->force_snapshot_read();
+  if (force_snapshot_read && !req_->has_read_time()) {
+    return STATUS(IllegalState, "Forced snapshot read requires a read time");
+  }
+  const auto serializable_isolation =
+      isolation_level == IsolationLevel::SERIALIZABLE_ISOLATION && !force_snapshot_read;
 
   // Get the most restrictive row mark present in the batch of PostgreSQL requests.
   // TODO: rather handle individual row marks once we start batching read requests (issue #2495)
@@ -376,8 +413,13 @@ Status ReadQuery::DoPerform() {
     }
   }
   const auto has_row_mark = IsValidRowMarkType(batch_row_mark);
+  if (force_snapshot_read && has_row_mark) {
+    return STATUS(IllegalState, "Forced snapshot read can't take row locks");
+  }
 
-  if (serializable_isolation || has_row_mark || req_->has_pending_async_write_op_id()) {
+  const auto has_pending_async_writes = !req_->pending_async_write_op_ids().empty() ||
+                                        req_->has_deprecated_pending_async_write_op_id();
+  if (serializable_isolation || has_row_mark || has_pending_async_writes) {
     // At this point we expect that we don't have pure read serializable transactions, and always
     // write read intents to detect conflicts with other writes. Reuse the peer already resolved
     // above (LookupLeaderTablet looks one up itself when it is absent, e.g. when the transaction
@@ -393,10 +435,25 @@ Status ReadQuery::DoPerform() {
       RETURN_NOT_OK(CheckWriteThrottling(req_->rejection_score(), leader_peer_.peer.get()));
     }
 
-    if (req_->has_pending_async_write_op_id()) {
-      // The client had in-flight async write(s) on this tablet - verify this leader has it.
+    // The client had in-flight async write(s) on this tablet - verify this leader has them.
+    if (!req_->pending_async_write_op_ids().empty()) {
+      const auto max_checks = FLAGS_max_pending_async_write_checks_per_tablet;
+      if (req_->pending_async_write_op_ids().size() > max_checks) {
+        return STATUS_EC_FORMAT(
+            InvalidArgument, TransactionError(TransactionErrorCode::kAborted),
+            "Tablet $0: read carries $1 pending async write checks, more than the maximum of $2",
+            leader_peer_.peer->tablet_id(), req_->pending_async_write_op_ids().size(), max_checks)
+            .CloneAndAddErrorCode(TabletServerError(TabletServerErrorPB::ASYNC_WRITE_LOST));
+      }
+      for (const auto& op_id : req_->pending_async_write_op_ids()) {
+        RETURN_NOT_OK(leader_peer_.peer->VerifyAsyncWriteReceived(OpId::FromPB(op_id)));
+      }
+    } else if (req_->has_deprecated_pending_async_write_op_id()) {
+      // (DEPRECATE_EOL 2.31) Old clients send only the earliest term's fence and rely on the
+      // server rejecting a write from two or more terms ago.
       RETURN_NOT_OK(leader_peer_.peer->VerifyAsyncWriteReceived(
-          OpId::FromPB(req_->pending_async_write_op_id())));
+          OpId::FromPB(req_->deprecated_pending_async_write_op_id()),
+          tablet::AllowLogLookup::kFalse));
     }
   } else {
     abstract_tablet_ = VERIFY_RESULT(read_tablet_provider_.GetTabletForRead(
@@ -535,6 +592,10 @@ Status ReadQuery::DoPerform() {
     write.ref_unused_tablet_id(""); // For backward compatibility.
     write_batch.set_deprecated_may_have_metadata(true);
     write.set_batch_idx(req_->batch_idx());
+    // The read intents and row locks are a write by the read's session: refuse them like one.
+    if (req_->has_ysql_lease_stamp()) {
+      *write.mutable_ysql_lease_stamp() = req_->ysql_lease_stamp();
+    }
     if (req_->has_subtransaction() && req_->subtransaction().has_subtransaction_id()) {
       write_batch.mutable_subtransaction()->set_subtransaction_id(
           req_->subtransaction().subtransaction_id());
@@ -562,6 +623,9 @@ Status ReadQuery::DoPerform() {
         peer->Enqueue(self.get());
       }
     });
+    if (req_->has_ysql_lease_stamp()) {
+      TEST_PAUSE_IF_FLAG(TEST_pause_pgsql_read_intents_before_submit);
+    }
     leader_peer_.peer->WriteAsync(std::move(query));
     return Status::OK();
   }
@@ -772,6 +836,15 @@ Result<ReadQuery::ReadRestartInfo> ReadQuery::DoReadImpl() {
         tablet::ScopedReadOperation::Create(abstract_tablet_.get(), require_lease_, read_time_));
     read_operation_data.read_time = read_tx.read_time();
   }
+  if (req_->has_transaction()) {
+    const auto& transaction = req_->transaction();
+    if (transaction.is_read_only_historical_committed_txn() && transaction.has_transaction_id() &&
+        !transaction.transaction_id().empty()) {
+      // Historical reads of a committed txn's own writes need the intents DB even when no
+      // transactions are currently running (MinRunningHybridTime == kMax).
+      read_operation_data.use_ht_file_filter = false;
+    }
+  }
   used_read_time_ = read_operation_data.read_time;
   if (!req_->redis_batch().empty()) {
     // Assert the primary table is a redis table.
@@ -852,47 +925,67 @@ Result<ReadQuery::ReadRestartInfo> ReadQuery::DoReadImpl() {
     size_t total_num_rows_read = 0;
     auto* metadata = tablet()->metadata();
     for (const auto& pgsql_read_req : req_->pgsql_batch()) {
+      auto request_table_info = VERIFY_RESULT(metadata->GetTableInfo(pgsql_read_req.table_id()));
       // For colocated secondary index scans, the inner nested index_request targets the index.
-      auto table_info = VERIFY_RESULT(metadata->GetTableInfo(pgsql_read_req.has_index_request()
-          ? pgsql_read_req.index_request().table_id()
-          : pgsql_read_req.table_id()));
-      if (table_info->index_info && !table_info->IsVectorIndex() && read_time_ &&
+      auto table_info = pgsql_read_req.has_index_request()
+          ? VERIFY_RESULT(metadata->GetTableInfo(pgsql_read_req.index_request().table_id()))
+          : request_table_info;
+      if (table_info->index_info && read_time_ &&
           PREDICT_TRUE(!FLAGS_TEST_disable_index_birth_time_check)) {
         // Reject reads arriving at index with a read time earlier than the index birth time.
-        // TODO(#33155): index birth_time isn't set for xCluster automatic-mode target (where
-        // backfill is replicated from the source).
-        auto birth_time = table_info->index_info->birth_time();
-        auto birth_ht = HybridTime(birth_time);
+        // TODO(#33155): birth_time of a regular index isn't set on an xCluster automatic-mode
+        // target (where backfill is replicated from the source).
+        // TODO(#38694): Such a target builds a vector index itself, but reads it at the xCluster
+        // safe time, which stays below the index birth time until the DDL is processed. So the
+        // check is skipped there too.
+        const auto birth_time = table_info->index_info->birth_time();
+        const auto birth_time_state = table_info->index_info->birth_time_state();
         VLOG(1) << "Index read birth-time guard: index_table=" << table_info->table_id
-                << " birth_time=" << birth_time << " (" << birth_ht << ")"
+                << " birth_time=" << birth_time
                 << " retain_delete_markers="
                 << table_info->schema().table_properties().retain_delete_markers()
+                << " birth_time_state=" << IndexInfoPB::BirthTimeState_Name(birth_time_state)
                 << " read_time=" << read_time_.read;
-        if (birth_time != 0 && !birth_ht.is_special() && read_time_.read < birth_ht) {
+        if (birth_time && read_time_.read < birth_time &&
+            !(table_info->index_info->is_vector_index() &&
+              VERIFY_RESULT(IsXClusterAutomaticModeTarget(server_, table_info->table_id)))) {
           return STATUS(
               SnapshotTooOld,
               Format("Query read time < index birth time: $0 < [$1] $2",
-                     read_time_.read.ToString(), table_info->table_id, birth_ht.ToString()),
+                     read_time_.read, table_info->table_id, birth_time),
               TransactionError(TransactionErrorCode::kSnapshotTooOld));
         }
-        // Master persists index birth before launching AsyncBackfillDone task in
-        // AllowCompactionsToGCDeleteMarkers. So if the delete markers are still set,
-        // reject reads with retryable error until the task to clear the delete markers
-        // is processed, which would set birth_time (if one exists).
-        if (birth_time == 0 &&
-            table_info->schema().table_properties().retain_delete_markers()) {
+        // birth_time is not set yet but is still coming: birth_time_state is a PENDING state (for
+        // both the backfill and nonconcurrent paths) from index creation until birth_time is
+        // finalized. Reject reads with a retryable error meanwhile rather than serve a
+        // possibly-incomplete index. retain_delete_markers is a legacy fallback for backfilled
+        // indexes created before birth_time_state existed (or while its AutoFlag was off).
+        //
+        // The transaction that created a nonconcurrently built index is exempt: it wrote the
+        // index, so the index is complete for it, and the index only becomes final once that
+        // transaction commits.
+        const auto retain_delete_markers =
+            table_info->schema().table_properties().retain_delete_markers();
+        const auto read_by_creating_txn =
+            birth_time_state == IndexInfoPB::BIRTH_TIME_PENDING_DDL_COMMIT &&
+            !retain_delete_markers && req_->has_transaction() &&
+            !table_info->index_info->birth_time_pending_txn_id().empty() &&
+            req_->transaction().transaction_id() ==
+                table_info->index_info->birth_time_pending_txn_id();
+        if (!birth_time && !read_by_creating_txn &&
+            (birth_time_state != IndexInfoPB::BIRTH_TIME_FINAL || retain_delete_markers)) {
           return STATUS_FORMAT(
               LeaderNotReadyToServe,
-              "Index table $0 backfill metadata not yet applied locally "
-              "(retain_delete_markers still set)",
+              "Index table $0 birth time not yet finalized locally",
               table_info->table_id);
         }
       }
       tablet::PgsqlReadRequestResult result(resp_->arena(), &context_.sidecars().Start());
       TRACE("Start HandlePgsqlReadRequest");
       RETURN_NOT_OK(abstract_tablet_->HandlePgsqlReadRequest(
-          read_operation_data, !allow_retry_ /* is_explicit_request_read_time */, pgsql_read_req,
-          req_->transaction(), req_->subtransaction(), &result));
+          read_operation_data, !allow_retry_ /* is_explicit_request_read_time */,
+          request_table_info, pgsql_read_req, req_->transaction(), req_->subtransaction(),
+          &result));
 
       total_num_rows_read += result.num_rows_read;
 
@@ -903,6 +996,13 @@ Result<ReadQuery::ReadRestartInfo> ReadQuery::DoReadImpl() {
       result.response->set_rows_data_sidecar(
           narrow_cast<int32_t>(context_.sidecars().Complete()));
       resp_->mutable_pgsql_batch()->push_back_ref(result.response);
+    }
+
+    // Checked after the reads, so that no result is returned if this server's lease, or the
+    // issuing session's lease epoch, stopped being valid while they ran.
+    if (req_->has_ysql_lease_stamp()) {
+      TEST_PAUSE_IF_FLAG(TEST_pause_pgsql_read_before_ysql_lease_check);
+      RETURN_NOT_OK(CheckYsqlLeaseStamp(server_, req_->ysql_lease_stamp()));
     }
 
     if (req_->consistency_level() == YBConsistencyLevel::CONSISTENT_PREFIX &&

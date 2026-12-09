@@ -274,6 +274,27 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + " it is passed as a component while creating.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> supportBundleUiV2Enabled =
+      new ConfKeyInfo<>(
+          "yb.support_bundle.ui_v2_enabled",
+          ScopeType.GLOBAL,
+          "Enable Support Bundle V2 API in UI",
+          "When true, the YBA UI uses the v2 support bundle API (support_bundle_v2 table)."
+              + " When false, the UI continues to use the v1 support bundle API. V1 and v2"
+              + " bundles are stored separately; toggling this flag switches which bundles"
+              + " appear in the UI list.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> supportBundleRedesignEnabled =
+      new ConfKeyInfo<>(
+          "yb.ui.feature_flags.support_bundle_redesign",
+          ScopeType.GLOBAL,
+          "Enable the Redesigned Support Bundle UI",
+          "Temporary flag for developing the redesigned support bundle UI. The UI shows it only"
+              + " when yb.support_bundle.ui_v2_enabled is also true. To be removed when the"
+              + " redesign ships behind yb.support_bundle.ui_v2_enabled alone.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL, ConfKeyTags.FEATURE_FLAG));
   public static final ConfKeyInfo<List> supportBundleExtraYbAdminCommands =
       new ConfKeyInfo<>(
           "yb.support_bundle.extra_yb_admin_commands",
@@ -293,6 +314,52 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + " a support bundle.",
           ConfDataType.IntegerType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Duration> supportBundleEstimateScriptTimeout =
+      new ConfKeyInfo<>(
+          "yb.support_bundle.estimate_script_timeout",
+          ScopeType.GLOBAL,
+          "Support bundle size estimate script timeout",
+          "Longest each support bundle size estimate script runs, on a node or the YBA host. A"
+              + " script still running then is stopped and its component counts as 0. Default: 2"
+              + " minutes.",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> supportBundleCgroupEnabled =
+      new ConfKeyInfo<>(
+          "yb.support_bundle.cgroup.enabled",
+          ScopeType.GLOBAL,
+          "Apply resource limits to support bundle commands on DB nodes",
+          "When true, support bundle commands on a VM DB node run under the CPU and memory"
+              + " limits below. Not applied on Kubernetes. Default: true.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Integer> supportBundleCgroupCpuPercent =
+      new ConfKeyInfo<>(
+          "yb.support_bundle.cgroup.cpu_percent",
+          ScopeType.GLOBAL,
+          "Support bundle CPU limit per node (percent of one core)",
+          "CPU cap shared by all support bundle commands on a node, in percent of one core"
+              + " (1-100). Default: 15.",
+          ConfDataType.IntegerType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Integer> supportBundleCgroupMemorySoftPercent =
+      new ConfKeyInfo<>(
+          "yb.support_bundle.cgroup.memory_soft_percent",
+          ScopeType.GLOBAL,
+          "Support bundle soft memory limit per node (percent of MemAvailable)",
+          "Soft memory limit (memory.high) shared by all support bundle commands on a node, in"
+              + " percent of its MemAvailable, at least 64 MiB; 0 disables it. Default: 3.",
+          ConfDataType.IntegerType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Integer> supportBundleCgroupMemoryHardPercent =
+      new ConfKeyInfo<>(
+          "yb.support_bundle.cgroup.memory_hard_percent",
+          ScopeType.GLOBAL,
+          "Support bundle hard memory limit per node (percent of MemAvailable)",
+          "Hard memory limit (memory.max) shared by all support bundle commands on a node, in"
+              + " percent of its MemAvailable, at least 128 MiB; 0 disables it. Default: 5.",
+          ConfDataType.IntegerType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<String> supportBundleApplicationLogsRegexPattern =
       new ConfKeyInfo<>(
           "yb.support_bundle.application_logs_regex_pattern",
@@ -542,6 +609,17 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + "getting truncated in application log then increase this limit",
           ConfDataType.BytesType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> keepSensitiveShellOutputInMemory =
+      new ConfKeyInfo<>(
+          "yb.logs.shell.keep_sensitive_output_in_memory",
+          ScopeType.GLOBAL,
+          "Keep Sensitive Shell Output In Memory",
+          "Read the output of the slow query YSQL commands, run while"
+              + " yb.query_stats.slow_queries.disable_command_logging is on, into memory instead"
+              + " of writing it to output files in the tmp folder. When off, it is written to"
+              + " those files, as the output of other commands is.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Duration> kmsRefreshInterval =
       new ConfKeyInfo<>(
           "yb.kms.refresh_interval",
@@ -1071,6 +1149,16 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           "Cooldown after hyperdisk resize in gcp (in hours)",
           ConfDataType.IntegerType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Boolean> ociFailFastMultiVolumeInstanceTypeChange =
+      new ConfKeyInfo<>(
+          "yb.oci.fail_fast_multi_volume_instance_type_change",
+          ScopeType.GLOBAL,
+          "Fail fast OCI instance type change with multiple volumes",
+          "When enabled, ResizeNode precheck fails instance type changes if the node has more than"
+              + " one data volume. OCI UpdateInstance allows at most one boot volume and one"
+              + " secondary volume.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<String> ybTmpDirectoryPath =
       new ConfKeyInfo<>(
           "yb.filepaths.tmpDirectory",
@@ -1079,12 +1167,32 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           "Path to the tmp directory to be used by YBA",
           ConfDataType.StringType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> nodeAgentRestrictJwtRoutes =
+      new ConfKeyInfo<>(
+          "yb.node_agent.restrict_jwt_routes",
+          ScopeType.GLOBAL,
+          "Restrict Node Agent Token Routes",
+          "Allow requests authenticated with a node agent token only on the endpoints the node"
+              + " agent calls, for its own customer, node agent and node IP. The checks that the"
+              + " token's user is in the agent's customer and that a node add or validate names"
+              + " the agent's own IP always apply",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Duration> nodeAgentTokenLifetime =
       new ConfKeyInfo<>(
           "yb.node_agent.client.token_lifetime",
           ScopeType.GLOBAL,
           "Node Agent Token Lifetime",
           "Lifetime of token used by node agent clients",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Duration> nodeAgentServerMaxTokenLifetime =
+      new ConfKeyInfo<>(
+          "yb.node_agent.server.max_token_lifetime",
+          ScopeType.GLOBAL,
+          "Node Agent Server Max Token Lifetime",
+          "Longest lifetime (exp - iat) YBA accepts on a token signed by a node agent. Node"
+              + " agents sign 10-minute tokens, so a value below that rejects every node agent",
           ConfDataType.DurationType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Integer> nodeAgentServerPort =
@@ -1528,7 +1636,13 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           ScopeType.GLOBAL,
           "Read GCP instance templates",
           "Read the instance template configured on a GCP region and carry its settings over to"
-              + " the nodes YBA creates, currently its CMEK disk encryption keys. Requires"
+              + " the nodes YBA creates, currently its CMEK disk encryption keys and its"
+              + " enable-oslogin metadata. With OS Login on, YBA imports its SSH key into the OS"
+              + " Login profile of its GCP principal, and the SSH user (from the universe's Linux"
+              + " version, or the provider if the Linux version does not set one) must be that"
+              + " profile's POSIX username. YBA never removes that key from the profile, so"
+              + " rotating or deleting the access key does not revoke it on OS Login nodes;"
+              + " remove it with gcloud compute os-login ssh-keys remove. Requires"
               + " compute.instanceTemplates.get, which is not needed to pass the template to"
               + " instance creation as a source.",
           ConfDataType.BooleanType,
@@ -1609,6 +1723,15 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           "Allow users to enable or disable connection pooling",
           "If this flag is enabled, user will be able to enable/disable connection pooling on"
               + " universes.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> enablePrimaryRf9 =
+      new ConfKeyInfo<>(
+          "yb.universe.enable_primary_rf_9",
+          ScopeType.GLOBAL,
+          "Enable primary replication factor 9",
+          "When enabled, allows creating universes and increasing primary cluster replication"
+              + " factor to 9.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Duration> xClusterSyncSchedulerInterval =
@@ -2066,6 +2189,37 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + " rollback API",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> allowAddNodeRollback =
+      new ConfKeyInfo<>(
+          "yb.task.allow_add_node_rollback",
+          ScopeType.GLOBAL,
+          "Allow Rollback of Add Node Tasks",
+          "Allow rolling back a failed add-node-to-universe task via the task rollback API."
+              + " Rollback is limited to the window before tserver start / raft join; Kubernetes"
+              + " is out of scope.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> allowResizeNodeRollback =
+      new ConfKeyInfo<>(
+          "yb.task.allow_resize_node_rollback",
+          ScopeType.GLOBAL,
+          "Allow Rollback of Resize Node Tasks",
+          "Allow rolling back a failed resize node task via the task rollback API. Kubernetes"
+              + " and disk-size shrink are out of scope; IOPS/throughput revert during the cloud"
+              + " disk-modify cooldown window is rejected.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> skipResizeNodeRollbackCooldown =
+      new ConfKeyInfo<>(
+          "yb.task.skip_resize_node_rollback_cooldown",
+          ScopeType.GLOBAL,
+          "Skip Cloud Disk-modify Cooldown Check on Resize Node Rollback",
+          "Bypass the cloud disk-modify cooldown gate when submitting or executing a resize node"
+              + " rollback. The cooldown protects against cloud-side rejection of IOPS/throughput"
+              + " reverts; enable only when the operator has independently confirmed the window"
+              + " has expired or the cloud will accept the reverse modify.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Boolean> enableContinuousPlatformBackups =
       new ConfKeyInfo<>(
           "yb.ui.feature_flags.continuous_platform_backups",
@@ -2083,6 +2237,16 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           "Enable AWS signing region for S3 access",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Boolean> enableCrossCloudFederatedIam =
+      new ConfKeyInfo<>(
+          "yb.ui.feature_flags.enable_cross_cloud_federated_iam",
+          ScopeType.GLOBAL,
+          "Enable Cross-Cloud Federated IAM",
+          "Exposes the cross-cloud federated IAM fields on the provider and backup storage"
+              + " configuration pages. Off by default while the feature is in preview; a provider"
+              + " or storage config that already has it set keeps working regardless.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Boolean> enableS3BackupProxy =
       new ConfKeyInfo<>(
           "yb.ui.feature_flags.enable_s3_backup_proxy",
@@ -2380,7 +2544,6 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + " accept the X-AUTH-TP-API-TOKEN service token as full user-request auth.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
-
   public static final ConfKeyInfo<Boolean> showNewUniverseUIToEveryone =
       new ConfKeyInfo<>(
           "yb.ui.enable_new_universe_experience_for_all_users",
@@ -2409,6 +2572,15 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + " configs are unaffected.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Duration> storageConfigValidationTimeout =
+      new ConfKeyInfo<>(
+          "yb.storage_config.validation_timeout",
+          ScopeType.GLOBAL,
+          "Storage config validation timeout",
+          "How long the storage check of a storage config created or validated through the v2 API"
+              + " may take to reach the backup storage before it fails as timed out.",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Duration> taskExecutorShutdownMaxWaitTime =
       new ConfKeyInfo<>(
           "yb.task_executor.shutdown_max_wait_time",
@@ -2416,6 +2588,51 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           "Task Executor Shutdown Max Wait Time",
           "Maximum time to wait for task executor to shutdown gracefully before forcefully"
               + " terminating it",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> createYbStorageDb =
+      new ConfKeyInfo<>(
+          "yb.universe.create_yb_storage_db",
+          ScopeType.GLOBAL,
+          "Create yb_storage database on universe creation",
+          "When enabled, universe creation creates the yb_storage YSQL database used by the amp"
+              + " controller, if it does not already exist.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Boolean> nodeAgentHealthCheckerDisabled =
+      new ConfKeyInfo<>(
+          "yb.node_agent.health_checker.disabled",
+          ScopeType.GLOBAL,
+          "Node Agent Health Checker Disabled",
+          "Node agent checker offloaded to run asynchronously on its own schedule",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> multicloudEnabled =
+      new ConfKeyInfo<>(
+          "yb.multicloud.enabled",
+          ScopeType.GLOBAL,
+          "Enable multi-cloud schema (non-k8s)",
+          "When enabled, all internal logic will use multicloud schema."
+              + "V1 API still pretend to use old schema.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Boolean> conditionalGetEnabled =
+      new ConfKeyInfo<>(
+          "yb.api.conditional_get.enabled",
+          ScopeType.GLOBAL,
+          "HTTP conditional GET (ETag / 304)",
+          "When enabled, eligible single-resource GET endpoints may return 304 Not Modified when"
+              + " the client sends a matching If-None-Match ETag, skipping heavy response"
+              + " construction. When disabled, those endpoints always return a full 200 body.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC, ConfKeyTags.FEATURE_FLAG));
+  public static final ConfKeyInfo<Duration> idempotencyKeyRetention =
+      new ConfKeyInfo<>(
+          "yb.api.idempotency.retention",
+          ScopeType.GLOBAL,
+          "Idempotency key retention",
+          "How long the response of a request sent with an Idempotency-Key header is kept for"
+              + " replay. A retry with the same key after this period runs the operation again.",
           ConfDataType.DurationType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
 }

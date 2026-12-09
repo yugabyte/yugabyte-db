@@ -92,6 +92,13 @@ import {
   ImageBundle
 } from '../../types';
 import { CloudType } from '../../../../../redesign/helpers/dtos';
+import {
+  buildFederationPayload,
+  federationFormValuesFromProvider,
+  CloudAccessHeading,
+  CrossCloudFederatedIamFields,
+  FEDERATED_IAM_VALIDATION
+} from '../components/CrossCloudFederatedIamFields';
 
 interface GCPProviderEditFormProps {
   editProvider: EditProvider;
@@ -123,9 +130,12 @@ export interface GCPProviderEditFormFieldValues {
   version: number;
   vpcSetupType: VPCSetupType;
   ybFirewallTags: string;
-  enableFederatedIam: boolean;
-  federatedIamAudience: string;
-  federatedIamRoleArn: string;
+  federationGcsCredentialFile?: File;
+  federationGcsEnabled?: boolean;
+  federationGcsAudience?: string;
+  federationS3Enabled?: boolean;
+  federationS3RoleArn?: string;
+  federationS3Audience?: string;
 }
 
 const ProviderCredentialType = {
@@ -137,6 +147,7 @@ type ProviderCredentialType = typeof ProviderCredentialType[keyof typeof Provide
 const YB_VPC_NAME_BASE = 'yb-gcp-network';
 
 const VALIDATION_SCHEMA = object().shape({
+  ...FEDERATED_IAM_VALIDATION,
   providerName: string()
     .required('Provider Name is required.')
     .matches(
@@ -380,7 +391,6 @@ export const GCPProviderEditForm = ({
     'editCloudCredentials',
     defaultValues.editCloudCredentials
   );
-  const enableFederatedIam = formMethods.watch('enableFederatedIam');
   const serviceAccountIdentifer = providerConfig.details.cloudInfo.gcp.useHostCredentials
     ? 'YBA Host Instance'
     : providerConfig.details.cloudInfo.gcp.gceApplicationCredentials?.client_email;
@@ -428,6 +438,12 @@ export const GCPProviderEditForm = ({
           </FormField>
           <Box width="100%" display="flex" flexDirection="column" gridGap="32px">
             <FieldGroup heading="Cloud Info">
+              <CloudAccessHeading
+                infoTitle="Access to Google Cloud"
+                infoContent="Choose how YugabyteDB Anywhere authenticates to this Google Cloud project to create and manage universe nodes."
+              >
+                Access to Google Cloud
+              </CloudAccessHeading>
               <FormField>
                 <FieldLabel>Current Service Account</FieldLabel>
                 <YBInput value={serviceAccountIdentifer} disabled={true} fullWidth />
@@ -520,58 +536,6 @@ export const GCPProviderEditForm = ({
                 </>
               )}
               <FormField>
-                <FieldLabel
-                  infoTitle="Federated IAM"
-                  infoContent="Enable S3-on-GCP cross-cloud federated IAM for this provider's DB nodes. When on, provide the AWS role ARN to assume and the GCP web-identity audience."
-                >
-                  Enable Federated IAM
-                </FieldLabel>
-                <YBToggleField
-                  name="enableFederatedIam"
-                  control={formMethods.control}
-                  disabled={getIsFieldDisabled(
-                    ProviderCode.GCP,
-                    'enableFederatedIam',
-                    isFormDisabled,
-                    isProviderInUse
-                  )}
-                />
-              </FormField>
-              {enableFederatedIam && (
-                <>
-                  <FormField>
-                    <FieldLabel>Federated IAM Role ARN</FieldLabel>
-                    <YBInputField
-                      control={formMethods.control}
-                      name="federatedIamRoleArn"
-                      disabled={getIsFieldDisabled(
-                        ProviderCode.GCP,
-                        'federatedIamRoleArn',
-                        isFormDisabled,
-                        isProviderInUse
-                      )}
-                      placeholder="arn:aws:iam::<account>:role/<role>"
-                      fullWidth
-                    />
-                  </FormField>
-                  <FormField>
-                    <FieldLabel>Federated IAM Audience</FieldLabel>
-                    <YBInputField
-                      control={formMethods.control}
-                      name="federatedIamAudience"
-                      disabled={getIsFieldDisabled(
-                        ProviderCode.GCP,
-                        'federatedIamAudience',
-                        isFormDisabled,
-                        isProviderInUse
-                      )}
-                      placeholder="//iam.googleapis.com/projects/.../providers/..."
-                      fullWidth
-                    />
-                  </FormField>
-                </>
-              )}
-              <FormField>
                 <FieldLabel>VPC Setup</FieldLabel>
                 <YBRadioGroupField
                   name="vpcSetupType"
@@ -612,6 +576,11 @@ export const GCPProviderEditForm = ({
                   />
                 </FormField>
               )}
+              <CrossCloudFederatedIamFields
+                control={formMethods.control}
+                isFormDisabled={isFormDisabled}
+                providerCloud="gcp"
+              />
             </FieldGroup>
             <FieldGroup
               heading="Regions"
@@ -904,9 +873,7 @@ const constructDefaultFormValues = (
 ): Partial<GCPProviderEditFormFieldValues> => ({
   dbNodePublicInternetAccess: !providerConfig.details.airGapInstall,
   destVpcId: providerConfig.details.cloudInfo.gcp.destVpcId ?? '',
-  enableFederatedIam: !!providerConfig.details.cloudInfo.gcp.enableFederatedIam,
-  federatedIamAudience: providerConfig.details.cloudInfo.gcp.federatedIamAudience ?? '',
-  federatedIamRoleArn: providerConfig.details.cloudInfo.gcp.federatedIamRoleArn ?? '',
+  ...federationFormValuesFromProvider(providerConfig.details.cloudInfo.gcp, 'gcp'),
   editCloudCredentials: false,
   editSSHKeypair: false,
   ntpServers: providerConfig.details.ntpServers,
@@ -1062,11 +1029,7 @@ const constructProviderPayload = async (
                 })
               }),
           ...(formValues.ybFirewallTags && { ybFirewallTags: formValues.ybFirewallTags }),
-          enableFederatedIam: formValues.enableFederatedIam,
-          ...(formValues.enableFederatedIam && {
-            federatedIamAudience: formValues.federatedIamAudience,
-            federatedIamRoleArn: formValues.federatedIamRoleArn
-          })
+          ...buildFederationPayload(formValues)
         }
       },
       ntpServers: formValues.ntpServers,

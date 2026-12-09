@@ -49,7 +49,6 @@
 
 #include "yb/gutil/ref_counted.h"
 #include "yb/gutil/stringprintf.h"
-#include "yb/gutil/strings/substitute.h"
 
 #include "yb/rpc/rpc_fwd.h"
 
@@ -297,9 +296,8 @@ class Consensus {
   // Returns a copy of the current committed Raft configuration.
   virtual RaftConfigPB CommittedConfig() const = 0;
 
-  // The pending Raft config change operation id, if a config change is currently pending or last
-  // known pending config change operation id received from StartRemoteBootstrapRequestPB request
-  // unless we know it is no longer pending.
+  // The larger of the pending config change op id in the log and the one received with
+  // StartRemoteBootstrapRequestPB, until that one is known to be no longer pending.
   virtual OpId GetPendingConfigOpId() const = 0;
 
   virtual void DumpStatusHtml(std::ostream& out) const = 0;
@@ -403,7 +401,8 @@ YB_DEFINE_ENUM(StateChangeReason,
     (FOLLOWER_NO_OP_COMPLETE)
     (LEADER_CONFIG_CHANGE_COMPLETE)
     (FOLLOWER_CONFIG_CHANGE_COMPLETE)
-    (DELETE_TABLET_CAS_FAILED));
+    (DELETE_TABLET_CAS_FAILED)
+    (TIER_MIGRATION_STATE_CHANGED));
 
 class Consensus::ConsensusFaultHooks {
  public:

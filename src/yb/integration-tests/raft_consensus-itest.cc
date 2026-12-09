@@ -89,6 +89,7 @@
 #include "yb/tserver/tserver_service.proxy.h"
 
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/format.h"
 #include "yb/util/logging.h"
 #include "yb/util/oid_generator.h"
 #include "yb/util/scope_exit.h"
@@ -153,7 +154,6 @@ using server::SetFlagRequestPB;
 using server::SetFlagResponsePB;
 using server::HybridClock;
 using server::ClockPtr;
-using strings::Substitute;
 
 static const int kConsensusRpcTimeoutForTests = 50;
 
@@ -281,13 +281,13 @@ class RaftConsensusITest : public TabletServerIntegrationTestBase {
                       const vector<string>& leader_results,
                       TServerDetails* replica,
                       const vector<string>& replica_results) {
-    string ret = strings::Substitute("Replica results did not match the leaders."
-                                     "\nLeader: $0\nReplica: $1. Results size "
-                                     "L: $2 R: $3",
-                                     leader->ToString(),
-                                     replica->ToString(),
-                                     leader_results.size(),
-                                     replica_results.size());
+    string ret = Format("Replica results did not match the leaders."
+                        "\nLeader: $0\nReplica: $1. Results size "
+                        "L: $2 R: $3",
+                        leader->ToString(),
+                        replica->ToString(),
+                        leader_results.size(),
+                        replica_results.size());
 
     StrAppend(&ret, "Leader Results: \n");
     for (const string& result : leader_results) {
@@ -322,7 +322,7 @@ class RaftConsensusITest : public TabletServerIntegrationTestBase {
         auto* const req = op->mutable_request();
         QLAddInt32HashValue(req, j);
         table.AddInt32ColumnValue(req, "int_val", j * 2);
-        table.AddStringColumnValue(req, "string_val", StringPrintf("hello %d", j));
+        table.AddStringColumnValue(req, "string_val", Format("hello $0", j));
         session->Apply(op);
       }
 
@@ -382,6 +382,11 @@ class RaftConsensusITest : public TabletServerIntegrationTestBase {
   // Thread which loops until '*finish' becomes true, trying to insert a row
   // on the given tablet server identified by 'replica_idx'.
   void StubbornlyWriteSameRowThread(int replica_idx, const AtomicBool* finish);
+
+  // Starts a cluster whose tservers use the given election timeout jitter, then repeatedly kills
+  // the tablet leader under writes and counts the failovers slower than max_failover_time.
+  void CountSlowFailovers(
+      double max_jitter_fraction, MonoDelta max_failover_time, int* slow_failovers);
 
   // Stops the current leader of the configuration, runs leader election and then brings it back.
   // Before stopping the leader this pauses all follower nodes in regular intervals so that
@@ -523,6 +528,8 @@ void RaftConsensusITest::AddFlagsForLogRolls(vector<string>* extra_tserver_flags
   extra_tserver_flags->push_back("--xcluster_checkpoint_max_staleness_secs=0");
   extra_tserver_flags->push_back("--maintenance_manager_polling_interval_ms=100");
   extra_tserver_flags->push_back("--db_write_buffer_size=100000");
+  // Retryable request records hold the WAL for the client timeout (60 s) after the workload stops.
+  extra_tserver_flags->push_back("--retryable_request_timeout_secs=5");
 }
 
 // Test that we can retrieve the permanent uuid of a server running
@@ -627,7 +634,7 @@ TEST_F(RaftConsensusITest, MultiThreadedMutateAndInsertThroughConsensus) {
   int num_threads = FLAGS_num_client_threads;
   for (int i = 0; i < num_threads; i++) {
     scoped_refptr<yb::Thread> new_thread;
-    CHECK_OK(yb::Thread::Create("test", strings::Substitute("ts-test$0", i),
+    CHECK_OK(yb::Thread::Create("test", Format("ts-test$0", i),
                                   &RaftConsensusITest::InsertTestRowsRemoteThread,
                                   this, i * FLAGS_client_inserts_per_thread,
                                   FLAGS_client_inserts_per_thread,
@@ -638,7 +645,7 @@ TEST_F(RaftConsensusITest, MultiThreadedMutateAndInsertThroughConsensus) {
   }
   for (int i = 0; i < FLAGS_num_replicas; i++) {
     scoped_refptr<yb::Thread> new_thread;
-    CHECK_OK(yb::Thread::Create("test", strings::Substitute("chaos-test$0", i),
+    CHECK_OK(yb::Thread::Create("test", Format("chaos-test$0", i),
                                   &RaftConsensusITest::DelayInjectorThread,
                                   this, cluster_->tablet_server(i),
                                   kConsensusRpcTimeoutForTests,
@@ -1773,10 +1780,10 @@ TEST_F(RaftConsensusITest, MultiThreadedInsertWithFailovers) {
 
   OverrideFlagForSlowTests(
       "client_inserts_per_thread",
-      strings::Substitute("$0", (FLAGS_client_inserts_per_thread * 100)));
+      Format("$0", (FLAGS_client_inserts_per_thread * 100)));
   OverrideFlagForSlowTests(
       "client_num_batches_per_thread",
-      strings::Substitute("$0", (FLAGS_client_num_batches_per_thread * 100)));
+      Format("$0", (FLAGS_client_num_batches_per_thread * 100)));
 
   int num_threads = FLAGS_num_client_threads;
   int64_t total_num_rows = num_threads * FLAGS_client_inserts_per_thread;
@@ -1790,7 +1797,7 @@ TEST_F(RaftConsensusITest, MultiThreadedInsertWithFailovers) {
 
   for (int i = 0; i < num_threads; i++) {
     scoped_refptr<yb::Thread> new_thread;
-    CHECK_OK(yb::Thread::Create("test", strings::Substitute("ts-test$0", i),
+    CHECK_OK(yb::Thread::Create("test", Format("ts-test$0", i),
                                   &RaftConsensusITest::InsertTestRowsRemoteThread,
                                   this, i * FLAGS_client_inserts_per_thread,
                                   FLAGS_client_inserts_per_thread,
@@ -1832,8 +1839,8 @@ TEST_F(RaftConsensusITest, TestAutomaticLeaderElection) {
   const int kFinalNumReplicas = FLAGS_num_replicas / 2 + 1;
 
   for (int leaders_killed = 0; leaders_killed < kFinalNumReplicas; leaders_killed++) {
-    LOG(INFO) << Substitute("Writing data to leader of $0-node config ($1 alive)...",
-                            FLAGS_num_replicas, FLAGS_num_replicas - leaders_killed);
+    LOG(INFO) << Format("Writing data to leader of $0-node config ($1 alive)...",
+                        FLAGS_num_replicas, FLAGS_num_replicas - leaders_killed);
 
     ASSERT_NO_FATALS(InsertTestRowsRemoteThread(
         leaders_killed * FLAGS_client_inserts_per_thread,
@@ -1869,6 +1876,134 @@ TEST_F(RaftConsensusITest, TestAutomaticLeaderElectionOneReplica) {
 
   TServerDetails* leader;
   ASSERT_OK(GetLeaderReplicaWithRetries(tablet_id_, &leader));
+}
+
+namespace {
+
+constexpr int kFailoverTestHeartbeatMs = NonTsanVsTsan(500, 1000);
+constexpr int kFailoverTestMissedHeartbeatPeriods = 6;
+constexpr int kFailoverTestMinElectionTimeoutMs =
+    kFailoverTestHeartbeatMs * kFailoverTestMissedHeartbeatPeriods;
+// A slow failover is rare but not impossible: both followers' random timeouts can still land within
+// an RPC hop of each other. Without the jitter most kills were slow, so allowing a third of the
+// iterations keeps both false failures and missed regressions rare.
+constexpr int kFailoverTestIterations = 10;
+constexpr int kFailoverTestMaxSlowFailovers = 3;
+
+} // namespace
+
+void RaftConsensusITest::CountSlowFailovers(
+    double max_jitter_fraction, MonoDelta max_failover_time, int* slow_failovers) {
+  // Successful writes to wait for before each kill.
+  constexpr int64_t kMinWrites = 10;
+
+  ASSERT_NO_FATALS(BuildAndStart(
+      {
+        Format("--raft_heartbeat_interval_ms=$0", kFailoverTestHeartbeatMs),
+        Format("--leader_failure_max_missed_heartbeat_periods=$0",
+               kFailoverTestMissedHeartbeatPeriods),
+        Format("--leader_failure_detection_max_jitter_fraction=$0", max_jitter_fraction),
+        // The scenario needs writes in flight; don't let a nearly full test host reject them.
+        "--reject_writes_min_disk_space_pct=0",
+      },
+      {"--enable_load_balancing=false"}));
+
+  std::atomic<int64_t> successful_writes{0};
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([this, &stop = thread_holder.stop_flag(), &successful_writes] {
+    client::TableHandle table;
+    ASSERT_OK(table.Open(kTableName, client_.get()));
+    auto session = client_->NewSession(5s);
+    for (int32_t key = 0; !stop.load(std::memory_order_acquire); ++key) {
+      auto op = table.NewWriteOp(session->arena(), QLWriteRequestPB::QL_STMT_INSERT);
+      auto* const req = op->mutable_request();
+      QLAddInt32HashValue(req, key);
+      table.AddInt32ColumnValue(req, "int_val", key);
+      table.AddStringColumnValue(req, "string_val", "v");
+      session->Apply(op);
+      // Writes fail while there is no leader; keep going.
+      const auto status = session->TEST_Flush();
+      if (status.ok()) {
+        successful_writes.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        YB_LOG_EVERY_N_SECS(WARNING, 1) << "Write failed: " << status;
+      }
+    }
+  });
+
+  *slow_failovers = 0;
+  for (int i = 0; i < kFailoverTestIterations; ++i) {
+    SCOPED_TRACE(Format("Iteration $0", i));
+    TServerDetails* leader;
+    ASSERT_OK(GetLeaderReplicaWithRetries(tablet_id_, &leader));
+    vector<TServerDetails*> followers;
+    GetOnlyLiveFollowerReplicas(tablet_id_, &followers);
+    ASSERT_EQ(followers.size(), static_cast<size_t>(FLAGS_num_replicas - 1));
+    // Kill the leader only while writes are flowing, so that the followers' failure detectors are
+    // snoozed by the same requests.
+    const auto writes_before = successful_writes.load(std::memory_order_relaxed);
+    ASSERT_OK(WaitFor([&] {
+      return successful_writes.load(std::memory_order_relaxed) >= writes_before + kMinWrites;
+    }, 30s, "Writes in flight before killing the leader"));
+
+    // Shutdown() SIGKILLs the leader right away, so timing from before the call can only
+    // overstate the failover.
+    const auto kill_time = MonoTime::Now();
+    auto* leader_ets = cluster_->tablet_server_by_uuid(leader->uuid());
+    leader_ets->Shutdown();
+
+    TServerDetails* new_leader = nullptr;
+    ASSERT_OK(WaitFor([&]() -> Result<bool> {
+      for (auto* follower : followers) {
+        consensus::ConsensusStatePB cstate;
+        if (itest::GetConsensusState(
+                follower, tablet_id_, consensus::CONSENSUS_CONFIG_ACTIVE, 500ms, &cstate).ok() &&
+            cstate.leader_uuid() == follower->uuid()) {
+          new_leader = follower;
+          return true;
+        }
+      }
+      return false;
+    }, 60s, "New leader elected", 20ms, 1.0));
+    const auto failover_time = MonoTime::Now() - kill_time;
+
+    LOG(INFO) << "Iteration " << i << ": failover from " << leader->uuid() << " to "
+              << new_leader->uuid() << " took " << failover_time;
+    if (failover_time > max_failover_time) {
+      ++*slow_failovers;
+      LOG(WARNING) << "Slow failover: " << failover_time << " > " << max_failover_time;
+    }
+
+    // Start the next iteration with every replica caught up to the new leader. Writes keep the
+    // leader's index moving, so wait for each replica to reach it rather than for all to agree.
+    ASSERT_OK(leader_ets->Restart());
+    const auto leader_index = ASSERT_RESULT(GetLastOpIdForReplica(
+        tablet_id_, new_leader, consensus::RECEIVED_OPID, 10s)).index;
+    for (const auto& entry : tablet_servers_) {
+      auto* const ts = entry.second.get();
+      ASSERT_OK(WaitFor([&]() -> Result<bool> {
+        auto op_id = GetLastOpIdForReplica(tablet_id_, ts, consensus::RECEIVED_OPID, 500ms);
+        return op_id.ok() && op_id->index >= leader_index;
+      }, 60s, Format("Replica $0 caught up to index $1", ts->uuid(), leader_index)));
+    }
+  }
+
+  thread_holder.Stop();
+}
+
+// Kills the leader of a tablet that is taking writes and checks how long a follower takes to
+// become leader. A failover should take one randomized election timeout, which the bound allows
+// with half a minimum election timeout of slack; a second full election timeout, which a split
+// vote used to cost, exceeds it.
+TEST_F(RaftConsensusITest, FailoverTimeAfterLeaderKill) {
+  constexpr double kMaxJitterFraction = 0.25;
+  const auto max_failover_time = MonoDelta::FromMilliseconds(
+      kFailoverTestMinElectionTimeoutMs + kFailoverTestHeartbeatMs * kMaxJitterFraction +
+      kFailoverTestMinElectionTimeoutMs / 2);
+  int slow_failovers = 0;
+  ASSERT_NO_FATALS(CountSlowFailovers(kMaxJitterFraction, max_failover_time, &slow_failovers));
+  ASSERT_LE(slow_failovers, kFailoverTestMaxSlowFailovers)
+      << "Failovers slower than " << max_failover_time << " out of " << kFailoverTestIterations;
 }
 
 void RaftConsensusITest::StubbornlyWriteSameRowThread(int replica_idx, const AtomicBool* finish) {
@@ -1920,7 +2055,7 @@ TEST_F(RaftConsensusITest, VerifyTransactionOrder) {
   AtomicBool finish(false);
   for (int i = 0; i < FLAGS_num_tablet_servers; i++) {
     scoped_refptr<yb::Thread> new_thread;
-    CHECK_OK(yb::Thread::Create("test", strings::Substitute("ts-test$0", i),
+    CHECK_OK(yb::Thread::Create("test", Format("ts-test$0", i),
                                   &RaftConsensusITest::StubbornlyWriteSameRowThread,
                                   this, i, &finish, &new_thread));
     threads_.push_back(new_thread);
@@ -1946,7 +2081,7 @@ void RaftConsensusITest::AddOp(const OpId& id, consensus::LWConsensusRequestPB* 
   msg->set_op_type(consensus::WRITE_OP);
   auto* write_req = msg->mutable_write();
   int32_t key = static_cast<int32_t>(id.index * 10000 + id.term);
-  string str_val = Substitute("term: $0 index: $1", id.term, id.index);
+  string str_val = Format("term: $0 index: $1", id.term, id.index);
   AddKVToPB(key, key + 10, str_val, write_req->mutable_write_batch());
 }
 
@@ -2135,8 +2270,8 @@ TEST_F(RaftConsensusITest, TestReplicaBehaviorViaRPC) {
     vector<string> results;
     ASSERT_NO_FATALS(WaitForRowCount(replica_ts->tserver_proxy.get(), 5, &results));
     SCOPED_TRACE(results);
-    ASSERT_STR_CONTAINS(results[3], Substitute("term: $0 index: 5", leader_term));
-    ASSERT_STR_CONTAINS(results[4], Substitute("term: $0 index: 6", leader_term));
+    ASSERT_STR_CONTAINS(results[3], Format("term: $0 index: 5", leader_term));
+    ASSERT_STR_CONTAINS(results[4], Format("term: $0 index: 6", leader_term));
   }
 }
 
@@ -2372,7 +2507,7 @@ void RaftConsensusITest::AssertMajorityRequiredForElectionsAndWrites(
 
   // And a write should also succeed.
   ASSERT_OK(WriteSimpleTestRow(initial_leader, tablet_id_,
-                               kTestRowKey, kTestRowIntVal, Substitute("qsz=$0", config_size),
+                               kTestRowKey, kTestRowIntVal, Format("qsz=$0", config_size),
                                MonoDelta::FromSeconds(10)));
 }
 
@@ -2724,7 +2859,7 @@ void DoWriteTestRows(const TServerDetails* leader_tserver,
     int cur_row_key = ++*row_key;
     Status write_status = WriteSimpleTestRow(
         leader_tserver, tablet_id, cur_row_key, cur_row_key,
-        Substitute("key=$0", cur_row_key), write_timeout);
+        Format("key=$0", cur_row_key), write_timeout);
     if (!write_status.IsLeaderHasNoLease() &&
         !write_status.IsLeaderNotReadyToServe()) {
       // Temporary failures to write because of not having a valid leader lease are OK. We don't
@@ -2775,7 +2910,7 @@ TEST_F(RaftConsensusITest, TestConfigChangeUnderLoad) {
     int num_threads = FLAGS_num_client_threads;
     for (int i = 0; i < num_threads; i++) {
       scoped_refptr<Thread> thread;
-      ASSERT_OK(Thread::Create(CURRENT_TEST_NAME(), Substitute("row-writer-$0", i),
+      ASSERT_OK(Thread::Create(CURRENT_TEST_NAME(), Format("row-writer-$0", i),
           &DoWriteTestRows,
           leader_tserver,
           tablet_id_,
@@ -3134,6 +3269,77 @@ TEST_F(RaftConsensusITest, TestSlowLeader) {
   SleepFor(MonoDelta::FromSeconds(60));
 }
 
+// With nothing queued behind a write, the leader defers the commit-index-only UpdateConsensus, so
+// followers learn the new commit index only once the deferral fires.
+TEST_F(RaftConsensusITest, CommitIndexOnlyUpdateIsDeferred) {
+  const MonoDelta kTimeout = 30s;
+  constexpr int kDelayMs = 1000;
+  ASSERT_NO_FATALS(BuildAndStart({
+      "--raft_heartbeat_interval_ms=1500"s,
+      Format("--raft_deferred_update_delay_ms=$0", kDelayMs)}));
+
+  TServerDetails* leader = nullptr;
+  ASSERT_OK(GetLeaderReplicaWithRetries(tablet_id_, &leader));
+  // Start from a quiet tablet: with other ops still replicating, the commit index rides on them
+  // and is not deferred.
+  ASSERT_OK(WriteSimpleTestRow(leader, tablet_id_, 0, 0, "a", kTimeout));
+  ASSERT_OK(WaitForServersToAgree(kTimeout, tablet_servers_, tablet_id_, /* minimum_index= */ 1));
+  SleepFor(MonoDelta::FromMilliseconds(2 * kDelayMs));
+
+  ASSERT_OK(WriteSimpleTestRow(leader, tablet_id_, 1, 1, "a", kTimeout));
+  const auto committed = ASSERT_RESULT(GetLastOpIdForReplica(
+      tablet_id_, leader, consensus::COMMITTED_OPID, kTimeout)).index;
+
+  std::vector<TServerDetails*> followers;
+  for (auto* ts : TServerDetailsVector(tablet_servers_)) {
+    if (ts->uuid() != leader->uuid()) {
+      followers.push_back(ts);
+    }
+  }
+  // The follower whose ack formed the majority learns the commit index only through the deferral.
+  // A follower that acks after the commit gets it right away through more_pending.
+  int lagging_followers = 0;
+  for (auto* follower : followers) {
+    const auto follower_committed = ASSERT_RESULT(GetLastOpIdForReplica(
+        tablet_id_, follower, consensus::COMMITTED_OPID, kTimeout)).index;
+    if (follower_committed < committed) {
+      ++lagging_followers;
+    }
+  }
+  ASSERT_GE(lagging_followers, 1);
+
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    for (auto* follower : followers) {
+      const auto follower_committed = VERIFY_RESULT(GetLastOpIdForReplica(
+          tablet_id_, follower, consensus::COMMITTED_OPID, kTimeout)).index;
+      if (follower_committed < committed) {
+        return false;
+      }
+    }
+    return true;
+  }, 2ms * kDelayMs * kTimeMultiplier, "Followers learn the commit index"));
+}
+
+// A write that arrives while a commit-index-only update is deferred goes out immediately and
+// carries the commit index itself; it must never wait for the deferral to fire.
+TEST_F(RaftConsensusITest, WritesDoNotWaitForDeferredCommitIndexUpdate) {
+  const MonoDelta kTimeout = 30s;
+  constexpr int kDelayMs = 1000;
+  constexpr int kNumWrites = 10;
+  ASSERT_NO_FATALS(BuildAndStart({
+      "--raft_heartbeat_interval_ms=1500"s,
+      Format("--raft_deferred_update_delay_ms=$0", kDelayMs)}));
+
+  TServerDetails* leader = nullptr;
+  ASSERT_OK(GetLeaderReplicaWithRetries(tablet_id_, &leader));
+  for (int i = 0; i != kNumWrites; ++i) {
+    const auto start = MonoTime::Now();
+    ASSERT_OK(WriteSimpleTestRow(leader, tablet_id_, i, i, "a", kTimeout));
+    // Waiting on the deferral would cost kDelayMs.
+    ASSERT_LT(MonoTime::Now() - start, MonoDelta::FromMilliseconds(kDelayMs)) << "write " << i;
+  }
+}
+
 // Run a regular workload with one follower that's writing to its WAL slowly.
 TEST_F(RaftConsensusITest, TestSlowFollower) {
   if (!AllowSlowTests()) return;
@@ -3439,9 +3645,9 @@ TEST_F(RaftConsensusITest, DisruptiveServerAndSlowWAL) {
   const auto kHeartbeatIntervalMs = 200;
   const auto kMaxMissedHeartbeatPeriods = 3;
   const vector<string> ts_flags {
-    Substitute("--raft_heartbeat_interval_ms=$0", kHeartbeatIntervalMs),
-    Substitute("--leader_failure_max_missed_heartbeat_periods=$0",
-               kMaxMissedHeartbeatPeriods),
+    Format("--raft_heartbeat_interval_ms=$0", kHeartbeatIntervalMs),
+    Format("--leader_failure_max_missed_heartbeat_periods=$0",
+           kMaxMissedHeartbeatPeriods),
   };
   NO_FATALS(BuildAndStart(ts_flags));
 
@@ -3808,8 +4014,12 @@ TEST_F(RaftConsensusITest, GetSafeTimeBeforeNoOpReplicated) {
   ASSERT_NO_FATALS(WaitForRowCount(
       tablet_servers_[leader->uuid()]->tserver_proxy.get(), 2, &results));
 
-  // Reject update consensus requests on other_follower.
+  // Reject update consensus requests on other_follower. It must already know that both rows are
+  // committed: as the next leader it skips the NO_OP and so cannot commit them itself, and the
+  // commit-index-only update for the second row may still be deferred.
   const auto other_follower = cluster_->tablet_server(other_follower_idx);
+  ASSERT_OK(WaitUntilCommittedOpIdIndexIs(
+      3, tablet_servers_[other_follower->uuid()].get(), tablet_id_, kTimeout));
   ASSERT_OK(
       cluster_->SetFlag(other_follower, "TEST_follower_reject_update_consensus_requests", "true"));
 
@@ -3869,8 +4079,11 @@ TEST_F(RaftConsensusITest, OldLeaderLeaseTooOldOnNewLeader) {
   ASSERT_OK(WaitForServersToAgree(MonoDelta::FromSeconds(10), tablet_servers_,
                                   tablet_id_, 2));
 
-  // Pause one follower, and wait until the old leader lease on it is expired.
+  // Pause one follower, and wait until the old leader lease on it is expired. It must already know
+  // index 2 is committed: the commit-index-only update may still be deferred.
   const auto follower = cluster_->tablet_server(follower_idx);
+  ASSERT_OK(WaitUntilCommittedOpIdIndexIs(
+      2, tablet_servers_[follower->uuid()].get(), tablet_id_, MonoDelta::FromSeconds(10)));
   ASSERT_OK(
       cluster_->SetFlag(follower, "TEST_follower_reject_update_consensus_requests", "true"));
   ASSERT_OK(follower->Pause());

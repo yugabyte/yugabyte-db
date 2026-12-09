@@ -100,10 +100,18 @@ TAG_FLAG(raft_heartbeat_interval_ms, advanced);
 
 DEFINE_UNKNOWN_double(leader_failure_max_missed_heartbeat_periods, 6.0,
               "Maximum heartbeat periods that the leader can fail to heartbeat in before we "
-              "consider the leader to be failed. The total failure timeout in milliseconds is "
-              "raft_heartbeat_interval_ms times leader_failure_max_missed_heartbeat_periods. "
-              "The value passed to this flag may be fractional.");
+              "consider the leader to be failed. The minimum failure timeout in milliseconds is "
+              "raft_heartbeat_interval_ms times leader_failure_max_missed_heartbeat_periods; each "
+              "follower adds a random delay of up to leader_failure_detection_max_jitter_fraction "
+              "times raft_heartbeat_interval_ms. The value passed to this flag may be fractional.");
 TAG_FLAG(leader_failure_max_missed_heartbeat_periods, advanced);
+
+DEFINE_RUNTIME_double(leader_failure_detection_max_jitter_fraction, 0.25,
+    "Maximum random delay a follower adds to the leader failure timeout, as a fraction of "
+    "raft_heartbeat_interval_ms. Spreads out the followers' elections after the leader fails, so "
+    "that their votes don't split. 0 disables the jitter.");
+TAG_FLAG(leader_failure_detection_max_jitter_fraction, advanced);
+DEFINE_validator(leader_failure_detection_max_jitter_fraction, FLAG_GE_VALUE_VALIDATOR(0.0));
 
 DEFINE_UNKNOWN_int32(leader_failure_exp_backoff_max_delta_ms, 20 * 1000,
              "Maximum time to sleep in between leader election retries, in addition to the "
@@ -146,6 +154,21 @@ DEFINE_test_flag(bool, follower_pause_update_consensus_requests, false,
 DEFINE_test_flag(int32, delay_update_consensus_requests_ms, 0,
     "Delay execution of UpdateConsensus() requests for specified amount of milliseconds during "
     "tests");
+
+DEFINE_test_flag(int32, delay_before_added_to_leader_ms, 0,
+    "Delay a leader round before NotifyAddedToLeader, i.e. before its hybrid time is assigned.");
+
+DEFINE_RUNTIME_uint32(raft_deferred_update_delay_ms, 5,
+    "Defer an UpdateConsensus that would carry nothing a client waits on by this many "
+    "milliseconds, so that a write arriving within the window carries it instead of queueing "
+    "behind that RPC. Covers commit-index-only updates, and with raft_defer_applying_replication "
+    "/ raft_defer_applied_in_all_involved_tablets, batches holding only a transaction's APPLYING "
+    "/ APPLIED_IN_ALL_INVOLVED_TABLETS records; those delay applying the transaction's intents / "
+    "removing its status record by up to the same amount. 0 disables. Must not exceed "
+    "raft_heartbeat_interval_ms, which already bounds how long an idle follower waits.");
+
+DEFINE_validator(raft_deferred_update_delay_ms,
+    FLAG_LE_FLAG_VALIDATOR(raft_heartbeat_interval_ms));
 
 DEFINE_test_flag(string, delay_update_consensus_before_mark_committed_tablet_id, "",
     "If non-empty, delay UpdateConsensus before MarkOperationsAsCommitted for this tablet id.");
@@ -231,7 +254,8 @@ DEFINE_validator(raft_heartbeat_interval_ms,
     FLAG_DELAYED_COND_VALIDATOR(
         _value < FINAL_FLAG_VALUE(leader_lease_duration_ms),
         yb::Format("Must be strictly less than leader_lease_duration_ms: $0",
-            FINAL_FLAG_VALUE(leader_lease_duration_ms))));
+            FINAL_FLAG_VALUE(leader_lease_duration_ms))),
+    FLAG_GE_FLAG_VALIDATOR(raft_deferred_update_delay_ms));
 
 DEFINE_UNKNOWN_int32(ht_lease_duration_ms, 2000,
              "Hybrid time leader lease duration. A leader keeps establishing a new lease or "
@@ -308,7 +332,6 @@ using std::shared_ptr;
 using std::string;
 using std::unique_ptr;
 using std::weak_ptr;
-using strings::Substitute;
 using tserver::TabletServerErrorPB;
 
 namespace {
@@ -472,6 +495,8 @@ RaftConsensus::RaftConsensus(
       withhold_votes_until_(MonoTime::Min()),
       step_down_check_tracker_(
           "step_down_check_tracker", &peer_proxy_factory_->messenger()->scheduler()),
+      deferred_signal_tracker_(
+          "deferred_signal_tracker", &peer_proxy_factory_->messenger()->scheduler()),
       mark_dirty_clbk_(std::move(mark_dirty_clbk)),
       deprecated_follower_memory_pressure_rejections_(
           tablet_metric_entity->FindOrCreateMetric<Counter>(
@@ -669,6 +694,21 @@ Status RaftConsensus::DoStartElection(const LeaderElectionData& data, PreElected
           election_name, state_->GetActiveConfigUnlocked());
     }
 
+    if (state_->context()->ShouldRelinquishLeadership()) {
+      // Handled as a lost election so that a replica that keeps failing to elect itself backs off
+      // as it would after losing, and the originator of a leader transfer to it learns that it
+      // lost.  A queued transfer is dropped so that it does not retrigger on every update.
+      state_->ClearPendingElectionOpIdUnlocked();
+      failed_elections_since_stable_leader_.fetch_add(1, std::memory_order_acq_rel);
+      SnoozeFailureDetector(DO_NOT_LOG, LeaderElectionExpBackoffDeltaUnlocked());
+      lock.unlock();
+      YB_LOG_WITH_PREFIX_EVERY_N_SECS(INFO, 30)
+          << "Not starting " << election_name << ": this replica must not seek leadership "
+          << "(no xCluster-guarded information lease)";
+      NotifyOriginatorAboutLostElection(data.originator_uuid);
+      return Status::OK();
+    }
+
     // Default is to start the election now. But if we are starting a pending election, see if
     // there is an op id pending upon indeed and if it has been committed to the log. The op id
     // could have been cleared if the pending election has already been started or another peer
@@ -788,8 +828,8 @@ Status RaftConsensus::WaitUntilLeaderForTests(const MonoDelta& timeout) {
     SleepFor(MonoDelta::FromMilliseconds(10));
   }
 
-  return STATUS(TimedOut, Substitute("Peer $0 is not leader of tablet $1 after $2. Role: $3",
-                                     peer_uuid(), tablet_id(), timeout.ToString(), role()));
+  return STATUS(TimedOut, Format("Peer $0 is not leader of tablet $1 after $2. Role: $3",
+                                 peer_uuid(), tablet_id(), timeout.ToString(), role()));
 }
 
 Status RaftConsensus::CheckNoLiveServersInTransitionUnlocked() {
@@ -870,6 +910,12 @@ void RaftConsensus::CheckDelayedStepDown(const Status& status) {
 }
 
 Status RaftConsensus::StepDown(const LeaderStepDownRequestPB* req, LeaderStepDownResponsePB* resp) {
+  return StepDown(req, resp, IgnorePeersInTransition::kFalse);
+}
+
+Status RaftConsensus::StepDown(
+    const LeaderStepDownRequestPB* req, LeaderStepDownResponsePB* resp,
+    IgnorePeersInTransition ignore_peers_in_transition) {
   TRACE_EVENT0("consensus", "RaftConsensus::StepDown");
   ReplicaState::UniqueLock lock;
   RETURN_NOT_OK(state_->LockForConfigChange(&lock));
@@ -898,10 +944,13 @@ Status RaftConsensus::StepDown(const LeaderStepDownRequestPB* req, LeaderStepDow
   // the WAL anchors, and a successor may have GCed those segments. A lost transitioning peer does
   // not block; promotion is leader-driven (#29795).
   if (auto s = CheckNoLiveServersInTransitionUnlocked(); !s.ok()) {
-    LOG_WITH_PREFIX(INFO) << s;
-    resp->mutable_error()->set_code(TabletServerErrorPB::LEADER_NOT_READY_TO_STEP_DOWN);
-    StatusToPB(s, resp->mutable_error()->mutable_status());
-    return Status::OK();
+    if (!ignore_peers_in_transition) {
+      LOG_WITH_PREFIX(INFO) << s;
+      resp->mutable_error()->set_code(TabletServerErrorPB::LEADER_NOT_READY_TO_STEP_DOWN);
+      StatusToPB(s, resp->mutable_error()->mutable_status());
+      return Status::OK();
+    }
+    LOG_WITH_PREFIX(INFO) << "Stepping down anyway since ignore_peers_in_transition is set: " << s;
   }
 
   std::string new_leader_uuid;
@@ -1164,6 +1213,10 @@ Status RaftConsensus::BecomeLeaderUnlocked() {
 
   queue_->RegisterObserver(this);
 
+  // An index armed in an earlier term may have been truncated and reused; it must not match a
+  // new op and make UpdateMajorityReplicated skip its signal.
+  deferred_signal_op_index_.store(0, std::memory_order_release);
+
   // Refresh queue and peers before initiating NO_OP.
   RefreshConsensusQueueAndPeersUnlocked();
 
@@ -1240,6 +1293,8 @@ Status RaftConsensus::BecomeReplicaUnlocked(
   // we're stepping down.
   queue_->SetNonLeaderMode();
 
+  deferred_signal_tracker_.Abort();
+
   peer_manager_->Close();
 
   // TODO: https://github.com/yugabyte/yugabyte-db/issues/5522. Add unit tests for this metric.
@@ -1277,6 +1332,9 @@ Status RaftConsensus::ReplicateBatch(const ConsensusRounds& rounds) {
 Status RaftConsensus::DoReplicateBatch(const ConsensusRounds& rounds, size_t* processed_rounds) {
   RETURN_NOT_OK(ExecuteHook(PRE_REPLICATE));
   TEST_PAUSE_IF_FLAG(TEST_pause_before_replicate_batch);
+  const auto deferred_update_delay_ms = FLAGS_raft_deferred_update_delay_ms;
+  bool defer_signal = false;
+  bool schedule_deferred_signal = false;
   {
     ReplicaState::UniqueLock lock;
 #ifndef NDEBUG
@@ -1297,9 +1355,30 @@ Status RaftConsensus::DoReplicateBatch(const ConsensusRounds& rounds, size_t* pr
       RETURN_NOT_OK(round->CheckBoundTerm(current_term));
     }
     RETURN_NOT_OK(AppendNewRoundsToQueueUnlocked(rounds, processed_rounds));
+
+    defer_signal =
+        deferred_update_delay_ms > 0 && state_->GetActiveConfigUnlocked().peers_size() > 1 &&
+        std::all_of(rounds.begin(), rounds.end(), [](const auto& round) {
+          return round->replication_deferrable();
+        });
+    if (defer_signal) {
+      deferred_signal_op_index_.store(
+          state_->GetLastReceivedOpIdUnlocked().index, std::memory_order_release);
+      schedule_deferred_signal = !deferred_signal_armed_.exchange(true, std::memory_order_acq_rel);
+    }
   }
 
-  peer_manager_->SignalRequest(RequestTriggerMode::kNonEmptyOnly);
+  if (defer_signal) {
+    // Shares the commit-index deferral's task: the request it sends carries the commit index as
+    // well as the queued ops. An already-armed task covers this batch too.
+    if (schedule_deferred_signal) {
+      deferred_signal_tracker_.Schedule(
+          std::bind(&RaftConsensus::SignalDeferredRequest, this, _1),
+          1ms * deferred_update_delay_ms);
+    }
+  } else {
+    peer_manager_->SignalRequest(RequestTriggerMode::kNonEmptyOnly);
+  }
   RETURN_NOT_OK(ExecuteHook(POST_REPLICATE));
   return Status::OK();
 }
@@ -1309,8 +1388,8 @@ Status RaftConsensus::AppendNewRoundToQueueUnlocked(const scoped_refptr<Consensu
   return AppendNewRoundsToQueueUnlocked({ round }, &processed_rounds);
 }
 
-Status RaftConsensus::CheckLeasesUnlocked(const ConsensusRoundPtr& round) {
-  auto op_type = round->replicate_msg()->op_type();
+Status RaftConsensus::CheckLeasesUnlocked(const LWReplicateMsg& replicate_msg) {
+  auto op_type = replicate_msg.op_type();
   // When we do not have a hybrid time leader lease we allow 2 operation types to be added to RAFT.
   // NO_OP - because even empty heartbeat messages could be used to obtain the lease.
   // CHANGE_CONFIG_OP - because we should be able to update consensus even w/o lease.
@@ -1320,7 +1399,7 @@ Status RaftConsensus::CheckLeasesUnlocked(const ConsensusRoundPtr& round) {
   }
 
   auto lease_status = state_->GetHybridTimeLeaseStatusAtUnlocked(
-      HybridTime(round->replicate_msg()->hybrid_time()).GetPhysicalValueMicros());
+      HybridTime(replicate_msg.hybrid_time()).GetPhysicalValueMicros());
   static_assert(LeaderLeaseStatus_ARRAYSIZE == 3, "Please update logic below to adapt new state");
   if (lease_status == LeaderLeaseStatus::OLD_LEADER_MAY_HAVE_LEASE) {
     return STATUS_FORMAT(LeaderHasNoLease,
@@ -1380,24 +1459,13 @@ Status RaftConsensus::AppendNewRoundsToQueueUnlocked(
   return status;
 }
 
-Status RaftConsensus::CheckWriteFenceUnlocked(const ConsensusRoundPtr& round) {
-  const auto& msg = *round->replicate_msg();
-  if (msg.op_type() != OperationType::WRITE_OP) {
-    return Status::OK();
-  }
-  const auto fence = HybridTime::FromPB(msg.write().ignore_after_hybrid_time());
-  if (!fence) {
-    return Status::OK();
-  }
-  // clock_, not the op's own hybrid time, which AddLeaderPending has not assigned yet. Nor
-  // state_->Clock(), which is the coarse clock and not in the fence's time domain.
-  const auto now = clock_->Now();
-  if (fence > now) {
-    return Status::OK();
-  }
-  return STATUS_EC_FORMAT(
-      Expired, tserver::TabletServerError(TabletServerErrorPB::WRITE_FENCE_EXPIRED),
-      "Write is fenced: ignore_after_hybrid_time $0 is not after $1", fence, now);
+void RaftConsensus::RejectRoundUnlocked(const ConsensusRoundPtr& round, const Status& status) {
+  // Rejection goes through ReplicaState to undo the retryable-request registration. The driver
+  // still holds the op id, so its failure path also removes the op from MVCC.
+  RollbackIdAndDeleteOpId(round->replicate_msg(), /* should_exists = */ false);
+  state_->NotifyReplicationFinishedUnlocked(
+      round, status, OpId::kUnknownTerm, /* applied_op_ids = */ nullptr);
+  round->BindToTerm(OpId::kUnknownTerm);  // Mark round as non replicating.
 }
 
 Status RaftConsensus::DoAppendNewRoundsToQueueUnlocked(
@@ -1419,27 +1487,15 @@ Status RaftConsensus::DoAppendNewRoundsToQueueUnlocked(
         round->BindToTerm(OpId::kUnknownTerm); // Mark round as non replicating
         continue;
       }
-
-      // After RegisterRetryableRequest, so a resend of an already-replicated id answers
-      // AlreadyPresent -- that write committed inside its fence -- rather than a fence rejection.
-      // Before NotifyAddedToLeader, whose side effects rolling back the op id does not undo.
-      // Rejection goes through ReplicaState, not round->NotifyReplicationFinished, to undo the
-      // registration made just above.
-      if (auto s = CheckWriteFenceUnlocked(round); !s.ok()) {
-        state_->NotifyReplicationFinishedUnlocked(
-            round, s, OpId::kUnknownTerm, /* applied_op_ids = */ nullptr);
-        round->BindToTerm(OpId::kUnknownTerm);  // Mark round as non replicating.
-        continue;
-      }
     }
 
-    // Reject ops the operation filter won't allow BEFORE NotifyAddedToLeader runs, so that side
-    // effects of being added as pending don't fire for an op that will be immediately rolled back.
-    // In particular, WriteOperation::AddedAsPending synchronously invokes
-    // DoReplicated -> ApplyRowOperations for use_async_write requests, which writes intents into
-    // the intents memtable. Rolling back the op_id afterwards does not undo that memtable write, so
-    // the intents flushed_frontier can advance past split_op_id and propagate into the children via
-    // Tablet::CreateSplitChildTablet's RocksDB checkpoint -- breaking bootstrap with
+    // NewIdUnlocked rejects ops the operation filter won't allow before NotifyAddedToLeader runs,
+    // so that side effects of being added as pending don't fire for an op that will be immediately
+    // rolled back. Side effects that rolling back the op id cannot undo must not run in this loop
+    // at all: the use_async_write apply, which writes intents into the intents memtable, waits for
+    // WriteOperation::SubmittedToLeaderQueue, which a round rejected here never reaches. Otherwise
+    // the intents flushed_frontier could advance past split_op_id and propagate into the children
+    // via Tablet::CreateSplitChildTablet's RocksDB checkpoint -- breaking bootstrap with
     // "WAL files missing, or committed op id is incorrect" (TabletBootstrap::PlaySegments).
     OpId op_id = VERIFY_RESULT(state_->NewIdUnlocked(round->replicate_msg()->op_type()));
 
@@ -1447,7 +1503,19 @@ Status RaftConsensus::DoAppendNewRoundsToQueueUnlocked(
     // the write batch inside the write operation.
     //
     // TODO: we could allocate multiple HybridTimes in batch, only reading system clock once.
+    AtomicFlagSleepMs(&FLAGS_TEST_delay_before_added_to_leader_ms);
     RETURN_NOT_OK(round->NotifyAddedToLeader(op_id, committed_op_id));
+    DEBUG_ONLY_TEST_SYNC_POINT_CALLBACK(
+        "RaftConsensus::DoAppendNewRoundsToQueueUnlocked:AddedToLeader", round.get());
+
+    // After NotifyAddedToLeader, so the op is judged by its assigned hybrid time.
+    // After RegisterRetryableRequest, so a resend of an already-replicated id answers
+    // AlreadyPresent rather than a rejection.
+    auto allowed = state_->context()->CheckReplicateAllowed(*round->replicate_msg());
+    if (!allowed.ok()) {
+      RejectRoundUnlocked(round, allowed);
+      continue;
+    }
 
     auto s = state_->AddPendingOperation(round, OperationMode::kLeader);
     if (!s.ok()) {
@@ -1463,8 +1531,9 @@ Status RaftConsensus::DoAppendNewRoundsToQueueUnlocked(
   }
 
   // Could check lease just for the latest operation in batch, because it will have greatest
-  // hybrid time, so requires most advanced lease.
-  auto s = CheckLeasesUnlocked(rounds.back());
+  // hybrid time, so requires most advanced lease. The last appended message rather than the last
+  // round: a rejected round has no usable hybrid time.
+  auto s = CheckLeasesUnlocked(*replicate_msgs->back());
 
   if (s.ok()) {
     s = queue_->AppendOperations(*replicate_msgs, committed_op_id, state_->Clock().Now());
@@ -1555,19 +1624,76 @@ void RaftConsensus::UpdateMajorityReplicated(
 
   if (committed_index_changed &&
       state_->GetActiveRoleUnlocked() == PeerRole::LEADER) {
+    const bool nothing_left_to_replicate =
+        *committed_op_id == state_->GetLastReceivedOpIdUnlocked();
+    // With no remote peers (RF 1) there is nobody to carry the commit index to.
+    const bool has_remote_peers = state_->GetActiveConfigUnlocked().peers_size() > 1;
+
     // If all operations were just committed, and we don't have pending operations, then
     // we write an empty batch that contains committed index.
     // This affects only our local log, because followers have different logic in this scenario.
-    if (*committed_op_id == state_->GetLastReceivedOpIdUnlocked()) {
+    if (nothing_left_to_replicate) {
       auto status = queue_->AppendOperations({}, *committed_op_id, state_->Clock().Now());
       LOG_IF_WITH_PREFIX(DFATAL, !status.ok() && !status.IsServiceUnavailable())
           << "Failed to append empty batch: " << status;
     }
 
+    // Deferring only helps when the signal would carry nothing but the commit index; with ops
+    // pending the next request carries it anyway, and scheduling per write is pure overhead.
+    const auto deferred_update_delay_ms = FLAGS_raft_deferred_update_delay_ms;
+    const bool defer_signal =
+        deferred_update_delay_ms > 0 && nothing_left_to_replicate && has_remote_peers;
+    // Only a deferred batch is left to send: its pending task fires within the delay and carries
+    // the new commit index, so signalling now would just send that batch early.
+    const bool deferred_batch_pending =
+        deferred_update_delay_ms > 0 && !nothing_left_to_replicate && has_remote_peers &&
+        deferred_signal_op_index_.load(std::memory_order_acquire) ==
+            state_->GetLastReceivedOpIdUnlocked().index;
+    bool schedule_deferred_signal = false;
+    if (defer_signal) {
+      // Under the lock, like DoReplicateBatch: storing after unlock() could overwrite the larger
+      // index of a deferrable batch appended in between, and the surviving task would skip it.
+      deferred_signal_op_index_.store(committed_op_id->index, std::memory_order_release);
+      schedule_deferred_signal = !deferred_signal_armed_.exchange(true, std::memory_order_acq_rel);
+    }
+
     lock.unlock();
+    if (deferred_batch_pending) {
+      return;
+    }
     // No need to hold the lock while calling SignalRequest.
-    peer_manager_->SignalRequest(RequestTriggerMode::kNonEmptyOnly);
+    if (!defer_signal) {
+      peer_manager_->SignalRequest(RequestTriggerMode::kNonEmptyOnly);
+      return;
+    }
+    // An already-armed task fires within the delay and carries this commit index too.
+    if (schedule_deferred_signal) {
+      deferred_signal_tracker_.Schedule(
+          std::bind(&RaftConsensus::SignalDeferredRequest, this, _1),
+          1ms * deferred_update_delay_ms);
+    }
   }
+}
+
+void RaftConsensus::SignalDeferredRequest(const Status& status) {
+  // Cleared first: an arming that races with this run schedules a new task, at worst a redundant
+  // signal, rather than leaving an op behind with no task to send it.
+  deferred_signal_armed_.store(false, std::memory_order_release);
+  if (!status.ok()) {
+    VLOG_WITH_PREFIX(1) << "Deferred peer signal aborted: " << status;
+    return;
+  }
+  {
+    // Ops appended since this was armed carry the commit index, and their own signal sends them.
+    // Firing anyway could pick up a batch mid-append and split it across two round trips; the
+    // lock waits out an append in progress.
+    auto lock = state_->LockForRead();
+    if (state_->GetLastReceivedOpIdUnlocked().index >
+            deferred_signal_op_index_.load(std::memory_order_acquire)) {
+      return;
+    }
+  }
+  peer_manager_->SignalRequest(RequestTriggerMode::kNonEmptyOnly);
 }
 
 void RaftConsensus::AppendEmptyBatchToLeaderLog() {
@@ -1594,8 +1720,8 @@ void RaftConsensus::NotifyFailedFollower(const string& uuid,
                                          int64_t term,
                                          const std::string& reason) {
   // Common info used in all of the log messages within this method.
-  string fail_msg = Substitute("Processing failure of peer $0 in term $1 ($2): ",
-                               uuid, term, reason);
+  string fail_msg = Format("Processing failure of peer $0 in term $1 ($2): ",
+                           uuid, term, reason);
 
   if (!FLAGS_evict_failed_followers) {
     LOG_WITH_PREFIX(INFO) << fail_msg << "Eviction of failed followers is disabled. Doing nothing.";
@@ -1688,7 +1814,7 @@ Status RaftConsensus::Update(
     if (MonoTime::Now() < withold_replica_updates_until_) {
       LOG(INFO) << "Rejecting Update for tablet: " << tablet_id()
                 << " tserver uuid: " << peer_uuid();
-      return STATUS_SUBSTITUTE(IllegalState,
+      return STATUS_FORMAT(IllegalState,
           "Rejected: --TEST_follower_reject_update_consensus_requests_seconds is set to $0",
           FLAGS_TEST_follower_reject_update_consensus_requests_seconds);
     }
@@ -1743,7 +1869,12 @@ Status RaftConsensus::Update(
 
     auto delay = TEST_delay_update_.load(std::memory_order_acquire);
     if (delay != MonoDelta::kZero) {
-      std::this_thread::sleep_for(delay.ToSteadyDuration());
+      // Resetting the delay to zero ends a hold that is already in progress.
+      const auto hold_end = CoarseMonoClock::now() + delay.ToSteadyDuration();
+      while (CoarseMonoClock::now() < hold_end &&
+             TEST_delay_update_.load(std::memory_order_acquire) != MonoDelta::kZero) {
+        std::this_thread::sleep_for(10ms);
+      }
     } else if (FLAGS_TEST_delay_update_consensus_requests_ms != 0) {
       std::this_thread::sleep_for(1ms * FLAGS_TEST_delay_update_consensus_requests_ms);
     }
@@ -1815,9 +1946,9 @@ std::string RaftConsensus::LeaderRequest::OpsRangeString() const {
   if (!messages.empty()) {
     const auto& first_op = (*messages.begin())->id();
     const auto& last_op = (*messages.rbegin())->id();
-    strings::SubstituteAndAppend(&ret, "$0.$1-$2.$3",
-                                 first_op.term(), first_op.index(),
-                                 last_op.term(), last_op.index());
+    ret += Format("$0.$1-$2.$3",
+                  first_op.term(), first_op.index(),
+                  last_op.term(), last_op.index());
   }
   ret.push_back(']');
   return ret;
@@ -2204,6 +2335,11 @@ Result<RaftConsensus::UpdateReplicaResult> RaftConsensus::UpdateReplica(
   // 4 - Mark operations as committed
   RETURN_NOT_OK(MarkOperationsAsCommittedUnlocked(request, deduped_req, last_from_leader));
 
+  if (request.has_all_replicated_op_id()) {
+    all_replicated_index_from_leader_.store(
+        request.all_replicated_op_id().index(), std::memory_order_release);
+  }
+
   // Fill the response with the current state. We will not mutate anymore state until
   // we actually reply to the leader, we'll just wait for the messages to be durable.
   FillConsensusResponseOKUnlocked(response);
@@ -2576,7 +2712,7 @@ Status RaftConsensus::RequestVote(const VoteRequestPB* request, VoteResponsePB* 
   // The term advanced.
   if (request->candidate_term() > state_->GetCurrentTermUnlocked() && !preelection) {
     RETURN_NOT_OK_PREPEND(HandleTermAdvanceUnlocked(request->candidate_term()),
-        Substitute("Could not step down in RequestVote. Current term: $0, candidate term: $1",
+        Format("Could not step down in RequestVote. Current term: $0, candidate term: $1",
             state_->GetCurrentTermUnlocked(), request->candidate_term()));
   }
 
@@ -2748,7 +2884,7 @@ Status RaftConsensus::ChangeConfig(
   }
   if (PREDICT_FALSE(req.tablet_id() != tablet_id())) {
     *error_code = TabletServerErrorPB::INVALID_CONFIG;
-    return STATUS_SUBSTITUTE(
+    return STATUS_FORMAT(
         InvalidArgument,
         "ChangeConfig request received for a different tablet at RaftConsensus serving tablet $0. "
         "ChangeConfigRequestPB: $1", tablet_id(), req.ShortDebugString());
@@ -2759,8 +2895,8 @@ Status RaftConsensus::ChangeConfig(
   bool use_hostport = req.has_use_host() && req.use_host();
 
   if (type != REMOVE_SERVER && use_hostport) {
-    return STATUS_SUBSTITUTE(InvalidArgument, "Cannot set use_host for change config type $0, "
-                             "only allowed with REMOVE_SERVER.", type);
+    return STATUS_FORMAT(InvalidArgument, "Cannot set use_host for change config type $0, "
+                         "only allowed with REMOVE_SERVER.", type);
   }
 
   if (PREDICT_FALSE(FLAGS_TEST_return_error_on_change_config != 0.0 && type == CHANGE_ROLE)) {
@@ -2774,8 +2910,8 @@ Status RaftConsensus::ChangeConfig(
   const RaftPeerPB& server = req.server();
   if (!use_hostport && !server.has_permanent_uuid()) {
     return STATUS(InvalidArgument,
-                  Substitute("server must have permanent_uuid or use_host specified: $0",
-                             req.ShortDebugString()));
+                  Format("server must have permanent_uuid or use_host specified: $0",
+                         req.ShortDebugString()));
   }
   {
     ReplicaState::UniqueLock lock;
@@ -2802,11 +2938,11 @@ Status RaftConsensus::ChangeConfig(
     if (req.has_cas_config_opid_index()) {
       if (committed_config.committed_op_index() != req.cas_config_opid_index()) {
         *error_code = TabletServerErrorPB::CAS_FAILED;
-        return STATUS(IllegalState, Substitute("Request specified cas_config_opid_index "
-                                               "of $0 but the committed config has opid_index "
-                                               "of $1",
-                                               req.cas_config_opid_index(),
-                                               committed_config.committed_op_index()));
+        return STATUS(IllegalState, Format("Request specified cas_config_opid_index "
+                                           "of $0 but the committed config has opid_index "
+                                           "of $1",
+                                           req.cas_config_opid_index(),
+                                           committed_config.committed_op_index()));
       }
     }
 
@@ -2818,20 +2954,20 @@ Status RaftConsensus::ChangeConfig(
         if (IsRaftConfigMember(server_uuid, committed_config)) {
           *error_code = TabletServerErrorPB::ADD_CHANGE_CONFIG_ALREADY_PRESENT;
           return STATUS(IllegalState,
-              Substitute("Server with UUID $0 is already a member of the config. RaftConfig: $1",
+              Format("Server with UUID $0 is already a member of the config. RaftConfig: $1",
                         server_uuid, committed_config.ShortDebugString()));
         }
         if (!server.has_member_type()) {
           return STATUS(InvalidArgument,
-                        Substitute("Server must have member_type specified. Request: $0",
-                                   req.ShortDebugString()));
+                        Format("Server must have member_type specified. Request: $0",
+                               req.ShortDebugString()));
         }
         if (server.member_type() != PeerMemberType::PRE_VOTER &&
             server.member_type() != PeerMemberType::PRE_OBSERVER) {
           return STATUS(InvalidArgument,
-              Substitute("Server with UUID $0 must be of member_type PRE_VOTER or PRE_OBSERVER. "
-                         "member_type received: $1", server_uuid,
-                         PeerMemberType_Name(server.member_type())));
+              Format("Server with UUID $0 must be of member_type PRE_VOTER or PRE_OBSERVER. "
+                     "member_type received: $1", server_uuid,
+                     PeerMemberType_Name(server.member_type())));
         }
         if (server.last_known_private_addr().empty()) {
           return STATUS(InvalidArgument, "server must have last_known_addr specified",
@@ -2860,16 +2996,16 @@ Status RaftConsensus::ChangeConfig(
         if (server_uuid == peer_uuid()) {
           *error_code = TabletServerErrorPB::LEADER_NEEDS_STEP_DOWN;
           return STATUS(InvalidArgument,
-              Substitute("Cannot remove peer $0 from the config because it is the leader. "
-                         "Force another leader to be elected to remove this server. "
-                         "Active consensus state: $1", server_uuid,
-                         state_->ConsensusStateUnlocked(CONSENSUS_CONFIG_ACTIVE)
-                            .ShortDebugString()));
+              Format("Cannot remove peer $0 from the config because it is the leader. "
+                     "Force another leader to be elected to remove this server. "
+                     "Active consensus state: $1", server_uuid,
+                     state_->ConsensusStateUnlocked(CONSENSUS_CONFIG_ACTIVE)
+                        .ShortDebugString()));
         }
         if (!RemoveFromRaftConfig(&new_config, req)) {
           *error_code = TabletServerErrorPB::REMOVE_CHANGE_CONFIG_NOT_PRESENT;
           return STATUS(NotFound,
-              Substitute("Server with UUID $0 not a member of the config. RaftConfig: $1",
+              Format("Server with UUID $0 not a member of the config. RaftConfig: $1",
                         server_uuid, committed_config.ShortDebugString()));
         }
         break;
@@ -2877,23 +3013,23 @@ Status RaftConsensus::ChangeConfig(
       case CHANGE_ROLE:
         if (server_uuid == peer_uuid()) {
           return STATUS(InvalidArgument,
-              Substitute("Cannot change role of peer $0 because it is the leader. Force "
-                         "another leader to be elected. Active consensus state: $1", server_uuid,
-                         state_->ConsensusStateUnlocked(CONSENSUS_CONFIG_ACTIVE)
-                             .ShortDebugString()));
+              Format("Cannot change role of peer $0 because it is the leader. Force "
+                     "another leader to be elected. Active consensus state: $1", server_uuid,
+                     state_->ConsensusStateUnlocked(CONSENSUS_CONFIG_ACTIVE)
+                         .ShortDebugString()));
         }
         VLOG(3) << "config before CHANGE_ROLE: " << new_config.DebugString();
 
         if (!GetMutableRaftConfigMember(&new_config, server_uuid, &new_peer).ok()) {
           return STATUS(NotFound,
-            Substitute("Server with UUID $0 not a member of the config. RaftConfig: $1",
-                       server_uuid, new_config.ShortDebugString()));
+            Format("Server with UUID $0 not a member of the config. RaftConfig: $1",
+                   server_uuid, new_config.ShortDebugString()));
         }
         if (new_peer->member_type() != PeerMemberType::PRE_OBSERVER &&
             new_peer->member_type() != PeerMemberType::PRE_VOTER) {
-          return STATUS(IllegalState, Substitute("Cannot change role of server with UUID $0 "
-                                                 "because its member type is $1",
-                                                 server_uuid, new_peer->member_type()));
+          return STATUS(IllegalState, Format("Cannot change role of server with UUID $0 "
+                                             "because its member type is $1",
+                                             server_uuid, new_peer->member_type()));
         }
         if (new_peer->member_type() == PeerMemberType::PRE_OBSERVER) {
           new_peer->set_member_type(PeerMemberType::OBSERVER);
@@ -2904,8 +3040,8 @@ Status RaftConsensus::ChangeConfig(
         VLOG(3) << "config after CHANGE_ROLE: " << new_config.DebugString();
         break;
       default:
-        return STATUS(InvalidArgument, Substitute("Unsupported type $0",
-                                                  ChangeConfigType_Name(type)));
+        return STATUS(InvalidArgument, Format("Unsupported type $0",
+                                              ChangeConfigType_Name(type)));
     }
 
     auto cc_replicate = rpc::MakeSharedMessage<LWReplicateMsg>();
@@ -2986,12 +3122,12 @@ Status RaftConsensus::UnsafeChangeConfig(
     retained_peer_uuids.insert(peer_uuid);
     if (!IsRaftConfigMember(peer_uuid, committed_config)) {
       *error_code = TabletServerErrorPB::INVALID_CONFIG;
-      return STATUS(InvalidArgument, Substitute("Peer with uuid $0 is not in the committed  "
-                                                "config on this replica, rejecting the  "
-                                                "unsafe config change request for tablet $1. "
-                                                "Committed config: $2",
-                                                peer_uuid, req.tablet_id(),
-                                                yb::ToString(committed_config)));
+      return STATUS(InvalidArgument, Format("Peer with uuid $0 is not in the committed  "
+                                            "config on this replica, rejecting the  "
+                                            "unsafe config change request for tablet $1. "
+                                            "Committed config: $2",
+                                            peer_uuid, req.tablet_id(),
+                                            yb::ToString(committed_config)));
     }
   }
 
@@ -3013,13 +3149,13 @@ Status RaftConsensus::UnsafeChangeConfig(
   // in the latest config is definitely not caught up with the latest leader's log.
   if (!IsRaftConfigVoter(local_peer_uuid, new_config)) {
     *error_code = TabletServerErrorPB::INVALID_CONFIG;
-    return STATUS(InvalidArgument, Substitute("Local replica uuid $0 is not "
-                                              "a VOTER in the new config, "
-                                              "rejecting the unsafe config "
-                                              "change request for tablet $1. "
-                                              "Rejected config: $2" ,
-                                              local_peer_uuid, req.tablet_id(),
-                                              yb::ToString(new_config)));
+    return STATUS(InvalidArgument, Format("Local replica uuid $0 is not "
+                                          "a VOTER in the new config, "
+                                          "rejecting the unsafe config "
+                                          "change request for tablet $1. "
+                                          "Rejected config: $2" ,
+                                          local_peer_uuid, req.tablet_id(),
+                                          yb::ToString(new_config)));
   }
   new_config.set_unsafe_config_change(true);
   int64 replicate_opid_index = preceding_opid.index + 1;
@@ -3029,10 +3165,10 @@ Status RaftConsensus::UnsafeChangeConfig(
   Status s = VerifyRaftConfig(new_config, UNCOMMITTED_QUORUM);
   if (!s.ok()) {
     *error_code = TabletServerErrorPB::INVALID_CONFIG;
-    return STATUS(InvalidArgument, Substitute("The resulting new config for tablet $0  "
-                                              "from passed parameters has failed raft "
-                                              "config sanity check: $1",
-                                              req.tablet_id(), s.ToString()));
+    return STATUS(InvalidArgument, Format("The resulting new config for tablet $0  "
+                                          "from passed parameters has failed raft "
+                                          "config sanity check: $1",
+                                          req.tablet_id(), s.ToString()));
   }
 
   // Prepare the consensus request as if the request is being generated
@@ -3101,6 +3237,7 @@ void RaftConsensus::StartShutdown() {
     // Transition to kShuttingDown state.
     CHECK_OK(state_->LockForShutdown(&lock));
     step_down_check_tracker_.StartShutdown();
+    deferred_signal_tracker_.StartShutdown();
   }
 
   // Close the peer manager.
@@ -3131,6 +3268,7 @@ void RaftConsensus::CompleteShutdown() {
   }
 
   step_down_check_tracker_.CompleteShutdown();
+  deferred_signal_tracker_.CompleteShutdown();
 
   // Shut down things that might acquire locks during destruction.
   raft_pool_concurrent_token_->Shutdown();
@@ -3299,11 +3437,11 @@ Status RaftConsensus::RequestVoteRespondInvalidTerm(const VoteRequestPB* request
 Status RaftConsensus::RequestVoteRespondVoteAlreadyGranted(const VoteRequestPB* request,
                                                            VoteResponsePB* response) {
   FillVoteResponseVoteGranted(*request, response);
-  LOG(INFO) << Substitute("$0: Already granted yes vote for candidate $1 in term $2. "
-                          "Re-sending same reply.",
-                          GetRequestVoteLogPrefix(*request),
-                          request->candidate_uuid(),
-                          request->candidate_term());
+  LOG(INFO) << Format("$0: Already granted yes vote for candidate $1 in term $2. "
+                      "Re-sending same reply.",
+                      GetRequestVoteLogPrefix(*request),
+                      request->candidate_uuid(),
+                      request->candidate_term());
   return Status::OK();
 }
 
@@ -3346,12 +3484,12 @@ Status RaftConsensus::RequestVoteRespondLeaderIsAlive(const VoteRequestPB* reque
 Status RaftConsensus::RequestVoteRespondIsBusy(const VoteRequestPB* request,
                                                VoteResponsePB* response) {
   FillVoteResponseVoteDenied(ConsensusErrorPB::CONSENSUS_BUSY, response);
-  string msg = Substitute("$0: Denying vote to candidate $1 for term $2 because "
-                          "replica is already servicing an update from a current leader "
-                          "or another vote.",
-                          GetRequestVoteLogPrefix(*request),
-                          request->candidate_uuid(),
-                          request->candidate_term());
+  string msg = Format("$0: Denying vote to candidate $1 for term $2 because "
+                      "replica is already servicing an update from a current leader "
+                      "or another vote.",
+                      GetRequestVoteLogPrefix(*request),
+                      request->candidate_uuid(),
+                      request->candidate_term());
   LOG(INFO) << msg;
   StatusToPB(STATUS(ServiceUnavailable, msg),
              response->mutable_consensus_error()->mutable_status());
@@ -3375,10 +3513,10 @@ Status RaftConsensus::RequestVoteRespondVoteGranted(const VoteRequestPB* request
   // vote. When disk latency is high, this should help reduce churn.
   SnoozeFailureDetector(DO_NOT_LOG, additional_backoff);
 
-  LOG(INFO) << Substitute("$0: Granting yes vote for candidate $1 in term $2.",
-                          GetRequestVoteLogPrefix(*request),
-                          request->candidate_uuid(),
-                          state_->GetCurrentTermUnlocked());
+  LOG(INFO) << Format("$0: Granting yes vote for candidate $1 in term $2.",
+                      GetRequestVoteLogPrefix(*request),
+                      request->candidate_uuid(),
+                      state_->GetCurrentTermUnlocked());
   return Status::OK();
 }
 
@@ -3490,11 +3628,11 @@ const std::optional<CloneSourceInfo>& RaftConsensus::clone_source_info() const {
 
 OpId RaftConsensus::GetPendingConfigOpId() const {
   auto lock = state_->LockForRead();
-  auto result = state_->GetPendingConfigOpIdUnlocked();
-  if (result.is_valid_not_empty()) {
-    return result;
-  }
-  return state_->GetPendingConfigOpIdFromRbsUnlocked();
+  // The log's pending config op can be older than the RBS one, when the RBS source is a follower
+  // that doesn't know its op is committed. A leader doesn't append a config op while another config
+  // op is pending, so the larger op is pending if either is.
+  return std::max(
+      state_->GetPendingConfigOpIdUnlocked(), state_->GetPendingConfigOpIdFromRbsUnlocked());
 }
 
 LeaderLeaseStatus RaftConsensus::GetLeaderLeaseStatusIfLeader(MicrosTime* ht_lease_exp) const {
@@ -3779,6 +3917,22 @@ OpId RaftConsensus::GetLastCommittedOpId() {
   return state_->GetCommittedOpIdUnlocked();
 }
 
+OpId RaftConsensus::GetLastCommittedOpIdLockFree() const {
+  return state_->GetCommittedOpIdLockFree();
+}
+
+RaftConsensus::WalGcRetentionOpIdInfo RaftConsensus::GetWalGcRetentionOpIdInfo() {
+  auto peer_retention = queue_->GetWalGcPeerRetentionInfo();
+  WalGcRetentionOpIdInfo result;
+  {
+    auto lock = state_->LockForRead();
+    result.committed_op_id = state_->GetCommittedOpIdUnlocked();
+  }
+  result.majority_replicated_op_id = peer_retention.majority_replicated_op_id;
+  result.min_progressing_pre_voter_op_id = peer_retention.min_progressing_pre_voter_op_id;
+  return result;
+}
+
 OpId RaftConsensus::GetLastAppliedOpId() {
   auto lock = state_->LockForRead();
   return state_->GetLastAppliedOpIdUnlocked();
@@ -3786,6 +3940,12 @@ OpId RaftConsensus::GetLastAppliedOpId() {
 
 OpId RaftConsensus::GetAllAppliedOpId() {
   return queue_->GetAllAppliedOpId();
+}
+
+int64_t RaftConsensus::GetAllReplicatedIndex() const {
+  return std::max(
+      queue_->GetAllReplicatedOpId().index,
+      all_replicated_index_from_leader_.load(std::memory_order_acquire));
 }
 
 Status RaftConsensus::CheckReadyAsRbsSource() {
@@ -3871,7 +4031,7 @@ void RaftConsensus::SnoozeFailureDetector(AllowLogging allow_logging, MonoDelta 
     }
 
     if (!delta.Initialized()) {
-      delta = MinimumElectionTimeout();
+      delta = RandomizedElectionTimeout();
     }
     failure_detector_->Snooze(delta);
   }
@@ -3882,6 +4042,17 @@ MonoDelta RaftConsensus::MinimumElectionTimeout() const {
       FLAGS_raft_heartbeat_interval_ms;
 
   return MonoDelta::FromMilliseconds(failure_timeout);
+}
+
+MonoDelta RaftConsensus::RandomizedElectionTimeout() const {
+  // Never below MinimumElectionTimeout(): voters withhold their votes for that long after the
+  // last leader message (withhold_votes_until_). The jitter scales with the heartbeat interval
+  // rather than the timeout so that a large leader_failure_max_missed_heartbeat_periods does not
+  // stretch failover further.
+  const auto max_jitter_ms =
+      FLAGS_leader_failure_detection_max_jitter_fraction * FLAGS_raft_heartbeat_interval_ms;
+  const auto jitter_ms = RandomUniformReal(0.0, max_jitter_ms);
+  return MinimumElectionTimeout() + MonoDelta::FromMilliseconds(jitter_ms);
 }
 
 MonoDelta RaftConsensus::LeaderElectionExpBackoffDeltaUnlocked() {
@@ -3915,8 +4086,8 @@ Status RaftConsensus::IncrementTermUnlocked(FlushConsensusMeta flush) {
 
 Status RaftConsensus::HandleTermAdvanceUnlocked(ConsensusTerm new_term, FlushConsensusMeta flush) {
   if (new_term <= state_->GetCurrentTermUnlocked()) {
-    return STATUS(IllegalState, Substitute("Can't advance term to: $0 current term: $1 is higher.",
-                                           new_term, state_->GetCurrentTermUnlocked()));
+    return STATUS(IllegalState, Format("Can't advance term to: $0 current term: $1 is higher.",
+                                       new_term, state_->GetCurrentTermUnlocked()));
   }
 
   if (state_->GetActiveRoleUnlocked() == PeerRole::LEADER) {
@@ -3988,6 +4159,10 @@ size_t RaftConsensus::LogCacheSize() {
 
 size_t RaftConsensus::EvictLogCache(size_t bytes_to_evict) {
   return queue_->EvictLogCache(bytes_to_evict);
+}
+
+Result<OpId> RaftConsensus::LookupOpId(int64_t op_index) const {
+  return queue_->LookupOpId(op_index);
 }
 
 Result<RetryableRequests> RaftConsensus::GetRetryableRequests() const {

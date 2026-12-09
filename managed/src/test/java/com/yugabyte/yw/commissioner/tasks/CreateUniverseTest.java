@@ -2,16 +2,20 @@
 
 package com.yugabyte.yw.commissioner.tasks;
 
+import static com.yugabyte.yw.common.RedactingService.SECRET_REPLACEMENT;
 import static com.yugabyte.yw.models.TaskInfo.State.Failure;
 import static com.yugabyte.yw.models.TaskInfo.State.Success;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -19,32 +23,47 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.net.HostAndPort;
+import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
+import com.yugabyte.yw.cloud.aws.AWSCloudImpl;
 import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleCreateServer;
 import com.yugabyte.yw.commissioner.tasks.subtasks.DoCapacityReservation;
 import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.ShellResponse;
+import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.common.gflags.GFlagsUtil;
+import com.yugabyte.yw.common.gflags.SpecificGFlags;
+import com.yugabyte.yw.common.utils.ManagedLoadBalancerUtil;
+import com.yugabyte.yw.forms.DatabaseSecurityFormData;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.CustomerTask;
+import com.yugabyte.yw.models.InstanceType;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.ManagedLoadBalancer;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.NodeID;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
+import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
@@ -70,7 +89,6 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
       ImmutableList.of(
           TaskType.FreezeUniverse,
           TaskType.PersistUseClockbound,
-          TaskType.InstanceExistCheck,
           TaskType.UpdateUniverseFields,
           TaskType.SetNodeStatus,
           TaskType.AnsibleDestroyServer,
@@ -91,6 +109,7 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
           TaskType.AnsibleConfigureServers, // GFlags
           TaskType.AnsibleConfigureServers, // GFlags
           TaskType.SetNodeStatus,
+          TaskType.ConfigureNodeExporterTls,
           TaskType.WaitForClockSync, // Ensure clock skew is low enough
           TaskType.AnsibleClusterServerCtl, // master
           TaskType.WaitForServer,
@@ -117,9 +136,9 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
       ImmutableList.of(
           TaskType.FreezeUniverse,
           TaskType.PersistUseClockbound,
-          TaskType.InstanceExistCheck,
           TaskType.UpdateUniverseFields,
           TaskType.ValidateGFlags,
+          TaskType.ConfigureNodeExporterTls,
           TaskType.WaitForClockSync, // Ensure clock skew is low enough
           TaskType.AnsibleClusterServerCtl, // master
           TaskType.WaitForServer,
@@ -256,6 +275,180 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
     Map<Integer, List<TaskInfo>> subTasksByPosition =
         subTasks.stream().collect(Collectors.groupingBy(TaskInfo::getPosition));
     assertTaskSequence(UNIVERSE_CREATE_TASK_SEQUENCE, subTasksByPosition);
+    // YNP lays out only the user-level unit, so every new node is recorded as USER.
+    Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+        .getNodes()
+        .forEach(
+            n ->
+                assertEquals(
+                    NodeDetails.NodeExporterSystemdLevel.USER, n.nodeExporterSystemdLevel));
+  }
+
+  // Configure writes the master target on a new universe, so the master start must not plan a
+  // collector refresh. The install runs during provisioning, not as ManageOtelCollector.
+  @Test
+  public void testCreateUniverseWithMetricsExportSkipsOtelCollectorRewrite() {
+    Universe universe = enableMetricsExport(defaultUniverse.getUniverseUUID());
+    UniverseDefinitionTaskParams taskParams = getTaskParams(true);
+    taskParams.getPrimaryCluster().userIntent.metricsExportConfig =
+        universe.getUniverseDetails().getPrimaryCluster().userIntent.metricsExportConfig;
+    taskParams.otelCollectorEnabled = true;
+    taskParams.arch = Architecture.x86_64;
+    TaskInfo taskInfo = submitTask(taskParams);
+    assertEquals(Success, taskInfo.getTaskState());
+    List<TaskInfo> otelTasks =
+        taskInfo.getSubTasks().stream()
+            .filter(t -> t.getTaskType() == TaskType.ManageOtelCollector)
+            .collect(Collectors.toList());
+    assertEquals(List.of(), otelTasks);
+  }
+
+  @Test
+  public void testCreateUniverseBackfillsInstanceTypeDiskLimits() {
+    factory
+        .forProvider(defaultProvider)
+        .setValue(ProviderConfKeys.storeInstanceTypeDiskLimits.getKey(), "true");
+    InstanceType.upsert(
+        defaultProvider.getUuid(), "c5.large", 2, 4.0, new InstanceType.InstanceTypeDetails());
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), eq("region-1"), any()))
+        .thenReturn(ImmutableMap.of("c5.large", new AWSCloudImpl.DiskLimits(81.25, 4000)));
+
+    TaskInfo taskInfo = submitTask(getTaskParams(true));
+    assertEquals(Success, taskInfo.getTaskState());
+
+    List<InstanceType.BaselineDiskLimit> limits =
+        InstanceType.get(defaultProvider.getUuid(), "c5.large")
+            .getInstanceTypeDetails()
+            .baselineDiskLimits;
+    assertEquals(1, limits.size());
+    assertNull(limits.get(0).storageType);
+    assertEquals(81.25, limits.get(0).throughputMBps, 0);
+    assertEquals(4000, limits.get(0).iops.intValue());
+  }
+
+  @Test
+  public void testCreateUniverseSucceedsWhenDiskLimitsFetchFails() {
+    factory
+        .forProvider(defaultProvider)
+        .setValue(ProviderConfKeys.storeInstanceTypeDiskLimits.getKey(), "true");
+    InstanceType.upsert(
+        defaultProvider.getUuid(), "c5.large", 2, 4.0, new InstanceType.InstanceTypeDetails());
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), any(), any()))
+        .thenThrow(new RuntimeException("DescribeInstanceTypes failed"));
+
+    TaskInfo taskInfo = submitTask(getTaskParams(true));
+    assertEquals(Success, taskInfo.getTaskState());
+    assertNull(
+        InstanceType.get(defaultProvider.getUuid(), "c5.large")
+            .getInstanceTypeDetails()
+            .baselineDiskLimits);
+  }
+
+  private UniverseDefinitionTaskParams getManagedLbTaskParams() {
+    UniverseDefinitionTaskParams taskParams = getTaskParams(true);
+    UniverseDefinitionTaskParams.UserIntent.ManagedLoadBalancerConfig lbConfig =
+        new UniverseDefinitionTaskParams.UserIntent.ManagedLoadBalancerConfig();
+    lbConfig.setEnablePrivate(true);
+    taskParams.getPrimaryCluster().userIntent.setManagedLoadBalancer(lbConfig);
+    return taskParams;
+  }
+
+  private static List<TaskType> subTaskTypes(TaskInfo taskInfo) {
+    return taskInfo.getSubTasks().stream()
+        .sorted(Comparator.comparing(TaskInfo::getPosition))
+        .map(TaskInfo::getTaskType)
+        .collect(Collectors.toList());
+  }
+
+  @Test
+  public void testCreateUniverseCreatesManagedLbBeforeVmsAndRegistersNodes() {
+    UniverseDefinitionTaskParams taskParams = getManagedLbTaskParams();
+    // A DNS name that the user points at the load balancer.
+    taskParams.getPrimaryCluster().placementInfo.cloudList.get(0).regionList.get(0).lbFQDN =
+        "db.example.com";
+    String lbName = ManagedLoadBalancerUtil.getPrivateName(taskParams.getPrimaryCluster().uuid);
+    when(cloudAPI.ensureManagedLoadBalancer(any(), eq("region-1"), any(), any(), any(), any()))
+        .thenReturn("lbi.elb.example.com");
+
+    TaskInfo taskInfo = submitTask(taskParams);
+
+    assertEquals(Success, taskInfo.getTaskState());
+    List<TaskType> subTasks = subTaskTypes(taskInfo);
+    int ensure = subTasks.indexOf(TaskType.EnsureManagedLoadBalancer);
+    int firstVm = subTasks.indexOf(TaskType.AnsibleCreateServer);
+    int register = subTasks.indexOf(TaskType.ManageLoadBalancerGroup);
+    assertTrue(subTasks.toString(), 0 <= ensure && ensure < firstVm && firstVm < register);
+    ArgumentCaptor<Map<AvailabilityZone, Set<NodeID>>> registered =
+        ArgumentCaptor.forClass(Map.class);
+    verify(cloudAPI)
+        .manageNodeGroup(any(), eq("region-1"), eq(lbName), registered.capture(), any(), any());
+    assertEquals(
+        taskParams.nodeDetailsSet.size(),
+        registered.getValue().values().stream().mapToInt(Set::size).sum());
+    Universe universe = Universe.getOrBadRequest(taskParams.getUniverseUUID());
+    PlacementInfo.PlacementRegion region =
+        universe
+            .getUniverseDetails()
+            .getPrimaryCluster()
+            .placementInfo
+            .cloudList
+            .get(0)
+            .regionList
+            .get(0);
+    // YBA records the address that AWS gives the load balancer, and leaves lbFQDN to the user.
+    assertEquals("db.example.com", region.lbFQDN);
+    ManagedLoadBalancer lb =
+        universe
+            .getUniverseDetails()
+            .getManagedLoadBalancerState()
+            .find(taskParams.getPrimaryCluster().uuid, region.uuid, lbName)
+            .get();
+    assertEquals(lbName, lb.getName());
+    assertEquals("lbi.elb.example.com", lb.getAddress());
+    // Today the load balancer serves every zone of its region.
+    assertEquals(
+        Region.getOrBadRequest(region.uuid).getZones().stream()
+            .map(AvailabilityZone::getUuid)
+            .collect(Collectors.toSet()),
+        new HashSet<>(lb.getAzUuids()));
+  }
+
+  @Test
+  public void testCreateUniverseCreatesYbStorageDb() {
+    factory.globalRuntimeConf().setValue(GlobalConfKeys.createYbStorageDb.getKey(), "true");
+    when(mockYsqlQueryExecutor.executeQueryInNodeShell(any(), any(), any()))
+        .thenReturn(Json.newObject().put("result", "CREATE DATABASE"));
+    TaskInfo taskInfo = submitTask(getTaskParams(true));
+    assertEquals(Success, taskInfo.getTaskState());
+    List<TaskType> expected = new ArrayList<>(UNIVERSE_CREATE_TASK_SEQUENCE);
+    expected.add(
+        expected.indexOf(TaskType.UpdateConsistencyCheck) + 1, TaskType.CreateYbStorageDatabase);
+    assertTaskSequence(
+        expected,
+        taskInfo.getSubTasks().stream().collect(Collectors.groupingBy(TaskInfo::getPosition)));
+    verify(mockYsqlQueryExecutor, times(1)).executeQueryInNodeShell(any(), any(), any());
+  }
+
+  @Test
+  public void testCreateFipsUniverseRebootsEachNodeOnce() {
+    UniverseDefinitionTaskParams taskParams = getTaskParams(true);
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(), u -> u.getUniverseDetails().fipsEnabled = true);
+    taskParams.fipsEnabled = true;
+    int numNodes = taskParams.nodeDetailsSet.size();
+    assertTrue(numNodes > 1);
+
+    TaskInfo taskInfo = submitTask(taskParams);
+    assertEquals(Success, taskInfo.getTaskState());
+    List<TaskInfo> subTasks = taskInfo.getSubTasks();
+    List<TaskInfo> reboots =
+        subTasks.stream()
+            .filter(t -> t.getTaskType() == TaskType.RebootServer)
+            .collect(Collectors.toList());
+    assertEquals(numNodes, reboots.size());
+    assertEquals(1, reboots.stream().map(TaskInfo::getPosition).distinct().count());
+    // A group added once per node used to leave duplicate subtasks behind in Created.
+    assertTrue(subTasks.stream().allMatch(t -> t.getTaskState() == Success));
   }
 
   @Test
@@ -310,7 +503,11 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
         AzureReservationGroup.of(
             region1,
             Map.of(
-                universe.getUniverseDetails().getPrimaryCluster().userIntent.instanceType,
+                universe
+                    .getUniverseDetails()
+                    .getPrimaryCluster()
+                    .userIntent
+                    .getBaseInstanceType(azuProvider.getUuid()),
                 Map.of("1", nodesByAZ.get(zone1.getUuid())))),
         AzureReservationGroup.of(
             region2,
@@ -323,7 +520,7 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
     nonZ1Nodes.addAll(nodesByAZ.get(zone3.getUuid()));
 
     verifyNodeInteractionsCapacityReservation(
-        36,
+        30,
         NodeManager.NodeCommandType.Create,
         param -> ((AnsibleCreateServer.Params) param).capacityReservation,
         Map.of(
@@ -384,16 +581,24 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
         AzureReservationGroup.of(
             region1,
             Map.of(
-                universe.getUniverseDetails().getPrimaryCluster().userIntent.instanceType,
+                universe
+                    .getUniverseDetails()
+                    .getPrimaryCluster()
+                    .userIntent
+                    .getBaseInstanceType(azuProvider.getUuid()),
                 Map.of("1", nodesByAZ.get(zone1.getUuid())))),
         AzureReservationGroup.of(
             region2,
             Map.of(
-                universe.getUniverseDetails().getPrimaryCluster().userIntent.instanceType,
+                universe
+                    .getUniverseDetails()
+                    .getPrimaryCluster()
+                    .userIntent
+                    .getBaseInstanceType(azuProvider.getUuid()),
                 Map.of("1", nodesByAZ.get(zone2.getUuid())))));
 
     verifyNodeInteractionsCapacityReservation(
-        36,
+        30,
         NodeManager.NodeCommandType.Create,
         param -> ((AnsibleCreateServer.Params) param).capacityReservation,
         Map.of(
@@ -487,7 +692,11 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
         AzureReservationGroup.of(
             region1,
             Map.of(
-                universe.getUniverseDetails().getPrimaryCluster().userIntent.instanceType,
+                universe
+                    .getUniverseDetails()
+                    .getPrimaryCluster()
+                    .userIntent
+                    .getBaseInstanceType(azuProvider.getUuid()),
                 Map.of("1", nodesByAZ.get(zone1.getUuid())))));
 
     String region2Group =
@@ -506,7 +715,7 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
             Mockito.anyMap());
 
     verifyNodeInteractionsCapacityReservation(
-        36,
+        30,
         NodeManager.NodeCommandType.Create,
         param -> ((AnsibleCreateServer.Params) param).capacityReservation,
         Map.of(
@@ -568,7 +777,11 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
     verifyCapacityReservationAws(
         universe.getUniverseUUID(),
         Map.of(
-            universe.getUniverseDetails().getPrimaryCluster().userIntent.instanceType,
+            universe
+                .getUniverseDetails()
+                .getPrimaryCluster()
+                .userIntent
+                .getBaseInstanceType(defaultProvider.getUuid()),
             Map.of("1", new ZoneData("region-1", nodesByAZ.get(zone1.getUuid())))),
         Map.of(
             overridenInstanceType,
@@ -577,7 +790,7 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
                 "5", new ZoneData("region-2", nodesByAZ.get(zone3.getUuid())))));
 
     verifyNodeInteractionsCapacityReservation(
-        33,
+        27,
         NodeManager.NodeCommandType.Create,
         param -> ((AnsibleCreateServer.Params) param).capacityReservation,
         Map.of(
@@ -585,19 +798,31 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
                 universe.getUniverseUUID(),
                 UniverseDefinitionTaskParams.ClusterType.PRIMARY.name(),
                 "az-1",
-                universe.getUniverseDetails().getPrimaryCluster().userIntent.instanceType),
+                universe
+                    .getUniverseDetails()
+                    .getPrimaryCluster()
+                    .userIntent
+                    .getBaseInstanceType(defaultProvider.getUuid())),
             nodesByAZ.get(zone1.getUuid()),
             DoCapacityReservation.getZoneInstanceCapacityReservationName(
                 universe.getUniverseUUID(),
                 UniverseDefinitionTaskParams.ClusterType.PRIMARY.name(),
                 "az-4",
-                universe.getUniverseDetails().getPrimaryCluster().userIntent.instanceType),
+                universe
+                    .getUniverseDetails()
+                    .getPrimaryCluster()
+                    .userIntent
+                    .getBaseInstanceType(defaultProvider.getUuid())),
             nodesByAZ.get(zone2.getUuid()),
             DoCapacityReservation.getZoneInstanceCapacityReservationName(
                 universe.getUniverseUUID(),
                 UniverseDefinitionTaskParams.ClusterType.PRIMARY.name(),
                 "az-5",
-                universe.getUniverseDetails().getPrimaryCluster().userIntent.instanceType),
+                universe
+                    .getUniverseDetails()
+                    .getPrimaryCluster()
+                    .userIntent
+                    .getBaseInstanceType(defaultProvider.getUuid())),
             nodesByAZ.get(zone3.getUuid())));
   }
 
@@ -619,7 +844,7 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
 
     UniverseDefinitionTaskParams.UserIntent rrIntent =
         universe.getUniverseDetails().getPrimaryCluster().userIntent.clone();
-    rrIntent.instanceType = rrInstanceType;
+    TestUtils.existingProviderInitializer(rrIntent).setInstanceType(rrInstanceType);
     PlacementInfo pi = new PlacementInfo();
     PlacementInfoUtil.addPlacementZone(zone2.getUuid(), pi, 1, 1, false);
     PlacementInfoUtil.addPlacementZone(zone3.getUuid(), pi, 1, 1, true);
@@ -654,7 +879,11 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
         AzureReservationGroup.of(
             region1,
             Map.of(
-                universe.getUniverseDetails().getPrimaryCluster().userIntent.instanceType,
+                universe
+                    .getUniverseDetails()
+                    .getPrimaryCluster()
+                    .userIntent
+                    .getBaseInstanceType(azuProvider.getUuid()),
                 Map.of("1", Arrays.asList("host-n1", "host-n2", "host-n3")))),
         AzureReservationGroup.of(
             region2,
@@ -666,7 +895,7 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
                     "4", Arrays.asList(readonlyNodes.get("4"))))));
 
     verifyNodeInteractionsCapacityReservation(
-        72,
+        60,
         NodeManager.NodeCommandType.Create,
         params -> ((AnsibleCreateServer.Params) params).capacityReservation,
         Map.of(
@@ -700,7 +929,8 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
 
     UniverseDefinitionTaskParams.UserIntent rrIntent =
         universe.getUniverseDetails().getPrimaryCluster().userIntent.clone();
-    rrIntent.instanceType = rrInstanceType;
+
+    TestUtils.existingProviderInitializer(rrIntent).setInstanceType(rrInstanceType);
     PlacementInfo pi = new PlacementInfo();
     PlacementInfoUtil.addPlacementZone(zone2.getUuid(), pi, 1, 1, false);
     PlacementInfoUtil.addPlacementZone(zone3.getUuid(), pi, 1, 1, true);
@@ -733,7 +963,11 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
     verifyCapacityReservationAws(
         universe.getUniverseUUID(),
         Map.of(
-            universe.getUniverseDetails().getPrimaryCluster().userIntent.instanceType,
+            universe
+                .getUniverseDetails()
+                .getPrimaryCluster()
+                .userIntent
+                .getBaseInstanceType(defaultProvider.getUuid()),
             Map.of("1", new ZoneData("region-1", Arrays.asList("host-n3", "host-n2", "host-n1")))),
         Map.of(
             rrInstanceType,
@@ -743,7 +977,7 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
                 "6", new ZoneData("region-2", Arrays.asList(readonlyNodes.get("6"))))));
 
     verifyNodeInteractionsCapacityReservation(
-        66,
+        54,
         NodeManager.NodeCommandType.Create,
         param -> ((AnsibleCreateServer.Params) param).capacityReservation,
         Map.of(
@@ -751,7 +985,11 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
                 universe.getUniverseUUID(),
                 UniverseDefinitionTaskParams.ClusterType.PRIMARY.name(),
                 "az-1",
-                universe.getUniverseDetails().getPrimaryCluster().userIntent.instanceType),
+                universe
+                    .getUniverseDetails()
+                    .getPrimaryCluster()
+                    .userIntent
+                    .getBaseInstanceType(defaultProvider.getUuid())),
             Arrays.asList("host-n1", "host-n2", "host-n3"),
             DoCapacityReservation.getZoneInstanceCapacityReservationName(
                 universe.getUniverseUUID(),
@@ -795,6 +1033,82 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
     subTasks = taskInfo.getSubTasks();
     subTasksByPosition = subTasks.stream().collect(Collectors.groupingBy(TaskInfo::getPosition));
     assertTaskSequence(UNIVERSE_CREATE_TASK_RETRY_SEQUENCE, subTasksByPosition);
+  }
+
+  @Test
+  public void testCreateUniverseStoredParamsKeepSensitiveGFlags() {
+    factory
+        .globalRuntimeConf()
+        .setValue(GlobalConfKeys.enableGFlagsSensitiveDataApiRedaction.getKey(), "true");
+    String hba =
+        "host all all 0.0.0.0/0 ldap ldapserver=ldap.example.com ldapbindpasswd=hba-secret";
+    Map<String, String> tserverGFlags =
+        Map.of("ycql_ldap_bind_passwd", "ycql-ldap-secret", GFlagsUtil.YSQL_HBA_CONF_CSV, hba);
+    UniverseDefinitionTaskParams taskParams = getTaskParams(true);
+    taskParams.getPrimaryCluster().userIntent.specificGFlags =
+        SpecificGFlags.construct(Map.of(), tserverGFlags);
+    TaskInfo taskInfo = submitTask(taskParams);
+    assertEquals(Success, taskInfo.getTaskState());
+
+    // CreateUniverse re-saves its params mid-task, and retries and reruns read them back.
+    taskInfo = TaskInfo.getOrBadRequest(taskInfo.getUuid());
+    UniverseDefinitionTaskParams stored =
+        Json.fromJson(taskInfo.getTaskParams(), UniverseDefinitionTaskParams.class);
+    Cluster primary = stored.getPrimaryCluster();
+    assertEquals(SECRET_REPLACEMENT, primary.userIntent.ysqlPassword);
+    assertEquals(SECRET_REPLACEMENT, primary.userIntent.ycqlPassword);
+    Map<String, String> storedGFlags =
+        GFlagsUtil.getGFlagsForNode(
+            null, UniverseTaskBase.ServerType.TSERVER, primary, stored.clusters);
+    tserverGFlags.forEach((name, value) -> assertEquals(value, storedGFlags.get(name)));
+  }
+
+  @Test
+  public void testCreateUniverseCheckpointHasNoAdminPasswords() {
+    // Fail the first run after the freeze, so the checkpoint stays for the retry.
+    when(mockClient.waitForServer(any(), anyLong()))
+        .thenThrow(new RuntimeException())
+        .thenReturn(true);
+    String hba =
+        "host all all 0.0.0.0/0 ldap ldapserver=ldap.example.com ldapbindpasswd=hba-secret";
+    Map<String, String> tserverGFlags =
+        Map.of("ycql_ldap_bind_passwd", "ycql-ldap-secret", GFlagsUtil.YSQL_HBA_CONF_CSV, hba);
+    UniverseDefinitionTaskParams taskParams = getTaskParams(true);
+    taskParams.getPrimaryCluster().userIntent.specificGFlags =
+        SpecificGFlags.construct(Map.of(), tserverGFlags);
+    TaskInfo taskInfo = submitTask(taskParams);
+    assertEquals(Failure, taskInfo.getTaskState());
+
+    StateTransitionDetails details =
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getStateTransitionDetails();
+    assertNotNull(details);
+    String checkpoint = details.getDelta().toString();
+    assertFalse(checkpoint, checkpoint.contains("Admin@123"));
+    // A rollback restores the gflags from the checkpoint, so they stay real there.
+    tserverGFlags.values().forEach(v -> assertTrue(checkpoint, checkpoint.contains(v)));
+
+    taskInfo = TaskInfo.getOrBadRequest(taskInfo.getUuid());
+    taskParams = Json.fromJson(taskInfo.getTaskParams(), UniverseDefinitionTaskParams.class);
+    taskParams.setPreviousTaskUUID(taskInfo.getUuid());
+    taskInfo = submitTask(taskParams);
+    assertEquals(Success, taskInfo.getTaskState());
+    assertNull(
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getStateTransitionDetails());
+    // The retry sets the real passwords on the DB, not the REDACTED ones it stores.
+    ArgumentCaptor<DatabaseSecurityFormData> ysql =
+        ArgumentCaptor.forClass(DatabaseSecurityFormData.class);
+    verify(mockYsqlQueryExecutor, atLeastOnce()).validateAdminPassword(any(), ysql.capture());
+    ArgumentCaptor<DatabaseSecurityFormData> ycql =
+        ArgumentCaptor.forClass(DatabaseSecurityFormData.class);
+    verify(mockYcqlQueryExecutor, atLeastOnce()).validateAdminPassword(any(), ycql.capture());
+    assertTrue(ysql.getAllValues().stream().anyMatch(d -> "Admin@123".equals(d.ysqlAdminPassword)));
+    assertTrue(ycql.getAllValues().stream().anyMatch(d -> "Admin@123".equals(d.ycqlAdminPassword)));
+    assertTrue(
+        ysql.getAllValues().stream()
+            .noneMatch(d -> SECRET_REPLACEMENT.equals(d.ysqlAdminPassword)));
+    assertTrue(
+        ycql.getAllValues().stream()
+            .noneMatch(d -> SECRET_REPLACEMENT.equals(d.ycqlAdminPassword)));
   }
 
   @Test
@@ -981,7 +1295,11 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
     verifyCapacityReservationGcp(
         universe.getUniverseUUID(),
         Map.of(
-            universe.getUniverseDetails().getPrimaryCluster().userIntent.instanceType,
+            universe
+                .getUniverseDetails()
+                .getPrimaryCluster()
+                .userIntent
+                .getBaseInstanceType(gcpProvider.getUuid()),
             Map.of("1", new ZoneData("region-1", nodesByAZ.get(zone1.getUuid())))),
         Map.of(
             overridenInstanceType,
@@ -1006,7 +1324,7 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
     }
 
     verifyNodeInteractionsCapacityReservation(
-        33,
+        27,
         NodeManager.NodeCommandType.Create,
         param -> ((AnsibleCreateServer.Params) param).capacityReservation,
         Map.of(
@@ -1033,7 +1351,7 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
 
     UniverseDefinitionTaskParams.UserIntent rrIntent =
         universe.getUniverseDetails().getPrimaryCluster().userIntent.clone();
-    rrIntent.instanceType = rrInstanceType;
+    TestUtils.existingProviderInitializer(rrIntent).setInstanceType(rrInstanceType);
     PlacementInfo pi = new PlacementInfo();
     PlacementInfoUtil.addPlacementZone(zone2.getUuid(), pi, 1, 1, false);
     PlacementInfoUtil.addPlacementZone(zone3.getUuid(), pi, 1, 1, true);
@@ -1066,7 +1384,11 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
     verifyCapacityReservationGcp(
         universe.getUniverseUUID(),
         Map.of(
-            universe.getUniverseDetails().getPrimaryCluster().userIntent.instanceType,
+            universe
+                .getUniverseDetails()
+                .getPrimaryCluster()
+                .userIntent
+                .getBaseInstanceType(gcpProvider.getUuid()),
             Map.of("1", new ZoneData("region-1", Arrays.asList("host-n3", "host-n2", "host-n1")))),
         Map.of(
             rrInstanceType,
@@ -1093,7 +1415,7 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
     }
 
     verifyNodeInteractionsCapacityReservation(
-        66,
+        54,
         NodeManager.NodeCommandType.Create,
         param -> ((AnsibleCreateServer.Params) param).capacityReservation,
         Map.of(

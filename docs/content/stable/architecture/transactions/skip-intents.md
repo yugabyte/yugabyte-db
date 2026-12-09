@@ -33,7 +33,7 @@ By default this applies to statements run on their own, outside an explicit tran
 
 ## Enable for transaction blocks
 
-{{<tags/feature/tp idea="2337">}}To use the optimization inside explicit transaction blocks, set the YB-TServer flag `ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks` to true. This also requires [Read Committed isolation](../../../explore/transactions/isolation-levels/#read-committed-isolation) and [transactional DDL](../../../explore/transactions/transactional-ddl/).
+{{<tags/feature/tp idea="2337">}}To use the optimization inside explicit transaction blocks, set the YB-TServer flag `ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks` to true. This also requires [Read Committed isolation](../read-committed/) and [transactional DDL](../transactional-ddl/).
 
 Because `ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks` is a preview flag, add it to the [`allowed_preview_flags_csv`](../../../reference/configuration/yb-tserver/#allowed-preview-flags-csv) list before you set it.
 
@@ -67,11 +67,11 @@ Two session settings control the feature. Any user can change them; superuser pr
 | Setting | Default | Description |
 | :------ | :------ | :---------- |
 | [`yb_enable_new_relation_fastpath_write`](../../../reference/configuration/yb-tserver/#yb-enable-new-relation-fastpath-write) | on | Turns the optimization on or off. |
-| [`yb_enable_new_relation_fastpath_write_in_txn_blocks`](../../../reference/configuration/yb-tserver/#yb-enable-new-relation-fastpath-write-in-txn-blocks) | off | Extends the optimization to explicit transaction blocks. Requires the setting above to be on, [transactional DDL](../../../explore/transactions/transactional-ddl/) to be enabled, and [Read Committed isolation](../../../explore/transactions/isolation-levels/#read-committed-isolation). |
+| [`yb_enable_new_relation_fastpath_write_in_txn_blocks`](../../../reference/configuration/yb-tserver/#yb-enable-new-relation-fastpath-write-in-txn-blocks) | off | Extends the optimization to explicit transaction blocks. Requires the setting above to be on, [transactional DDL](../transactional-ddl/) to be enabled, and [Read Committed isolation](../read-committed/). |
 
 Both have cluster-wide equivalents you can set as flags: `--ysql_yb_enable_new_relation_fastpath_write` and `--ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks`.
 
-Change these at the start of a session. Neither can be changed once a transaction block is open, or after the first query of a transaction has run.
+You can set them with `SET`, per role or per database (`ALTER ROLE ... SET`, `ALTER DATABASE ... SET`), or as connection options. Setting a value with `SET` is refused once the first query of a transaction has run, and in a function's `SET` clause. A transaction keeps the values it had when it first uses the optimization; a later change, for example by `RESET` or `SET ... TO DEFAULT`, takes effect from the next transaction.
 
 To turn the optimization off for a session:
 
@@ -146,7 +146,7 @@ Look for `skip_intents_writes` under the `yb.tabletserver` entity. Sample it bef
 
 | Feature | Status |
 | :------ | :----- |
-| [xCluster replication](../../../explore/going-beyond-sql/asynchronous-replication-ysql/) | Fully supported. Replicated data is identical either way. |
+| [xCluster replication](../../docdb-replication/async-replication/) | Fully supported. Replicated data is identical either way. |
 | [Change data capture](../../../additional-features/change-data-capture/) and [logical replication](../../../additional-features/change-data-capture/using-logical-replication/) | The optimization disables itself automatically in any database that has a publication or a CDC stream, so replication stays correct. No action is required, but data loads in those databases will not get the speed-up. |
 | [Backups](../../../manage/backup-restore/), snapshots, and [point-in-time recovery](../../../explore/cluster-management/point-in-time-recovery-ysql/) | Unaffected. Restoring to a point before the table was created removes the table and its data, as expected. |
 | Rolling upgrades | Safe. The optimization may disable itself temporarily while a cluster is partly upgraded. |

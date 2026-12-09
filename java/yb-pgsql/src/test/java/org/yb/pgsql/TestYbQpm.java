@@ -12,6 +12,11 @@
 //
 package org.yb.pgsql;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
@@ -548,6 +553,49 @@ public class TestYbQpm extends BasePgSQLTest {
   }
 
   /**
+   * Validate that when reset punches a hole, the next slot evicted
+   * leaves the system in a consistent state even if the victim slot
+   * is not the hole itself.
+   */
+  @Test
+  public void testYbQpmClockLruEmptySlot() throws Exception {
+    int cacheSize = 8;
+
+    Map<String, String> flagMap = super.getTServerFlags();
+    appendToYsqlPgConf(flagMap, "yb_pg_stat_plans_max_cache_size=" + cacheSize);
+    appendToYsqlPgConf(flagMap, "yb_pg_stat_plans_cache_replacement_algorithm=simple_clock_lru");
+    appendToYsqlPgConf(flagMap, "yb_pg_stat_plans_track=none");
+    appendToYsqlPgConf(flagMap, "yb_pg_stat_plans_track_catalog_queries=false");
+    restartClusterWithFlags(Collections.emptyMap(), flagMap);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("SELECT yb_pg_stat_plans_reset(NULL, NULL, NULL, NULL)");
+
+      String ts = "'2025-01-01 00:00:00+00'";
+      for (int planId = 1; planId <= cacheSize + 1; ++planId)
+        stmt.execute("SELECT yb_pg_stat_plans_insert(1, 1, 1, " + planId +
+            ", 'h', 'p', " + ts + ", " + ts + ", 1.0, 1.0)");
+
+      stmt.execute("SELECT yb_pg_stat_plans_reset(1, 1, 1, 3)");
+
+      for (int planId = cacheSize + 2; planId <= cacheSize + 3; ++planId)
+        stmt.execute("SELECT yb_pg_stat_plans_insert(1, 1, 1, " + planId +
+            ", 'h', 'p', " + ts + ", " + ts + ", 1.0, 1.0)");
+
+      checkCountStar(stmt, cacheSize);
+
+      try (ResultSet rs = stmt.executeQuery(
+          "SELECT COUNT(*) cnt FROM yb_pg_stat_plans " +
+          "WHERE dbid = 1 AND userid = 1 AND queryid = 1 AND planid = " +
+          (cacheSize + 3) + " /* __YB_STAT_PLANS_SKIP */")) {
+        assertTrue(rs.next());
+        assertEquals(rs.getLong("cnt"), 1);
+        assertFalse(rs.next());
+      }
+    }
+  }
+
+  /**
    * testYbQpmTrueLru
    *   (1) tests the true LRU replacement algorithm
    *   (2) checks 'calls', which is the number of times the plans are used
@@ -707,16 +755,16 @@ public class TestYbQpm extends BasePgSQLTest {
       ObjectMapper mapper = new ObjectMapper();
       JsonNode root = mapper.readTree(planText);
 
-      // Plan contains SubPlan 1.
+      // Plan contains SubPlan expr_1.
       List<JsonNode> subplanNames = root.findValues("Subplan Name");
       boolean hasSubPlan1 = subplanNames.stream()
-          .anyMatch(n -> "SubPlan 1".equals(n.asText()));
+          .anyMatch(n -> "SubPlan expr_1".equals(n.asText()));
       assertTrue(hasSubPlan1);
 
-      // SubPlan 1 is referenced in the Hash Join condition.
+      // SubPlan expr_1 is referenced in the Hash Join condition.
       List<JsonNode> hashConds = root.findValues("Hash Cond");
       boolean subPlanInHashCond = hashConds.stream()
-          .anyMatch(n -> n.asText().contains("SubPlan 1"));
+          .anyMatch(n -> n.asText().contains("SubPlan expr_1"));
       assertTrue(subPlanInHashCond);
 
       // Aggregate parent relationship is "SubPlan".
@@ -1078,7 +1126,8 @@ public class TestYbQpm extends BasePgSQLTest {
       // Clear the QPM table.
       stmt.execute("SELECT yb_pg_stat_plans_reset(null, null, null, null)");
 
-      int a1ParamValues[] = {0, 5000, 10000};
+      // Keep values far apart so timing noise cannot reorder execution times.
+      int a1ParamValues[] = {0, 100, 10000};
       String charPattern = new String("\'x%\'");
       long queryId = 0;
       long planId = 0;
@@ -1261,6 +1310,57 @@ public class TestYbQpm extends BasePgSQLTest {
     }
   }
 
+  /**
+   * Reading a truncated QPM dump file fails, deletes the file, loads none of its entries, and
+   * leaves no file open, so later commits in the backend do not warn about unclosed files.
+   */
+  @Test
+  public void testYbQpmReadTruncatedDumpFile() throws Exception {
+    final String skip = " /* __YB_STAT_PLANS_SKIP */";
+    try (Statement stmt = connection.createStatement()) {
+      Path dumpFile;
+      try (ResultSet rs = stmt.executeQuery("SHOW data_directory")) {
+        assertTrue(rs.next());
+        dumpFile = Paths.get(rs.getString(1), "pg_stat", "qpm.stat");
+      }
+
+      stmt.execute("CREATE TABLE qpm_truncated (a INT)");
+      stmt.execute("SELECT yb_pg_stat_plans_reset(null, null, null, null)" + skip);
+      stmt.execute("INSERT INTO qpm_truncated VALUES (1)");
+      stmt.execute("SELECT a FROM qpm_truncated WHERE a = 1");
+      stmt.execute("SELECT count(*) FROM qpm_truncated");
+      try (ResultSet rs = stmt.executeQuery("SELECT yb_pg_stat_plans_write_file()" + skip)) {
+        assertTrue(rs.next());
+        assertEquals(0, rs.getInt(1));
+      }
+
+      // The dump is a 12-byte header, whose last field is the entry count, followed by
+      // fixed-size entries. Cut it in the middle of the second entry.
+      byte[] dump = Files.readAllBytes(dumpFile);
+      int numEntries = ByteBuffer.wrap(dump, 8, 4).order(ByteOrder.nativeOrder()).getInt();
+      assertGreaterThanOrEqualTo(numEntries, 2);
+      int entrySize = (dump.length - 12) / numEntries;
+      Files.write(dumpFile, Arrays.copyOf(dump, 12 + entrySize + entrySize / 2));
+
+      stmt.execute("SELECT yb_pg_stat_plans_reset(null, null, null, null)" + skip);
+      try (ResultSet rs = stmt.executeQuery("SELECT yb_pg_stat_plans_read_file()" + skip)) {
+        assertTrue(rs.next());
+        assertEquals(-1, rs.getInt(1));
+      }
+      assertNull(stmt.getWarnings());
+      assertFalse(Files.exists(dumpFile));
+      assertEquals(0L, getSingleRow(stmt, countStar).getLong(0).longValue());
+      try (ResultSet rs = stmt.executeQuery("SELECT yb_pg_stat_plans_read_file()" + skip)) {
+        assertTrue(rs.next());
+        assertEquals(-1, rs.getInt(1));
+      }
+
+      stmt.execute("SELECT a FROM qpm_truncated WHERE a = 1");
+      assertNull(stmt.getWarnings());
+      assertEquals(1L, getSingleRow(stmt, countStar).getLong(0).longValue());
+    }
+  }
+
   public void writeReadQpmDumpFile(Statement stmt, boolean log) throws Exception {
 
     if (log)
@@ -1331,7 +1431,7 @@ public class TestYbQpm extends BasePgSQLTest {
     List<QueryInfo> list = Arrays.asList(queryInfo);
     Collections.shuffle(list, randLocal);
 
-    QueryInfo[] shuffledQueryInfo = (QueryInfo[]) list.toArray();
+    QueryInfo[] shuffledQueryInfo = list.toArray(new QueryInfo[0]);
 
     return shuffledQueryInfo;
   }
@@ -1384,6 +1484,7 @@ public class TestYbQpm extends BasePgSQLTest {
                 executeStmts(shuffledQueryInfo, false, debug, null);
 
             } catch (Exception e) {
+                LOG.error("Stress thread " + threadId + " failed", e);
                 hitException = true;
             }
 

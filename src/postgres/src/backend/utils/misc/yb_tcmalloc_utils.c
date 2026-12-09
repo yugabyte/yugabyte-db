@@ -39,12 +39,18 @@
 #include "storage/procarray.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
+#include "utils/guc_hooks.h"
 #include "utils/tuplestore.h"
 #include "yb/yql/pggate/util/ybc_util.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 #include "yb_tcmalloc_utils.h"
 
 int			yb_log_heap_snapshot_on_exit_threshold = -1;
+int			yb_startup_free_memory_release_threshold = 0;
+int			yb_tcmalloc_skip_subrelease_short_interval = 0;
+int			yb_tcmalloc_skip_subrelease_long_interval = 0;
+bool		yb_tcmalloc_release_after_statement = true;
+bool		yb_tcmalloc_drain_cpu_caches_after_statement = false;
 
 static void YbLogHeapSnapshotProcExit(int status, Datum arg);
 
@@ -117,9 +123,6 @@ yb_backend_heap_snapshot_internal(bool peak_heap, FunctionCallInfo fcinfo)
 	}
 
 	pfree(snapshot);
-
-	/* clean up and return the tuplestore */
-	tuplestore_donestoring(tupstore);
 }
 
 Datum
@@ -216,7 +219,7 @@ yb_log_backend_heap_snapshot_internal(int pid, bool peak_heap)
 
 	ProcSignalReason reason = peak_heap ? PROCSIG_LOG_HEAP_SNAPSHOT_PEAK : PROCSIG_LOG_HEAP_SNAPSHOT;
 
-	if (SendProcSignal(pid, reason, proc->backendId) < 0)
+	if (SendProcSignal(pid, reason, GetNumberFromPGProc(proc)) < 0)
 	{
 		ereport(WARNING, (errmsg("could not send signal to process %d: %m", pid)));
 		return false;
@@ -328,4 +331,70 @@ YbLogHeapSnapshotProcExit(int status, Datum arg)
 			YBCDumpTcMallocHeapProfile(true, 100);
 		}
 	}
+}
+
+/*
+ * Connection startup frees most of what it allocates (fetched catalog data,
+ * relcache build scratch), but TCMalloc keeps the freed pages in its page
+ * heap, so an idle connection would hold them for its whole lifetime.  A
+ * positive threshold leaves alone a backend that freed little, which saves the
+ * release syscalls.
+ *
+ * Startup is the backend's recent demand peak, so a plain release would keep
+ * free pages mapped to cover that peak.  Request more than is free: TCMalloc
+ * subtracts from each request what earlier releases returned beyond their
+ * request.
+ */
+void
+YbReleaseFreeMemoryAfterStartup(void)
+{
+	YbcTcmallocStats stats;
+
+	if (yb_startup_free_memory_release_threshold < 0)
+		return;
+
+	HandleYBStatus(YBCGetHeapConsumption(&stats));
+	if (stats.pageheap_free_bytes >=
+		(int64) yb_startup_free_memory_release_threshold * 1024)
+		YBCTCMallocReleaseFreeMemory(PG_INT64_MAX);
+}
+
+const char *
+show_tcmalloc_sample_period(void)
+{
+	static char nbuf[32];
+
+	snprintf(nbuf, sizeof(nbuf), "%" PRId64, YBCGetTCMallocSamplingPeriod());
+	return nbuf;
+}
+
+void
+assign_tcmalloc_sample_period(int newval, void *extra)
+{
+	YBCSetTCMallocSamplingPeriod(newval);
+}
+
+/*
+ * Called once the reply to a statement has been flushed, so the client does
+ * not wait for it.  Without the release, a backend can keep the pages that a
+ * large statement freed for the rest of its lifetime.
+ *
+ * The lookback GUCs apply to this release only.  The TCMalloc GC that runs
+ * during statements keeps TCMalloc's own lookbacks, which hold on to the free
+ * pages that cover the statement's recent peak instead of subreleasing them.
+ *
+ * The drain must come first: it returns the objects held in the per-CPU
+ * caches to the central free lists, which can free whole spans for the
+ * release to return.  It visits every size class on every CPU that the
+ * backend ran on, which costs tens of microseconds per statement.
+ */
+void
+YbReleaseTCMallocMemoryAfterStatement(void)
+{
+	if (yb_tcmalloc_drain_cpu_caches_after_statement)
+		YBCTCMallocDrainCpuCaches();
+	if (yb_tcmalloc_release_after_statement)
+		YBCTCMallocReleaseMemoryToSystemWithLookbacks(PG_INT64_MAX,
+													  yb_tcmalloc_skip_subrelease_short_interval,
+													  yb_tcmalloc_skip_subrelease_long_interval);
 }

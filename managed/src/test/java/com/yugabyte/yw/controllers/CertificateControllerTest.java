@@ -549,4 +549,66 @@ public class CertificateControllerTest extends FakeDBApplication {
     assertBadRequest(
         createDuplicateCertificateResult, "Certificate with name - test_dup_cert already exists");
   }
+
+  private static final List<String> INVALID_LABELS =
+      Arrays.asList("na#b", "na;b", "na'b", "na\"b", "na\nb", "na b", "na$(id)", "na~1", "-na");
+
+  @Test
+  public void testValidateCertLabel() {
+    String longest = "a".repeat(CertificateHelper.CERT_LABEL_MAX_LENGTH);
+    for (String label : Arrays.asList("a", "0", "yb-admin-db", "my_cert.v2", "A-b_c.D", longest)) {
+      CertificateHelper.validateCertLabel(label);
+    }
+    List<String> invalid = new ArrayList<>(INVALID_LABELS);
+    invalid.add("");
+    invalid.add(longest + "a");
+    invalid.add(null);
+    for (String label : invalid) {
+      Result result = assertPlatformException(() -> CertificateHelper.validateCertLabel(label));
+      assertBadRequest(result, "Invalid certificate label");
+    }
+  }
+
+  @Test
+  public void testUploadCertificateWithInvalidLabel() {
+    int certCount = CertificateInfo.getAll(customer.getUuid()).size();
+    String certContent = TestUtils.readResource("platform.dev.crt");
+    Date date = new Date();
+    for (String label : INVALID_LABELS) {
+      ObjectNode certConfig = Json.newObject();
+      certConfig.put("label", label);
+      certConfig.put("certContent", certContent);
+      certConfig.put("certStart", date.getTime());
+      certConfig.put("certExpiry", date.getTime());
+      certConfig.put("certType", "CustomCertHostPath");
+      ObjectNode certJson = Json.newObject();
+      certJson.put("rootCertPath", "/tmp/rootCertPath");
+      certJson.put("nodeCertPath", "/tmp/nodeCertPath");
+      certJson.put("nodeKeyPath", "/tmp/nodeKeyPath");
+      certConfig.set("customCertInfo", certJson);
+
+      Result result =
+          assertPlatformException(() -> uploadCertificate(customer.getUuid(), certConfig));
+
+      assertBadRequest(result, "Invalid certificate label");
+    }
+    assertEquals(certCount, CertificateInfo.getAll(customer.getUuid()).size());
+    assertAuditEntry(0, customer.getUuid());
+  }
+
+  @Test
+  public void testCreateSelfSignedCertificateWithInvalidLabel() {
+    int certCount = CertificateInfo.getAll(customer.getUuid()).size();
+    for (String label : INVALID_LABELS) {
+      ObjectNode bodyJson = Json.newObject();
+      bodyJson.put("label", label);
+
+      Result result =
+          assertPlatformException(() -> createSelfSignedCertificate(customer.getUuid(), bodyJson));
+
+      assertBadRequest(result, "Invalid certificate label");
+    }
+    assertEquals(certCount, CertificateInfo.getAll(customer.getUuid()).size());
+    assertAuditEntry(0, customer.getUuid());
+  }
 }

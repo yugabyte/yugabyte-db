@@ -71,7 +71,9 @@ SELECT COUNT(*) FROM simple WHERE ind_a = 2 OR (ind_b < 10 AND ind_b % 2 = 0);
 \set query ':P :Q1 SELECT * FROM simple WHERE k IN (1, 2) OR ind_a IN (4, 6) ORDER BY k;'
 \i :run_query
 
-\set query ':P :Q1 SELECT * FROM simple WHERE k = 1 OR k = 2 OR ind_a = 4 OR ind_a = 6 ORDER BY k;'
+-- The ::int8 casts give the second arm on each column a different operator, so
+-- the planner does not group the equalities into one = ANY per index.
+\set query ':P :Q1 SELECT * FROM simple WHERE k = 1 OR k = 2::int8 OR ind_a = 4 OR ind_a = 6::int8 ORDER BY k;'
 \i :run_query
 
 -- test non-existent results
@@ -180,7 +182,7 @@ SET yb_fetch_size_limit = 0;
 SET yb_fetch_row_limit = 0;
 SET yb_fetch_size_limit = '1kB';
 
-\set explain 'EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF)'
+\set explain 'EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, BUFFERS OFF)'
 :query
 
 RESET yb_fetch_row_limit;
@@ -221,6 +223,53 @@ SET work_mem TO '100kB';
 -- where the third bitmap index scan exceeds work_mem
 \set query ':explain :Q1 SELECT * FROM multi WHERE a < 1000 OR (b > 0 AND (c < 3000 OR c > 15000)) ORDER BY a;'
 :query
+
+-- A bitmap scan does not take a pushed-down LIMIT, so its first page comes
+-- back full.  Exceeding work_mem drops the node to a full table scan, which
+-- does take the bound.  Own table because the fallback has to be predicted by
+-- the planner as well as hit by the executor, and that needs statistics;
+-- "multi" is deliberately never analyzed.  DEBUG needs the
+-- non-deterministic-field guard off, so the helper drops the volatile lines
+-- and leaves the plan shape, the storage counters and the first fetch limit
+-- as the assertion.
+CREATE TABLE bm_limit (a INT, b INT, PRIMARY KEY (a ASC));
+CREATE INDEX ON bm_limit (b ASC);
+INSERT INTO bm_limit SELECT i, i FROM generate_series(1, 10000) i;
+ANALYZE bm_limit;
+
+CREATE FUNCTION explain_bitmap_first_fetch(query text) RETURNS SETOF text
+LANGUAGE plpgsql AS $$
+DECLARE
+    line text;
+BEGIN
+    FOR line IN EXECUTE 'EXPLAIN (ANALYZE, DIST, DEBUG, COSTS OFF, SUMMARY OFF, TIMING OFF) ' || query
+    LOOP
+        CONTINUE WHEN line ~ '^\s*(Metric |Estimated |Average ybctid|Storage \w+ Read Execution Time)';
+        RETURN NEXT line;
+    END LOOP;
+END;
+$$;
+
+-- yb_enable_cbo rather than yb_enable_base_scans_cost_model, which the rest
+-- of this file uses: RESET on the latter lands on its own built-in default
+-- and drags yb_enable_cbo down to legacy_mode with it, changing later plans.
+SET yb_enable_cbo = on;
+SET yb_explain_hide_non_deterministic_fields = off;
+\set bmlimit '/*+ BitmapScan(bm_limit) */ SELECT * FROM bm_limit WHERE a < 5000 OR b > 9000 LIMIT 10'
+
+-- exceeds work_mem: the fallback table scan takes the bound, and DocDB
+-- returns only its rows
+SELECT explain_bitmap_first_fetch(:'bmlimit');
+
+-- does not exceed work_mem: no bound, the first page comes back full
+SET work_mem TO '4MB';
+SELECT explain_bitmap_first_fetch(:'bmlimit');
+
+SET work_mem TO '100kB';
+RESET yb_explain_hide_non_deterministic_fields;
+RESET yb_enable_cbo;
+DROP FUNCTION explain_bitmap_first_fetch(text);
+DROP TABLE bm_limit;
 
 -- check aggregate pushdown
 SET yb_enable_expression_pushdown = true;
@@ -305,7 +354,10 @@ $$ AS query \gset
 \i :run_query
 
 -- PxQxR: explain/run x expression_pushdown x target
--- test where casting may cause us to require recheck
+-- test where casting may cause us to require recheck.  An out-of-range
+-- inequality leaves its key unbound, so the scan reads and rechecks.  An
+-- out-of-range equality makes the scan unsatisfiable instead, so it reads
+-- nothing.
 \set explain 'EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF)'
 \set Q1 '/*+ BitmapScan(t) */'
 \set Q2 '/*+ BitmapScan(t) Set(yb_enable_expression_pushdown false) */'
@@ -313,6 +365,8 @@ $$ AS query \gset
 \set query ':P :Q SELECT :R FROM recheck_test t WHERE int4_col = 2147483647;'
 \i :run_query
 \set query ':P :Q SELECT :R FROM recheck_test t WHERE int4_col = 2147483648;'
+\i :run_query
+\set query ':P :Q SELECT :R FROM recheck_test t WHERE int4_col > 2147483648;'
 \i :run_query
 
 \set Q1 '/*+ NestLoop(s t) BitmapScan(t) Set(yb_bnl_batch_size 1) */'
@@ -353,13 +407,16 @@ SELECT $$
 $$ AS query \gset
 \i :run_query
 
+-- The hash primary key cannot serve the k_text ranges, so these statements
+-- have no bitmap path. Name the primary key in the hint to keep
+-- pk_text_v_int_idx out of the fallback plan.
 SELECT $$
-:P :Q1 SELECT * FROM pk_text WHERE (v_int < 10 AND v_int % 2 = 1) OR (k_text LIKE '999%' AND k_text LIKE '%5') ORDER BY v_int;
+:P /*+ BitmapScan(pk_text pk_text_pkey) */ SELECT * FROM pk_text WHERE (v_int < 10 AND v_int % 2 = 1) OR (k_text LIKE '999%' AND k_text LIKE '%5') ORDER BY v_int;
 $$ AS query \gset
 \i :run_query
 
 SELECT $$
-:P :Q1 SELECT * FROM pk_text WHERE v_int < 5 OR k_text < '11' ORDER BY v_int;
+:P /*+ BitmapScan(pk_text pk_text_pkey) */ SELECT * FROM pk_text WHERE v_int < 5 OR k_text < '11' ORDER BY v_int;
 $$ AS query \gset
 \i :run_query
 

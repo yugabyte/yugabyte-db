@@ -3,7 +3,7 @@
  * nodeLimit.c
  *	  Routines to handle limiting of query results where appropriate
  *
- * Portions Copyright (c) 1996-2022, PostgreSQL Global Development Group
+ * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
  *
  *
@@ -24,7 +24,6 @@
 #include "executor/executor.h"
 #include "executor/nodeLimit.h"
 #include "miscadmin.h"
-#include "nodes/nodeFuncs.h"
 
 /* YB includes */
 #include "pg_yb_utils.h"
@@ -72,8 +71,7 @@ ExecLimit(PlanState *pstate)
 			 */
 			recompute_limits(node);
 
-			/* FALL THRU */
-			yb_switch_fallthrough();
+			pg_fallthrough;
 
 		case LIMIT_RESCAN:
 
@@ -96,10 +94,15 @@ ExecLimit(PlanState *pstate)
 			 * YB: If the limit is invalid (i.e. noCount = true), we need to
 			 * use the default limit in yb. Otherwise, we use the one
 			 * prescribed by this node.
+			 * The value of the LIMIT clause is captured to be used as the
+			 * limit by pgvector extension if there are any vector index scans.
 			 */
 			if (IsYugaByteEnabled())
+			{
 				pstate->state->yb_exec_params.plan_limit =
 					node->noCount ? 0 : node->count + node->offset;
+				pstate->state->yb_exec_params.vector_limit = node->count;
+			}
 
 			/*
 			 * Fetch rows from subplan until we reach position > offset.
@@ -229,8 +232,7 @@ ExecLimit(PlanState *pstate)
 			}
 
 			Assert(node->lstate == LIMIT_WINDOWEND_TIES);
-			/* FALL THRU */
-			yb_switch_fallthrough();
+			pg_fallthrough;
 
 		case LIMIT_WINDOWEND_TIES:
 			if (ScanDirectionIsForward(direction))
@@ -548,7 +550,6 @@ ExecInitLimit(Limit *node, EState *estate, int eflags)
 void
 ExecEndLimit(LimitState *node)
 {
-	ExecFreeExprContext(&node->ps);
 	ExecEndNode(outerPlanState(node));
 }
 
@@ -556,6 +557,8 @@ ExecEndLimit(LimitState *node)
 void
 ExecReScanLimit(LimitState *node)
 {
+	PlanState  *outerPlan = outerPlanState(node);
+
 	/*
 	 * Recompute limit/offset in case parameters changed, and reset the state
 	 * machine.  We must do this before rescanning our child node, in case
@@ -567,6 +570,6 @@ ExecReScanLimit(LimitState *node)
 	 * if chgParam of subnode is not null then plan will be re-scanned by
 	 * first ExecProcNode.
 	 */
-	if (node->ps.lefttree->chgParam == NULL)
-		ExecReScan(node->ps.lefttree);
+	if (outerPlan->chgParam == NULL)
+		ExecReScan(outerPlan);
 }

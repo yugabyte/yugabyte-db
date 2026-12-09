@@ -24,9 +24,11 @@
 #include "catalog/pg_amproc_d.h"
 #include "catalog/pg_attrdef_d.h"
 #include "catalog/pg_cast_d.h"
+#include "catalog/pg_class.h"
 #include "catalog/pg_collation_d.h"
 #include "catalog/pg_constraint_d.h"
 #include "catalog/pg_conversion_d.h"
+#include "catalog/pg_default_acl_d.h"
 #include "catalog/pg_extension_d.h"
 #include "catalog/pg_foreign_data_wrapper_d.h"
 #include "catalog/pg_foreign_server_d.h"
@@ -572,14 +574,14 @@ ProcessRewrittenIndexes(Oid rel_oid, const char *schema_name, List **new_rel_lis
 }
 
 void
-ProcessNewRelationsList(JsonbParseState *state, List **rel_list)
+ProcessNewRelationsList(JsonbInState *state, List **rel_list)
 {
 	if (!*rel_list)
 		return;
 
 	/* Add the extra context to the JSON output. */
 	AddJsonKey(state, "new_rel_map");
-	(void) pushJsonbValue(&state, WJB_BEGIN_ARRAY, NULL);
+	(void) pushJsonbValue(state, WJB_BEGIN_ARRAY, NULL);
 
 	ListCell   *l;
 
@@ -587,7 +589,7 @@ ProcessNewRelationsList(JsonbParseState *state, List **rel_list)
 	{
 		YbNewRelMapEntry *entry = (YbNewRelMapEntry *) lfirst(l);
 
-		(void) pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
+		(void) pushJsonbValue(state, WJB_BEGIN_OBJECT, NULL);
 		AddStringJsonEntry(state, "rel_name", entry->name);
 		AddStringJsonEntry(state, "rel_namespace", entry->namespace);
 		AddNumericJsonEntry(state, "relfile_oid", entry->relfile_oid);
@@ -595,13 +597,13 @@ ProcessNewRelationsList(JsonbParseState *state, List **rel_list)
 			AddNumericJsonEntry(state, "colocation_id", entry->colocation_id);
 		if (entry->is_index)
 			AddBoolJsonEntry(state, "is_index", true);
-		(void) pushJsonbValue(&state, WJB_END_OBJECT, NULL);
+		(void) pushJsonbValue(state, WJB_END_OBJECT, NULL);
 
 		pfree(entry->name);
 		pfree(entry);
 	}
 
-	(void) pushJsonbValue(&state, WJB_END_ARRAY, NULL);
+	(void) pushJsonbValue(state, WJB_END_ARRAY, NULL);
 }
 
 bool
@@ -758,7 +760,7 @@ GetSourceEventTriggerDDLCommands(YbCommandInfo **info_array_out)
 }
 
 void
-PushEnumLabelMap(JsonbParseState *state, char *map_key,
+PushEnumLabelMap(JsonbInState *state, char *map_key,
 				 List *enum_label_list)
 {
 	if (!enum_label_list)
@@ -773,7 +775,7 @@ PushEnumLabelMap(JsonbParseState *state, char *map_key,
 	 *----------
 	 */
 	AddJsonKey(state, map_key);
-	(void) pushJsonbValue(&state, WJB_BEGIN_ARRAY, NULL);
+	(void) pushJsonbValue(state, WJB_BEGIN_ARRAY, NULL);
 
 	ListCell   *l;
 
@@ -781,21 +783,21 @@ PushEnumLabelMap(JsonbParseState *state, char *map_key,
 	{
 		YbEnumLabelMapEntry *entry = (YbEnumLabelMapEntry *) lfirst(l);
 
-		(void) pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
+		(void) pushJsonbValue(state, WJB_BEGIN_OBJECT, NULL);
 		AddNumericJsonEntry(state, "enum_oid", entry->enum_oid);
 		AddStringJsonEntry(state, "label", entry->label_name);
 		AddNumericJsonEntry(state, "label_oid", entry->label_oid);
-		(void) pushJsonbValue(&state, WJB_END_OBJECT, NULL);
+		(void) pushJsonbValue(state, WJB_END_OBJECT, NULL);
 
 		pfree(entry->label_name);
 		pfree(entry);
 	}
 
-	(void) pushJsonbValue(&state, WJB_END_ARRAY, NULL);
+	(void) pushJsonbValue(state, WJB_END_ARRAY, NULL);
 }
 
 void
-PushNameToOidMap(JsonbParseState *state, char *map_key,
+PushNameToOidMap(JsonbInState *state, char *map_key,
 				 List *name_to_oid_info_list)
 {
 	if (!name_to_oid_info_list)
@@ -810,7 +812,7 @@ PushNameToOidMap(JsonbParseState *state, char *map_key,
 	 *----------
 	 */
 	AddJsonKey(state, map_key);
-	(void) pushJsonbValue(&state, WJB_BEGIN_ARRAY, NULL);
+	(void) pushJsonbValue(state, WJB_BEGIN_ARRAY, NULL);
 
 	ListCell   *l;
 
@@ -818,22 +820,22 @@ PushNameToOidMap(JsonbParseState *state, char *map_key,
 	{
 		YbNameToOidMapEntry *entry = (YbNameToOidMapEntry *) lfirst(l);
 
-		(void) pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
+		(void) pushJsonbValue(state, WJB_BEGIN_OBJECT, NULL);
 		AddStringJsonEntry(state, "schema", entry->schema);
 		AddStringJsonEntry(state, "name", entry->name);
 		AddNumericJsonEntry(state, "oid", entry->oid);
-		(void) pushJsonbValue(&state, WJB_END_OBJECT, NULL);
+		(void) pushJsonbValue(state, WJB_END_OBJECT, NULL);
 
 		pfree(entry->schema);
 		pfree(entry->name);
 		pfree(entry);
 	}
 
-	(void) pushJsonbValue(&state, WJB_END_ARRAY, NULL);
+	(void) pushJsonbValue(state, WJB_END_ARRAY, NULL);
 }
 
 void
-PushVariable(JsonbParseState *state, char *guc_name)
+PushVariable(JsonbInState *state, char *guc_name)
 {
 	char *value = GetConfigOptionByName(guc_name, NULL, false);
 
@@ -849,10 +851,10 @@ PushVariable(JsonbParseState *state, char *guc_name)
 }
 
 void
-PushVariableMap(JsonbParseState *state)
+PushVariableMap(JsonbInState *state)
 {
 	AddJsonKey(state, "variables");
-	(void) pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
+	(void) pushJsonbValue(state, WJB_BEGIN_OBJECT, NULL);
 
 	/*----------
 	 * To maximize safety, we always record the session variables.
@@ -865,11 +867,31 @@ PushVariableMap(JsonbParseState *state)
 #include "xcluster_ddl_replication_gucs.def"
 #undef X
 
-	(void) pushJsonbValue(&state, WJB_END_OBJECT, NULL);
+	(void) pushJsonbValue(state, WJB_END_OBJECT, NULL);
+}
+
+char *
+PushAnalyzedRelation(JsonbInState *state, Oid relid)
+{
+	char	   *relname = get_rel_name(relid);
+	char	   *nspname = get_namespace_name(get_rel_namespace(relid));
+
+	if (!relname || !nspname)
+		return NULL;
+
+	AddJsonKey(state, "analyze_rels");
+	(void) pushJsonbValue(state, WJB_BEGIN_ARRAY, NULL);
+	(void) pushJsonbValue(state, WJB_BEGIN_OBJECT, NULL);
+	AddStringJsonEntry(state, "rel_name", relname);
+	AddStringJsonEntry(state, "rel_namespace", nspname);
+	(void) pushJsonbValue(state, WJB_END_OBJECT, NULL);
+	(void) pushJsonbValue(state, WJB_END_ARRAY, NULL);
+
+	return psprintf("ANALYZE %s", quote_qualified_identifier(nspname, relname));
 }
 
 bool
-ProcessSourceEventTriggerDDLCommands(JsonbParseState *state)
+ProcessSourceEventTriggerDDLCommands(JsonbInState *state)
 {
 	/*
 	 * First copy the command information that we get by using SPI_execute so
@@ -1152,6 +1174,7 @@ ProcessSourceEventTriggerDroppedObjects(CommandTag tag)
 			case CollationRelationId:
 			case ConstraintRelationId:
 			case ConversionRelationId:
+			case DefaultAclRelationId:
 			case ExtensionRelationId:
 			case ForeignDataWrapperRelationId:
 			case ForeignServerRelationId:

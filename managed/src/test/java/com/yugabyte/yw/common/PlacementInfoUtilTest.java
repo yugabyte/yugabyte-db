@@ -30,6 +30,7 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.Mockito.when;
+import static play.mvc.Http.Status.BAD_REQUEST;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.collect.ImmutableList;
@@ -40,6 +41,7 @@ import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.common.PlacementInfoUtil.SelectMastersResult;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.controllers.handlers.UniverseCRUDHandler;
 import com.yugabyte.yw.forms.NodeInstanceFormData;
@@ -156,16 +158,19 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
       userIntent.universeName = univName;
       userIntent.replicationFactor = replFactor;
       userIntent.numNodes = numNodes;
-      userIntent.provider = provider.getUuid().toString();
       userIntent.regionList = regionList;
-      userIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
       userIntent.ybSoftwareVersion = "0.0.1";
-      userIntent.accessKeyCode = "akc";
-      userIntent.providerType = cloud;
       userIntent.preferredRegion = r1.getUuid();
-      userIntent.deviceInfo = new DeviceInfo();
-      userIntent.deviceInfo.volumeSize = 100;
-      userIntent.deviceInfo.numVolumes = 1;
+
+      ProviderInitializer providerInitializer =
+          TestUtils.intentProviderInitializer(userIntent, provider);
+      providerInitializer.setInstanceType(ApiUtils.UTIL_INST_TYPE);
+      providerInitializer.setAccessCode("akc");
+      DeviceInfo deviceInfo = new DeviceInfo();
+      deviceInfo.volumeSize = 100;
+      deviceInfo.numVolumes = 1;
+      providerInitializer.setDeviceInfo(deviceInfo);
+
       Universe.saveDetails(univUuid, ApiUtils.mockUniverseUpdater(userIntent));
       universe = Universe.getOrBadRequest(univUuid);
       final Collection<NodeDetails> nodes = universe.getNodes();
@@ -346,12 +351,16 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     userIntent.numNodes = rf;
     userIntent.replicationFactor = rf;
     userIntent.ybSoftwareVersion = "yb-version";
-    userIntent.accessKeyCode = "demo-access";
-    userIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
     userIntent.regionList = ImmutableList.of(region.getUuid());
     userIntent.universeName = t.univName;
-    userIntent.providerType = t.cloudType;
-    userIntent.provider = t.provider.getUuid().toString();
+
+    TestUtils.initUserIntent(
+        userIntent,
+        t.provider.getUuid(),
+        t.cloudType,
+        ApiUtils.UTIL_INST_TYPE,
+        ApiUtils.getDummyDeviceInfo(1, 100),
+        "demo-access");
     return userIntent;
   }
 
@@ -418,10 +427,15 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     rrIntent.replicationFactor = 1;
     rrIntent.numNodes = 1;
     rrIntent.universeName = universe.getName();
-    rrIntent.provider = provider.getUuid().toString();
     rrIntent.regionList = Collections.singletonList(region.getUuid());
-    rrIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
-    rrIntent.imageBundleUUID = UUID.randomUUID();
+
+    TestUtils.initUserIntent(
+            rrIntent,
+            provider,
+            ApiUtils.UTIL_INST_TYPE,
+            ApiUtils.getDummyDeviceInfo(1, 100),
+            "demo-access")
+        .setImageBundleUUID(UUID.randomUUID());
 
     UniverseDefinitionTaskParams.Cluster asyncCluster =
         new UniverseDefinitionTaskParams.Cluster(
@@ -565,7 +579,7 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
       Universe.saveDetails(univUuid, t.setAzUUIDs());
       t.setAzUUIDs(udtp);
       setPerAZCounts(primaryCluster.placementInfo, udtp.nodeDetailsSet);
-      primaryCluster.userIntent.instanceType = "m4.medium";
+      TestUtils.updateInstanceType(primaryCluster.userIntent, "m4.medium");
 
       // In case of onprem we need to add nodes.
       if (t.cloudType.equals(onprem)) {
@@ -644,7 +658,7 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
       Universe.saveDetails(univUuid, t.setAzUUIDs());
       udtp.setUniverseUUID(univUuid);
       primaryCluster.userIntent.numNodes = INITIAL_NUM_NODES - 2;
-      primaryCluster.userIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
+      TestUtils.updateInstanceType(primaryCluster.userIntent, ApiUtils.UTIL_INST_TYPE);
       primaryCluster.userIntent.ybSoftwareVersion = "0.0.1";
       t.setAzUUIDs(udtp);
       setPerAZCounts(primaryCluster.placementInfo, udtp.nodeDetailsSet);
@@ -703,7 +717,7 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
       Universe.saveDetails(univUuid, t.setAzUUIDs());
       udtp.setUniverseUUID(univUuid);
       primaryCluster.userIntent.numNodes = INITIAL_NUM_NODES - 1;
-      primaryCluster.userIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
+      TestUtils.updateInstanceType(primaryCluster.userIntent, ApiUtils.UTIL_INST_TYPE);
       primaryCluster.userIntent.ybSoftwareVersion = "0.0.1";
       t.setAzUUIDs(udtp);
       setPerAZCounts(primaryCluster.placementInfo, udtp.nodeDetailsSet);
@@ -842,6 +856,48 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
   }
 
   @Test
+  public void testPrimaryReplicationFactorNineRequiresRuntimeConfig() {
+    mutableConfigFactory
+        .globalRuntimeConf()
+        .setValue(GlobalConfKeys.enablePrimaryRf9.getKey(), "false");
+
+    UnsupportedOperationException disabledEx =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () -> PlacementInfoUtil.verifyNumNodesAndRF(ClusterType.PRIMARY, 9, 9));
+    assertTrue(disabledEx.getMessage().contains("Replication factor 9 not allowed"));
+
+    try {
+      mutableConfigFactory
+          .globalRuntimeConf()
+          .setValue(GlobalConfKeys.enablePrimaryRf9.getKey(), "true");
+      PlacementInfoUtil.verifyNumNodesAndRF(ClusterType.PRIMARY, 9, 9);
+    } finally {
+      mutableConfigFactory
+          .globalRuntimeConf()
+          .setValue(GlobalConfKeys.enablePrimaryRf9.getKey(), "false");
+    }
+  }
+
+  @Test
+  public void testPrimaryReplicationFactorNineAllowedOnlyForExistingRf9WhenDisabled() {
+    mutableConfigFactory
+        .globalRuntimeConf()
+        .setValue(GlobalConfKeys.enablePrimaryRf9.getKey(), "false");
+
+    PlacementInfoUtil.verifyNumNodesAndRF(
+        ClusterType.PRIMARY, 9, 9, 9 /* currentReplicationFactor */);
+
+    UnsupportedOperationException increaseEx =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () ->
+                PlacementInfoUtil.verifyNumNodesAndRF(
+                    ClusterType.PRIMARY, 9, 9, 7 /* currentReplicationFactor */));
+    assertTrue(increaseEx.getMessage().contains("Replication factor 9 not allowed"));
+  }
+
+  @Test
   public void testReplicationFactorAllowedForReadOnly() {
     for (TestData t : testData) {
       Universe universe = t.universe;
@@ -882,7 +938,7 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     }
     assertEquals(0, PlacementInfoUtil.getMastersToBeRemoved(nodes).size());
     assertEquals(3, nodes.size());
-    primaryCluster.userIntent.instanceType = newType;
+    TestUtils.updateInstanceType(primaryCluster.userIntent, newType);
     PlacementInfoUtil.updateUniverseDefinition(ud, t.customer.getId(), primaryCluster.uuid, CREATE);
     nodes = ud.getNodesInCluster(primaryCluster.uuid);
     assertEquals(0, PlacementInfoUtil.getMastersToProvision(nodes).size());
@@ -1072,7 +1128,7 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
       Cluster primaryCluster = udtp.getPrimaryCluster();
       Universe.saveDetails(univUuid, t.setAzUUIDs());
       udtp.setUniverseUUID(univUuid);
-      primaryCluster.userIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
+      TestUtils.updateInstanceType(primaryCluster.userIntent, ApiUtils.UTIL_INST_TYPE);
       primaryCluster.userIntent.ybSoftwareVersion = "0.0.1";
       t.setAzUUIDs(udtp);
       Map<UUID, Integer> azToNum = PlacementInfoUtil.getAzUuidToNumNodes(udtp.nodeDetailsSet);
@@ -1229,13 +1285,14 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
       t.setAzUUIDs(udtp);
       setPerAZCounts(primaryCluster.placementInfo, udtp.nodeDetailsSet);
       Map<String, String> myTags = ImmutableMap.of("MyKey", "MyValue", "Keys", "Values");
-      primaryCluster.userIntent.instanceTags = myTags;
+      ProviderInitializer pi =
+          TestUtils.existingProviderInitializer(primaryCluster.userIntent).setInstanceTags(myTags);
       switch (mode) {
         case WITH_EXPAND:
           primaryCluster.userIntent.numNodes = INITIAL_NUM_NODES + 2;
           break;
         case WITH_FULL_MOVE:
-          primaryCluster.userIntent.instanceType = "m4.medium";
+          pi.setInstanceType("m4.medium");
           break;
         case DEFAULT:
           break;
@@ -1255,7 +1312,13 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
               : (mode == TagTest.WITH_FULL_MOVE ? INITIAL_NUM_NODES : 0),
           PlacementInfoUtil.getTserversToProvision(nodes).size());
       assertEquals(0, PlacementInfoUtil.getMastersToProvision(nodes).size());
-      assertEquals(myTags, udtp.getPrimaryCluster().userIntent.instanceTags);
+
+      assertEquals(
+          myTags,
+          udtp.getPrimaryCluster()
+              .userIntent
+              .getInstanceTagsForProvider(
+                  udtp.getPrimaryCluster().userIntent.maybeGetSingleProviderUUID().get()));
     }
   }
 
@@ -2020,6 +2083,12 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     // Some additional tests for raised problems.
     "Case 21, 1, r1-az1-1-1-0;r1-az2-3-0-1, 1",
     "Case 22, 5, r1-az1-3-0-3;r2-az2-3-0-2, 0",
+
+    // rf=9, 6 zones, 5 regions, 13 nodes (3 in az1, 2 in each other zone).
+    // After one master per zone, 3 remain and 7 nodes are free (share 3/7).
+    // az1 rounds to 1; the other zones round to 0. Both masters lost to
+    // rounding still have to be placed: 3-2-1-1-1-1.
+    "Case 23, 9, r1-az1-3-0-3;r2-az2-2-0-2;r2-az3-2-0-1;r3-az4-2-0-1;r4-az5-2-0-1;r5-az6-2-0-1, 0",
   })
   // @formatter:on
   public void testSelectMasters_Extended(String name, int rf, String zones, int removedCount) {
@@ -2136,6 +2205,11 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     "Case 4a, 3, r1-az1-2-2-0-1;r1-az2-2-0-1-1;r1-az3-1-0-2-1, 1",
     // Case 5a. Master without tserver.
     "Case 5a, 3, r1-az1-2-0-1-1;r1-az2-0-1-0-1;r1-az3-1-0-1-1, 0",
+    // Fewer tservers than masters. Spare onprem nodes in the zone cover the gap.
+    "Case 6a, 5, r1-az1-1-0-3-3;r1-az2-1-0-1-1;r1-az3-1-0-1-1, 0",
+    "Case 7a, 3, r1-az1-1-1-2-3, 0",
+    // Zone with no tserver: extra masters are cloned from the existing master.
+    "Case 8a, 3, r1-az1-1-0-1-1;r1-az2-0-1-1-2, 0",
   })
   // @formatter:on
   public void testSelectMastersForDedicatedOnprem(
@@ -2143,17 +2217,21 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     UserIntent userIntent = new UserIntent();
     userIntent.replicationFactor = rf;
     userIntent.dedicatedNodes = true;
-    userIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
-    userIntent.masterInstanceType = "m4.medium";
-    userIntent.providerType = onprem;
-    userIntent.provider = UUID.randomUUID().toString();
+    String masterInstanceType = "m4.medium";
+
+    TestUtils.initUserIntent(
+            userIntent,
+            UUID.randomUUID(),
+            onprem,
+            ApiUtils.UTIL_INST_TYPE,
+            ApiUtils.getDummyDeviceInfo(1, 100),
+            "demo-access")
+        .setMasterInstanceType(masterInstanceType);
 
     String defaultRegion = getDefaultRegionCode(zones);
     List<NodeDetails> nodes =
         configureNodesByDescriptor(
-            onprem,
-            zones,
-            (descr) -> new Pair<>(userIntent.masterInstanceType, Integer.parseInt(descr[4])));
+            onprem, zones, (descr) -> new Pair<>(masterInstanceType, Integer.parseInt(descr[4])));
     makeDedicated(nodes, new Cluster(ClusterType.PRIMARY, userIntent));
     SelectMastersResult selection = selectMasters(null, nodes, defaultRegion, true, userIntent);
     verifyMasters(
@@ -2176,17 +2254,21 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     UserIntent userIntent = new UserIntent();
     userIntent.replicationFactor = rf;
     userIntent.dedicatedNodes = true;
-    userIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
-    userIntent.masterInstanceType = "m4.medium";
-    userIntent.providerType = onprem;
-    userIntent.provider = UUID.randomUUID().toString();
+    String masterInstanceType = "m4.medium";
+
+    TestUtils.initUserIntent(
+            userIntent,
+            UUID.randomUUID(),
+            onprem,
+            ApiUtils.UTIL_INST_TYPE,
+            ApiUtils.getDummyDeviceInfo(1, 100),
+            "demo-access")
+        .setMasterInstanceType(masterInstanceType);
 
     String defaultRegion = getDefaultRegionCode(zones);
     List<NodeDetails> nodes =
         configureNodesByDescriptor(
-            onprem,
-            zones,
-            (descr) -> new Pair<>(userIntent.masterInstanceType, Integer.parseInt(descr[4])));
+            onprem, zones, (descr) -> new Pair<>(masterInstanceType, Integer.parseInt(descr[4])));
     makeDedicated(nodes, new Cluster(ClusterType.PRIMARY, userIntent));
     String errorMessage =
         assertThrows(
@@ -2487,13 +2569,18 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     userIntent.universeName = "Testuniverse";
     userIntent.replicationFactor = 3;
     userIntent.numNodes = 5;
-    userIntent.provider = provider.getCode();
     userIntent.regionList = regionList;
-    userIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
     userIntent.ybSoftwareVersion = "0.0.1";
-    userIntent.accessKeyCode = "akc";
     userIntent.providerType = cloud;
     userIntent.preferredRegion = r1.getUuid();
+
+    TestUtils.initUserIntent(
+        userIntent,
+        provider.getUuid(),
+        cloud,
+        ApiUtils.UTIL_INST_TYPE,
+        ApiUtils.getDummyDeviceInfo(1, 100),
+        "akc");
 
     // Using default region. Only AZs from the default region should have
     // replicationFactor = 1.
@@ -2755,7 +2842,9 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
 
     // Emulating the `change InstanceType` operation if needed...
     if (changeInstanceType) {
-      universe.getUniverseDetails().getPrimaryCluster().userIntent.instanceType = "m2.medium";
+      TestUtils.updateInstanceType(
+          universe.getUniverseDetails().getPrimaryCluster().userIntent, "m2.medium");
+
       NodeDetails node = universe.getNodeOrBadRequest("host-n0");
 
       // Copying node.
@@ -3013,6 +3102,112 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     return result;
   }
 
+  private Provider newTestProvider() {
+    String customerCode = String.valueOf(customerIdx.nextInt(99999));
+    Customer customer =
+        ModelFactory.testCustomer(customerCode, String.format("Test Customer %s", customerCode));
+    return ModelFactory.newProvider(customer, CloudType.aws);
+  }
+
+  private void assertDuplicateZoneRejected(PlacementInfo pi, String zoneCode, String regionCode) {
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class, () -> PlacementInfoUtil.validateNoZoneDuplicates(pi));
+    assertEquals(BAD_REQUEST, e.getHttpStatus());
+    assertThat(
+        e.getMessage(),
+        RegexMatcher.matchesRegex(
+            ".*Found duplicate zone: " + zoneCode + " in region " + regionCode + " in cloud .*"));
+  }
+
+  @Test
+  public void testValidateNoZoneDuplicatesNullPlacement() {
+    PlacementInfoUtil.validateNoZoneDuplicates(null);
+  }
+
+  @Test
+  public void testValidateNoZoneDuplicatesEmptyPlacement() {
+    PlacementInfoUtil.validateNoZoneDuplicates(new PlacementInfo());
+  }
+
+  @Test
+  public void testValidateNoZoneDuplicatesDistinctZones() {
+    Provider provider = newTestProvider();
+    // Zones of the same region, plus a zone with the same code in another region: the master
+    // identifies a zone by cloud:region:zone, so those are different zones.
+    PlacementInfo pi = generatePlacementInfo(provider, 2, 2);
+    Region r2 = Region.getByCode(provider, "r2");
+    AvailabilityZone sameCodeInR2 =
+        AvailabilityZone.createOrThrow(r2, "r1z1", "Same code", "subnet-same");
+    PlacementInfoUtil.addPlacementZone(sameCodeInR2.getUuid(), pi);
+    assertEquals(5, pi.azStream().count());
+
+    PlacementInfoUtil.validateNoZoneDuplicates(pi);
+  }
+
+  @Test
+  public void testValidateNoZoneDuplicatesSameZoneTwiceInRegion() {
+    Provider provider = newTestProvider();
+    PlacementInfo pi = generatePlacementInfo(provider, 2);
+    PlacementRegion region = pi.cloudList.get(0).regionList.get(0);
+    PlacementAZ dup = new PlacementAZ();
+    dup.uuid = region.azList.get(0).uuid;
+    dup.name = region.azList.get(0).name;
+    region.azList.add(dup);
+
+    assertDuplicateZoneRejected(pi, "r1z1", "r1");
+  }
+
+  @Test
+  public void testValidateNoZoneDuplicatesDifferentZonesWithSameCode() {
+    Provider provider = newTestProvider();
+    PlacementInfo pi = generatePlacementInfo(provider, 2);
+    Region r1 = Region.getByCode(provider, "r1");
+    // Nothing in the DB forces zone codes to be unique within a region.
+    AvailabilityZone sameCode = AvailabilityZone.createOrThrow(r1, "r1z1", "Same code", "subnet-x");
+    PlacementInfoUtil.addPlacementZone(sameCode.getUuid(), pi);
+    assertEquals(3, pi.azStream().count());
+
+    assertDuplicateZoneRejected(pi, "r1z1", "r1");
+  }
+
+  @Test
+  public void testValidateNoZoneDuplicatesSameRegionTwice() {
+    Provider provider = newTestProvider();
+    PlacementInfo pi = generatePlacementInfo(provider, 2);
+    PlacementCloud cloud = pi.cloudList.get(0);
+    PlacementRegion region = cloud.regionList.get(0);
+    PlacementRegion dupRegion = new PlacementRegion();
+    dupRegion.uuid = region.uuid;
+    dupRegion.code = region.code;
+    dupRegion.name = region.name;
+    dupRegion.azList.add(region.azList.get(1));
+    cloud.regionList.add(dupRegion);
+
+    assertDuplicateZoneRejected(pi, "r1z2", "r1");
+  }
+
+  @Test
+  public void testValidateNoZoneDuplicatesSameCloudTwice() {
+    Provider provider = newTestProvider();
+    PlacementInfo pi = generatePlacementInfo(provider, 1);
+    pi.cloudList.add(pi.cloudList.get(0));
+
+    assertDuplicateZoneRejected(pi, "r1z1", "r1");
+  }
+
+  @Test
+  public void testValidateNoZoneDuplicatesUnknownZone() {
+    Provider provider = newTestProvider();
+    PlacementInfo pi = generatePlacementInfo(provider, 1);
+    pi.cloudList.get(0).regionList.get(0).azList.get(0).uuid = UUID.randomUUID();
+
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class, () -> PlacementInfoUtil.validateNoZoneDuplicates(pi));
+    assertEquals(BAD_REQUEST, e.getHttpStatus());
+  }
+
   private PlacementAZ getPlacementAZ(PlacementInfo pi, UUID regionUUID, UUID azUUID) {
     for (PlacementRegion region : pi.cloudList.get(0).regionList) {
       for (PlacementAZ az : region.azList) {
@@ -3037,12 +3232,14 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     userIntent.numNodes = 3;
     userIntent.replicationFactor = 1;
     userIntent.ybSoftwareVersion = "yb-version";
-    userIntent.accessKeyCode = "demo-access";
-    userIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
     userIntent.regionList = new ArrayList<>(primaryCluster.userIntent.regionList);
     userIntent.enableYSQL = true;
-    userIntent.provider = primaryCluster.userIntent.provider;
-    userIntent.providerType = primaryCluster.userIntent.providerType;
+
+    ProviderInitializer providerInitializer =
+        TestUtils.intentProviderInitializer(
+            userIntent, primaryCluster.userIntent.maybeGetSingleProviderUUID().get());
+    providerInitializer.setAccessCode("demo-access");
+    providerInitializer.setInstanceType(ApiUtils.UTIL_INST_TYPE);
 
     PlacementInfo pi = new PlacementInfo();
     PlacementInfoUtil.addPlacementZone(t.az1.getUuid(), pi, 1, 1, false);
@@ -3151,9 +3348,14 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     userIntent.numNodes = nodesToRemove * 2;
     userIntent.replicationFactor = 1;
     userIntent.ybSoftwareVersion = "yb-version";
-    userIntent.accessKeyCode = "demo-access";
-    userIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
     userIntent.regionList = new ArrayList<>(primaryCluster.userIntent.regionList);
+
+    TestUtils.initUserIntent(
+        userIntent,
+        provider,
+        ApiUtils.UTIL_INST_TYPE,
+        ApiUtils.getDummyDeviceInfo(1, 100),
+        "demo-access");
 
     PlacementInfo pi = new PlacementInfo();
     PlacementInfoUtil.addPlacementZone(zoneToDecrease.getKey(), pi, 1, nodesToRemove * 2, false);
@@ -3384,30 +3586,49 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     currentNodes.get(2).state = Live;
 
     UserIntent userIntent = new UserIntent();
-    userIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
-    userIntent.masterInstanceType = masterInstanceType;
+    ProviderInitializer pi =
+        TestUtils.getProviderInitializerForTests(userIntent, UUID.randomUUID())
+            .setInstanceType(ApiUtils.UTIL_INST_TYPE)
+            .setMasterInstanceType(masterInstanceType);
 
     Cluster cluster = new Cluster(ClusterType.PRIMARY, userIntent);
     cluster.uuid = clusterUUID;
 
-    // Checking cloud provider - have infinite number nodes.
-    userIntent.providerType = CloudType.aws;
+    // Checking cloud provider - have infinite number nodes. The tracker takes the cloud type from
+    // the zone's provider, so the zones have to belong to a real AWS provider.
+    Provider awsProvider = ModelFactory.newProvider(customer, aws);
+    Region awsRegion = getOrCreate(awsProvider, "aws-r1");
+    AvailabilityZone awsZ1 =
+        AvailabilityZone.createOrThrow(awsRegion, "aws-z1", "aws-z1", "subnet-a1");
+    AvailabilityZone awsZ2 =
+        AvailabilityZone.createOrThrow(awsRegion, "aws-z2", "aws-z2", "subnet-a2");
+    NodeDetails awsNode = new NodeDetails();
+    awsNode.azUuid = awsZ1.getUuid();
+    awsNode.state = ToBeAdded;
+    awsNode.cloudInfo = new CloudSpecificInfo();
+    awsNode.cloudInfo.instance_type = ApiUtils.UTIL_INST_TYPE;
+    awsNode.placementUuid = clusterUUID;
+
+    pi.setProviderType(CloudType.aws);
     AvailableNodeTracker awsNodeTracker =
-        new AvailableNodeTracker(clusterUUID, Collections.singletonList(cluster), currentNodes);
-    assertEquals(Integer.MAX_VALUE, awsNodeTracker.getAvailableForZone(z1.getUuid()));
+        new AvailableNodeTracker(
+            clusterUUID, Collections.singletonList(cluster), Collections.singletonList(awsNode));
+    assertEquals(Integer.MAX_VALUE, awsNodeTracker.getAvailableForZone(awsZ1.getUuid()));
     assertEquals(
         Integer.MAX_VALUE,
-        awsNodeTracker.getAvailableForZone(z1.getUuid(), UniverseTaskBase.ServerType.MASTER));
+        awsNodeTracker.getAvailableForZone(awsZ1.getUuid(), UniverseTaskBase.ServerType.MASTER));
     assertEquals(
         Integer.MAX_VALUE,
-        awsNodeTracker.getAvailableForZone(z1.getUuid(), UniverseTaskBase.ServerType.TSERVER));
-    assertEquals(Integer.MAX_VALUE, awsNodeTracker.getAvailableForZone(z3.getUuid()));
-    awsNodeTracker.acquire(z1.getUuid());
-    awsNodeTracker.acquire(z1.getUuid(), UniverseTaskBase.ServerType.MASTER);
-    awsNodeTracker.acquire(z3.getUuid());
+        awsNodeTracker.getAvailableForZone(awsZ1.getUuid(), UniverseTaskBase.ServerType.TSERVER));
+    assertEquals(Integer.MAX_VALUE, awsNodeTracker.getAvailableForZone(awsZ2.getUuid()));
+    awsNodeTracker.acquire(awsZ1.getUuid());
+    awsNodeTracker.acquire(awsZ1.getUuid(), UniverseTaskBase.ServerType.MASTER);
+    awsNodeTracker.acquire(awsZ2.getUuid());
+    // Onprem zones stay limited even when the intent names AWS, e.g. while a provider is added.
+    assertEquals(0, awsNodeTracker.getAvailableForZone(z3.getUuid()));
 
     // Checking onprem.
-    userIntent.providerType = CloudType.onprem;
+    pi.setProviderType(CloudType.onprem);
     userIntent.dedicatedNodes = true;
     AvailableNodeTracker onpremNodeTracker =
         new AvailableNodeTracker(clusterUUID, Collections.singletonList(cluster), currentNodes);
@@ -3484,13 +3705,17 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     userIntent.universeName = "aaa";
     userIntent.replicationFactor = 3;
     userIntent.numNodes = 5;
-    userIntent.provider = provider.getUuid().toString();
     userIntent.regionList = Collections.singletonList(region.getUuid());
-    userIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
     userIntent.ybSoftwareVersion = "0.0.1";
-    userIntent.accessKeyCode = "akc";
-    userIntent.providerType = provider.getCloudCode();
     userIntent.preferredRegion = null;
+
+    TestUtils.initUserIntent(
+        userIntent,
+        provider.getUuid(),
+        provider.getCloudCode(),
+        ApiUtils.UTIL_INST_TYPE,
+        ApiUtils.getDummyDeviceInfo(1, 100),
+        "akc");
 
     UniverseDefinitionTaskParams params = new UniverseDefinitionTaskParams();
     params.upsertPrimaryCluster(userIntent, null, null);
@@ -3518,13 +3743,17 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     userIntent.universeName = "aaa";
     userIntent.replicationFactor = 3;
     userIntent.numNodes = 3;
-    userIntent.provider = provider.getUuid().toString();
     userIntent.regionList = Collections.singletonList(region.getUuid());
-    userIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
     userIntent.ybSoftwareVersion = "0.0.1";
-    userIntent.accessKeyCode = "akc";
-    userIntent.providerType = provider.getCloudCode();
     userIntent.preferredRegion = null;
+
+    TestUtils.initUserIntent(
+        userIntent,
+        provider.getUuid(),
+        provider.getCloudCode(),
+        ApiUtils.UTIL_INST_TYPE,
+        ApiUtils.getDummyDeviceInfo(1, 100),
+        "akc");
 
     PlacementInfo placementInfo =
         PlacementInfoUtil.getPlacementInfo(
@@ -3561,14 +3790,18 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     userIntent.universeName = "aaa";
     userIntent.replicationFactor = 3;
     userIntent.numNodes = 3;
-    userIntent.provider = provider.getUuid().toString();
     userIntent.regionList = Collections.singletonList(region.getUuid());
-    userIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
     userIntent.ybSoftwareVersion = "0.0.1";
-    userIntent.accessKeyCode = "akc";
     userIntent.dedicatedNodes = true;
-    userIntent.providerType = provider.getCloudCode();
     userIntent.preferredRegion = null;
+
+    TestUtils.initUserIntent(
+        userIntent,
+        provider.getUuid(),
+        provider.getCloudCode(),
+        ApiUtils.UTIL_INST_TYPE,
+        ApiUtils.getDummyDeviceInfo(1, 100),
+        "akc");
 
     UniverseDefinitionTaskParams params = new UniverseDefinitionTaskParams();
     params.upsertPrimaryCluster(userIntent, null, null);
@@ -3581,7 +3814,8 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     Universe.create(params, customer.getId());
 
     params.nodeDetailsSet.forEach(node -> node.state = Live);
-    params.getPrimaryCluster().userIntent.masterInstanceType = "new_type";
+    TestUtils.existingProviderInitializer(params.getPrimaryCluster().userIntent)
+        .setMasterInstanceType("new_type");
 
     PlacementInfoUtil.updateUniverseDefinition(
         params, customer.getId(), params.getPrimaryCluster().uuid, EDIT);
@@ -3782,12 +4016,16 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     userIntent.universeName = "aaa";
     userIntent.replicationFactor = 3;
     userIntent.numNodes = 3;
-    userIntent.provider = provider.getUuid().toString();
     userIntent.regionList = Collections.singletonList(region.getUuid());
-    userIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
     userIntent.ybSoftwareVersion = "0.0.1";
-    userIntent.accessKeyCode = "akc";
-    userIntent.providerType = provider.getCloudCode();
+
+    TestUtils.initUserIntent(
+        userIntent,
+        provider.getUuid(),
+        provider.getCloudCode(),
+        ApiUtils.UTIL_INST_TYPE,
+        ApiUtils.getDummyDeviceInfo(1, 100),
+        "akc");
 
     UniverseDefinitionTaskParams params = new UniverseDefinitionTaskParams();
     params.upsertPrimaryCluster(userIntent, null, null);
@@ -3804,12 +4042,16 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     UserIntent rrUserIntent = new UserIntent();
     rrUserIntent.replicationFactor = 1;
     rrUserIntent.numNodes = 1;
-    rrUserIntent.provider = provider.getUuid().toString();
     rrUserIntent.regionList = Collections.singletonList(region.getUuid());
-    rrUserIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
     rrUserIntent.ybSoftwareVersion = "0.0.1";
-    rrUserIntent.accessKeyCode = "akc";
-    rrUserIntent.providerType = provider.getCloudCode();
+
+    TestUtils.initUserIntent(
+        rrUserIntent,
+        provider.getUuid(),
+        provider.getCloudCode(),
+        ApiUtils.UTIL_INST_TYPE,
+        ApiUtils.getDummyDeviceInfo(1, 100),
+        "akc");
 
     params.upsertCluster(rrUserIntent, null, null, UUID.randomUUID(), ClusterType.ASYNC);
     Cluster rrCluster = params.getReadOnlyClusters().get(0);
@@ -3829,7 +4071,7 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
                     PlacementInfoUtil.updateUniverseDefinition(
                         params, customer.getId(), rrCluster.uuid, CREATE))
             .getMessage();
-    assertEquals("Couldn't find 1 node(s) of type " + rrUserIntent.instanceType, errorMessage);
+    assertEquals("Couldn't find 1 node(s) of type " + ApiUtils.UTIL_INST_TYPE, errorMessage);
   }
 
   @Test
@@ -3854,12 +4096,16 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     userIntent.universeName = "aaa";
     userIntent.replicationFactor = 3;
     userIntent.numNodes = 3;
-    userIntent.provider = provider.getUuid().toString();
     userIntent.regionList = Collections.singletonList(r1.getUuid());
-    userIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
     userIntent.ybSoftwareVersion = "0.0.1";
-    userIntent.accessKeyCode = "akc";
-    userIntent.providerType = provider.getCloudCode();
+
+    TestUtils.initUserIntent(
+        userIntent,
+        provider.getUuid(),
+        provider.getCloudCode(),
+        ApiUtils.UTIL_INST_TYPE,
+        ApiUtils.getDummyDeviceInfo(1, 100),
+        "akc");
 
     UniverseDefinitionTaskParams params = new UniverseDefinitionTaskParams();
     params.upsertPrimaryCluster(userIntent, null, null);
@@ -3877,12 +4123,16 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     UserIntent rrUserIntent = new UserIntent();
     rrUserIntent.replicationFactor = 2;
     rrUserIntent.numNodes = 2;
-    rrUserIntent.provider = provider.getUuid().toString();
     rrUserIntent.regionList = Collections.singletonList(r2.getUuid());
-    rrUserIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
     rrUserIntent.ybSoftwareVersion = "0.0.1";
-    rrUserIntent.accessKeyCode = "akc";
-    rrUserIntent.providerType = provider.getCloudCode();
+
+    TestUtils.initUserIntent(
+        rrUserIntent,
+        provider.getUuid(),
+        provider.getCloudCode(),
+        ApiUtils.UTIL_INST_TYPE,
+        ApiUtils.getDummyDeviceInfo(1, 100),
+        "akc");
 
     params.upsertCluster(rrUserIntent, null, null, UUID.randomUUID(), ClusterType.ASYNC);
     Cluster rrCluster = params.getReadOnlyClusters().get(0);
@@ -4023,9 +4273,14 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     userIntent.universeName = "aaa";
     userIntent.replicationFactor = 3;
     userIntent.numNodes = 3;
-    userIntent.provider = provider.getUuid().toString();
     userIntent.regionList = Collections.singletonList(region.getUuid());
-    userIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
+
+    // Here we use overrides so should work for old-fashion style.
+    TestUtils.intentProviderInitializer(userIntent, provider.getUuid())
+        .setInstanceType(ApiUtils.UTIL_INST_TYPE)
+        .setProviderType(provider.getCloudCode())
+        .setAccessCode("akc");
+
     UniverseDefinitionTaskParams.UserIntentOverrides userIntentOverrides =
         new UniverseDefinitionTaskParams.UserIntentOverrides();
     UniverseDefinitionTaskParams.AZOverrides azOverrides =
@@ -4034,9 +4289,8 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     userIntentOverrides.setAzOverrides(Collections.singletonMap(z1.getUuid(), azOverrides));
     userIntent.setUserIntentOverrides(userIntentOverrides);
     userIntent.ybSoftwareVersion = "0.0.1";
-    userIntent.accessKeyCode = "akc";
-    userIntent.providerType = provider.getCloudCode();
     userIntent.preferredRegion = null;
+
     UniverseDefinitionTaskParams params = new UniverseDefinitionTaskParams();
     params.upsertPrimaryCluster(userIntent, null, null);
     params.currentClusterType = ClusterType.PRIMARY;
@@ -4107,7 +4361,10 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     setupAndApplyActions(
         "r1-z1r1-1-1;r1-z2r1-1-1;r1-z3r1-1-1",
         u -> {
-          u.getUniverseDetails().getPrimaryCluster().userIntent.deviceInfo.numVolumes = 2;
+          TestUtils.updateDeviceInfo(
+              u.getUniverseDetails().getPrimaryCluster().userIntent,
+              UniverseTaskBase.ServerType.TSERVER,
+              deviceInfo -> deviceInfo.numVolumes = 2);
         },
         Collections.emptyMap(),
         Collections.emptyList(),
@@ -4182,10 +4439,10 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
         "r1-z1r1-2-1;r1-z2r1-1-1;r1-z3r1-1-1",
         u -> {
           ApiUtils.mockUniverseUpdaterSetDedicated().run(u);
-          u.getUniverseDetails().getPrimaryCluster().userIntent.masterInstanceType =
-              u.getUniverseDetails().getPrimaryCluster().userIntent.instanceType;
-          u.getUniverseDetails().getPrimaryCluster().userIntent.masterDeviceInfo =
-              u.getUniverseDetails().getPrimaryCluster().userIntent.deviceInfo.clone();
+          //          u.getUniverseDetails().getPrimaryCluster().userIntent.masterInstanceType =
+          //              u.getUniverseDetails().getPrimaryCluster().userIntent.instanceType;
+          //          u.getUniverseDetails().getPrimaryCluster().userIntent.masterDeviceInfo =
+          //              u.getUniverseDetails().getPrimaryCluster().userIntent.deviceInfo.clone();
         },
         Collections.emptyMap(),
         Collections.singletonList("c5.2xlarge"),
@@ -4299,6 +4556,51 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
         });
   }
 
+  private static UniverseCRUDHandler.UpdateOptionsState getUpdateOptionsState(
+      UniverseDefinitionTaskParams params) {
+    return UniverseCRUDHandler.getUpdateOptions(
+        params,
+        EDIT,
+        params.getPrimaryCluster(),
+        Universe.getOrBadRequest(params.getUniverseUUID()));
+  }
+
+  @Test
+  public void testUpdateOptionsNoRestrictionsForDeviceChange() {
+    setupAndApplyActions(
+        "r1-z1r1-1-1;r1-z2r1-1-1;r1-z3r1-1-1",
+        null,
+        Collections.emptyMap(),
+        Collections.emptyList(),
+        // inc volume size
+        Collections.singletonList(new Pair(UserAction.CHANGE_DEVICE_DETAILS, 1)),
+        (idx, params) -> {
+          UniverseCRUDHandler.UpdateOptionsState state = getUpdateOptionsState(params);
+          assertEquals(Set.of(SMART_RESIZE_NON_RESTART, FULL_MOVE), state.getUpdateOptions());
+          assertEquals(Collections.emptySet(), state.getResizeRestrictions());
+        });
+  }
+
+  @Test
+  public void testUpdateOptionsResizeRestrictions() {
+    setupAndApplyActions(
+        "r1-z1r1-1-1;r1-z2r1-1-1;r1-z3r1-1-1",
+        u ->
+            TestUtils.updateDeviceInfo(
+                u.getUniverseDetails().getPrimaryCluster().userIntent,
+                UniverseTaskBase.ServerType.TSERVER,
+                deviceInfo -> deviceInfo.numVolumes = 2),
+        Collections.emptyMap(),
+        Collections.emptyList(),
+        // inc num volumes
+        Collections.singletonList(new Pair(UserAction.CHANGE_DEVICE_DETAILS, 3)),
+        (idx, params) -> {
+          UniverseCRUDHandler.UpdateOptionsState state = getUpdateOptionsState(params);
+          assertEquals(Set.of(FULL_MOVE), state.getUpdateOptions());
+          assertFalse(state.getResizeRestrictions().isEmpty());
+        });
+  }
+
   @Test(expected = UnsupportedOperationException.class)
   public void testConfigureChangeRFAndOther() {
     setupAndApplyActions(
@@ -4325,6 +4627,34 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
               break;
           }
         });
+  }
+
+  @Test
+  public void testConfigureChangeRFAndAssignPublicIP() {
+    Customer customer =
+        ModelFactory.testCustomer("customer", String.format("Test Customer %s", "customer"));
+    Provider provider = ModelFactory.newProvider(customer, aws);
+    Universe existing =
+        createFromConfig(provider, "Existing", "r1-z1r1-1-1;r1-z2r1-1-1;r1-z3r1-1-1");
+
+    UniverseDefinitionTaskParams params = new UniverseDefinitionTaskParams();
+    params.setUniverseUUID(existing.getUniverseUUID());
+    params.currentClusterType = ClusterType.PRIMARY;
+    params.clusters = existing.getUniverseDetails().clusters;
+    params.nodeDetailsSet = existing.getUniverseDetails().nodeDetailsSet;
+    UserIntent userIntent = params.getPrimaryCluster().userIntent;
+    userIntent.replicationFactor = 5;
+    userIntent.numNodes = 5;
+    userIntent.assignPublicIP = !userIntent.assignPublicIP;
+
+    UnsupportedOperationException ex =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () ->
+                PlacementInfoUtil.updateUniverseDefinition(
+                    params, customer.getId(), params.getPrimaryCluster().uuid, EDIT));
+    assertEquals(
+        "Cannot change anything but placement if replication factor is altered.", ex.getMessage());
   }
 
   @Test
@@ -4413,10 +4743,14 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
             existing.getUniverseUUID(),
             u -> {
               UniverseDefinitionTaskParams details = u.getUniverseDetails();
-              details.getPrimaryCluster().userIntent.deviceInfo.storageType =
-                  PublicCloudConstants.StorageType.GP3;
-              details.getPrimaryCluster().userIntent.deviceInfo.throughput = 500;
-              details.getPrimaryCluster().userIntent.deviceInfo.diskIops = 5000;
+              TestUtils.updateDeviceInfo(
+                  u.getUniverseDetails().getPrimaryCluster().userIntent,
+                  UniverseTaskBase.ServerType.TSERVER,
+                  deviceInfo -> {
+                    deviceInfo.storageType = PublicCloudConstants.StorageType.GP3;
+                    deviceInfo.throughput = 500;
+                    deviceInfo.diskIops = 5000;
+                  });
               u.setUniverseDetails(details);
             });
 
@@ -4434,7 +4768,12 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     AvailabilityZone z1r3 = AvailabilityZone.createOrThrow(r3, "z1r3", "z1r3", "subnet-1");
 
     List<String> allInstanceTypes = new ArrayList<>();
-    allInstanceTypes.add(existing.getUniverseDetails().getPrimaryCluster().userIntent.instanceType);
+    allInstanceTypes.add(
+        existing
+            .getUniverseDetails()
+            .getPrimaryCluster()
+            .userIntent
+            .getBaseInstanceType(provider.getUuid()));
     InstanceType.upsert(
         provider.getUuid(), "c3.xlarge", 10, 5.5, new InstanceType.InstanceTypeDetails());
     InstanceType.upsert(
@@ -4529,11 +4868,15 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
             existing.getUniverseUUID(),
             u -> {
               UniverseDefinitionTaskParams details = u.getUniverseDetails();
-              details.getPrimaryCluster().userIntent.deviceInfo.storageType =
-                  PublicCloudConstants.StorageType.GP3;
-              details.getPrimaryCluster().userIntent.imageBundleUUID = DEFAULT_IMAGE_BUNDLE_UUID;
-              details.getPrimaryCluster().userIntent.deviceInfo.throughput = 500;
-              details.getPrimaryCluster().userIntent.deviceInfo.diskIops = 5000;
+              TestUtils.existingProviderInitializer(
+                      u.getUniverseDetails().getPrimaryCluster().userIntent)
+                  .updateDeviceInfo(
+                      deviceInfo -> {
+                        deviceInfo.storageType = PublicCloudConstants.StorageType.GP3;
+                        deviceInfo.throughput = 500;
+                        deviceInfo.diskIops = 5000;
+                      })
+                  .setImageBundleUUID(DEFAULT_IMAGE_BUNDLE_UUID);
               details.communicationPorts.masterHttpPort = 7000;
               u.setUniverseDetails(details);
               if (mutator != null) {
@@ -4564,7 +4907,12 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
       }
     }
     Set<String> instanceTypes = new HashSet<>();
-    instanceTypes.add(existing.getUniverseDetails().getPrimaryCluster().userIntent.instanceType);
+    instanceTypes.add(
+        existing
+            .getUniverseDetails()
+            .getPrimaryCluster()
+            .userIntent
+            .getBaseInstanceType(provider.getUuid()));
     for (String instanceType : additionalInstanceTypes) {
       InstanceType.upsert(
           provider.getUuid(), instanceType, 10, 5.5, new InstanceType.InstanceTypeDetails());
@@ -4625,14 +4973,25 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
         PlacementInfoUtil.isSamePlacement(oldCluster.placementInfo, cluster.placementInfo);
     boolean rfTheSame =
         cluster.userIntent.replicationFactor == oldCluster.userIntent.replicationFactor;
+    UUID providerUUID = cluster.userIntent.maybeGetSingleProviderUUID().get();
     boolean instanceTypesUnchanged =
-        Objects.equals(oldCluster.userIntent.instanceType, cluster.userIntent.instanceType)
+        Objects.equals(
+                oldCluster.userIntent.getBaseInstanceType(providerUUID),
+                cluster.userIntent.getBaseInstanceType(providerUUID))
             && Objects.equals(
-                oldCluster.userIntent.masterInstanceType, cluster.userIntent.masterInstanceType);
+                oldCluster.userIntent.getBaseInstanceType(
+                    providerUUID, UniverseTaskBase.ServerType.MASTER),
+                cluster.userIntent.getBaseInstanceType(
+                    providerUUID, UniverseTaskBase.ServerType.MASTER));
     boolean devicesUnchanged =
-        Objects.equals(oldCluster.userIntent.deviceInfo, cluster.userIntent.deviceInfo)
+        Objects.equals(
+                oldCluster.userIntent.getBaseDeviceInfo(providerUUID),
+                cluster.userIntent.getBaseDeviceInfo(providerUUID))
             && Objects.equals(
-                oldCluster.userIntent.masterDeviceInfo, cluster.userIntent.masterDeviceInfo);
+                oldCluster.userIntent.getBaseDeviceInfo(
+                    providerUUID, UniverseTaskBase.ServerType.MASTER),
+                cluster.userIntent.getBaseDeviceInfo(
+                    providerUUID, UniverseTaskBase.ServerType.MASTER));
 
     List<NodeDetails> toBeRemoved =
         params.nodeDetailsSet.stream()
@@ -4673,8 +5032,8 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     for (NodeDetails nodeDetails : toBeRemoved) {
       boolean absentInPlacement = !curAZs.contains(nodeDetails.azUuid);
 
-      DeviceInfo oldDevice = oldCluster.userIntent.getDeviceInfoForNode(nodeDetails);
-      DeviceInfo newDevice = cluster.userIntent.getDeviceInfoForNode(nodeDetails);
+      DeviceInfo oldDevice = oldCluster.userIntent.evaluateDeviceInfoForNode(nodeDetails);
+      DeviceInfo newDevice = cluster.userIntent.evaluateDeviceInfoForNode(nodeDetails);
       boolean sameDevice = oldDevice.equals(newDevice);
 
       String oldInstanceType = oldCluster.userIntent.getInstanceTypeForNode(nodeDetails);
@@ -4746,11 +5105,14 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
             u -> {
               UniverseDefinitionTaskParams details = u.getUniverseDetails();
               UserIntent userIntent = details.getPrimaryCluster().userIntent;
-              userIntent.deviceInfo = new DeviceInfo();
-              userIntent.deviceInfo.volumeSize = 100;
-              userIntent.deviceInfo.numVolumes = 1;
-              userIntent.deviceInfo.storageClass = "standart";
-              userIntent.instanceType = "i3.instance";
+              DeviceInfo deviceInfo = new DeviceInfo();
+              deviceInfo.volumeSize = 100;
+              deviceInfo.numVolumes = 1;
+              deviceInfo.storageClass = "standard";
+
+              TestUtils.existingProviderInitializer(userIntent)
+                  .setDeviceInfo(deviceInfo)
+                  .setInstanceType("i3.instance");
               u.setUniverseDetails(details);
             });
 
@@ -4760,7 +5122,7 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     params.clusters = existing.getUniverseDetails().clusters;
     params.nodeDetailsSet = existing.getUniverseDetails().nodeDetailsSet;
     params.userAZSelected = false;
-    params.getPrimaryCluster().userIntent.instanceType = "c3.large";
+    TestUtils.updateInstanceType(params.getPrimaryCluster().userIntent, "c3.large");
 
     PlacementInfoUtil.updateUniverseDefinition(
         params, customer.getId(), params.getPrimaryCluster().uuid, EDIT);
@@ -4998,7 +5360,10 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
             params.getPrimaryCluster().getOverallPlacement()));
 
     // This will lead to a full move
-    params.getPrimaryCluster().userIntent.deviceInfo.numVolumes += 1;
+    TestUtils.updateDeviceInfo(
+        params.getPrimaryCluster().userIntent,
+        UniverseTaskBase.ServerType.TSERVER,
+        deviceInfo -> deviceInfo.numVolumes += 1);
 
     PlacementInfoUtil.updateUniverseDefinition(
         params,
@@ -5014,9 +5379,133 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     assertEquals(Map.of(ToBeRemoved, 3, ToBeAdded, 5), counts);
   }
 
+  @Test
+  public void testMergePlacements() {
+    assertTrue(PlacementInfoUtil.mergePlacements(null).cloudList.isEmpty());
+
+    UUID cloudUuid = UUID.randomUUID();
+    UUID region1Uuid = UUID.randomUUID();
+    UUID region2Uuid = UUID.randomUUID();
+    UUID az1Uuid = UUID.randomUUID();
+    UUID az2Uuid = UUID.randomUUID();
+    UUID az3Uuid = UUID.randomUUID();
+
+    PlacementInfo first = placementWithCloud(cloudUuid, "aws", region1Uuid);
+    first.cloudList.get(0).defaultRegion = region1Uuid;
+    PlacementRegion region1 = first.cloudList.get(0).regionList.get(0);
+    region1.lbFQDN = "lb.example.com";
+    region1.azList.add(
+        placementAz(az1Uuid, "az1", "subnet-1", 1, 2, true, "lb-az1", 1, 2, 3, "subnet-1b"));
+
+    PlacementInfo second = placementWithCloud(cloudUuid, "aws", region2Uuid);
+    PlacementRegion region2 = second.cloudList.get(0).regionList.get(0);
+    region2.code = "r2";
+    region2.name = "region-2";
+    region2.azList.add(placementAz(az2Uuid, "az2", "subnet-2", 1, 1, false, null, 2, 4, 5, null));
+    PlacementRegion sharedRegion = new PlacementRegion();
+    sharedRegion.uuid = region1Uuid;
+    sharedRegion.code = region1.code;
+    sharedRegion.name = region1.name;
+    sharedRegion.azList.add(
+        placementAz(az3Uuid, "az3", "subnet-3", 2, 3, false, null, 3, 6, 7, null));
+
+    second.cloudList.get(0).regionList.add(sharedRegion);
+
+    PlacementInfo merged = PlacementInfoUtil.mergePlacements(Arrays.asList(first, second, null));
+
+    assertEquals(1, merged.cloudList.size());
+    PlacementCloud mergedCloud = merged.cloudList.get(0);
+    assertEquals(cloudUuid, mergedCloud.uuid);
+    assertEquals("aws", mergedCloud.code);
+    assertNull(mergedCloud.defaultRegion); // Default region is ignored.
+    assertEquals(2, mergedCloud.regionList.size());
+    assertEquals("lb.example.com", mergedCloud.regionList.get(0).lbFQDN);
+
+    PlacementAZ mergedAz1 = merged.findByAZUUID(az1Uuid);
+    assertEquals("az1", mergedAz1.name);
+    assertEquals("subnet-1", mergedAz1.subnet);
+    assertEquals("subnet-1b", mergedAz1.secondarySubnet);
+    assertEquals(1, mergedAz1.replicationFactor);
+    assertEquals(2, mergedAz1.numNodesInAZ);
+    assertTrue(mergedAz1.isAffinitized);
+    assertEquals("lb-az1", mergedAz1.lbName);
+    assertEquals(1, mergedAz1.leaderPreference);
+    assertEquals(2, mergedAz1.masterStsIndex);
+    assertEquals(3, mergedAz1.tsStsIndex);
+
+    PlacementAZ mergedAz2 = merged.findByAZUUID(az2Uuid);
+    assertEquals("az2", mergedAz2.name);
+    assertEquals("subnet-2", mergedAz2.subnet);
+    assertEquals(1, mergedAz2.replicationFactor);
+    assertEquals(1, mergedAz2.numNodesInAZ);
+    assertFalse(mergedAz2.isAffinitized);
+    assertEquals(2, mergedAz2.leaderPreference);
+    assertEquals(4, mergedAz2.masterStsIndex);
+    assertEquals(5, mergedAz2.tsStsIndex);
+
+    PlacementAZ mergedAz3 = merged.findByAZUUID(az3Uuid);
+    assertEquals("az3", mergedAz3.name);
+    assertEquals("subnet-3", mergedAz3.subnet);
+    assertEquals(2, mergedAz3.replicationFactor);
+    assertEquals(3, mergedAz3.numNodesInAZ);
+    assertFalse(mergedAz3.isAffinitized);
+    assertEquals(3, mergedAz3.leaderPreference);
+    assertEquals(6, mergedAz3.masterStsIndex);
+    assertEquals(7, mergedAz3.tsStsIndex);
+
+    sharedRegion.azList.add(
+        placementAz(az1Uuid, "az1", "subnet-1", 5, 5, true, "lb-az1", 1, 2, 3, "subnet-1b"));
+
+    assertThrows(
+        IllegalStateException.class,
+        () -> PlacementInfoUtil.mergePlacements(Arrays.asList(first, second)));
+  }
+
+  private static PlacementInfo placementWithCloud(UUID cloudUuid, String code, UUID regionUuid) {
+    PlacementInfo placementInfo = new PlacementInfo();
+    PlacementCloud cloud = new PlacementCloud();
+    cloud.uuid = cloudUuid;
+    cloud.code = code;
+    PlacementRegion region = new PlacementRegion();
+    region.uuid = regionUuid;
+    region.code = "r1";
+    region.name = "region-1";
+    cloud.regionList.add(region);
+    placementInfo.cloudList.add(cloud);
+    return placementInfo;
+  }
+
+  private static PlacementAZ placementAz(
+      UUID uuid,
+      String name,
+      String subnet,
+      int replicationFactor,
+      int numNodes,
+      boolean affinitized,
+      String lbName,
+      int leaderPreference,
+      int masterStsIndex,
+      int tsStsIndex,
+      String secondarySubnet) {
+    PlacementAZ az = new PlacementAZ();
+    az.uuid = uuid;
+    az.name = name;
+    az.subnet = subnet;
+    az.secondarySubnet = secondarySubnet;
+    az.replicationFactor = replicationFactor;
+    az.numNodesInAZ = numNodes;
+    az.isAffinitized = affinitized;
+    az.lbName = lbName;
+    az.leaderPreference = leaderPreference;
+    az.masterStsIndex = masterStsIndex;
+    az.tsStsIndex = tsStsIndex;
+    return az;
+  }
+
   // getOverallPlacement() rebuilds the PlacementInfo from partitions. It must carry over the K8s
   // statefulset indices from the partition placement, otherwise master addresses / pod names
   // computed from the overall placement point at the wrong (old) statefulsets during a full move.
+  // It must also carry leaderPreference, which addPlacementZone does not set.
   @Test
   public void testGetOverallPlacementCopiesK8sStsIndicesFromPartitions() {
     Customer customer = ModelFactory.testCustomer("Test Customer");
@@ -5032,8 +5521,10 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
         PlacementInfoUtil.addPlacementZone(az2.getUuid(), partitionPlacement, 1, 1, true);
     pAz1.masterStsIndex = 2;
     pAz1.tsStsIndex = 3;
+    pAz1.leaderPreference = 1;
     pAz2.masterStsIndex = 4;
     pAz2.tsStsIndex = 5;
+    pAz2.leaderPreference = 2;
 
     UserIntent userIntent = new UserIntent();
     userIntent.providerType = CloudType.kubernetes;
@@ -5056,8 +5547,10 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     assertNotNull(overallAz2);
     assertEquals(2, overallAz1.masterStsIndex);
     assertEquals(3, overallAz1.tsStsIndex);
+    assertEquals(1, overallAz1.leaderPreference);
     assertEquals(4, overallAz2.masterStsIndex);
     assertEquals(5, overallAz2.tsStsIndex);
+    assertEquals(2, overallAz2.leaderPreference);
   }
 
   // A K8s full move increments the statefulset index on cluster.placementInfo. Those increments
@@ -5178,10 +5671,16 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     rrIntent.replicationFactor = 1;
     rrIntent.numNodes = 1;
     rrIntent.universeName = universe.getName();
-    rrIntent.provider = provider.getUuid().toString();
     rrIntent.regionList = Collections.singletonList(region.getUuid());
-    rrIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
-    rrIntent.imageBundleUUID = UUID.randomUUID();
+
+    TestUtils.initUserIntent(
+            rrIntent,
+            provider.getUuid(),
+            provider.getCloudCode(),
+            ApiUtils.UTIL_INST_TYPE,
+            ApiUtils.getDummyDeviceInfo(1, 100),
+            "akc")
+        .setImageBundleUUID(UUID.randomUUID());
 
     UniverseDefinitionTaskParams.Cluster asyncCluster =
         new UniverseDefinitionTaskParams.Cluster(
@@ -5201,7 +5700,8 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     UniverseDefinitionTaskParams taskParams = universe.getUniverseDetails();
     taskParams.setUniverseUUID(universe.getUniverseUUID());
     taskParams.currentClusterType = ClusterType.ASYNC;
-    taskParams.getReadOnlyClusters().get(0).userIntent.imageBundleUUID = UUID.randomUUID();
+    TestUtils.existingProviderInitializer(taskParams.getReadOnlyClusters().get(0).userIntent)
+        .setImageBundleUUID(UUID.randomUUID());
 
     PlacementInfoUtil.updateUniverseDefinition(
         taskParams, customer.getId(), asyncCluster.uuid, EDIT);
@@ -5315,6 +5815,7 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
                     !curZones.contains(az.getUuid())
                         && curRegions.contains(az.getRegion().getUuid()))
             .collect(Collectors.toList());
+    UUID providerUUID = cluster.userIntent.maybeGetSingleProviderUUID().get();
     switch (action) {
       case MODIFY_IMAGE_BUNDLE_UUID:
         if (Objects.equals(userIntent.imageBundleUUID, DEFAULT_IMAGE_BUNDLE_UUID)) {
@@ -5445,9 +5946,10 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
       case CHANGE_INSTANCE_TYPE:
         String curInstanceType;
         if (action == UserAction.CHANGE_MASTER_INSTANCE_TYPE) {
-          curInstanceType = userIntent.masterInstanceType;
+          curInstanceType =
+              userIntent.getBaseInstanceType(providerUUID, UniverseTaskBase.ServerType.MASTER);
         } else {
-          curInstanceType = userIntent.instanceType;
+          curInstanceType = userIntent.getBaseInstanceType(providerUUID);
         }
         Set<String> notUsed =
             allInstanceTypes.stream()
@@ -5455,17 +5957,17 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
                 .collect(Collectors.toSet());
         String newType = getFromList(notUsed, var);
         if (action == UserAction.CHANGE_MASTER_INSTANCE_TYPE) {
-          userIntent.masterInstanceType = newType;
+          TestUtils.updateInstanceType(userIntent, UniverseTaskBase.ServerType.MASTER, newType);
         } else {
-          userIntent.instanceType = newType;
+          TestUtils.updateInstanceType(userIntent, UniverseTaskBase.ServerType.TSERVER, newType);
         }
         return newType;
       case CHANGE_DEVICE_DETAILS:
       case CHANGE_MASTER_DEVICE_DETAILS:
         DeviceInfo deviceInfo =
             action == UserAction.CHANGE_DEVICE_DETAILS
-                ? userIntent.deviceInfo
-                : userIntent.masterDeviceInfo;
+                ? userIntent.getBaseDeviceInfo(providerUUID)
+                : userIntent.getBaseDeviceInfo(providerUUID, UniverseTaskBase.ServerType.MASTER);
         int p = var % 6;
         if (p == 0) {
           // dec volume size
@@ -5604,5 +6106,37 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     Cluster async = new Cluster(ClusterType.ASYNC, intent);
     async.setPartitions(Collections.singletonList(partition));
     PlacementInfoUtil.validatePartitions(async);
+  }
+
+  @Test
+  public void testValidatePartitionsKeepsExistingRf9WhenDisabled() {
+    mutableConfigFactory
+        .globalRuntimeConf()
+        .setValue(GlobalConfKeys.enablePrimaryRf9.getKey(), "false");
+
+    UniverseDefinitionTaskParams.PartitionInfo currentPartition =
+        buildPartition(testData.get(0).az1, 9, 9, 9, true);
+    UniverseDefinitionTaskParams.PartitionInfo editedPartition =
+        buildPartition(testData.get(0).az1, 9, 9, 9, true);
+    editedPartition.setUuid(currentPartition.getUuid());
+
+    UserIntent intent = new UserIntent();
+    intent.replicationFactor = 9;
+    intent.numNodes = 9;
+    Cluster currentCluster = new Cluster(ClusterType.PRIMARY, intent);
+    currentCluster.setPartitions(Collections.singletonList(currentPartition));
+    Cluster editedCluster = new Cluster(ClusterType.PRIMARY, intent);
+    editedCluster.setPartitions(Collections.singletonList(editedPartition));
+
+    PlacementInfoUtil.validatePartitions(editedCluster, currentCluster);
+
+    Cluster newCluster = new Cluster(ClusterType.PRIMARY, intent);
+    newCluster.setPartitions(
+        Collections.singletonList(buildPartition(testData.get(0).az1, 9, 9, 9, true)));
+    UnsupportedOperationException ex =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () -> PlacementInfoUtil.validatePartitions(newCluster, currentCluster));
+    assertTrue(ex.getMessage().contains("Replication factor 9 not allowed"));
   }
 }

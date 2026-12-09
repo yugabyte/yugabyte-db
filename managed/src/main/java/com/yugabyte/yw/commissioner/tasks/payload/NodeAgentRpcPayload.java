@@ -3,6 +3,7 @@
 package com.yugabyte.yw.commissioner.tasks.payload;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.google.common.annotations.VisibleForTesting;
 import com.typesafe.config.Config;
 import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
 import com.yugabyte.yw.cloud.gcp.GCPCloudImpl;
@@ -28,6 +29,7 @@ import com.yugabyte.yw.common.ShellProcessContext;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
+import com.yugabyte.yw.common.certmgmt.CertificateHelper;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
@@ -46,23 +48,23 @@ import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.TelemetryProvider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
+import com.yugabyte.yw.models.helpers.CrossCloudFederationTarget;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TelemetryProviderService;
 import com.yugabyte.yw.models.helpers.exporters.audit.AuditLogConfig;
 import com.yugabyte.yw.models.helpers.exporters.audit.YCQLAuditConfig;
 import com.yugabyte.yw.models.helpers.exporters.query.QueryLogConfig;
-import com.yugabyte.yw.models.helpers.telemetry.AWSCloudWatchConfig;
 import com.yugabyte.yw.models.helpers.telemetry.GCPCloudMonitoringConfig;
-import com.yugabyte.yw.models.helpers.telemetry.S3Config;
 import com.yugabyte.yw.nodeagent.ConfigureCloudFederationInput;
+import com.yugabyte.yw.nodeagent.ConfigureNodeExporterInput;
 import com.yugabyte.yw.nodeagent.ConfigureServerInput;
 import com.yugabyte.yw.nodeagent.DownloadSoftwareInput;
-import com.yugabyte.yw.nodeagent.GcsOnAwsConfig;
+import com.yugabyte.yw.nodeagent.GcsConfig;
 import com.yugabyte.yw.nodeagent.InstallOtelCollectorInput;
 import com.yugabyte.yw.nodeagent.InstallSoftwareInput;
 import com.yugabyte.yw.nodeagent.InstallYbcInput;
-import com.yugabyte.yw.nodeagent.S3OnGcpConfig;
+import com.yugabyte.yw.nodeagent.S3Config;
 import com.yugabyte.yw.nodeagent.ServerControlInput;
 import com.yugabyte.yw.nodeagent.ServerControlType;
 import com.yugabyte.yw.nodeagent.ServerGFlagsInput;
@@ -72,6 +74,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -445,6 +448,25 @@ public class NodeAgentRpcPayload {
     return installYbcInputBuilder.build();
   }
 
+  public ConfigureNodeExporterInput setUpConfigureNodeExporterBits(
+      Universe universe, NodeDetails nodeDetails, boolean tlsEnabled) {
+    String ybHome =
+        Util.getProviderForNode(nodeDetails, universe.getCluster(nodeDetails.placementUuid))
+            .getYbHome();
+    ConfigureNodeExporterInput.Builder input =
+        ConfigureNodeExporterInput.newBuilder()
+            .setYbHomeDir(ybHome)
+            .setNodeExporterPort(nodeDetails.nodeExporterPort)
+            .setTlsEnabled(tlsEnabled);
+    if (tlsEnabled) {
+      // cloud.py names the files after the address node-agent connects to, the private IP.
+      String certPrefix =
+          CertificateHelper.getCertsNodeDir(ybHome) + "/node." + nodeDetails.cloudInfo.private_ip;
+      input.setCertFile(certPrefix + ".crt").setKeyFile(certPrefix + ".key");
+    }
+    return input.build();
+  }
+
   public ConfigureServerInput setUpConfigureServerBits(
       Universe universe,
       NodeDetails nodeDetails,
@@ -492,9 +514,7 @@ public class NodeAgentRpcPayload {
           (int) confGetter.getGlobalConf(GlobalConfKeys.waitForClockSyncTimeout).toSeconds());
     }
     NodeDetails node = universe.getNode(taskParams.nodeName);
-    if (node != null
-        && cluster != null
-        && cluster.getProviderCloudType(nodeDetails).isPublicCloud()) {
+    if (node != null && cluster != null && provider.getCloudCode().isPublicCloud()) {
       configureServerInputBuilder.setCheckDataVolumes(true);
     }
     return configureServerInputBuilder.build();
@@ -518,6 +538,7 @@ public class NodeAgentRpcPayload {
     // isn't actually installing/keeping otel-collector on the universe but we
     // still want audit-log setting changes to reach the node.
     boolean refreshScriptOnly = false;
+    boolean disableCollector = false;
     if (taskParams instanceof ManageOtelCollector.Params) {
       ManageOtelCollector.Params params = (ManageOtelCollector.Params) taskParams;
       telemetryConfig = params.telemetryConfig;
@@ -525,6 +546,14 @@ public class NodeAgentRpcPayload {
       queryLogConfig = params.getQueryLogConfig();
       gflags = params.gflags;
       refreshScriptOnly = !params.otelCollectorEnabled;
+      // Telemetry config is universe-wide, so with no enabled export, every collector this task
+      // reaches stops. Skipping the package keeps a broken package from blocking the disable. An
+      // older node agent ignores disableCollector and fails the full install for lack of the
+      // package, without changing the collector; the retry upgrades it first.
+      disableCollector =
+          !refreshScriptOnly
+              && !OtelCollectorUtil.isAnyExportEnabledInUniverse(telemetryConfig)
+              && confGetter.getConfForScope(universe, UniverseConfKeys.otelCollectorFastDisable);
     } else if (taskParams instanceof AnsibleConfigureServers.Params) {
       AnsibleConfigureServers.Params params = (AnsibleConfigureServers.Params) taskParams;
       telemetryConfig = params.telemetryConfig;
@@ -539,9 +568,25 @@ public class NodeAgentRpcPayload {
       refreshScriptOnly = !params.otelCollectorEnabled;
     }
 
+    boolean installsConfig =
+        !refreshScriptOnly && OtelCollectorUtil.isAnyExportEnabledInUniverse(telemetryConfig);
+    List<TelemetryProvider> exporters =
+        installsConfig ? getVmExporters(telemetryConfig) : List.of();
+    if (installsConfig) {
+      // Checked before any upload, so a failure leaves nothing on the node.
+      Map<String, String> secretEnv = new HashMap<>();
+      exporters.forEach(e -> secretEnv.putAll(OtelCollectorConfigGenerator.getCredentialEnv(e)));
+      checkNodeAgentReadsSecretEnv(nodeAgent, secretEnv);
+      installOtelCollectorInputBuilder.putAllOtelColSecretEnv(secretEnv);
+    }
+
     installOtelCollectorInputBuilder.setRemoteTmp(customTmpDirectory);
     installOtelCollectorInputBuilder.setYbHomeDir(provider.getYbHome());
     installOtelCollectorInputBuilder.setRefreshScriptOnly(refreshScriptOnly);
+    installOtelCollectorInputBuilder.setDisableCollector(disableCollector);
+    // The kill switch for the root-unit stop. It applies to every call, not only to the disable.
+    installOtelCollectorInputBuilder.setStopRootCollector(
+        confGetter.getConfForScope(universe, UniverseConfKeys.otelCollectorStopRootUnit));
 
     // The purge script groups multi-line YSQL audit records using this pattern,
     // derived from the same log_line_prefix the collector uses. Set in both
@@ -559,9 +604,9 @@ public class NodeAgentRpcPayload {
     }
 
     // Skip the (expensive) otel-collector package upload/extract in
-    // refresh-only mode - node-agent's InstallOtelCollector.Handle takes an
-    // early-return path that doesn't touch these bits.
-    if (!refreshScriptOnly) {
+    // refresh-only and disable modes - node-agent's InstallOtelCollector.Handle
+    // returns early in both, without touching these bits.
+    if (!refreshScriptOnly && !disableCollector) {
       String otelCollectorPackagePath =
           getThirdpartyPackagePath()
               + "/"
@@ -604,7 +649,7 @@ public class NodeAgentRpcPayload {
     installOtelCollectorInputBuilder.addAllMountPoints(
         getMountPoints(taskParams.deviceInfo, provider.getCloudCode()));
 
-    if (!refreshScriptOnly && OtelCollectorUtil.isAnyExportEnabledInUniverse(telemetryConfig)) {
+    if (installsConfig) {
       String otelCollectorConfigFile =
           otelCollectorConfigGenerator
               .generateConfigFile(
@@ -628,15 +673,13 @@ public class NodeAgentRpcPayload {
       installOtelCollectorInputBuilder.setOtelColConfigFile(
           customTmpDirectory + "/" + Paths.get(otelCollectorConfigFile).getFileName().toString());
 
-      // Same helper the legacy NodeManager path uses, so every export section contributes its
-      // credential-bearing exporters rather than only audit and query logs.
-      for (UUID exporterUUID : OtelCollectorUtil.getActiveExporterUuids(telemetryConfig)) {
+      for (TelemetryProvider exporter : exporters) {
         installOtelCollectorInputBuilder =
             setupInstallOtelCollectorBitsEnv(
                 installOtelCollectorInputBuilder,
                 nodeAgent,
                 customTmpDirectory,
-                exporterUUID,
+                exporter,
                 taskParams.getUniverseUUID(),
                 taskParams.nodeUuid);
       }
@@ -645,13 +688,42 @@ public class NodeAgentRpcPayload {
     return installOtelCollectorInputBuilder.build();
   }
 
+  @VisibleForTesting
+  List<TelemetryProvider> getVmExporters(TelemetryConfig telemetryConfig) {
+    List<TelemetryProvider> exporters = new ArrayList<>();
+    for (UUID exporterUUID : OtelCollectorUtil.getVmConfigExporterUuids(telemetryConfig)) {
+      exporters.add(telemetryProviderService.getOrBadRequest(exporterUUID));
+    }
+    return exporters;
+  }
+
+  /** An old node-agent would drop otelColSecretEnv but install the config that uses it. */
+  @VisibleForTesting
+  static void checkNodeAgentReadsSecretEnv(NodeAgent nodeAgent, Map<String, String> secretEnv) {
+    if (!secretEnv.isEmpty() && !nodeAgent.isOnYbaVersion()) {
+      throw new IllegalStateException(
+          String.format(
+              "Node agent %s is at version %s, not %s. Retry after its upgrade completes.",
+              nodeAgent.getIp(), nodeAgent.getVersion(), Util.getYbaVersion()));
+    }
+  }
+
   /**
-   * Builds the node-agent input for cross-cloud federated IAM on a node: sets the flow direction
-   * from the node's cloud and fills the audience (and, for S3-on-GCP, the role ARN). Only static
-   * config is passed; credentials are minted in-process on the node.
+   * Builds the node-agent input for cross-cloud federated IAM on a node, filling the audience (and,
+   * for S3-on-GCP, the role ARN) for the given direction. Only static config is passed; credentials
+   * are minted in-process on the node.
+   *
+   * <p>The direction is decided by the caller rather than derived from the provider type here: an
+   * on-prem provider serves both, and only the node's detected physical cloud says which one this
+   * node needs.
    */
   public ConfigureCloudFederationInput setupConfigureCloudFederationBits(
-      Universe universe, NodeDetails nodeDetails, NodeTaskParams taskParams, NodeAgent nodeAgent) {
+      Universe universe,
+      NodeDetails nodeDetails,
+      NodeTaskParams taskParams,
+      @Nullable CloudType sourceCloud,
+      @Nullable CrossCloudFederationTarget target,
+      NodeAgent nodeAgent) {
     ConfigureCloudFederationInput.Builder builder = ConfigureCloudFederationInput.newBuilder();
     Cluster cluster = universe.getCluster(nodeDetails.placementUuid);
     Provider provider = Util.getProviderForNode(nodeDetails, cluster);
@@ -661,78 +733,76 @@ public class NodeAgentRpcPayload {
     }
     builder.setRemoteTmp(confGetter.getConfForScope(provider, ProviderConfKeys.remoteTmpDirectory));
 
-    String audience = null;
-    String s3RoleArn = null;
     boolean enabled = true;
     if (taskParams instanceof ManageCloudFederation.Params) {
-      ManageCloudFederation.Params params = (ManageCloudFederation.Params) taskParams;
-      audience = params.audience;
-      s3RoleArn = params.s3RoleArn;
-      enabled = params.enabled;
+      enabled = ((ManageCloudFederation.Params) taskParams).enabled;
     }
     builder.setEnabled(enabled);
+    if (!enabled) {
+      // Teardown removes every federation artifact, so it needs neither cloud nor settings.
+      return builder.build();
+    }
+    if (sourceCloud == null || target == null || target.targetCloud == null) {
+      throw new RuntimeException(
+          "Source and target cloud are required to configure cross-cloud federation");
+    }
+    builder.setSourceCloud(toProto(sourceCloud));
+    builder.setTargetCloud(toProto(target.targetCloud));
 
-    CloudType nodeCloud = cluster.userIntent.providerType;
-    // Provider-audience mode. AWS-backed DB node -> GCS (native AWS or on-prem on AWS): renders
-    // the external_account JSON from the audience. GCP DB node -> S3: renders the
-    // AssumeRoleWithWebIdentity credential_process from role ARN + audience. YBA passes only
-    // static config, never a minted credential.
-    if (nodeCloud == CloudType.aws || nodeCloud == CloudType.onprem) {
-      builder.setFlowDirection(ConfigureCloudFederationInput.FlowDirection.GCS_ON_AWS);
-      if (enabled) {
-        if (StringUtils.isBlank(audience)) {
-          throw new RuntimeException(
-              "GCP workload-identity audience is required for GCS-on-AWS federation");
+    // Provider-audience mode: YBA passes only static config, never a minted credential. Reaching
+    // GCS renders the external_account JSON from the audience; reaching S3 renders the
+    // AssumeRoleWithWebIdentity credential_process from role ARN + audience.
+    switch (target.targetCloud) {
+      case gcp:
+        if (StringUtils.isBlank(target.audience)) {
+          throw new RuntimeException("GCP workload-identity audience is required to reach GCS");
         }
-        builder.setGcsOnAws(GcsOnAwsConfig.newBuilder().setAudience(audience).build());
-      }
-    } else if (nodeCloud == CloudType.gcp) {
-      builder.setFlowDirection(ConfigureCloudFederationInput.FlowDirection.S3_ON_GCP);
-      if (enabled) {
-        if (StringUtils.isBlank(s3RoleArn) || StringUtils.isBlank(audience)) {
-          throw new RuntimeException(
-              "AWS role ARN and audience are required for S3-on-GCP federation");
+        builder.setGcs(GcsConfig.newBuilder().setAudience(target.audience).build());
+        break;
+      case aws:
+        if (StringUtils.isBlank(target.roleArn) || StringUtils.isBlank(target.audience)) {
+          throw new RuntimeException("AWS role ARN and audience are required to reach S3");
         }
-        builder.setS3OnGcp(
-            S3OnGcpConfig.newBuilder()
-                .setRoleArn(s3RoleArn)
-                .setAudience(audience)
+        builder.setS3(
+            S3Config.newBuilder()
+                .setRoleArn(target.roleArn)
+                .setAudience(target.audience)
                 .setProfileName(YB_CROSS_CLOUD_FEDERATION_AWS_PROFILE)
                 .build());
-      }
-    } else {
-      throw new RuntimeException(
-          String.format(
-              "Cross-cloud federation (provider-audience mode) not applicable for node cloud %s",
-              nodeCloud));
+        break;
+      default:
+        throw new RuntimeException(
+            "Cross-cloud federation does not support storage cloud " + target.targetCloud);
     }
     return builder.build();
   }
 
-  public InstallOtelCollectorInput.Builder setupInstallOtelCollectorBitsEnv(
+  private static ConfigureCloudFederationInput.CloudProvider toProto(CloudType cloud) {
+    switch (cloud) {
+      case aws:
+        return ConfigureCloudFederationInput.CloudProvider.AWS;
+      case gcp:
+        return ConfigureCloudFederationInput.CloudProvider.GCP;
+      default:
+        throw new RuntimeException("Cross-cloud federation does not support cloud " + cloud);
+    }
+  }
+
+  private InstallOtelCollectorInput.Builder setupInstallOtelCollectorBitsEnv(
       InstallOtelCollectorInput.Builder installOtelCollectorInputBuilder,
       NodeAgent nodeAgent,
       String customTmpDirectory,
-      UUID exporterUUID,
+      TelemetryProvider telemetryProvider,
       UUID universeUUID,
       UUID nodeUUID) {
-    TelemetryProvider telemetryProvider = telemetryProviderService.get(exporterUUID);
+    UUID exporterUUID = telemetryProvider.getUuid();
+    Pair<String, String> awsKeys = OtelCollectorConfigGenerator.getAwsKeys(telemetryProvider);
+    if (awsKeys != null) {
+      log.info("Setting AWS credentials in builder for exporter UUID: {}", exporterUUID);
+      setAwsCredentialsInBuilder(
+          awsKeys.getFirst(), awsKeys.getSecond(), installOtelCollectorInputBuilder);
+    }
     switch (telemetryProvider.getConfig().getType()) {
-      case AWS_CLOUDWATCH -> {
-        log.info("Setting AWS credentials in builder for exporter UUID: {}", exporterUUID);
-        AWSCloudWatchConfig awsCloudWatchConfig =
-            (AWSCloudWatchConfig) telemetryProvider.getConfig();
-        setAwsCredentialsInBuilder(
-            awsCloudWatchConfig.getAccessKey(),
-            awsCloudWatchConfig.getSecretKey(),
-            installOtelCollectorInputBuilder);
-      }
-      case S3 -> {
-        log.info("Setting AWS credentials in builder for exporter UUID: {}", exporterUUID);
-        S3Config s3Config = (S3Config) telemetryProvider.getConfig();
-        setAwsCredentialsInBuilder(
-            s3Config.getAccessKey(), s3Config.getSecretKey(), installOtelCollectorInputBuilder);
-      }
       case GCP_CLOUD_MONITORING -> {
         log.info("Setting GCP credentials in builder for exporter UUID: {}", exporterUUID);
         GCPCloudMonitoringConfig gcpCloudMonitoringConfig =
@@ -790,8 +860,14 @@ public class NodeAgentRpcPayload {
         UniverseDefinitionTaskParams.Cluster cluster =
             Objects.requireNonNull(universe.getCluster(node.placementUuid));
         CloudType cloudType = Util.getProviderForNode(nodeDetails, cluster).getCloudCode();
+
+        UserIntent userIntent = taskParams.userIntent;
+        if (userIntent == null) {
+          log.debug("Picking user intent from database");
+          userIntent = cluster.userIntent;
+        }
         if (cloudType != CloudType.onprem
-            && (deviceInfo = cluster.userIntent.getDeviceInfoForNode(node)) != null) {
+            && (deviceInfo = userIntent.evaluateDeviceInfoForNode(node)) != null) {
           serverControlInputBuilder.addAllMountPoints(getMountPoints(deviceInfo, cloudType));
           serverControlInputBuilder.setCheckDataVolumes(true);
         }
@@ -859,10 +935,9 @@ public class NodeAgentRpcPayload {
             Path localGflagDirPath = tmpDirectoryPath.resolve(nodeDetails.getNodeUuid().toString());
             // Validate directory exists
             if (Files.isDirectory(localGflagDirPath)) {
-              String providerUUID =
-                  Util.getProviderForNode(nodeDetails, universe).getUuid().toString();
-              String ybHomeDir = GFlagsUtil.getYbHomeDir(providerUUID);
-              String remoteGFlagPath = ybHomeDir + GFlagsUtil.GFLAG_REMOTE_FILES_PATH;
+              String remoteGFlagPath =
+                  GFlagsUtil.getRemoteGFlagFilesPath(
+                      Util.getProviderForNode(nodeDetails, universe));
 
               // Ensure remote directory exists
               try {

@@ -67,6 +67,7 @@ type platformConfig struct {
 	SupportOriginUrl      string      `mapstructure:"support_origin_url"`
 	AdditionalConfig      string      `mapstructure:"additional_config"`
 	TrustedProxies        []string    `mapstructure:"trusted_proxies"`
+	MultiTenant           bool        `mapstructure:"multi_tenant"`
 }
 
 type oauthConfig struct {
@@ -113,6 +114,7 @@ type prometheusConfig struct {
 	Timeout           string            `mapstructure:"timeout"`
 	RetentionTime     string            `mapstructure:"retention_time"`
 	EnableHttps       bool              `mapstructure:"enable_https"`
+	EnableHsts        bool              `mapstructure:"enable_hsts"`
 	EnableAuth        bool              `mapstructure:"enable_auth"`
 	AuthUsername      string            `mapstructure:"auth_username"`
 	AuthPassword      string            `mapstructure:"auth_password"`

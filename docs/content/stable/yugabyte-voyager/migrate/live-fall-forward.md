@@ -56,7 +56,8 @@ The following illustration describes the workflow for live migration using YB Vo
 | | [Import data](#import-data-to-target) | The import data to target command first imports the snapshot, and then continuously applies the exported change events on the target. |
 | | [Import data to source-replica](#import-data-to-source-replica) | The import data to source-replica command imports the snapshot, and then continuously applies the exported change events on the source-replica. |
 | | [Archive changes](#archive-changes-optional) | Continuously archive migration changes to limit disk utilization. |
-| CUTOVER TO TARGET | [Initiate cutover to target](#cutover-to-the-target) | Perform a cutover (stop streaming changes) when the migration process reaches a steady state where you can stop your applications from pointing to your source database, allow all the remaining changes to be applied on the target YugabyteDB database, and then restart your applications pointing to YugabyteDB. |
+| CUTOVER TO TARGET | [Detect schema drift](#detect-schema-drift-optional) {{<tags/feature/tp>}} | Optional. If the source schema might have changed during the migration, list every table and column change on the source since export schema, and steps to bring the target in line. |
+| | [Initiate cutover to target](#cutover-to-the-target) | Perform a cutover (stop streaming changes) when the migration process reaches a steady state where you can stop your applications from pointing to your source database, allow all the remaining changes to be applied on the target YugabyteDB database, and then restart your applications pointing to YugabyteDB. |
 | | [Wait for cutover to complete](#cutover-to-the-target) | Monitor the wait status using the [cutover status](../../reference/cutover-archive/cutover/#cutover-status) command. |
 | | [Verify target DB](#cutover-to-the-target) | Check if the live migration is successful on both the source and the target databases. |
 | CUTOVER TO SOURCE&nbsp;REPLICA | [Initiate cutover to source-replica](#cutover-to-source-replica-optional) | Perform a cutover (stop streaming changes) from the target YugabyteDB database to the source-replica database only when the target YugabyteDB database is not working as expected, allow all the change events to be applied to the source-replica database, and then restart your applications pointing to the source-replica database. |
@@ -177,6 +178,19 @@ Create a new database user, and assign the necessary user permissions.
 
 If you want yb-voyager to connect to the source database over SSL, refer to [SSL Connectivity](../../reference/yb-voyager-cli/#ssl-connectivity).
 
+### Plan for replication slot retention
+
+yb-voyager creates a logical replication slot on the source database, and PostgreSQL keeps all WAL that the slot hasn't read yet. If `export data from source` stops, for example during a network outage or a restart of the yb-voyager machine, WAL builds up on the source until export resumes.
+
+The [max_slot_wal_keep_size](https://www.postgresql.org/docs/current/runtime-config-replication.html#GUC-MAX-SLOT-WAL-KEEP-SIZE) parameter (PostgreSQL 13 and later) controls how much WAL a slot can hold:
+
+- `-1` (default): No limit. The slot is never invalidated, but disk usage on the source grows for as long as export is stopped. Make sure the source has enough free disk space for the longest interruption you expect.
+- A positive value: If the WAL held by the slot exceeds this size, PostgreSQL invalidates the slot at the next checkpoint, and the migration can't continue. Set it to at least your peak WAL generation rate multiplied by the longest interruption you expect.
+
+{{< note >}}
+`wal_keep_size` doesn't protect logical replication slots. Only `max_slot_wal_keep_size` determines when a slot is invalidated.
+{{< /note >}}
+
 ## Prepare the target database
 
 If you plan to use the [YugabyteDB gRPC Connector](../../../additional-features/change-data-capture/using-yugabytedb-grpc-replication/debezium-connector-yugabytedb/), ensure that the TServer (9100) and Master (7100) ports are open on the target YugabyteDB cluster. These ports are required during the `export data from target` phase (after the `cutover to target` step) to initiate Change Data Capture (CDC) from the target and stream ongoing changes.
@@ -184,27 +198,6 @@ If you plan to use the [YugabyteDB gRPC Connector](../../../additional-features/
 However, if you are using the [YugabyteDB Connector](../../../additional-features/change-data-capture/using-logical-replication/yugabytedb-connector/), no additional port configuration or setup is required.
 
 Prepare your target YugabyteDB database cluster by creating a database, and a user for your cluster.
-
-{{<note title="Important">}}
-
-Add the following flags to the cluster before starting migration, and revert them after the migration is complete.
-
-For the target YugabyteDB versions `2.18.5.1` and `2.18.6.0` (or later minor versions), set the following flag:
-
-```sh
-ysql_pg_conf_csv = yb_max_query_layer_retries=0
-```
-
-For all the other target YugabyteDB versions, set the following flags:
-
-```sh
-ysql_max_read_restart_attempts = 0
-ysql_max_write_restart_attempts = 0
-```
-
-Turn off the [read-committed](../../../explore/transactions/isolation-levels/#read-committed-isolation) isolation level on the target YugabyteDB cluster during the migration.
-
-{{</note>}}
 
 ### Create the target database
 
@@ -243,6 +236,38 @@ Create a user with [`SUPERUSER`](../../../api/ysql/the-sql-language/statements/d
 If you want yb-voyager to connect to the target YugabyteDB database over SSL, refer to [SSL Connectivity](../../reference/yb-voyager-cli/#ssl-connectivity).
 
 Alternatively, if you want to proceed with migration without a superuser, refer to [Import data without a superuser](../../reference/non-superuser/).
+
+### Set CDC retention for export data from target
+
+After cutover, yb-voyager reads changes from YugabyteDB through a replication slot (`export data from target`). YugabyteDB retains the changes that the slot hasn't read only for a limited time. If `export data from target` is stopped for longer than that, the slot expires and you can no longer fall forward to the source-replica database.
+
+Before you start the migration, set the following flags on every node:
+
+| Flag | Default | Recommended value |
+| :--- | :------ | :---------------- |
+| [cdc_intent_retention_ms](../../../reference/configuration/yb-tserver/#cdc-intent-retention-ms) (YB-TServer) | 28800000 (8 hours) | Longer than the longest interruption of `export data from target` you expect, plus a margin. This flag determines when the slot expires. |
+| [cdc_wal_retention_time_secs](../../../reference/configuration/yb-tserver/#cdc-wal-retention-time-secs) (YB-TServer) | 28800 (8 hours) | At least the same duration as `cdc_intent_retention_ms`. |
+| [timestamp_syscatalog_history_retention_interval_sec](../../../reference/configuration/yb-tserver/#timestamp-syscatalog-history-retention-interval-sec) (YB-Master) | 14400 (4 hours) | Only for YugabyteDB versions earlier than v2026.1: the same duration as `cdc_intent_retention_ms`. Not needed for v2026.1 and later. |
+
+To set the flags, do the following:
+
+- YugabyteDB Anywhere: Edit the universe configuration flags, and add `cdc_intent_retention_ms` and `cdc_wal_retention_time_secs` as T-Server flags. For versions earlier than v2026.1, also add `timestamp_syscatalog_history_retention_interval_sec` as a Master flag. Refer to [Edit configuration flags](../../../yugabyte-platform/scale-deployments/edit-config-flags/).
+- yugabyted (local or test clusters): For example, to allow interruptions of up to 24 hours, start the cluster as follows:
+
+    ```sh
+    ./bin/yugabyted start \
+      --tserver_flags="cdc_intent_retention_ms=86400000,cdc_wal_retention_time_secs=86400"
+    ```
+
+    For versions earlier than v2026.1, also add `--master_flags="timestamp_syscatalog_history_retention_interval_sec=86400"`.
+
+{{< note >}}
+
+- The retention period counts from the slot's last checkpoint, not from when export stopped. The checkpoint can be a few minutes earlier, so leave a margin.
+- If `cdc_wal_retention_time_secs` is shorter than `cdc_intent_retention_ms`, YB-TServer doesn't start.
+- Longer retention keeps more data on the YB-TServers while export is stopped, so plan disk space accordingly. Refer to [Retention of resources](../../../additional-features/change-data-capture/using-logical-replication/advanced-configuration/#retention-of-resources).
+
+{{< /note >}}
 
 ## Create an export directory
 
@@ -913,6 +938,41 @@ yb-voyager archive changes --export-dir <EXPORT-DIR> --policy <POLICY-TYPE>
 
 Refer to [archive changes](../../reference/cutover-archive/archive-changes/) for more information.
 
+### Detect schema drift (optional)
+
+{{<tags/feature/tp>}} If the source schema might have changed during the migration, run the [yb-voyager schema detect-drift](../../reference/schema-migration/detect-drift/) command before cutover. It lists every table and column change made on the source since export schema, and steps needed to bring the target in line.
+
+You can run it at any point while export data is running. It is read-only and doesn't interrupt export or import.
+
+Run the command as follows:
+
+{{< tabpane text=true >}}
+
+  {{% tab header="Config file" lang="config" %}}
+
+```sh
+yb-voyager schema detect-drift --config-file <path-to-config-file>
+```
+
+  {{% /tab %}}
+
+  {{% tab header="CLI" lang="cli" %}}
+
+```sh
+# Replace the argument values with those applicable for your migration.
+yb-voyager schema detect-drift --export-dir <EXPORT_DIR> \
+        --source-db-host <SOURCE_DB_HOST> \
+        --source-db-user <SOURCE_DB_USER> \
+        --source-db-name <SOURCE_DB_NAME> \
+        --source-db-schema <SOURCE_DB_SCHEMA>
+```
+
+  {{% /tab %}}
+
+{{< /tabpane >}}
+
+Refer to [schema detect-drift](../../reference/schema-migration/detect-drift/) for more information.
+
 ### Cutover to the target
 
 Cutover is the last phase, where you switch your application over from the source database to the target YugabyteDB database.
@@ -1207,6 +1267,7 @@ DROP USER ybvoyager;
 
 In addition to the Live migration [limitations](../live-migrate/#limitations), the following additional limitations apply to the fall-forward feature:
 
+- Schema changes on the source database are not applied to the target during the live migration. Use [schema detect-drift](../../reference/schema-migration/detect-drift/) to detect changes and see how to correct them.
 - For [YugabyteDB gRPC Connector](../../../additional-features/change-data-capture/using-yugabytedb-grpc-replication/debezium-connector-yugabytedb/), fall-forward is unsupported with a YugabyteDB cluster running on YugabyteDB Aeon.
 - For YugabyteDB gRPC Connector, [SSL Connectivity](../../reference/yb-voyager-cli/#ssl-connectivity) is partially supported for export or streaming events from YugabyteDB during `export data from target`. Basic SSL and server authentication via root certificate is supported. Client authentication is not supported. For target YugabyteDB clusters with node-to-node TLS only, see [SSL mode options](../../reference/data-migration/export-data/#ssl-mode-options) for the required configuration.
 - For YugabyteDB gRPC Connector, the following data types are unsupported when exporting from the target YugabyteDB: BOX, CIRCLE, LINE, LSEG, PATH, PG_LSN, POINT, POLYGON, TSQUERY, TSVECTOR, TXID_SNAPSHOT, GEOMETRY, GEOGRAPHY, RASTER, HSTORE, CITEXT, LTREE, INT4MULTIRANGE, INT8MULTIRANGE, NUMMULTIRANGE, TSMULTIRANGE, TSTZMULTIRANGE, DATEMULTIRANGE, VECTOR, XML, TIMETZ, user-defined types, and array of user-defined types.

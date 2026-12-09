@@ -1,9 +1,8 @@
     {
         "hideGenerationTimestamp": "true",
-        "packageName": "v1",
-        "packageVersion": "2.0.0",
+        "packageName": "ywclient",
         "structPrefix": "true",
-        "isGoSubmodule": "true",
+        "isGoSubmodule": "false",
         "gitHost": "github.com",
         "gitUserId": "yugabyte",
         "gitRepoId": "platform-go-client"

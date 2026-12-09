@@ -60,9 +60,12 @@ YB_DEFINE_ENUM(MonitoredTaskType,
   (kAddServer)
   (kAddTableToTablet)
   (kAlterTable)
+  (kAlterTabletTier)
   (kBackendsCatalogVersion)
   (kBackendsCatalogVersionTs)
   (kBackfillDone)
+  (kOnlineSchemaChange)
+  (kTableBackfillChunk)
   (kBackfillTable)
   (kBackfillTabletChunk)
   (kChangeConfig)
@@ -91,6 +94,7 @@ YB_DEFINE_ENUM(MonitoredTaskType,
   (kTruncateTablet)
   (kTryStepDown)
   (kUpdateTransactionTablesVersion)
+  (kApplyXClusterGuardedInfoIfNewer)
   (kAddTableToXClusterTarget)
   (kMarkTableAsRunning)
   (kAddTableToXClusterSource)
@@ -102,7 +106,9 @@ YB_DEFINE_ENUM(MonitoredTaskType,
   (kXClusterInboundReplicationGroupSetup)
   (kXClusterTableSetup)
   (kXClusterFailover)
-  (kXClusterWalAnchorDeletion));
+  (kXClusterWalAnchorDeletion)
+  (kMarkNonConcurrentIndexDone)
+  (kPublicationVerification));
 
 class MonitoredTask : public std::enable_shared_from_this<MonitoredTask> {
  public:

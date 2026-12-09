@@ -3,7 +3,7 @@
  * inherit.c
  *	  Routines to process child relations in inheritance trees
  *
- * Portions Copyright (c) 1996-2022, PostgreSQL Global Development Group
+ * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
  *
  *
@@ -13,6 +13,8 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+
+#include <limits.h>
 
 #include "access/sysattr.h"
 #include "access/table.h"
@@ -31,6 +33,7 @@
 #include "optimizer/prep.h"
 #include "optimizer/restrictinfo.h"
 #include "parser/parsetree.h"
+#include "parser/parse_relation.h"
 #include "partitioning/partdesc.h"
 #include "partitioning/partprune.h"
 #include "utils/rel.h"
@@ -40,11 +43,17 @@
 #include "optimizer/ybplan.h"
 #include "partitioning/partbounds.h"
 #include "pg_yb_utils.h"
+#include "utils/builtins.h"
+#include "utils/lsyscache.h"
+#include "utils/partcache.h"
+#include "utils/typcache.h"
+#include "utils/uuid.h"
 
 
 static void expand_partitioned_rtentry(PlannerInfo *root, RelOptInfo *relinfo,
 									   RangeTblEntry *parentrte,
 									   Index parentRTindex, Relation parentrel,
+									   Bitmapset *parent_updatedCols,
 									   PlanRowMark *top_parentrc, LOCKMODE lockmode);
 static void expand_single_inheritance_child(PlannerInfo *root,
 											RangeTblEntry *parentrte,
@@ -161,6 +170,10 @@ expand_inherited_rtentry(PlannerInfo *root, RelOptInfo *rel,
 	/* Scan the inheritance set and expand it */
 	if (oldrelation->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
 	{
+		RTEPermissionInfo *perminfo;
+
+		perminfo = getRTEPermissionInfo(root->parse->rteperminfos, rte);
+
 		/*
 		 * Partitioned table, so set up for partitioning.
 		 */
@@ -171,7 +184,9 @@ expand_inherited_rtentry(PlannerInfo *root, RelOptInfo *rel,
 		 * extract the partition key columns of all the partitioned tables.
 		 */
 		expand_partitioned_rtentry(root, rel, rte, rti,
-								   oldrelation, oldrc, lockmode);
+								   oldrelation,
+								   perminfo->updatedCols,
+								   oldrc, lockmode);
 	}
 	else
 	{
@@ -321,7 +336,7 @@ expand_inherited_rtentry(PlannerInfo *root, RelOptInfo *rel,
 		 * Add the newly added Vars to parent's reltarget.  We needn't worry
 		 * about the children's reltargets, they'll be made later.
 		 */
-		add_vars_to_targetlist(root, newvars, bms_make_singleton(0), false);
+		add_vars_to_targetlist(root, newvars, bms_make_singleton(0));
 	}
 
 	table_close(oldrelation, NoLock);
@@ -335,10 +350,10 @@ static void
 expand_partitioned_rtentry(PlannerInfo *root, RelOptInfo *relinfo,
 						   RangeTblEntry *parentrte,
 						   Index parentRTindex, Relation parentrel,
+						   Bitmapset *parent_updatedCols,
 						   PlanRowMark *top_parentrc, LOCKMODE lockmode)
 {
 	PartitionDesc partdesc;
-	Bitmapset  *live_parts;
 	int			num_live_parts;
 	int			i;
 
@@ -352,17 +367,6 @@ expand_partitioned_rtentry(PlannerInfo *root, RelOptInfo *relinfo,
 	/* A partitioned table should always have a partition descriptor. */
 	Assert(partdesc);
 
-	/*
-	 * Note down whether any partition key cols are being updated. Though it's
-	 * the root partitioned table's updatedCols we are interested in, we
-	 * instead use parentrte to get the updatedCols. This is convenient
-	 * because parentrte already has the root partrel's updatedCols translated
-	 * to match the attribute ordering of parentrel.
-	 */
-	if (!root->partColsUpdated)
-		root->partColsUpdated =
-			has_partition_attrs(parentrel, parentrte->updatedCols, NULL);
-
 	/* Nothing further to do here if there are no partitions. */
 	if (partdesc->nparts == 0)
 		return;
@@ -373,11 +377,10 @@ expand_partitioned_rtentry(PlannerInfo *root, RelOptInfo *relinfo,
 	 * that survive pruning.  Below, we will initialize child objects for the
 	 * surviving partitions.
 	 */
-	relinfo->live_parts = live_parts = prune_append_rel_partitions(relinfo,
-																   partdesc->oids);
+	relinfo->live_parts = prune_append_rel_partitions(relinfo, partdesc->oids);
 
 	/* Expand simple_rel_array and friends to hold child objects. */
-	num_live_parts = bms_num_members(live_parts);
+	num_live_parts = bms_num_members(relinfo->live_parts);
 	if (num_live_parts > 0)
 		expand_planner_arrays(root, num_live_parts);
 
@@ -396,7 +399,7 @@ expand_partitioned_rtentry(PlannerInfo *root, RelOptInfo *relinfo,
 	 * table itself, because it's not going to be scanned.
 	 */
 	i = -1;
-	while ((i = bms_next_member(live_parts, i)) >= 0)
+	while ((i = bms_next_member(relinfo->live_parts, i)) >= 0)
 	{
 		Oid			childOID = partdesc->oids[i];
 		Relation	childrel;
@@ -437,9 +440,20 @@ expand_partitioned_rtentry(PlannerInfo *root, RelOptInfo *relinfo,
 
 		/* If this child is itself partitioned, recurse */
 		if (childrel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
+		{
+			AppendRelInfo *appinfo = root->append_rel_array[childRTindex];
+			Bitmapset  *child_updatedCols;
+
+			child_updatedCols = translate_col_privs(parent_updatedCols,
+													appinfo->translated_vars,
+													YBGetFirstLowInvalidAttributeNumber(parentrel));
+
 			expand_partitioned_rtentry(root, childrelinfo,
 									   childrte, childRTindex,
-									   childrel, top_parentrc, lockmode);
+									   childrel,
+									   child_updatedCols,
+									   top_parentrc, lockmode);
+		}
 
 		/* Close child relation, but keep locks */
 		table_close(childrel, NoLock);
@@ -486,17 +500,15 @@ expand_single_inheritance_child(PlannerInfo *root, RangeTblEntry *parentrte,
 	/*
 	 * Build an RTE for the child, and attach to query's rangetable list. We
 	 * copy most scalar fields of the parent's RTE, but replace relation OID,
-	 * relkind, and inh for the child.  Also, set requiredPerms to zero since
-	 * all required permissions checks are done on the original RTE. Likewise,
-	 * set the child's securityQuals to empty, because we only want to apply
-	 * the parent's RLS conditions regardless of what RLS properties
-	 * individual children may have.  (This is an intentional choice to make
-	 * inherited RLS work like regular permissions checks.) The parent
-	 * securityQuals will be propagated to children along with other base
-	 * restriction clauses, so we don't need to do it here.  Other
-	 * infrastructure of the parent RTE has to be translated to match the
-	 * child table's column ordering, which we do below, so a "flat" copy is
-	 * sufficient to start with.
+	 * relkind, and inh for the child.  Set the child's securityQuals to
+	 * empty, because we only want to apply the parent's RLS conditions
+	 * regardless of what RLS properties individual children may have. (This
+	 * is an intentional choice to make inherited RLS work like regular
+	 * permissions checks.) The parent securityQuals will be propagated to
+	 * children along with other base restriction clauses, so we don't need to
+	 * do it here.  Other infrastructure of the parent RTE has to be
+	 * translated to match the child table's column ordering, which we do
+	 * below, so a "flat" copy is sufficient to start with.
 	 */
 	childrte = makeNode(RangeTblEntry);
 	memcpy(childrte, parentrte, sizeof(RangeTblEntry));
@@ -511,14 +523,23 @@ expand_single_inheritance_child(PlannerInfo *root, RangeTblEntry *parentrte,
 	}
 	else
 		childrte->inh = false;
-	childrte->requiredPerms = 0;
 	childrte->securityQuals = NIL;
+
+	/* No permission checking for child RTEs. */
+	childrte->perminfoindex = 0;
 
 	/* Link not-yet-fully-filled child RTE into data structures */
 	parse->rtable = lappend(parse->rtable, childrte);
 	childRTindex = list_length(parse->rtable);
 	*childrte_p = childrte;
 	*childRTindex_p = childRTindex;
+
+	/*
+	 * Retrieve column not-null constraint information for the child relation
+	 * if its relation OID is different from the parent's.
+	 */
+	if (childOID != parentOID)
+		get_relation_notnullatts(root, childrel);
 
 	/*
 	 * Build an AppendRelInfo struct for each parent/child pair.
@@ -573,36 +594,6 @@ expand_single_inheritance_child(PlannerInfo *root, RangeTblEntry *parentrte,
 	 */
 	childrte->alias = childrte->eref = makeAlias(parentrte->eref->aliasname,
 												 child_colnames);
-
-	/*
-	 * Translate the column permissions bitmaps to the child's attnums (we
-	 * have to build the translated_vars list before we can do this).  But if
-	 * this is the parent table, we can just duplicate the parent's bitmaps.
-	 *
-	 * Note: we need to do this even though the executor won't run any
-	 * permissions checks on the child RTE.  The insertedCols/updatedCols
-	 * bitmaps may be examined for trigger-firing purposes.
-	 */
-	if (childOID != parentOID)
-	{
-		AttrNumber	yb_min_attr = YBGetFirstLowInvalidAttributeNumber(parentrel);
-
-		childrte->selectedCols = translate_col_privs(parentrte->selectedCols,
-													 appinfo->translated_vars,
-													 yb_min_attr);
-		childrte->insertedCols = translate_col_privs(parentrte->insertedCols,
-													 appinfo->translated_vars,
-													 yb_min_attr);
-		childrte->updatedCols = translate_col_privs(parentrte->updatedCols,
-													appinfo->translated_vars,
-													yb_min_attr);
-	}
-	else
-	{
-		childrte->selectedCols = bms_copy(parentrte->selectedCols);
-		childrte->insertedCols = bms_copy(parentrte->insertedCols);
-		childrte->updatedCols = bms_copy(parentrte->updatedCols);
-	}
 
 	/*
 	 * Store the RTE and appinfo in the respective PlannerInfo arrays, which
@@ -695,6 +686,7 @@ get_rel_all_updated_cols(PlannerInfo *root, RelOptInfo *rel)
 {
 	Index		relid;
 	RangeTblEntry *rte;
+	RTEPermissionInfo *perminfo;
 	Bitmapset  *updatedCols,
 			   *extraUpdatedCols;
 
@@ -708,8 +700,9 @@ get_rel_all_updated_cols(PlannerInfo *root, RelOptInfo *rel)
 	 */
 	relid = root->parse->resultRelation;
 	rte = planner_rt_fetch(relid, root);
+	perminfo = getRTEPermissionInfo(root->parse->rteperminfos, rte);
 
-	updatedCols = rte->updatedCols;
+	updatedCols = perminfo->updatedCols;
 
 	if (rel->relid != relid)
 	{
@@ -806,21 +799,22 @@ translate_col_privs_multilevel(PlannerInfo *root, RelOptInfo *rel,
 	if (parent_cols == NULL)
 		return NULL;
 
+	/* Recurse if immediate parent is not the top parent. */
+	if (rel->parent != parent_rel)
+	{
+		if (rel->parent)
+			parent_cols = translate_col_privs_multilevel(root, rel->parent,
+														 parent_rel,
+														 parent_cols);
+		else
+			elog(ERROR, "rel with relid %u is not a child rel", rel->relid);
+	}
+
+	/* Now translate for this child. */
 	Assert(root->append_rel_array != NULL);
 	appinfo = root->append_rel_array[rel->relid];
 	Assert(appinfo != NULL);
 
-	/* Recurse if immediate parent is not the top parent. */
-	if (appinfo->parent_relid != parent_rel->relid)
-	{
-		RelOptInfo *next_parent = find_base_rel(root, appinfo->parent_relid);
-
-		parent_cols = translate_col_privs_multilevel(root, next_parent,
-													 parent_rel,
-													 parent_cols);
-	}
-
-	/* Now translate for this child. */
 	return translate_col_privs(parent_cols, appinfo->translated_vars,
 							   YBGetFirstLowInvalidAttributeNumberFromOid(appinfo->parent_reloid));
 }
@@ -873,7 +867,8 @@ expand_appendrel_subquery(PlannerInfo *root, RelOptInfo *rel,
  *
  * If any of the resulting clauses evaluate to constant false or NULL, we
  * return false and don't apply any quals.  Caller should mark the relation as
- * a dummy rel in this case, since it doesn't need to be scanned.
+ * a dummy rel in this case, since it doesn't need to be scanned.  Constant
+ * true quals are ignored.
  */
 bool
 apply_child_basequals(PlannerInfo *root, RelOptInfo *parentrel,
@@ -922,7 +917,7 @@ apply_child_basequals(PlannerInfo *root, RelOptInfo *parentrel,
 		{
 			Node	   *onecq = (Node *) lfirst(lc2);
 			bool		pseudoconstant;
-			RestrictInfo *childri;
+			RestrictInfo *childrinfo;
 
 			/* check for pseudoconstant (no Vars or volatile functions) */
 			pseudoconstant =
@@ -934,13 +929,14 @@ apply_child_basequals(PlannerInfo *root, RelOptInfo *parentrel,
 				root->hasPseudoConstantQuals = true;
 			}
 			/* reconstitute RestrictInfo with appropriate properties */
-			childri = make_restrictinfo(root,
-										(Expr *) onecq,
-										rinfo->is_pushed_down,
-										rinfo->outerjoin_delayed,
-										pseudoconstant,
-										rinfo->security_level,
-										NULL, NULL, NULL);
+			childrinfo = make_restrictinfo(root,
+										   (Expr *) onecq,
+										   rinfo->is_pushed_down,
+										   rinfo->has_clone,
+										   rinfo->is_clone,
+										   pseudoconstant,
+										   rinfo->security_level,
+										   NULL, NULL, NULL);
 			if (childrel->is_yb_relation)
 			{
 				/*
@@ -948,13 +944,13 @@ apply_child_basequals(PlannerInfo *root, RelOptInfo *parentrel,
 				 * maybe after they have been split by make_ands_implicit.
 				 * Hence re-evaluate pushability.
 				 */
-				childri->yb_pushable = rinfo->yb_pushable ||
-					YbCanPushdownExpr(childri->clause, NULL,
+				childrinfo->yb_pushable = rinfo->yb_pushable ||
+					YbCanPushdownExpr(childrinfo->clause, NULL,
 									  planner_rt_fetch(parentrel->relid, root)->relid);
 			}
-			childquals = lappend(childquals, childri);
+			childquals = lappend(childquals, childrinfo);
 			/* track minimum security level among child quals */
-			cq_min_security = Min(cq_min_security, rinfo->security_level);
+			cq_min_security = Min(cq_min_security, childrinfo->security_level);
 		}
 	}
 
@@ -985,7 +981,9 @@ apply_child_basequals(PlannerInfo *root, RelOptInfo *parentrel,
 				/* not likely that we'd see constants here, so no check */
 				childquals = lappend(childquals,
 									 make_restrictinfo(root, qual,
-													   true, false, false,
+													   true,
+													   false, false,
+													   false,
 													   security_level,
 													   NULL, NULL, NULL));
 				cq_min_security = Min(cq_min_security, security_level);
@@ -1005,30 +1003,148 @@ apply_child_basequals(PlannerInfo *root, RelOptInfo *parentrel,
 }
 
 /*
- * yb_expand_federated_rtentry
- *		Expand a federated YugabyteDB foreign table into per-tserver children.
+ * yb_create_global_view_partition_scheme
+ *		Build a single-column LIST PartitionScheme from an existing PartitionKey.
  *
- * This is analogous to expand_partitioned_rtentry: for each requested tserver
- * we create a child RTE (with the same foreign-table OID), an AppendRelInfo
- * with identity column mapping, and a child RelOptInfo. The mapping from
- * each child's RT index to its target tserver UUID is recorded in
- * PlannerInfo.yb_tserver_uuids; postgres_fdw's GetForeignRelSize callback
- * later reads it back and stores the UUID in PgFdwRelationInfo.
- * The planner then treats the parent as an append relation and generates
- * Append / MergeAppend paths automatically.
- *
- * If the parent rel's baserestrictinfo restricts the hardcoded
- * "tserver_uuid" column to a known UUID set, we apply that filter here -
- * mirroring expand_partitioned_rtentry's plan-time partition pruning - so
- * that filtered-out tservers never get a child RTE/RelOptInfo and no rows
- * from them make it into the plan.
- *
- * We also populate the partition metadata fields (part_scheme, boundinfo,
- * nparts, part_rels, live_parts) on the parent RelOptInfo so that
- * IS_PARTITIONED_REL() returns true. This enables partitionwise aggregation
- * in the core planner: each per-tserver child can compute a partial
- * aggregate that gets combined by a finalize aggregate at the top.
+ * PartitionScheme is a strict subset of PartitionKey, so alias the key's
+ * arrays (both live in the current planner context).
  */
+static PartitionScheme
+yb_create_global_view_partition_scheme(PartitionKey key)
+{
+	PartitionScheme part_scheme = (PartitionScheme)
+		palloc0(sizeof(PartitionSchemeData));
+
+	part_scheme->strategy = key->strategy;
+	part_scheme->partnatts = key->partnatts;
+	part_scheme->partopfamily = key->partopfamily;
+	part_scheme->partopcintype = key->partopcintype;
+	part_scheme->partcollation = key->partcollation;
+	part_scheme->parttyplen = key->parttyplen;
+	part_scheme->parttypbyval = key->parttypbyval;
+	part_scheme->partsupfunc = key->partsupfunc;
+
+	return part_scheme;
+}
+
+/*
+ * yb_create_global_view_partition_key
+ *		Build a complete single-column LIST PartitionKey on the UUID
+ *		"server_uuid" column at 'attno'.
+ */
+static PartitionKey
+yb_create_global_view_partition_key(AttrNumber attno)
+{
+	TypeCacheEntry *uuid_tc = lookup_type_cache(UUIDOID,
+												TYPECACHE_BTREE_OPFAMILY |
+												TYPECACHE_CMP_PROC_FINFO);
+	PartitionKey key = (PartitionKey) palloc0(sizeof(PartitionKeyData));
+
+	/* Single-column key, so every per-attribute array has one element. */
+	key->partattrs = (AttrNumber *) palloc(sizeof(AttrNumber));
+	key->partopfamily = (Oid *) palloc(sizeof(Oid));
+	key->partopcintype = (Oid *) palloc(sizeof(Oid));
+	key->partsupfunc = (FmgrInfo *) palloc(sizeof(FmgrInfo));
+	key->partcollation = (Oid *) palloc(sizeof(Oid));
+	key->parttypid = (Oid *) palloc(sizeof(Oid));
+	key->parttypmod = (int32 *) palloc(sizeof(int32));
+	key->parttyplen = (int16 *) palloc(sizeof(int16));
+	key->parttypbyval = (bool *) palloc(sizeof(bool));
+	key->parttypalign = (char *) palloc(sizeof(char));
+	key->parttypcoll = (Oid *) palloc(sizeof(Oid));
+
+	key->strategy = PARTITION_STRATEGY_LIST;
+	key->partnatts = 1;
+
+	key->partattrs[0] = attno;
+	key->partexprs = NIL;
+
+	key->partopfamily[0] = uuid_tc->btree_opf;
+	key->partopcintype[0] = uuid_tc->btree_opintype;
+	fmgr_info_copy(&key->partsupfunc[0], &uuid_tc->cmp_proc_finfo,
+				   CurrentMemoryContext);
+	key->partcollation[0] = uuid_tc->typcollation;
+
+	key->parttypid[0] = uuid_tc->type_id;
+	key->parttypmod[0] = -1;
+	key->parttyplen[0] = uuid_tc->typlen;
+	key->parttypbyval[0] = uuid_tc->typbyval;
+	key->parttypalign[0] = uuid_tc->typalign;
+	key->parttypcoll[0] = uuid_tc->typcollation;
+
+	return key;
+}
+
+/*
+ * yb_create_global_view_partition_bounds
+ *		Build the LIST PartitionBoundInfo with one datum per server's UUID.
+ *
+ * partition_bounds_create() sorts the datums and assigns each a canonical
+ * partition index (the value stored in rel->part_rels and returned by
+ * pruning). *mapping is set to a palloc'd array mapping each servers[] index
+ * to its partition index, so the caller can match a surviving partition back
+ * to its tserver.
+ */
+static PartitionBoundInfo
+yb_create_global_view_partition_bounds(PartitionKey key,
+									   const YbcServerDescriptor *servers,
+									   size_t nservers, int **mapping)
+{
+	PartitionBoundSpec **boundspecs;
+	size_t		i;
+
+	/* One single-value LIST bound spec per server. */
+	boundspecs = (PartitionBoundSpec **)
+		palloc(sizeof(PartitionBoundSpec *) * nservers);
+	for (i = 0; i < nservers; i++)
+	{
+		Const	   *val =
+			makeConst(UUIDOID, -1, InvalidOid, UUID_LEN,
+					  DirectFunctionCall1(uuid_in,
+										  CStringGetDatum(servers[i].uuid)),
+					  false, false);
+
+		boundspecs[i] = makeNode(PartitionBoundSpec);
+		boundspecs[i]->strategy = PARTITION_STRATEGY_LIST;
+		boundspecs[i]->is_default = false;
+		boundspecs[i]->listdatums = list_make1(val);
+	}
+
+	return partition_bounds_create(boundspecs, (int) nservers, key, mapping);
+}
+
+/*
+ * yb_set_global_view_partition_key
+ *		Declare the foreign table's "server_uuid" column as a single-column
+ *		LIST partition key on the parent RelOptInfo.
+ *
+ * Modeling the federated rel as LIST-partitioned by server_uuid (one distinct
+ * value per per-tserver child) lets the core planner:
+ *   - choose PARTITIONWISE_AGGREGATE_FULL for queries that GROUP BY
+ *     server_uuid, so postgres_fdw pushes the whole aggregate down
+ *   - prune by server_uuid at plan time via prune_append_rel_partitions().
+ */
+static void
+yb_set_global_view_partition_key(RelOptInfo *rel, Oid relid,
+								 const YbcServerDescriptor *servers,
+								 size_t nservers, int **mapping)
+{
+	/* Validates that a UUID "server_uuid" column exists, or errors. */
+	AttrNumber	attno = yb_get_federated_tserver_uuid_attno(relid);
+	PartitionKey key = yb_create_global_view_partition_key(attno);
+
+	rel->part_scheme = yb_create_global_view_partition_scheme(key);
+	rel->boundinfo = yb_create_global_view_partition_bounds(key, servers,
+															nservers, mapping);
+
+	/* Partition key expression: the parent rel's server_uuid Var. */
+	rel->partexprs = (List **) palloc(sizeof(List *));
+	rel->partexprs[0] =
+		list_make1(makeVar(rel->relid, attno, UUIDOID, -1, InvalidOid, 0));
+	/* Base rels have no nullable partition-key expressions. */
+	rel->nullable_partexprs = (List **) palloc0(sizeof(List *));
+}
+
 static void
 yb_expand_federated_rtentry(PlannerInfo *root, RelOptInfo *rel,
 							RangeTblEntry *parentrte, Index parentRTindex,
@@ -1036,13 +1152,11 @@ yb_expand_federated_rtentry(PlannerInfo *root, RelOptInfo *rel,
 {
 	YbcServerDescriptor *servers;
 	size_t		nservers;
-	size_t		i;
-	PartitionScheme part_scheme;
-	PartitionBoundInfo boundinfo;
-	/* Indexes into 'servers' that survive plan-time pruning */
-	Bitmapset  *requested_servers;
+	Oid		   *part_oids;
+	int		   *mapping; /* server idx -> partition idx */
+	Bitmapset  *requested_parts;
 	int			num_requested;
-	int			idx;
+	size_t		i;
 
 	/*
 	 * TODO(#30918): The tserver list is captured at plan time. Cached plans
@@ -1058,46 +1172,23 @@ yb_expand_federated_rtentry(PlannerInfo *root, RelOptInfo *rel,
 	HandleYBStatus(YBCGetTabletServerHosts(&servers, &nservers));
 
 	/*
-	 * Plan-time pruning: if the parent rel's baserestrictinfo restricts the
-	 * tserver_uuid column to a known set, only the matching tservers survive.
-	 * When no restriction is recognized the bitmap has every index set, so
-	 * the iteration below visits every tserver.
+	 * Declare "server_uuid" as a LIST partition key so the core planner treats
+	 * the federated rel as partitioned by tserver. A real key both lets the
+	 * planner push the whole aggregate down for GROUP BY server_uuid queries
+	 * and gives the core pruner real bounds to match server_uuid filters.
 	 */
-	requested_servers = YbExtractFederatedTserverFilter(root, rel, parentrte,
-														servers, nservers);
-	num_requested = bms_num_members(requested_servers);
-
-	/*
-	 * Build a minimal PartitionScheme with zero partition-key columns. The
-	 * core planner checks IS_PARTITIONED_REL to decide whether to attempt
-	 * partitionwise aggregation (see create_ordinary_grouping_paths).
-	 */
-	part_scheme = (PartitionScheme) palloc0(sizeof(PartitionSchemeData));
-	part_scheme->strategy = PARTITION_STRATEGY_HASH;
-	part_scheme->partnatts = 0;
-
-	/*
-	 * Build a minimal PartitionBoundInfo. IS_PARTITIONED_REL requires it to
-	 * be non-NULL too. We keep one slot per tserver (including pruned ones,
-	 * which will have NULL part_rels entries) - this mirrors how
-	 * expand_partitioned_rtentry leaves NULL slots for pruned partitions.
-	 */
-	boundinfo = (PartitionBoundInfo) palloc0(sizeof(PartitionBoundInfoData));
-	boundinfo->strategy = PARTITION_STRATEGY_HASH;
-	boundinfo->ndatums = (int) nservers;
-	boundinfo->nindexes = (int) nservers;
-	boundinfo->indexes = (int *) palloc(sizeof(int) * nservers);
-
-	for (i = 0; i < nservers; i++)
-		boundinfo->indexes[i] = (int) i;
-
-	boundinfo->null_index = -1;
-	boundinfo->default_index = -1;
-
-	rel->part_scheme = part_scheme;
-	rel->boundinfo = boundinfo;
+	yb_set_global_view_partition_key(rel, parentrte->relid, servers, nservers,
+									 &mapping);
 	rel->nparts = (int) nservers;
 	rel->part_rels = (RelOptInfo **) palloc0(sizeof(RelOptInfo *) * nservers);
+
+	part_oids = (Oid *) palloc(sizeof(Oid) * nservers);
+	for (i = 0; i < nservers; i++)
+		part_oids[i] = parentrte->relid;
+
+	requested_parts = prune_append_rel_partitions(rel, part_oids);
+	rel->live_parts = requested_parts;
+	num_requested = bms_num_members(requested_parts);
 
 	/* Nothing more to do if pruning removed every tserver. */
 	if (num_requested == 0)
@@ -1105,12 +1196,15 @@ yb_expand_federated_rtentry(PlannerInfo *root, RelOptInfo *rel,
 
 	expand_planner_arrays(root, num_requested);
 
-	idx = -1;
-	while ((idx = bms_next_member(requested_servers, idx)) >= 0)
+	for (i = 0; i < nservers; i++)
 	{
+		int			part_index = mapping[i];
 		RangeTblEntry *childrte;
 		Index		childRTindex;
 		RelOptInfo *childrel;
+
+		if (!bms_is_member(part_index, requested_parts))
+			continue;
 
 		/*
 		 * Create the child RTE and AppendRelInfo. Since every child targets
@@ -1130,9 +1224,8 @@ yb_expand_federated_rtentry(PlannerInfo *root, RelOptInfo *rel,
 		 * PgFdwRelationInfo
 		 */
 		YbAddFederatedPartitionTserverUuid(root, childRTindex,
-										   servers[idx].uuid);
-		rel->part_rels[idx] = childrel;
-		rel->live_parts = bms_add_member(rel->live_parts, idx);
+										   servers[i].uuid);
+		rel->part_rels[part_index] = childrel;
 		rel->all_partrels = bms_add_members(rel->all_partrels,
 											childrel->relids);
 	}
