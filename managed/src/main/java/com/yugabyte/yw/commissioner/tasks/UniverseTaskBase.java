@@ -1482,26 +1482,28 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   /**
    * Captures the delta between the clean pre-task universe definition and the intended target
    * definition. Invoked from the freeze callback wrapper in {@link #createFreezeUniverseTask} after
-   * the freeze callback, using the pre-lock snapshot as {@code beforeUDTP}. A rerun of an attempt
-   * that left the rollback-safe window keeps that attempt's pre-edit state as "before" instead, and
-   * stays not rollbackable.
+   * the freeze callback, using the pre-lock snapshot as {@code beforeUDTP}. A rerun keeps the
+   * failed attempt's "before", rollbackSafe and rollbackSupported, and diffs that "before" against
+   * its own target.
    */
   protected void captureStateTransitionDelta(
       Universe universe,
       UniverseDefinitionTaskParams beforeUDTP,
       UniverseDefinitionTaskParams targetUDTP) {
-    // A checkpoint is still here only if an earlier attempt failed and this rerun took over its
-    // placement lock. If that attempt crossed its rollback checkpoint (left the rollback-safe
-    // window), the current universe is no longer the real pre-edit state. Keep the earlier
-    // checkpoint's "before", which still is, and stay non-rollbackable.
+    // A rerun takes over the placement lock of a failed attempt of the same task type. That attempt
+    // may have changed nodes inside the rollback-safe window (a VM image upgrade records each
+    // finished node's image), so the current universe is no longer the pre-task state. Its
+    // checkpoint is. A checkpoint with no lock holder was left by an unrelated failed task.
     StateTransitionDetails existing = universe.getStateTransitionDetails();
-    boolean rollbackSafe = existing == null || existing.isRollbackSafe();
+    boolean rerun = existing != null && beforeUDTP.placementModificationTaskUuid != null;
+    boolean rollbackSafe = !rerun || existing.isRollbackSafe();
+    Boolean rollbackSupported = rerun ? existing.getRollbackSupported() : isRollbackSupported();
     UniverseDefinitionTaskParams before = beforeUDTP;
-    if (!rollbackSafe) {
+    if (rerun) {
       log.info(
-          "Universe {} keeps the pre-edit state and rollbackSafe=false of an earlier failed"
-              + " attempt",
-          universe.getUniverseUUID());
+          "Universe {} keeps the pre-task state of the failed attempt it reruns (rollbackSafe={})",
+          universe.getUniverseUUID(),
+          rollbackSafe);
       before = existing.getBeforeUniverseDetails();
     }
     // state_transition_details is saved without the redaction universe_details_json gets, so
@@ -1512,8 +1514,19 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
             RedactingService.filterSecretFieldsForStorage(Json.toJson(before)),
             RedactingService.filterSecretFieldsForStorage(Json.toJson(targetUDTP)),
             new NodeDetailsArrayComparator());
-    universe.setStateTransitionDetails(new StateTransitionDetails(rollbackSafe, delta));
+    universe.setStateTransitionDetails(
+        new StateTransitionDetails(rollbackSafe, delta, rollbackSupported));
     auditService.updateTaskDiff(getTaskUUID(), DeltaEvaluator.generateOnlyDelta(delta));
+  }
+
+  /**
+   * Whether this build can roll back this task type, recorded in its checkpoint as {@code
+   * rollbackSupported}.
+   */
+  protected boolean isRollbackSupported() {
+    return CommonUtils.isAnnotatedWith(getClass(), ITask.CanRollback.class)
+        .map(ITask.CanRollback::enabled)
+        .orElse(false);
   }
 
   /**

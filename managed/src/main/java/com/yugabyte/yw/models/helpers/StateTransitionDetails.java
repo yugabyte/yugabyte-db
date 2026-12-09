@@ -13,6 +13,7 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
 import java.util.Comparator;
+import javax.annotation.Nullable;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
@@ -29,6 +30,27 @@ public class StateTransitionDetails {
   // Holds the universe's sensitive gflags, such as LDAP bind passwords, in clear, so a log line
   // that prints these details must not print it.
   @ToString.Exclude private JsonNode delta;
+
+  // Whether the build that captured this checkpoint could roll back the task, and so ends its
+  // rollback-safe window at the right step. Null on checkpoints written before this field existed,
+  // which Phase 1 rollbacks still accept.
+  @Nullable private Boolean rollbackSupported;
+
+  public StateTransitionDetails(boolean rollbackSafe, JsonNode delta) {
+    this(rollbackSafe, delta, null);
+  }
+
+  /**
+   * For task types whose rollback is newer than the checkpoints they wrote: an older build froze
+   * them without ending the rollback-safe window, so their rollbackSafe can't be trusted.
+   */
+  public void requireRollbackSupported() {
+    if (!Boolean.TRUE.equals(rollbackSupported)) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "Cannot roll back: the task was started by a YBA version that can't roll it back");
+    }
+  }
 
   /**
    * Validates that this transition can be rolled back (delta present and still within the safe
