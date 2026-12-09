@@ -461,6 +461,21 @@ public class ReadOnlyClusterCreateTest extends UniverseModifyBaseTest {
     assertTrue(readReplica.userIntent.isFederationConfigured());
   }
 
+  /**
+   * The create's rollback is a ReadOnlyClusterDelete that ignores the checkpoint, and the create
+   * never marks it unsafe, so its checkpoint is not marked rollbackSupported.
+   */
+  @Test
+  public void testCreateCheckpointIsNotMarkedRollbackSupported() {
+    assertFalse(
+        commissioner.rollbackRequiresStateTransitionDetails(TaskType.ReadOnlyClusterCreate));
+    assertFalse(
+        commissioner.rollbackRequiresStateTransitionDetails(
+            TaskType.ReadOnlyKubernetesClusterCreate));
+    assertFalse(commissioner.rollbackRequiresStateTransitionDetails(TaskType.SoftwareUpgradeYB));
+    assertTrue(commissioner.rollbackRequiresStateTransitionDetails(TaskType.EditUniverse));
+  }
+
   @Test
   public void testClusterCreateFailure() {
     UniverseDefinitionTaskParams univUTP =

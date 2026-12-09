@@ -31,10 +31,10 @@ public class StateTransitionDetails {
   // that prints these details must not print it.
   @ToString.Exclude private JsonNode delta;
 
-  // Whether the build that captured this checkpoint had a checkpoint-based rollback for the task
-  // (TaskRollbackModule.PLACEMENT_ROLLBACK_TASK_TYPES). Each such task is expected to mark its
-  // checkpoint unsafe where rolling back stops being safe. Null on checkpoints written before this
-  // field existed, which Phase 1 rollbacks still accept.
+  // Whether the build that captured this checkpoint had a rollback for the task that restores it
+  // (its TaskRollbackComputer requires state_transition_details). Each such task is expected to
+  // mark its checkpoint unsafe where rolling back stops being safe. Null on checkpoints written
+  // before this field existed, which Phase 1 rollbacks still accept.
   @Nullable private Boolean rollbackSupported;
 
   public StateTransitionDetails(boolean rollbackSafe, JsonNode delta) {

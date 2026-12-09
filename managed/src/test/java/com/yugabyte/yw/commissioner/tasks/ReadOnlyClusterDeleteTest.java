@@ -376,7 +376,7 @@ public class ReadOnlyClusterDeleteTest extends CommissionerBaseTest {
             Json.toJson(createBefore), Json.toJson(current), new NodeDetailsArrayComparator());
     Universe.saveDetails(
         defaultUniverse.getUniverseUUID(),
-        u -> u.setStateTransitionDetails(new StateTransitionDetails(true, createDelta, true)));
+        u -> u.setStateTransitionDetails(new StateTransitionDetails(true, createDelta, false)));
 
     // Position 0 is the freeze.
     setAbortPosition(1);

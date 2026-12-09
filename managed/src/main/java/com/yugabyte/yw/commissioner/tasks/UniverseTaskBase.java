@@ -1533,14 +1533,14 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   }
 
   /**
-   * Whether this build has a checkpoint-based rollback for this task type, recorded in its
-   * checkpoint as {@code rollbackSupported}. Not {@code @CanRollback}: that also covers tasks such
-   * as SoftwareUpgradeYB whose rollback is a separate task that ignores the checkpoint, and which
-   * never mark it unsafe.
+   * Whether this build's rollback of this task type restores its checkpoint, recorded in the
+   * checkpoint as {@code rollbackSupported}. Not {@code @CanRollback} or the rollback task map:
+   * those also cover tasks such as SoftwareUpgradeYB and ReadOnlyClusterCreate, whose rollback is a
+   * separate task that ignores the checkpoint, and which never mark it unsafe.
    */
   protected boolean isRollbackSupported() {
-    return TaskRollbackModule.PLACEMENT_ROLLBACK_TASK_TYPES.containsKey(
-        getTaskExecutor().getTaskType(getClass()));
+    return getCommissioner()
+        .rollbackRequiresStateTransitionDetails(getTaskExecutor().getTaskType(getClass()));
   }
 
   /**
