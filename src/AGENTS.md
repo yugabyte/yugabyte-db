@@ -38,7 +38,7 @@ When the source material is a customer report:
 
 ### Scrub checklist before any public publish
 
-Before running `create-pr.sh`, `arc diff`, `gh pr comment`, `gh issue create`, or any push of a branch that has an open PR, scan the new content (diffs, message files, comments) for:
+Before running `create-pr.sh`, `arc diff`, `gh pr comment` (or posting a comment via `gh api`), `gh issue create`, or any push of a branch that has an open PR, scan the new content (diffs, message files, comments) for:
 
 - [ ] No customer company names, account IDs, universe/cluster names or UUIDs, support case numbers, environment names, region/zone names.
 - [ ] No real email addresses, names, phone numbers, postal addresses, or IPs (public or private).

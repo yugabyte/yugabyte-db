@@ -1711,6 +1711,63 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     runEditUniverseV2(universeEditSpec);
   }
 
+  // networking_spec applies to every cluster, so changing a setting that only a node replacement
+  // applies must replace the read replica's nodes even with only the primary listed.
+  @Test
+  public void testEditUniverseV2AssignPublicIpReplacesReadReplicaNodes() throws ApiException {
+    boolean assignPublicIp =
+        !Universe.getOrBadRequest(universeUuid)
+            .getUniverseDetails()
+            .getPrimaryCluster()
+            .userIntent
+            .assignPublicIP;
+    UniverseConfigureTaskParams v1EditParams =
+        editNetworkingWithReadReplica(new UniverseNetworkingSpec().assignPublicIp(assignPublicIp));
+    for (Cluster cluster : v1EditParams.clusters) {
+      assertEquals(assignPublicIp, cluster.userIntent.assignPublicIP);
+    }
+  }
+
+  @Test
+  public void testEditUniverseV2CommunicationPortsReplacesReadReplicaNodes() throws ApiException {
+    int masterHttpPort =
+        Universe.getOrBadRequest(universeUuid)
+                .getUniverseDetails()
+                .communicationPorts
+                .masterHttpPort
+            + 1;
+    UniverseConfigureTaskParams v1EditParams =
+        editNetworkingWithReadReplica(
+            new UniverseNetworkingSpec()
+                .communicationPorts(new CommunicationPortsSpec().masterHttpPort(masterHttpPort)));
+    assertEquals(masterHttpPort, v1EditParams.communicationPorts.masterHttpPort);
+  }
+
+  /**
+   * Adds a read replica, edits the universe's networking_spec with only the primary listed in
+   * clusters, and asserts that the read replica's nodes are all replaced.
+   */
+  private UniverseConfigureTaskParams editNetworkingWithReadReplica(
+      UniverseNetworkingSpec networkingSpec) throws ApiException {
+    UUID rrClusterUuid = addReadReplicaInDB(Region.getByProvider(providerUuid).get(0)).uuid;
+    UUID primaryClusterUuid =
+        Universe.getOrBadRequest(universeUuid).getUniverseDetails().getPrimaryCluster().uuid;
+    UniverseEditSpec universeEditSpec =
+        new UniverseEditSpec()
+            .expectedUniverseVersion(-1)
+            .addClustersItem(new ClusterEditSpec().uuid(primaryClusterUuid))
+            .networkingSpec(networkingSpec);
+
+    UniverseConfigureTaskParams v1EditParams = runEditUniverseV2(universeEditSpec);
+
+    Set<NodeState> rrNodeStates =
+        v1EditParams.getNodesInCluster(rrClusterUuid).stream()
+            .map(n -> n.state)
+            .collect(Collectors.toSet());
+    assertEquals(Set.of(NodeState.ToBeAdded, NodeState.ToBeRemoved), rrNodeStates);
+    return v1EditParams;
+  }
+
   // Fields omitted from a read replica edit spec must keep the replica's own values rather than
   // be filled in from the primary.
   @Test

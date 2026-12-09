@@ -118,6 +118,9 @@ message WriteRequestPB {
   // Source commit time of the transaction being applied, as a HybridTime, travelling with
   // xrepl_origin_id.
   optional fixed64 xrepl_source_write_ht = 30;
+
+  // Set for writes issued on behalf of a YSQL backend.  See YsqlLeaseStampPB.
+  optional YsqlLeaseStampPB ysql_lease_stamp = 31;
 }
 
 message WriteResponsePB {
@@ -296,6 +299,9 @@ message ReadRequestPB {
   // Serve the read as a snapshot read at read_time within the transaction, without read intents or
   // conflict resolution, whatever the transaction's isolation level. Requires read_time.
   optional bool force_snapshot_read = 23;
+
+  // Set for reads issued on behalf of a YSQL backend.  See YsqlLeaseStampPB.
+  optional YsqlLeaseStampPB ysql_lease_stamp = 24;
 }
 
 message ReadResponsePB {
