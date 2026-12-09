@@ -151,6 +151,9 @@ YB_DEFINE_ENUM(FlushReason,
   // Flush of an idle DB, so that its writes no longer need to be recovered from a log.
   (kIdle)
 
+  // Flush of a DB whose oldest unflushed write holds too much of a log.
+  (kLogRetention)
+
   // Memtable-driven flush (`FlushScheduler::ScheduleFlush` / memtable full).
   // `ScheduleFlushes` passes `kMemtableSizeLimit` through `SwitchMemtable`.
   (kMemtableSizeLimit)
