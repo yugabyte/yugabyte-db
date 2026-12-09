@@ -15,7 +15,6 @@ type: docs
 
 `yb_hash_code` is a function that returns the hash of a set of given input values using the hash function DocDB uses to shard its data. In effect, it provides direct access to the hash value of any given row of a YSQL table, allowing one to infer a row’s physical location. This enables an application to specify queries based on the physical location of a row or set of rows.
 
-The most common use of `yb_hash_code` is in [bucket-based indexes](../../../../develop/data-modeling/bucket-based-index-ysql/), where `yb_hash_code(column) % N` spreads rows across tablets while the query planner still reads them in order.
 
 ## Instructions
 
