@@ -19,6 +19,7 @@ import api.v2.models.CheckResizeOptionsSpec;
 import api.v2.models.ClusterAddSpec;
 import api.v2.models.ClusterEditSpec;
 import api.v2.models.ClusterNodeSpec;
+import api.v2.models.ClusterPerProviderSpec;
 import api.v2.models.ClusterSpec;
 import api.v2.models.ClusterSpec.ClusterTypeEnum;
 import api.v2.models.CollectFilesRequest;
@@ -51,9 +52,12 @@ import api.v2.utils.NormalizedPaginationSpec;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.inject.Inject;
+import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
+import com.yugabyte.yw.cloud.PublicCloudConstants.StorageType;
 import com.yugabyte.yw.cloud.UniverseResourceDetails;
 import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.Common;
+import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.ManageCrossCloudFederationUniverse;
 import com.yugabyte.yw.commissioner.tasks.OperatorImportUniverse;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
@@ -61,6 +65,7 @@ import com.yugabyte.yw.common.AppConfigHelper;
 import com.yugabyte.yw.common.ConfigHelper;
 import com.yugabyte.yw.common.CustomerTaskManager;
 import com.yugabyte.yw.common.FileCollectionDownloader;
+import com.yugabyte.yw.common.ImageBundleUtil;
 import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.LocalhostAccessChecker;
 import com.yugabyte.yw.common.NodeFileCollector;
@@ -74,6 +79,7 @@ import com.yugabyte.yw.common.SwamperHelper;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.YsqlQueryExecutor;
 import com.yugabyte.yw.common.audit.AuditService;
+import com.yugabyte.yw.common.config.ConfKeyInfo;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
@@ -91,14 +97,17 @@ import com.yugabyte.yw.common.rbac.RoleBindingUtil;
 import com.yugabyte.yw.controllers.handlers.KubernetesOverridesHandler;
 import com.yugabyte.yw.controllers.handlers.UniverseCRUDHandler;
 import com.yugabyte.yw.controllers.handlers.UniverseInfoHandler;
+import com.yugabyte.yw.forms.HierarchicalNodesSpec;
 import com.yugabyte.yw.forms.RunQueryFormData;
 import com.yugabyte.yw.forms.UniverseConfigureTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ProviderSpecification;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntentOverrides;
 import com.yugabyte.yw.forms.UniverseResp;
+import com.yugabyte.yw.models.AccessKey;
 import com.yugabyte.yw.models.AttachDetachSpec;
 import com.yugabyte.yw.models.AttachDetachSpec.PlatformPaths;
 import com.yugabyte.yw.models.Audit;
@@ -123,6 +132,7 @@ import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.CommonUtils;
 import com.yugabyte.yw.models.helpers.CrossCloudFederationTarget;
+import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
@@ -136,6 +146,7 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -153,6 +164,19 @@ import play.mvc.Http.Request;
 
 @Slf4j
 public class UniverseManagementHandler extends ApiControllerUtils {
+  private static final Map<CloudType, ConfKeyInfo<String>> DEFAULT_INSTANCE_TYPE_KEYS =
+      Map.of(
+          CloudType.aws, ProviderConfKeys.defaultAwsInstanceType,
+          CloudType.gcp, ProviderConfKeys.defaultGcpInstanceType,
+          CloudType.azu, ProviderConfKeys.defaultAzureInstanceType,
+          CloudType.kubernetes, ProviderConfKeys.defaultKubInstanceType);
+  private static final Map<CloudType, ConfKeyInfo<String>> DEFAULT_STORAGE_TYPE_KEYS =
+      Map.of(
+          CloudType.aws, ProviderConfKeys.defaultAwsStorageType,
+          CloudType.gcp, ProviderConfKeys.defaultGcpStorageType,
+          CloudType.azu, ProviderConfKeys.defaultAzureStorageType);
+  private static final int DEFAULT_VOLUME_SIZE_GB = 100;
+
   private final RuntimeConfGetter confGetter;
   private final ReleaseManager releaseManager;
   private final SwamperHelper swamperHelper;
@@ -324,6 +348,11 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     UniverseDefinitionTaskParams v1DefnParams =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toV1UniverseDefinitionTaskParamsFromCreateSpec(
             universeSpec);
+    // To be consistent with the edit flow, we allow provider specs without nodes/placement.
+    // Need to fill it with default values for instanceType/accessKey/imageBundle.
+    for (Cluster cluster : v1DefnParams.clusters) {
+      fillNewProviderSpecDefaults(cluster, Collections.emptySet(), v1DefnParams.arch);
+    }
     v1DefnParams.clusters.forEach(this::fillAndVerifyK8sResourceSpecs);
     UniverseConfigureTaskParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toUniverseConfigureTaskParams(
@@ -362,6 +391,10 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     // persisted placement with the requested one. Anything read from dbUniverse after that point
     // reflects the request, not what is deployed.
     Map<UUID, Map<UUID, K8sStsIndices>> savedK8sStsIndices = captureK8sStsIndices(dbUniverse);
+    Map<UUID, Set<UUID>> savedProviders = new HashMap<>();
+    for (Cluster cluster : dbUniverse.getUniverseDetails().clusters) {
+      savedProviders.put(cluster.uuid, new HashSet<>(cluster.userIntent.getAllProviderUUIDs()));
+    }
     Map<UUID, String> savedInstanceTypes = new HashMap<>();
     if (Util.isKubernetesBasedUniverse(dbUniverse)) {
       for (Cluster cluster : dbUniverse.getUniverseDetails().clusters) {
@@ -415,6 +448,14 @@ public class UniverseManagementHandler extends ApiControllerUtils {
                     }));
 
     for (Cluster cluster : v1Params.clusters) {
+      // There is a UI flow which allows adding empty provider (before actually configuring it)
+      // If we leave it without setting instanceType/accessKey/imageBundle, validations will fail.
+      // So filling such providers with default values.
+      fillNewProviderSpecDefaults(
+          cluster,
+          savedProviders.getOrDefault(cluster.uuid, Collections.emptySet()),
+          v1Params.arch);
+
       // Since in V2 API is based on partial updates,
       // we cannot detect the case when these fields are removed (during dedicated mode switch)
       // Keeping these fields will lead to error in validation.
@@ -491,6 +532,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
       PlacementInfoUtil.validateNoZoneDuplicates(
           v1Params.getReadOnlyClusters().get(0).getOverallPlacement());
     }
+
     universeCRUDHandler.checkCanEdit(customer, storedUniverse);
     universeCRUDHandler.checkTaskParamsForUpdate(storedUniverse, customer, v1Params, false);
 
@@ -698,6 +740,16 @@ public class UniverseManagementHandler extends ApiControllerUtils {
       }
     }
     newReadReplica = ClusterMapper.INSTANCE.overwriteClusterAddSpec(clusterAddSpec, newReadReplica);
+    // The replica's provider specs are cloned from the primary; only the providers the request
+    // names are filled, so the rest stay as the primary has them.
+    Set<UUID> requestedProviders =
+        CollectionUtils.emptyIfNull(clusterAddSpec.getProviderSpecs()).stream()
+            .map(ClusterPerProviderSpec::getProvider)
+            .collect(Collectors.toSet());
+    Set<UUID> unrequestedProviders = new HashSet<>(newReadReplica.userIntent.getAllProviderUUIDs());
+    unrequestedProviders.removeAll(requestedProviders);
+    fillNewProviderSpecDefaults(
+        newReadReplica, unrequestedProviders, dbUniverse.getUniverseDetails().arch);
     if (Util.isKubernetesBased(newReadReplica)) {
       // A read replica has no masters.
       KubernetesUtil.clearK8sNodeResourceSpec(newReadReplica.userIntent, ServerType.MASTER);
@@ -2124,6 +2176,86 @@ public class UniverseManagementHandler extends ApiControllerUtils {
         .options(res)
         .hasResizeChanges(updateOptionsState.isHasResizeChanges())
         .resizeRestrictions(updateOptionsState.getResizeRestrictions().stream().sorted().toList());
+  }
+
+  /**
+   * Fills the instance type, device info, access key and image bundle that a provider spec omits
+   * with the provider's defaults. Only the specs of providers that are neither in {@code
+   * existingProviders} nor in the cluster's placement are filled: filling an existing spec could
+   * change the settings of its running nodes, and a placed provider is configured by the request.
+   */
+  private void fillNewProviderSpecDefaults(
+      Cluster cluster, Set<UUID> existingProviders, Architecture arch) {
+    if (!cluster.userIntent.isMulticloudSupport()) {
+      return;
+    }
+    Set<UUID> placementProviders = new HashSet<>();
+    PlacementInfo overall = cluster.getOverallPlacement();
+    if (overall != null) {
+      overall.azInfoStream().map(azInfo -> azInfo.cloud.uuid).forEach(placementProviders::add);
+    }
+    for (ProviderSpecification spec : cluster.userIntent.providerSpecifications) {
+      if (existingProviders.contains(spec.getProviderUUID())
+          || placementProviders.contains(spec.getProviderUUID())) {
+        continue;
+      }
+      Provider provider = Provider.getOrBadRequest(spec.getProviderUUID());
+      if (spec.getNodesSpecs() == null) {
+        log.debug("Initializing node specs for provider {}", spec.getProviderUUID());
+        spec.setNodesSpecs(new HierarchicalNodesSpec.RootNodesSpec());
+      }
+      HierarchicalNodesSpec.NodeSpec tserverSpec =
+          spec.getNodesSpecs().getNodesSpec().getOrCreateTserverSpec();
+      ConfKeyInfo<String> key = DEFAULT_INSTANCE_TYPE_KEYS.get(provider.getCloudCode());
+      if (tserverSpec.getInstanceType() == null && key != null) {
+        String defaultInstanceType = confGetter.getConfForScope(provider, key);
+        log.debug(
+            "Initializing instance type for provider {} with {}",
+            spec.getProviderUUID(),
+            defaultInstanceType);
+        tserverSpec.setInstanceType(defaultInstanceType);
+      }
+      if (tserverSpec.getDeviceInfo() == null) {
+        tserverSpec.setDeviceInfo(defaultDeviceInfo(provider));
+      }
+      // A dedicated master's instance type and device info are copied from the tserver's by
+      // UniverseCRUDHandler.checkAndInitMasterSettingsForDedicated.
+      if (StringUtils.isEmpty(spec.getAccessKeyCode())) {
+        AccessKey accessKey = AccessKey.getLatestKey(provider.getUuid());
+        if (accessKey != null) {
+          spec.setAccessKeyCode(accessKey.getKeyCode());
+        }
+      }
+      if (spec.getImageBundleUUID() == null && provider.getCloudCode().imageBundleSupported()) {
+        List<ImageBundle> bundles = ImageBundle.getDefaultForProvider(provider.getUuid());
+        if (!bundles.isEmpty()) {
+          ImageBundle bundle = ImageBundleUtil.getDefaultBundleForUniverse(arch, bundles);
+          if (bundle != null) {
+            spec.setImageBundleUUID(bundle.getUuid());
+          }
+        }
+      }
+    }
+  }
+
+  // IOPS and throughput, where the storage type requires them, are the lowest the type allows
+  // (for GP3 that is its free baseline).
+  private DeviceInfo defaultDeviceInfo(Provider provider) {
+    DeviceInfo deviceInfo = new DeviceInfo();
+    deviceInfo.volumeSize = DEFAULT_VOLUME_SIZE_GB;
+    deviceInfo.numVolumes = 1;
+    ConfKeyInfo<String> key = DEFAULT_STORAGE_TYPE_KEYS.get(provider.getCloudCode());
+    String storageType = key == null ? null : confGetter.getConfForScope(provider, key);
+    if (StringUtils.isNotBlank(storageType)) {
+      deviceInfo.storageType = StorageType.valueOf(storageType);
+      if (deviceInfo.storageType.isIopsProvisioning()) {
+        deviceInfo.diskIops = deviceInfo.storageType.getIopsRange().getFirst();
+      }
+      if (deviceInfo.storageType.isThroughputProvisioning()) {
+        deviceInfo.throughput = deviceInfo.storageType.getThroughputRange().getFirst();
+      }
+    }
+    return deviceInfo;
   }
 
   // Before we completely replace instance type with resourceSpec for k8s,

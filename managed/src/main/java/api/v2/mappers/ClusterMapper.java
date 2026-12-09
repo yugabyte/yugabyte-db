@@ -2,6 +2,7 @@
 
 package api.v2.mappers;
 
+import static play.mvc.Http.Status.BAD_REQUEST;
 import static play.mvc.Http.Status.NOT_FOUND;
 
 import api.v2.models.ClusterAddSpec;
@@ -20,6 +21,7 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import java.util.List;
 import java.util.UUID;
+import org.apache.commons.collections4.CollectionUtils;
 import org.mapstruct.AfterMapping;
 import org.mapstruct.BeanMapping;
 import org.mapstruct.InheritInverseConfiguration;
@@ -88,8 +90,33 @@ public interface ClusterMapper {
               .findAny()
               .orElseThrow();
       toV1ClusterFromClusterEditSpec(clusterEditSpec, v1Cluster);
+      verifyNoPlacementInRemovedProviders(clusterEditSpec, v1Cluster);
     }
     return v1Clusters;
+  }
+
+  // Checked here rather than in the user intent mapping, since only the cluster holds both the
+  // edited provider specs and the edited placement. Validation later assumes that every provider in
+  // the placement has a provider spec.
+  default void verifyNoPlacementInRemovedProviders(
+      ClusterEditSpec clusterEditSpec, Cluster v1Cluster) {
+    List<UUID> removed = clusterEditSpec.getRemoveProviderSpecs();
+    PlacementInfo placement = v1Cluster.getOverallPlacement();
+    if (removed == null || removed.isEmpty() || placement == null) {
+      return;
+    }
+    for (PlacementInfo.PlacementCloud cloud : placement.cloudList) {
+      if (removed.contains(cloud.uuid)
+          && cloud.regionList.stream().anyMatch(r -> !CollectionUtils.isEmpty(r.azList))) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            "Cannot remove the provider spec of provider "
+                + cloud.uuid
+                + ": the placement of cluster "
+                + v1Cluster.uuid
+                + " still uses its zones");
+      }
+    }
   }
 
   @Mapping(target = "userIntent", source = ".")

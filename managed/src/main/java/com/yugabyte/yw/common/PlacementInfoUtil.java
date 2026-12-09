@@ -790,6 +790,11 @@ public class PlacementInfoUtil {
     if (provider == null) {
       return true;
     }
+    // The provider's spec was removed from the cluster, and the checks below would look it up.
+    if (cluster.userIntent.isMulticloudSupport()
+        && cluster.userIntent.getProviderSpecification(provider.getUuid()) == null) {
+      return true;
+    }
     if (!Objects.equals(
             node.cloudInfo.instance_type, cluster.userIntent.getInstanceTypeForNode(node))
         && !(provider.getCloudCode() == CloudType.kubernetes)) {

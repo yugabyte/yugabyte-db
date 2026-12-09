@@ -75,12 +75,15 @@ import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
+import com.yugabyte.yw.forms.HierarchicalNodesSpec;
 import com.yugabyte.yw.forms.UniverseConfigureTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.AZOverrides;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.PerProcessDetails;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ProviderSpecification;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntentOverrides;
+import com.yugabyte.yw.models.AccessKey;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.ImageBundle;
 import com.yugabyte.yw.models.ImageBundleDetails;
@@ -657,6 +660,59 @@ public class UniverseApiControllerTest extends UniverseTestBase {
     validateUniverseCreateSpec(universeCreateSpec, v1CreateParams);
     assertThat(v1CreateParams.getPrimaryCluster().userIntent.isMulticloudSupport(), is(true));
     assertThat(v1CreateParams.getPrimaryCluster().userIntent.providerSpecifications, hasSize(1));
+  }
+
+  private UniverseDefinitionTaskParams createUniverseCapturingParams(UniverseCreateSpec createSpec)
+      throws ApiException, IOException {
+    setNewUIEnabled();
+    AtomicReference<UniverseDefinitionTaskParams> paramsRef = new AtomicReference<>();
+    setupUniverse(createSpec, paramsRef::set);
+    return paramsRef.get();
+  }
+
+  // Only the provider without placement is filled; the placed one is configured by the request.
+  @Test
+  public void testCreateUniverseV2FillsDefaultsOnlyForUnplacedProviderSpecs()
+      throws ApiException, IOException {
+    Provider unplaced = createProviderWithDefaults();
+    AccessKey.create(providerUuid, "aws-latest-key", new AccessKey.KeyInfo());
+    UniverseCreateSpec createSpec = getUniverseCreateSpecV2Multicloud();
+    ClusterSpec primarySpec = createSpec.getSpec().getClusters().get(0);
+    primarySpec.getProviderSpecs().get(0).accessKeyCode(null);
+    primarySpec.addProviderSpecsItem(new ClusterPerProviderSpec().provider(unplaced.getUuid()));
+
+    UserIntent userIntent =
+        createUniverseCapturingParams(createSpec).getPrimaryCluster().userIntent;
+
+    assertFilledWithDefaults(userIntent.getProviderSpecification(unplaced.getUuid()), unplaced);
+    assertThat(
+        userIntent.getProviderSpecification(providerUuid).getAccessKeyCode(),
+        not("aws-latest-key"));
+  }
+
+  @Test
+  public void testCreateUniverseV2DedicatedFillsMasterInstanceTypeOfUnplacedProviderSpec()
+      throws ApiException, IOException {
+    Provider unplaced = createProviderWithDefaults();
+    UniverseCreateSpec createSpec = getUniverseCreateSpecV2Multicloud();
+    ClusterSpec primarySpec = createSpec.getSpec().getClusters().get(0);
+    primarySpec.dedicatedNodes(true);
+    ProviderRootNodesSpec placedNodesSpec = primarySpec.getProviderSpecs().get(0).getNodesSpecs();
+    placedNodesSpec.masterSpecification(
+        new ProviderNodeSpec()
+            .instanceType(ApiUtils.UTIL_INST_TYPE)
+            .storageSpec(placedNodesSpec.getTserverSpecification().getStorageSpec()));
+    primarySpec.addProviderSpecsItem(new ClusterPerProviderSpec().provider(unplaced.getUuid()));
+
+    UserIntent userIntent =
+        createUniverseCapturingParams(createSpec).getPrimaryCluster().userIntent;
+
+    ProviderSpecification unplacedSpec = userIntent.getProviderSpecification(unplaced.getUuid());
+    assertFilledWithDefaults(unplacedSpec, unplaced);
+    HierarchicalNodesSpec.NodeSpec masterSpec =
+        unplacedSpec.getNodesSpecs().getMasterSpecification();
+    assertThat(masterSpec.getInstanceType(), is(ApiUtils.UTIL_INST_TYPE));
+    assertThat(masterSpec.getDeviceInfo(), notNullValue());
   }
 
   @Test

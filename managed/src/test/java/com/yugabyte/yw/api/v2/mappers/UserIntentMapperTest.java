@@ -6,6 +6,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import api.v2.mappers.UserIntentMapper;
@@ -21,14 +22,18 @@ import api.v2.models.K8SNodeResourceSpec;
 import api.v2.models.UniverseResizeNodesCluster;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.ApiUtils;
+import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.AZOverrides;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.PerProcessDetails;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ProviderSpecification;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntentOverrides;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.junit.Test;
@@ -386,5 +391,46 @@ public class UserIntentMapperTest {
     overrides.setAzOverrides(existing);
     userIntent.setUserIntentOverrides(overrides);
     return userIntent;
+  }
+
+  private static UserIntent intentWithProviderSpecs(UUID... providerUUIDs) {
+    UserIntent userIntent = new UserIntent();
+    userIntent.providerSpecifications = new ArrayList<>();
+    for (UUID providerUUID : providerUUIDs) {
+      ProviderSpecification spec = new ProviderSpecification();
+      spec.setProviderUUID(providerUUID);
+      userIntent.providerSpecifications.add(spec);
+    }
+    return userIntent;
+  }
+
+  @Test
+  public void testRemoveProviderSpecs() {
+    UUID kept = UUID.randomUUID();
+    UUID removed = UUID.randomUUID();
+    UserIntent userIntent = intentWithProviderSpecs(kept, removed);
+    ClusterEditSpec editSpec =
+        new ClusterEditSpec().uuid(UUID.randomUUID()).removeProviderSpecs(List.of(removed));
+
+    UserIntentMapper.INSTANCE.toV1UserIntentFromClusterEditSpec(editSpec, userIntent);
+    assertEquals(1, userIntent.providerSpecifications.size());
+    assertNotNull(userIntent.getProviderSpecification(kept));
+
+    // The edit handler can map the same edit spec twice.
+    UserIntentMapper.INSTANCE.toV1UserIntentFromClusterEditSpec(editSpec, userIntent);
+    assertEquals(1, userIntent.providerSpecifications.size());
+  }
+
+  @Test
+  public void testRemoveProviderSpecsFromSingleProviderCluster() {
+    UserIntent userIntent = new UserIntent();
+    userIntent.provider = UUID.randomUUID().toString();
+    ClusterEditSpec editSpec =
+        new ClusterEditSpec()
+            .uuid(UUID.randomUUID())
+            .removeProviderSpecs(List.of(UUID.fromString(userIntent.provider)));
+    assertThrows(
+        PlatformServiceException.class,
+        () -> UserIntentMapper.INSTANCE.toV1UserIntentFromClusterEditSpec(editSpec, userIntent));
   }
 }

@@ -118,6 +118,7 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ProviderSpecification;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntentOverrides;
 import com.yugabyte.yw.forms.UniverseTaskParams.CommunicationPorts;
+import com.yugabyte.yw.models.AccessKey;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.CertificateInfo;
 import com.yugabyte.yw.models.ImageBundle;
@@ -408,6 +409,37 @@ public class UniverseTestBase extends UniverseControllerTestBase {
     imageDetails.setGlobalYbImage("yb-image-global");
     ImageBundle.create(duplicate, "centos-image-ami-duplicate", imageDetails, true);
     return duplicate;
+  }
+
+  // A GCP provider with a default image bundle, an access key ("gcp-2-key"), a default instance
+  // type (ApiUtils.UTIL_INST_TYPE) and a default storage type (Persistent), none of them in use by
+  // the universe.
+  protected Provider createProviderWithDefaults() {
+    Provider provider = newProvider(customer, CloudType.gcp, "gcp-2");
+    Region region = Region.create(provider, "us-central1", "us-central1", "yb-image");
+    AvailabilityZone.createOrThrow(region, "gcp-az-1", "GCP AZ 1", "subnet-1");
+    ImageBundleDetails imageDetails = new ImageBundleDetails();
+    imageDetails.setArch(Architecture.aarch64);
+    imageDetails.setGlobalYbImage("yb-image-global");
+    ImageBundle.create(provider, "centos-image", imageDetails, true);
+    AccessKey.create(provider.getUuid(), "gcp-2-key", new AccessKey.KeyInfo());
+    when(mockRuntimeConfig.getString("yb.gcp.default_instance_type"))
+        .thenReturn(ApiUtils.UTIL_INST_TYPE);
+    when(mockRuntimeConfig.getString("yb.gcp.storage.default_storage_type"))
+        .thenReturn(PublicCloudConstants.StorageType.Persistent.name());
+    return provider;
+  }
+
+  protected static void assertFilledWithDefaults(ProviderSpecification spec, Provider provider) {
+    assertThat(spec.getAccessKeyCode(), is("gcp-2-key"));
+    assertThat(
+        spec.getImageBundleUUID(), is(ImageBundle.getAll(provider.getUuid()).get(0).getUuid()));
+    HierarchicalNodesSpec.NodeSpec tserverSpec = spec.getNodesSpecs().getTserverSpecification();
+    assertThat(tserverSpec.getInstanceType(), is(ApiUtils.UTIL_INST_TYPE));
+    DeviceInfo deviceInfo = tserverSpec.getDeviceInfo();
+    assertThat(deviceInfo.volumeSize, is(100));
+    assertThat(deviceInfo.numVolumes, is(1));
+    assertThat(deviceInfo.storageType, is(PublicCloudConstants.StorageType.Persistent));
   }
 
   protected ClusterPerProviderSpec perProviderSpecFor(

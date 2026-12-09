@@ -63,10 +63,12 @@ import com.yugabyte.yw.models.helpers.exporters.metrics.MetricsExportConfig;
 import com.yugabyte.yw.models.helpers.exporters.query.QueryLogConfig;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import org.mapstruct.InheritInverseConfiguration;
@@ -385,7 +387,43 @@ public interface UserIntentMapper {
         }
       }
     }
+    removeProviderSpecifications(clusterEditSpec, userIntent);
     return userIntent;
+  }
+
+  default void removeProviderSpecifications(
+      ClusterEditSpec clusterEditSpec, UserIntent userIntent) {
+    List<UUID> toRemove = clusterEditSpec.getRemoveProviderSpecs();
+    if (toRemove == null || toRemove.isEmpty()) {
+      return;
+    }
+    if (!userIntent.isMulticloudSupport()) {
+      throw new PlatformServiceException(
+          Http.Status.BAD_REQUEST,
+          "remove_provider_specs applies only to clusters with provider specs");
+    }
+    Set<UUID> edited = new HashSet<>();
+    if (clusterEditSpec.getProviderSpecs() != null) {
+      clusterEditSpec.getProviderSpecs().forEach(spec -> edited.add(spec.getProvider()));
+    }
+    for (UUID providerUUID : toRemove) {
+      if (providerUUID == null) {
+        throw new PlatformServiceException(
+            Http.Status.BAD_REQUEST, "Null provider in remove_provider_specs");
+      }
+      if (edited.contains(providerUUID)) {
+        throw new PlatformServiceException(
+            Http.Status.BAD_REQUEST,
+            "Provider " + providerUUID + " is both in provider_specs and remove_provider_specs");
+      }
+      // A provider without a spec is skipped, not rejected: the edit handler may map the same edit
+      // spec onto the same intent twice.
+      userIntent.providerSpecifications.removeIf(p -> providerUUID.equals(p.getProviderUUID()));
+    }
+    if (userIntent.providerSpecifications.isEmpty()) {
+      throw new PlatformServiceException(
+          Http.Status.BAD_REQUEST, "Cannot remove every provider spec of a cluster");
+    }
   }
 
   default UserIntent toV1UserIntentFromUniverseResizeNodesCluster(
