@@ -33,16 +33,18 @@ brew install --cask tabularis       # macOS
 sudo snap install tabularis         # Linux
 ```
 
-Flatpak and AUR packages, and installers for each platform, are available on the [releases page](https://github.com/TabularisDB/tabularis/releases).
+If you install with Snap, also run `sudo snap connect tabularis:password-manager-service`, or Tabularis can't save connections.
+
+For other installation options, including installers for each platform, refer to [Installation](https://tabularis.dev/wiki/installation) in the Tabularis documentation.
 
 ## Create a connection
 
 To connect Tabularis to a YugabyteDB cluster:
 
 1. Start Tabularis and click **Add Connection**.
-1. Under **Database type**, select **PostgreSQL**.
+1. For **Driver**, select **PostgreSQL**.
 1. Enter a name for the connection and fill in the [connection parameters](../#connection-parameters). Use port 5433 for YSQL, not the PostgreSQL default of 5432. You can also paste a connection string such as `postgresql://yugabyte:yugabyte@127.0.0.1:5433/yugabyte` into the **Connection string** field to fill these in at once.
-1. For YugabyteDB Aeon clusters, open the **SSL** tab and provide the cluster CA certificate; Aeon requires TLS.
+1. For YugabyteDB Aeon clusters, open the **SSL** tab, set **SSL Mode** to `verify-full`, and provide the cluster CA certificate; Aeon requires TLS.
 1. Click **Test Connection** to verify, then **Save**.
 
 The connection appears in the connection manager. Open it to browse schemas, tables, views, and routines in the sidebar, run queries in the editor, and edit rows in the data grid.
