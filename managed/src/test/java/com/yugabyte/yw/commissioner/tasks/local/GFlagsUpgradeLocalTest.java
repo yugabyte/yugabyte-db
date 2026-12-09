@@ -53,6 +53,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -594,6 +595,110 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
     assertTrue(foundTasks);
     universe = Universe.getOrBadRequest(universe.getUniverseUUID());
     compareGFlags(universe);
+  }
+
+  /**
+   * Fails the second master's start in a rolling upgrade, which leaves it stopped on the target
+   * flags. The rollback rewrites the nodes the upgrade reached, skips those still on the before
+   * flags, and puts every node back on the before flags.
+   */
+  @Test
+  public void testGFlagsUpgradeRollback() throws InterruptedException {
+    settableRuntimeConfigFactory
+        .globalRuntimeConf()
+        .setValue("yb.task.allow_gflags_upgrade_rollback", "true");
+    UniverseDefinitionTaskParams.UserIntent userIntent = getDefaultUserIntent();
+    Map<String, String> masterBefore =
+        new HashMap<>(
+            userIntent.specificGFlags.getGFlags(null, UniverseTaskBase.ServerType.MASTER));
+    Map<String, String> tserverBefore =
+        new HashMap<>(
+            userIntent.specificGFlags.getGFlags(null, UniverseTaskBase.ServerType.TSERVER));
+    // The local provider rewrites tmp_dir per node, so verify-on-node would see it as changed
+    // everywhere.
+    masterBefore.remove(GFlagsUtil.TMP_DIRECTORY);
+    tserverBefore.remove(GFlagsUtil.TMP_DIRECTORY);
+    masterBefore.put("max_log_size", "1805");
+    tserverBefore.put("log_max_seconds_to_retain", "86333");
+    userIntent.specificGFlags = SpecificGFlags.construct(masterBefore, tserverBefore);
+    Universe universe = createUniverse(userIntent);
+
+    Map<String, String> masterTarget = new HashMap<>(masterBefore);
+    masterTarget.put("max_log_size", "2205");
+    Map<String, String> tserverTarget = new HashMap<>(tserverBefore);
+    tserverTarget.put("max_log_size", "1806");
+    tserverTarget.remove("log_max_seconds_to_retain");
+
+    List<String> startedMasters = new ArrayList<>();
+    localNodeManager.setFailureInjection(
+        pair -> {
+          if (pair.getFirst() != NodeManager.NodeCommandType.Control) {
+            return false;
+          }
+          AnsibleClusterServerCtl.Params params = (AnsibleClusterServerCtl.Params) pair.getSecond();
+          if (!"start".equals(params.command) || !"master".equals(params.process)) {
+            return false;
+          }
+          startedMasters.add(params.nodeName);
+          return startedMasters.size() == 2;
+        });
+    TaskInfo failed =
+        doGflagsUpgrade(
+            universe,
+            UpgradeTaskParams.UpgradeOption.ROLLING_UPGRADE,
+            SpecificGFlags.construct(masterTarget, tserverTarget),
+            null,
+            TaskInfo.State.Failure,
+            "Failure injected",
+            null);
+    localNodeManager.setFailureInjection(null);
+    assertEquals(2, startedMasters.size());
+    assertTrue(commissioner.canTaskRollbackDetailed(failed));
+
+    CustomerTask rollbackTask =
+        customerTaskManager.rollbackCustomerTask(customer.getUuid(), failed.getUuid());
+    TaskInfo rollbackInfo = waitForTask(rollbackTask.getTaskUUID(), universe);
+    assertEquals(TaskInfo.State.Success, rollbackInfo.getTaskState());
+
+    Set<String> rewritten =
+        rollbackInfo.getSubTasks().stream()
+            .filter(t -> t.getTaskType() == TaskType.AnsibleConfigureServers)
+            .filter(t -> "GFlags".equals(t.getTaskParams().path("type").asText()))
+            .map(
+                t ->
+                    t.getTaskParams().get("nodeName").asText()
+                        + "/"
+                        + t.getTaskParams().path("properties").path("processType").asText())
+            .collect(Collectors.toSet());
+    // The failed node's tserver is rewritten too, since node state is per node. The untouched
+    // master is not asserted on: it was started before its server.conf got its final undefok, so
+    // the in-memory check finds it differs and restarts it.
+    String failedNode = startedMasters.get(1);
+    for (String master : startedMasters) {
+      assertTrue(rewritten.toString(), rewritten.contains(master + "/MASTER"));
+    }
+    assertTrue(rewritten.toString(), rewritten.contains(failedNode + "/TSERVER"));
+    for (NodeDetails node : Universe.getOrBadRequest(universe.getUniverseUUID()).getNodes()) {
+      if (!node.getNodeName().equals(failedNode)) {
+        assertFalse(rewritten.toString(), rewritten.contains(node.getNodeName() + "/TSERVER"));
+      }
+    }
+
+    universe = Universe.getOrBadRequest(universe.getUniverseUUID());
+    for (NodeDetails node : universe.getNodes()) {
+      assertEquals(
+          "1805",
+          getDiskFlags(node, universe, UniverseTaskBase.ServerType.MASTER).get("max_log_size"));
+      assertEquals(
+          "1805", getVarz(node, universe, UniverseTaskBase.ServerType.MASTER).get("max_log_size"));
+      assertEquals(
+          "86333",
+          getVarz(node, universe, UniverseTaskBase.ServerType.TSERVER)
+              .get("log_max_seconds_to_retain"));
+    }
+    compareGFlags(universe);
+    assertNull(universe.getStateTransitionDetails());
+    verifyUniverseState(universe);
   }
 
   @Test
