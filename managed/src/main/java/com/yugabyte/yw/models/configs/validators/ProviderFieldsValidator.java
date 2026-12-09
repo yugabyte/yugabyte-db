@@ -6,7 +6,6 @@ import static play.mvc.Http.Status.BAD_REQUEST;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.SetMultimap;
 import com.google.inject.Inject;
 import com.yugabyte.yw.commissioner.Common.CloudType;
@@ -19,6 +18,7 @@ import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.helpers.BaseBeanValidator;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
+import com.yugabyte.yw.models.helpers.CrossCloudFederationDirections;
 import com.yugabyte.yw.models.helpers.CrossCloudFederationTarget;
 import java.util.HashSet;
 import java.util.List;
@@ -55,10 +55,6 @@ public abstract class ProviderFieldsValidator extends BaseBeanValidator {
     throwMultipleBeanValidatorError(errorsMap, VALIDATION_ERROR_SOURCE, requestJson);
   }
 
-  /** Storage clouds federation can currently reach. */
-  private static final Set<CloudType> SUPPORTED_TARGET_CLOUDS =
-      ImmutableSet.of(CloudType.aws, CloudType.gcp);
-
   /**
    * Validates every configured cross-cloud federation target on its own: a provider may carry
    * several, and having one usable entry does not excuse a malformed other. Shared by every
@@ -83,14 +79,17 @@ public abstract class ProviderFieldsValidator extends BaseBeanValidator {
               + " entry per storage cloud this provider's nodes must reach.",
           null);
     }
+    // Any cloud some node can federate to: an on-prem provider's nodes may run on several clouds,
+    // and a cloud provider may carry an entry for its own cloud, which only YBA reads.
+    Set<CloudType> supportedTargets = CrossCloudFederationDirections.allTargets();
     Set<CloudType> seen = new HashSet<>();
     for (CrossCloudFederationTarget target : targets) {
-      if (target.targetCloud == null || !SUPPORTED_TARGET_CLOUDS.contains(target.targetCloud)) {
+      if (target.targetCloud == null || !supportedTargets.contains(target.targetCloud)) {
         throwBeanProviderValidatorError(
             "FEDERATED_IAM_TARGET_CLOUD",
             String.format(
                 "Unsupported federated IAM target cloud %s. Supported: %s.",
-                target.targetCloud, SUPPORTED_TARGET_CLOUDS),
+                target.targetCloud, supportedTargets),
             null);
       }
       // One entry per cloud: two would make "the settings for reaching S3" ambiguous, and the

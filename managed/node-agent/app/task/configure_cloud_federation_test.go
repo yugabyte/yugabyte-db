@@ -134,3 +134,24 @@ func TestValidateS3Inputs(t *testing.T) {
 		}
 	}
 }
+
+// Every (source, target) pair: a node configured for any other would get credentials that cannot
+// work.
+func TestValidateFederationDirection(t *testing.T) {
+	const none, aws, gcp = pb.ConfigureCloudFederationInput_CLOUD_PROVIDER_UNSPECIFIED,
+		pb.ConfigureCloudFederationInput_AWS, pb.ConfigureCloudFederationInput_GCP
+	for pair, ok := range map[[2]pb.ConfigureCloudFederationInput_CloudProvider]bool{
+		{aws, gcp}: true, {gcp, aws}: true, {none, gcp}: true, {none, aws}: true,
+		{aws, aws}: false, {gcp, gcp}: false, {aws, none}: false, {gcp, none}: false,
+	} {
+		if err := validateFederationDirection(pair[0], pair[1]); (err == nil) != ok {
+			t.Errorf("%s -> %s: want supported=%t, got %v", pair[0], pair[1], ok, err)
+		}
+	}
+	// The check runs before any artifact is rendered.
+	h := gcsHandler("//iam.googleapis.com/projects/1/providers/a")
+	h.param.SourceCloud = gcp
+	if _, err := h.desiredStateHash("/home/yugabyte"); err == nil {
+		t.Error("GCP -> GCS hashed, want an unsupported-direction error")
+	}
+}
