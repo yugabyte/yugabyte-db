@@ -207,6 +207,9 @@ DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_enable_expression_pushdown, kLocalVolatile,
 DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_enable_index_aggregate_pushdown, kLocalVolatile, false, true,
     "Push supported aggregates from ysql down to DocDB for evaluation. Affects IndexScan only.");
 
+DEFINE_RUNTIME_PG_FLAG(bool, yb_enable_docdb_groupby_pushdown, false,
+    "Push supported grouped aggregates from ysql down to DocDB for evaluation.");
+
 DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_pushdown_strict_inequality, kLocalVolatile, false, true,
     "DEPRECATED: no-op.");
 

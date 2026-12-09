@@ -601,6 +601,7 @@ ybcinrescan(IndexScanDesc scan, ScanKey scankey, int nscankeys, ScanKey orderbys
 									 scan->yb_rel_pushdown,
 									 scan->yb_idx_pushdown,
 									 scan->yb_aggrefs,
+									 scan->yb_groupby_cols,
 									 scan->yb_distinct_prefixlen,
 									 scan->yb_exec_params,
 									 false, /* is_internal_scan */
@@ -688,7 +689,14 @@ ybcingettuple(IndexScanDesc scan, ScanDirection dir)
 					return false;
 				}
 
-				/* Request with aggregates does not care of scan direction */
+				/*
+				 * Plain aggregates leave is_forward_scan unset so tablet RPCs
+				 * stay parallel. Grouped pushdown sets the direction so pggate
+				 * reads the tablets one at a time, in group-key order.
+				 */
+				if (scan->yb_groupby_cols != NIL)
+					HandleYBStatus(YBCPgSetForwardScan(ybscan->handle,
+													   !ScanDirectionIsBackward(dir)));
 				HandleYBStatus(YBCPgExecSelect(ybscan->handle,
 											   ybscan->exec_params));
 				ybscan->is_exec_done = true;

@@ -349,6 +349,7 @@ ybc_systable_begin_default_scan(Relation relation,
 							   NULL,	/* rel_pushdown */
 							   NULL,	/* idx_pushdown */
 							   NULL,	/* aggrefs */
+							   NIL,	/* groupby_cols */
 							   0,	/* distinct_prefixlen */
 							   NULL,	/* exec_params */
 							   true,	/* is_internal_scan */

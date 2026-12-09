@@ -163,7 +163,7 @@ static void show_memory_counters(ExplainState *es,
 								 const MemoryContextCounters *mem_counters);
 static void show_result_replacement_info(Result *result, ExplainState *es);
 static void ExplainIndexScanDetails(Oid indexid, ScanDirection indexorderdir,
-									bool yb_is_agg_pushdown,
+									bool yb_is_plain_agg_pushdown,
 									Scan *ybScan, /* YB */
 									ExplainState *es);
 static void ExplainScanTarget(Scan *plan, ExplainState *es);
@@ -2419,6 +2419,7 @@ ExplainNode(PlanState *planstate, List *ancestors,
 	bool		isdisabled;
 
 	bool		yb_is_agg_pushdown = false;
+	bool		yb_is_plain_agg_pushdown = false;
 
 	/* YB */
 	if (planstate->instrument)
@@ -2757,8 +2758,11 @@ ExplainNode(PlanState *planstate, List *ancestors,
 	if (IsYugaByteEnabled())
 	{
 		List	  **aggrefs = YbPlanStateTryGetAggrefs(planstate);
+		List	  **groupby_cols = YbPlanStateTryGetGroupbyCols(planstate);
 
 		yb_is_agg_pushdown = aggrefs && *aggrefs != NIL;
+		yb_is_plain_agg_pushdown = yb_is_agg_pushdown &&
+			!(groupby_cols && *groupby_cols != NIL);
 	}
 
 	switch (nodeTag(plan))
@@ -2792,7 +2796,7 @@ ExplainNode(PlanState *planstate, List *ancestors,
 				YbExplainScanLocks(indexscan->yb_lock_mechanism, es);
 				ExplainIndexScanDetails(indexscan->indexid,
 										indexscan->indexorderdir,
-										yb_is_agg_pushdown,
+										yb_is_plain_agg_pushdown,
 										(Scan *) indexscan, /* YB */
 										es);
 				ExplainScanTarget((Scan *) indexscan, es);
@@ -2804,7 +2808,7 @@ ExplainNode(PlanState *planstate, List *ancestors,
 
 				ExplainIndexScanDetails(indexonlyscan->indexid,
 										indexonlyscan->indexorderdir,
-										yb_is_agg_pushdown,
+										yb_is_plain_agg_pushdown,
 										(Scan *) indexonlyscan, /* YB */
 										es);
 				ExplainScanTarget((Scan *) indexonlyscan, es);
@@ -6076,7 +6080,7 @@ show_yb_rpc_stats(PlanState *planstate, ExplainState *es)
  */
 static void
 ExplainIndexScanDetails(Oid indexid, ScanDirection indexorderdir,
-						bool yb_is_agg_pushdown,
+						bool yb_is_plain_agg_pushdown,
 						Scan *ybScan, /* YB */
 						ExplainState *es)
 {
@@ -6087,8 +6091,11 @@ ExplainIndexScanDetails(Oid indexid, ScanDirection indexorderdir,
 
 	if (es->format == EXPLAIN_FORMAT_TEXT)
 	{
-		/* YB: index aggregate pushdown does not actually set any ordering. */
-		if (ScanDirectionIsBackward(indexorderdir) && !yb_is_agg_pushdown)
+		/*
+		 * YB: plain aggregate pushdown ignores the scan direction. Grouped
+		 * pushdown reads the tablets in that direction.
+		 */
+		if (ScanDirectionIsBackward(indexorderdir) && !yb_is_plain_agg_pushdown)
 			appendStringInfoString(es->str, " Backward");
 		appendStringInfo(es->str, " using %s", quote_identifier(indexname));
 	}

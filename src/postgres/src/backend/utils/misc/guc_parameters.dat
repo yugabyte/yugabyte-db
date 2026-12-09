@@ -4267,6 +4267,22 @@
   boot_val => 'true',
 },
 
+{ name => 'yb_enable_docdb_groupby_pushdown', type => 'bool', context => 'PGC_USERSET', group => 'QUERY_TUNING_METHOD',
+  short_desc => 'Push GROUP BY aggregate operations to DocDB.',
+  long_desc => 'When enabled, supported GROUP BY aggregates over a primary index scan or an Index Only Scan on a secondary index are evaluated in DocDB.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_enable_docdb_groupby_pushdown',
+  boot_val => 'false',
+},
+
+# This GUC follows an AutoFlag. A session cannot change it.
+{ name => 'yb_enable_docdb_groupby_pushdown_infra', type => 'bool', context => 'PGC_SIGHUP', group => 'QUERY_TUNING_METHOD',
+  short_desc => 'Tablet servers can evaluate a grouped aggregate request.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_enable_docdb_groupby_pushdown_infra',
+  boot_val => 'true',
+},
+
 { name => 'yb_enable_docdb_tracing', type => 'bool', context => 'PGC_USERSET', group => 'CLIENT_CONN_STATEMENT',
   short_desc => 'Enables tracing for the commands in this session.',
   flags => 'GUC_NOT_IN_SAMPLE',
