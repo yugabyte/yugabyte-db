@@ -14,6 +14,7 @@ import static com.yugabyte.yw.common.Util.CONNECTION_POOLING_PREVIEW_VERSION;
 import static com.yugabyte.yw.common.Util.CONNECTION_POOLING_STABLE_VERSION;
 import static com.yugabyte.yw.common.Util.isKubernetesBasedUniverse;
 import static play.mvc.Http.Status.BAD_REQUEST;
+import static play.mvc.Http.Status.CONFLICT;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -3076,6 +3077,41 @@ public class UniverseCRUDHandler {
 
   // This validates the input nodes in a cluster by comparing with the existing nodes in the
   // universe.
+  /**
+   * Rejects an edit that drops the provider spec of a provider that still has nodes in the cluster,
+   * even if the same edit moves the placement off it: the edit task that removes those nodes still
+   * reads their provider spec. The provider has to be drained by an earlier edit.
+   *
+   * @param universe the stored universe, not one the edit was applied to
+   */
+  public static void checkNoNodesInRemovedProviders(Universe universe, List<Cluster> newClusters) {
+    UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+    for (Cluster newCluster : newClusters) {
+      Cluster currentCluster = details.getClusterByUuid(newCluster.uuid);
+      if (currentCluster == null || !newCluster.userIntent.isMulticloudSupport()) {
+        continue;
+      }
+      Set<UUID> keptProviders = newCluster.userIntent.getAllProviderUUIDs();
+      details.getNodesInCluster(currentCluster.uuid).stream()
+          .map(n -> n.azUuid)
+          .filter(Objects::nonNull)
+          .distinct()
+          .map(currentCluster::getProviderUUIDByAZ)
+          .filter(providerUUID -> !keptProviders.contains(providerUUID))
+          .findFirst()
+          .ifPresent(
+              providerUUID -> {
+                throw new PlatformServiceException(
+                    CONFLICT,
+                    "Cannot remove the provider spec of provider "
+                        + providerUUID
+                        + ": cluster "
+                        + currentCluster.uuid
+                        + " still has nodes in it. Move the placement off the provider first");
+              });
+    }
+  }
+
   private void checkNodesInClusterForUpdate(
       Cluster cluster, Set<NodeDetails> existingNodes, Set<NodeDetails> inputNodes) {
     AtomicInteger inputNodesInToBeRemoved = new AtomicInteger();
@@ -3243,6 +3279,7 @@ public class UniverseCRUDHandler {
       LOG.error(errMsg);
       throw new PlatformServiceException(BAD_REQUEST, errMsg);
     }
+    checkNoNodesInRemovedProviders(universe, taskParams.clusters);
 
     if (!Objects.equals(taskParams.nodePrefix, universe.getUniverseDetails().nodePrefix)) {
       throw new PlatformServiceException(
