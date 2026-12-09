@@ -3567,12 +3567,26 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       return client.listMasterRaftPeers().getPeersList().stream()
           .map(
               peerInfo -> {
-                String ipAddress = peerInfo.getLastKnownPrivateIps().get(0).getHost();
-                NodeDetails node = universe.getNodeByAnyIP(ipAddress);
-                if (node == null || !node.isMaster) {
+                // The Raft private address can differ from YBA's private_ip for the same pod,
+                // e.g. on K8s with Istio the master binds 0.0.0.0 and registers its headless
+                // Service name, while YBA stores the per-pod Service name, which is the
+                // broadcast address. hasHost matches either.
+                NodeDetails node =
+                    universe.getNodes().stream()
+                        .filter(n -> n.isMaster && n.cloudInfo != null)
+                        .filter(
+                            n ->
+                                peerInfo.hasHost(n.cloudInfo.private_ip)
+                                    || peerInfo.hasHost(n.cloudInfo.secondary_private_ip))
+                        .findFirst()
+                        .orElse(null);
+                if (node == null) {
                   String errMsg =
                       String.format(
-                          "Master %s on DB is not in YBA masters %s", ipAddress, masterAddresses);
+                          "Master %s (broadcast %s) on DB is not in YBA masters %s",
+                          peerInfo.getLastKnownPrivateIps(),
+                          peerInfo.getLastKnownBroadcastIps(),
+                          masterAddresses);
                   log.error(errMsg);
                   throw new IllegalStateException(errMsg);
                 }
