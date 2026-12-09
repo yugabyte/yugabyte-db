@@ -14,7 +14,7 @@ type: indexpage
 
 Time series data are measurements or events that are tracked and monitored over time. This could be server metrics, application performance monitoring, network data, sensor data, events, clicks, trades in a market, and many other types of analytics data. A time series data model is designed specifically for handling large amounts of data that are ordered by time.
 
-Although YugabyteDB is hash sharded by default, it also supports range sharding, where the data is ordered and split at specific boundaries.
+Although YugabyteDB is hash sharded by default, it also supports range sharding, where the data is ordered and split at specific boundaries. Because time always increases, a table ordered only by time sends every insert to one tablet. The patterns on these pages show how to keep the order and still spread the load.
 
 A time series pattern works best for range queries where you need to look up items in a given time range.
 
@@ -22,7 +22,7 @@ You can use the following common patterns to store and retrieve time series data
 
 ## Global ordering by time
 
-In this pattern, all your data is ordered by time across different tablets.
+In this pattern, all your data is ordered by time across different tablets. A bucket column spreads the inserts across tablets, and queries still read the data in time order.
 
 {{<lead link="./global-ordering">}}
 To understand how to efficiently store and retrieve data in this pattern, see [Global ordering by time](./global-ordering).
@@ -48,6 +48,6 @@ For more details, see [Automatic data expiration](./data-expiry).
 
 When you have a lot of data that needs to be deleted regularly, you can opt to partition your data. This also has speed advantages in some cases.
 
-{{<lead link="./data-expiry">}}
+{{<lead link="./partitioning-by-time">}}
 For more details, see [Partitioning by time](./partitioning-by-time).
 {{</lead>}}

@@ -15,6 +15,8 @@ type: docs
 
 `yb_hash_code` is a function that returns the hash of a set of given input values using the hash function DocDB uses to shard its data. In effect, it provides direct access to the hash value of any given row of a YSQL table, allowing one to infer a row’s physical location. This enables an application to specify queries based on the physical location of a row or set of rows.
 
+The most common use of `yb_hash_code` is in [bucket-based indexes](../../../../develop/data-modeling/bucket-based-index-ysql/), where `yb_hash_code(column) % N` spreads rows across tablets while the query planner still reads them in order.
+
 ## Instructions
 
 `yb_hash_code` can be used anywhere a normal function can be used in a YSQL expression. There is no limitation to where it can be used. It takes in a variable number of parameters whose types must be allowed in YB primary keys. More formally,
@@ -142,6 +144,10 @@ In this example, only the first clause is pushed down to an index, `sample_idx`.
 
 Here are some expected use case examples of the `yb_hash_code` function in YSQL. We use `sample_table` and `sample_idx` from the previous section for our examples here too:
 
+### Bucket-based indexes
+
+The expression `yb_hash_code(column) % N` assigns each row to one of N buckets. Used as the first key column of an index or primary key, it spreads rows that would otherwise concentrate on one tablet, such as inserts on a timestamp, across N tablets. The query planner recognizes this expression, so queries don't refer to the bucket: an ordered query reads each bucket in order and merges the results without a sort, and a lookup of one value reads only its bucket. See [Bucket-based indexes](../../../../develop/data-modeling/bucket-based-index-ysql/).
+
 ### Finding the hash code of a particular set of values
 
 Given a set of expressions, you can compute the hash code of them directly as such
@@ -220,6 +226,11 @@ SELECT COUNT(*) FROM sample_table WHERE yb_hash_code(x,y) >= 57344 and yb_hash_c
 Summing up all the results of these queries gives us the equivalent of a `COUNT(*)` over all of `sample_table`.
 
 An example of a script that performs the above on a YSQL instance can be found in the [yb-tools](https://github.com/yugabyte/yb-tools/blob/main/ysql_table_row_count.py) repository.
+
+This approach splits the work by hand, which suits one-off jobs such as counting or exporting a large table. For a recurring workload, the database can do the split for you:
+
+- For aggregates and scans over a large table, [parallel queries](../../../../additional-features/parallel-query/) let the planner divide a scan among parallel workers.
+- For queries that read rows in order, a [bucket-based index](../../../../develop/data-modeling/bucket-based-index-ysql/) replaces a set of per-bucket queries combined by the application. The planner reads each bucket and merges the results.
 
 ## See also
 
