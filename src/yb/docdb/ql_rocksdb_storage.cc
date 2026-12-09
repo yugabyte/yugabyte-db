@@ -48,22 +48,8 @@ DEFINE_RUNTIME_PREVIEW_bool(analyze_sample_blocks_by_position, false,
     "on. A tablet walks the index instead if any of its SST files has no cumulative entry counts, "
     "such as one written before the counts were on.");
 
-namespace {
-
-bool ValidateAnalyzeSampleBlocksByPosition(const char* flag_name, bool value) {
-  // Depends on rocksdb_write_cumulative_index_entry_counts.
-  DELAY_FLAG_VALIDATION_ON_STARTUP(flag_name);
-  if (!value || FINAL_FLAG_VALUE(rocksdb_write_cumulative_index_entry_counts)) {
-    return true;
-  }
-  LOG_FLAG_VALIDATION_ERROR(flag_name, value)
-      << "Requires rocksdb_write_cumulative_index_entry_counts";
-  return false;
-}
-
-} // namespace
-
-DEFINE_validator(analyze_sample_blocks_by_position, &ValidateAnalyzeSampleBlocksByPosition);
+DEFINE_validator(analyze_sample_blocks_by_position,
+    FLAG_REQUIRES_FLAG_VALIDATOR(rocksdb_write_cumulative_index_entry_counts));
 
 namespace yb::docdb {
 
@@ -664,7 +650,8 @@ void PutSampleBlockToReservoir(const std::pair<Slice, Slice> sample_block, size_
 // items.
 std::vector<uint64_t> PickPositions(
     uint64_t num_blocks_processed, uint64_t num_items, size_t num_blocks_for_sample) {
-  auto picks = FloydSample(num_blocks_processed + num_items, num_blocks_for_sample);
+  auto picks = FloydSample(
+      num_blocks_processed + num_items, num_blocks_for_sample, /* rng = */ nullptr);
   const auto first_in_tablet = std::lower_bound(picks.begin(), picks.end(), num_blocks_processed);
   std::vector<uint64_t> positions;
   positions.reserve(picks.end() - first_in_tablet);
@@ -688,7 +675,7 @@ YQLStorageIf::SampleBlocksReservoir PlaceInReservoir(
     reservoir[slot] = std::move(*block_it++);
   }
   const auto num_evicted = static_cast<uint64_t>(blocks.end() - block_it);
-  for (const auto slot : FloydSample(num_collected, num_evicted)) {
+  for (const auto slot : FloydSample(num_collected, num_evicted, /* rng = */ nullptr)) {
     reservoir[slot] = std::move(*block_it++);
   }
   state->num_blocks_collected += num_filled;

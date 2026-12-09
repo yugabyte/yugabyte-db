@@ -53,7 +53,8 @@ IndexBuilder* IndexBuilder::CreateIndexBuilder(
     }
     case IndexType::kMultiLevelBinarySearch: {
       return new MultiLevelIndexBuilder(
-          comparator, table_opt, mem_tracker, FLAGS_rocksdb_write_cumulative_index_entry_counts);
+          comparator, table_opt, mem_tracker,
+          WriteCumulativeIndexEntryCounts(FLAGS_rocksdb_write_cumulative_index_entry_counts));
     }
     default: {
       assert(!"Do not recognize the index type ");
@@ -149,7 +150,8 @@ void HashIndexBuilder::FlushPendingPrefix() {
 
 MultiLevelIndexBuilder::MultiLevelIndexBuilder(
     const Comparator* comparator, const BlockBasedTableOptions& table_opt,
-    const yb::MemTrackerPtr& mem_tracker, bool write_cumulative_index_entry_counts)
+    const yb::MemTrackerPtr& mem_tracker,
+    WriteCumulativeIndexEntryCounts write_cumulative_index_entry_counts)
     : IndexBuilder(comparator),
       table_opt_(table_opt),
       write_cumulative_index_entry_counts_(write_cumulative_index_entry_counts),

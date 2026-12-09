@@ -106,6 +106,7 @@ class IndexBuilder {
 };
 
 YB_STRONGLY_TYPED_BOOL(ShortenKeys);
+YB_STRONGLY_TYPED_BOOL(WriteCumulativeIndexEntryCounts);
 
 // This index builder builds space-efficient index block.
 //
@@ -227,7 +228,8 @@ class MultiLevelIndexBuilder : public IndexBuilder {
  public:
   MultiLevelIndexBuilder(
       const Comparator* comparator, const BlockBasedTableOptions& table_opt,
-      const yb::MemTrackerPtr& mem_tracker, bool write_cumulative_index_entry_counts);
+      const yb::MemTrackerPtr& mem_tracker,
+      WriteCumulativeIndexEntryCounts write_cumulative_index_entry_counts);
 
   void AddIndexEntry(
       std::string* last_key_in_current_block,
@@ -269,7 +271,7 @@ class MultiLevelIndexBuilder : public IndexBuilder {
 
   // The flag's value when the file's index builder was created, passed to every level, so a file
   // has counts in all of its upper-level entries or in none.
-  const bool write_cumulative_index_entry_counts_;
+  const WriteCumulativeIndexEntryCounts write_cumulative_index_entry_counts_;
 
   // Builder for an index block at the current level.
   std::unique_ptr<ShortenedIndexBuilder> current_level_index_block_builder_;
