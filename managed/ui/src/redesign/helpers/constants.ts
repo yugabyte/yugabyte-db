@@ -246,7 +246,8 @@ export const EDIT_ROLLBACK_TASK_TYPES = [
   'RollbackEditUniverse',
   'RollbackEditKubernetesUniverse',
   'RollbackAddNodeToUniverse',
-  'RollbackResizeNode'
+  'RollbackResizeNode',
+  'RollbackGFlagsUpgrade'
 ];
 
 export const MIN_PG_SUPPORTED_PREVIEW_VERSION = '2.23.0.0-b416';

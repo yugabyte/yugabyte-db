@@ -674,17 +674,6 @@ public class ResizeNode extends UpgradeTaskBase {
   }
 
   /**
-   * Clusters used as the "old" side of gflag diffs and conf rewrites. Forward ResizeNode uses the
-   * persisted universe. Rollback overrides this with the failed task's target so nodes the forward
-   * already updated still get their conf rewritten back to before.
-   */
-  protected Map<UUID, UniverseDefinitionTaskParams.Cluster> getGFlagsBaselineClusters(
-      Universe universe) {
-    return universe.getUniverseDetails().clusters.stream()
-        .collect(Collectors.toMap(c -> c.uuid, c -> c));
-  }
-
-  /**
    * Records the gflags this resize applies into the freeze-captured target. Legacy top-level {@code
    * masterGFlags}/{@code tserverGFlags} are not cluster fields, so the generic target would drop
    * them; RollbackResizeNode diffs against what is stored here.
@@ -700,9 +689,7 @@ public class ResizeNode extends UpgradeTaskBase {
     for (Cluster cluster : target.clusters) {
       Cluster newVersion = newVersions.get(cluster.uuid);
       if (newVersion != null) {
-        cluster.userIntent.specificGFlags = newVersion.userIntent.specificGFlags;
-        cluster.userIntent.masterGFlags = newVersion.userIntent.masterGFlags;
-        cluster.userIntent.tserverGFlags = newVersion.userIntent.tserverGFlags;
+        copyGFlags(newVersion, cluster);
       }
     }
     return target;

@@ -1997,6 +1997,17 @@ public class GFlagsUtil {
     return result.get();
   }
 
+  /**
+   * Copies the intent fields {@link #syncGflagsToIntent} writes. Syncing never resets a field whose
+   * flag was removed, so restoring an earlier intent takes this copy.
+   */
+  public static void copyGFlagSyncedIntentFields(
+      UniverseDefinitionTaskParams.UserIntent from, UniverseDefinitionTaskParams.UserIntent to) {
+    GFLAG_TO_INTENT_ACCESSOR
+        .values()
+        .forEach(accessor -> accessor.strSetter().accept(to, accessor.strGetter().apply(from)));
+  }
+
   public static Map<String, String> getBaseGFlags(
       UniverseTaskBase.ServerType serverType,
       UniverseDefinitionTaskParams.Cluster cluster,

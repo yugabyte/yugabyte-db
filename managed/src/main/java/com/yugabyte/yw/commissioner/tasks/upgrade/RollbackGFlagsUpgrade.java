@@ -1,0 +1,179 @@
+// Copyright (c) YugabyteDB, Inc.
+
+package com.yugabyte.yw.commissioner.tasks.upgrade;
+
+import static play.mvc.Http.Status.BAD_REQUEST;
+
+import com.yugabyte.yw.commissioner.BaseTaskDependencies;
+import com.yugabyte.yw.commissioner.ITask.Abortable;
+import com.yugabyte.yw.commissioner.ITask.CanRollback;
+import com.yugabyte.yw.commissioner.ITask.Retryable;
+import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.XClusterUniverseService;
+import com.yugabyte.yw.common.audit.AuditService;
+import com.yugabyte.yw.common.gflags.GFlagsUtil;
+import com.yugabyte.yw.controllers.handlers.GFlagsAuditHandler;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
+import com.yugabyte.yw.models.TaskInfo;
+import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.StateTransitionDetails;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.stream.Collectors;
+import javax.inject.Inject;
+import lombok.extern.slf4j.Slf4j;
+import org.yb.client.YBClientApi;
+
+/**
+ * Rolls back a failed {@link GFlagsUpgrade} by running it again toward the {@code before} flags
+ * captured in {@code state_transition_details}. The computer builds the params with each cluster's
+ * flags set back to {@code before}.
+ *
+ * <p>Nodes are chosen against the failed task's target, not the universe's intent, which the
+ * forward task persists only at the end and so still holds {@code before}. A node whose server.conf
+ * and in-memory flags already hold {@code before} is skipped, so a retry makes progress. A node the
+ * failed run left mid-update is always included: its processes may be stopped.
+ */
+@Slf4j
+@Abortable
+@Retryable
+@CanRollback(enabled = false)
+public class RollbackGFlagsUpgrade extends GFlagsUpgrade {
+
+  @Inject
+  protected RollbackGFlagsUpgrade(
+      BaseTaskDependencies baseTaskDependencies,
+      XClusterUniverseService xClusterUniverseService,
+      AuditService auditService,
+      GFlagsAuditHandler gFlagsAuditHandler) {
+    super(baseTaskDependencies, xClusterUniverseService, auditService, gFlagsAuditHandler);
+  }
+
+  /** The failed task's checkpoint has the target this rollback diffs against. */
+  @Override
+  protected boolean shouldCaptureStateTransitionDelta() {
+    return false;
+  }
+
+  /**
+   * The failed GFlagsUpgrade marks its lock rerunnable, and the forward task then requires a rerun
+   * to cover every node the failed one changed. That rule is for reruns, not this rollback.
+   */
+  @Override
+  protected boolean checkSafeToRunOnRestriction(
+      Universe universe, TaskInfo previousTaskInfo, AllowedTasks allowedTasks) {
+    return true;
+  }
+
+  /** Skips the forward checks, such as "No changes in gflags", which a rollback fails. */
+  @Override
+  protected void verifyGFlagsParams(boolean isFirstTry) {
+    requireRollbackableCheckpoint(getUniverse());
+  }
+
+  /**
+   * Not the forward prechecks: CheckNodesAreSafeToTakeDown and the flag validation expect a healthy
+   * universe, and the failed flags are what this rollback has to remove. The cluster consistency
+   * check needs a master leader, which a bad flag may have left the masters without, so it is
+   * skipped then; this rollback is what restarts them.
+   */
+  @Override
+  protected void createPrecheckTasks(Universe universe) {
+    requireRollbackableCheckpoint(universe);
+    if (isSkipPrechecks()) {
+      return;
+    }
+    if (hasMasterLeader(universe)) {
+      verifyClustersConsistency();
+    } else {
+      log.info("Skipping the cluster consistency check: the masters have no leader");
+    }
+    MastersAndTservers nodes = getNodesToBeRestarted();
+    if (!nodes.isEmpty()) {
+      createCheckNodeCommandExecutionTasks(nodes.getAllNodes());
+    }
+  }
+
+  @Override
+  protected Map<UUID, Cluster> getGFlagsBaselineClusters(Universe universe) {
+    return getFailedTaskTargetGFlagsClusters(universe);
+  }
+
+  /** Always, so nodes the failed run never reached, or an earlier attempt fixed, are skipped. */
+  @Override
+  protected boolean verifyGFlagsOnNodes() {
+    return true;
+  }
+
+  @Override
+  protected MastersAndTservers calculateNodesToBeRestarted() {
+    MastersAndTservers selected = super.calculateNodesToBeRestarted();
+    return new MastersAndTservers(
+        withNodesLeftMidUpdate(selected.mastersList, fetchMasterNodes(taskParams().upgradeOption)),
+        withNodesLeftMidUpdate(
+            selected.tserversList, fetchTServerNodes(taskParams().upgradeOption)));
+  }
+
+  private List<NodeDetails> withNodesLeftMidUpdate(
+      List<NodeDetails> selected, List<NodeDetails> all) {
+    Set<String> selectedNames =
+        selected.stream().map(NodeDetails::getNodeName).collect(Collectors.toSet());
+    return all.stream()
+        .filter(n -> selectedNames.contains(n.nodeName) || n.state == getNodeState())
+        .collect(Collectors.toList());
+  }
+
+  /** The failed run may have stopped a node it left mid-update. */
+  @Override
+  protected boolean isIgnoreStopError(UpgradeContext upgradeContext, NodeDetails nodeDetails) {
+    return super.isIgnoreStopError(upgradeContext, nodeDetails)
+        || nodeDetails.state == getNodeState();
+  }
+
+  /**
+   * Persisting the flags syncs intent fields such as enableYSQL from them, but never resets one
+   * whose flag the rollback removes, so restore those fields from {@code before}.
+   */
+  @Override
+  protected void createPostPersistTasks(Universe universe) {
+    UniverseDefinitionTaskParams before =
+        requireRollbackableCheckpoint(universe).getBeforeUniverseDetails();
+    createUpdateUniverseFieldsTask(
+            u -> {
+              for (Cluster cluster : u.getUniverseDetails().clusters) {
+                Cluster beforeCluster = before.getClusterByUuid(cluster.uuid);
+                if (beforeCluster != null) {
+                  GFlagsUtil.copyGFlagSyncedIntentFields(
+                      beforeCluster.userIntent, cluster.userIntent);
+                }
+              }
+            })
+        .setSubTaskGroupType(getTaskSubGroupType());
+  }
+
+  private static StateTransitionDetails requireRollbackableCheckpoint(Universe universe) {
+    StateTransitionDetails details = universe.getStateTransitionDetails();
+    if (details == null) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "Cannot roll back gflags upgrade: state_transition_details is missing (no delta was"
+              + " captured on freeze)");
+    }
+    details.requireRollbackable();
+    details.requireRollbackSupported();
+    return details;
+  }
+
+  private boolean hasMasterLeader(Universe universe) {
+    try (YBClientApi client = ybService.getUniverseClient(universe)) {
+      return client.getLeaderMasterHostAndPort() != null;
+    } catch (Exception e) {
+      log.warn("Failed to look up the master leader of universe {}", universe.getUniverseUUID(), e);
+      return false;
+    }
+  }
+}

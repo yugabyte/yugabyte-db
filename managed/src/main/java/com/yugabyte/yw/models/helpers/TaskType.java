@@ -515,6 +515,11 @@ public enum TaskType {
       CustomerTask.TaskType.RollbackResizeNode,
       CustomerTask.TargetType.Universe),
 
+  RollbackGFlagsUpgrade(
+      com.yugabyte.yw.commissioner.tasks.upgrade.RollbackGFlagsUpgrade.class,
+      CustomerTask.TaskType.RollbackGFlagsUpgrade,
+      CustomerTask.TargetType.Universe),
+
   CreateTableSpacesInUniverse(
       com.yugabyte.yw.commissioner.tasks.CreateTableSpacesInUniverse.class,
       CustomerTask.TaskType.CreateTableSpaces,
@@ -1470,6 +1475,7 @@ public enum TaskType {
           .put(RebootUniverse, 33)
           .put(ResizeNode, 34)
           .put(RollbackResizeNode, 66)
+          .put(RollbackGFlagsUpgrade, 67)
           .put(RestartUniverse, 35)
           .put(SoftwareUpgrade, 36)
           .put(SoftwareUpgradeYB, 36)
