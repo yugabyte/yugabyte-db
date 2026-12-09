@@ -137,9 +137,9 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
 
   /**
    * Waits until the master's LISTEN/NOTIFY bootstrap has created its publication in yb_system and
-   * no backend on yb_system (the bootstrap's or this poll's) remains on any tserver, so none of
-   * them holds a postgres connection slot. Polls via the postgres endpoint to avoid creating a
-   * connection manager pool.
+   * no tserver's /rpcz lists a backend on yb_system (the bootstrap's or this poll's). A backend
+   * leaves /rpcz in its exit path shortly before it frees its postgres connection slot. Polls via
+   * the postgres endpoint to avoid creating a connection manager pool.
    */
   protected void waitForListenNotifyBootstrap() throws Exception {
     TestUtils.waitFor(() -> {
@@ -153,7 +153,7 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
         return false;
       }
     }, 60000);
-    // /rpcz drops a backend just before it frees its PGPROC, and reading it opens no backend.
+    // Reading /rpcz opens no backend.
     TestUtils.waitFor(() -> !hasYbSystemBackends(), 60000);
   }
 
