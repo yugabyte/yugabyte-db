@@ -59,7 +59,6 @@ done
 
 if [ -z "${YB_HOME_DIR:-}" ]; then
   # The script is installed in $YB_HOME_DIR/bin, which can differ from /home/yugabyte.
-  # Callers (the installer via su -, node-agent on disable) do not pass YB_HOME_DIR.
   YB_HOME_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 fi
 
