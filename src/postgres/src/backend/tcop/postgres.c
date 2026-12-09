@@ -5567,6 +5567,8 @@ typedef enum YbRetryKind
 	YB_RETRY_STATEMENT,			/* retry just the statement (inside a
 								 * transaction block, under its internal
 								 * savepoint) */
+	YB_RETRY_STATEMENT_NEW_TXN, /* the same, on a new YB transaction: the
+								 * old one was aborted (kAborted/kDeadlock) */
 	YB_RETRY_TRANSACTION,		/* restart the whole transaction */
 } YbRetryKind;
 
@@ -5616,9 +5618,10 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 	bool		is_conflict_error = edata->sqlerrcode == ERRCODE_YB_TXN_CONFLICT;
 
 	/*
-	 * Retrying kDeadlock and kAborted errors require restart of the whole
-	 * transaction. They can't be retried by just retrying the statement that
-	 * failed.
+	 * kDeadlock and kAborted leave the YB transaction aborted, so the retry
+	 * needs a new one: inside a block the statement is undone the same way
+	 * and re-run on a new YB transaction, which is only sound while nothing
+	 * earlier in the block did an operation in the old one (gated below).
 	 */
 	bool		is_deadlock_error = edata->sqlerrcode == ERRCODE_YB_DEADLOCK;
 	bool		is_aborted_error = edata->sqlerrcode == ERRCODE_YB_TXN_ABORTED;
@@ -5634,12 +5637,14 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 	/*
 	 * Under the internal per-statement savepoint (every isolation level with
 	 * yb_enable_savepoint_based_txn_retry, READ COMMITTED always) only the
-	 * statement is retried; kDeadlock/kAborted are refused there below.
+	 * statement is retried.
 	 */
-	if (yb_stmt_has_internal_savepoint() && (is_conflict_error || is_read_restart_error))
+	if (!yb_stmt_has_internal_savepoint())
+		retry_kind = YB_RETRY_TRANSACTION;
+	else if (is_conflict_error || is_read_restart_error)
 		retry_kind = YB_RETRY_STATEMENT;
 	else
-		retry_kind = YB_RETRY_TRANSACTION;
+		retry_kind = YB_RETRY_STATEMENT_NEW_TXN;
 
 	/* Only one of detail_log or detail can be set */
 	if (edata->detail_log)
@@ -5676,39 +5681,20 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 	 *    current statement is of no use. If acquired in the current statement, a restart could help
 	 *    in resolving the deadlock since the acquired locks would be released in the retry.
 	 *
-	 * So, we need to restart the whole transaction if we want to retry kDeadlock/kAborted errors.
-	 * And we can only do that if YBIsDataSent() is false because we can't retry the transaction if
-	 * some data has already been sent to the external client as part of this transaction.
-	 *
-	 * With the internal savepoint (yb_enable_savepoint_based_txn_retry, every
-	 * isolation level including READ COMMITTED), a statement inside a block is
-	 * only ever retried by rolling that savepoint back, so kDeadlock/kAborted
-	 * are returned to the client there. Before, READ COMMITTED restarted the
-	 * whole transaction for them while no output had been sent.
+	 * So the retry of a kDeadlock/kAborted error needs a new YB transaction,
+	 * and that is only possible while no earlier statement of the block did
+	 * anything in the old one: YBIsDataSent() is false (and, for a batch, the
+	 * command-id check below). Inside a block the statement itself is still
+	 * undone through its internal savepoint (YB_RETRY_STATEMENT_NEW_TXN), the
+	 * whole transaction is restarted only outside one.
 	 */
-	if (yb_stmt_has_internal_savepoint() && (is_deadlock_error || is_aborted_error))
+	if (retry_kind == YB_RETRY_STATEMENT_NEW_TXN && YBIsDataSent())
 	{
-		const char *retry_err = psprintf("query layer retry isn't possible because "
-										 "the transaction was aborted%s and only the "
-										 "failed statement can be retried inside a "
-										 "transaction block",
+		const char *retry_err = psprintf("query layer retry isn't possible, the "
+										 "transaction was aborted%s and some data "
+										 "was already sent to the user",
 										 (is_deadlock_error ?
 										  " to break a deadlock cycle" : ""));
-
-		edata->message = psprintf("%s (%s)", edata->message, retry_err);
-		if (yb_debug_log_internal_restarts)
-			elog(LOG, "%s", retry_err);
-		return false;
-	}
-
-	if (IsYBReadCommitted() && (is_deadlock_error || is_aborted_error) && YBIsDataSent())
-	{
-		const char *retry_err = "";
-
-		retry_err = psprintf("%s %s %s",
-							 "query layer retry isn't possible, READ COMMITTED transaction was aborted",
-							 (is_deadlock_error ? "to break a deadlock cycle" : ""),
-							 "and some data was already sent to the user");
 
 		edata->message = psprintf("%s (%s)", edata->message, retry_err);
 		if (yb_debug_log_internal_restarts)
@@ -5793,7 +5779,7 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 	 * COMMITTED applications are usually written without retry logic, and
 	 * this error reaches the user as a failure.
 	 */
-	if (yb_open_portal_at_stmt_start && retry_kind == YB_RETRY_TRANSACTION)
+	if (yb_open_portal_at_stmt_start && retry_kind != YB_RETRY_STATEMENT)
 	{
 		const char *retry_err = ("query layer retry isn't possible because "
 								 "a portal or cursor opened by an earlier "
@@ -5824,7 +5810,7 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 		edata->message = psprintf("%s (%s)", edata->message, retry_err);
 		if (yb_debug_log_internal_restarts)
 			elog(LOG, "%s", retry_err);
-		return false;
+		return YB_RETRY_NONE;
 	}
 
 	/*
@@ -5997,10 +5983,8 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 	 * Supported retries:
 	 *
 	 * 1. READ COMMITTED:
-	 *    a. kConflict: any command tag retried (historical RC behavior).
-	 *       kDeadlock/kAborted: the same outside a transaction block; inside
-	 *       one they are refused above (the statement runs under the
-	 *       internal savepoint and the YB transaction is gone).
+	 *    a. kConflict/kDeadlock/kAborted: any command tag retried (historical
+	 *       RC behavior).
 	 *    b. kReadRestart: SELECT/INSERT/UPDATE/DELETE, plus CALL/DO whose
 	 *       body ran only the same four statements or nested CALL/DO
 	 *       (extendable via yb_extra_commands_to_retry_in_proc). Other
@@ -6114,7 +6098,8 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 	 * state; a commit-time error there comes from a COMMIT statement, which is
 	 * never retried. Catalog changes from an earlier statement of a block were
 	 * not covered when kDeadlock or kAborted restarted the whole transaction
-	 * (#37930); with the internal savepoint that restart is refused above.
+	 * (#37930); with the internal savepoint such a retry is refused above
+	 * once anything was sent for the block or a batch moved the command id.
 	 *
 	 * YBIsCurrentStmtDdl() is not enough: it is cleared once the DDL statement
 	 * finishes, before the rest of the statement and before the commit, and
@@ -6402,10 +6387,11 @@ yb_maybe_sleep_on_txn_conflict(int attempt)
 }
 
 static void
-yb_restart_current_stmt(int attempt, bool is_read_restart)
+yb_restart_current_stmt(int attempt, bool is_read_restart, bool new_txn)
 {
 	if (yb_debug_log_internal_restarts)
-		elog(LOG, "Rolling back and retrying current statement. Sub-txn id: %d to %d",
+		elog(LOG, "Rolling back and retrying current statement%s. Sub-txn id: %d to %d",
+			 new_txn ? " on a new YB transaction" : "",
 			 GetCurrentSubTransactionId(), GetCurrentSubTransactionId() + 1);
 
 	/*
@@ -6422,6 +6408,19 @@ yb_restart_current_stmt(int attempt, bool is_read_restart)
 	Assert(!strcmp(GetCurrentTransactionName(),
 				   YB_READ_COMMITTED_INTERNAL_SUB_TXN_NAME));
 	RollbackAndReleaseCurrentSubTransaction();
+
+	/*
+	 * The YB transaction is gone after kAborted/kDeadlock (its subtransaction
+	 * rollback above is a no-op on the aborted transaction). Replace it before
+	 * the new savepoint is registered: recreating resets pggate's active
+	 * subtransaction id, and the retry must run under the savepoint's id.
+	 * The PG transaction and anything before this statement stay as they are,
+	 * which the gates in yb_is_retry_possible guarantee did nothing in the old
+	 * YB transaction. The priority is kept for Fail-on-Conflict.
+	 */
+	if (new_txn)
+		YBCRecreateTransaction();
+
 	YbBeginInternalSubTransactionForReadCommittedStatement();
 
 	/*
@@ -6434,7 +6433,12 @@ yb_restart_current_stmt(int attempt, bool is_read_restart)
 	if (IsolationUsesXactSnapshot())
 		YbForgetTransactionSnapshot();
 
-	if (is_read_restart)
+	if (new_txn)
+	{
+		Assert(!is_read_restart);
+		yb_maybe_sleep_on_txn_conflict(attempt);
+	}
+	else if (is_read_restart)
 	{
 		HandleYBStatus(YBCPgRestartReadPoint());
 	}
@@ -6501,16 +6505,16 @@ yb_prepare_transaction_for_retry(int attempt, bool is_read_restart, YbRetryKind 
 {
 	Assert(retry_kind != YB_RETRY_NONE);
 
-	if (retry_kind == YB_RETRY_STATEMENT)
+	if (retry_kind != YB_RETRY_TRANSACTION)
 	{
 		/*
 		 * Inside a transaction block the failed statement is undone by rolling
 		 * back to the internal savepoint registered before it, and re-run on
-		 * the same YB transaction at a new read point. This is not possible if
-		 * the transaction is already aborted which happens in case of a
-		 * kAbort/kDeadlock error.
+		 * the same YB transaction at a new read point, or on a new YB
+		 * transaction when kAborted/kDeadlock ended the old one.
 		 */
-		yb_restart_current_stmt(attempt, is_read_restart);
+		yb_restart_current_stmt(attempt, is_read_restart,
+								retry_kind == YB_RETRY_STATEMENT_NEW_TXN);
 	}
 	else
 	{

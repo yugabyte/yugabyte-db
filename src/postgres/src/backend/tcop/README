@@ -51,8 +51,10 @@ must survive across attempts.
   every statement inside a transaction block, in any isolation level
   (`yb_enable_savepoint_based_txn_retry`; RC only when it is off). In
   RR/SR the transaction snapshot is dropped so the retry takes a new one.
-  kAborted/kDeadlock cannot be retried this way (the YB transaction is
-  gone), so inside a block they are returned to the client.
+  After kAborted/kDeadlock the YB transaction is gone, so the statement is
+  re-run on a new one (`YBCRecreateTransaction()`); that is refused once an
+  earlier statement of the block sent output or, in a batch, moved the
+  command id, since its work in the old YB transaction would be lost.
 - **Transaction retry** restarts the whole transaction surgically
   (`YBCRestartWriteTransaction()`, plus a new YB transaction). Autocommit
   path, and RR/SR blocks when the GUC is off.

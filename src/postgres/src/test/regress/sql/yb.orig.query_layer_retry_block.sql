@@ -2,10 +2,10 @@
 -- Query layer retries inside a transaction block.
 --
 -- Inside a block, a retriable error is retried by rolling back to the
--- statement's internal savepoint and re-running it on the same YB transaction,
--- in every isolation level. Each function below raises a retriable error on
--- its first call only, keyed on a sequence, so the retry runs once and then
--- succeeds. The checks after each call assert that the failed attempt left
+-- statement's internal savepoint and re-running it on the same YB transaction
+-- (on a new one after kAborted/kDeadlock), in every isolation level. Each
+-- function below raises a retriable error on its first call only, keyed on a
+-- sequence, so the retry runs once and then succeeds. The checks after each call assert that the failed attempt left
 -- nothing behind: user id, GUC levels, cached plans, the transaction's
 -- isolation level.
 --
@@ -53,8 +53,9 @@ BEGIN
   RETURN 1;
 END $$;
 
--- kAborted (YB001) cannot be retried inside a block: the YB transaction is
--- gone and only the failed statement could be re-run.
+-- kAborted (YB001) ends the YB transaction, so the retry runs the statement
+-- on a new one. That is refused once an earlier statement of the block sent
+-- output, since its work in the old YB transaction would be lost.
 CREATE FUNCTION retry_aborted() RETURNS int LANGUAGE plpgsql AS $$
 BEGIN
   IF nextval('retry_attempt') = 1 THEN
@@ -98,6 +99,14 @@ COMMIT;
 
 ALTER SEQUENCE retry_attempt RESTART;
 BEGIN ISOLATION LEVEL REPEATABLE READ;
+INSERT INTO retry_t VALUES (2, retry_aborted());
+SELECT * FROM retry_t ORDER BY k;
+COMMIT;
+SELECT * FROM retry_t ORDER BY k;
+
+ALTER SEQUENCE retry_attempt RESTART;
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT 1;
 SELECT retry_aborted();
 ROLLBACK;
 
@@ -123,9 +132,9 @@ COMMIT;
 ALTER SEQUENCE retry_attempt RESTART;
 BEGIN ISOLATION LEVEL SERIALIZABLE;
 SELECT retry_aborted();
-ROLLBACK;
+COMMIT;
 
--- READ COMMITTED: the same statement retry; kAborted is now refused here too.
+-- READ COMMITTED: the same statement retry.
 ALTER SEQUENCE retry_attempt RESTART;
 BEGIN ISOLATION LEVEL READ COMMITTED;
 SELECT retry_set_role();
@@ -135,6 +144,12 @@ COMMIT;
 
 ALTER SEQUENCE retry_attempt RESTART;
 BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT retry_aborted();
+COMMIT;
+
+ALTER SEQUENCE retry_attempt RESTART;
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT 1;
 SELECT retry_aborted();
 ROLLBACK;
 
