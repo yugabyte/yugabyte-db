@@ -47,6 +47,7 @@
 #include "yb/gutil/ref_counted.h"
 
 #include "yb/util/env.h"
+#include "yb/util/file_relocation.h"
 #include "yb/util/flags.h"
 #include "yb/util/metrics_fwd.h"
 #include "yb/util/path_util.h"
@@ -304,6 +305,10 @@ class FsManager {
     return has_faulty_drive_;
   }
 
+  FileRelocationTracker& file_relocation_tracker() {
+    return file_relocation_tracker_;
+  }
+
   // ==========================================================================
   //  file-system helpers
   // ==========================================================================
@@ -443,6 +448,8 @@ class FsManager {
 
   std::unique_ptr<InstanceMetadataPB> metadata_ GUARDED_BY(metadata_mutex_);
   mutable std::mutex metadata_mutex_;
+
+  FileRelocationTracker file_relocation_tracker_;
 
   // Keep references to counters, counters without reference will be retired.
   std::vector<scoped_refptr<Counter>> counters_;

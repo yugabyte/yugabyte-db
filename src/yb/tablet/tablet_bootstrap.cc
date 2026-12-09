@@ -62,6 +62,8 @@
 #include "yb/docdb/consensus_frontier.h"
 #include "yb/dockv/value_type.h"
 
+#include "yb/fs/fs_manager.h"
+
 #include "yb/gutil/ref_counted.h"
 
 #include "yb/rpc/rpc_fwd.h"
@@ -797,7 +799,7 @@ class TabletBootstrap {
       // directory.
       LOG_WITH_PREFIX(INFO) << "Moving log directory " << log_dir << " to recovery directory "
                             << recovery_path << " in preparation for log replay";
-      ScopedFileRelocation file_relocation;
+      ScopedFileRelocation file_relocation(meta_->fs_manager()->file_relocation_tracker());
       RETURN_NOT_OK_PREPEND(GetEnv()->RenameFile(log_dir, recovery_path),
                             Format("Could not move log directory $0 to recovery dir $1",
                                       log_dir, recovery_path));

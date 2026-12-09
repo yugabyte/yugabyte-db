@@ -70,7 +70,6 @@
 #include "yb/util/debug/trace_event.h"
 #include "yb/util/env_util.h"
 #include "yb/util/fault_injection.h"
-#include "yb/util/file_relocation.h"
 #include "yb/util/flag_validators.h"
 #include "yb/util/flags.h"
 #include "yb/util/format.h"
@@ -2289,8 +2288,6 @@ Status Log::CopyTo(
   // We mainly need log_copy_mutex_ to simplify managing of log_copy_min_index_.
   // It also keeps DeleteSegmentsCoveredByQuiescentMarker from deleting segments being copied.
   std::lock_guard log_copy_lock(log_copy_mutex_);
-  // Hard-links the segments.
-  ScopedFileRelocation file_relocation;
   auto se = ScopeExit([this]() {
     std::lock_guard l(state_lock_);
     log_copy_min_index_ = std::numeric_limits<int64_t>::max();

@@ -3206,6 +3206,8 @@ class FakeTabletServerAdminService : public tserver::TabletServerAdminServiceIf 
                          tserver::GetActiveRbsInfoResponsePB)
   UNUSED_TS_ADMIN_METHOD(ClearRocksDBCache, tserver::ClearRocksDBCacheRequestPB,
                          tserver::ClearRocksDBCacheResponsePB)
+  UNUSED_TS_ADMIN_METHOD(GetUniverseKeyUsage, tserver::GetUniverseKeyUsageRequestPB,
+                         tserver::GetUniverseKeyUsageResponsePB)
 #undef UNUSED_TS_ADMIN_METHOD
 
  private:

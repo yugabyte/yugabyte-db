@@ -1783,7 +1783,11 @@ Status TSTabletManager::ApplyTabletSplit(
 
     const auto& dest_wal_dir = tcmeta.raft_group_metadata->wal_dir();
     // CopyTo requires a committed op; split_op_id is, because we only get here when applying it.
-    RETURN_NOT_OK(raft_log->CopyTo(dest_wal_dir, split_op_id, new_tablet_id));
+    {
+      // Hard-links the segments.
+      ScopedFileRelocation file_relocation(fs_manager_->file_relocation_tracker());
+      RETURN_NOT_OK(raft_log->CopyTo(dest_wal_dir, split_op_id, new_tablet_id));
+    }
 
     MAYBE_FAULT(FLAGS_TEST_fault_crash_in_split_after_log_copied);
 
@@ -1990,7 +1994,7 @@ Status TSTabletManager::DoApplyCloneTablet(
     auto source_snapshot_dir = JoinPathSegments(VERIFY_RESULT(
         source_tablet->metadata()->TopSnapshotsDir()), source_snapshot_id.ToString());
     LOG(INFO) << Format("Hard-linking from $0 to $1", source_snapshot_dir, target_snapshot_dir);
-    ScopedFileRelocation file_relocation;
+    ScopedFileRelocation file_relocation(fs_manager_->file_relocation_tracker());
     RETURN_NOT_OK(CopyDirectory(
         fs_manager_->env(), source_snapshot_dir, target_snapshot_dir,
         CopyOption::kUseHardLinks, CopyOption::kCreateIfMissing, CopyOption::kRecursive));
@@ -2159,7 +2163,7 @@ Status TSTabletManager::StartRemoteBootstrap(const StartRemoteBootstrapRequestPB
   // ScopeExit before calling RegisterRemoteClientAndLookupTablet so that if it fails,
   // we cleanup as expected.
   // Copies files under the source's universe keys.
-  ScopedFileRelocation file_relocation;
+  ScopedFileRelocation file_relocation(fs_manager_->file_relocation_tracker());
   num_tablet_peers_undergoing_rbs_->Increment();
   auto decrement_num_session = ScopeExit([this, &private_addr]() {
     DecrementRemoteSessionCount(private_addr, &remote_bootstrap_clients_);
@@ -2319,7 +2323,7 @@ Status TSTabletManager::StartRemoteSnapshotTransfer(
 
   LongOperationTracker tracker("StartRemoteSnapshotTransfer", 5s);
   // Copies files under the source's universe keys.
-  ScopedFileRelocation file_relocation;
+  ScopedFileRelocation file_relocation(fs_manager_->file_relocation_tracker());
 
   // RegisterRemoteClientAndLookupTablet increments num_remote_snapshot_transfer_clients_ and
   // populates snapshot_transfer_source_addresses_ before looking up the tablet. Define this

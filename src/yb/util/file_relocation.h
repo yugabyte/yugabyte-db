@@ -14,8 +14,16 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
+
+#include "yb/gutil/thread_annotations.h"
 
 namespace yb {
+
+struct FileRelocationCounts {
+  uint64_t started = 0;
+  uint64_t in_progress = 0;
+};
 
 // Counts operations that place files that already exist at new paths, by hard-linking them, by
 // renaming a directory that holds them, or by copying them from another tserver under that
@@ -23,27 +31,36 @@ namespace yb {
 // data directories misses a file that is moved during the walk from a directory it has not read
 // into one it has. If no such operation ran during the walk, the walk saw every file.
 //
-// An operation that links, renames or copies in existing files under the data directories must hold
-// a ScopedFileRelocation while it does.
+// FsManager owns the tracker for its data directories. An operation that links, renames or copies
+// in existing files under them must hold a ScopedFileRelocation on it while it does.
+class FileRelocationTracker {
+ public:
+  FileRelocationCounts GetCounts() const EXCLUDES(mutex_);
+
+  // The number of relocations that may have run since before was read: those in progress then and
+  // those started since.
+  uint64_t RelocationsSince(const FileRelocationCounts& before) const EXCLUDES(mutex_);
+
+ private:
+  friend class ScopedFileRelocation;
+
+  void Start() EXCLUDES(mutex_);
+  void Finish() EXCLUDES(mutex_);
+
+  mutable std::mutex mutex_;
+  FileRelocationCounts counts_ GUARDED_BY(mutex_);
+};
+
 class ScopedFileRelocation {
  public:
-  ScopedFileRelocation();
+  explicit ScopedFileRelocation(FileRelocationTracker& tracker);
   ~ScopedFileRelocation();
 
   ScopedFileRelocation(const ScopedFileRelocation&) = delete;
   void operator=(const ScopedFileRelocation&) = delete;
+
+ private:
+  FileRelocationTracker& tracker_;
 };
-
-struct FileRelocationCounts {
-  // Since the process started.
-  uint64_t started = 0;
-  uint64_t in_progress = 0;
-};
-
-FileRelocationCounts GetFileRelocationCounts();
-
-// The number of relocations that may have run since before was read: those in progress then and
-// those started since.
-uint64_t FileRelocationsSince(const FileRelocationCounts& before);
 
 } // namespace yb

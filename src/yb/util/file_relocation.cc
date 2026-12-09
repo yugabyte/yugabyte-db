@@ -13,39 +13,35 @@
 
 #include "yb/util/file_relocation.h"
 
-#include <atomic>
-
 namespace yb {
 
-namespace {
+FileRelocationCounts FileRelocationTracker::GetCounts() const {
+  std::lock_guard lock(mutex_);
+  return counts_;
+}
 
-// An operation increments in_progress before started, and GetFileRelocationCounts reads them in
-// the opposite order. So an operation whose increment of started a reader did not see begins only
-// after that read, and one whose increment it did see is counted as in progress unless it has
-// already ended.
-std::atomic<uint64_t> in_progress{0};
-std::atomic<uint64_t> started{0};
+uint64_t FileRelocationTracker::RelocationsSince(const FileRelocationCounts& before) const {
+  std::lock_guard lock(mutex_);
+  return before.in_progress + (counts_.started - before.started);
+}
 
-} // namespace
+void FileRelocationTracker::Start() {
+  std::lock_guard lock(mutex_);
+  ++counts_.started;
+  ++counts_.in_progress;
+}
 
-ScopedFileRelocation::ScopedFileRelocation() {
-  ++in_progress;
-  ++started;
+void FileRelocationTracker::Finish() {
+  std::lock_guard lock(mutex_);
+  --counts_.in_progress;
+}
+
+ScopedFileRelocation::ScopedFileRelocation(FileRelocationTracker& tracker) : tracker_(tracker) {
+  tracker_.Start();
 }
 
 ScopedFileRelocation::~ScopedFileRelocation() {
-  --in_progress;
-}
-
-FileRelocationCounts GetFileRelocationCounts() {
-  FileRelocationCounts counts;
-  counts.started = started.load();
-  counts.in_progress = in_progress.load();
-  return counts;
-}
-
-uint64_t FileRelocationsSince(const FileRelocationCounts& before) {
-  return before.in_progress + (started.load() - before.started);
+  tracker_.Finish();
 }
 
 } // namespace yb

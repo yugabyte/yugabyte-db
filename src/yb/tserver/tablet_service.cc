@@ -72,6 +72,8 @@
 #include "yb/encryption/encryption_key_report.h"
 #include "yb/encryption/universe_key_manager.h"
 
+#include "yb/fs/fs_manager.h"
+
 #include "yb/gutil/bind.h"
 #include "yb/gutil/casts.h"
 #include "yb/gutil/stl_util.h"
@@ -4476,7 +4478,8 @@ void TabletServiceAdminImpl::GetUniverseKeyUsage(
   }
   auto se = ScopeExit([this] { collecting_universe_key_usage_ = false; });
   // A file linked, renamed or copied in during the walk may not be seen by it.
-  const auto relocations_before = GetFileRelocationCounts();
+  auto& relocations = server_->fs_manager()->file_relocation_tracker();
+  const auto relocations_before = relocations.GetCounts();
   // Without a universe key manager, no file can be encrypted.
   auto* universe_key_manager = server_->GetUniverseKeyManager();
   if (universe_key_manager) {
@@ -4512,7 +4515,7 @@ void TabletServiceAdminImpl::GetUniverseKeyUsage(
     *resp->add_keys() = std::move(entry);
   }
   resp->set_unreadable_files(report->unreadable_files);
-  resp->set_file_relocations(FileRelocationsSince(relocations_before));
+  resp->set_file_relocations(relocations.RelocationsSince(relocations_before));
   if (universe_key_manager) {
     for (const auto& key_id : universe_key_manager->StopRecordingKeysForNewFiles()) {
       resp->add_universe_key_ids_for_new_files(key_id);
