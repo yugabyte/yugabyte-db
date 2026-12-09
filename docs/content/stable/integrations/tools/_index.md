@@ -76,13 +76,6 @@ Because YugabyteDB is compatible with PostgreSQL and Cassandra, you can use thir
     </a>
   </li>
 
-  <li>
-    <a href="visualeaf/">
-      <img src="/images/develop/tools/visualeaf/visualeaf-icon.svg">
-      VisuaLeaf
-    </a>
-  </li>
-
 </ul>
 
 ### Community submitted
@@ -97,6 +90,13 @@ The following integration guides were contributed by members of the YugabyteDB c
     <a href="libredb-studio/">
       <img src="/images/develop/tools/libredb-studio/libredb-studio-icon.png">
       LibreDB Studio
+    </a>
+  </li>
+
+  <li>
+    <a href="visualeaf/">
+      <img src="/images/develop/tools/visualeaf/visualeaf-icon.svg">
+      VisuaLeaf
     </a>
   </li>
 

@@ -8,8 +8,12 @@ menu:
     identifier: visualeaf
     parent: tools
     weight: 97
+tags:
+  feature: community
 type: docs
 ---
+
+{{< readfile "/stable/integrations/tools/include-community-note.md" >}}
 
 [VisuaLeaf](https://visualeaf.com) is a desktop database IDE for macOS, Windows, and Linux that includes a visual query builder, schema diagrams, and dashboards. It began as a MongoDB client and also supports PostgreSQL-compatible databases, including YugabyteDB. A free Community Edition is available; some features require a paid license.
 
