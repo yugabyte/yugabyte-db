@@ -43,7 +43,7 @@ Examples:
   bin/vi_benchmark.py --cache_dir ~/vi_cache sift --ann_method kHnswlib --ef_values 64,128 --k 10
   bin/vi_benchmark.py deep10m --ann_method kHnswlib --k 10,100 --num_validation_queries 1000
   bin/vi_benchmark.py --subset 100m deep1b --ann_method kHnswlib --num_validation_queries 1000
-  bin/vi_benchmark.py sift --ann_method kPgVector --pg_host 10.0.0.1 --ef 64,128 --k 10
+  bin/vi_benchmark.py sift --ann_method kPgVector --pg_host 10.0.0.1 --ef_values 64,128 --k 10
   bin/vi_benchmark.py cohere10m --ann_method kPgVector --pg_table cohere --pg_id_type bigint
 """
 
@@ -283,16 +283,15 @@ def option_value(option: str, tool_args: List[str]) -> Optional[str]:
     return value if eq else next(iter(tool_args[i + 1:]), None)
 
 
-def is_pgvector(tool_args: List[str]) -> bool:
-    method = option_value('--ann_method', tool_args) or ''
+def enum_option_is(option: str, value: str, tool_args: List[str]) -> bool:
+    given = (option_value(option, tool_args) or '').lower()
     # hnsw_tool takes enum values in any case, with or without the k.
-    return method.lower() in ('kpgvector', 'pgvector')
+    return given in (value.lower(), value[1:].lower())
 
 
 def is_pg_read_only(tool_args: List[str]) -> bool:
-    id_type = option_value('--pg_id_type', tool_args) or ''
     return (bool(given_options(['--pg_read_only', '--pg_index'], tool_args)) or
-            id_type.lower() in ('kbigint', 'bigint'))
+            enum_option_is('--pg_id_type', 'kBigint', tool_args))
 
 
 def cached_ground_truth(dataset: Dataset, dataset_dir: str, subset: Optional[int],
@@ -868,7 +867,7 @@ def main() -> int:
         # The dataset's ground truth does not fit other or fewer base vectors, other queries or
         # another distance kind, so hnsw_tool computes it, unless --ground_truth_path is given too.
         overridden.add('--ground_truth_path')
-    pgvector = is_pgvector(args.tool_args)
+    pgvector = enum_option_is('--ann_method', 'kPgVector', args.tool_args)
     own_base = '--build_vecs_path' not in overridden
     if pgvector and any(dataset_args[option].endswith('.bvecs')
                         for option in ('--build_vecs_path', '--query_vecs_path')
@@ -895,7 +894,9 @@ def main() -> int:
         # hnsw_tool inserts all base vectors when --num_vectors_to_insert is 0 or exceeds them.
         suffix = f'_n{num_vectors}' if num_vectors and num_vectors < dataset.num_vectors else ''
         cmd += ['--pg_table', f'vi_{args.dataset}{suffix}']
-    # Read-only runs need the base vectors only to compute or validate the ground truth.
+    # Read-only runs need the base vectors only to compute or validate the ground truth. hnsw_tool
+    # rejects a ground truth file with fewer records than queries unless --save_ground_truth_path
+    # extends it.
     if (pgvector and own_base and is_pg_read_only(args.tool_args) and
             ('--ground_truth_path' in cmd or
              given_options(['--ground_truth_path'], args.tool_args)) and
