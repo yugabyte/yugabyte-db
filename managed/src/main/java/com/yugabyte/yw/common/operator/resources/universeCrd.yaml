@@ -797,9 +797,9 @@ spec:
                             default: false
                           logRetentionDays:
                             description: >
-                              Days to keep extracted YSQL audit log archives on the node. 0 or
-                              unset disables the dedicated audit-log retention pipeline and
-                              keeps the default size-based postgres log purge behavior.
+                              Not supported: audit log retention only works on VM universes, and
+                              the operator manages Kubernetes universes. Leave it unset or 0; a
+                              value above 0 is rejected.
                             type: integer
                             minimum: 0
                       ycqlAuditConfig:
@@ -867,9 +867,9 @@ spec:
                               - ERROR
                           logRetentionDays:
                             description: >
-                              Days to keep gzipped YCQL audit log archives on the node. 0 or
-                              unset disables the dedicated audit-log retention pipeline and
-                              keeps the default size-based tserver log purge behavior.
+                              Not supported: audit log retention only works on VM universes, and
+                              the operator manages Kubernetes universes. Leave it unset or 0; a
+                              value above 0 is rejected.
                             type: integer
                             minimum: 0
                       exporters:

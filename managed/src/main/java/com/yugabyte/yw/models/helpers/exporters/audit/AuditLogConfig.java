@@ -1,7 +1,9 @@
 package com.yugabyte.yw.models.helpers.exporters.audit;
 
 import static io.swagger.annotations.ApiModelProperty.AccessMode.READ_WRITE;
+import static play.mvc.Http.Status.BAD_REQUEST;
 
+import com.yugabyte.yw.common.PlatformServiceException;
 import io.swagger.annotations.ApiModel;
 import io.swagger.annotations.ApiModelProperty;
 import java.util.List;
@@ -36,6 +38,24 @@ public class AuditLogConfig {
   public void normalizeExportActive() {
     if (CollectionUtils.isEmpty(universeLogsExporterConfig)) {
       exportActive = false;
+    }
+  }
+
+  /**
+   * Rejects a YSQL or YCQL audit log retention period on a Kubernetes universe. Retention is
+   * applied by the node agent's log purge script, which pods don't run.
+   */
+  public static void checkLogRetentionSupported(AuditLogConfig config, boolean kubernetes) {
+    if (!kubernetes || config == null) {
+      return;
+    }
+    Integer ysqlDays =
+        config.ysqlAuditConfig != null ? config.ysqlAuditConfig.getLogRetentionDays() : null;
+    Integer ycqlDays =
+        config.ycqlAuditConfig != null ? config.ycqlAuditConfig.getLogRetentionDays() : null;
+    if ((ysqlDays != null && ysqlDays > 0) || (ycqlDays != null && ycqlDays > 0)) {
+      throw new PlatformServiceException(
+          BAD_REQUEST, "Audit log retention is not supported for Kubernetes universes.");
     }
   }
 }
