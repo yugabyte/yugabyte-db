@@ -117,6 +117,12 @@ public enum PlatformMetrics {
   UNIVERSE_NODE_PROVISIONED_IOPS("Provisioned IOPS for the node disk", Unit.COUNT, false),
   UNIVERSE_NODE_PROVISIONED_THROUGHPUT(
       "Provisioned throughput for the node disk", Unit.COUNT, false),
+  UNIVERSE_NODE_DISK_BASELINE_THROUGHPUT(
+      "Baseline disk throughput of the node's instance type, in bytes per second",
+      Unit.COUNT,
+      false),
+  UNIVERSE_NODE_DISK_BASELINE_IOPS(
+      "Baseline disk IOPS of the node's instance type", Unit.COUNT, false),
   UNIVERSE_CONNECTION_POOLING_STATUS(
       "Flag indicating whether connection pooling is enabled on Universe", Unit.STATUS, false),
   // Used for k8s universes only.

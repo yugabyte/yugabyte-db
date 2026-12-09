@@ -3,10 +3,15 @@
 package com.yugabyte.yw.common.metrics;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.google.common.collect.ImmutableSet;
+import com.yugabyte.yw.cloud.PublicCloudConstants.StorageType;
+import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
+import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.ModelFactory;
@@ -17,17 +22,28 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.InstanceType;
+import com.yugabyte.yw.models.InstanceType.BaselineDiskLimit;
+import com.yugabyte.yw.models.InstanceType.InstanceTypeDetails;
 import com.yugabyte.yw.models.KmsConfig;
 import com.yugabyte.yw.models.KmsHistory;
 import com.yugabyte.yw.models.KmsHistoryId;
+import com.yugabyte.yw.models.Metric;
+import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
+import com.yugabyte.yw.models.helpers.KnownAlertLabels;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.PlatformMetrics;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import org.junit.Test;
 import play.libs.Json;
@@ -105,5 +121,205 @@ public class UniverseMetricProviderTest extends FakeDBApplication {
     assertEquals(10.0, UniverseMetricProvider.getEncryptionKeyExpiryDays(vaultKey, configMap), 0);
     // Only HashiCorp keys expire.
     assertNull(UniverseMetricProvider.getEncryptionKeyExpiryDays(awsKey, configMap));
+  }
+
+  private static BaselineDiskLimit baseline(StorageType storageType, Double mbps, Integer iops) {
+    BaselineDiskLimit limit = new BaselineDiskLimit();
+    limit.storageType = storageType;
+    limit.throughputMBps = mbps;
+    limit.iops = iops;
+    return limit;
+  }
+
+  private static void upsertInstanceType(
+      Provider provider, String code, BaselineDiskLimit... limits) {
+    InstanceTypeDetails details = new InstanceTypeDetails();
+    details.baselineDiskLimits = limits.length == 0 ? null : Arrays.asList(limits);
+    InstanceType.upsert(provider.getUuid(), code, 8, 32.0, details);
+  }
+
+  private static DeviceInfo deviceInfo(StorageType storageType) {
+    DeviceInfo deviceInfo = ApiUtils.getDummyDeviceInfo(1, 100);
+    deviceInfo.storageType = storageType;
+    return deviceInfo;
+  }
+
+  private static Universe createUniverse(Customer customer, UserIntent userIntent) {
+    userIntent.numNodes = 3;
+    userIntent.replicationFactor = 3;
+    Universe universe =
+        ModelFactory.createUniverse("baseline-" + UUID.randomUUID(), customer.getId());
+    return Universe.saveDetails(
+        universe.getUniverseUUID(),
+        ApiUtils.mockUniverseUpdater(
+            userIntent, "host", false /* setMasters */, false /* updateInProgress */, null));
+  }
+
+  private static Map<String, Metric> baselineMetrics(
+      Customer customer, Universe universe, NodeDetails node) {
+    UniverseDefinitionTaskParams.Cluster cluster = universe.getCluster(node.placementUuid);
+    return new UniverseMetricProvider()
+            .createBaselineDiskMetrics(
+                customer,
+                universe,
+                cluster,
+                node,
+                null,
+                cluster.userIntent.evaluateDeviceInfoForNode(node),
+                new HashMap<>())
+            .stream()
+            .collect(Collectors.toMap(Metric::getName, Function.identity()));
+  }
+
+  private static NodeDetails anyNode(Universe universe, Predicate<NodeDetails> filter) {
+    return universe.getUniverseDetails().nodeDetailsSet.stream().filter(filter).findFirst().get();
+  }
+
+  @Test
+  public void testBaselineDiskMetricsAws() {
+    Customer customer = ModelFactory.testCustomer();
+    Provider provider = ModelFactory.awsProvider(customer);
+    upsertInstanceType(provider, "m5.2xlarge", baseline(null, 287.5, 12000));
+    Universe universe =
+        createUniverse(
+            customer,
+            ApiUtils.getDummyUserIntent(deviceInfo(StorageType.GP3), provider, "m5.2xlarge"));
+
+    Map<String, Metric> metrics = baselineMetrics(customer, universe, anyNode(universe, n -> true));
+
+    Metric throughput =
+        metrics.get(PlatformMetrics.UNIVERSE_NODE_DISK_BASELINE_THROUGHPUT.getMetricName());
+    assertEquals(287_500_000.0, throughput.getValue(), 0);
+    assertEquals(
+        "m5.2xlarge", throughput.getLabelValue(KnownAlertLabels.INSTANCE_TYPE.labelName()));
+    Metric iops = metrics.get(PlatformMetrics.UNIVERSE_NODE_DISK_BASELINE_IOPS.getMetricName());
+    assertEquals(12000.0, iops.getValue(), 0);
+    assertEquals("m5.2xlarge", iops.getLabelValue(KnownAlertLabels.INSTANCE_TYPE.labelName()));
+  }
+
+  @Test
+  public void testBaselineDiskMetricsGcpUsesStorageTypeEntry() {
+    Customer customer = ModelFactory.testCustomer();
+    Provider provider = ModelFactory.gcpProvider(customer);
+    upsertInstanceType(
+        provider,
+        "n4-standard-8",
+        baseline(StorageType.Persistent, 240.0, 15000),
+        baseline(StorageType.Hyperdisk_Balanced, 1200.0, 80000));
+    Universe universe =
+        createUniverse(
+            customer,
+            ApiUtils.getDummyUserIntent(
+                deviceInfo(StorageType.Hyperdisk_Balanced), provider, "n4-standard-8"));
+
+    Map<String, Metric> metrics = baselineMetrics(customer, universe, anyNode(universe, n -> true));
+
+    assertEquals(
+        1_200_000_000.0,
+        metrics
+            .get(PlatformMetrics.UNIVERSE_NODE_DISK_BASELINE_THROUGHPUT.getMetricName())
+            .getValue(),
+        0);
+    assertEquals(
+        80000.0,
+        metrics.get(PlatformMetrics.UNIVERSE_NODE_DISK_BASELINE_IOPS.getMetricName()).getValue(),
+        0);
+  }
+
+  @Test
+  public void testBaselineDiskMetricsOnlyKnownValues() {
+    Customer customer = ModelFactory.testCustomer();
+    Provider provider = ModelFactory.azuProvider(customer);
+    upsertInstanceType(provider, "Standard_D8s_v5", baseline(null, null, 12800));
+    Universe universe =
+        createUniverse(
+            customer,
+            ApiUtils.getDummyUserIntent(
+                deviceInfo(StorageType.Premium_LRS), provider, "Standard_D8s_v5"));
+
+    Map<String, Metric> metrics = baselineMetrics(customer, universe, anyNode(universe, n -> true));
+
+    assertEquals(1, metrics.size());
+    assertTrue(
+        metrics.containsKey(PlatformMetrics.UNIVERSE_NODE_DISK_BASELINE_IOPS.getMetricName()));
+  }
+
+  @Test
+  public void testBaselineDiskMetricsUnknownBaseline() {
+    Customer customer = ModelFactory.testCustomer();
+    Provider provider = ModelFactory.gcpProvider(customer);
+    upsertInstanceType(provider, "n2-standard-8", baseline(StorageType.Persistent, 240.0, 15000));
+    upsertInstanceType(provider, "e2-medium");
+    Universe noStorageTypeEntry =
+        createUniverse(
+            customer,
+            ApiUtils.getDummyUserIntent(
+                deviceInfo(StorageType.Scratch), provider, "n2-standard-8"));
+    assertTrue(
+        baselineMetrics(customer, noStorageTypeEntry, anyNode(noStorageTypeEntry, n -> true))
+            .isEmpty());
+
+    Universe noLimits =
+        createUniverse(
+            customer,
+            ApiUtils.getDummyUserIntent(deviceInfo(StorageType.Persistent), provider, "e2-medium"));
+    assertTrue(baselineMetrics(customer, noLimits, anyNode(noLimits, n -> true)).isEmpty());
+  }
+
+  @Test
+  public void testBaselineDiskMetricsDedicatedMasterUsesMasterInstanceType() {
+    Customer customer = ModelFactory.testCustomer();
+    Provider provider = ModelFactory.awsProvider(customer);
+    upsertInstanceType(provider, "m5.2xlarge", baseline(null, 287.5, 12000));
+    upsertInstanceType(provider, "c5.large", baseline(null, 81.25, 4000));
+    UserIntent userIntent =
+        ApiUtils.getDummyUserIntent(deviceInfo(StorageType.GP3), provider, "m5.2xlarge");
+    userIntent.dedicatedNodes = true;
+    userIntent.masterInstanceType = "c5.large";
+    userIntent.masterDeviceInfo = deviceInfo(StorageType.GP3);
+    Universe universe = createUniverse(customer, userIntent);
+
+    Map<String, Metric> master =
+        baselineMetrics(
+            customer, universe, anyNode(universe, n -> n.dedicatedTo == ServerType.MASTER));
+    Map<String, Metric> tserver =
+        baselineMetrics(
+            customer, universe, anyNode(universe, n -> n.dedicatedTo == ServerType.TSERVER));
+
+    String iops = PlatformMetrics.UNIVERSE_NODE_DISK_BASELINE_IOPS.getMetricName();
+    assertEquals(4000.0, master.get(iops).getValue(), 0);
+    assertEquals(
+        "c5.large", master.get(iops).getLabelValue(KnownAlertLabels.INSTANCE_TYPE.labelName()));
+    assertEquals(12000.0, tserver.get(iops).getValue(), 0);
+  }
+
+  @Test
+  public void testBaselineDiskMetricsSkippedForKubernetes() throws Exception {
+    Customer customer = ModelFactory.testCustomer();
+    Pair<ObjectNode, List<AvailabilityZone>> details =
+        ModelFactory.addClusterAndNodeDetailsK8s(
+            "2024.2.0.0-b2",
+            false /* createRR */,
+            customer,
+            Json.toJson(new DeviceInfo()).deepCopy());
+    UniverseDefinitionTaskParams params =
+        Json.fromJson(details.getFirst(), UniverseDefinitionTaskParams.class);
+    Provider provider =
+        Provider.getOrBadRequest(UUID.fromString(params.getPrimaryCluster().userIntent.provider));
+    upsertInstanceType(
+        provider, params.getPrimaryCluster().userIntent.instanceType, baseline(null, 100.0, 1000));
+    Universe universe = ModelFactory.createUniverse("k8s-baseline", customer.getId());
+    Universe.saveDetails(universe.getUniverseUUID(), u -> u.setUniverseDetails(params));
+
+    Set<String> baselineNames =
+        ImmutableSet.of(
+            PlatformMetrics.UNIVERSE_NODE_DISK_BASELINE_THROUGHPUT.getMetricName(),
+            PlatformMetrics.UNIVERSE_NODE_DISK_BASELINE_IOPS.getMetricName());
+    List<Metric> metrics =
+        app.injector().instanceOf(UniverseMetricProvider.class).getMetricGroups().stream()
+            .flatMap(group -> group.getMetrics().stream())
+            .collect(Collectors.toList());
+    assertFalse(metrics.isEmpty());
+    assertTrue(metrics.stream().noneMatch(metric -> baselineNames.contains(metric.getName())));
   }
 }

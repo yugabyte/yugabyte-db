@@ -556,6 +556,26 @@ public class InstanceType extends Model {
     @JsonInclude(Include.NON_EMPTY)
     public List<BaselineDiskLimit> baselineDiskLimits;
 
+    /**
+     * Returns the entry for the given storage type, else the entry that applies to every storage
+     * type, else null.
+     */
+    @JsonIgnore
+    public BaselineDiskLimit getBaselineDiskLimit(PublicCloudConstants.StorageType storageType) {
+      if (baselineDiskLimits == null) {
+        return null;
+      }
+      BaselineDiskLimit anyStorageType = null;
+      for (BaselineDiskLimit limit : baselineDiskLimits) {
+        if (limit.storageType == null) {
+          anyStorageType = limit;
+        } else if (limit.storageType == storageType) {
+          return limit;
+        }
+      }
+      return anyStorageType;
+    }
+
     public void setVolumeDetailsList(int volumeCount, int volumeSizeGB, VolumeType volumeType) {
       for (int i = 0; i < volumeCount; i++) {
         VolumeDetails volumeDetails = new VolumeDetails();

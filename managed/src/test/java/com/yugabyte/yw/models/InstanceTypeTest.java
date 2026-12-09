@@ -11,6 +11,7 @@ import static org.hamcrest.core.AllOf.allOf;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.when;
@@ -20,12 +21,14 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableList;
 import com.typesafe.config.Config;
+import com.yugabyte.yw.cloud.PublicCloudConstants.StorageType;
 import com.yugabyte.yw.common.ConfigHelper;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.models.InstanceType.BaselineDiskLimit;
 import com.yugabyte.yw.models.InstanceType.InstanceTypeDetails;
 import com.yugabyte.yw.models.InstanceType.VolumeType;
 import java.util.ArrayList;
@@ -457,5 +460,53 @@ public class InstanceTypeTest extends FakeDBApplication {
     logicalInstanceType.setMemSizeGB(12.0);
     logicalInstanceType.setInstanceTypeDetails(details);
     InstanceType.validateInstanceType(azuProvider.getUuid(), logicalInstanceType);
+  }
+
+  private static BaselineDiskLimit baseline(StorageType storageType, Double mbps, Integer iops) {
+    BaselineDiskLimit limit = new BaselineDiskLimit();
+    limit.storageType = storageType;
+    limit.throughputMBps = mbps;
+    limit.iops = iops;
+    return limit;
+  }
+
+  @Test
+  public void testGetBaselineDiskLimitNoStorageTypeEntryAppliesToAll() {
+    InstanceTypeDetails details = new InstanceTypeDetails();
+    BaselineDiskLimit limit = baseline(null, 287.5, 12000);
+    details.baselineDiskLimits = ImmutableList.of(limit);
+    assertEquals(limit, details.getBaselineDiskLimit(StorageType.GP3));
+    assertEquals(limit, details.getBaselineDiskLimit(StorageType.Premium_LRS));
+    assertEquals(limit, details.getBaselineDiskLimit(null));
+  }
+
+  @Test
+  public void testGetBaselineDiskLimitByStorageType() {
+    InstanceTypeDetails details = new InstanceTypeDetails();
+    BaselineDiskLimit persistent = baseline(StorageType.Persistent, 240.0, 15000);
+    BaselineDiskLimit hyperdisk = baseline(StorageType.Hyperdisk_Balanced, 1200.0, 80000);
+    details.baselineDiskLimits = ImmutableList.of(persistent, hyperdisk);
+    assertEquals(persistent, details.getBaselineDiskLimit(StorageType.Persistent));
+    assertEquals(hyperdisk, details.getBaselineDiskLimit(StorageType.Hyperdisk_Balanced));
+    assertNull(details.getBaselineDiskLimit(StorageType.Scratch));
+    assertNull(details.getBaselineDiskLimit(null));
+  }
+
+  @Test
+  public void testGetBaselineDiskLimitPrefersExactStorageType() {
+    InstanceTypeDetails details = new InstanceTypeDetails();
+    BaselineDiskLimit any = baseline(null, 100.0, 1000);
+    BaselineDiskLimit gp3 = baseline(StorageType.GP3, 200.0, 2000);
+    details.baselineDiskLimits = ImmutableList.of(any, gp3);
+    assertEquals(gp3, details.getBaselineDiskLimit(StorageType.GP3));
+    assertEquals(any, details.getBaselineDiskLimit(StorageType.IO1));
+  }
+
+  @Test
+  public void testGetBaselineDiskLimitEmpty() {
+    InstanceTypeDetails details = new InstanceTypeDetails();
+    assertNull(details.getBaselineDiskLimit(StorageType.GP3));
+    details.baselineDiskLimits = new ArrayList<>();
+    assertNull(details.getBaselineDiskLimit(StorageType.GP3));
   }
 }
