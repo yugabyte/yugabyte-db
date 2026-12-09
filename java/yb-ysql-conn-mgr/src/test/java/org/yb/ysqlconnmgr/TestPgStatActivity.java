@@ -254,6 +254,40 @@ public class TestPgStatActivity extends BaseYsqlConnMgr {
         }
     }
 
+    private void assertInetServerAddrPort(Connection conn, InetSocketAddress expected)
+            throws Exception {
+        ResultSet rs = conn.createStatement().executeQuery(
+            "SELECT host(inet_server_addr()), inet_server_port()");
+        assertTrue(rs.next());
+        String serverAddr = rs.getString(1);
+        assertNotNull("inet_server_addr() should be populated", serverAddr);
+        int serverPort = rs.getInt(2);
+        LOG.info("inet_server_addr()={} inet_server_port()={}", serverAddr, serverPort);
+        assertEquals("inet_server_addr():inet_server_port() should match Ysql Conn Mgr",
+            expected, new InetSocketAddress(serverAddr, serverPort));
+    }
+
+    /*
+     * Verifies that inet_server_addr() and inet_server_port() return the
+     * Ysql Conn Mgr address the logical client connected to, not the address
+     * of the socket between Ysql Conn Mgr and the backend, including after
+     * the backend is reused by another logical client.
+     */
+    @Test
+    public void testInetServerAddrPort() throws Exception {
+        final int tserverIndex = 0;
+        InetSocketAddress ysqlConnMgrAddr =
+            miniCluster.getYsqlConnMgrContactPoints().get(tserverIndex);
+
+        try (Connection conn1 = connectViaConnMgr(tserverIndex);
+             Connection conn2 = connectViaConnMgr(tserverIndex)) {
+            for (int i = 0; i < 3; ++i) {
+                assertInetServerAddrPort(conn1, ysqlConnMgrAddr);
+                assertInetServerAddrPort(conn2, ysqlConnMgrAddr);
+            }
+        }
+    }
+
     private static final String SAVED_DEFAULT_WARNING = "ysql_conn_mgr_saved_default already set";
     private static final String LOG_MARKER = "TestPgStatActivity log marker";
 
@@ -329,6 +363,9 @@ public class TestPgStatActivity extends BaseYsqlConnMgr {
                 "SET yb_ycm_internal_client_addr = ''",
                 "SET yb_ycm_internal_client_port = -1",
                 "RESET yb_ycm_internal_client_addr",
+                "SET yb_ycm_internal_server_addr = '192.0.2.1'",
+                "SET yb_ycm_internal_server_port = 4242",
+                "SET yb_ycm_internal_server_addr = ''",
             };
             for (String stmt : statements) {
                 try {
@@ -342,6 +379,7 @@ public class TestPgStatActivity extends BaseYsqlConnMgr {
             // RESET ALL succeeds but must leave them alone.
             conn.createStatement().execute("RESET ALL");
             assertInetClientAddrPort(conn, client);
+            assertInetServerAddrPort(conn, ysqlConnMgrAddr);
         }
     }
 
