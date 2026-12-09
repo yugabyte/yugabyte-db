@@ -1301,6 +1301,9 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
               }
               return servers;
             });
+    lenient()
+        .when(response.getTabletServersCount())
+        .thenAnswer(invocation -> response.getTabletServersList().size());
     lenient().when(mockClient.listTabletServers()).thenReturn(response);
   }
 

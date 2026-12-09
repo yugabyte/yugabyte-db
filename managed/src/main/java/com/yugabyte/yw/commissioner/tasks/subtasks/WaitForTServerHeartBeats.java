@@ -78,8 +78,11 @@ public class WaitForTServerHeartBeats extends AbstractTaskBase {
     if (missing.isEmpty()) {
       return;
     }
+    // A universe that skips the cluster state check may have tserver addresses that differ from
+    // its node IPs, so it keeps the count check.
     boolean byAddress =
-        confGetter.getConfForScope(universe, UniverseConfKeys.waitForTserversByAddress);
+        confGetter.getConfForScope(universe, UniverseConfKeys.waitForTserversByAddress)
+            && confGetter.getConfForScope(universe, UniverseConfKeys.verifyClusterStateBeforeTask);
     int numTservers = missing.size();
     int numEntries = -1;
     String lastError = null;

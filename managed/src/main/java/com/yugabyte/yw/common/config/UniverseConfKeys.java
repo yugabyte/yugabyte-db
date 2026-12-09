@@ -1260,7 +1260,8 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "Wait For TServers By Address",
           "Make the tserver heartbeat wait match each tserver of the universe to a master registry"
               + " entry by address. When off, it waits only until the registry holds as many"
-              + " entries as the universe has tservers, dead entries included",
+              + " entries as the universe has tservers, dead entries included. Also off when"
+              + " yb.task.verify_cluster_state is off",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Boolean> verifyClusterStateBeforeTask =
