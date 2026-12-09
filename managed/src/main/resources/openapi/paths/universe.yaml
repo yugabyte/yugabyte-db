@@ -65,6 +65,8 @@
         description: Invalid input
       '403':
         description: Resource is controlled by the Kubernetes operator
+      '404':
+        description: A provider in remove_provider_specs has no provider spec in the cluster
       '409':
         description: Request conflicts with the current state of the universe
       '500':
