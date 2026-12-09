@@ -102,7 +102,7 @@ COPY (SELECT id, val FROM my_table) TO 's3://my-bucket/export.parquet';
 
 pg_duckdb can read and write files on Amazon S3 and Google Cloud Storage using the `s3://` and `gs://` URI schemes.
 
-Configure credentials with the `duckdb.create_simple_secret()` utility function. For S3:
+Configure credentials using the `duckdb.create_simple_secret()` utility function. For S3:
 
 ```sql
 SELECT duckdb.create_simple_secret(
