@@ -17,7 +17,6 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableMap;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.typesafe.config.Config;
@@ -86,21 +85,16 @@ import com.yugabyte.yw.models.NodeInstance;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.ProviderDetails;
 import com.yugabyte.yw.models.Region;
-import com.yugabyte.yw.models.TelemetryProvider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.CloudVolumeEncryption;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
-import com.yugabyte.yw.models.helpers.TelemetryProviderService;
 import com.yugabyte.yw.models.helpers.exporters.audit.AuditLogConfig;
 import com.yugabyte.yw.models.helpers.exporters.audit.YCQLAuditConfig;
 import com.yugabyte.yw.models.helpers.provider.region.AzureRegionCloudInfo;
 import com.yugabyte.yw.models.helpers.provider.region.GCPRegionCloudInfo;
 import com.yugabyte.yw.models.helpers.provider.region.OCIRegionCloudInfo;
-import com.yugabyte.yw.models.helpers.telemetry.AWSCloudWatchConfig;
-import com.yugabyte.yw.models.helpers.telemetry.GCPCloudMonitoringConfig;
-import com.yugabyte.yw.models.helpers.telemetry.S3Config;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -164,8 +158,6 @@ public class NodeManager extends DevopsBase {
 
   @Inject OtelCollectorConfigGenerator otelCollectorConfigGenerator;
 
-  @Inject TelemetryProviderService telemetryProviderService;
-
   @Inject LocalNodeManager localNodeManager;
 
   @Override
@@ -228,6 +220,9 @@ public class NodeManager extends DevopsBase {
 
   public UserIntent getUserIntentFromParams(Universe universe, NodeTaskParams nodeTaskParam) {
     NodeDetails nodeDetails = universe.getNode(nodeTaskParam.nodeName);
+    if (nodeTaskParam.userIntent != null) {
+      return nodeTaskParam.userIntent;
+    }
     if (nodeDetails == null) {
       // Use the placementUuid from the task params if available to find the correct cluster.
       // This is important for nodes not yet in the universe (e.g. ToBeAdded read replica nodes),
@@ -240,7 +235,11 @@ public class NodeManager extends DevopsBase {
               "Node {} not found, using placementUuid {} to resolve cluster.",
               nodeTaskParam.nodeName,
               nodeTaskParam.placementUuid);
-          return cluster.userIntent;
+          NodeDetails probe = new NodeDetails();
+          probe.nodeName = nodeTaskParam.nodeName;
+          probe.placementUuid = nodeTaskParam.placementUuid;
+          probe.azUuid = nodeTaskParam.azUuid;
+          return universe.getUserIntentForNode(probe);
         }
       }
       Iterator<NodeDetails> nodeIter = universe.getUniverseDetails().nodeDetailsSet.iterator();
@@ -249,8 +248,9 @@ public class NodeManager extends DevopsBase {
       }
       nodeDetails = nodeIter.next();
       log.info("Node {} not found, so using {}.", nodeTaskParam.nodeName, nodeDetails.nodeName);
+      return universe.getUniverseDetails().getClusterByUuid(nodeDetails.placementUuid).userIntent;
     }
-    return universe.getUniverseDetails().getClusterByUuid(nodeDetails.placementUuid).userIntent;
+    return universe.getUserIntentForNode(nodeDetails);
   }
 
   private List<String> getCloudArgs(
@@ -1545,8 +1545,7 @@ public class NodeManager extends DevopsBase {
         break;
     }
 
-    Map<String, String> envVars =
-        ImmutableMap.<String, String>builder().putAll(ansibleEnvVars).build();
+    Map<String, String> envVars = new HashMap<>(ansibleEnvVars);
 
     NodeInstanceData instanceData = nodeInstance.getDetails();
     if (StringUtils.isNotBlank(instanceData.ip)) {
@@ -1555,7 +1554,7 @@ public class NodeManager extends DevopsBase {
         commandArgs.add("node_agent_rpc");
         // Node agent must already be present and running for onprem manual (non-sudo).
         NodeAgent nodeAgent = getNodeAgentClient().getAndUpgradeOrThrow(instanceData.ip);
-        nodeAgentClient.addNodeAgentClientParams(nodeAgent, commandArgs, redactedVals);
+        nodeAgentClient.addNodeAgentClientParams(nodeAgent, commandArgs, envVars);
       }
     }
     commandArgs.add(nodeTaskParam.getNodeName());
@@ -1655,10 +1654,9 @@ public class NodeManager extends DevopsBase {
       Universe universe,
       NodeTaskParams nodeTaskParam,
       List<String> commandArgs,
-      Map<String, String> redactedVals) {
+      Map<String, String> envVars) {
     String nodeIp = null;
     Provider provider = nodeTaskParam.getProvider();
-    UserIntent userIntent = getUserIntentFromParams(universe, nodeTaskParam);
     if (!NodeAgentClient.isCloudTypeSupported(provider.getCloudCode())) {
       log.trace("Skipping node agent command args for {} provider", provider.getCloudCode());
       return;
@@ -1686,7 +1684,7 @@ public class NodeManager extends DevopsBase {
               nodeAgent -> {
                 commandArgs.add("--connection_type");
                 commandArgs.add("node_agent_rpc");
-                getNodeAgentClient().addNodeAgentClientParams(nodeAgent, commandArgs, redactedVals);
+                getNodeAgentClient().addNodeAgentClientParams(nodeAgent, commandArgs, envVars);
               });
     }
   }
@@ -1732,7 +1730,8 @@ public class NodeManager extends DevopsBase {
     List<String> commandArgs = new ArrayList<>();
     UserIntent userIntent = getUserIntentFromParams(nodeTaskParam);
     ImageBundle.NodeProperties toOverwriteNodeProperties = null;
-    UUID imageBundleUUID = getImageBundleUUID(arch, nodeTaskParam, userIntent);
+    UUID imageBundleUUID =
+        Util.retreiveImageBundleUUID(arch, userIntent, nodeTaskParam.getProvider());
     if (imageBundleUUID != null) {
       Region region = nodeTaskParam.getRegion();
       toOverwriteNodeProperties =
@@ -2252,12 +2251,11 @@ public class NodeManager extends DevopsBase {
           }
           if (taskParam.shouldCheckVolumeAttached()) {
             NodeDetails node = universe.getNode(taskParam.nodeName);
-            UniverseDefinitionTaskParams.Cluster cluster = universe.getCluster(node.placementUuid);
             DeviceInfo deviceInfo = null;
             if (node != null
-                && cluster != null
+                && userIntent != null
                 && provider.getCloudCode() != Common.CloudType.onprem
-                && (deviceInfo = cluster.userIntent.evaluateDeviceInfoForNode(node)) != null) {
+                && (deviceInfo = userIntent.evaluateDeviceInfoForNode(node)) != null) {
               commandArgs.add("--num_volumes");
               commandArgs.add(String.valueOf(deviceInfo.numVolumes));
             }
@@ -2548,7 +2546,8 @@ public class NodeManager extends DevopsBase {
       default:
         break;
     }
-    addNodeAgentCommandArgs(universe, nodeTaskParam, commandArgs, redactedVals);
+    Map<String, String> envVars = new HashMap<>(getFaultInjectionEnvVars(provider));
+    addNodeAgentCommandArgs(universe, nodeTaskParam, commandArgs, envVars);
     addCustomTmpDirectoryCommandArgs(universe, nodeTaskParam, commandArgs);
     if (provider.getCloudCode() == CloudType.local) {
       if (sensitiveData.containsKey("--gflags")) {
@@ -2563,8 +2562,6 @@ public class NodeManager extends DevopsBase {
     }
     commandArgs.add(nodeTaskParam.nodeName);
     try {
-      Map<String, String> envVars =
-          ImmutableMap.<String, String>builder().putAll(getFaultInjectionEnvVars(provider)).build();
       return execCommand(
           DevopsCommand.builder()
               .regionUUID(nodeTaskParam.getRegion().getUuid())
@@ -2585,30 +2582,6 @@ public class NodeManager extends DevopsBase {
         }
       }
     }
-  }
-
-  /**
-   * Get current image bundle UUID. Checking these in order: 1) provided in params 2) used in
-   * userIntent 3) get default bundle for provider
-   *
-   * @param arch
-   * @param nodeTaskParam
-   * @param userIntent
-   * @return
-   */
-  private UUID getImageBundleUUID(
-      Architecture arch, NodeTaskParams nodeTaskParam, UserIntent userIntent) {
-    UUID imageBundleUUID = null;
-    if (nodeTaskParam instanceof AnsibleCreateServer.Params) {
-      imageBundleUUID = ((AnsibleCreateServer.Params) nodeTaskParam).imageBundleUUID;
-    }
-    if (nodeTaskParam instanceof AnsibleSetupServer.Params) {
-      imageBundleUUID = ((AnsibleSetupServer.Params) nodeTaskParam).imageBundleUUID;
-    }
-    if (imageBundleUUID == null) {
-      imageBundleUUID = Util.retreiveImageBundleUUID(arch, userIntent, nodeTaskParam.getProvider());
-    }
-    return imageBundleUUID;
   }
 
   private void appendCertPathsToCheck(List<String> commandArgs, UUID rootCA, boolean isClient) {
@@ -2932,54 +2905,7 @@ public class NodeManager extends DevopsBase {
                   NodeAgent.maybeGetByIp(nodeDetails.cloudInfo.private_ip).orElse(null))
               .toAbsolutePath()
               .toString());
-
-      for (UUID exporterUUID : OtelCollectorUtil.getActiveExporterUuids(telemetryConfig)) {
-        addOtelColArgsForExporters(
-            commandArgs, exporterUUID, taskParams.getUniverseUUID(), taskParams.nodeUuid);
-      }
-    }
-  }
-
-  private void addAwsCredentialsToCommandArgs(
-      String accessKey, String secretKey, List<String> commandArgs) {
-    if (StringUtils.isNotEmpty(accessKey)) {
-      commandArgs.add("--otel_col_aws_access_key");
-      commandArgs.add(accessKey);
-    }
-    if (StringUtils.isNotEmpty(secretKey)) {
-      commandArgs.add("--otel_col_aws_secret_key");
-      commandArgs.add(secretKey);
-    }
-  }
-
-  private void addOtelColArgsForExporters(
-      List<String> commandArgs, UUID exporterUUID, UUID universeUUID, UUID nodeUUID) {
-    TelemetryProvider telemetryProvider = telemetryProviderService.get(exporterUUID);
-    switch (telemetryProvider.getConfig().getType()) {
-      case AWS_CLOUDWATCH -> {
-        AWSCloudWatchConfig awsCloudWatchConfig =
-            (AWSCloudWatchConfig) telemetryProvider.getConfig();
-        addAwsCredentialsToCommandArgs(
-            awsCloudWatchConfig.getAccessKey(), awsCloudWatchConfig.getSecretKey(), commandArgs);
-      }
-      case S3 -> {
-        S3Config s3Config = (S3Config) telemetryProvider.getConfig();
-        addAwsCredentialsToCommandArgs(
-            s3Config.getAccessKey(), s3Config.getSecretKey(), commandArgs);
-      }
-      case GCP_CLOUD_MONITORING -> {
-        GCPCloudMonitoringConfig gcpCloudMonitoringConfig =
-            (GCPCloudMonitoringConfig) telemetryProvider.getConfig();
-        if (gcpCloudMonitoringConfig.getGcmCredentials() != null) {
-          Path path =
-              fileHelperService.createTempFile(
-                  "otel_collector_gcp_creds_" + universeUUID + "_" + nodeUUID, ".json");
-          String filePath = path.toAbsolutePath().toString();
-          FileUtils.writeJsonFile(filePath, gcpCloudMonitoringConfig.getGcmCredentials());
-          commandArgs.add("--otel_col_gcp_creds_file");
-          commandArgs.add(filePath);
-        }
-      }
+      // No credentials here: node-agent gets them over RPC, and this command line is logged.
     }
   }
 

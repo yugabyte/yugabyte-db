@@ -306,6 +306,7 @@ YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, GetCDCStream);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, ListCDCStreams);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, UpdateCDCStream);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, RemoveTablesFromCDCSDKStream);
+YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, AlterPublicationAddTables);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, IsObjectPartOfXRepl);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, IsNamespacePartOfCDCSDK);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, IsBootstrapRequired);
@@ -1622,7 +1623,7 @@ Status CreateTableInfoFromTableSchemaResp(const GetTableSchemaResponsePB& resp, 
   info->table_type = VERIFY_RESULT(PBToClientTableType(resp.table_type()));
   info->index_map.FromPB(resp.indexes());
   if (resp.has_index_info()) {
-    info->index_info.emplace(resp.index_info());
+    info->index_info.emplace(resp.index_info(), HybridTime::kInvalid);
   }
   if (resp.has_replication_info()) {
     info->replication_info.emplace(resp.replication_info());
@@ -2522,6 +2523,12 @@ class AcquireObjectLocksGlobalRpc
     return true;
   }
 
+  // The master acquires the lock on all tservers, which includes waiting for conflicting locks to
+  // be released. ASH has no visibility into the master, so attribute the whole wait to a lock wait.
+  ash::WaitStateCode WaitingOnMasterCode() const override {
+    return ash::WaitStateCode::kObjectLock_WaitOnMaster;
+  }
+
   void CallRemoteMethod() override {
     VLOG(2) << "Calling AcquireObjectLocksGlobal with request: " << req_.DebugString();
     master_ddl_proxy()->AcquireObjectLocksGlobalAsync(
@@ -3279,12 +3286,16 @@ Result<TableSizeInfo> YBClient::Data::GetTableDiskSize(
 }
 
 Status YBClient::Data::ReportYsqlDdlTxnStatus(
-    const TransactionMetadata& txn, bool is_committed, const CoarseTimePoint& deadline) {
+    const TransactionMetadata& txn, bool is_committed, HybridTime propagated_hybrid_time,
+    const CoarseTimePoint& deadline) {
   master::ReportYsqlDdlTxnStatusRequestPB req;
   master::ReportYsqlDdlTxnStatusResponsePB resp;
 
   req.set_transaction_id(txn.transaction_id.data(), txn.transaction_id.size());
   req.set_is_committed(is_committed);
+  if (propagated_hybrid_time.is_valid()) {
+    req.set_propagated_hybrid_time(propagated_hybrid_time.ToUint64());
+  }
   RETURN_NOT_OK(SyncLeaderMasterRpc(
       deadline, req, &resp, "ReportYsqlDdlTxnStatus",
       &master::MasterDdlProxy::ReportYsqlDdlTxnStatusAsync));

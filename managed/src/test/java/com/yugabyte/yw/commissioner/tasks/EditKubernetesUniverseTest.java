@@ -41,6 +41,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.net.HostAndPort;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.ITask;
@@ -90,6 +91,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import javax.annotation.Nullable;
@@ -552,7 +554,8 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
             expectedOverrideFile.capture(),
-            isNull());
+            isNull(),
+            eq(true));
     verify(mockKubernetesManager, times(3))
         .getPodInfos(
             expectedConfig.capture(), expectedNodePrefix.capture(), expectedNamespace.capture());
@@ -637,7 +640,8 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
             expectedOverrideFile.capture(),
-            isNull());
+            isNull(),
+            eq(true));
     verify(mockKubernetesManager, times(2))
         .getPodInfos(
             expectedConfig.capture(), expectedNodePrefix.capture(), expectedNamespace.capture());
@@ -728,7 +732,8 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
             expectedOverrideFile.capture(),
-            isNull());
+            isNull(),
+            eq(true));
     verify(mockKubernetesManager, times(3))
         .getPodObject(
             expectedConfig.capture(), expectedNodePrefix.capture(), expectedPodName.capture());
@@ -829,7 +834,14 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     ArgumentCaptor<String> overrideFile = ArgumentCaptor.forClass(String.class);
     verify(mockKubernetesManager, times(times))
         .helmUpgrade(
-            any(), any(), any(), releaseName.capture(), any(), overrideFile.capture(), isNull());
+            any(),
+            any(),
+            any(),
+            releaseName.capture(),
+            any(),
+            overrideFile.capture(),
+            isNull(),
+            eq(true));
     Map<String, String> result = new HashMap<>();
     for (int i = 0; i < times; i++) {
       result.put(releaseName.getAllValues().get(i), overrideFile.getAllValues().get(i));
@@ -891,7 +903,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     // The tserver roll applies the new setting; no separate upgrade is added.
     ArgumentCaptor<String> overrideFile = ArgumentCaptor.forClass(String.class);
     verify(mockKubernetesManager, times(3))
-        .helmUpgrade(any(), any(), any(), any(), any(), overrideFile.capture(), isNull());
+        .helmUpgrade(any(), any(), any(), any(), any(), overrideFile.capture(), isNull(), eq(true));
     for (String file : overrideFile.getAllValues()) {
       assertEquals(true, readEnableLoadBalancer(file));
     }
@@ -964,6 +976,38 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
             () -> commissioner.submit(TaskType.EditKubernetesUniverse, taskParams));
     assertEquals(BAD_REQUEST, e.getHttpStatus());
     assertThat(e.getMessage(), containsString("expose service setting follows the primary"));
+  }
+
+  @Test
+  public void testAzOverridesChangeRejectedWithoutTheirSecrets() {
+    setupUniverseSingleAZ(/* Create Masters */ true);
+    String stored = "gflags:\n  tserver:\n    ycql_ldap_bind_passwd: dummy-stored-pass\n";
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u ->
+                u.getUniverseDetails().getPrimaryCluster().userIntent.azOverrides =
+                    new HashMap<>(Map.of("az-1", stored)));
+
+    Cluster primary = defaultUniverse.getUniverseDetails().getPrimaryCluster();
+    primary.userIntent.azOverrides =
+        new HashMap<>(Map.of("az-1", stored.replace("dummy-stored-pass", "dummy-new-pass")));
+    UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    taskParams.expectedUniverseVersion = -1;
+    taskParams.nodeDetailsSet = defaultUniverse.getUniverseDetails().nodeDetailsSet;
+    taskParams.clusters = new ArrayList<>(Collections.singletonList(primary));
+    taskParams.nodePrefix = NODE_PREFIX;
+
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class,
+            () -> commissioner.submit(TaskType.EditKubernetesUniverse, taskParams));
+    assertEquals(BAD_REQUEST, e.getHttpStatus());
+    String redacted = "gflags:\n  tserver:\n    ycql_ldap_bind_passwd: REDACTED\n";
+    assertThat(
+        e.getMessage(),
+        containsString("previous overrides: " + redacted + ", new overrides: " + redacted));
   }
 
   //   @Test
@@ -1525,7 +1569,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     // checkpoint). The freeze already captured the delta with rollbackSafe=true.
     doThrow(new RuntimeException("helm boom"))
         .when(mockKubernetesManager)
-        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull());
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull(), eq(true));
 
     UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
     taskParams.setUniverseUUID(universe.getUniverseUUID());
@@ -1559,7 +1603,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     // Scale-back-down rollback: helm succeeds, pods report the restored pre-edit set.
     doNothing()
         .when(mockKubernetesManager)
-        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull());
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull(), eq(true));
     when(mockKubernetesManager.getPodInfos(any(), any(), any()))
         .thenReturn(rollbackPods(tserversBefore));
 
@@ -1595,7 +1639,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
 
     // A scale-down helm upgrade was issued to shrink the StatefulSet back to the pre-edit size.
     verify(mockKubernetesManager, atLeastOnce())
-        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull());
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull(), eq(true));
 
     List<KubernetesCommandExecutor.Params> helmUpgrades =
         rollbackInfo.getSubTasks().stream()
@@ -1669,7 +1713,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
       // The pod roll is the first helm upgrade, and it runs after MarkRollbackUnsafe.
       doThrow(new RuntimeException("helm boom"))
           .when(mockKubernetesManager)
-          .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull());
+          .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull(), eq(true));
       TaskInfo firstEdit = waitForTask(submitTserverMemoryEdit(1.0));
       assertEquals(describeFailure(firstEdit), Failure, firstEdit.getTaskState());
     } else {
@@ -1897,12 +1941,12 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     when(mockKubernetesManager.getPodInfos(any(), any(), any())).thenReturn(rollbackPods(3));
     doThrow(new RuntimeException("helm boom"))
         .when(mockKubernetesManager)
-        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull());
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull(), eq(true));
     TaskInfo failedEdit =
         waitForTask(commissioner.submit(TaskType.EditKubernetesUniverse, taskParams));
     assertEquals(describeFailure(failedEdit), Failure, failedEdit.getTaskState());
     verify(mockKubernetesManager, atLeastOnce())
-        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull());
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull(), eq(true));
     return failedEdit;
   }
 
@@ -1910,7 +1954,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
   private void rollBackReadReplicaOnlyEdit(TaskInfo failedEdit) throws InterruptedException {
     doNothing()
         .when(mockKubernetesManager)
-        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull());
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull(), eq(true));
     // The rollback waits for the pre-edit pod count of each cluster: the primary's masters and
     // tservers, and the read replica's single tserver (its helm release name ends in "-rr").
     when(mockKubernetesManager.getPodInfos(any(), any(), any()))
@@ -1925,6 +1969,10 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
 
     universe = Universe.getOrBadRequest(universe.getUniverseUUID());
     assertEquals(1, universe.getUniverseDetails().getReadOnlyClusters().get(0).userIntent.numNodes);
+    // Code that reads clusters.get(0) as the primary must still get the primary.
+    assertEquals(
+        UniverseDefinitionTaskParams.ClusterType.PRIMARY,
+        universe.getUniverseDetails().clusters.get(0).clusterType);
     assertTrue(universe.getUniverseDetails().updateSucceeded);
     assertNull(universe.getUniverseDetails().placementModificationTaskUuid);
     assertNull(universe.getStateTransitionDetails());
@@ -1938,9 +1986,33 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     StateTransitionDetails details = universe.getStateTransitionDetails();
     assertNotNull(details);
     assertTrue(details.isRollbackSafe());
-    // The primary is not edited, so the checkpoint keeps it as part of the target.
-    assertNotNull(details.getTargetUniverseDetails().getPrimaryCluster());
+    // The primary is not edited, so the checkpoint keeps it as part of the target, first.
+    assertEquals(
+        UniverseDefinitionTaskParams.ClusterType.PRIMARY,
+        details.getTargetUniverseDetails().clusters.get(0).clusterType);
     assertTrue(commissioner.canTaskRollbackDetailed(failedEdit));
+
+    rollBackReadReplicaOnlyEdit(failedEdit);
+  }
+
+  @Test
+  public void testRollbackEditKubernetesUniverseOfReadReplicaOnlyEditWithPrimaryLastCheckpoint()
+      throws InterruptedException {
+    TaskInfo failedEdit = failReadReplicaOnlyEdit();
+    Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    // A checkpoint whose target lists the primary after the read replica, as an older build wrote
+    // it. The rollback must still restore the primary first.
+    StateTransitionDetails details = universe.getStateTransitionDetails();
+    UniverseDefinitionTaskParams target = details.getTargetUniverseDetails();
+    target.clusters.sort(
+        Comparator.comparing(
+            c -> c.clusterType == UniverseDefinitionTaskParams.ClusterType.PRIMARY));
+    JsonNode primaryLastDelta =
+        DeltaEvaluator.buildDeltaJsonTree(
+            details.getBeforeUniverseDetails(), target, new NodeDetailsArrayComparator());
+    Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> u.setStateTransitionDetails(new StateTransitionDetails(true, primaryLastDelta)));
 
     rollBackReadReplicaOnlyEdit(failedEdit);
   }
@@ -2004,11 +2076,11 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     // Fail the edit when the new zone's pods start, before the MarkRollbackUnsafe checkpoint.
     doThrow(new RuntimeException("helm boom"))
         .when(mockKubernetesManager)
-        .helmInstall(any(), any(), any(), any(), any(), any(), any());
+        .helmInstall(any(), any(), any(), any(), any(), any(), any(), isNull(), eq(true));
     TaskInfo failedEdit = submitTask(taskParams, newUserIntent, pi);
     assertEquals(describeFailure(failedEdit), Failure, failedEdit.getTaskState());
     verify(mockKubernetesManager, atLeastOnce())
-        .helmInstall(any(), any(), any(), any(), any(), any(), any());
+        .helmInstall(any(), any(), any(), any(), any(), any(), any(), isNull(), eq(true));
     universe = Universe.getOrBadRequest(universe.getUniverseUUID());
     assertTrue(universe.getStateTransitionDetails().isRollbackSafe());
     assertTrue(commissioner.canTaskRollbackDetailed(failedEdit));
@@ -2238,5 +2310,99 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     TaskInfo taskInfo = queueAndAbortEdit(taskParams);
 
     assertTrue(readReplicaHelmUpgrades(taskInfo).isEmpty());
+  }
+
+  // The tests below check the plan an edit builds rather than its execution. Every subtask is saved
+  // with its params when the plan is built, so failing the first helm call leaves the whole plan
+  // to inspect: what each helm call renders.
+
+  private static final String FULL_MOVE_VERSION = "2026.1.0.0-b1";
+
+  /** RF3 universe with one master and one tserver in each of az-1..az-3. */
+  private void setupMasterMoveUniverse(String ybSoftwareVersion) {
+    setupUniverseMultiAZ(/* setMasters */ true, 3);
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u ->
+                u.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion =
+                    ybSoftwareVersion);
+    factory.globalRuntimeConf().setValue("yb.task.enable_edit_auto_rollback", "false");
+    factory.globalRuntimeConf().setValue("yb.checks.leaderless_tablets.enabled", "false");
+    factory
+        .forUniverse(defaultUniverse)
+        .setValue("yb.checks.node_disk_size.target_usage_percentage", "0");
+    when(mockKubernetesManager.getStorageClass(any(), any())).thenReturn(mock(StorageClass.class));
+    doThrow(new RuntimeException("stop after planning"))
+        .when(mockKubernetesManager)
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), any(), eq(true));
+  }
+
+  private UniverseDefinitionTaskParams.UserIntent currentIntent() {
+    return defaultUniverse.getUniverseDetails().getPrimaryCluster().userIntent.clone();
+  }
+
+  private PlacementInfo currentPlacement() {
+    return defaultUniverse.getUniverseDetails().getPrimaryCluster().placementInfo;
+  }
+
+  /** Submits the edit, which fails at its first helm call once its plan is saved. */
+  private TaskInfo submitEdit(
+      UniverseDefinitionTaskParams.UserIntent userIntent, PlacementInfo pi) {
+    UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    taskParams.expectedUniverseVersion = -1;
+    taskParams.nodeDetailsSet = defaultUniverse.getUniverseDetails().nodeDetailsSet;
+    TaskInfo taskInfo = submitTask(taskParams, userIntent, pi);
+    assertEquals(Failure, taskInfo.getTaskState());
+    return taskInfo;
+  }
+
+  /** Subtasks of the edit in plan order. */
+  private static List<TaskInfo> plan(TaskInfo taskInfo) {
+    return taskInfo.getSubTasks().stream()
+        .sorted(Comparator.comparingInt(TaskInfo::getPosition))
+        .collect(Collectors.toList());
+  }
+
+  private List<TaskInfo> planEdit(
+      UniverseDefinitionTaskParams.UserIntent userIntent, PlacementInfo pi) {
+    return plan(submitEdit(userIntent, pi));
+  }
+
+  private static List<TaskInfo> subtasks(
+      List<TaskInfo> plan, TaskType type, Predicate<JsonNode> paramsFilter) {
+    return plan.stream()
+        .filter(t -> t.getTaskType() == type && paramsFilter.test(t.getTaskParams()))
+        .collect(Collectors.toList());
+  }
+
+  @Test
+  public void testMasterFullMoveKeepsYbcEnabled() {
+    setupMasterMoveUniverse(FULL_MOVE_VERSION);
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              u.getUniverseDetails().setYbcInstalled(true);
+              u.getUniverseDetails().getPrimaryCluster().userIntent.setUseYbdbInbuiltYbc(true);
+            });
+    UniverseDefinitionTaskParams.UserIntent newIntent = currentIntent();
+    newIntent.ybSoftwareVersion = FULL_MOVE_VERSION;
+    TestUtils.updateDeviceInfo(newIntent, ServerType.MASTER, d -> d.storageClass = "fast");
+    PlacementInfo pi = currentPlacement();
+    pi.azStream().forEach(az -> az.masterStsIndex = 1);
+
+    List<TaskInfo> helm =
+        subtasks(
+            planEdit(newIntent, pi),
+            TaskType.KubernetesCommandExecutor,
+            p ->
+                ImmutableSet.of("HELM_INSTALL", "HELM_UPGRADE")
+                    .contains(p.path("commandType").asText()));
+    assertFalse(helm.isEmpty());
+    for (TaskInfo t : helm) {
+      assertTrue(t.getTaskParams().path("enableYbc").asBoolean());
+    }
   }
 }

@@ -87,6 +87,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -218,6 +219,8 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
 
   public static class Params extends UniverseTaskParams {
     public UUID providerUUID;
+    // False makes helm install and upgrade return without waiting for every pod to be Ready.
+    public boolean waitForReady = true;
     public String universeName;
     // universe details from user task params used to generate helm overrides
     public UniverseDefinitionTaskParams universeDetails;
@@ -280,7 +283,7 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     // Telemetry export state to render into the otel collector overrides, populated via
     // KubernetesTaskBase.getDesiredTelemetryConfig: the persisted export_telemetry_config row for
     // regular helm flows, or the desired state while the export-telemetry configure task runs.
-    // When null (no persisted row yet), helm overrides fall back to the userIntent copies.
+    // When null (no persisted row yet), helm overrides render no telemetry export.
     public TelemetryConfig telemetryConfig = null;
     // Only set false for create universe case initially
     public boolean masterJoinExistingCluster = true;
@@ -423,20 +426,27 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     // TODO: add checks for the shell process handler return values.
     switch (taskParams().commandType) {
       case CREATE_NAMESPACE:
-        kubernetesManagerFactory.getManager().createNamespace(config, taskParams().namespace);
+        kubernetesManagerFactory
+            .getManager()
+            .createNamespace(config, taskParams().namespace, getHelmCommonLabels());
         break;
       case APPLY_SECRET:
         String pullSecret = this.getPullSecret();
         if (pullSecret != null) {
           kubernetesManagerFactory
               .getManager()
-              .applySecret(config, taskParams().namespace, pullSecret);
+              .applySecret(config, taskParams().namespace, pullSecret, getHelmCommonLabels());
         } else {
           log.debug("Pull secret is missing, skipping the pull secret creation.");
         }
         break;
       case HELM_INSTALL:
         overridesFile = this.generateHelmOverride();
+        if (!taskParams().waitForReady) {
+          log.info(
+              "Installing release {} without waiting for its pods to be Ready",
+              taskParams().helmReleaseName);
+        }
         kubernetesManagerFactory
             .getManager()
             .helmInstall(
@@ -446,7 +456,9 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
                 taskParams().providerUUID,
                 taskParams().helmReleaseName,
                 taskParams().namespace,
-                overridesFile);
+                overridesFile,
+                null /* postRendererPath */,
+                taskParams().waitForReady);
         break;
       case HELM_UPGRADE:
         handleHelmUpgradeAutoRecovery();
@@ -454,6 +466,11 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         // Only required for specific upgrade rollback task
         PgDataOwnershipPostRenderer.PostRenderer postRenderer =
             maybeCreatePgDataOwnershipPostRenderer(overridesFile);
+        if (!taskParams().waitForReady) {
+          log.info(
+              "Upgrading release {} without waiting for its pods to be Ready",
+              taskParams().helmReleaseName);
+        }
         try {
           kubernetesManagerFactory
               .getManager()
@@ -464,7 +481,8 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
                   taskParams().helmReleaseName,
                   taskParams().namespace,
                   overridesFile,
-                  postRenderer != null ? postRenderer.getScriptPath() : null);
+                  postRenderer != null ? postRenderer.getScriptPath() : null,
+                  taskParams().waitForReady);
         } finally {
           if (postRenderer != null) {
             postRenderer.cleanup();
@@ -839,6 +857,19 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
           universe.setUniverseDetails(universeDetails);
         };
     saveUniverseDetails(updater);
+  }
+
+  // The labels for the namespace and pull secret. placementInfo holds every AZ that deploys into
+  // the namespace; subtasks queued before it was set have none, and get no labels.
+  private Map<String, String> getHelmCommonLabels() {
+    if (taskParams().placementInfo == null) {
+      return Collections.emptyMap();
+    }
+    Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
+    return KubernetesUtil.getHelmCommonLabels(
+        universe.getUniverseDetails().getPrimaryCluster().userIntent,
+        universe.getConfig(),
+        taskParams().placementInfo.azStream().map(az -> az.uuid).collect(Collectors.toList()));
   }
 
   private String getPullSecret() {
@@ -1522,17 +1553,12 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
       // Only audit/query logging contribute PostgreSQL settings; don't touch the gflag for
       // metrics-only or log-only (master/tserver glog) configs.
       if (telemetryConfig.requiresYsqlPgConfCsv()) {
-        String combinedPGConfCSV =
-            GFlagsUtil.mergeCSVs(
-                tserverGFlags.getOrDefault(GFlagsUtil.YSQL_PG_CONF_CSV, ""),
-                GFlagsUtil.getYsqlPgConfCsv(telemetryConfig.getAuditLogConfig()),
-                true);
-        combinedPGConfCSV =
-            GFlagsUtil.mergeCSVs(
-                combinedPGConfCSV,
-                GFlagsUtil.getYsqlPgConfCsv(telemetryConfig.getQueryLogConfig()),
-                true);
-        tserverGFlags.put(GFlagsUtil.YSQL_PG_CONF_CSV, combinedPGConfCSV);
+        tserverGFlags.put(
+            GFlagsUtil.YSQL_PG_CONF_CSV,
+            GFlagsUtil.overrideWithTelemetryYsqlPgConfCsv(
+                tserverGFlags.get(GFlagsUtil.YSQL_PG_CONF_CSV),
+                GFlagsUtil.getYsqlPgConfCsv(
+                    telemetryConfig.getAuditLogConfig(), telemetryConfig.getQueryLogConfig())));
       }
       String logLinePrefix =
           GFlagsUtil.getLogLinePrefix(
@@ -1698,14 +1724,11 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         .universeConfig
         .getOrDefault(Universe.LABEL_K8S_RESOURCES, "false")
         .equals("true")) {
-      String sanitizedUniverseName =
-          Util.sanitizeKubernetesNamespace(
-              taskParams().universeDetails.getPrimaryCluster().userIntent.universeName, 0);
-      Map<String, String> labels = new HashMap<>();
-      labels.put("yugabyte.io/universe-name", sanitizedUniverseName);
-      labels.put("app.kubernetes.io/part-of", sanitizedUniverseName);
-      labels.put("yugabyte.io/zone", placementZone);
-      overrides.put("commonLabels", labels);
+      overrides.put(
+          "commonLabels",
+          KubernetesUtil.getUniverseResourceLabels(
+              taskParams().universeDetails.getPrimaryCluster().userIntent.universeName,
+              placementZone));
     }
 
     // Conditionally enable yugabyteDUI if running in community mode.
@@ -1763,12 +1786,8 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         HelmUtils.mergeYaml(overrides, azOverrides);
       }
     } catch (IOException e) {
-      log.error(
-          String.format(
-              "Error in writing overrides map to string or string to map: "
-                  + "universe overrides: %s, azOverrides: %s",
-              taskParams().universeOverrides, taskParams().azOverrides),
-          e);
+      // The overrides can hold secrets, so they are not logged.
+      log.error("Error in writing overrides map to string or string to map", e);
       throw new RuntimeException("Error in writing overrides map to string.");
     }
     // The provider, universe and AZ overrides were merged over the generated gflags, so they can
@@ -1798,14 +1817,20 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         ((Map<String, Object>) serverGFlags).put(GFlagsUtil.USE_CLIENT_CERTIFICATES, "false");
       }
     }
-    // Done after all overrides, so none can turn the sidecar on or off or move its port.
+    // Done after all overrides, so none can turn the sidecar or its TLS on or off or move its port.
+    Map<String, Object> nodeExporter = getOrCreateMap(overrides, "nodeExporter");
     if (KubernetesUtil.isNodeExporterSidecarEnabled(
         taskParams().ybSoftwareVersion, universeFromDB, confGetter)) {
-      Map<String, Object> nodeExporter = getOrCreateMap(overrides, "nodeExporter");
       nodeExporter.put("enabled", true);
       nodeExporter.put("port", universeFromDBParams.communicationPorts.nodeExporterPort);
+      getOrCreateMap(nodeExporter, "tls")
+          .put(
+              "enabled",
+              KubernetesUtil.isNodeExporterSidecarTlsEnabled(
+                  taskParams().ybSoftwareVersion, universeFromDB, confGetter));
     } else {
-      getOrCreateMap(overrides, "nodeExporter").put("enabled", false);
+      nodeExporter.put("enabled", false);
+      getOrCreateMap(nodeExporter, "tls").put("enabled", false);
     }
 
     // For single AZ azUUID may be null, use non-null values
@@ -2144,7 +2169,8 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
       Map<String, Object> values = defaultValuesYaml.load(defaultValuesStr);
       // apply overrides on the helm chart default values
       HelmUtils.mergeYaml(values, overrides);
-      log.trace("Running validations on merged yaml: {}", values);
+      // The values hold the gflags, overrides and TLS keys, so they are not logged.
+      log.trace("Running validations on merged yaml");
       // run any validations against the final values for helm install/upgrade
       // allow K8SCertManager cert type only with override
       allowK8SCertManagerOnlyWithOverride(values);

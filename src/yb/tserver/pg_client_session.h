@@ -56,6 +56,7 @@ class PgSessionGuard;
 
 #define PG_CLIENT_SESSION_METHODS \
     (AlterDatabase) \
+    (AlterPublicationAddTables) \
     (AlterTable) \
     (BackfillIndex) \
     (StartTableBackfill) \
@@ -69,6 +70,7 @@ class PgSessionGuard;
     (DropTablegroup) \
     (FetchData) \
     (RollbackToSubTransaction) \
+    (RestartTransactionForRetry) \
     (TruncateTable) \
     (WaitForBackendsCatalogVersion) \
     (AcquireAdvisoryLock) \

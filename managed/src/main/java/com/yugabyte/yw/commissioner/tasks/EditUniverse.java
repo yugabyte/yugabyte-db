@@ -263,8 +263,13 @@ public class EditUniverse extends EditUniverseTaskBase {
       // mixed state.
       if (isUniverseFederationConfigured()) {
         for (Cluster cluster : taskParams().clusters) {
+          // The nodes this edit removes are gone from the universe by the time this runs.
           createConfigureCloudFederationTasks(
-              cluster.userIntent, taskParams().getNodesInCluster(cluster.uuid), true);
+              cluster.userIntent,
+              taskParams().getNodesInCluster(cluster.uuid).stream()
+                  .filter(n -> n.state != NodeDetails.NodeState.ToBeRemoved)
+                  .collect(Collectors.toList()),
+              true);
         }
       }
 

@@ -28,11 +28,11 @@
 #include "access/htup_details.h"
 #include "access/sysattr.h"
 #include "access/xact.h"
-#include "access/yb_scan_plan.h"
 #include "access/yb_target.h"
 #include "catalog/catalog.h"
 #include "catalog/heap.h"
 #include "catalog/indexing.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_attribute.h"
 #include "catalog/pg_auth_members_d.h"
 #include "catalog/pg_authid_d.h"
@@ -119,11 +119,25 @@ YbIsSingleRowModifyTxnPlanned(PlannedStmt *pstmt, EState *estate)
 
 	if (ActivePortal->stmts->length != 1 || !YBCIsSingleRowModify(pstmt))
 		return false;
-	if (pstmt->commandType == CMD_UPDATE)
-		return true;
 
 	ResultRelInfo *resultRelInfo =
 		(ResultRelInfo *) linitial(estate->es_opened_result_relations);
+
+	/*
+	 * For a single-row UPDATE, the planner skips scanning the row in a few
+	 * cases, including statement-level UPDATE triggers without transition
+	 * tables.  With such triggers, the UPDATE must not use the single-shard
+	 * path, which commits the write on its own: the write has to commit or
+	 * roll back with the triggers.  A partitioned table's statement triggers
+	 * are on the root, the first opened result relation.
+	 */
+	if (pstmt->commandType == CMD_UPDATE)
+	{
+		TriggerDesc *trigdesc = resultRelInfo->ri_TrigDesc;
+
+		return !(trigdesc && (trigdesc->trig_update_before_statement ||
+							  trigdesc->trig_update_after_statement));
+	}
 
 	if (!YBCIsSingleRowTxnCapableRel(resultRelInfo))
 		return false;
@@ -175,9 +189,6 @@ YBCGetYBTupleIdFromSlot(TupleTableSlot *slot)
  * Note that if the relation has a DocDB RowId attribute, this will generate a new RowId value
  * meaning the ybctid will be unique. Therefore you should only use this if the relation has
  * a primary key or you're doing an insert.
- *
- * Return 0 if a key value of a single row UPDATE or DELETE doesn't fit in its
- * column's type: it matches no row, so the caller skips the write.
  */
 Datum
 YBCComputeYBTupleIdFromSlot(Relation rel, TupleTableSlot *slot)
@@ -207,38 +218,10 @@ YBCComputeYBTupleIdFromSlot(Relation rel, TupleTableSlot *slot)
 		{
 			Oid			type_id = TupleDescAttr(slot->tts_tupleDescriptor,
 												attnum - 1)->atttypid;
-			Oid			col_type_id = TupleDescAttr(RelationGetDescr(rel),
-													attnum - 1)->atttypid;
-
-			next_attr->datum = slot_getattr(slot, attnum, &next_attr->is_null);
-
-			/*
-			 * A key value of a single row UPDATE or DELETE can be an integer
-			 * of another width than its column (yb_single_row_key_value in
-			 * createplan.c):
-			 * (1) If the column's type can hold it, bind it with the column's
-			 *     type, as YbBindColumn does for scan keys: an integer has the
-			 *     same Datum at every width.
-			 * (2) Otherwise, it matches no row: return 0.
-			 * The planner checks YbIsScanCompatible too, but a value of another
-			 * type can still get here, such as through an expression index.
-			 */
-			if (type_id != col_type_id &&
-				YbIsScanCompatible(getBaseType(col_type_id), type_id,
-								   false /* is_value_scalar */ , (Datum) 0))
-			{
-				if (!next_attr->is_null &&
-					YbIsValueOutOfRange(getBaseType(col_type_id), type_id,
-										next_attr->datum))
-				{
-					pfree(descr);
-					return (Datum) 0;
-				}
-				type_id = col_type_id;
-			}
 
 			next_attr->type_entity = YbDataTypeFromOidMod(attnum, type_id);
 			next_attr->collation_id = ybc_get_attcollation(RelationGetDescr(rel), attnum);
+			next_attr->datum = slot_getattr(slot, attnum, &next_attr->is_null);
 		}
 		else if (attnum == YBRowIdAttributeNumber)
 		{
@@ -754,7 +737,8 @@ YbIsIocPushdownCapableRel(ResultRelInfo *resultRelInfo, ModifyTable *node)
  * On that fallback path, batching and index-only reads are independent.
  */
 void
-YbInitIocStrategy(ResultRelInfo *resultRelInfo, ModifyTable *node)
+YbInitIocStrategy(ResultRelInfo *resultRelInfo, ModifyTable *node,
+				  int batch_size)
 {
 	Assert(node->operation == CMD_INSERT);
 
@@ -766,7 +750,7 @@ YbInitIocStrategy(ResultRelInfo *resultRelInfo, ModifyTable *node)
 		return;
 	}
 
-	if (YbIsInsertOnConflictReadBatchingPossible(resultRelInfo))
+	if (YbIsInsertOnConflictReadBatchingPossible(resultRelInfo, batch_size))
 		resultRelInfo->ri_ybIocBatchingPossible = true;
 
 	if (IsYBRelation(resultRelInfo->ri_RelationDesc) &&
@@ -775,12 +759,13 @@ YbInitIocStrategy(ResultRelInfo *resultRelInfo, ModifyTable *node)
 }
 
 bool
-YbIsInsertOnConflictReadBatchingPossible(ResultRelInfo *resultRelInfo)
+YbIsInsertOnConflictReadBatchingPossible(ResultRelInfo *resultRelInfo,
+										 int batch_size)
 {
 	/*
 	 * TODO(jason): figure out how to enable triggers.
 	 */
-	if (yb_insert_on_conflict_read_batch_size == 0 ||
+	if (batch_size == 0 ||
 		!IsYBRelation(resultRelInfo->ri_RelationDesc) ||
 		IsCatalogRelation(resultRelInfo->ri_RelationDesc) ||
 		(resultRelInfo->ri_TrigDesc &&
@@ -1037,16 +1022,7 @@ YBCExecuteDelete(Relation rel,
 	if (target_tuple_fetched)
 		ybctid = YBCGetYBTupleIdFromSlot(planSlot);
 	else
-	{
 		ybctid = YBCComputeYBTupleIdFromSlot(rel, planSlot);
-
-		/* A key value too wide for its column matches no row. */
-		if (ybctid == 0)
-		{
-			YBCPgDeleteStatement(delete_stmt);
-			return false;
-		}
-	}
 
 	if (ybctid == 0)
 	{
@@ -1260,16 +1236,7 @@ YBCExecuteUpdate(ResultRelInfo *resultRelInfo,
 	if (target_tuple_fetched)
 		ybctid = YBCGetYBTupleIdFromSlot(planSlot);
 	else
-	{
 		ybctid = YBCComputeYBTupleIdFromSlot(rel, slot);
-
-		/* A key value too wide for its column matches no row. */
-		if (ybctid == 0)
-		{
-			YBCPgDeleteStatement(update_stmt);
-			return false;
-		}
-	}
 
 	if (ybctid == 0)
 		ereport(ERROR,
@@ -1800,6 +1767,33 @@ YBCRelInfoGetSecondaryIndicesCount(ResultRelInfo *resultRelInfo)
 	}
 
 	return count;
+}
+
+/*
+ * Returns whether inserting a row writes exactly one entry to each secondary
+ * index.
+ */
+bool
+YbSecondaryIndicesGetOneEntryPerRow(ResultRelInfo *resultRelInfo)
+{
+	for (int i = 0; i < resultRelInfo->ri_NumIndices; i++)
+	{
+		Relation	index = resultRelInfo->ri_IndexRelationDescs[i];
+		IndexInfo  *indexInfo = resultRelInfo->ri_IndexRelationInfo[i];
+
+		if (index->rd_index->indisprimary)
+			continue;
+
+		/*
+		 * Partial and not-yet-ready indexes skip rows, ybgin writes one entry
+		 * per key, and DocDB writes ybhnsw entries along with the row.
+		 */
+		if (indexInfo->ii_Predicate != NIL || !indexInfo->ii_ReadyForInserts ||
+			indexInfo->ii_Am != LSM_AM_OID)
+			return false;
+	}
+
+	return true;
 }
 
 /*

@@ -33,9 +33,11 @@
 #include "yb/util/math_util.h"
 #include "yb/util/monotime.h"
 #include "yb/util/strongly_typed_bool.h"
+#include "yb/util/strongly_typed_string.h"
 
 namespace yb {
 
+class AbslMutex;
 class HostPort;
 struct HostPortHash;
 
@@ -148,6 +150,13 @@ YB_STRONGLY_TYPED_BOOL(IncludeHidden);
 YB_STRONGLY_TYPED_BOOL(IncludeDeleted);
 YB_STRONGLY_TYPED_BOOL(IsSystemObject);
 
+// Whether CDC retention barrier setup sends its AlterTable RPCs through the throttler set by
+// max_concurrent_alter_table_rpcs.
+YB_STRONGLY_TYPED_BOOL(UseAlterTableThrottler);
+
+// A publication within its database, built by CdcsdkPublicationDdlStateInfo::MakeId.
+YB_STRONGLY_TYPED_STRING(CdcsdkPublicationId);
+
 
 YB_DEFINE_ENUM(CollectFlag,
     (kAddIndexes)(kIncludeParentColocatedTable)(kSucceedIfCreateInProgress)(kAddUDTypes)
@@ -185,6 +194,13 @@ using DbOidVersionToMessageListMap = std::map<std::pair<uint32_t, uint64_t>,
 using RelIdToAttributesMap = std::unordered_map<uint32_t, std::vector<PgAttributePB>>;
 using RelTypeOIDMap = std::unordered_map<uint32_t, uint32_t>;
 class CatalogManager;
+
+// Lock type of CatalogManager::mutex_ and PermissionsManager::mutex_.
+//
+// A blocking lock, not rw_spinlock: rw_spinlock waiters poll every microsecond (nanosleep) and
+// never block. When thousands of RPC threads queue behind a long shared holder, such as a backup
+// repack, the polling uses most of the CPU, which slows the holder and lengthens the stall.
+using CatalogManagerMutexType = AbslMutex;
 
 } // namespace master
 } // namespace yb

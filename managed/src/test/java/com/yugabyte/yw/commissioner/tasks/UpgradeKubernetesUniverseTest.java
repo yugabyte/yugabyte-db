@@ -294,8 +294,10 @@ public class UpgradeKubernetesUniverseTest extends CommissionerBaseTest {
           TaskType.WaitStartingFromTime,
           TaskType.CheckFollowerLag,
           TaskType.LoadBalancerStateChange,
+          TaskType.UpdateUniverseFields,
           TaskType.RunYsqlUpgrade,
           TaskType.UpdateSoftwareVersion,
+          TaskType.SwamperTargetsFileUpdate,
           TaskType.UniverseUpdateSucceeded);
 
   private static final List<TaskType> KUBERNETES_UPGRADE_GFLAG_TASKS =
@@ -351,6 +353,8 @@ public class UpgradeKubernetesUniverseTest extends CommissionerBaseTest {
           TaskType.WaitStartingFromTime,
           TaskType.CheckFollowerLag,
           TaskType.LoadBalancerStateChange,
+          TaskType.UpdateUniverseFields,
+          TaskType.SwamperTargetsFileUpdate,
           TaskType.UniverseUpdateSucceeded);
 
   private static List<JsonNode> createUpgradeSoftwareResult(boolean isSingleAZ) {
@@ -447,6 +451,8 @@ public class UpgradeKubernetesUniverseTest extends CommissionerBaseTest {
         Json.toJson(ImmutableMap.of()),
         Json.toJson(ImmutableMap.of()),
         Json.toJson(ImmutableMap.of()),
+        Json.toJson(ImmutableMap.of()),
+        Json.toJson(ImmutableMap.of()),
         Json.toJson(ImmutableMap.of()));
   }
 
@@ -529,6 +535,8 @@ public class UpgradeKubernetesUniverseTest extends CommissionerBaseTest {
         Json.toJson(ImmutableMap.of()),
         Json.toJson(ImmutableMap.of()),
         Json.toJson(ImmutableMap.of()),
+        Json.toJson(ImmutableMap.of()),
+        Json.toJson(ImmutableMap.of()),
         Json.toJson(ImmutableMap.of()));
   }
 
@@ -603,7 +611,8 @@ public class UpgradeKubernetesUniverseTest extends CommissionerBaseTest {
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
             expectedOverrideFile.capture(),
-            isNull());
+            isNull(),
+            eq(true));
     verify(mockKubernetesManager, times(6))
         .getPodObject(
             expectedConfig.capture(), expectedNodePrefix.capture(), expectedPodName.capture());
@@ -650,7 +659,8 @@ public class UpgradeKubernetesUniverseTest extends CommissionerBaseTest {
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
             expectedOverrideFile.capture(),
-            isNull());
+            isNull(),
+            eq(true));
     verify(mockKubernetesManager, times(6))
         .getPodObject(
             expectedConfig.capture(), expectedNodePrefix.capture(), expectedPodName.capture());
@@ -696,7 +706,8 @@ public class UpgradeKubernetesUniverseTest extends CommissionerBaseTest {
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
             expectedOverrideFile.capture(),
-            isNull());
+            isNull(),
+            eq(true));
     verify(mockKubernetesManager, times(6))
         .getPodObject(
             expectedConfig.capture(), expectedNodePrefix.capture(), expectedPodName.capture());
@@ -743,7 +754,8 @@ public class UpgradeKubernetesUniverseTest extends CommissionerBaseTest {
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
             expectedOverrideFile.capture(),
-            isNull());
+            isNull(),
+            eq(true));
     verify(mockKubernetesManager, times(6))
         .getPodObject(
             expectedConfig.capture(), expectedNodePrefix.capture(), expectedPodName.capture());

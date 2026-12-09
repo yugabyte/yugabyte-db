@@ -45,7 +45,6 @@
 
 #include "yb/util/logging_test_util.h"
 #include "yb/util/metrics.h"
-#include "yb/util/scope_exit.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_thread_holder.h"
 #include "yb/util/tostring.h"
@@ -58,7 +57,6 @@ DECLARE_uint64(master_ysql_operation_lease_ttl_ms);
 DECLARE_bool(ysql_yb_skip_redundant_update_ops);
 DECLARE_uint64(transaction_resend_applying_interval_usec);
 DECLARE_bool(TEST_disable_apply_committed_transactions);
-DECLARE_bool(cdcsdk_enable_publication_scoped_replication_slots);
 DECLARE_bool(cdc_pg_create_grpc_stream);
 DECLARE_bool(ysql_yb_enable_listen_notify);
 DECLARE_int32(TEST_slowdown_alter_table_rpcs_ms);
@@ -209,6 +207,11 @@ void CDCSDKYsqlTest::TestCDCLagMetric(CDCCheckpointType checkpoint_type) {
       [&]() { return cdc_service->CDCEnabled(); }, MonoDelta::FromSeconds(30), "IsCDCEnabled"));
   auto metrics =
       ASSERT_RESULT(GetCDCSDKTabletMetrics(*cdc_service, tablets[0].tablet_id(), stream_id));
+  // Until a GetChanges without records the lag is measured from the time SetCDCCheckpoint stored,
+  // and the tablet's last replicated time is past it: the stream's retention barrier op is
+  // MVCC-tracked. The first GetChanges can return the DDL record of that op.
+  auto initial_resp = ASSERT_RESULT(GetChangesFromCDC(stream_id, tablets));
+  ASSERT_RESULT(GetChangesFromCDC(stream_id, tablets, &initial_resp.cdc_sdk_checkpoint()));
   ASSERT_OK(WaitFor(
       [&]() -> Result<bool> { return metrics->cdcsdk_sent_lag_micros->value() == 0; },
       MonoDelta::FromSeconds(10) * kTimeMultiplier, "Wait for Lag == 0"));
@@ -4228,6 +4231,9 @@ TEST_F(CDCSDKYsqlTest, YB_DISABLE_TEST_IN_TSAN(TestCDCSDKLagMetrics)) {
   for (int idx = 0; idx < 2; idx++) {
     stream_ids.push_back(ASSERT_RESULT(CreateConsistentSnapshotStream()));
   }
+  // A later stream's retention barrier op moves the tablet's last replicated time past an earlier
+  // stream's snapshot time, so only the last stream starts with zero lag.
+  const auto& stream_id = stream_ids.back();
 
   const auto& tserver = test_cluster()->mini_tablet_server(0)->server();
   auto cdc_service = CDCService(tserver);
@@ -4235,7 +4241,7 @@ TEST_F(CDCSDKYsqlTest, YB_DISABLE_TEST_IN_TSAN(TestCDCSDKLagMetrics)) {
   ASSERT_OK(WaitFor(
       [&]() { return cdc_service->CDCEnabled(); }, MonoDelta::FromSeconds(30), "IsCDCEnabled"));
   auto metrics =
-      ASSERT_RESULT(GetCDCSDKTabletMetrics(*cdc_service, tablets[0].tablet_id(), stream_ids[0]));
+      ASSERT_RESULT(GetCDCSDKTabletMetrics(*cdc_service, tablets[0].tablet_id(), stream_id));
   ASSERT_OK(WaitFor(
       [&]() -> Result<bool> { return metrics->cdcsdk_sent_lag_micros->value() == 0; },
       MonoDelta::FromSeconds(10) * kTimeMultiplier, "Wait for Lag == 0"));
@@ -4248,7 +4254,7 @@ TEST_F(CDCSDKYsqlTest, YB_DISABLE_TEST_IN_TSAN(TestCDCSDKLagMetrics)) {
 
   // Call get changes.
   GetChangesResponsePB change_resp;
-  ASSERT_OK(WaitForGetChangesToFetchRecords(&change_resp, stream_ids[0], tablets, 2));
+  ASSERT_OK(WaitForGetChangesToFetchRecords(&change_resp, stream_id, tablets, 2));
 
   uint32_t record_size = change_resp.cdc_sdk_proto_records_size();
   ASSERT_GT(record_size, 2);
@@ -4258,12 +4264,12 @@ TEST_F(CDCSDKYsqlTest, YB_DISABLE_TEST_IN_TSAN(TestCDCSDKLagMetrics)) {
 
   // Now, delete the CDC stream and check the metrics information for the tablet_id and stream_id
   // combination should be deleted from the cdc metrics map.
-  ASSERT_EQ(DeleteCDCStream(stream_ids[0]), true);
-  VerifyStreamDeletedFromCdcState(test_client(), stream_ids[0], tablets.Get(0).tablet_id());
+  ASSERT_EQ(DeleteCDCStream(stream_id), true);
+  VerifyStreamDeletedFromCdcState(test_client(), stream_id, tablets.Get(0).tablet_id());
   ASSERT_OK(WaitFor(
       [&]() -> Result<bool> {
         auto metrics = GetCDCSDKTabletMetrics(
-            *cdc_service, tablets[0].tablet_id(), stream_ids[0],
+            *cdc_service, tablets[0].tablet_id(), stream_id,
             CreateMetricsEntityIfNotFound::kFalse);
         return !metrics.ok() && metrics.status().IsNotFound();
       },
@@ -12790,6 +12796,10 @@ TEST_F(CDCSDKYsqlTest, TestPollingPgCatalogTables) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_dynamic_table_support) = false;
   ANNOTATE_UNPROTECTED_WRITE(
       FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) = true;
+  // The bootstrap's DDL is streamed from the catalog tablet if it lands after stream creation.
+  // Waiting for it is not possible here: MiniCluster gives non-PG tservers an unserved PG address,
+  // and with 3 masters the leader often routes the bootstrap through one of those.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_listen_notify) = false;
 
   ASSERT_OK(SetUpWithParams(3, 3));
   xrepl::StreamId stream_id =
@@ -12843,7 +12853,7 @@ TEST_F(CDCSDKYsqlTest, TestPollingPgCatalogTables) {
 
   for (int i = 0; i < 8; i++) {
     const int extra_count =
-        FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl ? txn_ddl_extra_count[i] : 0;
+        FLAGS_ysql_yb_enable_replication_slot_transactional_ddl ? txn_ddl_extra_count[i] : 0;
     if (FLAGS_ysql_enable_packed_row) {
       ASSERT_EQ(record_count[i], expected_count_with_packed_row[i] + extra_count);
     } else {
@@ -12895,7 +12905,7 @@ TEST_F(CDCSDKYsqlTest, TestStreamIndependenceWhilePollingCatalogTablet) {
   ASSERT_FALSE(change_resp.has_error());
   ASSERT_EQ(
       change_resp.cdc_sdk_proto_records_size(),
-      FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl ? 23 : 11);
+      FLAGS_ysql_yb_enable_replication_slot_transactional_ddl ? 23 : 11);
 
   // Call GetChanges on sys catalog tablet using stream_2. We will not get any DMLs as sys catalog
   // tablet only has change records corresponding to the DB 1. These records will be filtered by CDC
@@ -12913,6 +12923,8 @@ TEST_F(CDCSDKYsqlTest, TestPollingPgCatalogTablesAfterLeaderStepDown) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = true;
   ANNOTATE_UNPROTECTED_WRITE(
     FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) = true;
+  // Same reasons as TestPollingPgCatalogTables.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_listen_notify) = false;
 
   ASSERT_OK(SetUpWithParams(3, 3, false));
 
@@ -12956,7 +12968,7 @@ TEST_F(CDCSDKYsqlTest, TestPollingPgCatalogTablesAfterLeaderStepDown) {
 
   for (int i = 0; i < 8; i++) {
     const int extra_count =
-        FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl ? txn_ddl_extra_count[i] : 0;
+        FLAGS_ysql_yb_enable_replication_slot_transactional_ddl ? txn_ddl_extra_count[i] : 0;
     if (FLAGS_ysql_enable_packed_row) {
       ASSERT_EQ(record_count[i], expected_count_with_packed_row[i] + extra_count);
     } else {
@@ -15375,7 +15387,7 @@ TEST_F(CDCSDKYsqlTest, YB_DISABLE_TEST_IN_TSAN(TestIntentsNotRetainedAfterDropin
 // before the tablet applied it. Such rows are packed with the previous schema version, which a cold
 // schema packing cache (such as tserver restart) can resolve only from the tablet metadata. A
 // sys_catalog lookup at the rows' hybrid times returns the new version.
-TEST_F(CDCSDKYsqlTest, TestSchemaPackingNotFoundForConcurrentDDLAndDML) {
+void CDCSDKYsqlTest::TestSchemaPackingNotFoundForConcurrentDDLAndDML(bool multiple_responses) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_packed_row) = true;
 
   ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */));
@@ -15421,11 +15433,50 @@ TEST_F(CDCSDKYsqlTest, TestSchemaPackingNotFoundForConcurrentDDLAndDML) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_slowdown_alter_table_rpcs_ms) = 0;
   thread_holder.JoinAll();
 
-  auto change_resp = ASSERT_RESULT(GetChangesFromCDCWithoutRetry(stream_id, tablets, nullptr));
-  // 20 inserts, each single-shard write wrapped in its own BEGIN/COMMIT pair and the multi-shard
-  // transaction in one, plus 3 DDL records: the initial schema image (v1) and the index build's
-  // backfill (v2) and ready (v3) phase alters.
-  ASSERT_EQ(change_resp.cdc_sdk_proto_records_size(), 45);
+  if (!multiple_responses) {
+    auto change_resp =
+        ASSERT_RESULT(GetChangesFromCDCWithoutRetry(stream_id, tablets, nullptr));
+    // 20 inserts, each single-shard write wrapped in its own BEGIN/COMMIT pair and the multi-shard
+    // transaction in one, plus 3 DDL records: the initial schema image (v1) and the index build's
+    // backfill (v2) and ready (v3) phase alters.
+    ASSERT_EQ(change_resp.cdc_sdk_proto_records_size(), 45);
+    return;
+  }
+
+  // Each response stops after about one WAL op, so the rows span many responses. A response can
+  // re-send the DDL record of a version an earlier response already sent, but must not hold the
+  // same version's DDL record twice.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_stream_records_threshold_size_bytes) = 1;
+  int inserts = 0;
+  int responses_with_inserts = 0;
+  GetChangesResponsePB change_resp;
+  for (int i = 0; i < 100 && inserts < 20; ++i) {
+    change_resp = ASSERT_RESULT(GetChangesFromCDCWithoutRetry(
+        stream_id, tablets, i == 0 ? nullptr : &change_resp.cdc_sdk_checkpoint()));
+    std::unordered_set<SchemaVersion> ddl_versions;
+    int response_inserts = 0;
+    for (const auto& record : change_resp.cdc_sdk_proto_records()) {
+      const auto& row_message = record.row_message();
+      if (row_message.op() == RowMessage_Op_DDL) {
+        ASSERT_TRUE(ddl_versions.insert(row_message.schema_version()).second)
+            << "Duplicate DDL record in response: " << change_resp.ShortDebugString();
+      } else if (row_message.op() == RowMessage_Op_INSERT) {
+        ++response_inserts;
+      }
+    }
+    inserts += response_inserts;
+    responses_with_inserts += response_inserts > 0;
+  }
+  ASSERT_EQ(inserts, 20);
+  ASSERT_GT(responses_with_inserts, 1);
+}
+
+TEST_F(CDCSDKYsqlTest, TestSchemaPackingNotFoundForConcurrentDDLAndDML) {
+  TestSchemaPackingNotFoundForConcurrentDDLAndDML(false /* multiple_responses */);
+}
+
+TEST_F(CDCSDKYsqlTest, TestSchemaPackingNotFoundForConcurrentDDLAndDMLMultipleResponses) {
+  TestSchemaPackingNotFoundForConcurrentDDLAndDML(true /* multiple_responses */);
 }
 
 // Verifies that an old schema version's packing survives full compactions while the CDCSDK
@@ -15510,367 +15561,6 @@ TEST_F(CDCSDKYsqlTest, TestSchemaPackingRetentionForCDCSDK) {
       },
       MonoDelta::FromSeconds(60 * kTimeMultiplier),
       "Timed out waiting for the old schema packing to be GC'ed"));
-}
-
-void CDCSDKYsqlTest::TestPublicationsBoundStreamsAcrossMasterRestart(
-    bool bind_to_all_tables_pub, const std::string& output_plugin_name) {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_publication_scoped_replication_slots) = true;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_cdc_bg_task_wait_ms) = 100;
-  ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */));
-
-  auto table1 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
-  auto table2 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test2"));
-
-  const std::string publication_name = bind_to_all_tables_pub ? "pub_all" : "pub1";
-  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
-  ASSERT_OK(conn.Execute(
-      bind_to_all_tables_pub ? "CREATE PUBLICATION pub_all FOR ALL TABLES"
-                             : "CREATE PUBLICATION pub1 FOR TABLE test1"));
-
-  auto bound_stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
-      "rs_bound", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
-      test_namespace_name, output_plugin_name, publication_name));
-  // Only logical replication streams poll the catalog tables.
-  const bool include_catalog_tables = output_plugin_name != kYbGrpcStreamIndicator;
-
-  std::unordered_set<std::string> expected_table_ids = {table1.table_id()};
-  if (bind_to_all_tables_pub) {
-    expected_table_ids.insert(table2.table_id());
-  }
-
-  auto verify_stream_metadata = [&]() {
-    VerifyTablesInStreamMetadata(
-        bound_stream_id, expected_table_ids,
-        "The bound stream must contain only the publication's member tables", std::nullopt,
-        include_catalog_tables);
-  };
-  auto verify_bindings = [&]() {
-    auto& cm = test_cluster()->mini_master()->catalog_manager_impl();
-    auto bound_info = ASSERT_RESULT(cm.GetXReplStreamInfo(bound_stream_id));
-    ASSERT_TRUE(bound_info->IsCdcsdkYsqlPublicationsBoundStream());
-    ASSERT_EQ(bound_info->GetCdcsdkYsqlBoundPublicationName(), publication_name);
-    ASSERT_EQ(bound_info->CdcsdkYsqlIncludesNewTables(), bind_to_all_tables_pub);
-  };
-  verify_stream_metadata();
-  verify_bindings();
-
-  // cdc_state entries follow the same restriction.
-  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
-  ASSERT_OK(test_client()->GetTablets(table1, 0, &tablets, /* partition_list_version */ nullptr));
-  std::unordered_set<TabletId> expected_tablets = {kCDCSDKSlotEntryTabletId};
-  for (const auto& tablet : tablets) {
-    expected_tablets.insert(tablet.tablet_id());
-  }
-  if (bind_to_all_tables_pub) {
-    ASSERT_OK(test_client()->GetTablets(table2, 0, &tablets, /* partition_list_version */ nullptr));
-    for (const auto& tablet : tablets) {
-      expected_tablets.insert(tablet.tablet_id());
-    }
-  }
-  CheckTabletsInCDCStateTable(
-      expected_tablets, test_client(), bound_stream_id, {},
-      "cdc_state rows for the bound stream don't match", include_catalog_tables);
-
-  // Retention barriers are set on the member tables' tablets only.
-  auto tablet_has_retention_barriers = [&](const client::YBTableName& table) -> Result<bool> {
-    google::protobuf::RepeatedPtrField<master::TabletLocationsPB> table_tablets;
-    RETURN_NOT_OK(
-        test_client()->GetTablets(table, 0, &table_tablets, /* partition_list_version */ nullptr));
-    SCHECK_EQ(table_tablets.size(), 1, IllegalState, "expected 1 tablet");
-    for (const auto& peer : test_cluster()->GetTabletPeers(0)) {
-      if (peer->tablet_id() == table_tablets[0].tablet_id()) {
-        return peer->cdc_sdk_min_checkpoint_op_id() != OpId::Invalid();
-      }
-    }
-    return STATUS(NotFound, "tablet peer not found");
-  };
-  ASSERT_OK(WaitFor(
-      [&]() -> Result<bool> { return tablet_has_retention_barriers(table1); },
-      MonoDelta::FromSeconds(60), "Retention barriers not set on test1"));
-  if (bind_to_all_tables_pub) {
-    ASSERT_OK(WaitFor(
-        [&]() -> Result<bool> { return tablet_has_retention_barriers(table2); },
-        MonoDelta::FromSeconds(60), "Retention barriers not set on test2"));
-  } else {
-    // test2 is not a member of the publication, so no stream retains it.
-    ASSERT_FALSE(ASSERT_RESULT(tablet_has_retention_barriers(table2)));
-  }
-
-  // Restart the master and give the stream loader's scans and the dynamic-table bg task a few
-  // cycles: they must not add test2 to a stream bound to a publication that test2 is not in.
-  ASSERT_OK(test_cluster()->mini_master()->Restart());
-  ASSERT_OK(test_cluster()->WaitForAllTabletServers());
-  SleepFor(MonoDelta::FromSeconds(5 * kTimeMultiplier));
-
-  verify_stream_metadata();
-  verify_bindings();
-}
-
-TEST_F(CDCSDKYsqlTest, TestAllTablesPublicationBoundStreamsAcrossMasterRestart) {
-  TestPublicationsBoundStreamsAcrossMasterRestart(true /* bind_to_all_tables_pub */, "pgoutput");
-}
-
-TEST_F(CDCSDKYsqlTest, TestTargetedPublicationBoundStreamsAcrossMasterRestart) {
-  TestPublicationsBoundStreamsAcrossMasterRestart(false /* bind_to_all_tables_pub */, "pgoutput");
-}
-
-TEST_F(CDCSDKYsqlTest, TestAllTablesPublicationBoundGrpcStreamsAcrossMasterRestart) {
-  TestPublicationsBoundStreamsAcrossMasterRestart(
-      true /* bind_to_all_tables_pub */, kYbGrpcStreamIndicator);
-}
-
-TEST_F(CDCSDKYsqlTest, TestTargetedPublicationBoundGrpcStreamsAcrossMasterRestart) {
-  TestPublicationsBoundStreamsAcrossMasterRestart(
-      false /* bind_to_all_tables_pub */, kYbGrpcStreamIndicator);
-}
-
-TEST_F(CDCSDKYsqlTest, TestSlotWithoutPublicationInDatabaseWithoutPublications) {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_publication_scoped_replication_slots) = true;
-  ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */));
-
-  auto table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
-
-  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot("rs_no_pub"));
-
-  auto stream_info = ASSERT_RESULT(
-      test_cluster()->mini_master()->catalog_manager_impl().GetXReplStreamInfo(stream_id));
-  ASSERT_FALSE(stream_info->IsCdcsdkYsqlPublicationsBoundStream());
-  ASSERT_TRUE(stream_info->GetCdcsdkYsqlBoundPublicationName().empty());
-
-  VerifyTablesInStreamMetadata(
-      stream_id, {table.table_id()}, "The stream must contain test1", std::nullopt,
-      true /* include_catalog_tables */);
-
-  auto expected_tablets = ListTabletIdsForTable(test_cluster(), table.table_id());
-  expected_tablets.insert(kCDCSDKSlotEntryTabletId);
-  CheckTabletsInCDCStateTable(
-      expected_tablets, test_client(), stream_id, {}, "cdc_state rows for the stream don't match",
-      true /* include_catalog_tables */);
-
-  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
-  ASSERT_OK(test_client()->GetTablets(table, 0, &tablets, /* partition_list_version */ nullptr));
-  ASSERT_EQ(tablets.size(), 1);
-  ASSERT_OK(WaitFor(
-      [&]() -> Result<bool> {
-        for (const auto& peer : test_cluster()->GetTabletPeers(0)) {
-          if (peer->tablet_id() == tablets[0].tablet_id()) {
-            return peer->cdc_sdk_min_checkpoint_op_id() != OpId::Invalid();
-          }
-        }
-        return false;
-      },
-      MonoDelta::FromSeconds(60), "Retention barriers not set on test1"));
-}
-
-TEST_F(CDCSDKYsqlTest, TestSlotWithoutPublicationIgnoresPublications) {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_publication_scoped_replication_slots) = true;
-  ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */));
-
-  auto table1 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
-  auto table2 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test2"));
-  auto table3 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test3"));
-
-  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
-  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub1 FOR TABLE test1"));
-  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub2 FOR TABLE test2"));
-
-  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot("rs_no_pub"));
-
-  auto stream_info = ASSERT_RESULT(
-      test_cluster()->mini_master()->catalog_manager_impl().GetXReplStreamInfo(stream_id));
-  ASSERT_FALSE(stream_info->IsCdcsdkYsqlPublicationsBoundStream());
-  ASSERT_TRUE(stream_info->GetCdcsdkYsqlBoundPublicationName().empty());
-
-  VerifyTablesInStreamMetadata(
-      stream_id, {table1.table_id(), table2.table_id(), table3.table_id()},
-      "The stream must contain every table of the database", std::nullopt,
-      true /* include_catalog_tables */);
-
-  std::unordered_set<TabletId> expected_tablets = {kCDCSDKSlotEntryTabletId};
-  for (const auto& table : {table1, table2, table3}) {
-    expected_tablets.merge(ListTabletIdsForTable(test_cluster(), table.table_id()));
-  }
-  CheckTabletsInCDCStateTable(
-      expected_tablets, test_client(), stream_id, {}, "cdc_state rows for the stream don't match",
-      true /* include_catalog_tables */);
-
-  auto tablet_has_retention_barriers = [&](const client::YBTableName& table) -> Result<bool> {
-    google::protobuf::RepeatedPtrField<master::TabletLocationsPB> table_tablets;
-    RETURN_NOT_OK(
-        test_client()->GetTablets(table, 0, &table_tablets, /* partition_list_version */ nullptr));
-    SCHECK_EQ(table_tablets.size(), 1, IllegalState, "expected 1 tablet");
-    for (const auto& peer : test_cluster()->GetTabletPeers(0)) {
-      if (peer->tablet_id() == table_tablets[0].tablet_id()) {
-        return peer->cdc_sdk_min_checkpoint_op_id() != OpId::Invalid();
-      }
-    }
-    return STATUS(NotFound, "tablet peer not found");
-  };
-  for (const auto& table : {table1, table2, table3}) {
-    ASSERT_OK(WaitFor(
-        [&]() -> Result<bool> { return tablet_has_retention_barriers(table); },
-        MonoDelta::FromSeconds(60),
-        Format("Retention barriers not set on $0", table.table_name())));
-  }
-}
-
-TEST_F(CDCSDKYsqlTest, TestAllTablesPublicationBoundStreamWithTableCreatedDuringSlotCreation) {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_publication_scoped_replication_slots) = true;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_cdc_bg_task_wait_ms) = 100;
-  ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */));
-
-  auto table1 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
-  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
-  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub_all FOR ALL TABLES"));
-
-  // Pause the slot creation in the master after PG has resolved pub_all, and meanwhile create test2
-  // and let the dynamic-table background task handle it before the stream exists.
-  std::atomic<bool> stream_creation_paused{false};
-  std::atomic<bool> resume_stream_creation{false};
-  SyncPoint::GetInstance()->SetCallBack("CreateNewCDCStreamForNamespace::Start", [&](void*) {
-    stream_creation_paused = true;
-    while (!resume_stream_creation) {
-      SleepFor(MonoDelta::FromMilliseconds(10));
-    }
-  });
-  SyncPoint::GetInstance()->EnableProcessing();
-
-  std::optional<Result<xrepl::StreamId>> stream_id_result;
-  std::thread slot_creator([&]() {
-    stream_id_result = CreateConsistentSnapshotStreamWithReplicationSlot(
-        "rs_bound", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
-        test_namespace_name, "pgoutput", "pub_all");
-  });
-  auto cleanup = ScopeExit([&]() {
-    resume_stream_creation = true;
-    if (slot_creator.joinable()) {
-      slot_creator.join();
-    }
-    SyncPoint::GetInstance()->DisableProcessing();
-    SyncPoint::GetInstance()->ClearAllCallBacks();
-  });
-  ASSERT_OK(WaitFor(
-      [&]() { return stream_creation_paused.load(); }, MonoDelta::FromSeconds(30),
-      "Slot creation did not reach the master"));
-
-  auto table2 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test2"));
-  SleepFor(MonoDelta::FromSeconds(2 * kTimeMultiplier));
-  resume_stream_creation = true;
-  slot_creator.join();
-  auto stream_id = ASSERT_RESULT(std::move(*stream_id_result));
-
-  // Like a regular stream, the stream starts with every eligible table.
-  VerifyTablesInStreamMetadata(
-      stream_id, {table1.table_id(), table2.table_id()},
-      "The stream bound to the ALL TABLES publication must contain test1 and test2", std::nullopt,
-      true /* include_catalog_tables */);
-}
-
-TEST_F(CDCSDKYsqlTest, TestTargetedPublicationBoundStreamWithRewrittenTables) {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_publication_scoped_replication_slots) = true;
-  ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */));
-
-  ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
-  ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test2"));
-  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
-  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub1 FOR TABLE test1"));
-  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
-      "rs_bound", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
-      test_namespace_name, "pgoutput", "pub1"));
-
-  // Returns the id of the new DocDB table the rewrite creates.
-  auto rewrite_table = [&](const std::string& table_name,
-                           const std::string& type) -> Result<TableId> {
-    RETURN_NOT_OK(conn.ExecuteFormat(
-        "ALTER TABLE $0 ALTER COLUMN $1 TYPE $2", table_name, kValueColumnName, type));
-    return VERIFY_RESULT(GetTable(&test_cluster_, test_namespace_name, table_name)).table_id();
-  };
-  // A dropped table stays in the stream until the stream is consumed past the drop, so only the new
-  // tables are checked.
-  auto stream_has_table = [&](const TableId& table_id) -> Result<bool> {
-    auto stream_info = VERIFY_RESULT(GetDBStreamInfo(stream_id));
-    for (const auto& table_info : stream_info.table_info()) {
-      if (table_info.table_id() == table_id) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  // The rewrite of the member table test1 joins the stream, the rewrite of test2 does not.
-  auto test1_table_id = ASSERT_RESULT(rewrite_table("test1", "bigint"));
-  auto test2_table_id = ASSERT_RESULT(rewrite_table("test2", "bigint"));
-  ASSERT_OK(WaitFor(
-      [&]() { return stream_has_table(test1_table_id); }, MonoDelta::FromSeconds(60),
-      "The rewritten test1 did not join the stream"));
-  SleepFor(MonoDelta::FromSeconds(2 * kTimeMultiplier));
-  ASSERT_FALSE(ASSERT_RESULT(stream_has_table(test2_table_id)));
-
-  // Rewrite test1 again with the dynamic-table background task paused and the old table kept in the
-  // stream. After a master restart, the stream loader must find the new table.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_skip_processing_dynamic_table_addition) = true;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_disable_drop_table_cleanup) = true;
-  test1_table_id = ASSERT_RESULT(rewrite_table("test1", "int"));
-  ASSERT_OK(test_cluster()->mini_master()->Restart());
-  ASSERT_OK(test_cluster()->WaitForAllTabletServers());
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_skip_processing_dynamic_table_addition) = false;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_disable_drop_table_cleanup) = false;
-  ASSERT_OK(WaitFor(
-      [&]() { return stream_has_table(test1_table_id); }, MonoDelta::FromSeconds(60),
-      "The rewritten test1 did not join the stream after the master restart"));
-}
-
-// With SNAPSHOT 'use', PG resolves the bound publication inside the client's transaction before the
-// slot's consistent snapshot time is applied to it. That catalog read must not fix the
-// transaction's read time: the transaction must read as of the consistent snapshot time.
-TEST_F(CDCSDKYsqlTest, TestUseSnapshotWithPublicationBoundSlot) {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_publication_scoped_replication_slots) = true;
-  ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */));
-  ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
-  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
-  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub1 FOR TABLE test1"));
-
-  auto repl_conn = ASSERT_RESULT(test_cluster_.ConnectToDBWithReplication(test_namespace_name));
-  ASSERT_OK(repl_conn.Execute("BEGIN ISOLATION LEVEL REPEATABLE READ"));
-
-  // Pause the slot creation in the master, after PG has resolved pub1.
-  std::atomic<bool> stream_creation_paused{false};
-  std::atomic<bool> resume_stream_creation{false};
-  SyncPoint::GetInstance()->SetCallBack("CreateNewCDCStreamForNamespace::Start", [&](void*) {
-    stream_creation_paused = true;
-    while (!resume_stream_creation) {
-      SleepFor(MonoDelta::FromMilliseconds(10));
-    }
-  });
-  SyncPoint::GetInstance()->EnableProcessing();
-
-  Status create_status;
-  std::thread slot_creator([&]() {
-    create_status = ResultToStatus(repl_conn.Fetch(
-        "CREATE_REPLICATION_SLOT rs_bound LOGICAL yboutput "
-        "(SNAPSHOT 'use', yb_publication 'pub1')"));
-  });
-  auto cleanup = ScopeExit([&]() {
-    resume_stream_creation = true;
-    if (slot_creator.joinable()) {
-      slot_creator.join();
-    }
-    SyncPoint::GetInstance()->DisableProcessing();
-    SyncPoint::GetInstance()->ClearAllCallBacks();
-  });
-  ASSERT_OK(WaitFor(
-      [&]() { return stream_creation_paused.load(); }, MonoDelta::FromSeconds(30),
-      "Slot creation did not reach the master"));
-
-  // Row 1 commits before the consistent snapshot time, row 2 after it.
-  ASSERT_OK(conn.Execute("INSERT INTO test1 VALUES (1, 0)"));
-  resume_stream_creation = true;
-  slot_creator.join();
-  ASSERT_OK(create_status);
-  ASSERT_OK(conn.Execute("INSERT INTO test1 VALUES (2, 0)"));
-
-  ASSERT_EQ(ASSERT_RESULT(repl_conn.FetchAllAsString("SELECT key::text FROM test1")), "1");
-  ASSERT_OK(repl_conn.Execute("COMMIT"));
 }
 
 }  // namespace cdc

@@ -1719,7 +1719,10 @@ Status YBClient::GetCDCStream(
     std::optional<bool>* detect_publication_changes_implicitly,
     std::optional<std::string>* replication_slot_plugin_name,
     bool* is_notification_slot,
-    std::optional<bool>* xcluster_use_target_applied_filter) {
+    std::optional<bool>* xcluster_use_target_applied_filter,
+    bool* paused_for_upgrade,
+    bool* unusable_with_transactional_ddl,
+    std::optional<HybridTime>* implicit_conversion_barrier_ht) {
 
   // Setting up request.
   GetCDCStreamRequestPB req;
@@ -1806,6 +1809,20 @@ Status YBClient::GetCDCStream(
   if (xcluster_use_target_applied_filter &&
       resp.stream().has_xcluster_use_target_applied_filter()) {
     *xcluster_use_target_applied_filter = resp.stream().xcluster_use_target_applied_filter();
+  }
+
+  if (paused_for_upgrade) {
+    *paused_for_upgrade = resp.stream().cdcsdk_paused_for_upgrade();
+  }
+
+  if (unusable_with_transactional_ddl) {
+    *unusable_with_transactional_ddl = resp.stream().cdcsdk_unusable_with_transactional_ddl();
+  }
+
+  if (implicit_conversion_barrier_ht &&
+      resp.stream().has_cdcsdk_implicit_conversion_barrier_ht()) {
+    *implicit_conversion_barrier_ht =
+        HybridTime(resp.stream().cdcsdk_implicit_conversion_barrier_ht());
   }
 
   return Status::OK();
@@ -2015,6 +2032,24 @@ Status YBClient::RemoveTablesFromCDCSDKStream(
 
   CALL_SYNC_LEADER_MASTER_RPC_EX(Replication, req, resp, RemoveTablesFromCDCSDKStream);
   return Status::OK();
+}
+
+Result<HybridTime> YBClient::AlterPublicationAddTables(
+    const NamespaceId& namespace_id, const std::string& publication_name,
+    const TableIds& tables_to_add, const TransactionMetadata& txn, CoarseTimePoint deadline) {
+  master::AlterPublicationAddTablesRequestPB req;
+  master::AlterPublicationAddTablesResponsePB resp;
+  req.set_namespace_id(namespace_id);
+  req.set_publication_name(publication_name);
+  txn.ToPB(req.mutable_transaction());
+  req.mutable_added_table_ids()->Reserve(narrow_cast<int>(tables_to_add.size()));
+  for (const auto& table_id : tables_to_add) {
+    req.add_added_table_ids(table_id);
+  }
+
+  CALL_SYNC_LEADER_MASTER_RPC_WITH_DEADLINE(
+      Replication, req, resp, deadline, AlterPublicationAddTables);
+  return HybridTime::FromPB(resp.propagated_hybrid_time());
 }
 
 Result<bool> YBClient::IsObjectPartOfXRepl(const TableId& table_id) {
@@ -2839,9 +2874,10 @@ Result<TableSizeInfo> YBClient::GetTableDiskSize(const TableId& table_id) {
   return data_->GetTableDiskSize(table_id, deadline);
 }
 
-Status YBClient::ReportYsqlDdlTxnStatus(const TransactionMetadata& txn, bool is_committed) {
+Status YBClient::ReportYsqlDdlTxnStatus(
+    const TransactionMetadata& txn, bool is_committed, HybridTime propagated_hybrid_time) {
   auto deadline = CoarseMonoClock::Now() + default_rpc_timeout();
-  return data_->ReportYsqlDdlTxnStatus(txn, is_committed, deadline);
+  return data_->ReportYsqlDdlTxnStatus(txn, is_committed, propagated_hybrid_time, deadline);
 }
 
 Status YBClient::WaitForDdlVerificationToFinish(const TransactionMetadata& txn) {

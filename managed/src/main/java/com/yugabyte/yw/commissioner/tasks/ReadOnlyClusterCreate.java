@@ -13,6 +13,7 @@ package com.yugabyte.yw.commissioner.tasks;
 import com.google.common.collect.ImmutableMap;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
+import com.yugabyte.yw.commissioner.ITask.CanRollback;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.common.DnsManager;
@@ -30,6 +31,7 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 @Abortable
 @Retryable
+@CanRollback
 public class ReadOnlyClusterCreate extends UniverseDefinitionTaskBase {
 
   @Inject
@@ -169,6 +171,14 @@ public class ReadOnlyClusterCreate extends UniverseDefinitionTaskBase {
 
       // Update the swamper target file.
       createSwamperTargetUpdateTask(false /* removeFile */);
+
+      // A read replica added to a federated universe needs it on its nodes too, and its cluster
+      // marked like the enable API does, so its provider's settings cannot change under them. One
+      // spanning several providers has no single provider's settings to apply, so it is left out.
+      if (isUniverseFederationConfigured() && !cluster.userIntent.isMulticloudSupport()) {
+        createConfigureCloudFederationTasks(cluster.userIntent, newTservers, true);
+        createPersistFederationConfiguredTask(true);
+      }
 
       // Marks the update of this universe as a success only if all the tasks before it succeeded.
       createMarkUniverseUpdateSuccessTasks()

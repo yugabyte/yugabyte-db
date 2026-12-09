@@ -594,9 +594,27 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
       return searchProviderUUIDByAz(azUuid).orElseGet(() -> Util.getProviderByAz(azUuid).getUuid());
     }
 
+    /**
+     * Provider of a node whose AZ is not in this cluster's placement, looked up by the AZ. A stored
+     * intent without provider specifications names one provider, but an edit that adds a provider
+     * creates nodes in that provider's AZs before the intent is saved. Empty when the AZ is in the
+     * placement, so the intent's single provider applies, or when the AZ cannot be found.
+     */
+    @JsonIgnore
+    public Optional<Provider> getProviderOfNodeOutsidePlacement(NodeDetails nodeDetails) {
+      if (nodeDetails == null
+          || nodeDetails.azUuid == null
+          || searchProviderUUIDByAz(nodeDetails.azUuid).isPresent()) {
+        return Optional.empty();
+      }
+      return AvailabilityZone.maybeGet(nodeDetails.azUuid).map(AvailabilityZone::getProvider);
+    }
+
     public CloudType getProviderCloudType(NodeDetails nodeDetails) {
       if (!userIntent.isMulticloudSupport()) {
-        return userIntent.providerType;
+        return getProviderOfNodeOutsidePlacement(nodeDetails)
+            .map(Provider::getCloudCode)
+            .orElse(userIntent.providerType);
       }
       Optional<ProviderSpecification> providerOpt =
           searchProviderUUIDByAz(nodeDetails.azUuid)
@@ -1868,6 +1886,11 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
             return tserverSpec != null ? tserverSpec.getK8SNodeResourceSpec() : null;
           },
           u -> u.tserverK8SNodeResourceSpec);
+    }
+
+    public String getAwsInstanceProfileForProvider(UUID providerUUID) {
+      return getProviderSpecProperty(
+          providerUUID, spec -> spec.awsInstanceProfile, u -> u.awsArnString);
     }
 
     public void setProviderInstanceTags(UUID providerUUID, Map<String, String> instanceTags) {

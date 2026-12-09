@@ -32,10 +32,13 @@
 #include "yb/common/pgsql_error.h"
 #include "yb/common/transaction_error.h"
 
+#include "yb/consensus/consensus_context.h"
 #include "yb/consensus/consensus_util.h"
 
 #include "yb/docdb/docdb_rocksdb_util.h"
 #include "yb/docdb/transaction_dump.h"
+
+#include "yb/gutil/casts.h"
 
 #include "yb/rocksdb/options.h"
 
@@ -218,6 +221,29 @@ namespace {
 
 YB_STRONGLY_TYPED_BOOL(PostApplyCleanup);
 
+TransactionApplyData PendingApplyData(
+    const TransactionId& id, const docdb::ApplyStateWithCommitInfo& apply) {
+  return TransactionApplyData {
+    .transaction_id = id,
+    .op_id = apply.apply_op_id,
+    .commit_ht = apply.commit_ht,
+  };
+}
+
+bool IsApplyingAtOrBefore(const RunningTransaction& txn, HybridTime commit_ht) {
+  return txn.ProcessingApply() && txn.local_commit_time() <= commit_ht;
+}
+
+// Transactions committed at or before the snapshot hybrid time start applying while loaded, or in
+// APPLY operations preceding the snapshot operation, so they are collected once, and later checks
+// only drop the finished ones.
+class PostponedForPendingApplies : public consensus::PostponedApply {
+ public:
+  bool collected = false;
+  // Weak, so the state kept by consensus does not hold transactions after they are removed.
+  std::vector<std::weak_ptr<RunningTransaction>> transactions;
+};
+
 constexpr size_t kSIModeIdx = 0;
 constexpr size_t kRRRCModeIdx = 1;
 
@@ -398,23 +424,6 @@ class TransactionParticipant::Impl
     LOG_WITH_PREFIX(INFO) << "Start";
 
     std::lock_guard lock(mutex_);
-    for (auto& deferred : deferred_apply_intents_tasks_) {
-      auto it = transactions_.find(deferred.transaction_id);
-      if (it == transactions_.end()) {
-        LOG_WITH_PREFIX(DFATAL)
-            << "Unknown transaction for deferred apply: " << deferred.transaction_id;
-        continue;
-      }
-      ScopedRWOperation operation(pending_op_counter_blocking_rocksdb_shutdown_start_);
-      if (!operation.ok()) {
-        LOG_WITH_PREFIX(WARNING)
-            << "Deferred apply rejected for: " << deferred.transaction_id;
-        continue;
-      }
-      (**it).SetApplyData(deferred.apply_state, &deferred.apply_data, &operation);
-    }
-    deferred_apply_intents_tasks_.clear();
-
     started_ = true;
     start_latch_.CountDown();
   }
@@ -485,6 +494,17 @@ class TransactionParticipant::Impl
         .commit_ht = (**it).local_commit_time(),
         .aborted_subtxn_set = (**it).last_known_aborted_subtxn_set(),
     });
+  }
+
+  void FilterUncleanableTxns(TransactionIdSet& ids) {
+    std::lock_guard lock(mutex_);
+    std::erase_if(
+        ids,
+        [this](TransactionId id) REQUIRES(mutex_) {
+          auto it = transactions_.find(id);
+          return it != transactions_.end() &&
+                 (**it).last_known_status() != TransactionStatus::ABORTED;
+        });
   }
 
   Result<TransactionParticipant::CountIntentsResult> TEST_CountIntents() {
@@ -979,7 +999,8 @@ class TransactionParticipant::Impl
     }
 
     auto cleanup_aborts_task = std::make_shared<CleanupAbortsTask>(
-        &applier_, std::move(set), &participant_context_, status_manager, LogPrefix());
+        &applier_, std::move(set), &participant_context_, status_manager,
+        pending_op_counter_blocking_rocksdb_shutdown_start_, LogPrefix());
     cleanup_aborts_task->Prepare(cleanup_aborts_task);
     participant_context_.StrandEnqueue(cleanup_aborts_task.get());
     return Status::OK();
@@ -1082,17 +1103,18 @@ class TransactionParticipant::Impl
         RemoveUnlocked(
             lock_and_iterator.iterator, RemoveReason::kApplied, &min_running_notifier);
       } else if (started_) {
-        lock_and_iterator.transaction().SetApplyData(apply_state, &data, operation);
+        lock_and_iterator.transaction().SetApplyData(
+            apply_state, &data, operation, ApplyOnCallingThread::kFalse);
       } else {
         // During bootstrap, the strand/thread pool may not be ready yet, so we cannot
         // schedule the async ApplyIntentsTask. Record the apply state on the transaction
-        // and defer the task scheduling until Start() is called, similar to how the
-        // transaction loader defers pending applies.
+        // and let LoadFinished start it after Start(), together with applies loaded from
+        // regular DB.
         lock_and_iterator.transaction().SetApplyData(apply_state);
-        deferred_apply_intents_tasks_.push_back(DeferredApplyIntentsTask{
-          .transaction_id = data.transaction_id,
-          .apply_data = data,
-          .apply_state = apply_state,
+        loader_.AddPendingApply(data.transaction_id, docdb::ApplyStateWithCommitInfo {
+          .state = apply_state,
+          .commit_ht = data.commit_ht,
+          .apply_op_id = data.op_id,
         });
       }
     }
@@ -1401,8 +1423,8 @@ class TransactionParticipant::Impl
                   continue;
                 }
                 EnqueueRemoveUnlocked(
-                    info.transaction_id, RemoveReason::kStatusReceived, &min_running_notifier,
-                    info.expected_deadlock_status);
+                    info.transaction_id, info.status_tablet, RemoveReason::kStatusReceived,
+                    &min_running_notifier, info.expected_deadlock_status);
               }
             }
           });
@@ -1463,6 +1485,81 @@ class TransactionParticipant::Impl
     }
 
     return Status::OK();
+  }
+
+  consensus::PostponedApplyPtr PostponeForPendingApplies(
+      HybridTime commit_ht, consensus::PostponedApplyPtr postponed) {
+    if (!postponed) {
+      postponed = std::make_unique<PostponedForPendingApplies>();
+    }
+    auto& pending = *down_cast<PostponedForPendingApplies*>(postponed.get());
+    if (loader_.Loading()) {
+      return postponed;
+    }
+    // After a failed load, pending applies are never started, and WaitForPendingApplies fails.
+    if (auto loaded = loader_.Completed(); !loaded.ok() || !*loaded) {
+      return nullptr;
+    }
+    if (!pending.collected) {
+      pending.collected = true;
+      std::lock_guard lock(mutex_);
+      for (const auto& txn : transactions_) {
+        if (IsApplyingAtOrBefore(*txn, commit_ht)) {
+          pending.transactions.push_back(txn);
+        }
+      }
+    }
+    std::erase_if(pending.transactions, [](const auto& weak_txn) {
+      auto txn = weak_txn.lock();
+      return !txn || !txn->ProcessingApply();
+    });
+    return pending.transactions.empty() ? nullptr : std::move(postponed);
+  }
+
+  Status WaitForPendingApplies(HybridTime commit_ht) {
+    // Applies interrupted by a restart are tracked only once the loader adds their transactions.
+    RETURN_NOT_OK(loader_.WaitAllLoaded());
+    // The apply is set during bootstrap, when its task is run here, because the strand is not used
+    // until Start.
+    std::vector<std::pair<RunningTransactionPtr, std::optional<docdb::ApplyStateWithCommitInfo>>>
+        pending;
+    {
+      std::lock_guard lock(mutex_);
+      for (const auto& txn : transactions_) {
+        if (!IsApplyingAtOrBefore(*txn, commit_ht)) {
+          continue;
+        }
+        std::optional<docdb::ApplyStateWithCommitInfo> apply;
+        if (!started_) {
+          apply = loader_.TakePendingApply(txn->id());
+          RSTATUS_DCHECK(
+              apply, IllegalState, "No pending apply for applying transaction $0", txn->id());
+        }
+        pending.emplace_back(txn, std::move(apply));
+      }
+    }
+    for (auto& [txn, apply] : pending) {
+      if (!apply) {
+        continue;
+      }
+      ScopedRWOperation operation(pending_op_counter_blocking_rocksdb_shutdown_start_);
+      RETURN_NOT_OK(operation);
+      auto apply_data = PendingApplyData(txn->id(), *apply);
+      txn->SetApplyData(apply->state, &apply_data, &operation, ApplyOnCallingThread::kTrue);
+    }
+    for (;;) {
+      std::erase_if(pending, [](const auto& entry) { return !entry.first->ProcessingApply(); });
+      if (pending.empty()) {
+        return Status::OK();
+      }
+      // Apply tasks stop on shutdown, without finishing. Shutdown does not start while this waits,
+      // see the declaration, so this only avoids spinning forever if that changes.
+      RETURN_NOT_OK(CheckClosing());
+      YB_LOG_WITH_PREFIX_EVERY_N_SECS(INFO, 5)
+          << "Waiting for " << pending.size() << " transactions committed at or before "
+          << commit_ht << " to be applied";
+      std::this_thread::sleep_for(10ms);
+    }
   }
 
   size_t GetNumRunningTransactions() {
@@ -1594,12 +1691,13 @@ class TransactionParticipant::Impl
   }
 
   TransactionStatusResult DoUpdateTransactionPromoting(
-      RunningTransaction& transaction, const TabletId& new_status_tablet) REQUIRES(mutex_) {
+      RunningTransaction& transaction, const TabletId& new_status_tablet,
+      HybridTime hybrid_time) REQUIRES(mutex_) {
     const auto& metadata = transaction.metadata();
     VLOG_WITH_PREFIX(2) << "Update transaction status location for transaction: "
                         << metadata.transaction_id << " from tablet " << metadata.status_tablet
                         << " to " << new_status_tablet;
-    transaction.UpdateTransactionPromoting(new_status_tablet);
+    transaction.UpdateTransactionPromoting(new_status_tablet, hybrid_time);
     return TransactionStatusResult{
         TransactionStatus::PROMOTED, transaction.last_known_status_hybrid_time(),
         transaction.last_known_aborted_subtxn_set(), new_status_tablet};
@@ -1626,7 +1724,11 @@ class TransactionParticipant::Impl
       auto& transaction = *it;
       RETURN_NOT_OK_SET_CODE(transaction->CheckPromotionAllowed(),
                              PgsqlError(YBPgErrorCode::YB_PG_YB_TXN_ABORTED));
-      txn_status_res = DoUpdateTransactionPromoting(*transaction, new_status_tablet);
+      // This is specifically for the leader, done before replicating. We don't have a hybrid time
+      // yet, but it's fine to use kInvalid here since we are guaranteed this runs before the
+      // old transaction is aborted.
+      txn_status_res = DoUpdateTransactionPromoting(
+          *transaction, new_status_tablet, HybridTime::kInvalid);
       TransactionsModifiedUnlocked(&min_running_notifier);
     }
 
@@ -1658,7 +1760,16 @@ class TransactionParticipant::Impl
       if (transaction->metadata().status_tablet == new_status_tablet) {
         signal_promoted = false;
       } else {
-        txn_status_res = DoUpdateTransactionPromoting(*transaction, new_status_tablet);
+        txn_status_res = DoUpdateTransactionPromoting(
+            *transaction, new_status_tablet, data.hybrid_time);
+        // Abort check time may have been set to kMax if this comes after old transaction has been
+        // aborted for a promoted transaction. Reset it here.
+        auto& index = transactions_.get<AbortCheckTimeTag>();
+        CHECK(index.modify(
+            transactions_.project<AbortCheckTimeTag>(it),
+            [now = participant_context_.Now()](const auto& txn) {
+              txn->UpdateAbortCheckHT(now, UpdateAbortCheckHTMode::kStatusResponseReceived);
+            }));
         TransactionsModifiedUnlocked(&min_running_notifier);
       }
     }
@@ -1925,12 +2036,9 @@ class TransactionParticipant::Impl
             continue;
           }
 
-          auto apply_data = TransactionApplyData {
-            .transaction_id = txn_id,
-            .op_id = pending_apply.apply_op_id,
-            .commit_ht = pending_apply.commit_ht,
-          };
-          (**it).SetApplyData(pending_apply.state, &apply_data, &operations[idx]);
+          auto apply_data = PendingApplyData(txn_id, pending_apply);
+          (**it).SetApplyData(
+              pending_apply.state, &apply_data, &operations[idx], ApplyOnCallingThread::kFalse);
           ++idx;
         }
       }
@@ -1984,12 +2092,14 @@ class TransactionParticipant::Impl
   }
 
   void EnqueueRemoveUnlocked(
-      const TransactionId& id, RemoveReason reason, MinRunningNotifier* min_running_notifier,
-      const Status& expected_deadlock_status) REQUIRES(mutex_) override {
+      const TransactionId& id, const TabletId& status_tablet, RemoveReason reason,
+      MinRunningNotifier* min_running_notifier, const Status& expected_deadlock_status)
+      REQUIRES(mutex_) override {
     auto now = participant_context_.Now();
     VLOG_WITH_PREFIX_AND_FUNC(4) << id << " at " << now << ", reason: " << AsString(reason);
     remove_queue_.emplace_back(RemoveQueueEntry {
       .id = id,
+      .status_tablet = status_tablet,
       .time = now,
       .reason = reason,
       .expected_deadlock_status = expected_deadlock_status,
@@ -2041,14 +2151,28 @@ class TransactionParticipant::Impl
           remove_queue_.pop_front();
           continue;
         }
+        if ((*it)->status_tablet() != front.status_tablet) {
+          // It is possible for abort to old transaction status tablet for a promoted transaction to
+          // replicate before this tserver receives status location update, since we send the abort
+          // once the location update has replicated to majority, but the tserver may be in the
+          // remaining minority. In such a case, the transaction may be queued for removal at a time
+          // later than the hybrid time of the location update. Once safe time has passed the
+          // location update, we enter this branch and should evict from remove queue.
+          VLOG_WITH_PREFIX(4)
+              << "Transaction status tablet has changed from " << front.status_tablet << " to "
+              << (*it)->status_tablet() << ", evicting from remove queue: " << front.ToString();
+          remove_queue_.pop_front();
+          continue;
+        }
         if (safe_time <= front.time) {
-          break;
+          return;
         }
         VLOG_WITH_PREFIX(4) << "Removing from remove queue: " << front.ToString();
         RemoveUnlocked(
             it, front.reason, min_running_notifier, front.expected_deadlock_status);
         remove_queue_.pop_front();
       }
+      TEST_SYNC_POINT("TransactionParticipant::Impl::ProcessRemoveQueueUnlocked:cleared");
     }
   }
 
@@ -2367,8 +2491,8 @@ class TransactionParticipant::Impl
           info.aborted_subtxn_set, info.expected_deadlock_status, info.pg_session_req_version)) {
         metric_aborted_transactions_pending_cleanup_->Increment();
         EnqueueRemoveUnlocked(
-            info.transaction_id, RemoveReason::kStatusReceived, &min_running_notifier,
-            info.expected_deadlock_status);
+            info.transaction_id, info.status_tablet, RemoveReason::kStatusReceived,
+            &min_running_notifier, info.expected_deadlock_status);
       } else {
         CHECK(transactions_.modify(it, [now](const auto& txn) {
           txn->UpdateAbortCheckHT(now, UpdateAbortCheckHTMode::kStatusResponseReceived);
@@ -2401,7 +2525,7 @@ class TransactionParticipant::Impl
   }
 
   void HandleApplying(std::unique_ptr<tablet::UpdateTxnOperation> operation, int64_t term) {
-    TEST_SYNC_POINT("TransactionParticipant::HandleApplying");
+    TEST_SYNC_POINT_CALLBACK("TransactionParticipant::HandleApplying", operation.get());
     if (RandomActWithProbability(FLAGS_TEST_transaction_ignore_applying_probability)) {
       VLOG_WITH_PREFIX(2)
           << "TEST: Rejected apply: "
@@ -2967,6 +3091,7 @@ class TransactionParticipant::Impl
   // Since we add entries with increasing time, this queue is ordered by time.
   struct RemoveQueueEntry {
     TransactionId id;
+    TabletId status_tablet;
     HybridTime time;
     RemoveReason reason;
     // Status containing deadlock info if the transaction was aborted due to deadlock.
@@ -3047,13 +3172,7 @@ class TransactionParticipant::Impl
   std::vector<std::pair<TabletId, TransactionId>> pending_applies_
       GUARDED_BY(pending_applies_mutex_);
 
-  struct DeferredApplyIntentsTask {
-    TransactionId transaction_id;
-    TransactionApplyData apply_data;
-    docdb::ApplyTransactionState apply_state;
-  };
   bool started_ GUARDED_BY(mutex_) = false;
-  std::vector<DeferredApplyIntentsTask> deferred_apply_intents_tasks_ GUARDED_BY(mutex_);
 
   // Counters for fast mode transactions. The first counter tracks serializable transactions, and
   // the second tracks RR/RC transactions. Each counter is incremented by one for every running fast
@@ -3119,6 +3238,10 @@ HybridTime TransactionParticipant::LocalCommitTime(const TransactionId& id) {
 
 std::optional<TransactionLocalState> TransactionParticipant::LocalTxnData(const TransactionId& id) {
   return impl_->LocalTxnData(id);
+}
+
+void TransactionParticipant::FilterUncleanableTxns(TransactionIdSet& ids) {
+  impl_->FilterUncleanableTxns(ids);
 }
 
 Result<TransactionParticipant::CountIntentsResult>
@@ -3208,6 +3331,15 @@ Status TransactionParticipant::ResolveIntents(HybridTime resolve_at, CoarseTimeP
   return impl_->ResolveIntents(resolve_at, deadline);
 }
 
+consensus::PostponedApplyPtr TransactionParticipant::PostponeForPendingApplies(
+    HybridTime commit_ht, consensus::PostponedApplyPtr postponed) {
+  return impl_->PostponeForPendingApplies(commit_ht, std::move(postponed));
+}
+
+Status TransactionParticipant::WaitForPendingApplies(HybridTime commit_ht) {
+  return impl_->WaitForPendingApplies(commit_ht);
+}
+
 size_t TransactionParticipant::GetNumRunningTransactions() const {
   return impl_->GetNumRunningTransactions();
 }
@@ -3259,11 +3391,6 @@ Result<HybridTime> TransactionParticipant::WaitForSafeTime(
 
 void TransactionParticipant::IgnoreAllTransactionsStartedBefore(HybridTime limit) {
   impl_->IgnoreAllTransactionsStartedBefore(limit);
-}
-
-Status TransactionParticipant::UpdateTransactionPromoting(
-      const TransactionId& transaction_id, const TabletId& new_status_tablet) {
-  return impl_->ApplyUpdateTransactionPromoting(transaction_id, new_status_tablet);
 }
 
 const TabletId& TransactionParticipant::tablet_id() const {

@@ -120,7 +120,7 @@ static int yb_server_write_auth_passthrough_request_pkt(od_client_t *client,
 		&instance->logger, CONTEXT_AUTH_PASSTHROUGH, client, server,
 		"starting Auth Passthrough, sent 'Auth Passthrough Request' packet");
 
-	const int max_default_args = 16;
+	const int max_default_args = 22;
 	int num_startup_args = client->yb_startup_settings.size;
 	kiwi_var_t *startup_vars = client->yb_startup_settings.vars;
 
@@ -165,6 +165,18 @@ static int yb_server_write_auth_passthrough_request_pkt(od_client_t *client,
 				   yb_server_cert_hash_len);
 	}
 
+	/* send the logical client's addr/port to the control backend. */
+	if (client->yb_ycm_client_addr[0] != '\0') {
+		yb_kiwi_set_fe_arg(&argv[argc++],
+				   YB_NAME_AND_SIZEOF(YB_YCM_CLIENT_ADDR));
+		yb_kiwi_set_fe_arg(&argv[argc++], client->yb_ycm_client_addr,
+				   strlen(client->yb_ycm_client_addr) + 1);
+		yb_kiwi_set_fe_arg(&argv[argc++],
+				   YB_NAME_AND_SIZEOF(YB_YCM_CLIENT_PORT));
+		yb_kiwi_set_fe_arg(&argv[argc++], client->yb_ycm_client_port,
+				   strlen(client->yb_ycm_client_port) + 1);
+	}
+
 	if (route->id.physical_rep) {
 		yb_kiwi_set_fe_arg(&argv[argc++],
 				   YB_NAME_AND_SIZEOF("replication"));
@@ -175,6 +187,13 @@ static int yb_server_write_auth_passthrough_request_pkt(od_client_t *client,
 		yb_kiwi_set_fe_arg(&argv[argc++],
 				   YB_NAME_AND_SIZEOF("database"));
 	}
+
+	/*
+	 * Must follow every reserved parameter: Postgres rejects reserved names
+	 * after it, which is where the logical client's settings go.
+	 */
+	yb_kiwi_set_fe_arg(&argv[argc++], YB_NAME_AND_SIZEOF(YB_YCM_INTERNAL_END));
+	yb_kiwi_set_fe_arg(&argv[argc++], "", 1);
 
 	/* We only allocated max_default_args spaces for these variables, so assert that */
 	assert(argc <= max_default_args);
@@ -293,26 +312,24 @@ static int yb_forward_auth_pkt_client_to_server(od_client_t *client,
 	kiwi_fe_type_t type;
 	int rc = -1;
 
-	const int login_timeout_ms = client->config_listen->client_login_timeout;
-
 	/* Wait for password response packet from the client. */
-	uint64_t start_ts = machine_time_us();
 	while (true) {
-		msg = yb_od_read_auth(&client->io, login_timeout_ms);
+		msg = yb_od_read_auth(&client->io,
+				      yb_od_client_login_time_left_ms(client));
 
 		/*
 		 * YB: Unconditionally exit if the client has not given a relevant
-		 * (KIWI_FE_PASSWORD_MESSAGE) response within the timeout. This avoids a
-		 * malicious client keeping the connection open by sending irrelevant
-		 * packets.
+		 * (KIWI_FE_PASSWORD_MESSAGE) response within the login timeout. This
+		 * avoids a malicious client keeping the connection open by sending
+		 * irrelevant packets.
 		 */
-		uint64_t now_ts = machine_time_us();
-		if (now_ts - start_ts > login_timeout_ms * ((uint64_t)1000)) {
+		if (yb_od_client_login_timed_out(client, msg)) {
 			od_error(
 				&instance->logger, CONTEXT_AUTH_PASSTHROUGH,
 				client, server,
-				"Timeout during auth packet read from client (%"PRIu64" ms). Closing connection",
-				(now_ts - start_ts) / 1000);
+				"Timeout during auth packet read from client (login time %"PRIu64" ms, limit %"PRIu32" ms). Closing connection",
+				yb_od_client_login_elapsed_ms(client),
+				client->config_listen->client_login_timeout);
 			yb_client_exit_mid_passthrough(server, instance);
 			if (msg != NULL)
 				machine_msg_free(msg);
@@ -435,6 +452,7 @@ yb_forward_auth_pkt_server_to_client(od_client_t *client, od_server_t *server,
 					&instance->logger,
 					CONTEXT_AUTH_PASSTHROUGH, NULL, server,
 					"failed to parse authentication message");
+				machine_msg_free(msg);
 				yb_control_connection_failed(server, instance);
 				od_frontend_fatal(
 					client, KIWI_PROTOCOL_VIOLATION,
@@ -471,10 +489,16 @@ yb_forward_auth_pkt_server_to_client(od_client_t *client, od_server_t *server,
 			continue;
 
 		case YB_KIWI_BE_FATAL_FOR_LOGICAL_CONNECTION:
+			machine_msg_free(msg);
 			yb_handle_fatalforlogicalconnection_pkt(client, server);
 
 			/* No need to wait for the Auth packet */
 			return YB_CLI_AUTH_FAILED;
+
+		case YB_KIWI_BE_OBJECT_DROPPED:
+			/* No action needed, auth will fail on following ErrorResponse */
+			machine_msg_free(msg);
+			continue;
 
 		case KIWI_BE_ERROR_RESPONSE:
 		default:
@@ -658,6 +682,11 @@ int yb_auth_frontend_passthrough(od_client_t *client, od_server_t *server)
 		case YB_KIWI_BE_FATAL_FOR_LOGICAL_CONNECTION:
 			yb_handle_fatalforlogicalconnection_pkt(client, server);
 			rc_auth = -1;
+			machine_msg_free(msg);
+			continue;
+
+		case YB_KIWI_BE_OBJECT_DROPPED:
+			/* No action needed, auth will fail on following ErrorResponse */
 			machine_msg_free(msg);
 			continue;
 
