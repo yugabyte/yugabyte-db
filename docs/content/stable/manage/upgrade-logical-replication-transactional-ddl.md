@@ -10,20 +10,15 @@ menu:
     parent: manage-upgrade-deployment
     weight: 707
 type: docs
-rightNav:
-  hideH4: true
 ---
 
-Starting in v2026.2, logical replication supports [transactional DDL](../../additional-features/change-data-capture/using-logical-replication/advanced-topic/#transactional-ddl). To stream DDLs and publication changes made in transaction blocks, a replication slot reads them from the system catalog. Replication slots created before v2026.2 must be prepared for this while upgrading YugabyteDB to v2026.2 or later. The steps depend on how the slot detects publication changes:
+Starting in v2026.2, logical replication supports [transactional DDL](../../additional-features/change-data-capture/using-logical-replication/advanced-topic/#transactional-ddl). To stream DDLs and publication changes made in transaction blocks, a replication slot reads them from the system catalog. Every replication slot created before the upgrade to v2026.2 or later is finalized must be prepared for this during the upgrade, whether or not you use transactional DDL.
 
-- Slots created in v2026.1 use [implicit publication detection](../../additional-features/change-data-capture/using-logical-replication/advanced-topic/#implicit-publication). See [Prepare slots that use implicit publication detection](#prepare-slots-that-use-implicit-publication-detection).
-- Slots created before v2026.1 use [periodic publication detection](../../additional-features/change-data-capture/using-logical-replication/advanced-topic/#periodic-publication). They must be converted to implicit publication detection, which requires pausing them after all nodes run the new version, but before you finalize the upgrade. See [Convert slots that use periodic publication detection](#convert-slots-that-use-periodic-publication-detection).
+You don't need these steps for gRPC streams, or for slots created after the upgrade to v2026.2 or later is finalized.
 
-{{< warning title="Important" >}}
-A slot that uses periodic publication detection and isn't paused before you finalize the upgrade becomes unusable, and you must drop it and [re-snapshot](../../additional-features/change-data-capture/using-logical-replication/upgrade-connector/#when-a-re-snapshot-is-required).
-{{< /warning >}}
+## Check how each slot detects publication changes
 
-To check which kind a slot is, run `yb-admin list_change_data_streams`. The stream of a slot that uses implicit publication detection has `detect_publication_changes_implicitly: true`:
+The steps for a slot depend on how it detects publication changes. A slot gets its mode when it is created, based on the version and flags of the universe at the time. To check the mode of each slot, run [yb-admin list_change_data_streams](../../admin/yb-admin/#list-change-data-streams):
 
 ```output
 streams {
@@ -35,9 +30,16 @@ streams {
 }
 ```
 
-You don't need these steps for gRPC streams, or for slots created in v2026.2 or later.
+- If the stream of the slot has `detect_publication_changes_implicitly: true`, the slot uses [implicit publication detection](../../additional-features/change-data-capture/using-logical-replication/advanced-topic/#implicit-publication). You prepare it after you finalize the upgrade. See [Prepare slots that use implicit publication detection](#prepare-slots-that-use-implicit-publication-detection).
+- Otherwise, the slot uses [periodic publication detection](../../additional-features/change-data-capture/using-logical-replication/advanced-topic/#periodic-publication). It must be converted to implicit publication detection, which requires pausing it after all nodes run the new version, but before you finalize the upgrade. See [Convert slots that use periodic publication detection](#convert-slots-that-use-periodic-publication-detection).
 
-Until a slot is prepared, the connector fails to start streaming from it after the upgrade is finalized, with an error similar to the following:
+{{< warning title="Important" >}}
+A slot that uses periodic publication detection and isn't paused before you finalize the upgrade becomes unusable, and you must drop it and [re-snapshot](../../additional-features/change-data-capture/using-logical-replication/upgrade-connector/#when-a-re-snapshot-is-required).
+
+Converting a slot requires a universe that already runs v2026.1 or later, with that upgrade finalized. If you upgrade from an earlier version, either upgrade to v2026.1 and finalize that upgrade first, or plan to drop and re-snapshot every slot that uses periodic publication detection.
+{{< /warning >}}
+
+After the upgrade is finalized, the connector fails to start streaming from a slot that uses implicit publication detection until the slot is prepared, with an error similar to the following:
 
 ```output
 Replication slot <slot-name> lacks the catalog tables used to decode transactional DDL. Stop its consumer and run 'yb-admin prepare_replication_slots_for_transactional_ddl <slot-name>'
@@ -45,7 +47,7 @@ Replication slot <slot-name> lacks the catalog tables used to decode transaction
 
 The following steps use [yb-admin](../../admin/yb-admin/) and [yb-ts-cli](../../admin/yb-ts-cli/). Run yb-admin with `--master_addresses <master-addresses>`, the comma-separated list of YB-Master hosts and ports.
 
-### Raise the retention flags
+## Raise the retention flags
 
 The connector is stopped during the following steps, and must resume before the slot expires. Before you stop the connector, raise the following flags to at least 24 hours (86400 seconds):
 
@@ -59,11 +61,24 @@ Set the flags at runtime using `yb-ts-cli set_flag`, and also in the flags confi
 For example, on a YB-TServer:
 
 ```sh
-./bin/yb-ts-cli --server_address=<tserverIpAddress:tserverPort> set_flag cdc_wal_retention_time_secs 86400
-./bin/yb-ts-cli --server_address=<tserverIpAddress:tserverPort> set_flag cdc_intent_retention_ms 86400000
+./bin/yb-ts-cli --server_address=<tserver-host>:9100 set_flag cdc_wal_retention_time_secs 86400
+./bin/yb-ts-cli --server_address=<tserver-host>:9100 set_flag cdc_intent_retention_ms 86400000
 ```
 
-### Prepare slots that use implicit publication detection
+On a YB-Master:
+
+```sh
+./bin/yb-ts-cli --server_address=<master-host>:7100 set_flag cdc_wal_retention_time_secs 86400
+./bin/yb-ts-cli --server_address=<master-host>:7100 set_flag cdc_intent_retention_ms 86400000
+./bin/yb-ts-cli --server_address=<master-host>:7100 set_flag log_min_seconds_to_retain 86400
+./bin/yb-ts-cli --server_address=<master-host>:7100 set_flag cdc_min_replicated_index_considered_stale_secs_master 86400
+```
+
+When you revert the flags at the end of the procedure, restore the original values both at runtime and in the flags configuration of each server. Otherwise, the next restart brings back the 24-hour retention. Revert `cdc_intent_retention_ms` before `cdc_wal_retention_time_secs`.
+
+## Prepare slots that use implicit publication detection
+
+Use these steps only if every slot in the universe uses implicit publication detection. If any slot uses periodic publication detection, follow [Convert slots that use periodic publication detection](#convert-slots-that-use-periodic-publication-detection), which covers both kinds of slots.
 
 1. Upgrade YB-Masters and YB-TServers to the new version as described in [Upgrade YugabyteDB](../upgrade-deployment/).
 
@@ -73,7 +88,7 @@ For example, on a YB-TServer:
 
 1. [Finalize the upgrade](../upgrade-deployment/#a-finalize-phase).
 
-1. Prepare the replication slots:
+1. Prepare the replication slots using [prepare_replication_slots_for_transactional_ddl](../../admin/yb-admin/#prepare-replication-slots-for-transactional-ddl):
 
     ```sh
     ./bin/yb-admin \
@@ -88,13 +103,15 @@ For example, on a YB-TServer:
     Prepared replication slots for transactional DDL: [demo_slot]
     ```
 
+    The command also marks every slot that uses periodic publication detection and isn't paused as unusable. It doesn't prepare such a slot.
+
     If the command reports a YB-Master that it can't reach, fix the YB-Master and run the command again. It is safe to run the command more than once.
 
 1. Start the connector.
 
-1. After the connector has caught up, revert the flags you raised to their original values. Revert `cdc_intent_retention_ms` before `cdc_wal_retention_time_secs`.
+1. After the connector has caught up, [revert the flags](#raise-the-retention-flags) you raised to their original values.
 
-### Convert slots that use periodic publication detection
+## Convert slots that use periodic publication detection
 
 To convert a slot to implicit publication detection, you set a catalog barrier on the slot, let the connector stream every change up to the barrier, and pause the slot. After you finalize the upgrade, `prepare_replication_slots_for_transactional_ddl` converts the paused slot, and the connector resumes from the barrier.
 
@@ -108,7 +125,7 @@ If you have slots of both kinds, perform steps 1 to 7 for each slot that uses pe
 
 1. Stop the connector.
 
-1. Set a catalog barrier on the slot:
+1. Set a catalog barrier on the slot using [set_replication_slot_catalog_barrier](../../admin/yb-admin/#set-replication-slot-catalog-barrier):
 
     ```sh
     ./bin/yb-admin \
@@ -116,9 +133,13 @@ If you have slots of both kinds, perform steps 1 to 7 for each slot that uses pe
         set_replication_slot_catalog_barrier <slot-name>
     ```
 
-    The command prints the barrier time. Note it down.
+    The command prints the barrier time. The 24-hour window for preparing the slot starts at this time.
 
-1. Pause the slot:
+    ```output
+    Catalog barrier of replication slot demo_slot is at <hybrid-time>
+    ```
+
+1. Pause the slot using [pause_replication_slot](../../admin/yb-admin/#pause-replication-slot):
 
     ```sh
     ./bin/yb-admin \
@@ -141,9 +162,15 @@ If you have slots of both kinds, perform steps 1 to 7 for each slot that uses pe
 
     Pausing a slot doesn't stop a connector that is already streaming from it.
 
+    Until you finalize the upgrade and prepare the slot, or release the slot, a connector can't start streaming from a paused slot, and fails with an error similar to the following:
+
+    ```output
+    Replication slot <slot-name> is paused for conversion to an implicit slot. Run 'yb-admin prepare_replication_slots_for_transactional_ddl' after finalizing the upgrade to convert it, or 'yb-admin release_replication_slot <slot-name>' to stream it without converting it
+    ```
+
 1. [Finalize the upgrade](../upgrade-deployment/#a-finalize-phase).
 
-1. Within 24 hours (the value of `cdc_intent_retention_ms` that you set) of setting the catalog barrier, prepare the replication slots:
+1. Within 24 hours (the value of `cdc_intent_retention_ms` that you set) of setting the catalog barrier, prepare the replication slots using [prepare_replication_slots_for_transactional_ddl](../../admin/yb-admin/#prepare-replication-slots-for-transactional-ddl):
 
     ```sh
     ./bin/yb-admin \
@@ -161,11 +188,11 @@ If you have slots of both kinds, perform steps 1 to 7 for each slot that uses pe
 
 1. Start the connector. It resumes streaming from the barrier time.
 
-1. After the connector has caught up, revert the flags you raised to their original values. Revert `cdc_intent_retention_ms` before `cdc_wal_retention_time_secs`.
+1. After the connector has caught up, [revert the flags](#raise-the-retention-flags) you raised to their original values.
 
     Don't revert the flags before the connector has caught up. Lowering `cdc_intent_retention_ms` too early can expire the slot.
 
-#### Roll back the upgrade
+### Roll back the upgrade
 
 To roll back an upgrade after you have set a catalog barrier on a slot, do the following:
 
@@ -173,7 +200,7 @@ To roll back an upgrade after you have set a catalog barrier on a slot, do the f
 
     A connector started after the barrier was set doesn't stream changes committed after the barrier time until it is restarted.
 
-1. While the YB-Masters still run the new version, release each of those slots:
+1. While the YB-Masters still run the new version, release each of those slots using [release_replication_slot](../../admin/yb-admin/#release-replication-slot):
 
     ```sh
     ./bin/yb-admin \
@@ -191,6 +218,6 @@ To roll back an upgrade after you have set a catalog barrier on a slot, do the f
 
 1. Start the connectors.
 
-1. After the connectors have caught up, revert the flags you raised to their original values. Revert `cdc_intent_retention_ms` before `cdc_wal_retention_time_secs`.
+1. After the connectors have caught up, [revert the flags](#raise-the-retention-flags) you raised to their original values.
 
-You can also use `release_replication_slot` to resume streaming from a paused slot without converting it.
+You can also use `release_replication_slot` to resume streaming from a paused slot without converting it. If you release a slot after you finalize the upgrade, you can't convert it anymore, because a slot can't be paused after the upgrade is finalized. The next run of `prepare_replication_slots_for_transactional_ddl` marks the slot unusable, and you must drop it and re-snapshot.

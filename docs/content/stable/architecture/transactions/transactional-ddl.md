@@ -3,8 +3,6 @@ title: Transactional DDL
 headerTitle: Transactional DDL
 linkTitle: Transactional DDL
 description: How YugabyteDB rolls back DDL statements that run inside a transaction block.
-tags:
-  feature: early-access
 menu:
   stable:
     identifier: architecture-transactional-ddl
@@ -21,13 +19,21 @@ YugabyteDB's transactional DDL provides similar guarantees for rolling back DDL 
 To try rolling back a DDL statement, see [Transactional DDL](../../../explore/transactions/transactional-ddl/).
 {{</lead>}}
 
-## Enable transactional DDL
+## Configure transactional DDL {#enable-transactional-ddl}
 
-{{<tags/feature/ea idea="1677">}} Support for transactional DDL is disabled by default. To enable the feature, set the [yb-tserver](../../../reference/configuration/yb-tserver/) flag `ysql_yb_ddl_transaction_block_enabled` to true.
+Starting in v2026.2, transactional DDL is enabled by default. In earlier versions, it is disabled by default.
 
-{{< warning title="Warning" >}}
+The [yb-tserver](../../../reference/configuration/yb-tserver/#ysql-yb-ddl-transaction-block-enabled) flag `ysql_yb_ddl_transaction_block_enabled` controls transactional DDL. Transactional DDL and [table-level locks](../concurrency-control/#table-level-locks) depend on each other, so `ysql_yb_ddl_transaction_block_enabled` and `enable_object_locking_for_table_locks` must both be true or both be false.
 
-In versions earlier than v2026.2, do not enable transactional DDL if you are using CDC. Starting in v2026.2, CDC supports transactional DDL in both [logical replication](../../../additional-features/change-data-capture/using-logical-replication/advanced-topic/#transactional-ddl) (PostgreSQL) and the [gRPC protocol](../../../additional-features/change-data-capture/using-yugabytedb-grpc-replication/). Logical replication slots created before v2026.2 require additional steps during upgrade before they can be used with transactional DDL. If you don't perform these steps when you upgrade, the replication slots can become unusable. For the steps, see [Upgrade replication slots for transactional DDL](../../../manage/upgrade-logical-replication-transactional-ddl/).
+When you upgrade a universe to v2026.2 or later, transactional DDL takes effect only after you [finalize the upgrade](../../../manage/upgrade-deployment/#a-finalize-phase).
+
+To turn off transactional DDL on a running universe, first set `disable_global_object_locks` to true using a rolling restart. Then set `ysql_yb_ddl_transaction_block_enabled` and `enable_object_locking_for_table_locks` to false.
+
+{{< warning title="Important" >}}
+
+Logical replication slots created before v2026.2 must be prepared during the upgrade to v2026.2, whether or not you use transactional DDL. Slots that you don't prepare become unusable, and you must drop them and re-snapshot. For the steps, see [Upgrade replication slots for transactional DDL](../../../manage/upgrade-logical-replication-transactional-ddl/).
+
+Starting in v2026.2, CDC supports transactional DDL in both [logical replication](../../../additional-features/change-data-capture/using-logical-replication/advanced-topic/#transactional-ddl) (PostgreSQL) and the [gRPC protocol](../../../additional-features/change-data-capture/using-yugabytedb-grpc-replication/). In earlier versions, don't enable transactional DDL if you use CDC.
 
 {{< /warning >}}
 
@@ -37,7 +43,7 @@ All DDLs supported in YugabyteDB provide the same rollback capabilities as Postg
 
 Some DDL statements, such as DDLs on a database or tablespace, are disallowed in a transaction block in PostgreSQL, and are also disallowed in YugabyteDB.
 
-Starting in v2026.2, you can also use [savepoints](/stable/develop/learn/transactions/transactions-retries-ysql/#savepoints) in a transaction block that executes DDL statements. `ROLLBACK TO SAVEPOINT` rolls back the DDL statements executed after the savepoint, as in PostgreSQL.
+Starting in v2026.2, after the upgrade is finalized, you can also use [savepoints](/stable/develop/learn/transactions/transactions-retries-ysql/#savepoints) in a transaction block that executes DDL statements. `ROLLBACK TO SAVEPOINT` rolls back the DDL statements executed after the savepoint, as in PostgreSQL. Savepoint support for DDL is controlled by the yb-tserver flag `ysql_yb_enable_ddl_savepoint_support`, which is enabled by default in v2026.2 and requires `ysql_yb_ddl_transaction_block_enabled`.
 
 ## Limitations
 

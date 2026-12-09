@@ -1365,19 +1365,19 @@ Finally, advisory locks can be blocking or non-blocking:
 
 ## Table-level locks
 
-{{<tags/feature/ea idea="1114">}} Table-level locks for YSQL provide a mechanism to coordinate concurrent DML and DDL operations. The feature provides serializable semantics between DMLs and DDLs by introducing distributed locks on YSQL objects. PostgreSQL clients acquire locks to prevent DMLs and DDLs from running concurrently.
+Table-level locks for YSQL provide a mechanism to coordinate concurrent DML and DDL operations. The feature provides serializable semantics between DMLs and DDLs by introducing distributed locks on YSQL objects. PostgreSQL clients acquire locks to prevent DMLs and DDLs from running concurrently.
 
 ### Enable table-level locks
 
-Table-level locks are disabled by default. To enable the feature, set the [yb-tserver](../../../reference/configuration/yb-tserver/) flag `enable_object_locking_for_table_locks` to true.
+Starting in v2026.2, table-level locks are enabled by default. In earlier versions, they are disabled by default.
 
-As the table-level locks feature depends on Transactional DDL (currently not enabled by default), you need to enable the flag [ysql_yb_ddl_transaction_block_enabled](../../../architecture/transactions/transactional-ddl/#enable-transactional-ddl).
+The [yb-tserver](../../../reference/configuration/yb-tserver/) flag `enable_object_locking_for_table_locks` controls table-level locks. Table-level locks and [transactional DDL](../../../architecture/transactions/transactional-ddl/#enable-transactional-ddl) depend on each other, so `enable_object_locking_for_table_locks` and `ysql_yb_ddl_transaction_block_enabled` must both be true or both be false. When you upgrade a universe to v2026.2 or later, table-level locks take effect only after you finalize the upgrade.
 
-{{< warning title="Warning" >}}
+{{< note title="CDC" >}}
 
-Do not enable Transactional DDL on a cluster that uses CDC. Transactional DDL currently doesn't support CDC in both [logical replication](../../../architecture/docdb-replication/cdc-logical-replication/) (PostgreSQL) and the [gRPC protocol](../../../architecture/docdb-replication/change-data-capture/). Because table-level locks depend on Transactional DDL, you also must not enable table-level locks if you are using CDC.
+Starting in v2026.2, CDC supports transactional DDL, and so supports table-level locks. Logical replication slots created before v2026.2 must be prepared during the upgrade. See [Upgrade replication slots for transactional DDL](../../../manage/upgrade-logical-replication-transactional-ddl/). In earlier versions, don't enable transactional DDL or table-level locks if you use CDC.
 
-{{< /warning >}}
+{{< /note >}}
 
 ### Using table-level locks
 

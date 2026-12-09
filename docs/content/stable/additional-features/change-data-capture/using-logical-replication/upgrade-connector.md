@@ -92,6 +92,7 @@ A re-snapshot is required when the existing replication slot can't be reused:
 
 - The target release notes call out a breaking change that isn't backward compatible with existing slots or offsets.
 - The replication slot has expired or become invalid (for example, after certain DDL changes, after point-in-time recovery, or, in versions earlier than v2026.1.2.0, after you add an expired or not-of-interest table to the publication).
+- The replication slot was marked unusable with transactional DDL during an upgrade to v2026.2 or later, because it uses periodic publication detection and wasn't paused before the upgrade was finalized. See [Upgrade replication slots for transactional DDL](../../../../manage/upgrade-logical-replication-transactional-ddl/).
 - You are planning a YSQL major upgrade (PostgreSQL 11 to PostgreSQL 15); see [Upgrade across a YSQL major version](#ysql-major-upgrade) for the supported flow that avoids a full re-snapshot.
 
 To re-snapshot:
@@ -118,9 +119,9 @@ For the full procedure, see [YSQL major upgrade - logical replication](../../../
 
 ## Upgrade YugabyteDB to v2026.2 or later {#transactional-ddl-upgrade}
 
-Starting in v2026.2, logical replication supports [transactional DDL](../advanced-topic/#transactional-ddl). Replication slots created before v2026.2 require additional steps during upgrade before they can be used with transactional DDL.
+Starting in v2026.2, logical replication supports [transactional DDL](../advanced-topic/#transactional-ddl). Every replication slot created before v2026.2 must be prepared during the upgrade to v2026.2, whether or not you use transactional DDL. A slot that isn't prepared can become unusable.
 
-gRPC streams and slots created in v2026.2 or later don't need these steps.
+gRPC streams and slots created after the upgrade to v2026.2 is finalized don't need these steps.
 
 For the full procedure, see [Upgrade replication slots for transactional DDL](../../../../manage/upgrade-logical-replication-transactional-ddl/).
 

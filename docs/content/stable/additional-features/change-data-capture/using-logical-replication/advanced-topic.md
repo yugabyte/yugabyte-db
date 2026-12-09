@@ -115,7 +115,7 @@ As the publication was created for ALL TABLES, ALTER PUBLICATION is not required
 
 Available in v2026.1 and later.
 
-The mode is fixed per slot when the slot is created. A slot created with implicit publication can't stream if `ysql_yb_enable_implicit_dynamic_tables_logical_replication` is later set to `false`.
+A slot gets its mode when the slot is created. When you upgrade to v2026.2 or later, you can convert a slot that uses periodic publication to implicit publication. For details, see [Upgrade replication slots for transactional DDL](../../../../manage/upgrade-logical-replication-transactional-ddl/). A slot that uses implicit publication, including a converted slot, can't stream if `ysql_yb_enable_implicit_dynamic_tables_logical_replication` is later set to `false`.
 
 When implicit publication is enabled (the default), changes to a publication are reflected in the logical replication polling tables list at the correct commit time. No events from newly added tables are missed. This behavior matches PostgreSQL. (Implicit publication applies only to the logical replication model of CDC.)
 
@@ -203,13 +203,15 @@ With [transactional DDL](../../../../architecture/transactions/transactional-ddl
 - A DDL that is rolled back, either with the transaction or to a [savepoint](../../../../architecture/transactions/transactional-ddl/#rollback-capabilities), is never seen by the client. Changes that are rolled back with it are not streamed, and later changes are streamed with the schema the table had before the rolled-back DDL.
 - Publication changes made in a transaction take effect at the point in the transaction where they are made, and only if the transaction commits.
 
+The publication behavior and the examples in this section apply to slots that use [implicit publication](#implicit-publication), the default.
+
 {{< warning title="Important" >}}
-Replication slots created before v2026.2 require additional steps during upgrade before they can be used with transactional DDL. If you don't perform these steps when you upgrade, the replication slots can become unusable, and you must drop them and re-snapshot. For the steps, see [Upgrade replication slots for transactional DDL](../../../../manage/upgrade-logical-replication-transactional-ddl/).
+Every replication slot created before v2026.2 must be prepared during the upgrade to v2026.2, whether or not you use transactional DDL. Slots that you don't prepare can become unusable, and you must drop them and re-snapshot. For the steps, see [Upgrade replication slots for transactional DDL](../../../../manage/upgrade-logical-replication-transactional-ddl/).
 {{< /warning >}}
 
 The following example illustrates schema changes in transaction blocks. The client used for the example is [pg_recvlogical](../../../../explore/change-data-capture/#try-it-out).
 
-1. Create a table and create the replication slot. `pg_recvlogical` uses the `test_decoding` output plugin by default.
+1. Create a table and create the replication slot. If you ran the [schema evolution](#schema-evolution) example, first drop `demo_table` and run `pg_recvlogical -d yugabyte --slot=demo_slot --drop-slot`. `pg_recvlogical` uses the `test_decoding` output plugin by default.
 
     ```sql
     CREATE TABLE demo_table (id INT PRIMARY KEY, name TEXT);

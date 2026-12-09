@@ -4,8 +4,6 @@ headerTitle: Transactional DDL
 linkTitle: Transactional DDL
 description: Learn how to roll back DDL statements in a YugabyteDB transaction using transactional DDL.
 headcontent: Learn how to roll back DDL statements in a transaction
-tags:
-   feature: early-access
 menu:
   stable:
     identifier: transactional-ddl
@@ -22,7 +20,7 @@ For more information and current limitations, see [Transactional DDL](../../../a
 
 {{< note title="Before you start" >}}
 
-{{<tags/feature/ea idea="1677">}}This example requires transactional DDL (disabled by default). Create and connect to a YugabyteDB universe, then enable `ysql_yb_ddl_transaction_block_enabled` as described in [Enable transactional DDL](../../../architecture/transactions/transactional-ddl/#enable-transactional-ddl).
+Create and connect to a YugabyteDB universe running v2026.2 or later, where transactional DDL is enabled by default. If you upgraded the universe, finalize the upgrade first. For details, see [Configure transactional DDL](../../../architecture/transactions/transactional-ddl/#enable-transactional-ddl).
 
 {{< /note >}}
 

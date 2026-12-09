@@ -93,6 +93,8 @@ For some xCluster setups, before upgrading, you should run a verification script
 
 - If your database uses the [pgvector](../../additional-features/pg-extensions/extension-pgvector/) `vector` extension, follow the steps in [Upgrade vector indexes](../../additional-features/pg-extensions/extension-pgvector/#upgrade-vector-indexes) before you upgrade.
 
+- If you use [CDC with logical replication](../../additional-features/change-data-capture/using-logical-replication/) and upgrade to v2026.2 or later, follow the steps in [Upgrade replication slots for transactional DDL](../upgrade-logical-replication-transactional-ddl/). Some of the steps must be done before you finalize the upgrade. A replication slot that uses periodic publication detection and isn't paused before you finalize becomes unusable.
+
 ## Upgrade YugabyteDB cluster
 
 You upgrade a cluster in the following phases:
@@ -189,6 +191,10 @@ New features that require format changes will not be available until the upgrade
 If you are satisfied with the new version, proceed to the [Finalize Phase](#a-finalize-phase). If you encounter any issues, you can proceed to [Rollback Phase](#b-rollback-phase).
 
 ### A. Finalize Phase
+
+{{< warning title="CDC with logical replication" >}}
+If you upgrade to v2026.2 or later and use CDC with logical replication, pause every replication slot that uses periodic publication detection before you finalize the upgrade. Otherwise, those slots become unusable. See [Upgrade replication slots for transactional DDL](../upgrade-logical-replication-transactional-ddl/).
+{{< /warning >}}
 
 #### 1. Promote AutoFlags
 
