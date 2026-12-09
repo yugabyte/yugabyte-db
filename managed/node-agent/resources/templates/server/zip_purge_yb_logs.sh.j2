@@ -239,6 +239,37 @@ readonly YCQL_AUDIT_START_RE='^[IWEF][0-9]+ [0-9]+:[0-9]+:[0-9]+'
 readonly YSQL_JSON_AUDIT_PATTERN=',"message":"AUDIT: '
 readonly YSQL_JSON_START_RE='^[{]'
 
+# Starting postgres, and turning jsonlog on or off, opens a .log and a .json
+# file of the same name; log_rotation_size rotates each file on its own, so
+# other names don't pair up. While jsonlog is on, a .log named after the latest
+# such pair was written with jsonlog on, so its records are in .json files too.
+# The running config is read rather than a flag from YBA, which a gflags
+# change could leave stale: a stale "on" would skip a .log holding the only
+# copy of its records.
+init_postgres_jsonlog_state() {
+  local log_dir=$1
+  local conf=${ysql_pg_conf_file:-}
+  if [ -z "$conf" ]; then
+    conf=$(ps -eo args= 2>/dev/null | grep -o -- '-c config_file=[^ ]*' | head -n 1 |
+      cut -d= -f2-) || true
+  fi
+  pg_jsonlog_on=false
+  if [ -n "$conf" ] && [ -r "$conf" ] &&
+      grep -E '^[[:space:]]*log_destination[[:space:]]*=' "$conf" | tail -n 1 |
+        grep -q jsonlog; then
+    pg_jsonlog_on=true
+  fi
+  pg_latest_log_json_pair=""
+  local base
+  while IFS= read -r base; do
+    if [ -e "$log_dir/$base.log" ] || [ -e "$log_dir/$base.log.gz" ]; then
+      pg_latest_log_json_pair=$base
+    fi
+  done < <(find "$log_dir" -maxdepth 1 -type f \
+             \( -name 'postgresql-*.json' -o -name 'postgresql-*.json.gz' \) 2>/dev/null |
+           sed -E 's|.*/||; s/[.]json([.]gz)?$//' | sort -u)
+}
+
 archive_postgres_audit_lines() {
   case "$1" in
     *.json)
@@ -250,8 +281,16 @@ archive_postgres_audit_lines() {
       # archived instead. A .log with a .json twin may hold no records at all:
       # the syslogger opens it even when log_destination leaves out stderr.
       local base=${1%.log}
+      local name
+      name=$(basename "$base")
       if [ -e "$base.json" ] || [ -e "$base.json.gz" ] ||
-          [ -e "$2/$(basename "$base").audit.json.gz" ]; then
+          [ -e "$2/$name.audit.json.gz" ]; then
+        return 0
+      fi
+      # Started by size-based rotation since jsonlog was last turned on.
+      local latest_pair=${pg_latest_log_json_pair:-}
+      if [ "${pg_jsonlog_on:-false}" == true ] && [ -n "$latest_pair" ] &&
+          [[ "$name" > "$latest_pair" ]]; then
         return 0
       fi
       archive_audit_lines "$1" "$2" "$YSQL_AUDIT_PATTERN" "YSQL" "$ysql_audit_line_start_regex"
@@ -483,6 +522,7 @@ for daemon_type in $daemon_types; do
   if [ "$daemon_type" == "tserver" ] && [ "$ysql_audit_log_retention_days" -gt 0 ]; then
     pg_archive_fn="archive_postgres_audit_lines"
     pg_archive_audit_dir="$ysql_audit_dir"
+    init_postgres_jsonlog_state "$YB_LOG_DIR"
   fi
 
   # log_destination=jsonlog writes postgresql-*.json. Plain .log and .json files

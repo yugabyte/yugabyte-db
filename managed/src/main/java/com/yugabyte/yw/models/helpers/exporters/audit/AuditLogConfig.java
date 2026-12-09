@@ -7,6 +7,7 @@ import com.yugabyte.yw.common.PlatformServiceException;
 import io.swagger.annotations.ApiModel;
 import io.swagger.annotations.ApiModelProperty;
 import java.util.List;
+import java.util.Objects;
 import javax.validation.constraints.NotNull;
 import lombok.Data;
 import org.apache.commons.collections4.CollectionUtils;
@@ -42,20 +43,37 @@ public class AuditLogConfig {
   }
 
   /**
-   * Rejects a YSQL or YCQL audit log retention period on a Kubernetes universe. Retention is
-   * applied by the node agent's log purge script, which pods don't run.
+   * Rejects setting a YSQL or YCQL audit log retention period on a Kubernetes universe. Retention
+   * is applied by the node agent's log purge script, which pods don't run. A period equal to the
+   * stored one passes, so a value accepted before this check doesn't block other audit changes.
+   *
+   * @param current the stored config, or null for a new universe
    */
-  public static void checkLogRetentionSupported(AuditLogConfig config, boolean kubernetes) {
-    if (!kubernetes || config == null) {
+  public static void checkLogRetentionSupported(
+      AuditLogConfig requested, AuditLogConfig current, boolean kubernetes) {
+    if (!kubernetes || requested == null) {
       return;
     }
-    Integer ysqlDays =
-        config.ysqlAuditConfig != null ? config.ysqlAuditConfig.getLogRetentionDays() : null;
-    Integer ycqlDays =
-        config.ycqlAuditConfig != null ? config.ycqlAuditConfig.getLogRetentionDays() : null;
-    if ((ysqlDays != null && ysqlDays > 0) || (ycqlDays != null && ycqlDays > 0)) {
+    if (setsNewRetention(ysqlRetentionDays(requested), ysqlRetentionDays(current))
+        || setsNewRetention(ycqlRetentionDays(requested), ycqlRetentionDays(current))) {
       throw new PlatformServiceException(
           BAD_REQUEST, "Audit log retention is not supported for Kubernetes universes.");
     }
+  }
+
+  private static boolean setsNewRetention(int requested, int current) {
+    return requested > 0 && requested != current;
+  }
+
+  private static int ysqlRetentionDays(AuditLogConfig config) {
+    return config == null || config.ysqlAuditConfig == null
+        ? 0
+        : Objects.requireNonNullElse(config.ysqlAuditConfig.getLogRetentionDays(), 0);
+  }
+
+  private static int ycqlRetentionDays(AuditLogConfig config) {
+    return config == null || config.ycqlAuditConfig == null
+        ? 0
+        : Objects.requireNonNullElse(config.ycqlAuditConfig.getLogRetentionDays(), 0);
   }
 }

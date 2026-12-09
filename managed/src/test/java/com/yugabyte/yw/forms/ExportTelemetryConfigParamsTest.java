@@ -144,15 +144,36 @@ public class ExportTelemetryConfigParamsTest extends FakeDBApplication {
     params.setModifiedExportTypes(Collections.singletonList(ExportType.AUDIT_LOGS));
     params.verifyParams(k8sUniverse, true);
 
-    // A retention period stored earlier must not block changes to other sections.
+    // VM universes keep retention.
     params.setTelemetryConfig(
-        TelemetryConfig.builder().auditLogConfig(retentionConfig(7, null)).build());
-    params.setModifiedExportTypes(Collections.singletonList(ExportType.QUERY_LOGS));
+        TelemetryConfig.builder().auditLogConfig(retentionConfig(7, 3)).build());
+    params.verifyParams(universe, true);
+  }
+
+  // Periods accepted before the check must not block other audit changes, such as the UI
+  // re-sending the stored YCQL config while it clears only the YSQL one.
+  @Test
+  public void testStoredAuditLogRetentionDoesNotBlockAuditChangesOnKubernetes() {
+    Universe k8sUniverse =
+        Universe.saveDetails(
+            k8sUniverse().getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.getPrimaryCluster().userIntent.auditLogConfig = retentionConfig(7, 3);
+              u.setUniverseDetails(details);
+            });
+    ExportTelemetryConfigParams params =
+        paramsFor(TelemetryConfig.builder().auditLogConfig(retentionConfig(7, 3)).build());
+    params.setModifiedExportTypes(Collections.singletonList(ExportType.AUDIT_LOGS));
     params.verifyParams(k8sUniverse, true);
 
-    // VM universes keep retention.
-    params.setModifiedExportTypes(Collections.singletonList(ExportType.AUDIT_LOGS));
-    params.verifyParams(universe, true);
+    params.setTelemetryConfig(
+        TelemetryConfig.builder().auditLogConfig(retentionConfig(0, 3)).build());
+    params.verifyParams(k8sUniverse, true);
+
+    params.setTelemetryConfig(
+        TelemetryConfig.builder().auditLogConfig(retentionConfig(7, 5)).build());
+    assertThrows(PlatformServiceException.class, () -> params.verifyParams(k8sUniverse, true));
   }
 
   private ExportTelemetryConfigParams paramsFor(TelemetryConfig telemetryConfig) {

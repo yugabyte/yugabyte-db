@@ -1181,7 +1181,7 @@ public class UniverseCRUDHandler {
 
       isK8s = c.userIntent.getAllCloudTypes().contains(Common.CloudType.kubernetes);
       checkYbdbInbuiltYbcIsK8sOnly(c, c.userIntent);
-      AuditLogConfig.checkLogRetentionSupported(c.userIntent.auditLogConfig, isK8s);
+      AuditLogConfig.checkLogRetentionSupported(c.userIntent.auditLogConfig, null, isK8s);
       c.validate(
           !cloudEnabled,
           isAuthEnforced,
