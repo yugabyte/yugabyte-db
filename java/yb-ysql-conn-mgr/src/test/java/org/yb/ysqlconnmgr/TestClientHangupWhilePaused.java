@@ -14,6 +14,7 @@
 package org.yb.ysqlconnmgr;
 
 import static org.yb.AssertionWrappers.assertLessThan;
+import static org.yb.AssertionWrappers.assertTrue;
 
 import java.util.Collections;
 import java.util.HashMap;
@@ -22,6 +23,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
 import org.yb.minicluster.MiniYBClusterBuilder;
+import org.yb.pgsql.ConnectionEndpoint;
 import org.yb.util.RequiresLinux;
 
 /**
@@ -35,6 +37,8 @@ import org.yb.util.RequiresLinux;
 @RequiresLinux
 @RunWith(value = YBTestRunner.class)
 public class TestClientHangupWhilePaused extends BaseYsqlConnMgr {
+
+  private static final String SLEEP_SQL = "SELECT pg_sleep(60)";
 
   public TestClientHangupWhilePaused() {
     // Certificates are issued for IP addresses, not hostnames.
@@ -50,14 +54,14 @@ public class TestClientHangupWhilePaused extends BaseYsqlConnMgr {
   @Test
   public void testDisconnectWhilePausedAfterSync() throws Exception {
     restartWithFlags(Collections.emptyMap());
-    assertDisconnectWhilePausedCancelsStatement(rawConnBuilder(), 0);
+    assertDisconnectWhilePausedCancelsStatement(false, 0);
   }
 
   // More client bytes after the Sync than the readahead holds, so the FIN waits behind them.
   @Test
   public void testDisconnectWithFullReadaheadWhilePausedAfterSync() throws Exception {
     restartWithFlags(Collections.singletonMap("ysql_conn_mgr_readahead_buffer_size", "64"));
-    assertDisconnectWhilePausedCancelsStatement(rawConnBuilder(), 4096);
+    assertDisconnectWhilePausedCancelsStatement(false, 4096);
   }
 
   // As above over TLS, with a 64 KB Query so that TLS records stay on the socket ahead of the FIN.
@@ -68,13 +72,13 @@ public class TestClientHangupWhilePaused extends BaseYsqlConnMgr {
     flags.put("certs_for_client_dir", certsDir());
     flags.put("ysql_conn_mgr_readahead_buffer_size", "64");
     restartWithFlags(flags);
-    assertDisconnectWhilePausedCancelsStatement(rawConnBuilder().ssl(), 65536);
+    assertDisconnectWhilePausedCancelsStatement(true, 65536);
   }
 
   // A client sends Parse/Bind/Execute for an INSERT and a COMMIT, then a Sync, and closes its
   // socket right away, without waiting for the reply. Conn mgr has read the batch before it sees
   // the FIN, so the batch must still run, as Postgres would run it: the INSERT must commit, and
-  // the backend must go back to the pool for the next client. A batch this small reaches the
+  // the same backend must go back to the pool for the next client. A batch this small reaches the
   // backend whether conn mgr notices the disconnect before or after writing it, because the
   // cleanup flushes what is left; the poll waits for the write only to keep that flush from
   // blocking on a batch larger than the socket buffers, which this test does not cover. Only this
@@ -93,8 +97,12 @@ public class TestClientHangupWhilePaused extends BaseYsqlConnMgr {
     }
 
     long startMs;
+    int pid;
     try (WireConn conn = rawConnBuilder().connect()) {
-      conn.createPipeline().query("BEGIN").run();
+      pid = conn.createPipeline()
+          .query("BEGIN")
+          .query("SELECT pg_backend_pid()").label("pid")
+          .run().intValue("pid");
       conn.createPipeline()
           .parse("INSERT INTO paused_hangup_t VALUES (1)").bind().execute()
           .parse("COMMIT").bind().execute()
@@ -104,8 +112,11 @@ public class TestClientHangupWhilePaused extends BaseYsqlConnMgr {
       conn.closeAbruptly();
     }
 
-    try (WireConn conn = rawConnBuilder().socketTimeoutMs(30000).connect()) {
-      conn.createPipeline().query("SELECT count(*) FROM paused_hangup_t").row("1").run();
+    try (WireConn conn = rawConnBuilder().connect()) {
+      conn.createPipeline()
+          .query("SELECT count(*) FROM paused_hangup_t").row("1")
+          .query("SELECT pg_backend_pid()").row(String.valueOf(pid))
+          .run();
     }
     assertNextClientGotBackendSoon(startMs, "right after an INSERT's Sync");
   }
@@ -115,20 +126,24 @@ public class TestClientHangupWhilePaused extends BaseYsqlConnMgr {
    * characters when tailBytes is above 0, and goes away while conn mgr has it paused on the Sync:
    * once with a FIN and once with a RST. Each time, conn mgr must cancel the sleep and give the
    * backend to the next client within seconds, however much of the Query is still unread.
+   *
+   * The next client must get the backend that was running the sleep. Only a cancel ends the sleep
+   * early and keeps its backend: one that conn mgr closed, or that died, is replaced by a new one.
    */
-  private void assertDisconnectWhilePausedCancelsStatement(
-      WireConn.Builder builder, int tailBytes) throws Exception {
+  private void assertDisconnectWhilePausedCancelsStatement(boolean ssl, int tailBytes)
+      throws Exception {
     for (boolean reset : new boolean[] {false, true}) {
       long startMs;
-      try (WireConn conn = builder.connect()) {
+      int pid;
+      try (WireConn conn = connBuilder(ssl).connect()) {
         Pipeline pipeline = conn.createPipeline()
-            .parse("SELECT pg_sleep(60)").bind().execute()
+            .parse(SLEEP_SQL).bind().execute()
             .sync();
         if (tailBytes > 0) {
           pipeline.query("SELECT '" + String.join("", Collections.nCopies(tailBytes, "a")) + "'");
         }
         pipeline.sendWithoutReading();
-        Thread.sleep(1000);
+        pid = waitForBackendRunning(SLEEP_SQL, ssl);
         // Over TLS, close() can block until conn mgr closes its side, so time from here.
         startMs = System.currentTimeMillis();
         if (reset) {
@@ -138,12 +153,39 @@ public class TestClientHangupWhilePaused extends BaseYsqlConnMgr {
         }
       }
 
-      try (WireConn conn = builder.socketTimeoutMs(30000).connect()) {
-        conn.createPipeline().query("SELECT 1").row("1").run();
+      try (WireConn conn = connBuilder(ssl).connect()) {
+        conn.createPipeline().query("SELECT pg_backend_pid()").row(String.valueOf(pid)).run();
       }
       assertNextClientGotBackendSoon(startMs, String.format(
           "with a %s while paused after its Sync, with a %d byte Query after the Sync",
           reset ? "RST" : "FIN", tailBytes));
+    }
+  }
+
+  private WireConn.Builder connBuilder(boolean ssl) {
+    WireConn.Builder builder = rawConnBuilder();
+    return ssl ? builder.ssl() : builder;
+  }
+
+  /**
+   * Waits until a backend is running sql and returns its pid. Asks Postgres directly: the pool's
+   * only backend is the one running it.
+   */
+  private int waitForBackendRunning(String sql, boolean ssl) throws Exception {
+    try (WireConn conn = connBuilder(ssl).endpoint(ConnectionEndpoint.POSTGRES).connect()) {
+      long deadlineMs = System.currentTimeMillis() + 10000;
+      while (true) {
+        int pid = conn.createPipeline()
+            .query("SELECT coalesce(min(pid), 0) FROM pg_stat_activity"
+                + " WHERE state = 'active' AND query = '" + sql + "'")
+            .label("pid")
+            .run().intValue("pid");
+        if (pid != 0) {
+          return pid;
+        }
+        assertTrue("No backend is running " + sql, System.currentTimeMillis() < deadlineMs);
+        Thread.sleep(100);
+      }
     }
   }
 
