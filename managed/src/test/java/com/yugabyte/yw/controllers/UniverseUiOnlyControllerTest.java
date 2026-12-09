@@ -2651,20 +2651,16 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
   }
 
   @Test
-  public void testUniverseUpdateChangeCAsFail() {
-    UUID rootCA = UUID.randomUUID();
-    UUID clientRootCA = UUID.randomUUID();
-    Universe u = setUpUniverseWithCAs(rootCA, clientRootCA, false);
-    UUID newRootCA = UUID.randomUUID();
-    UUID newClientRootCA = UUID.randomUUID();
-    u.getUniverseDetails().rootCA = newRootCA;
-    u.getUniverseDetails().setClientRootCA(newClientRootCA);
-    Result result = assertPlatformException(() -> doUpdateRequest(u));
-    assertErrorResponse(
-        result,
-        String.format(
-            "(rootCA from %s to %s, clientRootCA from %s to %s)",
-            rootCA, newRootCA, clientRootCA, newClientRootCA));
+  public void testUniverseUpdateIgnoresChangedCAs() throws Exception {
+    stubEditSubmit();
+    UUID rootCA = createCA("root_ca.crt");
+    UUID clientRootCA = createCA("client_ca.crt");
+    Universe u = addNode(setUpUniverseWithCAs(rootCA, clientRootCA, false));
+    u.getUniverseDetails().rootCA = UUID.randomUUID();
+    u.getUniverseDetails().setClientRootCA(UUID.randomUUID());
+    u.getUniverseDetails().rootAndClientRootCASame = true;
+    assertOk(doUpdateRequest(u));
+    assertCAs(captureEditParams(), rootCA, clientRootCA);
   }
 
   @Test
@@ -2675,22 +2671,14 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
     Universe u = addNode(setUpUniverseWithCAs(rootCA, clientRootCA, false));
     // As the CLI sends it. The omitted rootAndClientRootCASame reads as true.
     assertOk(doUpdateRequest(u, "rootCA", "clientRootCA", "rootAndClientRootCASame"));
-    UniverseDefinitionTaskParams submitted = captureEditParams();
-    assertFalse(submitted.rootAndClientRootCASame);
-    assertEquals(rootCA, submitted.rootCA);
-    assertEquals(clientRootCA, submitted.getClientRootCA());
+    assertCAs(captureEditParams(), rootCA, clientRootCA);
   }
 
-  @Test
-  public void testUniverseUpdateWithoutRootCAComparesSavedClientCA() throws Exception {
-    stubEditSubmit();
-    UUID rootCA = createCA("root_ca.crt");
-    Universe u = addNode(setUpUniverseWithCAs(rootCA, rootCA, true));
-    // With the CAs the same, the edit saves the root CA whatever clientRootCA holds.
-    u.getUniverseDetails().rootCA = null;
-    u.getUniverseDetails().setClientRootCA(UUID.randomUUID());
-    assertOk(doUpdateRequest(u));
-    assertEquals(rootCA, captureEditParams().getClientRootCA());
+  private static void assertCAs(
+      UniverseDefinitionTaskParams params, UUID rootCA, UUID clientRootCA) {
+    assertFalse(params.rootAndClientRootCASame);
+    assertEquals(rootCA, params.rootCA);
+    assertEquals(clientRootCA, params.getClientRootCA());
   }
 
   private Result doUpdateRequest(Universe u, String... omittedFields) {

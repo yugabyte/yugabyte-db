@@ -3109,6 +3109,13 @@ public class UniverseCRUDHandler {
 
     // Ahead of the update options check, which reports a TLS-only change as having no changes.
     checkEncryptionInTransitUnchanged(universe, taskParams);
+    // The edit keeps the stored CAs, which change through the TLS toggle and cert rotation tasks.
+    // The edit task saves the request's clientRootCA and rootAndClientRootCASame and gives new
+    // nodes its client CA, and clients such as the CLI leave them out (an omitted
+    // rootAndClientRootCASame reads as true).
+    taskParams.rootCA = universeDetails.rootCA;
+    taskParams.setClientRootCA(universeDetails.getRawClientRootCA());
+    taskParams.rootAndClientRootCASame = universeDetails.rootAndClientRootCASame;
 
     for (Cluster cluster : taskParams.clusters) {
       cluster.userIntent.setManagedLoadBalancer(
@@ -3374,18 +3381,12 @@ public class UniverseCRUDHandler {
   }
 
   /**
-   * TLS settings and CAs change through the TLS toggle and certificate rotation tasks, which update
-   * every cluster and the certificates together. An edit applies the TLS flags only to the nodes it
-   * adds or rolls (on Kubernetes it also deletes the TLS Secrets that the master pods it doesn't
-   * roll still mount), and saves the request's CA fields as the universe's.
-   *
-   * <p>Clients such as the CLI leave the CA fields out of an edit, so an omitted CA keeps the
-   * stored one. rootAndClientRootCASame is a primitive that reads as true when omitted, so the
-   * stored value is always kept: taking the request's would switch the client CA to the root CA.
+   * TLS changes go through the TLS toggle task, which updates every cluster and the certificates
+   * together. An edit applies them only to the nodes it adds or rolls; on Kubernetes it also
+   * deletes the TLS Secrets that the master pods it doesn't roll still mount.
    */
   private static void checkEncryptionInTransitUnchanged(
       Universe universe, UniverseDefinitionTaskParams taskParams) {
-    UniverseDefinitionTaskParams stored = universe.getUniverseDetails();
     Set<String> changes = new LinkedHashSet<>();
     for (Cluster newCluster : taskParams.clusters) {
       UserIntent curIntent = universe.getCluster(newCluster.uuid).userIntent;
@@ -3401,23 +3402,12 @@ public class UniverseCRUDHandler {
           curIntent.enableClientToNodeEncrypt,
           newIntent.enableClientToNodeEncrypt);
     }
-    taskParams.rootAndClientRootCASame = stored.rootAndClientRootCASame;
-    if (taskParams.rootCA == null) {
-      taskParams.rootCA = stored.rootCA;
-    } else {
-      addIfChanged(changes, "rootCA", stored.rootCA, taskParams.rootCA);
-    }
-    if (taskParams.getRawClientRootCA() == null) {
-      taskParams.setClientRootCA(stored.getRawClientRootCA());
-    }
-    // The client CA the edit saves, which is the root CA when the two are the same.
-    addIfChanged(changes, "clientRootCA", stored.getClientRootCA(), taskParams.getClientRootCA());
     if (!changes.isEmpty()) {
       throw new PlatformServiceException(
           BAD_REQUEST,
           String.format(
               "Cannot change encryption in transit through EditUniverse (%s). Use the TLS toggle"
-                  + " (upgrade/tls) or certificate rotation (upgrade/certs) API instead.",
+                  + " (upgrade/tls) API instead.",
               String.join(", ", changes)));
     }
   }
