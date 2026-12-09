@@ -15,7 +15,7 @@ type: docs
 
 {{< readfile "/stable/integrations/tools/include-community-note.md" >}}
 
-[VisuaLeaf](https://visualeaf.com) is a desktop database IDE for macOS, Windows, and Linux that includes a visual query builder, schema diagrams, and dashboards. It began as a MongoDB client and also supports PostgreSQL-compatible databases, including YugabyteDB. A free Community Edition is available; some features require a paid license.
+[VisuaLeaf](https://visualeaf.com) is a desktop database IDE for macOS, Windows, and Linux that includes a visual query builder and schema diagrams. It began as a MongoDB client and also supports PostgreSQL-compatible databases, including YugabyteDB. A free Community Edition is available; some features, such as dashboards, require a paid license.
 
 ## Before you begin
 
@@ -30,7 +30,7 @@ Download and install VisuaLeaf for your operating system from the [VisuaLeaf dow
 To connect VisuaLeaf to a YugabyteDB cluster:
 
 1. Launch VisuaLeaf and create a new connection.
-1. For the database type, select **YugabyteDB** (or **PostgreSQL**).
+1. For the database type, select **SQL**, and choose **PostgreSQL** as the engine.
 1. Fill in the [connection parameters](../#connection-parameters). Use port 5433 for YSQL, not the PostgreSQL default of 5432.
 1. For YugabyteDB Aeon clusters, enable SSL/TLS and provide the cluster certificate; Aeon requires TLS.
 1. Test the connection, then save and connect.
@@ -47,6 +47,6 @@ The DocumentDB extension is in {{<tags/feature/tp>}} and is not recommended for 
 
 ## What's next
 
-For details on using VisuaLeaf, refer to the [VisuaLeaf documentation](https://visualeaf.com/features/).
+For details on using VisuaLeaf, refer to the [VisuaLeaf documentation](https://visualeaf.com/docs).
 
 YugabyteDB includes sample databases for you to explore. Refer to [Sample datasets](/stable/develop/sample-data/).
