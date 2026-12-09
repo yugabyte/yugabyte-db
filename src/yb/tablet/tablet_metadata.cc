@@ -996,6 +996,30 @@ std::vector<TierPathInfo> BuildTierPaths(
   return result;
 }
 
+// tier_paths persist the tier of each disk, and --fs_data_dirs can give a disk another tier at
+// any restart. Sets every entry to the tier its disk has now and returns whether one changed. An
+// entry whose disk is no longer a data dir keeps its tier.
+bool RefreshTiers(FsManager* fs_manager, std::vector<TierPathInfo>* tier_paths) {
+  bool changed = false;
+  const auto& roots_by_tier = fs_manager->GetDataRootsByTier();
+  for (auto& tier_path : *tier_paths) {
+    const auto data_root = GetDataRootFromTabletDir(tier_path.path);
+    for (const auto& [tier, roots] : roots_by_tier) {
+      if (std::find(roots.begin(), roots.end(), data_root) == roots.end()) {
+        continue;
+      }
+      if (tier_path.tier != tier) {
+        LOG(INFO) << "Tier of " << tier_path.path << " changed from " << tier_path.tier << " to "
+                  << tier;
+        tier_path.tier = tier;
+        changed = true;
+      }
+      break;
+    }
+  }
+  return changed;
+}
+
 }  // namespace
 
 Result<RaftGroupMetadataPtr> RaftGroupMetadata::CreateNew(
@@ -1406,6 +1430,8 @@ Status RaftGroupMetadata::LoadFromSuperBlock(const RaftGroupReplicaSuperBlockPB&
   // Set when an old (pre-tiered-storage) superblock is upgraded in-memory below; the upgraded
   // tier_paths are persisted via Flush() after the lock is released.
   bool migrated_tier_paths = false;
+  // Set when a tier in tier_paths was stale; persisted the same way.
+  bool refreshed_tiers = false;
 
   {
     std::lock_guard lock(data_mutex_);
@@ -1430,10 +1456,13 @@ Status RaftGroupMetadata::LoadFromSuperBlock(const RaftGroupReplicaSuperBlockPB&
     // via BuildTierPaths so an existing tablet can participate in tiered storage after a binary
     // upgrade, and persist it (Flush() below) so this runs once rather than on every restart.
     if (FLAGS_enable_tiered_storage && local_superblock && !raft_group_id_.empty() &&
-        superblock.kv_store().tier_paths_size() == 0 &&
-        fs_manager_ != nullptr && !kv_store_.rocksdb_dir.empty()) {
-      kv_store_.tier_paths = BuildTierPaths(fs_manager_, kv_store_.rocksdb_dir);
-      migrated_tier_paths = true;
+        fs_manager_ != nullptr) {
+      if (superblock.kv_store().tier_paths_size() != 0) {
+        refreshed_tiers = RefreshTiers(fs_manager_, &kv_store_.tier_paths);
+      } else if (!kv_store_.rocksdb_dir.empty()) {
+        kv_store_.tier_paths = BuildTierPaths(fs_manager_, kv_store_.rocksdb_dir);
+        migrated_tier_paths = true;
+      }
     }
 
     wal_dir_ = superblock.wal_dir();
@@ -1513,6 +1542,9 @@ Status RaftGroupMetadata::LoadFromSuperBlock(const RaftGroupReplicaSuperBlockPB&
         << "Upgraded pre-tiered-storage superblock: populated tier_paths with "
         << kv_store_.tier_paths.size() << " node disk(s); flushing to persist.";
     RETURN_NOT_OK_PREPEND(Flush(), "Failed to flush superblock after tier_paths upgrade");
+  }
+  if (refreshed_tiers) {
+    RETURN_NOT_OK_PREPEND(Flush(), "Failed to flush superblock after refreshing tiers");
   }
 
   return Status::OK();
