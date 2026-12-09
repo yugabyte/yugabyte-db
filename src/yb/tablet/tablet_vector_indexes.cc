@@ -748,8 +748,8 @@ class VectorIndexBackfillHelper : public VectorIndexBackfillContext {
     };
     auto num_entries = entries().size();
     TEST_SYNC_POINT_CALLBACK("VectorIndexBackfillHelper::Flush:NumEntries", &num_entries);
-    RETURN_NOT_OK_PREPEND(index.Insert(entries(), options), "Insert entries");
-    index.metrics().backfill_inserted_entries->IncrementBy(num_entries);
+    auto num_inserted = VERIFY_RESULT_PREPEND(index.Insert(entries(), options), "Insert entries");
+    index.metrics().backfill_inserted_entries->IncrementBy(num_inserted);
     num_entries_ += num_entries;
 
     if (!next_ybctid.empty()) {
@@ -1428,7 +1428,9 @@ void TabletVectorIndexes::FlushDeactivated() {
     return;
   }
   for (const auto& index : *list) {
-    if (index->IsDeactivated() && index->GetFlushAbility() == storage::FlushAbility::kHasNewData) {
+    if (index->IsDeactivated() &&
+        index->GetFlushAbility(storage::IncludeMemTableWithoutEntries::kTrue) ==
+            storage::FlushAbility::kHasNewData) {
       WARN_NOT_OK(index->Flush(), Format("Flush deactivated vector index $0", index->table_id()));
     }
   }
@@ -1542,7 +1544,9 @@ void TabletVectorIndexes::FillPersistentStates(
     // An invalid hybrid time gives no backfill boundary, so kMin keeps every op for the index.
     auto hybrid_time = vector_index->hybrid_time();
     out.push_back(VectorIndexPersistentState {
-      .op_id = MaxPersistentOpIdForDb(vector_index.get(), invalid_if_no_new_data),
+      .op_id = MaxPersistentOpIdForDb(
+          vector_index.get(), invalid_if_no_new_data,
+          storage::IncludeMemTableWithoutEntries::kTrue),
       .hybrid_time = hybrid_time.is_valid() ? hybrid_time : HybridTime::kMin,
     });
   }

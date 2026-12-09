@@ -51,6 +51,9 @@ struct od_client {
 	uint64_t time_setup;
 	uint64_t time_last_active;
 
+	bool physical_rep;
+	bool logical_rep;
+
 	kiwi_be_startup_t startup;
 	/*
 	 * YB: All GUC settings sent in startup packet other than
@@ -66,6 +69,8 @@ struct od_client {
 	kiwi_vars_t yb_vars_startup;
 	/* YB: vars set through SET statements */
 	kiwi_vars_t yb_vars_session;
+	/* YB: last ParameterStatus value sent to the client, per GUC */
+	kiwi_vars_t yb_vars_reported;
 	kiwi_key_t key;
 
 	od_server_t *server;
@@ -164,6 +169,8 @@ static inline void od_client_init(od_client_t *client)
 	client->time_setup = 0;
 	client->notify_io = NULL;
 	client->ctl.op = OD_CLIENT_OP_NONE;
+	client->physical_rep = false;
+	client->logical_rep = false;
 #ifdef LDAP_FOUND
 	client->ldap_storage_username = NULL;
 	client->ldap_storage_username_len = 0;
@@ -176,6 +183,7 @@ static inline void od_client_init(od_client_t *client)
 	kiwi_vars_init(&client->yb_startup_settings, false);
 	kiwi_vars_init(&client->yb_vars_startup, false);
 	kiwi_vars_init(&client->yb_vars_session, true);
+	kiwi_vars_init(&client->yb_vars_reported, false);
 	kiwi_key_init(&client->key);
 
 	od_io_init(&client->io);
@@ -226,6 +234,7 @@ static inline void od_client_free(od_client_t *client)
 	kiwi_be_startup_free(&client->startup);
 	yb_kiwi_vars_free(&client->yb_vars_startup);
 	yb_kiwi_vars_free(&client->yb_vars_session);
+	yb_kiwi_vars_free(&client->yb_vars_reported);
 	yb_kiwi_vars_free(&client->yb_startup_settings);
 	if (client->deploy_err) {
 		free(client->deploy_err);
@@ -257,6 +266,27 @@ static inline void od_client_free(od_client_t *client)
 	}
 	od_client_free(client);
  }
+
+static inline bool yb_client_param_status_seen(od_client_t *client, char *name,
+					       char *value, int value_len)
+{
+	kiwi_var_t *var = yb_kiwi_vars_get(&client->yb_vars_reported, name);
+	return var != NULL && var->value_len == value_len &&
+	       memcmp(var->value, value, value_len) == 0;
+}
+
+static inline void yb_client_param_status_sent(od_client_t *client, char *name,
+					       int name_len, char *value,
+					       int value_len)
+{
+	kiwi_var_t *var = yb_kiwi_vars_get(&client->yb_vars_reported, name);
+	if (var == NULL)
+		yb_kiwi_var_push(&client->yb_vars_reported, name, name_len,
+				 value, value_len);
+	else if (yb_kiwi_var_set(var, value, value_len) == -1)
+		yb_kiwi_vars_remove_if_exists(&client->yb_vars_reported, name,
+					      name_len);
+}
 
 /*
  * YB: machine_time_us() is cached per loop step, and time_accept comes from the
