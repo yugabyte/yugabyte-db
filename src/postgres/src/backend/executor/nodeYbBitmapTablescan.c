@@ -51,6 +51,7 @@ YbBitmapTableNext(YbBitmapTableScanState *node)
 	YbTBMIterateResult *ybtbmres;
 	ExprContext *econtext;
 	TableScanDesc tsdesc;
+	MemoryContext oldcontext;
 
 	/*
 	 * extract necessary information from index scan node
@@ -152,8 +153,16 @@ YbBitmapTableNext(YbBitmapTableScanState *node)
 		/* We have yb_fetch_row_limit rows fetched, get them one by one */
 		while (true)
 		{
+			/*
+			 * Capture all fetch allocations in the short-lived context.
+			 * ExecScan resets it before the next call, so the returned tuple
+			 * stays valid until then.  Rechecks below must not reset it on
+			 * success, or they would free the tuple about to be returned.
+			 */
+			oldcontext = MemoryContextSwitchTo(econtext->ecxt_per_tuple_memory);
 			yb_scan_desc_fetch_next(tsdesc, slot,
 									RelationGetRelid(node->ss.ss_currentRelation));
+			MemoryContextSwitchTo(oldcontext);
 
 			if (ybtbmres)
 				++ybtbmres->index;
@@ -174,22 +183,24 @@ YbBitmapTableNext(YbBitmapTableScanState *node)
 			if (node->work_mem_exceeded)
 			{
 				econtext->ecxt_scantuple = slot;
-				if (!ExecQualAndReset(node->fallback_local_quals, econtext))
+				if (!ExecQual(node->fallback_local_quals, econtext))
 				{
 					/* Fails filter, so drop it and loop back for another */
 					InstrCountFiltered1(node, 1);
 					ExecClearTuple(slot);
+					ResetExprContext(econtext);
 					continue;
 				}
 			}
 			else if (node->recheck_required)
 			{
 				econtext->ecxt_scantuple = slot;
-				if (!ExecQualAndReset(node->recheck_local_quals, econtext))
+				if (!ExecQual(node->recheck_local_quals, econtext))
 				{
 					/* Fails recheck, so drop it and loop back for another */
 					InstrCountFiltered2(node, 1);
 					ExecClearTuple(slot);
+					ResetExprContext(econtext);
 					continue;
 				}
 			}
