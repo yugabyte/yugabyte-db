@@ -12,7 +12,11 @@ menu:
 type: docs
 ---
 
-Merge scan is a YSQL query planner optimization for queries that return rows in index order, such as `ORDER BY ... LIMIT` queries, when the query asks for several values of an index column that comes before the ordered column. Instead of reading every matching row and sorting the result, the database reads the part of the index for each value, which is already in order, and merges those parts into one ordered result.
+Merge scan is a YSQL query planner optimization for ordered queries, such as `ORDER BY ... LIMIT` queries.
+
+For example, take an index on `(region, created_at)` and a query for the 10 newest orders across three of the regions combined. Within each region, the index already stores rows in `created_at` order. Without merge scan, the database reads every order from those three regions and sorts them all to find the newest 10. With merge scan, it reads the newest rows from each region's part of the index, merges them into one ordered result, and stops once it has 10.
+
+In general, merge scan applies when a query asks for several values of an index column that comes before the ORDER BY column or columns in the index.
 
 This makes such queries cheaper in the following ways:
 
@@ -63,8 +67,8 @@ Three configuration parameters control merge scan and the conditions the planner
 
 | Parameter | Purpose | Default |
 | :-------- | :------ | :------ |
-| [yb_max_merge_scan_streams](../../../reference/configuration/yb-tserver/#yb-max-merge-scan-streams) | Maximum number of streams in one merge scan. 0 disables merge scan. Range 0 to 1024. | `64` |
-| [yb_enable_derived_saops](../../../reference/configuration/yb-tserver/#yb-enable-derived-saops) | Derives the condition `bucket IN (0, 1, ..., N-1)` for a bucket column, so that ordered queries on a bucket-based index read every bucket without listing them. Not needed for IN lists written in the query. Has no effect when `yb_max_merge_scan_streams` is 0. | `true` |
+| [yb_max_merge_scan_streams](../../../reference/configuration/yb-tserver/#yb-max-merge-scan-streams) | Maximum number of streams in one merge scan. 0 disables merge scan, except in queries with a [`merge=on` hint](#control-merge-scan-with-a-hint). Range 0 to 1024. | `64` |
+| [yb_enable_derived_saops](../../../reference/configuration/yb-tserver/#yb-enable-derived-saops) | Derives the condition `bucket IN (0, 1, ..., N-1)` for a bucket column, so that ordered queries on a bucket-based index read every bucket without listing them. Not needed for IN lists written in the query. Has no effect when merge scan is disabled. | `true` |
 | [yb_enable_derived_equalities](../../../reference/configuration/yb-tserver/#yb-enable-derived-equalities) | Computes the value of a stored generated column or index expression from equality conditions on the columns it's computed from, so that a point lookup on a bucket-based index reads one bucket. Doesn't use merge scan and doesn't require the cost-based optimizer. | `true` |
 
 `yb_max_merge_scan_streams` was previously named `yb_max_saop_merge_streams`. The old name still works, and setting either name sets the same parameter.
@@ -158,7 +162,17 @@ SET yb_max_merge_scan_streams = 64;
 
 ### Read the newest rows from a bucket-based index
 
-A bucket-based index on a timestamp holds each bucket as a separate range, in time order, like the regions in the preceding example. With the `readings` table and index from the [bucket-based index examples](../../../develop/data-modeling/bucket-based-index-ysql/#examples), which has three buckets, get the 1000 most recent readings:
+A bucket-based index on a timestamp holds each bucket as a separate range, in time order, like the regions in the preceding example. The [bucket-based index examples](../../../develop/data-modeling/bucket-based-index-ysql/#examples) create a `readings` table with the following index, which puts three buckets, computed from `recorded_at`, in front of `recorded_at`:
+
+```sql
+CREATE INDEX readings_recorded_at_idx ON readings (
+    (yb_hash_code(recorded_at) % 3) ASC,
+    recorded_at ASC
+) INCLUDE (device_id, value)
+SPLIT AT VALUES ((1), (2));
+```
+
+Get the 1000 most recent readings:
 
 ```sql
 EXPLAIN (ANALYZE, DIST, COSTS off, SUMMARY off)
@@ -186,7 +200,12 @@ The query has no IN list. The planner derived `(yb_hash_code(recorded_at) % 3) =
 
 ## How the planner chooses the streams
 
-The stream key is the set of index columns before the ordered column. Each combination of values that the query allows for those columns is one stream:
+Merge scan looks at the index columns from the first one through the last column in the query's ORDER BY. Each of those columns has one of two roles:
+
+- **Sort key**: the ORDER BY columns, which the streams are merged on. A query can order by one column or several. EXPLAIN shows these as `Merge Sort Key`.
+- **Stream key**: every other column in that range. Each needs a condition that limits it to a known set of values. EXPLAIN shows these as `Merge Stream Key`.
+
+Each combination of values that the query allows for the stream key columns is one stream:
 
 - An IN list, or `= ANY (ARRAY[...])`, on a key column contributes one stream for each value.
 - An equality condition on a key column contributes one value, so it doesn't add streams. `Merge Stream Key` lists the column, as `status` in the preceding example.
@@ -222,13 +241,54 @@ If the product is greater than `yb_max_merge_scan_streams`, the planner doesn't 
                Index Cond: ((region = ANY ('{east,west,north}'::text[])) AND (status = ANY ('{open,shipped}'::text[])))
 ```
 
+### Ordering by several columns
+
+The sort key can have several columns, and a stream key column can sit between two of them. In the following query, `region` and `created_at` are the sort key, and `status`, which comes between them in the index, is the stream key:
+
+```sql
+EXPLAIN (COSTS off)
+SELECT region, status, created_at, amount
+FROM orders
+WHERE status IN ('open', 'shipped')
+ORDER BY region DESC, created_at DESC
+LIMIT 10;
+```
+
+```output
+ Limit
+   ->  Index Only Scan Backward using orders_region_status_idx on orders
+         Index Cond: (status = ANY ('{open,shipped}'::text[]))
+         Merge Sort Key: region DESC, created_at DESC
+         Merge Stream Key: status
+         Merge Streams: 2
+```
+
+If the index can return only the first part of the ORDER BY in order, merge scan merges on that part, and the planner adds an Incremental Sort for the rest. This happens when the ORDER BY mixes directions that the index can't match, or when an index column between two ORDER BY columns has no condition. For example, the index is ascending on both `status` and `created_at`, so `ORDER BY status, created_at DESC` merges on `status` only:
+
+```output
+ Limit
+   ->  Incremental Sort
+         Sort Key: status, created_at DESC
+         Presorted Key: status
+         ->  Index Only Scan using orders_region_status_idx on orders
+               Index Cond: (region = ANY ('{east,west,north}'::text[]))
+               Merge Sort Key: status
+               Merge Stream Key: region
+               Merge Streams: 3
+```
+
+As with any index scan, the planner treats columns that the query sets equal, such as `c1 = c2`, as having the same order, and merge scan follows suit. On an index on `(bucket, c1, c2, c3)` with `WHERE c1 = c2`:
+
+- `ORDER BY c2`: `c1` replaces `c2` as the sort key, because `c1` comes first in the index. EXPLAIN shows `Merge Sort Key: c1`.
+- `ORDER BY c1, c3`: `c2` is part of the sort key, not the stream key, even though the query doesn't order by it. It always equals `c1`, so it needs no condition of its own. EXPLAIN shows `Merge Sort Key: c1, c2, c3`.
+
 Merge scan works on both range-sharded and hash-sharded key columns. A query that orders by the stream key columns themselves, such as `ORDER BY region, status, created_at`, doesn't need merge scan, because the index already returns rows in that order.
 
 ## Read the EXPLAIN output
 
 When the planner uses merge scan, the index scan node includes these properties:
 
-- Merge Sort Key: the columns the streams are merged on.
+- Merge Sort Key: the ORDER BY column or columns that the streams are merged on.
 - Merge Stream Key: the index columns or expressions whose values define the streams. This includes columns with an IN list, bucket expressions, and columns filtered by equality.
 - Merge Streams: the number of streams the planner expects to merge.
 - Merge Cond: the conditions that define the streams. This includes the equality conditions on stream key columns. Shown only with `EXPLAIN (VERBOSE)`.
@@ -261,6 +321,36 @@ The planner chooses plans by cost. Merging has a per-row cost that grows with th
 - The table is a temporary table.
 - The scan is an input of a hash join, or the inner side of a batched nested loop join. Merge scan is used for the outer side of a batched nested loop join.
 
+## Control merge scan with a hint
+
+You can turn merge scan on or off for a scan of one index using the `merge` option of a [pg_hint_plan](../../../launch-and-manage/monitor-and-alert/query-tuning/pg-hint-plan/) `IndexScan` or `IndexOnlyScan` hint. Put the option in parentheses after the index name, or after the table name to apply it to every index on the table. For example, to keep the planner from using merge scan for the first query in [Read the newest rows for several values](#read-the-newest-rows-for-several-values):
+
+```sql
+/*+ IndexOnlyScan(orders orders_region_status_idx (merge=off)) */
+EXPLAIN (COSTS off)
+SELECT region, created_at, amount
+FROM orders
+WHERE region IN ('east', 'west', 'north') AND status = 'open'
+ORDER BY created_at DESC
+LIMIT 10;
+```
+
+```output
+ Limit
+   ->  Sort
+         Sort Key: created_at DESC
+         ->  Index Only Scan using orders_region_status_idx on orders
+               Index Cond: ((region = ANY ('{east,west,north}'::text[])) AND (status = 'open'::text))
+```
+
+The option works as follows:
+
+- `merge=off` keeps the planner from using merge scan on the index.
+- `merge=on` makes the planner use merge scan on the index if the query can use it, even when a plan with a Sort costs less. If `yb_max_merge_scan_streams` is 0, the planner allows up to 64 streams for the query. Any other value of `yb_max_merge_scan_streams` still applies: if the query needs more streams than that, the planner doesn't use merge scan.
+- Neither value changes the other [requirements](#requirements). For example, `merge=on` has no effect if `yb_enable_cbo` isn't `on`.
+
+When a plan uses merge scan, the hints that `EXPLAIN (HINTS on)` generates for it include `(merge = on)`. As a result, a plan that you pin using [query plan management](../../../launch-and-manage/monitor-and-alert/query-tuning/query-plan-manage/) continues to use merge scan.
+
 ## Troubleshooting
 
 ### The plan has a Sort node instead of a merge scan
@@ -269,6 +359,7 @@ Check the following:
 
 - `yb_enable_cbo` is `on`.
 - `yb_max_merge_scan_streams` is greater than 0 and at least the number of streams the query needs.
+- The query doesn't have a [`merge=off` hint](#control-merge-scan-with-a-hint) for the index.
 - The query orders by the index columns that follow the stream key columns, in the index's order or exactly the reverse.
 - None of the cases in [When the planner doesn't use merge scan](#when-the-planner-doesn-t-use-merge-scan) applies.
 
@@ -276,7 +367,7 @@ For a bucket-based index, also see [Troubleshooting bucket-based indexes](../../
 
 ### A query fails with "has no usable bound condition"
 
-The error `merge scan stream key column "<column>" has no usable bound condition` indicates a planner bug. To work around it, run `SET yb_max_merge_scan_streams = 0` in the session, and contact [Yugabyte Support](https://support.yugabyte.com/hc/en-us/requests/new?ticket_form_id=360003113431).
+The error `merge scan stream key column "<column>" has no usable bound condition` indicates a planner bug. To work around it, run `SET yb_max_merge_scan_streams = 0` in the session, or add a [`merge=off` hint](#control-merge-scan-with-a-hint) if the query has a `merge=on` hint, including one from a pinned plan. Then contact [Yugabyte Support](https://support.yugabyte.com/hc/en-us/requests/new?ticket_form_id=360003113431).
 
 ## Learn more
 

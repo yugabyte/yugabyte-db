@@ -737,7 +737,7 @@ For an index column defined as `yb_hash_code(...) % N`, either as an index expre
 Default: `0`
 {{% /tags/wrap %}}
 
-Maximum number of streams that [merge scan](/stable/architecture/query-layer/merge-scan/) reads and merges in one index scan. Each combination of values that the query allows for the index columns before the ordered column is one stream, so the number of streams is the product of the IN-list sizes on those columns, counting a bucket column as one value per bucket. If a query needs more streams, the planner doesn't use merge scan for it. 0 disables merge scan; set it to 64 to use merge scan. Range is 0 to 1024.
+Maximum number of streams that [merge scan](/stable/architecture/query-layer/merge-scan/) reads and merges in one index scan. Each combination of values that the query allows for the stream key columns, the index columns in front of or between the ORDER BY columns, is one stream. The number of streams is the product of the IN-list sizes on those columns, counting a bucket column as one value per bucket. If a query needs more streams, the planner doesn't use merge scan for it. 0 disables merge scan; set it to 64 to use merge scan. Range is 0 to 1024.
 
 In v2025.2.1.0 and v2025.2.2.0, this parameter is named `yb_max_saop_merge_streams`.
 
