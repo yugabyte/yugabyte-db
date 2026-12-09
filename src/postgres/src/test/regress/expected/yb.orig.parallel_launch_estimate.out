@@ -18,7 +18,9 @@ set client_min_messages to 'warning';
 -- plan, and the planner charges those in parallel_setup_cost.  The queries
 -- therefore come in groups that differ only in the number of partitions left
 -- after pruning, and a group passes when each relation it adds to the plan
--- adds three reads.
+-- adds three reads, and a fourth if the relation is a table with a NOT NULL
+-- column.  A primary key column is NOT NULL.  The charge does not count the
+-- fourth read.
 create schema pl;
 -- 25 partitions of 100 rows.  A condition on k leaves the first N of them
 -- after plan-time pruning.
@@ -249,7 +251,8 @@ analyze pl.k_wide
 analyze pl.k_expr_index
 analyze pl.k_partial_index
 create function launch_estimates(qid_from int, qid_to int)
-returns table (qid int, relations numeric, act_reads numeric)
+returns table (qid int, relations numeric, not_null_tables numeric,
+               act_reads numeric)
 language plpgsql as
 $$
 declare
@@ -269,6 +272,12 @@ begin
 
     execute 'explain (format json) ' || q.query into plan;
     charge := jsonb_path_query_first(plan, gather_cost);
+    select count(distinct scanned.relname) into not_null_tables
+    from jsonb_path_query(plan, '$.**."Relation Name"') as scanned(relname)
+    where exists (select from pg_attribute a
+                  where a.attrelid =
+                        format('pl.%I', scanned.relname #>> '{}')::regclass
+                        and a.attnum > 0 and a.attnotnull);
     perform set_config('yb_parallel_setup_cost_per_relation', '0', true);
     execute 'explain (format json) ' || q.query into plan;
     charge := charge - jsonb_path_query_first(plan, gather_cost)::numeric;
@@ -290,20 +299,23 @@ begin
   end loop;
 end;
 $$;
--- The relations and the reads that each query of a group adds to those of the
--- group's first query.
+-- What each query of a group adds to the group's first query: relations in
+-- the charge, tables with a NOT NULL column in the plan, and reads.
 create function check_launch_estimates(qid_from int, qid_to int)
 returns table (qid int, relations numeric, added_relations numeric,
-               added_reads numeric, verdict text)
+               added_not_null_tables numeric, added_reads numeric,
+               verdict text)
 language sql as
 $$
   with e as (select * from launch_estimates(qid_from, qid_to)),
        first as (select * from e order by qid limit 1)
   select e.qid, e.relations,
          e.relations - first.relations,
+         e.not_null_tables - first.not_null_tables,
          e.act_reads - first.act_reads,
          case when e.act_reads - first.act_reads =
-                   3 * (e.relations - first.relations)
+                   3 * (e.relations - first.relations) +
+                   (e.not_null_tables - first.not_null_tables)
               then 'passed' else 'failed' end
   from e, first
   order by e.qid;
@@ -322,7 +334,10 @@ $$
                 from e group by grp),
        slopes as (select ends.grp, f.qid, f.relations, f.act_reads,
                          (l.act_reads - f.act_reads) /
-                         nullif(l.relations - f.relations, 0) as slope
+                         nullif(l.relations - f.relations, 0) as slope,
+                         l.act_reads - f.act_reads =
+                         3 * (l.relations - f.relations) +
+                         (l.not_null_tables - f.not_null_tables) as as_expected
                   from ends
                        join e f on f.qid = ends.first_qid
                        join e l on l.qid = ends.last_qid)
@@ -330,9 +345,9 @@ $$
          round(s.slope, 2),
          bool_and(e.act_reads - s.act_reads =
                   s.slope * (e.relations - s.relations)),
-         case when s.slope = 3 then 'passed' else 'failed' end
+         case when s.as_expected then 'passed' else 'failed' end
   from slopes s join e on e.grp = s.grp
-  group by s.grp, s.qid, s.slope
+  group by s.grp, s.qid, s.slope, s.as_expected
   order by s.grp;
 $$;
 delete from queries;
@@ -456,34 +471,33 @@ set enable_indexscan = off;
 set enable_indexonlyscan = off;
 set enable_bitmapscan = off;
 select * from check_launch_estimates(100, 199);
- qid | relations | added_relations | added_reads | verdict 
------+-----------+-----------------+-------------+---------
- 101 |      1.00 |            0.00 |        0.00 | passed
- 102 |      2.00 |            1.00 |        3.00 | passed
- 105 |      5.00 |            4.00 |       12.00 | passed
- 110 |     10.00 |            9.00 |       27.00 | passed
- 125 |     25.00 |           24.00 |       72.00 | passed
+ qid | relations | added_relations | added_not_null_tables | added_reads | verdict 
+-----+-----------+-----------------+-----------------------+-------------+---------
+ 101 |      1.00 |            0.00 |                     0 |        0.00 | passed
+ 102 |      2.00 |            1.00 |                     1 |        4.00 | passed
+ 105 |      5.00 |            4.00 |                     4 |       16.00 | passed
+ 110 |     10.00 |            9.00 |                     9 |       36.00 | passed
+ 125 |     25.00 |           24.00 |                    24 |       96.00 | passed
 (5 rows)
 
 -- Seq Scans of tables of other kinds.  should return only the rows explained
 -- below as 'failed'.
--- A worker makes four reads, one more than the charge counts, for a table
--- with a column default, a check constraint, a generated column, a foreign
--- key, a trigger or a row security policy.
+-- A worker makes a fifth read for a table with a column default, a generated
+-- column, a foreign key, a trigger or a row security policy.
 select * from check_launch_estimates_by_group(1000, 1999);
  qid_group |                    query                    | reads_per_relation | linear | verdict 
 -----------+---------------------------------------------+--------------------+--------+---------
-       101 | select * from pl.k_plain where k <= 100     |               3.00 | t      | passed
-       102 | select * from pl.k_not_null where k <= 100  |               3.00 | t      | passed
-       103 | select * from pl.k_default where k <= 100   |               4.00 | t      | failed
-       104 | select * from pl.k_check where k <= 100     |               4.00 | t      | failed
-       105 | select * from pl.k_generated where k <= 100 |               4.00 | t      | failed
-       106 | select * from pl.k_enum where k <= 100      |               3.00 | t      | passed
-       107 | select * from pl.k_domain where k <= 100    |               3.00 | t      | passed
-       108 | select * from pl.k_fkey where k <= 100      |               4.00 | t      | failed
-       109 | select * from pl.k_trigger where k <= 100   |               4.00 | t      | failed
-       110 | select * from pl.k_policy where k <= 100    |               4.00 | t      | failed
-       111 | select * from pl.k_wide where k <= 100      |               3.00 | t      | passed
+       101 | select * from pl.k_plain where k <= 100     |               4.00 | t      | passed
+       102 | select * from pl.k_not_null where k <= 100  |               4.00 | t      | passed
+       103 | select * from pl.k_default where k <= 100   |               5.00 | t      | failed
+       104 | select * from pl.k_check where k <= 100     |               4.00 | t      | passed
+       105 | select * from pl.k_generated where k <= 100 |               5.00 | t      | failed
+       106 | select * from pl.k_enum where k <= 100      |               4.00 | t      | passed
+       107 | select * from pl.k_domain where k <= 100    |               4.00 | t      | passed
+       108 | select * from pl.k_fkey where k <= 100      |               5.00 | t      | failed
+       109 | select * from pl.k_trigger where k <= 100   |               5.00 | t      | failed
+       110 | select * from pl.k_policy where k <= 100    |               5.00 | t      | failed
+       111 | select * from pl.k_wide where k <= 100      |               4.00 | t      | passed
 (11 rows)
 
 reset enable_indexscan;
@@ -493,35 +507,35 @@ reset enable_bitmapscan;
 set enable_seqscan = off;
 set enable_bitmapscan = off;
 select * from check_launch_estimates(200, 299);
- qid | relations | added_relations | added_reads | verdict 
------+-----------+-----------------+-------------+---------
- 201 |      2.00 |            0.00 |        0.00 | passed
- 202 |      4.00 |            2.00 |        6.00 | passed
- 205 |     10.00 |            8.00 |       24.00 | passed
- 210 |     20.00 |           18.00 |       54.00 | passed
- 225 |     50.00 |           48.00 |      144.00 | passed
+ qid | relations | added_relations | added_not_null_tables | added_reads | verdict 
+-----+-----------+-----------------+-----------------------+-------------+---------
+ 201 |      2.00 |            0.00 |                     0 |        0.00 | passed
+ 202 |      4.00 |            2.00 |                     1 |        7.00 | passed
+ 205 |     10.00 |            8.00 |                     4 |       28.00 | passed
+ 210 |     20.00 |           18.00 |                     9 |       63.00 | passed
+ 225 |     50.00 |           48.00 |                    24 |      168.00 | passed
 (5 rows)
 
 -- Index Scans by a secondary index.  should return only 'passed' rows.
 select * from check_launch_estimates(300, 399);
- qid | relations | added_relations | added_reads | verdict 
------+-----------+-----------------+-------------+---------
- 301 |      2.00 |            0.00 |        0.00 | passed
- 302 |      4.00 |            2.00 |        6.00 | passed
- 305 |     10.00 |            8.00 |       24.00 | passed
- 310 |     20.00 |           18.00 |       54.00 | passed
- 325 |     50.00 |           48.00 |      144.00 | passed
+ qid | relations | added_relations | added_not_null_tables | added_reads | verdict 
+-----+-----------+-----------------+-----------------------+-------------+---------
+ 301 |      2.00 |            0.00 |                     0 |        0.00 | passed
+ 302 |      4.00 |            2.00 |                     0 |        6.00 | passed
+ 305 |     10.00 |            8.00 |                     0 |       24.00 | passed
+ 310 |     20.00 |           18.00 |                     0 |       54.00 | passed
+ 325 |     50.00 |           48.00 |                     0 |      144.00 | passed
 (5 rows)
 
 -- Index Only Scans.  should return only 'passed' rows.
 select * from check_launch_estimates(400, 499);
- qid | relations | added_relations | added_reads | verdict 
------+-----------+-----------------+-------------+---------
- 401 |      2.00 |            0.00 |        0.00 | passed
- 402 |      4.00 |            2.00 |        6.00 | passed
- 405 |     10.00 |            8.00 |       24.00 | passed
- 410 |     20.00 |           18.00 |       54.00 | passed
- 425 |     50.00 |           48.00 |      144.00 | passed
+ qid | relations | added_relations | added_not_null_tables | added_reads | verdict 
+-----+-----------+-----------------+-----------------------+-------------+---------
+ 401 |      2.00 |            0.00 |                     0 |        0.00 | passed
+ 402 |      4.00 |            2.00 |                     1 |        7.00 | passed
+ 405 |     10.00 |            8.00 |                     4 |       28.00 | passed
+ 410 |     20.00 |           18.00 |                     9 |       63.00 | passed
+ 425 |     50.00 |           48.00 |                    24 |      168.00 | passed
 (5 rows)
 
 -- Index Scans by indexes of other kinds.  should return only 'passed' rows.
@@ -536,28 +550,28 @@ reset enable_seqscan;
 reset enable_bitmapscan;
 -- A join under the Gather.  should return only 'passed' rows.
 select * from check_launch_estimates(500, 599);
- qid | relations | added_relations | added_reads | verdict 
------+-----------+-----------------+-------------+---------
- 501 |      4.00 |            0.00 |        0.00 | passed
- 502 |      6.00 |            2.00 |        6.00 | passed
- 505 |     12.00 |            8.00 |       24.00 | passed
- 510 |     22.00 |           18.00 |       54.00 | passed
- 525 |     52.00 |           48.00 |      144.00 | passed
+ qid | relations | added_relations | added_not_null_tables | added_reads | verdict 
+-----+-----------+-----------------+-----------------------+-------------+---------
+ 501 |      4.00 |            0.00 |                     0 |        0.00 | passed
+ 502 |      6.00 |            2.00 |                     1 |        7.00 | passed
+ 505 |     12.00 |            8.00 |                     4 |       28.00 | passed
+ 510 |     22.00 |           18.00 |                     9 |       63.00 | passed
+ 525 |     52.00 |           48.00 |                    24 |      168.00 | passed
 (5 rows)
 
 -- Partitions pruned at executor startup.  should return only the rows
 -- explained below as 'failed'.
 -- The charge counts every partition in the plan, 25 tables and their primary
 -- keys, whatever the condition leaves.  A worker reads the catalog only for
--- the partitions that are left after the pruning, five reads for each.
+-- the partitions that are left after the pruning, six reads for each.
 select * from check_launch_estimates(600, 699);
- qid | relations | added_relations | added_reads | verdict 
------+-----------+-----------------+-------------+---------
- 601 |     50.00 |            0.00 |        0.00 | passed
- 602 |     50.00 |            0.00 |        5.00 | failed
- 605 |     50.00 |            0.00 |       20.00 | failed
- 610 |     50.00 |            0.00 |       45.00 | failed
- 625 |     50.00 |            0.00 |      120.00 | failed
+ qid | relations | added_relations | added_not_null_tables | added_reads | verdict 
+-----+-----------+-----------------+-----------------------+-------------+---------
+ 601 |     50.00 |            0.00 |                     0 |        0.00 | passed
+ 602 |     50.00 |            0.00 |                     1 |        6.00 | failed
+ 605 |     50.00 |            0.00 |                     4 |       24.00 | failed
+ 610 |     50.00 |            0.00 |                     9 |       54.00 | failed
+ 625 |     50.00 |            0.00 |                    24 |      144.00 | failed
 (5 rows)
 
 select format('explain (costs off) %s', query) from queries where qid = 605 \gexec

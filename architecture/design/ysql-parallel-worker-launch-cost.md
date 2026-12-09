@@ -115,15 +115,15 @@ fetch the worker initializes every scan node in its copy of the plan, and
 opening a relation builds a relcache entry from catalog rows the worker has to
 read. `EXPLAIN (ANALYZE, DIST)` reports these as Catalog Read Requests.
 
-A worker makes three catalog reads for each table and three for each index its
-plan opens. For an index scan on the primary key of each of R partitions that
-is 22 + 6 R reads: six for each partition with its primary key, and 22 that do
-not depend on R. A plan of one table and one index makes 25 to 30 depending on
-the query, and a scan through a secondary index made the same 27 as a scan
-through the primary key.
+In the measurements below, a worker made three catalog reads for each table
+and three for each index its plan opened. For an index scan on the primary key
+of each of R partitions that was 22 + 6 R reads: six for each partition with
+its primary key, and 22 that do not depend on R. A plan of one table and one
+index made 25 to 30 depending on the query, and a scan through a secondary
+index made the same 27 as a scan through the primary key.
 
 `yb.orig.parallel_launch_estimate` in the planner estimates schedule checks
-these counts against the charge. In its harness, on the laptop on 2026-11-19:
+the counts against the charge. In its harness, on the laptop on 2026-11-19:
 
 - A Seq Scan of each of R partitions made 16 + 3 R reads, and an Index Scan by
   the primary key or by a secondary index, an Index Only Scan, and a hash join
@@ -139,6 +139,23 @@ these counts against the charge. In its harness, on the laptop on 2026-11-19:
   check constraint.
 - A worker reads the catalog only for the partitions left after pruning at
   executor startup, five reads for each under an Index Scan.
+
+The merge of PostgreSQL 19 (`0aa2b9d4187374add8b5a461c2fcbf68a13a3c4d`) added
+a read. PostgreSQL keeps NOT NULL constraints in `pg_constraint` since version
+18, and the relcache entry of a table with a NOT NULL column reads them. A
+primary key column is NOT NULL, so every table with a primary key takes the
+read. In the same harness on 2026-12-08:
+
+- A table with a NOT NULL column made four reads, and a table with no such
+  column three, as an index did.
+- A column default, a generated column, a foreign key, a trigger or a row
+  security policy took a fifth read. A check constraint added none: its row
+  comes with the read of the NOT NULL constraints.
+- A partition left after pruning at executor startup made six reads under an
+  Index Scan.
+
+The measurements below were not repeated after the merge, and the default
+still prices three reads for every table (Limits).
 
 A worker opens every relation under a Parallel Append even though it scans only
 a share of them: the count per worker is the same at every worker count from 1
@@ -473,10 +490,10 @@ of the figures shown.
   its primary key. The measured delay is 1.8 to 2.0 ms for such a partition,
   about five times the 120 at 300 units per millisecond and about twice at
   127.
-- **Table properties are not counted.** A table with a default, a check
-  constraint, a generated column, a foreign key, a trigger or a policy takes a
-  fourth read, and the first such table in a worker's plan takes up to about
-  10 more once.
+- **Table properties are not counted.** A table with a NOT NULL column takes
+  a fourth read. A table with a default, a generated column, a foreign key, a
+  trigger or a policy takes one more, and the first such table in a worker's
+  plan takes up to about 10 more once.
 - **Nothing is charged per worker.** Neither the 1.4 ms per worker nor the
   0.08 to 0.11 ms per worker per relation enters the cost, so adding workers
   still lowers the cost of a plan whose launch gets slower.
@@ -556,7 +573,8 @@ the defaults absorb:
    `YB_DEFAULT_PARALLEL_SETUP_COST_PER_RELATION` is half of it.
 9. Run `org.yb.pgsql.TestPgRegressPlannerEstimates`. Its
    `yb.orig.parallel_launch_estimate` fails when a worker no longer makes three
-   catalog reads for each table and index.
+   catalog reads for each table and index, and one more for a table with a NOT
+   NULL column.
 
 Changing the default moves plan choice for every query that scans more than a
 few relations in parallel, so the parallel and partition regress suites need

@@ -12261,8 +12261,8 @@ yb_batched_clauses(PlannerInfo *root, RelOptInfo *rel, List *clauses,
  *
  * A parallel worker starts with empty catalog caches, so each of these costs
  * it a relcache build against the master before its first fetch.  An index
- * is a relation of its own: a worker reads as much of the catalog for the
- * index as for the table.  Only the partitions left after plan-time pruning
+ * is a relation of its own: a worker reads about as much of the catalog for
+ * the index as for the table.  Only the partitions left after plan-time pruning
  * are in the tree; run-time pruning is not modeled.
  */
 static int

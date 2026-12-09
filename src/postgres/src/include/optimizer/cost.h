@@ -38,11 +38,13 @@
 #define YB_DEFAULT_PARALLEL_SETUP_COST  4080.0
 /*
  * A parallel worker starts with empty catalog caches and builds a relcache
- * entry for every table and index its plan opens, three catalog reads apiece
- * at the local round-trip cost (yb_local_roundtrip_cost).  Charged per
- * relation in Gather and Gather Merge startup_cost, unless a new backend
- * preloads its catalog caches: the preload terms below then take the place of
- * this charge, scaled by yb_parallel_setup_cost_per_relation over this default.
+ * entry for every table and index its plan opens.  The default is three
+ * catalog reads at the local round-trip cost (yb_local_roundtrip_cost), which
+ * an entry takes before the reads that a table's constraints, defaults,
+ * triggers and policies add.  Charged per relation in Gather and Gather Merge
+ * startup_cost, unless a new backend preloads its catalog caches: the preload
+ * terms below then take the place of this charge, scaled by
+ * yb_parallel_setup_cost_per_relation over this default.
  */
 #define YB_DEFAULT_PARALLEL_SETUP_COST_PER_RELATION  60.0
 /*

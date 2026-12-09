@@ -19,7 +19,9 @@ set client_min_messages to 'warning';
 -- plan, and the planner charges those in parallel_setup_cost.  The queries
 -- therefore come in groups that differ only in the number of partitions left
 -- after pruning, and a group passes when each relation it adds to the plan
--- adds three reads.
+-- adds three reads, and a fourth if the relation is a table with a NOT NULL
+-- column.  A primary key column is NOT NULL.  The charge does not count the
+-- fourth read.
 
 create schema pl;
 
@@ -94,7 +96,8 @@ from pl.kinds order by kid \gexec
 select format('analyze pl.k_%s', kind) from pl.kinds order by kid \gexec
 
 create function launch_estimates(qid_from int, qid_to int)
-returns table (qid int, relations numeric, act_reads numeric)
+returns table (qid int, relations numeric, not_null_tables numeric,
+               act_reads numeric)
 language plpgsql as
 $$
 declare
@@ -114,6 +117,12 @@ begin
 
     execute 'explain (format json) ' || q.query into plan;
     charge := jsonb_path_query_first(plan, gather_cost);
+    select count(distinct scanned.relname) into not_null_tables
+    from jsonb_path_query(plan, '$.**."Relation Name"') as scanned(relname)
+    where exists (select from pg_attribute a
+                  where a.attrelid =
+                        format('pl.%I', scanned.relname #>> '{}')::regclass
+                        and a.attnum > 0 and a.attnotnull);
     perform set_config('yb_parallel_setup_cost_per_relation', '0', true);
     execute 'explain (format json) ' || q.query into plan;
     charge := charge - jsonb_path_query_first(plan, gather_cost)::numeric;
@@ -136,20 +145,23 @@ begin
 end;
 $$;
 
--- The relations and the reads that each query of a group adds to those of the
--- group's first query.
+-- What each query of a group adds to the group's first query: relations in
+-- the charge, tables with a NOT NULL column in the plan, and reads.
 create function check_launch_estimates(qid_from int, qid_to int)
 returns table (qid int, relations numeric, added_relations numeric,
-               added_reads numeric, verdict text)
+               added_not_null_tables numeric, added_reads numeric,
+               verdict text)
 language sql as
 $$
   with e as (select * from launch_estimates(qid_from, qid_to)),
        first as (select * from e order by qid limit 1)
   select e.qid, e.relations,
          e.relations - first.relations,
+         e.not_null_tables - first.not_null_tables,
          e.act_reads - first.act_reads,
          case when e.act_reads - first.act_reads =
-                   3 * (e.relations - first.relations)
+                   3 * (e.relations - first.relations) +
+                   (e.not_null_tables - first.not_null_tables)
               then 'passed' else 'failed' end
   from e, first
   order by e.qid;
@@ -169,7 +181,10 @@ $$
                 from e group by grp),
        slopes as (select ends.grp, f.qid, f.relations, f.act_reads,
                          (l.act_reads - f.act_reads) /
-                         nullif(l.relations - f.relations, 0) as slope
+                         nullif(l.relations - f.relations, 0) as slope,
+                         l.act_reads - f.act_reads =
+                         3 * (l.relations - f.relations) +
+                         (l.not_null_tables - f.not_null_tables) as as_expected
                   from ends
                        join e f on f.qid = ends.first_qid
                        join e l on l.qid = ends.last_qid)
@@ -177,9 +192,9 @@ $$
          round(s.slope, 2),
          bool_and(e.act_reads - s.act_reads =
                   s.slope * (e.relations - s.relations)),
-         case when s.slope = 3 then 'passed' else 'failed' end
+         case when s.as_expected then 'passed' else 'failed' end
   from slopes s join e on e.grp = s.grp
-  group by s.grp, s.qid, s.slope
+  group by s.grp, s.qid, s.slope, s.as_expected
   order by s.grp;
 $$;
 
@@ -240,9 +255,8 @@ select * from check_launch_estimates(100, 199);
 
 -- Seq Scans of tables of other kinds.  should return only the rows explained
 -- below as 'failed'.
--- A worker makes four reads, one more than the charge counts, for a table
--- with a column default, a check constraint, a generated column, a foreign
--- key, a trigger or a row security policy.
+-- A worker makes a fifth read for a table with a column default, a generated
+-- column, a foreign key, a trigger or a row security policy.
 select * from check_launch_estimates_by_group(1000, 1999);
 reset enable_indexscan;
 reset enable_indexonlyscan;
@@ -271,7 +285,7 @@ select * from check_launch_estimates(500, 599);
 -- explained below as 'failed'.
 -- The charge counts every partition in the plan, 25 tables and their primary
 -- keys, whatever the condition leaves.  A worker reads the catalog only for
--- the partitions that are left after the pruning, five reads for each.
+-- the partitions that are left after the pruning, six reads for each.
 select * from check_launch_estimates(600, 699);
 select format('explain (costs off) %s', query) from queries where qid = 605 \gexec
 
