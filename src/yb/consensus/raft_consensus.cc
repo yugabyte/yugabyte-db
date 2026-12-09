@@ -114,6 +114,12 @@ DEFINE_RUNTIME_double(leader_failure_detection_max_jitter_fraction, 0.25,
 TAG_FLAG(leader_failure_detection_max_jitter_fraction, advanced);
 DEFINE_validator(leader_failure_detection_max_jitter_fraction, FLAG_GE_VALUE_VALIDATOR(0.0));
 
+DEFINE_RUNTIME_bool(leader_election_fast_retry_after_split_vote, true,
+    "Whether a candidate that lost an election only to a split vote retries within about a "
+    "heartbeat interval. If false, it waits the regular election backoff, which is at least "
+    "the minimum election timeout.");
+TAG_FLAG(leader_election_fast_retry_after_split_vote, advanced);
+
 DEFINE_UNKNOWN_int32(leader_failure_exp_backoff_max_delta_ms, 20 * 1000,
              "Maximum time to sleep in between leader election retries, in addition to the "
              "regular timeout. When leader election fails the interval in between retries "
@@ -215,6 +221,12 @@ METRIC_DEFINE_counter(tablet, follower_memory_pressure_rejections,
     yb::MetricUnit::kRequests,
     "Once was number of RPC requests rejected due to "
     "memory pressure while FOLLOWER, now always zero.");
+
+METRIC_DEFINE_counter(tablet, raft_split_vote_elections,
+    "Raft Elections Lost To Split Votes",
+    yb::MetricUnit::kUnits,
+    "Number of leader elections this replica ran and lost only because the other voters had "
+    "already voted for competing candidates in the same term.");
 
 METRIC_DEFINE_gauge_int64(tablet, raft_term,
                           "Current Raft Consensus Term",
@@ -504,6 +516,8 @@ RaftConsensus::RaftConsensus(
               &METRIC_follower_memory_pressure_rejections)),
       term_metric_(tablet_metric_entity->FindOrCreateMetric<AtomicGauge<int64_t>>(
           &METRIC_raft_term, cmeta->current_term())),
+      split_vote_elections_metric_(
+          tablet_metric_entity->FindOrCreateMetric<Counter>(&METRIC_raft_split_vote_elections)),
       follower_last_update_time_ms_metric_(
           tablet_metric_entity->FindOrCreateMetric<AtomicMillisLag>(&METRIC_follower_lag_ms)),
       is_raft_leader_metric_(tablet_metric_entity->FindOrCreateMetric<AtomicGauge<int64_t>>(
@@ -3816,7 +3830,11 @@ void RaftConsensus::DoElectionCallback(const LeaderElectionData& data,
     //   finish another one is triggered already.
     // We ignore the status as we don't want to fail if we the timer is
     // disabled.
-    if (result.decision == ElectionVote::kDenied && result.split_vote) {
+    const bool split_vote = result.decision == ElectionVote::kDenied && result.split_vote;
+    if (split_vote) {
+      split_vote_elections_metric_->Increment();
+    }
+    if (split_vote && FLAGS_leader_election_fast_retry_after_split_vote) {
       RescheduleFailureDetector(SplitVoteRetryDelay());
     } else {
       SnoozeFailureDetector(ALLOW_LOGGING, LeaderElectionExpBackoffDeltaUnlocked());
