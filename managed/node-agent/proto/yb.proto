@@ -199,6 +199,13 @@ message InstallOtelCollectorInput {
     string ysqlAuditLineStartRegex = 14;
     // Exporter credentials the collector config references as ${env:NAME}, keyed by NAME.
     map<string, string> otelColSecretEnv = 15;
+    // When true, no export is enabled: stop and disable the collector if it is installed,
+    // remove its config and credentials, and refresh the log-purge script. The package is not
+    // installed, so a broken package cannot block turning export off.
+    bool disableCollector = 16;
+    // When true, node agent stops and disables a root-level otel-collector unit that runs the
+    // YBA collector. YBA sets it from a runtime flag, so false is the kill switch for that stop.
+    bool stopRootCollector = 17;
 }
 
 message InstallOtelCollectorOutput {

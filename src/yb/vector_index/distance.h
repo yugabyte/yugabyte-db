@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <type_traits>
@@ -142,8 +143,13 @@ inline auto DistanceCosine(
 
 }  // namespace distance
 
+template<IndexableVectorType Vector>
+bool IsZeroVector(const Vector& vector) {
+  return std::ranges::all_of(vector, [](auto coordinate) { return coordinate == 0; });
+}
+
 // Sums the squares in double, which holds the square of any float.
-template<class Vector>
+template<IndexableVectorType Vector>
 requires std::is_floating_point_v<typename Vector::value_type>
 double SquaredLength(const Vector& vector) {
   double result = 0;

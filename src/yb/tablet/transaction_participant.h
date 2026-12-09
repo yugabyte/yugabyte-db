@@ -158,6 +158,8 @@ class TransactionParticipant : public TransactionStatusManager {
 
   std::optional<TransactionLocalState> LocalTxnData(const TransactionId& id) override;
 
+  void FilterUncleanableTxns(TransactionIdSet& ids) override;
+
   void RequestStatusAt(const StatusRequest& request) override;
 
   void Abort(const TransactionId& id, TransactionStatusCallback callback) override;

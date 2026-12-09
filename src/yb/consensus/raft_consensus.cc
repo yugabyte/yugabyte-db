@@ -100,10 +100,18 @@ TAG_FLAG(raft_heartbeat_interval_ms, advanced);
 
 DEFINE_UNKNOWN_double(leader_failure_max_missed_heartbeat_periods, 6.0,
               "Maximum heartbeat periods that the leader can fail to heartbeat in before we "
-              "consider the leader to be failed. The total failure timeout in milliseconds is "
-              "raft_heartbeat_interval_ms times leader_failure_max_missed_heartbeat_periods. "
-              "The value passed to this flag may be fractional.");
+              "consider the leader to be failed. The minimum failure timeout in milliseconds is "
+              "raft_heartbeat_interval_ms times leader_failure_max_missed_heartbeat_periods; each "
+              "follower adds a random delay of up to leader_failure_detection_max_jitter_fraction "
+              "times raft_heartbeat_interval_ms. The value passed to this flag may be fractional.");
 TAG_FLAG(leader_failure_max_missed_heartbeat_periods, advanced);
+
+DEFINE_RUNTIME_double(leader_failure_detection_max_jitter_fraction, 0.25,
+    "Maximum random delay a follower adds to the leader failure timeout, as a fraction of "
+    "raft_heartbeat_interval_ms. Spreads out the followers' elections after the leader fails, so "
+    "that their votes don't split. 0 disables the jitter.");
+TAG_FLAG(leader_failure_detection_max_jitter_fraction, advanced);
+DEFINE_validator(leader_failure_detection_max_jitter_fraction, FLAG_GE_VALUE_VALIDATOR(0.0));
 
 DEFINE_UNKNOWN_int32(leader_failure_exp_backoff_max_delta_ms, 20 * 1000,
              "Maximum time to sleep in between leader election retries, in addition to the "
@@ -3620,11 +3628,11 @@ const std::optional<CloneSourceInfo>& RaftConsensus::clone_source_info() const {
 
 OpId RaftConsensus::GetPendingConfigOpId() const {
   auto lock = state_->LockForRead();
-  auto result = state_->GetPendingConfigOpIdUnlocked();
-  if (result.is_valid_not_empty()) {
-    return result;
-  }
-  return state_->GetPendingConfigOpIdFromRbsUnlocked();
+  // The log's pending config op can be older than the RBS one, when the RBS source is a follower
+  // that doesn't know its op is committed. A leader doesn't append a config op while another config
+  // op is pending, so the larger op is pending if either is.
+  return std::max(
+      state_->GetPendingConfigOpIdUnlocked(), state_->GetPendingConfigOpIdFromRbsUnlocked());
 }
 
 LeaderLeaseStatus RaftConsensus::GetLeaderLeaseStatusIfLeader(MicrosTime* ht_lease_exp) const {
@@ -4023,7 +4031,7 @@ void RaftConsensus::SnoozeFailureDetector(AllowLogging allow_logging, MonoDelta 
     }
 
     if (!delta.Initialized()) {
-      delta = MinimumElectionTimeout();
+      delta = RandomizedElectionTimeout();
     }
     failure_detector_->Snooze(delta);
   }
@@ -4034,6 +4042,17 @@ MonoDelta RaftConsensus::MinimumElectionTimeout() const {
       FLAGS_raft_heartbeat_interval_ms;
 
   return MonoDelta::FromMilliseconds(failure_timeout);
+}
+
+MonoDelta RaftConsensus::RandomizedElectionTimeout() const {
+  // Never below MinimumElectionTimeout(): voters withhold their votes for that long after the
+  // last leader message (withhold_votes_until_). The jitter scales with the heartbeat interval
+  // rather than the timeout so that a large leader_failure_max_missed_heartbeat_periods does not
+  // stretch failover further.
+  const auto max_jitter_ms =
+      FLAGS_leader_failure_detection_max_jitter_fraction * FLAGS_raft_heartbeat_interval_ms;
+  const auto jitter_ms = RandomUniformReal(0.0, max_jitter_ms);
+  return MinimumElectionTimeout() + MonoDelta::FromMilliseconds(jitter_ms);
 }
 
 MonoDelta RaftConsensus::LeaderElectionExpBackoffDeltaUnlocked() {
