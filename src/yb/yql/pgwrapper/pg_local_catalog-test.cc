@@ -2067,9 +2067,12 @@ TEST_F(PgLocalCatalogApplyTest, ApplyBatchAdvancesPosition) {
 }
 
 TEST_F(PgLocalCatalogApplyTest, AppliedDataMatchesMaster) {
+  const auto before = ASSERT_RESULT(CatchUp());
+  ASSERT_TRUE(before.valid());
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("CREATE DATABASE local_catalog_apply_db"));
-  ASSERT_OK(CatchUp());
+  const auto applied = ASSERT_RESULT(CatchUp());
+  ASSERT_GT(applied, before);
 
   auto copy_peer = Copy().TEST_tablet_peer();
   ASSERT_TRUE(copy_peer);
