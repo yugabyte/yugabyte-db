@@ -538,8 +538,7 @@ public class PerfAdvisorClient {
                         : new ArrayList<>(universe.getExportConfigIds()))
                 .prometheusEnabled(universe.isMetricsExportToPrometheusEnabled())
                 .jsonlEnabled(universe.isMetricsExportJsonlEnabled()))
-        .activeTableMetricsEnabled(universe.isActiveTableMetricsEnabled())
-        .advancedMetricsCollectionEnabled(universe.isAdvancedMetricsCollectionEnabled());
+        .activeTableMetricsEnabled(universe.isActiveTableMetricsEnabled());
   }
 
   private static UniverseMetadata toUniverseMetadata(Universe universe) {
@@ -553,12 +552,9 @@ public class PerfAdvisorClient {
     }
     metadata
         .setCustomerId(spec.getCustomerUuid())
-        .setActiveTableMetricsEnabled(Boolean.TRUE.equals(spec.getActiveTableMetricsEnabled()))
-        // Absent from a Perf Advisor that predates it, which always collects.
-        .setAdvancedMetricsCollectionEnabled(
-            !Boolean.FALSE.equals(spec.getAdvancedMetricsCollectionEnabled()));
+        .setActiveTableMetricsEnabled(Boolean.TRUE.equals(spec.getActiveTableMetricsEnabled()));
     if (spec.getCollectionMode() != null) {
-      metadata.setCollectionMode(CollectionMode.valueOf(spec.getCollectionMode().getValue()));
+      metadata.setCollectionMode(toCollectionMode(metadata.getId(), spec.getCollectionMode()));
     }
     UniverseMetricsExportSpec export = spec.getMetricsExport();
     if (export != null) {
@@ -568,6 +564,18 @@ public class PerfAdvisorClient {
           .setExportConfigIds(export.getExportConfigIds());
     }
     return metadata;
+  }
+
+  // A mode added to Perf Advisor after this YBA is read as unset, so that one such universe
+  // doesn't fail the whole list.
+  private static CollectionMode toCollectionMode(
+      UUID universeUuid, UniverseSpec.CollectionModeEnum mode) {
+    try {
+      return CollectionMode.valueOf(mode.getValue());
+    } catch (IllegalArgumentException e) {
+      log.warn("Universe {} has collection mode {} unknown to YBA", universeUuid, mode);
+      return null;
+    }
   }
 
   private static ExportConfigSpec toSpec(ExportConfig config) {
@@ -740,9 +748,6 @@ public class PerfAdvisorClient {
      */
     private boolean activeTableMetricsEnabled;
 
-    /** False for a universe registered only to graph its metrics; PA then collects nothing. */
-    private boolean advancedMetricsCollectionEnabled = true;
-
     /**
      * Every PUT sends the whole record, so an omitted mode would reset the universe to LOCAL on PA.
      * {@link PerfAdvisorService#putUniverse} always sets it explicitly.
@@ -762,7 +767,8 @@ public class PerfAdvisorClient {
     LOCAL,
     ONLINE,
     EXTERNAL,
-    NONE
+    NONE,
+    OFF
   }
 
   /** An external Perf Advisor that an ONLINE universe's collected data is sent to. */
