@@ -78,8 +78,9 @@ PgWaitStateInfo::PgWaitStateInfo(std::reference_wrapper<const YbcPgAshConfig> co
         .pid = config.get().metadata->pid,
         .database_id = config.get().metadata->database_id,
         .user_id = config.get().metadata->user_id,
+        .client_host_port = GetHostPort(config),
+        .addr_family = config.get().metadata->addr_family,
       }) {
-  UpdateClientAddress();
 }
 
 AshMetadata PgWaitStateInfo::metadata() {
@@ -89,12 +90,8 @@ AshMetadata PgWaitStateInfo::metadata() {
       Slice(config_.metadata->root_request_id, sizeof(config_.metadata->root_request_id)));
   cached_metadata_.database_id = config_.metadata->database_id;
   cached_metadata_.user_id = config_.metadata->user_id;
-  // With Ysql Connection Manager, the backend serves a different logical client from one request
-  // to the next, so the client address can change.
-  if (config_.metadata->addr_family != cached_metadata_.addr_family ||
-      config_.metadata->client_port != client_port_ ||
-      std::memcmp(config_.metadata->client_addr, client_addr_, sizeof(client_addr_)) != 0) {
-    UpdateClientAddress();
+  if (config_.is_conn_mgr_client && *config_.is_conn_mgr_client) {
+    UpdateConnMgrClientAddress();
   }
 #ifndef NDEBUG
   const auto s = VerifyMetadata(cached_metadata_, config_);
@@ -104,8 +101,15 @@ AshMetadata PgWaitStateInfo::metadata() {
   return cached_metadata_;
 }
 
-void PgWaitStateInfo::UpdateClientAddress() {
+// With Ysql Connection Manager, the backend serves a different logical client from one request to
+// the next, so the client address can change.
+void PgWaitStateInfo::UpdateConnMgrClientAddress() {
   const auto& metadata = *config_.metadata;
+  if (metadata.addr_family == cached_metadata_.addr_family &&
+      metadata.client_port == client_port_ &&
+      std::memcmp(metadata.client_addr, client_addr_, sizeof(client_addr_)) == 0) {
+    return;
+  }
   client_port_ = metadata.client_port;
   std::memcpy(client_addr_, metadata.client_addr, sizeof(client_addr_));
   cached_metadata_.client_host_port = GetHostPort(config_);

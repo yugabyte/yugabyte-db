@@ -28,13 +28,14 @@ class PgWaitStateInfo : public WaitStateInfo {
   AshMetadata metadata() override;
 
  private:
-  void UpdateClientAddress();
+  void UpdateConnMgrClientAddress();
 
   const YbcPgAshConfig& config_;
   AshMetadata cached_metadata_;
-  // Raw client address that cached_metadata_.client_host_port was built from.
-  unsigned char client_addr_[16];
-  uint16_t client_port_;
+  // Raw client address that UpdateConnMgrClientAddress last built
+  // cached_metadata_.client_host_port from.
+  unsigned char client_addr_[16] = {};
+  uint16_t client_port_ = 0;
 };
 
 } // namespace yb::ash
