@@ -32,7 +32,6 @@ YbAddTupleToOuterBatchFn_t
 YbAdditionalNegCacheIds
 YbAnalyzeRelEnd_hook_type
 YbAsh
-YbAshClientAddr
 YbAshQueryPlanPairStack
 YbAshTrackNestedQueries
 YbAttnumBmsState

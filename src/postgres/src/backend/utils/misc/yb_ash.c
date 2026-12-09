@@ -109,14 +109,6 @@ typedef struct
 	YbcAshQueryPlanPair qp_pairs[MAX_NESTED_QUERY_LEVEL];
 } YbAshQueryPlanPairStack;
 
-/* The client address fields of YbcAshMetadata */
-typedef struct
-{
-	uint8_t		addr_family;
-	unsigned char client_addr[16];
-	uint16_t	client_port;
-} YbAshClientAddr;
-
 static YbAsh *yb_ash = NULL;
 static YbAshQueryPlanPairStack qp_pair_stack;
 static int	nested_level = 0;
@@ -940,49 +932,32 @@ YbAshSetOneTimeMetadata()
 static void
 YbAshSetClientAddr(void)
 {
-	static YbAshClientAddr proc_port_addr;
-	static bool proc_port_addr_set = false;
-	YbAshClientAddr addr = {0};
 	YbcAshMetadata *metadata = &MyProc->yb_ash_metadata;
 
-	/*
-	 * Until the first call, the metadata holds MyProcPort's address, set by
-	 * YbAshSetOneTimeMetadata. Keep it for logical clients without an address.
-	 */
-	if (!proc_port_addr_set)
-	{
-		proc_port_addr.addr_family = metadata->addr_family;
-		memcpy(proc_port_addr.client_addr, metadata->client_addr,
-			   sizeof(proc_port_addr.client_addr));
-		proc_port_addr.client_port = metadata->client_port;
-		proc_port_addr_set = true;
-	}
+	/* A logical client without an address is connected over a Unix socket. */
+	metadata->addr_family = AF_UNIX;
+	MemSet(metadata->client_addr, 0, sizeof(metadata->client_addr));
+	metadata->client_port = 0;
 
-	if (YbHasConnMgrLogicalClientAddr())
-	{
-		/*
-		 * Ysql Connection Manager doesn't support IPv6 clients yet. IPv6 is
-		 * still parsed, as pg_stat_activity and inet_client_addr() do for the
-		 * same address, so that ASH needs no change once it does.
-		 */
-		if (inet_pton(AF_INET, yb_ycm_internal_client_addr,
-					  addr.client_addr) == 1)
-			addr.addr_family = AF_INET;
+	if (!YbHasConnMgrLogicalClientAddr())
+		return;
+
+	/*
+	 * Ysql Connection Manager doesn't support IPv6 clients yet. IPv6 is
+	 * still parsed, as pg_stat_activity and inet_client_addr() do for the
+	 * same address, so that ASH needs no change once it does.
+	 */
+	if (inet_pton(AF_INET, yb_ycm_internal_client_addr,
+				  metadata->client_addr) == 1)
+		metadata->addr_family = AF_INET;
 #ifdef HAVE_IPV6
-		else if (inet_pton(AF_INET6, yb_ycm_internal_client_addr,
-						   addr.client_addr) == 1)
-			addr.addr_family = AF_INET6;
+	else if (inet_pton(AF_INET6, yb_ycm_internal_client_addr,
+					   metadata->client_addr) == 1)
+		metadata->addr_family = AF_INET6;
 #endif
 
-		if (yb_ycm_internal_client_port >= 0)
-			addr.client_port = yb_ycm_internal_client_port;
-	}
-	else
-		addr = proc_port_addr;
-
-	metadata->addr_family = addr.addr_family;
-	memcpy(metadata->client_addr, addr.client_addr, sizeof(addr.client_addr));
-	metadata->client_port = addr.client_port;
+	if (yb_ycm_internal_client_port >= 0)
+		metadata->client_port = yb_ycm_internal_client_port;
 }
 
 void
