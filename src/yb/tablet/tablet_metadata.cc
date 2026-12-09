@@ -76,6 +76,7 @@
 #include "yb/util/status.h"
 #include "yb/util/status_log.h"
 #include "yb/util/std_util.h"
+#include "yb/util/sync_point.h"
 #include "yb/util/trace.h"
 
 DEPRECATE_FLAG(bool, enable_tablet_orphaned_block_deletion, "10_2022");
@@ -258,7 +259,8 @@ TableInfo::TableInfo(const TableInfo& other,
       skip_table_tombstone_check(other.skip_table_tombstone_check),
       deleted_cols(other.deleted_cols),
       cdcsdk_schema_version_boundaries(other.cdcsdk_schema_version_boundaries),
-      vector_index_deactivated_ht(other.vector_index_deactivated_ht) {
+      vector_index_deactivated_ht(other.vector_index_deactivated_ht),
+      vector_reverse_mapping_repair_pending(other.vector_reverse_mapping_repair_pending) {
   this->deleted_cols.insert(this->deleted_cols.end(), deleted_cols.begin(), deleted_cols.end());
   CompleteInit();
 }
@@ -285,7 +287,8 @@ TableInfo::TableInfo(const TableInfo& other,
       skip_table_tombstone_check(other.skip_table_tombstone_check),
       deleted_cols(other.deleted_cols),
       cdcsdk_schema_version_boundaries(other.cdcsdk_schema_version_boundaries),
-      vector_index_deactivated_ht(other.vector_index_deactivated_ht) {
+      vector_index_deactivated_ht(other.vector_index_deactivated_ht),
+      vector_reverse_mapping_repair_pending(other.vector_reverse_mapping_repair_pending) {
   CompleteInit();
 }
 
@@ -309,7 +312,8 @@ TableInfo::TableInfo(const TableInfo& other, SchemaVersion min_schema_version)
       skip_table_tombstone_check(other.skip_table_tombstone_check),
       deleted_cols(other.deleted_cols),
       cdcsdk_schema_version_boundaries(other.cdcsdk_schema_version_boundaries),
-      vector_index_deactivated_ht(other.vector_index_deactivated_ht) {
+      vector_index_deactivated_ht(other.vector_index_deactivated_ht),
+      vector_reverse_mapping_repair_pending(other.vector_reverse_mapping_repair_pending) {
   // Prune boundaries together with the packings dropped by this copy.
   const auto min_version = std::min(min_schema_version, other.schema_version);
   cdcsdk_schema_version_boundaries.erase(
@@ -323,6 +327,7 @@ TableInfo::~TableInfo() = default;
 void TableInfo::CompleteInit() {
   if (IsVectorIndex()) {
     doc_read_context->vector_idx_options = index_info->vector_idx_options();
+    LOG_IF(DFATAL, !index_info->birth_time()) << "Vector index without birth time: " << ToString();
   }
 
   if (!index_info || !index_info->is_unique()) {
@@ -370,7 +375,7 @@ Status TableInfo::DoLoadFromPB(Primary primary, const TableInfoPB& pb) {
 
   RETURN_NOT_OK(doc_read_context->LoadFromPB(pb));
   if (pb.has_index_info()) {
-    index_info.reset(new IndexInfo(pb.index_info()));
+    index_info.reset(new IndexInfo(pb.index_info(), hybrid_time));
   }
   index_map->FromPB(pb.indexes());
   schema_version = pb.schema_version();
@@ -381,6 +386,7 @@ Status TableInfo::DoLoadFromPB(Primary primary, const TableInfoPB& pb) {
   if (pb.has_vector_index_deactivated_ht()) {
     vector_index_deactivated_ht = HybridTime::FromPB(pb.vector_index_deactivated_ht());
   }
+  vector_reverse_mapping_repair_pending = pb.vector_reverse_mapping_repair_pending();
 
   RETURN_NOT_OK(dockv::PartitionSchema::FromPB(pb.partition_schema(), schema(), &partition_schema));
 
@@ -467,6 +473,9 @@ void TableInfo::ToPB(TableInfoPB* pb) const {
   if (vector_index_deactivated_ht.is_valid()) {
     pb->set_vector_index_deactivated_ht(vector_index_deactivated_ht.ToPB());
   }
+  if (vector_reverse_mapping_repair_pending) {
+    pb->set_vector_reverse_mapping_repair_pending(true);
+  }
 }
 
 const Schema& TableInfo::schema() const {
@@ -537,7 +546,8 @@ bool TableInfo::TEST_Equals(const TableInfo& lhs, const TableInfo& rhs) {
                           deleted_cols,
                           cdcsdk_schema_version_boundaries,
                           wal_retention_secs,
-                          vector_index_deactivated_ht) &&
+                          vector_index_deactivated_ht,
+                          vector_reverse_mapping_repair_pending) &&
          DereferencedEqual(lhs.doc_read_context,
                            rhs.doc_read_context,
                            &docdb::DocReadContext::TEST_Equals) &&
@@ -684,7 +694,7 @@ Status RestoreVectorIndexOptions(TableInfo* target, const TableInfoPB& snapshot_
   IndexInfoPB index_info_pb;
   target->index_info->ToPB(&index_info_pb);
   *index_info_pb.mutable_vector_idx_options() = source_options;
-  target->index_info = std::make_unique<qlexpr::IndexInfo>(index_info_pb);
+  target->index_info = std::make_unique<qlexpr::IndexInfo>(index_info_pb, target->hybrid_time);
   target->doc_read_context->vector_idx_options = source_options;
   return Status::OK();
 }
@@ -984,6 +994,11 @@ Status MakeColocatedTableNotFound(
 Result<TableInfoPtr> RaftGroupMetadata::GetTableInfo(TableIdView table_id) const {
   std::lock_guard lock(data_mutex_);
   return GetTableInfoUnlocked(table_id);
+}
+
+bool RaftGroupMetadata::HasTable(const TableId& table_id) const {
+  std::lock_guard lock(data_mutex_);
+  return kv_store_.tables.contains(table_id);
 }
 
 Result<TableInfoPtr> RaftGroupMetadata::GetTableInfoUnlocked(TableIdView table_id) const {
@@ -1328,6 +1343,7 @@ Status RaftGroupMetadata::Flush(OnlyIfDirty only_if_dirty) {
     last_applied_change_metadata_op_id = last_applied_change_metadata_op_id_;
     ResetMinUnflushedChangeMetadataOpIdUnlocked();
   }
+  TEST_SYNC_POINT_CALLBACK("RaftGroupMetadata::Flush", this);
   RETURN_NOT_OK(SaveToDiskUnlocked(pb));
   {
     // Update last_flushed_change_metadata_op_id_ only after disk write is complete. This removes
@@ -1674,7 +1690,8 @@ Result<TableInfoPtr> RaftGroupMetadata::AddTable(
     const dockv::PartitionSchema& partition_schema, const std::optional<IndexInfo>& index_info,
     const SchemaVersion schema_version, const OpId& op_id, HybridTime ht,
     const TableId& pg_table_id, const SkipTableTombstoneCheck skip_table_tombstone_check,
-    const google::protobuf::RepeatedPtrField<dockv::SchemaPackingPB>& old_schema_packings) {
+    const google::protobuf::RepeatedPtrField<dockv::SchemaPackingPB>& old_schema_packings,
+    bool vector_reverse_mapping_repair_pending) {
   DCHECK(schema.has_column_ids());
   std::lock_guard lock(data_mutex_);
   Primary primary(table_id == primary_table_id_);
@@ -1705,6 +1722,8 @@ Result<TableInfoPtr> RaftGroupMetadata::AddTable(
     RETURN_NOT_OK(new_table_info->doc_read_context->schema_packing_storage.InsertSchemas(
         old_schema_packings, /* could_be_present */ false, dockv::OverwriteSchemaPacking::kFalse));
   }
+
+  new_table_info->vector_reverse_mapping_repair_pending = vector_reverse_mapping_repair_pending;
 
   auto& tables = kv_store_.tables;
   auto[iter, inserted] = tables.emplace(table_id, new_table_info);
@@ -2618,6 +2637,22 @@ OpId RaftGroupMetadata::MinUnflushedChangeMetadataOpId() const {
   return min_unflushed_change_metadata_op_id_;
 }
 
+Status RaftGroupMetadata::SetVectorReverseMappingRepairPending(
+    const TableId& table_id, bool pending) {
+  std::lock_guard lock(data_mutex_);
+  auto it = kv_store_.tables.find(table_id);
+  if (it == kv_store_.tables.end()) {
+    RETURN_TABLE_NOT_FOUND(table_id, kv_store_.tables);
+  }
+  if (it->second->vector_reverse_mapping_repair_pending == pending) {
+    return Status::OK();
+  }
+  const auto& old_info = *it->second;
+  auto new_info = std::make_shared<TableInfo>(old_info, old_info.schema());
+  new_info->vector_reverse_mapping_repair_pending = pending;
+  return SetTableInfoUnlocked(it, new_info);
+}
+
 Status RaftGroupMetadata::OnBackfillDone(const TableId& table_id) {
   std::lock_guard lock(data_mutex_);
   return OnBackfillDoneUnlocked(table_id);
@@ -2730,11 +2765,16 @@ void RaftGroupMetadata::DeleteUnlistedVectorIndexStorages(
       continue;
     }
     auto dir = docdb::GetStorageDir(kv_store_.rocksdb_dir, storage_name);
-    if (listed_dirs.contains(dir) || !env->DirExists(dir)) {
+    // A removal mark is deleted with its storage, after it.
+    if (auto marked_dir = docdb::StorageOfRemovedVectorIndexMark(dir)) {
+      dir = std::move(*marked_dir);
+    }
+    if (listed_dirs.contains(dir)) {
       continue;
     }
-    LOG_WITH_PREFIX(INFO) << "Deleting storage of vector index not in the tablet: " << dir;
-    auto status = env->DeleteRecursively(dir);
+    LOG_IF_WITH_PREFIX(INFO, env->DirExists(dir))
+        << "Deleting storage of vector index not in the tablet: " << dir;
+    auto status = docdb::DeleteVectorIndexStorage(*env, dir);
     LOG_IF_WITH_PREFIX(WARNING, !status.ok())
         << "Failed to delete vector index storage " << dir << ": " << status;
   }

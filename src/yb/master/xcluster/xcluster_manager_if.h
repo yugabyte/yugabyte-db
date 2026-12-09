@@ -43,7 +43,7 @@ struct XClusterStatus;
 
 class XClusterManagerIf {
  public:
-  virtual Result<std::optional<HybridTime>> TryGetXClusterSafeTimeForBackfill(
+  virtual Result<XClusterBackfillDecision> TryGetXClusterInfoForIndexBackfill(
       const std::vector<TableId>& index_table_ids, const TableInfoPtr& indexed_table,
       const LeaderEpoch& epoch) const = 0;
   virtual Status RefreshXClusterSafeTimeMap(const LeaderEpoch& epoch) = 0;
@@ -65,6 +65,8 @@ class XClusterManagerIf {
 
   virtual Status ClearXClusterFieldsAfterYsqlDDL(
       TableInfoPtr table_info, SysTablesEntryPB& table_pb, const LeaderEpoch& epoch) = 0;
+
+  virtual void MarkWalAnchorDeletionPending(const TableId& table_id) = 0;
 
   virtual void NotifyAutoFlagsConfigChanged() = 0;
 

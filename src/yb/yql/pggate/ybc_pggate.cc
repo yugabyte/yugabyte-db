@@ -282,7 +282,7 @@ Status GetSplitPoints(YbcPgTableDesc table_desc,
 
 void YBCStartSysTablePrefetchingImpl(
     std::optional<PrefetcherOptions::CachingInfo> caching_info,
-    YbcPgSysTablePrefetchKind kind) {
+    YbcPgSysTablePrefetchKind kind, PartOfConnectionPrefetch part_of_connection_prefetch) {
   const auto* flags = YBCGetGFlags();
   const auto configured_size_limit = *flags->ysql_catalog_prefetch_size_limit;
   const auto max_size_limit = YBCGetMaxRpcResponseSize();
@@ -290,7 +290,8 @@ void YBCStartSysTablePrefetchingImpl(
       caching_info,
       *flags->ysql_catalog_prefetch_row_limit,
       kind,
-      configured_size_limit ? std::min(configured_size_limit, max_size_limit) : max_size_limit});
+      configured_size_limit ? std::min(configured_size_limit, max_size_limit) : max_size_limit,
+      part_of_connection_prefetch});
 }
 
 PrefetchingCacheMode YBCMapPrefetcherCacheMode(YbcPgSysTablePrefetcherCacheMode mode) {
@@ -400,15 +401,6 @@ std::string HumanReadableTableType(yb::TableType table_type) {
     case yb::TableType::REDIS_TABLE_TYPE: return "Unknown";
   }
   FATAL_INVALID_ENUM_VALUE(yb::TableType, table_type);
-}
-
-const YbcPgTypeEntity* GetTypeEntity(
-    YbcPgOid pg_type_oid, int attr_num, YbcPgOid table_oid,
-    YbcTypeEntityProvider type_entity_provider) {
-
-  // TODO(23239): Optimize the lookup of type entities for dynamic types.
-  return pg_type_oid == kPgInvalidOid ? (*type_entity_provider)(attr_num, table_oid)
-                                      : pgapi->pg_types().Find(pg_type_oid);
 }
 
 Status YBCGetTableKeyRangesImpl(
@@ -1568,6 +1560,10 @@ void YBCPgResetOperationsBuffering() {
   pgapi->ResetOperationsBuffering();
 }
 
+void YBCPgClearSessionState() {
+  pgapi->ClearSessionState();
+}
+
 YbcStatus YBCPgFlushBufferedOperations(const YbcFlushDebugContext *debug_context) {
   return ToYBCStatus(pgapi->FlushBufferedOperations(PgFlushDebugContext::Make(*debug_context)));
 }
@@ -2525,8 +2521,10 @@ void* YBCPgGetThreadLocalErrStatus() {
   return PgGetThreadLocalErrStatus();
 }
 
-void YBCStartSysTablePrefetchingNoCache(YbcPgSysTablePrefetchKind kind) {
-  YBCStartSysTablePrefetchingImpl(std::nullopt, kind);
+void YBCStartSysTablePrefetchingNoCache(
+    YbcPgSysTablePrefetchKind kind, bool part_of_connection_prefetch) {
+  YBCStartSysTablePrefetchingImpl(
+      std::nullopt, kind, PartOfConnectionPrefetch(part_of_connection_prefetch));
 }
 
 void YBCStartSysTablePrefetching(
@@ -2544,8 +2542,8 @@ void YBCStartSysTablePrefetching(
               version_info.is_db_catalog_version_mode
           },
           database_oid, YBCMapPrefetcherCacheMode(cache_mode),
-          send_away_if_fill_in_flight, part_of_connection_prefetch},
-      kind);
+          send_away_if_fill_in_flight},
+      kind, PartOfConnectionPrefetch(part_of_connection_prefetch));
 }
 
 void YBCStopSysTablePrefetching() {
@@ -2624,6 +2622,10 @@ YbcStatus YBCPgNewCreateReplicationSlot(const char *slot_name,
                                         YbcPgReplicationSlotSnapshotAction snapshot_action,
                                         YbcLsnType lsn_type,
                                         YbcOrderingMode ordering_mode,
+                                        const char *yb_publication_name,
+                                        const YbcPgOid *yb_publication_relfilenodes,
+                                        size_t yb_num_publication_tables,
+                                        bool yb_publication_all_tables,
                                         YbcPgStatement *handle) {
   return ToYBCStatus(pgapi->NewCreateReplicationSlot(slot_name,
                                                      plugin_name,
@@ -2631,6 +2633,10 @@ YbcStatus YBCPgNewCreateReplicationSlot(const char *slot_name,
                                                      snapshot_action,
                                                      lsn_type,
                                                      ordering_mode,
+                                                     yb_publication_name,
+                                                     yb_publication_relfilenodes,
+                                                     yb_num_publication_tables,
+                                                     yb_publication_all_tables,
                                                      handle));
 }
 
@@ -2751,6 +2757,7 @@ YbcStatus YBCPgListReplicationSlots(
           .expired = info.expired(),
           .allow_tables_without_primary_key = info.allow_tables_without_primary_key(),
           .detect_publication_changes_implicitly = info.detect_publication_changes_implicitly(),
+          .bound_publication_name = YBCPAllocStdString(info.bound_publication_name()),
       };
       ++dest;
     }
@@ -2809,6 +2816,7 @@ YbcStatus YBCPgGetReplicationSlot(
       .expired = slot_info.expired(),
       .allow_tables_without_primary_key = slot_info.allow_tables_without_primary_key(),
       .detect_publication_changes_implicitly = slot_info.detect_publication_changes_implicitly(),
+      .bound_publication_name = YBCPAllocStdString(slot_info.bound_publication_name()),
   };
 
   return YBCStatusOK();
@@ -2940,7 +2948,7 @@ YbcStatus YBCPgDestroyVirtualWalForCDC() {
   return YBCStatusOK();
 }
 
-YbcPgRowMessageAction GetRowMessageAction(yb::cdc::RowMessage row_message_pb) {
+YbcPgRowMessageAction GetRowMessageAction(const yb::cdc::RowMessage& row_message_pb) {
   switch (row_message_pb.op()) {
     case cdc::RowMessage_Op_BEGIN:
       return YB_PG_ROW_MESSAGE_ACTION_BEGIN;
@@ -2962,18 +2970,17 @@ YbcPgRowMessageAction GetRowMessageAction(yb::cdc::RowMessage row_message_pb) {
 
 YbcStatus YBCPgGetCDCConsistentChanges(
     const char* stream_id,
-    YbcPgChangeRecordBatch** record_batch,
-    YbcTypeEntityProvider type_entity_provider) {
-  const auto result = pgapi->GetConsistentChangesForCDC(std::string(stream_id));
+    YbcPgChangeRecordBatch** record_batch) {
+  auto result = pgapi->GetConsistentChangesForCDC(std::string(stream_id));
   if (!result.ok()) {
     return ToYBCStatus(result.status());
   }
 
   *DCHECK_NOTNULL(record_batch) = nullptr;
-  const auto resp = result.get();
-  VLOG(4) << "The GetConsistentChangesForCDC response: " << resp.DebugString();
-  auto response_to_pg_conversion_start = GetCurrentTimeMicros();
-  auto row_count = resp.cdc_sdk_proto_records_size();
+  auto resp = std::make_unique<cdc::GetConsistentChangesResponsePB>(std::move(*result));
+  VLOG(4) << "The GetConsistentChangesForCDC response: " << resp->DebugString();
+  auto batch_build_start = GetCurrentTimeMicros();
+  auto row_count = resp->cdc_sdk_proto_records_size();
 
   // Used for logging a summary of the response received from the CDC service.
   YbcPgXLogRecPtr min_resp_lsn = 0xFFFFFFFFFFFFFFFF;
@@ -2981,14 +2988,14 @@ YbcStatus YBCPgGetCDCConsistentChanges(
   uint32_t min_txn_id = 0xFFFFFFFF;
   uint32_t max_txn_id = 0;
 
-  auto resp_rows_pb = resp.cdc_sdk_proto_records();
+  const auto& resp_rows_pb = resp->cdc_sdk_proto_records();
   auto resp_rows = static_cast<YbcPgRowMessage *>(YBCPAlloc(sizeof(YbcPgRowMessage) * row_count));
-  bool needs_publication_table_list_refresh = resp.needs_publication_table_list_refresh();
-  uint64_t publication_refresh_time = resp.publication_refresh_time();
+  bool needs_publication_table_list_refresh = resp->needs_publication_table_list_refresh();
+  uint64_t publication_refresh_time = resp->publication_refresh_time();
 
   size_t row_idx = 0;
   for (const auto& row_pb : resp_rows_pb) {
-    auto row_message_pb = row_pb.row_message();
+    const auto& row_message_pb = row_pb.row_message();
     auto commit_time_ht = HybridTime::FromPB(row_message_pb.commit_time());
 
     static constexpr size_t OMITTED_VALUE = std::numeric_limits<size_t>::max();
@@ -3040,54 +3047,38 @@ YbcStatus YBCPgGetCDCConsistentChanges(
 
       int tuple_idx = 0;
       for (const auto& col_idxs : col_name_idx_map) {
-        YbcPgTypeAttrs type_attrs{-1 /* typmod */};
         const auto& column_name = col_idxs.first;
+        DCHECK(table_oid != kPgInvalidOid);
 
         // Before Op value aka Before Image.
-        uint64 before_op_datum = 0;
-        bool before_op_is_null = true;
-        bool before_op_is_omitted = col_idxs.second.first == OMITTED_VALUE;
-        if (!before_op_is_omitted) {
-          const auto old_datum_pb =
-              &row_message_pb.old_tuple(static_cast<int>(col_idxs.second.first));
-          DCHECK(table_oid != kPgInvalidOid);
-          const auto* type_entity = GetTypeEntity(
-              narrow_cast<YbcPgOid>(old_datum_pb->column_type()), old_datum_pb->col_attr_num(),
-              table_oid, type_entity_provider);
-          auto s = PBToDatum(
-              type_entity, type_attrs, old_datum_pb->pg_ql_value(), &before_op_datum,
-              &before_op_is_null);
-          if (!s.ok()) {
-            return ToYBCStatus(s);
-          }
-        }
+        const bool before_op_is_omitted = col_idxs.second.first == OMITTED_VALUE;
+        const DatumMessagePB* old_datum_pb =
+            before_op_is_omitted
+                ? nullptr
+                : &row_message_pb.old_tuple(static_cast<int>(col_idxs.second.first));
 
         // After Op value.
-        uint64 after_op_datum = 0;
-        bool after_op_is_null = true;
-        bool after_op_is_omitted = col_idxs.second.second == OMITTED_VALUE;
-        if (!after_op_is_omitted) {
-          const auto new_datum_pb =
-              &row_message_pb.new_tuple(static_cast<int>(col_idxs.second.second));
-          DCHECK(table_oid != kPgInvalidOid);
-          const auto* type_entity = GetTypeEntity(
-              narrow_cast<YbcPgOid>(new_datum_pb->column_type()), new_datum_pb->col_attr_num(),
-              table_oid, type_entity_provider);
-          auto s = PBToDatum(
-              type_entity, type_attrs, new_datum_pb->pg_ql_value(), &after_op_datum,
-              &after_op_is_null);
-          if (!s.ok()) {
-            return ToYBCStatus(s);
-          }
-        }
+        const bool after_op_is_omitted = col_idxs.second.second == OMITTED_VALUE;
+        const DatumMessagePB* new_datum_pb =
+            after_op_is_omitted
+                ? nullptr
+                : &row_message_pb.new_tuple(static_cast<int>(col_idxs.second.second));
+
+        const auto* datum_pb = new_datum_pb ? new_datum_pb : old_datum_pb;
+        DCHECK(datum_pb);
+        DCHECK(!old_datum_pb || !new_datum_pb ||
+               old_datum_pb->column_type() == new_datum_pb->column_type());
+        const auto column_type = narrow_cast<YbcPgOid>(datum_pb->column_type());
 
         auto col = &cols[tuple_idx++];
         col->column_name = YBCPAllocStdString(column_name);
-        col->after_op_datum = after_op_datum;
-        col->after_op_is_null = after_op_is_null;
+        col->type_entity =
+            column_type == kPgInvalidOid ? nullptr : pgapi->pg_types().Find(column_type);
+        col->after_op_ql_value = new_datum_pb ? &new_datum_pb->pg_ql_value() : nullptr;
+        col->after_op_is_null = !new_datum_pb || IsNull(new_datum_pb->pg_ql_value());
         col->after_op_is_omitted = after_op_is_omitted;
-        col->before_op_datum = before_op_datum;
-        col->before_op_is_null = before_op_is_null;
+        col->before_op_ql_value = old_datum_pb ? &old_datum_pb->pg_ql_value() : nullptr;
+        col->before_op_is_null = !old_datum_pb || IsNull(old_datum_pb->pg_ql_value());
         col->before_op_is_omitted = before_op_is_omitted;
       }
     }
@@ -3119,7 +3110,8 @@ YbcStatus YBCPgGetCDCConsistentChanges(
       .row_count = row_count,
       .rows = resp_rows,
       .needs_publication_table_list_refresh = needs_publication_table_list_refresh,
-      .publication_refresh_time = publication_refresh_time
+      .publication_refresh_time = publication_refresh_time,
+      .response = nullptr,
   };
 
   if (row_count > 0) {
@@ -3130,11 +3122,24 @@ YbcStatus YBCPgGetCDCConsistentChanges(
     VLOG(1) << "Received 0 rows in GetConsistentChangesResponsePB response\n";
   }
 
-  auto time_in_conversion = GetCurrentTimeMicros() - response_to_pg_conversion_start;
-  VLOG(1) << "Time spent in converting from QLValuePB to PG datum in PgGate: "
-          << time_in_conversion << " us";
+  VLOG(1) << "Time spent in building the record batch in PgGate: "
+          << GetCurrentTimeMicros() - batch_build_start << " us";
 
+  // Released last, so that the error returns above free it by the virtue of unique pointer going
+  // out of scope.
+  (*record_batch)->response = resp.release();
   return YBCStatusOK();
+}
+
+void YBCPgFreeCDCConsistentChangesResponse(void* response) {
+  delete static_cast<cdc::GetConsistentChangesResponsePB*>(response);
+}
+
+YbcStatus YBCQLValueToDatum(
+    const YbcPgTypeEntity* type_entity, const void* ql_value, uint64_t* datum, bool* is_null) {
+  return ToYBCStatus(PBToDatum(
+      type_entity, YbcPgTypeAttrs{-1 /* typmod */}, *static_cast<const QLValuePB*>(ql_value),
+      datum, is_null));
 }
 
 YbcStatus YBCPgUpdateAndPersistLSN(

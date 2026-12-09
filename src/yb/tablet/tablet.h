@@ -68,6 +68,7 @@
 #include "yb/tablet/mvcc.h"
 #include "yb/tablet/operations/operation.h"
 #include "yb/tablet/operation_filter.h"
+#include "yb/tablet/tablet_context.h"
 #include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_options.h"
 #include "yb/tablet/transaction_intent_applier.h"
@@ -147,6 +148,14 @@ struct TabletScopedRWOperationPauses {
 
   std::array<ScopedRWOperationPause*, 2> AsArray() {
     return {&blocking_rocksdb_shutdown_start, &not_blocking_rocksdb_shutdown_start};
+  }
+
+  // Releases the pauses in the reverse order of StartShutdownStorages, the same order the
+  // destructor uses: not blocking operation first, then blocking operation. Callers rely on this
+  // order, so changing it requires renaming the method or adding an explicit order parameter.
+  void Reset() {
+    not_blocking_rocksdb_shutdown_start.Reset();
+    blocking_rocksdb_shutdown_start.Reset();
   }
 };
 
@@ -537,6 +546,10 @@ class Tablet : public AbstractTablet,
   // Apply replicated remove table operation.
   Status RemoveTable(const std::string& table_id, const OpId& op_id);
 
+  // Writes the vector reverse mapping entries a colocated table owns for the rows that reached the
+  // tablet before the table did, with op_id as their frontier, see TabletVectorIndexes.
+  Status WriteMissingVectorReverseMappings(const TableInfo& table_info, const OpId& op_id);
+
   // Truncate this tablet by resetting the content of RocksDB.
   Status Truncate(TruncateOperation* operation);
 
@@ -754,11 +767,6 @@ class Tablet : public AbstractTablet,
     ht_lease_provider_ = std::move(provider);
   }
 
-  void SetMemTableFlushFilterFactory(std::function<rocksdb::MemTableFilter()> factory) {
-    std::lock_guard lock(flush_filter_mutex_);
-    mem_table_flush_filter_factory_ = std::move(factory);
-  }
-
   // When a compaction starts with a particular "history cutoff" timestamp, it calls this function
   // to disallow reads at a time lower than that history cutoff timestamp, to avoid reading
   // invalid/incomplete data.
@@ -799,6 +807,10 @@ class Tablet : public AbstractTablet,
 
   // Scans the intent db. Potentially takes a long time. Used for testing/debugging.
   Result<int64_t> CountIntents();
+
+  // Whether the intents DB holds external intents of a transaction replicated by xCluster, which is
+  // applied when its apply record arrives.
+  Result<bool> HasExternalIntents() const;
 
   // Get all the entries of intent db.
   // Potentially takes a long time. Used for testing/debugging.
@@ -1086,7 +1098,7 @@ class Tablet : public AbstractTablet,
   void CleanupIntentFiles();
 
   void TEST_SleepBeforeApplyIntents(MonoDelta value) {
-    TEST_sleep_before_apply_intents_ = value;
+    TEST_sleep_before_apply_intents_.store(value, std::memory_order_relaxed);
   }
 
   void TEST_SleepBeforeDeleteIntentsFile(MonoDelta value) {
@@ -1172,6 +1184,9 @@ class Tablet : public AbstractTablet,
 
   const std::string* NextReadPartitionKey(const PgsqlReadRequestMsg& pgsql_read_request) const;
 
+  bool SwitchToNextTablet(
+    const PgsqlReadRequestMsg& pgsql_read_request, const PgsqlResponseMsg& response) const;
+
   Status TriggerManualCompactionSyncUnsafe(
       rocksdb::CompactionReason reason,
       rocksdb::SkipCorruptDataBlocksUnsafe skip_corrupt_data_blocks_unsafe);
@@ -1196,6 +1211,12 @@ class Tablet : public AbstractTablet,
     REQUIRES(operation_filters_mutex_);
 
   Status AddTableInMemory(const TableInfoPB& table_info, const OpId& op_id, HybridTime ht);
+
+  // Whether a colocated table about to be added owns a vector reverse mapping with a vector column,
+  // and the tablet already has entries under its colocation id.
+  bool NeedsVectorReverseMappingRepair(
+      const Schema& schema,
+      const google::protobuf::RepeatedPtrField<dockv::SchemaPackingPB>& old_schema_packings);
 
   // Split/LB policy: true when this tablet still has parent data that should block a further
   // split (or, today, a load-balancer move). RocksDB leftover always counts; vector-index leftover
@@ -1410,6 +1431,8 @@ class Tablet : public AbstractTablet,
   Result<HybridTime> DoGetSafeTime(
       RequireLease require_lease, HybridTime min_allowed, CoarseTimePoint deadline) const override;
 
+  Result<bool> RegularDbFlushFilter(const rocksdb::MemTable& memtable);
+
   struct IntentsDbFlushFilterState;
   Result<bool> IntentsDbFlushFilter(
       const rocksdb::MemTable& memtable, bool write_blocked,
@@ -1455,14 +1478,12 @@ class Tablet : public AbstractTablet,
 
   docdb::HistoryCutoff AllowedHistoryCutoff();
 
-  mutable std::mutex flush_filter_mutex_;
-  std::function<rocksdb::MemTableFilter()> mem_table_flush_filter_factory_
-      GUARDED_BY(flush_filter_mutex_);
-
   client::LocalTabletFilter local_tablet_filter_;
 
   // This is typically "P <peer_id>", so we can get a log prefix "T <tablet_id> P <peer_id>: ".
   std::string log_prefix_suffix_;
+
+  TabletContext* const tablet_context_;
 
   IsSysCatalogTablet is_sys_catalog_;
   TransactionsEnabled txns_enabled_;
@@ -1537,7 +1558,7 @@ class Tablet : public AbstractTablet,
   mutable simple_spinlock cdcsdk_retention_barrier_lock_;
   MonoTime cdcsdk_block_barrier_revision_start_time_ = MonoTime::Now();
 
-  MonoDelta TEST_sleep_before_apply_intents_;
+  std::atomic<MonoDelta> TEST_sleep_before_apply_intents_{MonoDelta::kZero};
   MonoDelta TEST_sleep_before_delete_intents_file_;
   std::atomic<bool> TEST_disable_flush_on_shutdown_{false};
 

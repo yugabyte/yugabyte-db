@@ -19,8 +19,9 @@
 #include "yb/common/constants.h"
 #include "yb/common/schema.h"
 
+#include "yb/consensus/metadata.pb.h"
+
 #include "yb/gutil/map-util.h"
-#include "yb/gutil/strings/human_readable.h"
 
 #include "yb/dockv/partition.h"
 
@@ -43,6 +44,7 @@
 #include "yb/util/monotime.h"
 #include "yb/util/result.h"
 #include "yb/util/sync_point.h"
+#include "yb/util/tostring.h"
 #include "yb/util/unique_lock.h"
 
 DEFINE_RUNTIME_int32(process_split_tablet_candidates_interval_msec, 0,
@@ -91,16 +93,17 @@ DEFINE_RUNTIME_uint64(prevent_split_for_small_key_range_tablets_for_seconds, 300
     "to be split. Checks are disabled if this value is set to 0.");
 
 DEFINE_RUNTIME_bool(sort_automatic_tablet_splitting_candidates, true,
-    "Whether we should sort candidates for new automatic tablet splits, so the largest "
-    "candidates are picked first.");
+    "Whether we should sort candidates for new automatic tablet splits, so that low phase takes "
+    "precedence over high and final phases, and largest candidates are prioritized within each "
+    "phase.");
 
 DEFINE_RUNTIME_double(tablet_split_min_size_ratio, 0.8,
     "If sorting by size is enabled, a tablet will only be considered for splitting if the ratio "
-    "of its size to the largest split candidate is at least this value. "
+    "of its size to the largest split candidate of its table is at least this value. "
     "Valid flag values are 0 to 1 (inclusive). "
     "Setting this to 0 means any tablet that does not exceed tserver / global limits can be split. "
     "Setting this to 1 forces the tablet splitting algorithm to always split the largest candidate "
-    "(even if that means waiting for existing splits to complete).");
+    "of each table (even if that means waiting for existing splits to complete).");
 
 DEFINE_test_flag(bool, skip_partitioning_version_validation, false,
     "When set, skips partitioning_version checks to prevent tablet splitting.");
@@ -560,43 +563,70 @@ Status TabletSplitManager::PrepareForSnapshotRestore(
   return Status::OK();
 }
 
-Status AllReplicasHaveFinishedCompaction(const TabletReplicaMap& replicas) {
-  for (const auto& replica : replicas) {
-    if (replica.second.drive_info.may_have_orphaned_post_split_data) {
-      return STATUS_FORMAT(IllegalState,
-          "Tablet replica $0 may have orphaned post split data", replica.second.ToString());
+std::unordered_set<TabletServerId> GetReplicasWithOutstandingCompaction(
+    const TabletReplicaMap& replicas) {
+  std::unordered_set<TabletServerId> tservers_with_outstanding_compaction;
+  for (const auto& [ts_uuid, replica] : replicas) {
+    // Don't count split child RBSing peers towards outstanding post-split compaction,
+    // because Cluster Balancer ideally schedules move on a split child only after the peer
+    // resets should_disable_lb_move as part of the tablet report (GH#12362).
+    //
+    // TODO(#33766): Prevent RBSing split child with pending post-split compaction.
+    if (replica.member_type != consensus::VOTER && replica.member_type != consensus::OBSERVER) {
+      continue;
+    }
+    if (replica.drive_info.may_have_orphaned_post_split_data) {
+      tservers_with_outstanding_compaction.insert(ts_uuid);
     }
   }
-  return Status::OK();
+  return tservers_with_outstanding_compaction;
 }
 
-// Check if all live replicas are in RaftGroupStatePB::RUNNING state
-// (read replicas are ignored) and tablet is not under/over replicated.
-// Tablet is over-replicated if number of live replicas > rf,
-// otherwise, if live replicas < rf, tablet is under replicated.
-// where rf is the replication factor of a table, can get it from
-// CatalogManager::GetTableReplicationFactor.
+// Check that no replica of the tablet is being bootstrapped, that every replica other than read
+// replicas (OBSERVER) is a RUNNING voter, and that the number of voters equals rf, the table's
+// replication factor.
+//
+// A replica in NOT_STARTED or BOOTSTRAPPING state blocks the split whatever its member type: that
+// is how the master sees a remote bootstrap in progress, for a new peer (PRE_VOTER or PRE_OBSERVER)
+// as well as for an existing peer being re-bootstrapped in place. The check deliberately does not
+// look for PRE_VOTER specifically: while a peer is being remote bootstrapped, the destination
+// reports it without a consensus state, and the master then records it with member type
+// UNKNOWN_MEMBER_TYPE (see MasterHeartbeatServiceImpl::CreateNewReplicaForLocalMemory), so a
+// PRE_VOTER test alone lets a tablet with rf running voters plus one bootstrapping replica
+// through. Splitting such a tablet copies the bootstrapping peer into both children's Raft
+// configs, so each child then needs its own remote bootstrap too.
+//
+// A voter whose state is not RUNNING for any other reason (e.g. UNKNOWN right after a config change
+// until the peer reports again, or a peer that is shutting down) blocks the split as well; those
+// states are transient or already unhealthy.
 Status CheckLiveReplicasForSplit(
     const TabletId& tablet_id, const TabletReplicaMap& replicas, size_t rf) {
   size_t live_replicas = 0;
   for (const auto& [ts_uuid, replica] : replicas) {
-    if (replica.member_type == consensus::PRE_VOTER) {
+    // A read replica (OBSERVER) is ignored unless it is being bootstrapped right now; every other
+    // replica has to be RUNNING.
+    const bool is_read_replica = replica.member_type == consensus::OBSERVER;
+    if (replica.IsStarting() ||
+        (!is_read_replica && replica.state != tablet::RaftGroupStatePB::RUNNING)) {
       return STATUS_FORMAT(NotSupported,
-                           "One tablet peer is doing RBS as PRE_VOTER, "
-                           "tablet_id: $1, peer_uuid: $2, current RAFT state: $3",
-                            tablet_id, ts_uuid,
-                            RaftGroupStatePB_Name(replica.state));
+                           "At least one tablet peer is not running or is being bootstrapped, "
+                           "tablet_id: $0, peer_uuid: $1, member type: $2, current RAFT state: $3",
+                           tablet_id, ts_uuid,
+                           consensus::PeerMemberType_Name(replica.member_type),
+                           RaftGroupStatePB_Name(replica.state));
     }
-    if (replica.member_type == consensus::VOTER) {
-      live_replicas++;
-      if (replica.state != tablet::RaftGroupStatePB::RUNNING) {
-        return STATUS_FORMAT(NotSupported,
-                             "At least one tablet peer not running, "
-                             "tablet_id: $0, peer_uuid: $1, current RAFT state: $2",
-                             tablet_id, ts_uuid,
-                             RaftGroupStatePB_Name(replica.state));
-      }
+    if (is_read_replica) {
+      continue;
     }
+    if (replica.member_type != consensus::VOTER) {
+      return STATUS_FORMAT(NotSupported,
+                           "One tablet peer is not a voter (being added or remote bootstrapped), "
+                           "tablet_id: $0, peer_uuid: $1, member type: $2, current RAFT state: $3",
+                           tablet_id, ts_uuid,
+                           consensus::PeerMemberType_Name(replica.member_type),
+                           RaftGroupStatePB_Name(replica.state));
+    }
+    live_replicas++;
   }
   if (live_replicas != rf) {
     return STATUS_FORMAT(NotSupported,
@@ -720,7 +750,8 @@ class OutstandingSplitState {
   }
 
   void AddCompactingSplit(
-      const TabletId& split_tablet_id, const TabletInfo& split_child) {
+      const TabletId& split_tablet_id, const TabletInfo& split_child,
+      const std::unordered_set<TabletServerId>& tservers_with_outstanding_compaction) {
     // It's possible that one child subtablet leads us to insert the parent tablet id into
     // splits_to_schedule, and another leads us to insert into compacting_splits. In this
     // case, it means one of the children is live, thus both children have been created and
@@ -730,7 +761,13 @@ class OutstandingSplitState {
       VLOG(1) << Format("Found compacting split child ($0), so removing split parent "
                         "($1) from splits to schedule.", split_child.id(), split_tablet_id);
     }
-    bool inserted_compacting_split = compacting_splits_.insert(split_tablet_id).second;
+    auto [it, inserted_compacting_split] = compacting_splits_.emplace(
+        split_tablet_id, tservers_with_outstanding_compaction);
+    if (!inserted_compacting_split) {
+      it->second.insert(
+          tservers_with_outstanding_compaction.begin(),
+          tservers_with_outstanding_compaction.end());
+    }
     if (inserted_compacting_split && !was_scheduled_for_split) {
       // Track split_tablet_id as an ongoing split on its tservers. This is required since it is
       // possible that one of the split children is not running yet, but we still want to count
@@ -739,6 +776,15 @@ class OutstandingSplitState {
       TrackTserverSplits(split_tablet_id, split_tablet_id);
     }
     TrackTserverSplits(split_tablet_id, *replica_cache_->GetOrAdd(split_child));
+  }
+
+  void MaybeLogCompactingSplits() const {
+    if (compacting_splits_.empty()) {
+      return;
+    }
+    YB_LOG_EVERY_N_SECS(INFO, 900)
+        << Format("Outstanding post-split compactions (tablet id -> tservers): $0",
+                  AsString(compacting_splits_));
   }
 
   const SplitsToScheduleMap& GetSplitsToSchedule() const {
@@ -753,10 +799,9 @@ class OutstandingSplitState {
     return splits_with_task_.size() + compacting_splits_.size() + splits_to_schedule_.size();
   }
 
-  void AddCandidate(TabletInfoPtr tablet, uint64_t leader_sst_size) {
-    largest_candidate_size_ = std::max(largest_candidate_size_, leader_sst_size);
-    new_split_candidates_.emplace_back(
-        SplitCandidate{.tablet = tablet, .leader_sst_size = leader_sst_size});
+  void AddCandidate(TabletInfoPtr tablet, uint64_t leader_sst_size, SplitPhase phase) {
+    new_split_candidates_.emplace_back(SplitCandidate{
+        .tablet = tablet, .leader_sst_size = leader_sst_size, .phase = phase});
   }
 
   void ProcessCandidates() {
@@ -773,20 +818,27 @@ class OutstandingSplitState {
     }
 
     if (FLAGS_sort_automatic_tablet_splitting_candidates) {
-      auto threshold = static_cast<uint64_t>(
-          FLAGS_tablet_split_min_size_ratio * largest_candidate_size_);
-      VLOG(3) << "Filtering out candidates smaller than "
-              << HumanReadableNumBytes::ToString(threshold);
-      std::erase_if(
-          new_split_candidates_,
-          [threshold](const auto& candidate) {
+      // The ratio is applied per table. The phase, and with it the size a tablet must reach to be
+      // a candidate at all, is decided per table, so the largest candidate of one table says
+      // nothing about whether another table's candidates are worth splitting.
+      std::unordered_map<TableId, uint64_t> largest_per_table;
+      for (const auto& candidate : new_split_candidates_) {
+        auto& largest = largest_per_table[candidate.tablet->table()->id()];
+        largest = std::max(largest, candidate.leader_sst_size);
+      }
+      VLOG(3) << Format("Filtering out candidates below $0 of their table's largest candidate",
+                        FLAGS_tablet_split_min_size_ratio);
+      std::erase_if(new_split_candidates_, [&largest_per_table](const auto& candidate) {
+        const auto threshold = static_cast<uint64_t>(
+            FLAGS_tablet_split_min_size_ratio *
+            largest_per_table.at(candidate.tablet->table()->id()));
         if (candidate.leader_sst_size < threshold) {
           VLOG(4) << "Rejected: " << candidate.ToString();
           return true;
         }
         return false;
       });
-      sort(new_split_candidates_.begin(), new_split_candidates_.end(), LargestTabletFirst);
+      sort(new_split_candidates_.begin(), new_split_candidates_.end(), LowPhaseLargestFirst);
     }
     for (const auto& candidate : new_split_candidates_) {
       VLOG(4) << Format("Processing split candidate $0 of size $1",
@@ -805,23 +857,25 @@ class OutstandingSplitState {
   }
 
  private:
-  uint64_t largest_candidate_size_ = 0;
   const TabletInfoMap& tablet_info_map_;
   TabletReplicaMapCache* replica_cache_;
-  // Splits which are tracked by an AsyncGetTabletSplitKey or AsyncSplitTablet task.
+  // Splits which are tracked by an AsyncGetTabletSplitKey or AsyncSplitTablet task. Not tracked
+  // per phase: an in flight split consumes a slot regardless of why it was scheduled.
   std::unordered_set<TabletId> splits_with_task_;
   // Splits for which at least one child tablet is still undergoing compaction.
-  std::unordered_set<TabletId> compacting_splits_;
+  std::unordered_map<TabletId, std::unordered_set<TabletServerId>> compacting_splits_;
   // Splits that need to be started or restarted. If the split is a new split, the map contains
-  // the size of the leader tablet.
+  // the size of the leader tablet. The phase only influences which candidates are selected, so it
+  // does not need to be carried past this point.
   SplitsToScheduleMap splits_to_schedule_;
 
   struct SplitCandidate {
     TabletInfoPtr tablet;
     uint64_t leader_sst_size;
+    SplitPhase phase;
 
     std::string ToString() const {
-      return YB_STRUCT_TO_STRING(tablet, leader_sst_size);
+      return YB_STRUCT_TO_STRING(tablet, leader_sst_size, phase);
     }
   };
   // New split candidates. The chosen candidates are eventually added to splits_to_schedule.
@@ -847,9 +901,25 @@ class OutstandingSplitState {
     }
   }
 
-  static inline bool LargestTabletFirst(const SplitCandidate& c1, const SplitCandidate& c2) {
+  static inline bool IsLowPhase(SplitPhase phase) {
+    return phase == SplitPhase::kLow;
+  }
+
+  // Splitting an under sharded table unlocks parallelism, which is worth more than shrinking a
+  // tablet on a table that is already well sharded, so low phase candidates go first. High is not
+  // distinguished from final phase: both will split eventually, so the order between them matters
+  // far less than getting low phase ahead of both.
+  static inline bool LowPhaseLargestFirst(const SplitCandidate& c1, const SplitCandidate& c2) {
+    if (IsLowPhase(c1.phase) != IsLowPhase(c2.phase)) {
+      return IsLowPhase(c1.phase);
+    }
     return c1.leader_sst_size > c2.leader_sst_size;
   }
+};
+
+struct AutomaticSplitCandidate {
+  uint64_t leader_sst_size;
+  SplitPhase phase;
 };
 
 void TabletSplitManager::DoSplitting(
@@ -902,15 +972,6 @@ void TabletSplitManager::DoSplitting(
 
   for (const auto& table : valid_tables) {
     VLOG(3) << Format("Processing table $0 for split", table->id());
-    auto replication_info = catalog_manager_.GetTableReplicationInfoNoDefault(table);
-    if (!replication_info.ok()) {
-      YB_LOG_EVERY_N_SECS(WARNING, 30) << "Skipping tablet splitting for table "
-                                       << table->id() << ": "
-                                       << "as fetching replication info failed with error "
-                                       << StatusToString(replication_info.status());
-      continue;
-    }
-    auto replication_factor = CatalogManagerUtil::GetReplicationFactor(*replication_info);
     auto tablets_result = table->GetTablets();
     if (!tablets_result) continue;
     for (const auto& tablet : *tablets_result) {
@@ -943,18 +1004,21 @@ void TabletSplitManager::DoSplitting(
         // If this (running) tablet is the child of a split and is still compacting, track it as a
         // compacting split but do not schedule a restart (we assume that this split will eventually
         // complete for both tablets).
-        if (Status s = AllReplicasHaveFinishedCompaction(*replica_cache.GetOrAdd(*tablet));
-            !s.ok()) {
-          VLOG(4) << Format("Should not split child tablet ($0) that is compacting. Adding parent "
-                            "($1) to list of compacting splits. ", tablet->id(), parent_id)
-                             << s;
-          state.AddCompactingSplit(parent_id, *tablet);
+        const auto tservers_with_outstanding_compaction = GetReplicasWithOutstandingCompaction(
+            *replica_cache.GetOrAdd(*tablet));
+        if (!tservers_with_outstanding_compaction.empty()) {
+          VLOG(4) << Format(
+              "Should not split child tablet ($0) that is compacting. Adding parent ($1) to list "
+              "of compacting splits. Outstanding post-split compaction on tservers: $2",
+              tablet->id(), parent_id, AsString(tservers_with_outstanding_compaction));
+          state.AddCompactingSplit(
+              parent_id, *tablet, tservers_with_outstanding_compaction);
           continue;
         }
       }
 
       VLOG(4) << Format("Evaluating tablet $0 as a split candidate", tablet->id());
-      auto ValidateAutomaticSplitCandidateTablet = [&]() -> Result<uint64_t> {
+      auto ValidateAutomaticSplitCandidateTablet = [&]() -> Result<AutomaticSplitCandidate> {
         auto drive_info_opt = tablet->GetLeaderReplicaDriveInfo();
         if (!drive_info_opt.ok()) {
           return drive_info_opt.status();
@@ -964,21 +1028,27 @@ void TabletSplitManager::DoSplitting(
           parent = FindPtrOrNull(tablet_info_map, parent_id);
         }
         RETURN_NOT_OK(ValidateSplitCandidateTablet(*tablet, parent));
-        RETURN_NOT_OK(catalog_manager_.ShouldSplitValidCandidate(*tablet, drive_info_opt.get()));
+        const auto phase = VERIFY_RESULT(
+            catalog_manager_.ShouldSplitValidCandidate(*tablet, drive_info_opt.get()));
 
         const auto replicas = replica_cache.GetOrAdd(*tablet);
-        RETURN_NOT_OK(
-            CheckLiveReplicasForSplit(tablet->tablet_id(), *replicas, replication_factor));
-        RETURN_NOT_OK(AllReplicasHaveFinishedCompaction(*replicas));
-        return drive_info_opt.get().sst_files_size;
+        const auto tservers_with_outstanding_compaction =
+            GetReplicasWithOutstandingCompaction(*replicas);
+        if (!tservers_with_outstanding_compaction.empty()) {
+          return STATUS_FORMAT(IllegalState,
+              "Tablet $0 may have uncompacted post-split data on tservers: $1",
+              tablet->tablet_id(), AsString(tservers_with_outstanding_compaction));
+        }
+        return AutomaticSplitCandidate{
+            .leader_sst_size = drive_info_opt.get().sst_files_size, .phase = phase};
       };
-      Result<uint64_t> result = ValidateAutomaticSplitCandidateTablet();
+      Result<AutomaticSplitCandidate> result = ValidateAutomaticSplitCandidateTablet();
       if (!result.ok()) {
         VLOG(4) << Format("Should not split tablet $0. ", tablet->tablet_id())
-                           << result;
+                           << result.status();
         continue;
       }
-      state.AddCandidate(tablet, result.get());
+      state.AddCandidate(tablet, result->leader_sst_size, result->phase);
     }
   }
 
@@ -987,6 +1057,7 @@ void TabletSplitManager::DoSplitting(
   // schedule as possible (while respecting the limits on ongoing splits).
   state.ProcessCandidates();
   metric_outstanding_tablet_splits_->set_value(state.GetOutstandingSplitCount());
+  state.MaybeLogCompactingSplits();
   // Schedule any new splits and any splits that need to be restarted.
   ScheduleSplits(state.GetSplitsToSchedule(), epoch);
 }

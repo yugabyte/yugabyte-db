@@ -43,6 +43,8 @@ import com.yugabyte.yw.common.KubernetesManagerFactory;
 import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.RedactingService;
+import com.yugabyte.yw.common.RedactingService.RedactionTarget;
 import com.yugabyte.yw.common.ReleaseContainer;
 import com.yugabyte.yw.common.ReleaseManager;
 import com.yugabyte.yw.common.TableSpaceStructures;
@@ -375,30 +377,23 @@ public class UniverseCRUDHandler {
     if (provider.getCloudCode() != Common.CloudType.aws) {
       return false;
     }
-    String curArnString = currentCluster.userIntent.awsArnString;
-    String newArnString = cluster.userIntent.awsArnString;
-    if (cluster.userIntent.isMulticloudSupport()) {
-      UniverseDefinitionTaskParams.ProviderSpecification providerSpecification =
-          cluster.userIntent.getProviderSpecification(provider.getUuid());
-      if (providerSpecification == null) {
-        /* Basically that should never happen, but since this method should be
-          used to determine whether we should do a full move or not,
-          it is better just to return false.
-        */
-        return false;
-      }
-      curArnString = null;
-      newArnString = providerSpecification.getAwsInstanceProfile();
-      UniverseDefinitionTaskParams.ProviderSpecification oldProviderSpec =
-          currentCluster.userIntent.getProviderSpecification(provider.getUuid());
-      if (oldProviderSpec != null) {
-        curArnString = oldProviderSpec.getAwsInstanceProfile();
-      } else {
-        return false;
-      }
+    if (!currentCluster.userIntent.getAllProviderUUIDs().contains(provider.getUuid())
+        || !cluster.userIntent.getAllProviderUUIDs().contains(provider.getUuid())) {
+      return false;
     }
-    return (!StringUtils.isEmpty(curArnString) || !StringUtils.isEmpty(newArnString))
-        && !Objects.equals(curArnString, newArnString);
+
+    String curArnString =
+        currentCluster.userIntent.getAwsInstanceProfileForProvider(provider.getUuid());
+    String newArnString = cluster.userIntent.getAwsInstanceProfileForProvider(provider.getUuid());
+
+    boolean result =
+        (!StringUtils.isEmpty(curArnString) || !StringUtils.isEmpty(newArnString))
+            && !Objects.equals(curArnString, newArnString);
+
+    if (result) {
+      LOG.debug("awsArnString info has changed from {} to {}", curArnString, newArnString);
+    }
+    return result;
   }
 
   public static boolean areCommunicationPortsChanged(
@@ -441,6 +436,11 @@ public class UniverseCRUDHandler {
     }
     if (taskParams.clusterOperation == null) {
       throw new PlatformServiceException(BAD_REQUEST, "clusterOperation must be set");
+    }
+    // A universe UUID that doesn't exist yet configures a new universe.
+    if (taskParams.getUniverseUUID() != null
+        && Universe.maybeGet(taskParams.getUniverseUUID()).isPresent()) {
+      Universe.getOrBadRequest(taskParams.getUniverseUUID(), customer);
     }
     Cluster cluster = getClusterFromTaskParams(taskParams);
     if (taskParams.clusterOperation == ClusterOperationType.CREATE
@@ -824,6 +824,15 @@ public class UniverseCRUDHandler {
                 + nodeDetails.nodeIdx);
       }
     }
+    for (Cluster c : taskParams.clusters) {
+      String version = c.userIntent.ybSoftwareVersion;
+      if (StringUtils.isNotBlank(version)) {
+        ReleaseContainer release = releaseManager.getReleaseByVersion(version);
+        if (release != null) {
+          release.raiseIfDisabledOrDeleted();
+        }
+      }
+    }
     List<GroupName> gflagGroups = new ArrayList<>();
     if (taskParams.getPrimaryCluster().userIntent.specificGFlags != null) {
       gflagGroups = taskParams.getPrimaryCluster().userIntent.specificGFlags.getGflagGroups();
@@ -844,6 +853,10 @@ public class UniverseCRUDHandler {
           taskParams.fipsEnabled,
           taskParams.getPrimaryCluster().userIntent.useNodeToNodeClientCerts,
           taskParams.nodeDetailsSet);
+      GFlagsUtil.checkNoRedactedGFlagsOnCreate(
+          c.userIntent,
+          taskParams.getPrimaryCluster().userIntent.ybSoftwareVersion,
+          gFlagsValidation);
       // Enforce user tags.
       validateUserTags(customer, c.userIntent);
 
@@ -1938,6 +1951,10 @@ public class UniverseCRUDHandler {
     }
     taskParams.clusters.add(primaryCluster);
     validateConsistency(primaryCluster, readOnlyCluster);
+    // The new nodes join a universe already running the primary's version, so any other version,
+    // including a disabled release, can't be installed on them.
+    checkEquals(
+        c -> c.userIntent.ybSoftwareVersion, primaryCluster, readOnlyCluster, "Software version");
 
     if (readOnlyCluster.userIntent.provider != null) {
       // Oldstyle universe.
@@ -2480,7 +2497,10 @@ public class UniverseCRUDHandler {
   public UUID tlsConfigUpdate(
       Customer customer, Universe universe, TlsConfigUpdateParams taskParams) {
 
-    LOG.info("tlsConfigUpdate: {}", Json.toJson(CommonUtils.maskObject(taskParams)));
+    LOG.info(
+        "tlsConfigUpdate: {}",
+        RedactingService.filterSecretFields(
+            Json.toJson(CommonUtils.maskObject(taskParams)), RedactionTarget.LOGS));
 
     UniverseDefinitionTaskParams universeDetails = universe.getUniverseDetails();
     UserIntent userIntent = universeDetails.getPrimaryCluster().userIntent;
@@ -2613,7 +2633,10 @@ public class UniverseCRUDHandler {
     } catch (JsonProcessingException e) {
       throw new PlatformServiceException(BAD_REQUEST, e.getMessage());
     }
-    LOG.info("CertsRotateParams : {}", Json.toJson(CommonUtils.maskObject(certsRotateParams)));
+    LOG.info(
+        "CertsRotateParams : {}",
+        RedactingService.filterSecretFields(
+            Json.toJson(CommonUtils.maskObject(certsRotateParams)), RedactionTarget.LOGS));
     return upgradeUniverseHandler.rotateCerts(certsRotateParams, customer, universe);
   }
 
@@ -2936,7 +2959,9 @@ public class UniverseCRUDHandler {
                 String.format(
                     "Cannot change master gflags for existing node %s"
                         + " through EditUniverse: from %s to %s",
-                    nodeDetails.nodeName, curMasterGFlags, newMasterGFlags));
+                    nodeDetails.nodeName,
+                    redactGFlags(curMasterGFlags, curIntent),
+                    redactGFlags(newMasterGFlags, curIntent)));
           }
           if (!Objects.equals(curTserverGFlags, newTserverGFlags)) {
             throw new PlatformServiceException(
@@ -2944,7 +2969,9 @@ public class UniverseCRUDHandler {
                 String.format(
                     "Cannot change tserver gflags for existing node %s"
                         + " through EditUniverse: from %s to %s",
-                    nodeDetails.nodeName, curTserverGFlags, newTserverGFlags));
+                    nodeDetails.nodeName,
+                    redactGFlags(curTserverGFlags, curIntent),
+                    redactGFlags(newTserverGFlags, curIntent)));
           }
 
           if (!Objects.equals(curIntent.useSystemd, newIntent.useSystemd)) {
@@ -2992,6 +3019,10 @@ public class UniverseCRUDHandler {
         newCluster.validateProxyConfig(newIntent, toBeAdded);
       }
     }
+  }
+
+  private Map<String, String> redactGFlags(Map<String, String> gflags, UserIntent userIntent) {
+    return RedactingService.redactGFlags(gflags, userIntent.ybSoftwareVersion, gFlagsValidation);
   }
 
   private void verifyDeviceUnchanged(

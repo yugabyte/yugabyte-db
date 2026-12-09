@@ -12,12 +12,12 @@
 //
 package org.yb.pgsql;
 
-import static org.yb.AssertionWrappers.assertNotEquals;
 import static org.yb.AssertionWrappers.assertEquals;
+import static org.yb.AssertionWrappers.assertFalse;
+import static org.yb.AssertionWrappers.assertNotEquals;
 import static org.yb.AssertionWrappers.assertNotNull;
 import static org.yb.AssertionWrappers.assertNull;
 import static org.yb.AssertionWrappers.assertTrue;
-import static org.yb.AssertionWrappers.assertFalse;
 import static org.yb.AssertionWrappers.fail;
 
 import com.google.common.net.HostAndPort;
@@ -42,9 +42,15 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 import org.apache.commons.lang3.StringUtils;
 import org.junit.Ignore;
 import org.junit.Test;
@@ -53,6 +59,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.yb.YBTestRunner;
 import org.yb.client.TestUtils;
+import org.yb.master.MasterDdlOuterClass.ListTablesResponsePB.TableInfo;
+import org.yb.master.MasterTypes.RelationType;
 import org.yb.pgsql.PgOutputMessageDecoder.*;
 import org.yb.util.BuildTypeUtil;
 
@@ -104,6 +112,17 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     Map<String, String> flagMap = super.getMasterFlags();
     flagMap.put("TEST_dcheck_for_missing_schema_packing", "false");
     return flagMap;
+  }
+
+  private void assertReplicationSlotExists(String slotName, boolean expectedExists)
+      throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      ResultSet res = stmt.executeQuery(
+          "SELECT count(*) FROM pg_replication_slots WHERE slot_name = '" + slotName + "'");
+      assertTrue(res.next());
+      assertEquals("Unexpected pg_replication_slots state for slot " + slotName,
+          expectedExists ? 1 : 0, res.getInt(1));
+    }
   }
 
   void createSlot(PGReplicationConnection replConnection, String slotName, String pluginName)
@@ -278,6 +297,24 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
   private void validateChange(JsonObject jsonObject, int origin_id, int count) {
     assertEquals(jsonObject.get("origin").getAsInt(), origin_id);
     assertEquals(jsonObject.getAsJsonArray("change").size(), count);
+  }
+
+  private PGReplicationStream openStream(
+      Connection conn, String slotName, String pubName, int walSenderTimeoutMs) throws Exception {
+    if (walSenderTimeoutMs > 0) {
+      try (Statement stmt = conn.createStatement()) {
+        stmt.execute("SET wal_sender_timeout = " + walSenderTimeoutMs);
+        stmt.execute("SET yb_test_walsender_keepalive_after_each_record = true");
+      }
+    }
+    return conn.unwrap(PGConnection.class).getReplicationAPI().replicationStream()
+        .logical()
+        .withSlotName(slotName)
+        .withStartPosition(LogSequenceNumber.valueOf(0L))
+        .withSlotOption("proto_version", 1)
+        .withSlotOption("publication_names", pubName)
+        .withStatusInterval(60, TimeUnit.SECONDS)
+        .start();
   }
 
   // TODO(#20726): Add more test cases covering:
@@ -1314,6 +1351,219 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
   @Test
   public void replicationConnectionConsumptionWithPgoutput() throws Exception {
     testReplicationConnectionConsumption("test_repl_slot_consumption", PG_OUTPUT_PLUGIN_NAME);
+  }
+
+  @Test
+  public void replicationSlotBoundToPublicationErrorCases() throws Exception {
+    HostAndPort masterLeader = getMasterLeaderAddress();
+    setServerFlag(masterLeader, "cdcsdk_enable_publication_scoped_replication_slots", "false");
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("DROP TABLE IF EXISTS test1");
+      stmt.execute("DROP PUBLICATION IF EXISTS pub1");
+      stmt.execute("DROP PUBLICATION IF EXISTS pub2");
+      stmt.execute("CREATE TABLE test1 (a int primary key, b text)");
+      stmt.execute("CREATE PUBLICATION pub1 FOR TABLE test1");
+      stmt.execute("CREATE PUBLICATION pub2 FOR TABLE test1");
+    }
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+
+    // With the preview flag off, binding a slot to a publication is rejected.
+    executeExpectingError(conn,
+        "CREATE_REPLICATION_SLOT rs1 LOGICAL yboutput (yb_publication 'pub1')",
+        "replication slot cannot be bound to a publication");
+
+    setServerFlag(masterLeader, "allowed_preview_flags_csv",
+        "cdcsdk_enable_publication_scoped_replication_slots");
+    setServerFlag(masterLeader, "cdcsdk_enable_publication_scoped_replication_slots", "true");
+
+    // The yb_publication option is accepted and the slot is created.
+    try (Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE_REPLICATION_SLOT rs1 LOGICAL yboutput (yb_publication 'pub1')");
+    }
+    assertReplicationSlotExists("rs1", true);
+
+    // The option requires a value.
+    executeExpectingError(conn, "CREATE_REPLICATION_SLOT rs2 LOGICAL yboutput (yb_publication)",
+        "requires a parameter");
+
+    // The option cannot be given more than once.
+    executeExpectingError(conn,
+        "CREATE_REPLICATION_SLOT rs3 LOGICAL yboutput "
+            + "(yb_publication 'pub1', yb_publication 'pub1')",
+        "conflicting or redundant options");
+
+    // A slot is bound to exactly one publication: naming two different ones is rejected too.
+    executeExpectingError(conn,
+        "CREATE_REPLICATION_SLOT rs3 LOGICAL yboutput "
+            + "(yb_publication 'pub1', yb_publication 'pub2')",
+        "conflicting or redundant options");
+
+    // A comma separated list is not a list of publications but a single publication name.
+    executeExpectingError(conn,
+        "CREATE_REPLICATION_SLOT rs3 LOGICAL yboutput (yb_publication 'pub1,pub2')",
+        "publication \"pub1,pub2\" does not exist");
+
+    // The option combines with other options.
+    try (Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE_REPLICATION_SLOT rs4 LOGICAL yboutput "
+          + "(yb_publication 'pub1', SNAPSHOT 'nothing')");
+    }
+    assertReplicationSlotExists("rs4", true);
+
+    // Binding to a nonexistent publication fails cleanly.
+    executeExpectingError(conn,
+        "CREATE_REPLICATION_SLOT rs5 LOGICAL yboutput (yb_publication 'no_pub')",
+        "publication \"no_pub\" does not exist");
+
+    // Starting a bound slot with a different publication is rejected, even when that publication's
+    // tables are a subset of the bound publication's tables.
+    executeExpectingError(conn,
+        "START_REPLICATION SLOT rs1 LOGICAL 0/0 "
+            + "(\"proto_version\" '1', \"publication_names\" 'pub2')",
+        "is bound to publication");
+
+    // Starting a bound slot with multiple publications is rejected too.
+    executeExpectingError(conn,
+        "START_REPLICATION SLOT rs1 LOGICAL 0/0 "
+            + "(\"proto_version\" '1', \"publication_names\" 'pub1,pub2')",
+        "is bound to publication");
+  }
+
+  private void executeExpectingError(Connection conn, String query, String expectedErrorMessage)
+      throws Exception {
+    boolean exceptionThrown = false;
+    try (Statement stmt = conn.createStatement()) {
+      stmt.execute(query);
+    } catch (PSQLException e) {
+      exceptionThrown = true;
+      if (StringUtils.containsIgnoreCase(e.getMessage(), expectedErrorMessage)) {
+        LOG.info("Expected exception", e);
+      } else {
+        fail(String.format("Unexpected Error Message. Got: '%s', Expected to contain: '%s'",
+            e.getMessage(), expectedErrorMessage));
+      }
+    }
+    assertTrue("Expected an exception but wasn't thrown", exceptionThrown);
+  }
+
+  @Test
+  public void replicationConnectionConsumptionWithPublicationBoundSlot() throws Exception {
+    Map<String, String> masterFlags = super.getMasterFlags();
+    masterFlags.put(
+        "allowed_preview_flags_csv", "cdcsdk_enable_publication_scoped_replication_slots");
+    masterFlags.put("cdcsdk_enable_publication_scoped_replication_slots", "true");
+    restartClusterWithFlags(masterFlags, Collections.emptyMap());
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("DROP TABLE IF EXISTS test1");
+      stmt.execute("DROP TABLE IF EXISTS test2");
+      stmt.execute("CREATE TABLE test1 (a int primary key, b text)");
+      stmt.execute("CREATE TABLE test2 (a int primary key, b text)");
+      stmt.execute("CREATE PUBLICATION pub1 FOR TABLE test1");
+      stmt.execute("CREATE PUBLICATION pub_all FOR ALL TABLES");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    try (Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE_REPLICATION_SLOT bound_slot_pub1 LOGICAL yboutput "
+          + "(yb_publication 'pub1', SNAPSHOT 'nothing')");
+      stmt.execute("CREATE_REPLICATION_SLOT bound_slot_pub_all LOGICAL yboutput "
+          + "(yb_publication 'pub_all', SNAPSHOT 'nothing')");
+      stmt.execute("CREATE_REPLICATION_SLOT regular_slot LOGICAL yboutput (SNAPSHOT 'nothing')");
+    }
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO test1 VALUES (1, 'abcd')");
+      stmt.execute("INSERT INTO test2 VALUES (1, 'efgh')");
+      stmt.execute("INSERT INTO test1 VALUES (2, 'ijkl')");
+      stmt.execute("UPDATE test1 SET b = 'updated' WHERE a = 1");
+      stmt.execute("UPDATE test2 SET b = 'updated' WHERE a = 1");
+    }
+
+    // Each stream serves exactly its publication's changes. The slot bound to pub1 streams only
+    // test1's 3 transactions: 3 * (BEGIN, DML, COMMIT) + 1 RELATION = 10 messages.
+    PGReplicationStream pub1Stream = conn.unwrap(PGConnection.class)
+                                         .getReplicationAPI()
+                                         .replicationStream()
+                                         .logical()
+                                         .withSlotName("bound_slot_pub1")
+                                         .withStartPosition(LogSequenceNumber.valueOf(0L))
+                                         .withSlotOption("proto_version", 1)
+                                         .withSlotOption("publication_names", "pub1")
+                                         .start();
+    assertPublicationBoundStreamMessages(pub1Stream, 10, 2 /* expectedInserts */,
+        1 /* expectedUpdates */, new HashSet<>(Arrays.asList("test1")));
+
+    // The slot bound to the ALL TABLES publication streams both tables' changes: 5 transactions
+    // plus 2 RELATION messages = 17 messages.
+    Connection conn2 = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationStream pubAllStream = conn2.unwrap(PGConnection.class)
+                                           .getReplicationAPI()
+                                           .replicationStream()
+                                           .logical()
+                                           .withSlotName("bound_slot_pub_all")
+                                           .withStartPosition(LogSequenceNumber.valueOf(0L))
+                                           .withSlotOption("proto_version", 1)
+                                           .withSlotOption("publication_names", "pub_all")
+                                           .start();
+    assertPublicationBoundStreamMessages(pubAllStream, 17, 3 /* expectedInserts */,
+        2 /* expectedUpdates */, new HashSet<>(Arrays.asList("test1", "test2")));
+
+    // The regular slot is not bound to any publication, i.e it streams every table of the database.
+    // So it streams the same 17 messages.
+    Connection conn3 = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationStream regularStream = conn3.unwrap(PGConnection.class)
+                                            .getReplicationAPI()
+                                            .replicationStream()
+                                            .logical()
+                                            .withSlotName("regular_slot")
+                                            .withStartPosition(LogSequenceNumber.valueOf(0L))
+                                            .withSlotOption("proto_version", 1)
+                                            .withSlotOption("publication_names", "pub1,pub_all")
+                                            .start();
+    assertPublicationBoundStreamMessages(regularStream, 17, 3 /* expectedInserts */,
+        2 /* expectedUpdates */, new HashSet<>(Arrays.asList("test1", "test2")));
+
+    // A table created now joins the slot bound to the ALL TABLES publication and the regular slot.
+    // The master adds it to their streams, and not to the one bound to pub1.
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE test3 (a int primary key, b text)");
+      stmt.execute("INSERT INTO test3 VALUES (1, 'mnop')");
+      stmt.execute("INSERT INTO test1 VALUES (3, 'qrst')");
+    }
+    // The slot bound to the ALL TABLES publication and the regular slot stream test3's insert (with
+    // test3's RELATION message) and test1's: 2 * (BEGIN, INSERT, COMMIT) + 1 RELATION = 7
+    // messages. The slot bound to pub1 streams only test1's insert: 3 messages.
+    assertPublicationBoundStreamMessages(pubAllStream, 7, 2 /* expectedInserts */,
+        0 /* expectedUpdates */, new HashSet<>(Arrays.asList("test1", "test2", "test3")));
+    assertPublicationBoundStreamMessages(regularStream, 7, 2 /* expectedInserts */,
+        0 /* expectedUpdates */, new HashSet<>(Arrays.asList("test1", "test2", "test3")));
+    assertPublicationBoundStreamMessages(pub1Stream, 3, 1 /* expectedInserts */,
+        0 /* expectedUpdates */, new HashSet<>(Arrays.asList("test1")));
+    pub1Stream.close();
+    pubAllStream.close();
+    regularStream.close();
+  }
+
+  private void assertPublicationBoundStreamMessages(PGReplicationStream stream, int totalMessages,
+      int expectedInserts, int expectedUpdates, Set<String> allowedRelationNames) throws Exception {
+    List<PgOutputMessage> result = receiveMessage(stream, totalMessages);
+    int inserts = 0;
+    int updates = 0;
+    for (PgOutputMessage message : result) {
+      if (message instanceof PgOutputRelationMessage) {
+        String relationName = ((PgOutputRelationMessage) message).name;
+        assertTrue(String.format("Unexpected relation %s in the stream", relationName),
+            allowedRelationNames.contains(relationName));
+      } else if (message instanceof PgOutputInsertMessage) {
+        inserts++;
+      } else if (message instanceof PgOutputUpdateMessage) {
+        updates++;
+      }
+    }
+    assertEquals(expectedInserts, inserts);
+    assertEquals(expectedUpdates, updates);
   }
 
   @Test
@@ -4432,6 +4682,269 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
   }
 
   @Test
+  public void testStartReplicationWhenLocalSlotArrayIsFull() throws Exception {
+    Map<String, String> tserverFlags = getTServerFlags();
+    tserverFlags.put("max_replication_slots", "2");
+    restartClusterWithFlags(Collections.emptyMap(), tserverFlags);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t (id int PRIMARY KEY)");
+      stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
+    }
+
+    Connection createConn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection =
+        createConn.unwrap(PGConnection.class).getReplicationAPI();
+    for (int i = 1; i <= 4; i++) {
+      createSlot(replConnection, "slot_" + i, YB_OUTPUT_PLUGIN_NAME);
+    }
+    createConn.close();
+
+    streamOnceOnTServer(0, "slot_1");
+    streamOnceOnTServer(0, "slot_2");
+
+    assertStartReplicationRefused(0, "slot_3");
+
+    // Drop slot_1 via tserver 1. Only the dropping node releases its own entry, so tserver 0
+    // keeps a stale entry for slot_1.
+    try (Connection conn = getConnectionBuilder().withTServer(1).connect();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("SELECT pg_drop_replication_slot('slot_1')");
+    }
+    TestUtils.waitFor(() -> {
+      try (Statement stmt = connection.createStatement()) {
+        ResultSet rs = stmt.executeQuery(
+            "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'slot_1'");
+        return rs.next() && rs.getInt(1) == 0;
+      }
+    }, 10000);
+
+    streamOnceOnTServer(0, "slot_3");
+
+    assertStartReplicationRefused(0, "slot_4");
+
+    streamOnceOnTServer(1, "slot_4");
+
+    // An exclusive-lock drop takes no local entry, so it works through tserver 0 too.
+    try (Connection conn = getConnectionBuilder().withTServer(0).connect();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("SET yb_enable_replication_slot_exclusive_lock = on");
+      stmt.execute("SELECT pg_drop_replication_slot('slot_4')");
+    }
+  }
+
+  @Test
+  public void testConcurrentStartReplicationWhenLocalSlotArrayIsFull() throws Exception {
+    Map<String, String> tserverFlags = getTServerFlags();
+    tserverFlags.put("max_replication_slots", "4");
+    restartClusterWithFlags(Collections.emptyMap(), tserverFlags);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t (id int PRIMARY KEY)");
+      stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
+    }
+
+    Connection createConn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection =
+        createConn.unwrap(PGConnection.class).getReplicationAPI();
+    for (int i = 1; i <= 9; i++) {
+      createSlot(replConnection, "slot_" + i, YB_OUTPUT_PLUGIN_NAME);
+    }
+    createConn.close();
+
+    for (int i = 1; i <= 4; i++) {
+      streamOnceOnTServer(0, "slot_" + i);
+    }
+
+    // Leaves stale entries on tserver 0.
+    try (Connection conn = getConnectionBuilder().withTServer(1).connect();
+         Statement stmt = conn.createStatement()) {
+      for (int i = 1; i <= 4; i++) {
+        stmt.execute("SELECT pg_drop_replication_slot('slot_" + i + "')");
+      }
+    }
+    TestUtils.waitFor(() -> {
+      try (Statement stmt = connection.createStatement()) {
+        ResultSet rs = stmt.executeQuery("SELECT count(*) FROM pg_replication_slots"
+            + " WHERE slot_name IN ('slot_1', 'slot_2', 'slot_3', 'slot_4')");
+        return rs.next() && rs.getInt(1) == 0;
+      }
+    }, 10000);
+
+    AtomicReference<Exception> error = new AtomicReference<>();
+    List<Thread> threads = new ArrayList<>();
+    for (int i = 5; i <= 8; i++) {
+      Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+      String slotName = "slot_" + i;
+      threads.add(new Thread(() -> {
+        try (Connection c = conn) {
+          openStream(c, slotName, "pub", 0).close();
+        } catch (Exception e) {
+          error.compareAndSet(null, e);
+        }
+      }));
+    }
+    threads.forEach(Thread::start);
+    for (Thread t : threads) {
+      t.join(60000);
+      assertFalse(t.isAlive());
+    }
+    if (error.get() != null) {
+      throw new AssertionError("Concurrent START_REPLICATION failed", error.get());
+    }
+
+    assertStartReplicationRefused(0, "slot_9");
+  }
+
+  @Test
+  public void testMaxReplicationSlotsGucFollowsTServerFlag() throws Exception {
+    Map<String, String> masterFlags = getMasterFlags();
+    masterFlags.put("max_replication_slots", "11");
+    Map<String, String> tserverFlags = getTServerFlags();
+    tserverFlags.put("max_replication_slots", "11");
+    // Overridden by the tserver flag.
+    appendToYsqlPgConf(tserverFlags, "max_replication_slots=5");
+    restartClusterWithFlags(masterFlags, tserverFlags);
+
+    try (Statement stmt = connection.createStatement()) {
+      assertEquals("11", getSingleRow(stmt, "SHOW max_replication_slots").getString(0));
+      stmt.execute("CREATE TABLE t (id int PRIMARY KEY)");
+      stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
+    }
+
+    Connection createConn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection =
+        createConn.unwrap(PGConnection.class).getReplicationAPI();
+    for (int i = 1; i <= 11; i++) {
+      createSlot(replConnection, "slot_" + i, YB_OUTPUT_PLUGIN_NAME);
+    }
+    createConn.close();
+
+    // More slots than the GUC default (10) fit in one node's array.
+    for (int i = 1; i <= 11; i++) {
+      streamOnceOnTServer(0, "slot_" + i);
+    }
+  }
+
+  @Test
+  public void testExclusiveDropReleasesLockOnError() throws Exception {
+    try (Connection conn1 = getConnectionBuilder().withTServer(0).connect();
+         Connection conn2 = getConnectionBuilder().withTServer(1).connect();
+         Statement stmt1 = conn1.createStatement();
+         Statement stmt2 = conn2.createStatement()) {
+      stmt1.execute("SET yb_enable_replication_slot_exclusive_lock = on");
+      stmt2.execute("SET yb_enable_replication_slot_exclusive_lock = on");
+
+      // This drop fails after it takes the slot's lock. If the lock stayed held until conn1
+      // closes, the drop on conn2 would fail to acquire it.
+      runInvalidQuery(stmt1, "SELECT pg_drop_replication_slot('test_slot')", "does not exist");
+
+      stmt2.execute("SELECT pg_create_logical_replication_slot('test_slot', 'pgoutput')");
+      stmt2.execute("SELECT pg_drop_replication_slot('test_slot')");
+    }
+  }
+
+  @Test
+  public void testExclusiveAcquireReleasesLockOnError() throws Exception {
+    try (Connection conn1 = getConnectionBuilder().withTServer(0).connect();
+         Connection conn2 = getConnectionBuilder().withTServer(1).connect();
+         Statement stmt1 = conn1.createStatement();
+         Statement stmt2 = conn2.createStatement()) {
+      stmt1.execute("SET yb_enable_replication_slot_exclusive_lock = on");
+      stmt2.execute("SET yb_enable_replication_slot_exclusive_lock = on");
+
+      // Acquire (the same code START_REPLICATION runs) fails after it takes the slot's lock.
+      // If the lock stayed held until conn1 closes, the drop on conn2 would fail to acquire it.
+      runInvalidQuery(stmt1, "SELECT pg_replication_slot_advance('test_slot', '0/1')",
+          "does not exist");
+
+      stmt2.execute("SELECT pg_create_logical_replication_slot('test_slot', 'pgoutput')");
+      stmt2.execute("SELECT pg_drop_replication_slot('test_slot')");
+    }
+  }
+
+  @Test
+  public void testSqlAcquireWhenLocalSlotArrayIsFull() throws Exception {
+    Map<String, String> tserverFlags = getTServerFlags();
+    tserverFlags.put("max_replication_slots", "1");
+    restartClusterWithFlags(Collections.emptyMap(), tserverFlags);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t (id int PRIMARY KEY)");
+      stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
+    }
+
+    Connection createConn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection =
+        createConn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "slot_1", YB_OUTPUT_PLUGIN_NAME);
+    createSlot(replConnection, "slot_2", YB_OUTPUT_PLUGIN_NAME);
+    createConn.close();
+
+    streamOnceOnTServer(0, "slot_1");
+
+    try (Connection conn = getConnectionBuilder().withTServer(0).connect();
+         Statement stmt = conn.createStatement()) {
+      runInvalidQuery(stmt, "SELECT pg_replication_slot_advance('slot_2', '0/1')",
+          "all replication slots are in use");
+      // The error cleanup releases the acquired slot; the session must survive it.
+      stmt.execute("SELECT 1");
+    }
+  }
+
+  @Test
+  public void testExclusiveDropFreesLocalEntry() throws Exception {
+    Map<String, String> tserverFlags = getTServerFlags();
+    tserverFlags.put("max_replication_slots", "1");
+    restartClusterWithFlags(Collections.emptyMap(), tserverFlags);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t (id int PRIMARY KEY)");
+      stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
+    }
+
+    Connection createConn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection =
+        createConn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "slot_1", YB_OUTPUT_PLUGIN_NAME);
+    createSlot(replConnection, "slot_2", YB_OUTPUT_PLUGIN_NAME);
+
+    streamOnceOnTServer(0, "slot_1");
+
+    try (Connection conn = getConnectionBuilder().withTServer(0).connect();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("SET yb_enable_replication_slot_exclusive_lock = on");
+      stmt.execute("SELECT pg_drop_replication_slot('slot_1')");
+    }
+
+    // slot_1 exists again, so only the drop can have freed its entry for slot_2.
+    createSlot(replConnection, "slot_1", YB_OUTPUT_PLUGIN_NAME);
+    createConn.close();
+
+    streamOnceOnTServer(0, "slot_2");
+  }
+
+  private void streamOnceOnTServer(int tserver, String slotName) throws Exception {
+    Connection conn = getConnectionBuilder().withTServer(tserver).replicationConnect();
+    PGReplicationStream stream = openStream(conn, slotName, "pub", 0);
+    stream.close();
+    conn.close();
+  }
+
+  private void assertStartReplicationRefused(int tserver, String slotName) throws Exception {
+    Connection conn = getConnectionBuilder().withTServer(tserver).replicationConnect();
+    try {
+      openStream(conn, slotName, "pub", 0);
+      fail("START_REPLICATION should fail when the local slot array is full");
+    } catch (PSQLException e) {
+      assertTrue("Unexpected error: " + e.getMessage(),
+          e.getMessage().contains("all replication slots are in use"));
+    } finally {
+      conn.close();
+    }
+  }
+
+  @Test
   public void testPgVectorWithLogicalReplication() throws Exception {
     final String slotName = "test_pgvector_cdc_slot";
 
@@ -4734,6 +5247,211 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
       }
     };
 
+    assertEquals(expectedResult, result);
+
+    stream.close();
+    conn.close();
+  }
+
+  @Test
+  public void testAddExtensionTypeColumnAfterSlotCreation() throws Exception {
+    final String slotName = "test_add_extension_type_column_slot";
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE EXTENSION IF NOT EXISTS hstore");
+      stmt.execute("CREATE TABLE test_table (id int PRIMARY KEY, note text)");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, slotName, "test_decoding");
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO test_table VALUES (1, 'before the new column')");
+      stmt.execute("ALTER TABLE test_table ADD COLUMN hs hstore");
+      stmt.execute("INSERT INTO test_table VALUES (2, 'with hstore', 'a=>1')");
+    }
+
+    PGReplicationStream stream = replConnection.replicationStream()
+                                     .logical()
+                                     .withSlotName(slotName)
+                                     .withStartPosition(LogSequenceNumber.valueOf(0L))
+                                     .withSlotOption("include-xids", false)
+                                     .withSlotOption("skip-empty-xacts", true)
+                                     .start();
+
+    List<String> result = receiveStringMessages(stream, 6);
+
+    List<String> expectedResult = Arrays.asList(
+        "BEGIN",
+        "table public.test_table: INSERT: id[integer]:1 note[text]:'before the new column'",
+        "COMMIT",
+        "BEGIN",
+        "table public.test_table: INSERT: id[integer]:2 note[text]:'with hstore' "
+            + "hs[hstore]:'\"a\"=>\"1\"'",
+        "COMMIT");
+    assertEquals(expectedResult, result);
+
+    stream.close();
+    conn.close();
+  }
+
+  // #36725: the type did not exist when the slot was created, and the change before the DDLs uses
+  // the old schema while sharing a GetConsistentChanges batch with the change after them. The
+  // domain and array columns resolve to their base type when converting the values.
+  @Test
+  public void testCreateExtensionAndAddColumnsAfterSlotCreation() throws Exception {
+    final String slotName = "test_create_extension_after_slot";
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("DROP EXTENSION IF EXISTS hstore CASCADE");
+      stmt.execute("CREATE TABLE test_table (id int PRIMARY KEY, note text, x int)");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, slotName, "test_decoding");
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO test_table VALUES (1, 'before the DDLs', 10)");
+      stmt.execute("CREATE EXTENSION hstore");
+      stmt.execute("CREATE DOMAIN hstore_domain AS hstore");
+      stmt.execute("ALTER TABLE test_table DROP COLUMN x");
+      stmt.execute("ALTER TABLE test_table ADD COLUMN hs hstore");
+      stmt.execute("ALTER TABLE test_table ADD COLUMN hs_array hstore[]");
+      stmt.execute("ALTER TABLE test_table ADD COLUMN hs_domain hstore_domain");
+      stmt.execute("INSERT INTO test_table VALUES "
+          + "(2, 'after the DDLs', 'a=>1', ARRAY['b=>2'::hstore], 'c=>3')");
+    }
+
+    PGReplicationStream stream = replConnection.replicationStream()
+                                     .logical()
+                                     .withSlotName(slotName)
+                                     .withStartPosition(LogSequenceNumber.valueOf(0L))
+                                     .withSlotOption("include-xids", false)
+                                     .withSlotOption("skip-empty-xacts", true)
+                                     .start();
+
+    List<String> result = receiveStringMessages(stream, 6);
+
+    List<String> expectedResult = Arrays.asList(
+        "BEGIN",
+        "table public.test_table: INSERT: id[integer]:1 note[text]:'before the DDLs' "
+            + "x[integer]:10",
+        "COMMIT",
+        "BEGIN",
+        "table public.test_table: INSERT: id[integer]:2 note[text]:'after the DDLs' "
+            + "hs[hstore]:'\"a\"=>\"1\"' hs_array[hstore[]]:'{\"\\\"b\\\"=>\\\"2\\\"\"}' "
+            + "hs_domain[hstore_domain]:'\"c\"=>\"3\"'",
+        "COMMIT");
+    assertEquals(expectedResult, result);
+
+    stream.close();
+    conn.close();
+  }
+
+  @Test
+  public void testUpdateAndDeleteExtensionTypeColumnAddedAfterSlotCreation() throws Exception {
+    final String slotName = "test_update_delete_extension_type_column_slot";
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE EXTENSION IF NOT EXISTS hstore");
+      stmt.execute("CREATE TABLE test_table (id int PRIMARY KEY, note text)");
+      stmt.execute("ALTER TABLE test_table REPLICA IDENTITY FULL");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, slotName, "test_decoding");
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("ALTER TABLE test_table ADD COLUMN hs hstore");
+      stmt.execute("INSERT INTO test_table VALUES (1, 'row', 'a=>1')");
+      stmt.execute("UPDATE test_table SET hs = 'a=>2' WHERE id = 1");
+      stmt.execute("DELETE FROM test_table WHERE id = 1");
+    }
+
+    PGReplicationStream stream = replConnection.replicationStream()
+                                     .logical()
+                                     .withSlotName(slotName)
+                                     .withStartPosition(LogSequenceNumber.valueOf(0L))
+                                     .withSlotOption("include-xids", false)
+                                     .withSlotOption("skip-empty-xacts", true)
+                                     .start();
+
+    List<String> result = receiveStringMessages(stream, 9);
+
+    List<String> expectedResult = Arrays.asList(
+        "BEGIN",
+        "table public.test_table: INSERT: id[integer]:1 note[text]:'row' hs[hstore]:'\"a\"=>\"1\"'",
+        "COMMIT",
+        "BEGIN",
+        "table public.test_table: UPDATE: old-key: id[integer]:1 note[text]:'row' "
+            + "hs[hstore]:'\"a\"=>\"1\"' new-tuple: id[integer]:1 note[text]:'row' "
+            + "hs[hstore]:'\"a\"=>\"2\"'",
+        "COMMIT",
+        "BEGIN",
+        "table public.test_table: DELETE: id[integer]:1 note[text]:'row' hs[hstore]:'\"a\"=>\"2\"'",
+        "COMMIT");
+    assertEquals(expectedResult, result);
+
+    stream.close();
+    conn.close();
+  }
+
+  @Test
+  public void testAddExtensionTypeColumnAfterSlotCreationWithYbOutput() throws Exception {
+    final String slotName = "test_add_extension_type_column_yboutput_slot";
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE EXTENSION IF NOT EXISTS hstore");
+      stmt.execute("CREATE TABLE test_table (id int PRIMARY KEY, note text)");
+      stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, slotName, YB_OUTPUT_PLUGIN_NAME);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO test_table VALUES (1, 'before the new column')");
+      stmt.execute("ALTER TABLE test_table ADD COLUMN hs hstore");
+      stmt.execute("INSERT INTO test_table VALUES (2, 'with hstore', 'a=>1')");
+    }
+
+    PGReplicationStream stream = replConnection.replicationStream()
+                                     .logical()
+                                     .withSlotName(slotName)
+                                     .withStartPosition(LogSequenceNumber.valueOf(0L))
+                                     .withSlotOption("proto_version", 1)
+                                     .withSlotOption("publication_names", "pub")
+                                     .start();
+
+    // Read through the second transaction's COMMIT and keep the relations and inserts, so the
+    // check does not depend on the LSNs or on the TYPE messages sent for hstore.
+    List<PgOutputMessage> result = new ArrayList<PgOutputMessage>();
+    int commits = 0;
+    while (commits < 2) {
+      PgOutputMessage message = receiveMessage(stream, 1).get(0);
+      if (message instanceof PgOutputCommitMessage) {
+        commits++;
+      } else if (message instanceof PgOutputRelationMessage
+                 || message instanceof PgOutputInsertMessage) {
+        result.add(message);
+      }
+    }
+
+    List<PgOutputMessage> expectedResult = Arrays.asList(
+        PgOutputRelationMessage.CreateForComparison("public", "test_table", 'c',
+            Arrays.asList(PgOutputRelationMessageColumn.CreateForComparison("id", 23),
+                PgOutputRelationMessageColumn.CreateForComparison("note", 25))),
+        PgOutputInsertMessage.CreateForComparison(new PgOutputMessageTuple((short) 2,
+            Arrays.asList(new PgOutputMessageTupleColumnValue("1"),
+                new PgOutputMessageTupleColumnValue("before the new column")))),
+        PgOutputRelationMessage.CreateForComparison("public", "test_table", 'c',
+            Arrays.asList(PgOutputRelationMessageColumn.CreateForComparison("id", 23),
+                PgOutputRelationMessageColumn.CreateForComparison("note", 25),
+                PgOutputRelationMessageColumn.CreateForComparison("hs"))),
+        PgOutputInsertMessage.CreateForComparison(new PgOutputMessageTuple((short) 3,
+            Arrays.asList(new PgOutputMessageTupleColumnValue("2"),
+                new PgOutputMessageTupleColumnValue("with hstore"),
+                new PgOutputMessageTupleColumnValue("\"a\"=>\"1\"")))));
     assertEquals(expectedResult, result);
 
     stream.close();
@@ -6185,5 +6903,151 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
 
     stream1.close();
     replConn1.close();
+  }
+
+  // The master leaves the yb_xcluster_ddl_replication tables out of every CDC stream, so a slot
+  // that covers all tables streams only once its walsender leaves them out of its table list too.
+  @Test
+  public void slotSkipsXClusterDdlReplicationTablesCreatedBeforeIt() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE EXTENSION yb_xcluster_ddl_replication");
+      stmt.execute("CREATE TABLE t1 (id int primary key)");
+      stmt.execute("CREATE TABLE yb_xcluster_ddl_replication.t2 (id int primary key)");
+      stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
+      assertQuery(stmt, "SELECT schemaname, tablename FROM pg_publication_tables ORDER BY 1, 2",
+          new Row("public", "t1"), new Row("yb_xcluster_ddl_replication", "t2"));
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_decoding_slot", "test_decoding");
+    createSlot(replConnection, "yboutput_slot", YB_OUTPUT_PLUGIN_NAME);
+
+    // The walsender asks the master for every table in its list, so the list must equal the user
+    // tables in each slot's stream. The stream also holds the catalog tables that CDC polls.
+    Set<String> walsenderTables;
+    List<Row> slots;
+    try (Statement stmt = connection.createStatement()) {
+      walsenderTables = getRowList(stmt,
+          "SELECT schemaname || '.' || tablename FROM pg_publication_tables").stream()
+          .map(row -> row.getString(0))
+          .collect(Collectors.toSet());
+      slots = getRowList(stmt, "SELECT slot_name, yb_stream_id FROM pg_replication_slots");
+    }
+    assertEquals(2, slots.size());
+    Map<String, String> userTableNamesById = new HashMap<>();
+    for (TableInfo table :
+        miniCluster.getClient().getTablesList(null, false, null).getTableInfoList()) {
+      if (table.getRelationType() == RelationType.USER_TABLE_RELATION) {
+        userTableNamesById.put(
+            table.getId().toStringUtf8(), table.getPgschemaName() + "." + table.getName());
+      }
+    }
+    for (Row slot : slots) {
+      Set<String> streamTables = miniCluster.getClient().getDBStreamInfo(slot.getString(1))
+          .getTableInfoList().stream()
+          .map(table -> userTableNamesById.get(table.getTableId().toStringUtf8()))
+          .filter(Objects::nonNull)
+          .collect(Collectors.toSet());
+      assertEquals(slot.getString(0), walsenderTables, streamTables);
+    }
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO t1 VALUES (1)");
+    }
+
+    PGReplicationStream stream = replConnection.replicationStream()
+                                     .logical()
+                                     .withSlotName("test_decoding_slot")
+                                     .withStartPosition(LogSequenceNumber.valueOf(0L))
+                                     .withSlotOption("include-xids", false)
+                                     .start();
+    assertEquals(Arrays.asList("BEGIN", "table public.t1: INSERT: id[integer]:1", "COMMIT"),
+        receiveStringMessages(stream, 3));
+    stream.close();
+    conn.close();
+
+    conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    stream = openStream(conn, "yboutput_slot", "pub", 0);
+    /* BEGIN, RELATION, INSERT and COMMIT. */
+    assertTrue(receiveMessage(stream, 4).contains(PgOutputInsertMessage.Create("1")));
+    stream.close();
+    conn.close();
+  }
+
+  // Adding a database to xCluster creates the extension while its slots stream.
+  @Test
+  public void slotSkipsXClusterDdlReplicationTablesCreatedWhileStreaming() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t1 (id int primary key)");
+      stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_decoding_slot", "test_decoding");
+    createSlot(replConnection, "yboutput_slot", YB_OUTPUT_PLUGIN_NAME);
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO t1 VALUES (1)");
+    }
+
+    PGReplicationStream stream = replConnection.replicationStream()
+                                     .logical()
+                                     .withSlotName("test_decoding_slot")
+                                     .withStartPosition(LogSequenceNumber.valueOf(0L))
+                                     .withSlotOption("include-xids", false)
+                                     .withSlotOption("skip-empty-xacts", true)
+                                     .start();
+    assertEquals(Arrays.asList("BEGIN", "table public.t1: INSERT: id[integer]:1", "COMMIT"),
+        receiveStringMessages(stream, 3));
+    Connection pubConn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationStream pubStream = openStream(pubConn, "yboutput_slot", "pub", 0);
+    /* BEGIN, RELATION, INSERT and COMMIT. */
+    assertTrue(receiveMessage(pubStream, 4).contains(PgOutputInsertMessage.Create("1")));
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE EXTENSION yb_xcluster_ddl_replication");
+      stmt.execute("INSERT INTO t1 VALUES (2)");
+    }
+    assertEquals(Arrays.asList("BEGIN", "table public.t1: INSERT: id[integer]:2", "COMMIT"),
+        receiveStringMessages(stream, 3));
+    /* BEGIN, INSERT and COMMIT, as RELATION for t1 was already sent. */
+    assertTrue(receiveMessage(pubStream, 3).contains(PgOutputInsertMessage.Create("2")));
+    stream.close();
+    conn.close();
+    pubStream.close();
+    pubConn.close();
+  }
+
+  // Slots also leave these tables out when a publication lists them explicitly, whether they are
+  // listed on CREATE PUBLICATION or added with ALTER PUBLICATION while the slot streams.
+  @Test
+  public void slotSkipsXClusterDdlReplicationTablesListedInPublication() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE EXTENSION yb_xcluster_ddl_replication");
+      stmt.execute("CREATE TABLE t1 (id int primary key)");
+      stmt.execute("CREATE PUBLICATION pub FOR TABLE t1, yb_xcluster_ddl_replication.ddl_queue");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    createSlot(conn.unwrap(PGConnection.class).getReplicationAPI(), "test_slot",
+        YB_OUTPUT_PLUGIN_NAME);
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO t1 VALUES (1)");
+    }
+
+    PGReplicationStream stream = openStream(conn, "test_slot", "pub", 0);
+    /* BEGIN, RELATION, INSERT and COMMIT. */
+    assertTrue(receiveMessage(stream, 4).contains(PgOutputInsertMessage.Create("1")));
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute(
+          "ALTER PUBLICATION pub ADD TABLE yb_xcluster_ddl_replication.replicated_ddls");
+      stmt.execute("INSERT INTO t1 VALUES (2)");
+    }
+    /* BEGIN, INSERT and COMMIT, as RELATION for t1 was already sent. */
+    assertTrue(receiveMessage(stream, 3).contains(PgOutputInsertMessage.Create("2")));
+    stream.close();
+    conn.close();
   }
 }

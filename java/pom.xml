@@ -165,6 +165,20 @@
           <groupId>org.apache.maven.plugins</groupId>
           <artifactId>maven-surefire-plugin</artifactId>
           <version>${maven-surefire-plugin.version}</version>
+          <!-- Surefire picks its test framework provider when it runs tests unless the plugin
+               declares one.  Declaring it makes Maven download it whenever it loads the plugin,
+               even with -DskipTests, so the local repository has it before CI collects and runs
+               tests.  The declared provider replaces auto-detection.  A module that declares its
+               own provider adds it to this one instead of replacing it, so using another provider,
+               such as surefire-junit-platform for JUnit 5 or surefire-junit47 for groups or
+               parallel runs, means changing this declaration. -->
+          <dependencies>
+            <dependency>
+              <groupId>org.apache.maven.surefire</groupId>
+              <artifactId>surefire-junit4</artifactId>
+              <version>${maven-surefire-plugin.version}</version>
+            </dependency>
+          </dependencies>
           <configuration>
             <failIfNoTests>true</failIfNoTests>
             <reuseForks>${testing.reuseForks}</reuseForks>

@@ -94,6 +94,9 @@ public class PlacementInfoUtil {
    */
   public static boolean didAffinitizedLeadersChange(
       PlacementInfo oldPlacementInfo, PlacementInfo newPlacementInfo) {
+    if (oldPlacementInfo == null || newPlacementInfo == null) {
+      return false;
+    }
 
     // Map between the old placement's AZs and the affinitized leader info.
     Map<UUID, Boolean> oldAZMap = new HashMap<>();
@@ -119,6 +122,9 @@ public class PlacementInfoUtil {
 
   public static boolean areReplicasChanged(
       PlacementInfo oldPlacementInfo, PlacementInfo newPlacementInfo) {
+    if (oldPlacementInfo == null || newPlacementInfo == null) {
+      return false;
+    }
     Map<UUID, Integer> replicaCountOld = new HashMap<>();
     oldPlacementInfo.azStream().forEach(az -> replicaCountOld.put(az.uuid, az.replicationFactor));
     Map<UUID, Integer> replicaCountNew = new HashMap<>();
@@ -794,10 +800,6 @@ public class PlacementInfoUtil {
         return true;
       }
       if (UniverseCRUDHandler.isAwsArnChanged(cluster, currentCluster, provider)) {
-        LOG.debug(
-            "awsArnString info has changed from {} to {}",
-            currentCluster.userIntent.awsArnString,
-            cluster.userIntent.awsArnString);
         return true;
       }
       if (UniverseCRUDHandler.areCommunicationPortsChanged(taskParams, universe)) {
@@ -2613,6 +2615,7 @@ public class PlacementInfoUtil {
           masterLeader,
           zoneToNodes.get(zone),
           allocatedMastersRgAz.getOrDefault(zone, 0),
+          dedicatedNodes,
           node -> {
             NodeDetails nodeToAdd = node;
             if (dedicatedNodes) {
@@ -2731,6 +2734,7 @@ public class PlacementInfoUtil {
    * @param masterLeader
    * @param nodes
    * @param mastersCount
+   * @param dedicatedNodes when true, each added master is a new node cloned from one in this zone
    * @param addMasterCallback
    * @param removeMasterCallback
    */
@@ -2738,6 +2742,7 @@ public class PlacementInfoUtil {
       String masterLeader,
       List<NodeDetails> nodes,
       int mastersCount,
+      boolean dedicatedNodes,
       Consumer<NodeDetails> addMasterCallback,
       Consumer<NodeDetails> removeMasterCallback) {
     Predicate<NodeDetails> isMaster =
@@ -2759,6 +2764,16 @@ public class PlacementInfoUtil {
           && (!Objects.equals(masterLeader, node.cloudInfo.private_ip) || (mastersCount == 0))) {
         existingMastersCount--;
         removeMasterCallback.accept(node);
+      }
+    }
+    // Onprem dedicated masters are taken from the free-node pool, which can be larger than the
+    // number of tservers (or existing masters) in the zone. The loop above can only emit one new
+    // master per node it sees, so reuse one node as a placement template for the rest.
+    if (dedicatedNodes && existingMastersCount < mastersCount && !nodes.isEmpty()) {
+      NodeDetails templateNode = nodes.get(0);
+      while (existingMastersCount < mastersCount) {
+        existingMastersCount++;
+        addMasterCallback.accept(templateNode);
       }
     }
   }

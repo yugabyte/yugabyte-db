@@ -23,6 +23,7 @@
 
 #include "yb/rpc/rpc_fwd.h"
 
+#include "yb/util/absl_mutex.h"
 #include "yb/util/debug/lock_debug.h"
 #include "yb/util/status_callback.h"
 #include "yb/util/status_fwd.h"
@@ -145,7 +146,7 @@ class PermissionsManager final {
   void SetSecurityConfigOnLoadUnlocked(SysConfigInfo* security_config)
       REQUIRES(mutex_);
 
-  using MutexType = rw_spinlock;
+  using MutexType = CatalogManagerMutexType;
   MutexType& mutex() RETURN_CAPABILITY(mutex_) {
     return mutex_;
   }

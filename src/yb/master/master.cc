@@ -290,7 +290,7 @@ const std::string& Master::permanent_uuid() const {
 void Master::SetupAsyncClientInit(client::AsyncClientInitializer* async_client_init) {
   async_client_init->builder()
       .set_master_address_flag_name("master_addresses")
-      .default_admin_operation_timeout(MonoDelta::FromMilliseconds(FLAGS_master_rpc_timeout_ms))
+      .default_admin_operation_timeout(default_client_timeout())
       .AddMasterAddressSource([this] {
         return catalog_manager_->GetMasterAddresses();
   });
@@ -784,9 +784,16 @@ Status Master::ReloadKeysAndCertificates() {
     return Status::OK();
   }
 
-  return rpc::ReloadSecureContextKeysAndCertificates(
+  RETURN_NOT_OK(rpc::ReloadSecureContextKeysAndCertificates(
       secure_context_.get(), fs_manager_->GetDefaultRootDir(), rpc::SecureContextType::kInternal,
-      options_.HostsString());
+      options_.HostsString()));
+
+  // The clients of source universes cached per replication group load their own copy of the node
+  // certificate.
+  for (const auto& universe : catalog_manager_impl()->GetAllUniverseReplications()) {
+    RETURN_NOT_OK(universe->ReloadCertificates());
+  }
+  return Status::OK();
 }
 
 std::string Master::GetCertificateDetails() {

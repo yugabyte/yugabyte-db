@@ -70,6 +70,8 @@ class MasterReplicationServiceImpl : public MasterServiceBase, public MasterRepl
       (IsAlterXClusterReplicationDone)
       (RepairOutboundXClusterReplicationGroupAddTable)
       (RepairOutboundXClusterReplicationGroupRemoveTable)
+      (DeleteXClusterWalAnchorStreams)
+      (RecordXClusterStreamBootstrapInfo)
       (GetXClusterOutboundReplicationGroups)
       (GetXClusterOutboundReplicationGroupInfo)
       (GetUniverseReplications)

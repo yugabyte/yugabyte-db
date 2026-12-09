@@ -57,6 +57,34 @@ DEFINE_RUNTIME_uint32(xcluster_ysql_statement_timeout_sec, 120,
 DEFINE_RUNTIME_AUTO_bool(xcluster_enable_ddl_replication, kExternal, false, true,
     "Enables xCluster automatic DDL replication.");
 
+DEFINE_RUNTIME_AUTO_bool(xcluster_enable_target_applied_filter, kExternal, false, true,
+    "When promoted, new xCluster streams in unidirectional automatic-DDL-mode replication "
+    "groups use WritePB.xcluster_target_applied (instead of has_external_hybrid_time) as the "
+    "producer's loop-prevention predicate, allowing index backfill writes to replicate "
+    "end-to-end. Bi-directional and pre-existing streams are unaffected. NOTE: If you want to "
+    "disable the feature, use xcluster_enable_index_backfill_replication instead.");
+
+DEFINE_RUNTIME_bool(xcluster_enable_index_backfill_replication, true,
+    "In xCluster automatic DDL replication mode, replicate index backfill writes from the source "
+    "instead of running the backfill again on the target. The source master checks this when it "
+    "creates an xCluster stream, so setting it to false only affects streams created afterwards. "
+    "Existing streams keep the behavior they were created with. Note that this also includes "
+    "colocated streams and indexes.");
+
+DEFINE_RUNTIME_AUTO_bool(enable_xcluster_wal_anchor_stream_infra, kExternal, false, true,
+    "Auto infra flag for the xCluster WAL_ANCHOR stream feature. NOTE: If you want to disable "
+    "the feature, use enable_xcluster_wal_anchor_stream instead.");
+
+DEFINE_RUNTIME_bool(enable_xcluster_wal_anchor_stream, true,
+    "In xCluster automatic DDL replication mode, create a per table WAL_ANCHOR stream during the "
+    "creation of a new table. The anchor pins the source WAL at the table's creation point so a "
+    "target retry (after a DDL/transaction rollback) can still replay the full source WAL. Once "
+    "the table is committed on the target, the anchor stream is deleted by a background task. When "
+    "false, the source stops creating anchors for new tables, and the target stops asking for "
+    "stream recreation on rollback and stops marking newly committed tables for anchor deletion. "
+    "Anchors that are already marked are still deleted, so disable this on the source first, and "
+    "on the target only once the source has no anchor streams left.");
+
 DEFINE_test_flag(bool, force_automatic_ddl_replication_mode, false,
     "Make XClusterCreateOutboundReplicationGroup always use automatic instead of semi-automatic "
     "xCluster replication mode.");
@@ -329,10 +357,10 @@ Status XClusterManager::GetXClusterSafeTime(
   return XClusterTargetManager::GetXClusterSafeTime(resp, epoch);
 }
 
-Result<std::optional<HybridTime>> XClusterManager::TryGetXClusterSafeTimeForBackfill(
+Result<XClusterBackfillDecision> XClusterManager::TryGetXClusterInfoForIndexBackfill(
     const std::vector<TableId>& index_table_ids, const TableInfoPtr& indexed_table,
     const LeaderEpoch& epoch) const {
-  return XClusterTargetManager::TryGetXClusterSafeTimeForBackfill(
+  return XClusterTargetManager::TryGetXClusterInfoForIndexBackfill(
       index_table_ids, indexed_table, epoch);
 }
 
@@ -519,7 +547,8 @@ Status XClusterManager::GetXClusterStreams(
     // Handle the table_ids case.
     std::vector<TableId> table_ids(req->source_table_ids().begin(), req->source_table_ids().end());
     ns_info = VERIFY_RESULT(XClusterSourceManager::GetXClusterStreamsForTableIds(
-        xcluster::ReplicationGroupId(req->replication_group_id()), req->namespace_id(), table_ids));
+        xcluster::ReplicationGroupId(req->replication_group_id()), req->namespace_id(), table_ids,
+        req->create_stream_if_missing(), epoch));
   } else {
     // Handle the table_info case and the empty (all tables) case.
     std::vector<std::pair<TableName, PgSchemaName>> table_names;
@@ -644,6 +673,33 @@ Status XClusterManager::RepairOutboundXClusterReplicationGroupRemoveTable(
 
   return XClusterSourceManager::RepairOutboundReplicationGroupRemoveTable(
       xcluster::ReplicationGroupId(req->replication_group_id()), req->table_id(), epoch);
+}
+
+Status XClusterManager::DeleteXClusterWalAnchorStreams(
+    const DeleteXClusterWalAnchorStreamsRequestPB* req,
+    DeleteXClusterWalAnchorStreamsResponsePB* resp, rpc::RpcContext* rpc,
+    const LeaderEpoch& epoch) {
+  LOG_FUNC_AND_RPC;
+
+  std::vector<TableId> source_table_ids(
+      req->source_table_ids().begin(), req->source_table_ids().end());
+  return XClusterSourceManager::DeleteXClusterWalAnchorStreams(
+      xcluster::ReplicationGroupId(req->replication_group_id()), source_table_ids);
+}
+
+Status XClusterManager::RecordXClusterStreamBootstrapInfo(
+    const RecordXClusterStreamBootstrapInfoRequestPB* req,
+    RecordXClusterStreamBootstrapInfoResponsePB* resp, rpc::RpcContext* rpc,
+    const LeaderEpoch& epoch) {
+  LOG_FUNC_AND_RPC;
+
+  XClusterStreamCheckpointedTablets stream_tablets;
+  for (const auto& stream : req->streams()) {
+    auto stream_id = VERIFY_RESULT(xrepl::StreamId::FromString(stream.stream_id()));
+    stream_tablets[stream_id].assign(
+        stream.checkpointed_tablet_ids().begin(), stream.checkpointed_tablet_ids().end());
+  }
+  return XClusterSourceManager::RecordXClusterStreamBootstrapInfo(stream_tablets, epoch);
 }
 
 Status XClusterManager::GetXClusterOutboundReplicationGroups(
@@ -784,6 +840,10 @@ XClusterManager::GetInboundTransactionalReplicationGroups() const {
 Status XClusterManager::ClearXClusterFieldsAfterYsqlDDL(
     TableInfoPtr table_info, SysTablesEntryPB& table_pb, const LeaderEpoch& epoch) {
   return XClusterTargetManager::ClearXClusterFieldsAfterYsqlDDL(table_info, table_pb, epoch);
+}
+
+void XClusterManager::MarkWalAnchorDeletionPending(const TableId& table_id) {
+  XClusterTargetManager::MarkWalAnchorDeletionPending(table_id);
 }
 
 void XClusterManager::NotifyAutoFlagsConfigChanged() {

@@ -9,6 +9,8 @@ import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
 import com.yugabyte.yw.common.ReleasesUtils.ExtractedMetadata;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.models.Release;
+import com.yugabyte.yw.models.ReleaseArtifact;
 import java.io.IOException;
 import java.net.URL;
 import java.net.URLConnection;
@@ -103,6 +105,30 @@ public class ReleasesUtilsTest extends FakeDBApplication {
     assertThrows(
         PlatformServiceException.class,
         () -> releasesUtils.validateVersionAgainstCurrentYBA("2025.1.0.0-b1"));
+  }
+
+  @Test
+  public void testReleaseToReleaseMetadataCarriesState() {
+    Release release = Release.create("2.21.0.1", "STS");
+    release.addArtifact(
+        ReleaseArtifact.create(
+            "sha256", ReleaseArtifact.Platform.LINUX, Architecture.x86_64, "http://url"));
+    assertEquals(
+        ReleaseManager.ReleaseState.ACTIVE, releasesUtils.releaseToReleaseMetadata(release).state);
+    release.saveState(Release.ReleaseState.DISABLED);
+    assertEquals(
+        ReleaseManager.ReleaseState.DISABLED,
+        releasesUtils.releaseToReleaseMetadata(release).state);
+    release.saveState(Release.ReleaseState.DELETED);
+    assertEquals(
+        ReleaseManager.ReleaseState.DELETED, releasesUtils.releaseToReleaseMetadata(release).state);
+
+    Release helmOnly = Release.create("2.21.0.2", "STS");
+    helmOnly.addArtifact(
+        ReleaseArtifact.create("sha256", ReleaseArtifact.Platform.KUBERNETES, null, "http://helm"));
+    assertEquals(Release.ReleaseState.INCOMPLETE, helmOnly.getState());
+    assertEquals(
+        ReleaseManager.ReleaseState.ACTIVE, releasesUtils.releaseToReleaseMetadata(helmOnly).state);
   }
 
   private URL getMockUrl(String filename) {

@@ -51,16 +51,12 @@
 #include "yb/consensus/retryable_requests.h"
 #include "yb/consensus/state_change_context.h"
 
-#include "yb/docdb/consensus_frontier.h"
-
 #include "yb/fs/fs_manager.h"
 
 #include "yb/gutil/casts.h"
 #include "yb/gutil/strings/substitute.h"
 
 #include "yb/master/master_ddl.pb.h"
-
-#include "yb/rocksdb/db/memtable.h"
 
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/periodic.h"
@@ -126,6 +122,7 @@ DEFINE_RUNTIME_bool(abort_active_txns_during_xrepl_bootstrap, true,
     "may be produced if this is disabled.");
 TAG_FLAG(abort_active_txns_during_xrepl_bootstrap, advanced);
 
+DECLARE_bool(snapshot_wait_for_pending_applies);
 DECLARE_int32(ysql_transaction_abort_timeout_ms);
 
 DECLARE_bool(cdc_immediate_transaction_cleanup);
@@ -265,40 +262,6 @@ Status TabletPeer::InitTabletPeer(
     service_thread_pool_.store(service_thread_pool_holder_.get(), std::memory_order_release);
     strand_.reset(new rpc::Strand(service_thread_pool_holder_.get()));
     messenger_ = messenger;
-
-    tablet->SetMemTableFlushFilterFactory([log] {
-      auto largest_log_op_index = log->GetLatestEntryOpId().index;
-      return [largest_log_op_index] (const rocksdb::MemTable& memtable, bool) -> Result<bool> {
-        auto frontiers = memtable.Frontiers();
-        if (frontiers) {
-          const auto largest_memtable_op_index =
-              down_cast<const docdb::ConsensusFrontier&>(frontiers->Largest()).op_id().index;
-          // We can only flush this memtable if all operations written to it have also been written
-          // to the log (maybe not synced, if durable_wal_write is disabled, but that's OK).
-          auto should_flush = largest_memtable_op_index <= largest_log_op_index;
-          if (!should_flush) {
-            LOG(WARNING)
-              << "Skipping flush on memtable with ops ahead of log. "
-              << "Memtable index: " << largest_memtable_op_index
-              << " - log index: " << largest_log_op_index;
-          }
-          return should_flush;
-        }
-
-        // It is correct to not have frontiers when memtable is empty
-        if (memtable.IsEmpty()) {
-          return true;
-        }
-
-        // This is a degenerate case that should ideally never occur. An empty memtable got into the
-        // list of immutable memtables. We say it is OK to flush it and move on.
-        static const char* error_msg =
-            "A memtable with no frontiers set found when deciding what memtables to "
-            "flush! This should not happen.";
-        LOG(DFATAL) << error_msg;
-        return STATUS(IllegalState, error_msg);
-      };
-    });
 
     tablet_->SetCleanupPool(&messenger_->scheduler());
 
@@ -471,6 +434,11 @@ uint64_t TabletPeer::NumSSTFiles() {
 
 void TabletPeer::ListenNumSSTFilesChanged(std::function<void()> listener) {
   tablet_->ListenNumSSTFilesChanged(std::move(listener));
+}
+
+bool TabletPeer::PendingPostSplitCompaction() {
+  auto tablet = shared_tablet_maybe_null();
+  return tablet && tablet->ShouldDisableLbMove();
 }
 
 Status TabletPeer::CheckOperationAllowed(const OpId& op_id, consensus::OperationType op_type) {
@@ -820,6 +788,14 @@ Result<HybridTime> TabletPeer::WaitForSafeTime(HybridTime safe_time, CoarseTimeP
 }
 
 Status TabletPeer::GetLastReplicatedData(RemoveIntentsData* data) {
+  return DoGetLastReplicatedData(data, LockFreeRead::kFalse);
+}
+
+Status TabletPeer::GetLastReplicatedDataLockFree(RemoveIntentsData* data) {
+  return DoGetLastReplicatedData(data, LockFreeRead::kTrue);
+}
+
+Status TabletPeer::DoGetLastReplicatedData(RemoveIntentsData* data, LockFreeRead lock_free_read) {
   std::shared_ptr<consensus::RaftConsensus> consensus;
   TabletPtr tablet;
   {
@@ -834,7 +810,17 @@ Status TabletPeer::GetLastReplicatedData(RemoveIntentsData* data) {
     return STATUS(IllegalState, "Tablet destroyed");
   }
   // TODO(yyan) : we should use the last replicated op id instead of last committed op id.
-  data->op_id = consensus->GetLastCommittedOpId();
+  if (lock_free_read) {
+    data->op_id = consensus->GetLastCommittedOpIdLockFree();
+    // The lock-free copy is published after a batch of applied operations, while an APPLY earlier
+    // in the batch could have removed its transaction already. Intents removed after that must not
+    // be stamped below it, otherwise they could be flushed before its rows in regular DB.
+    if (auto* participant = tablet->transaction_participant()) {
+      data->op_id.MakeAtLeast(participant->GetHistoricalMaxOpId());
+    }
+  } else {
+    data->op_id = consensus->GetLastCommittedOpId();
+  }
   data->log_ht = tablet->mvcc_manager()->LastReplicatedHybridTime();
   return Status::OK();
 }
@@ -1125,15 +1111,22 @@ Result<log::MinRetainLogIndexInfo> TabletPeer::GetEarliestNeededLogIndex(
   // - Power is lost and the server reboots, losing committed data.
   //
   // If we read last committed op id BEFORE reading last persistent op id (CORRECT):
-  // - We read the last committed op id.
+  // - We read the last committed / majority-replicated / PRE_VOTER retention op ids.
   // - We read max persistent op id and find there is no new data, so we ignore it.
   // - New data gets written and Raft-committed, but not yet flushed to an SSTable.
   // - We still don't garbage-collect the logs containing the committed but unflushed data,
   //   because the earlier value of the last committed op id that we read prevents us from doing so.
-  auto last_committed_op_id = VERIFY_RESULT(GetConsensus())->GetLastCommittedOpId();
-  min_index = std::min(min_index, last_committed_op_id.index);
+  auto wal_gc_retention_info = VERIFY_RESULT(GetRaftConsensus())->GetWalGcRetentionOpIdInfo();
+  min_index = std::min(min_index, wal_gc_retention_info.committed_op_id.index);
+  min_index = std::min(min_index, wal_gc_retention_info.majority_replicated_op_id.index);
+  min_index = std::min(min_index, wal_gc_retention_info.min_progressing_pre_voter_op_id.index);
   if (details) {
-    *details += Format("Last committed op id: $0\n", last_committed_op_id);
+    *details += Format("Last committed op id: $0\n", wal_gc_retention_info.committed_op_id);
+    *details += Format(
+        "Majority replicated op id: $0\n", wal_gc_retention_info.majority_replicated_op_id);
+    *details += Format(
+        "Min progressing PRE_VOTER op id: $0\n",
+        wal_gc_retention_info.min_progressing_pre_voter_op_id);
   }
 
   if (tablet_->table_type() != TableType::TRANSACTION_STATUS_TABLE_TYPE) {
@@ -1206,6 +1199,13 @@ Status TabletPeer::GetGCableDataSize(int64_t* retention_size) const {
   const auto min_op_idx = VERIFY_RESULT(GetEarliestNeededLogIndex());
   RETURN_NOT_OK(log_->GetGCableDataSize(min_op_idx, retention_size));
   return Status::OK();
+}
+
+log::WalEntryState TabletPeer::WalState(const OpId& op_id) {
+  auto* log = log_atomic_.load(std::memory_order_acquire);
+  // No log until bootstrap completes. Replay must be able to flush, since writes stop once
+  // db_max_flushing_bytes of memtables wait for flush.
+  return log ? log->WalState(op_id) : log::WalEntryState::kDurable;
 }
 
 log::Log* TabletPeer::log() const {
@@ -1622,6 +1622,40 @@ void TabletPeer::SetMvccPropagatedSafeTime(HybridTime ht) {
 
 bool TabletPeer::ShouldApplyWrite() {
   return tablet_->ShouldApplyWrite();
+}
+
+consensus::PostponedApplyPtr TabletPeer::PostponeApply(
+    const consensus::LWReplicateMsg& replicate_msg, consensus::PostponedApplyPtr postponed) {
+  if (!FLAGS_snapshot_wait_for_pending_applies) {
+    return nullptr;
+  }
+  // Operations that create a checkpoint with TabletSnapshots::Create, which would otherwise wait
+  // for these applies under ReplicaState's lock.
+  HybridTime snapshot_hybrid_time;
+  switch (replicate_msg.op_type()) {
+    case consensus::SNAPSHOT_OP: {
+      const auto& request = replicate_msg.snapshot_request();
+      // The master creates a checkpoint only for a snapshot of a schedule.
+      if (request.operation() == tserver::TabletSnapshotOpRequestPB::CREATE_ON_TABLET ||
+          (request.operation() == tserver::TabletSnapshotOpRequestPB::CREATE_ON_MASTER &&
+           !request.schedule_id().empty())) {
+        snapshot_hybrid_time = HybridTime::FromPB(request.snapshot_hybrid_time());
+      }
+      break;
+    }
+    case consensus::CLONE_OP:
+      if (replicate_msg.clone_tablet().clone_from_active_rocksdb()) {
+        snapshot_hybrid_time = HybridTime::FromPB(replicate_msg.hybrid_time());
+      }
+      break;
+    default:
+      break;
+  }
+  auto* participant = tablet_->transaction_participant();
+  if (!snapshot_hybrid_time || !participant) {
+    return nullptr;
+  }
+  return participant->PostponeForPendingApplies(snapshot_hybrid_time, std::move(postponed));
 }
 
 bool TabletPeer::AreWritesStopped() {

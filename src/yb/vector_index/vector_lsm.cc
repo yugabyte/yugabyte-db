@@ -146,12 +146,16 @@ DEFINE_RUNTIME_bool(vector_index_enable_compactions, true,
 
 DEFINE_RUNTIME_bool(vector_index_allow_parallel_compactions, false,
     "Allow running multiple compactions of the same vector LSM in parallel.");
+TAG_FLAG(vector_index_allow_parallel_compactions, hidden);
 
 DEFINE_test_flag(bool, vector_index_exact, false,
     "Use exact brute-force search in vector index to guarantee deterministic results.");
 
 DEFINE_test_flag(bool, vector_index_skip_manifest_update_during_shutdown, false,
     "Whether VectorLSM manifest update should be skipped after shutdown has been initiated");
+
+DEFINE_test_flag(bool, vector_index_insert_ineligible_vectors, false,
+    "Insert ineligible vectors into vector indexes.");
 
 DEFINE_test_flag(uint64, vector_index_delay_saving_first_chunk_ms, 0,
     "Delay saving the first chunk in VectorLSM for specified amount of milliseconds");
@@ -168,6 +172,12 @@ namespace {
 YB_DEFINE_ENUM(ImmutableChunkState, (kInMemory)(kOnDisk)(kInManifest));
 YB_DEFINE_ENUM(CompactionState, (kNone)(kCompacting)(kCompacted));
 YB_DEFINE_ENUM(ManifestUpdateType, (kFull)(kActual));
+// kCancelled stops allocations as kStopping does.
+YB_DEFINE_ENUM(InsertRegistryState, (kRunning)(kStopping)(kCancelled));
+
+Status DestroyedStatus() {
+  return STATUS(ShutdownInProgress, "Vector LSM is destroyed");
+}
 
 // Resolves the max memstore size for a Vector LSM compaction output chunk from gflags.
 // --vector_index_compaction_chunk_max_memstore_size_mb takes priority when non-zero.
@@ -491,6 +501,10 @@ class VectorLSMInsertTask :
   Status DoInsert() {
     DCHECK(index_);
     for (const auto& [vector_id, vector] : vectors_) {
+      if (registry_->IsCancelled()) {
+        return STATUS(Aborted, "Vector insertion cancelled");
+      }
+      TEST_SYNC_POINT("VectorLSMInsertTask::DoInsert:Entry");
       RETURN_NOT_OK(index_->Insert(vector_id, vector));
     }
     return Status::OK();
@@ -521,7 +535,9 @@ class VectorLSMInsertRegistryBase
     for (;;) {
       {
         std::lock_guard lock(mutex_);
-        stopping_ = true;
+        auto expected = InsertRegistryState::kRunning;
+        state_.compare_exchange_strong(
+            expected, InsertRegistryState::kStopping, std::memory_order_acq_rel);
         TEST_SYNC_POINT("VectorLSMInsertRegistryBase::Shutdown:Stopping");
         if (allocated_tasks_ == 0) {
           break;
@@ -594,6 +610,17 @@ class VectorLSMInsertRegistryBase
     return !active_tasks_.empty();
   }
 
+  // Stops allocations as Shutdown does, and makes running and queued tasks skip the vectors they
+  // have not inserted yet. Shutdown still waits for the pool to dequeue the queued ones.
+  void Cancel() EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    state_.store(InsertRegistryState::kCancelled, std::memory_order_release);
+  }
+
+  bool IsCancelled() const {
+    return state_.load(std::memory_order_acquire) == InsertRegistryState::kCancelled;
+  }
+
  protected:
   VectorLSMInsertRegistryBase(std::string log_prefix, rpc::ThreadPool& thread_pool)
       : log_prefix_(std::move(log_prefix)), thread_pool_(thread_pool) {}
@@ -605,7 +632,7 @@ class VectorLSMInsertRegistryBase
   // Allocated tasks must be bound with BindTasks before ExecuteTasks or returned with
   // ReleaseTasks.
   Result<InsertTaskList> DoAllocateTasks(size_t num_tasks) REQUIRES(mutex_) {
-    if (stopping_) {
+    if (state_.load(std::memory_order_acquire) != InsertRegistryState::kRunning) {
       return STATUS_FORMAT(ShutdownInProgress, "VectorLSM registry is shutting down");
     }
     InsertTaskList result;
@@ -644,7 +671,9 @@ class VectorLSMInsertRegistryBase
   const std::string log_prefix_;
   rpc::ThreadPool& thread_pool_;
   std::shared_mutex mutex_;
-  bool stopping_ GUARDED_BY(mutex_) = false;
+  // Changed under mutex_, so no allocation passes the check after Shutdown found no tasks
+  // allocated. Tasks read it without the lock.
+  std::atomic<InsertRegistryState> state_{InsertRegistryState::kRunning};
   size_t allocated_tasks_ GUARDED_BY(mutex_) = 0;
   InsertTaskList active_tasks_ GUARDED_BY(mutex_);
   std::vector<InsertTaskPtr> task_pool_ GUARDED_BY(mutex_);
@@ -840,14 +869,15 @@ struct VectorLSM<Vector, DistanceResult>::MutableChunk {
   }
 
   // Must be triggered under VectorLSM::mutex_.
-  ImmutableChunkPtr Immutate(size_t order_no, std::promise<Status>* flush_promise) {
+  ImmutableChunkPtr Immutate(
+      size_t order_no, VectorsNormalized vectors_normalized, std::promise<Status>* flush_promise) {
     // Move should not be used for index as the mutable chunk could still be used by other
     // entities, for example by VectorLSMInsertTask.
     // Clone so later successful Insert()s can still ApplyFrontiers on this MutableChunk;
     // DoFlush merges those into the immutable copy before save.
     // No insert registers on this chunk any more, so registered_frontiers are moved.
     return std::make_shared<ImmutableChunk>(
-        order_no, num_entries ? index : VectorIndexPtr{},
+        order_no, vectors_normalized, num_entries ? index : VectorIndexPtr{},
         applied_frontiers ? applied_frontiers->Clone() : storage::UserFrontiersPtr{},
         std::move(registered_frontiers), flush_promise);
   }
@@ -865,6 +895,8 @@ struct VectorLSM<Vector, DistanceResult>::ImmutableChunk {
   // Sort key in immutable_chunks_. Not required to be unique.
   // Flush assigns latest order_no + 1; compaction assigns per-output latest input order_no.
   const size_t order_no = 0;
+
+  const VectorsNormalized vectors_normalized = VectorsNormalized::kFalse;
 
   // Must be accessed under LSM::mutex_ lock to guarantee thread-safety.
   ImmutableChunkState state = ImmutableChunkState::kInMemory;
@@ -886,12 +918,14 @@ struct VectorLSM<Vector, DistanceResult>::ImmutableChunk {
  public:
   ImmutableChunk(
       size_t order_no_,
+      VectorsNormalized vectors_normalized_,
       VectorLSMFileMetaDataPtr&& file_,
       VectorIndexPtr&& index_,
       storage::UserFrontiersPtr&& applied_frontiers_,
       ImmutableChunkState state_)
       : file(std::move(file_)),
         order_no(order_no_),
+        vectors_normalized(vectors_normalized_),
         state(state_),
         index(std::move(index_)),
         applied_frontiers(std::move(applied_frontiers_))
@@ -899,11 +933,13 @@ struct VectorLSM<Vector, DistanceResult>::ImmutableChunk {
 
   ImmutableChunk(
       size_t order_no_,
+      VectorsNormalized vectors_normalized_,
       VectorIndexPtr&& index_,
       storage::UserFrontiersPtr&& applied_frontiers_,
       storage::UserFrontiersPtr&& registered_frontiers_,
       std::promise<Status>* flush_promise_)
       : order_no(order_no_),
+        vectors_normalized(vectors_normalized_),
         state(ImmutableChunkState::kInMemory),
         index(std::move(index_)),
         applied_frontiers(std::move(applied_frontiers_)),
@@ -941,6 +977,9 @@ struct VectorLSM<Vector, DistanceResult>::ImmutableChunk {
     auto& added_chunk = *update.mutable_add_chunks()->Add();
     added_chunk.set_serial_no(serial_no());
     added_chunk.set_order_no(order_no);
+    if (vectors_normalized) {
+      added_chunk.set_vectors_normalized(true);
+    }
     if (applied_frontiers) {
       applied_frontiers->Smallest().ToPB(added_chunk.mutable_smallest()->mutable_user_frontier());
       applied_frontiers->Largest().ToPB(added_chunk.mutable_largest()->mutable_user_frontier());
@@ -1316,7 +1355,8 @@ void VectorLSM<Vector, DistanceResult>::CompleteShutdown() {
       "VectorLSM::CompleteShutdown:RegistriesStopped",
       const_cast<std::string*>(&options_.storage_dir));
 
-  // Wait for all chunks to be saved.
+  // Wait for all chunks to be saved. A destroyed LSM waits only for the saves already scheduled,
+  // since it leaves the chunks it does not save in the queue.
   auto start_time = CoarseMonoClock::now();
   auto last_warning_time = start_time;
   MonoDelta report_interval = 1s;
@@ -1327,7 +1367,7 @@ void VectorLSM<Vector, DistanceResult>::CompleteShutdown() {
       chunks_left = updates_queue_.size();
     }
     auto saves_left = num_pending_saves_.load();
-    if (chunks_left == 0 && saves_left == 0) {
+    if ((chunks_left == 0 || IsDestroyed()) && saves_left == 0) {
       break;
     }
     auto now = CoarseMonoClock::now();
@@ -1392,11 +1432,23 @@ inline void VectorLSM<Vector, DistanceResult>::CheckFailure(const Status& status
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+void VectorLSM<Vector, DistanceResult>::ReleaseFlushWaitersUnlocked(const Status& status) {
+  for (auto& [_, chunk] : updates_queue_) {
+    chunk->Flushed(status);
+  }
+  updates_queue_empty_cv_.notify_all();
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 Status VectorLSM<Vector, DistanceResult>::Open(Options options) {
   std::lock_guard lock(mutex_);
 
   // A VectorLSM object is opened only once, see CreateDocVectorIndex().
   RSTATUS_DCHECK(!insert_registry_, IllegalState, "Vector LSM is already opened");
+  SCHECK(
+      (!options.normalized_vector_index_traits ||
+       std::is_same_v<typename Vector::value_type, float>),
+      InvalidArgument, "Only float vectors could be normalized");
 
   options_ = std::move(options);
   if (options_.metric_entity) {
@@ -1422,7 +1474,10 @@ Status VectorLSM<Vector, DistanceResult>::Open(Options options) {
     VectorLSMFileMetaDataPtr file;
     VectorIndexPtr index;
     if (chunk_pb.serial_no()) {
-      index = options_.vector_index_traits->Create(FactoryMode::kLoad);
+      const auto& traits =
+          chunk_pb.vectors_normalized() && options_.normalized_vector_index_traits
+              ? options_.normalized_vector_index_traits : options_.vector_index_traits;
+      index = traits->Create(FactoryMode::kLoad);
 
       const auto file_size = VERIFY_RESULT(GetChunkFileSize(chunk_pb.serial_no()));
       file = CreateVectorLSMFileMetaData(*index, chunk_pb.serial_no(), file_size);
@@ -1437,7 +1492,8 @@ Status VectorLSM<Vector, DistanceResult>::Open(Options options) {
       immutable_chunks_.pop_back();
     }
     immutable_chunks_.push_back(std::make_shared<ImmutableChunk>(
-        chunk_pb.order_no(), std::move(file), std::move(index),
+        chunk_pb.order_no(), VectorsNormalized(chunk_pb.vectors_normalized()), std::move(file),
+        std::move(index),
         std::move(user_frontiers), ImmutableChunkState::kInManifest
     ));
 
@@ -1490,9 +1546,29 @@ Status VectorLSM<Vector, DistanceResult>::Open(Options options) {
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+void VectorLSM<Vector, DistanceResult>::StartDestroy() {
+  StartShutdown();
+  // Do not wait for a running backfill to insert the rest of its vectors, nor for chunks to be
+  // saved just to be deleted, see IsDestroyed. Only a save already in progress is waited for.
+  // Not the failed state: flushes that listed the index before its removal still read it.
+  if (insert_registry_) {
+    insert_registry_->Cancel();
+  }
+  if (merge_registry_) {
+    merge_registry_->Cancel();
+  }
+  {
+    std::lock_guard lock(mutex_);
+    ReleaseFlushWaitersUnlocked(DestroyedStatus());
+  }
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 Status VectorLSM<Vector, DistanceResult>::Destroy() {
   LOG_WITH_PREFIX(INFO) << __func__;
-  StartShutdown();
+  StartDestroy();
+  // Cancelled tasks still wait for the shared insert pool to dequeue them, so this can take as long
+  // as the inserts queued before them, of every LSM of the tserver.
   CompleteShutdown();
   return env_->DeleteRecursively(options_.storage_dir);
 }
@@ -1538,8 +1614,21 @@ Status VectorLSM<Vector, DistanceResult>::CreateCheckpoint(const std::string& ou
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 Status VectorLSM<Vector, DistanceResult>::Insert(
     std::vector<InsertEntry> entries, const VectorLSMInsertContext& context) {
+  // normalized_vector_index_traits is set only for a cosine index, and a cosine index must not get
+  // zero vectors: the cosine distance to a zero vector is not defined, and the index would rank it
+  // at distance 1, ahead of farther vectors. DocVectorIndex leaves them out before they get here,
+  // see DocVectorIndex::IsEligibleVector.
+  DCHECK(!options_.normalized_vector_index_traits ||
+         FLAGS_TEST_vector_index_insert_ineligible_vectors ||
+         std::ranges::none_of(entries, IsZeroVector<Vector>, &InsertEntry::vector));
   VLOG_WITH_PREFIX_AND_FUNC(5)
       << "entries: " << entries.size() << ", frontier: " << AsString(context.frontiers);
+
+  if (NormalizesVectors()) {
+    for (auto& entry : entries) {
+      Normalize(entry.vector);
+    }
+  }
 
   size_t num_tasks = ceil_div<size_t>(entries.size(), FLAGS_vector_index_task_size);
 
@@ -1600,8 +1689,11 @@ Status VectorLSM<Vector, DistanceResult>::Insert(
         // later frontiers, so bootstrap would not replay the failed one. Crashing before the save
         // leaves it in the WAL. Skipping the save instead is not an option, an unsaved chunk would
         // block the updates queue and CompleteShutdown.
-        LOG_IF_WITH_PREFIX(FATAL, !status.ok()) << "VectorLSM insertion failed: " << status;
-        if (frontiers_to_apply) {
+        // Only StartDestroy cancels insertion, and a destroyed LSM saves no chunks.
+        if (!status.ok()) {
+          LOG_IF_WITH_PREFIX(FATAL, !insert_registry_->IsCancelled())
+              << "VectorLSM insertion failed: " << status;
+        } else if (frontiers_to_apply) {
           std::lock_guard lock(mutex_);
           chunk->ApplyFrontiers(*frontiers_to_apply);
         }
@@ -1750,18 +1842,21 @@ auto VectorLSM<Vector, DistanceResult>::Search(
 
   SCOPED_WAIT_STATUS(VectorIndex_Search);
 
+  Vector query_vector_buffer;
+  const auto& prepared_query_vector = PreparedVector(query_vector, query_vector_buffer);
+
   auto indexes = VERIFY_RESULT(AllIndexes());
   bool dump_stats = FLAGS_vector_index_dump_stats;
 
   auto start_registry_search = MonoTime::Now();
-  auto intermediate_results = insert_registry_->Search(query_vector, options);
+  auto intermediate_results = insert_registry_->Search(prepared_query_vector, options);
   VLOG_WITH_PREFIX_AND_FUNC(4) << "Results from registry: " << AsString(intermediate_results);
   size_t num_results_from_insert_registry = intermediate_results.size();
 
   size_t sum_num_found_entries = 0;
   auto start_chunks_search = MonoTime::Now();
   for (const auto& index : indexes) {
-    auto chunk_results = VERIFY_RESULT(index->Search(query_vector, options));
+    auto chunk_results = VERIFY_RESULT(index->Search(prepared_query_vector, options));
     VLOG_WITH_PREFIX_AND_FUNC(4)
         << "Chunk " << index->IndexStatsStr() << " results: " << AsString(chunk_results);
     sum_num_found_entries += chunk_results.size();
@@ -2072,7 +2167,14 @@ void VectorLSM<Vector, DistanceResult>::SaveChunk(const ImmutableChunkPtr& chunk
     SleepFor(TEST_sleep_during_flush);
   }
 
-  auto status = DoSaveChunk(chunk);
+  Status status;
+  if (IsDestroyed()) {
+    // Also covers a chunk that a flush queued after StartDestroy released the queued ones.
+    std::lock_guard lock(mutex_);
+    chunk->Flushed(DestroyedStatus());
+  } else {
+    status = DoSaveChunk(chunk);
+  }
   if (!status.ok()) {
     chunk->Flushed(status);
     LOG_WITH_PREFIX(DFATAL) << "Save chunk failed: " << status;
@@ -2086,7 +2188,8 @@ void VectorLSM<Vector, DistanceResult>::SaveChunk(const ImmutableChunkPtr& chunk
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 Status VectorLSM<Vector, DistanceResult>::DoFlush(std::promise<Status>* promise) {
   size_t order_no = immutable_chunks_.empty() ? 0 : immutable_chunks_.back()->order_no + 1;
-  immutable_chunks_.push_back(mutable_chunk_->Immutate(order_no, promise));
+  immutable_chunks_.push_back(
+      mutable_chunk_->Immutate(order_no, NormalizesVectors(), promise));
   auto chunk = immutable_chunks_.back();
   updates_queue_.emplace(chunk->order_no, chunk);
 
@@ -2143,7 +2246,7 @@ size_t VectorLSM<Vector, DistanceResult>::EstimateNumVectorsForBytes(size_t byte
   if (bytes_limit == 0) {
     return 0;
   }
-  return options_.vector_index_traits->EstimateNumVectorsForBytes(bytes_limit);
+  return NewChunkTraits()->EstimateNumVectorsForBytes(bytes_limit);
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
@@ -2162,7 +2265,7 @@ VectorLSM<Vector, DistanceResult>::CreateVectorIndex(
     size_t capacity, rocksdb::Cache::ReservationMode reservation_mode) const {
   VLOG_WITH_PREFIX_AND_FUNC(1) << "requested capacity: " << capacity;
 
-  auto index = options_.vector_index_traits->Create(FactoryMode::kCreate);
+  auto index = NewChunkTraits()->Create(FactoryMode::kCreate);
   RETURN_NOT_OK(index->Reserve(
       capacity, options_.insert_thread_pool->options().max_workers, MaxConcurrentReads(),
       reservation_mode));
@@ -2329,7 +2432,7 @@ Result<bool> VectorLSM<Vector, DistanceResult>::AdvanceFlushedFrontier(
     }
 
     chunk = std::make_shared<ImmutableChunk>(
-        order_no, VectorIndexPtr{}, std::move(user_frontiers),
+        order_no, NormalizesVectors(), VectorIndexPtr{}, std::move(user_frontiers),
         /* registered_frontiers= */ storage::UserFrontiersPtr{}, /* flush_promise= */ nullptr);
     immutable_chunks_.push_back(chunk);
     updates_queue_.emplace(order_no, chunk);
@@ -2491,13 +2594,59 @@ uint64_t VectorLSM<Vector, DistanceResult>::TEST_LatestChunkSize() const {
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 DistanceResult VectorLSM<Vector, DistanceResult>::Distance(
     const Vector& lhs, const Vector& rhs) const {
-  return options_.vector_index_traits->Distance(lhs, rhs);
+  if (!NormalizesQueries()) {
+    return options_.vector_index_traits->Distance(lhs, rhs);
+  }
+  // The vectors are not normalized, e.g. the query and an uncommitted row. Cosine kernels would
+  // return NaN for extreme ones, so normalize them for the inner product traits.
+  auto normalized_lhs = lhs;
+  Normalize(normalized_lhs);
+  auto normalized_rhs = rhs;
+  Normalize(normalized_rhs);
+  return options_.normalized_vector_index_traits->Distance(normalized_lhs, normalized_rhs);
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+auto VectorLSM<Vector, DistanceResult>::NewChunkTraits() const -> const VectorIndexTraits& {
+  return NormalizesVectors() ? options_.normalized_vector_index_traits
+                             : options_.vector_index_traits;
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+const Vector& VectorLSM<Vector, DistanceResult>::PreparedVector(
+    const Vector& vector, Vector& buffer) const {
+  if (!NormalizesQueries()) {
+    return vector;
+  }
+  buffer = vector;
+  Normalize(buffer);
+  return buffer;
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+void VectorLSM<Vector, DistanceResult>::PrepareVector(Vector& vector) const {
+  if (NormalizesVectors()) {
+    Normalize(vector);
+  }
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+void VectorLSM<Vector, DistanceResult>::Normalize(Vector& vector) {
+  if constexpr (std::is_same_v<typename Vector::value_type, float>) {
+    NormalizeVector(vector);
+  }
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+bool VectorLSM<Vector, DistanceResult>::IsDestroyed() const {
+  return insert_registry_ && insert_registry_->IsCancelled();
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 void VectorLSM<Vector, DistanceResult>::WaitForUpdatesQueueEmpty() {
   UniqueLock lock(mutex_);
-  while (!updates_queue_.empty()) {
+  // A destroyed LSM leaves the chunks it does not save in the queue.
+  while (!updates_queue_.empty() && !IsDestroyed()) {
     if (updates_queue_empty_cv_.wait_for(lock, 1s) == std::cv_status::timeout) {
       LOG_WITH_PREFIX(WARNING)
           << "Long wait for vector LSM flush queue, chunks left: " << updates_queue_.size();
@@ -2732,6 +2881,9 @@ VectorLSM<Vector, DistanceResult>::PickChunksBySizeRatio() const {
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 typename VectorLSM<Vector, DistanceResult>::CompactionScope
 VectorLSM<Vector, DistanceResult>::PickChunksForCompaction(CompactionType type) const {
+  // Parallel compactions could otherwise both see the same chunks as ready and race on locking
+  // them.
+  std::lock_guard pick_lock(pick_chunks_mutex_);
   if (type == CompactionType::kManual) {
     return PickChunksForFullCompaction();
   }
@@ -2784,8 +2936,8 @@ class VectorLSM<Vector, DistanceResult>::MergingIterator {
   using Iterator = typename ImmutableChunkPtrs::const_iterator;
   using ValueType = typename VectorIndex::IteratorValue;
 
-  MergingIterator(const ImmutableChunkPtrs& chunks, VectorLSMMergeFilter& filter)
-      : chunks_(chunks), filter_(filter), outer_it_(chunks_.begin()) {
+  MergingIterator(const LSM& lsm, const ImmutableChunkPtrs& chunks, VectorLSMMergeFilter& filter)
+      : lsm_(lsm), chunks_(chunks), filter_(filter), outer_it_(chunks_.begin()) {
     // Seed frontiers from the first chunk so the first Merger::ResetFrontiers() call
     // returns them as part of the first output chunk's frontiers.
     ResetFrontiers();
@@ -2889,6 +3041,9 @@ class VectorLSM<Vector, DistanceResult>::MergingIterator {
       current_value = inner_it_->Entry();
       if (filter_.Filter(current_value.first) == storage::FilterDecision::kKeep) {
         value_ = std::move(current_value);
+        if (!(*outer_it_)->vectors_normalized) {
+          lsm_.PrepareVector(value_->second);
+        }
         return true;
       }
       inner_it_->Next();
@@ -2915,6 +3070,7 @@ class VectorLSM<Vector, DistanceResult>::MergingIterator {
     frontiers_updated_ = true;
   }
 
+  const LSM& lsm_;
   const ImmutableChunkPtrs& chunks_;
   VectorLSMMergeFilter& filter_;
   Iterator outer_it_;
@@ -3008,7 +3164,8 @@ class VectorLSM<Vector, DistanceResult>::Merger {
 
         // Create new immutable chunk and add it to the list of new chunks.
         merged_chunks.push_back(std::make_shared<ImmutableChunk>(
-            input_it.GetOrderNo(), std::move(merged_index_file), std::move(merged_index),
+            input_it.GetOrderNo(), lsm_.NormalizesVectors(), std::move(merged_index_file),
+            std::move(merged_index),
             std::move(merged_frontiers), ImmutableChunkState::kOnDisk));
       }
     }
@@ -3175,7 +3332,7 @@ VectorLSM<Vector, DistanceResult>::DoCompactChunks(
       IllegalState, "Vector merge filter factory must be specified");
   auto merge_filter = VERIFY_RESULT(options_.vector_merge_filter_factory());
 
-  MergingIterator merge_iterator(input_chunks, *merge_filter);
+  MergingIterator merge_iterator(*this, input_chunks, *merge_filter);
 
   Merger merger(*this, *this->merge_registry_, suspender);
   auto merge_result = merger.Merge(merge_iterator, max_vectors_per_output_chunk);
