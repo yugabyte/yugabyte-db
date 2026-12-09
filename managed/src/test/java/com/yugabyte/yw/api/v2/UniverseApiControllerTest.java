@@ -760,6 +760,25 @@ public class UniverseApiControllerTest extends UniverseTestBase {
     assertThat(ex.getResponseBody(), containsString("Placement should be provided"));
   }
 
+  // An empty provider_specs on a read replica counts as absent, so the replica inherits the
+  // primary's and its single-provider node_spec is rejected.
+  @Test
+  public void testCreateUniverseV2ReadReplicaEmptyProviderSpecsInherits() {
+    UniverseCreateSpec universeCreateSpec = getUniverseCreateSpecV2Geo(true);
+    ClusterSpec rrClusterSpec = getUniverseCreateSpecWithRRV2().getSpec().getClusters().get(1);
+    rrClusterSpec.setProviderSpec(null);
+    rrClusterSpec.setProviderSpecs(new ArrayList<>());
+    universeCreateSpec.getSpec().addClustersItem(rrClusterSpec);
+    setNewUIEnabled();
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () -> new UniverseApi().createUniverse(customer.getUuid(), universeCreateSpec));
+    assertEquals(400, ex.getCode());
+    assertThat(
+        ex.getResponseBody(), containsString("cannot be set on a cluster with provider_specs"));
+  }
+
   @Test
   public void testCreateUniverseV2PartitionsWithDefaultRegion() throws ApiException, IOException {
     UniverseCreateSpec universeCreateSpec = getUniverseCreateSpecV2Geo(false);

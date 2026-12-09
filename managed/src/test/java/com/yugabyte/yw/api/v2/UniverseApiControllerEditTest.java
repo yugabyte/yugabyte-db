@@ -687,9 +687,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
         Universe.getOrBadRequest(plainUniverseUuid).getUniverseDetails().getPrimaryCluster().uuid;
 
     assertConversionRejected(
-        plainUniverseUuid,
-        primaryUuid,
-        "provider_specs must be set on every read replica when the primary cluster moves to");
+        plainUniverseUuid, primaryUuid, "must all use provider_specs or none of them");
   }
 
   @Test
@@ -704,9 +702,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
             .uuid;
 
     assertConversionRejected(
-        plainUniverseUuid,
-        rrUuid,
-        "provider_specs can be set on a read replica only when the primary");
+        plainUniverseUuid, rrUuid, "must all use provider_specs or none of them");
   }
 
   @Test
@@ -730,6 +726,36 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
                 .clusters(List.of(convertingEditSpec(readReplica.uuid))));
 
     assertConverted(v1Params.getClusterByUuid(readReplica.uuid), oldInstanceType);
+  }
+
+  // A universe stored with a mix (v1 allows one) can't be edited in v2 without converting the rest.
+  @Test
+  public void testEditUniverseV2RejectsEditKeepingProviderSpecsMix()
+      throws ApiException, IOException {
+    UUID plainUniverseUuid = setupPlainUniverseWithReadReplica();
+    Universe universe =
+        Universe.saveDetails(
+            plainUniverseUuid,
+            u ->
+                Util.doConvertOldSchemaToProviderSpecification(
+                    u.getUniverseDetails().getPrimaryCluster().userIntent));
+    UUID primaryUuid = universe.getUniverseDetails().getPrimaryCluster().uuid;
+    UniverseEditSpec universeEditSpec =
+        new UniverseEditSpec()
+            .expectedUniverseVersion(-1)
+            .clusters(List.of(new ClusterEditSpec().uuid(primaryUuid).numNodes(4)));
+
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () ->
+                new UniverseApi()
+                    .editUniverse(customer.getUuid(), plainUniverseUuid, universeEditSpec));
+
+    assertEquals(400, ex.getCode());
+    assertThat(ex.getResponseBody(), containsString("must all use provider_specs or none of them"));
+    verify(mockCommissioner, never())
+        .submit(eq(TaskType.EditUniverse), any(UniverseDefinitionTaskParams.class));
   }
 
   @Test

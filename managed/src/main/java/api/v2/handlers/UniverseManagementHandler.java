@@ -147,6 +147,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import javax.validation.Valid;
@@ -165,6 +166,9 @@ public class UniverseManagementHandler extends ApiControllerUtils {
   private static final String RR_PROVIDER_SPECS_ERROR =
       "provider_specs can be set on a read replica only when the primary cluster uses"
           + " provider_specs";
+  private static final String EDIT_PROVIDER_SPECS_MIX_ERROR =
+      "The primary cluster and its read replicas must all use provider_specs or none of them;"
+          + " set provider_specs on every cluster that doesn't use them yet";
 
   private final RuntimeConfGetter confGetter;
   private final ReleaseManager releaseManager;
@@ -395,9 +399,16 @@ public class UniverseManagementHandler extends ApiControllerUtils {
               .filter(c -> !CollectionUtils.isEmpty(c.getProviderSpecs()))
               .map(ClusterEditSpec::getUuid)
               .collect(Collectors.toSet());
-      boolean primaryUsesProviderSpecs =
-          storedPrimary.userIntent.isMulticloudSupport()
-              || convertedClusters.contains(storedPrimary.uuid);
+      // Checked on the state after the edit, so it also catches a universe stored with a mix (v1
+      // allows one) and makes the edit that touches it convert the rest. There is no way back from
+      // provider_specs, so converting is the only way to reach a consistent state.
+      Predicate<Cluster> usesProviderSpecsAfterEdit =
+          c -> c.userIntent.isMulticloudSupport() || convertedClusters.contains(c.uuid);
+      boolean primaryUsesProviderSpecs = usesProviderSpecsAfterEdit.test(storedPrimary);
+      if (dbUniverse.getUniverseDetails().getReadOnlyClusters().stream()
+          .anyMatch(rr -> usesProviderSpecsAfterEdit.test(rr) != primaryUsesProviderSpecs)) {
+        throw new PlatformServiceException(BAD_REQUEST, EDIT_PROVIDER_SPECS_MIX_ERROR);
+      }
       for (ClusterEditSpec clusterEditSpec : universeEditSpec.getClusters()) {
         validateProviderSpecs(
             cUUID,
@@ -408,13 +419,6 @@ public class UniverseManagementHandler extends ApiControllerUtils {
             clusterEditSpec.getProviderSpecs());
         Cluster storedCluster =
             dbUniverse.getUniverseDetails().getClusterByUuid(clusterEditSpec.getUuid());
-        if (storedCluster != null
-            && storedCluster.clusterType == ClusterType.ASYNC
-            && !storedCluster.userIntent.isMulticloudSupport()
-            && !CollectionUtils.isEmpty(clusterEditSpec.getProviderSpecs())
-            && !primaryUsesProviderSpecs) {
-          throw new PlatformServiceException(BAD_REQUEST, RR_PROVIDER_SPECS_ERROR);
-        }
         // The mapper applies these fields to a single stored provider specification, but can't
         // tell which of several they are meant for.
         boolean usesProviderSpecs =
@@ -434,19 +438,6 @@ public class UniverseManagementHandler extends ApiControllerUtils {
         if (usesProviderSpecs) {
           clusterEditSpec.setInstanceTags(null);
         }
-      }
-      // A primary moves to provider specifications together with its read replicas.
-      if (!storedPrimary.userIntent.isMulticloudSupport()
-          && convertedClusters.contains(storedPrimary.uuid)
-          && dbUniverse.getUniverseDetails().getReadOnlyClusters().stream()
-              .anyMatch(
-                  rr ->
-                      !rr.userIntent.isMulticloudSupport()
-                          && !convertedClusters.contains(rr.uuid))) {
-        throw new PlatformServiceException(
-            BAD_REQUEST,
-            "provider_specs must be set on every read replica when the primary cluster moves to"
-                + " provider_specs");
       }
     }
     UniverseSpec v2Universe =
@@ -745,6 +736,12 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     if (universeSpec.getSpec() == null || universeSpec.getSpec().getClusters() == null) {
       return;
     }
+    // An empty provider_specs counts as absent. Clear it so the mapper's inheritance
+    // (UniverseDefinitionTaskParamsDecorator) agrees: its null-checking deep copy would otherwise
+    // copy the empty list over a replica's inherited one.
+    universeSpec.getSpec().getClusters().stream()
+        .filter(c -> c.getProviderSpecs() != null && c.getProviderSpecs().isEmpty())
+        .forEach(c -> c.setProviderSpecs(null));
     List<ClusterPerProviderSpec> primaryProviderSpecs =
         universeSpec.getSpec().getClusters().stream()
             .filter(c -> ClusterTypeEnum.PRIMARY.equals(c.getClusterType()))
