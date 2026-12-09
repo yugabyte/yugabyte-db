@@ -222,11 +222,11 @@ METRIC_DEFINE_counter(tablet, follower_memory_pressure_rejections,
     "Once was number of RPC requests rejected due to "
     "memory pressure while FOLLOWER, now always zero.");
 
-METRIC_DEFINE_counter(tablet, raft_split_vote_elections,
+METRIC_DEFINE_counter(server, raft_split_vote_elections,
     "Raft Elections Lost To Split Votes",
     yb::MetricUnit::kUnits,
-    "Number of leader elections this replica ran and lost only because the other voters had "
-    "already voted for competing candidates in the same term.");
+    "Number of leader elections replicas on this server ran and lost only because the other "
+    "voters had already voted for competing candidates in the same term.");
 
 METRIC_DEFINE_gauge_int64(tablet, raft_term,
                           "Current Raft Consensus Term",
@@ -393,6 +393,13 @@ class NonTrackedRoundCallback : public ConsensusRoundCallback {
   StdStatusCallback callback_;
 };
 
+// The messenger carries the server's metric entity. A messenger built without one gets no
+// counter.
+scoped_refptr<Counter> ServerCounter(rpc::Messenger* messenger, const CounterPrototype& prototype) {
+  auto entity = messenger->metric_entity();
+  return entity ? prototype.Instantiate(entity) : nullptr;
+}
+
 } // namespace
 
 std::unique_ptr<ConsensusRoundCallback> MakeNonTrackedRoundCallback(
@@ -517,7 +524,7 @@ RaftConsensus::RaftConsensus(
       term_metric_(tablet_metric_entity->FindOrCreateMetric<AtomicGauge<int64_t>>(
           &METRIC_raft_term, cmeta->current_term())),
       split_vote_elections_metric_(
-          tablet_metric_entity->FindOrCreateMetric<Counter>(&METRIC_raft_split_vote_elections)),
+          ServerCounter(peer_proxy_factory_->messenger(), METRIC_raft_split_vote_elections)),
       follower_last_update_time_ms_metric_(
           tablet_metric_entity->FindOrCreateMetric<AtomicMillisLag>(&METRIC_follower_lag_ms)),
       is_raft_leader_metric_(tablet_metric_entity->FindOrCreateMetric<AtomicGauge<int64_t>>(
@@ -3831,7 +3838,7 @@ void RaftConsensus::DoElectionCallback(const LeaderElectionData& data,
     // We ignore the status as we don't want to fail if we the timer is
     // disabled.
     const bool split_vote = result.decision == ElectionVote::kDenied && result.split_vote;
-    if (split_vote) {
+    if (split_vote && split_vote_elections_metric_) {
       split_vote_elections_metric_->Increment();
     }
     if (split_vote && FLAGS_leader_election_fast_retry_after_split_vote) {

@@ -114,6 +114,7 @@ DECLARE_int32(leader_lease_duration_ms);
 DECLARE_int32(ht_lease_duration_ms);
 DECLARE_int32(rpc_timeout);
 
+METRIC_DECLARE_entity(server);
 METRIC_DECLARE_entity(tablet);
 METRIC_DECLARE_counter(not_leader_rejections);
 METRIC_DECLARE_gauge_int64(raft_term);
@@ -391,7 +392,7 @@ class RaftConsensusITest : public TabletServerIntegrationTestBase {
       double max_jitter_fraction, MonoDelta max_failover_time, int* slow_failovers,
       int64_t* split_votes);
 
-  // Sum of the split-vote election counters of the given replicas.
+  // Sum of the split-vote election counters of the given replicas' tservers.
   Result<int64_t> SumSplitVoteElections(const vector<TServerDetails*>& replicas);
 
   // Stops the current leader of the configuration, runs leader election and then brings it back.
@@ -1903,7 +1904,7 @@ Result<int64_t> RaftConsensusITest::SumSplitVoteElections(
   int64_t sum = 0;
   for (auto* replica : replicas) {
     sum += VERIFY_RESULT(cluster_->tablet_server_by_uuid(replica->uuid())->GetMetric<int64>(
-        &METRIC_ENTITY_tablet, tablet_id_.c_str(), &METRIC_raft_split_vote_elections, "value"));
+        &METRIC_ENTITY_server, "yb.tabletserver", &METRIC_raft_split_vote_elections, "value"));
   }
   return sum;
 }
