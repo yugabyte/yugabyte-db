@@ -1490,19 +1490,32 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       Universe universe,
       UniverseDefinitionTaskParams beforeUDTP,
       UniverseDefinitionTaskParams targetUDTP) {
-    // A rerun takes over the placement lock of a failed attempt of the same task type. That attempt
-    // may have changed nodes inside the rollback-safe window (a VM image upgrade records each
-    // finished node's image), so the current universe is no longer the pre-task state. Its
-    // checkpoint is. A checkpoint with no lock holder was left by an unrelated failed task.
+    // A checkpoint is still here only if this task took over the placement lock of a failed task.
+    // A rerun (same task type) keeps it whole: the failed attempt may have changed nodes inside the
+    // rollback-safe window (a VM image upgrade records each finished node's image), so the current
+    // universe is no longer the pre-task state. Another task type taking over the lock, such as
+    // the ReadOnlyClusterDelete that rolls back a failed ReadOnlyClusterCreate, gets its own
+    // checkpoint, unless the failed task already left its safe window: then the current universe
+    // isn't the pre-task state either, so it keeps that "before" and stays not rollbackable.
     StateTransitionDetails existing = universe.getStateTransitionDetails();
-    boolean rerun = existing != null && beforeUDTP.placementModificationTaskUuid != null;
-    boolean rollbackSafe = !rerun || existing.isRollbackSafe();
-    Boolean rollbackSupported = rerun ? existing.getRollbackSupported() : isRollbackSupported();
+    TaskType taskType = getTaskExecutor().getTaskType(getClass());
+    boolean rerun =
+        existing != null
+            && beforeUDTP.placementModificationTaskUuid != null
+            && TaskInfo.maybeGet(beforeUDTP.placementModificationTaskUuid)
+                .map(t -> t.getTaskType() == taskType)
+                .orElse(false);
+    boolean keepBefore = existing != null && (rerun || !existing.isRollbackSafe());
+    boolean rollbackSafe = !keepBefore || existing.isRollbackSafe();
+    // Boxed: checkpoints from older builds have no marker, and a rerun keeps that.
+    Boolean rollbackSupported =
+        rerun ? existing.getRollbackSupported() : Boolean.valueOf(isRollbackSupported());
     UniverseDefinitionTaskParams before = beforeUDTP;
-    if (rerun) {
+    if (keepBefore) {
       log.info(
-          "Universe {} keeps the pre-task state of the failed attempt it reruns (rollbackSafe={})",
+          "Universe {} keeps the pre-task state of the failed task (rerun={}, rollbackSafe={})",
           universe.getUniverseUUID(),
+          rerun,
           rollbackSafe);
       before = existing.getBeforeUniverseDetails();
     }
@@ -1520,13 +1533,14 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   }
 
   /**
-   * Whether this build can roll back this task type, recorded in its checkpoint as {@code
-   * rollbackSupported}.
+   * Whether this build has a checkpoint-based rollback for this task type, recorded in its
+   * checkpoint as {@code rollbackSupported}. Not {@code @CanRollback}: that also covers tasks such
+   * as SoftwareUpgradeYB whose rollback is a separate task that ignores the checkpoint, and which
+   * never mark it unsafe.
    */
   protected boolean isRollbackSupported() {
-    return CommonUtils.isAnnotatedWith(getClass(), ITask.CanRollback.class)
-        .map(ITask.CanRollback::enabled)
-        .orElse(false);
+    return TaskRollbackModule.PLACEMENT_ROLLBACK_TASK_TYPES.containsKey(
+        getTaskExecutor().getTaskType(getClass()));
   }
 
   /**

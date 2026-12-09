@@ -4,6 +4,7 @@ package com.yugabyte.yw.commissioner.tasks;
 
 import static com.yugabyte.yw.common.AssertHelper.assertJsonEqual;
 import static com.yugabyte.yw.common.ModelFactory.createUniverse;
+import static com.yugabyte.yw.models.TaskInfo.State.Aborted;
 import static com.yugabyte.yw.models.TaskInfo.State.Failure;
 import static com.yugabyte.yw.models.TaskInfo.State.Success;
 import static org.junit.Assert.assertEquals;
@@ -24,6 +25,8 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.net.HostAndPort;
 import com.yugabyte.yw.common.ApiUtils;
+import com.yugabyte.yw.common.DeltaEvaluator;
+import com.yugabyte.yw.common.NodeDetailsArrayComparator;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.ProviderInitializer;
 import com.yugabyte.yw.common.ShellResponse;
@@ -42,6 +45,7 @@ import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.ManagedLoadBalancer;
 import com.yugabyte.yw.models.helpers.ManagedLoadBalancerState;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
+import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.Comparator;
 import java.util.List;
@@ -355,6 +359,35 @@ public class ReadOnlyClusterDeleteTest extends CommissionerBaseTest {
     assertEquals(3, details.nodeDetailsSet.size());
     assertNull(details.placementModificationTaskUuid);
     assertNull(details.updatingTaskUUID);
+  }
+
+  /** Taking over a failed create's lock is not a rerun, so the delete captures its own state. */
+  @Test
+  public void testClusterDeleteAfterFailedCreateCapturesItsOwnCheckpoint() {
+    freezeWithFailedTask(TaskType.ReadOnlyClusterCreate);
+    UniverseDefinitionTaskParams current =
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getUniverseDetails();
+    UniverseDefinitionTaskParams createBefore =
+        Json.fromJson(Json.toJson(current), UniverseDefinitionTaskParams.class);
+    createBefore.clusters.removeIf(c -> c.uuid.equals(readOnlyCluster.uuid));
+    createBefore.nodeDetailsSet.removeIf(n -> n.placementUuid.equals(readOnlyCluster.uuid));
+    JsonNode createDelta =
+        DeltaEvaluator.buildDeltaJsonTree(
+            Json.toJson(createBefore), Json.toJson(current), new NodeDetailsArrayComparator());
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> u.setStateTransitionDetails(new StateTransitionDetails(true, createDelta, true)));
+
+    // Position 0 is the freeze.
+    setAbortPosition(1);
+    TaskInfo taskInfo = submitTask(readReplicaDeleteParams(), TaskType.ReadOnlyClusterDelete, -1);
+    clearAbortOrPausePositions();
+    assertEquals(Aborted, taskInfo.getTaskState());
+    StateTransitionDetails checkpoint =
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getStateTransitionDetails();
+    assertEquals(2, checkpoint.getBeforeUniverseDetails().clusters.size());
+    assertTrue(checkpoint.isRollbackSafe());
+    assertEquals(Boolean.FALSE, checkpoint.getRollbackSupported());
   }
 
   @Test

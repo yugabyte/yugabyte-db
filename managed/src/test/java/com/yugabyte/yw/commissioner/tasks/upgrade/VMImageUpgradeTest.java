@@ -883,6 +883,33 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
     assertEquals(Boolean.FALSE, checkpoint.getRollbackSupported());
   }
 
+  @Test
+  public void testRerunKeepsACheckpointFromAnOlderBuildWithoutTheMarker() {
+    ImageBundle ociBundle = addOciNodes();
+    AtomicInteger replacements = new AtomicInteger();
+    doAnswer(
+            inv ->
+                replacements.incrementAndGet() > 1
+                    ? ShellResponse.create(1, "Failed to update the boot volume")
+                    : new ShellResponse())
+        .when(mockNodeManager)
+        .nodeCommand(eq(NodeCommandType.Replace_Root_Volume), any());
+    assertEquals(TaskInfo.State.Failure, submitOciOnlyUpgradeTask(ociBundle, false).getTaskState());
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> u.getStateTransitionDetails().setRollbackSupported(null));
+    int replacementsBeforeRerun = replacements.get();
+
+    TaskInfo rerun = submitOciOnlyUpgradeTask(ociBundle, false);
+    assertEquals(TaskInfo.State.Failure, rerun.getTaskState());
+    // It failed replacing a root volume, past the freeze.
+    assertTrue(replacements.get() > replacementsBeforeRerun);
+    assertNull(
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+            .getStateTransitionDetails()
+            .getRollbackSupported());
+  }
+
   private static NodeDetails beforeNode(StateTransitionDetails checkpoint, String nodeName) {
     return checkpoint.getBeforeUniverseDetails().nodeDetailsSet.stream()
         .filter(n -> n.nodeName.equals(nodeName))
