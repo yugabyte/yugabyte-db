@@ -874,6 +874,29 @@ public class KubernetesUtil {
   }
 
   /**
+   * The address of a pod's server, as POD_INFO records it. The edit blacklists pods that don't
+   * exist yet under addresses built here, so they must match what POD_INFO records later.
+   */
+  public static String getPodAddress(
+      AvailabilityZone az,
+      String hostname,
+      String helmFullNameWithSuffix,
+      ServerType serverType,
+      String namespace,
+      String clusterDomain) {
+    String template =
+        getK8sPropertyFromConfigOrDefault(
+            null,
+            CloudInfoInterface.fetchEnvVars(az.getRegion()),
+            CloudInfoInterface.fetchEnvVars(az),
+            "KUBE_POD_ADDRESS_TEMPLATE",
+            Util.K8S_POD_FQDN_TEMPLATE);
+    String service = serverType == ServerType.MASTER ? "yb-masters" : "yb-tservers";
+    return formatPodAddress(
+        template, hostname, helmFullNameWithSuffix + service, namespace, clusterDomain);
+  }
+
+  /**
    * Returns true if MCS is enabled on the current k8s universe, which is determined by whether the
    * kubePodAddressTemplate field is set in the availabilityZone details.
    *

@@ -105,8 +105,10 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.ToIntFunction;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 import javax.annotation.Nullable;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.tuple.ImmutablePair;
@@ -1682,10 +1684,14 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
 
   // Builds a pod list of 1 master + numTservers tservers in the single-AZ namespace.
   private List<Pod> rollbackPods(int numTservers) {
+    return rollbackPods(numTservers, NODE_PREFIX);
+  }
+
+  private List<Pod> rollbackPods(int numTservers, String namespace) {
     StringBuilder sb = new StringBuilder("{\"items\": [");
-    sb.append(rollbackPodJson("yb-master-0", "1.2.3.0"));
+    sb.append(rollbackPodJson("yb-master-0", "1.2.3.0", namespace));
     for (int i = 0; i < numTservers; i++) {
-      sb.append(",").append(rollbackPodJson("yb-tserver-" + i, "1.2.3." + (i + 1)));
+      sb.append(",").append(rollbackPodJson("yb-tserver-" + i, "1.2.3." + (i + 1), namespace));
     }
     sb.append("]}");
     return TestUtils.deserialize(sb.toString(), PodList.class).getItems();
@@ -1701,12 +1707,16 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
   }
 
   private String rollbackPodJson(String hostname, String ip) {
+    return rollbackPodJson(hostname, ip, NODE_PREFIX);
+  }
+
+  private String rollbackPodJson(String hostname, String ip, String namespace) {
     return "{\"status\": {\"startTime\": \"1234\", \"phase\": \"Running\", \"podIP\": \""
         + ip
         + "\"}, \"spec\": {\"hostname\": \""
         + hostname
         + "\"}, \"metadata\": {\"namespace\": \""
-        + NODE_PREFIX
+        + namespace
         + "\"}}";
   }
 
@@ -1962,6 +1972,18 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
    * MarkRollbackUnsafe, after POD_INFO recorded the new pods. The edit stays rollbackable.
    */
   private TaskInfo abortExpandBeforeCheckpoint() throws InterruptedException {
+    TaskInfo failedEdit =
+        abortExpandAt(uuid -> firstSubTaskPosition(uuid, TaskType.MarkRollbackUnsafe));
+    assertEquals(
+        5, Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getTServers().size());
+    return failedEdit;
+  }
+
+  /**
+   * Expands the single-AZ universe from 3 to 5 tservers and aborts the edit before the subtask at
+   * the given position, which must be before MarkRollbackUnsafe.
+   */
+  private TaskInfo abortExpandAt(ToIntFunction<UUID> abortPosition) throws InterruptedException {
     when(mockKubernetesManager.getPodInfos(any(), any(), any())).thenReturn(rollbackPods(5));
     TaskInfo failedEdit;
     try {
@@ -1971,7 +1993,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
       setPausePosition(firstSubTaskPosition(taskUuid, TaskType.FreezeUniverse) + 1);
       commissioner.resumeTask(taskUuid);
       waitForTaskPaused(taskUuid);
-      setAbortPosition(firstSubTaskPosition(taskUuid, TaskType.MarkRollbackUnsafe));
+      setAbortPosition(abortPosition.applyAsInt(taskUuid));
       commissioner.resumeTask(taskUuid);
       failedEdit = waitForTask(taskUuid);
     } finally {
@@ -1979,7 +2001,6 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     }
     assertEquals(Aborted, failedEdit.getTaskState());
     Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
-    assertEquals(5, universe.getTServers().size());
     assertTrue(universe.getStateTransitionDetails().isRollbackSafe());
     return failedEdit;
   }
@@ -2004,7 +2025,33 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
   public void testAddedTserversAreBlacklistedUntilTheRollbackCheckpoint()
       throws InterruptedException {
     setupUniverseSingleAZ(/* Create Masters */ true);
-    when(mockKubernetesManager.getPodInfos(any(), any(), any())).thenReturn(rollbackPods(5));
+    expandAndCheckTheAddedTserversBlacklist();
+  }
+
+  @Test
+  public void testAddedTserversAreBlacklistedInTheRegionNamespace() throws InterruptedException {
+    setupUniverseSingleAZ(/* Create Masters */ true);
+    // The pods use the provider, region and zone config merged, as for any provider created on
+    // 2.18 or later. The namespace is on the region, so the zone's own config does not have it.
+    kubernetesProvider.getDetails().getCloudInfo().getKubernetes().setLegacyK8sProvider(false);
+    kubernetesProvider.save();
+    Region region = Region.getByCode(kubernetesProvider, "region-1");
+    region.setConfig(Map.of("KUBENAMESPACE", "region-ns"));
+    region.save();
+    Map<String, String> blacklisted = expandAndCheckTheAddedTserversBlacklist();
+    blacklisted.values().forEach(address -> assertTrue(address, address.contains(".region-ns.")));
+  }
+
+  /**
+   * Expands the single-AZ universe from 3 to 5 tservers and checks that the edit blacklists the new
+   * ones under the addresses POD_INFO records, from before their pods are created to after the
+   * rollback checkpoint. Returns the blacklisted host:port of each.
+   */
+  private Map<String, String> expandAndCheckTheAddedTserversBlacklist()
+      throws InterruptedException {
+    // The pods are in the namespace POD_INFO lists them in.
+    when(mockKubernetesManager.getPodInfos(any(), any(), any()))
+        .thenAnswer(inv -> rollbackPods(5, inv.getArgument(2)));
     TaskInfo edit =
         waitForTask(commissioner.submit(TaskType.EditKubernetesUniverse, expandParams(5)));
     assertEquals(describeFailure(edit), Success, edit.getTaskState());
@@ -2028,18 +2075,33 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     int placement = subtasks(plan, TaskType.UpdatePlacementInfo, p -> true).get(0).getPosition();
     assertTrue(checkpoint < blacklists.get(1).getPosition());
     assertTrue(blacklists.get(1).getPosition() < placement);
+    return recorded;
   }
 
   @Test
   public void testRetriedExpandBlacklistsOnlyTserversThatAreNotRunning() throws Exception {
     setupUniverseSingleAZ(/* Create Masters */ true);
-    TaskInfo failedEdit = abortExpandBeforeCheckpoint();
-    // Of the two new tservers, only yb-tserver-3 registered with the master.
+    // The first attempt starts both new pods and stops before POD_INFO records them.
+    TaskInfo failedEdit =
+        abortExpandAt(
+            uuid ->
+                subtasks(
+                        plan(TaskInfo.getOrBadRequest(uuid)),
+                        TaskType.KubernetesCommandExecutor,
+                        p -> POD_INFO.name().equals(p.path("commandType").asText()))
+                    .get(0)
+                    .getPosition());
     Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    assertEquals(3, universe.getTServers().size());
+    // Of the two, only yb-tserver-3 registered with the master.
+    String startedAddress =
+        blacklistHosts(
+                subtasks(plan(failedEdit), TaskType.ModifyBlackList, p -> true).get(0), "addNodes")
+            .get("yb-tserver-3");
     mockLiveTservers(
-        universe.getTServers().stream()
-            .filter(n -> !n.nodeName.equals("yb-tserver-4"))
-            .map(n -> n.cloudInfo.private_ip)
+        Stream.concat(
+                universe.getTServers().stream().map(n -> n.cloudInfo.private_ip),
+                Stream.of(HostAndPort.fromString(startedAddress).getHost()))
             .toArray(String[]::new));
 
     UniverseDefinitionTaskParams retryParams =
@@ -2065,12 +2127,19 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
    * reports no tablets on the drained tservers, so they are safe to delete.
    */
   private TaskInfo rollBackExpandWithRecordedNewPods() throws InterruptedException {
+    return rollBackExpandWithRecordedNewPods(u -> {});
+  }
+
+  /** As above, with the given change to the universe between the failed edit and the rollback. */
+  private TaskInfo rollBackExpandWithRecordedNewPods(Universe.UniverseUpdater beforeRollback)
+      throws InterruptedException {
     setupUniverseSingleAZ(/* Create Masters */ true);
     enableManualEditRollback();
     int tserversBefore =
         defaultUniverse.getUniverseDetails().getPrimaryCluster().userIntent.numNodes;
     TaskInfo failedEdit = abortExpandBeforeCheckpoint();
-    Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    Universe universe =
+        Universe.saveDetails(defaultUniverse.getUniverseUUID(), beforeRollback, false);
     when(mockKubernetesManager.getPodInfos(any(), any(), any()))
         .thenReturn(rollbackPods(tserversBefore));
     factory
@@ -2121,6 +2190,28 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     assertTrue("unblacklist after the wait", unblacklistIdx > waitIdx);
     JsonNode blacklisted = subTasks.get(blacklistIdx).getTaskParams().get("addNodes");
     assertEquals(5 - tserversBefore, blacklisted.size());
+  }
+
+  @Test
+  public void testRollbackClearsTheRecordedAndTheBlacklistedAddressOfAnAddedTserver()
+      throws InterruptedException {
+    // POD_INFO recorded yb-tserver-3 under an address other than the one the edit blacklisted.
+    TaskInfo rollbackInfo =
+        rollBackExpandWithRecordedNewPods(
+            u -> u.getNode("yb-tserver-3").cloudInfo.private_ip = "1.2.3.99");
+    List<TaskInfo> blacklists = subtasks(plan(rollbackInfo), TaskType.ModifyBlackList, p -> true);
+    List<String> cleared = new ArrayList<>();
+    for (JsonNode node :
+        blacklists.get(blacklists.size() - 1).getTaskParams().path("removeNodes")) {
+      cleared.add(
+          node.path("nodeName").asText()
+              + "@"
+              + node.path("cloudInfo").path("private_ip").asText());
+    }
+    // yb-tserver-3 under both addresses, yb-tserver-4 once.
+    assertEquals(cleared.toString(), 3, cleared.size());
+    assertTrue(cleared.toString(), cleared.contains("yb-tserver-3@1.2.3.99"));
+    assertEquals(2, cleared.stream().filter(n -> n.startsWith("yb-tserver-3@")).count());
   }
 
   private static String describeFailure(TaskInfo taskInfo) {

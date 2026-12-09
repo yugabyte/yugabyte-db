@@ -781,8 +781,6 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
           }
           Set<NodeDetails> nodeDetailsSet = new HashSet<>();
           Iterator<Map.Entry<String, JsonNode>> iter = pods.fields();
-          Map<String, String> azConfig;
-          Map<String, String> regionConfig;
           while (iter.hasNext()) {
             NodeDetails nodeDetail = defaultNode.clone();
             Map.Entry<String, JsonNode> pod = iter.next();
@@ -794,39 +792,23 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
             UUID azUUID = UUID.fromString(podVals.get("az_uuid").asText());
             String domain = azToDomain.get(azUUID);
             AvailabilityZone az = AvailabilityZone.getOrBadRequest(azUUID);
-            Region region = az.getRegion();
-            azConfig = CloudInfoInterface.fetchEnvVars(az);
-            regionConfig = CloudInfoInterface.fetchEnvVars(region);
-            String podAddressTemplate =
-                KubernetesUtil.getK8sPropertyFromConfigOrDefault(
-                    null,
-                    regionConfig,
-                    azConfig,
-                    "KUBE_POD_ADDRESS_TEMPLATE",
-                    Util.K8S_POD_FQDN_TEMPLATE);
             if (nodeName.contains("master")) {
               nodeDetail.isTserver = false;
               nodeDetail.isMaster = true;
               nodeDetail.dedicatedTo = ServerType.MASTER;
-              nodeDetail.cloudInfo.private_ip =
-                  KubernetesUtil.formatPodAddress(
-                      podAddressTemplate,
-                      hostname,
-                      helmFullNameWithSuffix + "yb-masters",
-                      namespace,
-                      domain);
             } else {
               nodeDetail.isMaster = false;
               nodeDetail.isTserver = true;
               nodeDetail.dedicatedTo = ServerType.TSERVER;
-              nodeDetail.cloudInfo.private_ip =
-                  KubernetesUtil.formatPodAddress(
-                      podAddressTemplate,
-                      hostname,
-                      helmFullNameWithSuffix + "yb-tservers",
-                      namespace,
-                      domain);
             }
+            nodeDetail.cloudInfo.private_ip =
+                KubernetesUtil.getPodAddress(
+                    az,
+                    hostname,
+                    helmFullNameWithSuffix,
+                    nodeDetail.dedicatedTo,
+                    namespace,
+                    domain);
             nodeDetail.cloudInfo.kubernetesNamespace = namespace;
             nodeDetail.cloudInfo.kubernetesPodName = hostname;
             if (isMultiAz) {

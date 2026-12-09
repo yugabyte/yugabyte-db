@@ -974,19 +974,20 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
                 isReadOnlyCluster);
     if (!tserversToAdd.isEmpty()) {
       // Blacklist the new tservers before they start, as the VM edit does, so no data moves onto
-      // them before the rollback checkpoint, and a rollback only has to remove their pods. On a
-      // retry, skip the ones an earlier attempt started: that attempt blacklisted them, and may
-      // have taken them off the blacklist after the checkpoint. The pods it added are in current,
-      // not in universe, whose nodes are the ones in the first attempt's params.
-      Set<String> liveTservers =
+      // them before the rollback checkpoint. A retry skips the ones already running, which may
+      // hold data: an earlier attempt may have taken them off the blacklist after the checkpoint,
+      // or, on an earlier YBA build, never blacklisted them. They are matched by address because a
+      // pod that started before POD_INFO ran is in no universe. The masters asked are current's,
+      // since universe holds the first attempt's nodes.
+      Set<String> liveTserverHosts =
           isFirstTry()
               ? Collections.emptySet()
-              : getLiveTserverNodes(current).stream()
-                  .map(n -> n.nodeName)
+              : getLiveTabletServers(current).stream()
+                  .map(ts -> ts.getPrivateAddress().getHost())
                   .collect(Collectors.toSet());
       Set<NodeDetails> tserversToBlacklist =
           newTservers.stream()
-              .filter(n -> !liveTservers.contains(n.nodeName))
+              .filter(n -> !liveTserverHosts.contains(n.cloudInfo.private_ip))
               .collect(Collectors.toSet());
       if (!tserversToBlacklist.isEmpty()) {
         createModifyBlackListTask(

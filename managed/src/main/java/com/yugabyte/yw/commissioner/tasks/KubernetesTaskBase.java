@@ -35,7 +35,6 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
-import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.MetricSourceState;
@@ -2017,26 +2016,21 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       Map<UUID, Set<NodeDetails>> tserversToAddAzMap,
       boolean isMultiAz,
       boolean isReadOnlyCluster) {
+    // The namespace comes from the config the pods are created with, which can be set above the
+    // zone. The zone's own config is not enough.
+    Map<UUID, Map<String, String>> azToConfig = KubernetesUtil.getConfigPerAZ(pi);
     Map<UUID, String> azToDomain = KubernetesUtil.getDomainPerAZ(pi);
     int tserverRpcPort = universe.getUniverseDetails().communicationPorts.tserverRpcPort;
     Set<NodeDetails> tservers = new HashSet<>();
     tserversToAddAzMap.forEach(
         (azUuid, pods) -> {
           AvailabilityZone az = AvailabilityZone.getOrBadRequest(azUuid);
-          Map<String, String> azConfig = CloudInfoInterface.fetchEnvVars(az);
-          String podAddressTemplate =
-              KubernetesUtil.getK8sPropertyFromConfigOrDefault(
-                  null,
-                  CloudInfoInterface.fetchEnvVars(az.getRegion()),
-                  azConfig,
-                  "KUBE_POD_ADDRESS_TEMPLATE",
-                  Util.K8S_POD_FQDN_TEMPLATE);
           String namespace =
               KubernetesUtil.getKubernetesNamespace(
                   isMultiAz,
                   taskParams().nodePrefix,
                   az.getCode(),
-                  azConfig,
+                  azToConfig.get(azUuid),
                   taskParams().useNewHelmNamingStyle,
                   isReadOnlyCluster);
           String helmFullName =
@@ -2061,10 +2055,11 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
             tserver.tserverRpcPort = tserverRpcPort;
             tserver.cloudInfo = new CloudSpecificInfo();
             tserver.cloudInfo.private_ip =
-                KubernetesUtil.formatPodAddress(
-                    podAddressTemplate,
+                KubernetesUtil.getPodAddress(
+                    az,
                     hostname,
-                    helmFullName + "yb-tservers",
+                    helmFullName,
+                    ServerType.TSERVER,
                     namespace,
                     azToDomain.get(azUuid));
             tservers.add(tserver);
