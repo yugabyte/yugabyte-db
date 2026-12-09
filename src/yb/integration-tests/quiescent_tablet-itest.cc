@@ -409,7 +409,10 @@ TEST_F(QuiescentTabletTest, TableWalRetention) {
 // apply them on restart.
 TEST_F(QuiescentTabletTest, RestartWithOverwrittenOps) {
   constexpr int kNumRows = 20;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_leader_failure_max_missed_heartbeat_periods) = 10.0;
+  // Followers that reject the leader's ops miss its heartbeats, so their election timeout must
+  // outlast the scaled write timeout below, or a new leader overwrites the ops first.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_leader_failure_max_missed_heartbeat_periods) =
+      10.0 * kTimeMultiplier;
   ASSERT_NO_FATALS(WriteRows(0, kNumRows));
   ASSERT_OK(WaitAllQuiescent());
 
