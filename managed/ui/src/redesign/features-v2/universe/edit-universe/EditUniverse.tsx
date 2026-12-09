@@ -1,4 +1,4 @@
-import { FC, useEffect, useMemo, useRef } from 'react';
+import { FC, useEffect, useMemo } from 'react';
 import { useQuery } from 'react-query';
 import { useTranslation } from 'react-i18next';
 import { browserHistory, withRouter, WithRouterProps } from 'react-router';
@@ -8,11 +8,11 @@ import { mui, YBTab, YBTabs } from '@yugabyte-ui-library/core';
 import { DEFAULT_RUNTIME_GLOBAL_SCOPE } from '@app/actions/customers';
 import { YBLoadingCircleIcon } from '@app/components/common/indicators';
 import { api, runtimeConfigQueryKey } from '@app/redesign/helpers/api';
-import { Region } from '@app/redesign/helpers/dtos';
 import { isK8OperatorApiBlocked } from '@app/redesign/helpers/k8OperatorResourceUtils';
 import { useGetUniverse } from '@app/v2/api/universe/universe';
 import { ClusterSpecClusterType } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import { useYBToast } from '../create-universe/helpers/ToastUtils';
+import { useProviderRegions } from './hooks/useProviderRegions';
 import { getClusterByType, getClusterProviderUuids } from './EditUniverseUtils';
 import {
   EditUniverseContext,
@@ -78,39 +78,12 @@ const EditUniverseComponent: FC<EditUniverseProps & WithRouterProps> = ({
     ? getClusterByType(universeData, ClusterSpecClusterType.PRIMARY)
     : undefined;
   const providerUUIDs = useMemo(() => getClusterProviderUuids(primaryCluster), [primaryCluster]);
-  const providerUUIDsKey = providerUUIDs.join(',');
 
   const {
-    data: fetchedProviderRegions,
-    isLoading: isProviderLoading,
-    isPreviousData: isProviderRegionsStale,
+    providerRegions,
+    isStale: isProviderRegionsStale,
     isError: isProviderRegionsError
-  } = useQuery(
-    [universeUUID, 'providerRegions', providerUUIDsKey],
-    () =>
-      Promise.all(providerUUIDs.map((uuid) => api.fetchProviderRegions(uuid))).then((results) =>
-        results.flat()
-      ),
-    {
-      enabled: isSuccess && providerUUIDs.length > 0,
-      // A provider added or removed changes the key. Keep the old regions while the new ones
-      // load so the spinner below doesn't unmount the tabs (and their pending-change state).
-      keepPreviousData: true
-    }
-  );
-
-  // keepPreviousData drops the old data once the new key's fetch fails, which would put the
-  // page back on the spinner for good. Keep the last regions that loaded instead and report
-  // the failure.
-  const lastLoadedRegions = useRef<{ universeUUID: string; regions: Region[] }>();
-  if (fetchedProviderRegions) {
-    lastLoadedRegions.current = { universeUUID, regions: fetchedProviderRegions };
-  }
-  const providerRegions =
-    fetchedProviderRegions ??
-    (lastLoadedRegions.current?.universeUUID === universeUUID
-      ? lastLoadedRegions.current.regions
-      : undefined);
+  } = useProviderRegions(universeUUID, providerUUIDs, isSuccess);
   const toast = useYBToast();
   useEffect(() => {
     if (isProviderRegionsError && providerRegions) {
@@ -118,7 +91,7 @@ const EditUniverseComponent: FC<EditUniverseProps & WithRouterProps> = ({
         t('providerRegionsLoadFailed', { keyPrefix: 'editUniverse.placement.infraProvider' })
       );
     }
-    // Report each failure once, not on every render that still has the stale regions.
+    // Report each failure once, not on every render that still has the last loaded regions.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isProviderRegionsError]);
 
@@ -143,7 +116,8 @@ const EditUniverseComponent: FC<EditUniverseProps & WithRouterProps> = ({
     [selectedTab, universeData, providerRegions, isK8OperatorEditBlocked, isProviderRegionsStale]
   );
 
-  if (isLoading || !universeData || isProviderLoading || !providerRegions) {
+  // Only before regions have ever loaded: later provider changes keep the last loaded set.
+  if (isLoading || !universeData || !providerRegions) {
     return <YBLoadingCircleIcon />;
   }
 

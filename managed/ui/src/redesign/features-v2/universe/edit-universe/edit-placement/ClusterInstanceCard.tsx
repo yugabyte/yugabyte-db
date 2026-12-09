@@ -21,7 +21,7 @@ import {
   getDedicatedTserverMasterDisplayCounts,
   getResilientType,
   useEditUniverseContext,
-  useIsUniverseEditActionDisabled,
+  useIsPlacementEditDisabled,
   withUniverseResource
 } from '../EditUniverseUtils';
 import { K8OperatorEditBlockedTooltip } from '../K8OperatorEditBlockedTooltip';
@@ -181,7 +181,7 @@ export const ClusterInstanceCard: FC<ClusterInstanceCardProps> = ({
 }) => {
   const { t } = useTranslation('translation', { keyPrefix: 'editUniverse.placement' });
   const { universeData } = useEditUniverseContext();
-  const isEditActionDisabled = useIsUniverseEditActionDisabled();
+  const isEditActionDisabled = useIsPlacementEditDisabled();
   const [showPreferredInfoModal, setShowPreferredInfoModal] = useState(false);
   if (!universeData) return null;
   const universeUUID = universeData.info?.universe_uuid;

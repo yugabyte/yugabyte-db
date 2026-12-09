@@ -12,7 +12,7 @@ import { RbacValidator } from '@app/redesign/features/rbac/common/RbacApiPermVal
 import { ApiPermissionMap } from '@app/redesign/features/rbac/ApiAndUserPermMapping';
 import {
   getProviderIcon,
-  useIsUniverseEditActionDisabled,
+  useIsPlacementEditDisabled,
   withUniverseResource
 } from '../EditUniverseUtils';
 import { K8OperatorEditBlockedTooltip } from '../K8OperatorEditBlockedTooltip';
@@ -70,7 +70,7 @@ export const PlacementActionsMenu: FC<PlacementActionsMenuProps> = ({
   onAddInfrastructureProviderClick
 }) => {
   const { t } = useTranslation('translation', { keyPrefix: 'editUniverse.placement' });
-  const isEditActionDisabled = useIsUniverseEditActionDisabled();
+  const isEditActionDisabled = useIsPlacementEditDisabled();
   const showAddReadReplica = !readReplicaAlreadyPresent;
   const showAddInfraProvider = !!onAddInfrastructureProviderClick;
   const hasMenuItems =
