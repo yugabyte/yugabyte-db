@@ -514,7 +514,8 @@ public class NodeAgentPoller {
       throw failUpgrade(
           String.format(
               "Unable to check for duplicate units of node agent %s - %s",
-              nodeAgent, e.getMessage()));
+              nodeAgent, e.getMessage()),
+          e);
     }
     if (response.code != 0) {
       throw failUpgrade(
@@ -548,8 +549,12 @@ public class NodeAgentPoller {
 
   // The poller does not read the result of its upgrade, so the error is logged too.
   private static IllegalStateException failUpgrade(String message) {
-    log.error(message);
-    return new IllegalStateException(message);
+    return failUpgrade(message, null);
+  }
+
+  private static IllegalStateException failUpgrade(String message, Throwable cause) {
+    log.error(message, cause);
+    return new IllegalStateException(message, cause);
   }
 
   @VisibleForTesting
