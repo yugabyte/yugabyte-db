@@ -49,7 +49,7 @@ You can use pg_duckdb to do the following:
 
 ### Import lake files
 
-Use `read_parquet()`, `read_csv()`, or `read_json()` inside a `CREATE TABLE AS` to load a lake file into a YugabyteDB table. Reference columns from the lake file with the `r['column']` syntax, where `r` is the alias for the function call.
+Use `read_parquet()`, `read_csv()`, or `read_json()` inside a `CREATE TABLE AS` to load a lake file into a YugabyteDB table. To reference columns from the lake file, use the `r['column']` syntax, where `r` is the alias for the function call.
 
 Import a Parquet file:
 
