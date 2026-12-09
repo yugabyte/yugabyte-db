@@ -89,10 +89,8 @@ func runListTasks(
 func checkNoPagedOnlyFlags(cmd *cobra.Command, version string) error {
 	for _, f := range pagedOnlyTaskFlags {
 		if cmd.Flags().Changed(f) {
-			return fmt.Errorf("--%s needs YugabyteDB Anywhere %s (stable) or %s (preview) "+
-				"or later; this YugabyteDB Anywhere is %s", f,
-				util.YBAAllowPagedTaskListMinStableVersion,
-				util.YBAAllowPagedTaskListMinPreviewVersion, version)
+			return fmt.Errorf("--%s needs YugabyteDB Anywhere %s or later; "+
+				"this YugabyteDB Anywhere is %s", f, pagedTaskListHelpVersion(), version)
 		}
 	}
 	return nil
@@ -362,9 +360,8 @@ func addPagedTaskFlags(cmd *cobra.Command) {
 		cmd.MarkFlagsMutuallyExclusive("uuid", f)
 	}
 	cmd.MarkFlagsMutuallyExclusive("universe-name", "target-uuid")
-	cmd.Long += " From YugabyteDB Anywhere " + util.YBAAllowPagedTaskListMinStableVersion +
-		" (stable) and " + util.YBAAllowPagedTaskListMinPreviewVersion + " (preview), " +
-		"the tasks are read in pages, and filters for status, type, target and time " +
+	cmd.Long += " From YugabyteDB Anywhere " + pagedTaskListHelpVersion() +
+		", the tasks are read in pages, and filters for status, type, target and time " +
 		"are available. Use --direction asc to list the oldest first."
 	cmd.Example += `
 
@@ -377,11 +374,15 @@ yba task list --status failure,aborted --completed-after 2026-11-22T00:00:00Z --
 yba task list --offset 200 --limit 100`
 }
 
+// pagedTaskListHelpVersion is the stable version without the build number, for help text
+func pagedTaskListHelpVersion() string {
+	return strings.SplitN(util.YBAAllowPagedTaskListMinStableVersion, "-", 2)[0]
+}
+
 func newPagedTaskFlags() *pflag.FlagSet {
 	flags := pflag.NewFlagSet("paged", pflag.ContinueOnError)
 	flags.SortFlags = false
-	paged := " Needs YugabyteDB Anywhere " + util.YBAAllowPagedTaskListMinStableVersion +
-		" (stable) or " + util.YBAAllowPagedTaskListMinPreviewVersion + " (preview)."
+	paged := " Needs YugabyteDB Anywhere " + pagedTaskListHelpVersion() + " or later."
 	flags.String("status", "",
 		"[Optional] Comma separated list of task statuses. Allowed values: "+
 			"created, initializing, running, success, failure, unknown, abort, aborted, paused."+
