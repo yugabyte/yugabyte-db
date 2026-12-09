@@ -570,15 +570,17 @@ public class InstanceType extends Model {
     @ApiModelProperty(value = "Architecture for the instance.")
     public Architecture arch;
 
-    // Empty when unknown, e.g. the cloud lookup failed or the instance type has no published limit.
+    // Null when not looked up yet or the lookup failed, so the backfill tries again. Empty when an
+    // AWS or Azure lookup found no published limits, or no region of the provider offers the type,
+    // so the backfill does not call the cloud again; a refresh of the instance types clears it.
     // AWS and Azure store one entry with no storage type. GCP limits also depend on the disk type,
     // so GCP stores one entry per storage type that has published limits for the instance, and
     // none for the rest.
     @ApiModelProperty(
         value =
             "Baseline disk limits of the instance. An entry with no storage type applies to every"
-                + " storage type.")
-    @JsonInclude(Include.NON_EMPTY)
+                + " storage type. Empty when the cloud publishes no limits for the instance type.")
+    @JsonInclude(Include.NON_NULL)
     public List<BaselineDiskLimit> baselineDiskLimits;
 
     public void setVolumeDetailsList(int volumeCount, int volumeSizeGB, VolumeType volumeType) {

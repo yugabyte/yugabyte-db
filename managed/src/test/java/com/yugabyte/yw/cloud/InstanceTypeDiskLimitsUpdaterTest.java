@@ -117,10 +117,11 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
     Provider provider = awsProviderWithRegions("us-west-2", "us-east-1");
     InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, details(null, null));
     InstanceType.upsert(provider.getUuid(), "m5.large", 2, 8.0, details(null, null));
-    // m5.large is offered in both regions without published limits; c5.large only in us-east-1.
-    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), eq("us-west-2"), any()))
+    List<String> regions = regionCodes(provider);
+    // m5.large is offered in both regions without published limits; c5.large only in the second.
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), eq(regions.get(0)), any()))
         .thenReturn(ImmutableMap.of("m5.large", new AWSCloudImpl.DiskLimits(null, null)));
-    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), eq("us-east-1"), any()))
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), eq(regions.get(1)), any()))
         .thenReturn(
             ImmutableMap.of(
                 "c5.large", new AWSCloudImpl.DiskLimits(81.25, 4000),
@@ -128,10 +129,54 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
 
     updater.backfillMissing(provider);
 
+    verify(mockAWSCloudImpl)
+        .getInstanceTypeDiskLimits(any(), eq(regions.get(1)), eq(ImmutableSet.of("c5.large")));
     assertEquals(
         Collections.singletonList(limits(null, 81.25, 4000)),
         load(provider, "c5.large").baselineDiskLimits);
+    // Offered without published limits, so it is marked as looked up.
+    assertEquals(Collections.emptyList(), load(provider, "m5.large").baselineDiskLimits);
+  }
+
+  @Test
+  public void testBackfillAwsContinuesPastFailedRegion() {
+    Provider provider = awsProviderWithRegions("us-west-2", "us-east-1");
+    InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, details(null, null));
+    InstanceType.upsert(provider.getUuid(), "m5.large", 2, 8.0, details(null, null));
+    List<String> regions = regionCodes(provider);
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), eq(regions.get(0)), any()))
+        .thenThrow(new RuntimeException("RequestLimitExceeded"));
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), eq(regions.get(1)), any()))
+        .thenReturn(ImmutableMap.of("c5.large", new AWSCloudImpl.DiskLimits(81.25, 4000)));
+
+    updater.backfillMissing(provider);
+
+    assertEquals(
+        Collections.singletonList(limits(null, 81.25, 4000)),
+        load(provider, "c5.large").baselineDiskLimits);
+    // The failed region may offer it, so it is not marked and the next backfill asks again.
     assertNull(load(provider, "m5.large").baselineDiskLimits);
+
+    updater.backfillMissing(provider);
+
+    verify(mockAWSCloudImpl)
+        .getInstanceTypeDiskLimits(any(), eq(regions.get(1)), eq(ImmutableSet.of("m5.large")));
+  }
+
+  @Test
+  public void testBackfillAwsMarksTypesNoRegionOffers() {
+    Provider provider = awsProviderWithRegions("us-west-2");
+    InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, details(null, null));
+    InstanceType.upsert(provider.getUuid(), "m5.large", 2, 8.0, details(null, null));
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), eq("us-west-2"), any()))
+        .thenReturn(ImmutableMap.of("c5.large", new AWSCloudImpl.DiskLimits(81.25, 4000)));
+
+    updater.backfillMissing(provider);
+    // A new updater, as after a YBA restart, does not ask the cloud about the marked type again.
+    newUpdater(mock(AZUCloudImpl.class)).backfillMissing(provider);
+
+    verify(mockAWSCloudImpl, times(1)).getInstanceTypeDiskLimits(any(), any(), any());
+    assertEquals(Collections.emptyList(), load(provider, "m5.large").baselineDiskLimits);
   }
 
   @Test
@@ -178,6 +223,7 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
     Provider provider = ModelFactory.gcpProvider(customer);
     InstanceType.upsert(provider.getUuid(), "n2-standard-8", 8, 32.0, details(null, null));
     InstanceType.upsert(provider.getUuid(), "c4-standard-8", 8, 30.0, details(null, null));
+    InstanceType.upsert(provider.getUuid(), "e2-micro", 2, 1.0, details(null, null));
 
     updater.backfillMissing(provider);
 
@@ -187,6 +233,8 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
     assertEquals(
         GCPDiskLimits.getBaselineDiskLimits("c4-standard-8", 8),
         load(provider, "c4-standard-8").baselineDiskLimits);
+    // No published limits on GCP keeps null rather than an empty marker.
+    assertNull(load(provider, "e2-micro").baselineDiskLimits);
     verify(mockAWSCloudImpl, never()).getInstanceTypeDiskLimits(any(), any(), any());
   }
 
@@ -220,10 +268,9 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
     return Provider.getOrBadRequest(provider.getUuid());
   }
 
-  private List<String> validRegionCodes(Provider provider) {
-    return Region.fetchValidRegions(customer.getUuid(), provider.getUuid(), 0).stream()
-        .map(Region::getCode)
-        .collect(Collectors.toList());
+  // In the order the updater visits them for this provider object.
+  private static List<String> regionCodes(Provider provider) {
+    return provider.getRegions().stream().map(Region::getCode).collect(Collectors.toList());
   }
 
   @Test
@@ -232,7 +279,7 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
     InstanceType.upsert(provider.getUuid(), "Standard_D4s_v3", 4, 16.0, details(null, null));
     InstanceType.upsert(provider.getUuid(), "Standard_E4s_v3", 4, 32.0, details(null, null));
     InstanceType.upsert(provider.getUuid(), "Standard_D8s_v3", 8, 32.0, details(200.0, 12800));
-    List<String> regions = validRegionCodes(provider);
+    List<String> regions = regionCodes(provider);
     AZUCloudImpl azuCloudImpl = mock(AZUCloudImpl.class);
     // The first region does not offer Standard_E4s_v3.
     when(azuCloudImpl.getInstanceTypeDiskLimits(any(), eq(regions.get(0)), any()))
@@ -267,7 +314,7 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
   public void testBackfillAzureStopsOnceAllSizesAreFilled() {
     Provider provider = azuProviderWithRegions("westus2", "eastus");
     InstanceType.upsert(provider.getUuid(), "Standard_D4s_v3", 4, 16.0, details(null, null));
-    List<String> regions = validRegionCodes(provider);
+    List<String> regions = regionCodes(provider);
     AZUCloudImpl azuCloudImpl = mock(AZUCloudImpl.class);
     when(azuCloudImpl.getInstanceTypeDiskLimits(any(), eq(regions.get(0)), any()))
         .thenReturn(ImmutableMap.of("Standard_D4s_v3", limits(null, 100.663296, 6400)));
@@ -298,6 +345,42 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
     verify(azuCloudImpl, times(2)).getInstanceTypeDiskLimits(any(), any(), any());
     assertNull(load(provider, "Standard_D4s_v3").baselineDiskLimits);
     verify(mockCloudQueryHelper, never()).getInstanceTypes(any(), anyString());
+  }
+
+  @Test
+  public void testBackfillAzureContinuesPastFailedRegion() {
+    Provider provider = azuProviderWithRegions("westus2", "eastus");
+    InstanceType.upsert(provider.getUuid(), "Standard_D4s_v3", 4, 16.0, details(null, null));
+    InstanceType.upsert(provider.getUuid(), "Standard_E4s_v3", 4, 32.0, details(null, null));
+    List<String> regions = regionCodes(provider);
+    AZUCloudImpl azuCloudImpl = mock(AZUCloudImpl.class);
+    when(azuCloudImpl.getInstanceTypeDiskLimits(any(), eq(regions.get(0)), any()))
+        .thenThrow(new RuntimeException("SKU listing failed"));
+    when(azuCloudImpl.getInstanceTypeDiskLimits(any(), eq(regions.get(1)), any()))
+        .thenReturn(ImmutableMap.of("Standard_D4s_v3", limits(null, 100.663296, 6400)));
+
+    newUpdater(azuCloudImpl).backfillMissing(provider);
+
+    assertEquals(
+        Collections.singletonList(limits(null, 100.663296, 6400)),
+        load(provider, "Standard_D4s_v3").baselineDiskLimits);
+    assertNull(load(provider, "Standard_E4s_v3").baselineDiskLimits);
+  }
+
+  @Test
+  public void testBackfillAzureMarksSizesWithoutLimits() {
+    Provider provider = azuProviderWithRegions("westus2");
+    InstanceType.upsert(provider.getUuid(), "Standard_D4s_v3", 4, 16.0, details(null, null));
+    InstanceType.upsert(provider.getUuid(), "Standard_B2s", 2, 4.0, details(null, null));
+    AZUCloudImpl azuCloudImpl = mock(AZUCloudImpl.class);
+    when(azuCloudImpl.getInstanceTypeDiskLimits(any(), any(), any()))
+        .thenReturn(ImmutableMap.of("Standard_D4s_v3", limits(null, 100.663296, 6400)));
+
+    newUpdater(azuCloudImpl).backfillMissing(provider);
+    newUpdater(azuCloudImpl).backfillMissing(provider);
+
+    verify(azuCloudImpl, times(1)).getInstanceTypeDiskLimits(any(), any(), any());
+    assertEquals(Collections.emptyList(), load(provider, "Standard_B2s").baselineDiskLimits);
   }
 
   @Test

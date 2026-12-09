@@ -16,7 +16,6 @@ import com.yugabyte.yw.models.InstanceType.InstanceTypeDetails;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -30,7 +29,6 @@ import java.util.stream.Collectors;
 import javax.inject.Inject;
 import javax.inject.Singleton;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.commons.collections4.CollectionUtils;
 
 /**
  * Fetches baseline disk limits of instance types and saves them. The update and backfill methods
@@ -47,8 +45,8 @@ public class InstanceTypeDiskLimitsUpdater {
   // One thread, so backfills for several providers do not hit the cloud APIs at the same time.
   private final ExecutorService executor;
 
-  // Providers whose backfill finished. A failed cloud call is not recorded, so the next universe
-  // creation tries again. A type with no published limits still counts as finished.
+  // Providers whose backfill finished. A backfill that failed in any region is not recorded, so the
+  // next universe creation tries again for the types still missing limits.
   private final Set<UUID> backfillAttempted = ConcurrentHashMap.newKeySet();
 
   // Providers with a backfill waiting or running, so a burst of creates queues only one.
@@ -141,8 +139,9 @@ public class InstanceTypeDiskLimitsUpdater {
   }
 
   /**
-   * Fills in limits for the provider's instance types that have none yet. A finished attempt runs
-   * once per provider per process. A failed cloud call is retried on the next universe creation.
+   * Fills in limits for the provider's instance types that have not been looked up yet. A finished
+   * attempt runs once per provider per process. A failed one is retried on the next universe
+   * creation.
    */
   @VisibleForTesting
   void backfillMissing(Provider provider) {
@@ -150,22 +149,9 @@ public class InstanceTypeDiskLimitsUpdater {
       return;
     }
     try {
-      boolean allowUnsupported =
-          confGetter.getConfForScope(provider, ProviderConfKeys.allowUnsupportedInstances);
-      List<InstanceType> missing =
-          InstanceType.findByProvider(provider, confGetter, allowUnsupported).stream()
-              .filter(InstanceTypeDiskLimitsUpdater::hasNoLimits)
-              .collect(Collectors.toList());
-      if (!missing.isEmpty()) {
-        if (CloudType.gcp.toString().equals(provider.getCode())) {
-          saveGcpLimits(missing);
-        } else if (CloudType.aws.toString().equals(provider.getCode())) {
-          saveAwsLimits(provider, missing);
-        } else if (CloudType.azu.toString().equals(provider.getCode())) {
-          saveAzureLimits(provider, missing);
-        }
+      if (fillMissing(provider)) {
+        backfillAttempted.add(provider.getUuid());
       }
-      backfillAttempted.add(provider.getUuid());
     } catch (Exception e) {
       log.warn(
           "Failed to backfill disk limits of instance types for provider {}",
@@ -174,9 +160,30 @@ public class InstanceTypeDiskLimitsUpdater {
     }
   }
 
-  private static boolean hasNoLimits(InstanceType instanceType) {
+  /** Returns false if the lookup failed in a region, so some types may still lack limits. */
+  private boolean fillMissing(Provider provider) {
+    boolean allowUnsupported =
+        confGetter.getConfForScope(provider, ProviderConfKeys.allowUnsupportedInstances);
+    List<InstanceType> missing =
+        InstanceType.findByProvider(provider, confGetter, allowUnsupported).stream()
+            .filter(InstanceTypeDiskLimitsUpdater::notLookedUp)
+            .collect(Collectors.toList());
+    if (missing.isEmpty()) {
+      return true;
+    }
+    if (CloudType.gcp.toString().equals(provider.getCode())) {
+      saveGcpLimits(missing);
+    } else if (CloudType.aws.toString().equals(provider.getCode())) {
+      return saveAwsLimits(provider, missing);
+    } else if (CloudType.azu.toString().equals(provider.getCode())) {
+      return saveAzureLimits(provider, missing);
+    }
+    return true;
+  }
+
+  private static boolean notLookedUp(InstanceType instanceType) {
     InstanceTypeDetails details = instanceType.getInstanceTypeDetails();
-    return details != null && CollectionUtils.isEmpty(details.baselineDiskLimits);
+    return details != null && details.baselineDiskLimits == null;
   }
 
   private static void saveLimits(
@@ -190,36 +197,59 @@ public class InstanceTypeDiskLimitsUpdater {
     }
   }
 
-  private void saveAwsLimits(Provider provider, List<InstanceType> instanceTypes) {
-    Map<String, InstanceType> remaining = new HashMap<>();
-    for (InstanceType instanceType : instanceTypes) {
-      if (instanceType.getInstanceTypeDetails() != null) {
-        remaining.put(instanceType.getInstanceTypeCode(), instanceType);
-      }
+  /** Returns false if the lookup failed in a region, so some types may still lack limits. */
+  private boolean saveAwsLimits(Provider provider, List<InstanceType> instanceTypes) {
+    if (provider.getRegions().isEmpty()) {
+      return true;
     }
-    if (remaining.isEmpty()) {
-      return;
-    }
+    Set<String> remaining =
+        instanceTypes.stream()
+            .filter(instanceType -> instanceType.getInstanceTypeDetails() != null)
+            .map(InstanceType::getInstanceTypeCode)
+            .collect(Collectors.toCollection(HashSet::new));
+    boolean regionFailed = false;
     // Limits do not vary by region. Later regions only cover types the earlier ones lack.
     for (Region region : provider.getRegions()) {
       if (remaining.isEmpty()) {
         break;
       }
-      Map<String, AWSCloudImpl.DiskLimits> limits =
-          awsCloudImpl.getInstanceTypeDiskLimits(
-              provider, region.getCode(), new HashSet<>(remaining.keySet()));
+      Map<String, AWSCloudImpl.DiskLimits> limits;
+      try {
+        limits =
+            awsCloudImpl.getInstanceTypeDiskLimits(
+                provider, region.getCode(), new HashSet<>(remaining));
+      } catch (Exception e) {
+        log.warn(
+            "Failed to fetch disk limits of instance types for provider {} in region {}",
+            provider.getUuid(),
+            region.getCode(),
+            e);
+        regionFailed = true;
+        continue;
+      }
       for (Map.Entry<String, AWSCloudImpl.DiskLimits> entry : limits.entrySet()) {
-        InstanceType instanceType = remaining.remove(entry.getKey());
-        if (instanceType == null || entry.getValue().isEmpty()) {
+        if (!remaining.remove(entry.getKey())) {
           continue;
         }
         AWSCloudImpl.DiskLimits diskLimits = entry.getValue();
-        BaselineDiskLimit baseline = new BaselineDiskLimit();
-        baseline.throughputMBps = diskLimits.getThroughputMBps();
-        baseline.iops = diskLimits.getIops();
-        saveLimits(provider.getUuid(), entry.getKey(), Collections.singletonList(baseline));
+        // A type the region offers without published limits gets an empty list.
+        List<BaselineDiskLimit> baselineLimits = Collections.emptyList();
+        if (!diskLimits.isEmpty()) {
+          BaselineDiskLimit baseline = new BaselineDiskLimit();
+          baseline.throughputMBps = diskLimits.getThroughputMBps();
+          baseline.iops = diskLimits.getIops();
+          baselineLimits = Collections.singletonList(baseline);
+        }
+        saveLimits(provider.getUuid(), entry.getKey(), baselineLimits);
       }
     }
+
+    if (!regionFailed) {
+      for (String code : remaining) {
+        saveLimits(provider.getUuid(), code, Collections.emptyList());
+      }
+    }
+    return !regionFailed;
   }
 
   private void saveGcpLimits(List<InstanceType> instanceTypes) {
@@ -238,32 +268,49 @@ public class InstanceTypeDiskLimitsUpdater {
     }
   }
 
-  private void saveAzureLimits(Provider provider, List<InstanceType> instanceTypes) {
-    Map<String, InstanceType> remaining = new HashMap<>();
-    for (InstanceType instanceType : instanceTypes) {
-      if (instanceType.getInstanceTypeDetails() != null) {
-        remaining.put(instanceType.getInstanceTypeCode(), instanceType);
-      }
+  /** Returns false if the lookup failed in a region, so some sizes may still lack limits. */
+  private boolean saveAzureLimits(Provider provider, List<InstanceType> instanceTypes) {
+    if (provider.getRegions().isEmpty()) {
+      return true;
     }
-    if (remaining.isEmpty()) {
-      return;
-    }
-    // Disk caps do not vary by region, but a region may not offer every size. Later regions only
-    // cover sizes the earlier ones lack.
-    for (Region region :
-        Region.fetchValidRegions(provider.getCustomerUUID(), provider.getUuid(), 0)) {
+    Set<String> remaining =
+        instanceTypes.stream()
+            .filter(instanceType -> instanceType.getInstanceTypeDetails() != null)
+            .map(InstanceType::getInstanceTypeCode)
+            .collect(Collectors.toCollection(HashSet::new));
+    boolean regionFailed = false;
+    // Later regions only cover sizes the earlier ones lack.
+    for (Region region : provider.getRegions()) {
       if (remaining.isEmpty()) {
         break;
       }
-      Map<String, BaselineDiskLimit> limits =
-          azuCloudImpl.getInstanceTypeDiskLimits(
-              provider, region.getCode(), new HashSet<>(remaining.keySet()));
+      Map<String, BaselineDiskLimit> limits;
+      try {
+        limits =
+            azuCloudImpl.getInstanceTypeDiskLimits(
+                provider, region.getCode(), new HashSet<>(remaining));
+      } catch (Exception e) {
+        log.warn(
+            "Failed to fetch disk limits of instance types for provider {} in region {}",
+            provider.getUuid(),
+            region.getCode(),
+            e);
+        regionFailed = true;
+        continue;
+      }
       for (Map.Entry<String, BaselineDiskLimit> entry : limits.entrySet()) {
-        if (remaining.remove(entry.getKey()) != null) {
+        if (remaining.remove(entry.getKey())) {
           saveLimits(
               provider.getUuid(), entry.getKey(), Collections.singletonList(entry.getValue()));
         }
       }
     }
+
+    if (!regionFailed) {
+      for (String code : remaining) {
+        saveLimits(provider.getUuid(), code, Collections.emptyList());
+      }
+    }
+    return !regionFailed;
   }
 }
