@@ -228,10 +228,10 @@ Status YsqlLeasePoller::Poll() {
   }
   auto status = ResponseStatus(resp);
   if (!status.ok() && resp.error().code() == master::MasterErrorPB::NOT_THE_LEADER &&
-      !status.IsLeaderNotReadyToServe() && !status.IsServiceUnavailable()) {
-    // The master is not, or may no longer be, the leader. A leader that is not ready yet (still
-    // loading or restoring its catalog) answers NOT_THE_LEADER as well, with LeaderNotReadyToServe
-    // or ServiceUnavailable; the master's contract for those is to retry on the same server.
+      !status.IsLeaderNotReadyToServe()) {
+    // The master is not, or may no longer be, the leader. Only LeaderNotReadyToServe comes with the
+    // master's contract to retry on the same server: ServiceUnavailable also covers a master whose
+    // catalog manager is not running, which need not be the leader.
     proxy_.reset();
   }
   RETURN_NOT_OK(status);
