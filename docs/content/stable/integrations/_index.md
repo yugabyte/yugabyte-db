@@ -80,7 +80,7 @@ Version refers to the latest tested version of the integration.
 | Arctype         |         | Full    | [Arctype](tools/arctype/) |
 | DataGrip        | 2023.2.2 | Full   |  |
 | DBeaver         | 23.2.2  | Full    | [DBeaver](tools/dbeaver-ysql/) |
-| DBine           |         | Full    | [DBine](tools/dbine/) |
+| DBine           |         | Community | [DBine](tools/dbine/) |
 | DbSchema        |         | Full    | [DbSchema](tools/dbschema/) |
 | LibreDB Studio  |         | Community | [LibreDB Studio](tools/libredb-studio/) |
 | Metabase        |         | Full    | [Metabase](tools/metabase/) |

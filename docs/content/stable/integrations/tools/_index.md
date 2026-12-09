@@ -42,13 +42,6 @@ Because YugabyteDB is compatible with PostgreSQL and Cassandra, you can use thir
   </li>
 
   <li>
-    <a href="dbine/">
-      <img src="/images/develop/tools/dbine/dbine-icon.png">
-      DBine
-    </a>
-  </li>
-
-  <li>
     <a href="dbschema/">
       <img src="/images/develop/tools/dbschema/dbschema-icon.png">
       DbSchema
@@ -92,6 +85,13 @@ The following integration guides were contributed by members of the YugabyteDB c
 {{< /note >}}
 
 <ul class="nav yb-pills">
+
+  <li>
+    <a href="dbine/">
+      <img src="/images/develop/tools/dbine/dbine-icon.png">
+      DBine
+    </a>
+  </li>
 
   <li>
     <a href="libredb-studio/">

@@ -8,8 +8,12 @@ menu:
     identifier: dbine
     parent: tools
     weight: 55
+tags:
+  feature: community
 type: docs
 ---
+
+{{< readfile "/stable/integrations/tools/include-community-note.md" >}}
 
 [DBine](https://dbine.com) is a free, open source (Apache 2.0 licensed) desktop database manager for Windows, macOS, and Linux, which works with 130+ databases and cloud services in the same window. DBine has a YugabyteDB connection type that connects to YugabyteDB YSQL using the PostgreSQL wire protocol.
 
