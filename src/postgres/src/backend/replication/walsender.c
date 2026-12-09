@@ -1909,8 +1909,7 @@ StartLogicalReplication(StartReplicationCmd *cmd)
 		 * Decoding starts a transaction at each BEGIN record and aborts it at
 		 * the matching COMMIT record. If the client ended the stream in
 		 * between, abort it here, or the next command on this connection fails
-		 * to start its own. START_REPLICATION cannot run in a transaction
-		 * block, so an open transaction can only be decoding's.
+		 * to start its own.
 		 */
 		if (IsTransactionState())
 			AbortCurrentTransaction();
