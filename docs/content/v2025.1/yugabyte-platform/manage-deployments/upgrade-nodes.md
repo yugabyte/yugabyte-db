@@ -83,7 +83,7 @@ For each node in the universe, use the following general procedure:
 
 1. If you replaced the boot disk, do the following:
 
-    - Re-provision the node by following the steps in [Automatically provision on-premises nodes](../../prepare/server-nodes-software/software-on-prem/).
+    - Re-provision the node by following [Automatic provisioning without privileged access](../../prepare/server-nodes-software/software-on-prem/).
 
     - Reinstall YugabyteDB on the node using the following API command:
 

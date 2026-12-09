@@ -26,6 +26,6 @@ Before you can deploy universes using YugabyteDB Anywhere, you must create a pro
 
 | To&nbsp;Deploy&nbsp;universes&nbsp;to | Create&nbsp;provider | Description |
 | :--- | :--- | :--- |
-| Private cloud<br>Bare metal, racks<br>Cloud provider (limited SSH permissions) | [On-premises](on-premises/) | Deploy universes to your own infrastructure, or to cloud providers where (due to security policies or other restrictions) you can't provide YBA with cloud permissions or SSH access to cloud VMs.<br>Provides maximum flexibility. |
+| Private cloud<br>Bare metal, racks<br>Cloud provider (you create the VMs) | [On-premises](on-premises/) | Deploy universes to your own infrastructure, or to cloud providers where you create the VMs yourself.<br>Give YBA SSH access and it provisions the nodes, or prepare the nodes with the provisioning script and leave SSH unset. Refer to [On-premises provisioning](../prepare/server-nodes-software/software-on-prem-legacy/). |
 | Cloud provider (full SSH permissions) | [AWS](aws/)<br>[GCP](gcp/)<br>[Azure](azure/) | Deploy universes to cloud providers with full automation.<br>Provides maximum automation. |
 | Kubernetes | [Kubernetes](kubernetes/)<br>[VMware Tanzu](vmware-tanzu/)<br>[OpenShift](openshift/) | Deploy universes on Kubernetes. |

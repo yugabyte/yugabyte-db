@@ -132,6 +132,7 @@ DECLARE_int64(rocksdb_compact_flush_rate_limit_bytes_per_sec);
 DECLARE_string(fs_data_dirs);
 DECLARE_string(use_private_ip);
 DECLARE_bool(TEST_enable_ysql_operation_lease_expiry_check);
+DECLARE_bool(ysql_lease_reject_stale_ops);
 DECLARE_string(pgsql_proxy_bind_address);
 DECLARE_uint64(TEST_pg_auth_key);
 
@@ -255,6 +256,10 @@ Status MiniCluster::StartAsync(
   // pg process. The background ysql lease checker can call a method on a null pointer. This is only
   // an issue in the test harness so we disable the tserver's ysql op lease check for miniclusters.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_ysql_operation_lease_expiry_check) = false;
+  // Only tservers that run postgres start a YSQL lease refresher, and miniclusters usually run
+  // postgres on one tserver only. The others never hold a live lease, so they would refuse every
+  // YSQL op on the tablets they lead.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_lease_reject_stale_ops) = false;
 
   // This dictates the RF of newly created tables.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_replication_factor) = options_.num_tablet_servers >= 3 ? 3 : 1;

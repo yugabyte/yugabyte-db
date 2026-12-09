@@ -5005,6 +5005,17 @@
   assign_hook => 'yb_assign_origination_time_override',
 },
 
+{ name => 'yb_otel_log_throttle_interval_secs', type => 'int', context => 'PGC_SIGHUP', group => 'LOGGING_WHAT',
+  short_desc => 'Minimum interval in seconds between two logs of the same OpenTelemetry dropped-span or export-failure message from one backend.',
+  long_desc => 'Set through the ysql_yb_otel_log_throttle_interval_secs yb-tserver flag. 0 disables throttling.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_otel_log_throttle_interval_secs',
+  boot_val => '10',
+  min => '0',
+  max => 'INT_MAX',
+  assign_hook => 'assign_yb_otel_log_throttle_interval_secs',
+},
+
 { name => 'yb_parallel_range_rows', type => 'int', context => 'PGC_USERSET', group => 'QUERY_TUNING_OTHER',
   short_desc => 'The number of rows to plan per parallel worker',
   flags => 'GUC_EXPLAIN',

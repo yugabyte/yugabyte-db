@@ -7681,7 +7681,7 @@ check_yb_xcluster_consistency_level(char **newval, void **extra, GucSource sourc
 	else
 		return false;
 
-	*extra = malloc(sizeof(int));
+	*extra = guc_malloc(LOG, sizeof(int));
 	if (!*extra)
 		return false;
 	*((int *) *extra) = newConsistency;

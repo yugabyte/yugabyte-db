@@ -2156,6 +2156,52 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
   }
 
   @Test
+  public void testExpandDiskSizeKeepsStoredGFlags() {
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+    Universe u = createUniverse(customer.getId());
+    setupDiskUpdateTest(100, "c4.xlarge", PublicCloudConstants.StorageType.GP2, u);
+    SpecificGFlags stored =
+        SpecificGFlags.construct(Map.of("master-flag", "1"), Map.of("tserver-flag", "2"));
+    u =
+        Universe.saveDetails(
+            u.getUniverseUUID(),
+            univ ->
+                univ.getUniverseDetails().getPrimaryCluster().userIntent.specificGFlags =
+                    stored.clone());
+
+    UniverseDefinitionTaskParams request =
+        Json.fromJson(Json.toJson(u.getUniverseDetails()), UniverseDefinitionTaskParams.class);
+    UserIntent requestIntent = request.getPrimaryCluster().userIntent;
+    requestIntent.specificGFlags =
+        SpecificGFlags.construct(Map.of("master-flag", "1"), Map.of("tserver-flag", "3"));
+    requestIntent.tserverGFlags = new HashMap<>(Map.of("tserver-flag", "3"));
+    ObjectNode bodyJson = (ObjectNode) Json.toJson(request);
+    bodyJson.put("size", 150);
+
+    String url =
+        "/api/customers/"
+            + customer.getUuid()
+            + "/universes/"
+            + u.getUniverseUUID()
+            + "/disk_update";
+    Result result = doRequestWithAuthTokenAndBody("POST", url, authToken, bodyJson);
+    assertOk(result);
+    ArgumentCaptor<UniverseDefinitionTaskParams> argCaptor =
+        ArgumentCaptor.forClass(UniverseDefinitionTaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.UpdateDiskSize), argCaptor.capture());
+    UserIntent submitted = argCaptor.getValue().getPrimaryCluster().userIntent;
+    UserIntent storedIntent =
+        Universe.getOrBadRequest(u.getUniverseUUID())
+            .getUniverseDetails()
+            .getPrimaryCluster()
+            .userIntent;
+    assertEquals(stored, submitted.specificGFlags);
+    assertEquals(storedIntent.tserverGFlags, submitted.tserverGFlags);
+  }
+
+  @Test
   public void testGetUpdateOptionsCreate() throws IOException {
     testGetAvailableOptions(x -> {}, CREATE, UniverseDefinitionTaskParams.UpdateOptions.UPDATE);
   }
