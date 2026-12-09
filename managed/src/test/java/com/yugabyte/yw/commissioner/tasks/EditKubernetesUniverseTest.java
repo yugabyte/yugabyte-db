@@ -4709,10 +4709,13 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     assertTrue(describeFailure(taskInfo), describeFailure(taskInfo).contains("stop after"));
     Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
     String masterC = universe.getNode("yb-master-0_az-3").cloudInfo.private_ip;
+    String masterD = universe.getNode("yb-master-0_az-4").cloudInfo.private_ip;
     assertTrue(events.toString(), events.contains("REMOVE " + masterC));
-    assertTrue(
-        events.toString(),
-        events.stream().filter(e -> e.startsWith("SET")).noneMatch(e -> e.contains("headless.")));
+    List<String> pushes =
+        events.stream().filter(e -> e.startsWith("SET")).collect(Collectors.toList());
+    // The pushed value lists host:port, while the push target appears as a bare host.
+    assertTrue(events.toString(), pushes.stream().anyMatch(e -> e.contains(masterD + ":")));
+    assertTrue(events.toString(), pushes.stream().noneMatch(e -> e.contains("headless.")));
   }
 
   /**
