@@ -935,8 +935,10 @@ public class TestRelcacheUpdate extends BasePgSQLTest {
     // the rate is the cost of creating a backend and preloading a catalog into it, and that turns
     // on how fast the cores are rather than how many there are: 16/s ran away on a 4-core VM
     // while 20/s held steady on a 10-core laptop. Saturating a particular leader needs a rate
-    // tuned to that machine, which is what the override is for.
-    final int connectRate = intFromEnv("YB_STRESS_CONNECT_RATE", isSanitizerBuild ? 1 : 4);
+    // tuned to that machine, which is what the override is for. 4/s is calibrated on release: a
+    // non-release build pays several times as much per connection, and fastdebug falls behind 4/s
+    // without the bound ever engaging, so the ceiling would measure the build, not the leader.
+    final int connectRate = intFromEnv("YB_STRESS_CONNECT_RATE", BuildTypeUtil.isRelease() ? 4 : 1);
     // Connections that establish promptly leave about connectRate of them alive at once, so this
     // sits well above that: high enough that a slow machine does not reach it in the ordinary
     // course, low enough that a genuine pile-up does long before memory runs out. At the tens of
