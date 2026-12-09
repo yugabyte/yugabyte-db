@@ -36,9 +36,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -53,6 +55,7 @@ import org.yb.Type;
 import org.yb.YBTestRunner;
 import org.yb.tserver.TserverTypes.TabletServerErrorPB;
 import org.yb.util.Pair;
+import org.yb.util.ServerInfo;
 import org.yb.util.Timeouts;
 import org.yb.minicluster.MiniYBClusterParameters;
 import static org.yb.AssertionWrappers.assertEquals;
@@ -60,6 +63,7 @@ import static org.yb.AssertionWrappers.assertFalse;
 import static org.yb.AssertionWrappers.assertNotEquals;
 import static org.yb.AssertionWrappers.assertNotNull;
 import static org.yb.AssertionWrappers.assertTrue;
+import static org.yb.AssertionWrappers.fail;
 
 @RunWith(value=YBTestRunner.class)
 public class TestYBClient extends BaseYBClientTest {
@@ -626,5 +630,70 @@ public class TestYBClient extends BaseYBClientTest {
     status = syncClient.isEncryptionEnabled();
     assertTrue(status.getFirst());
     assertEquals(status.getSecond(), keyId2);
+  }
+
+  /**
+   * Test that the master removes a tablet server only once it is blacklisted, holds no tablets and
+   * is no longer live, and that ListTabletServers reports every address it registered.
+   */
+  @Test(timeout = 600000)
+  public void testRemoveTabletServer() throws Exception {
+    LOG.info("Starting testRemoveTabletServer");
+    for (HostAndPort master : miniCluster.getMasters().keySet()) {
+      assertTrue(syncClient.setFlag(master, "tserver_unresponsive_timeout_ms", "10000"));
+    }
+    Set<HostAndPort> before = new HashSet<>(miniCluster.getTabletServers().keySet());
+    miniCluster.startTServer(new HashMap<>());
+    assertTrue(miniCluster.waitForTabletServers(NUM_TABLET_SERVERS + 1));
+    HostAndPort target = null;
+    for (HostAndPort hp : miniCluster.getTabletServers().keySet()) {
+      if (!before.contains(hp)) {
+        target = hp;
+      }
+    }
+    assertNotNull(target);
+
+    String uuid = null;
+    for (ServerInfo server : syncClient.listTabletServers().getTabletServersList()) {
+      assertTrue(server.getRegisteredHosts().contains(server.getHost()));
+      if (server.getRegisteredHosts().contains(target.getHost())
+          && server.getPort() == target.getPort()) {
+        uuid = server.getUuid();
+      }
+    }
+    assertNotNull(uuid);
+
+    List<HostPortPB> hosts = new ArrayList<>();
+    hosts.add(HostPortPB.newBuilder().setHost(target.getHost()).setPort(target.getPort()).build());
+    new ModifyMasterClusterConfigBlacklist(syncClient, hosts, true /* isAdd */).doCall();
+    TestUtils.waitFor(() -> {
+      GetLoadMovePercentResponse resp = syncClient.getLoadMoveCompletion();
+      return resp.getPercentCompleted() >= 100 && resp.getRemaining() == 0;
+    }, Timeouts.adjustTimeoutSecForBuildType(120000));
+
+    try {
+      syncClient.removeTabletServer(uuid);
+      fail("The master removed a live tablet server");
+    } catch (MasterErrorException e) {
+      assertTrue(e.getMessage(), e.getMessage().contains("because it is live"));
+    }
+
+    miniCluster.killTabletServerOnHostPort(target);
+    // The master refuses until the tablet server has missed heartbeats for
+    // tserver_unresponsive_timeout_ms, and then while it may still hold an xCluster lease.
+    final String removedUuid = uuid;
+    TestUtils.waitFor(() -> {
+      try {
+        syncClient.removeTabletServer(removedUuid);
+        return true;
+      } catch (MasterErrorException e) {
+        LOG.info("Not removed yet: " + e.getMessage());
+        return false;
+      }
+    }, Timeouts.adjustTimeoutSecForBuildType(300000), 5000);
+
+    for (ServerInfo server : syncClient.listTabletServers().getTabletServersList()) {
+      assertNotEquals(removedUuid, server.getUuid());
+    }
   }
 }
