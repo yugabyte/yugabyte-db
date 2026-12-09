@@ -587,7 +587,6 @@ public class PerfAdvisorService {
             .setId(universe.getUniverseUUID())
             .setCustomerId(paCollector.getCustomerUUID())
             .setMetricsExportToPrometheusEnabled(mode.isMetricsExportToPrometheusEnabled())
-            .setAdvancedMetricsCollectionEnabled(mode.isAdvancedMetricsCollectionEnabled())
             .setCollectionMode(mode.getCollectionMode())
             .setExportConfigIds(mode.requiresExportConfig() ? exportConfigIds : null)
             .setActiveTableMetricsEnabled(
