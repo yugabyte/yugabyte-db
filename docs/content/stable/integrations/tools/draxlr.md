@@ -30,7 +30,7 @@ Draxlr runs in the cloud, so your cluster must accept connections from Draxlr's 
 
 A cluster that listens only on `localhost` is not reachable from Draxlr.
 
-Draxlr only runs read queries, so connect with a read-only database user rather than an administrator.
+Draxlr needs only read access, so connect with a read-only database user rather than an administrator.
 
 ## Create a connection
 
