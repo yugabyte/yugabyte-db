@@ -1113,7 +1113,8 @@ Status TabletPeer::EnterQuiescentMode(const OpId& op_id) {
   RETURN_NOT_OK(tablet->Flush(
       FlushMode::kSync, FlushFlags::kAllDbs, rocksdb::FlushReason::kIdle));
   const auto earliest_needed_index = VERIFY_RESULT(tablet->EarliestNeededLogIndex(
-      op_id, [](const std::string&, int64_t, const std::string&) {}));
+      op_id, [](const std::string&, int64_t, const std::string&) {},
+      [this](int64_t index) { return log_->OnDiskSizeRetainedFor(index); }));
   if (earliest_needed_index != std::numeric_limits<int64_t>::max()) {
     return STATUS_FORMAT(TryAgain, "Storage needs log from $0", earliest_needed_index);
   }
@@ -1389,7 +1390,9 @@ Result<log::MinRetainLogIndexInfo> TabletPeer::GetEarliestNeededLogIndex(
   if (tablet_->table_type() != TableType::TRANSACTION_STATUS_TABLE_TYPE) {
     min_index = std::min(
         min_index,
-        VERIFY_RESULT(tablet_->EarliestNeededLogIndex(latest_log_entry_op_id, AddIndexFactor)));
+        VERIFY_RESULT(tablet_->EarliestNeededLogIndex(
+            latest_log_entry_op_id, AddIndexFactor,
+            [this](int64_t index) { return log_->OnDiskSizeRetainedFor(index); })));
   }
 
   if (meta_->IsLazySuperblockFlushEnabled()) {
