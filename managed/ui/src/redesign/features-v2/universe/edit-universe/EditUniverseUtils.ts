@@ -80,7 +80,7 @@ export const getProviderIcon = (providerCode?: string) => {
 };
 
 export const isKubernetesCluster = (cluster?: ClusterSpec): boolean =>
-  cluster?.placement_spec?.cloud_list?.[0]?.code === CloudType.kubernetes;
+  (cluster?.placement_spec?.cloud_list ?? []).some((cloud) => cloud.code === CloudType.kubernetes);
 
 export const isKubernetesUniverse = (universeData: Universe): boolean => {
   const primaryCluster = getClusterByType(universeData, ClusterSpecClusterType.PRIMARY);
@@ -118,6 +118,12 @@ export function useEditUniverseContext() {
 export function withUniverseResource<T extends object>(permission: T, universeUUID?: string) {
   return { ...permission, onResource: universeUUID };
 }
+
+/** Nodes across every region and AZ of one placement cloud. */
+export const countNodesInCloud = (cloud: ClusterPlacementSpec['cloud_list'][number]): number =>
+  (cloud.region_list ?? [])
+    .flatMap((region) => region.az_list ?? [])
+    .reduce((sum, az) => sum + (az.num_nodes_in_az ?? 0), 0);
 
 export const countRegionsAzsAndNodes = (placementSpec: ClusterPlacementSpec | undefined) => {
   let totalRegions = 0;
@@ -223,9 +229,14 @@ export const getDedicatedCountsForPlacementRegion = (
 };
 
 /** Master nodes in a single AZ from universe node details. */
-export const countNodesInAzByType = (universeData: Universe, azUuid: string | undefined, nodeType: NodeDetailsDedicatedTo) => {
+export const countNodesInAzByType = (
+  universeData: Universe,
+  azUuid: string | undefined,
+  nodeType: NodeDetailsDedicatedTo
+) => {
   if (!azUuid) return 0;
-  return filter(universeData?.info?.node_details_set, { az_uuid: azUuid, dedicated_to: nodeType }).length;
+  return filter(universeData?.info?.node_details_set, { az_uuid: azUuid, dedicated_to: nodeType })
+    .length;
 };
 
 export const getResilientType = (
@@ -452,11 +463,15 @@ export const countMasterAndTServerNodesByPlacementRegion = (
   });
 };
 
-export const getPlacementSpecFromCluster = (cluster: ClusterSpec | ClusterPartitionSpec): ClusterPlacementSpec | null => {
-  if('partitions_spec' in cluster && cluster.partitions_spec) {
-    return cluster.partitions_spec.find((partition) => partition.default_partition)?.placement ?? null;
+export const getPlacementSpecFromCluster = (
+  cluster: ClusterSpec | ClusterPartitionSpec
+): ClusterPlacementSpec | null => {
+  if ('partitions_spec' in cluster && cluster.partitions_spec) {
+    return (
+      cluster.partitions_spec.find((partition) => partition.default_partition)?.placement ?? null
+    );
   }
-  if('placement_spec' in cluster && cluster.placement_spec) {
+  if ('placement_spec' in cluster && cluster.placement_spec) {
     return cluster.placement_spec;
   }
   if ('placement' in cluster && cluster.placement) {
@@ -555,7 +570,11 @@ export function getDedicatedClusterDisplayNodeTotal(
   } else {
     const placement = getPlacementSpecFromCluster(cluster);
     if (placement) {
-      ({ tserver, master } = getDedicatedTserverMasterDisplayCounts(universeData, cluster, placement));
+      ({ tserver, master } = getDedicatedTserverMasterDisplayCounts(
+        universeData,
+        cluster,
+        placement
+      ));
     } else {
       const fromDetails = countMasterAndTServerNodes(universeData, cluster);
       tserver = fromDetails[NodeDetailsDedicatedTo.TSERVER] ?? 0;

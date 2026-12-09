@@ -1,6 +1,6 @@
 import { FC } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
-import { mui, YBButton, YBDropdown } from '@yugabyte-ui-library/core';
+import { mui, YBButton, YBDropdown, YBTag } from '@yugabyte-ui-library/core';
 import { KeyboardArrowDown } from '@material-ui/icons';
 import {
   getAddGeoPartitionRoute,
@@ -11,10 +11,12 @@ import EditIcon from '@app/redesign/assets/edit2.svg';
 import { RbacValidator } from '@app/redesign/features/rbac/common/RbacApiPermValidator';
 import { ApiPermissionMap } from '@app/redesign/features/rbac/ApiAndUserPermMapping';
 import {
+  getProviderIcon,
   useIsUniverseEditActionDisabled,
   withUniverseResource
 } from '../EditUniverseUtils';
 import { K8OperatorEditBlockedTooltip } from '../K8OperatorEditBlockedTooltip';
+import { CloudType } from '@app/redesign/helpers/dtos';
 
 import {
   AdvancedPlacementPopover,
@@ -28,6 +30,14 @@ const ADD_READ_REPLICA_LINK =
 
 const { Box, MenuItem, Typography, Divider, Link } = mui;
 
+const INFRA_PROVIDER_MENU_CLOUDS = [
+  CloudType.aws,
+  CloudType.azu,
+  CloudType.gcp,
+  CloudType.oci,
+  CloudType.onprem
+];
+
 interface PlacementActionsMenuProps {
   universeUuid?: string;
   /** When omitted, the master server node allocation item is not shown (e.g. geo partition view). */
@@ -40,6 +50,8 @@ interface PlacementActionsMenuProps {
   triggerLabelKey?: string;
   /** When true, the "Add Read Replica" item is not shown. */
   readReplicaAlreadyPresent?: boolean;
+  /** When set, shows the "Add Infrastructure Provider" item (ENABLE_ADD_PROVIDER_EDIT). */
+  onAddInfrastructureProviderClick?: () => void;
 }
 
 /**
@@ -54,13 +66,18 @@ export const PlacementActionsMenu: FC<PlacementActionsMenuProps> = ({
   useDedicatedNodes = false,
   showAddGeoPartition = false,
   triggerLabelKey,
-  readReplicaAlreadyPresent = false
+  readReplicaAlreadyPresent = false,
+  onAddInfrastructureProviderClick
 }) => {
   const { t } = useTranslation('translation', { keyPrefix: 'editUniverse.placement' });
   const isEditActionDisabled = useIsUniverseEditActionDisabled();
   const showAddReadReplica = !readReplicaAlreadyPresent;
+  const showAddInfraProvider = !!onAddInfrastructureProviderClick;
   const hasMenuItems =
-    !!onEditMasterAllocationClick || showAddReadReplica || showAddGeoPartition;
+    !!onEditMasterAllocationClick ||
+    showAddReadReplica ||
+    showAddGeoPartition ||
+    showAddInfraProvider;
   // Only show tip for the default "Advanced Placement options" trigger (Placement tab).
   const showAdvancedPlacementTip = !triggerLabelKey && hasMenuItems;
   const {
@@ -87,7 +104,7 @@ export const PlacementActionsMenu: FC<PlacementActionsMenuProps> = ({
   );
 
   // if it is k8's and read replica is already present, then we remove the actions menu as there are no actions to show
-  if (!showAddReadReplica && !onEditMasterAllocationClick) {
+  if (!showAddReadReplica && !onEditMasterAllocationClick && !showAddInfraProvider) {
     return null;
   }
   return (
@@ -271,6 +288,62 @@ export const PlacementActionsMenu: FC<PlacementActionsMenuProps> = ({
                             style={{ lineHeight: '16px' }}
                           />
                         </Typography>
+                      </Box>
+                    </Box>
+                  </MenuItem>
+                </K8OperatorEditBlockedTooltip>
+              </RbacValidator>
+            </>
+          )}
+          {showAddInfraProvider && (
+            <>
+              {(!!onEditMasterAllocationClick || showAddReadReplica || showAddGeoPartition) && (
+                <Divider />
+              )}
+              <RbacValidator accessRequiredOn={withUniverseResource(ApiPermissionMap.EDIT_V2_UNIVERSE_CLUSTER, universeUuid)} isControl>
+                <K8OperatorEditBlockedTooltip>
+                  <MenuItem
+                    data-test-id="add-infrastructure-provider"
+                    sx={{ height: 'auto' }}
+                    onClick={onAddInfrastructureProviderClick}
+                    disabled={isEditActionDisabled}
+                  >
+                    <Box
+                      sx={{
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        flexDirection: 'row',
+                        gap: '4px'
+                      }}
+                    >
+                      <div>
+                        <AddIcon />
+                      </div>
+                      <Box sx={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                        <Box sx={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          {t('addInfrastructureProvider')}
+                          <YBTag size="small" color="purple">
+                            {t('advanced').toUpperCase()}
+                          </YBTag>
+                        </Box>
+                        <Typography
+                          variant="subtitle1"
+                          color="textSecondary"
+                          sx={{ whiteSpace: 'initial' }}
+                        >
+                          {t('addInfrastructureProviderHelpText')}
+                        </Typography>
+                        <Box sx={{ display: 'flex', mt: 0.5 }}>
+                          {INFRA_PROVIDER_MENU_CLOUDS.map((code, index) => (
+                            <Box
+                              key={code}
+                              component="span"
+                              sx={{ display: 'inline-flex', ml: index === 0 ? 0 : '-4px' }}
+                            >
+                              {getProviderIcon(code)}
+                            </Box>
+                          ))}
+                        </Box>
                       </Box>
                     </Box>
                   </MenuItem>

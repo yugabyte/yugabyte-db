@@ -2,6 +2,7 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from 'react-query';
 import { ThemeProvider } from '@material-ui/core';
+import { YBThemeProvider, yba } from '@yugabyte-ui-library/core';
 import { Provider } from 'react-redux';
 import { createStore } from 'redux';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
@@ -15,8 +16,12 @@ import {
   makeNonGeoUniverse,
   makeNonGeoUniverseWithReadReplicaPartitions,
   makeNonGeoUniverseWithReadReplicaPlacementSpec,
+  makeK8sUniverse,
+  makeMultiProviderUniverse,
+  makeProviderList,
   makeProviderRegions,
-  makeSingleGeoPartitionUniverse
+  makeSingleGeoPartitionUniverse,
+  makeThreeProviderUniverse
 } from '../__fixtures__/editUniverseFixtures';
 
 vi.mock('react-i18next', () => ({
@@ -32,7 +37,26 @@ vi.mock('react-toastify', () => ({
 }));
 
 const hoisted = vi.hoisted(() => ({
-  mutateEditUniverse: vi.fn()
+  mutateEditUniverse: vi.fn(),
+  enableAddProviderEdit: false
+}));
+
+vi.mock('../../create-universe/helpers/providerConfigurations', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../create-universe/helpers/providerConfigurations')>();
+  return {
+    ...actual,
+    get ENABLE_ADD_PROVIDER_EDIT() {
+      return hoisted.enableAddProviderEdit;
+    }
+  };
+});
+
+vi.mock('../../create-universe/helpers/generalSettingsDefaults', async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import('../../create-universe/helpers/generalSettingsDefaults')
+  >()),
+  fetchCreateUniverseProviders: () => Promise.resolve(makeProviderList())
 }));
 
 vi.mock('@app/v2/api/universe/universe', async (importOriginal) => {
@@ -126,21 +150,23 @@ function renderPlacementTab(universeData: Universe) {
   });
   return render(
     <ThemeProvider theme={mainTheme}>
-      <Provider store={noopStore}>
-        <QueryClientProvider client={queryClient}>
-          <YBToastProvider>
-            <EditUniverseContext.Provider
-              value={{
-                activeTab: EditUniverseTabs.PLACEMENT,
-                universeData,
-                providerRegions: makeProviderRegions()
-              }}
-            >
-              <PlacementTab />
-            </EditUniverseContext.Provider>
-          </YBToastProvider>
-        </QueryClientProvider>
-      </Provider>
+      <YBThemeProvider theme={yba.ybaTheme}>
+        <Provider store={noopStore}>
+          <QueryClientProvider client={queryClient}>
+            <YBToastProvider>
+              <EditUniverseContext.Provider
+                value={{
+                  activeTab: EditUniverseTabs.PLACEMENT,
+                  universeData,
+                  providerRegions: makeProviderRegions()
+                }}
+              >
+                <PlacementTab />
+              </EditUniverseContext.Provider>
+            </YBToastProvider>
+          </QueryClientProvider>
+        </Provider>
+      </YBThemeProvider>
     </ThemeProvider>
   );
 }
@@ -148,6 +174,52 @@ function renderPlacementTab(universeData: Universe) {
 describe('PlacementTab', () => {
   beforeEach(() => {
     hoisted.mutateEditUniverse.mockClear();
+    hoisted.enableAddProviderEdit = false;
+  });
+
+  it('with ENABLE_ADD_PROVIDER_EDIT off, shows no provider card, menu item or provider icons', async () => {
+    const user = userEvent.setup();
+    renderPlacementTab(makeThreeProviderUniverse());
+    expect(screen.queryByTestId('infrastructure-providers-card')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('total-nodes-by-provider')).not.toBeInTheDocument();
+    await user.click(screen.getByTestId('edit-placement-actions-button'));
+    const menu = await screen.findByRole('menu');
+    expect(menu.querySelector('[data-test-id="add-infrastructure-provider"]')).toBeNull();
+  });
+
+  it('with ENABLE_ADD_PROVIDER_EDIT on, shows the provider card and the menu item opens the add modal', async () => {
+    hoisted.enableAddProviderEdit = true;
+    const user = userEvent.setup();
+    renderPlacementTab(makeMultiProviderUniverse());
+    expect(await screen.findByTestId('infrastructure-providers-card')).toBeInTheDocument();
+    await user.click(screen.getByTestId('edit-placement-actions-button'));
+    const menu = await screen.findByRole('menu');
+    await user.click(menu.querySelector('[data-test-id="add-infrastructure-provider"]')!);
+    expect(await screen.findByTestId('add-infrastructure-provider-modal')).toBeInTheDocument();
+  });
+
+  it('with ENABLE_ADD_PROVIDER_EDIT on, hides the menu item once the provider limit is reached', async () => {
+    hoisted.enableAddProviderEdit = true;
+    const user = userEvent.setup();
+    renderPlacementTab(makeThreeProviderUniverse());
+    expect(await screen.findByTestId('infrastructure-providers-card')).toBeInTheDocument();
+    await user.click(screen.getByTestId('edit-placement-actions-button'));
+    const menu = await screen.findByRole('menu');
+    expect(menu.querySelector('[data-test-id="add-infrastructure-provider"]')).toBeNull();
+  });
+
+  it('with ENABLE_ADD_PROVIDER_EDIT on, breaks Total Nodes down by provider', () => {
+    hoisted.enableAddProviderEdit = true;
+    renderPlacementTab(makeThreeProviderUniverse());
+    const breakdown = screen.getByTestId('total-nodes-by-provider');
+    expect(breakdown).toHaveTextContent('9 (3 + 3 + 3)');
+    expect(screen.getAllByTestId('provider-glyph-azu').length).toBeGreaterThan(1);
+  });
+
+  it('with ENABLE_ADD_PROVIDER_EDIT on, hides the provider card for Kubernetes', () => {
+    hoisted.enableAddProviderEdit = true;
+    renderPlacementTab(makeK8sUniverse(false));
+    expect(screen.queryByTestId('infrastructure-providers-card')).not.toBeInTheDocument();
   });
 
   it('renders non-geo primary placement without Add Geo Partition control', () => {

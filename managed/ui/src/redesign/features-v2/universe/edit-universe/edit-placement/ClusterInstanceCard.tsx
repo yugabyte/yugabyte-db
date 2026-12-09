@@ -35,6 +35,9 @@ import { PreferredInfoModal } from '@app/redesign/features-v2/universe/create-un
 import EditIcon from '@app/redesign/assets/edit2.svg';
 import PreferredRankStarIcon from '@app/redesign/assets/preferred-rank-star.svg';
 import HelpCircleIcon from '@app/redesign/assets/help-circle.svg';
+import { ENABLE_ADD_PROVIDER_EDIT } from '../../create-universe/helpers/providerConfigurations';
+import { getNodeCountByProvider } from '../edit-provider/providerEditUtils';
+import { ProviderDivider, ProviderGlyph } from '../edit-provider/ProviderGlyph';
 
 export type ClusterInstanceCardEditMenuItem = {
   id: string;
@@ -192,6 +195,14 @@ export const ClusterInstanceCard: FC<ClusterInstanceCardProps> = ({
   const isReadReplicaCluster = cluster.cluster_type === ClusterSpecClusterType.ASYNC;
   const dedicatedFromSpec = !!cluster.node_spec?.dedicated_nodes;
   const regionList = placement.cloud_list.map((cloud) => cloud.region_list).flat();
+  // Flattening drops each region's cloud; keep it for the per-row provider icon.
+  const regionCloudCode = new Map(
+    placement.cloud_list.flatMap((cloud) =>
+      (cloud.region_list ?? []).map((region) => [region, cloud.code] as const)
+    )
+  );
+  const showProviders =
+    ENABLE_ADD_PROVIDER_EDIT && new Set(placement.cloud_list.map((cloud) => cloud.code)).size > 1;
   const rankOf = getAzRankGetter(regionList.flatMap((region) => region?.az_list ?? []));
   // Leader preference only applies to the primary cluster.
   const hasPreferredAz =
@@ -491,7 +502,25 @@ export const ClusterInstanceCard: FC<ClusterInstanceCardProps> = ({
                   masters: dedicatedDisplayTotals.master,
                   keyPrefix: 'editUniverse.placement'
                 })
-              : regionStats.totalNodes}
+              : showProviders
+                ? (
+                    <Box
+                      component="span"
+                      data-testid="total-nodes-by-provider"
+                      sx={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                    >
+                      {regionStats.totalNodes} (
+                      {getNodeCountByProvider(placement).map(({ code, count }, index) => (
+                        <Fragment key={code}>
+                          {index > 0 && ' + '}
+                          <ProviderGlyph code={code} />
+                          {count}
+                        </Fragment>
+                      ))}
+                      )
+                    </Box>
+                  )
+                : regionStats.totalNodes}
           </StyledValue>
         </Box>
       </StyledClusterInfo>
@@ -514,6 +543,12 @@ export const ClusterInstanceCard: FC<ClusterInstanceCardProps> = ({
               // eslint-disable-next-line react/display-name
               Cell: ({ cell }: any) => (
                 <Box sx={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  {showProviders && (
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: '8px', mr: '2px' }}>
+                      <ProviderGlyph code={regionCloudCode.get(cell.row.original)} />
+                      <ProviderDivider />
+                    </Box>
+                  )}
                   <span>{getFlagFromRegion(cell.row.original.code)}</span>
                   <span>{cell.row.original.code}</span>
                 </Box>

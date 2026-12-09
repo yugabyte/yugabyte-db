@@ -85,7 +85,10 @@ const EditUniverseComponent: FC<EditUniverseProps & WithRouterProps> = ({
         results.flat()
       ),
     {
-      enabled: isSuccess && providerUUIDs.length > 0
+      enabled: isSuccess && providerUUIDs.length > 0,
+      // A provider added or removed changes the key. Keep the old regions while the new ones
+      // load so the spinner below doesn't unmount the tabs (and their pending-change state).
+      keepPreviousData: true
     }
   );
 
