@@ -53,6 +53,7 @@
 #include "yb/yql/pgwrapper/pg_vector_index_test_base.h"
 
 DECLARE_bool(enable_automatic_tablet_splitting);
+DECLARE_bool(enable_load_balancing);
 DECLARE_bool(vector_index_enable_compactions);
 DECLARE_bool(TEST_disable_apply_committed_transactions);
 DECLARE_bool(TEST_disable_wal_retention_time);
@@ -1344,6 +1345,8 @@ TEST_P(PgVectorIndexBootstrapTest, RemoveIndexDuringBackfillInsert) {
 
   num_pre_split_tablets_ = 1;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+  // A leader move to the parked follower would make CREATE INDEX wait for the parked backfill.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
 
   auto conn = ASSERT_RESULT(MakeTable());
   ASSERT_OK(InsertRows(conn, 1, kNumRows));
