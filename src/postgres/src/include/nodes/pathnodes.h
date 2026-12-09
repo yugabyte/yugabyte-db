@@ -2370,9 +2370,10 @@ typedef struct Path
  *
  * 'yb_index_path_info' contains info propagated for YugabyteDB.
  *
- * 'yb_bitmap_idx_filters' is the list of RestrictInfos that a bitmap index
- * scan of the path applies as storage filters.  'indexselectivity' counts
- * them.  Only yb_cost_index() sets it.
+ * 'yb_bitmap_idx_filters' is the list of RestrictInfos that 'indexselectivity'
+ * counts as storage filters of a bitmap index scan.  The plan of the scan can
+ * apply more filters than these.  Only yb_cost_index() sets the list.  A flat
+ * copy of the path that cost_index() costs again keeps the old list.
  *----------
  */
 typedef struct IndexPath

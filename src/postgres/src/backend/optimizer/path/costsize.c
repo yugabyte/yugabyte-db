@@ -8977,9 +8977,9 @@ yb_remove_or_quals_implied_by_indexclauses(List *qual_clauses,
  * yb_bitmap_index_selectivity
  *	  Selectivity of a bitmap index scan of the path.
  *
- * It counts the index conditions and the clauses that the scan applies as
- * storage filters.  choose_bitmap_and() needs to know those filters, so they
- * are saved in path->yb_bitmap_idx_filters.
+ * It counts the index conditions and the clauses that it expects the scan to
+ * apply as storage filters.  choose_bitmap_and() needs to know those filters,
+ * so they are saved in path->yb_bitmap_idx_filters.
  */
 static Selectivity
 yb_bitmap_index_selectivity(IndexPath *path,
