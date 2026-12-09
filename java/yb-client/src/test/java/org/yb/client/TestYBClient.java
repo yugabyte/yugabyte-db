@@ -633,8 +633,9 @@ public class TestYBClient extends BaseYBClientTest {
   }
 
   /**
-   * Test that the master removes a tablet server only once it is blacklisted, holds no tablets and
-   * is no longer live, and that ListTabletServers reports every address it registered.
+   * Test that the master refuses to remove a blacklisted, drained tablet server while it is live,
+   * and removes it once it is killed and has missed heartbeats. Also checks that each tablet
+   * server's host is among its registered hosts.
    */
   @Test(timeout = 600000)
   public void testRemoveTabletServer() throws Exception {
