@@ -3,6 +3,7 @@ package com.yugabyte.yw.cloud;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -22,6 +23,7 @@ import com.yugabyte.yw.cloud.gcp.GCPDiskLimits;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.PlatformExecutorFactory;
+import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.models.Customer;
@@ -409,14 +411,122 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
   }
 
   @Test
-  public void testUpdateAwsFailureIsSwallowed() {
+  public void testUpdateAwsFailureThrows() {
     Provider provider = awsProviderWithRegions("us-west-2");
     InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, details(null, null));
     when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), any(), any()))
         .thenThrow(new RuntimeException("UnauthorizedOperation"));
 
+    assertThrows(
+        PlatformServiceException.class,
+        () -> updater.updateAws(provider, ImmutableSet.of("c5.large")));
+    assertNull(load(provider, "c5.large").baselineDiskLimits);
+  }
+
+  @Test
+  public void testUpdateAwsSucceedsWhenAnotherRegionAnswersEveryType() {
+    Provider provider = awsProviderWithRegions("us-west-2", "us-east-1");
+    InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, details(null, null));
+    List<String> regions = regionCodes(provider);
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), eq(regions.get(0)), any()))
+        .thenThrow(new RuntimeException("RequestLimitExceeded"));
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), eq(regions.get(1)), any()))
+        .thenReturn(ImmutableMap.of("c5.large", new AWSCloudImpl.DiskLimits(81.25, 4000)));
+
     updater.updateAws(provider, ImmutableSet.of("c5.large"));
 
+    assertEquals(
+        Collections.singletonList(limits(null, 81.25, 4000)),
+        load(provider, "c5.large").baselineDiskLimits);
+  }
+
+  @Test
+  public void testUpdateAwsMarksTypesNoRegionOffers() {
+    Provider provider = awsProviderWithRegions("us-west-2");
+    InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, details(null, null));
+    InstanceType.upsert(provider.getUuid(), "m5.large", 2, 8.0, details(null, null));
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), eq("us-west-2"), any()))
+        .thenReturn(ImmutableMap.of("c5.large", new AWSCloudImpl.DiskLimits(81.25, 4000)));
+
+    updater.updateAws(provider, ImmutableSet.of("c5.large", "m5.large"));
+
+    assertEquals(Collections.emptyList(), load(provider, "m5.large").baselineDiskLimits);
+  }
+
+  @Test
+  public void testUpdateAwsGivesUpAfterMaxFailures() {
+    Provider provider = awsProviderWithRegions("us-west-2");
+    InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, details(null, null));
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), any(), any()))
+        .thenThrow(new RuntimeException("UnauthorizedOperation"));
+
+    for (int i = 0; i < InstanceTypeDiskLimitsUpdater.MAX_FAILED_ATTEMPTS; i++) {
+      assertThrows(
+          PlatformServiceException.class,
+          () -> updater.updateAws(provider, ImmutableSet.of("c5.large")));
+    }
+    updater.updateAws(provider, ImmutableSet.of("c5.large"));
+
+    verify(mockAWSCloudImpl, times(InstanceTypeDiskLimitsUpdater.MAX_FAILED_ATTEMPTS))
+        .getInstanceTypeDiskLimits(any(), any(), any());
+  }
+
+  @Test
+  public void testFailuresAreCountedAcrossUpdateAndBackfill() {
+    Provider provider = awsProviderWithRegions("us-west-2");
+    InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, details(null, null));
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), any(), any()))
+        .thenThrow(new RuntimeException("UnauthorizedOperation"));
+
+    for (int i = 0; i < InstanceTypeDiskLimitsUpdater.MAX_FAILED_ATTEMPTS - 1; i++) {
+      assertThrows(
+          PlatformServiceException.class,
+          () -> updater.updateAws(provider, ImmutableSet.of("c5.large")));
+    }
+    updater.backfillMissing(provider);
+    updater.backfillMissing(provider);
+    updater.updateAws(provider, ImmutableSet.of("c5.large"));
+
+    verify(mockAWSCloudImpl, times(InstanceTypeDiskLimitsUpdater.MAX_FAILED_ATTEMPTS))
+        .getInstanceTypeDiskLimits(any(), any(), any());
+  }
+
+  @Test
+  public void testSuccessResetsFailures() {
+    Provider provider = awsProviderWithRegions("us-west-2");
+    InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, details(null, null));
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), any(), any()))
+        .thenThrow(new RuntimeException("RequestLimitExceeded"))
+        .thenThrow(new RuntimeException("RequestLimitExceeded"))
+        .thenReturn(ImmutableMap.of("c5.large", new AWSCloudImpl.DiskLimits(81.25, 4000)))
+        .thenThrow(new RuntimeException("RequestLimitExceeded"));
+
+    assertThrows(
+        PlatformServiceException.class,
+        () -> updater.updateAws(provider, ImmutableSet.of("c5.large")));
+    assertThrows(
+        PlatformServiceException.class,
+        () -> updater.updateAws(provider, ImmutableSet.of("c5.large")));
+    updater.updateAws(provider, ImmutableSet.of("c5.large"));
+    // The count was reset, so two more failures still throw instead of skipping the lookup.
+    assertThrows(
+        PlatformServiceException.class,
+        () -> updater.updateAws(provider, ImmutableSet.of("c5.large")));
+    assertThrows(
+        PlatformServiceException.class,
+        () -> updater.updateAws(provider, ImmutableSet.of("c5.large")));
+  }
+
+  @Test
+  public void testBackfillSkipsProviderNotReady() {
+    Provider provider = awsProviderWithRegions("us-west-2");
+    InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, details(null, null));
+    provider.setUsabilityState(Provider.UsabilityState.ERROR);
+    provider.save();
+
+    updater.backfillMissing(Provider.getOrBadRequest(provider.getUuid()));
+
+    verify(mockAWSCloudImpl, never()).getInstanceTypeDiskLimits(any(), any(), any());
     assertNull(load(provider, "c5.large").baselineDiskLimits);
   }
 

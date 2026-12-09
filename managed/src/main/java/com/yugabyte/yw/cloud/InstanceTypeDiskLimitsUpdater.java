@@ -1,6 +1,8 @@
 // Copyright (c) YugabyteDB, Inc.
 package com.yugabyte.yw.cloud;
 
+import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
+
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.yugabyte.yw.cloud.aws.AWSCloudImpl;
@@ -8,6 +10,7 @@ import com.yugabyte.yw.cloud.azu.AZUCloudImpl;
 import com.yugabyte.yw.cloud.gcp.GCPDiskLimits;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.PlatformExecutorFactory;
+import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.models.InstanceType;
@@ -31,12 +34,16 @@ import javax.inject.Singleton;
 import lombok.extern.slf4j.Slf4j;
 
 /**
- * Fetches baseline disk limits of instance types and saves them. The update and backfill methods
- * never throw.
+ * Fetches baseline disk limits of instance types and saves them. {@link #updateAws} throws when it
+ * could not look up every type; the backfill never throws.
  */
 @Slf4j
 @Singleton
 public class InstanceTypeDiskLimitsUpdater {
+
+  // Failed lookups in a row after which a provider is skipped until YBA restarts, whatever
+  // triggered them, so obsolete providers are not queried forever.
+  @VisibleForTesting static final int MAX_FAILED_ATTEMPTS = 3;
 
   private final RuntimeConfGetter confGetter;
   private final AZUCloudImpl azuCloudImpl;
@@ -45,12 +52,16 @@ public class InstanceTypeDiskLimitsUpdater {
   // One thread, so backfills for several providers do not hit the cloud APIs at the same time.
   private final ExecutorService executor;
 
-  // Providers whose backfill finished. A backfill that failed in any region is not recorded, so the
-  // next universe creation tries again for the types still missing limits.
+  // Providers whose backfill finished. A backfill that left types unanswered because a region
+  // failed
+  // is not recorded, so the next universe creation tries again for those types.
   private final Set<UUID> backfillAttempted = ConcurrentHashMap.newKeySet();
 
   // Providers with a backfill waiting or running, so a burst of creates queues only one.
   private final Set<UUID> backfillQueued = ConcurrentHashMap.newKeySet();
+
+  // Failed lookups in a row per provider. A lookup that answers for every type resets it.
+  private final Map<UUID, Integer> failedAttempts = new ConcurrentHashMap<>();
 
   @Inject
   public InstanceTypeDiskLimitsUpdater(
@@ -69,19 +80,35 @@ public class InstanceTypeDiskLimitsUpdater {
   }
 
   /**
-   * Fetches and saves the limits of the given AWS instance types. Callers check {@link
-   * ProviderConfKeys#storeInstanceTypeDiskLimits} first.
+   * Fetches and saves the limits of the given AWS instance types. Throws if a region failed and
+   * some types are still unanswered, unless the provider failed too many times in a row. Callers
+   * check {@link ProviderConfKeys#storeInstanceTypeDiskLimits} first.
    */
   public void updateAws(Provider provider, Set<String> instanceTypeCodes) {
-    if (instanceTypeCodes.isEmpty()) {
+    UUID providerUuid = provider.getUuid();
+    if (instanceTypeCodes.isEmpty()
+        || failedAttempts.getOrDefault(providerUuid, 0) >= MAX_FAILED_ATTEMPTS) {
       return;
     }
+    boolean fetchCompleted;
     try {
-      saveAwsLimits(provider, InstanceType.getInstanceTypes(provider.getUuid(), instanceTypeCodes));
-    } catch (Exception e) {
-      log.warn(
-          "Failed to update disk limits of instance types for provider {}", provider.getUuid(), e);
+      fetchCompleted =
+          saveAwsLimits(provider, InstanceType.getInstanceTypes(providerUuid, instanceTypeCodes));
+    } catch (RuntimeException e) {
+      recordFailure(providerUuid);
+      throw e;
     }
+    if (!fetchCompleted) {
+      recordFailure(providerUuid);
+      throw new PlatformServiceException(
+          INTERNAL_SERVER_ERROR,
+          "Failed to fetch disk limits of instance types for provider "
+              + providerUuid
+              + ". Turn off "
+              + ProviderConfKeys.storeInstanceTypeDiskLimits.getKey()
+              + " to skip them.");
+    }
+    failedAttempts.remove(providerUuid);
   }
 
   /**
@@ -91,44 +118,28 @@ public class InstanceTypeDiskLimitsUpdater {
    */
   public void backfillMissingInBackground(Provider provider) {
     UUID providerUuid = provider.getUuid();
-    if (backfillAttempted.contains(providerUuid) || !backfillQueued.add(providerUuid)) {
+    if (backfillAttempted.contains(providerUuid)
+        || failedAttempts.getOrDefault(providerUuid, 0) >= MAX_FAILED_ATTEMPTS
+        || !backfillQueued.add(providerUuid)) {
       return;
     }
-    boolean queued =
-        enqueue(
-            "backfill",
-            providerUuid,
-            () -> {
-              try {
-                Provider.maybeGet(providerUuid).ifPresent(this::backfillMissing);
-              } finally {
-                backfillQueued.remove(providerUuid);
-              }
-            });
-    if (!queued) {
-      backfillQueued.remove(providerUuid);
-    }
-  }
-
-  /** Queues the work on the executor. Returns false if the executor rejected it. */
-  private boolean enqueue(String action, UUID providerUuid, Runnable work) {
     try {
       executor.execute(
           () -> {
             try {
-              work.run();
+              Provider.maybeGet(providerUuid).ifPresent(this::backfillMissing);
             } catch (Exception e) {
               log.warn(
-                  "Failed to {} disk limits of instance types for provider {}",
-                  action,
+                  "Failed to backfill disk limits of instance types for provider {}",
                   providerUuid,
                   e);
+            } finally {
+              backfillQueued.remove(providerUuid);
             }
           });
-      return true;
     } catch (RejectedExecutionException e) {
-      log.warn("Failed to queue {} of disk limits for provider {}", action, providerUuid, e);
-      return false;
+      log.warn("Failed to queue backfill of disk limits for provider {}", providerUuid, e);
+      backfillQueued.remove(providerUuid);
     }
   }
 
@@ -139,28 +150,47 @@ public class InstanceTypeDiskLimitsUpdater {
   }
 
   /**
-   * Fills in limits for the provider's instance types that have not been looked up yet. A finished
-   * attempt runs once per provider per process. A failed one is retried on the next universe
-   * creation.
+   * Fills in limits for the provider's instance types that have not been looked up yet. Runs only
+   * for READY providers. A finished attempt runs once per provider per process. A failed one is
+   * retried on the next universe creation, until the provider fails too many times in a row.
    */
   @VisibleForTesting
   void backfillMissing(Provider provider) {
-    if (backfillAttempted.contains(provider.getUuid())) {
+    UUID providerUuid = provider.getUuid();
+    if (backfillAttempted.contains(providerUuid)
+        || failedAttempts.getOrDefault(providerUuid, 0) >= MAX_FAILED_ATTEMPTS) {
       return;
     }
+    if (provider.getUsabilityState() != Provider.UsabilityState.READY) {
+      log.debug("Skipping disk limits backfill for provider {}: not READY", providerUuid);
+      return;
+    }
+    boolean fetchCompleted = false;
     try {
-      if (fillMissing(provider)) {
-        backfillAttempted.add(provider.getUuid());
-      }
+      fetchCompleted = fillMissing(provider);
     } catch (Exception e) {
-      log.warn(
-          "Failed to backfill disk limits of instance types for provider {}",
-          provider.getUuid(),
-          e);
+      log.warn("Failed to backfill disk limits of instance types for provider {}", providerUuid, e);
+    }
+    if (fetchCompleted) {
+      backfillAttempted.add(providerUuid);
+      failedAttempts.remove(providerUuid);
+    } else {
+      recordFailure(providerUuid);
     }
   }
 
-  /** Returns false if the lookup failed in a region, so some types may still lack limits. */
+  private void recordFailure(UUID providerUuid) {
+    int failures = failedAttempts.merge(providerUuid, 1, Integer::sum);
+    if (failures == MAX_FAILED_ATTEMPTS) {
+      log.warn(
+          "Disk limit lookups failed {} times in a row for provider {}; skipping them until YBA"
+              + " restarts",
+          failures,
+          providerUuid);
+    }
+  }
+
+  /** Returns false if a region failed and some types are still unanswered. */
   private boolean fillMissing(Provider provider) {
     boolean allowUnsupported =
         confGetter.getConfForScope(provider, ProviderConfKeys.allowUnsupportedInstances);
@@ -197,7 +227,7 @@ public class InstanceTypeDiskLimitsUpdater {
     }
   }
 
-  /** Returns false if the lookup failed in a region, so some types may still lack limits. */
+  /** Returns false if a region failed and some types are still unanswered. */
   private boolean saveAwsLimits(Provider provider, List<InstanceType> instanceTypes) {
     if (provider.getRegions().isEmpty()) {
       return true;
@@ -248,8 +278,9 @@ public class InstanceTypeDiskLimitsUpdater {
       for (String code : remaining) {
         saveLimits(provider.getUuid(), code, Collections.emptyList());
       }
+      remaining.clear();
     }
-    return !regionFailed;
+    return remaining.isEmpty();
   }
 
   private void saveGcpLimits(List<InstanceType> instanceTypes) {
@@ -268,7 +299,7 @@ public class InstanceTypeDiskLimitsUpdater {
     }
   }
 
-  /** Returns false if the lookup failed in a region, so some sizes may still lack limits. */
+  /** Returns false if a region failed and some sizes are still unanswered. */
   private boolean saveAzureLimits(Provider provider, List<InstanceType> instanceTypes) {
     if (provider.getRegions().isEmpty()) {
       return true;
@@ -310,7 +341,8 @@ public class InstanceTypeDiskLimitsUpdater {
       for (String code : remaining) {
         saveLimits(provider.getUuid(), code, Collections.emptyList());
       }
+      remaining.clear();
     }
-    return !regionFailed;
+    return remaining.isEmpty();
   }
 }
