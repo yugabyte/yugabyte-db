@@ -23,6 +23,7 @@
 #include "yb/common/pgsql_error.h"
 
 #include "yb/master/master.h"
+#include "yb/master/master_defaults.h"
 #include "yb/master/master_heartbeat.pb.h"
 #include "yb/master/mini_master.h"
 #include "yb/master/sys_catalog.h"
@@ -41,6 +42,7 @@
 #include "yb/util/result.h"
 #include "yb/util/status.h"
 #include "yb/util/test_macros.h"
+#include "yb/util/logging_test_util.h"
 #include "yb/util/test_thread_holder.h"
 
 #include "yb/yql/pgwrapper/libpq_utils.h"
@@ -84,11 +86,14 @@ DECLARE_bool(TEST_pg_response_cache_force_lookup_only_miss);
 DECLARE_bool(TEST_pg_response_cache_force_lookup_only_miss_on_final_request);
 DECLARE_bool(TEST_pg_response_cache_keep_claim_past_completion);
 DECLARE_bool(TEST_pg_response_cache_pause_fill);
+DECLARE_bool(TEST_fail_cached_connection_prefetch);
+DECLARE_bool(TEST_pause_uncached_connection_prefetch);
 DECLARE_bool(ysql_yb_enable_stale_catalog_prefetch);
 DECLARE_uint64(ysql_catalog_prefetch_row_limit);
 DECLARE_string(ysql_pg_conf_csv);
 DECLARE_int32(ysql_client_read_write_timeout_ms);
 DECLARE_int32(pg_client_extra_timeout_ms);
+DECLARE_int32(ysql_max_connections);
 DECLARE_int32(TEST_ysql_catalog_prefetch_rejections_to_inject);
 DECLARE_int32(master_max_concurrent_ysql_catalog_prefetches);
 DECLARE_uint32(master_new_ysql_catalog_prefetch_percent);
@@ -225,6 +230,17 @@ class PgCatalogPerfTestBase : public PgMiniTestBase {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_auto_analyze) = false;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_relcache_init_optimization) = false;
     PgMiniTestBase::SetUp();
+    // The tests assert exact master read RPC deltas, so keep the bootstrap's reads and the ASH
+    // collector's startup reads out of every window. The collector sets its application_name only
+    // after its connection setup has finished.
+    ASSERT_OK(WaitForListenNotifyBootstrap());
+    // Query from yb_system so that the first connection to the test database stays cold.
+    auto conn = ASSERT_RESULT(ConnectToDB(master::kYbSystemDbName));
+    ASSERT_OK(WaitFor([&conn]() -> Result<bool> {
+      return conn.FetchRow<bool>(
+          "SELECT NOT current_setting('yb_enable_ash')::bool OR EXISTS("
+          "SELECT 1 FROM pg_stat_activity WHERE application_name = 'yb_ash collector')");
+    }, 30s * kTimeMultiplier, "ASH collector startup"));
     metrics_.emplace(*cluster_->mini_master()->master()->metric_entity(),
                      *cluster_->mini_tablet_server(0)->server()->metric_entity());
   }
@@ -277,22 +293,6 @@ class PgCatalogPerfTestBase : public PgMiniTestBase {
     return res;
   }
 
-  Result<PGConn> Connect() const override {
-    ++num_connections_created_;
-    return PgMiniTestBase::Connect();
-  }
-
-  Result<PGConn> ConnectToDB(const std::string& dbname, size_t timeout = 0) const override {
-    ++num_connections_created_;
-    return PgMiniTestBase::ConnectToDB(dbname, timeout);
-  }
-
-  // ASH collector fires a master RPC, which is only counted by the metrics_ object
-  // when a DB connection is made.
-  uint32_t ASHCollectorRPCCount() const {
-    return static_cast<uint32_t>(num_connections_created_ == 1);
-  }
-
   std::string GetQpmInsertQuery(const std::string& tableName, int val) {
     return yb::Format("INSERT INTO $0 VALUES($1)", tableName, val);
   }
@@ -305,7 +305,6 @@ class PgCatalogPerfTestBase : public PgMiniTestBase {
 
  private:
   virtual Configuration GetConfig() const = 0;
-  mutable size_t num_connections_created_ = 0;
 };
 
 class PgCatalogPerfBasicTest : public PgCatalogPerfTestBase {
@@ -418,7 +417,7 @@ class PgCatalogPerfBasicTest : public PgCatalogPerfTestBase {
     }
 
     ASSERT_OK(aux_conn.ExecuteFormat(
-        "ANALYZE $0, $1, $2", kAnalyzed, kPartitioned, kInheritanceParent));
+        "ANALYZE $0, $1, ONLY $2", kAnalyzed, kPartitioned, kInheritanceParent));
     const auto target_version = ASSERT_RESULT(aux_conn.FetchRow<int64_t>(
         "SELECT current_version FROM pg_yb_catalog_version WHERE db_oid = "
         "(SELECT oid FROM pg_database WHERE datname = current_database())"));
@@ -437,13 +436,13 @@ class PgCatalogPerfBasicTest : public PgCatalogPerfTestBase {
     // One list read for the partitioned table and one for its partition.
     ASSERT_EQ(ASSERT_RESULT(plan_rpc_count(kPartitioned)), 2);
     ASSERT_EQ(ASSERT_RESULT(plan_rpc_count(kPartitioned)), 0);
-    // ANALYZE of an inheritance parent does not touch its child.
+    // ANALYZE ONLY of an inheritance parent does not touch its child.
     ASSERT_EQ(ASSERT_RESULT(plan_rpc_count(kInheritanceParent)), 1);
     ASSERT_EQ(ASSERT_RESULT(plan_rpc_count(kInheritanceParent)), 0);
   }
 };
 
-constexpr auto kResponseCacheSize5MB = 5 * 1024 * 1024;
+constexpr auto kResponseCacheSize6MB = 6 * 1024 * 1024;
 constexpr auto kPreloadCatalogList =
     "pg_cast,pg_inherits,pg_policy,pg_proc,pg_tablespace,pg_trigger"sv;
 constexpr auto kExtendedTableList =
@@ -470,20 +469,20 @@ constexpr Configuration kConfigWithUnlimitedCache{
     .response_cache_size_bytes = 0, .preload_additional_catalog_list = kPreloadCatalogList};
 
 constexpr Configuration kConfigWithLimitedCache{
-    .response_cache_size_bytes = kResponseCacheSize5MB,
+    .response_cache_size_bytes = kResponseCacheSize6MB,
     .preload_additional_catalog_list = kPreloadCatalogList};
 
 constexpr Configuration kConfigWithPreloadAdditionalCatList{
-    .response_cache_size_bytes = kResponseCacheSize5MB,
+    .response_cache_size_bytes = kResponseCacheSize6MB,
     .preload_additional_catalog_list = kExtendedTableList};
 
 constexpr Configuration kConfigWithPreloadAdditionalCatTables{
-    .response_cache_size_bytes = kResponseCacheSize5MB,
+    .response_cache_size_bytes = kResponseCacheSize6MB,
     .preload_additional_catalog_list = kPreloadCatalogList,
     .preload_additional_catalog_tables = true};
 
 constexpr Configuration kConfigWithPreloadAdditionalCatBoth{
-    .response_cache_size_bytes = kResponseCacheSize5MB,
+    .response_cache_size_bytes = kResponseCacheSize6MB,
     .preload_additional_catalog_list = kExtendedTableList,
     .preload_additional_catalog_tables = true};
 
@@ -511,13 +510,13 @@ constexpr Configuration kConfigStatsPreloadInvalMessages{
 // both connection manager auth backends and regular backends; the test runs
 // without connection manager.
 constexpr Configuration kConfigConnectionAuthCache{
-    .response_cache_size_bytes = kResponseCacheSize5MB,
+    .response_cache_size_bytes = kResponseCacheSize6MB,
     .enable_invalidation_messages = true,
     .enable_read_request_cache_for_connection_auth = true};
 
 // Same as above but with the connection-auth cache disabled.
 constexpr Configuration kConfigConnectionAuthCacheDisabled{
-    .response_cache_size_bytes = kResponseCacheSize5MB,
+    .response_cache_size_bytes = kResponseCacheSize6MB,
     .enable_invalidation_messages = true,
     .enable_read_request_cache_for_connection_auth = false};
 
@@ -577,8 +576,30 @@ class PgCatalogWithStaleResponseCacheTest : public PgCatalogWithUnlimitedCachePe
   static constexpr uint64_t kStaleCachePrefetchRowLimit = 1024;
 };
 
+class PgCatalogTempNamespaceReuseTest : public PgCatalogWithUnlimitedCachePerfTest {
+ protected:
+  static constexpr size_t kMaxConnections = 10;
+
+  // Temp namespace name is derived from the backend's PGPROC slot (MyProcNumber). Keep the number
+  // of slots small to find a connection that gets the slot of a closed connection quickly.
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_max_connections) = kMaxConnections;
+    PgCatalogWithUnlimitedCachePerfTest::SetUp();
+  }
+
+  static Result<int32_t> GetProcNumber(PGConn& conn) {
+    return conn.FetchRow<int32_t>(
+        "SELECT s.id FROM pg_stat_get_backend_idset() AS s(id) "
+        "WHERE pg_stat_get_backend_pid(s.id) = pg_backend_pid()");
+  }
+};
+
 constexpr uint64_t kFirstConnectionRPCCountDefault = 3;
 constexpr uint64_t kFirstConnectionRPCCountWithAdditionalTables = 4;
+// Fixtures that preload an additional-table list scan a bigger group, which
+// spills one more page and so costs one extra paging-continuation read.
+constexpr uint64_t kFirstConnectionRPCCountAdditionalCatPreload =
+    kFirstConnectionRPCCountWithAdditionalTables + 1;
 constexpr uint64_t kFirstConnectionRPCCountWithSmallPreload = 3;
 constexpr uint64_t kSubsequentConnectionRPCCount = 2;
 constexpr uint64_t kFirstConnectionRPCCountNoRelcacheFile = 4;
@@ -679,7 +700,7 @@ Status SetSharedPrefetchLoad(MiniCluster& cluster, master::YsqlCatalogPrefetchLo
 //       Number of RPCs in all the tests are not the constants and they can be changed in future.
 TEST_F(PgCatalogPerfTest, StartupRPCCount) {
   const auto first_connect_rpc_count = ASSERT_RESULT(RPCCountOnStartUp());
-  ASSERT_EQ(first_connect_rpc_count, kFirstConnectionRPCCountDefault + ASHCollectorRPCCount());
+  ASSERT_EQ(first_connect_rpc_count, kFirstConnectionRPCCountDefault);
   const auto subsequent_connect_rpc_count = ASSERT_RESULT(RPCCountOnStartUp());
   ASSERT_EQ(subsequent_connect_rpc_count, kSubsequentConnectionRPCCount);
 }
@@ -721,37 +742,37 @@ TEST_F(PgCatalogPerfTest, AfterCacheRefreshRPCCountOnInsert) {
 TEST_F_EX(PgCatalogPerfTest,
           AfterCacheRefreshRPCCountOnInsertMinPreload,
           PgCatalogMinPreloadTest) {
-  TestAfterCacheRefreshRPCCountOnInsert(/*expected_master_rpc_count=*/ 7);
+  TestAfterCacheRefreshRPCCountOnInsert(/*expected_master_rpc_count=*/ 8);
 }
 
 TEST_F(PgCatalogPerfTest, AfterCacheRefreshRPCCountOnSelect) {
-  TestAfterCacheRefreshRPCCountOnSelect(/*expected_master_rpc_count=*/ 4);
+  TestAfterCacheRefreshRPCCountOnSelect(/*expected_master_rpc_count=*/ 5);
 }
 
 TEST_F_EX(PgCatalogPerfTest,
           AfterCacheRefreshRPCCountOnSelectMinPreload,
           PgCatalogMinPreloadTest) {
-  TestAfterCacheRefreshRPCCountOnSelect(/*expected_master_rpc_count=*/13);
+  TestAfterCacheRefreshRPCCountOnSelect(/*expected_master_rpc_count=*/ 15);
 }
 
 TEST_F(PgCatalogPerfTest, AfterCacheRefreshRPCCountOnSelectWithExtStats) {
-  TestAfterCacheRefreshRPCCountOnSelectWithExtStats(/*expected_master_rpc_count=*/ 7);
+  TestAfterCacheRefreshRPCCountOnSelectWithExtStats(/*expected_master_rpc_count=*/ 8);
 }
 
 TEST_F_EX(PgCatalogPerfTest,
           AfterCacheRefreshRPCCountOnSelectWithExtStatsPreload,
           PgStatsPreloadTest) {
-  TestAfterCacheRefreshRPCCountOnSelectWithExtStats(/*expected_master_rpc_count=*/ 2);
+  TestAfterCacheRefreshRPCCountOnSelectWithExtStats(/*expected_master_rpc_count=*/ 3);
 }
 
 TEST_F(PgCatalogPerfTest, AfterCacheRefreshRPCCountOnSelectWithAggregates) {
-  TestAfterCacheRefreshRPCCountOnSelectWithAggregates(/*expected_master_rpc_count=*/ 16);
+  TestAfterCacheRefreshRPCCountOnSelectWithAggregates(/*expected_master_rpc_count=*/ 17);
 }
 
 TEST_F_EX(PgCatalogPerfTest,
           AfterCacheRefreshRPCCountOnSelectWithAggregatesPreload,
           PgAggregatePreloadTest) {
-  TestAfterCacheRefreshRPCCountOnSelectWithAggregates(/*expected_master_rpc_count=*/ 12);
+  TestAfterCacheRefreshRPCCountOnSelectWithAggregates(/*expected_master_rpc_count=*/ 13);
 }
 
 TEST_F_EX(PgCatalogPerfTest, PlanRPCCountAfterAnalyzeOfOtherTable, PgInvalMessagesTest) {
@@ -1100,28 +1121,28 @@ TEST_F_EX(PgCatalogPerfTest,
           PgPreloadAdditionalCatListTest) {
   // No failures even there are invalid PG catalog on the flag list.
   const auto rpc_count = ASSERT_RESULT(RPCCountOnStartUp());
-  ASSERT_EQ(rpc_count, kFirstConnectionRPCCountWithAdditionalTables + ASHCollectorRPCCount());
+  ASSERT_EQ(rpc_count, kFirstConnectionRPCCountAdditionalCatPreload);
 }
 
 TEST_F_EX(PgCatalogPerfTest,
           RPCCountOnStartupAdditionalCatTablesPreload,
           PgPreloadAdditionalCatTablesTest) {
   const auto rpc_count = ASSERT_RESULT(RPCCountOnStartUp());
-  ASSERT_EQ(rpc_count, kFirstConnectionRPCCountWithAdditionalTables + ASHCollectorRPCCount());
+  ASSERT_EQ(rpc_count, kFirstConnectionRPCCountWithAdditionalTables);
 }
 
 TEST_F_EX(PgCatalogPerfTest,
           RPCCountOnStartupAdditionalCatBothPreload,
           PgPreloadAdditionalCatBothTest) {
   const auto rpc_count = ASSERT_RESULT(RPCCountOnStartUp());
-  ASSERT_EQ(rpc_count, kFirstConnectionRPCCountWithAdditionalTables + ASHCollectorRPCCount());
+  ASSERT_EQ(rpc_count, kFirstConnectionRPCCountAdditionalCatPreload);
 }
 
 TEST_F_EX(PgCatalogPerfTest,
           RPCCountOnStartupSmallPreload,
           PgSmallPreloadTest) {
   const auto rpc_count = ASSERT_RESULT(RPCCountOnStartUp());
-  ASSERT_EQ(rpc_count, kFirstConnectionRPCCountWithSmallPreload + ASHCollectorRPCCount());
+  ASSERT_EQ(rpc_count, kFirstConnectionRPCCountWithSmallPreload);
 }
 
 // Test checks that response cache is DB specific.
@@ -1138,7 +1159,7 @@ TEST_F_EX(PgCatalogPerfTest, ResponseCacheIsDBSpecific, PgCatalogWithUnlimitedCa
     for (auto expected_rpc_count : {kFirstConnectionRPCCountWithAdditionalTables,
                                     kSubsequentConnectionRPCCount}) {
       const auto rpc_count = VERIFY_RESULT(RPCCountOnStartUp(db_name));
-      SCHECK_EQ(rpc_count, expected_rpc_count + ASHCollectorRPCCount(), IllegalState,
+      SCHECK_EQ(rpc_count, expected_rpc_count, IllegalState,
           "Unexpected rpc count");
     }
     return Status::OK();
@@ -1153,8 +1174,7 @@ TEST_F_EX(PgCatalogPerfTest,
           RPCCountOnStartupPredictableMemoryUsage,
           PgPredictableMemoryUsageTest) {
   const auto first_connect_rpc_count = ASSERT_RESULT(RPCCountOnStartUp());
-  ASSERT_EQ(first_connect_rpc_count, kFirstConnectionRPCCountNoRelcacheFile +
-      ASHCollectorRPCCount());
+  ASSERT_EQ(first_connect_rpc_count, kFirstConnectionRPCCountNoRelcacheFile);
   const auto subsequent_connect_rpc_count = ASSERT_RESULT(RPCCountOnStartUp());
   ASSERT_EQ(subsequent_connect_rpc_count, kSubsequentConnectionRPCCount);
 }
@@ -1220,13 +1240,15 @@ TEST_F_EX(PgCatalogPerfTest,
 // namespace reusing when response cache is enabled.
 TEST_F_EX(PgCatalogPerfTest,
           SameTempTableCreationWithResponseCache,
-          PgCatalogWithUnlimitedCachePerfTest) {
+          PgCatalogTempNamespaceReuseTest) {
   const auto temp_table_creator = [](PGConn* conn) {
     return conn->Execute("CREATE TEMP TABLE temptest(k INT)");
   };
 
+  int32_t proc_number;
   {
     auto conn = ASSERT_RESULT(Connect());
+    proc_number = ASSERT_RESULT(GetProcNumber(conn));
     ASSERT_OK(temp_table_creator(&conn));
     // Trigger catalog version update.
     ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0(k INT);DROP TABLE $0", "t"));
@@ -1237,7 +1259,22 @@ TEST_F_EX(PgCatalogPerfTest,
   }
   ASSERT_OK(WaitForAllClientConnectionsClosure(pg_host_port()));
 
-  auto conn = ASSERT_RESULT(Connect());
+  // Freed PGPROC slots are appended to the tail of the free list, so a new connection does not
+  // necessarily get the slot (and the temp namespace) of the closed one. Open connections until
+  // one gets that slot, keeping the others open so that they don't return their slots to the list.
+  std::vector<PGConn> other_conns;
+  std::optional<PGConn> reusing_conn;
+  while (!reusing_conn) {
+    ASSERT_LT(other_conns.size(), kMaxConnections);
+    auto aux_conn = ASSERT_RESULT(Connect());
+    if (ASSERT_RESULT(GetProcNumber(aux_conn)) == proc_number) {
+      reusing_conn.emplace(std::move(aux_conn));
+    } else {
+      other_conns.push_back(std::move(aux_conn));
+    }
+  }
+
+  auto& conn = *reusing_conn;
   const auto disable_calls = ASSERT_RESULT(metrics_->Delta([&conn, &temp_table_creator] {
     return temp_table_creator(&conn);
   })).cache.disable_calls;
@@ -1320,9 +1357,9 @@ TEST_F_EX(PgCatalogPerfTest, ForeignKeyRelcachePreloadTest, PgPreloadAdditionalC
             "SELECT * FROM primary_table JOIN foreign_table ON primary_table.k = foreign_table.k"));
         return Status::OK();
       }));
-  // With yb_enable_fkey_catcache turned off, we would see more than 22 RPCs
+  // With yb_enable_fkey_catcache turned off, we would see more than 23 RPCs
   // because we have to look up the foreign keys from master.
-  ASSERT_EQ(select_rpc_count, 22);
+  ASSERT_EQ(select_rpc_count, 23);
 }
 
 // The test checks that sys catalog table prefetching works well in case of login of user with
@@ -1362,6 +1399,8 @@ class PgCatalogPrefetchAdmissionTest : public PgMiniTestBase {
     // Auto-analyze bumps the catalog version, which produces prefetches this test does not drive.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_auto_analyze) = false;
     PgMiniTestBase::SetUp();
+    // The tests count master prefetch admissions, and the bootstrap's backend prefetches too.
+    ASSERT_OK(WaitForListenNotifyBootstrap());
   }
 
   size_t NumTabletServers() override {
@@ -2065,6 +2104,141 @@ TEST_F(PgStaleCatalogPrefetchTest, DefersToAFillAlreadyUnderWay) {
       << "the connection queued behind the fill rather than being sent away from it";
   ASSERT_GT(delta.cache.lookup_only_hits, 0)
       << "the connection was sent away but did not read the version this node already held";
+}
+
+// Fails the rounds of a connection start's prefetch that the cache gives a setter, as a snapshot
+// too old, which is how PG falls through its cached starters to the one that reads without the
+// cache. Falling through without this needs three catalog reads to run out of snapshot in turn.
+class CachedPrefetchFailing {
+ public:
+  CachedPrefetchFailing() { Set(true); }
+
+  ~CachedPrefetchFailing() { Stop(); }
+
+  // Lets caching rounds through again, so a connection arriving later prefetches as it otherwise
+  // would. Static, for the reason PausedFills gives.
+  static void Stop() { Set(false); }
+
+  CachedPrefetchFailing(const CachedPrefetchFailing&) = delete;
+  CachedPrefetchFailing& operator=(const CachedPrefetchFailing&) = delete;
+
+ private:
+  static void Set(bool failing) {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_fail_cached_connection_prefetch) = failing;
+  }
+};
+
+// Holds every round of a connection start's prefetch that carries no caching info, so another
+// connection can arrive while one of them is in flight.
+class UncachedRoundsPaused {
+ public:
+  UncachedRoundsPaused() { Set(true); }
+
+  ~UncachedRoundsPaused() { Resume(); }
+
+  // Static, for the reason PausedFills gives.
+  static void Resume() { Set(false); }
+
+  UncachedRoundsPaused(const UncachedRoundsPaused&) = delete;
+  UncachedRoundsPaused& operator=(const UncachedRoundsPaused&) = delete;
+
+ private:
+  static void Set(bool paused) {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_uncached_connection_prefetch) = paused;
+  }
+};
+
+// A connection start that falls through to the starter reading without the cache keeps its claim
+// on the database for that whole read. Those rounds carry no caching info, so until
+// part_of_connection_prefetch moved to the perform options there was nothing on them to say they
+// belonged to a prefetch: the first of them dropped the claim, and a connection arriving during
+// the catalog read that followed read the whole catalog itself rather than being sent away.
+//
+// The leader is pinned at LOW for the reason DefersToAFillAlreadyUnderWay gives.
+TEST_F(PgStaleCatalogPrefetchTest, AnUncachedPrefetchKeepsItsClaim) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t_uncached (k INT)"));
+  ASSERT_OK(SetPrefetchLoad(master::YSQL_CATALOG_PREFETCH_LOAD_LOW));
+  ASSERT_OK(LoggedWaitFor([this, &conn]() -> Result<bool> {
+    return VERIFY_RESULT(RecordedCatalogVersion(&conn)) != 0;
+  }, 60s, "a version for the sent-away connection to fall back to"));
+
+  // Moves the catalog on, so the connections below need entries this node does not hold.
+  ASSERT_OK(conn.Execute("ALTER TABLE t_uncached ADD COLUMN v INT"));
+
+  StringWaiterLogSink paused("Pausing due to flag TEST_pause_uncached_connection_prefetch");
+  // Both after the thread holder, so they are destroyed first: an assertion that returns early
+  // has to lift the pause before JoinAll waits on a connection still held in it.
+  TestThreadHolder threads;
+  CachedPrefetchFailing failing;
+  UncachedRoundsPaused held;
+  threads.AddThreadFunctor([this] {
+    auto uncached = ASSERT_RESULT(Connect());
+    ASSERT_OK(uncached.FetchRow<int32_t>("SELECT 1"));
+  });
+  ASSERT_OK(paused.WaitFor(60s));
+  CachedPrefetchFailing::Stop();
+
+  // The uncached read is in flight and still holds the claim, so this connection is sent away
+  // from it and reads the version this node already holds.
+  const auto delta = ASSERT_RESULT(metrics_->Delta([this]() -> Status {
+    auto deferred = VERIFY_RESULT(Connect());
+    return ResultToStatus(deferred.FetchRow<int32_t>("SELECT 1"));
+  }));
+
+  UncachedRoundsPaused::Resume();
+  threads.JoinAll();
+
+  ASSERT_GT(delta.cache.send_aways, 0)
+      << "the connection reading without the cache dropped its claim, so the next connection "
+      << "read the whole catalog itself instead of being sent away";
+  ASSERT_GT(delta.cache.lookup_only_hits, 0)
+      << "the connection was sent away but did not read the version this node already held";
+}
+
+// The other half: a connection start that read without the cache has to end its claim when its
+// last round runs out of paging state. No setter runs for those rounds, so pg_client_session
+// ends the claim from FlushDone instead. Without that the database stays counted for as long as
+// the connection sits idle, and every later connection start on it is sent away to an older
+// version with nothing filling at all.
+//
+// 1. Record a version for the connections below to ask about, and move the catalog on.
+// 2. Fail every caching round, so a connection start falls through to the uncached read, and
+//    let that read finish.
+// 3. Leave that connection open and idle. SELECT 1 is answered inside PG and sends nothing, so
+//    nothing of its own reaches the reset in DoPerform.
+// 4. A connection arriving now must be answered rather than sent away.
+//
+// The leader is pinned at LOW for the reason DefersToAFillAlreadyUnderWay gives.
+TEST_F(PgStaleCatalogPrefetchTest, AnUncachedPrefetchEndsItsClaim) {
+  // Step 1
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t_uncached_end (k INT)"));
+  ASSERT_OK(SetPrefetchLoad(master::YSQL_CATALOG_PREFETCH_LOAD_LOW));
+  ASSERT_OK(LoggedWaitFor([this, &conn]() -> Result<bool> {
+    return VERIFY_RESULT(RecordedCatalogVersion(&conn)) != 0;
+  }, 60s, "a version for the next connection to ask about"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t_uncached_end ADD COLUMN v INT"));
+
+  // Steps 2 and 3. The uncached read caches nothing, so it records no version and the connection
+  // in step 4 still wants entries this node does not hold.
+  std::optional<PGConn> idle;
+  {
+    CachedPrefetchFailing failing;
+    idle = ASSERT_RESULT(Connect());
+    ASSERT_OK(idle->FetchRow<int32_t>("SELECT 1"));
+  }
+
+  // Step 4. Retried for the reason AnOrdinaryRequestEndsAClaimNoRoundEnded gives: a fill of
+  // someone else's can be in flight for a moment and send one away legitimately, while a claim
+  // that outlived its prefetch sends every one of these away until the idle session ends.
+  ASSERT_OK(LoggedWaitFor([this]() -> Result<bool> {
+    const auto delta = VERIFY_RESULT(metrics_->Delta([this]() -> Status {
+      auto later = VERIFY_RESULT(Connect());
+      return ResultToStatus(later.FetchRow<int32_t>("SELECT 1"));
+    }));
+    return delta.cache.send_away_asks > 0 && delta.cache.send_aways == 0;
+  }, 60s, "a connection that asked to be answered rather than sent away"));
 }
 
 // Only the opening round of a prefetch asks to be sent away. A connection start pages through

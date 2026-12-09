@@ -39,6 +39,7 @@
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_vector_indexes.h"
+#include "yb/tablet/transaction_participant.h"
 
 #include "yb/util/atomic.h"
 #include "yb/util/debug-util.h"
@@ -55,6 +56,8 @@
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/stol_utils.h"
+
+#include "yb/vector_index/vector_lsm_metadata.h"
 
 using std::string;
 
@@ -77,6 +80,14 @@ DEFINE_RUNTIME_int32(tablet_snapshot_op_slow_log_threshold_ms, 1000,
     "and by bootstrap with --force_recover_flushed_frontier) that take at least this many "
     "milliseconds are logged at INFO level. Faster steps are logged at VLOG(1).");
 TAG_FLAG(tablet_snapshot_op_slow_log_threshold_ms, advanced);
+
+// An AutoFlag because a follower postponing the operation relies on its leader not resending to it
+// immediately, which older leaders do, see PeerMessageQueue::ResponseFromPeer. Until it is promoted
+// nothing waits, since a follower waiting while applying the operation would block UpdateConsensus.
+DEFINE_RUNTIME_AUTO_bool(snapshot_wait_for_pending_applies, kLocalVolatile, false, true,
+    "Wait for transactions committed before a snapshot checkpoint to be written to regular DB "
+    "before creating the checkpoint. Followers postpone applying the operation that creates it "
+    "instead of waiting while applying it.");
 
 DEFINE_test_flag(int32, delay_tablet_split_metadata_restore_secs, 0,
     "How much time in secs to delay restoring tablet split metadata after restoring "
@@ -182,6 +193,17 @@ void CleanupLastSnapshotHybridTime(
   if (env.FileExists(path)) {
     WARN_NOT_OK(env.DeleteFile(path), "Failed to cleanup last snapshot time");
   }
+}
+
+// Filters the vector index storage in dir, which is from a later point, at hybrid_time.
+// TODO(vector_index): on an xCluster target the deletions are at local hybrid times, while the
+// rows keep the hybrid times of the source.
+Status SetVectorIndexHybridTimeFilter(const std::string& dir, HybridTime hybrid_time) {
+  // The same env VectorLSM loads its manifest with.
+  SCHECK(VERIFY_RESULT(
+             vector_index::VectorLSMSetHybridTimeFilter(Env::Default(), dir, hybrid_time)),
+         IllegalState, Format("Failed to load the vector index manifest in $0", dir));
+  return Status::OK();
 }
 
 }  // namespace
@@ -417,6 +439,16 @@ Status TabletSnapshots::Create(const CreateSnapshotData& data) {
   RETURN_NOT_OK(scoped_read_operation);
 
   auto step_start = MonoTime::Now();
+  auto* participant = tablet().transaction_participant();
+  if (data.snapshot_hybrid_time && participant && FLAGS_snapshot_wait_for_pending_applies) {
+    // Restore drops intents, so transactions committed at or before the snapshot hybrid time must
+    // be fully written to regular DB. Their APPLY operations precede this one, but large ones are
+    // written by ApplyIntentsTask after it. Followers postpone this operation instead of waiting
+    // here, see TabletPeer::PostponeApply.
+    RETURN_NOT_OK(participant->WaitForPendingApplies(data.snapshot_hybrid_time));
+    step_start = LogSnapshotStepDone(LogPrefix(), "Snapshot wait for pending applies", step_start);
+  }
+
   Status s;
   {
     SCOPED_WAIT_STATUS(Snapshot_WaitingForFlush);
@@ -503,6 +535,15 @@ Status TabletSnapshots::Create(const CreateSnapshotData& data) {
 
     RETURN_NOT_OK(patcher.Load());
     RETURN_NOT_OK(patcher.SetHybridTimeFilter(std::nullopt, snapshot_hybrid_time));
+
+    // The vector index storages have the writes after snapshot_hybrid_time too.
+    for (const auto& child : VERIFY_RESULT(env.GetChildren(tmp_snapshot_dir, ExcludeDots::kTrue))) {
+      if (child.starts_with(docdb::kVectorIndexDirPrefix)) {
+        RETURN_NOT_OK(SetVectorIndexHybridTimeFilter(
+            docdb::GetStorageCheckpointDir(tmp_snapshot_dir, child), snapshot_hybrid_time));
+      }
+    }
+
     step_start = LogSnapshotStepDone(LogPrefix(), "Snapshot hybrid time filter", step_start);
   }
 
@@ -816,7 +857,12 @@ Status TabletSnapshots::RestoreCheckpoint(
     // which bootstrap would then replay and fail again: the merge may leave it unlisted, and it is
     // deleted below. One that stays listed fails OpenStorages as without the stamp.
     for (const auto& dir : vector_index_dirs) {
-      RETURN_NOT_OK(ResultToStatus(docdb::ForceVectorIndexStorageOpId(dir, frontier.op_id())));
+      const auto stamped = VERIFY_RESULT(docdb::ForceVectorIndexStorageOpId(dir, frontier.op_id()));
+      // The storages are from a later point than restore_at, which the regular DB is cut at.
+      // The stamp has just loaded the manifest, so failing to load it again is unexpected.
+      if (stamped && restore_at) {
+        RETURN_NOT_OK(SetVectorIndexHybridTimeFilter(dir, restore_at));
+      }
     }
   }
 

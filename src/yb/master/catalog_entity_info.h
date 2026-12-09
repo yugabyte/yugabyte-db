@@ -58,6 +58,7 @@
 
 #include "yb/qlexpr/index.h"
 #include "yb/tablet/metadata.pb.h"
+#include "yb/tserver/tserver_types.pb.h"
 
 #include "yb/util/cow_object.h"
 #include "yb/util/monotime.h"
@@ -189,6 +190,14 @@ struct TabletReplica {
 
   std::string fs_data_dir;
 
+  // Tiered storage, from the tablet report (ReportedTabletPB): the tier the replica's SSTs are on
+  // (empty while a migration straddles two, or while a replica with a target is not open yet),
+  // its persisted target tier (empty without one) and where it stands relative to that target.
+  // All unset when the tserver runs without --enable_tiered_storage.
+  std::string current_storage_tier;
+  std::string target_storage_tier;
+  tserver::TierMigrationStatusPB::State tier_migration_state = tserver::TierMigrationStatusPB::NONE;
+
   TabletReplicaDriveInfo drive_info;
 
   TabletLeaderLeaseInfo leader_lease_info;
@@ -200,6 +209,10 @@ struct TabletReplica {
   TabletReplica() : time_updated(MonoTime::Now()) {}
 
   void UpdateFrom(const TabletReplica& source);
+
+  // The tiered-storage fields from source, or unset when source is null. A tablet report
+  // describes them for the sender's own replica only.
+  void UpdateStorageTierInfo(const TabletReplica* source);
 
   void UpdateDriveInfo(const TabletReplicaDriveInfo& info);
 
@@ -454,6 +467,21 @@ class TabletInfo : public MetadataCowWrapper<PersistentTabletInfo> {
   DISALLOW_COPY_AND_ASSIGN(TabletInfo);
 };
 
+// Find the **index** of ddl_state in pb.ysql_ddl_txn_verifier_state with
+// smallest sub-transaction id >= sub_txn_id.
+// Entries of ysql_ddl_txn_verifier_state are sorted in increasing order of sub-transaction id.
+// See comment in catalog_entity_info.proto for more details.
+// Returns length of ysql_ddl_txn_verifier_state if no such state is found.
+inline int YsqlFirstDdlStateAtOrAfterSubTxn(const SysTablesEntryPB& pb, SubTransactionId sub_txn) {
+  const auto& ddl_states = pb.ysql_ddl_txn_verifier_state();
+  auto it = std::lower_bound(
+      ddl_states.begin(), ddl_states.end(), sub_txn, [](const auto& ddl_state, uint32_t value) {
+        return ddl_state.sub_transaction_id() < value;
+      });
+
+  return static_cast<int>(std::distance(ddl_states.begin(), it));
+}
+
 // The data related to a table which is persisted on disk.
 // This portion of TableInfo is managed via CowObject.
 // It wraps the underlying protobuf to add useful accessors.
@@ -563,19 +591,9 @@ struct PersistentTableInfo : public Persistent<SysTablesEntryPB> {
     return pb.ysql_ddl_txn_verifier_state(pb.ysql_ddl_txn_verifier_state_size() - 1);
   }
 
-  // Find the **index** of ddl_state in ysql_ddl_txn_verifier_state with
-  // smallest sub-transaction id >= sub_txn_id.
-  // Entries of ysql_ddl_txn_verifier_state are sorted in increasing order of sub-transaction id.
-  // See comment in catalog_entity_info.proto for more details.
-  // Returns length of ysql_ddl_txn_verifier_state if no such state is found.
+  // See YsqlFirstDdlStateAtOrAfterSubTxn.
   int ysql_first_ddl_state_at_or_after_sub_txn(SubTransactionId sub_txn) const {
-    const auto& ddl_states = ysql_ddl_txn_verifier_state();
-    auto it = std::lower_bound(
-        ddl_states.begin(), ddl_states.end(), sub_txn, [](const auto& ddl_state, uint32_t value) {
-          return ddl_state.sub_transaction_id() < value;
-        });
-
-    return static_cast<int>(std::distance(ddl_states.begin(), it));
+    return YsqlFirstDdlStateAtOrAfterSubTxn(pb, sub_txn);
   }
 
   bool is_being_deleted_by_ysql_ddl_txn() const {
@@ -1212,6 +1230,61 @@ class UDTypeInfo : public RefCountedThreadSafe<UDTypeInfo>,
   DISALLOW_COPY_AND_ASSIGN(UDTypeInfo);
 };
 
+struct PersistentCdcsdkPublicationDdlStateInfo
+    : public Persistent<SysCdcsdkPublicationDdlStateEntryPB> {};
+
+// In-flight record of a publication DDL. See SysCdcsdkPublicationDdlStateEntryPB.
+class CdcsdkPublicationDdlStateInfo
+    : public MetadataCowWrapper<PersistentCdcsdkPublicationDdlStateInfo>,
+      public CatalogEntityWithTasks {
+ public:
+  CdcsdkPublicationDdlStateInfo(
+      CdcsdkPublicationId publication_id, const TransactionId& transaction_id,
+      scoped_refptr<TasksTracker> tasks_tracker)
+      : CatalogEntityWithTasks(std::move(tasks_tracker)),
+        publication_id_(std::move(publication_id)),
+        transaction_id_(transaction_id) {}
+  ~CdcsdkPublicationDdlStateInfo() = default;
+
+  const std::string& id() const override { return publication_id_.ToString(); }
+  const CdcsdkPublicationId& publication_id() const { return publication_id_; }
+
+  static CdcsdkPublicationId MakeId(
+      const NamespaceId& namespace_id, const std::string& publication_name) {
+    return CdcsdkPublicationId(namespace_id + publication_name);
+  }
+
+  const TransactionId& transaction_id() const { return transaction_id_; }
+
+  // Set when PG aborts the DDL while the AlterPublicationAddTables RPC is still adding tables,
+  // e.g. after PG timed out waiting for the RPC. Before writing AWAITING_COMMIT, the RPC checks
+  // this flag and fails if it is set.
+  void SetTxnAbortedWhileInProgress() { txn_aborted_while_in_progress_ = true; }
+  bool txn_aborted_while_in_progress() const { return txn_aborted_while_in_progress_; }
+
+  // Set by the loader on an IN_PROGRESS record. Its AlterPublicationAddTables RPC ran on an earlier
+  // leader, so no RPC here will mark it ABORTED, and the commit/abort report or the verification
+  // task has to do so.
+  void SetRpcLost() { rpc_lost_ = true; }
+  bool rpc_lost() const { return rpc_lost_; }
+
+  // Set once the record is deleted. A verification task may still hold this object afterwards and
+  // must not act on it: a new DDL on the same publication gets a new record with the same
+  // publication_id_, so acting on the old object could change the new record.
+  void SetDeleted() { deleted_ = true; }
+  bool deleted() const { return deleted_; }
+
+ private:
+  // namespace_id + publication name, built by MakeId.
+  const CdcsdkPublicationId publication_id_;
+  const TransactionId transaction_id_;
+  std::atomic<bool> txn_aborted_while_in_progress_{false};
+  std::atomic<bool> rpc_lost_{false};
+  std::atomic<bool> deleted_{false};
+
+  DISALLOW_COPY_AND_ASSIGN(CdcsdkPublicationDdlStateInfo);
+};
+
 // This wraps around the proto containing information about what locks have been taken.
 // It will be used for LockObject persistence.
 struct PersistentObjectLockInfo : public Persistent<SysObjectLockEntryPB> {};
@@ -1527,6 +1600,9 @@ class UniverseReplicationInfoBase {
  public:
   Result<std::shared_ptr<XClusterRpcTasks>> GetOrCreateXClusterRpcTasks(
       google::protobuf::RepeatedPtrField<HostPortPB> producer_masters);
+
+  // Reloads the certificates of the cached XClusterRpcTasks, if there is one.
+  Status ReloadCertificates();
 
  protected:
   explicit UniverseReplicationInfoBase(xcluster::ReplicationGroupId replication_group_id)

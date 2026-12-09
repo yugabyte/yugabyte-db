@@ -108,8 +108,10 @@ public class TestYsqlDump extends BasePgSQLTest {
    */
   public static final String RESTRICT_KEY = "test";
 
+  // TODO(#37891): widened to accept the "19devel" major; tighten back to
+  // "<int>.<int>" once pg19 ships a numeric version.
   private static Pattern VERSION_NUMBER_PATTERN = Pattern.compile(
-      " version [0-9]+[.][0-9]+-YB-([0-9]+[.]){3}[0-9]+-b[0-9]+");
+      " version [0-9A-Za-z.]+-YB-([0-9]+[.]){3}[0-9]+-b[0-9]+");
 
   private static String  VERSION_NUMBER_REPLACEMENT_STR =
       " version X.X-YB-X.X.X.X-bX";
