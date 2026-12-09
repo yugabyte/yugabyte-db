@@ -186,6 +186,31 @@ func TestArchiveKeepsMultiLineYsqlAuditRecordsForACustomLogLinePrefix(t *testing
 	}
 }
 
+// pgaudit logs at pgaudit.log_level when pgaudit.log_client is on, and log_error_verbosity=verbose
+// puts the SQLSTATE after the severity.
+func TestArchiveKeepsYsqlAuditRecordsAtAnyLevel(t *testing.T) {
+	fixture := strings.Join([]string{
+		`2024-04-19 15:26:08.973 UTC [10011] WARNING:  AUDIT: SESSION,1,1,READ,SELECT,,,warning,<none>`,
+		`2024-04-19 15:26:08.974 UTC [10011] NOTICE:  AUDIT: SESSION,2,1,READ,SELECT,,,notice,<none>`,
+		`2024-04-19 15:26:08.975 UTC [10011] DEBUG:  AUDIT: SESSION,3,1,READ,SELECT,,,debug,<none>`,
+		`2024-04-19 15:26:08.976 UTC [10011] LOG:  00000: AUDIT: SESSION,4,1,READ,SELECT,,,verbose,<none>`,
+		`2024-04-19 15:26:09.100 UTC [10011] LOG:  00000: statement: SELECT 1`,
+		`2024-04-19 15:26:09.200 UTC [10011] WARNING:  01000: not an audit record`,
+		"",
+	}, "\n")
+
+	got := runAuditArchive(t, fixture, "archive_postgres_audit_lines", "postgresql-1.log")
+
+	for _, want := range []string{",,,warning,", ",,,notice,", ",,,debug,", ",,,verbose,"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("archive missing %q\ngot:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "statement: SELECT 1") || strings.Contains(got, "not an audit") {
+		t.Errorf("archive wrongly included non-audit content:\n%s", got)
+	}
+}
+
 // log_destination=jsonlog writes one JSON object per line, with newlines and quotes inside values
 // escaped, as PostgreSQL's jsonlog.c does.
 func TestArchiveKeepsYsqlJsonlogAuditRecords(t *testing.T) {

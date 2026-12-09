@@ -85,7 +85,13 @@ func runPurgeOnJsonlogDir(t *testing.T, preserveAuditLogs bool) {
 		[]byte(`{"timestamp":"2024-04-19 15:26:08.973 UTC","error_severity":"LOG",`+
 			`"message":"AUDIT: SESSION,1,1,READ,SELECT,,,x,<none>"}`+"\n"),
 		2*day)
-	// jsonlog only: no .log twin holds its audit records.
+	// Written before jsonlog was turned on: no .json twin.
+	write("postgresql-0.log",
+		[]byte("2024-04-18 15:26:08.973 UTC [1] WARNING:  AUDIT: SESSION,1,1,READ,SELECT,,,w,<none>\n"),
+		3*day)
+	// log_destination=jsonlog: the syslogger still opens the .log, which gets only stray stderr
+	// output.
+	write("postgresql-3.log", []byte("stray stderr output\n"), time.Hour)
 	write("postgresql-3.json",
 		[]byte(`{"timestamp":"2024-04-21 10:00:00.000 UTC","error_severity":"LOG",`+
 			`"message":"AUDIT: SESSION,2,1,READ,SELECT,,,y,<none>"}`+"\n"),
@@ -106,6 +112,8 @@ func runPurgeOnJsonlogDir(t *testing.T, preserveAuditLogs bool) {
 		"postgresql-a.log.gz":  false,
 		"postgresql-b.json.gz": false,
 		"postgresql-c.log.gz":  true,
+		"postgresql-0.log":     false,
+		"postgresql-0.log.gz":  true,
 		"postgresql-1.log":     false,
 		"postgresql-1.log.gz":  true,
 		"postgresql-1.json":    false,
@@ -114,13 +122,16 @@ func runPurgeOnJsonlogDir(t *testing.T, preserveAuditLogs bool) {
 		"postgresql-3.json":    false,
 		"postgresql-3.json.gz": true,
 		// The newest file of each format may still be open, so it stays plain.
-		"postgresql-2.log":                         true,
-		"postgresql-2.json":                        true,
-		"audit/ysql/postgresql-1.log.audit.log.gz": true,
-		// postgresql-1.json has a .log twin, which is archived instead.
-		"audit/ysql/postgresql-1.audit.json.gz": false,
-		"audit/ysql/postgresql-3.audit.json.gz": true,
-		"audit/ysql/postgresql-0.audit.json":    false,
+		"postgresql-2.log":  true,
+		"postgresql-2.json": true,
+		// A .log is archived only without a .json twin, which gets every record when jsonlog
+		// is on.
+		"audit/ysql/postgresql-0.log.audit.log.gz": true,
+		"audit/ysql/postgresql-1.log.audit.log.gz": false,
+		"audit/ysql/postgresql-1.audit.json.gz":    true,
+		"audit/ysql/postgresql-3.log.audit.log.gz": false,
+		"audit/ysql/postgresql-3.audit.json.gz":    true,
+		"audit/ysql/postgresql-0.audit.json":       false,
 	} {
 		_, err := os.Stat(filepath.Join(logDir, name))
 		if exists := err == nil; exists != wantExists {
