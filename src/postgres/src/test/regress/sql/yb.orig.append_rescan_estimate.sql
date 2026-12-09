@@ -52,6 +52,14 @@ select format('create table ar.r_hash2_%s partition of ar.r_hash2 for values wit
               i, i)
 from generate_series(0, 3) i \gexec
 
+-- The rows of a = 11, of a = 21 and of a = 31 are in two partitions each.
+create table ar.r_range2 (a int, k int, v int, primary key (a asc, k asc))
+    partition by range (a, k);
+create table ar.r_range2_1 partition of ar.r_range2 for values from (1, 1) to (11, 1051);
+create table ar.r_range2_2 partition of ar.r_range2 for values from (11, 1051) to (21, 2051);
+create table ar.r_range2_3 partition of ar.r_range2 for values from (21, 2051) to (31, 3051);
+create table ar.r_range2_4 partition of ar.r_range2 for values from (31, 3051) to (41, 1);
+
 -- The second partition is partitioned again, by the same key in ar.r_sub and
 -- by a column that no join clause equates in ar.r_subv.
 create table ar.r_sub (k int, v int, primary key (k asc))
@@ -78,9 +86,11 @@ insert into ar.r_range select k, k from generate_series(1, 4000) k;
 insert into ar.r_hash select * from ar.r_range;
 insert into ar.r_list select (k / 50) % 8, k, v from ar.r_range;
 insert into ar.r_hash2 select (k - 1) / 100 + 1, (k - 1) % 100 + 1, v from ar.r_range;
+insert into ar.r_range2 select (k - 1) / 100 + 1, k, v from ar.r_range;
 insert into ar.r_sub select * from ar.r_range;
 insert into ar.r_subv select * from ar.r_range;
-analyze ar.r_range, ar.r_hash, ar.r_list, ar.r_hash2, ar.r_sub, ar.r_subv;
+analyze ar.r_range, ar.r_hash, ar.r_list, ar.r_hash2, ar.r_range2, ar.r_sub,
+        ar.r_subv;
 
 -- Partitions of unequal sizes: 3000 rows with one value of g in the first and
 -- 1000 rows with ten values of g in the second.  Three of the four outer rows
@@ -179,10 +189,16 @@ insert into ar.queries values
      'select * from ar.s s join ar.r_hash r on r.k = s.id'),
     (13, 'hash on two columns', '',
      'select * from ar.s s join ar.r_hash2 r on r.a = s.a and r.b = s.b'),
+    (14, 'range on two columns', '',
+     'select * from ar.s s join ar.r_range2 r on r.a = s.a and r.k = s.id'),
+    (15, 'range, another condition on the key', '',
+     'select * from ar.s s join ar.r_range r on r.k = s.id where r.k > 0'),
     (21, 'list, 500 rows for each key', '',
      'select * from ar.s s join ar.r_list r on r.g = s.g'),
     (22, 'list, partitions of unequal sizes', '',
      'select * from ar.s_skew s join ar.r_skew r on r.g = s.g'),
+    (23, 'list, key computed under a full join', '',
+     'select * from ar.s s full join (select id, coalesce(g, 0) c from ar.s) n on n.id = s.id left join ar.r_list r on r.g = n.c'),
     (31, 'partitioned again by the join key', '',
      'select * from ar.s s join ar.r_sub r on r.k = s.id'),
     (32, 'partitioned again by another column', '',
@@ -193,6 +209,8 @@ insert into ar.queries values
      'select * from ar.s s join ar.r_list r on r.g = s.g'),
     (43, 'range, inequality on the partition key', '',
      'select * from ar.s s join ar.r_range r on r.k > s.id'),
+    (44, 'range on two columns, one joined', '',
+     'select * from ar.s s join ar.r_range2 r on r.a = (s.id - 1) / 1400 * 10 + 11'),
     (51, 'range, keys above every partition', '',
      'select * from ar.s s left join ar.r_range r on r.k = s.id + 4000');
 
@@ -216,6 +234,9 @@ order by qid;
 -- of the four here.  The Append is costed as all four partitions.  Its row
 -- estimate is the sum of the partitions' estimates, none of which takes the
 -- outer row's value into account.
+-- 44: the join clause equates the first of the two partition key columns with
+-- 11, 21 or 31, and a rescan runs the two partitions that hold the value's
+-- rows.  The Append is costed as all four partitions and their rows.
 -- 51: no partition holds a key of the outer rows, so no partition runs.  The
 -- Append is costed as one partition and one row for each rescan, because the
 -- estimate does not compare the outer rows' values with the partition bounds
