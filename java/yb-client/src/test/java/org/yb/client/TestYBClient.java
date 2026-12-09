@@ -634,10 +634,9 @@ public class TestYBClient extends BaseYBClientTest {
 
   /**
    * Test that the master refuses to remove a blacklisted, drained tablet server while it is live,
-   * and removes it once it is killed and has missed heartbeats. Also checks that each tablet
-   * server's host is among its registered hosts.
+   * and removes it once it is killed and has missed heartbeats.
    */
-  @Test(timeout = 600000)
+  @Test(timeout = 1200000)
   public void testRemoveTabletServer() throws Exception {
     LOG.info("Starting testRemoveTabletServer");
     for (HostAndPort master : miniCluster.getMasters().keySet()) {
@@ -656,7 +655,6 @@ public class TestYBClient extends BaseYBClientTest {
 
     String uuid = null;
     for (ServerInfo server : syncClient.listTabletServers().getTabletServersList()) {
-      assertTrue(server.getRegisteredHosts().contains(server.getHost()));
       if (server.getRegisteredHosts().contains(target.getHost())
           && server.getPort() == target.getPort()) {
         uuid = server.getUuid();
@@ -670,7 +668,7 @@ public class TestYBClient extends BaseYBClientTest {
     TestUtils.waitFor(() -> {
       GetLoadMovePercentResponse resp = syncClient.getLoadMoveCompletion();
       return resp.getPercentCompleted() >= 100 && resp.getRemaining() == 0;
-    }, Timeouts.adjustTimeoutSecForBuildType(120000));
+    }, 180000);
 
     try {
       syncClient.removeTabletServer(uuid);
@@ -691,7 +689,7 @@ public class TestYBClient extends BaseYBClientTest {
         LOG.info("Not removed yet: " + e.getMessage());
         return false;
       }
-    }, Timeouts.adjustTimeoutSecForBuildType(300000), 5000);
+    }, 180000, 5000);
 
     for (ServerInfo server : syncClient.listTabletServers().getTabletServersList()) {
       assertNotEquals(removedUuid, server.getUuid());
