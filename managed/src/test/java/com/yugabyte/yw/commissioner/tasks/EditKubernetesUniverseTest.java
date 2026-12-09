@@ -1885,8 +1885,8 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
   @Test
   public void testRerunAfterUnsafeEditFailureStaysNonRollbackable() throws InterruptedException {
     TaskInfo rerun = rerunMemoryEditAbortedAfterFreeze(/* firstAttemptCrossesCheckpoint */ true);
-    // The first attempt rolled pods past its rollback checkpoint, so the rerun must not be
-    // rollbackable even though its own freeze captures a new checkpoint.
+    // The first attempt rolled pods past its rollback checkpoint, so the rerun keeps that
+    // checkpoint and must not be rollbackable.
     Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
     assertFalse(universe.getStateTransitionDetails().isRollbackSafe());
     // "before" is the pre-edit state and "target" is the rerun's own spec. (This attempt fails
@@ -1911,7 +1911,26 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
   public void testRerunAfterSafeWindowEditFailureStaysRollbackable() throws InterruptedException {
     TaskInfo rerun = rerunMemoryEditAbortedAfterFreeze(/* firstAttemptCrossesCheckpoint */ false);
     Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
-    assertTrue(universe.getStateTransitionDetails().isRollbackSafe());
+    StateTransitionDetails details = universe.getStateTransitionDetails();
+    assertTrue(details.isRollbackSafe());
+    assertEquals(Boolean.TRUE, details.getRollbackSupported());
+    // The rerun keeps the first attempt's "before". Its own pre-freeze snapshot would name the
+    // first attempt as the lock holder; the first attempt's has no lock holder.
+    assertNull(firstAttemptBefore.placementModificationTaskUuid);
+    assertNull(details.getBeforeUniverseDetails().placementModificationTaskUuid);
+    assertEquals(
+        Json.toJson(firstAttemptBefore.getPrimaryCluster().userIntent),
+        Json.toJson(details.getBeforeUniverseDetails().getPrimaryCluster().userIntent));
+    // The target is the rerun's own spec.
+    assertEquals(
+        new K8SNodeResourceSpec().memoryGib + 2.0,
+        details
+            .getTargetUniverseDetails()
+            .getPrimaryCluster()
+            .userIntent
+            .tserverK8SNodeResourceSpec
+            .memoryGib,
+        0);
     assertTrue(commissioner.canTaskRollbackDetailed(rerun));
   }
 
