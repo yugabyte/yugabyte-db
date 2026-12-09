@@ -34,7 +34,7 @@ A deletion is the pair (vector id, hybrid time): the vector is not visible at th
 - the batch hybrid time, for a non-transactional write;
 - the local batch hybrid time on an xCluster target, for both of its paths. The source time could be below the cutoff of a past compaction of the target, see below. The rows keep the source times there, so the vectors inserted on a target give their chunk no `min_vector_hybrid_time`, which keeps their deletions.
 
-A DELETE or UPDATE rolled back to a savepoint produces no deletion (#36288): the delete list carries its subtransaction, and the apply skips the lists of aborted ones. Compaction would otherwise drop the vector of a live row.
+A DELETE or UPDATE rolled back to a savepoint produces no deletion (#36288): the delete list carries its subtransaction, and the apply skips the lists of aborted ones. Compaction would otherwise drop the vector of a live row. Delete lists written before `vector_index_delete_list_with_subtransaction` have no subtransaction and are applied anyway; tables without the reverse mapping are not supported on such releases.
 
 ## Storage
 

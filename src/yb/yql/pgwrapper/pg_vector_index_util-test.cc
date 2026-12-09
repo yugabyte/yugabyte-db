@@ -1194,7 +1194,8 @@ TEST_F(PgVectorIndexUtilTest, SearchSkipsDeletedVectorsWithStoredYbctid) {
 
 // A table created with vector_index_store_payload writes no reverse mapping, so its indexes get the
 // deletions of their vectors, and compaction drops deleted and replaced vectors, backfilled ones
-// included. After a restart the deletions are loaded with their chunks.
+// included, but not the vector of a row deleted in a rolled back savepoint. After a restart the
+// deletions are loaded with their chunks.
 TEST_F(PgVectorIndexUtilTest, CompactionDropsDeletedVectorsWithoutReverseMapping) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 0;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
@@ -1216,6 +1217,11 @@ TEST_F(PgVectorIndexUtilTest, CompactionDropsDeletedVectorsWithoutReverseMapping
     ASSERT_OK(conn.ExecuteFormat(
         "UPDATE test SET embedding = '[100, 100, 100]' WHERE id = $0", id));
   }
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("SAVEPOINT a"));
+  ASSERT_OK(conn.Execute("DELETE FROM test WHERE id = 3"));
+  ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT a"));
+  ASSERT_OK(conn.Execute("COMMIT"));
   ASSERT_OK(WaitNoBackgroundInserts(WaitForIntents::kTrue, 30s * kTimeMultiplier));
   const auto deletion_time = cluster_->mini_master(0)->Now();
   {

@@ -302,10 +302,10 @@ class VectorIndexesUpdater {
       rocksdb::DirectWriteHandler& handler, Slice key, Slice value, DocHybridTime write_time);
 
   // Adds the deletions of ids, vector ids one after another, to the indexes without the reverse
-  // mapping: compaction has nothing else to drop their deleted vectors by. write_ht is the time the
-  // deletions are stored at, like the reverse mapping tombstones, and gates the indexes as it does
-  // the rows, see IntentApplyShouldUpdateVectorIndex. deletion_ht is the local time of the
-  // operation, see VectorLSMOptions::deletions_cutoff.
+  // mapping: compaction has nothing else to drop their deleted vectors by. write_ht is the time of
+  // the reverse mapping tombstones, and gates the indexes as it does the rows, see
+  // IntentApplyShouldUpdateVectorIndex. On an xCluster target it is a source time. deletion_ht is
+  // the local time of the deletions, see VectorLSMOptions::deletions_cutoff.
   Status DeleteVectors(Slice ids, HybridTime write_ht, HybridTime deletion_ht);
 
   Status Complete();
