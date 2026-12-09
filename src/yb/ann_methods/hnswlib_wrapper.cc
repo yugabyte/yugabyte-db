@@ -340,12 +340,19 @@ class HnswlibIndex :
     SCHECK(!tenant_extractor_ || !options.tenant.empty(), InvalidArgument,
            "Search of a vector index with tenants without a tenant");
     std::vector<VectorWithDistance<DistanceResult>> result;
-    HnswlibVectorFilter filter(options.filter, this->payloads());
+    // Without a filter hnswlib neither reads payloads nor checks candidates.
+    std::optional<HnswlibVectorFilter> filter;
+    if (options.filter) {
+      filter.emplace(options.filter, this->payloads());
+    }
+    auto* filter_ptr = filter ? &*filter : nullptr;
     auto tmp_result = tenant_extractor_
-        ? SearchTenant(query_vector, options, &filter)
+        ? SearchTenant(query_vector, options, filter_ptr)
         : hnsw_->searchKnnCloserFirst(
-              query_vector.data(), options.max_num_results, &filter, options.ef);
-    RETURN_NOT_OK(filter.status());
+              query_vector.data(), options.max_num_results, filter_ptr, options.ef);
+    if (filter) {
+      RETURN_NOT_OK(filter->status());
+    }
     result.reserve(tmp_result.size());
     const auto* payloads = this->payloads();
     for (const auto& [distance, vector_id, internal_id] : tmp_result) {

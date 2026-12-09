@@ -3010,7 +3010,8 @@ Result<size_t> PgsqlReadOperation::ExecuteVectorLSMSearch(const PgVectorReadOpti
 
   auto intent_keys = VERIFY_RESULT(ReadIntentRowKeys(data_, vector_search_read_restart_data_));
   PgsqlVectorFilter filter(data_.vector_index->metrics(), intent_keys);
-  auto could_have_missing_entries = !VERIFY_RESULT(filter.Init(data_));
+  auto filter_active = VERIFY_RESULT(filter.Init(data_));
+  auto could_have_missing_entries = !filter_active;
   auto backfill_done = VERIFY_RESULT(data_.vector_index->BackfillDone());
   RSTATUS_DCHECK(
       backfill_done, IllegalState, "Vector index query on non ready index: $0",
@@ -3032,7 +3033,9 @@ Result<size_t> PgsqlReadOperation::ExecuteVectorLSMSearch(const PgVectorReadOpti
       vector_index::SearchOptions {
         .max_num_results = max_results,
         .ef = options.hnsw_options().ef_search(),
-        .filter = std::ref(filter),
+        // An inactive filter accepts every vector, which indexes do faster without a filter.
+        .filter = filter_active ? vector_index::VectorFilter(std::ref(filter))
+                                : vector_index::VectorFilter(),
         .tenant = options.tenant(),
       },
       could_have_missing_entries,
