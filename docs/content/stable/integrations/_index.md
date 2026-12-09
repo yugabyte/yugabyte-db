@@ -14,7 +14,7 @@ showRightNav: true
 
 Because YugabyteDB is wire compatible with PostgreSQL, most PostgreSQL client drivers, ORM frameworks, and other types of third-party database tools designed for PostgreSQL are compatible with YugabyteDB.
 
-Yugabyte has partnered with open-source projects and vendors to support the following popular PostgreSQL tools.
+Yugabyte has partnered with open-source projects and vendors to support many popular PostgreSQL tools, listed with Full or Partial support in the following tables. Tools listed with Community support have integration guides contributed by the community.
 
 | Support | Description |
 | :--- | :--- |
