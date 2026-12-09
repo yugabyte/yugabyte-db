@@ -669,9 +669,15 @@ public class TestYBClient extends BaseYBClientTest {
     // also wait for the balancer to go idle.
     TestUtils.waitFor(() -> {
       GetLoadMovePercentResponse resp = syncClient.getLoadMoveCompletion();
-      return resp.getPercentCompleted() >= 100
-          && resp.getRemaining() == 0
-          && !syncClient.getIsLoadBalancerIdle().hasError();
+      if (resp.getPercentCompleted() < 100 || resp.getRemaining() != 0) {
+        return false;
+      }
+      try {
+        // Throws while the balancer is still active.
+        return !syncClient.getIsLoadBalancerIdle().hasError();
+      } catch (MasterErrorException e) {
+        return false;
+      }
     }, 180000);
 
     try {
