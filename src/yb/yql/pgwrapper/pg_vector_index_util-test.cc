@@ -11,8 +11,10 @@
 // under the License.
 //
 
+#include "yb/client/client-test-util.h"
 #include "yb/client/snapshot_test_util.h"
 #include "yb/client/table.h"
+#include "yb/client/yb_table_name.h"
 
 #include "yb/common/schema.h"
 
@@ -71,6 +73,7 @@ DECLARE_bool(vector_index_delete_list_with_subtransaction);
 DECLARE_bool(vector_index_skip_filter_check);
 DECLARE_bool(vector_index_store_payload);
 DECLARE_bool(ysql_yb_enable_ddl_savepoint_support);
+DECLARE_bool(TEST_pause_issuing_tserver_snapshot_requests);
 DECLARE_bool(TEST_skip_deleting_split_tablets);
 DECLARE_bool(TEST_vector_index_corrupt_inserted_payloads);
 DECLARE_bool(TEST_vector_index_corrupt_inserted_vectors);
@@ -1494,8 +1497,12 @@ TEST_F(PgVectorIndexUtilTest, StoredPayloadFastPathDelete) {
 
 // A restore to a time uses a later snapshot, whose vector index keeps the vectors replaced after
 // that time, while the regular DB is rolled back. The tablet keeps checking rows after a restart.
+// The restore sets the hybrid time filter of the chunks to its time, so a compaction removes the
+// vectors written after it.
 TEST_F(PgVectorIndexUtilTest, StoredPayloadRestoreToTime) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+  // So the chunks keep the filter until the compaction below.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
 
   client::SnapshotTestUtil snapshot_util;
   snapshot_util.SetProxy(&client_->proxy_cache());
@@ -1521,6 +1528,79 @@ TEST_F(PgVectorIndexUtilTest, StoredPayloadRestoreToTime) {
   // The query waits for the tablet leader, which HasVectorDeletion requires.
   ASSERT_EQ(ASSERT_RESULT(NearestIds(conn, kNumRows)), "[1, 2, 3, 4, 5]");
   ASSERT_TRUE(ASSERT_RESULT(HasVectorDeletion()));
+
+  for (const auto& index : ListVectorIndexes(cluster_.get())) {
+    auto metadata = ASSERT_RESULT(
+        vector_index::VectorLSMMetadataLoad(Env::Default(), index->path()));
+    for (const auto& chunk : metadata.chunks) {
+      if (chunk.serial_no()) {
+        ASSERT_EQ(HybridTime(chunk.hybrid_time_filter()), restore_at) << chunk.ShortDebugString();
+      }
+    }
+    // The vectors of the rows and the vector of the update.
+    ASSERT_EQ(ASSERT_RESULT(index->TotalEntries()), kNumRows + 1);
+    ASSERT_OK(index->Compact());
+    ASSERT_OK(index->WaitForCompaction());
+    ASSERT_EQ(ASSERT_RESULT(index->TotalEntries()), kNumRows);
+  }
+  ASSERT_EQ(ASSERT_RESULT(NearestIds(conn, kNumRows)), "[1, 2, 3, 4, 5]");
+}
+
+// The tablets of a snapshot take their checkpoints after the master picks the snapshot hybrid
+// time, so the vector index storage of the snapshot can have vectors written above it. A restore
+// of the snapshot, without a restore time, relies on the hybrid time filter the snapshot set on
+// its chunks to drop them.
+TEST_F(PgVectorIndexUtilTest, StoredPayloadSnapshotRestore) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+  // So the chunks keep the filter until the compaction below.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+
+  client::SnapshotTestUtil snapshot_util;
+  snapshot_util.SetProxy(&client_->proxy_cache());
+  snapshot_util.SetCluster(cluster_.get());
+
+  constexpr size_t kNumRows = 5;
+  auto conn = ASSERT_RESULT(MakeIndex());
+  ASSERT_OK(InsertRows(conn, 1, kNumRows));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+
+  client::YBTableName db_name(YQL_DATABASE_PGSQL);
+  db_name.set_namespace_id(ASSERT_RESULT(client::GetNamespaceIdByNamespaceName(
+      client_.get(), DbName())));
+  db_name.set_namespace_name(DbName());
+  // The master picks the snapshot hybrid time, and the tablets take their checkpoints only after
+  // the update below.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_issuing_tserver_snapshot_requests) = true;
+  auto snapshot_id = ASSERT_RESULT(snapshot_util.StartSnapshot(db_name));
+  // Above the snapshot hybrid time, so the restore rolls it back, while its vector stays in the
+  // vector index storage of the snapshot.
+  ASSERT_OK(conn.Execute("UPDATE test SET embedding = '[0.5, 1, 1.5]' WHERE id = 1"));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_issuing_tserver_snapshot_requests) = false;
+  ASSERT_OK(snapshot_util.WaitSnapshotDone(snapshot_id));
+  ASSERT_OK(snapshot_util.RestoreSnapshot(snapshot_id));
+
+  ASSERT_OK(RestartCluster());
+  conn = ASSERT_RESULT(Connect());
+  ASSERT_TRUE(ASSERT_RESULT(conn.FetchRow<bool>(Format(
+      "SELECT embedding = '$0' FROM test WHERE id = 1", AsString(Vector(1))))));
+  ASSERT_EQ(ASSERT_RESULT(NearestIds(conn, kNumRows)), "[1, 2, 3, 4, 5]");
+
+  for (const auto& index : ListVectorIndexes(cluster_.get())) {
+    auto metadata = ASSERT_RESULT(
+        vector_index::VectorLSMMetadataLoad(Env::Default(), index->path()));
+    for (const auto& chunk : metadata.chunks) {
+      if (chunk.serial_no()) {
+        ASSERT_NE(chunk.hybrid_time_filter(), 0) << chunk.ShortDebugString();
+      }
+    }
+    // The vectors of the rows and the vector of the update.
+    ASSERT_EQ(ASSERT_RESULT(index->TotalEntries()), kNumRows + 1);
+    ASSERT_OK(index->Compact());
+    ASSERT_OK(index->WaitForCompaction());
+    ASSERT_EQ(ASSERT_RESULT(index->TotalEntries()), kNumRows);
+  }
+  ASSERT_EQ(ASSERT_RESULT(NearestIds(conn, kNumRows)), "[1, 2, 3, 4, 5]");
 }
 
 // A committed transaction is visible through its intents until it is applied, while the index

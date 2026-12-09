@@ -359,6 +359,60 @@ TEST_F(TSLocalLockManagerTest, TestAcquireAppliesLeaseEpochFloorsBeforeValidatio
   ASSERT_OK(ReleaseLocksForOwner(accepted_owner));
 }
 
+// CheckRequestorLeaseEpoch is what the YSQL read, write and commit paths use to refuse ops from a
+// session whose lease epoch master has revoked.
+//
+// Three tservers are involved:
+// - S, whose lock manager is lm_: it serves the ops and checks them.
+// - R (kSessionHostUuid): hosts the session the ops come from. The CheckRequestorLeaseEpoch calls
+//   below check an op from R stamped with the given lease epoch.
+// - O (kOtherHostUuid): any other tserver. Its global lock request, as master fans it out to S,
+//   carries master's lease epoch floor for R; that is how S learns R's floor here. Its other
+//   fields are just what an acquire needs.
+TEST_F(TSLocalLockManagerTest, TestCheckRequestorLeaseEpoch) {
+  constexpr auto kSessionHostUuid = "origin-ts";
+  constexpr auto kOtherHostUuid = "other-ts";
+
+  // No floor recorded for the host yet: any epoch passes.
+  ASSERT_OK(lm_->CheckRequestorLeaseEpoch(kSessionHostUuid, 1));
+
+  // Has S acquire, and release, a lock for O with master's floor for R attached.
+  auto apply_floor = [&](uint64_t ignore_lease_epochs_before) -> Status {
+    auto owner = ObjectLockOwner{TransactionId::GenerateRandom(), 1};
+    tserver::AcquireObjectLockRequestPB req;
+    owner.PopulateLockRequest(&req);
+    req.set_status_tablet(kDefaultTestStatusTabletId);
+    req.set_session_host_uuid(kOtherHostUuid);
+    req.set_lease_epoch(1);
+    req.set_propagated_hybrid_time(MonoTime::Now().ToUint64());
+    auto* lock = req.add_object_locks();
+    lock->set_database_oid(kDatabase1);
+    lock->set_relation_oid(kObject1);
+    lock->set_object_oid(kDefaultObjectId);
+    lock->set_object_sub_oid(kDefaultObjectSubId);
+    lock->set_lock_type(TableLockType::ACCESS_SHARE);
+    auto* floor = req.add_lease_epoch_floors();
+    floor->set_session_host_uuid(kSessionHostUuid);
+    floor->set_ignore_lease_epochs_before(ignore_lease_epochs_before);
+    Synchronizer sync;
+    lm_->AcquireObjectLocksAsync(req, CoarseMonoClock::Now() + 5s, sync.AsStdStatusCallback());
+    RETURN_NOT_OK(sync.Wait());
+    return ReleaseLocksForOwner(owner);
+  };
+
+  ASSERT_OK(apply_floor(3));
+  ASSERT_NOK_STR_CONTAINS(
+      lm_->CheckRequestorLeaseEpoch(kSessionHostUuid, 2), "latest valid lease epoch");
+  ASSERT_OK(lm_->CheckRequestorLeaseEpoch(kSessionHostUuid, 3));
+  ASSERT_OK(lm_->CheckRequestorLeaseEpoch(kSessionHostUuid, 4));
+  // Floors are per host.
+  ASSERT_OK(lm_->CheckRequestorLeaseEpoch(kOtherHostUuid, 1));
+
+  // Floors only move forward: a stale, lower floor does not readmit epoch 2.
+  ASSERT_OK(apply_floor(1));
+  ASSERT_NOK(lm_->CheckRequestorLeaseEpoch(kSessionHostUuid, 2));
+}
+
 TEST_F(TSLocalLockManagerTest, TestFastpathLockAndRelease) {
   auto txn1 = ASSERT_RESULT(RegisterTransaction(kTxn1.txn_id));
   for (auto l = TableLockType_MIN + 1; l <= TableLockType_MAX; l++) {
