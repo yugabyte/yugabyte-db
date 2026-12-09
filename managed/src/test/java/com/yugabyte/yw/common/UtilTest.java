@@ -1204,4 +1204,19 @@ public class UtilTest extends FakeDBApplication {
                 noCloudInfo));
     assertEquals(Map.of("192.168.0.1", "10.0.0.1", "192.168.0.2", "10.0.0.2"), ips);
   }
+
+  @Test
+  public void testGetUUIDRepresentation() {
+    assertEquals(
+        UUID.fromString("87d2d647-3b36-45f7-ba56-d9e3f7dae239"),
+        Util.getUUIDRepresentation("87d2d6473b3645f7ba56d9e3f7dae239"));
+    assertEquals(
+        UUID.fromString("87d2d647-3b36-45f7-ba56-d9e3f7dae239"),
+        Util.getUUIDRepresentation("87D2D6473B3645F7BA56D9E3F7DAE239"));
+    assertNull(Util.getUUIDRepresentation("87d2d6473b3645f7ba56d9e3f7dae23"));
+    assertNull(Util.getUUIDRepresentation("87d2d647-3b36-45f7-ba56-d9e3f7dae239"));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> Util.getUUIDRepresentation("87d2d6473b3645f7ba56d9e3f7daezzz"));
+  }
 }
