@@ -23,7 +23,7 @@ google-api-python-client==2.202.0
 googleapis-common-protos==1.75.1
 google-auth==2.63.1
 google-auth-httplib2==0.4.4
-grpcio==1.84.2
+grpcio==1.86.0
 grpcio-tools==1.76.0
 httplib2==0.32.0
 idna==3.19
