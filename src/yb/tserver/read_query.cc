@@ -243,7 +243,7 @@ class ReadQuery : public std::enable_shared_from_this<ReadQuery>, public rpc::Th
   std::shared_ptr<ReadQuery> retained_self_;
   // Consensus of the tablet, or of the sys catalog for a virtual tablet. Its committed config is
   // returned to a client whose config is older.
-  std::shared_ptr<consensus::RaftConsensus> consensus_;
+  consensus::RaftConsensusPtr consensus_;
   // Op id of the async locking write issued by this read, applied to resp_ after the read
   // completes since Complete() clears resp_ on each attempt.
   OpId async_write_op_id_;
@@ -742,9 +742,8 @@ Status ReadQuery::Complete() {
     LOG(INFO) << txn_id << " READ DONE: " << key << " = " << result;
   }
 #endif
-  if (consensus_ && req_->has_raft_config_opid_index() &&
-      req_->raft_config_opid_index() < consensus_->GetCachedCommittedConfigOpIndex()) {
-    resp_->mutable_tablet_consensus_info()->CopyFrom(GetTabletConsensusInfo(*consensus_));
+  if (consensus_ && req_->has_raft_config_opid_index()) {
+    FillTabletConsensusInfoIfRequestOpIdStale(*consensus_, *req_, resp_);
   }
 
   MakeRpcOperationCompletionCallback(std::move(context_), resp_, server_.Clock())(Status::OK());

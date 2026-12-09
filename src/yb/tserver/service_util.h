@@ -72,8 +72,6 @@ Result<int64_t> LeaderTerm(const tablet::TabletPeer& tablet_peer);
 Result<int64_t> LeaderTerm(
     const tablet::TabletPeer& tablet_peer, const consensus::Consensus& consensus);
 
-TabletConsensusInfoPB GetTabletConsensusInfo(const consensus::RaftConsensus& consensus);
-
 std::string CatalogInvalMessagesDataDebugString(const master::TSHeartbeatResponsePB& resp);
 std::string CatalogInvalMessagesDataDebugString(
     const tserver::DBCatalogInvalMessagesDataPB& db_catalog_inval_messages_data);
@@ -279,25 +277,35 @@ Result<LeaderTabletPeer> LookupLeaderTablet(
   return result;
 }
 
+// Fills resp's tablet_consensus_info when req's raft_config_opid_index is older than the committed
+// config of consensus.
+template <class Req, class Resp>
+void FillTabletConsensusInfoIfRequestOpIdStale(
+    const consensus::RaftConsensus& consensus, const Req& req, Resp* resp) {
+  if (req.raft_config_opid_index() >= consensus.GetCachedCommittedConfigOpIndex()) {
+    return;
+  }
+  auto outgoing_tablet_consensus_info = resp->mutable_tablet_consensus_info();
+  if constexpr (rpc::IsGoogleProtobuf<Resp>) {
+    outgoing_tablet_consensus_info->set_tablet_id(consensus.tablet_id());
+  } else {
+    outgoing_tablet_consensus_info->dup_tablet_id(consensus.tablet_id());
+  }
+  *(outgoing_tablet_consensus_info->mutable_consensus_state()) =
+      consensus.GetConsensusStateFromCache();
+  VLOG(1) << "Sending out Consensus state for tablet: " << consensus.tablet_id()
+          << ", leader TServer is: "
+          << outgoing_tablet_consensus_info->consensus_state().leader_uuid();
+}
+
 template <class Req, class Resp>
 void FillTabletConsensusInfoIfRequestOpIdStale(
     tablet::TabletPeerPtr peer, const Req* req, Resp* resp) {
   if constexpr (HasTabletConsensusInfo<Resp>::value) {
-    auto outgoing_tablet_consensus_info = resp->mutable_tablet_consensus_info();
+    // Present in the response even when not filled.
+    resp->mutable_tablet_consensus_info();
     if (auto consensus = peer->GetRaftConsensus()) {
-      auto cstate = consensus.get()->GetConsensusStateFromCache();
-      if (cstate.has_config() &&
-          req->raft_config_opid_index() < cstate.config().committed_op_index()) {
-        if constexpr (rpc::IsGoogleProtobuf<Resp>) {
-          outgoing_tablet_consensus_info->set_tablet_id(peer->tablet_id());
-        } else {
-          outgoing_tablet_consensus_info->dup_tablet_id(peer->tablet_id());
-        }
-        *(outgoing_tablet_consensus_info->mutable_consensus_state()) = cstate;
-        VLOG(1) << "Sending out Consensus state for tablet: " << peer->tablet_id()
-                  << ", leader TServer is: "
-                  << outgoing_tablet_consensus_info->consensus_state().leader_uuid();
-      }
+      FillTabletConsensusInfoIfRequestOpIdStale(**consensus, *req, resp);
     }
   }
 }
@@ -320,14 +328,6 @@ LeaderTabletPeer LookupLeaderTabletOrRespond(
   resp->clear_error();
   return *result;
 }
-
-Status CheckPeerIsLeader(const tablet::TabletPeer& tablet_peer);
-
-// Checks if the peer is ready for servicing IOs.
-// allow_split_tablet specifies whether to reject requests to tablets which have been already
-// split.
-Status CheckPeerIsReady(
-  const tablet::TabletPeer& tablet_peer, AllowSplitTablet allow_split_tablet);
 
 Result<std::shared_ptr<tablet::AbstractTablet>> GetTablet(
     TabletPeerLookupIf* tablet_manager, TabletIdView tablet_id,

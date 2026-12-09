@@ -311,7 +311,6 @@ Status TabletPeer::InitTabletPeer(
         retryable_requests,
         multi_raft_manager);
     consensus_weak_ = consensus_;
-    consensus_obj_state_.store(TabletObjectState::kAvailable, std::memory_order_release);
     consensus = consensus_;
 
     bootstrap_state_manager_ = bootstrap_state_manager;
@@ -334,7 +333,8 @@ Status TabletPeer::InitTabletPeer(
           std::bind_front(&TabletPeer::MinReplayTxnFirstWriteTimeUpdated, this));
     }
 
-    // "Publish" the tablet object right before releasing the lock.
+    // "Publish" the consensus and tablet objects right before releasing the lock.
+    consensus_obj_state_.store(TabletObjectState::kAvailable, std::memory_order_release);
     tablet_obj_state_.store(TabletObjectState::kAvailable, std::memory_order_release);
   }
   // End of lock scope for lock_.

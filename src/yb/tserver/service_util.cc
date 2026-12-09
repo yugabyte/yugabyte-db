@@ -223,7 +223,7 @@ Status LeaderTabletPeer::FillTerm() {
 
 namespace {
 
-Result<std::shared_ptr<consensus::Consensus>> GetConsensusIfRunning(
+Result<consensus::ConsensusPtr> GetConsensusIfRunning(
     const tablet::TabletPeer& tablet_peer) {
   auto consensus_result = tablet_peer.GetConsensus();
   if (!consensus_result) {
@@ -233,8 +233,10 @@ Result<std::shared_ptr<consensus::Consensus>> GetConsensusIfRunning(
   return std::move(*consensus_result);
 }
 
-// CheckPeerIsReady without the consensus check.
-Status CheckPeerIsReadyExceptConsensus(
+// Checks if the peer, whose consensus the caller has already fetched, is ready for servicing IOs.
+// allow_split_tablet specifies whether to reject requests to tablets which have been already
+// split.
+Status CheckPeerIsReady(
     const tablet::TabletPeer& tablet_peer, AllowSplitTablet allow_split_tablet) {
   Status s = tablet_peer.CheckRunning();
   if (!s.ok()) {
@@ -264,27 +266,9 @@ Status CheckPeerIsReadyExceptConsensus(
 
 } // namespace
 
-Status CheckPeerIsReady(
-    const tablet::TabletPeer& tablet_peer, AllowSplitTablet allow_split_tablet) {
-  RETURN_NOT_OK(GetConsensusIfRunning(tablet_peer));
-  return CheckPeerIsReadyExceptConsensus(tablet_peer, allow_split_tablet);
-}
-
-
-Status CheckPeerIsLeader(const tablet::TabletPeer& tablet_peer) {
-  return ResultToStatus(LeaderTerm(tablet_peer));
-}
-
 bool IsErrorCodeNotTheLeader(const Status& status) {
   auto code = TabletServerError::FromStatus(status);
   return code && code.value() == TabletServerErrorPB::NOT_THE_LEADER;
-}
-
-TabletConsensusInfoPB GetTabletConsensusInfo(const consensus::RaftConsensus& consensus) {
-  TabletConsensusInfoPB result;
-  result.set_tablet_id(consensus.tablet_id());
-  *result.mutable_consensus_state() = consensus.GetConsensusStateFromCache();
-  return result;
 }
 
 Result<TabletPeerTablet> LookupTabletPeer(
@@ -334,7 +318,7 @@ Result<std::shared_ptr<tablet::AbstractTablet>> GetTablet(
   }
   // Fetched once for both checks: each fetch updates the consensus refcount shared by all reads.
   auto consensus = VERIFY_RESULT(GetConsensusIfRunning(*tablet_peer));
-  RETURN_NOT_OK(CheckPeerIsReadyExceptConsensus(*tablet_peer, allow_split_tablet));
+  RETURN_NOT_OK(CheckPeerIsReady(*tablet_peer, allow_split_tablet));
 
   // Check for leader only in strong consistency level.
   if (consistency_level == YBConsistencyLevel::STRONG) {

@@ -635,8 +635,8 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
   std::atomic<TabletObjectState> tablet_obj_state_{TabletObjectState::kUninitialized};
 
   std::shared_ptr<consensus::RaftConsensus> consensus_ GUARDED_BY(lock_);
-  // Set before consensus_obj_state_ leaves kUninitialized and not changed after that, so it is read
-  // without lock_.
+  // Written at most once, before consensus_obj_state_ becomes kAvailable, so a reader that sees a
+  // state other than kUninitialized reads it without lock_.
   std::weak_ptr<consensus::RaftConsensus> consensus_weak_;
   std::unique_ptr<TabletStatusListener> status_listener_;
   simple_spinlock prepare_replicate_lock_;
