@@ -290,10 +290,10 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
         "while the flag ysql_yb_enable_implicit_dynamic_tables_logical_replication is disabled.");
   }
 
+  const auto stream_table_ids = stream->GetTableIds();
   if (detect_publication_changes_implicitly_ && !stream->IsNotificationSlot() &&
       FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) {
     const auto database_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(stream->GetNamespaceId()));
-    const auto stream_table_ids = stream->GetTableIds();
     for (const auto table_oid : kTxnDdlCatalogTableOids) {
       SCHECK_FORMAT(
           std::ranges::find(stream_table_ids, GetPgsqlTableId(database_oid, table_oid)) !=
@@ -313,12 +313,16 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
     auto namespace_id = stream->GetNamespaceId();
     pg_database_oid_ = VERIFY_RESULT(GetPgsqlDatabaseOid(namespace_id));
     pg_class_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgClassTableOid);
-    pg_enum_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgEnumTableOid);
     pg_publication_rel_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgPublicationRelOid);
     pg_replication_origin_table_id_ = GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid);
     pg_publication_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgPublicationOid);
     table_list.emplace(pg_class_table_id_);
-    table_list.emplace(pg_enum_table_id_);
+
+    const auto pg_enum_table_id = GetPgsqlTableId(pg_database_oid_, kPgEnumTableOid);
+    if (std::ranges::find(stream_table_ids, pg_enum_table_id) != stream_table_ids.end()) {
+      pg_enum_table_id_ = pg_enum_table_id;
+      table_list.emplace(pg_enum_table_id_);
+    }
     table_list.emplace(pg_publication_rel_table_id_);
     table_list.emplace(pg_replication_origin_table_id_);
     table_list.emplace(pg_publication_table_id_);
@@ -331,7 +335,8 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
           GetPgsqlTableId(pg_database_oid_, kPgPublicationRelPrpubidIndexOid);
       table_list.emplace(pg_publication_rel_prpubid_index_table_id_);
     }
-    VLOG_WITH_PREFIX(1) << "Successfully added the catalog tables pg_class, pg_enum"
+    VLOG_WITH_PREFIX(1) << "Successfully added the catalog tables pg_class"
+                        << (pg_enum_table_id_.empty() ? "" : ", pg_enum")
                         << (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl
                                 ? ", pg_attribute, pg_namespace, pg_publication_rel_prpubid_index"
                                 : "")
