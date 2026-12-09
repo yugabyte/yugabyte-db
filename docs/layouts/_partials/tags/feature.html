@@ -8,6 +8,7 @@
   "general" (slice "/stable/releases/versioning/#feature-maturity" "GENERAL AVAILABILITY")
   "tech-preview" (slice "/stable/releases/versioning/#feature-maturity" "TECH PREVIEW")
   "tp" (slice "/stable/releases/versioning/#feature-maturity" "TP")
+  "community" (slice "/stable/integrations/" "COMMUNITY")
 -}}
 {{- $classmap := dict
   "ea" "early-access"
@@ -16,6 +17,7 @@
   "general" "general-availability"
   "tech-preview" "tech-preview"
   "tp" "tech-preview"
+  "community" "community"
 -}}
 
 {{- range $k, $v := $tags -}}

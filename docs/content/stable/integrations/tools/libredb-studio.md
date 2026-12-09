@@ -8,8 +8,12 @@ menu:
     identifier: libredb-studio
     parent: tools
     weight: 65
+tags:
+  feature: community
 type: docs
 ---
+
+{{< readfile "include-community-note.md" >}}
 
 [LibreDB Studio](https://libredb.org) is an open source (MIT licensed) SQL IDE that runs in a browser. Unlike a desktop client, it is deployed next to your database as a container, a Helm chart, an OpenShift operator, or an npm package. Because YugabyteDB is PostgreSQL-compatible, LibreDB Studio connects to YugabyteDB YSQL using the PostgreSQL wire protocol, the same way it connects to PostgreSQL itself.
 
