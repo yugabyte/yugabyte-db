@@ -594,6 +594,7 @@ class Tablet : public AbstractTablet,
   Status HandlePgsqlReadRequest(
       const docdb::ReadOperationData& read_operation_data,
       bool is_explicit_request_read_time,
+      const TableInfoPtr& table_info,
       const PgsqlReadRequestMsg& pgsql_read_request,
       const TransactionMetadataMsg& transaction_metadata,
       const SubTransactionMetadataMsg& subtransaction_metadata,
@@ -604,6 +605,7 @@ class Tablet : public AbstractTablet,
       TabletMetrics* metrics,
       const docdb::ReadOperationData& read_operation_data,
       bool is_explicit_request_read_time,
+      const TableInfo& table_info,
       const PgsqlReadRequestMsg& pgsql_read_request,
       const TransactionMetadataMsg& transaction_metadata,
       const SubTransactionMetadataMsg& subtransaction_metadata,
@@ -1855,6 +1857,8 @@ class Tablet : public AbstractTablet,
 
   IsSysCatalogTablet is_sys_catalog_;
   TransactionsEnabled txns_enabled_;
+  // Primary table's is_transactional, fixed for the table's lifetime.
+  const bool is_transactional_table_;
 
   // Serial token on TabletInitData::intent_cleanup_pool for intent SST file cleanup and for the
   // regular DB flushes requested by the intents DB flush filter. Null without a transaction
