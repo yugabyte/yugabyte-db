@@ -14,11 +14,13 @@
 #include <optional>
 #include <tuple>
 
+#include "yb/master/catalog_loading_state.h"
 #include "yb/master/catalog_manager.h"
 #include "yb/master/master_ddl.pb.h"
 #include "yb/master/master.h"
 #include "yb/master/ysql/ysql_manager.h"
 #include "yb/master/object_lock_info_manager.h"
+#include "yb/master/scoped_leader_shared_lock.h"
 #include "yb/master/sys_catalog.h"
 #include "yb/master/xcluster/xcluster_manager_if.h"
 #include "yb/master/ysql_ddl_verification_task.h"
@@ -74,6 +76,69 @@ using std::string;
 using std::vector;
 
 namespace yb::master {
+
+namespace {
+
+void AddTableIfAbsent(std::vector<TableInfoPtr>& tables, const TableInfoPtr& table) {
+  if (std::none_of(tables.begin(), tables.end(), [&table](const auto& t) {
+        return t->id() == table->id();
+      })) {
+    tables.push_back(table);
+  }
+}
+
+struct RemovedPendingDdlCleanups {
+  bool removed = false;
+  // txn still has pending cleanups waiting for later schema versions.
+  bool remaining = false;
+};
+
+// Removes txn's pending cleanups that wait for at most up_to_version, or all of txn's if unset.
+Result<RemovedPendingDdlCleanups> RemovePendingDdlCleanups(
+    SysTablesEntryPB& pb, const TransactionId& txn, std::optional<uint32_t> up_to_version) {
+  RemovedPendingDdlCleanups result;
+  auto& cleanups = *pb.mutable_ysql_ddl_txn_pending_cleanup();
+  for (int i = 0; i < cleanups.size();) {
+    const auto& cleanup = cleanups.Get(i);
+    auto cleanup_txn = PendingDdlCleanupTxn(cleanup);
+    if (!cleanup_txn.ok()) {
+      // Unusable by any txn, so dropped while writing the table anyway.
+      LOG(DFATAL) << "Dropping pending DDL cleanup with a bad txn id: " << cleanup_txn.status();
+      cleanups.DeleteSubrange(i, 1);
+      result.removed = true;
+    } else if (*cleanup_txn != txn) {
+      ++i;
+    } else if (up_to_version && cleanup.schema_version() > *up_to_version) {
+      result.remaining = true;
+      ++i;
+    } else {
+      cleanups.DeleteSubrange(i, 1);
+      result.removed = true;
+    }
+  }
+  return result;
+}
+
+}  // namespace
+
+Result<TransactionId> PendingDdlCleanupTxn(
+    const SysTablesEntryPB::YsqlDdlTxnPendingCleanupPB& cleanup) {
+  return FullyDecodeTransactionId(cleanup.transaction().transaction_id());
+}
+
+bool HasPendingDdlCleanup(const SysTablesEntryPB& pb, const TransactionId& txn) {
+  for (const auto& cleanup : pb.ysql_ddl_txn_pending_cleanup()) {
+    auto cleanup_txn = PendingDdlCleanupTxn(cleanup);
+    if (!cleanup_txn.ok()) {
+      LOG(DFATAL) << "Ignoring pending DDL cleanup with a bad txn id: " << cleanup_txn.status();
+      continue;
+    }
+    if (*cleanup_txn == txn) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /*
  * This file contains all the logic required for YSQL DDL transaction verification. This is done
@@ -139,8 +204,14 @@ bool CatalogManager::CreateOrUpdateDdlTxnVerificationState(
     LOG(INFO) << "Enqueuing table " << table->ToString()
               << " to the list of tables being verified for transaction " << txn
               << ", txn_state: " << state->txn_state << ", state: " << state->state;
-    state->tables.push_back(table);
-    return false;
+    // A table rebuilt from a pending cleanup may get new DDL from the same txn. Only those are
+    // checked, so that adding a txn's tables stays linear.
+    if (state->pending_cleanup_table_ids.contains(table->id())) {
+      AddTableIfAbsent(state->tables, table);
+    } else {
+      state->tables.push_back(table);
+    }
+    return !std::exchange(state->verification_scheduled, true);
   }
 
   LOG(INFO) << "Enqueuing table " << table->ToString()
@@ -226,6 +297,28 @@ Status CatalogManager::YsqlDdlTxnCompleteCallback(TableInfoPtr table,
             << txn << " is_committed: "
             << (is_committed.has_value() ? (*is_committed ? "true" : "false") : "nullopt")
             << ", debug_caller_info " << debug_caller_info;
+
+  // Every caller has seen txn finish, so post-processing owes the release of its object locks.
+  // Persisted before post-processing changes any table, so that it survives a master leader
+  // change. It is launched only once txn's verification entry is gone.
+  if (!FLAGS_TEST_disable_release_object_locks_on_ddl_verification &&
+      HasDdlVerificationState(txn)) {
+    auto s = object_lock_info_manager_->PersistReleaseLocksForTxn(txn, epoch);
+    if (!s.ok()) {
+      {
+        LockGuard lock(ddl_txn_verifier_mutex_);
+        auto* verifier_state = FindOrNull(ysql_ddl_txn_verfication_state_map_, txn);
+        // A pass already post-processing txn persisted the release before it started. Otherwise
+        // the periodic re-trigger of failed verification retries.
+        if (verifier_state &&
+            verifier_state->state != YsqlDdlVerificationState::kDdlPostProcessing) {
+          verifier_state->state = YsqlDdlVerificationState::kDdlPostProcessingFailed;
+        }
+      }
+      return s.CloneAndPrepend(
+          Format("Failed to persist the release of the object locks of txn $0", txn));
+    }
+  }
 
   vector<TableInfoPtr> tables;
   std::unordered_set<TableId> processed_tables;
@@ -339,6 +432,13 @@ Status CatalogManager::YsqlDdlTxnCompleteCallback(TableInfoPtr table,
         continue;
       }
 
+      // A pending cleanup is written before its wait is registered, and outlives the wait while a
+      // failed finish is retried. Either way, the schema version report or the retry finishes it.
+      if (HasPendingDdlCleanup(table->LockForRead()->pb, txn)) {
+        LOG(INFO) << "table " << table->id() << " has a pending cleanup, so it is still bound by "
+                  << "txn " << txn;
+        continue;
+      }
       LOG(INFO) << "table " << table->id() << " has no txn id"
                 << " so is no longer bound by txn " << txn;
       RemoveDdlTransactionState(table->id(), {txn});
@@ -606,7 +706,7 @@ Status CatalogManager::RollbackYsqlTxnDdlStates(
   }
   return YsqlDdlTxnAlterTableHelper(
       txn_data, ddl_log_entries, /*success=*/false,
-      rollback_till_ddl_state_index);
+      rollback_till_ddl_state_index, is_rollback_to_subtxn);
 }
 
 void RemoveDdlTxnVerifierStateFromIndex(
@@ -643,6 +743,9 @@ Status CatalogManager::ClearYsqlDdlTxnState(
 
   const bool xcluster_has_pending_wal_anchor_deletion =
       pb.has_xcluster_pending_wal_anchor_deletion_source_table_id();
+  // An earlier savepoint rollback of the same txn may still wait for a schema version on this
+  // table. The table then stays in the txn's entry until that cleanup finishes.
+  const bool cleanup_pending = HasPendingDdlCleanup(pb, txn_data.ddl_txn_id);
 
   RETURN_NOT_OK(sys_catalog_->Upsert(txn_data.epoch, txn_data.table));
   if (RandomActWithProbability(
@@ -654,7 +757,9 @@ Status CatalogManager::ClearYsqlDdlTxnState(
     GetXClusterManager()->MarkWalAnchorDeletionPending(txn_data.table->id());
   }
   if (final_cleanup) {
-    RemoveDdlTransactionState(txn_data.table->id(), {txn_data.ddl_txn_id});
+    if (!cleanup_pending) {
+      RemoveDdlTransactionState(txn_data.table->id(), {txn_data.ddl_txn_id});
+    }
   } else {
     RemoveDdlRollbackToSubTxnState(txn_data.table->id(), txn_data.ddl_txn_id);
   }
@@ -664,7 +769,8 @@ Status CatalogManager::ClearYsqlDdlTxnState(
 Status CatalogManager::YsqlDdlTxnAlterTableHelper(const YsqlTableDdlTxnState txn_data,
                                                   const std::vector<DdlLogEntry>& ddl_log_entries,
                                                   bool success,
-                                                  int rollback_till_ddl_state_index) {
+                                                  int rollback_till_ddl_state_index,
+                                                  bool is_rollback_to_subtxn) {
   RSTATUS_DCHECK(
       rollback_till_ddl_state_index == 0 || FLAGS_ysql_yb_enable_ddl_savepoint_support,
       InternalError, "Unexpected value of rollback_till_ddl_state_index");
@@ -681,6 +787,11 @@ Status CatalogManager::YsqlDdlTxnAlterTableHelper(const YsqlTableDdlTxnState txn
   if (final_cleanup) {
     VLOG(3) << "Clearing all ysql_ddl_txn_verifier_state from table " << txn_data.table->id()
             << ", txn_id: " << txn_data.ddl_txn_id;
+    auto* pending_cleanup = table_pb.add_ysql_ddl_txn_pending_cleanup();
+    *pending_cleanup->mutable_transaction() = table_pb.transaction();
+    pending_cleanup->set_schema_version(target_schema_version);
+    // Only a savepoint rollback post-processes a txn that is still running.
+    pending_cleanup->set_txn_finished(!is_rollback_to_subtxn);
     table_pb.clear_ysql_ddl_txn_verifier_state();
     table_pb.clear_transaction();
   } else {
@@ -907,6 +1018,154 @@ void CatalogManager::RemoveDdlTransactionState(
   RemoveDdlTransactionStateUnlocked(table_id, txn_ids);
 }
 
+
+bool CatalogManager::HasDdlVerificationState(const TransactionId& txn) const {
+  LockGuard lock(ddl_txn_verifier_mutex_);
+  return ysql_ddl_txn_verfication_state_map_.contains(txn);
+}
+
+Status CatalogManager::FinishPendingDdlCleanup(
+    const TableInfoPtr& table, const TransactionId& txn, const LeaderEpoch& epoch,
+    std::optional<uint32_t> reported_version) {
+  bool keep_in_entry = false;
+  {
+    auto l = table->LockForWrite();
+    // After a savepoint rollback, the same txn may have changed the table again, or left another
+    // cleanup waiting for a later schema version. The table then stays in the txn's entry.
+    const auto& table_txn_id = l->pb_transaction_id();
+    keep_in_entry =
+        !table_txn_id.empty() && VERIFY_RESULT(FullyDecodeTransactionId(table_txn_id)) == txn;
+    auto removed =
+        VERIFY_RESULT(RemovePendingDdlCleanups(l.mutable_data()->pb, txn, reported_version));
+    keep_in_entry |= removed.remaining;
+    if (removed.removed) {
+      RETURN_NOT_OK(sys_catalog_->Upsert(epoch, table));
+      l.Commit();
+    }
+  }
+  if (!keep_in_entry) {
+    RemoveDdlTransactionState(table->id(), {txn});
+  }
+  return Status::OK();
+}
+
+void CatalogManager::ScheduleFinishPendingDdlCleanup(
+    const TableInfoPtr& table, const TransactionId& txn, const LeaderEpoch& epoch,
+    std::optional<uint32_t> reported_version) {
+  constexpr auto kRetryDelay = std::chrono::seconds(1);
+  Scheduler().Schedule([this, table, txn, epoch, reported_version](const Status& status) {
+    if (!status.ok()) {
+      return;
+    }
+    auto finish = [this, table, txn, epoch, reported_version]() {
+      {
+        SCOPED_LEADER_SHARED_LOCK(l, this);
+        if (!l.IsInitializedAndIsLeader() || l.epoch() != epoch) {
+          return;
+        }
+      }
+      auto s = FinishPendingDdlCleanup(table, txn, epoch, reported_version);
+      if (s.IsCorruption()) {
+        LOG(DFATAL) << "Giving up on the DDL cleanup of txn " << txn << " for table "
+                    << table->ToString() << ": " << s;
+      } else if (!s.ok()) {
+        LOG(WARNING) << "Failed to finish the DDL cleanup of txn " << txn << " for table "
+                     << table->ToString() << ", will retry: " << s;
+        ScheduleFinishPendingDdlCleanup(table, txn, epoch, reported_version);
+      }
+    };
+    auto s = background_tasks_thread_pool_->SubmitFunc(std::move(finish));
+    if (!s.ok()) {
+      // Nothing else retries it. On shutdown the scheduler ends this loop with a bad status.
+      LOG(WARNING) << "Failed to submit the DDL cleanup of txn " << txn << ", will retry: " << s;
+      ScheduleFinishPendingDdlCleanup(table, txn, epoch, reported_version);
+    }
+  }, kRetryDelay);
+}
+
+void CatalogManager::FinishDdlCleanupsWaitingForSchemaVersion(
+    const TableInfoPtr& table, uint32_t version, const LeaderEpoch& epoch) {
+  for (const auto& txn : table->EraseDdlTxnsWaitingForSchemaVersion(version)) {
+    // Off the tablet report path, since it writes to the sys catalog.
+    auto finish = [this, table, txn, epoch, version]() {
+      auto s = FinishPendingDdlCleanup(table, txn, epoch, version);
+      if (!s.ok()) {
+        // Not left to a later report, which may not come once every tablet has reported.
+        LOG(WARNING) << "Failed to finish the DDL cleanup of txn " << txn << " for table "
+                     << table->ToString() << ", will retry: " << s;
+        ScheduleFinishPendingDdlCleanup(table, txn, epoch, version);
+      }
+    };
+    if (!background_tasks_thread_pool_->SubmitFunc(std::move(finish)).ok()) {
+      ScheduleFinishPendingDdlCleanup(table, txn, epoch, version);
+    }
+  }
+}
+
+void CatalogManager::MarkRebuiltDdlTxnFinished(const TransactionId& txn) {
+  LockGuard lock(ddl_txn_verifier_mutex_);
+  auto* verifier_state = FindOrNull(ysql_ddl_txn_verfication_state_map_, txn);
+  if (!verifier_state || verifier_state->txn_state != TxnState::kUnknown) {
+    return;
+  }
+  // A table with DDL state is verified by its own task, which sets the txn's real outcome.
+  for (const auto& table : verifier_state->tables) {
+    if (!table->LockForRead()->pb_transaction_id().empty()) {
+      return;
+    }
+  }
+  // Only pending cleanups remain, so the outcome no longer matters. kDdlPostProcessing lets a
+  // failed alter mark the entry for the periodic re-trigger, which resends it.
+  verifier_state->txn_state = TxnState::kNoChange;
+  verifier_state->state = YsqlDdlVerificationState::kDdlPostProcessing;
+}
+
+Status CatalogManager::LoadPendingDdlCleanup(
+    const TableInfoPtr& table,
+    const SysTablesEntryPB::YsqlDdlTxnPendingCleanupPB& pending_cleanup,
+    bool table_is_altering, SysCatalogLoadingState* state) {
+  auto txn = VERIFY_RESULT(TransactionMetadata::FromPB(pending_cleanup.transaction()));
+  {
+    LockGuard lock(ddl_txn_verifier_mutex_);
+    auto [it, inserted] = ysql_ddl_txn_verfication_state_map_.try_emplace(
+        txn.transaction_id,
+        YsqlDdlTransactionState{TxnState::kUnknown,
+                                txn.status_tablet,
+                                YsqlDdlVerificationState::kDdlInProgress,
+                                {} /* tables */, {} /* processed_tables */,
+                                {} /* nochange_tables */});
+    auto& verifier_state = it->second;
+    if (inserted) {
+      verifier_state.verification_scheduled = false;
+    }
+    AddTableIfAbsent(verifier_state.tables, table);
+    verifier_state.pending_cleanup_table_ids.insert(table->id());
+  }
+  // A finished txn's release is already persisted and is launched once the entry is gone. A txn
+  // still running releases its locks itself, and a release-all it sent the previous master leader
+  // was persisted when it was deferred.
+  if (pending_cleanup.txn_finished()) {
+    // Decided after every table is loaded, since a table of the txn that still has DDL state must
+    // be verified to learn the txn's outcome.
+    state->AddPostLoadTask(
+        [this, txn_id = txn.transaction_id] { MarkRebuiltDdlTxnFinished(txn_id); },
+        "Mark rebuilt DDL txn finished for table " + table->ToString());
+  }
+  LOG(INFO) << "Rebuilt the DDL cleanup of txn " << txn << " for table " << table->ToString()
+            << ", waiting for schema version " << pending_cleanup.schema_version();
+  if (table_is_altering) {
+    table->AddDdlTxnWaitingForSchemaVersion(pending_cleanup.schema_version(), txn.transaction_id);
+  } else {
+    // The schema version was reported before the cleanup finished.
+    state->AddPostLoadTask(
+        [this, table, txn_id = txn.transaction_id, epoch = state->epoch] {
+          ScheduleFinishPendingDdlCleanup(table, txn_id, epoch, std::nullopt);
+        },
+        "Finish DDL cleanup for table " + table->ToString());
+  }
+  return Status::OK();
+}
+
 void CatalogManager::RemoveDdlRollbackToSubTxnStateUnlocked(
     const TableId& table_id, TransactionId txn_id) {
   auto iter = ysql_ddl_txn_undergoing_subtransaction_rollback_map_.find(txn_id);
@@ -967,7 +1226,17 @@ Status CatalogManager::TriggerDdlVerificationIfNeeded(
       return Status::OK();
     }
 
-    if (verifier_state->txn_state == TxnState::kCommitted ||
+    // A table whose txn id is cleared (e.g. one with only a pending cleanup) has no DDL state to
+    // verify, so such tables only need their alters resent. Read once, since a concurrent commit
+    // can clear a table's txn id at any time and both decisions below must see the same view.
+    std::vector<TableInfoPtr> verifiable_tables;
+    for (const auto& t : verifier_state->tables) {
+      if (!t->LockForRead()->pb_transaction_id().empty()) {
+        verifiable_tables.push_back(t);
+      }
+    }
+    const bool no_table_to_verify = verifiable_tables.empty();
+    if (no_table_to_verify || verifier_state->txn_state == TxnState::kCommitted ||
         verifier_state->txn_state == TxnState::kAborted ||
         (verifier_state->txn_state == TxnState::kNoChange && verifier_state->tables.size() == 1)) {
       // (1) For kCommitted and kAborted, we already know whether this transaction is a success or
@@ -1035,18 +1304,14 @@ Status CatalogManager::TriggerDdlVerificationIfNeeded(
               << " have pb_txn_id cleared or have a new txn_id";
       return Status::OK();
     }
-    // Pick a table that is not in nochange_tables.
-    for (size_t index = 0; index < verifier_state->tables.size(); ++index) {
-      table = verifier_state->tables[index];
-      if (!verifier_state->nochange_tables.contains(table->id())) {
-        VLOG(3) << "Picked table at index " << index << " out of " << verifier_state->tables.size();
+    // Pick a table with DDL state that is not in nochange_tables. If none of them have a schema
+    // change, use the first one with DDL state to complete the transaction.
+    table = verifiable_tables.front();
+    for (const auto& candidate : verifiable_tables) {
+      if (!verifier_state->nochange_tables.contains(candidate->id())) {
+        table = candidate;
         break;
       }
-    }
-    // If none of the tables have schema change, pick the first table and use it
-    // to complete the transaction.
-    if (!table) {
-      table = verifier_state->tables.front();
     }
   }
 
@@ -1194,6 +1459,12 @@ Status CatalogManager::YsqlRollbackDocdbSchemaToSubTxn(const std::string& pb_txn
   for (auto& table : tables) {
     auto table_txn_id = table->LockForRead()->pb_transaction_id();
 
+    // A table in the entry only for a pending cleanup (e.g. rebuilt by a new master leader) had
+    // all of txn's DDL on it rolled back already.
+    if (table_txn_id.empty() && HasPendingDdlCleanup(table->LockForRead()->pb, txn)) {
+      continue;
+    }
+
     // Deletion of a table is async. It is possible that the table was deleted in a previous
     // rollback to sub-transaction operation but before it could be removed from the
     // ysql_ddl_txn_verfication_state_map_ map, another RollbackDocdbSchemaToSubTxn RPC arrived.
@@ -1251,6 +1522,18 @@ Status CatalogManager::YsqlRollbackDocdbSchemaToSubTxn(const std::string& pb_txn
       ysql_ddl_txn_undergoing_subtransaction_rollback_map_[txn].tables.push_back(table);
     }
     tables_to_trigger_rollback_for.push_back(table);
+  }
+
+  {
+    // With no table to roll back, nothing else would erase the rollback entry, and
+    // IsRollbackDocdbSchemaToSubtxnDone would never report done.
+    LockGuard lock(ddl_txn_verifier_mutex_);
+    auto it = ysql_ddl_txn_undergoing_subtransaction_rollback_map_.find(txn);
+    if (it != ysql_ddl_txn_undergoing_subtransaction_rollback_map_.end() &&
+        it->second.sub_txn == sub_txn_id && it->second.tables.empty() &&
+        it->second.indexes_skipped_due_to_base_table_deletion.empty()) {
+      ysql_ddl_txn_undergoing_subtransaction_rollback_map_.erase(it);
+    }
   }
 
   bool rollback_to_sub_txn_success = true;

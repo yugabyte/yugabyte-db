@@ -144,6 +144,13 @@ struct KeyRange;
 struct PgTypeInfo;
 class ScopedLeaderSharedLock;
 struct SysCatalogLoadingState;
+
+// The txn of a table's pending DDL cleanup.
+Result<TransactionId> PendingDdlCleanupTxn(
+    const SysTablesEntryPB::YsqlDdlTxnPendingCleanupPB& cleanup);
+// Whether pb has a pending DDL cleanup of txn. An entry with a bad txn id is ignored, so that it
+// cannot hold any txn's verification entry and object locks.
+bool HasPendingDdlCleanup(const SysTablesEntryPB& pb, const TransactionId& txn);
 struct TabletDeleteRetainerInfo;
 class AlterTableBatchTracker;
 class RestoreSysCatalogState;
@@ -570,7 +577,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   // If YsqlDdlVerificationState already exists for 'txn', update it by adding an entry for 'table'.
   // Otherwise, create a new YsqlDdlVerificationState for 'txn' with an entry for 'table'.
-  // Returns true if a new YsqlDdlVerificationState was created.
+  // Returns true if the caller must schedule the verification task: the YsqlDdlVerificationState
+  // is new, or was rebuilt from pending cleanups only.
   bool CreateOrUpdateDdlTxnVerificationState(
       const TableInfoPtr& table, const TransactionMetadata& txn)
       EXCLUDES(ddl_txn_verifier_mutex_);
@@ -636,7 +644,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   Status YsqlDdlTxnAlterTableHelper(const YsqlTableDdlTxnState txn_data,
                                     const std::vector<DdlLogEntry>& ddl_log_entries,
                                     bool success,
-                                    int rollback_till_ddl_state_index = 0);
+                                    int rollback_till_ddl_state_index = 0,
+                                    bool is_rollback_to_subtxn = false);
 
   Status YsqlDdlTxnDropTableHelper(
       const YsqlTableDdlTxnState txn_data, bool success, bool is_rollback_to_subtxn = false);
@@ -657,7 +666,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // Returns true if txn has a DDL verification entry, in which case the caller must not apply its
   // release request yet. txn's locks are then released when the entry goes away: by the DDL
   // verifier once txn finishes, or by txn's own release-all if the entry was erased while txn was
-  // running.
+  // running. A deferred release of all of txn's locks is persisted, so that any master leader
+  // sends it once the entry is gone.
   bool DeferObjectLockReleaseToDdlVerifier(const TransactionId& txn, bool release_all)
       EXCLUDES(ddl_txn_verifier_mutex_);
   void RemoveDdlTransactionStateUnlocked(
@@ -667,6 +677,30 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   void RemoveDdlTransactionState(
       const TableId& table_id, const std::vector<TransactionId>& txn_ids)
       EXCLUDES(ddl_txn_verifier_mutex_);
+
+  // A table whose DDL post-processing for txn waits for the tablets to report a schema version
+  // carries a pending cleanup on disk. These rebuild, finish and query that wait.
+  Status LoadPendingDdlCleanup(
+      const TableInfoPtr& table,
+      const SysTablesEntryPB::YsqlDdlTxnPendingCleanupPB& pending_cleanup,
+      bool table_is_altering, SysCatalogLoadingState* state) EXCLUDES(ddl_txn_verifier_mutex_);
+  void FinishDdlCleanupsWaitingForSchemaVersion(
+      const TableInfoPtr& table, uint32_t version, const LeaderEpoch& epoch)
+      EXCLUDES(ddl_txn_verifier_mutex_);
+  // Clears table's pending cleanups for txn that wait for at most reported_version (all of them if
+  // unset) and removes table from txn's verification entry, unless txn has since changed table
+  // again or still has a cleanup waiting for a later version.
+  Status FinishPendingDdlCleanup(
+      const TableInfoPtr& table, const TransactionId& txn, const LeaderEpoch& epoch,
+      std::optional<uint32_t> reported_version) EXCLUDES(ddl_txn_verifier_mutex_);
+  // Retries FinishPendingDdlCleanup in the background until it succeeds or epoch is stale.
+  void ScheduleFinishPendingDdlCleanup(
+      const TableInfoPtr& table, const TransactionId& txn, const LeaderEpoch& epoch,
+      std::optional<uint32_t> reported_version);
+  // Marks an entry rebuilt from pending cleanups of a finished txn as finished, unless one of its
+  // tables still has DDL state to verify.
+  void MarkRebuiltDdlTxnFinished(const TransactionId& txn) EXCLUDES(ddl_txn_verifier_mutex_);
+  bool HasDdlVerificationState(const TransactionId& txn) const EXCLUDES(ddl_txn_verifier_mutex_);
 
   void RemoveDdlRollbackToSubTxnStateUnlocked(const TableId& table_id, TransactionId txn_id)
       REQUIRES(ddl_txn_verifier_mutex_);
@@ -1095,7 +1129,10 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   //
   // If all conditions are met, returns a locked write lock on this table.
   // Otherwise lock is default constructed, i.e. not locked.
-  std::pair<TableInfo::WriteLock, TransactionId> PrepareTableDeletion(const TableInfoPtr& table);
+  // pending_cleanup_txns gets the other txns with a pending DDL cleanup on table, whose
+  // verification entries the caller removes table from once the deletion is persisted.
+  std::pair<TableInfo::WriteLock, TransactionId> PrepareTableDeletion(
+      const TableInfoPtr& table, std::vector<TransactionId>* pending_cleanup_txns);
   bool ShouldDeleteTable(const TableInfoPtr& table);
 
   Result<HybridTime> GetTabletHideTime(const TabletId& tablet_id) const EXCLUDES(mutex_);
@@ -3638,6 +3675,11 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
     std::unordered_set<TableId> nochange_tables;
     // A release of all the txn's object locks was dropped while this entry existed.
     bool release_all_deferred = false;
+    // False for an entry rebuilt from pending cleanups only, which have no verifier state to
+    // verify. The first table with verifier state schedules the verification task.
+    bool verification_scheduled = true;
+    // Tables added from a pending cleanup, the only ones the txn's own DDL may add again.
+    std::unordered_set<TableId> pending_cleanup_table_ids = {};
   };
 
   struct YsqlDdlSubTransactionRollbackMetadata {
