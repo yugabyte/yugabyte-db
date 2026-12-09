@@ -93,69 +93,75 @@ public class RemoveTabletServers extends UniverseTaskBase {
     }
     Duration timeout =
         confGetter.getConfForScope(universe, UniverseConfKeys.ybEditRemoveDeadTserversTimeout);
-    long deadline = System.currentTimeMillis() + timeout.toMillis();
     // Per node, the master's last refusal and the last failed call, for the give-up warning.
     Map<String, String> lastRefusals = new HashMap<>();
     Map<String, String> lastFailures = new HashMap<>();
     try (YBClientApi client = ybService.getUniverseClient(universe)) {
-      while (true) {
-        try {
-          List<ServerInfo> servers = client.listTabletServers().getTabletServersList();
-          pendingIps
-              .entrySet()
-              .removeIf(
-                  e ->
-                      tryRemove(
-                          client, e.getKey(), e.getValue(), servers, lastRefusals, lastFailures));
-        } catch (CancellationException e) {
-          throw e;
-        } catch (Exception e) {
-          pendingIps.keySet().forEach(nodeName -> lastFailures.put(nodeName, e.getMessage()));
-          log.debug("Failed to list tservers on the master, retrying: {}", e.getMessage());
+      boolean done =
+          doWithConstTimeout(
+              RETRY_INTERVAL.toMillis(),
+              timeout.toMillis(),
+              () -> {
+                try {
+                  List<ServerInfo> servers = client.listTabletServers().getTabletServersList();
+                  pendingIps
+                      .entrySet()
+                      .removeIf(
+                          e ->
+                              tryRemove(
+                                  client,
+                                  e.getKey(),
+                                  e.getValue(),
+                                  servers,
+                                  lastRefusals,
+                                  lastFailures));
+                } catch (CancellationException e) {
+                  throw e;
+                } catch (Exception e) {
+                  pendingIps
+                      .keySet()
+                      .forEach(nodeName -> lastFailures.put(nodeName, e.getMessage()));
+                  log.debug("Failed to list tservers on the master, retrying: {}", e.getMessage());
+                }
+                return pendingIps.isEmpty();
+              });
+      if (!done) {
+        Map<String, String> liveErrors = new TreeMap<>();
+        Map<String, String> deadErrors = new TreeMap<>();
+        Map<String, String> unreachedErrors = new TreeMap<>();
+        for (String nodeName : pendingIps.keySet()) {
+          String refusal = lastRefusals.get(nodeName);
+          if (refusal == null) {
+            unreachedErrors.put(nodeName, Objects.toString(lastFailures.get(nodeName), ""));
+          } else {
+            (refusal.contains(LIVE_REFUSAL) ? liveErrors : deadErrors).put(nodeName, refusal);
+          }
         }
-        if (pendingIps.isEmpty()) {
-          return;
+        if (!liveErrors.isEmpty()) {
+          log.warn(
+              "Gave up removing the tservers of nodes {} from the master after {}; the master"
+                  + " still sees a tserver on them as live, so its process may still be"
+                  + " running. Last refusals: {}",
+              liveErrors.keySet(),
+              timeout,
+              liveErrors);
         }
-        if (System.currentTimeMillis() >= deadline) {
-          Map<String, String> liveErrors = new TreeMap<>();
-          Map<String, String> deadErrors = new TreeMap<>();
-          Map<String, String> unreachedErrors = new TreeMap<>();
-          for (String nodeName : pendingIps.keySet()) {
-            String refusal = lastRefusals.get(nodeName);
-            if (refusal == null) {
-              unreachedErrors.put(nodeName, Objects.toString(lastFailures.get(nodeName), ""));
-            } else {
-              (refusal.contains(LIVE_REFUSAL) ? liveErrors : deadErrors).put(nodeName, refusal);
-            }
-          }
-          if (!liveErrors.isEmpty()) {
-            log.warn(
-                "Gave up removing the tservers of nodes {} from the master after {}; the master"
-                    + " still sees a tserver on them as live, so its process may still be"
-                    + " running. Last refusals: {}",
-                liveErrors.keySet(),
-                timeout,
-                liveErrors);
-          }
-          if (!deadErrors.isEmpty()) {
-            log.warn(
-                "Gave up removing the tservers of nodes {} from the master after {}; they stay"
-                    + " registered as dead. Last refusals: {}",
-                deadErrors.keySet(),
-                timeout,
-                deadErrors);
-          }
-          if (!unreachedErrors.isEmpty()) {
-            log.warn(
-                "Gave up removing the tservers of nodes {} from the master after {}; every call"
-                    + " for them failed, so their tservers may stay registered. Last errors: {}",
-                unreachedErrors.keySet(),
-                timeout,
-                unreachedErrors);
-          }
-          return;
+        if (!deadErrors.isEmpty()) {
+          log.warn(
+              "Gave up removing the tservers of nodes {} from the master after {}; they stay"
+                  + " registered as dead. Last refusals: {}",
+              deadErrors.keySet(),
+              timeout,
+              deadErrors);
         }
-        waitFor(RETRY_INTERVAL);
+        if (!unreachedErrors.isEmpty()) {
+          log.warn(
+              "Gave up removing the tservers of nodes {} from the master after {}; every call"
+                  + " for them failed, so their tservers may stay registered. Last errors: {}",
+              unreachedErrors.keySet(),
+              timeout,
+              unreachedErrors);
+        }
       }
     } catch (CancellationException e) {
       throw e;
