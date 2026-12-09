@@ -191,7 +191,7 @@ public class TestProtocolNegotiation extends BaseYsqlConnMgr {
 
   @Test
   public void testSslAfterDeclinedGssEncRequest() throws Exception {
-    // Each request once, in either order, is still allowed.
+    // A declined GSSENCRequest does not use up the client's one SSLRequest.
     checkStartup(rawConnBuilder().gssEncRequestFirst().ssl(), false).close();
   }
 }
