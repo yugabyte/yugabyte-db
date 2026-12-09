@@ -613,7 +613,8 @@ EXPLAIN (COSTS OFF) :query AND b < 500;
 -- Each arm of a BitmapOr on bm_filter_b_av applies the range on a.
 EXPLAIN (COSTS OFF) :query AND (b < 200 OR b >= 800);
 
--- Both indexes apply c = 0 as a filter, so the scan uses one of them.
+-- Both indexes apply c = 0 as a filter, so they do not form a BitmapAnd.
+-- The scan uses bm_shared_b because b < 5 matches fewer rows than a < 10.
 -- Without c = 0 the inputs have no clause in common, and the BitmapAnd stays.
 CREATE TABLE bm_shared (k INT, a INT, b INT, c INT, v CHAR(1000), PRIMARY KEY (k ASC));
 INSERT INTO bm_shared
@@ -622,9 +623,9 @@ INSERT INTO bm_shared
 CREATE INDEX bm_shared_a ON bm_shared (a ASC) INCLUDE (c);
 CREATE INDEX bm_shared_b ON bm_shared (b ASC) INCLUDE (c);
 ANALYZE bm_shared;
-EXPLAIN (COSTS OFF) SELECT * FROM bm_shared WHERE a < 10 AND b < 10 AND c = 0;
-SELECT count(*) FROM bm_shared WHERE a < 10 AND b < 10 AND c = 0;
-EXPLAIN (COSTS OFF) SELECT * FROM bm_shared WHERE a < 10 AND b < 10;
+EXPLAIN (COSTS OFF) SELECT * FROM bm_shared WHERE a < 10 AND b < 5 AND c = 0;
+SELECT count(*) FROM bm_shared WHERE a < 10 AND b < 5 AND c = 0;
+EXPLAIN (COSTS OFF) SELECT * FROM bm_shared WHERE a < 10 AND b < 5;
 
 RESET enable_indexscan;
 RESET enable_seqscan;

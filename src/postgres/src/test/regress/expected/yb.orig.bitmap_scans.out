@@ -2517,7 +2517,8 @@ EXPLAIN (COSTS OFF) :query AND (b < 200 OR b >= 800);
          Index Cond: ((a >= 100) AND (a <= 199))
 (4 rows)
 
--- Both indexes apply c = 0 as a filter, so the scan uses one of them.
+-- Both indexes apply c = 0 as a filter, so they do not form a BitmapAnd.
+-- The scan uses bm_shared_b because b < 5 matches fewer rows than a < 10.
 -- Without c = 0 the inputs have no clause in common, and the BitmapAnd stays.
 CREATE TABLE bm_shared (k INT, a INT, b INT, c INT, v CHAR(1000), PRIMARY KEY (k ASC));
 INSERT INTO bm_shared
@@ -2526,29 +2527,29 @@ INSERT INTO bm_shared
 CREATE INDEX bm_shared_a ON bm_shared (a ASC) INCLUDE (c);
 CREATE INDEX bm_shared_b ON bm_shared (b ASC) INCLUDE (c);
 ANALYZE bm_shared;
-EXPLAIN (COSTS OFF) SELECT * FROM bm_shared WHERE a < 10 AND b < 10 AND c = 0;
+EXPLAIN (COSTS OFF) SELECT * FROM bm_shared WHERE a < 10 AND b < 5 AND c = 0;
                QUERY PLAN               
 ----------------------------------------
  YB Bitmap Table Scan on bm_shared
    Storage Filter: (a < 10)
    ->  Bitmap Index Scan on bm_shared_b
-         Index Cond: (b < 10)
+         Index Cond: (b < 5)
          Storage Index Filter: (c = 0)
 (5 rows)
 
-SELECT count(*) FROM bm_shared WHERE a < 10 AND b < 10 AND c = 0;
+SELECT count(*) FROM bm_shared WHERE a < 10 AND b < 5 AND c = 0;
  count 
 -------
-    50
+    25
 (1 row)
 
-EXPLAIN (COSTS OFF) SELECT * FROM bm_shared WHERE a < 10 AND b < 10;
+EXPLAIN (COSTS OFF) SELECT * FROM bm_shared WHERE a < 10 AND b < 5;
                   QUERY PLAN                  
 ----------------------------------------------
  YB Bitmap Table Scan on bm_shared
    ->  BitmapAnd
          ->  Bitmap Index Scan on bm_shared_b
-               Index Cond: (b < 10)
+               Index Cond: (b < 5)
          ->  Bitmap Index Scan on bm_shared_a
                Index Cond: (a < 10)
 (6 rows)
