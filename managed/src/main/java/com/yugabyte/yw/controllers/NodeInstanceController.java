@@ -19,6 +19,7 @@ import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.YnpProviderUtil;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
+import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.helm.HelmUtils;
 import com.yugabyte.yw.common.rbac.PermissionInfo.Action;
 import com.yugabyte.yw.common.rbac.PermissionInfo.ResourceType;
@@ -62,6 +63,7 @@ import io.swagger.annotations.ApiImplicitParams;
 import io.swagger.annotations.ApiOperation;
 import io.swagger.annotations.Authorization;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -87,6 +89,8 @@ public class NodeInstanceController extends AuthenticatedController {
   @Inject Commissioner commissioner;
 
   @Inject NodeConfigValidator nodeConfigValidator;
+
+  @Inject RuntimeConfGetter confGetter;
 
   @Inject private KubernetesManagerFactory kubernetesManagerFactory;
 
@@ -337,6 +341,19 @@ public class NodeInstanceController extends AuthenticatedController {
     return PlatformResults.withData(regionList);
   }
 
+  // A request with a node agent token may only add or validate the agent's own node.
+  private void checkNodeAgentOwnsNodeIps(UUID customerUuid, List<String> nodeIps) {
+    Optional<ClientType> clientTypeOp = maybeGetJWTClientType();
+    if (clientTypeOp.isEmpty() || clientTypeOp.get() != ClientType.NODE_AGENT) {
+      return;
+    }
+    NodeAgent nodeAgent = NodeAgent.getOrBadRequest(customerUuid, getJWTClientUuid());
+    if (nodeIps.stream().anyMatch(ip -> !Objects.equals(ip, nodeAgent.getIp()))) {
+      log.warn("Node agent {} sent a node IP other than its own", nodeAgent.getUuid());
+      throw new PlatformServiceException(FORBIDDEN, "Forbidden");
+    }
+  }
+
   /**
    * Validates the node instance.
    *
@@ -364,7 +381,8 @@ public class NodeInstanceController extends AuthenticatedController {
   public Result validate(UUID customerUuid, UUID zoneUuid, Http.Request request) {
     NodeInstanceData nodeData = parseJsonAndValidate(request, NodeInstanceData.class);
     Customer.getOrBadRequest(customerUuid);
-    AvailabilityZone az = AvailabilityZone.getOrBadRequest(zoneUuid);
+    AvailabilityZone az = AvailabilityZone.getOrBadRequest(customerUuid, zoneUuid);
+    checkNodeAgentOwnsNodeIps(customerUuid, Collections.singletonList(nodeData.ip));
     return PlatformResults.withData(
         nodeConfigValidator.validateNodeConfigs(az.getProvider(), nodeData, true));
   }
@@ -397,14 +415,17 @@ public class NodeInstanceController extends AuthenticatedController {
   })
   public Result create(UUID customerUuid, UUID zoneUuid, Http.Request request) {
     Customer.getOrBadRequest(customerUuid);
-    AvailabilityZone az = AvailabilityZone.getOrBadRequest(zoneUuid);
+    AvailabilityZone az = AvailabilityZone.getOrBadRequest(customerUuid, zoneUuid);
     NodeInstanceFormData nodeInstanceFormData =
         parseJsonAndValidate(request, NodeInstanceFormData.class);
     List<NodeInstanceData> nodeDataList = nodeInstanceFormData.nodes;
+    checkNodeAgentOwnsNodeIps(
+        customerUuid, nodeDataList.stream().map(n -> n.ip).collect(Collectors.toList()));
     Optional<ClientType> clientTypeOp = maybeGetJWTClientType();
     List<String> createdNodeUuids = new ArrayList<>(nodeDataList.size());
     Provider provider = az.getProvider();
-    YnpProviderUtil.checkYnpManagedProvider(provider, request, "Adding a node instance");
+    YnpProviderUtil.checkYnpManagedProvider(
+        confGetter, provider, request, "Adding a node instance");
     Map<String, NodeInstance> nodes = new HashMap<>();
     for (NodeInstanceData nodeData : nodeDataList) {
       if (!NodeInstance.checkIpInUse(nodeData.ip)) {
@@ -510,25 +531,19 @@ public class NodeInstanceController extends AuthenticatedController {
   public Result deleteInstance(
       UUID customerUUID, UUID providerUUID, String instanceIP, Http.Request request) {
     Customer.getOrBadRequest(customerUUID);
-    Provider provider = Provider.getOrBadRequest(providerUUID);
+    // The provider UUID comes from the path, so it must belong to the customer in the path.
+    Provider provider = Provider.getOrBadRequest(customerUUID, providerUUID);
     NodeInstance nodeToBeFound = findNodeOrThrow(provider, instanceIP);
     if (nodeToBeFound.isUsed()) {
       throw new PlatformServiceException(BAD_REQUEST, "Node is in use");
     }
-
-    List<CustomerTask> running =
-        CustomerTask.findIncompleteByTargetUUID(nodeToBeFound.getNodeUuid());
-    if (!running.isEmpty()) {
-      throw new PlatformServiceException(
-          CONFLICT, "Node " + nodeToBeFound.getNodeUuid() + " has incomplete tasks");
-    }
+    nodeInstanceHandler.deleteInstance(provider, nodeToBeFound);
     auditService()
         .createAuditEntry(
             request,
             Audit.TargetType.NodeInstance,
             Objects.toString(nodeToBeFound.getNodeUuid(), null),
             Audit.ActionType.Delete);
-    YnpProviderUtil.deleteNodeInstance(provider, nodeToBeFound);
     return YBPSuccess.empty();
   }
 

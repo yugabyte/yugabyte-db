@@ -76,10 +76,11 @@ struct od_config {
 	int workers;
 	int resolvers;
 	/*         client                 */
-	int client_max_set;
-	int client_max;
-	int client_max_routing;
-	int server_login_retry;
+	/* YB: _Atomic because od_config_reload updates them on reload */
+	_Atomic int client_max_set;
+	_Atomic int client_max;
+	_Atomic int client_max_routing;
+	_Atomic int server_login_retry;
 	int reserve_session_server_connection;
 	/*  */
 	int cache_coroutine;
@@ -91,7 +92,7 @@ struct od_config {
 	/* YB */
 	int yb_ysql_max_connections;
 	int yb_use_auth_backend;
-	int yb_optimized_extended_query_protocol;
+	int yb_cert_auth;
 	int yb_enable_multi_route_pool;
 	int yb_optimized_session_parameters;
 	int yb_max_pools;
@@ -101,8 +102,8 @@ struct od_config {
 	int yb_alter_guc_stale_backend_ttl_ms;
 	_Atomic int yb_max_prepared_statements;
 	_Atomic int yb_tcmalloc_gc_interval;
-	_Atomic int yb_enable_parse_queue_tracking;
 	_Atomic int yb_backend_drain_timeout_ms;
+	char *yb_data_directory;
 };
 
 void od_config_init(od_config_t *);

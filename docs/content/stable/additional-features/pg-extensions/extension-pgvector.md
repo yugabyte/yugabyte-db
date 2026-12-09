@@ -3,8 +3,6 @@ title: pgvector extension
 headerTitle: pgvector extension
 linkTitle: pgvector
 description: Using the pgvector extension in YugabyteDB
-tags:
-  feature: early-access
 menu:
   stable:
     identifier: extension-pgvector
@@ -16,6 +14,12 @@ type: docs
 aliases:
   - /stable/explore/ysql-language-features/pg-extensions/extension-pgvector
 ---
+
+{{< note title="GA in v2026.1.1.0 or later" >}}
+
+Vector indexes are GA starting in v2026.1.1.0 and v2025.2.6.0. These releases store vector tables in a new layout. Tables created on earlier releases retain the old layout. A table can't be converted in place, so each vector table created before these releases must be rebuilt once, by recreating it from its DDL and reloading its data, as part of the upgrade. See [Upgrade vector indexes](#upgrade-vector-indexes).
+
+{{< /note >}}
 
 The [pgvector](https://github.com/pgvector/pgvector) PostgreSQL extension allows you to store and query vectors, for use in performing similarity searches.
 
@@ -280,8 +284,156 @@ SET hnsw.ef_search = 100;
 
 - Partial indexes on vector columns are not supported yet. {{<issue 31441>}}
 - Default values on vector columns are not supported when adding a column with `ALTER TABLE ... ADD COLUMN ... DEFAULT`. {{<issue 32936>}}
-- Vector indexes are not supported for [xCluster replication](../../../architecture/docdb-replication/async-replication/).
-- [Inspect at PIT](../../../manage/backup-restore/point-in-time-recovery/inspect/) (time travel queries) is not currently supported. {{<issue 20829>}}
+- Vector indexes are not supported for [xCluster replication](../../../architecture/docdb-replication/async-replication/), including xCluster DR.
+- Vector indexes are not supported for [point-in-time recovery](../../../manage/backup-restore/point-in-time-recovery/) (PITR).
+- Vector indexes are not supported for [instant database cloning](../../../manage/backup-restore/point-in-time-recovery/clone/).
+- [Inspect at PIT](../../../manage/backup-restore/point-in-time-recovery/inspect/) (time travel queries) is not currently supported.
+
+### Notes
+
+- When [encryption at rest](../../../secure/encryption-at-rest/) is enabled, vector index files on tablet servers are not encrypted. These files hold the indexed vectors and the HNSW graph, but not the rows they belong to. Table data, including the vector column itself, is encrypted as usual.
+
+## Upgrade vector indexes
+
+Vector indexes are generally available starting in v2026.1.1.0, and v2025.2.6.0 in the v2025.2 LTS series. These releases store vector tables in a new layout. Tables created on earlier releases retain the old layout, and a table can't be converted in place, so each vector table created before these releases must be rebuilt once, by recreating it from its DDL and reloading its data, as part of the upgrade. Subsequent upgrades don't require extra steps for vector tables.
+
+### Choose the release to upgrade to
+
+Vector indexes reached general availability recently and are improving quickly; each new release can include further vector index fixes. Upgrade to the latest release in your series:
+
+- v2026.1 series: the latest v2026.1 release, and no earlier than v2026.1.2.0. v2026.1.1.x supports vector indexes, but v2026.1.2.0 includes important fixes for vector search errors during concurrent deletes, a vector index stall during compaction, and possible row loss after a crash. Tables created on v2026.1.1.x don't need to be rebuilt when you upgrade to a later v2026.1 release.
+- v2025.2 LTS series: the latest v2025.2 release, and no earlier than v2025.2.6.0.
+
+When upgrading from v2025.2.6.0 or later to v2026.1, upgrade to a v2026.1 release that was released after your v2025.2 release, and no earlier than v2026.1.2.0. v2026.1.0.x and v2026.1.1.x don't contain all the fixes in v2025.2.6.0, so they aren't supported upgrade targets.
+
+### Check the vector index backend flag
+
+Before you upgrade to v2025.2.8.0 or later, or to v2026.1.3.0 or later, check the flags passed to yb-master. The command-line flags are listed at `http://<yb-master>:7000/varz`.
+
+On these releases, `vector_index_backend` accepts `yb_hnsw_hnswlib` and `yb_hnsw_usearch`. The values `usearch`, `hnswlib`, and `yb_hnsw` fail validation, and yb-master does not start. `yb_hnsw` was the default on v2025.2.3 through v2025.2.5, so an explicit setting of that value fails in the same way. Remove the flag, or set it to `yb_hnsw_hnswlib`. A flag that is not set uses `yb_hnsw_hnswlib`.
+
+Indexes created with a native backend can't be opened on these releases, the same as indexes created on v2025.1 or v2025.2.0.x. Drop those tables before the upgrade, using [Option 1](#option-1-rebuild-across-the-upgrade). The native backend was selected when `vector_index_use_yb_hnsw` was `false` on v2025.2.1 or v2025.2.2, or when `vector_index_backend` was `usearch` or `hnswlib`.
+
+### Find the tables that need a rebuild
+
+The upgrade procedure depends on the release each vector table was created on, not the release your universe runs today. SQL doesn't show which layout a table uses, so keep track of when your vector tables were created.
+
+Run the following query in each database. It lists every table that has a vector column, with the DDL of its vector indexes, if any. Save the output; you'll need the index DDL to recreate the indexes.
+
+```sql
+SELECT n.nspname AS schema_name,
+       c.relname AS table_name,
+       v.index_name,
+       v.index_ddl
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+LEFT JOIN (
+    SELECT x.indrelid, i.relname AS index_name, pg_get_indexdef(i.oid) AS index_ddl
+    FROM pg_index x
+    JOIN pg_class i ON i.oid = x.indexrelid
+    JOIN pg_am am ON am.oid = i.relam
+    WHERE am.amname = 'ybhnsw'
+) v ON v.indrelid = c.oid
+WHERE c.relkind IN ('r', 'p', 'm')
+  AND EXISTS (
+    SELECT 1
+    FROM pg_attribute a
+    JOIN pg_type t ON t.oid = a.atttypid
+    WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+      AND t.typname = 'vector')
+ORDER BY 1, 2, 3;
+```
+
+The output lists a partitioned table and each of its partitions separately; rebuild them together, from the partitioned table's DDL. Materialized views also appear; drop and recreate them after their source tables.
+
+Use the following table to decide what to do for each table.
+
+| The vector table was created on | What to do |
+| :--- | :--- |
+| v2025.2.6.0+<br>v2026.1.1.0+<br>after the upgrade to that release was finalized | Nothing. Upgrade as usual. |
+| v2024.2 | Save the DDL, export the data, and drop the tables, then drop the vector extension, before upgrading. See [Upgrade from v2024.2](#upgrade-from-v2024-2). |
+| v2025.1, or v2025.2.0.x | Use [Option 1](#option-1-rebuild-across-the-upgrade): drop the vector tables before upgrading. v2025.2.8.0+ and v2026.1.3.0+ can't open vector indexes created on these releases, so the upgrade can't proceed while they exist. |
+| v2025.2.1 to v2025.2.5, or v2026.1.0.x | Use [Option 1](#option-1-rebuild-across-the-upgrade) or [Option 2](#option-2-rebuild-after-the-upgrade). Option 2 keeps the tables online during the upgrade. On an upgrade to v2025.2.8.0 or later, or to v2026.1.3.0 or later, indexes created with a native backend are an exception: use Option 1. See [Check the vector index backend flag](#check-the-vector-index-backend-flag). |
+| Not sure | Treat it as created on v2025.1 and use [Option 1](#option-1-rebuild-across-the-upgrade). Rebuilding a table that already has the new layout does no harm. |
+
+If you plan to add a vector column to an existing table that was created before v2025.2.6.0 or v2026.1.1.0, recreate the table with the vector column instead of using `ALTER TABLE ... ADD COLUMN`.
+
+{{< warning title="If an upgrade stops after the first node" >}}
+
+If you upgrade to v2025.2.8.0 or later, or to v2026.1.3.0 or later, while vector indexes created on v2025.1 or v2025.2.0.x still exist, or indexes created with a native backend still exist, the first upgraded node can't open them and the rolling upgrade stops. v2025.2.6.0, v2025.2.7.0, and v2026.1.2.0 can open those indexes. See [Check the vector index backend flag](#check-the-vector-index-backend-flag). Roll back using a non-rolling rollback (this restarts all nodes at once and causes brief downtime), drop those tables as described in [Option 1](#option-1-rebuild-across-the-upgrade), and upgrade again.
+
+{{< /warning >}}
+
+{{< note title="Why a rebuild is needed" >}}
+
+For every vector, YugabyteDB keeps a lookup entry that points from the vector back to the row it belongs to, so that a vector search can return rows. Starting with v2025.2.6.0 and v2026.1.1.0, these lookup entries belong to the table rather than to each vector index, and vector values are stored in a slightly different form.
+
+Which layout a table uses is decided once, when the table is created with CREATE TABLE, and can't be changed afterwards. This has the following consequences:
+
+- Old-layout tables aren't supported on the new releases. Tables created on v2025.2.1 to v2025.2.5 or v2026.1.0.x keep working on the new releases and return correct results, but every CREATE INDEX or DROP INDEX on them leaves lookup entries behind that are never cleaned up, so they waste storage indefinitely.
+- Only a new CREATE TABLE gives a table the new layout. REINDEX, dropping and recreating only the index, ALTER TABLE, restoring from a backup, point-in-time recovery, and database cloning all keep the table's existing layout. That's why the procedures recreate each table from its DDL and reload its data.
+- The new layout takes effect only after the upgrade is finalized. A table created while the upgrade is still in progress gets the old layout. Don't recreate vector tables until you have finalized the upgrade.
+- In a colocated database, all colocated tables share storage, so space already lost isn't reclaimed by recreating individual tables. See [Colocated databases](#colocated-databases).
+{{< /note >}}
+
+### Upgrade from v2024.2
+
+v2024.2 includes the `vector` extension as a tech preview, without vector index support. Tables that use the extension can't be upgraded in place: the [YSQL major upgrade](../../../manage/ysql-major-upgrade-yugabyted/) from PostgreSQL 11 to PostgreSQL 15 fails while the `vector` extension is installed, and pgvector changes from version 0.4.4 to 0.8.0 with no update path.
+
+1. Before upgrading, save the DDL of the tables that use the `vector` type (for example, using `ysql_dump --schema-only`), and export their data (for example, using `\copy <table> TO '<table>.csv' WITH (FORMAT csv)`).
+1. Drop those tables, and run `DROP EXTENSION vector;` in each database where the extension is installed.
+1. Upgrade to the latest release in your series (no earlier than v2025.2.6.0 on the v2025.2 LTS series, or v2026.1.2.0 on the v2026.1 series), and finalize the upgrade.
+1. Run `CREATE EXTENSION vector;`, recreate the tables, and create any vector indexes you need using `ybhnsw`.
+1. Load the exported data.
+
+Creating the vector indexes before loading the data avoids an index backfill.
+
+### Upgrade from v2025.1, v2025.2, or v2026.1.0
+
+Rebuild each vector table using one of the following options. If the vector tables were created on v2025.1 or v2025.2.0.x, or have indexes created with a native backend, you must use Option 1 when upgrading to v2025.2.8.0 or later, or to v2026.1.3.0 or later. See [Check the vector index backend flag](#check-the-vector-index-backend-flag).
+
+#### Option 1: Rebuild across the upgrade
+
+Use this option if the vector tables can be offline for the duration of the upgrade.
+
+1. Before upgrading, save the DDL of each vector table and its indexes, and export the table data.
+1. Drop the vector indexes, then drop the tables.
+1. Upgrade to the latest release in your series (no earlier than v2025.2.6.0 on the v2025.2 LTS series, or v2026.1.2.0 on the v2026.1 series), and finalize the upgrade.
+1. Recreate each table from its DDL, create the vector indexes, and then load the exported data.
+
+#### Option 2: Rebuild after the upgrade
+
+Use this option to keep the tables available during the upgrade. It applies only to vector tables created on v2025.2.1 to v2025.2.5 or v2026.1.0.x. For those tables, nothing is required before upgrading. After the upgrade is finalized, do the following for each vector table. Stop writes to the table from the start of the copy (step 3) until the tables are swapped (step 6). Rows written to the old table in that window are lost.
+
+1. Drop the vector indexes on the table.
+1. Create a new empty table, such as `items_new`, using the original DDL under the new name (for example, from `ysql_dump --schema-only -t items`). Don't create the vector indexes yet.
+1. Copy the data, using `INSERT INTO items_new SELECT * FROM items;`. If the table has a `GENERATED ALWAYS AS IDENTITY` column, use `INSERT INTO items_new OVERRIDING SYSTEM VALUE SELECT * FROM items;`.
+1. Create the vector indexes on the new table.
+1. Save the definitions of the objects that depend on the old table, such as views and foreign keys in other tables that reference it, and then drop them. Renaming a table doesn't move these objects to the new table, and they would block dropping the old one.
+1. Swap the tables, fix the sequence for any serial or identity column, and drop the old table:
+
+    ```sql
+    ALTER TABLE items RENAME TO items_old;
+    ALTER TABLE items_new RENAME TO items;
+
+    -- If the new table reuses the original sequence (as ysql_dump output does),
+    -- move its ownership so that dropping items_old doesn't drop it.
+    ALTER SEQUENCE items_id_seq OWNED BY items.id;
+
+    -- If the new table created its own sequence (for example, from a serial or
+    -- identity column), advance it past the copied values.
+    SELECT setval(pg_get_serial_sequence('items', 'id'), (SELECT max(id) FROM items));
+
+    DROP TABLE items_old;
+    ```
+
+1. Recreate the views and foreign keys that you dropped in step 5, and any grants or triggers that weren't part of the DDL you used in step 2.
+
+Alternatively, you can create and populate the new table in one step using `CREATE TABLE items_new AS TABLE items;`. This form doesn't copy constraints, defaults, grants, or other indexes, so you must add them before swapping the tables.
+
+### Colocated databases
+
+In a [colocated](../../colocation/) database, all colocated tables share one tablet, and the reverse-mapping data left behind by tables in the old format stays in that tablet. Recreating a table switches it to the new format and stops further leaks, but doesn't reclaim the space already used; only dropping the database does. To reclaim the space, rebuild the whole database instead of individual tables: export it using `ysql_dump`, drop the database, and after the upgrade is finalized, create the database again and load the dump.
 
 ## Learn more
 

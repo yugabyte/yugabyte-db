@@ -5,6 +5,7 @@ import com.typesafe.config.Config;
 import com.yugabyte.yw.commissioner.AbstractTaskBase;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.ShellProcessContext;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
@@ -37,6 +38,7 @@ public class InstallThirdPartySoftwareK8s extends AbstractTaskBase {
 
   private final long UPLOAD_PACKAGE_TIMEOUT_SEC = 60;
   private final String PACKAGE_PERMISSIONS = "755";
+  private final String JWKS_FILE_PERMISSIONS = "644";
   private Config appConfig;
 
   @Inject
@@ -115,22 +117,29 @@ public class InstallThirdPartySoftwareK8s extends AbstractTaskBase {
               FileUtils.getOrCreateTmpDirectory(
                   confGetter.getGlobalConf(GlobalConfKeys.ybTmpDirectoryPath));
           Path localGflagFilePath = tmpDirectoryPath.resolve(cluster.uuid.toString());
+          File[] jwksFiles = localGflagFilePath.toFile().listFiles();
+          if (jwksFiles == null) {
+            log.warn("No JWKS files generated at {}, skipping", localGflagFilePath);
+            continue;
+          }
           Provider provider = Util.getSingleProvider(cluster);
-          String ybHomeDir = provider.getYbHome();
-          String remoteGFlagPath = ybHomeDir + GFlagsUtil.GFLAG_REMOTE_FILES_PATH;
-          List<NodeDetails> activeNodes =
+          String remoteGFlagPath = GFlagsUtil.getRemoteGFlagFilesPath(provider);
+          // Only the tserver flags reference the JWKS files.
+          List<NodeDetails> tserverNodes =
               universe.getUniverseDetails().getNodesInCluster(cluster.uuid).stream()
-                  .filter(NodeDetails::isActive)
+                  .filter(n -> n.isActive() && n.isTserver)
                   .collect(Collectors.toList());
 
-          for (NodeDetails node : activeNodes) {
-            nodeUniverseManager.uploadFileToNode(
-                node,
-                universe,
-                localGflagFilePath.toString(),
-                remoteGFlagPath,
-                PACKAGE_PERMISSIONS,
-                context);
+          for (NodeDetails node : tserverNodes) {
+            // Upload file by file: kubectl cp of a directory nests it inside the target when the
+            // target already exists, and the target persists on the PV across tasks.
+            for (File jwksFile : jwksFiles) {
+              nodeUniverseManager.uploadFileToNode(
+                  NodeUniverseContext.of(universe, node, context),
+                  jwksFile.getAbsolutePath(),
+                  remoteGFlagPath + jwksFile.getName(),
+                  JWKS_FILE_PERMISSIONS);
+            }
           }
 
           // Delete the local directory.
@@ -174,14 +183,17 @@ public class InstallThirdPartySoftwareK8s extends AbstractTaskBase {
       String xxhsumTargetPathParent = nodeUniverseManager.getYbTmpDir();
       String xxhsumTargetPath = xxhsumTargetPathParent + "/xxhash.tar.gz";
       nodeUniverseManager.uploadFileToNode(
-          node, universe, xxhsumPackagePath, xxhsumTargetPath, PACKAGE_PERMISSIONS, context);
+          NodeUniverseContext.of(universe, node, context),
+          xxhsumPackagePath,
+          xxhsumTargetPath,
+          PACKAGE_PERMISSIONS);
 
       String extractxxhSumBinaryCmd =
           String.format(
               "cd %s && tar -xvf xxhash.tar.gz && rm xxhash.tar.gz", xxhsumTargetPathParent);
       List<String> unTarxxhSumBinariesCmd = Arrays.asList("bash", "-c", extractxxhSumBinaryCmd);
       nodeUniverseManager
-          .runCommand(node, universe, unTarxxhSumBinariesCmd, context)
+          .runCommand(NodeUniverseContext.of(universe, node, context), unTarxxhSumBinariesCmd)
           .processErrors();
     }
   }

@@ -53,20 +53,29 @@ class ObjectLockOwnerRegistry {
   class Impl;
 
  public:
+  using TransactionMetadataFuture = std::shared_future<Result<TransactionMetadata>>;
+
   class [[nodiscard]] RegistrationGuard {
    public:
-    RegistrationGuard(Impl& registry, TransactionId id) : registry_(&registry), id_(id) {}
+    RegistrationGuard(
+        Impl& registry, ObjectLockSharedState& shared, TransactionId id)
+        : registry_(&registry), shared_(shared), id_(id) {}
     RegistrationGuard(RegistrationGuard&& other)
-        : registry_(std::exchange(other.registry_, nullptr)), id_(other.id_) {}
+        : registry_(std::exchange(other.registry_, nullptr)), shared_(other.shared_),
+          id_(other.id_) {}
     ~RegistrationGuard();
 
-    [[nodiscard]] TransactionId txn_id() const { return id_; }
+    void ResolveOwnerInfo() const;
+
+    [[nodiscard]] TransactionId txn_id() const;
 
    private:
+    friend class Impl;
     DISALLOW_COPY_AND_ASSIGN(RegistrationGuard);
 
     Impl* registry_;
-    const TransactionId id_;
+    ObjectLockSharedState& shared_;
+    mutable TransactionId id_;
   };
 
   struct OwnerInfo {
@@ -75,7 +84,9 @@ class ObjectLockOwnerRegistry {
 
     ObjectLockSharedState* shared;
     TransactionId txn_id;
-    TabletId status_tablet;
+
+    mutable std::mutex status_tablet_mutex;
+    TabletId status_tablet GUARDED_BY(status_tablet_mutex);
   };
   ObjectLockOwnerRegistry();
   ~ObjectLockOwnerRegistry();
@@ -83,9 +94,14 @@ class ObjectLockOwnerRegistry {
   RegistrationGuard Register(
       ObjectLockSharedState& shared, TransactionId id, const TabletId& tablet_id);
 
+  RegistrationGuard Register(ObjectLockSharedState& shared, TransactionMetadataFuture future);
+
+  void UpdateRegistrationStatusTablet(
+      const RegistrationGuard& guard, const TabletId& tablet_id);
+
   [[nodiscard]] std::shared_ptr<OwnerInfo> GetOwnerInfo(TransactionId id) const;
 
-  [[nodiscard]] std::shared_ptr<OwnerInfo> GetOwnerInfo(ObjectLockSharedState& state) const;
+  [[nodiscard]] std::shared_ptr<OwnerInfo> ResolveAndGetOwnerInfo(ObjectLockSharedState& state);
 
  private:
   std::unique_ptr<Impl> impl_;
@@ -130,6 +146,9 @@ class ObjectLockSharedStateManager {
   // guard object returned by AllocateShared).
   void Stop();
 
+  // Permanently fail AllocateShared, waking up callers blocked waiting for Start.
+  void Shutdown();
+
   [[nodiscard]] ObjectLockOwnerRegistry& registry() { return registry_; }
 
   // If txn_id is set, consumes only lock requests for that transaction. Otherwise, consumes all
@@ -169,6 +188,7 @@ class ObjectLockSharedStateManager {
 
   mutable std::mutex mutex_;
   bool stopped_ GUARDED_BY(mutex_) = true;
+  bool shutdown_ GUARDED_BY(mutex_) = false;
   std::condition_variable start_cond_;
   std::map<ObjectLockPrefix, SharedWriteLockState> write_locks_ GUARDED_BY(mutex_);
   ObjectLockExclusiveIntents exclusive_intents_ GUARDED_BY(mutex_);

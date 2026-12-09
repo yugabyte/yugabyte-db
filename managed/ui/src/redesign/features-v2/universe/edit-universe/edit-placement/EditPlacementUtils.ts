@@ -1,4 +1,6 @@
 import { useContext } from 'react';
+import { getAzRankGetter, getClusterAzs, placementAzs } from '../leaderPreference';
+import { ExistingAz } from '../../create-universe/utils/placementAndAvailability';
 import { EditPlacementContext, EditPlacementContextMethods } from './EditPlacementContext';
 import {
   ClusterSpec,
@@ -31,6 +33,10 @@ import {
   mapUniversePayloadToResilienceAndRegionsProps
 } from '../EditUniverseUtils';
 import { isDefinedNotNull } from '@yugabytedb/perf-advisor-ui';
+import {
+  effectiveMasterDeviceInfo,
+  toClusterStorageSpec
+} from '../edit-hardware/EditHardwareStorageUtils';
 
 export const useGetEditPlacementContext = (): EditPlacementContextMethods => {
   const context = useContext(EditPlacementContext);
@@ -162,11 +168,43 @@ const buildPlacementSpecFromRegionList = (
     cloud_list: [
       {
         ...cloud,
-        default_region: regionList[0]?.uuid ?? cloud.default_region,
+        // Only keep a default region the universe already has; never invent one.
+        default_region: regionList.some((r) => r.uuid === cloud.default_region)
+          ? cloud.default_region
+          : undefined,
         region_list: regionList
       }
     ]
   };
+};
+
+export const getExistingAzs = (
+  placementSpec: ClusterPlacementSpec,
+  cluster: ClusterSpec
+): Map<string, ExistingAz> => {
+  const rankOf = getAzRankGetter(getClusterAzs(cluster));
+  const azs = placementSpec.cloud_list
+    .flatMap((cloud) => cloud.region_list ?? [])
+    .flatMap((region) => region.az_list ?? []);
+  return new Map(
+    azs.map((az) => [
+      az.uuid,
+      {
+        leader_affinity: az.leader_affinity !== false,
+        leader_preference: az.leader_preference ?? 0,
+        rank: rankOf(az)
+      }
+    ])
+  );
+};
+
+/** True if an AZ of the cluster outside `placementSpec` (e.g. another geo partition) is excluded from leader affinity. */
+const hasExcludedAzOutside = (
+  cluster: ClusterSpec,
+  placementSpec: ClusterPlacementSpec
+): boolean => {
+  const edited = new Set(placementAzs(placementSpec).map((az) => az.uuid));
+  return getClusterAzs(cluster).some((az) => !edited.has(az.uuid) && az.leader_affinity === false);
 };
 
 export const buildPrimaryPlacementEditPayload = (
@@ -182,7 +220,9 @@ export const buildPrimaryPlacementEditPayload = (
   const regionList = getPlacementRegions(
     resilience,
     nodesAndAvailability?.availabilityZones,
-    nodesAndAvailability
+    nodesAndAvailability,
+    getExistingAzs(primaryCluster.placement_spec, primaryCluster),
+    hasExcludedAzOutside(primaryCluster, primaryCluster.placement_spec)
   );
 
   return {
@@ -235,7 +275,9 @@ export const buildGeoPartitionPlacementEditPayload = (
   const regionList = getPlacementRegions(
     resilience,
     nodesAndAvailability?.availabilityZones,
-    nodesAndAvailability
+    nodesAndAvailability,
+    getExistingAzs(selectedPartition.placement, primaryCluster),
+    hasExcludedAzOutside(primaryCluster, selectedPartition.placement)
   );
   const updatedPlacement = buildPlacementSpecFromRegionList(selectedPartition.placement, regionList);
   const effectiveReplicationFactor = getEffectiveReplicationFactorForResilience(
@@ -267,20 +309,6 @@ export type MasterAllocationEditMutationCluster = {
   partitions_spec?: ClusterPartitionSpec[];
 };
 
-const toClusterStorageSpec = (
-  currentStorageSpec: NonNullable<ClusterSpec['node_spec']>['storage_spec'] | undefined,
-  deviceInfo: InstanceSettingProps['deviceInfo'] | undefined
-) => ({
-  ...currentStorageSpec,
-  volume_size: deviceInfo?.volumeSize ?? currentStorageSpec?.volume_size,
-  num_volumes: deviceInfo?.numVolumes ?? currentStorageSpec?.num_volumes,
-  disk_iops: deviceInfo?.diskIops ?? currentStorageSpec?.disk_iops,
-  throughput: deviceInfo?.throughput ?? currentStorageSpec?.throughput,
-  storage_class: deviceInfo?.storageClass ?? currentStorageSpec?.storage_class,
-  storage_type: deviceInfo?.storageType ?? currentStorageSpec?.storage_type,
-  mount_points: deviceInfo?.mountPoints ?? currentStorageSpec?.mount_points
-});
-
 const toK8sResourceSpec = (resourceSpec: InstanceSettingProps['tserverK8SNodeResourceSpec']) =>
   resourceSpec
     ? {
@@ -311,7 +339,7 @@ export const buildMasterAllocationEditPayload = (
 
   if (instanceSettings) {
     const tserverInstanceType = instanceSettings.instanceType ?? node_spec.instance_type;
-    const tserverStorageSpec = toClusterStorageSpec(node_spec.storage_spec, instanceSettings.deviceInfo);
+    const tserverStorageSpec = toClusterStorageSpec(instanceSettings.deviceInfo, node_spec.storage_spec);
 
     node_spec.instance_type = tserverInstanceType;
     node_spec.storage_spec = tserverStorageSpec;
@@ -344,10 +372,12 @@ export const buildMasterAllocationEditPayload = (
         storage_spec: tserverStorageSpec
       };
 
-      const masterInstanceType = instanceSettings.masterInstanceType ?? tserverInstanceType;
+      const masterInstanceType = instanceSettings.keepMasterTserverSame
+        ? tserverInstanceType
+        : (instanceSettings.masterInstanceType ?? tserverInstanceType);
       const masterStorageSpec = toClusterStorageSpec(
-        node_spec.master?.storage_spec ?? tserverStorageSpec,
-        instanceSettings.masterDeviceInfo ?? instanceSettings.deviceInfo
+        effectiveMasterDeviceInfo(instanceSettings),
+        node_spec.master?.storage_spec ?? tserverStorageSpec
       );
 
       node_spec.master = {

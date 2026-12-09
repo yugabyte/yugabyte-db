@@ -32,6 +32,7 @@
 #include "yb/cdc/cdc_service.pb.h"
 #include "yb/client/client_fwd.h"
 
+#include "yb/common/entity_ids_types.h"
 #include "yb/common/pg_types.h"
 #include "yb/common/read_hybrid_time.h"
 #include "yb/common/transaction.h"
@@ -68,7 +69,7 @@ struct DdlMode {
 };
 
 #define YB_PG_CLIENT_SIMPLE_METHODS \
-    (AlterDatabase)(AlterTable) \
+    (AlterDatabase)(AlterPublicationAddTables)(AlterTable) \
     (CreateDatabase)(CreateTable)(CreateTablegroup) \
     (DropDatabase)(DropReplicationSlot)(DropTablegroup)(TruncateTable) \
     (AcquireAdvisoryLock)(ReleaseAdvisoryLock) \
@@ -174,6 +175,11 @@ using PerformResultFuture = pg_client::internal::ResultFuture<pg_client::interna
 using WaitEventWatcher =
     std::function<PgWaitEventWatcher(ash::WaitStateCode, ash::PggateRPC, uint32_t)>;
 
+// The deadline pggate applies to a request when no tighter timeout is in force -- in particular to
+// an object lock acquisition when postgres' lock_timeout is disabled. A caller that wants to report
+// the expiry itself must arm a timer that fires before this deadline does.
+MonoDelta DefaultRpcTimeout();
+
 class PgClient {
  public:
   struct ProxyInitInfo {
@@ -196,6 +202,8 @@ class PgClient {
   void ClearTimeout();
 
   void SetLockTimeout(int lock_timeout_ms);
+
+  void SetOriginationHt(uint64_t origination_ht);
 
   uint64_t SessionID() const;
 
@@ -243,6 +251,8 @@ class PgClient {
   Result<int> WaitForBackendsCatalogVersion(
       tserver::PgWaitForBackendsCatalogVersionRequestPB* req, CoarseTimePoint deadline);
   Status BackfillIndex(tserver::PgBackfillIndexRequestPB* req, CoarseTimePoint deadline);
+  Status StartTableBackfill(
+      tserver::PgStartTableBackfillRequestPB* req, CoarseTimePoint deadline);
 
   Status GetIndexBackfillProgress(const std::vector<PgObjectId>& index_ids,
                                   uint64_t* num_rows_read_from_table,
@@ -265,19 +275,27 @@ class PgClient {
 
   Status RollbackToSubTransaction(SubTransactionId id, tserver::PgPerformOptionsPB* options);
 
+  Result<tserver::PgRestartTransactionForRetryResponsePB> RestartTransactionForRetry(
+      tserver::PgPerformOptionsPB* options,
+      tserver::PgRestartTransactionForRetryRequestPB::Kind kind);
+
   Status ValidatePlacement(tserver::PgValidatePlacementRequestPB* req);
 
   Result<client::TableSizeInfo> GetTableDiskSize(const PgObjectId& table_oid);
 
+  Result<client::TableSizeInfo> GetTableDiskSizeByYbTableId(const TableId& yb_table_id);
+
   Status InsertSequenceTuple(int64_t db_oid,
                              int64_t seq_oid,
                              uint64_t ysql_catalog_version,
+                             bool using_table_locks_globally,
                              int64_t last_val,
                              bool is_called);
 
   Result<bool> UpdateSequenceTuple(int64_t db_oid,
                                    int64_t seq_oid,
                                    uint64_t ysql_catalog_version,
+                                   bool using_table_locks_globally,
                                    int64_t last_val,
                                    bool is_called,
                                    std::optional<int64_t> expected_last_val,
@@ -286,6 +304,7 @@ class PgClient {
   Result<std::pair<int64_t, int64_t>> FetchSequenceTuple(int64_t db_oid,
                                                          int64_t seq_oid,
                                                          uint64_t ysql_catalog_version,
+                                                         bool using_table_locks_globally,
                                                          uint32_t fetch_count,
                                                          int64_t inc_by,
                                                          int64_t min_value,
@@ -294,7 +313,7 @@ class PgClient {
 
   Result<std::pair<int64_t, bool>> ReadSequenceTuple(
       int64_t db_oid, int64_t seq_oid, std::optional<uint64_t> ysql_catalog_version,
-      std::optional<uint64_t> read_time = std::nullopt);
+      bool using_table_locks_globally, std::optional<uint64_t> read_time = std::nullopt);
 
   Status DeleteSequenceTuple(int64_t db_oid, int64_t seq_oid);
 
@@ -308,6 +327,9 @@ class PgClient {
       docdb::ObjectLockFastpathLockType lock_type);
 
   bool TryReleaseAllObjectLocksInSharedMemory();
+
+  // Whether the session's object lock shared state is usable and enabled for a transaction.
+  bool IsObjectLockSharedStateEnabled();
 
   Status AcquireObjectLock(
       tserver::PgPerformOptionsPB* options, const YbcObjectLockId& lock_id, YbcObjectLockMode mode,

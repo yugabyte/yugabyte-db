@@ -7,6 +7,7 @@ import {
   countMasterAndTServerNodes,
   countRegionsAzsAndNodes,
   getClusterByType,
+  getClusterProviderSpec,
   getK8sResourceSpecFromNodeSpec,
   isKubernetesCluster,
   mapUniversePayloadToResilienceAndRegionsProps,
@@ -48,11 +49,19 @@ import {
 } from './ReviewHardwareChangesModal';
 import {
   NormalizedStorage,
+  effectiveMasterDeviceInfo,
+  getK8sResizeOptions,
   normalizeClusterStorage,
   normalizeDeviceInfo,
+  showInstanceStorageOverrideNote,
   toClusterStorageSpec,
   toResizeStorageSpec
 } from './EditHardwareStorageUtils';
+import {
+  getStorageOverrideZoneChips,
+  hasStorageOverrides
+} from './storageOverridesUtils';
+import { StorageOverrideNote } from './StorageOverridesModal';
 import {
   CloudType,
   DeviceInfo,
@@ -177,10 +186,11 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
     ? getClusterByType(universeData, ClusterSpecClusterType.PRIMARY)
     : undefined;
   const providerUUID =
-    targetCluster?.provider_spec.provider ?? primaryCluster?.provider_spec.provider;
+    getClusterProviderSpec(targetCluster)?.provider ??
+    getClusterProviderSpec(primaryCluster)?.provider;
   const providerCode =
-    targetCluster?.placement_spec?.cloud_list[0].code ??
-    primaryCluster?.placement_spec?.cloud_list[0].code;
+    targetCluster?.placement_spec?.cloud_list?.[0]?.code ??
+    primaryCluster?.placement_spec?.cloud_list?.[0]?.code;
   const isK8s = isKubernetesCluster(targetCluster ?? primaryCluster);
   const universeUUID = universeData?.info?.universe_uuid;
 
@@ -189,16 +199,16 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
   const effectiveMode: EditHardwareConfirmModalMode = useMemo(() => {
     if (mode) return mode;
     if (clusterType === ClusterSpecClusterType.ASYNC) return 'readReplica';
-    const dedicated = isDedicatedNodes ?? !!targetCluster?.node_spec.dedicated_nodes;
+    const dedicated = isDedicatedNodes ?? !!targetCluster?.node_spec?.dedicated_nodes;
     return dedicated ? 'tserver' : 'cluster';
-  }, [mode, clusterType, isDedicatedNodes, targetCluster?.node_spec.dedicated_nodes]);
+  }, [mode, clusterType, isDedicatedNodes, targetCluster?.node_spec?.dedicated_nodes]);
 
   const useDedicatedNodes =
     effectiveMode === 'tserver' || effectiveMode === 'master'
       ? true
       : effectiveMode === 'readReplica' || effectiveMode === 'cluster'
         ? false
-        : (isDedicatedNodes ?? !!targetCluster?.node_spec.dedicated_nodes);
+        : (isDedicatedNodes ?? !!targetCluster?.node_spec?.dedicated_nodes);
 
   const instanceSettingsViewMode: InstanceSettingsViewMode =
     effectiveMode === 'master'
@@ -215,7 +225,8 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
       ? mapUniversePayloadToResilienceAndRegionsProps(providerRegions, stats, primaryCluster)
       : undefined;
 
-  const storageSpec = targetCluster?.node_spec.storage_spec;
+  const storageSpec = targetCluster?.node_spec?.storage_spec;
+  const cloudVolumeEncryption = storageSpec?.cloud_volume_encryption;
   const toast = useYBToast();
 
   const { data: instanceTypes } = useQuery(
@@ -269,9 +280,9 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
         (settings.keepMasterTserverSame
           ? nextTserverK8s
           : (settings.masterK8SNodeResourceSpec ?? nextTserverK8s)) ?? null;
-      const currentTserverInstance = targetCluster?.node_spec.instance_type ?? null;
+      const currentTserverInstance = targetCluster?.node_spec?.instance_type ?? null;
       const currentMasterInstance =
-        targetCluster?.node_spec.master?.instance_type ?? currentTserverInstance;
+        targetCluster?.node_spec?.master?.instance_type ?? currentTserverInstance;
       const tserverInstanceChanged = (settings.instanceType ?? null) !== currentTserverInstance;
       const masterInstanceChanged =
         (settings.masterInstanceType ?? settings.instanceType ?? null) !== currentMasterInstance;
@@ -280,11 +291,7 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
       const currentMasterStorage = toComparableSpecStorage(
         targetCluster?.node_spec?.master?.storage_spec ?? targetCluster?.node_spec?.storage_spec
       );
-      const nextMasterStorage = toComparableStorage(
-        settings.keepMasterTserverSame
-          ? settings.deviceInfo
-          : (settings.masterDeviceInfo ?? settings.deviceInfo)
-      );
+      const nextMasterStorage = toComparableStorage(effectiveMasterDeviceInfo(settings));
       const tserverStorageChanged = !isEqual(currentTserverStorage, nextTserverStorage);
       const masterStorageChanged = !isEqual(currentMasterStorage, nextMasterStorage);
 
@@ -312,7 +319,7 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
       );
     }
 
-    const currentTserverInstance = targetCluster?.node_spec.instance_type ?? null;
+    const currentTserverInstance = targetCluster?.node_spec?.instance_type ?? null;
     const currentTserverStorage = toComparableSpecStorage(targetCluster?.node_spec?.storage_spec);
     const nextTserverStorage = toComparableStorage(settings.deviceInfo);
     const tserverChanged =
@@ -328,7 +335,7 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
     const currentMasterStorage = toComparableSpecStorage(
       targetCluster?.node_spec?.master?.storage_spec ?? targetCluster?.node_spec?.storage_spec
     );
-    const nextMasterStorage = toComparableStorage(settings.masterDeviceInfo ?? settings.deviceInfo);
+    const nextMasterStorage = toComparableStorage(effectiveMasterDeviceInfo(settings));
     const nextMasterInstance = settings.masterInstanceType ?? settings.instanceType ?? null;
 
     const masterChanged =
@@ -352,13 +359,13 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
       const currentMasterK8s =
         getK8sResourceSpecFromNodeSpec(targetCluster.node_spec, 'master') ?? currentTserverK8s;
       const tCurrent = summaryFromK8s(currentTserverK8s, {
-        volumeSize: targetCluster.node_spec.storage_spec?.volume_size,
-        numVolumes: targetCluster.node_spec.storage_spec?.num_volumes,
-        diskIops: targetCluster.node_spec.storage_spec?.disk_iops ?? null,
-        throughput: targetCluster.node_spec.storage_spec?.throughput ?? null,
-        storageClass: targetCluster.node_spec.storage_spec?.storage_class ?? 'standard',
-        storageType: targetCluster.node_spec.storage_spec?.storage_type ?? null,
-        mountPoints: targetCluster.node_spec.storage_spec?.mount_points
+        volumeSize: targetCluster.node_spec?.storage_spec?.volume_size,
+        numVolumes: targetCluster.node_spec?.storage_spec?.num_volumes,
+        diskIops: targetCluster.node_spec?.storage_spec?.disk_iops ?? null,
+        throughput: targetCluster.node_spec?.storage_spec?.throughput ?? null,
+        storageClass: targetCluster.node_spec?.storage_spec?.storage_class ?? 'standard',
+        storageType: targetCluster.node_spec?.storage_spec?.storage_type ?? null,
+        mountPoints: targetCluster.node_spec?.storage_spec?.mount_points
       } as DeviceInfo);
       const tNext = pending
         ? summaryFromK8s(pending.tserverK8SNodeResourceSpec, pending.deviceInfo)
@@ -371,37 +378,37 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
 
       const mCurrent = summaryFromK8s(currentMasterK8s, {
         volumeSize:
-          targetCluster.node_spec.master?.storage_spec?.volume_size ??
-          targetCluster.node_spec.storage_spec?.volume_size,
+          targetCluster.node_spec?.master?.storage_spec?.volume_size ??
+          targetCluster.node_spec?.storage_spec?.volume_size,
         numVolumes:
-          targetCluster.node_spec.master?.storage_spec?.num_volumes ??
-          targetCluster.node_spec.storage_spec?.num_volumes,
+          targetCluster.node_spec?.master?.storage_spec?.num_volumes ??
+          targetCluster.node_spec?.storage_spec?.num_volumes,
         diskIops:
-          targetCluster.node_spec.master?.storage_spec?.disk_iops ??
-          targetCluster.node_spec.storage_spec?.disk_iops ??
+          targetCluster.node_spec?.master?.storage_spec?.disk_iops ??
+          targetCluster.node_spec?.storage_spec?.disk_iops ??
           null,
         throughput:
-          targetCluster.node_spec.master?.storage_spec?.throughput ??
-          targetCluster.node_spec.storage_spec?.throughput ??
+          targetCluster.node_spec?.master?.storage_spec?.throughput ??
+          targetCluster.node_spec?.storage_spec?.throughput ??
           null,
         storageClass:
-          targetCluster.node_spec.master?.storage_spec?.storage_class ??
-          targetCluster.node_spec.storage_spec?.storage_class ??
+          targetCluster.node_spec?.master?.storage_spec?.storage_class ??
+          targetCluster.node_spec?.storage_spec?.storage_class ??
           'standard',
         storageType:
-          targetCluster.node_spec.master?.storage_spec?.storage_type ??
-          targetCluster.node_spec.storage_spec?.storage_type ??
+          targetCluster.node_spec?.master?.storage_spec?.storage_type ??
+          targetCluster.node_spec?.storage_spec?.storage_type ??
           null,
         mountPoints:
-          targetCluster.node_spec.master?.storage_spec?.mount_points ??
-          targetCluster.node_spec.storage_spec?.mount_points
+          targetCluster.node_spec?.master?.storage_spec?.mount_points ??
+          targetCluster.node_spec?.storage_spec?.mount_points
       } as DeviceInfo);
       const mNext = pending
         ? summaryFromK8s(
             pending.keepMasterTserverSame
               ? pending.tserverK8SNodeResourceSpec
               : (pending.masterK8SNodeResourceSpec ?? pending.tserverK8SNodeResourceSpec),
-            pending.masterDeviceInfo ?? pending.deviceInfo
+            effectiveMasterDeviceInfo(pending)
           )
         : mCurrent;
 
@@ -428,8 +435,8 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
     }
 
     const tCurrent = summaryFromClusterStorage(
-      targetCluster.node_spec.instance_type,
-      targetCluster.node_spec.storage_spec,
+      targetCluster.node_spec?.instance_type,
+      targetCluster.node_spec?.storage_spec,
       formatInstanceTypeLabel
     );
     const tNext = pending
@@ -442,9 +449,9 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
     }
 
     const masterInstance =
-      targetCluster.node_spec.master?.instance_type ?? targetCluster.node_spec.instance_type;
+      targetCluster.node_spec?.master?.instance_type ?? targetCluster.node_spec?.instance_type;
     const masterStorageSpec =
-      targetCluster.node_spec.master?.storage_spec ?? targetCluster.node_spec.storage_spec;
+      targetCluster.node_spec?.master?.storage_spec ?? targetCluster.node_spec?.storage_spec;
 
     const mCurrent = summaryFromClusterStorage(
       masterInstance,
@@ -453,8 +460,10 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
     );
     const mNext = pending
       ? summaryFromDeviceInfo(
-          pending.masterInstanceType ?? pending.instanceType,
-          pending.masterDeviceInfo ?? pending.deviceInfo,
+          pending.keepMasterTserverSame
+            ? pending.instanceType
+            : (pending.masterInstanceType ?? pending.instanceType),
+          effectiveMasterDeviceInfo(pending),
           formatInstanceTypeLabel
         )
       : mCurrent;
@@ -513,9 +522,7 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
       : (settings.masterInstanceType ?? tserverInstanceType);
     const currentMasterStorageSpec =
       targetCluster?.node_spec?.master?.storage_spec ?? currentTserverStorageSpec;
-    const masterDeviceInfo = settings.keepMasterTserverSame
-      ? settings.deviceInfo
-      : (settings.masterDeviceInfo ?? settings.deviceInfo);
+    const masterDeviceInfo = effectiveMasterDeviceInfo(settings);
     const masterStorageSpec = toResizeStorageSpec(masterDeviceInfo, currentMasterStorageSpec);
     const masterChanged =
       masterInstanceType !== currentMasterInstance ||
@@ -582,9 +589,7 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
       if (dedicatedNodes) {
         const currentMasterStorageSpec =
           targetCluster?.node_spec?.master?.storage_spec ?? currentTserverStorageSpec;
-        const masterDeviceInfo = settings.keepMasterTserverSame
-          ? settings.deviceInfo
-          : (settings.masterDeviceInfo ?? settings.deviceInfo);
+        const masterDeviceInfo = effectiveMasterDeviceInfo(settings);
         const masterStorageSpec = toClusterStorageSpec(masterDeviceInfo, currentMasterStorageSpec);
         const masterInstanceType = settings.keepMasterTserverSame
           ? tserverInstanceType
@@ -617,9 +622,7 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
       : (settings.masterInstanceType ?? tserverInstanceType);
     const currentMasterStorageSpec =
       targetCluster?.node_spec?.master?.storage_spec ?? currentTserverStorageSpec;
-    const masterDeviceInfo = settings.keepMasterTserverSame
-      ? settings.deviceInfo
-      : (settings.masterDeviceInfo ?? settings.deviceInfo);
+    const masterDeviceInfo = effectiveMasterDeviceInfo(settings);
     const masterStorageSpec = toClusterStorageSpec(masterDeviceInfo, currentMasterStorageSpec);
 
     const dedicatedNodeSpec: ClusterNodeSpec = {
@@ -708,13 +711,23 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
   };
 
   /**
-   * K8s hardware edits typically yield UPDATE (not in ResizeUpdateOption), so the API
-   * can return []. Force migrate-only → editUniverse. Same fallback on empty/error.
-   * Never invent SMART_RESIZE for K8s. While loading (non-K8s), pass undefined so radios stay disabled.
+   * K8s: classify locally (skip check-resize). Volume ↑ / CPU·mem → smart resize (not full
+   * move); storage class / numVolumes / similar → full move. Non-K8s uses check-resize.
    */
   const effectiveResizeOptions = useMemo((): ResizeUpdateOption[] | undefined => {
     if (isK8s) {
-      return [ResizeUpdateOption.FULL_MOVE];
+      if (!pendingInstanceSettings) return [ResizeUpdateOption.FULL_MOVE];
+      const currentTserverK8s = getK8sResourceSpecFromNodeSpec(targetCluster?.node_spec, 'tserver');
+      const currentMasterK8s =
+        getK8sResourceSpecFromNodeSpec(targetCluster?.node_spec, 'master') ?? currentTserverK8s;
+      return getK8sResizeOptions({
+        settings: pendingInstanceSettings,
+        targetCluster,
+        dedicatedNodes: !!useDedicatedNodes,
+        mode: effectiveMode,
+        currentTserverK8s,
+        currentMasterK8s
+      });
     }
     if (isLoadingResizeOptions) {
       return undefined;
@@ -723,16 +736,23 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
       return [ResizeUpdateOption.FULL_MOVE];
     }
     return resizeOptions;
-  }, [isK8s, isLoadingResizeOptions, resizeOptions]);
+  }, [
+    isK8s,
+    isLoadingResizeOptions,
+    resizeOptions,
+    pendingInstanceSettings,
+    targetCluster,
+    useDedicatedNodes,
+    effectiveMode
+  ]);
 
   useEffect(() => {
     if (!reviewModalOpen || !pendingInstanceSettings || !universeUUID || !targetCluster?.uuid) {
       return;
     }
 
-    // K8s never supports smart resize in the API mapping; skip the round-trip.
+    // K8s options come from getK8sResizeOptions via effectiveResizeOptions — no API call.
     if (isK8s) {
-      setResizeOptions([ResizeUpdateOption.FULL_MOVE]);
       setIsLoadingResizeOptions(false);
       return;
     }
@@ -809,6 +829,17 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
       return;
     }
 
+    // K8s SMART_RESIZE (CPU/mem/instance) is a rolling editUniverse, not /resize-nodes.
+    // Volume-only SMART_RESIZE_NON_RESTART still uses /resize-nodes (PVC expand).
+    if (
+      isK8s &&
+      effectiveResizeOptions?.includes(ResizeUpdateOption.SMART_RESIZE) &&
+      !effectiveResizeOptions?.includes(ResizeUpdateOption.SMART_RESIZE_NON_RESTART)
+    ) {
+      submitEditUniverse(pendingInstanceSettings);
+      return;
+    }
+
     const payload: UniverseResizeNodesReqBody = {
       clusters: [
         {
@@ -852,9 +883,9 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
 
   const defaultInstanceSettings = {
     arch: universeData?.info?.arch,
-    instanceType: targetCluster?.node_spec.instance_type,
+    instanceType: targetCluster?.node_spec?.instance_type,
     masterInstanceType:
-      targetCluster?.node_spec.master?.instance_type ?? targetCluster?.node_spec.instance_type,
+      targetCluster?.node_spec?.master?.instance_type ?? targetCluster?.node_spec?.instance_type,
     useSpotInstance: targetCluster?.use_spot_instance,
     keepMasterTserverSame: false,
     deviceInfo: {
@@ -884,8 +915,23 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
         targetCluster?.node_spec?.master?.storage_spec?.mount_points ?? storageSpec?.mount_points
     },
     tserverK8SNodeResourceSpec: tserverK8sResourceSpec,
-    masterK8SNodeResourceSpec: masterK8sResourceSpec
+    masterK8SNodeResourceSpec: masterK8sResourceSpec,
+    enableEbsVolumeEncryption: cloudVolumeEncryption?.enable_volume_encryption ?? false,
+    ebsKmsConfigUUID: cloudVolumeEncryption?.kms_config_uuid || null
   } as InstanceSettingProps;
+
+  const storageOverrideChips =
+    isK8s && hasStorageOverrides(targetCluster) ? getStorageOverrideZoneChips(targetCluster) : [];
+  const showStorageOverrideNote =
+    storageOverrideChips.length > 0 &&
+    !!pendingInstanceSettings &&
+    showInstanceStorageOverrideNote(
+      effectiveMode,
+      normalizeDeviceInfo(defaultInstanceSettings.deviceInfo),
+      normalizeDeviceInfo(pendingInstanceSettings.deviceInfo),
+      normalizeDeviceInfo(defaultInstanceSettings.masterDeviceInfo),
+      normalizeDeviceInfo(effectiveMasterDeviceInfo(pendingInstanceSettings))
+    );
 
   // For the read-replica edit modal, when the user toggles "Keep RR same as primary T-Server",
   // we replace the form defaults with values derived from the primary cluster's T-Server
@@ -1007,10 +1053,12 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
                   activeStep: 1,
                   resilienceAndRegionsSettings: regions,
                   generalSettings: {
-                    providerConfiguration: {
-                      uuid: providerUUID,
-                      code: providerCode
-                    }
+                    providerConfigurations: [
+                      {
+                        uuid: providerUUID,
+                        code: providerCode
+                      }
+                    ]
                   },
                   nodesAvailabilitySettings: {
                     useDedicatedNodes: !!useDedicatedNodes
@@ -1060,6 +1108,20 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
               ref={instanceSettingsRef}
             />
           </CreateUniverseContext.Provider>
+          {showStorageOverrideNote && (
+            <StorageOverrideNote
+              dataTestId="EditHardwareConfirmModal-StorageOverrideNote"
+              chips={storageOverrideChips}
+              message={
+                <>
+                  <Box component="span" sx={{ fontWeight: 600 }}>
+                    {tHw('storageOverrides.note')}
+                  </Box>{' '}
+                  {tHw('storageOverrides.storageChangeExcludedZones')}
+                </>
+              }
+            />
+          )}
         </Box>
       </YBModal>
       <ReviewHardwareChangesModal

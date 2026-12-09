@@ -2,6 +2,12 @@ package com.yugabyte.yw.common.supportbundle;
 
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
+import com.yugabyte.yw.common.supportbundlev2.BashComponent;
+import com.yugabyte.yw.common.supportbundlev2.FilesComponent;
+import com.yugabyte.yw.common.supportbundlev2.YBAComponent;
+import com.yugabyte.yw.common.supportbundlev2.YCQLComponent;
+import com.yugabyte.yw.common.supportbundlev2.YSQLComponent;
+import com.yugabyte.yw.common.supportbundlev2.YbAdminComponent;
 import com.yugabyte.yw.models.helpers.BundleDetails.ComponentType;
 
 @Singleton
@@ -24,6 +30,7 @@ public class SupportBundleComponentFactory {
   private final YbcLogsComponent ybcLogsComponent;
   private final K8sInfoComponent k8sInfoComponent;
   private final NodeAgentComponent nodeAgentComponent;
+  private final NodeHealthLogsComponent nodeHealthLogsComponent;
   private final YbaMetadataComponent ybaMetadataComponent;
   private final PrometheusMetricsComponent prometheusMetricsComponent;
   private final SystemLogsComponent systemLogsComponent;
@@ -51,6 +58,7 @@ public class SupportBundleComponentFactory {
       YbcLogsComponent ybcLogsComponent,
       K8sInfoComponent k8sInfoComponent,
       NodeAgentComponent nodeAgentComponent,
+      NodeHealthLogsComponent nodeHealthLogsComponent,
       YbaMetadataComponent ybaMetadataComponent,
       PrometheusMetricsComponent prometheusMetricsComponent,
       SystemLogsComponent systemLogsComponent,
@@ -75,6 +83,7 @@ public class SupportBundleComponentFactory {
     this.ybcLogsComponent = ybcLogsComponent;
     this.k8sInfoComponent = k8sInfoComponent;
     this.nodeAgentComponent = nodeAgentComponent;
+    this.nodeHealthLogsComponent = nodeHealthLogsComponent;
     this.ybaMetadataComponent = ybaMetadataComponent;
     this.prometheusMetricsComponent = prometheusMetricsComponent;
     this.systemLogsComponent = systemLogsComponent;
@@ -139,6 +148,9 @@ public class SupportBundleComponentFactory {
         break;
       case NodeAgent:
         supportBundleComponent = this.nodeAgentComponent;
+        break;
+      case NodeHealthLogs:
+        supportBundleComponent = this.nodeHealthLogsComponent;
         break;
       case YbaMetadata:
         supportBundleComponent = this.ybaMetadataComponent;

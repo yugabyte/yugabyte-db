@@ -29,13 +29,13 @@
 // or implied.  See the License for the specific language governing permissions and limitations
 // under the License.
 //
+#include <atomic>
 #include <memory>
 
 #include "yb/util/logging.h"
 #include <gtest/gtest.h>
 
-#include "yb/gutil/strings/substitute.h"
-
+#include "yb/util/format.h"
 #include "yb/util/monotime.h"
 #include "yb/util/status_log.h"
 #include "yb/util/striped64.h"
@@ -51,7 +51,7 @@ DEFINE_NON_RUNTIME_int32(num_threads, 2, "Number of worker threads");
 
 // Test some basic operations
 TEST(Striped64Test, TestBasic) {
-  LongAdder adder;
+  Striped64 adder;
   ASSERT_EQ(adder.Value(), 0);
   adder.IncrementBy(100);
   ASSERT_EQ(adder.Value(), 100);
@@ -124,16 +124,16 @@ class MultiThreadTest {
   thread_vec_t threads_;
 };
 
-// Test adder implemented by a single AtomicInt for comparison
+// Test adder implemented by a single std::atomic<int64_t> for comparison.
 class BasicAdder {
  public:
   BasicAdder() : value_(0) {}
-  void IncrementBy(int64_t x) { value_.IncrementBy(x); }
+  void IncrementBy(int64_t x) { value_.fetch_add(x, std::memory_order_relaxed); }
   inline void Increment() { IncrementBy(1); }
   inline void Decrement() { IncrementBy(-1); }
-  int64_t Value() { return value_.Load(); }
+  int64_t Value() { return value_.load(std::memory_order_relaxed); }
  private:
-  AtomicInt<int64_t> value_;
+  std::atomic<int64_t> value_;
 };
 
 void RunMultiTest(int64_t num_operations, int64_t num_threads) {
@@ -141,7 +141,7 @@ void RunMultiTest(int64_t num_operations, int64_t num_threads) {
   MultiThreadTest<BasicAdder> basicTest(num_operations, num_threads);
   basicTest.Run();
   MonoTime end1 = MonoTime::Now();
-  MultiThreadTest<LongAdder> test(num_operations, num_threads);
+  MultiThreadTest<Striped64> test(num_operations, num_threads);
   test.Run();
   MonoTime end2 = MonoTime::Now();
   MonoDelta basic = end1.GetDeltaSince(start);
@@ -150,22 +150,23 @@ void RunMultiTest(int64_t num_operations, int64_t num_threads) {
   LOG(INFO) << "Striped counter took " << striped.ToMilliseconds() << "ms.";
 }
 
-// Compare a single-thread workload. Demonstrates the overhead of LongAdder over AtomicInt.
+// Compare a single-thread workload. Demonstrates the overhead of Striped64 over
+// std::atomic<int64_t>.
 TEST(Striped64Test, TestSingleIncrDecr) {
   OverrideFlagForSlowTests(
       "num_operations",
-      strings::Substitute("$0", (FLAGS_num_operations * 100)));
+      Format("$0", (FLAGS_num_operations * 100)));
   RunMultiTest(FLAGS_num_operations, 1);
 }
 
-// Compare a multi-threaded workload. LongAdder should show improvements here.
+// Compare a multi-threaded workload. Striped64 should show improvements here.
 TEST(Striped64Test, TestMultiIncrDecr) {
   OverrideFlagForSlowTests(
       "num_operations",
-      strings::Substitute("$0", (FLAGS_num_operations * 100)));
+      Format("$0", (FLAGS_num_operations * 100)));
   OverrideFlagForSlowTests(
       "num_threads",
-      strings::Substitute("$0", (FLAGS_num_threads * 4)));
+      Format("$0", (FLAGS_num_threads * 4)));
   RunMultiTest(FLAGS_num_operations, FLAGS_num_threads);
 }
 

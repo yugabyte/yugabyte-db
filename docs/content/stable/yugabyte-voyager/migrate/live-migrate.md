@@ -46,7 +46,8 @@ The following illustration shows the steps in a live migration using YugabyteDB 
 | | [Export data](#export-data-from-source) | The export data command first exports a snapshot and then starts continuously capturing changes from the source.|
 | | [Import data](#import-data-to-target) | The import data command first imports the snapshot, and then continuously applies the exported change events on the target. |
 | | [Archive changes](#archive-changes-optional) | Continuously archive migration changes to limit disk utilization. |
-| CUTOVER | [Initiate cutover](#cutover-to-the-target) | Perform a cutover (stop streaming changes) when the migration process reaches a steady state where you can stop your applications from pointing to your source database, allow all the remaining changes to be applied on the target YugabyteDB database, and then restart your applications pointing to YugabyteDB. |
+| CUTOVER | [Detect schema drift](#detect-schema-drift-optional) {{<tags/feature/tp>}} | Optional. If the source schema might have changed during the migration, list every table and column change on the source since export schema, and steps to bring the target in line. |
+| | [Initiate cutover](#cutover-to-the-target) | Perform a cutover (stop streaming changes) when the migration process reaches a steady state where you can stop your applications from pointing to your source database, allow all the remaining changes to be applied on the target YugabyteDB database, and then restart your applications pointing to YugabyteDB. |
 | | [Wait for cutover to complete](#cutover-to-the-target) | Monitor the wait status using the [cutover status](../../reference/cutover-archive/cutover/#cutover-status) command. |
 | | [Verify target DB](#verify-migration) | Check if the live migration is successful. |
 | END | [End migration](#end-migration) | Clean up the migration information stored in export directory and databases (source and target). |
@@ -163,30 +164,22 @@ Create a new database user, and assign the necessary user permissions.
 
 If you want yb-voyager to connect to the source database over SSL, refer to [SSL Connectivity](../../reference/yb-voyager-cli/#ssl-connectivity).
 
+### Plan for replication slot retention
+
+yb-voyager creates a logical replication slot on the source database, and PostgreSQL keeps all WAL that the slot hasn't read yet. If `export data from source` stops, for example during a network outage or a restart of the yb-voyager machine, WAL builds up on the source until export resumes.
+
+The [max_slot_wal_keep_size](https://www.postgresql.org/docs/current/runtime-config-replication.html#GUC-MAX-SLOT-WAL-KEEP-SIZE) parameter (PostgreSQL 13 and later) controls how much WAL a slot can hold:
+
+- `-1` (default): No limit. The slot is never invalidated, but disk usage on the source grows for as long as export is stopped. Make sure the source has enough free disk space for the longest interruption you expect.
+- A positive value: If the WAL held by the slot exceeds this size, PostgreSQL invalidates the slot at the next checkpoint, and the migration can't continue. Set it to at least your peak WAL generation rate multiplied by the longest interruption you expect.
+
+{{< note >}}
+`wal_keep_size` doesn't protect logical replication slots. Only `max_slot_wal_keep_size` determines when a slot is invalidated.
+{{< /note >}}
+
 ## Prepare the target database
 
 Prepare your target YugabyteDB database cluster by creating a database, and a user for your cluster.
-
-{{<note title="Important">}}
-
-Add the following flags to the cluster before starting migration, and revert them after the migration is complete.
-
-For the target YugabyteDB versions `2.18.5.1` and `2.18.6.0` (or later minor versions), set the following flag:
-
-```sh
-ysql_pg_conf_csv = yb_max_query_layer_retries=0
-```
-
-For all the other target YugabyteDB versions, set the following flags:
-
-```sh
-ysql_max_read_restart_attempts = 0
-ysql_max_write_restart_attempts = 0
-```
-
-Turn off the [read-committed](../../../explore/transactions/isolation-levels/#read-committed-isolation) isolation level on the target YugabyteDB cluster during the migration.
-
-{{</note>}}
 
 ### Create the target database
 
@@ -706,6 +699,8 @@ Refer to [import data](../../reference/data-migration/import-data/) for more inf
 
 For the snapshot exported, yb-voyager splits the data dump files (from the $EXPORT_DIR/data directory) into smaller batches. yb-voyager concurrently ingests the batches such that all nodes of the target YugabyteDB database cluster are used. After the snapshot is imported, a similar approach is employed for the CDC phase, where concurrent batches of change events are applied on the target YugabyteDB database cluster.
 
+To speed up the CDC phase on write-heavy tables with unique indexes, see [Improve import CDC streaming performance](../../reference/performance/#improve-import-cdc-streaming-performance).
+
 Some important metrics such as the number of events, ingestion rate, and so on, is displayed during the CDC phase similar to the following:
 
 ```output
@@ -796,6 +791,41 @@ yb-voyager archive changes --export-dir <EXPORT-DIR> --policy <POLICY-TYPE>
 {{< /tabpane >}}
 
 Refer to [archive changes](../../reference/cutover-archive/archive-changes/) for more information.
+
+### Detect schema drift (optional)
+
+{{<tags/feature/tp>}} If the source schema might have changed during the migration, run the [yb-voyager schema detect-drift](../../reference/schema-migration/detect-drift/) command before cutover. It lists every table and column change made on the source since export schema, and steps needed to bring the target in line.
+
+You can run it at any point while export data is running. It is read-only and doesn't interrupt export or import.
+
+Run the command as follows:
+
+{{< tabpane text=true >}}
+
+  {{% tab header="Config file" lang="config" %}}
+
+```sh
+yb-voyager schema detect-drift --config-file <path-to-config-file>
+```
+
+  {{% /tab %}}
+
+  {{% tab header="CLI" lang="cli" %}}
+
+```sh
+# Replace the argument values with those applicable for your migration.
+yb-voyager schema detect-drift --export-dir <EXPORT_DIR> \
+        --source-db-host <SOURCE_DB_HOST> \
+        --source-db-user <SOURCE_DB_USER> \
+        --source-db-name <SOURCE_DB_NAME> \
+        --source-db-schema <SOURCE_DB_SCHEMA>
+```
+
+  {{% /tab %}}
+
+{{< /tabpane >}}
+
+Refer to [schema detect-drift](../../reference/schema-migration/detect-drift/) for more information.
 
 ### Cutover to the target
 
@@ -1029,11 +1059,11 @@ DROP USER ybvoyager;
 ## Limitations
 
 - Special characters in the schema name and table name are not supported.
-- Schema changes on the source database will not be recognized during the live migration.
+- Schema changes on the source database are not applied to the target during the live migration. Use [schema detect-drift](../../reference/schema-migration/detect-drift/) to detect changes and see how to correct them.
 - Adding or deleting partitions of a partitioned table is not supported during the live migration.
 - Tables without primary key are not supported.
 - Truncating a table on the source database is not taken into account; you need to manually truncate tables on your YugabyteDB cluster.
 - Some PostgreSQL data types are unsupported - POINT, LINE, LSEG, BOX, PATH, POLYGON, CIRCLE, GEOMETRY, GEOGRAPHY, BOX2D, BOX3D, TOPOGEOMETRY, RASTER, PG_LSN, TXID_SNAPSHOT, LO, INT4MULTIRANGE, INT8MULTIRANGE, NUMMULTIRANGE, TSMULTIRANGE, TSTZMULTIRANGE, DATEMULTIRANGE, VECTOR, XML, TIMETZ.
+- Date and timestamp columns with BC dates or `infinity` / `-infinity` values are not supported in live migration.
 - Case-sensitive table names or column names are partially supported. YugabyteDB Voyager converts them to case-insensitive names.
 - Sequences that are not associated with any column or are attached to columns of non-integer types are not supported for resuming value generation. These sequences must be manually resumed during the cutover phase.
-

@@ -40,9 +40,12 @@ from yugabyte.test_descriptor import TestDescriptor
 import dataclasses
 
 
-# Name of the worker archive inside a build root. The .spark-no-extract suffix keeps Spark's
+# Names of the worker archive inside a build root. The .spark-no-extract suffix keeps Spark's
 # addFile from unpacking it for us - the untar step on the worker controls where the tree lands.
+# We use separate names to avoid conflicts when running tests on the same worker for both this
+# build and baseline build.
 ARCHIVE_FOR_WORKERS_NAME = 'archive_for_tests_on_spark.tar.gz.spark-no-extract'
+BASELINE_ARCHIVE_FOR_WORKERS_NAME = 'archive_for_tests_on_spark_baseline.tar.gz.spark-no-extract'
 
 CLOCK_SYNC_WAIT_LOGGING_INTERVAL_SEC = 10
 
@@ -57,6 +60,10 @@ class TestConfig:
     rel_build_root: str
     archive_sha256sum: Optional[str]
     compiler_type: str
+    # gs:// or s3:// URL of archive_for_workers when the workers download it from object storage
+    # instead of receiving it through Spark. Set by the driver once the archive is there (uploaded,
+    # or found from an earlier run); None otherwise.
+    archive_storage_url: Optional[str]
 
     def __init__(
             self,
@@ -74,6 +81,7 @@ class TestConfig:
         self.rel_build_root = rel_build_root
         self.archive_sha256sum = archive_sha256sum
         self.compiler_type = compiler_type
+        self.archive_storage_url = None
 
     def get_run_test_script_path(self) -> str:
         return os.path.join(self.yb_src_root, 'build-support', 'run-test.sh')
@@ -93,6 +101,21 @@ class TestConfig:
 
 
 @dataclasses.dataclass
+class WorkerSetupTimes:
+    """What a Spark task did on its worker before its test could start, and for how long."""
+    # Seconds waiting for the lock that keeps other tasks off the tree.
+    lock_wait_sec: float = 0.0
+    # Seconds in the step that downloads the archive from object storage, and whether it
+    # downloaded: with the tree or the archive already in place it only finds that out.
+    download_sec: float = 0.0
+    downloaded: bool = False
+    # Seconds in the untar script once the lock was held, and whether it extracted the archive:
+    # with the tree already in place it only checks it.
+    extract_sec: float = 0.0
+    extracted: bool = False
+
+
+@dataclasses.dataclass
 class TestResult:
     test_descriptor: TestDescriptor
     exit_code: int
@@ -104,6 +127,30 @@ class TestResult:
 
     artifact_copy_result: Optional[artifact_upload.FileTransferResult]
     spark_error_copy_result: Optional[artifact_upload.FileTransferResult]
+
+    # The test exited 0 but its report says it skipped itself (GTEST_SKIP, a platform gate), and
+    # was reported to CSI as skipped. Not a pass, for anything that would repeat a pass.
+    skipped: bool = False
+
+    # CSI has a failed execution of this test from an earlier attempt of its Spark task, whose
+    # results Spark dropped when the executor was lost (csi_report.create_test). Whatever this
+    # execution's exit code is, the test has failed in this build.
+    failed_in_earlier_task_attempt: bool = False
+
+    # Where and when the test ran and what its Spark task did on the worker before it, for
+    # run_tests_on_spark.summarize_worker_time. worker_uptime_sec is how long the worker had been
+    # up when the task turned to this test, before that setup, where it can be read. None on a
+    # result not built by a task.
+    worker_host: Optional[str] = None
+    start_time_sec: Optional[float] = None
+    worker_uptime_sec: Optional[float] = None
+    setup_times: Optional[WorkerSetupTimes] = None
+
+    # Whether the test counts as failed for what acts on a failure: the failed-test list, the fail
+    # repetitions and the runs on the baseline.
+    @property
+    def failed(self) -> bool:
+        return self.exit_code != 0 or self.failed_in_earlier_task_attempt
 
     def log_artifact_upload_errors(self) -> None:
         for copy_result in [self.artifact_copy_result, self.spark_error_copy_result]:
@@ -269,7 +316,7 @@ def validate_mvn_local_repo(mvn_local_repo: str) -> None:
         logging.info(f"All Maven plugin patterns were found in local repo {mvn_local_repo}")
 
 
-# Packs the worker archive for the build tree described by conf, including mvn_local_repo as that
+# Packs the worker archive for the tree described by conf, including mvn_local_repo as that
 # tree's Maven repository. Java tests run `mvn --offline` on the worker, so the repo has to be
 # included into the archive. Raises an error if mvn_local_repo is outside of build subdirectory.
 def create_archive_for_workers(conf: TestConfig, mvn_local_repo: str) -> None:

@@ -17,9 +17,14 @@
 
 #include "yb/docdb/deadline_info.h"
 
+#include "yb/integration-tests/cluster_verifier.h"
 #include "yb/integration-tests/external_mini_cluster.h"
 #include "yb/integration-tests/external_mini_cluster_validator.h"
 #include "yb/integration-tests/mini_cluster_utils.h"
+
+#include "yb/master/catalog_entity_info.h"
+#include "yb/master/catalog_manager.h"
+#include "yb/master/mini_master.h"
 
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_metadata.h"
@@ -50,8 +55,10 @@ DECLARE_int64(transaction_abort_check_interval_ms);
 DECLARE_uint64(transaction_manager_workers_limit);
 DECLARE_bool(transactions_poll_check_aborted);
 
+DECLARE_uint32(TEST_abort_create_table);
 DECLARE_bool(TEST_disable_proactive_txn_cleanup_on_abort);
 DECLARE_int32(TEST_fetch_next_delay_ms);
+DECLARE_bool(TEST_simulate_crash_after_table_marked_deleting);
 DECLARE_uint64(TEST_inject_txn_get_status_delay_ms);
 DECLARE_bool(TEST_writequery_stuck_from_callback_leak);
 DECLARE_bool(TEST_simulate_cannot_enable_compactions);
@@ -176,6 +183,113 @@ TEST_F(CqlIndexTest, MultipleIndex) {
   CHECK_EQ(perm2, IndexPermissions::INDEX_PERM_READ_WRITE_AND_DELETE);
 }
 
+// Restarts the master after a DROP TABLE on a table with indexes is written to the sys catalog and
+// before it is applied in memory. Expects the table and all of its indexes to be deleted.
+TEST_F(CqlIndexTest, DropTableWithIndexesIsAtomic) {
+  constexpr auto kNamespace = "test";
+
+  auto session = ASSERT_RESULT(EstablishSession(driver_.get()));
+  ASSERT_OK(session.ExecuteQuery(
+      "CREATE TABLE t (key INT PRIMARY KEY, v1 INT, v2 INT) WITH transactions = "
+      "{ 'enabled' : true }"));
+  ASSERT_OK(session.ExecuteQuery("CREATE INDEX idx1 ON t (v1)"));
+  ASSERT_OK(session.ExecuteQuery("CREATE INDEX idx2 ON t (v2)"));
+
+  std::vector<TableId> dropped_table_ids;
+  {
+    auto& catalog_manager = ASSERT_RESULT(cluster_->GetLeaderMiniMaster())->catalog_manager_impl();
+    for (const auto* name : {"t", "idx1", "idx2"}) {
+      auto table = catalog_manager.GetTableInfoFromNamespaceNameAndTableName(
+          YQL_DATABASE_CQL, kNamespace, name);
+      ASSERT_NE(table, nullptr) << name;
+      dropped_table_ids.push_back(table->id());
+    }
+  }
+
+  // The failed drop leaves the in-memory table unchanged, so a backfill still updating it would
+  // write it back to the sys catalog over the persisted deletion.
+  const client::YBTableName table_name(YQL_DATABASE_CQL, kNamespace, "t");
+  for (const auto* index_name : {"idx1", "idx2"}) {
+    ASSERT_EQ(ASSERT_RESULT(client_->WaitUntilIndexPermissionsAtLeast(
+        table_name, client::YBTableName(YQL_DATABASE_CQL, kNamespace, index_name),
+        IndexPermissions::INDEX_PERM_READ_WRITE_AND_DELETE)),
+        IndexPermissions::INDEX_PERM_READ_WRITE_AND_DELETE);
+  }
+  ASSERT_OK(WaitFor([this, &dropped_table_ids]() -> Result<bool> {
+    auto& catalog_manager = VERIFY_RESULT(cluster_->GetLeaderMiniMaster())->catalog_manager_impl();
+    auto table = catalog_manager.GetTableInfo(dropped_table_ids.front());
+    SCHECK(table, NotFound, "Table t not found");
+    return !table->IsBackfilling() &&
+           table->LockForRead()->pb.state() == master::SysTablesEntryPB::RUNNING;
+  }, 60s * kTimeMultiplier, "The table is done altering"));
+
+  // The master persists the deletion and then fails before it applies it in memory.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_simulate_crash_after_table_marked_deleting) = true;
+  auto drop_status = session.ExecuteQuery("DROP TABLE t");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_simulate_crash_after_table_marked_deleting) = false;
+  ASSERT_NOK(drop_status);
+
+  ASSERT_OK(ASSERT_RESULT(cluster_->GetLeaderMiniMaster())->Restart(
+      /* wait_until_catalog_manager_is_leader = */ true));
+
+  auto& catalog_manager = ASSERT_RESULT(cluster_->GetLeaderMiniMaster())->catalog_manager_impl();
+  ASSERT_OK(WaitFor([&catalog_manager, &dropped_table_ids]() -> Result<bool> {
+    for (const auto& table_id : dropped_table_ids) {
+      auto table = catalog_manager.GetTableInfo(table_id);
+      if (table && !table->LockForRead()->started_deleting()) {
+        LOG(INFO) << "Table " << table->ToString() << " is not deleted";
+        return false;
+      }
+    }
+    return true;
+  }, 60s * kTimeMultiplier, "The dropped table and all its indexes are deleted"));
+}
+
+// Fails a CREATE INDEX after the index and the indexed table that references it are persisted,
+// then restarts the master. Expects the index to exist and the table to list it, before and after
+// the restart.
+TEST_F(CqlIndexTest, CreateIndexFailureAfterPersistKeepsIndex) {
+  constexpr auto kNamespace = "test";
+  // The create table abort flag only applies to tables with this name prefix.
+  constexpr auto kIndexName = "test_create_abort_idx";
+
+  auto session = ASSERT_RESULT(EstablishSession(driver_.get()));
+  ASSERT_OK(session.ExecuteQuery(
+      "CREATE TABLE t (key INT PRIMARY KEY, value INT) WITH transactions = { 'enabled' : true }"));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_abort_create_table) = 2;
+  auto create_status = session.ExecuteQuery(Format("CREATE INDEX $0 ON t (value)", kIndexName));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_abort_create_table) = 0;
+  ASSERT_NOK(create_status);
+
+  auto check_index_listed = [this]() -> Status {
+    auto& catalog_manager = VERIFY_RESULT(cluster_->GetLeaderMiniMaster())->catalog_manager_impl();
+    auto index = catalog_manager.GetTableInfoFromNamespaceNameAndTableName(
+        YQL_DATABASE_CQL, kNamespace, kIndexName);
+    SCHECK(index, NotFound, "Index not found");
+    auto indexed_table = catalog_manager.GetTableInfoFromNamespaceNameAndTableName(
+        YQL_DATABASE_CQL, kNamespace, "t");
+    SCHECK(indexed_table, NotFound, "Indexed table not found");
+    SCHECK(!indexed_table->GetIndexInfo(index->id()).table_id().empty(), IllegalState,
+           "Indexed table does not list the index");
+    return Status::OK();
+  };
+
+  ASSERT_OK(check_index_listed());
+  // A master restart can lose CreateTablet requests that are still in flight, leaving the index
+  // tablets in CREATING until tablet_creation_timeout_ms.
+  ASSERT_OK(WaitFor([this]() -> Result<bool> {
+    auto& catalog_manager = VERIFY_RESULT(cluster_->GetLeaderMiniMaster())->catalog_manager_impl();
+    auto index = catalog_manager.GetTableInfoFromNamespaceNameAndTableName(
+        YQL_DATABASE_CQL, kNamespace, kIndexName);
+    SCHECK(index, NotFound, "Index not found");
+    return !index->IsCreateInProgress();
+  }, 60s * kTimeMultiplier, "The index tablets are created"));
+  ASSERT_OK(ASSERT_RESULT(cluster_->GetLeaderMiniMaster())->Restart(
+      /* wait_until_catalog_manager_is_leader = */ true));
+  ASSERT_OK(check_index_listed());
+}
+
 TEST_F(CqlIndexTest, RecreateIndex) {
   auto session = ASSERT_RESULT(EstablishSession(driver_.get()));
   auto validate = [&](const int value) {
@@ -291,6 +405,13 @@ TEST_F_EX(CqlIndexTest, ConcurrentIndexUpdate, CqlIndexSmallWorkersTest) {
   thread_holder.Stop();
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_inject_txn_get_status_delay_ms) = 0;
+
+  // ysck Checksum RPCs block an rpc worker while resolving intents via a local
+  // GetTransactionStatus queued on the same pool, so they must not take all 4 rpc workers.
+  ClusterVerifier verifier(cluster_.get());
+  verifier.SetScanConcurrency(1);
+  ASSERT_NO_FATALS(verifier.CheckCluster());
+  DontVerifyClusterBeforeNextTearDown();
 }
 
 int64_t GetFailedBatchLockNum(MiniCluster* cluster)  {
@@ -555,6 +676,63 @@ TEST_F(CqlIndexTest, ConcurrentInsert2Columns) {
 
 TEST_F(CqlIndexTest, ConcurrentUpdate2Columns) {
   TestConcurrentModify2Columns("UPDATE t SET $0 = ? WHERE key = ?");
+}
+
+// A delete that gives the hash key but no range key removes every row of the partition in one
+// write operation, which has to produce one index delete per row for each index. Primary-key-only
+// indexes are maintained by the tablet server too in this case, so one of them is checked as well.
+TEST_F(CqlIndexTest, RangeDeleteWithIndex) {
+  constexpr auto kNumRows = 16;
+  constexpr auto kNamespace = "test";
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_allow_index_table_read_write) = true;
+
+  auto session = ASSERT_RESULT(EstablishSession(driver_.get()));
+  ASSERT_OK(session.ExecuteQuery(
+      "CREATE TABLE t (h INT, r INT, value INT, PRIMARY KEY ((h), r)) WITH "
+      "transactions = { 'enabled' : true }"));
+  const std::vector<std::string> indexes = {"value_idx", "pk_only_idx"};
+  ASSERT_OK(session.ExecuteQuery("CREATE INDEX value_idx ON t (value)"));
+  ASSERT_OK(session.ExecuteQuery("CREATE INDEX pk_only_idx ON t (r)"));
+  for (const auto& index : indexes) {
+    ASSERT_OK(client_->WaitUntilIndexPermissionsAtLeast(
+        client::YBTableName(YQL_DATABASE_CQL, kNamespace, "t"),
+        client::YBTableName(YQL_DATABASE_CQL, kNamespace, index),
+        IndexPermissions::INDEX_PERM_READ_WRITE_AND_DELETE));
+  }
+
+  // A second partition that must be left alone.
+  for (int h = 1; h <= 2; ++h) {
+    for (int r = 1; r <= kNumRows; ++r) {
+      ASSERT_OK(session.ExecuteQuery(
+          Format("INSERT INTO t (h, r, value) VALUES ($0, $1, $2)", h, r, h * 100 + r)));
+    }
+  }
+  for (const auto& index : indexes) {
+    ASSERT_EQ(
+        ASSERT_RESULT(session.FetchValue<int64_t>(Format("SELECT COUNT(*) FROM $0", index))),
+        2 * kNumRows);
+  }
+
+  ASSERT_OK(session.ExecuteQuery("DELETE FROM t WHERE h = 1"));
+
+  // Exactly the rows of the other partition must remain, in the table and in both indexes.
+  auto fetch_rows = [&session](const std::string& query) -> Result<std::vector<std::string>> {
+    auto rows = StringSplit(VERIFY_RESULT(session.ExecuteAndRenderToString(query)), ';');
+    std::sort(rows.begin(), rows.end());
+    return rows;
+  };
+  // An index table lists the columns it stores in the order of the indexed table.
+  std::vector<std::string> table_rows, pk_only_idx_rows;
+  for (int r = 1; r <= kNumRows; ++r) {
+    table_rows.push_back(Format("2,$0,$1", r, 200 + r));
+    pk_only_idx_rows.push_back(Format("2,$0", r));
+  }
+  std::sort(table_rows.begin(), table_rows.end());
+  std::sort(pk_only_idx_rows.begin(), pk_only_idx_rows.end());
+  ASSERT_EQ(ASSERT_RESULT(fetch_rows("SELECT h, r, value FROM t")), table_rows);
+  ASSERT_EQ(ASSERT_RESULT(fetch_rows("SELECT * FROM value_idx")), table_rows);
+  ASSERT_EQ(ASSERT_RESULT(fetch_rows("SELECT * FROM pk_only_idx")), pk_only_idx_rows);
 }
 
 TEST_F(CqlIndexTest, SlowIndexResponse) {

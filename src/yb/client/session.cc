@@ -16,6 +16,7 @@
 #include "yb/client/async_rpc.h"
 #include "yb/client/client.h"
 #include "yb/client/client_error.h"
+#include "yb/client/client_utils.h"
 #include "yb/client/error.h"
 #include "yb/client/error_collector.h"
 #include "yb/client/yb_op.h"
@@ -84,11 +85,11 @@ void YBSession::RestartNonTxnReadPoint(const Restart restart) {
 }
 
 void YBSession::SetReadPoint(const ReadHybridTime& read_time, const TabletId& tablet_id) {
-  ConsistentReadPoint::HybridTimeMap local_limits;
-  if (!tablet_id.empty()) {
-    local_limits.emplace(tablet_id, read_time.local_limit);
-  }
-  read_point()->SetReadTime(read_time, std::move(local_limits));
+  SetReadPointTabletReadTime(*read_point(), read_time, tablet_id);
+}
+
+void YBSession::ResetReadPoint() {
+  SetReadPoint({});
 }
 
 bool YBSession::IsRestartRequired() {
@@ -164,6 +165,7 @@ internal::BatcherPtr CreateBatcher(
       config.client, session, config.transaction, config.read_point(), config.force_consistent_read,
       config.leader_term, config.arena);
   batcher->SetRejectionScoreSource(config.rejection_score_source);
+  batcher->SetYsqlLeaseEpoch(config.ysql_lease_epoch);
   return batcher;
 }
 
@@ -210,6 +212,9 @@ void BatcherFlushDone(
       status = STATUS(
           IllegalState, "Session is closed, cannot retry operations", done_batcher->LogPrefix());
     }
+    // The batcher could outlive the callback, delaying reuse of the buffers. Timed out local calls
+    // whose handlers still run keep their own references.
+    done_batcher->SetBuffersHolder(nullptr);
     MoveErrorsAndRunCallback(
         done_batcher, std::move(errors), std::move(callback), std::move(status));
     return;
@@ -241,7 +246,7 @@ void FlushBatcherAsync(
 
 } // namespace
 
-void YBSession::FlushAsync(FlushCallback callback) {
+void YBSession::FlushAsync(FlushCallback callback, std::shared_ptr<void> buffers_holder) {
   // Swap in a new batcher to start building the next batch.
   // Save off the old batcher.
   //
@@ -252,6 +257,7 @@ void YBSession::FlushAsync(FlushCallback callback) {
   internal::BatcherPtr old_batcher;
   old_batcher.swap(batcher_);
   if (old_batcher) {
+    old_batcher->SetBuffersHolder(std::move(buffers_holder));
     FlushBatcherAsync(
         old_batcher, std::move(callback), batcher_config_,
         internal::IsWithinTransactionRetry::kFalse);
@@ -342,7 +348,7 @@ internal::Batcher& YBSession::Batcher() {
 namespace {
 void PrepareAndApplyYbOp(internal::Batcher* batcher, YBOperationPtr yb_op) {
   VLOG(5) << "YBSession Apply yb_op: " << yb_op->ToString();
-  yb_op->reset_request_id();
+  yb_op->reset_retryable_request();
   batcher->Add(std::move(yb_op));
 }
 }  // namespace

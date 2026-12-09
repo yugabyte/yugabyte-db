@@ -125,6 +125,7 @@ Cobertura
 Codepen
 Cognito
 Cohesity
+cooldown
 colocated
 colocating
 colocation
@@ -478,6 +479,8 @@ pgaudit
 PgBouncer
 pgLoader
 pgvector
+pg_dump
+pg_dumpall
 pg_hint_plan
 pg_partman
 pg_stat_activity
@@ -684,6 +687,7 @@ starrers
 storable
 storages
 strace
+Streamable
 strikethrough
 strikethroughs
 stunnel
@@ -779,6 +783,7 @@ Truststore
 truthy
 TServer
 TServers
+Tsuga
 Twilio
 Twitter
 TypeScript

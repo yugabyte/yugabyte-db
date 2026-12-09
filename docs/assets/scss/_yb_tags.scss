@@ -71,6 +71,11 @@
       color: #9D6C00;
     }
 
+    &.community {
+      background: #FFF9D6;
+      color: #7A6800;
+    }
+
     &.general-availability {
       background: #CDEFE1;
       color: #097345;
@@ -107,6 +112,16 @@
     &.ycql {
       background: #E5EDFF;
       color: #2B59C3;
+    }
+
+    &.new-ui {
+      background: #CDEFE1;
+      color: #097345;
+    }
+
+    &.classic-ui {
+      background: #E9EDF0;
+      color: #4E5F6D;
     }
 
     &:hover {

@@ -26,6 +26,7 @@ import java.util.Map;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.yb.util.Pair;
 
 /**
  * Utility class for building and reading PostgreSQL v3 wire-protocol messages
@@ -57,8 +58,14 @@ public final class PgWireProtocol {
   public static final char BE_COPY_DONE = 'c';
   public static final char BE_NOTICE_RESPONSE = 'N';
   public static final char BE_ROW_DESCRIPTION = 'T';
+  public static final char BE_PARAMETER_DESCRIPTION = 't';
+  public static final char BE_NO_DATA = 'n';
   public static final char BE_FUNCTION_CALL_RESPONSE = 'V';
   public static final char BE_EMPTY_QUERY_RESPONSE = 'I';
+  public static final char BE_NEGOTIATE_PROTOCOL_VERSION = 'v';
+
+  public static final int SSL_REQUEST_CODE = protocolVersion(1234, 5679);
+  public static final int GSS_ENC_REQUEST_CODE = protocolVersion(1234, 5680);
 
   // ---- Tiny record for a backend message ------------------------------------
   public static class PgMessage {
@@ -93,6 +100,7 @@ public final class PgWireProtocol {
         case 'c': return "CopyDone";
         case 'N': return "NoticeResponse";
         case 'T': return "RowDescription";
+        case 'v': return "NegotiateProtocolVersion";
         default:  return "Unknown('" + type + "')";
       }
     }
@@ -105,12 +113,21 @@ public final class PgWireProtocol {
 
   // ---- Wire helpers: building frontend messages -----------------------------
 
+  public static int protocolVersion(int major, int minor) {
+    return (major << 16) | minor;
+  }
+
   public static byte[] buildStartupMessage(
       String user, String database, Map<String, String> parameters) throws IOException {
+    return buildStartupMessage(protocolVersion(3, 0), user, database, parameters);
+  }
+
+  public static byte[] buildStartupMessage(int version, String user, String database,
+                                           Map<String, String> parameters) throws IOException {
     ByteArrayOutputStream buf = new ByteArrayOutputStream();
     DataOutputStream d = new DataOutputStream(buf);
     d.writeInt(0); // placeholder for length
-    d.writeInt(196608); // protocol version 3.0
+    d.writeInt(version);
     writeString(d, "user");
     writeString(d, user);
     writeString(d, "database");
@@ -126,6 +143,10 @@ public final class PgWireProtocol {
     byte[] msg = buf.toByteArray();
     ByteBuffer.wrap(msg).putInt(0, msg.length);
     return msg;
+  }
+
+  public static byte[] buildSslRequest() {
+    return ByteBuffer.allocate(8).putInt(8).putInt(SSL_REQUEST_CODE).array();
   }
 
   public static byte[] buildParse(String query) throws IOException {
@@ -166,11 +187,16 @@ public final class PgWireProtocol {
 
   /** Binds the unnamed portal; a null entry in {@code textParams} is sent as SQL NULL. */
   public static byte[] buildBind(String stmtName, String[] textParams) throws IOException {
+    return buildBind("", stmtName, textParams);
+  }
+
+  public static byte[] buildBind(String portalName, String stmtName, String[] textParams)
+      throws IOException {
     ByteArrayOutputStream buf = new ByteArrayOutputStream();
     DataOutputStream d = new DataOutputStream(buf);
     d.writeByte('B');
     d.writeInt(0); // placeholder
-    d.writeByte(0); // unnamed portal
+    writeString(d, portalName);
     writeString(d, stmtName);
     d.writeShort(0); // num format codes (all text)
     d.writeShort(textParams.length);
@@ -191,11 +217,15 @@ public final class PgWireProtocol {
   }
 
   public static byte[] buildExecute() throws IOException {
+    return buildExecute("");
+  }
+
+  public static byte[] buildExecute(String portalName) throws IOException {
     ByteArrayOutputStream buf = new ByteArrayOutputStream();
     DataOutputStream d = new DataOutputStream(buf);
     d.writeByte('E');
     d.writeInt(0); // placeholder
-    d.writeByte(0); // unnamed portal
+    writeString(d, portalName);
     d.writeInt(0); // max rows (0 = unlimited)
     d.flush();
     byte[] msg = buf.toByteArray();
@@ -282,9 +312,18 @@ public final class PgWireProtocol {
   }
 
   public static byte[] buildClose(char kind, String name) throws IOException {
+    return buildDescribeOrClose('C', kind, name);
+  }
+
+  public static byte[] buildDescribe(char kind, String name) throws IOException {
+    return buildDescribeOrClose('D', kind, name);
+  }
+
+  private static byte[] buildDescribeOrClose(char msgType, char kind, String name)
+      throws IOException {
     ByteArrayOutputStream buf = new ByteArrayOutputStream();
     DataOutputStream d = new DataOutputStream(buf);
-    d.writeByte('C');
+    d.writeByte(msgType);
     d.writeInt(0); // placeholder
     d.writeByte(kind);
     writeString(d, name);
@@ -292,6 +331,19 @@ public final class PgWireProtocol {
     byte[] msg = buf.toByteArray();
     ByteBuffer.wrap(msg).putInt(1, msg.length - 1);
     return msg;
+  }
+
+  // Builds a message of an arbitrary type, for packets no well-formed client sends.
+  public static byte[] buildRaw(char type, byte[] body) throws IOException {
+    ByteArrayOutputStream buf = new ByteArrayOutputStream();
+    DataOutputStream d = new DataOutputStream(buf);
+    d.writeByte(type);
+    d.writeInt(4 + (body == null ? 0 : body.length));
+    if (body != null) {
+      d.write(body);
+    }
+    d.flush();
+    return buf.toByteArray();
   }
 
   public static void writeString(DataOutputStream d, String s) throws IOException {
@@ -333,12 +385,54 @@ public final class PgWireProtocol {
     return columns;
   }
 
+  /** The body of a NegotiateProtocolVersion message. */
+  public static class NegotiateProtocolVersion {
+    // Newest protocol version the server supports, major and minor.
+    public final int newestVersion;
+    // "_pq_." protocol options the server does not support.
+    public final List<String> unsupportedOptions;
+
+    private NegotiateProtocolVersion(int newestVersion, List<String> unsupportedOptions) {
+      this.newestVersion = newestVersion;
+      this.unsupportedOptions = unsupportedOptions;
+    }
+
+    public static NegotiateProtocolVersion parse(byte[] body) throws IOException {
+      ByteBuffer bb = ByteBuffer.wrap(body);
+      int newestVersion = bb.getInt();
+      int count = bb.getInt();
+      List<String> options = new ArrayList<>(count);
+      for (int i = 0; i < count; i++) {
+        int start = bb.position();
+        while (bb.get() != 0) {}
+        options.add(new String(body, start, bb.position() - start - 1, StandardCharsets.UTF_8));
+      }
+      if (bb.hasRemaining()) {
+        throw new IOException(bb.remaining() + " trailing bytes in NegotiateProtocolVersion");
+      }
+      return new NegotiateProtocolVersion(newestVersion, options);
+    }
+  }
+
   public static String parseCommandComplete(byte[] body) {
     int len = body.length;
     while (len > 0 && body[len - 1] == 0) {
       len--;
     }
     return new String(body, 0, len, StandardCharsets.UTF_8);
+  }
+
+  public static Pair<String, String> parseParameterStatus(byte[] body) {
+    int nameEnd = 0;
+    while (body[nameEnd] != 0) {
+      nameEnd++;
+    }
+    int valueEnd = nameEnd + 1;
+    while (body[valueEnd] != 0) {
+      valueEnd++;
+    }
+    return new Pair<>(new String(body, 0, nameEnd, StandardCharsets.UTF_8),
+        new String(body, nameEnd + 1, valueEnd - nameEnd - 1, StandardCharsets.UTF_8));
   }
 
   // ---- Wire helpers: reading backend messages -------------------------------
@@ -360,11 +454,18 @@ public final class PgWireProtocol {
   /**
    * Reads backend messages until (and including) the first ReadyForQuery after
    * the authentication/startup phase. Handles AuthenticationOk,
-   * ParameterStatus, and BackendKeyData transparently.
+   * ParameterStatus, BackendKeyData, and NegotiateProtocolVersion
+   * transparently, and returns every message received before ReadyForQuery,
+   * in order.
    */
-  public static void readUntilReady(DataInputStream in) throws IOException {
+  public static List<PgMessage> readUntilReady(DataInputStream in) throws IOException {
+    List<PgMessage> received = new ArrayList<>();
     for (;;) {
       PgMessage msg = readMessage(in);
+      if (msg.type == BE_READY_FOR_QUERY) {
+        return received;
+      }
+      received.add(msg);
       switch (msg.type) {
         case BE_AUTHENTICATION:
           int authType = ByteBuffer.wrap(msg.body).getInt(0);
@@ -375,9 +476,8 @@ public final class PgWireProtocol {
           break;
         case BE_PARAMETER_STATUS:
         case BE_BACKEND_KEY_DATA:
+        case BE_NEGOTIATE_PROTOCOL_VERSION:
           break;
-        case BE_READY_FOR_QUERY:
-          return;
         case BE_ERROR_RESPONSE:
           throw new IOException("ErrorResponse during startup: " +
               new String(msg.body, StandardCharsets.UTF_8));

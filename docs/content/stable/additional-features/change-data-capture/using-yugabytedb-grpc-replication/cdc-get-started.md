@@ -23,7 +23,7 @@ To set up YugabyteDB for use with the YugabyteDB gRPC connector, do the followin
 
     Before you use the YugabyteDB connector to retrieve data change events from YugabyteDB, create a CDC stream.
     
-    {{<tags/feature/ea idea="2762">}}Create and manage the stream using PostgreSQL replication slot commands (v2026.1.1.0 and later).
+    {{<tags/feature/ea idea="2762">}}Create and manage the stream using PostgreSQL replication slot commands (v2026.1.2.0 and later).
 
     You can also create a stream using the [yb-admin](../../../../admin/yb-admin/#create-change-data-stream) `create_change_data_stream` command.
 
@@ -45,14 +45,14 @@ To set up YugabyteDB for use with the YugabyteDB gRPC connector, do the followin
 
 Create streams using one of the following methods:
 
-- PostgreSQL replication slot interface (recommended for v2026.1.1.0 and later)
+- PostgreSQL replication slot interface (recommended for v2026.1.2.0 and later)
 - yb-admin
 
 ### Using PostgreSQL replication slot syntax
 
-{{<tags/feature/ea idea="2762">}}Create, list, and drop gRPC CDC streams using standard PostgreSQL replication slot commands and the special output plugin `yb_grpc` (available in v2026.1.1.0 and later). The stream is still consumed by the YugabyteDB gRPC connector, but the lifecycle (create, list, drop) uses familiar PostgreSQL tooling.
+{{<tags/feature/ea idea="2762">}}Create, list, and drop gRPC CDC streams using standard PostgreSQL replication slot commands and the special output plugin `yb_grpc` (available in v2026.1.2.0 and later). The stream is still consumed by the YugabyteDB gRPC connector, but the lifecycle (create, list, drop) uses familiar PostgreSQL tooling.
 
-This capability is enabled automatically after you finalize a cluster upgrade to a supported version (v2026.1.1.0 and later). Creating a gRPC stream via PostgreSQL syntax is rejected until upgrade finalization completes.
+This capability is enabled automatically after you finalize a cluster upgrade to a supported version (v2026.1.2.0 and later). Creating a gRPC stream via PostgreSQL syntax is rejected until upgrade finalization completes.
 
 Streams created this way omit the stream-level `record_type` option that older gRPC connectors expect. Before-image format is driven by each table's [replica identity](../../using-logical-replication/key-concepts/#replica-identity) instead. Use a gRPC connector version that supports replica-identity-driven streams when consuming a stream created via PostgreSQL syntax.
 
@@ -87,7 +87,7 @@ CREATE_REPLICATION_SLOT my_grpc_slot LOGICAL yb_grpc;
 
 {{< note title="Legacy workflow" >}}
 
-Use `yb-admin create_change_data_stream` to create streams in versions earlier than v2026.1.1.0. For v2026.1.1.0 and later, PostgreSQL replication slot syntax is recommended for creating streams.
+Use `yb-admin create_change_data_stream` to create streams in versions earlier than v2026.1.2.0. For v2026.1.2.0 and later, PostgreSQL replication slot syntax is recommended for creating streams.
 
 {{< /note >}}
 
@@ -104,8 +104,8 @@ Streams created using yb-admin (and pre-existing streams backfilled after upgrad
 
 To stream data change events from YugabyteDB databases, follow these steps to deploy the YugabyteDB gRPC Connector:
 
-- Download the Connector. You can download the connector from the [GitHub releases](https://github.com/yugabyte/debezium-connector-yugabytedb/releases).
-- Install the Connector: Extract and install the connector archive in your Kafka Connect environment.
+- Download the connector JAR from the [CDC connector releases](/stable/releases/cdc-connector/grpc/) page.
+- Copy the JAR into a directory on the Kafka Connect `plugin.path`.
 - Configure the Connector: Modify the connector configuration to suit your specific requirements.
 - Start the Connector: Add the connector's configuration to Kafka Connect and start the connector.
 
@@ -641,6 +641,8 @@ The following flags control the retention of data required by CDC:
 
 - `cdc_wal_retention_time_secs` (default: 28800s)
 - `cdc_intent_retention_ms` (default: 28800000ms)
+
+`cdc_intent_retention_ms` must be no larger than `cdc_wal_retention_time_secs * 1000`. Equal values are valid, and the defaults (8 hours) are equal. When you change the flags at runtime, set them in an order that keeps intent retention no larger than WAL retention: to increase retention, raise `cdc_wal_retention_time_secs` first; to decrease it, lower `cdc_intent_retention_ms` first. A runtime change that violates the constraint is rejected, and the running process is not affected. A YB-Master or YB-TServer doesn't start when its own flags violate this constraint, and the log reports `Must be no larger than cdc_wal_retention_time_secs * 1000` or `Must be at least cdc_intent_retention_ms (in seconds)`, depending on which flag is out of range.
 
 Starting from v2024.2.1, the default data retention for CDC is 8 hours, with support for maximum retention up to 24 hours. Prior to v2024.2.1, the default retention for CDC is 4 hours.
 

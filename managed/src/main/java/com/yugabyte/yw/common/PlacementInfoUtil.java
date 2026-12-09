@@ -15,6 +15,7 @@ import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ImmutableList;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
+import com.yugabyte.yw.commissioner.tasks.subtasks.UpdatePlacementInfo;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.inject.StaticInjectorHolder;
@@ -80,8 +81,8 @@ import org.slf4j.LoggerFactory;
 public class PlacementInfoUtil {
   public static final Logger LOG = LoggerFactory.getLogger(PlacementInfoUtil.class);
 
-  // List of replication factors supported currently for primary cluster.
-  private static final List<Integer> supportedRFs = ImmutableList.of(1, 3, 5, 7);
+  private static final ImmutableList<Integer> BASE_PRIMARY_SUPPORTED_RFS =
+      ImmutableList.of(1, 3, 5, 7);
 
   /**
    * Method to check whether the affinitized leaders info changed between the old and new
@@ -126,9 +127,15 @@ public class PlacementInfoUtil {
       return false;
     }
     Map<UUID, Integer> replicaCountOld = new HashMap<>();
-    oldPlacementInfo.azStream().forEach(az -> replicaCountOld.put(az.uuid, az.replicationFactor));
+    oldPlacementInfo
+        .azStream()
+        .filter(az -> az.numNodesInAZ > 0) // Counting only non-empty zones.
+        .forEach(az -> replicaCountOld.put(az.uuid, az.replicationFactor));
     Map<UUID, Integer> replicaCountNew = new HashMap<>();
-    newPlacementInfo.azStream().forEach(az -> replicaCountNew.put(az.uuid, az.replicationFactor));
+    newPlacementInfo
+        .azStream()
+        .filter(az -> az.numNodesInAZ > 0) // Counting only non-empty zones.
+        .forEach(az -> replicaCountNew.put(az.uuid, az.replicationFactor));
     return !replicaCountOld.equals(replicaCountNew);
   }
 
@@ -386,7 +393,7 @@ public class PlacementInfoUtil {
     LOG.info("Start update universe definition V2. ");
     Cluster cluster = taskParams.getClusterByUuid(placementUuid);
     // Removing nodes if it is full move (instance type change, etc)
-    Function<NodeDetails, Provider> providerGetter = Util.getProviderGetter(cluster);
+    Function<NodeDetails, Provider> providerGetter = Util.getProviderGetter(taskParams);
     taskParams.getNodesInCluster(cluster.uuid).stream()
         .forEach(
             node -> {
@@ -417,6 +424,13 @@ public class PlacementInfoUtil {
                 }
               }
             });
+    if (cluster.getPartitions() != null) {
+      for (UniverseDefinitionTaskParams.PartitionInfo partition : cluster.getPartitions()) {
+        PlacementInfoUtil.removeUnusedPlacementAZs(partition.getPlacement());
+      }
+    } else {
+      PlacementInfoUtil.removeUnusedPlacementAZs(cluster.placementInfo);
+    }
     verifyPlacement(cluster, taskParams.clusters, taskParams.nodeDetailsSet);
     cluster.placementInfo = cluster.getOverallPlacement();
     cluster.userIntent.numNodes = getNodeCountInPlacement(cluster.placementInfo);
@@ -535,14 +549,9 @@ public class PlacementInfoUtil {
     taskParams.getNodesInCluster(cluster.uuid).stream()
         .forEach(
             node -> {
+              Provider provider = providerGetter.apply(node);
               boolean shouldReplaceNode =
-                  shouldReplaceNode(
-                      node,
-                      cluster,
-                      providerGetter.apply(node),
-                      taskParams,
-                      universe,
-                      clusterOpType);
+                  shouldReplaceNode(node, cluster, provider, taskParams, universe, clusterOpType);
               if (node.state == NodeState.ToBeRemoved) {
                 if (!shouldReplaceNode) {
                   NodeDetails addedNode =
@@ -685,7 +694,7 @@ public class PlacementInfoUtil {
    * @param nodeDetailsSet
    */
   public static void applyK8sStsIndexIncrement(Cluster cluster, Set<NodeDetails> nodeDetailsSet) {
-    if (cluster.userIntent.providerType == CloudType.kubernetes) {
+    if (Util.isKubernetesBased(cluster)) {
       cluster
           .placementInfo
           .azStream()
@@ -778,9 +787,12 @@ public class PlacementInfoUtil {
       UniverseDefinitionTaskParams taskParams,
       Universe universe,
       ClusterOperationType clusterOpType) {
+    if (provider == null) {
+      return true;
+    }
     if (!Objects.equals(
             node.cloudInfo.instance_type, cluster.userIntent.getInstanceTypeForNode(node))
-        && !(cluster.userIntent.providerType == CloudType.kubernetes)) {
+        && !(provider.getCloudCode() == CloudType.kubernetes)) {
       return true;
     }
     if (!cluster.userIntent.dedicatedNodes
@@ -790,43 +802,17 @@ public class PlacementInfoUtil {
     }
     if (clusterOpType == UniverseConfigureTaskParams.ClusterOperationType.EDIT) {
       Cluster currentCluster = universe.getUniverseDetails().getClusterByUuid(cluster.uuid);
-      DeviceInfo newDeviceInfo = cluster.userIntent.getDeviceInfoForNode(node);
-      DeviceInfo currentDeviceInfo = currentCluster.userIntent.getDeviceInfoForNode(node);
+      DeviceInfo newDeviceInfo = cluster.userIntent.evaluateDeviceInfoForNode(node);
+      DeviceInfo currentDeviceInfo = currentCluster.userIntent.evaluateDeviceInfoForNode(node);
       if (!Objects.equals(newDeviceInfo, currentDeviceInfo)
           && newDeviceInfo != null
-          && !(cluster.userIntent.providerType == CloudType.kubernetes
+          && !(provider.getCloudCode() == CloudType.kubernetes
               && currentDeviceInfo.onlyVolumeSizeChanged(newDeviceInfo))) {
         LOG.debug("Device info has changed from {} to {}", currentDeviceInfo, newDeviceInfo);
         return true;
       }
-      if (UniverseCRUDHandler.isAwsArnChanged(cluster, currentCluster, provider)) {
-        LOG.debug(
-            "awsArnString info has changed from {} to {}",
-            currentCluster.userIntent.awsArnString,
-            cluster.userIntent.awsArnString);
-        return true;
-      }
-      if (UniverseCRUDHandler.areCommunicationPortsChanged(taskParams, universe)) {
-        LOG.debug(
-            "communicationPorts has changed from {} to {}",
-            universe.getUniverseDetails().communicationPorts,
-            taskParams.communicationPorts);
-        return true;
-      }
-      if (currentCluster.userIntent.assignPublicIP != cluster.userIntent.assignPublicIP) {
-        LOG.debug(
-            "assignPublicIP has changed from {} to {}",
-            currentCluster.userIntent.assignPublicIP,
-            cluster.userIntent.assignPublicIP);
-        return true;
-      }
-      if (!Objects.equals(
-          currentCluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid()),
-          cluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid()))) {
-        LOG.debug(
-            "imageBundleUUID has changed from {} to {}",
-            currentCluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid()),
-            cluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid()));
+      if (UniverseCRUDHandler.areNodeSettingsChanged(
+          taskParams, universe, cluster, currentCluster, provider)) {
         return true;
       }
     }
@@ -894,20 +880,32 @@ public class PlacementInfoUtil {
     AvailableNodeTracker availableNodeTracker =
         new AvailableNodeTracker(cluster.uuid, clusters, nodes);
     List<String> errors = new ArrayList<>();
-    if (availableNodeTracker.isOnprem()) {
+    if (cluster.userIntent.getAllCloudTypes().contains(CloudType.onprem)) {
       PlacementInfo placementInfo = cluster.getOverallPlacement();
       Map<UUID, Integer> nodeCountByAz = PlacementInfoUtil.getAzUuidToNumNodes(placementInfo);
-      for (Cluster clust : clusters) {
-        PlacementInfo clusterPlacement = clust.getOverallPlacement();
-        if (!cluster.uuid.equals(clust.uuid)
-            && clusterPlacement != null
-            && clust.userIntent != null
-            && Objects.equals(clust.userIntent.instanceType, cluster.userIntent.instanceType)) {
-          clusterPlacement.azStream().forEach(az -> nodeCountByAz.merge(az.uuid, 1, Integer::sum));
+      for (Cluster otherCluster : clusters) {
+        PlacementInfo otherClusterPlacement = otherCluster.getOverallPlacement();
+        if (!cluster.uuid.equals(otherCluster.uuid)
+            && otherClusterPlacement != null
+            && otherCluster.userIntent != null) {
+          otherClusterPlacement
+              .azStream()
+              .filter(az -> nodeCountByAz.containsKey(az.uuid))
+              .forEach(
+                  az -> {
+                    if (Objects.equals(
+                        otherCluster.userIntent.getInstanceType(az.uuid),
+                        cluster.userIntent.getInstanceType(az.uuid))) {
+                      nodeCountByAz.merge(az.uuid, az.numNodesInAZ, Integer::sum);
+                    }
+                  });
         }
       }
-      placementInfo
+      // Non-onprem zones are unlimited so skip them.
+      cluster
+          .getOverallPlacement()
           .azStream()
+          .filter(az -> availableNodeTracker.isOnpremZone(az.uuid))
           .forEach(
               az -> {
                 int available = availableNodeTracker.getFreeInDB(az.uuid);
@@ -1021,6 +1019,14 @@ public class PlacementInfoUtil {
       UniverseDefinitionTaskParams.PartitionInfo p,
       boolean geoPartitioned,
       ClusterType clusterType) {
+    validatePartition(p, geoPartitioned, clusterType, null);
+  }
+
+  private static void validatePartition(
+      UniverseDefinitionTaskParams.PartitionInfo p,
+      boolean geoPartitioned,
+      ClusterType clusterType,
+      @Nullable Integer currentReplicationFactor) {
     if (geoPartitioned) {
       if (StringUtils.isEmpty(p.getName())) {
         throw new PlatformServiceException(BAD_REQUEST, "Name for partition should be defined");
@@ -1044,7 +1050,10 @@ public class PlacementInfoUtil {
     }
 
     verifyNumNodesAndRF(
-        clusterType, getNodeCountInPlacement(p.getPlacement()), p.getReplicationFactor());
+        clusterType,
+        getNodeCountInPlacement(p.getPlacement()),
+        p.getReplicationFactor(),
+        currentReplicationFactor);
 
     int numberOfReplicas =
         p.getPlacement()
@@ -1078,6 +1087,19 @@ public class PlacementInfoUtil {
   }
 
   public static void validatePartitions(Cluster cluster) {
+    validatePartitions(cluster, null);
+  }
+
+  /**
+   * @param currentCluster the cluster being edited, or null on create.
+   */
+  public static void validatePartitions(Cluster cluster, @Nullable Cluster currentCluster) {
+    Map<UUID, Integer> currentPartitionRFs = new HashMap<>();
+    if (currentCluster != null && currentCluster.getPartitions() != null) {
+      currentCluster
+          .getPartitions()
+          .forEach(p -> currentPartitionRFs.put(p.getUuid(), p.getReplicationFactor()));
+    }
     if (!cluster.isGeoPartitioned()
         && cluster.getPartitions() != null
         && cluster.getPartitions().size() > 1) {
@@ -1093,7 +1115,10 @@ public class PlacementInfoUtil {
               .peek(
                   p -> {
                     PlacementInfoUtil.validatePartition(
-                        p, cluster.isGeoPartitioned(), cluster.clusterType);
+                        p,
+                        cluster.isGeoPartitioned(),
+                        cluster.clusterType,
+                        currentPartitionRFs.get(p.getUuid()));
                     if (cluster.isGeoPartitioned()) {
                       if (!names.add(p.getName())) {
                         throw new PlatformServiceException(
@@ -1133,10 +1158,7 @@ public class PlacementInfoUtil {
       Cluster cluster,
       ClusterOperationType clusterOpType,
       Universe universe) {
-    Cluster oldCluster;
-
-    validatePartitions(cluster);
-    Util.fillIntentFromProviderSpecifications(cluster.userIntent);
+    Cluster oldCluster = null;
     if (clusterOpType == ClusterOperationType.EDIT) {
       if (universe == null) {
         throw new IllegalArgumentException(
@@ -1146,7 +1168,10 @@ public class PlacementInfoUtil {
           cluster.clusterType.equals(PRIMARY)
               ? universe.getUniverseDetails().getPrimaryCluster()
               : universe.getUniverseDetails().getReadOnlyClusters().get(0);
+    }
 
+    validatePartitions(cluster, oldCluster);
+    if (clusterOpType == ClusterOperationType.EDIT) {
       if (!oldCluster.uuid.equals(cluster.uuid)) {
         throw new IllegalArgumentException(
             "Mismatched uuid between existing cluster "
@@ -1454,7 +1479,9 @@ public class PlacementInfoUtil {
           PlacementAZ az = region.azList.get(azIdx);
           Integer azNumNodes = azUuidToNumNodes.get(az.uuid);
           if (azNumNodes != null) {
-            LOG.info("Update {} {} {}.", az.name, az.numNodesInAZ, azNumNodes);
+            if (LOG.isTraceEnabled()) {
+              LOG.trace("Update {} {} {}.", az.name, az.numNodesInAZ, azNumNodes);
+            }
             az.numNodesInAZ = azNumNodes;
           } else {
             region.azList.remove(az);
@@ -1527,6 +1554,44 @@ public class PlacementInfoUtil {
                         || serverType == ServerType.MASTER && n.isMaster
                         || serverType == ServerType.TSERVER && n.isTserver))
         .collect(Collectors.toSet());
+  }
+
+  /**
+   * Mirrors the duplicate check in {@code CatalogManagerUtil::IsPlacementInfoValid} (yb-master), so
+   * that a placement the master would reject is refused up front with a clear error instead of
+   * failing later in the universe task. Only the duplicate check is mirrored; the master's prefix
+   * and overlap checks are not.
+   *
+   * <p>A zone is identified the way the master does it: {@code cloud code:region code:zone code}.
+   * The zone code is read from the DB by the AZ uuid, because {@link PlacementAZ#name} is not the
+   * code the master sees.
+   *
+   * @param placementInfo placement to validate; {@code null} is accepted and not validated.
+   * @throws PlatformServiceException with {@code BAD_REQUEST} if the same cloud/region/zone appears
+   *     more than once, or if a zone in the placement does not exist.
+   */
+  public static void validateNoZoneDuplicates(PlacementInfo placementInfo) {
+    if (placementInfo == null) {
+      return;
+    }
+    Set<String> allZones = new HashSet<>();
+    UpdatePlacementInfo.ModifyUniverseConfig.mapToCloudInfoPB(
+        placementInfo,
+        (az, block) -> {
+          String zoneId =
+              String.format(
+                  "%s:%s:%s",
+                  block.getPlacementCloud(), block.getPlacementRegion(), block.getPlacementZone());
+          if (!allZones.add(zoneId)) {
+            throw new PlatformServiceException(
+                BAD_REQUEST,
+                String.format(
+                    "Found duplicate zone: %s in region %s in cloud %s",
+                    block.getPlacementZone(),
+                    block.getPlacementRegion(),
+                    block.getPlacementCloud()));
+          }
+        });
   }
 
   @Data
@@ -1612,35 +1677,22 @@ public class PlacementInfoUtil {
       }
 
       boolean deviceChanged = false;
-      boolean imageBundleChanged = false;
       boolean instanceTypeChanged = false;
       for (NodeDetails nodeDetails : taskParams.nodeDetailsSet) {
-        DeviceInfo oldDevice = oldCluster.userIntent.getDeviceInfoForNode(nodeDetails);
-        DeviceInfo newDevice = newCluster.userIntent.getDeviceInfoForNode(nodeDetails);
+        DeviceInfo oldDevice = oldCluster.userIntent.evaluateDeviceInfoForNode(nodeDetails);
+        DeviceInfo newDevice = newCluster.userIntent.evaluateDeviceInfoForNode(nodeDetails);
         deviceChanged = deviceChanged || !Objects.equals(oldDevice, newDevice);
-        Provider provider =
-            Provider.getOrBadRequest(newCluster.getProviderUUIDForNode(nodeDetails));
         String oldInstanceType = oldCluster.userIntent.getInstanceTypeForNode(nodeDetails);
         String newInstanceType = newCluster.userIntent.getInstanceTypeForNode(nodeDetails);
         instanceTypeChanged =
             instanceTypeChanged || !Objects.equals(oldInstanceType, newInstanceType);
-
-        UUID oldImageBunldeUUID =
-            oldCluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid());
-        UUID newImageBunldeUUID =
-            newCluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid());
-        imageBundleChanged =
-            imageBundleChanged || !Objects.equals(oldImageBunldeUUID, newImageBunldeUUID);
       }
 
       if (!newCluster.areTagsSame(oldCluster)
           || deviceChanged
           || instanceTypeChanged
           || UniverseCRUDHandler.isKubernetesNodeSpecUpdate(oldCluster, newCluster)
-          || UniverseCRUDHandler.isAwsArnChanged(oldCluster, newCluster)
-          || UniverseCRUDHandler.areCommunicationPortsChanged(taskParams, universe)
-          || imageBundleChanged
-          || existingIntent.assignPublicIP != userIntent.assignPublicIP) {
+          || UniverseCRUDHandler.areNodeSettingsChanged(taskParams, universe, newCluster)) {
         throw new UnsupportedOperationException(
             "Cannot change anything but placement if replication factor is altered.");
       }
@@ -1666,25 +1718,55 @@ public class PlacementInfoUtil {
     }
     if (CollectionUtils.isEmpty(newCluster.getPartitions())) {
       verifyNumNodesAndRF(
-          oldCluster.clusterType, userIntent.numNodes, userIntent.replicationFactor);
+          oldCluster.clusterType,
+          userIntent.numNodes,
+          userIntent.replicationFactor,
+          existingIntent.replicationFactor);
     }
+  }
+
+  // RF 9 stays valid for a cluster that is already at RF 9, so turning the flag off does not
+  // block edits of existing RF 9 universes.
+  private static List<Integer> supportedPrimaryReplicationFactors(
+      @Nullable Integer currentReplicationFactor) {
+    RuntimeConfGetter confGetter =
+        StaticInjectorHolder.injector().instanceOf(RuntimeConfGetter.class);
+    if (confGetter.getGlobalConf(GlobalConfKeys.enablePrimaryRf9)
+        || Objects.equals(currentReplicationFactor, 9)) {
+      return ImmutableList.<Integer>builder().addAll(BASE_PRIMARY_SUPPORTED_RFS).add(9).build();
+    }
+    return BASE_PRIMARY_SUPPORTED_RFS;
   }
 
   // Helper API to verify number of nodes and replication factor requirements.
   public static void verifyNumNodesAndRF(
       ClusterType clusterType, int numNodes, int replicationFactor) {
+    verifyNumNodesAndRF(clusterType, numNodes, replicationFactor, null);
+  }
+
+  /**
+   * @param currentReplicationFactor replication factor of the cluster (or partition) being edited,
+   *     or null on create.
+   */
+  public static void verifyNumNodesAndRF(
+      ClusterType clusterType,
+      int numNodes,
+      int replicationFactor,
+      @Nullable Integer currentReplicationFactor) {
     if (replicationFactor < 1) {
       throw new UnsupportedOperationException(
           "Replication factor " + replicationFactor + " is not allowed, should be more than 1");
     }
-    // We only support a replication factor of 1,3,5,7 for primary cluster.
-    if (clusterType == PRIMARY && !supportedRFs.contains(replicationFactor)) {
-      String errMsg =
-          String.format(
-              "Replication factor %d not allowed, must be one of %s.",
-              replicationFactor, Joiner.on(',').join(supportedRFs));
-      LOG.error(errMsg);
-      throw new UnsupportedOperationException(errMsg);
+    if (clusterType == PRIMARY) {
+      List<Integer> supportedRFs = supportedPrimaryReplicationFactors(currentReplicationFactor);
+      if (!supportedRFs.contains(replicationFactor)) {
+        String errMsg =
+            String.format(
+                "Replication factor %d not allowed, must be one of %s.",
+                replicationFactor, Joiner.on(',').join(supportedRFs));
+        LOG.error(errMsg);
+        throw new UnsupportedOperationException(errMsg);
+      }
     }
 
     // If not a fresh create, must have at least as many nodes as the replication factor.
@@ -1750,8 +1832,9 @@ public class PlacementInfoUtil {
   public static Map<UUID, Integer> getAzUuidToNumNodes(PlacementInfo placement) {
     Map<UUID, Integer> azUuidToNumNodes =
         placement.azStream().collect(Collectors.toMap(az -> az.uuid, az -> az.numNodesInAZ));
-
-    LOG.info("Az placement map {}", azUuidToNumNodes);
+    if (LOG.isTraceEnabled()) {
+      LOG.trace("Az placement map {}", azUuidToNumNodes);
+    }
 
     return azUuidToNumNodes;
   }
@@ -1788,8 +1871,9 @@ public class PlacementInfoUtil {
 
       azUuidToNumNodes.put(azUuid, azUuidToNumNodes.get(azUuid) + 1);
     }
-
-    LOG.info("Az Map {}", azUuidToNumNodes);
+    if (LOG.isTraceEnabled()) {
+      LOG.trace("Az Map {}", azUuidToNumNodes);
+    }
 
     return azUuidToNumNodes;
   }
@@ -1826,7 +1910,7 @@ public class PlacementInfoUtil {
       boolean mastersPreferable) {
     List<NodeDetails> items =
         nodes.stream()
-            .filter(node -> nodeFilter.test(node) && node.azUuid.equals(targetAZUuid))
+            .filter(node -> Objects.equals(node.azUuid, targetAZUuid) && nodeFilter.test(node))
             .collect(Collectors.toList());
     items.sort(
         Comparator.comparing((NodeDetails node) -> node.isMaster == mastersPreferable)
@@ -1963,6 +2047,7 @@ public class PlacementInfoUtil {
     int startIndex = getNextIndexToConfigure(nodesInCluster);
     int iter = 0;
     Map<UUID, Provider> providerMap = new HashMap<>();
+    Map<UUID, AvailabilityZone> zoneMap = new HashMap<>();
     for (PlacementIndexes index : indexes) {
       PlacementCloud placementCloud = placementInfo.cloudList.get(index.cloudIdx);
       PlacementRegion placementRegion = placementCloud.regionList.get(index.regionIdx);
@@ -1998,7 +2083,7 @@ public class PlacementInfoUtil {
         if (!added) {
           NodeDetails nodeDetails =
               createNodeDetailsWithPlacementIndex(
-                  cluster, nodesInCluster, index, startIndex + iter);
+                  cluster, nodesInCluster, index, startIndex + iter, zoneMap);
           deltaNodesSet.add(nodeDetails);
         }
       } else if (index.action == Action.REMOVE) {
@@ -2034,7 +2119,9 @@ public class PlacementInfoUtil {
         } else {
           if (node.isActive() && !node.isInTransit()) {
             node.state = NodeState.ToBeRemoved;
-            LOG.trace("Removing node from removed AZ [{}].", node);
+            if (LOG.isTraceEnabled()) {
+              LOG.trace("Removing node from removed AZ [{}].", node);
+            }
           } else if (node.state != NodeState.ToBeRemoved) {
             throw new PlatformServiceException(
                 BAD_REQUEST,
@@ -2081,6 +2168,9 @@ public class PlacementInfoUtil {
    * @param placementInfo The cluster placement info.
    */
   static Set<UUID> removeUnusedPlacementAZs(PlacementInfo placementInfo) {
+    if (placementInfo == null) {
+      return Collections.emptySet();
+    }
     Set<UUID> result = new HashSet<>();
     for (PlacementCloud cloud : placementInfo.cloudList) {
       Iterator<PlacementRegion> regionIterator = cloud.regionList.iterator();
@@ -2139,7 +2229,7 @@ public class PlacementInfoUtil {
           getDefaultRegion(cluster),
           true /* throwIfIncorrect */);
     }
-    if (cluster.userIntent.providerType == CloudType.kubernetes) {
+    if (Util.isKubernetesBased(cluster)) {
       return;
     }
     for (NodeDetails node : nodes) {
@@ -2268,7 +2358,9 @@ public class PlacementInfoUtil {
       throw new IllegalStateException("Should find an active running tserver.");
     } else {
       nodeDetails.state = NodeDetails.NodeState.ToBeRemoved;
-      LOG.trace("Removing node [{}].", nodeDetails);
+      if (LOG.isTraceEnabled()) {
+        LOG.trace("Removing node [{}].", nodeDetails);
+      }
     }
   }
 
@@ -2278,13 +2370,15 @@ public class PlacementInfoUtil {
    * @param cluster The current cluster.
    * @param index The placement index combination.
    * @param nodeIdx Node index to be used in node name.
+   * @param zoneMap Per-AZ zone cache.
    * @return a NodeDetails object.
    */
   private static NodeDetails createNodeDetailsWithPlacementIndex(
       Cluster cluster,
       Collection<NodeDetails> nodeDetailsSet,
       PlacementIndexes index,
-      int nodeIdx) {
+      int nodeIdx,
+      Map<UUID, AvailabilityZone> zoneMap) {
     NodeDetails nodeDetails = new NodeDetails();
     // Note: node name is set during customer task run time.
     // Set the cluster.
@@ -2309,6 +2403,20 @@ public class PlacementInfoUtil {
     nodeDetails.cloudInfo.az = placementAZ.name;
     nodeDetails.cloudInfo.subnet_id = placementAZ.subnet;
     nodeDetails.cloudInfo.secondary_subnet_id = placementAZ.secondarySubnet;
+    // In case placement lacks subnet/secondarySubnet information, we have to get it from zone.
+    if (placementAZ.subnet == null) {
+      AvailabilityZone zone =
+          zoneMap.computeIfAbsent(
+              placementAZ.uuid, (uuid) -> AvailabilityZone.getOrBadRequest(uuid));
+      nodeDetails.cloudInfo.subnet_id = zone.getSubnet();
+    }
+    if (placementAZ.secondarySubnet == null) {
+      AvailabilityZone zone =
+          zoneMap.computeIfAbsent(
+              placementAZ.uuid, (uuid) -> AvailabilityZone.getOrBadRequest(uuid));
+      nodeDetails.cloudInfo.secondary_subnet_id = zone.getSecondarySubnet();
+    }
+
     nodeDetails.cloudInfo.instance_type = cluster.userIntent.getInstanceTypeForNode(nodeDetails);
     nodeDetails.cloudInfo.assignPublicIP = cluster.userIntent.assignPublicIP;
     nodeDetails.cloudInfo.useTimeSync = cluster.userIntent.useTimeSync;
@@ -2319,13 +2427,15 @@ public class PlacementInfoUtil {
     // We are ready to add this node.
     nodeDetails.state = ToBeAdded;
     nodeDetails.disksAreMountedByUUID = true;
-    LOG.trace(
-        "Placed new node [{}] at cloud:{}, region:{}, az:{}. uuid {}.",
-        nodeDetails,
-        index.cloudIdx,
-        index.regionIdx,
-        index.azIdx,
-        nodeDetails.azUuid);
+    if (LOG.isTraceEnabled()) {
+      LOG.trace(
+          "Placed new node [{}] at cloud:{}, region:{}, az:{}. uuid {}.",
+          nodeDetails,
+          index.cloudIdx,
+          index.regionIdx,
+          index.azIdx,
+          nodeDetails.azUuid);
+    }
 
     return nodeDetails;
   }
@@ -2572,6 +2682,7 @@ public class PlacementInfoUtil {
           masterLeader,
           zoneToNodes.get(zone),
           allocatedMastersRgAz.getOrDefault(zone, 0),
+          dedicatedNodes,
           node -> {
             NodeDetails nodeToAdd = node;
             if (dedicatedNodes) {
@@ -2660,13 +2771,22 @@ public class PlacementInfoUtil {
         }
       }
 
-      // One master could left because of the rounding error.
-      if (mastersLeft != 0) {
+      // Math.round can leave more than one master unplaced (RF 9 across 6 zones
+      // leaves two). Keep seeding, in zone priority order, while a zone has a free node.
+      while (mastersLeft > 0) {
+        boolean placed = false;
         for (RegionWithAz zone : zones) {
-          if (availableNodes.get(zone) > allocatedMastersRgAz.get(zone)) {
-            allocatedMastersRgAz.put(zone, allocatedMastersRgAz.get(zone) + 1);
+          if (mastersLeft == 0) {
             break;
           }
+          if (availableNodes.get(zone) > allocatedMastersRgAz.get(zone)) {
+            allocatedMastersRgAz.put(zone, allocatedMastersRgAz.get(zone) + 1);
+            mastersLeft--;
+            placed = true;
+          }
+        }
+        if (!placed) {
+          break;
         }
       }
     }
@@ -2681,6 +2801,7 @@ public class PlacementInfoUtil {
    * @param masterLeader
    * @param nodes
    * @param mastersCount
+   * @param dedicatedNodes when true, each added master is a new node cloned from one in this zone
    * @param addMasterCallback
    * @param removeMasterCallback
    */
@@ -2688,6 +2809,7 @@ public class PlacementInfoUtil {
       String masterLeader,
       List<NodeDetails> nodes,
       int mastersCount,
+      boolean dedicatedNodes,
       Consumer<NodeDetails> addMasterCallback,
       Consumer<NodeDetails> removeMasterCallback) {
     Predicate<NodeDetails> isMaster =
@@ -2709,6 +2831,16 @@ public class PlacementInfoUtil {
           && (!Objects.equals(masterLeader, node.cloudInfo.private_ip) || (mastersCount == 0))) {
         existingMastersCount--;
         removeMasterCallback.accept(node);
+      }
+    }
+    // Onprem dedicated masters are taken from the free-node pool, which can be larger than the
+    // number of tservers (or existing masters) in the zone. The loop above can only emit one new
+    // master per node it sees, so reuse one node as a placement template for the rest.
+    if (dedicatedNodes && existingMastersCount < mastersCount && !nodes.isEmpty()) {
+      NodeDetails templateNode = nodes.get(0);
+      while (existingMastersCount < mastersCount) {
+        existingMastersCount++;
+        addMasterCallback.accept(templateNode);
       }
     }
   }
@@ -3164,14 +3296,16 @@ public class PlacementInfoUtil {
     AvailabilityZone az = AvailabilityZone.get(zone);
     Region region = az.getRegion();
     Provider cloud = region.getProvider();
-    LOG.trace(
-        "provider {} ({}), region {} ({}), zone {} ({})",
-        cloud.getCode(),
-        cloud.getUuid(),
-        region.getCode(),
-        region.getUuid(),
-        az.getCode(),
-        az.getUuid());
+    if (LOG.isTraceEnabled()) {
+      LOG.trace(
+          "provider {} ({}), region {} ({}), zone {} ({})",
+          cloud.getCode(),
+          cloud.getUuid(),
+          region.getCode(),
+          region.getUuid(),
+          az.getCode(),
+          az.getUuid());
+    }
     // Find the placement cloud if it already exists, or create a new one if one does not exist.
     PlacementCloud placementCloud =
         placementInfo.cloudList.stream()
@@ -3223,10 +3357,116 @@ public class PlacementInfoUtil {
                 });
 
     placementAZ.replicationFactor += rf;
-    LOG.info("Incrementing RF for {} to: {}", az.getName(), placementAZ.replicationFactor);
+    if (LOG.isTraceEnabled()) {
+      LOG.trace("Incrementing RF for {} to: {}", az.getName(), placementAZ.replicationFactor);
+    }
     placementAZ.numNodesInAZ += numNodes;
-    LOG.info("Number of nodes in {}: {}", az.getName(), placementAZ.numNodesInAZ);
+    if (LOG.isTraceEnabled()) {
+      LOG.trace("Number of nodes in {}: {}", az.getName(), placementAZ.numNodesInAZ);
+    }
     return placementAZ;
+  }
+
+  /**
+   * Combine placement trees using only the fields already stored on those trees. Clouds, regions,
+   * and AZs are matched by UUID. The default region is ignored. Placements should be disjoint in
+   * terms of AZs. The IllegalStateException is thrown when the repeated AZ is encountered.
+   */
+  public static PlacementInfo mergePlacements(Collection<PlacementInfo> allPlacements) {
+    PlacementInfo result = new PlacementInfo();
+    if (CollectionUtils.isEmpty(allPlacements)) {
+      return result;
+    }
+    for (PlacementInfo placementInfo : allPlacements) {
+      if (placementInfo == null || CollectionUtils.isEmpty(placementInfo.cloudList)) {
+        continue;
+      }
+      for (PlacementCloud srcCloud : placementInfo.cloudList) {
+        PlacementCloud cloud = mergeCloud(result, srcCloud);
+        if (CollectionUtils.isEmpty(srcCloud.regionList)) {
+          continue;
+        }
+        for (PlacementRegion srcRegion : srcCloud.regionList) {
+          PlacementRegion region = mergeRegion(cloud, srcRegion);
+          if (CollectionUtils.isEmpty(srcRegion.azList)) {
+            continue;
+          }
+          for (PlacementAZ srcAz : srcRegion.azList) {
+            checkAndAddAz(region, srcAz);
+          }
+        }
+      }
+    }
+    return result;
+  }
+
+  private static PlacementCloud mergeCloud(PlacementInfo result, PlacementCloud srcCloud) {
+    PlacementCloud cloud =
+        result.cloudList.stream()
+            .filter(existing -> Objects.equals(existing.uuid, srcCloud.uuid))
+            .findFirst()
+            .orElseGet(
+                () -> {
+                  PlacementCloud created = new PlacementCloud();
+                  created.uuid = srcCloud.uuid;
+                  created.code = srcCloud.code;
+                  result.cloudList.add(created);
+                  return created;
+                });
+    if (cloud.code == null) {
+      cloud.code = srcCloud.code;
+    }
+    return cloud;
+  }
+
+  private static PlacementRegion mergeRegion(PlacementCloud cloud, PlacementRegion srcRegion) {
+    PlacementRegion region =
+        cloud.regionList.stream()
+            .filter(existing -> Objects.equals(existing.uuid, srcRegion.uuid))
+            .findFirst()
+            .orElseGet(
+                () -> {
+                  PlacementRegion created = new PlacementRegion();
+                  created.uuid = srcRegion.uuid;
+                  created.code = srcRegion.code;
+                  created.name = srcRegion.name;
+                  created.lbFQDN = srcRegion.lbFQDN;
+                  cloud.regionList.add(created);
+                  return created;
+                });
+    if (region.code == null) {
+      region.code = srcRegion.code;
+    }
+    if (region.name == null) {
+      region.name = srcRegion.name;
+    }
+    if (region.lbFQDN == null) {
+      region.lbFQDN = srcRegion.lbFQDN;
+    }
+    return region;
+  }
+
+  private static void checkAndAddAz(PlacementRegion region, PlacementAZ srcAz) {
+    Optional<PlacementAZ> az =
+        region.azList.stream()
+            .filter(existing -> Objects.equals(existing.uuid, srcAz.uuid))
+            .findFirst();
+    if (az.isPresent()) {
+      throw new IllegalStateException("Found duplicate AZ: " + srcAz.name + "(" + srcAz.uuid + ")");
+    }
+    PlacementAZ created = new PlacementAZ();
+    created.uuid = srcAz.uuid;
+    created.name = srcAz.name;
+    created.subnet = srcAz.subnet;
+    created.secondarySubnet = srcAz.secondarySubnet;
+    created.isAffinitized = srcAz.isAffinitized;
+    created.lbName = srcAz.lbName;
+    created.tsStsIndex = srcAz.tsStsIndex;
+    created.masterStsIndex = srcAz.masterStsIndex;
+    created.leaderPreference = srcAz.leaderPreference;
+    created.numNodesInAZ = srcAz.numNodesInAZ;
+    created.replicationFactor = srcAz.replicationFactor;
+    region.azList.add(created);
   }
 
   // Removes a given node from universe nodeDetailsSet
@@ -3294,6 +3534,12 @@ public class PlacementInfoUtil {
       throw new PlatformServiceException(BAD_REQUEST, "Invalid default region UUID");
     }
     return region.getCode();
+  }
+
+  public static void clearDefaultRegion(PlacementInfo placementInfo) {
+    if (placementInfo != null && placementInfo.cloudList != null) {
+      placementInfo.cloudList.forEach(cloud -> cloud.defaultRegion = null);
+    }
   }
 
   public static String getAZNameFromUUID(Provider provider, UUID azUUID) {

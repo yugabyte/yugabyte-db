@@ -16,6 +16,7 @@ import requests
 
 from ybops.common.exceptions import YBOpsRuntimeError, YBOpsRecoverableError
 from ybops.cloud.common.utils import request_retry_decorator
+from ybops.cloud.oci.errors import format_oci_error
 from ybops.utils import DNS_RECORD_SET_TTL, MIN_MEM_SIZE_GB, MIN_NUM_CORES
 from ybops.utils.ssh import format_rsa_key, validated_key_file
 from threading import Thread
@@ -45,10 +46,13 @@ from oci.core.models import (
     EgressSecurityRule,
     TcpOptions,
     PortRange,
+    UpdateBootVolumeDetails,
     UpdateInstanceDetails,
-    UpdateInstanceShapeConfigDetails
+    UpdateInstanceShapeConfigDetails,
+    UpdateInstanceSourceViaImageDetails
 )
 from oci.dns.models import RecordDetails, UpdateDomainRecordsDetails
+from oci.work_requests import WorkRequestClient
 
 # Sticky launch fields copied from an Instance Configuration when seeding a
 # plain LaunchInstance. YBA-owned fields (shape, image, subnet, metadata, ...)
@@ -113,6 +117,11 @@ _AVAILABILITY_DOMAIN_DEPENDENT_ATTRIBUTES = frozenset((
     "cluster_placement_group_id",
 ))
 
+
+def is_local_nvme_shape(shape):
+    return bool(shape) and ("DenseIO" in shape or "HPC" in shape)
+
+
 OCI_TENANCY_ID_ENV = "OCI_TENANCY_ID"
 OCI_USER_ID_ENV = "OCI_USER_ID"
 OCI_FINGERPRINT_ENV = "OCI_FINGERPRINT"
@@ -142,6 +151,13 @@ YUGABYTE_SG_PREFIX = "yugabyte-sl-{}"
 
 DEFAULT_BOOT_VOLUME_SIZE_GB = 50
 MIN_BOOT_VOLUME_SIZE_GB = 50
+BOOT_VOLUME_REPLACEMENT_TIMEOUT_SECONDS = 600
+BOOT_VOLUME_HYDRATION_TIMEOUT_SECONDS = 1800
+OCI_WORK_REQUEST_TERMINAL_STATES = ("SUCCEEDED", "FAILED", "CANCELED")
+# Instance tags replace_boot_volume copies to the boot volume it keeps.
+NODE_TAG_KEYS = ("universe-uuid", "node-uuid")
+# VPUs/GB OCI gives a boot volume when none is set, as on a replacement.
+OCI_DEFAULT_BOOT_VOLUME_VPUS_PER_GB = 10
 
 AARCH64_ARCHITECTURES = ("aarch64", "arm64")
 
@@ -364,15 +380,23 @@ class OciCloudAdmin:
         shapes = self.get_shapes()
         result = {}
         for shape in shapes:
+            # Flex DenseIO/HPC ListShapes fields are family defaults (1 OCPU / 16 GB), not a
+            # launchable SKU. YAML owns those types.
+            if is_local_nvme_shape(shape.shape) and "Flex" in shape.shape:
+                continue
             ocpus = getattr(shape, 'ocpus', None) or getattr(shape, 'ocpu_count', 0)
             memory_gb = getattr(shape, 'memory_in_gbs', 0)
 
             if ocpus and memory_gb:
+                local_disks = getattr(shape, "local_disks", 0) or 0
+                local_disks_in_gbs = getattr(shape, "local_disks_in_gbs", 0) or 0
                 result[shape.shape] = {
                     "numCores": float(ocpus),
                     "memSizeGb": float(memory_gb),
                     "description": shape.shape,
-                    "isShared": "Flex" in shape.shape or "Micro" in shape.shape
+                    "isShared": "Flex" in shape.shape or "Micro" in shape.shape,
+                    "localDisks": int(local_disks),
+                    "localDisksInGbs": float(local_disks_in_gbs)
                 }
         return result
 
@@ -468,7 +492,7 @@ class OciCloudAdmin:
         except Exception as e:
             raise YBOpsRuntimeError(
                 "Failed to fetch OCI Instance Configuration {}: {}".format(
-                    instance_configuration_id, e))
+                    instance_configuration_id, format_oci_error(e) or e))
         instance_details = getattr(ic, "instance_details", None)
         launch_details = (
             getattr(instance_details, "launch_details", None) if instance_details else None)
@@ -651,10 +675,21 @@ class OciCloudAdmin:
 
         shape_config = None
         if "Flex" in shape:
-            shape_config = LaunchInstanceShapeConfigDetails(
-                ocpus=float(ocpus) if ocpus else 2.0,
-                memory_in_gbs=float(memory_in_gbs) if memory_in_gbs else 16.0
-            )
+            if is_local_nvme_shape(shape):
+                if not ocpus or not memory_in_gbs:
+                    raise YBOpsRuntimeError(
+                        "DenseIO/HPC Flex shape {} requires --ocpus and --memory_in_gbs".format(
+                            shape))
+                shape_config = LaunchInstanceShapeConfigDetails(
+                    ocpus=float(ocpus),
+                    memory_in_gbs=float(memory_in_gbs),
+                    nvmes=int(num_volumes) if num_volumes else 1
+                )
+            else:
+                shape_config = LaunchInstanceShapeConfigDetails(
+                    ocpus=float(ocpus) if ocpus else 2.0,
+                    memory_in_gbs=float(memory_in_gbs) if memory_in_gbs else 16.0
+                )
 
         actual_boot_size = max(boot_volume_size_gb or DEFAULT_BOOT_VOLUME_SIZE_GB,
                                MIN_BOOT_VOLUME_SIZE_GB)
@@ -727,7 +762,18 @@ class OciCloudAdmin:
             )
 
         logging.info("[app] Creating OCI instance {}".format(instance_name))
-        response = self.compute_client.launch_instance(launch_details)
+        try:
+            response = self.compute_client.launch_instance(launch_details)
+        except oci.exceptions.ServiceError as e:
+            if e.status != 404:
+                raise
+            # OCI rejects a launch from a Marketplace image version the compartment is not
+            # subscribed to with this generic error, which names neither the image nor the cause.
+            raise YBOpsRuntimeError(
+                "OCI could not launch instance {} from image {}: {}. If the image is from the OCI "
+                "Marketplace, subscribe the compartment to that image version first, for example "
+                "by accepting its terms in the OCI Console.".format(
+                    instance_name, image_id, e.message)) from e
 
         instance = response.data
         created_volume_ids = []
@@ -735,7 +781,7 @@ class OciCloudAdmin:
         try:
             instance = self._wait_for_instance_state(instance.id, OCI_INSTANCE_RUNNING)
 
-            if num_volumes and num_volumes > 0:
+            if num_volumes and num_volumes > 0 and not is_local_nvme_shape(shape):
                 volume_tags = dict(freeform_tags) if freeform_tags else {}
                 for i in range(num_volumes):
                     volume = self.create_volume(
@@ -998,6 +1044,174 @@ class OciCloudAdmin:
             OCI_INSTANCE_STOPPED,
             ready_check=lambda instance: instance.shape == new_shape)
 
+    def replace_boot_volume(self, instance_id, image_id, force=False):
+        """Replaces the boot volume of an instance with one OCI generates from image_id.
+
+        The current boot volume is kept, carrying the node's universe-uuid and node-uuid tags, so
+        it can still be recovered if the node fails later in the upgrade, and
+        delete_detached_boot_volumes can find it afterwards.
+        Unless force is set, a boot volume already created from image_id is not replaced again.
+        The instance ends in the state it was in before the call.
+        """
+        instance = self.get_instance(instance_id)
+        work_request_client = self._build_client(WorkRequestClient)
+        # A replacement started by an earlier call may outlive that call's wait. Finish waiting for
+        # it so the checks below see its result.
+        for pending in self._list_all(
+                work_request_client.list_work_requests, instance.compartment_id,
+                resource_id=instance_id):
+            if pending.status not in OCI_WORK_REQUEST_TERMINAL_STATES:
+                logging.info("[app] Waiting for {} work request {} on instance {}".format(
+                    pending.operation_type, pending.id, instance_id))
+                self._wait_for_work_request(work_request_client, pending.id)
+
+        boot_volume = self._get_attached_boot_volume(instance)
+        # The VPUs/GB to keep. A volume from image_id still at OCI's default may come from an
+        # earlier call that failed before setting them. The volume it replaced, kept with the
+        # node's tags, still has them.
+        vpus_per_gb = boot_volume.vpus_per_gb
+        if (boot_volume.image_id == image_id
+                and boot_volume.vpus_per_gb == OCI_DEFAULT_BOOT_VOLUME_VPUS_PER_GB):
+            previous_boot_volume = self._get_previous_boot_volume(instance, boot_volume)
+            if previous_boot_volume:
+                vpus_per_gb = previous_boot_volume.vpus_per_gb
+        if not force and boot_volume.image_id == image_id:
+            logging.info("[app] Boot volume {} of instance {} is already from image {}".format(
+                boot_volume.id, instance_id, image_id))
+            self._set_boot_volume_vpus(boot_volume, vpus_per_gb)
+            return
+
+        tags = dict(boot_volume.freeform_tags or {})
+        instance_tags = instance.freeform_tags or {}
+        for key in NODE_TAG_KEYS:
+            if key in instance_tags:
+                tags[key] = instance_tags[key]
+        # Boot volumes YBA launches already carry these, and OCI rejects an update that changes
+        # nothing.
+        if tags != (boot_volume.freeform_tags or {}):
+            self.blockstorage_client.update_boot_volume(
+                boot_volume.id, UpdateBootVolumeDetails(freeform_tags=tags))
+
+        # Without these OCI sizes the new volume to the image default and drops the
+        # customer-managed key. OCI rejects explicit sizes below MIN_BOOT_VOLUME_SIZE_GB, so boot
+        # volumes left at an image's default of about 47 GB grow to it.
+        details = UpdateInstanceDetails(
+            source_details=UpdateInstanceSourceViaImageDetails(
+                image_id=image_id,
+                boot_volume_size_in_gbs=max(boot_volume.size_in_gbs, MIN_BOOT_VOLUME_SIZE_GB),
+                kms_key_id=boot_volume.kms_key_id,
+                is_preserve_boot_volume_enabled=True))
+        logging.info("[app] Replacing boot volume {} of instance {} with image {}".format(
+            boot_volume.id, instance_id, image_id))
+        response = self.compute_client.update_instance(instance_id, details)
+        work_request_id = response.headers.get("opc-work-request-id")
+        if not work_request_id:
+            raise YBOpsRuntimeError(
+                "OCI returned no work request for the boot volume replacement of "
+                "instance {}".format(instance_id))
+
+        work_request = self._wait_for_work_request(work_request_client, work_request_id)
+        if work_request.status != "SUCCEEDED":
+            errors = self._list_all(
+                work_request_client.list_work_request_errors, work_request_id)
+            raise YBOpsRuntimeError(
+                "Boot volume replacement of instance {} ended {}: {}".format(
+                    instance_id, work_request.status, "; ".join(e.message for e in errors)))
+
+        # The replacement can't set VPUs/GB, so OCI creates the new volume at its default of 10.
+        # Put back the old volume's, which may have been changed in OCI.
+        self._set_boot_volume_vpus(self._get_attached_boot_volume(instance), vpus_per_gb)
+
+    def _set_boot_volume_vpus(self, boot_volume, vpus_per_gb):
+        if vpus_per_gb is None or boot_volume.vpus_per_gb == vpus_per_gb:
+            return
+        # OCI rejects the change with 409 while a new volume is still copying its image.
+        if boot_volume.is_hydrated is False:
+            self._wait_for_boot_volume_hydration(boot_volume.id)
+        logging.info("[app] Setting boot volume {} to {} VPUs/GB".format(
+            boot_volume.id, vpus_per_gb))
+        self.blockstorage_client.update_boot_volume(
+            boot_volume.id, UpdateBootVolumeDetails(vpus_per_gb=vpus_per_gb))
+        # The volume stays AVAILABLE while OCI applies the change.
+        start_time = time.time()
+        while (self.blockstorage_client.get_boot_volume(boot_volume.id).data.vpus_per_gb
+               != vpus_per_gb):
+            if time.time() - start_time >= 300:
+                raise YBOpsRuntimeError(
+                    "Timeout waiting for boot volume {} to reach {} VPUs/GB".format(
+                        boot_volume.id, vpus_per_gb))
+            time.sleep(5)
+
+    def _wait_for_boot_volume_hydration(self, boot_volume_id):
+        logging.info("[app] Waiting for boot volume {} to finish hydrating".format(boot_volume_id))
+        start_time = time.time()
+        while self.blockstorage_client.get_boot_volume(boot_volume_id).data.is_hydrated is False:
+            if time.time() - start_time >= BOOT_VOLUME_HYDRATION_TIMEOUT_SECONDS:
+                raise YBOpsRuntimeError(
+                    "Timeout waiting for boot volume {} to finish hydrating".format(
+                        boot_volume_id))
+            time.sleep(10)
+
+    def _get_previous_boot_volume(self, instance, boot_volume):
+        """The newest boot volume kept for the node that is older than boot_volume."""
+        instance_tags = instance.freeform_tags or {}
+        # Without both, the tags can match other nodes' boot volumes.
+        if not all(key in instance_tags for key in NODE_TAG_KEYS):
+            return None
+        tags = {key: instance_tags[key] for key in NODE_TAG_KEYS}
+        older = [
+            v for v in self._list_node_boot_volumes(
+                instance.availability_domain, instance.compartment_id, tags)
+            if v.time_created < boot_volume.time_created]
+        return max(older, key=lambda v: v.time_created, default=None)
+
+    def _list_node_boot_volumes(self, availability_domain, compartment_id, tags):
+        """AVAILABLE boot volumes that carry all of tags."""
+        boot_volumes = self._list_all(
+            self.blockstorage_client.list_boot_volumes,
+            availability_domain=availability_domain, compartment_id=compartment_id)
+        return [
+            v for v in boot_volumes
+            if v.lifecycle_state == "AVAILABLE"
+            and all((v.freeform_tags or {}).get(k) == tag for k, tag in tags.items())]
+
+    def _get_attached_boot_volume(self, instance):
+        attachments = self._list_all(
+            self.compute_client.list_boot_volume_attachments,
+            instance.availability_domain, instance.compartment_id, instance_id=instance.id)
+        attached = [a for a in attachments if a.lifecycle_state == "ATTACHED"]
+        if not attached:
+            # OCI does not guarantee its rollback of a failed replacement succeeds.
+            raise YBOpsRuntimeError(
+                "Instance {} has no attached boot volume, possibly left by a failed "
+                "replacement. Reattach its boot volume before retrying.".format(instance.id))
+        return self.blockstorage_client.get_boot_volume(attached[0].boot_volume_id).data
+
+    def delete_detached_boot_volumes(self, availability_domain, tags, volume_ids=None):
+        """Deletes detached boot volumes that match tags, such as those replace_boot_volume kept.
+
+        OCI allows only 10 freeform tags per resource, and YBA nodes can use all of them, so kept
+        boot volumes carry no marker of their own.
+        """
+        if not tags:
+            raise YBOpsRuntimeError("Tags are required to select boot volumes to delete")
+        availability_domain = self.resolve_availability_domain(availability_domain)
+        deleted = []
+        for boot_volume in self._list_node_boot_volumes(
+                availability_domain, self.compartment_id, tags):
+            if volume_ids and boot_volume.id not in volume_ids:
+                continue
+            attachments = self._list_all(
+                self.compute_client.list_boot_volume_attachments,
+                availability_domain, self.compartment_id, boot_volume_id=boot_volume.id)
+            if any(a.lifecycle_state in ("ATTACHING", "ATTACHED") for a in attachments):
+                continue
+            logging.info("[app] Deleting detached boot volume {} ({})".format(
+                boot_volume.display_name, boot_volume.id))
+            self.blockstorage_client.delete_boot_volume(boot_volume.id)
+            deleted.append(boot_volume.id)
+        return deleted
+
     def create_volume(self, availability_domain, size_in_gbs, display_name=None,
                       volume_type=OCI_VOLUME_TYPE_BALANCED, vpus_per_gb=None, tags=None):
         if vpus_per_gb is None:
@@ -1047,8 +1261,17 @@ class OciCloudAdmin:
 
     def update_volume_size(self, volume_id, new_size_in_gbs):
         from oci.core.models import UpdateVolumeDetails
+        # A retry can find the earlier resize still running, or the volume already resized. OCI
+        # only accepts a larger size.
+        volume = self._wait_for_volume_state(volume_id, "AVAILABLE")
+        if volume.size_in_gbs >= new_size_in_gbs:
+            return
         update_details = UpdateVolumeDetails(size_in_gbs=new_size_in_gbs)
         self.blockstorage_client.update_volume(volume_id, update_details)
+        # The resize is asynchronous.
+        self._wait_for_volume_state(
+            volume_id, "AVAILABLE",
+            ready_check=lambda volume: volume.size_in_gbs >= new_size_in_gbs)
 
     def list_volumes_by_tags(self, tags, compartment_id=None):
         comp_id = compartment_id or self.compartment_id
@@ -1144,15 +1367,30 @@ class OciCloudAdmin:
             "Timeout waiting for instance {} to reach state {}".format(
                 instance_id, target_state))
 
-    def _wait_for_volume_state(self, volume_id, target_state, timeout=300):
+    def _wait_for_work_request(self, work_request_client, work_request_id,
+                               timeout=BOOT_VOLUME_REPLACEMENT_TIMEOUT_SECONDS):
         start_time = time.time()
+        while time.time() - start_time < timeout:
+            work_request = work_request_client.get_work_request(work_request_id).data
+            if work_request.status in OCI_WORK_REQUEST_TERMINAL_STATES:
+                return work_request
+            time.sleep(10)
+        raise YBOpsRuntimeError(
+            "Timeout waiting for work request {} to finish".format(work_request_id))
+
+    def _wait_for_volume_state(self, volume_id, target_state, timeout=300, ready_check=None):
+        start_time = time.time()
+        last_seen = None
         while time.time() - start_time < timeout:
             volume = self.blockstorage_client.get_volume(volume_id).data
             if volume.lifecycle_state == target_state:
-                return volume
+                if ready_check is None or ready_check(volume):
+                    return volume
+            last_seen = "{} at {} GB".format(volume.lifecycle_state, volume.size_in_gbs)
             time.sleep(5)
         raise YBOpsRuntimeError(
-            "Timeout waiting for volume {} to reach state {}".format(volume_id, target_state))
+            "Timeout waiting for volume {} to reach state {}, last seen {}".format(
+                volume_id, target_state, last_seen))
 
     def _wait_for_attachment_state(self, attachment_id, target_state, timeout=300):
         start_time = time.time()

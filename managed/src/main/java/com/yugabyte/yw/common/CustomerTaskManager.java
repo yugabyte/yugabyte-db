@@ -8,6 +8,7 @@ import static io.ebean.DB.beginTransaction;
 import static io.ebean.DB.commitTransaction;
 import static io.ebean.DB.endTransaction;
 import static play.mvc.Http.Status.BAD_REQUEST;
+import static play.mvc.Http.Status.FORBIDDEN;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -31,6 +32,7 @@ import com.yugabyte.yw.common.YsqlQueryExecutor.ConsistencyInfoResp;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.common.operator.utils.ResourceOperatorOwned;
 import com.yugabyte.yw.common.rollback.RollbackContext;
 import com.yugabyte.yw.common.rollback.RollbackSubmission;
 import com.yugabyte.yw.common.rollback.TaskRollbackComputer;
@@ -84,6 +86,7 @@ import com.yugabyte.yw.models.ScheduleTask;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.XClusterConfig;
+import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.helpers.CommonUtils;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.YBAError;
@@ -458,13 +461,42 @@ public class CustomerTaskManager {
     } catch (Exception e) {
       log.error("Encountered error failing pending tasks", e);
     }
+    deleteValidatingStorageConfigs();
+  }
+
+  /**
+   * Deletes the storage configs still waiting for their storage check: the ValidateStorageConfig
+   * task that would make them Active or delete them can't be running at startup.
+   */
+  @VisibleForTesting
+  void deleteValidatingStorageConfigs() {
+    List<CustomerConfig> configs;
+    try {
+      configs = CustomerConfig.getAllStorageConfigsInState(CustomerConfig.ConfigState.Validating);
+    } catch (Exception e) {
+      log.error("Encountered error listing storage configs being validated", e);
+      return;
+    }
+    // One by one, so that a config that fails to delete doesn't keep the others.
+    for (CustomerConfig config : configs) {
+      try {
+        log.info(
+            "Deleting storage config {} ({}) of customer {}, whose storage check was interrupted",
+            config.getConfigUUID(),
+            config.getConfigName(),
+            config.getCustomerUUID());
+        config.delete();
+      } catch (Exception e) {
+        log.error("Encountered error deleting storage config {}", config.getConfigUUID(), e);
+      }
+    }
   }
 
   public void handleRestoreTask() {
     Path restoreFilePath = Paths.get(AppConfigHelper.getStoragePath(), RESTORE_BACKUP_TASK_FILE);
     Path restoreCustomerTaskFilePath =
         Paths.get(AppConfigHelper.getStoragePath(), RESTORE_BACKUP_CUSTOMER_TASK_FILE);
-    if (Files.exists(restoreCustomerTaskFilePath) && Files.exists(restoreFilePath)) {
+    if (Util.restoreTaskInfoExists()) {
       finalizeRestoredYbaBackupTask();
       try {
         TaskInfo restoreTaskInfo =
@@ -724,7 +756,7 @@ public class CustomerTaskManager {
             });
   }
 
-  private boolean isTaskRetryable(CustomerTask task, TaskInfo taskInfo) {
+  public boolean isTaskRetryable(CustomerTask task, TaskInfo taskInfo) {
     return commissioner.isTaskRetryable(
         taskInfo,
         tf -> {
@@ -748,9 +780,7 @@ public class CustomerTaskManager {
           if (!optional.isPresent()) {
             return false;
           }
-          return tf.getUuid().equals(optional.get().getUniverseDetails().updatingTaskUUID)
-              || tf.getUuid()
-                  .equals(optional.get().getUniverseDetails().placementModificationTaskUuid);
+          return optional.get().getUniverseDetails().isOwnedByTask(tf.getUuid());
         });
   }
 
@@ -793,8 +823,7 @@ public class CustomerTaskManager {
       }
     } else if (taskParams instanceof UniverseTaskParams) {
       Universe universe = Universe.getOrBadRequest(targetUUID);
-      if (!retriedTaskUuid.equals(universe.getUniverseDetails().updatingTaskUUID)
-          && !retriedTaskUuid.equals(universe.getUniverseDetails().placementModificationTaskUuid)) {
+      if (!universe.getUniverseDetails().isOwnedByTask(retriedTaskUuid)) {
         return String.format("Invalid task state: Task %s cannot be retried", retriedTaskUuid);
       }
       CommonUtils.maybeGetUserFromContext()
@@ -845,6 +874,12 @@ public class CustomerTaskManager {
 
   public CustomerTask rollbackCustomerTask(UUID customerUUID, UUID taskUUID) {
     CustomerTask customerTask = CustomerTask.getOrBadRequest(customerUUID, taskUUID);
+    // The operator reconciles its universes to the CR spec, so a user rollback would just be
+    // re-applied.
+    if (commissioner.isRollbackBlockedByOperator(customerTask)) {
+      throw new PlatformServiceException(
+          FORBIDDEN, ResourceOperatorOwned.CONTROLLED_BY_OPERATOR_MESSAGE);
+    }
     Customer customer = Customer.getOrBadRequest(customerUUID);
     TaskInfo taskInfo = customerTask.getTaskInfo();
     JsonNode oldTaskParams = commissioner.getTaskParams(taskUUID);
@@ -930,6 +965,7 @@ public class CustomerTaskManager {
         taskParams = Json.fromJson(oldTaskParams, UniverseDefinitionTaskParams.class);
         break;
       case ResizeNode:
+      case RollbackResizeNode:
         taskParams = Json.fromJson(oldTaskParams, ResizeNodeParams.class);
         break;
       case DestroyKubernetesUniverse:
@@ -1043,6 +1079,7 @@ public class CustomerTaskManager {
                 "Cannot retry modifying query logging task as YSQL major upgrade is in progress.");
           }
         }
+        break;
       case ModifyMetricsExportConfig:
         taskParams = Json.fromJson(oldTaskParams, MetricsExportConfigParams.class);
         break;
@@ -1051,6 +1088,7 @@ public class CustomerTaskManager {
         taskParams = Json.fromJson(oldTaskParams, ExportTelemetryConfigParams.class);
         break;
       case AddNodeToUniverse:
+      case RollbackAddNodeToUniverse:
       case RemoveNodeFromUniverse:
       case DeleteNodeFromUniverse:
       case ReleaseInstanceFromUniverse:

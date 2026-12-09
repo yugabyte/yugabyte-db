@@ -1,4 +1,6 @@
 -- This file tests the YB CBO base scans cost model in colocated tables.
+-- TODO(#35145): these are costing-code tests, not cost model tests; move
+-- them to yb.orig.planner_costing_sanity.
 CREATE DATABASE base_scans_cost_model WITH COLOCATION = TRUE;
 \c base_scans_cost_model
 SET yb_enable_base_scans_cost_model = ON;
@@ -45,9 +47,9 @@ ANALYZE test_20892;
 set yb_fetch_row_limit = 1024;
 set yb_fetch_size_limit = '1MB';
 explain (analyze, costs off, summary off, timing off) SELECT 0 FROM test_20892;
-                    QUERY PLAN                    
---------------------------------------------------
- Seq Scan on test_20892 (actual rows=100 loops=1)
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Seq Scan on test_20892 (actual rows=100.00 loops=1)
 (1 row)
 
 SELECT count(*) FROM test_20892;
@@ -67,9 +69,9 @@ Colocation: true
 set yb_fetch_row_limit = 100;
 set yb_fetch_size_limit = '10kB';
 explain (analyze, costs off, summary off, timing off) SELECT 0 FROM test_20892;
-                    QUERY PLAN                    
---------------------------------------------------
- Seq Scan on test_20892 (actual rows=100 loops=1)
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Seq Scan on test_20892 (actual rows=100.00 loops=1)
 (1 row)
 
 SELECT count(*) FROM test_20892;

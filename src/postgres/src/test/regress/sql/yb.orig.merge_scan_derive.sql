@@ -81,6 +81,7 @@ SPLIT AT VALUES (
     (2, 2, 2),
     (2, 2, 2, 2),
     (3));
+ANALYZE r5n;
 
 -- No limit
 -- TODO(#29078): this likely should use merge scan.
@@ -123,6 +124,7 @@ SPLIT AT VALUES (
     (2, 2, 2),
     (2, 2, 2, 2),
     (3));
+ANALYZE r5n;
 
 -- Expression in sort, so not derived
 -- Merge scan should not be used.
@@ -143,14 +145,14 @@ SPLIT AT VALUES (
 -- Following queries send various numbers of requests/scan various number of
 -- rows due to non-deterministic order of equal rows in merge sort.  Hide their
 -- DIST.
-\set explain 'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF)'
+\set explain 'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)'
 
 -- Derived with multiple stream keys
 \set query ':P :Q SELECT r3, r4, n, r1 FROM r5n WHERE r1 IN (0, 1, 2) ORDER BY r3, r4, n LIMIT 5;'
 \i :run_query
 
 -- (Reset the explain change)
-\set explain 'EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF)'
+\set explain 'EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)'
 
 -- (Drop this index)
 DROP INDEX r5n_r1_expr_r3_r4_idx;
@@ -165,6 +167,7 @@ SPLIT AT VALUES (
     (2, 2),
     (2, 2, 2),
     (3));
+ANALYZE parent;
 
 -- Parent
 \set query ':P :Q SELECT r2, r3, n FROM parent ORDER BY r2, r3, n LIMIT 5;'
@@ -192,6 +195,7 @@ SPLIT AT VALUES (
     (2, 2, 2),
     (2, 2, 2, 2),
     (3));
+ANALYZE r5n;
 CREATE INDEX NONCONCURRENTLY ON parent ((yb_hash_code(r2, r3) % 3) ASC, r2, r3)
 SPLIT AT VALUES (
     (1),
@@ -199,6 +203,7 @@ SPLIT AT VALUES (
     (2, 2),
     (2, 2, 2),
     (3));
+ANALYZE parent;
 
 -- Derive from r5n
 \set query ':P :Q SELECT r5n.r2, r5n.r3, parent.r3, r5n.n, parent.n FROM parent JOIN r5n ON r5n.r3 = parent.r3 ORDER BY r5n.r2 LIMIT 5;'

@@ -18,6 +18,7 @@ You can use the following [YB-TServer flags](../../../../reference/configuration
 
 - [ysql_yb_default_replica_identity](../../../../reference/configuration/yb-tserver/#ysql-yb-default-replica-identity)
 - [cdcsdk_enable_dynamic_table_support](../../../../reference/configuration/yb-tserver/#cdcsdk-enable-dynamic-table-support)
+- [cdc_skip_unqualified_tables_for_polling](../../../../reference/configuration/yb-tserver/#cdc-skip-unqualified-tables-for-polling)
 - [cdcsdk_publication_list_refresh_interval_secs](../../../../reference/configuration/yb-tserver/#cdcsdk-publication-list-refresh-interval-secs)
 - [cdcsdk_max_consistent_records](../../../../reference/configuration/yb-tserver/#cdcsdk-max-consistent-records)
 - [cdcsdk_vwal_getchanges_resp_max_size_bytes](../../../../reference/configuration/yb-tserver/#cdcsdk-vwal-getchanges-resp-max-size-bytes)
@@ -30,6 +31,8 @@ CDC retains resources (such as WAL segments) that contain information related to
 Retaining resources has an impact on the system. Clients are expected to consume these transactions within configurable duration limits. Resources will be released if the duration exceeds these configured limits.
 
 Use the [cdc_intent_retention_ms](../../../../reference/configuration/yb-tserver/#cdc-intent-retention-ms) and [cdc_wal_retention_time_secs](../../../../reference/configuration/yb-tserver/#cdc-wal-retention-time-secs) flags to control the duration for which resources are retained.
+
+`cdc_intent_retention_ms` must be no larger than `cdc_wal_retention_time_secs * 1000`. Equal values are valid, and the defaults (8 hours) are equal. When you change the flags at runtime, set them in an order that keeps intent retention no larger than WAL retention: to increase retention, raise `cdc_wal_retention_time_secs` first; to decrease it, lower `cdc_intent_retention_ms` first. A runtime change that violates the constraint is rejected, and the running process is not affected. A YB-Master or YB-TServer doesn't start when its own flags violate this constraint, and the log reports `Must be no larger than cdc_wal_retention_time_secs * 1000` or `Must be at least cdc_intent_retention_ms (in seconds)`, depending on which flag is out of range.
 
 Resources are retained for each tablet of a table that is part of a database whose changes are being consumed using a replication slot. This includes those tables that may not be currently part of the publication specification.
 

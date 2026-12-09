@@ -171,6 +171,7 @@ These are the wait events introduced by YugabyteDB. Some of the following [wait 
 | MVCC_WaitForSafeTime | WaitOnCondition | Tablet ID | A read/write RPC is waiting for the safe time to be at least the desired read-time. |
 | LockedBatchEntry_Lock | WaitOnCondition | Tablet ID | A read/write RPC is waiting for a DocDB row-level lock. |
 | BackfillIndex_WaitForAFreeSlot | WaitOnCondition | Tablet ID | A backfill index RPC is waiting for a slot to open if there are too many backfill requests at the same time. |
+| BackfillIndex_WaitToBackfillTablet | WaitOnCondition | Tablet ID | Waiting for an index backfill chunk to be processed. <br> Supported in v2026.1.2 or later. |
 | CreatingNewTablet | DiskIO | Tablet ID | The CreateTablet RPC is creating a new tablet, this may involve writing metadata files, causing I/O wait. |
 | SaveRaftGroupMetadataToDisk | DiskIO | Tablet ID | The Raft/tablet metadata is being written to disk, generally during snapshot or restore operations. |
 | TransactionStatusCache_DoGetCommitData | RPCWait | Tablet ID | An RPC needs to look up the commit status of a particular transaction. |
@@ -179,6 +180,8 @@ These are the wait events introduced by YugabyteDB. Some of the following [wait 
 | DumpRunningRpc_WaitOnReactor | WaitOnCondition | Tablet ID | DumpRunningRpcs is waiting on reactor threads. |
 | ConflictResolution_ResolveConficts | RPCWait | Tablet ID | A read/write RPC is waiting to identify conflicting transactions. |
 | ConflictResolution_WaitOnConflictingTxns | WaitOnCondition | Tablet ID | A read/write RPC is waiting for conflicting transactions to complete. |
+| ObjectLock_WaitInQueue | Lock | | An object (table) lock request is waiting in the YB-TServer's object lock wait queue for conflicting locks to be released. Object lock waits are not reported as `LockedBatchEntry_Lock`, which is for DocDB row-level locks. In earlier versions, they were not reported as lock waits: YSQL sampled the waiting backend as `OnCpu_Active`. |
+| ObjectLock_WaitOnMaster | Lock | | A global object (table) lock request, such as a DDL's, is waiting on YB-Master, which acquires the lock on all YB-TServers. This includes waiting for conflicting locks to be released. |
 | WaitForReadTime | WaitOnCondition | Tablet ID | A read/write RPC is waiting for the current time to catch up to [read time](../../../architecture/transactions/single-row-transactions/#safe-timestamp-assignment-for-a-read-request). |
 | XCluster_WaitingForGetChanges | RPCWait | Target Tablet ID | An xCluster poller on the target universe is waiting for changes from the source universe. |
 | RemoteBootstrap_StartRemoteSession | RPCWait | Tablet ID | A remote bootstrap client is waiting for a remote session to be started on the remote bootstrap server. |
@@ -197,6 +200,7 @@ These are the wait events introduced by YugabyteDB. Some of the following [wait 
 | WAL_Append | DiskIO | Tablet ID | A write RPC is persisting WAL edits. |
 | WAL_Sync | DiskIO | Tablet ID | A write RPC is synchronizing WAL edits. |
 | Raft_WaitingForReplication | RPCWait | Tablet ID | A write RPC is waiting for Raft replication. |
+| Raft_WaitingForPipelinedReplication | RPCWait | Tablet ID | A WaitForAsyncWrite RPC is waiting for a pipelined write to be Raft replicated. <br> Supported in v2026.1.2 or later. |
 | Raft_ApplyingEdits | WaitOnCondition/CPU | Tablet ID | A write RPC is applying Raft edits locally. |
 | ConsensusMeta_Flush | DiskIO | Tablet ID | ConsensusMetadata is flushed, for example, during Raft term, configuration change, remote bootstrap, and so on. |
 | ReplicaState_TakeUpdateLock | WaitOnCondition | Tablet ID | A write/alter RPC needs to wait for the ReplicaState lock to replicate a batch of writes through Raft. |
@@ -241,12 +245,13 @@ These are the wait events introduced by YugabyteDB. Some of the following [wait 
 | :--------- | :--- | :---------- |
 | YBClient_WaitingOnDocDB | RPCWait | YB Client is waiting on DocDB to return a response. |
 | YBClient_LookingUpTablet | RPCWait | YB Client is looking up tablet information from the master. |
+| YBClient_WaitingForPipelinedWrites | RPCWait | YB Client is waiting for its pipelined writes to be Raft replicated before it can commit the transaction. <br> Supported in v2026.1.2 or later. |
 
 ## Limitations
 
 Note that the following limitations are subject to change.
 
-- ASH is available per node and is not aggregated across the cluster.
+- ASH is available per node and is not aggregated across the cluster. To query ASH samples across every live YB-TServer, see [Cluster-wide database views](../../../explore/observability/cluster-wide-db-views/) (`gv$yb_active_session_history`).
 - ASH is not available for [YB-Master](../../../architecture/yb-master/) processes.
 - ASH is available for queries and a few background activities like compaction and flushes. ASH support for other background activities will be added in future releases.
 

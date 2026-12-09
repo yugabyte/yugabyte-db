@@ -88,6 +88,7 @@ import com.yugabyte.yw.models.XClusterConfig;
 import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.configs.data.CustomerConfigData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageAzureData;
+import com.yugabyte.yw.models.configs.data.CustomerConfigStorageData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageGCSData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageNFSData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageS3Data;
@@ -740,14 +741,33 @@ public class OperatorUtils {
 
   public boolean checkIfDeviceInfoChanged(
       Cluster curCluster, UserIntent newIntent, YBUniverse ybUniverse) {
-    if (ybUniverse.getSpec().getTserverVolume() != null
-        || ybUniverse.getSpec().getMasterVolume() != null) {
+    // The read replica's volume comes from spec.readReplica.tserverVolume, which is independent of
+    // the primary's spec.tserverVolume / spec.masterVolume / spec.deviceInfo.
+    boolean usesVolumeFields;
+    boolean hasTserverPerAZ;
+    boolean hasMasterPerAZ;
+    if (curCluster.clusterType == ClusterType.ASYNC) {
+      ReadReplica readReplica = ybUniverse.getSpec().getReadReplica();
+      usesVolumeFields = readReplica.getTserverVolume() != null;
+      hasTserverPerAZ = usesVolumeFields && readReplica.getTserverVolume().getPerAZ() != null;
+      hasMasterPerAZ = false;
+    } else {
+      usesVolumeFields =
+          ybUniverse.getSpec().getTserverVolume() != null
+              || ybUniverse.getSpec().getMasterVolume() != null;
+      hasTserverPerAZ =
+          ybUniverse.getSpec().getTserverVolume() != null
+              && ybUniverse.getSpec().getTserverVolume().getPerAZ() != null;
+      hasMasterPerAZ =
+          ybUniverse.getSpec().getMasterVolume() != null
+              && ybUniverse.getSpec().getMasterVolume().getPerAZ() != null;
+    }
+    if (usesVolumeFields) {
       UserIntent newIntentClone = newIntent.clone();
       AtomicBoolean deviceInfoChanged = new AtomicBoolean(false);
       // If new userIntent does not contain perAZ overrides for tserver, first assign old
       // userIntentOverrides
-      if (!(ybUniverse.getSpec().getTserverVolume() != null
-          && ybUniverse.getSpec().getTserverVolume().getPerAZ() != null)) {
+      if (!hasTserverPerAZ) {
         newIntentClone.updateAZVolumeOverrides(
             curCluster.userIntent,
             curCluster.placementInfo.getAllAZUUIDs(),
@@ -756,9 +776,7 @@ public class OperatorUtils {
       }
       // If new userIntent does not contain perAZ overrides for master, first assign old
       // userIntentOverrides
-      if (curCluster.clusterType != ClusterType.ASYNC
-          && !(ybUniverse.getSpec().getMasterVolume() != null
-              && ybUniverse.getSpec().getMasterVolume().getPerAZ() != null)) {
+      if (curCluster.clusterType != ClusterType.ASYNC && !hasMasterPerAZ) {
         newIntentClone.updateAZVolumeOverrides(
             curCluster.userIntent,
             curCluster.placementInfo.getAllAZUUIDs(),
@@ -771,9 +789,9 @@ public class OperatorUtils {
           .forEach(
               azUUID -> {
                 DeviceInfo tsDeviceInfo =
-                    curCluster.userIntent.getDeviceInfoForAz(azUUID, ServerType.TSERVER);
+                    curCluster.userIntent.evaluateDeviceInfoForAz(azUUID, ServerType.TSERVER);
                 DeviceInfo newTsDeviceInfo =
-                    newIntentClone.getDeviceInfoForAz(azUUID, ServerType.TSERVER);
+                    newIntentClone.evaluateDeviceInfoForAz(azUUID, ServerType.TSERVER);
                 log.debug(
                     "Comparing tserver device info for AZ {}: old {}, new {}",
                     azUUID,
@@ -784,9 +802,9 @@ public class OperatorUtils {
 
                 if (curCluster.clusterType != ClusterType.ASYNC) {
                   DeviceInfo masterDeviceInfo =
-                      curCluster.userIntent.getDeviceInfoForAz(azUUID, ServerType.MASTER);
+                      curCluster.userIntent.evaluateDeviceInfoForAz(azUUID, ServerType.MASTER);
                   DeviceInfo newMasterDeviceInfo =
-                      newIntentClone.getDeviceInfoForAz(azUUID, ServerType.MASTER);
+                      newIntentClone.evaluateDeviceInfoForAz(azUUID, ServerType.MASTER);
                   log.debug(
                       "Comparing master device info for AZ {}: old {}, new {}",
                       azUUID,
@@ -800,15 +818,17 @@ public class OperatorUtils {
       return deviceInfoChanged.get();
     } else {
       // volumeSize is an Integer: compare by value, not by reference.
+      UUID providerUUID = curCluster.userIntent.maybeGetSingleProviderUUID().get();
       boolean tserverSizeChanged =
           !Objects.equals(
-              curCluster.userIntent.deviceInfo.volumeSize, newIntent.deviceInfo.volumeSize);
+              curCluster.userIntent.getBaseDeviceInfo(providerUUID).volumeSize,
+              newIntent.getBaseDeviceInfo(providerUUID).volumeSize);
       boolean masterSizeChanged = false;
       if (curCluster.clusterType != ClusterType.ASYNC) {
         masterSizeChanged =
             !Objects.equals(
-                curCluster.userIntent.masterDeviceInfo.volumeSize,
-                newIntent.masterDeviceInfo.volumeSize);
+                curCluster.userIntent.getBaseDeviceInfo(providerUUID, ServerType.MASTER).volumeSize,
+                newIntent.getBaseDeviceInfo(providerUUID, ServerType.MASTER).volumeSize);
       }
       return tserverSizeChanged || masterSizeChanged;
     }
@@ -885,6 +905,14 @@ public class OperatorUtils {
                       pPFlags.value.put(ServerType.MASTER, e.getValue().getMasterGFlags());
                     }
                     azOverridesMap.put(oAz.get().getUuid(), pPFlags);
+                  } else {
+                    log.warn(
+                        "Ignoring gFlags.perAZ entry '{}' of YBUniverse {}/{}: no active"
+                            + " availability zone with that code in provider {}",
+                        e.getKey(),
+                        ybUniverse.getMetadata().getNamespace(),
+                        ybUniverse.getMetadata().getName(),
+                        provider.getName());
                   }
                 });
         specificGFlags.setPerAZ(azOverridesMap);
@@ -2669,6 +2697,7 @@ public class OperatorUtils {
         default:
           throw new Exception(String.format("Unsupported storage config type: %s", cfg.getName()));
       }
+      specData.setIMMUTABLE_STORAGE(((CustomerConfigStorageData) data).immutableStorage);
       spec.setData(specData);
       storageConfig.setSpec(spec);
       StorageConfigStatus status = new StorageConfigStatus();
@@ -3225,6 +3254,8 @@ public class OperatorUtils {
           universe.getUniverseDetails().getPrimaryCluster().userIntent.enableNodeToNodeEncrypt);
       spec.setEnableClientToNodeEncrypt(
           universe.getUniverseDetails().getPrimaryCluster().userIntent.enableClientToNodeEncrypt);
+      spec.setUseNodeToNodeClientCerts(
+          universe.getUniverseDetails().getPrimaryCluster().userIntent.useNodeToNodeClientCerts);
       spec.setYbSoftwareVersion(
           universe.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion);
       spec.setProviderName(providerName);

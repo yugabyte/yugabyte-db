@@ -3,6 +3,7 @@
 package com.yugabyte.yw.controllers;
 
 import static play.mvc.Http.Status.FORBIDDEN;
+import static play.mvc.Http.Status.UNAUTHORIZED;
 
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
@@ -11,16 +12,18 @@ import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
 import com.typesafe.config.Config;
 import com.yugabyte.yw.common.PlatformServiceException;
-import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.RuntimeConfigCache;
+import com.yugabyte.yw.common.rbac.RoleBindingUtil;
 import com.yugabyte.yw.common.user.UserService;
 import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.NodeAgent;
 import com.yugabyte.yw.models.Users;
 import com.yugabyte.yw.models.extended.UserWithFeatures;
 import com.yugabyte.yw.models.rbac.Role;
 import com.yugabyte.yw.models.rbac.RoleBinding;
+import com.yugabyte.yw.rbac.handlers.RequestPaths;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
@@ -79,13 +82,15 @@ public class TokenAuthenticator extends Action.Simple {
 
   public static final TypedKey<UserWithFeatures> USER = TypedKey.create("user");
 
-  private static final Set<TypedKey<?>> AUTH_KEYS =
+  // Node agent token claims. Removed before authenticating a request, since a caller that this
+  // authenticator does not wrap (for example /register) can leave them on the worker thread.
+  private static final Set<TypedKey<?>> JWT_KEYS =
       ImmutableSet.of(
-          CUSTOMER,
-          USER,
-          JWTVerifier.CLIENT_ID_CLAIM,
-          JWTVerifier.USER_ID_CLAIM,
-          JWTVerifier.CLIENT_TYPE_CLAIM);
+          JWTVerifier.CLIENT_ID_CLAIM, JWTVerifier.USER_ID_CLAIM, JWTVerifier.CLIENT_TYPE_CLAIM);
+
+  // Removed after every request. RequestContext is a ThreadLocal on a reused worker thread.
+  static final Set<TypedKey<?>> AUTH_KEYS =
+      ImmutableSet.<TypedKey<?>>builder().add(CUSTOMER, USER).addAll(JWT_KEYS).build();
 
   private final Config config;
 
@@ -98,6 +103,8 @@ public class TokenAuthenticator extends Action.Simple {
   private final RuntimeConfigCache runtimeConfigCache;
 
   private final JWTVerifier jwtVerifier;
+
+  private final RoleBindingUtil roleBindingUtil;
 
   private final LoadingCache<String, Optional<UUID>> authTokenCache =
       CacheBuilder.newBuilder()
@@ -130,16 +137,22 @@ public class TokenAuthenticator extends Action.Simple {
       UserService userService,
       RuntimeConfGetter confGetter,
       RuntimeConfigCache runtimeConfigCache,
-      JWTVerifier jwtVerifier) {
+      JWTVerifier jwtVerifier,
+      RoleBindingUtil roleBindingUtil) {
     this.config = config;
     this.sessionStore = sessionStore;
     this.userService = userService;
     this.confGetter = confGetter;
     this.runtimeConfigCache = runtimeConfigCache;
     this.jwtVerifier = jwtVerifier;
+    this.roleBindingUtil = roleBindingUtil;
   }
 
   public Users getCurrentAuthenticatedUser(Http.Request request) {
+    // Drop node agent claims that a caller not wrapped in this authenticator (for example
+    // /register) may have left on this worker thread, so that they are not attributed to this
+    // request. verify sets them again for a verified node agent token.
+    RequestContext.clean(JWT_KEYS);
     String token;
     Users user = null;
     boolean useOAuth = confGetter.getGlobalConf(GlobalConfKeys.useOauth);
@@ -166,10 +179,15 @@ public class TokenAuthenticator extends Action.Simple {
         // Defaulting to regular flow to support dual login.
         token = fetchToken(request, false /* isApiToken */);
         user = authWithToken(token, false);
+        // Mirrors LoginHandler: only a local-account SuperAdmin may hold a session while local
+        // login is restricted. Ordered cheapest-first so the role-binding lookup, which costs
+        // several uncached queries, runs only when the flag and the account type both require it.
         if (user != null
-            && !user.getRole().equals(Users.Role.SuperAdmin)
-            && !allowLocalLoginWithSso) {
-          user = null; // We want to only allow SuperAdmins access.
+            && !allowLocalLoginWithSso
+            && !(RoleBindingUtil.isLocalAccount(user) && roleBindingUtil.isSuperAdmin(user))) {
+          // Nulling rather than throwing lets the request reach the API-token branch below -- but
+          // only when no PLAY_SESSION cookie is present, which line 179 enforces.
+          user = null;
         }
       }
     } else {
@@ -181,12 +199,38 @@ public class TokenAuthenticator extends Action.Simple {
       if (token == null) {
         UUID userUuid = jwtVerifier.verify(request, API_JWT_HEADER);
         if (userUuid != null) {
-          user = Users.getOrBadRequest(userUuid);
+          user = authorizeNodeAgentRequest(request, userUuid);
         }
       } else {
         user = authWithToken(token, true);
       }
     }
+    return user;
+  }
+
+  // A verified node agent token names a user, but the token is signed with a key held on the DB
+  // node. The user must be in the signing agent's customer. While
+  // yb.node_agent.restrict_jwt_routes is on, the request is also limited to that agent's own
+  // endpoints; when it is off, the token can call any API as its user.
+  private Users authorizeNodeAgentRequest(Http.Request request, UUID userUuid) {
+    UUID nodeAgentUuid = RequestContext.get(JWTVerifier.CLIENT_ID_CLAIM);
+    NodeAgent nodeAgent =
+        NodeAgent.maybeGet(nodeAgentUuid)
+            .orElseThrow(() -> new PlatformServiceException(UNAUTHORIZED, "Invalid token"));
+    if (confGetter.getGlobalConf(GlobalConfKeys.nodeAgentRestrictJwtRoutes)) {
+      NodeAgentJwtAuthorizer.authorize(request, nodeAgent);
+    }
+    Users user = Users.get(userUuid);
+    if (user == null || !nodeAgent.getCustomerUuid().equals(user.getCustomerUUID())) {
+      log.warn("Rejected node agent {} token for user {}", nodeAgentUuid, userUuid);
+      throw new PlatformServiceException(FORBIDDEN, "Forbidden");
+    }
+    log.info(
+        "Node agent {} token request {} {} as user {}",
+        nodeAgentUuid,
+        request.method(),
+        request.path(),
+        userUuid);
     return user;
   }
 
@@ -200,22 +244,24 @@ public class TokenAuthenticator extends Action.Simple {
       String endPoint = "";
       String path = request.path();
       String requestType = request.method();
-      Pattern pattern = Pattern.compile(".*/customers/([a-zA-Z0-9-]+)(/.*)?");
+      // find() returns the first match, which is the route's own ":cUUID".
+      Pattern pattern = Pattern.compile("/customers/([^/]+)(/.*)?");
       Matcher matcher = pattern.matcher(path);
       UUID custUUID = null;
 
       // Allow for disabling authentication on proxy endpoint so that
       // Prometheus can scrape database nodes.
-      if (Pattern.matches(
-              String.format(
-                  "^.*/universes/%s/proxy/%s/(.*)$", Util.PATTERN_FOR_UUID, Util.PATTERN_FOR_HOST),
-              path)
+      if (RequestPaths.isMetricsProxy(path)
           && !config.getBoolean("yb.security.enable_auth_for_proxy_metrics")) {
         return delegate.call(request);
       }
 
       if (matcher.find()) {
-        custUUID = UUID.fromString(matcher.group(1));
+        custUUID = RequestPaths.parseUuid(matcher.group(1));
+        if (custUUID == null) {
+          return CompletableFuture.completedFuture(
+              Results.unauthorized("Unable To Authenticate User"));
+        }
         endPoint = ((endPoint = matcher.group(2)) != null) ? endPoint : "";
       }
       Customer cust;

@@ -52,7 +52,16 @@ CREATE TEMP TABLE mytemp(a int unique);
 SELECT yb_index_check('mytemp_a_key'::regclass::oid);
 
 -- Non index relation oid
-SELECT yb_index_check('abcd'::regclass::oid);
+-- Mask the OID: it is allocated at run time and is not stable across runs.
+DO $$
+BEGIN
+    PERFORM yb_index_check('abcd'::regclass::oid);
+EXCEPTION WHEN undefined_object THEN
+    RAISE NOTICE '%', regexp_replace(SQLERRM, '\d+', 'N');
+END $$;
+
+-- Nonexistent relation oid
+SELECT yb_index_check(999999999);
 
 -- Types without equality operator
 CREATE TABLE json_table (a TEXT, b JSON, c INT);
@@ -417,3 +426,15 @@ RESET ROLE;
 SELECT yb_index_check('rls_part_body_idx'::regclass::oid, true);
 DROP TABLE rls_part;
 DROP ROLE rls_part_user;
+
+-- In multi-snapshot mode, yb_index_check() takes a new snapshot for each batch,
+-- which parallel mode does not allow, so the function is PARALLEL UNSAFE: with
+-- debug_parallel_query on, the plan has no Gather and the check succeeds.
+CREATE TABLE idxcheck_parallel (k int PRIMARY KEY, v int);
+CREATE INDEX idxcheck_parallel_v_idx ON idxcheck_parallel (v);
+INSERT INTO idxcheck_parallel SELECT i, i FROM generate_series(1, 10) i;
+SET debug_parallel_query = on;
+EXPLAIN (COSTS OFF) SELECT yb_index_check('idxcheck_parallel_v_idx'::regclass);
+SELECT yb_index_check('idxcheck_parallel_v_idx'::regclass);
+RESET debug_parallel_query;
+DROP TABLE idxcheck_parallel;

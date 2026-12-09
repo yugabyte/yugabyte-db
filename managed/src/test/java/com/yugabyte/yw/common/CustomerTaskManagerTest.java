@@ -25,31 +25,42 @@ import com.google.inject.TypeLiteral;
 import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
+import com.yugabyte.yw.common.export.TelemetryConfig;
 import com.yugabyte.yw.common.rollback.TaskRollbackComputer;
 import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.forms.AZUpgradeState;
 import com.yugabyte.yw.forms.AZUpgradeStatus;
 import com.yugabyte.yw.forms.DrConfigTaskParams;
+import com.yugabyte.yw.forms.ExportTelemetryConfigParams;
 import com.yugabyte.yw.forms.ITaskParams;
+import com.yugabyte.yw.forms.QueryLogConfigParams;
+import com.yugabyte.yw.forms.ResizeNodeParams;
 import com.yugabyte.yw.forms.SoftwareUpgradeParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.PrevYBSoftwareConfig;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.SoftwareUpgradeState;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeOption;
+import com.yugabyte.yw.models.ContinuousBackupConfig;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.ScheduleTask;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.XClusterConfig;
+import com.yugabyte.yw.models.configs.CustomerConfig;
+import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.YBAError;
 import com.yugabyte.yw.models.helpers.YBAError.Code;
+import com.yugabyte.yw.models.helpers.exporters.query.QueryLogConfig;
+import com.yugabyte.yw.models.helpers.exporters.query.UniverseQueryLogsExporterConfig;
+import com.yugabyte.yw.models.helpers.telemetry.ExportType;
 import io.ebean.DB;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
@@ -73,6 +84,9 @@ public class CustomerTaskManagerTest extends FakeDBApplication {
   Universe universe;
   CustomerTaskManager taskManager;
   YBClientApi mockClient;
+
+  // Shared exporter uuid so a retried config can be matched back to what was persisted.
+  private static final UUID TELEMETRY_EXPORTER_UUID = UUID.randomUUID();
 
   private CustomerTask createTask(
       CustomerTask.TargetType targetType, UUID targetUUID, CustomerTask.TaskType taskType) {
@@ -331,6 +345,126 @@ public class CustomerTaskManagerTest extends FakeDBApplication {
     }
   }
 
+  // The switch in retryCustomerTask is the only place a typed params object is rebuilt from the
+  // persisted JSON, and a wrong case still submits a task - just one configured from another task
+  // type's params - so assert the type and that the config survives the round trip.
+  @Test
+  public void testRetryConfigureExportTelemetryConfigSubmitsTelemetryParams() {
+    for (TaskType taskType :
+        List.of(
+            TaskType.ConfigureExportTelemetryConfig,
+            TaskType.KubernetesConfigureExportTelemetryConfig)) {
+      Universe target =
+          taskType == TaskType.KubernetesConfigureExportTelemetryConfig
+              ? createKubernetesUniverse("k8s-telemetry-" + UUID.randomUUID())
+              : ModelFactory.createUniverse("telemetry-" + UUID.randomUUID(), customer.getId());
+      JsonNode taskParams = exportTelemetryConfigTaskParams(target);
+      UUID failedTaskUUID =
+          createFailedUniverseTask(
+                  target,
+                  taskType,
+                  CustomerTask.TaskType.ConfigureExportTelemetryConfig,
+                  taskParams)
+              .getTaskUUID();
+      markUniverseUpdatingTask(target, failedTaskUUID);
+      UUID retryTaskUUID = UUID.randomUUID();
+      persistTaskInfoPlaceholder(retryTaskUUID, taskType);
+      when(mockCommissioner.getTaskParams(failedTaskUUID)).thenReturn(taskParams);
+      when(mockCommissioner.submit(eq(taskType), any())).thenReturn(retryTaskUUID);
+
+      CustomerTask retryTask = taskManager.retryCustomerTask(customer.getUuid(), failedTaskUUID);
+
+      ArgumentCaptor<ITaskParams> paramsCaptor = ArgumentCaptor.forClass(ITaskParams.class);
+      verify(mockCommissioner).submit(eq(taskType), paramsCaptor.capture());
+      assertTrue(
+          taskType + " must be retried with ExportTelemetryConfigParams",
+          paramsCaptor.getValue() instanceof ExportTelemetryConfigParams);
+      ExportTelemetryConfigParams retried = (ExportTelemetryConfigParams) paramsCaptor.getValue();
+      assertNotNull(retried.getQueryLogConfig());
+      assertEquals(
+          TELEMETRY_EXPORTER_UUID,
+          retried.getQueryLogConfig().getUniverseLogsExporterConfig().get(0).getExporterUuid());
+      // modifiedExportTypes drives which sections the retried task reconfigures; losing it turns
+      // the retry into a no-op.
+      assertEquals(List.of(ExportType.QUERY_LOGS), retried.getModifiedExportTypes());
+      assertEquals(failedTaskUUID, retried.getPreviousTaskUUID());
+      assertEquals(retryTaskUUID, retryTask.getTaskUUID());
+    }
+  }
+
+  // Regression: the ModifyQueryLoggingConfig case fell through into ModifyMetricsExportConfig, so
+  // the retry discarded the QueryLogConfigParams it had just parsed and submitted the task with
+  // MetricsExportConfigParams instead.
+  @Test
+  public void testRetryModifyQueryLoggingConfigSubmitsQueryLogParams() {
+    universe = ModelFactory.createUniverse(customer.getId());
+    JsonNode taskParams = queryLogConfigTaskParams(universe);
+    UUID failedTaskUUID =
+        createFailedUniverseTask(
+                universe,
+                TaskType.ModifyQueryLoggingConfig,
+                CustomerTask.TaskType.ModifyQueryLoggingConfig,
+                taskParams)
+            .getTaskUUID();
+    markUniverseUpdatingTask(universe, failedTaskUUID);
+    UUID retryTaskUUID = UUID.randomUUID();
+    persistTaskInfoPlaceholder(retryTaskUUID, TaskType.ModifyQueryLoggingConfig);
+    when(mockCommissioner.getTaskParams(failedTaskUUID)).thenReturn(taskParams);
+    when(mockCommissioner.submit(eq(TaskType.ModifyQueryLoggingConfig), any()))
+        .thenReturn(retryTaskUUID);
+
+    taskManager.retryCustomerTask(customer.getUuid(), failedTaskUUID);
+
+    ArgumentCaptor<ITaskParams> paramsCaptor = ArgumentCaptor.forClass(ITaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.ModifyQueryLoggingConfig), paramsCaptor.capture());
+    assertTrue(
+        "ModifyQueryLoggingConfig must be retried with QueryLogConfigParams",
+        paramsCaptor.getValue() instanceof QueryLogConfigParams);
+    QueryLogConfigParams retried = (QueryLogConfigParams) paramsCaptor.getValue();
+    assertNotNull(retried.queryLogConfig);
+    assertEquals(
+        TELEMETRY_EXPORTER_UUID,
+        retried.queryLogConfig.getUniverseLogsExporterConfig().get(0).getExporterUuid());
+  }
+
+  private QueryLogConfig queryLogConfig() {
+    UniverseQueryLogsExporterConfig exporterConfig = new UniverseQueryLogsExporterConfig();
+    exporterConfig.setExporterUuid(TELEMETRY_EXPORTER_UUID);
+    QueryLogConfig queryLogConfig = new QueryLogConfig();
+    queryLogConfig.setExportActive(true);
+    queryLogConfig.setUniverseLogsExporterConfig(List.of(exporterConfig));
+    return queryLogConfig;
+  }
+
+  private JsonNode exportTelemetryConfigTaskParams(Universe universe) {
+    ExportTelemetryConfigParams params = new ExportTelemetryConfigParams();
+    params.setUniverseUUID(universe.getUniverseUUID());
+    params.clusters = universe.getUniverseDetails().clusters;
+    params.upgradeOption = UpgradeOption.NON_RESTART_UPGRADE;
+    params.setTelemetryConfig(TelemetryConfig.builder().queryLogConfig(queryLogConfig()).build());
+    params.setModifiedExportTypes(List.of(ExportType.QUERY_LOGS));
+    return Json.toJson(params);
+  }
+
+  private JsonNode queryLogConfigTaskParams(Universe universe) {
+    QueryLogConfigParams params = new QueryLogConfigParams();
+    params.setUniverseUUID(universe.getUniverseUUID());
+    params.clusters = universe.getUniverseDetails().clusters;
+    params.upgradeOption = UpgradeOption.ROLLING_UPGRADE;
+    params.queryLogConfig = queryLogConfig();
+    return Json.toJson(params);
+  }
+
+  /** Retry eligibility requires the failed task to still hold the universe lock. */
+  private void markUniverseUpdatingTask(Universe universe, UUID taskUUID) {
+    Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> {
+          u.getUniverseDetails().updatingTaskUUID = taskUUID;
+          u.getUniverseDetails().updateInProgress = false;
+        });
+  }
+
   @Test
   public void testUpdateUniverseSoftwareUpgradeStateSetMarksInProgressAzFailed() {
     universe = ModelFactory.createUniverse(customer.getId());
@@ -445,6 +579,50 @@ public class CustomerTaskManagerTest extends FakeDBApplication {
       assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
       assertEquals("Platform restarted.", taskInfo.getTaskError().getMessage());
     }
+  }
+
+  @Test
+  public void testDeletesStorageConfigsBeingValidated() {
+    // Created through v2: their ValidateStorageConfig task didn't survive the restart.
+    CustomerConfig validating = ModelFactory.createNfsStorageConfig(customer, "validating");
+    validating.setState(CustomerConfig.ConfigState.Validating);
+    validating.update();
+    Customer other = ModelFactory.testCustomer("other-customer");
+    CustomerConfig otherValidating = ModelFactory.createNfsStorageConfig(other, "validating");
+    otherValidating.setState(CustomerConfig.ConfigState.Validating);
+    otherValidating.update();
+    CustomerConfig active = ModelFactory.createNfsStorageConfig(customer, "active");
+    CustomerConfig queued = ModelFactory.createNfsStorageConfig(customer, "queued");
+    queued.setState(CustomerConfig.ConfigState.QueuedForDeletion);
+    queued.update();
+
+    taskManager.handleAllPendingTasks();
+
+    assertNull(CustomerConfig.get(customer.getUuid(), validating.getConfigUUID()));
+    assertNull(CustomerConfig.get(other.getUuid(), otherValidating.getConfigUUID()));
+    assertNotNull(CustomerConfig.get(customer.getUuid(), active.getConfigUUID()));
+    assertEquals(
+        CustomerConfig.ConfigState.QueuedForDeletion,
+        CustomerConfig.get(customer.getUuid(), queued.getConfigUUID()).getState());
+  }
+
+  @Test
+  public void testConfigThatFailsToDeleteKeepsTheOthers() {
+    // Created before continuous backup refused configs being validated: its foreign key keeps
+    // the config from being deleted.
+    CustomerConfig referenced = ModelFactory.createNfsStorageConfig(customer, "referenced");
+    referenced.setState(CustomerConfig.ConfigState.Validating);
+    referenced.update();
+    ContinuousBackupConfig.create(
+        referenced.getConfigUUID(), 1, com.yugabyte.yw.models.helpers.TimeUnit.HOURS, 1, "dir");
+    CustomerConfig other = ModelFactory.createNfsStorageConfig(customer, "other");
+    other.setState(CustomerConfig.ConfigState.Validating);
+    other.update();
+
+    taskManager.handleAllPendingTasks();
+
+    assertNotNull(CustomerConfig.get(customer.getUuid(), referenced.getConfigUUID()));
+    assertNull(CustomerConfig.get(customer.getUuid(), other.getConfigUUID()));
   }
 
   @Test
@@ -733,8 +911,11 @@ public class CustomerTaskManagerTest extends FakeDBApplication {
 
   @Test
   public void testRollbackEditUniverseDisabledByRuntimeFlag() {
-    // With yb.task.allow_edit_universe_rollback off (default), edit-universe rollback is rejected
-    // at the computer (second gate). Listing would already hide the button via isEnabled().
+    // With yb.task.allow_edit_universe_rollback off, edit-universe rollback is rejected at the
+    // computer (second gate). Listing would already hide the button via isEnabled().
+    mutableConfigFactory
+        .globalRuntimeConf()
+        .setValue("yb.task.allow_edit_universe_rollback", "false");
     universe = ModelFactory.createUniverse(customer.getId());
     JsonNode taskParams = editUniverseTaskParams(universe);
     CustomerTask failedTask =
@@ -894,6 +1075,126 @@ public class CustomerTaskManagerTest extends FakeDBApplication {
     assertEquals(rootTaskUUID, paramsCaptor.getValue().getOriginalTaskUUID());
   }
 
+  private JsonNode addNodeTaskParams(Universe universe) {
+    ObjectNode params = (ObjectNode) Json.toJson(universe.getUniverseDetails());
+    params.put("universeUUID", universe.getUniverseUUID().toString());
+    params.put("nodeName", universe.getNodes().iterator().next().getNodeName());
+    return params;
+  }
+
+  @Test
+  public void testRollbackAddNodeDisabledByRuntimeFlag() {
+    mutableConfigFactory.globalRuntimeConf().setValue("yb.task.allow_add_node_rollback", "false");
+    universe =
+        Universe.saveDetails(
+            ModelFactory.createUniverse(customer.getId()).getUniverseUUID(),
+            ApiUtils.mockUniverseUpdater());
+    JsonNode taskParams = addNodeTaskParams(universe);
+    CustomerTask failedTask =
+        createFailedUniverseTask(
+            universe, TaskType.AddNodeToUniverse, CustomerTask.TaskType.Add, taskParams);
+    UUID failedTaskUUID = failedTask.getTaskUUID();
+    when(mockCommissioner.canTaskRollbackDetailed(any())).thenReturn(true);
+    when(mockCommissioner.getTaskParams(failedTaskUUID)).thenReturn(taskParams);
+
+    PlatformServiceException ex =
+        assertThrows(
+            PlatformServiceException.class,
+            () -> taskManager.rollbackCustomerTask(customer.getUuid(), failedTaskUUID));
+    assertTrue(ex.getMessage().contains("not enabled"));
+    verify(mockCommissioner, times(0)).submit(any(), any());
+  }
+
+  @Test
+  public void testRollbackAddNodeSubmitsRollbackAddNodeWhenEnabled() {
+    mutableConfigFactory.globalRuntimeConf().setValue("yb.task.allow_add_node_rollback", "true");
+    universe =
+        Universe.saveDetails(
+            ModelFactory.createUniverse(customer.getId()).getUniverseUUID(),
+            ApiUtils.mockUniverseUpdater());
+    JsonNode taskParams = addNodeTaskParams(universe);
+    CustomerTask failedTask =
+        createFailedUniverseTask(
+            universe, TaskType.AddNodeToUniverse, CustomerTask.TaskType.Add, taskParams);
+    UUID failedTaskUUID = failedTask.getTaskUUID();
+    UUID rollbackTaskUUID = UUID.randomUUID();
+    persistTaskInfoPlaceholder(rollbackTaskUUID, TaskType.RollbackAddNodeToUniverse);
+    when(mockCommissioner.canTaskRollbackDetailed(any())).thenReturn(true);
+    when(mockCommissioner.getTaskParams(failedTaskUUID)).thenReturn(taskParams);
+    when(mockCommissioner.submit(eq(TaskType.RollbackAddNodeToUniverse), any()))
+        .thenReturn(rollbackTaskUUID);
+
+    CustomerTask rollbackTask =
+        taskManager.rollbackCustomerTask(customer.getUuid(), failedTaskUUID);
+
+    ArgumentCaptor<ITaskParams> paramsCaptor = ArgumentCaptor.forClass(ITaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.RollbackAddNodeToUniverse), paramsCaptor.capture());
+    assertNull(paramsCaptor.getValue().getPreviousTaskUUID());
+    assertEquals(failedTaskUUID, paramsCaptor.getValue().getOriginalTaskUUID());
+    assertEquals(CustomerTask.TaskType.RollbackAddNodeToUniverse, rollbackTask.getType());
+    assertEquals(rollbackTaskUUID, rollbackTask.getTaskUUID());
+  }
+
+  @Test
+  public void testIsXClusterTaskRetryableWithDestroyedUniverse() {
+    // A destroyed universe leaves a null source/target reference on the xCluster config. The
+    // retryability check runs for every failed xCluster task in the task list, so it must not
+    // throw for such a config.
+    UUID taskUuid = UUID.randomUUID();
+    universe =
+        Universe.saveDetails(
+            ModelFactory.createUniverse(customer.getId()).getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.updatingTaskUUID = taskUuid;
+              u.setUniverseDetails(details);
+            });
+
+    XClusterConfig sourceDestroyed = new XClusterConfig();
+    sourceDestroyed.setSourceUniverseUUID(null);
+    sourceDestroyed.setTargetUniverseUUID(universe.getUniverseUUID());
+    assertTrue(CustomerTaskManager.isXClusterTaskRetryable(taskUuid, sourceDestroyed));
+    assertFalse(CustomerTaskManager.isXClusterTaskRetryable(UUID.randomUUID(), sourceDestroyed));
+
+    XClusterConfig targetDestroyed = new XClusterConfig();
+    targetDestroyed.setSourceUniverseUUID(universe.getUniverseUUID());
+    targetDestroyed.setTargetUniverseUUID(null);
+    assertTrue(CustomerTaskManager.isXClusterTaskRetryable(taskUuid, targetDestroyed));
+
+    XClusterConfig bothDestroyed = new XClusterConfig();
+    assertFalse(CustomerTaskManager.isXClusterTaskRetryable(taskUuid, bothDestroyed));
+  }
+
+  @Test
+  public void testRollbackAddNodeCarriesRootOriginalTaskUUID() {
+    mutableConfigFactory.globalRuntimeConf().setValue("yb.task.allow_add_node_rollback", "true");
+    universe =
+        Universe.saveDetails(
+            ModelFactory.createUniverse(customer.getId()).getUniverseUUID(),
+            ApiUtils.mockUniverseUpdater());
+    UUID rootTaskUUID = UUID.randomUUID();
+    ObjectNode taskParams = (ObjectNode) addNodeTaskParams(universe);
+    taskParams.put("originalTaskUUID", rootTaskUUID.toString());
+    taskParams.put("previousTaskUUID", UUID.randomUUID().toString());
+    CustomerTask failedTask =
+        createFailedUniverseTask(
+            universe, TaskType.AddNodeToUniverse, CustomerTask.TaskType.Add, taskParams);
+    UUID failedTaskUUID = failedTask.getTaskUUID();
+    UUID rollbackTaskUUID = UUID.randomUUID();
+    persistTaskInfoPlaceholder(rollbackTaskUUID, TaskType.RollbackAddNodeToUniverse);
+    when(mockCommissioner.canTaskRollbackDetailed(any())).thenReturn(true);
+    when(mockCommissioner.getTaskParams(failedTaskUUID)).thenReturn(taskParams);
+    when(mockCommissioner.submit(eq(TaskType.RollbackAddNodeToUniverse), any()))
+        .thenReturn(rollbackTaskUUID);
+
+    taskManager.rollbackCustomerTask(customer.getUuid(), failedTaskUUID);
+
+    ArgumentCaptor<ITaskParams> paramsCaptor = ArgumentCaptor.forClass(ITaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.RollbackAddNodeToUniverse), paramsCaptor.capture());
+    assertNull(paramsCaptor.getValue().getPreviousTaskUUID());
+    assertEquals(rootTaskUUID, paramsCaptor.getValue().getOriginalTaskUUID());
+  }
+
   @Test
   public void testRollbackEditKubernetesUniverse() {
     // K8s edit is bound to EditKubernetesUniverseRollbackComputer, which submits
@@ -936,7 +1237,26 @@ public class CustomerTaskManagerTest extends FakeDBApplication {
     assertNotNull(computers.get(TaskType.SoftwareKubernetesUpgradeYB));
     assertNotNull(computers.get(TaskType.EditUniverse));
     assertNotNull(computers.get(TaskType.EditKubernetesUniverse));
+    assertNotNull(computers.get(TaskType.AddNodeToUniverse));
     assertNull(computers.get(TaskType.CreateUniverse));
+  }
+
+  @Test
+  public void testEveryRollbackableTaskTypeHasRollbackComputer() {
+    // @CanRollback is inherited from superclasses, so a subclass of a rollbackable task is also
+    // rollbackable unless it opts out. Without a computer, listing shows Rollback and submit
+    // returns 500 (PLAT-23944).
+    Injector guiceInjector = app.injector().instanceOf(Injector.class);
+    Map<TaskType, TaskRollbackComputer> computers =
+        guiceInjector.getInstance(
+            Key.get(new TypeLiteral<Map<TaskType, TaskRollbackComputer>>() {}));
+    List<TaskType> missing =
+        Arrays.stream(TaskType.values())
+            .filter(t -> t.getTaskClass() != null)
+            .filter(Commissioner::canTaskTypeRollback)
+            .filter(t -> !computers.containsKey(t))
+            .collect(Collectors.toList());
+    assertEquals(Collections.emptyList(), missing);
   }
 
   @Test
@@ -956,5 +1276,102 @@ public class CustomerTaskManagerTest extends FakeDBApplication {
             () -> taskManager.rollbackCustomerTask(customer.getUuid(), failedTaskUUID));
     assertTrue(ex.getMessage().contains("not implemented"));
     verify(mockCommissioner, times(0)).submit(any(), any());
+  }
+
+  // Builds ResizeNodeParams JSON that reuses the current universe intent so a JSON round-trip
+  // through ResizeNodeParams round-trips cleanly.
+  private JsonNode resizeNodeTaskParams(Universe universe) {
+    ResizeNodeParams params = new ResizeNodeParams();
+    params.setUniverseUUID(universe.getUniverseUUID());
+    params.clusters = universe.getUniverseDetails().clusters;
+    params.upgradeOption = UpgradeOption.ROLLING_UPGRADE;
+    return Json.toJson(params);
+  }
+
+  // Marks the universe as needing rollback by seeding state_transition_details with a simple
+  // one-field delta so requireRollbackable and getBeforeUniverseDetails both succeed.
+  private Universe markResizeNodeFailed(Universe universe) {
+    UniverseDefinitionTaskParams before =
+        Json.fromJson(
+            Json.toJson(universe.getUniverseDetails()), UniverseDefinitionTaskParams.class);
+    UniverseDefinitionTaskParams target =
+        Json.fromJson(
+            Json.toJson(universe.getUniverseDetails()), UniverseDefinitionTaskParams.class);
+    // Tweak a benign field so buildDeltaJsonTree emits a non-empty delta but does not touch
+    // dedicatedNodes (which would flip requireRollbackable).
+    target.getPrimaryCluster().userIntent.instanceType = "c4.medium";
+    JsonNode delta = DeltaEvaluator.buildDeltaJsonTree(before, target);
+    return Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> {
+          UniverseDefinitionTaskParams d = u.getUniverseDetails();
+          d.updateInProgress = false;
+          u.setUniverseDetails(d);
+          u.setStateTransitionDetails(new StateTransitionDetails(true, delta));
+        });
+  }
+
+  @Test
+  public void testRollbackResizeNodeDisabledByRuntimeFlag() {
+    // yb.task.allow_resize_node_rollback off rejects at the computer (second gate).
+    // Listing would already hide the button via isEnabled().
+    mutableConfigFactory
+        .globalRuntimeConf()
+        .setValue("yb.task.allow_resize_node_rollback", "false");
+    universe = ModelFactory.createUniverse(customer.getId());
+    universe = markResizeNodeFailed(universe);
+    JsonNode taskParams = resizeNodeTaskParams(universe);
+    CustomerTask failedTask =
+        createFailedUniverseTask(
+            universe, TaskType.ResizeNode, CustomerTask.TaskType.ResizeNode, taskParams);
+    UUID failedTaskUUID = failedTask.getTaskUUID();
+    when(mockCommissioner.canTaskRollbackDetailed(any())).thenReturn(true);
+    when(mockCommissioner.getTaskParams(failedTaskUUID)).thenReturn(taskParams);
+
+    PlatformServiceException ex =
+        assertThrows(
+            PlatformServiceException.class,
+            () -> taskManager.rollbackCustomerTask(customer.getUuid(), failedTaskUUID));
+    assertTrue(ex.getMessage().contains("not enabled"));
+    verify(mockCommissioner, times(0)).submit(any(), any());
+  }
+
+  @Test
+  public void testRollbackResizeNodeSubmitsRollbackResizeNodeWhenEnabled() {
+    mutableConfigFactory.globalRuntimeConf().setValue("yb.task.allow_resize_node_rollback", "true");
+    universe = ModelFactory.createUniverse(customer.getId());
+    universe = markResizeNodeFailed(universe);
+    JsonNode taskParams = resizeNodeTaskParams(universe);
+    CustomerTask failedTask =
+        createFailedUniverseTask(
+            universe, TaskType.ResizeNode, CustomerTask.TaskType.ResizeNode, taskParams);
+    UUID failedTaskUUID = failedTask.getTaskUUID();
+    UUID rollbackTaskUUID = UUID.randomUUID();
+    persistTaskInfoPlaceholder(rollbackTaskUUID, TaskType.RollbackResizeNode);
+    when(mockCommissioner.canTaskRollbackDetailed(any())).thenReturn(true);
+    when(mockCommissioner.getTaskParams(failedTaskUUID)).thenReturn(taskParams);
+    when(mockCommissioner.submit(eq(TaskType.RollbackResizeNode), any()))
+        .thenReturn(rollbackTaskUUID);
+
+    CustomerTask rollbackTask =
+        taskManager.rollbackCustomerTask(customer.getUuid(), failedTaskUUID);
+
+    ArgumentCaptor<ITaskParams> paramsCaptor = ArgumentCaptor.forClass(ITaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.RollbackResizeNode), paramsCaptor.capture());
+    // Fresh rollback task must not inherit ResizeNode runtimeInfo.
+    assertNull(paramsCaptor.getValue().getPreviousTaskUUID());
+    // First failure in chain: failed task is the chain root.
+    assertEquals(failedTaskUUID, paramsCaptor.getValue().getOriginalTaskUUID());
+    assertEquals(CustomerTask.TaskType.RollbackResizeNode, rollbackTask.getType());
+    assertEquals(rollbackTaskUUID, rollbackTask.getTaskUUID());
+  }
+
+  @Test
+  public void testTaskRollbackComputerRegistryBindsResizeNode() {
+    Injector guiceInjector = app.injector().instanceOf(Injector.class);
+    Map<TaskType, TaskRollbackComputer> computers =
+        guiceInjector.getInstance(
+            Key.get(new TypeLiteral<Map<TaskType, TaskRollbackComputer>>() {}));
+    assertNotNull(computers.get(TaskType.ResizeNode));
   }
 }

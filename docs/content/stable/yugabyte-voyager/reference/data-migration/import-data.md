@@ -178,15 +178,6 @@ import-data:
 ```
 
 | Comma-separated list of node's endpoint to use for parallel import of data <br>Default: Use all the nodes in the cluster. For example: "host1\:port1,host2\:port2" or "host1,host2". Note: use-public-ip flag will be ignored if this is used. |
-| --on-primary-key-conflict |
-
-```yaml{.nocopy}
-import-data:
-  on-primary-key-conflict:
-```
-
-| Action to take on primary key conflict during data import.<br> Accepted parameters: <ul><li> `ERROR` (Default): Import in this mode fails if any primary key conflict is encountered, indicating such conflicts are unexpected.</li><li>`IGNORE`: Skips rows that have an existing primary key allowing the import to continue for the remaining data.</li></ul> |
-
 | --error-policy-snapshot |
 
 ```yaml{.nocopy}
@@ -212,7 +203,7 @@ import-data:
   use-partition-root:
 ```
 
-| For partitioned tables during live migration, controls whether CDC data is imported via the root table or child partitions only: <ul><li><code>true</code> (default): Import CDC data only via the root table.</li><li><code>false</code>: Import CDC data only via child partitions.</li></ul>**Note**: Supported only for YugabyteDB target {{<release "2025.2.3.0">}} and later.<br>Default: true<br>Accepted values: true, false, yes, no, 0, 1 |
+| For partitioned tables during live migration, controls whether CDC data is imported via the root table or child partitions only: <ul><li><code>true</code> (default): Import CDC data only via the root table. Refused when the primary key is defined only on the partitions and not on the root; re-run with <code>false</code>.</li><li><code>false</code>: Import CDC data only via child partitions. Voyager reports an error when the leaf partitions have inconsistent primary keys.</li></ul>**Note**: Supported only for YugabyteDB target {{<release "2025.2.3.0">}} and later.<br>Default: true<br>Accepted values: true, false, yes, no, 0, 1 |
 
 | --cdc-partition-key |
 
@@ -221,10 +212,13 @@ import-data:
   cdc-partition-key:
 ```
 
-| Global strategy for all tables on how CDC events are partitioned across parallel channels. Supported values:
-<ul><li><code>auto</code> (default): Automatically pick `pk` or `table` per table (for example, expression unique-index tables use `table`).</li>
-<li><code>pk</code>: Partition CDC events by primary key.</li>
-<li><code>table</code>: Partition CDC events by table (all events for a table share one channel).</li></ul> |
+| Global strategy for all tables on how CDC events are partitioned across parallel channels. Strategy is one of the following:
+
+- `auto` (default): Automatically pick `pk` or `table` per table (for example, expression unique-index tables use `table`).
+- `pk`: Partition CDC events by primary key.
+- `table`: Partition CDC events by table (all events for a table share one channel).
+
+For tables with a unique index that contains a column excluded using `--exclude-column-list` in export data, `auto` uses `table`, and `pk` is rejected. |
 
 | --cdc-partition-key-overrides |
 
@@ -239,7 +233,9 @@ import-data:
 - `table`: Partition CDC events by table (all events for a table share one channel). Example: `public.orders:table`
 - `(col1,col2)`: Partition CDC events by the given column values (immutable columns), in the form `(col1,col2)`. Example: `public.payments:(customer_id,region)`
 
-Unlisted tables keep the global `--cdc-partition-key`. |
+A table whose unique index contains a column excluded using `--exclude-column-list` in export data must use `table`. A custom key can't include excluded columns.
+
+Unlisted tables keep the global `--cdc-partition-key`. For information on how to choose a strategy, see [Improve import CDC streaming performance](../../performance/#improve-import-cdc-streaming-performance). |
 
 | -e, --export-dir |
 

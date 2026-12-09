@@ -20,6 +20,7 @@
 #include <fstream>
 #include <random>
 #include <regex>
+#include <set>
 #include <string>
 #include <thread>
 #include <variant>
@@ -32,8 +33,12 @@
 
 #include <boost/algorithm/string.hpp>
 
+#include "yb/common/common_flags.h"
 #include "yb/common/version_info.h"
 #include "yb/common/ysql_operation_lease.h"
+
+#include "yb/gutil/strings/split.h"
+#include "yb/gutil/strings/strip.h"
 
 #include "yb/rpc/secure_stream.h"
 
@@ -102,6 +107,10 @@ DEFINE_test_flag(bool, pg_collation_enabled, true,
 
 DEFINE_test_flag(bool, ysql_yb_query_diagnostics_race_condition, false,
                  "If true, enables race condition testing for query diagnostics.");
+
+DEFINE_test_flag(string, ysql_pg_upgrade_dump_pid_dir, "",
+                 "If set, each ysql_dump that pg_upgrade runs creates a file named after its pid "
+                 "in this directory, then waits for a signal instead of dumping.");
 
 // Default to 5MB
 DEFINE_NON_RUNTIME_string(pg_mem_tracker_tcmalloc_gc_release_bytes, std::to_string(5 * 1024 * 1024),
@@ -221,6 +230,10 @@ DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_pg_locks_integrate_advisory_locks, kLocalPe
 DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_enable_docdb_vector_type, kExternal, false, true,
     "Enable using the DocDB Vector type from YSQL.");
 
+DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_enable_xcluster_analyze_replication, kExternal, false, true,
+    "If true, an xCluster automatic mode source records each relation it analyzes in ddl_queue so "
+    "that the target refreshes that relation's statistics.");
+
 DEFINE_RUNTIME_PG_FLAG(int32, yb_locks_min_txn_age, 1000,
     "Sets the minimum transaction age for results from pg_locks.");
 
@@ -250,6 +263,10 @@ DEFINE_RUNTIME_PG_FLAG(string, yb_xcluster_consistency_level, "database",
     "Controls the consistency level of xCluster replicated databases. Valid values are "
     "\"database\" and \"tablet\".");
 
+DEFINE_RUNTIME_PG_FLAG(bool, yb_xcluster_invalid_index_ddl_check, true,
+    "On an xCluster automatic mode source, reject DDLs whose outcome depends on an invalid "
+    "index that the target does not have.");
+
 DEFINE_RUNTIME_PG_FLAG(string, yb_test_block_index_phase, "",
     "Block the given index phase from proceeding. Valid names are indisready, build,"
     " indisvalid and finish. For testing purposes.");
@@ -278,6 +295,9 @@ DEFINE_RUNTIME_PG_PREVIEW_FLAG(bool, yb_enable_optimizer_statistics, false,
 
 DEFINE_RUNTIME_PG_PREVIEW_FLAG(bool, yb_enable_base_scans_cost_model, false,
     "Enable cost model enhancements");
+
+DEFINE_RUNTIME_PG_PREVIEW_FLAG(bool, yb_enable_ioc_do_nothing_pushdown, false,
+    "Push INSERT ... ON CONFLICT DO NOTHING conflict resolution down to DocDB.");
 
 DEFINE_RUNTIME_PG_FLAG(string, yb_enable_cbo, "legacy_mode",
     "YSQL cost-based optimizer mode. Allowed values are 'legacy_mode', 'legacy_stats_mode', "
@@ -309,8 +329,9 @@ DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_enable_pg_export_snapshot, kLocalPersisted,
     "Enables the support for synchronizing snapshots across transactions, using pg_export_snapshot "
     "and SET TRANSACTION SNAPSHOT");
 
-/* Deprecated flag */
+/* Deprecated flags */
 namespace deprecated_flag_do_not_use {
+  DECLARE_bool(ysql_enable_colocated_tables_with_tablespaces);
   DECLARE_bool(ysql_enable_pg_export_snapshot);
 }
 
@@ -375,9 +396,70 @@ DEFINE_RUNTIME_PG_FLAG(string, yb_read_after_commit_visibility, "strict",
 DEFINE_RUNTIME_PG_FLAG(bool, yb_enable_fkey_catcache, true,
     "Enable preloading of foreign key information into the relation cache.");
 
+DEFINE_RUNTIME_PG_FLAG(string, yb_test_catalog_preload_cache_list, "",
+    "If set, a comma separated list of the catalog caches YSQL fills whenever it preloads the "
+    "catalog. An item is a catalog (pg_proc, for all its caches), a catalog cache (ATTNAME), or "
+    "the index of a catalog cache as the CatalogCacheMisses metric labels it "
+    "(pg_attribute_relid_attnam_index). Setting it turns on catalog preloading, at connection "
+    "start-up and on every full catalog cache refresh, as ysql_catalog_preload_additional_tables "
+    "does. If set, ysql_catalog_preload_additional_tables and "
+    "ysql_catalog_preload_additional_table_list are ignored for prefetch and prefill. The core "
+    "catalogs and the catalogs of the listed caches are prefetched; only the listed caches are "
+    "filled, plus the caches the catalog preload looks up itself, which are always filled. Items "
+    "that name no preloadable catalog cache are ignored with a warning in the postgres log. A "
+    "change applies to new connections and to the next full catalog cache refresh of existing "
+    "ones. For testing only.");
+TAG_FLAG(ysql_yb_test_catalog_preload_cache_list, hidden);
+TAG_FLAG(ysql_yb_test_catalog_preload_cache_list, unsafe);
+
+// Accepts only names made of letters, digits and underscores, separated by commas. Postgres always
+// parses such a list, so a value that passes cannot keep postgres from starting; postgres ignores
+// the names it does not know.
+static bool ValidateCatalogPreloadCacheList(const char* flag_name, const std::string& value) {
+  if (std::all_of(value.begin(), value.end(), [](unsigned char c) { return std::isspace(c); })) {
+    return true;
+  }
+  std::vector<std::string> items;
+  boost::split(items, value, boost::is_any_of(","));
+  for (auto& item : items) {
+    boost::trim(item);
+    if (item.empty() || !std::all_of(item.begin(), item.end(), [](unsigned char c) {
+          return std::isalnum(c) || c == '_';
+        })) {
+      LOG_FLAG_VALIDATION_ERROR(flag_name, value)
+          << "Expected a comma separated list of catalog, catalog cache or index names";
+      return false;
+    }
+  }
+  return true;
+}
+DEFINE_validator(ysql_yb_test_catalog_preload_cache_list, &ValidateCatalogPreloadCacheList);
+
 DEFINE_RUNTIME_PG_FLAG(int32, yb_tcmalloc_sample_period, 1024 * 1024, // 1MB
     "Sets the interval at which TCMalloc should sample allocations. "
     "Sampling is disabled if this is set to 0.");
+
+DEFINE_RUNTIME_PG_FLAG(int32, yb_tcmalloc_skip_subrelease_short_interval, 0,
+    "How far back, in milliseconds, the release after each YSQL statement looks for short-term "
+    "peaks in demand when deciding which free pages in partially used hugepages to keep instead "
+    "of returning them to the OS. 0 disables this lookback. Other TCMalloc releases in YSQL "
+    "processes keep TCMalloc's own lookback.");
+
+DEFINE_RUNTIME_PG_FLAG(int32, yb_tcmalloc_skip_subrelease_long_interval, 0,
+    "How far back, in milliseconds, the release after each YSQL statement looks for the "
+    "long-term demand trend when deciding which free pages in partially used hugepages to keep "
+    "instead of returning them to the OS. 0 disables this lookback. Other TCMalloc releases in "
+    "YSQL processes keep TCMalloc's own lookback.");
+
+DEFINE_RUNTIME_PG_FLAG(bool, yb_tcmalloc_release_after_statement, true,
+    "After each statement, return the free TCMalloc page heap memory of the YSQL backend to the "
+    "OS. Free pages in partially used hugepages are returned unless "
+    "ysql_yb_tcmalloc_skip_subrelease_short_interval or "
+    "ysql_yb_tcmalloc_skip_subrelease_long_interval keep them for recent demand.");
+
+DEFINE_RUNTIME_PG_FLAG(bool, yb_tcmalloc_drain_cpu_caches_after_statement, false,
+    "After each statement, return the objects cached in the TCMalloc per-CPU caches of the YSQL "
+    "backend to the central free lists.");
 
 DEFINE_RUNTIME_PG_FLAG(bool, yb_enable_nop_alter_role_optimization, true,
     "Enable nop alter role statement optimization.");
@@ -415,6 +497,33 @@ DEFINE_RUNTIME_PG_FLAG(bool, yb_mixed_mode_saop_pushdown, false,
 
 DEPRECATE_FLAG(bool, ysql_yb_conn_mgr_selective_deallocate, "07_2026");
 
+DEFINE_RUNTIME_string(ysql_yb_conn_mgr_reversible_stickiness_exclusions, "",
+    "Comma-separated list of sticky sources that keep a Ysql Connection Manager connection "
+    "sticky until disconnect instead of unsticking it once released. Valid values are "
+    "combinations of replication_origin, prepare, listen, cursor and advisory_lock.");
+
+static const std::vector<std::string> kConnMgrReversibleStickinessSources = {
+    "replication_origin", "prepare", "listen", "cursor", "advisory_lock"};
+
+static yb::Result<std::set<std::string>> ParseConnMgrReversibleStickinessExclusions(
+    const std::string& value) {
+  std::set<std::string> sources;
+  std::vector<std::string> items = strings::Split(value, ",", strings::SkipWhitespace());
+  for (auto& item : items) {
+    StripWhiteSpace(&item);
+    boost::to_lower(item);
+    if (std::ranges::find(kConnMgrReversibleStickinessSources, item) ==
+        kConnMgrReversibleStickinessSources.end()) {
+      return STATUS_FORMAT(InvalidArgument, "Unrecognized sticky source: \"$0\"", item);
+    }
+    sources.insert(item);
+  }
+  return sources;
+}
+
+DEFINE_validator(ysql_yb_conn_mgr_reversible_stickiness_exclusions,
+    FLAG_OK_VALIDATOR(ParseConnMgrReversibleStickinessExclusions(_value)));
+
 DEFINE_NON_RUNTIME_PREVIEW_bool(ysql_enable_documentdb, false, "Enable DocumentDB YSQL extension");
 
 DEFINE_NON_RUNTIME_uint32(documentdb_port, 27017,
@@ -437,8 +546,14 @@ DEFINE_RUNTIME_PG_FLAG(bool, yb_test_fatal_after_notifs_queue_write, false,
     "When true, the notifications poller exits with FATAL after writing NOTIFY entries to the "
     "async queue but before persisting the CDC virtual-WAL ack. For testing purposes.");
 
+DEFINE_RUNTIME_PG_FLAG(int32, yb_test_notifs_poller_init_delay_ms, 0,
+    "Time in milliseconds for which the notifications poller waits before it initializes. "
+    "For testing purposes.");
+DEFINE_validator(ysql_yb_test_notifs_poller_init_delay_ms, FLAG_GE_VALUE_VALIDATOR(0));
+
 DECLARE_bool(enable_pg_cron);
 DECLARE_bool(enable_object_locking_for_table_locks);
+DECLARE_uint32(max_replication_slots);
 
 DEFINE_RUNTIME_PG_FLAG(bool, yb_query_diagnostics_disable_database_connection_bgworker, false,
     "Disables the background worker that establishes a database connection for query diagnostics. "
@@ -451,6 +566,15 @@ DEFINE_RUNTIME_PG_FLAG(int32, yb_log_heap_snapshot_on_exit_threshold, -1,
     "When a process exits, log a peak heap snapshot showing the "
     "approximate memory usage of each malloc call stack if its peak RSS "
     "is greater than or equal to this threshold in KB. Set to -1 to disable.");
+
+DEFINE_RUNTIME_PG_FLAG(int32, yb_startup_free_memory_release_threshold, 0,
+    "When a backend finishes connection startup, if the TCMalloc page heap holds at least this "
+    "much free memory in KB, return that memory to the operating system. Connection startup "
+    "frees most of the memory it allocates (fetched catalog data, relation cache build scratch), "
+    "and without this the freed pages stay resident for the life of the connection. "
+    "Set to 0 (the default) to always release, or -1 to disable the release. Has no effect while "
+    "ysql_yb_tcmalloc_release_after_statement is on, which releases when the backend first "
+    "becomes ready for queries.");
 
 const char* const AUTH_METHOD_MD5 = "md5";
 const char* const AUTH_METHOD_SCRAM = "scram-sha-256";
@@ -477,6 +601,14 @@ DEFINE_RUNTIME_PG_FLAG(int32, yb_notifications_poll_sleep_duration_empty_ms, 100
     "Time in milliseconds for which the notifications poller process waits before polling again "
     "in case the last poll returned no notifications.");
 DEFINE_validator(ysql_yb_notifications_poll_sleep_duration_empty_ms, FLAG_GE_VALUE_VALIDATOR(0));
+
+DEFINE_RUNTIME_PG_FLAG(double, yb_dist_trace_sample_rate, 0.0,
+    "Fraction (0 to 1) of YSQL protocol cycles (simple query, Parse, Bind, Execute) that arrive "
+    "without a traceparent and are distributed-traced. Each cycle is drawn independently and "
+    "starts its own trace. 0 disables sampling. A traceparent with the sampled flag clear (-00) "
+    "is honoured: the query is not traced. Connections the tserver opens internally are not "
+    "sampled. Requires otel_collector_traces_endpoint.");
+DEFINE_validator(ysql_yb_dist_trace_sample_rate, FLAG_RANGE_VALIDATOR(0.0, 1.0));
 
 DEFINE_NON_RUNTIME_string(pg_upgrade_working_dir, "",
     "Working directory for pg_upgrade. If empty, defaults to the pg_upgrade data directory.");
@@ -714,6 +846,15 @@ void AppendPgGFlags(vector<string>* lines) {
   if (deprecated_flag_do_not_use::FLAGS_ysql_enable_pg_export_snapshot) {
     lines->push_back("yb_enable_pg_export_snapshot=true");
   }
+
+  // Special handling for deprecated ysql_enable_colocated_tables_with_tablespaces flag. This line
+  // comes after the AutoFlag's own, so it also wins while the AutoFlag is not promoted yet.
+  if (deprecated_flag_do_not_use::FLAGS_ysql_enable_colocated_tables_with_tablespaces) {
+    lines->push_back("yb_enable_colocated_tables_with_tablespaces=true");
+  }
+
+  // The max_replication_slots GUC sizes the local slot array. Derive it from the gflag.
+  lines->push_back(Format("max_replication_slots=$0", FLAGS_max_replication_slots));
 }
 
 HostPort GetPgHostPort(const PgProcessConf& conf) {
@@ -760,9 +901,13 @@ Result<string> WritePostgresConfig(const PgProcessConf& conf, const string& ysql
     metricsLibs.push_back("pg_documentdb_gw_host");
   }
 
-  if (FLAGS_ysql_yb_enable_mage) {
-    metricsLibs.push_back("mage");
-  }
+  // TODO(#35023): mage is not currently built in the YB PG19 tree
+  // (not in build_postgres.py external_extension_subdirs). Preloading it
+  // makes every backend fail to start when ysql_yb_enable_mage is set,
+  // which TestYbBackup does clusterwide. Re-add with the mage port.
+  // if (FLAGS_ysql_yb_enable_mage) {
+  //   metricsLibs.push_back("mage");
+  // }
 
   if (FLAGS_ysql_yb_enable_pg_duckdb) {
     metricsLibs.push_back("pg_duckdb");
@@ -837,6 +982,11 @@ Result<string> WritePostgresConfig(const PgProcessConf& conf, const string& ysql
   // ignored. If there are duplicates in FLAGS_ysql_pg_conf_csv then we want the values specified
   // via the gFlag to take precedence.
   AppendPgGFlags(&lines);
+
+  for (const auto& source : VERIFY_RESULT(ParseConnMgrReversibleStickinessExclusions(
+           FLAGS_ysql_yb_conn_mgr_reversible_stickiness_exclusions))) {
+    lines.push_back(Format("yb_conn_mgr_$0_permanent_sticky=true", source));
+  }
 
   string conf_path = JoinPathSegments(conf.data_dir, kYsqlPgConfFileName);
   RETURN_NOT_OK(WriteConfigFile(conf_path, lines));
@@ -1077,6 +1227,8 @@ Status PgWrapper::Start() {
   proc_->SetEnv("FLAGS_yb_pg_terminate_child_backend",
                 FLAGS_yb_pg_terminate_child_backend ? "true" : "false");
   proc_->SetEnv("FLAGS_yb_backend_oom_score_adj", FLAGS_yb_backend_oom_score_adj);
+  // A promoted AutoFlag is still at its default, so SetCommonEnv does not pass it.
+  proc_->SetEnv("FLAGS_ysql_use_packed_row_v2", FLAGS_ysql_use_packed_row_v2 ? "true" : "false");
   proc_->SetEnv("FLAGS_yb_webserver_oom_score_adj", FLAGS_yb_webserver_oom_score_adj);
 
   // Pass down custom temp path through environment variable.
@@ -1085,7 +1237,10 @@ Status PgWrapper::Start() {
   }
   proc_->SetEnv("FLAGS_tmp_dir", FLAGS_tmp_dir);
 
-  // See YBSetParentDeathSignal in pg_yb_utils.c for how this is used.
+  // See YBSetParentDeathSignal in pg_yb_common.c for how this is used.
+  // macOS has no PR_SET_PDEATHSIG: the postmaster manually detects tserver exit
+  // and sends itself a hard-coded SIGINT. Update that path (postmaster.c) too
+  // if changing this signal.
   proc_->SetEnv("YB_PG_PDEATHSIG", Format("$0", SIGINT));
   proc_->InheritNonstandardFd(address_negotiator_fd_);
   SetCommonEnv(&*proc_, /* yb_enabled */ true);
@@ -1162,6 +1317,8 @@ Status PgWrapper::InitDb(InitdbParams initdb_params) {
 
   Subprocess initdb_subprocess(initdb_program_path, initdb_args);
   initdb_subprocess.InheritNonstandardFd(address_negotiator_fd_);
+  // See YBSetParentDeathSignal in pg_yb_common.c for how this is used.
+  initdb_subprocess.SetEnv("YB_PG_PDEATHSIG", Format("$0", SIGTERM));
   bool global_initdb = std::holds_alternative<GlobalInitdbParams>(initdb_params);
   SetCommonEnv(&initdb_subprocess, global_initdb);
 
@@ -1236,8 +1393,16 @@ Status PgWrapper::RunPgUpgrade(const PgUpgradeParams& param) {
 
   LOG(INFO) << "Launching pg_upgrade: " << AsString(args);
 
+  Subprocess pg_upgrade(program_path, args);
+  // See YBSetParentDeathSignal in pg_yb_common.c for how this is used.
+  // Keep SIGTERM: system() ignores SIGINT, so pg_upgrade's forwarding handler would miss it.
+  pg_upgrade.SetEnv("YB_PG_PDEATHSIG", Format("$0", SIGTERM));
+  if (!FLAGS_TEST_ysql_pg_upgrade_dump_pid_dir.empty()) {
+    pg_upgrade.SetEnv(
+        "FLAGS_TEST_ysql_pg_upgrade_dump_pid_dir", FLAGS_TEST_ysql_pg_upgrade_dump_pid_dir);
+  }
   RETURN_NOT_OK_PREPEND(
-      Subprocess::Call(args, /*log_stdout_and_stderr=*/true),
+      pg_upgrade.Run(/*log_stdout_and_stderr=*/true),
       "pg_upgrade failed. Check previous errors for more details.");
 
   LOG(INFO) << "pg_upgrade completed successfully";
@@ -1577,7 +1742,10 @@ Status PgWrapper::CleanupLockFileAndKillHungPg(const std::string& lock_file) {
 // ------------------------------------------------------------------------------------------------
 
 PgSupervisor::PgSupervisor(PgProcessConf conf, PgWrapperContext* server)
-    : ProcessSupervisor(conf.cgroup), conf_(std::move(conf)), server_(server) {
+    : ProcessSupervisor(conf.cgroup),
+      conf_(std::move(conf)),
+      server_(server),
+      starts_paused_(IsYsqlLeaseEnabled() || (server && IsPersistenceGateEnforced())) {
   if (server_) {
     server_->RegisterCertificateReloader(std::bind(&PgSupervisor::ReloadConfig, this));
     server_->RegisterPgProcessRestarter(std::bind(&PgSupervisor::Restart, this));
@@ -1600,6 +1768,12 @@ PgSupervisor::~PgSupervisor() {
 }
 
 void PgSupervisor::Stop() {
+  if (server_) {
+    // The server may outlive this supervisor (e.g., a test harness recreating it), and its
+    // heartbeater and YSQL lease threads call these asynchronously.
+    server_->RegisterPgProcessRestarter(nullptr);
+    server_->RegisterPgProcessKiller(nullptr);
+  }
   ProcessSupervisor::Stop();
   if (server_) {
     CHECK_OK(server_->StopSharedMemoryNegotiation());
@@ -1608,11 +1782,16 @@ void PgSupervisor::Stop() {
 }
 
 Status PgSupervisor::StartAndMaybePause() {
-  if (IsYsqlLeaseEnabled()) {
-    return InitPaused();
-  } else {
+  if (!starts_paused_) {
     return Start();
   }
+  RETURN_NOT_OK(InitPaused());
+  if (IsYsqlLeaseEnabled()) {
+    // The first YSQL lease epoch starts PG.
+    return Status::OK();
+  }
+  // The server's RestartPG starts PG only once the xCluster-guarded information lease is held.
+  return server_->RestartPG();
 }
 
 Status PgSupervisor::ReloadConfig() {
@@ -1663,6 +1842,8 @@ Status PgSupervisor::RegisterPgFlagChangeNotifications() {
   RETURN_NOT_OK(RegisterReloadConfigCallback(&FLAGS_ysql_pg_conf_csv));
   RETURN_NOT_OK(RegisterReloadConfigCallback(&FLAGS_ysql_hba_conf_csv));
   RETURN_NOT_OK(RegisterReloadConfigCallback(&FLAGS_ysql_ident_conf_csv));
+  RETURN_NOT_OK(
+      RegisterReloadConfigCallback(&FLAGS_ysql_yb_conn_mgr_reversible_stickiness_exclusions));
 
   return Status::OK();
 }

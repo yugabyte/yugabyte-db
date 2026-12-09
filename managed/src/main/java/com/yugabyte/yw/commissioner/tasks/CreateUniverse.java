@@ -15,6 +15,7 @@ import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableMap;
+import com.yugabyte.yw.cloud.InstanceTypeDiskLimitsUpdater;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
@@ -22,19 +23,19 @@ import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
+import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.pa.PerfAdvisorService;
 import com.yugabyte.yw.common.utils.CapacityReservationUtil;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.models.Customer;
-import com.yugabyte.yw.models.PACollector;
+import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
-import com.yugabyte.yw.models.filters.PACollectorFilter;
 import com.yugabyte.yw.models.helpers.LoadBalancerConfig;
 import com.yugabyte.yw.models.helpers.LoadBalancerPlacement;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.io.IOException;
-import java.util.List;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -42,7 +43,6 @@ import java.util.concurrent.TimeUnit;
 import javax.inject.Inject;
 import lombok.AllArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.commons.collections4.CollectionUtils;
 
 @Slf4j
 @Abortable
@@ -50,12 +50,16 @@ import org.apache.commons.collections4.CollectionUtils;
 public class CreateUniverse extends UniverseDefinitionTaskBase {
 
   private final PerfAdvisorService perfAdvisorService;
+  private final InstanceTypeDiskLimitsUpdater instanceTypeDiskLimitsUpdater;
 
   @Inject
   protected CreateUniverse(
-      BaseTaskDependencies baseTaskDependencies, PerfAdvisorService perfAdvisorService) {
+      BaseTaskDependencies baseTaskDependencies,
+      PerfAdvisorService perfAdvisorService,
+      InstanceTypeDiskLimitsUpdater instanceTypeDiskLimitsUpdater) {
     super(baseTaskDependencies);
     this.perfAdvisorService = perfAdvisorService;
+    this.instanceTypeDiskLimitsUpdater = instanceTypeDiskLimitsUpdater;
   }
 
   // In-memory password store for ysqlPassword and ycqlPassword.
@@ -117,47 +121,36 @@ public class CreateUniverse extends UniverseDefinitionTaskBase {
       // If PA auto-registration is enabled for the customer, make sure there is enough free YBA
       // memory before we start creating the universe (registration runs as a subtask later in
       // the flow and would otherwise leave the universe up but unregistered).
-      validatePaAutoRegistrationMemory(universe);
+      perfAdvisorService.validateAutoRegistrationMemory(universe);
+      backfillInstanceTypeDiskLimits();
     }
   }
 
-  /**
-   * Mirrors the resolution logic in {@link
-   * com.yugabyte.yw.commissioner.tasks.subtasks.RegisterUniverseWithPaCollector#run()} so the
-   * precheck reflects the exact mode the auto-registration subtask would apply. No-op when auto
-   * registration is disabled for the customer or no PA Collector is configured (both cases also
-   * short-circuit the subtask, so no PA memory will be consumed).
-   */
-  private void validatePaAutoRegistrationMemory(Universe universe) {
-    Customer customer = Customer.get(universe.getCustomerId());
-    if (!confGetter.getConfForScope(customer, CustomerConfKeys.paAutoRegistrationEnabled)) {
-      return;
+  private void backfillInstanceTypeDiskLimits() {
+    try {
+      Set<UUID> providerUuids = new HashSet<>();
+      for (Cluster cluster : taskParams().clusters) {
+        providerUuids.addAll(cluster.userIntent.getAllProviderUUIDs());
+      }
+      for (UUID providerUuid : providerUuids) {
+        Provider.maybeGet(providerUuid)
+            .filter(
+                provider ->
+                    confGetter.getConfForScope(
+                        provider, ProviderConfKeys.storeInstanceTypeDiskLimits))
+            .ifPresent(instanceTypeDiskLimitsUpdater::backfillMissing);
+      }
+    } catch (Exception e) {
+      log.warn("Failed to backfill disk limits of instance types", e);
     }
-    List<PACollector> collectors =
-        perfAdvisorService.list(
-            PACollectorFilter.builder().customerUuid(customer.getUuid()).build());
-    if (CollectionUtils.isEmpty(collectors)) {
-      return;
-    }
-    boolean advancedObservability =
-        confGetter.getConfForScope(
-            customer, CustomerConfKeys.paAutoRegistrationAdvancedObservability);
-    PerfAdvisorService.PaMemoryMode targetMode =
-        advancedObservability
-            ? PerfAdvisorService.PaMemoryMode.ADVANCED
-            : PerfAdvisorService.PaMemoryMode.COLLECTOR_ONLY;
-    // CreateUniverse always starts from an unregistered universe, so current PA footprint is NONE.
-    perfAdvisorService.validatePerfAdvisorMemory(
-        universe,
-        PerfAdvisorService.PaMemoryMode.NONE,
-        targetMode,
-        "Cannot create universe with Performance Advisor auto-registration enabled");
   }
 
   // This is invoked only on first try.
   protected void configureTaskParams(Universe universe) {
     // Select master nodes and apply isMaster flags immediately.
-    selectAndApplyMasters();
+    PlacementInfoUtil.SelectMastersResult selectMastersResult = selectAndApplyMasters();
+    // Verifying that RF number of masters was selected.
+    verifyMastersSelection(selectMastersResult);
     // Set all the in-memory node names.
     setNodeNames(universe);
     // Set non on-prem node UUIDs.
@@ -269,9 +262,11 @@ public class CreateUniverse extends UniverseDefinitionTaskBase {
 
       createPersistUseClockboundTask();
 
-      createInstanceExistsCheckTasks(universe.getUniverseUUID(), taskParams(), universe.getNodes());
-
       createPersistCpuCgroupConfiguredTask(universe);
+
+      for (Cluster cluster : taskParams().clusters) {
+        createEnsureManagedLoadBalancerTasks(cluster);
+      }
 
       boolean deleteCapacityReservation =
           createCapacityReservationsIfNeeded(
@@ -295,6 +290,8 @@ public class CreateUniverse extends UniverseDefinitionTaskBase {
             gFlagsParams.resetMasterState = true;
             gFlagsParams.masterJoinExistingCluster = false;
           });
+      // Every node is new, so the universe's node_exporter scheme can be decided once for all.
+      createUpdateNodeExporterTlsTask(universe);
 
       if (deleteCapacityReservation) {
         createDeleteCapacityReservationTask();

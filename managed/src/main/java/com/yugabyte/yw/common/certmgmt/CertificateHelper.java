@@ -5,9 +5,9 @@ package com.yugabyte.yw.common.certmgmt;
 import static play.mvc.Http.Status.BAD_REQUEST;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 
-import com.cronutils.utils.StringUtils;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
 import com.typesafe.config.Config;
 import com.yugabyte.yw.common.AppConfigHelper;
@@ -16,6 +16,7 @@ import com.yugabyte.yw.common.certmgmt.providers.CertificateProviderInterface;
 import com.yugabyte.yw.common.certmgmt.providers.CertificateSelfSigned;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.common.utils.FileUtils;
 import com.yugabyte.yw.forms.CertificateParams;
 import com.yugabyte.yw.models.CertificateInfo;
 import com.yugabyte.yw.models.FileData;
@@ -32,10 +33,10 @@ import java.io.StringReader;
 import java.io.StringWriter;
 import java.math.BigInteger;
 import java.security.*;
-import java.security.MessageDigest;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.security.interfaces.ECPublicKey;
 import java.security.interfaces.RSAPrivateKey;
 import java.security.interfaces.RSAPublicKey;
 import java.time.Instant;
@@ -48,6 +49,7 @@ import java.util.Collection;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -57,12 +59,18 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.tuple.ImmutablePair;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.commons.validator.routines.InetAddressValidator;
+import org.bouncycastle.asn1.ASN1Encodable;
+import org.bouncycastle.asn1.ASN1ObjectIdentifier;
 import org.bouncycastle.asn1.DERSequence;
+import org.bouncycastle.asn1.oiw.OIWObjectIdentifiers;
+import org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers;
 import org.bouncycastle.asn1.pkcs.PrivateKeyInfo;
+import org.bouncycastle.asn1.sec.SECObjectIdentifiers;
 import org.bouncycastle.asn1.x500.RDN;
 import org.bouncycastle.asn1.x500.X500Name;
 import org.bouncycastle.asn1.x500.X500NameBuilder;
 import org.bouncycastle.asn1.x500.style.BCStyle;
+import org.bouncycastle.asn1.x509.AlgorithmIdentifier;
 import org.bouncycastle.asn1.x509.BasicConstraints;
 import org.bouncycastle.asn1.x509.Extension;
 import org.bouncycastle.asn1.x509.GeneralName;
@@ -80,17 +88,27 @@ import org.bouncycastle.openssl.PEMParser;
 import org.bouncycastle.openssl.jcajce.JcaPEMKeyConverter;
 import org.bouncycastle.openssl.jcajce.JcaPEMWriter;
 import org.bouncycastle.operator.ContentSigner;
+import org.bouncycastle.operator.DefaultDigestAlgorithmIdentifierFinder;
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 import org.bouncycastle.pkcs.PKCS10CertificationRequest;
 import org.bouncycastle.pkcs.PKCS10CertificationRequestBuilder;
 import org.bouncycastle.pkcs.jcajce.JcaPKCS10CertificationRequestBuilder;
-import org.flywaydb.play.FileUtils;
 import play.libs.Json;
 
 @Slf4j
 /* Helper class for Certificates */
 public class CertificateHelper {
+  // Finds the "~N" suffix YBA appends to make a generated label unique. It runs on stored labels
+  // (user, operator, generated and pre-validation ones), so a match does not mean the label
+  // passed CERT_LABEL_REGEX.
   public static final Pattern CERT_LABEL_PATTERN = Pattern.compile("(.*)~([0-9]+)(.*)");
+
+  // Allowed characters for a certificate label given by a user. '~' is left out because YBA
+  // appends "~N" to make labels unique. The length leaves room for that suffix in the
+  // varchar(255) label column.
+  public static final int CERT_LABEL_MAX_LENGTH = 200;
+  public static final Pattern CERT_LABEL_REGEX =
+      Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._-]{0," + (CERT_LABEL_MAX_LENGTH - 1) + "}$");
 
   public static final String CERT_PATH = "%s/certs/%s/%s";
 
@@ -106,6 +124,24 @@ public class CertificateHelper {
   public static final String CLIENT_KEY = "yugabytedb.key";
 
   public static final String SIGNATURE_ALGO = "SHA256withRSA";
+
+  // Signature digests the OpenSSL FIPS provider rejects during the TLS handshake
+  // ("CA signature digest too weak").
+  private static final Set<ASN1ObjectIdentifier> FIPS_WEAK_DIGESTS =
+      ImmutableSet.of(
+          OIWObjectIdentifiers.idSHA1,
+          PKCSObjectIdentifiers.md2,
+          PKCSObjectIdentifiers.md4,
+          PKCSObjectIdentifiers.md5);
+  private static final int FIPS_MIN_RSA_KEY_BITS = 2048;
+  // NIST curves the DB's FIPS provider accepts in TLS (TLS 1.3 signature schemes leave out P-224).
+  private static final Set<ASN1ObjectIdentifier> FIPS_EC_CURVES =
+      ImmutableSet.of(
+          SECObjectIdentifiers.secp256r1,
+          SECObjectIdentifiers.secp384r1,
+          SECObjectIdentifiers.secp521r1);
+  private static final String FIPS_ALLOWED_KEYS =
+      "FIPS mode requires an RSA key of at least 2048 bits or an EC key on P-256, P-384 or P-521.";
 
   private static final String CERTS_NODE_SUBDIR = "/yugabyte-tls-config";
   private static final String CERT_CLIENT_NODE_SUBDIR = "/yugabyte-client-tls-config";
@@ -160,6 +196,18 @@ public class CertificateHelper {
 
   public static String getCADirPath(String storagePath, UUID customerUUID, UUID caCertUUID) {
     return String.format(CERT_PATH, storagePath, customerUUID.toString(), caCertUUID.toString());
+  }
+
+  /** Refuses a certificate label given by a user unless it matches {@link #CERT_LABEL_REGEX}. */
+  public static void validateCertLabel(String label) {
+    if (Strings.isNullOrEmpty(label) || !CERT_LABEL_REGEX.matcher(label).matches()) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          String.format(
+              "Invalid certificate label '%s'. It must be 1 to %d characters long, start with a"
+                  + " letter or digit, and contain only letters, digits, '.', '_' and '-'.",
+              label, CERT_LABEL_MAX_LENGTH));
+    }
   }
 
   private static String generateUniqueRootCALabel(String nodePrefix, CertConfigType certType) {
@@ -466,6 +514,14 @@ public class CertificateHelper {
           throw new PlatformServiceException(BAD_REQUEST, "Unable to get server cert Objects");
         }
       }
+      // Not gated by `validate`: FIPS-mode servers reject these at the TLS handshake, so an
+      // upload that skips this check can only produce a universe that fails at WaitForServer.
+      if (AppConfigHelper.isFipsEnabled()) {
+        verifyFipsCompliance(x509CACerts);
+        if (x509ServerCertificates != null) {
+          verifyFipsCompliance(x509ServerCertificates);
+        }
+      }
       // Verify the cert and key at the beginning for all types of certs.
       if (validate) {
         if (certType == CertConfigType.CustomServerCert) {
@@ -493,67 +549,74 @@ public class CertificateHelper {
       writeCertBundleToCertPath(x509CACerts, certPath);
 
       CertificateInfo cert;
-      switch (certType) {
-        case SelfSigned:
-          {
-            writeKeyFileContentToKeyPath(getPrivateKey(keyContent), keyPath);
-            cert =
-                CertificateInfo.create(
-                    rootCA_UUID,
-                    customerUUID,
-                    label,
-                    certStart,
-                    certExpiry,
-                    keyPath,
-                    certPath,
-                    certType);
-            break;
-          }
-        case CustomCertHostPath:
-          {
-            cert =
-                CertificateInfo.create(
-                    rootCA_UUID,
-                    customerUUID,
-                    label,
-                    certStart,
-                    certExpiry,
-                    certPath,
-                    customCertInfo);
-            break;
-          }
-        case CustomServerCert:
-          {
-            cert =
-                CertificateInfo.create(
-                    rootCA_UUID,
-                    customerUUID,
-                    label,
-                    certStart,
-                    certExpiry,
-                    certPath,
-                    customServerCertInfo);
-            break;
-          }
-        case K8SCertManager:
-          {
-            keyPath = null;
-            cert =
-                CertificateInfo.create(
-                    rootCA_UUID,
-                    customerUUID,
-                    label,
-                    certStart,
-                    certExpiry,
-                    keyPath,
-                    certPath,
-                    certType);
-            break;
-          }
-        default:
-          {
-            throw new PlatformServiceException(BAD_REQUEST, "certType should be valid.");
-          }
+      try {
+        switch (certType) {
+          case SelfSigned:
+            {
+              writeKeyFileContentToKeyPath(getPrivateKey(keyContent), keyPath);
+              cert =
+                  CertificateInfo.create(
+                      rootCA_UUID,
+                      customerUUID,
+                      label,
+                      certStart,
+                      certExpiry,
+                      keyPath,
+                      certPath,
+                      certType);
+              break;
+            }
+          case CustomCertHostPath:
+            {
+              cert =
+                  CertificateInfo.create(
+                      rootCA_UUID,
+                      customerUUID,
+                      label,
+                      certStart,
+                      certExpiry,
+                      certPath,
+                      customCertInfo);
+              break;
+            }
+          case CustomServerCert:
+            {
+              cert =
+                  CertificateInfo.create(
+                      rootCA_UUID,
+                      customerUUID,
+                      label,
+                      certStart,
+                      certExpiry,
+                      certPath,
+                      customServerCertInfo);
+              break;
+            }
+          case K8SCertManager:
+            {
+              keyPath = null;
+              cert =
+                  CertificateInfo.create(
+                      rootCA_UUID,
+                      customerUUID,
+                      label,
+                      certStart,
+                      certExpiry,
+                      keyPath,
+                      certPath,
+                      certType);
+              break;
+            }
+          default:
+            {
+              throw new PlatformServiceException(BAD_REQUEST, "certType should be valid.");
+            }
+        }
+      } catch (RuntimeException e) {
+        // E.g. the label was taken by a concurrent request (unique_label_per_customer). Nothing
+        // references the files written above, so remove them, the key in particular.
+        FileData.deleteFiles(getCADirPath(storagePath, customerUUID, rootCA_UUID), true);
+        throw e;
       }
       log.info(
           "Uploaded cert label {} (uuid {}) of type {} at paths"
@@ -863,7 +926,7 @@ public class CertificateHelper {
 
       // Set runtime config to customize.
       String orgName = runtimeConfGetter.getGlobalConf(GlobalConfKeys.orgNameSelfSignedCert);
-      if (StringUtils.isEmpty(orgName)) {
+      if (Strings.isNullOrEmpty(orgName)) {
         orgName = "example.com";
       }
 
@@ -1010,7 +1073,7 @@ public class CertificateHelper {
     return getPrivateKey(FileUtils.readFileToString(new File(path)));
   }
 
-  private static boolean verifySignature(X509Certificate cert, String key) {
+  static boolean verifySignature(X509Certificate cert, String key) {
     try {
       // Add the security provider in case verifySignature was never called.
       getKeyPairObject();
@@ -1068,8 +1131,107 @@ public class CertificateHelper {
     }
   }
 
-  private static boolean verifyCertValidity(
-      X509Certificate cert, X509Certificate potentialRootCert) {
+  /**
+   * Rejects certificates a FIPS-mode YB server would refuse: keys other than RSA of at least 2048
+   * bits or EC on P-256, P-384 or P-521, and signatures using a weak digest. A self-signed root's
+   * own signature is skipped because OpenSSL never verifies the trust anchor's signature, so a
+   * SHA-1 root with SHA-256 descendants works.
+   */
+  public static void verifyFipsCompliance(List<X509Certificate> certs) {
+    DefaultDigestAlgorithmIdentifierFinder digestFinder =
+        new DefaultDigestAlgorithmIdentifierFinder();
+    for (X509Certificate cert : certs) {
+      String subject = cert.getSubjectX500Principal().getName();
+      verifyFipsKey(subject, cert.getPublicKey());
+      if (cert.getSubjectX500Principal().equals(cert.getIssuerX500Principal())
+          && verifyCertValidity(cert, cert)) {
+        continue;
+      }
+      ASN1ObjectIdentifier digest = null;
+      try {
+        AlgorithmIdentifier sigAlg =
+            new X509CertificateHolder(cert.getEncoded()).getSignatureAlgorithm();
+        AlgorithmIdentifier digestAlg = digestFinder.find(sigAlg);
+        digest = digestAlg == null ? null : digestAlg.getAlgorithm();
+      } catch (Exception e) {
+        // Unknown signature algorithm; the DB will report it if it is unsupported.
+        log.warn("Unable to determine signature digest for certificate {}", subject, e);
+      }
+      if (digest != null && FIPS_WEAK_DIGESTS.contains(digest)) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            String.format(
+                "Certificate %s is signed with %s, which is not FIPS compliant. "
+                    + "FIPS mode requires SHA-256 or stronger signatures on every certificate "
+                    + "in the chain except a self-signed root.",
+                subject, cert.getSigAlgName()));
+      }
+    }
+  }
+
+  private static void verifyFipsKey(String subject, PublicKey key) {
+    if (key instanceof RSAPublicKey) {
+      int bits = ((RSAPublicKey) key).getModulus().bitLength();
+      if (bits < FIPS_MIN_RSA_KEY_BITS) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            String.format(
+                "Certificate %s has a %d-bit RSA key. FIPS mode requires at least %d bits.",
+                subject, bits, FIPS_MIN_RSA_KEY_BITS));
+      }
+      return;
+    }
+    String keyType = key.getAlgorithm();
+    if (key instanceof ECPublicKey) {
+      // Named curves only: explicit curve parameters are not FIPS approved.
+      ASN1Encodable params =
+          SubjectPublicKeyInfo.getInstance(key.getEncoded()).getAlgorithm().getParameters();
+      if (params instanceof ASN1ObjectIdentifier && FIPS_EC_CURVES.contains(params)) {
+        return;
+      }
+      keyType =
+          String.format(
+              "%d-bit EC", ((ECPublicKey) key).getParams().getCurve().getField().getFieldSize());
+    }
+    throw new PlatformServiceException(
+        BAD_REQUEST,
+        String.format("Certificate %s has a %s key. %s", subject, keyType, FIPS_ALLOWED_KEYS));
+  }
+
+  /**
+   * Checks the key cert-manager generates for the node certificates of a FIPS universe, from the
+   * yugabyte chart's tls.certManager.certificates values; cert-manager accepts key types the DB
+   * then fails to load ("Failed to use certificate: decode error").
+   */
+  public static void verifyFipsCertManagerKey(@Nullable Object algorithm, @Nullable Object size) {
+    String alg = algorithm == null ? "RSA" : algorithm.toString();
+    // cert-manager's default sizes, RSA 2048 and ECDSA 256, are both allowed.
+    int bits = alg.equals("RSA") ? FIPS_MIN_RSA_KEY_BITS : 256;
+    boolean allowed = true;
+    if (size != null) {
+      try {
+        bits = Integer.parseInt(size.toString());
+      } catch (NumberFormatException e) {
+        allowed = false;
+      }
+    }
+    allowed &=
+        switch (alg) {
+          case "RSA" -> bits >= FIPS_MIN_RSA_KEY_BITS;
+          case "ECDSA" -> Set.of(256, 384, 521).contains(bits);
+          default -> false;
+        };
+    if (!allowed) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          String.format(
+              "cert-manager node certificates with tls.certManager.certificates.algorithm %s"
+                  + " and keySize %s are not FIPS compliant. %s",
+              alg, size, FIPS_ALLOWED_KEYS));
+    }
+  }
+
+  static boolean verifyCertValidity(X509Certificate cert, X509Certificate potentialRootCert) {
     try {
       cert.verify(potentialRootCert.getPublicKey());
       return true;
@@ -1213,12 +1375,17 @@ public class CertificateHelper {
               ? getRootCAWhenRootAndClientRootCASameIsTrue(universe)
               : universe.getUniverseDetails().rootCA;
       CertificateInfo oldRootCert = CertificateInfo.getOrBadRequest(rootCA);
-      CertificateInfo temporaryCert =
-          CertificateInfo.createCopy(
-              oldRootCert,
-              String.join("-", universe.getUniverseUUID().toString(), oldRootCert.getLabel())
-                  + EncryptionInTransitUtil.MULTI_ROOT_CERT_TMP_LABEL_SUFFIX,
-              new File(oldRootCert.getCertificate()).getAbsolutePath());
+      String label =
+          String.join("-", universe.getUniverseUUID().toString(), oldRootCert.getLabel())
+              + EncryptionInTransitUtil.MULTI_ROOT_CERT_TMP_LABEL_SUFFIX;
+      // A retry of a rotation that stopped before its MultiCert step finds the copy that its
+      // first try made, as labels are unique per customer.
+      CertificateInfo temporaryCert = CertificateInfo.get(oldRootCert.getCustomerUUID(), label);
+      if (temporaryCert == null) {
+        temporaryCert =
+            CertificateInfo.createCopy(
+                oldRootCert, label, new File(oldRootCert.getCertificate()).getAbsolutePath());
+      }
       return temporaryCert.getUuid();
     } catch (Exception e) {
       log.error("Failed to create temporary multi cert", e);

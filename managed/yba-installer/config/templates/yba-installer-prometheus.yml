@@ -91,7 +91,11 @@ services:
       {{- end }}
 
       - job_name: "node"
+        # Fallback for targets without a __scheme__ label; YBA labels HTTPS universes itself.
         scheme: {{ yamlPath "prometheus.scrapeConfig.node.scheme" }}
+        # DB node exporters serve the node-to-node certificate, signed by a per-universe CA.
+        tls_config:
+            insecure_skip_verify: true
         file_sd_configs:
           - files:
             - '{{ .DataDir }}/swamper_targets/node.*.json'
@@ -259,6 +263,12 @@ services:
           - {{ removeQuotes $suite }}
           {{ end }}
         {{ end }}
+      {{ if eq (yamlPath "prometheus.enableHsts") "true" }}
+      {{/* Same value as the platform's HSTSFilter: HSTS is per-host, so the two should agree. */}}
+      http_server_config:
+        headers:
+          Strict-Transport-Security: "max-age=31536000; includeSubDomains"
+      {{ end }}
       {{ end }}
   - name: prometheusLogrotate
     fileName: "{{ logrotateD }}/prometheus"

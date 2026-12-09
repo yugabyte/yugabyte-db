@@ -122,7 +122,7 @@ services:
         {{ end }}
         storage.path = "{{ .DataDir }}"
         seedData = false
-        multiTenant = false
+        multiTenant = {{ if eq (yamlPath "platform.multi_tenant") "true" }}true{{ else }}false{{ end }}
         releases.path = "{{ .DataDir }}/releases"
         releases.artifacts.upload_path = "{{ .DataDir }}/upload/release_artifacts"
         thirdparty.packagePath = "{{ installVersionDir }}/third-party"
@@ -236,7 +236,7 @@ services:
       {{ end}}
       Type=simple
 
-      Environment="JAVA_HOME={{ installVersionDir }}/jdk-17.0.7+7-jre/"
+      Environment="JAVA_HOME={{ installVersionDir }}/jdk-17.0.21.1+2-jre/"
       Environment="YB_OIDC_SECRET={{ yamlPath "platform.ybOidcSecret" }}"
       Environment="PLATFORM_APP_SECRET={{ yamlPath "platform.appSecret" }}"
 
@@ -254,11 +254,14 @@ services:
       Environment="DB_USERNAME={{ yamlPath "postgres.useExisting.username" }}"
       {{end}}
 
+      # install_dir below: BouncyCastle dlopen()s the native libraries it unpacks, so they cannot
+      # go to a noexec /tmp. Both modes - the keystore is BCFKS either way.
       ExecStart={{ installRoot }}/yb-platform/yugaware/bin/yugaware \
         -Dconfig.file={{ .ConfFileLocation }} \
         {{- if eq (yamlPath "fips.enabled") "true" }}
         -Dorg.bouncycastle.fips.approved_only=true \
         {{- end }}
+        -Dorg.bouncycastle.native.loader.install_dir={{ .DataDir }}/bcnative \
         -Dhttp.port=disabled \
         -Dhttps.port={{ yamlPath "platform.port" }}{{- if eq (yamlPath "platform.proxy.enable") "true"}} \
         -Dhttp.nonProxyHosts={{ yamlPath "platform.proxy.java_non_proxy" }} \
@@ -293,7 +296,7 @@ services:
     fileMode: "755"
     contents: |
       #!/bin/bash
-      export JAVA_HOME="{{ installVersionDir }}/jdk-17.0.7+7-jre/"
+      export JAVA_HOME="{{ installVersionDir }}/jdk-17.0.21.1+2-jre/"
       export YB_OIDC_SECRET="{{ yamlPath "platform.ybOidcSecret" }}"
       export PLATFORM_APP_SECRET="{{ yamlPath "platform.appSecret" }}"
 

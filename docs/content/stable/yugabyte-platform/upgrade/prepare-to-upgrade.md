@@ -37,6 +37,16 @@ YugabyteDB Anywhere v2026.1 and later requires Python v3.10-3.13. If you are run
 
 In addition, both python and python3 must symbolically link to Python 3. Refer to [Prerequisites to deploy YBA on a VM](../../prepare/server-yba/).
 
+## Kubernetes installations
+
+Starting in YugabyteDB Anywhere v2026.1.2, YugabyteDB Anywhere Docker images are STIG-compliant and hardened, and run as a non-root user by default.
+
+If your non-OpenShift Kubernetes installation does not pin a user in `securityContext`, upgrading to v2026.1.2 or later migrates the YugabyteDB Anywhere pods to a non-root user.
+
+To keep running as root on a non-OpenShift installation, set `securityContext.runAsUser` to `0` in your Helm values before you upgrade. See [Run containers as non-root](../../install-yugabyte-platform/install-software/kubernetes/#run-containers-as-non-root).
+
+This does not apply to OpenShift. OpenShift always runs containers as non-root and enforces that policy itself, not through `securityContext`.
+
 ## cron-based universes
 
 cron and root-level systemd have been deprecated in favor of user-level systemd with node agent for management of universe nodes.
@@ -51,15 +61,18 @@ To update your universes to use systemd:
 
 ## Node provisioning
 
-As of v2024.2, [legacy on-premises node provisioning](../../prepare/server-nodes-software/software-on-prem-legacy/) workflows have been deprecated. Going forward, provision nodes for on-premises universes using the `node-agent-provision.sh` script. For more information, refer to [Automatically provision on-premises nodes](../../prepare/server-nodes-software/software-on-prem/).
+On-premises nodes are prepared in one of two ways, depending on the access you grant YugabyteDB Anywhere:
 
-{{< warning title="Legacy provisioning no longer available in v2025.2" >}}
+- **Non-privileged.** You run `node-agent-provision.sh` on the VM. YugabyteDB Anywhere has no SSH credentials. Refer to [Automatic provisioning without privileged access](../../prepare/server-nodes-software/software-on-prem/).
+- **Privileged.** You give YugabyteDB Anywhere an SSH user with passwordless sudo, and it provisions the node when you add the instance. This was formerly called legacy automatic provisioning. Refer to [Automatic provisioning with privileged access](../../prepare/server-nodes-software/software-on-prem-auto/).
 
-v2025.2 does not support legacy node provisioning. Before upgrading to 2025.2, be sure to update your node provisioning workflows to support automatic provisioning.
+Universes already using either method keep working. You can upgrade YugabyteDB Anywhere without moving them.
 
-{{< /warning >}}
+Nodes you prepared by hand, with no SSH access for YugabyteDB Anywhere and without the script, also keep working. Prepare a new node on that universe the same way the existing nodes were prepared. Mixing hand-prepared and script-provisioned nodes in one universe is discouraged. See [Prepare nodes yourself](../../prepare/server-nodes-software/software-on-prem-manual/) and [Adding a script-provisioned node to a legacy universe](../../prepare/server-nodes-software/software-on-prem/#adding-a-script-provisioned-node-to-a-legacy-universe).
 
-To upgrade a running on-premises universe to automatic provisioning, follow the [node patching](../../manage-deployments/upgrade-nodes/) procedure.
+To move a hand-prepared universe onto the provisioning script, re-provision every node with [Re-provision nodes of an existing universe](../../prepare/server-nodes-software/software-on-prem/#re-provision-nodes-of-an-existing-universe-non-sudo-on-premises). Moving is optional. A privileged universe stays on privileged access.
+
+For more information, refer to [On-premises provisioning](../../prepare/server-nodes-software/software-on-prem-legacy/).
 
 ### Transparent hugepages
 
@@ -73,8 +86,8 @@ What action you take will depend on the type of provider used to create a univer
 
 | Provider | Action |
 | :--- | :--- |
-| AWS, Google, Azure | Minimal user action needed.<br><br>For new universes, YBA automatically configures nodes with the correct THP settings.<br><br>For existing universes that lack THP or have THP mis-configured, YugabyteDB Anywhere will automatically configure THP as part any universe task that causes node re-provisioning. For example, upgrading Linux to apply security patches to nodes. |
-| On-premises | Some user action is needed.<br><br>New nodes that you provision using [automatic provisioning](../../prepare/server-nodes-software/software-on-prem/) are automatically configured with the correct THP settings.<br><br>For existing nodes that lack THP or have THP mis-configured, THP settings are automatically configured during node re-provisioning if you follow the procedure for boot disk replacement as described in [Patch and upgrade the system](../../manage-deployments/upgrade-nodes/). You can do this when performing a regular Linux security patch (monthly, quarterly). |
+| AWS, Google, Azure, OCI | Minimal user action needed.<br><br>For new universes, YBA automatically configures nodes with the correct THP settings.<br><br>For existing universes that lack THP or have THP mis-configured, [reprovision the nodes](../../manage-deployments/reprovision-nodes/) (v2026.1.2.0 and later), or run any universe task that causes node re-provisioning (for example, [upgrading Linux](../../manage-deployments/upgrade-nodes-csp/) to apply security patches). |
+| On-premises | Some user action is needed.<br><br>New nodes prepared with [privileged access](../../prepare/server-nodes-software/software-on-prem-auto/) or the [non-privileged provisioning script](../../prepare/server-nodes-software/software-on-prem/) get the correct THP settings.<br><br>For an existing privileged universe that lacks THP or has THP misconfigured, [reprovision the nodes](../../manage-deployments/reprovision-nodes/) (v2026.1.2.0 and later). Before v2026.1.2.0, follow the boot disk replacement procedure in [Patch and upgrade the Linux operating system](../../manage-deployments/upgrade-nodes/). THP settings are applied when the node is provisioned again in step 3.<br><br>For an existing non-privileged universe, or for nodes you prepared by hand, re-run [node-agent-provision.sh](../../prepare/server-nodes-software/software-on-prem/#re-provision-nodes-of-an-existing-universe-non-sudo-on-premises). **Reprovision Universe Nodes** is unavailable when YugabyteDB Anywhere has no passwordless sudo. |
 
 ## Node agent
 
@@ -82,7 +95,7 @@ YugabyteDB Anywhere v2025.2 and later require universes have node agent running 
 
 If any universe nodes require an update to node agent, YugabyteDB Anywhere displays a banner on the **Dashboard** to that effect.
 
-You can manually update a universe to node agent by navigating to the universe and clicking **Actions>More>Install Node Agent**.
+You can manually update a universe to node agent by navigating to the universe and clicking **Actions > More > Install Node Agent**.
 
 If you want YugabyteDB Anywhere to automatically update universes requiring node agent, on the banner, click **Automatically Install Node Agents**. YugabyteDB Anywhere will then attempt to update universe nodes to use node agent in the background. If it is unable to update a universe, click **View Node Agents** on the banner to display the **Node Agents** list, where you can identify problem nodes. Make sure the universe nodes satisfy the [prerequisites](../../prepare/server-nodes-software/) and re-try the install by clicking **Actions>Reinstall Node Agent** for the node in the **Node Agents** list.
 

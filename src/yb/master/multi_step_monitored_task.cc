@@ -119,9 +119,13 @@ void MultiStepMonitoredTask::ScheduleNextStepWithDelay(
       SOURCE_LOCATION());
 
   if (!task_id_result.ok()) {
+    // Fail through a step on the async task pool rather than aborting here. The caller may be a
+    // step holding step_execution_mutex_, or an RPC callback that PerformAbort() waits on (as in
+    // PollTransactionStatusBase), and AbortAndReturnPrevState() would then deadlock.
+    next_step_ = [status = task_id_result.status().CloneAndPrepend(
+                      "Failed to submit task to reactor")] { return status; };
     l.unlock();
-    AbortAndReturnPrevState(
-        task_id_result.status().CloneAndPrepend("Failed to submit task to reactor"));
+    ScheduleInternal();
     return;
   }
 
@@ -207,6 +211,7 @@ Status MultiStepMonitoredTask::RunInternal() {
 
   RETURN_NOT_OK(ValidateRunnable());
 
+  dist_trace::ScopedAdoptSpan parent_scope(trace_parent_);
   return step();
 }
 

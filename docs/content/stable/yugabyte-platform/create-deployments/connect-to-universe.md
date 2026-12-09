@@ -8,7 +8,7 @@ menu:
   stable_yugabyte-platform:
     identifier: connect-to-universe
     parent: create-deployments
-    weight: 80
+    weight: 60
 type: docs
 ---
 
@@ -105,24 +105,29 @@ To run a shell from a universe node, do the following:
     ./ycqlsh <node_ip_address>
     ```
 
+### Connect to a Kubernetes node
+
+For Kubernetes universes, use the Connect dialog to obtain endpoints and `kubectl` commands:
+
+1. In YugabyteDB Anywhere, navigate to your universe and select the **Nodes** tab.
+
+1. Click **Connect** to view the universe endpoints you can use to connect from clients.
+
+1. On a specific node, click **Actions > Connect** to view the `kubectl` commands to copy and run to connect to that pod.
+
+For connecting from inside the Kubernetes cluster or remotely over TLS, also see [Connect YugabyteDB clusters](../../../deploy/kubernetes/clients/#connect-tls-secured-yugabytedb-cluster-deployed-by-helm-charts).
+
+If you configured a [common YB-TServer service](../../scale-deployments/edit-helm-overrides/#create-common-yb-tserver-service-for-zones) or [common load balancer](../../scale-deployments/edit-helm-overrides/#create-a-common-load-balancer-service-for-yb-masters-yb-tservers) via Helm overrides, use the service DNS name or load balancer address as the host endpoint when connecting.
+
 ### Enable Tectia SSH
 
-By default, YugabyteDB Anywhere uses OpenSSH for SSH to remote nodes. YugabyteDB Anywhere also supports the use of Tectia SSH that is based on the latest SSH G3 protocol.
+By default, YugabyteDB Anywhere uses OpenSSH for SSH to remote nodes. YugabyteDB Anywhere also supports the use of [Tectia SSH](https://www.ssh.com/products/tectia-ssh/). Tectia SSH is used for secure file transfer, secure remote access, and tunnelling.
 
-[Tectia SSH](https://www.ssh.com/products/tectia-ssh/) is used for secure file transfer, secure remote access and tunnelling. YugabyteDB Anywhere is shipped with a trial version of Tectia SSH client that requires a license to notify YugabyteDB Anywhere to permanently use Tectia instead of OpenSSH.
+To use Tectia, install a licensed Tectia SSH client on the YugabyteDB Anywhere host, so that `sshg3` and `scpg3` are available in `/usr/bin`. Tectia SSH is not available when YugabyteDB Anywhere is installed on Kubernetes.
 
-To upload the Tectia license, manually copy it at `${storage_path}/yugaware/data/licenses/<license.txt>`, where _storage_path_ is the path provided during installation.
+After installing the Tectia client, enable Tectia SSH in YugabyteDB Anywhere by setting the **Enable SSH2** global runtime configuration (config key `yb.security.ssh2_enabled`) to `true`. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/). Only a Super Admin can change a global runtime configuration option.
 
-After the license is uploaded, YugabyteDB Anywhere exposes the runtime flag `yb.security.ssh2_enabled` that you need to enable, as per the following example:
-
-```shell
-curl --location --request PUT 'http://<ip>/api/v1/customers/<customer_uuid>/runtime_config/00000000-0000-0000-0000-000000000000/key/yb.security.ssh2_enabled'
---header 'Cookie: <Cookie>'
---header 'X-AUTH-TOKEN: <token>'
---header 'Csrf-Token: <csrf-token>'
---header 'Content-Type: text/plain'
---data-raw '"true"'
-```
+You must set the configuration option _after_ installing the Tectia client. The option can be set only once. If you set the option on a host without the Tectia client, file copies to nodes and backups will fail, and the option cannot be turned off.
 
 ## Connect from your desktop
 
@@ -140,7 +145,7 @@ curl --location --request PUT 'http://<ip>/api/v1/customers/<customer_uuid>/runt
 
 ### Connect using a client shell
 
-Use the ysqlsh, ycqlsh, and psql shells to connect to and interact with YugabyteDB using the YSQL and YCQL APIs.
+Use the ysqlsh, ycqlsh, and psql shells to connect to universes using the YSQL and YCQL APIs.
 
 <ul class="nav nav-tabs nav-tabs-yb">
   <li >

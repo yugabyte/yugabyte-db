@@ -461,7 +461,7 @@ class AzureCloudAdmin():
             if disk_iops is not None:
                 disk_params['disk_iops_read_write'] = disk_iops
             if disk_throughput is not None:
-                disk_params['disk_mbps_read_write'] = disk_throughput
+                disk_params['disk_m_bps_read_write'] = disk_throughput
 
         if disk_custom and len(disk_custom) > 0:
             merge(disk_params, disk_custom)
@@ -735,7 +735,7 @@ class AzureCloudAdmin():
                 logging.info("[app] Deleted ip {}".format(ip_name))
         except (CloudError, HttpResponseError) as e:
             code = self._get_azure_error_code(e)
-            if code == 'ResourceNotFound':
+            if code in ['ResourceNotFound', 'NotFound']:
                 logging.info("[app] Resource ip name {} is not found".format(ip_name))
             else:
                 raise e
@@ -758,22 +758,34 @@ class AzureCloudAdmin():
                     "vm_size": instance_type
                 }
             }
-            if capacity_reservation is not None:
-                logging.info("using capacity reservation {}".format(capacity_reservation))
-                properties = {
-                    "capacityReservation": {
-                        "capacityReservationGroup": {
-                            "id": CAPACITY_RESERVATION_PATH.format(SUBSCRIPTION_ID, RESOURCE_GROUP,
-                                                                   capacity_reservation)
-                        }
-                    }
-                }
-                vm_parameters["properties"] = properties
-
-            return self.compute_client.virtual_machines.begin_update(
+            if capacity_reservation is None:
+                return self.compute_client.virtual_machines.begin_update(
+                    RESOURCE_GROUP,
+                    vm_name,
+                    vm_parameters
+                )
+            # In some regions (e.g. uksouth) Azure fails an update that sets vm_size and the
+            # capacity reservation group together with a bare InternalOperationError, while
+            # the same two changes applied one after the other succeed. The VM is deallocated
+            # here, so the intermediate state (new size, no group) never gets allocated.
+            self.compute_client.virtual_machines.begin_update(
                 RESOURCE_GROUP,
                 vm_name,
                 vm_parameters
+            ).wait()
+            logging.info("using capacity reservation {}".format(capacity_reservation))
+            properties = {
+                "capacityReservation": {
+                    "capacityReservationGroup": {
+                        "id": CAPACITY_RESERVATION_PATH.format(SUBSCRIPTION_ID, RESOURCE_GROUP,
+                                                               capacity_reservation)
+                    }
+                }
+            }
+            return self.compute_client.virtual_machines.begin_update(
+                RESOURCE_GROUP,
+                vm_name,
+                {"properties": properties}
             )
         update_result = self._create_instance(change_func, instance_type, cloud_instance_types)
         update_result.wait()
@@ -795,19 +807,14 @@ class AzureCloudAdmin():
         vmdel.wait()
         logging.info("[app] Deleted vm {}".format(vm_name))
 
-        disk_dels = {}
-        data_disks = vm.storage_profile.data_disks
-        for disk in data_disks:
-            logging.info("[app] Deleting disk {}".format(disk.name))
-            disk_del = self.delete_disk(disk.name)
-            disk_dels[disk.name] = disk_del
-
+        disk_names = [disk.name for disk in vm.storage_profile.data_disks]
         # Skip OS delete during VM image upgrade so disk can be cloned and remounted.
-        if not skip_os_delete:
-            os_disk_name = vm.storage_profile.os_disk.name
-            logging.info("[app] Deleting os disk {}".format(os_disk_name))
-            disk_del = self.delete_disk(os_disk_name)
-            disk_dels[os_disk_name] = disk_del
+        # A VM whose allocation failed never got an OS disk, so its name is None.
+        if not skip_os_delete and vm.storage_profile.os_disk.name:
+            disk_names.append(vm.storage_profile.os_disk.name)
+        # Disks go first: after a failed creation Azure also reserves the NIC for 180 seconds
+        # (NicReservedForAnotherVm), and waiting out the disk lock outlasts that reservation.
+        self.delete_disks_of_deleted_vm(disk_names)
 
         nic_name = self.get_nic_name(vm_name)
         logging.info("[app] Deleting nic {}".format(nic_name))
@@ -824,11 +831,51 @@ class AzureCloudAdmin():
             ip_del.wait()
             logging.info("[app] Deleted ip {}".format(ip_name))
 
-        for disk_name, disk_del in disk_dels.items():
-            disk_del.wait()
-            logging.info("[app] Deleted disk {}".format(disk_name))
-
         logging.info("[app] Successfully destroyed instance {}".format(vm_name))
+
+    def delete_disks_of_deleted_vm(self, disk_names, max_attempts=10, retry_interval_sec=30):
+        """Deletes the disks of a VM that was just deleted.
+
+        When a VM creation fails (e.g. ZonalAllocationFailed), Azure keeps its disks locked until
+        a few minutes after the VM is deleted, and rejects their deletion with
+        OperationNotAllowed ("is being attached to VM"). Only that error is retried, with
+        max_attempts attempts in all. NotFound counts as deleted, and any other error is raised.
+        """
+        pending = list(disk_names)
+        for attempt in range(1, max_attempts + 1):
+            locked = []
+
+            def on_error(disk_name, e):
+                code = self._get_azure_error_code(e)
+                if code in ['ResourceNotFound', 'NotFound']:
+                    logging.info("[app] Disk {} is already deleted".format(disk_name))
+                elif (code == 'OperationNotAllowed' and 'attached' in str(e)
+                      and attempt < max_attempts):
+                    logging.warning("[app] Disk {} is still locked by the deleted vm: {}"
+                                    .format(disk_name, e))
+                    locked.append(disk_name)
+                else:
+                    raise e
+
+            deletions = OrderedDict()
+            for disk_name in pending:
+                logging.info("[app] Deleting disk {}".format(disk_name))
+                try:
+                    deletions[disk_name] = self.delete_disk(disk_name)
+                except Exception as e:
+                    on_error(disk_name, e)
+            for disk_name, deletion in deletions.items():
+                try:
+                    deletion.wait()
+                    logging.info("[app] Deleted disk {}".format(disk_name))
+                except Exception as e:
+                    on_error(disk_name, e)
+            if not locked:
+                return
+            logging.info("[app] Retrying deletion of disks {} in {} seconds (attempt {} of {})."
+                         .format(locked, retry_interval_sec, attempt + 1, max_attempts))
+            time.sleep(retry_interval_sec)
+            pending = locked
 
     def get_subnet_id(self, vnet, subnet):
         # subnet URN can be used directly
@@ -1135,6 +1182,10 @@ class AzureCloudAdmin():
                 vm_info["memSizeGb"] = float(value or 0)
             elif name == "MaxDataDiskCount":
                 vm_info["maxDiskCount"] = int(value or 0)
+            elif name == "UncachedDiskBytesPerSecond":
+                vm_info["uncachedDiskBytesPerSecond"] = int(value or 0)
+            elif name == "UncachedDiskIOPS":
+                vm_info["uncachedDiskIops"] = int(value or 0)
         vm_info['prices'] = {}
         return vm_info
 
@@ -1244,6 +1295,19 @@ class AzureCloudAdmin():
                 json.dump(vms, writefile)
         return
 
+    def _get_yb_data_disk_lun_indexes(self, vm):
+        """Return YBA-created data disk LUNs in their original attachment order."""
+        disk_pattern = re.compile(r"^{}-Disk-(\d+)$".format(re.escape(vm.name)))
+        indexed_luns = []
+        for disk in vm.storage_profile.data_disks:
+            if not disk.name:
+                continue
+            match = disk_pattern.match(disk.name)
+            if match and disk.lun is not None:
+                indexed_luns.append((int(match.group(1)), disk.lun))
+        indexed_luns.sort(key=lambda item: item[0])
+        return [lun for _, lun in indexed_luns]
+
     def get_host_info(self, vm_name, get_all=False, node_uuid=None):
         try:
             vm = self.compute_client.virtual_machines.get(RESOURCE_GROUP, vm_name, 'instanceView')
@@ -1275,12 +1339,14 @@ class AzureCloudAdmin():
         zone_full = "{}-{}".format(region, zone) if zone is not None else region
         instance_state = self.extract_vm_instance_state(vm.instance_view)
         is_running = True if instance_state == "running" else False
+        lun_indexes = self._get_yb_data_disk_lun_indexes(vm)
         return {"private_ip": private_ip, "public_ip": public_ip, "region": region,
                 "zone": zone_full, "name": vm.name, "ip_name": ip_name,
                 "instance_type": vm.hardware_profile.vm_size, "server_type": server_type,
                 "subnet": subnet, "nic": nic_name, "id": vm.name, "node_uuid": host_node_uuid,
                 "universe_uuid": universe_uuid, "instance_state": instance_state,
-                "is_running": is_running, "root_volume": root_volume}
+                "is_running": is_running, "root_volume": root_volume,
+                "lun_indexes": lun_indexes}
 
     def get_dns_client(self, subscription_id):
         if self.dns_client is None:

@@ -14,6 +14,7 @@
 #include "yb/tserver/service_util.h"
 #include <utility>
 
+#include "yb/common/common.messages.h"
 #include "yb/common/wire_protocol.h"
 
 #include "yb/consensus/consensus.h"
@@ -26,10 +27,12 @@
 #include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_metrics.h"
 #include "yb/tserver/tablet_server_interface.h"
+#include "yb/tserver/ts_local_lock_manager.h"
 #include "yb/tserver/tserver_error.h"
 #include "yb/tserver/tserver_types.messages.h"
 
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/mem_tracker.h"
 #include "yb/util/metrics.h"
 
@@ -64,6 +67,13 @@ DEFINE_RUNTIME_uint64(min_rejection_delay_ms, 100,
 
 DEFINE_RUNTIME_uint64(max_rejection_delay_ms, 5000,
     "Maximal delay for rejected write to be retried in milliseconds.");
+
+DEFINE_RUNTIME_bool(ysql_lease_reject_stale_ops, true,
+    "Whether a TServer refuses a YSQL read, write or commit issued by a PG session whose YSQL "
+    "lease epoch master has since revoked, or while the TServer's own YSQL lease is not live. "
+    "Applies to the TServer hosting the PG session, before it sends the op, and to the TServer "
+    "serving it.");
+TAG_FLAG(ysql_lease_reject_stale_ops, advanced);
 
 DECLARE_int32(memory_limit_warn_threshold_percentage);
 
@@ -401,6 +411,54 @@ Status RejectWrite(
   return status;
 }
 
+Status CheckYsqlLeaseStamp(const TabletServerIf& server, const LWYsqlLeaseStampPB& stamp) {
+  if (!FLAGS_ysql_lease_reject_stale_ops || stamp.host_uuid().empty()) {
+    return Status::OK();
+  }
+  // Lease epoch floors only exist with object locking, which gives the TServer a lock manager.
+  // Without it there is nothing to fence, and ops are served as before, whatever the lease state.
+  auto lock_manager = server.ts_local_lock_manager();
+  if (!lock_manager) {
+    return Status::OK();
+  }
+  // Fails only when this server has no YSQL lease at all: always on master, and on a TServer with
+  // the lease disabled.
+  auto lease_info = server.GetYSQLLeaseInfo();
+  if (!lease_info.ok()) {
+    return Status::OK();
+  }
+  // The first two refusals are retryable: the client retries ServiceUnavailable as if this TServer
+  // were no longer the leader, so the op succeeds once this TServer can judge it again.  Nothing
+  // moves leadership off a TServer without a live lease yet (#34671), so until then its tablets
+  // refuse YSQL ops until it regains its lease.
+  Status status;
+  if (!lease_info->IsLiveNow()) {
+    status = STATUS_EC_FORMAT(
+        ServiceUnavailable, TabletServerError(TabletServerErrorPB::INVALID_YSQL_LEASE),
+        "Tablet server $0 does not have a live YSQL lease", server.permanent_uuid());
+  } else if (lock_manager->IsShutdownInProgress() || !lock_manager->IsBootstrapped()) {
+    // A new lease is marked live in the same step that starts shutting down the old lock manager,
+    // but the replacement only gets the lease epoch floors once it is bootstrapped.  Until then the
+    // floors are stale (the old manager missed those sent while this TServer had no lease) or
+    // missing (the new one), so they cannot be trusted.
+    status = STATUS_EC_FORMAT(
+        ServiceUnavailable, TabletServerError(TabletServerErrorPB::INVALID_YSQL_LEASE),
+        "Tablet server $0 has not bootstrapped its object locks for its YSQL lease yet",
+        server.permanent_uuid());
+  } else {
+    // Not retryable: the issuing session's lease epoch was revoked, so retrying cannot succeed.
+    status = lock_manager->CheckRequestorLeaseEpoch(
+        stamp.host_uuid().ToBuffer(), stamp.lease_epoch());
+    if (!status.ok()) {
+      status = status.CloneAndAddErrorCode(
+          TabletServerError(TabletServerErrorPB::INVALID_YSQL_LEASE));
+    }
+  }
+  VLOG_IF(1, !status.ok()) << "Refusing YSQL op from " << stamp.host_uuid().ToBuffer()
+                           << " with lease epoch " << stamp.lease_epoch() << ": " << status;
+  return status;
+}
+
 Status CheckWriteThrottling(double score, tablet::TabletPeer* tablet_peer) {
   // Check for memory pressure; don't bother doing any additional work if we've
   // exceeded the limit.
@@ -408,10 +466,10 @@ Status CheckWriteThrottling(double score, tablet::TabletPeer* tablet_peer) {
   auto soft_limit_exceeded_result = tablet->mem_tracker()->AnySoftLimitExceeded(score);
   if (soft_limit_exceeded_result.exceeded) {
     tablet->metrics()->Increment(tablet::TabletCounters::kLeaderMemoryPressureRejections);
-    string msg = StringPrintf(
-        "Soft memory limit exceeded for %s (at %.2f%% of capacity), score: %.2f",
-        soft_limit_exceeded_result.tracker_path.c_str(),
-        soft_limit_exceeded_result.current_capacity_pct, score);
+    string msg = Format(
+        "Soft memory limit exceeded for $0 (at $1% of capacity), score: $2",
+        soft_limit_exceeded_result.tracker_path,
+        FixedPoint(soft_limit_exceeded_result.current_capacity_pct, 2), FixedPoint(score, 2));
     if (soft_limit_exceeded_result.current_capacity_pct >=
             FLAGS_memory_limit_warn_threshold_percentage) {
       YB_LOG_EVERY_N_SECS(WARNING, 1) << "Rejecting Write request: " << msg;

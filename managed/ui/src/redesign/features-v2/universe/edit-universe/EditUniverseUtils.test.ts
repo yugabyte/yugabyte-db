@@ -5,10 +5,13 @@ import {
   Universe
 } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import {
+  getClusterProviderSpec,
+  getClusterProviderUuids,
   getDedicatedClusterDisplayNodeTotal,
   hasDedicatedNodesForCluster,
   placementSpecToAvailabilityZones
 } from './EditUniverseUtils';
+import type { ClusterSpec } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import {
   FIXTURE_AZ_1_UUID,
   FIXTURE_AZ_2_UUID,
@@ -21,6 +24,52 @@ import {
   makeNonGeoUniverseWithReadReplicaPlacementSpec,
   makePrimaryPlacementSpec
 } from './__fixtures__/editUniverseFixtures';
+
+describe('getClusterProviderUuids', () => {
+  it('returns provider_spec.provider for single-provider clusters', () => {
+    const cluster = {
+      provider_spec: { provider: 'prov-a' }
+    } as ClusterSpec;
+    expect(getClusterProviderUuids(cluster)).toEqual(['prov-a']);
+  });
+
+  it('returns provider_specs providers when provider_spec is omitted (multi-provider)', () => {
+    const cluster = {
+      provider_specs: [{ provider: 'prov-a' }, { provider: 'prov-b' }]
+    } as ClusterSpec;
+    expect(getClusterProviderUuids(cluster)).toEqual(['prov-a', 'prov-b']);
+  });
+
+  it('prefers provider_specs when both are present', () => {
+    const cluster = {
+      provider_spec: { provider: 'prov-a' },
+      provider_specs: [{ provider: 'prov-a' }, { provider: 'prov-b' }]
+    } as ClusterSpec;
+    expect(getClusterProviderUuids(cluster)).toEqual(['prov-a', 'prov-b']);
+  });
+});
+
+describe('getClusterProviderSpec', () => {
+  it('returns provider_spec when present', () => {
+    const cluster = {
+      provider_spec: { provider: 'prov-a', image_bundle_uuid: 'img-a' }
+    } as ClusterSpec;
+    expect(getClusterProviderSpec(cluster)?.provider).toBe('prov-a');
+  });
+
+  it('falls back to provider_specs[0] for multi-provider', () => {
+    const cluster = {
+      provider_specs: [
+        { provider: 'prov-a', image_bundle_uuid: 'img-a' },
+        { provider: 'prov-b', image_bundle_uuid: 'img-b' }
+      ]
+    } as ClusterSpec;
+    expect(getClusterProviderSpec(cluster)).toEqual({
+      provider: 'prov-a',
+      image_bundle_uuid: 'img-a'
+    });
+  });
+});
 
 describe('hasDedicatedNodesForCluster', () => {
   it('returns false when cluster is undefined', () => {
@@ -154,6 +203,7 @@ describe('placementSpecToAvailabilityZones', () => {
     const spec = makePrimaryPlacementSpec();
     const firstRegion = spec.cloud_list[0].region_list![0];
     firstRegion.az_list![0].leader_preference = 2;
+    firstRegion.az_list![1].leader_affinity = false;
 
     const zones = placementSpecToAvailabilityZones(spec);
     expect(Object.keys(zones)).toEqual([FIXTURE_REGION_CODE]);
@@ -168,5 +218,48 @@ describe('placementSpecToAvailabilityZones', () => {
       nodeCount: 1,
       preffered: 0
     });
+  });
+
+  it('seeds affinitized AZs as preferred only when another AZ was excluded and no ranks exist', () => {
+    const spec = makePrimaryPlacementSpec();
+    const [az1, az2] = spec.cloud_list[0].region_list![0].az_list!;
+    az1.leader_affinity = true;
+    az1.leader_preference = 0;
+    az2.leader_affinity = true;
+    az2.leader_preference = 0;
+    const seed = () =>
+      placementSpecToAvailabilityZones(spec)[FIXTURE_REGION_CODE].map((z) => z.preffered);
+
+    expect(seed()).toEqual([0, 0]);
+    az2.leader_affinity = false;
+    expect(seed()).toEqual([1, 0]);
+  });
+
+  it('uses cluster-wide AZs (other geo partitions) to decide ranked vs affinity mode', () => {
+    const spec = makePrimaryPlacementSpec();
+    const [az1, az2] = spec.cloud_list[0].region_list![0].az_list!;
+    az1.leader_affinity = true;
+    az2.leader_affinity = false;
+    const otherPartitionRanked = [{ uuid: 'x', name: 'x', num_nodes_in_az: 1, leader_preference: 1 }];
+
+    const zones = placementSpecToAvailabilityZones(spec, [
+      az1,
+      az2,
+      ...(otherPartitionRanked as any)
+    ])[FIXTURE_REGION_CODE];
+    expect(zones.map((z) => z.preffered)).toEqual([0, 0]);
+  });
+
+  it('ignores leader_affinity when ranks exist (the backend does)', () => {
+    const spec = makePrimaryPlacementSpec();
+    const [az1, az2] = spec.cloud_list[0].region_list![0].az_list!;
+    az1.leader_affinity = true;
+    az1.leader_preference = 2;
+    az2.leader_affinity = true;
+    az2.leader_preference = 0;
+
+    expect(
+      placementSpecToAvailabilityZones(spec)[FIXTURE_REGION_CODE].map((z) => z.preffered)
+    ).toEqual([2, 0]);
   });
 });

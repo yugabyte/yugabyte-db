@@ -53,7 +53,7 @@ Status BlockAccessCipherStream::Init() {
       cipher = EVP_aes_256_ctr();
       break;
     default:
-      return STATUS_SUBSTITUTE(IllegalState, "Expected key size to be one of 16, 24, 32, found $0.",
+      return STATUS_FORMAT(IllegalState, "Expected key size to be one of 16, 24, 32, found $0.",
           encryption_params_->key_size);
   }
 
@@ -126,6 +126,10 @@ Status BlockAccessCipherStream::Decrypt(
 
 bool BlockAccessCipherStream::UseOpensslCompatibleCounterOverflow() {
   return encryption_params_->openssl_compatible_counter_overflow;
+}
+
+uint32_t BlockAccessCipherStream::key_size() const {
+  return encryption_params_->key_size;
 }
 
 Status BlockAccessCipherStream::EncryptByBlock(

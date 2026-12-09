@@ -13,6 +13,7 @@
 
 #include "yb/encryption/universe_key_manager.h"
 
+#include "yb/util/flags.h"
 #include "yb/util/status_format.h"
 
 #include "yb/util/debug-util.h"
@@ -48,7 +49,7 @@ Result<EncryptionParamsPtr> UniverseKeyManager::GetUniverseParamsWithVersion(
   auto universe_keys = universe_key_registry_.universe_keys();
   auto it = universe_keys.find(version_id);
   if (it == universe_keys.end()) {
-    return STATUS_SUBSTITUTE(
+    return STATUS_FORMAT(
         InvalidArgument, "Key with version number $0 does not exist", version_id);
   }
   return EncryptionParams::FromEncryptionParamsPB(it->second);
@@ -68,6 +69,16 @@ Result<UniverseKeyParams> UniverseKeyManager::GetLatestUniverseParams() {
   universe_key_params.params = VERIFY_RESULT(EncryptionParams::FromEncryptionParamsPB(it->second));
   return universe_key_params;
 }
+
+Result<EncryptionAlgorithmPB> UniverseKeyManager::GetEncryptionAlgorithm() {
+  if (auto algorithm = EncryptionAlgorithmOverride()) {
+    return *algorithm;
+  }
+  std::lock_guard l(mutex_);
+  SCHECK(received_universe_key_registry_, IllegalState, "Universe key registry not received");
+  return universe_key_registry_.encryption_algorithm();
+}
+
 
 Result<bool> UniverseKeyManager::IsEncryptionEnabled() {
   std::lock_guard l(mutex_);

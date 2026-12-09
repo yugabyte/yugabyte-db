@@ -36,6 +36,8 @@
 #include <algorithm>
 #include <iomanip>
 #include <iostream>
+#include <limits>
+#include <optional>
 #include <ostream>
 #include <sstream>
 #include <string>
@@ -63,6 +65,8 @@
 
 #include "yb/common/colocated_util.h"
 #include "yb/common/common_flags.h"
+#include "yb/common/common_net.h"
+#include "yb/common/entity_ids.h"
 #include "yb/common/json_util.h"
 #include "yb/common/ql_type.h"
 #include "yb/common/ql_type_util.h"
@@ -103,17 +107,20 @@
 #include "yb/tools/tools_utils.h"
 #include "yb/tools/xcluster_verify.h"
 
+#include "yb/tserver/tserver_admin.proxy.h"
 #include "yb/tserver/tserver_service.proxy.h"
 
 #include "yb/encryption/encryption_util.h"
 
+#include "yb/util/countdown_latch.h"
+#include "yb/util/enums.h"
 #include "yb/util/format.h"
 #include "yb/util/is_operation_done_result.h"
 #include "yb/util/net/net_util.h"
 #include "yb/util/pb_util.h"
 #include "yb/util/protobuf_util.h"
-#include "yb/util/slice.h"
 #include "yb/util/random_util.h"
+#include "yb/util/slice.h"
 #include "yb/util/status_format.h"
 #include "yb/util/stol_utils.h"
 #include "yb/util/string_case.h"
@@ -167,6 +174,7 @@ using client::YBClientBuilder;
 using client::YBTableName;
 using rpc::RpcController;
 using pb_util::ParseFromSlice;
+using tserver::TabletServerAdminServiceProxy;
 using tserver::TabletServerServiceProxy;
 
 using consensus::ConsensusServiceProxy;
@@ -568,6 +576,12 @@ ClusterAdminClient::ClusterAdminClient(string addrs, MonoDelta timeout)
       timeout_(timeout),
       initted_(false) {}
 
+ClusterAdminClient::ClusterAdminClient(string addrs, MonoDelta timeout, string certs_dir)
+    : master_addr_list_(std::move(addrs)),
+      timeout_(timeout),
+      certs_dir_(std::move(certs_dir)),
+      initted_(false) {}
+
 ClusterAdminClient::ClusterAdminClient(const HostPort& init_master_addr, MonoDelta timeout)
     : init_master_addr_(init_master_addr),
       timeout_(timeout),
@@ -651,7 +665,7 @@ Status ClusterAdminClient::Init() {
 
   // Check if caller will initialize the client and related parts.
   rpc::MessengerBuilder messenger_builder("yb-admin");
-  secure_context_ = VERIFY_RESULT(CreateSecureContextIfNeeded(messenger_builder));
+  secure_context_ = VERIFY_RESULT(CreateSecureContextIfNeeded(messenger_builder, certs_dir_));
   messenger_ = VERIFY_RESULT(messenger_builder.Build());
   proxy_cache_ = std::make_unique<rpc::ProxyCache>(messenger_.get());
 
@@ -1510,56 +1524,128 @@ Status ClusterAdminClient::ListAllMasters() {
   return Status::OK();
 }
 
-Status ClusterAdminClient::ListTabletServersLogLocations() {
+Status ClusterAdminClient::ForEachLiveTabletServer(
+    const std::function<void(
+        const ListTabletServersResponsePB::Entry& server, const HostPort& ts_addr)>& visit,
+    const std::function<void(
+        const ListTabletServersResponsePB::Entry& server,
+        TabletServerSkipReason reason)>& on_skip) {
   RepeatedPtrField<ListTabletServersResponsePB::Entry> servers;
   RETURN_NOT_OK(ListTabletServers(&servers));
-  // Sort alive tservers first so unreachable (DEAD/unknown) nodes appear last,
-  // matching the ordering of list_all_tablet_servers.
+  // Alive tservers first, matching the ordering of list_all_tablet_servers.
   SortListTabletServerEntries(servers);
 
-  if (!servers.empty()) {
-    cout << RightPadToUuidWidth("TS UUID") << kColumnSep
-         << kRpcHostPortHeading << kColumnSep
-         << "LogLocation"
-         << endl;
-  }
-
   for (const ListTabletServersResponsePB::Entry& server : servers) {
-    const auto& ts_uuid = server.instance_id().permanent_uuid();
-    const auto ts_addr_str = FormatFirstHostPort(
-        server.registration().common().private_rpc_addresses());
-
-    // Skip RPCs to known-dead tservers and report them as unavailable so one
-    // unreachable node does not abort listing for the rest of the cluster.
+    // Waiting out the RPC timeout of a dead tserver would stall the rest.
     if (server.has_alive() && !server.alive()) {
-      cout << ts_uuid << kColumnSep << ts_addr_str << kColumnSep << "N/A" << endl;
+      on_skip(server, TabletServerSkipReason::kMarkedDead);
       continue;
     }
 
     const auto rpc_address = SelectServerAddress(server.registration().common());
     if (rpc_address.host().empty()) {
-      LOG(WARNING) << "Tablet server " << ts_uuid << " has no RPC address registered";
-      cout << ts_uuid << kColumnSep << ts_addr_str << kColumnSep << "N/A" << endl;
+      on_skip(server, TabletServerSkipReason::kNoRpcAddress);
       continue;
     }
 
-    HostPort ts_addr = HostPortFromPB(rpc_address);
-    TabletServerServiceProxy ts_proxy(proxy_cache_.get(), ts_addr);
-
-    auto resp = InvokeRpc(
-        &TabletServerServiceProxy::GetLogLocation, ts_proxy, tserver::GetLogLocationRequestPB());
-    if (!resp.ok()) {
-      LOG(WARNING) << "Unable to get log location from tablet server " << ts_uuid
-                   << " at " << ts_addr << ": " << resp.status();
-      cout << ts_uuid << kColumnSep << ts_addr_str << kColumnSep << "N/A" << endl;
-      continue;
-    }
-    cout << ts_uuid << kColumnSep
-         << ts_addr_str << kColumnSep
-         << resp->log_location() << endl;
+    visit(server, HostPortFromPB(rpc_address));
   }
-
   return Status::OK();
+}
+
+Status ClusterAdminClient::ListTabletServersLogLocations() {
+  bool header_printed = false;
+  auto print_row = [&header_printed](
+                       const ListTabletServersResponsePB::Entry& server,
+                       const std::string& location) {
+    if (!header_printed) {
+      cout << RightPadToUuidWidth("TS UUID") << kColumnSep << kRpcHostPortHeading << kColumnSep
+           << "LogLocation" << endl;
+      header_printed = true;
+    }
+    cout << server.instance_id().permanent_uuid() << kColumnSep
+         << FormatFirstHostPort(server.registration().common().private_rpc_addresses())
+         << kColumnSep << location << endl;
+  };
+
+  // An unreachable tserver is reported as N/A rather than failing the listing.
+  return ForEachLiveTabletServer(
+      [&](const ListTabletServersResponsePB::Entry& server, const HostPort& ts_addr) {
+        TabletServerServiceProxy ts_proxy(proxy_cache_.get(), ts_addr);
+        auto resp = InvokeRpc(
+            &TabletServerServiceProxy::GetLogLocation, ts_proxy,
+            tserver::GetLogLocationRequestPB());
+        if (!resp.ok()) {
+          LOG(WARNING) << "Unable to get log location from tablet server "
+                       << server.instance_id().permanent_uuid() << " at " << ts_addr << ": "
+                       << resp.status();
+          print_row(server, "N/A");
+          return;
+        }
+        print_row(server, resp->log_location());
+      },
+      [&](const ListTabletServersResponsePB::Entry& server, TabletServerSkipReason reason) {
+        switch (reason) {
+          case TabletServerSkipReason::kMarkedDead:
+            print_row(server, "N/A");
+            return;
+          case TabletServerSkipReason::kNoRpcAddress:
+            LOG(WARNING) << "Tablet server " << server.instance_id().permanent_uuid()
+                         << " has no RPC address registered";
+            print_row(server, "N/A");
+            return;
+        }
+        FATAL_INVALID_ENUM_VALUE(TabletServerSkipReason, reason);
+      });
+}
+
+Status ClusterAdminClient::ClearRocksDBCache() {
+  // Every reachable tserver is attempted; the last failure, if any, is returned.
+  Status result;
+  RETURN_NOT_OK(ForEachLiveTabletServer(
+      [&](const ListTabletServersResponsePB::Entry& server, const HostPort& ts_addr) {
+        const auto& ts_uuid = server.instance_id().permanent_uuid();
+        TabletServerAdminServiceProxy ts_admin_proxy(proxy_cache_.get(), ts_addr);
+        tserver::ClearRocksDBCacheRequestPB req;
+        req.set_dest_uuid(ts_uuid);
+        auto resp = InvokeRpc(
+            &TabletServerAdminServiceProxy::ClearRocksDBCache, ts_admin_proxy, req);
+        if (!resp.ok()) {
+          result = resp.status().CloneAndPrepend(Format("tserver $0 at $1", ts_uuid, ts_addr));
+          LOG(WARNING) << result;
+          return;
+        }
+        cout << "Cleared RocksDB cache on tserver " << ts_uuid << " at " << ts_addr << ": closed "
+             << resp->table_readers_evicted() << " table readers, "
+             << (resp->has_block_cache_evicted_bytes()
+                     ? Format(
+                           "evicted $0 bytes from block cache", resp->block_cache_evicted_bytes())
+                     : "block cache disabled")
+             << endl;
+      },
+      [&](const ListTabletServersResponsePB::Entry& server, TabletServerSkipReason reason) {
+        const auto& ts_uuid = server.instance_id().permanent_uuid();
+        switch (reason) {
+          case TabletServerSkipReason::kMarkedDead:
+            cout << "Skipped tserver " << ts_uuid << ": marked DEAD by the master" << endl;
+            return;
+          case TabletServerSkipReason::kNoRpcAddress:
+            // The process may well be running with a warm cache, so this is a failure of the
+            // command.
+            result = STATUS_FORMAT(NotFound, "tserver $0 has no RPC address registered", ts_uuid);
+            LOG(WARNING) << result;
+            return;
+        }
+        FATAL_INVALID_ENUM_VALUE(TabletServerSkipReason, reason);
+      }));
+
+  // Printed after the per-tserver lines so scripts that match those lines are unaffected.
+  cout << "Note: the OS page cache and table readers still used by in-flight scans can still "
+          "hold RocksDB data, so reads are warmer than after a restart; YSQL-level caches are "
+          "untouched. To drop the page cache on Linux, run "
+          "'sync; echo 3 > /proc/sys/vm/drop_caches' as root on each host." << endl;
+
+  return result;
 }
 
 Status ClusterAdminClient::ListTables(bool include_db_type,
@@ -1808,6 +1894,52 @@ Status DoListTablets(
 Status ClusterAdminClient::ListTablets(
     const YBTableName& table_name, int max_tablets, bool json, bool followers) {
   return DoListTablets(*yb_client_, table_name, max_tablets, json, followers);
+}
+
+Status ClusterAdminClient::GetTableTierInfo(const YBTableName& table_name) {
+  std::vector<TabletId> tablet_uuids;
+  std::vector<master::TabletLocationsPB> locations;
+  RETURN_NOT_OK(TableTraits<YBTableName>::GetTablets(
+      *yb_client_, table_name, 0 /* max_tablets: all */, tablet_uuids, &locations));
+
+  const int kTierColWidth = 10;
+  std::cout << RightPadToUuidWidth("Tablet-UUID") << kColumnSep
+            << RightPadToUuidWidth("TS-UUID") << kColumnSep
+            << RightPadToWidth("Role", kTierColWidth) << kColumnSep
+            << RightPadToWidth("Tier", kTierColWidth) << kColumnSep
+            << RightPadToWidth("Target", kTierColWidth) << kColumnSep << "Migration" << std::endl;
+  size_t replicas = 0, on_target = 0, migrating = 0, failed = 0, untargeted = 0;
+  for (size_t i = 0; i < tablet_uuids.size(); ++i) {
+    for (const auto& replica : locations[i].replicas()) {
+      ++replicas;
+      // No tier while the replica straddles two: a migration is moving its files.
+      const auto tier = replica.has_current_storage_tier() ? replica.current_storage_tier() : "-";
+      std::string target = "-";
+      std::string migration = "-";
+      if (replica.has_target_storage_tier()) {
+        target = replica.target_storage_tier();
+        migration = tserver::TierMigrationStatusPB::State_Name(replica.tier_migration_state());
+        if (replica.tier_migration_state() == tserver::TierMigrationStatusPB::FAILED) {
+          ++failed;
+        } else if (replica.current_storage_tier() == target) {
+          ++on_target;
+        } else {
+          ++migrating;
+        }
+      } else {
+        ++untargeted;
+      }
+      std::cout << tablet_uuids[i] << kColumnSep
+                << replica.ts_info().permanent_uuid() << kColumnSep
+                << RightPadToWidth(PeerRole_Name(replica.role()), kTierColWidth) << kColumnSep
+                << RightPadToWidth(tier, kTierColWidth) << kColumnSep
+                << RightPadToWidth(target, kTierColWidth) << kColumnSep << migration << std::endl;
+    }
+  }
+  std::cout << replicas << " replica(s): " << on_target << " on their target tier, " << migrating
+            << " migrating, " << failed << " failed, " << untargeted << " without a target"
+            << std::endl;
+  return Status::OK();
 }
 
 Status ClusterAdminClient::LaunchBackfillIndexForTable(const YBTableName& table_name) {
@@ -2348,7 +2480,11 @@ Status ClusterAdminClient::FillPlacementInfo(
   // It is possible that placement_info_splits is empty, that is ok.
   // It just means we have no placement constraints on the total num replicas.
 
-  std::unordered_map<std::string, int> placement_to_min_replicas;
+  struct ReplicaLimits {
+    int64_t min_num_replicas = 0;
+    std::optional<int64_t> max_num_replicas = 0;
+  };
+  std::unordered_map<std::string, ReplicaLimits> placement_to_replica_limits;
   for (auto& placement_info_split : placement_info_splits) {
     StripWhiteSpace(&placement_info_split);
     if (placement_info_split.empty()) {
@@ -2358,21 +2494,49 @@ Status ClusterAdminClient::FillPlacementInfo(
     std::vector<std::string> placement_block_split =
         strings::Split(placement_info_split, ":", strings::AllowEmpty());
 
-    if (placement_block_split.size() == 0 || placement_block_split.size() > 2) {
+    if (placement_block_split.empty() || placement_block_split.size() > 3 ||
+        std::any_of(
+            placement_block_split.begin(), placement_block_split.end(),
+            [](const auto& component) { return component.empty(); })) {
       return STATUS(
           InvalidCommand,
-          "Each placement block must be of the form 'cloud.region.zone:[min_replica_count]'. "
+          "Each placement block must be of the form "
+          "'cloud.region.zone[:min_replica_count[:max_replica_count]]'. "
           "Invalid placement block: " + placement_info_split);
     }
 
     int min_replicas = 1;
-    if (placement_block_split.size() == 2) {
+    if (placement_block_split.size() >= 2) {
       min_replicas = VERIFY_RESULT(CheckedStoi(placement_block_split[1]));
     }
-    placement_to_min_replicas[placement_block_split[0]] += min_replicas;
+    std::optional<int64_t> max_replicas;
+    if (placement_block_split.size() == 3) {
+      max_replicas = VERIFY_RESULT(CheckedStoi(placement_block_split[2]));
+    }
+
+    auto& replica_limits = placement_to_replica_limits[placement_block_split[0]];
+    replica_limits.min_num_replicas += min_replicas;
+    if (replica_limits.max_num_replicas && max_replicas) {
+      *replica_limits.max_num_replicas += *max_replicas;
+    } else {
+      replica_limits.max_num_replicas.reset();
+    }
   }
 
-  for (auto& [placement_block, min_replicas] : placement_to_min_replicas) {
+  for (const auto& [placement_block, replica_limits] : placement_to_replica_limits) {
+    if (replica_limits.min_num_replicas < std::numeric_limits<int32_t>::min() ||
+        replica_limits.min_num_replicas > std::numeric_limits<int32_t>::max()) {
+      return STATUS_FORMAT(
+          InvalidCommand, "Aggregated min replica count is out of range for placement block $0",
+          placement_block);
+    }
+    if (replica_limits.max_num_replicas &&
+        (*replica_limits.max_num_replicas < std::numeric_limits<int32_t>::min() ||
+         *replica_limits.max_num_replicas > std::numeric_limits<int32_t>::max())) {
+      return STATUS_FORMAT(
+          InvalidCommand, "Aggregated max replica count is out of range for placement block $0",
+          placement_block);
+    }
     std::vector<std::string> blocks = strings::Split(placement_block, ".",
                                                     strings::AllowEmpty());
     auto* pb = placement_info_pb->add_placement_blocks();
@@ -2410,7 +2574,24 @@ Status ClusterAdminClient::FillPlacementInfo(
       pb->mutable_cloud_info()->set_placement_zone(blocks[2]);
     }
 
-    pb->set_min_num_replicas(min_replicas);
+    pb->set_min_num_replicas(static_cast<int32_t>(replica_limits.min_num_replicas));
+    if (replica_limits.max_num_replicas) {
+      pb->set_max_num_replicas(static_cast<int32_t>(*replica_limits.max_num_replicas));
+    }
+  }
+
+  // Explicit maxima require unambiguously attributing each tserver to one placement block, so
+  // they cannot be combined with wildcard (partially-specified) blocks anywhere in the placement.
+  // The master rejects this as well (CatalogManagerUtil::ValidateMaxNumReplicasFields), but
+  // failing here gives a friendlier error.
+  if (PlacementInfoHasMaxNumReplicas(*placement_info_pb)) {
+    for (const auto& block : placement_info_pb->placement_blocks()) {
+      if (IsWildcardCloudInfo(block.cloud_info())) {
+        return STATUS(InvalidCommand,
+            "Max replica counts are not supported in combination with wildcard placements. "
+            "Invalid placement block: " + block.cloud_info().ShortDebugString());
+      }
+    }
   }
 
   return Status::OK();
@@ -4033,6 +4214,26 @@ Status ClusterAdminClient::RotateUniverseKeyInMemory(const std::string& key_id) 
   return Status::OK();
 }
 
+Status ClusterAdminClient::SetEncryptionAlgorithm(encryption::EncryptionAlgorithmPB algorithm) {
+  RETURN_NOT_OK_PREPEND(WaitUntilMasterLeaderReady(), "Wait for master leader failed!");
+  rpc::RpcController rpc;
+  rpc.set_timeout(timeout_);
+
+  master::SetEncryptionAlgorithmRequestPB req;
+  master::SetEncryptionAlgorithmResponsePB resp;
+  req.set_algorithm(algorithm);
+  RETURN_NOT_OK_PREPEND(
+      master_encryption_proxy_->SetEncryptionAlgorithm(req, &resp, &rpc),
+      "MasterServiceImpl::SetEncryptionAlgorithm call fails.");
+  if (resp.has_error()) {
+    return StatusFromPB(resp.error().status());
+  }
+
+  std::cout << "Encryption algorithm for new files set to "
+            << encryption::EncryptionAlgorithmName(algorithm) << "\n";
+  return Status::OK();
+}
+
 Status ClusterAdminClient::DisableEncryptionInMemory() {
   RETURN_NOT_OK_PREPEND(WaitUntilMasterLeaderReady(), "Wait for master leader failed!");
   rpc::RpcController rpc;
@@ -4258,6 +4459,86 @@ Status ClusterAdminClient::GetCDCDBStreamInfo(const std::string& db_stream_id) {
   return Status::OK();
 }
 
+Status ClusterAdminClient::PrepareReplicationSlotsForTransactionalDDL(
+    const std::string& slot_name) {
+  master::PrepareReplicationSlotsForTransactionalDDLRequestPB req;
+  master::PrepareReplicationSlotsForTransactionalDDLResponsePB resp;
+  if (!slot_name.empty()) {
+    req.set_replication_slot_name(slot_name);
+  }
+
+  RpcController rpc;
+  rpc.set_timeout(timeout_);
+  RETURN_NOT_OK(master_replication_proxy_->PrepareReplicationSlotsForTransactionalDDL(
+      req, &resp, &rpc));
+  if (resp.has_error()) {
+    return StatusFromPB(resp.error().status());
+  }
+
+  if (!resp.skipped_slots().empty()) {
+    cout << "Skipped replication slots: "
+         << CollectionToString(
+                resp.skipped_slots(),
+                [](const auto& s) {
+                  return Format("$0 ($1)", s.replication_slot_name(), s.reason());
+                })
+         << "\n";
+  }
+  if (resp.slots().empty()) {
+    cout << "No replication slots to prepare\n";
+    return Status::OK();
+  }
+  RETURN_NOT_OK(InvalidateCDCStreamMetadataCaches());
+  cout << "Prepared replication slots for transactional DDL: "
+       << CollectionToString(resp.slots(), [](const auto& s) { return s.replication_slot_name(); })
+       << "\n";
+  return Status::OK();
+}
+
+Status ClusterAdminClient::InvalidateCDCStreamMetadataCaches() {
+  // The added tables are all on the sys catalog tablet, which only the masters serve. A tserver
+  // reloads the stream from the master leader at VWAL init.
+  std::vector<std::pair<std::string, HostPort>> servers;
+  std::vector<std::string> failures;
+  const auto masters = VERIFY_RESULT(GetAllMasters());
+  for (const auto& master : masters.masters()) {
+    const auto& uuid = master.instance_id().permanent_uuid();
+    if (master.has_error()) {
+      failures.push_back(Format("master $0: $1", uuid, StatusFromPB(master.error())));
+      continue;
+    }
+    auto host_port = HostPortFromPB(SelectServerAddress(master.registration()));
+    servers.emplace_back(Format("master $0 at $1", uuid, host_port), host_port);
+  }
+  cdc::InvalidateStreamMetadataCacheRequestPB req;
+  std::vector<std::unique_ptr<cdc::CDCServiceProxy>> proxies;
+  std::vector<cdc::InvalidateStreamMetadataCacheResponsePB> resps(servers.size());
+  std::vector<RpcController> controllers(servers.size());
+  CountDownLatch latch(servers.size());
+  for (size_t i = 0; i != servers.size(); ++i) {
+    proxies.push_back(
+        std::make_unique<cdc::CDCServiceProxy>(proxy_cache_.get(), servers[i].second));
+    controllers[i].set_timeout(timeout_);
+    proxies[i]->InvalidateStreamMetadataCacheAsync(
+        req, &resps[i], &controllers[i], [&latch] { latch.CountDown(); });
+  }
+  latch.Wait();
+
+  for (size_t i = 0; i != servers.size(); ++i) {
+    auto status = controllers[i].status();
+    if (status.ok() && resps[i].has_error()) {
+      status = StatusFromPB(resps[i].error().status());
+    }
+    if (!status.ok()) {
+      failures.push_back(Format("$0: $1", servers[i].first, status));
+    }
+  }
+  SCHECK_FORMAT(failures.empty(), ServiceUnavailable, "$0", JoinStrings(failures, "; "));
+
+  cout << "Invalidated the CDC stream metadata caches on " << servers.size() << " masters\n";
+  return Status::OK();
+}
+
 Status ClusterAdminClient::DisableDynamicTableAdditionOnCDCSDKStream(const std::string& stream_id) {
   master::DisableDynamicTableAdditionOnCDCSDKStreamRequestPB req;
   master::DisableDynamicTableAdditionOnCDCSDKStreamResponsePB resp;
@@ -4277,6 +4558,62 @@ Status ClusterAdminClient::DisableDynamicTableAdditionOnCDCSDKStream(const std::
 
   cout << "Successfully disabled dynamic table addition on CDC stream: " << stream_id << "\n";
 
+  return Status::OK();
+}
+
+Status ClusterAdminClient::SetReplicationSlotCatalogBarrier(const std::string& slot_name) {
+  master::SetReplicationSlotCatalogBarrierRequestPB req;
+  req.set_replication_slot_name(slot_name);
+  const auto resp = VERIFY_RESULT(InvokeRpc(
+      &master::MasterReplicationProxy::SetReplicationSlotCatalogBarrier,
+      *master_replication_proxy_, req));
+
+  cout << "Catalog barrier of replication slot " << slot_name << " is at "
+       << HybridTime(resp.barrier_ht()) << endl;
+  return Status::OK();
+}
+
+Status ClusterAdminClient::PauseReplicationSlot(
+    const std::string& slot_name, MonoDelta timeout) {
+  master::PauseReplicationSlotRequestPB req;
+  req.set_replication_slot_name(slot_name);
+
+  const auto deadline = CoarseMonoClock::Now() + timeout;
+  bool waiting = false;
+  while (true) {
+    const auto resp = VERIFY_RESULT(InvokeRpcNoResponseCheck(
+        &master::MasterReplicationProxy::PauseReplicationSlot, *master_replication_proxy_, req));
+    if (!resp.has_error()) {
+      break;
+    }
+    auto status = StatusFromPB(resp.error().status());
+    if (!status.IsTryAgain()) {
+      return status;
+    }
+    if (CoarseMonoClock::Now() >= deadline) {
+      return STATUS_FORMAT(
+          TimedOut, "$0. Waited $1 seconds; rerun the command until it succeeds",
+          status.message().ToBuffer(), timeout.ToSeconds());
+    }
+    if (!waiting) {
+      cout << "Waiting up to " << timeout.ToSeconds() << " seconds for the restart time of "
+           << "replication slot " << slot_name << " to reach its catalog barrier time" << endl;
+      waiting = true;
+    }
+    SleepFor(1s);
+  }
+
+  cout << "Paused replication slot " << slot_name << endl;
+  return Status::OK();
+}
+
+Status ClusterAdminClient::ReleaseReplicationSlot(const std::string& slot_name) {
+  master::ReleaseReplicationSlotRequestPB req;
+  req.set_replication_slot_name(slot_name);
+  RETURN_NOT_OK(InvokeRpc(
+      &master::MasterReplicationProxy::ReleaseReplicationSlot, *master_replication_proxy_, req));
+
+  cout << "Released replication slot " << slot_name << endl;
   return Status::OK();
 }
 
@@ -4811,6 +5148,43 @@ Status ClusterAdminClient::GetReplicationInfo(const std::string& replication_gro
 
   cout << resp.DebugString();
   return Status::OK();
+}
+
+Result<rapidjson::Document> ClusterAdminClient::GetPersistenceBlockMap() {
+  const auto catalog_entry = VERIFY_RESULT(XClusterClient().GetPersistenceBlockMap());
+
+  // Construct database OID->name mapping.
+  std::unordered_map<uint32_t, NamespaceName> database_names;
+  // A dropped database keeps its entry until master erases it in some corner cases, so name
+  // non-running ones too.
+  for (const auto& namespace_info : VERIFY_RESULT(yb_client_->ListNamespaces(
+           client::IncludeNonrunningNamespaces::kTrue, YQL_DATABASE_PGSQL))) {
+    if (auto db_oid = GetPgsqlDatabaseOid(namespace_info.id.id()); db_oid.ok()) {
+      database_names[*db_oid] = namespace_info.id.name();
+    }
+  }
+
+  rapidjson::Document document;
+  document.SetObject();
+  auto& allocator = document.GetAllocator();
+  AddStringField("version", std::to_string(catalog_entry.version()), &document, &allocator);
+  rapidjson::Value databases(rapidjson::kArrayType);
+  for (const auto& [db_oid, blocked_through_ht_repr] :
+       catalog_entry.persistence_block_map().blocked_through_ht()) {
+    rapidjson::Value json_entry(rapidjson::kObjectType);
+    AddStringField("database_oid", std::to_string(db_oid), &json_entry, &allocator);
+    auto it = database_names.find(db_oid);
+    AddStringField(
+        "database_name", it == database_names.end() ? "" : it->second, &json_entry, &allocator);
+    const auto blocked_through_ht = HybridTime::FromPB(blocked_through_ht_repr);
+    AddStringField(
+        "blocked_through",
+        blocked_through_ht == HybridTime::kMax ? "max" : HybridTimeToString(blocked_through_ht),
+        &json_entry, &allocator);
+    databases.PushBack(json_entry, allocator);
+  }
+  document.AddMember("databases", databases, allocator);
+  return document;
 }
 
 Result<rapidjson::Document> ClusterAdminClient::GetXClusterSafeTime(bool include_lag_and_skew) {
@@ -5480,7 +5854,8 @@ Status ExpandColocationParent(
 Status ClusterAdminClient::VerifyXClusterGroup(
     const xcluster::ReplicationGroupId& replication_group_id,
     const GroupVerifyOptions& options,
-    const std::unordered_set<TableId>& skip_source_table_ids) {
+    const std::unordered_set<TableId>& skip_source_table_ids,
+    const std::string& source_certs_dir) {
   const auto group_info = VERIFY_RESULT(
       XClusterClient().GetUniverseReplicationInfo(replication_group_id));
   SCHECK_FORMAT(
@@ -5495,7 +5870,7 @@ Status ClusterAdminClient::VerifyXClusterGroup(
       replication_group_id);
   const auto source_master_addrs =
       HostPort::ToCommaSeparatedString(group_info.source_master_addrs);
-  ClusterAdminClient source(source_master_addrs, timeout_);
+  ClusterAdminClient source(source_master_addrs, timeout_, source_certs_dir);
   RETURN_NOT_OK_PREPEND(
       source.Init(),
       Format("Unable to connect to source masters at [$0]", source_master_addrs));

@@ -60,7 +60,7 @@ void od_config_init(od_config_t *config)
 
 	/* YB */
 	config->yb_use_auth_backend = true;
-	config->yb_optimized_extended_query_protocol = true;
+	config->yb_cert_auth = true;
 	config->yb_enable_multi_route_pool = true;
 	// Same default as the value of ysql_max_connections.
 	config->yb_ysql_max_connections = 300;
@@ -69,16 +69,16 @@ void od_config_init(od_config_t *config)
 	config->TEST_yb_auth_delay_ms = 0;
 	config->yb_max_prepared_statements = 0;
 	config->yb_tcmalloc_gc_interval = 300;
-	config->yb_enable_parse_queue_tracking = true;
 	config->yb_wait_for_rfq_on_sync = true;
 	config->yb_backend_drain_timeout_ms = 100;
+	config->yb_data_directory = NULL;
 
 	od_list_init(&config->listen);
 }
 
 void od_config_reload(od_config_t *current_config, od_config_t *new_config)
 {
-	/* YB: These are not thread safe, just kept here for ease of merge */
+	/* YB: Every field copied here must be _Atomic in od_config_t */
 	current_config->client_max_set = new_config->client_max_set;
 	current_config->client_max = new_config->client_max;
 	current_config->client_max_routing = new_config->client_max_routing;
@@ -96,8 +96,6 @@ void od_config_reload(od_config_t *current_config, od_config_t *new_config)
 		new_config->yb_max_prepared_statements;
 	current_config->yb_tcmalloc_gc_interval =
 		new_config->yb_tcmalloc_gc_interval;
-	current_config->yb_enable_parse_queue_tracking =
-		new_config->yb_enable_parse_queue_tracking;
 	current_config->yb_backend_drain_timeout_ms =
 		new_config->yb_backend_drain_timeout_ms;
 }
@@ -130,6 +128,8 @@ void od_config_free(od_config_t *config)
 		if (config->hba_file)
 			free(config->hba_file);
 	}
+	if (config->yb_data_directory)
+		free(config->yb_data_directory);
 }
 
 od_config_listen_t *od_config_listen_add(od_config_t *config)
@@ -145,6 +145,7 @@ od_config_listen_t *od_config_listen_add(od_config_t *config)
 
 	listen->tls_opts = od_tls_opts_alloc();
 	if (listen->tls_opts == NULL) {
+		free(listen);
 		return NULL;
 	}
 
@@ -380,8 +381,8 @@ void od_config_print(od_config_t *config, od_logger_t *logger)
 	od_log(logger, "config", NULL, NULL, "yb_use_auth_backend     %s",
 	       od_config_yes_no(config->yb_use_auth_backend));
 
-	od_log(logger, "config", NULL, NULL, "yb_optimized_extended_query_protocol %s",
-			od_config_yes_no(config->yb_optimized_extended_query_protocol));
+	od_log(logger, "config", NULL, NULL, "yb_cert_auth            %s",
+	       od_config_yes_no(config->yb_cert_auth));
 
 	od_log(logger, "config", NULL, NULL, "yb_enable_multi_route_pool     %s",
 	       od_config_yes_no(config->yb_enable_multi_route_pool));
@@ -419,10 +420,6 @@ void od_config_print(od_config_t *config, od_logger_t *logger)
 	       config->yb_max_prepared_statements);
 
 	od_log(logger, "config", NULL, NULL,
-	       "yb_enable_parse_queue_tracking %s",
-	       od_config_yes_no(config->yb_enable_parse_queue_tracking));
-
-	od_log(logger, "config", NULL, NULL,
 	       "yb_wait_for_rfq_on_sync        %s",
 	       od_config_yes_no(config->yb_wait_for_rfq_on_sync));
 
@@ -430,7 +427,7 @@ void od_config_print(od_config_t *config, od_logger_t *logger)
 	od_log(logger, "config", NULL, NULL, "SCRAM auth metod:       OK");
 #endif
 
-	od_log(logger, "config", NULL, NULL, "");
+	od_log(logger, "config", NULL, NULL, "%s", "");
 	od_list_t *i;
 	od_list_foreach(&config->listen, i)
 	{
@@ -462,6 +459,6 @@ void od_config_print(od_config_t *config, od_logger_t *logger)
 			od_log(logger, "config", NULL, NULL,
 			       "  tls_protocols %s",
 			       listen->tls_opts->tls_protocols);
-		od_log(logger, "config", NULL, NULL, "");
+		od_log(logger, "config", NULL, NULL, "%s", "");
 	}
 }

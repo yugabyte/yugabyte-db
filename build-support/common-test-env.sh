@@ -831,12 +831,17 @@ determine_test_timeout() {
             $rel_test_binary == "tests-pgwrapper/pg_libpq_err-test" ||
             $rel_test_binary == "tests-pgwrapper/pg_mini-test" ||
             $rel_test_binary == "tests-pgwrapper/pg_wrapper-test" ||
+            $rel_test_binary == "tests-integration-tests/ysql_major_extension_upgrade-test" ||
             $rel_test_binary == "tests-integration-tests/ysql_major_upgrade_check-test" ||
+            $rel_test_binary == "tests-integration-tests/ysql_major_upgrade_expression_pushdown-test" ||
+            $rel_test_binary == "tests-integration-tests/skip_prefix_locks_upgrade-itest" ||
+            $rel_test_binary == "tests-integration-tests/ysql_major_extension_upgrade-test" ||
             $rel_test_binary == "tests-tools/yb-admin-snapshot-schedule-test" ) ||
           ( $build_root_basename =~ ^asan &&
             ( $rel_test_binary == "tests-integration-tests/pg_partman-test" )) ||
           ( $build_root_basename =~ ^tsan &&
             ( $rel_test_binary == "tests-pgwrapper/geo_transactions-test" ||
+              $rel_test_binary == "tests-pgwrapper/pg_catalog_version-test" ||
               $rel_test_binary == "tests-pgwrapper/pg_ddl_atomicity-test" ||
               $rel_test_binary == "tests-pgwrapper/pg_mini-test" ||
               $rel_test_binary == "tests-pgwrapper/pg_wait_on_conflict-test" ||
@@ -2092,6 +2097,8 @@ run_python_doctest() {
           $python_file == cloud/* ||
           $python_file == src/postgres/contrib/pgcrypto/scripts/pgp_session_data.py ||
           $python_file == src/postgres/src/test/locale/sort-test.py ||
+          $python_file == src/postgres/src/test/* ||
+          $python_file == src/postgres/contrib/* ||
           $python_file == src/postgres/third-party-extensions/* ||
           $python_file == bin/test_bsopt.py ||
           $python_file == python/ai/rag_agent/* ||

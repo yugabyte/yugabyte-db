@@ -66,7 +66,10 @@ public class TestStatementsQtext extends BasePgSQLTest {
    * }
    */
   private static void verifyStatementsEmpty() throws Exception {
-    MiniYBDaemon ts = (MiniYBDaemon) miniCluster.getTabletServers().values().toArray()[0];
+    // Use the tserver the default connection (contact point 0) ran the huge query on.
+    String pgHost = miniCluster.getPostgresContactPoints().get(0).getHostString();
+    MiniYBDaemon ts = miniCluster.getTabletServers().values().stream()
+        .filter(d -> d.getLocalhostIP().equals(pgHost)).findFirst().get();
     URL url = new URL(
         String.format("http://%s:%d/statements", ts.getLocalhostIP(), ts.getPgsqlWebPort()));
     try (Scanner scanner = new Scanner(url.openConnection().getInputStream())) {

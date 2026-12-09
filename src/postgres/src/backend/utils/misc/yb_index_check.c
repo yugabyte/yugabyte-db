@@ -233,7 +233,7 @@ static List *get_partial_index_predicate(Relation baserel, Relation indexrel,
 /* Log-table and error reporting */
 static const char *index_inconsistency_error_category_string(YbIndexCorruptionErrors err);
 static YbIndexCorruptionErrors index_inconsistency_error_category_from_string(const char *str);
-static void col_to_jsonb_repr(JsonbParseState **pstate, TupleTableSlot *outslot,
+static void col_to_jsonb_repr(JsonbInState *pstate, TupleTableSlot *outslot,
 							  int slot_attno, Form_pg_attribute attr);
 static Datum populate_table_cols_data(TupleTableSlot *outslot, Relation indexrel);
 static Datum populate_index_cols_data(TupleTableSlot *outslot, Relation indexrel);
@@ -295,8 +295,16 @@ yb_index_check(PG_FUNCTION_ARGS)
 	 */
 	char		relkind = get_rel_relkind(indexoid);
 
+	/*
+	 * A '\0' relkind means there is no such relation; any other non-index
+	 * relkind means the OID names something that is not an index. The argument
+	 * is a bare OID, so both are ordinary caller error rather than a symptom of
+	 * concurrent DDL -- say a caller reading OIDs out of pg_class.
+	 */
 	if (relkind != RELKIND_INDEX && relkind != RELKIND_PARTITIONED_INDEX)
-		elog(ERROR, "Object is not an index");
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_OBJECT),
+				 errmsg("index with OID %u does not exist", indexoid)));
 
 	List	   *leaf_indexes = lock_index_check_relations(indexoid);
 
@@ -372,7 +380,6 @@ yb_index_check(PG_FUNCTION_ARGS)
 	rsinfo->setResult = log_store.tupstore;
 	rsinfo->setDesc = log_store.tupdesc;
 
-	tuplestore_donestoring(log_store.tupstore);
 	return (Datum) 0;
 }
 
@@ -386,9 +393,8 @@ do_index_check(Oid indexoid, bool multi_snapshot_mode, YbIndexInconsistencyLogSt
 	/* lock_index_check_relations() already holds AccessShareLock on indexrel/baserel. */
 	Relation	indexrel = relation_open(indexoid, NoLock);
 
-	if (indexrel->rd_rel->relkind != RELKIND_INDEX)
-		elog(ERROR, "Object is not an index");
-
+	/* lock_index_check_relations() returns scannable leaves only. */
+	Assert(indexrel->rd_rel->relkind == RELKIND_INDEX);
 	Assert(indexrel->rd_index);
 
 	if (indexrel->rd_rel->relam != LSM_AM_OID)
@@ -429,7 +435,10 @@ do_index_check(Oid indexoid, bool multi_snapshot_mode, YbIndexInconsistencyLogSt
  *
  * 1. DDL on the table/index: AccessShareLock blocks most DDL, including DROP,
  *    TRUNCATE, non-concurrent DETACH PARTITION and most ALTER TABLEs.
- *    DML is left unblocked.
+ *    DML is left unblocked. It does not block DDL that commits before the
+ *    lock is granted: indexoid reaches us already resolved (a regclass
+ *    argument resolves at parse time), so every OID here must be rechecked
+ *    once its lock is held.
  *
  * 2. ATTACH PARTITION: AccessShareLock is insufficient here, as ATTACH
  *    PARTITION takes ShareUpdateExclusiveLock. Instead the partition list
@@ -459,6 +468,29 @@ lock_index_check_relations(Oid indexoid)
 
 	/* find_all_inheritors() locks the descendants, but not indexoid itself. */
 	LockRelationOid(indexoid, AccessShareLock);
+
+	/*
+	 * Recheck indexoid existence after acquiring the lock.
+	 *
+	 * If a concurrent DROP committed while we were waiting for the lock, proceeding
+	 * with catalog lookups below will trigger internal errors ("cache lookup failed"
+	 * in find_all_inheritors() or "could not open relation" in relation_open()).
+	 *
+	 * This must stay immediately after LockRelationOid(). Moving this below any
+	 * catalog lookup reopens race conditions.
+	 *
+	 * Because the caller already verified relkind before blocking, a missing OID
+	 * here specifically indicates a concurrent DROP, so it gets a different
+	 * message from the relkind check above. Both raise ERRCODE_UNDEFINED_OBJECT,
+	 * making the message the only discriminator -- the stress-test workloads that
+	 * run DDL alongside this check allowlist expected errors by message substring,
+	 * not by SQLSTATE.
+	 */
+	if (!SearchSysCacheExists1(RELOID, ObjectIdGetDatum(indexoid)))
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_OBJECT),
+				 errmsg("index with OID %u was concurrently dropped", indexoid)));
+
 	all_indexes = find_all_inheritors(indexoid, AccessShareLock, NULL);
 
 	foreach(lc, all_indexes)
@@ -1381,6 +1413,10 @@ detect_index_issues(Relation baserel, Relation indexrel,
 			time(&batch_start_time);
 		}
 
+		/* Index and IndexOnlyScan nodes require estate->es_snapshot to be populated. */
+		Assert(ActiveSnapshotSet());
+		estate->es_snapshot = RegisterSnapshot(GetActiveSnapshot());
+
 		while (!batch_complete && (outslot = ExecProcNode(planstate)))
 		{
 			issue_detection_check(outslot, baserel, indexrel, equality_opcodes, log_store);
@@ -1433,6 +1469,7 @@ detect_index_issues(Relation baserel, Relation indexrel,
 
 		execution_complete = execution_complete || !outslot;
 		ExecEndNode(planstate);
+		UnregisterSnapshot(estate->es_snapshot);
 		MemoryContextSwitchTo(oldctxt);
 		cleanup_estate(estate);
 		++batchcount;
@@ -1485,7 +1522,21 @@ init_estate(EState *estate, Relation baserel)
 	rte->rtekind = RTE_RELATION;
 	rte->relid = RelationGetRelid(baserel);
 	rte->relkind = RELKIND_RELATION;
-	ExecInitRangeTable(estate, list_make1(rte));
+	/*
+	 * The single range-table entry (RT index 1) is the relation scanned by the
+	 * plan; mark it unpruned so ExecGetRangeTableRelation will open it.
+	 */
+	ExecInitRangeTable(estate, list_make1(rte),
+					   NIL,	/* permInfos */
+					   bms_make_singleton(1) /* unpruned_relids */ );
+
+	/*
+	 * The PlannedStmt is required to be populated in order to pass down a hint
+	 * to the storage access methods on whether the relation being scanned is
+	 * read-only (see ScanRelIsReadOnly()). A stub PlannedStmt implies read-only
+	 * which matches yb_index_check's scan-only plans.
+	 */
+	estate->es_plannedstmt = makeNode(PlannedStmt);
 
 	estate->es_param_exec_vals =
 		(ParamExecData *) palloc0(yb_bnl_batch_size * sizeof(ParamExecData));
@@ -1778,7 +1829,7 @@ yb_compute_row_ybctid(PG_FUNCTION_ARGS)
 	Oid			relid = PG_GETARG_OID(0);
 	Relation	rel = RelationIdGetRelation(relid);
 	TupleTableSlot *slot = MakeTupleTableSlot(RelationGetDescr(rel),
-											  &TTSOpsVirtual);
+											  &TTSOpsVirtual, 0);
 	Form_pg_index index = rel->rd_index;
 
 	ExecStoreHeapTupleDatum(PG_GETARG_DATUM(1), slot);
@@ -1837,7 +1888,7 @@ index_inconsistency_error_category_from_string(const char *str)
  * the column.
  */
 static void
-col_to_jsonb_repr(JsonbParseState **pstate, TupleTableSlot *outslot,
+col_to_jsonb_repr(JsonbInState *pstate, TupleTableSlot *outslot,
 				  int slot_attno, Form_pg_attribute attr)
 {
 	Assert(slot_attno >= 1 && slot_attno <= outslot->tts_tupleDescriptor->natts);
@@ -1901,8 +1952,7 @@ col_to_jsonb_repr(JsonbParseState **pstate, TupleTableSlot *outslot,
 static Datum
 populate_table_cols_data(TupleTableSlot *outslot, Relation indexrel)
 {
-	JsonbParseState *pstate = NULL;
-	JsonbValue *res;
+	JsonbInState pstate = {0};
 	int			indnatts = indexrel->rd_index->indnatts;
 	TupleDesc	indexdesc = RelationGetDescr(indexrel);
 
@@ -1922,8 +1972,8 @@ populate_table_cols_data(TupleTableSlot *outslot, Relation indexrel)
 	for (int i = 0; i < indnatts; i++)
 		col_to_jsonb_repr(&pstate, outslot, 4 + 2 * i, TupleDescAttr(indexdesc, i));
 
-	res = pushJsonbValue(&pstate, WJB_END_OBJECT, NULL);
-	return JsonbPGetDatum(JsonbValueToJsonb(res));
+	pushJsonbValue(&pstate, WJB_END_OBJECT, NULL);
+	return JsonbPGetDatum(JsonbValueToJsonb(pstate.result));
 }
 
 /*
@@ -1932,8 +1982,7 @@ populate_table_cols_data(TupleTableSlot *outslot, Relation indexrel)
 static Datum
 populate_index_cols_data(TupleTableSlot *outslot, Relation indexrel)
 {
-	JsonbParseState *pstate = NULL;
-	JsonbValue *res;
+	JsonbInState pstate = {0};
 	int			indnatts = indexrel->rd_index->indnatts;
 	TupleDesc	indexdesc = RelationGetDescr(indexrel);
 
@@ -1953,8 +2002,8 @@ populate_index_cols_data(TupleTableSlot *outslot, Relation indexrel)
 	for (int i = 0; i < indnatts; i++)
 		col_to_jsonb_repr(&pstate, outslot, 3 + 2 * i, TupleDescAttr(indexdesc, i));
 
-	res = pushJsonbValue(&pstate, WJB_END_OBJECT, NULL);
-	return JsonbPGetDatum(JsonbValueToJsonb(res));
+	pushJsonbValue(&pstate, WJB_END_OBJECT, NULL);
+	return JsonbPGetDatum(JsonbValueToJsonb(pstate.result));
 }
 
 static void

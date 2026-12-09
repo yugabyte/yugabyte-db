@@ -18,6 +18,7 @@ import {
   countMasterAndTServerNodes,
   countRegionsAzsAndNodes,
   getClusterByType,
+  getClusterProviderSpec,
   getProviderIcon,
   getResilientType,
   hasDedicatedNodesForCluster,
@@ -35,6 +36,10 @@ import { PROVIDER_TYPES } from '@app/config';
 import { Star } from '@material-ui/icons';
 import CopyIcon from '../../../../assets/copy_blue.svg';
 import TreeIcon from '@app/redesign/assets/tree-icon.svg';
+import { ENABLE_ADD_PROVIDER_EDIT } from '../../create-universe/helpers/providerConfigurations';
+import { ProviderListItem } from '../../create-universe/helpers/generalSettingsDefaults';
+import { getCloudLabel, getUniverseProviders } from '../edit-provider/providerEditUtils';
+import { ProviderGlyph } from '../edit-provider/ProviderGlyph';
 
 const { Box, styled, Typography, Grid2, Divider } = mui;
 
@@ -189,8 +194,13 @@ export const GeneralTab = () => {
   });
 
   const currentProvider = providers?.find(
-    (provider) => provider.uuid === primaryCluster?.provider_spec?.provider
+    (provider) => provider.uuid === getClusterProviderSpec(primaryCluster)?.provider
   );
+
+  const multiProviders = ENABLE_ADD_PROVIDER_EDIT
+    ? getUniverseProviders(primaryCluster, (providers ?? []) as unknown as ProviderListItem[])
+    : [];
+  const showMultiProviders = multiProviders.length > 1;
 
   const universeUuid = universeData?.info?.universe_uuid ?? '';
   const placementRoute = getEditUniverseSettingsRoute(universeUuid, EditUniverseTabs.PLACEMENT);
@@ -260,15 +270,30 @@ export const GeneralTab = () => {
             <div>
               <span className="header">{t('infrastructureProvider')}</span>{' '}
               <span className="value">
-                <Grid2 container alignItems="center" gap={0.5}>
-                  {providerIcon}
-                  {providerName ?? ''}
-                </Grid2>
+                {showMultiProviders ? (
+                  <Grid2 container alignItems="center" gap={1} data-testid="general-tab-providers">
+                    {multiProviders.map((provider) => (
+                      <Grid2 key={provider.uuid} container alignItems="center" gap={0.5}>
+                        <ProviderGlyph code={provider.code} />
+                        {getCloudLabel(provider.code)}
+                      </Grid2>
+                    ))}
+                  </Grid2>
+                ) : (
+                  <Grid2 container alignItems="center" gap={0.5}>
+                    {providerIcon}
+                    {providerName ?? ''}
+                  </Grid2>
+                )}
               </span>
             </div>
             <div>
               <span className="header">{t('providerConfiguration')}</span>{' '}
-              <span className="value">{currentProvider?.name}</span>
+              <span className="value">
+                {showMultiProviders
+                  ? multiProviders.map((provider) => provider.name ?? provider.uuid).join(', ')
+                  : currentProvider?.name}
+              </span>
             </div>
             <div>
               <span className="header">{t(isK8s ? 'totalPods' : 'totalNodes')}</span>{' '}

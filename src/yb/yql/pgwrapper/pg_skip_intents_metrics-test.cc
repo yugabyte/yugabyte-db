@@ -16,16 +16,16 @@
 #include "yb/client/client.h"
 #include "yb/client/client-test-util.h"
 #include "yb/client/snapshot_test_util.h"
+#include "yb/common/ddl_mode-test-util.h"
 #include "yb/rpc/rpc_controller.h"
+#include "yb/util/backoff_waiter.h"
 #include "yb/util/physical_time.h"
 #include "yb/util/status_log.h"
 #include "yb/util/timestamp.h"
 #include "yb/yql/pgwrapper/libpq_test_base.h"
 #include "yb/yql/pgwrapper/libpq_utils.h"
 
-DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
 DECLARE_bool(ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks);
-DECLARE_bool(enable_object_locking_for_table_locks);
 DECLARE_bool(ysql_cdcsdk_enable_old_namespace_streams);
 
 METRIC_DECLARE_counter(skip_intents_writes);
@@ -36,20 +36,16 @@ namespace pgwrapper {
 class SkipIntentsMetricTest : public pgwrapper::LibPqTestBase {
  protected:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
-    options->extra_master_flags.emplace_back("--ysql_yb_ddl_transaction_block_enabled=true");
-    options->extra_master_flags.emplace_back("--enable_object_locking_for_table_locks=true");
+    ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ false);
     // Needed for RC tests
     options->extra_master_flags.emplace_back("--yb_enable_read_committed_isolation=true");
 
-    options->extra_tserver_flags.emplace_back("--ysql_yb_ddl_transaction_block_enabled=true");
-    options->extra_tserver_flags.emplace_back("--enable_object_locking_for_table_locks=true");
+    ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ false);
     // Needed for RC tests
     options->extra_tserver_flags.emplace_back("--yb_enable_read_committed_isolation=true");
 
     options->extra_tserver_flags.emplace_back(
         "--ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks=true");
-    AppendFlagToAllowedPreviewFlagsCsv(
-        options->extra_tserver_flags, "ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks");
 
     // Set a high max batch size to ensure metric tests stay reliable.
     // If the batch size is too low, inserting rows into a single table might
@@ -79,9 +75,46 @@ class SkipIntentsMetricTest : public pgwrapper::LibPqTestBase {
   }
 };
 
+// Fixture for tests whose outcome must not depend on the isolation level. The parameter is the
+// value for default_transaction_isolation. Serializable is left out: the optimization does not
+// apply to it inside a transaction block, so those tests would assert something different.
+class SkipIntentsIsolationTest : public SkipIntentsMetricTest,
+                                 public ::testing::WithParamInterface<const char*> {
+ protected:
+  Result<PGConn> ConnectAtIsolation() {
+    auto conn = VERIFY_RESULT(Connect());
+    RETURN_NOT_OK(conn.ExecuteFormat("SET default_transaction_isolation TO '$0'", GetParam()));
+    return conn;
+  }
+};
+
+// gtest only accepts alphanumerics and underscores in an instantiated test name.
+std::string IsolationSuffix(const ::testing::TestParamInfo<const char*>& info) {
+  std::string name;
+  for (const char* c = info.param; *c; ++c) {
+    name += (*c == ' ') ? '_' : *c;
+  }
+  return name;
+}
+
+INSTANTIATE_TEST_SUITE_P(, SkipIntentsIsolationTest,
+    ::testing::Values("READ COMMITTED", "REPEATABLE READ"), IsolationSuffix);
+
 class SkipIntentsBasicTest : public SkipIntentsMetricTest,
                             public ::testing::WithParamInterface<const char*> {
 };
+
+namespace {
+
+// Whether the optimization applies to a relation created inside an explicit transaction block at
+// this isolation level. Serializable is the only one left out: it carries no read time, so its
+// operations cannot be pointed at in_txn_limit, and the optimization stays
+// restricted to a top-level statement, which is the whole transaction and has no later read.
+bool SkipIntentsAppliesInTxnBlock(const char* isolation_level) {
+  return strcmp(isolation_level, "SERIALIZABLE") != 0;
+}
+
+}  // namespace
 
 TEST_P(SkipIntentsBasicTest, TestCTASMetricsWithIsolation) {
   const char* isolation_level = GetParam();
@@ -256,6 +289,13 @@ TEST_P(SkipIntentsBasicTest, TestVolatileAlterRewriteMetrics) {
 
 TEST_P(SkipIntentsBasicTest, TestMultiIndexRewriteMetrics) {
   const char* isolation_level = GetParam();
+  // TODO(#34412): A concurrent CREATE INDEX commits between backfill phases. Under
+  // serializable isolation YBCCommitTransaction takes the transaction's first snapshot
+  // after PreCommit_CheckForSerializationFailure has run, leaving an unprepared
+  // SERIALIZABLEXACT that trips an assertion in ReleasePredicateLocks in debug builds.
+  if (strcmp(isolation_level, "SERIALIZABLE") == 0) {
+    GTEST_SKIP() << "Concurrent CREATE INDEX asserts under serializable isolation";
+  }
   auto conn = ASSERT_RESULT(Connect());
 
   ASSERT_OK(conn.ExecuteFormat("SET default_transaction_isolation TO '$0'", isolation_level));
@@ -299,6 +339,13 @@ TEST_P(SkipIntentsBasicTest, TestMultiIndexRewriteMetrics) {
 
 TEST_P(SkipIntentsBasicTest, TestCreateLikeInsertMetrics) {
   const char* isolation_level = GetParam();
+  // TODO(#34412): A concurrent CREATE INDEX commits between backfill phases. Under
+  // serializable isolation YBCCommitTransaction takes the transaction's first snapshot
+  // after PreCommit_CheckForSerializationFailure has run, leaving an unprepared
+  // SERIALIZABLEXACT that trips an assertion in ReleasePredicateLocks in debug builds.
+  if (strcmp(isolation_level, "SERIALIZABLE") == 0) {
+    GTEST_SKIP() << "Concurrent CREATE INDEX asserts under serializable isolation";
+  }
   auto conn = ASSERT_RESULT(Connect());
 
   ASSERT_OK(conn.ExecuteFormat("SET default_transaction_isolation TO '$0'", isolation_level));
@@ -328,7 +375,7 @@ TEST_P(SkipIntentsBasicTest, TestCreateLikeInsertMetrics) {
             << " | Writes: " << initial_writes << " -> " << final_writes;
 
   // 3. Assertions
-  if (strcmp(isolation_level, "READ COMMITTED") == 0) {
+  if (SkipIntentsAppliesInTxnBlock(isolation_level)) {
     // final_writes should be at least initial_writes + 2 (1 for heap, 1 for index)
     ASSERT_GE(final_writes, initial_writes + 2);
   } else {
@@ -360,11 +407,11 @@ TEST_P(SkipIntentsBasicTest, TestIsolationLevelBehavior) {
   LOG(INFO) << CURRENT_TEST_NAME() << ": Isolation: " << isolation_level
             << " | Writes: " << baseline_writes << " -> " << final_writes;
 
-  if (strcmp(isolation_level, "READ COMMITTED") == 0) {
+  if (SkipIntentsAppliesInTxnBlock(isolation_level)) {
     // Optimization should trigger here
     ASSERT_GT(final_writes, baseline_writes);
   } else {
-    // For Repeatable Read / Serializable, we expect optimization to be OFF
+    // For Serializable, we expect optimization to be OFF
     ASSERT_EQ(final_writes, baseline_writes);
   }
 }
@@ -409,7 +456,7 @@ TEST_P(SkipIntentsBasicTest, TestChainedOperationsInTxnBlock) {
             << ", after dml: " << writes_after_dml
             << ", after refresh mv: " << writes_after_refresh;
 
-  if (strcmp(isolation_level, "READ COMMITTED") == 0) {
+  if (SkipIntentsAppliesInTxnBlock(isolation_level)) {
     ASSERT_GT(writes_after_insert, baseline_writes);
     ASSERT_GT(writes_after_create_mv, writes_after_insert);
     ASSERT_GT(writes_after_dml, writes_after_create_mv);
@@ -464,7 +511,7 @@ TEST_P(SkipIntentsBasicTest, TestChainedCreateIndexInTxnBlock) {
             << " -> after_create_idx: " << writes_after_create_idx
             << " -> after_dml: " << writes_after_dml;
 
-  if (strcmp(isolation_level, "READ COMMITTED") == 0) {
+  if (SkipIntentsAppliesInTxnBlock(isolation_level)) {
     ASSERT_GT(writes_after_insert, baseline_writes);
     // Inside a transaction block an implicitly concurrent CREATE INDEX is transparently
     // turned into a non-concurrent one (see ProcessUtilitySlow's T_IndexStmt case). A
@@ -520,7 +567,7 @@ TEST_P(SkipIntentsBasicTest, TestChainedAlterTableInTxnBlock) {
             << " -> after_alter: " << writes_after_alter
             << " -> after_dml: " << writes_after_dml;
 
-  if (strcmp(isolation_level, "READ COMMITTED") == 0) {
+  if (SkipIntentsAppliesInTxnBlock(isolation_level)) {
     ASSERT_GT(writes_after_insert, baseline_writes);
     // Adding a stored generated column rewrites the table into a new relfilenode created by
     // this same transaction, so every copied row is written via the fastpath.
@@ -577,7 +624,7 @@ TEST_P(SkipIntentsBasicTest, TestChainedDropIdentityInTxnBlock) {
             << " -> after_alter: " << writes_after_alter
             << " -> after_dml: " << writes_after_dml;
 
-  if (strcmp(isolation_level, "READ COMMITTED") == 0) {
+  if (SkipIntentsAppliesInTxnBlock(isolation_level)) {
     ASSERT_GT(writes_after_insert, baseline_writes);
     // DROP IDENTITY writes no row of the user table, so the count is unchanged.
     ASSERT_EQ(writes_after_alter, writes_after_insert);
@@ -627,7 +674,7 @@ TEST_P(SkipIntentsBasicTest, TestChainedForeignKeyInTxnBlock) {
             << " -> after_child_insert: " << writes_after_child_insert
             << " -> after_second_parent_insert: " << writes_after_second_parent_insert;
 
-  if (strcmp(isolation_level, "READ COMMITTED") == 0) {
+  if (SkipIntentsAppliesInTxnBlock(isolation_level)) {
     ASSERT_GT(writes_after_parent_insert, baseline_writes);
     // The child insert's foreign key check reads the parent rows that were written via
     // the fastpath, and its own writes still take the fastpath.
@@ -666,7 +713,7 @@ TEST_P(SkipIntentsBasicTest, TestPartitionedTableMetrics) {
             << " | baseline: " << baseline_writes
             << " -> writes_after_insert: " << writes_after_insert;
 
-  if (strcmp(isolation_level, "READ COMMITTED") == 0) {
+  if (SkipIntentsAppliesInTxnBlock(isolation_level)) {
     ASSERT_GT(writes_after_insert, baseline_writes);
   } else {
     ASSERT_EQ(writes_after_insert, baseline_writes);
@@ -709,7 +756,9 @@ TEST_P(SkipIntentsMatViewTest, TestRefreshMetrics) {
   auto interim_writes = ASSERT_RESULT(GetSkipIntentsCount());
 
   ASSERT_GT(initial_writes, 0);
-  ASSERT_GT(interim_writes, initial_writes);
+  // The index is on a relation that existed before its transaction, so it is not built on the
+  // fastpath.
+  ASSERT_EQ(interim_writes, initial_writes);
 
   // 5. Refresh the View
   std::string cmd = "REFRESH MATERIALIZED VIEW ";
@@ -760,9 +809,6 @@ class SkipIntentsPublicationTest : public SkipIntentsMetricTest {
 
 TEST_F(SkipIntentsPublicationTest, TestSkipIntentsDisabledWithPublication) {
   auto conn = ASSERT_RESULT(Connect());
-
-  // Use READ COMMITTED so that skip-intents is active inside transaction blocks.
-  ASSERT_OK(conn.Execute("SET default_transaction_isolation TO 'READ COMMITTED'"));
 
   // Step 1: Baseline - CTAS should use skip-intents when no publication exists.
   ASSERT_OK(conn.Execute("CREATE TABLE base_t1 AS SELECT generate_series(1, 100) AS id"));
@@ -899,12 +945,12 @@ TEST_F(SkipIntentsCDCSDKTest, TestSkipIntentsDisabledWithLegacyCDCStream) {
  * Reads of a relation created in the current transaction vs skip-intents.
  * Reading such a relation - standalone, from a modifying CTE, or from a self
  * referencing INSERT..SELECT - must neither disable the optimization for later
- * statements nor produce an anomaly, because fastpath operations read at the
- * statement's in_txn_limit. Only a subtransaction (an explicit SAVEPOINT or a
+ * statements nor produce an anomaly, because fastpath operations read at
+ * in_txn_limit. Only a subtransaction (an explicit SAVEPOINT or a
  * PL/pgSQL EXCEPTION block) still disables the optimization, since writes to the
  * regular db cannot be rolled back.
  */
-class SkipIntentsSameTxnCreatedRelationTest : public SkipIntentsMetricTest {
+class SkipIntentsSameTxnCreatedRelationTest : public SkipIntentsIsolationTest {
  protected:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     SkipIntentsMetricTest::UpdateMiniClusterOptions(options);
@@ -912,9 +958,11 @@ class SkipIntentsSameTxnCreatedRelationTest : public SkipIntentsMetricTest {
   }
 };
 
-TEST_F(SkipIntentsSameTxnCreatedRelationTest, SelectBetweenInsertsStillSkips) {
-  auto conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn.Execute("SET default_transaction_isolation TO 'READ COMMITTED'"));
+INSTANTIATE_TEST_SUITE_P(, SkipIntentsSameTxnCreatedRelationTest,
+    ::testing::Values("READ COMMITTED", "REPEATABLE READ"), IsolationSuffix);
+
+TEST_P(SkipIntentsSameTxnCreatedRelationTest, SelectBetweenInsertsStillSkips) {
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
 
   ASSERT_OK(conn.Execute("BEGIN"));
   ASSERT_OK(conn.Execute("CREATE TABLE si_txn_select_relax (id INT PRIMARY KEY)"));
@@ -941,9 +989,8 @@ TEST_F(SkipIntentsSameTxnCreatedRelationTest, SelectBetweenInsertsStillSkips) {
   ASSERT_EQ(n, 80);
 }
 
-TEST_F(SkipIntentsSameTxnCreatedRelationTest, ModifyingCteStillSkips) {
-  auto conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn.Execute("SET default_transaction_isolation TO 'READ COMMITTED'"));
+TEST_P(SkipIntentsSameTxnCreatedRelationTest, ModifyingCteStillSkips) {
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
 
   ASSERT_OK(conn.Execute("BEGIN"));
   ASSERT_OK(conn.Execute("CREATE TABLE si_mcte_guard (id INT PRIMARY KEY)"));
@@ -974,9 +1021,8 @@ TEST_F(SkipIntentsSameTxnCreatedRelationTest, ModifyingCteStillSkips) {
   ASSERT_EQ(n, 3);
 }
 
-TEST_F(SkipIntentsSameTxnCreatedRelationTest, SelfInsertSelectStillSkips) {
-  auto conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn.Execute("SET default_transaction_isolation TO 'READ COMMITTED'"));
+TEST_P(SkipIntentsSameTxnCreatedRelationTest, SelfInsertSelectStillSkips) {
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
 
   ASSERT_OK(conn.Execute("BEGIN"));
   ASSERT_OK(conn.Execute("CREATE TABLE si_self_ins (id INT PRIMARY KEY)"));
@@ -1003,9 +1049,8 @@ TEST_F(SkipIntentsSameTxnCreatedRelationTest, SelfInsertSelectStillSkips) {
   ASSERT_EQ(n, 51);
 }
 
-TEST_F(SkipIntentsSameTxnCreatedRelationTest, ExceptionBlockDisablesFollowingInsert) {
-  auto conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn.Execute("SET default_transaction_isolation TO 'READ COMMITTED'"));
+TEST_P(SkipIntentsSameTxnCreatedRelationTest, ExceptionBlockDisablesFollowingInsert) {
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
 
   ASSERT_OK(conn.Execute("BEGIN"));
   ASSERT_OK(conn.Execute("CREATE TABLE si_exc_guard (id INT PRIMARY KEY)"));
@@ -1040,9 +1085,8 @@ TEST_F(SkipIntentsSameTxnCreatedRelationTest, ExceptionBlockDisablesFollowingIns
   ASSERT_EQ(n, 27);
 }
 
-TEST_F(SkipIntentsSameTxnCreatedRelationTest, ExplicitSavepointDisablesOptimization) {
-  auto conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn.Execute("SET default_transaction_isolation TO 'READ COMMITTED'"));
+TEST_P(SkipIntentsSameTxnCreatedRelationTest, ExplicitSavepointDisablesOptimization) {
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
 
   ASSERT_OK(conn.Execute("BEGIN"));
   ASSERT_OK(conn.Execute("CREATE TABLE si_sp_guard (id INT PRIMARY KEY)"));
@@ -1080,14 +1124,10 @@ class SkipIntentsSafetyTest : public SkipIntentsMetricTest {
     SkipIntentsMetricTest::UpdateMiniClusterOptions(options);
     options->extra_tserver_flags.emplace_back(
         "--ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks=false");
-    options->extra_tserver_flags.emplace_back(
-        "--ysql_yb_enable_ddl_savepoint_support=true");
-    options->extra_tserver_flags.emplace_back(
-        "--ysql_yb_ddl_transaction_block_enabled=true");
-    options->extra_master_flags.emplace_back(
-        "--ysql_yb_enable_ddl_savepoint_support=true");
-    options->extra_master_flags.emplace_back(
-        "--ysql_yb_ddl_transaction_block_enabled=true");
+    // TestTopLevelConditions runs DDL inside a PL/pgSQL EXCEPTION block, which is a
+    // subtransaction, so it needs savepoint support.
+    options->extra_master_flags.emplace_back("--ysql_yb_enable_ddl_savepoint_support=true");
+    options->extra_tserver_flags.emplace_back("--ysql_yb_enable_ddl_savepoint_support=true");
   }
 };
 
@@ -1109,9 +1149,9 @@ TEST_F(SkipIntentsSafetyTest, TestTopLevelConditions) {
   // 2. Subtransaction (GetCurrentTransactionNestLevel() != 1)
   // Tested via PL/pgSQL block with EXCEPTION which creates a subtransaction
   // We don't swallow errors here, to make sure the table creation and insert actually run.
-  // Note: this requires ysql_yb_enable_ddl_savepoint_support=true to be set in the cluster options
-  // (which we add in UpdateMiniClusterOptions) because the EXCEPTION clause causes the BEGIN block
-  // to execute inside a subtransaction, so DDL inside it requires savepoint support.
+  // Note: this requires ysql_yb_enable_ddl_savepoint_support=true, which the fixture sets,
+  // because the EXCEPTION clause causes the BEGIN block to execute inside a subtransaction, so
+  // DDL inside it requires savepoint support.
   LOG(INFO) << "Subtransaction";
   ASSERT_OK(conn.Execute(
       "DO $$ BEGIN\n"
@@ -1143,6 +1183,192 @@ TEST_F(SkipIntentsSafetyTest, TestTopLevelConditions) {
   auto writes_after_trig = ASSERT_RESULT(GetSkipIntentsCount());
   ASSERT_EQ(writes_after_trig, writes_before_trig)
       << "Optimization should be disabled inside a trigger";
+}
+
+// Runs DDL autonomously, in a transaction of its own, by turning ysql_yb_ddl_transaction_block_
+// enabled off. That flag is off by default in fastdebug builds and on in release, so it and the
+// two flags whose validators require it are all set explicitly here to get the same behaviour
+// either way.
+class SkipIntentsAutonomousDdlTest : public SkipIntentsMetricTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    // Deliberately does not chain to SkipIntentsMetricTest, which turns DDL transaction blocks on.
+    LibPqTestBase::UpdateMiniClusterOptions(options);
+
+    for (auto* flags : {&options->extra_master_flags, &options->extra_tserver_flags}) {
+      ToggleDDLMode(*flags, /* use_legacy = */ true);
+    }
+
+    // Keep each CTAS in a single write batch so the metric comparisons below are exact.
+    options->extra_tserver_flags.emplace_back("--ysql_session_max_batch_size=100000");
+  }
+
+  // Asserts that the CTAS wrote every row and that it did not take the write fastpath, which is
+  // the precondition for the code path these tests cover: the relation is still one the current
+  // transaction created, so read_at_in_txn_limit is set, but skip_intents is not. If this
+  // assertion ever fails the test has stopped covering that path.
+  void VerifyCtasBypassedFastpath(
+      PGConn* conn, const std::string& table, int64_t writes_before, int64_t writes_after) {
+    LOG(INFO) << CURRENT_TEST_NAME() << " | skip_intents_writes: " << writes_before << " -> "
+              << writes_after;
+    ASSERT_EQ(writes_after, writes_before)
+        << "A non-top-level CTAS must not use the write fastpath if transactional DDL disabled";
+
+    auto rows = ASSERT_RESULT(conn->FetchRows<int32_t>(
+        Format("SELECT id FROM $0 ORDER BY id", table)));
+    ASSERT_EQ(rows.size(), 100);
+    ASSERT_EQ(rows.front(), 1);
+    ASSERT_EQ(rows.back(), 100);
+  }
+
+  struct FlipScenarioResult {
+    // What each probe call saw, keyed by the row it ran for.
+    std::vector<std::tuple<int32_t, int64_t>> probes;
+    // skip_intents_writes attributable to the CTAS.
+    int64_t fastpath_writes = 0;
+  };
+
+  // Runs a top-level CTAS whose target list function turns the optimization off partway through.
+  // Uses its own connection so that yb_enable_new_relation_fastpath_write can be set before any
+  // query has run in the transaction, which its check hook requires. `suffix` keeps the objects of
+  // separate runs apart.
+  Result<FlipScenarioResult> RunMidStatementFlipScenario(
+      const std::string& suffix, bool fastpath_enabled) {
+    auto conn = VERIFY_RESULT(Connect());
+    RETURN_NOT_OK(conn.ExecuteFormat(
+        "SET yb_enable_new_relation_fastpath_write = $0", fastpath_enabled ? "on" : "off"));
+
+    RETURN_NOT_OK(conn.ExecuteFormat("CREATE TABLE flip_src_$0 (id INT PRIMARY KEY)", suffix));
+    RETURN_NOT_OK(conn.ExecuteFormat(
+        "INSERT INTO flip_src_$0 SELECT generate_series(1, 3)", suffix));
+    RETURN_NOT_OK(conn.ExecuteFormat(
+        "CREATE TABLE flip_log_$0 (id INT PRIMARY KEY, seen BIGINT)", suffix));
+
+    RETURN_NOT_OK(conn.ExecuteFormat(
+        "CREATE FUNCTION flip_probe_$0(v INT) RETURNS INT AS $$$$\n"
+        "DECLARE c BIGINT;\n"
+        "BEGIN\n"
+        "  IF v = 2 THEN\n"
+        "    BEGIN\n"
+        "      -- Inside this subtransaction IsTransactionBlock() is true, so the read below is\n"
+        "      -- not top level and latches the optimization off for the rest of the txn.\n"
+        "      SELECT count(*) INTO c FROM flip_target_$0;\n"
+        "    EXCEPTION WHEN OTHERS THEN NULL;\n"
+        "    END;\n"
+        "  END IF;\n"
+        "  SELECT count(*) INTO c FROM flip_target_$0;\n"
+        "  INSERT INTO flip_log_$0 VALUES (v, c);\n"
+        "  RETURN v;\n"
+        "END; $$$$ LANGUAGE plpgsql VOLATILE;", suffix));
+
+    const auto writes_before = VERIFY_RESULT(GetSkipIntentsCount());
+    RETURN_NOT_OK(conn.ExecuteFormat(
+        "CREATE TABLE flip_target_$0 AS "
+        "SELECT flip_probe_$0(id) AS k FROM (SELECT id FROM flip_src_$0 ORDER BY id) s", suffix));
+    const auto writes_after = VERIFY_RESULT(GetSkipIntentsCount());
+
+    FlipScenarioResult result;
+    result.fastpath_writes = writes_after - writes_before;
+    result.probes = VERIFY_RESULT((conn.FetchRows<int32_t, int64_t>(
+        Format("SELECT id, seen FROM flip_log_$0 ORDER BY id", suffix))));
+
+    // Logged here rather than at the call site so that a run which fails partway still reports
+    // what the earlier run observed.
+    LOG(INFO) << CURRENT_TEST_NAME() << " | " << suffix << ": fastpath writes "
+              << result.fastpath_writes;
+    for (const auto& [id, seen] : result.probes) {
+      LOG(INFO) << CURRENT_TEST_NAME() << " | " << suffix << ": probe for row " << id << " saw "
+                << seen << " row(s)";
+    }
+    return result;
+  }
+};
+
+// An autonomous DDL reached from inside a transaction block is not top level, so it does not take
+// the optimization and writes its rows to the intents db as usual. The two tests below reach that
+// state by the two different routes YbGetSkipIntentsOptimizationInfo recognises.
+TEST_F(SkipIntentsAutonomousDdlTest, CtasInTxnBlockSkipsOptimization) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  auto writes_before = ASSERT_RESULT(GetSkipIntentsCount());
+
+  // Inside an explicit transaction block IsTransactionBlock() is true, so the CTAS is not
+  // top level.
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE autonomous_txn_ctas AS SELECT g AS id FROM generate_series(1, 100) g"));
+  auto writes_after = ASSERT_RESULT(GetSkipIntentsCount());
+  ASSERT_OK(conn.Execute("COMMIT"));
+
+  ASSERT_NO_FATALS(
+      VerifyCtasBypassedFastpath(&conn, "autonomous_txn_ctas", writes_before, writes_after));
+}
+
+TEST_F(SkipIntentsAutonomousDdlTest, CtasInTriggerSkipsOptimization) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute("CREATE TABLE autonomous_trig_src (id INT PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE OR REPLACE FUNCTION autonomous_trig_func() RETURNS TRIGGER AS $$\n"
+      "BEGIN\n"
+      "  CREATE TABLE autonomous_trig_ctas AS SELECT g AS id FROM generate_series(1, 100) g;\n"
+      "  RETURN NEW;\n"
+      "END; $$ LANGUAGE plpgsql;"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TRIGGER autonomous_trig AFTER INSERT ON autonomous_trig_src\n"
+      "FOR EACH ROW EXECUTE PROCEDURE autonomous_trig_func();"));
+
+  auto writes_before = ASSERT_RESULT(GetSkipIntentsCount());
+
+  // Reaches the CTAS with YbGetTriggerDepth() > 0, so it is not top level. This variant does not
+  // depend on DDL being permitted inside an explicit transaction block.
+  ASSERT_OK(conn.Execute("INSERT INTO autonomous_trig_src VALUES (1)"));
+  auto writes_after = ASSERT_RESULT(GetSkipIntentsCount());
+
+  ASSERT_NO_FATALS(
+      VerifyCtasBypassedFastpath(&conn, "autonomous_trig_ctas", writes_before, writes_after));
+}
+
+/*
+ * Consider the case of an autonomous DDL where the skip intents optimization is used
+ * initially and then turns off part-way through the DDL. The reads after the optimization is
+ * turned off would still have to read with a time set to the in_txn_limit to see the rows
+ * that were written directly to regular DB. However, for autonomous DDLs, no in_txn_limit
+ * exists. So, "Now()" is picked as the read time in such cases instead of leaving it at the
+ * transaction snapshot for the DDL which would miss reading the regular DB rows.
+ *
+ * The below test will fail if "Now()" is not picked when in_txn_limit doesn't exist for a
+ * transaction (e.g., autonomous DDL). The test uses a PL/pgSQL EXCEPTION block that will
+ * turn-off the optimization part-way in the DDL.
+ *
+ * Rather than hard-code what the probes should see, the same statement is run twice and compared.
+ * With the optimization off every row goes to the intents db, so that run is by definition the
+ * answer the optimization has to preserve -- including any YugabyteDB deviation from PostgreSQL
+ * around in_txn_limit (GHI #10142), which is not what this test is about.
+ *
+ * Picking "Now()" rather than clearing the read time matters as well. Clearing would leave the
+ * tserver to pick one and report it back through used_read_time, which
+ * YBTransaction::Impl::Flushed DFATALs on before overwriting the read point of the whole
+ * transaction -- fatal in a debug build. The two tests above reach the same fallback and are what
+ * catch that: to confirm all three still cover it, make AsyncRpcBase clear the read time on that
+ * path and watch them fail.
+ */
+TEST_F(SkipIntentsAutonomousDdlTest, CtasSeesSameRowsAfterMidStatementFlip) {
+  const auto baseline =
+      ASSERT_RESULT(RunMidStatementFlipScenario("base", /* fastpath_enabled = */ false));
+  const auto optimized =
+      ASSERT_RESULT(RunMidStatementFlipScenario("opt", /* fastpath_enabled = */ true));
+
+  // Both premises. Without them the two runs took the same path and the comparison proves nothing.
+  ASSERT_EQ(baseline.fastpath_writes, 0)
+      << "The baseline run must not use the write fastpath at all";
+  ASSERT_GT(optimized.fastpath_writes, 0)
+      << "The optimized run must start on the write fastpath before the subtransaction flips it";
+  ASSERT_EQ(baseline.probes.size(), 3);
+
+  ASSERT_EQ(optimized.probes, baseline.probes)
+      << "The optimization changed what a read of the new relation sees. Rows written to the "
+      << "regular db before the optimization was disabled are missing from the reads after it.";
 }
 
 class SkipIntentsPITRTest : public SkipIntentsMetricTest {
@@ -1349,7 +1575,7 @@ TEST_F(SkipIntentsMetricTest, TestGucCannotBeChangedInImplicitTxn) {
   ASSERT_NOK(result);
   ASSERT_STR_CONTAINS(
       result.ToString(),
-      "cannot be changed inside a transaction block or after any query has been run");
+      "cannot be changed after any query has been run in the transaction");
 }
 
 TEST_F(SkipIntentsMetricTest, TestGucCanBeChangedByNormalUser) {
@@ -1358,8 +1584,6 @@ TEST_F(SkipIntentsMetricTest, TestGucCanBeChangedByNormalUser) {
   ASSERT_OK(conn.Execute("CREATE USER normal_user"));
   ASSERT_OK(conn.Execute("SET ROLE normal_user"));
 
-  // yb_enable_new_relation_fastpath_write must be on to enable
-  // yb_enable_new_relation_fastpath_write_in_txn_blocks
   ASSERT_OK(conn.Execute("SET yb_enable_new_relation_fastpath_write = on"));
   ASSERT_OK(conn.Execute("SET yb_enable_new_relation_fastpath_write_in_txn_blocks = on"));
 
@@ -1382,6 +1606,261 @@ TEST_F(SkipIntentsMetricTest, TestGucCanBeChangedByNormalUser) {
   auto val4 = ASSERT_RESULT(conn.FetchRow<std::string>(
       "SHOW yb_enable_new_relation_fastpath_write_in_txn_blocks"));
   ASSERT_EQ(val4, "off");
+}
+
+// The GUCs can be set per role, per database and in connection options, not only with SET. The
+// validation pass of ALTER ROLE/DATABASE ... SET runs inside the ALTER's transaction, and
+// per-role, per-database and connection option values are applied during backend startup after a
+// snapshot has been taken, so a check that refuses any change once a snapshot exists makes ALTER
+// fail, drops a per-role or per-database value with a WARNING, and refuses a connection that sets
+// one of the GUCs in its options.
+TEST_F(SkipIntentsMetricTest, TestGucSetThroughRoleDatabaseAndConnectionOptions) {
+  constexpr auto kParentGuc = "yb_enable_new_relation_fastpath_write";
+  constexpr auto kInTxnBlocksGuc = "yb_enable_new_relation_fastpath_write_in_txn_blocks";
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE ROLE fastpath_role LOGIN"));
+  ASSERT_OK(conn.Execute("CREATE DATABASE fastpath_db"));
+
+  ASSERT_OK(conn.ExecuteFormat("ALTER ROLE fastpath_role SET $0 = off", kInTxnBlocksGuc));
+  ASSERT_OK(conn.ExecuteFormat("ALTER DATABASE fastpath_db SET $0 = off", kParentGuc));
+  {
+    auto role_conn = ASSERT_RESULT(ConnectToDBAsUser("yugabyte", "fastpath_role"));
+    ASSERT_EQ(ASSERT_RESULT(role_conn.FetchRow<std::string>(
+        Format("SHOW $0", kInTxnBlocksGuc))), "off");
+    auto db_conn = ASSERT_RESULT(ConnectToDB("fastpath_db"));
+    ASSERT_EQ(ASSERT_RESULT(db_conn.FetchRow<std::string>(Format("SHOW $0", kParentGuc))), "off");
+  }
+
+  // yb_enable_new_relation_fastpath_write being off in the session running ALTER ROLE says
+  // nothing about its value in the role's sessions.
+  ASSERT_OK(conn.ExecuteFormat("SET $0 = off", kParentGuc));
+  ASSERT_OK(conn.ExecuteFormat("ALTER ROLE fastpath_role SET $0 = on", kInTxnBlocksGuc));
+  {
+    auto role_conn = ASSERT_RESULT(ConnectToDBAsUser("yugabyte", "fastpath_role"));
+    ASSERT_EQ(ASSERT_RESULT(role_conn.FetchRow<std::string>(Format("SHOW $0", kParentGuc))), "on");
+    ASSERT_EQ(ASSERT_RESULT(role_conn.FetchRow<std::string>(
+        Format("SHOW $0", kInTxnBlocksGuc))), "on");
+  }
+
+  {
+    auto options_conn = ASSERT_RESULT(ConnectUsingString(Format(
+        "host=$0 port=$1 user=$2 options='-c $3=off -c $4=off'",
+        pg_ts->bind_host(), pg_ts->ysql_port(), PGConnSettings::kDefaultUser, kInTxnBlocksGuc,
+        kParentGuc)));
+    ASSERT_EQ(ASSERT_RESULT(options_conn.FetchRow<std::string>(
+        Format("SHOW $0", kParentGuc))), "off");
+    ASSERT_EQ(ASSERT_RESULT(options_conn.FetchRow<std::string>(
+        Format("SHOW $0", kInTxnBlocksGuc))), "off");
+  }
+
+  // SET keeps the transaction-state restriction.
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT 1"));
+  auto status = conn.ExecuteFormat("SET $0 = on", kParentGuc);
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "cannot be changed after any query has been run");
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+  // SET ... TO DEFAULT, like RESET, assigns the reset value without the check hook.
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT 1"));
+  ASSERT_OK(conn.ExecuteFormat("SET $0 TO DEFAULT", kParentGuc));
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+}
+
+// RESET assigns a GUC its reset value without calling the check hook, so it can change
+// yb_enable_new_relation_fastpath_write inside a transaction block. The transaction must keep the
+// value it had when it first used the optimization, here at the CREATE TABLE. A per-role setting
+// makes the reset value off, and RESET turns the optimization off after a write has skipped the
+// intents db.
+TEST_F(SkipIntentsMetricTest, TestGucResetToOffInsideTxnBlock) {
+  constexpr auto kParentGuc = "yb_enable_new_relation_fastpath_write";
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE ROLE reset_role LOGIN"));
+  ASSERT_OK(conn.Execute("GRANT CREATE ON SCHEMA public TO reset_role"));
+  ASSERT_OK(conn.ExecuteFormat("ALTER ROLE reset_role SET $0 = off", kParentGuc));
+
+  auto role_conn = ASSERT_RESULT(ConnectToDBAsUser("yugabyte", "reset_role"));
+  ASSERT_OK(role_conn.ExecuteFormat("SET $0 = on", kParentGuc));
+  ASSERT_OK(role_conn.Execute("BEGIN"));
+  ASSERT_OK(role_conn.Execute("CREATE TABLE reset_to_off (k INT PRIMARY KEY, v INT)"));
+  const auto writes_before = ASSERT_RESULT(GetSkipIntentsCount());
+  ASSERT_OK(role_conn.Execute(
+      "INSERT INTO reset_to_off SELECT g, g FROM generate_series(1, 10) g"));
+  ASSERT_GT(ASSERT_RESULT(GetSkipIntentsCount()), writes_before)
+      << "The insert must skip the intents db for the test to cover anything";
+  ASSERT_OK(role_conn.ExecuteFormat("RESET $0", kParentGuc));
+  ASSERT_EQ(ASSERT_RESULT(role_conn.FetchRow<std::string>(Format("SHOW $0", kParentGuc))), "off");
+  ASSERT_EQ(ASSERT_RESULT(role_conn.FetchRow<int64_t>("SELECT count(*) FROM reset_to_off")), 10)
+      << "A read after the RESET missed the rows written to the regular db";
+  ASSERT_OK(role_conn.Execute("COMMIT"));
+  ASSERT_EQ(ASSERT_RESULT(role_conn.FetchRow<int64_t>("SELECT count(*) FROM reset_to_off")), 10);
+}
+
+// The other direction: the reset value is the default, on, and RESET turns the optimization on
+// after writes have gone to the intents db.
+TEST_F(SkipIntentsMetricTest, TestGucResetToOnInsideTxnBlock) {
+  constexpr auto kParentGuc = "yb_enable_new_relation_fastpath_write";
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.ExecuteFormat("SET $0 = off", kParentGuc));
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("CREATE TABLE reset_to_on (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO reset_to_on SELECT g, g FROM generate_series(1, 10) g"));
+  ASSERT_OK(conn.ExecuteFormat("RESET $0", kParentGuc));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(Format("SHOW $0", kParentGuc))), "on");
+  const auto writes_before = ASSERT_RESULT(GetSkipIntentsCount());
+  ASSERT_OK(conn.Execute("UPDATE reset_to_on SET v = v + 100"));
+  ASSERT_OK(conn.Execute("INSERT INTO reset_to_on SELECT g, g FROM generate_series(11, 20) g"));
+  const auto writes_after = ASSERT_RESULT(GetSkipIntentsCount());
+  ASSERT_OK(conn.Execute("COMMIT"));
+  // Checked before the write count so that a run without the fix also reports what it did to the
+  // data.
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM reset_to_on")), 20);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM reset_to_on WHERE k <= 10 AND v = k + 100")), 10)
+      << "Rows written to the intents db before the RESET overtook the updates made after it";
+  ASSERT_EQ(writes_after, writes_before)
+      << "A transaction that first used the optimization with it off must not skip the intents db";
+}
+
+// In an extended-protocol pipeline, statements before the Sync share one transaction that is not a
+// transaction block, and SET takes no snapshot, so the check hook accepts a SET there. The value
+// must then apply to the rest of that transaction, so the transaction may not fix the GUC values
+// before it first uses the optimization.
+TEST_F(SkipIntentsMetricTest, TestGucSetEarlierInPipeline) {
+  // PQconnectdb does not retry, so wait for the server to accept connections first.
+  ASSERT_RESULT(Connect());
+  const auto conn_str = Format(
+      "host=$0 port=$1 user=$2", pg_ts->bind_host(), pg_ts->ysql_port(),
+      PGConnSettings::kDefaultUser);
+  PGConnPtr conn(PQconnectdb(conn_str.c_str()));
+  ASSERT_EQ(PQstatus(conn.get()), CONNECTION_OK) << PQerrorMessage(conn.get());
+
+  auto run_pipeline = [&conn](const std::vector<std::string>& queries) -> Status {
+    SCHECK_EQ(PQenterPipelineMode(conn.get()), 1, IllegalState, PQerrorMessage(conn.get()));
+    for (const auto& query : queries) {
+      SCHECK_EQ(PQsendQueryParams(conn.get(), query.c_str(), 0, nullptr, nullptr, nullptr,
+                                  nullptr, 0),
+                1, IllegalState, PQerrorMessage(conn.get()));
+    }
+    SCHECK_EQ(PQpipelineSync(conn.get()), 1, IllegalState, PQerrorMessage(conn.get()));
+    // A NULL result only separates one command's results from the next; read on to the sync.
+    for (;;) {
+      PGResultPtr res(PQgetResult(conn.get()));
+      if (!res) {
+        SCHECK_NE(PQstatus(conn.get()), CONNECTION_BAD, IllegalState, PQerrorMessage(conn.get()));
+        continue;
+      }
+      const auto status = PQresultStatus(res.get());
+      if (status == PGRES_PIPELINE_SYNC) {
+        break;
+      }
+      SCHECK(status == PGRES_COMMAND_OK || status == PGRES_TUPLES_OK, IllegalState,
+             PQresultErrorMessage(res.get()));
+    }
+    SCHECK_EQ(PQexitPipelineMode(conn.get()), 1, IllegalState, PQerrorMessage(conn.get()));
+    return Status::OK();
+  };
+
+  // Premise: the same statement in a pipeline takes the fastpath when the GUC is left on.
+  auto writes_before = ASSERT_RESULT(GetSkipIntentsCount());
+  ASSERT_OK(run_pipeline(
+      {"CREATE TABLE pipeline_on AS SELECT g AS k FROM generate_series(1, 100) g"}));
+  ASSERT_GT(ASSERT_RESULT(GetSkipIntentsCount()), writes_before)
+      << "The CTAS must take the fastpath for the test to cover anything";
+
+  writes_before = ASSERT_RESULT(GetSkipIntentsCount());
+  ASSERT_OK(run_pipeline({
+      "SET yb_enable_new_relation_fastpath_write = off",
+      "CREATE TABLE pipeline_off AS SELECT g AS k FROM generate_series(1, 100) g"}));
+  ASSERT_EQ(ASSERT_RESULT(GetSkipIntentsCount()), writes_before)
+      << "The CTAS ignored the SET earlier in its pipeline";
+}
+
+// A SET inside a transaction block, before the transaction's first query, applies to that
+// transaction. Connection Manager replays a client's SETs as one multi-statement query, which runs
+// in an implicit transaction block, so the check hook must accept a SET there.
+TEST_F(SkipIntentsMetricTest, TestGucSetInsideTxnBlockBeforeFirstQuery) {
+  constexpr auto kParentGuc = "yb_enable_new_relation_fastpath_write";
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.ExecuteFormat("SET $0 = off; SET search_path = public", kParentGuc));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(Format("SHOW $0", kParentGuc))), "off");
+  ASSERT_OK(conn.ExecuteFormat("SET $0 = on; SET search_path = public", kParentGuc));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(Format("SHOW $0", kParentGuc))), "on");
+
+  // Premise: the same statement in a transaction block takes the fastpath when the GUC is left on.
+  auto writes_before = ASSERT_RESULT(GetSkipIntentsCount());
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("CREATE TABLE block_on AS SELECT g AS k FROM generate_series(1, 100) g"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_GT(ASSERT_RESULT(GetSkipIntentsCount()), writes_before)
+      << "The CTAS must take the fastpath for the test to cover anything";
+
+  writes_before = ASSERT_RESULT(GetSkipIntentsCount());
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.ExecuteFormat("SET $0 = off", kParentGuc));
+  ASSERT_OK(conn.Execute("CREATE TABLE block_off AS SELECT g AS k FROM generate_series(1, 100) g"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_EQ(ASSERT_RESULT(GetSkipIntentsCount()), writes_before)
+      << "The CTAS ignored the SET earlier in its transaction block";
+}
+
+// A configuration file reload must not be lost when it reaches a session that is idle in a
+// transaction block: it is applied once and never retried. Runtime PG flags such as the kill switch
+// ysql_yb_enable_new_relation_fastpath_write are delivered this way.
+TEST_F(SkipIntentsMetricTest, TestConfigReloadInsideTxnBlock) {
+  constexpr auto kParentGuc = "yb_enable_new_relation_fastpath_write";
+  auto conn = ASSERT_RESULT(Connect());
+  auto observer = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT 1"));
+
+  ASSERT_OK(cluster_->SetFlagOnTServers("ysql_yb_enable_new_relation_fastpath_write", "false"));
+  // The flag reaches a backend as a SIGHUP that it applies before running its next command. Wait
+  // for another backend on this tserver to have applied it, which means the signal was delivered.
+  ASSERT_OK(LoggedWaitFor(
+      [&observer]() -> Result<bool> {
+        return VERIFY_RESULT(observer.FetchRow<std::string>(
+                   "SHOW yb_enable_new_relation_fastpath_write")) == "off";
+      },
+      MonoDelta::FromSeconds(kTimeMultiplier * 60), "the reload to reach the backends"));
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(Format("SHOW $0", kParentGuc))), "off");
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(Format("SHOW $0", kParentGuc))), "off")
+      << "The reload that arrived inside the transaction block was lost";
+}
+
+// A function's SET clause is applied inside the calling statement, where the GUCs cannot change,
+// so CREATE/ALTER FUNCTION must refuse it rather than leave a function that cannot be called. The
+// value is validated with the same source as ALTER ROLE ... SET, which the check hooks accept, and
+// only CREATE FUNCTION with check_function_bodies on also applies the clause while validating.
+TEST_F(SkipIntentsMetricTest, TestGucRejectedInFunctionSetClause) {
+  constexpr auto kError = "cannot be set in a function's SET clause";
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE FUNCTION fastpath_f() RETURNS INT AS 'SELECT 1' LANGUAGE sql"));
+
+  for (const auto* guc : {"yb_enable_new_relation_fastpath_write",
+                          "yb_enable_new_relation_fastpath_write_in_txn_blocks"}) {
+    SCOPED_TRACE(guc);
+    for (const auto* clause : {"= off", "FROM CURRENT"}) {
+      SCOPED_TRACE(clause);
+      auto status = conn.ExecuteFormat("ALTER FUNCTION fastpath_f() SET $0 $1", guc, clause);
+      ASSERT_NOK(status);
+      ASSERT_STR_CONTAINS(status.ToString(), kError);
+    }
+    // check_function_bodies = off, as in a dump restore, skips the run of the function's SET
+    // clause that would otherwise reject it at CREATE time.
+    for (const auto* check_function_bodies : {"on", "off"}) {
+      SCOPED_TRACE(Format("check_function_bodies = $0", check_function_bodies));
+      ASSERT_OK(conn.ExecuteFormat("SET check_function_bodies = $0", check_function_bodies));
+      auto status = conn.ExecuteFormat(
+          "CREATE FUNCTION fastpath_g() RETURNS INT AS 'SELECT 1' LANGUAGE sql SET $0 = off", guc);
+      ASSERT_NOK(status);
+      ASSERT_STR_CONTAINS(status.ToString(), kError);
+    }
+    ASSERT_OK(conn.ExecuteFormat("ALTER FUNCTION fastpath_f() RESET $0", guc));
+  }
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT fastpath_f()")), 1);
 }
 
 // Startup must not depend on where the GUC and yb_ddl_transaction_block_enabled land in
@@ -1419,26 +1898,108 @@ TEST_F(SkipIntentsGucConfOrderingTest, TestGucSetBeforeDdlTransactionBlock) {
       "on");
 }
 
+// A statement that cannot be retried for a reason of its own reports that reason even when the
+// transaction has already taken the write fastpath. This mirrors the second permutation of the
+// yb.orig.inplace_catalog_updates isolation test: the GRANT updates pg_class first, so the CREATE
+// INDEX in the other transaction fails on its own inplace catalog update, after its backfill has
+// already skipped intents. The two DDL transactions have to run concurrently, which the fixture's
+// new DDL mode provides: without concurrent DDL the CREATE INDEX fails on a plain sys_catalog
+// write conflict that never reaches the query layer retry logic, carrying no reason at all.
+TEST_F(SkipIntentsMetricTest, TestRetryReasonPrefersStatementOverSkippedIntents) {
+  auto setup_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(setup_conn.Execute("CREATE TABLE retry_reason_tb (k INT, v INT)"));
+  ASSERT_OK(setup_conn.Execute(
+      "INSERT INTO retry_reason_tb SELECT i, i FROM generate_series(1, 10) AS i"));
+  ASSERT_OK(setup_conn.Execute("CREATE ROLE retry_reason_role"));
+
+  auto grant_conn = ASSERT_RESULT(Connect());
+  auto index_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(grant_conn.Execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ"));
+  ASSERT_OK(index_conn.Execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ"));
+  ASSERT_OK(grant_conn.Execute("GRANT DELETE ON TABLE retry_reason_tb TO retry_reason_role"));
+
+  // TODO(#38494): the build of an index on a table that existed before the transaction no longer
+  // takes the fastpath, so the skipped-intents state is not set here and its lower precedence is
+  // not exercised. No other statement was found that skips intents before it conflicts.
+  auto result = index_conn.Execute(
+      "CREATE INDEX NONCONCURRENTLY retry_reason_idx ON retry_reason_tb(v)");
+  ASSERT_NOK(result);
+  ASSERT_STR_CONTAINS(result.ToString(), "could not serialize access due to concurrent update");
+  ASSERT_STR_CONTAINS(result.ToString(), "retry of CREATE INDEX has not been validated");
+}
+
+// ysql_yb_enable_new_relation_fastpath_write is the kill switch for the optimization as a whole,
+// so turning it off has to be enough on its own: the cluster comes up with
+// ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks left on, and nothing takes the
+// fastpath.
+class SkipIntentsFastpathDisabledTest : public SkipIntentsMetricTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    SkipIntentsMetricTest::UpdateMiniClusterOptions(options);
+    options->extra_tserver_flags.emplace_back(
+        "--ysql_yb_enable_new_relation_fastpath_write=false");
+  }
+};
+
+TEST_F(SkipIntentsFastpathDisabledTest, TestKillSwitchDisablesFastpath) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_EQ(
+      ASSERT_RESULT(conn.FetchRow<std::string>("SHOW yb_enable_new_relation_fastpath_write")),
+      "off");
+  ASSERT_EQ(
+      ASSERT_RESULT(conn.FetchRow<std::string>(
+          "SHOW yb_enable_new_relation_fastpath_write_in_txn_blocks")),
+      "on");
+
+  // The parent gates the optimization, so no write takes the fastpath whatever this GUC says.
+  auto initial_writes = ASSERT_RESULT(GetSkipIntentsCount());
+  ASSERT_OK(conn.Execute("CREATE TABLE parent_off_tb AS SELECT generate_series(1, 100) AS id"));
+  ASSERT_EQ(ASSERT_RESULT(GetSkipIntentsCount()), initial_writes);
+
+  // Inside a transaction block too, even with this GUC set explicitly.
+  ASSERT_OK(conn.Execute("SET yb_enable_new_relation_fastpath_write_in_txn_blocks = on"));
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE parent_off_block_tb AS SELECT generate_series(1, 100) AS id"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_EQ(ASSERT_RESULT(GetSkipIntentsCount()), initial_writes);
+}
+
+// Connection options are applied in the order the client lists them. With the cluster's
+// yb_enable_new_relation_fastpath_write off, listing
+// yb_enable_new_relation_fastpath_write_in_txn_blocks first must not refuse the connection, since
+// the final values are valid. The same holds for SET, which Connection Manager replays in an order
+// of its own.
+TEST_F(SkipIntentsFastpathDisabledTest, TestConnectionOptionsOrder) {
+  constexpr auto kParentGuc = "yb_enable_new_relation_fastpath_write";
+  constexpr auto kInTxnBlocksGuc = "yb_enable_new_relation_fastpath_write_in_txn_blocks";
+  {
+    auto conn = ASSERT_RESULT(Connect());
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(Format("SHOW $0", kParentGuc))), "off");
+  }
+  auto conn = ASSERT_RESULT(ConnectUsingString(Format(
+      "host=$0 port=$1 user=$2 options='-c $3=on -c $4=on'",
+      pg_ts->bind_host(), pg_ts->ysql_port(), PGConnSettings::kDefaultUser, kInTxnBlocksGuc,
+      kParentGuc)));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(Format("SHOW $0", kParentGuc))), "on");
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(Format("SHOW $0", kInTxnBlocksGuc))), "on");
+
+  ASSERT_OK(conn.ExecuteFormat("SET $0 = off", kInTxnBlocksGuc));
+  ASSERT_OK(conn.ExecuteFormat("SET $0 = off", kParentGuc));
+  ASSERT_OK(conn.ExecuteFormat("SET $0 = on", kInTxnBlocksGuc));
+  ASSERT_OK(conn.ExecuteFormat("SET $0 = on", kParentGuc));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(Format("SHOW $0", kInTxnBlocksGuc))), "on");
+}
+
 // Cluster without transactional DDL, where the in-txn-block fastpath cannot apply.
 class SkipIntentsNoDdlTxnBlockTest : public SkipIntentsMetricTest {
  protected:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     SkipIntentsMetricTest::UpdateMiniClusterOptions(options);
     for (auto* flags : {&options->extra_master_flags, &options->extra_tserver_flags}) {
-      flags->emplace_back("--ysql_yb_ddl_transaction_block_enabled=false");
-      // DDL savepoints and object locking both require transactional DDL, and concurrent DDL
-      // requires object locking, so keep the flags consistent. ysql_enable_concurrent_ddl
-      // defaults to on in release builds, so leaving it out kills every daemon on flag
-      // validation there.
-      flags->emplace_back("--ysql_yb_enable_ddl_savepoint_support=false");
-      flags->emplace_back("--enable_object_locking_for_table_locks=false");
-      flags->emplace_back("--ysql_enable_concurrent_ddl=false");
-      AppendFlagToAllowedPreviewFlagsCsv(*flags, "ysql_enable_concurrent_ddl");
+      ToggleDDLMode(*flags, /* use_legacy = */ true);
     }
-    // ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks also requires transactional DDL;
-    // leaving the base class value of true would fail flag validation at startup.
-    options->extra_tserver_flags.emplace_back(
-        "--ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks=false");
   }
 };
 
@@ -1450,9 +2011,8 @@ TEST_F(SkipIntentsNoDdlTxnBlockTest, TestGucRequiresDdlTransactionBlock) {
   ASSERT_STR_CONTAINS(result.ToString(), "yb_ddl_transaction_block_enabled is disabled");
 }
 
-TEST_F(SkipIntentsMetricTest, TestSkipIntentsInDoBlock) {
-  auto conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn.Execute("SET default_transaction_isolation TO 'read committed'"));
+TEST_P(SkipIntentsIsolationTest, TestSkipIntentsInDoBlock) {
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
 
   auto initial_writes = ASSERT_RESULT(GetSkipIntentsCount());
 
@@ -1468,9 +2028,8 @@ TEST_F(SkipIntentsMetricTest, TestSkipIntentsInDoBlock) {
   ASSERT_GT(final_writes, initial_writes);
 }
 
-TEST_F(SkipIntentsMetricTest, TestSkipIntentsInCallProcedure) {
-  auto conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn.Execute("SET default_transaction_isolation TO 'read committed'"));
+TEST_P(SkipIntentsIsolationTest, TestSkipIntentsInCallProcedure) {
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
 
   // Create the procedure outside
   ASSERT_OK(conn.Execute(
@@ -1490,9 +2049,8 @@ TEST_F(SkipIntentsMetricTest, TestSkipIntentsInCallProcedure) {
   ASSERT_GT(final_writes, initial_writes);
 }
 
-TEST_F(SkipIntentsMetricTest, TestSkipIntentsInNestedDoBlock) {
-  auto conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn.Execute("SET default_transaction_isolation TO 'read committed'"));
+TEST_P(SkipIntentsIsolationTest, TestSkipIntentsInNestedDoBlock) {
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
 
   ASSERT_OK(conn.Execute(
       "CREATE OR REPLACE PROCEDURE inner_procedure_for_do() AS $$\n"
@@ -1516,9 +2074,8 @@ TEST_F(SkipIntentsMetricTest, TestSkipIntentsInNestedDoBlock) {
   ASSERT_GT(final_writes, initial_writes);
 }
 
-TEST_F(SkipIntentsMetricTest, TestSkipIntentsInNestedCallProcedure) {
-  auto conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn.Execute("SET default_transaction_isolation TO 'read committed'"));
+TEST_P(SkipIntentsIsolationTest, TestSkipIntentsInNestedCallProcedure) {
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
 
   ASSERT_OK(conn.Execute(
       "CREATE OR REPLACE PROCEDURE inner_procedure_for_call() AS $$\n"
@@ -1545,9 +2102,8 @@ TEST_F(SkipIntentsMetricTest, TestSkipIntentsInNestedCallProcedure) {
   ASSERT_GT(final_writes, initial_writes);
 }
 
-TEST_F(SkipIntentsMetricTest, TestSkipIntentsWithBuiltinVolatileFunctions) {
-  auto conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn.Execute("SET default_transaction_isolation TO 'read committed'"));
+TEST_P(SkipIntentsIsolationTest, TestSkipIntentsWithBuiltinVolatileFunctions) {
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
 
   ASSERT_OK(conn.Execute("BEGIN"));
   ASSERT_OK(conn.Execute(
@@ -1567,9 +2123,8 @@ TEST_F(SkipIntentsMetricTest, TestSkipIntentsWithBuiltinVolatileFunctions) {
   ASSERT_OK(conn.Execute("COMMIT"));
 }
 
-TEST_F(SkipIntentsMetricTest, TestSkipIntentsWithUserVolatileFunctionInReturning) {
-  auto conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn.Execute("SET default_transaction_isolation TO 'read committed'"));
+TEST_P(SkipIntentsIsolationTest, TestSkipIntentsWithUserVolatileFunctionInReturning) {
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
 
   ASSERT_OK(conn.Execute("BEGIN"));
   ASSERT_OK(conn.Execute("CREATE TABLE new_table_user_vol (id INT PRIMARY KEY)"));
@@ -1597,9 +2152,8 @@ TEST_F(SkipIntentsMetricTest, TestSkipIntentsWithUserVolatileFunctionInReturning
   ASSERT_OK(conn.Execute("COMMIT"));
 }
 
-TEST_F(SkipIntentsMetricTest, TestAlterTableRewriteWithTrigger) {
-  auto conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn.Execute("SET default_transaction_isolation TO 'read committed'"));
+TEST_P(SkipIntentsIsolationTest, TestAlterTableRewriteWithTrigger) {
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
 
   // 1. Setup: Create a table with a trigger and populate it
   ASSERT_OK(conn.Execute("CREATE TABLE rewrite_trigger_test (id INT PRIMARY KEY, val INT)"));
@@ -1641,9 +2195,8 @@ TEST_F(SkipIntentsMetricTest, TestAlterTableRewriteWithTrigger) {
   ASSERT_GT(final_writes, initial_writes);
 }
 
-TEST_F(SkipIntentsMetricTest, TestAlterTableRewriteWithUserVolatileFunction) {
-  auto conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn.Execute("SET default_transaction_isolation TO 'read committed'"));
+TEST_P(SkipIntentsIsolationTest, TestAlterTableRewriteWithUserVolatileFunction) {
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
 
   // 1. Setup: Create a table
   ASSERT_OK(conn.Execute("CREATE TABLE rewrite_user_vol_test (id INT PRIMARY KEY, val INT)"));
@@ -1678,9 +2231,8 @@ TEST_F(SkipIntentsMetricTest, TestAlterTableRewriteWithUserVolatileFunction) {
   ASSERT_EQ(final_writes, initial_writes + 100);
 }
 
-TEST_F(SkipIntentsMetricTest, TestCursorOnFastpathRelation) {
-  auto conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn.Execute("SET default_transaction_isolation TO 'read committed'"));
+TEST_P(SkipIntentsIsolationTest, TestCursorOnFastpathRelation) {
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
 
   auto baseline_writes = ASSERT_RESULT(GetSkipIntentsCount());
 
@@ -1726,9 +2278,8 @@ TEST_F(SkipIntentsMetricTest, TestCursorOnFastpathRelation) {
   ASSERT_EQ(count, 150);
 }
 
-TEST_F(SkipIntentsMetricTest, TestCursorWithHoldOnFastpathRelation) {
-  auto conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn.Execute("SET default_transaction_isolation TO 'read committed'"));
+TEST_P(SkipIntentsIsolationTest, TestCursorWithHoldOnFastpathRelation) {
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
 
   auto baseline_writes = ASSERT_RESULT(GetSkipIntentsCount());
 
@@ -1761,13 +2312,12 @@ TEST_F(SkipIntentsMetricTest, TestCursorWithHoldOnFastpathRelation) {
   ASSERT_OK(conn.Execute("CLOSE cur_hold"));
 }
 
-TEST_F(SkipIntentsMetricTest, TestAbortedSubtxnWrite) {
-  auto conn = ASSERT_RESULT(Connect());
+TEST_P(SkipIntentsIsolationTest, TestAbortedSubtxnWrite) {
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
 
   for (bool fastpath_enabled : {true, false}) {
     ASSERT_OK(conn.ExecuteFormat(
         "SET yb_enable_new_relation_fastpath_write_in_txn_blocks = $0", fastpath_enabled));
-    ASSERT_OK(conn.Execute("SET default_transaction_isolation TO 'READ COMMITTED'"));
 
     std::string table = fastpath_enabled ? "subtxn_abort_t" : "subtxn_abort_ctl_t";
     ASSERT_OK(conn.Execute("BEGIN"));
@@ -1794,6 +2344,272 @@ TEST_F(SkipIntentsMetricTest, TestAbortedSubtxnWrite) {
         << "a row written inside an aborted subtransaction is visible after commit with fastpath="
         << fastpath_enabled;
   }
+}
+
+/*
+ * A statement that stops taking the fastpath -- after a savepoint, a non-top-level DDL or CDC --
+ * carries the transaction again, and the transaction's read time can be below the hybrid time at
+ * which an earlier fastpath write landed in the regular db. Reading at the statement's
+ * in_txn_limit instead is what keeps those rows visible. Each test below fails without it.
+ *
+ * The gap is widest under Repeatable Read, which holds one read time for the life of the
+ * transaction, but nothing here depends on that: the rows have to be visible at either level.
+ */
+TEST_P(SkipIntentsIsolationTest, VisibilityAfterSavepoint) {
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
+
+  auto baseline_writes = ASSERT_RESULT(GetSkipIntentsCount());
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("CREATE TABLE rr_savepoint (id INT PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute("INSERT INTO rr_savepoint SELECT generate_series(1, 100)"));
+  auto writes_after_insert = ASSERT_RESULT(GetSkipIntentsCount());
+  ASSERT_GT(writes_after_insert, baseline_writes)
+      << "The fastpath should apply inside a transaction block";
+
+  // The savepoint disables the optimization for the rest of the transaction.
+  ASSERT_OK(conn.Execute("SAVEPOINT sp"));
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM rr_savepoint")), 100)
+      << "Rows written via the fastpath must stay visible after the optimization is disabled";
+
+  // This write goes to the intents db. The reads below have to see both it and the rows that are
+  // already in the regular db.
+  ASSERT_OK(conn.Execute("INSERT INTO rr_savepoint SELECT generate_series(101, 150)"));
+  auto writes_after_second_insert = ASSERT_RESULT(GetSkipIntentsCount());
+  ASSERT_EQ(writes_after_second_insert, writes_after_insert)
+      << "A write after a savepoint must not take the fastpath";
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM rr_savepoint")), 150);
+
+  ASSERT_OK(conn.Execute("COMMIT"));
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM rr_savepoint")), 150);
+}
+
+TEST_P(SkipIntentsIsolationTest, CursorAcrossSavepoint) {
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
+
+  auto baseline_writes = ASSERT_RESULT(GetSkipIntentsCount());
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("CREATE TABLE rr_cursor (id INT PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute("DECLARE cur CURSOR FOR SELECT id FROM rr_cursor ORDER BY id"));
+  ASSERT_OK(conn.Execute("INSERT INTO rr_cursor SELECT generate_series(1, 20)"));
+  auto writes_after_insert = ASSERT_RESULT(GetSkipIntentsCount());
+  ASSERT_GT(writes_after_insert, baseline_writes);
+
+  ASSERT_OK(conn.Execute("SAVEPOINT sp"));
+
+  // The portal picks its in_txn_limit at this first FETCH, above the fastpath write. Collapsing
+  // the uncertainty window onto that read time also keeps the FETCH from asking for a read
+  // restart, which the query layer cannot honour once the transaction has skipped intents.
+  auto rows = ASSERT_RESULT(conn.FetchRows<int32_t>("FETCH ALL FROM cur"));
+  ASSERT_EQ(rows.size(), 20);
+  ASSERT_EQ(rows.front(), 1);
+  ASSERT_EQ(rows.back(), 20);
+
+  ASSERT_OK(conn.Execute("CLOSE cur"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+
+  auto count = ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM rr_cursor"));
+  ASSERT_EQ(count, 20);
+}
+
+TEST_P(SkipIntentsIsolationTest, RollbackToSavepoint) {
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
+
+  auto baseline_writes = ASSERT_RESULT(GetSkipIntentsCount());
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("CREATE TABLE rr_rollback (id INT PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute("INSERT INTO rr_rollback SELECT generate_series(1, 10)"));
+  auto writes_after_insert = ASSERT_RESULT(GetSkipIntentsCount());
+  ASSERT_GT(writes_after_insert, baseline_writes);
+
+  ASSERT_OK(conn.Execute("SAVEPOINT sp"));
+  ASSERT_OK(conn.Execute("INSERT INTO rr_rollback SELECT generate_series(11, 20)"));
+  ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT sp"));
+
+  // The rows written before the savepoint are in the regular db and cannot be rolled back, which
+  // is precisely why the savepoint disabled the optimization; the ones written after it were
+  // intents and are gone.
+  auto rows = ASSERT_RESULT(conn.FetchRows<int32_t>("SELECT id FROM rr_rollback ORDER BY id"));
+  ASSERT_EQ(rows.size(), 10);
+  ASSERT_EQ(rows.back(), 10);
+
+  ASSERT_OK(conn.Execute("COMMIT"));
+
+  auto count = ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM rr_rollback"));
+  ASSERT_EQ(count, 10);
+}
+
+// A write's own reads -- the uniqueness check here -- have to cross the boundary too. Row 1 is
+// written through the fastpath into the regular db, above the transaction read time; the savepoint
+// then disables the optimization, so the second INSERT is transactional. Its duplicate key check
+// only finds row 1 if the operation reads at in_txn_limit rather than at the
+// transaction read time, so without that the duplicate is silently accepted.
+TEST_P(SkipIntentsIsolationTest, DuplicateKeyCheckCrossesFastpathBoundary) {
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
+
+  auto baseline_writes = ASSERT_RESULT(GetSkipIntentsCount());
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("CREATE TABLE dup_key_t (k INT PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute("INSERT INTO dup_key_t VALUES (1)"));
+  auto writes_after_first = ASSERT_RESULT(GetSkipIntentsCount());
+  ASSERT_GT(writes_after_first, baseline_writes)
+      << "The first INSERT should take the write fastpath";
+
+  ASSERT_OK(conn.Execute("SAVEPOINT sp"));
+
+  auto status = conn.Execute("INSERT INTO dup_key_t VALUES (1)");
+  ASSERT_NOK(status) << "The duplicate key must be detected across the fastpath boundary";
+  ASSERT_STR_CONTAINS(status.ToString(), "duplicate key value violates unique constraint");
+
+  auto writes_after_second = ASSERT_RESULT(GetSkipIntentsCount());
+  ASSERT_EQ(writes_after_second, writes_after_first)
+      << "The INSERT after the savepoint must not use the fastpath";
+
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+
+  // The row written before the savepoint is in the regular db and survives the rollback of the
+  // aborted statement; the transaction as a whole is rolled back, so the table is gone.
+  ASSERT_NOK(conn.Fetch("SELECT k FROM dup_key_t"));
+}
+
+// An index created in a transaction block on a table that existed before it is written like the
+// table, through the intents db: a read through the index is not at in_txn_limit, so it would
+// not see rows written on the fastpath when the transaction's snapshot is older than the build
+// (#36505).
+class SkipIntentsNewIndexOnExistingTableTest : public SkipIntentsIsolationTest {
+ protected:
+  static constexpr auto kNumRows = 1000;
+  static constexpr auto kNumDistinct = 100;
+  static constexpr auto kRowsPerValue = kNumRows / kNumDistinct;
+
+  void SetUp() override {
+    SkipIntentsIsolationTest::SetUp();
+    auto conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, c INT, u INT)"));
+    ASSERT_OK(conn.ExecuteFormat(
+        "INSERT INTO t SELECT g, g % $0, g FROM generate_series(1, $1) g",
+        kNumDistinct, kNumRows));
+  }
+
+  // Starts a transaction and makes it pick its snapshot. The sleep that follows puts anything
+  // the transaction would write on the fastpath outside the clock skew window of that snapshot,
+  // where a read at the snapshot silently misses it instead of asking for a restart.
+  Result<PGConn> BeginWithOldSnapshot() {
+    auto conn = VERIFY_RESULT(ConnectAtIsolation());
+    RETURN_NOT_OK(conn.Execute("BEGIN"));
+    SCHECK_EQ(
+        VERIFY_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM t")), kNumRows,
+        IllegalState, "Unexpected row count");
+    SleepFor(1s * kTimeMultiplier);
+    RETURN_NOT_OK(conn.Execute("SET LOCAL enable_seqscan = off"));
+    RETURN_NOT_OK(conn.Execute("SET LOCAL enable_bitmapscan = off"));
+    return conn;
+  }
+
+  Status BuildWithoutFastpath(PGConn& conn, const std::string& ddl) {
+    const auto writes_before = VERIFY_RESULT(GetSkipIntentsCount());
+    RETURN_NOT_OK(conn.Execute(ddl));
+    SCHECK_EQ(
+        VERIFY_RESULT(GetSkipIntentsCount()), writes_before, IllegalState,
+        "The index was built on the fastpath");
+    return Status::OK();
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(, SkipIntentsNewIndexOnExistingTableTest,
+    ::testing::Values("READ COMMITTED", "REPEATABLE READ"), IsolationSuffix);
+
+TEST_P(SkipIntentsNewIndexOnExistingTableTest, ScanAndModifyThroughIndex) {
+  auto conn = ASSERT_RESULT(BeginWithOldSnapshot());
+  ASSERT_OK(BuildWithoutFastpath(conn, "CREATE INDEX t_c ON t (c)"));
+
+  const auto index_only_query = "SELECT count(*) FROM t WHERE c = 5";
+  ASSERT_TRUE(ASSERT_RESULT(conn.HasScanType(index_only_query, "Index Only")));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>(index_only_query)), kRowsPerValue);
+
+  const auto index_query = "SELECT k FROM t WHERE c = 5 ORDER BY k";
+  ASSERT_TRUE(ASSERT_RESULT(conn.HasScanType(index_query, "Index")));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRows<int32_t>(index_query)).size(), kRowsPerValue);
+
+  ASSERT_EQ(
+      ASSERT_RESULT(conn.FetchRows<int32_t>("UPDATE t SET c = -1 WHERE c = 5 RETURNING k")).size(),
+      kRowsPerValue);
+  ASSERT_EQ(
+      ASSERT_RESULT(conn.FetchRows<int32_t>("DELETE FROM t WHERE c = 6 RETURNING k")).size(),
+      kRowsPerValue);
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO t VALUES ($0, 777, $0)", kNumRows + 1));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM t WHERE c = 777")), 1);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>(index_only_query)), 0);
+  ASSERT_EQ(
+      ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM t WHERE c = -1")),
+      kRowsPerValue);
+  ASSERT_OK(conn.Execute("COMMIT"));
+
+  ASSERT_OK(conn.Execute("SET enable_seqscan = off"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>(index_only_query)), 0);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM t WHERE c = 6")), 0);
+  ASSERT_EQ(
+      ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM t WHERE c = -1")),
+      kRowsPerValue);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM t WHERE c = 777")), 1);
+}
+
+TEST_P(SkipIntentsNewIndexOnExistingTableTest, UniqueConstraintArbiter) {
+  auto conn = ASSERT_RESULT(BeginWithOldSnapshot());
+  ASSERT_OK(BuildWithoutFastpath(conn, "ALTER TABLE t ADD CONSTRAINT t_u_key UNIQUE (u)"));
+
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t VALUES ($0, 1, 5) ON CONFLICT (u) DO NOTHING", kNumRows + 1));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM t")), kNumRows);
+  auto status = conn.ExecuteFormat("INSERT INTO t VALUES ($0, 1, 5)", kNumRows + 1);
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "duplicate key value violates unique constraint");
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+}
+
+TEST_P(SkipIntentsNewIndexOnExistingTableTest, UniqueConstraintForeignKey) {
+  auto conn = ASSERT_RESULT(BeginWithOldSnapshot());
+  ASSERT_OK(BuildWithoutFastpath(conn, "ALTER TABLE t ADD CONSTRAINT t_u_key UNIQUE (u)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE ch (id INT PRIMARY KEY, u INT REFERENCES t (u))"));
+  ASSERT_OK(conn.Execute("INSERT INTO ch VALUES (1, 5)"));
+  auto status = conn.ExecuteFormat("INSERT INTO ch VALUES (2, $0)", kNumRows + 1);
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "violates foreign key constraint");
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+}
+
+// A top-level statement is not always the last one of its transaction: an event trigger, or the
+// next statement of a pipeline, can read the index after it.
+TEST_P(SkipIntentsNewIndexOnExistingTableTest, TopLevelBuild) {
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
+  ASSERT_OK(BuildWithoutFastpath(conn, "CREATE INDEX NONCONCURRENTLY t_c ON t (c)"));
+  ASSERT_OK(conn.Execute("SET enable_seqscan = off"));
+  ASSERT_EQ(
+      ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM t WHERE c = 5")), kRowsPerValue);
+}
+
+TEST_P(SkipIntentsNewIndexOnExistingTableTest, PartitionedTable) {
+  auto setup_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(setup_conn.Execute(
+      "CREATE TABLE pt (k INT, c INT, PRIMARY KEY (k)) PARTITION BY RANGE (k)"));
+  ASSERT_OK(setup_conn.Execute("CREATE TABLE pt_1 PARTITION OF pt FOR VALUES FROM (1) TO (501)"));
+  ASSERT_OK(setup_conn.Execute(
+      "CREATE TABLE pt_2 PARTITION OF pt FOR VALUES FROM (501) TO (1001)"));
+  ASSERT_OK(setup_conn.ExecuteFormat(
+      "INSERT INTO pt SELECT g, g % $0 FROM generate_series(1, $1) g", kNumDistinct, kNumRows));
+
+  auto conn = ASSERT_RESULT(BeginWithOldSnapshot());
+  ASSERT_OK(BuildWithoutFastpath(conn, "CREATE INDEX pt_c ON pt (c)"));
+  const auto query = "SELECT count(*) FROM pt WHERE c = 5";
+  ASSERT_TRUE(ASSERT_RESULT(conn.HasScanType(query, "Index Only")));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>(query)), kRowsPerValue);
+  ASSERT_OK(conn.Execute("COMMIT"));
 }
 
 } // namespace pgwrapper

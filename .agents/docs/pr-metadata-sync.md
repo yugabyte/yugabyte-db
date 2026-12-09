@@ -20,6 +20,7 @@ Edit the cached body file with the Edit tool, not `python3`/`sed`/`awk` shell-ou
    ```
 
 `git-push.sh` prints this template after every push.
+Do not use `gh pr edit --body-file`: on yugabyte/yugabyte-db it fails with `GraphQL: Projects (classic) is being deprecated`.
 
 ## Title
 
@@ -28,4 +29,4 @@ gh api -X PATCH /repos/<repo>/pulls/<num> -f title='<new title>'
 ```
 
 Allowed via the same scoped pulls PATCH rule the body update uses.
-The title must still match `[<issue>] <Component>: <Title>`.
+The title must still match `[<issue>,...] <Component>: <Title>`.

@@ -24,6 +24,10 @@ Depending on your environment, you can save your YugabyteDB universe data to a v
 
 You can configure AWS S3 and S3-compatible storage as your backup target.
 
+{{< note title="Not for OCI Object Storage" >}}
+Do not use this Amazon S3 configuration for Oracle Cloud Infrastructure Object Storage. Create an [Oracle Cloud](#oracle-cloud-infrastructure) storage configuration instead.
+{{< /note >}}
+
 ### Prerequisites
 
 - S3-compatible storage requires S3 path style access.
@@ -37,8 +41,28 @@ You can configure AWS S3 and S3-compatible storage as your backup target.
     If you are using custom self-signed or CA certificates, to connect to your S3 storage, you must add the certificates to the YugabyteDB Anywhere Trust Store. Refer to [Add certificates to your trust store](../../security/enable-encryption-in-transit/trust-store/).
 
     {{< note title="Certificate validation can't be disabled" >}}
-If you set the **Server certificate verification for S3 backup/restore** (`yb.certVerifyBackupRestore.is_enforced`) Global Runtime Configuration option to False, the setting will be ignored.
+If you set the **Server certificate verification for S3 backup/restore** Global Runtime Configuration option (config key `yb.certVerifyBackupRestore.is_enforced`) to False, the setting will be ignored.
     {{< /note >}}
+
+### Choose an S3 authentication method
+
+When you create an S3 backup configuration, choose how YugabyteDB Anywhere (YBA) and the universe authenticate to the bucket. Enable **IAM Role** for either IAM path, or leave it disabled and provide static credentials.
+
+**Recommended default:** For new deployments on AWS (including EKS with IAM roles for service accounts (IRSA)), use universe node IAM roles. This option is in Early Access; for production use, validate your use case with Yugabyte. Use static **Access Key** and **Access Secret** credentials for evaluation setups, or when neither the YBA host nor the universe nodes can assume IAM roles. Treat YBA instance IAM as legacy, and keep it only for existing configurations that already depend on it.
+
+| Option | When to use | Prerequisites | Trade-offs |
+| :--- | :--- | :--- | :--- |
+| Universe node IAM role {{<tags/feature/ea>}} | Production backups on AWS VMs or Kubernetes (EKS IRSA). Recommended for new deployments. | Attach IAM roles (or annotated Kubernetes service accounts) with the [required S3 IAM permissions](#required-s3-iam-permissions) to each universe node or database pod.<br>The YugabyteDB Anywhere host (or pod) also needs an IAM role with access to the bucket. YBA uses its own identity to validate the storage configuration and to list and delete backups.<br>Set the **Use S3 IAM roles attached to DB node for Backup/Restore** [Universe Configuration option](../../administer-yugabyte-platform/manage-runtime-config/) to true. Enable **IAM Role** on the storage configuration. For EKS, see [Kubernetes backups (EKS)](#kubernetes-backups-eks). | YB Controller on each node authenticates to S3 directly for backup and restore data transfer, so no credentials are passed from YBA to the nodes. Requires a universe-level runtime configuration change. |
+| YBA instance IAM role (Legacy) {{<tags/feature/ga>}} | Existing setups that already use the IAM role attached to the YugabyteDB Anywhere VM or pod. | Attach an IAM role with the [required S3 IAM permissions](#required-s3-iam-permissions) to the YugabyteDB Anywhere host. Enable **IAM Role**. <br>Leave **Use S3 IAM roles attached to DB node for Backup/Restore** at the default (`false`). | YBA obtains temporary credentials from its own role and passes them to the database nodes. These credentials are limited to the role's maximum session duration (1 hour by default), so long-running backups or restores can fail when they expire. Not recommended for new deployments. |
+| Access Key and Access Secret {{<tags/feature/ga>}} | Evaluation and proof-of-concept setups; environments where neither YBA nor universe nodes have IAM roles (including many S3-compatible targets). | An IAM user (or equivalent) with the [required S3 IAM permissions](#required-s3-iam-permissions). Leave **IAM Role** disabled and enter **Access Key** and **Access Secret**. | Simplest path to a first successful backup. Credentials are stored in YBA and must be rotated manually. Prefer IAM for production when available. |
+
+#### Examples
+
+- **First backup / evaluation.** Leave **IAM Role** disabled. Enter an AWS access key and secret for a user that can read and write the backup bucket.
+- **New production AWS or EKS universe.** Attach instance profiles (or IRSA service accounts) to the database nodes, and make sure the YugabyteDB Anywhere host (or pod) also has an IAM role with access to the bucket. Set **Use S3 IAM roles attached to DB node for Backup/Restore** (`yb.backup.s3.use_db_nodes_iam_role_for_backup`) to true for the universe, then enable **IAM Role** on the storage configuration.
+- **Existing YBA-role configuration.** Keep **IAM Role** enabled and leave `yb.backup.s3.use_db_nodes_iam_role_for_backup` at `false` until you can migrate nodes to their own IAM roles.
+
+For cloud permission setup details, refer to [Permissions to back up and restore](../../prepare/cloud-permissions/cloud-permissions-storage/). On EKS, open the AWS **Kubernetes** tab on that page for IRSA setup.
 
 ### Create an AWS backup configuration
 
@@ -52,19 +76,21 @@ To configure S3 storage, do the following:
 
 1. Use the **Configuration Name** field to provide a meaningful name for your storage configuration.
 
-1. Enable **IAM Role** to use the YugabyteDB Anywhere instance's Identity Access Management (IAM) role or universe node IAM role for the S3 backup. See [Required S3 IAM permissions](#required-s3-iam-permissions).
+1. Choose authentication using the guidance in [Choose an S3 authentication method](#choose-an-s3-authentication-method):
 
-    To enable universe node IAM roles to access storage in S3, set the **Use S3 IAM roles attached to DB node for Backup/Restore** Universe Configuration option (config key `yb.backup.s3.use_db_nodes_iam_role_for_backup`) to true. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/).
+    - To use IAM (universe node IAM role or legacy YBA instance IAM role), enable **IAM Role**.
 
-1. If **IAM Role** is disabled, enter values for the **Access Key** and **Access Secret** fields.
+        For universe node IAM roles, also set the **Use S3 IAM roles attached to DB node for Backup/Restore** Universe Configuration option (config key `yb.backup.s3.use_db_nodes_iam_role_for_backup`) to true. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/).
 
-    For information on AWS access keys, see [Manage access keys for IAM users](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_credentials_access-keys.html).
+    - To use static credentials, leave **IAM Role** disabled and enter values for the **Access Key** and **Access Secret** fields.
+
+        For information on AWS access keys, see [Manage access keys for IAM users](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_credentials_access-keys.html).
 
 1. In the **S3 Bucket** field, enter the bucket name in the format `s3://bucket_name`, or `https://storage_vendor/s3-bucket-name` for S3-compatible storage.
 
 1. In the **S3 Bucket Host Base** field, enter the HTTP host header (endpoint URL) of the AWS S3 or S3-compatible storage, in the form `s3.amazonaws.com` or `my.storage.com`.
 
-1. If you are using S3-compatible storage, set the **S3 Path Style Access** option to true. (The option is only available if the **enablePathStyleAccess** feature is enabled.)
+1. If you are using S3-compatible storage, set the **S3 Path Style Access** option to true. (The option is only available after you enable the **Enable Path Access Style for Amazon S3** Global Runtime Configuration option, config key `yb.ui.feature_flags.enable_path_style_access`.)
 
 1. Click **Save**.
 
@@ -88,6 +114,80 @@ The following S3 IAM permissions are required:
 "s3:ListAllMyBuckets",
 "s3:GetBucketLocation"
 ```
+
+### Kubernetes backups (EKS)
+
+{{<tags/feature/ea>}} On Amazon EKS, use IAM roles for service accounts (IRSA) so that database pods assume a dedicated IAM role for S3. Don't rely on the worker node instance profile: pod access to it depends on node metadata settings and grants the same permissions to every pod on the node.
+
+For IAM role trust policy, KSA annotations, and verification steps, refer to the AWS **Kubernetes** tab in [Permissions to back up and restore](../../prepare/cloud-permissions/cloud-permissions-storage/).
+
+To configure S3 backups with universe node IAM on EKS:
+
+1. Create an IRSA-enabled Kubernetes service account (KSA) with the [required S3 IAM permissions](#required-s3-iam-permissions), in each namespace where database pods run.
+
+1. Attach the KSA to database pods using provider or universe Helm overrides. For example:
+
+    ```yaml
+    tserver:
+      serviceAccount: <KSA_NAME>
+    ```
+
+    For details, see [EKS service account](../../scale-deployments/edit-helm-overrides/#eks-service-account). If you use the [YugabyteDB Kubernetes Operator](../../anywhere-automation/yb-kubernetes-operator/), set the same override under `spec.kubernetesOverrides`.
+
+1. Set the **Use S3 IAM roles attached to DB node for Backup/Restore** Universe Configuration option (config key `yb.backup.s3.use_db_nodes_iam_role_for_backup`) to true. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/).
+
+1. Create an S3 storage configuration with **IAM Role** enabled, as described in [Create an AWS backup configuration](#create-an-aws-backup-configuration).
+
+1. Verify the IRSA role from a TServer pod as described in the AWS **Kubernetes** tab of [Permissions to back up and restore](../../prepare/cloud-permissions/cloud-permissions-storage/), then run a test backup.
+
+For which settings survive pod restarts and upgrades, see [Make backup settings persistent on Kubernetes](#make-backup-settings-persistent-on-kubernetes).
+
+### Make backup settings persistent on Kubernetes
+
+Settings you apply with `kubectl edit`, one-off interactive install prompts, or temporary pod changes are **not** durable. Use the following so backup IAM configuration survives restarts and upgrades:
+
+| Setting | Persistent if you… | Not persistent if you… |
+| :--- | :--- | :--- |
+| Storage configuration (**IAM Role**, Access Key / Secret, GCS credentials) | Create or update it in the YBA UI or API (stored in the YBA database). | — |
+| **Use S3 IAM roles attached to DB node for Backup/Restore** (`yb.backup.s3.use_db_nodes_iam_role_for_backup`) | Set it via YBA [runtime configuration](../../administer-yugabyte-platform/manage-runtime-config/) (UI or API). | — |
+| Database pod `serviceAccount` (and GKE `nodeSelector`) | Set provider or universe **Helm overrides** in YBA, or Operator `kubernetesOverrides`, then apply/upgrade the universe. | Edit the live Deployment or Pod with `kubectl`, or change the SA only in the cluster without updating overrides. |
+| YBA pod service account (legacy YBA IAM / GKE YBA Workload Identity) | Put `yugaware.serviceAccount` (and any required `nodeSelector`) in your Helm `values.yaml` and run `helm upgrade`. | Rely only on interactive install answers that were never written to `values.yaml`. |
+| IRSA / Workload Identity annotations on the KSA | Keep annotations in the KSA manifest you manage (GitOps, Helm chart for the SA, or `kubectl apply` of that manifest). | Recreate the KSA without annotations, or expect YBA to recreate IRSA bindings for you. |
+
+#### Universe pod overrides (recommended path)
+
+Set the database pod service account in YBA (provider- or universe-level overrides), for example:
+
+```yaml
+tserver:
+  serviceAccount: <KSA_NAME>
+```
+
+For GKE, also include:
+
+```yaml
+nodeSelector:
+  iam.gke.io/gke-metadata-server-enabled: "true"
+```
+
+Saving these overrides in YBA and applying them to the universe is what makes the pod identity persistent. See [Helm overrides](../../scale-deployments/edit-helm-overrides/#configure-overrides).
+
+#### YBA Helm values (YBA pod IAM)
+
+If the YBA pod itself must use a cloud IAM role (legacy S3 path, or GKE validation), set the service account in values and upgrade:
+
+```yaml
+yugaware:
+  serviceAccount: <KSA_NAME>
+nodeSelector:
+  iam.gke.io/gke-metadata-server-enabled: "true"   # GKE only
+```
+
+```sh
+helm upgrade <RELEASE_NAME> yugabytedb/yugaware -n <YBA_NAMESPACE> -f values.yaml
+```
+
+For GKE install-time guidance, see [Enable GKE service account-based IAM](../../install-yugabyte-platform/install-software/kubernetes/#enable-gke-service-account-based-iam).
 
 ### Specify signing region
 
@@ -124,12 +224,21 @@ To grant access to your bucket, create a GCP service account with [IAM roles for
 roles/storage.admin
 ```
 
-The credentials for this account (in JSON format) are used when creating the backup storage configuration. For information on how to obtain GCS credentials, see [Cloud Storage authentication](https://cloud.google.com/storage/docs/authentication).
+The credentials for this account (in JSON format) are used when creating the backup storage configuration with static credentials. For information on how to obtain GCS credentials, see [Cloud Storage authentication](https://cloud.google.com/storage/docs/authentication).
 
 You can configure access control for the GCS bucket as follows:
 
 - Provide the required access control list (ACL) and set it as either uniform or fine-grained (for object-level access).
 - Add permissions, such as roles and members.
+
+### Choose a GCS authentication method
+
+When you create a GCS backup configuration, choose how YugabyteDB Anywhere and the universe authenticate to the bucket:
+
+- **Use GCP IAM** — Use Workload Identity (GKE) or the IAM identity on the YBA and database hosts. On GKE, attach a Google IAM service account to the Kubernetes service account used by database pods, and also give the YBA pod (or host) an identity with access to the bucket. YBA uses its own identity to validate the storage configuration and to list and delete backups. See [Kubernetes backups (GKE)](#kubernetes-backups-gke).
+- **GCS Credentials (JSON)** — Simplest path for evaluation setups, or when Workload Identity / host IAM is unavailable. Leave **Use GCP IAM** disabled and paste the service account JSON.
+
+For cloud permission setup, refer to the GCP tab in [Permissions to back up and restore](../../prepare/cloud-permissions/cloud-permissions-storage/) (use the **Kubernetes** sub-tab for GKE).
 
 ### Create a GCS backup configuration
 
@@ -145,11 +254,37 @@ To create a GCP backup configuration, do the following:
 
 1. Enter the URI of your GCS bucket in the **GCS Bucket** field. For example, `gs://gcp-bucket/test_backups`.
 
-1. Select **Use GCP IAM** to use the YugabyteDB Anywhere instance's Identity Access Management (IAM) role for the GCS backup.
+1. Choose authentication:
 
-1. If **Use GCP IAM** is disabled, enter the credentials for your account in JSON format in the **GCS Credentials** field.
+    - To use IAM (including GKE Workload Identity), select **Use GCP IAM**.
+    - Otherwise, leave **Use GCP IAM** disabled and enter the credentials for your account in JSON format in the **GCS Credentials** field.
 
 1. Click **Save**.
+
+### Kubernetes backups (GKE)
+
+On GKE, use [Workload Identity](https://cloud.google.com/kubernetes-engine/docs/how-to/workload-identity) so database pods can access GCS. For KSA annotations, IAM bindings, and verification, refer to the GCP **Kubernetes** tab in [Permissions to back up and restore](../../prepare/cloud-permissions/cloud-permissions-storage/) and [GKE service account-based IAM](../../prepare/cloud-permissions/cloud-permissions-nodes-gcp/#gke-service-account-based-iam-gcp-iam).
+
+To configure GCS backups with Workload Identity:
+
+1. Create a Google IAM service account with the [required permissions](#required-gcp-service-account-permissions), and a Kubernetes service account (KSA) annotated for Workload Identity in each namespace where pods run.
+
+1. Attach the KSA to database pods using provider or universe Helm overrides:
+
+    ```yaml
+    tserver:
+      serviceAccount: <KSA_NAME>
+    nodeSelector:
+      iam.gke.io/gke-metadata-server-enabled: "true"
+    ```
+
+    For details, see [GKE service account](../../scale-deployments/edit-helm-overrides/#gke-service-account). To upgrade an existing universe, see [Upgrade universes for GKE service account-based IAM](../../scale-deployments/edit-helm-overrides/#upgrade-universes-for-gke-service-account-based-iam).
+
+1. Give the YBA pod Workload Identity as well; YBA uses its own identity to validate the bucket and to list and delete backups. Set the YBA Helm service account as described in [Enable GKE service account-based IAM](../../install-yugabyte-platform/install-software/kubernetes/#enable-gke-service-account-based-iam), and persist it with `helm upgrade` — see [Make backup settings persistent on Kubernetes](#make-backup-settings-persistent-on-kubernetes).
+
+1. Create a GCS storage configuration with **Use GCP IAM** enabled, as described in [Create a GCS backup configuration](#create-a-gcs-backup-configuration).
+
+1. Verify the workload identity from a tserver pod, then run a test backup.
 
 ## Azure Storage
 
@@ -340,6 +475,142 @@ For multi-region backup configurations with IAM enabled, you do not need to prov
    - No SAS tokens are required for any region when IAM is enabled.
 
 1. Click **Save**. -->
+
+## Oracle Cloud Infrastructure
+
+You can configure OCI Object Storage as your backup target. YugabyteDB Anywhere supports two authentication modes; they are mutually exclusive:
+
+- **S3-compatible credentials**, using a Customer Secret Key and the S3-compatible Object Storage endpoint. Path-style access is always enabled for this mode.
+- **OCI IAM**, using instance principal. The YugabyteDB Anywhere host and all universe nodes must belong to a dynamic group with object-storage access.
+
+Do not use an OCI API signing key (User OCID, fingerprint, and PEM) as static storage credentials. Those fields apply to the [OCI provider](../../configure-yugabyte-platform/oci/) and [OCI KMS](../../security/create-kms-config/oci-kms/), not backup storage. Do not use an [Amazon S3](#amazon-s3) storage configuration for OCI Object Storage.
+
+### Prerequisites
+
+- An Object Storage bucket in the compartment you will use for backups.
+- For S3-compatible mode, a Customer Secret Key (Access Key and Secret) for a user that can manage objects in the bucket. In the OCI Console, create the key under **Identity > Users > Customer Secret Keys**. See [Customer Secret Keys](https://docs.oracle.com/en-us/iaas/Content/Identity/Tasks/managingcredentials.htm#create-secret-key) in the OCI documentation.
+- For IAM mode, instance principal on the YugabyteDB Anywhere host and on every universe node. Refer to [Permissions to back up and restore](../../prepare/cloud-permissions/cloud-permissions-storage/).
+
+The Object Storage namespace is required for IAM mode. When you use a native HTTPS backup location, the namespace must match the `/n/<namespace>/` segment in the URL. In S3-compatible mode the namespace is optional, but if you set it, it must match that segment.
+
+### Create an OCI backup configuration
+
+To configure OCI Object Storage, do the following:
+
+1. Navigate to **Integrations > Backup > Oracle Cloud**.
+
+1. Click **Create OCI Backup**.
+
+1. Use the **Configuration Name** field to provide a meaningful name for your storage configuration.
+
+1. In the **Backup Location** field, enter the bucket in one of the following forms:
+
+    - S3-compatible: `s3://<bucket>[/<path>]`
+    - Native HTTPS: `https://objectstorage.<region>.oraclecloud.com/n/<namespace>/b/<bucket>[/<path>]`
+
+    Native HTTPS also works on government (`objectstorage.<region>.oraclegovcloud.com`) and dedicated (`objectstorage.<region>.oci.customer-oci.com`) realms. An `s3://` location with IAM still uses the public OC1 endpoint (`objectstorage.<region>.oraclecloud.com`).
+
+    Do not use `/o/<object>` paths. Do not use Pre-Authenticated Request (PAR) URLs; a location that contains `/p/<token>/` is parsed, but the token is ignored.
+
+1. In the **OCI Region** field, enter the region of the bucket (for example, `us-sanjose-1`). For S3-compatible credentials this is also used as the signing region.
+
+1. Enable **Use OCI IAM** to authenticate with instance principal instead of a Customer Secret Key.
+
+1. If **Use OCI IAM** is enabled, enter the **OCI Namespace**.
+
+1. If **Use OCI IAM** is disabled, enter values for the **Access Key**, **Access Secret**, and **S3 Host Base** fields.
+
+    The S3 Host Base is the S3-compatible endpoint, in the form `<namespace>.compat.objectstorage.<region>.oraclecloud.com`. Path-style access is required and is applied automatically for OCI.
+
+1. Click **Save**.
+
+### Multi-region backup configuration (API)
+
+Currently, you can only configure multi-region OCI storage using the [YugabyteDB Anywhere API](../../anywhere-automation/anywhere-api/). Each `REGION_LOCATIONS` entry must include `LOCATION` and `REGION`. `REGION` is the universe placement region. For S3-compatible mode, each region location must also include `OCI_S3_HOST_BASE`.
+
+To create a storage configuration for multiple OCI regions with IAM:
+
+```bash
+curl -X POST \
+  'https://<yba-ip>/api/v1/customers/<customer-uuid>/configs' \
+  -H 'Content-Type: application/json' \
+  -H 'X-AUTH-YW-API-TOKEN: <api-token>' \
+  -d '{
+    "configName": "oci-multi-region-iam",
+    "type": "STORAGE",
+    "name": "OCI",
+    "data": {
+      "BACKUP_LOCATION": "https://objectstorage.us-sanjose-1.oraclecloud.com/n/mytenancy/b/backup-sjc",
+      "OCI_REGION": "us-sanjose-1",
+      "OCI_NAMESPACE": "mytenancy",
+      "USE_OCI_IAM": true,
+      "REGION_LOCATIONS": [
+        {
+          "REGION": "us-sanjose-1",
+          "LOCATION": "https://objectstorage.us-sanjose-1.oraclecloud.com/n/mytenancy/b/backup-sjc"
+        },
+        {
+          "REGION": "us-ashburn-1",
+          "LOCATION": "https://objectstorage.us-ashburn-1.oraclecloud.com/n/mytenancy/b/backup-iad"
+        }
+      ]
+    }
+  }'
+```
+
+To create a storage configuration for multiple OCI regions with S3-compatible credentials:
+
+```bash
+curl -X POST \
+  'https://<yba-ip>/api/v1/customers/<customer-uuid>/configs' \
+  -H 'Content-Type: application/json' \
+  -H 'X-AUTH-YW-API-TOKEN: <api-token>' \
+  -d '{
+    "configName": "oci-multi-region-s3",
+    "type": "STORAGE",
+    "name": "OCI",
+    "data": {
+      "BACKUP_LOCATION": "s3://backup-sjc",
+      "OCI_REGION": "us-sanjose-1",
+      "OCI_S3_ACCESS_KEY_ID": "<access-key>",
+      "OCI_S3_SECRET_ACCESS_KEY": "<secret-key>",
+      "OCI_S3_HOST_BASE": "mytenancy.compat.objectstorage.us-sanjose-1.oraclecloud.com",
+      "USE_OCI_IAM": false,
+      "REGION_LOCATIONS": [
+        {
+          "REGION": "us-sanjose-1",
+          "LOCATION": "s3://backup-sjc",
+          "OCI_S3_HOST_BASE": "mytenancy.compat.objectstorage.us-sanjose-1.oraclecloud.com"
+        },
+        {
+          "REGION": "us-ashburn-1",
+          "LOCATION": "s3://backup-iad",
+          "OCI_S3_HOST_BASE": "mytenancy.compat.objectstorage.us-ashburn-1.oraclecloud.com"
+        }
+      ]
+    }
+  }'
+```
+
+Use the following configuration parameters:
+
+| Parameter | Description |
+| :--- | :--- |
+| `configName` | A meaningful name for your storage configuration. |
+| `type` | Must be `"STORAGE"`. |
+| `name` | Must be `"OCI"`. |
+| `data.BACKUP_LOCATION` | The default bucket in `s3://<bucket>[/<path>]` or native HTTPS form. |
+| `data.OCI_REGION` | Region of the default bucket (signing region for S3-compatible mode). |
+| `data.USE_OCI_IAM` | Set to `true` for instance principal. When `true`, do not include Customer Secret Key fields. |
+| `data.OCI_NAMESPACE` | Required when `USE_OCI_IAM` is `true`. |
+| `data.OCI_S3_ACCESS_KEY_ID`, `data.OCI_S3_SECRET_ACCESS_KEY`, `data.OCI_S3_HOST_BASE` | Required when `USE_OCI_IAM` is `false`. |
+| `data.REGION_LOCATIONS` | Optional. Array of region-specific locations. Each entry contains `REGION` (universe placement region) and `LOCATION`. For S3-compatible mode, each entry must also include `OCI_S3_HOST_BASE`. |
+
+{{< note title="Mutually exclusive authentication" >}}
+You cannot use both Customer Secret Keys and OCI IAM in the same configuration. When `USE_OCI_IAM` is `true`, do not include `OCI_S3_ACCESS_KEY_ID`, `OCI_S3_SECRET_ACCESS_KEY`, or `OCI_S3_HOST_BASE`.
+{{< /note >}}
+
+For more information on the S3-compatible API, see [Amazon S3 Compatibility API](https://docs.oracle.com/en-us/iaas/Content/Object/Tasks/s3compatibleapi.htm) in the OCI documentation.
 
 ## Network File System
 
