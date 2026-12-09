@@ -89,6 +89,12 @@ public class ExportTelemetryConfigParams extends UpgradeTaskParams {
     super.verifyParams(universe, isFirstTry);
 
     AuditLogConfig auditLogConfig = getAuditLogConfig();
+    // Only when audit logs change, so a retention period stored before this check doesn't block
+    // changes to the other sections.
+    if (modifiedExportTypes.contains(ExportType.AUDIT_LOGS)) {
+      AuditLogConfig.checkLogRetentionSupported(
+          auditLogConfig, Util.isKubernetesBasedUniverse(universe));
+    }
     if (modifiedExportTypes.contains(ExportType.AUDIT_LOGS)
         && auditLogConfig != null
         && auditLogConfig.isExportActive()

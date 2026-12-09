@@ -1853,6 +1853,25 @@ public abstract class UniverseCreateControllerTestBase extends UniverseControlle
   }
 
   @Test
+  public void testCreateK8sUniverseRejectsAuditLogRetention() {
+    String ybVersion = "2024.2.0.0-b2";
+    when(mockRuntimeConfig.getBoolean("yb.use_new_helm_naming")).thenReturn(true);
+    Pair<ObjectNode, List<AvailabilityZone>> pair =
+        ModelFactory.addClusterAndNodeDetailsK8s(
+            ybVersion, false /* createRR */, customer, createValidDeviceInfo(kubernetes));
+    ObjectNode userIntent = (ObjectNode) pair.getFirst().get("clusters").get(0).get("userIntent");
+    userIntent.set(
+        "auditLogConfig",
+        Json.parse(
+            "{\"ysqlAuditConfig\": {\"enabled\": true, \"logRetentionDays\": 7},"
+                + " \"universeLogsExporterConfig\": [], \"exportActive\": false}"));
+
+    Result result =
+        assertPlatformException(() -> sendCreateRequestWithNodeDetailsSet(pair.getFirst()));
+    assertBadRequest(result, "Audit log retention is not supported for Kubernetes universes.");
+  }
+
+  @Test
   public void testCreateK8sUniverseMatchingSEOMultiNSMultiAZSuccess() {
     String ybVersion = "2024.2.0.0-b2";
     when(mockRuntimeConfig.getBoolean("yb.use_new_helm_naming")).thenReturn(true);
