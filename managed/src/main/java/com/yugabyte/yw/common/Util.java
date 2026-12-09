@@ -1397,6 +1397,7 @@ public class Util {
     userIntent.masterK8SNodeResourceSpec = null;
     userIntent.tserverK8SNodeResourceSpec = null;
     userIntent.setUserIntentOverrides(null);
+    userIntent.setCgroupSize(null);
   }
 
   /**
