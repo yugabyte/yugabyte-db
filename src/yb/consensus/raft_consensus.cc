@@ -112,8 +112,9 @@ DEFINE_RUNTIME_double(leader_failure_detection_max_jitter_fraction, 0.25,
     "that their votes don't split. Votes can still split when two followers time out within one "
     "network delay of each other, so clusters with high latency between replicas, such as "
     "multi-region ones, should raise this, up to about 1. Each failover then takes on average half "
-    "the maximum delay longer. Also the minimum delay before a candidate retries an election it "
-    "lost to a split vote. 0 disables the jitter on the failure timeout.");
+    "the maximum delay longer. While leader_election_fast_retry_after_split_vote is on, also the "
+    "minimum delay before a candidate retries an election it lost to a split vote. 0 disables the "
+    "jitter on the failure timeout.");
 TAG_FLAG(leader_failure_detection_max_jitter_fraction, advanced);
 DEFINE_validator(leader_failure_detection_max_jitter_fraction, FLAG_GE_VALUE_VALIDATOR(0.0));
 
@@ -684,8 +685,7 @@ Status RaftConsensus::DoStartElection(const LeaderElectionData& data, PreElected
   // If pre-elections disabled or we already won pre-election then start regular election,
   // otherwise pre-election is started.
   // Pre-elections could be disable via flag, or temporarily if some nodes do not support them.
-  auto preelection = ANNOTATE_UNPROTECTED_READ(FLAGS_use_preelection) && !preelected &&
-                     disable_pre_elections_until_ < CoarseMonoClock::now();
+  auto preelection = !preelected && PreElectionsEnabled();
   const char* election_name = preelection ? "pre-election" : "election";
 
   LeaderElectionPtr election;
@@ -3833,6 +3833,14 @@ void RaftConsensus::DoElectionCallback(const LeaderElectionData& data,
   // Snooze to avoid the election timer firing again as much as possible.
   {
     auto lock = state_->LockForRead();
+    if (!result.preelections_not_supported_by_uuid.empty()) {
+      disable_pre_elections_until_ =
+          CoarseMonoClock::now() + FLAGS_temporary_disable_preelections_timeout_ms * 1ms;
+      LOG_WITH_PREFIX(WARNING)
+          << "Disable pre-elections until " << ToString(disable_pre_elections_until_)
+          << ", because " << result.preelections_not_supported_by_uuid << " does not support them.";
+    }
+
     // We need to snooze when we win and when we lose:
     // - When we win because we're about to disable the timer and become leader.
     // - When we loose or otherwise we can fall into a cycle, where everyone keeps
@@ -3844,18 +3852,17 @@ void RaftConsensus::DoElectionCallback(const LeaderElectionData& data,
     if (split_vote && split_vote_elections_metric_) {
       split_vote_elections_metric_->Increment();
     }
-    if (split_vote && FLAGS_leader_election_fast_retry_after_split_vote) {
+    // Retry fast only while nobody has won this term. With 5+ voters a "split vote" can also be a
+    // loss to a winner whose first update hasn't arrived yet; the retry is then a pre-election that
+    // voters deny once they hear from the winner. Without pre-elections, the retry would raise this
+    // replica's term and depose that winner.
+    if (split_vote && FLAGS_leader_election_fast_retry_after_split_vote &&
+        !state_->HasLeaderUnlocked() &&
+        state_->GetCurrentTermUnlocked() == result.election_term &&
+        PreElectionsEnabled()) {
       RescheduleFailureDetector(SplitVoteRetryDelay());
     } else {
       SnoozeFailureDetector(ALLOW_LOGGING, LeaderElectionExpBackoffDeltaUnlocked());
-    }
-
-    if (!result.preelections_not_supported_by_uuid.empty()) {
-      disable_pre_elections_until_ =
-          CoarseMonoClock::now() + FLAGS_temporary_disable_preelections_timeout_ms * 1ms;
-      LOG_WITH_PREFIX(WARNING)
-          << "Disable pre-elections until " << ToString(disable_pre_elections_until_)
-          << ", because " << result.preelections_not_supported_by_uuid << " does not support them.";
     }
   }
   if (result.decision == ElectionVote::kDenied) {
@@ -4093,6 +4100,11 @@ MonoDelta RaftConsensus::RandomizedElectionTimeout() const {
       FLAGS_leader_failure_detection_max_jitter_fraction * FLAGS_raft_heartbeat_interval_ms;
   const auto jitter_ms = RandomUniformReal(0.0, max_jitter_ms);
   return MinimumElectionTimeout() + MonoDelta::FromMilliseconds(jitter_ms);
+}
+
+bool RaftConsensus::PreElectionsEnabled() const {
+  return ANNOTATE_UNPROTECTED_READ(FLAGS_use_preelection) &&
+         disable_pre_elections_until_ < CoarseMonoClock::now();
 }
 
 MonoDelta RaftConsensus::SplitVoteRetryDelay() const {

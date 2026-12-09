@@ -133,7 +133,8 @@ struct ElectionResult {
 
   // A real (not pre-) election was lost only because voters had already voted for another
   // candidate in this term; the rest of the denials, if any, are RPC failures such as a dead
-  // former leader. Another candidate is running in the same term, so a quick retry is safe.
+  // former leader. Usually the votes split between candidates, but with 5 or more voters the
+  // other candidate may have won.
   bool split_vote = false;
 
   // Human-readable explanation of the vote result, if any.

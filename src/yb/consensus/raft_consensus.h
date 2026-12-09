@@ -670,6 +670,9 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // window that grows with each failed election, and never more than MinimumElectionTimeout().
   MonoDelta SplitVoteRetryDelay() const;
 
+  // Whether the next election this replica starts begins with a pre-election.
+  bool PreElectionsEnabled() const;
+
   // Calculates a snooze delta for leader election.
   // The delta increases exponentially with the difference
   // between the current term and the term of the last committed

@@ -154,7 +154,7 @@ class LeaderElectionTest : public YBTest {
   // num_grant + num_deny + num_error must add up to an odd number.
   LeaderElectionPtr SetUpElectionWithGrantDenyErrorVotes(
       ConsensusTerm election_term, int num_grant, int num_deny, int num_error,
-      ConsensusErrorPB::Code deny_code = ConsensusErrorPB::LAST_OPID_TOO_OLD);
+      ConsensusErrorPB::Code deny_code);
 
   const string tablet_id_;
   string candidate_uuid_;
@@ -473,7 +473,7 @@ TEST_F(LeaderElectionTest, TestWithDenyVotes) {
   const int kNumDeny = 3;
   const int kNumError = 0;
   auto election = SetUpElectionWithGrantDenyErrorVotes(
-      kElectionTerm, kNumGrant, kNumDeny, kNumError);
+      kElectionTerm, kNumGrant, kNumDeny, kNumError, ConsensusErrorPB::LAST_OPID_TOO_OLD);
   LOG(INFO) << "Running";
   election->Run();
 
@@ -495,7 +495,7 @@ TEST_F(LeaderElectionTest, TestWithErrorVotes) {
   const int kNumDeny = 0;
   const int kNumError = 4;
   auto election = SetUpElectionWithGrantDenyErrorVotes(
-      kElectionTerm, kNumGrant, kNumDeny, kNumError);
+      kElectionTerm, kNumGrant, kNumDeny, kNumError, ConsensusErrorPB::LAST_OPID_TOO_OLD);
   election->Run();
 
   latch_.Wait();
