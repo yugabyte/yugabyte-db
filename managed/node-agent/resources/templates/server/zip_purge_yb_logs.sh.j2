@@ -132,7 +132,7 @@ fi
 # gzipping when audit archiving failed - guaranteeing that we never delete
 # audit content that has not been safely captured.
 #
-# Extracts every line of $src_file matching $audit_pattern (fixed string) into
+# Extracts every record of $src_file matching $audit_pattern (POSIX ERE) into
 # $audit_dir/<archive name>.gz, where the archive name is $6 or, by default,
 # <basename>.audit.log. Idempotent: a completed .gz short-circuits the call. A
 # leftover plain archive is treated as a previous failed attempt, discarded,
@@ -145,7 +145,8 @@ fi
 # gzip/delete $src_file, so audit content is never lost.
 #
 # Currently used with two audit flavors:
-#   YSQL (pgaudit):  "LOG:  AUDIT:", or ',"message":"AUDIT: ' in jsonlog files
+#   YSQL (pgaudit):  "<severity>:  AUDIT:", or ',"message":"AUDIT: ' in jsonlog
+#                    files
 #   YCQL:            "] AUDIT: user:"  (glog prefix's "]" plus the AUDIT
 #                                       prefix emitted in audit_logger.cc)
 archive_audit_lines() {
@@ -187,9 +188,8 @@ archive_audit_lines() {
   # oriented "grep -F marker" dropped every continuation line (PLAT-22410).
   # awk tracks record boundaries via $start_re (the log_line_prefix / glog
   # header) and, whenever a record STARTS with the marker, emits that line and
-  # all continuation lines up to the next record start. $audit_pattern is matched
-  # as a fixed string via index(), preserving grep -F semantics (no regex in the
-  # marker). LC_ALL=C keeps byte-wise matching regardless of locale.
+  # all continuation lines up to the next record start. LC_ALL=C keeps byte-wise
+  # matching regardless of locale.
   #   awk rc 0 + non-empty $dst_plain -> records extracted
   #   awk rc 0 + empty $dst_plain     -> no audit records (benign)
   #   awk rc != 0                     -> awk/write error (e.g. disk full)
@@ -197,7 +197,7 @@ archive_audit_lines() {
   # can surface it in the WARN rather than onto the timer unit's stderr.
   local awk_err awk_rc
   awk_err=$(LC_ALL=C awk -v marker="$audit_pattern" -v start_re="$start_re" '
-    $0 ~ start_re { emit = (index($0, marker) > 0) }
+    $0 ~ start_re { emit = ($0 ~ marker) }
     emit
   ' "$src_file" 2>&1 > "$dst_plain")
   awk_rc=$?
@@ -223,10 +223,14 @@ archive_audit_lines() {
   return 0
 }
 
-# Audit-pattern constants. Sourced once at the top of the per-flavor archive
-# wrappers so call sites stay short.
-readonly YSQL_AUDIT_PATTERN='LOG:  AUDIT:'
-readonly YCQL_AUDIT_PATTERN='] AUDIT: user:'
+# Audit-pattern constants (POSIX ERE). Sourced once at the top of the
+# per-flavor archive wrappers so call sites stay short.
+# pgaudit logs at LOG unless pgaudit.log_client is on, when it uses
+# pgaudit.log_level; DEBUG1-5 all print as DEBUG. log_error_verbosity=verbose
+# adds the SQLSTATE after the severity. Matches AUDIT_MARKER_REGEX in
+# AuditLogRegexGenerator.java, which the otel collector filters with.
+readonly YSQL_AUDIT_PATTERN='(DEBUG|INFO|NOTICE|WARNING|LOG):  ([0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z]: )?AUDIT:'
+readonly YCQL_AUDIT_PATTERN='[]] AUDIT: user:'
 # YCQL audit goes through glog, whose header is fixed and independent of the
 # YSQL log_line_prefix, so its record-start pattern is a constant here.
 readonly YCQL_AUDIT_START_RE='^[IWEF][0-9]+ [0-9]+:[0-9]+:[0-9]+'
@@ -238,16 +242,18 @@ readonly YSQL_JSON_START_RE='^[{]'
 archive_postgres_audit_lines() {
   case "$1" in
     *.json)
-      # With log_destination=stderr,jsonlog the .log of the same name holds the
-      # same records and is archived instead.
-      local twin=${1%.json}.log
-      if [ -e "$twin" ] || [ -e "$twin.gz" ]; then
-        return 0
-      fi
       archive_audit_lines "$1" "$2" "$YSQL_JSON_AUDIT_PATTERN" "YSQL" "$YSQL_JSON_START_RE" \
         "$(basename "$1" .json).audit.json"
       ;;
     *)
+      # With jsonlog on, every record also goes to a .json file, which is
+      # archived instead. A .log with a .json twin may hold no records at all:
+      # the syslogger opens it even when log_destination leaves out stderr.
+      local base=${1%.log}
+      if [ -e "$base.json" ] || [ -e "$base.json.gz" ] ||
+          [ -e "$2/$(basename "$base").audit.json.gz" ]; then
+        return 0
+      fi
       archive_audit_lines "$1" "$2" "$YSQL_AUDIT_PATTERN" "YSQL" "$ysql_audit_line_start_regex"
       ;;
   esac
