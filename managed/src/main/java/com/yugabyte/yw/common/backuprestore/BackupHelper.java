@@ -1411,8 +1411,9 @@ public class BackupHelper {
       }
       for (NodeDetails node : universe.getRunningTserversinCluster(cluster.uuid)) {
         CloudType nodeCloud = nodeCloud(universe, cluster, node, probeNodes);
-        // Only a VM on the other cloud can be federated; a node on the bucket's cloud reaches it
-        // natively, and one whose cloud is unknown is left to the YBC check.
+        // Only a node whose cloud can federate to the bucket's cloud needs it; a node on the
+        // bucket's cloud reaches it natively, and one whose cloud is unknown is left to the YBC
+        // check.
         if (nodeCloud != null
             && CrossCloudFederationDirections.isSupported(nodeCloud, bucketCloud)) {
           throw new PlatformServiceException(

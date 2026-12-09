@@ -174,7 +174,7 @@ public class ManageCloudFederation extends NodeTaskBase {
               .filter(t -> !reachable.contains(t))
               .map(t -> String.valueOf(t.targetCloud))
               .collect(Collectors.toList());
-      // Provider validation refuses this at save, but it can be bypassed.
+      // Saving a cloud provider refuses this; fail here for one that skipped that check.
       if (sourceFixedByProvider) {
         throw new IllegalStateException(
             String.format(

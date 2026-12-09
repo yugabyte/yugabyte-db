@@ -30,4 +30,15 @@ public class CrossCloudFederationDirectionsTest {
     }
     assertEquals(Set.of(CloudType.aws, CloudType.gcp), CrossCloudFederationDirections.allTargets());
   }
+
+  /** A cloud provider may name its own cloud and what that cloud reaches; on-prem, any target. */
+  @Test
+  public void testConfigurableTargets() {
+    Set<CloudType> both = Set.of(CloudType.aws, CloudType.gcp);
+    assertEquals(both, CrossCloudFederationDirections.configurableTargets(CloudType.aws));
+    assertEquals(both, CrossCloudFederationDirections.configurableTargets(CloudType.gcp));
+    assertEquals(both, CrossCloudFederationDirections.configurableTargets(CloudType.onprem));
+    assertEquals(
+        Set.of(CloudType.azu), CrossCloudFederationDirections.configurableTargets(CloudType.azu));
+  }
 }

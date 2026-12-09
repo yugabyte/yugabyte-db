@@ -4,6 +4,7 @@ package com.yugabyte.yw.models.helpers;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import java.util.Collection;
 import java.util.Collections;
@@ -12,8 +13,12 @@ import java.util.Set;
 
 /**
  * The (node cloud -> storage cloud) pairs cross-cloud federated IAM can serve. Every check of which
- * clouds can federate reads this, so a new pair is enabled here; node-agent mirrors it in
- * validateFederationDirection.
+ * clouds can federate reads this; node-agent mirrors it in validateFederationDirection.
+ *
+ * <p>An entry here only opens the checks. A new node cloud also needs its CloudProvider value in
+ * node-agent's yb.proto and NodeAgentRpcPayload.toProto, and detection in NodeCloudDetector for
+ * on-prem nodes. A new storage cloud also needs its credential cases in NodeAgentRpcPayload and in
+ * node-agent's configure_cloud_federation.go.
  */
 public final class CrossCloudFederationDirections {
 
@@ -49,5 +54,19 @@ public final class CrossCloudFederationDirections {
   /** Every storage cloud some node cloud can reach by federation. */
   public static Set<CloudType> allTargets() {
     return ALL_TARGETS;
+  }
+
+  /**
+   * The target clouds a provider of {@code providerCloud} may configure. An on-prem provider's
+   * nodes may run on any cloud, so it may name any target. A cloud provider's nodes run on its own
+   * cloud, so it may name only what that cloud reaches, plus its own cloud, whose entry only YBA
+   * reads.
+   */
+  public static Set<CloudType> configurableTargets(CloudType providerCloud) {
+    if (providerCloud == CloudType.onprem) {
+      return ALL_TARGETS;
+    }
+    return Sets.union(supportedTargets(providerCloud), ImmutableSet.of(providerCloud))
+        .immutableCopy();
   }
 }

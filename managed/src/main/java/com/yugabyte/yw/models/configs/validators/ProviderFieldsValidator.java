@@ -58,9 +58,9 @@ public abstract class ProviderFieldsValidator extends BaseBeanValidator {
   /**
    * Validates every configured cross-cloud federation target on its own: a provider may carry
    * several, and having one usable entry does not excuse a malformed other. Shared by every
-   * provider type so the same payload is accepted or rejected identically whichever cloud it is
-   * attached to. Validating at save keeps a malformed value from failing later on every node in
-   * ManageCloudFederation.
+   * provider type, so an entry's format is judged the same on each; its target cloud must be one
+   * the provider's cloud can reach. Validating at save keeps a bad value from failing later on
+   * every node in ManageCloudFederation.
    *
    * <p>Reads the raw configured targets rather than {@link
    * CloudInfoInterface#getCrossCloudFederationTargets}, which filters unusable entries out - that
@@ -79,17 +79,18 @@ public abstract class ProviderFieldsValidator extends BaseBeanValidator {
               + " entry per storage cloud this provider's nodes must reach.",
           null);
     }
-    // Any cloud some node can federate to: an on-prem provider's nodes may run on several clouds,
-    // and a cloud provider may carry an entry for its own cloud, which only YBA reads.
-    Set<CloudType> supportedTargets = CrossCloudFederationDirections.allTargets();
+    CloudType providerCloud = provider.getCloudCode();
+    Set<CloudType> supportedTargets =
+        CrossCloudFederationDirections.configurableTargets(providerCloud);
     Set<CloudType> seen = new HashSet<>();
     for (CrossCloudFederationTarget target : targets) {
       if (target.targetCloud == null || !supportedTargets.contains(target.targetCloud)) {
         throwBeanProviderValidatorError(
             "FEDERATED_IAM_TARGET_CLOUD",
             String.format(
-                "Unsupported federated IAM target cloud %s. Supported: %s.",
-                target.targetCloud, supportedTargets),
+                "Unsupported federated IAM target cloud %s on a provider for cloud %s. Supported:"
+                    + " %s.",
+                target.targetCloud, providerCloud, supportedTargets),
             null);
       }
       // One entry per cloud: two would make "the settings for reaching S3" ambiguous, and the
