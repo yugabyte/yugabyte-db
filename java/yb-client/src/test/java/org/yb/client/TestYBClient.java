@@ -665,9 +665,13 @@ public class TestYBClient extends BaseYBClientTest {
     List<HostPortPB> hosts = new ArrayList<>();
     hosts.add(HostPortPB.newBuilder().setHost(target.getHost()).setPort(target.getPort()).build());
     new ModifyMasterClusterConfigBlacklist(syncClient, hosts, true /* isAdd */).doCall();
+    // A balancer run that began before the blacklist can still add a replica to the target, so
+    // also wait for the balancer to go idle.
     TestUtils.waitFor(() -> {
       GetLoadMovePercentResponse resp = syncClient.getLoadMoveCompletion();
-      return resp.getPercentCompleted() >= 100 && resp.getRemaining() == 0;
+      return resp.getPercentCompleted() >= 100
+          && resp.getRemaining() == 0
+          && !syncClient.getIsLoadBalancerIdle().hasError();
     }, 180000);
 
     try {
