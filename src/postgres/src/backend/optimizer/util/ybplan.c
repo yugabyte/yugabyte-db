@@ -238,7 +238,9 @@ YbIocStripRelabel(Expr *expr)
  * existing row also falls back, because only DocDB has that row.
  *
  * TODO(#39958): Push down an external parameter ($n) under a generic plan.
- * A custom plan already pushes down, because it replaces $n with a Const.
+ * A custom plan replaces $n with a Const and pushes down.  But with the
+ * default plan_cache_mode, a prepared statement switches to the generic plan
+ * after a few executions, and from then on it falls back.
  */
 static bool
 YbIocSetExprIsPushable(ModifyTable *node, Expr *expr)

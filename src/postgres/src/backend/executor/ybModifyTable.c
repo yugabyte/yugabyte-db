@@ -58,11 +58,11 @@
 #include "executor/tuptable.h"
 #include "executor/ybExpr.h"
 #include "executor/ybModifyTable.h"
+#include "executor/ybOptimizeModifyTable.h"
 #include "miscadmin.h"
 #include "nodes/execnodes.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
-#include "optimizer/plancat.h"
 #include "optimizer/ybplan.h"
 #include "pg_yb_utils.h"
 #include "tcop/pquery.h"
@@ -899,7 +899,9 @@ YBCHeapInsert(ResultRelInfo *resultRelInfo,
 /*
  * Return true if no CHECK constraint can reject the updated row.  Only the
  * SET columns change, so a constraint that reads none of them gives the same
- * result as it did for the existing row, which passed it.
+ * result as it did for the existing row, which passed it.  A generated column
+ * that reads a SET column would change too, but YbIocDoUpdateCapableRel falls
+ * back in that case.
  *
  * This holds only if the constraint is validated and immutable.  The existing
  * row may violate a NOT VALID constraint, and PostgreSQL still checks it on
@@ -961,13 +963,14 @@ YbIocSetValueMaybeNull(TupleDesc desc, Expr *expr)
  * would do more for this relation:
  * - reject the row because of a NOT NULL, CHECK or partition constraint
  * - update a primary key column, which YB does as a delete plus an insert
- * - recompute a stored generated column
+ * - compute a generated column that reads a SET column
  *
  * Add any new relation check for DO UPDATE here, so they all stay in one
  * place.
  */
 static bool
-YbIocDoUpdateCapableRel(ResultRelInfo *resultRelInfo, ModifyTable *node)
+YbIocDoUpdateCapableRel(ResultRelInfo *resultRelInfo, EState *estate,
+						ModifyTable *node)
 {
 	Relation rel = resultRelInfo->ri_RelationDesc;
 	TupleDesc desc = RelationGetDescr(rel);
@@ -996,6 +999,19 @@ YbIocDoUpdateCapableRel(ResultRelInfo *resultRelInfo, ModifyTable *node)
 	}
 
 	/*
+	 * ExecConstraints checks NOT NULL on every column of the updated row, not
+	 * only the SET columns.  A valid constraint already holds for the existing
+	 * row, but a NOT VALID one may not, so fall back if there is one.
+	 */
+	for (int i = 0; i < desc->natts; i++)
+	{
+		CompactAttribute *attr = TupleDescCompactAttr(desc, i);
+
+		if (attr->attnullability == ATTNULLABLE_INVALID)
+			return false;
+	}
+
+	/*
 	 * The SET list can be empty here.  The rewriter drops SET g = DEFAULT
 	 * for a stored generated column, which can leave nothing to assign.
 	 * DocDB rejects a request with no assignments.
@@ -1003,7 +1019,7 @@ YbIocDoUpdateCapableRel(ResultRelInfo *resultRelInfo, ModifyTable *node)
 	if (bms_is_empty(set_attrs))
 		return false;
 
-	if (bms_overlap(set_attrs, YBGetTablePrimaryKeyBms(rel)))
+	if (YbIsPrimaryKeyUpdated(rel, set_attrs))
 		return false;
 
 	if (rel->rd_rel->relispartition &&
@@ -1013,7 +1029,14 @@ YbIocDoUpdateCapableRel(ResultRelInfo *resultRelInfo, ModifyTable *node)
 	if (!YbIocCheckConstraintsUnaffected(rel, set_attrs, attr_offset))
 		return false;
 
-	if (!bms_is_empty(get_dependent_generated_columns(NULL, 0, set_attrs, NULL, rel)))
+	/*
+	 * ExecGetExtraUpdatedCols lists the generated columns, stored or virtual,
+	 * that read an updated column, which here means a SET column.  DocDB
+	 * cannot recompute a stored one, nor enforce a CHECK or NOT NULL
+	 * constraint on a virtual one, which ExecConstraints computes from the
+	 * updated row.
+	 */
+	if (!bms_is_empty(ExecGetExtraUpdatedCols(resultRelInfo, estate)))
 		return false;
 
 	return true;
@@ -1028,7 +1051,8 @@ YbIocDoUpdateCapableRel(ResultRelInfo *resultRelInfo, ModifyTable *node)
  * requiring separate index maintenance by the executor.
  */
 static bool
-YbIsIocPushdownCapableRel(ResultRelInfo *resultRelInfo, ModifyTable *node)
+YbIsIocPushdownCapableRel(ResultRelInfo *resultRelInfo, EState *estate,
+						  ModifyTable *node)
 {
 	Relation rel = resultRelInfo->ri_RelationDesc;
 	Oid pk_oid;
@@ -1051,7 +1075,7 @@ YbIsIocPushdownCapableRel(ResultRelInfo *resultRelInfo, ModifyTable *node)
 		return false;
 
 	if (node->onConflictAction == ONCONFLICT_UPDATE)
-		return YbIocDoUpdateCapableRel(resultRelInfo, node);
+		return YbIocDoUpdateCapableRel(resultRelInfo, estate, node);
 	return true;
 }
 
@@ -1062,14 +1086,14 @@ YbIsIocPushdownCapableRel(ResultRelInfo *resultRelInfo, ModifyTable *node)
  * On that fallback path, batching and index-only reads are independent.
  */
 void
-YbInitIocStrategy(ResultRelInfo *resultRelInfo, ModifyTable *node,
-				  int batch_size)
+YbInitIocStrategy(ResultRelInfo *resultRelInfo, EState *estate,
+				  ModifyTable *node, int batch_size)
 {
 	Assert(node->operation == CMD_INSERT);
 
 	if (node->ybInsertOnConflictPushdownPossible &&
 		YbIsIocPushdownEnabled(node->onConflictAction) &&
-		YbIsIocPushdownCapableRel(resultRelInfo, node))
+		YbIsIocPushdownCapableRel(resultRelInfo, estate, node))
 	{
 		resultRelInfo->ri_ybUseIocPushdown = true;
 		return;

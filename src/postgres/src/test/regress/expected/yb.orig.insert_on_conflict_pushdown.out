@@ -1527,6 +1527,21 @@ SELECT ioc_pushdown($$INSERT INTO pu_nn VALUES (1, 0, 0, 0) ON CONFLICT (id) DO 
  pushdown
 (1 row)
 
+-- A NOT VALID NOT NULL column may hold NULL in the existing row.
+-- ExecConstraints checks every column of the updated row, so it falls back,
+-- and the fallback raises the error.
+CREATE TABLE pu_nn_nv (id int PRIMARY KEY, v int, w int);
+INSERT INTO pu_nn_nv VALUES (1, 1, NULL);
+ALTER TABLE pu_nn_nv ADD CONSTRAINT pu_nn_nv_w NOT NULL w NOT VALID;
+SELECT ioc_plan($$INSERT INTO pu_nn_nv VALUES (1, 2, 0) ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+ ioc_plan 
+----------
+ fallback
+(1 row)
+
+INSERT INTO pu_nn_nv VALUES (1, 2, 0) ON CONFLICT (id) DO UPDATE SET v = excluded.v;
+ERROR:  null value in column "w" of relation "pu_nn_nv" violates not-null constraint
+DETAIL:  Failing row contains (1, 2, null).
 -- CHECK constraints.  A CHECK that reads a SET column, a NOT VALID CHECK, a
 -- CHECK that calls a mutable function, and a whole-row CHECK fall back.  A
 -- validated, immutable CHECK on other columns pushes down.
@@ -1587,6 +1602,52 @@ SELECT ioc_plan($$INSERT INTO pu_gen (id, v, w) VALUES (1, 0, 0) ON CONFLICT (id
  ioc_plan 
 ----------
  fallback
+(1 row)
+
+-- A virtual generated column falls back the same way.  ExecConstraints
+-- computes it from the updated row to check a constraint on it, so the
+-- fallback raises the errors below.  The table has no stored generated column.
+CREATE TABLE pu_virt (id int PRIMARY KEY, v int, w int, x int, y int,
+                      g int GENERATED ALWAYS AS (v * 2) VIRTUAL CHECK (g < 100),
+                      n int GENERATED ALWAYS AS (w) VIRTUAL NOT NULL,
+                      u int GENERATED ALWAYS AS (x + 1) VIRTUAL);
+INSERT INTO pu_virt (id, v, w, x, y) VALUES (1, 1, 1, 1, 1);
+SELECT ioc_plan($$INSERT INTO pu_virt (id, v, w, x, y) VALUES (1, 2, 2, 2, 2) ON CONFLICT (id) DO UPDATE SET v = 500$$);
+ ioc_plan 
+----------
+ fallback
+(1 row)
+
+SELECT ioc_plan($$INSERT INTO pu_virt (id, v, w, x, y) VALUES (1, 2, 2, 2, 2) ON CONFLICT (id) DO UPDATE SET w = NULL$$);
+ ioc_plan 
+----------
+ fallback
+(1 row)
+
+SELECT ioc_plan($$INSERT INTO pu_virt (id, v, w, x, y) VALUES (1, 2, 2, 2, 2) ON CONFLICT (id) DO UPDATE SET x = excluded.x$$);
+ ioc_plan 
+----------
+ fallback
+(1 row)
+
+INSERT INTO pu_virt (id, v, w, x, y) VALUES (1, 2, 2, 2, 2) ON CONFLICT (id) DO UPDATE SET v = 500;
+ERROR:  new row for relation "pu_virt" violates check constraint "pu_virt_g_check"
+DETAIL:  Failing row contains (1, 500, 1, 1, 1, virtual, virtual, virtual).
+INSERT INTO pu_virt (id, v, w, x, y) VALUES (1, 2, 2, 2, 2) ON CONFLICT (id) DO UPDATE SET w = NULL;
+ERROR:  null value in column "n" of relation "pu_virt" violates not-null constraint
+DETAIL:  Failing row contains (1, 1, null, 1, 1, virtual, virtual, virtual).
+-- A column that no generated column reads pushes down.  RETURNING computes
+-- the virtual columns from the updated row.
+SELECT ioc_pushdown($$INSERT INTO pu_virt (id, v, w, x, y) VALUES (1, 2, 2, 2, 3) ON CONFLICT (id) DO UPDATE SET y = excluded.y$$);  -- pushdown
+ ioc_pushdown 
+--------------
+ pushdown
+(1 row)
+
+INSERT INTO pu_virt (id, v, w, x, y) VALUES (1, 2, 2, 2, 4) ON CONFLICT (id) DO UPDATE SET y = excluded.y RETURNING *;
+ id | v | w | x | y | g | n | u 
+----+---+---+---+---+---+---+---
+  1 | 1 | 1 | 1 | 4 | 2 | 1 | 2
 (1 row)
 
 -- SET expressions other than a constant or a proposed-row column.

@@ -6423,7 +6423,8 @@ ExecInitModifyTable(ModifyTable *node, EState *estate, int eflags)
 
 		/* YB: see ModifyTableState.yb_ioc_batch_size. */
 		mtstate->yb_ioc_batch_size = yb_insert_on_conflict_read_batch_size;
-		YbInitIocStrategy(resultRelInfo, node, mtstate->yb_ioc_batch_size);
+		YbInitIocStrategy(resultRelInfo, estate, node,
+						  mtstate->yb_ioc_batch_size);
 	}
 
 	/*

@@ -678,6 +678,15 @@ SELECT ioc_plan($$INSERT INTO pu_nn VALUES (1, 0, 0, 7) ON CONFLICT (id) DO UPDA
 SELECT ioc_pushdown($$INSERT INTO pu_nn VALUES (1, 0, 300, 0) ON CONFLICT (id) DO UPDATE SET nn = excluded.nn2$$);  -- pushdown
 SELECT ioc_pushdown($$INSERT INTO pu_nn VALUES (1, 0, 0, 0) ON CONFLICT (id) DO UPDATE SET nn = 5$$);  -- pushdown
 
+-- A NOT VALID NOT NULL column may hold NULL in the existing row.
+-- ExecConstraints checks every column of the updated row, so it falls back,
+-- and the fallback raises the error.
+CREATE TABLE pu_nn_nv (id int PRIMARY KEY, v int, w int);
+INSERT INTO pu_nn_nv VALUES (1, 1, NULL);
+ALTER TABLE pu_nn_nv ADD CONSTRAINT pu_nn_nv_w NOT NULL w NOT VALID;
+SELECT ioc_plan($$INSERT INTO pu_nn_nv VALUES (1, 2, 0) ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+INSERT INTO pu_nn_nv VALUES (1, 2, 0) ON CONFLICT (id) DO UPDATE SET v = excluded.v;
+
 -- CHECK constraints.  A CHECK that reads a SET column, a NOT VALID CHECK, a
 -- CHECK that calls a mutable function, and a whole-row CHECK fall back.  A
 -- validated, immutable CHECK on other columns pushes down.
@@ -701,6 +710,24 @@ INSERT INTO pu_gen (id, v, w) VALUES (1, 10, 100);
 SELECT ioc_plan($$INSERT INTO pu_gen (id, v, w) VALUES (1, 11, 0) ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
 SELECT ioc_pushdown($$INSERT INTO pu_gen (id, v, w) VALUES (1, 0, 101) ON CONFLICT (id) DO UPDATE SET w = excluded.w$$);  -- pushdown
 SELECT ioc_plan($$INSERT INTO pu_gen (id, v, w) VALUES (1, 0, 0) ON CONFLICT (id) DO UPDATE SET g = DEFAULT$$);
+
+-- A virtual generated column falls back the same way.  ExecConstraints
+-- computes it from the updated row to check a constraint on it, so the
+-- fallback raises the errors below.  The table has no stored generated column.
+CREATE TABLE pu_virt (id int PRIMARY KEY, v int, w int, x int, y int,
+                      g int GENERATED ALWAYS AS (v * 2) VIRTUAL CHECK (g < 100),
+                      n int GENERATED ALWAYS AS (w) VIRTUAL NOT NULL,
+                      u int GENERATED ALWAYS AS (x + 1) VIRTUAL);
+INSERT INTO pu_virt (id, v, w, x, y) VALUES (1, 1, 1, 1, 1);
+SELECT ioc_plan($$INSERT INTO pu_virt (id, v, w, x, y) VALUES (1, 2, 2, 2, 2) ON CONFLICT (id) DO UPDATE SET v = 500$$);
+SELECT ioc_plan($$INSERT INTO pu_virt (id, v, w, x, y) VALUES (1, 2, 2, 2, 2) ON CONFLICT (id) DO UPDATE SET w = NULL$$);
+SELECT ioc_plan($$INSERT INTO pu_virt (id, v, w, x, y) VALUES (1, 2, 2, 2, 2) ON CONFLICT (id) DO UPDATE SET x = excluded.x$$);
+INSERT INTO pu_virt (id, v, w, x, y) VALUES (1, 2, 2, 2, 2) ON CONFLICT (id) DO UPDATE SET v = 500;
+INSERT INTO pu_virt (id, v, w, x, y) VALUES (1, 2, 2, 2, 2) ON CONFLICT (id) DO UPDATE SET w = NULL;
+-- A column that no generated column reads pushes down.  RETURNING computes
+-- the virtual columns from the updated row.
+SELECT ioc_pushdown($$INSERT INTO pu_virt (id, v, w, x, y) VALUES (1, 2, 2, 2, 3) ON CONFLICT (id) DO UPDATE SET y = excluded.y$$);  -- pushdown
+INSERT INTO pu_virt (id, v, w, x, y) VALUES (1, 2, 2, 2, 4) ON CONFLICT (id) DO UPDATE SET y = excluded.y RETURNING *;
 
 -- SET expressions other than a constant or a proposed-row column.
 CREATE TABLE pu_expr (id int PRIMARY KEY, v int, w text, ts timestamptz, f float8);

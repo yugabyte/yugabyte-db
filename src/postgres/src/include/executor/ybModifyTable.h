@@ -96,7 +96,7 @@ extern bool YbIsInsertOnConflictReadBatchingPossible(ResultRelInfo *resultRelInf
  * strategy.  Pushdown takes precedence over the existing read-side
  * optimizations.
  */
-extern void YbInitIocStrategy(ResultRelInfo *resultRelInfo,
+extern void YbInitIocStrategy(ResultRelInfo *resultRelInfo, EState *estate,
 							  ModifyTable *node, int batch_size);
 
 /*
