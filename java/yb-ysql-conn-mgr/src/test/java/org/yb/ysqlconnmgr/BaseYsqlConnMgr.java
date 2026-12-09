@@ -135,6 +135,44 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
     return new ConnectionBuilder(miniCluster).withUser(DEFAULT_PG_USER);
   }
 
+  /**
+   * Waits until the master's LISTEN/NOTIFY bootstrap has created its publication in yb_system and
+   * no backend on yb_system (the bootstrap's or this poll's) remains on any tserver, so none of
+   * them holds a postgres connection slot. Polls via the postgres endpoint to avoid creating a
+   * connection manager pool.
+   */
+  protected void waitForListenNotifyBootstrap() throws Exception {
+    TestUtils.waitFor(() -> {
+      // A failed connect or query means yb_system is not up yet.
+      try (Connection c = getConnectionBuilder().withDatabase("yb_system")
+              .withConnectionEndpoint(ConnectionEndpoint.POSTGRES).connect();
+          Statement s = c.createStatement()) {
+        return s.executeQuery("SELECT 1 FROM pg_publication"
+            + " WHERE pubname = 'pg_yb_notifications_publication'").next();
+      } catch (Exception e) {
+        return false;
+      }
+    }, 60000);
+    // /rpcz drops a backend just before it frees its PGPROC, and reading it opens no backend.
+    TestUtils.waitFor(() -> !hasYbSystemBackends(), 60000);
+  }
+
+  private boolean hasYbSystemBackends() throws Exception {
+    for (MiniYBDaemon ts : miniCluster.getTabletServers().values()) {
+      URL url = new URL(String.format("http://%s:%d/rpcz", ts.getLocalhostIP(),
+                                      ts.getPgsqlWebPort()));
+      try (Scanner scanner = new Scanner(url.openConnection().getInputStream())) {
+        for (JsonElement e : JsonParser.parseString(scanner.useDelimiter("\\A").next())
+                 .getAsJsonObject().getAsJsonArray("connections")) {
+          JsonElement db = e.getAsJsonObject().get("db_name");
+          if (db != null && "yb_system".equals(db.getAsString()))
+            return true;
+        }
+      }
+    }
+    return false;
+  }
+
   protected WireConn.Builder rawConnBuilder() {
     return WireConn.builder(miniCluster);
   }
