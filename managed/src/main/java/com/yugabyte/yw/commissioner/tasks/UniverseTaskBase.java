@@ -1498,13 +1498,9 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     // checkpoint, unless the failed task already left its safe window: then the current universe
     // isn't the pre-task state either, so it keeps that "before" and stays not rollbackable.
     StateTransitionDetails existing = universe.getStateTransitionDetails();
-    TaskType taskType = getTaskExecutor().getTaskType(getClass());
     boolean rerun =
         existing != null
-            && beforeUDTP.placementModificationTaskUuid != null
-            && TaskInfo.maybeGet(beforeUDTP.placementModificationTaskUuid)
-                .map(t -> t.getTaskType() == taskType)
-                .orElse(false);
+            && isPlacementLockHeldBy(beforeUDTP, getTaskExecutor().getTaskType(getClass()));
     boolean keepBefore = existing != null && (rerun || !existing.isRollbackSafe());
     boolean rollbackSafe = !keepBefore || existing.isRollbackSafe();
     // Boxed: checkpoints from older builds have no marker, and a rerun keeps that.
@@ -1573,7 +1569,16 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
   /** Whether the universe's placement lock is held by a task of the given type. */
   protected static boolean isPlacementLockHeldBy(Universe universe, TaskType taskType) {
-    UUID taskUuid = universe.getUniverseDetails().placementModificationTaskUuid;
+    return isPlacementLockHeldBy(universe.getUniverseDetails(), taskType);
+  }
+
+  /**
+   * As {@link #isPlacementLockHeldBy(Universe, TaskType)}, for a snapshot of the universe details,
+   * such as the one taken before this task's freeze took the lock.
+   */
+  private static boolean isPlacementLockHeldBy(
+      UniverseDefinitionTaskParams universeDetails, TaskType taskType) {
+    UUID taskUuid = universeDetails.placementModificationTaskUuid;
     return taskUuid != null
         && TaskInfo.maybeGet(taskUuid).map(t -> t.getTaskType() == taskType).orElse(false);
   }
