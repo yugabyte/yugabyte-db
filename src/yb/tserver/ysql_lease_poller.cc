@@ -17,6 +17,7 @@
 
 #include "yb/common/ysql_operation_lease.h"
 
+#include "yb/master/master_types.pb.h"
 #include "yb/master/master_ysql_lease.proxy.h"
 #include "yb/master/master_rpc.h"
 
@@ -33,10 +34,12 @@
 #include "yb/util/mutex.h"
 #include "yb/util/status.h"
 #include "yb/util/status_format.h"
+#include "yb/util/strongly_typed_bool.h"
 #include "yb/util/thread.h"
 
 DEFINE_RUNTIME_uint64(ysql_lease_refresher_rpc_timeout_ms, 15000,
-                      "Timeout used for the TS->Master ysql lease refresh RPCs.");
+                      "Maximum timeout for each TS->Master ysql lease refresh attempt. While the "
+                      "lease is live, an attempt is also bounded by the time left on the lease.");
 
 DEFINE_RUNTIME_uint64(ysql_lease_refresher_interval_ms, 1000,
     "The interval between requests from a tablet server to the master to refresh its ysql lease.");
@@ -54,6 +57,15 @@ namespace tserver {
 
 std::string kThreadIdentifier = "ysql_client_lease_refresh";
 
+YB_STRONGLY_TYPED_BOOL(HalveAttempt);
+
+// Near expiry this floor takes precedence over the margin below: an attempt that short is unlikely
+// to save the lease, and a shorter one would be unlikely to complete at all.
+const MonoDelta kMinRefreshTimeout = MonoDelta::FromSeconds(1);
+// Time kept back from an attempt that may use the rest of the lease, so that the response can be
+// processed before the lease expires.
+const MonoDelta kFullAttemptMargin = MonoDelta::FromMilliseconds(500);
+
 class YsqlLeasePoller : public MasterLeaderPollerInterface {
  public:
   YsqlLeasePoller(
@@ -68,6 +80,9 @@ class YsqlLeasePoller : public MasterLeaderPollerInterface {
   std::future<Status> RelinquishLease(MonoDelta timeout) const;
 
  private:
+  MonoDelta RefreshTimeout(const YSQLLeaseInfo& lease_info, HalveAttempt halve) const;
+  bool HasOtherMasters() const;
+
   TabletServer& server_;
   YsqlLeaderClientListener listener_;
   MasterLeaderFinder& finder_;
@@ -173,15 +188,21 @@ Status YsqlLeasePoller::Poll() {
     return Status::OK();
   }
 
-  auto timeout =
-      MonoDelta::FromMilliseconds(FLAGS_ysql_lease_refresher_rpc_timeout_ms);
+  auto current_lease_info = VERIFY_RESULT(server_.GetYSQLLeaseInfo());
+  // Only an attempt on the existing proxy can be stuck on a leader that has since hung, and halving
+  // it only helps when another master could take over. A master just found by the lookup answered
+  // it and the ping, so its attempt gets the rest of the lease.
+  auto halve = HalveAttempt(HasOtherMasters());
   if (!proxy_) {
-    proxy_ = VERIFY_RESULT(finder_.CreateProxy<master::MasterYsqlLeaseProxy>(timeout));
+    proxy_ = VERIFY_RESULT(finder_.CreateProxy<master::MasterYsqlLeaseProxy>(
+        RefreshTimeout(current_lease_info, halve)));
+    halve = HalveAttempt::kFalse;
+    // The lookup can take seconds, during which the lease may have expired.
+    current_lease_info = VERIFY_RESULT(server_.GetYSQLLeaseInfo());
   }
 
   master::RefreshYsqlLeaseRequestPB req;
   *req.mutable_instance() = server_.instance_pb();
-  auto current_lease_info = VERIFY_RESULT(server_.GetYSQLLeaseInfo());
   if (current_lease_info.is_live) {
     req.set_current_lease_epoch(current_lease_info.lease_epoch);
   }
@@ -189,15 +210,54 @@ Status YsqlLeasePoller::Poll() {
                                          CoarseMonoClock::now().time_since_epoch())
                                          .count());
   rpc::RpcController rpc;
-  rpc.set_timeout(timeout);
+  rpc.set_timeout(RefreshTimeout(current_lease_info, halve));
   master::RefreshYsqlLeaseResponsePB resp;
-  RETURN_NOT_OK(proxy_->RefreshYsqlLease(req, &resp, &rpc));
+  // Look up the leader again on the next poll if this one may have hung, gone away or stepped
+  // down. The scheduler would do so only after repeated failures, and never with a single master
+  // address, by which time a lease can be lost. A full queue (ServiceUnavailable) keeps the proxy,
+  // since a lookup would add load to the master.
+  if (auto status = proxy_->RefreshYsqlLease(req, &resp, &rpc); !status.ok()) {
+    if (status.IsTimedOut() || status.IsNetworkError()) {
+      proxy_.reset();
+    }
+    return status;
+  }
   if (RandomActWithProbability(
           FLAGS_TEST_tserver_ysql_lease_refresh_failure_prob)) {
     return STATUS_FORMAT(NetworkError, "Pretending to fail ysql lease refresh RPC");
   }
-  RETURN_NOT_OK(ResponseStatus(resp));
+  auto status = ResponseStatus(resp);
+  if (!status.ok() && resp.error().code() == master::MasterErrorPB::NOT_THE_LEADER &&
+      !status.IsLeaderNotReadyToServe() && !status.IsServiceUnavailable()) {
+    // The master is not, or may no longer be, the leader. A leader that is not ready yet (still
+    // loading or restoring its catalog) answers NOT_THE_LEADER as well, with LeaderNotReadyToServe
+    // or ServiceUnavailable; the master's contract for those is to retry on the same server.
+    proxy_.reset();
+  }
+  RETURN_NOT_OK(status);
   return listener_(resp.info());
+}
+
+// Each entry lists one master's addresses, so only the number of entries counts masters.
+bool YsqlLeasePoller::HasOtherMasters() const {
+  return finder_.get_master_addresses()->size() > 1;
+}
+
+// Bounds an attempt by the time left on a live lease. A halved attempt gets half of it, so that a
+// hung leader cannot use up the lease and a lookup and an attempt against the next leader still
+// have time. Otherwise the attempt gets the rest, less a margin.
+//
+// The leader lookup, the ping and the refresh each get this timeout separately, so slow lookups can
+// still run past expiry.
+MonoDelta YsqlLeasePoller::RefreshTimeout(
+    const YSQLLeaseInfo& lease_info, HalveAttempt halve) const {
+  auto max_timeout = MonoDelta::FromMilliseconds(FLAGS_ysql_lease_refresher_rpc_timeout_ms);
+  if (!lease_info.IsLiveNow() || lease_info.expiry_time == CoarseTimePoint::max()) {
+    return max_timeout;
+  }
+  MonoDelta remaining = lease_info.expiry_time - CoarseMonoClock::now();
+  auto timeout = halve ? remaining / 2 : remaining - kFullAttemptMargin;
+  return std::min(max_timeout, std::max(timeout, kMinRefreshTimeout));
 }
 
 MonoDelta YsqlLeasePoller::IntervalToNextPoll(int32_t consecutive_failures) {

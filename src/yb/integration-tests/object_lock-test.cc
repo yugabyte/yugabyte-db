@@ -273,6 +273,7 @@ class ExternalObjectLockTest : public YBMiniClusterTestBase<ExternalMiniCluster>
   virtual ClusterFlags FlagOverrides() { return ClusterFlags(); }
   virtual int ReplicationFactor() { return 3; }
   virtual size_t NumberOfTabletServers() { return 3; }
+  virtual size_t NumberOfMasters() { return 1; }
   virtual bool WaitForTServersToAcceptYSQL() { return true; }
   virtual bool EnableYsqlConnMgr() { return false; }
   ExternalTabletServer* tablet_server(size_t index);
@@ -2450,6 +2451,125 @@ TEST_F(ExternalObjectLockTestOneTS, TabletServerKillsSessionsWhenItsLeaseExpires
       timeout, "Wait for tserver to accept new pg sessions"));
 }
 
+// With one master, the tserver's master list can shrink to a new master while the lease refresher
+// still points at the removed one. The refresher must look up the leader again instead of
+// retrying the removed master forever.
+TEST_F(ExternalObjectLockTestOneTS, LeaseRefreshFollowsSingleMasterMove) {
+  constexpr size_t kTSIdx = 0;
+  auto* ts = tablet_server(kTSIdx);
+  const auto ts_uuid = ts->uuid();
+  ASSERT_OK(WaitForTServerLease(ts_uuid, kTimeout));
+
+  // Pausing the refresher keeps its proxy pointed at the original master through the move.
+  ASSERT_OK(cluster_->SetFlag(ts, kTServerYsqlLeaseRefreshFlagName, "false"));
+
+  ExternalMasterPtr old_master(cluster_->master(0));
+  const auto old_master_hp = old_master->bound_rpc_hostport().ToString();
+  auto new_master = ASSERT_RESULT(cluster_->StartShellMaster());
+  const auto new_master_hp = new_master->bound_rpc_hostport().ToString();
+  ASSERT_OK(cluster_->ChangeConfig(new_master, consensus::ADD_SERVER));
+  // The new master can step up only once it is promoted from pre-voter.
+  ASSERT_OK(LoggedWaitFor(
+      [&]() -> Result<bool> {
+        return cluster_->StepDownMasterLeaderAndWaitForNewLeader(new_master->uuid()).ok();
+      },
+      kTimeout * 3, "Move master leadership to the new master"));
+  ASSERT_OK(cluster_->ChangeConfig(old_master, consensus::REMOVE_SERVER));
+  old_master->Shutdown();
+
+  auto ts_proxy = cluster_->GetTServerProxy<tserver::TabletServerServiceProxy>(kTSIdx);
+  ASSERT_OK(LoggedWaitFor(
+      [&]() -> Result<bool> {
+        tserver::GetMasterAddressesRequestPB req;
+        tserver::GetMasterAddressesResponsePB resp;
+        rpc::RpcController rpc;
+        rpc.set_timeout(kTimeout);
+        RETURN_NOT_OK(ts_proxy.GetMasterAddresses(req, &resp, &rpc));
+        const auto& addrs = resp.master_addresses();
+        return addrs.find(new_master_hp) != std::string::npos &&
+               addrs.find(old_master_hp) == std::string::npos;
+      },
+      kTimeout * 3, "Wait for the tserver's master list to shrink to the new master"));
+
+  // A new master leader treats every lease as live for one TTL after loading the catalog. Once the
+  // new leader revokes the lease, only a refresh that reaches it can make the lease live again.
+  ASSERT_OK(WaitForTServerLeaseToExpire(ts_uuid, kTimeout * 3));
+  ASSERT_OK(cluster_->SetFlag(ts, kTServerYsqlLeaseRefreshFlagName, "true"));
+  ASSERT_OK(WaitForTServerLease(ts_uuid, kTimeout));
+}
+
+// Production lease timings, scaled together for sanitizer builds, and an idle-connection timeout
+// long enough that a refresh to a hung master ends in an RPC timeout rather than a NetworkError.
+class ExternalObjectLockTestMasterLeaderHang : public ExternalObjectLockTest {
+ public:
+  static constexpr int kLeaseTtlMs = 30000;
+
+  size_t NumberOfMasters() override { return 3; }
+  ClusterFlags FlagOverrides() override {
+    ClusterFlags flags;
+    flags.master_flags =
+        FlagMap{{"master_ysql_operation_lease_ttl_ms", kLeaseTtlMs * kTimeMultiplier}};
+    flags.tserver_flags = FlagMap{
+        {"ysql_lease_refresher_interval_ms", 1000},
+        {"ysql_lease_refresher_rpc_timeout_ms", 15000 * kTimeMultiplier},
+        {"rpc_connection_timeout_ms", 60000 * kTimeMultiplier}};
+    return flags;
+  }
+};
+
+// A master leader that hangs instead of dying must not cost the tservers their leases: each
+// refresh is bounded by the time left on the lease, and a failed one looks up the new leader.
+TEST_F(ExternalObjectLockTestMasterLeaderHang, LeaseSurvivesMasterLeaderHang) {
+  const auto num_ts = cluster_->num_tablet_servers();
+  for (size_t i = 0; i < num_ts; ++i) {
+    ASSERT_OK(WaitForTServerLease(tablet_server(i)->uuid(), kTimeout));
+  }
+
+  auto get_lease_info = [this](size_t idx) -> Result<tserver::GetYSQLLeaseInfoResponsePB> {
+    auto ts_proxy = tablet_server(idx)->Proxy<tserver::TabletServerServiceProxy>();
+    tserver::GetYSQLLeaseInfoRequestPB req;
+    tserver::GetYSQLLeaseInfoResponsePB resp;
+    rpc::RpcController rpc;
+    rpc.set_timeout(5s);
+    RETURN_NOT_OK(ts_proxy->GetYSQLLeaseInfo(req, &resp, &rpc));
+    RETURN_NOT_OK(ResponseStatus(resp));
+    return resp;
+  };
+  std::vector<uint64_t> initial_epochs;
+  for (size_t i = 0; i < num_ts; ++i) {
+    auto info = ASSERT_RESULT(get_lease_info(i));
+    ASSERT_TRUE(info.is_live());
+    initial_epochs.push_back(info.lease_epoch());
+  }
+
+  auto* old_leader = cluster_->GetLeaderMaster();
+  LOG(INFO) << "Pausing master leader " << old_leader->uuid();
+  ASSERT_OK(old_leader->Pause());
+  ScopedResumeExternalDaemon resume_old_leader(old_leader);
+
+  // Longer than the lease, so an unrecovered refresher loses its lease in this window.
+  const auto deadline = CoarseMonoClock::Now() +
+                        MonoDelta::FromMilliseconds(kLeaseTtlMs * kTimeMultiplier) +
+                        MonoDelta::FromSeconds(10);
+  std::vector<std::string> lapses;
+  while (CoarseMonoClock::Now() < deadline) {
+    for (size_t i = 0; i < num_ts; ++i) {
+      auto info = ASSERT_RESULT(get_lease_info(i));
+      if (!info.is_live() || info.lease_epoch() != initial_epochs[i]) {
+        lapses.push_back(Format(
+            "ts $0: is_live=$1 epoch=$2 (initial $3)", i, info.is_live(), info.lease_epoch(),
+            initial_epochs[i]));
+      }
+    }
+    SleepFor(500ms);
+  }
+  ASSERT_TRUE(lapses.empty()) << lapses.size() << " lease lapses, first: " << lapses.front()
+                              << ", last: " << lapses.back();
+  // The leases outlived the paused leader, so the refreshes must have reached its successor.
+  auto leader_idx = ASSERT_RESULT(cluster_->GetLeaderMasterIndex());
+  ASSERT_NE(cluster_->master(leader_idx), old_leader);
+}
+
 class ExternalObjectLockTestOneTSWithoutLease : public ExternalObjectLockTestOneTS {
  public:
   ClusterFlags FlagOverrides() override;
@@ -3172,6 +3292,7 @@ ClusterFlags ExternalObjectLockTest::BaseFlags() {
 
 ExternalMiniClusterOptions ExternalObjectLockTest::MakeExternalMiniClusterOptions() {
   ExternalMiniClusterOptions opts;
+  opts.num_masters = NumberOfMasters();
   opts.num_tablet_servers = NumberOfTabletServers();
   opts.replication_factor = ReplicationFactor();
   opts.enable_ysql = true;
