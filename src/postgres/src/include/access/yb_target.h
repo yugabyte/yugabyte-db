@@ -14,6 +14,10 @@
  *	  ybc_get_attcollation() does not build requests at all, and
  *	  #37403 tracks moving it out, which also removes the planner's
  *	  use of this header.
+ *	  The Index Scan and Index Only Scan nodes call
+ *	  YbAggScanSlotBase() so that their grouped pushdown scan slot
+ *	  matches where the access methods ask pggate to write the
+ *	  aggregates.
  *
  * Copyright (c) YugabyteDB, Inc.
  *
@@ -59,9 +63,12 @@ extern void YbDmlAppendTargetRegular(TupleDesc tupdesc, AttrNumber attnum,
 extern void YbDmlAppendTargetRegularAttr(const FormData_pg_attribute *attr,
 										 YbcPgStatement handle);
 
+/* Where the aggregates start in a grouped pushdown scan slot. */
+extern int	YbAggScanSlotBase(Scan *plan, TupleDesc rel_desc);
 extern void YbDmlAppendTargetsAggregate(List *aggrefs, Scan *outer_plan,
 										TupleDesc tupdesc, Relation index,
-										bool xs_want_itup, YbcPgStatement handle);
+										bool xs_want_itup, YbcPgStatement handle,
+										int agg_slot_base);
 extern void YbDmlAppendTargets(List *colrefs, YbcPgStatement handle);
 
 /* Column refs: tell DocDB which columns are needed for pushdowns. */

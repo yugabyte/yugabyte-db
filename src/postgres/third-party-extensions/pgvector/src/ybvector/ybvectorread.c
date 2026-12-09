@@ -421,6 +421,7 @@ ybvectorrescan(IndexScanDesc scan, ScanKey scankeys, int nscankeys,
 									 scan->yb_rel_pushdown,
 									 scan->yb_idx_pushdown,
 									 scan->yb_aggrefs,
+									 scan->yb_groupby_cols,	/* always NIL */
 									 scan->yb_distinct_prefixlen,
 									 scan->yb_exec_params,
 									 false,	/* is_internal_scan */

@@ -424,6 +424,13 @@ DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_update_optimization_infra, kLocalPersisted,
     "(but not limited to) skipping redundant secondary index updates "
     "and redundant constraint checks.");
 
+// An old tablet server treats a grouped aggregate request as a plain aggregate and returns no
+// error. This stays at the initial value until promotion.
+DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_enable_docdb_groupby_pushdown_infra,
+    kLocalVolatile, false, true,
+    "Tablet servers understand a grouped aggregate request. Both this flag and "
+    "ysql_yb_enable_docdb_groupby_pushdown must be true to push one down.");
+
 DEFINE_RUNTIME_PG_FLAG(bool, yb_skip_redundant_update_ops, true,
     "Enables the comparison of old and new values of columns specified in the "
     "SET clause of YSQL UPDATE queries to skip redundant secondary index "
