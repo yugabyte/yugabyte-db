@@ -934,8 +934,8 @@ YbAshSetOneTimeMetadata()
 
 /*
  * Sets the logical client's address and port in ASH metadata. With Ysql
- * Connection Manager they can change on any request, while a sampler may still
- * be copying them, so they are written under the lock.
+ * Connection Manager they can change on any request. Called from
+ * YbAshSetMetadata, so it doesn't need locks either.
  */
 static void
 YbAshSetClientAddr(void)
@@ -980,18 +980,9 @@ YbAshSetClientAddr(void)
 	else
 		addr = proc_port_addr;
 
-	/* Only this backend writes its metadata, so reading it needs no lock. */
-	if (metadata->addr_family == addr.addr_family &&
-		metadata->client_port == addr.client_port &&
-		memcmp(metadata->client_addr, addr.client_addr,
-			   sizeof(addr.client_addr)) == 0)
-		return;
-
-	LWLockAcquire(&MyProc->yb_ash_metadata_lock, LW_EXCLUSIVE);
 	metadata->addr_family = addr.addr_family;
 	memcpy(metadata->client_addr, addr.client_addr, sizeof(addr.client_addr));
 	metadata->client_port = addr.client_port;
-	LWLockRelease(&MyProc->yb_ash_metadata_lock);
 }
 
 void
