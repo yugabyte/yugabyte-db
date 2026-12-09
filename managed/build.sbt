@@ -1021,23 +1021,23 @@ libraryDependencies += "org.yb" % "yb-perf-advisor" % "1.0.0-b35"
 
 libraryDependencies ++= Seq(
   "io.netty" % "netty-tcnative-boringssl-static" % "2.0.86.Final",
-  "io.netty" % "netty-codec-haproxy" % "4.1.139.Final",
+  "io.netty" % "netty-codec-haproxy" % "4.1.142.Final",
   "io.projectreactor.netty" % "reactor-netty-http" % "1.0.39",
   "org.slf4j" % "slf4j-ext" % "1.7.26",
 )
 
 dependencyOverrides += "org.reflections" % "reflections" % "0.10.2"
-dependencyOverrides += "io.netty" % "netty-all" % "4.1.139.Final"
-dependencyOverrides += "io.netty" % "netty-codec-http" % "4.1.139.Final"
-dependencyOverrides += "io.netty" % "netty-codec-http2" % "4.1.139.Final"
+dependencyOverrides += "io.netty" % "netty-all" % "4.1.142.Final"
+dependencyOverrides += "io.netty" % "netty-codec-http" % "4.1.142.Final"
+dependencyOverrides += "io.netty" % "netty-codec-http2" % "4.1.142.Final"
 // netty-all does not force the individual modules other libraries request, so pin the
 // ones on the classpath explicitly.
-dependencyOverrides += "io.netty" % "netty-buffer" % "4.1.139.Final"
-dependencyOverrides += "io.netty" % "netty-codec" % "4.1.139.Final"
-dependencyOverrides += "io.netty" % "netty-common" % "4.1.139.Final"
-dependencyOverrides += "io.netty" % "netty-handler" % "4.1.139.Final"
-dependencyOverrides += "io.netty" % "netty-transport" % "4.1.139.Final"
-dependencyOverrides += "io.netty" % "netty-transport-sctp" % "4.1.139.Final"
+dependencyOverrides += "io.netty" % "netty-buffer" % "4.1.142.Final"
+dependencyOverrides += "io.netty" % "netty-codec" % "4.1.142.Final"
+dependencyOverrides += "io.netty" % "netty-common" % "4.1.142.Final"
+dependencyOverrides += "io.netty" % "netty-handler" % "4.1.142.Final"
+dependencyOverrides += "io.netty" % "netty-transport" % "4.1.142.Final"
+dependencyOverrides += "io.netty" % "netty-transport-sctp" % "4.1.142.Final"
 
 // ASM comes in transitively at mixed versions (5.0.3 and 9.7.1); 9.11 fixes CVE-2026-110257 and
 // the related class-file parsing CVEs.
