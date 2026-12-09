@@ -191,6 +191,9 @@ static void ybc_not_support(int pos, core_yyscan_t yyscanner, const char *msg,
 static void ybc_not_support_in_templates(int pos, core_yyscan_t yyscanner, const char *msg);
 static void check_beta_feature(int pos, core_yyscan_t yyscanner, const char* flag, const char* feature);
 static void ybc_deprecated_feature_warning(int pos, core_yyscan_t yyscanner, const char *feature);
+static void yb_set_index_stmt_options(IndexStmt *stmt, List *options,
+									  core_yyscan_t yyscanner);
+static List *yb_split_points_from_exprs(List *exprs);
 
 static RawStmt *makeRawStmt(Node *stmt, int stmt_location);
 static void updateRawStmtEnd(RawStmt *rs, int end_location);
@@ -477,7 +480,7 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
 				opt_column_list columnList opt_name_list
 				sort_clause opt_sort_clause sortby_list yb_index_params
 				stats_params
-				opt_include opt_c_include index_including_params
+				opt_c_include index_including_params
 				name_list role_list from_clause from_list opt_array_bounds
 				qualified_name_list any_name any_name_list type_name_list
 				any_operator expr_list attrs
@@ -732,7 +735,8 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
 %type <ival>	Oid opt_yb_hash opt_yb_index_sort_order yb_hash
 				yb_opt_concurrently_index
 %type <list>	oid_list yb_hash_index_expr_list yb_hash_index_expr_with_alias
-				yb_index_expr_list_hash_elems yb_split_point yb_split_points
+				yb_index_expr_list_hash_elems yb_index_opt_list
+%type <defelt>	yb_index_opt
 %type <node>	YbBackfillIndexStmt YbCreateTableGroupStmt YbCreateProfileStmt
 				YbDropProfileStmt
 %type <rolespec> OptTableGroupOwner
@@ -5252,23 +5256,14 @@ SplitClause:
       		$$->num_tablets = $2;
       		$$->split_points = NULL;
       	}
-      | AT VALUES '(' yb_split_points ')'
+      | AT VALUES '(' expr_list ')'
         {
       	  $$ = makeNode(YbOptSplit);
       	  $$->split_type = SPLIT_POINTS;
       	  $$->num_tablets = -1;
-      	  $$->split_points = $4;
+      	  $$->split_points = yb_split_points_from_exprs($4);
         }
       ;
-
-yb_split_points:
-			yb_split_point							{ $$ = list_make1($1); }
-			| yb_split_points ',' yb_split_point	{ $$ = lappend($1, $3); }
-		;
-
-yb_split_point:
-			'(' expr_list ')'				{ $$ = $2; }
-		;
 
 /*****************************************************************************
  *
@@ -9012,7 +9007,7 @@ defacl_privilege_target:
 
 IndexStmt:	CREATE opt_unique INDEX yb_opt_concurrently_index opt_single_name
 			ON relation_expr access_method_clause '(' yb_index_params ')'
-			opt_include opt_unique_null_treatment opt_reloptions OptTableSpace YbOptSplit where_clause
+			yb_index_opt_list
 				{
 					IndexStmt *n = makeNode(IndexStmt);
 
@@ -9022,12 +9017,8 @@ IndexStmt:	CREATE opt_unique INDEX yb_opt_concurrently_index opt_single_name
 					n->relation = $7;
 					n->accessMethod = $8;
 					n->indexParams = $10;
-					n->indexIncludingParams = $12;
-					n->nulls_not_distinct = !$13;
-					n->options = $14;
-					n->tableSpace = $15;
-					n->split_options = $16;
-					n->whereClause = $17;
+					/* YB: the trailing clauses may come in any order */
+					yb_set_index_stmt_options(n, $12, yyscanner);
 					n->excludeOpNames = NIL;
 					n->idxcomment = NULL;
 					n->indexOid = InvalidOid;
@@ -9045,7 +9036,7 @@ IndexStmt:	CREATE opt_unique INDEX yb_opt_concurrently_index opt_single_name
 				}
 			| CREATE opt_unique INDEX yb_opt_concurrently_index IF_P NOT EXISTS name
 			ON relation_expr access_method_clause '(' yb_index_params ')'
-			opt_include opt_unique_null_treatment opt_reloptions OptTableSpace YbOptSplit where_clause
+			yb_index_opt_list
 				{
 					IndexStmt *n = makeNode(IndexStmt);
 
@@ -9055,12 +9046,8 @@ IndexStmt:	CREATE opt_unique INDEX yb_opt_concurrently_index opt_single_name
 					n->relation = $10;
 					n->accessMethod = $11;
 					n->indexParams = $13;
-					n->indexIncludingParams = $15;
-					n->nulls_not_distinct = !$16;
-					n->options = $17;
-					n->tableSpace = $18;
-					n->split_options = $19;
-					n->whereClause = $20;
+					/* YB: the trailing clauses may come in any order */
+					yb_set_index_stmt_options(n, $15, yyscanner);
 					n->excludeOpNames = NIL;
 					n->idxcomment = NULL;
 					n->indexOid = InvalidOid;
@@ -9118,6 +9105,53 @@ yb_opt_alias:
 					$$ = $2;
 				}
 			| /* empty */								{ $$ = NULL; }
+		;
+
+/*
+ * YB: the clauses after the index column list, accepted in any order, each at
+ * most once.  Upstream takes them only in the order INCLUDE, NULLS [NOT]
+ * DISTINCT, WITH, TABLESPACE, WHERE, and YB added SPLIT before WHERE; users
+ * kept getting that order wrong.  yb_set_index_stmt_options() unpacks the list
+ * into the IndexStmt.  Deparsing still emits the upstream order.
+ */
+yb_index_opt_list:
+			yb_index_opt_list yb_index_opt			{ $$ = lappend($1, $2); }
+			| /*EMPTY*/								{ $$ = NIL; }
+		;
+
+yb_index_opt:
+			INCLUDE '(' index_including_params ')'
+				{
+					$$ = makeDefElem("INCLUDE", (Node *) $3, @1);
+				}
+			| NULLS_P DISTINCT
+				{
+					$$ = makeDefElem("NULLS DISTINCT", (Node *) makeBoolean(false), @1);
+				}
+			| NULLS_P NOT DISTINCT
+				{
+					$$ = makeDefElem("NULLS DISTINCT", (Node *) makeBoolean(true), @1);
+				}
+			| WITH reloptions
+				{
+					$$ = makeDefElem("WITH", (Node *) $2, @1);
+				}
+			| TABLESPACE name
+				{
+					$$ = makeDefElem("TABLESPACE", (Node *) makeString($2), @1);
+				}
+			| _YB_SPLIT_P '(' SplitClause ')'
+				{
+					$$ = makeDefElem("SPLIT", (Node *) $3, @1);
+				}
+			| _YB_SPLIT_P SplitClause
+				{
+					$$ = makeDefElem("SPLIT", (Node *) $2, @1);
+				}
+			| WHERE a_expr
+				{
+					$$ = makeDefElem("WHERE", $2, @1);
+				}
 		;
 
 yb_index_params: index_elem
@@ -9293,10 +9327,6 @@ yb_index_expr_list_hash_elems: '(' yb_hash_index_expr_list ')' opt_yb_hash
  */
 opt_class:	any_name								{ $$ = $1; }
 			| /*EMPTY*/	%prec NO_OPCLASS			{ $$ = NIL; }
-		;
-
-opt_include:		INCLUDE '(' index_including_params ')'			{ $$ = $3; }
-			 |		/* EMPTY */						{ $$ = NIL; }
 		;
 
 index_including_params:	index_elem						{ $$ = list_make1($1); }
@@ -21314,4 +21344,72 @@ ybc_deprecated_feature_warning(int pos, core_yyscan_t yyscanner, const char *fea
 			(errcode(ERRCODE_WARNING_DEPRECATED_FEATURE),
 			 errmsg("'%s' feature is deprecated and will be removed in a future release", feature),
 			 parser_errposition(pos)));
+}
+
+/*
+ * Fill in the IndexStmt fields set by the clauses after the index column
+ * list.  The grammar accepts those clauses in any order, so it cannot catch a
+ * repeated clause; do that here.
+ */
+static void
+yb_set_index_stmt_options(IndexStmt *stmt, List *options,
+						  core_yyscan_t yyscanner)
+{
+	ListCell   *lc;
+	List	   *seen = NIL;
+
+	foreach(lc, options)
+	{
+		DefElem    *opt = lfirst_node(DefElem, lc);
+
+		if (list_member(seen, makeString(opt->defname)))
+			ereport(ERROR,
+					(errcode(ERRCODE_SYNTAX_ERROR),
+					 errmsg("multiple %s clauses not allowed",
+							strcmp(opt->defname, "NULLS DISTINCT") == 0 ?
+							"NULLS [NOT] DISTINCT" : opt->defname),
+					 parser_errposition(opt->location)));
+		seen = lappend(seen, makeString(opt->defname));
+
+		if (strcmp(opt->defname, "INCLUDE") == 0)
+			stmt->indexIncludingParams = (List *) opt->arg;
+		else if (strcmp(opt->defname, "NULLS DISTINCT") == 0)
+			stmt->nulls_not_distinct = boolVal(opt->arg);
+		else if (strcmp(opt->defname, "WITH") == 0)
+			stmt->options = (List *) opt->arg;
+		else if (strcmp(opt->defname, "TABLESPACE") == 0)
+			stmt->tableSpace = strVal(opt->arg);
+		else if (strcmp(opt->defname, "SPLIT") == 0)
+			stmt->split_options = (YbOptSplit *) opt->arg;
+		else if (strcmp(opt->defname, "WHERE") == 0)
+			stmt->whereClause = opt->arg;
+		else
+			elog(ERROR, "unrecognized index clause \"%s\"", opt->defname);
+	}
+}
+
+/*
+ * Turn the list inside SPLIT AT VALUES (...) into a list of split points,
+ * each a list of column values.  A parenthesized row such as (100, 'a') is a
+ * multi-column point; any other expression is a one-column point.  The parser
+ * drops the parentheses around a single expression, so the long-standing
+ * spelling ((100), (200)) means the same as (100, 200).
+ */
+static List *
+yb_split_points_from_exprs(List *exprs)
+{
+	ListCell   *lc;
+	List	   *points = NIL;
+
+	foreach(lc, exprs)
+	{
+		Node	   *expr = lfirst(lc);
+
+		if (IsA(expr, RowExpr) &&
+			((RowExpr *) expr)->row_format == COERCE_IMPLICIT_CAST)
+			points = lappend(points, ((RowExpr *) expr)->args);
+		else
+			points = lappend(points, list_make1(expr));
+	}
+	return points;
 }
