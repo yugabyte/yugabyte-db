@@ -590,6 +590,20 @@ extern bool yb_enable_distinct_pushdown;
 extern bool yb_enable_index_aggregate_pushdown;
 
 /*
+ * Enables grouped aggregate pushdown for GROUP BY queries. The group keys must
+ * be a non-hash prefix of the scanned index. The scan must be an index-only
+ * scan on a secondary index or a primary index scan.
+ */
+extern bool yb_enable_docdb_groupby_pushdown;
+
+/*
+ * Set from the tserver auto flag ysql_yb_enable_docdb_groupby_pushdown_infra,
+ * which stays false until it is promoted. A session cannot change it. Grouped
+ * pushdown requires this and the GUC above.
+ */
+extern bool yb_enable_docdb_groupby_pushdown_infra;
+
+/*
  * If true, secondary indexes are extended with decodable PK columns, enabling
  * Index Only Scans that decode PK values from ybidxbasectid without reading
  * the base table.

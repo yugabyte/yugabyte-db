@@ -3580,6 +3580,59 @@ YbPredetermineNeedsRecheck(Scan *scan,
 }
 
 /*
+ * Set up aggregate targets for pushdown. If groupby_cols is set, the group key
+ * targets are added before the aggregate targets. Every aggregate in aggrefs
+ * is pushed down. yb_agg_pushdown_supported has already checked them all, and
+ * it rejects the whole Agg if any one of them cannot be pushed down.
+ */
+static void
+ybSetupAggregateTargets(YbOpaque ybScan,
+						Relation index,
+						bool xs_want_itup,
+						Scan *pg_scan_plan,
+						List *aggrefs,
+						List *groupby_cols)
+{
+	int			agg_slot_base = 0;
+
+	if (groupby_cols != NIL)
+	{
+		/*
+		 * The groupby_cols are already column numbers in target_desc. For a
+		 * primary index scan, they are column numbers in the table. For an
+		 * Index Only Scan, they are column numbers in the index. Grouped
+		 * pushdown never uses an Index Only Scan on the primary key.
+		 */
+		foreach_int(attno, groupby_cols)
+		{
+			if (attno <= 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_INTERNAL_ERROR),
+						 errmsg("failed to set up grouped pushdown targets")));
+			YbDmlAppendTargetRegular(ybScan->target_desc, attno,
+									 ybScan->handle);
+		}
+
+		/*
+		 * DocDB returns the keys first and the aggregates after them. Each key
+		 * is written at position attno - 1. The aggregates have no attno, so
+		 * they are written after all the columns of the scan slot. For a
+		 * primary index scan, the scan slot has every column of the table,
+		 * including dropped columns. For an Index Only Scan, it has one column
+		 * per entry of indextlist.
+		 */
+		if (pg_scan_plan && IsA(pg_scan_plan, IndexOnlyScan))
+			agg_slot_base = list_length(((IndexOnlyScan *) pg_scan_plan)->indextlist);
+		else
+			agg_slot_base = ybScan->target_desc->natts;
+	}
+
+	YbDmlAppendTargetsAggregate(aggrefs, pg_scan_plan, ybScan->target_desc,
+								index, xs_want_itup, ybScan->handle,
+								agg_slot_base);
+}
+
+/*
  * Begin a scan for
  *   SELECT <Targets> FROM <relation> USING <index> WHERE <Binds>
  * NOTES:
@@ -3611,6 +3664,7 @@ YbBeginScan(Relation table,
 			YbPushdownExprs *rel_pushdown,
 			YbPushdownExprs *idx_pushdown,
 			List *aggrefs,
+			List *groupby_cols,
 			int distinct_prefixlen,
 			YbcPgExecParameters *exec_params,
 			bool is_internal_scan,
@@ -3666,13 +3720,11 @@ YbBeginScan(Relation table,
 	 * Set up targets.  There are two separate cases:
 	 * - aggregate pushdown
 	 * - not aggregate pushdown
-	 * This ought to be reworked once aggregate pushdown supports a mix of
-	 * non-aggregate and aggregate targets.
 	 */
 	if (aggrefs != NIL)
 	{
-		YbDmlAppendTargetsAggregate(aggrefs, pg_scan_plan, ybScan->target_desc,
-									index, xs_want_itup, ybScan->handle);
+		ybSetupAggregateTargets(ybScan, index, xs_want_itup, pg_scan_plan,
+								aggrefs, groupby_cols);
 
 		/*
 		 * TODO(#38305): once merge scans are refused aggregate pushdown, no
@@ -3898,9 +3950,9 @@ ybc_getnext_aggslot(IndexScanDesc scan, YbcPgStatement handle,
 	 * be used as it is only used when there are system targets, not
 	 * counting the internal ybbasectid lookup to the index.
 	 * YbDmlAppendTargetsAggregate only adds that ybbasectid plus operator
-	 * targets.
-	 * TODO(jason): this may need to be revisited when supporting GROUP BY
-	 * aggregate pushdown where system columns are directly targeted.
+	 * targets. Grouped pushdown also adds the group key columns. These are
+	 * never system columns, because yb_get_grouped_key_attnos rejects a group
+	 * key that is a system column.
 	 */
 	ybFetchNext(handle, scan->yb_agg_slot, InvalidOid /* relid */ );
 	/* For IndexScan, hack to make index_getnext think there are tuples. */
@@ -4126,6 +4178,7 @@ ybc_heap_beginscan(Relation relation,
 								 yb_options->rel_pushdown,
 								 NULL,	/* idx_pushdown */
 								 yb_options->aggrefs,
+								 NIL,	/* groupby_cols */
 								 yb_options->distinct_prefixlen,
 								 yb_options->exec_params,
 								 yb_options->is_internal_scan,

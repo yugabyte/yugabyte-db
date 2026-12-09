@@ -1930,6 +1930,7 @@ typedef struct IndexScanState
 	bool		yb_iss_might_recheck;
 	List	   *yb_iss_aggrefs;
 	MemoryContext yb_iss_pushdown_cxt;	/* see YbInstantiateScanPushdownExprs */
+	List	   *yb_iss_groupby_cols;	/* grouped pushdown key table attnos */
 } IndexScanState;
 
 /* ----------------
@@ -1985,6 +1986,7 @@ typedef struct IndexOnlyScanState
 	/* YB specific attributes. */
 	bool		yb_ioss_might_recheck;
 	List	   *yb_ioss_aggrefs;
+	List	   *yb_ioss_groupby_cols;	/* grouped pushdown key index attnos */
 	int			yb_ioss_num_decoded_pk_cols;		/* number of decoded PK columns */
 	AttrNumber *yb_ioss_decoded_pk_base_attnums;	/* base table attnums */
 	Oid		   *yb_ioss_decoded_pk_typids;			/* column type OIDs */
@@ -2740,6 +2742,11 @@ typedef struct GroupState
  *	input group during evaluation of an Agg node's output tuple(s).  We
  *	create a second ExprContext, tmpcontext, in which to evaluate input
  *	expressions and run the aggregate transition functions.
+ *
+ *	YB: the yb_grouped_*_slot fields hold grouped pushdown merge state.
+ *	rep and cmp hold group keys at grpColIdx in the Agg's input shape, so
+ *	eqfunctions and the projection work unchanged. The stash has the wide
+ *	scan slot's shape.
  * ---------------------
  */
 /* these structs are private in nodeAgg.c: */
@@ -2827,6 +2834,10 @@ typedef struct AggState
 
 	/* YB specific attributes. */
 	bool		yb_pushdown_supported;	/* YB pushdown supported for agg */
+	TupleTableSlot *yb_grouped_stash_slot;	/* first partial of next group */
+	TupleTableSlot *yb_grouped_rep_slot;	/* group keys of current group */
+	TupleTableSlot *yb_grouped_cmp_slot;	/* next row keys for ExecQual */
+	AttrNumber *yb_grouped_scan_attnos; /* scan-slot attno of each key */
 } AggState;
 
 /* ----------------

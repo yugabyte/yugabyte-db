@@ -254,6 +254,7 @@ typedef struct IndexScanDescData
 	YbPushdownExprs *yb_idx_pushdown;
 	List	   *yb_aggrefs;		/* aggregate information for aggregate
 								 * pushdown */
+	List	   *yb_groupby_cols;	/* grouped pushdown key attnos */
 	TupleTableSlot *yb_agg_slot;	/* scan slot used by aggregate pushdown */
 	int			yb_distinct_prefixlen;	/* prefix length, in columns, of a
 										 * distinct index scan */
