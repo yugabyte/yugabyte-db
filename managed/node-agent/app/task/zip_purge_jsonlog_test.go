@@ -21,7 +21,7 @@ func TestPurgeHandlesPostgresJsonlogFiles(t *testing.T) {
 	for _, preserveAuditLogs := range []bool{false, true} {
 		name := "default"
 		if preserveAuditLogs {
-			// Plain logs stay under the budget, so only the 24h rule gzips them.
+			// Plain .log files stay under the budget, so only the 24h rule gzips them.
 			name = "preserve_audit_logs"
 		}
 		t.Run(name, func(t *testing.T) { runPurgeOnJsonlogDir(t, preserveAuditLogs) })
@@ -85,6 +85,11 @@ func runPurgeOnJsonlogDir(t *testing.T, preserveAuditLogs bool) {
 		[]byte(`{"timestamp":"2024-04-19 15:26:08.973 UTC","error_severity":"LOG",`+
 			`"message":"AUDIT: SESSION,1,1,READ,SELECT,,,x,<none>"}`+"\n"),
 		2*day)
+	// jsonlog only: no .log twin holds its audit records.
+	write("postgresql-3.json",
+		[]byte(`{"timestamp":"2024-04-21 10:00:00.000 UTC","error_severity":"LOG",`+
+			`"message":"AUDIT: SESSION,2,1,READ,SELECT,,,y,<none>"}`+"\n"),
+		time.Hour)
 	write("postgresql-2.log", []byte("current\n"), 0)
 	write("postgresql-2.json", []byte("{}\n"), 0)
 	// Scratch file left by a failed archive run.
@@ -105,12 +110,17 @@ func runPurgeOnJsonlogDir(t *testing.T, preserveAuditLogs bool) {
 		"postgresql-1.log.gz":  true,
 		"postgresql-1.json":    false,
 		"postgresql-1.json.gz": true,
+		// .json files get no plain budget: all but the newest are gzipped.
+		"postgresql-3.json":    false,
+		"postgresql-3.json.gz": true,
 		// The newest file of each format may still be open, so it stays plain.
 		"postgresql-2.log":                         true,
 		"postgresql-2.json":                        true,
 		"audit/ysql/postgresql-1.log.audit.log.gz": true,
-		"audit/ysql/postgresql-1.audit.json.gz":    true,
-		"audit/ysql/postgresql-0.audit.json":       false,
+		// postgresql-1.json has a .log twin, which is archived instead.
+		"audit/ysql/postgresql-1.audit.json.gz": false,
+		"audit/ysql/postgresql-3.audit.json.gz": true,
+		"audit/ysql/postgresql-0.audit.json":    false,
 	} {
 		_, err := os.Stat(filepath.Join(logDir, name))
 		if exists := err == nil; exists != wantExists {

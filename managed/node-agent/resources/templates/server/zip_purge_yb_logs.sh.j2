@@ -238,6 +238,12 @@ readonly YSQL_JSON_START_RE='^[{]'
 archive_postgres_audit_lines() {
   case "$1" in
     *.json)
+      # With log_destination=stderr,jsonlog the .log of the same name holds the
+      # same records and is archived instead.
+      local twin=${1%.json}.log
+      if [ -e "$twin" ] || [ -e "$twin.gz" ]; then
+        return 0
+      fi
       archive_audit_lines "$1" "$2" "$YSQL_JSON_AUDIT_PATTERN" "YSQL" "$YSQL_JSON_START_RE" \
         "$(basename "$1" .json).audit.json"
       ;;
@@ -475,7 +481,9 @@ for daemon_type in $daemon_types; do
 
   # log_destination=jsonlog writes postgresql-*.json. Plain .log and .json files
   # are gzipped by separate calls, so the newest file of each, which postgres
-  # may still be writing, stays plain.
+  # may still be writing, stays plain. The .json call gets no plain budget: the
+  # otel collector tails only .log files, and the plain half of the postgres
+  # budget is meant for them.
   plain_postgres_log="postgres*log ! -name *.gz"
   plain_postgres_json_log="postgres*json"
   plain_pg_logs_disk_usage_kb=0
@@ -495,7 +503,7 @@ for daemon_type in $daemon_types; do
   fi
   process_plain_files "$YB_LOG_DIR" "$plain_postgres_log" $plain_pg_logs_disk_usage_kb \
     "$pg_archive_fn" "$pg_archive_audit_dir"
-  process_plain_files "$YB_LOG_DIR" "$plain_postgres_json_log" $plain_pg_logs_disk_usage_kb \
+  process_plain_files "$YB_LOG_DIR" "$plain_postgres_json_log" 0 \
     "$pg_archive_fn" "$pg_archive_audit_dir"
 
   plain_ysql_conn_mgr_log="ysql-conn-mgr*log* ! -name *.gz"
