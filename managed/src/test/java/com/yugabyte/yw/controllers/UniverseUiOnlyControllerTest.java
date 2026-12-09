@@ -2654,7 +2654,7 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
   public void testUniverseUpdateChangeCAsFail() {
     UUID rootCA = UUID.randomUUID();
     UUID clientRootCA = UUID.randomUUID();
-    Universe u = setUpUniverseWithSeparateCAs(rootCA, clientRootCA);
+    Universe u = setUpUniverseWithCAs(rootCA, clientRootCA, false);
     UUID newRootCA = UUID.randomUUID();
     UUID newClientRootCA = UUID.randomUUID();
     u.getUniverseDetails().rootCA = newRootCA;
@@ -2668,49 +2668,61 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
   }
 
   @Test
-  public void testUniverseUpdateChangeRootAndClientRootCASameFail() {
-    UUID rootCA = UUID.randomUUID();
-    UUID clientRootCA = UUID.randomUUID();
-    Universe u = setUpUniverseWithSeparateCAs(rootCA, clientRootCA);
-    u.getUniverseDetails().rootAndClientRootCASame = true;
-    Result result = assertPlatformException(() -> doUpdateRequest(u));
-    // The flag also decides which CA the clients use.
-    assertErrorResponse(
-        result,
-        String.format(
-            "(rootAndClientRootCASame from false to true, clientRootCA from %s to %s)",
-            clientRootCA, rootCA));
+  public void testUniverseUpdateWithoutCAFieldsKeepsStoredOnes() throws Exception {
+    stubEditSubmit();
+    UUID rootCA = createCA("root_ca.crt");
+    UUID clientRootCA = createCA("client_ca.crt");
+    Universe u = addNode(setUpUniverseWithCAs(rootCA, clientRootCA, false));
+    // As the CLI sends it. The omitted rootAndClientRootCASame reads as true.
+    assertOk(doUpdateRequest(u, "rootCA", "clientRootCA", "rootAndClientRootCASame"));
+    UniverseDefinitionTaskParams submitted = captureEditParams();
+    assertFalse(submitted.rootAndClientRootCASame);
+    assertEquals(rootCA, submitted.rootCA);
+    assertEquals(clientRootCA, submitted.getClientRootCA());
   }
 
   @Test
-  public void testUniverseUpdateWithoutClientRootCAKeepsStoredOne() throws Exception {
-    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse);
-    when(mockCommissioner.submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class)))
-        .thenReturn(fakeTaskUUID);
-    // The edit response reads the client CA's file.
-    UUID clientRootCA =
-        ModelFactory.createCertificateInfo(
-                customer.getUuid(),
-                TestHelper.createTempFile("client_ca.crt", "test content"),
-                CertConfigType.SelfSigned)
-            .getUuid();
-    // Client-to-node only, so there is no rootCA to fall back on.
-    Universe u = addNode(setUpUniverseWithSeparateCAs(null, clientRootCA));
-    u.getUniverseDetails().setClientRootCA(null);
+  public void testUniverseUpdateWithoutRootCAComparesSavedClientCA() throws Exception {
+    stubEditSubmit();
+    UUID rootCA = createCA("root_ca.crt");
+    Universe u = addNode(setUpUniverseWithCAs(rootCA, rootCA, true));
+    // With the CAs the same, the edit saves the root CA whatever clientRootCA holds.
+    u.getUniverseDetails().rootCA = null;
+    u.getUniverseDetails().setClientRootCA(UUID.randomUUID());
     assertOk(doUpdateRequest(u));
+    assertEquals(rootCA, captureEditParams().getClientRootCA());
+  }
+
+  private Result doUpdateRequest(Universe u, String... omittedFields) {
+    ObjectNode body = (ObjectNode) Json.toJson(u.getUniverseDetails());
+    body.remove(Arrays.asList(omittedFields));
+    String url = "/api/customers/" + customer.getUuid() + "/universes/" + u.getUniverseUUID();
+    return doRequestWithAuthTokenAndBody("PUT", url, authToken, body);
+  }
+
+  private void stubEditSubmit() {
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class)))
+        .thenReturn(FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse));
+  }
+
+  private UniverseDefinitionTaskParams captureEditParams() {
     ArgumentCaptor<UniverseDefinitionTaskParams> captor =
         ArgumentCaptor.forClass(UniverseDefinitionTaskParams.class);
     verify(mockCommissioner).submit(eq(TaskType.EditUniverse), captor.capture());
-    assertEquals(clientRootCA, captor.getValue().getClientRootCA());
+    return captor.getValue();
   }
 
-  private Result doUpdateRequest(Universe u) {
-    String url = "/api/customers/" + customer.getUuid() + "/universes/" + u.getUniverseUUID();
-    return doRequestWithAuthTokenAndBody(
-        "PUT", url, authToken, Json.toJson(u.getUniverseDetails()));
+  // The edit response reads the CA's file.
+  private UUID createCA(String fileName) throws Exception {
+    return ModelFactory.createCertificateInfo(
+            customer.getUuid(),
+            TestHelper.createTempFile(fileName, "test content"),
+            CertConfigType.SelfSigned)
+        .getUuid();
   }
 
-  private Universe setUpUniverseWithSeparateCAs(UUID rootCA, UUID clientRootCA) {
+  private Universe setUpUniverseWithCAs(
+      UUID rootCA, UUID clientRootCA, boolean rootAndClientRootCASame) {
     Universe u = setUpUniverse();
     return Universe.saveDetails(
         u.getUniverseUUID(),
@@ -2718,7 +2730,7 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
           UniverseDefinitionTaskParams details = universe.getUniverseDetails();
           details.getPrimaryCluster().userIntent.enableNodeToNodeEncrypt = rootCA != null;
           details.getPrimaryCluster().userIntent.enableClientToNodeEncrypt = true;
-          details.rootAndClientRootCASame = false;
+          details.rootAndClientRootCASame = rootAndClientRootCASame;
           details.rootCA = rootCA;
           details.setClientRootCA(clientRootCA);
         });

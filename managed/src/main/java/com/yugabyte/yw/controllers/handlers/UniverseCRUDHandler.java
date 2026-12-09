@@ -3378,6 +3378,10 @@ public class UniverseCRUDHandler {
    * every cluster and the certificates together. An edit applies the TLS flags only to the nodes it
    * adds or rolls (on Kubernetes it also deletes the TLS Secrets that the master pods it doesn't
    * roll still mount), and saves the request's CA fields as the universe's.
+   *
+   * <p>Clients such as the CLI leave the CA fields out of an edit, so an omitted CA keeps the
+   * stored one. rootAndClientRootCASame is a primitive that reads as true when omitted, so the
+   * stored value is always kept: taking the request's would switch the client CA to the root CA.
    */
   private static void checkEncryptionInTransitUnchanged(
       Universe universe, UniverseDefinitionTaskParams taskParams) {
@@ -3397,19 +3401,17 @@ public class UniverseCRUDHandler {
           curIntent.enableClientToNodeEncrypt,
           newIntent.enableClientToNodeEncrypt);
     }
-    addIfChanged(
-        changes,
-        "rootAndClientRootCASame",
-        stored.rootAndClientRootCASame,
-        taskParams.rootAndClientRootCASame);
-    // A CA left out of the request is kept: submitEditUniverse puts back the stored rootCA, and
-    // the stored clientRootCA is put back below.
-    if (taskParams.rootCA != null) {
+    taskParams.rootAndClientRootCASame = stored.rootAndClientRootCASame;
+    if (taskParams.rootCA == null) {
+      taskParams.rootCA = stored.rootCA;
+    } else {
       addIfChanged(changes, "rootCA", stored.rootCA, taskParams.rootCA);
     }
-    if (taskParams.getClientRootCA() != null) {
-      addIfChanged(changes, "clientRootCA", stored.getClientRootCA(), taskParams.getClientRootCA());
+    if (taskParams.getRawClientRootCA() == null) {
+      taskParams.setClientRootCA(stored.getRawClientRootCA());
     }
+    // The client CA the edit saves, which is the root CA when the two are the same.
+    addIfChanged(changes, "clientRootCA", stored.getClientRootCA(), taskParams.getClientRootCA());
     if (!changes.isEmpty()) {
       throw new PlatformServiceException(
           BAD_REQUEST,
@@ -3417,9 +3419,6 @@ public class UniverseCRUDHandler {
               "Cannot change encryption in transit through EditUniverse (%s). Use the TLS toggle"
                   + " (upgrade/tls) or certificate rotation (upgrade/certs) API instead.",
               String.join(", ", changes)));
-    }
-    if (taskParams.getRawClientRootCA() == null) {
-      taskParams.setClientRootCA(stored.getRawClientRootCA());
     }
   }
 
