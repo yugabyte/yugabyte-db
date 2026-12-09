@@ -29,6 +29,7 @@ import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static play.mvc.Http.Status.BAD_REQUEST;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -47,6 +48,7 @@ import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.NodeUIApiHelper;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformExecutorFactory;
+import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
@@ -894,6 +896,20 @@ public class UniverseTaskBaseTest extends FakeDBApplication {
       universeMock.verify(() -> Universe.saveDetails(eq(universeUUID), any(), eq(false)), times(1));
     }
     assertTrue(Universe.getOrBadRequest(universeUUID).getUniverseDetails().updateInProgress);
+  }
+
+  @Test
+  public void testUnlockDoesNotRetryMissingUniverse() {
+    UUID universeUUID = createLockedUniverse();
+    try (MockedStatic<Universe> universeMock = mockStatic(Universe.class, CALLS_REAL_METHODS)) {
+      universeMock
+          .when(() -> Universe.saveDetails(eq(universeUUID), any(), eq(false)))
+          .thenThrow(new PlatformServiceException(BAD_REQUEST, "Cannot find universe"));
+      assertThrows(
+          PlatformServiceException.class,
+          () -> universeTaskBase.unlockUniverseForUpdate(universeUUID));
+      universeMock.verify(() -> Universe.saveDetails(eq(universeUUID), any(), eq(false)), times(1));
+    }
   }
 
   private class TestUniverseTaskBase extends UniverseTaskBase {
