@@ -130,6 +130,7 @@ wrapper_handler(int postgres_signal_arg)
 		raise(postgres_signal_arg);
 		return;
 	}
+#endif
 
 #ifdef YB_FORWARD_SIGNALS_TO_MAIN_THREAD
 	if (unlikely(yb_forward_signal_to_main_thread(postgres_signal_arg, info)))
@@ -137,7 +138,6 @@ wrapper_handler(int postgres_signal_arg)
 		errno = save_errno;
 		return;
 	}
-#endif
 #endif
 
 #ifdef HAVE_SA_SIGINFO
@@ -256,6 +256,10 @@ pqsignal(int signo, pqsigfunc func)
  * returning would re-run the faulting instruction.  Nor is SIGABRT: abort()
  * raises it on the failing thread, and YbCriticalSignalHandler() must log that
  * thread's stack, not the main thread's.
+ *
+ * Should rt_tgsigqueueinfo() be unavailable, tgkill() still forwards the
+ * signal, but die() then reports this backend as the sender.  If that fails
+ * too, the handler runs on this thread, as it did before forwarding existed.
  *
  * Returns true if the signal was forwarded and the handler must not run here.
  */
