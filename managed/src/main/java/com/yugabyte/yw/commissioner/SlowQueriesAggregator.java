@@ -48,7 +48,7 @@ public class SlowQueriesAggregator {
   private final String DELETE_DATA_QUERY =
       "DELETE FROM %s WHERE timestamp < now() - interval '%d days';";
   private final String INSERT_DATA_QUERY =
-      "INSERT INTO %s VALUES ('%s', %s, %s, %s, $$%s$$, '%s', %s, %s, %s, %s);";
+      "INSERT INTO %s VALUES ('%s', %s, %s, %s, %s, %s, %s, %s, %s, %s);";
   private final DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
   @Inject
@@ -124,8 +124,8 @@ public class SlowQueriesAggregator {
                     data.get("dbid").asText(),
                     data.get("userid").asText(),
                     data.get("queryid").asText(),
-                    data.get("query").asText(),
-                    data.get("datname").asText(),
+                    toEscapeStringLiteral(data.get("query").asText()),
+                    toEscapeStringLiteral(data.get("datname").asText()),
                     data.get("P99").asText(),
                     data.get("rows").asText(),
                     data.get("calls").asText(),
@@ -145,5 +145,10 @@ public class SlowQueriesAggregator {
             e.getMessage());
       }
     }
+  }
+
+  // An E'' literal reads backslashes the same whatever standard_conforming_strings is set to.
+  private static String toEscapeStringLiteral(String value) {
+    return "E'" + value.replace("\\", "\\\\").replace("'", "''") + "'";
   }
 }

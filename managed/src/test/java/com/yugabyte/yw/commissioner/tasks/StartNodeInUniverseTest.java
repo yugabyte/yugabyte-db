@@ -5,6 +5,7 @@ package com.yugabyte.yw.commissioner.tasks;
 import static com.yugabyte.yw.common.AssertHelper.assertJsonEqual;
 import static com.yugabyte.yw.common.ModelFactory.createUniverse;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -13,7 +14,9 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -29,10 +32,12 @@ import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.NodeManager;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.TestUtils;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
@@ -42,6 +47,7 @@ import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.Arrays;
@@ -151,6 +157,27 @@ public class StartNodeInUniverseTest extends CommissionerBaseTest {
             })
         .when(mockYsqlQueryExecutor)
         .executeQueryInNodeShell(any(), any(), any(), anyBoolean(), anyBoolean());
+    // Comprehensive prechecks add CheckNodeCommandExecution; this class asserts exact sequences.
+    factory
+        .globalRuntimeConf()
+        .setValue(UniverseConfKeys.enableComprehensivePrechecks.getKey(), "false");
+  }
+
+  private void mockNodeCommandExecutionCheck(boolean reachable) {
+    lenient()
+        .when(
+            mockNodeUniverseManager.runCommand(
+                any(NodeUniverseContext.class),
+                eq(Arrays.asList("echo", "command-execution-test"))))
+        .thenReturn(
+            reachable
+                ? ShellResponse.create(0, "Command output:\ncommand-execution-test")
+                : ShellResponse.create(ShellResponse.ERROR_CODE_GENERIC_ERROR, "timed out"));
+  }
+
+  private boolean hasCheckNodeCommandExecution(TaskInfo taskInfo) {
+    return taskInfo.getSubTasks().stream()
+        .anyMatch(t -> t.getTaskType() == TaskType.CheckNodeCommandExecution);
   }
 
   private TaskInfo submitTask(NodeTaskParams taskParams, String nodeName) {
@@ -653,5 +680,109 @@ public class StartNodeInUniverseTest extends CommissionerBaseTest {
         universe.getUniverseUUID(),
         TaskType.StartNodeInUniverse,
         taskParams);
+  }
+
+  @Test
+  public void testStartNodeRunsCheckNodeCommandExecutionWhenComprehensivePrechecksEnabled() {
+    factory
+        .forUniverse(defaultUniverse)
+        .setValue(UniverseConfKeys.enableComprehensivePrechecks.getKey(), "true");
+    mockNodeCommandExecutionCheck(true /* reachable */);
+    setMasters(defaultUniverse, "host-n2");
+    NodeTaskParams taskParams = new NodeTaskParams();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    TaskInfo taskInfo = submitTask(taskParams, "host-n1");
+    assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+    assertTrue(hasCheckNodeCommandExecution(taskInfo));
+  }
+
+  // PLAT-23122: a node whose cloud VM is stopped must fail at precheck, before the universe is
+  // frozen and the node is moved to Starting.
+  @Test
+  public void testStartUnreachableNodeFailsBeforeFreeze() {
+    factory
+        .forUniverse(defaultUniverse)
+        .setValue(UniverseConfKeys.enableComprehensivePrechecks.getKey(), "true");
+    mockNodeCommandExecutionCheck(false /* reachable */);
+    Universe universe =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(), u -> u.getNode("host-n1").state = NodeState.Stopped);
+    setMasters(universe, "host-n2");
+    NodeTaskParams taskParams = new NodeTaskParams();
+    taskParams.setUniverseUUID(universe.getUniverseUUID());
+    TaskInfo taskInfo = submitTask(taskParams, "host-n1");
+    assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .anyMatch(
+                t ->
+                    t.getTaskType() == TaskType.CheckNodeCommandExecution
+                        && t.getTaskState() == TaskInfo.State.Failure));
+    // FreezeUniverse is queued with the prechecks, so it is present but must not have run.
+    assertFalse(
+        taskInfo.getSubTasks().stream()
+            .anyMatch(
+                t ->
+                    t.getTaskType() == TaskType.SetNodeState
+                        || (t.getTaskType() == TaskType.FreezeUniverse
+                            && t.getTaskState() != TaskInfo.State.Created)));
+
+    universe = Universe.getOrBadRequest(universe.getUniverseUUID());
+    assertEquals(NodeState.Stopped, universe.getNode("host-n1").state);
+    assertFalse(universe.getUniverseDetails().updateInProgress);
+    assertNull(universe.getUniverseDetails().updatingTaskUUID);
+    assertNull(universe.getUniverseDetails().placementModificationTaskUuid);
+
+    // The universe doesn't point at the failed task, so it can't be retried past the check; the
+    // user has to submit a new Start, which runs the check again.
+    CustomerTask.create(
+        defaultCustomer,
+        universe.getUniverseUUID(),
+        taskInfo.getUuid(),
+        CustomerTask.TargetType.Universe,
+        CustomerTask.TaskType.Start,
+        "host-n1");
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class,
+            () ->
+                customerTaskManager.retryCustomerTask(
+                    defaultCustomer.getUuid(), taskInfo.getUuid()));
+    assertTrue(e.getMessage(), e.getMessage().contains("cannot be retried"));
+  }
+
+  // Only a task that froze the universe can be retried, so the retry is already past the
+  // precheck stage and skips the check.
+  @Test
+  public void testStartNodeRetrySkipsCheckNodeCommandExecution() throws Exception {
+    factory
+        .forUniverse(defaultUniverse)
+        .setValue(UniverseConfKeys.enableComprehensivePrechecks.getKey(), "true");
+    mockNodeCommandExecutionCheck(true /* reachable */);
+    // Fail the first Start after the freeze.
+    when(mockClient.waitForServer(any(), anyLong())).thenReturn(false);
+    setMasters(defaultUniverse, "host-n2");
+    NodeTaskParams taskParams = new NodeTaskParams();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    TaskInfo taskInfo = submitTask(taskParams, "host-n1");
+    assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
+    assertTrue(hasCheckNodeCommandExecution(taskInfo));
+    Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    assertEquals(taskInfo.getUuid(), universe.getUniverseDetails().updatingTaskUUID);
+
+    mockNodeCommandExecutionCheck(false /* reachable */);
+    when(mockClient.waitForServer(any(), anyLong())).thenReturn(true);
+    CustomerTask.create(
+        defaultCustomer,
+        universe.getUniverseUUID(),
+        taskInfo.getUuid(),
+        CustomerTask.TargetType.Universe,
+        CustomerTask.TaskType.Start,
+        "host-n1");
+    CustomerTask retryTask =
+        customerTaskManager.retryCustomerTask(defaultCustomer.getUuid(), taskInfo.getUuid());
+    TaskInfo retryTaskInfo = waitForTask(retryTask.getTaskUUID());
+    assertEquals(TaskInfo.State.Success, retryTaskInfo.getTaskState());
+    assertFalse(hasCheckNodeCommandExecution(retryTaskInfo));
   }
 }

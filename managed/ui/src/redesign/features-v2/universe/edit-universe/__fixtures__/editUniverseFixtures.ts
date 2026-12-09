@@ -516,3 +516,90 @@ export function makeGeoK8sUniverse(useCustomResources = true): Universe {
     }
   } as unknown as Universe;
 }
+
+export const FIXTURE_AWS_PROVIDER_UUID = 'aws-provider-uuid';
+export const FIXTURE_AZURE_PROVIDER_UUID = 'azure-provider-uuid';
+export const FIXTURE_GCP_PROVIDER_UUID = 'gcp-provider-uuid';
+
+function cloudPlacement(code: string, providerUuid: string, regionCode: string, nodes: number) {
+  return {
+    code,
+    uuid: providerUuid,
+    region_list: [
+      {
+        uuid: `${code}-region-uuid`,
+        code: regionCode,
+        name: regionCode,
+        az_list: [
+          { uuid: `${code}-az-uuid`, name: `${regionCode}a`, num_nodes_in_az: nodes, replication_factor: 1 }
+        ]
+      }
+    ]
+  };
+}
+
+/**
+ * Multi-provider primary (provider_specs). AWS holds nodes; Azure was just added through the
+ * edit flow, so it has no placement and is "Not in use".
+ */
+export function makeMultiProviderUniverse(): Universe {
+  return {
+    info: { universe_uuid: 'universe-multi-provider', arch: 'x86_64', node_details_set: [] },
+    spec: {
+      name: 'multi-provider-universe',
+      clusters: [
+        primaryCluster({
+          provider_spec: undefined,
+          provider_specs: [
+            { provider: FIXTURE_AWS_PROVIDER_UUID },
+            { provider: FIXTURE_AZURE_PROVIDER_UUID }
+          ],
+          num_nodes: 3,
+          placement_spec: {
+            cloud_list: [cloudPlacement('aws', FIXTURE_AWS_PROVIDER_UUID, 'us-east-1', 3)]
+          }
+        })
+      ]
+    }
+  } as unknown as Universe;
+}
+
+/** Three providers, all holding nodes: the maximum. */
+export function makeThreeProviderUniverse(): Universe {
+  return {
+    info: { universe_uuid: 'universe-three-providers', arch: 'x86_64', node_details_set: [] },
+    spec: {
+      name: 'three-provider-universe',
+      clusters: [
+        primaryCluster({
+          provider_spec: undefined,
+          provider_specs: [
+            { provider: FIXTURE_AWS_PROVIDER_UUID },
+            { provider: FIXTURE_AZURE_PROVIDER_UUID },
+            { provider: FIXTURE_GCP_PROVIDER_UUID }
+          ],
+          num_nodes: 9,
+          placement_spec: {
+            cloud_list: [
+              cloudPlacement('aws', FIXTURE_AWS_PROVIDER_UUID, 'us-east-1', 3),
+              cloudPlacement('azu', FIXTURE_AZURE_PROVIDER_UUID, 'eastus', 3),
+              cloudPlacement('gcp', FIXTURE_GCP_PROVIDER_UUID, 'us-east4', 3)
+            ]
+          }
+        })
+      ]
+    }
+  } as unknown as Universe;
+}
+
+/** Customer provider list (READY) matching the multi-provider fixtures, plus spare configs. */
+export function makeProviderList() {
+  const ready = 'READY';
+  return [
+    { uuid: FIXTURE_AWS_PROVIDER_UUID, code: 'aws', name: 'aws-provider-1', usabilityState: ready },
+    { uuid: FIXTURE_AZURE_PROVIDER_UUID, code: 'azu', name: 'azure-provider-1', usabilityState: ready },
+    { uuid: 'azure-provider-uuid-2', code: 'azu', name: 'azure-provider-2', usabilityState: ready },
+    { uuid: FIXTURE_GCP_PROVIDER_UUID, code: 'gcp', name: 'gcp-provider-1', usabilityState: ready },
+    { uuid: 'k8s-provider-uuid', code: 'kubernetes', name: 'k8s-provider-1', usabilityState: ready }
+  ];
+}

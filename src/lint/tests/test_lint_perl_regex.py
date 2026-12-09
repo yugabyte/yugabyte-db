@@ -10,15 +10,18 @@
 # or implied.  See the License for the specific language governing permissions and limitations
 # under the License.
 
-"""Tests for build-support/lint.py's _parse_perl_regex: the Perl/PCRE named-group syntax that
-arcanist accepts, (?<name>...), compiles under Python's re, and other constructs outside character
-classes are left as they are.
+"""Tests for how build-support/lint.py's _parse_perl_regex reads the script-and-regex regexes in
+.arclint.  It compiles the Perl/PCRE named-group syntax that arcanist accepts, (?<name>...), under
+Python's re, and leaves other constructs outside character classes as they are.  Like arcanist, it
+rejects a letter, digit, or backslash as the delimiter and ends the pattern at the first unescaped
+delimiter.  It also rejects a modifier it does not translate.
 
 Run with `python3 -m pytest src/lint/tests/`.
 """
 
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -60,6 +63,43 @@ def test_other_constructs_are_left_alone(body):
 def test_an_escaped_backslash_before_a_group_still_rewrites_the_group():
     # \\ is a literal backslash, so the ( after it opens a group.
     assert lint._parse_perl_regex(r"/\\(?<x>y)/").pattern == r"\\(?P<x>y)"
+
+
+def test_an_escaped_delimiter_stays_in_the_pattern():
+    assert lint._parse_perl_regex(r"/[a\/-]+/m").pattern == r"[a\/-]+"
+
+
+def test_an_unescaped_delimiter_ends_the_pattern_even_inside_a_class():
+    # As in PHP, the pattern is "[a", and "-]+/m" are modifiers.
+    with pytest.raises(ValueError, match="'-'"):
+        lint._parse_perl_regex("/[a/-]+/m")
+
+
+def test_an_unknown_modifier_raises_even_if_the_pattern_compiles():
+    # PHP reports "Unknown modifier 'b'".  The pattern "a" alone would compile.
+    with pytest.raises(ValueError, match="'b'"):
+        lint._parse_perl_regex("/a/b/m")
+
+
+def test_a_pcre_modifier_without_a_translation_raises():
+    with pytest.raises(ValueError, match="'x'"):
+        lint._parse_perl_regex("/a b/x")
+
+
+def test_supported_modifiers_set_their_flags():
+    flags = lint._parse_perl_regex("/a/ims").flags
+    assert flags & re.IGNORECASE and flags & re.MULTILINE and flags & re.DOTALL
+
+
+def test_whitespace_among_the_modifiers_is_skipped():
+    assert lint._parse_perl_regex("/a/ m\r\n").flags & re.MULTILINE
+
+
+@pytest.mark.parametrize("raw", ["aba", "1b1", r"\b\\"])
+def test_an_alphanumeric_or_backslash_delimiter_raises(raw):
+    # PHP reports "Delimiter must not be alphanumeric or backslash".
+    with pytest.raises(ValueError, match="delimiter"):
+        lint._parse_perl_regex(raw)
 
 
 def test_eslint_ui_regex_reads_eslint_stylish_output():

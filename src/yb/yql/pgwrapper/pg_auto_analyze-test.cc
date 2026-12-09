@@ -2090,8 +2090,10 @@ TEST_F(PgConcurrentCreateIndexTest, ConcurrentCreateIndex) {
     auto* ts1 = cluster_->tserver_daemons()[0];
     auto* ts2 = cluster_->tserver_daemons()[1];
     // Set the read buffer memory limit so that we can successfully establish a connection, but
-    // fail ANALYZEing a table with large primary keys.
-    ts2->AddExtraFlag("read_buffer_memory_limit", "4000000");
+    // fail ANALYZEing a table with large primary keys. The value must sit between the largest
+    // single message needed to open a connection (the relcache preload, ~4.5MB) and the ~7.2MB
+    // ANALYZE payload below; a connection cannot be established at all if it is under the former.
+    ts2->AddExtraFlag("read_buffer_memory_limit", "5000000");
     // Shutdown() is needed before calling Restart().
     ts2->Shutdown();
     ASSERT_OK(ts2->Restart());
@@ -2191,9 +2193,14 @@ class PgAnalyzeReadBufferLimitTest : public LibPqTestBase {
  protected:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     options->extra_tserver_flags.push_back("--ysql_enable_auto_analyze=false");
-    // Set the read buffer memory limit low (around 4MB), but still high enough
-    // to successfully establish a connection.
-    options->extra_tserver_flags.push_back("--read_buffer_memory_limit=4000000");
+    // Set the read buffer memory limit low, but still high enough to successfully establish a
+    // connection. The value must sit between the largest single message needed to open a
+    // connection (the relcache preload, ~4.5MB) and the ~7.2MB ANALYZE payload each test below
+    // generates; a connection cannot be established at all if it is under the former.
+    options->extra_tserver_flags.push_back("--read_buffer_memory_limit=5000000");
+    // The LISTEN/NOTIFY bootstrap's yb_system relcache preload (~4.4MB) can run concurrently with
+    // the test's connect or ANALYZE, and together they exceed the limit, so one call is dropped.
+    options->extra_master_flags.push_back("--ysql_yb_enable_listen_notify=false");
   }
 };
 
@@ -2206,9 +2213,9 @@ TEST_F(PgAnalyzeReadBufferLimitTest, AnalyzeWithBigResponse) {
       .port = ts1->ysql_port(),
     }).Connect());
     ASSERT_OK(conn1.Execute("CREATE TABLE test (k INT PRIMARY KEY, v TEXT)"));
-    // With the default batch size the setup INSERT sends ~2.5MB write requests, which the 4MB read
-    // buffer limit can reject. A rejected call gets no response, so the backend would block on it
-    // until the RPC timeout.
+    // With the default batch size the setup INSERT sends ~2.5MB write requests; two in flight
+    // exceed the 5MB read buffer limit. A rejected call gets no response, so the backend would
+    // block on it until the RPC timeout.
     ASSERT_OK(conn1.Execute("SET ysql_session_max_batch_size = 512"));
     ASSERT_OK(conn1.Execute("INSERT INTO test SELECT s, repeat('abcdefg', 100) || '-' || s::TEXT "
                             "FROM generate_series(1, 10000) AS s"));
@@ -2225,8 +2232,11 @@ TEST_F(PgAnalyzeReadBufferLimitTest, AnalyzeWithBigRequest) {
       .port = ts1->ysql_port(),
     }).Connect());
     ASSERT_OK(conn1.Execute("CREATE TABLE test (k TEXT PRIMARY KEY)"));
+    // Two default-sized ~2.5MB write batches in flight exceed the 5MB read buffer limit.
+    ASSERT_OK(conn1.Execute("SET ysql_session_max_batch_size = 512"));
     ASSERT_OK(conn1.Execute("INSERT INTO test SELECT repeat('abcdefg', 100) || '-' || s::TEXT "
                             "FROM generate_series(1, 10000) AS s"));
+    ASSERT_OK(conn1.Execute("RESET ysql_session_max_batch_size"));
     ASSERT_OK(conn1.Execute("ANALYZE test"));
 }
 

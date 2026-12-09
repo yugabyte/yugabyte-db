@@ -184,6 +184,10 @@ DEFINE_test_flag(bool, pause_perform_with_paging_state, false,
     "Pause Perform requests that contain a read operation with a "
     "paging state, until the flag is reset.");
 
+DEFINE_test_flag(bool, pause_perform_with_packed_rows, false,
+    "Pause Perform requests that contain a write operation with packed rows, until the flag is "
+    "reset.");
+
 DEFINE_test_flag(bool, pause_session_lock_after_release, false,
     "Pause after releasing session object lock.");
 
@@ -207,6 +211,7 @@ DECLARE_bool(ysql_yb_enable_ddl_atomicity_infra);
 DECLARE_bool(ysql_yb_allow_replication_slot_lsn_types);
 DECLARE_bool(ysql_yb_allow_replication_slot_ordering_modes);
 DECLARE_bool(ysql_yb_enable_advisory_locks);
+DECLARE_bool(ysql_lease_reject_stale_ops);
 DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
 DECLARE_bool(enable_object_locking_for_table_locks);
 DECLARE_bool(ysql_yb_enable_ddl_savepoint_support);
@@ -294,7 +299,9 @@ Status TryAppendTxnConflictOpIndex(
         const auto ops_end = ops.end();
         const auto op_it = std::find_if(
             ops.begin(), ops_end,
-            [failed_op = &error->failed_op()](const auto& op) {return op.op.get() == failed_op; });
+            [failed_op = error->failed_op().SplitOrigin()](const auto& op) {
+              return op.op.get() == failed_op;
+            });
 
         if (PREDICT_FALSE(op_it == ops_end)) {
           LOG(DFATAL) << "Unknown operation failed with conflict";
@@ -337,6 +344,19 @@ void MaybePauseReadWithPagingStateForTesting(const PgPerformRequestMsg& req) {
     }
     if (read->has_paging_state()) {
       TEST_PAUSE_IF_FLAG(TEST_pause_perform_with_paging_state);
+      return;
+    }
+  }
+}
+
+void MaybePauseWriteWithPackedRowsForTesting(const PgPerformRequestMsg& req) {
+  if (PREDICT_TRUE(!ANNOTATE_UNPROTECTED_READ(FLAGS_TEST_pause_perform_with_packed_rows))) {
+    return;
+  }
+
+  for (const auto& op : req.ops()) {
+    if (op.has_write() && !op.write().packed_rows().empty()) {
+      TEST_PAUSE_IF_FLAG(TEST_pause_perform_with_packed_rows);
       return;
     }
   }
@@ -983,19 +1003,21 @@ struct QueryData<PerformQueryTraits> final : public QueryDataBase<PerformQueryTr
       }
       // In case of write operations, increase mutation counters for non-index relations.
       if (!op.op->read_only() && !op.op->table()->IsIndex() && pg_node_level_mutation_counter) {
-        const auto& table_id = down_cast<const client::YBPgsqlWriteOp&>(*op.op).table()->id();
+        const auto& write_op = down_cast<const client::YBPgsqlWriteOp&>(*op.op);
+        const auto& table_id = write_op.table()->id();
+        const auto num_rows = write_op.NumRows();
 
         VLOG_WITH_PREFIX(4)
             << "Increasing "
             << (transaction ? "transaction's mutation counters" : "pg_node_level_mutation_counter")
-            << " by 1 for table_id: " << table_id;
+            << " by " << num_rows << " for table_id: " << table_id;
 
         // If there is no distributed transaction, it means we can directly update the TServer
         // level aggregate. Otherwise increase the transaction level aggregate.
         if (!transaction) {
-          pg_node_level_mutation_counter->Increase(table_id, 1);
+          pg_node_level_mutation_counter->Increase(table_id, num_rows);
         } else {
-          transaction->IncreaseMutationCounts(subtxn_id, table_id, 1);
+          transaction->IncreaseMutationCounts(subtxn_id, table_id, num_rows);
         }
       }
       if (op.op->response().is_backfill_batch_done() &&
@@ -2122,6 +2144,9 @@ class PgClientSession::Impl {
       alterer->part_of_transaction(txn);
     }
     alterer->part_of_sub_transaction(req.options().active_sub_transaction_id());
+    if (req.innermost_savepoint_sub_transaction_id()) {
+      alterer->innermost_savepoint_sub_transaction(req.innermost_savepoint_sub_transaction_id());
+    }
     if (req.increment_schema_version()) {
       alterer->set_increment_schema_version();
     }
@@ -3945,8 +3970,10 @@ class PgClientSession::Impl {
     VLOG(5) << "Perform request: " << data->req.ShortDebugString();
 
     RETURN_NOT_OK(ValidateRequestForXCluster(options, data));
+    RETURN_NOT_OK(CheckYsqlLease());
 
     MaybePauseReadWithPagingStateForTesting(data->req);
+    MaybePauseWriteWithPackedRowsForTesting(data->req);
 
     const auto database_oid = EnsureSessionDatabase(options);
     // Only the session's own exchange thread may be moved into the database's cgroup, never an RPC
@@ -4263,6 +4290,7 @@ class PgClientSession::Impl {
     if (!txn) {
       txn = transaction_provider_.Take<kSessionKind>(deadline);
       txn->SetLogPrefixTag(kTxnLogPrefixTag, id_);
+      txn->SetYsqlLeaseEpoch(YsqlLeaseEpochToStamp());
       txn->InitPgSessionRequestVersion();
       // Set the start time (epoch microseconds, like pg_txn_start_us) before initializing the
       // transaction to allow start time to be propagated to txn coordinator.
@@ -4741,6 +4769,7 @@ class PgClientSession::Impl {
     auto& session = Session(kind);
     if (!session) {
       session = CreateSession(&client_, deadline, clock(), arena);
+      session->SetYsqlLeaseEpoch(YsqlLeaseEpochToStamp());
     } else {
       session->SetDeadline(deadline);
       session->ResetArena(arena);
@@ -4940,6 +4969,12 @@ class PgClientSession::Impl {
       txn = transaction_provider_.Take<PgClientSessionKind::kPlain>(
           TransactionFullLocality::RegionLocal(), deadline);
       VLOG_WITH_PREFIX_AND_FUNC(1) << "Consuming re-usable kPlain txn " << txn->id();
+    }
+
+    // Checked while the transaction is still attached to the session, so that the abort PG sends
+    // after a refused commit cleans it up.
+    if (is_commit) {
+      RETURN_NOT_OK(CheckYsqlLease());
     }
 
     // If this transaction executed a DDL statement, then cleanup the ddl_txn_metadata_ post
@@ -5256,6 +5291,39 @@ class PgClientSession::Impl {
     if (auto origination_info = MakeOriginationInfo(origination_ht); origination_info.IsSet()) {
       txn.SetOriginationInfo(origination_info);
     }
+    txn.SetYsqlLeaseEpoch(YsqlLeaseEpochToStamp());
+  }
+
+  // The lease epoch this session stamps its work with, 0 for none.  Lease epoch floors, and so the
+  // checks on the stamp, only exist with object locking.
+  uint64_t YsqlLeaseEpochToStamp() const {
+    return IsObjectLockingEnabled() ? lease_epoch_ : 0;
+  }
+
+  // Refuses to send this session's work once the YSQL lease epoch the session was created under
+  // is no longer this TServer's live lease epoch.  Such a session is about to be killed, but that
+  // can lag; meanwhile master may have granted conflicting DDL locks, whose holders would not see
+  // this session's work.  The TServers serving the work check its stamp too (see
+  // YsqlLeaseStampPB), since the lease can be lost after this check passes.
+  Status CheckYsqlLease() const {
+    if (!FLAGS_ysql_lease_reject_stale_ops || !IsObjectLockingEnabled()) {
+      return Status::OK();
+    }
+    // Fails only when there is no YSQL lease at all: on master, and with the lease disabled.
+    auto lease_info = context_.tablet_server.GetYSQLLeaseInfo();
+    if (!lease_info.ok()) {
+      return Status::OK();
+    }
+    if (!lease_info->IsLiveNow() || lease_info->lease_epoch != lease_epoch_) {
+      return STATUS_EC_FORMAT(
+          IllegalState, TabletServerError(TabletServerErrorPB::INVALID_YSQL_LEASE),
+          "PG session was created under YSQL lease epoch $0, but this tablet server's YSQL "
+          "lease $1",
+          lease_epoch_,
+          lease_info->IsLiveNow() ? Format("epoch is now $0", lease_info->lease_epoch)
+                                  : std::string("is not live"));
+    }
+    return Status::OK();
   }
 
   template <class Req>
