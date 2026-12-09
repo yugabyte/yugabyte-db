@@ -1342,6 +1342,32 @@ public class RollbackResizeNodeTest extends UpgradeTaskTest {
             .noneMatch(t -> t.getTaskType() == TaskType.CheckForClusterServers));
   }
 
+  @Test
+  public void testDiskOnlyRollbackSkipsConsistencyCheck() {
+    // The forward disk-only resize skips its prechecks, and so does reverting it.
+    seedFailedResize(/* changeInstance */ false, /* growVolume */ false, /* changeIops */ true);
+    stubCloudState(
+        DEFAULT_INSTANCE_TYPE,
+        NEW_DISK_IOPS,
+        NEW_DISK_THROUGHPUT,
+        DEFAULT_VOLUME_SIZE,
+        Instant.now().minus(Duration.ofHours(48)));
+    enableClusterConsistencyCheck();
+    List<String> liveIps = tserverIps();
+    liveIps.add("10.9.9.9");
+    stubLiveTabletServers(liveIps);
+
+    ResizeNodeParams rollbackParams = createRollbackParams();
+    rollbackParams.getPrimaryCluster().userIntent.deviceInfo.diskIops = DEFAULT_DISK_IOPS;
+    rollbackParams.getPrimaryCluster().userIntent.deviceInfo.throughput = DEFAULT_DISK_THROUGHPUT;
+    rollbackParams.setRunOnlyPrechecks(true);
+    TaskInfo taskInfo = submitRollback(rollbackParams);
+    assertEquals(Success, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.CheckForClusterServers));
+  }
+
   /** The failed resize stopped these nodes, then failed back on the before type. */
   private void markLeftStopped(Set<String> nodeNames) {
     defaultUniverse =

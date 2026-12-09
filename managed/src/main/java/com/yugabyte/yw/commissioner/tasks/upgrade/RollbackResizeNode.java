@@ -11,6 +11,7 @@ import com.yugabyte.yw.commissioner.ITask.CanRollback;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.rollback.ResizeNodeRollbackComputer;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
@@ -115,11 +116,13 @@ public class RollbackResizeNode extends ResizeNode {
    * for the forward type change.
    *
    * <p>Runs the cluster consistency check on every attempt, like the edit and add node rollbacks,
-   * so an unknown master or tserver refuses the rollback, unless {@code skipNodeChecks} is set. The
-   * check is not strict, so a server the failed resize left stopped doesn't fail it, but it does
-   * fail with no master leader. A failed resize can leave masters stopped, such as the only one on
-   * RF1, and this rollback is what starts them again, so the check is skipped when the masters have
-   * no leader, and unknown servers are then not refused.
+   * so an unknown master or tserver refuses the rollback. It is skipped where the forward resize
+   * skips it ({@link #isSkipPrechecks}): with {@code skipNodeChecks}, or when only disk IOPS or
+   * throughput change, which restarts nothing. The check is not strict, so a server the failed
+   * resize left stopped doesn't fail it, but it does fail with no master leader. A failed resize
+   * can leave masters stopped, such as the only one on RF1, and this rollback is what starts them
+   * again, so the check is also skipped when the masters have no leader or the leader lookup fails,
+   * and unknown servers are then not refused.
    */
   @Override
   protected void createPrecheckTasks(Universe universe) {
@@ -127,23 +130,29 @@ public class RollbackResizeNode extends ResizeNode {
     cloudByNode = rollbackComputer.describeCloudNodes(universe, taskParams().clusters);
     rollbackComputer.checkCooldownGate(
         taskParams(), universe, taskParams().getFailedTaskCreateTime(), cloudByNode);
-    if (Boolean.TRUE.equals(taskParams().skipNodeChecks)) {
+    if (isSkipPrechecks()
+        || !confGetter.getConfForScope(universe, UniverseConfKeys.verifyClusterStateBeforeTask)) {
       return;
     }
     if (hasMasterLeader(universe)) {
       verifyClustersConsistency();
-    } else {
-      log.info("Skipping the cluster consistency check: the masters have no leader");
     }
   }
 
   private boolean hasMasterLeader(Universe universe) {
     try (YBClientApi client = ybService.getUniverseClient(universe)) {
-      return client.getLeaderMasterHostAndPort() != null;
+      if (client.getLeaderMasterHostAndPort() != null) {
+        return true;
+      }
+      log.info("Skipping the cluster consistency check: the masters have no leader");
     } catch (Exception e) {
-      log.warn("Failed to look up the master leader of universe {}", universe.getUniverseUUID(), e);
-      return false;
+      log.warn(
+          "Skipping the cluster consistency check: failed to look up the master leader of"
+              + " universe {}",
+          universe.getUniverseUUID(),
+          e);
     }
+    return false;
   }
 
   @Override
