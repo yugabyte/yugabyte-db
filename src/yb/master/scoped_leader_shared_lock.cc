@@ -36,6 +36,7 @@
 
 #include "yb/master/catalog_manager.h"
 #include "yb/master/master.h"
+#include "yb/master/master_error.h"
 #include "yb/master/sys_catalog.h"
 
 #include "yb/tablet/tablet_peer.h"
@@ -169,6 +170,15 @@ void ScopedLeaderSharedLock::Unlock() {
           << (need_stack_trace ? "\n" + GetStackTrace() : "");
     }
   }
+}
+
+Status ScopedLeaderSharedLock::CheckIsInitializedAndIsLeader() const {
+  const auto& status = first_failed_status();
+  if (PREDICT_TRUE(status.ok())) {
+    return Status::OK();
+  }
+  // Same error code that CheckIsInitializedAndIsLeaderOrRespond puts in the response.
+  return status.CloneAndAddErrorCode(MasterError(MasterErrorPB::NOT_THE_LEADER));
 }
 
 int64_t ScopedLeaderSharedLock::GetLeaderReadyTerm() const {

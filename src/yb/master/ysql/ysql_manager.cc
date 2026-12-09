@@ -493,15 +493,21 @@ void YsqlManager::RefreshTablespaceInfoPeriodically() {
     return;
   }
 
-  auto epoch = catalog_manager_.CheckIsLeaderAndGetEpoch();
-  if (!epoch.ok()) {
-    LOG(INFO) << "No longer the leader, so cancelling tablespace info task: " << epoch.status();
-    tablespace_bg_task_running_ = false;
-    return;
+  // Clear running_ under the leader lock so that a new term's catalog load, which takes the lock
+  // exclusively, cannot restart the task in between.
+  LeaderEpoch epoch;
+  {
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, &catalog_manager_);
+    if (!l.IsInitializedAndIsLeader()) {
+      LOG(INFO) << "No longer the leader, so cancelling tablespace info task";
+      tablespace_bg_task_running_ = false;
+      return;
+    }
+    epoch = l.epoch();
   }
 
   // Refresh the tablespace info in memory.
-  Status s = catalog_manager_.DoRefreshTablespaceInfo(*epoch);
+  Status s = catalog_manager_.DoRefreshTablespaceInfo(epoch);
   if (!s.IsOk()) {
     LOG(WARNING) << "Tablespace refresh task failed with error " << s.ToString();
   }
@@ -569,11 +575,16 @@ std::optional<std::chrono::milliseconds> YsqlManager::RefreshPgCatalogVersionCac
     return std::nullopt;
   }
 
-  if (!catalog_manager_.CheckIsLeaderAndGetEpoch().ok()) {
-    VLOG(2) << "No longer the leader, stopping catalog versions task";
-    pg_catalog_versions_bg_task_running_ = false;
-    catalog_manager_.pg_catalog_versions_cache().Reset();
-    return std::nullopt;
+  {
+    // Stop and reset under the leader lock so this finishes before a new term's catalog load, which
+    // takes the lock exclusively, can restart the task or repopulate the cache.
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, &catalog_manager_);
+    if (!l.IsInitializedAndIsLeader()) {
+      VLOG(2) << "No longer the leader, stopping catalog versions task";
+      pg_catalog_versions_bg_task_running_ = false;
+      catalog_manager_.pg_catalog_versions_cache().Reset();
+      return std::nullopt;
+    }
   }
 
   bool ok;
@@ -724,15 +735,20 @@ void YsqlManager::RetriggerDdlPostProcessingFailedVerificationPeriodically() {
     return;
   }
 
-  auto epoch = catalog_manager_.CheckIsLeaderAndGetEpoch();
-  if (!epoch.ok()) {
-    LOG(INFO) << "No longer the leader, cancelling DDL post-processing failed verification "
-              << "retrigger task: " << epoch.status();
-    ddl_post_processing_failed_verification_retrigger_running_ = false;
-    return;
+  // Clear running_ under the leader lock, as in RefreshTablespaceInfoPeriodically.
+  LeaderEpoch epoch;
+  {
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, &catalog_manager_);
+    if (!l.IsInitializedAndIsLeader()) {
+      LOG(INFO) << "No longer the leader, cancelling DDL post-processing failed verification "
+                << "retrigger task";
+      ddl_post_processing_failed_verification_retrigger_running_ = false;
+      return;
+    }
+    epoch = l.epoch();
   }
 
-  catalog_manager_.TriggerDdlVerificationForPostProcessingFailedTxns(*epoch);
+  catalog_manager_.TriggerDdlVerificationForPostProcessingFailedTxns(epoch);
 
   ScheduleDdlPostProcessingFailedVerificationRetriggerTask();
 }

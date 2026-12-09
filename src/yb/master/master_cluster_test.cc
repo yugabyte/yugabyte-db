@@ -181,6 +181,7 @@ TEST_F(ScopedLeaderSharedLockTest, ReturnsStatusUnlessLeader) {
       ASSERT_EQ(ASSERT_RESULT(std::move(epoch)), catalog_manager->GetLeaderEpochInternal());
     } else {
       ASSERT_NOK(status);
+      ASSERT_EQ(MasterError(status), MasterErrorPB::NOT_THE_LEADER) << status;
       ASSERT_FALSE(body_ran);
       ASSERT_NOK(epoch);
     }
