@@ -451,6 +451,39 @@ public class RebootNodeInUniverseTest extends CommissionerBaseTest {
     assertRebootNodeSequence(subTasksByPosition, RebootType.ONLY_TSERVER, isHardReboot);
   }
 
+  // The master restarts after the reboot, so the KMS check runs before the node stops.
+  @Test
+  public void testRebootMasterNodeFailsKmsCheckBeforeStop() {
+    TaskInfo taskInfo = submitRebootWithKmsDown(4, "host-n1");
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertKmsCheckFailed(taskInfo);
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(
+                t ->
+                    t.getTaskType() == TaskType.AnsibleClusterServerCtl
+                        || t.getTaskType() == TaskType.RebootServer));
+  }
+
+  // A node with no master restarts only a tserver, which needs no KMS.
+  @Test
+  public void testRebootTserverOnlyNodeSkipsKmsCheck() {
+    TaskInfo taskInfo = submitRebootWithKmsDown(6, "host-n4");
+    assertEquals(Success, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+  }
+
+  private TaskInfo submitRebootWithKmsDown(int numNodes, String nodeName) {
+    setUp(true, numNodes, 3);
+    setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), false /* kmsWorks */);
+    RebootNodeInUniverse.Params taskParams = new RebootNodeInUniverse.Params();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    taskParams.expectedUniverseVersion = 2;
+    return submitTask(taskParams, nodeName);
+  }
+
   @Test
   @Parameters({"false", "true"})
   public void testRebootNodeWithMaster(boolean isHardReboot) {

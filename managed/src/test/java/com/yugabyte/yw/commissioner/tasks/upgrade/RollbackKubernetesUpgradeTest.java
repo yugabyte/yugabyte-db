@@ -174,6 +174,52 @@ public class RollbackKubernetesUpgradeTest extends KubernetesUpgradeTaskTest {
     assertFalse(defaultUniverse.getUniverseDetails().isSoftwareRollbackAllowed);
   }
 
+  // A rollback of a failed upgrade recovers a started task. With the key cached its key pushes
+  // need no KMS, so even the first try skips the check during a KMS outage.
+  @Test
+  public void testRollbackOfFailedUpgradeWithCachedKeySkipsKmsCheck() {
+    TaskInfo taskInfo =
+        submitRollbackWithKmsDown(true /* keyCached */, SoftwareUpgradeState.UpgradeFailed);
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+  }
+
+  @Test
+  public void testRollbackOfFailedUpgradeWithEmptyKeyCacheRunsKmsCheck() {
+    TaskInfo taskInfo =
+        submitRollbackWithKmsDown(false /* keyCached */, SoftwareUpgradeState.UpgradeFailed);
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertKmsCheckFailed(taskInfo);
+  }
+
+  // A rollback of a finished upgrade is a new operation, so it checks even with the key cached.
+  @Test
+  public void testRollbackOfFinishedUpgradeWithCachedKeyRunsKmsCheck() {
+    TaskInfo taskInfo =
+        submitRollbackWithKmsDown(true /* keyCached */, SoftwareUpgradeState.PreFinalize);
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertKmsCheckFailed(taskInfo);
+  }
+
+  private TaskInfo submitRollbackWithKmsDown(boolean keyCached, SoftwareUpgradeState state) {
+    setupUniverseSingleAZ(true /* setMasters */, true);
+    UniverseDefinitionTaskParams.PrevYBSoftwareConfig ybSoftwareConfig =
+        new UniverseDefinitionTaskParams.PrevYBSoftwareConfig();
+    ybSoftwareConfig.setAutoFlagConfigVersion(1);
+    ybSoftwareConfig.setSoftwareVersion(YB_SOFTWARE_VERSION_OLD);
+    TestHelper.updateUniversePrevSoftwareConfig(defaultUniverse, ybSoftwareConfig);
+    TestHelper.updateUniverseIsRollbackAllowed(defaultUniverse, true);
+    TestHelper.updateUniverseVersion(defaultUniverse, YB_SOFTWARE_VERSION_NEW);
+    setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), false /* kmsWorks */);
+    if (keyCached) {
+      cacheUniverseKey(defaultUniverse.getUniverseUUID());
+    }
+    TestHelper.updateUniverseSoftwareUpgradeState(defaultUniverse, state);
+    return submitTask(new RollbackUpgradeParams());
+  }
+
   @Test
   public void testRollbackUpgradeSingleAZ() {
     setupUniverseSingleAZ(false, true);

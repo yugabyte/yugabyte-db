@@ -1352,6 +1352,20 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
 
+  public static final ConfKeyInfo<Boolean> kmsUniverseKeyPrecheckEnabled =
+      new ConfKeyInfo<>(
+          "yb.checks.kms_universe_key.enabled",
+          ScopeType.UNIVERSE,
+          "Check KMS universe key before master restarts",
+          "On an encrypted universe, before a task that starts or restarts masters, check that"
+              + " YBA can get the active universe key from KMS, and fail the task if it cannot."
+              + " Pause also checks, on its first try only. A retry, a rollback of a failed or"
+              + " paused task, a master failover, a K8s upgrade with skipMatchWithUserIntent or"
+              + " skipNodeChecks, and a K8s edit with skipMatchWithUserIntent (the operator sets"
+              + " these on a rerun) skip the check when the key is in the YBA cache.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+
   public static final ConfKeyInfo<Boolean> enableComprehensivePrechecks =
       new ConfKeyInfo<>(
           "yb.checks.comprehensive_prechecks.enabled",

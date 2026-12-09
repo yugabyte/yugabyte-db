@@ -117,6 +117,16 @@ public class RollbackResizeNode extends ResizeNode {
     cloudByNode = rollbackComputer.describeCloudNodes(universe, taskParams().clusters);
     rollbackComputer.checkCooldownGate(
         taskParams(), universe, taskParams().getFailedTaskCreateTime(), cloudByNode);
+    if (needsUniverseKeyCheck() && checksUniverseKeyOnThisTry(universe)) {
+      createCheckUniverseKeyInKmsTask(universe);
+    }
+  }
+
+  // A rollback recovers a started resize, like a master failover. With the key cached, its key
+  // pushes need no KMS call, so a KMS outage must not block it.
+  @Override
+  protected boolean finishesStartedTask() {
+    return true;
   }
 
   @Override

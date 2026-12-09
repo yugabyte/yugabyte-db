@@ -109,6 +109,11 @@ public class MasterFailover extends UniverseDefinitionTaskBase {
       log.error(errMsg);
       throw new RuntimeException(errMsg);
     }
+    // The key push after the master start calls KMS only on a cache miss. Checking with the key
+    // cached would block an automatic failover that can succeed during a KMS outage.
+    if (!isActiveUniverseKeyCached(universe)) {
+      createCheckUniverseKeyInKmsTask(universe);
+    }
   }
 
   @Override

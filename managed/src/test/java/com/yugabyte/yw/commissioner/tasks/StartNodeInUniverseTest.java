@@ -13,6 +13,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -311,6 +312,42 @@ public class StartNodeInUniverseTest extends CommissionerBaseTest {
     assertStartNodeSequence(subTasksByPosition, false);
   }
 
+  // Starting a node that brings up a master needs the universe key from YBA.
+  @Test
+  public void testStartNodeWithMasterFailsKmsCheckBeforeStart() {
+    Universe universe =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              for (NodeDetails node : u.getUniverseDetails().nodeDetailsSet) {
+                node.isMaster = false;
+              }
+            });
+    setMasters(universe, "host-n2");
+    setExpectedMasters(universe, "host-n1", "host-n2");
+    setUpUniverseKeyInKms(universe.getUniverseUUID(), false /* kmsWorks */);
+    NodeTaskParams taskParams = new NodeTaskParams();
+    taskParams.setUniverseUUID(universe.getUniverseUUID());
+    TaskInfo taskInfo = submitTask(taskParams, "host-n1");
+    assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
+    assertKmsCheckFailed(taskInfo);
+    verify(mockNodeManager, never()).nodeCommand(eq(NodeManager.NodeCommandType.Control), any());
+  }
+
+  // Starting a node with no master to bring up needs no KMS.
+  @Test
+  public void testStartNodeWithoutMasterSkipsKmsCheck() {
+    setMasters(defaultUniverse, "host-n2");
+    setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), false /* kmsWorks */);
+    NodeTaskParams taskParams = new NodeTaskParams();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    TaskInfo taskInfo = submitTask(taskParams, "host-n1");
+    assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+  }
+
   // PLAT-23125: a node can lose its master while stopped, so start node rewrites its collector
   // config for its current roles.
   @Test
@@ -555,6 +592,43 @@ public class StartNodeInUniverseTest extends CommissionerBaseTest {
   @Test
   @Parameters({"true", "false"})
   public void testStartNodeWithUnderReplicatedMaster_WithPartitions(boolean inDefaultPartition) {
+    Universe universe = setUpPartitionedUniverse(inDefaultPartition);
+    NodeTaskParams taskParams = new NodeTaskParams();
+    taskParams.setUniverseUUID(universe.getUniverseUUID());
+    TaskInfo taskInfo = submitTask(taskParams, "host-n1");
+    assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+    verify(mockNodeManager, times(inDefaultPartition ? 2 : 1)).nodeCommand(any(), any());
+    Map<Integer, List<TaskInfo>> subTasksByPosition =
+        taskInfo.getSubTasks().stream().collect(Collectors.groupingBy(TaskInfo::getPosition));
+    assertEquals(
+        inDefaultPartition ? WITH_MASTER_UNDER_REPLICATED.size() : START_NODE_TASK_SEQUENCE.size(),
+        subTasksByPosition.size());
+    assertStartNodeSequence(subTasksByPosition, inDefaultPartition);
+  }
+
+  // The KMS check follows the partition rule for where a master can start.
+  @Test
+  @Parameters({"true", "false"})
+  public void testStartNodeKmsCheckWithPartitions(boolean inDefaultPartition) {
+    Universe universe = setUpPartitionedUniverse(inDefaultPartition);
+    setUpUniverseKeyInKms(universe.getUniverseUUID(), false /* kmsWorks */);
+    NodeTaskParams taskParams = new NodeTaskParams();
+    taskParams.setUniverseUUID(universe.getUniverseUUID());
+    TaskInfo taskInfo = submitTask(taskParams, "host-n1");
+    if (inDefaultPartition) {
+      assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
+      assertKmsCheckFailed(taskInfo);
+    } else {
+      assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+      assertTrue(
+          taskInfo.getSubTasks().stream()
+              .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+    }
+  }
+
+  // host-n1 is in the default partition's zone or in another partition's zone. Masters are
+  // under replicated, with one master on host-n2.
+  private Universe setUpPartitionedUniverse(boolean inDefaultPartition) {
     AvailabilityZone defaultAz = AvailabilityZone.getByCode(defaultProvider, "az-1");
     Region otherRegion = Region.create(defaultProvider, "region-2", "Region 2", "yb-image-1");
     AvailabilityZone otherAz =
@@ -581,17 +655,7 @@ public class StartNodeInUniverseTest extends CommissionerBaseTest {
     // Set one master atleast for master addresses to be populated.
     universe = setMasters(universe, "host-n2");
     setExpectedMasters(universe, "host-n1", "host-n2");
-    NodeTaskParams taskParams = new NodeTaskParams();
-    taskParams.setUniverseUUID(universe.getUniverseUUID());
-    TaskInfo taskInfo = submitTask(taskParams, "host-n1");
-    assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
-    verify(mockNodeManager, times(inDefaultPartition ? 2 : 1)).nodeCommand(any(), any());
-    Map<Integer, List<TaskInfo>> subTasksByPosition =
-        taskInfo.getSubTasks().stream().collect(Collectors.groupingBy(TaskInfo::getPosition));
-    assertEquals(
-        inDefaultPartition ? WITH_MASTER_UNDER_REPLICATED.size() : START_NODE_TASK_SEQUENCE.size(),
-        subTasksByPosition.size());
-    assertStartNodeSequence(subTasksByPosition, inDefaultPartition);
+    return universe;
   }
 
   private UniverseDefinitionTaskParams.PartitionInfo createPartition(

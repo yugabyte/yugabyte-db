@@ -20,6 +20,12 @@ public class PauseXClusterUniverses extends XClusterConfigTaskBase {
   }
 
   @Override
+  protected void createPrecheckTasks(Universe universe) {
+    super.createPrecheckTasks(universe);
+    createCheckXClusterUniverseKeysInKms(universe);
+  }
+
+  @Override
   public void run() {
     log.info("Running {}", getName());
 

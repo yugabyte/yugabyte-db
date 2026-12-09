@@ -2,15 +2,22 @@
 
 package com.yugabyte.yw.commissioner.tasks;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
+import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.controllers.UniverseControllerRequestBinder;
 import com.yugabyte.yw.models.CustomerTask;
+import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
@@ -106,5 +113,31 @@ public class DecommissionNodeTest extends UniverseModifyBaseTest {
         TaskType.DecommissionNode,
         taskParams);
     checkUniverseNodesStates(taskParams.getUniverseUUID());
+  }
+
+  // Decommissioning a master node starts a replacement master, which gets the key from YBA.
+  @Test
+  public void testDecommissionMasterNodeFailsKmsCheckBeforeChange() throws InterruptedException {
+    factory.globalRuntimeConf().setValue("yb.checks.change_master_config.enabled", "false");
+    factory
+        .forUniverse(testUniverse)
+        .setValue("yb.checks.node_disk_size.target_usage_percentage", "0");
+    setUpUniverseKeyInKms(testUniverse.getUniverseUUID(), false /* kmsWorks */);
+    NodeTaskParams taskParams =
+        UniverseControllerRequestBinder.deepCopy(
+            testUniverse.getUniverseDetails(), NodeTaskParams.class);
+    taskParams.setUniverseUUID(testUniverse.getUniverseUUID());
+    taskParams.expectedUniverseVersion = -1;
+    taskParams.nodeName =
+        testUniverse.getNodes().stream()
+            .filter(n -> n.isMaster)
+            .findFirst()
+            .orElseThrow(() -> new RuntimeException("No master node found in universe"))
+            .getNodeName();
+    taskParams.creatingUser = defaultUser;
+    TaskInfo taskInfo = waitForTask(commissioner.submit(TaskType.DecommissionNode, taskParams));
+    assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
+    assertKmsCheckFailed(taskInfo);
+    verify(mockNodeManager, never()).nodeCommand(eq(NodeManager.NodeCommandType.Control), any());
   }
 }
