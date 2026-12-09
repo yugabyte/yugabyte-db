@@ -8313,9 +8313,9 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     Set<String> existingNodeNames =
         getActiveUniverseNodes(universe).stream().map(n -> n.nodeName).collect(Collectors.toSet());
     List<String> missingNodeNames =
-        Stream.concat(universe.getMasters().stream(), universe.getTServers().stream())
+        universe.getNodes().stream()
+            .filter(n -> n.isMaster || n.isTserver)
             .map(n -> n.nodeName)
-            .distinct()
             .filter(name -> !existingNodeNames.contains(name))
             .sorted()
             .collect(Collectors.toList());
