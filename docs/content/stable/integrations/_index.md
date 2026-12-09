@@ -14,6 +14,12 @@ showRightNav: true
 
 Because YugabyteDB is wire compatible with PostgreSQL, most PostgreSQL client drivers, ORM frameworks, and other types of third-party database tools designed for PostgreSQL are compatible with YugabyteDB.
 
+{{< tip title="Docs MCP Server" >}}
+Developing with YugabyteDB? Access the YugabyteDB Docs AI from your IDE or CLI. See [Docs MCP Server](/stable/reference/docs-mcp-server/).
+{{< /tip >}}
+
+## Support
+
 Yugabyte has partnered with open-source projects and vendors to support many popular PostgreSQL tools, listed with Full or Partial support in the following tables. Tools listed with Community support have integration guides contributed by the community.
 
 | Support | Description |
@@ -23,10 +29,6 @@ Yugabyte has partnered with open-source projects and vendors to support many pop
 | Community | Integration guide contributed by a member of the YugabyteDB community. Not tested, supported, or warranted by Yugabyte. |
 
 Version refers to the latest tested version of the integration.
-
-{{< tip title="Docs MCP Server" >}}
-Developing with YugabyteDB? Access the YugabyteDB Docs AI from your IDE or CLI. See [Docs MCP Server](/stable/reference/docs-mcp-server/).
-{{< /tip >}}
 
 ## Choose your integration
 
@@ -79,16 +81,11 @@ Developing with YugabyteDB? Access the YugabyteDB Docs AI from your IDE or CLI. 
 | DataGrip        | 2023.2.2 | Full   |  |
 | DBeaver         | 23.2.2  | Full    | [DBeaver](tools/dbeaver-ysql/) |
 | DbSchema        |         | Full    | [DbSchema](tools/dbschema/) |
+| LibreDB Studio  |         | Community | [LibreDB Studio](tools/libredb-studio/) |
 | Metabase        |         | Full    | [Metabase](tools/metabase/) |
 | pgAdmin         |         | Full    | [pgAdmin](tools/pgadmin/) |
 | SQL Workbench/J |         | Full    | [SQL Workbench/J](tools/sql-workbench/) |
 | TablePlus       | 2.18    | Full    | [TablePlus](tools/tableplus/) |
-
-#### Community submitted
-
-| Tool            | Version | Support   | Tutorial |
-| :-------------- | :------ | :-------- | :------- |
-| LibreDB Studio  |         | Community | [LibreDB Studio](tools/libredb-studio/) |
 
 ### Application frameworks
 
