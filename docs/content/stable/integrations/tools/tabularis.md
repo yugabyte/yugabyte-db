@@ -8,8 +8,12 @@ menu:
     identifier: tabularis
     parent: tools
     weight: 93
+tags:
+  feature: community
 type: docs
 ---
+
+{{< readfile "/stable/integrations/tools/include-community-note.md" >}}
 
 [Tabularis](https://tabularis.dev) is an open source (Apache 2.0 licensed) desktop SQL workspace for Windows, macOS, and Linux. It combines a schema explorer, a SQL editor, SQL notebooks, visual `EXPLAIN`, entity-relationship diagrams, and a built-in MCP server for AI agents. Because YugabyteDB is PostgreSQL-compatible, Tabularis connects to YugabyteDB YSQL with its built-in PostgreSQL driver, the same way it connects to PostgreSQL itself.
 
