@@ -78,11 +78,14 @@ When the option is enabled, YugabyteDB Anywhere does the following:
 
 Setting the option to false turns off all three behaviors.
 
-Before you upgrade to v2026.2 or change the option, note the following:
+Refresh the YugabyteDB Anywhere UI in your browser after changing the option. You don't need to restart YugabyteDB Anywhere. If you disable the option and then submit an **Edit Flags** form that was open before the change, YugabyteDB Anywhere can write the literal value `REDACTED` to the universe nodes.
+
+### Before you upgrade
+
+API redaction is enabled by default in v2026.2. Before you upgrade to v2026.2, do the following:
 
 - Update any automation that reads universe details from API responses and sends them back, such as the YugabyteDB Anywhere Terraform provider or custom API clients. These clients must handle `REDACTED` values and must not send them when creating a universe or when adding a cluster using the v1 API.
-- Refresh the YugabyteDB Anywhere UI in your browser after changing the option. You don't need to restart YugabyteDB Anywhere. If you disable the option and then submit an **Edit Flags** form that was open before the change, YugabyteDB Anywhere can write the literal value `REDACTED` to the universe nodes.
-- Don't use the string `REDACTED` as part of an actual password.
+- Make sure that no LDAP bind password contains the string `REDACTED`.
 
 ### Update flags with redaction enabled
 
@@ -95,14 +98,14 @@ Set or change any universe flags, including the LDAP flags, using only the follo
 - [Edit flags](../../../scale-deployments/edit-config-flags/)
 - Resize node
 
-Don't change flags using other universe edit operations.
+Don't change flags using other universe edit operations. If a request from another edit operation contains a `REDACTED` value, YugabyteDB Anywhere replaces all of the YB-Master or YB-TServer flags submitted for that cluster with the stored flags, so any other flag changes in the request are discarded.
 
 YugabyteDB Anywhere handles `REDACTED` values as follows:
 
-- **Editing `ysql_hba_conf_csv`**: YugabyteDB Anywhere compares the submitted value with the redacted form of the stored value. If they match, it restores the stored value. If you change any part of `ysql_hba_conf_csv` and leave `REDACTED` in place, YugabyteDB Anywhere rejects the request with HTTP 400. Provide the actual password whenever you modify this flag.
-- **New universes and clusters**: A new cluster has no stored password to restore, so YugabyteDB Anywhere rejects `REDACTED` values with HTTP 400. When you add a read replica using the v2 API, or stop inheriting flags from the primary cluster on a read replica, YugabyteDB Anywhere restores `REDACTED` values from the flags stored for the primary cluster.
-- **Validating Kubernetes overrides**: The `/validate_kubernetes_overrides` endpoint doesn't restore `REDACTED` values. If YugabyteDB Anywhere redacts the overrides as a single `REDACTED` value (for example, for complex YAML that it can't parse), use **Force Apply** or provide the full override text.
-- **Stored `REDACTED` values**: If a universe already stores the literal value `REDACTED` for a password, YugabyteDB Anywhere can't recover the original value. Re-enter the actual passwords using [Edit flags](../../../scale-deployments/edit-config-flags/).
+- Editing `ysql_hba_conf_csv`: YugabyteDB Anywhere compares the submitted value with the redacted form of the stored value. If they match, it restores the stored value. If you change any part of `ysql_hba_conf_csv` and leave `REDACTED` in place, YugabyteDB Anywhere rejects the request with HTTP 400. Provide the actual password whenever you modify this flag.
+- New universes and clusters: A new cluster has no stored password to restore, so YugabyteDB Anywhere rejects `REDACTED` values with HTTP 400. When you add a read replica using the v2 API, or stop inheriting flags from the primary cluster on a read replica, YugabyteDB Anywhere restores `REDACTED` values from the flags stored for the primary cluster.
+- Validating Kubernetes overrides: The `/validate_kubernetes_overrides` endpoint doesn't restore `REDACTED` values. If YugabyteDB Anywhere redacts the overrides as a single `REDACTED` value (for example, for complex YAML that it can't parse), use **Force Apply** or provide the full override text.
+- Stored `REDACTED` values: If a universe already stores the literal value `REDACTED` for a password, YugabyteDB Anywhere can't recover the original value. Re-enter the actual passwords using [Edit flags](../../../scale-deployments/edit-config-flags/).
 
 ## Example
 
