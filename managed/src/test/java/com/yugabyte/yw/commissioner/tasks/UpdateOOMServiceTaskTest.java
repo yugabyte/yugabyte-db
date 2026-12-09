@@ -117,6 +117,7 @@ public class UpdateOOMServiceTaskTest extends CommissionerBaseTest {
 
   @Test
   public void testTurnOnForDisabled() throws InterruptedException {
+    factory.globalRuntimeConf().setValue("yb.ui.feature_flags.enable_earlyoom", "false");
     AdditionalServicesStateData data = new AdditionalServicesStateData();
     data.setEarlyoomEnabled(true);
     PlatformServiceException thrown =

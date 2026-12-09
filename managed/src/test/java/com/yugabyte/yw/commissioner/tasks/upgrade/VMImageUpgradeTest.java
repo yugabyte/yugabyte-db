@@ -74,6 +74,7 @@ import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.nodeagent.ConfigureServiceOutput;
+import io.ebean.DB;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -1482,25 +1483,38 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
 
   @Test
   public void testVMImageUpgradeEnablesEarlyoomOffByDefault() {
-    // Created while enable_earlyoom_by_default was off.
-    AdditionalServicesStateData data = new AdditionalServicesStateData();
-    data.setEarlyoomEnabled(false);
-    assertEarlyoomEnabledOnUpgrade(data, true);
+    // As stored by a build without earlyoomDisabledByUser, for a universe created while
+    // enable_earlyoom_by_default was off.
+    ObjectNode stored = Json.newObject().put("earlyoomEnabled", false);
+    stored.set("earlyoomConfig", Json.newObject());
+    stored.putNull("perProviderConfig");
+    assertEarlyoomEnabledOnUpgrade(stored, true);
   }
 
   @Test
   public void testVMImageUpgradeKeepsEarlyoomDisabledByUser() {
-    AdditionalServicesStateData data = new AdditionalServicesStateData();
-    data.setEarlyoomEnabled(false);
-    data.setEarlyoomDisabledByUser(true);
-    assertEarlyoomEnabledOnUpgrade(data, false);
+    ObjectNode stored =
+        Json.newObject().put("earlyoomEnabled", false).put("earlyoomDisabledByUser", true);
+    stored.set("earlyoomConfig", Json.newObject());
+    stored.putNull("perProviderConfig");
+    assertEarlyoomEnabledOnUpgrade(stored, false);
   }
 
-  private void assertEarlyoomEnabledOnUpgrade(
-      AdditionalServicesStateData initialState, boolean expectEnabled) {
-    Universe.saveDetails(
-        defaultUniverse.getUniverseUUID(),
-        u -> u.getUniverseDetails().additionalServicesStateData = initialState);
+  // storedState is the additionalServicesStateData JSON in universe_details_json; null leaves it
+  // out. It is written to the column directly so the upgrade reads it the way an older build
+  // stored it.
+  private void assertEarlyoomEnabledOnUpgrade(ObjectNode storedState, boolean expectEnabled) {
+    ObjectNode details = (ObjectNode) Json.toJson(defaultUniverse.getUniverseDetails());
+    if (storedState == null) {
+      details.remove("additionalServicesStateData");
+    } else {
+      details.set("additionalServicesStateData", storedState);
+    }
+    DB.sqlUpdate(
+            "update universe set universe_details_json = :details where universe_uuid = :uuid")
+        .setParameter("details", Json.stringify(details))
+        .setParameter("uuid", defaultUniverse.getUniverseUUID())
+        .execute();
     defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
     ImageBundleDetails ibDetails = new ImageBundleDetails();
     ibDetails.setArch(Architecture.x86_64);

@@ -51,7 +51,9 @@ public class AdditionalServicesStateData {
   @ApiModelProperty private boolean earlyoomEnabled;
 
   // Jackson sets this through setEarlyoomEnabled only when a request includes earlyoomEnabled. A
-  // request that omits it deserializes earlyoomEnabled as false, which is not a user opt-out.
+  // request that omits it deserializes earlyoomEnabled as false, which is not a user opt-out. An
+  // explicit "earlyoomEnabled": null also calls the setter (with false), so it counts as an
+  // explicit false, i.e. an opt-out.
   @JsonIgnore
   @ApiModelProperty(hidden = true)
   private transient boolean earlyoomEnabledSet;
