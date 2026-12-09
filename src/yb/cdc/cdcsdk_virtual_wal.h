@@ -233,12 +233,30 @@ class CDCSDKVirtualWAL {
     kPublicationUpdated,
     // A relation created under a FOR ALL TABLES publication.
     kTableCreated,
+    // As above, for a table with a primary key, refreshed once its primary key is written. ADD
+    // PRIMARY KEY without a rewrite copies the rows into its new table before that.
+    kTableCreatedAtPrimaryKey,
     kTableRewritten,
     kTableDropped,
     kReplicationOriginChanged,
   };
 
   PubRefreshTrigger DeterminePubRefreshFromMasterRecord(const RecordInfo& record_info);
+
+  // If the record inserts the last pg_attribute row of a new relation (its ybctid), the relation's
+  // oid.
+  std::optional<uint32_t> GetLastAttributeInsertRelId(const CDCSDKProtoRecordPB& record) const;
+
+  // Whether the record sets relhasindex on a new table waiting for its primary key. If so, the
+  // table is no longer waiting.
+  bool IsPrimaryKeyIndexOfTableBeingCreated(const CDCSDKProtoRecordPB& record);
+
+  // Whether the record makes a table that isn't polled take the relfilenode of its rewrite's
+  // transient relation.
+  bool IsSwapIntoTableNotPolled(const CDCSDKProtoRecordPB& record);
+
+  // Whether the DocDB table has a user-specified primary key.
+  bool HasPrimaryKey(const TableId& table_id) const;
 
   bool IsCatalogTableEligibleForCDC(const TableId& table_id) const;
 
@@ -425,6 +443,15 @@ class CDCSDKVirtualWAL {
 
   // Indicates whether any of the publications being polled is an "ALL TABLES" publication.
   bool pub_all_tables_ = false;
+
+  // With transactional DDL, the tables created by the transaction being streamed whose
+  // publication refresh is yet to come, by oid, with the row that triggers it.
+  enum class TableCreationRefreshPoint { kLastAttribute, kPrimaryKey };
+  std::unordered_map<uint32_t, TableCreationRefreshPoint> tables_being_created_;
+
+  // With transactional DDL, the relfilenodes of the transient relations of the table rewrites in
+  // the transaction being streamed, with the oid of the table each one rewrites.
+  std::unordered_map<uint32_t, uint32_t> transient_relfilenodes_;
 
   // The commit time of the last (latest) DDL record encountered by the virtual WAL.
   HybridTime last_seen_ddl_commit_time_ = HybridTime::kInvalid;

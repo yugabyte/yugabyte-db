@@ -101,6 +101,26 @@ public class TestPgReplicationSlotWithTxnDdl extends BasePgSQLTest {
     return PgReplicationSlotTestUtil.receiveMessage(stream, count);
   }
 
+  // Like receiveMessage, but fails with the messages received so far instead of blocking until the
+  // test times out when fewer than count arrive.
+  private List<PgOutputMessage> receiveMessageWithin(PGReplicationStream stream, int count)
+      throws Exception {
+    final long deadlineMs = System.currentTimeMillis() + 60_000;
+    List<PgOutputMessage> result = new ArrayList<>(count);
+    while (result.size() < count) {
+      ByteBuffer buffer = stream.readPending();
+      if (buffer == null) {
+        if (System.currentTimeMillis() > deadlineMs) {
+          fail(String.format("Expected %d messages, received %s", count, result));
+        }
+        Thread.sleep(50);
+        continue;
+      }
+      result.add(PgOutputMessageDecoder.DecodeBytes(buffer));
+    }
+    return result;
+  }
+
   private PGReplicationStream startStream(PGReplicationConnection replConnection, String slotName,
       String publicationName) throws Exception {
     return replConnection.replicationStream()
@@ -1629,8 +1649,9 @@ public class TestPgReplicationSlotWithTxnDdl extends BasePgSQLTest {
     conn.close();
   }
 
-  // Under FOR ALL TABLES, CREATE TABLE triggers a refresh that reads at the commit time, so the new
-  // table is streamed even though it is altered later in the transaction.
+  // Under FOR ALL TABLES, CREATE TABLE triggers a refresh that reads the table list once the new
+  // table's primary key is written, so the new table is streamed even though it is altered later
+  // in the transaction.
   @Test
   public void createTableThenAlterColumnsInsideTransactionForAllTables() throws Exception {
     try (Statement stmt = connection.createStatement()) {
@@ -1670,8 +1691,9 @@ public class TestPgReplicationSlotWithTxnDdl extends BasePgSQLTest {
     conn.close();
   }
 
-  // Under FOR ALL TABLES, a table created and dropped in the same transaction is not in the
-  // publication at the commit time, so only the rows of the existing table are streamed.
+  // Under FOR ALL TABLES, a table created and dropped in the same transaction is in the table list
+  // read at its CREATE. Its tablets get CDC retention barriers when created, so the DROP keeps it
+  // hidden, the master still adds it to the stream, and its row is streamed.
   @Test
   public void createAndDropTableInsideTransactionForAllTables() throws Exception {
     try (Statement stmt = connection.createStatement()) {
@@ -1695,10 +1717,12 @@ public class TestPgReplicationSlotWithTxnDdl extends BasePgSQLTest {
     }
 
     PGReplicationStream stream = startStream(replConnection, "test_slot", "pub");
-    List<PgOutputMessage> result = receiveMessage(stream, 7);
+    List<PgOutputMessage> result = receiveMessageWithin(stream, 9);
 
     List<PgOutputMessage> expectedResult = Arrays.asList(
         beginMessage(2),
+        relation("t2", column("a", INT4_OID), column("b", TEXT_OID)),
+        insert("1", "new"),
         relation("t1", column("a", INT4_OID), column("b", TEXT_OID)),
         insert("1", "existing"),
         commitMessage(),
@@ -2104,10 +2128,9 @@ public class TestPgReplicationSlotWithTxnDdl extends BasePgSQLTest {
     conn.close();
   }
 
-  // Documents a known limitation. Under FOR ALL TABLES, the refresh for CREATE TABLE reads the
-  // table list at the commit time, which already reflects the later DROP TABLE t1. So t1 is
-  // removed from polling at the CREATE, and its row written between the two statements is not
-  // streamed. Update this test when the CREATE refresh reads inside the transaction.
+  // Under FOR ALL TABLES, the refresh for CREATE TABLE reads the table list once the new table's
+  // primary key is written, before the later DROP TABLE t1. So t1 stays polled until its DROP, and
+  // its row written between the two statements is streamed.
   @Test
   public void createTableThenDropOtherTableInsideTransactionForAllTables() throws Exception {
     try (Statement stmt = connection.createStatement()) {
@@ -2131,12 +2154,13 @@ public class TestPgReplicationSlotWithTxnDdl extends BasePgSQLTest {
     }
 
     PGReplicationStream stream = startStream(replConnection, "test_slot", "pub");
-    List<PgOutputMessage> result = receiveMessage(stream, 6);
+    List<PgOutputMessage> result = receiveMessage(stream, 7);
 
     List<PgOutputMessage> expectedResult = Arrays.asList(
         beginMessage(2),
         relation("t1", column("a", INT4_OID), column("b", TEXT_OID)),
         insert("1", "before_create"),
+        insert("2", "after_create"),
         relation("t3", column("a", INT4_OID), column("b", TEXT_OID)),
         insert("1", "after_drop"),
         commitMessage());
@@ -2147,8 +2171,8 @@ public class TestPgReplicationSlotWithTxnDdl extends BasePgSQLTest {
   }
 
   // A DROP COLUMN rolled back to a savepoint, then a CREATE TABLE under FOR ALL TABLES, which
-  // refreshes the publication at the commit time. Neither the refresh nor the decoding of the
-  // INSERT after it may see the dropped column as gone.
+  // refreshes the publication once the new table's primary key is written. Neither the refresh nor
+  // the decoding of the INSERT after it may see the dropped column as gone.
   @Test
   public void createTableAfterDropColumnRolledBackToSavepointForAllTables() throws Exception {
     try (Statement stmt = connection.createStatement()) {
@@ -2183,6 +2207,449 @@ public class TestPgReplicationSlotWithTxnDdl extends BasePgSQLTest {
         beginMessage(3),
         insert("2", "2", "2"),
         commitMessage());
+    assertMessages(expectedResult, result);
+
+    stream.close();
+    conn.close();
+  }
+
+  // Under FOR ALL TABLES, the refresh for the rewrite of t1 must not see the later rewrite of t2,
+  // or t2's old relfilenode would stop being polled before its UPDATE is streamed.
+  @Test
+  public void rewriteThenUpdateAndRewriteOtherTableInsideTransactionForAllTables()
+      throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t1 (a int primary key, b int)");
+      stmt.execute("CREATE TABLE t2 (a int primary key, b int)");
+      stmt.execute("INSERT INTO t1 VALUES (1, 1)");
+      stmt.execute("INSERT INTO t2 VALUES (1, 1)");
+      stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_slot", YB_OUTPUT_PLUGIN_NAME);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("BEGIN");
+      stmt.execute("ALTER TABLE t1 ALTER COLUMN b TYPE bigint");
+      stmt.execute("UPDATE t2 SET b = 2 WHERE a = 1");
+      stmt.execute("ALTER TABLE t2 ALTER COLUMN b TYPE bigint");
+      stmt.execute("COMMIT");
+    }
+
+    PGReplicationStream stream = startStream(replConnection, "test_slot", "pub");
+    List<PgOutputMessage> result = receiveMessage(stream, 8);
+
+    List<PgOutputMessage> expectedResult = Arrays.asList(
+        beginMessage(2),
+        relation("t1", column("a", INT4_OID), column("b", INT8_OID)),
+        insert("1", "1"),
+        relation("t2", column("a", INT4_OID), column("b", INT4_OID)),
+        update("1", "2"),
+        relation("t2", column("a", INT4_OID), column("b", INT8_OID)),
+        insert("1", "2"),
+        commitMessage());
+    assertMessages(expectedResult, result);
+
+    stream.close();
+    conn.close();
+  }
+
+  // Under FOR ALL TABLES, the CREATE TABLE refresh must not see the later rewrite of t2, or t2's
+  // old relfilenode would stop being polled before its UPDATE is streamed.
+  @Test
+  public void createTableThenUpdateAndRewriteOtherTableInsideTransactionForAllTables()
+      throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t2 (a int primary key, b int)");
+      stmt.execute("INSERT INTO t2 VALUES (1, 1)");
+      stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_slot", YB_OUTPUT_PLUGIN_NAME);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("BEGIN");
+      stmt.execute("CREATE TABLE t3 (a int primary key, b int)");
+      stmt.execute("UPDATE t2 SET b = 2 WHERE a = 1");
+      stmt.execute("ALTER TABLE t2 ALTER COLUMN b TYPE bigint");
+      stmt.execute("INSERT INTO t3 VALUES (1, 1)");
+      stmt.execute("COMMIT");
+    }
+
+    PGReplicationStream stream = startStream(replConnection, "test_slot", "pub");
+    List<PgOutputMessage> result = receiveMessage(stream, 8);
+
+    List<PgOutputMessage> expectedResult = Arrays.asList(
+        beginMessage(2),
+        relation("t2", column("a", INT4_OID), column("b", INT4_OID)),
+        update("1", "2"),
+        relation("t2", column("a", INT4_OID), column("b", INT8_OID)),
+        insert("1", "2"),
+        relation("t3", column("a", INT4_OID), column("b", INT4_OID)),
+        insert("1", "1"),
+        commitMessage());
+    assertMessages(expectedResult, result);
+
+    stream.close();
+    conn.close();
+  }
+
+  // CREATE TABLE ... LIKE INCLUDING DEFAULTS writes pg_attribute rows that already claim a default,
+  // and the pg_attrdef rows after them. Opening the new table at its refresh must still work.
+  @Test
+  public void createTableLikeThenDropOtherTableInsideTransactionForAllTables() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t1 (a int primary key, b text)");
+      stmt.execute("CREATE TABLE t3 (a int primary key, b text DEFAULT 'dflt')");
+      stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_slot", YB_OUTPUT_PLUGIN_NAME);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("BEGIN");
+      stmt.execute("INSERT INTO t1 VALUES (1, 'before_create')");
+      stmt.execute("CREATE TABLE t2 (LIKE t3 INCLUDING DEFAULTS INCLUDING INDEXES)");
+      stmt.execute("INSERT INTO t2 (a) VALUES (1)");
+      stmt.execute("INSERT INTO t1 VALUES (2, 'after_create')");
+      stmt.execute("DROP TABLE t1");
+      stmt.execute("COMMIT");
+    }
+
+    PGReplicationStream stream = startStream(replConnection, "test_slot", "pub");
+    List<PgOutputMessage> result = receiveMessage(stream, 7);
+
+    List<PgOutputMessage> expectedResult = Arrays.asList(
+        beginMessage(2),
+        relation("t1", column("a", INT4_OID), column("b", TEXT_OID)),
+        insert("1", "before_create"),
+        relation("t2", column("a", INT4_OID), column("b", TEXT_OID)),
+        insert("1", "dflt"),
+        insert("2", "after_create"),
+        commitMessage());
+    assertMessages(expectedResult, result);
+
+    stream.close();
+    conn.close();
+  }
+
+  // CREATE TABLE AS writes its rows after the new table's catalog rows, so they are streamed.
+  @Test
+  public void createTableAsThenDropOtherTableInsideTransactionForAllTables() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t1 (a int primary key, b text)");
+      stmt.execute("CREATE TABLE t3 (a int primary key, b text)");
+      stmt.execute("INSERT INTO t3 VALUES (1, 'copied')");
+      stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_slot", YB_OUTPUT_PLUGIN_NAME);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("BEGIN");
+      stmt.execute("INSERT INTO t1 VALUES (1, 'before_create')");
+      stmt.execute("CREATE TABLE t2 AS SELECT a, b FROM t3");
+      stmt.execute("INSERT INTO t1 VALUES (2, 'after_create')");
+      stmt.execute("DROP TABLE t1");
+      stmt.execute("COMMIT");
+    }
+
+    PGReplicationStream stream = startStream(replConnection, "test_slot", "pub");
+    List<PgOutputMessage> result = receiveMessageWithin(stream, 7);
+
+    List<PgOutputMessage> expectedResult = Arrays.asList(
+        beginMessage(2),
+        relation("t1", column("a", INT4_OID), column("b", TEXT_OID)),
+        insert("1", "before_create"),
+        relation("t2", column("a", INT4_OID), column("b", TEXT_OID)),
+        insert("1", "copied"),
+        insert("2", "after_create"),
+        commitMessage());
+    assertMessages(expectedResult, result);
+
+    stream.close();
+    conn.close();
+  }
+
+  // DROP PRIMARY KEY rewrites t1, so its existing row is streamed as the rewrite's INSERT, and t3,
+  // dropped later, stays polled until its DROP.
+  @Test
+  public void dropPrimaryKeyThenDropOtherTableInsideTransactionForAllTables() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t1 (a int primary key, b text)");
+      stmt.execute("CREATE TABLE t3 (a int primary key, b text)");
+      stmt.execute("INSERT INTO t1 VALUES (1, 'existing')");
+      stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_slot", YB_OUTPUT_PLUGIN_NAME);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("BEGIN");
+      stmt.execute("INSERT INTO t3 VALUES (1, 'before_drop_pk')");
+      stmt.execute("ALTER TABLE t1 DROP CONSTRAINT t1_pkey");
+      stmt.execute("INSERT INTO t1 VALUES (2, 'after_drop_pk')");
+      stmt.execute("INSERT INTO t3 VALUES (2, 'after_drop_pk')");
+      stmt.execute("DROP TABLE t3");
+      stmt.execute("COMMIT");
+    }
+
+    // RELATION(t1) is sent again after the rewrite's publication refresh.
+    PGReplicationStream stream = startStream(replConnection, "test_slot", "pub");
+    List<PgOutputMessage> result = receiveMessageWithin(stream, 9);
+
+    List<PgOutputMessage> expectedResult = Arrays.asList(
+        beginMessage(2),
+        relation("t3", column("a", INT4_OID), column("b", TEXT_OID)),
+        insert("1", "before_drop_pk"),
+        relation("t1", column("a", INT4_OID), column("b", TEXT_OID)),
+        insert("1", "existing"),
+        relation("t1", column("a", INT4_OID), column("b", TEXT_OID)),
+        insert("2", "after_drop_pk"),
+        insert("2", "after_drop_pk"),
+        commitMessage());
+    assertMessages(expectedResult, result);
+
+    stream.close();
+    conn.close();
+  }
+
+  // With tables without a primary key left out of the slot, t2 isn't streamed until ADD PRIMARY KEY
+  // rewrites it. The refresh when t2 takes the rewrite's relfilenode adds it, so the rows copied
+  // into it are streamed, and t1, dropped later, stays polled until its DROP.
+  @Test
+  public void addPrimaryKeyThenDropOtherTableInsideTransactionForAllTables() throws Exception {
+    addPrimaryKeyThenDropOtherTable(true /* useRewrite */, false /* flagOnWhenStreaming */);
+  }
+
+  // As above, for a slot created while the flag was off and streamed after it is back on, like a
+  // slot created before the upgrade that turned it on.
+  @Test
+  public void addPrimaryKeyWithFlagOnThenDropOtherTableInsideTransactionForAllTables()
+      throws Exception {
+    addPrimaryKeyThenDropOtherTable(true /* useRewrite */, true /* flagOnWhenStreaming */);
+  }
+
+  // As above, with yb_enable_alter_table_rewrite off, where ADD PRIMARY KEY recreates t2 under a
+  // new oid (YbATCloneRelationSetPrimaryKey). The new t2 is added at its CREATE TABLE refresh. At
+  // that refresh the old t2 still has the clone's placeholder primary key in the catalog, but its
+  // DocDB table is gone, so it's left out of the table list.
+  @Test
+  public void addPrimaryKeyByCloneThenDropOtherTableInsideTransactionForAllTables()
+      throws Exception {
+    addPrimaryKeyThenDropOtherTable(false /* useRewrite */, false /* flagOnWhenStreaming */);
+  }
+
+  @Test
+  public void addPrimaryKeyByCloneWithFlagOnThenDropOtherTableInsideTransactionForAllTables()
+      throws Exception {
+    addPrimaryKeyThenDropOtherTable(false /* useRewrite */, true /* flagOnWhenStreaming */);
+  }
+
+  private void setStreamTablesWithoutPrimaryKey(boolean value) throws Exception {
+    final String flag = "ysql_yb_cdcsdk_stream_tables_without_primary_key";
+    for (HostAndPort server : miniCluster.getTabletServers().keySet()) {
+      setServerFlag(server, flag, Boolean.toString(value));
+    }
+    for (HostAndPort server : miniCluster.getMasters().keySet()) {
+      setServerFlag(server, flag, Boolean.toString(value));
+    }
+  }
+
+  private void addPrimaryKeyThenDropOtherTable(boolean useRewrite, boolean flagOnWhenStreaming)
+      throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t1 (a int primary key, b text)");
+      stmt.execute("CREATE TABLE t2 (a int, b text)");
+      stmt.execute("INSERT INTO t2 VALUES (1, 'existing')");
+      stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
+    }
+
+    setStreamTablesWithoutPrimaryKey(false);
+    try {
+      Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+      PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+      createSlot(replConnection, "test_slot", YB_OUTPUT_PLUGIN_NAME);
+      if (flagOnWhenStreaming) {
+        setStreamTablesWithoutPrimaryKey(true);
+      }
+
+      try (Statement stmt = connection.createStatement()) {
+        stmt.execute(String.format("SET yb_enable_alter_table_rewrite = %b", useRewrite));
+        stmt.execute("BEGIN");
+        stmt.execute("INSERT INTO t1 VALUES (1, 'before_pk')");
+        stmt.execute("ALTER TABLE t2 ADD PRIMARY KEY (a)");
+        stmt.execute("INSERT INTO t2 VALUES (2, 'after_pk')");
+        stmt.execute("INSERT INTO t1 VALUES (2, 'after_pk')");
+        stmt.execute("DROP TABLE t1");
+        stmt.execute("COMMIT");
+      }
+
+      // RELATION(t2) is sent again after the publication refresh that follows the copied rows.
+      PGReplicationStream stream = startStream(replConnection, "test_slot", "pub");
+      List<PgOutputMessage> result = receiveMessageWithin(stream, 9);
+
+      List<PgOutputMessage> expectedResult = Arrays.asList(
+          beginMessage(2),
+          relation("t1", column("a", INT4_OID), column("b", TEXT_OID)),
+          insert("1", "before_pk"),
+          relation("t2", column("a", INT4_OID), column("b", TEXT_OID)),
+          insert("1", "existing"),
+          relation("t2", column("a", INT4_OID), column("b", TEXT_OID)),
+          insert("2", "after_pk"),
+          insert("2", "after_pk"),
+          commitMessage());
+      assertMessages(expectedResult, result);
+
+      stream.close();
+      conn.close();
+    } finally {
+      setStreamTablesWithoutPrimaryKey(true);
+    }
+  }
+
+  // With tables without a primary key left out of the slot, the refresh for a new table with a
+  // primary key reads the table list after its primary key is written, so the table is streamed.
+  // A new table without one isn't, and t1, dropped later, stays polled until its DROP.
+  @Test
+  public void createTablesOnPrimaryKeyOnlySlotThenDropOtherTableInsideTransactionForAllTables()
+      throws Exception {
+    createTablesOnPrimaryKeyOnlySlotThenDropOtherTable(false /* flagOnWhenStreaming */);
+  }
+
+  @Test
+  public void createTablesWithFlagOnThenDropOtherTableInsideTransactionForAllTables()
+      throws Exception {
+    createTablesOnPrimaryKeyOnlySlotThenDropOtherTable(true /* flagOnWhenStreaming */);
+  }
+
+  private void createTablesOnPrimaryKeyOnlySlotThenDropOtherTable(boolean flagOnWhenStreaming)
+      throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t1 (a int primary key, b text)");
+      stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
+    }
+
+    setStreamTablesWithoutPrimaryKey(false);
+    try {
+      Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+      PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+      createSlot(replConnection, "test_slot", YB_OUTPUT_PLUGIN_NAME);
+      if (flagOnWhenStreaming) {
+        setStreamTablesWithoutPrimaryKey(true);
+      }
+
+      try (Statement stmt = connection.createStatement()) {
+        stmt.execute("BEGIN");
+        stmt.execute("INSERT INTO t1 VALUES (1, 'before_create')");
+        stmt.execute("CREATE TABLE t2 (a int primary key, b text)");
+        stmt.execute("INSERT INTO t2 VALUES (1, 'with_pk')");
+        stmt.execute("CREATE TABLE t3 (a int, b text)");
+        stmt.execute("INSERT INTO t3 VALUES (1, 'without_pk')");
+        stmt.execute("INSERT INTO t1 VALUES (2, 'after_create')");
+        stmt.execute("DROP TABLE t1");
+        stmt.execute("COMMIT");
+      }
+
+      PGReplicationStream stream = startStream(replConnection, "test_slot", "pub");
+      List<PgOutputMessage> result = receiveMessageWithin(stream, 7);
+
+      List<PgOutputMessage> expectedResult = Arrays.asList(
+          beginMessage(2),
+          relation("t1", column("a", INT4_OID), column("b", TEXT_OID)),
+          insert("1", "before_create"),
+          relation("t2", column("a", INT4_OID), column("b", TEXT_OID)),
+          insert("1", "with_pk"),
+          insert("2", "after_create"),
+          commitMessage());
+      assertMessages(expectedResult, result);
+
+      stream.close();
+      conn.close();
+    } finally {
+      setStreamTablesWithoutPrimaryKey(true);
+    }
+  }
+
+  // With publish_via_partition_root off, a partition created in a transaction is published as
+  // itself.
+  @Test
+  public void createPartitionThenDropOtherTableInsideTransactionForAllTables() throws Exception {
+    createPartitionThenDropOtherTable(false /* pubViaRoot */);
+  }
+
+  // As above, with publish_via_partition_root on, where the publication lists the root instead of
+  // its partitions.
+  @Test
+  public void createPartitionViaRootThenDropOtherTableInsideTransactionForAllTables()
+      throws Exception {
+    createPartitionThenDropOtherTable(true /* pubViaRoot */);
+  }
+
+  private void createPartitionThenDropOtherTable(boolean pubViaRoot) throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t1 (a int primary key, b text)");
+      stmt.execute("CREATE TABLE p (a int primary key, b text) PARTITION BY RANGE (a)");
+      stmt.execute("CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100)");
+      stmt.execute(String.format(
+          "CREATE PUBLICATION pub FOR ALL TABLES WITH (publish_via_partition_root = %b)",
+          pubViaRoot));
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_slot", YB_OUTPUT_PLUGIN_NAME);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("BEGIN");
+      stmt.execute("INSERT INTO t1 VALUES (1, 'before_create')");
+      stmt.execute("CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (100) TO (200)");
+      stmt.execute("INSERT INTO p VALUES (150, 'new_partition')");
+      stmt.execute("INSERT INTO t1 VALUES (2, 'after_create')");
+      stmt.execute("DROP TABLE t1");
+      stmt.execute("COMMIT");
+      // A later transaction checks which relation the old and new partitions are published as.
+      stmt.execute("BEGIN");
+      stmt.execute("INSERT INTO p VALUES (1, 'old_partition')");
+      stmt.execute("INSERT INTO p VALUES (151, 'new_partition')");
+      stmt.execute("COMMIT");
+    }
+
+    // pgoutput sends a relation's RELATION message once per session. With
+    // publish_via_partition_root it sends the root's before each partition's, and publishes the
+    // change as the root's.
+    PGReplicationStream stream = startStream(replConnection, "test_slot", "pub");
+    List<PgOutputMessage> result = receiveMessageWithin(stream, pubViaRoot ? 14 : 12);
+
+    List<PgOutputMessage> expectedResult = new ArrayList<>(Arrays.asList(
+        beginMessage(2),
+        relation("t1", column("a", INT4_OID), column("b", TEXT_OID))));
+    expectedResult.add(insert("1", "before_create"));
+    if (pubViaRoot) {
+      expectedResult.add(relation("p", column("a", INT4_OID), column("b", TEXT_OID)));
+    }
+    expectedResult.add(relation("p2", column("a", INT4_OID), column("b", TEXT_OID)));
+    expectedResult.add(insert("150", "new_partition"));
+    expectedResult.add(insert("2", "after_create"));
+    expectedResult.add(commitMessage());
+    expectedResult.add(beginMessage(3));
+    if (pubViaRoot) {
+      expectedResult.add(relation("p", column("a", INT4_OID), column("b", TEXT_OID)));
+    }
+    expectedResult.add(relation("p1", column("a", INT4_OID), column("b", TEXT_OID)));
+    expectedResult.add(insert("1", "old_partition"));
+    expectedResult.add(insert("151", "new_partition"));
+    expectedResult.add(commitMessage());
     assertMessages(expectedResult, result);
 
     stream.close();

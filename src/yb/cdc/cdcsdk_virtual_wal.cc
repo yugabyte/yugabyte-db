@@ -18,7 +18,11 @@
 #include "yb/cdc/xrepl_stream_metadata.h"
 
 #include "yb/client/client.h"
+#include "yb/client/schema.h"
+#include "yb/client/table.h"
 #include "yb/common/entity_ids.h"
+#include "yb/common/pg_system_attr.h"
+#include "yb/common/pg_types.h"
 
 #include "yb/master/sys_catalog_constants.h"
 
@@ -140,8 +144,10 @@ namespace {
   }
 
 DEFINE_GET_PG_CATALOG_COLUMN(uint32_t, uint32, Uint32)
-// Protobuf represents int8 as int32.
+// Protobuf represents int8 and int16 as int32.
 DEFINE_GET_PG_CATALOG_COLUMN(int32_t, int8, Int8)
+DEFINE_GET_PG_CATALOG_COLUMN(int32_t, int16, Int16)
+DEFINE_GET_PG_CATALOG_COLUMN(bool, bool, Bool)
 
 #undef DEFINE_GET_PG_CATALOG_COLUMN
 
@@ -817,8 +823,10 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
           DCHECK(record->row_message().has_record_time());
           DCHECK(record->row_message().has_transaction_id());
           // We don't advance last_seen_unique_record_id_ for a table rewrite, since the rewritten
-          // rows into the new DocDB table are written before the pg_class entry.
-          if (pub_refresh_trigger != PubRefreshTrigger::kTableRewritten) {
+          // rows into the new DocDB table are written before the pg_class entry. The same goes for
+          // the rows copied into a new table before its primary key.
+          if (pub_refresh_trigger != PubRefreshTrigger::kTableRewritten &&
+              pub_refresh_trigger != PubRefreshTrigger::kTableCreatedAtPrimaryKey) {
             last_seen_unique_record_id_ = unique_id;
           }
 
@@ -826,7 +834,7 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
             // If the publication properties are updated, we don't need to refresh the table list.
             // For example: ALTER PUBLICATION SET (publish = 'insert');
             needs_table_list_refresh = false;
-          } else if (pub_refresh_trigger != PubRefreshTrigger::kTableCreated) {
+          } else {
             resp->set_publication_refresh_record_time(record->row_message().record_time());
             resp->set_publication_refresh_txn_id(record->row_message().transaction_id());
           }
@@ -2104,6 +2112,10 @@ CDCSDKVirtualWAL::PubRefreshTrigger CDCSDKVirtualWAL::DeterminePubRefreshFromMas
 
   // The record is a BEGIN / COMMIT.
   if (table_id.empty()) {
+    if (record->row_message().op() == RowMessage_Op_COMMIT) {
+      tables_being_created_.clear();
+      transient_relfilenodes_.clear();
+    }
     return PubRefreshTrigger::kNone;
   } else if (table_id == pg_class_table_id_) {
     if (FLAGS_enable_table_rewrite_for_cdcsdk_table && CheckForTableRewriteOrDrop(record)) {
@@ -2112,6 +2124,15 @@ CDCSDKVirtualWAL::PubRefreshTrigger CDCSDKVirtualWAL::DeterminePubRefreshFromMas
       LOG_WITH_PREFIX(INFO) << "Table " << (is_drop ? "drop" : "rewrite")
                             << " detected, will trigger a publication refresh";
       return is_drop ? PubRefreshTrigger::kTableDropped : PubRefreshTrigger::kTableRewritten;
+    }
+
+    if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) {
+      if (IsPrimaryKeyIndexOfTableBeingCreated(*record)) {
+        return PubRefreshTrigger::kTableCreatedAtPrimaryKey;
+      }
+      if (IsSwapIntoTableNotPolled(*record)) {
+        return PubRefreshTrigger::kTableRewritten;
+      }
     }
 
     // We are only interested in INSERTS to pg_class when pub_all_tables is true. Also we are only
@@ -2124,7 +2145,31 @@ CDCSDKVirtualWAL::PubRefreshTrigger CDCSDKVirtualWAL::DeterminePubRefreshFromMas
       return PubRefreshTrigger::kNone;
     }
 
-    return PubRefreshTrigger::kTableCreated;
+    if (!FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) {
+      return PubRefreshTrigger::kTableCreated;
+    }
+
+    // The table list is read in the middle of the transaction, once the walsender can open the new
+    // table and tell whether it has a primary key: after its last pg_attribute row, or after its
+    // primary key if it has one.
+    auto oid = GetPgCatalogUint32Column(record->row_message(), "oid", true /* use_new_tuple */);
+    auto relfilenode =
+        GetPgCatalogUint32Column(record->row_message(), "relfilenode", true /* use_new_tuple */);
+    // A table rewrite's transient relation isn't a new table: the refresh comes when the rewritten
+    // table takes its relfilenode (see IsSwapIntoTableNotPolled).
+    auto relrewrite =
+        GetPgCatalogUint32Column(record->row_message(), "relrewrite", true /* use_new_tuple */);
+    if (relrewrite && *relrewrite != kPgInvalidOid) {
+      if (relfilenode) {
+        transient_relfilenodes_[*relfilenode] = *relrewrite;
+      }
+    } else if (oid && relfilenode) {
+      tables_being_created_[*oid] =
+          HasPrimaryKey(GetPgsqlTableId(pg_database_oid_, *relfilenode))
+              ? TableCreationRefreshPoint::kPrimaryKey
+              : TableCreationRefreshPoint::kLastAttribute;
+    }
+    return PubRefreshTrigger::kNone;
   } else if (table_id == pg_publication_rel_table_id_ ||
              (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl &&
               table_id == pg_publication_rel_prpubid_index_table_id_)) {
@@ -2173,7 +2218,22 @@ CDCSDKVirtualWAL::PubRefreshTrigger CDCSDKVirtualWAL::DeterminePubRefreshFromMas
   }
 
   if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl &&
-    (table_id == pg_attribute_table_id_ || table_id == pg_namespace_table_id_)) {
+    table_id == pg_attribute_table_id_) {
+    auto attrelid = GetLastAttributeInsertRelId(*record);
+    if (!attrelid) {
+      return PubRefreshTrigger::kNone;
+    }
+    auto it = tables_being_created_.find(*attrelid);
+    if (it == tables_being_created_.end() ||
+        it->second != TableCreationRefreshPoint::kLastAttribute) {
+      return PubRefreshTrigger::kNone;
+    }
+    tables_being_created_.erase(it);
+    return PubRefreshTrigger::kTableCreated;
+  }
+
+  if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl &&
+    table_id == pg_namespace_table_id_) {
     return PubRefreshTrigger::kNone;
   }
 
@@ -2194,6 +2254,80 @@ CDCSDKVirtualWAL::PubRefreshTrigger CDCSDKVirtualWAL::DeterminePubRefreshFromMas
       << " pg_replication_origin_table_id_ = " << pg_replication_origin_table_id_
       << " pg_publication_table_id_ = " << pg_publication_table_id_;
   return PubRefreshTrigger::kNone;
+}
+
+std::optional<uint32_t> CDCSDKVirtualWAL::GetLastAttributeInsertRelId(
+    const CDCSDKProtoRecordPB& record) const {
+  const auto& row_message = record.row_message();
+  if (row_message.op() != RowMessage_Op_INSERT) {
+    return std::nullopt;
+  }
+  // heap_create_with_catalog() inserts the user columns, then the system columns ending with
+  // ybctid.
+  auto attnum = GetPgCatalogInt16Column(row_message, "attnum", true /* use_new_tuple */);
+  if (!attnum || *attnum != std::to_underlying(PgSystemAttrNum::kPGInternalYBTupleId)) {
+    return std::nullopt;
+  }
+  return GetPgCatalogUint32Column(row_message, "attrelid", true /* use_new_tuple */);
+}
+
+bool CDCSDKVirtualWAL::IsPrimaryKeyIndexOfTableBeingCreated(const CDCSDKProtoRecordPB& record) {
+  const auto& row_message = record.row_message();
+  if (row_message.op() != RowMessage_Op_UPDATE) {
+    return false;
+  }
+  // index_create() inserts the pg_index row, then sets relhasindex on the table's pg_class row.
+  // The primary key is the first index of a new table.
+  auto oid = GetPgCatalogUint32Column(row_message, "oid", true /* use_new_tuple */);
+  if (!oid) {
+    return false;
+  }
+  auto it = tables_being_created_.find(*oid);
+  if (it == tables_being_created_.end() || it->second != TableCreationRefreshPoint::kPrimaryKey ||
+      !GetPgCatalogBoolColumn(row_message, "relhasindex", true /* use_new_tuple */)
+           .value_or(false)) {
+    return false;
+  }
+  tables_being_created_.erase(it);
+  return true;
+}
+
+bool CDCSDKVirtualWAL::IsSwapIntoTableNotPolled(const CDCSDKProtoRecordPB& record) {
+  // A rewrite of a polled table is found by CheckForTableRewriteOrDrop. One that isn't polled,
+  // e.g. a table that gets a primary key on a slot that leaves out tables without one, is found by
+  // the table taking the relfilenode of its rewrite's transient relation.
+  const auto& row_message = record.row_message();
+  if (row_message.op() != RowMessage_Op_UPDATE) {
+    return false;
+  }
+  auto oid = GetPgCatalogUint32Column(row_message, "oid", true /* use_new_tuple */);
+  auto relfilenode = GetPgCatalogUint32Column(row_message, "relfilenode", true /* use_new_tuple */);
+  if (!oid || !relfilenode) {
+    return false;
+  }
+  auto it = transient_relfilenodes_.find(*relfilenode);
+  if (it == transient_relfilenodes_.end() || it->second != *oid) {
+    return false;
+  }
+  transient_relfilenodes_.erase(it);
+  return true;
+}
+
+bool CDCSDKVirtualWAL::HasPrimaryKey(const TableId& table_id) const {
+  client::YBTablePtr table;
+  auto s = cdc_service_->client()->OpenTable(table_id, &table, master::IncludeHidden::kTrue);
+  if (!s.ok()) {
+    LOG_WITH_PREFIX(INFO) << "Unable to open table " << table_id << ": " << s;
+    return false;
+  }
+
+  const auto& schema = table->schema();
+  for (size_t i = 0; i < schema.num_key_columns(); ++i) {
+    if (schema.Column(i).order() == std::to_underlying(PgSystemAttrNum::kYBRowId)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 Status CDCSDKVirtualWAL::AddSyntheticDDLRecordFromCatalogDML(
