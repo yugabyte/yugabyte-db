@@ -30,6 +30,7 @@ import com.yugabyte.yw.models.helpers.NodeStatus;
 import java.util.Set;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 
 /**
@@ -114,13 +115,21 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
 
       // Bring up any masters, as needed:
       // - Masters should be under replicated;
-      // - If GP is on, currentNode should be in default region (when GP and default
-      // region is defined, we can have masters only in the default region).
-      String defaultRegionCode = PlacementInfoUtil.getDefaultRegionCode(taskParams());
-      boolean startMaster =
-          areMastersUnderReplicated(currentNode, universe)
-              && (defaultRegionCode == null
-                  || StringUtils.equals(defaultRegionCode, currentNode.cloudInfo.region));
+      // - currentNode should be in a zone that can host masters: the default partition's zones
+      // for clusters with partitions, otherwise the default region (if defined).
+      UniverseDefinitionTaskParams.Cluster primaryCluster =
+          universe.getUniverseDetails().getPrimaryCluster();
+      boolean canHostMaster;
+      if (!CollectionUtils.isEmpty(primaryCluster.getPartitions())) {
+        canHostMaster =
+            PlacementInfoUtil.getZonesForMasters(primaryCluster).contains(currentNode.azUuid);
+      } else {
+        String defaultRegionCode = PlacementInfoUtil.getDefaultRegionCode(taskParams());
+        canHostMaster =
+            defaultRegionCode == null
+                || StringUtils.equals(defaultRegionCode, currentNode.cloudInfo.region);
+      }
+      boolean startMaster = areMastersUnderReplicated(currentNode, universe) && canHostMaster;
 
       if (!startMaster
           && (currentNode.masterState == MasterState.ToStart
@@ -177,15 +186,14 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
       createSetNodeStateTask(currentNode, NodeDetails.NodeState.Live)
           .setSubTaskGroupType(SubTaskGroupType.StartingNode);
 
-      // Add node to load balancer.
-      createManageLoadBalancerTasks(
-          createLoadBalancerMap(
-              universe.getUniverseDetails(),
-              ImmutableList.of(cluster),
-              null,
-              ImmutableSet.of(currentNode)));
-
       if (startTserver) {
+        // Add node to load balancer. Only tservers are load balancer targets.
+        createManageLoadBalancerTasks(
+            createLoadBalancerMap(
+                universe.getUniverseDetails(),
+                ImmutableList.of(cluster),
+                null,
+                ImmutableSet.of(currentNode)));
         // Update the DNS entry for this universe.
         createDnsManipulationTask(DnsManager.DnsCommandType.Edit, false, universe)
             .setSubTaskGroupType(SubTaskGroupType.StartingNode);
@@ -195,6 +203,13 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
       // It is required because the node could be removed from the swamper file
       // between the Stop/Start actions as Inactive.
       createSwamperTargetUpdateTask(false /* removeFile */);
+
+      // The node may have lost its master while stopped; a master start rewrites it on its own.
+      if (!startMaster
+          && cluster.clusterType == UniverseDefinitionTaskParams.ClusterType.PRIMARY
+          && currentNode.dedicatedTo != ServerType.TSERVER) {
+        queueOtelCollectorConfigRewrite(nodeCollection, false /* ignoreErrors */);
+      }
 
       // Mark universe update success to true
       createMarkUniverseUpdateSuccessTasks().setSubTaskGroupType(SubTaskGroupType.StartingNode);

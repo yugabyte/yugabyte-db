@@ -33,8 +33,10 @@
 #include "yb/tserver/tserver_service.pb.h"
 
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/dist_trace.h"
 #include "yb/util/monotime.h"
 #include "yb/util/scope_exit.h"
+#include "yb/util/shared_lock.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/trace.h"
@@ -127,6 +129,8 @@ void ReleaseObjectLocksForLostMessages(
     std::weak_ptr<TSLocalLockManager> lock_manager_weak,
     const std::shared_ptr<master::ReleaseObjectLocksGlobalRequestPB>& release_req,
     const Status& status) {
+  // Fires at the acquire deadline, long after the DDL finished; must not extend the DDL's trace.
+  auto detach_token = dist_trace::DetachTraceContext();
   if (!status.ok()) {
     LOG_WITH_FUNC(ERROR) << "Aborting Release request"
                          << (VLOG_IS_ON(1) ? release_req->ShortDebugString() : "") << " due to "
@@ -323,7 +327,12 @@ class TSLocalLockManager::Impl {
             ReleaseObjectLocksForLostMessages, std::reference_wrapper<client::YBClient>(client),
             lock_manager_weak, release_req, std::placeholders::_1),
         ToSteady(*apply_after_ht));
-    CleanupMaxDeadlineForTxn(txn_id, subtxn_id);
+    // A release naming specific objects leaves the subtxn's other locks held. Keep the subtxn's
+    // deadlines so that the later release of those locks schedules its own lost-message retry.
+    // Each named release in the subtxn hence schedules a retry at the same deadline.
+    if (release_req->object_locks().empty()) {
+      CleanupMaxDeadlineForTxn(txn_id, subtxn_id);
+    }
   }
 
   Status CheckRequestForDeadline(const tserver::AcquireObjectLockRequestPB& req) {
@@ -335,14 +344,19 @@ class TSLocalLockManager::Impl {
               << now_ht << " now_ht.ToUint64() " << now_ht.ToUint64();
       return STATUS_FORMAT(IllegalState, "Ignoring request which is past its deadline.");
     }
-    auto max_seen_lease_epoch = GetMaxSeenLeaseEpoch(req.session_host_uuid());
-    if (req.lease_epoch() < max_seen_lease_epoch) {
+    return Status::OK();
+  }
+
+  Status CheckRequestorLeaseEpoch(const std::string& uuid, uint64_t lease_epoch) const
+      EXCLUDES(max_seen_lease_epoch_mutex_) {
+    auto max_seen_lease_epoch = GetMaxSeenLeaseEpoch(uuid);
+    if (lease_epoch < max_seen_lease_epoch) {
       TRACE("Requestor has an old lease epoch, rejecting the request.");
       return STATUS_FORMAT(
           InvalidArgument,
           "Requestor has a lease epoch of $0 but the latest valid lease epoch for "
           "this tserver is $1",
-          req.lease_epoch(), max_seen_lease_epoch);
+          lease_epoch, max_seen_lease_epoch);
     }
     return Status::OK();
   }
@@ -439,11 +453,15 @@ class TSLocalLockManager::Impl {
     }
     TRACE("Through wait for bootstrap.");
     WaitIfNecessaryForSimulatingOutOfOrderRequestsInTests(req, deadline);
-    ScopedAddToInProgressTxns add_to_in_progress{this, ToString(txn), deadline};
-    RETURN_NOT_OK(add_to_in_progress.status());
+    auto add_to_in_progress =
+        std::make_shared<ScopedAddToInProgressTxns>(this, ToString(txn), deadline);
+    RETURN_NOT_OK(add_to_in_progress->status());
     ApplyLeaseEpochFloors(req.lease_epoch_floors());
     RETURN_NOT_OK(CheckRequestForDeadline(req));
-    UpdateLeaseEpochIfNecessary(req.session_host_uuid(), req.lease_epoch());
+    // The requestor's own floor needs no update here: on tservers, master's floors (with a global
+    // lock fanout, or in the lock bootstrap) already cover it, and master validates the requestor's
+    // exact lease epoch before acquiring in its own lock manager.
+    RETURN_NOT_OK(CheckRequestorLeaseEpoch(req.session_host_uuid(), req.lease_epoch()));
 
     auto keys_to_lock = VERIFY_RESULT(DetermineObjectsToLock(req.object_locks()));
 
@@ -471,8 +489,8 @@ class TSLocalLockManager::Impl {
           .status_tablet = req.status_tablet(),
           .start_time = MonoTime::FromUint64(req.propagated_hybrid_time()),
           .background_transaction_id = background_transaction_id,
-          .callback = [this, lock_contexts = std::move(lock_contexts),
-                       cb = std::move(callback)](Status status) -> void {
+          .callback = [this, lock_contexts = std::move(lock_contexts), cb = std::move(callback),
+                       weak_in_progress = std::weak_ptr(add_to_in_progress)](Status status) {
             if (status.ok()) {
               DVLOG_WITH_FUNC(3) << "Dumping after locks were acquired : " << DumpLocksToHtml();
               lock_tracker_->TrackLocks(lock_contexts, ObjectLockState::GRANTED);
@@ -482,7 +500,12 @@ class TSLocalLockManager::Impl {
                                 << DumpLocksToHtml();
               lock_tracker_->UntrackLocks(lock_contexts);
             }
-            // Call the original callback with the final status
+            // Still alive if PrepareAndExecuteAcquire hasn't returned, e.g. Lock calling back
+            // inline. Leave the in-progress scope before running the caller's callback: it may
+            // take locks held by a thread waiting in Shutdown for that scope to end.
+            if (auto in_progress = weak_in_progress.lock()) {
+              in_progress->ReleaseIfHeld();
+            }
             cb(status);
           }
       });
@@ -508,7 +531,12 @@ class TSLocalLockManager::Impl {
     }
 
     ~ScopedAddToInProgressTxns() {
-      if (status_.ok()) {
+      ReleaseIfHeld();
+    }
+
+    // Can race between an acquire's callback, run by a resumed waiter, and the destructor.
+    void ReleaseIfHeld() {
+      if (status_.ok() && !released_.exchange(true)) {
         impl_->RemoveFromInProgressTxns(txn_id_);
       }
     }
@@ -521,6 +549,7 @@ class TSLocalLockManager::Impl {
     Impl* impl_;
     std::string txn_id_;
     Status status_;
+    std::atomic<bool> released_{false};
   };
 
   Result<docdb::TxnBlockedTableLockRequests> ReleaseObjectLocks(
@@ -640,9 +669,10 @@ class TSLocalLockManager::Impl {
     poller_.Pause();
   }
 
-  void UpdateLeaseEpochIfNecessary(const std::string& uuid, uint64_t lease_epoch) EXCLUDES(mutex_) {
+  void UpdateLeaseEpochIfNecessary(const std::string& uuid, uint64_t lease_epoch)
+      EXCLUDES(max_seen_lease_epoch_mutex_) {
     TRACE_FUNC();
-    std::lock_guard lock(mutex_);
+    std::lock_guard lock(max_seen_lease_epoch_mutex_);
     auto it = max_seen_lease_epoch_.find(uuid);
     if (it == max_seen_lease_epoch_.end()) {
       max_seen_lease_epoch_[uuid] = lease_epoch;
@@ -651,8 +681,9 @@ class TSLocalLockManager::Impl {
     }
   }
 
-  uint64_t GetMaxSeenLeaseEpoch(const std::string& uuid) EXCLUDES(mutex_) {
-    std::lock_guard lock(mutex_);
+  uint64_t GetMaxSeenLeaseEpoch(const std::string& uuid) const
+      EXCLUDES(max_seen_lease_epoch_mutex_) {
+    SharedLock lock(max_seen_lease_epoch_mutex_);
     auto it = max_seen_lease_epoch_.find(uuid);
     if (it != max_seen_lease_epoch_.end()) {
       return it->second;
@@ -798,7 +829,11 @@ class TSLocalLockManager::Impl {
  private:
   const server::ClockPtr clock_;
   std::atomic_bool is_bootstrapped_{false};
-  std::unordered_map<std::string, uint64> max_seen_lease_epoch_ GUARDED_BY(mutex_);
+  // Separate from mutex_, so that the per-op lease epoch checks on the YSQL read, write and commit
+  // paths take only a shared lock.  Nothing under mutex_ reads the map.
+  mutable std::shared_mutex max_seen_lease_epoch_mutex_;
+  std::unordered_map<std::string, uint64> max_seen_lease_epoch_
+      GUARDED_BY(max_seen_lease_epoch_mutex_);
   std::unordered_set<std::string> txns_in_progress_ GUARDED_BY(mutex_);
   // This map tracks acquire requests by transaction/subtxn_id their
   // corresponding (max) deadline, so that we can launch a clean up task to
@@ -870,6 +905,11 @@ bool TSLocalLockManager::IsShutdownInProgress() const {
   return !impl_->CheckShutdown().ok();
 }
 
+Status TSLocalLockManager::CheckRequestorLeaseEpoch(
+    const std::string& uuid, uint64_t lease_epoch) const {
+  return impl_->CheckRequestorLeaseEpoch(uuid, lease_epoch);
+}
+
 void TSLocalLockManager::DumpLocksToHtml(std::ostream& out) {
   return impl_->DumpLocksToHtml(out);
 }
@@ -914,6 +954,11 @@ std::unordered_map<docdb::ObjectLockPrefix, docdb::LockState>
 
 TabletId TSLocalLockManager::TEST_GetStatusTabletForTxn(TransactionId txn) const {
   return impl_->TEST_GetStatusTabletForTxn(txn);
+}
+
+std::optional<CoarseTimePoint> TSLocalLockManager::TEST_MaxDeadlineForTxn(
+    const TransactionId& txn_id, std::optional<SubTransactionId> subtxn_id) {
+  return impl_->MaxDeadlineForTxn(txn_id, subtxn_id);
 }
 
 void TSLocalLockManager::TrackDeadlineForGlobalAcquire(

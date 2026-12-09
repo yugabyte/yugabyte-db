@@ -23,6 +23,8 @@
 #include "yb/dockv/value_packing_v2.h"
 #include "yb/dockv/value_type.h"
 
+#include "yb/gutil/endian.h"
+
 #include "yb/util/fast_varint.h"
 #include "yb/util/format.h"
 #include "yb/util/status_format.h"
@@ -47,9 +49,15 @@ constexpr const size_t kEncodedVectorIdSize = kEncodedVectorIdValueSize + 1;
 
 constexpr const char kDocVectorMetaValueFormatVersion = 0x01;
 
-// Version of the vector payload format, see DocVectorIndexPayload.
-// 1 - ybctid only.
-constexpr const char kDocVectorIndexPayloadFormatVersion = 0x01;
+// Flags in the first byte of the vector payload, see DocVectorIndexPayload.
+constexpr uint8_t kDocVectorIndexPayloadYbctid = 0x01;
+constexpr uint8_t kDocVectorIndexPayloadTenantPrefix = 0x02;
+constexpr uint8_t kDocVectorIndexPayloadWriteTime = 0x04;
+// The hybrid time and the write id of the write time, see DocVectorIndexPayload.
+constexpr size_t kEncodedWriteTimeSize = sizeof(uint64_t) + sizeof(IntraTxnWriteId);
+constexpr uint8_t kDocVectorIndexPayloadKnownFlags =
+    kDocVectorIndexPayloadYbctid | kDocVectorIndexPayloadTenantPrefix |
+    kDocVectorIndexPayloadWriteTime;
 
 // kVectorIndexMetadata (1 byte) + format version (1 byte).
 constexpr const size_t kEncodedDocVectorMetaValueHeaderSize =
@@ -64,6 +72,22 @@ char* GrowAtLeast(std::string* buffer, size_t size) {
 
 char* GrowAtLeast(ValueBuffer* buffer, size_t size) {
   return buffer->GrowByAtLeast(size);
+}
+
+// Consumes the flags and the ybctid, which goes first in the payload, see DocVectorIndexPayload.
+Result<Slice> ConsumeDocVectorIndexPayloadYbctid(Slice* payload, uint8_t* flags) {
+  const auto original_payload = *payload;
+  *flags = payload->empty() ? 0 : payload->consume_byte();
+  SCHECK(
+      *flags & kDocVectorIndexPayloadYbctid, Corruption,
+      Format("Unsupported vector payload format: $0", original_payload.ToDebugHexString()));
+  auto size = VERIFY_RESULT(FastDecodeUnsignedVarInt(payload));
+  SCHECK_LE(
+      size, payload->size(), Corruption,
+      Format("Broken vector payload: $0", original_payload.ToDebugHexString()));
+  auto ybctid = payload->Prefix(size);
+  payload->remove_prefix(size);
+  return ybctid;
 }
 
 } // namespace
@@ -384,25 +408,65 @@ KeyBytes DocVectorMetaValue(Slice table_key_prefix, Slice ybctid, ColumnId colum
   return key;
 }
 
-ValueBuffer DocVectorIndexPayload(Slice ybctid) {
+ValueBuffer DocVectorIndexPayload(
+    Slice ybctid, size_t tenant_prefix_size, DocHybridTime write_time) {
   DCHECK(!ybctid.empty());
+  DCHECK_LE(tenant_prefix_size, ybctid.size());
   char header[1 + kMaxVarIntBufferSize];
-  header[0] = kDocVectorIndexPayloadFormatVersion;
+  header[0] = kDocVectorIndexPayloadYbctid |
+              (tenant_prefix_size ? kDocVectorIndexPayloadTenantPrefix : 0) |
+              (write_time.is_valid() ? kDocVectorIndexPayloadWriteTime : 0);
   auto header_size = 1 + FastEncodeUnsignedVarInt(ybctid.size(), header + 1);
   ValueBuffer result;
   result.Assign(Slice(header, header_size), ybctid);
+  if (tenant_prefix_size) {
+    FastAppendUnsignedVarInt(tenant_prefix_size, &result);
+  }
+  if (write_time.is_valid()) {
+    char encoded_write_time[kEncodedWriteTimeSize];
+    BigEndian::Store64(encoded_write_time, write_time.hybrid_time().ToUint64());
+    BigEndian::Store32(encoded_write_time + sizeof(uint64_t), write_time.write_id());
+    result.Append(Slice(encoded_write_time, sizeof(encoded_write_time)));
+  }
+  return result;
+}
+
+Result<DocVectorIndexPayloadContent> DecodeDocVectorIndexPayload(Slice payload) {
+  const auto original_payload = payload;
+  uint8_t flags = 0;
+  DocVectorIndexPayloadContent result {
+    .ybctid = VERIFY_RESULT(ConsumeDocVectorIndexPayloadYbctid(&payload, &flags)),
+    .tenant = Slice(),
+    .write_time = DocHybridTime::kInvalid,
+  };
+  SCHECK_EQ(
+      flags & ~kDocVectorIndexPayloadKnownFlags, 0, Corruption,
+      Format("Unknown vector payload flags: $0", original_payload.ToDebugHexString()));
+  if (flags & kDocVectorIndexPayloadTenantPrefix) {
+    auto tenant_prefix_size = VERIFY_RESULT(FastDecodeUnsignedVarInt(&payload));
+    SCHECK_LE(
+        tenant_prefix_size, result.ybctid.size(), Corruption,
+        Format("Broken vector payload tenant: $0", original_payload.ToDebugHexString()));
+    result.tenant = result.ybctid.Prefix(tenant_prefix_size);
+  }
+  if (flags & kDocVectorIndexPayloadWriteTime) {
+    SCHECK_GE(
+        payload.size(), kEncodedWriteTimeSize, Corruption,
+        Format("Broken vector payload write time: $0", original_payload.ToDebugHexString()));
+    result.write_time = DocHybridTime(
+        HybridTime(BigEndian::Load64(payload.data())),
+        BigEndian::Load32(payload.data() + sizeof(uint64_t)));
+    payload.remove_prefix(kEncodedWriteTimeSize);
+  }
+  SCHECK(
+      payload.empty(), Corruption,
+      Format("Extra data in vector payload: $0", original_payload.ToDebugHexString()));
   return result;
 }
 
 Result<Slice> DocVectorIndexPayloadYbctid(Slice payload) {
-  SCHECK(
-      payload.TryConsumeByte(kDocVectorIndexPayloadFormatVersion), Corruption,
-      Format("Unsupported vector payload format: $0", payload.ToDebugHexString()));
-  auto size = VERIFY_RESULT(FastDecodeUnsignedVarInt(&payload));
-  SCHECK_LE(
-      size, payload.size(), Corruption,
-      Format("Broken vector payload: $0", payload.ToDebugHexString()));
-  return payload.Prefix(size);
+  uint8_t flags = 0;
+  return ConsumeDocVectorIndexPayloadYbctid(&payload, &flags);
 }
 
 } // namespace yb::dockv

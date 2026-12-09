@@ -13,12 +13,12 @@ top_builddir = ../../../..
 include $(top_builddir)/src/Makefile.global
 
 OBJS = \
-	yb_agg_pushdown.o \
 	yb_merge_scan.o \
 	ybplan.o \
 	\
 	appendinfo.o \
 	clauses.o \
+	extendplan.o \
 	inherit.o \
 	joininfo.o \
 	orclauses.o \

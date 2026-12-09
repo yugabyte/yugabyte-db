@@ -48,7 +48,6 @@ create type index_plan_rows as (
     "Storage Index Filter" text,
     "Storage Filter" text,
     "Filter" text,
-    "Partial Aggregate" bool,
     "Actual Loops" float8,
     "Plan Rows" float8,
     "Total Cost" float8,
@@ -123,6 +122,35 @@ alter statistics ce_rc_b_e_mod100 set statistics 10000;
 
 analyze ce.r;
 analyze ce.rC;
+
+-- Dependent columns: s = k % 5, so a value of k implies its s.  With the
+-- dependency statistics, "k = .. and s = .." is estimated as the condition on
+-- k alone; without them the two selectivities are multiplied.  v is as wide
+-- as ce.r's.  The colocated table's secondary index is named rc*, by which
+-- check_roundtrip_estimates takes an index as colocated.
+create table ce.rd (
+    pk int,
+    k int,
+    s int,
+    v char(666),
+    primary key (pk asc)
+) with (colocation = off);
+create index nonconcurrently rd_k_idx on ce.rd (k asc) include (s);
+
+insert into ce.rd
+    select i, i % 10, i % 5, lpad(sha512(('x'||i)::bytea)::bpchar, 666, '#')
+    from generate_series(1, 12345) i;
+
+create table ce.rdC (like ce.rd, primary key (pk asc))
+    with (colocation = on);
+create index nonconcurrently rcd_k_idx on ce.rdC (k asc) include (s);
+insert into ce.rdC select * from ce.rd;
+
+create statistics ce_rd_k_s (dependencies) on k, s from ce.rd;
+create statistics ce_rdc_k_s (dependencies) on k, s from ce.rdC;
+
+analyze ce.rd;
+analyze ce.rdC;
 
 
 -- Schema "sn": seeknext_estimate-style tables.
@@ -257,11 +285,6 @@ insert into explain_query_options values (false);
 -- planner attributes that bundled work to the table side; we move
 -- act_index into act_table for that case (act_table + act_index invariant).
 --
--- A scan under a pushed-down aggregate ("Partial Aggregate") returns one
--- partial-aggregate row per read op (one per request here: each scan reads
--- one tablet), so the same est == act invariant applies with the request
--- count in place of the row pagination.
---
 -- This view is parallel-aware: it derives per-scan planned/actual loop
 -- counts from the enclosing Gather via parallel_context and exposes
 -- "Actual Workers"/"Went Parallel".  For serial plans there is no Gather,
@@ -370,7 +393,6 @@ select
     "Storage Index Filter",
     "Storage Filter",
     "Filter",
-    coalesce("Partial Aggregate", false) "Partial Aggregate",
     est_table "Estimated Table Roundtrips",
     est_index "Estimated Index Roundtrips",
     act_table "Storage Table Read Requests",
@@ -445,7 +467,6 @@ from (
         "Storage Index Filter",
         "Storage Filter",
         "Filter",
-        "Partial Aggregate",
         est_table,
         est_index,
         act_table,

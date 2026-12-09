@@ -7,6 +7,7 @@ import static com.yugabyte.yw.common.ModelFactory.createUniverse;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -14,6 +15,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -23,6 +25,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.net.HostAndPort;
+import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.NodeManager;
@@ -39,6 +42,7 @@ import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.Arrays;
 import java.util.Collections;
@@ -307,6 +311,75 @@ public class StartNodeInUniverseTest extends CommissionerBaseTest {
     assertStartNodeSequence(subTasksByPosition, false);
   }
 
+  // PLAT-23125: a node can lose its master while stopped, so start node rewrites its collector
+  // config for its current roles.
+  @Test
+  public void testStartNodeRewritesOtelCollectorWhenMetricsExportEnabled() {
+    assertEquals(Map.of("host-n1", false), startNodeWithMetricsExport(false /* startMaster */));
+  }
+
+  // The master start refreshes the node, so the later refresh for a lost master must not run
+  // again (PLAT-23125).
+  @Test
+  public void testStartNodeWithMasterStartRewritesOtelCollectorOnce() {
+    assertEquals(Map.of("host-n1", false), startNodeWithMetricsExport(true /* startMaster */));
+  }
+
+  // A dedicated tserver node never runs a master, so its start must not rewrite the collector.
+  @Test
+  public void testStartDedicatedTserverNodeSkipsOtelCollectorRewrite() {
+    assertEquals(Map.of(), startNodeWithMetricsExport(false, true /* dedicatedTserver */));
+  }
+
+  private Map<String, Boolean> startNodeWithMetricsExport(boolean startMaster) {
+    return startNodeWithMetricsExport(startMaster, false /* dedicatedTserver */);
+  }
+
+  // Returns ignoreErrors of each ManageOtelCollector subtask, by node name.
+  private Map<String, Boolean> startNodeWithMetricsExport(
+      boolean startMaster, boolean dedicatedTserver) {
+    Universe current = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    if (startMaster) {
+      current =
+          Universe.saveDetails(
+              current.getUniverseUUID(),
+              u -> u.getUniverseDetails().nodeDetailsSet.forEach(n -> n.isMaster = false));
+    }
+    setMasters(current, "host-n2");
+    if (startMaster) {
+      setExpectedMasters(current, "host-n1", "host-n2");
+    }
+    if (dedicatedTserver) {
+      Universe.saveDetails(
+          current.getUniverseUUID(),
+          u -> u.getNode("host-n1").dedicatedTo = UniverseTaskBase.ServerType.TSERVER);
+    }
+    Universe universe = enableMetricsExport(defaultUniverse.getUniverseUUID());
+    NodeTaskParams taskParams = new NodeTaskParams();
+    taskParams.setUniverseUUID(universe.getUniverseUUID());
+    TaskInfo taskInfo = submitTask(taskParams, "host-n1");
+    assertEquals(
+        taskInfo.getErrorMessage()
+            + taskInfo.getSubTasks().stream()
+                .filter(t -> t.getTaskState() == TaskInfo.State.Failure)
+                .map(t -> t.getTaskType() + ": " + t.getErrorMessage())
+                .collect(Collectors.toList()),
+        TaskInfo.State.Success,
+        taskInfo.getTaskState());
+    List<TaskInfo> refreshes =
+        taskInfo.getSubTasks().stream()
+            .filter(t -> t.getTaskType() == TaskType.ManageOtelCollector)
+            .collect(Collectors.toList());
+    if (!refreshes.isEmpty()) {
+      assertOtelRewritesRunLast(taskInfo);
+    }
+    return refreshes.stream()
+        .collect(
+            Collectors.toMap(
+                t -> t.getTaskParams().get("nodeName").asText(),
+                t -> t.getTaskParams().get("ignoreErrors").asBoolean()));
+  }
+
   @Test
   public void testStartNodeWithUnderReplicatedMaster_WithoutReadOnlyCluster_NodeFromPrimary() {
     Universe universe = defaultUniverse;
@@ -331,6 +404,37 @@ public class StartNodeInUniverseTest extends CommissionerBaseTest {
         subTasks.stream().collect(Collectors.groupingBy(TaskInfo::getPosition));
     assertEquals(WITH_MASTER_UNDER_REPLICATED.size(), subTasksByPosition.size());
     assertStartNodeSequence(subTasksByPosition, true);
+  }
+
+  @Test
+  public void testStartDedicatedMasterNodeIsNotLoadBalancerTarget() {
+    // PLAT-23221: a master-only node must not be registered with the load balancer.
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> {
+          Cluster primary = u.getUniverseDetails().getPrimaryCluster();
+          ApiUtils.configureDedicatedMasterFields(primary.userIntent);
+          primary.userIntent.enableLB = true;
+          primary.placementInfo.azStream().forEach(az -> az.lbName = "lb1");
+          for (NodeDetails node : u.getUniverseDetails().nodeDetailsSet) {
+            boolean dedicatedMaster = node.nodeName.equals("host-n1");
+            node.dedicatedTo = dedicatedMaster ? ServerType.MASTER : ServerType.TSERVER;
+            node.isMaster = false;
+            node.isTserver = !dedicatedMaster;
+          }
+        });
+    // Set one master atleast for master addresses to be populated.
+    Universe universe = setMasters(defaultUniverse, "host-n2");
+    setExpectedMasters(universe, "host-n1", "host-n2");
+    NodeTaskParams taskParams = new NodeTaskParams();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    TaskInfo taskInfo = submitTask(taskParams, "host-n1");
+    assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.ManageLoadBalancerGroup));
+    verify(cloudAPI, never()).manageNodeGroup(any(), any(), any(), any(), any(), any());
   }
 
   @Test
@@ -446,6 +550,76 @@ public class StartNodeInUniverseTest extends CommissionerBaseTest {
         isMasterStart ? WITH_MASTER_UNDER_REPLICATED.size() : START_NODE_TASK_SEQUENCE.size(),
         subTasksByPosition.size());
     assertStartNodeSequence(subTasksByPosition, isMasterStart);
+  }
+
+  @Test
+  @Parameters({"true", "false"})
+  public void testStartNodeWithUnderReplicatedMaster_WithPartitions(boolean inDefaultPartition) {
+    AvailabilityZone defaultAz = AvailabilityZone.getByCode(defaultProvider, "az-1");
+    Region otherRegion = Region.create(defaultProvider, "region-2", "Region 2", "yb-image-1");
+    AvailabilityZone otherAz =
+        AvailabilityZone.createOrThrow(otherRegion, "az-2", "AZ 2", "subnet-2");
+    AvailabilityZone nodeAz = inDefaultPartition ? defaultAz : otherAz;
+
+    Universe universe =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              for (NodeDetails node : u.getUniverseDetails().nodeDetailsSet) {
+                node.isMaster = false;
+              }
+              NodeDetails node = u.getNode("host-n1");
+              node.azUuid = nodeAz.getUuid();
+              node.cloudInfo.az = nodeAz.getCode();
+              node.cloudInfo.region = nodeAz.getRegion().getCode();
+              Cluster cluster = u.getUniverseDetails().getPrimaryCluster();
+              cluster.setPartitions(
+                  ImmutableList.of(
+                      createPartition("Default", true, region, defaultAz),
+                      createPartition("Other", false, otherRegion, otherAz)));
+            });
+    // Set one master atleast for master addresses to be populated.
+    universe = setMasters(universe, "host-n2");
+    setExpectedMasters(universe, "host-n1", "host-n2");
+    NodeTaskParams taskParams = new NodeTaskParams();
+    taskParams.setUniverseUUID(universe.getUniverseUUID());
+    TaskInfo taskInfo = submitTask(taskParams, "host-n1");
+    assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+    verify(mockNodeManager, times(inDefaultPartition ? 2 : 1)).nodeCommand(any(), any());
+    Map<Integer, List<TaskInfo>> subTasksByPosition =
+        taskInfo.getSubTasks().stream().collect(Collectors.groupingBy(TaskInfo::getPosition));
+    assertEquals(
+        inDefaultPartition ? WITH_MASTER_UNDER_REPLICATED.size() : START_NODE_TASK_SEQUENCE.size(),
+        subTasksByPosition.size());
+    assertStartNodeSequence(subTasksByPosition, inDefaultPartition);
+  }
+
+  private UniverseDefinitionTaskParams.PartitionInfo createPartition(
+      String name, boolean isDefault, Region partitionRegion, AvailabilityZone az) {
+    PlacementInfo.PlacementAZ placementAZ = new PlacementInfo.PlacementAZ();
+    placementAZ.uuid = az.getUuid();
+    placementAZ.name = az.getName();
+    placementAZ.replicationFactor = 1;
+    placementAZ.numNodesInAZ = 1;
+    PlacementInfo.PlacementRegion placementRegion = new PlacementInfo.PlacementRegion();
+    placementRegion.uuid = partitionRegion.getUuid();
+    placementRegion.code = partitionRegion.getCode();
+    placementRegion.name = partitionRegion.getName();
+    placementRegion.azList.add(placementAZ);
+    PlacementInfo.PlacementCloud placementCloud = new PlacementInfo.PlacementCloud();
+    placementCloud.uuid = defaultProvider.getUuid();
+    placementCloud.code = defaultProvider.getCode();
+    placementCloud.regionList.add(placementRegion);
+    PlacementInfo placementInfo = new PlacementInfo();
+    placementInfo.cloudList.add(placementCloud);
+
+    UniverseDefinitionTaskParams.PartitionInfo partition =
+        new UniverseDefinitionTaskParams.PartitionInfo();
+    partition.setName(name);
+    partition.setDefaultPartition(isDefault);
+    partition.setReplicationFactor(1);
+    partition.setPlacement(placementInfo);
+    return partition;
   }
 
   private void setExpectedMasters(Universe universe, String... names) {

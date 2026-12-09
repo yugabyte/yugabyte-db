@@ -463,11 +463,8 @@ public class TestTablespaceProperties extends BaseTablespaceTest {
       stmt.execute(String.format("ALTER INDEX %s SET TABLESPACE %s", nonColocatedIndex, ts1.name));
     }
 
-    // Wait for load balancer to run.
-    waitForLoadBalancer();
-
-    verifyTablePlacement(nonColocatedTable, ts1);
-    verifyTablePlacement(nonColocatedIndex, ts1);
+    waitForTablePlacement(nonColocatedTable, ts1);
+    waitForTablePlacement(nonColocatedIndex, ts1);
   }
 
   @Test
@@ -529,11 +526,8 @@ public class TestTablespaceProperties extends BaseTablespaceTest {
       stmt.execute(String.format("ALTER TABLE %s SET TABLESPACE %s", tables[i], ts2.name));
       stmt.execute(String.format("ALTER INDEX %s SET TABLESPACE %s", indexes[i], ts2.name));
       }
-      // Wait for load balancer to run.
-      waitForLoadBalancer();
-
-      verifyTablePlacement(tables[i], ts2);
-      verifyTablePlacement(indexes[i], ts2);
+      waitForTablePlacement(tables[i], ts2);
+      waitForTablePlacement(indexes[i], ts2);
     }
   }
 
@@ -609,12 +603,16 @@ public class TestTablespaceProperties extends BaseTablespaceTest {
       assertTrue(false);
     }
 
-    waitForLoadBalancer(expectedTServers);
-
+    // Each placement change below is awaited by polling for the expected placement, not with
+    // waitForLoadBalancer(): the load balancer can go active and idle before
+    // waitForLoadBalancerActive() polls.
     for (final String table : tablesWithDefaultPlacement) {
-      verifyPlacementForReadReplica(table);
+      waitForAssertion(() -> verifyPlacementForReadReplica(table));
     }
 
+    // The default tables moving shows the balancer saw the new config. Waiting for idle (not
+    // active) bounds its current run before checking that custom tables gained no read replicas.
+    assertTrue(miniCluster.getClient().waitForLoadBalancerIdle(MASTER_LOAD_BALANCER_WAIT_TIME_MS));
     verifyPlacement(tablesWithCustomPlacement, customTablespace);
 
     try (Statement alterStatement = connection.createStatement()) {
@@ -623,27 +621,27 @@ public class TestTablespaceProperties extends BaseTablespaceTest {
           tablespaceName, new Tablespace(
               "read_replica_tablespace", Collections.singletonList(1)).toJson()));
     }
-    waitForLoadBalancer(expectedTServers);
     List<String> customTablesWithoutTransactionTable = tablesWithCustomPlacement.stream()
         .filter(table -> !table.contains("transaction"))
         .collect(Collectors.toList());
     for (final String table : customTablesWithoutTransactionTable) {
-      verifyPlacementForReadReplica(table, customTablespace.numReplicas, 1);
+      waitForAssertion(
+          () -> verifyPlacementForReadReplica(table, customTablespace.numReplicas, 1));
     }
 
     try (Statement alterStatement = connection.createStatement()) {
       alterStatement.execute(String.format(
           "ALTER TABLESPACE %s RESET (read_replica_placement)", tablespaceName));
     }
-    waitForLoadBalancer(expectedTServers);
-    verifyPlacement(tablesWithCustomPlacement, customTablespace);
+    for (final String table : tablesWithCustomPlacement) {
+      waitForTablePlacement(table, customTablespace);
+    }
 
     // Alter tables with custom tablespaces to move to pg_default.
     List<String> movedTables = moveCreatedTestDataToDefaultTablespace("read_replica");
 
-    waitForLoadBalancer();
     for (final String table : movedTables) {
-      verifyPlacementForReadReplica(table);
+      waitForAssertion(() -> verifyPlacementForReadReplica(table));
     }
   }
 
@@ -716,10 +714,9 @@ public class TestTablespaceProperties extends BaseTablespaceTest {
 
     // Verify placement.
     LOG.info("Verifying whether tablet replicas were placed correctly after alter");
-    waitForLoadBalancer();
-    verifyTablePlacement(tableName, customTablespace);
-    verifyTablePlacement(indexName, customTablespace);
-    verifyTablePlacement(matViewName, customTablespace);
+    waitForTablePlacement(tableName, customTablespace);
+    waitForTablePlacement(indexName, customTablespace);
+    waitForTablePlacement(matViewName, customTablespace);
 
     // Refresh materialized view.
     try (Statement setupStatement = connection.createStatement()) {
@@ -861,11 +858,9 @@ public class TestTablespaceProperties extends BaseTablespaceTest {
       stmt.execute(String.format("ALTER INDEX %s_idx_p2 SET TABLESPACE %s", table, ts3.name));
     }
 
-    waitForLoadBalancer();
-
     LOG.info("Verifying whether tablet replicas were moved to the new tablespace");
-    verifyTablePlacement("geo_partition_test_table_p2", ts3);
-    verifyTablePlacement("geo_partition_test_table_idx_p2", ts3);
+    waitForTablePlacement("geo_partition_test_table_p2", ts3);
+    waitForTablePlacement("geo_partition_test_table_idx_p2", ts3);
 
     // Verify that the tablets for the other partition were not moved.
     verifyTablePlacement("geo_partition_test_table_p1", ts1);
@@ -946,10 +941,7 @@ public class TestTablespaceProperties extends BaseTablespaceTest {
           String.format("ALTER TABLE %s SET TABLESPACE %s", testTable, tablespaceName));
     }
 
-    // Wait for loadbalancer to run.
-    waitForLoadBalancer();
-
     LOG.info("Verifying whether tablet replicas were moved to the new tablespace");
-    verifyTablePlacement(testTable, customTablespace);
+    waitForTablePlacement(testTable, customTablespace);
   }
 }

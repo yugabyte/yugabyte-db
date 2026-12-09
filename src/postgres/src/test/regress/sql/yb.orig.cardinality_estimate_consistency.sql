@@ -5,6 +5,7 @@ set client_min_messages to warning;
 
 analyze r;
 analyze s;
+analyze rd;
 
 set yb_enable_cbo = on;
 set yb_enable_bitmapscan = on;
@@ -106,7 +107,25 @@ insert into queries values
 
     (DEFAULT, $$select distinct a from r where a <= 500 and a % 100 <= 33$$),
 
-    (DEFAULT, $$select distinct a from r where a <= 500 and a % 100 <= 33 and non_pushable(a) <= 500$$)
+    (DEFAULT, $$select distinct a from r where a <= 500 and a % 100 <= 33 and non_pushable(a) <= 500$$),
+
+    -- k = 5 implies s = 0 (rd_k_s).  The Index Scan and the Bitmap Index Scan
+    -- should both estimate the rows of the condition on k alone.
+    (DEFAULT, $$/*+ IndexScan(rd) */
+        select pk from rd where k = 5 and s = 0$$),
+
+    (DEFAULT, $$/*+ BitmapScan(rd) */
+        select pk from rd where k = 5 and s = 0$$),
+
+    -- In each query both inputs of the BitmapOr are scans of one index, and
+    -- the OR clause uses only the key column of that index.  Each Bitmap Index
+    -- Scan should estimate the rows of its index condition, 500 and 2346
+    -- (#39584).
+    (DEFAULT, $$/*+ BitmapScan(r) */
+        select pk from r where pk <= 500 or pk > 9999$$),
+
+    (DEFAULT, $$/*+ BitmapScan(r) */
+        select pk from r where b <= 500 or b > 9999$$)
 ;
 
 drop type if exists index_plan_rows cascade;
@@ -241,122 +260,10 @@ from
 where abs(p."Plan Rows" - round(s."Plan Rows" / d.divisor)) > 1
 order by qid, nid;
 
--- Pushed-down aggregates (#20955): the scan returns one partial-aggregate
--- row per read op (one per request here: each scan reads one tablet), so
--- its row estimate is the request count, not the filtered row count the
--- same scan has without the aggregate.  A local filter keeps the aggregate
--- on the PG side, and then the scan's estimate is its plain counterpart's.
--- EXPLAIN ANALYZE supplies the request counts.
-drop function if exists explain_analyze_query_json;
-
-create function explain_analyze_query_json(query_sql text)
-returns table (explain_line json)
-language plpgsql as
-$$
-begin
-  return query execute
-    'explain (format json, analyze, dist, summary off) ' || query_sql;
-end;
-$$;
-
--- Serial, as the baseline above: yb_enable_cbo = on dynamically raises
--- yb_parallel_range_rows.
-set yb_parallel_range_rows = 0;
-
-create temp table agg_queries (qid int, plain_qid int, query text);
-
--- plain_qid: the query in "queries" with the same scan and no aggregate.
-insert into agg_queries values
-    (101, 1, $$select count(*) from r where pk <= 500$$),
-
-    (102, 2, $$select count(*) from r where pk <= 500 and pk % 100 <= 33$$),
-
-    (103, 3, $$select count(*) from r
-        where pk <= 500 and pk % 100 <= 33 and non_pushable(pk) <= 500$$),
-
-    -- a is not in i_r_b: Index Scan
-    (104, 4, $$select sum(a) from r where b <= 500$$),
-
-    (105, 5, $$select sum(a) from r where b <= 500 and b % 100 <= 33$$),
-
-    (106, 6, $$select sum(a) from r
-        where b <= 500 and b % 100 <= 33 and non_pushable(b) <= 500$$),
-
-    -- Index Only Scan
-    (107, 7, $$select count(*) from r where b <= 500$$),
-
-    (108, 8, $$select count(*) from r where b <= 500 and b % 100 <= 33$$),
-
-    (109, 9, $$select count(*) from r
-        where b <= 500 and b % 100 <= 33 and non_pushable(b) <= 500$$),
-
-    (113, 13, $$/*+ BitmapScan(r) */
-        select count(*) from r where pk <= 500$$),
-
-    (115, 15, $$/*+ BitmapScan(r) */
-        select count(*) from r
-        where pk <= 500 and pk % 100 <= 33 and non_pushable(pk) <= 500$$),
-
-    -- The Subquery Scan of a UNION ALL member that emits fewer columns than
-    -- its subquery stays in the plan, so the aggregate is not pushed down
-    -- and the scan keeps its plain estimate.
-    (116, 1, $$select count(*) from
-        ((select pk, a from r where pk <= 500)
-         union all (select pk, a from r where false)) u$$)
-;
-
--- The scan under the aggregate, and the same scan in its plain counterpart.
--- The request count is the table side when it has requests, else the index
--- side (Index Only Scan).
-create temp view agg_scan_estimates as
-select
-    q.qid,
-    pln->>'Node Type' "Node Type",
-    pln->>'Index Name' "Index Name",
-    coalesce((pln->>'Partial Aggregate')::bool, false) pushed,
-    (pln->>'Plan Rows')::float8 plan_rows,
-    (pln->>'Actual Rows')::float8 actual_rows,
-    coalesce(nullif((pln->>'Storage Table Read Requests')::float8, 0),
-             (pln->>'Storage Index Read Requests')::float8) requests,
-    (plain->>'Plan Rows')::float8 plain_rows
-from
-  agg_queries q
-  join queries p on p.qid = q.plain_qid,
-  lateral explain_analyze_query_json(q.query) js,
-  lateral jsonb_path_query(
-    js.explain_line::jsonb,
-    'strict $.** ? (@."Node Type" like_regex "^(Seq|Index.*|YB.*) Scan$")'
-  ) pln,
-  lateral explain_query_json(p.query) pjs,
-  lateral jsonb_path_query(
-    pjs.explain_line::jsonb,
-    'strict $.** ? (@."Node Type" like_regex "^(Seq|Index.*|YB.*) Scan$")'
-  ) plain;
-
--- Scan shapes and the pushdown decision.
-select qid, "Node Type", "Index Name", pushed
-from agg_scan_estimates
-order by qid;
-
--- Pushed down: Plan Rows = Actual Rows = requests (one row per request).
--- Not pushed down: Plan Rows = the plain counterpart's.  Expect no rows;
--- a missing request count is a mismatch, not a pass.
-select qid, "Node Type", pushed, plan_rows, actual_rows, requests, plain_rows
-from agg_scan_estimates
-where case when pushed
-           then plan_rows is distinct from actual_rows
-                or plan_rows is distinct from requests
-           else plan_rows is distinct from plain_rows end
-order by qid;
-
-reset yb_parallel_range_rows;
 
 drop view index_scan_estimates;
 drop table serial_scan_estimates;
 drop table parallel_scan_estimates;
-drop view agg_scan_estimates;
-drop table agg_queries;
-drop function explain_analyze_query_json;
 drop function non_pushable cascade;
 drop type index_plan_rows cascade;
 drop table queries;
@@ -376,3 +283,70 @@ from
 
 explain (costs off)
 /*+ Leading((s r)) NestLoop(s r) BitmapScan(r) Set(yb_bnl_batch_size 1) */select * from r, s where (a = x or b <= 300) and a + b >= y;
+
+--
+-- extended statistics in Bitmap Table Scan.
+-- k = 5 implies s = 0 and t = 0 (rd_k_s, rd_k_t), so the scans using i_rd_k
+-- should have the Estimated Nexts and the Estimated Table Roundtrips of
+-- k = 5 alone, with a Filter as well.  With the partial index i_rd_k_part,
+-- the Estimated Nexts should be the rows of the Bitmap Index Scan, and a
+-- Storage Filter on t should not change the estimates.
+--
+drop function if exists explain_analyze_debug_json cascade;
+drop function if exists non_pushable cascade;
+
+create function explain_analyze_debug_json(query_sql text)
+returns table (explain_line json)
+language plpgsql as
+$$
+begin
+  return query execute
+    'EXPLAIN (ANALYZE, DIST, DEBUG, FORMAT json) ' || query_sql;
+end;
+$$;
+
+create function non_pushable(v int)
+returns int
+language plpgsql immutable as
+$$
+begin
+    return v;
+end;
+$$;
+
+-- EXPLAIN prints the estimates only with DEBUG.
+set yb_explain_hide_non_deterministic_fields = off;
+
+-- With these limits the Estimated Table Roundtrips follow the rows that the
+-- scan returns, not only the rows that it fetches.
+set yb_fetch_row_limit = 0;
+set yb_fetch_size_limit = '1kB';
+
+select
+  q.cond,
+  bts->'Plans'->0->'Index Name' bmis_index,
+  bts->'Plans'->0->'Storage Index Filter' bmis_filter,
+  bts->'Storage Filter' bmts_filter,
+  bts->'Filter' bmts_local_filter,
+  bts->'Plans'->0->'Plan Rows' bmis_rows,
+  bts->'Estimated Nexts' est_nexts,
+  bts->'Estimated Table Roundtrips' est_table_roundtrips
+from
+  (values
+    (1, 'i_rd_k', 'k = 5'),
+    (2, 'i_rd_k', 'k = 5 and s = 0'),
+    (3, 'i_rd_k', 'k = 5 and t = 0'),
+    (4, 'i_rd_k', 'k = 5 and t = 0 and non_pushable(pk) > 0'),
+    (5, 'i_rd_k_part', 'k = 5 and pk <= 6000'),
+    (6, 'i_rd_k_part', 'k = 5 and pk <= 6000 and t = 0')) q(n, idx, cond),
+  lateral explain_analyze_debug_json(
+    '/*+ BitmapScan(rd ' || q.idx || ') */ select pk from rd where ' || q.cond) js,
+  lateral to_json(js.explain_line->0->'Plan') bts
+order by q.n;
+
+reset yb_fetch_size_limit;
+reset yb_fetch_row_limit;
+reset yb_explain_hide_non_deterministic_fields;
+
+drop function explain_analyze_debug_json;
+drop function non_pushable;

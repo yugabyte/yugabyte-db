@@ -1,50 +1,36 @@
 ---
-title: Legacy manual on-premises node provisioning
-headerTitle: Legacy provisioning
-linkTitle: Legacy provisioning
-description: How to provision on-premises provider nodes using legacy manual method.
-headContent: Prepare a VM for deploying universes on-premises
+title: Prepare on-premises nodes yourself
+headerTitle: Prepare on-premises nodes yourself
+linkTitle: Legacy Manual
+description: Prepare on-premises nodes by hand when you do not give YugabyteDB Anywhere SSH access and do not use the provisioning script.
+headContent: Prepare a VM yourself, without SSH access for YugabyteDB Anywhere and without the provisioning script
 menu:
   v2025.2_yugabyte-platform:
     identifier: software-on-prem-4-manual
     parent: software-on-prem
-    weight: 10
+    weight: 30
 type: docs
 ---
 
-{{< warning title="Legacy provisioning deprecated" >}}
-Fully manual provisioning is deprecated. For new nodes, use the [node agent script](../software-on-prem/#run-the-provisioning-script). Existing universes provisioned this way continue to work, and you can upgrade YugabyteDB Anywhere to v2025.2 and later without moving them. For more information, refer to [Prepare to upgrade](../../../upgrade/prepare-to-upgrade/).
-{{< /warning >}}
+{{< note title="For operators using their own automation" >}}
+YugabyteDB Anywhere has no SSH access to these nodes, the same access model as [automatic provisioning without privileged access](../software-on-prem/). On that path, `node-agent-provision.sh` prepares the node. Use the following procedure when you prepare the node with your own automation and will not run that script.
 
-<ul class="nav nav-tabs-alt nav-tabs-yb">
-  <li>
-    <a href="../software-on-prem-legacy/" class="nav-link">
-      How to Choose
-    </a>
-  </li>
+(This provisioning method was formerly called legacy fully manual provisioning.)
 
-  <li>
-    <a href="../software-on-prem-auto/" class="nav-link">
-      <i class="fa-regular fa-wand-magic-sparkles"></i>
-      Automatic
-    </a>
-  </li>
+Use this path only when you already automate node preparation. Otherwise, for a provider without SSH access, use automatic provisioning without privileged access. To move an existing hand-prepared universe onto the script, re-run [node-agent-provision.sh](../software-on-prem/#run-the-provisioning-script) on each node.
 
-  <li>
-    <a href="../software-on-prem-manual/" class="nav-link active">
-      <i class="icon-shell" aria-hidden="true"></i>
-      Fully manual
-    </a>
-  </li>
-</ul>
+You can upgrade YugabyteDB Anywhere without changing manually provisioned universes. Refer to [Prepare to upgrade](../../../upgrade/prepare-to-upgrade/).
+{{< /note >}}
 
-In this mode, you manually install each prerequisite software component. Use this mode if you disallow SSH login to a root-privileged user at setup time and instead have a local sudo-privileged user with CLI access to the VM.
+You install each prerequisite on the VM. You need a local user with sudo. YugabyteDB Anywhere never signs in.
 
-Your responsibility now (to meet prerequisites) is to provide a VM with the following pre-installed:
+Provide a VM with the following pre-installed:
 
-- [Supported Linux OS](../#linux-os) with an SSH-enabled, root-privileged user. YugabyteDB Anywhere (YBA) uses this user to automatically perform additional Linux configuration, such as creating the `yugabyte` user, updating the file descriptor settings via ulimits, and so on.
+- [Supported Linux OS](../#linux-os)
 - [Additional software](../#additional-software)
 - [Additional software for airgapped](../#additional-software-for-airgapped-deployment)
+
+In the provider, leave **SSH Key Pairs** empty and turn **Manually Provision Nodes** on.
 
 | Save for later | To configure |
 | :--- | :--- |
@@ -184,14 +170,14 @@ Physical nodes (or cloud instances) are installed with a standard AlmaLinux 8 se
     *                -       msgqueue        819200
     *                -       stack           8192
     *                -       cpu             unlimited
-    *                -       nproc           12000
+    *                -       nproc           64000
     *                -       locks           unlimited
     ```
 
 1. Modify the following line in the `/etc/security/limits.d/20-nproc.conf` file:
 
     ```text
-    *          soft    nproc     12000
+    *          soft    nproc     64000
     ```
 
 1. Execute the following to tune kernel settings:
@@ -215,6 +201,28 @@ Physical nodes (or cloud instances) are installed with a standard AlmaLinux 8 se
         ```sh
         sysctl vm.max_map_count
         ```
+
+    1. Configure the parameter `vm.overcommit_memory` as follows:
+
+        ```sh
+        sudo sysctl -w vm.overcommit_memory=1
+        sudo bash -c 'sysctl vm.overcommit_memory=1 >> /etc/sysctl.conf'
+        ```
+
+        With `1`, the kernel doesn't refuse memory requests based on its estimate of free memory. If a node runs out of memory, the Linux OOM killer handles it.
+
+        {{< warning title="ARM nodes that use 64 KiB memory pages" >}}
+Setting `vm.overcommit_memory=1` is especially important on ARM (aarch64) nodes whose Linux kernel uses 64 KiB memory pages and is older than version 5.2. With the default setting (`0`), these kernels can refuse a memory request while about 8% of the node's memory is still free or in the page cache, and the YugabyteDB process that made the request stops. This happens because, with transparent hugepages enabled, a kernel that uses 64 KiB pages keeps a much larger memory reserve.
+
+This applies to:
+
+- Red Hat Enterprise Linux 8 for ARM and distributions based on it, including AlmaLinux 8, Rocky Linux 8, CentOS Stream 8, and Oracle Linux 8 with the Red Hat Compatible Kernel. Their ARM kernel always uses 64 KiB pages.
+- Any other kernel older than 5.2 that was built with 64 KiB pages.
+
+Kernels 5.2 and later don't refuse requests this way, even with 64 KiB pages. This includes the optional `kernel-64k` kernel for Red Hat Enterprise Linux 9 and distributions based on it, the Unbreakable Enterprise Kernel Release 6 for ARM, and Ubuntu's `-64k` kernels.
+
+To check a node, run `getconf PAGESIZE`, which prints `65536` on a kernel that uses 64 KiB pages, and `uname -r`, which prints the kernel version.
+        {{< /warning >}}
 
 1. Perform the following to prepare and mount the data volume (separate partition for database data):
 
@@ -400,7 +408,7 @@ You can install systemd-specific database service unit files, as follows:
     # ulimit
     LimitCORE=infinity
     LimitNOFILE=1048576
-    LimitNPROC=12000
+    LimitNPROC=64000
 
     [Install]
     WantedBy=default.target
@@ -438,7 +446,7 @@ You can install systemd-specific database service unit files, as follows:
     # ulimit
     LimitCORE=infinity
     LimitNOFILE=1048576
-    LimitNPROC=12000
+    LimitNPROC=64000
 
     [Install]
     WantedBy=default.target
@@ -521,7 +529,7 @@ You can install systemd-specific database service unit files, as follows:
     # ulimit
     LimitCORE=infinity
     LimitNOFILE=1048576
-    LimitNPROC=12000
+    LimitNPROC=64000
 
     [Install]
     WantedBy=default.target
@@ -617,9 +625,9 @@ You must reboot the system for these two settings to take effect.
 
 The YugabyteDB Anywhere node agent is used to manage communication between YugabyteDB Anywhere and the node. When node agent is installed, YugabyteDB Anywhere no longer requires SSH or sudo access to nodes. For more information, refer to [Node agent](/stable/faq/yugabyte-platform/#node-agent) FAQ.
 
-(For legacy automatic and legacy assisted manual provisioning, node agents are installed onto instances automatically when adding instances.)
+(For privileged access, and for assisted manual provisioning, node agent is installed when you add the instance.)
 
-Use the following procedure to install node agent for fully manual provisioning.
+Use the following procedure to install node agent when you prepare the node yourself.
 
 To install the node agent manually, as the `yugabyte` user, do the following:
 

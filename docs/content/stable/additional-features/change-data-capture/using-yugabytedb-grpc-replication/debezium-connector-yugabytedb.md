@@ -24,6 +24,18 @@ The YugabyteDB gRPC Connector is based on the Debezium Connector, and captures r
 
 ## Connector compatibility
 
+The YugabyteDB gRPC connector is published as a Kafka Connect plugin. Download the JAR and read the release notes on the [CDC connector releases](/stable/releases/cdc-connector/grpc/) page.
+
+When installing the connector for the first time, always use the latest stable release, whatever version of YugabyteDB you have. Generally, after it's installed, you don't need to change it when you upgrade YugabyteDB, as long as you stay on the same major version (such as v2026.1).
+
+Note the following exceptions:
+
+- YugabyteDB v2026.1.1.0 and later require connector version [dz.1.9.5.yb.grpc.2026.1.1](/stable/releases/cdc-connector/grpc/#dz.1.9.5.yb.grpc.2026.1.1) or later, including when you upgrade from an earlier v2026.1 release.
+
+  Starting with YugabyteDB v2026.1.1.0, every gRPC CDC stream carries a replication slot name and the `yb_grpc` plugin name in its metadata. Streams created before the upgrade are backfilled automatically with an auto-generated slot name of the form `grpc_<stream_id>`. Connector versions `dz.1.9.5.yb.grpc.2026.1` and earlier do not recognize this metadata and fail to start against such clusters, including for pre-existing streams.
+
+- YugabyteDB v2024.2 requires connector version `dz.1.9.5.yb.grpc.2024.2.3` or later.
+
 Starting with YugabyteDB v2024.1, connector versions follow this scheme:
 
 ```output
@@ -42,19 +54,11 @@ Release tags carry a leading `v`. For example, version `dz.1.9.5.yb.grpc.2025.2`
 
 Starting with `dz.1.9.5.yb.grpc.2026.1.2.0.1`, the YugabyteDB part is the full four-part release and the trailing number is the connector patch for that database version. For example, `dz.1.9.5.yb.grpc.2026.1.2.0.2` is connector patch 2 for YugabyteDB v2026.1.2.0.
 
-The connector is *backward compatible only*; a connector release supports the YugabyteDB version it was built for, and all earlier releases, but *not newer releases* (forward compatibility is not supported). For example, connector release `dz.1.9.5.yb.grpc.2025.2.3` supports YugabyteDB v2025.2.3.0 and earlier, but not v2026.1.0.0 or later.
+Apart from the exceptions above, a connector release supports every YugabyteDB release in the release series it was built for, and all earlier releases, but *not later release series*. For example, connector release `dz.1.9.5.yb.grpc.2026.1.2.0.2` supports YugabyteDB v2025.2 and earlier, and every v2026.1 release (including those after v2026.1.2.0), but not v2026.2 or later.
 
 Also, if a connector release for a particular version is not available, then it is recommended to use the latest released connector.
 
-{{<tags/feature/ea idea="2809">}}Starting with connector version [`dz.1.9.5.yb.grpc.2026.1.2.0.2`](https://github.com/yugabyte/debezium-connector-yugabytedb/releases/tag/vdz.1.9.5.yb.grpc.2026.1.2.0.2), the gRPC connector supports Kafka Connect 3.9 and Kafka Connect 4.x (4.0 and later). Earlier connector releases cannot run on a Kafka Connect 4.x worker because they bundled Kafka's own classes. For other Kafka Connect versions, you can rely on Kafka's backward-compatibility guarantees. These Kafka Connect version updates currently apply _only_ to the gRPC connector.
-
-{{< warning title="YugabyteDB v2026.1.2.0 and later" >}}
-
-Starting with YugabyteDB v2026.1.2.0, every gRPC CDC stream carries a replication slot name and the `yb_grpc` plugin name in its metadata. Streams created before the upgrade are backfilled automatically with an auto-generated slot name of the form `grpc_<stream_id>`. Connector versions `dz.1.9.5.yb.grpc.2026.1.1` and earlier do not recognize this metadata and fail to start against such clusters, including for pre-existing streams.
-
-If your universe is on YugabyteDB v2026.1.2.0 or later, use connector version [dz.1.9.5.yb.grpc.2026.1.2](https://github.com/yugabyte/debezium-connector-yugabytedb/releases/tag/vdz.1.9.5.yb.grpc.2026.1.2) or later.
-
-{{< /warning >}}
+{{<tags/feature/ea idea="2809">}}Starting with connector version [dz.1.9.5.yb.grpc.2026.1.2.0.2](/stable/releases/cdc-connector/grpc/#dz.1.9.5.yb.grpc.2026.1.2.0.2), the gRPC connector supports Kafka Connect 3.9 and Kafka Connect 4.x (4.0 and later). Earlier connector releases cannot run on a Kafka Connect 4.x worker because they bundled Kafka's own classes. For other Kafka Connect versions, you can rely on Kafka's backward-compatibility guarantees. These Kafka Connect version updates currently apply _only_ to the gRPC connector.
 
 {{< note title="Connector Class Name" >}}
 
@@ -967,7 +971,7 @@ For example, the connector is lagging behind in streaming the changes. In this c
 
 ## Deployment
 
-To deploy a Debezium connector, you install the YugabyteDB gRPC Connector archive, configure the connector, and start the connector by adding its configuration to Kafka Connect. For complete steps, follow the guide to [running the Debezium connector in YugabyteDB](/stable/integrations/cdc/debezium/).
+To deploy a Debezium connector, you install the YugabyteDB gRPC connector JAR, configure the connector, and start the connector by adding its configuration to Kafka Connect. For complete steps, follow the guide to [running the Debezium connector in YugabyteDB](/stable/integrations/cdc/debezium/).
 
 ### Connector configuration example
 
@@ -1305,12 +1309,12 @@ The connector publishes metadata that can be used to distinguish transaction bou
 
 ### Prerequisites
 
-* Create the Stream ID should in the EXPLICIT checkpointing mode. For more information, see [yb-admin create\_change\_data_stream](../../../../admin/yb-admin#create-change-data-stream).
+* Create the Stream ID should in the EXPLICIT checkpointing mode. For more information, see [yb-admin create\_change\_data_stream](../../../../admin/yb-admin/#create-change-data-stream).
 * You should always run the connector with a single task, that is, `tasks.max` should always be set to 1.
 
 ### Known limitations
 
-* Transactional ordering is currently not supported with schema evolution. See issue [18476](https://github.com/yugabyte/yugabyte-db/issues/18476).
+* Transactional ordering is currently not supported with schema evolution. See {{<issue 18476>}}.
 
 ## Monitoring
 

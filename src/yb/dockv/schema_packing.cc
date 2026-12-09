@@ -884,6 +884,12 @@ Result<const SchemaPacking&> SchemaPackingStorage::GetPacking(Slice* packed_row)
   return GetPacking(narrow_cast<SchemaVersion>(version));
 }
 
+void SchemaPackingStorage::AddPacking(SchemaVersion version, const SchemaPacking& packing) {
+  if (version_to_schema_packing_.emplace(version, packing).second) {
+    UpdateMaxSchemaVersionIfNecessary(version);
+  }
+}
+
 void SchemaPackingStorage::AddSchema(SchemaVersion version, const Schema& schema) {
   AddSchema(table_type_, version, schema, &version_to_schema_packing_);
   UpdateMaxSchemaVersionIfNecessary(version);
@@ -1071,6 +1077,18 @@ const uint8_t* PackedRowDecoderV1::GetEnd(ColumnId column_id) {
     return nullptr;
   }
   return FetchValue(index)->end();
+}
+
+PackedRowDecoderVariant MakePackedRowDecoder(
+    PackedRowVersion version, std::reference_wrapper<const SchemaPacking> packing,
+    const uint8_t* data) {
+  switch (version) {
+    case PackedRowVersion::kV1:
+      return PackedRowDecoderV1(packing, data);
+    case PackedRowVersion::kV2:
+      return PackedRowDecoderV2(packing, data);
+  }
+  FATAL_INVALID_ENUM_VALUE(PackedRowVersion, version);
 }
 
 PackedRowDecoderV2::PackedRowDecoderV2(

@@ -367,6 +367,15 @@ public class ProviderConfKeys extends RuntimeConfigKeysModule {
               + " the provider scope.",
           ConfDataType.StringType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> skipTmpDirGflagConsistencyCheck =
+      new ConfKeyInfo<>(
+          "yb.filepaths.skip_tmp_dir_gflag_consistency_check",
+          ScopeType.PROVIDER,
+          "Skip tmp_dir gflag consistency check",
+          "When true, skips the on-prem create-universe precheck that requires provider"
+              + " remoteTmpDirectory to match master/tserver tmp_dir gflags.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Duration> operationStatusPollingInterval =
       new ConfKeyInfo<>(
           "yb.gcp.operations.status_polling_interval",
@@ -637,6 +646,16 @@ public class ProviderConfKeys extends RuntimeConfigKeysModule {
               + " purposes",
           ConfDataType.StringType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Boolean> allowYnpManagedProviderEdit =
+      new ConfKeyInfo<>(
+          "yb.provider.allow_ynp_managed_provider_edit",
+          ScopeType.PROVIDER,
+          "Allow Editing YNP Managed Provider",
+          "Allow users to change the configuration of an on-prem provider created by YNP. Use only"
+              + " as a workaround when YNP cannot apply a needed change, because changes made here"
+              + " are not applied to the nodes that are already provisioned.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Boolean> nodeAgentUseUniverseCertificatesOnInstall =
       new ConfKeyInfo<>(
           "yb.node_agent.use_universe_certificates_on_install",
@@ -645,6 +664,17 @@ public class ProviderConfKeys extends RuntimeConfigKeysModule {
           "Use universe certificates in new node agent installation instead of the default"
               + " certificates. Existing node agents will not be affected until they are"
               + " reinstalled during tasks like OS Image Upgrade, Reprovisioning node etc",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> storeInstanceTypeDiskLimits =
+      new ConfKeyInfo<>(
+          "yb.provider.store_instance_type_disk_limits",
+          ScopeType.PROVIDER,
+          "Store Disk Limits of Instance Types",
+          "Store the baseline disk IOPS and throughput of each instance type. They are looked up"
+              + " when instance types are refreshed, and again on universe creation for types that"
+              + " have none. On AWS and Azure this makes extra cloud API calls, which can slow down"
+              + " refresh and universe creation. GCP makes no API calls.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
 }

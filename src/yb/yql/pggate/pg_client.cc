@@ -1002,9 +1002,25 @@ class PgClient::Impl : public BigDataFetcher {
     return ResponseStatus(resp);
   }
 
+  Result<tserver::PgRestartTransactionForRetryResponsePB> RestartTransactionForRetry(
+      tserver::PgPerformOptionsPB* options,
+      tserver::PgRestartTransactionForRetryRequestPB::Kind kind) {
+    tserver::PgRestartTransactionForRetryRequestPB req;
+    req.set_session_id(session_id_);
+    options->Swap(req.mutable_options());
+    req.set_kind(kind);
+
+    tserver::PgRestartTransactionForRetryResponsePB resp;
+    RETURN_NOT_OK(DoSyncRPC(&PgClientServiceProxy::RestartTransactionForRetry,
+        req, resp, PggateRPC::kRestartTransactionForRetry));
+    RETURN_NOT_OK(ResponseStatus(resp));
+    return resp;
+  }
+
   Status InsertSequenceTuple(int64_t db_oid,
                              int64_t seq_oid,
                              uint64_t ysql_catalog_version,
+                             bool using_table_locks_globally,
                              int64_t last_val,
                              bool is_called) {
     tserver::PgInsertSequenceTupleRequestPB req;
@@ -1013,6 +1029,7 @@ class PgClient::Impl : public BigDataFetcher {
     req.set_db_oid(db_oid);
     req.set_seq_oid(seq_oid);
     req.set_ysql_db_catalog_version(ysql_catalog_version);
+    req.set_using_table_locks_globally(using_table_locks_globally);
     req.set_last_val(last_val);
     req.set_is_called(is_called);
 
@@ -1026,6 +1043,7 @@ class PgClient::Impl : public BigDataFetcher {
   Result<bool> UpdateSequenceTuple(int64_t db_oid,
                                    int64_t seq_oid,
                                    uint64_t ysql_catalog_version,
+                                   bool using_table_locks_globally,
                                    int64_t last_val,
                                    bool is_called,
                                    std::optional<int64_t> expected_last_val,
@@ -1036,6 +1054,7 @@ class PgClient::Impl : public BigDataFetcher {
     req.set_db_oid(db_oid);
     req.set_seq_oid(seq_oid);
     req.set_ysql_db_catalog_version(ysql_catalog_version);
+    req.set_using_table_locks_globally(using_table_locks_globally);
     req.set_last_val(last_val);
     req.set_is_called(is_called);
     if (expected_last_val && expected_is_called) {
@@ -1055,6 +1074,7 @@ class PgClient::Impl : public BigDataFetcher {
   Result<std::pair<int64_t, int64_t>> FetchSequenceTuple(int64_t db_oid,
                                                          int64_t seq_oid,
                                                          uint64_t ysql_catalog_version,
+                                                         bool using_table_locks_globally,
                                                          uint32_t fetch_count,
                                                          int64_t inc_by,
                                                          int64_t min_value,
@@ -1066,6 +1086,7 @@ class PgClient::Impl : public BigDataFetcher {
     req.set_db_oid(db_oid);
     req.set_seq_oid(seq_oid);
     req.set_ysql_db_catalog_version(ysql_catalog_version);
+    req.set_using_table_locks_globally(using_table_locks_globally);
     req.set_fetch_count(fetch_count);
     req.set_inc_by(inc_by);
     req.set_min_value(min_value);
@@ -1082,7 +1103,7 @@ class PgClient::Impl : public BigDataFetcher {
 
   Result<std::pair<int64_t, bool>> ReadSequenceTuple(
       int64_t db_oid, int64_t seq_oid, std::optional<uint64_t> ysql_catalog_version,
-      std::optional<uint64_t> read_time) {
+      bool using_table_locks_globally, std::optional<uint64_t> read_time) {
     tserver::PgReadSequenceTupleRequestPB req;
     req.set_session_id(session_id_);
     req.set_db_oid(db_oid);
@@ -1090,6 +1111,7 @@ class PgClient::Impl : public BigDataFetcher {
     if (ysql_catalog_version) {
       req.set_ysql_db_catalog_version(*ysql_catalog_version);
     }
+    req.set_using_table_locks_globally(using_table_locks_globally);
 
     if (read_time) {
       req.set_read_time(*read_time);
@@ -1241,6 +1263,10 @@ class PgClient::Impl : public BigDataFetcher {
     auto method = [](auto* proxy, const auto& req, auto* resp, auto* controller, auto callback) {
       proxy->AcquireObjectLockAsync(req, resp, controller, std::move(callback));
     };
+    // The backend stays blocked until the lock is granted. Report it as waiting on the TServer,
+    // which breaks the wait down further (ObjectLock_WaitInQueue / ObjectLock_WaitOnMaster).
+    auto watcher = wait_event_watcher_(
+        ash::WaitStateCode::kWaitingOnTServer, PggateRPC::kAcquireObjectLock, 0 /* aux */);
     return VERIFY_RESULT(
         PrepareAndSend<AcquireObjectLockData>(method, req, &object_locks_arena_).Get()).status;
   }
@@ -1263,6 +1289,13 @@ class PgClient::Impl : public BigDataFetcher {
   bool TryReleaseAllObjectLocksInSharedMemory() {
     if (auto lock_shared = GetObjectLockSharedState()) {
       return (*lock_shared)->UnlockAll();
+    }
+    return false;
+  }
+
+  bool IsObjectLockSharedStateEnabled() {
+    if (auto lock_shared = GetObjectLockSharedState()) {
+      return (*lock_shared)->IsEnabled();
     }
     return false;
   }
@@ -1426,6 +1459,16 @@ class PgClient::Impl : public BigDataFetcher {
 
     RETURN_NOT_OK(DoSyncRPC(&PgClientServiceProxy::BackfillIndex,
         *req, resp, PggateRPC::kBackfillIndex, deadline));
+    return ResponseStatus(resp);
+  }
+
+  Status StartTableBackfill(
+      tserver::PgStartTableBackfillRequestPB* req, CoarseTimePoint deadline) {
+    tserver::PgStartTableBackfillResponsePB resp;
+    req->set_session_id(session_id_);
+
+    RETURN_NOT_OK(DoSyncRPC(&PgClientServiceProxy::StartTableBackfill,
+        *req, resp, PggateRPC::kStartTableBackfill, deadline));
     return ResponseStatus(resp);
   }
 
@@ -2330,6 +2373,11 @@ Status PgClient::BackfillIndex(
   return impl_->BackfillIndex(req, deadline);
 }
 
+Status PgClient::StartTableBackfill(
+    tserver::PgStartTableBackfillRequestPB* req, CoarseTimePoint deadline) {
+  return impl_->StartTableBackfill(req, deadline);
+}
+
 Status PgClient::GetIndexBackfillProgress(
     const std::vector<PgObjectId>& index_ids,
     uint64_t* num_rows_read_from_table,
@@ -2362,6 +2410,12 @@ Status PgClient::RollbackToSubTransaction(
   return impl_->RollbackToSubTransaction(id, options);
 }
 
+Result<tserver::PgRestartTransactionForRetryResponsePB> PgClient::RestartTransactionForRetry(
+    tserver::PgPerformOptionsPB* options,
+    tserver::PgRestartTransactionForRetryRequestPB::Kind kind) {
+  return impl_->RestartTransactionForRetry(options, kind);
+}
+
 Status PgClient::ValidatePlacement(tserver::PgValidatePlacementRequestPB* req) {
   return impl_->ValidatePlacement(req);
 }
@@ -2379,42 +2433,45 @@ Result<client::TableSizeInfo> PgClient::GetTableDiskSizeByYbTableId(
 Status PgClient::InsertSequenceTuple(int64_t db_oid,
                                      int64_t seq_oid,
                                      uint64_t ysql_catalog_version,
+                                     bool using_table_locks_globally,
                                      int64_t last_val,
                                      bool is_called) {
   return impl_->InsertSequenceTuple(
-      db_oid, seq_oid, ysql_catalog_version, last_val, is_called);
+      db_oid, seq_oid, ysql_catalog_version, using_table_locks_globally, last_val, is_called);
 }
 
 Result<bool> PgClient::UpdateSequenceTuple(int64_t db_oid,
                                            int64_t seq_oid,
                                            uint64_t ysql_catalog_version,
+                                           bool using_table_locks_globally,
                                            int64_t last_val,
                                            bool is_called,
                                            std::optional<int64_t> expected_last_val,
                                            std::optional<bool> expected_is_called) {
   return impl_->UpdateSequenceTuple(
-      db_oid, seq_oid, ysql_catalog_version, last_val, is_called,
+      db_oid, seq_oid, ysql_catalog_version, using_table_locks_globally, last_val, is_called,
       expected_last_val, expected_is_called);
 }
 
 Result<std::pair<int64_t, int64_t>> PgClient::FetchSequenceTuple(int64_t db_oid,
                                                                  int64_t seq_oid,
                                                                  uint64_t ysql_catalog_version,
+                                                                 bool using_table_locks_globally,
                                                                  uint32_t fetch_count,
                                                                  int64_t inc_by,
                                                                  int64_t min_value,
                                                                  int64_t max_value,
                                                                  bool cycle) {
   return impl_->FetchSequenceTuple(
-      db_oid, seq_oid, ysql_catalog_version, fetch_count, inc_by,
+      db_oid, seq_oid, ysql_catalog_version, using_table_locks_globally, fetch_count, inc_by,
       min_value, max_value, cycle);
 }
 
 Result<std::pair<int64_t, bool>> PgClient::ReadSequenceTuple(
     int64_t db_oid, int64_t seq_oid, std::optional<uint64_t> ysql_catalog_version,
-    std::optional<uint64_t> read_time) {
+    bool using_table_locks_globally, std::optional<uint64_t> read_time) {
   return impl_->ReadSequenceTuple(
-      db_oid, seq_oid, ysql_catalog_version, read_time);
+      db_oid, seq_oid, ysql_catalog_version, using_table_locks_globally, read_time);
 }
 
 Status PgClient::DeleteSequenceTuple(int64_t db_oid, int64_t seq_oid) {
@@ -2438,6 +2495,10 @@ bool PgClient::TryAcquireObjectLockInSharedMemory(
 
 bool PgClient::TryReleaseAllObjectLocksInSharedMemory() {
   return impl_->TryReleaseAllObjectLocksInSharedMemory();
+}
+
+bool PgClient::IsObjectLockSharedStateEnabled() {
+  return impl_->IsObjectLockSharedStateEnabled();
 }
 
 Status PgClient::AcquireObjectLock(

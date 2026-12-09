@@ -19,7 +19,8 @@ export const TourStep = {
   BeforeProceed: 7,
   WhatChanged: 8,
   WhatNewPlacement: 9,
-  WhereMoved: 10
+  WhereMoved: 10,
+  MonitoringMoved: 11
 } as const;
 
 export type TourStepBit = typeof TourStep[keyof typeof TourStep];

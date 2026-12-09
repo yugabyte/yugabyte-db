@@ -444,6 +444,16 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "Disable Slow queries command logging in the Yugabyte Anywhere Logs",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Boolean> paActiveTableMetricsEnabled =
+      new ConfKeyInfo<>(
+          "yb.pa.active_table_metrics.enabled",
+          ScopeType.UNIVERSE,
+          "Perf Advisor Collector active table metrics",
+          "Have Perf Advisor Collector push the universe's most active and largest tables to its"
+              + " TServers, so Prometheus scrapes that opt into filtering keep table-level metrics"
+              + " only for those tables",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Boolean> perfAdvisorEnabled =
       new ConfKeyInfo<>(
           "yb.perf_advisor.enabled",
@@ -623,7 +633,7 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           ScopeType.UNIVERSE,
           "Skip TLS Cert Validation",
           "Used to skip certificates validation for the configure phase."
-              + "Possible values - ALL, HOSTNAME, NONE",
+              + "Possible values - ALL, HOSTNAME, REQUIRE_SAN, NONE",
           ConfDataType.SkipCertValdationEnum,
           ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Boolean> deleteOrphanSnapshotOnStartup =
@@ -647,9 +657,9 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "yb.node_exporter.tls.enabled",
           ScopeType.UNIVERSE,
           "Enable TLS on Node Exporter",
-          "Serve node_exporter over HTTPS on universes with node-to-node encryption once every"
-              + " node runs the user-level node_exporter unit. Read whenever YBA decides the"
-              + " exporter's scheme for the universe.",
+          "Serve node_exporter over HTTPS on universes with node-to-node encryption: on VMs once"
+              + " every node runs the user-level node_exporter unit, on Kubernetes through the"
+              + " node_exporter sidecar.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Long> helmTimeoutSecs =
@@ -1656,6 +1666,26 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
               + " uncapped.",
           ConfDataType.IntegerType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> otelCollectorFastDisable =
+      new ConfKeyInfo<>(
+          "yb.universe.otel_collector_fast_disable",
+          ScopeType.UNIVERSE,
+          "Fast disable of OpenTelemetry Collector",
+          "On a universe with the OpenTelemetry Collector installed: if true, turning off all"
+              + " telemetry export stops the collector without reinstalling its package. If false,"
+              + " YBA runs the full collector install on every node to stop it.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Boolean> otelCollectorStopRootUnit =
+      new ConfKeyInfo<>(
+          "yb.universe.otel_collector_stop_root_unit",
+          ScopeType.UNIVERSE,
+          "Stop root-level OpenTelemetry Collector unit",
+          "If true, node agent stops and disables a root-level otel-collector unit that runs the"
+              + " YBA collector, on each collector install or disable. If false, node agent does"
+              + " not touch the root-level unit.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<String> masterLogsAdditionalDropPatterns =
       new ConfKeyInfo<>(
           "yb.universe.telemetry.master_logs_additional_drop_patterns",
@@ -1815,6 +1845,15 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
               + " operations",
           ConfDataType.IntegerType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Duration> k8sWaitForPodTimeout =
+      new ConfKeyInfo<>(
+          "yb.kubernetes.wait_for_pod_timeout",
+          ScopeType.UNIVERSE,
+          "Kubernetes pod ready timeout",
+          "How long a Kubernetes upgrade or edit waits for a restarted pod to become ready"
+              + " before failing the task",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Boolean> revertToPreRolesBehaviour =
       new ConfKeyInfo<>(
           "ybc.revert_to_pre_roles_behaviour",
@@ -1847,6 +1886,17 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "Threshold of memory percent for non-yba processes",
           ConfDataType.IntegerType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Integer> healthPostgresPssCollectionIntervalSecs =
+      new ConfKeyInfo<>(
+          "yb.health_checks.postgres_pss_collection_interval_secs",
+          ScopeType.UNIVERSE,
+          "Minimum interval between postgres PSS collections",
+          "Minimum interval in seconds between postgres PSS collections by the health check. PSS"
+              + " is read from smaps_rollup for every postgres backend, which is costly on nodes"
+              + " with many connections. Runs that happen sooner skip PSS and report the last"
+              + " collected values. 0 collects PSS on every run, -1 never collects it.",
+          ConfDataType.IntegerType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Boolean> enableBackupsDuringDDL =
       new ConfKeyInfo<>(
           "yb.backup.enable_backups_during_ddl",
@@ -2053,5 +2103,25 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "Node Agent Server Wait Timeout",
           "Timeout for waiting for node agent server to be ready",
           ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> k8sNodeExporterEnabled =
+      new ConfKeyInfo<>(
+          "yb.kubernetes.node_exporter.enabled",
+          ScopeType.UNIVERSE,
+          "Enable the node_exporter sidecar on Kubernetes universes",
+          "Run a node_exporter sidecar in every Kubernetes pod for disk and network metrics."
+              + " Pods change at their next Helm operation, for example a Kubernetes overrides"
+              + " edit",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> allowOldGeoPartitionedConversion =
+      new ConfKeyInfo<>(
+          "yb.universe.allow_old_geo_partitioned_conversion",
+          ScopeType.UNIVERSE,
+          "Allow converting old geo-partitioned universes to plain universes",
+          "When true, the v2 edit universe API accepts a single partition for the primary cluster"
+              + " of a universe that is geo-partitioned through a default region, converting it to"
+              + " a plain universe. Edits with two or more partitions are always allowed.",
+          ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
 }

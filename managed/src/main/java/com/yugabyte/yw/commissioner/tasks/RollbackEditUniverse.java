@@ -3,6 +3,7 @@
 package com.yugabyte.yw.commissioner.tasks;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.google.common.annotations.VisibleForTesting;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.CanRollback;
@@ -10,8 +11,12 @@ import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.common.utils.ManagedLoadBalancerUtil;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
+import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.ManagedLoadBalancer;
+import com.yugabyte.yw.models.helpers.ManagedLoadBalancerState;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import java.util.HashMap;
@@ -20,7 +25,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 
@@ -146,15 +153,18 @@ public class RollbackEditUniverse extends EditUniverseTaskBase {
           universe.getUniverseUUID(),
           nodesToDestroy.size());
       if (!nodesToDestroy.isEmpty()) {
+        Universe lockedUniverse = universe;
         createSetNodeStateTasks(nodesToDestroy, NodeDetails.NodeState.Terminating)
             .setSubTaskGroupType(SubTaskGroupType.RemovingUnusedServers);
         createDestroyServerTasks(
                 universe,
                 nodesToDestroy,
-                node -> true /* isForceDelete */,
+                forceDestroyOnlyOnOnprem(universe),
                 true /* deleteNode */,
                 true /* deleteRootVolumes */,
-                true /* skipDestroyPrecheck */)
+                true /* skipDestroyPrecheck */,
+                false /* skipUpdateNodeState */,
+                node -> getDestroyUserIntent(lockedUniverse, node))
             .setSubTaskGroupType(SubTaskGroupType.RemovingUnusedServers);
       }
 
@@ -172,12 +182,21 @@ public class RollbackEditUniverse extends EditUniverseTaskBase {
 
       // Delete before restore: the restore drops the state of load balancers that the failed edit
       // created, for example for a new region.
+      ManagedLoadBalancerState lbState =
+          universe.getUniverseDetails().getManagedLoadBalancerState();
       List<ManagedLoadBalancer> plannedLbs =
           before.clusters.stream()
-              .flatMap(c -> ManagedLoadBalancerUtil.planLoadBalancers(c).stream())
+              .flatMap(c -> ManagedLoadBalancerUtil.planLoadBalancers(c, lbState).stream())
               .collect(Collectors.toList());
+      // A removed read replica's load balancer, whose forced delete failed, is the next edit's to
+      // retry, with errors ignored, so it can't block a rollback.
+      Set<UUID> clusterUuids =
+          before.clusters.stream().map(c -> c.uuid).collect(Collectors.toSet());
       createDeleteManagedLoadBalancerTasks(
-          lb -> plannedLbs.stream().noneMatch(lb::matches), false /* ignoreErrors */);
+          lb ->
+              clusterUuids.contains(lb.getClusterUuid())
+                  && plannedLbs.stream().noneMatch(lb::matches),
+          false /* ignoreErrors */);
 
       // Force-release before restore: DeleteCapacityReservation reads current details; restore
       // would drop failed-edit CapacityReservationState while cloud reservations may remain.
@@ -209,6 +228,33 @@ public class RollbackEditUniverse extends EditUniverseTaskBase {
       }
     }
     log.info("Finished {} task.", getName());
+  }
+
+  /**
+   * Intent for destroying an added node. The stored intent is used when it knows the node's
+   * provider. An edit that adds a provider and fails before {@code UpdateUniverseIntent} leaves the
+   * stored intent without that provider's specification, so the destroy would fail to find its
+   * access key and SSH user. The edit's target intent has it.
+   */
+  private UserIntent getDestroyUserIntent(Universe universe, NodeDetails node) {
+    Cluster stored = universe.getCluster(node.placementUuid);
+    Cluster targetCluster = target == null ? null : target.getClusterByUuid(node.placementUuid);
+    UUID providerUuid =
+        node.azUuid == null
+            ? null
+            : AvailabilityZone.maybeGet(node.azUuid)
+                .map(az -> az.getProvider().getUuid())
+                .orElse(null);
+    return chooseDestroyUserIntent(
+        stored == null ? null : stored.userIntent,
+        targetCluster == null ? null : targetCluster.userIntent,
+        providerUuid);
+  }
+
+  @VisibleForTesting
+  static UserIntent chooseDestroyUserIntent(
+      @Nullable UserIntent stored, @Nullable UserIntent target, @Nullable UUID providerUuid) {
+    return chooseUserIntentForProvider(stored, target, providerUuid);
   }
 
   /**

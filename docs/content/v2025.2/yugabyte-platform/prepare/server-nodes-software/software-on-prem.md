@@ -1,18 +1,26 @@
 ---
-title: Requirements for servers for database nodes using on-premises providers
-headerTitle: Automatically provision database nodes for on-premises providers
-linkTitle: On-premises provider
-description: Prepare a VM for deploying universes on-premises.
-headContent: Prepare a VM for deploying universes on-premises
+title: Automatic provisioning without privileged access
+headerTitle: Automatic provisioning without privileged access
+linkTitle: Non-privileged
+description: Prepare on-premises database nodes when YugabyteDB Anywhere has no SSH access.
+headContent: Prepare a VM when YugabyteDB Anywhere has no SSH access to it
 menu:
   v2025.2_yugabyte-platform:
     identifier: software-on-prem
-    parent: server-nodes-software
-    weight: 20
+    parent: on-prem-provisioning
+    weight: 10
 type: docs
 rightNav:
   hideH4: true
 ---
+
+{{< note title="Non-privileged access" >}}
+Use these instructions when YugabyteDB Anywhere has no SSH access to the provider VMs. You don't provide SSH Key Pairs in the provider configuration, and **Manually Provision Nodes** is on.
+
+(This provisioning method was formerly called automatic provisioning with the node agent script.)
+
+On a provider with SSH keys and **Manually Provision Nodes** off, YugabyteDB Anywhere provisions the nodes itself. Run this script only on nodes that will be added to a non-privileged provider. In v2025.2.8.0 and later, the script stops on a privileged provider and leaves it unchanged. See [Automatic provisioning with privileged access](../software-on-prem-auto/).
+{{< /note >}}
 
 When deploying universes using an on-premises provider, YugabyteDB Anywhere relies on you to manually create the VMs for the database nodes and provide these pre-created VMs to YugabyteDB Anywhere.
 
@@ -41,7 +49,7 @@ After you have created the VMs with the operating system and additional software
 1. Modify the configuration file.
 1. Run the provisioning script (as root or via sudo).
 
-These steps prepare the node for use by YugabyteDB Anywhere, including setting ulimits and transparent hugepages. If you have already [installed YugabyteDB Anywhere](../../../install-yugabyte-platform/) and it is running (recommended), the script additionally creates (or updates) an [on-premises provider](../../../configure-yugabyte-platform/on-premises/) with the node already added.
+These steps prepare the node for use by YugabyteDB Anywhere, including setting ulimits and transparent hugepages. If you have already [installed YugabyteDB Anywhere](../../../install-yugabyte-platform/) and it is running (recommended), the script creates an [on-premises provider](../../../configure-yugabyte-platform/on-premises/) with **Manually Provision Nodes** on and adds the node, or adds the node when that option is already on. If **Manually Provision Nodes** is off, the script stops and leaves the provider unchanged.
 
 {{< tip title="Brownfield provisioning (Re-provision existing nodes)" >}}
 
@@ -124,7 +132,7 @@ The following table describes options that are changed for a typical installatio
 | `tmp_directory` | The directory on the node to use for storing temporary files during provisioning. |
 | `is_configure_clockbound` | [ClockBound](https://github.com/aws/clock-bound) improves clock accuracy and reduces read-restart errors in YSQL. ClockBound requires [chrony](https://chrony-project.org/) to be configured. <br/>The provisioning script installs ClockBound as a systemd unit and configures it to communicate with chronyd. <br/>The script also configures the on-premises provider configuration (see the following options) so that universes created using the provider automatically have the [time_source](../../../../reference/configuration/yb-master/#time-source) flag set to `clockbound`. |
 
-Set the following options to have node agent create (or update) the [on-premises provider configuration](../../../configure-yugabyte-platform/on-premises-provider/) where you want to add the node. (YugabyteDB Anywhere must be installed and running.)
+Set the following options so the script can create the [on-premises provider configuration](../../../configure-yugabyte-platform/on-premises-provider/) with **Manually Provision Nodes** on, or add the node when that option is already on. If the option is off, the script stops and leaves the provider unchanged. (YugabyteDB Anywhere must be installed and running.)
 
 | Option | Value |
 | :--- | :--- |
@@ -134,11 +142,11 @@ Set the following options to have node agent create (or update) the [on-premises
 | `node_name` | A name for the node. |
 | `node_external_fqdn` | The fully qualified domain name (FQDN) or IP address of the node, must be accessible from the YugabyteDB Anywhere server. |
 
-Enter the following on-premises provider configuration details. If the provider does not exist, node agent creates it; otherwise, it adds the node instance to the existing provider.
+Enter the following on-premises provider configuration details. If the provider does not exist, node agent creates it with **Manually Provision Nodes** on. If the provider exists and that option is on, node agent adds the node. In v2025.2.8.0 and later, if the option is off, the script stops.
 
 | Option | Value |
 | :--- | :--- |
-| `provider name` | Name for the provider configuration (if new) or of the existing provider where you want to add the node. |
+| `provider name` | Name for the provider configuration (if new), or of the existing provider that already has **Manually Provision Nodes** on. |
 | `region name` | Name of the region where the node is located. For example, `us-west-1`. |
 | `zone name` | Name of the zone where the node is located. For example, `us-west-1a`. |
 | `instance_type name` | Name of the instance type to use. If you are creating a new instance type, provide a name to be used internally to identify the type of VM. For example, for cloud provider VMs, you might name the instance type 'c5.large' for AWS, or 'n1-standard-4' for GCP. |

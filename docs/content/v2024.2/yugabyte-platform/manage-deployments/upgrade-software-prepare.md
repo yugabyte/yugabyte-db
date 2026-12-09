@@ -54,7 +54,7 @@ YugabyteDB Anywhere will attempt to automatically update universes. If it is una
 
 ## Transparent hugepages
 
-Transparent hugepages (THP) should be enabled on nodes for optimal performance. If you have on-premises universes with legacy provisioning where THP are not enabled, you can update THP settings by following the [node patching](../../manage-deployments/upgrade-nodes/) procedure; THP settings are automatically updated in step 3 when re-provisioning the node.
+Transparent hugepages (THP) should be enabled on nodes for optimal performance. If an on-premises universe does not have the required THP settings, follow the boot disk replacement procedure in [node patching](../../manage-deployments/upgrade-nodes/) when the provider has privileged access. THP settings are applied in step 3 when the node is provisioned again. When YugabyteDB Anywhere does not have privileged access, re-run [node-agent-provision.sh](../../prepare/server-nodes-software/software-on-prem/#run-the-provisioning-script).
 
 ## Backups and point-in-time-restore
 
@@ -89,7 +89,7 @@ YBC is used to manage backup and restore, providing faster full backups, and int
 
 - On-premises provider - if you use on-premises providers with manually-provisioned nodes, update your current procedures for manually provisioning instances to accommodate YBC. This includes the following:
 
-  - Set systemd-specific database service unit files (if used). Refer to [Manually provision on-premises nodes](../../prepare/server-nodes-software/software-on-prem-manual/).
+  - Set systemd-specific database service unit files (if used). Refer to [Prepare nodes yourself](../../prepare/server-nodes-software/software-on-prem-manual/).
 
   - After upgrading nodes, manually install YBC on the nodes. Refer to [Upgrade manually-provisioned on-premises universe](../upgrade-software-install/#upgrade-manually-provisioned-on-premises-universe).
 

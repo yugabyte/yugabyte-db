@@ -11,6 +11,7 @@
 // under the License.
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -40,10 +41,12 @@
 #include "yb/gutil/strings/escaping.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/dist_trace.h"
+#include "yb/util/dist_trace_test_util.h"
 #include "yb/util/enums.h"
 #include "yb/util/format.h"
 #include "yb/util/logging_test_util.h"
 #include "yb/util/net/sockaddr.h"
+#include "yb/util/net/socket.h"
 #include "yb/util/random_util.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/status.h"
@@ -58,9 +61,11 @@
 
 DECLARE_string(otel_collector_traces_endpoint);
 DECLARE_string(otel_internal_log_level);
+DECLARE_int32(ysql_yb_otel_log_throttle_interval_secs);
 DECLARE_uint32(otel_batch_max_queue_size);
 DECLARE_uint32(otel_batch_schedule_delay_ms);
 DECLARE_uint32(otel_batch_max_export_batch_size);
+METRIC_DECLARE_counter(handler_latency_yb_master_MasterDdl_ReleaseObjectLocksGlobal);
 
 namespace yb::pgwrapper {
 
@@ -74,30 +79,12 @@ namespace otlp_trace = opentelemetry::proto::trace::v1;
 static constexpr auto kOtelBatchMaxQueueSize = 4096;
 static constexpr auto kOtelBatchMaxExportBatchSize = 512;
 static constexpr auto kOtelBatchScheduleDelayMs = 100;
+// Pinned at cluster start so TestLostMessageLockReleaseNotTraced can compute the acquire deadline.
+static constexpr auto kPgClientExtraTimeoutMs = 2000;
 static const auto kSharedMemoryPerformSpanName =
     tserver::GetSharedMemSpanName(tserver::PgSharedExchangeReqType::PERFORM);
 static const auto kSharedMemoryObjectLockSpanName =
     tserver::GetSharedMemSpanName(tserver::PgSharedExchangeReqType::ACQUIRE_OBJECT_LOCK);
-
-// Sets otel_collector_traces_endpoint for the object's lifetime, keeping g_dist_trace_enabled
-// in sync (google::FlagSaver restores the flag without rerunning its callback).
-class TEST_ScopedSetOtelCollectorEndpoint {
- public:
-  explicit TEST_ScopedSetOtelCollectorEndpoint(const std::string& endpoint)
-      : saved_endpoint_(FLAGS_otel_collector_traces_endpoint) {
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_otel_collector_traces_endpoint) = endpoint;
-    ANNOTATE_UNPROTECTED_WRITE(dist_trace::internal::g_dist_trace_enabled) = !endpoint.empty();
-  }
-
-  ~TEST_ScopedSetOtelCollectorEndpoint() {
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_otel_collector_traces_endpoint) = saved_endpoint_;
-    ANNOTATE_UNPROTECTED_WRITE(dist_trace::internal::g_dist_trace_enabled) =
-        !saved_endpoint_.empty();
-  }
-
- private:
-  std::string saved_endpoint_;
-};
 
 YB_DEFINE_ENUM(QueryExecMode, (kFetch)(kExecute));
 YB_STRONGLY_TYPED_BOOL(IsUtility);
@@ -487,6 +474,32 @@ class OtlpHttpCollector {
       if (span.op_name == span_name) return true;
     }
     return false;
+  }
+
+  // Records the spans of each request, and answers HTTP 503 to requests from this service only.
+  // Webserver sends no other error code.
+  void FailExportsFrom(std::string service_name) EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    failing_service_ = std::move(service_name);
+  }
+
+  size_t CountSpansFromService(std::string_view service_name) const EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    size_t count = 0;
+    for (const auto& [_, trace] : traces_) {
+      count += std::count_if(trace.spans.begin(), trace.spans.end(),
+          [service_name](const Span& span) { return span.service_name == service_name; });
+    }
+    return count;
+  }
+
+  bool HasSpanFromService(const std::string& trace_id, std::string_view service_name) const
+      EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    auto it = traces_.find(trace_id);
+    return it != traces_.end() &&
+           std::any_of(it->second.spans.begin(), it->second.spans.end(),
+               [service_name](const Span& span) { return span.service_name == service_name; });
   }
 
   bool HasSpanWithNamePrefix(const std::string& trace_id, std::string_view prefix) const
@@ -901,15 +914,17 @@ class OtlpHttpCollector {
       return;
     }
 
-    RecordSpans(request);
-    resp->code = 200;
+    resp->code = RecordSpans(request) ? 503 : 200;
   }
 
-  void RecordSpans(const otlp::ExportTraceServiceRequest& request) {
+  // Returns whether the request comes from failing_service_.
+  bool RecordSpans(const otlp::ExportTraceServiceRequest& request) {
     std::lock_guard lock(mutex_);
+    bool fail = false;
     for (const auto& resource_spans : request.resource_spans()) {
       const auto service_name =
           FindStringAttribute(resource_spans.resource().attributes(), "service.name");
+      fail = fail || (!failing_service_.empty() && service_name == failing_service_);
       for (const auto& traces : resource_spans.scope_spans()) {
         for (const auto& span : traces.spans()) {
           const auto trace_id = b2a_hex(span.trace_id());
@@ -955,6 +970,7 @@ class OtlpHttpCollector {
         }
       }
     }
+    return fail;
   }
 
   mutable std::mutex mutex_;
@@ -962,6 +978,7 @@ class OtlpHttpCollector {
   TraceMap traces_ GUARDED_BY(mutex_);
   std::string endpoint_;
   std::unique_ptr<Webserver> server_;
+  std::string failing_service_ GUARDED_BY(mutex_);
 };
 
 class DistTraceTest : public LibPqTestBase {
@@ -989,6 +1006,8 @@ class DistTraceTest : public LibPqTestBase {
     options->replication_factor = 1;
     // Force object locks over the exchange (fastpath produces no request, hence no span).
     options->extra_tserver_flags.push_back("--enable_object_lock_fastpath=false");
+    options->extra_tserver_flags.push_back(
+        Format("--pg_client_extra_timeout_ms=$0", kPgClientExtraTimeoutMs));
     options->extra_tserver_flags.push_back(
         Format("--pg_client_use_shared_memory=$0", UsePgClientSharedMemory()));
     if (UsePgClientSharedMemory()) {
@@ -1346,6 +1365,222 @@ class DistTraceTxnHeartbeatTest : public DistTraceTest {
     // heartbeats are the only UpdateTransaction the transaction could produce.
     options->extra_tserver_flags.push_back("--TEST_disable_proactive_txn_cleanup_on_abort=true");
   }
+};
+
+// Counts the lines matching a pattern in the output of one daemon, including its postgres logs.
+class DaemonLogCounter : public ExternalDaemon::StringListener {
+ public:
+  DaemonLogCounter(ExternalDaemon* daemon, std::string pattern)
+      : daemon_(daemon), pattern_(std::move(pattern)) {
+    daemon_->SetLogListener(this);
+  }
+
+  ~DaemonLogCounter() {
+    daemon_->RemoveLogListener(this);
+  }
+
+  void Handle(const GStringPiece& s) override {
+    if (s.find(pattern_) != GStringPiece::npos) {
+      ++count_;
+    }
+  }
+
+  int Count() const { return count_; }
+
+  Status WaitForCount(int count) {
+    return WaitFor(
+        [this, count] { return count_ >= count; }, 30s * kTimeMultiplier,
+        Format("$0 lines with '$1'", count, pattern_));
+  }
+
+ private:
+  ExternalDaemon* const daemon_;
+  const std::string pattern_;
+  std::atomic<int> count_{0};
+};
+
+// Runs traced statements against a collector that cannot take one process's spans, and checks that
+// a runtime change of ysql_yb_otel_log_throttle_interval_secs reaches that process.
+class DistTraceOtelLogThrottleTest : public DistTraceTest {
+ protected:
+  void ConfigureDistTraceOptions(ExternalMiniClusterOptions* options) override {
+    auto endpoint = ASSERT_RESULT(StartCollector());
+    for (auto* flags : {&options->extra_tserver_flags, &options->extra_master_flags}) {
+      AppendFlagToAllowedPreviewFlagsCsv(*flags, "otel_collector_traces_endpoint");
+      flags->push_back(Format("--otel_collector_traces_endpoint=$0", endpoint));
+      flags->push_back("--otel_batch_max_export_batch_size=1");
+      flags->push_back("--ysql_yb_otel_log_throttle_interval_secs=3600");
+    }
+  }
+
+  // Returns the collector URL.
+  virtual Result<std::string> StartCollector() = 0;
+
+  // Returns once the collector has seen every span or the statements have returned. The last
+  // throttled message can still be in flight, so do not build an exact count on it.
+  virtual Status WaitForSpansProcessed(const std::vector<std::string>& trace_ids) = 0;
+
+  // Returns how many throttled messages the process under test has produced so far, logged or
+  // suppressed. No other process in LoggingDaemon() produces them, so its matching lines are the
+  // throttler's output alone.
+  virtual size_t Messages() = 0;
+
+  virtual ExternalDaemon* LoggingDaemon() { return cluster_->tablet_server(0); }
+
+  virtual Status RunTracedStatement(PGConn* conn, const TraceparentInfo& traceparent) {
+    return ResultToStatus(conn->FetchFormat("/*traceparent='$0'*/ SELECT 1", traceparent.full));
+  }
+
+  // Postgres backends get the new value through the GUC, after yb-tserver rewrites the PG conf.
+  virtual Status SetInterval(PGConn* conn, const std::string& secs) {
+    RETURN_NOT_OK(cluster_->SetFlagOnTServers("ysql_yb_otel_log_throttle_interval_secs", secs));
+    return WaitFor(
+        [conn, &secs]() -> Result<bool> {
+          return VERIFY_RESULT(conn->FetchRow<std::string>(
+              "SHOW yb_otel_log_throttle_interval_secs")) == secs;
+        },
+        30s * kTimeMultiplier, Format("yb_otel_log_throttle_interval_secs = $0", secs));
+  }
+
+  Status RunTracedStatements(PGConn* conn) {
+    std::vector<std::string> trace_ids;
+    for (int i = 0; i < kStatements; ++i) {
+      auto traceparent = GenerateTraceparent();
+      RETURN_NOT_OK(RunTracedStatement(conn, traceparent));
+      trace_ids.push_back(std::move(traceparent.trace_id));
+    }
+    ++batches_;
+    return WaitForSpansProcessed(trace_ids);
+  }
+
+  // Each phase reads the line count before the message count. A message counted after that read
+  // is logged after it too, so the expected count is a lower bound on the lines that follow.
+  void TestIntervalChange(const std::string& pattern) {
+    DaemonLogCounter counter(LoggingDaemon(), pattern);
+
+    // The process logs the first message of its 3600s window and suppresses the rest.
+    auto conn1 = ASSERT_RESULT(Connect());
+    ASSERT_OK(RunTracedStatements(&conn1));
+    ASSERT_OK(counter.WaitForCount(1));
+    ASSERT_EQ(counter.Count(), 1);
+
+    ASSERT_OK(SetInterval(&conn1, "0"));
+    ASSERT_NO_FATALS(RunAndExpectEveryMessageLogged(&counter, &conn1));
+
+    // A new backend's spawn env still holds 3600, so this checks that it reads the GUC.
+    auto conn2 = ASSERT_RESULT(Connect());
+    ASSERT_NO_FATALS(RunAndExpectEveryMessageLogged(&counter, &conn2));
+  }
+
+  void RunAndExpectEveryMessageLogged(DaemonLogCounter* counter, PGConn* conn) {
+    auto lines_before = counter->Count();
+    auto messages_before = Messages();
+    ASSERT_OK(RunTracedStatements(conn));
+    // A throttled process logs at most one line, which cannot cover kStatements messages.
+    ASSERT_OK(counter->WaitForCount(
+        narrow_cast<int>(lines_before + Messages() - messages_before)));
+  }
+
+  size_t batches_ = 0;
+  static constexpr int kStatements = 10;
+};
+
+// Accepts connections and never replies. The backend export thread blocks on its first span, so
+// with a one-span queue the backend drops every later span. yb-tserver keeps the default
+// otel_batch_max_queue_size, which these queries cannot fill, so every drop is the backend's.
+class DistTraceStalledCollectorTest : public DistTraceOtelLogThrottleTest {
+ protected:
+  void ConfigureDistTraceOptions(ExternalMiniClusterOptions* options) override {
+    DistTraceOtelLogThrottleTest::ConfigureDistTraceOptions(options);
+    options->extra_tserver_flags.push_back("--otel_ysql_batch_max_queue_size=1");
+  }
+
+  Result<std::string> StartCollector() override {
+    RETURN_NOT_OK(stalled_collector_.Init(0));
+    RETURN_NOT_OK(stalled_collector_.BindAndListen(
+        VERIFY_RESULT(ParseEndpoint("127.0.0.1:0", 0)), 128 /* listen_queue_size */));
+    Endpoint endpoint;
+    RETURN_NOT_OK(stalled_collector_.GetSocketAddress(&endpoint));
+    return Format("http://$0/v1/traces", endpoint);
+  }
+
+  // The backend drops a span inside the call that ends it, so the query has dropped its spans by
+  // the time it returns.
+  Status WaitForSpansProcessed(const std::vector<std::string>&) override {
+    return Status::OK();
+  }
+
+  // Each query drops at least one span.
+  size_t Messages() override { return batches_ * kStatements; }
+
+  void DoBeforeTearDown() override {
+    // Blocked exports would hold up daemon shutdown until they time out. Closing the listener
+    // resets the connections it never accepted.
+    WARN_NOT_OK(stalled_collector_.Close(), "Failed to close the stalled collector");
+    DistTraceOtelLogThrottleTest::DoBeforeTearDown();
+  }
+
+ private:
+  Socket stalled_collector_;
+};
+
+// Records every span and fails only the postgres backends' exports. yb-tserver exports the same
+// traces without failures, so every failure line in its output is a backend's. The exporter
+// retries only when built with WITH_OTLP_RETRY_PREVIEW, which thirdparty leaves off.
+class DistTraceFailingCollectorTest : public DistTraceOtelLogThrottleTest {
+ protected:
+  Result<std::string> StartCollector() override {
+    collector_.FailExportsFrom(std::string(FailingService()));
+    return collector_.Url();
+  }
+
+  virtual std::string_view FailingService() const { return "ysql"; }
+
+  // The root span ends last, and the export thread sends one span per batch in order.
+  Status WaitForSpansProcessed(const std::vector<std::string>& trace_ids) override {
+    return WaitFor(
+        [this, &trace_ids] {
+          return std::all_of(trace_ids.begin(), trace_ids.end(), [this](const auto& trace_id) {
+            return collector_.HasSpanWithName(trace_id, "query");
+          });
+        },
+        30s * kTimeMultiplier, "Root spans of all queries at the collector");
+  }
+
+  // With one span per batch, each span is one failed export.
+  size_t Messages() override { return collector_.CountSpansFromService(FailingService()); }
+};
+
+// Fails only yb-master's exports. Traced DDLs reach yb-master, which reads the runtime flag
+// directly.
+class DistTraceFailingMasterCollectorTest : public DistTraceFailingCollectorTest {
+ protected:
+  std::string_view FailingService() const override { return "Master"; }
+
+  ExternalDaemon* LoggingDaemon() override { return cluster_->master(); }
+
+  Status RunTracedStatement(PGConn* conn, const TraceparentInfo& traceparent) override {
+    RETURN_NOT_OK(conn->ExecuteFormat(
+        "SET yb_dist_tracecontext = 'traceparent=''$0'''", traceparent.full));
+    return conn->ExecuteFormat("CREATE TABLE throttle_$0 (k int PRIMARY KEY)", next_table_++);
+  }
+
+  Status WaitForSpansProcessed(const std::vector<std::string>& trace_ids) override {
+    return WaitFor(
+        [this, &trace_ids] {
+          return std::all_of(trace_ids.begin(), trace_ids.end(), [this](const auto& trace_id) {
+            return collector_.HasSpanFromService(trace_id, FailingService());
+          });
+        },
+        30s * kTimeMultiplier, "yb-master spans of all DDLs at the collector");
+  }
+
+  Status SetInterval(PGConn*, const std::string& secs) override {
+    return cluster_->SetFlagOnMasters("ysql_yb_otel_log_throttle_interval_secs", secs);
+  }
+
+ private:
+  int next_table_ = 0;
 };
 
 class DistTraceConnMgrTest : public LibPqTestBase {
@@ -2017,7 +2252,7 @@ TEST_F(DistTraceTest, TestExtendedQueryProtocolComment) {
       MakeExpectedTrace(query, tp.trace_id,
           {{SpanType::kRoot, 1},
            {SpanType::kExtParse, 1},
-           {SpanType::kParse, 2},
+           {SpanType::kParse, 1},
            {SpanType::kRewrite, 1},
            {SpanType::kExtBind, 1},
            {SpanType::kPlan, 1},
@@ -2043,7 +2278,7 @@ TEST_F(DistTraceTest, TestExtendedQueryProtocolGuc) {
       MakeExpectedTrace(query, tp.trace_id,
           {{SpanType::kRoot, 1},
            {SpanType::kExtParse, 1},
-           {SpanType::kParse, 2},
+           {SpanType::kParse, 1},
            {SpanType::kRewrite, 1},
            {SpanType::kExtBind, 1},
            {SpanType::kPlan, 1},
@@ -2070,6 +2305,7 @@ TEST_F(DistTraceTest, TestExtendedQueryProtocolPreparedStatementReuse) {
   ASSERT_OK(collector_.VerifySpanCountInTrace(tp.trace_id, "ext.parse", 1));
   ASSERT_OK(collector_.VerifySpanCountInTrace(tp.trace_id, "ext.bind", 3));
   ASSERT_OK(collector_.VerifySpanCountInTrace(tp.trace_id, "ext.execute", 3));
+  ASSERT_OK(collector_.VerifySpanCountInTrace(tp.trace_id, "query", 4));
   ASSERT_EQ(collector_.NumTraces(), 1);
   ASSERT_EQ(collector_.CountSpansInTrace(tp.trace_id, "query"), 4);
 
@@ -2367,11 +2603,12 @@ TEST_F(DistTraceSamplingConnMgrTest,
 // Basic check: a PL/pgSQL function with a single SPI query produces one
 // "spi.query" span under the root trace.
 TEST_F(DistTraceTest, TestSpiTracingBasic) {
+  ASSERT_OK(CreateTable("yb_spi_basic_t", 1));
   ASSERT_OK(conn_->Execute(
       "CREATE OR REPLACE FUNCTION yb_spi_trace_basic() RETURNS integer AS $$"
       " DECLARE v integer;"
       " BEGIN"
-      "   SELECT 1 INTO v;"
+      "   SELECT id INTO v FROM yb_spi_basic_t;"
       "   RETURN v;"
       " END;"
       " $$ LANGUAGE plpgsql"));
@@ -2384,24 +2621,25 @@ TEST_F(DistTraceTest, TestSpiTracingBasic) {
 
   // The spi.query span should carry the SQL executed via SPI in its
   // "spi.query.text" attribute. plpgsql strips the "INTO v" target, so the
-  // recorded statement contains the "SELECT 1" expression it ran.
+  // recorded statement still contains the "yb_spi_basic_t" it ran against.
   auto spi_span = collector_.FindSpanByNamePrefix(tp.trace_id, "spi.query");
   ASSERT_TRUE(spi_span.has_value()) << "spi.query span not found";
   auto statement_it = spi_span->str_attrs.find("spi.query.text");
   ASSERT_NE(statement_it, spi_span->str_attrs.end())
       << "spi.query.text attribute missing on spi.query span";
-  ASSERT_STR_CONTAINS(statement_it->second, "SELECT 1");
+  ASSERT_STR_CONTAINS(statement_it->second, "yb_spi_basic_t");
 }
 
 // Verifies that a function making N SPI calls produces at least N "spi.query" spans.
 TEST_F(DistTraceTest, TestSpiTracingMultipleQueriesProduceMultipleSpans) {
+  ASSERT_OK(CreateTable("yb_spi_multi_t", 3));
   ASSERT_OK(conn_->Execute(
       "CREATE OR REPLACE FUNCTION yb_spi_trace_multi() RETURNS void AS $$"
       " DECLARE v integer;"
       " BEGIN"
-      "   SELECT 1 INTO v;"
-      "   SELECT 2 INTO v;"
-      "   SELECT 3 INTO v;"
+      "   SELECT id INTO v FROM yb_spi_multi_t WHERE id = 1;"
+      "   SELECT id INTO v FROM yb_spi_multi_t WHERE id = 2;"
+      "   SELECT id INTO v FROM yb_spi_multi_t WHERE id = 3;"
       " END;"
       " $$ LANGUAGE plpgsql"));
 
@@ -2415,11 +2653,12 @@ TEST_F(DistTraceTest, TestSpiTracingMultipleQueriesProduceMultipleSpans) {
 // Verifies that nested PL/pgSQL functions each produce "spi.query" spans,
 // all under the same root trace.
 TEST_F(DistTraceTest, TestSpiTracingNestedFunctions) {
+  ASSERT_OK(CreateTable("yb_spi_nested_t", 1));
   ASSERT_OK(conn_->Execute(
       "CREATE OR REPLACE FUNCTION yb_spi_trace_inner() RETURNS integer AS $$"
       " DECLARE v integer;"
       " BEGIN"
-      "   SELECT 42 INTO v;"
+      "   SELECT id INTO v FROM yb_spi_nested_t;"
       "   RETURN v;"
       " END;"
       " $$ LANGUAGE plpgsql"));
@@ -2427,7 +2666,7 @@ TEST_F(DistTraceTest, TestSpiTracingNestedFunctions) {
       "CREATE OR REPLACE FUNCTION yb_spi_trace_outer() RETURNS integer AS $$"
       " DECLARE v integer;"
       " BEGIN"
-      "   SELECT yb_spi_trace_inner() INTO v;"
+      "   SELECT yb_spi_trace_inner() INTO v FROM yb_spi_nested_t;"
       "   RETURN v;"
       " END;"
       " $$ LANGUAGE plpgsql"));
@@ -2436,8 +2675,8 @@ TEST_F(DistTraceTest, TestSpiTracingNestedFunctions) {
   ASSERT_OK(conn_->ExecuteFormat("SET yb_dist_tracecontext = 'traceparent=''$0'''", tp.full));
   ASSERT_OK(conn_->Fetch("SELECT yb_spi_trace_outer()"));
 
-  // Outer function: 1 spi.query for "SELECT yb_spi_trace_inner() INTO v"
-  // Inner function: 1 spi.query for "SELECT 42 INTO v"
+  // Outer function: 1 spi.query for "SELECT yb_spi_trace_inner() INTO v FROM yb_spi_nested_t"
+  // Inner function: 1 spi.query for "SELECT id INTO v FROM yb_spi_nested_t"
   ASSERT_OK(VerifySpiSpanCount(tp.trace_id, 2));
 }
 
@@ -2492,11 +2731,12 @@ TEST_F(DistTraceTest, TestSpiTracingErrorHandledGracefully) {
 
 // Verifies that get_cached_plan and execute appear as child spans of spi.query.
 TEST_F(DistTraceTest, TestSpiTracingChildSpans) {
+  ASSERT_OK(CreateTable("yb_spi_child_t", 1));
   ASSERT_OK(conn_->Execute(
       "CREATE OR REPLACE FUNCTION yb_spi_trace_child_spans() RETURNS integer AS $$"
       " DECLARE v integer;"
       " BEGIN"
-      "   SELECT 1 INTO v;"
+      "   SELECT id INTO v FROM yb_spi_child_t;"
       "   RETURN v;"
       " END;"
       " $$ LANGUAGE plpgsql"));
@@ -2833,13 +3073,21 @@ TEST_F(DistTraceTest, TestBackfillBackendJoinsQueryTrace) {
 
   ASSERT_EQ(backend_span.trace_id, tp.trace_id);
   ASSERT_EQ(backend_span.op_name, "query");
+
+  // BackfillIndex is a plain-protobuf RPC; its stub drains req.tablet_id without lightweight types.
+  const auto tablet_ids = ASSERT_RESULT(FetchTabletIds("backfill_trace_test"));
+  ASSERT_OK(WaitForSpanWithAttr(
+      tp.trace_id, "rpc yb.tserver.TabletServerAdminService.BackfillIndex", "req.tablet_id",
+      [&tablet_ids](const std::string& tablet_id) {
+        return std::find(tablet_ids.begin(), tablet_ids.end(), tablet_id) != tablet_ids.end();
+      }));
 }
 
 // The tracer provider uses a parent-based sampler: a span under an unsampled (-00) remote
 // parent is not recorded, while a span under a sampled parent or with no parent is.
 TEST_F(DistTraceRpcTest, TestSpanUnderUnsampledParentIsDropped) {
   google::FlagSaver flag_saver;
-  TEST_ScopedSetOtelCollectorEndpoint endpoint_setter(collector_.Url());
+  dist_trace::ScopedTestDistTrace endpoint_setter(collector_.Url());
   dist_trace::InitDistTrace("ysql" /* service_name */, "dist-trace-sampler-test");
   auto cleanup = ScopeExit([] {
     dist_trace::ShutdownDistTrace();
@@ -2883,9 +3131,54 @@ TEST_F(DistTraceRpcTest, TestSpanUnderUnsampledParentIsDropped) {
   ASSERT_TRUE(root->GetContext().IsSampled());
 }
 
+// Every global object-lock release is followed by a second one at the acquire deadline, in case an
+// acquire retry landed late. That deadline release must not join and stretch the DDL's trace.
+TEST_F(DistTraceTest, TestLostMessageLockReleaseNotTraced) {
+  static constexpr auto kReleaseSpan = "rpc yb.master.MasterService.ReleaseObjectLocksGlobal";
+  // The second release fires lock_timeout + pg_client_extra_timeout_ms after the acquire.
+  static constexpr auto kLockTimeout = 3s * kTimeMultiplier;
+  static constexpr auto kPgClientExtraTimeout = kPgClientExtraTimeoutMs * 1ms;
+  static constexpr auto kAcquireDeadline = kLockTimeout + kPgClientExtraTimeout;
+
+  // First catalog access on a fresh connection preloads the relcache; keep that out of the timing.
+  ASSERT_OK(conn_->Fetch("SELECT 1 FROM pg_class LIMIT 1"));
+
+  auto tp = GenerateTraceparent();
+  ASSERT_OK(conn_->ExecuteFormat("SET lock_timeout = '$0s'", kLockTimeout.count()));
+  ASSERT_OK(conn_->ExecuteFormat("SET yb_dist_tracecontext = 'traceparent=''$0'''", tp.full));
+  const auto ddl_start = std::chrono::steady_clock::now();
+  ASSERT_OK(conn_->Execute("CREATE TABLE lost_release_test (id int PRIMARY KEY)"));
+
+  // The detached release leaves no span, so count its arrivals on the master instead.
+  auto master_releases = [this]() -> Result<int64_t> {
+    int64_t result = 0;
+    for (auto* master : cluster_->master_daemons()) {
+      result += VERIFY_RESULT(master->GetMetric<int64>(
+          &METRIC_ENTITY_server, "yb.master",
+          &METRIC_handler_latency_yb_master_MasterDdl_ReleaseObjectLocksGlobal, "total_count"));
+    }
+    return result;
+  };
+
+  ASSERT_OK(collector_.VerifySpanCountInTrace(tp.trace_id, kReleaseSpan, 1));
+  SleepFor(kOtelBatchScheduleDelayMs * kTimeMultiplier * 5ms);
+  const auto releases_after_ddl = collector_.FindSpansByName(tp.trace_id, kReleaseSpan).size();
+  const auto master_releases_after_ddl = ASSERT_RESULT(master_releases());
+  // The acquire happened after ddl_start, so a baseline taken before the deadline cannot already
+  // contain the deadline release.
+  ASSERT_LT(std::chrono::steady_clock::now() - ddl_start, kAcquireDeadline)
+      << "baseline taken after the acquire deadline, a leaked release would go unnoticed";
+
+  SleepFor(kAcquireDeadline + kOtelBatchScheduleDelayMs * kTimeMultiplier * 10ms);
+  ASSERT_GT(ASSERT_RESULT(master_releases()), master_releases_after_ddl)
+      << "the deadline release never reached the master";
+  ASSERT_EQ(collector_.FindSpansByName(tp.trace_id, kReleaseSpan).size(), releases_after_ddl)
+      << "the deadline release joined the DDL trace";
+}
+
 TEST_F(DistTraceRpcTest, TestOtelInternalMessagesAreLogged) {
   google::FlagSaver flag_saver;
-  TEST_ScopedSetOtelCollectorEndpoint endpoint_setter(collector_.Url());
+  dist_trace::ScopedTestDistTrace endpoint_setter(collector_.Url());
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_otel_internal_log_level) = "debug";
 
   static constexpr auto kError = "otel internal error";
@@ -2916,7 +3209,7 @@ TEST_F(DistTraceRpcTest, TestOtelInternalMessagesAreLogged) {
 
 TEST_F(DistTraceRpcTest, TestOtelInternalLogLevelDefaultsToInfo) {
   google::FlagSaver flag_saver;
-  TEST_ScopedSetOtelCollectorEndpoint endpoint_setter(collector_.Url());
+  dist_trace::ScopedTestDistTrace endpoint_setter(collector_.Url());
 
   static constexpr auto kError = "otel default internal error";
   static constexpr auto kInfo = "otel default internal info";
@@ -2942,7 +3235,7 @@ TEST_F(DistTraceRpcTest, TestOtelInternalLogLevelDefaultsToInfo) {
 
 TEST_F(DistTraceRpcTest, TestOtelInternalLogLevelGFlagControlsSdkFiltering) {
   google::FlagSaver flag_saver;
-  TEST_ScopedSetOtelCollectorEndpoint endpoint_setter(collector_.Url());
+  dist_trace::ScopedTestDistTrace endpoint_setter(collector_.Url());
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_otel_internal_log_level) = "error";
 
   static constexpr auto kError = "otel error threshold internal error";
@@ -2973,7 +3266,7 @@ TEST_F(DistTraceRpcTest, TestOtelInternalLogLevelGFlagControlsSdkFiltering) {
 
 TEST_F(DistTraceRpcTest, TestOtelInternalLogLevelNoneSuppressesAllMessages) {
   google::FlagSaver flag_saver;
-  TEST_ScopedSetOtelCollectorEndpoint endpoint_setter(collector_.Url());
+  dist_trace::ScopedTestDistTrace endpoint_setter(collector_.Url());
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_otel_internal_log_level) = "none";
 
   static constexpr auto kError = "otel none threshold internal error";
@@ -3000,6 +3293,125 @@ TEST_F(DistTraceRpcTest, TestOtelInternalLogLevelNoneSuppressesAllMessages) {
   ASSERT_EQ(warning_waiter.GetEventCount(), 0);
   ASSERT_EQ(info_waiter.GetEventCount(), 0);
   ASSERT_EQ(debug_waiter.GetEventCount(), 0);
+}
+
+// Each kind of dropped-span or export-failure message logs at most once per
+// ysql_yb_otel_log_throttle_interval_secs, with a suppressed count. Messages that differ only in
+// per-call detail share a window, and different failures get their own. Other SDK messages are not
+// throttled.
+TEST_F(DistTraceRpcTest, TestOtelLogThrottle) {
+  google::FlagSaver flag_saver;
+  dist_trace::ScopedTestDistTrace endpoint_setter(collector_.Url());
+
+  struct ThrottledKind {
+    std::string regex;
+    // Each message of a kind is the same failure with different per-call detail.
+    std::vector<std::string> messages;
+  };
+  const std::vector<ThrottledKind> kinds = {
+      {"W.*queue is full - dropping span.*",
+       {"BatchSpanProcessor queue is full - dropping span."}},
+      {"E.*Session state: connection failed.*",
+       {"[OTLP HTTP Client] Session state: connection failed.Failed to connect after 0 ms",
+        "[OTLP HTTP Client] Session state: connection failed.Failed to connect after 1 ms"}},
+      {"E.*Session state: SSL handshake failed.*",
+       {"[OTLP HTTP Client] Session state: SSL handshake failed.certificate expired"}},
+      {"E.*Export failed, Status:500.*",
+       {"[OTLP HTTP Client] Export failed, Status:500, Header:\tdate: 1,Body:",
+        "[OTLP HTTP Client] Export failed, Status:500, Header:\tdate: 2,Body:"}},
+      {"E.*Export failed, Status:400.*",
+       {"[OTLP HTTP Client] Export failed, Status:400, Header:\tdate: 1,Body:"}},
+      {"E.*ERROR: Export .* trace span\\(s\\) error: 1.*",
+       {"[OTLP TRACE HTTP Exporter] ERROR: Export 5 trace span(s) error: 1",
+        "[OTLP TRACE HTTP Exporter] ERROR: Export 7 trace span(s) error: 1"}},
+      {"E.*ERROR: Export .* trace span\\(s\\) error: 2.*",
+       {"[OTLP TRACE HTTP Exporter] ERROR: Export 5 trace span(s) error: 2"}},
+  };
+  static constexpr auto kOtherWarning = "otel unthrottled internal warning";
+  static constexpr auto kOtherError = "otel unthrottled internal error";
+  static constexpr int kCount = 100;
+
+  std::vector<std::unique_ptr<RegexWaiterLogSink>> kind_waiters;
+  std::vector<std::unique_ptr<RegexWaiterLogSink>> suppressed_waiters;
+  for (const auto& kind : kinds) {
+    kind_waiters.push_back(std::make_unique<RegexWaiterLogSink>(kind.regex));
+    suppressed_waiters.push_back(std::make_unique<RegexWaiterLogSink>(Format(
+        "$0\\[suppressed $1 similar messages\\].*", kind.regex,
+        kCount * kind.messages.size())));
+  }
+  RegexWaiterLogSink other_warning_waiter(Format("W.*$0.*", kOtherWarning));
+  RegexWaiterLogSink other_error_waiter(Format("E.*$0.*", kOtherError));
+
+  dist_trace::InitDistTrace("ysql" /* service_name */, "dist-trace-otel-log-throttle-test");
+  auto cleanup = ScopeExit([] {
+    dist_trace::ShutdownDistTrace();
+  });
+
+  // The SDK logs the dropped-span message as a warning and the export failures as errors.
+  auto log_sdk_message = [](const std::string& message) {
+    if (message.starts_with("BatchSpanProcessor")) {
+      OTEL_INTERNAL_LOG_WARN(message);
+    } else {
+      OTEL_INTERNAL_LOG_ERROR(message);
+    }
+  };
+  auto log_throttled = [&] {
+    for (const auto& kind : kinds) {
+      for (const auto& message : kind.messages) {
+        log_sdk_message(message);
+      }
+    }
+  };
+  auto assert_counts = [&](int logged, int suppressed) {
+    for (size_t i = 0; i < kinds.size(); ++i) {
+      SCOPED_TRACE(kinds[i].regex);
+      ASSERT_EQ(kind_waiters[i]->GetEventCount(), logged);
+      ASSERT_EQ(suppressed_waiters[i]->GetEventCount(), suppressed);
+    }
+  };
+
+  // Logging at interval 0 starts every window now. A kind with two messages logs both.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_otel_log_throttle_interval_secs) = 0;
+  log_throttled();
+  for (size_t i = 0; i < kinds.size(); ++i) {
+    ASSERT_EQ(kind_waiters[i]->GetEventCount(), std::ssize(kinds[i].messages));
+  }
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_otel_log_throttle_interval_secs) = 3600;
+  for (size_t i = 0; i < kinds.size(); ++i) {
+    kind_waiters[i] = std::make_unique<RegexWaiterLogSink>(kinds[i].regex);
+  }
+  for (int i = 0; i < kCount; ++i) {
+    log_throttled();
+    OTEL_INTERNAL_LOG_WARN(kOtherWarning);
+    OTEL_INTERNAL_LOG_ERROR(kOtherError);
+  }
+  ASSERT_EQ(other_warning_waiter.GetEventCount(), kCount);
+  ASSERT_EQ(other_error_waiter.GetEventCount(), kCount);
+  ASSERT_NO_FATALS(assert_counts(0 /* logged */, 0 /* suppressed */));
+
+  // The next message of each kind reports what its own window suppressed.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_otel_log_throttle_interval_secs) = 0;
+  for (const auto& kind : kinds) {
+    log_sdk_message(kind.messages.front());
+  }
+  ASSERT_NO_FATALS(assert_counts(1 /* logged */, 1 /* suppressed */));
+}
+
+TEST_F(DistTraceStalledCollectorTest, TestDroppedSpanLogIntervalChange) {
+  TestIntervalChange("queue is full - dropping span");
+}
+
+TEST_F(DistTraceFailingCollectorTest, TestExportFailureLogIntervalChange) {
+  TestIntervalChange("[OTLP TRACE HTTP Exporter] ERROR: Export");
+}
+
+TEST_F(DistTraceFailingCollectorTest, TestHttpClientFailureLogIntervalChange) {
+  TestIntervalChange("[OTLP HTTP Client] Export failed, Status:503");
+}
+
+TEST_F(DistTraceFailingMasterCollectorTest, TestMasterExportFailureLogIntervalChange) {
+  TestIntervalChange("[OTLP HTTP Client] Export failed, Status:503");
 }
 
 // A multi-row scan must emit exactly one executor-node span (not one per
@@ -3092,7 +3504,7 @@ TEST_F(DistTraceRpcTest, TestCursorFetchEmitsNodeSpanPerMessage) {
 
 TEST_F(DistTraceRpcTest, TestErroredRpcSpanStatus) {
   google::FlagSaver flag_saver;
-  TEST_ScopedSetOtelCollectorEndpoint endpoint_setter(collector_.Url());
+  dist_trace::ScopedTestDistTrace endpoint_setter(collector_.Url());
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_otel_batch_schedule_delay_ms) = kOtelBatchScheduleDelayMs;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_otel_batch_max_export_batch_size) =
       kOtelBatchMaxExportBatchSize;
@@ -3323,6 +3735,8 @@ TEST_F(DistTraceRpcTest, TestExecuteSpanCoversPortalStart) {
 
   // A fresh backend has cold catalog caches, so the lookups happen inside this query.
   auto fresh_conn = ASSERT_RESULT(Connect(true /* simple_query_protocol */));
+  // The plan-id hash is only computed when plan tracking is on; pg19 defaults it to none.
+  ASSERT_OK(fresh_conn.Execute("SET yb_pg_stat_plans_track = 'all'"));
   auto tp = GenerateTraceparent();
   ASSERT_OK(fresh_conn.FetchFormat(
       "SELECT c_first, c_last, c_balance FROM customer "

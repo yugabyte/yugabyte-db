@@ -2,7 +2,6 @@
 
 package com.yugabyte.yw.commissioner.tasks.subtasks.check;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -21,6 +20,7 @@ import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.LocalNodeManager;
 import com.yugabyte.yw.common.NodeAgentClient;
 import com.yugabyte.yw.common.NodeManager.NodeCommandType;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.ReleaseContainer;
 import com.yugabyte.yw.common.ShellProcessContext;
 import com.yugabyte.yw.common.ShellResponse;
@@ -32,7 +32,6 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeTaskSubType;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeTaskType;
-import com.yugabyte.yw.models.Audit;
 import com.yugabyte.yw.models.NodeAgent;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
@@ -145,15 +144,14 @@ public class PGUpgradeTServerCheck extends ServerSubTaskBase {
       String customTmpDirectory = nodeUniverseManager.getRemoteTmpDir(node, universe);
       nodeUniverseManager
           .runCommand(
-              node,
-              universe,
+              NodeUniverseContext.of(
+                  universe, node, ShellProcessContext.builder().logCmdOutput(true).build()),
               ImmutableList.of(
                   "rm",
                   "-rf",
                   ybSoftwareDir + packageName,
                   ybSoftwareDir + versionName,
-                  customTmpDirectory + "/" + PG_UPGRADE_CHECK_LOG_FILE),
-              ShellProcessContext.builder().logCmdOutput(true).build())
+                  customTmpDirectory + "/" + PG_UPGRADE_CHECK_LOG_FILE))
           .processErrors();
     }
   }
@@ -337,14 +335,16 @@ public class PGUpgradeTServerCheck extends ServerSubTaskBase {
             .build();
 
     log.info("Running PG15 upgrade check on node: {} with command: {}", node.nodeName, command);
-    nodeUniverseManager.runCommand(node, universe, command, context);
+    nodeUniverseManager.runCommand(NodeUniverseContext.of(universe, node, context), command);
     List<String> readLogsCommand = new ArrayList<>();
     readLogsCommand.add("cat");
     readLogsCommand.add(String.format("%s/%s", customTmpDirectory, PG_UPGRADE_CHECK_LOG_FILE));
     log.info(
         "Reading PG15 upgrade check logs on node: {} with command: {}", node.nodeName, command);
     ShellResponse readLogsResponse =
-        nodeUniverseManager.runCommand(node, universe, readLogsCommand, context).processErrors();
+        nodeUniverseManager
+            .runCommand(NodeUniverseContext.of(universe, node, context), readLogsCommand)
+            .processErrors();
     ObjectNode output = parsePGUpgradeOutput(readLogsResponse.extractRunCommandOutput());
     log.info("PG upgrade check output on node: {} is: {}", node.nodeName, output);
     appendAuditDetails(output);
@@ -360,21 +360,8 @@ public class PGUpgradeTServerCheck extends ServerSubTaskBase {
   }
 
   private void appendAuditDetails(ObjectNode output) {
-    Audit audit = auditService.getFromTaskUUID(getUserTaskUUID());
-    if (audit == null) {
-      return;
-    }
-    JsonNode auditDetails = audit.getAdditionalDetails();
-    ObjectNode modifiedNode;
-    if (auditDetails != null) {
-      modifiedNode = auditDetails.deepCopy();
-    } else {
-      ObjectMapper mapper = new ObjectMapper();
-      modifiedNode = mapper.createObjectNode();
-    }
-    modifiedNode.setAll(output);
-    log.debug("Software upgrade task audit details: {}", modifiedNode);
-    auditService.updateAdditionalDetails(getUserTaskUUID(), modifiedNode);
+    log.debug("Adding PG upgrade check output to the software upgrade task audit: {}", output);
+    auditService.mergeAdditionalDetails(getUserTaskUUID(), output);
   }
 
   private String extractVersionName(String ybServerPackage) {
@@ -403,7 +390,7 @@ public class PGUpgradeTServerCheck extends ServerSubTaskBase {
   private AnsibleConfigureServers.Params getAnsibleConfigureServerParamsToDownloadSoftware(
       Universe universe, NodeDetails node, String ybSoftwareVersion) {
     AnsibleConfigureServers.Params params = new AnsibleConfigureServers.Params();
-    UserIntent userIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
+    UserIntent userIntent = universe.getCluster(node.placementUuid).userIntent;
     params.setUniverseUUID(universe.getUniverseUUID());
     params.deviceInfo = userIntent.evaluateDeviceInfoForNode(node);
     params.instanceType = node.cloudInfo.instance_type;

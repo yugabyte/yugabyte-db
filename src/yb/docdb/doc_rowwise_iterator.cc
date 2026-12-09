@@ -30,6 +30,7 @@
 #include "yb/dockv/doc_key.h"
 #include "yb/dockv/doc_path.h"
 #include "yb/dockv/expiration.h"
+#include "yb/dockv/intent.h"
 #include "yb/dockv/pg_row.h"
 #include "yb/dockv/reader_projection.h"
 
@@ -835,6 +836,7 @@ Result<bool> DocRowwiseIterator::FetchNextImpl(TableRow table_row) {
       doc_reader_ = std::make_unique<DocDBTableReader>(
           db_iter_.get(), deadline_info_, &projection_, table_type_,
           schema_packing_storage(), schema(), use_fast_backward_scan_);
+      doc_reader_->SetCollectRowControlFields(collect_row_control_fields_);
       RETURN_NOT_OK(doc_reader_->UpdateTableTombstoneTime(
           VERIFY_RESULT(GetTableTombstoneTime(row_key))));
       if (!ignore_ttl_) {
@@ -861,8 +863,10 @@ Result<bool> DocRowwiseIterator::FetchNextImpl(TableRow table_row) {
     }
 
     // Intents alone are not the whole row, e.g. a column set to NULL reads as not found. So this
-    // mode returns every row with intents.
-    if (seek_filter_ == SeekFilter::kIntentsOnly) {
+    // mode returns every row with intents. Except the table's top level key: a transaction can
+    // take a strong intent on it, e.g. a serializable one in skip prefix locks mode, but it is not
+    // a row.
+    if (seek_filter_ == SeekFilter::kIntentsOnly && !dockv::IsTopLevelIntentKey(row_key_)) {
       RETURN_NOT_OK(FillRow(table_row));
       prev_doc_found_ = DocReaderResult::kFoundNotFinished;
       break;
@@ -924,6 +928,18 @@ std::string DocRowwiseIterator::ToString() const {
 
 Result<ReadRestartData> DocRowwiseIterator::GetReadRestartData() {
   return db_iter_->GetReadRestartData();
+}
+
+const dockv::ValueControlFields& DocRowwiseIterator::row_control_fields() const {
+  static const dockv::ValueControlFields kEmpty;
+  return doc_reader_ ? doc_reader_->row_control_fields() : kEmpty;
+}
+
+Result<HybridTime> DocRowwiseIterator::row_control_fields_write_ht() const {
+  if (!doc_reader_) {
+    return HybridTime::kMin;
+  }
+  return VERIFY_RESULT(doc_reader_->row_control_fields_write_time().Decode()).hybrid_time();
 }
 
 HybridTime DocRowwiseIterator::TEST_MaxSeenHt() {
