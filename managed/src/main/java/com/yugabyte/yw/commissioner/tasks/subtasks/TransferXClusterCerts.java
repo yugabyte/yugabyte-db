@@ -15,6 +15,8 @@ import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.tasks.XClusterConfigTaskBase;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.common.NodeManager.NodeCommandType;
+import com.yugabyte.yw.common.NodeUniverseContext;
+import com.yugabyte.yw.common.NodeUniverseManager;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.models.Universe;
@@ -22,6 +24,7 @@ import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.io.File;
 import java.nio.file.Paths;
 import java.util.Optional;
+import java.util.UUID;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -43,6 +46,10 @@ public class TransferXClusterCerts extends NodeTaskBase {
     // The name of the node to copy the certificate to must be stored in nodeName field.
     // The path to the root certificate to copy on the Platform host.
     public File rootCertPath;
+    // If set, rootCertPath is ignored and the node-to-node root CA of this universe is copied, as
+    // it is when the subtask runs. A root CA rotation needs this: between its MultiCert and Reset
+    // steps the universe's CA is a temporary bundle of the old and new CAs, which Reset deletes.
+    public UUID rootCertUniverseUuid;
     // The replication group name used in the coreDB. It must have
     // <srcUniverseUuid>_<configName> format.
     public String replicationGroupName;
@@ -75,12 +82,13 @@ public class TransferXClusterCerts extends NodeTaskBase {
   @Override
   public String getName() {
     return String.format(
-        "%s(action=%s,replicationGroupName=%s,rootCertPath=%s,destinationCertsDir=%s,"
-            + "ignoreErrors=%b)",
+        "%s(action=%s,replicationGroupName=%s,rootCertPath=%s,rootCertUniverseUuid=%s,"
+            + "destinationCertsDir=%s,ignoreErrors=%b)",
         super.getName(),
         taskParams().action,
         taskParams().replicationGroupName,
         taskParams().rootCertPath,
+        taskParams().rootCertUniverseUuid,
         taskParams().destinationCertsDir,
         taskParams().ignoreErrors);
   }
@@ -92,6 +100,18 @@ public class TransferXClusterCerts extends NodeTaskBase {
     try {
       // Check that task parameters are valid.
       if (taskParams().action == Params.Action.COPY) {
+        if (taskParams().rootCertUniverseUuid != null) {
+          String rootCertPath =
+              Universe.getOrBadRequest(taskParams().rootCertUniverseUuid)
+                  .getCertificateNodetoNode();
+          if (rootCertPath == null) {
+            throw new IllegalStateException(
+                String.format(
+                    "Universe %s has no node-to-node root certificate",
+                    taskParams().rootCertUniverseUuid));
+          }
+          taskParams().rootCertPath = new File(rootCertPath);
+        }
         if (taskParams().rootCertPath == null) {
           throw new IllegalArgumentException("taskParams().rootCertPath must not be null");
         }
@@ -162,10 +182,17 @@ public class TransferXClusterCerts extends NodeTaskBase {
           destinationCertPath,
           taskParams().getUniverseUUID());
 
+      NodeUniverseContext nodeContext =
+          NodeUniverseContext.builder()
+              .universe(destinationUniverse)
+              .node(node)
+              .shellProcessContext(NodeUniverseManager.DEFAULT_CONTEXT)
+              .userIntent(taskParams().userIntent)
+              .build();
+
       // Create the parent directory for the certificate file.
       nodeUniverseManager
-          .runCommand(
-              node, destinationUniverse, ImmutableList.of("mkdir", "-p", destinationCertsDirPath))
+          .runCommand(nodeContext, ImmutableList.of("mkdir", "-p", destinationCertsDirPath))
           .processErrors("Making certificate parent directory failed");
 
       // The permission for the certs used to be set to `400` which could be problematic in the case
@@ -173,8 +200,7 @@ public class TransferXClusterCerts extends NodeTaskBase {
       if (!Util.isKubernetesBasedUniverse(destinationUniverse)) {
         nodeUniverseManager
             .runCommand(
-                node,
-                destinationUniverse,
+                nodeContext,
                 ImmutableList.of(
                     "find",
                     destinationCertsDirPath,

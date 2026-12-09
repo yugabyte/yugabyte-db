@@ -68,6 +68,7 @@ import com.yugabyte.yw.common.gflags.GFlagGroup.GroupName;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.GFlagsValidation;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
+import com.yugabyte.yw.common.inject.StaticInjectorHolder;
 import com.yugabyte.yw.common.kms.EncryptionAtRestManager;
 import com.yugabyte.yw.common.kms.util.EncryptionAtRestUtil.EncryptionKey;
 import com.yugabyte.yw.common.operator.KubernetesResourceDetails;
@@ -129,10 +130,12 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import javax.inject.Singleton;
 import javax.validation.constraints.NotNull;
+import lombok.Data;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
@@ -210,57 +213,121 @@ public class UniverseCRUDHandler {
             ? taskParams.getPrimaryCluster()
             : taskParams.getReadOnlyClusters().get(0);
     return getUpdateOptions(
-        taskParams, clusterOperation, cluster, PlacementInfoUtil.getUniverseForParams(taskParams));
+            taskParams,
+            clusterOperation,
+            cluster,
+            PlacementInfoUtil.getUniverseForParams(taskParams))
+        .getUpdateOptions();
   }
 
-  public static Set<UniverseDefinitionTaskParams.UpdateOptions> getUpdateOptions(
+  @Data
+  public static class UpdateOptionsState {
+    private boolean hasResizeChanges;
+    private Set<String> resizeRestrictions = new HashSet<>();
+    private Set<UniverseDefinitionTaskParams.UpdateOptions> updateOptions = new HashSet<>();
+  }
+
+  public static UpdateOptionsState getUpdateOptions(
       UniverseDefinitionTaskParams taskParams,
       UniverseConfigureTaskParams.ClusterOperationType clusterOperation,
       Cluster cluster,
       @Nullable Universe universe) {
+    UpdateOptionsState result = new UpdateOptionsState();
     boolean isK8s = Util.isKubernetesBasedUniverse(taskParams);
     if (clusterOperation == UniverseConfigureTaskParams.ClusterOperationType.CREATE
         || universe == null) {
-      return Collections.singleton(UniverseDefinitionTaskParams.UpdateOptions.UPDATE);
+      result.updateOptions =
+          Collections.singleton(UniverseDefinitionTaskParams.UpdateOptions.UPDATE);
+      return result;
     }
     Cluster currentCluster = universe.getCluster(cluster.uuid);
-    Set<UniverseDefinitionTaskParams.UpdateOptions> result = new HashSet<>();
     Set<NodeDetails> nodesInCluster = taskParams.getNodesInCluster(cluster.uuid);
     boolean hasChangedNodes = false;
     boolean hasRemainingNodes = false;
+    RuntimeConfGetter runtimeConfGetter =
+        StaticInjectorHolder.injector().instanceOf(RuntimeConfGetter.class);
 
-    boolean smartResizePossible =
-        ResizeNodeParams.checkResizeIsPossible(
-            cluster.uuid, currentCluster.userIntent, cluster.userIntent, universe);
+    // Checking only provider ids.
+    // Some of the provider settings are checked separately.
+    // The rest are not supposed to be changed by edit flow.
+    // Rejecting changes to the ones that cannot be edited is tracked
+    // in https://yugabyte.atlassian.net/browse/PLAT-24294
+    boolean providersChanged = !haveSameProviderIds(cluster, currentCluster);
+
+    // The resize checks resolve existing nodes against the new intent, which has no spec for a
+    // removed provider. A provider change rules out smart resize anyway, and the provider list
+    // restriction already says why.
+    String smartResizeRestriction =
+        providersChanged
+            ? null
+            : ResizeNodeParams.getResizeIsPossibleError(
+                cluster.uuid,
+                currentCluster.userIntent,
+                cluster.userIntent,
+                universe,
+                runtimeConfGetter);
+
+    boolean smartResizePossible = !providersChanged && smartResizeRestriction == null;
+
     boolean samePlacement =
         PlacementInfoUtil.isSamePlacement(currentCluster.placementInfo, cluster.placementInfo);
 
-    boolean nonNodeChanges =
-        !cluster.areTagsSame(currentCluster)
-            || !Objects.equals(
-                PlacementInfoUtil.getDefaultRegion(universe.getUniverseDetails()),
-                PlacementInfoUtil.getDefaultRegion(taskParams))
-            || PlacementInfoUtil.didAffinitizedLeadersChange(
-                currentCluster.placementInfo, cluster.placementInfo)
-            || PlacementInfoUtil.areReplicasChanged(
-                currentCluster.placementInfo, cluster.placementInfo)
-            || isRegionListUpdate(cluster, currentCluster)
-            || cluster.userIntent.replicationFactor != currentCluster.userIntent.replicationFactor
-            || isKubernetesVolumeUpdate(cluster, currentCluster)
-            || isKubernetesNodeSpecUpdate(cluster, currentCluster)
-            || isProviderSpecificationsChanged(cluster, currentCluster)
-            || (isK8s
-                && !isSameInstanceTypes(
-                    cluster.userIntent, currentCluster.userIntent, nodesInCluster))
-            || cluster.userIntent.enableExposingService
-                != currentCluster.userIntent.enableExposingService
-            || ManagedLoadBalancerUtil.isChanged(currentCluster, cluster);
+    Set<String> nonNodeChanges = new HashSet<>();
+    addIf(nonNodeChanges, !cluster.areTagsSame(currentCluster), "There are changes in tags");
+    addIf(
+        nonNodeChanges,
+        !Objects.equals(
+            PlacementInfoUtil.getDefaultRegion(universe.getUniverseDetails()),
+            PlacementInfoUtil.getDefaultRegion(taskParams)),
+        "The default region is changed");
+    addIf(
+        nonNodeChanges,
+        PlacementInfoUtil.didAffinitizedLeadersChange(
+            currentCluster.placementInfo, cluster.placementInfo),
+        "The affinitized leaders set is changed");
+    addIf(
+        nonNodeChanges,
+        PlacementInfoUtil.areReplicasChanged(currentCluster.placementInfo, cluster.placementInfo),
+        "The replicas distribution is changed");
+    addIf(
+        nonNodeChanges,
+        isRegionListUpdate(cluster, currentCluster),
+        "The list of regions is changed");
+    addIf(
+        nonNodeChanges,
+        cluster.userIntent.replicationFactor != currentCluster.userIntent.replicationFactor,
+        "The replication factor is changed");
+    addIf(
+        nonNodeChanges,
+        !providersChanged && isKubernetesVolumeUpdate(cluster, currentCluster),
+        "Kubernetes volume is changed");
+    addIf(
+        nonNodeChanges,
+        isKubernetesNodeSpecUpdate(cluster, currentCluster),
+        "Kubernetes node specification is changed");
+    addIf(nonNodeChanges, providersChanged, "The list of providers is changed");
 
-    boolean nodeSettingsChanges =
-        isAwsArnChanged(cluster, currentCluster)
-            || areCommunicationPortsChanged(taskParams, universe)
-            || currentCluster.userIntent.assignPublicIP != cluster.userIntent.assignPublicIP
-            || imageBundleChanged(currentCluster, cluster);
+    // With a new provider, nodesInCluster holds nodes that currentCluster has no spec for, and
+    // isSameInstanceTypes would NPE on them.
+    addIf(
+        nonNodeChanges,
+        isK8s
+            && !providersChanged
+            && !isSameInstanceTypes(cluster.userIntent, currentCluster.userIntent, nodesInCluster),
+        "Kubernetes instance types are changed");
+    // Only the flat enableExposingService is compared, not the per-provider exposingServiceState.
+    // Nothing directly rejects k8s universes with provider specifications, but they are not fully
+    // supported yet; the support will be added in https://yugabyte.atlassian.net/browse/PLAT-21849
+    addIf(
+        nonNodeChanges,
+        cluster.userIntent.enableExposingService != currentCluster.userIntent.enableExposingService,
+        "Kubernetes load balancer exposing state is changed");
+    addIf(
+        nonNodeChanges,
+        ManagedLoadBalancerUtil.isChanged(currentCluster, cluster),
+        "Managed load balancer state is changed");
+
+    Set<String> nodeSettingsChanges = getNodeSettingsChanges(taskParams, universe, cluster);
 
     for (NodeDetails node : nodesInCluster) {
       if (node.state == NodeState.ToBeAdded || node.state == NodeState.ToBeRemoved) {
@@ -270,54 +337,164 @@ public class UniverseCRUDHandler {
       }
     }
     if (!hasRemainingNodes) {
-      result.add(UniverseDefinitionTaskParams.UpdateOptions.FULL_MOVE);
+      result.updateOptions.add(UniverseDefinitionTaskParams.UpdateOptions.FULL_MOVE);
       if (!samePlacement) {
         smartResizePossible = false;
       }
     } else {
-      if (hasChangedNodes || !samePlacement || nonNodeChanges) {
-        result.add(UniverseDefinitionTaskParams.UpdateOptions.UPDATE);
+      if (hasChangedNodes || !samePlacement || !nonNodeChanges.isEmpty()) {
+        result.updateOptions.add(UniverseDefinitionTaskParams.UpdateOptions.UPDATE);
       } else if (GFlagsUtil.checkGFlagsByIntentChange(
           currentCluster.userIntent, cluster.userIntent)) {
-        result.add(UniverseDefinitionTaskParams.UpdateOptions.GFLAGS_UPGRADE);
+        result.updateOptions.add(UniverseDefinitionTaskParams.UpdateOptions.GFLAGS_UPGRADE);
       }
     }
-    if (smartResizePossible && !nonNodeChanges && samePlacement && !nodeSettingsChanges) {
+    // Note, that kubernetes spec update is not included here (although it looks like it should be)
+    // because it resulted in UPDATE option from the beginning.
+    result.hasResizeChanges =
+        ResizeNodeParams.hasResizeChanges(
+            currentCluster.userIntent,
+            cluster.userIntent,
+            getNodesOfKeptProviders(
+                universe.getNodesInCluster(cluster.uuid), cluster, currentCluster));
+    if (smartResizePossible
+        && nonNodeChanges.isEmpty()
+        && samePlacement
+        && nodeSettingsChanges.isEmpty()) {
       if (isSameInstanceTypes(
           cluster.userIntent,
           currentCluster.userIntent,
           taskParams.getNodesInCluster(cluster.uuid))) {
-        result.add(UniverseDefinitionTaskParams.UpdateOptions.SMART_RESIZE_NON_RESTART);
+        result.updateOptions.add(
+            UniverseDefinitionTaskParams.UpdateOptions.SMART_RESIZE_NON_RESTART);
       } else if (!isK8s) {
-        result.add(UniverseDefinitionTaskParams.UpdateOptions.SMART_RESIZE);
+        result.updateOptions.add(UniverseDefinitionTaskParams.UpdateOptions.SMART_RESIZE);
       }
+    } else {
+      if (result.hasResizeChanges && smartResizeRestriction != null) {
+        // hasResizeChanges compares DeviceInfo strictly, while getResizeIsPossibleError ignores
+        // some device differences (e.g. null current device info) and reports NOTHING_CHANGED.
+        // Those differences still rule out an in-place resize, so name them instead.
+        result.resizeRestrictions.add(
+            ResizeNodeParams.NOTHING_CHANGED.equals(smartResizeRestriction)
+                ? ResizeNodeParams.UNSUPPORTED_DEVICE_CHANGES
+                : smartResizeRestriction);
+      }
+      if (!samePlacement) {
+        result.resizeRestrictions.add("Placement has changed");
+      }
+      result.resizeRestrictions.addAll(nodeSettingsChanges);
+      result.resizeRestrictions.addAll(nonNodeChanges);
     }
     return result;
   }
 
-  private static boolean imageBundleChanged(Cluster currentCluster, Cluster cluster) {
-    return !getProviderToBundleMap(cluster.userIntent)
-        .equals(getProviderToBundleMap(currentCluster.userIntent));
+  /**
+   * Settings that can only be applied to a cluster by replacing its nodes: the cluster-wide ones,
+   * plus the per-provider ones for every provider in both the old and new cluster states.
+   */
+  public static boolean areNodeSettingsChanged(
+      UniverseDefinitionTaskParams taskParams, Universe universe, Cluster cluster) {
+    return !getNodeSettingsChanges(taskParams, universe, cluster).isEmpty();
   }
 
-  private static Map<UUID, UUID> getProviderToBundleMap(UserIntent userIntent) {
-    Map<UUID, UUID> result = new HashMap<>();
-    for (UUID providerUUID : userIntent.getAllProviderUUIDs()) {
-      result.put(providerUUID, userIntent.getImageBundleUUIDForProvider(providerUUID));
+  private static Set<String> getNodeSettingsChanges(
+      UniverseDefinitionTaskParams taskParams, Universe universe, Cluster cluster) {
+    Cluster currentCluster = universe.getCluster(cluster.uuid);
+    Set<String> reasons = new HashSet<>();
+    addClusterNodeSettingsChanges(reasons, taskParams, universe, cluster, currentCluster);
+    Set<UUID> providerUUIDs = new HashSet<>(cluster.userIntent.getAllProviderUUIDs());
+    providerUUIDs.retainAll(currentCluster.userIntent.getAllProviderUUIDs());
+    for (UUID providerUUID : providerUUIDs) {
+      addProviderNodeSettingsChanges(
+          reasons, cluster, currentCluster, Provider.getOrBadRequest(providerUUID));
     }
-    return result;
+    return reasons;
   }
 
-  private static boolean isProviderSpecificationsChanged(Cluster cluster, Cluster currentCluster) {
-    Set<UniverseDefinitionTaskParams.ProviderSpecification> current = new HashSet<>();
-    if (currentCluster.userIntent.providerSpecifications != null) {
-      current.addAll(currentCluster.userIntent.providerSpecifications);
+  private static void addIf(Set<String> reasons, boolean condition, String reason) {
+    if (condition) {
+      reasons.add(reason);
     }
-    Set<UniverseDefinitionTaskParams.ProviderSpecification> newOne = new HashSet<>();
-    if (cluster.userIntent.providerSpecifications != null) {
-      newOne.addAll(cluster.userIntent.providerSpecifications);
+  }
+
+  // Existing nodes of providers the edit keeps: the new intent has no spec for the others.
+  private static List<NodeDetails> getNodesOfKeptProviders(
+      Collection<NodeDetails> nodes, Cluster cluster, Cluster currentCluster) {
+    Set<UUID> newProviders = cluster.userIntent.getAllProviderUUIDs();
+    return nodes.stream()
+        .filter(n -> newProviders.contains(currentCluster.getProviderUUIDForNode(n)))
+        .toList();
+  }
+
+  /**
+   * Checks whether there are some changes in settings, that could be only applied by fully
+   * replacing node. This doesn't contain fields like instance type, because there is an alternative
+   * to FULL_MOVE for those fields.
+   */
+  public static boolean areNodeSettingsChanged(
+      UniverseDefinitionTaskParams taskParams,
+      Universe universe,
+      Cluster cluster,
+      Cluster currentCluster,
+      Provider provider) {
+    Set<String> reasons = new HashSet<>();
+    addClusterNodeSettingsChanges(reasons, taskParams, universe, cluster, currentCluster);
+    addProviderNodeSettingsChanges(reasons, cluster, currentCluster, provider);
+    return !reasons.isEmpty();
+  }
+
+  private static void addClusterNodeSettingsChanges(
+      Set<String> reasons,
+      UniverseDefinitionTaskParams taskParams,
+      Universe universe,
+      Cluster cluster,
+      Cluster currentCluster) {
+    if (areCommunicationPortsChanged(taskParams, universe)) {
+      LOG.debug(
+          "communicationPorts has changed from {} to {}",
+          universe.getUniverseDetails().communicationPorts,
+          taskParams.communicationPorts);
+      reasons.add("Communication ports are changed");
     }
-    return !Objects.equals(current, newOne);
+    if (currentCluster.userIntent.assignPublicIP != cluster.userIntent.assignPublicIP) {
+      LOG.debug(
+          "assignPublicIP has changed from {} to {}",
+          currentCluster.userIntent.assignPublicIP,
+          cluster.userIntent.assignPublicIP);
+      reasons.add("Whether to assign public IP is changed");
+    }
+  }
+
+  private static void addProviderNodeSettingsChanges(
+      Set<String> reasons, Cluster cluster, Cluster currentCluster, Provider provider) {
+    addIf(
+        reasons,
+        isAwsArnChanged(cluster, currentCluster, provider),
+        "The aws instance profile is changed");
+    UUID currentBundle =
+        currentCluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid());
+    UUID newBundle = cluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid());
+    if (!Objects.equals(currentBundle, newBundle)) {
+      LOG.debug("imageBundleUUID has changed from {} to {}", currentBundle, newBundle);
+      reasons.add("The image bundle is changed");
+    }
+  }
+
+  /**
+   * Verify that the set of provider ids remains the same. The changes in provider settings itself
+   * should be checked separately, since different properties can lead to different updates (tags
+   * update -> simple update operation imagebundle update -> full move, instance change -> smart
+   * resize)
+   *
+   * @param cluster new version of cluster
+   * @param currentCluster current version of cluster
+   * @return true if providers ids are same
+   */
+  @VisibleForTesting
+  static boolean haveSameProviderIds(@NotNull Cluster cluster, @NotNull Cluster currentCluster) {
+    return Objects.equals(
+        currentCluster.userIntent.getAllProviderUUIDs(), cluster.userIntent.getAllProviderUUIDs());
   }
 
   private static boolean isRegionListUpdate(Cluster cluster, Cluster currentCluster) {
@@ -357,14 +534,41 @@ public class UniverseCRUDHandler {
     return false;
   }
 
+  /**
+   * Runs {@code isChanged} on the cluster's single k8s provider. Returns false for non-k8s clusters
+   * and when the provider itself changes, which is reported and rejected separately.
+   *
+   * <p>A k8s cluster has a single provider. Nothing validates this explicitly, but the k8s tasks
+   * rely on it through {@link Util#getSingleProviderUUID}.
+   */
+  private static boolean isKubernetesPropertyUpdate(
+      Cluster cluster, Cluster currentCluster, Predicate<UUID> isChanged) {
+    if (!Util.isKubernetesBased(currentCluster)) {
+      return false;
+    }
+    UUID providerUUID = Util.getSingleProviderUUID(currentCluster);
+    if (!cluster.userIntent.getAllProviderUUIDs().contains(providerUUID)) {
+      return false;
+    }
+    return isChanged.test(providerUUID);
+  }
+
   public static boolean isKubernetesNodeSpecUpdate(Cluster cluster, Cluster currentCluster) {
-    return currentCluster.userIntent.getAllCloudTypes().contains(Common.CloudType.kubernetes)
-        && (!(Objects.equals(
-                currentCluster.userIntent.tserverK8SNodeResourceSpec,
-                cluster.userIntent.tserverK8SNodeResourceSpec)
-            && Objects.equals(
-                currentCluster.userIntent.masterK8SNodeResourceSpec,
-                cluster.userIntent.masterK8SNodeResourceSpec)));
+    return isKubernetesPropertyUpdate(
+        cluster,
+        currentCluster,
+        providerUUID -> {
+          if (!Objects.equals(
+              currentCluster.userIntent.getTserverK8SNodeResourceSpec(providerUUID),
+              cluster.userIntent.getTserverK8SNodeResourceSpec(providerUUID))) {
+            return true;
+          }
+          // Masters run only in the primary cluster.
+          return currentCluster.clusterType == ClusterType.PRIMARY
+              && !Objects.equals(
+                  currentCluster.userIntent.getMasterK8SNodeResourceSpec(providerUUID),
+                  cluster.userIntent.getMasterK8SNodeResourceSpec(providerUUID));
+        });
   }
 
   private static boolean isSameInstanceTypes(
@@ -389,16 +593,6 @@ public class UniverseCRUDHandler {
       }
     }
     return true;
-  }
-
-  public static boolean isAwsArnChanged(Cluster cluster, Cluster currentCluster) {
-    for (UUID providerUUID : cluster.userIntent.getAllProviderUUIDs()) {
-      Provider provider = Provider.getOrBadRequest(providerUUID);
-      if (isAwsArnChanged(cluster, currentCluster, provider)) {
-        return true;
-      }
-    }
-    return false;
   }
 
   public static boolean isAwsArnChanged(
@@ -563,7 +757,8 @@ public class UniverseCRUDHandler {
       }
       try {
         taskParams.updateOptions =
-            getUpdateOptions(taskParams, taskParams.clusterOperation, cluster, universe);
+            getUpdateOptions(taskParams, taskParams.clusterOperation, cluster, universe)
+                .getUpdateOptions();
       } catch (Exception e) {
         LOG.error("Failed to calculate update options", e);
       }
@@ -615,8 +810,43 @@ public class UniverseCRUDHandler {
         : (tserverDeviceInfo == null ? null : tserverDeviceInfo.clone());
   }
 
+  // On the default-region (v1) path a default region marks the cluster as old geo-partitioned,
+  // which cannot coexist with partitions. The v2 partitions path drops the default region instead.
+  // Checks the partition placements too, since only the cluster placement is read elsewhere.
+  private static void checkNoDefaultRegionWithPartitions(
+      UniverseDefinitionTaskParams taskParams, ClusterType clusterType) {
+    for (Cluster cluster : taskParams.clusters) {
+      if (cluster.clusterType != clusterType || CollectionUtils.isEmpty(cluster.getPartitions())) {
+        continue;
+      }
+      if (hasDefaultRegion(cluster.placementInfo)
+          || cluster.getPartitions().stream().anyMatch(p -> hasDefaultRegion(p.getPlacement()))) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            "Default region cannot be set for a "
+                + (clusterType == ClusterType.PRIMARY ? "primary" : "read replica")
+                + " cluster with partitions");
+      }
+    }
+  }
+
+  private static boolean hasDefaultRegion(@Nullable PlacementInfo placementInfo) {
+    return placementInfo != null
+        && placementInfo.cloudList != null
+        && placementInfo.cloudList.stream().anyMatch(c -> c.defaultRegion != null);
+  }
+
   public void checkGeoPartitioningParameters(
       Customer customer, UniverseDefinitionTaskParams taskParams, OpType op) {
+    // configure() handles one cluster at a time; create and update submit every cluster in the
+    // params, even when they arrive as UniverseConfigureTaskParams (PUT .../clusters/primary).
+    if (op == OpType.CONFIGURE) {
+      checkNoDefaultRegionWithPartitions(taskParams, taskParams.getCurrentClusterType());
+    } else {
+      for (ClusterType clusterType : Arrays.asList(ClusterType.PRIMARY, ClusterType.ASYNC)) {
+        checkNoDefaultRegionWithPartitions(taskParams, clusterType);
+      }
+    }
 
     UUID defaultRegionUUID = PlacementInfoUtil.getDefaultRegion(taskParams);
     if (defaultRegionUUID != null) {
@@ -949,6 +1179,7 @@ public class UniverseCRUDHandler {
       }
 
       isK8s = c.userIntent.getAllCloudTypes().contains(Common.CloudType.kubernetes);
+      checkYbdbInbuiltYbcIsK8sOnly(c, c.userIntent);
       c.validate(
           !cloudEnabled,
           isAuthEnforced,
@@ -1007,6 +1238,7 @@ public class UniverseCRUDHandler {
       }
       PlacementInfoUtil.updatePlacementInfo(taskParams.getNodesInCluster(c.uuid), c);
       PlacementInfoUtil.finalSanityCheckConfigure(c, taskParams.getNodesInCluster(c.uuid));
+      PlacementInfoUtil.validateNoZoneDuplicates(c.getOverallPlacement());
 
       if (c.userIntent.specificGFlags != null) {
         if (c.clusterType == ClusterType.ASYNC) {
@@ -1113,8 +1345,12 @@ public class UniverseCRUDHandler {
       UpdateOOMServiceState.EarlyoomEnablementState enablementState =
           UpdateOOMServiceState.getEarlyoomEnablementState(confGetter, taskParams, customer);
 
-      if (enablementState.isInstallationPossible()
-          && taskParams.additionalServicesStateData == null) {
+      AdditionalServicesStateData clientServicesState = taskParams.additionalServicesStateData;
+      if (clientServicesState != null) {
+        // Only an explicit earlyoomEnabled=false (or null) from the client is a user opt-out.
+        clientServicesState.setEarlyoomDisabledByUser(
+            clientServicesState.isEarlyoomEnabledSet() && !clientServicesState.isEarlyoomEnabled());
+      } else if (enablementState.isInstallationPossible()) {
         AdditionalServicesStateData servicesStateData = new AdditionalServicesStateData();
         servicesStateData.setEarlyoomConfig(enablementState.getConfig());
         servicesStateData.setEarlyoomEnabled(enablementState.isEnableByDefault());
@@ -1528,14 +1764,10 @@ public class UniverseCRUDHandler {
    */
   public UUID update(Customer customer, Universe u, UniverseDefinitionTaskParams taskParams) {
     checkCanEdit(customer, u);
-    validateFipsGFlagsForUpdate(u, taskParams);
-    checkTaskParamsForUpdate(u, taskParams);
-    // enforce user tags for cloud instances.
-    for (Cluster cluster : taskParams.clusters) {
-      validateUserTags(customer, cluster.userIntent);
-      GFlagsUtil.validateGFlagValues(cluster.userIntent);
-    }
-    validateOciInstanceTags(taskParams);
+    checkTaskParamsForUpdate(u, customer, taskParams, true);
+    // The checks above reject a change to any node's gflags. This also drops changes that don't
+    // reach a node, such as to the legacy gflags maps of a cluster with specificGFlags.
+    GFlagsUtil.keepStoredGFlags(taskParams.clusters, u);
     if (u.isYbcEnabled()) {
       taskParams.installYbc = true;
       taskParams.setEnableYbc(true);
@@ -1595,6 +1827,27 @@ public class UniverseCRUDHandler {
     }
   }
 
+  /**
+   * Inbuilt YBC ships in the Kubernetes DB image. The toggle API that turns it off refuses VM
+   * universes, so on a VM clearing it takes a full-move edit (see V482).
+   *
+   * @param typeIntent the intent to read the provider type from. On edit it is the stored one, as
+   *     the request can omit providerType. An unknown or missing type is let through, as V482
+   *     leaves those alone.
+   */
+  @VisibleForTesting
+  static void checkYbdbInbuiltYbcIsK8sOnly(Cluster cluster, UserIntent typeIntent) {
+    List<Common.CloudType> types = typeIntent.getAllCloudTypes();
+    if (cluster.clusterType == ClusterType.PRIMARY
+        && cluster.userIntent.isUseYbdbInbuiltYbc()
+        && !types.isEmpty()
+        && types.stream()
+            .noneMatch(t -> t == Common.CloudType.kubernetes || t == Common.CloudType.unknown)) {
+      throw new PlatformServiceException(
+          BAD_REQUEST, "useYbdbInbuiltYbc is supported only for Kubernetes universes.");
+    }
+  }
+
   private static void validateRegionsAndZones(Collection<UUID> providerUUIDs, Cluster cluster) {
     if (cluster.placementInfo == null) {
       return; // Otherwise tests are failing
@@ -1647,6 +1900,7 @@ public class UniverseCRUDHandler {
         taskParams.getNodesInCluster(primaryCluster.uuid), primaryCluster);
     PlacementInfoUtil.finalSanityCheckConfigure(
         primaryCluster, taskParams.getNodesInCluster(primaryCluster.uuid));
+    PlacementInfoUtil.validateNoZoneDuplicates(primaryCluster.getOverallPlacement());
     TaskType taskType = TaskType.EditUniverse;
     if (primaryCluster.userIntent.getAllCloudTypes().contains(Common.CloudType.kubernetes)) {
       taskType = TaskType.EditKubernetesUniverse;
@@ -1674,11 +1928,13 @@ public class UniverseCRUDHandler {
 
   private UUID updateCluster(
       Customer customer, Universe u, UniverseDefinitionTaskParams taskParams) {
+    checkNoDefaultRegionWithPartitions(taskParams, ClusterType.ASYNC);
     Cluster cluster = getOnlyReadReplicaOrBadRequest(taskParams.getReadOnlyClusters());
     validateConsistency(u.getUniverseDetails().getPrimaryCluster(), cluster);
     PlacementInfoUtil.updatePlacementInfo(taskParams.getNodesInCluster(cluster.uuid), cluster);
     PlacementInfoUtil.finalSanityCheckConfigure(
         cluster, taskParams.getNodesInCluster(cluster.uuid));
+    PlacementInfoUtil.validateNoZoneDuplicates(cluster.getOverallPlacement());
     TaskType taskType = TaskType.EditUniverse;
     if (cluster.userIntent.getAllCloudTypes().contains(Common.CloudType.kubernetes)) {
       taskType = TaskType.EditKubernetesUniverse;
@@ -1775,7 +2031,7 @@ public class UniverseCRUDHandler {
     return rootCA;
   }
 
-  private void checkCanEdit(Customer customer, Universe u) {
+  public void checkCanEdit(Customer customer, Universe u) {
     LOG.info(
         "Update universe {} [ {} ] customer {}.",
         u.getName(),
@@ -1920,6 +2176,7 @@ public class UniverseCRUDHandler {
       validateUserTags(customer, cluster.userIntent);
     }
     validateOciInstanceTags(taskParams);
+    checkNoDefaultRegionWithPartitions(taskParams, ClusterType.ASYNC);
 
     if (universe.isYbcEnabled()) {
       taskParams.installYbc = true;
@@ -1963,6 +2220,8 @@ public class UniverseCRUDHandler {
     }
   }
 
+  // This path is reachable but unsupported and unvalidated.
+  // Will be removed later.
   public UUID createAddOnCluster(
       Customer customer,
       Universe universe,
@@ -2086,6 +2345,10 @@ public class UniverseCRUDHandler {
     // TODO fix all other places where cluster at index 0 is assumed to be the primary cluster.
     taskParams.clusters.add(0, primaryCluster);
     validateConsistency(primaryCluster, readOnlyCluster);
+    // The new nodes join a universe already running the primary's version, so any other version,
+    // including a disabled release, can't be installed on them.
+    checkEquals(
+        c -> c.userIntent.ybSoftwareVersion, primaryCluster, readOnlyCluster, "Software version");
 
     if (readOnlyCluster.userIntent.provider != null) {
       // Oldstyle universe.
@@ -2159,6 +2422,7 @@ public class UniverseCRUDHandler {
         taskParams.getNodesInCluster(readOnlyCluster.uuid), readOnlyCluster);
     PlacementInfoUtil.finalSanityCheckConfigure(
         readOnlyCluster, taskParams.getNodesInCluster(readOnlyCluster.uuid));
+    PlacementInfoUtil.validateNoZoneDuplicates(readOnlyCluster.getOverallPlacement());
 
     // Submit the task to create the cluster.
     UUID taskUUID = commissioner.submit(taskType, taskParams);
@@ -2583,6 +2847,7 @@ public class UniverseCRUDHandler {
   public UUID updateDiskSize(
       Customer customer, Universe universe, DiskIncreaseFormData taskParams) {
     LOG.info("Disk Size Increase {} for {}.", customer.getUuid(), universe.getUniverseUUID());
+    GFlagsUtil.keepStoredGFlags(taskParams.clusters, universe);
     if (taskParams.size == 0) {
       throw new PlatformServiceException(BAD_REQUEST, "Size cannot be 0.");
     }
@@ -2941,14 +3206,16 @@ public class UniverseCRUDHandler {
     }
   }
 
-  // TODO This is used by calls originating from the UI that are not in swagger APIs. More
-  // validations may be needed later like checking the fields of all NodeDetails objects because
-  // the existing nodes in the universe are replaced by these nodes in the task params. UI sends
-  // all the nodes irrespective of the cluster. Only the cluster getting updated, is sent in the
-  // request.
-  private void checkTaskParamsForUpdate(
-      Universe universe, UniverseDefinitionTaskParams taskParams) {
-
+  // TODO More validations may be needed later like checking the fields of all NodeDetails objects
+  //  because the existing nodes in the universe are replaced by these nodes in the task params.
+  //  UI sends all the nodes irrespective of the cluster. Only the cluster getting updated,
+  //  is sent in the request.
+  public void checkTaskParamsForUpdate(
+      Universe universe,
+      Customer customer,
+      UniverseDefinitionTaskParams taskParams,
+      boolean checkUpdateOptions) {
+    validateFipsGFlagsForUpdate(universe, taskParams);
     checkInstanceTypeConsistency(universe);
 
     UniverseDefinitionTaskParams universeDetails = universe.getUniverseDetails();
@@ -2991,31 +3258,35 @@ public class UniverseCRUDHandler {
               universe.getCluster(cluster.uuid).userIntent.getManagedLoadBalancer(),
               cluster.userIntent.getManagedLoadBalancer()));
     }
-
-    Set<UniverseDefinitionTaskParams.UpdateOptions> updateOptions =
-        getUpdateOptions(taskParams, UniverseConfigureTaskParams.ClusterOperationType.EDIT);
-    if (!updateOptions.contains(UniverseDefinitionTaskParams.UpdateOptions.UPDATE)
-        && !updateOptions.contains(UniverseDefinitionTaskParams.UpdateOptions.FULL_MOVE)) {
-      throw new PlatformServiceException(
-          BAD_REQUEST, "No changes that could be applied by EditUniverse");
+    if (checkUpdateOptions) {
+      Set<UniverseDefinitionTaskParams.UpdateOptions> updateOptions =
+          getUpdateOptions(taskParams, UniverseConfigureTaskParams.ClusterOperationType.EDIT);
+      if (!updateOptions.contains(UniverseDefinitionTaskParams.UpdateOptions.UPDATE)
+          && !updateOptions.contains(UniverseDefinitionTaskParams.UpdateOptions.FULL_MOVE)) {
+        throw new PlatformServiceException(
+            BAD_REQUEST, "No changes that could be applied by EditUniverse");
+      }
     }
+
+    validateOciInstanceTags(taskParams);
 
     UniverseTaskParams.CommunicationPorts communicationPorts = taskParams.communicationPorts;
     if (communicationPorts != null
         && !Objects.equals(communicationPorts, universe.getUniverseDetails().communicationPorts)
-        && universe
-            .getUniverseDetails()
-            .getPrimaryCluster()
-            .userIntent
-            .getAllCloudTypes()
-            .contains(Common.CloudType.kubernetes)) {
+        && isK8s) {
       throw new PlatformServiceException(
           BAD_REQUEST, "Cannot change communication ports for k8s universe");
     }
     boolean rfChangeEnabled = confGetter.getGlobalConf(GlobalConfKeys.enableRFChange);
 
     for (Cluster newCluster : taskParams.clusters) {
+      // enforce user tags for cloud instances.
+      validateUserTags(customer, newCluster.userIntent);
+      GFlagsUtil.validateGFlagValues(newCluster.userIntent);
+
       Cluster curCluster = universe.getCluster(newCluster.uuid);
+      checkYbdbInbuiltYbcIsK8sOnly(newCluster, curCluster.userIntent);
+
       if (isK8s
           && !Objects.equals(
               Util.getSingleProviderUUID(curCluster), Util.getSingleProviderUUID(newCluster))) {
@@ -3043,24 +3314,52 @@ public class UniverseCRUDHandler {
           curCluster.userIntent.useNodeToNodeClientCerts;
       UserIntent newIntent = newCluster.userIntent;
       UserIntent curIntent = curCluster.userIntent;
+      Set<UUID> currentProviderUUIDs = new HashSet<>(curIntent.getAllProviderUUIDs());
       for (UUID providerUUID : newIntent.getAllProviderUUIDs()) {
-        if (!Objects.equals(
-            newIntent.getImageBundleUUIDForProvider(providerUUID),
-            curIntent.getImageBundleUUIDForProvider(providerUUID))) {
+        UUID newBundleUuid = newIntent.getImageBundleUUIDForProvider(providerUUID);
+        // A provider added in this edit has no current bundle.
+        UUID curBundleUuid =
+            currentProviderUUIDs.contains(providerUUID)
+                ? curIntent.getImageBundleUUIDForProvider(providerUUID)
+                : null;
+        if (!Objects.equals(newBundleUuid, curBundleUuid)) {
           Provider provider = Provider.getOrBadRequest(providerUUID);
-          ImageBundle newBundle =
-              ImageBundle.getOrBadRequest(
-                  provider.getUuid(), newIntent.getImageBundleUUIDForProvider(providerUUID));
+          ImageBundle newBundle = ImageBundle.getOrBadRequest(provider.getUuid(), newBundleUuid);
           ImageBundleUtil.checkArchMatchesUniverse(universe, newBundle);
         }
       }
+      boolean newPartitioned = !CollectionUtils.isEmpty(newCluster.getPartitions());
+      boolean currentPartitioned = !CollectionUtils.isEmpty(curCluster.getPartitions());
 
-      if (CollectionUtils.isEmpty(newCluster.getPartitions())
-          != CollectionUtils.isEmpty(curCluster.getPartitions())) {
+      if (!newPartitioned && currentPartitioned) {
         throw new PlatformServiceException(BAD_REQUEST, "Cannot change geo partitions state");
       }
-      if (!CollectionUtils.isEmpty(newCluster.getPartitions())) {
-        PlacementInfoUtil.validatePartitions(newCluster, curCluster);
+      if (newPartitioned) {
+        if (newCluster.clusterType == ClusterType.ASYNC && newCluster.getPartitions().size() > 1) {
+          throw new PlatformServiceException(
+              BAD_REQUEST, "Multiple partitions for readonly cluster is not supported");
+        }
+        if (!currentPartitioned) {
+          PlacementInfoUtil.validatePartitions(newCluster, null);
+          // The default partition takes over the whole cluster's data, so its RF is the cluster
+          // RF and changing it needs the same gate as a plain RF change.
+          newCluster.getPartitions().stream()
+              .filter(UniverseDefinitionTaskParams.PartitionInfo::isDefaultPartition)
+              .findFirst()
+              .ifPresent(
+                  p -> {
+                    if (p.getReplicationFactor() != curCluster.userIntent.replicationFactor
+                        && !rfChangeEnabled
+                        && curCluster.clusterType == ClusterType.PRIMARY) {
+                      throw new PlatformServiceException(BAD_REQUEST, "RF change is not available");
+                    }
+                  });
+        } else {
+          PlacementInfoUtil.validatePartitions(newCluster, curCluster);
+        }
+      }
+      // Validating the case when both old and new have partitions.
+      if (newPartitioned && currentPartitioned) {
         Map<UUID, UniverseDefinitionTaskParams.PartitionInfo> currentMap =
             curCluster.getPartitions().stream().collect(Collectors.toMap(g -> g.getUuid(), g -> g));
         Map<UUID, UniverseDefinitionTaskParams.PartitionInfo> newMap =
@@ -3092,10 +3391,6 @@ public class UniverseCRUDHandler {
               throw new PlatformServiceException(
                   BAD_REQUEST, "Cannot modify partition without renaming tablespace");
             }
-          }
-          if (newCluster.clusterType == ClusterType.ASYNC && newMap.size() > 1) {
-            throw new PlatformServiceException(
-                BAD_REQUEST, "Multiple partitions for readonly cluster is not supported");
           }
         }
       }
@@ -3129,50 +3424,6 @@ public class UniverseCRUDHandler {
             mappings.put("volume size", d -> d.volumeSize); // We can edit volume size for k8s.
           }
           verifyDeviceUnchanged(newDeviceInfo, curDeviceInfo, mappings, nodeDetails.nodeName);
-          Map<String, String> curMasterGFlags =
-              GFlagsUtil.getGFlagsForNode(
-                  nodeDetails,
-                  UniverseTaskBase.ServerType.MASTER,
-                  curCluster,
-                  universeDetails.clusters);
-          Map<String, String> curTserverGFlags =
-              GFlagsUtil.getGFlagsForNode(
-                  nodeDetails,
-                  UniverseTaskBase.ServerType.TSERVER,
-                  curCluster,
-                  universeDetails.clusters);
-          List<Cluster> newClusters = new ArrayList<>();
-          newClusters.add(newCluster); // There is only one cluster in update taskParams.
-          universe.getUniverseDetails().clusters.stream()
-              .filter(c -> !c.uuid.equals(newCluster.uuid))
-              .forEach(newClusters::add);
-          Map<String, String> newMasterGFlags =
-              GFlagsUtil.getGFlagsForNode(
-                  nodeDetails, UniverseTaskBase.ServerType.MASTER, newCluster, newClusters);
-          Map<String, String> newTserverGFlags =
-              GFlagsUtil.getGFlagsForNode(
-                  nodeDetails, UniverseTaskBase.ServerType.TSERVER, newCluster, newClusters);
-          if (!Objects.equals(curMasterGFlags, newMasterGFlags)) {
-            throw new PlatformServiceException(
-                BAD_REQUEST,
-                String.format(
-                    "Cannot change master gflags for existing node %s"
-                        + " through EditUniverse: from %s to %s",
-                    nodeDetails.nodeName,
-                    redactGFlags(curMasterGFlags, curIntent),
-                    redactGFlags(newMasterGFlags, curIntent)));
-          }
-          if (!Objects.equals(curTserverGFlags, newTserverGFlags)) {
-            throw new PlatformServiceException(
-                BAD_REQUEST,
-                String.format(
-                    "Cannot change tserver gflags for existing node %s"
-                        + " through EditUniverse: from %s to %s",
-                    nodeDetails.nodeName,
-                    redactGFlags(curTserverGFlags, curIntent),
-                    redactGFlags(newTserverGFlags, curIntent)));
-          }
-
           if (!Objects.equals(curIntent.useSystemd, newIntent.useSystemd)) {
             throw new PlatformServiceException(
                 BAD_REQUEST,
@@ -3203,10 +3454,60 @@ public class UniverseCRUDHandler {
                 BAD_REQUEST,
                 String.format(
                     "Cannot change multi-tenancy config for existing node %s"
-                        + " through EditUniverse",
+                        + " through EditUniverse: from %s to %s",
                     nodeDetails.nodeName,
                     curIntent.getMultiTenancy(),
                     newIntent.getMultiTenancy()));
+          }
+        }
+        // New nodes too: a full move or a new AZ would otherwise apply the request's gflags
+        // to the new nodes and store them, which only the gflags upgrade API may do.
+        if (nodeDetails.state != NodeState.ToBeRemoved) {
+          String nodeState = nodeDetails.state == NodeState.ToBeAdded ? "new" : "existing";
+          Map<String, String> curMasterGFlags =
+              GFlagsUtil.getGFlagsForNode(
+                  nodeDetails,
+                  UniverseTaskBase.ServerType.MASTER,
+                  curCluster,
+                  universeDetails.clusters);
+          Map<String, String> curTserverGFlags =
+              GFlagsUtil.getGFlagsForNode(
+                  nodeDetails,
+                  UniverseTaskBase.ServerType.TSERVER,
+                  curCluster,
+                  universeDetails.clusters);
+          List<Cluster> newClusters = new ArrayList<>();
+          newClusters.add(newCluster); // There is only one cluster in update taskParams.
+          universe.getUniverseDetails().clusters.stream()
+              .filter(c -> !c.uuid.equals(newCluster.uuid))
+              .forEach(newClusters::add);
+          Map<String, String> newMasterGFlags =
+              GFlagsUtil.getGFlagsForNode(
+                  nodeDetails, UniverseTaskBase.ServerType.MASTER, newCluster, newClusters);
+          Map<String, String> newTserverGFlags =
+              GFlagsUtil.getGFlagsForNode(
+                  nodeDetails, UniverseTaskBase.ServerType.TSERVER, newCluster, newClusters);
+          if (!Objects.equals(curMasterGFlags, newMasterGFlags)) {
+            throw new PlatformServiceException(
+                BAD_REQUEST,
+                String.format(
+                    "Cannot change master gflags for %s node %s through EditUniverse, use"
+                        + " the gflags upgrade API: from %s to %s",
+                    nodeState,
+                    nodeDetails.nodeName,
+                    redactGFlags(curMasterGFlags, curIntent),
+                    redactGFlags(newMasterGFlags, curIntent)));
+          }
+          if (!Objects.equals(curTserverGFlags, newTserverGFlags)) {
+            throw new PlatformServiceException(
+                BAD_REQUEST,
+                String.format(
+                    "Cannot change tserver gflags for %s node %s through EditUniverse, use"
+                        + " the gflags upgrade API: from %s to %s",
+                    nodeState,
+                    nodeDetails.nodeName,
+                    redactGFlags(curTserverGFlags, curIntent),
+                    redactGFlags(newTserverGFlags, curIntent)));
           }
         }
       }

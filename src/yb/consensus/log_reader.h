@@ -96,6 +96,9 @@ class LogReader {
                                       SegmentSequence* segments,
                                       std::string* retention_details = nullptr) const;
 
+  // Whether GC keeps the segment, and so every later one, while `index` is needed.
+  static bool SegmentMayHoldIndex(const ReadableLogSegment& segment, int64_t index);
+
   // Return the minimum replicate index that is retained in the currently available
   // logs. May return -1 if no replicates have been logged.
   int64_t GetMinReplicateIndex() const;

@@ -24,6 +24,7 @@ import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
 import com.yugabyte.yw.common.CallHomeManager;
 import com.yugabyte.yw.common.KubernetesOverridesRedactor;
 import com.yugabyte.yw.common.NodeUIApiHelper;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.NodeUniverseManager;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.RedactingService;
@@ -536,8 +537,11 @@ public class GFlagsUtil {
 
     UniverseDefinitionTaskParams universeDetails = universe.getUniverseDetails();
     Cluster cluster = universeDetails.getClusterByUuid(node.placementUuid);
-    UserIntent userIntent = cluster.userIntent;
-    Provider provider = Util.getProviderForNode(node, cluster);
+    UserIntent userIntent = taskParam.userIntent;
+    if (userIntent == null) {
+      userIntent = cluster.userIntent;
+    }
+    Provider provider = Util.getProviderByAz(node.azUuid);
     String ybHomeDir = provider.getYbHome();
     Map<String, String> ybcFlags = new TreeMap<>();
     ybcFlags.put("v", "1");
@@ -605,7 +609,7 @@ public class GFlagsUtil {
     String ybcTempDir = GFlagsUtil.getCustomTmpDirectory(confGetter, node, universe);
     // PLAT-10007 use ybc-data instead of /tmp
     if (ybcTempDir.equals("/tmp")) {
-      ybcTempDir = getDataDirectoryPath(universe, node, config) + "/ybc-data";
+      ybcTempDir = getDataDirectoryPath(provider, userIntent, node, config) + "/ybc-data";
     }
     ybcFlags.put(TMP_DIRECTORY, ybcTempDir);
     if (EncryptionInTransitUtil.isRootCARequired(taskParam)) {
@@ -1581,6 +1585,45 @@ public class GFlagsUtil {
     KubernetesOverridesRedactor.restore(
         null, userIntent.universeOverrides, "Kubernetes universe overrides");
     KubernetesOverridesRedactor.restoreAz(null, userIntent.azOverrides);
+  }
+
+  /**
+   * Replaces the gflags of each cluster the universe already has with its stored gflags. Only the
+   * gflags and resize APIs apply gflags to the nodes; any other API that stored request gflags
+   * would leave YBA's record out of step with the nodes, or apply them only to the nodes it
+   * touches. Clusters not stored yet, such as a read replica being added, keep the request's
+   * gflags.
+   */
+  public static void keepStoredGFlags(List<Cluster> clusters, Universe universe) {
+    if (clusters == null || universe == null || universe.getUniverseDetails() == null) {
+      return;
+    }
+    for (Cluster cluster : clusters) {
+      Cluster stored = universe.getUniverseDetails().getClusterByUuid(cluster.uuid);
+      if (cluster.userIntent == null
+          || stored == null
+          || stored.userIntent == null
+          || cluster == stored) {
+        continue;
+      }
+      UserIntent src = stored.userIntent;
+      UserIntent dst = cluster.userIntent;
+      if (!Objects.equals(
+              MapUtils.emptyIfNull(dst.masterGFlags), MapUtils.emptyIfNull(src.masterGFlags))
+          || !Objects.equals(
+              MapUtils.emptyIfNull(dst.tserverGFlags), MapUtils.emptyIfNull(src.tserverGFlags))
+          || !Objects.equals(dst.specificGFlags, src.specificGFlags)) {
+        // No values: they may be secrets.
+        log.warn(
+            "Ignoring gflags in the request for cluster {} of universe {}: change gflags through"
+                + " the gflags upgrade API",
+            cluster.uuid,
+            universe.getUniverseUUID());
+      }
+      dst.masterGFlags = src.masterGFlags == null ? null : new HashMap<>(src.masterGFlags);
+      dst.tserverGFlags = src.tserverGFlags == null ? null : new HashMap<>(src.tserverGFlags);
+      dst.specificGFlags = src.specificGFlags == null ? null : src.specificGFlags.clone();
+    }
   }
 
   /**
@@ -2805,15 +2848,14 @@ public class GFlagsUtil {
       try {
         ShellResponse response =
             nodeUniverseManager.runCommand(
-                nodeDetails,
-                universe,
+                NodeUniverseContext.of(
+                    universe, nodeDetails, ShellProcessContext.builder().build()),
                 Arrays.asList(
                     "cat",
                     provider.getYbHome()
                         + "/"
                         + serverType.name().toLowerCase()
-                        + "/conf/server.conf"),
-                ShellProcessContext.builder().build());
+                        + "/conf/server.conf"));
         String contents = response.extractRunCommandOutput();
         return parseConfigContents(contents);
       } catch (Exception ignored) {
@@ -3017,6 +3059,12 @@ public class GFlagsUtil {
               + RedactingService.SECRET_REPLACEMENT
               + " in ldapbindpasswd; the real password cannot be recovered."
               + " Submit ysql_hba_conf_csv with the actual ldapbindpasswd.");
+    }
+    // API responses redact the whole value when the per-password redaction fails, so a value that
+    // is only REDACTED stands for the stored one.
+    if (newYsqlHbaConf.trim().equals(RedactingService.SECRET_REPLACEMENT)) {
+      mergedGFlags.put(hbaFlag, existingYsqlHbaConf);
+      return;
     }
     // Redact the YBA metadata's ysql_hba_conf_csv value and compare with user input. Gflags
     // upgrades trim the values they receive, and the stored value may be untrimmed.
