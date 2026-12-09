@@ -286,6 +286,30 @@ public class Release extends Model {
     save();
   }
 
+  /** Saves a user-requested state change, rejecting any but ACTIVE<->DISABLED while in use. */
+  public void updateState(ReleaseState newState) {
+    if (newState == this.state) {
+      return;
+    }
+    if (!isActiveDisabledToggle(this.state, newState) && !getUniverses().isEmpty()) {
+      throw new PlatformServiceException(
+          BAD_REQUEST, "cannot change state of in-use release " + releaseUUID);
+    }
+    // Only YBA sets INCOMPLETE, and setState refuses to leave it, so a release with a Linux
+    // artifact that a user moved to INCOMPLETE could never change state again.
+    if (newState == ReleaseState.INCOMPLETE) {
+      throw new PlatformServiceException(BAD_REQUEST, "Invalid release state: " + newState);
+    }
+    saveState(newState);
+  }
+
+  // Universes on a disabled release keep running and can still be upgraded off it, so disabling
+  // only blocks new selections of the version and is safe while the release is in use.
+  private static boolean isActiveDisabledToggle(ReleaseState from, ReleaseState to) {
+    return (from == ReleaseState.ACTIVE && to == ReleaseState.DISABLED)
+        || (from == ReleaseState.DISABLED && to == ReleaseState.ACTIVE);
+  }
+
   @Override
   public boolean delete() {
     try (Transaction transaction = DB.beginTransaction()) {

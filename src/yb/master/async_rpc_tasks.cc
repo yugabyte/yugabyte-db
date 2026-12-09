@@ -19,6 +19,7 @@
 #include "yb/consensus/consensus_meta.h"
 
 #include "yb/master/async_rpc_tasks_base.h"
+#include "yb/master/catalog_manager_util.h"
 #include "yb/master/master.h"
 #include "yb/master/master_cluster.proxy.h"
 #include "yb/master/master_test.proxy.h"
@@ -37,12 +38,17 @@ using namespace std::literals;
 
 DEFINE_test_flag(bool, stuck_add_tablet_to_table_task_enabled, false, "description");
 
+DEFINE_test_flag(string, stuck_add_table_to_tablet_id, "",
+    "Tablet ID for which AddTableToTablet tasks get stuck, as with "
+    "TEST_stuck_add_tablet_to_table_task_enabled.");
+
 DEFINE_test_flag(bool, fail_async_delete_replica_task, false,
                  "When set, transition all delete replica tasks to a failed state.");
 
 DEFINE_test_flag(string, skip_async_insert_packed_schema_for_tablet_id, "",
     "Tablet ID to skip AsyncInsertPackedSchemaForXClusterTarget requests for.");
 
+DECLARE_bool(enable_tiered_storage);
 DECLARE_int32(tablet_creation_timeout_ms);
 DECLARE_int32(TEST_slowdown_alter_table_rpcs_ms);
 
@@ -66,6 +72,42 @@ using tserver::TabletServerErrorPB;
 // ============================================================================
 //  Class AsyncCreateReplica.
 // ============================================================================
+namespace {
+
+// The tier a new replica of this table belongs on: that of the placement its peer type is part
+// of (live replicas for voters, for observers the read replica placement whose uuid is the
+// tserver's, as the balancer's read replica run picks it). Empty when the placement names no
+// tier, and for a transaction status table: its tablets have no regular RocksDB, so there is
+// nothing to place and a target would only make the reconciler complain.
+std::string TargetStorageTierForPeer(
+    Master* master, const TableInfoPtr& table, const consensus::RaftConfigPB& config,
+    const std::string& ts_uuid) {
+  if (table->GetTableType() == TRANSACTION_STATUS_TABLE_TYPE) {
+    return std::string();
+  }
+  const auto replication_info =
+      master->catalog_manager()->GetTableReplicationInfoWithDefault(table);
+  for (const auto& peer : config.peers()) {
+    if (peer.permanent_uuid() != ts_uuid) {
+      continue;
+    }
+    if (peer.member_type() == consensus::PeerMemberType::OBSERVER ||
+        peer.member_type() == consensus::PeerMemberType::PRE_OBSERVER) {
+      auto ts_desc = master->ts_manager()->LookupTSByUUID(ts_uuid);
+      if (!ts_desc.ok()) {
+        return std::string();
+      }
+      const auto* placement = CatalogManagerUtil::FindReadReplicaPlacement(
+          replication_info, (*ts_desc)->placement_uuid());
+      return placement ? placement->storage_tier() : std::string();
+    }
+    return replication_info.live_replicas().storage_tier();
+  }
+  return std::string();
+}
+
+}  // namespace
+
 AsyncCreateReplica::AsyncCreateReplica(Master *master,
                                        ThreadPool *callback_pool,
                                        const string& permanent_uuid,
@@ -99,6 +141,15 @@ AsyncCreateReplica::AsyncCreateReplica(Master *master,
   req_.mutable_partition_schema()->CopyFrom(table_pb.partition_schema());
   req_.mutable_config()->CopyFrom(tablet_pb.committed_consensus_state().config());
   req_.set_colocated(tablet_pb.colocated());
+  // Tiered storage: a replica of a table in a tiered tablespace is born on that tier, so it never
+  // needs a migration. Absent means the tserver's default tier, not "no preference".
+  if (FLAGS_enable_tiered_storage) {
+    const auto target_tier = TargetStorageTierForPeer(
+        master, tablet->table(), tablet_pb.committed_consensus_state().config(), permanent_uuid);
+    if (!target_tier.empty()) {
+      req_.set_target_storage_tier(target_tier);
+    }
+  }
   if (table_pb.has_index_info()) {
     req_.mutable_index_info()->CopyFrom(table_pb.index_info());
   }
@@ -512,6 +563,9 @@ bool AsyncDeleteReplica::RetryTaskAfterRPCFailure(const Status& status) {
 // ============================================================================
 void AsyncAlterTable::HandleResponse(int attempt) {
   ADOPT_WAIT_STATE(wait_state_);
+  // Before the task can complete: a dispatcher waiting on the batch tracker may read the master's
+  // clock as soon as it does, and that clock must include this tablet's time.
+  server::UpdateClock(resp_, master_->clock());
   if (PREDICT_FALSE(FLAGS_TEST_slowdown_alter_table_rpcs_ms > 0)) {
     VLOG_WITH_PREFIX(1) << "Sleeping for " << tablet_->tablet_id()
                         << FLAGS_TEST_slowdown_alter_table_rpcs_ms
@@ -541,7 +595,8 @@ void AsyncAlterTable::HandleResponse(int attempt) {
     // done before transitioning to complete state.
     // If there is an error while populating the cdc_state table, it can be ignored here
     // as it will be handled in CatalogManager::CreateNewXReplStream
-    if (cdc_sdk_stream_id_) {
+    if (cdc_sdk_stream_id_ &&
+        (!cdc_alter_batch_tracker_ || cdc_alter_batch_tracker_->UpdatesCdcState(table()->id()))) {
       auto sync_point_tablet = tablet_id();
       TEST_SYNC_POINT_CALLBACK("AsyncAlterTable::CDCSDKCreateStream", &sync_point_tablet);
 
@@ -566,8 +621,6 @@ void AsyncAlterTable::HandleResponse(int attempt) {
     VLOG_WITH_PREFIX(1)
         << "TS " << permanent_uuid() << " completed: for version " << schema_version_;
   }
-
-  server::UpdateClock(resp_, master_->clock());
 
   if (state() == MonitoredTaskState::kComplete) {
     // TODO: proper error handling here. Not critical, since TSHeartbeat will retry on failure.
@@ -695,6 +748,34 @@ bool AsyncBackfillDone::SendRequest(int attempt) {
   VLOG_WITH_PREFIX(1)
       << "Send backfill done request to " << permanent_uuid() << " for " << tablet_->tablet_id()
       << " (attempt " << attempt << "):\n" << req.DebugString();
+  return true;
+}
+
+bool AsyncMarkNonConcurrentIndexDone::SendRequest(int attempt) {
+  VLOG_WITH_PREFIX(1)
+      << "Send mark non-concurrent index done request to " << permanent_uuid() << " for "
+      << tablet_->tablet_id() << " version " << schema_version_ << " waiting for a read lock.";
+
+  tablet::ChangeMetadataRequestPB req;
+  {
+    auto l = table_->LockForRead();
+    VLOG_WITH_PREFIX(1)
+        << "Send mark non-concurrent index done request to " << permanent_uuid() << " for "
+        << tablet_->tablet_id() << " version " << schema_version_ << " obtained the read lock.";
+
+    req.set_backfill_done_table_id(table_id_);
+    req.set_dest_uuid(permanent_uuid());
+    req.set_tablet_id(tablet_->tablet_id());
+    req.set_propagated_hybrid_time(master_->clock()->Now().ToUint64());
+    req.set_mark_non_concurrent_index_done(true);
+    req.set_birth_time(birth_time_);
+    schema_version_ = l->pb.version();
+  }
+
+  ts_admin_proxy_->MarkNonConcurrentIndexDoneAsync(req, &resp_, &rpc_, BindRpcCallback());
+  VLOG_WITH_PREFIX(1)
+      << "Send mark non-concurrent index done request to " << permanent_uuid() << " for "
+      << tablet_->tablet_id() << " (attempt " << attempt << "):\n" << req.DebugString();
   return true;
 }
 
@@ -1127,8 +1208,8 @@ void AsyncAddTableToTablet::HandleResponse(int attempt) {
   }
   if (!*tablets_running_result) {
     // A vector index shares the indexed table's tablets, which may include split children the
-    // master has not yet seen RUNNING. Wait for them without resending the RPC: re-adding a
-    // vector index to a tablet is not idempotent.
+    // master has not yet seen RUNNING. Wait for them without resending the RPC: the tablet has
+    // added the table already and could be gone by now (a split parent).
     LOG_WITH_PREFIX(INFO) << "Not all tablets are running yet, waiting before promoting table";
     table_added_ = true;
     TransitionToWaitingState(MonitoredTaskState::kRunning);
@@ -1155,7 +1236,8 @@ Status AsyncAddTableToTablet::PickReplica() {
 }
 
 bool AsyncAddTableToTablet::SendRequest(int attempt) {
-  if (PREDICT_FALSE(FLAGS_TEST_stuck_add_tablet_to_table_task_enabled)) {
+  if (PREDICT_FALSE(FLAGS_TEST_stuck_add_tablet_to_table_task_enabled) ||
+      PREDICT_FALSE(tablet_id_ == FLAGS_TEST_stuck_add_table_to_tablet_id)) {
     LOG_WITH_FUNC(WARNING) << "Causing the task to get stuck";
     return true;
   }
@@ -1450,6 +1532,86 @@ bool AsyncApplyXClusterGuardedInfoIfNewer::SendRequest(int attempt) {
 }
 
 void AsyncApplyXClusterGuardedInfoIfNewer::Finished(const Status& status) { callback_(status); }
+
+////////////////////////////////////////////////////////////
+// AsyncAlterTabletTier
+////////////////////////////////////////////////////////////
+AsyncAlterTabletTier::AsyncAlterTabletTier(
+    Master* master, ThreadPool* callback_pool, const TabletInfoPtr& tablet,
+    const TabletServerId& ts_uuid, std::string target_tier, LeaderEpoch epoch,
+    std::string reason)
+    : RetrySpecificTSRpcTaskWithTable(
+          master, callback_pool, ts_uuid, tablet->table(), std::move(epoch),
+          /* async_task_throttler */ nullptr),
+      tablet_(tablet),
+      target_tier_(std::move(target_tier)),
+      reason_(std::move(reason)) {
+  deadline_ = UnresponsiveDeadline();
+}
+
+TabletId AsyncAlterTabletTier::tablet_id() const {
+  return tablet_->tablet_id();
+}
+
+std::string AsyncAlterTabletTier::description() const {
+  return Format(
+      "AlterTabletTier RPC for tablet $0 ($1) on TS=$2 to tier $3: $4", tablet_id(), table_name(),
+      permanent_uuid_, target_tier_, reason_);
+}
+
+bool AsyncAlterTabletTier::SendRequest(int attempt) {
+  tserver::AlterTabletTierRequestPB req;
+  req.set_dest_uuid(permanent_uuid_);
+  req.set_tablet_id(tablet_id());
+  req.set_target_tier(target_tier_);
+  ts_admin_proxy_->AlterTabletTierAsync(req, &resp_, &rpc_, BindRpcCallback());
+  VLOG_WITH_PREFIX(1) << "Sent AlterTabletTier to " << permanent_uuid_ << " (attempt " << attempt
+                      << "): " << req.ShortDebugString();
+  return true;
+}
+
+void AsyncAlterTabletTier::HandleResponse(int attempt) {
+  if (!resp_.has_error()) {
+    LOG_WITH_PREFIX(INFO) << "Tiered storage: replica of tablet " << tablet_id() << " on TS "
+                          << permanent_uuid_ << " now targets tier '" << target_tier_
+                          << "': " << resp_.migration().ShortDebugString();
+    TransitionToCompleteState();
+    return;
+  }
+  const auto status = StatusFromPB(resp_.error().status());
+  switch (resp_.error().code()) {
+    case TabletServerErrorPB::TABLET_NOT_FOUND:
+      // The replica is gone; the balancer re-derives the replica set on its next run.
+      LOG_WITH_PREFIX(WARNING) << "AlterTabletTier for tablet " << tablet_id() << " on TS "
+                               << permanent_uuid_ << ": tablet not found, not retrying: "
+                               << status;
+      TransitionToCompleteState();
+      return;
+    case TabletServerErrorPB::STORAGE_TIER_NOT_AVAILABLE:
+      // The node has no disk on that tier: a placement problem, not a migration. Nothing moves
+      // the replica to a node that has the tier yet; the balancer logs and skips it.
+      LOG_WITH_PREFIX(WARNING) << "AlterTabletTier for tablet " << tablet_id() << " on TS "
+                               << permanent_uuid_ << ": no data directory on tier '"
+                               << target_tier_ << "', not retrying: " << status;
+      TransitionToCompleteState();
+      return;
+    default:
+      break;
+  }
+  if (status.IsNotSupported()) {
+    // Tiered storage is off on that tserver; retrying cannot change that.
+    LOG_WITH_PREFIX(WARNING) << "AlterTabletTier for tablet " << tablet_id() << " on TS "
+                             << permanent_uuid_ << " refused, not retrying: " << status;
+    TransitionToCompleteState();
+    return;
+  }
+  // IllegalState (still bootstrapping, no regular DB) and any other transient error: the base
+  // class retries with backoff until the unresponsive deadline. A pass already in flight is not
+  // one of them: the tserver reports its progress as success.
+  LOG_WITH_PREFIX(WARNING) << "AlterTabletTier for tablet " << tablet_id() << " on TS "
+                           << permanent_uuid_ << " failed (attempt " << attempt
+                           << "), will retry: " << status;
+}
 
 // ============================================================================
 //  Class AsyncTsTestRetry.

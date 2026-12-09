@@ -237,8 +237,8 @@ def run_text(linter: Linter, files: list[str]) -> list[Message]:
     return msgs
 
 
-def run_pep8(linter: Linter, files: list[str]) -> list[Message]:
-    """Run pycodestyle (a.k.a. pep8) on ``files``."""
+def run_pycodestyle(linter: Linter, files: list[str]) -> list[Message]:
+    """Run pycodestyle on ``files``."""
     binary = linter.config.get("bin", "pycodestyle")
     flags = linter.config.get("flags", [])
     msgs: list[Message] = []
@@ -320,11 +320,20 @@ def run_golint(linter: Linter, files: list[str]) -> list[Message]:
     return msgs
 
 
+# A Perl/PCRE named group ``(?<name>`` that is not escaped (an even number of backslashes before
+# the paren). Lookbehinds ``(?<=`` and ``(?<!`` do not match, since a name starts with a letter
+# or _. Character classes are not tracked, so a ``(?<name>`` written inside ``[...]`` is rewritten
+# too; no configured regex has one.
+_PERL_NAMED_GROUP = re.compile(r"(?<!\\)((?:\\\\)*)\(\?<([A-Za-z_]\w*)>")
+
+
 def _parse_perl_regex(raw_regex: str) -> re.Pattern:
     """Convert a Perl-style ``/pattern/flags`` string (as used in .lint) into a Python pattern."""
     delim = raw_regex[0]
     end = raw_regex.rfind(delim)
-    body = raw_regex[1:end]
+    # arcanist (PHP/PCRE) accepts both (?P<name>...) and (?<name>...); Python's re only accepts
+    # the first, so rewrite the second.
+    body = _PERL_NAMED_GROUP.sub(r"\1(?P<\2>", raw_regex[1:end])
     flags_str = raw_regex[end + 1:]
     re_flags = 0
     if "i" in flags_str:
@@ -366,7 +375,7 @@ def run_script_and_regex(linter: Linter, files: list[str]) -> list[Message]:
 
 RUNNERS = {
     "text": run_text,
-    "pep8": run_pep8,
+    "flake8": run_pycodestyle,
     "googlecpplint": run_cpplint,
     "golint": run_golint,
     "script-and-regex": run_script_and_regex,
@@ -421,6 +430,9 @@ def main() -> int:
             continue
         runner = RUNNERS.get(linter.config.get("type"))
         if runner is None:
+            all_msgs.append(Message(".lint", None, "error", "no_runner",
+                                    f"no runner for type {linter.config.get('type')!r}",
+                                    linter.name))
             continue
         matched = [f for f in files if linter.matches(f)]
         if not matched:

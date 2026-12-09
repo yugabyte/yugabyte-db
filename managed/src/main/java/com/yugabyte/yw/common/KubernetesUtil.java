@@ -12,6 +12,8 @@ import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.tasks.KubernetesTaskBase.KubernetesPlacement;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
+import com.yugabyte.yw.commissioner.tasks.subtasks.ConfigureNodeExporterTls;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.helm.HelmUtils;
@@ -45,7 +47,9 @@ import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -90,8 +94,8 @@ public class KubernetesUtil {
   public static String MIN_VERSION_FULL_MOVE_SUPPORT_STABLE = "2026.1.0.0-b0";
   public static String MIN_VERSION_NON_ROOT_DB_PREVIEW = "2.31.0.0-b0";
   public static String MIN_VERSION_NON_ROOT_DB_STABLE = "2026.1.2.0-b0";
-  public static String MIN_VERSION_NODE_EXPORTER_SIDECAR_PREVIEW = "2.31.0.0-b615";
-  public static String MIN_VERSION_NODE_EXPORTER_SIDECAR_STABLE = "2026.2.0.0-b1";
+  public static String MIN_VERSION_NODE_EXPORTER_SIDECAR_PREVIEW = "2.33.0.0-b58";
+  public static String MIN_VERSION_NODE_EXPORTER_SIDECAR_STABLE = "2026.2.0.0-b15";
 
   public static boolean isNonRestartGflagsUpgradeSupported(String universeSoftwareVersion) {
     return Util.compareYBVersions(
@@ -100,6 +104,16 @@ public class KubernetesUtil {
             MIN_VERSION_NON_RESTART_GFLAGS_UPGRADE_SUPPORT_PREVIEW,
             true)
         >= 0;
+  }
+
+  /** Whether the pods of this K8s universe, at its recorded DB version, get the sidecar. */
+  public static boolean isNodeExporterSidecarEnabled(
+      Universe universe, RuntimeConfGetter confGetter) {
+    return Util.isKubernetesBasedUniverse(universe)
+        && isNodeExporterSidecarEnabled(
+            universe.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion,
+            universe,
+            confGetter);
   }
 
   public static boolean isNodeExporterSidecarEnabled(
@@ -112,6 +126,15 @@ public class KubernetesUtil {
                 MIN_VERSION_NODE_EXPORTER_SIDECAR_PREVIEW,
                 true)
             >= 0;
+  }
+
+  /** Whether YBA renders the node_exporter sidecar with TLS for a pod running this DB version. */
+  public static boolean isNodeExporterSidecarTlsEnabled(
+      @Nullable String universeSoftwareVersion, Universe universe, RuntimeConfGetter confGetter) {
+    return isNodeExporterSidecarEnabled(universeSoftwareVersion, universe, confGetter)
+        && universe.getUniverseDetails().getPrimaryCluster().userIntent.enableNodeToNodeEncrypt
+        && ConfigureNodeExporterTls.isNodeExporterTlsAllowed(
+            confGetter, Customer.get(universe.getCustomerId()), universe);
   }
 
   public static boolean isNamespacedServiceSupported(String universeSoftwareVersion) {
@@ -1034,58 +1057,141 @@ public class KubernetesUtil {
 
     Map<UUID, Map<String, Object>> result = new HashMap<>();
     PlacementInfo placementInfo = cluster.getOverallPlacement();
-
-    Provider provider = Util.getSingleProvider(cluster);
-
-    ObjectMapper mapper = new ObjectMapper();
-    Yaml yaml = new Yaml();
-    Map<String, Object> universeOverrides = new HashMap<>();
-    Map<String, Object> univOverridesMap = HelmUtils.convertYamlToMap(universeOverridesString);
-    if (MapUtils.isNotEmpty(univOverridesMap)) {
-      String universeOverridesStr = mapper.writeValueAsString(univOverridesMap);
-      universeOverrides = mapper.readValue(universeOverridesStr, Map.class);
-    }
     if (CollectionUtils.isEmpty(placementInfo.cloudList)) {
       return result;
     }
-    Map<String, String> cloudConfig = CloudInfoInterface.fetchEnvVars(provider);
+    Map<String, String> cloudConfig =
+        CloudInfoInterface.fetchEnvVars(Util.getSingleProvider(cluster));
     for (PlacementRegion pr : placementInfo.cloudList.get(0).regionList) {
       Region region = Region.getOrBadRequest(pr.uuid);
-      Map<String, String> regionConfig = CloudInfoInterface.fetchEnvVars(region);
       for (PlacementAZ pa : pr.azList) {
         AvailabilityZone az = AvailabilityZone.getOrBadRequest(pa.uuid);
-        Map<String, String> zoneConfig = CloudInfoInterface.fetchEnvVars(az);
-        Map<String, Object> overrides = new HashMap<>();
-        Map<String, Object> providerOverrides;
-        // Provider overrides in preference az > region > cloud
-        String providerOverridesYAML =
-            KubernetesUtil.getK8sPropertyFromConfigOrDefault(
-                cloudConfig, regionConfig, zoneConfig, "OVERRIDES", null);
-        if (providerOverridesYAML != null) {
-          providerOverrides = yaml.load(providerOverridesYAML);
-          if (providerOverrides != null) {
-            // Merge with overrides
-            HelmUtils.mergeYaml(overrides, providerOverrides);
-          }
-        }
-        // Merge Universe overrides
-        if (MapUtils.isNotEmpty(universeOverrides)) {
-          HelmUtils.mergeYaml(overrides, universeOverrides);
-        }
-        if (azsOverridesMap != null) {
-          String azOverridesStr = azsOverridesMap.get(az.getName());
-          Map<String, Object> azOverridesMap = HelmUtils.convertYamlToMap(azOverridesStr);
-          // Merge AZ overrides
-          if (MapUtils.isNotEmpty(azOverridesMap)) {
-            String azOverridesString = mapper.writeValueAsString(azOverridesMap);
-            Map<String, Object> azOverrides = mapper.readValue(azOverridesString, Map.class);
-            HelmUtils.mergeYaml(overrides, azOverrides);
-          }
-        }
-        result.put(az.getUuid(), overrides);
+        result.put(
+            az.getUuid(),
+            getFinalOverridesForAZ(
+                cloudConfig, region, az, universeOverridesString, azsOverridesMap));
       }
     }
     return result;
+  }
+
+  // Merges provider (zone > region > provider, not merged), universe and AZ overrides, in the
+  // order KubernetesCommandExecutor.generateHelmOverride merges them.
+  private static Map<String, Object> getFinalOverridesForAZ(
+      Map<String, String> cloudConfig,
+      Region region,
+      AvailabilityZone az,
+      String universeOverridesString,
+      Map<String, String> azsOverridesMap)
+      throws IOException {
+    ObjectMapper mapper = new ObjectMapper();
+    Map<String, Object> overrides = new HashMap<>();
+    String providerOverridesYAML =
+        KubernetesUtil.getK8sPropertyFromConfigOrDefault(
+            cloudConfig,
+            CloudInfoInterface.fetchEnvVars(region),
+            CloudInfoInterface.fetchEnvVars(az),
+            "OVERRIDES",
+            null);
+    if (providerOverridesYAML != null) {
+      Map<String, Object> providerOverrides = new Yaml().load(providerOverridesYAML);
+      if (providerOverrides != null) {
+        HelmUtils.mergeYaml(overrides, providerOverrides);
+      }
+    }
+    // Parsed for each AZ: mergeYaml merges later overrides into the nested maps it took from
+    // earlier ones, so a copy shared across AZs would carry one AZ's overrides into the next.
+    Map<String, Object> universeOverrides = HelmUtils.convertYamlToMap(universeOverridesString);
+    if (MapUtils.isNotEmpty(universeOverrides)) {
+      HelmUtils.mergeYaml(
+          overrides, mapper.readValue(mapper.writeValueAsString(universeOverrides), Map.class));
+    }
+    if (azsOverridesMap != null) {
+      Map<String, Object> azOverrides =
+          HelmUtils.convertYamlToMap(azsOverridesMap.get(az.getName()));
+      if (MapUtils.isNotEmpty(azOverrides)) {
+        HelmUtils.mergeYaml(
+            overrides, mapper.readValue(mapper.writeValueAsString(azOverrides), Map.class));
+      }
+    }
+    return overrides;
+  }
+
+  /** The labels YBA puts on a universe's resources when the universe has LABEL_K8S_RESOURCES. */
+  public static Map<String, String> getUniverseResourceLabels(String universeName, String azCode) {
+    String sanitizedUniverseName = Util.sanitizeKubernetesNamespace(universeName, 0);
+    Map<String, String> labels = new HashMap<>();
+    labels.put("yugabyte.io/universe-name", sanitizedUniverseName);
+    labels.put("app.kubernetes.io/part-of", sanitizedUniverseName);
+    labels.put("yugabyte.io/zone", azCode);
+    return labels;
+  }
+
+  /**
+   * Returns the commonLabels the yugabyte chart puts on a universe's resources in the given AZ:
+   * YBA's own labels, then the commonLabels of the provider, universe and AZ overrides. Resources
+   * that YBA creates with kubectl, outside the chart, get the same labels so that admission
+   * policies requiring them treat those resources like the chart's.
+   *
+   * @param primaryIntent the primary cluster's user intent; helm always takes overrides from it,
+   *     read replicas included
+   */
+  public static Map<String, String> getHelmCommonLabels(
+      UserIntent primaryIntent, Map<String, String> universeConfig, UUID azUUID) {
+    AvailabilityZone az = AvailabilityZone.getOrBadRequest(azUUID);
+    Map<String, Object> overrides = new HashMap<>();
+    if (universeConfig != null
+        && "true".equals(universeConfig.getOrDefault(Universe.LABEL_K8S_RESOURCES, "false"))) {
+      overrides.put(
+          "commonLabels",
+          new HashMap<String, Object>(
+              getUniverseResourceLabels(primaryIntent.universeName, az.getCode())));
+    }
+    try {
+      HelmUtils.mergeYaml(
+          overrides,
+          getFinalOverridesForAZ(
+              CloudInfoInterface.fetchEnvVars(az.getProvider()),
+              az.getRegion(),
+              az,
+              primaryIntent.universeOverrides,
+              primaryIntent.azOverrides));
+    } catch (IOException e) {
+      throw new RuntimeException("Failed to parse the helm overrides of AZ " + az.getCode(), e);
+    }
+    return getCommonLabels(overrides);
+  }
+
+  /**
+   * Returns the labels for an object that several AZs share, such as a namespace, its pull secret
+   * or a PDB: each AZ's helm commonLabels, merged in AZ code order so that the first AZ's value
+   * wins a conflict. Every subtask that applies the object then gives it the same labels, whichever
+   * of the AZs it runs for and whichever finishes last.
+   */
+  public static Map<String, String> getHelmCommonLabels(
+      UserIntent primaryIntent, Map<String, String> universeConfig, Collection<UUID> azUUIDs) {
+    Map<String, String> labels = new HashMap<>();
+    azUUIDs.stream()
+        .distinct()
+        .map(AvailabilityZone::getOrBadRequest)
+        .sorted(
+            Comparator.comparing(AvailabilityZone::getCode)
+                .thenComparing(AvailabilityZone::getUuid))
+        .forEach(
+            az ->
+                getHelmCommonLabels(primaryIntent, universeConfig, az.getUuid())
+                    .forEach(labels::putIfAbsent));
+    return labels;
+  }
+
+  /** The commonLabels of the given helm overrides, with their values as strings. */
+  public static Map<String, String> getCommonLabels(@Nullable Map<String, Object> overrides) {
+    Map<String, String> labels = new LinkedHashMap<>();
+    if (overrides != null && overrides.get("commonLabels") instanceof Map<?, ?> commonLabels) {
+      commonLabels.forEach(
+          (k, v) -> labels.put(String.valueOf(k), v == null ? "" : String.valueOf(v)));
+    }
+    return labels;
   }
 
   private static Set<String> getNamespacesInCluster(
@@ -1659,11 +1765,11 @@ public class KubernetesUtil {
           ? UserIntentcpuCoreCount
           : Quantity.getAmountInBytes(new Quantity(azOverrides.toString())).doubleValue();
     } catch (Exception e) {
+      // The overrides can hold secrets, so they are not logged.
       log.warn(
-          "Failed to get core count for node {} with user intent {} and overrides {}",
+          "Failed to get core count for node {} with user intent {}",
           nodeDetails.nodeName,
           userIntent,
-          finalUniverseOverridesAZMap,
           e);
       return UserIntentcpuCoreCount;
     }
@@ -1942,5 +2048,112 @@ public class KubernetesUtil {
     Map<String, Object> podSecurityContext = new HashMap<>();
     podSecurityContext.put("enabled", true);
     return podSecurityContext;
+  }
+
+  /**
+   * Sets the tserver k8s resource spec of every cluster, and the master spec of the primary, from
+   * the cluster's instance type, replacing existing specs. Clusters without instance type are left
+   * untouched.
+   */
+  public static void initializeK8sNodeResourceSpecsFromInstanceType(
+      UniverseDefinitionTaskParams taskParams, RuntimeConfGetter runtimeConfGetter) {
+    initializeK8sNodeResourceSpecsFromInstanceType(
+        taskParams, true /* overwrite */, runtimeConfGetter);
+  }
+
+  /**
+   * Like {@link #initializeK8sNodeResourceSpecsFromInstanceType(UniverseDefinitionTaskParams,
+   * RuntimeConfGetter)}, but sets only specs that are unset, so explicitly requested specs are not
+   * replaced.
+   */
+  public static void fillMissingK8sNodeResourceSpecsFromInstanceType(
+      UniverseDefinitionTaskParams taskParams, RuntimeConfGetter runtimeConfGetter) {
+    initializeK8sNodeResourceSpecsFromInstanceType(
+        taskParams, false /* overwrite */, runtimeConfGetter);
+  }
+
+  private static void initializeK8sNodeResourceSpecsFromInstanceType(
+      UniverseDefinitionTaskParams taskParams,
+      boolean overwrite,
+      RuntimeConfGetter runtimeConfGetter) {
+    if (taskParams == null
+        || taskParams.clusters == null
+        || !Util.isKubernetesBasedUniverse(taskParams)) {
+      return;
+    }
+    for (Cluster cluster : taskParams.clusters) {
+      initializeK8sNodeResourceSpecsFromInstanceType(
+          cluster.clusterType, cluster.userIntent, overwrite, runtimeConfGetter);
+    }
+  }
+
+  public static void initializeK8sNodeResourceSpecsFromInstanceType(
+      ClusterType clusterType, UserIntent userIntent, RuntimeConfGetter runtimeConfGetter) {
+    initializeK8sNodeResourceSpecsFromInstanceType(
+        clusterType, userIntent, true /* overwrite */, runtimeConfGetter);
+  }
+
+  public static void fillMissingK8sNodeResourceSpecsFromInstanceType(
+      ClusterType clusterType, UserIntent userIntent, RuntimeConfGetter runtimeConfGetter) {
+    initializeK8sNodeResourceSpecsFromInstanceType(
+        clusterType, userIntent, false /* overwrite */, runtimeConfGetter);
+  }
+
+  public static void initializeK8sNodeResourceSpecsFromInstanceType(
+      ClusterType clusterType,
+      UserIntent userIntent,
+      boolean overwrite,
+      RuntimeConfGetter runtimeConfGetter) {
+    if (userIntent == null || !Util.isKubernetesBased(userIntent)) {
+      return;
+    }
+    if (!runtimeConfGetter.getGlobalConf(GlobalConfKeys.usek8sCustomResources)) {
+      return;
+    }
+    UUID providerUUID = Util.getSingleProviderUUID(userIntent);
+    ProviderInitializer pi = Util.providerInitializerForExistingIntent(userIntent, providerUUID);
+    Set<ServerType> serverTypes = new HashSet<>();
+    serverTypes.add(ServerType.TSERVER);
+    if (clusterType == ClusterType.PRIMARY) {
+      serverTypes.add(ServerType.MASTER);
+    }
+    for (ServerType serverType : serverTypes) {
+      if (!overwrite) {
+        UserIntent.K8SNodeResourceSpec existing =
+            serverType == ServerType.MASTER
+                ? userIntent.getMasterK8SNodeResourceSpec(providerUUID)
+                : userIntent.getTserverK8SNodeResourceSpec(providerUUID);
+        if (existing != null) {
+          continue;
+        }
+      }
+      // The PLAT-9690 added initialization from the instanceType only,
+      // masterInstanceType is ignored.
+      UserIntent.K8SNodeResourceSpec k8SNodeResourceSpec = initK8sResourceSpec(userIntent);
+      if (k8SNodeResourceSpec != null) {
+        pi.setNodeResourceSpec(k8SNodeResourceSpec, serverType);
+      }
+    }
+  }
+
+  // Currently it clears only the root level specs.
+  // Any AZ/Region level specs survive, but are ignored by EditKubernetesUniverse tasks anyway.
+  public static void clearK8sNodeResourceSpec(UserIntent userIntent, ServerType serverType) {
+    Util.providerInitializerForExistingIntent(userIntent, Util.getSingleProviderUUID(userIntent))
+        .setNodeResourceSpec(null, serverType);
+  }
+
+  public static UserIntent.K8SNodeResourceSpec initK8sResourceSpec(UserIntent userIntent) {
+    UUID providerUUID = Util.getSingleProviderUUID(userIntent);
+
+    String instanceTypeCode = userIntent.getBaseInstanceType(providerUUID);
+    if (instanceTypeCode == null) {
+      return null;
+    }
+    UserIntent.K8SNodeResourceSpec spec = new UserIntent.K8SNodeResourceSpec();
+    InstanceType instanceType = InstanceType.getOrBadRequest(providerUUID, instanceTypeCode);
+    spec.memoryGib = instanceType.getMemSizeGB();
+    spec.cpuCoreCount = instanceType.getNumCores();
+    return spec;
   }
 }

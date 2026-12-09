@@ -24,6 +24,7 @@ import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -44,6 +45,7 @@ import com.yugabyte.yw.commissioner.tasks.CloudBootstrap;
 import com.yugabyte.yw.commissioner.tasks.CloudProviderDelete;
 import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.AppConfigHelper;
+import com.yugabyte.yw.common.CloudProviderHelper;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.ShellResponse;
@@ -458,6 +460,50 @@ public class CloudProviderControllerTest extends FakeDBApplication {
   }
 
   @Test
+  public void testCreateKubernetesProviderWithoutPullSecret() {
+    Result result = createKubernetesProvider(getK8sProviderCreateBody());
+    assertOk(result);
+    Provider provider =
+        Provider.get(
+            customer.getUuid(),
+            UUID.fromString(Json.parse(contentAsString(result)).path("uuid").asText()));
+    KubernetesInfo k8sInfo = CloudInfoInterface.get(provider);
+    assertNull(k8sInfo.getKubernetesPullSecret());
+    assertNull(k8sInfo.getKubernetesImagePullSecretName());
+    verify(mockAccessManager, never()).createPullSecret(any(), anyMap(), anyBoolean());
+  }
+
+  @Test
+  public void testCreateKubernetesProviderWithPullSecret() {
+    JsonNode k8sProviderBody = getK8sProviderCreateBody();
+    ((ObjectNode) k8sProviderBody.get("config"))
+        .put("KUBECONFIG_PULL_SECRET_NAME", "pull-sec")
+        .put("KUBECONFIG_PULL_SECRET_CONTENT", "pull-secret-yaml")
+        .put("KUBECONFIG_IMAGE_PULL_SECRET_NAME", "pull-sec");
+    when(mockAccessManager.createPullSecret(any(), anyMap(), eq(false)))
+        .thenReturn("/keys/pull-sec");
+
+    Result result = createKubernetesProvider(k8sProviderBody);
+    assertOk(result);
+    Provider provider =
+        Provider.get(
+            customer.getUuid(),
+            UUID.fromString(Json.parse(contentAsString(result)).path("uuid").asText()));
+    KubernetesInfo k8sInfo = CloudInfoInterface.get(provider);
+    assertEquals("/keys/pull-sec", k8sInfo.getKubernetesPullSecret());
+    assertEquals("pull-sec", k8sInfo.getKubernetesImagePullSecretName());
+    verify(mockAccessManager, times(1)).createPullSecret(any(), anyMap(), eq(false));
+  }
+
+  // yb.kubernetes.pullSecretName is blank outside the Helm chart, which always sets it.
+  @Test
+  public void testBlankPullSecretNameSkipsLookup() {
+    CloudProviderHelper cloudProviderHelper = app.injector().instanceOf(CloudProviderHelper.class);
+    assertNull(cloudProviderHelper.getKubernetesPullSecret(""));
+    verify(mockKubernetesManager, never()).getSecret(any(), any(), any());
+  }
+
+  @Test
   public void testCreateKubernetesMultiRegionProviderFailure() {
     ObjectMapper mapper = new ObjectMapper();
 
@@ -491,17 +537,30 @@ public class CloudProviderControllerTest extends FakeDBApplication {
     assertAuditEntry(0, customer.getUuid());
   }
 
+  // How the pull secret lookup answers: kubectl fails for a missing secret, while the fabric8
+  // client returns null.
+  private enum PullSecretLookup {
+    FOUND,
+    KUBECTL_NOT_FOUND,
+    CLIENT_RETURNS_NULL
+  }
+
   @Test
   public void testGetK8sSuggestedConfig() {
-    testGetK8sSuggestedConfigBase(false);
+    testGetK8sSuggestedConfigBase(PullSecretLookup.FOUND);
   }
 
   @Test
   public void testGetK8sSuggestedConfigWithoutPullSecret() {
-    testGetK8sSuggestedConfigBase(true);
+    testGetK8sSuggestedConfigBase(PullSecretLookup.KUBECTL_NOT_FOUND);
   }
 
-  private void testGetK8sSuggestedConfigBase(boolean noPullSecret) {
+  @Test
+  public void testGetK8sSuggestedConfigWithoutPullSecretFromClient() {
+    testGetK8sSuggestedConfigBase(PullSecretLookup.CLIENT_RETURNS_NULL);
+  }
+
+  private void testGetK8sSuggestedConfigBase(PullSecretLookup pullSecretLookup) {
     Pod testPod = null;
     try {
       File jsonFile = new File("src/test/resources/testYugaware.json");
@@ -540,27 +599,37 @@ public class CloudProviderControllerTest extends FakeDBApplication {
             + "\"resourceVersion\": \"118225713\", \"selfLink\": \"/api/v1/to-be-removed\", "
             + "\"uid\": \"15fab1c4-3828-4783-b3b1-413c4e131bc7\"}, "
             + "\"data\": {\".dockerconfigjson\": \"sec-key\"}}";
-    if (noPullSecret) {
-      String msg = "Error from server (NotFound): secrets \"" + pullSecretName + "\" not found";
-      when(mockKubernetesManager.getSecret(null, pullSecretName, null))
-          .thenThrow(new RuntimeException(msg));
-    } else {
-      Secret secret = TestUtils.deserialize(secretContent, Secret.class);
-      when(mockKubernetesManager.getSecret(null, pullSecretName, null)).thenReturn(secret);
+    switch (pullSecretLookup) {
+      case FOUND:
+        Secret secret = TestUtils.deserialize(secretContent, Secret.class);
+        when(mockKubernetesManager.getSecret(null, pullSecretName, null)).thenReturn(secret);
+        break;
+      case KUBECTL_NOT_FOUND:
+        String msg = "Error from server (NotFound): secrets \"" + pullSecretName + "\" not found";
+        when(mockKubernetesManager.getSecret(null, pullSecretName, null))
+            .thenThrow(new RuntimeException(msg));
+        break;
+      case CLIENT_RETURNS_NULL:
+        when(mockKubernetesManager.getSecret(null, pullSecretName, null)).thenReturn(null);
+        break;
     }
 
     Result result = getKubernetesSuggestedConfig();
     assertOk(result);
     JsonNode json = Json.parse(contentAsString(result));
 
-    if (noPullSecret) {
-      assertTrue(Json.fromJson(json.path("config"), Map.class).isEmpty());
-    } else {
+    // The provider type and registry are suggested whether or not there is a pull secret.
+    assertValueAtPath(json, "/config/KUBECONFIG_PROVIDER", "CUSTOM");
+    // Empty Registry Path in Unit tests now since we we get it from reference.conf
+    assertValueAtPath(json, "/config/KUBECONFIG_IMAGE_REGISTRY", "");
+    if (pullSecretLookup == PullSecretLookup.FOUND) {
       assertValueAtPath(json, "/config/KUBECONFIG_IMAGE_PULL_SECRET_NAME", pullSecretName);
       assertValueAtPath(json, "/config/KUBECONFIG_PULL_SECRET_NAME", pullSecretName);
-      // Empty Registry Path in Unit tests now since we we get it from reference.conf
-      String registryPath = "";
-      assertValueAtPath(json, "/config/KUBECONFIG_IMAGE_REGISTRY", registryPath);
+      assertTrue(json.path("config").has("KUBECONFIG_PULL_SECRET_CONTENT"));
+    } else {
+      assertFalse(json.path("config").has("KUBECONFIG_IMAGE_PULL_SECRET_NAME"));
+      assertFalse(json.path("config").has("KUBECONFIG_PULL_SECRET_NAME"));
+      assertFalse(json.path("config").has("KUBECONFIG_PULL_SECRET_CONTENT"));
     }
 
     assertValues(

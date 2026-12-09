@@ -439,6 +439,28 @@ DEFINE_RUNTIME_PG_FLAG(int32, yb_tcmalloc_sample_period, 1024 * 1024, // 1MB
     "Sets the interval at which TCMalloc should sample allocations. "
     "Sampling is disabled if this is set to 0.");
 
+DEFINE_RUNTIME_PG_FLAG(int32, yb_tcmalloc_skip_subrelease_short_interval, 0,
+    "How far back, in milliseconds, the release after each YSQL statement looks for short-term "
+    "peaks in demand when deciding which free pages in partially used hugepages to keep instead "
+    "of returning them to the OS. 0 disables this lookback. Other TCMalloc releases in YSQL "
+    "processes keep TCMalloc's own lookback.");
+
+DEFINE_RUNTIME_PG_FLAG(int32, yb_tcmalloc_skip_subrelease_long_interval, 0,
+    "How far back, in milliseconds, the release after each YSQL statement looks for the "
+    "long-term demand trend when deciding which free pages in partially used hugepages to keep "
+    "instead of returning them to the OS. 0 disables this lookback. Other TCMalloc releases in "
+    "YSQL processes keep TCMalloc's own lookback.");
+
+DEFINE_RUNTIME_PG_FLAG(bool, yb_tcmalloc_release_after_statement, true,
+    "After each statement, return the free TCMalloc page heap memory of the YSQL backend to the "
+    "OS. Free pages in partially used hugepages are returned unless "
+    "ysql_yb_tcmalloc_skip_subrelease_short_interval or "
+    "ysql_yb_tcmalloc_skip_subrelease_long_interval keep them for recent demand.");
+
+DEFINE_RUNTIME_PG_FLAG(bool, yb_tcmalloc_drain_cpu_caches_after_statement, false,
+    "After each statement, return the objects cached in the TCMalloc per-CPU caches of the YSQL "
+    "backend to the central free lists.");
+
 DEFINE_RUNTIME_PG_FLAG(bool, yb_enable_nop_alter_role_optimization, true,
     "Enable nop alter role statement optimization.");
 
@@ -478,10 +500,10 @@ DEPRECATE_FLAG(bool, ysql_yb_conn_mgr_selective_deallocate, "07_2026");
 DEFINE_RUNTIME_string(ysql_yb_conn_mgr_reversible_stickiness_exclusions, "",
     "Comma-separated list of sticky sources that keep a Ysql Connection Manager connection "
     "sticky until disconnect instead of unsticking it once released. Valid values are "
-    "combinations of replication_origin.");
+    "combinations of replication_origin, prepare, listen, cursor and advisory_lock.");
 
 static const std::vector<std::string> kConnMgrReversibleStickinessSources = {
-    "replication_origin"};
+    "replication_origin", "prepare", "listen", "cursor", "advisory_lock"};
 
 static yb::Result<std::set<std::string>> ParseConnMgrReversibleStickinessExclusions(
     const std::string& value) {
@@ -531,6 +553,7 @@ DEFINE_validator(ysql_yb_test_notifs_poller_init_delay_ms, FLAG_GE_VALUE_VALIDAT
 
 DECLARE_bool(enable_pg_cron);
 DECLARE_bool(enable_object_locking_for_table_locks);
+DECLARE_uint32(max_replication_slots);
 
 DEFINE_RUNTIME_PG_FLAG(bool, yb_query_diagnostics_disable_database_connection_bgworker, false,
     "Disables the background worker that establishes a database connection for query diagnostics. "
@@ -549,7 +572,9 @@ DEFINE_RUNTIME_PG_FLAG(int32, yb_startup_free_memory_release_threshold, 0,
     "much free memory in KB, return that memory to the operating system. Connection startup "
     "frees most of the memory it allocates (fetched catalog data, relation cache build scratch), "
     "and without this the freed pages stay resident for the life of the connection. "
-    "Set to 0 (the default) to always release, or -1 to disable the release.");
+    "Set to 0 (the default) to always release, or -1 to disable the release. Has no effect while "
+    "ysql_yb_tcmalloc_release_after_statement is on, which releases when the backend first "
+    "becomes ready for queries.");
 
 const char* const AUTH_METHOD_MD5 = "md5";
 const char* const AUTH_METHOD_SCRAM = "scram-sha-256";
@@ -827,6 +852,9 @@ void AppendPgGFlags(vector<string>* lines) {
   if (deprecated_flag_do_not_use::FLAGS_ysql_enable_colocated_tables_with_tablespaces) {
     lines->push_back("yb_enable_colocated_tables_with_tablespaces=true");
   }
+
+  // The max_replication_slots GUC sizes the local slot array. Derive it from the gflag.
+  lines->push_back(Format("max_replication_slots=$0", FLAGS_max_replication_slots));
 }
 
 HostPort GetPgHostPort(const PgProcessConf& conf) {
@@ -873,9 +901,13 @@ Result<string> WritePostgresConfig(const PgProcessConf& conf, const string& ysql
     metricsLibs.push_back("pg_documentdb_gw_host");
   }
 
-  if (FLAGS_ysql_yb_enable_mage) {
-    metricsLibs.push_back("mage");
-  }
+  // TODO(#35023): mage is not currently built in the YB PG19 tree
+  // (not in build_postgres.py external_extension_subdirs). Preloading it
+  // makes every backend fail to start when ysql_yb_enable_mage is set,
+  // which TestYbBackup does clusterwide. Re-add with the mage port.
+  // if (FLAGS_ysql_yb_enable_mage) {
+  //   metricsLibs.push_back("mage");
+  // }
 
   if (FLAGS_ysql_yb_enable_pg_duckdb) {
     metricsLibs.push_back("pg_duckdb");
@@ -1195,6 +1227,8 @@ Status PgWrapper::Start() {
   proc_->SetEnv("FLAGS_yb_pg_terminate_child_backend",
                 FLAGS_yb_pg_terminate_child_backend ? "true" : "false");
   proc_->SetEnv("FLAGS_yb_backend_oom_score_adj", FLAGS_yb_backend_oom_score_adj);
+  // A promoted AutoFlag is still at its default, so SetCommonEnv does not pass it.
+  proc_->SetEnv("FLAGS_ysql_use_packed_row_v2", FLAGS_ysql_use_packed_row_v2 ? "true" : "false");
   proc_->SetEnv("FLAGS_yb_webserver_oom_score_adj", FLAGS_yb_webserver_oom_score_adj);
 
   // Pass down custom temp path through environment variable.
@@ -1204,6 +1238,9 @@ Status PgWrapper::Start() {
   proc_->SetEnv("FLAGS_tmp_dir", FLAGS_tmp_dir);
 
   // See YBSetParentDeathSignal in pg_yb_common.c for how this is used.
+  // macOS has no PR_SET_PDEATHSIG: the postmaster manually detects tserver exit
+  // and sends itself a hard-coded SIGINT. Update that path (postmaster.c) too
+  // if changing this signal.
   proc_->SetEnv("YB_PG_PDEATHSIG", Format("$0", SIGINT));
   proc_->InheritNonstandardFd(address_negotiator_fd_);
   SetCommonEnv(&*proc_, /* yb_enabled */ true);
