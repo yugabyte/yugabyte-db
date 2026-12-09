@@ -2542,32 +2542,41 @@ TEST_F(ExternalObjectLockTestMasterLeaderHang, LeaseSurvivesMasterLeaderHang) {
     initial_epochs.push_back(info.lease_epoch());
   }
 
+  // ProcessLeaseUpdate runs only on a successful refresh response, and logs at this level.
+  for (size_t i = 0; i < num_ts; ++i) {
+    ASSERT_OK(cluster_->SetFlag(tablet_server(i), "vmodule", "ysql_lease_manager=2"));
+  }
+
   auto* old_leader = cluster_->GetLeaderMaster();
   LOG(INFO) << "Pausing master leader " << old_leader->uuid();
   ASSERT_OK(old_leader->Pause());
   ScopedResumeExternalDaemon resume_old_leader(old_leader);
+  const auto lease_ttl = MonoDelta::FromMilliseconds(kLeaseTtlMs * kTimeMultiplier);
 
-  // Longer than the lease, so an unrecovered refresher loses its lease in this window.
-  const auto deadline = CoarseMonoClock::Now() +
-                        MonoDelta::FromMilliseconds(kLeaseTtlMs * kTimeMultiplier) +
-                        MonoDelta::FromSeconds(10);
-  std::vector<std::string> lapses;
-  while (CoarseMonoClock::Now() < deadline) {
-    for (size_t i = 0; i < num_ts; ++i) {
-      auto info = ASSERT_RESULT(get_lease_info(i));
-      if (!info.is_live() || info.lease_epoch() != initial_epochs[i]) {
-        lapses.push_back(Format(
-            "ts $0: is_live=$1 epoch=$2 (initial $3)", i, info.is_live(), info.lease_epoch(),
-            initial_epochs[i]));
-      }
-    }
-    SleepFor(500ms);
+  ASSERT_OK(LoggedWaitFor(
+      [&]() -> Result<bool> {
+        auto idx = cluster_->GetLeaderMasterIndex();
+        return idx.ok() && cluster_->master(*idx) != old_leader;
+      },
+      lease_ttl, "Wait for a new master leader"));
+
+  // The paused leader cannot answer and the followers reject refreshes, so from here on a
+  // successful refresh can only have reached the new leader.
+  std::vector<std::unique_ptr<LogWaiter>> refreshed;
+  for (size_t i = 0; i < num_ts; ++i) {
+    refreshed.push_back(std::make_unique<LogWaiter>(tablet_server(i), "ProcessLeaseUpdate"));
   }
-  ASSERT_TRUE(lapses.empty()) << lapses.size() << " lease lapses, first: " << lapses.front()
-                              << ", last: " << lapses.back();
-  // The leases outlived the paused leader, so the refreshes must have reached its successor.
-  auto leader_idx = ASSERT_RESULT(cluster_->GetLeaderMasterIndex());
-  ASSERT_NE(cluster_->master(leader_idx), old_leader);
+  for (size_t i = 0; i < num_ts; ++i) {
+    ASSERT_OK_PREPEND(refreshed[i]->WaitFor(lease_ttl), Format("ts $0", i));
+  }
+
+  // A tserver whose lease lapsed asks for a new one and gets a new epoch, so an unchanged epoch
+  // shows the lease was renewed without a gap.
+  for (size_t i = 0; i < num_ts; ++i) {
+    auto info = ASSERT_RESULT(get_lease_info(i));
+    ASSERT_TRUE(info.is_live()) << "ts " << i;
+    ASSERT_EQ(info.lease_epoch(), initial_epochs[i]) << "ts " << i;
+  }
 }
 
 class ExternalObjectLockTestOneTSWithoutLease : public ExternalObjectLockTestOneTS {
