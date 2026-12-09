@@ -37,6 +37,7 @@
 
 #include <stdint.h>
 
+#include <limits>
 #include <memory>
 
 #include "yb/rocksdb/statistics.h"
@@ -67,16 +68,33 @@ extern std::shared_ptr<Cache> NewLRUCache(size_t capacity, int num_shard_bits);
 extern std::shared_ptr<Cache> NewLRUCache(size_t capacity, int num_shard_bits,
                                      bool strict_capacity_limit);
 
+// Create an LRU cache whose hits take the shard mutex in shared mode and whose Release takes no
+// lock, so threads reading the same blocks do not serialize. Hits move entries toward the newest
+// end only approximately (see --concurrent_lru_cache_promote_distance_ratio). No strict capacity
+// limit.
+extern std::shared_ptr<Cache> NewConcurrentLRUCache(size_t capacity, int num_shard_bits);
+
 // Create a cache with a lock-free CLOCK replacement policy, ported from upstream RocksDB's
 // HyperClockCache. Lookup and Release do not take a lock, so hot entries do not serialize
 // readers the way LRU shard mutexes do. It keeps a single pool: query ids only set how much clock
 // credit a new entry starts with.
 //
-// With estimated_entry_charge == 0, the hash table of each shard grows as needed. Otherwise each
-// shard's table is sized up front for entries of about that charge.
+// With estimated_entry_charge == 0, the hash table of each shard grows as needed, up to what a
+// full shard of entries averaging min_avg_entry_charge needs. Past that, inserts evict even while
+// the cache is under capacity. Otherwise each shard's table is sized up front for entries of about
+// estimated_entry_charge.
+constexpr size_t kHyperClockCacheDefaultMinAvgEntryCharge = 450;
 extern std::shared_ptr<Cache> NewHyperClockCache(
     size_t capacity, int num_shard_bits, bool strict_capacity_limit = false,
-    size_t estimated_entry_charge = 0);
+    size_t estimated_entry_charge = 0,
+    size_t min_avg_entry_charge = kHyperClockCacheDefaultMinAvgEntryCharge);
+
+// Create a cache with the replacement policy --db_block_cache_type selects: NewLRUCache,
+// NewConcurrentLRUCache or NewHyperClockCache. The hyper_clock_* arguments only apply to
+// hyper_clock.
+extern std::shared_ptr<Cache> NewCacheOfConfiguredType(
+    size_t capacity, int num_shard_bits, size_t hyper_clock_estimated_entry_charge = 0,
+    size_t hyper_clock_min_avg_entry_charge = kHyperClockCacheDefaultMinAvgEntryCharge);
 
 using QueryId = int64_t;
 // Query ids to represent values for the default query id.
@@ -223,6 +241,10 @@ class Cache {
 
   // Tries to evict specified amount of bytes from cache.
   virtual size_t Evict(size_t required) { return 0; }
+
+  // Evicts every unreferenced entry. Not max(): EvictFromLRU compares usage + required against
+  // capacity, and max() overflows that sum.
+  size_t EvictAll() { return Evict(std::numeric_limits<size_t>::max() / 2); }
 
   // Returns the single-touch and multi-touch cache usages for each of the shard.
   virtual std::vector<std::pair<size_t, size_t>> TEST_GetIndividualUsages() = 0;

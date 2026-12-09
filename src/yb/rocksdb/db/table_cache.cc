@@ -525,6 +525,14 @@ size_t TableCache::GetMemoryUsageByTableReader(
   return ret;
 }
 
+std::shared_ptr<Cache> TableCache::NewCache(size_t capacity, int num_shard_bits) {
+  // Each entry is charged 1. A hyper_clock table that assumed the default minimum average charge
+  // would stop growing at a few dozen entries per shard, then close open files to make room.
+  return NewCacheOfConfiguredType(
+      capacity, num_shard_bits, /* hyper_clock_estimated_entry_charge= */ 0,
+      /* hyper_clock_min_avg_entry_charge= */ 1);
+}
+
 void TableCache::Evict(Cache* cache, uint64_t file_number) {
   cache->Erase(GetSliceForFileNumber(&file_number));
 }

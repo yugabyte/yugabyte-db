@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -27,12 +28,17 @@
 #include "yb/rocksdb/util/testharness.h"
 #include "yb/rocksdb/util/testutil.h"
 
+#include "yb/gutil/dynamic_annotations.h"
+
 #include "yb/util/cache_metrics.h"
+#include "yb/util/flags.h"
 #include "yb/util/metrics.h"
 #include "yb/util/random_util.h"
 #include "yb/util/size_literals.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/tsan_util.h"
+
+DECLARE_double(concurrent_lru_cache_promote_distance_ratio);
 
 using namespace std::literals;
 using namespace yb::size_literals;
@@ -639,50 +645,67 @@ TEST_P(ClockCacheTest, ConcurrentStress) {
   ASSERT_LE(cache_->GetUsage(), kCapacity + 64 * kCharge);
 }
 
-// Compares LRU and hyper clock cache throughput when all threads read the same few entries, like
-// many concurrent reads of the same index blocks. Only logs the numbers.
+// Compares block cache throughput when all threads read the same few entries, like many
+// concurrent reads of the same index blocks: LRU, the concurrent LRU shard at several promote
+// distance ratios, and hyper clock. Runs at hardware concurrency and at 64 threads, the scale of
+// a busy master's read threads. Only logs the numbers.
 TEST(ClockCacheBenchmarkTest, HotKeys) {
   constexpr int kHotKeys = 8;
-  const int num_threads = std::max<int>(8, std::thread::hardware_concurrency());
   const auto duration = yb::RegularBuildVsSanitizers(3s, 1s);
   auto dummy_deleter = [](const Slice&, void*) {};
+  google::FlagSaver flag_saver;
+  auto concurrent_lru = [](double ratio) {
+    return [ratio] {
+      // Read when the shards are built.
+      ANNOTATE_UNPROTECTED_WRITE(FLAGS_concurrent_lru_cache_promote_distance_ratio) = ratio;
+      return NewConcurrentLRUCache(1_GB, 6);
+    };
+  };
+  const std::vector<std::pair<std::string, std::function<std::shared_ptr<Cache>()>>> configs = {
+      {"lru", [] { return NewLRUCache(1_GB, 6); }},
+      {"concurrent_lru f=0.25", concurrent_lru(0.25)},
+      {"concurrent_lru f=0.5", concurrent_lru(0.5)},
+      {"concurrent_lru f=0.75", concurrent_lru(0.75)},
+      {"hyper_clock", [] { return NewHyperClockCache(1_GB, 6); }},
+  };
 
-  for (const auto& [name, cache] : {
-           std::pair{"lru", NewLRUCache(1_GB, 6)},
-           std::pair{"hyper_clock", NewHyperClockCache(1_GB, 6)}}) {
-    static int value;
-    for (int i = 0; i != kHotKeys; ++i) {
-      ASSERT_OK(cache->Insert(EncodeKey(i), kTestQueryId, &value, 32_KB, dummy_deleter));
+  for (const int num_threads : {std::max<int>(8, std::thread::hardware_concurrency()), 64}) {
+    for (const auto& [name, make_cache] : configs) {
+      auto cache = make_cache();
+      static int value;
+      for (int i = 0; i != kHotKeys; ++i) {
+        ASSERT_OK(cache->Insert(EncodeKey(i), kTestQueryId, &value, 32_KB, dummy_deleter));
+      }
+      std::atomic<bool> stop{false};
+      std::atomic<uint64_t> ops{0};
+      std::vector<std::thread> threads;
+      for (int t = 0; t != num_threads; ++t) {
+        threads.emplace_back([&, t] {
+          std::vector<std::string> keys;
+          for (int i = 0; i != kHotKeys; ++i) {
+            keys.push_back(EncodeKey(i));
+          }
+          uint64_t local_ops = 0;
+          size_t i = t;
+          while (!stop.load(std::memory_order_relaxed)) {
+            auto* handle = cache->Lookup(keys[i++ % kHotKeys], kTestQueryId);
+            CHECK_NOTNULL(handle);
+            cache->Release(handle);
+            ++local_ops;
+          }
+          ops += local_ops;
+        });
+      }
+      std::this_thread::sleep_for(duration);
+      stop = true;
+      for (auto& thread : threads) {
+        thread.join();
+      }
+      const auto seconds = std::chrono::duration<double>(duration).count();
+      LOG(INFO) << name << ": " << num_threads << " threads, " << kHotKeys << " hot keys: "
+                << static_cast<uint64_t>(ops / seconds) << " lookup+release per second";
+      ASSERT_GT(ops.load(), 0);
     }
-    std::atomic<bool> stop{false};
-    std::atomic<uint64_t> ops{0};
-    std::vector<std::thread> threads;
-    for (int t = 0; t != num_threads; ++t) {
-      threads.emplace_back([&, t] {
-        std::vector<std::string> keys;
-        for (int i = 0; i != kHotKeys; ++i) {
-          keys.push_back(EncodeKey(i));
-        }
-        uint64_t local_ops = 0;
-        size_t i = t;
-        while (!stop.load(std::memory_order_relaxed)) {
-          auto* handle = cache->Lookup(keys[i++ % kHotKeys], kTestQueryId);
-          CHECK_NOTNULL(handle);
-          cache->Release(handle);
-          ++local_ops;
-        }
-        ops += local_ops;
-      });
-    }
-    std::this_thread::sleep_for(duration);
-    stop = true;
-    for (auto& thread : threads) {
-      thread.join();
-    }
-    const auto seconds = std::chrono::duration<double>(duration).count();
-    LOG(INFO) << name << ": " << num_threads << " threads, " << kHotKeys << " hot keys: "
-              << static_cast<uint64_t>(ops / seconds) << " lookup+release per second";
-    ASSERT_GT(ops.load(), 0);
   }
 }
 
