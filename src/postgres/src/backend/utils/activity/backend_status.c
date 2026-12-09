@@ -1384,10 +1384,12 @@ yb_pgstat_set_has_catalog_version(bool has_version)
  *		pgstat_report_activity, as PostgresMain does for a client.  While such
  *		a worker reports a query or an open transaction, publish its catalog
  *		version so that the wait for backends' catalog versions covers it.  The
- *		version is published when the worker leaves the idle state and stays
- *		fixed until it reports idle again, as a client's stays fixed for a
- *		message.  A parallel worker runs inside its leader's query, which the
- *		leader publishes.
+ *		version published is the worker's local catalog cache version when it
+ *		leaves the idle state; it stays fixed until the worker reports idle
+ *		again.  Unlike PostgresMain, this does not refresh the cache first: a
+ *		worker that runs SQL should refresh between transactions itself, as the
+ *		pg_cron workers do through YbEnsureFreshCatalog.  A parallel worker runs
+ *		inside its leader's query, which the leader publishes.
  * ----------
  */
 static void
