@@ -2725,6 +2725,9 @@ public class Util {
   public static UUID getDefaultProviderUUID(Cluster cluster) {
     List<UUID> providerUUIDs =
         cluster.userIntent.getAllProviderUUIDs().stream().sorted().collect(Collectors.toList());
+    if (CollectionUtils.isEmpty(providerUUIDs)) {
+      throw new IllegalStateException("No providers for cluster " + cluster.uuid);
+    }
     PlacementInfo placementInfo = cluster.getOverallPlacement();
     if (placementInfo != null) {
       Set<UUID> placedProviders =

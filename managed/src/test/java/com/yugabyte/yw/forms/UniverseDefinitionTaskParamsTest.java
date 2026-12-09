@@ -877,6 +877,25 @@ public class UniverseDefinitionTaskParamsTest extends FakeDBApplication {
   }
 
   @Test
+  public void getFirstRegionUUIDSkipsProviderWithoutAZs() {
+    List<UUID> providers = new ArrayList<>(List.of(UUID.randomUUID(), UUID.randomUUID()));
+    Collections.sort(providers);
+    UUID unplacedProvider = providers.get(0);
+    UUID placedProvider = providers.get(1);
+
+    PlacementInfo placementInfo = new PlacementInfo();
+    UUID expected =
+        addPlacementRegion(addPlacementCloud(placementInfo, placedProvider), "a-region");
+
+    Cluster cluster = clusterWithPlacement(placementInfo);
+    // The lowest-UUID provider has a spec but no AZ in the placement.
+    cluster.userIntent.getOrCreateProviderSpecification(unplacedProvider);
+    cluster.userIntent.getOrCreateProviderSpecification(placedProvider);
+
+    assertEquals(expected, Util.getFirstRegionUUID(cluster));
+  }
+
+  @Test
   public void getFirstRegionUUIDUsesPartitionsWhenPresent() {
     UUID provider = UUID.randomUUID();
 

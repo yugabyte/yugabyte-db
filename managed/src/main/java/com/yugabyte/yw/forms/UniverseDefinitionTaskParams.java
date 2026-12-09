@@ -1420,7 +1420,7 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
 
     @Data
     public static class K8SNodeResourceSpec {
-      // Memory in GiBe
+      // Memory in GiB
       public Double memoryGib = 4.0;
       // CPU in core count
       public Double cpuCoreCount = 2.0;

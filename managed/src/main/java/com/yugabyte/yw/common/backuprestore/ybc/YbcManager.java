@@ -1126,6 +1126,8 @@ public class YbcManager {
   }
 
   private Region getFirstRegion(Cluster cluster) {
+    // Getting region just by UUID (without checking customer and provider) since
+    // nodes are already using it anyway.
     return Region.getOrBadRequest(Util.getFirstRegionUUID(cluster));
   }
 
@@ -1191,7 +1193,8 @@ public class YbcManager {
     }
 
     String ybcPackage = releaseMetadata.filePath;
-    UUID providerUUID = Util.getDefaultProviderUUID(universe.getCluster(nodeDetails.placementUuid));
+    UUID providerUUID =
+        universe.getCluster(nodeDetails.placementUuid).getProviderUUIDForNode(nodeDetails);
     Provider provider =
         Provider.get(Customer.get(universe.getCustomerId()).getUuid(), providerUUID);
     boolean listenOnAllInterfaces =
