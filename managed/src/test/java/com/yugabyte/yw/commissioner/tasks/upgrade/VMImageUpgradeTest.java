@@ -1510,8 +1510,7 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
     } else {
       details.set("additionalServicesStateData", storedState);
     }
-    DB.sqlUpdate(
-            "update universe set universe_details_json = :details where universe_uuid = :uuid")
+    DB.sqlUpdate("update universe set universe_details_json = :details where universe_uuid = :uuid")
         .setParameter("details", Json.stringify(details))
         .setParameter("uuid", defaultUniverse.getUniverseUUID())
         .execute();
