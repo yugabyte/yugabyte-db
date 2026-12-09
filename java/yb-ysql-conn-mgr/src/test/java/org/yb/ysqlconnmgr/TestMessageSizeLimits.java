@@ -40,7 +40,7 @@ import org.yb.ysqlconnmgr.PgWireProtocol.PgMessage;
 
 @RunWith(value = YBTestRunnerYsqlConnMgr.class)
 public class TestMessageSizeLimits extends BaseYsqlConnMgr {
-  // Well below ysql_conn_mgr_auth_msg_timeout (15s), so a connection manager that waits for the
+  // Well below ysql_conn_mgr_auth_msg_timeout (60s), so a connection manager that waits for the
   // declared body instead of rejecting the header fails the test with a socket timeout.
   private static final int SOCKET_TIMEOUT_MS = 5000;
   private static final String PASSWORD = "yugabyte";

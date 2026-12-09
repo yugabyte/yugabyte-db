@@ -125,27 +125,34 @@ void PublishPendingRpcTableInfo(const PgsqlOps& ops, const PgSession::TableCache
   std::string joined_names;
   joined_names.reserve(128);
   std::set<std::string_view> processed;
-  for (const auto& op : ops) {
-    const auto table_id_str = FetchTableId(*op);
-    if (table_id_str.empty()) {
-      continue;
-    }
-    const auto ipair = processed.insert(table_id_str);
-    if (!ipair.second) {
-      continue;
+  auto append_name = [&](Slice table_id_str) {
+    if (table_id_str.empty() || !processed.insert(table_id_str).second) {
+      return;
     }
     const PgObjectId table_id{table_id_str};
     if (!table_id.IsValid()) {
-      continue;
+      return;
     }
     const auto it = table_cache.find(table_id);
     if (it == table_cache.end() || !it->second) {
-      continue;
+      return;
     }
     if (!joined_names.empty()) {
       joined_names += ", ";
     }
     joined_names += it->second->table_name().table_name();
+    joined_names += '(';
+    joined_names += table_id_str.ToBuffer();
+    joined_names += ')';
+  };
+  for (const auto& op : ops) {
+    append_name(FetchTableId(*op));
+    if (op->is_read()) {
+      const auto& read_req = down_cast<const PgsqlReadOp&>(*op).read_request();
+      if (read_req.has_index_request()) {
+        append_name(FetchTableId(read_req.index_request()));
+      }
+    }
   }
   if (!joined_names.empty()) {
     dist_trace::AddPendingRpcStringAttr("rpc.table_names", std::move(joined_names));
@@ -198,7 +205,15 @@ Result<bool> ShouldHandleTransactionally(const PgTxnManager& txn_manager,
     return true;
   }
 
-  if (txn_manager.IsDdlMode() || (non_ddl_txn_for_sys_tables_allowed && has_non_ddl_txn)) {
+  // yb_read_time_skip_catalog means catalog reads must see the catalog as of now.  In legacy
+  // catalog mode, such a read can't join the transaction, because an earlier table read may have
+  // pinned the transaction's read point to yb_read_time.  In transactional catalog mode it still
+  // joins, which is fine: catalog reads there first switch to their own catalog snapshot
+  // read point (see UpdateReadPointForCatalogOps).
+  const auto read_catalog_as_of_now =
+      op.is_read() && yb_read_time != 0 && yb_read_time_skip_catalog;
+  if (txn_manager.IsDdlMode() ||
+      (non_ddl_txn_for_sys_tables_allowed && has_non_ddl_txn && !read_catalog_as_of_now)) {
     return true;
   }
   if (op.is_write()) {
@@ -1061,10 +1076,14 @@ Result<PerformFuture> PgSession::Perform(BufferableOperations&& ops, PerformOpti
           IsReadOnly(*pg_op), IllegalState,
           "Write DML operation can not be performed while yb_read_time is set to nonzero.");
     }
-    if (yb_is_read_time_ht) {
-      ReadHybridTime::FromUint64(yb_read_time).ToPB(options.mutable_read_time());
-    } else {
-      ReadHybridTime::FromMicros(yb_read_time).ToPB(options.mutable_read_time());
+    // Catalog reads never get batched together with other tables.
+    const auto read_catalog_as_of_now = yb_read_time_skip_catalog && ops_options.has_catalog_ops;
+    if (!read_catalog_as_of_now) {
+      if (yb_is_read_time_ht) {
+        ReadHybridTime::FromUint64(yb_read_time).ToPB(options.mutable_read_time());
+      } else {
+        ReadHybridTime::FromMicros(yb_read_time).ToPB(options.mutable_read_time());
+      }
     }
   }
 

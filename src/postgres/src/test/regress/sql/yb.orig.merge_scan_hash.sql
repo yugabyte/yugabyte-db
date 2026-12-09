@@ -79,3 +79,15 @@ DROP INDEX h3r2n_part_idx;
 -- Same thing with backwards scan.
 \set query 'SELECT * FROM h3r2n WHERE h1 = 1 AND h2 IN (1, 2, 3, 4, 5, 6, 7, 8, 9) AND h3 = 1 ORDER BY r1 DESC, r2 DESC'
 :explain4
+
+-- yb_hash_code ORDER BY with an INCLUDE column tied to the hash code
+-- yb_hash_code(h1, h2, h3) = n ties the INCLUDE column n to the hash code, but
+-- only key columns can be merge sort columns, so the index path does not merge.
+-- Third hint pins the index and turns sort and incremental sort off so that a
+-- merge scan, if planned, is chosen.
+-- TODO(#39329): merge on the hash code.
+CREATE INDEX NONCONCURRENTLY h3r2n_inc_idx ON h3r2n ((h1, h2, h3) HASH, r1 ASC) INCLUDE (n);
+\set query 'SELECT r1, n, h1, h2, h3 FROM h3r2n WHERE h1 IN (1, 2) AND h2 = 3 AND h3 = 4 AND yb_hash_code(h1, h2, h3) = n ORDER BY yb_hash_code(h1, h2, h3), r1'
+\set hint3 '/*+IndexOnlyScan(h3r2n h3r2n_inc_idx) Set(enable_sort off) Set(enable_incremental_sort off) Set(yb_max_merge_scan_streams 64)*/'
+:explain3run3
+DROP INDEX h3r2n_inc_idx;

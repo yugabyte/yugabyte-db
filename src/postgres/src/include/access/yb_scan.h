@@ -321,6 +321,8 @@ extern bool YbNeedsPgRecheck(YbScanDesc ybScan);
 
 extern bool YbIsScanningEmbeddedIdx(Relation table, Relation index);
 
+extern bool YbCanBindSearchArray(StrategyNumber strategy);
+
 /*
  * Used in Agg node init phase to determine whether YB recheck or PG recheck
  * may be needed.
@@ -331,10 +333,6 @@ extern bool YbPredetermineNeedsRecheck(Scan *scan,
 									   bool xs_want_itup,
 									   ScanKey keys,
 									   int nkeys);
-
-extern bool YbIsValueOutOfRange(Oid col_typid, Oid val_typid, Datum val);
-extern bool YbIsScanCompatible(Oid column_typid, Oid value_typid,
-							   bool is_value_scalar, Datum value);
 
 extern HeapTuple ybc_getnext_heaptuple(YbScanDesc ybScan, ScanDirection dir,
 									   bool *recheck);

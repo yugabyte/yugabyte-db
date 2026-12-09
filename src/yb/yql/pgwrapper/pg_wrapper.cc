@@ -304,9 +304,8 @@ DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_enable_pg_export_snapshot, kLocalPersisted,
     "Enables the support for synchronizing snapshots across transactions, using pg_export_snapshot "
     "and SET TRANSACTION SNAPSHOT");
 
-/* Deprecated flags */
+/* Deprecated flag */
 namespace deprecated_flag_do_not_use {
-  DECLARE_bool(ysql_enable_colocated_tables_with_tablespaces);
   DECLARE_bool(ysql_enable_pg_export_snapshot);
 }
 
@@ -484,6 +483,7 @@ DEFINE_validator(ysql_yb_test_notifs_poller_init_delay_ms, FLAG_GE_VALUE_VALIDAT
 
 DECLARE_bool(enable_pg_cron);
 DECLARE_bool(enable_object_locking_for_table_locks);
+DECLARE_uint32(max_replication_slots);
 
 DEFINE_RUNTIME_PG_FLAG(
     bool, yb_query_diagnostics_disable_database_connection_bgworker, false,
@@ -716,11 +716,8 @@ void AppendPgGFlags(vector<string>* lines) {
     lines->push_back("yb_enable_pg_export_snapshot=true");
   }
 
-  // Special handling for deprecated ysql_enable_colocated_tables_with_tablespaces flag. This line
-  // comes after the AutoFlag's own, so it also wins while the AutoFlag is not promoted yet.
-  if (deprecated_flag_do_not_use::FLAGS_ysql_enable_colocated_tables_with_tablespaces) {
-    lines->push_back("yb_enable_colocated_tables_with_tablespaces=true");
-  }
+  // The max_replication_slots GUC sizes the local slot array. Derive it from the gflag.
+  lines->push_back(Format("max_replication_slots=$0", FLAGS_max_replication_slots));
 }
 
 HostPort GetPgHostPort(const PgProcessConf& conf) {

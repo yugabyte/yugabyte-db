@@ -71,7 +71,7 @@ using DocVectorIndexSearchResultEntries = std::vector<DocVectorIndexSearchResult
 struct DocVectorIndexEntry {
   vector_index::VectorId vector_id;
 
-  // The vector in the YSQL encoding, the same as EncodedDocVectorValue::data of the row.
+  // The vector in the YSQL encoding, as stored by the index, see DocVectorIndex::VectorMatches.
   Slice vector;
 };
 
@@ -170,9 +170,15 @@ class DocVectorIndex {
   virtual const DocVectorIndexContext& context() const = 0;
   virtual const DocVectorIndexMetrics& metrics() const = 0;
 
+  // Whether the vector with the specified value is eligible for the index, see
+  // DocVectorIndexInsertEntry::value. Ineligible vectors are not added to the index. E.g. a zero
+  // vector is not eligible for a cosine index, as the cosine distance to it is not defined.
+  virtual Result<bool> IsEligibleVector(Slice value) const = 0;
+
   virtual Result<DocVectorIndexViewPtr> CreateImmutableView() = 0;
 
-  virtual Status Insert(
+  // Returns the number of inserted entries, ineligible vectors are skipped.
+  virtual Result<size_t> Insert(
       const DocVectorIndexInsertEntries& entries, const InsertOptions& options) = 0;
 
   // Returns an estimate, derived from the underlying vector index implementation, of the number
@@ -183,10 +189,16 @@ class DocVectorIndex {
   // Capacity of a new mutable chunk when the insert does not specify one.
   virtual size_t DefaultChunkCapacity() const = 0;
 
+  // Also returns the vectors tied in distance with the last of options.max_num_results vectors, up
+  // to vector_index_max_extra_tied_results of them.
   virtual Result<DocVectorIndexSearchResult> Search(
       Slice vector, const vector_index::SearchOptions& options, bool could_have_missing_entries,
       DocVectorIndexReverseMappingReader& reverse_mapping_reader) = 0;
   virtual Result<EncodedDistance> Distance(Slice lhs, Slice rhs) = 0;
+
+  // Whether index_vector, from DocVectorIndexEntry::vector, is what the index stores for
+  // row_vector, EncodedDocVectorValue::data of the row.
+  virtual Result<bool> VectorMatches(Slice row_vector, Slice index_vector) const = 0;
   virtual void EnableAutoCompactions() = 0;
   virtual Status Compact() = 0;
   virtual Status WaitForCompaction() = 0;
@@ -228,6 +240,8 @@ class DocVectorIndex {
   virtual rocksdb::FlushAbility GetFlushAbility() = 0;
   virtual Status CreateCheckpoint(const std::string& out) = 0;
   virtual const std::string& ToString() const = 0;
+  // See VectorLSM::StartDestroy.
+  virtual void StartDestroy() = 0;
   virtual Status Destroy() = 0;
   virtual Result<size_t> TotalEntries() const = 0;
 

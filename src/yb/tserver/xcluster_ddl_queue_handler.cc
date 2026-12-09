@@ -73,6 +73,10 @@ DEFINE_test_flag(bool, xcluster_ddl_queue_handler_fail_before_incremental_safe_t
 DEFINE_test_flag(bool, xcluster_ddl_queue_handler_fail_ddl, false,
     "Whether the ddl_queue handler should fail the ddl command that it executes.");
 
+DEFINE_test_flag(string, xcluster_ddl_queue_handler_fail_ddl_matching, "",
+    "If non-empty, the ddl_queue handler fails only the ddl commands whose query contains this "
+    "substring.");
+
 DECLARE_bool(ysql_yb_enable_advisory_locks);
 
 #define VALIDATE_MEMBER(doc, member_name, expected_type) \
@@ -510,7 +514,9 @@ Status XClusterDDLQueueHandler::ExecuteCommittedDDLs() {
       });
 
       RETURN_NOT_OK(ProcessNewRelations(query_info, new_relations, commit_time));
-      RETURN_NOT_OK(ProcessDDLQuery(query_info));
+      // Count failures of the setup statements too, e.g. SET ROLE for a role that only exists on
+      // the source, so that they also pause DDL replication instead of retrying forever.
+      RETURN_NOT_OK(ProcessFailedDDLQuery(ProcessDDLQuery(query_info), query_info));
 
       TEST_SYNC_POINT("XClusterDDLQueueHandler::DDLQueryProcessed");
 
@@ -609,7 +615,10 @@ Status XClusterDDLQueueHandler::ProcessDDLQuery(const XClusterDDLQueryInfo& quer
         pgwrapper::PqEscapeLiteral(value));
   }
 
-  if (FLAGS_TEST_xcluster_ddl_queue_handler_fail_ddl) {
+  const auto& fail_ddl_matching = FLAGS_TEST_xcluster_ddl_queue_handler_fail_ddl_matching;
+  if (FLAGS_TEST_xcluster_ddl_queue_handler_fail_ddl ||
+      (!fail_ddl_matching.empty() &&
+       query_info.query.find(fail_ddl_matching) != std::string::npos)) {
     setup_query << "SET yb_test_fail_next_ddl TO 1;";
   }
 
@@ -617,7 +626,7 @@ Status XClusterDDLQueueHandler::ProcessDDLQuery(const XClusterDDLQueryInfo& quer
       "SET statement_timeout TO $0;", FLAGS_xcluster_ddl_queue_statement_timeout_ms);
 
   RETURN_NOT_OK(RunAndLogQuery(setup_query.str()));
-  RETURN_NOT_OK(ProcessFailedDDLQuery(RunAndLogQuery(query_info.query), query_info));
+  RETURN_NOT_OK(RunAndLogQuery(query_info.query));
   RETURN_NOT_OK(
       // The SELECT here can't be last; otherwise, RunAndLogQuery complains that rows are returned.
       RunAndLogQuery(
@@ -710,6 +719,8 @@ Status XClusterDDLQueueHandler::RunDdlQueueHandlerPrepareQueries(pgwrapper::PGCo
   query << "SET yb_xcluster_consistency_level = tablet;";
   // Allow writes on target (read-only) cluster.
   query << "SET yb_non_ddl_txn_for_sys_tables_allowed = 1;";
+  // Keep reading the catalog as of now even when yb_read_time is set (see GetRowsToProcess).
+  query << "SET yb_read_time_skip_catalog = 1;";
   // Skip any data loads on the target since those records will be replicated (note that concurrent
   // index backfill uses a different flow). Skip sequence restart for TRUNCATE TABLE.
   query << "SET yb_xcluster_automatic_mode_target_ddl=true;";
@@ -800,8 +811,12 @@ Result<HybridTime> XClusterDDLQueueHandler::GetPublishedXClusterSafeTime() {
 Result<std::vector<std::tuple<int64, int64, std::string>>>
 XClusterDDLQueueHandler::GetRowsToProcess(const HybridTime& commit_time) {
   // Since applies can come out of order, need to read at the apply_safe_time and not latest.
-  // Use yb_disable_catalog_version_check since we do not need to read from the latest catalog (the
-  // extension tables should not change).
+  // The catalog is read as of now instead (yb_read_time_skip_catalog).  Reading it as of the
+  // commit time fails when the commit time is from before the restore created ddl_queue on the
+  // target.  That is safe because the extension tables keep their definition and storage.
+  // yb_disable_catalog_version_check is needed to SET yb_read_time in a multi-statement query
+  // since that runs as a transaction block.  Skipping the check is fine because a new yb_read_time
+  // reloads the catalog anyway.
   RETURN_NOT_OK(pg_conn_->ExecuteFormat(
       "RESET search_path; SET ROLE NONE; SET yb_disable_catalog_version_check = 1; "
       "SET yb_read_time TO '$0 ht'",

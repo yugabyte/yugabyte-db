@@ -38,9 +38,9 @@
 #include "utils/fmgroids.h"
 #include "utils/syscache.h"
 #include "utils/timestamp.h"
-
 /* YB includes */
 #include "catalog/pg_yb_role_profile.h"
+#include "catalog/yb_password_history.h"
 #include "commands/yb_profile.h"
 #include "pg_yb_utils.h"
 #include "yb/yql/pggate/ybc_gflags.h"
@@ -67,21 +67,177 @@ static void DelRoleMems(const char *rolename, Oid roleid,
 						bool admin_opt);
 
 /*
+ * Look up name in the role-wide pg_db_role_setting row for roleid
+ * (InvalidOid for ALTER ROLE ALL SET).
+ */
+static bool
+yb_scan_db_role_setting(Relation settings, Oid roleid, const char *name,
+						int flags, int *result)
+{
+	ScanKeyData keys[2];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	bool		found = false;
+
+	ScanKeyInit(&keys[0], Anum_pg_db_role_setting_setdatabase,
+				BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(InvalidOid));
+	ScanKeyInit(&keys[1], Anum_pg_db_role_setting_setrole,
+				BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(roleid));
+	scan = systable_beginscan(settings, DbRoleSettingDatidRolidIndexId, true,
+							  NULL, 2, keys);
+
+	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		bool		isnull;
+		Datum		config = heap_getattr(tuple, Anum_pg_db_role_setting_setconfig,
+										  RelationGetDescr(settings), &isnull);
+		Datum	   *elems;
+		int			nelems;
+
+		if (!isnull)
+		{
+			deconstruct_array(DatumGetArrayTypeP(config), TEXTOID, -1, false,
+							  TYPALIGN_INT, &elems, NULL, &nelems);
+			for (int i = 0; i < nelems && !found; i++)
+			{
+				char	   *item = TextDatumGetCString(elems[i]);
+				char	   *itemname;
+				char	   *itemvalue;
+
+				/* ParseLongOption() mallocs both strings. */
+				ParseLongOption(item, &itemname, &itemvalue);
+				if (itemvalue && pg_strcasecmp(itemname, name) == 0)
+					found = parse_int(itemvalue, result, flags, NULL);
+				free(itemname);
+				free(itemvalue);
+				pfree(item);
+			}
+		}
+	}
+
+	systable_endscan(scan);
+	return found;
+}
+
+/*
+ * Given roleid and the name of an integer setting, return the role's value
+ * of that setting.
+ * Check these in order, and return the first one that is set:
+ * 1. the role's own value (ALTER ROLE <role> SET)
+ * 2. the value for all roles (ALTER ROLE ALL SET)
+ * 3. the value in ysql_pg.conf
+ * 4. the default value
+ */
+static int
+yb_role_setting(Oid roleid, const char *name)
+{
+	int			flags = GetConfigOptionFlags(name, false);
+	int			session_value;
+	Relation	settings;
+	int			result;
+
+	(void) parse_int(GetConfigOption(name, false, false), &session_value,
+					 flags, NULL);
+
+	/* This session's value was loaded for the role that logged in. */
+	if (roleid == GetAuthenticatedUserId())
+		return session_value;
+
+	settings = table_open(DbRoleSettingRelationId, AccessShareLock);
+
+	/* Check the role's specific settings */
+	if (OidIsValid(roleid) &&
+		yb_scan_db_role_setting(settings, roleid, name, flags, &result))
+	{
+		table_close(settings, AccessShareLock);
+		return result;
+	}
+
+	/* Check settings common to all roles. */
+	if (yb_scan_db_role_setting(settings, InvalidOid, name, flags, &result))
+	{
+		table_close(settings, AccessShareLock);
+		return result;
+	}
+
+	table_close(settings, AccessShareLock);
+
+	/*
+	 * Use this session's in-memory value if it is the default or came from
+	 * the config file or ARGV.  Otherwise it is probably session specific
+	 * (from ALTER ROLE ... SET), so use the value saved from the config file.
+	 */
+	if (YbGetConfigOptionSource(name) <= PGC_S_ARGV)
+		return session_value;
+
+	/* Return the config file's value as of its last load, or the default */
+	return YbGetConfigFileIntValue(name);
+}
+
+/*
+ * Given roleid, the role whose password is being set, return the reuse
+ * windows that apply to its password history.
+ */
+static void
+yb_role_reuse_windows(Oid roleid, int *reuse_max, int *reuse_time_mins)
+{
+	*reuse_max = yb_role_setting(roleid, "yb_password_reuse_history");
+	*reuse_time_mins = yb_role_setting(roleid, "yb_password_reuse_interval");
+}
+
+/*
  * YB: Compute the pg_authid.rolvaliduntil implied by the yb_password_validity
- * policy for a password that is being stored right now.
+ * policy for a password that is being stored right now for roleid
+ * (InvalidOid for a role being created).
  * Returns false when no policy in effect.
  */
 static bool
-YbComputePasswordValidUntil(bool has_valid_until_clause,
+YbComputePasswordValidUntil(Oid roleid, bool has_valid_until_clause,
 							Datum *validUntil_datum)
 {
-	if (has_valid_until_clause || yb_password_validity == 0)
+	int			validity;
+
+	if (has_valid_until_clause)
+		return false;
+
+	validity = yb_role_setting(roleid, "yb_password_validity");
+	if (validity == 0)
 		return false;
 
 	*validUntil_datum =
 		TimestampTzGetDatum(GetCurrentTimestamp() +
-							yb_password_validity * USECS_PER_MINUTE);
+							validity * USECS_PER_MINUTE);
 	return true;
+}
+
+/*
+ * YB: Run AlterSetting as the bootstrap superuser, for a yb_db_admin member
+ * setting a per-role password policy GUC (see AlterRoleSet).  The GUC
+ * permission checks in AlterSetting's validation pass are shared with
+ * ALTER DATABASE ... SET and CREATE/ALTER FUNCTION ... SET; becoming
+ * superuser for just this call grants the exception here without widening
+ * those checks.  The user is restored explicitly, also on error, rather than
+ * relying on transaction or subtransaction abort to reset it.
+ */
+static void
+YbAlterSettingAsSuperuser(Oid databaseid, Oid roleid,
+						  VariableSetStmt *setstmt)
+{
+	Oid			save_userid;
+	int			save_sec_context;
+
+	GetUserIdAndSecContext(&save_userid, &save_sec_context);
+	SetUserIdAndSecContext(BOOTSTRAP_SUPERUSERID,
+						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE);
+	PG_TRY();
+	{
+		AlterSetting(databaseid, roleid, setstmt);
+	}
+	PG_FINALLY();
+	{
+		SetUserIdAndSecContext(save_userid, save_sec_context);
+	}
+	PG_END_TRY();
 }
 
 
@@ -108,6 +264,7 @@ CreateRole(ParseState *pstate, CreateRoleStmt *stmt)
 	ListCell   *item;
 	ListCell   *option;
 	char	   *password = NULL;	/* user password */
+	char	   *shadow_pass = NULL; /* YB: encrypted form of the above */
 	bool		issuper = false;	/* Make the user a superuser? */
 	bool		inherit = true; /* Auto inherit privileges? */
 	bool		createrole = false; /* Can this user create roles? */
@@ -356,7 +513,8 @@ CreateRole(ParseState *pstate, CreateRoleStmt *stmt)
 
 	/* YB: apply the policy early so later hooks see the expiration we store. */
 	if (password && password[0] != '\0' &&
-		YbComputePasswordValidUntil(dvalidUntil != NULL, &validUntil_datum))
+		YbComputePasswordValidUntil(InvalidOid, dvalidUntil != NULL,
+									&validUntil_datum))
 		validUntil_null = false;
 
 	/*
@@ -388,8 +546,9 @@ CreateRole(ParseState *pstate, CreateRoleStmt *stmt)
 
 	if (password)
 	{
-		char	   *shadow_pass;
 		const char *logdetail = NULL;
+
+		YbCheckPreHashedPasswordAllowed(password, InvalidOid /* roleid */ );
 
 		/*
 		 * Don't allow an empty password. Libpq treats an empty password the
@@ -450,6 +609,21 @@ CreateRole(ParseState *pstate, CreateRoleStmt *stmt)
 	new_record[Anum_pg_authid_oid - 1] = ObjectIdGetDatum(roleid);
 
 	tuple = heap_form_tuple(pg_authid_dsc, new_record, new_record_nulls);
+
+	/*
+	 * YB: record the new secret under the new role's windows, as for an admin
+	 * reset in AlterRole(): the creator's windows would decide whether it is
+	 * recorded at all.
+	 */
+	if (shadow_pass)
+	{
+		int			reuse_max;
+		int			reuse_time_mins;
+
+		yb_role_reuse_windows(roleid, &reuse_max, &reuse_time_mins);
+		(void) YbApplyPasswordHistory(roleid, stmt->role, password, shadow_pass,
+									  false, reuse_max, reuse_time_mins);
+	}
 
 	/*
 	 * Insert new record in the pg_authid table
@@ -597,6 +771,8 @@ AlterRole(ParseState *pstate, AlterRoleStmt *stmt)
 	ListCell   *option;
 	char	   *rolename;
 	char	   *password = NULL;	/* user password */
+	char	   *yb_shadow_pass = NULL; /* YB: encrypted form of the above */
+	bool		yb_update_authid;	/* YB: pg_authid row will be written */
 	int			connlimit = -1; /* maximum connections allowed */
 	char	   *validUntil = NULL;	/* time the login is valid until */
 	Datum		validUntil_datum;	/* same, as timestamptz Datum */
@@ -841,7 +1017,8 @@ AlterRole(ParseState *pstate, AlterRoleStmt *stmt)
 
 	/* YB: apply the policy before the hook so it sees the expiration we store. */
 	if (password && password[0] != '\0' &&
-		YbComputePasswordValidUntil(dvalidUntil != NULL, &validUntil_datum))
+		YbComputePasswordValidUntil(roleid, dvalidUntil != NULL,
+									&validUntil_datum))
 		validUntil_null = false;
 
 	/*
@@ -915,8 +1092,9 @@ AlterRole(ParseState *pstate, AlterRoleStmt *stmt)
 	/* password */
 	if (password)
 	{
-		char	   *shadow_pass;
 		const char *logdetail = NULL;
+
+		YbCheckPreHashedPasswordAllowed(password, roleid);
 
 		/* Like in CREATE USER, don't allow an empty password. */
 		if (password[0] == '\0' ||
@@ -929,10 +1107,10 @@ AlterRole(ParseState *pstate, AlterRoleStmt *stmt)
 		else
 		{
 			/* Encrypt the password to the requested format. */
-			shadow_pass = encrypt_password(Password_encryption, rolename,
+			yb_shadow_pass = encrypt_password(Password_encryption, rolename,
 										   password);
 			new_record[Anum_pg_authid_rolpassword - 1] =
-				CStringGetTextDatum(shadow_pass);
+				CStringGetTextDatum(yb_shadow_pass);
 		}
 		new_record_repl[Anum_pg_authid_rolpassword - 1] = true;
 	}
@@ -957,6 +1135,7 @@ AlterRole(ParseState *pstate, AlterRoleStmt *stmt)
 
 	new_tuple = heap_modify_tuple(tuple, pg_authid_dsc, new_record,
 								  new_record_nulls, new_record_repl);
+
 	/*
 	 * YB: The new_record_repl means which attribute of the tuple this ALTER
 	 * ROLE statement has provided a value, new_record_repl[i] is true does not
@@ -965,10 +1144,39 @@ AlterRole(ParseState *pstate, AlterRoleStmt *stmt)
 	 * attribute as changed even if it no value is provided in the ALTER ROLE
 	 * statement (e.g., for Anum_pg_authid_rolvaliduntil). So we do the deep
 	 * comparison to check whether there is any real change in new_tuple.
+	 *
+	 * The reuse check must run even when that comparison finds no change. MD5
+	 * of the same password and role name is the same string, so an unchanged
+	 * verifier would otherwise skip the check and accept a password the
+	 * policy still protects. A history write updates pg_authid too, including
+	 * when the verifier is unchanged: that row conflict serializes two
+	 * password changes.
+	 *
+	 * Only the authenticated user's own password is checked against the
+	 * session windows. An admin reset runs with the admin's session GUCs,
+	 * which may differ from the target role's and would prune history that
+	 * role's policy still protects; it records and prunes under the target's
+	 * windows instead, without a reuse check. The authenticated user id is
+	 * fixed at login; SET ROLE and SET SESSION AUTHORIZATION do not reload
+	 * the target's GUCs.
 	 */
-	if (!IsYugaByteEnabled() ||
+	yb_update_authid = !IsYugaByteEnabled() ||
 		!yb_enable_nop_alter_role_optimization ||
-		!YbIsPgAuthTupleEqual(pg_authid_dsc, tuple, new_tuple))
+		!YbIsPgAuthTupleEqual(pg_authid_dsc, tuple, new_tuple);
+
+	if (yb_shadow_pass)
+	{
+		int			reuse_max;
+		int			reuse_time_mins;
+
+		yb_role_reuse_windows(roleid, &reuse_max, &reuse_time_mins);
+		if (YbApplyPasswordHistory(roleid, rolename, password, yb_shadow_pass,
+								   roleid == GetAuthenticatedUserId(),
+								   reuse_max, reuse_time_mins))
+			yb_update_authid = true;
+	}
+
+	if (yb_update_authid)
 		CatalogTupleUpdate(pg_authid_rel, &tuple->t_self, new_tuple);
 
 	InvokeObjectPostAlterHook(AuthIdRelationId, roleid, 0);
@@ -1016,6 +1224,8 @@ AlterRoleSet(AlterRoleSetStmt *stmt)
 	Oid			databaseid = InvalidOid;
 	Oid			roleid = InvalidOid;
 
+	bool		yb_db_admin_as_superuser = false;
+
 	if (stmt->role)
 	{
 		check_rolespec_name(stmt->role,
@@ -1046,6 +1256,11 @@ AlterRoleSet(AlterRoleSetStmt *stmt)
 		/*
 		 * To mess with a superuser you gotta be superuser; else you need
 		 * createrole, or just want to change your own settings
+		 *
+		 * YB: or be yb_db_admin setting a per-role password policy GUC of a
+		 * non-superuser role, as ALTER ROLE <role> SET/RESET <guc> (not
+		 * IN DATABASE, not ALL, not RESET ALL).  That statement then runs as
+		 * superuser, which is what lets it pass the GUC's PGC_SUSET check.
 		 */
 		if (roleform->rolsuper)
 		{
@@ -1056,7 +1271,12 @@ AlterRoleSet(AlterRoleSetStmt *stmt)
 		}
 		else
 		{
-			if (!have_createrole_privilege() && roleid != GetUserId())
+			yb_db_admin_as_superuser =
+				(stmt->database == NULL && !superuser() &&
+				 YbDbAdminCanSetRoleSetting(stmt->setstmt->name));
+
+			if (!have_createrole_privilege() && roleid != GetUserId() &&
+				!yb_db_admin_as_superuser)
 				ereport(ERROR,
 						(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 						 errmsg("permission denied")));
@@ -1092,7 +1312,10 @@ AlterRoleSet(AlterRoleSetStmt *stmt)
 					 errmsg("must be superuser to alter settings globally")));
 	}
 
-	AlterSetting(databaseid, roleid, stmt->setstmt);
+	if (yb_db_admin_as_superuser)
+		YbAlterSettingAsSuperuser(databaseid, roleid, stmt->setstmt);
+	else
+		AlterSetting(databaseid, roleid, stmt->setstmt);
 
 	return roleid;
 }
@@ -1215,6 +1438,15 @@ DropRole(DropRoleStmt *stmt)
 		 */
 		if (*YBCGetGFlags()->ysql_enable_profile && YbLoginProfileCatalogsExist)
 			YbRemoveRoleProfileForRoleIfExists(roleid);
+
+		/*
+		 * YB: Purge the role's password history unconditionally, so that a
+		 * later role reusing this OID does not inherit it.
+		 */
+		if (YbDeletePasswordHistory(roleid) > 0)
+			ereport(LOG,
+					(errmsg("password history deleted because role \"%s\" was dropped",
+							role)));
 
 		/*
 		 * Remove the role from the pg_authid table
@@ -1417,6 +1649,14 @@ RenameRole(const char *oldname, const char *newname)
 		ereport(NOTICE,
 				(errmsg("MD5 password cleared because of role rename")));
 	}
+
+	/*
+	 * YB: Truncate entire password history because the old name is no longer valid.
+	 * SCRAM secrets carry their own salt, but we need to be consistent across hash method handling.
+	 */
+	if (YbDeletePasswordHistory(roleid) > 0)
+		ereport(NOTICE,
+				(errmsg("password history deleted because of role rename")));
 
 	newtuple = heap_modify_tuple(oldtuple, dsc, repl_val, repl_null, repl_repl);
 	CatalogTupleUpdate(rel, &oldtuple->t_self, newtuple);

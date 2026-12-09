@@ -98,12 +98,11 @@ DEFINE_RUNTIME_CONN_MGR_FLAG(string, log_settings, "",
     "in this string will be enabled. Omitted settings will remain disabled. 'log_config' is "
     "accepted for backward compatibility but has no effect, as config logging is always on.");
 
-DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_auth_msg_timeout, 15000,
-    "Maximum time (in milliseconds) to wait for each startup & auth message from client. "
-    "If the client does not send a startup or auth packet/response within this timeout, the "
-    "connection is closed. Note that this is a per-message timeout, not a total timeout for the "
-    "entire auth process. This timeout applies individually to the TLS handshake, startup packet, "
-    "and each auth packet received from the client.");
+DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_auth_msg_timeout, 60000,
+    "Maximum time (in milliseconds) a client has to log in, counted from when Connection "
+    "Manager accepts its connection. The TLS handshake, startup packet and authentication "
+    "messages must all arrive within it, or the connection is closed. Like PostgreSQL's "
+    "authentication_timeout.");
 
 DEFINE_NON_RUNTIME_uint64(ysql_conn_mgr_log_max_size, 0,
     "Max ysql connection manager log size(in bytes) after which the log file gets rolled over");
@@ -147,9 +146,7 @@ DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_pool_timeout, 0,
     "milliseconds for an available server. Disconnect client on timeout reach. "
     "If the value is set to zero, the client waits for the server connection indefinitely");
 
-DEFINE_NON_RUNTIME_bool(ysql_conn_mgr_optimized_extended_query_protocol, true,
-    "Enable optimized extended query protocol in Ysql Connection Manager. "
-    "If set to false, extended query protocol handling is fully correct but unoptimized.");
+DEPRECATE_FLAG(bool, ysql_conn_mgr_optimized_extended_query_protocol, "10_2026");
 
 DEPRECATE_FLAG(bool, ysql_conn_mgr_enable_prep_stmt_close, "07_2026");
 DEPRECATE_FLAG(bool, ysql_conn_mgr_enable_parse_queue_tracking, "09_2026");
@@ -302,7 +299,7 @@ Status YsqlConnMgrWrapper::Start() {
     LOG(INFO) << "Superuser connections will be made sticky in ysql connection manager";
 
   std::vector<std::string> argv{
-      ysql_conn_mgr_executable, conf_.CreateYsqlConnMgrConfigAndGetPath()};
+      ysql_conn_mgr_executable, VERIFY_RESULT(conf_.CreateYsqlConnMgrConfigAndGetPath())};
   proc_.emplace(ysql_conn_mgr_executable, argv);
   proc_->SetEnv("YB_YSQLCONNMGR_PDEATHSIG", Format("$0", SIGINT));
 
@@ -314,7 +311,7 @@ Status YsqlConnMgrWrapper::Start() {
     proc_->SetEnv("YB_YSQL_CONN_MGR_DB", FLAGS_ysql_conn_mgr_internal_conn_db);
   }
 
-  proc_->SetEnv("YB_YSQL_CONN_MGR_PASSWORD", conf_.yb_tserver_key_);
+  proc_->SetEnv("YB_YSQL_CONN_MGR_PASSWORD", UInt64ToString(conf_.yb_tserver_key()));
 
   proc_->SetEnv("YB_YSQL_CONN_MGR_DOWARMUP", FLAGS_ysql_conn_mgr_dowarmup ? "true" : "false");
 
@@ -334,8 +331,9 @@ Status YsqlConnMgrWrapper::Start() {
   if (FLAGS_enable_ysql_conn_mgr_stats) {
     if (stat_shm_key_ <= 0) return STATUS(InternalError, "Invalid stats shared memory key.");
 
-    LOG(INFO) << "Using shared memory segment with key " << stat_shm_key_
-              << "for collecting Ysql Connection Manager stats";
+    LOG(INFO) << Format(
+        "Using shared memory segment with key $0 for collecting Ysql Connection Manager stats",
+        stat_shm_key_);
 
     proc_->SetEnv(YSQL_CONN_MGR_SHMEM_KEY_ENV_NAME, std::to_string(stat_shm_key_));
   }
@@ -400,12 +398,12 @@ Status YsqlConnMgrWrapper::ReloadConfig() {
 }
 
 Status YsqlConnMgrWrapper::UpdateAndReloadConfig() {
-  conf_.CreateYsqlConnMgrConfigAndGetPath();
+  RETURN_NOT_OK(conf_.CreateYsqlConnMgrConfigAndGetPath());
   return ReloadConfig();
 }
 
 YsqlConnMgrSupervisor::YsqlConnMgrSupervisor(const YsqlConnMgrConf& conf, key_t stat_shm_key)
-    : conf_(std::move(conf)), stat_shm_key_(std::move(stat_shm_key)) {}
+    : conf_(conf), stat_shm_key_(stat_shm_key) {}
 
 std::shared_ptr<ProcessWrapper> YsqlConnMgrSupervisor::CreateProcessWrapper() {
   return std::make_shared<YsqlConnMgrWrapper>(conf_, stat_shm_key_);
@@ -454,6 +452,14 @@ void YsqlConnMgrSupervisor::DeregisterFlagChangeNotifications() {
 Status YsqlConnMgrSupervisor::PrepareForStart() { return RegisterFlagChangeNotifications(); }
 
 void YsqlConnMgrSupervisor::PrepareForStop() { DeregisterFlagChangeNotifications(); }
+
+Status YsqlConnMgrSupervisor::StartIfNotStarted() {
+  if (started_) {
+    return Status::OK();
+  }
+  started_ = true;
+  return ProcessSupervisor::Restart();
+}
 
 }  // namespace ysql_conn_mgr_wrapper
 }  // namespace yb

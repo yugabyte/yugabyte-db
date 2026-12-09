@@ -312,6 +312,8 @@ static bool check_yb_explicit_row_locking_batch_size(int *newval, void **extra, 
 static bool yb_check_no_txn(int *newval, void **extra, GucSource source);
 static bool yb_check_toast_catcache_threshold(int *newval, void **extra, GucSource source);
 static bool yb_check_password_validity_source(int *newval, void **extra, GucSource source);
+static bool check_yb_password_reuse(int *newval, void **extra, GucSource source);
+static bool check_yb_allow_prehashed_passwords(bool *newval, void **extra, GucSource source);
 static bool yb_check_extra_commands_to_retry(char **newval, void **extra,
 											 GucSource source);
 static void yb_assign_extra_commands_to_retry(const char *newval, void *extra);
@@ -3142,6 +3144,18 @@ static struct config_bool ConfigureNamesBool[] =
 		NULL, NULL, NULL
 	},
 	{
+		{"yb_allow_prehashed_passwords", PGC_SUSET, CONN_AUTH_AUTH,
+			gettext_noop("Allows a role to be given an already-hashed password."),
+			gettext_noop("Even when yb_allow_prehashed_passwords is on, a pre-hashed password "
+						 "is refused when a role with a password reuse policy changes its "
+						 "own password, because it cannot be compared with that role's "
+						 "previous passwords.")
+		},
+		&yb_allow_prehashed_passwords,
+		true,
+		check_yb_allow_prehashed_passwords, NULL, NULL
+	},
+	{
 		{"yb_enable_distinct_pushdown", PGC_USERSET, QUERY_TUNING_METHOD,
 			gettext_noop("Push supported DISTINCT operations to DocDB."),
 			NULL,
@@ -3614,6 +3628,18 @@ static struct config_bool ConfigureNamesBool[] =
 		&yb_disable_catalog_version_check,
 		false,
 		NULL, NULL, NULL
+	},
+
+	{
+		{"yb_read_time_skip_catalog", PGC_SUSET, CUSTOM_OPTIONS,
+			gettext_noop("Makes yb_read_time apply only to reads of user tables;"
+						 " the catalog is read as of now."),
+			NULL,
+			GUC_NOT_IN_SAMPLE
+		},
+		&yb_read_time_skip_catalog,
+		false,
+		check_yb_read_time_skip_catalog, assign_yb_read_time_skip_catalog, NULL
 	},
 
 	{
@@ -4106,6 +4132,32 @@ static struct config_bool ConfigureNamesBool[] =
 	},
 
 	{
+		{"yb_test_notifs_poller_error_holding_queue_lock", PGC_SIGHUP, DEVELOPER_OPTIONS,
+			gettext_noop("When true, the notifications poller raises an ERROR "
+						 "while holding NotifyQueueLock, before writing to the "
+						 "async queue."),
+			NULL,
+			GUC_NOT_IN_SAMPLE
+		},
+		&yb_test_notifs_poller_error_holding_queue_lock,
+		false,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"yb_test_notifs_poller_error_before_init", PGC_SIGHUP, DEVELOPER_OPTIONS,
+			gettext_noop("When true, the notifications poller raises an ERROR "
+						 "before it initializes, so it exits and is restarted "
+						 "without reporting an init status."),
+			NULL,
+			GUC_NOT_IN_SAMPLE
+		},
+		&yb_test_notifs_poller_error_before_init,
+		false,
+		NULL, NULL, NULL
+	},
+
+	{
 		{"yb_conn_mgr_selective_deallocate", PGC_SIGHUP, CUSTOM_OPTIONS,
 			gettext_noop("DEPRECATED: no-op."),
 			NULL,
@@ -4151,18 +4203,6 @@ static struct config_bool ConfigureNamesBool[] =
 			GUC_NOT_IN_SAMPLE
 		},
 		&yb_enable_pg_stat_statements_docdb_metrics,
-		true,
-		NULL, NULL, NULL
-	},
-
-	{
-		{"yb_enable_colocated_tables_with_tablespaces", PGC_SIGHUP, CUSTOM_OPTIONS,
-			gettext_noop("Place a colocated table or index that is created with a tablespace "
-						 "in an implicit tablegroup of that tablespace."),
-			NULL,
-			GUC_NOT_IN_SAMPLE
-		},
-		&yb_enable_colocated_tables_with_tablespaces,
 		true,
 		NULL, NULL, NULL
 	},
@@ -4416,6 +4456,19 @@ static struct config_int ConfigureNamesInt[] =
 		},
 		&yb_notifications_poll_sleep_duration_empty_ms,
 		100, 0, INT_MAX,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"yb_notifications_poller_no_progress_timeout_ms", PGC_SIGHUP, DEVELOPER_OPTIONS,
+			gettext_noop("Time in milliseconds without progress after which a"
+						 " notifications poller error terminates the node's"
+						 " listening sessions instead of restarting the poller."),
+			gettext_noop("0 terminates them on the first error."),
+			GUC_UNIT_MS
+		},
+		&yb_notifications_poller_no_progress_timeout_ms,
+		300000, 0, INT_MAX,
 		NULL, NULL, NULL
 	},
 
@@ -5969,8 +6022,8 @@ static struct config_int ConfigureNamesInt[] =
 		{"yb_update_num_cols_to_compare", PGC_USERSET, CUSTOM_OPTIONS,
 			gettext_noop("Maximum number of columns whose data is to be"
 						 " compared while seeking to optimize updates."
-						 " If set to 0, all applicable columns in the table"
-						 " will be compared."),
+						 " If set to 0, the update optimization is"
+						 " disabled."),
 			NULL
 		},
 		&yb_update_optimization_options.num_cols_to_compare,
@@ -6059,6 +6112,32 @@ static struct config_int ConfigureNamesInt[] =
 		&yb_toast_catcache_threshold,
 		2048, -1, INT_MAX,
 		yb_check_toast_catcache_threshold, NULL, NULL
+	},
+
+	{
+		{"yb_password_reuse_history", PGC_SUSET, CONN_AUTH_AUTH,
+			gettext_noop("Number of most recent passwords per role that may not be reused."),
+			gettext_noop("A value of 0 disables the count-based part of the password reuse policy. "
+						 "The upper bound limits only this count.")
+		},
+		&yb_password_reuse_history,
+		/* Count window only: an unbounded count would retain every password forever. */
+		0, 0, 1024,
+		check_yb_password_reuse, NULL, NULL
+	},
+
+	{
+		{"yb_password_reuse_interval", PGC_SUSET, CONN_AUTH_AUTH,
+			gettext_noop("Sets the minimum amount of time before a password may be reused."),
+			gettext_noop("A value of 0 disables the time-based part of the password reuse policy. "
+						 "A non-zero value keeps one row per password change for the whole interval, "
+						 "and yb_password_reuse_history does not limit those rows."),
+			GUC_UNIT_MIN
+		},
+		&yb_password_reuse_interval,
+		/* Capped at 100 years. Rows inside the interval are kept even when the count is 0. */
+		0, 0, 52560000,
+		check_yb_password_reuse, NULL, NULL
 	},
 
 	{
@@ -6308,10 +6387,11 @@ static struct config_int ConfigureNamesInt[] =
 
 	/*
 	 * YB: Internal GUCs written by YSQL Connection Manager on every logical
-	 * client attach.
+	 * client attach. PGC_BACKEND so that users can't SET them, since
+	 * pg_stat_activity and inet_client_addr() report them.
 	 */
 	{
-		{YB_YCM_CLIENT_PORT, PGC_USERSET, UNGROUPED,
+		{YB_YCM_CLIENT_PORT, PGC_BACKEND, UNGROUPED,
 			gettext_noop("TCP port of the logical client connected through "
 						 "YSQL Connection Manager."),
 			NULL,
@@ -6962,6 +7042,13 @@ static struct config_string ConfigureNamesString[] =
 		{"default_tablespace", PGC_USERSET, CLIENT_CONN_STATEMENT,
 			gettext_noop("Sets the default tablespace to create tables and indexes in."),
 			gettext_noop("An empty string selects the database's default tablespace."),
+			/*
+			 * YB: ConnMgr can't replay this safely since the check hook looks
+			 * up the name again. The tablespace might have been dropped
+			 * between the SET and the replay, making the replay fail. So,
+			 * setting this GUC makes the connection sticky.
+			 */
+			GUC_YB_CONN_MGR_STICKY |
 			GUC_IS_NAME
 		},
 		&default_tablespace,
@@ -6973,6 +7060,13 @@ static struct config_string ConfigureNamesString[] =
 		{"temp_tablespaces", PGC_USERSET, CLIENT_CONN_STATEMENT,
 			gettext_noop("Sets the tablespace(s) to use for temporary tables and sort files."),
 			NULL,
+			/*
+			 * YB: The check hook resolves the names to tablespace OIDs, so a
+			 * ConnMgr replay after a DROP or RENAME TABLESPACE would resolve
+			 * them differently. So, setting this GUC makes the connection
+			 * sticky.
+			 */
+			GUC_YB_CONN_MGR_STICKY |
 			GUC_LIST_INPUT | GUC_LIST_QUOTE
 		},
 		&temp_tablespaces,
@@ -7545,10 +7639,11 @@ static struct config_string ConfigureNamesString[] =
 
 	/*
 	 * YB: Internal GUCs written by YSQL Connection Manager on every logical
-	 * client attach.
+	 * client attach. PGC_BACKEND so that users can't SET them, since
+	 * pg_stat_activity and inet_client_addr() report them.
 	 */
 	{
-		{YB_YCM_CLIENT_ADDR, PGC_USERSET, UNGROUPED,
+		{YB_YCM_CLIENT_ADDR, PGC_BACKEND, UNGROUPED,
 			gettext_noop("IP address of the logical client connected through "
 						 "YSQL Connection Manager."),
 			NULL,
@@ -7561,10 +7656,11 @@ static struct config_string ConfigureNamesString[] =
 
 	/*
 	 * YB: Internal GUCs written by YSQL Connection Manager on every logical
-	 * client attach.
+	 * client attach. PGC_BACKEND so that users can't SET them, since
+	 * pg_stat_activity and inet_client_addr() report them.
 	 */
 	 {
-		{"yb_conn_mgr_client_hostname", PGC_USERSET, UNGROUPED,
+		{"yb_conn_mgr_client_hostname", PGC_BACKEND, UNGROUPED,
 			gettext_noop("Hostname of the logical client connected through "
 						 "YSQL Connection Manager."),
 			NULL,
@@ -8234,7 +8330,12 @@ static struct config_enum ConfigureNamesEnum[] =
 						 " (c) deferred: Defers read point. Higher latency but read-after-commit-visibility"
 						 " guarantee is maintained."
 			),
-			0
+			/*
+			 * ConnMgr can't replay this since the check hook rejects it
+			 * inside a transaction block, so setting it makes the connection
+			 * sticky.
+			 */
+			GUC_YB_CONN_MGR_STICKY
 		},
 		&yb_read_after_commit_visibility,
 		YB_STRICT_READ_AFTER_COMMIT_VISIBILITY,
@@ -8338,6 +8439,17 @@ static const char *const YbDbAdminVariables[] = {
 	"yb_whitelist_extra_statements_for_pl_speculative_execution",
 	"yb_test_make_all_ddl_statements_incrementing",
 	"yb_pg_stat_plans_show_max_exec_params",
+};
+
+/*
+ * YB: PGC_SUSET variables that the yb_db_admin role can set for one specific
+ * role through ALTER ROLE ... SET, without being a superuser.  See
+ * YbDbAdminCanSetRoleSetting.
+ */
+static const char *const YbDbAdminRoleSettingVariables[] = {
+	"yb_password_reuse_history",
+	"yb_password_reuse_interval",
+	"yb_password_validity",
 };
 
 
@@ -17716,10 +17828,147 @@ yb_check_toast_catcache_threshold(int *newVal, void **extra, GucSource source)
 }
 
 /*
+ * yb_allow_prehashed_passwords is a cluster switch. It may be set from the
+ * configuration file, for every role (ALTER ROLE ALL SET, applied as
+ * PGC_S_GLOBAL), or by a superuser SET (PGC_S_SESSION). YSQL_CONN_MGR is the
+ * same SET restored by the connection manager. PGC_S_TEST is the validation
+ * pass; it does not say whether the target is one role or all roles, so
+ * AlterSetting rejects the per-role and per-database forms.
+ */
+static bool
+yb_prehashed_password_source_allowed(GucSource source)
+{
+	switch (source)
+	{
+		case PGC_S_DEFAULT:
+		case PGC_S_FILE:
+		case PGC_S_ARGV:
+		case PGC_S_GLOBAL:
+		case PGC_S_TEST:
+		case PGC_S_SESSION:
+		case YSQL_CONN_MGR:
+			return true;
+		default:
+			return false;
+	}
+}
+
+static bool
+check_yb_allow_prehashed_passwords(bool *newVal, void **extra, GucSource source)
+{
+	if (!yb_prehashed_password_source_allowed(source))
+	{
+		GUC_check_errdetail("This parameter can only be set via ysql_pg_conf_csv "
+							"(config file), ALTER ROLE ALL SET, or SET.");
+		return false;
+	}
+
+	/*
+	 * ysql_pg_conf_csv is applied in file order, as PGC_S_FILE and the other
+	 * sources below PGC_S_CLIENT. Rejecting a conflicting pair there keeps the
+	 * postmaster from starting. SET and the ALTER ROLE validation pass still
+	 * refuse it; where both end up on anyway, ALTER ROLE refuses a role's own
+	 * pre-hashed password.
+	 */
+	if (*newVal &&
+		source >= PGC_S_CLIENT &&
+		(yb_password_reuse_history > 0 || yb_password_reuse_interval > 0))
+	{
+		GUC_check_errdetail("Pre-hashed passwords cannot be accepted while a password reuse "
+							"policy is in force.");
+		GUC_check_errhint("Set yb_password_reuse_history and yb_password_reuse_interval to 0 first.");
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Whether the current user (GetUserId(): the effective user, after SET ROLE,
+ * SET SESSION AUTHORIZATION and SECURITY DEFINER) is a member of yb_db_admin
+ * and name is one of YbDbAdminRoleSettingVariables.  Per-role password policy
+ * is account management that yb_db_admin does on clusters that do not hand
+ * out superuser (for example, YugabyteDB Aeon).
+ *
+ * This only identifies the parameter.  AlterRoleSet decides whether the
+ * statement qualifies (ALTER ROLE <non-superuser role> SET/RESET, without
+ * IN DATABASE) and then runs it as superuser, so the GUC permission checks
+ * shared with ALTER DATABASE ... SET and CREATE/ALTER FUNCTION ... SET are
+ * unchanged.
+ */
+bool
+YbDbAdminCanSetRoleSetting(const char *name)
+{
+	if (name == NULL || !IsYbDbAdminUser(GetUserId()))
+		return false;
+
+	for (size_t i = 0; i < lengthof(YbDbAdminRoleSettingVariables); i++)
+	{
+		if (guc_name_compare(name, YbDbAdminRoleSettingVariables[i]) == 0)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Password policy GUCs may be set for one role (ALTER ROLE ... SET, applied
+ * as PGC_S_USER) or for every role (ALTER ROLE ALL SET, applied as
+ * PGC_S_GLOBAL), and from the configuration file (ysql_pg_conf_csv,
+ * PGC_S_FILE). Session, connection, and per-database sources are rejected.
+ * PGC_S_TEST is the validation pass of ALTER ROLE ... SET.
+ */
+static bool
+yb_password_policy_source_allowed(GucSource source)
+{
+	switch (source)
+	{
+		case PGC_S_DEFAULT:
+		case PGC_S_FILE:
+		case PGC_S_ARGV:
+		case PGC_S_TEST:
+		case PGC_S_USER:
+		case PGC_S_GLOBAL:
+			return true;
+		default:
+			return false;
+	}
+}
+
+/*
+ * Mutual exclusion with yb_allow_prehashed_passwords is enforced on the
+ * ALTER ROLE validation pass. A conflicting value in the configuration file
+ * is not rejected here, so it cannot keep a backend from starting;
+ * ALTER ROLE then refuses a role's own pre-hashed password.
+ */
+static bool
+check_yb_password_reuse(int *newVal, void **extra, GucSource source)
+{
+	if (!yb_password_policy_source_allowed(source))
+	{
+		GUC_check_errdetail("This parameter can only be set via ysql_pg_conf_csv "
+							"(config file), ALTER ROLE ... SET, or ALTER ROLE ALL SET.");
+		return false;
+	}
+
+	if (source == PGC_S_TEST &&
+		*newVal > 0 && yb_allow_prehashed_passwords)
+	{
+		GUC_check_errdetail("A password reuse policy cannot be enforced while pre-hashed "
+							"passwords are accepted.");
+		GUC_check_errhint("Set yb_allow_prehashed_passwords to off first.");
+		return false;
+	}
+	return true;
+}
+
+/*
  * YB: yb_check_no_txn
  *
  * Do not allow users to set yb_read_after_commit_visibility
  * from within a txn block.
+ *
+ * ConnMgr can't replay a GUC that uses this hook, since the replay runs
+ * inside a transaction block. Such a GUC must also be marked
+ * GUC_YB_CONN_MGR_STICKY.
  */
 static bool
 yb_check_no_txn(int *newVal, void **extra, GucSource source)
@@ -17728,17 +17977,6 @@ yb_check_no_txn(int *newVal, void **extra, GucSource source)
 	{
 		GUC_check_errdetail("Cannot be set within a txn block.");
 		return false;
-	}
-
-	/*
-	 * If YSQL Connection Manager is enabled, make the connection sticky
-	 * for any variables that can only be set outside the context of an
-	 * explicit transaction block.
-	 */
-	if (YbIsClientYsqlConnMgr())
-	{
-		elog(LOG, "Making connection sticky for non-transactional GUC variable");
-		yb_ysql_conn_mgr_sticky_guc = true;
 	}
 	return true;
 }
@@ -18059,32 +18297,29 @@ assign_yb_dist_tracecontext(const char *newval, void *extra)
 	MemoryContextSwitchTo(oldcontext);
 }
 
+static bool
+yb_check_password_validity_source(int *newVal, void **extra, GucSource source)
+{
+	if (!yb_password_policy_source_allowed(source))
+	{
+		GUC_check_errdetail("yb_password_validity can only be set via "
+							"ysql_pg_conf_csv (config file), or for a "
+							"specific role via ALTER ROLE ... SET.");
+		return false;
+	}
+	return true;
+}
+
 /*
- * Password validity is a policy that may be overridden for a specific role
- * (ALTER ROLE ... SET) or for all roles (ALTER ROLE ALL SET, applied via
- * PGC_S_GLOBAL), but never per-session, per-connection, or per-database.
- * PGC_S_TEST is used internally to validate if the current user has sufficient
- * privileges to execute the ALTER ROLE command. Thus, PGC_S_TEST is also
- * whitelisted.
+ * Given the name of a parameter, return the source of this session's value
+ * of it, e.g. PGC_S_FILE when the value came from the config file.
  */
- static bool
- yb_check_password_validity_source(int *newVal, void **extra, GucSource source)
- {
-	 switch (source)
-	 {
-		 case PGC_S_DEFAULT:
-		 case PGC_S_FILE:
-		 case PGC_S_ARGV:
-		 case PGC_S_TEST:
-		 case PGC_S_USER:
-		 case PGC_S_GLOBAL:
-			 return true;
-		 default:
-			 GUC_check_errdetail("yb_password_validity can only be set via "
-								  "ysql_pg_conf_csv (config file), or for a "
-								  "specific role via ALTER ROLE ... SET.");
-			 return false;
-	 }
- }
+GucSource
+YbGetConfigOptionSource(const char *name)
+{
+	struct config_generic *record = find_option(name, false, false, ERROR);
+
+	return record->source;
+}
 
 #include "guc-file.c"

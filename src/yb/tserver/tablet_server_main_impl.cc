@@ -138,6 +138,42 @@ DECLARE_bool(ysql_conn_mgr_use_unix_conn);
 namespace yb {
 namespace tserver {
 
+Result<std::unique_ptr<ysql_conn_mgr_wrapper::YsqlConnMgrSupervisor>> CreateYsqlConnMgrSupervisor(
+    TabletServer& tablet_server, const TabletServerOptions& tablet_server_options,
+    PgSupervisor& pg_supervisor, bool ysql_lease_enabled) {
+  LOG(INFO) << "Starting Ysql Connection Manager on port " << FLAGS_ysql_conn_mgr_port;
+  ysql_conn_mgr_wrapper::YsqlConnMgrConf ysql_conn_mgr_conf =
+      ysql_conn_mgr_wrapper::YsqlConnMgrConf(tablet_server_options.fs_opts.data_paths.front());
+  ysql_conn_mgr_conf.set_yb_tserver_key(tablet_server.GetSharedMemoryPostgresAuthKey());
+
+  RETURN_NOT_OK(
+      ysql_conn_mgr_conf.SetSslConf(tablet_server.options(), *tablet_server.fs_manager()));
+
+  if (FLAGS_use_client_to_server_encryption && !FLAGS_ysql_conn_mgr_use_unix_conn)
+    LOG(FATAL) << "Client to server encryption can not be enabled "
+               << " in Ysql Connection Manager with ysql_conn_mgr_use_unix_conn"
+               << " disabled.";
+
+  // Construct the config file for the Ysql Connection Manager process.
+  const auto conn_mgr_shmem_key =
+      FLAGS_enable_ysql_conn_mgr_stats ? pg_supervisor.GetYsqlConnManagerStatsShmkey() : 0;
+  auto ysql_conn_mgr_supervisor = std::make_unique<ysql_conn_mgr_wrapper::YsqlConnMgrSupervisor>(
+      ysql_conn_mgr_conf, conn_mgr_shmem_key);
+  if (ysql_lease_enabled) {
+    RETURN_NOT_OK(ysql_conn_mgr_supervisor->InitPaused());
+  } else {
+    RETURN_NOT_OK(ysql_conn_mgr_supervisor->Start());
+  }
+  tablet_server.RegisterConnectionManagerRestarter(std::bind(
+      &ysql_conn_mgr_wrapper::YsqlConnMgrSupervisor::StartIfNotStarted,
+      ysql_conn_mgr_supervisor.get()));
+
+  // Set the shared memory key for tserver so it can access stats as well.
+  tablet_server.SetYsqlConnMgrStatsShmemKey(conn_mgr_shmem_key);
+
+  return std::move(ysql_conn_mgr_supervisor);
+}
+
 void SetProxyAddress(std::string* flag, const std::string& name,
   uint16_t port, bool override_port = false) {
   if (flag->empty() || override_port) {
@@ -286,8 +322,8 @@ int TabletServerMain(int argc, char** argv) {
 
   std::unique_ptr<PgSupervisor> pg_supervisor;
   bool ysql_lease_enabled = false;
-  bool ysql_conn_mgr_enabled = FLAGS_enable_ysql_conn_mgr;
-  if (FLAGS_start_pgsql_proxy || FLAGS_enable_ysql) {
+  bool ysql_enabled = FLAGS_start_pgsql_proxy || FLAGS_enable_ysql;
+  if (ysql_enabled) {
     auto pg_process_conf_result = PgProcessConf::CreateValidateAndRunInitDb(
         FLAGS_pgsql_proxy_bind_address,
         tablet_server_options->fs_opts.data_paths.front() + "/pg_data");
@@ -304,56 +340,22 @@ int TabletServerMain(int argc, char** argv) {
     // If the ysql lease feature is enabled, we don't want to accept pg connections until the
     // tserver acquires a lease from the master leader.
     ysql_lease_enabled = IsYsqlLeaseEnabled();
-    if (!ysql_lease_enabled) {
-      LOG_AND_RETURN_FROM_MAIN_NOT_OK(pg_supervisor->Start());
-      LOG_AND_RETURN_FROM_MAIN_NOT_OK(server->StartYSQLLeaseRefresher());
-    } else if (ysql_conn_mgr_enabled) {
-      // Normally when the lease is enabled we don't spawn a postgres process until acquiring a
-      // lease. However the ysql connection manager seems to peel configuration from the postgres
-      // process. Starting up the connection manager fails unless postgres is currently running. So
-      // if it's configured, keep the pg process alive while we spawn the ysql connection manager.
-      LOG_AND_RETURN_FROM_MAIN_NOT_OK(pg_supervisor->Start());
-    } else {
+    if (ysql_lease_enabled) {
       LOG_AND_RETURN_FROM_MAIN_NOT_OK(pg_supervisor->InitPaused());
-      LOG_AND_RETURN_FROM_MAIN_NOT_OK(server->StartYSQLLeaseRefresher());
+    } else {
+      LOG_AND_RETURN_FROM_MAIN_NOT_OK(pg_supervisor->Start());
     }
   }
 
   std::unique_ptr<ysql_conn_mgr_wrapper::YsqlConnMgrSupervisor> ysql_conn_mgr_supervisor;
-  if (ysql_conn_mgr_enabled) {
-    LOG(INFO) << "Starting Ysql Connection Manager on port " << FLAGS_ysql_conn_mgr_port;
-
-    ysql_conn_mgr_wrapper::YsqlConnMgrConf ysql_conn_mgr_conf =
-        ysql_conn_mgr_wrapper::YsqlConnMgrConf(
-          tablet_server_options->fs_opts.data_paths.front());
-    ysql_conn_mgr_conf.yb_tserver_key_ = UInt64ToString(
-        server->GetSharedMemoryPostgresAuthKey());
-
-    LOG_AND_RETURN_FROM_MAIN_NOT_OK(
-        ysql_conn_mgr_conf.SetSslConf(server->options(), *server->fs_manager()));
-
-    if (FLAGS_use_client_to_server_encryption && !FLAGS_ysql_conn_mgr_use_unix_conn)
-      LOG(FATAL) << "Client to server encryption can not be enabled "
-                 << " in Ysql Connection Manager with ysql_conn_mgr_use_unix_conn"
-                 << " disabled.";
-
-    // Construct the config file for the Ysql Connection Manager process.
-    const auto conn_mgr_shmem_key =
-        FLAGS_enable_ysql_conn_mgr_stats ? pg_supervisor->GetYsqlConnManagerStatsShmkey() : 0;
-    ysql_conn_mgr_supervisor = std::make_unique<ysql_conn_mgr_wrapper::YsqlConnMgrSupervisor>(
-        ysql_conn_mgr_conf,
-        conn_mgr_shmem_key);
-
-    LOG_AND_RETURN_FROM_MAIN_NOT_OK(ysql_conn_mgr_supervisor->Start());
-
-    // Set the shared memory key for tserver so it can access stats as well.
-    server->SetYsqlConnMgrStatsShmemKey(conn_mgr_shmem_key);
-    if (ysql_lease_enabled) {
-      // Now that the connection manager has been spawned we can kill the postgres process and wait
-      // for a lease.
-      LOG_AND_RETURN_FROM_MAIN_NOT_OK(pg_supervisor->Pause());
-      LOG_AND_RETURN_FROM_MAIN_NOT_OK(server->StartYSQLLeaseRefresher());
-    }
+  if (FLAGS_enable_ysql_conn_mgr) {
+    auto ysql_conn_mgr_supervisor_result = CreateYsqlConnMgrSupervisor(
+        *server, *tablet_server_options, *pg_supervisor, ysql_lease_enabled);
+    LOG_AND_RETURN_FROM_MAIN_NOT_OK(ysql_conn_mgr_supervisor_result);
+    ysql_conn_mgr_supervisor = std::move(*ysql_conn_mgr_supervisor_result);
+  }
+  if (ysql_enabled) {
+    LOG_AND_RETURN_FROM_MAIN_NOT_OK(server->StartYSQLLeaseRefresher());
   }
 
   std::unique_ptr<RedisServer> redis_server;

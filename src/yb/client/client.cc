@@ -1583,7 +1583,10 @@ Result<xrepl::StreamId> YBClient::CreateCDCSDKStreamForNamespace(
     uint64_t *consistent_snapshot_time_out,
     const std::optional<ReplicationSlotLsnType>& lsn_type,
     const std::optional<ReplicationSlotOrderingMode>& ordering_mode,
-    const std::vector<TableId>& bound_table_ids) {
+    const std::vector<TableId>& bound_table_ids,
+    const std::optional<std::string>& bound_publication_name,
+    const std::vector<TableId>& bound_publication_table_ids,
+    bool bound_publication_all_tables) {
   CreateCDCStreamRequestPB req;
 
   if (populate_namespace_id_as_table_id) {
@@ -1621,6 +1624,16 @@ Result<xrepl::StreamId> YBClient::CreateCDCSDKStreamForNamespace(
       bound->add_table_ids(id);
     }
   }
+  if (bound_publication_name.has_value()) {
+    auto* create_options = req.mutable_cdcsdk_stream_create_options();
+    create_options->set_bound_publication_name(*bound_publication_name);
+    create_options->set_bound_publication_all_tables(bound_publication_all_tables);
+    // Set even when empty: an empty publication binds the stream to no tables.
+    auto* member_ids = create_options->mutable_bound_publication_table_ids();
+    for (const auto& id : bound_publication_table_ids) {
+      member_ids->add_table_ids(id);
+    }
+  }
 
   CreateCDCStreamResponsePB resp;
   deadline = PatchAdminDeadline(deadline);
@@ -1645,7 +1658,8 @@ Status YBClient::GetCDCStream(
     std::optional<std::string>* replication_slot_name,
     TableIds* unqualified_table_ids,
     std::optional<ReplicationSlotLsnType>* lsn_type,
-    std::optional<ReplicationSlotOrderingMode>* ordering_mode) {
+    std::optional<ReplicationSlotOrderingMode>* ordering_mode,
+    std::optional<bool>* xcluster_use_target_applied_filter) {
 
   // Setting up request.
   GetCDCStreamRequestPB req;
@@ -1715,6 +1729,11 @@ Status YBClient::GetCDCStream(
         resp.stream().cdc_stream_info_options().cdcsdk_ysql_replication_slot_ordering_mode();
   }
 
+  if (xcluster_use_target_applied_filter &&
+      resp.stream().has_xcluster_use_target_applied_filter()) {
+    *xcluster_use_target_applied_filter = resp.stream().xcluster_use_target_applied_filter();
+  }
+
   return Status::OK();
 }
 
@@ -1746,9 +1765,13 @@ void YBClient::GetCDCStream(
     const xrepl::StreamId& stream_id,
     std::shared_ptr<TableId> table_id,
     std::shared_ptr<std::unordered_map<std::string, std::string>> options,
-    StdStatusCallback callback) {
+    StdStatusCallback callback,
+    std::shared_ptr<bool> xcluster_use_target_applied_filter,
+    std::shared_ptr<std::vector<TabletId>> xcluster_bootstrap_tablet_ids) {
   auto deadline = CoarseMonoClock::Now() + default_admin_operation_timeout();
-  data_->GetCDCStream(this, stream_id, table_id, options, deadline, callback);
+  data_->GetCDCStream(
+      this, stream_id, table_id, options, deadline, std::move(callback),
+      std::move(xcluster_use_target_applied_filter), std::move(xcluster_bootstrap_tablet_ids));
 }
 
 Result<std::vector<CDCSDKStreamInfo>> YBClient::ListCDCSDKStreams() {
@@ -2370,6 +2393,13 @@ Result<yb::master::GetTabletLocationsResponsePB> YBClient::GetTabletLocations(
   CALL_SYNC_LEADER_MASTER_RPC_EX(Client, req, resp, GetTabletLocations);
 
   return resp;
+}
+
+void YBClient::GetTabletLocations(
+    const std::vector<TabletId>& tablet_ids, master::IncludeHidden include_hidden,
+    GetTabletLocationsCallback callback) {
+  auto deadline = CoarseMonoClock::Now() + default_admin_operation_timeout();
+  data_->GetTabletLocations(this, tablet_ids, include_hidden, deadline, std::move(callback));
 }
 
 Result<TransactionStatusTablets> YBClient::GetTransactionStatusTablets(

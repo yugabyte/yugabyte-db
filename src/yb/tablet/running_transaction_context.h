@@ -73,8 +73,8 @@ class RunningTransactionContext {
       const TransactionId& id, RemoveReason reason, MinRunningNotifier* min_running_notifier) = 0;
 
   virtual void EnqueueRemoveUnlocked(
-      const TransactionId& id, RemoveReason reason, MinRunningNotifier* min_running_notifier,
-      const Status& expected_deadlock_status) = 0;
+      const TransactionId& id, const TabletId& status_tablet, RemoveReason reason,
+      MinRunningNotifier* min_running_notifier, const Status& expected_deadlock_status) = 0;
 
   int64_t NextRequestIdUnlocked() {
     return ++request_serial_;

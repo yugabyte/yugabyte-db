@@ -44,6 +44,7 @@
 #include "yb/util/status_format.h"
 #include "yb/util/sync_point.h"
 
+#include "yb/vector_index/distance.h"
 #include "yb/vector_index/vectorann_util.h"
 #include "yb/vector_index/vector_lsm.h"
 #include "yb/vector_index/vector_lsm_metadata.h"
@@ -78,8 +79,13 @@ METRIC_DEFINE_event_stats(table, vector_index_result_size,
     "Number of entries returned by vector index search.");
 METRIC_DEFINE_counter(table, vector_index_backfill_inserted_entries,
     "Backfilled entries of vector index", yb::MetricUnit::kEntries,
-    "Number of entries inserted into the vector index during backfill. Tracks the progress of "
-    "vector index backfill.");
+    "Number of entries inserted into the vector index during backfill, tracks its progress. "
+    "Ineligible vectors, e.g. zero vectors of a cosine index, are not counted.");
+
+DEFINE_RUNTIME_uint64(vector_index_max_extra_tied_results, 1024,
+    "Max number of vectors tied in distance with the last vector of a vector index search page "
+    "that the page returns past its size. A tie cut by a page may be left out of the search "
+    "results. 0 disables returning such vectors.");
 
 DEFINE_test_flag(bool, vector_index_skip_insert, false,
     "Skip inserting vectors into vector indexes, leaving the rows without index entries.");
@@ -94,8 +100,17 @@ DEFINE_test_flag(bool, vector_index_skip_reverse_mapping_write, false,
 DEFINE_test_flag(bool, vector_index_duplicate_inserted_vectors, false,
     "Insert every vector into vector indexes twice, into different chunks.");
 
+// An AutoFlag because chunks store normalized vectors in place of the row vectors, which the vector
+// index check of an older binary reports as mismatches. Hidden because turning it off brings back
+// the NaN distances of #37160 for the vectors inserted after that.
+DEFINE_RUNTIME_AUTO_bool(vector_index_normalize_cosine_vectors, kLocalPersisted, false, true,
+    "Normalize the vectors of cosine vector indexes and build their new chunks with inner "
+    "product. Applies to the indexes opened after it is set.");
+TAG_FLAG(vector_index_normalize_cosine_vectors, hidden);
+
 DECLARE_bool(vector_index_dump_stats);
 DECLARE_bool(vector_index_skip_filter_check);
+DECLARE_bool(TEST_vector_index_insert_ineligible_vectors);
 
 namespace yb::docdb {
 
@@ -129,13 +144,14 @@ vector_index::DistanceKind ConvertDistanceKind(PgVectorDistanceType dist_type) {
   FATAL_INVALID_ENUM_VALUE(PgVectorDistanceType, dist_type);
 }
 
-vector_index::HNSWOptions ConvertToHnswOptions(const PgVectorIdxOptionsPB& options) {
+vector_index::HNSWOptions ConvertToHnswOptions(
+    const PgVectorIdxOptionsPB& options, vector_index::DistanceKind distance_kind) {
   return {
     .dimensions = options.dimensions(),
     .num_neighbors_per_vertex = options.hnsw().m(),
     .num_neighbors_per_vertex_base = options.hnsw().m0(),
     .ef_construction = options.hnsw().ef_construction(),
-    .distance_kind = ConvertDistanceKind(options.dist_type()),
+    .distance_kind = distance_kind,
   };
 }
 
@@ -143,8 +159,8 @@ template<vector_index::IndexableVectorType Vector,
          vector_index::ValidDistanceResultType DistanceResult>
 Result<vector_index::VectorIndexTraitsPtr<Vector, DistanceResult>> HnswTraits(
     const hnsw::BlockCachePtr& block_cache, const PgVectorIdxOptionsPB& options,
-    const MemTrackerPtr& mem_tracker) {
-  auto hnsw_options = ConvertToHnswOptions(options);
+    vector_index::DistanceKind distance_kind, const MemTrackerPtr& mem_tracker) {
+  auto hnsw_options = ConvertToHnswOptions(options, distance_kind);
   auto backend = options.hnsw().backend();
   switch (backend) {
     case HnswBackend::YB_HNSW_USEARCH:
@@ -168,11 +184,11 @@ template<vector_index::IndexableVectorType Vector,
          vector_index::ValidDistanceResultType DistanceResult>
 auto GetVectorLSMTraits(
     const hnsw::BlockCachePtr& block_cache, const PgVectorIdxOptionsPB& options,
-    const MemTrackerPtr& mem_tracker)
+    vector_index::DistanceKind distance_kind, const MemTrackerPtr& mem_tracker)
     -> Result<vector_index::VectorIndexTraitsPtr<Vector, DistanceResult>> {
   switch (options.idx_type()) {
     case PgVectorIndexType::HNSW:
-      return HnswTraits<Vector, DistanceResult>(block_cache, options, mem_tracker);
+      return HnswTraits<Vector, DistanceResult>(block_cache, options, distance_kind, mem_tracker);
     case PgVectorIndexType::DEPRECATED_DUMMY: [[fallthrough]];
     case PgVectorIndexType::IVFFLAT: [[fallthrough]];
     case PgVectorIndexType::UNKNOWN_IDX:
@@ -188,7 +204,7 @@ Result<Vector> VectorFromYSQL(Slice slice) {
   Slice original_slice = slice;
   size_t size = VERIFY_RESULT((CheckedRead<uint16_t, LittleEndian>(slice)));
   slice.RemovePrefix(2);
-  RSTATUS_DCHECK_EQ(
+  SCHECK_EQ(
       slice.size(), size * sizeof(typename Vector::value_type), Corruption,
       Format("Wrong vector value size, vector: $0", original_slice.ToDebugHexString()));
   Vector result;
@@ -350,6 +366,14 @@ class DocVectorIndexImpl : public DocVectorIndex {
     return table_id_;
   }
 
+  Result<bool> IsEligibleVector(Slice value) const override {
+    if (ZeroVectorsEligible()) {
+      return true;
+    }
+    auto encoded = dockv::EncodedDocVectorValue::FromSlice(value);
+    return !vector_index::IsZeroVector(VERIFY_RESULT(VectorFromYSQL<Vector>(encoded.data)));
+  }
+
   Result<DocVectorIndexViewPtr> CreateImmutableView() override {
     return std::make_unique<DocVectorIndexViewImpl<Vector, DistanceResult>>(
         VERIFY_RESULT(lsm_.ManifestIndexes()));
@@ -399,11 +423,19 @@ class DocVectorIndexImpl : public DocVectorIndex {
 
     name_ = RemoveLogPrefixColon(log_prefix);
     auto thread_pools = thread_pool_provider();
+    const auto distance_kind = ConvertDistanceKind(options_.dist_type());
+    // Normalize cosine vectors, since cosine float kernels return NaN when the squared length
+    // leaves the float range, see #37160.
+    typename LSM::VectorIndexTraits normalized_traits;
+    if (distance_kind == vector_index::DistanceKind::kCosine) {
+      normalized_traits = VERIFY_RESULT((GetVectorLSMTraits<Vector, DistanceResult>(
+          block_cache_, options_, vector_index::DistanceKind::kInnerProduct, mem_tracker_)));
+    }
     typename LSM::Options lsm_options = {
       .log_prefix = log_prefix,
       .storage_dir = storage_dir,
       .vector_index_traits = VERIFY_RESULT((GetVectorLSMTraits<Vector, DistanceResult>(
-          block_cache_, options_, mem_tracker_))),
+          block_cache_, options_, distance_kind, mem_tracker_))),
       .thread_pool = thread_pools.thread_pool,
       .insert_thread_pool = thread_pools.insert_thread_pool,
       .compaction_token = thread_pools.compaction_token,
@@ -412,24 +444,38 @@ class DocVectorIndexImpl : public DocVectorIndex {
       .file_extension = GetVectorIndexChunkFileExtension(options_),
       .metric_entity = metric_entity_,
       .block_cache_capacity = block_cache_ ? block_cache_->capacity() : 0,
+      .normalized_vector_index_traits = std::move(normalized_traits),
+      .normalize_vectors = FLAGS_vector_index_normalize_cosine_vectors,
     };
     RETURN_NOT_OK(lsm_.Open(std::move(lsm_options)));
 
     return InitFrontiers(split_generation);
   }
 
+  void StartDestroy() override {
+    lsm_.StartDestroy();
+  }
+
   Status Destroy() override {
     return lsm_.Destroy();
   }
 
-  Status Insert(
+  Result<size_t> Insert(
       const DocVectorIndexInsertEntries& entries,
       const InsertOptions& insert_options) override {
     typename LSM::InsertEntries lsm_entries;
     if (!FLAGS_TEST_vector_index_skip_insert) {
       lsm_entries.reserve(entries.size());
+      const bool skip_zero_vectors =
+          !ZeroVectorsEligible() && !FLAGS_TEST_vector_index_insert_ineligible_vectors;
       for (const auto& entry : entries) {
-        lsm_entries.push_back(VERIFY_RESULT(ConvertEntry<Vector>(entry)));
+        auto lsm_entry = VERIFY_RESULT(ConvertEntry<Vector>(entry));
+        // Not SquaredLength(vector) != 0: it gives the same answer, but goes through all
+        // coordinates, while IsZeroVector usually stops at the first one.
+        if (skip_zero_vectors && vector_index::IsZeroVector(lsm_entry.vector)) {
+          continue;
+        }
+        lsm_entries.push_back(std::move(lsm_entry));
       }
     }
     vector_index::VectorLSMInsertContext context {
@@ -439,12 +485,13 @@ class DocVectorIndexImpl : public DocVectorIndex {
       .chunk_holds = insert_options.chunk_holds,
     };
     RETURN_NOT_OK(lsm_.Insert(lsm_entries, context));
+    auto num_inserted = lsm_entries.size();
     if (FLAGS_TEST_vector_index_duplicate_inserted_vectors && !lsm_entries.empty()) {
       // The mutable chunk could keep only one copy.
       RETURN_NOT_OK(lsm_.Flush(/* wait= */ false));
-      return lsm_.Insert(std::move(lsm_entries), context);
+      RETURN_NOT_OK(lsm_.Insert(std::move(lsm_entries), context));
     }
-    return Status::OK();
+    return num_inserted;
   }
 
   size_t EstimateNumVectorsForBytes(size_t bytes_limit) const override {
@@ -458,8 +505,39 @@ class DocVectorIndexImpl : public DocVectorIndex {
   Result<DocVectorIndexSearchResult> Search(
       Slice vector, const vector_index::SearchOptions& options, bool could_have_missing_entries,
       DocVectorIndexReverseMappingReader& reverse_mapping_reader) override {
-    auto entries = VERIFY_RESULT(lsm_.Search(
-        VERIFY_RESULT(VectorFromYSQL<Vector>(vector)), options));
+    auto query_vector = VERIFY_RESULT(VectorFromYSQL<Vector>(vector));
+
+    // The next page skips the vectors of this one by count, which would cut a tie at the end of
+    // this page arbitrarily. So look one vector past the limit, and while it ties with the last
+    // one, widen the search to return the whole tie.
+    // TODO(vector_index) The tied vectors may take the page past the response size limit, which
+    // fails the search since a vector search page can't be paginated, see #25788.
+    const auto limit = options.max_num_results;
+    const size_t max_search_limit = limit == 0 ? 0 : limit + std::min<size_t>(
+        FLAGS_vector_index_max_extra_tied_results, std::numeric_limits<size_t>::max() - limit);
+    auto search_options = options;
+    search_options.max_num_results = limit < max_search_limit ? limit + 1 : limit;
+    typename LSM::SearchResults entries;
+    for (;;) {
+      entries = VERIFY_RESULT(lsm_.Search(query_vector, search_options));
+      const auto search_limit = search_options.max_num_results;
+      if (entries.size() < search_limit || search_limit == max_search_limit ||
+          entries.back().distance != entries[limit - 1].distance) {
+        break;
+      }
+      search_options.max_num_results += std::min(search_limit, max_search_limit - search_limit);
+    }
+    auto could_have_more_entries = could_have_missing_entries && entries.size() >= limit;
+    if (entries.size() > limit) {
+      auto tie_end = std::find_if(
+          entries.begin() + limit, entries.end(),
+          [distance = entries[limit - 1].distance](const auto& entry) {
+            return entry.distance != distance;
+          });
+      // The erased vectors are left to the next page.
+      could_have_more_entries = could_have_more_entries || tie_end != entries.end();
+      entries.erase(tie_end, entries.end());
+    }
 
     auto dump_stats = FLAGS_vector_index_dump_stats;
     auto start_time = MonoTime::Now();
@@ -477,8 +555,7 @@ class DocVectorIndexImpl : public DocVectorIndex {
     VLOG_WITH_FUNC(4) << "could_have_missing_entries: " << could_have_missing_entries
                       << ", entries.size(): " << entries.size()
                       << ", options.max_num_results: " << options.max_num_results;
-    result.could_have_more_data =
-        could_have_missing_entries && entries.size() >= options.max_num_results;
+    result.could_have_more_data = could_have_more_entries;
     result.entries.reserve(entries.size());
     for (auto& entry : entries) {
       auto ybctid = VERIFY_RESULT(reverse_mapping_reader.FetchYbctid(entry.vector_id));
@@ -520,6 +597,22 @@ class DocVectorIndexImpl : public DocVectorIndex {
     auto lhs_vec = VERIFY_RESULT(VectorFromYSQL<Vector>(lhs));
     auto rhs_vec = VERIFY_RESULT(VectorFromYSQL<Vector>(rhs));
     return EncodeDistance(lsm_.Distance(lhs_vec, rhs_vec));
+  }
+
+  Result<bool> VectorMatches(Slice row_vector, Slice index_vector) const override {
+    if (row_vector == index_vector) {
+      return true;
+    }
+    // Any chunk of a cosine index can hold normalized vectors, also one without
+    // VectorLSMChunkPB::vectors_normalized that an older binary compacted after a rollback.
+    if (options_.dist_type() != PgVectorDistanceType::DIST_COSINE) {
+      return false;
+    }
+    auto vector = VERIFY_RESULT(VectorFromYSQL<Vector>(row_vector));
+    vector_index::NormalizeVector(vector);
+    ValueBuffer buffer;
+    VectorToYSQL(vector, &buffer);
+    return buffer.AsSlice() == index_vector;
   }
 
   void EnableAutoCompactions() override {
@@ -693,6 +786,12 @@ class DocVectorIndexImpl : public DocVectorIndex {
     }
 
     return *min_serial_no >= split_min_chunk_serial_no_;
+  }
+
+  // Cosine distance to a zero vector is not defined, and the index would rank it at distance 1,
+  // ahead of farther vectors. So zero vectors are not eligible for a cosine index, as in pgvector.
+  bool ZeroVectorsEligible() const {
+    return options_.dist_type() != PgVectorDistanceType::DIST_COSINE;
   }
 
   const TableId table_id_;

@@ -2447,7 +2447,11 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
         manager_->client(),
         &request,
         [this, transaction = std::move(transaction), id, tablet_id, participant_tablet,
-         request_template](const Status& status, auto&&...) mutable {
+         request_template](const Status& status, const auto&... maybe_req_and_resp) mutable {
+          if constexpr (std::is_same_v<RequestPB, tserver::UpdateTransactionRequestPB>) {
+            const auto [req, resp] = std::make_pair(&maybe_req_and_resp...);
+            UpdateClock(*resp, manager_);
+          }
           UpdateTransactionStatusLocationDone(
               std::move(transaction), id, tablet_id, participant_tablet, status);
         });

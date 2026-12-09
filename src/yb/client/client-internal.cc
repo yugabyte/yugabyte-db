@@ -328,6 +328,8 @@ YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, IsAlterXClusterReplicationDone);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, DeleteUniverseReplication);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, RepairOutboundXClusterReplicationGroupAddTable);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, RepairOutboundXClusterReplicationGroupRemoveTable);
+YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, DeleteXClusterWalAnchorStreams);
+YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, RecordXClusterStreamBootstrapInfo);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, GetXClusterOutboundReplicationGroups);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, GetXClusterOutboundReplicationGroupInfo);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, GetUniverseReplications);
@@ -1556,7 +1558,7 @@ Status CreateTableInfoFromTableSchemaResp(const GetTableSchemaResponsePB& resp, 
   info->table_type = VERIFY_RESULT(PBToClientTableType(resp.table_type()));
   info->index_map.FromPB(resp.indexes());
   if (resp.has_index_info()) {
-    info->index_info.emplace(resp.index_info());
+    info->index_info.emplace(resp.index_info(), HybridTime::kInvalid);
   }
   if (resp.has_replication_info()) {
     info->replication_info.emplace(resp.replication_info());
@@ -2036,7 +2038,9 @@ class GetCDCStreamRpc : public ClientMasterRpc<GetCDCStreamRequestPB, GetCDCStre
       const xrepl::StreamId& stream_id,
       ObjectId* object_id,
       std::unordered_map<std::string, std::string>* options,
-      CoarseTimePoint deadline);
+      CoarseTimePoint deadline,
+      bool* xcluster_use_target_applied_filter,
+      std::vector<TabletId>* xcluster_bootstrap_tablet_ids);
 
   std::string ToString() const override;
 
@@ -2050,6 +2054,8 @@ class GetCDCStreamRpc : public ClientMasterRpc<GetCDCStreamRequestPB, GetCDCStre
   xrepl::StreamId stream_id_;
   ObjectId* object_id_;
   std::unordered_map<std::string, std::string>* options_;
+  bool* xcluster_use_target_applied_filter_;
+  std::vector<TabletId>* xcluster_bootstrap_tablet_ids_;
 };
 
 GetCDCStreamRpc::GetCDCStreamRpc(
@@ -2058,12 +2064,16 @@ GetCDCStreamRpc::GetCDCStreamRpc(
     const xrepl::StreamId& stream_id,
     TableId* object_id,
     std::unordered_map<std::string, std::string>* options,
-    CoarseTimePoint deadline)
+    CoarseTimePoint deadline,
+    bool* xcluster_use_target_applied_filter,
+    std::vector<TabletId>* xcluster_bootstrap_tablet_ids)
     : ClientMasterRpc(client, deadline),
       user_cb_(std::move(user_cb)),
       stream_id_(stream_id),
       object_id_(DCHECK_NOTNULL(object_id)),
-      options_(DCHECK_NOTNULL(options)) {
+      options_(DCHECK_NOTNULL(options)),
+      xcluster_use_target_applied_filter_(xcluster_use_target_applied_filter),
+      xcluster_bootstrap_tablet_ids_(xcluster_bootstrap_tablet_ids) {
   req_.set_stream_id(stream_id_.ToString());
 }
 
@@ -2094,6 +2104,15 @@ void GetCDCStreamRpc::ProcessResponse(const Status& status) {
     options_->reserve(resp_.stream().options_size());
     for (const auto& option : resp_.stream().options()) {
       options_->emplace(option.key(), option.value());
+    }
+
+    if (xcluster_use_target_applied_filter_) {
+      *xcluster_use_target_applied_filter_ = resp_.stream().xcluster_use_target_applied_filter();
+    }
+
+    if (xcluster_bootstrap_tablet_ids_) {
+      const auto& tablet_ids = resp_.stream().xcluster_bootstrap_info().checkpointed_tablet_ids();
+      xcluster_bootstrap_tablet_ids_->assign(tablet_ids.begin(), tablet_ids.end());
     }
   }
   user_cb_(status);
@@ -2203,6 +2222,71 @@ class GetTableLocationsRpc
   GetTableLocationsCallback user_cb_;
 };
 
+class GetTabletLocationsRpc
+    : public ClientMasterRpc<
+          master::GetTabletLocationsRequestPB, master::GetTabletLocationsResponsePB> {
+ public:
+  GetTabletLocationsRpc(
+      YBClient* client, const std::vector<TabletId>& tablet_ids,
+      master::IncludeHidden include_hidden, GetTabletLocationsCallback user_cb,
+      CoarseTimePoint deadline)
+      : ClientMasterRpc(client, deadline), user_cb_(std::move(user_cb)) {
+    req_.mutable_tablet_ids()->Reserve(narrow_cast<int>(tablet_ids.size()));
+    for (const auto& tablet_id : tablet_ids) {
+      req_.add_tablet_ids(tablet_id);
+    }
+    req_.set_include_hidden(include_hidden);
+  }
+
+  std::string ToString() const override {
+    return Format(
+        "GetTabletLocationsRpc(tablet_ids: $0, include_hidden: $1, num_attempts: $2)",
+        AsString(req_.tablet_ids()), req_.include_hidden(), num_attempts());
+  }
+
+  ~GetTabletLocationsRpc() override = default;
+
+ private:
+  void CallRemoteMethod() override {
+    master_client_proxy()->GetTabletLocationsAsync(
+        req_, &resp_, mutable_retrier()->mutable_controller(),
+        std::bind(&GetTabletLocationsRpc::Finished, this, Status::OK()));
+  }
+
+  bool ShouldRetry(const Status& status) override {
+    if (status.IsShutdownInProgress() || status.IsAborted() || status.IsNotFound() ||
+        status.IsInvalidArgument()) {
+      // Permanent errors.
+      LOG(WARNING) << ToString() << " failed: " << status;
+      return false;
+    }
+    if (!status.ok()) {
+      YB_LOG_EVERY_N_SECS(WARNING, 10)
+          << ToString() << ": error getting tablet locations: " << status << ", retrying.";
+      return true;
+    }
+    for (const auto& error : resp_.errors()) {
+      if (StatusFromPB(error.status()).IsServiceUnavailable()) {
+        YB_LOG_EVERY_N_SECS(WARNING, 10)
+            << ToString() << ": tablet " << error.tablet_id() << " is not running, retrying.";
+        resp_.Clear();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void ProcessResponse(const Status& status) override {
+    if (status.ok()) {
+      user_cb_(&resp_);
+    } else {
+      user_cb_(status);
+    }
+  }
+
+  GetTabletLocationsCallback user_cb_;
+};
+
 // A simple RPC that keeps retrying if resp has not_ready set.
 class GetXClusterStreamsRpc
     : public ClientMasterRpc<
@@ -2234,12 +2318,13 @@ class GetXClusterStreamsRpc
 
   Status Init(
       const xcluster::ReplicationGroupId& replication_group_id, const NamespaceId& namespace_id,
-      const std::vector<TableId>& source_table_ids) {
+      const std::vector<TableId>& source_table_ids, bool create_stream_if_missing) {
     req_.set_replication_group_id(replication_group_id.ToString());
     req_.set_namespace_id(namespace_id);
     for (const auto& table_id : source_table_ids) {
       req_.add_source_table_ids(table_id);
     }
+    req_.set_create_stream_if_missing(create_stream_if_missing);
     return Status::OK();
   }
 
@@ -2680,14 +2765,18 @@ void YBClient::Data::GetCDCStream(
     std::shared_ptr<ObjectId> object_id,
     std::shared_ptr<std::unordered_map<std::string, std::string>> options,
     CoarseTimePoint deadline,
-    StdStatusCallback callback) {
+    StdStatusCallback callback,
+    std::shared_ptr<bool> xcluster_use_target_applied_filter,
+    std::shared_ptr<std::vector<TabletId>> xcluster_bootstrap_tablet_ids) {
   auto rpc = StartRpc<internal::GetCDCStreamRpc>(
       client,
       callback,
       stream_id,
       object_id.get(),
       options.get(),
-      deadline);
+      deadline,
+      xcluster_use_target_applied_filter.get(),
+      xcluster_bootstrap_tablet_ids.get());
 }
 
 void YBClient::Data::DeleteNotServingTablet(
@@ -2717,6 +2806,14 @@ void YBClient::Data::GetTableLocations(
   auto rpc = StartRpc<internal::GetTableLocationsRpc>(
       client, table_id, max_tablets, require_tablets_running, partitions_only,
       callback, deadline);
+}
+
+void YBClient::Data::GetTabletLocations(
+    YBClient* client, const std::vector<TabletId>& tablet_ids,
+    master::IncludeHidden include_hidden, CoarseTimePoint deadline,
+    GetTabletLocationsCallback callback) {
+  auto rpc = StartRpc<internal::GetTabletLocationsRpc>(
+      client, tablet_ids, include_hidden, std::move(callback), deadline);
 }
 
 void YBClient::Data::LeaderMasterDetermined(const Status& status,
@@ -3185,11 +3282,12 @@ Status YBClient::Data::GetXClusterStreams(
 Status YBClient::Data::GetXClusterStreams(
     YBClient* client, CoarseTimePoint deadline,
     const xcluster::ReplicationGroupId& replication_group_id, const NamespaceId& namespace_id,
-    const std::vector<TableId>& source_table_ids,
+    const std::vector<TableId>& source_table_ids, bool create_stream_if_missing,
     std::function<void(Result<master::GetXClusterStreamsResponsePB>)> user_cb) {
   auto rpc =
       std::make_shared<internal::GetXClusterStreamsRpc>(client, std::move(user_cb), deadline);
-  RETURN_NOT_OK(rpc->Init(replication_group_id, namespace_id, source_table_ids));
+  RETURN_NOT_OK(
+      rpc->Init(replication_group_id, namespace_id, source_table_ids, create_stream_if_missing));
   rpcs_.RegisterAndStart(rpc, rpc->RpcHandle());
 
   return Status::OK();

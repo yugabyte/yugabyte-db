@@ -358,6 +358,14 @@ message PgCreateReplicationSlotRequestPB {
   reserved 6; // ASH metadata is now passed in RequestHeader PB
   PGReplicationSlotLsnType lsn_type = 7;
   PGReplicationSlotOrderingMode ordering_mode = 8;
+  // Publication this slot is statically bound to (publication-scoped replication slots,
+  // created with the yb_publication option). Empty for regular slots.
+  string bound_publication_name = 9;
+  // DocDB table ids of bound_publication_name's member tables, as PG resolved them. Empty for a
+  // FOR ALL TABLES publication.
+  repeated string bound_publication_table_ids = 10;
+  // Whether bound_publication_name is a FOR ALL TABLES publication.
+  bool bound_publication_all_tables = 11;
 }
 
 message PgCreateReplicationSlotResponsePB {
@@ -719,6 +727,9 @@ message PgReplicationSlotInfoPB {
   uint64 active_pid = 13;
   bool expired = 14;
   bool allow_tables_without_primary_key = 15;
+  // Publication this slot is statically bound to (publication-scoped replication slots).
+  // Empty for regular slots.
+  string bound_publication_name = 17;
 }
 
 message PgListReplicationSlotsResponsePB {
@@ -727,7 +738,7 @@ message PgListReplicationSlotsResponsePB {
 }
 
 message PgOpenTableRequestPB {
-  string table_id = 1;
+  string table_id = 1 [(yb.rpc.trace) = {enabled: true}];
   bool reopen = 2;
 
   // Reserved for invalidate_cache_time_us which was used to invalidate
@@ -1164,7 +1175,7 @@ message PgCancelTransactionRequestPB {
   // Populating the field is optional. When populated, the cancel request is sent to the specified
   // status tablet alone. If not, the request is forwarded to all tablet servers and is thereafter
   // broadcast to all status tablets hosted by the tablet server.
-  bytes status_tablet_id = 2;
+  bytes status_tablet_id = 2 [(yb.rpc.trace) = {enabled: true, bytes_as_string: true}];
   reserved 3; // ASH metadata is now passed in RequestHeader PB
 }
 
@@ -1424,11 +1435,11 @@ enum ObjectLockMode {
 }
 
 message ObjectLockOid {
-  uint64 database_oid = 1;
-  uint64 relation_oid = 2;
-  uint64 object_oid = 3;
-  uint64 object_sub_oid = 4;
-  uint32 tablespace_oid = 5;
+  uint64 database_oid = 1 [(yb.rpc.trace) = {enabled: true}];
+  uint64 relation_oid = 2 [(yb.rpc.trace) = {enabled: true}];
+  uint64 object_oid = 3 [(yb.rpc.trace) = {enabled: true}];
+  uint64 object_sub_oid = 4 [(yb.rpc.trace) = {enabled: true}];
+  uint32 tablespace_oid = 5 [(yb.rpc.trace) = {enabled: true}];
 }
 
 message PgAcquireObjectLockRequestPB {
@@ -1438,11 +1449,11 @@ message PgAcquireObjectLockRequestPB {
   ObjectLockOid lock_oid = 3;
 
   // Cannot use TableLockType enum due to proto2/3 compatibility issues.
-  ObjectLockMode lock_type = 4;
+  ObjectLockMode lock_type = 4 [(yb.rpc.trace) = {enabled: true}];
 
   reserved 5; // ASH metadata is now passed in RequestHeader PB
 
-  bool is_session_lock = 6;
+  bool is_session_lock = 6 [(yb.rpc.trace) = {enabled: true}];
 }
 
 message PgAcquireObjectLockResponsePB {

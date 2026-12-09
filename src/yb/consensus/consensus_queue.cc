@@ -133,6 +133,13 @@ DEFINE_RUNTIME_uint32(max_remote_bootstrap_attempts_from_non_leader, 5,
     "number of times we attempt to remote bootstrap a new peer from a closest non-leader peer "
     "that result in a failure. We fallback to bootstrapping from the leader peer post this.");
 
+DEFINE_RUNTIME_uint32(retain_wal_secs_for_progressing_prevoter, 900,
+    "Seconds to pin WAL for a catching-up PRE_VOTER. The WAL is always pinned for this long "
+    "after the PRE_VOTER is first pinned. Once the window elapses, the pin is renewed for another "
+    "window only if the PRE_VOTER has advanced at least as far as the majority-replicated op since "
+    "the last pin; otherwise the PRE_VOTER's WAL is no longer pinned.");
+TAG_FLAG(retain_wal_secs_for_progressing_prevoter, advanced);
+
 DEFINE_test_flag(bool, assert_remote_bootstrap_happens_from_same_zone, false,
     "Assert that remote bootstrap is served by a peer in the same zone as the new peer.");
 
@@ -177,7 +184,7 @@ std::string PeerMessageQueue::TrackedPeer::ToString() const {
       MonoTime::Now().GetDeltaSince(last_successful_communication_time).ToMilliseconds();
   return YB_STRUCT_TO_STRING(
       (peer, uuid), is_new, last_received, next_index, last_known_committed_idx,
-      is_last_exchange_successful, needs_remote_bootstrap,
+      is_last_exchange_successful, needs_remote_bootstrap, requested_wal_pin_info,
       (member_type, PeerMemberType_Name(member_type)), num_sst_files, last_applied,
       (last_successful_communication_time,
        std::to_string(time_since_last_communication_ms) + "ms ago"),
@@ -254,6 +261,7 @@ void PeerMessageQueue::SetLeaderMode(const OpId& committed_op_id,
   queue_state_.committed_op_id = committed_op_id;
   queue_state_.last_applied_op_id = last_applied_op_id;
   queue_state_.majority_replicated_op_id = committed_op_id;
+  queue_state_.previous_wal_gc_majority_replicated_op_id = OpId::Max();
   queue_state_.pending_config_op_id = pending_config_op_id;
   queue_state_.active_config.reset(new RaftConfigPB(active_config));
   CHECK(IsRaftConfigVoter(local_peer_uuid_, *queue_state_.active_config))
@@ -471,12 +479,23 @@ uint64_t GetNumMessagesToSendWithBackoff(int64_t last_num_messages_sent) {
   return std::max<int64_t>((last_num_messages_sent >> 1) - 1, 0);
 }
 
+namespace {
+
+// The last operation the peer has after accepting the request. The committed op id sent in the
+// request is capped by it.
+OpId LastOpIdAfterRequest(const LWConsensusRequestPB& request, const OpId& preceding_id) {
+  return request.ops().empty() ? preceding_id : OpId::FromPB(request.ops().rbegin()->id());
+}
+
+} // namespace
+
 Status PeerMessageQueue::RequestForPeer(const string& uuid,
                                         LWConsensusRequestPB* request,
                                         LWReplicateMsgsHolder* msgs_holder,
                                         bool* needs_remote_bootstrap,
                                         PeerMemberType* member_type,
-                                        bool* last_exchange_successful) {
+                                        bool* last_exchange_successful,
+                                        bool* batch_reaches_majority_replicated) {
   static constexpr uint64_t kSendUnboundedLogOps = std::numeric_limits<uint64_t>::max();
   DCHECK(request->ops().empty()) << request->ShortDebugString();
 
@@ -569,6 +588,10 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
     } else {
       queue_state_.committed_op_id.ToPB(request->mutable_committed_op_id());
     }
+    // Nothing is sent to a peer that needs remote bootstrap.
+    if (!peer->needs_remote_bootstrap) {
+      peer->last_sent_committed_idx = request->committed_op_id().index();
+    }
 
     request->set_caller_term(queue_state_.current_term);
     unreachable_time =
@@ -658,7 +681,22 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
         return STATUS(NotFound, "Peer not tracked.");
       }
 
+      // The committed op id is capped below, see max_allowed_committed_op_id.
+      peer->last_sent_committed_idx = std::min(
+          peer->last_sent_committed_idx, LastOpIdAfterRequest(*request, preceding_id).index);
       peer->last_num_messages_sent = result->messages.size();
+      if (batch_reaches_majority_replicated &&
+          queue_state_.majority_replicated_op_id.is_valid_not_empty()) {
+        const auto majority_index = queue_state_.majority_replicated_op_id.index;
+        int64_t index_after_batch;
+        if (!request->ops().empty()) {
+          index_after_batch = request->ops().rbegin()->id().index();
+        } else {
+          index_after_batch = peer->last_received.index;
+        }
+        *batch_reaches_majority_replicated =
+            majority_index > 0 && index_after_batch >= majority_index;
+      }
     }
 
     ScopedTrackedConsumption consumption;
@@ -689,8 +727,7 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
   // We don't have to change committed_op_id when it is less than max_allowed_committed_op_id,
   // because it will have actual committed_op_id value and this operation is known to the
   // follower.
-  const auto max_allowed_committed_op_id = !request->ops().empty()
-      ? OpId::FromPB(request->ops().rbegin()->id()) : preceding_id;
+  const auto max_allowed_committed_op_id = LastOpIdAfterRequest(*request, preceding_id);
   if (max_allowed_committed_op_id.index < request->committed_op_id().index()) {
     max_allowed_committed_op_id.ToPB(request->mutable_committed_op_id());
   }
@@ -710,6 +747,68 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
   }
 
   return Status::OK();
+}
+
+PeerMessageQueue::WalGcPeerRetentionInfo PeerMessageQueue::GetWalGcPeerRetentionInfo() {
+  LockGuard lock(queue_lock_);
+  WalGcPeerRetentionInfo result;
+  if (queue_state_.mode != Mode::LEADER) {
+    return result;
+  }
+
+  // Majority replicated op could drop when PRE_VOTER is promoted to VOTER. Prevent WAL GC
+  // from reclaiming the logs needed by the new VOTER. This is necessary to maintain a
+  // healthy quorum when few of the existing VOTERs are lagging.
+  // The new VOTER could still not have enough logs to catch up if other existing voters
+  // advance the majority replicated op, but we would still have a healthy quorum in that
+  // case, and kick the new VOTER out.
+  auto majority_replicated = OpIdWatermark();
+  if (majority_replicated != OpId::Min()) {
+    result.majority_replicated_op_id = majority_replicated.index == MaximumOpId().index()
+        ? local_peer_->last_received
+        : majority_replicated;
+  }
+
+  const auto now = MonoTime::Now();
+  const auto retain_wal_window = FLAGS_retain_wal_secs_for_progressing_prevoter * 1s;
+  // Hold WAL for PRE_VOTERs which are catching up at a rate as fast as the majority voters, this
+  // is best effort. Progress is compared against the majority once per
+  // retain_wal_secs_for_progressing_prevoter window rather than on every call (each
+  // maintenance_manager_polling_interval_ms), since over a single poll a PRE_VOTER with an
+  // in-flight batch can look slower than the majority.
+  for (const auto& entry : peers_map_) {
+    auto& peer = *entry.second;
+    if (peer.member_type != PeerMemberType::PRE_VOTER ||
+        !peer.is_last_exchange_successful ||
+        peer.needs_remote_bootstrap ||
+        !peer.last_received.is_valid_not_empty()) {
+      continue;
+    }
+
+    auto& pin_info = peer.requested_wal_pin_info;
+    bool renew_pin = pin_info.last_pinned_time == MonoTime::kUninitialized;
+    if (!renew_pin && now - pin_info.last_pinned_time >= retain_wal_window) {
+      int64_t majority_advancement = 0;
+      if (pin_info.majority_replicated_op_id != OpId::Max() &&
+          result.majority_replicated_op_id != OpId::Max()) {
+        majority_advancement = std::max<int64_t>(
+            0, result.majority_replicated_op_id.index - pin_info.majority_replicated_op_id.index);
+      }
+      if (peer.last_received.index - pin_info.op_id.index < majority_advancement) {
+        continue;
+      }
+      renew_pin = true;
+    }
+    if (renew_pin) {
+      pin_info.op_id = peer.last_received;
+      pin_info.majority_replicated_op_id = result.majority_replicated_op_id;
+      pin_info.last_pinned_time = now;
+    }
+    result.min_progressing_pre_voter_op_id =
+        std::min(result.min_progressing_pre_voter_op_id, peer.last_received);
+  }
+
+  return result;
 }
 
 Result<ReadOpsResult> PeerMessageQueue::ReadFromLogCache(
@@ -1636,10 +1735,13 @@ bool PeerMessageQueue::ResponseFromPeer(const std::string& peer_uuid,
           << "Response: " << response.ShortDebugString();
     }
 
-    // If our log has the next request for the peer or if the peer's committed index is lower than
-    // our own, set 'more_pending' to true.
+    // If our log has the next request for the peer, or the peer's committed index is lower than our
+    // own and the peer was not sent it yet, set 'more_pending' to true. A peer that was sent it,
+    // but stopped applying because of a write stall or ConsensusContext::PostponeApply, gets it
+    // again in heartbeats, instead of in a tight loop of requests.
     result = log_cache_.HasOpBeenWritten(peer->next_index) ||
-        (peer->last_known_committed_idx < queue_state_.committed_op_id.index);
+        (peer->last_known_committed_idx < queue_state_.committed_op_id.index &&
+         peer->last_sent_committed_idx < queue_state_.committed_op_id.index);
 
     mode_copy = queue_state_.mode;
     if (mode_copy == Mode::LEADER) {

@@ -415,7 +415,7 @@ public class TestMisc extends BaseYsqlConnMgr {
     testSequenceFunctions("SELECT lastval()");
   }
 
-  private void testPgPreparedStatementsStateHelper(boolean optimized_mode) throws Exception {
+  private void testPgPreparedStatementsStateHelper() throws Exception {
     Properties props = new Properties();
     props.setProperty("prepareThreshold", "1");
     try (Connection conn1 = getConnectionBuilder()
@@ -443,34 +443,20 @@ public class TestMisc extends BaseYsqlConnMgr {
             rowCount++;
           }
           // Expectation of cached plans on the physical connection being used:
-          // Optimized mode:
           // 1. SELECT 1 (S_0 on conn1/conn2)
           // 2. SELECT 1 (S_1 on conn1/conn2)
-          // 2. SELECT * FROM pg_prepared_statements
-          // Unoptimized mode:
-          // 1. SELECT 1 (S_0 on conn1)
-          // 2. SELECT 1 (S_1 on conn1)
-          // 3. SELECT 1 (S_0 on conn2)
-          // 4. SELECT 1 (S_1 on conn2)
-          // 5. SELECT * FROM pg_prepared_statements
-          if (optimized_mode) {
-            assertEquals(3, rowCount);
-          } else {
-            assertEquals(5, rowCount);
-          }
+          // 3. SELECT * FROM pg_prepared_statements
+          assertEquals(3, rowCount);
         }
   }
 
   @Test
   public void testPgPreparedStatementsState() throws Exception {
-    // Assert the state of pg_prepared_statements table across optimization
-    // modes to assert the behavior of cached plans created by connection
-    // manager to handle the extended query protocol.
+    // Assert the state of pg_prepared_statements table to assert the behavior
+    // of cached plans created by connection manager to handle the extended
+    // query protocol.
     disableWarmupModeAndRestartCluster();
-    modifyExtendedQueryProtocolAndRestartCluster(true);
-    testPgPreparedStatementsStateHelper(true);
-    modifyExtendedQueryProtocolAndRestartCluster(false);
-    testPgPreparedStatementsStateHelper(false);
+    testPgPreparedStatementsStateHelper();
   }
 
   private void testPreparedStatementsOnNewPhysicalConnsHelper() throws Exception {
@@ -505,9 +491,6 @@ public class TestMisc extends BaseYsqlConnMgr {
     // connection manager smartly allows any physical connection to be ready
     // to handle the Bind and Execute phases of the prepared statement.
     disableWarmupModeAndRestartCluster();
-    modifyExtendedQueryProtocolAndRestartCluster(true);
-    testPreparedStatementsOnNewPhysicalConnsHelper();
-    modifyExtendedQueryProtocolAndRestartCluster(false);
     testPreparedStatementsOnNewPhysicalConnsHelper();
   }
 
@@ -538,9 +521,6 @@ public class TestMisc extends BaseYsqlConnMgr {
     // prepared statements, we can ascertain hash collision and verify that
     // Connection Manager can handle this corner case.
     disableWarmupModeAndRestartCluster();
-    modifyExtendedQueryProtocolAndRestartCluster(true);
-    testPreparedStatementHashCollisionsHelper();
-    modifyExtendedQueryProtocolAndRestartCluster(false);
     testPreparedStatementHashCollisionsHelper();
   }
 
@@ -564,15 +544,16 @@ public class TestMisc extends BaseYsqlConnMgr {
         int terminatedPid = getProcessId(stmt);
         assertNotEquals("Failed to obtain the process ID.", terminatedPid, -1);
 
-        try (ResultSet rs = suStmt.executeQuery(
-                 String.format("SELECT pg_terminate_backend(%d)", terminatedPid))) {
+        // TODO(#36754): drop the wait once the attach check also handles
+        // POLLIN (upstream Odyssey #1787).
+        // Wait for the backend to exit and close its socket; a fixed sleep is
+        // not enough in slow (e.g. TSAN) builds.
+        try (ResultSet rs = suStmt.executeQuery(String.format(
+                 "SELECT pg_terminate_backend(%d, 60000)", terminatedPid))) {
           assertTrue(rs.next());
           assertTrue("pg_terminate_backend failed for pid " + terminatedPid,
                      rs.getBoolean(1));
         }
-
-        // Give the backend time to exit and close its socket.
-        Thread.sleep(1000);
 
         // The pooled server is dead; connection manager must skip it instead
         // of failing the query.

@@ -661,7 +661,7 @@ public class NodeUniverseManager extends DevopsBase {
       Universe universe,
       NodeDetails node,
       List<String> commandArgs,
-      Map<String, String> redactedVals,
+      Map<String, String> envVars,
       ShellProcessContext context) {
     UniverseDefinitionTaskParams.Cluster cluster =
         universe.getUniverseDetails().getClusterByUuid(node.placementUuid);
@@ -687,7 +687,7 @@ public class NodeUniverseManager extends DevopsBase {
       if (optional.isPresent()) {
         NodeAgent nodeAgent = optional.get();
         commandArgs.add("rpc");
-        getNodeAgentClient().addNodeAgentClientParams(nodeAgent, commandArgs, redactedVals);
+        getNodeAgentClient().addNodeAgentClientParams(nodeAgent, commandArgs, envVars);
       } else if (!StringUtils.isEmpty(cluster.userIntent.accessKeyCode)) {
         UUID providerUUID = UUID.fromString(cluster.userIntent.provider);
         Provider provider = Provider.getOrBadRequest(providerUUID);
@@ -744,7 +744,7 @@ public class NodeUniverseManager extends DevopsBase {
       List<String> actionArgs,
       ShellProcessContext context) {
     List<String> commandArgs = new ArrayList<>();
-    Map<String, String> redactedVals = new HashMap<>();
+    Map<String, String> envVars = new HashMap<>();
     commandArgs.add(PY_WRAPPER);
     commandArgs.add(NODE_ACTION_SSH_SCRIPT);
     if (node.isMaster) {
@@ -752,15 +752,17 @@ public class NodeUniverseManager extends DevopsBase {
     }
     commandArgs.add("--node_name");
     commandArgs.add(node.nodeName);
-    addConnectionParams(universe, node, commandArgs, redactedVals, context);
+    addConnectionParams(universe, node, commandArgs, envVars, context);
     commandArgs.add(nodeAction.name().toLowerCase());
     commandArgs.addAll(actionArgs);
-    if (MapUtils.isNotEmpty(redactedVals)) {
+    if (MapUtils.isNotEmpty(envVars)) {
       // Create a new context as a context is immutable.
-      if (MapUtils.isNotEmpty(context.getRedactedVals())) {
-        redactedVals.putAll(context.getRedactedVals());
+      Map<String, String> extraEnvVars = new HashMap<>();
+      if (MapUtils.isNotEmpty(context.getExtraEnvVars())) {
+        extraEnvVars.putAll(context.getExtraEnvVars());
       }
-      context = context.toBuilder().redactedVals(redactedVals).build();
+      extraEnvVars.putAll(envVars);
+      context = context.toBuilder().extraEnvVars(extraEnvVars).build();
     }
     Cluster curCluster = universe.getCluster(node.placementUuid);
     if (curCluster.userIntent.providerType == CloudType.local) {

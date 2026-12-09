@@ -214,8 +214,6 @@ class AbstractInstancesMethod(AbstractMethod):
                                  help="Node agent server port")
         self.parser.add_argument("--node_agent_cert_path", required=False,
                                  help="Node agent cert path")
-        self.parser.add_argument("--node_agent_auth_token", required=False,
-                                 help="Node agent auth token")
         self.parser.add_argument("--node_agent_home", required=False,
                                  help="Node agent home path")
         self.parser.add_argument("--offload_ansible",
@@ -286,8 +284,6 @@ class AbstractInstancesMethod(AbstractMethod):
             updated_args["node_agent_port"] = args.node_agent_port
         if args.node_agent_cert_path:
             updated_args["node_agent_cert_path"] = args.node_agent_cert_path
-        if args.node_agent_auth_token:
-            updated_args["node_agent_auth_token"] = args.node_agent_auth_token
         if args.node_agent_home:
             updated_args["node_agent_home"] = args.node_agent_home
 

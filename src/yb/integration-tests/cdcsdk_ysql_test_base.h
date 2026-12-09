@@ -828,6 +828,10 @@ class CDCSDKYsqlTest : public CDCSDKTestBase {
 
   void LogRetentionBarrierDetails(const tablet::TabletPeerPtr& tablet_peer);
 
+  // If 'expected', waits until every peer of the table's tablets has CDCSDK retention barriers.
+  // Otherwise asserts that no peer has them.
+  void VerifyCDCSDKRetentionBarriers(const TableId& table_id, bool expected);
+
   void ConsumeSnapshotAndVerifyRecords(
       const xrepl::StreamId& stream_id,
       const google::protobuf::RepeatedPtrField<master::TabletLocationsPB>& tablets,
@@ -912,6 +916,8 @@ class CDCSDKYsqlTest : public CDCSDKTestBase {
 
   void TestXClusterTablesNotAddedToStream(
       bool use_logical_replication_stream, bool enable_xcluster_before_stream_creation);
+
+  void TestPublicationsBoundStreamsAcrossMasterRestart(bool bind_to_all_tables_pub);
 
   void TestMetricObjectRemovalAfterStreamDeletion(bool use_logical_replication);
 
