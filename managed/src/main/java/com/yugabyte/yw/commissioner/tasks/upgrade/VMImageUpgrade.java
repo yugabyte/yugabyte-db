@@ -171,10 +171,13 @@ public class VMImageUpgrade extends UpgradeTaskBase {
             confGetter, universe.getUniverseDetails(), customer);
     log.debug("Earlyoom enablement state {}", enablementState);
 
+    AdditionalServicesStateData servicesStateData =
+        universe.getUniverseDetails().additionalServicesStateData;
     enableEarlyoom =
         enablementState.isInstallationPossible()
-            && (universe.getUniverseDetails().additionalServicesStateData == null
-                || !universe.getUniverseDetails().additionalServicesStateData.isEarlyoomEnabled())
+            && (servicesStateData == null
+                || (!servicesStateData.isEarlyoomEnabled()
+                    && !servicesStateData.isEarlyoomDisabledByUser()))
             && enablementState.isEnableOnUpgrade();
 
     if (enableEarlyoom) {
@@ -395,6 +398,8 @@ public class VMImageUpgrade extends UpgradeTaskBase {
                 universe.getUniverseDetails().additionalServicesStateData;
             if (servicesStateData == null) {
               servicesStateData = new AdditionalServicesStateData();
+            }
+            if (servicesStateData.getEarlyoomConfig() == null) {
               servicesStateData.setEarlyoomConfig(enablementState.getConfig());
             }
             servicesStateData.setEarlyoomEnabled(true);
