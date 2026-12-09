@@ -40,7 +40,7 @@ export const InfrastructureProvidersSection: FC<InfrastructureProvidersSectionPr
   });
   const toast = useYBToast();
   const [editingProvider, setEditingProvider] = useState<UniverseProvider | null>(null);
-  const [addedProviderCode, setAddedProviderCode] = useState<string>();
+  const [addedProviderCodes, setAddedProviderCodes] = useState<string[]>([]);
 
   const providers = useUniverseProviders(primaryCluster);
   const clusterUuid = primaryCluster.uuid!;
@@ -74,7 +74,7 @@ export const InfrastructureProvidersSection: FC<InfrastructureProvidersSectionPr
         true,
         () => {
           toast.success(t('providerAdded'));
-          setAddedProviderCode(newProviders[0].code);
+          setAddedProviderCodes(newProviders.map((provider) => provider.code));
         },
         showPending
       );
@@ -118,8 +118,8 @@ export const InfrastructureProvidersSection: FC<InfrastructureProvidersSectionPr
         providers={providers}
         onAddClick={() => onAddModalOpenChange(true)}
         onEditClick={setEditingProvider}
-        addedProviderCode={addedProviderCode}
-        onDismissAddedBanner={() => setAddedProviderCode(undefined)}
+        addedProviderCodes={addedProviderCodes}
+        onDismissAddedBanner={() => setAddedProviderCodes([])}
         onAddRegionsClick={onAddRegionsClick}
       />
       {/* Mounted only while open, so each opening starts with no selection. */}

@@ -5031,6 +5031,7 @@
           "edit": "Edit",
           "notConfigured": "No {{cloud}} provider configuration is ready.",
           "addedBanner": "<b>New provider added.</b> <a>Add regions</a> with this provider. For read replicas or geo partition, use <b>Advanced Placement Options</b>.",
+          "addedBannerMany": "<b>New providers added.</b> <a>Add regions</a> with these providers. For read replicas or geo partition, use <b>Advanced Placement Options</b>.",
           "providerAdded": "New provider added.",
           "providerRemoved": "Provider removed.",
           "providerAddPending": "Provider change submitted. It will show here once the task finishes.",

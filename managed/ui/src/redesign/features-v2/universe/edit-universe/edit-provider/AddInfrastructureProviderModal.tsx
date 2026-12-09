@@ -189,9 +189,11 @@ export const AddInfrastructureProviderModal: FC<AddInfrastructureProviderModalPr
     onClose();
   };
 
+  // The limit counts providers (by UUID), not clouds: two configs of one cloud use two slots.
+  const remainingSlots = Math.max(0, MAX_PROVIDER_CONFIGURATIONS - universeProviders.length);
+
   const handleCloudChange = (values: string[]) => {
-    // YBCloudSelect enforces MAX_PROVIDER_CONFIGURATIONS across existing and new providers.
-    const added = values.filter((code) => !existingCodes.includes(code));
+    const added = values.filter((code) => !existingCodes.includes(code)).slice(0, remainingSlots);
     setSelectedCodes(added);
     setSelectedConfigs((previous) =>
       Object.fromEntries(
@@ -318,7 +320,7 @@ export const AddInfrastructureProviderModal: FC<AddInfrastructureProviderModalPr
                 options={cloudOptions as any}
                 value={[...existingCodes, ...selectedCodes]}
                 onChange={handleCloudChange}
-                limit={MAX_PROVIDER_CONFIGURATIONS}
+                limit={existingCodes.length + remainingSlots}
                 limitReachedTooltip={t('maxReached', { max: MAX_PROVIDER_CONFIGURATIONS })}
               />
             </Box>

@@ -8,13 +8,14 @@ import InfoIcon from '@app/redesign/assets/info.svg';
 import CloseIcon from '@app/redesign/assets/close2.svg';
 import {
   getProviderIcon,
+  useEditUniverseContext,
   useIsUniverseEditActionDisabled,
   withUniverseResource
 } from '../EditUniverseUtils';
 import { K8OperatorEditBlockedTooltip } from '../K8OperatorEditBlockedTooltip';
 import { MAX_PROVIDER_CONFIGURATIONS } from '../../create-universe/helpers/providerConfigurations';
 import {
-  canAddProvider,
+  canAddProviderTo,
   getCloudLabel,
   hasKubernetesProvider,
   UniverseProvider
@@ -87,8 +88,8 @@ interface InfrastructureProvidersCardProps {
   providers: UniverseProvider[];
   onAddClick: () => void;
   onEditClick: (provider: UniverseProvider) => void;
-  /** Cloud code of a just-added provider; shows the "New provider added" banner. */
-  addedProviderCode?: string;
+  /** Cloud codes of just-added providers; shows the "New provider added" banner. */
+  addedProviderCodes?: string[];
   onDismissAddedBanner: () => void;
   onAddRegionsClick: () => void;
 }
@@ -98,7 +99,7 @@ export const InfrastructureProvidersCard: FC<InfrastructureProvidersCardProps> =
   providers,
   onAddClick,
   onEditClick,
-  addedProviderCode,
+  addedProviderCodes = [],
   onDismissAddedBanner,
   onAddRegionsClick
 }) => {
@@ -106,6 +107,7 @@ export const InfrastructureProvidersCard: FC<InfrastructureProvidersCardProps> =
     keyPrefix: 'editUniverse.placement.infraProvider'
   });
   const isEditActionDisabled = useIsUniverseEditActionDisabled();
+  const { isProviderRegionsStale } = useEditUniverseContext();
   const editPermission = withUniverseResource(
     ApiPermissionMap.EDIT_V2_UNIVERSE_CLUSTER,
     universeUuid
@@ -155,7 +157,7 @@ export const InfrastructureProvidersCard: FC<InfrastructureProvidersCardProps> =
             ))}
           </Box>
         </Box>
-        {hasKubernetesProvider(providers) ? null : canAddProvider(providers) ? (
+        {canAddProviderTo(providers) ? (
           <RbacValidator accessRequiredOn={editPermission} isControl>
             <K8OperatorEditBlockedTooltip>
               <YBButton
@@ -169,7 +171,7 @@ export const InfrastructureProvidersCard: FC<InfrastructureProvidersCardProps> =
               </YBButton>
             </K8OperatorEditBlockedTooltip>
           </RbacValidator>
-        ) : (
+        ) : hasKubernetesProvider(providers) ? null : (
           <Box
             data-testid="max-providers-reached"
             sx={{ display: 'flex', alignItems: 'center', gap: '6px', color: 'grey.700' }}
@@ -181,16 +183,25 @@ export const InfrastructureProvidersCard: FC<InfrastructureProvidersCardProps> =
           </Box>
         )}
       </Box>
-      {addedProviderCode && (
+      {addedProviderCodes.length > 0 && (
         <StyledBanner data-testid="provider-added-banner">
           <Box sx={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <Box component="span" sx={{ display: 'inline-flex', flexShrink: 0 }}>
-              {getProviderIcon(addedProviderCode)}
+              {addedProviderCodes.map((code, index) => (
+                <Box
+                  key={code}
+                  component="span"
+                  data-testid={`provider-added-logo-${code}`}
+                  sx={{ display: 'inline-flex', ml: index === 0 ? 0 : '-4px' }}
+                >
+                  {getProviderIcon(code)}
+                </Box>
+              ))}
             </Box>
             <span>
               <Trans
                 t={t}
-                i18nKey="addedBanner"
+                i18nKey={addedProviderCodes.length > 1 ? 'addedBannerMany' : 'addedBanner'}
                 components={{
                   b: <strong style={{ fontWeight: 600 }} />,
                   a: (
@@ -199,6 +210,8 @@ export const InfrastructureProvidersCard: FC<InfrastructureProvidersCardProps> =
                       type="button"
                       underline="none"
                       data-testid="provider-added-add-regions"
+                      // The new providers' regions are still loading; Edit Placement needs them.
+                      disabled={isProviderRegionsStale}
                       onClick={onAddRegionsClick}
                       sx={{
                         fontSize: '13px',

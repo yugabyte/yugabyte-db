@@ -37,7 +37,7 @@ function renderCard(onDismiss = vi.fn(), providers = PROVIDERS) {
             providers={providers}
             onAddClick={vi.fn()}
             onEditClick={vi.fn()}
-            addedProviderCode="azu"
+            addedProviderCodes={['azu']}
             onDismissAddedBanner={onDismiss}
             onAddRegionsClick={vi.fn()}
           />

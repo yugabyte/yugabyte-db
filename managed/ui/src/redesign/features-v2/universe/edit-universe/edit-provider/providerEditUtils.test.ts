@@ -30,10 +30,14 @@ const primaryOf = (universe: ReturnType<typeof makeNonGeoUniverse>) =>
   getClusterByType(universe, ClusterSpecClusterType.PRIMARY);
 
 describe('getUniverseProviders', () => {
-  it('reads a legacy single provider from provider_spec', () => {
-    const providers = getUniverseProviders(primaryOf(makeNonGeoUniverse()));
+  it('reads a legacy single provider from provider_spec, in use when it holds nodes', () => {
+    const cluster = primaryOf(makeNonGeoUniverse())!;
+    // placement_spec.cloud_list[].uuid is the provider UUID in real data.
+    cluster.placement_spec!.cloud_list[0].uuid = FIXTURE_PROVIDER_UUID;
+    const providers = getUniverseProviders(cluster);
     expect(providers).toHaveLength(1);
-    expect(providers[0]).toMatchObject({ uuid: FIXTURE_PROVIDER_UUID, inUse: false });
+    expect(providers[0]).toMatchObject({ uuid: FIXTURE_PROVIDER_UUID, inUse: true });
+    expect(providers[0].nodeCount).toBeGreaterThan(0);
   });
 
   it('marks a provider with no placement as Not in use and takes its code from the list', () => {

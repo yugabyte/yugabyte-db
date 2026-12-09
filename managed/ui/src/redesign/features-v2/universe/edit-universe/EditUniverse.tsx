@@ -78,7 +78,11 @@ const EditUniverseComponent: FC<EditUniverseProps & WithRouterProps> = ({
   const providerUUIDs = useMemo(() => getClusterProviderUuids(primaryCluster), [primaryCluster]);
   const providerUUIDsKey = providerUUIDs.join(',');
 
-  const { data: providerRegions, isLoading: isProviderLoading } = useQuery(
+  const {
+    data: providerRegions,
+    isLoading: isProviderLoading,
+    isPreviousData: isProviderRegionsStale
+  } = useQuery(
     [universeUUID, 'providerRegions', providerUUIDsKey],
     () =>
       Promise.all(providerUUIDs.map((uuid) => api.fetchProviderRegions(uuid))).then((results) =>
@@ -107,9 +111,10 @@ const EditUniverseComponent: FC<EditUniverseProps & WithRouterProps> = ({
       activeTab: selectedTab,
       universeData: universeData ?? null,
       providerRegions: providerRegions ?? [],
-      isK8OperatorEditBlocked
+      isK8OperatorEditBlocked,
+      isProviderRegionsStale
     }),
-    [selectedTab, universeData, providerRegions, isK8OperatorEditBlocked]
+    [selectedTab, universeData, providerRegions, isK8OperatorEditBlocked, isProviderRegionsStale]
   );
 
   if (isLoading || !universeData || isProviderLoading || !providerRegions) {

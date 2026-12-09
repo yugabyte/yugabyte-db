@@ -202,6 +202,30 @@ describe('InfrastructureProvidersSection', () => {
     });
   });
 
+  it('counts the provider limit by provider, not by cloud', async () => {
+    // Two Azure configurations: two of the three slots are used, so only one more can be added.
+    const universe = makeMultiProviderUniverse();
+    const primary = getClusterByType(universe, ClusterSpecClusterType.PRIMARY)!;
+    primary.provider_specs = [
+      { provider: FIXTURE_AZURE_PROVIDER_UUID },
+      { provider: 'azure-provider-uuid-2' }
+    ] as any;
+    primary.placement_spec = { cloud_list: [] } as any;
+    const user = userEvent.setup();
+    renderSection(universe);
+    await user.click(await screen.findByTestId('add-new-provider-button'));
+    const modal = await screen.findByTestId('add-infrastructure-provider-modal');
+    await user.click(cloudCard(modal, 'aws'));
+    await user.click(cloudCard(modal, 'gcp'));
+    await waitFor(() => expect(screen.getByTestId('add-provider-submit')).toBeEnabled());
+    await user.click(screen.getByTestId('add-provider-submit'));
+
+    await waitFor(() => expect(hoisted.mutateAsync).toHaveBeenCalledTimes(1));
+    expect(hoisted.mutateAsync.mock.calls[0][0].data.clusters[0].provider_specs).toEqual([
+      { provider: FIXTURE_AWS_PROVIDER_UUID }
+    ]);
+  });
+
   it('reopening Add after a successful add starts with no selection', async () => {
     const user = userEvent.setup();
     renderSection(makeSingleProviderUniverse());
