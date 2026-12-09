@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "yb/common/common.pb.h"
@@ -41,6 +42,7 @@
 #include "yb/util/cast.h"
 #include "yb/util/coding.h"
 #include "yb/util/logging_test_util.h"
+#include "yb/util/random_util.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/test_macros.h"
@@ -52,6 +54,8 @@ DECLARE_int32(index_block_restart_interval);
 DECLARE_int64(db_block_size_bytes);
 DECLARE_int64(db_index_block_size_bytes);
 DECLARE_int64(db_min_keys_per_index_block);
+DECLARE_uint32(ysql_docdb_blocks_sampling_extra_picks_percent);
+DECLARE_uint32(ysql_docdb_blocks_sampling_min_index_entries_per_pick);
 
 namespace yb::docdb {
 
@@ -81,6 +85,9 @@ constexpr int kFirstWideColumn = 100;
 // walk order.
 constexpr size_t kNumBlocksForSample = 100000;
 
+// Where WriteTwoTablets() splits its rows.
+constexpr int kSplitRow = 300;
+
 constexpr ColocationId kColocationIds[] = {16384, 20000, 30000};
 
 std::string BlockToString(const std::optional<SampleBlock>& block) {
@@ -90,6 +97,22 @@ std::string BlockToString(const std::optional<SampleBlock>& block) {
   return Format(
       "[$0, $1)", block->first.AsSlice().ToDebugHexString(),
       block->second.AsSlice().ToDebugHexString());
+}
+
+bool IsEmpty(const SampleBlock& block) {
+  return block.first.empty() && block.second.empty();
+}
+
+// The filled slots of `reservoir`, as sorted strings.
+std::vector<std::string> FilledSlots(const YQLStorageIf::SampleBlocksReservoir& reservoir) {
+  std::vector<std::string> blocks;
+  for (const auto& block : reservoir) {
+    if (!IsEmpty(block)) {
+      blocks.push_back(BlockToString(block));
+    }
+  }
+  std::sort(blocks.begin(), blocks.end());
+  return blocks;
 }
 
 DocKeyHash HashOfRow(int row) {
@@ -126,6 +149,25 @@ Schema ColocatedSchema(ColocationId colocation_id) {
       {ColumnId(10), ColumnId(11)}, TableProperties(), Uuid::Nil(), colocation_id);
 }
 
+// How GetSampleBlocks() sampled a tablet, from what it logged.
+struct SampleLog {
+  bool walk_is_cheaper = false;
+  bool pool_ran_out = false;
+  bool picked = false;
+};
+
+SampleLog ParseSampleLog(const StringVectorSink& sink) {
+  SampleLog log;
+  for (const auto& msg : sink.logged_msgs()) {
+    const auto walked =
+        msg.find("Walking the index, can't pick sample blocks by position") != std::string::npos;
+    log.walk_is_cheaper |= walked && msg.find("Cheaper to walk the index") != std::string::npos;
+    log.pool_ran_out |= walked && msg.find("accepted only") != std::string::npos;
+    log.picked |= msg.find(kByPositionLog) != std::string::npos;
+  }
+  return log;
+}
+
 struct CheckStats {
   uint64_t num_items = 0;
   size_t num_blocks = 0;
@@ -142,6 +184,8 @@ class SampleBlockResolverTest : public DocDBTestBase {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_min_keys_per_index_block) = 2;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_write_cumulative_index_entry_counts) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = true;
+    // These tablets are small enough that walking would be cheaper. Pick by position anyway.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_min_index_entries_per_pick) = 0;
     // Every flush must stay its own SST file, so the files overlap.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_disable_compactions) = true;
     DocDBTestBase::SetUp();
@@ -181,6 +225,30 @@ class SampleBlockResolverTest : public DocDBTestBase {
             HashDocKey(kWideRow), kFirstWideColumn, kNumWideColumns, kWideValueSize));
       }
       ASSERT_NO_FATALS(Flush());
+    }
+  }
+
+  // Two files with the same rows, which give the same index keys in both.
+  void WriteIdenticalFiles() {
+    constexpr int kNumRows = 300;
+    for (int file = 0; file < 2; ++file) {
+      for (int row = 0; row < kNumRows; ++row) {
+        ASSERT_NO_FATALS(WriteColumns(HashDocKey(row), 0, 1, kValueSize));
+      }
+      ASSERT_NO_FATALS(Flush());
+    }
+  }
+
+  // Rows of two tablets split at kSplitRow, those of tablet `dropping` in two identical files, so
+  // it drops about half its positions, and the other tablet's in one file.
+  void WriteTwoTablets(int dropping) {
+    for (int tablet = 0; tablet != 2; ++tablet) {
+      for (int file = 0; file < (tablet == dropping ? 2 : 1); ++file) {
+        for (int row = tablet * kSplitRow; row < (tablet + 1) * kSplitRow; ++row) {
+          ASSERT_NO_FATALS(WriteColumns(HashDocKey(row), 0, 1, kValueSize));
+        }
+        ASSERT_NO_FATALS(Flush());
+      }
     }
   }
 
@@ -352,20 +420,48 @@ class SampleBlockResolverTest : public DocDBTestBase {
     return resolver.Init();
   }
 
-  // GetSampleBlocks() for the whole tablet, with its sample blocks as sorted strings. Fails unless
-  // it picked sample blocks by position exactly when `by_position` is set.
-  Result<std::pair<std::vector<std::string>, YQLStorageIf::BlocksSamplingState>> SampleBlocks(
-      size_t num_blocks_for_sample, ByPosition by_position) {
+  // The resolver's number of items for the tablet with `partition_bounds`, by default the whole
+  // tablet.
+  Result<uint64_t> NumItems(const EncodedPartitionBounds& partition_bounds = {}) {
+    auto sst_files = VERIFY_RESULT(rocksdb()->NewSstFileIndexIterators(rocksdb::ReadOptions()));
+    SampleBlockResolver resolver(
+        *sst_files,
+        KeyBounds(partition_bounds.start_key.AsSlice(), partition_bounds.end_key.AsSlice()));
+    RETURN_NOT_OK(resolver.Init());
+    return resolver.num_items();
+  }
+
+  // GetSampleBlocks() for the hash-partitioned tablet with `partition_bounds`, continuing pggate's
+  // reservoir from `state`. Sets `log`, if given, to how it sampled.
+  Result<YQLStorageIf::SampleBlocksReservoir> TabletSampleBlocks(
+      const EncodedPartitionBounds& partition_bounds, size_t num_blocks_for_sample,
+      YQLStorageIf::BlocksSamplingState* state, SampleLog* log = nullptr) {
+    StringVectorSink sink;
+    ScopedRegisterSink registered(&sink);
     const auto doc_read_context = DocReadContext::TEST_Create(HashSchema());
-    QLRocksDBStorage storage("", doc_db(), EncodedPartitionBounds{});
-    YQLStorageIf::BlocksSamplingState state{.num_blocks_processed = 0, .num_blocks_collected = 0};
-    StringWaiterLogSink by_position_log(kByPositionLog);
-    auto reservoir = VERIFY_RESULT(storage.GetSampleBlocks(
+    QLRocksDBStorage storage("", doc_db(), partition_bounds);
+    auto reservoir = storage.GetSampleBlocks(
         doc_read_context, DocDbBlocksSamplingMethod::SPLIT_INTERSECTING_BLOCKS_V3,
-        num_blocks_for_sample, &state));
-    SCHECK_EQ(
-        by_position_log.IsEventOccurred(), by_position.get(), IllegalState,
-        "Unexpected sampling path");
+        num_blocks_for_sample, state);
+    if (log) {
+      *log = ParseSampleLog(sink);
+    }
+    return reservoir;
+  }
+
+  // GetSampleBlocks() for a tablet with no earlier ones, with its sample blocks as sorted strings.
+  // Fails unless it picked sample blocks by position exactly when `by_position` is set.
+  Result<std::pair<std::vector<std::string>, YQLStorageIf::BlocksSamplingState>> SampleBlocks(
+      size_t num_blocks_for_sample, ByPosition by_position,
+      const EncodedPartitionBounds& partition_bounds = {}, SampleLog* log = nullptr) {
+    YQLStorageIf::BlocksSamplingState state{.num_blocks_processed = 0, .num_blocks_collected = 0};
+    SampleLog sample_log;
+    auto reservoir = VERIFY_RESULT(
+        TabletSampleBlocks(partition_bounds, num_blocks_for_sample, &state, &sample_log));
+    SCHECK_EQ(sample_log.picked, by_position.get(), IllegalState, "Unexpected sampling path");
+    if (log) {
+      *log = sample_log;
+    }
     SCHECK_LE(state.num_blocks_collected, reservoir.size(), IllegalState, "Too many blocks");
     reservoir.resize(state.num_blocks_collected);
     std::vector<std::string> blocks;
@@ -374,6 +470,15 @@ class SampleBlockResolverTest : public DocDBTestBase {
     }
     std::sort(blocks.begin(), blocks.end());
     return std::make_pair(std::move(blocks), state);
+  }
+
+  // Every block of the tablet with `partition_bounds`, walked, as sorted strings.
+  Result<std::pair<std::vector<std::string>, YQLStorageIf::BlocksSamplingState>> WalkedBlocks(
+      const EncodedPartitionBounds& partition_bounds = {}) {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = false;
+    auto result = SampleBlocks(kNumBlocksForSample, ByPosition::kFalse, partition_bounds);
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = true;
+    return result;
   }
 
   void WriteFilesWithoutCounts(int num_files) {
@@ -444,13 +549,7 @@ TEST_F(SampleBlockResolverTest, HashPartitioned) {
 
 // The same rows in two files give the same index keys in both, which the resolver orders by file.
 TEST_F(SampleBlockResolverTest, IdenticalIndexKeys) {
-  constexpr int kNumRows = 300;
-  for (int file = 0; file < 2; ++file) {
-    for (int row = 0; row < kNumRows; ++row) {
-      ASSERT_NO_FATALS(WriteColumns(HashDocKey(row), 0, 1, kValueSize));
-    }
-    ASSERT_NO_FATALS(Flush());
-  }
+  ASSERT_NO_FATALS(WriteIdenticalFiles());
   ASSERT_NO_FATALS(CheckIndexLevels(2));
   const auto walked = ASSERT_RESULT(WalkedEntryUserKeys(Slice(), Slice()));
   size_t num_identical = 0;
@@ -554,34 +653,31 @@ TEST_F(SampleBlockResolverTest, GetSampleBlocksByPosition) {
   ASSERT_EQ(all_state.num_blocks_collected, walk_state.num_blocks_collected);
   ASSERT_EQ(all_state.num_blocks_processed, walk_state.num_blocks_processed);
 
+  // About a sixth of these items are dropped: a pool twice the sample's size always fills it.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_extra_picks_percent) = 100;
   constexpr size_t kNumBlocks = 20;
   ASSERT_GT(walk.size(), kNumBlocks);
   const auto [some, some_state] = ASSERT_RESULT(SampleBlocks(kNumBlocks, ByPosition::kTrue));
-  ASSERT_GT(some.size(), 0);
-  ASSERT_LE(some.size(), kNumBlocks);
+  ASSERT_EQ(some.size(), kNumBlocks);
   ASSERT_EQ(std::adjacent_find(some.begin(), some.end()), some.end());
   ASSERT_TRUE(std::includes(walk.begin(), walk.end(), some.begin(), some.end()));
   ASSERT_EQ(some_state.num_blocks_collected, some.size());
   ASSERT_GE(some_state.num_blocks_processed, some.size());
 
-  // Continuing pggate's reservoir after earlier tablets: free slots fill first, the rest replace
-  // earlier sample blocks, and the counts add to the earlier ones.
+  // Continuing pggate's reservoir after earlier tablets: free slots fill first, until none is left,
+  // the rest replace earlier sample blocks, and the counts add to the earlier ones.
   for (const auto& earlier : {
            YQLStorageIf::BlocksSamplingState{.num_blocks_processed = 5, .num_blocks_collected = 5},
            YQLStorageIf::BlocksSamplingState{
                .num_blocks_processed = 1000, .num_blocks_collected = kNumBlocks}}) {
     SCOPED_TRACE(earlier.ToString());
-    const auto doc_read_context = DocReadContext::TEST_Create(HashSchema());
-    QLRocksDBStorage storage("", doc_db(), EncodedPartitionBounds{});
     auto state = earlier;
-    StringWaiterLogSink by_position_log(kByPositionLog);
-    const auto reservoir = ASSERT_RESULT(storage.GetSampleBlocks(
-        doc_read_context, DocDbBlocksSamplingMethod::SPLIT_INTERSECTING_BLOCKS_V3, kNumBlocks,
-        &state));
-    ASSERT_TRUE(by_position_log.IsEventOccurred());
+    SampleLog log;
+    const auto reservoir = ASSERT_RESULT(
+        TabletSampleBlocks(EncodedPartitionBounds{}, kNumBlocks, &state, &log));
+    ASSERT_TRUE(log.picked);
     ASSERT_EQ(reservoir.size(), kNumBlocks);
-    ASSERT_GE(state.num_blocks_collected, earlier.num_blocks_collected);
-    ASSERT_LE(state.num_blocks_collected, kNumBlocks);
+    ASSERT_EQ(state.num_blocks_collected, kNumBlocks);
     ASSERT_GT(state.num_blocks_processed, earlier.num_blocks_processed);
     for (size_t slot = 0; slot != reservoir.size(); ++slot) {
       const auto& block = reservoir[slot];
@@ -608,6 +704,162 @@ TEST_F(SampleBlockResolverTest, GetSampleBlocksByPosition) {
       ASSERT_RESULT(SampleBlocks(kNumBlocksForSample, ByPosition::kFalse));
   ASSERT_EQ(fallback, walk_without_counts);
   ASSERT_EQ(fallback_state.num_blocks_processed, walk_without_counts_state.num_blocks_processed);
+}
+
+// About half the positions of identical files are dropped, yet a large enough pool fills the
+// reservoir without walking, and a pool holding every position keeps every block.
+TEST_F(SampleBlockResolverTest, FillsReservoirDespiteDroppedPositions) {
+  ASSERT_NO_FATALS(WriteIdenticalFiles());
+  const auto [walk, walk_state] = ASSERT_RESULT(WalkedBlocks());
+  const auto num_items = ASSERT_RESULT(NumItems());
+  ASSERT_GT(num_items, walk.size() * 3 / 2);
+
+  // A pool five times the sample's size expects about two and a half times its blocks, and doesn't
+  // hold every position.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_extra_picks_percent) = 400;
+  const auto num_blocks_for_sample = walk.size() / 3;
+  ASSERT_LT(num_blocks_for_sample * 5, num_items);
+  const auto [some, some_state] =
+      ASSERT_RESULT(SampleBlocks(num_blocks_for_sample, ByPosition::kTrue));
+  ASSERT_EQ(some.size(), num_blocks_for_sample);
+  ASSERT_EQ(std::adjacent_find(some.begin(), some.end()), some.end());
+  ASSERT_TRUE(std::includes(walk.begin(), walk.end(), some.begin(), some.end()));
+  ASSERT_LT(some_state.num_blocks_processed, num_items);
+
+  // Fewer slots than items, but a pool twice the sample's size holds them all.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_extra_picks_percent) = 100;
+  const auto num_all_blocks_for_sample = (walk.size() + num_items) / 2;
+  ASSERT_LT(num_all_blocks_for_sample, num_items);
+  const auto [all, all_state] =
+      ASSERT_RESULT(SampleBlocks(num_all_blocks_for_sample, ByPosition::kTrue));
+  ASSERT_EQ(all, walk);
+  ASSERT_EQ(all_state.num_blocks_processed, walk_state.num_blocks_processed);
+}
+
+// A pool that runs out walks this tablet, whether pggate's reservoir has free slots or is full, but
+// the next tablet still picks by position.
+TEST_F(SampleBlockResolverTest, WalksWhenPoolRunsOut) {
+  ASSERT_NO_FATALS(WriteTwoTablets(/* dropping = */ 0));
+  const auto split_key = EncodedHashPartitionKey(HashOfRow(kSplitRow));
+  const EncodedPartitionBounds first_bounds{.start_key = KeyBuffer(), .end_key = split_key};
+  const EncodedPartitionBounds second_bounds{.start_key = split_key, .end_key = KeyBuffer()};
+  const auto [first_walk, first_walk_state] = ASSERT_RESULT(WalkedBlocks(first_bounds));
+  const auto num_first_items = ASSERT_RESULT(NumItems(first_bounds));
+  // Fixed, so the full reservoir's pool below can't fill by luck.
+  ThreadLocalRandom().seed(42);
+
+  // More slots than the first tablet has blocks, with a pool that doesn't hold all its positions.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_extra_picks_percent) = 50;
+  const auto num_blocks_for_sample = first_walk.size() + 10;
+  ASSERT_LT(num_blocks_for_sample * 3 / 2 + 1, num_first_items);
+  SampleLog log;
+  auto [first, state] = ASSERT_RESULT(
+      SampleBlocks(num_blocks_for_sample, ByPosition::kFalse, first_bounds, &log));
+  ASSERT_TRUE(log.pool_ran_out);
+  ASSERT_EQ(first, first_walk);
+  ASSERT_EQ(state.num_blocks_processed, first_walk_state.num_blocks_processed);
+
+  // The next tablet still picks by position, and fills the free slots.
+  auto reservoir =
+      ASSERT_RESULT(TabletSampleBlocks(second_bounds, num_blocks_for_sample, &state, &log));
+  ASSERT_TRUE(log.picked);
+  ASSERT_EQ(state.num_blocks_collected, num_blocks_for_sample);
+
+  // The first tablet again, now with a full reservoir and no margin.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_extra_picks_percent) = 0;
+  const auto full = state;
+  reservoir = ASSERT_RESULT(TabletSampleBlocks(first_bounds, num_blocks_for_sample, &state, &log));
+  ASSERT_TRUE(log.pool_ran_out);
+  ASSERT_EQ(state.num_blocks_collected, num_blocks_for_sample);
+  ASSERT_EQ(
+      state.num_blocks_processed,
+      full.num_blocks_processed + first_walk_state.num_blocks_processed);
+  const auto replaced = FilledSlots(reservoir);
+  ASSERT_GT(replaced.size(), 0);
+  ASSERT_EQ(std::adjacent_find(replaced.begin(), replaced.end()), replaced.end());
+  ASSERT_TRUE(
+      std::includes(first_walk.begin(), first_walk.end(), replaced.begin(), replaced.end()));
+}
+
+// A tablet with fewer index entries per position in its pool, margin included, than
+// ysql_docdb_blocks_sampling_min_index_entries_per_pick is walked instead.
+TEST_F(SampleBlockResolverTest, WalksWhenCheaper) {
+  ASSERT_NO_FATALS(WriteHashFiles(4));
+  const auto [walk, walk_state] = ASSERT_RESULT(WalkedBlocks());
+  const auto num_items = ASSERT_RESULT(NumItems());
+
+  // With no earlier tablets, 20 slots and a margin of 100% give a pool of 40, all in the tablet.
+  constexpr size_t kNumBlocks = 20;
+  ASSERT_GT(walk.size(), kNumBlocks);
+  ASSERT_GT(num_items, 150);
+  const auto max_items_per_pick = narrow_cast<uint32_t>(num_items / 40);
+  // The largest setting that picks, then the next, then the same with a pool of 60.
+  for (const auto& [min_items_per_pick, extra_picks_percent, expect_walk] : {
+           std::tuple(max_items_per_pick, 100U, false),
+           std::tuple(max_items_per_pick + 1, 100U, true),
+           std::tuple(max_items_per_pick, 200U, true)}) {
+    SCOPED_TRACE(Format(
+        "min_items_per_pick: $0, extra_picks_percent: $1", min_items_per_pick,
+        extra_picks_percent));
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_min_index_entries_per_pick) =
+        min_items_per_pick;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_extra_picks_percent) =
+        extra_picks_percent;
+    SampleLog log;
+    const auto [some, some_state] =
+        ASSERT_RESULT(SampleBlocks(kNumBlocks, ByPosition(!expect_walk), {}, &log));
+    ASSERT_EQ(log.walk_is_cheaper, expect_walk);
+    ASSERT_EQ(some.size(), kNumBlocks);
+    ASSERT_TRUE(std::includes(walk.begin(), walk.end(), some.begin(), some.end()));
+    if (expect_walk) {
+      ASSERT_EQ(some_state.num_blocks_processed, walk_state.num_blocks_processed);
+    }
+  }
+}
+
+// A tablet's share of the sample follows its blocks, not its positions: the second tablet drops
+// about half its positions, so it should get about half the slots, not about two thirds.
+TEST_F(SampleBlockResolverTest, TabletShareFollowsBlocks) {
+  ASSERT_NO_FATALS(WriteTwoTablets(/* dropping = */ 1));
+  const auto split_key = EncodedHashPartitionKey(HashOfRow(kSplitRow));
+  const EncodedPartitionBounds first_bounds{.start_key = KeyBuffer(), .end_key = split_key};
+  const EncodedPartitionBounds second_bounds{.start_key = split_key, .end_key = KeyBuffer()};
+  const auto num_first_blocks = ASSERT_RESULT(WalkedBlocks(first_bounds)).first.size();
+  const double num_second_blocks = ASSERT_RESULT(WalkedBlocks(second_bounds)).first.size();
+  const double num_second_items = ASSERT_RESULT(NumItems(second_bounds));
+  constexpr size_t kNumBlocks = 20;
+  ASSERT_GT(num_first_blocks, kNumBlocks);
+  ASSERT_GT(num_second_items, num_second_blocks * 3 / 2);
+
+  // A pool four times the sample's size, so dropped positions never make it run out.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_extra_picks_percent) = 300;
+  // Fixed, so the check can't flake, although the tolerance is wide enough for any seed.
+  ThreadLocalRandom().seed(42);
+  // Means over the runs of the second tablet's share, of the uniform share given the count the
+  // first tablet left, and of the share by positions.
+  constexpr int kNumRuns = 100;
+  double share = 0;
+  double expected = 0;
+  double by_positions = 0;
+  for (int run = 0; run != kNumRuns; ++run) {
+    YQLStorageIf::BlocksSamplingState state{.num_blocks_processed = 0, .num_blocks_collected = 0};
+    ASSERT_OK(TabletSampleBlocks(first_bounds, kNumBlocks, &state));
+    ASSERT_EQ(state.num_blocks_collected, kNumBlocks);
+    const double num_earlier_blocks = state.num_blocks_processed;
+    SampleLog log;
+    const auto reservoir =
+        ASSERT_RESULT(TabletSampleBlocks(second_bounds, kNumBlocks, &state, &log));
+    ASSERT_TRUE(log.picked);
+    share += 1.0 * FilledSlots(reservoir).size() / kNumBlocks / kNumRuns;
+    expected += num_second_blocks / (num_earlier_blocks + num_second_blocks) / kNumRuns;
+    by_positions += num_second_items / (num_earlier_blocks + num_second_items) / kNumRuns;
+  }
+  LOG(INFO) << "Second tablet's mean share: " << share << ", expected: " << expected
+            << ", by positions: " << by_positions;
+  // The test tells the two apart.
+  ASSERT_GT(by_positions, expected + 0.1);
+  // A run's share has a standard deviation of about 0.1, so the mean's is about 0.01.
+  ASSERT_NEAR(share, expected, 0.04);
 }
 
 } // namespace yb::docdb

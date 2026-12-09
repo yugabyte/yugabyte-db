@@ -102,7 +102,7 @@ class QLRocksDBStorage : public YQLStorageIf {
     return log_prefix_;
   }
 
-  // GetSampleBlocks() by picking positions. A dropped pick isn't replaced. Leaves `state` alone on
+  // Samples this tablet's blocks by picking random SST index positions. Doesn't change `state` on
   // error, so the caller can fall back to the walk.
   Result<SampleBlocksReservoir> GetSampleBlocksByPosition(
       const rocksdb::ReadOptions& read_options, const KeyBounds& bounds,
