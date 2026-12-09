@@ -20,8 +20,8 @@ export type EditUniverseContextProps = {
   /** True when K8s operator owns this universe and API mutations are blocked. */
   isK8OperatorEditBlocked?: boolean;
   /**
-   * True while providerRegions still holds the previous provider set's regions (the query for
-   * the current set is loading or failed). Regions of a just-added provider aren't there yet.
+   * True while providerRegions still holds the previous provider set's regions because the
+   * query for the current set is loading. Regions of a just-added provider aren't there yet.
    */
   isProviderRegionsStale?: boolean;
 };

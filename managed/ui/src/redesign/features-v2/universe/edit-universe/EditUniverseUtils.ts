@@ -601,8 +601,11 @@ export function useIsUniverseReady() {
 /** Disable mutate CTAs when the universe is busy/paused or owned by the K8s operator. */
 export function useIsUniverseEditActionDisabled() {
   const isUniverseReady = useIsUniverseReady();
-  const { isK8OperatorEditBlocked = false } = useEditUniverseContext();
-  return !isUniverseReady || isK8OperatorEditBlocked;
+  const { isK8OperatorEditBlocked = false, isProviderRegionsStale = false } =
+    useEditUniverseContext();
+  // While the regions of a just-changed provider set load, Edit Placement would open with the
+  // old set's regions.
+  return !isUniverseReady || isK8OperatorEditBlocked || isProviderRegionsStale;
 }
 
 export function useK8OperatorEditBlockedTooltip(): string {

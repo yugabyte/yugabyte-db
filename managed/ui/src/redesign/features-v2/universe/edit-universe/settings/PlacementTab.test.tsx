@@ -144,7 +144,7 @@ vi.mock('@app/redesign/assets/delete2.svg', () => ({ default: () => null }));
 
 const noopStore = createStore(() => ({}));
 
-function renderPlacementTab(universeData: Universe) {
+function renderPlacementTab(universeData: Universe, isProviderRegionsStale = false) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } }
   });
@@ -158,7 +158,8 @@ function renderPlacementTab(universeData: Universe) {
                 value={{
                   activeTab: EditUniverseTabs.PLACEMENT,
                   universeData,
-                  providerRegions: makeProviderRegions()
+                  providerRegions: makeProviderRegions(),
+                  isProviderRegionsStale
                 }}
               >
                 <PlacementTab />
@@ -237,6 +238,17 @@ describe('PlacementTab', () => {
     renderPlacementTab(makeSingleGeoPartitionUniverse());
     expect(screen.queryByTestId('addGeoPartition')).not.toBeInTheDocument();
     expect(screen.getAllByTestId('edit-placement-edit-button')).toHaveLength(1);
+  });
+
+  it('disables Edit Placement actions while provider regions are still the previous set', async () => {
+    const user = userEvent.setup();
+    renderPlacementTab(makeSingleGeoPartitionUniverse(), true);
+    await user.click(screen.getByTestId('edit-placement-edit-button'));
+    const menu = await screen.findByRole('menu');
+    expect(menu.querySelector('[data-test-id="edit-placement-auto-balance"]')).toHaveAttribute(
+      'aria-disabled',
+      'true'
+    );
   });
 
   it('submits single primary geo partition placement edits through partitions_spec', async () => {

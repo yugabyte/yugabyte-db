@@ -1,4 +1,4 @@
-import { FC, useEffect, useMemo } from 'react';
+import { FC, useEffect, useMemo, useRef } from 'react';
 import { useQuery } from 'react-query';
 import { useTranslation } from 'react-i18next';
 import { browserHistory, withRouter, WithRouterProps } from 'react-router';
@@ -8,9 +8,11 @@ import { mui, YBTab, YBTabs } from '@yugabyte-ui-library/core';
 import { DEFAULT_RUNTIME_GLOBAL_SCOPE } from '@app/actions/customers';
 import { YBLoadingCircleIcon } from '@app/components/common/indicators';
 import { api, runtimeConfigQueryKey } from '@app/redesign/helpers/api';
+import { Region } from '@app/redesign/helpers/dtos';
 import { isK8OperatorApiBlocked } from '@app/redesign/helpers/k8OperatorResourceUtils';
 import { useGetUniverse } from '@app/v2/api/universe/universe';
 import { ClusterSpecClusterType } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
+import { useYBToast } from '../create-universe/helpers/ToastUtils';
 import { getClusterByType, getClusterProviderUuids } from './EditUniverseUtils';
 import {
   EditUniverseContext,
@@ -79,9 +81,10 @@ const EditUniverseComponent: FC<EditUniverseProps & WithRouterProps> = ({
   const providerUUIDsKey = providerUUIDs.join(',');
 
   const {
-    data: providerRegions,
+    data: fetchedProviderRegions,
     isLoading: isProviderLoading,
-    isPreviousData: isProviderRegionsStale
+    isPreviousData: isProviderRegionsStale,
+    isError: isProviderRegionsError
   } = useQuery(
     [universeUUID, 'providerRegions', providerUUIDsKey],
     () =>
@@ -95,6 +98,29 @@ const EditUniverseComponent: FC<EditUniverseProps & WithRouterProps> = ({
       keepPreviousData: true
     }
   );
+
+  // keepPreviousData drops the old data once the new key's fetch fails, which would put the
+  // page back on the spinner for good. Keep the last regions that loaded instead and report
+  // the failure.
+  const lastLoadedRegions = useRef<{ universeUUID: string; regions: Region[] }>();
+  if (fetchedProviderRegions) {
+    lastLoadedRegions.current = { universeUUID, regions: fetchedProviderRegions };
+  }
+  const providerRegions =
+    fetchedProviderRegions ??
+    (lastLoadedRegions.current?.universeUUID === universeUUID
+      ? lastLoadedRegions.current.regions
+      : undefined);
+  const toast = useYBToast();
+  useEffect(() => {
+    if (isProviderRegionsError && providerRegions) {
+      toast.error(
+        t('providerRegionsLoadFailed', { keyPrefix: 'editUniverse.placement.infraProvider' })
+      );
+    }
+    // Report each failure once, not on every render that still has the stale regions.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isProviderRegionsError]);
 
   const { data: runtimeConfigs } = useQuery(runtimeConfigQueryKey.globalScope(), () =>
     api.fetchRuntimeConfigs(DEFAULT_RUNTIME_GLOBAL_SCOPE)

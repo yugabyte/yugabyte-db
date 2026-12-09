@@ -5034,7 +5034,8 @@
           "addedBannerMany": "<b>New providers added.</b> <a>Add regions</a> with these providers. For read replicas or geo partition, use <b>Advanced Placement Options</b>.",
           "providerAdded": "New provider added.",
           "providerRemoved": "Provider removed.",
-          "providerAddPending": "Provider change submitted. It will show here once the task finishes.",
+          "providerAddPending": "Provider change submitted. Refresh the page once the task finishes to see it.",
+          "providerRegionsLoadFailed": "Couldn't load regions for this universe's providers. Refresh the page to try again.",
           "removeNotReady": "Removing a provider isn't supported yet: the API is not ready.",
           "addModal": {
             "title": "Add Infrastructure Provider",
