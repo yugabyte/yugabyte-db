@@ -11,12 +11,11 @@
 package com.yugabyte.yw.commissioner.tasks.subtasks;
 
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
-import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.forms.UniverseTaskParams;
-import com.yugabyte.yw.models.NodeInstance;
+import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.time.Duration;
@@ -25,10 +24,10 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.CancellationException;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
@@ -94,40 +93,47 @@ public class RemoveTabletServers extends UniverseTaskBase {
     Duration timeout =
         confGetter.getConfForScope(universe, UniverseConfKeys.ybEditRemoveDeadTserversTimeout);
     long deadline = System.currentTimeMillis() + timeout.toMillis();
-    AtomicReference<String> lastError = new AtomicReference<>();
+    // The last error per node, for the give-up warning.
+    Map<String, String> lastErrors = new HashMap<>();
     try (YBClientApi client = ybService.getUniverseClient(universe)) {
       while (true) {
         try {
           List<ServerInfo> servers = client.listTabletServers().getTabletServersList();
           pendingIps
               .entrySet()
-              .removeIf(e -> tryRemove(client, e.getKey(), e.getValue(), servers, lastError));
+              .removeIf(e -> tryRemove(client, e.getKey(), e.getValue(), servers, lastErrors));
         } catch (CancellationException e) {
           throw e;
         } catch (Exception e) {
-          lastError.set(e.getMessage());
+          pendingIps.keySet().forEach(nodeName -> lastErrors.put(nodeName, e.getMessage()));
           log.debug("Failed to list tservers on the master, retrying: {}", e.getMessage());
         }
         if (pendingIps.isEmpty()) {
           return;
         }
         if (System.currentTimeMillis() >= deadline) {
-          String error = lastError.get();
-          if (error != null && error.contains(LIVE_REFUSAL)) {
+          Map<String, String> liveErrors = new TreeMap<>();
+          Map<String, String> deadErrors = new TreeMap<>();
+          for (String nodeName : pendingIps.keySet()) {
+            String error = lastErrors.getOrDefault(nodeName, "");
+            (error.contains(LIVE_REFUSAL) ? liveErrors : deadErrors).put(nodeName, error);
+          }
+          if (!liveErrors.isEmpty()) {
             log.warn(
                 "Gave up removing the tservers of nodes {} from the master after {}; the master"
                     + " still sees a tserver on them as live, so its process may still be"
-                    + " running. Last error: {}",
-                pendingIps.keySet(),
+                    + " running. Last errors: {}",
+                liveErrors.keySet(),
                 timeout,
-                error);
-          } else {
+                liveErrors);
+          }
+          if (!deadErrors.isEmpty()) {
             log.warn(
                 "Gave up removing the tservers of nodes {} from the master after {}; they stay"
-                    + " registered as dead. Last error: {}",
-                pendingIps.keySet(),
+                    + " registered as dead. Last errors: {}",
+                deadErrors.keySet(),
                 timeout,
-                error);
+                deadErrors);
           }
           return;
         }
@@ -157,10 +163,11 @@ public class RemoveTabletServers extends UniverseTaskBase {
             .filter(n -> !removedNames.contains(n.getNodeName()))
             .flatMap(n -> Util.getNodeIps(n).stream())
             .collect(Collectors.toSet());
+    Function<NodeDetails, Provider> providerGetter = Util.getProviderGetter(universe);
     Map<String, Set<String>> nodeIps = new HashMap<>();
     for (NodeDetails node : taskParams().nodes) {
       try {
-        if (isDecommissionedOnPrem(universe, node)) {
+        if (ModifyBlackList.isDecommissionedOnPrem(providerGetter, node)) {
           log.info("Skipping node {}: its on-prem instance is decommissioned", node.getNodeName());
           continue;
         }
@@ -186,15 +193,6 @@ public class RemoveTabletServers extends UniverseTaskBase {
     return nodeIps;
   }
 
-  private boolean isDecommissionedOnPrem(Universe universe, NodeDetails node) {
-    if (Util.getProviderGetter(universe).apply(node).getCloudCode() != Common.CloudType.onprem) {
-      return false;
-    }
-    Optional<NodeInstance> instance = NodeInstance.maybeGet(node.getNodeUuid());
-    return instance.isPresent()
-        && instance.get().getState().equals(NodeInstance.State.DECOMMISSIONED);
-  }
-
   /**
    * Tries to remove every registry entry that registered one of the node's IPs, as a broadcast or
    * private RPC address. An IP reused from an earlier tserver can match more than one entry.
@@ -208,7 +206,7 @@ public class RemoveTabletServers extends UniverseTaskBase {
       String nodeName,
       Set<String> ips,
       List<ServerInfo> servers,
-      AtomicReference<String> lastError) {
+      Map<String, String> lastErrors) {
     Set<String> uuids =
         servers.stream()
             .filter(s -> s.getRegisteredHosts().stream().anyMatch(ips::contains))
@@ -220,7 +218,7 @@ public class RemoveTabletServers extends UniverseTaskBase {
       try {
         refusal = removeTabletServer(client, uuid);
       } catch (Exception e) {
-        lastError.set(e.getMessage());
+        lastErrors.put(nodeName, e.getMessage());
         log.debug(
             "Failed to remove tserver {} of node {}, retrying: {}", uuid, nodeName, e.getMessage());
         done = false;
@@ -229,7 +227,7 @@ public class RemoveTabletServers extends UniverseTaskBase {
       if (refusal == null) {
         log.info("Removed tserver {} of node {} from the master", uuid, nodeName);
       } else if (RETRYABLE_REFUSALS.stream().anyMatch(refusal::contains)) {
-        lastError.set(refusal);
+        lastErrors.put(nodeName, refusal);
         log.debug(
             "Master refused to remove tserver {} of node {} yet: {}", uuid, nodeName, refusal);
         done = false;

@@ -89,6 +89,7 @@ public class WaitForTServerHeartBeats extends AbstractTaskBase {
       while (true) {
         try {
           ListTabletServersResponse response = client.listTabletServers();
+          lastError = null;
           if (byAddress) {
             Set<String> registeredHosts =
                 response.getTabletServersList().stream()
