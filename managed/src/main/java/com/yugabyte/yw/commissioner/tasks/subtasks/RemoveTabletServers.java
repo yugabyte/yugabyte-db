@@ -24,6 +24,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CancellationException;
@@ -115,7 +116,7 @@ public class RemoveTabletServers extends UniverseTaskBase {
           Map<String, String> liveErrors = new TreeMap<>();
           Map<String, String> deadErrors = new TreeMap<>();
           for (String nodeName : pendingIps.keySet()) {
-            String error = lastErrors.getOrDefault(nodeName, "");
+            String error = Objects.toString(lastErrors.get(nodeName), "");
             (error.contains(LIVE_REFUSAL) ? liveErrors : deadErrors).put(nodeName, error);
           }
           if (!liveErrors.isEmpty()) {
