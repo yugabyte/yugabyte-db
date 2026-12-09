@@ -15,6 +15,7 @@ import com.yugabyte.yw.common.NodeAgentManager.CopyType;
 import com.yugabyte.yw.common.NodeAgentManager.InstallerFiles;
 import com.yugabyte.yw.common.PlatformExecutorFactory;
 import com.yugabyte.yw.common.PlatformScheduler;
+import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.SwamperHelper;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
@@ -37,6 +38,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
@@ -69,6 +71,7 @@ public class NodeAgentPoller {
   private static final String DEAD_POLLER_POOL_NAME = "node_agent.dead_node_poller";
   private static final String UPGRADER_POOL_NAME = "node_agent.upgrader";
   private static final int MAX_FAILED_CONN_COUNT = 10;
+  private static final String NODE_AGENT_SERVICE = "yb-node-agent.service";
 
   private static final String NODE_AGENT_VERSION_MISMATCH_NAME = "ybp_nodeagent_version_mismatch";
   private static final Gauge NODE_AGENT_VERSION_MISMATCH_GAUGE =
@@ -99,19 +102,6 @@ public class NodeAgentPoller {
       Gauge.builder()
           .name(NODE_AGENT_ROOT_NODE_EXPORTER_NAME)
           .help("Does the node run node_exporter from the root-level systemd unit")
-          .labelNames(
-              KnownAlertLabels.CUSTOMER_UUID.labelName(),
-              KnownAlertLabels.NODE_AGENT_UUID.labelName(),
-              KnownAlertLabels.NODE_ADDRESS.labelName(),
-              KnownAlertLabels.NODE_NAME.labelName())
-          .register(PrometheusRegistry.defaultRegistry);
-
-  private static final String NODE_AGENT_DUPLICATE_SERVER_UNIT_NAME =
-      "ybp_nodeagent_duplicate_server_unit";
-  private static final Gauge NODE_AGENT_DUPLICATE_SERVER_UNIT_GAUGE =
-      Gauge.builder()
-          .name(NODE_AGENT_DUPLICATE_SERVER_UNIT_NAME)
-          .help("Does a system-level yb-node-agent unit run next to the user-level one")
           .labelNames(
               KnownAlertLabels.CUSTOMER_UUID.labelName(),
               KnownAlertLabels.NODE_AGENT_UUID.labelName(),
@@ -361,23 +351,10 @@ public class NodeAgentPoller {
               String.format("%s:%s", nodeAgent.getIp(), nodeAgent.getPort()),
               nodeAgent.getName())
           .set(response.getServerInfo().getRootNodeExporterUnit() ? 1 : 0);
-      NODE_AGENT_DUPLICATE_SERVER_UNIT_GAUGE
-          .labelValues(
-              nodeAgent.getCustomerUuid().toString(),
-              nodeAgent.getUuid().toString(),
-              String.format("%s:%s", nodeAgent.getIp(), nodeAgent.getPort()),
-              nodeAgent.getName())
-          .set(response.getServerInfo().getDuplicateServerUnit() ? 1 : 0);
       boolean wasDead = !isNodeAgentAlive();
       lastFailedCount = 0;
       if (wasDead) {
         // Return to schedule on the live executor.
-        return;
-      }
-      if (response.getServerInfo().getDuplicateServerUnit()
-          && (nodeAgent.getState() == State.UPGRADE
-              || (nodeAgent.getState() == State.READY && maybeGetDeployType(nodeAgent) != null))) {
-        log.error(upgradeBlockedMessage(nodeAgent));
         return;
       }
       switch (nodeAgent.getState()) {
@@ -446,6 +423,10 @@ public class NodeAgentPoller {
       }
       nodeAgent.refresh();
       checkState(nodeAgent.isActive(), "Invalid state for node agent " + nodeAgent);
+      if (nodeAgent.getState() != State.UPGRADED) {
+        // Before new certs are generated. An UPGRADED agent must still be finalized.
+        checkNoDuplicateServerUnit(nodeAgent);
+      }
       if (nodeAgent.getState() == State.READY) {
         nodeAgent.saveState(State.UPGRADE);
       }
@@ -491,6 +472,66 @@ public class NodeAgentPoller {
           replicationManagerProvider.get().coalesceOneOffSync();
         }
       }
+    }
+  }
+
+  /**
+   * Fails if both the system-level and the user-level yb-node-agent units start a server on the
+   * node. The second server can write its stale config back over the upgrade and serve the old cert
+   * (PLAT-24106). This runs through executeCommand, which every node agent version supports, so it
+   * also covers agents older than the server lock. If the check cannot run, e.g. without systemd,
+   * the upgrade goes on.
+   */
+  private void checkNoDuplicateServerUnit(NodeAgent nodeAgent) {
+    // A system-level unit can run as root, so the user-level unit is looked up in the home of the
+    // user that owns the node agent home, passed as $1.
+    String script =
+        "systemctl show "
+            + NODE_AGENT_SERVICE
+            + " -p LoadState -p UnitFileState -p ActiveState"
+            + " && home=$(getent passwd \"$(stat -c %u \"$1\")\" | cut -d: -f6)"
+            + " && if ls \"$home\"/.config/systemd/user/*.wants/"
+            + NODE_AGENT_SERVICE
+            + " >/dev/null 2>&1; then echo UserUnitEnabled=yes; fi";
+    ShellResponse response;
+    try {
+      response =
+          nodeAgentClient.executeCommand(
+              nodeAgent, ImmutableList.of("bash", "-c", script, "bash", nodeAgent.getHome()));
+    } catch (RuntimeException e) {
+      log.warn(
+          "Unable to check for duplicate units of node agent {} - {}", nodeAgent, e.getMessage());
+      return;
+    }
+    if (response.code != 0) {
+      log.warn(
+          "Unable to check for duplicate units of node agent {} - {}", nodeAgent, response.message);
+      return;
+    }
+    Map<String, String> values = new HashMap<>();
+    for (String line : StringUtils.split(StringUtils.defaultString(response.message), '\n')) {
+      String[] parts = StringUtils.split(line.trim(), "=", 2);
+      if (parts.length == 2) {
+        values.put(parts[0], parts[1]);
+      }
+    }
+    String activeState = values.getOrDefault("ActiveState", "");
+    boolean systemUnitStarts =
+        "loaded".equals(values.get("LoadState"))
+            && (values.getOrDefault("UnitFileState", "").startsWith("enabled")
+                || !(activeState.isEmpty()
+                    || activeState.equals("inactive")
+                    || activeState.equals("failed")));
+    if (systemUnitStarts && "yes".equals(values.get("UserUnitEnabled"))) {
+      String message =
+          String.format(
+              "Cannot upgrade node agent %s because both the system-level and the user-level %s"
+                  + " units start a server on the node. Disable and remove the system-level unit"
+                  + " to allow the upgrade.",
+              nodeAgent, NODE_AGENT_SERVICE);
+      // The poller does not read the result of its upgrade, so log it too.
+      log.error(message);
+      throw new IllegalStateException(message);
     }
   }
 
@@ -547,19 +588,6 @@ public class NodeAgentPoller {
     NODE_AGENT_SERVER_CERT_EXPIRING_GAUGE.removeIf(matches);
     NODE_AGENT_CONNECTION_GAUGE.removeIf(matches);
     NODE_AGENT_ROOT_NODE_EXPORTER_GAUGE.removeIf(matches);
-    NODE_AGENT_DUPLICATE_SERVER_UNIT_GAUGE.removeIf(matches);
-  }
-
-  /**
-   * Says why an upgrade does not start on a node where a second node agent server runs. It would
-   * undo the upgrade (PLAT-24106), so every upgrade path checks this before it saves the UPGRADE
-   * state or generates new certs. An UPGRADED agent is past that point and must still be finalized.
-   */
-  private static String upgradeBlockedMessage(NodeAgent nodeAgent) {
-    return String.format(
-        "Cannot upgrade node agent %s because a system-level yb-node-agent unit also runs on the"
-            + " node. Disable and remove that unit to allow the upgrade.",
-        nodeAgent);
   }
 
   @VisibleForTesting
@@ -758,16 +786,9 @@ public class NodeAgentPoller {
       return false;
     }
     log.info("Node agent {} needs an upgrade", nodeAgent);
-    PingResponse response;
     try {
-      response = nodeAgentClient.waitForServerReady(nodeAgent, Duration.ofSeconds(2));
+      nodeAgentClient.waitForServerReady(nodeAgent, Duration.ofSeconds(2));
     } catch (RuntimeException e) {
-      return false;
-    }
-    if (response.getServerInfo().getDuplicateServerUnit()
-        && nodeAgent.getState() != State.UPGRADED) {
-      log.error(upgradeBlockedMessage(nodeAgent));
-      // Go on with the current version, as when the node agent is not ready.
       return false;
     }
     return upgradeNodeAgent(
@@ -816,13 +837,6 @@ public class NodeAgentPoller {
         if (deployContext == null) {
           log.info("Node agent {} does not need an upgrade", nodeAgent);
           return false;
-        }
-        if (nodeAgent.getState() != State.UPGRADED
-            && nodeAgentClient
-                .waitForServerReady(nodeAgent, Duration.ofSeconds(2))
-                .getServerInfo()
-                .getDuplicateServerUnit()) {
-          throw new IllegalStateException(upgradeBlockedMessage(nodeAgent));
         }
         log.info("Starting explicit upgrade on node agent {}", nodeAgent);
         pollerTask.upgradeNodeAgentLocked(nodeAgent, deployContext);

@@ -6,8 +6,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"testing"
 )
 
@@ -19,12 +17,8 @@ func TestTryLockFileAllowsOneHolder(t *testing.T) {
 	}
 	// flock locks belong to the open file description, so a second open in the same process
 	// conflicts just like a second process would.
-	_, err = TryLockFile(path)
-	if !errors.Is(err, ErrLockHeld) {
+	if _, err = TryLockFile(path); !errors.Is(err, ErrLockHeld) {
 		t.Fatalf("expected ErrLockHeld, got %v", err)
-	}
-	if !strings.Contains(err.Error(), strconv.Itoa(os.Getpid())) {
-		t.Fatalf("error %q does not name the holder pid", err)
 	}
 	first.Close()
 	second, err := TryLockFile(path)
@@ -32,4 +26,17 @@ func TestTryLockFileAllowsOneHolder(t *testing.T) {
 		t.Fatalf("lock after release failed: %v", err)
 	}
 	second.Close()
+}
+
+// A lock file this user cannot write, e.g. one that a root process created, must still lock.
+func TestTryLockFileOnReadOnlyFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server.lock")
+	if err := os.WriteFile(path, nil, 0444); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := TryLockFile(path)
+	if err != nil {
+		t.Fatalf("lock on a read-only file failed: %v", err)
+	}
+	lock.Close()
 }

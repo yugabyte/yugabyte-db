@@ -51,9 +51,9 @@ func acquireServerLock() bool {
 		util.FileLogger().Fatalf(Context(), "Error locking %s - %s", lockPath, err.Error())
 	}
 	util.FileLogger().Warnf(Context(),
-		"Another node agent server is running for %s (%s). Waiting for it to stop. "+
+		"Another node agent server is running for %s. Waiting for it to stop. "+
 			"Remove duplicate yb-node-agent systemd units.",
-		util.MustGetHomeDirectory(), err.Error())
+		util.MustGetHomeDirectory())
 	ticker := time.NewTicker(serverStartRetryIntervalSec * time.Second)
 	defer ticker.Stop()
 	for {
@@ -116,7 +116,6 @@ loop:
 			return
 		}
 	}
-	monitorDuplicateServerUnits(Context())
 	addr := fmt.Sprintf("%s:%s", host, port)
 	serverConfig := &RPCServerConfig{
 		Address:           addr,

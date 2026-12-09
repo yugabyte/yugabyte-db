@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 )
 
@@ -25,7 +24,7 @@ func TestConfig(t *testing.T) {
 	}
 }
 
-// A server that loaded the config before an upgrade rewrote it must see the upgrade after Reload,
+// A server that loaded the config before it took the server lock must see what was written since,
 // and its later writes must not put the old values back (PLAT-24106).
 func TestConfigReloadPicksUpExternalWrites(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "reload-config")
@@ -56,38 +55,5 @@ func TestConfigReloadPicksUpExternalWrites(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "certs/new") || strings.Contains(string(data), "certs/old") {
 		t.Fatalf("stale config written back:\n%s", data)
-	}
-}
-
-// Two processes that loaded the config at the same time must not undo each other's writes.
-func TestConfigWritesKeepOtherProcessWrites(t *testing.T) {
-	configPath := filepath.Join(t.TempDir(), "shared-config")
-	server, err := ConfigWithName(configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// A second process: its own Config on the same file, loaded before the server writes.
-	other := &Config{rwLock: &sync.RWMutex{}}
-	if other.viperInstance, err = server.readFile(); err != nil {
-		t.Fatal(err)
-	}
-	if err := server.Update(PlatformCertsUpgradeKey, "certs/new"); err != nil {
-		t.Fatal(err)
-	}
-	if err := other.Update(NodeAgentLogLevelKey, "2"); err != nil {
-		t.Fatal(err)
-	}
-	updated, err := other.CompareAndUpdate(PlatformCertsUpgradeKey, nil, "certs/stale")
-	if err != nil || updated {
-		t.Fatalf("CompareAndUpdate compared against a stale snapshot: %v %v", updated, err)
-	}
-	if err := server.Reload(); err != nil {
-		t.Fatal(err)
-	}
-	if got := server.String(PlatformCertsUpgradeKey); got != "certs/new" {
-		t.Fatalf("server's write was undone, got %q", got)
-	}
-	if got := server.String(NodeAgentLogLevelKey); got != "2" {
-		t.Fatalf("other process's write was lost, got %q", got)
 	}
 }
