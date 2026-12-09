@@ -40,7 +40,7 @@ class MasterClientServiceImpl : public MasterServiceBase, public MasterClientIf 
   void GetTabletLocations(const GetTabletLocationsRequestPB* req,
                           GetTabletLocationsResponsePB* resp,
                           rpc::RpcContext rpc) override {
-    SCOPED_LEADER_SHARED_LOCK(l, server_->catalog_manager_impl());
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, server_->catalog_manager_impl());
     if (!l.CheckIsInitializedAndIsLeaderOrRespond(resp, &rpc)) {
       return;
     }

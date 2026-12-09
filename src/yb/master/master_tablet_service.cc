@@ -371,7 +371,7 @@ Result<tserver::GetYSQLLeaseInfoResponsePB> MasterTabletServiceImpl::GetYSQLLeas
 void MasterTabletServiceImpl::Read(const tserver::ReadRequestMsg* req,
                                     tserver::ReadResponseMsg* resp,
                                     rpc::RpcContext context) {
-  SCOPED_LEADER_SHARED_LOCK(l, master_->catalog_manager_impl());
+  SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, master_->catalog_manager_impl());
   if (!l.CheckIsInitializedAndIsLeaderOrRespondTServer(resp, &context)) {
     return;
   }
@@ -382,7 +382,7 @@ void MasterTabletServiceImpl::Read(const tserver::ReadRequestMsg* req,
 void MasterTabletServiceImpl::Write(const tserver::WriteRequestMsg* req,
                                     tserver::WriteResponseMsg* resp,
                                     rpc::RpcContext context) {
-  SCOPED_LEADER_SHARED_LOCK(l, master_->catalog_manager_impl());
+  SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, master_->catalog_manager_impl());
   if (!l.CheckIsInitializedAndIsLeaderOrRespondTServer(resp, &context)) {
     return;
   }
@@ -491,7 +491,7 @@ void MasterTabletServiceImpl::IsTabletServerReady(
     const tserver::IsTabletServerReadyRequestPB* req,
     tserver::IsTabletServerReadyResponsePB* resp,
     rpc::RpcContext context) {
-  SCOPED_LEADER_SHARED_LOCK(l, master_->catalog_manager_impl());
+  SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, master_->catalog_manager_impl());
   int total_tablets = NUM_TABLETS_SYS_CATALOG;
   resp->set_total_tablets(total_tablets);
   resp->set_num_tablets_not_running(total_tablets);

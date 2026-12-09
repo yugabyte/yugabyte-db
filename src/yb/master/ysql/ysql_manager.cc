@@ -493,19 +493,15 @@ void YsqlManager::RefreshTablespaceInfoPeriodically() {
     return;
   }
 
-  LeaderEpoch epoch;
-  {
-    SCOPED_LEADER_SHARED_LOCK(l, &catalog_manager_);
-    if (!l.IsInitializedAndIsLeader()) {
-      LOG(INFO) << "No longer the leader, so cancelling tablespace info task";
-      tablespace_bg_task_running_ = false;
-      return;
-    }
-    epoch = l.epoch();
+  auto epoch = catalog_manager_.CheckIsLeaderAndGetEpoch();
+  if (!epoch.ok()) {
+    LOG(INFO) << "No longer the leader, so cancelling tablespace info task: " << epoch.status();
+    tablespace_bg_task_running_ = false;
+    return;
   }
 
   // Refresh the tablespace info in memory.
-  Status s = catalog_manager_.DoRefreshTablespaceInfo(epoch);
+  Status s = catalog_manager_.DoRefreshTablespaceInfo(*epoch);
   if (!s.IsOk()) {
     LOG(WARNING) << "Tablespace refresh task failed with error " << s.ToString();
   }
@@ -573,14 +569,11 @@ std::optional<std::chrono::milliseconds> YsqlManager::RefreshPgCatalogVersionCac
     return std::nullopt;
   }
 
-  {
-    SCOPED_LEADER_SHARED_LOCK(l, &catalog_manager_);
-    if (!l.IsInitializedAndIsLeader()) {
-      VLOG(2) << "No longer the leader, stopping catalog versions task";
-      pg_catalog_versions_bg_task_running_ = false;
-      catalog_manager_.pg_catalog_versions_cache().Reset();
-      return std::nullopt;
-    }
+  if (!catalog_manager_.CheckIsLeaderAndGetEpoch().ok()) {
+    VLOG(2) << "No longer the leader, stopping catalog versions task";
+    pg_catalog_versions_bg_task_running_ = false;
+    catalog_manager_.pg_catalog_versions_cache().Reset();
+    return std::nullopt;
   }
 
   bool ok;
@@ -731,19 +724,15 @@ void YsqlManager::RetriggerDdlPostProcessingFailedVerificationPeriodically() {
     return;
   }
 
-  LeaderEpoch epoch;
-  {
-    SCOPED_LEADER_SHARED_LOCK(l, &catalog_manager_);
-    if (!l.IsInitializedAndIsLeader()) {
-      LOG(INFO) << "No longer the leader, cancelling DDL post-processing failed verification "
-                << "retrigger task";
-      ddl_post_processing_failed_verification_retrigger_running_ = false;
-      return;
-    }
-    epoch = l.epoch();
+  auto epoch = catalog_manager_.CheckIsLeaderAndGetEpoch();
+  if (!epoch.ok()) {
+    LOG(INFO) << "No longer the leader, cancelling DDL post-processing failed verification "
+              << "retrigger task: " << epoch.status();
+    ddl_post_processing_failed_verification_retrigger_running_ = false;
+    return;
   }
 
-  catalog_manager_.TriggerDdlVerificationForPostProcessingFailedTxns(epoch);
+  catalog_manager_.TriggerDdlVerificationForPostProcessingFailedTxns(*epoch);
 
   ScheduleDdlPostProcessingFailedVerificationRetriggerTask();
 }

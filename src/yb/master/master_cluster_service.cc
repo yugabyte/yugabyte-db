@@ -61,7 +61,7 @@ class MasterClusterServiceImpl : public MasterServiceBase, public MasterClusterI
   void ListTabletServers(const ListTabletServersRequestPB* req,
                          ListTabletServersResponsePB* resp,
                          rpc::RpcContext rpc) override {
-    SCOPED_LEADER_SHARED_LOCK(l, server_->catalog_manager_impl());
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, server_->catalog_manager_impl());
     resp->set_master_uuid(server_->permanent_uuid());
     if (!l.CheckIsInitializedAndIsLeaderOrRespond(resp, &rpc)) {
       return;
@@ -176,7 +176,7 @@ class MasterClusterServiceImpl : public MasterServiceBase, public MasterClusterI
   void ListLiveTabletServers(const ListLiveTabletServersRequestPB* req,
                              ListLiveTabletServersResponsePB* resp,
                              rpc::RpcContext rpc) override {
-    SCOPED_LEADER_SHARED_LOCK(l, server_->catalog_manager_impl());
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, server_->catalog_manager_impl());
     if (!l.CheckIsInitializedAndIsLeaderOrRespond(resp, &rpc)) {
       return;
     }
@@ -232,7 +232,7 @@ class MasterClusterServiceImpl : public MasterServiceBase, public MasterClusterI
       rpc::RpcContext rpc) override {
     if (FLAGS_master_list_raft_peers_check_is_leader) {
       // check if the master is leader and return NOT_THE_LEADER if not
-      SCOPED_LEADER_SHARED_LOCK(l, server_->catalog_manager_impl());
+      SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, server_->catalog_manager_impl());
       if (!l.CheckIsInitializedAndIsLeaderOrRespond(resp, &rpc)) {
         return;
       }
@@ -257,7 +257,7 @@ class MasterClusterServiceImpl : public MasterServiceBase, public MasterClusterI
       std::this_thread::sleep_for(20s);
     }
     resp->mutable_instance_id()->CopyFrom(server_->instance_pb());
-    SCOPED_LEADER_SHARED_LOCK(l, server_->catalog_manager_impl());
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, server_->catalog_manager_impl());
     if (!l.CheckIsInitializedOrRespond(resp, &rpc)) {
       return;
     }
@@ -280,7 +280,7 @@ class MasterClusterServiceImpl : public MasterServiceBase, public MasterClusterI
   void IsMasterLeaderServiceReady(
       const IsMasterLeaderReadyRequestPB* req, IsMasterLeaderReadyResponsePB* resp,
       rpc::RpcContext rpc) override {
-    SCOPED_LEADER_SHARED_LOCK(l, server_->catalog_manager_impl());
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, server_->catalog_manager_impl());
     if (!l.CheckIsInitializedAndIsLeaderOrRespond(resp, &rpc)) {
       return;
     }
@@ -292,7 +292,7 @@ class MasterClusterServiceImpl : public MasterServiceBase, public MasterClusterI
       const DumpMasterStateRequestPB* req,
       DumpMasterStateResponsePB* resp,
       rpc::RpcContext rpc) override {
-    SCOPED_LEADER_SHARED_LOCK(l, server_->catalog_manager_impl());
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, server_->catalog_manager_impl());
     if (!l.CheckIsInitializedOrRespond(resp, &rpc)) {
       return;
     }
@@ -367,7 +367,7 @@ class MasterClusterServiceImpl : public MasterServiceBase, public MasterClusterI
   void RemovedMasterUpdate(const RemovedMasterUpdateRequestPB* req,
                            RemovedMasterUpdateResponsePB* resp,
                            rpc::RpcContext rpc) override {
-    SCOPED_LEADER_SHARED_LOCK(l, server_->catalog_manager_impl());
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, server_->catalog_manager_impl());
     if (!l.CheckIsInitializedOrRespond(resp, &rpc)) {
       return;
     }

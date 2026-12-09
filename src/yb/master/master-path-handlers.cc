@@ -387,7 +387,7 @@ void MasterPathHandlers::CallIfLeaderOrPrintRedirect(
   string redirect;
   // Lock the CatalogManager in a self-contained block, to prevent double-locking on callbacks.
   {
-    SCOPED_LEADER_SHARED_LOCK(l, master_->catalog_manager_impl());
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, master_->catalog_manager_impl());
 
     // If we are not the master leader, redirect the URL.
     if (!l.IsInitializedAndIsLeader() && PREDICT_TRUE(FLAGS_TEST_master_ui_redirect_to_leader)) {
@@ -3084,7 +3084,7 @@ void MasterPathHandlers::RootHandler(const Webserver::WebRequest& req,
   std::stringstream* output = &resp->output;
   // First check if we are the master leader. If not, make a curl call to the master leader and
   // return that as the UI payload.
-  SCOPED_LEADER_SHARED_LOCK(l, master_->catalog_manager_impl());
+  SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, master_->catalog_manager_impl());
   if (!l.IsInitializedAndIsLeader()) {
     // We are not the leader master, retrieve the response from the leader master.
     RedirectToLeader(req, resp);
@@ -3512,20 +3512,14 @@ void MasterPathHandlers::HandleCheckIfLeader(const Webserver::WebRequest& req,
   std::stringstream *output = &resp->output;
   JsonWriter jw(output, JsonWriter::COMPACT);
   jw.StartObject();
-  {
-    SCOPED_LEADER_SHARED_LOCK(l, master_->catalog_manager_impl());
-
-    // If we are not the master leader.
-    if (!l.IsInitializedAndIsLeader()) {
-      resp->code = 503;
-      return;
-    }
-
-    jw.String("STATUS");
-    jw.String(Status().CodeAsString());
-    jw.EndObject();
+  if (!master_->catalog_manager_impl()->CheckIsLeaderAndGetEpoch().ok()) {
+    resp->code = 503;
     return;
   }
+
+  jw.String("STATUS");
+  jw.String(Status().CodeAsString());
+  jw.EndObject();
 }
 
 void MasterPathHandlers::HandleGetMastersStatus(const Webserver::WebRequest& req,
