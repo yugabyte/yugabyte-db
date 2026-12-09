@@ -671,12 +671,12 @@ RESET plan_cache_mode;
 DROP TABLE xint_i2, xint_i4, xint_i8, xint_ref, xint_bk;
 
 -- Values of the column's type that are equal but not identical (GH#40556).
--- The value must be identical to every stored value it equals, or the bucket
--- expression can tell them apart.  The btree equalimage support function
--- certifies that for a type's default equality; numeric, float, interval
--- and bpchar lack it.  The one exception is a yb_hash_code bucket of plain
--- columns: yb_hash_code hashes the DocDB key encoding, which drops numeric
--- display scale and bpchar padding.
+-- The value must be identical to every stored value it equals, or the
+-- generation expression can tell them apart.  The btree equalimage support
+-- function certifies that for a type's default equality; numeric, float,
+-- interval and bpchar lack it.  The one exception is yb_hash_code(...) or
+-- yb_hash_code(...) % n over plain columns: yb_hash_code hashes the DocDB key
+-- encoding, which drops numeric display scale and bpchar padding.
 SET enable_seqscan = off;
 
 -- Stored generated columns, as in the GH#36121 report.  An expression that
@@ -703,10 +703,10 @@ ANALYZE same_num, same_numt, same_ivl;
 \i :run_query
 DROP TABLE same_num, same_numt, same_ivl;
 
--- yb_hash_code buckets of numeric, bpchar and float columns still derive.
+-- yb_hash_code(k) % 5 on numeric, bpchar and float columns still derives.
 -- numeric and bpchar return every row.  float returns only the 0 row: the
--- DocDB encoding keeps the sign of zero, so -0 hashes to another bucket
--- (GH#23815).  :Q is the table and the value.
+-- DocDB encoding keeps the sign of zero, so -0 hashes differently (GH#23815).
+-- :Q is the table and the value.
 CREATE TABLE same_hnum (id int PRIMARY KEY, k numeric,
     g int GENERATED ALWAYS AS (yb_hash_code(k) % 5) STORED);
 CREATE TABLE same_hbpc (id int PRIMARY KEY, k bpchar,
@@ -727,7 +727,7 @@ ANALYZE same_hnum, same_hbpc, same_hflt;
 \i :run_query
 \unset Q3
 
--- The numeric bucket from a parameter, a join value and an OR arm.
+-- The numeric case from a parameter, a join value and an OR arm.
 SET plan_cache_mode = force_generic_plan;
 PREPARE same_hnum_p(numeric) AS SELECT id FROM same_hnum WHERE k = $1 ORDER BY id;
 \set query ':P EXECUTE same_hnum_p(1.00);'

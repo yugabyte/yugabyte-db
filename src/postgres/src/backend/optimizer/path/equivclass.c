@@ -4242,8 +4242,9 @@ yb_expr_safe_to_derive(Expr *expr)
 
 /*
  * yb_expr_hashes_only_vars
- *	  True if expr is a yb_hash_code bucket whose arguments are all plain
- *	  columns, so a column's value is seen only through yb_hash_code.
+ *	  True if expr is yb_hash_code(...) or yb_hash_code(...) % n (as
+ *	  yb_expr_safe_to_derive accepts) and every yb_hash_code argument is a
+ *	  plain column, so a column's value is seen only through yb_hash_code.
  */
 bool
 yb_expr_hashes_only_vars(Expr *expr)
@@ -4308,6 +4309,9 @@ yb_hash_code_normalizes(Oid typid, Oid collation)
  * (yb_expr_hashes_only_vars).  The caller substitutes
  * yb_expr_as_var_type(expr, var).
  *
+ * expr must not be a null constant: "var = NULL" does not pin var to a
+ * value.
+ *
  * expr must be binary-coercible to var's type, or the generation expression
  * reads its datum as the wrong type (a float8 const where a float4 var sat).
  * The one exception is an integer of another width, which
@@ -4317,11 +4321,12 @@ yb_hash_code_normalizes(Oid typid, Oid collation)
  * expr must also be identical to every stored value it equals, or the
  * generation expression can see what the equality ignores: numeric display
  * scale, float -0, a nondeterministic collation.  The btree equalimage
- * support function certifies that for the equality of its own opfamily, so
- * the binding equality must belong to that family; a coarser user-defined
- * equality (say, on absolute value) would otherwise pass.  Under hash_only,
- * a type that yb_hash_code normalizes is accepted without equalimage, since
- * yb_hash_code is all that sees the value.
+ * support function certifies that for the equality of its own opfamily
+ * (resolved through the default btree opclass: the lsm families lack
+ * equalimage, GH#40681), so the binding equality must belong to that family;
+ * a coarser user-defined equality (say, on absolute value) would otherwise
+ * pass.  Under hash_only, a type that yb_hash_code normalizes is accepted
+ * without equalimage, since yb_hash_code is all that sees the value.
  */
 bool
 yb_safe_to_substitute_for_var(Expr *expr, Var *var, Oid collation,
@@ -4333,11 +4338,14 @@ yb_safe_to_substitute_for_var(Expr *expr, Var *var, Oid collation,
 	Oid			opcintype;
 	Oid			equalimageproc;
 
+	if (IsA(expr, Const) && ((Const *) expr)->constisnull)
+		return false;
+
 	if (!IsBinaryCoercible(exprtype, var->vartype))
 	{
 		if (!yb_is_integer_type(exprtype) || !yb_is_integer_type(var->vartype))
 			return false;
-		if (IsA(expr, Const) && !((Const *) expr)->constisnull &&
+		if (IsA(expr, Const) &&
 			YbIsValueOutOfRange(var->vartype, exprtype,
 								((Const *) expr)->constvalue))
 			return false;
@@ -4348,7 +4356,7 @@ yb_safe_to_substitute_for_var(Expr *expr, Var *var, Oid collation,
 	 * (create_grouping_expr_infos) and btree deduplication
 	 * (_bt_allequalimage), resolved through the default btree opclass instead
 	 * of the typcache: under YB the typcache gives the lsm family, which has
-	 * no equalimage.
+	 * no equalimage (GH#40681).
 	 */
 	opclass = GetDefaultOpClass(var->vartype, BTREE_AM_OID);
 	if (!OidIsValid(opclass))
