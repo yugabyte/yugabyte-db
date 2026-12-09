@@ -1934,6 +1934,8 @@ class Tablet : public AbstractTablet,
 
   std::atomic<size_t> num_active_full_compactions_ GUARDED_BY(full_compaction_token_mutex_) = 0;
   bool hybrid_time_filter_compaction_pending_ GUARDED_BY(full_compaction_token_mutex_) = false;
+  // Set while the compaction of the hybrid time filtered files waits for a running compaction.
+  std::atomic<bool> hybrid_time_filter_compaction_retry_{false};
 
   // Pointer to shared thread pool in TsTabletManager. Managed by the FullCompactionManager.
   ThreadPool* full_compaction_pool_ = nullptr;

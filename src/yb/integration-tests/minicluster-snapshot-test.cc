@@ -1091,20 +1091,24 @@ TEST_F(PgCloneTest, PitrCompactsFilteredFilesAfterRestart) {
 // the oldest filtered one, so the older files stay shared, and a table without writes after the
 // clone time keeps all of its files shared.
 TEST_F(PgCloneTest, CloneAsOfTimeKeepsOlderFilesShared) {
-  // A background compaction would merge the older files with the newer ones.
+  // A background compaction would merge the older files with the newer ones. The tables are
+  // created after, so that their tablets open with it off.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_level0_file_num_compaction_trigger) = -1;
   constexpr int64_t kNumRows = 1000;
-  const std::string kUntouchedTableName = "t2";
-  ASSERT_OK(source_conn_->ExecuteFormat(
-      "CREATE TABLE $0 (key INT PRIMARY KEY, value INT)", kUntouchedTableName));
-  for (const auto& table : {kSourceTableName, kUntouchedTableName}) {
+  const std::string kUpdatedTableName = "t_updated";
+  const std::string kUntouchedTableName = "t_untouched";
+  for (const auto& table : {kUpdatedTableName, kUntouchedTableName}) {
+    ASSERT_OK(source_conn_->ExecuteFormat(
+        "CREATE TABLE $0 (key INT PRIMARY KEY, value INT)", table));
+  }
+  for (const auto& table : {kUpdatedTableName, kUntouchedTableName}) {
     ASSERT_OK(source_conn_->ExecuteFormat(
         "INSERT INTO $0 SELECT i, i FROM generate_series(1, $1) i", table, kNumRows));
   }
   ASSERT_OK(mini_cluster()->FlushTablets());
   auto clone_time = ASSERT_RESULT(GetCurrentTime());
   ASSERT_OK(source_conn_->ExecuteFormat(
-      "UPDATE $0 SET value = value + 1 WHERE key <= $1", kSourceTableName, kNumRows / 2));
+      "UPDATE $0 SET value = value + 1 WHERE key <= $1", kUpdatedTableName, kNumRows / 2));
   ASSERT_OK(mini_cluster()->FlushTablets());
 
   auto admin_conn = ASSERT_RESULT(Connect());
@@ -1113,7 +1117,7 @@ TEST_F(PgCloneTest, CloneAsOfTimeKeepsOlderFilesShared) {
       clone_time.ToInt64()));
   auto clone_conn = ASSERT_RESULT(ConnectToDB(kTargetNamespaceName1));
   ASSERT_EQ(ASSERT_RESULT(clone_conn.FetchRow<int64_t>(Format(
-      "SELECT COUNT(*) FROM $0 WHERE value = key", kSourceTableName))), kNumRows);
+      "SELECT COUNT(*) FROM $0 WHERE value = key", kUpdatedTableName))), kNumRows);
 
   // Returns the bytes of the table's SST files in the clone, and the bytes that no longer have a
   // hard link to the source.
@@ -1151,7 +1155,7 @@ TEST_F(PgCloneTest, CloneAsOfTimeKeepsOlderFilesShared) {
             << untouched_unshared;
   ASSERT_GT(untouched_total, 0);
   ASSERT_EQ(untouched_unshared, 0);
-  auto [updated_total, updated_unshared] = ASSERT_RESULT(clone_bytes(kSourceTableName));
+  auto [updated_total, updated_unshared] = ASSERT_RESULT(clone_bytes(kUpdatedTableName));
   LOG(INFO) << "Updated table: " << updated_total << " bytes, unshared " << updated_unshared;
   // The compaction drops the rows updated after the clone time, so only a small file can remain.
   // A compaction of every file would rewrite the rows written before it too.

@@ -730,6 +730,11 @@ class Tablet::RegularRocksDbListener : public Tablet::RocksDbListener {
     if (FLAGS_enable_schema_packing_gc) {
       OldSchemaGC();
     }
+
+    if (tablet_.hybrid_time_filter_compaction_retry_.exchange(false) &&
+        !tablet_.IsShutdownRequested()) {
+      tablet_.TriggerHybridTimeFilterCompactionIfNeeded();
+    }
   }
 
   void OnFlushCompleted(rocksdb::DB* db, const rocksdb::FlushJobInfo& flush_job_info) override {
@@ -7051,41 +7056,39 @@ bool Tablet::NeedHybridTimeFilterCompaction() {
 }
 
 Status Tablet::CompactHybridTimeFilteredFiles() {
-  // CompactFiles fails with Aborted while a background compaction holds one of the files. That
-  // compaction drops the filter of its files, so a later attempt picks the files left.
   if (!HybridTimeFilterCompactionAllowed()) {
     return Status::OK();
   }
   if (FLAGS_TEST_sleep_before_hybrid_time_filter_compaction_ms) {
     SleepFor(MonoDelta::FromMilliseconds(FLAGS_TEST_sleep_before_hybrid_time_filter_compaction_ms));
   }
-  constexpr int kMaxAttempts = 10;
-  for (int attempt = 1;; ++attempt) {
-    Status status;
-    {
-      auto scoped_operation = CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
-      RETURN_NOT_OK(scoped_operation);
-      if (!regular_db_) {
-        return Status::OK();
-      }
-      auto files = HybridTimeFilteredFiles();
-      if (files.empty()) {
-        return Status::OK();
-      }
-      // RocksDB adds the files between the filtered ones, so the compaction takes one contiguous
-      // run of files: usually the files written after the restore time, while the older files
-      // stay hard linked with the snapshot or the clone source.
-      rocksdb::CompactionOptions options;
-      options.compression = regular_db_->GetOptions().compression;
-      status = regular_db_->CompactFiles(
-          options, files, /* output_level= */ 0,
-          static_cast<int>(metadata()->target_tier_path_id()));
-    }
-    if (!status.IsAborted() || attempt == kMaxAttempts) {
-      return status;
-    }
-    SleepFor(MonoDelta::FromSeconds(attempt));
+  auto scoped_operation = CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
+  RETURN_NOT_OK(scoped_operation);
+  if (!regular_db_) {
+    return Status::OK();
   }
+  auto files = HybridTimeFilteredFiles();
+  if (files.empty()) {
+    return Status::OK();
+  }
+  // CompactFiles fails with Aborted while a background compaction holds one of the files. The
+  // listener triggers this compaction again when a compaction completes, so the flag is set before
+  // the attempt, to cover a background compaction that completes before CompactFiles returns.
+  hybrid_time_filter_compaction_retry_ = true;
+  // RocksDB adds the files between the filtered ones, so the compaction takes one contiguous run of
+  // files: usually the files written after the restore time, while the older files stay hard
+  // linked with the snapshot or the clone source.
+  rocksdb::CompactionOptions options;
+  options.compression = regular_db_->GetOptions().compression;
+  auto status = regular_db_->CompactFiles(
+      options, files, /* output_level= */ 0, static_cast<int>(metadata()->target_tier_path_id()));
+  if (status.IsAborted()) {
+    LOG_WITH_PREFIX(INFO) << "Compaction of hybrid time filtered files postponed until a running "
+                          << "compaction completes: " << status;
+    return Status::OK();
+  }
+  hybrid_time_filter_compaction_retry_ = false;
+  return status;
 }
 
 void Tablet::TriggerHybridTimeFilterCompactionIfNeeded() {
