@@ -609,6 +609,7 @@ public class NodeUniverseManager extends DevopsBase {
     ShellProcessContext context =
         ShellProcessContext.builder()
             .logCmdOutput(logCmdOutput && valsToRedact.isEmpty())
+            .sensitiveOutput(!logCmdOutput)
             .timeoutSecs(timeoutSec)
             .redactedVals(valsToRedact)
             .build();
