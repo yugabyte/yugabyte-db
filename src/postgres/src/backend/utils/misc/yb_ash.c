@@ -197,7 +197,6 @@ static void YbAshSetQueryPlanPair(YbcAshQueryPlanPair qp_pair);
 static void YbAshResetQueryPlanPair(YbcAshQueryPlanPair qp_pair);
 static void YbAshFlushDeferredPop(void);
 static void YbAshSetClientAddr(void);
-static void YbAshGetProcPortClientAddr(YbAshClientAddr *addr);
 static uint64 yb_ash_utility_query_id(const char *query, int query_len,
 									  int query_location,
 									  bool is_sensitive_stmt);
@@ -867,6 +866,11 @@ YbAshResetQueryPlanPairForMessage(uint64 query_id)
 
 /*
  * Sets the client address, port and pid for ASH metadata.
+ * If the address family is not AF_INET or AF_INET6, then the PGPPROC ASH metadata
+ * fields for client address and port don't mean anything. Otherwise, if
+ * pg_getnameinfo_all returns non-zero value, a warning is printed with the error
+ * code and ASH keeps working without client address and port for the current PG
+ * backend.
  *
  * Until MyProc->yb_is_ash_metadata_set is set to true, the backend won't be sampled,
  * that means there will be no readers or writers of the fields proctected by the lock,
@@ -877,74 +881,17 @@ YbAshSetOneTimeMetadata()
 {
 	Assert(MyProc->yb_is_ash_metadata_set == false);
 
+	/* Set the address family, pid and null the client_addr and client_port */
 	MyProc->yb_ash_metadata.pid = MyProcPid;
-	YbAshSetClientAddr();
-}
+	MyProc->yb_ash_metadata.addr_family = AF_UNSPEC;
+	MemSet(MyProc->yb_ash_metadata.client_addr, 0, 16);
+	MyProc->yb_ash_metadata.client_port = 0;
 
-/*
- * Sets the client address and port in ASH metadata. With Ysql Connection
- * Manager they are the logical client's and can change on any request, while
- * a sampler may still be copying them, so they are written under the lock.
- */
-static void
-YbAshSetClientAddr(void)
-{
-	static YbAshClientAddr proc_port_addr;
-	static bool proc_port_addr_set = false;
-	YbAshClientAddr addr = {0};
-	YbcAshMetadata *metadata = &MyProc->yb_ash_metadata;
-
-	if (YbHasConnMgrLogicalClientAddr())
-	{
-		if (inet_pton(AF_INET, yb_ycm_internal_client_addr,
-					  addr.client_addr) == 1)
-			addr.addr_family = AF_INET;
-#ifdef HAVE_IPV6
-		else if (inet_pton(AF_INET6, yb_ycm_internal_client_addr,
-						   addr.client_addr) == 1)
-			addr.addr_family = AF_INET6;
-#endif
-
-		if (yb_ycm_internal_client_port >= 0)
-			addr.client_port = yb_ycm_internal_client_port;
-	}
-	else
-	{
-		/* MyProcPort doesn't change, so look up its address only once. */
-		if (!proc_port_addr_set)
-		{
-			YbAshGetProcPortClientAddr(&proc_port_addr);
-			proc_port_addr_set = true;
-		}
-		addr = proc_port_addr;
-	}
-
-	/* Only this backend writes its metadata, so reading it needs no lock. */
-	if (metadata->addr_family == addr.addr_family &&
-		metadata->client_port == addr.client_port &&
-		memcmp(metadata->client_addr, addr.client_addr,
-			   sizeof(addr.client_addr)) == 0)
-		return;
-
-	LWLockAcquire(&MyProc->yb_ash_metadata_lock, LW_EXCLUSIVE);
-	metadata->addr_family = addr.addr_family;
-	memcpy(metadata->client_addr, addr.client_addr, sizeof(addr.client_addr));
-	metadata->client_port = addr.client_port;
-	LWLockRelease(&MyProc->yb_ash_metadata_lock);
-}
-
-/*
- * Gets the client address and port of MyProcPort. They are left nulled out if
- * there is no MyProcPort or its address can't be looked up.
- */
-static void
-YbAshGetProcPortClientAddr(YbAshClientAddr *addr)
-{
 	/* Non-client backends have NULL MyProcPort */
 	if (MyProcPort == NULL)
 		return;
 
-	addr->addr_family = MyProcPort->raddr.addr.ss_family;
+	MyProc->yb_ash_metadata.addr_family = MyProcPort->raddr.addr.ss_family;
 
 	switch (MyProcPort->raddr.addr.ss_family)
 	{
@@ -979,10 +926,67 @@ YbAshGetProcPortClientAddr(YbAshClientAddr *addr)
 
 	/* Setting ip address */
 	inet_pton(MyProcPort->raddr.addr.ss_family, remote_host,
-			  addr->client_addr);
+			  MyProc->yb_ash_metadata.client_addr);
 
 	/* Setting port */
-	addr->client_port = atoi(MyProcPort->remote_port);
+	MyProc->yb_ash_metadata.client_port = atoi(MyProcPort->remote_port);
+}
+
+/*
+ * Sets the logical client's address and port in ASH metadata. With Ysql
+ * Connection Manager they can change on any request, while a sampler may still
+ * be copying them, so they are written under the lock.
+ */
+static void
+YbAshSetClientAddr(void)
+{
+	static YbAshClientAddr proc_port_addr;
+	static bool proc_port_addr_set = false;
+	YbAshClientAddr addr = {0};
+	YbcAshMetadata *metadata = &MyProc->yb_ash_metadata;
+
+	/*
+	 * Until the first call, the metadata holds MyProcPort's address, set by
+	 * YbAshSetOneTimeMetadata. Keep it for logical clients without an address.
+	 */
+	if (!proc_port_addr_set)
+	{
+		proc_port_addr.addr_family = metadata->addr_family;
+		memcpy(proc_port_addr.client_addr, metadata->client_addr,
+			   sizeof(proc_port_addr.client_addr));
+		proc_port_addr.client_port = metadata->client_port;
+		proc_port_addr_set = true;
+	}
+
+	if (YbHasConnMgrLogicalClientAddr())
+	{
+		if (inet_pton(AF_INET, yb_ycm_internal_client_addr,
+					  addr.client_addr) == 1)
+			addr.addr_family = AF_INET;
+#ifdef HAVE_IPV6
+		else if (inet_pton(AF_INET6, yb_ycm_internal_client_addr,
+						   addr.client_addr) == 1)
+			addr.addr_family = AF_INET6;
+#endif
+
+		if (yb_ycm_internal_client_port >= 0)
+			addr.client_port = yb_ycm_internal_client_port;
+	}
+	else
+		addr = proc_port_addr;
+
+	/* Only this backend writes its metadata, so reading it needs no lock. */
+	if (metadata->addr_family == addr.addr_family &&
+		metadata->client_port == addr.client_port &&
+		memcmp(metadata->client_addr, addr.client_addr,
+			   sizeof(addr.client_addr)) == 0)
+		return;
+
+	LWLockAcquire(&MyProc->yb_ash_metadata_lock, LW_EXCLUSIVE);
+	metadata->addr_family = addr.addr_family;
+	memcpy(metadata->client_addr, addr.client_addr, sizeof(addr.client_addr));
+	metadata->client_port = addr.client_port;
+	LWLockRelease(&MyProc->yb_ash_metadata_lock);
 }
 
 void
