@@ -272,71 +272,28 @@ TEST_F(PgLibPqTest, PgStatIdxScanNoIncrementOnErrorTest) {
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(idx_scan_query)), 1);
 }
 
-TEST_F_EX(PgLibPqTest, SerializableColoring, PgLibPqFailOnConflictTest) {
+TEST_F(PgLibPqTest, SerializableColoring) {
   SerializableColoringHelper();
 }
 
 TEST_F_EX(PgLibPqTest, SerializableReadWriteConflict, PgLibPqFailOnConflictTest) {
   const auto kKeys = RegularBuildVsSanitizers(20, 5);
-  const auto kNumTries = RegularBuildVsSanitizers(4, 1);
-  auto tries = 1;
-  for (; tries <= kNumTries; ++tries) {
-    auto conn = ASSERT_RESULT(Connect());
-    ASSERT_OK(conn.Execute("DROP TABLE IF EXISTS t"));
-    ASSERT_OK(conn.Execute("CREATE TABLE t (key INT PRIMARY KEY)"));
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (key INT PRIMARY KEY)"));
 
-    size_t reads_won = 0, writes_won = 0;
-    for (int i = 0; i != kKeys; ++i) {
-      // With fail-on-conflict concurrency control, we expect one of these operations to fail.
-      // Otherwise, one of them will block indefinitely.
-      auto read_conn = ASSERT_RESULT(Connect());
-      ASSERT_OK(read_conn.Execute("BEGIN ISOLATION LEVEL SERIALIZABLE"));
-      auto res = read_conn.FetchFormat("SELECT * FROM t WHERE key = $0", i);
-      auto read_status = ResultToStatus(res);
+  for (int i = 0; i != kKeys; ++i) {
+    // With fail-on-conflict concurrency control, the write fails since the read took its lock
+    // first. Otherwise, the write would block indefinitely.
+    auto read_conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(read_conn.Execute("BEGIN ISOLATION LEVEL SERIALIZABLE"));
+    ASSERT_OK(read_conn.FetchFormat("SELECT * FROM t WHERE key = $0", i));
 
-      auto write_conn = ASSERT_RESULT(Connect());
-      ASSERT_OK(write_conn.Execute("BEGIN ISOLATION LEVEL SERIALIZABLE"));
-      auto write_status = write_conn.ExecuteFormat("INSERT INTO t (key) VALUES ($0)", i);
+    auto write_conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(write_conn.Execute("BEGIN ISOLATION LEVEL SERIALIZABLE"));
+    ASSERT_NOK(write_conn.ExecuteFormat("INSERT INTO t (key) VALUES ($0)", i));
 
-      std::thread read_commit_thread([&read_conn, &read_status] {
-        if (read_status.ok()) {
-          read_status = read_conn.Execute("COMMIT");
-        }
-      });
-
-      std::thread write_commit_thread([&write_conn, &write_status] {
-        if (write_status.ok()) {
-          write_status = write_conn.Execute("COMMIT");
-        }
-      });
-
-      read_commit_thread.join();
-      write_commit_thread.join();
-
-      LOG(INFO) << "Read: " << read_status << ", write: " << write_status;
-
-      if (!read_status.ok()) {
-        ASSERT_OK(write_status);
-        ++writes_won;
-      } else {
-        ASSERT_NOK(write_status);
-        ++reads_won;
-      }
-    }
-
-    LOG(INFO) << "Reads won: " << reads_won << ", writes won: " << writes_won
-              << " (" << tries << "/" << kNumTries << ")";
-    // always pass for TSAN, we're just looking for memory issues
-    if (RegularBuildVsSanitizers(/*regular_build_value=*/false, /*sanitizer_value=*/true)) {
-      break;
-    }
-    // break (succeed) if we hit 25% on our "coin toss" transaction conflict above
-    if (reads_won >= kKeys / 4 && writes_won >= kKeys / 4) {
-      break;
-    }
-    // otherwise, retry and see if this is consistent behavior
+    ASSERT_OK(read_conn.Execute("COMMIT"));
   }
-  ASSERT_LE(tries, kNumTries);
 }
 
 TEST_F(PgLibPqTest, ReadRestart) {

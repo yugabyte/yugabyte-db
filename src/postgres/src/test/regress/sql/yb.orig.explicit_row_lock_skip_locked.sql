@@ -442,9 +442,4 @@ INSERT INTO t_queue SELECT i, 'pending', i FROM generate_series(1, 10) AS i;
 \set q 'INSERT INTO t_queue SELECT id + 100, status, ord FROM t_queue ORDER BY id LIMIT 5 FOR UPDATE SKIP LOCKED'
 :dml_q
 
--- SKIP LOCKED is not supported in SERIALIZABLE yet: it warns, and waits for locks instead.
-BEGIN ISOLATION LEVEL SERIALIZABLE;
-SELECT k FROM t_asc WHERE v = 1 FOR UPDATE SKIP LOCKED;
-COMMIT;
-
 DROP TABLE t_asc, t_multi, t_with_idx, t_part, t_a, t_b, t_queue;

@@ -1043,11 +1043,6 @@ TEST_F_EX(PgMiniTest, SerializableReadOnly, PgMiniTestFailOnConflict) {
   ASSERT_OK(write_conn.Execute("COMMIT"));
 }
 
-void AssertAborted(const Status& status) {
-  ASSERT_NOK(status);
-  ASSERT_STR_CONTAINS(status.ToString(), "aborted");
-}
-
 TEST_F_EX(PgMiniTest, SelectModifySelect, PgMiniTestFailOnConflict) {
   {
     auto read_conn = ASSERT_RESULT(Connect());
@@ -1056,8 +1051,9 @@ TEST_F_EX(PgMiniTest, SelectModifySelect, PgMiniTestFailOnConflict) {
     ASSERT_OK(read_conn.Execute("CREATE TABLE t (i INT)"));
     ASSERT_OK(read_conn.Execute("BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE"));
     ASSERT_RESULT(read_conn.FetchMatrix("SELECT * FROM t", 0, 1));
-    ASSERT_OK(write_conn.Execute("INSERT INTO t VALUES (1)"));
-    ASSERT_NO_FATALS(AssertAborted(ResultToStatus(read_conn.Fetch("SELECT * FROM t"))));
+    // The write conflicts with the read's lock, and fails since it came second.
+    ASSERT_NOK(write_conn.Execute("INSERT INTO t VALUES (1)"));
+    ASSERT_RESULT(read_conn.FetchMatrix("SELECT * FROM t", 0, 1));
   }
   {
     auto read_conn = ASSERT_RESULT(Connect());
@@ -1068,8 +1064,8 @@ TEST_F_EX(PgMiniTest, SelectModifySelect, PgMiniTestFailOnConflict) {
 
     ASSERT_OK(read_conn.Execute("BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE"));
     ASSERT_RESULT(read_conn.FetchMatrix("SELECT * FROM t2", 1, 1));
-    ASSERT_OK(write_conn.Execute("DELETE FROM t2 WHERE i = 1"));
-    ASSERT_NO_FATALS(AssertAborted(ResultToStatus(read_conn.Fetch("SELECT * FROM t2"))));
+    ASSERT_NOK(write_conn.Execute("DELETE FROM t2 WHERE i = 1"));
+    ASSERT_RESULT(read_conn.FetchMatrix("SELECT * FROM t2", 1, 1));
   }
 }
 

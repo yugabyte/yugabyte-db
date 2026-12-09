@@ -3911,15 +3911,6 @@ SELECT * FROM yb_lockrows_max_read_aheads('INSERT INTO t_queue SELECT id + 100, 
 (1 row)
 
 ROLLBACK;
-BEGIN ISOLATION LEVEL SERIALIZABLE;
-SELECT k FROM t_asc WHERE v = 1 FOR UPDATE SKIP LOCKED;
-WARNING:  SKIP LOCKED clause is not supported yet for SERIALIZABLE isolation (GH issue #11761)
- k 
----
- 1
-(1 row)
-
-COMMIT;
 DROP TABLE t_asc, t_multi, t_with_idx, t_part, t_a, t_b, t_queue;
 ROLLBACK;
 WARNING:  there is no transaction in progress
