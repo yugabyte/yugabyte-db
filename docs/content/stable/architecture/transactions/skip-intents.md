@@ -36,7 +36,7 @@ By default, the optimization also applies inside explicit transaction blocks (`B
 - [Transactional DDL](../transactional-ddl/) must be enabled (YB-TServer flag `ysql_yb_ddl_transaction_block_enabled`), so that a `CREATE TABLE` inside the block runs in the enclosing transaction.
 - The transaction must use Read Committed or Repeatable Read isolation. Serializable transactions get the optimization only for statements run on their own.
 
-The YB-TServer flag [`ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks`](../../../reference/configuration/yb-tserver/#ysql-yb-enable-new-relation-fastpath-write-in-txn-blocks) controls this behavior. The flag requires transactional DDL, so if you set `ysql_yb_ddl_transaction_block_enabled` to false, set this flag to false as well.
+The YB-TServer flag [ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks](../../../reference/configuration/yb-tserver/#ysql-yb-enable-new-relation-fastpath-write-in-txn-blocks) controls whether the optimization applies inside transaction blocks. The flag requires transactional DDL, so if you set `ysql_yb_ddl_transaction_block_enabled` to false, set this flag to false as well.
 
 To limit the optimization to statements run on their own for a session, turn off the transaction-block setting:
 
@@ -44,13 +44,13 @@ To limit the optimization to statements run on their own for a session, turn off
 SET yb_enable_new_relation_fastpath_write_in_txn_blocks = off;
 ```
 
-Enabling the transaction-block setting through [`ysql_pg_conf_csv`](../../../reference/configuration/yb-tserver/#ysql-pg-conf-csv) or a PostgreSQL configuration file while transactional DDL is off has no effect, and no error is reported. The setting reads back as on while writes continue on the normal path. Use the YB-TServer flag instead, which is validated at startup.
+Enabling the transaction-block setting through [ysql_pg_conf_csv](../../../reference/configuration/yb-tserver/#ysql-pg-conf-csv) while transactional DDL is off has no effect, and no error is reported. The setting reads back as on while writes continue on the normal path. Use the YB-TServer flag instead, which is validated at startup.
 
 ## Tablet splitting
 
-YugabyteDB does not automatically split a table, and refuses manual splits, until the transaction that created it commits. Without this, a table loaded through the optimization could be split mid-load, and each new tablet would reserve memory and force flushes that can block writes. As a result, a large load into a new table goes into its initial tablets only. For loads of a terabyte or more, pre-split the target table; see [Pre-split large target tables](../../../explore/transactions/new-table-writes/#pre-split-large-target-tables).
+YugabyteDB does not automatically split a table, and refuses manual splits, until the transaction that created it commits. Without this restriction, a table loaded through the optimization could be split mid-load, and each new tablet would reserve memory and force flushes that can block writes. As a result, a large load into a new table goes into its initial tablets only. For loads of a terabyte or more, pre-split the target table; see [Pre-split large target tables](../../../explore/transactions/new-table-writes/#pre-split-large-target-tables).
 
-The YB-Master flag [`enable_tablet_split_of_uncommitted_ysql_tables`](../../../reference/configuration/yb-master/#enable-tablet-split-of-uncommitted-ysql-tables) (default `false`) controls this behavior.
+The YB-Master flag [enable_tablet_split_of_uncommitted_ysql_tables](../../../reference/configuration/yb-master/#enable-tablet-split-of-uncommitted-ysql-tables) (default `false`) controls whether tables can be split before the transaction that created them commits.
 
 ## Configuration
 
@@ -58,10 +58,13 @@ Two session settings control the feature. Any user can change them; superuser pr
 
 | Setting | Default | Description |
 | :------ | :------ | :---------- |
-| [`yb_enable_new_relation_fastpath_write`](../../../reference/configuration/yb-tserver/#yb-enable-new-relation-fastpath-write) | on | Turns the optimization on or off. |
-| [`yb_enable_new_relation_fastpath_write_in_txn_blocks`](../../../reference/configuration/yb-tserver/#yb-enable-new-relation-fastpath-write-in-txn-blocks) | on | Extends the optimization to explicit transaction blocks. Requires the setting above to be on, [transactional DDL](../transactional-ddl/) to be enabled, and Read Committed or Repeatable Read isolation. |
+| [yb_enable_new_relation_fastpath_write](../../../reference/configuration/yb-tserver/#yb-enable-new-relation-fastpath-write) | on | Turns the optimization on or off. |
+| [yb_enable_new_relation_fastpath_write_in_txn_blocks](../../../reference/configuration/yb-tserver/#yb-enable-new-relation-fastpath-write-in-txn-blocks) | on | Extends the optimization to explicit transaction blocks. Requires the setting above to be on, [transactional DDL](../transactional-ddl/) to be enabled, and Read Committed or Repeatable Read isolation. |
 
-Both have cluster-wide equivalents you can set as flags: `--ysql_yb_enable_new_relation_fastpath_write` and `--ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks`.
+Both have cluster-wide equivalents you can set as YB-TServer flags:
+
+- [ysql_yb_enable_new_relation_fastpath_write](../../../reference/configuration/yb-tserver/#ysql-yb-enable-new-relation-fastpath-write)
+- [ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks](../../../reference/configuration/yb-tserver/#ysql-yb-enable-new-relation-fastpath-write-in-txn-blocks)
 
 You can set them with `SET`, per role or per database (`ALTER ROLE ... SET`, `ALTER DATABASE ... SET`), or as connection options. Setting a value with `SET` is refused once the first query of a transaction has run, and in a function's `SET` clause. A transaction keeps the values it had when it first uses the optimization; a later change, for example by `RESET` or `SET ... TO DEFAULT`, takes effect from the next transaction.
 

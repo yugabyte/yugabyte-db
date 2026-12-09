@@ -92,7 +92,7 @@ COMMIT;
 
 Because the table is created and loaded in the same transaction, the `INSERT` still gets the optimization, and the load is spread across all the tablets from the start.
 
-The YB-Master flag [`enable_tablet_split_of_uncommitted_ysql_tables`](../../../reference/configuration/yb-master/#enable-tablet-split-of-uncommitted-ysql-tables) controls this behavior.
+The YB-Master flag [enable_tablet_split_of_uncommitted_ysql_tables](../../../reference/configuration/yb-master/#enable-tablet-split-of-uncommitted-ysql-tables) controls whether tables can be split before the transaction that created them commits.
 
 ## Limitations
 
@@ -107,4 +107,4 @@ The following are not sped up. Statements still succeed; they use the normal wri
 
 If concurrent sessions may query the table while it is being loaded, turn the optimization off for that work, or see [Concurrent readers](../../../architecture/transactions/skip-intents/#concurrent-readers).
 
-For session settings and flags, see [`yb_enable_new_relation_fastpath_write`](../../../reference/configuration/yb-tserver/#yb-enable-new-relation-fastpath-write).
+For session settings and flags, see [yb_enable_new_relation_fastpath_write](../../../reference/configuration/yb-tserver/#yb-enable-new-relation-fastpath-write).
