@@ -18,17 +18,15 @@ func TestPurgeHandlesPostgresJsonlogFiles(t *testing.T) {
 	if exec.Command("stat", "-c", "%s", auditTemplatePath).Run() != nil {
 		t.Skip("the script needs GNU stat")
 	}
-	for _, preserveAuditLogs := range []bool{false, true} {
-		name := "default"
-		if preserveAuditLogs {
-			// Plain .log files stay under the budget, so only the 24h rule gzips them.
-			name = "preserve_audit_logs"
-		}
-		t.Run(name, func(t *testing.T) { runPurgeOnJsonlogDir(t, preserveAuditLogs) })
-	}
+	t.Run("default", func(t *testing.T) { runPurgeOnJsonlogDir(t, false, true) })
+	// Plain .log files stay under the budget, so only the 24h rule gzips them.
+	t.Run("preserve_audit_logs", func(t *testing.T) { runPurgeOnJsonlogDir(t, true, true) })
+	// log_destination no longer has jsonlog: a .log without a .json twin is archived whatever
+	// its name.
+	t.Run("jsonlog_off", func(t *testing.T) { runPurgeOnJsonlogDir(t, false, false) })
 }
 
-func runPurgeOnJsonlogDir(t *testing.T, preserveAuditLogs bool) {
+func runPurgeOnJsonlogDir(t *testing.T, preserveAuditLogs, jsonlogOn bool) {
 	raw, err := os.ReadFile(auditTemplatePath)
 	if err != nil {
 		t.Fatalf("read template: %v", err)
@@ -52,6 +50,16 @@ func runPurgeOnJsonlogDir(t *testing.T, preserveAuditLogs bool) {
 	}
 	if err := os.WriteFile(filepath.Join(home, "otel-collector", "log_cleanup_env"),
 		[]byte(env), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pgConf := filepath.Join(home, "ysql_pg.conf")
+	destination := "log_destination='stderr'\n"
+	if jsonlogOn {
+		destination = "log_destination='stderr,jsonlog'\n"
+	}
+	if err := os.WriteFile(pgConf,
+		[]byte("#log_destination = 'stderr'\n"+destination), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -96,13 +104,17 @@ func runPurgeOnJsonlogDir(t *testing.T, preserveAuditLogs bool) {
 		[]byte(`{"timestamp":"2024-04-21 10:00:00.000 UTC","error_severity":"LOG",`+
 			`"message":"AUDIT: SESSION,2,1,READ,SELECT,,,y,<none>"}`+"\n"),
 		time.Hour)
+	// Started by size-based rotation after the latest .log/.json pair (postgresql-3).
+	write("postgresql-4.log",
+		[]byte("2024-04-21 11:00:00.000 UTC [1] LOG:  AUDIT: SESSION,3,1,READ,SELECT,,,z,<none>\n"),
+		2*day)
 	write("postgresql-2.log", []byte("current\n"), 0)
 	write("postgresql-2.json", []byte("{}\n"), 0)
 	// Scratch file left by a failed archive run.
 	write("audit/ysql/postgresql-0.audit.json", []byte("{}\n"), 2*day)
 
 	cmd := exec.Command("bash", script, "-s", "1")
-	cmd.Env = append(os.Environ(), "USER=yugabyte")
+	cmd.Env = append(os.Environ(), "USER=yugabyte", "ysql_pg_conf_file="+pgConf)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("purge run failed: %v\n%s", err, out)
 	}
@@ -131,6 +143,8 @@ func runPurgeOnJsonlogDir(t *testing.T, preserveAuditLogs bool) {
 		"audit/ysql/postgresql-1.audit.json.gz":    true,
 		"audit/ysql/postgresql-3.log.audit.log.gz": false,
 		"audit/ysql/postgresql-3.audit.json.gz":    true,
+		// With jsonlog on, its records are in the .json files that rotated alongside it.
+		"audit/ysql/postgresql-4.log.audit.log.gz": !jsonlogOn,
 		"audit/ysql/postgresql-0.audit.json":       false,
 	} {
 		_, err := os.Stat(filepath.Join(logDir, name))
