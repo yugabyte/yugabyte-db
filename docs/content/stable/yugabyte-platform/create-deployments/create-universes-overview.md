@@ -258,24 +258,41 @@ For Kubernetes, set cores, memory, and volume size for TServer and Master separa
 
 {{<tags/feature/ga idea="1804">}} Available in YugabyteDB Anywhere v2026.2 and later.
 
-earlyoom is a process on database nodes that reacts to memory pressure before the Linux OOM killer. It prefers PostgreSQL backend processes, so one query is interrupted before YB-Master or YB-TServer.
+When a node runs out of memory, the Linux kernel's out-of-memory (OOM) killer stops a process to free memory. It can choose YB-TServer or YB-Master, which takes the node out of the universe until the process restarts.
 
-earlyoom is disabled by default. YugabyteDB Anywhere can install it on universes it provisions on AWS, GCP, Azure, OCI, and on-premises. Kubernetes universes and manually provisioned on-premises providers are unsupported. YugabyteDB Anywhere installs the [node agent](../../../faq/yugabyte-platform/#what-is-a-node-agent) as part of provisioning. On an existing universe, earlyoom is installed only on nodes that already have a node agent.
+earlyoom is a service that YugabyteDB Anywhere can install on database nodes to act before the kernel does. When available memory falls below a threshold, earlyoom stops a process itself, and it chooses PostgreSQL backend processes first. Each PostgreSQL backend serves a single YSQL connection, so only the query running on that connection fails, and YB-TServer and YB-Master keep running.
 
-If the universe uses more than one provider, every provider must resolve these settings to the same value. Set the keys at Global scope so every provider inherits them, or set the same value on each provider. earlyoom is installed only when every provider resolves **Enable earlyoom by default** to true. Only a Super Admin can change a global runtime configuration. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/).
+#### Prerequisites
 
-To install earlyoom on universes you create after you change these settings:
+- The universe runs on an AWS, GCP, Azure, OCI, or on-premises provider. Kubernetes universes and manually provisioned on-premises providers are not supported.
+- The nodes run a [node agent](../../../faq/yugabyte-platform/#what-is-a-node-agent). YugabyteDB Anywhere installs earlyoom through the node agent. New universes get a node agent during provisioning; on an existing universe, earlyoom is installed only on nodes that already have one.
 
-1. Set **Enables Earlyoom Installation on Nodes** (config key `yb.ui.feature_flags.enable_earlyoom`) to true. Set this key at Global or Customer scope.
-1. Set **Enable earlyoom by default** (config key `yb.node_agent.enable_earlyoom_by_default`) to true. Set this key at Global, Customer, or Provider scope.
+#### Enable earlyoom
 
-YugabyteDB Anywhere installs and starts earlyoom while it provisions the nodes. With the default settings, earlyoom acts when available memory falls to 5% of the node and prefers PostgreSQL processes.
+earlyoom is disabled by default. To have YugabyteDB Anywhere install earlyoom on new universes, set the following [runtime configuration](../../administer-yugabyte-platform/manage-runtime-config/) settings to true:
 
-earlyoom runs with the arguments `-m 5 -r 240 --prefer 'postgres' -K`. For a description of each option, refer to the [earlyoom command line options](https://github.com/yugabyte/earlyoom/tree/yb-master#command-line-options). To use different arguments, contact {{% support-platform %}}. The new arguments apply to universes you create afterward.
+- Enables Earlyoom Installation on Nodes (`yb.ui.feature_flags.enable_earlyoom`), at Global or Customer scope.
+- Enable earlyoom by default (`yb.node_agent.enable_earlyoom_by_default`), at Global, Customer, or Provider scope.
 
-To install earlyoom on an existing universe on AWS, GCP, Azure, or OCI, also set **Whether to install and enable earlyoom during OS upgrade** (config key `yb.node_agent.enable_earlyoom_on_os_upgrade`) to true, then [upgrade the Linux version](../../manage-deployments/upgrade-nodes-csp/#upgrade-linux-version). The upgrade installs earlyoom when **Enable earlyoom by default** is true and the universe does not already run it.
+Only a Super Admin can change a global runtime configuration.
 
-Universes that already run earlyoom keep running it after you set **Enable earlyoom by default** to false. That change applies to universes you create afterward. A Linux version upgrade leaves an existing earlyoom service running.
+YugabyteDB Anywhere then installs and starts earlyoom when it provisions the nodes of universes you create afterward. earlyoom runs with the arguments `-m 5 -r 240 --prefer 'postgres' -K`, so it acts when available memory falls to 5% of the node. For a description of each option, refer to the [earlyoom command line options](https://github.com/yugabyte/earlyoom/tree/yb-master#command-line-options). To use different arguments, contact {{% support-platform %}}. The new arguments apply to universes you create afterward.
+
+#### Install earlyoom on existing universes
+
+To install earlyoom on an existing universe on AWS, GCP, Azure, or OCI, do the following:
+
+1. Set the two runtime configuration settings described in [Enable earlyoom](#enable-earlyoom) to true.
+1. Set Whether to install and enable earlyoom during OS upgrade (`yb.node_agent.enable_earlyoom_on_os_upgrade`) to true.
+1. [Upgrade the Linux version](../../manage-deployments/upgrade-nodes-csp/#upgrade-linux-version) of the universe. The upgrade installs earlyoom if the universe does not already run it.
+
+#### Universes with multiple providers
+
+If a universe uses more than one provider, earlyoom is installed only when every provider resolves Enable earlyoom by default to true. Set the settings at Global scope so that every provider inherits them, or set the same value on each provider.
+
+#### Disable earlyoom
+
+Setting Enable earlyoom by default to false applies only to universes you create afterward. Universes that already run earlyoom keep running it, including after a Linux version upgrade.
 
 ### YugabyteDB version
 
