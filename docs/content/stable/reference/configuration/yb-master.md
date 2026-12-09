@@ -1398,6 +1398,8 @@ The packed row format for the YSQL API is {{<tags/feature/ga>}} as of v2.20.0, a
 
 To learn about the packed row feature, see [Packed rows in DocDB](../../../architecture/docdb/packed-rows/) in the architecture section.
 
+On YB-Master, these flags apply to the YSQL system catalog tables stored on the master. They don't need to match the values set on YB-TServers.
+
 ##### --ysql_enable_packed_row
 
 {{% tags/wrap %}}
