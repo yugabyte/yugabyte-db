@@ -579,11 +579,14 @@ if ! [[ "$1" == src/postgres/contrib/bloom/bloom.h ||
   # - Exclude cases where ( is followed by a line starting with '#' (for #ifdef,
   #   #ifndef, etc.)
   # - Exclude comments
+  # - Exclude PG_MODULE_MAGIC_EXT, which is conventionally written with each
+  #   designated initializer on its own line after the open paren
   grep -nA1 '($' "$1" \
     | vi -ens +'g/^\d\+-#/.-1,.d' +'%write! /dev/stdout' +'q' /dev/stdin \
     | grep '($' \
     | grep -Ev '^[0-9]+:\s*\*\s' \
     | grep -Ev '__asm__\s__volatile__\(' \
+    | grep -Ev 'PG_MODULE_MAGIC_EXT\($' \
     | sed 's/^/error:bad_opening_paren:There should be no linebreak after (:/'
 fi
 grep -nE '^extern "C" {' "$1" \

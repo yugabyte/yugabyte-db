@@ -51,6 +51,14 @@
 #include <openssl/ec.h>
 #include <openssl/x509v3.h>
 
+/* YB includes */
+#include "common/base64.h"
+#ifndef YB_CONN_MGR
+#include "yb_ysql_conn_mgr_helper.h"
+#else
+#include <assert.h>
+#endif
+
 #ifndef YB_CONN_MGR
 /*
  * Simplehash for tracking configured hostnames to guard against duplicate
@@ -74,14 +82,6 @@ static uint32 host_cache_pointer(const char *key);
 #define SH_DEFINE
 #include "lib/simplehash.h"
 #endif							/* YB_CONN_MGR */
-
-/* YB includes */
-#include "common/base64.h"
-#ifndef YB_CONN_MGR
-#include "yb_ysql_conn_mgr_helper.h"
-#else
-#include <assert.h>
-#endif
 
 /*
  * YB: This file gets compiled into two separate binaries: Postgres and

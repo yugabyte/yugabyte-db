@@ -354,7 +354,7 @@ CatalogTupleInsert(Relation heapRel, HeapTuple tup)
 
 	simple_heap_insert(heapRel, tup);
 
-	CatalogIndexInsert(indstate, tup, TU_All, false /* yb_shared_insert */);
+	CatalogIndexInsert(indstate, tup, TU_All, false /* yb_shared_insert */ );
 	CatalogCloseIndexes(indstate);
 }
 
@@ -559,7 +559,7 @@ YBCatalogTupleUpdate(Relation heapRel, HeapTuple tup,
 	YbSetSysCacheTuple(heapRel, tup);
 
 	if (has_indices)
-		CatalogIndexInsert(indstate, tup, TU_All, false /* yb_shared_insert */);
+		CatalogIndexInsert(indstate, tup, TU_All, false /* yb_shared_insert */ );
 }
 
 /*
@@ -591,7 +591,7 @@ CatalogTupleUpdate(Relation heapRel, const ItemPointerData *otid, HeapTuple tup)
 	{
 		simple_heap_update(heapRel, otid, tup, &updateIndexes);
 
-		CatalogIndexInsert(indstate, tup, updateIndexes, false /* yb_shared_insert */);
+		CatalogIndexInsert(indstate, tup, updateIndexes, false /* yb_shared_insert */ );
 	}
 
 	CatalogCloseIndexes(indstate);
@@ -621,7 +621,7 @@ CatalogTupleUpdateWithInfo(Relation heapRel, const ItemPointerData *otid, HeapTu
 	{
 		simple_heap_update(heapRel, otid, tup, &updateIndexes);
 
-		CatalogIndexInsert(indstate, tup, updateIndexes, false /* yb_shared_insert */);
+		CatalogIndexInsert(indstate, tup, updateIndexes, false /* yb_shared_insert */ );
 	}
 }
 

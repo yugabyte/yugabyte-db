@@ -890,6 +890,13 @@ class PgApiImpl {
       const YbcReplicationSlotHashRange* slot_hash_range, uint64_t active_pid,
       const std::vector<PgOid>& publication_oids, bool pub_all_tables);
 
+  // Called from ALTER PUBLICATION ... ADD TABLE / SET TABLE before the DDL commits, so that CDC
+  // retention barriers are in place on the newly covered tables before the membership change
+  // becomes visible.
+  Status AlterPublicationAddTables(
+      PgOid database_oid, const std::string& publication_name,
+      const std::vector<PgObjectId>& tables_to_add);
+
   Result<cdc::UpdatePublicationTableListResponsePB> UpdatePublicationTableList(
       const std::string& stream_id, const std::vector<PgObjectId>& table_ids,
       const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode);

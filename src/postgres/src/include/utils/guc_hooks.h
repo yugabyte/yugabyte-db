@@ -191,6 +191,7 @@ extern const char *yb_show_maxconnections(void);
 
 extern void assign_tcmalloc_sample_period(int newval, void *extra);
 extern void assign_yb_dist_tracecontext(const char *newval, void *extra);
+extern void assign_yb_otel_log_throttle_interval_secs(int newval, void *extra);
 extern bool check_yb_conn_mgr_client_addr(char **newval, void **extra,
 										  GucSource source);
 extern void assign_yb_conn_mgr_client_addr(const char *newval, void *extra);
@@ -245,6 +246,8 @@ extern void yb_assign_conn_mgr_listen_permanent_sticky(bool newval,
 													   void *extra);
 extern void yb_assign_conn_mgr_cursor_permanent_sticky(bool newval,
 													   void *extra);
+extern void yb_assign_conn_mgr_advisory_lock_permanent_sticky(bool newval,
+															  void *extra);
 extern bool yb_check_neg_catcache_ids(char **newval, void **extra,
 									  GucSource source);
 extern bool yb_check_no_txn(int *newval, void **extra, GucSource source);

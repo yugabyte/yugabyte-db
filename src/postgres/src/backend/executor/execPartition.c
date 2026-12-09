@@ -911,7 +911,7 @@ ExecInitPartitionInfo(ModifyTableState *mtstate, EState *estate,
 							build_attrmap_by_name(RelationGetDescr(partrel),
 												  RelationGetDescr(firstResultRel),
 												  false,
-												  false /* yb_ignore_type_mismatch */);
+												  false /* yb_ignore_type_mismatch */ );
 					onconflset = (List *)
 						map_variable_attnos((Node *) onconflset,
 											INNER_VAR, 0,
@@ -968,7 +968,7 @@ ExecInitPartitionInfo(ModifyTableState *mtstate, EState *estate,
 							build_attrmap_by_name(RelationGetDescr(partrel),
 												  RelationGetDescr(firstResultRel),
 												  false,
-												  false /* yb_ignore_type_mismatch */);
+												  false /* yb_ignore_type_mismatch */ );
 
 					clause = copyObject((List *) node->onConflictWhere);
 					clause = (List *)

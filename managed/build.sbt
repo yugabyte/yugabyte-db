@@ -162,6 +162,14 @@ lazy val root = (project in file("."))
 
 javacOptions ++= Seq("-source", "17", "-target", "17")
 
+// The packages whose classes the Ebean agent enhances after compiling, ebean.default from the
+// config by default. api.v2 has no entities, only @Transactional methods; it isn't added to
+// ebean.default, from which Play loads every class at startup. The agent then enhances
+// @Transactional only in the transactional-packages of src/main/resources/ebean.mf.
+// Prepended: enhancement silently stops at the first package that has no directory under
+// classDirectory, such as org.yb.perf_advisor, which comes from a jar.
+Compile / playEbeanModels := "api.v2.*" +: (Compile / playEbeanModels).value
+
 // This is for dev-mode server. In dev-mode, the play server is started before the files are compiled.
 // Hence, the application files are not available in the path. For prod, It is in reference.conf file.
 PlayKeys.devSettings += "play.pekko.dev-mode.pekko.coordinated-shutdown.phases.before-service-unbind.timeout" -> "150s"
@@ -184,7 +192,7 @@ libraryDependencies ++= Seq(
   guice,
   "org.postgresql" % "postgresql" % "42.7.15",
   "net.logstash.logback" % "logstash-logback-encoder" % "8.1",
-  "ch.qos.logback" % "logback-classic" % "1.6.3",
+  "ch.qos.logback" % "logback-classic" % "1.6.8",
   "org.codehaus.janino" % "janino" % "3.1.9",
   "org.apache.commons" % "commons-lang3" % "3.20.0",
   "org.apache.commons" % "commons-collections4" % "4.4",
@@ -224,7 +232,7 @@ libraryDependencies ++= Seq(
   "software.amazon.awssdk" % "elasticloadbalancingv2" % "2.29.52",
   "software.amazon.awssdk" % "route53" % "2.29.52",
   "software.amazon.awssdk" % "cloudtrail" % "2.29.52",
-  "net.minidev" % "json-smart" % "2.5.2",
+  "net.minidev" % "json-smart" % "2.6.1",
   "com.cronutils" % "cron-utils" % "9.1.6",
   // Be careful when changing azure library versions.
   // Make sure all itests and existing functionality works as expected.
@@ -322,7 +330,7 @@ libraryDependencies ++= Seq(
   // aarch64 binaries (same PG 14.5) so the embedded server starts natively there.
   "io.zonky.test.postgres" % "embedded-postgres-binaries-darwin-arm64v8" % "14.5.0" % Test,
   "org.springframework" % "spring-test" % "5.3.9" % Test,
-  "com.yugabyte" % "yba-client-v2" % "1.8.21" % Test,
+  "com.yugabyte" % "yba-client-v2" % "1.8.24" % Test,
   // yba-client-v2's ApiClient registers MultiPartFeature. The POM it installs is the shade
   // plugin's dependency-reduced one, which drops all compile deps, so declare this one here.
   "org.glassfish.jersey.media" % "jersey-media-multipart" % "2.41" % Test,
@@ -793,7 +801,7 @@ lazy val javaGenV2Client = project.in(file("client/java"))
     openApiConfigFile := "client/java/openapi-java-config-v2.json",
     openApiGlobalProperties += ("skipFormModel" -> "false"),
     openApiTemplateDir := (baseDirectory.value / resDir / "openapi_templates/clients/v2").absolutePath,
-    version := "1.8.21",
+    version := "1.8.24",
     openApiHttpUserAgent := s"yba-java-client/${version.value}",
     target := file("client/java/target/v2"),
   )
@@ -1121,12 +1129,12 @@ dependencyOverrides += "org.bouncycastle" % "bc-fips" % bouncyCastleFipsVersion
 dependencyOverrides += "org.bouncycastle" % "bcutil-fips" % bouncyCastleUtilFipsVersion
 
 libraryDependencies += "org.yb" % "yb-client" % "0.8.125-SNAPSHOT"
-libraryDependencies += "org.yb" % "ybc-client" % "2.2.0.4-b14"
+libraryDependencies += "org.yb" % "ybc-client" % "2.2.0.4-b16"
 libraryDependencies += "org.yb" % "yb-perf-advisor" % "1.0.0-b35"
 libraryDependencies += "com.yugabyte.troubleshoot" % "perf-advisor-client" % "0.2.0"
 
 libraryDependencies ++= Seq(
-  "io.netty" % "netty-tcnative-boringssl-static" % "2.0.54.Final",
+  "io.netty" % "netty-tcnative-boringssl-static" % "2.0.86.Final",
   "io.netty" % "netty-codec-haproxy" % "4.1.139.Final",
   "io.projectreactor.netty" % "reactor-netty-http" % "1.0.39",
   "org.slf4j" % "slf4j-ext" % "1.7.26",
@@ -1145,6 +1153,12 @@ dependencyOverrides += "io.netty" % "netty-common" % "4.1.139.Final"
 dependencyOverrides += "io.netty" % "netty-handler" % "4.1.139.Final"
 dependencyOverrides += "io.netty" % "netty-transport" % "4.1.139.Final"
 dependencyOverrides += "io.netty" % "netty-transport-sctp" % "4.1.139.Final"
+
+// ASM comes in transitively at mixed versions (9.2 and 9.7.1); 9.11 fixes CVE-2026-110257 and
+// the related class-file parsing CVEs.
+val asmVersion = "9.11.1"
+dependencyOverrides ++= Seq("asm", "asm-analysis", "asm-commons", "asm-tree", "asm-util").map(
+  "org.ow2.asm" % _ % asmVersion)
 
 // Play pulls the at.yawk fork of lz4-java transitively; pinned for CVE-2026-59949,
 // CVE-2026-106451 and GHSA-48mj-8f7c-7qfm.

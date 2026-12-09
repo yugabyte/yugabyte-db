@@ -6412,8 +6412,15 @@ binary_upgrade_set_next_attribute_versions(PQExpBuffer upgrade_buffer,
 
 /*
  * For YB colocated databases with tablespaces, preserve the tablegroup OID
- * for an index's implicit tablegroup during binary upgrade. This ensures that
+ * for an index's implicit tablegroup during binary upgrade (IsBinaryUpgrade)
+ * and backup restore (yb_binary_restore). This ensures that
  * the index and its data are correctly restored to the same tablegroup.
+ *
+ * When emit_colocation_id is true (partitioned UNIQUE path, where CREATE
+ * INDEX is not dumped separately), also emit set_next_colocation_id so the
+ * implicitly created index keeps its colocation id. Tablegroup OID is still
+ * emitted first so DefineIndex takes the preserved-OID path rather than
+ * guessing default or following the parent partition's group.
  */
 static void
 yb_binary_upgrade_preserve_index_tablegroup_oid(Archive *fout,
@@ -6441,15 +6448,12 @@ yb_binary_upgrade_preserve_index_tablegroup_oid(Archive *fout,
 
 	if (yb_properties && yb_properties->is_colocated)
 	{
-		if (emit_colocation_id)
-		{
-			appendPQExpBufferStr(buffer,
-								 "\n-- For YB colocation backup, must preserve implicit colocation id\n");
-			appendPQExpBuffer(buffer,
-							  "SELECT pg_catalog.yb_binary_upgrade_set_next_colocation_id('%u'::pg_catalog.oid);\n",
-							  yb_properties->colocation_id);
-		}
-		else if (yb_properties->tablegroup_oid != 0)
+		/*
+		 * Tablegroup OID before colocation id: DefineIndex resolves the group
+		 * from set_next_tablegroup_oid first; the colocation id is applied when
+		 * the index storage is created in that group.
+		 */
+		if (yb_properties->tablegroup_oid != 0)
 		{
 			appendPQExpBufferStr(buffer,
 								 "\n-- For YB colocation backup, must preserve implicit tablegroup pg_yb_tablegroup oid\n");
@@ -6463,6 +6467,15 @@ yb_binary_upgrade_preserve_index_tablegroup_oid(Archive *fout,
 				appendPQExpBuffer(buffer,
 								  "SELECT pg_catalog.binary_upgrade_set_next_tablegroup_default(true);\n");
 			}
+		}
+
+		if (emit_colocation_id)
+		{
+			appendPQExpBufferStr(buffer,
+								 "\n-- For YB colocation backup, must preserve implicit colocation id\n");
+			appendPQExpBuffer(buffer,
+							  "SELECT pg_catalog.yb_binary_upgrade_set_next_colocation_id('%u'::pg_catalog.oid);\n",
+							  yb_properties->colocation_id);
 		}
 	}
 
@@ -17313,15 +17326,16 @@ dumpACL(Archive *fout, DumpId objDumpId, DumpId altDumpId,
 	 * restore fails:
 	 * ERROR:  function pg_catalog.pg_stat_statements_reset(...) does not exist
 	 * D42796 avoided that by dropping the ACL, losing the operator's
-	 * privileges.  Write it against the function name alone instead, which
-	 * resolves to the new release's only pg_stat_statements_reset.
+	 * privileges.  pg_stat_statements 1.11 (PG17) added a fourth parameter, so
+	 * rewrite a PG15 source's signature to the PG19 one instead.  Match the
+	 * PG15 signature exactly, so that the ACL of any other pg_catalog function
+	 * named pg_stat_statements_reset keeps its own signature.
 	 *
-	 * pg_stat_statements_reset is the only member of a built-in extension whose
-	 * signature changes between PG11 and PG15: pg_stat_statements' other
-	 * members keep theirs, postgres_fdw only gains members, and plpgsql is not
-	 * dumped.  A pg_catalog function outside an extension hits the same restore
-	 * error, but yb_check_removed_renamed_catalog_acls() stops the upgrade and
-	 * prints fix commands for it, and that check skips extension members.
+	 * Other built-in extension members whose identity changes from PG15 to
+	 * PG19 are tracked in GH #40356.  A pg_catalog function outside an
+	 * extension hits the same restore error, but
+	 * yb_check_removed_renamed_catalog_acls() stops the upgrade and prints fix
+	 * commands for it, and that check skips extension members.
 	 *
 	 * This matches what the dump already does for every other ACL.  It does not
 	 * carry what the dump omits, such as an extension member's owner.
@@ -17333,9 +17347,9 @@ dumpACL(Archive *fout, DumpId objDumpId, DumpId altDumpId,
 	 */
 	if (IsYugabyteEnabled && dopt->binary_upgrade &&
 		nspname != NULL && strcmp(nspname, "pg_catalog") == 0 &&
-		strncmp(name, "\"pg_stat_statements_reset\"(",
-				strlen("\"pg_stat_statements_reset\"(")) == 0)
-		name = pnstrdup(name, strlen("\"pg_stat_statements_reset\""));
+		strcmp(name, "\"pg_stat_statements_reset\"(\"userid\" \"oid\", "
+			   "\"dbid\" \"oid\", \"queryid\" bigint)") == 0)
+		name = "\"pg_stat_statements_reset\"(oid, oid, bigint, boolean)";
 
 	/* --data-only skips ACLs *except* large object ACLs */
 	if (!dopt->dumpSchema && strcmp(type, "LARGE OBJECT") != 0)
@@ -18044,9 +18058,10 @@ dumpTablegroup(Archive *fout, const YbTablegroupInfo *tginfo)
 		return;
 
 	/*
-	 * Set the next tablegroup oid to be used in yb_binary_restore mode.
-	 * It's necessary to reuse the old tablegroup oid during the backup
-	 * restoring to match tablegroup parent table.
+	 * Set the next tablegroup oid to be used during binary upgrade
+	 * (IsBinaryUpgrade) and backup restore (yb_binary_restore).
+	 * It's necessary to reuse the old tablegroup oid to match the
+	 * tablegroup parent table.
 	 */
 	appendPQExpBufferStr(q,
 						 "\n-- For YB tablegroup backup, must preserve pg_yb_tablegroup oid\n");
@@ -18303,7 +18318,8 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 										  tbinfo->reloptions);
 
 		/*
-		 * YB: Colocation backup: preserve implicit tablegroup oid.
+		 * YB: Preserve implicit tablegroup oid for colocated tables during
+		 * binary upgrade (IsBinaryUpgrade) and backup restore (yb_binary_restore).
 		 * Legacy colocated databases skip this step.
 		 */
 		if (is_colocated_database && !is_legacy_colocated_database
@@ -18313,8 +18329,9 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 		{
 			/*
 			 * Set the next implicit tablegroup oid in a colocated database.
-			 * It's mandatory to reuse the old tablegroup oid to match tablegroup parent table
-			 * in import_snapshot step during restoring a backup.
+			 * Reuse the old oid during binary upgrade (IsBinaryUpgrade) and
+			 * backup restore (yb_binary_restore) to match the tablegroup parent
+			 * table.  On backup restore this is the import_snapshot step.
 			 */
 			appendPQExpBufferStr(q,
 								 "\n-- For YB colocation backup, must preserve implicit tablegroup pg_yb_tablegroup oid\n");
@@ -20222,8 +20239,9 @@ dumpConstraint(Archive *fout, const ConstraintInfo *coninfo)
 		 * To preserve this in a dump, YB emits the CREATE INDEX separately.
 		 * However, this causes an issue for partitioned tables, because
 		 * they do not support ALTER TABLE / ADD CONSTRAINT / USING INDEX,
-		 * so we do not emit this in that case. Instead we emit colocation_id
-		 * that the implicitly created unique index will preserve.
+		 * so we do not emit this in that case. Instead we emit the
+		 * tablegroup OID and colocation_id that the implicitly created
+		 * unique index will preserve.
 		 *
 		 * If the constraint type is unique and index definition (indexdef)
 		 * exists, it means a constraint exists for this table which is

@@ -145,6 +145,10 @@ public final class PgWireProtocol {
     return msg;
   }
 
+  public static byte[] buildSslRequest() {
+    return ByteBuffer.allocate(8).putInt(8).putInt(SSL_REQUEST_CODE).array();
+  }
+
   public static byte[] buildParse(String query) throws IOException {
     ByteArrayOutputStream buf = new ByteArrayOutputStream();
     DataOutputStream d = new DataOutputStream(buf);

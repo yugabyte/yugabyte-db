@@ -57,6 +57,13 @@ SELECT * FROM pg_create_logical_replication_slot('testslot_ht_row', 'pgoutput', 
  testslot_ht_row | 0/00000002
 (1 row)
 
+-- lsn_type and ordering_mode are case insensitive
+SELECT * FROM pg_create_logical_replication_slot('testslot_ht_row_lower', 'pgoutput', false, false, false, 'hybrid_time', 'row');
+       slot_name       |    lsn     
+-----------------------+------------
+ testslot_ht_row_lower | 0/00000002
+(1 row)
+
 -- Cannot do SELECT * since yb_stream_id, yb_restart_commit_ht changes across runs.
 SELECT slot_name, plugin, slot_type, database, temporary, active,
     active_pid, xmin, catalog_xmin, restart_lsn, confirmed_flush_lsn, yb_lsn_type
@@ -67,12 +74,13 @@ ORDER BY slot_name;
  testslot1              | pgoutput      | logical   | yugabyte | f         | f      |            |    1 |            1 | 0/00000001  | 0/00000002          | SEQUENCE
  testslot2              | pgoutput      | logical   | yugabyte | f         | f      |            |    1 |            1 | 0/00000001  | 0/00000002          | SEQUENCE
  testslot_ht_row        | pgoutput      | logical   | yugabyte | f         | f      |            |    1 |            1 | 0/00000001  | 0/00000002          | HYBRID_TIME
+ testslot_ht_row_lower  | pgoutput      | logical   | yugabyte | f         | f      |            |    1 |            1 | 0/00000001  | 0/00000002          | HYBRID_TIME
  testslot_hybrid_time   | yboutput      | logical   | yugabyte | f         | f      |            |    1 |            1 | 0/00000001  | 0/00000002          | HYBRID_TIME
  testslot_ordering_row  | pgoutput      | logical   | yugabyte | f         | f      |            |    1 |            1 | 0/00000001  | 0/00000002          | SEQUENCE
  testslot_ordering_txn  | pgoutput      | logical   | yugabyte | f         | f      |            |    1 |            1 | 0/00000001  | 0/00000002          | SEQUENCE
  testslot_sequence      | pgoutput      | logical   | yugabyte | f         | f      |            |    1 |            1 | 0/00000001  | 0/00000002          | SEQUENCE
  testslot_test_decoding | test_decoding | logical   | yugabyte | f         | f      |            |    1 |            1 | 0/00000001  | 0/00000002          | SEQUENCE
-(8 rows)
+(9 rows)
 
 -- drop the replication slot and create with same name again.
 SELECT * FROM pg_drop_replication_slot('testslot1');
@@ -171,6 +179,12 @@ SELECT * FROM pg_drop_replication_slot('testslot_ordering_row');
 (1 row)
 
 SELECT * FROM pg_drop_replication_slot('testslot_ht_row');
+ pg_drop_replication_slot 
+--------------------------
+ 
+(1 row)
+
+SELECT * FROM pg_drop_replication_slot('testslot_ht_row_lower');
  pg_drop_replication_slot 
 --------------------------
  

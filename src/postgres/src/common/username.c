@@ -36,7 +36,7 @@ const char *
 read_user_id()
 {
 	char	   *line;
-	
+
 	if (user_id[0] != '\0')
 		return user_id;
 
@@ -46,7 +46,7 @@ read_user_id()
 		/* Copy into buffer */
 		strlcpy(user_id, line, MAXPGPATH);
 		pfree(line);
-		
+
 		/* Trim trailing whitespace */
 		for (int i = strlen(user_id) - 1; i >= 0; i--)
 		{

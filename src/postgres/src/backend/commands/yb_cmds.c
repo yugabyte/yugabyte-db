@@ -789,42 +789,16 @@ YBCCreateTable(CreateStmt *stmt, char *tableName, char relkind, TupleDesc desc,
 							   get_tablegroup_name(tablegroupId) :
 							   get_implicit_tablegroup_name(tablespaceId));
 		}
-		else if (yb_binary_restore &&
+		else if ((yb_binary_restore || IsBinaryUpgrade) &&
 				 is_colocated_tables_with_tablespace_enabled &&
 				 OidIsValid(binary_upgrade_next_tablegroup_oid))
 		{
-			Oid			preserved_tablegroup_oid = binary_upgrade_next_tablegroup_oid;
-			bool		is_default = binary_upgrade_next_tablegroup_default;
-
-			binary_upgrade_next_tablegroup_default = false;
-
 			/*
-			 * In yb_binary_restore if tablespaceId is not valid but
-			 * binary_upgrade_next_tablegroup_oid is valid, that implies either:
-			 * 1. it is a default tablespace.
-			 * 2. we are restoring without tablespace information.
-			 * In this case all tables are restored to default tablespace,
-			 * while maintaining the colocation properties, and tablegroup's name
-			 * will be colocation_restore_tablegroupId, while default tablegroup's
-			 * name would still be default.
-			 *
-			 * The implicit tablegroup may already exist from an earlier restore
-			 * step using the colocation_<tablespace_oid> name. Look up by OID
-			 * before falling back to the restore name.
+			 * tablespaceId is invalid but a preserved tablegroup OID is set:
+			 * default tablespace, or restore/upgrade without tablespace info.
+			 * Keep colocation via colocation_restore_<oid> (or default).
 			 */
-			tablegroup_name = get_tablegroup_name(preserved_tablegroup_oid);
-			if (tablegroup_name != NULL)
-			{
-				tablegroupId = preserved_tablegroup_oid;
-				binary_upgrade_next_tablegroup_oid = InvalidOid;
-			}
-			else
-			{
-				tablegroup_name = (is_default ?
-								 DEFAULT_TABLEGROUP_NAME :
-								 get_restore_tablegroup_name(preserved_tablegroup_oid));
-				tablegroupId = get_tablegroup_oid(tablegroup_name, true);
-			}
+			tablegroupId = YbResolveNextTablegroup(&tablegroup_name);
 		}
 		else
 		{
@@ -2022,6 +1996,7 @@ YBCRename(Oid relationId, ObjectType renameType, const char *relname,
 
 	}
 
+	YbTrackAlteredTableId(relationId);
 	YBCExecAlterTable(handle, relationId);
 }
 
@@ -2051,6 +2026,7 @@ YBCAlterTableNamespace(Form_pg_class classForm, Oid relationId)
 					 errmsg("schema altering for this object is not yet supported")));
 	}
 
+	YbTrackAlteredTableId(relationId);
 	YBCExecAlterTable(handle, relationId);
 }
 
@@ -2422,8 +2398,8 @@ YBCCreateReplicationSlot(const char *slot_name,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("replication slot cannot be bound to a publication"),
 				 errdetail("Binding a replication slot to a publication requires "
-						   "the yb-master flag "
-						   "cdcsdk_enable_publication_scoped_replication_slots "
+						   "the flag "
+						   "TEST_cdcsdk_enable_publication_scoped_replication_slots "
 						   "to be enabled.")));
 	}
 
@@ -2551,6 +2527,26 @@ YBCUpdatePublicationTableList(const char *stream_id, Oid *relations,
 }
 
 void
+YBCAlterPublicationAddTables(const char *publication_name,
+							 Oid *relations,
+							 size_t numrelations)
+{
+	Assert(MyDatabaseId);
+
+	Oid		   *relfilenodes;
+
+	relfilenodes = palloc(sizeof(Oid) * numrelations);
+	YBCGetRelfileNodes(relations, numrelations, relfilenodes);
+
+	HandleYBStatus(YBCPgAlterPublicationAddTables(MyDatabaseId,
+												  publication_name,
+												  relfilenodes,
+												  numrelations));
+
+	pfree(relfilenodes);
+}
+
+void
 YBCDestroyVirtualWalForCDC()
 {
 	/*
@@ -2629,6 +2625,7 @@ YBCDropColumn(Relation rel, AttrNumber attnum)
 										  YbGetRelfileNodeId(rel),
 										  &handle));
 		HandleYBStatus(YBCPgAlterTableDropColumn(handle, attr->attname.data));
+		YbTrackAlteredTableId(RelationGetRelid(rel));
 		HandleYBStatus(YBCPgExecAlterTable(handle));
 	}
 }

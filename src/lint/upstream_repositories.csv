@@ -1,6 +1,6 @@
 local_path,upstream_path,repository,commit
 src/postgres,,https://github.com/yugabyte/postgres,5c839a2a08b9b87a349be97371fac6c5a2873b10
-src/postgres/contrib/passwordcheck,passwordcheck_extra,https://github.com/michaelpq/pg_plugins,66a75ea0ca0706bef7b1e17055aa5fd364189fec
+src/postgres/contrib/passwordcheck,passwordcheck_extra,https://github.com/michaelpq/pg_plugins,a673dc5f0a710bafbfdee2d06ba8578ca781d33b
 src/postgres/contrib/passwordcheck/expected/passwordcheck.out,contrib/passwordcheck/expected/passwordcheck.out,https://github.com/yugabyte/postgres,src/postgres
 src/postgres/contrib/passwordcheck/sql/passwordcheck.sql,contrib/passwordcheck/sql/passwordcheck.sql,https://github.com/yugabyte/postgres,src/postgres
 src/postgres/third-party-extensions/documentdb,,https://github.com/documentdb/documentdb,6d82f06dd5c0852cf1ceea9af015bcacbf71551a

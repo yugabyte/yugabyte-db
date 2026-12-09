@@ -444,7 +444,7 @@ typedef struct GlobalChannelEntry
 static dshash_table *globalChannelTable = NULL;
 static dsa_area *globalChannelDSA = NULL;
 
-bool		yb_enable_listen_notify = false;
+bool		yb_enable_listen_notify = true;
 bool		yb_test_fatal_after_notifs_queue_write = false;
 bool		yb_test_notifs_poller_error_holding_queue_lock = false;
 bool		yb_test_notifs_poller_error_before_init = false;
@@ -920,8 +920,13 @@ static void ybStartNotifsPollerBgWorker(void);
 static void ybWaitForNotifsPollerInit(void);
 static void ybCleanupListenState(ProcNumber unregisteredBackend);
 static void ybStopNotifsPoller(void);
-static BackgroundWorkerHandle *ybShmemNotifsPollerBgwHandle(bool *found);
-static YbNotifsPollerShmemData *ybShmemNotifsPollerData(bool *found);
+
+/*
+ * YB: shmem of the notifications poller. Requested in AsyncShmemRequest(), so
+ * every process, the postmaster included, holds the pointers from startup.
+ */
+static YbNotifsPollerShmemData *ybNotifsPollerShmem = NULL;
+static BackgroundWorkerHandle *ybNotifsPollerBgwHandleShmem = NULL;
 
 /* YB: helper functions for 'notifications poller' bg worker */
 static bool ybIsStaleNotifsPoller(void);
@@ -1155,6 +1160,16 @@ AsyncShmemRequest(void *arg)
 					 .buffer_tranche_id = LWTRANCHE_NOTIFY_BUFFER,
 					 .bank_tranche_id = LWTRANCHE_NOTIFY_SLRU,
 		);
+
+	/* YB */
+	ShmemRequestStruct(.name = "YbNotifsPollerData",
+					   .size = sizeof(YbNotifsPollerShmemData),
+					   .ptr = (void **) &ybNotifsPollerShmem,
+		);
+	ShmemRequestStruct(.name = "YbNotifsPollerBgwHandle",
+					   .size = YbBackgroundWorkerHandleSize(),
+					   .ptr = (void **) &ybNotifsPollerBgwHandleShmem,
+		);
 }
 
 static void
@@ -1179,6 +1194,10 @@ AsyncShmemInit(void *arg)
 		/* YB */
 		QUEUE_BACKEND_YB_NEEDS_CHANNEL_PURGE(i) = false;
 	}
+
+	/* YB */
+	memset(ybNotifsPollerShmem, 0, sizeof(YbNotifsPollerShmemData));
+	memset(ybNotifsPollerBgwHandleShmem, 0, YbBackgroundWorkerHandleSize());
 
 	/*
 	 * During start or reboot, clean out the pg_notify directory.
@@ -1824,14 +1843,7 @@ BecomeRegisteredListener(void)
 
 	if (!ybIsFirstListenerOnNode)
 	{
-		static YbNotifsPollerShmemData *poller_data = NULL;
-
-		if (poller_data == NULL)
-		{
-			bool		found;
-
-			poller_data = ybShmemNotifsPollerData(&found);
-		}
+		YbNotifsPollerShmemData *poller_data = ybNotifsPollerShmem;
 
 		if (poller_data->has_runtime_error)
 		{
@@ -1846,8 +1858,7 @@ BecomeRegisteredListener(void)
 	}
 	else
 	{
-		bool		found;
-		YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData(&found);
+		YbNotifsPollerShmemData *poller_data = ybNotifsPollerShmem;
 
 		/*
 		 * This listener starts a new poller, with a new id. Reset what the
@@ -1882,8 +1893,7 @@ BecomeRegisteredListener(void)
 	 */
 	if (IsYugaByteEnabled())
 	{
-		bool		found;
-		TimestampTz poller_id = ybShmemNotifsPollerData(&found)->poller_id;
+		TimestampTz poller_id = ybNotifsPollerShmem->poller_id;
 
 		max = head;
 		if (ybListenerQueueScanCurrentXactState.poller_id != poller_id)
@@ -2464,8 +2474,7 @@ YbCleanupListenStateForProc(PGPROC *proc)
 static void
 ybCleanupListenState(ProcNumber unregisteredBackend)
 {
-	bool		found;
-	YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData(&found);
+	YbNotifsPollerShmemData *poller_data = ybNotifsPollerShmem;
 	bool		noListenersRemain = QUEUE_FIRST_LISTENER == INVALID_PROC_NUMBER;
 
 	/*
@@ -2516,17 +2525,14 @@ ybCleanupListenState(ProcNumber unregisteredBackend)
 static void
 ybStopNotifsPoller(void)
 {
-	bool		found;
-	YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData(&found);
+	YbNotifsPollerShmemData *poller_data = ybNotifsPollerShmem;
 
 	poller_data->poller_id = 0;
 
-	if (found && poller_data->has_bgw_handle)
+	if (poller_data->has_bgw_handle)
 	{
-		BackgroundWorkerHandle *shm_handle =
-			ybShmemNotifsPollerBgwHandle(&found);
+		BackgroundWorkerHandle *shm_handle = ybNotifsPollerBgwHandleShmem;
 
-		Assert(found);
 		TerminateBackgroundWorker(shm_handle);
 		if (MyProcPid == PostmasterPid)
 			BackgroundWorkerStateChange(false);
@@ -3767,14 +3773,7 @@ ProcessIncomingNotify(bool flush)
 
 	if (IsYugaByteEnabled())
 	{
-		static YbNotifsPollerShmemData *poller_data = NULL;
-
-		if (poller_data == NULL)
-		{
-			bool		found;
-
-			poller_data = ybShmemNotifsPollerData(&found);
-		}
+		YbNotifsPollerShmemData *poller_data = ybNotifsPollerShmem;
 
 		if (poller_data->has_runtime_error)
 			ereport(FATAL,
@@ -4164,8 +4163,7 @@ ybStartNotifsPollerBgWorker(void)
 	BackgroundWorker worker;
 	BackgroundWorkerHandle *local_handle;
 	BackgroundWorkerHandle *shm_handle;
-	bool		found;
-	YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData(&found);
+	YbNotifsPollerShmemData *poller_data = ybNotifsPollerShmem;
 
 	memset(&worker, 0, sizeof(worker));
 	sprintf(worker.bgw_name, "notifications poller");
@@ -4191,7 +4189,7 @@ ybStartNotifsPollerBgWorker(void)
 	 * registration, so it is valid before the worker starts and across its
 	 * restarts.
 	 */
-	shm_handle = ybShmemNotifsPollerBgwHandle(&found);
+	shm_handle = ybNotifsPollerBgwHandleShmem;
 	LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
 	memcpy(shm_handle, local_handle, YbBackgroundWorkerHandleSize());
 	poller_data->has_bgw_handle = true;
@@ -4214,16 +4212,9 @@ ybStartNotifsPollerBgWorker(void)
 static bool
 ybNotifsPollerExited(YbNotifsPollerShmemData *poller_data, pid_t *seen_pid)
 {
-	static BackgroundWorkerHandle *shm_handle = NULL;
+	BackgroundWorkerHandle *shm_handle = ybNotifsPollerBgwHandleShmem;
 	BgwHandleStatus status = BGWH_NOT_YET_STARTED;
 	pid_t		pid = 0;
-
-	if (shm_handle == NULL)
-	{
-		bool		found;
-
-		shm_handle = ybShmemNotifsPollerBgwHandle(&found);
-	}
 
 	/*
 	 * No handle: the LISTEN starting the poller has not registered it yet,
@@ -4259,16 +4250,9 @@ ybNotifsPollerExited(YbNotifsPollerShmemData *poller_data, pid_t *seen_pid)
 static void
 ybWaitForNotifsPollerInit(void)
 {
-	static YbNotifsPollerShmemData *poller_data = NULL;
+	YbNotifsPollerShmemData *poller_data = ybNotifsPollerShmem;
 	char		error_message[sizeof(poller_data->error_message)];
 	pid_t		poller_pid = 0;
-
-	if (poller_data == NULL)
-	{
-		bool		found;
-
-		poller_data = ybShmemNotifsPollerData(&found);
-	}
 
 	for (;;)
 	{
@@ -4318,20 +4302,6 @@ ybWaitForNotifsPollerInit(void)
 			 (error_message[0] ? errdetail("%s", error_message) : 0),
 			 errhint("Retry the LISTEN. If it keeps failing, check the "
 					 "server log.")));
-}
-
-static BackgroundWorkerHandle *
-ybShmemNotifsPollerBgwHandle(bool *found)
-{
-	return ShmemInitStruct("YbNotifsPollerBgwHandle",
-						   YbBackgroundWorkerHandleSize(), found);
-}
-
-static YbNotifsPollerShmemData *
-ybShmemNotifsPollerData(bool *found)
-{
-	return ShmemInitStruct("YbNotifsPollerData",
-						   sizeof(YbNotifsPollerShmemData), found);
 }
 
 void
@@ -4393,17 +4363,8 @@ ybNotifsPublications()
 static bool
 ybIsStaleNotifsPoller(void)
 {
-	static YbNotifsPollerShmemData *poller_data = NULL;
-
-	if (poller_data == NULL)
-	{
-		bool		found;
-
-		poller_data = ybShmemNotifsPollerData(&found);
-	}
-
 	Assert(LWLockHeldByMe(NotifyQueueLock));
-	return poller_data->poller_id != ybNotifsPollerId;
+	return ybNotifsPollerShmem->poller_id != ybNotifsPollerId;
 }
 
 /*
@@ -4451,15 +4412,7 @@ ybCheckNotifsStreamNotExpired(void)
 static void
 ybNotifsPollerRecordProgress(void)
 {
-	static YbNotifsPollerShmemData *poller_data = NULL;
-
-	if (poller_data == NULL)
-	{
-		bool		found;
-
-		poller_data = ybShmemNotifsPollerData(&found);
-	}
-	poller_data->last_progress_time = GetCurrentTimestamp();
+	ybNotifsPollerShmem->last_progress_time = GetCurrentTimestamp();
 }
 
 /*
@@ -4473,8 +4426,7 @@ ybNotifsPollerRecordProgress(void)
 static void
 ybNotifsPollerExitOnError(const ErrorData *edata)
 {
-	bool		found;
-	YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData(&found);
+	YbNotifsPollerShmemData *poller_data = ybNotifsPollerShmem;
 	TimestampTz now = GetCurrentTimestamp();
 	char		message[sizeof(poller_data->error_message)];
 	int			len;
@@ -4530,8 +4482,7 @@ ybNotifsPollerExitOnError(const ErrorData *edata)
 static void
 ybNotifsPollerInit(void)
 {
-	bool		shmem_found;
-	YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData(&shmem_found);
+	YbNotifsPollerShmemData *poller_data = ybNotifsPollerShmem;
 	List	   *publications = NIL;
 	MemoryContext caller_context = CurrentMemoryContext;
 

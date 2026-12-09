@@ -257,5 +257,6 @@ extern void ForgetPortalSnapshots(void);
 extern void YbForEachPortal(void (*callback) (Portal portal));
 extern bool YbHasHoldablePortal(void);
 extern void YbConnMgrLatchIfCursorExcluded(Portal portal);
+extern bool YbHasOpenPortal(const char *exclude_portal);
 
 #endif							/* PORTAL_H */

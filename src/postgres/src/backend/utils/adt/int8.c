@@ -27,8 +27,8 @@
 #include "utils/fmgroids.h"
 
 /* YB includes */
-#include <inttypes.h>
 #include "varatt.h"
+#include <inttypes.h>
 
 typedef struct
 {

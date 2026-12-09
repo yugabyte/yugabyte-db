@@ -113,6 +113,18 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     return flagMap;
   }
 
+  private static final String PUBLICATION_SCOPED_SLOTS_FLAG =
+      "TEST_cdcsdk_enable_publication_scoped_replication_slots";
+
+  // Masters check the flag when binding a slot; postgres gets it from the tserver at startup.
+  private void restartClusterWithPublicationScopedSlots() throws Exception {
+    Map<String, String> masterFlags = super.getMasterFlags();
+    masterFlags.put(PUBLICATION_SCOPED_SLOTS_FLAG, "true");
+    Map<String, String> tserverFlags = super.getTServerFlags();
+    tserverFlags.put(PUBLICATION_SCOPED_SLOTS_FLAG, "true");
+    restartClusterWithFlags(masterFlags, tserverFlags);
+  }
+
   private void assertReplicationSlotExists(String slotName, boolean expectedExists)
       throws Exception {
     try (Statement stmt = connection.createStatement()) {
@@ -1402,7 +1414,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
   @Test
   public void replicationSlotBoundToPublicationErrorCases() throws Exception {
     HostAndPort masterLeader = getMasterLeaderAddress();
-    setServerFlag(masterLeader, "cdcsdk_enable_publication_scoped_replication_slots", "false");
+    setServerFlag(masterLeader, PUBLICATION_SCOPED_SLOTS_FLAG, "false");
 
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("DROP TABLE IF EXISTS test1");
@@ -1414,14 +1426,12 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     }
     Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
 
-    // With the preview flag off, binding a slot to a publication is rejected.
+    // With the flag off, binding a slot to a publication is rejected.
     executeExpectingError(conn,
         "CREATE_REPLICATION_SLOT rs1 LOGICAL yboutput (yb_publication 'pub1')",
         "replication slot cannot be bound to a publication");
 
-    setServerFlag(masterLeader, "allowed_preview_flags_csv",
-        "cdcsdk_enable_publication_scoped_replication_slots");
-    setServerFlag(masterLeader, "cdcsdk_enable_publication_scoped_replication_slots", "true");
+    setServerFlag(masterLeader, PUBLICATION_SCOPED_SLOTS_FLAG, "true");
 
     // The yb_publication option is accepted and the slot is created.
     try (Statement stmt = conn.createStatement()) {
@@ -1495,11 +1505,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
 
   @Test
   public void replicationConnectionConsumptionWithPublicationBoundSlot() throws Exception {
-    Map<String, String> masterFlags = super.getMasterFlags();
-    masterFlags.put(
-        "allowed_preview_flags_csv", "cdcsdk_enable_publication_scoped_replication_slots");
-    masterFlags.put("cdcsdk_enable_publication_scoped_replication_slots", "true");
-    restartClusterWithFlags(masterFlags, Collections.emptyMap());
+    restartClusterWithPublicationScopedSlots();
 
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("DROP TABLE IF EXISTS test1");
@@ -1590,6 +1596,50 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     pub1Stream.close();
     pubAllStream.close();
     regularStream.close();
+  }
+
+  @Test
+  public void replicationConnectionConsumptionAfterAlterPublicationAddTable() throws Exception {
+    restartClusterWithPublicationScopedSlots();
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("DROP TABLE IF EXISTS test1");
+      stmt.execute("DROP TABLE IF EXISTS test2");
+      stmt.execute("CREATE TABLE test1 (a int primary key, b text)");
+      stmt.execute("CREATE TABLE test2 (a int primary key, b text)");
+      // The slot starts out covering test1 only, so test2 gets no retention barriers and no
+      // cdc_state entries until it joins the publication below.
+      stmt.execute("CREATE PUBLICATION pub1 FOR TABLE test1");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    try (Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE_REPLICATION_SLOT bound_slot_pub1 LOGICAL yboutput "
+          + "(yb_publication 'pub1', SNAPSHOT 'nothing')");
+    }
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO test1 VALUES (1, 'abcd')");
+      // Adds test2 to the slot bound to pub1: the master adds it to the stream, sets the
+      // retention barriers on its tablets and writes its cdc_state entries, all before this DDL
+      // commits. Without that, the insert below would not be streamable.
+      stmt.execute("ALTER PUBLICATION pub1 ADD TABLE test2");
+      stmt.execute("INSERT INTO test2 VALUES (1, 'efgh')");
+    }
+
+    // 2 transactions * (BEGIN, INSERT, COMMIT) + 1 RELATION per table = 8 messages.
+    PGReplicationStream stream = conn.unwrap(PGConnection.class)
+                                     .getReplicationAPI()
+                                     .replicationStream()
+                                     .logical()
+                                     .withSlotName("bound_slot_pub1")
+                                     .withStartPosition(LogSequenceNumber.valueOf(0L))
+                                     .withSlotOption("proto_version", 1)
+                                     .withSlotOption("publication_names", "pub1")
+                                     .start();
+    assertPublicationBoundStreamMessages(stream, 8, 2 /* expectedInserts */,
+        0 /* expectedUpdates */, new HashSet<>(Arrays.asList("test1", "test2")));
+    stream.close();
   }
 
   private void assertPublicationBoundStreamMessages(PGReplicationStream stream, int totalMessages,
@@ -3441,6 +3491,63 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     assertEquals(expectedResult, result);
 
     stream.close();
+  }
+
+  @Test
+  public void testStreamingWithSerializableDatabaseDefault() throws Exception {
+    assertStreamingWithSerializableDefault("DATABASE " + DEFAULT_PG_DATABASE);
+  }
+
+  @Test
+  public void testStreamingWithSerializableRoleDefault() throws Exception {
+    assertStreamingWithSerializableDefault("ROLE " + TEST_PG_USER);
+  }
+
+  // The walsender reads at a passed read time, which a SERIALIZABLE transaction cannot use, so
+  // streaming must work while the database or role defaults to SERIALIZABLE.
+  private void assertStreamingWithSerializableDefault(String alterTarget) throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t1 (a int primary key, b text)");
+      stmt.execute("ALTER " + alterTarget + " SET default_transaction_isolation = 'serializable'");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_serializable_default", "test_decoding");
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO t1 VALUES(1, 'abcd')");
+    }
+
+    PGReplicationStream stream = replConnection.replicationStream()
+                                     .logical()
+                                     .withSlotName("test_serializable_default")
+                                     .withStartPosition(LogSequenceNumber.valueOf(0L))
+                                     .withSlotOption("include-xids", false)
+                                     .start();
+    assertEquals(
+        Arrays.asList(
+            "BEGIN",
+            "table public.t1: INSERT: a[integer]:1 b[text]:'abcd'",
+            "COMMIT"),
+        receiveStringMessages(stream, 3));
+    stream.close();
+
+    // SQL on the same connection after streaming works and runs under SERIALIZABLE again.
+    try (Statement stmt = conn.createStatement()) {
+      assertOneRow(stmt, "SELECT * FROM t1", 1, "abcd");
+      assertOneRow(stmt, "SHOW transaction_isolation", "serializable");
+
+      // SHOW reads PG's setting, which streaming never changes. A read at yb_read_time checks the
+      // isolation level pggate gets: pggate rejects it under SERIALIZABLE only.
+      long readTime = getSingleRow(stmt,
+          "SELECT ((EXTRACT (EPOCH FROM CURRENT_TIMESTAMP))*1000000)::bigint").getLong(0);
+      stmt.execute("SET yb_read_time TO " + readTime);
+      runInvalidQuery(stmt, "SELECT * FROM t1",
+          "Transactions with serializable isolation can not be performed while yb_read_time "
+              + "is set to nonzero");
+    }
+    conn.close();
   }
 
   @Test

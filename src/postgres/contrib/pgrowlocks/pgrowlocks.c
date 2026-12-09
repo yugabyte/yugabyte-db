@@ -43,6 +43,9 @@
 #include "utils/tuplestore.h"
 #include "utils/varlena.h"
 
+/* YB includes */
+#include "pg_yb_utils.h"
+
 PG_MODULE_MAGIC_EXT(
 					.name = "pgrowlocks",
 					.version = PG_VERSION
@@ -100,6 +103,12 @@ pgrowlocks(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("only heap AM is supported")));
+
+	/*
+	 * YB: row locks on YB tables are held in DocDB, not in tuple headers, and
+	 * the heap scan below would misread the YB scan descriptor.
+	 */
+	YbRejectPageAccess(rel);
 
 	/*
 	 * check permissions: must have SELECT on table or be in
