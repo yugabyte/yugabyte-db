@@ -83,9 +83,11 @@ ORDER BY samples DESC;
 
 The predicate subtracts `sample_time` from `now()` so that each node can apply it. `now()` is evaluated once on the node you are connected to and sent to each node as a parameter, and subtracting two timestamps and comparing intervals can both be pushed down.
 
-The more familiar form, `sample_time >= now() - interval '10 minutes'`, returns the same rows, but `timestamptz - interval` can't be pushed down {{<issue 32085>}}. That filter runs on the node you are connected to, after every sample in every node's buffer has crossed the network. For day or month intervals, the two forms differ: the rewritten form compares elapsed time (1 day = 24 hours, 1 month = 30 days) rather than calendar days and months in the session time zone.
+The more familiar form, `sample_time >= now() - interval '10 minutes'`, returns the same rows, but `timestamptz - interval` can't be pushed down (issue {{<issue 32085>}}). That filter runs on the node you are connected to, after every sample in every node's buffer has crossed the network. For day or month intervals, the two forms differ: the rewritten form compares elapsed time (1 day = 24 hours, 1 month = 30 days) rather than calendar days and months in the session time zone.
 
-`EXPLAIN (ANALYZE, VERBOSE, COSTS OFF)` shows the difference. The following excerpts show one node's Foreign Scan from each plan on a three-node cluster. With `sample_time >= now() - interval '10 minutes'`, each node returns every sample, including `sample_time`, and the local Filter discards most of them:
+`EXPLAIN (ANALYZE, VERBOSE, COSTS OFF)` shows the difference. The following excerpts show one node's Foreign Scan from each plan on a three-node cluster.
+
+With `sample_time >= now() - interval '10 minutes'`, each node returns every sample, including `sample_time`, and the local Filter discards most of them:
 
 ```output
 ->  Foreign Scan on pg_catalog."gv$yb_active_session_history" "gv$yb_active_session_history_2" (actual time=42.730..42.731 rows=0 loops=1)
@@ -106,7 +108,7 @@ With `now() - sample_time <= interval '10 minutes'`, the filter is in the Remote
       Tablet Server: c0fd440945ba4f258377ba7dfb565bce
 ```
 
-To keep these predicates on the node you are connected to, set [`postgres_fdw.yb_enable_global_views_stable_func_pushdown`](../../../launch-and-manage/monitor-and-alert/cluster-wide-db-views/#additional-configuration) to `off`.
+To keep these predicates on the node you are connected to, set [postgres_fdw.yb_enable_global_views_stable_func_pushdown](../../../launch-and-manage/monitor-and-alert/cluster-wide-db-views/#postgres-fdw-yb-enable-global-views-stable-func-pushdown) to `off`.
 
 ### Per-node aggregates
 

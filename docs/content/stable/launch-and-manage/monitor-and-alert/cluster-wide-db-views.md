@@ -122,63 +122,77 @@ A cluster-wide database view whose source view comes from an extension disappear
 
 ## Best practices
 
-- **Filter before you aggregate.**
+### Filter before you aggregate
 
-    WHERE clauses are pushed to each node, so they cut both remote work and network traffic. Pushdown covers immutable expressions, `now()`, and the SQL value functions `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`, `LOCALTIME`, `LOCALTIMESTAMP`, `CURRENT_USER`, `SESSION_USER`, `USER`, `CURRENT_ROLE`, and `CURRENT_CATALOG`. These functions are evaluated once on the node you are connected to, and the value is sent to each node as part of the remote filter. `CURRENT_SCHEMA` is not pushed down. A comparison that mixes `timestamp with time zone` and `timestamp without time zone`, such as a `timestamptz` column compared with `LOCALTIMESTAMP`, is also evaluated locally, because that comparison operator depends on the session time zone. Compare `timestamptz` columns with `now()` or `CURRENT_TIMESTAMP` instead.
+WHERE clauses are pushed to each node, so they cut both remote work and network traffic. Pushdown covers immutable expressions, `now()`, and the SQL value functions `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`, `LOCALTIME`, `LOCALTIMESTAMP`, `CURRENT_USER`, `SESSION_USER`, `USER`, `CURRENT_ROLE`, and `CURRENT_CATALOG`. These functions are evaluated once on the node you are connected to, and the value is sent to each node as part of the remote filter. `CURRENT_SCHEMA` is not pushed down.
 
-    A predicate that adds or subtracts an interval, such as `sample_time >= now() - interval '10 minutes'`, is evaluated on the node you are connected to, because `timestamptz - interval` can't be pushed down. Other conditions ANDed with it in the same WHERE clause are still pushed down. To push the whole predicate down, subtract the column from `now()` instead:
+A comparison that mixes `timestamp with time zone` and `timestamp without time zone`, such as a `timestamptz` column compared with `LOCALTIMESTAMP`, is also evaluated locally, because that comparison operator depends on the session time zone. Compare `timestamptz` columns with `now()` or `CURRENT_TIMESTAMP` instead.
 
-    ```plpgsql
-    WHERE now() - sample_time <= interval '10 minutes'
-    ```
+A predicate that adds or subtracts an interval, such as `sample_time >= now() - interval '10 minutes'`, is evaluated on the node you are connected to, because `timestamptz - interval` can't be pushed down. Other conditions ANDed with it in the same WHERE clause are still pushed down. To push the whole predicate down, subtract the column from `now()` instead:
 
-    Subtracting two timestamps and comparing intervals can both be pushed down, so each node applies the filter, with `now()` sent as a parameter. For hour, minute, and second intervals, this returns the same rows as the original form. For day or month intervals, it compares elapsed time (1 day = 24 hours, 1 month = 30 days) rather than calendar days and months in the session time zone. See the [wait-event distribution example](../../../explore/observability/cluster-wide-db-views/#wait-event-distribution) for the EXPLAIN output of both forms.
+```plpgsql
+WHERE now() - sample_time <= interval '10 minutes'
+```
 
-    LIMIT is not pushed down, so `ORDER BY ... LIMIT 10` still fetches every matching row from every node.
+Subtracting two timestamps and comparing intervals can both be pushed down, so each node applies the filter, with `now()` sent as a parameter. For hour, minute, and second intervals, this returns the same rows as the original form. For day or month intervals, it compares elapsed time (1 day = 24 hours, 1 month = 30 days) rather than calendar days and months in the session time zone. See the [wait-event distribution example](../../../explore/observability/cluster-wide-db-views/#wait-event-distribution) for the EXPLAIN output of both forms.
 
-- **Include `server_uuid` in the GROUP BY to count or aggregate per node.**
+LIMIT is not pushed down, so `ORDER BY ... LIMIT 10` still fetches every matching row from every node.
 
-    When the GROUP BY includes `server_uuid`, in any position, each node runs the whole aggregate and returns only its groups, so far fewer rows cross the network:
+### Aggregate per node
 
-    ```plpgsql
-    SELECT server_uuid, wait_event_component, count(*) AS samples
-    FROM gv$yb_active_session_history
-    GROUP BY server_uuid, wait_event_component;
-    ```
+To count or aggregate per node, include `server_uuid` in the GROUP BY. When the GROUP BY includes `server_uuid`, in any position, each node runs the whole aggregate and returns only its groups, so far fewer rows cross the network:
 
-    In EXPLAIN output, each Foreign Scan reads `Relations: Aggregate on (...)` and its Remote SQL ends in GROUP BY. See the [per-node aggregates example](../../../explore/observability/cluster-wide-db-views/#per-node-aggregates).
+```plpgsql
+SELECT server_uuid, wait_event_component, count(*) AS samples
+FROM gv$yb_active_session_history
+GROUP BY server_uuid, wait_event_component;
+```
 
-- **Restrict the query to the nodes you care about with a `server_uuid` filter.**
+In EXPLAIN output, each Foreign Scan reads `Relations: Aggregate on (...)` and its Remote SQL ends in GROUP BY. See the [per-node aggregates example](../../../explore/observability/cluster-wide-db-views/#per-node-aggregates).
 
-    A filter on literal UUIDs is applied while the query is planned, so the other nodes are never contacted at all. This works for `=`, `IN`, `<>`, and `NOT IN`, and for combinations of these with AND and OR:
+### Restrict the query to specific nodes
 
-    ```plpgsql
-    SELECT * FROM gv$pg_stat_activity
-    WHERE server_uuid = '19e489ef49db4d47afda3bb039ff970a';
-    ```
+To query only the nodes you care about, filter on `server_uuid`. A filter on literal UUIDs is applied while the query is planned, so the other nodes are never contacted at all. This works for `=`, `IN`, `<>`, and `NOT IN`, and for combinations of these with AND and OR:
 
-    ```plpgsql
-    SELECT * FROM gv$pg_stat_activity
-    WHERE server_uuid IN ('19e489ef49db4d47afda3bb039ff970a',
-                          'b0125150aeae4dcd83a4c87c29de743a');
-    ```
+```plpgsql
+SELECT * FROM gv$pg_stat_activity
+WHERE server_uuid = '19e489ef49db4d47afda3bb039ff970a';
+```
 
-    A UUID that reaches the query as a parameter is not used to prune nodes. The query still returns the right answer, but every node is queried. Prepared statements and PL/pgSQL functions produce exactly that, so inline the UUID when the pruning matters. Pruning also requires `enable_partition_pruning`, which is on by default. EXPLAIN shows the difference: one Foreign Scan per node that survives the filter.
+```plpgsql
+SELECT * FROM gv$pg_stat_activity
+WHERE server_uuid IN ('19e489ef49db4d47afda3bb039ff970a',
+                      'b0125150aeae4dcd83a4c87c29de743a');
+```
 
-- **Check for WARNING messages on results you intend to act on.**
+A UUID that reaches the query as a parameter is not used to prune nodes. The query still returns the right answer, but every node is queried. Prepared statements and PL/pgSQL functions produce exactly that, so inline the UUID when the pruning matters. Pruning also requires `enable_partition_pruning`, which is on by default. EXPLAIN shows the difference: one Foreign Scan per node that survives the filter.
 
-     A skipped node and a node with nothing to report both contribute zero rows, and the warning is the only thing that tells them apart. The warnings reach the client as ordinary notice messages: ysqlsh prints them above the result set, and drivers expose them through whatever they use for server notices (`PQsetNoticeProcessor` in libpq, `Statement.getWarnings()` in JDBC). Application code that never looks at notices will not see them.
+### Check for warnings
 
-- **Aggregate `pg_stat_statements` by `queryid`, not by node.**
+Check for WARNING messages on results you intend to act on. A skipped node and a node with nothing to report both contribute zero rows, and the warning is the only thing that tells them apart. The warnings reach the client as ordinary notice messages: ysqlsh prints them above the result set, and drivers expose them through whatever they use for server notices (`PQsetNoticeProcessor` in libpq, `Statement.getWarnings()` in JDBC). Application code that never looks at notices will not see them.
 
-    The same statement carries a separate row and separate counters on every node it ran on.
+### Aggregate pg_stat_statements by queryid
+
+The same statement carries a separate row and separate counters on every node it ran on, so aggregate `gv$pg_stat_statements` by `queryid` rather than by node.
 
 ## Additional configuration
 
-| Setting | Details |
-| :--- | :------ |
-| [`remote_pg_query_execution_rpc_timeout_ms`](../../../reference/configuration/yb-tserver/#remote-pg-query-execution-rpc-timeout-ms) | Per-node timeout, in milliseconds, for the RPC that carries a cluster-wide database view's remote query. Runtime-modifiable. A node that exceeds it is skipped with a WARNING and the query returns rows from the remaining nodes.<br>Default: `15000` |
-| `postgres_fdw.yb_enable_global_views_stable_func_pushdown` | YSQL configuration parameter that pushes `now()` and the SQL value functions (such as `CURRENT_TIMESTAMP` and `CURRENT_USER`) in a cluster-wide database view's WHERE clause down to each node. Any user can set it. Set it to `off` to evaluate these predicates on the node you are connected to.<br>Default: `on` |
+##### remote_pg_query_execution_rpc_timeout_ms
+
+{{% tags/wrap %}}
+{{<tags/feature/t-server>}}
+Default: `15000`
+{{% /tags/wrap %}}
+
+Per-node timeout, in milliseconds, for the RPC that carries a cluster-wide database view's remote query. Runtime-modifiable. A node that exceeds it is skipped with a WARNING and the query returns rows from the remaining nodes. See [remote_pg_query_execution_rpc_timeout_ms](../../../reference/configuration/yb-tserver/#remote-pg-query-execution-rpc-timeout-ms) in the YB-TServer reference.
+
+##### postgres_fdw.yb_enable_global_views_stable_func_pushdown
+
+{{% tags/wrap %}}
+Default: `on`
+{{% /tags/wrap %}}
+
+YSQL configuration parameter that pushes `now()` and the SQL value functions (such as `CURRENT_TIMESTAMP` and `CURRENT_USER`) in a cluster-wide database view's WHERE clause down to each node. Any user can set it. Set it to `off` to evaluate these predicates on the node you are connected to.
 
 ## Limitations
 
