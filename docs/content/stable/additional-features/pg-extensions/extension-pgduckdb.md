@@ -22,7 +22,7 @@ Available in v2026.2 and later.
 
 ## Enable pg_duckdb
 
-pg_duckdb is gated behind the [`ysql_yb_enable_pg_duckdb`](../../../reference/configuration/yb-tserver/#ysql-yb-enable-pg-duckdb) preview flag and is not available on sanitizer (ASAN/TSAN) builds.
+pg_duckdb is gated behind the [`ysql_yb_enable_pg_duckdb`](../../../reference/configuration/yb-tserver/#ysql-yb-enable-pg-duckdb) preview flag.
 
 To enable the pg_duckdb extension:
 

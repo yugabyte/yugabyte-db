@@ -2840,7 +2840,7 @@ Default: `false`
 
 Enables the [pg_duckdb](../../../additional-features/pg-extensions/extension-pgduckdb/) extension for data-lake I/O (Parquet, CSV, and JSON import and export). Available in v2026.2 and later.
 
-This is a preview flag, so it also needs to be added to the [allowed_preview_flags_csv](#allowed-preview-flags-csv) list. Not available on sanitizer (ASAN/TSAN) builds.
+This is a preview flag, so it also needs to be added to the [allowed_preview_flags_csv](#allowed-preview-flags-csv) list.
 
 ##### --ysql_enable_write_pipelining
 
