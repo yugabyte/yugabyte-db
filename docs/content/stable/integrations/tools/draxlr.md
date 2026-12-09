@@ -23,9 +23,9 @@ type: docs
 
 Your YugabyteDB cluster should be up and running. Refer to [YugabyteDB prerequisites](../#yugabytedb-prerequisites).
 
-Draxlr runs in the cloud, so your cluster must accept connections from Draxlr's IP address, `54.205.255.226`:
+Draxlr runs in the cloud, so your cluster must accept connections from Draxlr's IP address. For the current address, refer to [Allow Draxlr's IP Address](https://docs.draxlr.com/docs/database-credentials/yugabyte#allow-draxlrs-ip-address) in the Draxlr documentation.
 
-- For YugabyteDB Aeon clusters, [add the address to the cluster IP allow list](/stable/yugabyte-cloud/cloud-secure-clusters/add-connections/).
+- For YugabyteDB Aeon clusters, add the address to the [cluster IP allow list](/stable/yugabyte-cloud/cloud-secure-clusters/add-connections/).
 - For self-managed clusters, allow the address on port 5433 in your firewall, or connect through an SSH tunnel.
 
 A cluster that listens only on `localhost` is not reachable from Draxlr.
