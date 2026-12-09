@@ -3125,7 +3125,7 @@ Result<TabletPeerPtr> TSTabletManager::OpenOrCreateLocalCatalogTablet(
         // to mark dirty on a state change. The callback still has to be a live one: consensus
         // invokes it as soon as it starts.
         Bind(&IgnoreLocalCatalogTabletStateChange),
-        metric_registry_, this, persistence_gate_.get(), server_->client_future());
+        metric_registry_, this, persistence_gate_.get(), nullptr, server_->client_future());
   };
 
   if (reuse_existing) {
