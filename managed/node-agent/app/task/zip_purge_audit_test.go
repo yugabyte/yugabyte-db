@@ -191,7 +191,7 @@ func TestArchiveKeepsMultiLineYsqlAuditRecordsForACustomLogLinePrefix(t *testing
 func TestArchiveKeepsYsqlJsonlogAuditRecords(t *testing.T) {
 	fixture := strings.Join([]string{
 		`{"timestamp":"2024-04-19 15:26:08.973 UTC","pid":10011,"error_severity":"LOG",` +
-			`"message":"AUDIT: SESSION,1,1,WRITE,INSERT,,,\"INSERT INTO t1\\nVALUES (1);\",<none>"}`,
+			`"message":"AUDIT: SESSION,1,1,WRITE,INSERT,,,\"INSERT INTO t1\nVALUES (1);\",<none>"}`,
 		`{"timestamp":"2024-04-19 15:26:09.100 UTC","pid":10011,"error_severity":"LOG",` +
 			`"message":"statement: SELECT '\",\"message\":\"AUDIT: fake'"}`,
 		"",
@@ -200,7 +200,7 @@ func TestArchiveKeepsYsqlJsonlogAuditRecords(t *testing.T) {
 	got := runAuditArchiveTo(t, fixture, "archive_postgres_audit_lines", "postgresql-4.json", "",
 		"postgresql-4.audit.json.gz")
 
-	if !strings.Contains(got, `INSERT INTO t1\\nVALUES (1);`) {
+	if !strings.Contains(got, `INSERT INTO t1\nVALUES (1);`) {
 		t.Errorf("jsonlog audit record missing\ngot:\n%s", got)
 	}
 	if strings.Contains(got, "statement: SELECT") {
