@@ -355,9 +355,11 @@ public class UniverseControllerRequestBinder {
 
       // Param classes extending UpgradeWithGFlags (e.g. GFlagsUpgradeParams and ResizeNodeParams)
       // skips this; UpgradeUniverseHandler has separate logic because we need to consider payload
-      // gflags too. Other upgrades will use copyGFlagsFromUniverseDetails here.
+      // gflags too. Other upgrades keep the stored gflags: Kubernetes upgrades pass these clusters'
+      // gflags to Helm. copyGFlagsFromUniverseDetails still restores the Kubernetes overrides.
       if (!UpgradeWithGFlags.class.isAssignableFrom(paramType)) {
         copyGFlagsFromUniverseDetails(taskParams, universe);
+        GFlagsUtil.keepStoredGFlags(taskParams.clusters, universe);
       }
 
       // V1 clients send the legacy flat schema; persist/operate on ProviderSpecification.
