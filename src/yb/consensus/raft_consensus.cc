@@ -109,8 +109,11 @@ TAG_FLAG(leader_failure_max_missed_heartbeat_periods, advanced);
 DEFINE_RUNTIME_double(leader_failure_detection_max_jitter_fraction, 0.25,
     "Maximum random delay a follower adds to the leader failure timeout, as a fraction of "
     "raft_heartbeat_interval_ms. Spreads out the followers' elections after the leader fails, so "
-    "that their votes don't split. Also the minimum delay before a candidate retries an election "
-    "it lost to a split vote. 0 disables the jitter.");
+    "that their votes don't split. Votes can still split when two followers time out within one "
+    "network delay of each other, so clusters with high latency between replicas, such as "
+    "multi-region ones, should raise this, up to about 1. Each failover then takes on average half "
+    "the maximum delay longer. Also the minimum delay before a candidate retries an election it "
+    "lost to a split vote. 0 disables the jitter on the failure timeout.");
 TAG_FLAG(leader_failure_detection_max_jitter_fraction, advanced);
 DEFINE_validator(leader_failure_detection_max_jitter_fraction, FLAG_GE_VALUE_VALIDATOR(0.0));
 
