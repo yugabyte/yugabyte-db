@@ -5,6 +5,8 @@ linkTitle: Integrations
 description: Integrate popular third party tools with YugabyteDB, including Presto, Prisma, Sequelize, Spring, Flyway, Django, Hasura, Kafka.
 headcontent: Use YugabyteDB with popular third-party integrations
 type: indexpage
+rightNav:
+  hideH4: true
 cascade:
   unversioned: true
 showRightNav: true
@@ -12,18 +14,21 @@ showRightNav: true
 
 Because YugabyteDB is wire compatible with PostgreSQL, most PostgreSQL client drivers, ORM frameworks, and other types of third-party database tools designed for PostgreSQL are compatible with YugabyteDB.
 
-Yugabyte has partnered with open-source projects and vendors to support the following popular PostgreSQL tools.
+{{< tip title="Docs MCP Server" >}}
+Developing with YugabyteDB? Access the YugabyteDB Docs AI from your IDE or CLI. See [Docs MCP Server](/stable/reference/docs-mcp-server/).
+{{< /tip >}}
+
+## Support
+
+Yugabyte has partnered with open-source projects and vendors to support many popular PostgreSQL tools, listed with Full or Partial support in the following tables. Tools listed with Community support have integration guides contributed by the community.
 
 | Support | Description |
 | :--- | :--- |
 | Full    | Compatibility with the vast majority of the tool or driver features is maintained. These tools are regularly tested against the latest version documented. |
 | Partial | Core functions, such as connecting and performing basic database operations, are compatible with YugabyteDB. Full integration may require additional steps, and some features may not be supported or exhibit unexpected behavior. These tools will eventually have full support from YugabyteDB. |
+| Community | Integration guide contributed by a member of the YugabyteDB community. Not tested, supported, or warranted by Yugabyte. |
 
 Version refers to the latest tested version of the integration.
-
-{{< tip title="Docs MCP Server" >}}
-Developing with YugabyteDB? Access the YugabyteDB Docs AI from your IDE or CLI. See [Docs MCP Server](../reference/docs-mcp-server/).
-{{< /tip >}}
 
 ## Choose your integration
 
@@ -75,8 +80,9 @@ Developing with YugabyteDB? Access the YugabyteDB Docs AI from your IDE or CLI. 
 | Arctype         |         | Full    | [Arctype](tools/arctype/) |
 | DataGrip        | 2023.2.2 | Full   |  |
 | DBeaver         | 23.2.2  | Full    | [DBeaver](tools/dbeaver-ysql/) |
+| DBine           |         | Community | [DBine](tools/dbine/) |
 | DbSchema        |         | Full    | [DbSchema](tools/dbschema/) |
-| LibreDB Studio  |         | Full    | [LibreDB Studio](tools/libredb-studio/) |
+| LibreDB Studio  |         | Community | [LibreDB Studio](tools/libredb-studio/) |
 | Metabase        |         | Full    | [Metabase](tools/metabase/) |
 | pgAdmin         |         | Full    | [pgAdmin](tools/pgadmin/) |
 | SQL Workbench/J |         | Full    | [SQL Workbench/J](tools/sql-workbench/) |

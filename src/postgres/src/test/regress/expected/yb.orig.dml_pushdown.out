@@ -533,7 +533,7 @@ EXPLAIN (COSTS FALSE) WITH temp AS (UPDATE single_row SET v1 = v1 + 1 WHERE k = 
      ->  Update on single_row single_row_1
            ->  Result single_row_1
    ->  YB Batched Nested Loop Join
-         Join Filter: (single_row.k = temp.k)
+         Join Filter: (temp.k = single_row.k)
          ->  CTE Scan on temp
          ->  Index Scan using single_row_pkey on single_row
                Index Cond: (k = ANY (ARRAY[temp.k, $4, $5, ..., $1026]))
@@ -592,7 +592,7 @@ EXPLAIN (COSTS FALSE) WITH temp AS (UPDATE single_row SET v1 = v1 + 1 WHERE k = 
      ->  Update on single_row single_row_1
            ->  Result single_row_1
    ->  YB Batched Nested Loop Join
-         Join Filter: (single_row.k = temp.k)
+         Join Filter: (temp.k = single_row.k)
          ->  CTE Scan on temp
          ->  Index Scan using single_row_pkey on single_row
                Index Cond: (k = ANY (ARRAY[temp.k, $4, $5, ..., $1026]))
@@ -608,7 +608,7 @@ EXPLAIN (COSTS FALSE) WITH temp AS (UPDATE single_row SET v2 = v1 + 1 WHERE k = 
            ->  Index Scan using single_row_pkey on single_row single_row_1
                  Index Cond: (k = 1)
    ->  YB Batched Nested Loop Join
-         Join Filter: (single_row.k = temp.k)
+         Join Filter: (temp.k = single_row.k)
          ->  CTE Scan on temp
          ->  Index Scan using single_row_pkey on single_row
                Index Cond: (k = ANY (ARRAY[temp.k, $4, $5, ..., $1026]))
@@ -634,7 +634,7 @@ EXPLAIN (COSTS FALSE) WITH temp AS (UPDATE single_row SET v2 = v1 + 1 WHERE k = 
            ->  Index Scan using single_row_pkey on single_row single_row_1
                  Index Cond: (k = 1)
    ->  YB Batched Nested Loop Join
-         Join Filter: (single_row.k = temp.k)
+         Join Filter: (temp.k = single_row.k)
          ->  CTE Scan on temp
          ->  Index Scan using single_row_pkey on single_row
                Index Cond: (k = ANY (ARRAY[temp.k, $4, $5, ..., $1026]))
@@ -1272,7 +1272,7 @@ EXPLAIN (COSTS FALSE) UPDATE single_row_complex_returning SET v1 = v1 + 1 WHERE 
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
  Update on single_row_complex_returning
-   InitPlan 1 (returns $0)
+   InitPlan expr_1
      ->  Finalize Aggregate
            ->  Seq Scan on single_row_complex_returning single_row_complex_returning_1
                  Partial Aggregate: true
@@ -2278,6 +2278,53 @@ EXPLAIN (COSTS FALSE) UPDATE single_row_index SET v2 = v2 + 1000 WHERE k = 2;
 
 UPDATE single_row_index SET v2 = v2 + 1000 WHERE k = 2;
 ERROR:  smallint out of range
+-- A soft error inside a pushed-down expression: comparing a timestamp with a
+-- date past the timestamp range converts the date with a soft error and ranks
+-- it above every timestamp.  The pushed-down filter must return the same rows
+-- as the filter evaluated by the backend.
+CREATE TABLE soft_error_test (k int PRIMARY KEY, ts timestamp);
+INSERT INTO soft_error_test VALUES (1, '2020-01-01'), (2, '294276-12-31');
+EXPLAIN (COSTS FALSE) SELECT k FROM soft_error_test WHERE ts < '294277-01-01'::date;
+                  QUERY PLAN                   
+-----------------------------------------------
+ Seq Scan on soft_error_test
+   Storage Filter: (ts < '01-01-294277'::date)
+(2 rows)
+
+SELECT k FROM soft_error_test WHERE ts < '294277-01-01'::date ORDER BY k;
+ k 
+---
+ 1
+ 2
+(2 rows)
+
+SET yb_enable_expression_pushdown TO off;
+EXPLAIN (COSTS FALSE) SELECT k FROM soft_error_test WHERE ts < '294277-01-01'::date;
+              QUERY PLAN               
+---------------------------------------
+ Seq Scan on soft_error_test
+   Filter: (ts < '01-01-294277'::date)
+(2 rows)
+
+SELECT k FROM soft_error_test WHERE ts < '294277-01-01'::date ORDER BY k;
+ k 
+---
+ 1
+ 2
+(2 rows)
+
+RESET yb_enable_expression_pushdown;
+DROP TABLE soft_error_test;
+-- Test error reporting (too long error message).
+EXPLAIN (COSTS FALSE) SELECT * FROM single_row_index WHERE decode('00', repeat('x', 1000000 + k)) IS NULL;
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Seq Scan on single_row_index
+   Storage Filter: (decode('00'::text, repeat('x'::text, (1000000 + k))) IS NULL)
+(2 rows)
+
+SELECT * FROM single_row_index WHERE decode('00', repeat('x', 1000000 + k)) IS NULL;
+ERROR:  unrecognized encoding: "[argument is too long]"
 -- Test column ordering.
 CREATE TABLE single_row_col_order(a int, b int, c int, d int, e int, primary key(d, b));
 -- Below statements should all USE single-row.
@@ -3189,7 +3236,7 @@ EXPLAIN (ANALYZE, COSTS OFF) SELECT k FROM tz_expr_pushdown
   WHERE EXTRACT(HOUR FROM updated_at AT TIME ZONE 'UTC') >= 1;
                                           QUERY PLAN                                          
 ----------------------------------------------------------------------------------------------
- Seq Scan on tz_expr_pushdown (actual rows=1 loops=1)
+ Seq Scan on tz_expr_pushdown (actual rows=1.00 loops=1)
    Storage Filter: (EXTRACT(hour FROM (updated_at AT TIME ZONE 'UTC'::text)) >= '1'::numeric)
 (2 rows)
 
@@ -3200,4 +3247,37 @@ SELECT k FROM tz_expr_pushdown
  1
 (1 row)
 
+RESET yb_enable_expression_pushdown;
 DROP TABLE tz_expr_pushdown;
+-- age() subtracts local date and time in the session time zone. The two
+-- timestamps are 24 hours apart: 1 day in UTC. In America/New_York, daylight
+-- saving time began between them on 2024-03-10, so it is 1 day 1 hour.
+CREATE TABLE age_tz_pushdown(k int primary key, ts timestamptz);
+SET yb_enable_expression_pushdown=on;
+INSERT INTO age_tz_pushdown VALUES (1, '2024-03-11 00:00:00+00');
+EXPLAIN (COSTS OFF) SELECT k FROM age_tz_pushdown
+  WHERE age(ts, '2024-03-10 00:00:00+00') > interval '1 day';
+                                             QUERY PLAN                                              
+-----------------------------------------------------------------------------------------------------
+ Seq Scan on age_tz_pushdown
+   Filter: (age(ts, 'Sat Mar 09 16:00:00 2024 PST'::timestamp with time zone) > '@ 1 day'::interval)
+(2 rows)
+
+SET TIME ZONE 'UTC';
+SELECT k FROM age_tz_pushdown
+  WHERE age(ts, '2024-03-10 00:00:00+00') > interval '1 day';
+ k 
+---
+(0 rows)
+
+SET TIME ZONE 'America/New_York';
+SELECT k FROM age_tz_pushdown
+  WHERE age(ts, '2024-03-10 00:00:00+00') > interval '1 day';
+ k 
+---
+ 1
+(1 row)
+
+RESET TIME ZONE;
+RESET yb_enable_expression_pushdown;
+DROP TABLE age_tz_pushdown;

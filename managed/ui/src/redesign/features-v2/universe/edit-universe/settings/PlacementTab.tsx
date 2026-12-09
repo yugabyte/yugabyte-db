@@ -35,6 +35,10 @@ import { PlacementActionsMenu } from '../edit-placement/PlacementActionsMenu';
 import { YBLoadingCircleIcon } from '@app/components/common/indicators';
 import { ClusterPlacementSpec } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import { ResilienceFormMode } from '../../create-universe/steps/resilence-regions/dtos';
+import { ENABLE_ADD_PROVIDER_EDIT } from '../../create-universe/helpers/providerConfigurations';
+import { InfrastructureProvidersSection } from '../edit-provider/InfrastructureProvidersSection';
+import { canAddProviderTo, isAddProviderSupported } from '../edit-provider/providerEditUtils';
+import { useUniverseProviders } from '../edit-provider/useUniverseProviders';
 
 const EditPlacement = lazy(() =>
   import('../edit-placement/EditPlacement').then((module) => ({
@@ -63,6 +67,11 @@ export const PlacementTab = () => {
   const [showDeleteReadReplicaModal, setShowDeleteReadReplicaModal] = useState(false);
 
   const isK8s = isKubernetesCluster(primaryCluster);
+  const showInfraProviders = ENABLE_ADD_PROVIDER_EDIT && isAddProviderSupported(primaryCluster);
+  const universeProviders = useUniverseProviders(primaryCluster, showInfraProviders);
+  // Same rule as the card's Add New Provider button.
+  const canAddInfraProvider = showInfraProviders && canAddProviderTo(universeProviders);
+  const [showAddProviderModal, setShowAddProviderModal] = useState(false);
 
   const readReplicaPlacementEntries = useMemo(() => {
     const rr = readReplicaCluster;
@@ -216,8 +225,20 @@ export const PlacementTab = () => {
           useDedicatedNodes={!!primaryCluster?.node_spec?.dedicated_nodes}
           showAddGeoPartition={false}
           readReplicaAlreadyPresent={readReplicaPlacementEntries.length > 0}
+          onAddInfrastructureProviderClick={
+            canAddInfraProvider ? () => setShowAddProviderModal(true) : undefined
+          }
         />
       </Box>
+      {showInfraProviders && (
+        <InfrastructureProvidersSection
+          universeUuid={universeUuid}
+          primaryCluster={primaryCluster!}
+          isAddModalOpen={showAddProviderModal}
+          onAddModalOpenChange={setShowAddProviderModal}
+          onAddRegionsClick={() => setShowEditResilienceAndRegionsModal(true)}
+        />
+      )}
       <ClusterInstanceCard
         cluster={primaryCluster!}
         title={

@@ -15,9 +15,7 @@ import com.yugabyte.yw.commissioner.tasks.subtasks.UniverseUpdateRootCert.Update
 import com.yugabyte.yw.commissioner.tasks.subtasks.UpdateUniverseConfig;
 import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.NodeManager.CertRotateAction;
-import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.certmgmt.CertificateHelper;
-import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.forms.CertsRotateParams;
 import com.yugabyte.yw.forms.CertsRotateParams.CertRotationType;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
@@ -260,39 +258,6 @@ public class CertsRotate extends UpgradeTaskBase {
       log.info("adding a cert rotate via restart task ...");
       createRestartTasks(nodes, upgradeOption, ybcInstalled);
     }
-  }
-
-  private boolean isCertReloadable(Universe universe) {
-    boolean featureFlagEnabled = isCertReloadFeatureEnabled();
-    boolean universeConfigured = isCertReloadConfigured(universe);
-    log.debug(
-        "cert reloadable => feature flag [{}], universe configured [{}]",
-        featureFlagEnabled,
-        universeConfigured);
-    if (!featureFlagEnabled || !universeConfigured) {
-      log.info(
-          "hot cert reload cannot be performed. Feature flag [{}], universe configured [{}]",
-          featureFlagEnabled,
-          universeConfigured);
-      return false;
-    }
-    UserIntent userIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
-    if (!CertsRotateParams.isHotCertReloadSupportedForUniverse(
-        userIntent.ybSoftwareVersion,
-        userIntent.enableClientToNodeEncrypt,
-        userIntent.enableNodeToNodeEncrypt)) {
-      log.info(
-          "hot cert reload cannot be performed for client-to-node-only universe with DB < {}",
-          CertsRotateParams.HOT_CERT_RELOAD_C2N_ONLY_MIN_VERSION);
-      return false;
-    }
-    return Util.compareYbVersions(
-            userIntent.ybSoftwareVersion, "2.14.0.0-b1", true /* suppressFormatError */)
-        >= 0;
-  }
-
-  private boolean isCertReloadFeatureEnabled() {
-    return this.confGetter.getGlobalConf(GlobalConfKeys.enableCertReload);
   }
 
   private boolean isCertReloadConfigured(Universe universe) {

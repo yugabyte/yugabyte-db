@@ -1185,6 +1185,7 @@ public abstract class LocalProviderUniverseTestBase extends CommissionerBaseTest
     NodeDetails nodeDetails =
         universe.getUniverseDetails().nodeDetailsSet.stream()
             .filter(n -> n.isInPlacement(cluserUUID) && n.state.equals(NodeDetails.NodeState.Live))
+            .filter(n -> n.isTserver)
             .findFirst()
             .get();
     ShellResponse response =
@@ -1585,7 +1586,7 @@ public abstract class LocalProviderUniverseTestBase extends CommissionerBaseTest
   }
 
   public static String getAllErrorsStr(TaskInfo taskInfo) {
-    StringBuilder sb = new StringBuilder(taskInfo.getErrorMessage());
+    StringBuilder sb = new StringBuilder(StringUtils.defaultString(taskInfo.getErrorMessage()));
     for (TaskInfo subTask : taskInfo.getSubTasks()) {
       if (!StringUtils.isEmpty(subTask.getErrorMessage())) {
         sb.append("\n").append(subTask.getErrorMessage());
