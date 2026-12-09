@@ -12417,7 +12417,7 @@ yb_worker_rows_before_leader_reads(PlannerInfo *root, Path *gather_path,
 	if (root->parse->distinctClause == NIL &&
 		root->parse->setOperations == NULL &&
 		root->parse->limitOption != LIMIT_OPTION_WITH_TIES &&
-		(IS_UPPER_REL(rel) || bms_equal(rel->relids, root->all_baserels)))
+		(IS_UPPER_REL(rel) || bms_equal(rel->relids, root->all_query_rels)))
 	{
 		Cardinality limit_bound = yb_plan_limit_bound(root, gather_path);
 

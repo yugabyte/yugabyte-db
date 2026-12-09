@@ -659,6 +659,9 @@ set parallel_leader_participation = off;
 -- workers do not get the LIMIT's bound and read all of their rows before the
 -- first row.  The startup cost of the Gather is therefore the same with
 -- LIMIT 20 and with LIMIT 40: should return one row, with one startup cost.
+-- The UNION's first column is cast to xid, a type that can be hashed but not
+-- sorted, so that the plan removes the duplicates with a HashAggregate and
+-- has no Sort above the Gather.
 with recursive chain as (
     select
         l.k, 1 lvl,
@@ -666,9 +669,9 @@ with recursive chain as (
     from
         (values (20), (40)) l(k),
         lateral explain_query_json(
-            'select pk, a from ce.r where pk between 1 and 12345 and b % 100 = 0'
+            'select pk::text::xid, a from ce.r where pk between 1 and 12345 and b % 100 = 0'
             ' union'
-            ' select pk, a from ce.r where pk between 1 and 12345 and b % 100 = 1'
+            ' select pk::text::xid, a from ce.r where pk between 1 and 12345 and b % 100 = 1'
             ' limit ' || l.k, false) js
     union all
     select k, lvl + 1, node #> '{Plans,0}' from chain where node ? 'Plans'
