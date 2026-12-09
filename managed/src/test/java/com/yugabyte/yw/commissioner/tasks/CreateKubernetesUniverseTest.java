@@ -901,14 +901,6 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
   public void testCreateKubernetesUniverseReadReplicaWithReadinessProbe() {
     setupUniverse(/* Create Masters */ false, /* YEDIS/REDIS enabled */ true, false);
     setupCommon();
-    // The master hears from the 3 primary tservers and the read replica's one.
-    ListTabletServersResponse fourTservers = mock(ListTabletServersResponse.class);
-    when(fourTservers.getTabletServersCount()).thenReturn(4);
-    try {
-      when(mockClient.listTabletServers()).thenReturn(fourTservers);
-    } catch (Exception e) {
-      throw new RuntimeException(e);
-    }
     Cluster primary = defaultUniverse.getUniverseDetails().getPrimaryCluster();
     UserIntent rrIntent = primary.userIntent.clone();
     rrIntent.numNodes = 1;
