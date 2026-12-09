@@ -301,7 +301,8 @@ drop table baseline_scan_nodes;
 -- before the leader's first row.  The startup cost of the Gather Merge or
 -- Gather has to pay for those requests (#36851).
 -- A worker stops after LIMIT count + OFFSET rows under a plain LIMIT, with
--- ORDER BY (700xx, and 73020 with an OFFSET) and without (74020, a Gather).
+-- ORDER BY (700xx, and 73020 with an OFFSET) and without (74020, a Gather),
+-- and with an outer join below the Gather Merge (77020).
 -- With WITH TIES (71020), under a Unique (72020) and below a join (75020) it
 -- does not get the bound and reads all of its ranges.
 -- Two queries have workers that do not all run to that point, so their
@@ -401,7 +402,11 @@ insert into queries (qid, query) values
             ' where r.pk between 1 and 12345 and r.b % 100 = 0'
             ' order by r.pk limit 20'),
     (76040, 'select pk, vv from ce.r where pk between 1 and 12345 and b % 100 = 0'
-            ' order by pk limit 40');
+            ' order by pk limit 40'),
+    (77020, 'select r.pk, r.a from ce.r r'
+            ' left join generate_series(1, 1) g on true'
+            ' where r.pk between 1 and 12345 and r.b % 100 = 0'
+            ' order by r.pk limit 20');
 
 -- A parallel restricted function in FROM cannot run in a worker, so the Gather
 -- Merge of 75020 is below the join.
