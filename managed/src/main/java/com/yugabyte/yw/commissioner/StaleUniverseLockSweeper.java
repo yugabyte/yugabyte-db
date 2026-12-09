@@ -71,14 +71,14 @@ public class StaleUniverseLockSweeper {
     }
   }
 
-  // A paused task keeps its lock until it is resumed. A deleted task record counts as finished.
+  // A paused task has already released its lock, so Paused counts as finished, and so does a
+  // deleted task record.
   private boolean isFinished(UUID taskUUID) {
     if (taskExecutor.maybeGetRunnableTask(taskUUID).isPresent()) {
       return false;
     }
     return TaskInfo.maybeGet(taskUUID)
-        .map(TaskInfo::getTaskState)
-        .map(state -> state != TaskInfo.State.Paused && TaskInfo.TERMINAL_STATES.contains(state))
+        .map(taskInfo -> TaskInfo.TERMINAL_STATES.contains(taskInfo.getTaskState()))
         .orElse(true);
   }
 
@@ -91,10 +91,11 @@ public class StaleUniverseLockSweeper {
               && Objects.equals(details.lockingTaskUUID, lockingTaskUUID)) {
             details.updateInProgress = false;
             details.lockingTaskUUID = null;
-            // As the unlock of a failed task does, keep the ownership UUIDs so the task can be
-            // retried or rolled back.
+            // Keep the ownership UUIDs, as the unlock API does, so the task, which ended in error,
+            // can be retried or rolled back.
             if (Objects.equals(details.updatingTaskUUID, lockingTaskUUID)) {
               details.updatingTask = null;
+              details.autoRollbackPerformed = false;
             }
             universe.setUniverseDetails(details);
             log.warn(

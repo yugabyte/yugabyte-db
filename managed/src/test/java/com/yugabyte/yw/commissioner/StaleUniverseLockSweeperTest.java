@@ -67,7 +67,7 @@ public class StaleUniverseLockSweeperTest extends FakeDBApplication {
   }
 
   @Test
-  @Parameters({"Success", "Failure", "Aborted"})
+  @Parameters({"Success", "Failure", "Aborted", "Paused"})
   public void testReleasesLockOfFinishedTask(TaskInfo.State state) {
     lock(createTask(state));
     sweeper.sweep();
@@ -76,7 +76,7 @@ public class StaleUniverseLockSweeperTest extends FakeDBApplication {
   }
 
   @Test
-  @Parameters({"Created", "Running", "Paused", "Abort"})
+  @Parameters({"Created", "Running", "Abort"})
   public void testKeepsLockOfUnfinishedTask(TaskInfo.State state) {
     UUID taskUUID = createTask(state);
     lock(taskUUID);
@@ -96,11 +96,13 @@ public class StaleUniverseLockSweeperTest extends FakeDBApplication {
           details.updatingTask = TaskType.EditUniverse;
           details.updatingTaskUUID = taskUUID;
           details.placementModificationTaskUuid = taskUUID;
+          details.autoRollbackPerformed = true;
           u.setUniverseDetails(details);
         });
     sweeper.sweep();
     assertFalse(details().updateInProgress);
     assertNull(details().updatingTask);
+    assertFalse(details().autoRollbackPerformed);
     assertEquals(taskUUID, details().updatingTaskUUID);
     assertEquals(taskUUID, details().placementModificationTaskUuid);
   }
