@@ -37,7 +37,7 @@ To connect VisuaLeaf to a YugabyteDB cluster:
 
 ## Connect using the MongoDB API
 
-If your cluster has the [DocumentDB extension](../../../additional-features/pg-extensions/extension-documentdb/) enabled, you can also use VisuaLeaf's MongoDB features against YugabyteDB. Create a MongoDB connection using the gateway connection string, for example:
+If your cluster has the [DocumentDB extension](../../../additional-features/pg-extensions/extension-documentdb/) enabled, you can also use VisuaLeaf's MongoDB features against YugabyteDB. Create a MongoDB connection using the gateway connection string. For example, for a local test cluster with the default credentials:
 
 ```output
 mongodb://yugabyte:yugabyte@localhost:27017/?tls=true&tlsAllowInvalidCertificates=true&authMechanism=SCRAM-SHA-256
