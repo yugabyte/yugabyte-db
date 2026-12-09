@@ -594,6 +594,7 @@ class Tablet : public AbstractTablet,
   Status HandlePgsqlReadRequest(
       const docdb::ReadOperationData& read_operation_data,
       bool is_explicit_request_read_time,
+      const TableInfoPtr& table_info,
       const PgsqlReadRequestMsg& pgsql_read_request,
       const TransactionMetadataMsg& transaction_metadata,
       const SubTransactionMetadataMsg& subtransaction_metadata,
@@ -604,6 +605,7 @@ class Tablet : public AbstractTablet,
       TabletMetrics* metrics,
       const docdb::ReadOperationData& read_operation_data,
       bool is_explicit_request_read_time,
+      const TableInfo& table_info,
       const PgsqlReadRequestMsg& pgsql_read_request,
       const TransactionMetadataMsg& transaction_metadata,
       const SubTransactionMetadataMsg& subtransaction_metadata,
@@ -1054,15 +1056,20 @@ class Tablet : public AbstractTablet,
 
   using LogIndexFactorCallback = std::function<
       void(const std::string& name, int64_t index, const std::string& extra)>;
+  // Returns the WAL size, in bytes, that log GC keeps while the given Raft index is needed.
+  using LogSizeRetainedCallback = std::function<uint64_t(int64_t index)>;
 
-  // Flushes storages idle for too long, then returns the lowest Raft index that is not yet
-  // flushed by some storage, so WAL entries from it on must be retained. Returns the max int64
-  // value when all storages are flushed. Reports each storage's bound via `add_factor`.
+  // Flushes storages idle for too long or holding too much WAL, then returns the lowest Raft index
+  // that is not yet flushed by some storage, so WAL entries from it on must be retained. Returns
+  // the max int64 value when all storages are flushed. Reports each storage's bound via
+  // `add_factor`.
   Result<int64_t> EarliestNeededLogIndex(
-      const yb::OpId& latest_log_entry_op_id, const LogIndexFactorCallback& add_factor);
+      const yb::OpId& latest_log_entry_op_id, const LogIndexFactorCallback& add_factor,
+      const LogSizeRetainedCallback& log_size_retained);
 
-  // Flushed intents db if necessary.
-  void FlushIntentsDbIfNecessary(const yb::OpId& lastest_log_entry_op_id);
+  // Flushes the intents DB if it is idle or holds too much WAL.
+  void FlushIntentsDbIfNecessary(
+      const yb::OpId& lastest_log_entry_op_id, const LogSizeRetainedCallback& log_size_retained);
 
   // The vector index part of EarliestNeededLogIndex: the lowest Raft index some vector index holds
   // only in memory. Along the way flushes every index whose oldest such operation is more than
@@ -1865,6 +1872,8 @@ class Tablet : public AbstractTablet,
 
   IsSysCatalogTablet is_sys_catalog_;
   TransactionsEnabled txns_enabled_;
+  // Primary table's is_transactional, fixed for the table's lifetime.
+  const bool is_transactional_table_;
 
   // Serial token on TabletInitData::intent_cleanup_pool for intent SST file cleanup and for the
   // regular DB flushes requested by the intents DB flush filter. Null without a transaction

@@ -136,6 +136,7 @@
 #include "yb/util/net/net_util.h"
 #include "yb/util/random_util.h"
 #include "yb/util/scope_exit.h"
+#include "yb/util/size_literals.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/stopwatch.h"
@@ -177,6 +178,10 @@ DEFINE_RUNTIME_int32(force_idle_intents_db_flush_sec, 600,
     "seconds, the intents RocksDB is requested to flush, so that it does not hold WAL GC on a "
     "tablet with few writes. 0 disables it.");
 TAG_FLAG(force_idle_intents_db_flush_sec, advanced);
+
+DEFINE_RUNTIME_uint64(intents_db_wal_size_mb_to_force_flush, 1024,
+    "When the WAL retained for the oldest unflushed write of the intents RocksDB is larger than "
+    "this many MB, the intents RocksDB is requested to flush. 0 disables it.");
 
 DEFINE_RUNTIME_bool(delete_intents_sst_files, true,
     "Delete whole intents .SST files when possible.");
@@ -447,6 +452,7 @@ using std::unordered_set;
 using std::vector;
 using std::unique_ptr;
 using namespace std::literals;  // NOLINT
+using namespace yb::size_literals;
 
 using rocksdb::SequenceNumber;
 
@@ -865,6 +871,7 @@ Tablet::Tablet(const TabletInitData& data)
       tablet_context_(DCHECK_NOTNULL(data.tablet_context)),
       is_sys_catalog_(data.is_sys_catalog),
       txns_enabled_(data.txns_enabled),
+      is_transactional_table_(data.metadata->schema()->table_properties().is_transactional()),
       allowed_history_cutoff_provider_(data.allowed_history_cutoff_provider),
       retention_policy_(std::make_shared<TabletRetentionPolicy>(
           clock_, [this](const auto&) { return AllowedHistoryCutoff(); }, metadata_.get(),
@@ -904,13 +911,12 @@ Tablet::Tablet(const TabletInitData& data)
 
   auto table_info = metadata_->primary_table_info();
   bool has_index = !table_info->index_map->empty();
-  bool transactional = data.metadata->schema()->table_properties().is_transactional();
-  if (transactional) {
+  if (is_transactional_table_) {
     server::HybridClock::EnableClockSkewControl();
   }
   if (txns_enabled_ &&
       data.transaction_participant_context &&
-      (is_sys_catalog_ || transactional)) {
+      (is_sys_catalog_ || is_transactional_table_)) {
     transaction_participant_ = std::make_unique<TransactionParticipant>(
         data.transaction_participant_context, this, DCHECK_NOTNULL(tablet_metrics_entity_),
         data.parent_mem_tracker);
@@ -2673,6 +2679,7 @@ Status Tablet::CreatePagingStateForRead(const QLReadRequestMsg& ql_read_request,
 Status Tablet::HandlePgsqlReadRequest(
     const docdb::ReadOperationData& read_operation_data,
     bool is_explicit_request_read_time,
+    const TableInfoPtr& table_info,
     const PgsqlReadRequestMsg& pgsql_read_request,
     const TransactionMetadataMsg& transaction_metadata,
     const SubTransactionMetadataMsg& subtransaction_metadata,
@@ -2690,7 +2697,7 @@ Status Tablet::HandlePgsqlReadRequest(
   return DoHandlePgsqlReadRequest(
       &scoped_read_operation, metrics_scope.metrics(),
       read_operation_data.WithStatistics(metrics_scope.statistics()),
-      is_explicit_request_read_time, pgsql_read_request, transaction_metadata,
+      is_explicit_request_read_time, *table_info, pgsql_read_request, transaction_metadata,
       subtransaction_metadata, result);
 }
 
@@ -2699,6 +2706,7 @@ Status Tablet::DoHandlePgsqlReadRequest(
     TabletMetrics* metrics,
     const docdb::ReadOperationData& read_operation_data,
     bool is_explicit_request_read_time,
+    const TableInfo& table_info,
     const PgsqlReadRequestMsg& pgsql_read_request,
     const TransactionMetadataMsg& transaction_metadata,
     const SubTransactionMetadataMsg& subtransaction_metadata,
@@ -2707,8 +2715,6 @@ Status Tablet::DoHandlePgsqlReadRequest(
       metrics, TabletEventStats::kQlReadLatency);
 
   docdb::QLRocksDBStorage storage{LogPrefix(), doc_db(metrics), encoded_partition_bounds_};
-
-  const auto table_info = VERIFY_RESULT(metadata_->GetTableInfo(pgsql_read_request.table_id()));
 
   if (pgsql_read_request.is_aggregate()) {
     TEST_SYNC_POINT("Tablet::DoHandlePgsqlReadRequest::Aggregate");
@@ -2720,7 +2726,7 @@ Status Tablet::DoHandlePgsqlReadRequest(
   } else {
     auto txn_op_ctx = VERIFY_RESULT(CreateTransactionOperationContext(
         transaction_metadata,
-        table_info->schema().table_properties().is_ysql_catalog_table(),
+        table_info.schema().table_properties().is_ysql_catalog_table(),
         &subtransaction_metadata));
 
     docdb::DocVectorIndexPtr vector_index;
@@ -2743,7 +2749,7 @@ Status Tablet::DoHandlePgsqlReadRequest(
       .read_operation_data = read_operation_data,
       .is_explicit_request_read_time = is_explicit_request_read_time,
       .request = pgsql_read_request,
-      .doc_read_context = *table_info->doc_read_context,
+      .doc_read_context = *table_info.doc_read_context,
       .index_doc_read_context = index_doc_read_context.get(),
       .txn_op_context = txn_op_ctx,
       .ql_storage = storage,
@@ -2756,14 +2762,14 @@ Status Tablet::DoHandlePgsqlReadRequest(
   }
 
   // Assert the table is a Postgres table.
-  DCHECK_EQ(table_info->table_type, TableType::PGSQL_TABLE_TYPE);
-  if (table_info->schema_version != pgsql_read_request.schema_version()) {
+  DCHECK_EQ(table_info.table_type, TableType::PGSQL_TABLE_TYPE);
+  if (table_info.schema_version != pgsql_read_request.schema_version()) {
     result->response->Clear();
     result->response->set_status(PgsqlResponsePB::PGSQL_STATUS_SCHEMA_VERSION_MISMATCH);
     result->response->dup_error_message(
         Format("schema version mismatch for table $0: expected $1, got $2",
-               table_info->table_id,
-               table_info->schema_version,
+               table_info.table_id,
+               table_info.schema_version,
                pgsql_read_request.schema_version()));
     return Status::OK();
   }
@@ -5118,8 +5124,9 @@ Result<DocDbPersistentState> Tablet::GetPersistentState(bool invalid_if_no_new_d
 }
 
 Result<int64_t> Tablet::EarliestNeededLogIndex(
-    const yb::OpId& latest_log_entry_op_id, const LogIndexFactorCallback& add_factor) {
-  FlushIntentsDbIfNecessary(latest_log_entry_op_id);
+    const yb::OpId& latest_log_entry_op_id, const LogIndexFactorCallback& add_factor,
+    const LogSizeRetainedCallback& log_size_retained) {
+  FlushIntentsDbIfNecessary(latest_log_entry_op_id, log_size_retained);
   auto persistent_state = VERIFY_RESULT(GetPersistentState(true /* invalid_if_no_new_data */));
   int64_t min_index = std::numeric_limits<int64_t>::max();
   auto add_storage = [&min_index, &add_factor](const char* name, const OpId& op_id) {
@@ -5191,48 +5198,79 @@ Result<int64_t> Tablet::EarliestNeededLogIndexForVectorIndexes(
   return min_index;
 }
 
-void Tablet::FlushIntentsDbIfNecessary(const yb::OpId& lastest_log_entry_op_id) {
+void Tablet::FlushIntentsDbIfNecessary(
+    const yb::OpId& lastest_log_entry_op_id, const LogSizeRetainedCallback& log_size_retained) {
   auto scoped_read_operation = CreateScopedRWOperationBlockingRocksDbShutdownStart();
-  if (!scoped_read_operation.ok()) {
+  if (!scoped_read_operation.ok() || !intents_db_) {
     return;
   }
 
   // Frontiers without entries, e.g. of an intents removal that found nothing, need a flush too.
-  auto intents_frontier =
-      intents_db_ ? GetMutableMemTableFrontierFromDb(
-                        intents_db_.get(), storage::UpdateUserValueType::kLargest,
-                        rocksdb::IncludeMemTableWithoutEntries::kTrue)
-                  : nullptr;
-  if (!intents_frontier) {
+  auto frontier_op_id = [this](storage::UpdateUserValueType type) -> std::optional<OpId> {
+    auto frontier = GetMutableMemTableFrontierFromDb(
+        intents_db_.get(), type, rocksdb::IncludeMemTableWithoutEntries::kTrue);
+    if (!frontier) {
+      return std::nullopt;
+    }
+    return down_cast<const docdb::ConsensusFrontier&>(*frontier).op_id();
+  };
+  auto flush = [this](rocksdb::FlushReason reason) {
+    rocksdb::FlushOptions options(reason);
+    options.wait = false;
+    WARN_NOT_OK(intents_db_->Flush(options), "Flush intents db failed");
+  };
+
+  auto newest_op_id = frontier_op_id(storage::UpdateUserValueType::kLargest);
+  if (!newest_op_id) {
     std::lock_guard lock(intents_idle_mutex_);
     intents_idle_ = {};
     return;
   }
-  auto op_id = down_cast<const docdb::ConsensusFrontier&>(*intents_frontier).op_id();
-  auto index_delta = lastest_log_entry_op_id.index - op_id.index;
+  auto index_delta = lastest_log_entry_op_id.index - newest_op_id->index;
   auto max_idle = MonoDelta::FromSeconds(FLAGS_force_idle_intents_db_flush_sec);
   auto now = CoarseMonoClock::Now();
   MonoDelta idle;
+  bool is_idle;
   {
     std::lock_guard lock(intents_idle_mutex_);
-    if (intents_idle_.op_id != op_id) {
-      intents_idle_ = {.op_id = op_id, .since = now};
+    if (intents_idle_.op_id != *newest_op_id) {
+      intents_idle_ = {.op_id = *newest_op_id, .since = now};
     }
     idle = now - intents_idle_.since;
-    if (index_delta <= FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush &&
-        (max_idle <= MonoDelta::kZero || idle <= max_idle)) {
-      return;
+    is_idle = index_delta > FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush ||
+              (max_idle > MonoDelta::kZero && idle > max_idle);
+    if (is_idle) {
+      // Batches of a long apply or intents removal share one op id, so restart the idle clock.
+      intents_idle_.since = now;
     }
-    // Batches of a long apply or intents removal share one op id, so restart the idle clock.
-    intents_idle_.since = now;
+  }
+  if (is_idle) {
+    LOG_WITH_PREFIX(INFO)
+        << "Force flushing idle intents DB, its last write is " << index_delta
+        << " operations behind and unchanged for " << idle << ", while the limits are "
+        << FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush << " operations and " << max_idle;
+    flush(rocksdb::FlushReason::kIdleIntents);
+    return;
+  }
+
+  // Steady writes keep the newest op recent, so also bound the WAL retained for the oldest one.
+  auto max_log_size = FLAGS_intents_db_wal_size_mb_to_force_flush * 1_MB;
+  if (max_log_size == 0) {
+    return;
+  }
+  auto oldest_op_id = frontier_op_id(storage::UpdateUserValueType::kSmallest);
+  if (!oldest_op_id) {
+    return;
+  }
+  auto log_size = log_size_retained(oldest_op_id->index);
+  if (log_size <= max_log_size) {
+    return;
   }
   LOG_WITH_PREFIX(INFO)
-      << "Force flushing idle intents DB, its last write is " << index_delta
-      << " operations behind and unchanged for " << idle << ", while the limits are "
-      << FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush << " operations and " << max_idle;
-  rocksdb::FlushOptions options(rocksdb::FlushReason::kIdleIntents);
-  options.wait = false;
-  WARN_NOT_OK(intents_db_->Flush(options), "Flush intents db failed");
+      << "Force flushing intents DB since the WAL retained for its oldest unflushed operation "
+      << *oldest_op_id << " is " << log_size << " bytes, while only " << max_log_size
+      << " is allowed";
+  flush(rocksdb::FlushReason::kLogRetention);
 }
 
 Status Tablet::MayAdvanceDeactivatedVectorIndexesFlushedOpId() {
@@ -5356,9 +5394,7 @@ Status Tablet::MayModifyIntentsDbFlushedOpId() {
 
 bool Tablet::IsTransactionalRequest(bool is_ysql_request) const {
   // We consider all YSQL tables within the sys catalog transactional.
-  return txns_enabled_ && (
-      schema()->table_properties().is_transactional() ||
-          (is_sys_catalog_ && is_ysql_request));
+  return txns_enabled_ && (is_transactional_table_ || (is_sys_catalog_ && is_ysql_request));
 }
 
 Result<HybridTime> Tablet::MaxPersistentHybridTime() const {
@@ -6433,7 +6469,7 @@ Result<TransactionOperationContext> Tablet::DoCreateTransactionOperationContext(
 
   if (transaction_id.has_value()) {
     txn_id = &transaction_id.value();
-  } else if (metadata_->schema()->table_properties().is_transactional() || is_ysql_catalog_table) {
+  } else if (is_transactional_table_ || is_ysql_catalog_table) {
     // deadbeef-dead-beef-dead-beef00000075
     static const TransactionId kArbitraryTxnIdForNonTxnReads(
         17275436393656397278ULL, 8430738506459819486ULL);
