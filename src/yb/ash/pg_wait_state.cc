@@ -22,11 +22,15 @@ namespace yb::ash {
 
 namespace {
 
-HostPort GetHostPort(const YbcAshMetadata& metadata) {
-  if (metadata.addr_family == AF_INET || metadata.addr_family == AF_INET6) {
+HostPort GetHostPort(const YbcPgAshConfig& config) {
+  if (config.metadata->addr_family == AF_INET || config.metadata->addr_family == AF_INET6) {
+    if (!config.is_conn_mgr_client || !*config.is_conn_mgr_client) {
+      return HostPort(config.host, config.metadata->client_port);
+    }
+    // config.host is the address the backend started with, not the logical client's.
     char host[INET6_ADDRSTRLEN];
-    if (inet_ntop(metadata.addr_family, metadata.client_addr, host, sizeof(host))) {
-      return HostPort(host, metadata.client_port);
+    if (inet_ntop(config.metadata->addr_family, config.metadata->client_addr, host, sizeof(host))) {
+      return HostPort(host, config.metadata->client_port);
     }
   }
   return HostPort();
@@ -54,8 +58,7 @@ Status VerifyMetadata(const AshMetadata& metadata, const YbcPgAshConfig& config)
   RETURN_NOT_OK(VerifyField(metadata.pid, config.metadata->pid, "PID"));
   RETURN_NOT_OK(VerifyField(metadata.database_id, config.metadata->database_id, "Database ID"));
   RETURN_NOT_OK(VerifyField(metadata.user_id, config.metadata->user_id, "User ID"));
-  RETURN_NOT_OK(VerifyField(
-      metadata.client_host_port, GetHostPort(*config.metadata), "Client host port"));
+  RETURN_NOT_OK(VerifyField(metadata.client_host_port, GetHostPort(config), "Client host port"));
   RETURN_NOT_OK(VerifyField(metadata.addr_family, config.metadata->addr_family, "Address family"));
 
   return Status::OK();
@@ -105,7 +108,7 @@ void PgWaitStateInfo::UpdateClientAddress() {
   const auto& metadata = *config_.metadata;
   client_port_ = metadata.client_port;
   std::memcpy(client_addr_, metadata.client_addr, sizeof(client_addr_));
-  cached_metadata_.client_host_port = GetHostPort(metadata);
+  cached_metadata_.client_host_port = GetHostPort(config_);
   cached_metadata_.addr_family = metadata.addr_family;
 }
 

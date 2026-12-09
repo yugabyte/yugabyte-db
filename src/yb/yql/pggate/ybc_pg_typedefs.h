@@ -901,6 +901,11 @@ typedef struct {
 typedef struct {
   YbcAshMetadata* metadata;
   unsigned char top_level_node_id[16];
+  // length of host should be equal to INET6_ADDRSTRLEN
+  char host[46];
+  // With Ysql Connection Manager the client address changes with the logical client, so host,
+  // which is set once at backend startup, is not used.
+  const bool* is_conn_mgr_client;
 } YbcPgAshConfig;
 
 typedef struct {
