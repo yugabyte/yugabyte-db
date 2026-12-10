@@ -2419,6 +2419,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
       case "pg_foreign_data_wrapper":
         replace.accept(3 /* fdwhandler */, entityNamesMap.get(pgProcOid));
         replace.accept(4 /* fdwvalidator */, entityNamesMap.get(pgProcOid));
+        replace.accept(5 /* fdwconnection */, entityNamesMap.get(pgProcOid));
         break;
       case "pg_foreign_server":
         replace.accept(3 /* srvfdw */, entityNamesMap.get(pgForeignDataWrapperOid));
