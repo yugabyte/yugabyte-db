@@ -6395,7 +6395,8 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   /**
    * Creates a task list to wait until the master leader has a registry entry for every tserver of
    * the universe, matched by the node's IPs, or, with {@code yb.task.wait_for_tservers_by_address}
-   * off, as many registry entries as the universe has tservers.
+   * or {@code yb.task.verify_cluster_state} off, as many registry entries as the universe has
+   * tservers.
    */
   public SubTaskGroup createWaitForTServerHeartBeatsTask() {
     SubTaskGroup subTaskGroup = createSubTaskGroup("WaitForTServerHeartBeats");

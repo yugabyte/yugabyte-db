@@ -223,6 +223,7 @@ public class RemoveTabletServers extends UniverseTaskBase {
         done = false;
         continue;
       }
+      lastFailures.remove(nodeName);
       if (refusal == null) {
         log.info("Removed tserver {} of node {} from the master", uuid, nodeName);
       } else if (RETRYABLE_REFUSALS.stream().anyMatch(refusal::contains)) {
