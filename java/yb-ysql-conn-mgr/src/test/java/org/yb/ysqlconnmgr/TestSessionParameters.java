@@ -125,7 +125,8 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
     APPLICATION_NAME,   // Overriden by JDBC driver
     EXTRA_FLOAT_DIGITS, // Overriden by JDBC driver
     YB_CACHE_MAPPING,   // YB stores (maps) certain parameters differently
-    INVALID_STARTUP     // Skip while testing startup parameters
+    INVALID_STARTUP,    // Skip while testing startup parameters
+    NO_RESET            // Parameters flagged GUC_NO_RESET, which RESET rejects outright
   }
 
   private final SessionParameter[] SessionParameters = {
@@ -153,7 +154,7 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
     new SessionParameter("transaction_isolation", "read committed",
       "read committed", "serializable",
       new ExceptionType[] { ExceptionType.YB_CACHE_MAPPING, ExceptionType.TRANSACTION_SKIP,
-        ExceptionType.SET_UNIQUE, ExceptionType.INVALID_STARTUP }),
+        ExceptionType.SET_UNIQUE, ExceptionType.INVALID_STARTUP, ExceptionType.NO_RESET }),
     new SessionParameter("geqo", "on", "off",
       new ExceptionType[] {}),
     new SessionParameter("statement_timeout", "0", "999",
@@ -167,7 +168,9 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
       new ExceptionType[] { ExceptionType.EXTRA_FLOAT_DIGITS, ExceptionType.INVALID_STARTUP }),
     new SessionParameter("default_statistics_target", "100", "200",
       new ExceptionType[] {}),
-    new SessionParameter("standard_conforming_strings", "on", "off",
+    // A plain GUC_REPORT variable, in place of standard_conforming_strings, which PG19 only
+    // allows to be on.
+    new SessionParameter("scram_iterations", "4096", "1024",
       new ExceptionType[] {}),
     new SessionParameter("check_function_bodies", "on", "off",
       new ExceptionType[] {}),
@@ -176,7 +179,7 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
     new SessionParameter("default_transaction_deferrable", "off", "on",
       new ExceptionType[] {}),
     new SessionParameter("transaction_read_only", "off", "off", "on",
-      new ExceptionType[] { ExceptionType.TRANSACTION_ONLY }),
+      new ExceptionType[] { ExceptionType.TRANSACTION_ONLY, ExceptionType.NO_RESET }),
 
     // Sticky GUC variables make the primary connection sticky, test at the end.
 
@@ -417,6 +420,21 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
   private void checkResetStatements(Statement stmt, SessionParameter sp) {
     final String expectedValue = sp.defaultValue;
     final String parameterName = sp.parameterName;
+
+    if (sp.exceptionSet.contains(ExceptionType.NO_RESET)) {
+      // RESET must be rejected and leave the value alone.
+      final String valueBefore = fetchParameterValue(stmt, sp);
+      try {
+        stmt.execute(String.format("RESET %s", parameterName));
+        fail(String.format("RESET of %s unexpectedly succeeded", parameterName));
+      } catch (Exception e) {
+        assertTrue(String.format("unexpected error for RESET of %s: %s", parameterName,
+            e.getMessage()), e.getMessage().contains("cannot be reset"));
+      }
+      assertEquals(String.format("RESET of %s changed its value", parameterName),
+          valueBefore, fetchParameterValue(stmt, sp));
+      return;
+    }
 
     modifyParameterValue(stmt, sp, QueryType.RESET);
     final String fetchedValue = fetchParameterValue(stmt, sp);
@@ -695,6 +713,15 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
           "After ROLLBACK, both SET and SET LOCAL should be unwound to the connect-time default",
           initialAppName,
           pgConn.getParameterStatus("application_name"));
+    }
+  }
+
+  @Test
+  public void testStartupParameterReportedOnce() throws Exception {
+    // A GUC_REPORT variable set in the StartupMessage is reported exactly once during startup.
+    final String appName = "startup_report_check";
+    try (WireConn conn = rawConnBuilder().startupParam("application_name", appName).connect()) {
+      assertEquals(Arrays.asList(appName), conn.startupParameterValues("application_name"));
     }
   }
 
@@ -1327,7 +1354,7 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
         stmt.execute(setSeed);
         assertEquals(first, fetchRandomValues(stmt, 5));
 
-        stmt.execute("RESET seed");
+        // PG16+ rejects RESET seed (GUC_NO_RESET); DISCARD ALL still runs.
         stmt.execute("DISCARD ALL");
         assertConnectionStickyState(stmt, true);
       }
@@ -1628,6 +1655,17 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
           .run();
       assertEquals(Collections.emptyList(), r.parameterStatuses());
 
+      r = b.createPipeline()
+          .query("SHOW TimeZone").rowCount(1)
+          .run();
+      assertEquals(Collections.emptyList(), r.parameterStatuses());
+
+      r = a.createPipeline()
+          .query("SET TimeZone = 'America/Sao_Paulo'")
+          .query("SET application_name = 'deploy_a'")
+          .run();
+      assertEquals(Collections.emptyList(), r.parameterStatuses());
+
       r = a.createPipeline()
           .query("SET TimeZone = 'UTC'")
           .run();
@@ -1663,5 +1701,91 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
           .query("SHOW yb_transaction_priority_upper_bound").row("0.8")
           .run();
     }
+  }
+
+  // Like Postgres, a ParameterStatus is sent only when a GUC_REPORT value differs from the one the
+  // client last received, including the value it received at startup.
+  @Test
+  public void testNoParameterStatusForUnchangedValueAuthPassthrough() throws Exception {
+    noParameterStatusForUnchangedValue(false);
+  }
+
+  @Test
+  public void testNoParameterStatusForUnchangedValueAuthBackend() throws Exception {
+    noParameterStatusForUnchangedValue(true);
+  }
+
+  private void noParameterStatusForUnchangedValue(boolean useAuthBackend) throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(),
+        Collections.singletonMap("ysql_conn_mgr_use_auth_backend",
+            Boolean.toString(useAuthBackend)));
+
+    try (WireConn a = rawConnBuilder().startupParam("application_name", "dedup_a").connect()) {
+      PipelineResult r = a.createPipeline()
+          .query("SET application_name = 'dedup_a'")
+          .run();
+      assertEquals(Collections.emptyList(), r.parameterStatuses());
+
+      r = a.createPipeline()
+          .query("SET TimeZone = 'America/Sao_Paulo'")
+          .query("SET TimeZone = 'America/Sao_Paulo'")
+          .run();
+      assertEquals(Arrays.asList(new Pair<>("TimeZone", "America/Sao_Paulo")),
+          r.parameterStatuses());
+
+      r = a.createPipeline()
+          .query("SET TimeZone = 'America/Sao_Paulo'")
+          .query("SET application_name = 'dedup_a'")
+          .run();
+      assertEquals(Collections.emptyList(), r.parameterStatuses());
+    }
+  }
+
+  // Values reverted by COMMIT of a SET LOCAL, by ROLLBACK and by RESET differ from the last
+  // reported value, so they are still reported, exactly as Postgres reports them.
+  @Test
+  public void testParameterStatusForRevertedValue() throws Exception {
+    List<List<Pair<String, String>>> connMgr =
+        revertedValueStatuses(ConnectionEndpoint.YSQL_CONN_MGR);
+    List<List<Pair<String, String>>> postgres =
+        revertedValueStatuses(ConnectionEndpoint.POSTGRES);
+    assertEquals(postgres, connMgr);
+
+    assertEquals(Arrays.asList(new Pair<>("TimeZone", "America/Sao_Paulo")), connMgr.get(0));
+    assertEquals(Arrays.asList(new Pair<>("TimeZone", "Asia/Kolkata"),
+                               new Pair<>("TimeZone", "America/Sao_Paulo")),
+        connMgr.get(1));
+    assertEquals(Arrays.asList(new Pair<>("TimeZone", "Asia/Tokyo"),
+                               new Pair<>("TimeZone", "America/Sao_Paulo")),
+        connMgr.get(2));
+    assertEquals(1, connMgr.get(3).size());
+    assertEquals(Collections.emptyList(), connMgr.get(4));
+  }
+
+  private List<List<Pair<String, String>>> revertedValueStatuses(ConnectionEndpoint endpoint)
+      throws Exception {
+    List<List<Pair<String, String>>> statuses = new ArrayList<>();
+    try (WireConn c = rawConnBuilder().endpoint(endpoint).connect()) {
+      statuses.add(c.createPipeline()
+          .query("SET TimeZone = 'America/Sao_Paulo'")
+          .run().parameterStatuses());
+      statuses.add(c.createPipeline()
+          .query("BEGIN")
+          .query("SET LOCAL TimeZone = 'Asia/Kolkata'")
+          .query("COMMIT")
+          .run().parameterStatuses());
+      statuses.add(c.createPipeline()
+          .query("BEGIN")
+          .query("SET TimeZone = 'Asia/Tokyo'")
+          .query("ROLLBACK")
+          .run().parameterStatuses());
+      statuses.add(c.createPipeline()
+          .query("RESET TimeZone")
+          .run().parameterStatuses());
+      statuses.add(c.createPipeline()
+          .query("RESET TimeZone")
+          .run().parameterStatuses());
+    }
+    return statuses;
   }
 }

@@ -3,7 +3,7 @@
  * fe_memutils.c
  *	  memory management support for frontend code
  *
- * Portions Copyright (c) 1996-2022, PostgreSQL Global Development Group
+ * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
  *
  *
@@ -24,8 +24,9 @@
 /* YB includes */
 #include "yb/util/debug/leak_annotations.h"
 
-static pg_noinline void add_size_error(Size s1, Size s2) pg_attribute_noreturn();
-static pg_noinline void mul_size_error(Size s1, Size s2) pg_attribute_noreturn();
+pg_noreturn static pg_noinline void add_size_error(Size s1, Size s2);
+pg_noreturn static pg_noinline void mul_size_error(Size s1, Size s2);
+
 
 static inline void *
 pg_malloc_internal(size_t size, int flags)
@@ -115,8 +116,7 @@ pg_strdup(const char *in)
 void
 pg_free(void *ptr)
 {
-	if (ptr != NULL)
-		free(ptr);
+	free(ptr);
 }
 
 /*
@@ -209,7 +209,7 @@ add_size(Size s1, Size s2)
 	return result;
 }
 
-static pg_noinline void
+pg_noreturn static pg_noinline void
 add_size_error(Size s1, Size s2)
 {
 	fprintf(stderr, _("invalid memory allocation request size %zu + %zu\n"),
@@ -228,7 +228,7 @@ mul_size(Size s1, Size s2)
 	return result;
 }
 
-static pg_noinline void
+pg_noreturn static pg_noinline void
 mul_size_error(Size s1, Size s2)
 {
 	fprintf(stderr, _("invalid memory allocation request size %zu * %zu\n"),
