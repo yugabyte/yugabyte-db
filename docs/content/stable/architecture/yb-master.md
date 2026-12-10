@@ -74,10 +74,10 @@ However, the YB-Master carefully throttles (limits) the rate of re-replication t
 
 ## High availability
 
-The YB-Master is part of a Raft group with its peers running on different nodes, one in each [fault domain](../key-concepts/#fault-tolerance) (node, zone, or region). The number of peers is determined by the [replication factor](../key-concepts/#replication-factor-rf) of the [universe](../key-concepts/#universe). One peer is the active master and the others are active standbys.
+The YB-Master is part of a Raft group with its peers, which run on different nodes, one per [fault domain](../key-concepts/#fault-tolerance) (node, zone, or region). The number of peers equals the [replication factor](../key-concepts/#replication-factor-rf) of the [universe](../key-concepts/#universe). One peer is the active master and the others are active standbys.
 
-If the active master (the YB-Master leader) fails, the remaining peers detect the leader failure and elect a new YB-Master leader, which becomes the active master within seconds. The universe keeps serving. A replication factor of 3 tolerates one YB-Master failure, and a replication factor of 5 tolerates two.
+If the active master (the YB-Master leader) fails, the remaining peers detect the failure and elect a new leader, typically within seconds. The universe keeps serving.
 
-The universe stops serving when a majority of YB-Masters are down or isolated from one another: two of three when the replication factor is 3, or three of five when it is 5.
+The YB-Master group stays available only while a majority of its peers are up and can reach each other. A replication factor of 3 tolerates the loss of one YB-Master, and 5 tolerates two. If a majority of YB-Masters are lost (two of three, or three of five), no leader can be elected and the universe stops serving (even if most YB-TServers are still running).
 
 For more information, see [Synchronous replication](../docdb-replication/replication/).
