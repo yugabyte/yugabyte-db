@@ -44,7 +44,7 @@ using std::shared_ptr;
 
 std::string LeaderElectionData::ToString() const {
   return YB_STRUCT_TO_STRING(
-      mode, originator_uuid, pending_commit, must_be_committed_opid, failure_detected);
+      mode, originator_uuid, pending_commit, must_be_committed_opid, failure_detected_in_term);
 }
 
 LeaderStatus Consensus::GetLeaderStatus(bool allow_stale) const {
