@@ -451,6 +451,10 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
                     return True
         return False
 
+    def _original_root_volume(self, args, current_root_volume):
+        """The volume to attach back as root when attaching the replacement fails."""
+        return current_root_volume
+
     def _replace_root_volume(self, args, host_info, current_root_volume):
         unmounted = False
 
@@ -501,11 +505,7 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
         except Exception as e:
             logging.exception(e)
             if unmounted:
-                # Note: This doesn't work if VM image upgrade has already been done successfully
-                # at least once before. The boot disk name will no longer correlate directly with
-                # the instance name(id).
-                old_disk_url = os.path.join(
-                    args.replacement_disk[:args.replacement_disk.rfind('/')], id)
+                old_disk_url = self._original_root_volume(args, current_root_volume)
                 retry_operation_for_timeout(
                     self._mount_root_volume, host_info, old_disk_url,
                     operation_name=f"re-mounting original volume {old_disk_url}",
