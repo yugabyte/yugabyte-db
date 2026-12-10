@@ -2738,6 +2738,9 @@ Status Tablet::DoHandlePgsqlReadRequest(
     }
     auto index_doc_read_context = !index_table_id.empty()
         ? VERIFY_RESULT(GetDocReadContext(index_table_id)) : nullptr;
+    // partition() locks data_mutex_ and copies a shared_ptr: skip it for reads that don't need it.
+    const auto& scan_request =
+        index_doc_read_context ? pgsql_read_request.index_request() : pgsql_read_request;
 
     docdb::PgsqlReadOperationData data = {
       .read_operation_data = read_operation_data,
@@ -2750,6 +2753,7 @@ Status Tablet::DoHandlePgsqlReadRequest(
       .pending_op = *scoped_read_operation,
       .vector_index = vector_index,
       .table_has_vector_deletion = vector_indexes().has_vector_deletion(),
+      .partition = scan_request.has_column_lists() ? metadata_->partition() : nullptr,
     };
 
     status = ProcessPgsqlReadRequest(data, result);

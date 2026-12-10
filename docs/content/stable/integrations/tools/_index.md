@@ -87,6 +87,13 @@ The following integration guides were contributed by members of the YugabyteDB c
 <ul class="nav yb-pills">
 
   <li>
+    <a href="dbine/">
+      <img src="/images/develop/tools/dbine/dbine-icon.png">
+      DBine
+    </a>
+  </li>
+
+  <li>
     <a href="draxlr/">
       <img src="/images/develop/tools/draxlr/draxlr-icon.png">
       Draxlr
