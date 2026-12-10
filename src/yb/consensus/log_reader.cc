@@ -313,26 +313,21 @@ Status LogReader::GetSegmentPrefixNotIncluding(int64_t index, int64_t cdc_min_re
 
   int64_t reclaimed_space = 0;
   for (const ReadableLogSegmentPtr& segment : segments_) {
-    // The last segment doesn't have a footer. Never include that one.
-    if (!segment->HasFooter()) {
+    if (SegmentMayHoldIndex(*segment, index)) {
       if (retention_details) {
-        *retention_details += Format(
-            " Idx retention: start retain at $0, no footer.", BaseName(segment->path()));
+        if (!segment->HasFooter()) {
+          *retention_details += Format(
+              " Idx retention: start retain at $0, no footer.", BaseName(segment->path()));
+        } else {
+          *retention_details += Format(
+              " Idx retention: start retain at $0, max idx ($1) >= earliest needed op ID idx ($2).",
+              BaseName(segment->path()), segment->footer().max_replicate_index(), index);
+        }
       }
       break;
     }
 
     const int64_t max_replicate_index = segment->footer().max_replicate_index();
-
-    // Never garbage collect log segments with unflushed entries.
-    if (max_replicate_index >= index) {
-      if (retention_details) {
-        *retention_details += Format(
-            " Idx retention: start retain at $0, max idx ($1) >= earliest needed op ID idx ($2).",
-            BaseName(segment->path()), max_replicate_index, index);
-      }
-      break;
-    }
 
     // This log segment contains cdc unreplicated entries. Don't GC it unless the file is too old
     // (controlled by flag FLAGS_log_max_seconds_to_retain) or we don't have enough space for the
@@ -358,6 +353,11 @@ Status LogReader::GetSegmentPrefixNotIncluding(int64_t index, int64_t cdc_min_re
   }
 
   return Status::OK();
+}
+
+bool LogReader::SegmentMayHoldIndex(const ReadableLogSegment& segment, int64_t index) {
+  // The last segment doesn't have a footer. Never GC it, nor segments with unflushed entries.
+  return !segment.HasFooter() || segment.footer().max_replicate_index() >= index;
 }
 
 int64_t LogReader::GetMinReplicateIndex() const {

@@ -1356,28 +1356,25 @@ pqConnectOptions2(PGconn *conn)
 		{
 			free(ch->host);
 
-/* YugaByte use localhost instead of local socket */
-#pragma push_macro("HAVE_UNIX_SOCKETS")
-#undef HAVE_UNIX_SOCKETS
-
 			/*
 			 * This bit selects the default host location.  If you change
 			 * this, see also pg_regress.
 			 */
+#if 0							/* YB: default to localhost over TCP.  The
+								 * tserver puts its socket in
+								 * /tmp/.yb.<bind_address>:<port>, not in
+								 * DEFAULT_PGSOCKET_DIR. */
 			if (DEFAULT_PGSOCKET_DIR[0])
 			{
 				ch->host = strdup(DEFAULT_PGSOCKET_DIR);
 				ch->type = CHT_UNIX_SOCKET;
 			}
 			else
+#endif							/* YB */
 			{
 				ch->host = strdup(DefaultHost);
 				ch->type = CHT_HOST_NAME;
 			}
-
-#pragma pop_macro("HAVE_UNIX_SOCKETS")
-/* YugaByte end */
-
 			if (ch->host == NULL)
 				goto oom_error;
 		}

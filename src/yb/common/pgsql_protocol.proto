@@ -380,6 +380,21 @@ message PgsqlWriteRequestPB {
 // Data Reading Instructions - SELECT
 //--------------------------------------------------------------------------------------------------
 
+// How far a column_lists read has got in a hash range: the chunk [begin, end) of the linear index
+// over the cartesian product, and, when the page ended inside that chunk, the row key to seek to.
+// end and row_key are set together. Used by PgsqlPagingStatePB.
+message PgsqlHashColumnListPositionPB {
+  // Hash codes [hash_lo, hash_end). hash_end is 65536 for the last tablet. hash_lo is set only on
+  // hash_column_list_position.
+  optional uint32 hash_lo = 1;
+  optional uint32 hash_end = 2;
+  optional uint64 begin = 3;
+  optional uint64 end = 4;
+  // Unset on hash_column_list_position, whose row key is next_row_key. A pending position keeps
+  // its own, because a follow-up is routed by the hash of next_row_key.
+  optional bytes row_key = 5;
+}
+
 // Paging state for continuing a read request.
 //
 // For a SELECT statement that returns many rows, the client may specify how many rows to return at
@@ -437,6 +452,23 @@ message PgsqlPagingStatePB {
   optional uint64 batch_keys_processed = 10;
 
   repeated uint64 batch_keys_missing = 11;
+
+  // The column_lists position of the tablet that returned this page; [hash_lo, hash_end) is that
+  // tablet's hash range. The last hash column is the fast digit of the linear index, and only
+  // permutations whose yb_hash_code falls in the tablet count toward the chunk budget.
+  // When next_row_key is set, end is set too: the next page rebuilds [begin, end) and seeks to
+  // next_row_key. Otherwise end is unset and begin is the first index of the next chunk.
+  // A tablet that gets a position from a wider hash range knows that range has split since.
+  optional PgsqlHashColumnListPositionPB hash_column_list_position = 12;
+
+  // Positions for the hash ranges above the current tablet that the read has not reached yet, in
+  // hash order. Each covers the hash codes from the previous one's hash_end (or the current
+  // tablet's end) up to its own hash_end. A range with no entry starts at the first chunk.
+  // Chunks are not in key order, so when a tablet splits, the position it had reached applies to
+  // every child: the read visits the children in partition order and starts each from that
+  // position, trimmed to the child's hash range. A paging state with entries here and no
+  // hash_column_list_position starts the next tablet.
+  repeated PgsqlHashColumnListPositionPB hash_column_list_pending = 13;
 }
 
 // Given: master --chunk--> tserver --batch--> postgres --page--> tserver
@@ -490,6 +522,18 @@ message GetTabletKeyRangesEmbeddedRequestPB {
   optional bytes upper_bound_key = 2;
   optional uint64 range_size_bytes = 3;
   optional uint32 max_key_length = 4;
+}
+
+message PgsqlHashColumnListsPB {
+  repeated QLValuePB column_list = 1;
+}
+
+// Hash keys to scan, in place of a ROW(yb_hash_code, ...) IN condition.
+message PgsqlEncodedKeysPB {
+  // Key columns of each key after its yb_hash_code, in key order.
+  repeated int32 column_ids = 1;
+  // One key per entry: the encoded yb_hash_code, then the encoded column values.
+  repeated bytes keys = 2;
 }
 
 // TODO(neil) The protocol for select needs to be changed accordingly when we introduce and cache
@@ -693,6 +737,16 @@ message PgsqlReadRequestPB {
 
   // See PgsqlWriteRequestPB::using_table_locks_globally.
   optional bool using_table_locks_globally = 50 [default = false];
+
+  // Hash key IN lists, one per hash key column, sent in place of partition_column_values. DocDB
+  // expands their cartesian product per tablet. Each per-tablet clone carries its own copy;
+  // pggate caps the lists bytes times the tablets (HashColumnListsWithinBudget).
+  optional PgsqlHashColumnListsPB column_lists = 51
+      [(rpc.lightweight_field).pointer = true];
+
+  // DocDB sets this on its local copy of a column_lists request for each chunk it scans
+  // (HashColumnListScan). pggate does not send it yet.
+  optional PgsqlEncodedKeysPB encoded_hash_keys = 52;
 }
 
 //--------------------------------------------------------------------------------------------------

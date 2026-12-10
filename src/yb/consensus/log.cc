@@ -86,6 +86,7 @@
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/stopwatch.h"
+#include "yb/util/sync_point.h"
 #include "yb/util/taskstream.h"
 #include "yb/util/trace.h"
 #include "yb/util/tsan_util.h"
@@ -2063,6 +2064,27 @@ uint64_t Log::OnDiskSize() {
   return ret;
 }
 
+uint64_t Log::OnDiskSizeRetainedFor(int64_t earliest_needed_index) const {
+  SegmentSequence segments;
+  {
+    PerCpuRwSharedLock l(state_lock_);
+    if (log_state_ == kLogClosed || !reader_->GetSegmentsSnapshot(&segments).ok()) {
+      return 0;
+    }
+  }
+  // GC removes only a prefix, see LogReader::GetSegmentPrefixNotIncluding.
+  uint64_t result = 0;
+  bool retained = false;
+  for (const auto& segment : segments) {
+    retained = retained || LogReader::SegmentMayHoldIndex(*segment, earliest_needed_index);
+    if (retained) {
+      // The active segment is preallocated, so its file is larger than what was written.
+      result += segment->readable_to_offset();
+    }
+  }
+  return result;
+}
+
 void Log::SetSchemaForNextLogSegment(const Schema& schema,
                                      uint32_t version) {
   std::lock_guard l(schema_lock_);
@@ -2507,11 +2529,27 @@ std::optional<QuiescentMarkerPB> Log::quiescent_marker() const {
 }
 
 Result<OpId> Log::LookupOpId(int64_t op_index) const {
-  const auto marker_op_id = this->quiescent_marker_op_id();
-  if (!marker_op_id.empty() && op_index == marker_op_id.index) {
-    return marker_op_id;
+  auto marker_op_id_at_index = [this, op_index]() -> std::optional<OpId> {
+    const auto marker_op_id = quiescent_marker_op_id();
+    if (!marker_op_id.empty() && op_index == marker_op_id.index) {
+      return marker_op_id;
+    }
+    return std::nullopt;
+  };
+  if (auto marker_op_id = marker_op_id_at_index()) {
+    return *marker_op_id;
   }
-  return VERIFY_RESULT(GetLogReader())->LookupOpId(op_index);
+  DEBUG_ONLY_TEST_SYNC_POINT("Log::LookupOpId:AfterMarkerCheck");
+  auto result = VERIFY_RESULT(GetLogReader())->LookupOpId(op_index);
+  if (result.ok() || !result.status().IsNotFound()) {
+    return result;
+  }
+  // The marker could be written and the segments with op_index deleted since the check above.
+  // The marker is stored before the log index GC, so it is visible once the GC is.
+  if (auto marker_op_id = marker_op_id_at_index()) {
+    return *marker_op_id;
+  }
+  return result;
 }
 
 uint64_t Log::NextSegmentDesiredSize() {

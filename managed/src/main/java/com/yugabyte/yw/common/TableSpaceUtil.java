@@ -7,7 +7,6 @@ import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yugabyte.yw.common.TableSpaceStructures.PlacementBlock;
 import com.yugabyte.yw.common.TableSpaceStructures.TableSpaceInfo;
 import com.yugabyte.yw.common.TableSpaceStructures.TableSpaceOptions;
@@ -101,7 +100,6 @@ public class TableSpaceUtil {
     TableSpaceInfo.TableSpaceInfoBuilder builder = TableSpaceInfo.builder();
     builder.name(tablespace.tableSpaceName);
     try {
-      ObjectMapper objectMapper = new ObjectMapper();
       if (tablespace.tableSpaceOptions != null) {
         for (String optionStr : tablespace.tableSpaceOptions) {
           if (optionStr.startsWith(READ_REPLICA_PLACEMENT_TEXT)) {
@@ -112,7 +110,8 @@ public class TableSpaceUtil {
                 tablespace.tableSpaceName);
           } else if (optionStr.startsWith(REPLICA_PLACEMENT_TEXT)) {
             optionStr = optionStr.replaceFirst(REPLICA_PLACEMENT_TEXT, "");
-            TableSpaceOptions option = objectMapper.readValue(optionStr, TableSpaceOptions.class);
+            TableSpaceOptions option =
+                Util.OBJECT_MAPPER.readValue(optionStr, TableSpaceOptions.class);
             builder.numReplicas(option.numReplicas).placementBlocks(option.placementBlocks);
           } else {
             String msg = "Syntax error in the tablespace 'spcoptions' section.";
@@ -236,10 +235,10 @@ public class TableSpaceUtil {
     Map<String, TableSpaceInfo> existingTablespaces = new HashMap<>();
     String jsonData = CommonUtils.extractJsonisedSqlResponse(shellResponse);
     if (jsonData != null && !jsonData.isEmpty()) {
-      ObjectMapper objectMapper = new ObjectMapper();
       try {
         List<TableSpaceQueryResponse> tablespaceList =
-            objectMapper.readValue(jsonData, new TypeReference<List<TableSpaceQueryResponse>>() {});
+            Util.OBJECT_MAPPER.readValue(
+                jsonData, new TypeReference<List<TableSpaceQueryResponse>>() {});
         existingTablespaces =
             tablespaceList.stream()
                 .map(TableSpaceUtil::parseToTableSpaceInfo)

@@ -342,6 +342,12 @@ class Log : public RefCountedThreadSafe<Log> {
   // Returns 0 if the log is shut down.
   uint64_t OnDiskSize();
 
+  // Returns the size of the segments that log GC keeps while `earliest_needed_index` is needed, in
+  // bytes. Returns 0 if the log is shut down.
+  // Takes an index, not an OpId, although entries of different terms may share an index: log GC
+  // retains by index too, keeping every segment from the first one that may hold this index.
+  uint64_t OnDiskSizeRetainedFor(int64_t earliest_needed_index) const;
+
   // Set the schema for the _next_ log segment.
   //
   // This method is thread-safe.

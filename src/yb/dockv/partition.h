@@ -243,6 +243,14 @@ class PartitionSchema {
     SCHECK(hash_schema_ && *hash_schema_ == YBHashSchema::kPgsqlHash,
            InvalidArgument,
            "Unexpected hash schema in PgsqlHashColumnCompoundValue");
+    return PgsqlHashCode(hash_values);
+  }
+
+  // The PGSQL hash code of the hash column values. PgsqlHashColumnCompoundValue checks the hash
+  // schema first; DocDB calls this directly when it expands column_lists, which only YSQL tables
+  // carry.
+  template <class Collection>
+  static uint16_t PgsqlHashCode(const Collection& hash_values) {
     std::string tmp;
     for (const auto& value : hash_values) {
       ProcessHashKeyEntry(value, &tmp);
