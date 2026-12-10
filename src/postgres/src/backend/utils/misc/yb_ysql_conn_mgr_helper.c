@@ -31,20 +31,27 @@
 #include <unistd.h>
 
 #include "access/htup_details.h"
+#include "access/xact.h"
 #include "catalog/pg_authid.h"
 #include "catalog/pg_type.h"
 #include "catalog/pg_yb_role_profile.h"
 #include "commands/dbcommands.h"
 #include "common/ip.h"
 #include "common/pg_yb_conn_mgr_protocol.h"
+#include "common/string.h"
 #include "libpq/libpq-be.h"
 #include "libpq/libpq.h"
 #include "libpq/pqformat.h"
+#include "miscadmin.h"
 #include "pg_yb_utils.h"
+#include "postmaster/postmaster.h"
 #include "storage/dsm_impl.h"
 #include "storage/procarray.h"
+#include "tcop/tcopprot.h"
 #include "utils/acl.h"
+#include "utils/backend_status.h"
 #include "utils/guc.h"
+#include "utils/guc_hooks.h"
 #include "utils/syscache.h"
 #include "yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_stats.h"
 #include "yb_ysql_conn_mgr_helper.h"
@@ -397,7 +404,7 @@ update_session_parameter_value(struct YbShmemSessionParameter *shmem_parameter_l
 					session_parameter_name, SHMEM_MAX_STRING_LEN) == 0)
 		{
 			/*
-			 * TODO: Use GetConfigOptionByNum instead of
+			 * TODO: Use GetConfigOptionValues instead of
 			 * GetConfigOptionByName.
 			 */
 			char	   *value = GetConfigOptionByName(session_parameter_name,
@@ -914,6 +921,60 @@ YbCreateClientIdWithDatabaseOid(Oid database_oid)
 }
 
 /*
+ * Set up the logical client after an auth passthrough request authenticated
+ * it: create its client id, then apply the GUCs from its startup packet.
+ *
+ * An ERROR here (for example an invalid value in the startup "options") must
+ * fail only this logical connection. Raising it would skip the restore of the
+ * control backend's MyProcPort fields, and a FATAL would close the control
+ * backend that other clients share. So send it as a
+ * FatalForLogicalConnection followed by a WARNING, the same way a failed
+ * login is reported. The caller aborts the transaction, which rolls back the
+ * GUCs that were already set.
+ */
+void
+YbAuthPassthroughSetupLogicalClient(void)
+{
+	MemoryContext oldcontext = CurrentMemoryContext;
+
+	Assert(YbIsAuthPassthroughInProgress(MyProcPort));
+
+	PG_TRY();
+	{
+		Oid			database_oid;
+
+		if (YbCreateClientId(&database_oid) == 0)
+			YbAuthPassthroughSetupGUCAndReport(database_oid);
+	}
+	PG_CATCH();
+	{
+		ErrorData  *edata;
+
+		MemoryContextSwitchTo(oldcontext);
+		edata = CopyErrorData();
+		FlushErrorState();
+
+		/*
+		 * A reserved name in "options" may have failed this logical
+		 * connection already. Report only the first failure, as
+		 * process_postgres_switches() does.
+		 */
+		if (!MyProcPort->yb_has_auth_passthrough_finished)
+		{
+			MyProcPort->yb_has_auth_passthrough_finished = true;
+			YbSendFatalForLogicalConnectionPacket();
+			ereport(YbAuthFailedErrorLevel(true /* auth_passthrough */ ),
+					(errcode(edata->sqlerrcode),
+					 errmsg_internal("%s", edata->message),
+					 edata->detail ? errdetail_internal("%s", edata->detail) : 0,
+					 edata->hint ? errhint("%s", edata->hint) : 0));
+		}
+		FreeErrorData(edata);
+	}
+	PG_END_TRY();
+}
+
+/*
  * `FATALFORLOGICALCONNECTION` packet informs the odyssey that the upcoming
  * WARNING packet should be treated as a FATAL packet.
  */
@@ -925,11 +986,47 @@ YbSendFatalForLogicalConnectionPacket()
 
 	CHECK_FOR_INTERRUPTS();
 
+	/*
+	 * Conn mgr takes the message after this packet as the client's FATAL, so
+	 * the WARNING sent next must not be filtered out. The client's startup
+	 * options may have raised client_min_messages above WARNING; conn mgr
+	 * would then take the ReadyForQuery for it and wait for another one
+	 * forever. Lower it until the auth passthrough transaction ends. Unlike
+	 * PGC_S_SESSION, PGC_S_OVERRIDE is not reported to conn mgr when the
+	 * transaction rolls it back.
+	 */
+	if (YbIsAuthPassthroughInProgress(MyProcPort) && IsTransactionState() &&
+		client_min_messages > WARNING)
+		(void) set_config_option("client_min_messages", "warning",
+								 PGC_SUSET, PGC_S_OVERRIDE, GUC_ACTION_LOCAL,
+								 true /* changeVal */ , 0 /* elevel */ ,
+								 false /* is_reload */ );
+
 	pq_beginmessage(&buf, 'F');
 	pq_endmessage(&buf);
 
 	pq_flush();
 	CHECK_FOR_INTERRUPTS();
+}
+
+void
+YbSendConnMgrObjectDropped(char kind, Oid oid)
+{
+	static bool sent = false;
+	StringInfoData buf;
+
+	/*
+	 * This is sent at-most-once by a normal backend as well
+	 * as parallel workers to their leader.
+	 */
+	if (sent || !YbIsClientYsqlConnMgr() || whereToSendOutput != DestRemote)
+		return;
+	sent = true;
+
+	pq_beginmessage(&buf, '7');
+	pq_sendbyte(&buf, kind);
+	pq_sendint32(&buf, oid);
+	pq_endmessage(&buf);
 }
 
 bool
@@ -1136,4 +1233,197 @@ YbSendParameterStatusForConnectionManager(const char *name, const char *value)
 
 	pq_flush();
 	CHECK_FOR_INTERRUPTS();
+}
+
+bool
+check_yb_conn_mgr_client_addr(char **newval, void **extra, GucSource source)
+{
+	char	   *clean;
+	char	   *ret;
+
+	/* Always allow reset to empty string */
+	if ((*newval)[0] == '\0')
+		return true;
+
+	/*
+	 * Parallel workers are background processes and don't have any client_addr.
+	 * Postgres keeps it NULL so does connection manager too.
+	 * yb_is_client_ysqlconnmgr may get set before/after yb_ycm_internal_client_addr,
+	 * therefore explicitly check for parallel workers.
+	 */
+	if (!YbIsClientYsqlConnMgr() && !yb_is_parallel_worker)
+	{
+		GUC_check_errmsg("yb_ycm_internal_client_addr can only be set by "
+						 "YSQL Connection Manager");
+		return false;
+	}
+
+	/* Basic sanity: clean the string of non-ASCII bytes */
+	clean = pg_clean_ascii(*newval, MCXT_ALLOC_NO_OOM);
+	if (!clean)
+		return false;
+
+	ret = guc_strdup(LOG, clean);
+	if (!ret)
+	{
+		pfree(clean);
+		return false;
+	}
+
+	guc_free(*newval);
+
+	pfree(clean);
+	*newval = ret;
+	return true;
+}
+
+void
+assign_yb_conn_mgr_client_addr(const char *newval, void *extra)
+{
+	/* See comment in check_yb_conn_mgr_client_addr() about parallel workers. */
+	if (!YbIsClientYsqlConnMgr() || yb_is_parallel_worker)
+		return;
+
+	if (YbIsAuthBackend() || YbIsAuthPassthroughInProgress(MyProcPort))
+	{
+		/*
+		 * Resolve the logical-client hostname once during authentication.
+		 */
+		if (newval[0] != '\0' && log_hostname)
+		{
+			struct addrinfo hints;
+			struct addrinfo *gai_result;
+
+			MemSet(&hints, 0, sizeof(hints));
+			hints.ai_flags = AI_NUMERICHOST;
+			hints.ai_socktype = SOCK_STREAM;
+
+			if (getaddrinfo(newval, NULL, &hints, &gai_result) == 0)
+			{
+				char		remote_hostname[NI_MAXHOST];
+				int			ret;
+
+				ret = pg_getnameinfo_all((const struct sockaddr_storage *) gai_result->ai_addr,
+										 gai_result->ai_addrlen,
+										 remote_hostname, sizeof(remote_hostname),
+										 NULL, 0,
+										 NI_NAMEREQD);
+				freeaddrinfo(gai_result);
+
+				if (ret != 0)
+					ereport(WARNING,
+							(errmsg_internal("pg_getnameinfo_all() failed: %s",
+											 gai_strerror(ret))));
+				else
+					SetConfigOption("yb_conn_mgr_client_hostname",
+									remote_hostname,
+									PGC_USERSET, PGC_S_CLIENT);
+			}
+		}
+	}
+
+	yb_pgstat_set_ycm_client_info(newval,
+								  NULL,
+								  newval[0] == '\0' ? "" : NULL);
+}
+
+bool
+check_yb_conn_mgr_client_hostname(char **newval, void **extra, GucSource source)
+{
+	char	   *clean;
+	char	   *ret;
+
+	/* Always allow reset to empty string */
+	if ((*newval)[0] == '\0')
+		return true;
+
+	/*
+	 * Parallel workers are background processes and don't have any client_port.
+	 * Postgres keeps it NULL so does connection manager too.
+	 * yb_is_client_ysqlconnmgr may get set before/after yb_ycm_internal_client_port,
+	 * therefore explicitly check for parallel workers.
+	 */
+	if (!YbIsClientYsqlConnMgr() && !yb_is_parallel_worker)
+	{
+		GUC_check_errmsg("yb_conn_mgr_client_hostname can only be set by "
+						 "YSQL Connection Manager");
+		return false;
+	}
+
+	/* Only allow clean ASCII chars in the hostname */
+	clean = pg_clean_ascii(*newval, MCXT_ALLOC_NO_OOM);
+	if (!clean)
+		return false;
+
+	ret = guc_strdup(LOG, clean);
+	if (!ret)
+	{
+		pfree(clean);
+		return false;
+	}
+
+	guc_free(*newval);
+
+	pfree(clean);
+	*newval = ret;
+	return true;
+}
+
+void
+assign_yb_conn_mgr_client_hostname(const char *newval, void *extra)
+{
+	/* See comment in check_yb_conn_mgr_client_hostname() about parallel workers. */
+	if (!YbIsClientYsqlConnMgr() || yb_is_parallel_worker)
+		return;
+
+	yb_pgstat_set_ycm_client_info(NULL, NULL, newval);
+}
+
+bool
+check_yb_conn_mgr_client_port(int *newval, void **extra, GucSource source)
+{
+	/* Always allow reset to -1 */
+	if (*newval == -1)
+		return true;
+
+	/*
+	 * Parallel workers are background processes and don't have any client_hostname.
+	 * Postgres keeps it NULL so does connection manager too.
+	 * yb_is_client_ysqlconnmgr may get set before/after yb_conn_mgr_client_hostname,
+	 * therefore explicitly check for parallel workers.
+	 */
+	if (!YbIsClientYsqlConnMgr() && !yb_is_parallel_worker)
+	{
+		GUC_check_errmsg("yb_ycm_internal_client_port can only be set by "
+						 "YSQL Connection Manager");
+		return false;
+	}
+
+	return true;
+}
+
+void
+assign_yb_conn_mgr_client_port(int newval, void *extra)
+{
+	/* See comment in check_yb_conn_mgr_client_port() about parallel workers. */
+	if (!YbIsClientYsqlConnMgr() || yb_is_parallel_worker)
+		return;
+
+	yb_pgstat_set_ycm_client_info(NULL, &newval, NULL);
+}
+
+/*
+ * Whether a startup parameter name is reserved for the connection manager:
+ * anything with the yb_ycm_internal_ prefix, the legacy names that guc.c
+ * still maps onto reserved parameters, and yb_conn_mgr_client_hostname, which
+ * pg_stat_activity reports as the logical client's hostname.
+ */
+bool
+YbIsConnMgrReservedStartupParameter(const char *name)
+{
+	return pg_strncasecmp(name, YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX,
+						  strlen(YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX)) == 0 ||
+		pg_strcasecmp(name, "yb_conn_mgr_client_hostname") == 0 ||
+		pg_strcasecmp(name, "yb_is_client_ysqlconnmgr") == 0 ||
+		pg_strcasecmp(name, "yb_use_tserver_key_auth") == 0;
 }

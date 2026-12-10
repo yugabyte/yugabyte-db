@@ -7,6 +7,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThat;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -206,7 +207,8 @@ public class KubernetesToggleImmutableYbcTest extends KubernetesUpgradeTaskTest 
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
             expectedOverrideFile.capture(),
-            isNull());
+            isNull(),
+            eq(true));
     verify(mockKubernetesManager, times(3))
         .getPodObject(
             expectedConfig.capture(), expectedNodePrefix.capture(), expectedPodName.capture());
@@ -235,6 +237,27 @@ public class KubernetesToggleImmutableYbcTest extends KubernetesUpgradeTaskTest 
         defaultUniverse.getUniverseDetails().getYbcSoftwareVersion());
     assertTrue(
         defaultUniverse.getUniverseDetails().getPrimaryCluster().userIntent.isUseYbdbInbuiltYbc());
+  }
+
+  // Only the tservers roll, so the masters keep the sidecar's TLS from their last render.
+  @Test
+  public void testToggleImmutableYbcKeepsSidecarTlsRecord() {
+    setupUniverseSingleAZ(false, false);
+    UniverseUpdater updater =
+        u -> {
+          UniverseDefinitionTaskParams params = u.getUniverseDetails();
+          params.setEnableYbc(true);
+          params.setYbcInstalled(true);
+          params.setYbcSoftwareVersion("2.0.0.0-b0");
+        };
+    defaultUniverse = Universe.saveDetails(defaultUniverse.getUniverseUUID(), updater, false);
+    recordNodeExporterHttps();
+    kubernetesToggleImmutableYbc.setUserTaskUUID(UUID.randomUUID());
+    KubernetesToggleImmutableYbcParams taskParams = new KubernetesToggleImmutableYbcParams();
+    taskParams.setUseYbdbInbuiltYbc(true);
+    TaskInfo taskInfo = submitTask(taskParams);
+    assertEquals(Success, taskInfo.getTaskState());
+    assertTrue(isNodeExporterHttpsRecorded());
   }
 
   @Test
@@ -272,7 +295,8 @@ public class KubernetesToggleImmutableYbcTest extends KubernetesUpgradeTaskTest 
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
             expectedOverrideFile.capture(),
-            isNull());
+            isNull(),
+            eq(true));
     verify(mockKubernetesManager, times(3))
         .getPodObject(
             expectedConfig.capture(), expectedNodePrefix.capture(), expectedPodName.capture());

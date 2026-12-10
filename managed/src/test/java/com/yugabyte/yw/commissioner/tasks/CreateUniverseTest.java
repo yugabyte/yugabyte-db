@@ -7,6 +7,7 @@ import static com.yugabyte.yw.models.TaskInfo.State.Failure;
 import static com.yugabyte.yw.models.TaskInfo.State.Success;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -14,6 +15,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -21,8 +23,10 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.net.HostAndPort;
 import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
+import com.yugabyte.yw.cloud.aws.AWSCloudImpl;
 import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleCreateServer;
 import com.yugabyte.yw.commissioner.tasks.subtasks.DoCapacityReservation;
 import com.yugabyte.yw.common.ApiUtils;
@@ -36,10 +40,12 @@ import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.common.utils.ManagedLoadBalancerUtil;
+import com.yugabyte.yw.forms.DatabaseSecurityFormData;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.CustomerTask;
+import com.yugabyte.yw.models.InstanceType;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
@@ -47,6 +53,7 @@ import com.yugabyte.yw.models.helpers.ManagedLoadBalancer;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeID;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
+import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -294,6 +301,47 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
             .filter(t -> t.getTaskType() == TaskType.ManageOtelCollector)
             .collect(Collectors.toList());
     assertEquals(List.of(), otelTasks);
+  }
+
+  @Test
+  public void testCreateUniverseBackfillsInstanceTypeDiskLimits() {
+    factory
+        .forProvider(defaultProvider)
+        .setValue(ProviderConfKeys.storeInstanceTypeDiskLimits.getKey(), "true");
+    InstanceType.upsert(
+        defaultProvider.getUuid(), "c5.large", 2, 4.0, new InstanceType.InstanceTypeDetails());
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), eq("region-1"), any()))
+        .thenReturn(ImmutableMap.of("c5.large", new AWSCloudImpl.DiskLimits(81.25, 4000)));
+
+    TaskInfo taskInfo = submitTask(getTaskParams(true));
+    assertEquals(Success, taskInfo.getTaskState());
+
+    List<InstanceType.BaselineDiskLimit> limits =
+        InstanceType.get(defaultProvider.getUuid(), "c5.large")
+            .getInstanceTypeDetails()
+            .baselineDiskLimits;
+    assertEquals(1, limits.size());
+    assertNull(limits.get(0).storageType);
+    assertEquals(81.25, limits.get(0).throughputMBps, 0);
+    assertEquals(4000, limits.get(0).iops.intValue());
+  }
+
+  @Test
+  public void testCreateUniverseSucceedsWhenDiskLimitsFetchFails() {
+    factory
+        .forProvider(defaultProvider)
+        .setValue(ProviderConfKeys.storeInstanceTypeDiskLimits.getKey(), "true");
+    InstanceType.upsert(
+        defaultProvider.getUuid(), "c5.large", 2, 4.0, new InstanceType.InstanceTypeDetails());
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), any(), any()))
+        .thenThrow(new RuntimeException("DescribeInstanceTypes failed"));
+
+    TaskInfo taskInfo = submitTask(getTaskParams(true));
+    assertEquals(Success, taskInfo.getTaskState());
+    assertNull(
+        InstanceType.get(defaultProvider.getUuid(), "c5.large")
+            .getInstanceTypeDetails()
+            .baselineDiskLimits);
   }
 
   private UniverseDefinitionTaskParams getManagedLbTaskParams() {
@@ -1013,6 +1061,54 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
         GFlagsUtil.getGFlagsForNode(
             null, UniverseTaskBase.ServerType.TSERVER, primary, stored.clusters);
     tserverGFlags.forEach((name, value) -> assertEquals(value, storedGFlags.get(name)));
+  }
+
+  @Test
+  public void testCreateUniverseCheckpointHasNoAdminPasswords() {
+    // Fail the first run after the freeze, so the checkpoint stays for the retry.
+    when(mockClient.waitForServer(any(), anyLong()))
+        .thenThrow(new RuntimeException())
+        .thenReturn(true);
+    String hba =
+        "host all all 0.0.0.0/0 ldap ldapserver=ldap.example.com ldapbindpasswd=hba-secret";
+    Map<String, String> tserverGFlags =
+        Map.of("ycql_ldap_bind_passwd", "ycql-ldap-secret", GFlagsUtil.YSQL_HBA_CONF_CSV, hba);
+    UniverseDefinitionTaskParams taskParams = getTaskParams(true);
+    taskParams.getPrimaryCluster().userIntent.specificGFlags =
+        SpecificGFlags.construct(Map.of(), tserverGFlags);
+    TaskInfo taskInfo = submitTask(taskParams);
+    assertEquals(Failure, taskInfo.getTaskState());
+
+    StateTransitionDetails details =
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getStateTransitionDetails();
+    assertNotNull(details);
+    String checkpoint = details.getDelta().toString();
+    assertFalse(checkpoint, checkpoint.contains("Admin@123"));
+    // A rollback restores the gflags from the checkpoint, so they stay real there.
+    tserverGFlags.values().forEach(v -> assertTrue(checkpoint, checkpoint.contains(v)));
+
+    taskInfo = TaskInfo.getOrBadRequest(taskInfo.getUuid());
+    taskParams = Json.fromJson(taskInfo.getTaskParams(), UniverseDefinitionTaskParams.class);
+    taskParams.setPreviousTaskUUID(taskInfo.getUuid());
+    taskInfo = submitTask(taskParams);
+    assertEquals(Success, taskInfo.getTaskState());
+    assertNull(
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getStateTransitionDetails());
+    // The retry sets the real passwords on the DB, not the REDACTED ones it stores.
+    ArgumentCaptor<DatabaseSecurityFormData> ysql =
+        ArgumentCaptor.forClass(DatabaseSecurityFormData.class);
+    verify(mockYsqlQueryExecutor, atLeastOnce()).validateAdminPassword(any(), ysql.capture());
+    ArgumentCaptor<DatabaseSecurityFormData> ycql =
+        ArgumentCaptor.forClass(DatabaseSecurityFormData.class);
+    verify(mockYcqlQueryExecutor, atLeastOnce()).validateAdminPassword(any(), ycql.capture());
+    assertTrue(ysql.getAllValues().stream().anyMatch(d -> "Admin@123".equals(d.ysqlAdminPassword)));
+    assertTrue(ycql.getAllValues().stream().anyMatch(d -> "Admin@123".equals(d.ycqlAdminPassword)));
+    assertTrue(
+        ysql.getAllValues().stream()
+            .noneMatch(d -> SECRET_REPLACEMENT.equals(d.ysqlAdminPassword)));
+    assertTrue(
+        ycql.getAllValues().stream()
+            .noneMatch(d -> SECRET_REPLACEMENT.equals(d.ycqlAdminPassword)));
   }
 
   @Test

@@ -20,6 +20,7 @@
 
 #include "yb/client/yb_op.h"
 
+#include "yb/common/pgsql_utils.h"
 #include "yb/common/row_mark.h"
 
 #include "yb/dockv/doc_key.h"
@@ -31,6 +32,7 @@
 
 #include "yb/util/lw_function.h"
 #include "yb/util/random_util.h"
+#include "yb/util/size_literals.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 
@@ -212,6 +214,80 @@ PgsqlReadOp& AsReadOp(const PgsqlOpPtr& op) {
 
 LWPgsqlReadRequestPB& AsReadReq(const PgsqlOpPtr& op) {
   return AsReadOp(op).read_request();
+}
+
+// Returns a checker telling whether a ybctid satisfies the given request bound. The bound's kind
+// is resolved once here, so the checker only compares the ybctid with the bound key.
+std::function<bool(Slice)> MakeBoundChecker(const LWPgsqlPartitionBound* bound, bool is_lower) {
+  if (!bound) {
+    return [](Slice) { return true; };
+  }
+  DCHECK(!dockv::PartitionSchema::IsValidHashPartitionKeyBound(bound->key()));
+  const auto key = bound->key();
+  if (is_lower) {
+    if (bound->is_inclusive()) {
+      return [key](Slice ybctid) { return ybctid >= key; };
+    }
+    return [key](Slice ybctid) { return ybctid > key; };
+  }
+  if (bound->is_inclusive()) {
+    return [key](Slice ybctid) { return ybctid <= key; };
+  }
+  return [key](Slice ybctid) { return ybctid < key; };
+}
+
+// Values of a hash-column IN live in the nested condition built by PgColumn::SetSubExprs.
+// An unexpected shape counts as one value so it is not treated as a multi-key scan.
+size_t HashInValueCount(const LWPgsqlExpressionPB& expr) {
+  const auto& operands = expr.condition().operands();
+  if (operands.size() < 2 || !operands.back().has_condition()) {
+    return 1;
+  }
+  return operands.back().condition().operands().size();
+}
+
+// The column_lists path walks the hash permutations to find the tablets they reach only when the
+// product is at most this many permutations. A larger product is not walked: the read fans out to
+// every tablet in the request range. At ~35ns per permutation hash, a walk to the cap takes ~0.6ms,
+// about what one tablet the keys do not reach spends expanding the same product in DocDB.
+constexpr size_t kHashColumnListsWalkCap = size_t{1} << 14;
+
+// The copies of the column lists that a read sends to its tablets stay within this fraction of one
+// RPC (rpc_max_message_size).
+constexpr uint64_t kHashColumnListsRpcLimitDivisor = 4;
+
+// Past this many bytes of column lists x tablets, sending and expanding the copies costs more
+// than the round trips they save. On 3 nodes, reads up to ~0.8MB ran faster as column lists and
+// reads from ~3MB ran slower.
+constexpr size_t kHashColumnListsMaxBytes = 1_MB;
+
+// Bytes a permutation tuple ROW(yb_hash_code, h1, ..., hn) adds beyond its hash values: its list
+// elem and tuple_value framing (~5) and the yb_hash_code elem (~6).
+constexpr size_t kHashPermutationOverheadBytes = 12;
+
+// Estimated bytes of the whole product sent as permutation tuples. A tuple elem has the same
+// framing as a list elem, so each column adds its average list elem size.
+double HashPermutationsBytes(const LWPgsqlHashColumnListsPB& column_lists) {
+  double num_permutations = 1;
+  double permutation_bytes = kHashPermutationOverheadBytes;
+  for (const auto& column_list : column_lists.column_list()) {
+    const auto& list = column_list.list_value();
+    const auto num_values = std::max<size_t>(list.elems().size(), 1);
+    num_permutations *= num_values;
+    permutation_bytes += static_cast<double>(list.SerializedSize()) / num_values;
+  }
+  return num_permutations * permutation_bytes;
+}
+
+// Every tablet a read reaches gets the whole column lists, while the permutation path splits the
+// product across the tablets. So more tablets favor permutations and more columns favor the lists:
+// use the lists only when their copies are smaller than the permutations. The requests for all
+// tablets also go to the local tserver in one Perform RPC, so the copies stay within a fixed cap.
+bool HashColumnListsWithinBudget(const LWPgsqlHashColumnListsPB& column_lists, size_t num_tablets) {
+  const auto cap = std::min<uint64_t>(
+      kHashColumnListsMaxBytes, FLAGS_rpc_max_message_size / kHashColumnListsRpcLimitDivisor);
+  const auto lists_bytes = column_lists.SerializedSize() * std::max<size_t>(num_tablets, 1);
+  return lists_bytes <= cap && lists_bytes < HashPermutationsBytes(column_lists);
 }
 
 } // namespace
@@ -821,6 +897,102 @@ bool CouldBeExecutedInParallel(const LWPgsqlReadRequestPB& req) {
   return !req.has_is_forward_scan();
 }
 
+bool CanPushHashColumnLists(const LWPgsqlReadRequestPB& req, bool hash_batching_enabled) {
+  if (!yb_push_hash_column_lists_to_docdb) {
+    return false;
+  }
+  // column_lists replaces the batched hash IN, so it follows the same switch: with
+  // yb_enable_hash_batch_in off, each permutation is one request. Hash batching is also off under
+  // SERIALIZABLE, which cannot lock many non-contiguous hash keys from one request.
+  if (!hash_batching_enabled) {
+    return false;
+  }
+  const auto& partition_column_values = req.partition_column_values();
+  // Range and sequential scans have no hash binds.
+  if (partition_column_values.empty()) {
+    return false;
+  }
+  // column_lists does not return rows in key order: each tablet expands its keys in chunks and
+  // the tablets are read in parallel. A scan that needs order has its direction set (see
+  // create_index_path in pathnode.c) and stays on the permutation path.
+  if (req.has_is_forward_scan()) {
+    return false;
+  }
+  // A single hash key (WHERE h = 5) stays on the exact-key path: column_lists clears
+  // partition_column_values, which is the read-intent key for FOR UPDATE/SHARE. An empty IN does
+  // not arrive: ExecEvalScalarArrayOp returns false for an empty array, and YbBindSearchArray sets
+  // quit_scan when YbCullArray leaves no elements, before ybcBindColumnCondIn.
+  bool single_hash_key = true;
+  for (const auto& col_expr : partition_column_values) {
+    if (!col_expr.has_condition()) {
+      continue;
+    }
+    // A correlated ROW(h1, h2, ...) IN (...) bind cannot be split into per-column lists. It uses
+    // the tuple batching path.
+    if (col_expr.condition().operands().front().has_tuple()) {
+      return false;
+    }
+    if (HashInValueCount(col_expr) != 1) {
+      single_hash_key = false;
+    }
+  }
+  return !single_hash_key;
+}
+
+// Convert partition_column_values IN/equality expressions into compact per-column lists.
+// The source expressions stay on the caller's arena; list elems are refs, not copies.
+// A bind that is not a scalar or a non-empty IN is an error. An empty IN is rejected in scan-key
+// binding and does not reach here.
+Status InitHashColumnLists(
+    ArenaList<LWPgsqlExpressionPB>& partition_column_values,
+    LWPgsqlHashColumnListsPB& column_lists) {
+  size_t col_idx = 0;
+  for (auto& col_expr : partition_column_values) {
+    if (col_expr.has_value()) {
+      column_lists.add_column_list()->mutable_list_value()->mutable_elems()->push_back_ref(
+          col_expr.mutable_value());
+      ++col_idx;
+      continue;
+    }
+    if (!col_expr.has_condition() || col_expr.condition().operands().size() < 2) {
+      return STATUS_FORMAT(
+          InvalidArgument, "Hash column bind $0 cannot be represented as a compact IN list",
+          col_idx);
+    }
+    auto& cond = *col_expr.mutable_condition();
+    auto& operands = *cond.mutable_operands();
+    auto* list = column_lists.add_column_list()->mutable_list_value();
+    // Equality is a scalar RHS. IN stores values as operands of a nested condition; calling
+    // mutable_condition() on a scalar RHS would drop the bound.
+    if (cond.op() == QL_OP_EQUAL) {
+      if (!operands.back().has_value()) {
+        return STATUS_FORMAT(
+            InvalidArgument, "Hash column bind $0 cannot be represented as a compact IN list",
+            col_idx);
+      }
+      list->mutable_elems()->push_back_ref(operands.back().mutable_value());
+      ++col_idx;
+      continue;
+    }
+    if (cond.op() != QL_OP_IN || !operands.back().has_condition() ||
+        operands.back().condition().operands().empty()) {
+      return STATUS_FORMAT(
+          InvalidArgument, "Hash column bind $0 cannot be represented as a compact IN list",
+          col_idx);
+    }
+    for (auto& value : *operands.back().mutable_condition()->mutable_operands()) {
+      if (!value.has_value()) {
+        return STATUS_FORMAT(
+            InvalidArgument, "Hash column bind $0 cannot be represented as a compact IN list",
+            col_idx);
+      }
+      list->mutable_elems()->push_back_ref(value.mutable_value());
+    }
+    ++col_idx;
+  }
+  return Status::OK();
+}
+
 Result<bool> PgDocReadOp::DoCreateRequests() {
   // All information from the SQL request has been collected and setup. This code populates
   // Protobuf requests before sending them to DocDB. For performance reasons, requests are
@@ -831,7 +1003,16 @@ Result<bool> PgDocReadOp::DoCreateRequests() {
   // - SELECT * FROM sql_table WHERE hash_c1 IN (1, 2, 3) AND hash_c2 IN (4, 5, 6);
   // the function creates multiple requests for possible hash permutations / keys.
   // The requests are also configured to run in parallel.
-  if (!req.partition_column_values().empty()) {
+  // When CanPushHashColumnLists() allows it, the hash binds go to DocDB as column_lists and pggate
+  // only routes the permutations to the tablets they cover. After the first range the template
+  // carries column_lists in place of the binds.
+  if (!req.partition_column_values().empty() || req.has_column_lists()) {
+    if (UseHashColumnLists() && !hash_column_lists_over_budget_) {
+      const auto done = VERIFY_RESULT(PopulateHashColumnListsOps());
+      if (!hash_column_lists_over_budget_) {
+        return done;
+      }
+    }
     return PopulateNextHashPermutationOps();
 
   // There is no key values to filter out partitions, send requests to all of them.
@@ -879,56 +1060,57 @@ Status PgDocReadOp::DoPopulateByYbctidOps(const YbctidGenerator& generator, Keep
   //
   // 2- Select 1024 ybctids (prefetch limit) from INDEX.
   //
-  // 3- ONLY ONE TIME: Create a batch of operators, one per partition.
-  //    * Each operator has a clone requests from template_op_.
-  //    * We will reuse the created operators & requests for the future batches of 1024 ybctids.
-  //    * Certain fields in the protobuf requests MUST BE RESET for each batches.
+  // 3- Assign the selected ybctids to operators. A partition's operator is
+  //    cloned from template_op_ when its first ybctid is assigned, so partitions that get no
+  //    ybctids cost nothing.
   //
-  // 4- Assign the selected 1024 ybctids to the batch of operators.
+  // 4- Send requests to tablet servers to read data from <tab> associated with ybctid values.
   //
-  // 5- Send requests to tablet servers to read data from <tab> associated with ybctid values.
-  //
-  // 6- Repeat step 2 thru 5 for the next batch of 1024 ybctids till done.
+  // 5- Repeat step 2 thru 4 for the next batch of 1024 ybctids till done.
   end_of_data_ = false;
   InitializeYbctidOperators();
   VLOG(1) << "Row order " << (keep_order ? "is" : "is not") << " important";
-  if (keep_order) {
-    if (!result_stream_) {
-      result_stream_ = std::make_unique<MergingPgDocOpFetchStream<DocResult>>(
-          [this]() { return this->FetchMoreResults(); }, pgsql_ops_);
-      result_stream_->SetFetchedTargets(targets_);
-      VLOG(3) << "Created MergingPgDocOpFetchStream";
-    }
-  }
+  // The template carries the request bounds, so an out of bounds ybctid does not cause a clone.
+  const auto& template_req = GetTemplateReadReq();
+  const auto satisfies_lower_bound = MakeBoundChecker(
+      template_req.has_lower_bound() ? &template_req.lower_bound() : nullptr,
+      /* is_lower= */ true);
+  const auto satisfies_upper_bound = MakeBoundChecker(
+      template_req.has_upper_bound() ? &template_req.upper_bound() : nullptr,
+      /* is_lower= */ false);
+  // This batch's operators, by partition. Operators left in pgsql_ops_ by a previous batch are
+  // never assigned ybctids, as they may still be active.
+  std::vector<PgsqlOpPtr> partition_ops(table_->GetPartitionListSize());
+  const auto first_batch_op = pgsql_ops_.size();
   while (true) {
     const auto ybctid = generator.next();
     if (ybctid.empty()) {
       break;
     }
+    if (!satisfies_lower_bound(ybctid) || !satisfies_upper_bound(ybctid)) {
+      continue;
+    }
+
     // Find partition. The partition index is the boundary order minus 1.
     // - For hash partitioning, we use hashcode to find the right index.
     // - For range partitioning, we pass partition key to seek the index.
     const auto partition = VERIFY_RESULT(table_->FindPartitionIndex(ybctid));
-
     // Assign ybctids to operators.
-    auto& read_op = GetReadOp(partition);
-    auto& read_req = read_op.read_request();
-
-    // Check bounds, if set.
-    if (read_req.has_lower_bound()) {
-      const auto& lower_bound = read_req.lower_bound();
-      DCHECK(!dockv::PartitionSchema::IsValidHashPartitionKeyBound(lower_bound.key()));
-      if (lower_bound.is_inclusive() ? ybctid < lower_bound.key() : ybctid <= lower_bound.key()) {
-        continue;
-      }
+    auto& partition_op = partition_ops[partition];
+    if (!partition_op) {
+      CloneOnePgsqlOp();
+      partition_op = pgsql_ops_.back();
+      // For every read operation set partition boundary. In case a tablet is split between
+      // preparing requests and executing them, DocDB will return a paging state for pggate to
+      // continue till the end of current tablet is reached.
+      // The ybctid is within both the request and the partition bounds, so they intersect.
+      const auto range_non_empty =
+          VERIFY_RESULT(SetLowerUpperBound(&AsReadReq(partition_op), partition));
+      RSTATUS_DCHECK(
+          range_non_empty, IllegalState, "Empty read range for partition $0", partition);
+      partition_op->set_active(true);
     }
-    if (read_req.has_upper_bound()) {
-      const auto& upper_bound = read_req.upper_bound();
-      DCHECK(!dockv::PartitionSchema::IsValidHashPartitionKeyBound(upper_bound.key()));
-      if (upper_bound.is_inclusive() ? ybctid > upper_bound.key() : ybctid >= upper_bound.key()) {
-        continue;
-      }
-    }
+    auto& read_req = AsReadReq(partition_op);
 
     // Append ybctid and its order to batch_arguments.
     // The "ybctid" values are returned in the same order as the row in the IndexTable. To keep
@@ -948,13 +1130,26 @@ Status PgDocReadOp::DoPopulateByYbctidOps(const YbctidGenerator& generator, Keep
       read_req.mutable_ybctid_column_value()->mutable_value()
           ->ref_binary_value(arg_value->binary_value());
     }
+  }
 
-    // For every read operation set partition boundary. In case a tablet is split between
-    // preparing requests and executing them, DocDB will return a paging state for pggate to
-    // continue till the end of current tablet is reached.
-    if (VERIFY_RESULT(SetLowerUpperBound(&read_req, partition))) {
-      read_op.set_active(true);
-    }
+  // Lay out this batch's operators as when one was cloned per partition up front and
+  // MoveInactiveOpsOutside() then moved the active ones to the front. That partition is not
+  // stable, so repeat it over the per-partition slots to keep the order in which unordered reads
+  // return rows.
+  const auto used_ops = std::ranges::subrange(
+      partition_ops.begin(),
+      std::ranges::partition(partition_ops, [](const auto& op) { return op != nullptr; }).begin());
+  pgsql_ops_.erase(pgsql_ops_.begin() + first_batch_op, pgsql_ops_.end());
+  std::ranges::move(used_ops, std::back_inserter(pgsql_ops_));
+
+  parallelism_level_ = pgsql_ops_.size();
+  if (keep_order && !result_stream_) {
+    result_stream_ = std::make_unique<MergingPgDocOpFetchStream<DocResult>>(
+        [this]() { return this->FetchMoreResults(); }, pgsql_ops_);
+    result_stream_->SetFetchedTargets(targets_);
+    VLOG(3) << "Created MergingPgDocOpFetchStream";
+  } else {
+    AddOpsToResultStream();
   }
 
   // Done creating request, but not all partition or operator has arguments (inactive).
@@ -995,8 +1190,6 @@ void PgDocReadOp::InitializeYbctidOperators() {
     pgsql_op_arena_ = SharedThreadSafeArena();
   }
   ResetInactivePgsqlOps();
-  // Make sure we have one operation per partition
-  ClonePgsqlOps(table_->GetPartitionListSize());
 }
 
 Status PgDocReadOp::DoPopulateMergeStreamRequests(
@@ -1077,53 +1270,80 @@ Result<bool> PgDocReadOp::BindExprsRegular(
   return true;
 }
 
+Result<PgDocReadOp::PartitionBatch*> PgDocReadOp::EnsurePartitionBatch(
+    PartitionBatches& partition_batches,
+    const std::string& partition_key,
+    const ReadOpProvider& read_op_provider,
+    const PartitionOpInitFn& init_fn,
+    size_t* unclassified) {
+  auto partition = client::FindPartitionStartIndex(table_->GetPartitionList(), partition_key);
+  DCHECK(partition < partition_batches.size());
+  auto& batch = partition_batches[partition];
+  if (batch.request_range && batch.request_range->IsEmpty()) {
+    return nullptr;
+  }
+  if (batch.read_op) {
+    return &batch;
+  }
+  if (unclassified) {
+    --*unclassified;
+  }
+  PgReadRange request_range(table_);
+  request_range.SetRequestBounds(GetTemplateReadReq());
+  request_range.SetPartitionBounds(partition);
+  // read_op_provider clones an op, so check the request bounds before taking one.
+  if (request_range.IsEmpty()) {
+    batch.request_range.emplace(std::move(request_range));
+    return nullptr;
+  }
+  batch.read_op = &VERIFY_RESULT_REF(read_op_provider());
+  auto& read_req = batch.read_op->read_request();
+  // The clone carries the template bounds, which request_range already includes.
+  const auto applied = request_range.ApplyBounds(read_req);
+  DCHECK(applied);
+  init_fn(batch, read_req);
+  PgReadRange partition_range(table_);
+  partition_range.SetPartitionBounds(partition);
+  if (request_range != partition_range) {
+    batch.request_range.emplace(std::move(request_range));
+  }
+  return &batch;
+}
+
+Result<bool> PgDocReadOp::PermutationInRequestRange(
+    const PartitionBatch& batch, uint16_t hash_code, const QLValuePBs& values) {
+  if (!batch.request_range) {
+    return true;
+  }
+  // The hash permutation key generally is a range, keys with the same hash code and the hash
+  // values, but different range values. It is a single value range if there's no range columns.
+  // Skip the permutation if it is fully outside of the request range.
+  PgReadRange permutation_range(table_);
+  RETURN_NOT_OK(permutation_range.SetHashAndRangeValuesBound(
+      hash_code, values, true /* is_inclusive */, true /* is_lower */));
+  RETURN_NOT_OK(permutation_range.SetHashAndRangeValuesBound(
+      hash_code, values, true /* is_inclusive */, false /* is_lower */));
+  return batch.request_range->Intersects(permutation_range);
+}
+
 Result<bool> PgDocReadOp::BindExprsToBatch(
     PartitionBatches& partition_batches, const QLValuePBs& values,
     const ReadOpProvider& read_op_provider) {
   std::span hash_values(values.begin(), table_->num_hash_key_columns());
   auto partition_key = VERIFY_RESULT(table_->partition_schema().EncodePgsqlHash(hash_values));
   auto hash_code = table_->partition_schema().DecodeMultiColumnHashValue(partition_key);
-  auto partition = client::FindPartitionStartIndex(table_->GetPartitionList(), partition_key);
-  DCHECK(partition < partition_batches.size());
-  auto& partition_batch = partition_batches[partition];
-  if (partition_batch.request_range && partition_batch.request_range->IsEmpty()) {
+  const auto init_fn = [this](PartitionBatch& batch, LWPgsqlReadRequestPB& read_req) {
+    batch.rhs_values = InitHashPermutationBatch(read_req);
+  };
+  auto* partition_batch = VERIFY_RESULT(EnsurePartitionBatch(
+      partition_batches, partition_key, read_op_provider, make_lw_function(init_fn)));
+  if (!partition_batch) {
     return false;
   }
-  if (!partition_batch.read_op) {
-    PgReadRange request_range(table_);
-    request_range.SetRequestBounds(GetTemplateReadReq());
-    request_range.SetPartitionBounds(partition);
-    // read_op_provider clones an op, so check the request bounds before taking one.
-    if (request_range.IsEmpty()) {
-      partition_batch.request_range.emplace(std::move(request_range));
-      return false;
-    }
-    partition_batch.read_op = &VERIFY_RESULT_REF(read_op_provider());
-    auto& read_req = partition_batch.read_op->read_request();
-    // The clone carries the template bounds, which request_range already includes.
-    const auto applied = request_range.ApplyBounds(read_req);
-    DCHECK(applied);
-    partition_batch.rhs_values = InitHashPermutationBatch(read_req);
-    PgReadRange partition_range(table_);
-    partition_range.SetPartitionBounds(partition);
-    if (request_range != partition_range) {
-      partition_batch.request_range.emplace(std::move(request_range));
-    }
+  if (!VERIFY_RESULT(PermutationInRequestRange(*partition_batch, hash_code, values))) {
+    return false;
   }
-  if (partition_batch.request_range) {
-    // The hash permutation key generally is a range, keys with the same hash code and the hash
-    // values, but different range values. It is a single value range if there's no range columns.
-    // Skip the permutation if it is fully outside of the request range.
-    PgReadRange permutation_range(table_);
-    RETURN_NOT_OK(permutation_range.SetHashAndRangeValuesBound(
-        hash_code, values, true /* is_inclusive */, true /* is_lower */));
-    RETURN_NOT_OK(permutation_range.SetHashAndRangeValuesBound(
-        hash_code, values, true /* is_inclusive */, false /* is_lower */));
-    if (!partition_batch.request_range->Intersects(permutation_range)) {
-      return false;
-    }
-  }
-  auto* mutable_rhs_values = partition_batch.rhs_values->mutable_value()->mutable_list_value();
+  auto* mutable_rhs_values = partition_batch->rhs_values->mutable_value()->mutable_list_value();
   // Add new tuple with the hash code and the provided key values
   auto* tup_elements = mutable_rhs_values->add_elems()->mutable_tuple_value();
   auto* new_elem = tup_elements->add_elems();
@@ -1134,7 +1354,7 @@ Result<bool> PgDocReadOp::BindExprsToBatch(
       *new_elem = *elem;
     }
   }
-  partition_batch.read_op->set_active(true);
+  partition_batch->read_op->set_active(true);
 
   return true;
 }
@@ -1246,6 +1466,164 @@ LWPgsqlExpressionPB* PgDocReadOp::InitHashPermutationBatch(LWPgsqlReadRequestPB&
   }
   // RHS of IN condition
   return cond_bind_expr.mutable_condition()->add_operands();
+}
+
+bool PgDocReadOp::UseHashColumnLists() {
+  if (PREDICT_TRUE(use_hash_column_lists_.has_value())) {
+    return *use_hash_column_lists_;
+  }
+  use_hash_column_lists_ = CanPushHashColumnLists(
+      read_op_->read_request(), pg_session_->IsHashBatchingEnabled());
+  return *use_hash_column_lists_;
+}
+
+Result<bool> PgDocReadOp::ActivatePartitionForPermutation(
+    PartitionBatches& partition_batches, const QLValuePBs& values,
+    const ReadOpProvider& read_op_provider,
+    size_t* unclassified) {
+  std::span hash_values(values.begin(), table_->num_hash_key_columns());
+  auto partition_key = VERIFY_RESULT(table_->partition_schema().EncodePgsqlHash(hash_values));
+  // The clone copies column_lists from the template, so there is nothing to add.
+  const auto init_fn = [](PartitionBatch& /*batch*/, LWPgsqlReadRequestPB& /*read_req*/) {};
+  auto* partition_batch = VERIFY_RESULT(EnsurePartitionBatch(
+      partition_batches, partition_key, read_op_provider, make_lw_function(init_fn), unclassified));
+  if (!partition_batch) {
+    return false;
+  }
+  if (partition_batch->request_range) {
+    auto hash_code = table_->partition_schema().DecodeMultiColumnHashValue(partition_key);
+    if (!VERIFY_RESULT(PermutationInRequestRange(*partition_batch, hash_code, values))) {
+      return false;
+    }
+  }
+  partition_batch->read_op->set_active(true);
+  return true;
+}
+
+Result<bool> PgDocReadOp::PopulateHashColumnListsOps() {
+  // The binds are converted once per op: the template then carries column_lists in their place,
+  // and each clone copies the lists like the template's other fields. ResetPgsqlOps re-runs
+  // DoCreateRequests for each PG parallel range, which reuses the lists. Clones go on
+  // pgsql_op_arena_, which ResetPgsqlOps resets.
+  if (!pgsql_op_arena_) {
+    DCHECK(pgsql_ops_.empty());
+    pgsql_op_arena_ = SharedThreadSafeArena();
+  }
+  auto& template_req = read_op_->read_request();
+  if (!template_req.has_column_lists()) {
+    auto* binds = template_req.mutable_partition_column_values();
+    RETURN_NOT_OK(InitHashColumnLists(*binds, *template_req.mutable_column_lists()));
+    hash_column_list_permutations_.emplace(InitializeHashPermutationStates());
+    // DocDB takes either the hash binds or column_lists. The list elems and the permutation
+    // generator point into the binds, which stay on the template's arena.
+    hash_column_binds_.emplace(&binds->arena());
+    hash_column_binds_->swap(binds);
+  }
+  // TODO(tsplit): what if table partition is changed during PgDocReadOp lifecycle?
+  const auto& partition_keys = table_->GetPartitionList();
+  auto& permutations = *hash_column_list_permutations_;
+  permutations.Reset();
+
+  // Pruning walks permutations until every tablet is classified. With randomly spread keys that
+  // takes ~T ln T permutations (T tablets), but the keys of a batched nested loop batch often come
+  // from a scan in hash order and reach only one or two tablets. The walk then visits the whole
+  // product, and it is what keeps the read from sending ops to tablets that return no rows. So walk
+  // any product up to kHashColumnListsWalkCap. A larger product fans out to every tablet. That is
+  // safe: DocDB expands column_lists per tablet and a tablet with no matching permutation returns
+  // no rows.
+  const size_t num_partitions = partition_keys.size();
+  const bool walk = permutations.Size() <= kHashColumnListsWalkCap;
+
+  // Check the size budget before cloning anything. A fan-out reaches the tablets that the request
+  // range overlaps. A walk reaches at most the tablets its permutations hash to, counted here
+  // without cloning; the product is below walk_cap, so this pass is cheap.
+  size_t num_tablets = 0;
+  for (size_t partition = 0; partition < num_partitions; ++partition) {
+    PgReadRange request_range(table_);
+    request_range.SetRequestBounds(GetTemplateReadReq());
+    request_range.SetPartitionBounds(partition);
+    num_tablets += !request_range.IsEmpty();
+  }
+  if (walk) {
+    std::vector<bool> hit(num_partitions);
+    size_t num_hit = 0;
+    while (permutations.HasPermutation() && num_hit < num_tablets) {
+      const auto& values = permutations.NextPermutation();
+      std::span hash_values(values.begin(), table_->num_hash_key_columns());
+      const auto partition = client::FindPartitionStartIndex(
+          partition_keys,
+          VERIFY_RESULT(table_->partition_schema().EncodePgsqlHash(hash_values)));
+      if (!hit[partition]) {
+        hit[partition] = true;
+        ++num_hit;
+      }
+    }
+    permutations.Reset();
+    num_tablets = std::min(num_tablets, num_hit);
+  }
+  const auto& column_lists = template_req.column_lists();
+  if (!HashColumnListsWithinBudget(column_lists, num_tablets)) {
+    VLOG(1) << "Hash column lists: " << column_lists.SerializedSize() << " bytes to "
+            << num_tablets << " tablets, permutations ~" << HashPermutationsBytes(column_lists)
+            << " bytes; using hash permutations";
+    DCHECK(pgsql_ops_.empty());
+    // The permutation path, which this op keeps from now on, reads the binds on the template.
+    hash_column_binds_->swap(template_req.mutable_partition_column_values());
+    template_req.clear_column_lists();
+    hash_column_binds_.reset();
+    hash_column_list_permutations_.reset();
+    hash_column_lists_over_budget_ = true;
+    return false;
+  }
+
+  PartitionBatches batches(partition_keys.size());
+  size_t unclassified = batches.size();
+  const auto op_provider = [this]() -> Result<PgsqlReadOp&> { return CloneOnePgsqlOp(); };
+  const auto can_stop = [&batches, &unclassified]() {
+    if (unclassified != 0) {
+      return false;
+    }
+    // A covered tablet with a tighter request range may still be inactive: the classifying
+    // permutation can fall outside that range while a later one falls inside. Keep walking
+    // until every such tablet is activated (or permutations are exhausted).
+    for (const auto& batch : batches) {
+      if (batch.read_op && batch.request_range && !batch.read_op->is_active()) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (walk) {
+    while (permutations.HasPermutation() && !can_stop()) {
+      RETURN_NOT_OK(ActivatePartitionForPermutation(
+          batches, permutations.NextPermutation(), make_lw_function(op_provider),
+          &unclassified));
+    }
+  } else {
+    VLOG(2) << "Hash column lists: " << permutations.Size() << " permutations over "
+            << num_partitions << " tablets, cap " << kHashColumnListsWalkCap << "; fanning out";
+    const auto init_fn = [](PartitionBatch& /*batch*/, LWPgsqlReadRequestPB& /*read_req*/) {};
+    // A partition's start key maps back to that partition. EnsurePartitionBatch skips partitions
+    // whose request range is empty. An op whose request range is narrower than its partition is
+    // activated too: DocDB applies the request bounds.
+    for (const auto& partition_key : partition_keys) {
+      auto* batch = VERIFY_RESULT(EnsurePartitionBatch(
+          batches, partition_key, make_lw_function(op_provider), make_lw_function(init_fn),
+          &unclassified));
+      if (batch) {
+        batch->read_op->set_active(true);
+      }
+    }
+  }
+  // Match ClonePgsqlOps on the legacy hash-batch path: one Perform for every covered-tablet op.
+  // ysql_select_parallelism is for range/aggregate scans, not this fan-out.
+  parallelism_level_ = pgsql_ops_.size();
+
+  // A covered tablet whose bounds turn out empty stays inactive. Move it out of the active prefix.
+  MoveInactiveOpsOutside();
+  AddOpsToResultStream();
+
+  return true;
 }
 
 Result<bool> PgDocReadOp::PopulateParallelSelectOps() {

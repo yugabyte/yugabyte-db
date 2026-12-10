@@ -33,6 +33,7 @@
 #include "catalog/catalog.h"
 #include "catalog/heap.h"
 #include "catalog/indexing.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_attribute.h"
 #include "catalog/pg_auth_members_d.h"
 #include "catalog/pg_authid_d.h"
@@ -119,11 +120,25 @@ YbIsSingleRowModifyTxnPlanned(PlannedStmt *pstmt, EState *estate)
 
 	if (ActivePortal->stmts->length != 1 || !YBCIsSingleRowModify(pstmt))
 		return false;
-	if (pstmt->commandType == CMD_UPDATE)
-		return true;
 
 	ResultRelInfo *resultRelInfo =
 		(ResultRelInfo *) linitial(estate->es_opened_result_relations);
+
+	/*
+	 * For a single-row UPDATE, the planner skips scanning the row in a few
+	 * cases, including statement-level UPDATE triggers without transition
+	 * tables.  With such triggers, the UPDATE must not use the single-shard
+	 * path, which commits the write on its own: the write has to commit or
+	 * roll back with the triggers.  A partitioned table's statement triggers
+	 * are on the root, the first opened result relation.
+	 */
+	if (pstmt->commandType == CMD_UPDATE)
+	{
+		TriggerDesc *trigdesc = resultRelInfo->ri_TrigDesc;
+
+		return !(trigdesc && (trigdesc->trig_update_before_statement ||
+							  trigdesc->trig_update_after_statement));
+	}
 
 	if (!YBCIsSingleRowTxnCapableRel(resultRelInfo))
 		return false;
@@ -750,7 +765,7 @@ YbIsIocPushdownCapableRel(ResultRelInfo *resultRelInfo, ModifyTable *node)
 		 resultRelInfo->ri_TrigDesc->numtriggers > 0))
 		return false;
 
-	pk_oid = RelationGetPrimaryKeyIndex(rel);
+	pk_oid = RelationGetPrimaryKeyIndex(rel, false /* deferrable_ok */ );
 	if (!OidIsValid(pk_oid))
 		return false;
 
@@ -1044,6 +1059,7 @@ YBCExecuteDelete(Relation rel,
 				 bool target_tuple_fetched,
 				 YbcPgTransactionSetting transaction_setting,
 				 bool changingPart,
+				 bool persist_missing_row,
 				 EState *estate)
 {
 	TupleDesc	tupleDesc = RelationGetDescr(rel);
@@ -1053,6 +1069,9 @@ YBCExecuteDelete(Relation rel,
 	Assert((transaction_setting != YB_SINGLE_SHARD_TRANSACTION) || !target_tuple_fetched);
 
 	YbcPgStatement delete_stmt = YbNewDelete(rel, transaction_setting);
+
+	if (persist_missing_row)
+		HandleYBStatus(YBCPgDeleteStmtSetIsPersistNeeded(delete_stmt, true));
 
 	/*
 	 * Look for ybctid. Raise error if ybctid is not found.
@@ -1157,9 +1176,15 @@ YBCExecuteDelete(Relation rel,
 		}
 	}
 
+	/*
+	 * Asking for the affected-row count makes the write non-bufferable.  A
+	 * blind tombstone is written whether or not the row exists, so the count
+	 * is meaningless for it.
+	 */
 	YBCExecWriteStmt(delete_stmt,
 					 rel,
-					 target_tuple_fetched ? NULL : &rows_affected_count);
+					 (target_tuple_fetched || persist_missing_row) ?
+					 NULL : &rows_affected_count);
 
 	/*
 	 * Fetch values of the columns required to evaluate returning clause
@@ -1219,6 +1244,7 @@ YBCExecuteDeleteIndex(Relation index,
 					  Datum *values,
 					  bool *isnull,
 					  Datum ybctid,
+					  bool persist_missing_row,
 					  yb_bind_for_write_function callback,
 					  void *indexstate)
 {
@@ -1241,11 +1267,86 @@ YBCExecuteDeleteIndex(Relation index,
 	 * deletes when indisready is false.
 	 * TODO(jason): consider how this will unnecessarily cause deletes to be
 	 * persisted when online dropping an index (issue #4936).
+	 *
+	 * persist_missing_row forces the same for a valid index: the capture
+	 * trigger's tombstone must hide a backfill write of the entry at an
+	 * earlier hybrid time that has not landed yet.
 	 */
-	if (!*YBCGetGFlags()->ysql_disable_index_backfill && !index->rd_index->indisvalid)
+	if (persist_missing_row ||
+		(!*YBCGetGFlags()->ysql_disable_index_backfill && !index->rd_index->indisvalid))
 		HandleYBStatus(YBCPgDeleteStmtSetIsPersistNeeded(delete_stmt, true));
 
 	YBCApplyWriteStmt(delete_stmt, index);
+}
+
+/*
+ * YbExecInsertRow -- insert one row into a table and its indexes.
+ *
+ * Checks NOT NULL and CHECK constraints, like ExecInsert, but without a
+ * ModifyTable node: no RETURNING, ON CONFLICT, partition routing or row
+ * triggers.  Stored generated columns are not computed; the slot must already
+ * hold their values.  Primary key and unique index violations are raised by
+ * DocDB when the buffered writes are flushed, not by this call.
+ */
+void
+YbExecInsertRow(ResultRelInfo *resultRelInfo, TupleTableSlot *slot,
+				EState *estate)
+{
+	Relation	rel = resultRelInfo->ri_RelationDesc;
+
+	if (RelationGetDescr(rel)->constr)
+		ExecConstraints(resultRelInfo, slot, estate, NULL /* mtstate */ );
+
+	YBCExecuteInsert(rel, slot, ONCONFLICT_NONE);
+
+	if (resultRelInfo->ri_NumIndices > 0)
+		ExecInsertIndexTuples(resultRelInfo, estate, 0 /* options */ , slot,
+							  NIL /* arbiterIndexes */ ,
+							  NULL /* specConflict */ );
+}
+
+/*
+ * YbExecBlindDeleteRow -- write tombstones for one row of a table and its
+ * index entries, whether or not the row exists.
+ *
+ * The base ybctid and the index keys are computed from the slot's values, not
+ * read by a scan, so this requires a table with a primary key.  The tombstones
+ * are persisted even for a missing row, so that they hide a backfill write of
+ * the row at an earlier hybrid time that has not landed yet.
+ */
+void
+YbExecBlindDeleteRow(ResultRelInfo *resultRelInfo, TupleTableSlot *slot,
+					 EState *estate)
+{
+	Relation	rel = resultRelInfo->ri_RelationDesc;
+
+	Assert(OidIsValid(RelationGetPrimaryKeyIndex(rel, false /* deferrable_ok */ )));
+
+	slot_getallattrs(slot);
+
+	/*
+	 * Always transactional, so the tombstones commit atomically with the
+	 * statement that caused them.  YBCExecuteDelete stores the computed
+	 * ybctid back on the slot.
+	 */
+	YBCExecuteDelete(rel, slot, NIL /* returning_columns */ ,
+					 false /* target_tuple_fetched */ ,
+					 YB_TRANSACTIONAL,
+					 false /* changingPart */ ,
+					 true /* persist_missing_row */ , estate);
+
+	if (YBCRelInfoHasSecondaryIndices(resultRelInfo))
+	{
+		Datum		ybctid = YBCGetYBTupleIdFromSlot(slot);
+		bool		shouldFree;
+		HeapTuple	tuple = ExecFetchSlotHeapTuple(slot, false, &shouldFree);
+
+		ExecDeleteIndexTuples(resultRelInfo, ybctid, tuple,
+							  true /* persist_missing_row */ , estate);
+
+		if (shouldFree)
+			pfree(tuple);
+	}
 }
 
 bool
@@ -1418,14 +1519,8 @@ YBCExecuteUpdate(ResultRelInfo *resultRelInfo,
 
 	/*
 	 * For system tables, mark tuple pair for invalidation from system caches
-	 * at next command boundary.
-	 *
-	 * Some system updates are marked as in-place update (i.e. overwrite), for
-	 * them we will invalidate the new tuple at next command boundary instead.
-	 * See heap_inplace_update().
-	 *
-	 * Do these now so if there is an error with update we will re-query to get
-	 * the correct state from the master.
+	 * at next command boundary. Do this now so if there is an error with the
+	 * update we will re-query to get the correct state from the master.
 	 */
 	if (IsCatalogRelation(rel))
 	{
@@ -1629,6 +1724,7 @@ YBCExecuteUpdateReplace(Relation rel,
 					 true /* target_tuple_fetched */ ,
 					 YB_TRANSACTIONAL,
 					 false /* changingPart */ ,
+					 false /* persist_missing_row */ ,
 					 estate);
 
 	/* Update the tuple with table oid */
@@ -1826,6 +1922,33 @@ YBCRelInfoGetSecondaryIndicesCount(ResultRelInfo *resultRelInfo)
 	}
 
 	return count;
+}
+
+/*
+ * Returns whether inserting a row writes exactly one entry to each secondary
+ * index.
+ */
+bool
+YbSecondaryIndicesGetOneEntryPerRow(ResultRelInfo *resultRelInfo)
+{
+	for (int i = 0; i < resultRelInfo->ri_NumIndices; i++)
+	{
+		Relation	index = resultRelInfo->ri_IndexRelationDescs[i];
+		IndexInfo  *indexInfo = resultRelInfo->ri_IndexRelationInfo[i];
+
+		if (index->rd_index->indisprimary)
+			continue;
+
+		/*
+		 * Partial and not-yet-ready indexes skip rows, ybgin writes one entry
+		 * per key, and DocDB writes ybhnsw entries along with the row.
+		 */
+		if (indexInfo->ii_Predicate != NIL || !indexInfo->ii_ReadyForInserts ||
+			indexInfo->ii_Am != LSM_AM_OID)
+			return false;
+	}
+
+	return true;
 }
 
 /*

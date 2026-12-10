@@ -91,8 +91,9 @@ DEFINE_test_flag(string, xcluster_ddl_queue_handler_fail_ddl_matching, "",
     "If non-empty, the ddl_queue handler fails only the ddl commands whose query contains this "
     "substring.");
 
+DECLARE_bool(disable_global_object_locks);
 DECLARE_bool(enable_object_locking_for_table_locks);
-DECLARE_bool(ysql_yb_enable_object_locking_infra);
+DECLARE_bool(ysql_yb_enable_global_object_locking_infra);
 DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
 DECLARE_bool(ysql_yb_enable_advisory_locks);
 DECLARE_bool(ysql_enable_auto_analyze);
@@ -449,6 +450,11 @@ void XClusterDDLQueueHandler::KillPgConnection() {
 }
 
 void XClusterDDLQueueHandler::Shutdown() {
+  ReleaseAdvisoryLock();
+  pg_conn_.reset();
+}
+
+void XClusterDDLQueueHandler::ReleaseAdvisoryLock() {
   if (pg_conn_ && FLAGS_ysql_yb_enable_advisory_locks &&
       FLAGS_xcluster_ddl_queue_advisory_lock_key != 0) {
     // Optimistically unlock the advisory lock so we don't have to wait for the connection to close.
@@ -456,7 +462,6 @@ void XClusterDDLQueueHandler::Shutdown() {
     auto s = ResultToStatus(pg_conn_->Fetch("SELECT pg_catalog.pg_advisory_unlock_all()"));
     // Alright if we fail here, log an error and wait for the connection to close normally.
     WARN_NOT_OK(s, "Encountered error unlocking advisory lock for xCluster DDL queue handler");
-    pg_conn_.reset();
   }
 }
 
@@ -465,8 +470,9 @@ bool XClusterDDLQueueHandler::ShouldUseTransactionalDDL(
   return queries.size() > 1 &&
          FLAGS_xcluster_ddl_queue_enable_transactional_ddl &&
          FLAGS_ysql_yb_ddl_transaction_block_enabled &&
-         // ysql_yb_ddl_transaction_block_enabled depends on object locking
-         FLAGS_enable_object_locking_for_table_locks && FLAGS_ysql_yb_enable_object_locking_infra;
+         // ysql_yb_ddl_transaction_block_enabled depends on global object locks
+         FLAGS_enable_object_locking_for_table_locks && !FLAGS_disable_global_object_locks &&
+         FLAGS_ysql_yb_enable_global_object_locking_infra;
 }
 
 Status XClusterDDLQueueHandler::ProcessQueriesForCommitTime(const HybridTime& commit_time) {
@@ -924,6 +930,7 @@ Status XClusterDDLQueueHandler::RunDdlQueueHandlerPrepareQueries(pgwrapper::PGCo
 
 Status XClusterDDLQueueHandler::InitPGConnection() {
   if (!FLAGS_TEST_xcluster_ddl_queue_handler_cache_connection) {
+    ReleaseAdvisoryLock();
     pg_conn_.reset();
     pg_backend_pid_.store(0, std::memory_order_release);
   }

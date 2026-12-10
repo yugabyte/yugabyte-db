@@ -217,7 +217,7 @@ public class SupportBundleHandlerV2Test extends FakeDBApplication {
   private FilesComponentSpec filesSpec(String componentName) {
     FilesComponentSpec spec = new FilesComponentSpec();
     spec.setComponentName(componentName);
-    spec.setScriptPath("bin/node_utils.sh");
+    spec.setScriptPath("bin/support_bundle_utils.sh");
     spec.setParams(
         List.of(manifest.getComponentConfigs().get(componentName).getScript().getEntrypoint()));
     spec.setRemoteTarPath("/tmp/" + componentName + "-${nodeName}.tar.gz");
@@ -291,7 +291,7 @@ public class SupportBundleHandlerV2Test extends FakeDBApplication {
   private static BashComponentSpec bashSpec(String componentName) {
     BashComponentSpec spec = new BashComponentSpec();
     spec.setComponentName(componentName);
-    spec.setScriptPath("bin/node_utils.sh");
+    spec.setScriptPath("bin/support_bundle_utils.sh");
     spec.setParams(List.of(componentName));
     spec.setRemoteTarPath("/tmp/" + componentName + "-${nodeName}.tar.gz");
     return spec;
@@ -413,6 +413,36 @@ public class SupportBundleHandlerV2Test extends FakeDBApplication {
             () -> handler.bundleDataValidation(bundleData, k8sUniverse));
 
     assertEquals(BAD_REQUEST, exception.getHttpStatus());
+  }
+
+  /** K8sInfo is dropped on a VM universe, so a request naming only it has nothing to collect. */
+  @Test
+  public void testOnlyK8sInfoOnAVmUniverseIsRejected() {
+    SupportBundleFormDataV2 bundleData = new SupportBundleFormDataV2();
+    bundleData.components = EnumSet.of(ComponentType.K8sInfo);
+
+    PlatformServiceException exception =
+        assertThrows(
+            PlatformServiceException.class,
+            () -> handler.bundleDataValidation(bundleData, universe));
+
+    assertEquals(BAD_REQUEST, exception.getHttpStatus());
+    assertEquals(SupportBundleHandlerV2.NOTHING_TO_COLLECT, exception.getMessage());
+  }
+
+  /** An empty request on Kubernetes gets the same answer, not the one blaming pod support. */
+  @Test
+  public void testEmptyRequestOnK8sHasNothingToCollect() {
+    SupportBundleFormDataV2 bundleData = new SupportBundleFormDataV2();
+    bundleData.components = EnumSet.noneOf(ComponentType.class);
+
+    PlatformServiceException exception =
+        assertThrows(
+            PlatformServiceException.class,
+            () -> handler.bundleDataValidation(bundleData, k8sUniverse));
+
+    assertEquals(BAD_REQUEST, exception.getHttpStatus());
+    assertEquals(SupportBundleHandlerV2.NOTHING_TO_COLLECT, exception.getMessage());
   }
 
   @Test
