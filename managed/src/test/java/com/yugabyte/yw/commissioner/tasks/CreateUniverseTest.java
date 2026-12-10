@@ -174,6 +174,8 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
   @Before
   public void setUp() {
     super.setUp();
+    // Create runs no cluster state check, so this only makes the heartbeat wait match by address.
+    factory.globalRuntimeConf().setValue("yb.task.verify_cluster_state", "true");
 
     CatalogEntityInfo.SysClusterConfigEntryPB.Builder configBuilder =
         CatalogEntityInfo.SysClusterConfigEntryPB.newBuilder().setVersion(1);

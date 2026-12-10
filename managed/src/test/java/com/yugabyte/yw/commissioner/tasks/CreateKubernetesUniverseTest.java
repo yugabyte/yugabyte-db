@@ -125,6 +125,8 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
   public void setUp() {
     when(mockOperatorStatusUpdaterFactory.create()).thenReturn(mockOperatorStatusUpdater);
     factory.globalRuntimeConf().setValue("yb.kubernetes.operator.wait_for_gflag_sync_sec", "0");
+    // Create runs no cluster state check, so this only makes the heartbeat wait match by address.
+    factory.globalRuntimeConf().setValue("yb.task.verify_cluster_state", "true");
   }
 
   private void setupUniverseMultiAZ(
