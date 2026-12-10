@@ -300,6 +300,15 @@ public class ValidateGFlagsTest extends CommissionerBaseTest {
     assertFalse(
         ValidateGFlags.isFlagRejection("ssh: connect to host 192.0.2.1: Connection refused"));
     assertFalse(ValidateGFlags.isFlagRejection("Foo 12:00:00.1 bar.cc:1] not fatal"));
+    // glog INFO and WARNING lines are not rejections.
+    assertFalse(
+        ValidateGFlags.isFlagRejection(
+            "W0101 00:00:00.000000 12345 flags.cc:1] Logging before InitGoogleLogging()"));
+    assertFalse(
+        ValidateGFlags.isFlagRejection("I0101 00:00:00.000000 12345 server.cc:1] Starting"));
+    // Only a full glog timestamp counts, not text that happens to start with E or F and digits.
+    assertFalse(ValidateGFlags.isFlagRejection("E1234 is not a log line"));
+    assertFalse(ValidateGFlags.isFlagRejection("F0101 00:00:00 missing microseconds"));
     assertFalse(ValidateGFlags.isFlagRejection(""));
     assertFalse(ValidateGFlags.isFlagRejection(null));
   }

@@ -45,12 +45,15 @@ import org.yb.client.YBClientApi;
 @Slf4j
 public class ValidateGFlags extends UniverseDefinitionTaskBase {
 
-  // glog ERROR or FATAL line. The DB's flag validators give their reason on an ERROR line (e.g.
-  // "E0101 00:00:00.000000 12345 common_flags.cc:249] Invalid value '11' for flag 'x': Must be at
-  // least 16") before gflags' own "ERROR: failed validation ..." line, which names only the flag.
-  // The DB's own flag checks (preview flags, delayed validators) abort with a FATAL ("F...") line.
+  // Start of a glog ERROR or FATAL line: severity letter, MMDD, then hh:mm:ss.uuuuuu (the same
+  // prefix OtelCollectorConfigGenerator's glog parser matches). The DB's flag validators give their
+  // reason on an ERROR line (e.g. "E0101 00:00:00.000000 12345 common_flags.cc:249] Invalid value
+  // '11' for flag 'x': Must be at least 16") before gflags' own "ERROR: failed validation ..."
+  // line,
+  // which names only the flag. The DB's own flag checks (preview flags, delayed validators) abort
+  // with a FATAL ("F...") line.
   private static final Pattern GLOG_ERROR_OR_FATAL_LINE =
-      Pattern.compile("^[EF]\\d{4} \\d{2}:\\d{2}:\\d{2}\\.\\d+(\\s+\\d+)?\\s+\\S+:\\d+\\]");
+      Pattern.compile("^[EF]\\d{4} \\d{2}:\\d{2}:\\d{2}\\.\\d{6}");
 
   private static final int MAX_BINARY_OUTPUT_IN_ERROR = 1000;
 
