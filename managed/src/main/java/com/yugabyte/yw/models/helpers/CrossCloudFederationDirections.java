@@ -12,13 +12,15 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * The (node cloud -> storage cloud) pairs cross-cloud federated IAM can serve. Every check of which
- * clouds can federate reads this; node-agent mirrors it in validateFederationDirection.
+ * The (node cloud -> storage cloud) pairs cross-cloud federated IAM can serve on DB nodes. Every
+ * node-side check of which clouds can federate reads this; node-agent mirrors it in
+ * validateFederationDirection. YBA's own access to a bucket (its host cloud to the bucket's cloud,
+ * BackupHelper.canPresentFederatedIdentity) is a separate check that this list does not cover.
  *
  * <p>An entry here only opens the checks. A new node cloud also needs its CloudProvider value in
  * node-agent's yb.proto and NodeAgentRpcPayload.toProto, and detection in NodeCloudDetector for
  * on-prem nodes. A new storage cloud also needs its credential cases in NodeAgentRpcPayload and in
- * node-agent's configure_cloud_federation.go.
+ * node-agent's configure_cloud_federation.go, and BackupHelper's checks for YBA's own access.
  */
 public final class CrossCloudFederationDirections {
 
