@@ -785,8 +785,9 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
       return Status::OK();
     }
     const auto status = STATUS_FORMAT(
-        Corruption, "Index block doesn't match its parent's entry count, entries: $0, restart "
-        "points: $1", num_entries, num_restarts);
+        Corruption,
+        "Index block doesn't match its parent's entry count, entries: $0, restart points: $1",
+        num_entries, num_restarts);
     SaveError(status);
     return status;
   }
