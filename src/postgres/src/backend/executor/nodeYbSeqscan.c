@@ -87,7 +87,7 @@ YbSeqNext(YbSeqScanState *node)
 			 */
 			TupleDesc	tupdesc = CreateTemplateTupleDesc(list_length(node->aggrefs));
 
-			ExecInitScanTupleSlot(estate, &node->ss, tupdesc, &TTSOpsVirtual);
+			ExecInitScanTupleSlot(estate, &node->ss, tupdesc, &TTSOpsVirtual, 0);
 			/* Refresh the local pointer. */
 			slot = node->ss.ss_ScanTupleSlot;
 		}
@@ -147,11 +147,18 @@ YbSeqNext(YbSeqScanState *node)
 			.pscan = node->pscan,
 		};
 
+		/*
+		 * No user flags apply to YB relations: SO_HINT_REL_READ_ONLY only
+		 * drives heap page pruning, and SO_SCAN_INSTRUMENT collects
+		 * ReadStream I/O stats that YB scans don't produce and EXPLAIN (IO)
+		 * doesn't show for YB scan nodes.
+		 */
 		node->ss.ss_currentScanDesc = tsdesc =
 			table_beginscan_yb(node->ss.ss_currentRelation,
 							   estate->es_snapshot,
 							   0,	/* nkeys */
 							   NULL,	/* keys */
+							   SO_NONE,
 							   &yb_options);
 	}
 
@@ -288,7 +295,7 @@ ExecInitYbSeqScan(YbSeqScan *node, EState *estate, int eflags)
 	/* and create slot with the appropriate rowtype */
 	ExecInitScanTupleSlot(estate, &scanstate->ss,
 						  RelationGetDescr(scanstate->ss.ss_currentRelation),
-						  &TTSOpsVirtual);
+						  &TTSOpsVirtual, 0 /* flags */ );
 
 	/*
 	 * Initialize result type and projection.
@@ -320,18 +327,6 @@ ExecEndYbSeqScan(YbSeqScanState *node)
 	 * get information from node
 	 */
 	tsdesc = node->ss.ss_currentScanDesc;
-
-	/*
-	 * Free the exprcontext
-	 */
-	ExecFreeExprContext(&node->ss.ps);
-
-	/*
-	 * clean out the tuple table
-	 */
-	if (node->ss.ps.ps_ResultTupleSlot)
-		ExecClearTuple(node->ss.ps.ps_ResultTupleSlot);
-	ExecClearTuple(node->ss.ss_ScanTupleSlot);
 
 	/*
 	 * close heap scan

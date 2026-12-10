@@ -525,7 +525,7 @@ char *yb_encode_client_cert(od_client_t *client, int *arg_len)
 		return NULL;
 	}
 
-	int encoded_len = pg_b64_encode((char *)client->yb_client_cert_der,
+	int encoded_len = pg_b64_encode((const uint8_t *)client->yb_client_cert_der,
 					client->yb_client_cert_der_len, encoded,
 					dst_len);
 	if (encoded_len < 0) {
@@ -577,7 +577,7 @@ char *yb_encode_server_cert_hash(od_client_t *client, int *encoded_cert_len)
 	if (encoded == NULL)
 		return NULL;
 
-	int encoded_len = pg_b64_encode((char *)hash, hash_len, encoded,
+	int encoded_len = pg_b64_encode(hash, hash_len, encoded,
 					dst_len);
 	if (encoded_len < 0) {
 		free(encoded);
@@ -1082,6 +1082,9 @@ static inline int od_backend_startup(od_server_t *server,
 					machine_msg_free(msg);
 					return rc;
 				}
+				yb_client_param_status_sent(
+					client->yb_external_client, name,
+					name_len, value, value_len);
 			}
 
 			if (is_authenticating) {
@@ -1637,7 +1640,8 @@ int od_backend_update_parameter(od_server_t *server, char *context, char *data,
 		return -1;
 	}
 
-	if (!server_only && flags & YB_PARAM_STATUS_REPORT_ENABLED) {
+	if (!server_only && flags & YB_PARAM_STATUS_REPORT_ENABLED &&
+	    !yb_client_param_status_seen(client, name, value, value_len)) {
 		/* Send ParameterStatus to client if GUC_REPORT is enabled */
 		int rc = yb_send_parameter_status_async(
 			&server->relay, name, name_len, value, value_len);
@@ -1646,6 +1650,8 @@ int od_backend_update_parameter(od_server_t *server, char *context, char *data,
 				 "Unable to send ParameterStatus to client");
 			return -1;
 		}
+		yb_client_param_status_sent(client, name, name_len, value,
+					    value_len);
 	}
 
 	/* connection manager does not track role-dependent parameters */

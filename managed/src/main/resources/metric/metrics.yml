@@ -1306,6 +1306,7 @@ tserver_ops_latency_p99:
     server_type: "yb_tserver"
     service_type: "TabletServerService"
     service_method: "Read|Write|Scan"
+    quantile: "p99"
   group_by: "service_method"
   panel_group: "Tablet Server"
   layout:

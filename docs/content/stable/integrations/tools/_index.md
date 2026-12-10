@@ -49,13 +49,6 @@ Because YugabyteDB is compatible with PostgreSQL and Cassandra, you can use thir
   </li>
 
   <li>
-    <a href="libredb-studio/">
-      <img src="/images/develop/tools/libredb-studio/libredb-studio-icon.png">
-      LibreDB Studio
-    </a>
-  </li>
-
-  <li>
     <a href="metabase/">
       <img src="/images/section_icons/develop/ecosystem/metabase.png">
       Metabase
@@ -80,6 +73,30 @@ Because YugabyteDB is compatible with PostgreSQL and Cassandra, you can use thir
     <a href="tableplus/">
       <img src="/images/section_icons/develop/tools/tableplus.png">
       TablePlus
+    </a>
+  </li>
+
+</ul>
+
+### Community submitted
+
+{{< note title="Community" >}}
+The following integration guides were contributed by members of the YugabyteDB community. See [Support](../#support) for more information.
+{{< /note >}}
+
+<ul class="nav yb-pills">
+
+  <li>
+    <a href="dbine/">
+      <img src="/images/develop/tools/dbine/dbine-icon.png">
+      DBine
+    </a>
+  </li>
+
+  <li>
+    <a href="libredb-studio/">
+      <img src="/images/develop/tools/libredb-studio/libredb-studio-icon.png">
+      LibreDB Studio
     </a>
   </li>
 

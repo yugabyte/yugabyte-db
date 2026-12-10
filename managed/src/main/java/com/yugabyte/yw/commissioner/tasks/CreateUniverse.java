@@ -15,6 +15,7 @@ import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableMap;
+import com.yugabyte.yw.cloud.InstanceTypeDiskLimitsUpdater;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
@@ -22,16 +23,19 @@ import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
+import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.pa.PerfAdvisorService;
 import com.yugabyte.yw.common.utils.CapacityReservationUtil;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.LoadBalancerConfig;
 import com.yugabyte.yw.models.helpers.LoadBalancerPlacement;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.io.IOException;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -46,12 +50,16 @@ import lombok.extern.slf4j.Slf4j;
 public class CreateUniverse extends UniverseDefinitionTaskBase {
 
   private final PerfAdvisorService perfAdvisorService;
+  private final InstanceTypeDiskLimitsUpdater instanceTypeDiskLimitsUpdater;
 
   @Inject
   protected CreateUniverse(
-      BaseTaskDependencies baseTaskDependencies, PerfAdvisorService perfAdvisorService) {
+      BaseTaskDependencies baseTaskDependencies,
+      PerfAdvisorService perfAdvisorService,
+      InstanceTypeDiskLimitsUpdater instanceTypeDiskLimitsUpdater) {
     super(baseTaskDependencies);
     this.perfAdvisorService = perfAdvisorService;
+    this.instanceTypeDiskLimitsUpdater = instanceTypeDiskLimitsUpdater;
   }
 
   // In-memory password store for ysqlPassword and ycqlPassword.
@@ -114,6 +122,26 @@ public class CreateUniverse extends UniverseDefinitionTaskBase {
       // memory before we start creating the universe (registration runs as a subtask later in
       // the flow and would otherwise leave the universe up but unregistered).
       perfAdvisorService.validateAutoRegistrationMemory(universe);
+      backfillInstanceTypeDiskLimits();
+    }
+  }
+
+  private void backfillInstanceTypeDiskLimits() {
+    try {
+      Set<UUID> providerUuids = new HashSet<>();
+      for (Cluster cluster : taskParams().clusters) {
+        providerUuids.addAll(cluster.userIntent.getAllProviderUUIDs());
+      }
+      for (UUID providerUuid : providerUuids) {
+        Provider.maybeGet(providerUuid)
+            .filter(
+                provider ->
+                    confGetter.getConfForScope(
+                        provider, ProviderConfKeys.storeInstanceTypeDiskLimits))
+            .ifPresent(instanceTypeDiskLimitsUpdater::backfillMissing);
+      }
+    } catch (Exception e) {
+      log.warn("Failed to backfill disk limits of instance types", e);
     }
   }
 

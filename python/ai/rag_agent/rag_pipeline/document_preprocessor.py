@@ -10,6 +10,7 @@ from models.work_queue_task import WorkQueueTask
 from rag_pipeline.rag_handler import RagPipelineHandler
 from db.source_document_tracking import SourceDocumentTracking
 from db.yugabytedb_vector_store import LeaseLostError
+from pdf_processing.errors import PdfWorkerUnavailableError
 from uuid import UUID
 from typing import Dict, Any, Optional, Tuple
 from langfuse import Langfuse
@@ -18,8 +19,9 @@ from observability import meko_observe
 
 
 RATE_LIMIT_RETRY_SECONDS = int(os.getenv("RATE_LIMIT_RETRY_SECONDS", "60"))
-# After this many rate-limited attempts the document fails as before, so a
-# provider that stays throttled can't keep a task cycling forever.
+# After this many retried attempts (rate limits, and PDF workers that could not
+# load their models) the document fails as before, so a provider that stays
+# throttled can't keep a task cycling forever.
 RATE_LIMIT_MAX_RETRIES = int(os.getenv("RATE_LIMIT_MAX_RETRIES", "10"))
 
 _THROTTLE_ERROR_NAMES = {
@@ -56,6 +58,19 @@ def _is_rate_limited(error: Exception) -> bool:
             return True
         error = error.__cause__ or error.__context__
     return False
+
+
+def _retry_reason(error: Exception) -> Optional[str]:
+    """Why a failed task should be retried rather than fail its document, or None."""
+    if _is_rate_limited(error):
+        return "rate limited"
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, PdfWorkerUnavailableError):
+            return "PDF models not loaded"
+        error = error.__cause__ or error.__context__
+    return None
 
 
 class DocumentPreprocessor(TaskProcessor):
@@ -577,11 +592,13 @@ class DocumentPreprocessor(TaskProcessor):
                             "document_id": document_id}
                 except Exception as e:
                     attempt = int((task.task_details or {}).get("attempt") or 0)
-                    if _is_rate_limited(e) and attempt < RATE_LIMIT_MAX_RETRIES:
-                        # The embedding provider is throttling: back off and
-                        # retry rather than fail the document for good.
+                    reason = _retry_reason(e)
+                    if reason and attempt < RATE_LIMIT_MAX_RETRIES:
+                        # Not the document's fault (a throttling provider, or a
+                        # PDF worker that could not load its models): back off
+                        # and retry rather than fail the document for good.
                         self.logger.warning(
-                            f"Rate limited on task {task.id} (attempt {attempt + 1} of "
+                            f"Task {task.id} {reason} (attempt {attempt + 1} of "
                             f"{RATE_LIMIT_MAX_RETRIES}); retrying in "
                             f"{RATE_LIMIT_RETRY_SECONDS}s: {str(e)[:200]}"
                         )
@@ -597,7 +614,7 @@ class DocumentPreprocessor(TaskProcessor):
                             )
                         transform_span = None
                         return {"status": "retry", "task_id": task.id,
-                                "document_id": document_id, "reason": "rate limited"}
+                                "document_id": document_id, "reason": reason}
                     self.logger.error(
                         f"Unexpected error while processing task {task.id}: {str(e)}",
                         exc_info=True

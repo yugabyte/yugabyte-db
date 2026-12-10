@@ -29,10 +29,12 @@
 #include "yb/docdb/docdb_rocksdb_util.h"
 #include "yb/docdb/docdb_types.h"
 #include "yb/docdb/docdb_util.h"
+#include "yb/docdb/intent_aware_iterator.h"
 #include "yb/docdb/key_bounds.h"
 
 #include "yb/dockv/doc_key.h"
 #include "yb/dockv/doc_vector_id.h"
+#include "yb/dockv/key_bytes.h"
 #include "yb/dockv/pg_row.h"
 #include "yb/dockv/reader_projection.h"
 
@@ -120,6 +122,13 @@ class IndexReverseMappingReader : public docdb::DocVectorIndexReverseMappingRead
   }
 
   Result<Slice> Fetch(Slice key) override {
+    // Past the key, the lookup would step over the entries the read does not see one at a time,
+    // e.g. ones written after the read time, and a search looks up every candidate.
+    upper_bound_.Clear();
+    upper_bound_.AppendRawBytes(key);
+    upper_bound_.AppendKeyEntryType(dockv::KeyEntryType::kMaxByte);
+    docdb::IntentAwareIteratorUpperboundScope upper_bound_scope(
+        upper_bound_.AsSlice(), iter_holder_.iter.get());
     auto value = VERIFY_RESULT(iter_holder_.iter->FetchValue(key));
     if (value.empty() || !key_bounds_->IsInitialized()) {
       return value;
@@ -144,6 +153,7 @@ class IndexReverseMappingReader : public docdb::DocVectorIndexReverseMappingRead
 
  private:
   ScopedRWOperation rocksdb_op_;
+  dockv::KeyBytes upper_bound_;
   docdb::IntentAwareIteratorWithBounds iter_holder_;
   const docdb::KeyBounds* key_bounds_ = &docdb::KeyBounds::kNoBounds;
 };
@@ -527,7 +537,9 @@ Status TabletVectorIndexes::DoCreateIndex(
 
   has_vector_indexes_ = true;
   if (vector_indexes_map_.count(index_table.table_id)) {
-    LOG(DFATAL) << "Vector index for " << index_table.table_id << " already exists";
+    // The master re-sends AddTableToTablet for a PREPARING table on every sys catalog reload
+    // (master failover, PITR restore), so the index can already be here.
+    VLOG_WITH_PREFIX(1) << "Vector index for " << index_table.table_id << " already exists";
     return Status::OK();
   }
   RSTATUS_DCHECK_EQ(index_table.table_id, index_table.index_info->table_id(), InvalidArgument,
@@ -646,9 +658,11 @@ class VectorIndexBackfillContext {
 
   void Add(Slice ybctid, Slice value) {
     ybctids_.push_back(arena_.DupSlice(ybctid));
+    // The row is written at or below the backfill time, so the vector is visible from it.
     entries_.emplace_back(docdb::DocVectorIndexInsertEntry {
       .value = ValueBuffer(value),
       .ybctid = store_payload_ ? KeyBuffer(ybctid) : KeyBuffer(),
+      .write_time = backfill_time(),
     });
   }
 
@@ -658,8 +672,8 @@ class VectorIndexBackfillContext {
     arena_.Reset(ResetMode::kKeepLast);
   }
 
-  HybridTime backfill_ht() const {
-    return backfill_ht_;
+  DocHybridTime backfill_time() const {
+    return DocHybridTime(backfill_ht_, kMinWriteId);
   }
 
   const auto& entries() const {
@@ -734,8 +748,8 @@ class VectorIndexBackfillHelper : public VectorIndexBackfillContext {
     };
     auto num_entries = entries().size();
     TEST_SYNC_POINT_CALLBACK("VectorIndexBackfillHelper::Flush:NumEntries", &num_entries);
-    RETURN_NOT_OK_PREPEND(index.Insert(entries(), options), "Insert entries");
-    index.metrics().backfill_inserted_entries->IncrementBy(num_entries);
+    auto num_inserted = VERIFY_RESULT_PREPEND(index.Insert(entries(), options), "Insert entries");
+    index.metrics().backfill_inserted_entries->IncrementBy(num_inserted);
     num_entries_ += num_entries;
 
     if (!next_ybctid.empty()) {
@@ -772,7 +786,7 @@ void ReverseMappingBackfiller::Apply(Tablet& tablet, const VectorIndexBackfillCo
 Status ReverseMappingBackfiller::Apply(rocksdb::DirectWriteHandler& handler) {
   DCHECK_ONLY_NOTNULL(context_);
 
-  const auto backfill_ht = context_->backfill_ht();
+  const auto backfill_time = context_->backfill_time();
   const auto& entries = context_->entries();
   const auto& ybctids = context_->ybctids();
   DCHECK_EQ(entries.size(), ybctids.size());
@@ -780,7 +794,7 @@ Status ReverseMappingBackfiller::Apply(rocksdb::DirectWriteHandler& handler) {
   // Backfiller always uses legacy format, while table-owned vector reverse mapping uses v1 format.
   for (size_t i = 0; i != ybctids.size(); ++i) {
     docdb::DocVectorIndex::ApplyReverseEntry(
-        handler, ybctids[i], entries[i].value.AsSlice(), DocHybridTime(backfill_ht, 0));
+        handler, ybctids[i], entries[i].value.AsSlice(), backfill_time);
   }
   return Status::OK();
 }
@@ -1414,7 +1428,9 @@ void TabletVectorIndexes::FlushDeactivated() {
     return;
   }
   for (const auto& index : *list) {
-    if (index->IsDeactivated() && index->GetFlushAbility() == storage::FlushAbility::kHasNewData) {
+    if (index->IsDeactivated() &&
+        index->GetFlushAbility(storage::IncludeMemTableWithoutEntries::kTrue) ==
+            storage::FlushAbility::kHasNewData) {
       WARN_NOT_OK(index->Flush(), Format("Flush deactivated vector index $0", index->table_id()));
     }
   }
@@ -1528,7 +1544,9 @@ void TabletVectorIndexes::FillPersistentStates(
     // An invalid hybrid time gives no backfill boundary, so kMin keeps every op for the index.
     auto hybrid_time = vector_index->hybrid_time();
     out.push_back(VectorIndexPersistentState {
-      .op_id = MaxPersistentOpIdForDb(vector_index.get(), invalid_if_no_new_data),
+      .op_id = MaxPersistentOpIdForDb(
+          vector_index.get(), invalid_if_no_new_data,
+          storage::IncludeMemTableWithoutEntries::kTrue),
       .hybrid_time = hybrid_time.is_valid() ? hybrid_time : HybridTime::kMin,
     });
   }

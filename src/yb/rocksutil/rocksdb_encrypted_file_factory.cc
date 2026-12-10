@@ -172,8 +172,8 @@ class RocksDBEncryptedFileFactory : public rocksdb::RocksDBFileFactoryWrapper {
 };
 
 std::unique_ptr<rocksdb::Env> NewRocksDBEncryptedEnv(
-    std::unique_ptr<encryption::HeaderManager> header_manager) {
-  auto file_factory = rocksdb::Env::DefaultFileFactory();
+    std::unique_ptr<encryption::HeaderManager> header_manager,
+    rocksdb::RocksDBFileFactory* file_factory) {
   auto encrypted_file_factory = std::make_unique<RocksDBEncryptedFileFactory>(
       file_factory, std::move(header_manager));
   auto encrypted_env = rocksdb::Env::NewRocksDBDefaultEnv(std::move(encrypted_file_factory));

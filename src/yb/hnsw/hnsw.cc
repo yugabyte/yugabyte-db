@@ -1107,8 +1107,7 @@ Result<HybridTime> YbHnswDeletionsLookup::Find(const vector_index::VectorId& vec
   return HybridTime(Load<uint64_t, HnswEndian>(data + *it * entry_size + suffix.size()));
 }
 
-Status YbHnsw::ForEachDeletion(
-    const std::function<Status(const vector_index::VectorLSMDeletion&)>& f) const {
+Status YbHnsw::ForEachDeletion(const vector_index::VectorLSMDeletionCallback& f) const {
   if (!header_.num_deletions) {
     return Status::OK();
   }

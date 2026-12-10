@@ -1385,11 +1385,10 @@ public class BackupHelper {
       return;
     }
     if (primaryCluster.userIntent.isFederationConfigured()) {
-      // Enabled on the universe. EditUniverse, AddNodeToUniverse and ReplaceNodeInUniverse then
-      // configure it on the nodes of every cluster they touch by this flag alone, and do not set a
-      // read replica's own, so a read replica's flag does not tell whether its nodes have it. A
-      // read replica added after it was enabled has none (ReadOnlyClusterCreate does not configure
-      // it), but cannot be told apart, so it is left to the YBC check.
+      // Enabled on the universe. EditUniverse, AddNodeToUniverse, ReplaceNodeInUniverse and
+      // ReadOnlyClusterCreate then configure it on the nodes of every cluster they touch. A read
+      // replica added, or a node re-imaged, by an older YBA has none, which is left to the YBC
+      // check. Enabling it on the universe again configures them.
       return;
     }
     // Once the API accepts a universe, it configures every cluster, read replicas included, each

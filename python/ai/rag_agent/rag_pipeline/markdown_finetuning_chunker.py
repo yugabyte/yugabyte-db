@@ -2,7 +2,11 @@ import logging
 import os
 from typing import Any, Dict, Generator, Optional
 
-from rag_pipeline.md_parser import split_embed_text, stream_markdown
+from rag_pipeline.md_parser import (
+    MAX_EMBED_TOKENS,
+    split_embed_text,
+    stream_markdown,
+)
 from rag_pipeline.partition_chunk_pipeline import (
     max_file_size_bytes,
     read_whole_file,
@@ -24,6 +28,7 @@ def is_markdown_finetuning_enabled(file_type: Optional[str]) -> bool:
 def chunk_markdown_whole_file(
     file_location: str,
     chunk_args: Optional[Dict[str, Any]] = None,
+    max_tokens: Optional[float] = MAX_EMBED_TOKENS,
 ) -> Generator[str, None, None]:
 
     full_text = read_whole_file(
@@ -50,6 +55,7 @@ def chunk_markdown_whole_file(
     for chunk in chunks:
         chunk_count += 1
         yield from split_embed_text(chunk.to_embed_text(doc.title),
+                                    max_tokens=max_tokens,
                                     header=chunk.embed_header(doc.title))
 
     logging.info(

@@ -606,11 +606,20 @@ class TestEmbedConcurrency:
         assert not gen.embeds_concurrently
         assert "config" not in mock_bedrock_cls.call_args.kwargs
 
+    @staticmethod
+    def _vectors(gen, via, texts):
+        """Embed through _embed_batch, or through _embed_rows, which Titan
+        batches take since MEKO-1392."""
+        if via == "rows":
+            return [vector for _, vector in gen._embed_rows(texts)]
+        return gen._embed_batch(texts)
+
+    @pytest.mark.parametrize("via", ["batch", "rows"])
     @patch('embeddings.embed.PipelineTracking')
     @patch('embeddings.embed.PDFProcessor')
     @patch('embeddings.embed.BedrockEmbeddings')
     def test_titan_runs_concurrently_and_keeps_input_order(
-        self, mock_bedrock_cls, mock_pdf, mock_pt
+        self, mock_bedrock_cls, mock_pdf, mock_pt, via
     ):
         import threading
         import time as _time
@@ -631,7 +640,7 @@ class TestEmbedConcurrency:
             return [[float(text[1:])]]
 
         mock_embedder.embed_documents.side_effect = fake_documents
-        vectors = gen._embed_batch(texts)
+        vectors = self._vectors(gen, via, texts)
 
         assert vectors == [[float(i)] for i in range(12)]
         assert 1 < peak[0] <= 4
@@ -687,15 +696,16 @@ class TestEmbedConcurrency:
         mock_embedder.embed_documents.assert_called_once_with(["a", "b"])
         mock_embedder.embed_query.assert_not_called()
 
+    @pytest.mark.parametrize("via", ["batch", "rows"])
     @patch('embeddings.embed.PipelineTracking')
     @patch('embeddings.embed.PDFProcessor')
     @patch('embeddings.embed.BedrockEmbeddings')
-    def test_provider_error_propagates(self, mock_bedrock_cls, mock_pdf, mock_pt):
+    def test_provider_error_propagates(self, mock_bedrock_cls, mock_pdf, mock_pt, via):
         gen, mock_embedder = self._bedrock_generator(mock_bedrock_cls, concurrency=4)
         mock_embedder.embed_documents.side_effect = RuntimeError("ThrottlingException")
 
         with pytest.raises(RuntimeError, match="ThrottlingException"):
-            gen._embed_batch(["a", "b", "c"])
+            self._vectors(gen, via, ["a", "b", "c"])
 
     @pytest.mark.parametrize("raw,expected", [
         ("", 1), ("abc", 1), ("0", 1), ("-3", 1), ("3", 3), ("500", 32),

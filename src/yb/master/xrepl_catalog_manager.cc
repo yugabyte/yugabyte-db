@@ -360,10 +360,19 @@ class CDCStreamLoader : public Visitor<PersistentCDCStreamInfo> {
     if ((metadata.state() == SysCDCStreamEntryPB::ACTIVE ||
          metadata.state() == SysCDCStreamEntryPB::DELETING_METADATA) &&
         ns && ns->state() == SysNamespaceEntryPB::RUNNING) {
+      // The unprocessed map is in-memory only, so a table dropped before the CDC bg thread
+      // registered it has to be found again here, among the hidden tables. Streams without a
+      // creation time can't tell whether the table was dropped before they were created, so such
+      // a table waiting for them is lost on master restart.
+      const IncludeHiddenTables include_hidden_tables(
+          FLAGS_enable_table_rewrite_for_cdcsdk_table && metadata.has_stream_creation_time() &&
+          !stream->IsDynamicTableAdditionDisabled() &&
+          catalog_manager_->IsCdcLogicalReplicationStream(*stream));
       auto eligible_tables_info = catalog_manager_->FindAllTablesForCDCSDK(
           metadata.namespace_id(), metadata.allow_tables_without_primary_key(),
           metadata.has_detect_publication_changes_implicitly() &&
-              metadata.detect_publication_changes_implicitly());
+              metadata.detect_publication_changes_implicitly(),
+          include_hidden_tables, HybridTime::FromMicros(metadata.stream_creation_time()));
       // A publication bound stream's tables are the publication's members, which the master does
       // not track: the stream gets them from PG at creation. So unless its publication is FOR ALL
       // TABLES (where every eligible table is a member) the only eligible tables for it are its
@@ -2742,6 +2751,45 @@ Status CatalogManager::DropXReplStreams(
   return Status::OK();
 }
 
+bool CatalogManager::CanUnprocessedTableBePartOfCDCSDKStream(
+    const CDCStreamInfoPtr& stream_info, const TableInfoPtr& table,
+    const std::unordered_set<uint32_t>* stream_pg_table_oids) const {
+  if (stream_info->namespace_id().empty() || stream_info->IsDynamicTableAdditionDisabled()) {
+    return false;
+  }
+
+  if (!CDCSDKStreamTakesNewTable(*stream_info, *table, stream_pg_table_oids)) {
+    return false;
+  }
+
+  auto ltm = stream_info->LockForRead();
+  if (ltm->pb.state() != SysCDCStreamEntryPB::ACTIVE &&
+      ltm->pb.state() != SysCDCStreamEntryPB::DELETING_METADATA) {
+    return false;
+  }
+
+  if (!IsTableEligibleForCDCSDKStream(
+          table, table->LockForRead(), /*check_schema=*/true,
+          stream_info->IsTablesWithoutPrimaryKeyAllowed(),
+          stream_info->DetectPublicationChangesImplicitly())) {
+    return false;
+  }
+
+  const auto& table_id = table->id();
+  if (std::find(ltm->table_id().begin(), ltm->table_id().end(), table_id) !=
+      ltm->table_id().end()) {
+    return false;
+  }
+  if (ltm->pb.unqualified_table_id_size() > 0 &&
+      std::find(
+          ltm->unqualified_table_id().begin(), ltm->unqualified_table_id().end(), table_id) !=
+          ltm->unqualified_table_id().end()) {
+    return false;
+  }
+
+  return true;
+}
+
 Status CatalogManager::FindCDCSDKStreamsForAddedTables(
     TableStreamIdsMap* table_to_unprocessed_streams_map) {
   std::unordered_map<NamespaceId, std::unordered_set<TableId>> namespace_to_unprocessed_table_map;
@@ -2762,71 +2810,47 @@ Status CatalogManager::FindCDCSDKStreamsForAddedTables(
   }
 
   SharedLock lock(mutex_);
+
+  // Resolved once, so a table deleted before processing is warned about once, not per stream.
+  std::unordered_map<TableId, TableInfoPtr> unprocessed_table_infos;
+  for (const auto& [ns_id, table_ids] : namespace_to_unprocessed_table_map) {
+    for (const auto& table_id : table_ids) {
+      auto table = tables_->FindTableOrNull(table_id);
+      if (!table) {
+        LOG_WITH_FUNC(WARNING) << "Table " << table_id << " deleted before it could be processed";
+        continue;
+      }
+      unprocessed_table_infos.emplace(table_id, std::move(table));
+    }
+  }
+
   for (const auto& [stream_id, stream_info] : cdc_stream_map_) {
-    if (stream_info->namespace_id().empty()) {
-      continue;
-    }
-
-    // skip streams on which dynamic table addition is disabled.
-    if(stream_info->IsDynamicTableAdditionDisabled()) {
-      continue;
-    }
-
-    // A newly created table is a member of a publication only if the publication is FOR ALL
-    // TABLES. Other publication bound streams take a new table only if it is a rewrite of one of
-    // their tables.
-    const bool takes_only_rewritten_tables = stream_info->IsCdcsdkYsqlPublicationsBoundStream() &&
-                                             !stream_info->CdcsdkYsqlIncludesNewTables();
-
     auto const unprocessed_tables =
         FindOrNull(namespace_to_unprocessed_table_map, stream_info->namespace_id());
     if (!unprocessed_tables) {
       continue;
     }
 
-    auto ltm = stream_info->LockForRead();
-    if (ltm->pb.state() == SysCDCStreamEntryPB::ACTIVE ||
-        ltm->pb.state() == SysCDCStreamEntryPB::DELETING_METADATA) {
-      std::unordered_set<uint32_t> stream_pg_table_oids;
-      if (takes_only_rewritten_tables) {
-        stream_pg_table_oids = GetPgTableOidsOfCDCSDKStreamTables(ltm->table_id());
+    // Built once per stream rather than once per table. Only a stream bound to a publication with a
+    // table list checks it.
+    std::optional<std::unordered_set<uint32_t>> stream_pg_table_oids;
+    if (stream_info->IsCdcsdkYsqlPublicationsBoundStream() &&
+        !stream_info->CdcsdkYsqlIncludesNewTables()) {
+      stream_pg_table_oids =
+          GetPgTableOidsOfCDCSDKStreamTables(stream_info->LockForRead()->table_id());
+    }
+    for (const auto& unprocessed_table_id : *unprocessed_tables) {
+      const auto* table = FindOrNull(unprocessed_table_infos, unprocessed_table_id);
+      if (!table) {
+        continue;
       }
-      for (const auto& unprocessed_table_id : *unprocessed_tables) {
-        auto table = tables_->FindTableOrNull(unprocessed_table_id);
-        if (!table) {
-          LOG_WITH_FUNC(WARNING) << "Table " << unprocessed_table_id
-                                 << " deleted before it could be processed";
-          continue;
-        }
 
-        if (!IsTableEligibleForCDCSDKStream(
-                table, table->LockForRead(), /*check_schema=*/true,
-                stream_info->IsTablesWithoutPrimaryKeyAllowed(),
-                stream_info->DetectPublicationChangesImplicitly())) {
-          continue;
-        }
-
-        if (takes_only_rewritten_tables &&
-            !IsRewriteOfStreamTable(stream_pg_table_oids, *table)) {
-          continue;
-        }
-
-        bool present_in_qualified_table_list =
-            std::find(ltm->table_id().begin(), ltm->table_id().end(), unprocessed_table_id) !=
-            ltm->table_id().end();
-        bool present_in_unqualified_table_list = false;
-        if (ltm->pb.unqualified_table_id_size() > 0) {
-          present_in_unqualified_table_list =
-              std::find(
-                  ltm->unqualified_table_id().begin(), ltm->unqualified_table_id().end(),
-                  unprocessed_table_id) != ltm->unqualified_table_id().end();
-        }
-
-        if (!present_in_qualified_table_list && !present_in_unqualified_table_list) {
-          (*table_to_unprocessed_streams_map)[unprocessed_table_id].push_back(stream_info);
-          VLOG(1) << "Will try and add table: " << unprocessed_table_id
-                  << ", to stream: " << stream_info->id();
-        }
+      if (CanUnprocessedTableBePartOfCDCSDKStream(
+              stream_info, *table,
+              stream_pg_table_oids ? &*stream_pg_table_oids : nullptr)) {
+        (*table_to_unprocessed_streams_map)[unprocessed_table_id].push_back(stream_info);
+        VLOG(1) << "Will try and add table: " << unprocessed_table_id
+                << ", to stream: " << stream_info->id();
       }
     }
   }
@@ -2894,11 +2918,15 @@ std::unordered_set<uint32_t> CatalogManager::GetPgTableOidsOfCDCSDKStreamTables(
 }
 
 bool CatalogManager::CDCSDKStreamTakesNewTable(
-    const CDCStreamInfo& stream, const TableInfo& table) const {
+    const CDCStreamInfo& stream, const TableInfo& table,
+    const std::unordered_set<uint32_t>* stream_pg_table_oids) const {
   auto ltm = stream.LockForRead();
   if (!ltm->pb.cdcsdk_ysql_publications_bound_stream() ||
       ltm->pb.cdcsdk_ysql_include_new_tables()) {
     return true;
+  }
+  if (stream_pg_table_oids) {
+    return IsRewriteOfStreamTable(*stream_pg_table_oids, table);
   }
   return IsRewriteOfStreamTable(GetPgTableOidsOfCDCSDKStreamTables(ltm->table_id()), table);
 }
@@ -3255,13 +3283,25 @@ Status CatalogManager::ValidateCDCSDKRequestProperties(
 
 std::vector<TableInfoPtr> CatalogManager::FindAllTablesForCDCSDK(
     const NamespaceId& ns_id, const bool allow_tables_without_primary_key,
-    const bool include_catalog_tables) {
+    const bool include_catalog_tables, IncludeHiddenTables include_hidden_tables,
+    HybridTime min_hide_time) {
   std::vector<TableInfoPtr> tables;
 
   for (const auto& table_info : tables_->GetAllTables()) {
     auto ltm = table_info->LockForRead();
-    if (!ltm->visible_to_client() || ltm->namespace_id() != ns_id) {
+    if (ltm->namespace_id() != ns_id) {
       continue;
+    }
+    if (!ltm->visible_to_client()) {
+      // A HIDING table has no hide time yet and was dropped moments ago, so it is always kept.
+      // Deleting a table keeps its hide state, so started_hiding() alone also matches a DELETING
+      // or DELETED table.
+      const bool keep_hidden = include_hidden_tables && ltm->started_hiding() &&
+                               !ltm->started_deleting() &&
+                               !(ltm->is_hidden() && ltm->hide_hybrid_time() < min_hide_time);
+      if (!keep_hidden) {
+        continue;
+      }
     }
 
     if (!IsTableEligibleForCDCSDKStream(
@@ -3446,7 +3486,7 @@ Status CatalogManager::ProcessNewTablesForCDCSDKStreams(
       }
     }
 
-    NamespaceId namespace_id;
+    const NamespaceId namespace_id = streams.front()->namespace_id();
     bool stream_pending = false;
     Status status;
     size_t stream_idx = 0;
@@ -3531,8 +3571,6 @@ Status CatalogManager::ProcessNewTablesForCDCSDKStreams(
       stream_lock.Commit();
       LOG(INFO) << "Added tablets of table: " << table_id
                 << ", to cdc_state table for stream: " << stream->id();
-
-      namespace_id = stream->namespace_id();
     }
 
     // Remove processed tables from 'namespace_to_unprocessed_table_map_'.
@@ -6867,7 +6905,38 @@ bool CatalogManager::IsTablePartOfCDCSDK(
     }
   }
 
+  // A table created (or rewritten) after the stream is not in cdcsdk_tables_to_stream_map_ until
+  // the CDC bg thread registers it, but it is already logically part of the stream. Every new table
+  // is unprocessed, so also check that a stream would take it.
+  if (!IsCDCSDKUnprocessedTable(table_id)) {
+    return false;
+  }
+  auto table_info = GetTableInfoUnlocked(table_id);
+  const auto& namespace_id = table_info->namespace_id();
+  for (const auto& [stream_id, stream_info] : cdc_stream_map_) {
+    if (stream_info->namespace_id() != namespace_id) {
+      continue;
+    }
+    if (require_logical_replication && !IsCdcLogicalReplicationStream(*stream_info)) {
+      continue;
+    }
+    if (CanUnprocessedTableBePartOfCDCSDKStream(stream_info, table_info, nullptr)) {
+      VLOG(1) << "Table " << table_id << " is unprocessed for CDCSDK stream " << stream_id;
+      return true;
+    }
+  }
   return false;
+}
+
+bool CatalogManager::IsCDCSDKUnprocessedTable(const TableId& table_id) const {
+  auto table_info = GetTableInfoUnlocked(table_id);
+  if (!table_info) {
+    return false;
+  }
+  SharedLock lock(cdcsdk_unprocessed_table_mutex_);
+  auto* table_ids =
+      FindOrNull(namespace_to_cdcsdk_unprocessed_table_map_, table_info->namespace_id());
+  return table_ids && table_ids->contains(table_id);
 }
 
 bool CatalogManager::IsTablePartOfCDCStreamUsingPubRefresh(const TableId& table_id) const {
@@ -7475,10 +7544,16 @@ Status CatalogManager::DoProcessCDCSDKTabletDeletion(
     // For each hidden tablet, get all the streams on it and related info about the streams.
     std::unordered_set<xrepl::StreamId> stream_ids;
     bool are_cdc_logical_replication_streams;
+    bool has_unprocessed_streams = false;
     std::unordered_map<xrepl::StreamId, std::optional<HybridTime>> stream_creation_time_map;
     {
       SharedLock lock(mutex_);
       stream_ids = GetCDCSDKStreamsForTable(hidden_tablet.table_id_);
+      // The table was kept because a stream would take it. While it is unprocessed, that stream
+      // has not registered it yet and still needs its data.
+      has_unprocessed_streams =
+          hidden_tablet.hide_reason_ == HiddenReplicationTabletInfo::HideReason::kTableDeleted &&
+          IsCDCSDKUnprocessedTable(hidden_tablet.table_id_);
       are_cdc_logical_replication_streams =
           VERIFY_RESULT(AreCdcLogicalReplicationStreams(stream_ids));
       if (are_cdc_logical_replication_streams) {
@@ -7589,6 +7664,10 @@ Status CatalogManager::DoProcessCDCSDKTabletDeletion(
     }
 
     if (count_tablet_streams_to_delete + count_streams_already_deleted == stream_ids.size()) {
+      if (has_unprocessed_streams) {
+        TEST_SYNC_POINT("DoProcessCDCSDKTabletDeletion::RetainedForUnprocessedStreams");
+        continue;
+      }
       tablets_to_delete.insert(tablet_id);
     }
   }
@@ -7618,10 +7697,14 @@ Status CatalogManager::DoProcessCDCSDKColocatedTableDeletion(
     const auto& [tablet_id, hide_time] = tablet_hide_pair;
     std::unordered_set<xrepl::StreamId> stream_ids;
     bool are_cdc_logical_replication_streams;
+    bool has_unprocessed_streams = false;
     std::unordered_map<xrepl::StreamId, std::optional<HybridTime>> stream_creation_time_map;
     {
       SharedLock lock(mutex_);
       stream_ids = GetCDCSDKStreamsForTable(table_id);
+      // The table was kept because a stream would take it. While it is unprocessed, that stream
+      // has not registered it yet and still needs its data.
+      has_unprocessed_streams = IsCDCSDKUnprocessedTable(table_id);
       are_cdc_logical_replication_streams =
           VERIFY_RESULT(AreCdcLogicalReplicationStreams(stream_ids));
       if (are_cdc_logical_replication_streams) {
@@ -7632,6 +7715,10 @@ Status CatalogManager::DoProcessCDCSDKColocatedTableDeletion(
     HybridTime min_restart_time_across_slots = HybridTime::kInvalid;
     if (are_cdc_logical_replication_streams) {
       min_restart_time_across_slots = VERIFY_RESULT(GetMinRestartTimeAcrossSlots(stream_ids));
+    }
+
+    if (has_unprocessed_streams) {
+      continue;
     }
 
     if (min_restart_time_across_slots.is_valid() && (hide_time < min_restart_time_across_slots)) {
@@ -7698,20 +7785,24 @@ Result<scoped_refptr<TableInfo>> CatalogManager::GetTableById(const TableId& tab
   return FindTableById(table_id);
 }
 
-Status CatalogManager::FillHeartbeatResponseCDC(
+void CatalogManager::FillHeartbeatResponseCDCClusterConfig(
     const SysClusterConfigEntryPB& cluster_config,
     const TSHeartbeatRequestPB& req,
     TSHeartbeatResponsePB* resp) {
-  if (cdc_enabled_.load(std::memory_order_acquire)) {
-    resp->set_xcluster_enabled_on_producer(true);
-  }
-
   if (cluster_config.has_consumer_registry()) {
     if (req.cluster_config_version() < cluster_config.version()) {
       const auto& consumer_registry = cluster_config.consumer_registry();
       resp->set_cluster_config_version(cluster_config.version());
       *resp->mutable_consumer_registry() = consumer_registry;
     }
+  }
+}
+
+Status CatalogManager::FillHeartbeatResponseCDC(
+    const TSHeartbeatRequestPB& req,
+    TSHeartbeatResponsePB* resp) {
+  if (cdc_enabled_.load(std::memory_order_acquire)) {
+    resp->set_xcluster_enabled_on_producer(true);
   }
 
   RETURN_NOT_OK(xcluster_manager_->FillHeartbeatResponse(req, resp));
@@ -7844,7 +7935,8 @@ void CatalogManager::CDCSDKPopulateDeleteRetainerInfoForTableDrop(
     const TableInfo& table_info, TabletDeleteRetainerInfo& delete_retainer) const {
   if (IsTablePartOfCDCSDK(table_info.id(), true /* require_logical_replication */)) {
     LOG(INFO) << "Retaining dropped table " << table_info.id()
-              << " since it has active CDCSDK logical replication streams";
+              << " since it is part of, or waiting to be added to, CDCSDK logical replication "
+                 "streams";
     delete_retainer.active_cdcsdk = true;
   }
 }

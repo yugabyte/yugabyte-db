@@ -116,6 +116,7 @@ DECLARE_uint32(ysql_oid_cache_prefetch_size);
 DECLARE_string(ysql_pg_conf_csv);
 DECLARE_string(ysql_sequence_cache_method);
 DECLARE_int32(ysql_sequence_cache_minval);
+DECLARE_bool(ysql_yb_enable_pg_duckdb);
 DECLARE_bool(ysql_yb_enable_update_reltuples_after_create_index);
 DECLARE_int32(ysql_yb_major_version_upgrade_compatibility);
 DECLARE_string(ysql_yb_test_block_index_phase);
@@ -2917,8 +2918,9 @@ TEST_F(XClusterDDLReplicationSwitchoverTest, SwitchoverWithWorkload) {
 
   LOG(INFO) << "===== Finishing switchover: wait for B to no longer be in readonly mode";
   SetReplicationDirection(ReplicationDirection::BToA);
-  ASSERT_OK(WaitForReadOnlyModeOnAllTServers(
-      ASSERT_RESULT(GetNamespaceId(producer_client())), /*is_read_only=*/false, cluster_B_));
+  const auto namespace_id = ASSERT_RESULT(GetNamespaceId(producer_client()));
+  ASSERT_OK(WaitForReadOnlyModeOnAllTServers(namespace_id, /*is_read_only=*/false, cluster_B_));
+  ASSERT_OK(WaitForNotAutomaticTargetOnAllTServers(namespace_id, cluster_B_));
 
   LOG(INFO) << "===== Switchover done";
   // Roles should match the new switchover state.
@@ -2999,8 +3001,9 @@ TEST_F(XClusterDDLReplicationSwitchoverTest, SwitchoverWithPendingDDL) {
 
     LOG(INFO) << "===== Finishing switchover: wait for B to no longer be in readonly mode";
     SetReplicationDirection(ReplicationDirection::BToA);
-    ASSERT_OK(WaitForReadOnlyModeOnAllTServers(
-        ASSERT_RESULT(GetNamespaceId(producer_client())), /*is_read_only=*/false, cluster_B_));
+    const auto namespace_id = ASSERT_RESULT(GetNamespaceId(producer_client()));
+    ASSERT_OK(WaitForReadOnlyModeOnAllTServers(namespace_id, /*is_read_only=*/false, cluster_B_));
+    ASSERT_OK(WaitForNotAutomaticTargetOnAllTServers(namespace_id, cluster_B_));
 
     LOG(INFO) << "===== Switchover done";
     // Roles should match the new switchover state.
@@ -3084,8 +3087,9 @@ TEST_F(XClusterDDLReplicationSwitchoverTest, SwitchoverWithPendingSequenceBump) 
 
     LOG(INFO) << "===== Finishing switchover: wait for B to no longer be in readonly mode";
     SetReplicationDirection(ReplicationDirection::BToA);
-    ASSERT_OK(WaitForReadOnlyModeOnAllTServers(
-        ASSERT_RESULT(GetNamespaceId(producer_client())), /*is_read_only=*/false, cluster_B_));
+    const auto namespace_id = ASSERT_RESULT(GetNamespaceId(producer_client()));
+    ASSERT_OK(WaitForReadOnlyModeOnAllTServers(namespace_id, /*is_read_only=*/false, cluster_B_));
+    ASSERT_OK(WaitForNotAutomaticTargetOnAllTServers(namespace_id, cluster_B_));
 
     LOG(INFO) << "===== Switchover done";
   }
@@ -5819,6 +5823,52 @@ TEST_F(XClusterDDLReplicationTest, CreateTableAs) {
   InsertAndVerify(kIntoTableCase3, /*initial_row_count=*/10);
 }
 
+// pg_duckdb gets the columns of CREATE TABLE AS ... read_parquet() by planning the query through
+// DuckDB. The target replays the DDL without running the query, so pg_duckdb must still plan it
+// there; otherwise the target table gets placeholder columns such as duckdb.row.
+TEST_F(XClusterDDLReplicationTest, YB_DISABLE_TEST_IN_SANITIZERS(PgDuckdbCreateTableAs)) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_pg_duckdb) = true;
+  ASSERT_OK(SetUpClusters());
+  ASSERT_OK(RunOnBothClusters([this](Cluster* cluster) -> Status {
+    auto conn = VERIFY_RESULT(cluster->ConnectToDB(namespace_name));
+    return conn.Execute("CREATE EXTENSION pg_duckdb");
+  }));
+  ASSERT_OK(
+      CheckpointReplicationGroup(kReplicationGroupId, /*require_no_bootstrap_needed=*/false));
+  ASSERT_OK(CreateReplicationFromCheckpoint());
+
+  // Both universes run on this host, so the target can read the file the source wrote.
+  const auto parquet_path = JoinPathSegments(GetTestDataDirectory(), "ctas.parquet");
+  ASSERT_OK(producer_conn_->ExecuteFormat(
+      "COPY (SELECT i AS id, 'name_' || i AS name FROM generate_series(1, 10) i) TO '$0'",
+      parquet_path));
+
+  const std::vector<std::pair<std::string, std::string>> kCases = {
+      {"ctas_star", "SELECT * FROM read_parquet('$0')"},
+      {"ctas_uncast", "SELECT r['name'] AS name FROM read_parquet('$0') r"},
+  };
+  for (const auto& [table, query] : kCases) {
+    ASSERT_OK(producer_conn_->ExecuteFormat(
+        "CREATE TABLE $0 AS $1", table, Format(query, parquet_path)));
+  }
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+
+  for (const auto& [table, _] : kCases) {
+    const auto columns_query = Format(
+        "SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute "
+        "WHERE attrelid = '$0'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum",
+        table);
+    auto producer_columns = ASSERT_RESULT(producer_conn_->FetchAllAsString(columns_query));
+    auto consumer_columns = ASSERT_RESULT(consumer_conn_->FetchAllAsString(columns_query));
+    ASSERT_STR_NOT_CONTAINS(producer_columns, "duckdb.");
+    ASSERT_EQ(producer_columns, consumer_columns) << table;
+
+    const auto rows_query = Format("SELECT * FROM $0 ORDER BY 1", table);
+    auto producer_rows = ASSERT_RESULT(producer_conn_->FetchAllAsString(rows_query));
+    ASSERT_EQ(producer_rows, ASSERT_RESULT(consumer_conn_->FetchAllAsString(rows_query))) << table;
+  }
+}
+
 // Verify pg_partman + pg_cron + Switchover works.
 TEST_F(XClusterDDLReplicationSwitchoverTest, PartmanExtension) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_pg_cron) = true;
@@ -6929,7 +6979,10 @@ TEST_F(XClusterDDLReplicationTest, VectorIndexFlushDuringUnpublishedApply) {
       [&index] { return !index->TEST_HasBackgroundInserts(); }, kTimeout,
       "Wait for vector inserts"));
   ASSERT_NOK(WaitFor(
-      [&index] { return index->GetFlushAbility() == storage::FlushAbility::kNoNewData; },
+      [&index] {
+        return index->GetFlushAbility(storage::IncludeMemTableWithoutEntries::kTrue) ==
+               storage::FlushAbility::kNoNewData;
+      },
       3s * kTimeMultiplier, "Wait for the chunk of the parked apply to be saved"))
       << "The chunk of an unpublished apply was saved";
 

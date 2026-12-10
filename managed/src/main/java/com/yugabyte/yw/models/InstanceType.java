@@ -505,6 +505,23 @@ public class InstanceType extends Model {
     public String mountPath;
   }
 
+  @ApiModel(description = "Baseline disk limits of an instance across all attached disks")
+  @EqualsAndHashCode
+  @ToString
+  public static class BaselineDiskLimit {
+    @ApiModelProperty(
+        value =
+            "Storage type for this entry. Null when the limits apply to every storage type of the"
+                + " instance.")
+    public PublicCloudConstants.StorageType storageType;
+
+    @ApiModelProperty(value = "Baseline disk throughput, in MB/s.")
+    public Double throughputMBps;
+
+    @ApiModelProperty(value = "Baseline disk IOPS.")
+    public Integer iops;
+  }
+
   public static class InstanceTypeDetails {
     public static final int DEFAULT_VOLUME_COUNT = 1;
     public static final int DEFAULT_GCP_VOLUME_SIZE_GB = 375;
@@ -527,6 +544,17 @@ public class InstanceType extends Model {
 
     @ApiModelProperty(value = "Architecture for the instance.")
     public Architecture arch;
+
+    // Empty when unknown, e.g. the cloud lookup failed or the instance type has no published limit.
+    // AWS and Azure store one entry with no storage type. GCP limits also depend on the disk type,
+    // so GCP stores one entry per storage type that has published limits for the instance, and
+    // none for the rest.
+    @ApiModelProperty(
+        value =
+            "Baseline disk limits of the instance. An entry with no storage type applies to every"
+                + " storage type.")
+    @JsonInclude(Include.NON_EMPTY)
+    public List<BaselineDiskLimit> baselineDiskLimits;
 
     public void setVolumeDetailsList(int volumeCount, int volumeSizeGB, VolumeType volumeType) {
       for (int i = 0; i < volumeCount; i++) {
