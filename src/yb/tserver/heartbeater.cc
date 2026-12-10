@@ -46,6 +46,8 @@
 #include "yb/common/hybrid_time.h"
 #include "yb/common/wire_protocol.h"
 
+#include "yb/encryption/encryption.pb.h"
+
 #include "yb/gutil/bind.h"
 #include "yb/gutil/ref_counted.h"
 #include "yb/gutil/thread_annotations.h"
@@ -101,6 +103,23 @@ using std::vector;
 
 namespace yb {
 namespace tserver {
+
+namespace {
+
+// The universe key registry in a heartbeat response holds the keys themselves; print only their
+// IDs.
+std::string HeartbeatResponseToString(const master::TSHeartbeatResponsePB& resp) {
+  if (!resp.has_universe_key_registry()) {
+    return resp.DebugString();
+  }
+  auto copy = resp;
+  for (auto& [_, params] : *copy.mutable_universe_key_registry()->mutable_universe_keys()) {
+    params.Clear();
+  }
+  return copy.DebugString();
+}
+
+} // namespace
 
 // Most of the actual logic of the heartbeater is inside this inner class,
 // to avoid having too many dependencies from the header itself.
@@ -497,9 +516,10 @@ Status Heartbeater::Thread::TryHeartbeat() {
       }
     }
 
-    VLOG_WITH_PREFIX(2) << "Received heartbeat response:\n" << resp.DebugString();
+    VLOG_WITH_PREFIX(2) << "Received heartbeat response:\n" << HeartbeatResponseToString(resp);
     if (resp.has_master_config()) {
-      LOG_WITH_PREFIX(INFO) << "Received heartbeat response with config " << resp.DebugString();
+      LOG_WITH_PREFIX(INFO) << "Received heartbeat response with config "
+                            << HeartbeatResponseToString(resp);
 
       RETURN_NOT_OK(server_->UpdateMasterAddresses(resp.master_config(), resp.leader_master()));
     }
