@@ -22,7 +22,7 @@ namespace yb {
 // tserver is on this build and AutoFlags are promoted.
 class HashColumnListsUpgradeTest : public UpgradeTestBase {
  public:
-  HashColumnListsUpgradeTest() : UpgradeTestBase(kBuild_2_31_0_1900) {}
+  HashColumnListsUpgradeTest() : UpgradeTestBase(kBuild_2_33_0_0) {}
 
  protected:
   void SetUpOptions(ExternalMiniClusterOptions& opts) override {
