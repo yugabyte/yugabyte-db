@@ -11,7 +11,7 @@ import { TopSqlCard } from './redesign/TopSqlCard';
 import { PlacementMapCard } from './redesign/PlacementMapCard';
 
 const useStyles = makeStyles({
-  root: { display: 'flex', flexDirection: 'column', gap: 16, padding: 24, fontFamily: 'Inter, sans-serif' },
+  root: { display: 'flex', flexDirection: 'column', gap: 16, padding: 0, fontFamily: 'Inter, sans-serif' },
   row: { display: 'flex', gap: 16, alignItems: 'stretch' }
 });
 

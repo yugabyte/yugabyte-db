@@ -5,7 +5,7 @@ import { api } from '../../../../helpers/api';
 import { NodeType } from './utils';
 
 export const useProviders = () => {
-  const { data } = useQuery(['providers'], () => api.fetchProviderList());
+  const { data } = useQuery(['overviewProviders'], () => api.fetchProviderList()); // ['providers'] is shared with callers caching the raw axios response
   return (data ?? []) as any[];
 };
 

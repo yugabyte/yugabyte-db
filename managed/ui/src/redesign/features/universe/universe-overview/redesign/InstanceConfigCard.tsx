@@ -37,7 +37,7 @@ interface Row {
 }
 
 const podLabel = (spec?: { cpu_core_count?: number; memory_gib?: number }) =>
-  spec?.cpu_core_count != null ? `${spec.cpu_core_count} vCPU / ${spec.memory_gib} GB pod` : '-';
+  spec && spec?.cpu_core_count !== null ? `${spec.cpu_core_count} vCPU / ${spec.memory_gib} GB pod` : '-';
 
 export const InstanceConfigCard: FC<{ universe: Universe }> = ({ universe }) => {
   const classes = useStyles();
@@ -120,7 +120,7 @@ export const InstanceConfigCard: FC<{ universe: Universe }> = ({ universe }) => 
           {renderTable(rows[i], c === primary)}
         </div>
       ))}
-      <DrillLink to={`/universes/${universeUUID}/nodes`}>View Instance Details</DrillLink>
+      <DrillLink to={`/universes/${universeUUID}/settings/hardware`}>View Instance Details</DrillLink>
     </OverviewCard>
   );
 };
