@@ -144,17 +144,24 @@ static void IssueTraceStatement() {
 // Test that the thread-local trace is propagated to tasks
 // submitted to the threadpool.
 TEST_F(TestThreadPool, TestTracePropagation) {
-  std::unique_ptr<ThreadPool> thread_pool;
-  ASSERT_OK(BuildMinMaxTestPool(1, 1, &thread_pool));
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_threadpool_use_current_trace_for_tasks) = true;
 
-  scoped_refptr<Trace> t(new Trace);
-  {
-    ADOPT_TRACE(t.get());
-    ASSERT_OK(thread_pool->SubmitFunc(&IssueTraceStatement));
+  // Submit right after the pool starts its worker, so the task can arrive while the worker is
+  // starting up. The task sleeps so that Wait() returning early is caught.
+  for (int i = 0; i != 500; ++i) {
+    scoped_refptr<Trace> t(new Trace);
+    std::unique_ptr<ThreadPool> thread_pool;
+    {
+      ADOPT_TRACE(t.get());
+      ASSERT_OK(BuildMinMaxTestPool(1, 1, &thread_pool));
+      ASSERT_OK(thread_pool->SubmitFunc([] {
+        SleepFor(MonoDelta::FromMilliseconds(10));
+        IssueTraceStatement();
+      }));
+    }
+    thread_pool->Wait();
+    ASSERT_STR_CONTAINS(t->DumpToString(true), "hello from task");
   }
-  thread_pool->Wait();
-  ASSERT_STR_CONTAINS(t->DumpToString(true), "hello from task");
 }
 
 TEST_F(TestThreadPool, TestSubmitAfterShutdown) {
