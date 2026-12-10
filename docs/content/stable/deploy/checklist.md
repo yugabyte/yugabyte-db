@@ -208,8 +208,6 @@ Starting in YugabyteDB Anywhere v2026.2.0.0, a universe on a Dense I/O or HPC in
 
 Data on these disks is wiped if the node is stopped, rebooted, or fails.
 
-<!-- QUESTION: The create-universe pages use this same sentence: data is wiped if the node is stopped, rebooted, or fails. Confirm that includes a stop from the OCI Console. Pause is already described as unsupported. -->
-
 On these universes, YugabyteDB Anywhere doesn't support the following:
 
 - Pausing the universe
@@ -219,7 +217,7 @@ On these universes, YugabyteDB Anywhere doesn't support the following:
 
 To change the instance type, edit the universe and select the new instance type. YugabyteDB Anywhere adds new nodes and removes the old ones.
 
-To change the Linux version, use **Upgrade Linux Version**. When the current or target image is a Marketplace image, including the AlmaLinux images YugabyteDB Anywhere manages, that dialog replaces the nodes. An Oracle platform image is upgraded in place, which these instance types don't support. Replacing the nodes for a platform image is available through the API.
+To change the Linux version, use **Upgrade Linux Version**. When the current or target image is a Marketplace image, including the AlmaLinux images YugabyteDB Anywhere manages, that dialog replaces the nodes. When both images are Oracle platform images, the dialog tries an in-place upgrade, which these instance types don't support, and the task fails. To replace the nodes instead, edit the universe through the API and set `image_bundle_uuid` in each cluster's `provider_spec` to the target Linux version.
 
 <!-- QUESTION: This section opens with an Early Access tag (IDEA-2298). OCI Dense I/O in v2026.2 is GA. Should the OCI subsection sit outside that tag? -->
 

@@ -43,7 +43,7 @@ Upgrades are performed via a rolling update, where one node in the universe is t
 - Perform upgrades during low traffic periods to reduce the impact of rolling updates.
 - Avoid performing upgrades during scheduled backups.
 
-The following applies starting in v2026.2.0.0. On OCI, YugabyteDB Anywhere either replaces the boot volume on each existing node or replaces the nodes. See [Upgrade an OCI universe](#upgrade-an-oci-universe).
+Starting in v2026.2.0.0, YugabyteDB Anywhere upgrades an OCI universe either by replacing the boot volume on each existing node or by replacing the nodes. See [Upgrade an OCI universe](#upgrade-an-oci-universe).
 
 ## Prerequisites
 
@@ -72,11 +72,11 @@ To apply an operating system patch or upgrade, do the following:
 
 1. Select the target version. The dialog applies that version to every cluster in the universe, including read replicas. To use a different Linux version for each cluster, set `imageBundles` in the YugabyteDB Anywhere API.
 
-1. Set **Rolling Restart Delay Between Servers (secs)**.
+1. Set **Rolling Restart Delay Between Servers (secs)**. The default is 180 seconds.
 
     (Not applicable for node replacement on OCI, see [Upgrade an OCI universe](#upgrade-an-oci-universe).)
 
-1. Optionally click **Run Pre-check Only**. The dialog shows this on every cloud, and hides it for an OCI node replacement.
+1. Optionally, click **Run Pre-check Only** to run the checks without changing any node. (Not available for node replacement on OCI.)
 
 1. Click **Upgrade**.
 
@@ -84,7 +84,7 @@ When finished, you can confirm all nodes in the universe are running correctly i
 
 ## Upgrade an OCI universe
 
-The following applies starting in v2026.2.0.0. OCI Linux upgrades are performed using the following methods, depending on the current image and the target image, in every region where the universe has nodes.
+Starting in v2026.2.0.0, YugabyteDB Anywhere upgrades an OCI universe using one of the following methods. It chooses the method from the current and target images in every region where the universe has nodes.
 
 ### Run an in-place upgrade
 
@@ -138,11 +138,11 @@ The [OCI compartment](../../configure-yugabyte-platform/oci/#cloud-info) where Y
 
 YugabyteDB Anywhere determines whether to perform in-place or node replacement upgrades based on whether the current and target images are OCI Marketplace or Oracle platform images. YugabyteDB Anywhere determines the image type when you add or edit the Linux version. Linux versions saved prior to v2026.2 may not include this information.
 
-If you attempt to perform an upgrade using a Linux version that doesn't include this information, YugabyteDB Anywhere displays a warning and looks the image up in OCI:
+If a Linux version doesn't include this information, the **Upgrade Linux Version** dialog shows a warning. When you click **Upgrade** or **Run Pre-check Only**, YugabyteDB Anywhere looks the image up in OCI before it changes any node:
 
-- _The image is a Marketplace image_. If OCI reports an OCI Marketplace image, or a custom image built from one, YugabyteDB Anywhere saves that result on the Linux version, and stops the task. No node is changed. Choose **Upgrade Linux Version** again to perform a [node replacement](#replace-the-nodes).
+- _The image is a Marketplace image_. If OCI reports an OCI Marketplace image, or a custom image built from one, YugabyteDB Anywhere saves that result on the Linux version and stops the task. No node is changed. Choose **Upgrade Linux Version** again. The dialog now performs a [node replacement](#replace-the-nodes).
 
-- _The image is an Oracle platform image_. If OCI reports an Oracle platform image, or a custom image that isn't built from a Marketplace image, YugabyteDB Anywhere saves that result. Click **Upgrade** to continue the [in-place upgrade](#run-an-in-place-upgrade), or **Run Pre-check Only** to save the result without changing any node.
+- _The image is an Oracle platform image_. If OCI reports an Oracle platform image, or a custom image that isn't built from a Marketplace image, YugabyteDB Anywhere saves that result. After **Upgrade**, the [in-place upgrade](#run-an-in-place-upgrade) continues. After **Run Pre-check Only**, no node is changed.
 
 - _OCI can't identify the image_. YugabyteDB Anywhere can't tell whether the image is a Marketplace image, so it saves nothing and stops the task. No node is changed.
 
