@@ -93,6 +93,12 @@ class DocRowwiseIterator final : public YQLRowwiseIteratorIf {
   void SeekTuple(
       Slice tuple_id, UpdateFilterKey update_filter_key = UpdateFilterKey::kTrue) override;
 
+  // Past the tuple, a fetch would step over the entries the read does not see one at a time, e.g.
+  // ones written after the read time. Without its own upper bound, the iterator seeks as SeekTuple.
+  void SeekSingleTuple(Slice tuple_id) override;
+
+  void ClearTupleBound() override;
+
   // Returns true if tuple was fetched, false otherwise.
   Result<bool> FetchTuple(Slice tuple_id, qlexpr::QLTableRow* row) override;
 
@@ -173,6 +179,14 @@ class DocRowwiseIterator final : public YQLRowwiseIteratorIf {
   Slice shared_key_prefix() const;
   Slice upperbound() const;
 
+  // Exclusive upper bound of the whole scan, as configured by Init: the scan spec bound when it
+  // has one, otherwise the table upper bound.
+  Slice GetInitialUpperBound() const;
+
+  // Limits the following fetches to keys before upper_bound. The limit can only narrow the scan's
+  // own upper bound, and an empty upper_bound restores that bound.
+  void SetUpperBound(Slice upper_bound);
+
   Status InitIterator(
       const BloomFilterOptions& bloom_filter,
       AvoidUselessNextInsteadOfSeek avoid_useless_next_instead_of_seek,
@@ -189,6 +203,9 @@ class DocRowwiseIterator final : public YQLRowwiseIteratorIf {
   Result<bool> FetchNextImpl(TableRow table_row);
 
   void SeekPrevDocKey(Slice key);
+
+  // Returns tuple_id with the cotable id or colocation id of the table, if any, prepended.
+  Slice TupleKey(Slice tuple_id);
 
   void ConfigureForYsql();
   void InitResult();
@@ -267,6 +284,9 @@ class DocRowwiseIterator final : public YQLRowwiseIteratorIf {
   // Key for seeking a YSQL tuple. Used only when the table has a cotable id.
   std::optional<dockv::KeyBytes> tuple_key_;
 
+  dockv::KeyBytes tuple_upper_bound_;
+  bool tuple_bound_set_ = false;
+
   TableType table_type_;
   bool ignore_ttl_ = false;
 
@@ -282,6 +302,9 @@ class DocRowwiseIterator final : public YQLRowwiseIteratorIf {
   size_t obsolete_keys_found_past_cutoff_ = 0;
 
   KeyBuffer prefix_buffer_;
+  // Upper bound set by SetUpperBound, empty otherwise. upperbound_scope_ refers to it while it is
+  // set.
+  KeyBuffer upper_bound_;
   std::optional<IntentAwareIteratorUpperboundScope> upperbound_scope_;
   std::optional<IntentAwareIteratorLowerboundScope> lowerbound_scope_;
 
