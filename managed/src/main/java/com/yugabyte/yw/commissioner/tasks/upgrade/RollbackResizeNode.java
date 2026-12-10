@@ -30,7 +30,6 @@ import java.util.stream.Collectors;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
-import org.yb.client.YBClientApi;
 
 /**
  * Rolls back a failed {@link ResizeNode} by reversing instance type / cgroup / gflags / IOPS /
@@ -119,10 +118,8 @@ public class RollbackResizeNode extends ResizeNode {
    * so an unknown master or tserver refuses the rollback. It is skipped where the forward resize
    * skips it ({@link #isSkipPrechecks}): with {@code skipNodeChecks}, or when only disk IOPS or
    * throughput change, which restarts nothing. The check is not strict, so a server the failed
-   * resize left stopped doesn't fail it, but it does fail with no master leader. A failed resize
-   * can leave masters stopped, such as the only one on RF1, and this rollback is what starts them
-   * again, so the check is also skipped when the masters have no leader or the leader lookup fails,
-   * and unknown servers are then not refused.
+   * resize left stopped doesn't fail it, but it does fail with no master leader, and that refuses
+   * the rollback too.
    */
   @Override
   protected void createPrecheckTasks(Universe universe) {
@@ -134,25 +131,7 @@ public class RollbackResizeNode extends ResizeNode {
         || !confGetter.getConfForScope(universe, UniverseConfKeys.verifyClusterStateBeforeTask)) {
       return;
     }
-    if (hasMasterLeader(universe)) {
-      verifyClustersConsistency();
-    }
-  }
-
-  private boolean hasMasterLeader(Universe universe) {
-    try (YBClientApi client = ybService.getUniverseClient(universe)) {
-      if (client.getLeaderMasterHostAndPort() != null) {
-        return true;
-      }
-      log.info("Skipping the cluster consistency check: the masters have no leader");
-    } catch (Exception e) {
-      log.warn(
-          "Skipping the cluster consistency check: failed to look up the master leader of"
-              + " universe {}",
-          universe.getUniverseUUID(),
-          e);
-    }
-    return false;
+    verifyClustersConsistency();
   }
 
   @Override

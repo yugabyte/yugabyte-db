@@ -1261,9 +1261,9 @@ public class RollbackResizeNodeTest extends UpgradeTaskTest {
   }
 
   @Test
-  public void testRollbackSkipsConsistencyCheckWithNoMasterLeader() throws Exception {
-    // As on RF1, where the only master is left stopped: there is no master leader, which the
-    // consistency check would fail on before this rollback starts the masters again.
+  public void testRollbackConsistencyCheckRefusesWithNoMasterLeader() throws Exception {
+    // As on RF1, where the only master is left stopped: with no master leader, the consistency
+    // check fails and refuses the rollback.
     seedFailedResize(/* changeInstance */ true, /* growVolume */ false, /* changeIops */ false);
     Set<String> stoppedMasters =
         Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getMasters().stream()
@@ -1277,10 +1277,14 @@ public class RollbackResizeNodeTest extends UpgradeTaskTest {
     ResizeNodeParams rollbackParams = createRollbackParams();
     rollbackParams.setRunOnlyPrechecks(true);
     TaskInfo taskInfo = submitRollback(rollbackParams);
-    assertEquals(Success, taskInfo.getTaskState());
-    assertTrue(
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertEquals(
+        Failure,
         taskInfo.getSubTasks().stream()
-            .noneMatch(t -> t.getTaskType() == TaskType.CheckForClusterServers));
+            .filter(t -> t.getTaskType() == TaskType.CheckForClusterServers)
+            .findFirst()
+            .orElseThrow()
+            .getTaskState());
   }
 
   @Test
