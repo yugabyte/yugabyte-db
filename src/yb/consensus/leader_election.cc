@@ -239,7 +239,7 @@ void LeaderElection::CheckForDecision() {
       LOG_WITH_PREFIX(INFO) << "Election decided. Result: candidate "
                 << ((decision == ElectionVote::kGranted) ? "won." : "lost.");
       result_.decision = decision;
-      result_.split_vote = decision == ElectionVote::kDenied && !result_.preelection &&
+      result_.concurrent_election = decision == ElectionVote::kDenied && !result_.preelection &&
                            already_voted_denials_ > 0 && other_denials_ == 0;
     }
     // Check whether to respond. This can happen as a result of either getting

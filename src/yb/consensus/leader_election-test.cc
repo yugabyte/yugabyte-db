@@ -482,7 +482,7 @@ TEST_F(LeaderElectionTest, TestWithDenyVotes) {
   ASSERT_EQ(ElectionVote::kDenied, result_->decision);
   ASSERT_FALSE(result_->higher_term);
   ASSERT_TRUE(result_->message.empty());
-  ASSERT_FALSE(result_->split_vote);
+  ASSERT_FALSE(result_->concurrent_election);
   LOG(INFO) << "Election denied.";
 
   pool_->Wait(); // Wait for the election callbacks to finish before we destroy proxies.
@@ -503,14 +503,14 @@ TEST_F(LeaderElectionTest, TestWithErrorVotes) {
   ASSERT_EQ(ElectionVote::kDenied, result_->decision);
   ASSERT_FALSE(result_->higher_term);
   ASSERT_TRUE(result_->message.empty());
-  ASSERT_FALSE(result_->split_vote);
+  ASSERT_FALSE(result_->concurrent_election);
   LOG(INFO) << "Election denied.";
 
   pool_->Wait(); // Wait for the election callbacks to finish before we destroy proxies.
 }
 
-// Voters that already voted for another candidate in this term mean a split vote.
-TEST_F(LeaderElectionTest, TestSplitVote) {
+// Voters that already voted for another candidate in this term mean a concurrent election.
+TEST_F(LeaderElectionTest, TestConcurrentElection) {
   const ConsensusTerm kElectionTerm = 2;
   auto election = SetUpElectionWithGrantDenyErrorVotes(
       kElectionTerm, /* num_grant= */ 2, /* num_deny= */ 3, /* num_error= */ 0,
@@ -519,13 +519,13 @@ TEST_F(LeaderElectionTest, TestSplitVote) {
 
   latch_.Wait();
   ASSERT_EQ(ElectionVote::kDenied, result_->decision);
-  ASSERT_TRUE(result_->split_vote);
+  ASSERT_TRUE(result_->concurrent_election);
 
   pool_->Wait(); // Wait for the election callbacks to finish before we destroy proxies.
 }
 
-// Any other kind of denial means the loss was not only a split vote.
-TEST_F(LeaderElectionTest, TestSplitVoteWithOtherDenial) {
+// Any other kind of denial means the loss was not only to a concurrent candidate.
+TEST_F(LeaderElectionTest, TestConcurrentElectionWithOtherDenial) {
   const ConsensusTerm kElectionTerm = 2;
   auto election = SetUpElectionWithGrantDenyErrorVotes(
       kElectionTerm, /* num_grant= */ 1, /* num_deny= */ 1, /* num_error= */ 1,
@@ -534,7 +534,7 @@ TEST_F(LeaderElectionTest, TestSplitVoteWithOtherDenial) {
 
   latch_.Wait();
   ASSERT_EQ(ElectionVote::kDenied, result_->decision);
-  ASSERT_FALSE(result_->split_vote);
+  ASSERT_FALSE(result_->concurrent_election);
 
   pool_->Wait(); // Wait for the election callbacks to finish before we destroy proxies.
 }

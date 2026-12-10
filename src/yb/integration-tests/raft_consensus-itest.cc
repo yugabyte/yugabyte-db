@@ -118,7 +118,7 @@ METRIC_DECLARE_entity(server);
 METRIC_DECLARE_entity(tablet);
 METRIC_DECLARE_counter(not_leader_rejections);
 METRIC_DECLARE_gauge_int64(raft_term);
-METRIC_DECLARE_counter(raft_split_vote_elections);
+METRIC_DECLARE_counter(raft_concurrent_election_losses);
 METRIC_DECLARE_counter(log_cache_disk_reads);
 METRIC_DECLARE_gauge_int64(log_cache_num_ops);
 
@@ -387,13 +387,13 @@ class RaftConsensusITest : public TabletServerIntegrationTestBase {
 
   // Starts a cluster whose tservers use the given election timeout jitter, then repeatedly kills
   // the tablet leader under writes and counts the failovers slower than max_failover_time, and the
-  // elections the surviving replicas lost to split votes.
+  // elections the surviving replicas lost to concurrent candidates.
   void CountSlowFailovers(
       double max_jitter_fraction, MonoDelta max_failover_time, int* slow_failovers,
-      int64_t* split_votes);
+      int64_t* concurrent_election_losses);
 
-  // Sum of the split-vote election counters of the given replicas' tservers.
-  Result<int64_t> SumSplitVoteElections(const vector<TServerDetails*>& replicas);
+  // Sum of the concurrent-election-loss counters of the given replicas' tservers.
+  Result<int64_t> SumConcurrentElectionLosses(const vector<TServerDetails*>& replicas);
 
   // Stops the current leader of the configuration, runs leader election and then brings it back.
   // Before stopping the leader this pauses all follower nodes in regular intervals so that
@@ -1899,19 +1899,20 @@ constexpr int kFailoverTestMaxSlowFailovers = 3;
 
 } // namespace
 
-Result<int64_t> RaftConsensusITest::SumSplitVoteElections(
+Result<int64_t> RaftConsensusITest::SumConcurrentElectionLosses(
     const vector<TServerDetails*>& replicas) {
   int64_t sum = 0;
   for (auto* replica : replicas) {
     sum += VERIFY_RESULT(cluster_->tablet_server_by_uuid(replica->uuid())->GetMetric<int64>(
-        &METRIC_ENTITY_server, "yb.tabletserver", &METRIC_raft_split_vote_elections, "value"));
+        &METRIC_ENTITY_server, "yb.tabletserver", &METRIC_raft_concurrent_election_losses,
+        "value"));
   }
   return sum;
 }
 
 void RaftConsensusITest::CountSlowFailovers(
     double max_jitter_fraction, MonoDelta max_failover_time, int* slow_failovers,
-    int64_t* split_votes) {
+    int64_t* concurrent_election_losses) {
   // Successful writes to wait for before each kill.
   constexpr int64_t kMinWrites = 10;
 
@@ -1950,7 +1951,7 @@ void RaftConsensusITest::CountSlowFailovers(
   });
 
   *slow_failovers = 0;
-  *split_votes = 0;
+  *concurrent_election_losses = 0;
   for (int i = 0; i < kFailoverTestIterations; ++i) {
     SCOPED_TRACE(Format("Iteration $0", i));
     TServerDetails* leader;
@@ -1965,7 +1966,7 @@ void RaftConsensusITest::CountSlowFailovers(
       return successful_writes.load(std::memory_order_relaxed) >= writes_before + kMinWrites;
     }, 30s, "Writes in flight before killing the leader"));
 
-    const auto split_votes_before = ASSERT_RESULT(SumSplitVoteElections(followers));
+    const auto losses_before = ASSERT_RESULT(SumConcurrentElectionLosses(followers));
 
     // Shutdown() SIGKILLs the leader right away, so timing from before the call can only
     // overstate the failover.
@@ -1987,7 +1988,8 @@ void RaftConsensusITest::CountSlowFailovers(
       return false;
     }, 60s, "New leader elected", 20ms, 1.0));
     const auto failover_time = MonoTime::Now() - kill_time;
-    *split_votes += ASSERT_RESULT(SumSplitVoteElections(followers)) - split_votes_before;
+    *concurrent_election_losses +=
+        ASSERT_RESULT(SumConcurrentElectionLosses(followers)) - losses_before;
 
     LOG(INFO) << "Iteration " << i << ": failover from " << leader->uuid() << " to "
               << new_leader->uuid() << " took " << failover_time;
@@ -2011,8 +2013,8 @@ void RaftConsensusITest::CountSlowFailovers(
   }
 
   thread_holder.Stop();
-  LOG(INFO) << "Slow failovers: " << *slow_failovers << ", elections lost to split votes: "
-            << *split_votes;
+  LOG(INFO) << "Slow failovers: " << *slow_failovers
+            << ", elections lost to concurrent candidates: " << *concurrent_election_losses;
 }
 
 // Kills the leader of a tablet that is taking writes and checks how long a follower takes to
@@ -2025,9 +2027,9 @@ TEST_F(RaftConsensusITest, FailoverTimeAfterLeaderKill) {
       kFailoverTestMinElectionTimeoutMs + kFailoverTestHeartbeatMs * kMaxJitterFraction +
       kFailoverTestMinElectionTimeoutMs / 2);
   int slow_failovers = 0;
-  int64_t split_votes = 0;
+  int64_t concurrent_election_losses = 0;
   ASSERT_NO_FATALS(CountSlowFailovers(
-      kMaxJitterFraction, max_failover_time, &slow_failovers, &split_votes));
+      kMaxJitterFraction, max_failover_time, &slow_failovers, &concurrent_election_losses));
   ASSERT_LE(slow_failovers, kFailoverTestMaxSlowFailovers)
       << "Failovers slower than " << max_failover_time << " out of " << kFailoverTestIterations;
 }
@@ -2040,13 +2042,13 @@ TEST_F(RaftConsensusITest, FailoverTimeAfterSplitVote) {
       kFailoverTestMinElectionTimeoutMs + kFailoverTestHeartbeatMs +
       kFailoverTestMinElectionTimeoutMs / 2);
   int slow_failovers = 0;
-  int64_t split_votes = 0;
+  int64_t concurrent_election_losses = 0;
   ASSERT_NO_FATALS(CountSlowFailovers(/* max_jitter_fraction= */ 0, max_failover_time,
-                                      &slow_failovers, &split_votes));
+                                      &slow_failovers, &concurrent_election_losses));
   ASSERT_LE(slow_failovers, kFailoverTestMaxSlowFailovers)
       << "Failovers slower than " << max_failover_time << " out of " << kFailoverTestIterations;
   // Otherwise the test didn't exercise the retry.
-  ASSERT_GT(split_votes, 0);
+  ASSERT_GT(concurrent_election_losses, 0);
 }
 
 void RaftConsensusITest::StubbornlyWriteSameRowThread(int replica_idx, const AtomicBool* finish) {

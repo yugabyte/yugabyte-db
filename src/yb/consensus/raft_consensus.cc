@@ -112,17 +112,18 @@ DEFINE_RUNTIME_double(leader_failure_detection_max_jitter_fraction, 0.25,
     "that their votes don't split. Votes can still split when two followers time out within one "
     "network delay of each other, so clusters with high latency between replicas, such as "
     "multi-region ones, should raise this, up to about 1. Each failover then takes on average half "
-    "the maximum delay longer. While leader_election_fast_retry_after_split_vote is on, also the "
-    "minimum delay before a candidate retries an election it lost to a split vote. 0 disables the "
-    "jitter on the failure timeout.");
+    "the maximum delay longer. While leader_election_fast_retry_after_concurrent_election is on, "
+    "also the minimum delay before a candidate retries an election it lost to a concurrent "
+    "candidate. 0 disables the jitter on the failure timeout.");
 TAG_FLAG(leader_failure_detection_max_jitter_fraction, advanced);
 DEFINE_validator(leader_failure_detection_max_jitter_fraction, FLAG_GE_VALUE_VALIDATOR(0.0));
 
-DEFINE_RUNTIME_bool(leader_election_fast_retry_after_split_vote, true,
-    "Whether a candidate that lost an election only to a split vote retries within about a "
-    "heartbeat interval. If false, it waits the regular election backoff, which is at least "
-    "the minimum election timeout.");
-TAG_FLAG(leader_election_fast_retry_after_split_vote, advanced);
+DEFINE_RUNTIME_bool(leader_election_fast_retry_after_concurrent_election, true,
+    "Whether a candidate that lost an election only because the other voters had already voted "
+    "for a concurrent candidate in the same term retries within about a heartbeat interval. If "
+    "false, it waits the regular election backoff, which is at least the minimum election "
+    "timeout.");
+TAG_FLAG(leader_election_fast_retry_after_concurrent_election, advanced);
 
 DEFINE_UNKNOWN_int32(leader_failure_exp_backoff_max_delta_ms, 20 * 1000,
              "Maximum time to sleep in between leader election retries, in addition to the "
@@ -226,12 +227,12 @@ METRIC_DEFINE_counter(tablet, follower_memory_pressure_rejections,
     "Once was number of RPC requests rejected due to "
     "memory pressure while FOLLOWER, now always zero.");
 
-METRIC_DEFINE_counter(server, raft_split_vote_elections,
-    "Raft Elections Lost To Split Votes",
+METRIC_DEFINE_counter(server, raft_concurrent_election_losses,
+    "Raft Elections Lost To Concurrent Candidates",
     yb::MetricUnit::kUnits,
     "Number of leader elections replicas on this server ran and lost only because the other "
-    "voters had already voted for competing candidates in the same term, either because the "
-    "votes split or because one of those candidates won.");
+    "voters had already voted for a concurrent candidate in the same term, whether the votes "
+    "split or that candidate won.");
 
 METRIC_DEFINE_gauge_int64(tablet, raft_term,
                           "Current Raft Consensus Term",
@@ -528,8 +529,8 @@ RaftConsensus::RaftConsensus(
               &METRIC_follower_memory_pressure_rejections)),
       term_metric_(tablet_metric_entity->FindOrCreateMetric<AtomicGauge<int64_t>>(
           &METRIC_raft_term, cmeta->current_term())),
-      split_vote_elections_metric_(
-          ServerCounter(peer_proxy_factory_->messenger(), METRIC_raft_split_vote_elections)),
+      concurrent_election_losses_metric_(
+          ServerCounter(peer_proxy_factory_->messenger(), METRIC_raft_concurrent_election_losses)),
       follower_last_update_time_ms_metric_(
           tablet_metric_entity->FindOrCreateMetric<AtomicMillisLag>(&METRIC_follower_lag_ms)),
       is_raft_leader_metric_(tablet_metric_entity->FindOrCreateMetric<AtomicGauge<int64_t>>(
@@ -3849,19 +3850,20 @@ void RaftConsensus::DoElectionCallback(const LeaderElectionData& data,
     //   finish another one is triggered already.
     // We ignore the status as we don't want to fail if we the timer is
     // disabled.
-    const bool split_vote = result.decision == ElectionVote::kDenied && result.split_vote;
-    if (split_vote && split_vote_elections_metric_) {
-      split_vote_elections_metric_->Increment();
+    const bool lost_concurrent_election =
+        result.decision == ElectionVote::kDenied && result.concurrent_election;
+    if (lost_concurrent_election && concurrent_election_losses_metric_) {
+      concurrent_election_losses_metric_->Increment();
     }
-    // Retry fast only while nobody has won this term. A "split vote" can also be a loss to a winner
-    // whose first update hasn't arrived yet; the retry is then a pre-election that voters deny once
-    // they hear from the winner. Without pre-elections, the retry would raise this replica's term
-    // and depose that winner.
-    if (split_vote && FLAGS_leader_election_fast_retry_after_split_vote &&
+    // Retry fast only while nobody has won this term. The concurrent candidate may have won, with
+    // its first update not here yet; the retry is then a pre-election that voters deny once they
+    // hear from the winner. Without pre-elections, the retry would raise this replica's term and
+    // depose that winner.
+    if (lost_concurrent_election && FLAGS_leader_election_fast_retry_after_concurrent_election &&
         !state_->HasLeaderUnlocked() &&
         state_->GetCurrentTermUnlocked() == result.election_term &&
         PreElectionsEnabled()) {
-      RescheduleFailureDetector(SplitVoteRetryDelay());
+      RescheduleFailureDetector(ConcurrentElectionRetryDelay());
     } else {
       SnoozeFailureDetector(ALLOW_LOGGING, LeaderElectionExpBackoffDeltaUnlocked());
     }
@@ -4108,7 +4110,7 @@ bool RaftConsensus::PreElectionsEnabled() const {
          disable_pre_elections_until_ < CoarseMonoClock::now();
 }
 
-MonoDelta RaftConsensus::SplitVoteRetryDelay() const {
+MonoDelta RaftConsensus::ConcurrentElectionRetryDelay() const {
   // Vote withholding doesn't apply here: the leader has been silent for at least
   // MinimumElectionTimeout(), so a retry needs no more than the time for the competing candidates
   // to finish their own elections. The candidates lost at about the same moment, so the window

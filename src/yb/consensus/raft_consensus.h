@@ -665,10 +665,11 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // heard from the leader at the same moment don't time out together.
   MonoDelta RandomizedElectionTimeout() const;
 
-  // Returns how long a candidate waits before retrying an election it lost to a split vote: at
-  // least leader_failure_detection_max_jitter_fraction heartbeat intervals, randomized over a
-  // window that grows with each failed election, and never more than MinimumElectionTimeout().
-  MonoDelta SplitVoteRetryDelay() const;
+  // Returns how long a candidate waits before retrying an election it lost to a concurrent
+  // candidate: at least leader_failure_detection_max_jitter_fraction heartbeat intervals,
+  // randomized over a window that grows with each failed election, and never more than
+  // MinimumElectionTimeout().
+  MonoDelta ConcurrentElectionRetryDelay() const;
 
   // Whether the next election this replica starts begins with a pre-election.
   bool PreElectionsEnabled() const;
@@ -856,7 +857,7 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
 
   scoped_refptr<Counter> deprecated_follower_memory_pressure_rejections_;
   scoped_refptr<AtomicGauge<int64_t>> term_metric_;
-  scoped_refptr<Counter> split_vote_elections_metric_;
+  scoped_refptr<Counter> concurrent_election_losses_metric_;
   scoped_refptr<AtomicMillisLag> follower_last_update_time_ms_metric_;
   scoped_refptr<AtomicGauge<int64_t>> is_raft_leader_metric_;
   std::shared_ptr<MemTracker> parent_mem_tracker_;
