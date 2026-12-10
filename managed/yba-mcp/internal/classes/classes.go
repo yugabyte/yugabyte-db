@@ -38,18 +38,138 @@ var ReservedFlags = map[string]bool{
 	"disable-color": true, "wait": true, "timeout": true, "force": true,
 }
 
-// fileFlagRE matches a flag that names a file or directory. On a read it could make the CLI
-// read or write a file on the user's machine, so it needs a review.
+// fileFlagRE matches a flag name that names a file or directory.
 var fileFlagRE = regexp.MustCompile(`(^|-)(path|paths|file|files|dir|directory)(-|$)`)
 
-// ReviewedFileFlags lists the "<command> --<flag>" file flags that a reviewer allowed on a
-// read. It is empty: no read command has one today.
-var ReviewedFileFlags = map[string]bool{}
+// fileFlagNames are file flags whose names fileFlagRE does not match.
+var fileFlagNames = map[string]bool{"credentials": true, "config-template": true}
 
-// UnreviewedFileFlag reports whether flag is a file flag that is not reviewed for command
-// key.
-func UnreviewedFileFlag(key, flag string) bool {
-	return fileFlagRE.MatchString(flag) && !ReviewedFileFlags[key+" --"+flag]
+// helpFileRE finds flag help that says the value is, or holds, a file path, such as the
+// config-file-path field of a key=value flag.
+var helpFileRE = regexp.MustCompile(`(?i)file ?paths?\b|\bpath to\b|path-for|-file-path=`)
+
+// IsFileFlag reports whether a flag names a file or directory, by its name or its help. Such a
+// flag could make the CLI read or write a file on the user's machine, so it needs a review.
+func IsFileFlag(name, help string) bool {
+	return fileFlagRE.MatchString(name) || fileFlagNames[name] || helpFileRE.MatchString(help)
+}
+
+// reviewedFileFlags maps the reviewer's reason to each "<command> --<flag>" that names a
+// file, or whose value holds a file path.
+var reviewedFileFlags = map[string][]string{
+	"reads a local file and sends its content to YBA": {
+		"ear aws create --cmk-policy-file-path",
+		"ear gcp create --credentials-file-path",
+		"ear gcp update --credentials-file-path",
+		"ear oci create --private-key-file-path",
+		"ear oci update --private-key-file-path",
+		"eit custom-ca create --root-cert-file-path",
+		"eit k8s-cert-manager create --root-cert-file-path",
+		"eit self-signed create --key-file-path",
+		"eit self-signed create --root-cert-file-path",
+		"oidc configure --provider-configuration-file-path",
+		"provider aws create --custom-ssh-keypair-file-path",
+		"provider azure create --custom-ssh-keypair-file-path",
+		"provider gcp create --credentials",
+		"provider gcp create --custom-ssh-keypair-file-path",
+		"provider gcp update --credentials",
+		"provider kubernetes create --kubeconfig-file",
+		"provider kubernetes create --pull-secret-file",
+		"provider kubernetes update --kubeconfig-file",
+		"provider kubernetes update --pull-secret-file",
+		"provider oci create --custom-ssh-keypair-file-path",
+		"provider oci create --private-key-file-path",
+		"provider oci update --private-key-file-path",
+		"provider onprem create --ssh-keypair-file-path",
+		"storage-config gcs create --credentials-file-path",
+		"storage-config gcs update --credentials-file-path",
+		"telemetry-provider gcpcloudmonitoring create --credentials-file-path",
+		"universe create --config-template",
+		"universe create --kubernetes-az-overrides-file-path",
+		"universe create --kubernetes-universe-overrides-file-path",
+		"universe support-bundle create --prom-queries-file-path",
+		"universe support-bundlev2 create --manifest-file",
+		"universe upgrade export-telemetry-configs set --telemetry-config-file-path",
+		"universe upgrade gflags set --specific-gflags-file-path",
+		"yb-db-version artifact-create upload --file",
+	},
+	"a Vault mount path, not a file": {
+		"ear hashicorp-vault create --mount-path",
+		"eit hashicorp-vault create --mount-path",
+	},
+	"a path on the DB nodes, not on this machine": {
+		"eit custom-ca create --client-cert-file-path-on-node",
+		"eit custom-ca create --client-key-file-path-on-node",
+		"eit custom-ca create --node-cert-file-path-on-node",
+		"eit custom-ca create --node-key-file-path-on-node",
+		"eit custom-ca create --root-ca-file-path-on-node",
+		"provider onprem create --yb-home-dir",
+		"provider onprem update --yb-home-dir",
+		"universe file-collection create --directory-paths",
+		"universe file-collection create --file-paths",
+	},
+	"a backup name on the HA leader, not a local file": {
+		"ha instance promote-instance --backup-file",
+	},
+	"its config-file-path and overrides-file-path fields read local files": {
+		"provider kubernetes create --region",
+		"provider kubernetes create --zone",
+		"provider kubernetes update --add-region",
+		"provider kubernetes update --add-zone",
+		"provider kubernetes update --edit-region",
+		"provider kubernetes update --edit-zone",
+	},
+	"the key itself, not a path": {
+		"provider onprem create --ssh-keypair-file-contents",
+	},
+	"an object name prefix in the bucket": {
+		"telemetry-provider s3 create --directory-prefix",
+		"telemetry-provider s3 create --file-prefix",
+	},
+	"an S3 addressing option, not a path": {
+		"telemetry-provider s3 create --force-path-style",
+	},
+	"reads the local spec file or directory from universe detach and sends it to YBA": {
+		"universe attach --path",
+	},
+	"a size, not a path": {
+		"universe file-collection create --max-file-size-bytes",
+		"universe support-bundle create --max-core-file-size",
+	},
+	"a YBA artifact ID, not a path": {
+		"yb-db-version architecture add --file-id",
+		"yb-db-version create --file-id",
+	},
+}
+
+// reviewed maps each reviewed "<command> --<flag>" to its reason. duplicateFileFlags lists the
+// keys that reviewedFileFlags has under more than one reason; a test fails on them.
+var reviewed, duplicateFileFlags = func() (map[string]string, []string) {
+	m, dup := map[string]string{}, []string(nil)
+	for why, keys := range reviewedFileFlags {
+		for _, k := range keys {
+			if _, ok := m[k]; ok {
+				dup = append(dup, k)
+			}
+			m[k] = why
+		}
+	}
+	return m, dup
+}()
+
+// FileFlagReason returns the reviewer's reason for the file flag key ("<command> --<flag>").
+// TestEveryLeafHasAClass fails on a file flag of a read or write that has no reason. When
+// yba_run_write is added, its confirmation must show the values of these flags.
+func FileFlagReason(key string) (string, bool) {
+	why, ok := reviewed[key]
+	return why, ok
+}
+
+// UnreviewedFileFlag reports whether a flag of command key, with the given help, is a file
+// flag that is not reviewed.
+func UnreviewedFileFlag(key, name, help string) bool {
+	_, ok := reviewed[key+" --"+name]
+	return IsFileFlag(name, help) && !ok
 }
 
 //go:embed classes.yaml

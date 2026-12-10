@@ -3,6 +3,8 @@
 #   write:  changes YBA state. No tool runs it until yba_run_write exists.
 #   denied: no tool runs it. The comment gives the reason.
 # A leaf with no entry here is denied, and TestEveryLeafHasAClass fails. Review every new entry.
+# A file flag of a read or write must also be in reviewedFileFlags in classes.go. A read runs
+# with no confirmation, so a read whose file flag would read a local file stays denied.
 # Excluded commands (auth, login, completion, ...) are in classes.go, not here.
 
 # Reads that stop after each page and prompt "List more entries". The server adds --force, which
@@ -327,7 +329,7 @@ commands:
   telemetry-provider splunk describe: read
   telemetry-provider splunk list: read
   telemetry-provider types: read
-  universe attach: denied  # reads a local file (--path)
+  universe attach: write
   universe create: write
   universe create-read-replica: write
   universe delete: write
@@ -370,7 +372,7 @@ commands:
   universe support-bundlev2 create: write
   universe support-bundlev2 delete: write
   universe support-bundlev2 download: denied  # writes a file at a model path
-  universe support-bundlev2 estimate: denied  # reads a local file (--manifest-file)
+  universe support-bundlev2 estimate: denied  # a read with a local file (--manifest-file)
   universe support-bundlev2 list: read
   universe table describe: read
   universe table list: read

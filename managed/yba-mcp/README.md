@@ -28,10 +28,13 @@ chmod 600 ~/.yba-cli/prod/.yba-cli.yaml
 - `internal/classes/classes.yaml` gives the reviewed class of every CLI command: read, write
   or denied. A command with no class is denied. Commands that run code on DB nodes, print
   secrets, or write files to the user's disk are denied.
-- A leaf flag on a read that names a file or directory (`--path`, `--*-file`, `--*-dir` and
-  similar) fails `make test` unless it is in `ReviewedFileFlags` in
-  `internal/classes/classes.go`. The root flags (`--config`, `--directory`, `--ca-cert`, ...)
-  are in `ReservedFlags`: only the server sets them.
+- A flag of a read or write that names a file or directory (`--path`, `--*-file`, `--*-dir`,
+  `--credentials` and similar), or whose help shows a file path in its value, fails
+  `make test` unless it is in `reviewedFileFlags` in `internal/classes/classes.go`, with a
+  reason. Many day-0 creates read a local file (an SSH key, a GCP credentials file) and send
+  it to YBA. When `yba_run_write` is added, its confirmation must show these values. The
+  root flags (`--config`, `--directory`, `--ca-cert`, ...) are in `ReservedFlags`: only the
+  server sets them.
 
 ## Build
 
@@ -41,6 +44,6 @@ make package   # yba_mcp-<version>-<os>-<arch>.tar.gz with yba-mcp, yba, and thi
 ```
 
 In `make test`, a new CLI command fails `TestEveryLeafHasAClass` until it has a class in
-`classes.yaml`, and so does a new file flag on a read until it is reviewed. A plain `go test`
-with no manifest skips this test. The scan fails when a CLI run fails, so that no command
+`classes.yaml`, and so does a new file flag on a read or write until it is reviewed. A plain
+`go test` with no manifest skips this test. The scan fails when a CLI run fails, so that no command
 is left out of the manifest.

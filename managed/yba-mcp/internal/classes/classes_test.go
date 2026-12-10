@@ -19,7 +19,7 @@ func TestEveryLeafHasAClass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	seen := map[string]bool{}
+	seen, flagSeen := map[string]bool{}, map[string]bool{}
 	for _, preview := range []bool{false, true} {
 		m, err := manifest.Embedded(preview)
 		if err != nil {
@@ -37,13 +37,16 @@ func TestEveryLeafHasAClass(t *testing.T) {
 			if _, ok := f.Commands[k]; !ok {
 				t.Errorf("leaf %q has no class in classes.yaml", k)
 			}
-			if f.Commands[k] != Read {
+			if f.Commands[k] != Read && f.Commands[k] != Write {
 				continue
 			}
 			for _, fl := range c.Flags {
-				if UnreviewedFileFlag(k, fl.Name) {
-					t.Errorf("read %q has the file flag --%s; review it and add it to "+
-						"ReviewedFileFlags, or make the command denied", k, fl.Name)
+				key := k + " --" + fl.Name
+				flagSeen[key] = true
+				if UnreviewedFileFlag(k, fl.Name, fl.Description) {
+					t.Errorf("%s %q has the file flag --%s; review it and add it to "+
+						"reviewedFileFlags, or make the command denied", f.Commands[k], k,
+						fl.Name)
 				}
 			}
 		}
@@ -57,6 +60,19 @@ func TestEveryLeafHasAClass(t *testing.T) {
 	sort.Strings(stale)
 	for _, k := range stale {
 		t.Errorf("classes.yaml has %q, which is not a leaf of the bundled CLI", k)
+	}
+	var staleFlags []string
+	for k := range reviewed {
+		if !flagSeen[k] {
+			staleFlags = append(staleFlags, k)
+		}
+	}
+	sort.Strings(staleFlags)
+	for _, k := range staleFlags {
+		t.Errorf("reviewedFileFlags has %q, which is not a flag of a read or write", k)
+	}
+	for _, k := range duplicateFileFlags {
+		t.Errorf("reviewedFileFlags has %q under more than one reason", k)
 	}
 }
 
@@ -100,19 +116,25 @@ func TestParseRejectsBadClass(t *testing.T) {
 
 func TestFileFlags(t *testing.T) {
 	for _, fl := range []string{"path", "manifest-file", "ssh-keypair-file-path", "directory",
-		"output-dir"} {
-		if !UnreviewedFileFlag("x list", fl) {
+		"output-dir", "credentials", "config-template"} {
+		if !UnreviewedFileFlag("x list", fl, "") {
 			t.Errorf("--%s is not a file flag", fl)
 		}
 	}
 	for _, fl := range []string{"name", "cert-type", "profile", "filter", "direction"} {
-		if UnreviewedFileFlag("x list", fl) {
+		if UnreviewedFileFlag("x list", fl, "") {
 			t.Errorf("--%s is a file flag", fl)
 		}
 	}
-	ReviewedFileFlags["x list --path"] = true
-	defer delete(ReviewedFileFlags, "x list --path")
-	if UnreviewedFileFlag("x list", "path") {
+	reviewed["x list --path"] = "test"
+	defer delete(reviewed, "x list --path")
+	if UnreviewedFileFlag("x list", "path", "") {
 		t.Error("a reviewed file flag is refused")
+	}
+	if !IsFileFlag("zone", "a=1::config-file-path=<path-for-the-config-file>") {
+		t.Error("a file path in a key=value field is not found")
+	}
+	if IsFileFlag("num-volumes", "Number of volumes to be mounted at the default path.") {
+		t.Error("help with no file path is found")
 	}
 }
