@@ -105,9 +105,10 @@ You can configure automatic node agent installation using the following [Runtime
 
 - `yb.node_agent.enabler.run_installer`: Turn automatic node agent installation on or off. Global parameter.
 - `yb.node_agent.enabler.reinstall_cooldown`: If installation fails on a node, YugabyteDB Anywhere tries again after this period expires (default is 24 hours).
-- `yb.node_agent.client.enabled`: Set to false for a provider to prevent automatic installation. Provider parameter.
 
 Note that only a Super Admin user can modify Global configuration settings.
+
+If you previously set the `yb.node_agent.client.enabled` provider runtime configuration to false for any provider (to prevent automatic node agent installation), remove that override (reset it to the default) before you upgrade. The upgrade precheck fails if any provider has this key set to false.
 
 </details>
 

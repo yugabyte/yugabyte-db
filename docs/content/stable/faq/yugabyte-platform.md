@@ -186,17 +186,26 @@ A node agent does the following when the preflight check command is run:
 
 ### How do I disable node agent?
 
-You can disable node agents of a provider's universes any time by setting the `yb.node_agent.client.enabled` [Provider Runtime Configuration](../../yugabyte-platform/administer-yugabyte-platform/manage-runtime-config/) for the provider to false.
+In YugabyteDB Anywhere v2026.1.1.0 and later, you can't disable node agent. YugabyteDB Anywhere requires node agent on all universe nodes it manages (except universes deployed on Kubernetes), and uses node agent rather than SSH to communicate with those nodes.
 
-This disables all node agents for universes created using the provider, and YugabyteDB Anywhere falls back to using SSH to communicate with universe nodes, using credentials provided during provider creation.
-
-Note that in future versions of YugabyteDB Anywhere, node agent must be enabled on all nodes managed by YugabyteDB Anywhere in order to upgrade YugabyteDB Anywhere.
+The `yb.node_agent.client.enabled` provider runtime configuration, which was previously used to disable node agents for a provider, is no longer available.
 
 ### How do I change the node agent default port of 9070?
 
-Use the `yb.node_agent.server.port` [Provider Runtime Configuration](../../yugabyte-platform/administer-yugabyte-platform/manage-runtime-config/).
+Set the `yb.node_agent.server.port` [Global Runtime Configuration](../../yugabyte-platform/administer-yugabyte-platform/manage-runtime-config/) to the new port (for example, 9071). This setting is global only; setting it for a provider has no effect. Only a Super Admin user can modify global runtime configuration settings.
 
-The change is reflected only on newly created node agents.
+The new port applies only to node agents that are installed or reinstalled after you make the change. Existing node agents continue to use the port they were installed with until you reinstall them.
+
+`yb.node_agent.server.port` is an internal configuration key, and is not displayed on the **Runtime Configuration** page by default. To display it, set the `yb.runtime_conf_ui.tag_filter` global runtime configuration to include internal keys using the YugabyteDB Anywhere API. For example:
+
+```sh
+curl --request PUT 'https://<yba-address>/api/v1/customers/<customer-uuid>/runtime_config/00000000-0000-0000-0000-000000000000/key/yb.runtime_conf_ui.tag_filter' \
+  --header 'X-AUTH-YW-API-TOKEN: <api-token>' \
+  --header 'Content-Type: text/plain' \
+  --data-raw '["PUBLIC", "INTERNAL"]'
+```
+
+Alternatively, you can set `yb.node_agent.server.port` directly using the same API, replacing `yb.runtime_conf_ui.tag_filter` with `yb.node_agent.server.port` in the URL and passing the port number (for example, `9071`) as the data.
 
 <!--
 ### Is it okay to manually edit the configuration file for node agent?
