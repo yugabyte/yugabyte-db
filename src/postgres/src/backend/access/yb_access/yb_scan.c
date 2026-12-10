@@ -1847,8 +1847,11 @@ YbBindRowComparisonKeys(YbScanDesc ybScan, YbScanPlan scan_plan,
 
 			if (is_column_specified)
 			{
-				int			att_idx = YBAttnumToBmsIndex(((TableScanDesc) ybScan)->rs_rd,
-														 subkeys[subkey_index]->sk_attno);
+				/* passing attnum here not sk_attno */
+				AttrNumber	attnum =
+					scan_plan->bind_key_attnums[skey_index + 1 + subkey_index];
+				int			att_idx = YBAttnumToBmsIndex(scan_plan->target_relation,
+														 attnum);
 
 				/* Set the first column in this RC to not null. */
 				is_not_null[att_idx] |= subkey_index == 0;
