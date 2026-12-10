@@ -25,6 +25,10 @@ message ChangeEncryptionInfoRequestPB {
   optional string key_path = 2;
   optional string version_id = 3;
   optional bool in_memory = 4;
+  // Fail instead of only logging a warning when the new universe key is shorter than the data keys
+  // of the universe's algorithm. Older clients, such as YBA releases that generate 32-byte keys,
+  // leave it unset; encryption_reject_short_universe_key rejects such keys for every caller.
+  optional bool reject_short_universe_key = 5;
 }
 
 message ChangeEncryptionInfoResponsePB {

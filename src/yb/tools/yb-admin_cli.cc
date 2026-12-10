@@ -2243,13 +2243,27 @@ Status set_preferred_zones_action(
   return Status::OK();
 }
 
-const auto rotate_universe_key_args = "<key_path>";
+// Parses the optional allow_short_key argument after the key of a rotation command.
+Result<AllowShortUniverseKey> ParseAllowShortUniverseKey(
+    const ClusterAdminCli::CLIArguments& args) {
+  if (args.size() == 1) {
+    return AllowShortUniverseKey::kFalse;
+  }
+  if (args.size() == 2 && boost::iequals(args[1], "allow_short_key")) {
+    return AllowShortUniverseKey::kTrue;
+  }
+  return ClusterAdminCli::kInvalidArguments;
+}
+
+const auto rotate_universe_key_args = "<key_path> [allow_short_key]";
 Status rotate_universe_key_action(
     const ClusterAdminCli::CLIArguments& args, ClusterAdminClient* client) {
-  if (args.size() < 1) {
+  if (args.empty()) {
     return ClusterAdminCli::kInvalidArguments;
   }
-  RETURN_NOT_OK_PREPEND(client->RotateUniverseKey(args[0]), "Unable to rotate universe key.");
+  const auto allow_short_key = VERIFY_RESULT(ParseAllowShortUniverseKey(args));
+  RETURN_NOT_OK_PREPEND(
+      client->RotateUniverseKey(args[0], allow_short_key), "Unable to rotate universe key.");
   return Status::OK();
 }
 
@@ -2296,16 +2310,16 @@ Status all_masters_have_universe_key_in_memory_action(
   return Status::OK();
 }
 
-const auto rotate_universe_key_in_memory_args = "<key_id>";
+const auto rotate_universe_key_in_memory_args = "<key_id> [allow_short_key]";
 Status rotate_universe_key_in_memory_action(
     const ClusterAdminCli::CLIArguments& args, ClusterAdminClient* client) {
-  if (args.size() != 1) {
+  if (args.empty()) {
     return ClusterAdminCli::kInvalidArguments;
   }
-  string key_id = args[0];
-
+  const auto allow_short_key = VERIFY_RESULT(ParseAllowShortUniverseKey(args));
   RETURN_NOT_OK_PREPEND(
-      client->RotateUniverseKeyInMemory(key_id), "Unable rotate universe key in memory.");
+      client->RotateUniverseKeyInMemory(args[0], allow_short_key),
+      "Unable rotate universe key in memory.");
   return Status::OK();
 }
 

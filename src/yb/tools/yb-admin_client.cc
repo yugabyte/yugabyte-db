@@ -4090,14 +4090,17 @@ Status ClusterAdminClient::SetPreferredZones(const std::vector<string>& preferre
   return Status::OK();
 }
 
-Status ClusterAdminClient::RotateUniverseKey(const std::string& key_path) {
-  return SendEncryptionRequest(key_path, true);
+Status ClusterAdminClient::RotateUniverseKey(
+    const std::string& key_path, AllowShortUniverseKey allow_short_key) {
+  return SendEncryptionRequest(key_path, true, allow_short_key);
 }
 
-Status ClusterAdminClient::DisableEncryption() { return SendEncryptionRequest("", false); }
+Status ClusterAdminClient::DisableEncryption() {
+  return SendEncryptionRequest("", false, AllowShortUniverseKey::kTrue);
+}
 
 Status ClusterAdminClient::SendEncryptionRequest(
-    const std::string& key_path, bool enable_encryption) {
+    const std::string& key_path, bool enable_encryption, AllowShortUniverseKey allow_short_key) {
   RETURN_NOT_OK_PREPEND(WaitUntilMasterLeaderReady(), "Wait for master leader failed!");
   rpc::RpcController rpc;
   rpc.set_timeout(timeout_);
@@ -4106,6 +4109,7 @@ Status ClusterAdminClient::SendEncryptionRequest(
   master::ChangeEncryptionInfoRequestPB encryption_info_req;
   master::ChangeEncryptionInfoResponsePB encryption_info_resp;
   encryption_info_req.set_encryption_enabled(enable_encryption);
+  encryption_info_req.set_reject_short_universe_key(!allow_short_key);
   if (key_path != "") {
     encryption_info_req.set_key_path(key_path);
   }
@@ -4193,7 +4197,8 @@ Status ClusterAdminClient::AllMastersHaveUniverseKeyInMemory(const std::string& 
   return Status::OK();
 }
 
-Status ClusterAdminClient::RotateUniverseKeyInMemory(const std::string& key_id) {
+Status ClusterAdminClient::RotateUniverseKeyInMemory(
+    const std::string& key_id, AllowShortUniverseKey allow_short_key) {
   RETURN_NOT_OK_PREPEND(WaitUntilMasterLeaderReady(), "Wait for master leader failed!");
   rpc::RpcController rpc;
   rpc.set_timeout(timeout_);
@@ -4203,6 +4208,7 @@ Status ClusterAdminClient::RotateUniverseKeyInMemory(const std::string& key_id) 
   req.set_encryption_enabled(true);
   req.set_in_memory(true);
   req.set_version_id(key_id);
+  req.set_reject_short_universe_key(!allow_short_key);
   RETURN_NOT_OK_PREPEND(
       master_encryption_proxy_->ChangeEncryptionInfo(req, &resp, &rpc),
       "MasterServiceImpl::ChangeEncryptionInfo call fails.");

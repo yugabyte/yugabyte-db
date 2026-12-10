@@ -112,9 +112,10 @@ Status EncryptionManager::ChangeEncryptionInfo(const ChangeEncryptionInfoRequest
         : to_string(boost::uuids::random_generator()());
   }
 
-  RETURN_NOT_OK(RotateUniverseKey(Slice(old_universe_key), Slice(new_universe_key),
-                                              new_key_version_id, req->encryption_enabled(),
-                                              encryption_info));
+  RETURN_NOT_OK(RotateUniverseKey(
+      Slice(old_universe_key), Slice(new_universe_key), new_key_version_id,
+      req->encryption_enabled(), RejectShortUniverseKey(req->reject_short_universe_key()),
+      encryption_info));
 
   if (req->has_key_path()) {
     encryption_info->set_key_path(req->key_path());
