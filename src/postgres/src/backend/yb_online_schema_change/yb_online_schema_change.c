@@ -395,11 +395,13 @@ FinishOnlineSchemaChange(YbOscStepArgs *args)
 
 	/*
 	 * Nothing blocks DDL on either table while the job runs, so check again
-	 * before the swap: the key witness may be a secondary unique index, which
-	 * unlike a YB primary key can be dropped, and a foreign key may have been
-	 * added to the source.
+	 * before the swap.  The key witness may be a secondary unique index,
+	 * which unlike a YB primary key can be dropped; then another index may be
+	 * the witness now, so check the transform's body against it again, not
+	 * only that a witness exists.  A foreign key may have been added to the
+	 * source.
 	 */
-	YbOscGetKeyWitnessAttnums(srcRel, dstRel);
+	YbOscCheckTransformBody(job.transform_fn_oid, srcRel, dstRel);
 
 	YbOscEnsureSrcNoForeignKeys(srcRel);
 

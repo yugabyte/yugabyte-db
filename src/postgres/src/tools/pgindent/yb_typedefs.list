@@ -33,6 +33,7 @@ YBUpdateOptimizationOptions
 YbAddTupleToOuterBatchFn_t
 YbAdditionalNegCacheIds
 YbAnalyzeRelEnd_hook_type
+YbArgRefContext
 YbAsh
 YbAshQueryPlanPairStack
 YbAshTrackNestedQueries
@@ -161,9 +162,11 @@ YbOptSplit
 YbOptionalReadPointHandle
 YbOscJob
 YbOscReplayState
+YbOscSingleReturnExprFn
 YbOscStepArgs
 YbOscTargetOrder
 YbOscTransform
+YbOscTransformCheck
 YbOscTriggerSpec
 YbPFetchTable
 YbPFetchTableInfo
