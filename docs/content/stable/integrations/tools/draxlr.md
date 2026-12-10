@@ -40,7 +40,7 @@ To connect Draxlr to a YugabyteDB cluster:
 
 1. On the **Add Database** page, click **Connect Database**.
 1. Under **Select Data Source**, select **YugabyteDB**.
-1. Under **Database Credentials**, enter a **Connection Name**, and fill in **Host**, **Port**, **User**, **Password**, and **Database** using the [connection parameters](../#connection-parameters). Use port 5433 for YSQL, not the PostgreSQL default of 5432.
+1. Under **Database Credentials**, enter a **Connection Name**, and fill in **Host**, **Port**, **User**, **Password**, and **Database** using the [connection parameters](../#connection-parameters). Use port 5433 for YSQL, not the PostgreSQL default of 5432. Draxlr connects over TLS automatically and doesn't need the cluster CA certificate, so there is no SSL mode or certificate to set.
 1. To connect through a bastion host, turn on **Connect with SSH** and enter the SSH host, port, user, and key file.
 1. Click **Next**. Draxlr tests the connection.
 1. Under **Select Schemas**, choose the schemas to use and click **Next**.
