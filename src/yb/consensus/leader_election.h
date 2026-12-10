@@ -131,10 +131,9 @@ struct ElectionResult {
   // At least one voter had a higher term than the candidate.
   std::optional<ConsensusTerm> higher_term;
 
-  // A real (not pre-) election was lost only because voters had already voted for another
-  // candidate in this term; the rest of the denials, if any, are RPC failures such as a dead
-  // former leader. Usually the votes split between candidates, but with 5 or more voters the
-  // other candidate may have won.
+  // A real (not pre-) election was lost only to other candidates' votes in the same term,
+  // possibly because one of them won; the rest of the denials, if any, are RPC failures such as a
+  // dead former leader. The candidate can't tell a split from a loss to a winner.
   bool split_vote = false;
 
   // Human-readable explanation of the vote result, if any.

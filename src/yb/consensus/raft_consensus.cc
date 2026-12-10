@@ -230,7 +230,8 @@ METRIC_DEFINE_counter(server, raft_split_vote_elections,
     "Raft Elections Lost To Split Votes",
     yb::MetricUnit::kUnits,
     "Number of leader elections replicas on this server ran and lost only because the other "
-    "voters had already voted for competing candidates in the same term.");
+    "voters had already voted for competing candidates in the same term, either because the "
+    "votes split or because one of those candidates won.");
 
 METRIC_DEFINE_gauge_int64(tablet, raft_term,
                           "Current Raft Consensus Term",
@@ -3852,10 +3853,10 @@ void RaftConsensus::DoElectionCallback(const LeaderElectionData& data,
     if (split_vote && split_vote_elections_metric_) {
       split_vote_elections_metric_->Increment();
     }
-    // Retry fast only while nobody has won this term. With 5+ voters a "split vote" can also be a
-    // loss to a winner whose first update hasn't arrived yet; the retry is then a pre-election that
-    // voters deny once they hear from the winner. Without pre-elections, the retry would raise this
-    // replica's term and depose that winner.
+    // Retry fast only while nobody has won this term. A "split vote" can also be a loss to a winner
+    // whose first update hasn't arrived yet; the retry is then a pre-election that voters deny once
+    // they hear from the winner. Without pre-elections, the retry would raise this replica's term
+    // and depose that winner.
     if (split_vote && FLAGS_leader_election_fast_retry_after_split_vote &&
         !state_->HasLeaderUnlocked() &&
         state_->GetCurrentTermUnlocked() == result.election_term &&
