@@ -136,6 +136,8 @@ using AddTableListener = std::function<Status(const TableInfo&)>;
 YB_STRONGLY_TYPED_BOOL(AllowBootstrappingState);
 YB_STRONGLY_TYPED_BOOL(ResetSplit);
 
+class ActiveCompactionToken;
+
 struct ManualCompactionOptions {
   rocksdb::CompactionReason compaction_reason = rocksdb::CompactionReason::kUnknown;
   StdStatusCallback compaction_completion_callback;
@@ -1177,6 +1179,10 @@ class Tablet : public AbstractTablet,
   // previously by this tablet.
   void TriggerPostSplitCompactionIfNeeded();
 
+  // Triggers a compaction of the regular DB if it has files behind a hybrid time filter, which a
+  // restore or a clone leaves.
+  void TriggerHybridTimeFilterCompactionIfNeeded();
+
   // Triggers a manual compaction on this tablet (e.g. post tablet split, scheduled).
   // It is an error to call this function if it was called previously
   // and that compaction has not yet finished.
@@ -1569,6 +1575,21 @@ class Tablet : public AbstractTablet,
   // data still present, or with a vector index post-split compaction still required.
   bool NeedPostSplitCompaction();
 
+  bool HybridTimeFilterCompactionAllowed();
+  bool NeedHybridTimeFilterCompaction();
+  void SubmitHybridTimeFilterCompactionUnlocked() REQUIRES(full_compaction_token_mutex_);
+
+  // Requires a scoped RW operation and a regular DB.
+  std::vector<std::string> HybridTimeFilteredFiles();
+
+  Status CompactHybridTimeFilteredFiles();
+
+  // Releases the full compaction slot at the end of a full compaction task, and submits the
+  // compaction of the hybrid time filtered files if a trigger was turned away meanwhile. The
+  // analysis does not follow the try_lock loop that acquires full_compaction_token_mutex_.
+  void FinishFullCompaction(std::shared_ptr<ActiveCompactionToken> token)
+      NO_THREAD_SAFETY_ANALYSIS;
+
   // Split child whose RocksDB parent data has not been compacted away yet. The RocksDB half of
   // NeedPostSplitCompaction(); the tier migration pass waits on this alone.
   bool HasUncompactedRocksDbParentData() const;
@@ -1917,6 +1938,9 @@ class Tablet : public AbstractTablet,
       GUARDED_BY(full_compaction_token_mutex_);
 
   std::atomic<size_t> num_active_full_compactions_ GUARDED_BY(full_compaction_token_mutex_) = 0;
+  bool hybrid_time_filter_compaction_pending_ GUARDED_BY(full_compaction_token_mutex_) = false;
+  // Set while the compaction of the hybrid time filtered files waits for a running compaction.
+  std::atomic<bool> hybrid_time_filter_compaction_retry_{false};
 
   // Pointer to shared thread pool in TsTabletManager. Managed by the FullCompactionManager.
   ThreadPool* full_compaction_pool_ = nullptr;

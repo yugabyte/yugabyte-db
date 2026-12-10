@@ -26,6 +26,7 @@
 
 #include "yb/rocksdb/db.h"
 #include "yb/rocksdb/env.h"
+#include "yb/rocksdb/listener.h"
 #include "yb/rocksdb/util/testharness.h"
 #include "yb/rocksdb/util/testutil.h"
 
@@ -139,6 +140,56 @@ TEST_F(CompactFilesTest, CapturingPendingFiles) {
   s = DB::Open(options, db_name_, &db);
   ASSERT_TRUE(s.ok());
   assert(db);
+  delete db;
+}
+
+namespace {
+
+class CompactionCompletedCollector : public EventListener {
+ public:
+  void OnCompactionCompleted(DB* db, const CompactionJobInfo& info) override {
+    std::lock_guard lock(mutex_);
+    infos_.push_back(info);
+  }
+
+  std::vector<CompactionJobInfo> GetInfos() {
+    std::lock_guard lock(mutex_);
+    return infos_;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::vector<CompactionJobInfo> infos_;
+};
+
+} // namespace
+
+TEST_F(CompactFilesTest, NotifiesListeners) {
+  Options options;
+  options.create_if_missing = true;
+  // Disable RocksDB background compaction.
+  options.compaction_style = kCompactionStyleNone;
+  auto* flushed = new test::FlushedFileCollector();
+  options.listeners.emplace_back(flushed);
+  auto compacted = std::make_shared<CompactionCompletedCollector>();
+  options.listeners.push_back(compacted);
+
+  DB* db = nullptr;
+  ASSERT_OK(DestroyDB(db_name_, options));
+  ASSERT_OK(DB::Open(options, db_name_, &db));
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), "key" + ToString(i), "value"));
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  auto l0_files = flushed->GetFlushedFiles();
+  ASSERT_EQ(l0_files.size(), 3);
+
+  ASSERT_OK(db->CompactFiles(CompactionOptions(), l0_files, 1));
+  auto infos = compacted->GetInfos();
+  ASSERT_EQ(infos.size(), 1);
+  ASSERT_OK(infos[0].status);
+  ASSERT_EQ(infos[0].input_files.size(), 3);
+  ASSERT_EQ(infos[0].output_files.size(), 1);
   delete db;
 }
 
