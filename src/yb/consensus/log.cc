@@ -2063,6 +2063,27 @@ uint64_t Log::OnDiskSize() {
   return ret;
 }
 
+uint64_t Log::OnDiskSizeRetainedFor(int64_t earliest_needed_index) const {
+  SegmentSequence segments;
+  {
+    PerCpuRwSharedLock l(state_lock_);
+    if (log_state_ == kLogClosed || !reader_->GetSegmentsSnapshot(&segments).ok()) {
+      return 0;
+    }
+  }
+  // GC removes only a prefix, see LogReader::GetSegmentPrefixNotIncluding.
+  uint64_t result = 0;
+  bool retained = false;
+  for (const auto& segment : segments) {
+    retained = retained || LogReader::SegmentMayHoldIndex(*segment, earliest_needed_index);
+    if (retained) {
+      // The active segment is preallocated, so its file is larger than what was written.
+      result += segment->readable_to_offset();
+    }
+  }
+  return result;
+}
+
 void Log::SetSchemaForNextLogSegment(const Schema& schema,
                                      uint32_t version) {
   std::lock_guard l(schema_lock_);
