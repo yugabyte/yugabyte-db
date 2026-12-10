@@ -162,7 +162,7 @@ Status TableLoader::Visit(const TableId& table_id, const SysTablesEntryPB& metad
       // right away so that so that catalog manager is aware of this transaction and can correctly
       // handle any IsYsqlDdlTransactionInProgress requests coming from YSQL.
       const bool new_transaction =
-        catalog_manager_->CreateOrUpdateDdlTxnVerificationState(table, txn);
+        catalog_manager_->CreateOrUpdateDdlTxnVerificationState(table, txn, /*subtxn_id=*/0);
       // A single DDL transaction may affect multiple tables. We need to create only one
       // verification task for a DDL transaction, so schedule a post-load task only if this is
       // a new transaction.

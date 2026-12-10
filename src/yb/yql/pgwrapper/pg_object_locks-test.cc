@@ -4504,6 +4504,7 @@ TEST_F(PgObjectLocksTestRF1, TestRedundantLockIsServedLocallyInYsql) {
 TEST_F(PgObjectLocksTestRF1, TestSubtxnReacquireExclusiveInProgressRelease) {
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("CREATE TABLE test(k INT)"));
+  ASSERT_OK(conn.Execute("BEGIN; INSERT INTO test VALUES(0); ROLLBACK;"));
 
   SyncPoint::GetInstance()->LoadDependency(
       {{"ObjectLockInfoManager::RecordReleaseOutcome:Done",

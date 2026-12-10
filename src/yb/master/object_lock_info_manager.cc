@@ -1378,8 +1378,9 @@ Status ObjectLockInfoManager::Impl::UnlockObjectSync(
   // Let us first wait to make sure that it is not queued for ddl verification.
   const bool release_all = IsReleaseAll(tserver_req);
   RETURN_NOT_OK(Wait(
-      [this, &txn_id, release_all] {
-        return !catalog_manager_.DeferObjectLockReleaseToDdlVerifier(txn_id, release_all);
+      [this, &txn_id, subtxn_id = req.subtxn_id(), release_all] {
+        return !catalog_manager_.DeferObjectLockReleaseToDdlVerifier(
+            txn_id, subtxn_id, release_all);
       },
       deadline, "Waiting for DDL verification to finish"));
   const auto request_id = tserver_req.request_id();
@@ -1429,7 +1430,8 @@ Status ObjectLockInfoManager::Impl::UnlockObject(
   auto txn_id = std::move(*txn_id_result);
 
   // Check if DDL verification is in progress
-  if (catalog_manager_.DeferObjectLockReleaseToDdlVerifier(txn_id, IsReleaseAll(req))) {
+  if (catalog_manager_.DeferObjectLockReleaseToDdlVerifier(
+      txn_id, req.subtxn_id(), IsReleaseAll(req))) {
     VLOG(1) << "Transaction " << txn_id << " is already scheduled for ddl verification. "
             << "Ignoring release request, as the locks are released once its verification "
             << "state goes away.";
