@@ -14,6 +14,7 @@ import com.azure.core.http.rest.PagedIterable;
 import com.azure.core.management.exception.ManagementError;
 import com.azure.core.management.exception.ManagementException;
 import com.azure.resourcemanager.AzureResourceManager;
+import com.azure.resourcemanager.network.fluent.models.SubnetInner;
 import com.azure.resourcemanager.network.models.Network;
 import com.azure.resourcemanager.network.models.NetworkSecurityGroup;
 import com.azure.resourcemanager.network.models.NetworkSecurityGroups;
@@ -42,12 +43,10 @@ public class AZUNetworkLookupTest {
   @Before
   public void setUp() {
     factory = mock(AZUClientFactory.class);
-    AZUResourceGroupApiClient client = mock(AZUResourceGroupApiClient.class);
     azure = mock(AzureResourceManager.class);
     networks = mock(Networks.class);
     nsgs = mock(NetworkSecurityGroups.class);
-    when(factory.getHostClient(SUB)).thenReturn(client);
-    when(client.getAzureResourceManager()).thenReturn(azure);
+    when(factory.getHostResourceManager(SUB)).thenReturn(azure);
     when(azure.networks()).thenReturn(networks);
     when(azure.networkSecurityGroups()).thenReturn(nsgs);
     lookup = new AZUNetworkLookup(factory);
@@ -142,6 +141,23 @@ public class AZUNetworkLookupTest {
         List.of(
             new CloudNetworkLookup.Subnet("a", "a", "eastus", null, "10.0.1.0/24"),
             new CloudNetworkLookup.Subnet("b", "b", "eastus", null, "10.0.2.0/24")),
+        page.getItems());
+  }
+
+  @Test
+  public void subnetWithSeveralRangesUsesTheFirst() {
+    Subnet multi = mock(Subnet.class);
+    when(multi.name()).thenReturn("multi");
+    when(multi.addressPrefix()).thenReturn(null);
+    when(multi.innerModel())
+        .thenReturn(new SubnetInner().withAddressPrefixes(List.of("10.0.4.0/24", "10.0.5.0/24")));
+    Network vnet = vnet("yb-vnet", "eastus", "net-rg", Map.of("multi", multi));
+    when(networks.getByResourceGroup("net-rg", "yb-vnet")).thenReturn(vnet);
+
+    Page<CloudNetworkLookup.Subnet> page = lookup.listSubnets(scope(null, "net-rg"), "yb-vnet");
+
+    assertEquals(
+        List.of(new CloudNetworkLookup.Subnet("multi", "multi", "eastus", null, "10.0.4.0/24")),
         page.getItems());
   }
 

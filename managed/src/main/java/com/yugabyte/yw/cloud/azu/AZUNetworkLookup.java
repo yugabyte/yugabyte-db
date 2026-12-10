@@ -61,7 +61,7 @@ public class AZUNetworkLookup implements CloudNetworkLookup {
       List<Subnet> subnets = new ArrayList<>();
       if (inRegion(vnet.regionName(), scope.getRegion())) {
         for (com.azure.resourcemanager.network.models.Subnet s : vnet.subnets().values()) {
-          subnets.add(new Subnet(s.name(), s.name(), vnet.regionName(), null, s.addressPrefix()));
+          subnets.add(new Subnet(s.name(), s.name(), vnet.regionName(), null, cidr(s)));
         }
       }
       return Page.of(subnets, Subnet::getId);
@@ -104,7 +104,7 @@ public class AZUNetworkLookup implements CloudNetworkLookup {
           BAD_REQUEST, "subscription_id is required for Azure when YBA does not run on Azure");
     }
     try {
-      return clientFactory.getHostClient(scope.getSubscriptionId()).getAzureResourceManager();
+      return clientFactory.getHostResourceManager(scope.getSubscriptionId());
     } catch (AzureException e) {
       throw cloudError("credentials", e);
     }
@@ -148,6 +148,16 @@ public class AZUNetworkLookup implements CloudNetworkLookup {
           "Several VNets are named " + name + ": set resource_group to choose one of them");
     }
     return matches.get(0);
+  }
+
+  // A subnet with several ranges sets only addressPrefixes; this returns the first one.
+  private static String cidr(com.azure.resourcemanager.network.models.Subnet subnet) {
+    if (subnet.addressPrefix() != null) {
+      return subnet.addressPrefix();
+    }
+    List<String> prefixes =
+        subnet.innerModel() == null ? null : subnet.innerModel().addressPrefixes();
+    return prefixes == null || prefixes.isEmpty() ? null : prefixes.get(0);
   }
 
   private static PlatformServiceException notFound(String name) {
