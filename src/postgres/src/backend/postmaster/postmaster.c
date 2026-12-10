@@ -2822,7 +2822,7 @@ process_pm_child_exit(void)
  *   - Has no asynchronous I/O in progress.
  *
  * Returns true if the process was successfully cleaned up.
- * Returns false without modifying any shared state, if it cannot be cleaned up.
+ * Returns false if it cannot be cleaned up and restart is required.
  */
 static bool
 YbCleanupKilledProcess(PGPROC *proc)
