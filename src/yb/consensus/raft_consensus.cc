@@ -515,7 +515,6 @@ RaftConsensus::RaftConsensus(
           cmeta->has_split_parent_tablet_id() ? cmeta->split_parent_tablet_id() : ""),
       clone_source_info_(cmeta->clone_source_info()) {
   DCHECK_NOTNULL(log_.get());
-  current_term_for_failure_detector_.store(cmeta->current_term(), std::memory_order_release);
 
   if (PREDICT_FALSE(FLAGS_TEST_follower_reject_update_consensus_requests_seconds > 0)) {
     withold_replica_updates_until_ = MonoTime::Now() +
@@ -694,14 +693,14 @@ Status RaftConsensus::DoStartElection(const LeaderElectionData& data, PreElected
           "Not starting $0: Node is currently a non-participant in the raft config: $1",
           election_name, state_->GetActiveConfigUnlocked());
     }
-    // The failure detector may have queued this election just before this replica voted for
-    // another candidate in a higher term. Starting it would depose that candidate if it wins.
-    if (data.failure_detected_in_term &&
-        *data.failure_detected_in_term != state_->GetCurrentTermUnlocked()) {
-      LOG_WITH_PREFIX(INFO) << "Not starting " << election_name << " -- term changed from "
-                            << *data.failure_detected_in_term << " to "
-                            << state_->GetCurrentTermUnlocked()
-                            << " since leader failure was detected";
+    // Checked for the real election after a won pre-election too: the vote may have been granted
+    // while the pre-election ran.
+    if (data.failure_detected && MonoTime::Now() < withhold_election_after_vote_until_ &&
+        state_->HasVotedCurrentTermUnlocked() &&
+        state_->GetVotedForCurrentTermUnlocked() != state_->GetPeerUuid()) {
+      LOG_WITH_PREFIX(INFO) << "Not starting " << election_name << " -- voted for "
+                            << state_->GetVotedForCurrentTermUnlocked() << " in term "
+                            << state_->GetCurrentTermUnlocked();
       return Status::OK();
     }
 
@@ -1147,7 +1146,7 @@ void RaftConsensus::RunLeaderElectionResponseRpcCallback(
               "Failed to handle stepdown election request failure");
 }
 
-void RaftConsensus::ReportFailureDetectedTask(int64_t term) {
+void RaftConsensus::ReportFailureDetectedTask() {
   auto scope_exit = ScopeExit([this] {
     outstanding_report_failure_task_.store(false, std::memory_order_release);
   });
@@ -1188,7 +1187,7 @@ void RaftConsensus::ReportFailureDetectedTask(int64_t term) {
   LOG_WITH_PREFIX(INFO) << "ReportFailDetected: Starting NORMAL_ELECTION...";
   Status s = StartElection(LeaderElectionData{
       .mode = ElectionMode::NORMAL_ELECTION, .must_be_committed_opid = OpId(),
-      .failure_detected_in_term = term});
+      .failure_detected = true});
   if (PREDICT_FALSE(!s.ok())) {
     LOG_WITH_PREFIX(WARNING) << "Failed to trigger leader election: " << s.ToString();
   }
@@ -1202,8 +1201,7 @@ void RaftConsensus::ReportFailureDetected() {
   } else {
     // We're running on a timer thread; start an election on a different thread pool.
     auto s = raft_pool_concurrent_token_->SubmitFunc(
-        std::bind(&RaftConsensus::ReportFailureDetectedTask, shared_from_this(),
-                  current_term_for_failure_detector_.load(std::memory_order_acquire)));
+        std::bind(&RaftConsensus::ReportFailureDetectedTask, shared_from_this()));
     WARN_NOT_OK(s, "Failed to submit failure detected task");
     if (!s.ok()) {
       outstanding_report_failure_task_.store(false, std::memory_order_release);
@@ -3525,6 +3523,7 @@ Status RaftConsensus::RequestVoteRespondVoteGranted(const VoteRequestPB* request
   // Give peer time to become leader. Snooze one more time after persisting our
   // vote. When disk latency is high, this should help reduce churn.
   SnoozeFailureDetector(DO_NOT_LOG, additional_backoff);
+  withhold_election_after_vote_until_ = MonoTime::Now() + additional_backoff;
 
   LOG(INFO) << Format("$0: Granting yes vote for candidate $1 in term $2.",
                       GetRequestVoteLogPrefix(*request),
@@ -4114,7 +4113,6 @@ Status RaftConsensus::HandleTermAdvanceUnlocked(ConsensusTerm new_term, FlushCon
   LOG_WITH_PREFIX(INFO) << "Advancing to term " << new_term;
   RETURN_NOT_OK(state_->SetCurrentTermUnlocked(new_term, flush));
   term_metric_->set_value(new_term);
-  current_term_for_failure_detector_.store(new_term, std::memory_order_release);
   return Status::OK();
 }
 

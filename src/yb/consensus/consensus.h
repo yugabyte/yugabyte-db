@@ -132,10 +132,8 @@ struct LeaderElectionData {
 
   bool initial_election = false;
 
-  // For an election the leader failure detector started: this replica's term when it fired. The
-  // election doesn't start if the term has changed since, e.g. because this replica voted for
-  // another candidate meanwhile.
-  std::optional<int64_t> failure_detected_in_term = std::nullopt;
+  // The election was started because the leader failure detector fired.
+  bool failure_detected = false;
 
   std::string ToString() const;
 };

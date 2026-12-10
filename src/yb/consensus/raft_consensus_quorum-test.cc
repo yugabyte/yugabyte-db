@@ -1246,8 +1246,8 @@ TEST_F(RaftConsensusQuorumTest, ElectionFlushesConsensusMetadataOnce) {
   AssertDurableTermAndVote(0, term_before + 1, candidate->peer_uuid());
 }
 
-// A failure detector election queued before this replica voted for another candidate in a higher
-// term must not start: with pre-elections off it would raise the term and depose that candidate.
+// A failure detector election queued before this replica voted for another candidate must not
+// start: with pre-elections off it would raise the term and depose the candidate it voted for.
 TEST_F(RaftConsensusQuorumTest, NoFailureDetectorElectionRightAfterVote) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_use_preelection) = false;
   ASSERT_OK(BuildAndStartConfig(3));
@@ -1275,7 +1275,7 @@ TEST_F(RaftConsensusQuorumTest, NoFailureDetectorElectionRightAfterVote) {
   ASSERT_OK(voter->StartElection(LeaderElectionData{
       .mode = ElectionMode::NORMAL_ELECTION,
       .must_be_committed_opid = OpId(),
-      .failure_detected_in_term = last_op_id.term()}));
+      .failure_detected = true}));
   ASSERT_NO_FATALS(AssertDurableTermAndVote(kVoterIdx, vote_term, "peer-0"));
 
   // Other elections, such as one requested by a stepping-down leader, aren't withheld.
