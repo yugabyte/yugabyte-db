@@ -10,6 +10,13 @@ export const MAX_PROVIDER_CONFIGURATIONS = 3;
  */
 export const ENABLE_MULTI_PROVIDER_CREATE = false;
 
+/**
+ * Code-only gate for Add / Edit / Remove Infrastructure Provider on the Edit Universe
+ * Placement tab. Stays false until the backend can (a) add provider_specs to a legacy
+ * single-provider universe and (b) remove a provider; until then the flow is half-working.
+ */
+export const ENABLE_ADD_PROVIDER_EDIT = false;
+
 export function getProviderConfigurations(
   generalSettings?: Pick<GeneralSettingsProps, 'providerConfigurations'> | null
 ): ProviderType[] {

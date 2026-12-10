@@ -136,6 +136,7 @@
 #include "yb/util/net/net_util.h"
 #include "yb/util/random_util.h"
 #include "yb/util/scope_exit.h"
+#include "yb/util/size_literals.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/stopwatch.h"
@@ -171,6 +172,10 @@ DEFINE_UNKNOWN_int32(num_raft_ops_to_force_idle_intents_db_to_flush, 1000,
     "When writes to intents RocksDB are stopped and the number of Raft operations after "
     "the last write to the intents RocksDB "
     "is greater than this value, the intents RocksDB would be requested to flush.");
+
+DEFINE_RUNTIME_uint64(intents_db_wal_size_mb_to_force_flush, 1024,
+    "When the WAL retained for the oldest unflushed write of the intents RocksDB is larger than "
+    "this many MB, the intents RocksDB is requested to flush. 0 disables it.");
 
 DEFINE_RUNTIME_bool(delete_intents_sst_files, true,
     "Delete whole intents .SST files when possible.");
@@ -441,6 +446,7 @@ using std::unordered_set;
 using std::vector;
 using std::unique_ptr;
 using namespace std::literals;  // NOLINT
+using namespace yb::size_literals;
 
 using rocksdb::SequenceNumber;
 
@@ -5112,8 +5118,9 @@ Result<DocDbPersistentState> Tablet::GetPersistentState(bool invalid_if_no_new_d
 }
 
 Result<int64_t> Tablet::EarliestNeededLogIndex(
-    const yb::OpId& latest_log_entry_op_id, const LogIndexFactorCallback& add_factor) {
-  FlushIntentsDbIfNecessary(latest_log_entry_op_id);
+    const yb::OpId& latest_log_entry_op_id, const LogIndexFactorCallback& add_factor,
+    const LogSizeRetainedCallback& log_size_retained) {
+  FlushIntentsDbIfNecessary(latest_log_entry_op_id, log_size_retained);
   auto persistent_state = VERIFY_RESULT(GetPersistentState(true /* invalid_if_no_new_data */));
   int64_t min_index = std::numeric_limits<int64_t>::max();
   auto add_storage = [&min_index, &add_factor](const char* name, const OpId& op_id) {
@@ -5185,33 +5192,60 @@ Result<int64_t> Tablet::EarliestNeededLogIndexForVectorIndexes(
   return min_index;
 }
 
-void Tablet::FlushIntentsDbIfNecessary(const yb::OpId& lastest_log_entry_op_id) {
+void Tablet::FlushIntentsDbIfNecessary(
+    const yb::OpId& lastest_log_entry_op_id, const LogSizeRetainedCallback& log_size_retained) {
   auto scoped_read_operation = CreateScopedRWOperationBlockingRocksDbShutdownStart();
-  if (!scoped_read_operation.ok()) {
+  if (!scoped_read_operation.ok() || !intents_db_) {
     return;
   }
 
   // Frontiers without entries, e.g. of an intents removal that found nothing, need a flush too.
-  auto intents_frontier =
-      intents_db_ ? GetMutableMemTableFrontierFromDb(
-                        intents_db_.get(), storage::UpdateUserValueType::kLargest,
-                        rocksdb::IncludeMemTableWithoutEntries::kTrue)
-                  : nullptr;
-  if (!intents_frontier) {
+  auto frontier_op_id = [this](storage::UpdateUserValueType type) -> std::optional<OpId> {
+    auto frontier = GetMutableMemTableFrontierFromDb(
+        intents_db_.get(), type, rocksdb::IncludeMemTableWithoutEntries::kTrue);
+    if (!frontier) {
+      return std::nullopt;
+    }
+    return down_cast<const docdb::ConsensusFrontier&>(*frontier).op_id();
+  };
+  auto flush = [this](rocksdb::FlushReason reason) {
+    rocksdb::FlushOptions options(reason);
+    options.wait = false;
+    WARN_NOT_OK(intents_db_->Flush(options), "Flush intents db failed");
+  };
+
+  auto newest_op_id = frontier_op_id(storage::UpdateUserValueType::kLargest);
+  if (!newest_op_id) {
     return;
   }
-  auto index_delta = lastest_log_entry_op_id.index -
-                     down_cast<const docdb::ConsensusFrontier&>(*intents_frontier).op_id().index;
-  if (index_delta <= FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush) {
+  auto index_delta = lastest_log_entry_op_id.index - newest_op_id->index;
+  if (index_delta > FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush) {
+    LOG_WITH_PREFIX(INFO)
+        << "Force flushing intents DB since it was not flushed for " << index_delta
+        << " operations, while only " << FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush
+        << " is allowed";
+    flush(rocksdb::FlushReason::kIdleIntents);
+    return;
+  }
+
+  // Steady writes keep the newest op recent, so also bound the WAL retained for the oldest one.
+  auto max_log_size = FLAGS_intents_db_wal_size_mb_to_force_flush * 1_MB;
+  if (max_log_size == 0) {
+    return;
+  }
+  auto oldest_op_id = frontier_op_id(storage::UpdateUserValueType::kSmallest);
+  if (!oldest_op_id) {
+    return;
+  }
+  auto log_size = log_size_retained(oldest_op_id->index);
+  if (log_size <= max_log_size) {
     return;
   }
   LOG_WITH_PREFIX(INFO)
-      << "Force flushing intents DB since it was not flushed for " << index_delta
-      << " operations, while only " << FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush
+      << "Force flushing intents DB since the WAL retained for its oldest unflushed operation "
+      << *oldest_op_id << " is " << log_size << " bytes, while only " << max_log_size
       << " is allowed";
-  rocksdb::FlushOptions options(rocksdb::FlushReason::kIdleIntents);
-  options.wait = false;
-  WARN_NOT_OK(intents_db_->Flush(options), "Flush intents db failed");
+  flush(rocksdb::FlushReason::kLogRetention);
 }
 
 Status Tablet::MayAdvanceDeactivatedVectorIndexesFlushedOpId() {

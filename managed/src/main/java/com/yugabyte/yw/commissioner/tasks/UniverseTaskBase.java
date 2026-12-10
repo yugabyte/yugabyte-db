@@ -469,6 +469,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     private final boolean blacklistLeaders;
     private final int leaderBacklistWaitTimeMs;
     private final Duration waitForServerReadyTimeout;
+    private final Duration waitForServerReadyStallTimeout;
     private final boolean followerLagCheckEnabled;
     private boolean loadBalancerOff = false;
     private final Map<UUID, UniverseUpdaterConfig> lockedUniverses = new ConcurrentHashMap<>();
@@ -489,6 +490,9 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
       waitForServerReadyTimeout =
           confGetter.getConfForScope(universe, UniverseConfKeys.waitForServerReadyTimeout);
+
+      waitForServerReadyStallTimeout =
+          confGetter.getConfForScope(universe, UniverseConfKeys.waitForServerReadyStallTimeout);
     }
 
     public boolean isLoadBalancerOff() {
@@ -505,6 +509,10 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
     public Duration getWaitForServerReadyTimeout() {
       return waitForServerReadyTimeout;
+    }
+
+    public Duration getWaitForServerReadyStallTimeout() {
+      return waitForServerReadyStallTimeout;
     }
 
     public void lockUniverse(UUID universeUUID, UniverseUpdaterConfig config) {
@@ -3262,6 +3270,8 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     params.nodeName = node.nodeName;
     params.serverType = serverType;
     params.waitTimeMs = getOrCreateExecutionContext().getWaitForServerReadyTimeout().toMillis();
+    params.stallTimeoutMs =
+        getOrCreateExecutionContext().getWaitForServerReadyStallTimeout().toMillis();
     WaitForServerReady task = createTask(WaitForServerReady.class);
     task.initialize(params);
     return task;
@@ -8588,6 +8598,37 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       }
     }
     return activeNodes;
+  }
+
+  /**
+   * Throws if a master or tserver node of the universe has no cloud instance. Pausing stops
+   * processes on those nodes, which fails for a node whose instance is gone, and by then the
+   * universe is frozen, which blocks the Replace Node or Remove Node that would fix it. Other
+   * nodes, such as a removed and released one, are not stopped and may have no instance. Only
+   * existence is checked: a stopped VM must still pause.
+   */
+  protected void checkNodeInstancesExistForPause(Universe universe) {
+    if (universe.getUniverseDetails().isImportedUniverse()) {
+      return;
+    }
+    Set<String> existingNodeNames =
+        getActiveUniverseNodes(universe).stream().map(n -> n.nodeName).collect(Collectors.toSet());
+    List<String> missingNodeNames =
+        universe.getNodes().stream()
+            .filter(n -> n.isMaster || n.isTserver)
+            .map(n -> n.nodeName)
+            .filter(name -> !existingNodeNames.contains(name))
+            .sorted()
+            .collect(Collectors.toList());
+    if (!missingNodeNames.isEmpty()) {
+      String msg =
+          String.format(
+              "Unable to pause universe \"%s\": no cloud instance found for nodes %s. Replace or"
+                  + " remove these nodes first.",
+              universe.getName(), missingNodeNames);
+      log.error(msg);
+      throw new RuntimeException(msg);
+    }
   }
 
   public void createPauseUniverseTasks(Universe universe, UUID customerUUID) {
