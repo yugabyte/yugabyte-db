@@ -2346,7 +2346,7 @@ yb-admin \
 
 #### set_replication_slot_catalog_barrier
 
-Sets a catalog barrier on a logical replication slot that uses periodic publication detection, as the first step of converting it to implicit publication detection during an upgrade to v2026.2. Run it after all YB-Masters and YB-TServers run the new version, and before the upgrade is finalized. The command prints the barrier time. For the procedure, see [Upgrade replication slots for transactional DDL](../../manage/upgrade-logical-replication-transactional-ddl/).
+Sets a catalog barrier on a logical replication slot that uses periodic publication detection, as the first step of converting it to implicit publication detection during an upgrade to v2026.2. Run it after all YB-Masters and YB-TServers run the new version, and before the upgrade is finalized. If the universe ran a version earlier than v2026.1 before the upgrade, first set `cdc_enable_dynamic_schema_changes` to true on all YB-Masters and YB-TServers. The command prints the barrier time. For the procedure, see [Upgrade replication slots for transactional DDL](../../manage/upgrade-logical-replication-transactional-ddl/).
 
 **Syntax**
 

@@ -35,8 +35,6 @@ streams {
 
 {{< warning title="Important" >}}
 A slot that uses periodic publication detection and isn't paused before you finalize the upgrade becomes unusable, and you must drop it and [re-snapshot](../../additional-features/change-data-capture/using-logical-replication/upgrade-connector/#when-a-re-snapshot-is-required).
-
-Converting a slot requires a universe that already runs v2026.1 or later, with that upgrade finalized. If you upgrade from an earlier version, either upgrade to v2026.1 and finalize that upgrade first, or plan to drop and re-snapshot every slot that uses periodic publication detection.
 {{< /warning >}}
 
 After the upgrade is finalized, the connector fails to start streaming from a slot that uses implicit publication detection until the slot is prepared, with an error similar to the following:
@@ -75,6 +73,25 @@ On a YB-Master:
 ```
 
 When you revert the flags at the end of the procedure, restore the original values both at runtime and in the flags configuration of each server. Otherwise, the next restart brings back the 24-hour retention. Revert `cdc_intent_retention_ms` before `cdc_wal_retention_time_secs`.
+
+{{< note title="Universes managed by YugabyteDB Anywhere" >}}
+To set flags in YugabyteDB Anywhere, [edit the universe flags](../../yugabyte-platform/scale-deployments/edit-config-flags/). Until the upgrade is finalized, YugabyteDB Anywhere rejects flag edits. To allow them, first set the following [runtime configuration](../../yugabyte-platform/administer-yugabyte-platform/manage-runtime-config/) keys to true:
+
+- `yb.gflags.allow_during_prefinalize`, for the universe. Without it, the edit fails with the error `Cannot upgrade gflags on universe in state PreFinalize`.
+- `yb.skip_runtime_gflag_validation`, globally. Only a Super Admin can set it. Without it, the edit fails with the error `function yb_pg_validate_conf_file(unknown, unknown, unknown) does not exist`, because this function is created only when the upgrade is finalized.
+
+The YugabyteDB Anywhere UI doesn't show `yb.gflags.allow_during_prefinalize`, so set it using the API. For example:
+
+```sh
+curl --request PUT \
+  --url 'https://<yba-host>/api/v1/customers/<customer-uuid>/runtime_config/<universe-uuid>/key/yb.gflags.allow_during_prefinalize' \
+  --header 'Content-Type: text/plain' \
+  --header 'X-AUTH-YW-API-TOKEN: <api-token>' \
+  --data-raw 'true'
+```
+
+To set `yb.skip_runtime_gflag_validation`, use the global scope UUID `00000000-0000-0000-0000-000000000000` in place of `<universe-uuid>`. Set both keys back to false after the upgrade is finalized.
+{{< /note >}}
 
 ## Prepare slots that use implicit publication detection
 
@@ -115,6 +132,8 @@ Use these steps only if every slot in the universe uses implicit publication det
 
 To convert a slot to implicit publication detection, you set a catalog barrier on the slot, let the connector stream every change up to the barrier, and pause the slot. After you finalize the upgrade, `prepare_replication_slots_for_transactional_ddl` converts the paused slot, and the connector resumes from the barrier.
 
+For these steps, use YugabyteDB connector version [dz.2.5.2.yb.2026.1.2.0.1](/stable/releases/cdc-connector/logical-replication/#dz.2.5.2.yb.2026.1.2.0.1) or later.
+
 If you have slots of both kinds, perform steps 1 to 7 for each slot that uses periodic publication detection, and stop the connectors of slots that use implicit publication detection before you finalize the upgrade. A single run of `prepare_replication_slots_for_transactional_ddl` handles both kinds of slots.
 
 1. Upgrade YB-Masters and YB-TServers to the new version as described in [Upgrade YugabyteDB](../upgrade-deployment/), but don't finalize the upgrade.
@@ -122,6 +141,8 @@ If you have slots of both kinds, perform steps 1 to 7 for each slot that uses pe
     Perform the following steps only after all YB-Masters and YB-TServers run the new version. Don't create replication slots from this point until the upgrade is finalized.
 
 1. [Raise the retention flags](#raise-the-retention-flags).
+
+    If the universe ran a version earlier than v2026.1 before this upgrade, also set `cdc_enable_dynamic_schema_changes` to true on all YB-Masters and YB-TServers, at runtime and in the flags configuration. Finalizing the upgrade promotes this AutoFlag to true, but the catalog barrier needs it before then. Without it, `set_replication_slot_catalog_barrier` fails with the error `Replication slots can't detect publication changes implicitly on this universe`.
 
 1. Stop the connector.
 
@@ -154,7 +175,9 @@ If you have slots of both kinds, perform steps 1 to 7 for each slot that uses pe
     Paused replication slot demo_slot
     ```
 
-1. While the pause command waits, start the connector.
+1. While the pause command waits, start the connector with [heartbeat.interval.ms](../../additional-features/change-data-capture/using-logical-replication/yugabytedb-connector-properties/#heartbeat-interval-ms) set, for example, to 10000 (10 seconds).
+
+    Without heartbeats, the connector acknowledges a transaction only after it receives a later one. Because the slot sends nothing after the barrier, the last transaction before the barrier is never acknowledged, and the pause times out.
 
     The connector streams the changes committed up to the barrier time, and nothing after it, so its lag grows until you resume it after the upgrade. After the connector has acknowledged every change up to the barrier time, the slot's restart time moves to the barrier time within 60 seconds, and the pause completes.
 
