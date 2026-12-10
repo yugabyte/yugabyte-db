@@ -16,7 +16,7 @@ rightNav:
 
 [Cluster-wide database views](../../../explore/observability/cluster-wide-db-views/) provide cluster-wide counterparts of per-node statistics views. Each `gv$<view_name>` foreign table in `pg_catalog` returns the union of that view's rows from every live YB-TServer, with a `server_uuid` column identifying the source node.
 
-Cluster-wide database views are {{<tags/feature/ga>}} in v2026.2 and later. They are read-only, and they are built on [postgres_fdw](../../../additional-features/pg-extensions/extension-postgres-fdw/), so you query them with ordinary SQL: WHERE, GROUP BY, ORDER BY, joins, and subqueries all work.
+Cluster-wide database views are {{<tags/feature/ga idea="2134">}} in v2026.2 and later. They are read-only, and they are built on [postgres_fdw](../../../additional-features/pg-extensions/extension-postgres-fdw/), so you query them with ordinary SQL: WHERE, GROUP BY, ORDER BY, joins, and subqueries all work.
 
 A cluster-wide database view is a foreign table over a YugabyteDB-specific postgres_fdw server (`yb_global_views_server`) whose `server_type` is `federatedYugabyteDB`. There is no external host. When you query `gv$pg_stat_activity`, the planner expands that foreign table into one scan per live YB-TServer and sends each node the corresponding local view (with a `server_uuid` column prepended). The coordinating node unions the results and returns them to you.
 
@@ -188,9 +188,7 @@ Per-node timeout, in milliseconds, for the RPC that carries a cluster-wide datab
 
 ##### postgres_fdw.yb_enable_global_views_stable_func_pushdown
 
-{{% tags/wrap %}}
 Default: `on`
-{{% /tags/wrap %}}
 
 YSQL configuration parameter that pushes `now()` and the SQL value functions (such as `CURRENT_TIMESTAMP` and `CURRENT_USER`) in a cluster-wide database view's WHERE clause down to each node. Any user can set it. Set it to `off` to evaluate these predicates on the node you are connected to.
 

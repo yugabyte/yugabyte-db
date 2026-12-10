@@ -23,7 +23,7 @@ WHERE state = 'active'
 GROUP BY server_uuid;
 ```
 
-Cluster-wide database views are {{<tags/feature/ga>}} in v2026.2 and later. They are read-only, and they are built on [postgres_fdw](../../../additional-features/pg-extensions/extension-postgres-fdw/), so you query them with ordinary SQL: WHERE, GROUP BY, ORDER BY, joins, and subqueries all work.
+Cluster-wide database views are {{<tags/feature/ga idea="2134">}} in v2026.2 and later. They are read-only, and they are built on [postgres_fdw](../../../additional-features/pg-extensions/extension-postgres-fdw/), so you query them with ordinary SQL: WHERE, GROUP BY, ORDER BY, joins, and subqueries all work.
 
 When you query a cluster-wide database view, the planner expands it into one scan per live YB-TServer, each node runs the corresponding local view, and the coordinating node unions the results.
 
