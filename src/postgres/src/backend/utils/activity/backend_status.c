@@ -1553,6 +1553,40 @@ yb_pgstat_add_session_info(uint64_t session_id)
 	PGSTAT_END_WRITE_ACTIVITY(vbeentry);
 }
 
+/* ----------
+ * yb_pgstat_set_ycm_client_sslstatus() -
+ *
+ *	Update the shared-memory PgBackendStatus entry with the TLS details of the
+ *	connection that the logical client has with YSQL Connection Manager, so
+ *	that pg_stat_ssl reports them.  This backend's own connection, which
+ *	pgstat_bestart_security() describes, is the connection manager's Unix
+ *	socket and never uses SSL.
+ *
+ *	A TLS session always has a protocol version, so the logical connection
+ *	uses SSL exactly when sslstatus has one.
+ *
+ *	Called from the assign hooks of the yb_ycm_internal_client_ssl_* GUCs,
+ *	with the values of all of them.
+ * ----------
+ */
+void
+yb_pgstat_set_ycm_client_sslstatus(const PgBackendSSLStatus *sslstatus)
+{
+#ifdef USE_SSL
+	volatile PgBackendStatus *beentry = MyBEEntry;
+
+	if (!beentry)
+		return;
+
+	PGSTAT_BEGIN_WRITE_ACTIVITY(beentry);
+
+	beentry->st_ssl = sslstatus->ssl_version[0] != '\0';
+	memcpy(beentry->st_sslstatus, sslstatus, sizeof(PgBackendSSLStatus));
+
+	PGSTAT_END_WRITE_ACTIVITY(beentry);
+#endif
+}
+
 bool
 yb_pgstat_log_read_activity(volatile PgBackendStatus *beentry, int attempt)
 {

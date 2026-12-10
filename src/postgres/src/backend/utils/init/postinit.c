@@ -2152,6 +2152,15 @@ process_startup_options(Port *port, bool am_superuser)
 
 		SetConfigOption(name, value, gucctx, PGC_S_CLIENT);
 	}
+
+	/*
+	 * YB: The connection manager forwards the certificate of the client it
+	 * asks to authenticate, not the details of it that pg_stat_ssl and
+	 * sslinfo report.  Set the GUCs that carry them along with the client's
+	 * own startup settings.
+	 */
+	if (YbIsPerformingConnMgrAuth())
+		YbSetConnMgrClientCertGucs(port);
 }
 
 /*

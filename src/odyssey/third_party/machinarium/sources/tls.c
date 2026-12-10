@@ -632,6 +632,21 @@ int yb_mm_tls_get_server_cert_hash(mm_io_t *io, unsigned char *buf, int *len)
 	return 1;
 }
 
+/*
+ * YB: Protocol version, cipher name and cipher strength in bits of io's TLS
+ * session, read the way PostgreSQL's be_tls_get_version(), be_tls_get_cipher()
+ * and be_tls_get_cipher_bits() read them for pg_stat_ssl. OpenSSL owns the
+ * strings; they are valid for as long as the session is.
+ */
+void yb_mm_tls_get_session_info(mm_io_t *io, const char **version,
+				const char **cipher, int *bits)
+{
+	*version = SSL_get_version(io->tls_ssl);
+	*cipher = SSL_get_cipher(io->tls_ssl);
+	*bits = 0;
+	SSL_get_cipher_bits(io->tls_ssl, bits);
+}
+
 static void mm_tls_handshake_cb(mm_fd_t *handle)
 {
 	mm_machine_t *machine = mm_self;

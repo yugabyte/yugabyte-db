@@ -1407,7 +1407,9 @@ be_tls_open_server(Port *port, const char *yb_b64_client_cert_of_logical_conn)
 		 * Leave port->ssl and port->ssl_in_use unset: the TLS session
 		 * belongs to the connection manager, and this backend's own
 		 * connection to it is an unencrypted unix socket. pg_stat_ssl
-		 * therefore continues to report no SSL here (TODO: GH#20144).
+		 * and sslinfo report the logical client's TLS details from the
+		 * yb_ycm_internal_client_ssl_* GUCs instead, see
+		 * YbSetConnMgrClientCertGucs().
 		 * Setting ssl_in_use on physical conn which is unix socket
 		 * would be incorrect and can cause pgstat_bestart() to do
 		 * segfaults.

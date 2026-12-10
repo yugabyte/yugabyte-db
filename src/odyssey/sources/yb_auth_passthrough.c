@@ -120,7 +120,7 @@ static int yb_server_write_auth_passthrough_request_pkt(od_client_t *client,
 		&instance->logger, CONTEXT_AUTH_PASSTHROUGH, client, server,
 		"starting Auth Passthrough, sent 'Auth Passthrough Request' packet");
 
-	const int max_default_args = 22;
+	const int max_default_args = 22 + YB_CLIENT_TLS_INFO_ARGS;
 	int num_startup_args = client->yb_startup_settings.size;
 	kiwi_var_t *startup_vars = client->yb_startup_settings.vars;
 
@@ -176,6 +176,11 @@ static int yb_server_write_auth_passthrough_request_pkt(od_client_t *client,
 		yb_kiwi_set_fe_arg(&argv[argc++], client->yb_ycm_client_port,
 				   strlen(client->yb_ycm_client_port) + 1);
 	}
+
+	/* send the TLS details of the logical client's connection. */
+	yb_client_tls_info_t yb_client_tls_info;
+	argc += yb_set_client_tls_info_args(client, &yb_client_tls_info,
+					    &argv[argc]);
 
 	if (route->id.physical_rep) {
 		yb_kiwi_set_fe_arg(&argv[argc++],
