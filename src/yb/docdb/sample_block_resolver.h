@@ -60,8 +60,9 @@ using SampleBlock = std::pair<KeyBuffer, KeyBuffer>;
 // iterator orders equal keys in different SST files arbitrarily; the resolver orders them by SST
 // file, which gives the same sample blocks.
 //
-// Init() and Resolve() return NotSupported if an SST file has no cumulative entry counts in its
-// index (see rocksdb_write_cumulative_index_entry_counts), and the caller then walks the SST index.
+// Init() and Resolve() return NotSupported if an SST file has a multi-level index without
+// cumulative entry counts (see rocksdb_write_cumulative_index_entry_counts), or a single-level
+// index with index_block_restart_interval > 1. The caller then walks the SST index.
 //
 // Not thread-safe: every call moves the SST files' index iterators.
 class SampleBlockResolver {

@@ -47,8 +47,9 @@ DECLARE_bool(rocksdb_write_cumulative_index_entry_counts);
 DEFINE_RUNTIME_PREVIEW_bool(analyze_sample_blocks_by_position, false,
     "Have ANALYZE pick sample blocks by position, using the counts that "
     "rocksdb_write_cumulative_index_entry_counts writes into SST indexes. Requires that flag to be "
-    "on. A tablet walks the index instead if any of its SST files has no cumulative entry counts, "
-    "such as one written before the counts were on.");
+    "on. A tablet walks the index instead if any of its SST files has a multi-level index without "
+    "cumulative entry counts, such as one written before the counts were on, or a single-level "
+    "index with index_block_restart_interval > 1.");
 
 DEFINE_validator(analyze_sample_blocks_by_position,
     FLAG_REQUIRES_FLAG_VALIDATOR(rocksdb_write_cumulative_index_entry_counts));
@@ -794,8 +795,8 @@ Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::GetSampleBlocks(
     if (blocks.ok()) {
       return blocks;
     }
-    // NotSupported is expected, for example for an SST file written without counts. Other errors,
-    // such as Corruption in an SST index, still fall back but are worth a warning.
+    // NotSupported is expected, for example for a multi-level SST index written without counts.
+    // Other errors, such as Corruption in an SST index, still fall back but are worth a warning.
     if (blocks.status().IsNotSupported()) {
       LOG_WITH_PREFIX_AND_FUNC(INFO)
           << "Walking the index, can't pick sample blocks by position: " << blocks.status();

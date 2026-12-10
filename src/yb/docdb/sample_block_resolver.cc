@@ -69,7 +69,8 @@ Result<uint64_t> ItemsEnd(
 
 // Init() numbers a file's items from the data block count in its table properties, so the count
 // must match the index: a wrong one would misplace the skipped last entry without an error.
-// NotSupported if the file has no cumulative entry counts.
+// NotSupported for a multi-level index without cumulative entry counts, or a single-level index
+// with index_block_restart_interval > 1.
 Status CheckSeekableByPosition(
     rocksdb::DataBlockAwareIndexInternalIterator* iter, uint64_t num_data_blocks) {
   if (num_data_blocks == 0) {
@@ -133,7 +134,8 @@ Status SampleBlockResolver::Init() {
     File file;
     file.iter = iter;
 
-    // NotSupported if the file has no cumulative entry counts.
+    // NotSupported for a multi-level index without cumulative entry counts, or a single-level
+    // index with index_block_restart_interval > 1.
     file.begin = VERIFY_RESULT(iter->PositionOf(lower_bound_internal_key));
     SCHECK_LE(
         file.begin, sst_file.num_data_blocks, Corruption,

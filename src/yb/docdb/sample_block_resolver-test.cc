@@ -539,8 +539,8 @@ TEST_F(SampleBlockResolverTest, NumDataBlocksMismatch) {
 }
 
 // Picking sample blocks by position gives a subset of the walk's sample blocks, or all of them when
-// the sample is as large as the tablet. An SST file without counts makes GetSampleBlocks() walk the
-// SST index.
+// the sample is as large as the tablet. An SST file with a multi-level index and no counts makes
+// GetSampleBlocks() walk the SST index.
 TEST_F(SampleBlockResolverTest, GetSampleBlocksByPosition) {
   ASSERT_NO_FATALS(WriteHashFiles(4));
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = false;
