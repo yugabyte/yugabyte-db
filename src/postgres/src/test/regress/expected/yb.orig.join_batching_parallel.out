@@ -27,12 +27,10 @@ insert into u
 analyze r, s, t, u;
 set yb_enable_cbo = on;
 set yb_prefer_bnl = off; -- disable pre-BNL-hint compatibility mode
--- Force BNL by default
+-- Hash and merge joins are off, and each query names its joins and scans
+-- with hints.
 SET enable_hashjoin = off;
 SET enable_mergejoin = off;
-SET enable_seqscan = off;
-SET enable_material = off;
-SET enable_nestloop = off;
 SET yb_bnl_batch_size = 3;
 -- Run `query` batched in parallel, batched serially, and unbatched, and report
 -- each plan followed by how the three row sets compare.  A batching bug that
@@ -199,6 +197,7 @@ $q$);
                Index Cond: ((b = ANY (ARRAY[s.b, $4, $5])) AND (a = ANY (ARRAY[r.a, $7, $8])))
  -- unbatched
  Nested Loop
+   Join Filter: ((r.a = u.a) AND (s.b = t.b))
    ->  Nested Loop
          ->  Index Scan using t_pkey on t
          ->  Memoize
@@ -207,15 +206,18 @@ $q$);
                ->  Index Scan using r_pkey on r
                      Index Cond: (a = t.a)
                      Storage Filter: (x ~~ '%0%'::text)
-   ->  Nested Loop
-         ->  Index Scan using s_pkey on s
-               Index Cond: (b = t.b)
-         ->  Index Scan using u_pkey on u
-               Index Cond: ((a = r.a) AND (b = s.b))
+   ->  Materialize
+         ->  Nested Loop
+               ->  Index Scan using u_pkey on u
+               ->  Memoize
+                     Cache Key: u.b
+                     Cache Mode: logical
+                     ->  Index Scan using s_pkey on s
+                           Index Cond: (b = u.b)
  rows: parallel=41 serial=41 unbatched=41
  parallel vs unbatched: same rows
  serial vs unbatched: same rows
-(52 rows)
+(56 rows)
 
 -- Check stats of the results
 select count(*) nrows,
@@ -236,14 +238,9 @@ reset join_collapse_limit;
 -- and the probe list is built with one index into both batches, so it holds
 -- their diagonal instead of their cross product and rows go missing.
 --
--- No Leading hint: that hint is what enables the join pruning that rejects a
--- Gather at an intermediate join (#28510), and without it that pruning never
--- runs.  The explicit joins and the collapse limit fix the join tree instead,
--- and the data fixes the direction of the batched joins: t1a is small, t2 is
--- not, so each batched join is cheapest with t1a, or the filtered t2b, as its
--- batched outer.  t1b stays the outer of the top join only while the session
--- turns sequential scans off: with them on, the serial plan puts t1b, which a
--- sequential scan reads, on the inner side, where no join batches t1b.
+-- The Leading hint puts t1b on the outer side of the top join in all three
+-- runs; the explicit joins and the collapse limit fix the join tree, as in
+-- the test above (#28510).
 -- Expected: the top join cannot batch t1b without splitting the expression
 -- across two joins, so it stays a plain nested loop despite its YbBatchedNL
 -- hint, and all three runs return the same rows.
@@ -257,6 +254,8 @@ analyze t1, t2;
 set join_collapse_limit = 1;
 select bnl_variants($q$
 /*+
+  Leading((t1b (t1a (t2b t2a))))
+  SeqScan(t1b)
   IndexScan(t1a)
   IndexScan(t2a)
   IndexScan(t2b)
@@ -279,7 +278,6 @@ $q$);
    Disabled: true
    Join Filter: (t2a.b = (t1b.b + t1a.b))
    ->  Seq Scan on t1 t1b
-         Disabled: true
    ->  Gather
          Workers Planned: 2
          ->  YB Batched Nested Loop Join
@@ -296,6 +294,7 @@ $q$);
  Nested Loop
    Disabled: true
    Join Filter: (t2a.b = (t1b.b + t1a.b))
+   ->  Seq Scan on t1 t1b
    ->  YB Batched Nested Loop Join
          Join Filter: (t2a.a = t1a.a)
          ->  Index Scan using t1_pkey on t1 t1a
@@ -306,23 +305,25 @@ $q$);
                      Index Cond: (b <= 3)
                ->  Index Scan using t2_pkey on t2 t2a
                      Index Cond: ((b = ANY (ARRAY[t2b.a, $1, $2])) AND (a = ANY (ARRAY[t1a.a, $4, $5])))
-   ->  Seq Scan on t1 t1b
-         Disabled: true
  -- unbatched
  Nested Loop
+   Join Filter: (t2a.b = (t1b.b + t1a.b))
    ->  Seq Scan on t1 t1b
-         Disabled: true
-   ->  Nested Loop
-         ->  Index Scan using t1_pkey on t1 t1a
+   ->  Materialize
          ->  Nested Loop
-               Join Filter: ((t1b.b + t1a.b) = t2a.b)
-               ->  Index Scan using t2_pkey on t2 t2b
-                     Index Cond: ((a = (t1b.b + t1a.b)) AND (b <= 3))
-               ->  Index Scan using t2_pkey on t2 t2a
-                     Index Cond: ((a = t1a.a) AND (b = t2b.a))
+               Join Filter: (t2a.a = t1a.a)
+               ->  Nested Loop
+                     ->  Index Scan using t2_pkey on t2 t2a
+                     ->  Memoize
+                           Cache Key: t2a.b
+                           Cache Mode: logical
+                           ->  Index Scan using t2_pkey on t2 t2b
+                                 Index Cond: ((a = t2a.b) AND (b <= 3))
+               ->  Materialize
+                     ->  Index Scan using t1_pkey on t1 t1a
  rows: parallel=1152 serial=1152 unbatched=1152
  parallel vs unbatched: same rows
  serial vs unbatched: same rows
-(44 rows)
+(51 rows)
 
 reset join_collapse_limit;
