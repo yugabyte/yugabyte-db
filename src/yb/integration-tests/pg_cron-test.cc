@@ -1261,16 +1261,11 @@ TEST_F(PgCronCatalogVersionTest, JobWorkerProcedureIsLaggingAcrossCommits) {
   const auto [job_id, worker_pid] = ASSERT_RESULT(StartJob(cron_conn, "committer", "CALL p()"));
   ASSERT_OK(IncrementCatalogVersion(cron_conn));
 
-  // At the end of the job the worker clears has_version before it writes the idle state, so a
-  // sample that is not lagging must be followed by the worker turning idle or exiting.
+  // The worker reports idle before it clears has_version, so while it is active it must be counted.
   const auto sample_query = Format(
       "SELECT coalesce(state, ''), coalesce(catalog_version < $0, false)"
       " FROM pg_stat_activity WHERE pid = $1",
       kCurrentCatalogVersionSql, worker_pid);
-  auto job_done = [&cron_conn, &sample_query]() -> Result<bool> {
-    const auto rows = VERIFY_RESULT((cron_conn.FetchRows<std::string, bool>(sample_query)));
-    return rows.empty() || std::get<0>(rows.front()) == "idle";
-  };
   int samples = 0;
   const auto deadline = CoarseMonoClock::Now() + kTimeout;
   for (;;) {
@@ -1278,12 +1273,9 @@ TEST_F(PgCronCatalogVersionTest, JobWorkerProcedureIsLaggingAcrossCommits) {
     if (rows.empty() || std::get<0>(rows.front()) == "idle") {
       break;
     }
-    if (!std::get<1>(rows.front())) {
-      const auto s = WaitFor(job_done, 5s * kTimeMultiplier, "Wait for the job worker to finish");
-      ASSERT_TRUE(s.ok()) << s << ": job worker " << worker_pid << " not lagging in sample "
-                          << samples << ", backends:\n" << DumpBackends(cron_conn);
-      break;
-    }
+    ASSERT_TRUE(std::get<1>(rows.front()))
+        << "Job worker " << worker_pid << " not lagging in sample " << samples << ", backends:\n"
+        << DumpBackends(cron_conn);
     ++samples;
     ASSERT_LT(CoarseMonoClock::Now(), deadline) << "Job worker " << worker_pid << " did not exit";
     SleepFor(100ms);
