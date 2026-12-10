@@ -799,7 +799,7 @@ spec:
                             description: >
                               Not supported: audit log retention only works on VM universes, and
                               the operator manages Kubernetes universes. Leave it unset or 0; a
-                              value above 0 is rejected.
+                              new or changed value above 0 is rejected.
                             type: integer
                             minimum: 0
                       ycqlAuditConfig:
@@ -869,7 +869,7 @@ spec:
                             description: >
                               Not supported: audit log retention only works on VM universes, and
                               the operator manages Kubernetes universes. Leave it unset or 0; a
-                              value above 0 is rejected.
+                              new or changed value above 0 is rejected.
                             type: integer
                             minimum: 0
                       exporters:

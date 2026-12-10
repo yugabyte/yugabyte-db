@@ -105,7 +105,8 @@ func TestLogCleanupHandlesPostgresJsonlogFiles(t *testing.T) {
 			writeAgedFile(t, logDir, "postgresql-a.log.gz", randomKB(t, 600), 5*day)
 			writeAgedFile(t, logDir, "postgresql-b.json.gz", randomKB(t, 600), 4*day)
 			writeAgedFile(t, logDir, "postgresql-c.log.gz", randomKB(t, 600), 3*day)
-			// The script counts usage in whole KB, so a file under 1 KB is never gzipped.
+			// Gzipping stops once a pattern's plain files total no more than its budget, counted in
+			// whole KB, so these are large enough to keep the total above it.
 			writeAgedFile(t, logDir, "postgresql-1.log", randomKB(t, 5), 2*time.Hour)
 			writeAgedFile(t, logDir, "postgresql-1.json", randomKB(t, 5), 2*time.Hour)
 			writeAgedFile(t, logDir, "postgresql-2.json", []byte("{}\n"), time.Hour)
