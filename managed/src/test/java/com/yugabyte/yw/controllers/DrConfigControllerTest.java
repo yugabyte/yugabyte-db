@@ -1758,15 +1758,35 @@ public class DrConfigControllerTest extends PlatformGuiceApplicationBaseTest {
   }
 
   @Test
-  // A failed parameters edit leaves the xCluster config failed and the DR config state as it was;
-  // the same edit can be requested again even when the PITR configs already have the parameters.
-  public void testEditUnchangedPitrParamsAfterFailedEdit() throws Exception {
+  // A restart of the whole config that fails before it changes the DR config state leaves the DR
+  // config replicating or halted, and only the xCluster config failed. The edit would take the
+  // universe locks from the restart, which then could not be retried.
+  public void testEditUnchangedPitrParamsAfterFailedRestart() throws Exception {
     DrConfig drConfig = createDrConfigForPitrParamsEdit();
-    attachPitrConfig(drConfig, sourceUniverse, PITR_EDIT_RETENTION_PERIOD_SEC);
-    attachPitrConfig(drConfig, targetUniverse, PITR_EDIT_RETENTION_PERIOD_SEC);
     drConfig.getActiveXClusterConfig().updateStatus(XClusterConfigStatusType.Failed);
 
-    assertUnchangedPitrParamsEditIsSubmitted(drConfig);
+    for (State state : List.of(State.Replicating, State.Halted)) {
+      drConfig.setState(state);
+      drConfig.update();
+
+      Result result = assertPlatformException(() -> editWithUnchangedPitrParams(drConfig));
+
+      assertBadRequest(result, "EditDrConfigParams task is not allowed; with status `Failed`");
+    }
+    verify(mockCommissioner, never()).submit(any(), any());
+  }
+
+  @Test
+  // The xCluster config stays in this status when a task that changes the replication does not
+  // finish.
+  public void testEditIsRejectedWhenXClusterConfigIsUpdating() throws Exception {
+    DrConfig drConfig = createDrConfigForPitrParamsEdit();
+    drConfig.getActiveXClusterConfig().updateStatus(XClusterConfigStatusType.Updating);
+
+    Result result = assertPlatformException(() -> editWithUnchangedPitrParams(drConfig));
+
+    assertBadRequest(result, "EditDrConfigParams task is not allowed; with status `Updating`");
+    verify(mockCommissioner, never()).submit(any(), any());
   }
 
   @Test

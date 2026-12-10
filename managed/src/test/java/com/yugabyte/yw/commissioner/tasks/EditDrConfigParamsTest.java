@@ -369,9 +369,12 @@ public class EditDrConfigParamsTest extends CommissionerBaseTest {
     // The DR config must not claim the parameters that were not applied, which also keeps the
     // same edit from being rejected as a no-op.
     assertDrConfigPitrParams(OLD_RETENTION_SEC, OLD_INTERVAL_SEC);
-    assertEquals(
-        XClusterConfigStatusType.Failed,
-        XClusterConfig.getOrBadRequest(xClusterConfig.getUuid()).getStatus());
+    // The replication is not affected, so the failed edit must not make it look failed.
+    assertStates(
+        State.Replicating,
+        XClusterConfigStatusType.Running,
+        SourceUniverseState.ReplicatingData,
+        TargetUniverseState.ReceivingData);
     // Only the ownership of the deleted PITR config that was not created for DR is recorded.
     assertTrue(isPitrConfigExternallyOwned(targetUniverse));
     assertFalse(isPitrConfigExternallyOwned(sourceUniverse));
@@ -487,10 +490,11 @@ public class EditDrConfigParamsTest extends CommissionerBaseTest {
         TargetUniverseState.DrFailed);
   }
 
-  // A failed edit marks the xCluster config as failed. Running the edit again on a halted DR
-  // config must bring the xCluster config back to not set up, not to running.
+  // An xCluster config is failed when the task that sets up its replication failed, for example a
+  // restart to repair a halted DR config. The edit is not accepted then, and if it runs anyway, it
+  // must not hide that failure.
   @Test
-  public void testEditPitrParamsOnHaltedDrConfigAfterFailedEdit() {
+  public void testEditPitrParamsKeepsXClusterConfigFailed() {
     Map<UUID, PitrConfig> pitrConfigs = haltDrConfig();
     XClusterConfig.getOrBadRequest(xClusterConfig.getUuid())
         .updateStatus(XClusterConfigStatusType.Failed);
@@ -503,7 +507,7 @@ public class EditDrConfigParamsTest extends CommissionerBaseTest {
     assertPitrConfigsUntouched(pitrConfigs);
     assertStates(
         State.Halted,
-        XClusterConfigStatusType.Initialized,
+        XClusterConfigStatusType.Failed,
         SourceUniverseState.Unconfigured,
         TargetUniverseState.DrFailed);
   }

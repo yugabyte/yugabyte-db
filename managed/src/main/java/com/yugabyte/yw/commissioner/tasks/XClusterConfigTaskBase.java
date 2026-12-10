@@ -210,14 +210,16 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
         ImmutableList.of(
             TaskType.CreateXClusterConfig,
             TaskType.DeleteXClusterConfig,
-            TaskType.RestartXClusterConfig));
+            TaskType.RestartXClusterConfig,
+            TaskType.EditDrConfigParams));
     STATUS_TO_ALLOWED_TASKS.put(
         XClusterConfigStatusType.Running,
         ImmutableList.of(
             TaskType.EditXClusterConfig,
             TaskType.DeleteXClusterConfig,
             TaskType.RestartXClusterConfig,
-            TaskType.SyncXClusterConfig));
+            TaskType.SyncXClusterConfig,
+            TaskType.EditDrConfigParams));
     STATUS_TO_ALLOWED_TASKS.put(
         XClusterConfigStatusType.Updating,
         ImmutableList.of(TaskType.DeleteXClusterConfig, TaskType.RestartXClusterConfig));

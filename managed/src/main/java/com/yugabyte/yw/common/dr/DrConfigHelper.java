@@ -305,12 +305,15 @@ public class DrConfigHelper {
     // Parse and validate request.
     Customer customer = Customer.getOrBadRequest(customerUUID);
     DrConfig drConfig = DrConfig.getValidConfigOrBadRequest(customer, drConfigUuid);
-    // The edit task takes over the universe locks and brings a failed xCluster config out of that
-    // status, so on a DR config whose setup, switchover or failover is not complete it would hide
-    // that and make the incomplete task impossible to retry.
+    // The edit task takes over the universe locks. So it must not run after a task that sets up
+    // or changes the replication (create, replace replica, restart, switchover, failover) failed
+    // or did not finish, because that task could not be retried anymore. The DR config state
+    // shows most of those. The xCluster config status shows the ones that fail before they
+    // change the DR config state, like a restart of the whole config.
     verifyTaskAllowed(drConfig, TaskType.EditDrConfigParams);
 
     XClusterConfig xClusterConfig = drConfig.getActiveXClusterConfig();
+    XClusterConfigController.verifyTaskAllowed(xClusterConfig, TaskType.EditDrConfigParams);
     Universe sourceUniverse =
         Universe.getOrBadRequest(xClusterConfig.getSourceUniverseUUID(), customer);
     Universe targetUniverse =
@@ -1225,12 +1228,6 @@ public class DrConfigHelper {
       return true;
     }
     XClusterConfig xClusterConfig = drConfig.getActiveXClusterConfig();
-    if (xClusterConfig.getStatus() == XClusterConfigStatusType.Failed) {
-      // A failed create, replace replica or restart also leaves this status, but with a DR config
-      // state in which the edit is not allowed. So this is expected to be a failed parameters
-      // edit, and running it again also brings the xCluster config back to the status it had.
-      return false;
-    }
     if (drConfig.isHalted()) {
       // The edit only stores the parameters on a halted DR config. The PITR configs get them
       // when the DR config is repaired.
