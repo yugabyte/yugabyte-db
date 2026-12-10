@@ -89,8 +89,10 @@ func runListTasks(
 func checkNoPagedOnlyFlags(cmd *cobra.Command, version string) error {
 	for _, f := range pagedOnlyTaskFlags {
 		if cmd.Flags().Changed(f) {
-			return fmt.Errorf("--%s needs YugabyteDB Anywhere %s or later; "+
-				"this YugabyteDB Anywhere is %s", f, pagedTaskListHelpVersion(), version)
+			return fmt.Errorf("--%s needs YugabyteDB Anywhere %s (stable) or %s (preview) "+
+				"or later; this YugabyteDB Anywhere is %s", f,
+				util.YBAAllowPagedTaskListMinStableVersion,
+				util.YBAAllowPagedTaskListMinPreviewVersion, version)
 		}
 	}
 	return nil
@@ -138,7 +140,7 @@ func listTasksPaged(
 	writeTasks(taskCtx, tasks)
 }
 
-// listTasksV1 is the list for a YBA without the paged task API
+// listTasksV1 is the v1 task list, used when PREVIEW is off or the YBA has no paged task API
 func listTasksV1(
 	cmd *cobra.Command,
 	authAPI *ybaAuthClient.AuthAPIClient,
