@@ -71,6 +71,8 @@ const (
 
 	// AzureStorageSasTokenEnv env variable name azure storage config
 	AzureStorageSasTokenEnv = "AZURE_STORAGE_SAS_TOKEN"
+	// UseAzureIAM field name to denote in Json request
+	UseAzureIAM = "USE_AZURE_IAM"
 
 	// AzureClientIDField field name to denote in Json request
 	AzureClientIDField = "CLIENT_ID"
@@ -217,6 +219,12 @@ const (
 	// stable and preview versions for attach/detach feature on YBA CLI
 	YBAAllowNewAttachDetachMinStableVersion  = "2025.2.0.0-b1"
 	YBAAllowNewAttachDetachMinPreviewVersion = "2.27.0.0-b151"
+
+	// YBAAllowPagedTaskListMinStableVersion and YBAAllowPagedTaskListMinPreviewVersion
+	// specify the minimum versions for the v2 paged task list API with working time filters
+	// (PLAT-22318)
+	YBAAllowPagedTaskListMinStableVersion  = "2026.2.0.0-b0"
+	YBAAllowPagedTaskListMinPreviewVersion = "2.31.0.7521-b0"
 
 	MinCLIStableVersion  = "2024.1.0.0-b4"
 	MinCLIPreviewVersion = "2.21.0.0-b545"
@@ -379,6 +387,8 @@ const (
 	AbortTaskStatus = "Abort"
 	// AbortedTaskStatus task status
 	AbortedTaskStatus = "Aborted"
+	// PausedTaskStatus task status
+	PausedTaskStatus = "Paused"
 )
 
 // Allowed states for support bundle

@@ -295,7 +295,8 @@ class TabletSnapshotsTest : public YBTest {
 
   OpId RegularDbFlushedOpId() {
     return docdb::MaxPersistentOpIdForDb(
-        harness_->tablet()->regular_db(), /* invalid_if_no_new_data = */ false);
+        harness_->tablet()->regular_db(), /* invalid_if_no_new_data = */ false,
+        storage::IncludeMemTableWithoutEntries::kTrue);
   }
 
   uint64_t NumRegularDbSSTFiles() {

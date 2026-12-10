@@ -105,6 +105,9 @@ DECLARE_uint32(wait_for_ysql_backends_catalog_version_client_master_rpc_timeout_
 DECLARE_bool(use_node_hostname_for_local_tserver);
 DECLARE_int32(ysql_ddl_rpc_timeout_sec);
 
+// TODO(#20713): Turn into an AutoFlag before enabling it by default. Packed rows go to the tablet
+// leaders, and in a cluster being upgraded an old leader may not accept the format a new pggate
+// packs, e.g. packed row V2 when it writes the row column by column.
 DEFINE_RUNTIME_PREVIEW_bool(ysql_pack_inserted_value, false,
      "Enabled packing inserted columns into a single packed value in postgres layer.");
 
@@ -1867,7 +1870,7 @@ Status PgApiImpl::FetchRequestedYbctids(
   return select.Exec(exec_params);
 }
 
-Status PgApiImpl::BindYbctids(PgStatement* handle, int n, uintptr_t* ybctids) {
+Status PgApiImpl::BindYbctids(PgStatement* handle, int n, uint64_t* ybctids) {
   const auto sz = yb::make_unsigned(n);
   const auto ybctids_span = std::span{ybctids, sz};
   VERIFY_RESULT_REF(GetStatementAs<PgSelect>(handle)).SetRequestedYbctids(

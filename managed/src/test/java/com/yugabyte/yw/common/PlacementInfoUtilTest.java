@@ -3594,21 +3594,38 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     Cluster cluster = new Cluster(ClusterType.PRIMARY, userIntent);
     cluster.uuid = clusterUUID;
 
-    // Checking cloud provider - have infinite number nodes.
+    // Checking cloud provider - have infinite number nodes. The tracker takes the cloud type from
+    // the zone's provider, so the zones have to belong to a real AWS provider.
+    Provider awsProvider = ModelFactory.newProvider(customer, aws);
+    Region awsRegion = getOrCreate(awsProvider, "aws-r1");
+    AvailabilityZone awsZ1 =
+        AvailabilityZone.createOrThrow(awsRegion, "aws-z1", "aws-z1", "subnet-a1");
+    AvailabilityZone awsZ2 =
+        AvailabilityZone.createOrThrow(awsRegion, "aws-z2", "aws-z2", "subnet-a2");
+    NodeDetails awsNode = new NodeDetails();
+    awsNode.azUuid = awsZ1.getUuid();
+    awsNode.state = ToBeAdded;
+    awsNode.cloudInfo = new CloudSpecificInfo();
+    awsNode.cloudInfo.instance_type = ApiUtils.UTIL_INST_TYPE;
+    awsNode.placementUuid = clusterUUID;
+
     pi.setProviderType(CloudType.aws);
     AvailableNodeTracker awsNodeTracker =
-        new AvailableNodeTracker(clusterUUID, Collections.singletonList(cluster), currentNodes);
-    assertEquals(Integer.MAX_VALUE, awsNodeTracker.getAvailableForZone(z1.getUuid()));
+        new AvailableNodeTracker(
+            clusterUUID, Collections.singletonList(cluster), Collections.singletonList(awsNode));
+    assertEquals(Integer.MAX_VALUE, awsNodeTracker.getAvailableForZone(awsZ1.getUuid()));
     assertEquals(
         Integer.MAX_VALUE,
-        awsNodeTracker.getAvailableForZone(z1.getUuid(), UniverseTaskBase.ServerType.MASTER));
+        awsNodeTracker.getAvailableForZone(awsZ1.getUuid(), UniverseTaskBase.ServerType.MASTER));
     assertEquals(
         Integer.MAX_VALUE,
-        awsNodeTracker.getAvailableForZone(z1.getUuid(), UniverseTaskBase.ServerType.TSERVER));
-    assertEquals(Integer.MAX_VALUE, awsNodeTracker.getAvailableForZone(z3.getUuid()));
-    awsNodeTracker.acquire(z1.getUuid());
-    awsNodeTracker.acquire(z1.getUuid(), UniverseTaskBase.ServerType.MASTER);
-    awsNodeTracker.acquire(z3.getUuid());
+        awsNodeTracker.getAvailableForZone(awsZ1.getUuid(), UniverseTaskBase.ServerType.TSERVER));
+    assertEquals(Integer.MAX_VALUE, awsNodeTracker.getAvailableForZone(awsZ2.getUuid()));
+    awsNodeTracker.acquire(awsZ1.getUuid());
+    awsNodeTracker.acquire(awsZ1.getUuid(), UniverseTaskBase.ServerType.MASTER);
+    awsNodeTracker.acquire(awsZ2.getUuid());
+    // Onprem zones stay limited even when the intent names AWS, e.g. while a provider is added.
+    assertEquals(0, awsNodeTracker.getAvailableForZone(z3.getUuid()));
 
     // Checking onprem.
     pi.setProviderType(CloudType.onprem);
@@ -4568,6 +4585,34 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
   }
 
   @Test
+  public void testConfigureChangeRFAndAssignPublicIP() {
+    Customer customer =
+        ModelFactory.testCustomer("customer", String.format("Test Customer %s", "customer"));
+    Provider provider = ModelFactory.newProvider(customer, aws);
+    Universe existing =
+        createFromConfig(provider, "Existing", "r1-z1r1-1-1;r1-z2r1-1-1;r1-z3r1-1-1");
+
+    UniverseDefinitionTaskParams params = new UniverseDefinitionTaskParams();
+    params.setUniverseUUID(existing.getUniverseUUID());
+    params.currentClusterType = ClusterType.PRIMARY;
+    params.clusters = existing.getUniverseDetails().clusters;
+    params.nodeDetailsSet = existing.getUniverseDetails().nodeDetailsSet;
+    UserIntent userIntent = params.getPrimaryCluster().userIntent;
+    userIntent.replicationFactor = 5;
+    userIntent.numNodes = 5;
+    userIntent.assignPublicIP = !userIntent.assignPublicIP;
+
+    UnsupportedOperationException ex =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () ->
+                PlacementInfoUtil.updateUniverseDefinition(
+                    params, customer.getId(), params.getPrimaryCluster().uuid, EDIT));
+    assertEquals(
+        "Cannot change anything but placement if replication factor is altered.", ex.getMessage());
+  }
+
+  @Test
   public void testChangeReplicasNum() {
     Customer customer =
         ModelFactory.testCustomer("customer", String.format("Test Customer %s", "customer"));
@@ -5327,7 +5372,7 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
     PlacementCloud mergedCloud = merged.cloudList.get(0);
     assertEquals(cloudUuid, mergedCloud.uuid);
     assertEquals("aws", mergedCloud.code);
-    assertEquals(region1Uuid, mergedCloud.defaultRegion);
+    assertNull(mergedCloud.defaultRegion); // Default region is ignored.
     assertEquals(2, mergedCloud.regionList.size());
     assertEquals("lb.example.com", mergedCloud.regionList.get(0).lbFQDN);
 

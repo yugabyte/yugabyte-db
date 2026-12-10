@@ -907,10 +907,11 @@ Result<ReadQuery::ReadRestartInfo> ReadQuery::DoReadImpl() {
     size_t total_num_rows_read = 0;
     auto* metadata = tablet()->metadata();
     for (const auto& pgsql_read_req : req_->pgsql_batch()) {
+      auto request_table_info = VERIFY_RESULT(metadata->GetTableInfo(pgsql_read_req.table_id()));
       // For colocated secondary index scans, the inner nested index_request targets the index.
-      auto table_info = VERIFY_RESULT(metadata->GetTableInfo(pgsql_read_req.has_index_request()
-          ? pgsql_read_req.index_request().table_id()
-          : pgsql_read_req.table_id()));
+      auto table_info = pgsql_read_req.has_index_request()
+          ? VERIFY_RESULT(metadata->GetTableInfo(pgsql_read_req.index_request().table_id()))
+          : request_table_info;
       if (table_info->index_info && read_time_ &&
           PREDICT_TRUE(!FLAGS_TEST_disable_index_birth_time_check)) {
         // Reject reads arriving at index with a read time earlier than the index birth time.
@@ -964,8 +965,9 @@ Result<ReadQuery::ReadRestartInfo> ReadQuery::DoReadImpl() {
       tablet::PgsqlReadRequestResult result(resp_->arena(), &context_.sidecars().Start());
       TRACE("Start HandlePgsqlReadRequest");
       RETURN_NOT_OK(abstract_tablet_->HandlePgsqlReadRequest(
-          read_operation_data, !allow_retry_ /* is_explicit_request_read_time */, pgsql_read_req,
-          req_->transaction(), req_->subtransaction(), &result));
+          read_operation_data, !allow_retry_ /* is_explicit_request_read_time */,
+          request_table_info, pgsql_read_req, req_->transaction(), req_->subtransaction(),
+          &result));
 
       total_num_rows_read += result.num_rows_read;
 
