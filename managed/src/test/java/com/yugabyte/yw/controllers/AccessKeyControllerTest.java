@@ -72,6 +72,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -82,6 +83,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.pekko.stream.javadsl.FileIO;
 import org.apache.pekko.stream.javadsl.Source;
 import org.apache.pekko.util.ByteString;
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Ignore;
 import org.junit.Test;
@@ -1058,6 +1060,27 @@ public class AccessKeyControllerTest extends FakeDBApplication {
     rotation.save();
     assertOk(deleteAccessKey(defaultProvider.getUuid(), "new-key"));
     assertNull(AccessKey.get(defaultProvider.getUuid(), "new-key"));
+  }
+
+  @Test
+  public void testDeleteAccessKeyWithUnsearchableKeyDirectory() throws IOException {
+    // Root ignores directory permissions.
+    Assume.assumeFalse("root".equals(System.getProperty("user.name")));
+    Path keyDir = Files.createTempDirectory("access-key");
+    KeyInfo keyInfo = new KeyInfo();
+    keyInfo.privateKey = createTempFile(keyDir.toString(), "private.pem", "PRIVATE-KEY");
+    AccessKey.create(defaultProvider.getUuid(), "key-code-1", keyInfo);
+    // Without search permission on its directory, the key file can be neither stat'd nor deleted.
+    Files.setPosixFilePermissions(keyDir, PosixFilePermissions.fromString("rw-------"));
+    try {
+      Result result =
+          assertPlatformException(() -> deleteAccessKey(defaultProvider.getUuid(), "key-code-1"));
+      assertBadRequest(result, "Failed to delete");
+      assertNotNull(AccessKey.get(defaultProvider.getUuid(), "key-code-1"));
+    } finally {
+      Files.setPosixFilePermissions(keyDir, PosixFilePermissions.fromString("rwx------"));
+    }
+    assertTrue(Files.exists(Paths.get(keyInfo.privateKey)));
   }
 
   @Test

@@ -18,7 +18,6 @@ import com.yugabyte.yw.models.FileData;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.ProviderDetails;
 import com.yugabyte.yw.models.Region;
-import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -262,9 +261,11 @@ public class AccessKeyHandler {
     if (StringUtils.isBlank(filePath)) {
       return;
     }
-    File file = new File(filePath);
-    if (file.exists() && !file.delete()) {
-      log.error("Failed to delete {}", filePath);
+    try {
+      // Unlike File.exists(), this reports a permission error instead of treating the file as gone.
+      Files.deleteIfExists(Path.of(filePath));
+    } catch (IOException e) {
+      log.error("Failed to delete {}", filePath, e);
       throw new PlatformServiceException(
           BAD_REQUEST, String.format("Failed to delete %s", filePath));
     }
