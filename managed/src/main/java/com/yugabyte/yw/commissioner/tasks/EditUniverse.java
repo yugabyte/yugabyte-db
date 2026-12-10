@@ -253,6 +253,15 @@ public class EditUniverse extends EditUniverseTaskBase {
               u -> ManagedLoadBalancerUtil.clearTakenOverNames(u.getCluster(cluster.uuid)));
         }
       }
+      // No cluster may have ended the rollback-safe window: none changed nodes, placement,
+      // tablespaces or load balancers. The steps below, such as the orphaned load balancer
+      // deletes, still come after it.
+      createMarkRollbackUnsafeTaskOnce();
+      if (!placementPushQueued) {
+        // Every pushed placement is unchanged, so this only makes sure the masters have it.
+        createPlacementInfoTask(null /* additional blacklist */, taskParams().clusters)
+            .setSubTaskGroupType(SubTaskGroupType.WaitForDataMigration);
+      }
       if (deleteCapacityReservation) {
         createDeleteCapacityReservationTask();
       }

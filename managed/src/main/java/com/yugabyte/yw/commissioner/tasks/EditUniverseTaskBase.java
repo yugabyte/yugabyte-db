@@ -3,6 +3,7 @@ package com.yugabyte.yw.commissioner.tasks;
 
 import static play.mvc.Http.Status.BAD_REQUEST;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Sets;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
@@ -61,6 +62,9 @@ import org.yb.CommonNet.PlacementInfoPB;
 public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
 
   protected UniverseDefinitionTaskParams prevState;
+
+  // Whether an editCluster call above queued the placement push, which carries every cluster.
+  protected boolean placementPushQueued;
 
   @Inject
   public EditUniverseTaskBase(BaseTaskDependencies baseTaskDependencies) {
@@ -404,37 +408,25 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
               false /* isLeaderBlacklist */)
           .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
     }
-    // Placement change remains a checkpoint for edits with no tserver add/remove (idempotent).
-    // A cluster this edit leaves alone hands it to the next cluster: the push carries every
-    // cluster's new placement, so the primary of a read replica edit would otherwise end the
-    // rollback-safe window before the read replica creates its VMs. Freeze has already saved the
-    // new load balancer settings, so they can't show a change: a cluster whose load balancer is on
-    // never defers, nor does one that will delete a load balancer (a turn-off or a leftover), since
-    // rollback can't bring a deleted one back.
-    ManagedLoadBalancerState lbState = universe.getUniverseDetails().getManagedLoadBalancerState();
-    List<ManagedLoadBalancer> plannedLbs =
-        ManagedLoadBalancerUtil.planLoadBalancers(cluster, lbState);
-    // Also the delete filter below, so the deferral can't miss a load balancer it deletes.
-    Predicate<ManagedLoadBalancer> isUnplannedLb =
-        lb ->
-            lb.getClusterUuid().equals(cluster.uuid) && plannedLbs.stream().noneMatch(lb::matches);
-    boolean deletesLoadBalancers =
-        lbState != null && lbState.getLoadBalancers().stream().anyMatch(isUnplannedLb);
-    boolean deferToNextCluster =
-        !cluster.uuid.equals(clusters.get(clusters.size() - 1).uuid)
-            && nodesToProvision.isEmpty()
-            && nodesToBeRemoved.isEmpty()
-            && newMasters.isEmpty()
-            && removeMasters.isEmpty()
-            && newTservers.isEmpty()
-            && tserversToBeRemoved.isEmpty()
-            && !ManagedLoadBalancerUtil.isEnabled(cluster)
-            && !deletesLoadBalancers
-            && isPushedPlacementSame(existingCluster, cluster);
-    if (!deferToNextCluster) {
+    // The push carries every cluster's target placement, so it ends the rollback-safe window for
+    // all of them. A cluster that changes neither its nodes nor its pushed placement leaves it to
+    // one that does, or to the caller after the cluster loop: the unchanged primary of a read
+    // replica edit would otherwise push before the read replica creates its VMs. A cluster that
+    // changes nodes still pushes here, ahead of its master moves and node destroys.
+    boolean changesNodes =
+        !nodesToProvision.isEmpty()
+            || !nodesToBeRemoved.isEmpty()
+            || !newMasters.isEmpty()
+            || !removeMasters.isEmpty()
+            || !newTservers.isEmpty()
+            || !tserversToBeRemoved.isEmpty();
+    // On a retry, existingCluster is the saved cluster, which reads the same once this cluster's
+    // UpdateUniverseIntent ran. Its push ran before that in the earlier attempt.
+    if (moveMastersFirst || changesNodes || !isPushedPlacementSame(existingCluster, cluster)) {
       createMarkRollbackUnsafeTaskOnce();
       createPlacementInfoTask(null /* additional blacklist */, taskParams().clusters)
           .setSubTaskGroupType(SubTaskGroupType.WaitForDataMigration);
+      placementPushQueued = true;
     }
 
     if (cluster.isGeoPartitioned() && cluster.userIntent.enableYSQL) {
@@ -461,7 +453,7 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
         }
       }
       if (!newPartitions.isEmpty() || !toMove.isEmpty()) {
-        // A tablespace change can come without a placement change, which defers the checkpoint.
+        // A tablespace change can come without a placement push from this cluster.
         createMarkRollbackUnsafeTaskOnce();
       }
       if (!newPartitions.isEmpty()) {
@@ -493,6 +485,12 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
           .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
     }
 
+    if (ManagedLoadBalancerUtil.isEnabled(cluster)
+        && ManagedLoadBalancerUtil.usesOwnLoadBalancer(cluster)) {
+      // A takeover registers the nodes in the user's load balancer and then clears its names, so
+      // a rollback would treat it as ours and could delete it.
+      createMarkRollbackUnsafeTaskOnce();
+    }
     // Add new nodes to load balancer.
     createManageLoadBalancerTasks(
         createLoadBalancerMap(taskParams(), ImmutableList.of(cluster), null, null));
@@ -550,6 +548,16 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
     // Delete the load balancers of the cluster that the new placement does not call for, after
     // their nodes are gone. This also cleans up a load balancer left by an edit that was rolled
     // back.
+    ManagedLoadBalancerState lbState = universe.getUniverseDetails().getManagedLoadBalancerState();
+    List<ManagedLoadBalancer> plannedLbs =
+        ManagedLoadBalancerUtil.planLoadBalancers(cluster, lbState);
+    Predicate<ManagedLoadBalancer> isUnplannedLb =
+        lb ->
+            lb.getClusterUuid().equals(cluster.uuid) && plannedLbs.stream().noneMatch(lb::matches);
+    if (lbState != null && lbState.getLoadBalancers().stream().anyMatch(isUnplannedLb)) {
+      // Rollback can't recreate a deleted load balancer.
+      createMarkRollbackUnsafeTaskOnce();
+    }
     createDeleteManagedLoadBalancerTasks(isUnplannedLb, false /* ignoreErrors */);
 
     // Stop scrapping metrics from TServers that is set to be removed
@@ -571,7 +579,8 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
    * Whether UpdatePlacementInfo would push the same placement for this cluster before and after the
    * edit: its replicas per zone and replication factor, and for the primary the leader zones.
    */
-  private static boolean isPushedPlacementSame(Cluster before, Cluster after) {
+  @VisibleForTesting
+  static boolean isPushedPlacementSame(Cluster before, Cluster after) {
     PlacementInfoPB.Builder beforePB = PlacementInfoPB.newBuilder();
     PlacementInfoPB.Builder afterPB = PlacementInfoPB.newBuilder();
     ModifyUniverseConfig.generatePlacementInfoPB(beforePB, before);
