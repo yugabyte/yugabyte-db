@@ -1,0 +1,272 @@
+// Copyright (c) YugabyteDB, Inc.
+
+package com.yugabyte.yw.cloud.network;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.google.api.services.compute.model.Firewall;
+import com.google.api.services.compute.model.Network;
+import com.google.api.services.compute.model.NetworkPeering;
+import com.google.api.services.compute.model.Route;
+import com.google.api.services.compute.model.Subnetwork;
+import com.google.inject.Inject;
+import com.google.inject.Singleton;
+import com.yugabyte.yw.cloud.gcp.GCPProjectApiClient;
+import com.yugabyte.yw.cloud.gcp.GCPProjectApiClientFactory;
+import com.yugabyte.yw.cloud.network.IngressRule.PortRange;
+import com.yugabyte.yw.cloud.network.IngressRule.Source;
+import com.yugabyte.yw.cloud.network.NetworkFacts.HostRoute;
+import com.yugabyte.yw.cloud.network.NetworkFacts.Reach;
+import com.yugabyte.yw.cloud.network.NetworkFacts.RuleSet;
+import com.yugabyte.yw.cloud.network.NetworkFacts.SubnetFact;
+import com.yugabyte.yw.commissioner.Common.CloudType;
+import com.yugabyte.yw.common.CloudQueryHelper;
+import com.yugabyte.yw.common.GCPUtil;
+import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.Region;
+import com.yugabyte.yw.models.helpers.CloudInfoInterface;
+import com.yugabyte.yw.models.helpers.provider.GCPCloudInfo;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.EnumSet;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import javax.annotation.Nullable;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
+
+/**
+ * Reads, for a GCP provider, the CIDR of each region's subnet, the network's ingress firewall rules
+ * that apply to the nodes (those with no target, or targeting a tag the nodes carry), and how the
+ * YBA host's network reaches the provider's: the same network, an active peering, or a route.
+ *
+ * <p>A network firewall policy isn't evaluated: when the network has one, a port found closed is
+ * only a warning. Hierarchical firewall policies of the organization aren't visible to the project
+ * and aren't checked.
+ */
+@Slf4j
+@Singleton
+public class GcpNetworkFactsCollector implements NetworkFactsCollector {
+
+  private final GCPProjectApiClientFactory clientFactory;
+  private final CloudQueryHelper cloudQueryHelper;
+
+  @Inject
+  public GcpNetworkFactsCollector(
+      GCPProjectApiClientFactory clientFactory, CloudQueryHelper cloudQueryHelper) {
+    this.clientFactory = clientFactory;
+    this.cloudQueryHelper = cloudQueryHelper;
+  }
+
+  @Override
+  public NetworkFacts collect(Provider provider, @Nullable Ipv4Cidr hostIp) {
+    GCPCloudInfo cloudInfo = CloudInfoInterface.get(provider);
+    String network = GCPUtil.getVpcNetwork(cloudInfo);
+    String project = GCPUtil.getVpcProject(cloudInfo);
+    GCPProjectApiClient client = clientFactory.getClient(provider);
+    List<String> warnings = new ArrayList<>();
+
+    Set<String> nodeTags = new HashSet<>(GCPUtil.YB_DEFAULT_INSTANCE_TAGS);
+    if (StringUtils.isNotEmpty(cloudInfo.getYbFirewallTags())) {
+      Arrays.stream(cloudInfo.getYbFirewallTags().split("\\s*,\\s*"))
+          .filter(StringUtils::isNotBlank)
+          .forEach(nodeTags::add);
+    }
+    List<IngressRule> rules = new ArrayList<>();
+    boolean firewallIncomplete = false;
+    try {
+      String filter =
+          String.format(
+              "(network eq %s)(direction eq INGRESS)(disabled eq false)",
+              String.format(GCPUtil.NETWORK_SELFLINK, project, network));
+      for (Firewall firewall : client.getFirewallRules(filter, project)) {
+        rules.addAll(toRules(firewall, nodeTags));
+      }
+      if (client.getNetworkFirewallPolicy(network, project) != null) {
+        firewallIncomplete = true;
+        warnings.add(
+            String.format(
+                "network.network: network %s has a network firewall policy, which YBA doesn't"
+                    + " evaluate: ports found closed are reported as warnings",
+                network));
+      }
+    } catch (RuntimeException e) {
+      log.warn("Failed to read the firewall rules of GCP network {}", network, e);
+      warnings.add(
+          String.format(
+              "network.network: could not read the firewall rules of network %s: %s",
+              network, e.getMessage()));
+      firewallIncomplete = true;
+    }
+    RuleSet ruleSet =
+        new RuleSet("network.firewall_tags", "The firewall rules of network " + network, rules);
+
+    HostRoute hostRoute = hostIp == null ? null : hostRoute(client, project, network, hostIp);
+
+    List<SubnetFact> subnets = new ArrayList<>();
+    for (int i = 0; i < provider.getRegions().size(); i++) {
+      Region region = provider.getRegions().get(i);
+      String subnet = region.getZones().get(0).getSubnet();
+      String field = String.format("network.regions[%d].subnet", i);
+      Ipv4Cidr cidr = null;
+      try {
+        Subnetwork subnetwork = client.getSubnetwork(project, region.getCode(), subnet);
+        cidr = Ipv4Cidr.parse(subnetwork.getIpCidrRange()).orElse(null);
+      } catch (Exception e) {
+        log.warn("Failed to read GCP subnet {} of region {}", subnet, region.getCode(), e);
+        warnings.add(
+            String.format("%s: could not read subnet %s: %s", field, subnet, e.getMessage()));
+      }
+      subnets.add(new SubnetFact(field, subnet, cidr, List.of(ruleSet), hostRoute, false));
+    }
+    return new NetworkFacts(subnets, warnings, firewallIncomplete);
+  }
+
+  /**
+   * All subnets of a GCP network route to each other, and so do networks peered with it. The
+   * network has one route table for all regions, so the result is the same for each subnet.
+   */
+  private HostRoute hostRoute(
+      GCPProjectApiClient client, String project, String network, Ipv4Cidr hostIp) {
+    try {
+      JsonNode hostInfo = cloudQueryHelper.getCurrentHostInfo(CloudType.gcp);
+      String hostNetwork = hostInfo.path("network").asText(null);
+      if (network.equals(hostNetwork)) {
+        return new HostRoute(Reach.ROUTED, false, "the YBA host is in network " + network);
+      }
+      Network gcpNetwork = client.getNetwork(project, network);
+      List<NetworkPeering> peerings =
+          Optional.ofNullable(gcpNetwork.getPeerings()).orElse(Collections.emptyList());
+      for (NetworkPeering peering : peerings) {
+        if (hostNetwork != null
+            && "ACTIVE".equals(peering.getState())
+            && StringUtils.substringAfterLast(peering.getNetwork(), "/").equals(hostNetwork)) {
+          return new HostRoute(
+              Reach.ROUTED, false, "network peering " + peering.getName() + " is active");
+        }
+      }
+      String filter =
+          String.format("network eq %s", String.format(GCPUtil.NETWORK_SELFLINK, project, network));
+      for (Route route : client.getRoutes(filter, project)) {
+        Optional<Ipv4Cidr> destination = Ipv4Cidr.parse(route.getDestRange());
+        // The default route to the internet gateway doesn't reach a private address.
+        if (destination.isPresent()
+            && !destination.get().equals(Ipv4Cidr.ANY)
+            && destination.get().contains(hostIp)) {
+          return new HostRoute(Reach.ROUTED, false, "route " + route.getName());
+        }
+      }
+      return new HostRoute(
+          Reach.NOT_ROUTED,
+          false,
+          String.format(
+              "network %s is not the YBA host's network (%s), has no active peering with it, and"
+                  + " has no route to the host",
+              network, hostNetwork));
+    } catch (Exception e) {
+      log.warn("Failed to read the routes of GCP network {}", network, e);
+      return new HostRoute(Reach.UNKNOWN, false, e.getMessage());
+    }
+  }
+
+  static List<IngressRule> toRules(Firewall firewall, Set<String> nodeTags) {
+    boolean anyTarget =
+        isEmpty(firewall.getTargetTags()) && isEmpty(firewall.getTargetServiceAccounts());
+    boolean nodeTarget =
+        !isEmpty(firewall.getTargetTags())
+            && firewall.getTargetTags().stream().anyMatch(nodeTags::contains);
+    if (!anyTarget && !nodeTarget) {
+      return List.of();
+    }
+    List<Ipv4Cidr> sources = new ArrayList<>();
+    Set<Source> tokens = EnumSet.noneOf(Source.class);
+    Optional.ofNullable(firewall.getSourceRanges())
+        .orElse(Collections.emptyList())
+        .forEach(
+            r ->
+                Ipv4Cidr.parse(r)
+                    .ifPresent(c -> AwsNetworkFactsCollector.addSource(c, sources, tokens)));
+    if (!isEmpty(firewall.getSourceTags())) {
+      tokens.add(
+          firewall.getSourceTags().stream().anyMatch(nodeTags::contains)
+              ? Source.NODES
+              : Source.UNRESOLVED);
+    }
+    if (!isEmpty(firewall.getSourceServiceAccounts())) {
+      tokens.add(Source.UNRESOLVED);
+    }
+    int priority = firewall.getPriority() == null ? 1000 : firewall.getPriority();
+    List<IngressRule> rules = new ArrayList<>();
+    if (firewall.getAllowed() != null) {
+      for (Firewall.Allowed allowed : firewall.getAllowed()) {
+        toRule(
+                firewall.getName(),
+                priority,
+                true,
+                allowed.getIPProtocol(),
+                allowed.getPorts(),
+                sources,
+                tokens)
+            .ifPresent(rules::add);
+      }
+    }
+    if (firewall.getDenied() != null) {
+      for (Firewall.Denied denied : firewall.getDenied()) {
+        toRule(
+                firewall.getName(),
+                priority,
+                false,
+                denied.getIPProtocol(),
+                denied.getPorts(),
+                sources,
+                tokens)
+            .ifPresent(rules::add);
+      }
+    }
+    return rules;
+  }
+
+  private static Optional<IngressRule> toRule(
+      String name,
+      int priority,
+      boolean allow,
+      String protocol,
+      @Nullable List<String> ports,
+      List<Ipv4Cidr> sources,
+      Set<Source> tokens) {
+    if (!"all".equalsIgnoreCase(protocol)
+        && !"tcp".equalsIgnoreCase(protocol)
+        && !"6".equals(protocol)) {
+      return Optional.empty();
+    }
+    List<PortRange> ranges = new ArrayList<>();
+    if (ports != null) {
+      for (String port : ports) {
+        parsePortRange(port).ifPresent(ranges::add);
+      }
+      if (!ports.isEmpty() && ranges.isEmpty()) {
+        // An empty list would mean all ports.
+        return Optional.empty();
+      }
+    }
+    return Optional.of(new IngressRule(priority, allow, true, ranges, sources, tokens, name));
+  }
+
+  /** A port or a range of ports, as "22" or "7000-7100". */
+  static Optional<PortRange> parsePortRange(String value) {
+    try {
+      String[] parts = value.trim().split("-", 2);
+      int from = Integer.parseInt(parts[0].trim());
+      int to = parts.length == 2 ? Integer.parseInt(parts[1].trim()) : from;
+      return Optional.of(new PortRange(from, to));
+    } catch (NumberFormatException e) {
+      return Optional.empty();
+    }
+  }
+
+  private static boolean isEmpty(@Nullable List<?> list) {
+    return list == null || list.isEmpty();
+  }
+}

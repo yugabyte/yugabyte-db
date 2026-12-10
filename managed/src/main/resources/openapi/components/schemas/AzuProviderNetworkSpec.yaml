@@ -1,0 +1,43 @@
+title: AzuProviderNetworkSpec
+description: |
+  AzuProviderNetworkSpec
+
+  The subscription, resource groups, VNets, network security groups and subnets of an Azure
+  provider. Part of ProviderNetworkSpec.
+type: object
+required:
+  - cloud
+  - subscription_id
+  - resource_group
+  - regions
+properties:
+  cloud:
+    $ref: "./ProviderNetworkCloud.yaml"
+  tenant_id:
+    description: Azure tenant ID
+    type: string
+  client_id:
+    description: 'Client ID of the managed identity of the YBA host to use, when the host has more than one'
+    type: string
+  subscription_id:
+    description: Subscription of the nodes
+    type: string
+    minLength: 1
+  resource_group:
+    description: Resource group of the nodes
+    type: string
+    minLength: 1
+  network_subscription_id:
+    description: 'Subscription of the network, when it is not subscription_id'
+    type: string
+  network_resource_group:
+    description: 'Resource group of the network, when it is not resource_group'
+    type: string
+  regions:
+    description: 'Regions of the provider, each with its VNet and a subnet for each zone'
+    type: array
+    items:
+      $ref: "./AzuProviderNetworkRegion.yaml"
+    minItems: 1
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview

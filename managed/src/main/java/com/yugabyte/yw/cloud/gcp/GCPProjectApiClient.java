@@ -55,6 +55,8 @@ import com.google.api.services.compute.model.Reservation;
 import com.google.api.services.compute.model.ReservationAggregatedList;
 import com.google.api.services.compute.model.ReservationList;
 import com.google.api.services.compute.model.ReservationsScopedList;
+import com.google.api.services.compute.model.RouteList;
+import com.google.api.services.compute.model.Subnetwork;
 import com.google.api.services.compute.model.SubnetworkList;
 import com.google.api.services.compute.model.TCPHealthCheck;
 import com.google.auth.oauth2.ComputeEngineCredentials;
@@ -979,6 +981,33 @@ public class GCPProjectApiClient {
       errorMsg = "Error in retrieving subnets [check logs for more info]";
       throw new PlatformServiceException(BAD_REQUEST, errorMsg);
     }
+  }
+
+  /** The subnet, for its CIDR. Throws the SDK's exception, such as a 404 for a missing subnet. */
+  public Subnetwork getSubnetwork(String vpcProject, String regionCode, String subnet)
+      throws IOException {
+    return compute.subnetworks().get(vpcProject, regionCode, subnet).execute();
+  }
+
+  /** The VPC network, for its peerings. Throws the SDK's exception. */
+  public Network getNetwork(String vpcProject, String vpcNetwork) throws IOException {
+    return compute.networks().get(vpcProject, vpcNetwork).execute();
+  }
+
+  /** The routes of the project that match {@code filter}, all pages. Throws the SDK's exception. */
+  public List<com.google.api.services.compute.model.Route> getRoutes(
+      String filter, String vpcProject) throws IOException {
+    List<com.google.api.services.compute.model.Route> routes = new ArrayList<>();
+    Compute.Routes.List request = compute.routes().list(vpcProject).setFilter(filter);
+    RouteList response;
+    do {
+      response = request.execute();
+      if (response.getItems() != null) {
+        routes.addAll(response.getItems());
+      }
+      request.setPageToken(response.getNextPageToken());
+    } while (response.getNextPageToken() != null);
+    return routes;
   }
 
   public List<Firewall> getFirewallRules(String filter, String vpcProject) {

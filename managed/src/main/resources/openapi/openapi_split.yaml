@@ -54,6 +54,8 @@ tags:
     description: Point-in-time recovery configuration management
   - name: Perf Advisor Endpoint
     description: CRUD operations for external Perf Advisor destinations
+  - name: Provider
+    description: Cloud provider validation
   - name: Session
     description: Session management
   - name: Storage Config

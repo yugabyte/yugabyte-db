@@ -1,0 +1,23 @@
+title: ProviderValidationCheck
+description: |
+  ProviderValidationCheck
+
+  The check that found an error: PROVIDER for the checks of the v1 provider validators (resources
+  exist, belong together, permissions), PORT for a port that is not open, CIDR_OVERLAP for subnets
+  whose CIDRs overlap, YBA_CONNECTION for a subnet that the YBA host cannot reach, and INTERNAL
+  for a validation that could not run. Part of ProviderValidationError.
+type: string
+enum:
+  - PROVIDER
+  - PORT
+  - CIDR_OVERLAP
+  - YBA_CONNECTION
+  - INTERNAL
+x-enum-varnames:
+  - ProviderValidationCheckProvider
+  - ProviderValidationCheckPort
+  - ProviderValidationCheckCidrOverlap
+  - ProviderValidationCheckYbaConnection
+  - ProviderValidationCheckInternal
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview

@@ -1994,6 +1994,106 @@
         checkOnlyPermission: true
     x-yba-api-since: 2026.2.0.0
     x-yba-api-visibility: preview
+'/customers/{cUUID}/providers/validate':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: validateProvider
+    summary: Validate a provider's network without creating the provider
+    description: |
+      Checks the network of a provider without creating it, and returns the task that runs the
+      checks. The task runs the checks of the v1 provider create with validate=true (the provider
+      validators of the cloud), and also checks that the database ports and the SSH port are open
+      between the provider's subnets and from the YBA host, that the YBA host has a route to each
+      subnet, and that the subnets' CIDRs do not overlap. YBA reaches the cloud with the identity
+      of the YBA host (instance profile, service account or managed identity); the request has no
+      credentials. Nothing is saved. Read the result, with an error for each field, with
+      getProviderValidation and the task's UUID. The task fails when a check fails.
+    tags:
+      - Provider
+    requestBody:
+      $ref: "../components/requestBodies/ProviderValidateReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: 'Invalid input, such as a region or zone listed twice, a blank subnet or a port out of range. error.code is PROVIDER_SPEC_INVALID, with error.errors listing the failures by field.'
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no create permission on the customer'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: create
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-idempotent: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/providers/validations/{vUUID}':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: vUUID
+      in: path
+      description: 'UUID of the validation: the task_uuid that validateProvider returned'
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: getProviderValidation
+    summary: Get the result of a provider validation
+    description: 'Returns the state of a provider validation that validateProvider started, with the spec that was checked and, when it has finished, an error for each field that failed a check.'
+    tags:
+      - Provider
+    responses:
+      '200':
+        $ref: "../components/responses/ProviderValidationResp.yaml"
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no read permission on the customer'
+      '404':
+        description: The customer has no provider validation with this UUID
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
 '/customers/{cUUID}/restores/page':
   parameters:
     - name: cUUID

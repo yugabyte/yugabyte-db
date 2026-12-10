@@ -1,0 +1,30 @@
+title: ProviderValidationInfo
+description: |
+  ProviderValidationInfo
+
+  State and result of a provider validation. Part of ProviderValidation.
+type: object
+required:
+  - state
+properties:
+  uuid:
+    description: 'UUID of the validation, which is the UUID of its task'
+    type: string
+    format: uuid
+    readOnly: true
+  state:
+    $ref: "./ProviderValidationState.yaml"
+  errors:
+    description: 'The checks that failed, each for a field of the spec. Empty while the validation runs and when it passed.'
+    type: array
+    items:
+      $ref: "./ProviderValidationError.yaml"
+    readOnly: true
+  warnings:
+    description: 'Checks that YBA could not complete, such as the connection checks when YBA does not know its own address in the cloud. They do not fail the validation.'
+    type: array
+    items:
+      type: string
+    readOnly: true
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview
