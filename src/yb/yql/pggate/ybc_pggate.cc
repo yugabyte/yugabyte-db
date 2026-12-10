@@ -1481,19 +1481,21 @@ YbcStatus YBCPgStartTableBackfill(
     const YbcPgOid target_relfilenode_oid,
     const YbcPgOid transform_fn_oid,
     uint64_t backfill_timestamp,
-    int64_t pg_job_id) {
+    int64_t pg_job_id,
+    const YbcPgOnlineSchemaChangeTableLists *lists) {
   const PgObjectId source_id(database_oid, source_relfilenode_oid);
   const PgObjectId target_id(database_oid, target_relfilenode_oid);
   return ToYBCStatus(pgapi->StartTableBackfill(
-      source_id, target_id, transform_fn_oid, backfill_timestamp, pg_job_id));
+      source_id, target_id, transform_fn_oid, backfill_timestamp, pg_job_id, *lists));
 }
 
 YbcStatus YBCPgAbortTableBackfill(
     const YbcPgOid database_oid,
     const YbcPgOid source_relfilenode_oid,
-    int64_t pg_job_id) {
+    int64_t pg_job_id,
+    bool cutover) {
   const PgObjectId source_id(database_oid, source_relfilenode_oid);
-  return ToYBCStatus(pgapi->AbortTableBackfill(source_id, pg_job_id));
+  return ToYBCStatus(pgapi->AbortTableBackfill(source_id, pg_job_id, cutover));
 }
 
 YbcStatus YBCPgGetTableBackfillStatus(
@@ -3665,6 +3667,10 @@ void YBCPgClearExportedTxnSnapshots() { pgapi->ClearExportedTxnSnapshots(); }
 YbcStatus YBCAcquireObjectLock(
     YbcObjectLockId lock_id, YbcObjectLockMode mode, bool is_session_lock) {
   return ToYBCStatus(pgapi->AcquireObjectLock(lock_id, mode, is_session_lock));
+}
+
+void YBCSetObjectLockFenceOptions(int64_t fence_co_owner_job_id, bool pass_any_fence) {
+  pgapi->SetObjectLockFenceOptions(fence_co_owner_job_id, pass_any_fence);
 }
 
 YbcStatus YBCReleaseSessionObjectLock(YbcObjectLockId lock_id, bool release_all) {

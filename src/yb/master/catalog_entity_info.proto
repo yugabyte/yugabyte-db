@@ -100,6 +100,9 @@ message OnlineSchemaChangeJobPB {
   // The transaction of the begin that started the job. The source table is enrolled in its DDL
   // verification (YsqlDdlTxnVerifierStatePB.contains_online_schema_change_op).
   optional bytes begin_transaction_id = 20;
+  // The finish or abort whose commit releases the job's fence. The source table is enrolled in its
+  // DDL verification, as for begin.
+  optional bytes fence_release_transaction_id = 21;
 }
 
   message YsqlDdlTxnVerifierStatePB {
@@ -527,6 +530,8 @@ message SysObjectLockEntryPB {
     map<uint32, ObjectLocksListPB> subtxns = 1;
     optional bytes status_tablet = 2;
     optional bytes background_transaction_id = 3;
+    // The owner is an online schema change fence (AcquireObjectLockRequestPB.fence).
+    optional bool fence = 4;
   }
   message TransactionSubtxnMapPB {
     // txn_id -> subtxn ...
