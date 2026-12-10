@@ -358,6 +358,79 @@ TEST_F(EncryptionTest, ShellModeMaster) {
   ASSERT_OK(WaitForAllMastersHaveLatestKeyInMemory());
 }
 
+// Records log lines that contain any of the given strings.
+class LogLineRecorder : public ExternalDaemon::StringListener {
+ public:
+  explicit LogLineRecorder(std::vector<std::string> needles)
+      : needles_(std::move(needles)), matches_(needles_.size()) {}
+
+  void Handle(const GStringPiece& s) override {
+    for (size_t i = 0; i != needles_.size(); ++i) {
+      if (s.contains(needles_[i])) {
+        std::lock_guard lock(mutex_);
+        matches_[i].push_back(s.as_string());
+      }
+    }
+  }
+
+  std::vector<std::string> Matches(size_t needle_idx) {
+    std::lock_guard lock(mutex_);
+    return matches_[needle_idx];
+  }
+
+ private:
+  const std::vector<std::string> needles_;
+  std::mutex mutex_;
+  std::vector<std::vector<std::string>> matches_ GUARDED_BY(mutex_);
+};
+
+class HeartbeatResponseLogTest : public EncryptionTest {
+ public:
+  void CustomizeExternalMiniCluster(ExternalMiniClusterOptions* opts) override {
+    opts->extra_tserver_flags.push_back("--vmodule=heartbeater=2");
+  }
+};
+
+TEST_F_EX(EncryptionTest, HeartbeatResponseLogOmitsUniverseKeys, HeartbeatResponseLogTest) {
+  // Logs print bytes fields C-escaped, so search for the data key as the logs would print it.
+  auto params = ASSERT_RESULT(encryption::EncryptionParams::FromSlice(
+      Slice(current_key_.data(), current_key_.size())));
+  encryption::EncryptionParamsPB params_pb;
+  params->ToEncryptionParamsPB(&params_pb);
+  encryption::EncryptionParamsPB data_key_pb;
+  data_key_pb.set_data_key(params_pb.data_key());
+  auto escaped = data_key_pb.ShortDebugString();
+  auto begin = escaped.find('"');
+  auto end = escaped.rfind('"');
+  ASSERT_NE(begin, end);
+  const auto escaped_data_key = escaped.substr(begin + 1, end - begin - 1);
+  ASSERT_FALSE(escaped_data_key.empty());
+
+  constexpr size_t kRegistryIdx = 0;
+  constexpr size_t kKeyIdx = 1;
+  LogLineRecorder recorder({"universe_key_registry {", escaped_data_key});
+  auto* ts = external_mini_cluster()->tablet_server(0);
+  ts->SetLogListener(&recorder);
+  auto se = ScopeExit([ts, &recorder] { ts->RemoveLogListener(&recorder); });
+
+  // The first heartbeat response after a restart carries the key registry.
+  auto restart_and_check = [&](const std::string& context) {
+    SCOPED_TRACE(context);
+    auto num_registry_lines = recorder.Matches(kRegistryIdx).size();
+    ts->Shutdown();
+    ASSERT_OK(ts->Restart());
+    ASSERT_OK(external_mini_cluster()->WaitForTabletsRunning(ts, 30s));
+    ASSERT_OK(LoggedWaitFor([&] {
+      return recorder.Matches(kRegistryIdx).size() > num_registry_lines;
+    }, 30s, "Wait for heartbeat response with key registry"));
+    ASSERT_EQ(recorder.Matches(kKeyIdx), std::vector<std::string>());
+  };
+
+  ASSERT_NO_FATALS(restart_and_check("encryption enabled"));
+  ASSERT_NO_FATALS(DisableEncryption());
+  ASSERT_NO_FATALS(restart_and_check("encryption disabled"));
+}
+
 class WALReuseEncryptionTest : public EncryptionTest {
  public:
   size_t num_tablet_servers() override {
