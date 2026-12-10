@@ -282,7 +282,7 @@ DocDB uses a highly customized version of [RocksDB](https://rocksdb.org/), a log
 
 ## Advanced metrics
 
-[Advanced Observability](../cluster-load/) provides additional charts.
+[Advanced Observability](../#advanced-observability) provides additional charts.
 
 To enable Advanced Observability for the universe:
 
