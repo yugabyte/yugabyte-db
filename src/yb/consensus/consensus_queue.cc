@@ -45,6 +45,7 @@
 #include "yb/common/tablespace_parser.h"
 #include "yb/consensus/consensus.messages.h"
 #include "yb/consensus/consensus_context.h"
+#include "yb/consensus/log.h"
 #include "yb/consensus/log_util.h"
 #include "yb/consensus/opid_util.h"
 #include "yb/consensus/quorum_util.h"
@@ -80,6 +81,7 @@ DECLARE_uint64(rpc_max_message_size);
 
 DECLARE_uint64(consensus_max_batch_size_bytes);
 DECLARE_bool(enable_quiescent_tablets);
+DECLARE_bool(enable_wal_sync_on_consensus_update);
 DECLARE_int32(raft_heartbeat_interval_ms);
 DECLARE_double(leader_failure_max_missed_heartbeat_periods);
 
@@ -226,6 +228,7 @@ PeerMessageQueue::PeerMessageQueue(const scoped_refptr<MetricEntity>& metric_ent
       local_peer_uuid_(local_peer_pb_.has_permanent_uuid() ? local_peer_pb_.permanent_uuid()
                                                            : string()),
       tablet_id_(tablet_id),
+      log_(log),
       log_cache_(metric_entity, log, server_tracker, local_peer_pb.permanent_uuid(), tablet_id),
       operations_mem_tracker_(
           MemTracker::FindOrCreateTracker("OperationsFromDisk", parent_tracker)),
@@ -517,6 +520,12 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
     propagated_safe_time = VERIFY_RESULT(context_->PreparePeerRequest());
   }
 
+  // Followers do the same on each request they get. Without it the last ops of an idle leader stay
+  // unsynced until the next append.
+  if (FLAGS_enable_wal_sync_on_consensus_update) {
+    log_->MaybeSyncInBackground();
+  }
+
   int64 current_term;
   RaftConfigPB active_config;
   {
@@ -600,7 +609,7 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
 
     request->set_caller_term(queue_state_.current_term);
     if (FLAGS_enable_quiescent_tablets) {
-      queue_state_.all_replicated_op_id.ToPB(request->mutable_all_replicated_op_id());
+      CalcAllDurableOpIdOnLeaderUnlocked().ToPB(request->mutable_all_durable_op_id());
     }
     unreachable_time =
         MonoTime::Now().GetDeltaSince(peer->last_successful_communication_time);
@@ -1666,6 +1675,9 @@ bool PeerMessageQueue::ResponseFromPeer(const std::string& peer_uuid,
       // log, which is guaranteed by the Raft protocol to be a valid op.
 
       bool peer_has_prefix_of_log = IsOpInLog(OpId::FromPB(status.last_received()));
+      // The peer's durable op is in its log, so in ours too when the peer has a prefix of our log.
+      peer->last_durable = peer_has_prefix_of_log && status.has_last_durable()
+          ? OpId::FromPB(status.last_durable()) : OpId::Min();
       if (peer_has_prefix_of_log) {
         // If the latest thing in their log is in our log, we are in sync.
         peer->last_received = OpId::FromPB(status.last_received());
@@ -1803,9 +1815,29 @@ OpId PeerMessageQueue::TEST_GetAllReplicatedIndex() const {
   return queue_state_.all_replicated_op_id;
 }
 
-OpId PeerMessageQueue::GetAllReplicatedOpId() const {
-  LockGuard lock(queue_lock_);
-  return queue_state_.mode == Mode::LEADER ? queue_state_.all_replicated_op_id : OpId::Min();
+OpId PeerMessageQueue::GetAllDurableOpId() const {
+  {
+    LockGuard lock(queue_lock_);
+    if (queue_state_.mode == Mode::LEADER) {
+      return CalcAllDurableOpIdOnLeaderUnlocked();
+    }
+  }
+  return all_durable_op_id_from_leader_.load(std::memory_order_acquire);
+}
+
+void PeerMessageQueue::SetAllDurableOpIdFromLeader(const OpId& op_id) {
+  all_durable_op_id_from_leader_.store(op_id, std::memory_order_release);
+}
+
+OpId PeerMessageQueue::CalcAllDurableOpIdOnLeaderUnlocked() const {
+  // All these ops are in our log, where ordering by op id matches ordering by index.
+  auto result = log_->GetLatestDurableOpId();
+  for (const auto& [uuid, peer] : peers_map_) {
+    if (peer != local_peer_) {
+      result = std::min(result, peer->last_durable);
+    }
+  }
+  return result;
 }
 
 OpId PeerMessageQueue::GetAllAppliedOpId() const {
