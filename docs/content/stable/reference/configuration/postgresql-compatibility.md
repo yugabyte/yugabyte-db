@@ -149,7 +149,7 @@ Configuration parameters:
   - `yb_parallel_range_rows=10000` (recommended)
 - Parallel append - `yb_enable_parallel_append=true`
 
-Enables the use of [PostgreSQL parallel queries](https://www.postgresql.org/docs/15/parallel-query.html). Using parallel queries, the query planner can devise plans that leverage multiple CPUs to answer queries faster. YugabyteDB supports parallel query for colocated tables, and, in v2026.2 and later, for hash- and range-sharded tables.
+Enables the use of [PostgreSQL parallel queries](https://www.postgresql.org/docs/15/parallel-query.html). Using parallel queries, the query planner can devise plans that leverage multiple CPUs to answer queries faster. YugabyteDB supports parallel query for colocated tables, and for hash- and range-sharded tables (Early Access in v2025.2.3, GA in v2026.2).
 
 Parallel query provides feature compatibility and improved performance parity.
 

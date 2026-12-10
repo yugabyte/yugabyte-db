@@ -43,8 +43,8 @@ Enable the [cost-based optimizer](../../../../best-practices-operations/ysql-yb-
 
 The parameter must match the sharding of the index being scanned. For this pattern that index is usually [range-sharded](../../../../architecture/docdb-sharding/sharding/#range-sharding), so set `yb_enable_parallel_scan_range_sharded`.
 
-- Colocated indexes: `yb_enable_parallel_scan_colocated`. This parameter was added in v2025.2.2 and defaults to `true`.
-- [Hash-sharded](../../../../architecture/docdb-sharding/sharding/#hash-sharding) indexes: `yb_enable_parallel_scan_hash_sharded`. [Range-sharded](../../../../architecture/docdb-sharding/sharding/#range-sharding) indexes: `yb_enable_parallel_scan_range_sharded`. These parameters were added in v2025.2.3. They default to `true` in v2026.2 and later, and to `false` in earlier versions.
+- Colocated indexes: `yb_enable_parallel_scan_colocated`. This parameter defaults to `true` in v2026.1.1 and later, and to `false` in earlier versions.
+- [Hash-sharded](../../../../architecture/docdb-sharding/sharding/#hash-sharding) indexes: `yb_enable_parallel_scan_hash_sharded`. [Range-sharded](../../../../architecture/docdb-sharding/sharding/#range-sharding) indexes: `yb_enable_parallel_scan_range_sharded`. These parameters are supported in v2025.2.3 and later. They default to `true` in v2026.2 and later, and to `false` in earlier versions.
 
 Set the session degree of parallelism with `max_parallel_workers_per_gather`. `parallel_tuple_cost` and `parallel_setup_cost` can stay at their defaults. With those costs, the planner chooses a parallel plan when the workload is large enough to justify the overhead.
 
