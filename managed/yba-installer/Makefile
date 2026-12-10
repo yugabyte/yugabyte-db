@@ -32,7 +32,7 @@ CONFIG_EMBEDED_NAME:=$(CURDIR)/pkg/config/yba-ctl.yml
 VERSION_METADATA_JSON:=$(CURDIR)/version_metadata.json
 
 # get the perf advisor version to bundle
-PERF_ADVISOR_VERSION ?= 1.5.1-b2
+PERF_ADVISOR_VERSION ?= 1.6.0-b19
 PA_BINARY_NAME ?= perf_advisor-$(PERF_ADVISOR_VERSION).tar.gz
 PA_BINARY_URL := https://s3.us-west-2.amazonaws.com/releases.yugabyte.com/perf-advisor/$(PERF_ADVISOR_VERSION)/$(PA_BINARY_NAME)
 PA_BINARY_SHA_URL := $(PA_BINARY_URL).sha
@@ -47,7 +47,7 @@ PREREQS_DIR := ${TOP_BUILDDIR}/prereqs
 PROMETHEUS_VERSION ?= 3.15.1
 
 # Node Exporter Version
-NODE_EXPORTER_VERSION ?= 1.10.2
+NODE_EXPORTER_VERSION ?= 1.13.1-fips
 
 # https://github.com/yugabyte/yba-pg-build/releases/tag/2025-03-05-17-09
 POSTGRES_VERSION ?= 14.25
@@ -55,8 +55,8 @@ PG_BINARY_NAME ?= postgres-linux-${POSTGRES_VERSION}.tar.gz
 PG_BINARY_URL := https://s3.us-west-2.amazonaws.com/uploads.dev.yugabyte.com/yba-pg-build/${PG_BINARY_NAME}
 
 # https://adoptium.net/temurin/releases/
-JDK_BINARY_NAME ?= OpenJDK17U-jre_x64_linux_hotspot_17.0.21_9.tar.gz
-JDK_BINARY_URL ?= https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21%2B9/OpenJDK17U-jre_x64_linux_hotspot_17.0.21_9.tar.gz
+JDK_BINARY_NAME ?= OpenJDK17U-jre_x64_linux_hotspot_17.0.21.1_2.tar.gz
+JDK_BINARY_URL ?= https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jre_x64_linux_hotspot_17.0.21.1_2.tar.gz
 # Package stable ybdb release in yba-installer.
 # Currently disabled.
 YBDB_BINARY_NAME ?= yugabyte-2.17.2.0-b216-linux-x86_64.tar.gz
@@ -65,7 +65,7 @@ YBDB_BINARY_URL ?= https://s3.us-west-2.amazonaws.com/downloads.yugabyte.com/rel
 # Perf Advisor collects table DDL with ysql_dump, which nothing else on a yba-installer host
 # provides. We repackage just ysql_dump and the YugabyteDB C++ runtime it links against out of a
 # YBDB release, rather than shipping the whole release.
-YSQL_DUMP_YBDB_VERSION ?= 2026.1.0.0-b118
+YSQL_DUMP_YBDB_VERSION ?= 2026.1.3.2-b1
 YSQL_DUMP_YBDB_RELEASE ?= $(shell echo $(YSQL_DUMP_YBDB_VERSION) | sed 's/-b.*//')
 YSQL_DUMP_YBDB_PLATFORM ?= $(if $(filter arm64,$(GOARCH)),el8-aarch64,linux-x86_64)
 YSQL_DUMP_YBDB_BINARY_NAME ?= yugabyte-$(YSQL_DUMP_YBDB_VERSION)-$(YSQL_DUMP_YBDB_PLATFORM).tar.gz
