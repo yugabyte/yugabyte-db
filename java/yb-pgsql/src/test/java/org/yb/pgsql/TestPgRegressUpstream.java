@@ -12,8 +12,6 @@
 //
 package org.yb.pgsql;
 
-import java.util.Map;
-
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
@@ -26,20 +24,6 @@ public class TestPgRegressUpstream extends BasePgRegressTestPorted {
   @Override
   public int getTestMethodTimeoutSec() {
     return 1800;
-  }
-
-  @Override
-  protected Map<String, String> getTServerFlags() {
-    Map<String, String> flagMap = super.getTServerFlags();
-    toggleDDLMode(flagMap, /* useLegacy */ false);
-    return flagMap;
-  }
-
-  @Override
-  protected Map<String, String> getMasterFlags() {
-    Map<String, String> flagMap = super.getMasterFlags();
-    toggleDDLMode(flagMap, /* useLegacy */ false);
-    return flagMap;
   }
 
   @Test
