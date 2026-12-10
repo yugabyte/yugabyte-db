@@ -5,7 +5,6 @@ package com.yugabyte.yw.commissioner.tasks;
 import com.google.inject.Inject;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.UserTaskDetails;
-import com.yugabyte.yw.common.DrConfigStates.State;
 import com.yugabyte.yw.common.XClusterUniverseService;
 import com.yugabyte.yw.forms.DrConfigTaskParams;
 import com.yugabyte.yw.models.DrConfig;
@@ -38,6 +37,22 @@ public class EditDrConfigParams extends XClusterConfigTaskBase {
         taskParams().getUniverseUUID());
   }
 
+  /**
+   * The status that the active xCluster config had before its parameters were edited. An edit that
+   * failed or did not finish leaves the status as failed or updating. In that case the status is
+   * derived from the DR config state, which an edit does not change: the xCluster config of a
+   * halted DR config is the one a failover created and never set up, and otherwise it is running.
+   */
+  private static XClusterConfigStatusType getStatusBeforeEdit(DrConfig drConfig) {
+    XClusterConfigStatusType status = drConfig.getActiveXClusterConfig().getStatus();
+    if (status != XClusterConfigStatusType.Failed && status != XClusterConfigStatusType.Updating) {
+      return status;
+    }
+    return drConfig.isHalted()
+        ? XClusterConfigStatusType.Initialized
+        : XClusterConfigStatusType.Running;
+  }
+
   @Override
   public void run() {
     log.info("Running {}", getName());
@@ -57,6 +72,10 @@ public class EditDrConfigParams extends XClusterConfigTaskBase {
             targetUniverse.getUniverseUUID(), targetUniverse.getVersion(), null /* Txn callback */);
         {
           try {
+            // Editing the parameters does not change the replication. So the DR config keeps its
+            // state, which is paused or halted when replication is not running, and the xCluster
+            // config goes back to the status it had.
+            XClusterConfigStatusType statusBeforeEdit = getStatusBeforeEdit(drConfig);
 
             createXClusterConfigSetStatusTask(xClusterConfig, XClusterConfigStatusType.Updating);
 
@@ -105,15 +124,7 @@ public class EditDrConfigParams extends XClusterConfigTaskBase {
                   taskParams().getWebhookUrls());
             }
 
-            createSetDrStatesTask(
-                    xClusterConfig,
-                    State.Replicating,
-                    null /* sourceUniverseState */,
-                    null /* targetUniverseState */,
-                    null /* keyspacePending */)
-                .setSubTaskGroupType(UserTaskDetails.SubTaskGroupType.ConfigureUniverse);
-
-            createXClusterConfigSetStatusTask(xClusterConfig, XClusterConfigStatusType.Running)
+            createXClusterConfigSetStatusTask(xClusterConfig, statusBeforeEdit)
                 .setSubTaskGroupType(UserTaskDetails.SubTaskGroupType.ConfigureUniverse);
 
             createMarkUniverseUpdateSuccessTasks(targetUniverse.getUniverseUUID())

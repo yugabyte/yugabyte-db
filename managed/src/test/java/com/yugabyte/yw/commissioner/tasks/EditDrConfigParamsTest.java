@@ -21,6 +21,9 @@ import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.protobuf.ByteString;
+import com.yugabyte.yw.common.DrConfigStates.SourceUniverseState;
+import com.yugabyte.yw.common.DrConfigStates.State;
+import com.yugabyte.yw.common.DrConfigStates.TargetUniverseState;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.forms.CreatePitrConfigParams;
@@ -115,10 +118,12 @@ public class EditDrConfigParamsTest extends CommissionerBaseTest {
             false /* isAutomaticDdlMode */);
     xClusterConfig = drConfig.getActiveXClusterConfig();
     xClusterConfig.updateStatus(XClusterConfigStatusType.Running);
+    setDrStates(
+        State.Replicating, SourceUniverseState.ReplicatingData, TargetUniverseState.ReceivingData);
 
     YBClientApi mockClient = mock(YBClientApi.class);
     when(mockYBClient.getUniverseClient(any())).thenReturn(mockClient);
-    when(mockOperatorStatusUpdaterFactory.create()).thenReturn(mockOperatorStatusUpdater);
+    lenient().when(mockOperatorStatusUpdaterFactory.create()).thenReturn(mockOperatorStatusUpdater);
 
     ListNamespacesResponse listNamespacesResponse = mock(ListNamespacesResponse.class);
     when(listNamespacesResponse.getNamespacesList())
@@ -186,6 +191,31 @@ public class EditDrConfigParamsTest extends CommissionerBaseTest {
     details.nodeDetailsSet.add(node);
     universe.setUniverseDetails(details);
     universe.update();
+  }
+
+  private void setDrStates(
+      State drConfigState,
+      SourceUniverseState sourceUniverseState,
+      TargetUniverseState targetUniverseState) {
+    DrConfig found = DrConfig.getOrBadRequest(drConfig.getUuid());
+    found.setState(drConfigState);
+    found.update();
+    XClusterConfig foundXClusterConfig = XClusterConfig.getOrBadRequest(xClusterConfig.getUuid());
+    foundXClusterConfig.setSourceUniverseState(sourceUniverseState);
+    foundXClusterConfig.setTargetUniverseState(targetUniverseState);
+    foundXClusterConfig.update();
+  }
+
+  private void assertStates(
+      State drConfigState,
+      XClusterConfigStatusType xClusterConfigStatus,
+      SourceUniverseState sourceUniverseState,
+      TargetUniverseState targetUniverseState) {
+    assertEquals(drConfigState, DrConfig.getOrBadRequest(drConfig.getUuid()).getState());
+    XClusterConfig found = XClusterConfig.getOrBadRequest(xClusterConfig.getUuid());
+    assertEquals(xClusterConfigStatus, found.getStatus());
+    assertEquals(sourceUniverseState, found.getSourceUniverseState());
+    assertEquals(targetUniverseState, found.getTargetUniverseState());
   }
 
   private static PitrParams getPitrParams(long retentionPeriodSec, long snapshotIntervalSec) {
@@ -282,9 +312,11 @@ public class EditDrConfigParamsTest extends CommissionerBaseTest {
     assertPitrConfig(pitrConfigs.get(sourceUniverse.getUniverseUUID()), true /* createdForDr */);
     assertPitrConfig(pitrConfigs.get(targetUniverse.getUniverseUUID()), false /* createdForDr */);
     assertDrConfigPitrParams(NEW_RETENTION_SEC, NEW_INTERVAL_SEC);
-    assertEquals(
+    assertStates(
+        State.Replicating,
         XClusterConfigStatusType.Running,
-        XClusterConfig.getOrBadRequest(xClusterConfig.getUuid()).getStatus());
+        SourceUniverseState.ReplicatingData,
+        TargetUniverseState.ReceivingData);
     assertFalse(isPitrConfigExternallyOwned(sourceUniverse));
     assertFalse(isPitrConfigExternallyOwned(targetUniverse));
   }
@@ -345,6 +377,11 @@ public class EditDrConfigParamsTest extends CommissionerBaseTest {
     assertPitrConfig(pitrConfigs.get(targetUniverse.getUniverseUUID()), false /* createdForDr */);
     assertDrConfigPitrParams(NEW_RETENTION_SEC, NEW_INTERVAL_SEC);
     assertFalse(isPitrConfigExternallyOwned(targetUniverse));
+    assertStates(
+        State.Replicating,
+        XClusterConfigStatusType.Running,
+        SourceUniverseState.ReplicatingData,
+        TargetUniverseState.ReceivingData);
   }
 
   // A DR config that has lost a PITR config is repaired by editing its PITR parameters.
@@ -360,5 +397,82 @@ public class EditDrConfigParamsTest extends CommissionerBaseTest {
     assertPitrConfig(pitrConfigs.get(sourceUniverse.getUniverseUUID()), true /* createdForDr */);
     assertPitrConfig(pitrConfigs.get(targetUniverse.getUniverseUUID()), true /* createdForDr */);
     assertTrue(taskInfo.getSubTasks().stream().allMatch(ti -> ti.getTaskState() == Success));
+  }
+
+  // Replication stays paused during and after the edit, so the DR config must not be shown as
+  // replicating.
+  @Test
+  public void testEditPitrParamsKeepsDrConfigPaused() {
+    addPitrConfig(sourceUniverse, true /* createdForDr */);
+    addPitrConfig(targetUniverse, true /* createdForDr */);
+    XClusterConfig.getOrBadRequest(xClusterConfig.getUuid()).updatePaused(true);
+    setDrStates(
+        State.Paused, SourceUniverseState.ReplicationPaused, TargetUniverseState.ReplicationPaused);
+
+    TaskInfo taskInfo = editPitrParams();
+    assertNotNull(taskInfo);
+    assertEquals(Success, taskInfo.getTaskState());
+
+    assertDrConfigPitrParams(NEW_RETENTION_SEC, NEW_INTERVAL_SEC);
+    assertStates(
+        State.Paused,
+        XClusterConfigStatusType.Running,
+        SourceUniverseState.ReplicationPaused,
+        TargetUniverseState.ReplicationPaused);
+    assertTrue(XClusterConfig.getOrBadRequest(xClusterConfig.getUuid()).isPaused());
+  }
+
+  /**
+   * Puts the DR config in the state a failover leaves it in: halted, with an xCluster config in the
+   * opposite direction that is not set up yet.
+   */
+  private void haltDrConfig() {
+    XClusterConfig.getOrBadRequest(xClusterConfig.getUuid())
+        .updateStatus(XClusterConfigStatusType.Initialized);
+    setDrStates(State.Halted, SourceUniverseState.Unconfigured, TargetUniverseState.DrFailed);
+  }
+
+  // After a failover there is no replication until the DR config is repaired, so the edit must
+  // leave the DR config halted and its xCluster config not set up.
+  @Test
+  public void testEditPitrParamsKeepsDrConfigHalted() {
+    haltDrConfig();
+
+    TaskInfo taskInfo = editPitrParams();
+    assertNotNull(taskInfo);
+    assertEquals(Success, taskInfo.getTaskState());
+
+    assertDrConfigPitrParams(NEW_RETENTION_SEC, NEW_INTERVAL_SEC);
+    assertStates(
+        State.Halted,
+        XClusterConfigStatusType.Initialized,
+        SourceUniverseState.Unconfigured,
+        TargetUniverseState.DrFailed);
+  }
+
+  // A failed edit marks the xCluster config as failed. Running the edit again on a halted DR
+  // config must bring the xCluster config back to not set up, not to running.
+  @Test
+  public void testEditPitrParamsAgainAfterFailureKeepsDrConfigHalted() {
+    haltDrConfig();
+
+    failNextPitrCreation.set(true);
+    TaskInfo taskInfo = editPitrParams();
+    assertNotNull(taskInfo);
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertStates(
+        State.Halted,
+        XClusterConfigStatusType.Failed,
+        SourceUniverseState.Unconfigured,
+        TargetUniverseState.DrFailed);
+
+    taskInfo = editPitrParams();
+    assertNotNull(taskInfo);
+    assertEquals(Success, taskInfo.getTaskState());
+    assertStates(
+        State.Halted,
+        XClusterConfigStatusType.Initialized,
+        SourceUniverseState.Unconfigured,
+        TargetUniverseState.DrFailed);
   }
 }
