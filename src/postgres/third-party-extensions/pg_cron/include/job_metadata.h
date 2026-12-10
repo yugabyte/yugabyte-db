@@ -64,4 +64,7 @@ extern char *GetCronStatus(CronStatus cronstatus);
 
 extern void InvalidateJobCacheCallback(Datum argument, Oid relationId);
 
+/* YB declarations */
+extern void YbEnsureFreshCatalog(void);
+
 #endif

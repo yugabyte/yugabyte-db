@@ -60,6 +60,7 @@
 /* YB includes */
 #include "executor/ybModifyTable.h"
 #include "pg_yb_utils.h"
+#include "tcop/tcopprot.h"
 
 #if (PG_VERSION_NUM < 120000)
 #define table_open(r, l) heap_open(r, l)
@@ -97,9 +98,6 @@ static void AlterJob(int64 jobId, text *scheduleText, text *commandText,
 static Oid GetRoleOidIfCanLogin(char *username);
 static entry * ParseSchedule(char *scheduleText);
 static bool TryParseInterval(char *scheduleText, uint32 *secondsInterval);
-
-/* YB declarations */
-static void YbEnsureFreshCatalog(void);
 
 
 /* SQL-callable functions */
@@ -1610,18 +1608,17 @@ TryParseInterval(char *scheduleText, uint32 *secondsInterval)
 
 
 /*
- * Reset the catalog read time in legacy catalog mode, and check the catalog
- * version where AcceptInvalidationMessages does not, as PostgresMain does
- * before each statement.
+ * Bring the catalog caches up to date between transactions, as PostgresMain
+ * does before each statement: invalidate the catalog snapshot, then refresh
+ * the caches if the tserver has a newer catalog version and publish the
+ * version they reached in pg_stat_activity.
  */
-static void
+void
 YbEnsureFreshCatalog(void)
 {
 	if (!IsYugaByteEnabled())
 		return;
 
-	if (YBCIsLegacyModeForCatalogOps())
-		YbInvalidateCatalogSnapshot();
-	if (!YbUsingObjectLocksLocally() || !YbIsInvalidationMessageEnabled())
-		YbMaybeRefreshCache();
+	YbInvalidateCatalogSnapshot();
+	YBCheckSharedCatalogCacheVersion();
 }
