@@ -23,8 +23,8 @@ import org.junit.Test;
 
 /**
  * Federated-IAM target validation on the AWS, GCP and OCI providers. On-prem is covered by {@link
- * OnPremValidatorTest}. AWS, GCP and on-prem judge the same payload identically; OCI also rejects
- * targets its nodes cannot reach and needs an identity domain URL.
+ * OnPremValidatorTest}. All share one implementation, so an entry's format is judged the same
+ * whichever provider carries it, while its target cloud must be one that provider can reach.
  */
 public class CrossCloudFederationValidatorTest extends FakeDBApplication {
 
@@ -147,6 +147,18 @@ public class CrossCloudFederationValidatorTest extends FakeDBApplication {
     assertTrue(message, message.contains("Duplicate"));
   }
 
+  /** A target the provider's own cloud cannot federate to is refused at save, not on each node. */
+  @Test
+  public void testTargetUnreachableFromProviderCloudIsRejected() {
+    Provider provider = awsProvider();
+    AWSCloudInfo info = CloudInfoInterface.get(provider);
+    info.crossCloudFederationTargets =
+        Collections.singletonList(target(CloudType.azu, AUDIENCE, null));
+    String message =
+        validateAndGetMessage(provider, app.injector().instanceOf(AWSProviderValidator.class));
+    assertTrue(message, message.contains("azu on a provider for cloud aws"));
+  }
+
   /**
    * With the feature off, nothing is inspected - the guard for every provider that exists today.
    */
@@ -192,7 +204,7 @@ public class CrossCloudFederationValidatorTest extends FakeDBApplication {
   public void testOciProviderRejectsWhatItsNodesCannotUse() {
     CrossCloudFederationTarget gcs = target(CloudType.gcp, AUDIENCE, null);
     assertOciRejects(
-        "cloud aws for a provider on oci. Supported: [gcp]",
+        "aws on a provider for cloud oci. Supported: [gcp]",
         DOMAIN_URL,
         target(CloudType.aws, AUDIENCE, ROLE_ARN));
     assertOciRejects("no OCI identity domain URL is set", null, gcs);
@@ -203,17 +215,5 @@ public class CrossCloudFederationValidatorTest extends FakeDBApplication {
   @Test
   public void testOciProviderWithFederationOffIsNotValidated() {
     validateOci(false, "not a url", target(CloudType.aws, "bad audience!!", null));
-  }
-
-  /** Nothing can be reached on OCI by federation yet, whichever provider names it. */
-  @Test
-  public void testOciIsNotAValidTargetCloud() {
-    Provider provider = awsProvider();
-    AWSCloudInfo info = CloudInfoInterface.get(provider);
-    info.crossCloudFederationTargets =
-        Collections.singletonList(target(CloudType.oci, AUDIENCE, null));
-    String message =
-        validateAndGetMessage(provider, app.injector().instanceOf(AWSProviderValidator.class));
-    assertTrue(message, message.contains("oci"));
   }
 }

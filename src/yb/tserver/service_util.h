@@ -19,6 +19,7 @@
 
 #include "yb/cdc/cdc_service.pb.h"
 
+#include "yb/common/common.fwd.h"
 #include "yb/common/wire_protocol.h"
 #include "yb/consensus/consensus.h"
 #include "yb/consensus/consensus_error.h"
@@ -332,6 +333,13 @@ Result<std::shared_ptr<tablet::AbstractTablet>> GetTablet(
     AllowSplitTablet allow_split_tablet, ReadResponseMsg* resp = nullptr);
 
 Status CheckWriteThrottling(double score, tablet::TabletPeer* tablet_peer);
+
+// Returns an INVALID_YSQL_LEASE error if server must not serve a YSQL op with stamp: either this
+// server's own YSQL lease is not live, or the stamp's lease epoch is below the floor master has
+// propagated for the stamp's host TServer.  Passes when ysql_lease_reject_stale_ops is off, when
+// server has no object lock manager (object locking disabled), and when server has no YSQL lease
+// at all (lease disabled, or master serving sys catalog requests).
+Status CheckYsqlLeaseStamp(const TabletServerIf& server, const LWYsqlLeaseStampPB& stamp);
 
 class CatalogVersionChecker {
  public:

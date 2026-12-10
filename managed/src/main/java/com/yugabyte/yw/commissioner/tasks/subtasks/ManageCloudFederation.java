@@ -8,6 +8,7 @@ import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.commissioner.tasks.payload.NodeAgentRpcPayload;
 import com.yugabyte.yw.common.NodeAgentClient;
 import com.yugabyte.yw.common.NodeCloudDetector;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.models.NodeAgent;
@@ -90,7 +91,7 @@ public class ManageCloudFederation extends NodeTaskBase {
       return;
     }
 
-    // For aws/gcp/oci the provider already names the cloud every node runs on. For on-prem it does
+    // A cloud provider already names the cloud every node runs on. For on-prem it does
     // not, so the node's own metadata service is what decides.
     CloudType sourceCloud =
         providerCloud == CloudType.onprem
@@ -105,7 +106,7 @@ public class ManageCloudFederation extends NodeTaskBase {
     if (target == null) {
       // Nothing for this node to do: every cloud its provider configures is one it reaches
       // natively, or it is not a cloud VM at all. Skipping keeps a provider that carries a single
-      // target usable by a universe whose nodes span both clouds.
+      // target usable by a universe whose nodes span several clouds.
       log.info(
           "Skipping cloud federation on {}: it runs on {} and none of what its provider"
               + " configures ({}) needs federation from there",
@@ -114,10 +115,12 @@ public class ManageCloudFederation extends NodeTaskBase {
           configuredTargetClouds(taskParams().targets));
       return;
     }
-    if (sourceCloud == CloudType.oci) {
+    if (sourceCloud == CloudType.oci && !nodeAgent.isOnYbaVersion()) {
       // An older node-agent ignores the OCI source and reports success on credentials that fail.
-      NodeAgentClient.requireVersionMatchesYba(
-          nodeAgent, "Upgrade node-agent before federating a node on OCI.");
+      throw new IllegalStateException(
+          String.format(
+              "Node agent %s is at version %s, not %s. Upgrade it before federating a node on OCI.",
+              nodeAgent.getIp(), nodeAgent.getVersion(), Util.getYbaVersion()));
     }
 
     log.info(
@@ -133,9 +136,15 @@ public class ManageCloudFederation extends NodeTaskBase {
   }
 
   /**
-   * The one target a node on {@code sourceCloud} needs, or null when it needs none. Fails when the
-   * node's cloud is unknown, or when the provider names it ({@code sourceFixedByProvider}) yet
-   * configures a target that cloud cannot federate to.
+   * The one target a node on {@code sourceCloud} needs, or null when it needs none.
+   *
+   * <p>Fails when the node's cloud could not be determined - configuring a guess would write
+   * credentials that cannot work, and would hide a node that should have been federated. Also fails
+   * when the provider names the node's cloud ({@code sourceFixedByProvider}) yet configures a
+   * target that cloud cannot federate to. A node whose cloud is known but has no reachable foreign
+   * target simply has nothing to do: it reaches every cloud its provider configures natively, or it
+   * is not a cloud VM at all. Skipping it is what lets one provider carry a single target while its
+   * universe spans several clouds.
    */
   @Nullable
   static CrossCloudFederationTarget selectTarget(
@@ -173,17 +182,18 @@ public class ManageCloudFederation extends NodeTaskBase {
               .filter(t -> !reachable.contains(t))
               .map(t -> String.valueOf(t.targetCloud))
               .collect(Collectors.toList());
-      // Validation refuses this at save, but it can be bypassed.
+      // Saving a cloud provider refuses this; fail here for one that skipped that check.
       if (sourceFixedByProvider) {
         throw new IllegalStateException(
             String.format(
-                "Node %s runs on %s and cannot federate to %s, yet its provider"
-                    + " configures a federated target there. Remove that target from the provider.",
+                "Node %s runs on %s and cannot federate to %s, yet its provider configures a"
+                    + " federated target there. Remove that target from the provider.",
                 nodeName, sourceCloud, unreachable));
       }
+      // An on-prem provider spans clouds, so a target only some of its nodes reach is valid.
       log.warn(
-          "Node {} runs on {} and cannot federate to {}; a backup from this node to a"
-              + " bucket there will not work",
+          "Node {} runs on {} and cannot federate to {}; a backup from this node to a bucket"
+              + " there will not work",
           nodeName,
           sourceCloud,
           unreachable);

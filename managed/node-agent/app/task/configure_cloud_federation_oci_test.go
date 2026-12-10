@@ -35,22 +35,6 @@ func ociHandler(audience, domain string) *ConfigureCloudFederation {
 	return h
 }
 
-func TestValidateFederationDirection(t *testing.T) {
-	const none, aws, gcp, oci = pb.ConfigureCloudFederationInput_CLOUD_PROVIDER_UNSPECIFIED,
-		pb.ConfigureCloudFederationInput_AWS, pb.ConfigureCloudFederationInput_GCP,
-		pb.ConfigureCloudFederationInput_OCI
-	// A YBA that predates the source field sends none, and the target alone decides.
-	for r, ok := range map[[2]pb.ConfigureCloudFederationInput_CloudProvider]bool{
-		{aws, gcp}: true, {gcp, aws}: true, {oci, gcp}: true, {none, gcp}: true, {none, aws}: true,
-		{oci, aws}: false, {aws, oci}: false, {gcp, oci}: false,
-		{oci, oci}: false, {aws, aws}: false, {gcp, gcp}: false,
-	} {
-		if err := validateFederationDirection(r[0], r[1]); (err == nil) != ok {
-			t.Errorf("%s -> %s: want supported=%t, got %v", r[0], r[1], ok, err)
-		}
-	}
-}
-
 func TestDesiredStateHashOciSource(t *testing.T) {
 	// Stamped on every node federated from AWS: a change would restart YBC on all of them.
 	const aws = "cb1a04e5aa9ed3bd9c7db93f72f1500c72ebe049a6397987fb1b5bdff4fe311a"

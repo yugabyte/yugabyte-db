@@ -107,6 +107,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.collections4.Predicate;
+import org.apache.commons.lang3.EnumUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pekko.Done;
 import org.apache.pekko.actor.CoordinatedShutdown;
@@ -1399,11 +1400,10 @@ public class BackupHelper {
       return;
     }
     if (primaryCluster.userIntent.isFederationConfigured()) {
-      // Enabled on the universe. EditUniverse, AddNodeToUniverse and ReplaceNodeInUniverse then
-      // configure it on the nodes of every cluster they touch by this flag alone, and do not set a
-      // read replica's own, so a read replica's flag does not tell whether its nodes have it. A
-      // read replica added after it was enabled has none (ReadOnlyClusterCreate does not configure
-      // it), but cannot be told apart, so it is left to the YBC check.
+      // Enabled on the universe. EditUniverse, AddNodeToUniverse, ReplaceNodeInUniverse and
+      // ReadOnlyClusterCreate then configure it on the nodes of every cluster they touch. A read
+      // replica added, or a node re-imaged, by an older YBA has none, which is left to the YBC
+      // check. Enabling it on the universe again configures them.
       return;
     }
     // Once the API accepts a universe, it configures every cluster, read replicas included, each
@@ -1424,8 +1424,9 @@ public class BackupHelper {
       }
       for (NodeDetails node : universe.getRunningTserversinCluster(cluster.uuid)) {
         CloudType nodeCloud = nodeCloud(universe, cluster, node, probeNodes);
-        // Only a VM on the other cloud can be federated; a node on the bucket's cloud reaches it
-        // natively, and one whose cloud is unknown is left to the YBC check.
+        // Only a node whose cloud can federate to the bucket's cloud needs it; a node on the
+        // bucket's cloud reaches it natively, and one whose cloud is unknown is left to the YBC
+        // check.
         if (nodeCloud != null
             && CrossCloudFederationDirections.isSupported(nodeCloud, bucketCloud)) {
           throw new PlatformServiceException(
@@ -1450,12 +1451,12 @@ public class BackupHelper {
 
   /**
    * The cloud a node runs on, or null when it cannot be told. An on-prem node's cloud is recorded
-   * when federation is configured on it; until then it is probed here. An AWS or GCP answer is
-   * recorded the same way, so later prechecks do not probe that node again. Any other answer is
-   * not: a metadata service that was only slow to answer looks the same as a physical machine. For
-   * the same reason a recorded {@code onprem} is not trusted and the node is probed again: {@code
-   * ManageCloudFederation} records whatever its probe answered. Without {@code probe}, a node that
-   * would need a probe is unknown.
+   * when federation is configured on it; until then it is probed here. An answer naming a cloud
+   * that can federate is recorded the same way, so later prechecks do not probe that node again.
+   * Any other answer is not: a metadata service that was only slow to answer looks the same as a
+   * physical machine. For the same reason a recorded {@code onprem} is not trusted and the node is
+   * probed again: {@code ManageCloudFederation} records whatever its probe answered. Without {@code
+   * probe}, a node that would need a probe is unknown.
    */
   @Nullable
   private CloudType nodeCloud(Universe universe, Cluster cluster, NodeDetails node, boolean probe) {
@@ -1464,8 +1465,9 @@ public class BackupHelper {
       return providerCloud;
     }
     String physicalCloud = node.cloudInfo == null ? null : node.cloudInfo.physicalCloud;
-    if (CloudType.aws.name().equals(physicalCloud) || CloudType.gcp.name().equals(physicalCloud)) {
-      return CloudType.valueOf(physicalCloud);
+    CloudType recorded = EnumUtils.getEnum(CloudType.class, physicalCloud);
+    if (recorded != null && CrossCloudFederationDirections.isSource(recorded)) {
+      return recorded;
     }
     if (!probe) {
       return null;
@@ -1475,7 +1477,7 @@ public class BackupHelper {
             universe,
             node,
             confGetter.getConfForScope(universe, UniverseConfKeys.nodeCloudDetectionTimeout));
-    if (detected == CloudType.aws || detected == CloudType.gcp) {
+    if (detected != null && CrossCloudFederationDirections.isSource(detected)) {
       String nodeName = node.nodeName;
       String probedIp = node.cloudInfo.private_ip;
       Universe.saveDetails(

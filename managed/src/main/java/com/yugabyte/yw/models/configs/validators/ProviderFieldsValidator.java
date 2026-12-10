@@ -6,7 +6,6 @@ import static play.mvc.Http.Status.BAD_REQUEST;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.SetMultimap;
 import com.google.inject.Inject;
 import com.yugabyte.yw.commissioner.Common.CloudType;
@@ -56,23 +55,12 @@ public abstract class ProviderFieldsValidator extends BaseBeanValidator {
     throwMultipleBeanValidatorError(errorsMap, VALIDATION_ERROR_SOURCE, requestJson);
   }
 
-  /** Federation target clouds for AWS, GCP and on-prem providers. */
-  private static final Set<CloudType> SUPPORTED_TARGET_CLOUDS =
-      ImmutableSet.of(CloudType.aws, CloudType.gcp);
-
-  /** Federation target clouds this provider may name; for OCI, only those OCI can reach. */
-  private static Set<CloudType> allowedTargetClouds(Provider provider) {
-    return provider.getCloudCode() == CloudType.oci
-        ? CrossCloudFederationDirections.supportedTargets(CloudType.oci)
-        : SUPPORTED_TARGET_CLOUDS;
-  }
-
   /**
    * Validates every configured cross-cloud federation target on its own: a provider may carry
    * several, and having one usable entry does not excuse a malformed other. Shared by every
-   * provider type: AWS, GCP and on-prem judge the same payload identically, while OCI also rejects
-   * targets its nodes cannot reach and needs an identity domain URL. Validating at save keeps a
-   * malformed value from failing later on every node in ManageCloudFederation.
+   * provider type, so an entry's format is judged the same on each; its target cloud must be one
+   * the provider's cloud can reach. Validating at save keeps a bad value from failing later on
+   * every node in ManageCloudFederation.
    *
    * <p>Reads the raw configured targets rather than {@link
    * CloudInfoInterface#getCrossCloudFederationTargets}, which filters unusable entries out - that
@@ -91,15 +79,18 @@ public abstract class ProviderFieldsValidator extends BaseBeanValidator {
               + " entry per storage cloud this provider's nodes must reach.",
           null);
     }
-    Set<CloudType> allowedTargets = allowedTargetClouds(provider);
+    CloudType providerCloud = provider.getCloudCode();
+    Set<CloudType> supportedTargets =
+        CrossCloudFederationDirections.configurableTargets(providerCloud);
     Set<CloudType> seen = new HashSet<>();
     for (CrossCloudFederationTarget target : targets) {
-      if (target.targetCloud == null || !allowedTargets.contains(target.targetCloud)) {
+      if (target.targetCloud == null || !supportedTargets.contains(target.targetCloud)) {
         throwBeanProviderValidatorError(
             "FEDERATED_IAM_TARGET_CLOUD",
             String.format(
-                "Unsupported federated IAM target cloud %s for a provider on %s. Supported: %s.",
-                target.targetCloud, provider.getCloudCode(), allowedTargets),
+                "Unsupported federated IAM target cloud %s on a provider for cloud %s. Supported:"
+                    + " %s.",
+                target.targetCloud, providerCloud, supportedTargets),
             null);
       }
       // One entry per cloud: two would make "the settings for reaching S3" ambiguous, and the

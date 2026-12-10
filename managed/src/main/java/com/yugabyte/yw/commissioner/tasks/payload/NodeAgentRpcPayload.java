@@ -516,9 +516,7 @@ public class NodeAgentRpcPayload {
           (int) confGetter.getGlobalConf(GlobalConfKeys.waitForClockSyncTimeout).toSeconds());
     }
     NodeDetails node = universe.getNode(taskParams.nodeName);
-    if (node != null
-        && cluster != null
-        && cluster.getProviderCloudType(nodeDetails).isPublicCloud()) {
+    if (node != null && cluster != null && provider.getCloudCode().isPublicCloud()) {
       configureServerInputBuilder.setCheckDataVolumes(true);
     }
     return configureServerInputBuilder.build();
@@ -542,6 +540,7 @@ public class NodeAgentRpcPayload {
     // isn't actually installing/keeping otel-collector on the universe but we
     // still want audit-log setting changes to reach the node.
     boolean refreshScriptOnly = false;
+    boolean disableCollector = false;
     if (taskParams instanceof ManageOtelCollector.Params) {
       ManageOtelCollector.Params params = (ManageOtelCollector.Params) taskParams;
       telemetryConfig = params.telemetryConfig;
@@ -549,6 +548,14 @@ public class NodeAgentRpcPayload {
       queryLogConfig = params.getQueryLogConfig();
       gflags = params.gflags;
       refreshScriptOnly = !params.otelCollectorEnabled;
+      // Telemetry config is universe-wide, so with no enabled export, every collector this task
+      // reaches stops. Skipping the package keeps a broken package from blocking the disable. An
+      // older node agent ignores disableCollector and fails the full install for lack of the
+      // package, without changing the collector; the retry upgrades it first.
+      disableCollector =
+          !refreshScriptOnly
+              && !OtelCollectorUtil.isAnyExportEnabledInUniverse(telemetryConfig)
+              && confGetter.getConfForScope(universe, UniverseConfKeys.otelCollectorFastDisable);
     } else if (taskParams instanceof AnsibleConfigureServers.Params) {
       AnsibleConfigureServers.Params params = (AnsibleConfigureServers.Params) taskParams;
       telemetryConfig = params.telemetryConfig;
@@ -578,6 +585,10 @@ public class NodeAgentRpcPayload {
     installOtelCollectorInputBuilder.setRemoteTmp(customTmpDirectory);
     installOtelCollectorInputBuilder.setYbHomeDir(provider.getYbHome());
     installOtelCollectorInputBuilder.setRefreshScriptOnly(refreshScriptOnly);
+    installOtelCollectorInputBuilder.setDisableCollector(disableCollector);
+    // The kill switch for the root-unit stop. It applies to every call, not only to the disable.
+    installOtelCollectorInputBuilder.setStopRootCollector(
+        confGetter.getConfForScope(universe, UniverseConfKeys.otelCollectorStopRootUnit));
 
     // The purge script groups multi-line YSQL audit records using this pattern,
     // derived from the same log_line_prefix the collector uses. Set in both
@@ -595,9 +606,9 @@ public class NodeAgentRpcPayload {
     }
 
     // Skip the (expensive) otel-collector package upload/extract in
-    // refresh-only mode - node-agent's InstallOtelCollector.Handle takes an
-    // early-return path that doesn't touch these bits.
-    if (!refreshScriptOnly) {
+    // refresh-only and disable modes - node-agent's InstallOtelCollector.Handle
+    // returns early in both, without touching these bits.
+    if (!refreshScriptOnly && !disableCollector) {
       String otelCollectorPackagePath =
           getThirdpartyPackagePath()
               + "/"
@@ -691,8 +702,11 @@ public class NodeAgentRpcPayload {
   /** An old node-agent would drop otelColSecretEnv but install the config that uses it. */
   @VisibleForTesting
   static void checkNodeAgentReadsSecretEnv(NodeAgent nodeAgent, Map<String, String> secretEnv) {
-    if (!secretEnv.isEmpty()) {
-      NodeAgentClient.requireVersionMatchesYba(nodeAgent, "Retry after its upgrade completes.");
+    if (!secretEnv.isEmpty() && !nodeAgent.isOnYbaVersion()) {
+      throw new IllegalStateException(
+          String.format(
+              "Node agent %s is at version %s, not %s. Retry after its upgrade completes.",
+              nodeAgent.getIp(), nodeAgent.getVersion(), Util.getYbaVersion()));
     }
   }
 
@@ -734,16 +748,6 @@ public class NodeAgentRpcPayload {
       throw new RuntimeException(
           "Source and target cloud are required to configure cross-cloud federation");
     }
-    applyFederationDirection(builder, provider, sourceCloud, target);
-    return builder.build();
-  }
-
-  /** Fills the direction-dependent parts of the input. Static, so it is testable alone. */
-  static void applyFederationDirection(
-      ConfigureCloudFederationInput.Builder builder,
-      Provider provider,
-      CloudType sourceCloud,
-      CrossCloudFederationTarget target) {
     if (!CrossCloudFederationDirections.isSupported(sourceCloud, target.targetCloud)) {
       throw new RuntimeException(
           String.format(
@@ -753,14 +757,7 @@ public class NodeAgentRpcPayload {
     builder.setSourceCloud(toProto(sourceCloud));
     builder.setTargetCloud(toProto(target.targetCloud));
     if (sourceCloud == CloudType.oci) {
-      String identityDomainUrl = CloudInfoInterface.getOciIdentityDomainUrl(provider);
-      if (identityDomainUrl == null) {
-        throw new RuntimeException(
-            "An OCI identity domain URL must be set on the provider to configure federated IAM on a"
-                + " node running on OCI");
-      }
-      builder.setOciSource(
-          OciSourceConfig.newBuilder().setIdentityDomainUrl(identityDomainUrl).build());
+      builder.setOciSource(ociSource(provider));
     }
 
     // Provider-audience mode: YBA passes only static config, never a minted credential. Reaching
@@ -788,6 +785,19 @@ public class NodeAgentRpcPayload {
         throw new RuntimeException(
             "Cross-cloud federation does not support storage cloud " + target.targetCloud);
     }
+    return builder.build();
+  }
+
+  /** The identity domain where a node on OCI exchanges its instance principal for a JWT. */
+  @VisibleForTesting
+  static OciSourceConfig ociSource(Provider provider) {
+    String identityDomainUrl = CloudInfoInterface.getOciIdentityDomainUrl(provider);
+    if (identityDomainUrl == null) {
+      throw new RuntimeException(
+          "An OCI identity domain URL must be set on the provider to configure federated IAM on a"
+              + " node running on OCI");
+    }
+    return OciSourceConfig.newBuilder().setIdentityDomainUrl(identityDomainUrl).build();
   }
 
   private static ConfigureCloudFederationInput.CloudProvider toProto(CloudType cloud) {
@@ -875,8 +885,14 @@ public class NodeAgentRpcPayload {
         UniverseDefinitionTaskParams.Cluster cluster =
             Objects.requireNonNull(universe.getCluster(node.placementUuid));
         CloudType cloudType = Util.getProviderForNode(nodeDetails, cluster).getCloudCode();
+
+        UserIntent userIntent = taskParams.userIntent;
+        if (userIntent == null) {
+          log.debug("Picking user intent from database");
+          userIntent = cluster.userIntent;
+        }
         if (cloudType != CloudType.onprem
-            && (deviceInfo = cluster.userIntent.evaluateDeviceInfoForNode(node)) != null) {
+            && (deviceInfo = userIntent.evaluateDeviceInfoForNode(node)) != null) {
           serverControlInputBuilder.addAllMountPoints(getMountPoints(deviceInfo, cloudType));
           serverControlInputBuilder.setCheckDataVolumes(true);
         }

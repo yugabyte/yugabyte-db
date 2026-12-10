@@ -159,6 +159,10 @@ public class NodeAgentClient {
   public static final String NODE_AGENT_SERVICE_CONFIG_FILE = "node_agent/service_config.json";
   public static final int FILE_UPLOAD_CHUNK_SIZE_BYTES = 4096;
   public static final int MAX_TRANSIENT_FAILURES = 2;
+  public static final String YBA_TOKEN_ISSUER = "https://www.yugabyte.com";
+  public static final String YBA_TOKEN_SUBJECT = "Platform";
+  // Passed as env to the python process so that the JWT is not visible in the process cmdline.
+  public static final String NODE_AGENT_AUTH_TOKEN_ENV = "node_agent_auth_token";
   // Cap captured node-agent output included in task failures shown in the UI.
   private static final int MAX_ERROR_OUTPUT_CHARS = 4000;
   // Node-agent can stream a single chunk up to ~1MB; cap each stored line.
@@ -714,8 +718,8 @@ public class NodeAgentClient {
   public static String getNodeAgentJWT(NodeAgent nodeAgent, Duration tokenLifetime) {
     PrivateKey privateKey = nodeAgent.getSignerPrivateKey();
     return Jwts.builder()
-        .setIssuer("https://www.yugabyte.com")
-        .setSubject("Platform")
+        .setIssuer(YBA_TOKEN_ISSUER)
+        .setSubject(YBA_TOKEN_SUBJECT)
         .setExpiration(Date.from(Instant.now().plusSeconds(tokenLifetime.getSeconds())))
         .signWith(privateKey, SignatureAlgorithm.RS512)
         .compact();
@@ -730,7 +734,7 @@ public class NodeAgentClient {
   }
 
   public void addNodeAgentClientParams(
-      NodeAgent nodeAgent, List<String> cmdParams, Map<String, String> redactedVals) {
+      NodeAgent nodeAgent, List<String> cmdParams, Map<String, String> envVars) {
     Duration tokenLifetime = confGetter.getGlobalConf(GlobalConfKeys.nodeAgentTokenLifetime);
     String token = getNodeAgentJWT(nodeAgent, tokenLifetime);
     cmdParams.add("--node_agent_ip");
@@ -741,9 +745,7 @@ public class NodeAgentClient {
     cmdParams.add(nodeAgent.getCaCertFilePath().toString());
     cmdParams.add("--node_agent_home");
     cmdParams.add(nodeAgent.getHome());
-    cmdParams.add("--node_agent_auth_token");
-    cmdParams.add(token);
-    redactedVals.put(token, "REDACTED");
+    envVars.put(NODE_AGENT_AUTH_TOKEN_ENV, token);
   }
 
   /**
@@ -784,21 +786,6 @@ public class NodeAgentClient {
                 new IllegalStateException(
                     String.format(
                         "Node agent must already be installed and in active state for %s", ip)));
-  }
-
-  /**
-   * Fails unless the node agent runs YBA's version, compared as NodeAgentPoller does: a version it
-   * cannot parse matches, as the poller would never upgrade it. {@code why} ends the message.
-   */
-  public static void requireVersionMatchesYba(NodeAgent nodeAgent, String why) {
-    String ybaVersion = Util.getYbaVersion();
-    String version = nodeAgent.getVersion();
-    if (version == null || !Util.areYbVersionsEqual(ybaVersion, version, true)) {
-      throw new IllegalStateException(
-          String.format(
-              "Node agent %s is at version %s, not %s. %s",
-              nodeAgent.getIp(), version, ybaVersion, why));
-    }
   }
 
   /**

@@ -1794,8 +1794,8 @@ Result<GetChangesResponsePB> CDCSDKYsqlTest::GetChangesFromCDC(
         RpcController get_changes_rpc;
         auto status = cdc_proxy_->GetChanges(change_req, &resp, &get_changes_rpc);
 
-        if (status.ok() && change_resp.has_error()) {
-          status = StatusFromPB(change_resp.error().status());
+        if (status.ok() && resp.has_error()) {
+          status = StatusFromPB(resp.error().status());
         }
 
         // Retry only on LeaderNotReadyToServe or NotFound errors
@@ -1804,6 +1804,7 @@ Result<GetChangesResponsePB> CDCSDKYsqlTest::GetChangesFromCDC(
           return false;
         }
 
+        RETURN_NOT_OK(status);
         change_resp = resp;
         return true;
       },
@@ -1962,9 +1963,11 @@ Result<int64> CDCSDKYsqlTest::GetChangeRecordCount(
           tablet_ids.erase(find(tablet_ids.begin(), tablet_ids.end(), tablet_ids[i]));
 
           break;
-        } else if (status.IsNotFound() &&
-                   change_resp.error().code() == CDCErrorPB::TABLET_NOT_FOUND) {
-          // "Not leader" (e.g. leader moved mid-read) or tablet not yet on the leader.
+        } else if ((status.IsNotFound() &&
+                    change_resp.error().code() == CDCErrorPB::TABLET_NOT_FOUND) ||
+                   status.IsLeaderNotReadyToServe()) {
+          // "Not leader" (e.g. leader moved mid-read), tablet not yet on the leader, or a new
+          // leader (e.g. after a restart) has not yet replicated its first op.
           LOG(INFO) << "Retrying GetChanges on " << tablet_ids[i] << ": " << status;
           break;
         } else {
@@ -2982,7 +2985,9 @@ void CDCSDKYsqlTest::CompareExpirationTime(
               return true;
             }
           } else {
-            if (current_expiry_time >= prev_leader_expiry_time) {
+            // The old and the new leader each compute the expiry from their own clock read, so
+            // the values differ slightly.
+            if (current_expiry_time + FLAGS_max_clock_skew_usec * 1us >= prev_leader_expiry_time) {
               LOG(INFO) << "The expiration time for the current LEADER is: "
                         << current_expiry_time.time_since_epoch().count()
                         << ", and the previous LEADER expiration time should be: "

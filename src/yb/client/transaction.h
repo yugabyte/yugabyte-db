@@ -210,6 +210,10 @@ class YBTransaction : public std::enable_shared_from_this<YBTransaction> {
   OriginationInfo GetOriginationInfo() const;
   void SetOriginationInfo(const OriginationInfo& origination_info);
 
+  // YSQL lease epoch of the PG client session that owns this transaction, stamped with the local
+  // TServer on the transaction's commit (see YsqlLeaseStampPB).  0 (the default) sends no stamp.
+  void SetYsqlLeaseEpoch(uint64_t ysql_lease_epoch);
+
   Status RollbackToSubTransaction(
       SubTransactionId id, CoarseTimePoint deadline,
       bool* is_heartbeat_aborted_or_expired = nullptr);

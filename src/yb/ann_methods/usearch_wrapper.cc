@@ -220,9 +220,11 @@ class UsearchIndex :
   }
 
   Result<vector_index::VectorIndexIfPtr<Vector, DistanceResult>> DoSaveIndex(
-      const std::string& path) {
-    VLOG_WITH_FUNC(2) << path << ", size: " << index_.size();
-    return ImportYbHnsw<Vector, DistanceResult>(index_, path, block_cache_, this->payloads());
+      const std::string& path, std::span<const vector_index::VectorLSMDeletion> deletions) {
+    VLOG_WITH_FUNC(2)
+        << path << ", size: " << index_.size() << ", deletions: " << deletions.size();
+    return ImportYbHnsw<Vector, DistanceResult>(
+        index_, path, block_cache_, this->payloads(), deletions);
   }
 
   Status DoLoadIndex(const std::string& path, size_t) {

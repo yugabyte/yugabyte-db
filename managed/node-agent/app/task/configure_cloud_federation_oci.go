@@ -42,24 +42,6 @@ func ociTokenFresh(tokenFile string) bool {
 	return err == nil && ocitoken.RequireLifetime(token, ociTokenMinRemaining, time.Now()) == nil
 }
 
-// validateFederationDirection rejects a (source, target) pair no flow serves. An unset source,
-// which an older YBA sends, is accepted.
-func validateFederationDirection(source, target pb.ConfigureCloudFederationInput_CloudProvider) error {
-	if source == pb.ConfigureCloudFederationInput_CLOUD_PROVIDER_UNSPECIFIED {
-		return nil
-	}
-	switch {
-	case source == pb.ConfigureCloudFederationInput_AWS &&
-		target == pb.ConfigureCloudFederationInput_GCP,
-		source == pb.ConfigureCloudFederationInput_GCP &&
-			target == pb.ConfigureCloudFederationInput_AWS,
-		source == pb.ConfigureCloudFederationInput_OCI &&
-			target == pb.ConfigureCloudFederationInput_GCP:
-		return nil
-	}
-	return fmt.Errorf("federation from %s to %s is not supported", source, target)
-}
-
 // validateOciSourceInputs rejects a missing or malformed identity domain before it is used.
 func validateOciSourceInputs(cfg *pb.OciSourceConfig) error {
 	if cfg == nil {

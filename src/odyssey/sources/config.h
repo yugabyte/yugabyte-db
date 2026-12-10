@@ -76,10 +76,11 @@ struct od_config {
 	int workers;
 	int resolvers;
 	/*         client                 */
-	int client_max_set;
-	int client_max;
-	int client_max_routing;
-	int server_login_retry;
+	/* YB: _Atomic because od_config_reload updates them on reload */
+	_Atomic int client_max_set;
+	_Atomic int client_max;
+	_Atomic int client_max_routing;
+	_Atomic int server_login_retry;
 	int reserve_session_server_connection;
 	/*  */
 	int cache_coroutine;

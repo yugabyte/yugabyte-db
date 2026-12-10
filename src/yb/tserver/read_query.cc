@@ -43,6 +43,7 @@
 #include "yb/tserver/tserver.messages.h"
 
 #include "yb/util/countdown_latch.h"
+#include "yb/util/debug-util.h"
 #include "yb/util/debug/trace_event.h"
 #include "yb/util/flags.h"
 #include "yb/util/range.h"
@@ -50,6 +51,14 @@
 #include "yb/util/trace.h"
 
 using namespace std::literals;
+
+DEFINE_test_flag(bool, pause_pgsql_read_intents_before_submit, false,
+    "Pause the intent write of YSQL reads that carry a YSQL lease stamp and take row locks or run "
+    "under serializable isolation, before it is submitted.");
+
+DEFINE_test_flag(bool, pause_pgsql_read_before_ysql_lease_check, false,
+    "Pause YSQL reads that carry a YSQL lease stamp after they are executed and before the stamp "
+    "is checked.");
 
 DEFINE_test_flag(int32, transactional_read_delay_ms, 0,
                  "Amount of time to delay between transaction status check and reading start.");
@@ -339,6 +348,8 @@ Status ReadQuery::PreferLeaderNotReady(const Status& status) {
   return leader_status.ok() ? status : leader_status;
 }
 
+// TODO: DoPerform is too long to follow. Split it up, e.g. move out the request checks and the
+// intent write for locking and serializable reads.
 Status ReadQuery::DoPerform() {
   if (req_->include_trace()) {
     context_.EnsureTraceCreated();
@@ -581,6 +592,10 @@ Status ReadQuery::DoPerform() {
     write.ref_unused_tablet_id(""); // For backward compatibility.
     write_batch.set_deprecated_may_have_metadata(true);
     write.set_batch_idx(req_->batch_idx());
+    // The read intents and row locks are a write by the read's session: refuse them like one.
+    if (req_->has_ysql_lease_stamp()) {
+      *write.mutable_ysql_lease_stamp() = req_->ysql_lease_stamp();
+    }
     if (req_->has_subtransaction() && req_->subtransaction().has_subtransaction_id()) {
       write_batch.mutable_subtransaction()->set_subtransaction_id(
           req_->subtransaction().subtransaction_id());
@@ -608,6 +623,9 @@ Status ReadQuery::DoPerform() {
         peer->Enqueue(self.get());
       }
     });
+    if (req_->has_ysql_lease_stamp()) {
+      TEST_PAUSE_IF_FLAG(TEST_pause_pgsql_read_intents_before_submit);
+    }
     leader_peer_.peer->WriteAsync(std::move(query));
     return Status::OK();
   }
@@ -907,10 +925,11 @@ Result<ReadQuery::ReadRestartInfo> ReadQuery::DoReadImpl() {
     size_t total_num_rows_read = 0;
     auto* metadata = tablet()->metadata();
     for (const auto& pgsql_read_req : req_->pgsql_batch()) {
+      auto request_table_info = VERIFY_RESULT(metadata->GetTableInfo(pgsql_read_req.table_id()));
       // For colocated secondary index scans, the inner nested index_request targets the index.
-      auto table_info = VERIFY_RESULT(metadata->GetTableInfo(pgsql_read_req.has_index_request()
-          ? pgsql_read_req.index_request().table_id()
-          : pgsql_read_req.table_id()));
+      auto table_info = pgsql_read_req.has_index_request()
+          ? VERIFY_RESULT(metadata->GetTableInfo(pgsql_read_req.index_request().table_id()))
+          : request_table_info;
       if (table_info->index_info && read_time_ &&
           PREDICT_TRUE(!FLAGS_TEST_disable_index_birth_time_check)) {
         // Reject reads arriving at index with a read time earlier than the index birth time.
@@ -964,8 +983,9 @@ Result<ReadQuery::ReadRestartInfo> ReadQuery::DoReadImpl() {
       tablet::PgsqlReadRequestResult result(resp_->arena(), &context_.sidecars().Start());
       TRACE("Start HandlePgsqlReadRequest");
       RETURN_NOT_OK(abstract_tablet_->HandlePgsqlReadRequest(
-          read_operation_data, !allow_retry_ /* is_explicit_request_read_time */, pgsql_read_req,
-          req_->transaction(), req_->subtransaction(), &result));
+          read_operation_data, !allow_retry_ /* is_explicit_request_read_time */,
+          request_table_info, pgsql_read_req, req_->transaction(), req_->subtransaction(),
+          &result));
 
       total_num_rows_read += result.num_rows_read;
 
@@ -976,6 +996,13 @@ Result<ReadQuery::ReadRestartInfo> ReadQuery::DoReadImpl() {
       result.response->set_rows_data_sidecar(
           narrow_cast<int32_t>(context_.sidecars().Complete()));
       resp_->mutable_pgsql_batch()->push_back_ref(result.response);
+    }
+
+    // Checked after the reads, so that no result is returned if this server's lease, or the
+    // issuing session's lease epoch, stopped being valid while they ran.
+    if (req_->has_ysql_lease_stamp()) {
+      TEST_PAUSE_IF_FLAG(TEST_pause_pgsql_read_before_ysql_lease_check);
+      RETURN_NOT_OK(CheckYsqlLeaseStamp(server_, req_->ysql_lease_stamp()));
     }
 
     if (req_->consistency_level() == YBConsistencyLevel::CONSISTENT_PREFIX &&

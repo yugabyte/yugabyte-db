@@ -31,6 +31,20 @@ public class CrossCloudFederationDirectionsTest {
             CrossCloudFederationDirections.isSupported(source, target));
       }
     }
+    assertEquals(Set.of(CloudType.aws, CloudType.gcp), CrossCloudFederationDirections.allTargets());
+  }
+
+  /** A cloud provider may name what its cloud reaches and, if a target, itself; on-prem, any. */
+  @Test
+  public void testConfigurableTargets() {
+    Set<CloudType> both = Set.of(CloudType.aws, CloudType.gcp);
+    assertEquals(both, CrossCloudFederationDirections.configurableTargets(CloudType.aws));
+    assertEquals(both, CrossCloudFederationDirections.configurableTargets(CloudType.gcp));
+    assertEquals(both, CrossCloudFederationDirections.configurableTargets(CloudType.onprem));
+    // OCI is not a target, so an OCI provider cannot name it.
+    assertEquals(
+        Set.of(CloudType.gcp), CrossCloudFederationDirections.configurableTargets(CloudType.oci));
+    assertEquals(Set.of(), CrossCloudFederationDirections.configurableTargets(CloudType.azu));
   }
 
   private static void assertValidOciIdentityDomainUrl(boolean valid, String... urls) {
