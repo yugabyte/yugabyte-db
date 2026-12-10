@@ -4,7 +4,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"node-agent/app/executor"
 	"node-agent/util"
@@ -19,8 +18,6 @@ var (
 	ctx        context.Context
 	cancelFunc context.CancelFunc
 	sigs       chan os.Signal
-	// Held for the life of the process; the lock is released if this file is closed or collected.
-	serverLock *os.File
 )
 
 func init() {
@@ -36,56 +33,21 @@ func CancelFunc() context.CancelFunc {
 	return cancelFunc
 }
 
-// acquireServerLock makes sure only one server runs per install. A second one (e.g. a leftover
-// system-level unit next to the user-level one) would hold a config loaded before an upgrade and
-// write it back over the upgraded one (PLAT-24106). The second one waits instead of exiting, as
-// its unit restarts it forever and each exit would log again. Returns false on a stop signal.
-func acquireServerLock() bool {
-	lockPath := util.ServerLockPath()
-	lock, err := util.TryLockFile(lockPath)
-	if err == nil {
-		serverLock = lock
-		return true
-	}
-	if !errors.Is(err, util.ErrLockHeld) {
-		util.FileLogger().Fatalf(Context(), "Error locking %s - %s", lockPath, err.Error())
-	}
-	util.FileLogger().Warnf(Context(),
-		"Another node agent server is running for %s. Waiting for it to stop. "+
-			"Remove duplicate yb-node-agent systemd units.",
-		util.MustGetHomeDirectory())
-	ticker := time.NewTicker(serverStartRetryIntervalSec * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ticker.C:
-			lock, err = util.TryLockFile(lockPath)
-			if err == nil {
-				// This process may have been waiting since before an upgrade replaced the binary.
-				// Exit so that the unit restarts on the current binary.
-				lock.Close()
-				util.FileLogger().Fatalf(Context(),
-					"The other node agent server stopped. Exiting to restart on the current binary.")
-			}
-			if !errors.Is(err, util.ErrLockHeld) {
-				util.FileLogger().Fatalf(Context(), "Error locking %s - %s", lockPath, err.Error())
-			}
-		case <-sigs:
-			return false
-		}
-	}
-}
-
 // Entry method for service.
 func Start() {
 	defer cancelFunc()
 	sigs = make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
-	if !acquireServerLock() {
-		return
+	// A second server (e.g. a leftover system-level unit) can hold a config loaded before an
+	// upgrade and write it back over the new certs (PLAT-24106). Exit and let the unit retry.
+	lock, err := util.LockServer()
+	if err != nil {
+		util.FileLogger().Fatalf(Context(),
+			"Another node agent server may be running - %s", err.Error())
 	}
+	defer lock.Close()
 	config := util.CurrentConfig()
-	// The config was loaded before the lock was taken, so it can be older than the file.
+	// The config was loaded before the lock was taken.
 	if err := config.Reload(); err != nil {
 		util.FileLogger().Fatalf(Context(), "Error reloading config - %s", err.Error())
 	}

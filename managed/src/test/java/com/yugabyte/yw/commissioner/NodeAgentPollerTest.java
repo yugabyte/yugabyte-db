@@ -195,9 +195,6 @@ public class NodeAgentPollerTest extends FakeDBApplication {
     Path nodeAgentPackage = Paths.get("/tmp/node_agent-2.13.0.0-b12-linux-amd64.tar.gz");
     FileUtils.touch(nodeAgentPackage.toFile());
     when(mockNodeAgentClient.executeCommand(any(), any())).thenReturn(shellResponse);
-    // Duplicate unit check: only a user-level unit.
-    when(mockNodeAgentClient.executeCommand(any(), any(), any()))
-        .thenReturn(ShellResponse.create(0, "LoadState=not-found\nUserUnitEnabled=yes\n"));
     when(mockNodeAgentClient.waitForServerReady(any(), any()))
         .thenAnswer(
             inv ->
@@ -443,72 +440,6 @@ public class NodeAgentPollerTest extends FakeDBApplication {
     verify(mockNodeAgentClient, times(2)).uploadFile(any(), any(), any(), any(), anyInt(), any());
     verify(mockNodeAgentClient, times(1)).startUpgrade(any(), any());
     verify(mockNodeAgentClient, times(2)).finalizeUpgrade(any());
-  }
-
-  @Test
-  public void testUpgradeBlockedByDuplicateServerUnit() throws Exception {
-    mockUpgradeClientResponses();
-    when(mockNodeAgentClient.executeCommand(any(), any(), any()))
-        .thenReturn(
-            ShellResponse.create(
-                0,
-                "LoadState=loaded\nUnitFileState=disabled\nActiveState=activating\n"
-                    + "UserUnitEnabled=yes\n"));
-    when(mockConfGetter.getGlobalConf(eq(GlobalConfKeys.deadNodeAgentRetention)))
-        .thenReturn(Duration.ofDays(7));
-    nodeAgentPoller.setUpgradeExecutor(Executors.newSingleThreadExecutor());
-    NodeAgent nodeAgent = register(newPayload("2.12.0.0"));
-    UUID nodeAgentUuid = nodeAgent.getUuid();
-    // Tasks, health checks and the upgrade API fail with the error.
-    IllegalStateException e =
-        assertThrows(
-            IllegalStateException.class, () -> nodeAgentPoller.upgradeNodeAgent(nodeAgentUuid));
-    assertTrue(e.getMessage().contains("Disable and remove the system-level unit"));
-    // The poller does not upgrade it either.
-    PollerTask pollerTask =
-        nodeAgentPoller.createPollerTask(
-            PollerTaskParam.builder()
-                .nodeAgentUuid(nodeAgentUuid)
-                .lifetime(Duration.ofMinutes(5))
-                .build());
-    pollerTask.setState(PollerTaskState.SCHEDULED);
-    pollerTask.run();
-    pollerTask.waitForUpgrade();
-    nodeAgent = NodeAgent.getOrBadRequest(customer.getUuid(), nodeAgentUuid);
-    assertEquals(State.READY, nodeAgent.getState());
-    // A check that fails (e.g. the owner's home cannot be resolved) refuses the upgrade too.
-    when(mockNodeAgentClient.executeCommand(any(), any(), any()))
-        .thenReturn(ShellResponse.create(1, "stat: cannot statx"));
-    e =
-        assertThrows(
-            IllegalStateException.class, () -> nodeAgentPoller.upgradeNodeAgent(nodeAgentUuid));
-    assertTrue(e.getMessage().contains("Unable to check for duplicate units"));
-    verify(mockNodeAgentClient, times(0)).uploadFile(any(), any(), any(), any(), anyInt(), any());
-    verify(mockNodeAgentClient, times(0)).startUpgrade(any(), any());
-  }
-
-  @Test
-  public void testUpgradeWithSystemLevelUnitOnly() throws Exception {
-    mockUpgradeClientResponses();
-    // A root install runs only the system-level unit.
-    when(mockNodeAgentClient.executeCommand(any(), any(), any()))
-        .thenReturn(
-            ShellResponse.create(
-                0, "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\n"));
-    nodeAgentPoller.setUpgradeExecutor(Executors.newSingleThreadExecutor());
-    NodeAgent nodeAgent = register(newPayload("2.12.0.0"));
-    PollerTask pollerTask =
-        nodeAgentPoller.createPollerTask(
-            PollerTaskParam.builder()
-                .nodeAgentUuid(nodeAgent.getUuid())
-                .lifetime(Duration.ofMinutes(5))
-                .build());
-    pollerTask.setState(PollerTaskState.SCHEDULED);
-    pollerTask.run();
-    pollerTask.waitForUpgrade();
-    nodeAgent = NodeAgent.getOrBadRequest(customer.getUuid(), nodeAgent.getUuid());
-    assertEquals(State.UPGRADED, nodeAgent.getState());
-    verify(mockNodeAgentClient, times(1)).startUpgrade(any(), any());
   }
 
   @Test

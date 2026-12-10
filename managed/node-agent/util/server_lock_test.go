@@ -3,25 +3,25 @@
 package util
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 )
 
-func TestTryLockFileAllowsOneHolder(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "sub", "server.lock")
-	first, err := TryLockFile(path)
+func TestLockFileAllowsOneHolder(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "node-agent.lock")
+	first, err := lockFile(path)
 	if err != nil {
 		t.Fatalf("first lock failed: %v", err)
 	}
 	// flock locks belong to the open file description, so a second open in the same process
 	// conflicts just like a second process would.
-	if _, err = TryLockFile(path); !errors.Is(err, ErrLockHeld) {
-		t.Fatalf("expected ErrLockHeld, got %v", err)
+	if second, err := lockFile(path); err == nil {
+		second.Close()
+		t.Fatalf("second lock succeeded while the first is held")
 	}
 	first.Close()
-	second, err := TryLockFile(path)
+	second, err := lockFile(path)
 	if err != nil {
 		t.Fatalf("lock after release failed: %v", err)
 	}
@@ -29,12 +29,12 @@ func TestTryLockFileAllowsOneHolder(t *testing.T) {
 }
 
 // A lock file this user cannot write, e.g. one that a root process created, must still lock.
-func TestTryLockFileOnReadOnlyFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "server.lock")
+func TestLockFileOnReadOnlyFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "node-agent.lock")
 	if err := os.WriteFile(path, nil, 0444); err != nil {
 		t.Fatal(err)
 	}
-	lock, err := TryLockFile(path)
+	lock, err := lockFile(path)
 	if err != nil {
 		t.Fatalf("lock on a read-only file failed: %v", err)
 	}
