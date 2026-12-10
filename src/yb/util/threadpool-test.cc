@@ -146,8 +146,8 @@ static void IssueTraceStatement() {
 TEST_F(TestThreadPool, TestTracePropagation) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_threadpool_use_current_trace_for_tasks) = true;
 
-  // Submit right after the pool starts its worker, so the task can arrive while the worker is
-  // starting up. The task sleeps so that Wait() returning early is caught.
+  // Submit right after the pool starts its worker, so the task can be queued while the worker is
+  // joining the waiting list. The task sleeps so that Wait() returning early is caught.
   for (int i = 0; i != 500; ++i) {
     scoped_refptr<Trace> t(new Trace);
     std::unique_ptr<ThreadPool> thread_pool;
