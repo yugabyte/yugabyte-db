@@ -1785,6 +1785,21 @@ public class DrConfigControllerTest extends PlatformGuiceApplicationBaseTest {
   }
 
   @Test
+  // On a halted DR config the edit only stores the parameters, so the ones it already has are no
+  // change, although no PITR config is attached to its xCluster config.
+  public void testEditUnchangedPitrParamsOnHaltedDrConfig() throws Exception {
+    DrConfig drConfig = createDrConfigForPitrParamsEdit();
+    drConfig.getActiveXClusterConfig().updateStatus(XClusterConfigStatusType.Initialized);
+    drConfig.setState(State.Halted);
+    drConfig.update();
+
+    Result result = assertPlatformException(() -> editWithUnchangedPitrParams(drConfig));
+
+    assertBadRequest(result, "No changes were made to drConfig");
+    verify(mockCommissioner, never()).submit(any(), any());
+  }
+
+  @Test
   public void testEditIsRejectedWhenDrConfigStateDoesNotAllowIt() throws Exception {
     DrConfig drConfig = createDrConfigForPitrParamsEdit();
     DrConfigEditForm form = new DrConfigEditForm();

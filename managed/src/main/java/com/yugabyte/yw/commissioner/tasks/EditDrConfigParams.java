@@ -84,7 +84,10 @@ public class EditDrConfigParams extends XClusterConfigTaskBase {
               // requested parameters. This is derived from the databases in replication rather
               // than the PITR configs that currently exist, so that running the edit again after
               // it failed between deleting and recreating a PITR config recreates that one too.
-              if (!xClusterConfig.isSkipSnapshotSchedules()) {
+              // A halted DR config is left out: the target of its xCluster config is the old
+              // primary, which may be down after the failover, and the restart that repairs the
+              // DR config brings the PITR configs to the parameters stored below.
+              if (!xClusterConfig.isSkipSnapshotSchedules() && !drConfig.isHalted()) {
                 for (String dbName :
                     getReplicatedDbNames(ybService, xClusterConfig, sourceUniverse)) {
                   for (Universe universe : List.of(targetUniverse, sourceUniverse)) {
@@ -98,9 +101,9 @@ public class EditDrConfigParams extends XClusterConfigTaskBase {
                 }
               }
 
-              // Record the new parameters on the DR config only after all the PITR configs have
-              // them, so that the DR config does not claim parameters that were not applied and
-              // the same edit can be requested again after a failure.
+              // Record the new parameters on the DR config only after all the PITR configs that
+              // this edit changes have them, so that the DR config does not claim parameters that
+              // were not applied and the same edit can be requested again after a failure.
               createUpdateDrConfigParamsTask(
                   drConfig.getUuid(),
                   null /* bootstrapParams */,

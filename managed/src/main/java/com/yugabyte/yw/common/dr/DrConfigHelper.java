@@ -1217,7 +1217,8 @@ public class DrConfigHelper {
    * parameters attached to the DR config. That is what a PITR parameters edit establishes, so when
    * it does not hold, applying parameters that are already on the DR config is not a no-op: a PITR
    * config can be missing or have other parameters when the DR config was set up without it or a
-   * previous edit failed midway.
+   * previous edit failed midway. It always holds for a DR config on which a PITR parameters edit
+   * does not touch the PITR configs.
    */
   private boolean arePitrConfigsInSync(DrConfig drConfig, PitrParams pitrParams) {
     if (!drConfig.hasActiveXClusterConfig()) {
@@ -1229,6 +1230,11 @@ public class DrConfigHelper {
       // state in which the edit is not allowed. So this is expected to be a failed parameters
       // edit, and running it again also brings the xCluster config back to the status it had.
       return false;
+    }
+    if (drConfig.isHalted()) {
+      // The edit only stores the parameters on a halted DR config. The PITR configs get them
+      // when the DR config is repaired.
+      return true;
     }
     if (xClusterConfig.isSkipSnapshotSchedules()) {
       // No PITR config is expected.

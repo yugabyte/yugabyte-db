@@ -15,6 +15,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -51,6 +52,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -122,7 +124,8 @@ public class EditDrConfigParamsTest extends CommissionerBaseTest {
         State.Replicating, SourceUniverseState.ReplicatingData, TargetUniverseState.ReceivingData);
 
     YBClientApi mockClient = mock(YBClientApi.class);
-    when(mockYBClient.getUniverseClient(any())).thenReturn(mockClient);
+    // An edit on a halted DR config does not contact the universes.
+    lenient().when(mockYBClient.getUniverseClient(any())).thenReturn(mockClient);
     lenient().when(mockOperatorStatusUpdaterFactory.create()).thenReturn(mockOperatorStatusUpdater);
 
     ListNamespacesResponse listNamespacesResponse = mock(ListNamespacesResponse.class);
@@ -134,7 +137,7 @@ public class EditDrConfigParamsTest extends CommissionerBaseTest {
                     .setId(ByteString.copyFromUtf8(namespaceId))
                     .setName(DB_NAME)
                     .build()));
-    when(mockClient.getNamespacesList()).thenReturn(listNamespacesResponse);
+    lenient().when(mockClient.getNamespacesList()).thenReturn(listNamespacesResponse);
 
     // A snapshot schedule is created with a new uuid, and it has a complete snapshot right away.
     SnapshotInfo snapshotInfo =
@@ -227,6 +230,13 @@ public class EditDrConfigParamsTest extends CommissionerBaseTest {
 
   /** Creates a PITR config with the old parameters and attaches it to the xCluster config. */
   private PitrConfig addPitrConfig(Universe universe, boolean createdForDr) {
+    PitrConfig pitrConfig = createPitrConfig(universe, createdForDr);
+    xClusterConfig.addPitrConfig(pitrConfig);
+    return pitrConfig;
+  }
+
+  /** Creates a PITR config with the old parameters, attached to no xCluster config. */
+  private PitrConfig createPitrConfig(Universe universe, boolean createdForDr) {
     CreatePitrConfigParams params = new CreatePitrConfigParams();
     params.setUniverseUUID(universe.getUniverseUUID());
     params.customerUUID = defaultCustomer.getUuid();
@@ -237,9 +247,7 @@ public class EditDrConfigParamsTest extends CommissionerBaseTest {
     params.createdForDr = createdForDr;
     // A PITR config that the user creates has a name, by which the user refers to it.
     params.name = createdForDr ? null : USER_PITR_NAME;
-    PitrConfig pitrConfig = PitrConfig.create(UUID.randomUUID(), params);
-    xClusterConfig.addPitrConfig(pitrConfig);
-    return pitrConfig;
+    return PitrConfig.create(UUID.randomUUID(), params);
   }
 
   private TaskInfo editPitrParams() {
@@ -424,25 +432,54 @@ public class EditDrConfigParamsTest extends CommissionerBaseTest {
 
   /**
    * Puts the DR config in the state a failover leaves it in: halted, with an xCluster config in the
-   * opposite direction that is not set up yet.
+   * opposite direction that is not set up yet, and with the PITR configs of both universes attached
+   * to no xCluster config. The target of that xCluster config is the old primary, which is down.
+   *
+   * @return The PITR configs by the uuid of their universe
    */
-  private void haltDrConfig() {
+  private Map<UUID, PitrConfig> haltDrConfig() {
+    Map<UUID, PitrConfig> pitrConfigs =
+        Stream.of(sourceUniverse, targetUniverse)
+            .collect(
+                Collectors.toMap(
+                    Universe::getUniverseUUID,
+                    universe -> createPitrConfig(universe, true /* createdForDr */)));
     XClusterConfig.getOrBadRequest(xClusterConfig.getUuid())
         .updateStatus(XClusterConfigStatusType.Initialized);
     setDrStates(State.Halted, SourceUniverseState.Unconfigured, TargetUniverseState.DrFailed);
+    lenient()
+        .when(mockYBClient.getUniverseClient(argThat(this::isTargetUniverse)))
+        .thenThrow(new RuntimeException("The universe is down"));
+    return pitrConfigs;
   }
 
-  // After a failover there is no replication until the DR config is repaired, so the edit must
-  // leave the DR config halted and its xCluster config not set up.
+  private boolean isTargetUniverse(Universe universe) {
+    return universe != null && universe.getUniverseUUID().equals(targetUniverse.getUniverseUUID());
+  }
+
+  private void assertPitrConfigsUntouched(Map<UUID, PitrConfig> pitrConfigs) {
+    assertTrue(getPitrConfigByUniverseUuid().isEmpty());
+    for (PitrConfig pitrConfig : pitrConfigs.values()) {
+      PitrConfig found = PitrConfig.maybeGet(pitrConfig.getUuid()).orElse(null);
+      assertNotNull(found);
+      assertEquals(OLD_RETENTION_SEC, found.getRetentionPeriod());
+      assertEquals(OLD_INTERVAL_SEC, found.getScheduleInterval());
+    }
+  }
+
+  // After a failover there is no replication until the DR config is repaired, and the old primary
+  // may be down. So the edit only stores the parameters, which the restart that repairs the DR
+  // config applies, and leaves the DR config halted and its xCluster config not set up.
   @Test
-  public void testEditPitrParamsKeepsDrConfigHalted() {
-    haltDrConfig();
+  public void testEditPitrParamsOnHaltedDrConfigOnlyStoresParams() {
+    Map<UUID, PitrConfig> pitrConfigs = haltDrConfig();
 
     TaskInfo taskInfo = editPitrParams();
     assertNotNull(taskInfo);
     assertEquals(Success, taskInfo.getTaskState());
 
     assertDrConfigPitrParams(NEW_RETENTION_SEC, NEW_INTERVAL_SEC);
+    assertPitrConfigsUntouched(pitrConfigs);
     assertStates(
         State.Halted,
         XClusterConfigStatusType.Initialized,
@@ -453,22 +490,17 @@ public class EditDrConfigParamsTest extends CommissionerBaseTest {
   // A failed edit marks the xCluster config as failed. Running the edit again on a halted DR
   // config must bring the xCluster config back to not set up, not to running.
   @Test
-  public void testEditPitrParamsAgainAfterFailureKeepsDrConfigHalted() {
-    haltDrConfig();
+  public void testEditPitrParamsOnHaltedDrConfigAfterFailedEdit() {
+    Map<UUID, PitrConfig> pitrConfigs = haltDrConfig();
+    XClusterConfig.getOrBadRequest(xClusterConfig.getUuid())
+        .updateStatus(XClusterConfigStatusType.Failed);
 
-    failNextPitrCreation.set(true);
     TaskInfo taskInfo = editPitrParams();
     assertNotNull(taskInfo);
-    assertEquals(Failure, taskInfo.getTaskState());
-    assertStates(
-        State.Halted,
-        XClusterConfigStatusType.Failed,
-        SourceUniverseState.Unconfigured,
-        TargetUniverseState.DrFailed);
-
-    taskInfo = editPitrParams();
-    assertNotNull(taskInfo);
     assertEquals(Success, taskInfo.getTaskState());
+
+    assertDrConfigPitrParams(NEW_RETENTION_SEC, NEW_INTERVAL_SEC);
+    assertPitrConfigsUntouched(pitrConfigs);
     assertStates(
         State.Halted,
         XClusterConfigStatusType.Initialized,
