@@ -65,7 +65,7 @@ YB_STRONGLY_TYPED_BOOL(ByPosition);
 
 // Logged only when GetSampleBlocks() picked sample blocks by position, rather than walking the SST
 // index.
-constexpr auto kByPositionLog = "GetSampleBlocksByPosition: state:";
+constexpr auto kByPositionLog = "Finished ANALYZE block sampling by position";
 
 // Tiny blocks, so a few hundred rows give many data blocks per file and several index levels.
 constexpr int64_t kBlockSize = 256;

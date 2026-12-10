@@ -708,7 +708,8 @@ Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::GetSampleBlocksByP
             std::llround(1.0 * resolver.num_items() * blocks.size() / positions.size()));
   auto reservoir = PlaceInReservoir(std::move(blocks), num_blocks_for_sample, state);
   state->num_blocks_processed += num_blocks;
-  LOG_WITH_PREFIX_AND_FUNC(INFO) << "state: " << state->ToString();
+  LOG_WITH_PREFIX_AND_FUNC(INFO) << "Finished ANALYZE block sampling by position, state: "
+                                 << state->ToString();
   return reservoir;
 }
 
@@ -742,8 +743,8 @@ Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::GetSampleBlocks(
     scoped_stats = std::make_unique<ScopedStats>(doc_db_, /* vlog_level = */ 2);
   }
 
-  LOG_WITH_PREFIX_AND_FUNC(INFO) << "num_blocks_for_sample: " << num_blocks_for_sample
-                                 << " state: " << state->ToString();
+  LOG_WITH_PREFIX_AND_FUNC(INFO) << "Starting ANALYZE block sampling, num_blocks_for_sample: "
+                                 << num_blocks_for_sample << " state: " << state->ToString();
 
   const auto is_colocated = doc_read_context.get().schema().is_colocated();
 
@@ -856,7 +857,8 @@ Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::GetSampleBlocksByW
     ++state->num_blocks_processed;
   }
 
-  LOG_WITH_PREFIX_AND_FUNC(INFO) << "state: " << state->ToString();
+  LOG_WITH_PREFIX_AND_FUNC(INFO) << "Finished ANALYZE block sampling by walk, state: "
+                                 << state->ToString();
 
   return std::move(blocks_reservoir);
 }
