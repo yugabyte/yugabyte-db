@@ -260,7 +260,8 @@ public class AlertControllerTest extends FakeDBApplication {
               TSERVER_FOLLOWER_LAG,
               "Follower lag of TServer tablet(s) in universe 'Test Universe' grows at 91% of"
                   + " clock rate, so these followers get no updates from their leaders."
-                  + "\nAffected nodes: node1 node2 node3")
+                  + "\nAffected nodes: node1 node2 node3"
+                  + "\nTop lagging tables: db1.table1,db1.table2")
           .put(
               NODE_METRICS_COLLECTION_FAILURE,
               "Node metrics collection failed for universe 'Test Universe' on 1 node(s). Alerts"

@@ -11,6 +11,7 @@ import com.yugabyte.yw.common.AlertTemplate;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.alerts.impl.AlertTemplateService;
+import com.yugabyte.yw.common.alerts.impl.AlertTemplateService.AlertTemplateDescription;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.models.AlertConfiguration;
 import com.yugabyte.yw.models.AlertConfiguration.Severity;
@@ -21,101 +22,156 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.common.Condition;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.io.IOUtils;
 import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Test;
+import org.yaml.snakeyaml.Yaml;
+import play.Environment;
 import play.libs.Json;
 
 public class TserverFollowerLagAlertQueryTest extends FakeDBApplication {
 
   private Universe universe;
+  private AlertConfiguration configuration;
+  private AlertDefinition definition;
+  private AlertTemplateDescription description;
+  private RuntimeConfGetter confGetter;
   private String query;
 
   @Before
   public void setUp() {
     Customer customer = ModelFactory.testCustomer();
     universe = ModelFactory.createUniverse("follower-lag", customer.getId());
-    AlertTemplate template = AlertTemplate.TSERVER_FOLLOWER_LAG;
-    AlertConfiguration configuration =
+    configuration =
         ModelFactory.createAlertConfiguration(
             customer,
             universe,
             c ->
-                c.setTemplate(template)
+                c.setTemplate(AlertTemplate.TSERVER_FOLLOWER_LAG)
                     .setThresholds(
                         Map.of(
                             Severity.SEVERE,
                             new AlertConfigurationThreshold()
                                 .setCondition(Condition.GREATER_THAN)
                                 .setThreshold(90D))));
-    AlertDefinition definition =
-        ModelFactory.createAlertDefinition(customer, universe, configuration);
-    query =
+    definition = ModelFactory.createAlertDefinition(customer, universe, configuration);
+    description =
         app.injector()
             .instanceOf(AlertTemplateService.class)
-            .getTemplateDescription(template)
-            .getQueryWithThreshold(
-                configuration,
-                definition,
-                Severity.SEVERE,
-                app.injector().instanceOf(RuntimeConfGetter.class));
+            .getTemplateDescription(AlertTemplate.TSERVER_FOLLOWER_LAG);
+    confGetter = app.injector().instanceOf(RuntimeConfGetter.class);
+    query =
+        description.getQueryWithThreshold(configuration, definition, Severity.SEVERE, confGetter);
   }
 
   @Test
   public void testQueryTargetsTheUniverse() {
-    assertTrue(query, query.contains("universe_uuid=\"" + universe.getUniverseUUID() + "\""));
+    assertTrue(query, query.contains("universe_uuid=\"" + uuid() + "\""));
     assertTrue(query, query.endsWith("> 90"));
   }
 
   @Test
   public void testQueryFiresOnlyForStuckFollowers() throws Exception {
+    assumePromtool();
+    // n1: stuck follower, lag grows 60s per 1m scrape. n2: healthy follower whose lag goes up
+    // and down. n3: lag grows at half clock rate, below the threshold.
+    Map<String, String> series = new LinkedHashMap<>();
+    series.put(lagSeries("n2", "t"), "100 900 ".repeat(10).trim());
+    series.put(lagSeries("n3", "t"), "0+30000x20");
+    assertQueryResult(query, series, Map.of());
+    series.put(lagSeries("n1", "t"), "0+60000x20");
+    assertQueryResult(query, series, Map.of("{universe_uuid=\"" + uuid() + "\"}", 100));
+  }
+
+  @Test
+  public void testTableLabelListsTopStuckTables() throws Exception {
+    assumePromtool();
+    String label = renderedRuleLabel("top_lagging_table_names");
+    Matcher matcher = Pattern.compile("query \"(.*)\" }}", Pattern.DOTALL).matcher(label);
+    assertTrue(label, matcher.find());
+    String tableQuery = matcher.group(1);
+    // t1..t6 are stuck on n1 and start at i * 100s of lag. t0 has a large but flat lag on n2.
+    // topk(5) drops t1, which has the smallest lag. promtool ignores the order of the result,
+    // so sort_desc is not checked.
+    Map<String, String> series = new LinkedHashMap<>();
+    series.put(lagSeries("n2", "t0"), "5000000x20");
+    Map<String, Integer> expected = new LinkedHashMap<>();
+    for (int i = 1; i <= 6; i++) {
+      series.put(lagSeries("n1", "t" + i), (i * 100000) + "+60000x20");
+    }
+    for (int i = 2; i <= 6; i++) {
+      int lagAt15m = i * 100000 + 15 * 60000;
+      expected.put(
+          "{namespace_name=\"db\",table_name=\"t" + i + "\",universe_uuid=\"" + uuid() + "\"}",
+          lagAt15m);
+    }
+    assertQueryResult(tableQuery, series, expected);
+  }
+
+  // Renders the rule file the way SwamperHelper.writeAlertDefinition does.
+  @SuppressWarnings("unchecked")
+  private String renderedRuleLabel(String name) throws IOException {
+    AlertRuleTemplateSubstitutor substitutor =
+        new AlertRuleTemplateSubstitutor(
+            confGetter, description, configuration, definition, Severity.SEVERE, null);
+    String file = resource("alert/alert_definition_header.yml");
+    file += substitutor.replace(resource("alert/alert_definition_rule.yml"));
+    Map<String, Object> doc = new Yaml().load(file);
+    Map<String, Object> group = ((List<Map<String, Object>>) doc.get("groups")).get(0);
+    Map<String, Object> rule = ((List<Map<String, Object>>) group.get("rules")).get(0);
+    return ((Map<String, String>) rule.get("labels")).get(name);
+  }
+
+  private String resource(String path) throws IOException {
+    try (InputStream in = app.injector().instanceOf(Environment.class).resourceAsStream(path)) {
+      return IOUtils.toString(in, StandardCharsets.UTF_8);
+    }
+  }
+
+  private static void assumePromtool() throws InterruptedException {
     try {
       new ProcessBuilder("promtool", "--version").start().waitFor();
     } catch (IOException e) {
       Assume.assumeNoException("promtool is not on PATH", e);
     }
-    // n1: stuck follower, lag grows 60s per 1m scrape. n2: healthy follower whose lag goes up
-    // and down. n3: lag grows at half clock rate, below the threshold.
-    Map<String, String> lagByNode = new LinkedHashMap<>();
-    lagByNode.put("n2", "100 900 ".repeat(10).trim());
-    lagByNode.put("n3", "0+30000x20");
-    assertQueryResult(lagByNode, null);
-    lagByNode.put("n1", "0+60000x20");
-    assertQueryResult(lagByNode, 100);
   }
 
-  // Checks the query result at 15m with promtool; a null value expects no result.
-  private void assertQueryResult(Map<String, String> lagByNode, Integer value) throws Exception {
-    String uuid = universe.getUniverseUUID().toString();
+  private String uuid() {
+    return universe.getUniverseUUID().toString();
+  }
+
+  private String lagSeries(String node, String table) {
+    return "follower_lag_ms{export_type=\"tserver_export\",universe_uuid=\""
+        + uuid()
+        + "\",node_name=\""
+        + node
+        + "\",namespace_name=\"db\",table_name=\""
+        + table
+        + "\"}";
+  }
+
+  // Checks the result of expr at 15m with promtool against the expected labels and values.
+  private void assertQueryResult(
+      String expr, Map<String, String> series, Map<String, Integer> expected) throws Exception {
     ObjectNode test = Json.newObject().put("interval", "1m");
     ArrayNode input = test.putArray("input_series");
-    lagByNode.forEach(
-        (node, values) ->
-            input
-                .addObject()
-                .put(
-                    "series",
-                    "follower_lag_ms{export_type=\"tserver_export\",universe_uuid=\""
-                        + uuid
-                        + "\",node_name=\""
-                        + node
-                        + "\",table_name=\"t\"}")
-                .put("values", values));
-    ObjectNode expr = test.putArray("promql_expr_test").addObject();
-    expr.put("expr", query).put("eval_time", "15m");
-    ArrayNode samples = expr.putArray("exp_samples");
-    if (value != null) {
-      samples.addObject().put("labels", "{universe_uuid=\"" + uuid + "\"}").put("value", value);
-    }
+    series.forEach((name, values) -> input.addObject().put("series", name).put("values", values));
+    ObjectNode exprTest = test.putArray("promql_expr_test").addObject();
+    exprTest.put("expr", expr).put("eval_time", "15m");
+    ArrayNode samples = exprTest.putArray("exp_samples");
+    expected.forEach(
+        (labels, value) -> samples.addObject().put("labels", labels).put("value", value));
     ObjectNode doc = Json.newObject();
-    doc.putArray("rule_files");
-    doc.put("evaluation_interval", "1m");
     doc.putArray("tests").add(test);
     File dir = Files.createTempDirectory("follower-lag-alert-query").toFile();
     try {
