@@ -7,6 +7,7 @@
  * http://github.com/YugaByte/yugabyte-db/blob/master/licenses/POLYFORM-FREE-TRIAL-LICENSE-1.0.0.txt
  */
 
+import { useRuntimeConfigValues } from '../../helpers/utils';
 import {
   forwardRef,
   useCallback,
@@ -75,7 +76,6 @@ import CommandIcon from '@app/redesign/assets/guided-expert-mode/command.svg';
 import CommandIconSelected from '@app/redesign/assets/guided-expert-mode/command-selected.svg';
 import Flash from '@app/redesign/assets/flash_transparent.svg';
 import {
-  ENABLE_MULTI_PROVIDER_CREATE,
   getPrimaryProvider,
   getProviderConfigurations,
   isMultiProvider
@@ -194,7 +194,8 @@ export const ResilienceAndRegions = forwardRef<
   } = useGuidedExpertModePopover();
 
   const providers = getProviderConfigurations(generalSettings);
-  const multiProvider = ENABLE_MULTI_PROVIDER_CREATE && isMultiProvider(generalSettings);
+  const { enableMultiProviderUi } = useRuntimeConfigValues();
+  const multiProvider = enableMultiProviderUi && isMultiProvider(generalSettings);
 
   const savedResilience =
     resilienceAndRegionsSettings ?? initialCreateUniverseFormState.resilienceAndRegionsSettings!;
@@ -226,7 +227,7 @@ export const ResilienceAndRegions = forwardRef<
   const persistResilience = useCallback(
     (data: ResilienceAndRegionsProps) => {
       const { [REGIONS_BY_PROVIDER]: regionsByProvider, ...rest } = data;
-      if (isMultiProviderPlacement(generalSettings, data[RESILIENCE_FORM_MODE])) {
+      if (isMultiProviderPlacement(enableMultiProviderUi, generalSettings, data[RESILIENCE_FORM_MODE])) {
         savePlacementsByProvider?.(buildPlacementsByProvider(regionsByProvider ?? {}, providers));
         saveResilienceAndRegionsSettings({
           ...rest,
@@ -238,6 +239,7 @@ export const ResilienceAndRegions = forwardRef<
       saveResilienceAndRegionsSettings(rest);
     },
     [
+      enableMultiProviderUi,
       generalSettings,
       providers,
       savePlacementsByProvider,
@@ -256,10 +258,10 @@ export const ResilienceAndRegions = forwardRef<
   // effect deps re-fires trigger() after every validation → infinite loop / freeze.
   const regions = useMemo(
     () =>
-      isMultiProviderPlacement(generalSettings, formMode)
+      isMultiProviderPlacement(enableMultiProviderUi, generalSettings, formMode)
         ? flattenRegionsByProvider(regionsByProviderWatch)
         : singularRegions ?? [],
-    [generalSettings, formMode, regionsByProviderWatch, singularRegions]
+    [enableMultiProviderUi, generalSettings, formMode, regionsByProviderWatch, singularRegions]
   );
   const regionSelectionKey = useMemo(
     () =>
