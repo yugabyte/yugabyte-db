@@ -89,7 +89,7 @@ API redaction is enabled by default in v2026.2. Before you upgrade to v2026.2, d
 
 ### Update flags with redaction enabled
 
-When a supported update request includes a `REDACTED` value that came from an API response, YugabyteDB Anywhere replaces it with the stored password. This lets existing workflows that read and resubmit universe details keep working without exposing passwords.
+If a flag change includes a `REDACTED` value that came from an API response, YugabyteDB Anywhere replaces it with the stored password. This lets existing workflows that read and resubmit universe details keep working without exposing passwords.
 
 Set or change any universe flags, including the LDAP flags, using only the following operations:
 
