@@ -1417,6 +1417,11 @@ assign_yb_conn_mgr_client_port(int newval, void *extra)
  * anything with the yb_ycm_internal_ prefix, the legacy names that guc.c
  * still maps onto reserved parameters, and yb_conn_mgr_client_hostname, which
  * pg_stat_activity reports as the logical client's hostname.
+ *
+ * yb_internal_conn_kind is also listed: only internal connections, which
+ * don't go through the connection manager, may set it, and
+ * ProcessStartupPacket() raises a FATAL for an invalid value, which would
+ * close the shared auth passthrough control backend.
  */
 bool
 YbIsConnMgrReservedStartupParameter(const char *name)
@@ -1424,6 +1429,7 @@ YbIsConnMgrReservedStartupParameter(const char *name)
 	return pg_strncasecmp(name, YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX,
 						  strlen(YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX)) == 0 ||
 		pg_strcasecmp(name, "yb_conn_mgr_client_hostname") == 0 ||
+		pg_strcasecmp(name, "yb_internal_conn_kind") == 0 ||
 		pg_strcasecmp(name, "yb_is_client_ysqlconnmgr") == 0 ||
 		pg_strcasecmp(name, "yb_use_tserver_key_auth") == 0;
 }
