@@ -5309,51 +5309,52 @@ AfterTriggerEndQuery(EState *estate)
 	 * If we find no firable events, we don't have to increment
 	 * firing_counter.
 	 */
+yb_fire_events:
+	qs = &afterTriggers.query_stack[afterTriggers.query_depth];
+
+	for (;;)
+	{
+		if (afterTriggerMarkEvents(&qs->events, &afterTriggers.events, true))
+		{
+			CommandId	firing_id = afterTriggers.firing_counter++;
+			AfterTriggerEventChunk *oldtail = qs->events.tail;
+
+			if (afterTriggerInvokeEvents(&qs->events, firing_id, estate, false))
+				break;			/* all fired */
+
+			/*
+			 * Firing a trigger could result in query_stack being repalloc'd,
+			 * so we must recalculate qs after each afterTriggerInvokeEvents
+			 * call.  Furthermore, it's unsafe to pass delete_ok = true here,
+			 * because that could cause afterTriggerInvokeEvents to try to
+			 * access qs->events after the stack has been repalloc'd.
+			 */
+			qs = &afterTriggers.query_stack[afterTriggers.query_depth];
+
+			/*
+			 * We'll need to scan the events list again.  To reduce the cost
+			 * of doing so, get rid of completely-fired chunks.  We know that
+			 * all events were marked IN_PROGRESS or DONE at the conclusion of
+			 * afterTriggerMarkEvents, so any still-interesting events must
+			 * have been added after that, and so must be in the chunk that
+			 * was then the tail chunk, or in later chunks.  So, zap all
+			 * chunks before oldtail.  This is approximately the same set of
+			 * events we would have gotten rid of by passing delete_ok = true.
+			 */
+			Assert(oldtail != NULL);
+			while (qs->events.head != oldtail)
+				afterTriggerDeleteHeadEventChunk(qs);
+		}
+		else
+			break;
+	}
+
 	/*
 	 * YB: flushing batched FK cascade deletes queues their AFTER events at
-	 * this query level, so drain again until no batch is left.
+	 * this query level, so fire those too, until no batch is left.
 	 */
-	do
-	{
-		qs = &afterTriggers.query_stack[afterTriggers.query_depth];
-
-		for (;;)
-		{
-			if (afterTriggerMarkEvents(&qs->events, &afterTriggers.events, true))
-			{
-				CommandId	firing_id = afterTriggers.firing_counter++;
-				AfterTriggerEventChunk *oldtail = qs->events.tail;
-
-				if (afterTriggerInvokeEvents(&qs->events, firing_id, estate, false))
-					break;			/* all fired */
-
-				/*
-				 * Firing a trigger could result in query_stack being repalloc'd,
-				 * so we must recalculate qs after each afterTriggerInvokeEvents
-				 * call.  Furthermore, it's unsafe to pass delete_ok = true here,
-				 * because that could cause afterTriggerInvokeEvents to try to
-				 * access qs->events after the stack has been repalloc'd.
-				 */
-				qs = &afterTriggers.query_stack[afterTriggers.query_depth];
-
-				/*
-				 * We'll need to scan the events list again.  To reduce the cost
-				 * of doing so, get rid of completely-fired chunks.  We know that
-				 * all events were marked IN_PROGRESS or DONE at the conclusion of
-				 * afterTriggerMarkEvents, so any still-interesting events must
-				 * have been added after that, and so must be in the chunk that
-				 * was then the tail chunk, or in later chunks.  So, zap all
-				 * chunks before oldtail.  This is approximately the same set of
-				 * events we would have gotten rid of by passing delete_ok = true.
-				 */
-				Assert(oldtail != NULL);
-				while (qs->events.head != oldtail)
-					afterTriggerDeleteHeadEventChunk(qs);
-			}
-			else
-				break;
-		}
-	} while (YbRIFlushCascadeBatches(estate));
+	if (YbRIFlushCascadeBatches(estate))
+		goto yb_fire_events;
 
 	/* Release query-level-local storage, including tuplestores if any */
 	AfterTriggerFreeQuery(&afterTriggers.query_stack[afterTriggers.query_depth]);
