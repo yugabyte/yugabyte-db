@@ -326,6 +326,16 @@ Status PgDmlRead::ProcessEmptyKeyBinds() {
     preceding_key_column_missed = true;
   }
 
+  // A compact request scans many hash keys, so a range equality cannot stay the scan prefix.
+  // It has to move into condition_expr. column_lists needs hash batching on, which has already
+  // moved it above; asking the doc op here caches the decision it routes by at bind time, with
+  // the same settings. Without a doc op (embedded index subquery) no column_lists request is
+  // built from this read_req_. doc_op_ is not always a PgDocReadOp: a catalog read served from
+  // prefetched data runs PgDocReadOpCached.
+  if (doc_op_ && doc_op_->UseHashColumnLists()) {
+    preceding_key_column_missed = true;
+  }
+
   auto range_column_values_it = read_req_->mutable_range_column_values()->begin();
   for (auto index = bind_->num_hash_key_columns(); index < bind_->num_key_columns(); ++index) {
     auto& col = bind_.ColumnForIndex(index);

@@ -41,6 +41,50 @@ const dockv::KeyEntryValues kEmptyKeyComponents;
 
 }
 
+Result<HashKeyOptions> HashKeyOptions::Decode(
+    const LWPgsqlEncodedKeysPB& keys, const Schema& schema, bool is_forward_scan) {
+  HashKeyOptions result;
+  result.col_ids.emplace_back(kYbHashCodeColId);
+  size_t next_idx = 0;
+  for (auto id : keys.column_ids()) {
+    // kColumnNotFound becomes SIZE_MAX, which the check below rejects.
+    const auto col_idx = static_cast<size_t>(schema.find_column_by_id(ColumnId(id)));
+    // All hash columns, then range columns, in key order.
+    SCHECK(col_idx < schema.num_key_columns() && col_idx >= next_idx &&
+               (col_idx == next_idx || next_idx >= schema.num_hash_key_columns()),
+           InvalidArgument, Format("Unexpected column $0 in encoded hash keys", id));
+    next_idx = col_idx + 1;
+    result.col_ids.emplace_back(id);
+  }
+  SCHECK_GE(next_idx, schema.num_hash_key_columns(), InvalidArgument,
+            "Encoded hash keys without all hash columns");
+  SCHECK(!keys.keys().empty(), InvalidArgument, "No encoded hash keys");
+
+  // Key encoding preserves order, so whole keys sort in scan order.
+  std::vector<Slice> sorted(keys.keys().begin(), keys.keys().end());
+  if (is_forward_scan) {
+    std::sort(sorted.begin(), sorted.end());
+  } else {
+    std::sort(sorted.begin(), sorted.end(), std::greater<>());
+  }
+  sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+
+  result.components.reserve(sorted.size() * result.col_ids.size());
+  for (const auto& key : sorted) {
+    dockv::DocKeyDecoder decoder(key);
+    SCHECK(VERIFY_RESULT(decoder.DecodeHashCode()), InvalidArgument,
+           "Encoded hash key without hash code");
+    result.components.emplace_back(key.data(), decoder.left_input().data());
+    for (size_t i = 1; i != result.col_ids.size(); ++i) {
+      const auto* start = decoder.left_input().data();
+      RETURN_NOT_OK(decoder.DecodeKeyEntryValue());
+      result.components.emplace_back(start, decoder.left_input().data());
+    }
+    SCHECK(decoder.left_input().empty(), InvalidArgument, "Extra bytes in encoded hash key");
+  }
+  return result;
+}
+
 DocPgsqlScanSpec::DocPgsqlScanSpec(
     const Schema& schema,
     const rocksdb::QueryId query_id,
@@ -100,7 +144,8 @@ DocPgsqlScanSpec::DocPgsqlScanSpec(
     bool is_forward_scan,
     const DocKey& lower_doc_key,
     const DocKey& upper_doc_key,
-    const size_t prefix_length)
+    const size_t prefix_length,
+    const HashKeyOptions* hash_key_options)
     : YQLScanSpec(
           YQL_CLIENT_PGSQL, schema, is_forward_scan, query_id,
           qlexpr::QLScanRange::Create(schema, condition),
@@ -135,6 +180,27 @@ DocPgsqlScanSpec::DocPgsqlScanSpec(
 
       (*options_)[schema.get_dockey_component_idx(col_idx)].push_back(
           encoded_hashed_components[col_idx]);
+    }
+  }
+
+  if (hash_key_options) {
+    DCHECK(encoded_hashed_components.empty());
+    if (!options_) {
+      options_ = std::make_shared<std::vector<qlexpr::OptionList>>(schema.num_dockey_components());
+    }
+    std::vector<size_t> key_idxs;
+    options_groups_.BeginNewGroup();
+    for (auto col_id : hash_key_options->col_ids) {
+      key_idxs.push_back(col_id.rep() == kYbHashCodeColId
+          ? 0 : schema.get_dockey_component_idx(schema.find_column_by_id(col_id)));
+      options_groups_.AddToLatestGroup(key_idxs.back());
+      options_col_ids_.push_back(col_id);
+    }
+    auto it = hash_key_options->components.begin();
+    while (it != hash_key_options->components.end()) {
+      for (auto key_idx : key_idxs) {
+        (*options_)[key_idx].push_back(this->arena().DupSlice(*it++));
+      }
     }
   }
 

@@ -15,7 +15,6 @@ import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yugabyte.yw.common.KubernetesOverridesRedactor;
@@ -92,7 +91,6 @@ public class UniverseControllerRequestBinder {
   private static <T extends UniverseDefinitionTaskParams>
       T bindFormDataToTaskParamsWithoutProviderConversion(
           Http.Request request, Class<T> paramType) {
-    ObjectMapper mapper = Json.mapper();
     // Notes about code deleted from here:
     // 1 communicationPorts and expectedUniverseVersion - See UniverseTaskParams.BaseConverter
     //    We also changed the expectedUniverseVersion to non-primitive so that this logic can be
@@ -427,8 +425,8 @@ public class UniverseControllerRequestBinder {
   // Parses params into targetClass and returns that object.
   public static <T> T deepCopy(UniverseDefinitionTaskParams params, Class<T> targetClass) {
     try {
-      ObjectMapper mapper = new ObjectMapper();
-      return mapper.readValue(mapper.writeValueAsString(params), targetClass);
+      return Util.OBJECT_MAPPER.readValue(
+          Util.OBJECT_MAPPER.writeValueAsString(params), targetClass);
     } catch (IOException e) {
       String errMsg = "Serialization/Deserialization of universe details failed.";
       log.error(
@@ -471,8 +469,8 @@ public class UniverseControllerRequestBinder {
         } else {
           newClustersJsonArray.add(clusterJson);
           UniverseDefinitionTaskParams.Cluster cluster =
-              (new ObjectMapper())
-                  .treeToValue(clusterJson, UniverseDefinitionTaskParams.Cluster.class);
+              Util.OBJECT_MAPPER.treeToValue(
+                  clusterJson, UniverseDefinitionTaskParams.Cluster.class);
           clusters.add(cluster);
           continue;
         }
@@ -485,7 +483,7 @@ public class UniverseControllerRequestBinder {
       clusterJson.set("userIntent", userIntent);
       newClustersJsonArray.add(clusterJson);
       UniverseDefinitionTaskParams.Cluster cluster =
-          (new ObjectMapper()).treeToValue(clusterJson, UniverseDefinitionTaskParams.Cluster.class);
+          Util.OBJECT_MAPPER.treeToValue(clusterJson, UniverseDefinitionTaskParams.Cluster.class);
       cluster.userIntent.masterGFlags = masterGFlagsMap;
       cluster.userIntent.tserverGFlags = tserverGFlagsMap;
       // old flow - using UserIntent.
