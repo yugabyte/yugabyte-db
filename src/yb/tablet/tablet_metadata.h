@@ -482,6 +482,9 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
   // any restart. Sets every entry to the tier its disk has now and flushes the superblock if one
   // changed. An entry whose disk is no longer a data dir keeps its tier. Not part of Load(), which
   // offline tools also call and which must not rewrite the superblock for them.
+  //
+  // Must be called before the tablet is opened: tier_paths() returns an unlocked reference, so
+  // rewriting the tiers of a running tablet would race with its readers.
   Status RefreshTiers() EXCLUDES(data_mutex_);
 
   void TEST_SetTierPaths(std::vector<TierPathInfo> paths) EXCLUDES(data_mutex_);
