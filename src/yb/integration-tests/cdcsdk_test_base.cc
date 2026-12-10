@@ -161,9 +161,8 @@ Status CDCSDKTestBase::SetUpWithParams(
   // The 'pgsql_proxy_bind_address' flag must be set before starting the cluster. Each
   // tserver will store this address when it starts.
   const uint16_t pg_port = test_cluster_.mini_cluster_->AllocateFreePort();
-  auto host_port = HostPort(pg_addr, pg_port);
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_pgsql_proxy_bind_address) = host_port.ToString();
-  test_cluster_.mini_cluster_->SetPgTServerSelected(pg_ts_idx, host_port);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_pgsql_proxy_bind_address) =
+      HostPort(pg_addr, pg_port).ToString();
 
   RETURN_NOT_OK(test_cluster()->Start());
   RETURN_NOT_OK(test_cluster()->WaitForTabletServerCount(replication_factor));
@@ -190,7 +189,8 @@ Status CDCSDKTestBase::SetUpWithParams(
   if (FLAGS_ysql_yb_enable_listen_notify && FLAGS_ysql_yb_enable_replication_commands) {
     // The bootstrap's DDL is streamed from the catalog tablet if it lands after stream creation.
     RETURN_NOT_OK(pgwrapper::WaitForListenNotifyBootstrap(
-        [this] { return test_cluster_.ConnectToDB(master::kYbSystemDbName); }));
+        [this] { return test_cluster_.ConnectToDB(master::kYbSystemDbName); },
+        MonoDelta::FromSeconds(90) * kTimeMultiplier));
   }
 
   LOG(INFO) << "Cluster created successfully for CDCSDK";
