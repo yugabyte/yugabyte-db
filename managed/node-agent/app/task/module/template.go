@@ -195,15 +195,14 @@ if cat >"$t" && chmod "$2" "$t" && mv -fT "$t" "$1"; then exit 0; fi
 rm -f "$t"
 exit 1`
 
-// InstallFile renders a template strictly and installs it at destination as username (with sudo
-// when sudo is true), so a root node-agent never writes through a path that user controls.
+// InstallFile renders a template strictly and installs it at destination as username, so a root
+// node-agent never writes through a path that user controls.
 func InstallFile(
 	ctx context.Context,
 	values map[string]any,
 	templateSubpath, destination string,
 	mod fs.FileMode,
 	username string,
-	sudo bool,
 ) error {
 	templatePath := templateSubpath
 	if !filepath.IsAbs(templateSubpath) {
@@ -216,9 +215,6 @@ func InstallFile(
 	args := []string{
 		util.DefaultShell, "-c", installFileScript, "install-file",
 		destination, fmt.Sprintf("%04o", mod.Perm()),
-	}
-	if sudo {
-		args = append([]string{"sudo"}, args...)
 	}
 	cmdInfo := &CommandInfo{
 		User:   username,

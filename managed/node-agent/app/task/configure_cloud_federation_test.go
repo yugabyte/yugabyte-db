@@ -4,6 +4,7 @@ package task
 
 import (
 	pb "node-agent/generated/service"
+	"strings"
 	"testing"
 )
 
@@ -155,5 +156,21 @@ func TestValidateFederationDirection(t *testing.T) {
 	h.param.SourceCloud = gcp
 	if _, err := h.desiredStateHash("/home/yugabyte"); err == nil {
 		t.Error("GCP -> GCS hashed, want an unsupported-direction error")
+	}
+}
+
+// System-level installs run only the sudo commands earlier releases ran, never sudo bash -c, so a
+// node whose sudoers allows just mkdir, cp and chmod keeps working after an upgrade.
+func TestSystemLevelInstallStepsUseOnlyMkdirCpChmod(t *testing.T) {
+	var sudoCmds []string
+	for _, step := range systemLevelInstallSteps("/h/.staged-u", "/etc/systemd/system/x.d", "u", "u") {
+		for _, cmd := range strings.Split(step.Cmd, " && ") {
+			if strings.HasPrefix(cmd, "sudo ") {
+				sudoCmds = append(sudoCmds, strings.Fields(cmd)[1])
+			}
+		}
+	}
+	if got := strings.Join(sudoCmds, ","); got != "mkdir,cp,chmod" {
+		t.Errorf("sudo runs %s, want mkdir,cp,chmod", got)
 	}
 }

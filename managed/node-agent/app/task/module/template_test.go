@@ -526,7 +526,7 @@ func TestInstallFile(t *testing.T) {
 		t.Fatal("Could not set up the test")
 	}
 	ctx, values := context.Background(), map[string]any{"cmd": "run"}
-	if err := InstallFile(ctx, values, tpl, dest, 0600, "", false); err != nil {
+	if err := InstallFile(ctx, values, tpl, dest, 0600, ""); err != nil {
 		t.Fatal(err)
 	}
 	info, err := os.Lstat(dest)
@@ -537,10 +537,10 @@ func TestInstallFile(t *testing.T) {
 	if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
 		t.Fatalf("Expected nothing written through the link, got %v %v", entries, err)
 	}
-	if InstallFile(ctx, map[string]any{}, tpl, dest, 0600, "", false) == nil {
+	if InstallFile(ctx, map[string]any{}, tpl, dest, 0600, "") == nil {
 		t.Fatal("Expected a missing variable to fail")
 	}
-	if InstallFile(ctx, values, tpl, target, 0600, "", false) == nil {
+	if InstallFile(ctx, values, tpl, target, 0600, "") == nil {
 		t.Fatal("Expected a directory at the destination to fail")
 	}
 }
@@ -567,7 +567,7 @@ func TestInstallFileAsAnotherUser(t *testing.T) {
 		t.Fatal("Could not set up the test")
 	}
 	ctx, values := context.Background(), map[string]any{"cmd": "run"}
-	if err := InstallFile(ctx, values, tpl, dest, 0600, "nobody", false); err != nil {
+	if err := InstallFile(ctx, values, tpl, dest, 0600, "nobody"); err != nil {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(dest)

@@ -351,7 +351,6 @@ func (h *ConfigureCloudFederation) setup(ctx context.Context, ybHome string) err
 				credsFile,
 				fs.FileMode(0600),
 				h.username,
-				false,
 			); err != nil {
 				return err
 			}
@@ -383,7 +382,6 @@ func (h *ConfigureCloudFederation) setup(ctx context.Context, ybHome string) err
 		envFile,
 		fs.FileMode(0600),
 		h.username,
-		false,
 	); err != nil {
 		return err
 	}
@@ -411,7 +409,7 @@ func (h *ConfigureCloudFederation) writeDropIn(ctx context.Context, envFile stri
 }
 
 // installSystemdFile installs a server template at dir/name, a systemd unit or drop-in in the
-// active systemd mode, with sudo when it is system-level. what names the file in the step log.
+// active systemd mode. what names the file in the step log.
 func (h *ConfigureCloudFederation) installSystemdFile(
 	ctx context.Context,
 	values map[string]any,
@@ -419,27 +417,45 @@ func (h *ConfigureCloudFederation) installSystemdFile(
 	isUser bool,
 	what string,
 ) error {
-	sudo := "sudo "
+	templatePath := filepath.Join(module.ServerTemplateSubpath, template)
 	if isUser {
-		sudo = ""
+		if err := module.RunShellSteps(ctx, h.username, []struct {
+			Desc string
+			Cmd  string
+		}{
+			{"create-" + what + "-dir", fmt.Sprintf("mkdir -p %s", shellSingleQuote(dir))},
+		}, h.logOut); err != nil {
+			return err
+		}
+		return module.InstallFile(
+			ctx, values, templatePath, filepath.Join(dir, name), fs.FileMode(0644), h.username)
 	}
-	if err := module.RunShellSteps(ctx, h.username, []struct {
+	staged := filepath.Join(federationDir(h.param.GetYbHomeDir()), ".staged-"+name)
+	if err := module.InstallFile(
+		ctx, values, templatePath, staged, fs.FileMode(0644), h.username); err != nil {
+		return err
+	}
+	return module.RunShellSteps(
+		ctx, h.username, systemLevelInstallSteps(staged, dir, name, what), h.logOut)
+}
+
+// systemLevelInstallSteps copies a staged file into a root-owned systemd directory with only sudo
+// mkdir, cp and chmod, the commands earlier releases used, so a node whose sudoers allows just
+// those keeps working.
+func systemLevelInstallSteps(staged, dir, name, what string) []struct {
+	Desc string
+	Cmd  string
+} {
+	dest := shellSingleQuote(filepath.Join(dir, name))
+	return []struct {
 		Desc string
 		Cmd  string
 	}{
-		{"create-" + what + "-dir", fmt.Sprintf("%smkdir -p %s", sudo, shellSingleQuote(dir))},
-	}, h.logOut); err != nil {
-		return err
+		{"create-" + what + "-dir", fmt.Sprintf("sudo mkdir -p %s", shellSingleQuote(dir))},
+		{"install-" + what, fmt.Sprintf(
+			"sudo cp %s %s && sudo chmod 0644 %s", shellSingleQuote(staged), dest, dest)},
+		{"remove-staged-" + what, fmt.Sprintf("rm -f %s", shellSingleQuote(staged))},
 	}
-	return module.InstallFile(
-		ctx,
-		values,
-		filepath.Join(module.ServerTemplateSubpath, template),
-		filepath.Join(dir, name),
-		fs.FileMode(0644),
-		h.username,
-		!isUser,
-	)
 }
 
 // teardown removes the federation directory (all artifacts) and the systemd drop-in. The S3-on-GCP
@@ -628,7 +644,6 @@ func (h *ConfigureCloudFederation) writeS3Artifacts(
 		scriptPath,
 		fs.FileMode(0750),
 		h.username,
-		false,
 	); err != nil {
 		return err
 	}

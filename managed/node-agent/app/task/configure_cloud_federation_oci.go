@@ -144,7 +144,6 @@ func (h *ConfigureCloudFederation) setupOciSource(
 		credsFile,
 		fs.FileMode(0600),
 		h.username,
-		false,
 	); err != nil {
 		return "", err
 	}
