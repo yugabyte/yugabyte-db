@@ -4807,23 +4807,32 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
   }
 
   /**
-   * Deletes the saved load balancers that the filter accepts. One a zone still names with lbName
-   * stays: a takeover clears lbName only on success, so until then it is the user's.
+   * The saved load balancers that the filter accepts and that {@link
+   * #createDeleteManagedLoadBalancerTasks} would delete. One a zone still names with lbName stays:
+   * a takeover clears lbName only on success, so until then it is the user's.
    */
-  protected void createDeleteManagedLoadBalancerTasks(
-      Predicate<ManagedLoadBalancer> filter, boolean ignoreErrors) {
+  protected List<ManagedLoadBalancer> getManagedLoadBalancersToDelete(
+      Predicate<ManagedLoadBalancer> filter) {
     Universe universe = getUniverse();
     ManagedLoadBalancerState state = universe.getUniverseDetails().getManagedLoadBalancerState();
     if (state == null) {
-      return;
+      return Collections.emptyList();
     }
+    return state.getLoadBalancers().stream()
+        .filter(filter)
+        .filter(
+            lb ->
+                !ManagedLoadBalancerUtil.isNamedByZones(
+                    universe.getCluster(lb.getClusterUuid()), lb))
+        .collect(Collectors.toList());
+  }
+
+  /** Deletes the load balancers {@link #getManagedLoadBalancersToDelete} returns. */
+  protected void createDeleteManagedLoadBalancerTasks(
+      Predicate<ManagedLoadBalancer> filter, boolean ignoreErrors) {
     SubTaskGroup subTaskGroup =
         createSubTaskGroup("DeleteManagedLoadBalancer", SubTaskGroupType.RemovingUnusedServers);
-    for (ManagedLoadBalancer lb : state.getLoadBalancers()) {
-      if (!filter.test(lb)
-          || ManagedLoadBalancerUtil.isNamedByZones(universe.getCluster(lb.getClusterUuid()), lb)) {
-        continue;
-      }
+    for (ManagedLoadBalancer lb : getManagedLoadBalancersToDelete(filter)) {
       Region region = Region.getOrBadRequest(lb.getRegionUuid());
       DeleteManagedLoadBalancer.Params params = new DeleteManagedLoadBalancer.Params();
       params.setUniverseUUID(taskParams().getUniverseUUID());

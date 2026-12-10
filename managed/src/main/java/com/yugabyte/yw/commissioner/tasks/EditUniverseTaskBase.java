@@ -554,7 +554,7 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
     Predicate<ManagedLoadBalancer> isUnplannedLb =
         lb ->
             lb.getClusterUuid().equals(cluster.uuid) && plannedLbs.stream().noneMatch(lb::matches);
-    if (lbState != null && lbState.getLoadBalancers().stream().anyMatch(isUnplannedLb)) {
+    if (!getManagedLoadBalancersToDelete(isUnplannedLb).isEmpty()) {
       // Rollback can't recreate a deleted load balancer.
       createMarkRollbackUnsafeTaskOnce();
     }
