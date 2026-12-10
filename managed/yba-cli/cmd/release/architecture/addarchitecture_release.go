@@ -97,18 +97,16 @@ var addArchitectureReleaseCmd = &cobra.Command{
 			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 
-		// Keep the existing artifacts unchanged and send every field of the new one.
-		artifacts := append(
-			util.KeepReleaseArtifacts(requestedRelease.GetArtifacts()),
-			util.UpdateReleaseArtifact{
-				Platform:      strings.ToUpper(platform),
-				Architecture:  strings.ToLower(architecture),
-				PackageFileID: fileID,
-				Sha256:        sha256,
-				PackageURL:    url,
-			})
-
-		req := util.UpdateReleaseRequest{Artifacts: artifacts}
+		req, err := releaseutil.AddArchitectureRequest(requestedRelease, util.UpdateReleaseArtifact{
+			Platform:      strings.ToUpper(platform),
+			Architecture:  strings.ToLower(architecture),
+			PackageFileID: fileID,
+			Sha256:        sha256,
+			PackageURL:    url,
+		})
+		if err != nil {
+			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		}
 
 		rUpdate, err := authAPI.UpdateNewReleaseRest(requestedRelease.GetReleaseUuid(), req)
 		if err != nil {

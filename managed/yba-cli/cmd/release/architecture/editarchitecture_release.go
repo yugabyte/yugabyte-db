@@ -78,42 +78,16 @@ var editArchitectureReleaseCmd = &cobra.Command{
 			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 
-		releaseExistingArch := requestedRelease.GetArtifacts()
-		requestedArchitectureIndex := -1
-
-		for i, v := range releaseExistingArch {
-			if strings.Compare(v.GetPlatform(), "LINUX") == 0 &&
-				strings.Compare(v.GetArchitecture(), strings.ToLower(architecture)) == 0 {
-				requestedArchitectureIndex = i
-				break
-			} else if strings.Compare(v.GetPlatform(), "KUBERNETES") == 0 {
-				requestedArchitectureIndex = i
-				break
-			}
-		}
-
-		if requestedArchitectureIndex == -1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No architecture: %s of platform: %s found for version: %s\n",
-						architecture, platform, version),
-					formatter.RedColor,
-				))
-		}
-
 		sha256, err := cmd.Flags().GetString("sha256")
 		if err != nil {
 			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 
-		// Keep every artifact unchanged except for the fields set on the edited one.
-		artifacts := util.KeepReleaseArtifacts(releaseExistingArch)
-		if !util.IsEmptyString(sha256) {
-			logrus.Debug("Updating SHA256\n")
-			artifacts[requestedArchitectureIndex].Sha256 = sha256
+		req, err := releaseutil.EditArchitectureRequest(
+			requestedRelease, platform, strings.ToLower(architecture), sha256)
+		if err != nil {
+			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
-
-		req := util.UpdateReleaseRequest{Artifacts: artifacts}
 
 		rUpdate, err := authAPI.UpdateNewReleaseRest(requestedRelease.GetReleaseUuid(), req)
 		if err != nil {

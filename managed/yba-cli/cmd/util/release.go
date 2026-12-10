@@ -12,8 +12,8 @@ import (
 // artifact missing from Artifacts, stores every artifact field it receives, and leaves every
 // release field it doesn't receive unchanged. ybaclient.UpdateRelease sends "" for each unset
 // artifact field, which overwrites the stored value, and always sends release_date, which the
-// server stores as 1 Jan 1970 when it is 0. So this body leaves out every unset field, and a
-// command leaves out the release fields it doesn't change, so it doesn't revert a concurrent edit.
+// server stores as 1 Jan 1970 when it is 0. So this body leaves out every unset field; see
+// releaseutil for which fields each command sets.
 type UpdateReleaseRequest struct {
 	Artifacts    []UpdateReleaseArtifact `json:"artifacts"`
 	ReleaseDate  *int64                  `json:"release_date,omitempty"`
@@ -31,17 +31,6 @@ type UpdateReleaseArtifact struct {
 	PackageFileID string `json:"package_file_id,omitempty"`
 	PackageURL    string `json:"package_url,omitempty"`
 	Sha256        string `json:"sha256,omitempty"`
-}
-
-// ReleaseDateSecs converts a release date in milliseconds to the seconds an update sends. The
-// client reads an unset date as 0, and a date under one second from the epoch truncates to 0;
-// both return nil so the update leaves the date unset.
-func ReleaseDateSecs(dateMsecs int64) *int64 {
-	secs := dateMsecs / 1000
-	if secs == 0 {
-		return nil
-	}
-	return &secs
 }
 
 // PrintReleaseDate formats a release date in milliseconds. The client reads an unset date as 0,

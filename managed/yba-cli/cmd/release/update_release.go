@@ -84,7 +84,6 @@ var updateReleaseCmd = &cobra.Command{
 					))
 			}
 			logrus.Debug("Updating state")
-			requestedRelease.SetState(state)
 		}
 
 		tag, err := cmd.Flags().GetString("tag")
@@ -93,26 +92,26 @@ var updateReleaseCmd = &cobra.Command{
 		}
 		if !util.IsEmptyString(tag) {
 			logrus.Debug("Updating tag")
-			requestedRelease.SetReleaseTag(tag)
 		}
 
+		var dateMsecs *int64
 		if cmd.Flags().Changed("date-msecs") {
-			dateMsecs, err := cmd.Flags().GetInt64("date-msecs")
+			msecs, err := cmd.Flags().GetInt64("date-msecs")
 			if err != nil {
 				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 			}
-			if dateMsecs < 1000 {
+			if msecs < 1000 {
 				logrus.Fatal(
 					formatter.Colorize(
 						fmt.Sprintf(
 							"--date-msecs must be at least 1000 (1 Jan 1970 00:00:01 UTC), got %d\n",
-							dateMsecs,
+							msecs,
 						),
 						formatter.RedColor,
 					))
 			}
 			logrus.Debug("Updating date-msecs")
-			requestedRelease.SetReleaseDateMsecs(dateMsecs)
+			dateMsecs = &msecs
 		}
 
 		notes, err := cmd.Flags().GetString("notes")
@@ -121,16 +120,9 @@ var updateReleaseCmd = &cobra.Command{
 		}
 		if !util.IsEmptyString(notes) {
 			logrus.Debug("Updating notes")
-			requestedRelease.SetReleaseNotes(notes)
 		}
 
-		req := util.UpdateReleaseRequest{
-			Artifacts:    util.KeepReleaseArtifacts(requestedRelease.GetArtifacts()),
-			State:        requestedRelease.GetState(),
-			ReleaseTag:   requestedRelease.GetReleaseTag(),
-			ReleaseDate:  util.ReleaseDateSecs(requestedRelease.GetReleaseDateMsecs()),
-			ReleaseNotes: requestedRelease.GetReleaseNotes(),
-		}
+		req := releaseutil.UpdateReleaseFieldsRequest(requestedRelease, state, tag, notes, dateMsecs)
 
 		rUpdate, err := authAPI.UpdateNewReleaseRest(requestedRelease.GetReleaseUuid(), req)
 		if err != nil {
