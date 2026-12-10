@@ -13,6 +13,7 @@ import io.ebean.DB;
 import io.ebean.SqlRow;
 import java.time.Duration;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import javax.inject.Inject;
 import javax.inject.Singleton;
@@ -62,8 +63,18 @@ public class StaleUniverseLockSweeper {
       UUID universeUUID = row.getUUID("universe_uuid");
       try {
         UUID lockingTaskUUID = UUID.fromString(row.getString("locking_task_uuid"));
-        if (isFinished(lockingTaskUUID)) {
-          release(universeUUID, lockingTaskUUID);
+        if (taskExecutor.maybeGetRunnableTask(lockingTaskUUID).isPresent()) {
+          continue;
+        }
+        // A paused task has already released its lock, so Paused counts as finished, and so does
+        // a deleted task record.
+        Optional<TaskInfo.State> state =
+            TaskInfo.maybeGet(lockingTaskUUID).map(TaskInfo::getTaskState);
+        if (state.map(TaskInfo.TERMINAL_STATES::contains).orElse(true)) {
+          release(
+              universeUUID,
+              lockingTaskUUID,
+              state.filter(s -> s == TaskInfo.State.Paused).isPresent());
         }
       } catch (Exception e) {
         log.error("Failed to check the lock on universe {}", universeUUID, e);
@@ -71,18 +82,7 @@ public class StaleUniverseLockSweeper {
     }
   }
 
-  // A paused task has already released its lock, so Paused counts as finished, and so does a
-  // deleted task record.
-  private boolean isFinished(UUID taskUUID) {
-    if (taskExecutor.maybeGetRunnableTask(taskUUID).isPresent()) {
-      return false;
-    }
-    return TaskInfo.maybeGet(taskUUID)
-        .map(taskInfo -> TaskInfo.TERMINAL_STATES.contains(taskInfo.getTaskState()))
-        .orElse(true);
-  }
-
-  private void release(UUID universeUUID, UUID lockingTaskUUID) {
+  private void release(UUID universeUUID, UUID lockingTaskUUID, boolean paused) {
     Universe.saveDetails(
         universeUUID,
         universe -> {
@@ -91,11 +91,20 @@ public class StaleUniverseLockSweeper {
               && Objects.equals(details.lockingTaskUUID, lockingTaskUUID)) {
             details.updateInProgress = false;
             details.lockingTaskUUID = null;
-            // Keep the ownership UUIDs, as the unlock API does, so the task, which ended in error,
-            // can be retried or rolled back.
             if (Objects.equals(details.updatingTaskUUID, lockingTaskUUID)) {
               details.updatingTask = null;
               details.autoRollbackPerformed = false;
+              if (paused && details.updateSucceeded) {
+                // Do what the paused task's own unlock does, so that resuming it freezes the
+                // universe again. Keep placementModificationTaskUuid, which resume matches on.
+                details.updatingTaskUUID = null;
+                if (details.placementModificationTaskUuid == null
+                    || details.placementModificationTaskUuid.equals(lockingTaskUUID)) {
+                  universe.setStateTransitionDetails(null);
+                }
+              }
+              // Otherwise keep the ownership UUIDs, as the unlock API does, so that a failed task
+              // can be retried or rolled back.
             }
             universe.setUniverseDetails(details);
             log.warn(

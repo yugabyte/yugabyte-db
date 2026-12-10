@@ -16,6 +16,7 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.UUID;
 import junitparams.JUnitParamsRunner;
@@ -105,6 +106,30 @@ public class StaleUniverseLockSweeperTest extends FakeDBApplication {
     assertFalse(details().autoRollbackPerformed);
     assertEquals(taskUUID, details().updatingTaskUUID);
     assertEquals(taskUUID, details().placementModificationTaskUuid);
+  }
+
+  @Test
+  public void testClearsOwnershipOfPausedTask() {
+    UUID taskUUID = createTask(TaskInfo.State.Paused);
+    lock(taskUUID);
+    Universe.saveDetails(
+        universeUUID,
+        u -> {
+          UniverseDefinitionTaskParams details = u.getUniverseDetails();
+          details.updatingTask = TaskType.SoftwareUpgrade;
+          details.updatingTaskUUID = taskUUID;
+          details.placementModificationTaskUuid = taskUUID;
+          details.updateSucceeded = true;
+          u.setUniverseDetails(details);
+          u.setStateTransitionDetails(new StateTransitionDetails());
+        });
+    sweeper.sweep();
+    assertFalse(details().updateInProgress);
+    assertNull(details().updatingTask);
+    // Resume skips the freeze while updatingTaskUUID still names the paused task.
+    assertNull(details().updatingTaskUUID);
+    assertEquals(taskUUID, details().placementModificationTaskUuid);
+    assertNull(Universe.getOrBadRequest(universeUUID).getStateTransitionDetails());
   }
 
   @Test
