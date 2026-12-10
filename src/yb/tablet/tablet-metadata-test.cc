@@ -723,8 +723,9 @@ TEST_F(TestRaftGroupMetadata, MigrateOldSuperblockOnMultiDrivePopulatesAllDisks)
   ASSERT_EQ(after_migration.kv_store().tier_paths_size(), 2);
 }
 
-// A tablet created before its data dirs were labelled must report the labels of the restart
-// that added them, on the home dir and on the others, and persist them.
+// A tablet created before its data dirs were labelled gets the new labels from RefreshTiers(), on
+// the home dir and on the others, and they are persisted. Load() alone must leave the superblock
+// as it is, because offline tools that only read it call Load() too.
 TEST_F(TestRaftGroupMetadata, RelabelledDataDirsRefreshTierPaths) {
   const auto disk_a = GetTestPath("relabel_a");
   const auto disk_b = GetTestPath("relabel_b");
@@ -748,6 +749,16 @@ TEST_F(TestRaftGroupMetadata, RelabelledDataDirsRefreshTierPaths) {
   auto reloaded = ASSERT_RESULT(RaftGroupMetadata::Load(fs.get(), kTabletId));
 
   RaftGroupReplicaSuperBlockPB on_disk;
+  ASSERT_OK(reloaded->ReadSuperBlockFromDisk(&on_disk));
+  ASSERT_EQ(reloaded->tier_paths().size(), original.size());
+  ASSERT_EQ(on_disk.kv_store().tier_paths_size(), 3);
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_EQ(reloaded->tier_paths()[i].tier, "ssd") << original[i].path;
+    ASSERT_EQ(on_disk.kv_store().tier_paths(i).tier(), "ssd") << original[i].path;
+  }
+
+  ASSERT_OK(reloaded->RefreshTiers());
+
   ASSERT_OK(reloaded->ReadSuperBlockFromDisk(&on_disk));
   const auto& tier_paths = reloaded->tier_paths();
   ASSERT_EQ(tier_paths.size(), original.size());
