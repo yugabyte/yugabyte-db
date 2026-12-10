@@ -1017,6 +1017,8 @@ TEST_F(CDCSDKYsqlTest, TestCleanupOfPublicationDroppedTables) {
 //   the not-of-interest timeout, and the slot can read the table again
 // - once the whole slot goes unread for cdc_intent_retention_ms, all its tables expire, catalog
 //   tables included, and leave both of its table lists, so the publication's DDLs don't wait on it
+// - adding a table to the publication doesn't count as reading the slot. The unread slot stays
+//   expired, so the new table leaves it well before cdc_intent_retention_ms.
 TEST_F(CDCSDKYsqlTest, TestUnreadTableOfBoundSlotIsKeptTillSlotIsRead) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_cdc_bg_task_wait_ms) = 100;
@@ -1091,6 +1093,15 @@ TEST_F(CDCSDKYsqlTest, TestUnreadTableOfBoundSlotIsKeptTillSlotIsRead) {
   // The unqualified list is empty, so the publication's DDLs don't get TryAgain.
   ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 DROP TABLE test2"));
   ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE test2"));
+
+  // test2's new rows count as never read. So the slot stays expired, and test2 leaves it long
+  // before cdc_intent_retention_ms.
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        auto resp = VERIFY_RESULT(GetDBStreamInfo(stream_id));
+        return !resp.has_error() && resp.table_info_size() == 0;
+      },
+      retention / 2, "test2 kept the unread slot from expiring"));
 }
 
 // While a table is being removed from a bound slot, ALTER PUBLICATION on the slot's publication

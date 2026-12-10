@@ -404,16 +404,16 @@ class CDCServiceImpl : public CDCServiceIf {
   template <class ReqType, class RespType>
   bool CheckOnline(const ReqType* req, RespType* resp, rpc::RpcContext* rpc);
 
-  // For a bound slot, a tablet that looks expired or not of interest by its own active time is
-  // checked again with the slot's active time (see BoundSlotActiveTimes). That time comes from
-  // 'slot_active_times' when given. Otherwise it is read from the slot's row.
+  // For a bound slot, a tablet that looks expired by its own active time is checked again with the
+  // slot's active time (see BoundSlotActiveTimes). That time comes from 'slot_active_times' when
+  // given. Otherwise it is read from the slot's row.
   Status CheckStreamActive(
       const TabletStreamInfo& producer_tablet, const int64_t& last_active_time_passed = 0,
       const StreamIdActiveTimeMap* slot_active_times = nullptr);
 
   Status CheckTabletNotOfInterest(
       const TabletStreamInfo& producer_tablet, int64_t last_active_time_passed = 0,
-      bool deletion_check = false, const StreamIdActiveTimeMap* slot_active_times = nullptr);
+      bool deletion_check = false);
 
   bool CheckTabletExpiredOrNotOfInterest(
       const TabletStreamInfo& producer_tablet, int64_t last_active_time_passed,

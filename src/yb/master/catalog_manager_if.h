@@ -330,7 +330,8 @@ class CatalogManagerIf : public tserver::TabletPeerLookupIf {
       const yb::OpIdPB& safe_opid,
       const yb::HybridTime& proposed_snapshot_time,
       const bool require_history_cutoff,
-      UpdateExistingTabletRowOnly update_existing_tablet_row_only) = 0;
+      UpdateExistingTabletRowOnly update_existing_tablet_row_only,
+      std::optional<uint64_t> active_time) = 0;
 
   virtual Status PopulateCDCStateTableOnNewTableCreation(
       const scoped_refptr<TableInfo>& table,

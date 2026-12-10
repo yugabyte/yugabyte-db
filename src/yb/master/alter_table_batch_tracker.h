@@ -13,6 +13,7 @@
 #pragma once
 
 #include <atomic>
+#include <optional>
 #include <unordered_set>
 
 #include "yb/gutil/macros.h"
@@ -25,6 +26,20 @@
 
 namespace yb {
 namespace master {
+
+// How the AlterTable replies of one SetAllCDCSDKRetentionBarriers call write the tablets'
+// cdc_state rows.
+struct CDCStateRowWriteOptions {
+  // The tablets of these tables already have the stream's cdc_state rows. Only their retention
+  // barriers are set.
+  std::unordered_set<TableId> tables_to_skip_cdc_state_update;
+  // Whether the reply only updates the tablet's existing cdc_state row. It doesn't write the row
+  // again if it was deleted, and it skips the per-table row of a colocated table.
+  UpdateExistingTabletRowOnly update_existing_tablet_row_only =
+      UpdateExistingTabletRowOnly::kFalse;
+  // The active time of the rows. If not set, the current time.
+  std::optional<uint64_t> active_time;
+};
 
 // Tracks completion of a batch of AsyncAlterTable RPCs that were dispatched together (e.g. the
 // per-tablet fan-out from CreateCDCStream's SetAllCDCSDKRetentionBarriers for one batch of
@@ -41,23 +56,22 @@ class AlterTableBatchTracker {
   // dispatcher will produce.
   AlterTableBatchTracker(
       int expected_count, UseAlterTableThrottler use_throttler,
-      std::unordered_set<TableId> tables_to_skip_cdc_state_update = {},
-      UpdateExistingTabletRowOnly update_existing_tablet_row_only =
-          UpdateExistingTabletRowOnly::kFalse)
+      CDCStateRowWriteOptions row_write_options = {})
       : latch_(expected_count),
         use_throttler_(use_throttler),
-        tables_to_skip_cdc_state_update_(std::move(tables_to_skip_cdc_state_update)),
-        update_existing_tablet_row_only_(update_existing_tablet_row_only) {}
+        row_write_options_(std::move(row_write_options)) {}
 
   UseAlterTableThrottler use_throttler() const { return use_throttler_; }
 
   UpdateExistingTabletRowOnly update_existing_tablet_row_only() const {
-    return update_existing_tablet_row_only_;
+    return row_write_options_.update_existing_tablet_row_only;
   }
+
+  std::optional<uint64_t> active_time() const { return row_write_options_.active_time; }
 
   // Whether the AlterTable reply for 'table_id' writes its tablets' cdc_state rows.
   bool UpdatesCdcState(const TableId& table_id) const {
-    return !tables_to_skip_cdc_state_update_.contains(table_id);
+    return !row_write_options_.tables_to_skip_cdc_state_update.contains(table_id);
   }
 
   // Called from AsyncAlterTable::Finished() when the task reaches a terminal state (success or
@@ -129,12 +143,7 @@ class AlterTableBatchTracker {
 
   CountDownLatch latch_;
   const UseAlterTableThrottler use_throttler_;
-  // Tables which do not indend to update their tablets' cdc_state entries during AlterTable reply
-  // callback. Only the retention barriers are set for them.
-  const std::unordered_set<TableId> tables_to_skip_cdc_state_update_;
-  // Whether the AlterTable reply only updates the tablet's existing cdc_state row. It doesn't
-  // write the row again if it was deleted, and it skips the per-table row of a colocated table.
-  const UpdateExistingTabletRowOnly update_existing_tablet_row_only_;
+  const CDCStateRowWriteOptions row_write_options_;
   std::atomic<bool> has_error_{false};
   mutable simple_spinlock error_lock_;
   Status first_error_ GUARDED_BY(error_lock_);

@@ -136,6 +136,7 @@ YB_STRONGLY_TYPED_UUID_DECL(UniverseUuid);
 
 namespace master {
 
+struct CDCStateRowWriteOptions;
 class CMGlobalLoadState;
 class CMPerTableLoadState;
 struct DeferredAssignmentActions;
@@ -1634,7 +1635,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const yb::OpIdPB& safe_opid,
       const yb::HybridTime& proposed_snapshot_time,
       bool require_history_cutoff,
-      UpdateExistingTabletRowOnly update_existing_tablet_row_only) override;
+      UpdateExistingTabletRowOnly update_existing_tablet_row_only,
+      std::optional<uint64_t> active_time) override;
 
   Status PopulateCDCStateTableOnNewTableCreation(
     const scoped_refptr<TableInfo>& table,
@@ -1990,7 +1992,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const CDCStreamInfoPtr& stream) EXCLUDES(mutex_);
 
   Result<CDCStreamInfoPtr> GetPubRefreshStream(const std::string& slot_name) EXCLUDES(mutex_);
-  Result<bool> HasSysCatalogRetentionBarrier(const xrepl::StreamId& stream_id);
+  Result<bool> HasSysCatalogRetentionBarrier(const CDCStreamInfo& stream) EXCLUDES(mutex_);
   Status ClearImplicitConversionState(const CDCStreamInfoPtr& stream) EXCLUDES(mutex_);
   // Requires cdcsdk_sys_catalog_barrier_mutex_.
   Status ReleaseSysCatalogRetentionBarriersIfUnused(const xrepl::StreamId& stream_id)
@@ -3436,15 +3438,11 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       bool has_consistent_snapshot_option, bool consistent_snapshot_option_use,
       uint64_t consistent_snapshot_time, uint64_t stream_creation_time, bool create_slot_entry);
 
-  // The tablets of 'tables_to_skip_cdc_state_update' already have the stream's cdc_state rows: only
-  // their retention barriers are set.
   Status SetAllCDCSDKRetentionBarriers(
       rpc::RpcContext* rpc, const LeaderEpoch& epoch, const std::vector<TableId>& table_ids,
       const xrepl::StreamId& stream_id, const bool has_consistent_snapshot_option,
       bool require_history_cutoff, UseAlterTableThrottler use_throttler,
-      const std::unordered_set<TableId>& tables_to_skip_cdc_state_update = {},
-      UpdateExistingTabletRowOnly update_existing_tablet_row_only =
-          UpdateExistingTabletRowOnly::kFalse);
+      const CDCStateRowWriteOptions& row_write_options);
 
   // Sets up 'table_ids' for a publication bound stream: writes their placeholder cdc_state rows,
   // sets their retention barriers, checks that the barriers were applied, and adds the tables to
@@ -3567,8 +3565,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const xrepl::StreamId& stream_id,
       bool has_consistent_snapshot_option, bool require_history_cutoff,
       CoarseTimePoint deadline, UseAlterTableThrottler use_throttler,
-      const std::unordered_set<TableId>& tables_to_skip_cdc_state_update,
-      UpdateExistingTabletRowOnly update_existing_tablet_row_only);
+      const CDCStateRowWriteOptions& row_write_options);
 
   Status SetAllInitialCDCSDKRetentionBarriersOnCatalogTable(
       const TableInfoPtr& table, const xrepl::StreamId& stream_id);
@@ -3654,17 +3651,29 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   Result<bool> AreCdcLogicalReplicationStreams(
       const std::unordered_set<xrepl::StreamId>& stream_ids) REQUIRES_SHARED(mutex_);
 
+  // What IsCDCSDKTabletExpiredOrNotOfInterest needs to know about a tablet row's stream.
+  struct CDCSDKStreamExpiryInfo {
+    std::optional<HybridTime> creation_time;
+    bool is_publications_bound_stream = false;
+    // Set only for a bound slot. Its tablet rows expire by the slot's active time.
+    std::optional<HybridTime> slot_active_time;
+  };
+  using CDCSDKStreamExpiryInfoMap = std::unordered_map<xrepl::StreamId, CDCSDKStreamExpiryInfo>;
+
   // Reads the slot entries for all the stream_ids provided and returns the minimum restart time
-  // across them.
+  // across them. If expiry_info_map is given, also sets the slot_active_time of its bound slots.
   Result<HybridTime> GetMinRestartTimeAcrossSlots(
-      const std::unordered_set<xrepl::StreamId>& stream_ids) EXCLUDES(mutex_);
+      const std::unordered_set<xrepl::StreamId>& stream_ids,
+      CDCSDKStreamExpiryInfoMap* expiry_info_map = nullptr) EXCLUDES(mutex_);
 
-  Result<std::unordered_map<xrepl::StreamId, std::optional<HybridTime>>>
-  GetCDCSDKStreamCreationTimeMap(const std::unordered_set<xrepl::StreamId>& stream_ids)
-      REQUIRES_SHARED(mutex_);
+  // Doesn't set slot_active_time: it is in cdc_state, which isn't read under mutex_.
+  Result<CDCSDKStreamExpiryInfoMap> GetCDCSDKStreamExpiryInfoMap(
+      const std::unordered_set<xrepl::StreamId>& stream_ids) REQUIRES_SHARED(mutex_);
 
+  // Matches the tserver checks CheckStreamActive and CheckTabletNotOfInterest in
+  // cdc::CDCServiceImpl.
   bool IsCDCSDKTabletExpiredOrNotOfInterest(
-      HybridTime last_active_time, std::optional<HybridTime> stream_creation_time);
+      HybridTime last_active_time, const CDCSDKStreamExpiryInfo& stream_info);
 
   Status AddNamespaceEntriesToPB(
       const std::vector<TableDescription>& tables,

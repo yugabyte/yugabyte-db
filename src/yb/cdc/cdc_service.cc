@@ -2785,8 +2785,7 @@ void CDCServiceImpl::ProcessEntryForCdcsdk(
     last_active_time_cdc_state_table = GetCurrentTimeMicros();
   }
   auto status = CheckTabletNotOfInterest(
-      producer_tablet, last_active_time_cdc_state_table, /*deletion_check=*/true,
-      slot_active_times);
+      producer_tablet, last_active_time_cdc_state_table, /*deletion_check=*/true);
   if (!status.ok()) {
     // If checkpoint is max, it indicates that cleanup is already in progress. No need to add
     // such entries to the expired_tables_map.
@@ -4751,11 +4750,16 @@ Status CDCServiceImpl::CheckStreamActive(
 }
 
 Status CDCServiceImpl::CheckTabletNotOfInterest(
-    const TabletStreamInfo& producer_tablet, int64_t last_active_time_passed, bool deletion_check,
-    const StreamIdActiveTimeMap* slot_active_times) {
+    const TabletStreamInfo& producer_tablet, int64_t last_active_time_passed, bool deletion_check) {
   // This is applicable only to Consistent Snapshot Streams,
   auto record = VERIFY_RESULT(GetStream(producer_tablet.stream_id));
   if (!record->GetSnapshotOption().has_value() || !record->GetStreamCreationTime().has_value()) {
+    return Status::OK();
+  }
+  // The CheckTabletNotOfInterest rule releases tables that a slot covers but its client doesn't
+  // read. A slot bound to a publication covers only the publication's tables. If its client never
+  // reads it, the slot expires after cdc_intent_retention_ms (see CheckStreamActive).
+  if (record->IsCdcsdkYsqlPublicationsBoundStream()) {
     return Status::OK();
   }
 
@@ -4793,13 +4797,6 @@ Status CDCServiceImpl::CheckTabletNotOfInterest(
     return Status::OK();
   }
 
-  // A bound slot's tablets are of interest once the slot has read any of them.
-  const auto slot_active_time =
-      VERIFY_RESULT(GetActiveTimeOfBoundSlot(producer_tablet.stream_id, slot_active_times));
-  if (slot_active_time && *slot_active_time > stream_creation_time) {
-    return Status::OK();
-  }
-
   VLOG(1) << "Stream: " << producer_tablet.stream_id
           << ", unpolled for too long " << (now - last_active_time) << " mus"
           << ", limit was " << limit << " mus"
@@ -4821,8 +4818,7 @@ bool CDCServiceImpl::CheckTabletExpiredOrNotOfInterest(
     return true;
   }
 
-  s = CheckTabletNotOfInterest(
-      producer_tablet, last_active_time_passed, /*deletion_check=*/false, slot_active_times);
+  s = CheckTabletNotOfInterest(producer_tablet, last_active_time_passed);
   if (!s.ok()) {
     VLOG(3) << "Tablet: " << producer_tablet.tablet_id
             << " is not of interest for stream: " << producer_tablet.stream_id;

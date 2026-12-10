@@ -821,6 +821,18 @@ bool IsTableAddedBackToPublicationSinceDrop(HybridTime add_time, uint64_t drop_t
   return add_time.is_valid() && add_time > HybridTime(drop_time);
 }
 
+// The active time of a new tablet row of a table added to 'stream'. A slot bound to a publication
+// expires by the latest time it was read (see cdc::BoundSlotActiveTimes). Its new rows get the
+// stream creation time, which means "never read". With the current time, each table added to a
+// slot that nobody reads would keep the slot from expiring.
+uint64_t ActiveTimeOfNewTabletRow(const CDCStreamInfo& stream) {
+  auto l = stream.LockForRead();
+  if (l->pb.cdcsdk_ysql_publications_bound_stream() && l->pb.has_stream_creation_time()) {
+    return l->pb.stream_creation_time();
+  }
+  return GetCurrentTimeMicros();
+}
+
 }  // namespace
 
 Status CatalogManager::DropXClusterStreamsOfTables(const std::unordered_set<TableId>& table_ids) {
@@ -1767,7 +1779,7 @@ Status CatalogManager::CreateNewCdcsdkStream(
                                 is_history_required_for_replica_identity;
   RETURN_NOT_OK(SetAllCDCSDKRetentionBarriers(
       rpc, epoch, table_ids, stream->StreamId(), has_consistent_snapshot_option,
-      require_history_cutoff, UseAlterTableThrottler::kTrue));
+      require_history_cutoff, UseAlterTableThrottler::kTrue, /*row_write_options=*/{}));
 
   RETURN_NOT_OK(
       TEST_CDCSDKFailCreateStreamRequestIfNeeded("CreateCDCSDKStream::kAfterRetentionBarriers"));
@@ -1936,8 +1948,7 @@ Status CatalogManager::FlushCDCSDKRetentionBarrierBatch(
     std::vector<scoped_refptr<TableInfo>>* current_batch, rpc::RpcContext* rpc,
     const LeaderEpoch& epoch, const xrepl::StreamId& stream_id, bool has_consistent_snapshot_option,
     bool require_history_cutoff, CoarseTimePoint deadline, UseAlterTableThrottler use_throttler,
-    const std::unordered_set<TableId>& tables_to_skip_cdc_state_update,
-    UpdateExistingTabletRowOnly update_existing_tablet_row_only) {
+    const CDCStateRowWriteOptions& row_write_options) {
   if (current_batch->empty()) {
     return Status::OK();
   }
@@ -1961,9 +1972,8 @@ Status CatalogManager::FlushCDCSDKRetentionBarrierBatch(
     total_tablets += static_cast<int>(tablets.size());
   }
 
-  auto tracker = std::make_shared<AlterTableBatchTracker>(
-      total_tablets, use_throttler, tables_to_skip_cdc_state_update,
-      update_existing_tablet_row_only);
+  auto tracker =
+      std::make_shared<AlterTableBatchTracker>(total_tablets, use_throttler, row_write_options);
 
   for (const auto& table : *current_batch) {
     AlterTableRequestPB alter_table_req;
@@ -2007,8 +2017,7 @@ Status CatalogManager::SetAllCDCSDKRetentionBarriers(
     rpc::RpcContext* rpc, const LeaderEpoch& epoch, const std::vector<TableId>& table_ids,
     const xrepl::StreamId& stream_id, const bool has_consistent_snapshot_option,
     const bool require_history_cutoff, UseAlterTableThrottler use_throttler,
-    const std::unordered_set<TableId>& tables_to_skip_cdc_state_update,
-    UpdateExistingTabletRowOnly update_existing_tablet_row_only) {
+    const CDCStateRowWriteOptions& row_write_options) {
   VLOG_WITH_FUNC(4) << "Setting All retention barriers for stream: " << stream_id;
 
   // Dispatch the per-table AlterTable() calls in batches. After each batch we wait for all of
@@ -2043,8 +2052,7 @@ Status CatalogManager::SetAllCDCSDKRetentionBarriers(
     if (static_cast<int32_t>(current_batch.size()) >= batch_size) {
       RETURN_NOT_OK(FlushCDCSDKRetentionBarrierBatch(
           &current_batch, rpc, epoch, stream_id, has_consistent_snapshot_option,
-          require_history_cutoff, deadline, use_throttler, tables_to_skip_cdc_state_update,
-          update_existing_tablet_row_only));
+          require_history_cutoff, deadline, use_throttler, row_write_options));
     }
   }
   RETURN_NOT_OK(TEST_CDCSDKFailCreateStreamRequestIfNeeded(
@@ -2052,7 +2060,7 @@ Status CatalogManager::SetAllCDCSDKRetentionBarriers(
   // Final partial batch (also handles the single_batch_mode case where nothing flushed yet).
   RETURN_NOT_OK(FlushCDCSDKRetentionBarrierBatch(
       &current_batch, rpc, epoch, stream_id, has_consistent_snapshot_option, require_history_cutoff,
-      deadline, use_throttler, tables_to_skip_cdc_state_update, update_existing_tablet_row_only));
+      deadline, use_throttler, row_write_options));
 
   return Status::OK();
 }
@@ -2118,10 +2126,11 @@ Status CatalogManager::SetAllInitialCDCSDKRetentionBarriersOnCatalogTable(
     WARN_NOT_OK(
         PopulateCDCStateTableWithCDCSDKSnapshotSafeOpIdDetails(
             table, sys_catalog_->tablet_id(), stream_id, safe_op_id,
-            master_->clock()->Now() /* proposed_snapshot_time */,
-            true /* require_history_cutoff */, UpdateExistingTabletRowOnly::kFalse),
+            master_->clock()->Now() /* proposed_snapshot_time */, true /* require_history_cutoff */,
+            UpdateExistingTabletRowOnly::kFalse, std::nullopt /* active_time */),
         "Failed to populate the CDC state table entry for the sys catalog tablet. Will fail stream "
-        "creation for the stream: " + stream_id.ToString());
+        "creation for the stream: " +
+            stream_id.ToString());
   });
 
   // Submit the CHANGE_METADATA_OP and return. We wait in the CreateCDCStream processing for all
@@ -2131,14 +2140,11 @@ Status CatalogManager::SetAllInitialCDCSDKRetentionBarriersOnCatalogTable(
 }
 
 Status CatalogManager::PopulateCDCStateTableWithCDCSDKSnapshotSafeOpIdDetails(
-    const scoped_refptr<TableInfo>& table,
-    const yb::TabletId& tablet_id,
-    const xrepl::StreamId& cdc_sdk_stream_id,
-    const yb::OpIdPB& snapshot_safe_opid,
-    const yb::HybridTime& proposed_snapshot_time,
-    bool require_history_cutoff,
-    UpdateExistingTabletRowOnly update_existing_tablet_row_only) {
-
+    const scoped_refptr<TableInfo>& table, const yb::TabletId& tablet_id,
+    const xrepl::StreamId& cdc_sdk_stream_id, const yb::OpIdPB& snapshot_safe_opid,
+    const yb::HybridTime& proposed_snapshot_time, bool require_history_cutoff,
+    UpdateExistingTabletRowOnly update_existing_tablet_row_only,
+    std::optional<uint64_t> active_time) {
   TEST_SYNC_POINT("PopulateCDCStateTableWithCDCSDKSnapshotSafeOpIdDetails::Start");
 
   LOG_WITH_FUNC(INFO) << "Table id: " << table->id()
@@ -2158,7 +2164,8 @@ Status CatalogManager::PopulateCDCStateTableWithCDCSDKSnapshotSafeOpIdDetails(
   if (require_history_cutoff)
     entry.snapshot_key = "";
 
-  entry.active_time = GetCurrentTimeMicros();
+  const auto row_active_time = active_time.value_or(GetCurrentTimeMicros());
+  entry.active_time = row_active_time;
   entry.last_replication_time = proposed_snapshot_time.GetPhysicalValueMicros();
   entries.push_back(std::move(entry));
 
@@ -2171,7 +2178,7 @@ Status CatalogManager::PopulateCDCStateTableWithCDCSDKSnapshotSafeOpIdDetails(
     if (require_history_cutoff)
       col_entry.snapshot_key = "";
 
-    col_entry.active_time = GetCurrentTimeMicros();
+    col_entry.active_time = row_active_time;
     col_entry.last_replication_time = proposed_snapshot_time.GetPhysicalValueMicros();
     entries.push_back(std::move(col_entry));
   }
@@ -2229,7 +2236,7 @@ Status CatalogManager::PopulateCDCStateTableOnNewTableCreation(
     if (stream->IsConsistentSnapshotStream()) {
       auto consistent_snapshot_time = stream->GetConsistentSnapshotHybridTime();
       entry.checkpoint = safe_opid;
-      entry.active_time = GetCurrentTimeMicros();
+      entry.active_time = ActiveTimeOfNewTabletRow(*stream);
       entry.cdc_sdk_safe_time = consistent_snapshot_time.ToUint64();
       entry.last_replication_time = consistent_snapshot_time.GetPhysicalValueMicros();
     } else {
@@ -2511,8 +2518,11 @@ Status CatalogManager::SetupTablesAdditionInPublication(
       barrier_table_ids.end(), tables_skipping_cdc_state.begin(), tables_skipping_cdc_state.end());
   RETURN_NOT_OK(SetAllCDCSDKRetentionBarriers(
       rpc, epoch, barrier_table_ids, stream_id, /*has_consistent_snapshot_option=*/true,
-      require_history_cutoff, use_throttler, tables_skipping_cdc_state,
-      UpdateExistingTabletRowOnly::kTrue));
+      require_history_cutoff, use_throttler,
+      CDCStateRowWriteOptions{
+          .tables_to_skip_cdc_state_update = std::move(tables_skipping_cdc_state),
+          .update_existing_tablet_row_only = UpdateExistingTabletRowOnly::kTrue,
+          .active_time = ActiveTimeOfNewTabletRow(*stream)}));
 
   // Every tablet must now have a cdc_state row with a valid checkpoint: the AlterTable callback
   // wrote it, or the stream already had it. Fetch only those rows rather than scanning cdc_state.
@@ -6860,14 +6870,30 @@ Result<CDCStreamInfoPtr> CatalogManager::GetPubRefreshStream(const std::string& 
   return stream;
 }
 
-Result<bool> CatalogManager::HasSysCatalogRetentionBarrier(const xrepl::StreamId& stream_id) {
+Result<bool> CatalogManager::HasSysCatalogRetentionBarrier(const CDCStreamInfo& stream) {
+  const auto& stream_id = stream.StreamId();
   auto entry = VERIFY_RESULT(cdc_state_table_->TryFetchEntry(
       {kSysCatalogTabletId, stream_id},
       cdc::CDCStateTableEntrySelector().IncludeCheckpoint().IncludeActiveTime()));
-  return entry && entry->checkpoint && entry->checkpoint->valid() &&
-         *entry->checkpoint != OpId::Max() && entry->active_time &&
-         !IsCDCSDKTabletExpiredOrNotOfInterest(
-             HybridTime::FromMicros(*entry->active_time), std::nullopt /* stream_creation_time */);
+  if (!entry || !entry->checkpoint || !entry->checkpoint->valid() ||
+      *entry->checkpoint == OpId::Max() || !entry->active_time) {
+    return false;
+  }
+
+  // The master's sys catalog pass keeps the barrier of a publication bound slot while the slot is
+  // read.
+  CDCSDKStreamExpiryInfo expiry_info;
+  expiry_info.is_publications_bound_stream = stream.IsCdcsdkYsqlPublicationsBoundStream();
+  if (expiry_info.is_publications_bound_stream) {
+    auto slot_entry = VERIFY_RESULT(cdc_state_table_->TryFetchEntry(
+        {kCDCSDKSlotEntryTabletId, stream_id},
+        cdc::CDCStateTableEntrySelector().IncludeActiveTime()));
+    if (slot_entry && slot_entry->active_time) {
+      expiry_info.slot_active_time = HybridTime::FromMicros(*slot_entry->active_time);
+    }
+  }
+  return !IsCDCSDKTabletExpiredOrNotOfInterest(
+      HybridTime::FromMicros(*entry->active_time), expiry_info);
 }
 
 Status CatalogManager::SetReplicationSlotCatalogBarrier(
@@ -6898,9 +6924,10 @@ Status CatalogManager::SetReplicationSlotCatalogBarrier(
   }
   if (existing_barrier_ht) {
     SCHECK_FORMAT(
-        VERIFY_RESULT(HasSysCatalogRetentionBarrier(stream->StreamId())), IllegalState,
+        VERIFY_RESULT(HasSysCatalogRetentionBarrier(*stream)), IllegalState,
         "The catalog barrier of replication slot $0 expired. Release the slot and set the barrier "
-        "again", req->replication_slot_name());
+        "again",
+        req->replication_slot_name());
     LOG_WITH_FUNC(INFO) << "Replication slot " << req->replication_slot_name() << " (stream "
                         << stream->StreamId() << ") already has a catalog barrier at "
                         << HybridTime(*existing_barrier_ht);
@@ -6976,9 +7003,10 @@ Status CatalogManager::PauseReplicationSlot(
     barrier_ht = HybridTime(l->pb.cdcsdk_implicit_conversion_barrier_ht());
   }
   SCHECK_FORMAT(
-      VERIFY_RESULT(HasSysCatalogRetentionBarrier(stream->StreamId())), IllegalState,
+      VERIFY_RESULT(HasSysCatalogRetentionBarrier(*stream)), IllegalState,
       "The catalog barrier of replication slot $0 expired. Release the slot and set the barrier "
-      "again", slot_name);
+      "again",
+      slot_name);
 
   auto slot_entry = VERIFY_RESULT(cdc_state_table_->TryFetchEntry(
       {kCDCSDKSlotEntryTabletId, stream->StreamId()},
@@ -7594,53 +7622,69 @@ Result<bool> CatalogManager::AreCdcLogicalReplicationStreams(
 }
 
 Result<HybridTime> CatalogManager::GetMinRestartTimeAcrossSlots(
-    const std::unordered_set<xrepl::StreamId>& stream_ids) {
+    const std::unordered_set<xrepl::StreamId>& stream_ids,
+    CDCSDKStreamExpiryInfoMap* expiry_info_map) {
   TEST_SYNC_POINT("GetMinRestartTimeAcrossSlots::BeforeSlotEntryRead");
   HybridTime min_restart_time_across_all_slots;
   for (const auto& stream_id : stream_ids) {
     auto entry_opt = VERIFY_RESULT(cdc_state_table_->TryFetchEntry(
         {kCDCSDKSlotEntryTabletId, stream_id},
-        cdc::CDCStateTableEntrySelector().IncludeRecordIdCommitTime()));
+        cdc::CDCStateTableEntrySelector().IncludeRecordIdCommitTime().IncludeActiveTime()));
     RSTATUS_DCHECK(entry_opt, NotFound, "Slot entry not found for stream_id : {}", stream_id);
     RSTATUS_DCHECK(
         entry_opt->record_id_commit_time.has_value(), NotFound,
         "Restart time not found for slot with stream_id : {}", stream_id);
     min_restart_time_across_all_slots =
         std::min(min_restart_time_across_all_slots, HybridTime(*entry_opt->record_id_commit_time));
+
+    if (expiry_info_map && entry_opt->active_time) {
+      auto* expiry_info = FindOrNull(*expiry_info_map, stream_id);
+      if (expiry_info && expiry_info->is_publications_bound_stream) {
+        expiry_info->slot_active_time = HybridTime::FromMicros(*entry_opt->active_time);
+      }
+    }
   }
 
   return min_restart_time_across_all_slots;
 }
 
-Result<std::unordered_map<xrepl::StreamId, std::optional<HybridTime>>>
-CatalogManager::GetCDCSDKStreamCreationTimeMap(
+Result<CatalogManager::CDCSDKStreamExpiryInfoMap> CatalogManager::GetCDCSDKStreamExpiryInfoMap(
     const std::unordered_set<xrepl::StreamId>& stream_ids) {
-  std::unordered_map<xrepl::StreamId, std::optional<HybridTime>> stream_creation_time_map;
-  for (const auto stream_id : stream_ids) {
+  CDCSDKStreamExpiryInfoMap expiry_info_map;
+  for (const auto& stream_id : stream_ids) {
     auto stream = FindPtrOrNull(cdc_stream_map_, stream_id);
     RSTATUS_DCHECK(
         stream, NotFound, "Entry for stream: {} not found in cdc_stream_map_", stream_id);
 
-    auto stream_lock_pb = stream->LockForRead()->pb;
-    if (stream_lock_pb.has_stream_creation_time()) {
-      stream_creation_time_map.emplace(stream_id, stream_lock_pb.stream_creation_time());
-    } else {
-      stream_creation_time_map.emplace(stream_id, std::nullopt);
+    auto l = stream->LockForRead();
+    auto& expiry_info = expiry_info_map[stream_id];
+    if (l->pb.has_stream_creation_time()) {
+      expiry_info.creation_time = HybridTime(l->pb.stream_creation_time());
     }
+    expiry_info.is_publications_bound_stream = l->pb.cdcsdk_ysql_publications_bound_stream();
   }
-  return stream_creation_time_map;
+  return expiry_info_map;
 }
 
 bool CatalogManager::IsCDCSDKTabletExpiredOrNotOfInterest(
-    HybridTime last_active_time, std::optional<HybridTime> stream_creation_time) {
-  if (last_active_time.AddMilliseconds(FLAGS_cdc_intent_retention_ms) < Clock()->Now()) {
+    HybridTime last_active_time, const CDCSDKStreamExpiryInfo& stream_info) {
+  const auto now = Clock()->Now();
+  auto is_expired = [now](HybridTime active_time) {
+    return active_time.AddMilliseconds(FLAGS_cdc_intent_retention_ms) < now;
+  };
+  if (is_expired(last_active_time) &&
+      (!stream_info.slot_active_time || is_expired(*stream_info.slot_active_time))) {
     return true;
+  }
+
+  if (stream_info.is_publications_bound_stream) {
+    return false;
   }
 
   auto not_of_interest_limit_secs =
       FLAGS_cdcsdk_tablet_not_of_interest_timeout_secs + 2;
-  if (!stream_creation_time.has_value() || last_active_time != *stream_creation_time ||
-      last_active_time.AddSeconds(not_of_interest_limit_secs) > Clock()->Now()) {
+  if (!stream_info.creation_time || last_active_time != *stream_info.creation_time ||
+      last_active_time.AddSeconds(not_of_interest_limit_secs) > now) {
     return false;
   }
   return true;
@@ -7753,7 +7797,7 @@ Result<PrepareSlotForTxnDdlResult> CatalogManager::PrepareStreamForTransactional
     paused = l->pb.cdcsdk_paused_for_upgrade();
   }
   const bool convert =
-      pub_refresh && paused && VERIFY_RESULT(HasSysCatalogRetentionBarrier(stream->StreamId()));
+      pub_refresh && paused && VERIFY_RESULT(HasSysCatalogRetentionBarrier(*stream));
   if (convert) {
     // The sys catalog entry was last active when the barrier was set. The converted slot's
     // consumer gets cdc_intent_retention_ms from now to resume. If the conversion doesn't follow,
@@ -8135,7 +8179,7 @@ Status CatalogManager::DoProcessCDCSDKTabletDeletion(
     std::unordered_set<xrepl::StreamId> stream_ids;
     bool are_cdc_logical_replication_streams;
     bool has_unprocessed_streams = false;
-    std::unordered_map<xrepl::StreamId, std::optional<HybridTime>> stream_creation_time_map;
+    CDCSDKStreamExpiryInfoMap expiry_info_map;
     {
       SharedLock lock(mutex_);
       stream_ids = GetCDCSDKStreamsForTable(hidden_tablet.table_id_);
@@ -8147,13 +8191,14 @@ Status CatalogManager::DoProcessCDCSDKTabletDeletion(
       are_cdc_logical_replication_streams =
           VERIFY_RESULT(AreCdcLogicalReplicationStreams(stream_ids));
       if (are_cdc_logical_replication_streams) {
-        stream_creation_time_map = VERIFY_RESULT(GetCDCSDKStreamCreationTimeMap(stream_ids));
+        expiry_info_map = VERIFY_RESULT(GetCDCSDKStreamExpiryInfoMap(stream_ids));
       }
     }
     // Read cdc_state outside mutex_: a stalled read must not block catalog operations.
     HybridTime min_restart_time_across_slots = HybridTime::kInvalid;
     if (are_cdc_logical_replication_streams) {
-      min_restart_time_across_slots = VERIFY_RESULT(GetMinRestartTimeAcrossSlots(stream_ids));
+      min_restart_time_across_slots =
+          VERIFY_RESULT(GetMinRestartTimeAcrossSlots(stream_ids, &expiry_info_map));
     }
 
     size_t count_tablet_streams_to_delete = 0;
@@ -8239,15 +8284,14 @@ Status CatalogManager::DoProcessCDCSDKTabletDeletion(
       auto last_active_time = HybridTime::FromMicros(*entry_opt->active_time);
       if (min_restart_time_across_slots.is_valid() &&
           (hidden_tablet.hide_time_ < min_restart_time_across_slots ||
-           IsCDCSDKTabletExpiredOrNotOfInterest(
-               last_active_time, stream_creation_time_map.at(stream_id)))) {
+           IsCDCSDKTabletExpiredOrNotOfInterest(last_active_time, expiry_info_map.at(stream_id)))) {
         VLOG(2) << "Hidden tablet " << tablet_id
                 << " no longer required by any CDC stream. restart time across all slots: "
                 << min_restart_time_across_slots
                 << ", tablet hide time: " << hidden_tablet.hide_time_
                 << ", tablet expired or became not of interest: "
                 << IsCDCSDKTabletExpiredOrNotOfInterest(
-                       last_active_time, stream_creation_time_map.at(stream_id));
+                       last_active_time, expiry_info_map.at(stream_id));
         entries_to_delete.emplace_back(tablet_id, stream_id);
         count_tablet_streams_to_delete++;
       }
@@ -8288,7 +8332,7 @@ Status CatalogManager::DoProcessCDCSDKColocatedTableDeletion(
     std::unordered_set<xrepl::StreamId> stream_ids;
     bool are_cdc_logical_replication_streams;
     bool has_unprocessed_streams = false;
-    std::unordered_map<xrepl::StreamId, std::optional<HybridTime>> stream_creation_time_map;
+    CDCSDKStreamExpiryInfoMap expiry_info_map;
     {
       SharedLock lock(mutex_);
       stream_ids = GetCDCSDKStreamsForTable(table_id);
@@ -8298,13 +8342,14 @@ Status CatalogManager::DoProcessCDCSDKColocatedTableDeletion(
       are_cdc_logical_replication_streams =
           VERIFY_RESULT(AreCdcLogicalReplicationStreams(stream_ids));
       if (are_cdc_logical_replication_streams) {
-        stream_creation_time_map = VERIFY_RESULT(GetCDCSDKStreamCreationTimeMap(stream_ids));
+        expiry_info_map = VERIFY_RESULT(GetCDCSDKStreamExpiryInfoMap(stream_ids));
       }
     }
     // Read cdc_state outside mutex_: a stalled read must not block catalog operations.
     HybridTime min_restart_time_across_slots = HybridTime::kInvalid;
     if (are_cdc_logical_replication_streams) {
-      min_restart_time_across_slots = VERIFY_RESULT(GetMinRestartTimeAcrossSlots(stream_ids));
+      min_restart_time_across_slots =
+          VERIFY_RESULT(GetMinRestartTimeAcrossSlots(stream_ids, &expiry_info_map));
     }
 
     if (has_unprocessed_streams) {
@@ -8334,8 +8379,7 @@ Status CatalogManager::DoProcessCDCSDKColocatedTableDeletion(
           stream_id);
       const auto& last_active_time = HybridTime::FromMicros(*entry_opt->active_time);
       if (min_restart_time_across_slots.is_valid() &&
-          !IsCDCSDKTabletExpiredOrNotOfInterest(
-              last_active_time, stream_creation_time_map.at(stream_id))) {
+          !IsCDCSDKTabletExpiredOrNotOfInterest(last_active_time, expiry_info_map.at(stream_id))) {
         all_streams_expired = false;
         break;
       }
