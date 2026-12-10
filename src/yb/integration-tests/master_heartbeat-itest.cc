@@ -27,6 +27,8 @@
 #include "yb/common/common_net.h"
 #include "yb/common/common_types.pb.h"
 
+#include "yb/consensus/raft_consensus.h"
+
 #include "yb/gutil/casts.h"
 
 #include "yb/integration-tests/cluster_itest_util.h"
@@ -74,6 +76,7 @@ DECLARE_bool(enable_load_balancing);
 DECLARE_int32(heartbeat_interval_ms);
 DECLARE_int32(raft_heartbeat_interval_ms);
 DECLARE_bool(TEST_pause_before_remote_bootstrap);
+DECLARE_bool(TEST_skip_election_when_fail_detected);
 DECLARE_bool(TEST_tserver_disable_heartbeat);
 DECLARE_int32(committed_config_change_role_timeout_sec);
 DECLARE_string(TEST_master_universe_uuid);
@@ -711,6 +714,14 @@ class MasterHeartbeatITestThreeMasters : public YBMiniClusterTestBase<MiniCluste
 // CheckLeaderRoleAndReadyTerm passes on the leader, and fails on a master that loses leadership
 // while it holds the leader lock.
 TEST_F(MasterHeartbeatITestThreeMasters, LeaderRoleAndReadyTermFollowsLeadership) {
+  // The test's leader is master 0: the mini cluster's simulated network does not let the TServer
+  // reach the third master, and the cluster check at teardown hangs if that one is the leader.
+  ASSERT_OK(cluster_->StepDownMasterLeaderAndWaitForNewLeader(
+      cluster_->mini_master(0)->permanent_uuid()));
+
+  // No master starts an election on its own, so the leader changes only when the test does it.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_skip_election_when_fail_detected) = true;
+
   auto check_all_masters = [this](master::MiniMaster* leader) {
     ASSERT_OK(leader->master()->WaitUntilCatalogManagerIsLeaderAndReadyForTests());
     for (size_t i = 0; i < cluster_->num_masters(); ++i) {
@@ -730,14 +741,18 @@ TEST_F(MasterHeartbeatITestThreeMasters, LeaderRoleAndReadyTermFollowsLeadership
   auto* leader = ASSERT_RESULT(cluster_->GetLeaderMiniMaster());
   ASSERT_NO_FATALS(check_all_masters(leader));
 
-  // The new leader must be one of the first two masters. The mini cluster's simulated network lets
-  // only those reach the TServer, and the cluster check at teardown fails if the leader cannot.
-  auto* successor = cluster_->mini_master(leader == cluster_->mini_master(0) ? 1 : 0);
   {
     // Held across the step-down, like a heartbeat that started while this master was the leader.
     SCOPED_LEADER_SHARED_LOCK(l, &leader->catalog_manager_impl());
     ASSERT_TRUE(l.IsInitializedAndIsLeader());
-    ASSERT_OK(StepDown(leader->tablet_peer(), successor->permanent_uuid(), ForceStepDown::kTrue));
+    // No successor: the cluster has no leader until the test starts an election below.
+    consensus::LeaderStepDownRequestPB req;
+    req.set_tablet_id(leader->tablet_peer()->tablet_id());
+    req.set_force_step_down(true);
+    req.set_disable_graceful_transition(true);
+    consensus::LeaderStepDownResponsePB resp;
+    ASSERT_OK(ASSERT_RESULT(leader->tablet_peer()->GetConsensus())->StepDown(&req, &resp));
+    ASSERT_FALSE(resp.has_error()) << resp.ShortDebugString();
     ASSERT_OK(WaitFor([leader]() -> Result<bool> {
       return !leader->catalog_manager().CheckIsLeaderAndReady().ok();
     }, 10s, "old leader fails CheckIsLeaderAndReady"));
@@ -747,7 +762,19 @@ TEST_F(MasterHeartbeatITestThreeMasters, LeaderRoleAndReadyTermFollowsLeadership
     ASSERT_STR_CONTAINS(s.message().ToBuffer(), "Role: FOLLOWER");
   }
 
-  ASSERT_NO_FATALS(check_all_masters(ASSERT_RESULT(cluster_->GetLeaderMiniMaster())));
+  // The same master becomes the leader again, in a new term: it has the full log, so it can win,
+  // and it can reach the TServer. An election can still lose a vote, so repeat it.
+  ASSERT_OK(WaitFor([leader]() -> Result<bool> {
+    if (leader->catalog_manager().CheckIsLeaderAndReady().ok()) {
+      return true;
+    }
+    RETURN_NOT_OK(VERIFY_RESULT(leader->tablet_peer()->GetRaftConsensus())->StartElection(
+        consensus::LeaderElectionData{
+            .mode = consensus::ElectionMode::ELECT_EVEN_IF_LEADER_IS_ALIVE,
+            .must_be_committed_opid = {}}));
+    return false;
+  }, 30s, "old leader becomes the leader again"));
+  ASSERT_NO_FATALS(check_all_masters(leader));
 }
 
 class MasterHeartbeatITestSixTablets : public MasterHeartbeatITest {

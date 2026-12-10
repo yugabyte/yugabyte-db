@@ -1189,8 +1189,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // current term equals leader_ready_term_. Takes neither the Raft state lock nor state_lock_.
   //
   // Precondition: the caller holds a ScopedLeaderSharedLock that passed (IsInitializedAndIsLeader()
-  // returned true); the annotation checks only that it is held. Under such a lock this agrees with
-  // CheckIsLeaderAndReady, which uses the committed config.
+  // returned true). Under such a lock this is equivalent to CheckIsLeaderAndReady.
   Status CheckLeaderRoleAndReadyTerm() const REQUIRES_SHARED(leader_mutex_);
 
   Status IsEpochValid(const LeaderEpoch& epoch) const;

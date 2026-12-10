@@ -2424,6 +2424,8 @@ Status CatalogManager::CheckIsLeaderAndReady() const {
 }
 
 Status CatalogManager::CheckLeaderRoleAndReadyTerm() const {
+  // REQUIRES_SHARED on the declaration checks only that the leader lock is held, not that it
+  // passed.
   AssertLeaderLockAcquiredForReading();
   const auto state = GetStateLockFree();
   if (PREDICT_FALSE(state != kRunning)) {
@@ -2438,6 +2440,8 @@ Status CatalogManager::CheckLeaderRoleAndReadyTerm() const {
   auto tablet_peer = sys_catalog_->tablet_peer();
   SCHECK(tablet_peer, IllegalState, "Node $0 peer not initialized.",
          master_->fs_manager()->uuid());
+  // CheckIsLeaderAndReady compares the leader of the committed config with this master. Here the
+  // role comes from the active config, without the Raft state lock.
   const auto [role, term] = VERIFY_RESULT(tablet_peer->GetRaftConsensus())->GetRoleAndTerm();
   if (PREDICT_FALSE(role != PeerRole::LEADER)) {
     return STATUS_FORMAT(

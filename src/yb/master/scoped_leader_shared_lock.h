@@ -80,11 +80,20 @@ namespace master {
 //
 class SCOPED_CAPABILITY ScopedLeaderSharedLock {
  public:
-  // Tries to acquire the catalog manager's leader_mutex_ for reading, without blocking. The
-  // mutex is acquired only if the catalog manager is running and this master is the ready leader
-  // and no catalog load is in progress; otherwise the constructor returns without it. The caller
-  // must test the result, e.g., with CheckIsInitializedAndIsLeaderOrRespond, before relying on the
-  // lock. If acquired, the mutex is released by Unlock() or when this object is destroyed.
+  // Checks whether this master can act as the leader and tries to acquire the catalog manager's
+  // leader_mutex_ for reading.  The acquisition never waits.  Other readers do not conflict; if
+  // the mutex is held for writing, which a catalog load does for its whole duration, the attempt
+  // fails at once and the lock does not pass.
+  //
+  // The lock "passes" only if all of the following hold: the catalog manager is running, the
+  // master is not in shell mode, it is the ready Raft leader, leader_mutex_ was acquired, the
+  // catalog was loaded in the current leader term, and no sys catalog restore is in progress.
+  //
+  // The constructor always returns; the caller must test the result, e.g., with
+  // CheckIsInitializedAndIsLeaderOrRespond or IsInitializedAndIsLeader(), before relying on the
+  // lock.  A lock that did not pass may still hold leader_mutex_, because the last two checks run
+  // after it is acquired.  If acquired, the mutex is released by Unlock() or when this object is
+  // destroyed.
   //
   // The ACQUIRE_SHARED annotation is unconditional because the analysis cannot express a
   // constructor that may fail to acquire; it tracks only that this object is in scope.

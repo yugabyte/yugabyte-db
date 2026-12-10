@@ -247,25 +247,28 @@ TEST_F(ConsensusMetadataTest, GetRoleAndTerm) {
   cmeta->clear_leader_uuid();
   ASSERT_EQ(std::make_pair(PeerRole::FOLLOWER, kInitialTerm + 1), cmeta->GetRoleAndTerm());
 
-  // Leader UUID still points at us, but a committed config without us wins.
+  // The leader UUID is still this peer, but the committed config does not have this peer, and
+  // that wins.
   cmeta->set_leader_uuid(fs_manager_.uuid());
-  RaftConfigPB config_without_us = BuildConfig({ "a", "b" });
-  config_without_us.set_committed_op_index(5);
-  cmeta->set_committed_config(config_without_us);
+  RaftConfigPB config_without_this_peer = BuildConfig({ "a", "b" });
+  config_without_this_peer.set_committed_op_index(5);
+  cmeta->set_committed_config(config_without_this_peer);
   ASSERT_EQ(std::make_pair(PeerRole::NON_PARTICIPANT, kInitialTerm + 1), cmeta->GetRoleAndTerm());
 
-  // A pending config with us in it is the active config, so we are the leader again.
+  // A pending config that has this peer is the active config, so this peer is the leader again.
   cmeta->set_pending_config(config_, OpId(kInitialTerm + 1, 6));
   ASSERT_EQ(std::make_pair(PeerRole::LEADER, kInitialTerm + 1), cmeta->GetRoleAndTerm());
 
-  // Without the pending config, the committed config without us is active again.
+  // Without the pending config, the committed config, which does not have this peer, is active
+  // again.
   cmeta->clear_pending_config();
   ASSERT_EQ(std::make_pair(PeerRole::NON_PARTICIPANT, kInitialTerm + 1), cmeta->GetRoleAndTerm());
 
-  // The committed config has us, a pending config without us is active: not the leader.
-  RaftConfigPB config_with_us = config_;
-  config_with_us.set_committed_op_index(7);
-  cmeta->set_committed_config(config_with_us);
+  // The committed config has this peer, but a pending config without this peer is active: not the
+  // leader.
+  RaftConfigPB config_with_this_peer = config_;
+  config_with_this_peer.set_committed_op_index(7);
+  cmeta->set_committed_config(config_with_this_peer);
   ASSERT_EQ(std::make_pair(PeerRole::LEADER, kInitialTerm + 1), cmeta->GetRoleAndTerm());
   cmeta->set_pending_config(BuildConfig({ "a", "b" }), OpId(kInitialTerm + 1, 8));
   ASSERT_EQ(std::make_pair(PeerRole::NON_PARTICIPANT, kInitialTerm + 1), cmeta->GetRoleAndTerm());
