@@ -288,7 +288,7 @@ To enable Advanced Observability for the universe:
 
 1. Open the universe and click **Actions > More > Enable Performance Monitoring**.
 
-1. Choose **Advanced** and click **Apply changes**.
+1. Under **Collection mode**, choose **Advanced observability** and click **Apply Changes**.
 
 Advanced Observability is a licensed feature and available in v2026.1.3.0 and later. If you do not already have a license, contact {{% support-platform %}}.
 
