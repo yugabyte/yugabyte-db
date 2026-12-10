@@ -1512,9 +1512,9 @@ Status Tablet::OpenRegularDB(const rocksdb::Options& common_options) {
           << ") does not match home rocksdb_dir (" << db_dir << ")";
 
       // Point flushes and compaction output at the persisted target disk. OpenTablet validated or
-      // repaired target_tier_path_id (ResolveTargetTierPathId) before this runs. A target tier
-      // with no disks on this node cannot be repaired; new files go to home until it has some.
-      regular_rocksdb_options.target_path_id = metadata()->effective_target_tier_path_id();
+      // repaired target_tier_path_id (ResolveTargetTierPathId) before this runs, except for a
+      // target tier with no disks on this node, whose stale path_id is used as is (follow-up).
+      regular_rocksdb_options.target_path_id = metadata()->target_tier_path_id();
       LOG_WITH_PREFIX(INFO) << "Opening RocksDB with " << tier_paths.size()
                             << " tiered db_paths (target_path_id="
                             << regular_rocksdb_options.target_path_id << "): " << desc;
@@ -5538,7 +5538,7 @@ Status Tablet::ForceRocksDBCompact(
     // Ensure the compaction output goes to the correct tier.
     // Only apply to regular DB, as the intents DB has a single db_paths entry.
     auto regular_options = options;
-    regular_options.target_path_id = metadata()->effective_target_tier_path_id();
+    regular_options.target_path_id = metadata()->target_tier_path_id();
     return ForceRocksDBCompact(regular_options, options);
   }
 
@@ -5575,7 +5575,7 @@ Status Tablet::ForceRocksDBCompact(
       regular_options.file_number_upper_bound = *file_number_upper_bound;
       regular_options.input_size_limit_per_job = input_size_threshold;
     }
-    regular_options.target_path_id = metadata()->effective_target_tier_path_id();
+    regular_options.target_path_id = metadata()->target_tier_path_id();
   }
 
   return ForceRocksDBCompact(regular_options, options);
@@ -5702,11 +5702,6 @@ Status Tablet::SetTierMigrationTargetUnlocked(
   const auto db_status = FLAGS_TEST_fail_tier_target_db_update
       ? STATUS(IOError, "Injected target_path_id update failure")
       : regular_db_->SetOptions({{"target_path_id", std::to_string(target_path_id)}});
-  if (same_target && db_status.ok()) {
-    // As SetTargetTier does: target_path_id is a disk the caller resolved on this node. Only once
-    // the DB writes to it, or the reported tier and the reconciler's scan would be ahead of it.
-    metadata()->SetTargetTierHasNoDisks(TargetTierHasNoDisks::kFalse);
-  }
   {
     std::lock_guard lock(tier_migration_mutex_);
     const bool state_changed = ReassertTierIntentUnlocked();
@@ -5766,7 +5761,6 @@ Result<TierReconcileResult> Tablet::DoRunTierMigrationPass(
   TierReconcileResult result;
   uint32_t target_path_id = 0;
   std::string target_dir;
-  bool target_tier_has_no_disks = false;
   {
     // Held from reading the target to claiming the pass, so the pass is toward the persisted
     // target and AlterTabletTier cannot swap it for another until the pass ends. Not held across
@@ -5781,11 +5775,7 @@ Result<TierReconcileResult> Tablet::DoRunTierMigrationPass(
       RETURN_NOT_OK(
           CheckTierTargetStillPersisted(expected_target->tier, expected_target->path_id));
     }
-    // While the target tier has no disks on this node the replica runs on home, so the scan is
-    // against home: a replica with every SST there, such as one remote bootstrapped onto this
-    // node, is converged, which is what the master expects it to report. The pass moves nothing.
-    target_tier_has_no_disks = metadata()->target_tier_has_no_disks();
-    target_path_id = metadata()->effective_target_tier_path_id();
+    target_path_id = metadata()->target_tier_path_id();
     target_dir = VERIFY_RESULT(LookupTierDir(target_path_id));
 
     // A move writes the copy under a new file number, above
@@ -5845,30 +5835,6 @@ Result<TierReconcileResult> Tablet::DoRunTierMigrationPass(
       if (result.state_changed && status.state == State::kDone) {
         LOG_WITH_PREFIX(INFO) << "Tier migration converged: every live SST is under " << target_dir
                               << " (path_id=" << target_path_id << ")";
-      }
-      return result;
-    }
-    if (target_tier_has_no_disks) {
-      // These SSTs are on a disk this node no longer has in the target tier, or on another
-      // tier's. A pass does not bring them home: home may have no room for a tier's worth of
-      // data, and a restart that brings the tier's disks back would move it all again.
-      // Compaction output does go to home, so the tablet converges there as they are rewritten.
-      status.migration_pass_in_flight = false;
-      status.state = State::kInProgress;
-      status.files_total = narrow_cast<uint32_t>(candidates.size());
-      status.files_moved = 0;
-      status.files_deferred = 0;
-      status.files_failed = 0;
-      status.obsoleted = 0;
-      status.last_error = STATUS_FORMAT(
-          IllegalState,
-          "Target storage tier '$0' has no disks on this node; $1 SST(s) outside the home disk "
-          "are not moved",
-          metadata()->target_storage_tier(), candidates.size());
-      result.state_changed = status.state != state_before;
-      result.status = status;
-      if (result.state_changed) {
-        LOG_WITH_PREFIX(WARNING) << "Tier migration: " << status.last_error;
       }
       return result;
     }
@@ -6124,12 +6090,11 @@ Result<TabletTierInfo> Tablet::GetTierInfo() const {
   }
 
   // An empty tablet (no live SSTs yet: still bootstrapping, or never flushed) is trivially "on"
-  // the tier its next flush lands on rather than "none": the target's disk when a target is set
-  // and its tier has disks on this node, the home disk (path_id 0) otherwise. This agrees with
-  // the reconciler, which declares such a tablet converged. Overwritten below once there is at
-  // least one live SST to derive current_tier from directly.
-  const uint32_t next_flush_path_id =
-      info.target_tier.empty() ? 0 : metadata()->effective_target_tier_path_id();
+  // the tier its next flush lands on rather than "none": the target's disk when a target is set,
+  // the home disk (path_id 0) otherwise. This agrees with the reconciler, which declares such a
+  // tablet converged. Overwritten below once there is at least one live SST to derive
+  // current_tier from directly.
+  const uint32_t next_flush_path_id = info.target_tier.empty() ? 0 : info.target_tier_path_id;
   for (const auto& stats : info.tier_paths) {
     if (stats.path_id == next_flush_path_id) {
       info.current_tier = stats.tier;
@@ -6178,8 +6143,7 @@ Result<TabletTierInfo> Tablet::GetTierInfo() const {
 Result<std::string> Tablet::CurrentStorageTier() const {
   auto scoped_read_operation = CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
   RETURN_NOT_OK(scoped_read_operation);
-  // Home while the target tier has no disks on this node, like the reconciler's scan.
-  const auto target_path_id = metadata()->effective_target_tier_path_id();
+  const auto target_path_id = metadata()->target_tier_path_id();
   if (!metadata()->target_storage_tier().empty() && regular_db_ &&
       CollectTierMigrationCandidates(target_path_id).empty()) {
     // Every live SST is under the target's disk, or there is none yet: GetTierInfo would derive
