@@ -115,7 +115,7 @@ The focus is to ensure that support bundle generation is successful in most case
 Starting in YugabyteDB Anywhere v2026.1.2.0, the [YBA installer](../../install-yugabyte-platform/install-software/installer/) automatically registers a Perf Advisor collector service during installation. On Kubernetes, [installing](../../install-yugabyte-platform/install-software/kubernetes/) or [upgrading](../../upgrade/upgrade-yp-kubernetes/) YugabyteDB Anywhere with Helm to v2026.1.2.0 or later automatically deploys the collector as a separate pod that requires 0.1 CPU and 512Mi of RAM. The collector is registered by default, but you must enable it for each universe before it begins collecting metadata.
 {{< /note >}}
 
-To enable the PA collector for a universe, choose **Basic** to only enable PA Collector, or **Advanced** to also enable Advanced Observability features, and click **Apply changes**.
+To enable the PA collector for a universe, open the universe and click **Actions > More > Enable Performance Monitoring**. Choose **Basic** to enable only the PA collector, or **Advanced** to also enable Advanced Observability, and click **Apply changes**.
 
 After you enable the collector, it runs in the background and gathers metadata for that universe, such as PostgreSQL Statement Statistics (PGSS) and ASH data.
 

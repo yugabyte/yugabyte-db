@@ -4,8 +4,6 @@ headerTitle: Databases
 linkTitle: Databases
 description: Find large or busy databases, tables, and tablets.
 headcontent: Find large or busy databases, tables, and tablets
-tags:
-  feature: early-access
 menu:
   stable_yugabyte-platform:
     parent: alerts-monitoring
@@ -29,17 +27,17 @@ Performance Monitoring has two collection modes:
 
 On the universe, click **Actions > More > Enable Performance Monitoring**, choose **Basic** or **Advanced**, and click **Apply changes**.
 
+If Performance Monitoring is already enabled in Basic mode, click **Actions > More > Enable Advanced Observability** to switch to Advanced.
+
 To disable Advanced Observability, click **Actions > More > Disable Advanced Observability**. Disabling Advanced Observability removes **Cluster Load** and **Metrics**. The database, table, and tablet lists stay, without size, load, CPU, or top queries.
 
 To disable Performance Monitoring, click **Actions > More > Disable Performance Monitoring**.
-
-A universe registered in Online mode sends its data to an external collector. YugabyteDB Anywhere hides the **Performance** tab for that universe.
 
 ## Databases
 
 Open the universe, select **Performance**, and then select **Databases**.
 
-You can filter the view by API (to view YSQL databases or YCQL keyspaces) and time.
+You can filter the view by API (to view YSQL databases or YCQL keyspaces) and time range. Values are calculated over the selected time range (the window).
 
 A table dropped or a tablet deleted after the start time stays in the list, including after a tablet split. Set the start time after that change to see only objects that still exist.
 
@@ -47,25 +45,27 @@ You can also filter the current list by database, table, or relation name, or by
 
 Lists sort by name by default. Choose a numeric column to sort largest first.
 
+Above the list, **Total Databases** (YSQL) or **Total Keyspaces** (YCQL) counts the databases. With Advanced Observability, **Total Size** is their size on disk.
+
 | Column | Description |
 | :--- | :--- |
 | Database Name / Keyspace Name | Name of the database or keyspace. |
 | Size | Latest size on disk in the window (SST files and WAL), summed across nodes. Requires Advanced observability. |
 | # of Connections | Average active sessions in this database over the window, from [Active Session History](../../../launch-and-manage/monitor-and-alert/active-session-history-monitor/), across all wait events. Requires Advanced observability. |
-| Calls/Sec | Average calls per second for statements run in this database. Requires Advanced observability. |
+| Calls/Sec | Calls per second for all statements run in this database, over the window. Requires Advanced observability. |
 | CPU % | Share of the universe's vCPUs used by this database. This is the average number of CPU-active sessions in the database, divided by the total vCPUs across the universe's nodes. YSQL only. Requires Advanced observability. |
 
 YCQL keyspaces have no CPU share. CPU % comes from YSQL activity.
 
 ## Relations
 
-In the **Databases/Keyspaces** list, select a database or keyspace row to list its relations.
+In the **Databases** list, select a database or keyspace row to list its relations.
 
 Above the list, **Total Relations** counts tables, indexes, and materialized views. With Advanced observability, **Total Size** is their size on disk.
 
 | Column | Description |
 | :--- | :--- |
-| Name | Table, index, or materialized view name. A dropped relation is shown in gray with a **Dropped** marker. |
+| Name | Table, index, or materialized view name. A dropped relation's name is shown in gray; hover over the name to see that it was dropped. |
 | Type | **Table**, **Index**, or **Materialized View**. |
 | Schema | Schema name. YSQL only. |
 | Size | Size on disk. Requires Advanced observability. |
