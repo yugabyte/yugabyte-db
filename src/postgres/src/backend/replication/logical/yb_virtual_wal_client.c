@@ -38,6 +38,7 @@
 #include "utils/snapmgr.h"
 #include "utils/varlena.h"
 #include "utils/wait_event.h"
+#include "utils/yb_inheritscache.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
 
 static MemoryContext virtual_wal_context = NULL;
@@ -137,10 +138,12 @@ static List *unacked_transactions = NIL;
  */
 static YbcReplicationSlotHashRange *slot_hash_range = NULL;
 
-static List *YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables);
+static List *YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables,
+						  List **yb_parent_partition_table_oids);
 static List *YBCGetTablesWithRetryIfNeeded(List *publication_names,
 										   bool *yb_is_pub_all_tables,
-										   bool *skip_setting_yb_read_time);
+										   bool *skip_setting_yb_read_time,
+										   List **yb_parent_partition_table_oids);
 static void YBCRemoveTablesWithoutPrimaryKeyIfNotAllowedBySlot(List **tables);
 
 static void InitVirtualWal(List *publication_names,
@@ -361,20 +364,26 @@ YBCDestroyVirtualWal()
 }
 
 static List *
-YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables)
+YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables,
+			 List **yb_parent_partition_table_oids)
 {
 	List	   *yb_publications;
 	List	   *tables;
 
 	Assert(IsTransactionState());
 
+	*yb_parent_partition_table_oids = NIL;
+
 	if (publication_names != NIL)
 	{
+		YbPgInheritsCacheInvalidate(InvalidOid);
+
 		yb_publications =
 			YBGetPublicationsByNames(publication_names, false /* missing_ok */ );
 
 		tables = yb_pg_get_publications_tables(yb_publications, yb_is_pub_all_tables,
-											   true /* yb_expand_all_tables_pub */ );
+											   true /* yb_expand_all_tables_pub */ ,
+											   yb_parent_partition_table_oids);
 		list_free(yb_publications);
 	}
 	else
@@ -389,20 +398,21 @@ YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables)
 		*yb_is_pub_all_tables = true;
 	}
 
-
 	return tables;
 }
 
 static List *
 YBCGetTablesWithRetryIfNeeded(List *publication_names, bool *yb_is_pub_all_tables,
-							  bool *skip_setting_yb_read_time)
+							  bool *skip_setting_yb_read_time,
+							  List **yb_parent_partition_table_oids)
 {
 	List	   *tables;
 	MemoryContext caller_context = CurrentMemoryContext;
 
 	PG_TRY();
 	{
-		tables = YBCGetTables(publication_names, yb_is_pub_all_tables);
+		tables = YBCGetTables(publication_names, yb_is_pub_all_tables,
+							  yb_parent_partition_table_oids);
 	}
 	PG_CATCH();
 	{
@@ -433,7 +443,8 @@ YBCGetTablesWithRetryIfNeeded(List *publication_names, bool *yb_is_pub_all_table
 		if (skip_setting_yb_read_time)
 			*skip_setting_yb_read_time = true;
 
-		tables = YBCGetTables(publication_names, yb_is_pub_all_tables);
+		tables = YBCGetTables(publication_names, yb_is_pub_all_tables,
+							  yb_parent_partition_table_oids);
 	}
 	PG_END_TRY();
 
@@ -532,6 +543,8 @@ InitVirtualWal(List *publication_names,
 	List	   *tables;
 	Oid		   *table_oids;
 	Oid		   *yb_publication_oids;
+	List	   *yb_parent_partition_table_oids;
+	Oid		   *parent_partition_table_oids;
 	bool		yb_is_pub_all_tables = false;
 	bool		skip_setting_yb_read_time = false;
 
@@ -574,7 +587,8 @@ InitVirtualWal(List *publication_names,
 	 * should be set and we will fetch the tables in publication as of now.
 	 */
 	tables = YBCGetTablesWithRetryIfNeeded(publication_names, &yb_is_pub_all_tables,
-										   &skip_setting_yb_read_time);
+										   &skip_setting_yb_read_time,
+										   &yb_parent_partition_table_oids);
 
 	yb_publication_oids = YBGetPublicationOidsByNames(publication_names);
 	if (yb_enable_consistent_replication_from_hash_range &&
@@ -590,6 +604,7 @@ InitVirtualWal(List *publication_names,
 							 "and use a new slot.")));
 	}
 	table_oids = YBCGetTableOids(tables);
+	parent_partition_table_oids = YBCGetTableOids(yb_parent_partition_table_oids);
 
 	/*
 	 * Throw an error if the plugin being used is pgoutput and there exist a
@@ -600,7 +615,8 @@ InitVirtualWal(List *publication_names,
 	YBCInitVirtualWalForCDC(MyReplicationSlot->data.yb_stream_id, table_oids,
 							list_length(tables), slot_hash_range, MyProcPid,
 							yb_publication_oids, list_length(publication_names),
-							yb_is_pub_all_tables);
+							yb_is_pub_all_tables, parent_partition_table_oids,
+							list_length(yb_parent_partition_table_oids));
 
 	if (!MyReplicationSlot->data.yb_detect_publication_changes_implicitly &&
 		!skip_setting_yb_read_time)
@@ -615,6 +631,8 @@ InitVirtualWal(List *publication_names,
 	pfree(table_oids);
 	list_free(tables);
 	pfree(yb_publication_oids);
+	pfree(parent_partition_table_oids);
+	list_free(yb_parent_partition_table_oids);
 }
 
 MemoryContext
@@ -653,6 +671,8 @@ YBCReadRecord(List *publication_names)
 	YbVirtualWalRecord *record = NULL;
 	List	   *tables;
 	Oid		   *table_oids;
+	List	   *yb_parent_partition_table_oids;
+	Oid		   *parent_partition_table_oids;
 	bool		yb_is_pub_all_tables = false;
 
 	elog(DEBUG4, "YBCReadRecord");
@@ -729,17 +749,25 @@ YBCReadRecord(List *publication_names)
 			 * in publication as of now upon retry.
 			 */
 			tables = YBCGetTablesWithRetryIfNeeded(publication_names,
-												   &yb_is_pub_all_tables, NULL);
+												   &yb_is_pub_all_tables, NULL,
+												   &yb_parent_partition_table_oids);
 
 			table_oids = YBCGetTableOids(tables);
+			parent_partition_table_oids =
+				YBCGetTableOids(yb_parent_partition_table_oids);
+
 			YBCUpdatePublicationTableList(MyReplicationSlot->data.yb_stream_id,
-										  table_oids, list_length(tables));
+										  table_oids, list_length(tables),
+										  parent_partition_table_oids,
+										  list_length(yb_parent_partition_table_oids));
 
 			/* Refresh the replica identities. */
 			YBCRefreshReplicaIdentities(table_oids, list_length(tables));
 
 			pfree(table_oids);
 			list_free(tables);
+			pfree(parent_partition_table_oids);
+			list_free(yb_parent_partition_table_oids);
 
 			if (!is_in_txn)
 				AbortCurrentTransaction();

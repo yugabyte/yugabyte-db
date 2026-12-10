@@ -275,6 +275,8 @@ DECLARE_bool(ysql_yb_enable_consistent_replication_from_hash_range);
 
 DECLARE_bool(ysql_yb_enable_implicit_dynamic_tables_logical_replication);
 
+DECLARE_bool(ysql_yb_enable_cdc_dynamic_partition_tables);
+
 DECLARE_bool(enable_table_rewrite_for_cdcsdk_table);
 
 DECLARE_bool(ysql_yb_enable_replication_slot_transactional_ddl);
@@ -2885,7 +2887,8 @@ Result<bool> CDCServiceImpl::CheckBeforeImageActive(
     // - If the tablet is colocated, we check the replica identities of this tablet's tables which
     // are present in the stream metadata's replica identity map.
     // - If the tablet is sys catalog, we check the replica identities of only tables
-    // 'pg_publication_rel', 'pg_class', 'pg_replication_origin', 'pg_publication' and, when
+    // 'pg_publication_rel', 'pg_class', 'pg_replication_origin', 'pg_publication', 'pg_inherits'
+    // (when ysql_yb_enable_cdc_dynamic_partition_tables is enabled) and, when
     // ysql_yb_enable_replication_slot_transactional_ddl is enabled, 'pg_attribute', 'pg_namespace'
     // and 'pg_publication_rel_prpubid_index' residing in it. If before image is active for any
     // such tables then we should return true.
@@ -4974,6 +4977,9 @@ Result<std::vector<TableId>> CDCServiceImpl::GetStreamableCatalogTables(
   table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgPublicationRelOid));
   table_ids.push_back(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
   table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgPublicationOid));
+  if (FLAGS_ysql_yb_enable_cdc_dynamic_partition_tables) {
+    table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgInheritsOid));
+  }
   return table_ids;
 }
 
@@ -5647,6 +5653,8 @@ void CDCServiceImpl::InitVirtualWALForCDC(
 
   bool pub_all_tables = false;
   std::unordered_set<uint32_t> publications_list;
+  std::unordered_set<uint32_t> parent_partition_table_oids;
+  bool parent_partition_table_oids_known = false;
   if (FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) {
     for (const auto& publication : req->publication_oid()) {
       publications_list.insert(publication);
@@ -5655,6 +5663,13 @@ void CDCServiceImpl::InitVirtualWALForCDC(
     if (req->has_pub_all_tables()) {
       pub_all_tables = req->pub_all_tables();
     }
+  }
+
+  if (FLAGS_ysql_yb_enable_cdc_dynamic_partition_tables) {
+    for (const auto& parent_oid : req->parent_partition_table_oid()) {
+      parent_partition_table_oids.insert(parent_oid);
+    }
+    parent_partition_table_oids_known = req->parent_partition_table_oids_known();
   }
 
   std::unordered_map<uint32_t, uint32_t> oid_to_relfilenode;
@@ -5677,7 +5692,8 @@ void CDCServiceImpl::InitVirtualWALForCDC(
 
   Status s = virtual_wal->InitVirtualWALInternal(
       table_list, oid_to_relfilenode, hostport, GetDeadline(context, client()),
-      std::move(slot_hash_range), publications_list, pub_all_tables);
+      std::move(slot_hash_range), publications_list, pub_all_tables, parent_partition_table_oids,
+      parent_partition_table_oids_known);
   if (!s.ok()) {
     {
       std::lock_guard l(mutex_);
@@ -5982,8 +5998,20 @@ void CDCServiceImpl::UpdatePublicationTableList(
     }
   }
 
+  std::unordered_set<uint32_t> parent_partition_table_oids;
+  std::optional<bool> parent_partition_table_oids_known;
+  if (FLAGS_ysql_yb_enable_cdc_dynamic_partition_tables) {
+    for (const auto& parent_oid : req->parent_partition_table_oid()) {
+      parent_partition_table_oids.insert(parent_oid);
+    }
+    if (req->has_parent_partition_table_oids_known()) {
+      parent_partition_table_oids_known = req->parent_partition_table_oids_known();
+    }
+  }
+
   Status s = virtual_wal->UpdatePublicationTableListInternal(
-      new_table_list, new_oid_to_relfilenode, hostport, GetDeadline(context, client()));
+      new_table_list, new_oid_to_relfilenode, hostport, GetDeadline(context, client()),
+      parent_partition_table_oids, parent_partition_table_oids_known);
   if (!s.ok()) {
     std::string error_msg =
         Format("UpdatePublicationTableList failed for stream_id: $0", stream_id);

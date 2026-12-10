@@ -1074,7 +1074,9 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
   public void setFlagsForDynamicTablesTest(Map<String, String> tserverFlags,
       Map<String, String> masterFlags, Boolean usePubRefresh, Boolean streamTablesWithoutPrimaryKey)
       throws Exception {
-    tserverFlags.put("allowed_preview_flags_csv", "enable_table_rewrite_for_cdcsdk_table");
+    tserverFlags.put("allowed_preview_flags_csv",
+        "enable_table_rewrite_for_cdcsdk_table,ysql_yb_enable_cdc_dynamic_partition_tables");
+    tserverFlags.put("ysql_yb_enable_cdc_dynamic_partition_tables", "true");
     tserverFlags.put(
         "ysql_yb_enable_implicit_dynamic_tables_logical_replication",
         "" + !usePubRefresh);
@@ -1084,7 +1086,9 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     tserverFlags.put(
         "enable_table_rewrite_for_cdcsdk_table", "true");
 
-    masterFlags.put("allowed_preview_flags_csv", "enable_table_rewrite_for_cdcsdk_table");
+    masterFlags.put("allowed_preview_flags_csv",
+        "enable_table_rewrite_for_cdcsdk_table,ysql_yb_enable_cdc_dynamic_partition_tables");
+    masterFlags.put("ysql_yb_enable_cdc_dynamic_partition_tables", "true");
     masterFlags.put(
         "ysql_yb_enable_implicit_dynamic_tables_logical_replication",
         "" + !usePubRefresh);
@@ -8772,5 +8776,498 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     assertTrue(receiveMessage(stream, 4).contains(PgOutputInsertMessage.Create("2")));
     stream.close();
     conn.close();
+  }
+
+  @Test
+  public void testPartitionedTableStreaming() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE partitioned_table (a int primary key, b text) "
+          + "PARTITION BY RANGE (a)");
+      stmt.execute("CREATE TABLE part1 PARTITION OF partitioned_table "
+          + "FOR VALUES FROM (1) TO (100)");
+      stmt.execute("CREATE TABLE part2 PARTITION OF partitioned_table "
+          + "FOR VALUES FROM (100) TO (200)");
+      stmt.execute("CREATE PUBLICATION pub_partitioned FOR TABLE partitioned_table");
+      // Created up front: creating tables right after the first slot is dropped races with the
+      // master's async stream cleanup and trips a DCHECK in debug builds.
+      stmt.execute("CREATE TABLE pt_one_leaf (a int primary key, b text) "
+          + "PARTITION BY RANGE (a)");
+      stmt.execute("CREATE TABLE pt_one_leaf_p1 PARTITION OF pt_one_leaf "
+          + "FOR VALUES FROM (1) TO (100)");
+      stmt.execute("CREATE TABLE pt_one_leaf_p2 PARTITION OF pt_one_leaf "
+          + "FOR VALUES FROM (100) TO (200)");
+      stmt.execute("CREATE PUBLICATION pub_one_leaf FOR TABLE pt_one_leaf_p1");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_partition_slot", YB_OUTPUT_PLUGIN_NAME);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO partitioned_table VALUES (1, 'row_in_part1')");
+      stmt.execute("INSERT INTO partitioned_table VALUES (100, 'row_in_part2')");
+    }
+
+    PGReplicationStream stream = openStream(conn, "test_partition_slot", "pub_partitioned", 0);
+
+    List<PgOutputMessage> streamed = receiveThroughInsert(stream, "100", "row_in_part2");
+    assertTrue(containsInsert(streamed, "1", "row_in_part1"));
+    stream.close();
+    replConnection.dropReplicationSlot("test_partition_slot");
+    conn.close();
+
+    Connection leafConn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection leafRepl =
+        leafConn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(leafRepl, "test_one_leaf_slot", YB_OUTPUT_PLUGIN_NAME);
+
+    PGReplicationStream leafStream = openStream(leafConn, "test_one_leaf_slot", "pub_one_leaf", 0);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO pt_one_leaf_p1 VALUES (1, 'published_leaf')");
+    }
+    receiveThroughInsert(leafStream, "1", "published_leaf");
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO pt_one_leaf_p2 VALUES (100, 'unpublished_sibling')");
+      stmt.execute("INSERT INTO pt_one_leaf_p1 VALUES (2, 'marker')");
+    }
+    List<PgOutputMessage> leafOnly = receiveThroughInsert(leafStream, "2", "marker");
+    assertFalse(containsInsert(leafOnly, "100", "unpublished_sibling"));
+
+    leafStream.close();
+    leafRepl.dropReplicationSlot("test_one_leaf_slot");
+    leafConn.close();
+  }
+
+  @Test
+  public void testPartitionedTableAttachPartition() throws Exception {
+    setFlagsForDynamicTablesTest(super.getTServerFlags(), super.getMasterFlags(),
+        false /* usePubRefresh */, false /* streamTablesWithoutPrimaryKey */);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE pt_attach (a int primary key, b text) "
+          + "PARTITION BY RANGE (a)");
+      stmt.execute("CREATE TABLE pt_attach_p1 PARTITION OF pt_attach "
+          + "FOR VALUES FROM (1) TO (100)");
+      stmt.execute("CREATE PUBLICATION pub_attach FOR TABLE pt_attach");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_attach_slot", YB_OUTPUT_PLUGIN_NAME);
+
+    PGReplicationStream stream = openStream(conn, "test_attach_slot", "pub_attach", 0);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO pt_attach VALUES (1, 'before_attach')");
+    }
+    List<PgOutputMessage> streamed =
+        new ArrayList<>(receiveThroughInsert(stream, "1", "before_attach"));
+    assertEquals(relationMessage("pt_attach_p1", 'c'),
+        relationForInsert(streamed, "1", "before_attach"));
+    assertFalse(containsRelation(streamed, "pt_attach"));
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE pt_attach_p2 (a int primary key, b text)");
+      stmt.execute("ALTER TABLE pt_attach ATTACH PARTITION pt_attach_p2 "
+          + "FOR VALUES FROM (100) TO (200)");
+      stmt.execute("INSERT INTO pt_attach VALUES (100, 'after_attach')");
+    }
+    streamed.addAll(receiveThroughInsert(stream, "100", "after_attach"));
+    assertEquals(relationMessage("pt_attach_p2", 'c'),
+        relationForInsert(streamed, "100", "after_attach"));
+    assertFalse(containsRelation(streamed, "pt_attach"));
+
+    stream.close();
+    replConnection.dropReplicationSlot("test_attach_slot");
+    conn.close();
+  }
+
+  @Test
+  public void testPartitionedTableDetachPartition() throws Exception {
+    setFlagsForDynamicTablesTest(super.getTServerFlags(), super.getMasterFlags(),
+        false /* usePubRefresh */, false /* streamTablesWithoutPrimaryKey */);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE pt_detach (a int primary key, b text) "
+          + "PARTITION BY RANGE (a)");
+      stmt.execute("CREATE TABLE pt_detach_p1 PARTITION OF pt_detach "
+          + "FOR VALUES FROM (1) TO (100)");
+      stmt.execute("CREATE TABLE pt_detach_p2 PARTITION OF pt_detach "
+          + "FOR VALUES FROM (100) TO (200)");
+      stmt.execute("CREATE PUBLICATION pub_detach FOR TABLE pt_detach");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_detach_slot", YB_OUTPUT_PLUGIN_NAME);
+
+    PGReplicationStream stream = openStream(conn, "test_detach_slot", "pub_detach", 0);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO pt_detach VALUES (1, 'part1_row')");
+      stmt.execute("INSERT INTO pt_detach VALUES (100, 'part2_row')");
+    }
+    List<PgOutputMessage> beforeDetach = receiveThroughInsert(stream, "100", "part2_row");
+    assertTrue(containsInsert(beforeDetach, "1", "part1_row"));
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("ALTER TABLE pt_detach DETACH PARTITION pt_detach_p2");
+      stmt.execute("INSERT INTO pt_detach_p2 VALUES (150, 'detached_row')");
+      stmt.execute("INSERT INTO pt_detach VALUES (2, 'after_detach')");
+    }
+
+    // detached_row is inserted first. If the detached partition were still polled, that insert
+    // would appear in this window, ahead of after_detach.
+    List<PgOutputMessage> afterDetach = receiveThroughInsert(stream, "2", "after_detach");
+    assertFalse(containsInsert(afterDetach, "150", "detached_row"));
+    assertFalse(containsRelation(afterDetach, "pt_detach_p2"));
+    stream.close();
+    replConnection.dropReplicationSlot("test_detach_slot");
+    conn.close();
+  }
+
+  @Test
+  public void testPartitionedTableNestedAttachPartition() throws Exception {
+    setFlagsForDynamicTablesTest(super.getTServerFlags(), super.getMasterFlags(),
+        false /* usePubRefresh */, false /* streamTablesWithoutPrimaryKey */);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE pt_nest (y int, a int, b text, PRIMARY KEY (y, a)) "
+          + "PARTITION BY RANGE (y)");
+      stmt.execute("CREATE TABLE pt_nest_y PARTITION OF pt_nest "
+          + "FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (a)");
+      stmt.execute("CREATE TABLE pt_nest_y_p1 PARTITION OF pt_nest_y "
+          + "FOR VALUES FROM (1) TO (100)");
+      stmt.execute("CREATE PUBLICATION pub_nest FOR TABLE pt_nest");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_nest_slot", YB_OUTPUT_PLUGIN_NAME);
+
+    PGReplicationStream stream = openStream(conn, "test_nest_slot", "pub_nest", 0);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO pt_nest VALUES (1, 1, 'before_nested_attach')");
+    }
+    receiveThroughInsert(stream, "1", "1", "before_nested_attach");
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE pt_nest_y_p2 (y int, a int, b text, PRIMARY KEY (y, a))");
+      stmt.execute("ALTER TABLE pt_nest_y ATTACH PARTITION pt_nest_y_p2 "
+          + "FOR VALUES FROM (100) TO (200)");
+      stmt.execute("INSERT INTO pt_nest VALUES (1, 100, 'after_nested_attach')");
+    }
+    receiveThroughInsert(stream, "1", "100", "after_nested_attach");
+
+    stream.close();
+    replConnection.dropReplicationSlot("test_nest_slot");
+    conn.close();
+  }
+
+  @Test
+  public void testPartitionedTableNestedDetachMidLevelParent() throws Exception {
+    setFlagsForDynamicTablesTest(super.getTServerFlags(), super.getMasterFlags(),
+        false /* usePubRefresh */, false /* streamTablesWithoutPrimaryKey */);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE pt_ndet (y int, a int, b text, PRIMARY KEY (y, a)) "
+          + "PARTITION BY RANGE (y)");
+      stmt.execute("CREATE TABLE pt_ndet_y0 PARTITION OF pt_ndet "
+          + "FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (a)");
+      stmt.execute("CREATE TABLE pt_ndet_y0_p1 PARTITION OF pt_ndet_y0 "
+          + "FOR VALUES FROM (1) TO (200)");
+      stmt.execute("CREATE TABLE pt_ndet_y10 PARTITION OF pt_ndet "
+          + "FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (a)");
+      stmt.execute("CREATE TABLE pt_ndet_y10_p1 PARTITION OF pt_ndet_y10 "
+          + "FOR VALUES FROM (1) TO (200)");
+      stmt.execute("CREATE PUBLICATION pub_ndet FOR TABLE pt_ndet");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_ndet_slot", YB_OUTPUT_PLUGIN_NAME);
+
+    PGReplicationStream stream = openStream(conn, "test_ndet_slot", "pub_ndet", 0);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO pt_ndet VALUES (1, 1, 'in_y0')");
+      stmt.execute("INSERT INTO pt_ndet VALUES (11, 1, 'in_y10')");
+    }
+    List<PgOutputMessage> beforeDetach = receiveThroughInsert(stream, "11", "1", "in_y10");
+    assertTrue(containsInsert(beforeDetach, "1", "1", "in_y0"));
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("ALTER TABLE pt_ndet DETACH PARTITION pt_ndet_y0");
+      stmt.execute("INSERT INTO pt_ndet_y0 VALUES (1, 2, 'detached_subtree')");
+      stmt.execute("INSERT INTO pt_ndet VALUES (11, 2, 'still_attached')");
+    }
+
+    // detached_subtree is inserted first. If the detached mid-level parent were still polled, that
+    // insert would appear in this window, ahead of still_attached.
+    List<PgOutputMessage> afterDetach = receiveThroughInsert(
+        stream, "11", "2", "still_attached");
+    assertFalse(containsInsert(afterDetach, "1", "2", "detached_subtree"));
+    assertFalse(containsRelation(afterDetach, "pt_ndet_y0_p1"));
+
+    stream.close();
+    replConnection.dropReplicationSlot("test_ndet_slot");
+    conn.close();
+  }
+
+  @Test
+  public void testPartitionedTablePublishViaPartitionRootAttach() throws Exception {
+    testPublishViaPartitionRootAttach(YB_OUTPUT_PLUGIN_NAME);
+  }
+
+  @Test
+  public void testPartitionedTablePublishViaPartitionRootAttachPgoutput() throws Exception {
+    testPublishViaPartitionRootAttach(PG_OUTPUT_PLUGIN_NAME);
+  }
+
+  private void testPublishViaPartitionRootAttach(String pluginName) throws Exception {
+    setFlagsForDynamicTablesTest(super.getTServerFlags(), super.getMasterFlags(),
+        false /* usePubRefresh */, false /* streamTablesWithoutPrimaryKey */);
+
+    // pgoutput does not support replica identity CHANGE, the YB default.
+    boolean usePgoutput = pluginName.equals(PG_OUTPUT_PLUGIN_NAME);
+    char replicaIdentity = usePgoutput ? 'd' : 'c';
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE pt_via (a int primary key, b text) "
+          + "PARTITION BY RANGE (a)");
+      stmt.execute("CREATE TABLE pt_via_p1 PARTITION OF pt_via "
+          + "FOR VALUES FROM (1) TO (100)");
+      if (usePgoutput) {
+        stmt.execute("ALTER TABLE pt_via REPLICA IDENTITY DEFAULT");
+        stmt.execute("ALTER TABLE pt_via_p1 REPLICA IDENTITY DEFAULT");
+      }
+      stmt.execute("CREATE PUBLICATION pub_via FOR TABLE pt_via "
+          + "WITH (publish_via_partition_root = true)");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_via_slot", pluginName);
+
+    PGReplicationStream stream = openStream(conn, "test_via_slot", "pub_via", 0);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO pt_via VALUES (1, 'before_via_attach')");
+    }
+    List<PgOutputMessage> streamed =
+        new ArrayList<>(receiveThroughInsert(stream, "1", "before_via_attach"));
+    assertEquals(relationMessage("pt_via", replicaIdentity),
+        relationForInsert(streamed, "1", "before_via_attach"));
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE pt_via_p2 (a int primary key, b text)");
+      if (usePgoutput) {
+        stmt.execute("ALTER TABLE pt_via_p2 REPLICA IDENTITY DEFAULT");
+      }
+      stmt.execute("ALTER TABLE pt_via ATTACH PARTITION pt_via_p2 "
+          + "FOR VALUES FROM (100) TO (200)");
+      stmt.execute("INSERT INTO pt_via VALUES (100, 'after_via_attach')");
+    }
+    streamed.addAll(receiveThroughInsert(stream, "100", "after_via_attach"));
+    assertEquals(relationMessage("pt_via", replicaIdentity),
+        relationForInsert(streamed, "100", "after_via_attach"));
+
+    stream.close();
+    replConnection.dropReplicationSlot("test_via_slot");
+    conn.close();
+  }
+
+  // On a colocated tablet VWAL ships rows of unpublished tables too, so the walsender caches the
+  // standalone table as unpublished before it is attached.
+  @Test
+  public void testPartitionedTableAttachPartitionColocated() throws Exception {
+    setFlagsForDynamicTablesTest(super.getTServerFlags(), super.getMasterFlags(),
+        false /* usePubRefresh */, false /* streamTablesWithoutPrimaryKey */);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.executeUpdate("DROP DATABASE IF EXISTS col_db");
+      stmt.executeUpdate("CREATE DATABASE col_db WITH colocation = true");
+    }
+
+    Connection colConn = getConnectionBuilder().withDatabase("col_db").connect();
+    try (Statement stmt = colConn.createStatement()) {
+      stmt.execute("CREATE TABLE pt_col (a int primary key, b text) PARTITION BY RANGE (a)");
+      stmt.execute("CREATE TABLE pt_col_p1 PARTITION OF pt_col FOR VALUES FROM (1) TO (100)");
+      stmt.execute("CREATE TABLE pt_col_p2 (a int primary key, b text)");
+      stmt.execute("CREATE PUBLICATION pub_col FOR TABLE pt_col");
+    }
+
+    Connection replConn =
+        getConnectionBuilder().withDatabase("col_db").withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection =
+        replConn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_attach_col_slot", YB_OUTPUT_PLUGIN_NAME);
+
+    PGReplicationStream stream = openStream(replConn, "test_attach_col_slot", "pub_col", 0);
+
+    try (Statement stmt = colConn.createStatement()) {
+      stmt.execute("BEGIN");
+      stmt.execute("INSERT INTO pt_col_p2 VALUES (100, 'standalone')");
+      stmt.execute("INSERT INTO pt_col VALUES (1, 'before_attach')");
+      stmt.execute("COMMIT");
+    }
+    List<PgOutputMessage> streamed =
+        new ArrayList<>(receiveThroughInsert(stream, "1", "before_attach"));
+    assertFalse(containsInsert(streamed, "100", "standalone"));
+
+    try (Statement stmt = colConn.createStatement()) {
+      stmt.execute("ALTER TABLE pt_col ATTACH PARTITION pt_col_p2 "
+          + "FOR VALUES FROM (100) TO (200)");
+      stmt.execute("INSERT INTO pt_col VALUES (101, 'after_attach')");
+      stmt.execute("INSERT INTO pt_col VALUES (2, 'marker')");
+    }
+    streamed.addAll(receiveThroughInsert(stream, "2", "marker"));
+    assertEquals(relationMessage("pt_col_p2", 'c'),
+        relationForInsert(streamed, "101", "after_attach"));
+    assertEquals(relationMessage("pt_col_p1", 'c'), relationForInsert(streamed, "2", "marker"));
+
+    stream.close();
+    replConnection.dropReplicationSlot("test_attach_col_slot");
+    replConn.close();
+    colConn.close();
+  }
+
+  // pub_md_root publishes p1 as the root; pub_md_leaf also lists p1. After DETACH, p1 is published
+  // only through pub_md_leaf and must go out under its own name.
+  @Test
+  public void testPartitionedTableDetachPartitionMultiplePublications() throws Exception {
+    setFlagsForDynamicTablesTest(super.getTServerFlags(), super.getMasterFlags(),
+        false /* usePubRefresh */, false /* streamTablesWithoutPrimaryKey */);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE pt_md (a int primary key, b text) PARTITION BY RANGE (a)");
+      stmt.execute("CREATE TABLE pt_md_p1 PARTITION OF pt_md FOR VALUES FROM (1) TO (100)");
+      stmt.execute("CREATE TABLE pt_md_p2 PARTITION OF pt_md FOR VALUES FROM (100) TO (200)");
+      stmt.execute("CREATE PUBLICATION pub_md_root FOR TABLE pt_md "
+          + "WITH (publish_via_partition_root = true)");
+      stmt.execute("CREATE PUBLICATION pub_md_leaf FOR TABLE pt_md_p1");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_md_slot", YB_OUTPUT_PLUGIN_NAME);
+
+    PGReplicationStream stream = openStream(conn, "test_md_slot", "pub_md_root,pub_md_leaf", 0);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO pt_md VALUES (1, 'before_detach')");
+    }
+    List<PgOutputMessage> streamed =
+        new ArrayList<>(receiveThroughInsert(stream, "1", "before_detach"));
+    assertEquals(relationMessage("pt_md", 'c'), relationForInsert(streamed, "1", "before_detach"));
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("ALTER TABLE pt_md DETACH PARTITION pt_md_p1");
+      stmt.execute("INSERT INTO pt_md_p1 VALUES (2, 'after_detach')");
+    }
+    streamed.addAll(receiveThroughInsert(stream, "2", "after_detach"));
+    assertEquals(relationMessage("pt_md_p1", 'c'),
+        relationForInsert(streamed, "2", "after_detach"));
+
+    stream.close();
+    replConnection.dropReplicationSlot("test_md_slot");
+    conn.close();
+  }
+
+  private static boolean containsInsert(List<PgOutputMessage> messages, String... columns) {
+    return messages.contains(PgOutputInsertMessage.Create(columns));
+  }
+
+  private static boolean containsRelation(List<PgOutputMessage> messages, String name) {
+    for (PgOutputMessage message : messages) {
+      if (message instanceof PgOutputRelationMessage
+          && name.equals(((PgOutputRelationMessage) message).name)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static PgOutputRelationMessage relationMessage(String name, char replicaIdentity) {
+    return PgOutputRelationMessage.CreateForComparison("public", name, replicaIdentity,
+        Arrays.asList(PgOutputRelationMessageColumn.CreateForComparison("a", 23),
+            PgOutputRelationMessageColumn.CreateForComparison("b", 25)));
+  }
+
+  /**
+   * The RELATION an INSERT belongs to, resolved by relation OID as pgoutput consumers do. Scans in
+   * stream order, so pass every message received on the stream so far: pgoutput sends a RELATION
+   * only once per relation until its cache entry is invalidated, and under
+   * publish_via_partition_root it also sends the leaf's RELATION, which the INSERT does not use.
+   */
+  private static PgOutputRelationMessage relationForInsert(
+      List<PgOutputMessage> messages, String... columns) {
+    PgOutputInsertMessage expected = PgOutputInsertMessage.Create(columns);
+    Map<Integer, PgOutputRelationMessage> relationsByOid = new HashMap<>();
+    for (PgOutputMessage message : messages) {
+      if (message instanceof PgOutputRelationMessage) {
+        PgOutputRelationMessage relation = (PgOutputRelationMessage) message;
+        relationsByOid.put(relation.oid, relation);
+      } else if (message.equals(expected)) {
+        PgOutputRelationMessage relation =
+            relationsByOid.get(((PgOutputInsertMessage) message).oid);
+        assertNotNull("No RELATION received for " + message, relation);
+        return relation;
+      }
+    }
+    fail("INSERT not received: " + expected);
+    return null;
+  }
+
+  private static final long REPLICATION_READ_TIMEOUT_MS = 60_000;
+
+  /**
+   * Non-blocking poll so a missing inherit refresh fails the test instead of hanging
+   * {@code stream.read()}.
+   */
+  private PgOutputMessage readNextReplicationMessage(
+      PGReplicationStream stream, long deadlineMs, List<PgOutputMessage> soFar, String waitFor)
+      throws Exception {
+    while (System.currentTimeMillis() < deadlineMs) {
+      ByteBuffer buf = stream.readPending();
+      if (buf != null) {
+        PgOutputMessage message = PgOutputMessageDecoder.DecodeBytes(buf);
+        LOG.info("Row = {}", message);
+        return message;
+      }
+      Thread.sleep(50);
+    }
+    fail("Timed out waiting for " + waitFor + "; got " + soFar);
+    return null;
+  }
+
+  /**
+   * Read until the insert with {@code columns} is seen, then drain anything already queued.
+   * Inserts committed before that row are included, so a leaked earlier row fails the caller's
+   * assertions instead of being dropped by stopping at the first insert.
+   */
+  private List<PgOutputMessage> receiveThroughInsert(PGReplicationStream stream, String... columns)
+      throws Exception {
+    List<PgOutputMessage> result = new ArrayList<>();
+    PgOutputInsertMessage expected = PgOutputInsertMessage.Create(columns);
+    long deadlineMs = System.currentTimeMillis() + REPLICATION_READ_TIMEOUT_MS;
+    while (true) {
+      PgOutputMessage message = readNextReplicationMessage(
+          stream, deadlineMs, result, "INSERT " + expected);
+      result.add(message);
+      if (message.equals(expected)) {
+        break;
+      }
+    }
+    ByteBuffer pending;
+    while ((pending = stream.readPending()) != null) {
+      PgOutputMessage message = PgOutputMessageDecoder.DecodeBytes(pending);
+      result.add(message);
+      LOG.info("Row = {}", message);
+    }
+    return result;
   }
 }

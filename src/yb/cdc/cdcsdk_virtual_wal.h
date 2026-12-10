@@ -57,7 +57,9 @@ class CDCSDKVirtualWAL {
       std::unordered_set<TableId> table_list,
       const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode, const HostPort hostport,
       const CoarseTimePoint deadline, std::unique_ptr<ReplicationSlotHashRange> slot_hash_range,
-      const std::unordered_set<uint32_t>& publications_list, bool pub_all_tables);
+      const std::unordered_set<uint32_t>& publications_list, bool pub_all_tables,
+      const std::unordered_set<uint32_t>& parent_partition_table_oids,
+      bool parent_partition_table_oids_known);
 
   Status GetConsistentChangesInternal(
       GetConsistentChangesResponsePB* resp, const HostPort hostport,
@@ -71,7 +73,9 @@ class CDCSDKVirtualWAL {
   Status UpdatePublicationTableListInternal(
       const std::unordered_set<TableId>& new_tables,
       const std::unordered_map<uint32_t, uint32_t>& new_oid_to_relfilenode, const HostPort hostport,
-      const CoarseTimePoint deadline);
+      const CoarseTimePoint deadline,
+      const std::unordered_set<uint32_t>& parent_partition_table_oids,
+      std::optional<bool> parent_partition_table_oids_known);
 
   xrepl::StreamId GetStreamId();
 
@@ -137,7 +141,17 @@ class CDCSDKVirtualWAL {
 
   Status GetTabletListAndCheckpoint(
       const TableId table_id, const HostPort hostport, const CoarseTimePoint deadline,
-      const TabletId& parent_tablet_id = "");
+      const TabletId& parent_tablet_id = "", uint64_t min_safe_hybrid_time = 0);
+
+  void EraseTabletPollingState(const TabletId& tablet_id);
+
+  // True if the tablet is parked for drop and has nothing left at or before its cutoff, including
+  // the unfetched rest of a transaction it is partway through.
+  bool IsPendingDropDrained(const TabletId& tablet_id) const;
+
+  // True if commit_time falls in a window during which the tablet's tables were out of the
+  // publication. Drops windows the tablet has moved past.
+  bool SkipRecordInUnpublishedWindow(const TabletId& tablet_id, uint64_t commit_time);
 
   Status UpdateTabletMapsOnSplit(
       const TabletId& parent_tablet_id,
@@ -236,6 +250,10 @@ class CDCSDKVirtualWAL {
     kTableRewritten,
     kTableDropped,
     kReplicationOriginChanged,
+    // A pg_inherits row added or removed under a published partitioned table: ATTACH / DETACH /
+    // CREATE TABLE ... PARTITION OF. Takes the explicit-ALTER path so the walsender resets its
+    // per-relation publish caches.
+    kPartitionHierarchyChanged,
   };
 
   PubRefreshTrigger DeterminePubRefreshFromMasterRecord(const RecordInfo& record_info);
@@ -277,6 +295,14 @@ class CDCSDKVirtualWAL {
   std::string log_prefix_;
 
   std::unordered_set<TableId> publication_table_list_;
+
+  // Removed tablet -> removal HT. Polled only to finish a transaction at the removal HT; records up
+  // to it still ship, later ones stay queued in case the table is re-added.
+  std::unordered_map<TabletId, uint64_t> tablets_pending_drop_from_poll_;
+
+  // Re-added tablet -> (removal HT, re-add HT - 1] windows whose records are skipped.
+  std::unordered_map<TabletId, std::vector<std::pair<uint64_t, uint64_t>>>
+      tablet_unpublished_windows_;
 
   // The primary requirement of this map is to efficiently retrieve the table_id of a tablet
   // whenever we plan to call GetTabletListToPoll on a tablet to get children tablets when it is
@@ -416,6 +442,24 @@ class CDCSDKVirtualWAL {
 
   // The table ID of pg_publication catalog table for the database on which virtual WAL is polling.
   TableId pg_publication_table_id_;
+
+  // The table ID of pg_inherits catalog table for the database on which virtual WAL is polling.
+  // Used to detect partition attach/detach operations.
+  TableId pg_inherits_table_id_;
+
+  // OIDs of partitioned (parent) tables in the publication. Passed from walsender during InitVWAL.
+  // Used to filter pg_inherits changes so that only ATTACH/DETACH of partitions belonging to
+  // published partitioned tables trigger a publication refresh.
+  std::unordered_set<uint32_t> parent_partition_table_oids_;
+
+  // True when parent_partition_table_oids_ was populated by a walsender that knows the field
+  // (even if empty).
+  bool parent_partition_table_oids_known_ = false;
+
+  // True when this stream polls pg_inherits: created with the dynamic partition tables flag on,
+  // implicit refresh, not FOR ALL TABLES. Gates the refresh-time start point and parking of
+  // removed tablets, so other streams keep their previous behavior.
+  bool poll_pg_inherits_ = false;
 
   // The PG database OID for the namespace on which this virtual WAL is polling.
   uint32_t pg_database_oid_ = 0;
