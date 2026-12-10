@@ -1,0 +1,19 @@
+title: CloudFirewallTagList
+description: |
+  CloudFirewallTagList
+
+  The distinct target tags of the firewall rules of a GCP network. Part of CloudFirewallTagListResp.
+type: object
+properties:
+  tags:
+    description: 'Target tags, sorted'
+    type: array
+    items:
+      type: string
+    readOnly: true
+  truncated:
+    description: True when there are more tags than the 1000 returned
+    type: boolean
+    readOnly: true
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview

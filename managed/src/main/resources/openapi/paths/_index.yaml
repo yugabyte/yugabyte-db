@@ -686,6 +686,325 @@
     x-yba-api-idempotent: true
     x-yba-api-since: 2026.2.0.0
     x-yba-api-visibility: preview
+'/customers/{cUUID}/cloud-resources/{cloud}/networks':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: cloud
+      in: path
+      description: 'Cloud to query with the identity of the YBA host: aws, gcp or azu'
+      schema:
+        type: string
+        enum:
+          - aws
+          - gcp
+          - azu
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: listCloudNetworks
+    summary: List cloud networks
+    description: 'Lists the AWS VPCs, GCP networks or Azure VNets that the identity of the YBA host (IAM role, service account or managed identity) can read. Read-only. Returns at most 1000 items; truncated is true when there are more.'
+    tags:
+      - Cloud Resources
+    parameters:
+      - name: region
+        in: query
+        description: 'Cloud region. Required for AWS. GCP: only networks with a subnet in the region. Azure: only VNets in the region.'
+        schema:
+          type: string
+        required: false
+      - name: project
+        in: query
+        description: 'GCP only: project to query, for example the host project of a Shared VPC. Defaults to the project of the YBA host.'
+        schema:
+          type: string
+        required: false
+      - name: subscription_id
+        in: query
+        description: 'Azure only: subscription to query. Defaults to the subscription of the YBA host.'
+        schema:
+          type: string
+        required: false
+      - name: resource_group
+        in: query
+        description: 'Azure only: resource group of the VNet and the NSGs. Without it, the whole subscription is searched.'
+        schema:
+          type: string
+        required: false
+    responses:
+      '200':
+        $ref: "../components/responses/CloudNetworkListResp.yaml"
+      '400':
+        description: 'Invalid request: a required query parameter is missing, a parameter does not apply to the cloud, or the lookup is not supported for the cloud'
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no read permission on the customer'
+      '500':
+        description: Server error
+      '502':
+        description: 'The cloud API refused or failed the lookup, for example because the YBA host identity has no read permission or no identity is available'
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/cloud-resources/{cloud}/networks/{networkId}/subnets':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: cloud
+      in: path
+      description: 'Cloud to query with the identity of the YBA host: aws, gcp or azu'
+      schema:
+        type: string
+        enum:
+          - aws
+          - gcp
+          - azu
+      explode: false
+      style: simple
+      required: true
+    - name: networkId
+      in: path
+      description: 'AWS VPC ID, GCP network name or Azure VNet name'
+      schema:
+        type: string
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: listCloudSubnets
+    summary: List the subnets of a cloud network
+    description: 'Lists the subnets of an AWS VPC, GCP network or Azure VNet, with the identity of the YBA host. Read-only. Returns at most 1000 items; truncated is true when there are more.'
+    tags:
+      - Cloud Resources
+    parameters:
+      - name: region
+        in: query
+        description: 'Cloud region. Required for AWS. GCP and Azure: only subnets in the region.'
+        schema:
+          type: string
+        required: false
+      - name: project
+        in: query
+        description: 'GCP only: project to query, for example the host project of a Shared VPC. Defaults to the project of the YBA host.'
+        schema:
+          type: string
+        required: false
+      - name: subscription_id
+        in: query
+        description: 'Azure only: subscription to query. Defaults to the subscription of the YBA host.'
+        schema:
+          type: string
+        required: false
+      - name: resource_group
+        in: query
+        description: 'Azure only: resource group of the VNet and the NSGs. Without it, the whole subscription is searched.'
+        schema:
+          type: string
+        required: false
+    responses:
+      '200':
+        $ref: "../components/responses/CloudSubnetListResp.yaml"
+      '400':
+        description: 'Invalid request: a required query parameter is missing, a parameter does not apply to the cloud, or the lookup is not supported for the cloud'
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no read permission on the customer'
+      '404':
+        description: 'The network does not exist, or the YBA host identity cannot see it'
+      '500':
+        description: Server error
+      '502':
+        description: 'The cloud API refused or failed the lookup, for example because the YBA host identity has no read permission or no identity is available'
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/cloud-resources/{cloud}/networks/{networkId}/security-groups':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: cloud
+      in: path
+      description: 'Cloud to query with the identity of the YBA host: aws or azu'
+      schema:
+        type: string
+        enum:
+          - aws
+          - azu
+      explode: false
+      style: simple
+      required: true
+    - name: networkId
+      in: path
+      description: 'AWS VPC ID, GCP network name or Azure VNet name'
+      schema:
+        type: string
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: listCloudSecurityGroups
+    summary: List security groups or NSGs for a cloud network
+    description: 'Lists the AWS security groups of a VPC, or the Azure NSGs in the region of a VNet, with the identity of the YBA host. Read-only. GCP has no security groups: use firewall-tags. Returns at most 1000 items; truncated is true when there are more.'
+    tags:
+      - Cloud Resources
+    parameters:
+      - name: region
+        in: query
+        description: 'Cloud region. Required for AWS. Azure: only NSGs in the region. Defaults to the VNet''s region on Azure.'
+        schema:
+          type: string
+        required: false
+      - name: subscription_id
+        in: query
+        description: 'Azure only: subscription to query. Defaults to the subscription of the YBA host.'
+        schema:
+          type: string
+        required: false
+      - name: resource_group
+        in: query
+        description: 'Azure only: resource group of the VNet and the NSGs. Without it, the whole subscription is searched.'
+        schema:
+          type: string
+        required: false
+    responses:
+      '200':
+        $ref: "../components/responses/CloudSecurityGroupListResp.yaml"
+      '400':
+        description: 'Invalid request: a required query parameter is missing, a parameter does not apply to the cloud, or the lookup is not supported for the cloud'
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no read permission on the customer'
+      '404':
+        description: 'The network does not exist, or the YBA host identity cannot see it'
+      '500':
+        description: Server error
+      '502':
+        description: 'The cloud API refused or failed the lookup, for example because the YBA host identity has no read permission or no identity is available'
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/cloud-resources/{cloud}/networks/{networkId}/firewall-tags':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: cloud
+      in: path
+      description: Cloud to query with the identity of the YBA host. Only gcp.
+      schema:
+        type: string
+        enum:
+          - gcp
+      explode: false
+      style: simple
+      required: true
+    - name: networkId
+      in: path
+      description: 'AWS VPC ID, GCP network name or Azure VNet name'
+      schema:
+        type: string
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: listCloudFirewallTags
+    summary: List the firewall target tags of a GCP network
+    description: 'Lists the target tags of the firewall rules of a GCP network, with the identity of the YBA host. Read-only. Returns at most 1000 tags; truncated is true when there are more.'
+    tags:
+      - Cloud Resources
+    parameters:
+      - name: project
+        in: query
+        description: 'GCP only: project to query, for example the host project of a Shared VPC. Defaults to the project of the YBA host.'
+        schema:
+          type: string
+        required: false
+    responses:
+      '200':
+        $ref: "../components/responses/CloudFirewallTagListResp.yaml"
+      '400':
+        description: 'Invalid request: a required query parameter is missing, a parameter does not apply to the cloud, or the lookup is not supported for the cloud'
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no read permission on the customer'
+      '404':
+        description: 'The network does not exist, or the YBA host identity cannot see it'
+      '500':
+        description: Server error
+      '502':
+        description: 'The cloud API refused or failed the lookup, for example because the YBA host identity has no read permission or no identity is available'
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
 '/customers/{cUUID}/auto-yba-backups':
   parameters:
     - name: cUUID

@@ -57,6 +57,7 @@ import com.google.api.services.compute.model.ReservationList;
 import com.google.api.services.compute.model.ReservationsScopedList;
 import com.google.api.services.compute.model.SubnetworkList;
 import com.google.api.services.compute.model.TCPHealthCheck;
+import com.google.auth.http.HttpCredentialsAdapter;
 import com.google.auth.oauth2.ComputeEngineCredentials;
 import com.google.auth.oauth2.GoogleCredentials;
 import com.google.cloud.kms.v1.CryptoKey;
@@ -420,6 +421,25 @@ public class GCPProjectApiClient {
           BAD_REQUEST, "Failed to fetch health check for name: " + healthCheckName);
     }
     return healthCheck;
+  }
+
+  /**
+   * Compute client with the identity of the YBA host: the service account of its VM. For lookups in
+   * a request, so each HTTP call has 20-second connect and read timeouts.
+   */
+  public static Compute buildHostComputeClient() {
+    HttpCredentialsAdapter credentials =
+        new HttpCredentialsAdapter(ComputeEngineCredentials.create());
+    HttpRequestInitializer initializer =
+        request -> {
+          credentials.initialize(request);
+          request.setConnectTimeout(20_000);
+          request.setReadTimeout(20_000);
+        };
+    return new Compute.Builder(
+            new NetHttpTransport(), GsonFactory.getDefaultInstance(), initializer)
+        .setApplicationName("")
+        .build();
   }
 
   public Compute buildComputeClient(GCPCloudInfo cloudInfo)

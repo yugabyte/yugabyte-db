@@ -1,0 +1,31 @@
+title: CloudNetwork
+description: |
+  CloudNetwork
+
+  An AWS VPC, a GCP network or an Azure VNet. Part of CloudNetworkList.
+type: object
+properties:
+  id:
+    description: 'The ID to use in the subnet and security group lookups and in a provider: AWS VPC ID, GCP network name, Azure VNet name'
+    type: string
+    readOnly: true
+  name:
+    description: 'Display name: the Name tag on AWS, the network name on GCP and Azure'
+    type: string
+    readOnly: true
+  cidrs:
+    description: 'IPv4 CIDR blocks: the VPC CIDRs on AWS, the address spaces on Azure. Empty for a GCP network, whose ranges are on its subnets.'
+    type: array
+    items:
+      type: string
+    readOnly: true
+  region:
+    description: 'Region of the network. Absent for a GCP network, which is global.'
+    type: string
+    readOnly: true
+  resource_group:
+    description: Azure only. Resource group of the VNet.
+    type: string
+    readOnly: true
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview

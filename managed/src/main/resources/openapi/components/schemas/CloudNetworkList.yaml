@@ -1,0 +1,19 @@
+title: CloudNetworkList
+description: |
+  CloudNetworkList
+
+  A bounded list of cloud networks. Part of CloudNetworkListResp.
+type: object
+properties:
+  items:
+    description: 'The networks found, sorted by ID'
+    type: array
+    items:
+      $ref: "./CloudNetwork.yaml"
+    readOnly: true
+  truncated:
+    description: True when the cloud has more items than the 1000 returned
+    type: boolean
+    readOnly: true
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview

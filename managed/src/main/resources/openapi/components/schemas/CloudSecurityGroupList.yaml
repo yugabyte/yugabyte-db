@@ -1,0 +1,19 @@
+title: CloudSecurityGroupList
+description: |
+  CloudSecurityGroupList
+
+  A bounded list of cloud security groups. Part of CloudSecurityGroupListResp.
+type: object
+properties:
+  items:
+    description: 'The security groups found, sorted by ID'
+    type: array
+    items:
+      $ref: "./CloudSecurityGroup.yaml"
+    readOnly: true
+  truncated:
+    description: True when the cloud has more items than the 1000 returned
+    type: boolean
+    readOnly: true
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview
