@@ -89,11 +89,13 @@ A result never goes over `--max-result`, and JSON output stays valid JSON:
   is not checked, because the shorter path keeps the whole value.
 - An array that does not fit, or a read with `limit`, comes back as a page: `items`,
   `returned`, `total`, `truncated`, `next_offset` and `output_id`. The model calls again with
-  `offset` and `output_id` for the next page. Later pages reuse that output for 60 seconds; a
-  first page always runs the CLI. With no such output, the CLI runs again and the page says so.
+  `offset` and `output_id` for the next page. A call with an `output_id` reuses that output
+  for 60 seconds, and the result gives its age; a call with no `output_id` always runs the
+  CLI. With no such output, the CLI runs again and the page says so.
 - One object that does not fit comes back as an outline: its keys, with the type and size of
   each, so the model can pick `fields`.
-- Text that is not JSON is cut at a line end when it has one, with a marker.
+- Text that is not JSON is cut at a line end when it has one, with a marker. A note, such as a
+  CLI warning, comes before the text.
 - A search returns fewer hits when 50 do not fit.
 - Help text leaves out the root flags (`--host`, `--apiToken` and others), which the model
   cannot set.

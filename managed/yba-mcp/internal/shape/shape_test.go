@@ -279,10 +279,26 @@ func TestOversizedItemNoteNamesItsOffset(t *testing.T) {
 		!strings.Contains(s, "call again with offset 1 and this output_id and 'fields'") {
 		t.Errorf("more=%t\n%s", more, s)
 	}
-	// As the last item there is no next_offset, so the note does not mention one.
+	// As the last item there is no next_offset, so the note does not mention one. The note
+	// still asks for a call on this output, so the output is kept.
 	s, more = FitPage("[1,"+big+"]", Request{Offset: 1, Budget: MinBudget, OutputID: "id1"})
-	if more || strings.Contains(s, "next_offset") ||
-		!strings.Contains(s, "call again with offset 1 and 'fields'") {
+	if !more || strings.Contains(s, "next_offset") ||
+		!strings.Contains(s, "call again with offset 1 and this output_id and 'fields'") {
 		t.Errorf("last item: more=%t\n%s", more, s)
+	}
+}
+
+// Text that is not JSON keeps the note, such as a CLI warning, and stays in the budget.
+func TestTextKeepsNote(t *testing.T) {
+	out := strings.Repeat("plain text line\n", 1000)
+	note := "the CLI warned: " + strings.Repeat("w", 900)
+	s, _ := FitPage(out, Request{Budget: MinBudget, Note: note})
+	if !strings.HasPrefix(s, "[note: the CLI warned: ") || len(s) > MinBudget ||
+		!strings.Contains(s, "[cut: showing") {
+		t.Errorf("len %d\n%s", len(s), s)
+	}
+	if s, _ := FitPage("short text", Request{Budget: MinBudget, Note: "n1"}); s !=
+		"[note: n1]\nshort text" {
+		t.Errorf("short text: %q", s)
 	}
 }

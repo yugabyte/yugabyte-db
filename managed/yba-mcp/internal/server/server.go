@@ -43,7 +43,8 @@ type Server struct {
 	cache map[string]cached
 }
 
-// cached is the full output of a recent read, kept so that later pages do not call YBA again.
+// cached is the full output of a recent read, kept so that a call with its output_id does not
+// call YBA again.
 type cached struct {
 	out string
 	at  time.Time
@@ -94,9 +95,10 @@ func (s *Server) MCP() *mcp.Server {
 			"output. Pass filter flags to keep the output small, and 'fields' to keep only " +
 			"the paths you need in each item. A result over the size budget comes back as " +
 			"a page with total, truncated, next_offset and output_id; call again with that " +
-			"offset and output_id for more. For backup list, backup restore list, backup " +
-			"schedule list, alert list, and alert policy list, always pass a filter, because " +
-			"the server fetches every page. Examples: " +
+			"offset and output_id for more. Leave out output_id for fresh data. For " +
+			"backup list, backup restore list, backup schedule list, alert list, and alert " +
+			"policy list, always pass a filter, because the server fetches every page. " +
+			"Examples: " +
 			`{"target":"prod","command":["universe","describe"],"flags":{"name":"u1"}}, ` +
 			`{"target":"prod","command":["universe","list"],"fields":["name",` +
 			`"universeUUID","universeDetails.clusters.userIntent.ybSoftwareVersion"]}`},
@@ -316,8 +318,8 @@ type runIn struct {
 	Flags   map[string]any `json:"flags,omitempty" jsonschema:"flag name to a value or a list"`
 	Fields  []string       `json:"fields,omitempty" jsonschema:"dot paths to keep in each item"`
 	Offset  int            `json:"offset,omitempty" jsonschema:"first item, from next_offset"`
-	// OutputID ties a later page to the CLI output of its first page.
-	OutputID string `json:"output_id,omitempty" jsonschema:"output_id from the earlier page"`
+	// OutputID ties a call to the CLI output of an earlier call.
+	OutputID string `json:"output_id,omitempty" jsonschema:"from an earlier result; omit: new run"`
 	Limit    int    `json:"limit,omitempty" jsonschema:"max items to return"`
 }
 
@@ -408,23 +410,27 @@ func (s *Server) runRead(ctx context.Context, _ *mcp.CallToolRequest,
 	}
 	ck := cacheKey(tg, args)
 	reuse := ""
-	if in.Offset > 0 && in.OutputID != "" {
+	if in.OutputID != "" {
 		reuse = ck + "\x00" + in.OutputID
 	}
-	out, reused, errRes := s.cachedExec(ctx, tg, args, reuse)
+	out, at, reused, errRes := s.cachedExec(ctx, tg, args, reuse)
 	if errRes != nil {
 		return errRes, nil, nil
 	}
 	note := ""
-	if in.Offset > 0 && !reused {
+	if reused {
+		note = fmt.Sprintf("this reuses the CLI output from %ds ago; leave out output_id "+
+			"for fresh data. ", int(time.Since(at).Seconds()))
+	} else if in.Offset > 0 || in.OutputID != "" {
 		note = "the CLI ran again for this page, so items may have moved since the earlier " +
-			"pages. "
+			"call. "
 	}
 	id := outputID(out)
 	text, more := shape.FitPage(out, shape.Request{Fields: in.Fields, Offset: in.Offset,
 		Limit: in.Limit, Budget: s.budget, Note: note, OutputID: id})
-	// Only an output with later pages is kept, so that those pages reuse it. The key holds
-	// the output id, so a newer run of the same call never replaces an output in use.
+	// Only an output that the text asks to call again on is kept, so that the call reuses it.
+	// The key holds the output id, so a newer run of the same call never replaces an output
+	// in use.
 	if more && !reused {
 		s.store(ck+"\x00"+id, out)
 	}
@@ -448,9 +454,10 @@ func outputID(out string) string {
 }
 
 // cachedExec runs the CLI, or returns the cached output under key from the last minute when
-// key is set. A first page has no key and always runs the CLI, so it is never stale.
+// key is set, with the time it was stored. A call with no output_id has no key and always runs
+// the CLI.
 func (s *Server) cachedExec(ctx context.Context, tg targets.Target, args []string,
-	key string) (string, bool, *mcp.CallToolResult) {
+	key string) (string, time.Time, bool, *mcp.CallToolResult) {
 	now := time.Now()
 	s.mu.Lock()
 	for k, c := range s.cache {
@@ -461,17 +468,19 @@ func (s *Server) cachedExec(ctx context.Context, tg targets.Target, args []strin
 	c, ok := s.cache[key]
 	s.mu.Unlock()
 	if key != "" && ok {
-		return c.out, true, nil
+		return c.out, c.at, true, nil
 	}
 	out, errRes := s.exec(ctx, tg, args)
-	return out, false, errRes
+	return out, time.Time{}, false, errRes
 }
 
-// store keeps out for later pages. The minute starts when the CLI has returned.
+// store keeps out for calls with its output_id. The minute starts when the CLI has returned.
 func (s *Server) store(key, out string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for len(s.cache) >= maxCached {
+	// Storing a key again only replaces its value, so it must not evict another output.
+	_, again := s.cache[key]
+	for !again && len(s.cache) >= maxCached {
 		oldest := ""
 		for k, c := range s.cache {
 			if oldest == "" || c.at.Before(s.cache[oldest].at) {

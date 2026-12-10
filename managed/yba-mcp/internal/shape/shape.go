@@ -24,9 +24,9 @@ type Request struct {
 	Offset int      // first array item to return
 	Limit  int      // max array items to return; 0 means no limit
 	Budget int      // max size of the result text, in bytes
-	Note   string   // added to the note of a page
-	// OutputID names the CLI output. A page with later pages returns it, and the caller
-	// passes it back to get later pages of the same output.
+	Note   string   // added to the note of the result, or put before text that is not JSON
+	// OutputID names the CLI output. A result that asks for another call on the same output
+	// (later pages, or an item over the budget) returns it, and the caller passes it back.
 	OutputID string
 }
 
@@ -65,7 +65,8 @@ func Fit(out string, req Request) string {
 	return s
 }
 
-// FitPage is Fit, and also reports whether the text is a page with later pages.
+// FitPage is Fit, and also reports whether the text asks the model to call again with its
+// output_id: a page with later pages, or an item over the budget.
 func FitPage(out string, req Request) (string, bool) {
 	if req.Budget < MinBudget {
 		req.Budget = MinBudget
@@ -74,6 +75,10 @@ func FitPage(out string, req Request) (string, bool) {
 	dec := json.NewDecoder(strings.NewReader(out))
 	dec.UseNumber()
 	if err := dec.Decode(&v); err != nil || dec.More() {
+		if note := strings.TrimSpace(capNote(req.Note)); note != "" {
+			head := "[note: " + note + "]\n"
+			return head + cutText(out, req.Budget-len(head)), false
+		}
 		return CutText(out, req.Budget), false
 	}
 	var missing []string
@@ -145,27 +150,26 @@ func fitArray(arr []any, req Request, note string) (string, bool) {
 			return s, req.Offset+n < len(arr)
 		}
 	}
-	more := req.Offset+1 < len(arr)
+	// The note asks for a call on this output, so it is kept even for the last item.
 	return withOutline(Outline(arr[req.Offset]), req.Budget, func(o any) string {
 		p.NextOffset, p.Truncated = req.Offset+1, req.Offset+1 < len(arr)
-		if p.Truncated {
-			p.OutputID = req.OutputID
-		} else {
+		p.OutputID = req.OutputID
+		if !p.Truncated {
 			p.NextOffset = 0
 		}
 		// A next_offset skips this item, so the note says how to get it.
 		skip, how := "", fmt.Sprintf("call again with offset %d", req.Offset)
 		if p.Truncated {
 			skip = ", and next_offset skips it"
-			if req.OutputID != "" {
-				how += " and this output_id"
-			}
+		}
+		if req.OutputID != "" {
+			how += " and this output_id"
 		}
 		p.Note = note + fmt.Sprintf("item %d alone is over the response budget%s. To get it, "+
 			"%s and 'fields' with the paths you need. Outline of the item: %s", req.Offset,
 			skip, how, marshalCompact(o))
 		return marshal(p)
-	}), more
+	}), true
 }
 
 // page builds the page of the n items from offset on. id is the output_id of a page with
@@ -379,9 +383,11 @@ func describe(v any) string {
 
 // CutText cuts plain text at the last line end that fits the budget and says so.
 func CutText(s string, budget int) string {
-	if budget < MinBudget {
-		budget = MinBudget
-	}
+	return cutText(s, max(budget, MinBudget))
+}
+
+// cutText is CutText with no minimum budget. The budget must be over 200.
+func cutText(s string, budget int) string {
 	if len(s) <= budget {
 		return s
 	}
