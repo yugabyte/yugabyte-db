@@ -215,7 +215,6 @@ ERROR:  index method "gist" not supported yet
 HINT:  See https://github.com/yugabyte/yugabyte-db/issues/1337. React with thumbs up to raise its priority
 -- YB: port remaining queries when gist is supported
 ALTER TABLE test_tsvector SET (parallel_workers = 2);
-NOTICE:  storage parameter parallel_workers is currently ignored for ALTER TABLE in YugabyteDB
 CREATE INDEX wowidx ON test_tsvector USING gin (a);
 SET enable_seqscan=OFF;
 SET yb_test_ybgin_unsupported_disabled_nodes = 0; -- YB: enable_seqscan=OFF is not enough to force index scan
