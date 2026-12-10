@@ -237,7 +237,8 @@ func TestPagingUsesCache(t *testing.T) {
 	}
 	args["offset"], args["output_id"] = p.NextOffset, p.OutputID
 	if out, _ = call(t, cs, "yba_run_read", args); !strings.Contains(out, `"u`+
-		fmt.Sprint(p.NextOffset)+`"`) || runs() != 1 {
+		fmt.Sprint(p.NextOffset)+`"`) || runs() != 1 ||
+		!strings.Contains(out, "reuses the CLI output from") {
 		t.Errorf("second page: runs=%d\n%s", runs(), out)
 	}
 	delete(args, "offset")
@@ -524,5 +525,44 @@ func TestGetTaskFieldsAndWarning(t *testing.T) {
 	if isErr || !strings.Contains(out, `"Failure"`) || strings.Contains(out, "xxxx") ||
 		!strings.Contains(out, "the CLI warned: Could not get the failed subtasks") {
 		t.Errorf("task:\n%s", out)
+	}
+}
+
+// Item 0 over the budget: the note asks for offset 0 with the output_id, and that call must
+// reuse the output, not run the CLI again.
+func TestOversizedFirstItemReusesOutput(t *testing.T) {
+	count := filepath.Join(t.TempDir(), "runs")
+	cs := session(t, `echo x >> `+count+`; printf '[{"a":"%03000d"},{"a":"b"}]' 0`)
+	args := map[string]any{"command": []any{"universe", "list"}}
+	out, _ := call(t, cs, "yba_run_read", args)
+	var p struct {
+		OutputID string `json:"output_id"`
+	}
+	if err := json.Unmarshal([]byte(out), &p); err != nil || p.OutputID == "" ||
+		!strings.Contains(out, "call again with offset 0 and this output_id") {
+		t.Fatalf("first call: %v\n%s", err, out)
+	}
+	args["offset"], args["output_id"] = 0, p.OutputID
+	args["fields"] = []any{"a"}
+	out, _ = call(t, cs, "yba_run_read", args)
+	b, _ := os.ReadFile(count)
+	if n := strings.Count(string(b), "x"); n != 1 || strings.Contains(out, "ran again") {
+		t.Errorf("runs=%d\n%s", n, out)
+	}
+}
+
+// Storing a key that is already cached must not evict another output.
+func TestStoreAgainKeepsOthers(t *testing.T) {
+	s := &Server{cache: map[string]cached{}}
+	for i := range maxCached {
+		s.store(fmt.Sprint(i), "out")
+		time.Sleep(time.Millisecond) // a clear order of age
+	}
+	last := fmt.Sprint(maxCached - 1)
+	s.store(last, "new")
+	for i := range maxCached {
+		if _, ok := s.cache[fmt.Sprint(i)]; !ok || s.cache[last].out != "new" {
+			t.Errorf("key %d: cache %v", i, s.cache)
+		}
 	}
 }
