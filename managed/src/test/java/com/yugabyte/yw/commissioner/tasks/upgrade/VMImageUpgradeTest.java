@@ -6,7 +6,6 @@ import static com.yugabyte.yw.common.ApiUtils.getTestUserIntent;
 import static com.yugabyte.yw.models.TaskInfo.State.Success;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -52,6 +51,7 @@ import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.forms.AdditionalServicesStateData;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
@@ -74,6 +74,7 @@ import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.nodeagent.ConfigureServiceOutput;
+import io.ebean.DB;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -1477,6 +1478,43 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
 
   @Test
   public void testVMImageUpgradeEnableEarlyoom() {
+    assertEarlyoomEnabledOnUpgrade(null, true);
+  }
+
+  @Test
+  public void testVMImageUpgradeEnablesEarlyoomOffByDefault() {
+    // As stored by a build without earlyoomDisabledByUser, for a universe created while
+    // enable_earlyoom_by_default was off.
+    ObjectNode stored = Json.newObject().put("earlyoomEnabled", false);
+    stored.set("earlyoomConfig", Json.newObject());
+    stored.putNull("perProviderConfig");
+    assertEarlyoomEnabledOnUpgrade(stored, true);
+  }
+
+  @Test
+  public void testVMImageUpgradeKeepsEarlyoomDisabledByUser() {
+    ObjectNode stored =
+        Json.newObject().put("earlyoomEnabled", false).put("earlyoomDisabledByUser", true);
+    stored.set("earlyoomConfig", Json.newObject());
+    stored.putNull("perProviderConfig");
+    assertEarlyoomEnabledOnUpgrade(stored, false);
+  }
+
+  // storedState is the additionalServicesStateData JSON in universe_details_json; null leaves it
+  // out. It is written to the column directly so the upgrade reads it the way an older build
+  // stored it.
+  private void assertEarlyoomEnabledOnUpgrade(ObjectNode storedState, boolean expectEnabled) {
+    ObjectNode details = (ObjectNode) Json.toJson(defaultUniverse.getUniverseDetails());
+    if (storedState == null) {
+      details.remove("additionalServicesStateData");
+    } else {
+      details.set("additionalServicesStateData", storedState);
+    }
+    DB.sqlUpdate("update universe set universe_details_json = :details where universe_uuid = :uuid")
+        .setParameter("details", Json.stringify(details))
+        .setParameter("uuid", defaultUniverse.getUniverseUUID())
+        .execute();
+    defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
     ImageBundleDetails ibDetails = new ImageBundleDetails();
     ibDetails.setArch(Architecture.x86_64);
     ImageBundleDetails.BundleInfo bundleInfoRegion1 = new ImageBundleDetails.BundleInfo();
@@ -1523,16 +1561,15 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
     TaskInfo taskInfo = submitTask(taskParams, defaultUniverse.getVersion());
     assertEquals(Success, taskInfo.getTaskState());
 
-    List<TaskInfo> subTasks = taskInfo.getSubTasks();
     long configureOOMTasks =
-        subTasks.stream()
+        taskInfo.getSubTasks().stream()
             .filter(t -> t.getTaskType() == TaskType.ConfigureOOMServiceOnNode)
             .count();
-    assertEquals(defaultUniverse.getNodes().size(), configureOOMTasks);
+    assertEquals(expectEnabled ? defaultUniverse.getNodes().size() : 0, configureOOMTasks);
     defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
-    assertNotNull(defaultUniverse.getUniverseDetails().additionalServicesStateData);
-    assertTrue(
-        defaultUniverse.getUniverseDetails().additionalServicesStateData.isEarlyoomEnabled());
+    AdditionalServicesStateData finalState =
+        defaultUniverse.getUniverseDetails().additionalServicesStateData;
+    assertEquals(expectEnabled, finalState != null && finalState.isEarlyoomEnabled());
   }
 
   @Test

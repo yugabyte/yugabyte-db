@@ -4556,6 +4556,51 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
         });
   }
 
+  private static UniverseCRUDHandler.UpdateOptionsState getUpdateOptionsState(
+      UniverseDefinitionTaskParams params) {
+    return UniverseCRUDHandler.getUpdateOptions(
+        params,
+        EDIT,
+        params.getPrimaryCluster(),
+        Universe.getOrBadRequest(params.getUniverseUUID()));
+  }
+
+  @Test
+  public void testUpdateOptionsNoRestrictionsForDeviceChange() {
+    setupAndApplyActions(
+        "r1-z1r1-1-1;r1-z2r1-1-1;r1-z3r1-1-1",
+        null,
+        Collections.emptyMap(),
+        Collections.emptyList(),
+        // inc volume size
+        Collections.singletonList(new Pair(UserAction.CHANGE_DEVICE_DETAILS, 1)),
+        (idx, params) -> {
+          UniverseCRUDHandler.UpdateOptionsState state = getUpdateOptionsState(params);
+          assertEquals(Set.of(SMART_RESIZE_NON_RESTART, FULL_MOVE), state.getUpdateOptions());
+          assertEquals(Collections.emptySet(), state.getResizeRestrictions());
+        });
+  }
+
+  @Test
+  public void testUpdateOptionsResizeRestrictions() {
+    setupAndApplyActions(
+        "r1-z1r1-1-1;r1-z2r1-1-1;r1-z3r1-1-1",
+        u ->
+            TestUtils.updateDeviceInfo(
+                u.getUniverseDetails().getPrimaryCluster().userIntent,
+                UniverseTaskBase.ServerType.TSERVER,
+                deviceInfo -> deviceInfo.numVolumes = 2),
+        Collections.emptyMap(),
+        Collections.emptyList(),
+        // inc num volumes
+        Collections.singletonList(new Pair(UserAction.CHANGE_DEVICE_DETAILS, 3)),
+        (idx, params) -> {
+          UniverseCRUDHandler.UpdateOptionsState state = getUpdateOptionsState(params);
+          assertEquals(Set.of(FULL_MOVE), state.getUpdateOptions());
+          assertFalse(state.getResizeRestrictions().isEmpty());
+        });
+  }
+
   @Test(expected = UnsupportedOperationException.class)
   public void testConfigureChangeRFAndOther() {
     setupAndApplyActions(
@@ -4582,6 +4627,34 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
               break;
           }
         });
+  }
+
+  @Test
+  public void testConfigureChangeRFAndAssignPublicIP() {
+    Customer customer =
+        ModelFactory.testCustomer("customer", String.format("Test Customer %s", "customer"));
+    Provider provider = ModelFactory.newProvider(customer, aws);
+    Universe existing =
+        createFromConfig(provider, "Existing", "r1-z1r1-1-1;r1-z2r1-1-1;r1-z3r1-1-1");
+
+    UniverseDefinitionTaskParams params = new UniverseDefinitionTaskParams();
+    params.setUniverseUUID(existing.getUniverseUUID());
+    params.currentClusterType = ClusterType.PRIMARY;
+    params.clusters = existing.getUniverseDetails().clusters;
+    params.nodeDetailsSet = existing.getUniverseDetails().nodeDetailsSet;
+    UserIntent userIntent = params.getPrimaryCluster().userIntent;
+    userIntent.replicationFactor = 5;
+    userIntent.numNodes = 5;
+    userIntent.assignPublicIP = !userIntent.assignPublicIP;
+
+    UnsupportedOperationException ex =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () ->
+                PlacementInfoUtil.updateUniverseDefinition(
+                    params, customer.getId(), params.getPrimaryCluster().uuid, EDIT));
+    assertEquals(
+        "Cannot change anything but placement if replication factor is altered.", ex.getMessage());
   }
 
   @Test
