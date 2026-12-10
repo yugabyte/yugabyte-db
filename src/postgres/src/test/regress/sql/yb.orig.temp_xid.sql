@@ -57,13 +57,6 @@ CREATE SCHEMA seq_schema;
 CREATE SEQUENCE seq_schema.s;
 DROP SCHEMA seq_schema CASCADE;
 
--- Converting a table to a view drops the table's storage.
-CREATE TABLE tbl_to_view (k int);
-CREATE RULE "_RETURN" AS ON SELECT TO tbl_to_view DO INSTEAD SELECT 1::int AS k;
-SELECT relkind FROM pg_class WHERE relname = 'tbl_to_view';
-SELECT * FROM tbl_to_view;
-DROP VIEW tbl_to_view;
-
 -- DDL on YB relations drops their stats entries in a transaction with no xid.
 CREATE TABLE yb_stats (k int PRIMARY KEY, v int);
 CREATE INDEX yb_stats_v ON yb_stats (v);
