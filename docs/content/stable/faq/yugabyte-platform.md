@@ -186,15 +186,17 @@ A node agent does the following when the preflight check command is run:
 
 ### How do I disable node agent?
 
-In YugabyteDB Anywhere v2026.1.1.0 and later, you can't disable node agent. YugabyteDB Anywhere requires node agent on all universe nodes it manages (except universes deployed on Kubernetes), and uses node agent rather than SSH to communicate with those nodes.
+In YugabyteDB Anywhere v2026.1.1.0 and later, you can't disable node agent. YugabyteDB Anywhere requires node agent on all universe nodes it manages (except universes deployed on Kubernetes), and uses node agent instead of SSH to communicate with those nodes. The `yb.node_agent.client.enabled` provider runtime configuration was removed in v2026.1.1.0.
 
-The `yb.node_agent.client.enabled` provider runtime configuration, which was previously used to disable node agents for a provider, is no longer available.
+In earlier versions, you can disable node agents for a provider's universes by setting the `yb.node_agent.client.enabled` [Provider Runtime Configuration](../../yugabyte-platform/administer-yugabyte-platform/manage-runtime-config/) to false. YugabyteDB Anywhere then uses SSH, with the credentials provided during provider creation, to communicate with universe nodes. Before you upgrade to v2026.1.1.0 or later, remove this override; otherwise, the upgrade precheck fails. See [Prepare to upgrade](../../yugabyte-platform/upgrade/prepare-to-upgrade/#node-agent).
 
 ### How do I change the node agent default port of 9070?
 
 Set the `yb.node_agent.server.port` [Global Runtime Configuration](../../yugabyte-platform/administer-yugabyte-platform/manage-runtime-config/) to the new port (for example, 9071). This setting is global only; setting it for a provider has no effect. Only a Super Admin user can modify global runtime configuration settings.
 
 The new port applies only to node agents that are installed or reinstalled after you make the change. Existing node agents continue to use the port they were installed with until you reinstall them.
+
+To reinstall node agent on a node, navigate to the **Node Agents** list and click **Actions > Reinstall Node Agent** for the node. For on-premises nodes you provision using the node agent provisioning script, also set `node_agent_port` in the provisioning configuration file to the same port; see [Automatic provisioning without privileged access](../../yugabyte-platform/prepare/server-nodes-software/software-on-prem/). Make sure the new port is open between YugabyteDB Anywhere and the nodes; see [Networking requirements](../../yugabyte-platform/prepare/networking/).
 
 `yb.node_agent.server.port` is an internal configuration key, and is not displayed on the **Runtime Configuration** page by default. To display it, set the `yb.runtime_conf_ui.tag_filter` global runtime configuration to include internal keys using the YugabyteDB Anywhere API. For example:
 
@@ -204,6 +206,8 @@ curl --request PUT 'https://<yba-address>/api/v1/customers/<customer-uuid>/runti
   --header 'Content-Type: text/plain' \
   --data-raw '["PUBLIC", "INTERNAL"]'
 ```
+
+Replace `<yba-address>` with your YugabyteDB Anywhere address, `<customer-uuid>` with your customer UUID, and `<api-token>` with your API token.
 
 Alternatively, you can set `yb.node_agent.server.port` directly using the same API, replacing `yb.runtime_conf_ui.tag_filter` with `yb.node_agent.server.port` in the URL and passing the port number (for example, `9071`) as the data.
 
