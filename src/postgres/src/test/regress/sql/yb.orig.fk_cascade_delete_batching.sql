@@ -410,6 +410,30 @@ SELECT count(*) AS batched_stmts, sum(calls) AS total_calls
 RESET pg_stat_statements.track;
 RESET yb_fk_cascade_delete_batch_size;
 
+-- ---------------------------------------------------------------------
+-- Reference cycles must terminate: a row that references itself, a
+-- two-row cycle, and a three-row cycle, with a normal and a size-1 batch.
+-- Each flush only deletes rows that still exist, so the end-of-statement
+-- flush loop stops once a cycle's rows are gone.
+-- ---------------------------------------------------------------------
+CREATE TABLE fkcb_cyc (id int PRIMARY KEY,
+                       ref int REFERENCES fkcb_cyc(id) ON DELETE CASCADE);
+CREATE INDEX ON fkcb_cyc(ref);
+INSERT INTO fkcb_cyc VALUES (1, NULL), (2, NULL), (3, 2), (10, NULL), (11, 10), (12, 11);
+UPDATE fkcb_cyc SET ref = 1 WHERE id = 1;    -- 1 -> 1
+UPDATE fkcb_cyc SET ref = 3 WHERE id = 2;    -- 2 -> 3 -> 2
+UPDATE fkcb_cyc SET ref = 12 WHERE id = 10;  -- 10 -> 12 -> 11 -> 10
+
+SET statement_timeout = '30s';
+SET yb_fk_cascade_delete_batch_size = 1024;
+DELETE FROM fkcb_cyc WHERE id = 1;
+DELETE FROM fkcb_cyc WHERE id = 2;
+SET yb_fk_cascade_delete_batch_size = 1;
+DELETE FROM fkcb_cyc WHERE id = 10;
+SELECT count(*) AS cyc_remaining FROM fkcb_cyc;   -- 0
+RESET yb_fk_cascade_delete_batch_size;
+RESET statement_timeout;
+
 -- cleanup
 DROP TABLE fkcb_c1, fkcb_c2, fkcb_p CASCADE;
 DROP TABLE fkcb_ggc, fkcb_gc, fkcb_gp CASCADE;
@@ -428,4 +452,5 @@ DROP TABLE fkcb_gate_c1, fkcb_gate_c2, fkcb_gate_p, fkcb_gate_log CASCADE;
 DROP TABLE fkcb_gate2_gA, fkcb_gate2_gB, fkcb_gate2_a, fkcb_gate2_b, fkcb_gate2_p, fkcb_gate2_log CASCADE;
 DROP TABLE fkcb_ex_blocker, fkcb_ex_c, fkcb_ex_p CASCADE;
 DROP TABLE fkcb_fn_gc, fkcb_fn_c, fkcb_fn_p CASCADE;
+DROP TABLE fkcb_cyc CASCADE;
 DROP FUNCTION fkcb_gate_c1_br, fkcb_gate2_gA_br, fkcb_ex_try, fkcb_fn_delete;

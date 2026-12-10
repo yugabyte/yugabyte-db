@@ -346,9 +346,6 @@ static void YbAddKeyToRICascadeBatch(YbRICascadeBatchState *state,
 									 Datum *keys, bool *nulls);
 static SPIPlanPtr YbBuildCascadeDelBatchPlan(const RI_ConstraintInfo *riinfo,
 											 Relation fk_rel, Relation pk_rel);
-static void YbExecCascadeDelBatch(const RI_ConstraintInfo *riinfo,
-								  SPIPlanPtr qplan, Relation fk_rel,
-								  Relation pk_rel, Datum *vals);
 static void YbFlushOneRICascadeBatch(YbRICascadeBatch *entry,
 									 bool attribute_time);
 
@@ -405,6 +402,11 @@ static bool ri_PerformCheck(const RI_ConstraintInfo *riinfo,
 							TupleTableSlot *oldslot, TupleTableSlot *newslot,
 							bool is_restrict,
 							bool detectNewRows, int expect_OK);
+static bool YbRIPerformCheckWithValues(const RI_ConstraintInfo *riinfo,
+							 RI_QueryKey *qkey, SPIPlanPtr qplan,
+							 Relation fk_rel, Relation pk_rel,
+							 Datum *vals, char *nulls,
+							 bool detectNewRows, int expect_OK);
 static bool ri_FastPathCheck(RI_ConstraintInfo *riinfo,
 							 Relation fk_rel, TupleTableSlot *newslot);
 static bool ri_FastPathProbeOne(Relation pk_rel, Relation idx_rel,
@@ -1457,31 +1459,6 @@ ri_restrict(TriggerData *trigdata, bool is_no_action)
 }
 
 
-/*
- * YB: FK ON DELETE CASCADE batching (yb_fk_cascade_delete_batch_size).
- *
- * Instead of one child DELETE per deleted parent row, RI_FKey_cascade_del()
- * buffers the parent keys per constraint.  A buffer is flushed as one
- * DELETE ... = ANY ($1) (an unnest join for composite keys) when it fills
- * up, and at the end of the statement, where AfterTriggerEndQuery() calls
- * YbRIFlushCascadeBatches() until no buffer is left.
- *
- * As in the per-row cascade, the flush runs with fire_triggers = false, so
- * the deleted children's own cascade events queue at the statement's query
- * level and the same AfterTriggerEndQuery() loop fires them; the whole
- * cascade tree batches into one state.  This only matches per-row behavior
- * when nothing can observe the changed order of the deletes, so
- * YbCascadeIsBatchable() batches only when the whole tree below the
- * parent is non-deferrable CASCADE constraints, with no user DELETE triggers
- * and no partitioned tables.
- *
- * Upstream removed its own after-trigger batching (commit 25649d6e79)
- * because buffered work had to survive deferred constraints, SET CONSTRAINTS
- * and subtransactions.  None of those apply here: deferrable constraints
- * never batch, and the buffers live in the statement's EState, so an error
- * discards them with the statement.
- */
-
 /* Count the DML nodes in the statement (top-level plan + modifying CTEs). */
 static int
 YbCountModifyRoots(PlannedStmt *pstmt)
@@ -1807,71 +1784,6 @@ YbBuildCascadeDelBatchPlan(const RI_ConstraintInfo *riinfo,
 	return ri_PlanCheck(querybuf.data, nkeys, queryoids, &qkey, fk_rel, pk_rel);
 }
 
-/*
- * Run a batched cascade DELETE.  This is the query-running half of
- * ri_PerformCheck() for a cascade (detectNewRows, SPI_OK_DELETE), taking the
- * parameters as arrays instead of from a slot; keep the two in sync.
- */
-static void
-YbExecCascadeDelBatch(const RI_ConstraintInfo *riinfo, SPIPlanPtr qplan,
-					  Relation fk_rel, Relation pk_rel, Datum *vals)
-{
-	Snapshot	test_snapshot;
-	Snapshot	crosscheck_snapshot;
-	int			spi_result;
-	int			exec_depth;
-	Oid			save_userid;
-	int			save_sec_context;
-
-	if (IsolationUsesXactSnapshot())
-	{
-		CommandCounterIncrement();	/* be sure all my own work is visible */
-		test_snapshot = GetLatestSnapshot();
-		crosscheck_snapshot = GetTransactionSnapshot();
-	}
-	else
-	{
-		test_snapshot = InvalidSnapshot;
-		crosscheck_snapshot = InvalidSnapshot;
-	}
-
-	GetUserIdAndSecContext(&save_userid, &save_sec_context);
-	SetUserIdAndSecContext(RelationGetForm(fk_rel)->relowner,
-						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
-						   SECURITY_NOFORCE_RLS);
-
-	/* Keep qplan from being freed by a nested check; see ri_PerformCheck(). */
-	exec_depth = ri_PushExecutingPlan(qplan);
-	PG_TRY();
-	{
-		spi_result = SPI_execute_snapshot(qplan, vals, NULL,
-										  test_snapshot, crosscheck_snapshot,
-										  false, false, 0);
-	}
-	PG_FINALLY();
-	{
-		ri_executing_depth = exec_depth;
-		SetUserIdAndSecContext(save_userid, save_sec_context);
-	}
-	PG_END_TRY();
-
-	if (ri_plan_dead_list != NIL)
-		ri_FreeDeadPlans();
-
-	if (spi_result < 0)
-		elog(ERROR, "SPI_execute_snapshot returned %s",
-			 SPI_result_code_string(spi_result));
-
-	if (spi_result != SPI_OK_DELETE)
-		ereport(ERROR,
-				(errcode(ERRCODE_INTERNAL_ERROR),
-				 errmsg("referential integrity query on \"%s\" from constraint \"%s\" on \"%s\" gave unexpected result",
-						RelationGetRelationName(pk_rel),
-						NameStr(riinfo->conname),
-						RelationGetRelationName(fk_rel)),
-				 errhint("This is most likely due to a rule having rewritten the query.")));
-}
-
 /* Issue one batched DELETE (no-op if empty).  See YbFlushAllRICascadeBatches. */
 static void
 YbFlushOneRICascadeBatch(YbRICascadeBatch *entry, bool attribute_time)
@@ -1921,7 +1833,8 @@ YbFlushOneRICascadeBatch(YbRICascadeBatch *entry, bool attribute_time)
 		/* Nested AR events queue here; AfterTriggerEndQuery() fires them. */
 		PG_TRY();
 		{
-			YbExecCascadeDelBatch(entry->riinfo, qplan, fk_rel, pk_rel, vals);
+			YbRIPerformCheckWithValues(entry->riinfo, &qkey, qplan, fk_rel, pk_rel,
+							 vals, NULL, true, SPI_OK_DELETE);
 		}
 		PG_CATCH();
 		{
@@ -3907,6 +3820,89 @@ ri_PerformCheck(const RI_ConstraintInfo *riinfo,
 						   newslot ? newslot : oldslot,
 						   NULL,
 						   qkey->constr_queryno, is_restrict, false);
+
+	return SPI_processed != 0;
+}
+
+/*
+ * Like ri_PerformCheck, but the caller supplies vals/nulls directly.
+ * Same transaction plumbing so both paths stay in sync.
+ */
+static bool
+YbRIPerformCheckWithValues(const RI_ConstraintInfo *riinfo,
+				 RI_QueryKey *qkey, SPIPlanPtr qplan,
+				 Relation fk_rel, Relation pk_rel,
+				 Datum *vals, char *nulls,
+				 bool detectNewRows, int expect_OK)
+{
+	Relation	query_rel;
+	Snapshot	test_snapshot;
+	Snapshot	crosscheck_snapshot;
+	int			limit;
+	int			spi_result;
+	int			exec_depth;
+	Oid			save_userid;
+	int			save_sec_context;
+
+	if (qkey->constr_queryno <= RI_PLAN_LAST_ON_PK)
+		query_rel = pk_rel;
+	else
+		query_rel = fk_rel;
+
+	if (IsolationUsesXactSnapshot() && detectNewRows)
+	{
+		CommandCounterIncrement();
+		test_snapshot = GetLatestSnapshot();
+		crosscheck_snapshot = GetTransactionSnapshot();
+	}
+	else
+	{
+		test_snapshot = InvalidSnapshot;
+		crosscheck_snapshot = InvalidSnapshot;
+	}
+
+	limit = (expect_OK == SPI_OK_SELECT) ? 1 : 0;
+
+	GetUserIdAndSecContext(&save_userid, &save_sec_context);
+	SetUserIdAndSecContext(RelationGetForm(query_rel)->relowner,
+						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
+						   SECURITY_NOFORCE_RLS);
+
+	/* Keep qplan from being freed by a nested check; see ri_PerformCheck(). */
+	exec_depth = ri_PushExecutingPlan(qplan);
+	PG_TRY();
+	{
+		spi_result = SPI_execute_snapshot(qplan,
+										  vals, nulls,
+										  test_snapshot, crosscheck_snapshot,
+										  false, false, limit);
+	}
+	PG_CATCH();
+	{
+		ri_executing_depth = exec_depth;
+		SetUserIdAndSecContext(save_userid, save_sec_context);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	ri_executing_depth = exec_depth;
+	SetUserIdAndSecContext(save_userid, save_sec_context);
+
+	if (ri_plan_dead_list != NIL)
+		ri_FreeDeadPlans();
+
+	if (spi_result < 0)
+		elog(ERROR, "SPI_execute_snapshot returned %s",
+			 SPI_result_code_string(spi_result));
+
+	if (expect_OK >= 0 && spi_result != expect_OK)
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("referential integrity query on \"%s\" from constraint \"%s\" on \"%s\" gave unexpected result",
+						RelationGetRelationName(pk_rel),
+						NameStr(riinfo->conname),
+						RelationGetRelationName(fk_rel)),
+				 errhint("This is most likely due to a rule having rewritten the query.")));
 
 	return SPI_processed != 0;
 }
