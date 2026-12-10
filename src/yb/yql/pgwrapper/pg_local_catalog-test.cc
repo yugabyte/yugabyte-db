@@ -77,6 +77,8 @@ DECLARE_bool(TEST_check_broadcast_address);
 DECLARE_bool(TEST_local_catalog_answer_gap);
 DECLARE_bool(TEST_local_catalog_answer_gap_behind);
 DECLARE_bool(TEST_local_catalog_fail_pushes);
+DECLARE_bool(TEST_local_catalog_inject_apply_error);
+DECLARE_bool(TEST_local_catalog_pause_apply);
 DECLARE_bool(TEST_local_catalog_pause_before_download);
 DECLARE_bool(TEST_local_catalog_pause_before_leader);
 DECLARE_bool(TEST_local_catalog_push_fail_batch_build);
@@ -100,12 +102,16 @@ DECLARE_int32(log_min_seconds_to_retain);
 DECLARE_int32(log_min_segments_to_retain);
 DECLARE_int32(master_ts_rpc_timeout_ms);
 DECLARE_int32(retryable_request_timeout_secs);
+DECLARE_uint32(local_catalog_apply_write_timeout_ms);
 DECLARE_uint32(local_catalog_bootstrap_retry_max_backoff_ms);
 DECLARE_uint64(consensus_max_batch_size_bytes);
 
 DECLARE_uint64(rpc_max_message_size);
 DECLARE_uint64(transaction_resend_applying_interval_usec);
 
+METRIC_DECLARE_counter(local_catalog_apply_batches);
+METRIC_DECLARE_counter(local_catalog_apply_errors);
+METRIC_DECLARE_gauge_uint64(local_catalog_apply_safe_time_lag_ms);
 METRIC_DECLARE_counter(local_catalog_bootstraps);
 METRIC_DECLARE_counter(local_catalog_push_bytes);
 METRIC_DECLARE_counter(local_catalog_push_cycle_failures);
@@ -1927,7 +1933,7 @@ TEST_F(PgLocalCatalogCopyFailoverTest, BootstrapUsesLeader) {
 }
 
 // A copy answers BOOTSTRAPPING until it opens, and the pusher does not reseed it for that. An open
-// copy answers that it keeps no copy, since it applies no pushes yet.
+// copy applies pushed records and no longer counts as without a copy.
 TEST_F(PgLocalCatalogCopyTest, BootstrappingAnswersDoNotReseed) {
   ASSERT_OK(WaitForPause(&FLAGS_TEST_local_catalog_pause_before_leader, "before leader", [this] {
     RETURN_NOT_OK(RestartCopyTs());
@@ -1940,7 +1946,7 @@ TEST_F(PgLocalCatalogCopyTest, BootstrappingAnswersDoNotReseed) {
   for (int i = 0; i != 3; ++i) {
     ASSERT_RESULT(Pusher().TEST_RunCycle());
     ASSERT_EQ(PushGauge(METRIC_local_catalog_push_targets_bootstrapping), 1);
-    ASSERT_EQ(PushGauge(METRIC_local_catalog_push_targets_without_copy), 1);
+    ASSERT_EQ(PushGauge(METRIC_local_catalog_push_targets_without_copy), 0);
   }
   ASSERT_EQ(Copy().state(), CopyState::kBootstrapping);
 
@@ -1949,7 +1955,7 @@ TEST_F(PgLocalCatalogCopyTest, BootstrappingAnswersDoNotReseed) {
   ASSERT_RESULT(RunCycleUntil([this](const PushCycleResult&) {
     return PushGauge(METRIC_local_catalog_push_targets_bootstrapping) == 0;
   }));
-  ASSERT_EQ(PushGauge(METRIC_local_catalog_push_targets_without_copy), 2);
+  ASSERT_EQ(PushGauge(METRIC_local_catalog_push_targets_without_copy), 0);
   ASSERT_EQ(PushCounter(METRIC_local_catalog_push_reseeds), reseeds);
 }
 
@@ -2006,6 +2012,409 @@ TEST_F(PgLocalCatalogCopyFailoverTest, UncommittedTailIsNotApplied) {
   ASSERT_EQ(committed.index, applied_op_id.index + 1);
   ASSERT_GT(committed.term, applied_op_id.term);
   thread_holder.JoinAll();
+}
+
+class PgLocalCatalogApplyTest : public PgLocalCatalogCopyTest {
+ protected:
+  void SetUp() override {
+    // Disable compactions so RegularDbKvs comparisons are deterministic: a compaction on the master
+    // removes old versions while the copy retains them from bootstrap, causing a spurious mismatch.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_disable_compactions) = true;
+    PgLocalCatalogCopyTest::SetUp();
+    // kCopyTsIndex runs no postgres and therefore has no automatic YSQL lease.
+    // RunCycleUntilCaughtUp requires every tserver to be a push target, which
+    // requires a live YSQL lease, so start one here.
+    ASSERT_OK(CopyTs().server()->StartYSQLLeaseRefresher());
+  }
+
+  // Runs one push cycle until all copies are caught up and returns the copy's applied_op_id.
+  Result<OpId> CatchUp() {
+    RETURN_NOT_OK(RunCycleUntilCaughtUp());
+    return Copy().applied_op_id();
+  }
+
+  // Sends a push directly to the copy tserver.
+  Result<PushResponsePB> PushToCopy(
+      const OpId& from_op_id, const OpId& to_op_id, bool reseed_required = false,
+      int64_t leader_term = -1) {
+    auto proxy =
+        cluster_->GetTServerProxy<tserver::LocalCatalogServiceProxy>(kCopyTsIndex);
+    tserver::PushCatalogChangesRequestPB req;
+    from_op_id.ToPB(req.mutable_from_op_id());
+    to_op_id.ToPB(req.mutable_to_op_id());
+    if (reseed_required) {
+      req.set_reseed_required(true);
+    }
+    if (leader_term >= 0) {
+      req.set_leader_term(leader_term);
+    }
+    PushResponsePB resp;
+    rpc::RpcController controller;
+    controller.set_timeout(10s * kTimeMultiplier);
+    RETURN_NOT_OK(proxy.PushCatalogChanges(req, &resp, &controller));
+    return resp;
+  }
+};
+
+TEST_F(PgLocalCatalogApplyTest, ApplyBatchAdvancesPosition) {
+  const auto before = ASSERT_RESULT(CatchUp());
+  ASSERT_TRUE(before.valid());
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE local_catalog_t (k INT PRIMARY KEY)"));
+  const auto applied = ASSERT_RESULT(CatchUp());
+  ASSERT_GT(applied, before);
+}
+
+TEST_F(PgLocalCatalogApplyTest, AppliedDataMatchesMaster) {
+  const auto before = ASSERT_RESULT(CatchUp());
+  ASSERT_TRUE(before.valid());
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE DATABASE local_catalog_apply_db"));
+  const auto applied = ASSERT_RESULT(CatchUp());
+  ASSERT_GT(applied, before);
+
+  auto copy_peer = Copy().TEST_tablet_peer();
+  ASSERT_TRUE(copy_peer);
+  auto copy_tablet = ASSERT_RESULT(copy_peer->shared_tablet());
+  const auto copy_kvs = ASSERT_RESULT(RegularDbKvs(*copy_tablet));
+  ASSERT_FALSE(copy_kvs.empty());
+
+  DocHybridTime copy_max_ht = DocHybridTime::kMin;
+  for (const auto& [key, value] : copy_kvs) {
+    copy_max_ht = std::max(copy_max_ht, ASSERT_RESULT(DocHybridTime::DecodeFromEnd(key)));
+  }
+
+  auto master_tablet =
+      ASSERT_RESULT(LeaderMaster().sys_catalog().tablet_peer()->shared_tablet());
+  auto all_master_kvs = ASSERT_RESULT(RegularDbKvs(*master_tablet));
+  std::map<std::string, std::string> master_kvs;
+  for (auto& [key, value] : all_master_kvs) {
+    if (ASSERT_RESULT(DocHybridTime::DecodeFromEnd(key)) <= copy_max_ht) {
+      master_kvs.emplace(key, std::move(value));
+    }
+  }
+
+  // The XCluster write path assigns write_ids sequentially across the whole pushed batch
+  // while the master assigned them per Raft op.  The resulting DocHT suffixes differ for
+  // entries that share a HybridTime across op boundaries, but the base keys and values are
+  // identical.  Compare (base_key, value) pairs after stripping the DocHT suffix.
+  //
+  // For each base_key the sorted map orders the latest version first (DocHT uses a reversed
+  // encoding), so emplace keeps the most-recent entry for any base_key that appears at more
+  // than one DocHT.
+  //
+  // The xCluster write path sends logical values without the intent.doc_ht prefix that master's
+  // intent application prepends (kHybridTime + DocHybridTime bytes). Strip both write_ids (key
+  // suffix) and that value prefix before comparing.
+  auto base_kvs = [](const std::map<std::string, std::string>& kvs)
+      -> Result<std::map<std::string, std::string>> {
+    std::map<std::string, std::string> result;
+    for (const auto& [k, v] : kvs) {
+      Slice s(k);
+      RETURN_NOT_OK(DocHybridTime::DecodeFromEnd(&s));
+      Slice val_slice(v);
+      if (val_slice.size() > 1 && val_slice[0] == '#') {
+        const size_t max_dht = std::min(val_slice.size() - 1, kMaxBytesPerEncodedHybridTime);
+        for (size_t dht_size = max_dht; dht_size >= 1; --dht_size) {
+          Slice c(val_slice.data() + 1, dht_size);
+          if (DocHybridTime::FullyDecodeFrom(c).ok()) {
+            val_slice.remove_prefix(1 + dht_size);
+            break;
+          }
+        }
+      }
+      result.emplace(s.ToBuffer(), val_slice.ToBuffer());
+    }
+    return result;
+  };
+  const auto copy_base = ASSERT_RESULT(base_kvs(copy_kvs));
+  const auto master_base = ASSERT_RESULT(base_kvs(master_kvs));
+  if (copy_base != master_base) {
+    int copy_only = 0, master_only = 0, value_diff = 0, shown = 0;
+    for (const auto& [k, v] : copy_base) {
+      auto it = master_base.find(k);
+      if (it == master_base.end()) {
+        ++copy_only;
+      } else if (it->second != v) {
+        ++value_diff;
+        if (++shown <= 3) {
+          LOG(INFO) << "Value diff base_key=" << Slice(k).ToDebugHexString();
+          LOG(INFO) << "  copy   value=" << Slice(v).ToDebugHexString();
+          LOG(INFO) << "  master value=" << Slice(it->second).ToDebugHexString();
+          for (const auto& [fk, fv] : copy_kvs) {
+            Slice s(fk);
+            auto dht = DocHybridTime::DecodeFromEnd(&s);
+            if (dht.ok() && s.ToBuffer() == k) {
+              LOG(INFO) << "  copy   full_key=" << Slice(fk).ToDebugHexString()
+                        << " ht=" << *dht << " value=" << Slice(fv).ToDebugHexString();
+            }
+          }
+          for (const auto& [fk, fv] : master_kvs) {
+            Slice s(fk);
+            auto dht = DocHybridTime::DecodeFromEnd(&s);
+            if (dht.ok() && s.ToBuffer() == k) {
+              LOG(INFO) << "  master full_key=" << Slice(fk).ToDebugHexString()
+                        << " ht=" << *dht << " value=" << Slice(fv).ToDebugHexString();
+            }
+          }
+        }
+      }
+    }
+    for (const auto& [k, v] : master_base) {
+      if (copy_base.find(k) == copy_base.end()) {
+        ++master_only;
+      }
+    }
+    LOG(INFO) << "KV comparison: copy=" << copy_base.size()
+              << " master=" << master_base.size()
+              << " copy_only=" << copy_only
+              << " master_only=" << master_only
+              << " value_diff=" << value_diff;
+  }
+  ASSERT_EQ(copy_base, master_base);
+}
+
+TEST_F(PgLocalCatalogApplyTest, AlreadyPastBatchIsAcknowledged) {
+  const auto p = ASSERT_RESULT(CatchUp());
+  ASSERT_TRUE(p.valid());
+  // A batch ending before the copy's position is acknowledged without apply.
+  const auto resp = ASSERT_RESULT(
+      PushToCopy(OpId::Min(), OpId(p.term, p.index > 0 ? p.index - 1 : 0)));
+  ASSERT_EQ(resp.code(), PushResponsePB::OK);
+  ASSERT_EQ(OpId::FromPB(resp.applied_op_id()), p);
+}
+
+TEST_F(PgLocalCatalogApplyTest, GapReturnedWhenFromMismatch) {
+  const auto p = ASSERT_RESULT(CatchUp());
+  ASSERT_TRUE(p.valid());
+  // A batch starting past the copy's position triggers a GAP response.
+  const auto resp =
+      ASSERT_RESULT(PushToCopy(OpId(p.term, p.index + 5), OpId(p.term, p.index + 10)));
+  ASSERT_EQ(resp.code(), PushResponsePB::GAP);
+  ASSERT_EQ(OpId::FromPB(resp.applied_op_id()), p);
+}
+
+TEST_F(PgLocalCatalogApplyTest, ReseedTriggersRebootstrap) {
+  const auto p = ASSERT_RESULT(CatchUp());
+  ASSERT_TRUE(p.valid());
+  const auto bootstraps_before = CopyCounter(METRIC_local_catalog_bootstraps);
+  ASSERT_OK(PushToCopy(
+      OpId::Min(), OpId::Min(), /* reseed_required= */ true, /* leader_term= */ 1));
+  // Wait for the bootstrap counter rather than the kBootstrapping state: the reseed worker can
+  // finish rebootstrap before WaitForCopyState starts, in which case the state is already kOpen.
+  ASSERT_OK(WaitFor(
+      [this, bootstraps_before] {
+        return CopyCounter(METRIC_local_catalog_bootstraps) > bootstraps_before;
+      },
+      30s * kTimeMultiplier, "Reseed triggers rebootstrap"));
+  ASSERT_OK(WaitForCopyState(CopyState::kOpen));
+  const auto after = Copy().applied_op_id();
+  ASSERT_TRUE(after.valid());
+  ASSERT_GE(after, p);
+}
+
+// A reseed request whose leader_term is below the highest term seen so far is ignored.
+// Advance newest_seen_leader_term_ via a direct push (since the master does not yet set
+// leader_term in push requests) before sending the stale reseed.
+TEST_F(PgLocalCatalogApplyTest, StaleReseedIsIgnored) {
+  const auto p = ASSERT_RESULT(CatchUp());
+  ASSERT_TRUE(p.valid());
+  // Advance the highest-term watermark to 2 by piggybacking on an already-past push.
+  const auto advance_resp = ASSERT_RESULT(
+      PushToCopy(OpId::Min(), OpId(p.term, p.index > 0 ? p.index - 1 : 0),
+                 /* reseed_required= */ false, /* leader_term= */ 2));
+  ASSERT_EQ(advance_resp.code(), PushResponsePB::OK);
+  // A reseed with term 0 (< 2) is stale and must be ignored.
+  const auto stale_resp = ASSERT_RESULT(
+      PushToCopy(OpId::Min(), OpId::Min(), /* reseed_required= */ true, /* leader_term= */ 0));
+  ASSERT_EQ(stale_resp.code(), PushResponsePB::OK);
+  ASSERT_EQ(Copy().state(), CopyState::kOpen);
+  ASSERT_EQ(Copy().applied_op_id(), p);
+}
+
+TEST_F(PgLocalCatalogApplyTest, SafeTimeAdvancesWithBatch) {
+  ASSERT_OK(CatchUp());
+  const auto safe_time_1 = Copy().safe_time();
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE local_catalog_safe_t (k INT PRIMARY KEY)"));
+  const auto batches_before = CopyCounter(METRIC_local_catalog_apply_batches);
+  ASSERT_OK(CatchUp());
+
+  const auto safe_time_2 = Copy().safe_time();
+  ASSERT_TRUE(safe_time_2.is_valid());
+  ASSERT_GT(safe_time_2, safe_time_1);
+  ASSERT_GT(CopyCounter(METRIC_local_catalog_apply_batches), batches_before);
+}
+
+TEST_F(PgLocalCatalogApplyTest, ApplyErrorIncrementedOnInjectFailure) {
+  const auto p = ASSERT_RESULT(CatchUp());
+  ASSERT_TRUE(p.valid());
+
+  const auto errors_before = CopyCounter(METRIC_local_catalog_apply_errors);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_inject_apply_error) = true;
+  auto restore = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_inject_apply_error) = false;
+  });
+  // A push that would normally be applied triggers the injected error.
+  ASSERT_NOK(PushToCopy(p, OpId(p.term, p.index + 1)));
+  ASSERT_GT(CopyCounter(METRIC_local_catalog_apply_errors), errors_before);
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_inject_apply_error) = false;
+  const auto after = ASSERT_RESULT(CatchUp());
+  ASSERT_GE(after, p);
+}
+
+TEST_F(PgLocalCatalogApplyTest, ChangeMetadataRecordIsApplied) {
+  const auto op_id_before = ASSERT_RESULT(CatchUp());
+  ASSERT_TRUE(op_id_before.valid());
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE DATABASE local_catalog_meta_db"));
+  ASSERT_OK(CatchUp());
+
+  const auto op_id_after = Copy().applied_op_id();
+  ASSERT_GT(op_id_after, op_id_before);
+
+  auto copy_peer = Copy().TEST_tablet_peer();
+  ASSERT_TRUE(copy_peer);
+  auto copy_tablet = ASSERT_RESULT(copy_peer->shared_tablet());
+  const auto copy_kvs = ASSERT_RESULT(RegularDbKvs(*copy_tablet));
+  ASSERT_FALSE(copy_kvs.empty());
+
+  DocHybridTime copy_max_ht = DocHybridTime::kMin;
+  for (const auto& [key, value] : copy_kvs) {
+    copy_max_ht = std::max(copy_max_ht, ASSERT_RESULT(DocHybridTime::DecodeFromEnd(key)));
+  }
+  auto master_tablet =
+      ASSERT_RESULT(LeaderMaster().sys_catalog().tablet_peer()->shared_tablet());
+  auto all_master_kvs = ASSERT_RESULT(RegularDbKvs(*master_tablet));
+  std::map<std::string, std::string> master_kvs;
+  for (auto& [key, value] : all_master_kvs) {
+    if (ASSERT_RESULT(DocHybridTime::DecodeFromEnd(key)) <= copy_max_ht) {
+      master_kvs.emplace(key, std::move(value));
+    }
+  }
+  // Compare (base_key, value) pairs: strip both write_ids (key suffix) and the intent.doc_ht
+  // prefix (value prefix added by master's intent application, absent on the copy).
+  auto base_kvs = [](const std::map<std::string, std::string>& kvs)
+      -> Result<std::map<std::string, std::string>> {
+    std::map<std::string, std::string> result;
+    for (const auto& [k, v] : kvs) {
+      Slice s(k);
+      RETURN_NOT_OK(DocHybridTime::DecodeFromEnd(&s));
+      Slice val_slice(v);
+      if (val_slice.size() > 1 && val_slice[0] == '#') {
+        const size_t max_dht = std::min(val_slice.size() - 1, kMaxBytesPerEncodedHybridTime);
+        for (size_t dht_size = max_dht; dht_size >= 1; --dht_size) {
+          Slice c(val_slice.data() + 1, dht_size);
+          if (DocHybridTime::FullyDecodeFrom(c).ok()) {
+            val_slice.remove_prefix(1 + dht_size);
+            break;
+          }
+        }
+      }
+      result.emplace(s.ToBuffer(), val_slice.ToBuffer());
+    }
+    return result;
+  };
+  const auto copy_base = ASSERT_RESULT(base_kvs(copy_kvs));
+  const auto master_base = ASSERT_RESULT(base_kvs(master_kvs));
+  if (copy_base != master_base) {
+    int copy_only = 0, master_only = 0, value_diff = 0, shown = 0;
+    for (const auto& [k, v] : copy_base) {
+      auto it = master_base.find(k);
+      if (it == master_base.end()) {
+        ++copy_only;
+      } else if (it->second != v) {
+        ++value_diff;
+        if (++shown <= 3) {
+          LOG(INFO) << "Value diff base_key=" << Slice(k).ToDebugHexString();
+          LOG(INFO) << "  copy   value=" << Slice(v).ToDebugHexString();
+          LOG(INFO) << "  master value=" << Slice(it->second).ToDebugHexString();
+          for (const auto& [fk, fv] : copy_kvs) {
+            Slice s(fk);
+            auto dht = DocHybridTime::DecodeFromEnd(&s);
+            if (dht.ok() && s.ToBuffer() == k) {
+              LOG(INFO) << "  copy   full_key=" << Slice(fk).ToDebugHexString()
+                        << " ht=" << *dht << " value=" << Slice(fv).ToDebugHexString();
+            }
+          }
+          for (const auto& [fk, fv] : master_kvs) {
+            Slice s(fk);
+            auto dht = DocHybridTime::DecodeFromEnd(&s);
+            if (dht.ok() && s.ToBuffer() == k) {
+              LOG(INFO) << "  master full_key=" << Slice(fk).ToDebugHexString()
+                        << " ht=" << *dht << " value=" << Slice(fv).ToDebugHexString();
+            }
+          }
+        }
+      }
+    }
+    for (const auto& [k, v] : master_base) {
+      if (copy_base.find(k) == copy_base.end()) {
+        ++master_only;
+      }
+    }
+    LOG(INFO) << "KV comparison: copy=" << copy_base.size()
+              << " master=" << master_base.size()
+              << " copy_only=" << copy_only
+              << " master_only=" << master_only
+              << " value_diff=" << value_diff;
+  }
+  ASSERT_EQ(copy_base, master_base);
+}
+
+// Two HandlePush calls that both pass the from==P position check while the mutex is released can
+// race to apply the same batch. The snapshot re-verify (applied_op_id_ != snapshot_applied) after
+// re-locking ensures only one advances P and the other is rejected without corrupting state.
+TEST_F(PgLocalCatalogApplyTest, OverlappingPushesAreIdempotent) {
+  const auto p = ASSERT_RESULT(CatchUp());
+  ASSERT_TRUE(p.valid());
+  // next need not exist on the master; with no records in the push the apply is a no-op.
+  const auto next = OpId(p.term, p.index + 1);
+
+  // Pause both pushes inside ApplyBatch (after the mutex is released) until both are there.
+  MatchingLogSink paused("Pausing at in apply");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_apply) = true;
+  auto unpause = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_apply) = false;
+  });
+
+  // Thread 1: push with from=P, to=next. Passes the position check then pauses.
+  Status result1, result2;
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([this, p, next, &result1] {
+    auto resp = PushToCopy(p, next);
+    result1 = resp.ok() ? Status::OK() : resp.status();
+  });
+  ASSERT_OK(WaitFor(
+      [&paused] { return paused.size() >= 1; },
+      30s * kTimeMultiplier, "First push paused in apply"));
+
+  // Thread 2: same batch, still passes from==P (P unchanged), also pauses.
+  TestThreadHolder thread_holder2;
+  thread_holder2.AddThreadFunctor([this, p, next, &result2] {
+    auto resp = PushToCopy(p, next);
+    result2 = resp.ok() ? Status::OK() : resp.status();
+  });
+  ASSERT_OK(WaitFor(
+      [&paused] { return paused.size() >= 2; },
+      30s * kTimeMultiplier, "Both pushes paused in apply"));
+
+  // Both are mid-apply with the mutex released and the same snapshot (p).
+  // Clear the pause: both proceed, re-acquire the mutex, and race to advance P.
+  // One succeeds; the other finds applied_op_id_ != snapshot and returns ServiceUnavailable.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_apply) = false;
+  thread_holder.JoinAll();
+  thread_holder2.JoinAll();
+
+  ASSERT_NE(result1.ok(), result2.ok())
+      << "Expected exactly one push to succeed; result1=" << result1 << " result2=" << result2;
+  const Status& bad = result1.ok() ? result2 : result1;
+  ASSERT_TRUE(bad.IsServiceUnavailable()) << bad;
+  ASSERT_EQ(Copy().applied_op_id(), next);
 }
 
 }  // namespace yb::pgwrapper

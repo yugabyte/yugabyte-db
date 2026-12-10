@@ -19,6 +19,7 @@
 #include <mutex>
 #include <string>
 
+#include "yb/common/hybrid_time.h"
 #include "yb/common/opid.h"
 
 #include "yb/gutil/ref_counted.h"
@@ -38,6 +39,10 @@ namespace yb {
 
 class Thread;
 
+namespace cdc {
+class CDCRecordPB;
+}  // namespace cdc
+
 namespace tserver {
 
 class MasterLeaderFinder;
@@ -47,7 +52,7 @@ YB_DEFINE_ENUM(LocalCatalogCopyState,
     (kAbsent)
     // Copying the master leader's system catalog tablet and opening the copy.
     (kBootstrapping)
-    // Opened. Pushes are not applied yet, so the copy answers that it keeps no copy.
+    // Open; pushes apply their records into the local copy tablet.
     (kOpen)
     (kStopped));
 
@@ -79,6 +84,9 @@ class LocalCatalogCopy {
   // log. Unset until the copy is opened.
   OpId applied_op_id() const;
 
+  // The highest safe time the master has certified that the copy has fully applied.
+  HybridTime safe_time() const;
+
   // The copy's tablet peer, once opened.
   tablet::TabletPeerPtr TEST_tablet_peer() const;
 
@@ -102,6 +110,15 @@ class LocalCatalogCopy {
   // Waits while `flag` is set, unless the copy is stopped.
   void PauseWhile(const bool& flag, const char* name);
 
+  Status ApplyBatch(const PushCatalogChangesRequestPB& req, const tablet::TabletPeerPtr& peer);
+  Status ApplyRecords(
+      const google::protobuf::RepeatedPtrField<cdc::CDCRecordPB>& records,
+      const tablet::TabletPeerPtr& peer);
+  Status WriteBatchToLocalTablet(
+      const std::shared_ptr<WriteRequestMsg>& write_request, const tablet::TabletPeerPtr& peer);
+  Status ApplyChangeMetadataRecord(
+      const cdc::CDCRecordPB& record, const tablet::TabletPeerPtr& peer);
+
   std::string LogPrefix() const;
 
   TabletServer* const server_;
@@ -115,6 +132,10 @@ class LocalCatalogCopy {
   LocalCatalogCopyState state_ GUARDED_BY(mutex_) = LocalCatalogCopyState::kAbsent;
   tablet::TabletPeerPtr peer_ GUARDED_BY(mutex_);
   OpId applied_op_id_ GUARDED_BY(mutex_);
+  HybridTime safe_time_ GUARDED_BY(mutex_) = HybridTime::kInvalid;
+  bool reseed_ GUARDED_BY(mutex_) = false;
+  // Highest leader_term seen in any push. Stale reseeds from former leaders are rejected.
+  int64_t newest_seen_leader_term_ GUARDED_BY(mutex_) = 0;
   // The peer whose shutdown StartShutdown started.
   tablet::TabletPeerPtr shutting_down_peer_ GUARDED_BY(mutex_);
   std::atomic<bool> stop_{false};
