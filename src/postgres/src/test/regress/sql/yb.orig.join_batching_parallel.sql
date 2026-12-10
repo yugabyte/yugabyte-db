@@ -154,12 +154,6 @@ end $$;
 -- https://github.com/yugabyte/yugabyte-db/issues/28847
 --
 
--- The explicit joins and the collapse limit keep the planner on the join tree
--- the Leading hint names, which keeps the Leading hint pruning from meeting a
--- Gather it does not tolerate yet.
--- Workaround for https://github.com/yugabyte/yugabyte-db/issues/28510
-set join_collapse_limit = 1;
-
 select bnl_variants($q$
 /*+
   Leading(((r t) (s u)))
@@ -185,8 +179,6 @@ select count(*) nrows,
     count(c) c_cnt, count(distinct c) c_ndv, min(c) c_min, max(c) c_max
   from bnl_parallel;
 
-reset join_collapse_limit;
-
 --
 -- #34069: a batched index condition whose outer expression spans two relations
 -- batched by two different joins.  t2b is probed on its first key column with
@@ -194,12 +186,11 @@ reset join_collapse_limit;
 -- and the probe list is built with one index into both batches, so it holds
 -- their diagonal instead of their cross product and rows go missing.
 --
--- The Leading hint puts t1b on the outer side of the top join in all three
--- runs; the explicit joins and the collapse limit fix the join tree, as in
--- the test above (#28510).
 -- Expected: the top join cannot batch t1b without splitting the expression
 -- across two joins, so it stays a plain nested loop despite its YbBatchedNL
--- hint, and all three runs return the same rows.
+-- hint, and all three runs return the same rows.  With the hinted join
+-- refused, the serial run does not keep t1b on the outer side that the
+-- Leading hint names.
 --
 
 create table t1 (a int, b int, primary key (a asc));
@@ -208,8 +199,6 @@ insert into t1 select g, g % 5 from generate_series(1, 20) g;
 insert into t2
   select a, b from generate_series(1, 100) a, generate_series(1, 10) b;
 analyze t1, t2;
-
-set join_collapse_limit = 1;
 
 select bnl_variants($q$
 /*+
@@ -230,5 +219,3 @@ from
     on t2a.b = t1b.b + t1a.b
 where t2b.b <= 3
 $q$);
-
-reset join_collapse_limit;
