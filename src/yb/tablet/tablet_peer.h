@@ -203,6 +203,7 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
       std::shared_ptr<TabletBootstrapStateManager> bootstrap_state_manager,
       std::unique_ptr<consensus::ConsensusMetadata> consensus_meta,
       consensus::MultiRaftManager* multi_raft_manager,
+      consensus::DormantRaftManager& dormant_raft_manager,
       ThreadPool* flush_bootstrap_state_pool);
 
   // Set the per-database cgroup on all internal consensus/WAL tokens and the tablet's

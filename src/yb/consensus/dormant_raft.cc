@@ -1,0 +1,638 @@
+// Copyright (c) YugabyteDB, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.  You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software distributed under the License
+// is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
+// or implied.  See the License for the specific language governing permissions and limitations
+// under the License.
+
+#include "yb/consensus/dormant_raft.h"
+
+#include <limits>
+#include <unordered_set>
+#include <vector>
+
+#include "yb/common/wire_protocol.h"
+
+#include "yb/consensus/consensus.pb.h"
+#include "yb/consensus/consensus.proxy.h"
+#include "yb/consensus/raft_consensus.h"
+
+#include "yb/gutil/singleton.h"
+
+#include "yb/rpc/periodic.h"
+#include "yb/rpc/rpc_controller.h"
+
+#include "yb/tserver/tserver_error.h"
+
+#include "yb/util/flags.h"
+#include "yb/util/logging.h"
+#include "yb/util/random_util.h"
+#include "yb/util/status_format.h"
+
+using namespace std::literals;
+
+DEFINE_RUNTIME_bool(raft_enable_dormant_tablets, false,
+    "Whether an idle tablet leader stops heartbeating followers that have caught up. The server "
+    "then sends one NodeHeartbeat per follower server for all such tablets.");
+TAG_FLAG(raft_enable_dormant_tablets, experimental);
+
+DEFINE_RUNTIME_uint32(raft_dormant_idle_ms, 2000,
+    "How long a tablet must have appended nothing before its leader makes it dormant.");
+TAG_FLAG(raft_dormant_idle_ms, experimental);
+
+DEFINE_test_flag(double, dormant_raft_drop_response_probability, 0.0,
+    "Probability that the leader drops a NodeHeartbeat response the follower sent.");
+
+DECLARE_int32(raft_heartbeat_interval_ms);
+
+namespace yb::consensus {
+
+namespace {
+
+// A follower drops a tablet that the leader did not confirm in this many heartbeat intervals.
+constexpr int kUnconfirmedTabletIntervals = 10;
+
+void SetError(const Status& status, NodeHeartbeatResponsePB* resp) {
+  StatusToPB(status, resp->mutable_error()->mutable_status());
+  resp->mutable_error()->set_code(tserver::TabletServerErrorPB::UNKNOWN_ERROR);
+}
+
+} // namespace
+
+struct DormantLeaderSide::HeartbeatCall {
+  TabletServerId follower_uuid;
+  std::shared_ptr<ConsensusServiceProxy> proxy;
+  int64_t seq_no;
+  int64_t version;
+  CoarseTimePoint lease_expiration;
+  MicrosTime ht_lease_expiration;
+  std::vector<std::pair<TabletId, Tablet>> tablets;
+  NodeHeartbeatRequestPB req;
+  NodeHeartbeatResponsePB resp;
+  rpc::RpcController controller;
+  // Shutdown waits until every call is destroyed.
+  ScopedOperation operation;
+};
+
+DormantRaftManager::DormantRaftManager() = default;
+
+DormantRaftManager::DormantRaftManager(
+    rpc::Messenger& messenger, rpc::ProxyCache& proxy_cache, CloudInfoPB local_cloud_info,
+    server::ClockPtr clock, TabletServerId local_uuid, DormantRaftSettings settings)
+    : local_{
+          .messenger = &messenger,
+          .proxy_cache = &proxy_cache,
+          .cloud_info = std::move(local_cloud_info),
+          .clock = std::move(clock),
+          .uuid = std::move(local_uuid),
+          .settings = std::move(settings),
+      } {}
+
+DormantRaftManager& DormantRaftManager::Unsupported() {
+  return *Singleton<DormantRaftManager>::get();
+}
+
+bool DormantLocalServer::enabled() const {
+  return supported() && FLAGS_raft_enable_dormant_tablets &&
+         (!settings.allowed || settings.allowed());
+}
+
+bool DormantLocalServer::propagate_safe_time() const {
+  return !settings.propagate_safe_time || settings.propagate_safe_time();
+}
+
+uint64_t DormantLocalServer::sst_files_soft_limit() const {
+  return settings.sst_files_soft_limit ? settings.sst_files_soft_limit()
+                                       : std::numeric_limits<uint64_t>::max();
+}
+
+uint64_t DormantRaftManager::SstFilesSoftLimit() const {
+  return local_.sst_files_soft_limit();
+}
+
+bool DormantRaftManager::Enabled() const {
+  return local_.enabled();
+}
+
+void DormantRaftManager::Start(int64_t local_instance_seqno) {
+  if (!local_.supported()) {
+    return;
+  }
+  local_.instance_seqno.store(local_instance_seqno, std::memory_order_release);
+  leader_.Start();
+}
+
+void DormantRaftManager::Shutdown() {
+  leader_.Shutdown();
+}
+
+DormantLeaderSide::DormantLeaderSide(const DormantLocalServer& local) : local_(local) {}
+
+DormantLeaderSide::~DormantLeaderSide() {
+  std::lock_guard lock(mutex_);
+  LOG_IF(DFATAL, timer_ && !shutdown_) << "Shutdown was not invoked";
+}
+
+void DormantLeaderSide::Start() {
+  timer_ = rpc::PeriodicTimer::Create(
+      local_.messenger, [this] { SendHeartbeats(); }, FLAGS_raft_heartbeat_interval_ms * 1ms);
+  timer_->Start();
+}
+
+void DormantLeaderSide::Shutdown() {
+  {
+    std::lock_guard lock(mutex_);
+    if (std::exchange(shutdown_, true)) {
+      return;
+    }
+  }
+  if (timer_) {
+    timer_->Stop();
+  }
+  running_calls_.Shutdown();
+}
+
+void DormantLeaderSide::FollowerServer::AddChange(
+    const TabletId& tablet_id, int64_t term, DormantAdded added) {
+  changes.push_back(Change {
+    .version = ++version,
+    .tablet_id = tablet_id,
+    .term = term,
+    .added = added,
+  });
+}
+
+DormantLeaderSide::Tablet DormantLeaderSide::FollowerServer::EraseTablet(
+    std::unordered_map<TabletId, Tablet>::iterator it) {
+  AddChange(it->first, it->second.term, DormantAdded::kFalse);
+  auto result = std::move(it->second);
+  tablets.erase(it);
+  return result;
+}
+
+void DormantLeaderSide::FollowerServer::Reset(TabletList* erased) {
+  erased->insert(erased->end(), std::make_move_iterator(tablets.begin()),
+                 std::make_move_iterator(tablets.end()));
+  tablets.clear();
+  changes.clear();
+  ++session;
+}
+
+void DormantLeaderSide::WakeTablets(
+    const TabletServerId& follower_uuid, const TabletList& tablets) {
+  for (const auto& [tablet_id, tablet] : tablets) {
+    if (auto consensus = tablet.consensus.lock()) {
+      consensus->WakeDormantPeer(follower_uuid);
+    }
+  }
+}
+
+bool DormantLeaderSide::AddTablet(
+    const RaftPeerPB& follower, const TabletId& tablet_id, int64_t term,
+    std::weak_ptr<RaftConsensus> consensus) {
+  std::lock_guard lock(mutex_);
+  if (shutdown_) {
+    return false;
+  }
+  auto& server = followers_[follower.permanent_uuid()];
+  auto host_port = HostPortFromPB(DesiredHostPort(follower, local_.cloud_info));
+  // The follower may have come back with the same uuid at another address.
+  if (!server.proxy || server.proxy_host_port != host_port) {
+    server.proxy = std::make_shared<ConsensusServiceProxy>(local_.proxy_cache, host_port);
+    server.proxy_host_port = std::move(host_port);
+  }
+  server.tablets[tablet_id] = Tablet {
+    .term = term,
+    .consensus = std::move(consensus),
+  };
+  server.AddChange(tablet_id, term, DormantAdded::kTrue);
+  return true;
+}
+
+void DormantLeaderSide::RemoveTablet(
+    const TabletServerId& follower_uuid, const TabletId& tablet_id) {
+  std::lock_guard lock(mutex_);
+  auto server_it = followers_.find(follower_uuid);
+  if (server_it == followers_.end()) {
+    return;
+  }
+  auto& server = server_it->second;
+  auto it = server.tablets.find(tablet_id);
+  if (it != server.tablets.end()) {
+    server.EraseTablet(it);
+  }
+}
+
+void DormantLeaderSide::SendHeartbeats() {
+  // PeriodicTimer::Stop does not wait for a running callback; Shutdown waits for this operation.
+  ScopedOperation operation;
+  {
+    std::lock_guard lock(mutex_);
+    if (shutdown_) {
+      return;
+    }
+    operation = ScopedOperation(running_calls_);
+  }
+  if (!local_.enabled()) {
+    WakeAll();
+  }
+  for (auto& call : PrepareHeartbeats()) {
+    call->controller.set_timeout(FLAGS_raft_heartbeat_interval_ms * 2ms);
+    call->controller.set_invoke_callback_mode(rpc::InvokeCallbackMode::kThreadPoolHigh);
+    call->proxy->NodeHeartbeatAsync(
+        call->req, &call->resp, &call->controller, [this, call] { HeartbeatDone(call); });
+  }
+}
+
+void DormantLeaderSide::WakeAll() {
+  std::vector<std::pair<TabletServerId, TabletList>> to_wake;
+  {
+    std::lock_guard lock(mutex_);
+    for (auto& [follower_uuid, server] : followers_) {
+      if (!server.tablets.empty() || !server.changes.empty()) {
+        server.Reset(&to_wake.emplace_back(follower_uuid, TabletList()).second);
+      }
+    }
+  }
+  for (const auto& [follower_uuid, tablets] : to_wake) {
+    WakeTablets(follower_uuid, tablets);
+  }
+}
+
+std::vector<DormantLeaderSide::HeartbeatCallPtr> DormantLeaderSide::PrepareHeartbeats() {
+  std::vector<HeartbeatCallPtr> calls;
+  std::lock_guard lock(mutex_);
+  if (shutdown_) {
+    return calls;
+  }
+  // Read under mutex_: a tablet leaves the set before its next op gets a hybrid time, so every op
+  // of a tablet in this snapshot gets a hybrid time above leases.now.
+  auto now = local_.clock->Now();
+  Leases leases {
+    .now = now,
+    .lease = NewLeaderLeaseRequest(now.GetPhysicalValueMicros()),
+  };
+  for (auto& [follower_uuid, server] : followers_) {
+    if (server.in_flight || (server.tablets.empty() && server.changes.empty())) {
+      continue;
+    }
+    calls.push_back(PrepareHeartbeatUnlocked(follower_uuid, server, leases));
+  }
+  return calls;
+}
+
+DormantLeaderSide::HeartbeatCallPtr DormantLeaderSide::PrepareHeartbeatUnlocked(
+    const TabletServerId& follower_uuid, FollowerServer& server, const Leases& leases) {
+  auto call = std::make_shared<HeartbeatCall>();
+  // Under mutex_ after the shutdown_ check, so that Shutdown waits for this call.
+  call->operation = ScopedOperation(running_calls_);
+  call->follower_uuid = follower_uuid;
+  call->proxy = server.proxy;
+  call->seq_no = ++server.last_seq_no;
+  call->version = server.version;
+  call->lease_expiration = leases.lease.expiration;
+  call->ht_lease_expiration = leases.lease.ht_expiration;
+  call->tablets.assign(server.tablets.begin(), server.tablets.end());
+
+  auto& req = call->req;
+  req.set_dest_uuid(follower_uuid);
+  req.set_caller_uuid(local_.uuid);
+  req.set_caller_instance_seqno(local_.instance_seqno.load(std::memory_order_acquire));
+  req.set_seq_no(call->seq_no);
+  req.set_session(server.session);
+  req.set_leader_lease_duration_ms(leases.lease.duration_ms);
+  req.set_ht_lease_expiration(leases.lease.ht_expiration);
+  req.set_propagated_hybrid_time(leases.now.ToUint64());
+  if (local_.propagate_safe_time() && !call->tablets.empty()) {
+    // As PreparePeerRequest does, at most each tablet's majority hybrid time lease: a new leader
+    // waits it out. The follower's acks count toward it like UpdateConsensus responses do.
+    auto ht_lease = std::numeric_limits<MicrosTime>::max();
+    for (const auto& [tablet_id, tablet] : call->tablets) {
+      auto consensus = tablet.consensus.lock();
+      auto tablet_lease = consensus
+          ? consensus->MajorityReplicatedHtLeaseExpiration(0, CoarseTimePoint::max())
+          : Result<MicrosTime>(PhysicalComponentLease::NoneValue());
+      ht_lease = std::min(ht_lease, tablet_lease.ok() ? *tablet_lease
+                                                      : PhysicalComponentLease::NoneValue());
+    }
+    if (ht_lease != PhysicalComponentLease::NoneValue()) {
+      auto safe_time = std::min(leases.now, HybridTime::FromMicros(ht_lease).Decremented());
+      req.set_propagated_safe_time(safe_time.ToUint64());
+    }
+  }
+  req.set_acked_seq_no(server.acked_seq_no);
+  for (const auto& change : server.changes) {
+    auto& out = *req.add_changes();
+    out.set_tablet_id(change.tablet_id);
+    out.set_term(change.term);
+    out.set_added(change.added.get());
+  }
+  server.in_flight = true;
+  return call;
+}
+
+Status DormantLeaderSide::ResponseStatus(const HeartbeatCall& call) {
+  RETURN_NOT_OK(call.controller.status());
+  if (call.resp.has_error()) {
+    return StatusFromPB(call.resp.error().status());
+  }
+  if (RandomActWithProbability(FLAGS_TEST_dormant_raft_drop_response_probability)) {
+    return STATUS(NetworkError, "Response dropped by test");
+  }
+  if (call.resp.has_propagated_hybrid_time()) {
+    local_.clock->Update(HybridTime(call.resp.propagated_hybrid_time()));
+  }
+  return Status::OK();
+}
+
+void DormantLeaderSide::HeartbeatDone(const HeartbeatCallPtr& call) {
+  auto status = ResponseStatus(*call);
+  TabletList to_wake;
+  TabletList to_ack;
+  {
+    std::lock_guard lock(mutex_);
+    auto& server = followers_[call->follower_uuid];
+    server.in_flight = false;
+    if (ShouldWakeAllUnlocked(*call, status, server)) {
+      YB_LOG_EVERY_N_SECS(INFO, 10)
+          << "Waking " << server.tablets.size() << " dormant tablets toward "
+          << call->follower_uuid << ": "
+          << (status.ok() ? "follower restarted"s : AsString(status));
+      server.Reset(&to_wake);
+    } else if (status.ok()) {
+      ProcessAckUnlocked(*call, server, &to_wake, &to_ack);
+    }
+  }
+
+  WakeTablets(call->follower_uuid, to_wake);
+  for (const auto& [tablet_id, tablet] : to_ack) {
+    if (auto consensus = tablet.consensus.lock()) {
+      consensus->DormantPeerAcked(
+          call->follower_uuid, tablet.term, call->lease_expiration, call->ht_lease_expiration);
+    }
+  }
+}
+
+bool DormantLeaderSide::ShouldWakeAllUnlocked(
+    const HeartbeatCall& call, const Status& status, FollowerServer& server) {
+  if (!status.ok()) {
+    // The follower may have processed the request; its unacked changes and wake reports are resent.
+    // Wake everything only when the follower looks gone, so that the per-tablet path detects and
+    // evicts it.
+    auto now = CoarseMonoClock::Now();
+    server.failing_since = std::min(server.failing_since, now);
+    return now - server.failing_since >= RaftConsensus::MinimumElectionTimeout();
+  }
+  server.failing_since = CoarseTimePoint::max();
+  if (server.instance_seqno == call.resp.responder_instance_seqno()) {
+    return false;
+  }
+  // A restarted follower lost its dormant tablets.
+  auto restarted = server.instance_seqno != -1;
+  server.instance_seqno = call.resp.responder_instance_seqno();
+  server.acked_seq_no = 0;
+  return restarted;
+}
+
+void DormantLeaderSide::ProcessAckUnlocked(
+    HeartbeatCall& call, FollowerServer& server, TabletList* to_wake, TabletList* to_ack) {
+  server.acked_seq_no = call.seq_no;
+  while (!server.changes.empty() && server.changes.front().version <= call.version) {
+    server.changes.pop_front();
+  }
+  std::unordered_set<TabletId> wake_ids;
+  for (const auto& tablet_id : call.resp.wake_tablet_ids()) {
+    wake_ids.insert(tablet_id);
+    auto it = server.tablets.find(tablet_id);
+    if (it != server.tablets.end()) {
+      to_wake->emplace_back(tablet_id, server.EraseTablet(it));
+    }
+  }
+  for (auto& entry : call.tablets) {
+    if (!wake_ids.contains(entry.first)) {
+      to_ack->push_back(std::move(entry));
+    }
+  }
+}
+
+DormantFollowerSide::DormantFollowerSide(const DormantLocalServer& local) : local_(local) {}
+
+void DormantFollowerSide::AddTablet(
+    const TabletServerId& leader_uuid, const TabletId& tablet_id, int64_t term,
+    std::weak_ptr<RaftConsensus> consensus) {
+  std::lock_guard lock(mutex_);
+  leaders_[leader_uuid].tablets[tablet_id] = Tablet {
+    .term = term,
+    .consensus = std::move(consensus),
+    .confirmed_seq_no = 0,
+    .added_time = CoarseMonoClock::Now(),
+  };
+}
+
+void DormantFollowerSide::RemoveTablet(
+    const TabletServerId& leader_uuid, const TabletId& tablet_id, int64_t term) {
+  std::lock_guard lock(mutex_);
+  auto server_it = leaders_.find(leader_uuid);
+  if (server_it == leaders_.end()) {
+    return;
+  }
+  auto& server = server_it->second;
+  auto it = server.tablets.find(tablet_id);
+  if (it == server.tablets.end() || it->second.term != term) {
+    return;
+  }
+  if (it->second.confirmed_seq_no) {
+    // The leader acks leases for every tablet in its heartbeat that the response does not list.
+    server.pending_wakes.try_emplace(tablet_id, server.last_seq_no + 1);
+  }
+  server.tablets.erase(it);
+}
+
+void DormantFollowerSide::HandleNodeHeartbeat(
+    const NodeHeartbeatRequestPB& req, NodeHeartbeatResponsePB* resp) {
+  auto local_instance_seqno = LocalInstanceSeqno();
+  if (!local_instance_seqno.ok()) {
+    SetError(local_instance_seqno.status(), resp);
+    return;
+  }
+  resp->set_responder_uuid(local_.uuid);
+  resp->set_responder_instance_seqno(*local_instance_seqno);
+  if (req.has_propagated_hybrid_time()) {
+    local_.clock->Update(HybridTime(req.propagated_hybrid_time()));
+  }
+
+  auto confirmed = ApplyRequest(req);
+  if (!confirmed.ok()) {
+    SetError(confirmed.status(), resp);
+    return;
+  }
+  auto failed = PushHeartbeat(req, *confirmed);
+  ReportWakes(req, failed, resp);
+  resp->set_propagated_hybrid_time(local_.clock->Now().ToUint64());
+}
+
+Result<int64_t> DormantFollowerSide::LocalInstanceSeqno() const {
+  if (!local_.supported()) {
+    return STATUS(NotSupported, "Dormant tablets are not supported");
+  }
+  auto result = local_.instance_seqno.load(std::memory_order_acquire);
+  if (result < 0) {
+    return STATUS(ServiceUnavailable, "Not started");
+  }
+  return result;
+}
+
+Result<DormantFollowerSide::TabletList> DormantFollowerSide::ApplyRequest(
+    const NodeHeartbeatRequestPB& req) {
+  std::lock_guard lock(mutex_);
+  auto& server = leaders_[req.caller_uuid()];
+  if (server.instance_seqno != req.caller_instance_seqno()) {
+    // The leader restarted: the tablets it confirmed are no longer led by it.
+    ResetUnlocked(server);
+    server.instance_seqno = req.caller_instance_seqno();
+    server.session = req.session();
+    server.last_seq_no = 0;
+  }
+  if (req.seq_no() <= server.last_seq_no) {
+    return STATUS_FORMAT(
+        IllegalState, "Stale node heartbeat $0, last $1", req.seq_no(), server.last_seq_no);
+  }
+  server.last_seq_no = req.seq_no();
+  // After the seq no check: seq nos keep growing across sessions, so a late request of an older
+  // session is rejected as stale.
+  if (server.session != req.session()) {
+    ResetUnlocked(server);
+    server.session = req.session();
+  }
+  std::erase_if(server.pending_wakes, [&req](const auto& entry) {
+    return entry.second <= req.acked_seq_no();
+  });
+  ApplyChangesUnlocked(req, server);
+  return CollectConfirmedUnlocked(server);
+}
+
+void DormantFollowerSide::ResetUnlocked(LeaderServer& server) {
+  // Unconfirmed entries belong to dormant requests the leader has yet to confirm.
+  std::erase_if(server.tablets, [](const auto& entry) {
+    return entry.second.confirmed_seq_no != 0;
+  });
+  server.pending_wakes.clear();
+}
+
+void DormantFollowerSide::ApplyChangesUnlocked(
+    const NodeHeartbeatRequestPB& req, LeaderServer& server) {
+  for (const auto& change : req.changes()) {
+    auto it = server.tablets.find(change.tablet_id());
+    if (change.added()) {
+      if (it != server.tablets.end() && it->second.term == change.term()) {
+        if (!it->second.confirmed_seq_no) {
+          it->second.confirmed_seq_no = req.seq_no();
+        }
+        // The leader removed the reported entry before it added this one.
+        server.pending_wakes.erase(change.tablet_id());
+      } else {
+        server.pending_wakes.try_emplace(change.tablet_id(), req.seq_no());
+      }
+    } else if (it != server.tablets.end() && it->second.confirmed_seq_no &&
+               it->second.term == change.term()) {
+      // An unconfirmed entry, or one of another term, belongs to a newer dormant request.
+      server.tablets.erase(it);
+    }
+  }
+}
+
+DormantFollowerSide::TabletList DormantFollowerSide::CollectConfirmedUnlocked(
+    LeaderServer& server) {
+  TabletList result;
+  auto unconfirmed_deadline = CoarseMonoClock::Now() -
+                              FLAGS_raft_heartbeat_interval_ms * 1ms * kUnconfirmedTabletIntervals;
+  for (auto it = server.tablets.begin(); it != server.tablets.end();) {
+    if (it->second.confirmed_seq_no) {
+      result.emplace_back(*it);
+    } else if (it->second.added_time < unconfirmed_deadline) {
+      it = server.tablets.erase(it);
+      continue;
+    }
+    ++it;
+  }
+  return result;
+}
+
+std::vector<std::pair<TabletId, int64_t>> DormantFollowerSide::PushHeartbeat(
+    const NodeHeartbeatRequestPB& req, const TabletList& confirmed) {
+  DormantHeartbeat heartbeat {
+    .leader_uuid = req.caller_uuid(),
+    .leader_lease_duration = req.leader_lease_duration_ms() * 1ms,
+    .ht_lease_expiration = req.ht_lease_expiration(),
+    .leader_time = HybridTime(req.propagated_hybrid_time()),
+  };
+  HybridTime safe_time = req.has_propagated_safe_time()
+      ? HybridTime(req.propagated_safe_time()) : HybridTime::kInvalid;
+  // With dormancy turned off, report every tablet so that the leader wakes it.
+  auto enabled = local_.enabled();
+  std::vector<std::pair<TabletId, int64_t>> failed;
+  for (const auto& [tablet_id, tablet] : confirmed) {
+    auto consensus = enabled ? tablet.consensus.lock() : nullptr;
+    if (!consensus || !consensus->DormantLeaderHeartbeat(heartbeat, tablet.term, safe_time)) {
+      failed.emplace_back(tablet_id, tablet.confirmed_seq_no);
+    }
+  }
+  return failed;
+}
+
+void DormantFollowerSide::ReportWakes(
+    const NodeHeartbeatRequestPB& req, const std::vector<std::pair<TabletId, int64_t>>& failed,
+    NodeHeartbeatResponsePB* resp) {
+  std::lock_guard lock(mutex_);
+  auto& server = leaders_[req.caller_uuid()];
+  for (const auto& [tablet_id, confirmed_seq_no] : failed) {
+    auto it = server.tablets.find(tablet_id);
+    // A concurrent heartbeat could have replaced the entry.
+    if (it != server.tablets.end() && it->second.confirmed_seq_no == confirmed_seq_no) {
+      server.tablets.erase(it);
+    }
+    server.pending_wakes.try_emplace(tablet_id, req.seq_no());
+  }
+  for (const auto& [tablet_id, seq_no] : server.pending_wakes) {
+    resp->add_wake_tablet_ids(tablet_id);
+  }
+}
+
+size_t DormantLeaderSide::NumTablets() const {
+  std::lock_guard lock(mutex_);
+  size_t result = 0;
+  for (const auto& [uuid, server] : followers_) {
+    result += server.tablets.size();
+  }
+  return result;
+}
+
+size_t DormantLeaderSide::NumTablets(const TabletServerId& follower_uuid) const {
+  std::lock_guard lock(mutex_);
+  auto it = followers_.find(follower_uuid);
+  return it == followers_.end() ? 0 : it->second.tablets.size();
+}
+
+size_t DormantLeaderSide::TEST_NumChanges(const TabletServerId& follower_uuid) const {
+  std::lock_guard lock(mutex_);
+  auto it = followers_.find(follower_uuid);
+  return it == followers_.end() ? 0 : it->second.changes.size();
+}
+
+size_t DormantFollowerSide::NumTablets() const {
+  std::lock_guard lock(mutex_);
+  size_t result = 0;
+  for (const auto& [uuid, server] : leaders_) {
+    for (const auto& [tablet_id, tablet] : server.tablets) {
+      result += tablet.confirmed_seq_no != 0;
+    }
+  }
+  return result;
+}
+
+} // namespace yb::consensus

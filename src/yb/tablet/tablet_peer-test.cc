@@ -41,6 +41,7 @@
 #include "yb/consensus/consensus.h"
 #include "yb/consensus/consensus_fwd.h"
 #include "yb/consensus/consensus_meta.h"
+#include "yb/consensus/dormant_raft.h"
 #include "yb/consensus/log.h"
 #include "yb/consensus/log_anchor_registry.h"
 #include "yb/consensus/log_index.h"
@@ -249,6 +250,7 @@ class TabletPeerTest : public YBTabletTest {
                                            bootstrap_state_manager,
                                            nullptr /* consensus_meta */,
                                            multi_raft_manager_.get(),
+                                           consensus::DormantRaftManager::Unsupported(),
                                            flush_bootstrap_state_pool_.get()));
     sync_point->DisableProcessing();
     sync_point->ClearAllCallBacks();

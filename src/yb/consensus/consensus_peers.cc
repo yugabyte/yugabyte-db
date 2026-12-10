@@ -44,6 +44,7 @@
 #include "yb/consensus/consensus.proxy.h"
 #include "yb/consensus/consensus_meta.h"
 #include "yb/consensus/consensus_queue.h"
+#include "yb/consensus/dormant_raft.h"
 #include "yb/consensus/replicate_msgs_holder.h"
 #include "yb/consensus/multi_raft_batcher.h"
 
@@ -133,7 +134,8 @@ using rpc::PeriodicTimer;
 Peer::Peer(
     const RaftPeerPB& peer_pb, string tablet_id, string leader_uuid, PeerProxyPtr proxy,
     PeerMessageQueue* queue, MultiRaftHeartbeatBatcherPtr multi_raft_batcher,
-    ThreadPoolToken* raft_pool_token, Consensus* consensus, rpc::Messenger* messenger)
+    ThreadPoolToken* raft_pool_token, Consensus* consensus, rpc::Messenger* messenger,
+    DormantRaftManager& dormant_manager)
     : tablet_id_(std::move(tablet_id)),
       leader_uuid_(std::move(leader_uuid)),
       peer_pb_(peer_pb),
@@ -142,7 +144,8 @@ Peer::Peer(
       multi_raft_batcher_(std::move(multi_raft_batcher)),
       raft_pool_token_(raft_pool_token),
       consensus_(consensus),
-      messenger_(messenger) {}
+      messenger_(messenger),
+      dormant_manager_(dormant_manager) {}
 
 void Peer::TEST_SetTerm(int term, ThreadSafeArena* arena) {
   update_response_ = arena->NewObject<LWConsensusResponsePB>(arena);
@@ -376,9 +379,23 @@ void Peer::SendNextRequest(RequestTriggerMode trigger_mode) {
 
   // If the queue is empty, check if we were told to send a status-only message (which is what
   // happens during heartbeats). If not, just return.
-  if (PREDICT_FALSE(req_is_heartbeat && trigger_mode == RequestTriggerMode::kNonEmptyOnly)) {
+  if (PREDICT_FALSE(req_is_heartbeat &&
+                    (trigger_mode == RequestTriggerMode::kNonEmptyOnly || IsDormantNoLock()))) {
     queue_->RequestWasNotSent(peer_pb_.permanent_uuid());
     return;
+  }
+
+  if (req_is_heartbeat && consensus_ && dormant_manager_.Enabled()) {
+    // The value this request carries, not the queue's, which may have advanced since: a dormant
+    // follower keeps it. TryEnterDormant tracks one below the last op.
+    auto all_replicated_op_id = update_request_->has_all_replicated_op_id()
+        ? std::optional(OpId::FromPB(update_request_->all_replicated_op_id()))
+        : std::nullopt;
+    if (queue_->CanPeerBeDormant(
+            peer_pb_.permanent_uuid(), all_replicated_op_id,
+            dormant_manager_.SstFilesSoftLimit())) {
+      update_request_->set_dormant(true);
+    }
   }
 
   // If we're actually sending ops there's no need to heartbeat for a while, reset the heartbeater.
@@ -536,7 +553,57 @@ void Peer::ProcessResponse(TracePtr trace) {
     processing_lock.unlock();
     performing_update_lock.release();
     SendNextRequest(RequestTriggerMode::kAlwaysSend);
+    return;
   }
+
+  // CanPeerBeDormant checked the previous response's SST state, and NodeHeartbeat does not
+  // refresh it, so check this one's too.
+  if (status.ok() && update_request_->dormant() && update_response_->dormant() &&
+      update_response_->has_status() && !update_response_->status().has_error() &&
+      static_cast<uint64_t>(update_response_->num_sst_files()) <
+          dormant_manager_.SstFilesSoftLimit() &&
+      !update_response_->pending_post_split_compaction()) {
+    auto last_received = OpId::FromPB(update_response_->status().last_received());
+    // CanPeerBeDormant required it.
+    auto all_replicated_op_id = OpId::FromPB(update_request_->all_replicated_op_id());
+    // On raft_pool_token_, as SendNextRequest runs: nothing keeps consensus_ alive on this RPC
+    // thread, while RaftConsensus shuts the token down before it goes away. Counted under
+    // processing_lock, so that Close waits for the submission. The task takes the replica state
+    // lock, and a write appending meanwhile must be able to send its ops: no Peer locks there.
+    using_thread_pool_.fetch_add(1, std::memory_order_acq_rel);
+    processing_lock.unlock();
+    performing_update_lock.unlock();
+    auto submit_status = raft_pool_token_->SubmitFunc(
+        [peer = shared_from_this(), last_received, all_replicated_op_id] {
+      peer->consensus_->TryEnterDormant(
+          peer->peer_pb_.permanent_uuid(), last_received, all_replicated_op_id);
+    });
+    using_thread_pool_.fetch_sub(1, std::memory_order_acq_rel);
+    WARN_NOT_OK(submit_status, LogPrefix() + "Failed to submit entering dormancy");
+  }
+}
+
+bool Peer::EnterDormant(int64_t term, std::weak_ptr<RaftConsensus> consensus) {
+  std::lock_guard lock(dormant_mutex_);
+  if (dormant_state_.load(std::memory_order_relaxed) != DormantState::kAwake ||
+      !dormant_manager_.leader().AddTablet(peer_pb_, tablet_id_, term, std::move(consensus))) {
+    return false;
+  }
+  dormant_state_.store(DormantState::kDormant, std::memory_order_release);
+  heartbeater_->Stop();
+  VLOG_WITH_PREFIX(1) << "Dormant in term " << term;
+  return true;
+}
+
+void Peer::Wake() {
+  std::lock_guard lock(dormant_mutex_);
+  if (dormant_state_.load(std::memory_order_relaxed) != DormantState::kDormant) {
+    return;
+  }
+  dormant_manager_.leader().RemoveTablet(peer_pb_.permanent_uuid(), tablet_id_);
+  dormant_state_.store(DormantState::kAwake, std::memory_order_release);
+  heartbeater_->Start();
+  VLOG_WITH_PREFIX(1) << "Woken";
 }
 
 void Peer::ProcessHeartbeatResponse(const Status& status) {
@@ -643,6 +710,14 @@ string Peer::LogPrefix() const {
 }
 
 void Peer::Close() {
+  // Before stopping the heartbeater, so that a racing Wake does not restart it.
+  {
+    std::lock_guard lock(dormant_mutex_);
+    if (dormant_state_.exchange(DormantState::kClosed, std::memory_order_acq_rel) ==
+            DormantState::kDormant) {
+      dormant_manager_.leader().RemoveTablet(peer_pb_.permanent_uuid(), tablet_id_);
+    }
+  }
   if (heartbeater_) {
     heartbeater_->Stop();
   }

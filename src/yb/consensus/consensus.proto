@@ -360,6 +360,10 @@ message ConsensusRequestPB {
 
   // The last op replicated to all peers tracked by the leader.
   optional OpIdPB all_replicated_op_id = 13;
+
+  // Asks the follower to make this tablet dormant toward the caller: from then on, its leases,
+  // liveness and safe time come from NodeHeartbeat.
+  optional bool dormant = 14;
 }
 
 message ConsensusResponsePB {
@@ -389,6 +393,49 @@ message ConsensusResponsePB {
 
   // If set, the leader prefers another remote bootstrap source.
   optional bool pending_post_split_compaction = 8;
+
+  // The follower accepted the dormant request.
+  optional bool dormant = 9;
+}
+
+message NodeHeartbeatChangePB {
+  optional bytes tablet_id = 1;
+  optional int64 term = 2;
+  // Whether the tablet was added to the caller's dormant set, otherwise removed.
+  optional bool added = 3;
+}
+
+// Heartbeat for all tablets that the caller leads and that are dormant toward the destination.
+message NodeHeartbeatRequestPB {
+  optional bytes dest_uuid = 1;
+  optional bytes caller_uuid = 2;
+  optional int64 caller_instance_seqno = 3;
+  optional int64 seq_no = 4;
+  optional int32 leader_lease_duration_ms = 5;
+  optional fixed64 ht_lease_expiration = 6;
+  // At most now and the majority hybrid time lease of every tablet in the caller's dormant set
+  // when it sent this heartbeat. The receiver applies it to every tablet it has confirmed.
+  optional fixed64 propagated_safe_time = 7;
+  // The last heartbeat whose response the caller processed.
+  optional int64 acked_seq_no = 8;
+  optional fixed64 propagated_hybrid_time = 9;
+  // Changes of the dormant set since acked_seq_no, in order. They are resent until acked, so
+  // applying them again must be harmless: an add only confirms an unconfirmed entry of the same
+  // term, a remove only erases a confirmed entry of the same term.
+  repeated NodeHeartbeatChangePB changes = 10;
+  // Bumped when the caller wakes every tablet toward the receiver without telling it. The
+  // receiver then drops the tablets it confirmed, as for a new caller_instance_seqno.
+  optional int64 session = 11;
+}
+
+message NodeHeartbeatResponsePB {
+  optional tserver.TabletServerErrorPB error = 1;
+  optional bytes responder_uuid = 2;
+  optional int64 responder_instance_seqno = 3;
+  optional fixed64 propagated_hybrid_time = 4;
+  // Tablets that are not dormant on the responder; the caller must wake them. Resent until the
+  // caller acks the response that first carried them.
+  repeated bytes wake_tablet_ids = 5;
 }
 
 message MultiRaftConsensusRequestPB {
@@ -642,6 +689,9 @@ service ConsensusService {
   // Similar to UpdateConsensus but takes a batch of ConsensusRequestPB
   // and returns a batch of ConsensusResponsePB.
   rpc MultiRaftUpdateConsensus(MultiRaftConsensusRequestPB) returns (MultiRaftConsensusResponsePB);
+
+  // Heartbeat for dormant tablets, one per pair of servers.
+  rpc NodeHeartbeat(NodeHeartbeatRequestPB) returns (NodeHeartbeatResponsePB);
 
   // RequestVote() from Raft.
   rpc RequestConsensusVote(VoteRequestPB) returns (VoteResponsePB);

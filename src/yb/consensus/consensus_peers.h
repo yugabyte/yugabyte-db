@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -127,13 +128,13 @@ namespace consensus {
 //  SignalRequest()                    return
 //
 class Peer;
-typedef std::shared_ptr<Peer> PeerPtr;
 
 class Peer : public std::enable_shared_from_this<Peer> {
  public:
   Peer(const RaftPeerPB& peer, std::string tablet_id, std::string leader_uuid,
        PeerProxyPtr proxy, PeerMessageQueue* queue, MultiRaftHeartbeatBatcherPtr multi_raft_batcher,
-       ThreadPoolToken* raft_pool_token, Consensus* consensus, rpc::Messenger* messenger);
+       ThreadPoolToken* raft_pool_token, Consensus* consensus, rpc::Messenger* messenger,
+       DormantRaftManager& dormant_manager);
 
   // Initializes a peer and get its status.
   Status Init();
@@ -142,6 +143,13 @@ class Peer : public std::enable_shared_from_this<Peer> {
   Status SignalRequest(RequestTriggerMode trigger_mode);
 
   const RaftPeerPB& peer_pb() const { return peer_pb_; }
+
+  // Stops heartbeats to this peer and adds it to the server's dormant set. Returns false if the
+  // peer is closed or already dormant.
+  bool EnterDormant(int64_t term, std::weak_ptr<RaftConsensus> consensus);
+
+  // Leaves the dormant set and resumes heartbeats.
+  void Wake();
 
   // Returns the PeerProxy if this is a remote peer or NULL if it
   // isn't. Used for tests to fiddle with the proxy and emulate remote
@@ -184,6 +192,12 @@ class Peer : public std::enable_shared_from_this<Peer> {
 
  private:
   void SendNextRequest(RequestTriggerMode trigger_mode);
+
+  // For SendNextRequest, which must not block on dormant_mutex_ under peer_lock_. A stale read only
+  // sends one extra heartbeat, which makes the follower report the tablet for waking.
+  bool IsDormantNoLock() const NO_THREAD_SAFETY_ANALYSIS {
+    return dormant_state_.load(std::memory_order_acquire) == DormantState::kDormant;
+  }
 
   // Signals that a response was received from the peer. This method does response handling that
   // requires IO or may block.
@@ -294,6 +308,18 @@ class Peer : public std::enable_shared_from_this<Peer> {
   State state_ = kPeerCreated;
   Consensus* consensus_ = nullptr;
   rpc::Messenger* messenger_ = nullptr;
+  DormantRaftManager& dormant_manager_;
+  enum class DormantState : uint8_t {
+    kAwake,
+    kDormant,
+    kClosed,
+  };
+
+  // Orders changes of dormant_state_ with the dormant set and the heartbeater. Not peer_lock_: the
+  // dormant set blocks. Lock order: replica state lock, dormant_mutex_.
+  std::mutex dormant_mutex_;
+  // Atomic for IsDormantNoLock.
+  std::atomic<DormantState> dormant_state_ GUARDED_BY(dormant_mutex_){DormantState::kAwake};
   std::atomic<int> using_thread_pool_{0};
 };
 

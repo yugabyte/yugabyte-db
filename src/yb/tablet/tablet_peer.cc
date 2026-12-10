@@ -253,6 +253,7 @@ Status TabletPeer::InitTabletPeer(
     std::shared_ptr<TabletBootstrapStateManager> bootstrap_state_manager,
     std::unique_ptr<ConsensusMetadata> consensus_meta,
     consensus::MultiRaftManager* multi_raft_manager,
+    consensus::DormantRaftManager& dormant_raft_manager,
     ThreadPool* flush_bootstrap_state_pool) {
   DCHECK(tablet) << "A TabletPeer must be provided with a Tablet";
   DCHECK(log) << "A TabletPeer must be provided with a Log";
@@ -311,7 +312,8 @@ Status TabletPeer::InitTabletPeer(
         raft_pool,
         raft_notifications_pool,
         retryable_requests,
-        multi_raft_manager);
+        multi_raft_manager,
+        dormant_raft_manager);
     has_consensus_.store(true, std::memory_order_release);
     consensus = consensus_;
 

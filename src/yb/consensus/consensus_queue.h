@@ -389,6 +389,20 @@ class PeerMessageQueue {
   // Returns true if specified peer accepted our lease request.
   bool PeerAcceptedOurLease(const std::string& uuid) const;
 
+  // Whether the peer is a voter with every op, all ops are committed, the request carries an
+  // all-replicated op id, and nothing was appended for raft_dormant_idle_ms. NodeHeartbeat does not
+  // carry the SST file count and post-split compaction state, so a peer must not be dormant with
+  // an SST count that throttles writes or with a compaction pending.
+  bool CanPeerBeDormant(
+      const TabletServerId& uuid, const std::optional<OpId>& sent_all_replicated_op_id,
+      uint64_t sst_files_soft_limit) const;
+
+  // Records leases acked by a dormant peer and returns the new lease watermarks, or nullopt if this
+  // queue no longer leads the given term.
+  std::optional<MajorityReplicatedData> DormantPeerAcked(
+      const TabletServerId& uuid, int64_t term, CoarseTimePoint lease_expiration,
+      MicrosTime ht_lease_expiration);
+
   // Returns a copy of the TrackedPeer with 'uuid' or crashes if the peer is not being tracked.
   TrackedPeer GetTrackedPeerForTests(std::string uuid);
 
@@ -674,6 +688,8 @@ class PeerMessageQueue {
 
   QueueState queue_state_ GUARDED_BY(queue_lock_);
 
+  CoarseTimePoint last_append_time_ GUARDED_BY(queue_lock_);
+
   // The currently tracked peers.
   PeersMap peers_map_;
   TrackedPeer* local_peer_ = nullptr;
@@ -716,6 +732,7 @@ struct MajorityReplicatedData {
   CoarseTimePoint leader_lease_expiration;
   MicrosTime ht_lease_expiration;
   uint64_t num_sst_files;
+  OpId all_replicated_op_id{};
 
   std::string ToString() const;
 };

@@ -36,6 +36,7 @@
 #include "yb/common/entity_ids_types.h"
 
 #include "yb/consensus/consensus_fwd.h"
+#include "yb/consensus/dormant_raft.h"
 
 #include "yb/tablet/tablet_fwd.h"
 
@@ -61,6 +62,10 @@ class TabletPeerLookupIf {
   virtual Status GetRegistration(ServerRegistrationPB* reg) const = 0;
 
   virtual Status StartRemoteBootstrap(const consensus::StartRemoteBootstrapRequestPB& req) = 0;
+
+  virtual consensus::DormantRaftManager& dormant_raft_manager() const {
+    return consensus::DormantRaftManager::Unsupported();
+  }
 };
 
 } // namespace tserver

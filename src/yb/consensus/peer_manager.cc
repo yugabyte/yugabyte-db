@@ -52,13 +52,15 @@ PeerManager::PeerManager(
     PeerProxyFactory* peer_proxy_factory,
     PeerMessageQueue* queue,
     ThreadPoolToken* raft_pool_token,
-    consensus::MultiRaftManager* multi_raft_manager)
+    consensus::MultiRaftManager* multi_raft_manager,
+    DormantRaftManager& dormant_manager)
     : tablet_id_(tablet_id),
       local_uuid_(local_uuid),
       peer_proxy_factory_(peer_proxy_factory),
       queue_(queue),
       raft_pool_token_(raft_pool_token),
-      multi_raft_manager_(multi_raft_manager) {
+      multi_raft_manager_(multi_raft_manager),
+      dormant_manager_(dormant_manager) {
 }
 
 PeerManager::~PeerManager() {
@@ -85,7 +87,8 @@ void PeerManager::UpdateRaftConfig(const RaftConfigPB& config) {
     }
     auto remote_peer = Peer::NewRemotePeer(
         peer_pb, tablet_id_, local_uuid_, peer_proxy_factory_->NewProxy(peer_pb), queue_,
-        multi_raft_batcher, raft_pool_token_, consensus_, peer_proxy_factory_->messenger());
+        multi_raft_batcher, raft_pool_token_, consensus_, peer_proxy_factory_->messenger(),
+        dormant_manager_);
     if (!remote_peer.ok()) {
       LOG_WITH_PREFIX(WARNING)
           << "Failed to create remote peer for " << peer_pb.ShortDebugString() << ": "
@@ -117,12 +120,47 @@ void PeerManager::SignalRequest(RequestTriggerMode trigger_mode) {
   }
 }
 
-void PeerManager::Close() {
+PeerPtr PeerManager::GetPeer(const TabletServerId& peer_uuid) const {
   std::lock_guard lock(lock_);
-  for (const auto& entry : peers_) {
-    entry.second->Close();
+  return FindPtrOrNull(peers_, peer_uuid);
+}
+
+bool PeerManager::EnterDormant(
+    const TabletServerId& peer_uuid, int64_t term, std::weak_ptr<RaftConsensus> consensus) {
+  auto peer = GetPeer(peer_uuid);
+  return peer && peer->EnterDormant(term, std::move(consensus));
+}
+
+void PeerManager::WakeDormantPeers() {
+  std::vector<PeerPtr> peers;
+  {
+    std::lock_guard lock(lock_);
+    peers.reserve(peers_.size());
+    for (const auto& [uuid, peer] : peers_) {
+      peers.push_back(peer);
+    }
   }
-  peers_.clear();
+  for (const auto& peer : peers) {
+    peer->Wake();
+  }
+}
+
+void PeerManager::WakeDormantPeer(const TabletServerId& peer_uuid) {
+  auto peer = GetPeer(peer_uuid);
+  if (peer) {
+    peer->Wake();
+  }
+}
+
+void PeerManager::Close() {
+  PeersMap peers;
+  {
+    std::lock_guard lock(lock_);
+    peers.swap(peers_);
+  }
+  for (const auto& [uuid, peer] : peers) {
+    peer->Close();
+  }
 }
 
 void PeerManager::ClosePeersNotInConfig(const RaftConfigPB& config) {
@@ -131,22 +169,28 @@ void PeerManager::ClosePeersNotInConfig(const RaftConfigPB& config) {
     InsertOrDie(&peers_in_config, peer_pb.permanent_uuid(), peer_pb);
   }
 
-  std::lock_guard lock(lock_);
-  for (auto iter = peers_.begin(); iter != peers_.end();) {
-    auto peer = iter->second.get();
+  std::vector<PeerPtr> to_close;
+  {
+    std::lock_guard lock(lock_);
+    for (auto iter = peers_.begin(); iter != peers_.end();) {
+      auto peer = iter->second.get();
 
-    if (peer->peer_pb().permanent_uuid() == local_uuid_) {
-      continue;
-    }
+      if (peer->peer_pb().permanent_uuid() == local_uuid_) {
+        continue;
+      }
 
-    auto it = peers_in_config.find(peer->peer_pb().permanent_uuid());
-    if (it == peers_in_config.end() ||
-        it->second.member_type() != peer->peer_pb().member_type()) {
-      peer->Close();
-      iter = peers_.erase(iter);
-    } else {
-      iter++;
+      auto it = peers_in_config.find(peer->peer_pb().permanent_uuid());
+      if (it == peers_in_config.end() ||
+          it->second.member_type() != peer->peer_pb().member_type()) {
+        to_close.push_back(std::move(iter->second));
+        iter = peers_.erase(iter);
+      } else {
+        iter++;
+      }
     }
+  }
+  for (const auto& peer : to_close) {
+    peer->Close();
   }
 }
 

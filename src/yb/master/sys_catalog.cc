@@ -53,6 +53,7 @@
 #include "yb/consensus/consensus.h"
 #include "yb/consensus/consensus_meta.h"
 #include "yb/consensus/consensus_peers.h"
+#include "yb/consensus/dormant_raft.h"
 #include "yb/consensus/log.h"
 #include "yb/consensus/log_anchor_registry.h"
 #include "yb/consensus/multi_raft_batcher.h"
@@ -754,6 +755,7 @@ Status SysCatalogTable::OpenTablet(const scoped_refptr<tablet::RaftGroupMetadata
           bootstrap_state_manager,
           nullptr,
           multi_raft_manager_.get(),
+          consensus::DormantRaftManager::Unsupported(),
           nullptr /* flush_bootstrap_state_pool */),
       "Failed to Init() TabletPeer");
 

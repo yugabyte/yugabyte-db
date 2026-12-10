@@ -32,6 +32,7 @@ class ConsensusContext;
 class ConsensusRoundCallback;
 class ConsensusMetadata;
 class LWReplicateMsgsHolder;
+class DormantRaftManager;
 class MultiRaftManager;
 class PeerProxyFactory;
 class PeerMessageQueue;
@@ -59,6 +60,9 @@ typedef std::unique_ptr<ConsensusServiceProxy> ConsensusServiceProxyPtr;
 class LeaderElection;
 typedef scoped_refptr<LeaderElection> LeaderElectionPtr;
 
+class Peer;
+using PeerPtr = std::shared_ptr<Peer>;
+
 class PeerProxy;
 typedef std::unique_ptr<PeerProxy> PeerProxyPtr;
 
@@ -66,6 +70,7 @@ class PostponedApply;
 using PostponedApplyPtr = std::unique_ptr<PostponedApply>;
 
 class MultiRaftHeartbeatBatcher;
+struct DormantHeartbeat;
 using MultiRaftHeartbeatBatcherPtr = std::shared_ptr<MultiRaftHeartbeatBatcher>;
 
 using RaftConsensusPtr = std::shared_ptr<RaftConsensus>;

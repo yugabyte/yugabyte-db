@@ -37,6 +37,7 @@
 #include "yb/common/wire_protocol-test-util.h"
 
 #include "yb/consensus/consensus-test-util.h"
+#include "yb/consensus/dormant_raft.h"
 #include "yb/consensus/log.h"
 #include "yb/consensus/log_util.h"
 #include "yb/consensus/opid_util.h"
@@ -152,7 +153,7 @@ class ConsensusPeersTest : public YBTest {
     *peer = CHECK_RESULT(Peer::NewRemotePeer(
         peer_pb, kTabletId, kLeaderUuid, PeerProxyPtr(proxy_ptr), message_queue_.get(),
         nullptr /* multi raft batcher */, raft_pool_token_.get(),
-        nullptr /* consensus */, messenger_.get()));
+        nullptr /* consensus */, messenger_.get(), DormantRaftManager::Unsupported()));
     return proxy_ptr;
   }
 
@@ -329,7 +330,7 @@ TEST_F(ConsensusPeersTest, TestCloseWhenRemotePeerDoesntMakeProgress) {
       FakeRaftPeerPB(kFollowerUuid), kTabletId, kLeaderUuid, PeerProxyPtr(mock_proxy),
       message_queue_.get(), nullptr /* multi raft batcher */,
       raft_pool_token_.get(), nullptr /* consensus */,
-      messenger_.get()));
+      messenger_.get(), DormantRaftManager::Unsupported()));
 
   // Make the peer respond without making any progress -- it always returns
   // that it has only replicated op 0.0. When we see the response, we always
@@ -358,8 +359,7 @@ TEST_F(ConsensusPeersTest, TestDontSendOneRpcPerWriteWhenPeerIsDown) {
   auto peer = ASSERT_RESULT(Peer::NewRemotePeer(
       FakeRaftPeerPB(kFollowerUuid), kTabletId, kLeaderUuid, PeerProxyPtr(mock_proxy),
       message_queue_.get(), nullptr /* multi raft batcher */, raft_pool_token_.get(),
-      nullptr /* consensus */,
-      messenger_.get()));
+      nullptr /* consensus */, messenger_.get(), DormantRaftManager::Unsupported()));
 
   auto se = ScopeExit([&peer] {
     // This guarantees that the Peer object doesn't get destroyed if there is a pending request.

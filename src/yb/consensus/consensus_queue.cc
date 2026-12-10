@@ -45,6 +45,7 @@
 #include "yb/common/tablespace_parser.h"
 #include "yb/consensus/consensus.messages.h"
 #include "yb/consensus/consensus_context.h"
+#include "yb/consensus/leader_lease.h"
 #include "yb/consensus/log_util.h"
 #include "yb/consensus/opid_util.h"
 #include "yb/consensus/quorum_util.h"
@@ -82,6 +83,8 @@ DECLARE_uint64(consensus_max_batch_size_bytes);
 DECLARE_bool(enable_quiescent_tablets);
 DECLARE_int32(raft_heartbeat_interval_ms);
 DECLARE_double(leader_failure_max_missed_heartbeat_periods);
+DECLARE_uint32(raft_dormant_idle_ms);
+DECLARE_bool(raft_enable_dormant_tablets);
 
 DEFINE_RUNTIME_int32(follower_unavailable_considered_failed_sec, 900,
              "Seconds that a leader is unable to successfully heartbeat to a "
@@ -176,9 +179,8 @@ METRIC_DEFINE_gauge_int64(tablet, in_progress_ops, "Leader Operations in Progres
 const auto kCDCConsumerCheckpointInterval = FLAGS_cdc_checkpoint_opid_interval_ms * 1ms;
 
 std::string MajorityReplicatedData::ToString() const {
-  return Format(
-      "{ op_id: $0 leader_lease_expiration: $1 ht_lease_expiration: $2 num_sst_files: $3 }",
-      op_id, leader_lease_expiration, ht_lease_expiration, num_sst_files);
+  return YB_STRUCT_TO_STRING(
+      op_id, leader_lease_expiration, ht_lease_expiration, num_sst_files, all_replicated_op_id);
 }
 
 std::string PeerMessageQueue::TrackedPeer::ToString() const {
@@ -473,6 +475,7 @@ Status PeerMessageQueue::AppendOperations(const ReplicateMsgs& msgs,
     {
       LockGuard lock(queue_lock_);
       queue_state_.last_appended = last_id;
+      last_append_time_ = CoarseMonoClock::Now();
       UpdateMetrics();
     }
   }
@@ -535,26 +538,11 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
     if (!is_new) {
       now_ht = clock_->Now();
 
-      auto ht_lease_expiration_micros = now_ht.GetPhysicalValueMicros() +
-                                        FLAGS_ht_lease_duration_ms * 1000;
-      auto leader_lease_duration_ms = FLAGS_leader_lease_duration_ms;
-      request->set_leader_lease_duration_ms(leader_lease_duration_ms);
-      request->set_ht_lease_expiration(ht_lease_expiration_micros);
-
-      // As noted here:
-      // https://red.ht/2sCSErb
-      //
-      // The _COARSE variants are faster to read and have a precision (also known as resolution) of
-      // one millisecond (ms).
-      //
-      // Coarse clock precision is 1 millisecond.
-      const auto kCoarseClockPrecision = 1ms;
-
-      // Because of coarse clocks we subtract 2ms, to be sure that our local version of lease
-      // does not expire after it expires at follower.
-      peer->leader_lease_expiration.last_sent =
-          CoarseMonoClock::Now() + leader_lease_duration_ms * 1ms - kCoarseClockPrecision * 2;
-      peer->leader_ht_lease_expiration.last_sent = ht_lease_expiration_micros;
+      auto lease = NewLeaderLeaseRequest(now_ht.GetPhysicalValueMicros());
+      request->set_leader_lease_duration_ms(lease.duration_ms);
+      request->set_ht_lease_expiration(lease.ht_expiration);
+      peer->leader_lease_expiration.last_sent = lease.expiration;
+      peer->leader_ht_lease_expiration.last_sent = lease.ht_expiration;
     } else {
       now_ht = clock_->Now();
       request->clear_leader_lease_duration_ms();
@@ -599,7 +587,8 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
     }
 
     request->set_caller_term(queue_state_.current_term);
-    if (FLAGS_enable_quiescent_tablets) {
+    // Dormant tablets need it too: quiescent tablets may be turned on while they are dormant.
+    if (FLAGS_enable_quiescent_tablets || FLAGS_raft_enable_dormant_tablets) {
       queue_state_.all_replicated_op_id.ToPB(request->mutable_all_replicated_op_id());
     }
     unreachable_time =
@@ -1766,6 +1755,7 @@ bool PeerMessageQueue::ResponseFromPeer(const std::string& peer_uuid,
     }
 
     UpdateAllReplicatedOpId(&queue_state_.all_replicated_op_id);
+    majority_replicated.all_replicated_op_id = queue_state_.all_replicated_op_id;
     UpdateAllAppliedOpId(&queue_state_.all_applied_op_id);
 
     evict_index = GetCDCConsumerOpIdToEvict().index;
@@ -2027,6 +2017,53 @@ void PeerMessageQueue::NotifyObserversOfFailedFollower(const string& uuid,
   NotifyObservers("failed follower", [uuid, term, reason](PeerMessageQueueObserver* observer) {
     observer->NotifyFailedFollower(uuid, term, reason);
   });
+}
+
+bool PeerMessageQueue::CanPeerBeDormant(
+    const TabletServerId& uuid, const std::optional<OpId>& sent_all_replicated_op_id,
+    uint64_t sst_files_soft_limit) const {
+  LockGuard lock(queue_lock_);
+  if (queue_state_.mode != Mode::LEADER) {
+    return false;
+  }
+  auto* peer = FindPtrOrNull(peers_map_, uuid);
+  if (!peer) {
+    return false;
+  }
+  const auto& last_appended = queue_state_.last_appended;
+  return !peer->is_new && peer->is_last_exchange_successful && !peer->needs_remote_bootstrap &&
+         peer->member_type == PeerMemberType::VOTER &&
+         peer->num_sst_files < sst_files_soft_limit && !peer->pending_post_split_compaction &&
+         peer->last_received == last_appended &&
+         peer->last_known_committed_idx == last_appended.index &&
+         queue_state_.committed_op_id == last_appended &&
+         sent_all_replicated_op_id.has_value() &&
+         CoarseMonoClock::Now() >= last_append_time_ + FLAGS_raft_dormant_idle_ms * 1ms;
+}
+
+std::optional<MajorityReplicatedData> PeerMessageQueue::DormantPeerAcked(
+    const TabletServerId& uuid, int64_t term, CoarseTimePoint lease_expiration,
+    MicrosTime ht_lease_expiration) {
+  LockGuard lock(queue_lock_);
+  if (queue_state_.mode != Mode::LEADER || queue_state_.current_term != term) {
+    return std::nullopt;
+  }
+  auto* peer = FindPtrOrNull(peers_map_, uuid);
+  if (!peer) {
+    return std::nullopt;
+  }
+  auto& lease = peer->leader_lease_expiration.last_received;
+  lease = std::max(lease, lease_expiration);
+  auto& ht_lease = peer->leader_ht_lease_expiration.last_received;
+  ht_lease = std::max(ht_lease, ht_lease_expiration);
+  peer->last_successful_communication_time = MonoTime::Now();
+  return MajorityReplicatedData {
+    .op_id = queue_state_.majority_replicated_op_id,
+    .leader_lease_expiration = LeaderLeaseExpirationWatermark(),
+    .ht_lease_expiration = HybridTimeLeaseExpirationWatermark(),
+    .num_sst_files = NumSSTFilesWatermark(),
+    .all_replicated_op_id = queue_state_.all_replicated_op_id,
+  };
 }
 
 bool PeerMessageQueue::PeerAcceptedOurLease(const std::string& uuid) const {

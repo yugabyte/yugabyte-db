@@ -34,8 +34,11 @@
 #include <string>
 #include <unordered_map>
 
+#include "yb/common/entity_ids_types.h"
+
 #include "yb/util/flags.h"
 
+#include "yb/consensus/consensus_fwd.h"
 #include "yb/consensus/log_fwd.h"
 #include "yb/consensus/consensus_util.h"
 #include "yb/consensus/multi_raft_batcher.h"
@@ -72,11 +75,23 @@ class PeerManager {
               PeerProxyFactory* peer_proxy_factory,
               PeerMessageQueue* queue,
               ThreadPoolToken* raft_pool_token,
-              MultiRaftManager* multi_raft_manager);
+              MultiRaftManager* multi_raft_manager,
+              DormantRaftManager& dormant_manager);
 
   virtual ~PeerManager();
 
   virtual void SetConsensus(Consensus* consensus) {consensus_ = consensus; }
+
+  DormantRaftManager& dormant_manager() const {
+    return dormant_manager_;
+  }
+
+  // Makes the peer dormant. Returns false if it could not.
+  bool EnterDormant(
+      const TabletServerId& peer_uuid, int64_t term, std::weak_ptr<RaftConsensus> consensus);
+
+  void WakeDormantPeers();
+  void WakeDormantPeer(const TabletServerId& peer_uuid);
 
   // Updates 'peers_' according to the new configuration config.
   virtual void UpdateRaftConfig(const RaftConfigPB& config);
@@ -95,6 +110,9 @@ class PeerManager {
  private:
   std::string LogPrefix() const;
 
+  // Peers are used after releasing lock_, a spinlock: Peer::Close and the dormancy calls block.
+  PeerPtr GetPeer(const TabletServerId& peer_uuid) const;
+
   typedef std::unordered_map<std::string, std::shared_ptr<Peer>> PeersMap;
   const std::string tablet_id_;
   const std::string local_uuid_;
@@ -104,6 +122,7 @@ class PeerManager {
   MultiRaftManager* multi_raft_manager_;
   PeersMap peers_;
   Consensus* consensus_ = nullptr;
+  DormantRaftManager& dormant_manager_;
   mutable simple_spinlock lock_;
 
   DISALLOW_COPY_AND_ASSIGN(PeerManager);

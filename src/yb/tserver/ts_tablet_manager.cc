@@ -61,6 +61,7 @@
 #include "yb/consensus/consensus.h"
 #include "yb/consensus/consensus_meta.h"
 #include "yb/consensus/consensus_util.h"
+#include "yb/consensus/dormant_raft.h"
 #include "yb/consensus/log.h"
 #include "yb/consensus/metadata.pb.h"
 #include "yb/consensus/multi_raft_batcher.h"
@@ -375,6 +376,10 @@ DEFINE_NON_RUNTIME_uint32(vector_index_concurrent_writes, 0,
     "Number of threads used by vector index thread pool. 0 - use number of CPUs for it.");
 
 DECLARE_bool(docdb_enable_sst_stats_collector);
+DECLARE_bool(enable_history_cutoff_propagation);
+DECLARE_bool(enable_multi_raft_heartbeat_batcher);
+DECLARE_bool(propagate_safe_time);
+DECLARE_uint64(sst_files_soft_limit);
 DECLARE_bool(enable_tiered_storage);
 DECLARE_bool(enable_wait_queues);
 DECLARE_bool(enable_ysql);
@@ -914,6 +919,19 @@ Status TSTabletManager::Init() {
   multi_raft_manager_ = std::make_unique<consensus::MultiRaftManager>(server_->messenger(),
                                                                       &server_->proxy_cache(),
                                                                       local_peer_pb_.cloud_info());
+  dormant_raft_manager_ = std::make_unique<consensus::DormantRaftManager>(
+      *server_->messenger(), server_->proxy_cache(), local_peer_pb_.cloud_info(),
+      server_->clock(), fs_manager_->uuid(),
+      consensus::DormantRaftSettings {
+        // A dormant leader does not run PreparePeerRequest, which proposes history cutoff ops. The
+        // batcher sends heartbeats whose responses never enter dormancy.
+        .allowed = [] {
+          return !FLAGS_enable_history_cutoff_propagation &&
+                 !FLAGS_enable_multi_raft_heartbeat_batcher;
+        },
+        .propagate_safe_time = [] { return FLAGS_propagate_safe_time; },
+        .sst_files_soft_limit = [] { return FLAGS_sst_files_soft_limit; },
+      });
 
   if (FLAGS_enable_wait_queues && !PREDICT_FALSE(FLAGS_disable_deadlock_detection)) {
     waiting_txn_registry_ = std::make_unique<docdb::LocalWaitingTxnRegistry>(
@@ -1291,6 +1309,7 @@ void TSTabletManager::StartScheduledTask(
 }
 
 Status TSTabletManager::Start() {
+  dormant_raft_manager_->Start(server_->instance_pb().instance_seqno());
   StartScheduledTask(
       tablets_cleaner_.get(), "Split tablets cleanup",
       FLAGS_cleanup_split_tablets_interval_sec * 1s);
@@ -2929,6 +2948,7 @@ void TSTabletManager::OpenTablet(
         bootstrap_state_manager,
         std::move(cmeta),
         multi_raft_manager_.get(),
+        *dormant_raft_manager_,
         flush_bootstrap_state_pool());
 
     if (!s.ok()) {
@@ -3171,6 +3191,7 @@ void TSTabletManager::StartShutdown() {
   }
 
   multi_raft_manager_->StartShutdown();
+  dormant_raft_manager_->Shutdown();
 
   if (waiting_txn_registry_) {
     waiting_txn_registry_->StartShutdown();

@@ -17,6 +17,7 @@
 
 #include "yb/consensus/consensus_fwd.h"
 #include "yb/consensus/consensus.h"
+#include "yb/consensus/dormant_raft.h"
 #include "yb/consensus/log.h"
 #include "yb/consensus/state_change_context.h"
 
@@ -161,6 +162,7 @@ void RemoteBootstrapSessionTest::SetUpTabletPeer() {
       bootstrap_state_manager,
       nullptr /* consensus_meta */,
       multi_raft_manager_.get(),
+      consensus::DormantRaftManager::Unsupported(),
       nullptr /* flush_bootstrap_state_pool */));
   consensus::ConsensusBootstrapInfo boot_info;
   ASSERT_OK(tablet_peer_->Start(boot_info));

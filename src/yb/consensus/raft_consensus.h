@@ -122,7 +122,8 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
     ThreadPool* raft_pool,
     rpc::ThreadPool* raft_notifications_pool,
     RetryableRequests* retryable_requests,
-    MultiRaftManager* multi_raft_manager);
+    MultiRaftManager* multi_raft_manager,
+    DormantRaftManager& dormant_manager);
 
   // Creates RaftConsensus.
   RaftConsensus(
@@ -378,6 +379,27 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
 
   int TEST_RetryableRequestTimeoutSecs() const;
 
+  // Return the minimum election timeout. Due to backoff and random
+  // jitter, election timeouts may be longer than this.
+  static MonoDelta MinimumElectionTimeout();
+
+  void TryEnterDormant(
+      const TabletServerId& follower_uuid, const OpId& follower_last_received,
+      const OpId& sent_all_replicated_op_id) override;
+
+  // Leader side: the follower server acked a NodeHeartbeat granting these leases to this tablet.
+  void DormantPeerAcked(
+      const TabletServerId& follower_uuid, int64_t term, CoarseTimePoint lease_expiration,
+      MicrosTime ht_lease_expiration);
+
+  // Leader side: resume UpdateConsensus to the follower.
+  void WakeDormantPeer(const TabletServerId& follower_uuid);
+
+  // Follower side: applies a NodeHeartbeat from the leader of the given term. Returns false if this
+  // tablet is no longer dormant toward that leader.
+  bool DormantLeaderHeartbeat(
+      const DormantHeartbeat& heartbeat, int64_t term, HybridTime safe_time);
+
  protected:
   // As a leader, append a new ConsensusRound to the queue.
   // Only virtual and protected for mocking purposes.
@@ -411,6 +433,23 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
 
   // processed_rounds - out value for number of rounds that were processed.
   Status DoReplicateBatch(const ConsensusRounds& rounds, size_t* processed_rounds);
+
+  void WakeDormantPeersUnlocked();
+
+  // Follower side: ends dormancy toward the leader and removes the tablet from the dormant set.
+  void LeaveDormantFollowerUnlocked();
+
+  // Sets the majority leases and wakes the threads waiting for them.
+  void SetMajorityReplicatedLeasesUnlocked(const MajorityReplicatedData& data);
+
+  // What a follower does for every accepted message from the leader, UpdateConsensus or a dormant
+  // tablet's NodeHeartbeat: snoozes the failure detector, records the leader's leases unless
+  // lease_duration is uninitialized, and withholds votes.
+  void AcceptLeaderMessageUnlocked(
+      const TabletServerId& leader_uuid, MonoDelta lease_duration, MicrosTime ht_lease_expiration);
+
+  // Uses the local clock when leader_time is invalid.
+  void UpdateFollowerLastUpdateTime(HybridTime leader_time);
 
   Status DoStartElection(const LeaderElectionData& data, PreElected preelected);
 
@@ -651,10 +690,6 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   void SnoozeFailureDetector(AllowLogging allow_logging,
                              MonoDelta delta = MonoDelta());
 
-  // Return the minimum election timeout. Due to backoff and random
-  // jitter, election timeouts may be longer than this.
-  MonoDelta MinimumElectionTimeout() const;
-
   // Returns MinimumElectionTimeout() plus a random delay of up to
   // leader_failure_detection_max_jitter_fraction heartbeat intervals, so that followers that last
   // heard from the leader at the same moment don't time out together.
@@ -824,6 +859,19 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // or is aborted. At most one task is armed, so its deadline is fixed by the first arming and a
   // run of deferrable appends cannot keep pushing the send out.
   std::atomic<bool> deferred_signal_armed_{false};
+
+  // Leader side: some peer may be dormant. Guarded by the replica state lock.
+  bool has_dormant_peers_ = false;
+  // Leader side: some dormant peer may hold an all-replicated op id below its last op. Guarded by
+  // the replica state lock.
+  bool has_stale_dormant_peers_ = false;
+  // Follower side: the term of the leader this tablet is dormant toward, or kUnknownTerm. Guarded
+  // by the replica state lock.
+  int64_t dormant_leader_term_ = OpId::kUnknownTerm;
+  // Follower side: that leader. Guarded by the replica state lock.
+  TabletServerId dormant_leader_uuid_;
+  // Follower side: the last safe time applied while dormant. Guarded by the replica state lock.
+  HybridTime dormant_safe_time_;
 
   // The number of times this node has called and lost a leader election since
   // the last time it saw a stable leader (either itself or another node).

@@ -51,6 +51,12 @@ class QLDmlTestBase : public MiniClusterTestWithClient<MiniClusterType> {
   virtual void SetFlags();
   void StartCluster();
 
+  // Of tables created after the cluster starts. MiniCluster only: ExternalMiniCluster tests set
+  // mini_cluster_opt_.replication_factor.
+  virtual int32_t ReplicationFactor() {
+    return mini_cluster_opt_.num_tablet_servers >= 3 ? 3 : 1;
+  }
+
   using MiniClusterTestWithClient<MiniClusterType>::client_;
   typename MiniClusterType::Options mini_cluster_opt_;
 };

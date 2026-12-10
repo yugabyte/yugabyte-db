@@ -1,0 +1,138 @@
+# Dormant Raft groups
+
+Status: prototype behind `raft_enable_dormant_tablets` (default off).
+
+## Motivation
+
+The steady-state load of a tserver grows with the number of tablets it hosts, even when they are idle. Every tablet leader sends UpdateConsensus to each follower every `raft_heartbeat_interval_ms` (500 ms), and each follower replies. With RF3 and 1000 leaders per tserver, that is 4000 heartbeats per second sent and 4000 received by every tserver. Each one costs a timer, an RPC, and on both sides the per-tablet consensus work: `PeerMessageQueue::RequestForPeer`, `TabletPeer::PreparePeerRequest`, `RaftConsensus::Update` under the replica state lock, `ResponseFromPeer`, and the lease and safe time recomputation.
+
+Measured on master with `idle_raft_load-itest` (release, RF3, 1000 replicas per tserver, 56 vCPU): 0.35 cores per tserver, 1334 UpdateConsensus/s and 31.7k voluntary context switches/s. Per-RPC and thread-hop costs dominate: reactors 36%, the `-high-pri` pool 21% (Raft logic itself 6-10%), `LongOperationTracker` wakeups 13%, per-Peer heartbeat timers 13%. `MultiRaftHeartbeatBatcher` cuts it to 0.12 cores.
+
+## What a heartbeat does
+
+A heartbeat is not only a liveness signal. Any replacement has to keep doing all of this for an idle tablet.
+
+| Duty | Today |
+| --- | --- |
+| Leader liveness | The follower snoozes its failure detector and sets `withhold_votes_until_` (`RaftConsensus::UpdateReplica`) |
+| Leader lease | The request carries `leader_lease_duration_ms`. The follower records it as the old leader lease. The leader takes the majority of the follower acks (`PeerMessageQueue::LeaderLeaseExpirationWatermark`) |
+| Hybrid time lease | Same, with `ht_lease_expiration` (`HybridTimeLeaseExpirationWatermark`). Without it the leader cannot serve reads past the lease, and a read waits for the next round trip |
+| Follower safe time | The request carries `propagated_safe_time` from `TabletPeer::PreparePeerRequest`, and the follower calls `SetPropagatedSafeTime`. Follower reads and xCluster safe time depend on it |
+| Hybrid clock | `propagated_hybrid_time` in both directions |
+| History cutoff | With `enable_history_cutoff_propagation` (default off), `PreparePeerRequest` submits a `HistoryCutoffOperation` every `history_cutoff_propagation_interval_ms` (3 min) until the last write is older than the retention interval |
+| All-replicated op id | `all_replicated_op_id`. A follower writes the quiescent marker only once it covers the follower's last op (`RaftConsensus::GetAllReplicatedIndex`) |
+| Follower state | The response carries `last_received`, `last_applied`, `num_sst_files` and `pending_post_split_compaction`. Write throttling uses the majority `num_sst_files`, and a rejected write never reaches Raft to wake the tablet |
+
+## Rejected alternatives
+
+- **A longer heartbeat interval.** The lease durations and the election timeout are multiples of it, so it trades idle load for slower failover. Users can already make that trade with flags.
+- **Heartbeat batching (`MultiRaftHeartbeatBatcher`, #10479).** This is in the code behind `enable_multi_raft_heartbeat_batcher`, off since #13116. It shares only the RPC framing: each tablet still builds its own request, runs `Update` and processes its own response. The receiver runs `Update` for each tablet of a batch in turn on one thread (`ConsensusServiceImpl::MultiRaftUpdateConsensus`), so one slow tablet delays the lease extensions of all the others. The RPC layer already sends concurrent calls on a connection with one `writev` (`TcpStream`, up to 16 frames).
+- **Batching UpdateConsensus with ops across tablets (TiKV-style Multi-Raft).** Under load the calls are already concurrent and coalesced by the transport. Batching adds latency to the write path and couples unrelated tablets. It also does not address idle load.
+
+## Design
+
+A Raft group whose followers have everything committed and applied, and that has nothing pending, becomes dormant. Its leader stops the per-tablet heartbeats. Instead, the leader's tserver sends one `NodeHeartbeat` to each tserver that hosts followers of its dormant tablets. CockroachDB (quiesced ranges) and TiKV (hibernate regions) do the same.
+
+Dormancy is per (tablet, follower) pair. A down or lagging follower keeps the usual per-tablet heartbeats, and the tablet's other followers can still be dormant. Otherwise, while one tserver is down, almost no tablet in a three-node cluster could become dormant.
+
+Each side pushes what a node heartbeat grants into every dormant tablet: a lock and a few stores per tablet, instead of an RPC, two thread hops and two timers. Reading the state on demand instead would avoid the per-tablet loop but touches every lease and safe time reader.
+
+```mermaid
+stateDiagram-v2
+    Awake --> Entering: idle, follower caught up
+    Entering --> Awake: follower declined or reply lost
+    Entering --> Dormant: follower replied dormant
+    Dormant --> Awake: op, step-down, peer closed, node heartbeat failed, follower asked
+```
+
+`DormantRaftManager` (one per tserver) holds both sides, as `DormantLeaderSide` and `DormantFollowerSide`. They share no state and have separate mutexes. Lock order: replica state lock, the `Peer`'s dormant mutex (not its spinlock), leader side mutex; replica state lock, follower side mutex.
+
+### NodeHeartbeat
+
+A `ConsensusService` RPC from tserver A to tserver B every `raft_heartbeat_interval_ms` while A leads a tablet that is dormant toward B or has unacked changes toward B. One call is in flight per pair.
+
+Request:
+- A's uuid and instance seqno, a session and a sequence number. B ignores a sequence number at or below the last one it processed from that instance. Sequence numbers keep growing across sessions.
+- `leader_lease_duration_ms`, `ht_lease_expiration` and `propagated_hybrid_time`, computed as `RequestForPeer` computes them.
+- `acked_seq_no`: the last heartbeat whose response A processed.
+- The changes of A's dormant set toward B since `acked_seq_no`, in order: (tablet, term, added or removed).
+- `propagated_safe_time` = `min(now, majority ht lease of each tablet in the heartbeat)`.
+
+Response: B's instance seqno, `propagated_hybrid_time`, and the tablets A must wake.
+
+A lost response must not lose state, because B may have processed the request. So A resends its changes, and B resends each wake report, until `acked_seq_no` covers the heartbeat that carried them. Applying a change twice is harmless: an add only confirms an unconfirmed entry of the same term, and a remove only erases a confirmed entry of the same term. A pushes leases only from a response it received, and never into a tablet listed in it.
+
+### Entering
+
+The leader's `Peer` marks a heartbeat `dormant` when `PeerMessageQueue::CanPeerBeDormant` holds: the peer is a VOTER, it has every op, all ops are committed, the request carries an all-replicated op id, the peer reported fewer SST files than `sst_files_soft_limit` and no pending post-split compaction (checked again on the response that enters dormancy), and nothing was appended for `raft_dormant_idle_ms`. A node heartbeat carries neither the follower's SST count nor the all-replicated op id. An SST count frozen above the limit would throttle every write, and no write would get through to wake the tablet. The follower's quiescent marker needs an all-replicated op id that covers its last op, but while another follower is down that op id stops advancing, and requiring it would keep every follower of a tablet that appended awake. So a follower may enter dormancy with a stale one: the leader records that, and once its all-replicated op id covers the last op (`UpdateMajorityReplicated`), it wakes the dormant peers so they get it, and they re-enter. If it already covers the last op when the peer would enter, the peer waits for the next heartbeat instead. Both checks run under the replica state lock, so a peer cannot enter with a stale op id after the wake. The leader sends the all-replicated op id while `raft_enable_dormant_tablets` is on even with `enable_quiescent_tablets` off: quiescent tablets may be turned on while a tablet is dormant. Pre-voters and pre-observers stay awake because `Peer` promotes them from regular exchanges. Observers stay awake too.
+
+B accepts if it has nothing pending and its committed op id matches the leader's. It records the leader's term and registers the tablet as unconfirmed, then replies `dormant`. A then takes the replica state lock and checks that nothing was appended since and that no config change or step-down is pending. It adds the tablet to its set (a change to send), and stops the peer's heartbeat timer.
+
+The next node heartbeat carries the addition. B confirms the tablet if it is still unconfirmed with the same term, otherwise it asks A to wake it. B drops unconfirmed tablets after ten heartbeat intervals.
+
+### Leases and liveness
+
+On B, for each confirmed tablet, the heartbeat does what `UpdateReplica` does for an empty request: snooze the failure detector, record the old leader leases, and set `withhold_votes_until_`. It checks first, under the replica state lock, that the tablet is still a follower of A in the recorded term and was not woken. Otherwise B lists the tablet in the response. The failure detector keeps running, so when A's heartbeats stop, each tablet starts an election as it does today.
+
+On A, for each tablet in the heartbeat that B did not list, the ack raises B's lease watermarks in the queue and stores the new majority leases in `ReplicaState` directly, without the notifications strand.
+
+### Safe time
+
+On the leader, a tablet leaves every dormant set before an op gets an op id and a hybrid time (`AppendNewRoundsToQueueUnlocked`). The heartbeat reads `now` under the leader side mutex while it snapshots the set, so every later op of a tablet in that snapshot gets a hybrid time above `now`.
+
+The heartbeat's safe time is also at most the majority hybrid time lease of every tablet in it, as `PreparePeerRequest` bounds it. A's lease counts B's acks of node heartbeats as it counts UpdateConsensus responses, and a new leader of such a tablet waits out that lease, so it cannot write below the safe time. A tablet that has no lease, such as one stepping down, withholds the safe time from the whole heartbeat. B applies it to every tablet it confirmed, only if it is above the last safe time it applied. With `propagate_safe_time` off, A sends no safe time, as `PreparePeerRequest` does.
+
+### Waking
+
+On the leader, the peer leaves the set and its heartbeat timer restarts when:
+- An op is appended. This includes a write, a no-op, a config change and a `HistoryCutoffOperation`.
+- The peer is closed: step-down, losing leadership, removal from the config, shutdown.
+- B lists the tablet in a response.
+- Node heartbeats to B fail for `MinimumElectionTimeout()`, or B's instance seqno changes. Then every tablet toward B wakes, so the per-tablet path detects an unreachable B and evicts it.
+- Dormancy is turned off on A (`raft_enable_dormant_tablets` off or `enable_history_cutoff_propagation` on): every dormant tablet wakes. Turned off on B, B lists every tablet in its responses and refuses new dormant requests.
+
+Removals are sent to B in the next heartbeat. When every tablet toward B wakes, A queues no removals, which only a B that comes back could ack: it drops its changes toward B and starts a new session. It sends nothing more to B until a tablet enters again, and B drops the tablets it confirmed when a heartbeat brings a new session, before it applies the heartbeat. A builds the proxy to B from the tablet config each time a tablet enters, so a B back under the same uuid at another address gets the next heartbeat. On B, any accepted UpdateConsensus without `dormant` ends dormancy, and so does a term change or an election. Ending it removes the tablet from B's set, and B reports a confirmed tablet in its next response. So a leader that never sends another heartbeat, such as one that restarted and leads nothing, leaves no dormant tablets on B, only their wake reports until its next heartbeat. B learns that the leader restarted from a new instance seqno, and forgets the tablets it confirmed for the old instance.
+
+### Periodic leader work
+
+With `enable_history_cutoff_propagation` on, `PreparePeerRequest` also proposes history cutoff ops, which a dormant leader never runs. For now the two features are mutually exclusive: while that flag is on, the tserver's dormant manager is disabled, the same as with `raft_enable_dormant_tablets` off, so its tablets wake, neither enter dormancy nor accept it. Masters use an unsupported manager, which never enables dormancy. Supporting both is a follow-up. Dormancy is disabled the same way while `enable_multi_raft_heartbeat_batcher` is on: batched heartbeat responses never enter dormancy, and the batcher is removed anyway.
+
+## Compatibility
+
+Nothing is persisted. For now the `dormant` flag in `ConsensusRequestPB` and the `NodeHeartbeat` RPC are gated by the runtime gflag `raft_enable_dormant_tablets` (default off). An older follower ignores the unknown field and never replies `dormant`, so a leader that sends the flag too early only loses the optimization. The plan replaces the gflag with an AutoFlag of class `kLocalVolatile`, then removes `MultiRaftHeartbeatBatcher`, `MultiRaftUpdateConsensus` and their flags.
+
+## Test plan
+
+`dormant_raft-test`, on RF3 MiniClusters except where noted: in-process tservers let a test read the dormant managers, tablet peers and MVCC directly and cut connectivity between servers.
+
+- Idle tablets enter: every (tablet, follower) pair becomes dormant, stays dormant, and keeps its leader and term past several lease durations. The leader keeps the leader lease and serves strong reads.
+- A write wakes the tablet, is readable, and the tablet re-enters.
+- Follower safe time keeps advancing with wall time on a dormant follower.
+- Leadership transfer of every dormant tablet. Writes work and the tablets re-enter.
+- Leader tserver shutdown: new leaders are elected, writes work, and everything re-enters after a restart.
+- Leader tserver partitioned: the other two elect new leaders and accept writes. After healing, the old leader steps down and everything re-enters.
+- Follower tserver restart: the leaders see a new instance seqno and wake their tablets toward it. Tablets led by the other tservers keep their leaders and terms, and re-enter.
+- Follower tserver partitioned for longer than the election timeout: the leaders wake their tablets toward it and stop heartbeating it, while the tablets stay dormant toward the other follower. After healing, they re-enter, still with the same leaders.
+- Minority partition on RF5: the old leaders and one follower are cut off and the majority elects new leaders, which write. The cut-off follower's safe time stays below the new leaders' writes.
+- WAL sync: with a long `interval_durable_wal_write_ms`, the WAL of a dormant follower is synced within the interval, without waking the tablet.
+- Quiescent tablets turned on at runtime while tablets are dormant: every replica becomes quiescent.
+- A follower that entered while the other one was partitioned: once the partitioned one catches up, every replica becomes quiescent.
+- Lost NodeHeartbeat responses (test flag): no tablet changes leader, writes and reads work, and everything is dormant again once responses get through.
+- Writes racing with entering: concurrent writers with a short `raft_dormant_idle_ms`, while follower safe time is polled and must not go back. Leaders stay, every write is readable, and the MVCC checks in debug builds catch a safe time that passes an op.
+- Config change on a dormant tablet: removing a follower clears its dormant entry and writes work.
+- Turning `raft_enable_dormant_tablets` off, or `enable_history_cutoff_propagation` on, at runtime wakes every dormant tablet without leader changes; restoring the flag lets them re-enter.
+- With `enable_history_cutoff_propagation`, no tablet becomes dormant.
+
+## Plan
+
+1. Benchmark (`idle_raft_load-itest`), done. It also gives the A/B.
+2. Prototype of this design behind `raft_enable_dormant_tablets`. Same benchmark: 26 ms/s CPU per tserver instead of 350, 2.2k voluntary context switches/s instead of 31.7k, no UpdateConsensus, no leader changes.
+3. The tests in [Test plan](#test-plan).
+4. An AutoFlag of class `kLocalVolatile` instead of the gflag. Then remove `MultiRaftHeartbeatBatcher`.
+5. Follow-up: support `enable_history_cutoff_propagation`.
+
+## Open questions
+
+- Name. "Quiescent tablets" (`docdb-quiescent-tablets.md`) already means the WAL marker mode. That mode starts after 24 hours idle, while this one starts after seconds.
+- `raft_dormant_idle_ms`: entering costs one UpdateConsensus round, so a short idle period is cheap. But a tablet with one write every few seconds would switch modes all the time.
+- Observability: the number of dormant tablets as leader and as follower, the NodeHeartbeat rate, and the dormant state per peer on the consensus status page.

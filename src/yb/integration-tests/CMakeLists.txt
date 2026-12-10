@@ -246,6 +246,8 @@ YB_TEST_TARGET_LINK_LIBRARIES(sys_catalog-itest pg_wrapper_test_base)
 ADD_YB_TEST(sys_catalog_respect_affinity-test)
 ADD_YB_TEST(quiescent_tablet-itest)
 ADD_YB_TEST(restart-test)
+ADD_YB_TEST(dormant_raft-test)
+ADD_YB_TEST(idle_raft_load-itest)
 ADD_YB_TEST(yb-ts-cli-itest)
 ADD_YB_TEST_DEPENDENCIES(yb-ts-cli-itest
   yb-ts-cli)

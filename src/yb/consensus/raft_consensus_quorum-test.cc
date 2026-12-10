@@ -36,6 +36,7 @@
 #include "yb/common/wire_protocol-test-util.h"
 
 #include "yb/consensus/consensus-test-util.h"
+#include "yb/consensus/dormant_raft.h"
 #include "yb/consensus/log.h"
 #include "yb/consensus/log.messages.h"
 #include "yb/consensus/log_index.h"
@@ -199,7 +200,8 @@ class RaftConsensusQuorumTest : public YBTest {
           proxy_factory.get(),
           queue.get(),
           pool_token.get(),
-          nullptr);
+          nullptr,
+          DormantRaftManager::Unsupported());
 
       consensus::RetryableRequests retryable_requests(
           parent_mem_trackers_[i],

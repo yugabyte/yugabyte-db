@@ -299,6 +299,10 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
 
   const NodeInstancePB& NodeInstance() const override;
 
+  consensus::DormantRaftManager& dormant_raft_manager() const override {
+    return *dormant_raft_manager_;
+  }
+
   Status GetRegistration(ServerRegistrationPB* reg) const override;
 
   // Initiate remote bootstrap of the specified tablet.
@@ -1027,6 +1031,7 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
   tablet::TabletOptions tablet_options_;
 
   std::unique_ptr<consensus::MultiRaftManager> multi_raft_manager_;
+  std::unique_ptr<consensus::DormantRaftManager> dormant_raft_manager_;
 
   TabletPeers shutting_down_peers_;
 
