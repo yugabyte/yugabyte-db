@@ -267,6 +267,9 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   // Tasks that modify cluster placement.
   // If one of such tasks is failed, we should not allow starting most of other tasks,
   // until failed task is retried.
+  // The default of yb.task.universe_unlock_retry_timeout.
+  private static final Duration UNLOCK_RETRY_TIMEOUT_FALLBACK = Duration.ofMinutes(2);
+
   private static final Set<TaskType> PLACEMENT_MODIFICATION_TASKS =
       ImmutableSet.of(
           TaskType.CreateUniverse,
@@ -1756,9 +1759,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   // longer exists are not retried. The sleep is not abort-aware because the unlock also runs while
   // a task is being aborted.
   private Universe saveUnlockWithRetry(UUID universeUUID, UniverseUpdater updater) {
-    long deadlineMs =
-        System.currentTimeMillis()
-            + confGetter.getGlobalConf(GlobalConfKeys.universeUnlockRetryTimeout).toMillis();
+    long startMs = System.currentTimeMillis();
     AtomicBoolean refused = new AtomicBoolean();
     int attempt = 0;
     while (true) {
@@ -1777,7 +1778,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       } catch (RuntimeException e) {
         if (refused.get()
             || e instanceof PlatformServiceException
-            || System.currentTimeMillis() >= deadlineMs) {
+            || System.currentTimeMillis() - startMs >= unlockRetryTimeoutMs()) {
           throw e;
         }
         long delayMs = Util.getExponentialBackoffDelayMs(1000, 15000, attempt++);
@@ -1789,6 +1790,18 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           throw e;
         }
       }
+    }
+  }
+
+  // Read after a failure rather than before the first attempt, so that the unlock is retried even
+  // when this read fails, as it can on the same database error.
+  private long unlockRetryTimeoutMs() {
+    try {
+      return confGetter.getGlobalConf(GlobalConfKeys.universeUnlockRetryTimeout).toMillis();
+    } catch (RuntimeException e) {
+      log.warn(
+          "Failed to read the unlock retry timeout, using {}", UNLOCK_RETRY_TIMEOUT_FALLBACK, e);
+      return UNLOCK_RETRY_TIMEOUT_FALLBACK.toMillis();
     }
   }
 

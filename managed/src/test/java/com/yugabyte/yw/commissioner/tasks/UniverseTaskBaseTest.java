@@ -24,8 +24,10 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -865,6 +867,32 @@ public class UniverseTaskBaseTest extends FakeDBApplication {
     assertFalse(details.updateInProgress);
     assertNull(details.lockingTaskUUID);
     assertFalse(universeTaskBase.getOrCreateExecutionContext().isUniverseLocked(universeUUID));
+  }
+
+  @Test
+  public void testUnlockRetriesWhenTimeoutCannotBeRead() {
+    RuntimeConfGetter confGetter = spy(app.injector().instanceOf(RuntimeConfGetter.class));
+    doThrow(new RuntimeException("database unavailable"))
+        .when(confGetter)
+        .getGlobalConf(GlobalConfKeys.universeUnlockRetryTimeout);
+    when(baseTaskDependencies.getConfGetter()).thenReturn(confGetter);
+    universeTaskBase = new TestUniverseTaskBase();
+    UUID universeUUID = createLockedUniverse();
+    AtomicInteger attempts = new AtomicInteger();
+    try (MockedStatic<Universe> universeMock = mockStatic(Universe.class, CALLS_REAL_METHODS)) {
+      universeMock
+          .when(() -> Universe.saveDetails(eq(universeUUID), any(), eq(false)))
+          .thenAnswer(
+              invocation -> {
+                if (attempts.getAndIncrement() == 0) {
+                  throw new RuntimeException("database unavailable");
+                }
+                return invocation.callRealMethod();
+              });
+      universeTaskBase.unlockUniverseForUpdate(universeUUID);
+    }
+    assertEquals(2, attempts.get());
+    assertFalse(Universe.getOrBadRequest(universeUUID).getUniverseDetails().updateInProgress);
   }
 
   @Test
