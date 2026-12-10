@@ -33,6 +33,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -553,6 +554,33 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
   HybridTime TEST_LastSnapshotHybridTime(const SnapshotScheduleId& schedule_id) const
       EXCLUDES(snapshot_schedule_info_mutex_);
 
+  // Creates or reopens the tserver-local copy of the master system catalog tablet and returns its
+  // peer, started as the only voter of its own Raft group. Sets committed_op_id to the last
+  // committed op id of the copy's log as opened, before the copy appends any entry of its own. On
+  // failure no peer of the copy is left running.
+  //
+  // The peer is deliberately not registered in tablet_map_: every tablet in that map is reported
+  // to master in the heartbeat tablet report, and master's report processing would treat a
+  // tserver-hosted replica of the system catalog tablet as a stray one and order it deleted.
+  // Nothing else on this tserver can therefore resolve it by tablet id; the only handle on it is
+  // the returned peer, held by LocalCatalogCopy.
+  //
+  // When the local copy already exists on disk in a servable state and force_reseed is false, it
+  // is reopened without contacting the source. Otherwise its data is deleted and a fresh copy is
+  // fetched by remote bootstrap from source_tablet_id on the peer at source_addr.
+  Result<std::shared_ptr<tablet::TabletPeer>> OpenOrCreateLocalCatalogTablet(
+      const TabletId& local_tablet_id, const TabletId& source_tablet_id,
+      const PeerId& source_uuid, const HostPort& source_addr, bool force_reseed,
+      OpId* committed_op_id);
+
+  // Shuts the local copy down and deletes its data, WAL, consensus metadata and superblock.
+  Status DeleteLocalCatalogTablet(
+      const TabletId& local_tablet_id, const std::shared_ptr<tablet::TabletPeer>& peer);
+
+  // Elects the tserver-local copy of the master system catalog tablet leader of its own
+  // single-peer group, unless its failure detector has already done so.
+  Status MakeLocalCatalogTabletLeader(const tablet::TabletPeerPtr& tablet_peer);
+
  private:
   FRIEND_TEST(TsTabletManagerTest, TestTombstonedTabletsAreUnregistered);
   friend class ComputeDbHistoryRetentionPinCutoffTest;
@@ -634,6 +662,21 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
   void OpenTablet(const scoped_refptr<tablet::RaftGroupMetadata>& meta,
                   const scoped_refptr<TransitionInProgressDeleter>& deleter,
                   std::optional<OpId> split_child_flushed_op_id);
+
+  // Bootstraps and starts tablet_peer. Split out of OpenTablet so that the tserver-local copy of
+  // the master system catalog tablet, whose peer is not in tablet_map_, can be opened by the same
+  // code. private_copy is set for that copy: its consensus config is forced back to this server
+  // alone after the log replay, because the replayed log carries the source group's config
+  // changes; its consensus starts at the last committed entry of the replayed log, dropping the
+  // uncommitted tail; and its Tablet is built as a system catalog tablet so that it gets the
+  // transaction participant that resolves the catalog transactions in that log.
+  void OpenTabletPeer(
+      const scoped_refptr<tablet::RaftGroupMetadata>& meta,
+      const std::shared_ptr<tablet::TabletPeer>& tablet_peer,
+      const scoped_refptr<TransitionInProgressDeleter>& deleter,
+      bool private_copy,
+      std::optional<OpId> split_child_flushed_op_id = std::nullopt,
+      OpId* private_copy_committed_op_id = nullptr);
 
   // Open a tablet whose metadata has already been loaded.
   void BootstrapAndInitTablet(const scoped_refptr<tablet::RaftGroupMetadata>& meta,
@@ -775,6 +818,12 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
   void StepDownLocalLeaders();
 
   docdb::HistoryCutoff AllowedHistoryCutoff(tablet::RaftGroupMetadata* metadata);
+
+  // The allowed history cutoff of the tserver-local copy of the master system catalog tablet. The
+  // copy holds master's system catalog, so it follows the retention master applies to that data,
+  // timestamp_syscatalog_history_retention_interval_sec, rather than the user tablet retention.
+  docdb::HistoryCutoff LocalCatalogAllowedHistoryCutoff();
+
 
   template <class Key>
   Result<tablet::TabletPeerPtr> DoGetServingTablet(const Key& tablet_id) const;
@@ -935,6 +984,12 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
 
   // Lock-free mirror of state_ transitioning to MANAGER_QUIESCING. See IsShutdownStarted.
   std::atomic<bool> shutdown_started_{false};
+
+  // OpenOrCreateLocalCatalogTablet calls in progress. StartShutdown waits for them to return
+  // before it shuts down what an open uses.
+  std::mutex local_catalog_open_mutex_;
+  std::condition_variable local_catalog_open_cv_;
+  int local_catalog_opens_ GUARDED_BY(local_catalog_open_mutex_) = 0;
 
   // Thread pool used to perform fsync operations corresponding to log::Log of each tablet_peer
   std::unique_ptr<ThreadPool> log_sync_pool_;
