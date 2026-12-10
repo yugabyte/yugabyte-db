@@ -19,6 +19,7 @@ import com.yugabyte.yw.models.AccessKey;
 import com.yugabyte.yw.models.Audit;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.common.YbaApi;
 import com.yugabyte.yw.models.common.YbaApi.YbaApiVisibility;
 import com.yugabyte.yw.rbac.annotations.AuthzPath;
@@ -207,6 +208,15 @@ public class AccessKeyController extends AuthenticatedController {
           FORBIDDEN,
           String.format(
               "Cannot delete access key %s: %d universe(s) use it", keyCode, universesUsingKey));
+    }
+    // A rotation installs its new key on the nodes and removes the old one before any universe
+    // names the new key, so no key of the provider can be told unused until the rotation ends.
+    if (TaskInfo.hasIncompleteAccessKeyRotation(providerUUID)) {
+      throw new PlatformServiceException(
+          CONFLICT,
+          String.format(
+              "Cannot delete access key %s: an access key rotation on the provider is in progress",
+              keyCode));
     }
 
     LOG.info(

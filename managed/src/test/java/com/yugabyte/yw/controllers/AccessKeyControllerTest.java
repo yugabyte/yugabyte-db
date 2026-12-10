@@ -29,6 +29,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.mvc.Http.Status.BAD_REQUEST;
+import static play.mvc.Http.Status.CONFLICT;
 import static play.mvc.Http.Status.FORBIDDEN;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 import static play.test.Helpers.contentAsString;
@@ -38,6 +39,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableList;
 import com.yugabyte.yw.commissioner.Common;
+import com.yugabyte.yw.commissioner.tasks.params.RotateAccessKeyParams;
 import com.yugabyte.yw.common.AccessManager;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
@@ -55,8 +57,10 @@ import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.FileData;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
+import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
+import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.rbac.ResourceGroup;
 import com.yugabyte.yw.models.rbac.ResourceGroup.ResourceDefinition;
 import com.yugabyte.yw.models.rbac.Role;
@@ -1024,6 +1028,36 @@ public class AccessKeyControllerTest extends FakeDBApplication {
     assertEquals(FORBIDDEN, result.status());
     assertNotNull(AccessKey.get(defaultProvider.getUuid(), "read-replica-key"));
     assertAuditEntry(0, defaultCustomer.getUuid());
+  }
+
+  @Test
+  public void testDeleteAccessKeyDuringRotation() {
+    createAccessKey("demo-access");
+    AccessKey newKey = createAccessKey("new-key");
+    Universe universe = createUniverse();
+    // No universe names the new key until the rotation's last subtask runs.
+    TaskInfo rotation = new TaskInfo(TaskType.RotateAccessKey, null);
+    rotation.setOwner("test");
+    rotation.setTaskState(TaskInfo.State.Running);
+    rotation.setTaskParams(
+        Json.toJson(
+            new RotateAccessKeyParams(
+                defaultCustomer.getUuid(),
+                defaultProvider.getUuid(),
+                universe.getUniverseUUID(),
+                newKey)));
+    rotation.save();
+
+    Result result =
+        assertPlatformException(() -> deleteAccessKey(defaultProvider.getUuid(), "new-key"));
+    assertEquals(CONFLICT, result.status());
+    assertNotNull(AccessKey.get(defaultProvider.getUuid(), "new-key"));
+    assertAuditEntry(0, defaultCustomer.getUuid());
+
+    rotation.setTaskState(TaskInfo.State.Success);
+    rotation.save();
+    assertOk(deleteAccessKey(defaultProvider.getUuid(), "new-key"));
+    assertNull(AccessKey.get(defaultProvider.getUuid(), "new-key"));
   }
 
   @Test
