@@ -198,6 +198,14 @@ extern struct YbPgExecOutParam *yb_osc_backfill_out_param;
 extern bool yb_osc_backfill_outer_started;
 
 /*
+ * Non-zero while the online schema change lifecycle runs an ALTER TABLE ...
+ * CONCURRENTLY job's own DDL, which YBCExecAlterTable marks for the master.
+ * Every increment is undone in PG_FINALLY.
+ */
+extern int	yb_osc_internal_ddl_depth;
+extern bool YbOscIsInternalDdl(void);
+
+/*
  * Whether the object locks this backend requests may pass an online schema
  * change fence: the given job's (0 for none), or any.  Callers restore the
  * previous setting in PG_FINALLY.

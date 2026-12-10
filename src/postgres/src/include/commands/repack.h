@@ -69,4 +69,9 @@ extern void ProcessRepackMessages(void);
 extern void RepackWorkerMain(Datum main_arg);
 extern bool AmRepackWorker(void);
 
+/* YB declarations */
+extern void YbSwapRelationFiles(Oid r1, Oid r2, bool is_internal,
+								TransactionId frozenXid,
+								MultiXactId cutoffMulti);
+
 #endif							/* REPACK_H */

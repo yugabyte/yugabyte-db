@@ -396,6 +396,10 @@ message PgAlterTableRequestPB {
   // Set when the request drops columns: innermost sub-transaction that a rollback can still
   // target, not counting the per-statement ones of READ COMMITTED. 0 means unset.
   uint32 innermost_savepoint_sub_transaction_id = 13;
+  // See AlterTableRequestPB.yb_online_schema_change_internal_ddl.
+  bool yb_online_schema_change_internal_ddl = 14;
+  // See AlterTableRequestPB.pg_table_id.
+  bytes pg_table_id = 15;
 }
 
 message PgAlterTableResponsePB {
