@@ -1934,6 +1934,48 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     assertTrue(commissioner.canTaskRollbackDetailed(rerun));
   }
 
+  @Test
+  public void testRollbackOfSafeWindowRerunRestoresTheFirstAttemptsBefore()
+      throws InterruptedException {
+    TaskInfo rerun = rerunMemoryEditAbortedAfterFreeze(/* firstAttemptCrossesCheckpoint */ false);
+    double memoryBefore =
+        firstAttemptBefore.getPrimaryCluster().userIntent.tserverK8SNodeResourceSpec.memoryGib;
+    Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    when(mockKubernetesManager.getPodInfos(any(), any(), any()))
+        .thenReturn(
+            rollbackPods(universe.getUniverseDetails().getPrimaryCluster().userIntent.numNodes));
+    TaskInfo rollbackInfo = submitRollbackEditKubernetesUniverse(rerun, universe);
+    assertEquals(describeFailure(rollbackInfo), Success, rollbackInfo.getTaskState());
+
+    // The helm upgrades the rollback renders carry the memory from before the first attempt.
+    List<KubernetesCommandExecutor.Params> helmUpgrades =
+        rollbackInfo.getSubTasks().stream()
+            .filter(t -> t.getTaskType() == TaskType.KubernetesCommandExecutor)
+            .map(t -> Json.fromJson(t.getTaskParams(), KubernetesCommandExecutor.Params.class))
+            .filter(p -> p.commandType == HELM_UPGRADE)
+            .collect(Collectors.toList());
+    assertFalse(helmUpgrades.isEmpty());
+    for (KubernetesCommandExecutor.Params p : helmUpgrades) {
+      assertEquals(
+          memoryBefore,
+          p.universeDetails.getPrimaryCluster().userIntent.tserverK8SNodeResourceSpec.memoryGib,
+          0);
+    }
+    universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    assertEquals(
+        memoryBefore,
+        universe
+            .getUniverseDetails()
+            .getPrimaryCluster()
+            .userIntent
+            .tserverK8SNodeResourceSpec
+            .memoryGib,
+        0);
+    assertTrue(universe.getUniverseDetails().updateSucceeded);
+    assertNull(universe.getUniverseDetails().placementModificationTaskUuid);
+    assertNull(universe.getStateTransitionDetails());
+  }
+
   /**
    * Expands the single-AZ universe from 3 to 5 tservers, aborts the edit just before
    * MarkRollbackUnsafe (after the new pods were recorded), and rolls it back. The master leader
