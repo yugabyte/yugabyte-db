@@ -45,11 +45,12 @@ import org.yb.client.YBClientApi;
 @Slf4j
 public class ValidateGFlags extends UniverseDefinitionTaskBase {
 
-  // glog FATAL line, e.g. "F0101 00:00:00.000000 12345 flags.cc:700] Check failed: ...". The DB's
-  // own flag checks (preview flags, delayed validators) abort with this instead of printing the
-  // gflags library's "ERROR: ..." line.
-  private static final Pattern GLOG_FATAL_LINE =
-      Pattern.compile("^F\\d{4} \\d{2}:\\d{2}:\\d{2}\\.\\d+(\\s+\\d+)?\\s+\\S+:\\d+\\]");
+  // glog ERROR or FATAL line. The DB's flag validators give their reason on an ERROR line (e.g.
+  // "E0101 00:00:00.000000 12345 common_flags.cc:249] Invalid value '11' for flag 'x': Must be at
+  // least 16") before gflags' own "ERROR: failed validation ..." line, which names only the flag.
+  // The DB's own flag checks (preview flags, delayed validators) abort with a FATAL ("F...") line.
+  private static final Pattern GLOG_ERROR_OR_FATAL_LINE =
+      Pattern.compile("^[EF]\\d{4} \\d{2}:\\d{2}:\\d{2}\\.\\d+(\\s+\\d+)?\\s+\\S+:\\d+\\]");
 
   private static final int MAX_BINARY_OUTPUT_IN_ERROR = 1000;
 
@@ -225,7 +226,14 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
         log.info("Completed gflags validation for AZ {}", azUuid);
       } catch (Exception e) {
         log.warn("Failed to validate gflags in AZ {} (going to next AZ)", azUuid, e);
-        azFailures.add(String.format("AZ %s: %s", azUuid, e.getMessage()));
+        // Not every path below redacts its message (e.g. the RPC path and CSV parse errors), and
+        // this one ends up in the persisted task error.
+        azFailures.add(
+            String.format(
+                "AZ %s: %s",
+                azUuid,
+                RedactingService.redactSensitiveInfoInString(
+                    e.getMessage(), taskParams().ybSoftwareVersion, gFlagsValidation)));
       }
     }
 
@@ -641,7 +649,7 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
 
   private static boolean isDiagnosticLine(String line) {
     String trimmed = line.trim();
-    return trimmed.contains("ERROR") || GLOG_FATAL_LINE.matcher(trimmed).find();
+    return trimmed.contains("ERROR") || GLOG_ERROR_OR_FATAL_LINE.matcher(trimmed).find();
   }
 
   /** True if the yb-server binary ran and rejected the flags, as opposed to failing to run. */
