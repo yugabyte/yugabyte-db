@@ -850,8 +850,8 @@ yb-admin \
 * *master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
 * *table-id*: UUID of the table to hash. Obtain this from [list_tables](#list-tables).
 * *read-ht*: Hybrid timestamp at which to read, as a 64-bit integer. Defaults to the current time; pass `0` to keep the default when supplying later positional arguments. Use the same value on both clusters when comparing hashes. To compare an xCluster target with its source, take the database's `safe_time_epoch` from [get_xcluster_safe_time](#get-xcluster-safe-time) on the target and multiply it by 4096.
-* *start-key-hex*: Inclusive lower bound of the key range to hash, as the hex encoding of a tablet's `partition_key_start` from [list_tablets](#list-tablets). Pass an empty string (`""`) for no lower bound.
-* *end-key-hex*: Exclusive upper bound of the key range, as the hex encoding of `partition_key_end`. `list_tablets` shows `partition_key_end` as inclusive, so add 1 to match this exclusive bound; use an empty bound for the last tablet's `0xFFFF` end. Pass an empty string (`""`) for no upper bound.
+* *start-key-hex*: Inclusive lower bound of the key range to hash, hex-encoded. Pass an empty string (`""`) for no lower bound. To take bounds from [list_tablets](#list-tablets), see the partition-key range example below.
+* *end-key-hex*: Exclusive upper bound of the key range, hex-encoded. Pass an empty string (`""`) for no upper bound.
 
 **Notes**
 
@@ -873,7 +873,7 @@ yb-admin \
 
 ```output
 Processing 3 tablets for table 000030af000030008000000000004000
-Read HT: { years: 55 days: 142 time: 12:34:56.000000 }
+Read HT: { days: 20231 time: 12:34:56.000000 }
 Tablet ID: cea3aaac2f10460a880b0b4a2a4b652a
     Row count: 100
     XOR hash: 3825474321
