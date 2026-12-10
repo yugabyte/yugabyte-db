@@ -910,6 +910,57 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
             .getRollbackSupported());
   }
 
+  /**
+   * A rerun's capacity reservation runs after the failed attempt changed nodes, so its failure is
+   * not an auto-rollback: the rerun keeps the lock and the attempt's checkpoint.
+   */
+  @Test
+  public void testRerunFailingCapacityReservationKeepsTheCheckpoint() {
+    factory
+        .globalRuntimeConf()
+        .setValue(ProviderConfKeys.enableCapacityReservationAws.getKey(), "true");
+    factory.globalRuntimeConf().setValue("yb.task.capacity_reservation.max_retries", "1");
+    factory.globalRuntimeConf().setValue("yb.task.capacity_reservation.retry_delay_seconds", "0");
+    Region crRegion = prepareOsUpgradeUniverse(defaultProvider, ApiUtils.UTIL_INST_TYPE);
+    AtomicInteger replacements = new AtomicInteger();
+    doAnswer(
+            inv ->
+                replacements.incrementAndGet() > 1
+                    ? ShellResponse.create(1, "Failed to update the boot volume")
+                    : new ShellResponse())
+        .when(mockNodeManager)
+        .nodeCommand(eq(NodeCommandType.Replace_Root_Volume), any());
+    TaskInfo failedTask = submitOsUpgradeWithCapacityReservation(crRegion);
+    assertEquals(TaskInfo.State.Failure, failedTask.getTaskState());
+    defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    NodeDetails finished =
+        defaultUniverse.getNodes().stream().filter(n -> n.machineImage != null).findFirst().get();
+    assertNull(
+        beforeNode(defaultUniverse.getStateTransitionDetails(), finished.nodeName).machineImage);
+
+    doAnswer(
+            inv -> {
+              throw new RuntimeException("Insufficient capacity");
+            })
+        .when(cloudAPI)
+        .createCapacityReservation(
+            any(), anyString(), anyString(), anyString(), anyString(), any(Integer.class), any());
+    // A new submission, not a retry.
+    TaskInfo rerun = submitOsUpgradeWithCapacityReservation(crRegion);
+    assertEquals(TaskInfo.State.Failure, rerun.getTaskState());
+    assertTrue(
+        rerun.getSubTasks().stream()
+            .anyMatch(
+                t ->
+                    t.getTaskType() == TaskType.DoCapacityReservation
+                        && t.getTaskState() == TaskInfo.State.Failure));
+    Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    assertFalse(universe.getUniverseDetails().autoRollbackPerformed);
+    assertEquals(rerun.getUuid(), universe.getUniverseDetails().placementModificationTaskUuid);
+    assertNotNull(universe.getNode(finished.nodeName).machineImage);
+    assertNull(beforeNode(universe.getStateTransitionDetails(), finished.nodeName).machineImage);
+  }
+
   private static NodeDetails beforeNode(StateTransitionDetails checkpoint, String nodeName) {
     return checkpoint.getBeforeUniverseDetails().nodeDetailsSet.stream()
         .filter(n -> n.nodeName.equals(nodeName))
