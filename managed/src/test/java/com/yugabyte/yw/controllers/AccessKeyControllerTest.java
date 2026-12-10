@@ -29,6 +29,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.mvc.Http.Status.BAD_REQUEST;
+import static play.mvc.Http.Status.FORBIDDEN;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 import static play.test.Helpers.contentAsString;
 
@@ -41,15 +42,20 @@ import com.yugabyte.yw.common.AccessManager;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.rbac.Permission;
 import com.yugabyte.yw.common.rbac.PermissionInfo.Action;
 import com.yugabyte.yw.common.rbac.PermissionInfo.ResourceType;
 import com.yugabyte.yw.controllers.handlers.AccessKeyHandler;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.AccessKey;
 import com.yugabyte.yw.models.AccessKey.KeyInfo;
 import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.FileData;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
+import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
 import com.yugabyte.yw.models.rbac.ResourceGroup;
 import com.yugabyte.yw.models.rbac.ResourceGroup.ResourceDefinition;
@@ -953,5 +959,85 @@ public class AccessKeyControllerTest extends FakeDBApplication {
         assertPlatformException(
             () -> AccessKey.getOrBadRequest(defaultProvider.getUuid(), "key-code-1"));
     assertBadRequest(result, "KeyCode not found: key-code-1");
+  }
+
+  private AccessKey createAccessKey(String keyCode) {
+    KeyInfo keyInfo = new KeyInfo();
+    keyInfo.publicKey = createTempFile("PUBLIC-KEY");
+    keyInfo.privateKey = createTempFile("PRIVATE-KEY");
+    return AccessKey.create(defaultProvider.getUuid(), keyCode, keyInfo);
+  }
+
+  // The universe's primary cluster is on defaultProvider and uses the key "demo-access".
+  private Universe createUniverse() {
+    return ModelFactory.createUniverse(
+        "universe-1", defaultCustomer.getId(), Common.CloudType.onprem);
+  }
+
+  @Test
+  public void testDeleteAccessKeyNotUsedByAnyUniverse() {
+    createAccessKey("demo-access");
+    AccessKey oldKey = createAccessKey("old-key");
+    createUniverse();
+
+    Result result = deleteAccessKey(defaultProvider.getUuid(), "old-key");
+    assertOk(result);
+    assertNull(AccessKey.get(defaultProvider.getUuid(), "old-key"));
+    assertTrue(Files.notExists(Paths.get(oldKey.getKeyInfo().privateKey)));
+    assertNotNull(AccessKey.get(defaultProvider.getUuid(), "demo-access"));
+    assertAuditEntry(1, defaultCustomer.getUuid());
+  }
+
+  @Test
+  public void testDeleteAccessKeyUsedByPrimaryCluster() {
+    AccessKey key = createAccessKey("demo-access");
+    createUniverse();
+
+    Result result =
+        assertPlatformException(() -> deleteAccessKey(defaultProvider.getUuid(), "demo-access"));
+    assertEquals(FORBIDDEN, result.status());
+    assertErrorResponse(result, "Cannot delete access key demo-access: 1 universe(s) use it");
+    assertNotNull(AccessKey.get(defaultProvider.getUuid(), "demo-access"));
+    assertTrue(Files.exists(Paths.get(key.getKeyInfo().privateKey)));
+    assertAuditEntry(0, defaultCustomer.getUuid());
+  }
+
+  @Test
+  public void testDeleteAccessKeyUsedByReadReplica() {
+    createAccessKey("demo-access");
+    createAccessKey("read-replica-key");
+    Universe universe = createUniverse();
+    Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> {
+          UniverseDefinitionTaskParams details = u.getUniverseDetails();
+          UserIntent readReplicaIntent = details.getPrimaryCluster().userIntent.clone();
+          TestUtils.existingProviderInitializer(readReplicaIntent)
+              .setAccessCode("read-replica-key");
+          details.upsertCluster(readReplicaIntent, null, null, UUID.randomUUID());
+          u.setUniverseDetails(details);
+        });
+
+    Result result =
+        assertPlatformException(
+            () -> deleteAccessKey(defaultProvider.getUuid(), "read-replica-key"));
+    assertEquals(FORBIDDEN, result.status());
+    assertNotNull(AccessKey.get(defaultProvider.getUuid(), "read-replica-key"));
+    assertAuditEntry(0, defaultCustomer.getUuid());
+  }
+
+  @Test
+  public void testDeleteAccessKeyWithMissingFile() throws IOException {
+    AccessKey key = createAccessKey("key-code-1");
+    String privateKey = key.getKeyInfo().privateKey;
+    String privateKeyRelativePath = FileData.getRelativePath(privateKey);
+    FileData.create(UUID.randomUUID(), privateKeyRelativePath, "pem", "PRIVATE-KEY");
+    Files.delete(Paths.get(privateKey));
+
+    Result result = deleteAccessKey(defaultProvider.getUuid(), "key-code-1");
+    assertOk(result);
+    assertNull(AccessKey.get(defaultProvider.getUuid(), "key-code-1"));
+    assertTrue(Files.notExists(Paths.get(key.getKeyInfo().publicKey)));
+    assertNull(FileData.getFromFile(privateKeyRelativePath));
   }
 }

@@ -256,31 +256,29 @@ public class AccessKeyHandler {
     return newAccessKey;
   }
 
+  // A key file that is already gone must not block deleting the key. Its file_data row is deleted
+  // either way: on startup YBA writes every file_data row with no file on disk back to disk.
   public void deleteFile(String filePath) {
-    if (!new File(filePath).delete()) {
+    if (StringUtils.isBlank(filePath)) {
+      return;
+    }
+    File file = new File(filePath);
+    if (file.exists() && !file.delete()) {
       log.error("Failed to delete {}", filePath);
       throw new PlatformServiceException(
           BAD_REQUEST, String.format("Failed to delete %s", filePath));
     }
-    // Delete the key from file_data
     FileData.deleteFileFromDB(filePath);
   }
 
   public void delete(AccessKey accessKey) {
     KeyInfo keyInfo = accessKey.getKeyInfo();
 
-    // Delete the key from FS : publicKey, privateKey, vault_password, vaultFile
     try {
       deleteFile(keyInfo.publicKey);
       deleteFile(keyInfo.privateKey);
-      // Allow deletion of old files.
-      if (StringUtils.isNotBlank(keyInfo.vaultFile)) {
-        deleteFile(keyInfo.vaultFile);
-      }
-      // Allow deletion of old files.
-      if (StringUtils.isNotBlank(keyInfo.vaultPasswordFile)) {
-        deleteFile(keyInfo.vaultPasswordFile);
-      }
+      deleteFile(keyInfo.vaultFile);
+      deleteFile(keyInfo.vaultPasswordFile);
     } catch (Exception e) {
       log.error("Failed to delete access key with error: ", e);
       throw new PlatformServiceException(
