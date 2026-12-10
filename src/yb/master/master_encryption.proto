@@ -39,35 +39,50 @@ message SetEncryptionAlgorithmResponsePB {
   optional MasterErrorPB error = 1;
 }
 
-message PruneUniverseKeysRequestPB {
-  // Report which keys are in use and which would be pruned, without changing the registry.
-  optional bool dry_run = 1;
+// A universe key in the registry, used by files on some tablet server, or both.
+message UniverseKeyUsagePB {
+  optional bytes universe_key_id = 1;
+  // False for a key that some file uses but the registry lacks: that file cannot be read.
+  optional bool in_registry = 2;
+  // The key new files are encrypted with. It cannot be removed while encryption is enabled.
+  optional bool is_latest = 3;
+  // Zero when the key is not in the registry.
+  optional uint32 key_size_bytes = 4;
+  optional uint64 files = 5;
+  optional uint64 bytes = 6;
+  // Tablet servers with files under the key, or that may write new files under it. The key is in
+  // use exactly when this is non-empty, even with files at zero.
+  repeated bytes tserver_uuids = 7;
 }
 
-message PruneUniverseKeysResponsePB {
+// What prevents a complete answer: a tablet server that is down, unknown, unreachable, has
+// unreadable files, or moved files while they were read.
+message UniverseKeyUsageBlockerPB {
+  // Empty for a blocker that is not about one tablet server.
+  optional bytes tserver_uuid = 1;
+  optional string reason = 2;
+}
+
+message GetUniverseKeyUsageRequestPB {
+}
+
+message GetUniverseKeyUsageResponsePB {
   optional MasterErrorPB error = 1;
+  // Every key in the registry, and every key some file uses.
+  repeated UniverseKeyUsagePB keys = 2;
+  // While there are blockers, a key reported as unused may still be in use.
+  repeated UniverseKeyUsageBlockerPB blockers = 3;
+}
 
-  // Universe keys that encrypt the data keys of files on some tserver.
-  message KeyUsage {
-    optional bytes universe_key_id = 1;
-    optional uint64 files = 2;
-    optional uint64 bytes = 3;
-    repeated bytes tserver_uuids = 4;
-  }
-  repeated KeyUsage keys_in_use = 2;
-  // Keys removed from the registry, or with dry_run, the keys that would be removed. Empty while
-  // there are blockers.
-  repeated bytes pruned_key_ids = 3;
+message RemoveUniverseKeysRequestPB {
+  // Backups are not checked: the caller must keep every key that a backup it may restore needs.
+  repeated bytes universe_key_ids = 1;
+}
 
-  // What prevents a complete answer: a tablet server that is down, unknown, unreachable, has
-  // unreadable files or is running a remote bootstrap. Only a dry run returns blockers, next to the
-  // usage collected from the other tablet servers; a prune with blockers fails.
-  message Blocker {
-    // Empty for a blocker that is not about one tablet server.
-    optional bytes tserver_uuid = 1;
-    optional string reason = 2;
-  }
-  repeated Blocker blockers = 4;
+message RemoveUniverseKeysResponsePB {
+  // Set, and nothing removed, if any listed key is not in the registry, is the latest key while
+  // encryption is enabled, or is in use, or if there are blockers.
+  optional MasterErrorPB error = 1;
 }
 
 message IsEncryptionEnabledRequestPB {
@@ -122,7 +137,8 @@ service MasterEncryption {
   rpc SetEncryptionAlgorithm(SetEncryptionAlgorithmRequestPB)
       returns (SetEncryptionAlgorithmResponsePB);
 
-  rpc PruneUniverseKeys(PruneUniverseKeysRequestPB) returns (PruneUniverseKeysResponsePB);
+  rpc GetUniverseKeyUsage(GetUniverseKeyUsageRequestPB) returns (GetUniverseKeyUsageResponsePB);
+  rpc RemoveUniverseKeys(RemoveUniverseKeysRequestPB) returns (RemoveUniverseKeysResponsePB);
 
   rpc AddUniverseKeys(AddUniverseKeysRequestPB)  returns (AddUniverseKeysResponsePB);
   rpc GetUniverseKeyRegistry(GetUniverseKeyRegistryRequestPB)

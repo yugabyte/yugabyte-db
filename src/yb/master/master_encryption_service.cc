@@ -39,28 +39,18 @@ class MasterEncryptionServiceImpl : public MasterServiceBase, public MasterEncry
     (GetFullUniverseKeyRegistry)
   )
 
-  // Responds once every tablet server has reported its key usage, instead of holding an RPC thread
-  // while they do.
-  void PruneUniverseKeys(
-      const PruneUniverseKeysRequestPB* req, PruneUniverseKeysResponsePB* resp,
+  // These respond once every tablet server has reported its key usage, instead of holding an RPC
+  // thread while they do.
+  void GetUniverseKeyUsage(
+      const GetUniverseKeyUsageRequestPB* req, GetUniverseKeyUsageResponsePB* resp,
       rpc::RpcContext rpc) override {
-    std::optional<LeaderEpoch> epoch;
-    {
-      SCOPED_LEADER_SHARED_LOCK(leader_lock, server_->catalog_manager_impl());
-      if (!leader_lock.CheckIsInitializedAndIsLeaderOrRespond(resp, &rpc)) {
-        return;
-      }
-      epoch = leader_lock.epoch();
-    }
-    // Not under the leader lock: with no tablet server to ask, PruneUniverseKeys finishes on this
-    // thread and takes the lock itself.
-    auto rpc_ptr = std::make_shared<rpc::RpcContext>(std::move(rpc));
-    server_->catalog_manager_impl()->PruneUniverseKeys(
-        req, resp, rpc_ptr->GetClientDeadline(), *epoch,
-        [resp, rpc_ptr](const Status& status) {
-          CheckRespErrorOrSetUnknown(status, resp);
-          rpc_ptr->RespondSuccess();
-        });
+    HandleUniverseKeyUsage(&CatalogManager::GetUniverseKeyUsage, req, resp, std::move(rpc));
+  }
+
+  void RemoveUniverseKeys(
+      const RemoveUniverseKeysRequestPB* req, RemoveUniverseKeysResponsePB* resp,
+      rpc::RpcContext rpc) override {
+    HandleUniverseKeyUsage(&CatalogManager::RemoveUniverseKeys, req, resp, std::move(rpc));
   }
 
   MASTER_SERVICE_IMPL_ON_ALL_MASTERS(
@@ -69,6 +59,31 @@ class MasterEncryptionServiceImpl : public MasterServiceBase, public MasterEncry
     (AddUniverseKeys)
     (HasUniverseKeyInMemory)
   )
+
+ private:
+  template <class Req, class Resp>
+  void HandleUniverseKeyUsage(
+      void (CatalogManager::*handler)(
+          const Req*, Resp*, CoarseTimePoint, const LeaderEpoch&, StdStatusCallback),
+      const Req* req, Resp* resp, rpc::RpcContext rpc) {
+    std::optional<LeaderEpoch> epoch;
+    {
+      SCOPED_LEADER_SHARED_LOCK(leader_lock, server_->catalog_manager_impl());
+      if (!leader_lock.CheckIsInitializedAndIsLeaderOrRespond(resp, &rpc)) {
+        return;
+      }
+      epoch = leader_lock.epoch();
+    }
+    // Not under the leader lock: with no tablet server to ask, the handler finishes on this thread
+    // and takes the lock itself.
+    auto rpc_ptr = std::make_shared<rpc::RpcContext>(std::move(rpc));
+    (server_->catalog_manager_impl()->*handler)(
+        req, resp, rpc_ptr->GetClientDeadline(), *epoch,
+        [resp, rpc_ptr](const Status& status) {
+          CheckRespErrorOrSetUnknown(status, resp);
+          rpc_ptr->RespondSuccess();
+        });
+  }
 };
 
 } // namespace

@@ -603,17 +603,38 @@ class EncryptionKeyRetirementTest : public EncryptionTest {
     opts->extra_master_flags.push_back("--tserver_unresponsive_timeout_ms=5000");
   }
 
-  static bool InUse(const master::PruneUniverseKeysResponsePB& resp, const std::string& key_id) {
-    for (const auto& key : resp.keys_in_use()) {
+  static const master::UniverseKeyUsagePB* FindKey(
+      const master::GetUniverseKeyUsageResponsePB& resp, const std::string& key_id) {
+    for (const auto& key : resp.keys()) {
       if (key.universe_key_id() == key_id) {
-        return true;
+        return &key;
       }
     }
-    return false;
+    return nullptr;
   }
 
-  static std::vector<std::string> PrunedKeyIds(const master::PruneUniverseKeysResponsePB& resp) {
-    return {resp.pruned_key_ids().begin(), resp.pruned_key_ids().end()};
+  static bool InUse(const master::GetUniverseKeyUsageResponsePB& resp, const std::string& key_id) {
+    const auto* key = FindKey(resp, key_id);
+    return key && !key->tserver_uuids().empty();
+  }
+
+  static std::vector<std::string> UnusedKeyIds(const master::GetUniverseKeyUsageResponsePB& resp) {
+    std::vector<std::string> result;
+    for (const auto& key : resp.keys()) {
+      if (key.in_registry() && !key.is_latest() && key.tserver_uuids().empty()) {
+        result.push_back(key.universe_key_id());
+      }
+    }
+    return result;
+  }
+
+  // Removes the keys that GetUniverseKeyUsage reports as unused, after checking they are expected.
+  Status RemoveUnusedKeys(const std::vector<std::string>& expected) {
+    auto resp = VERIFY_RESULT(yb_admin_client_->GetUniverseKeyUsage());
+    SCHECK(resp.blockers().empty(), IllegalState, resp.ShortDebugString());
+    auto unused = UnusedKeyIds(resp);
+    SCHECK_EQ(unused, expected, IllegalState, resp.ShortDebugString());
+    return yb_admin_client_->RemoveUniverseKeys(unused);
   }
 
   Status RollingRestartTServers() {
@@ -633,7 +654,7 @@ class EncryptionKeyRetirementTest : public EncryptionTest {
     RETURN_NOT_OK(client_->CompactTables({table_->id()}));
     return LoggedWaitFor([&]() -> Result<bool> {
       RETURN_NOT_OK(client_->FlushTables({table_->id()}));
-      auto resp = VERIFY_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true));
+      auto resp = VERIFY_RESULT(yb_admin_client_->GetUniverseKeyUsage());
       LOG(INFO) << "Universe key usage: " << resp.ShortDebugString();
       return resp.blockers().empty() && !InUse(resp, old_key_id);
     }, 120s, Format("Wait for no file to need universe key $0", old_key_id));
@@ -659,7 +680,7 @@ class EncryptionKeyRetirementTest : public EncryptionTest {
     return result;
   }
 
-  // Restarted tservers fetch the pruned registry, so this checks that no file needs a pruned key.
+  // Restarted tservers fetch the updated registry, so this checks that no file needs a removed key.
   void VerifyAfterRestart() {
     ASSERT_OK(RollingRestartTServers());
     ASSERT_NO_FATALS(VerifyWrittenRecords());
@@ -672,33 +693,32 @@ TEST_F_EX(EncryptionTest, RetireKeyAfterRotation, EncryptionKeyRetirementTest) {
   const auto old_key_id = current_key_id_;
   WriteWorkload(0, kNumKeys);
 
-  // With a tserver down, a dry run reports the usage on the others and names the down tserver as a
-  // blocker, and pruning refuses.
+  // With a tserver down, the usage report covers the others and names the down tserver as a
+  // blocker, and removal refuses.
   auto* stopped_ts = external_mini_cluster()->tablet_server(0);
   stopped_ts->Shutdown();
   ASSERT_OK(LoggedWaitFor([&]() -> Result<bool> {
-    auto resp = VERIFY_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true));
+    auto resp = VERIFY_RESULT(yb_admin_client_->GetUniverseKeyUsage());
     if (resp.blockers_size() != 1) {
       return false;
     }
     SCHECK_EQ(resp.blockers(0).tserver_uuid(), stopped_ts->uuid(), IllegalState,
               resp.ShortDebugString());
     SCHECK(InUse(resp, old_key_id), IllegalState, resp.ShortDebugString());
-    SCHECK(resp.pruned_key_ids().empty(), IllegalState, resp.ShortDebugString());
     return true;
-  }, 30s, "Wait for a dry run to report the down tserver"));
-  auto prune_with_ts_down = yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false);
-  ASSERT_NOK(prune_with_ts_down);
-  ASSERT_STR_CONTAINS(prune_with_ts_down.status().ToString(), stopped_ts->uuid());
+  }, 30s, "Wait for the usage report to name the down tserver"));
+  auto remove_with_ts_down = yb_admin_client_->RemoveUniverseKeys({old_key_id});
+  ASSERT_NOK(remove_with_ts_down);
+  ASSERT_STR_CONTAINS(remove_with_ts_down.ToString(), stopped_ts->uuid());
   ASSERT_OK(stopped_ts->Restart());
   ASSERT_OK(external_mini_cluster()->WaitForTabletsRunning(stopped_ts, 30s));
 
   // Without the persisted registry, a master leader may not know every tserver.
   ASSERT_OK(external_mini_cluster()->SetFlagOnMasters("persist_tserver_registry", "false"));
-  auto no_registry = ASSERT_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true));
+  auto no_registry = ASSERT_RESULT(yb_admin_client_->GetUniverseKeyUsage());
   ASSERT_EQ(no_registry.blockers_size(), 1) << no_registry.ShortDebugString();
   ASSERT_STR_CONTAINS(no_registry.blockers(0).reason(), "persist_tserver_registry");
-  ASSERT_NOK(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false));
+  ASSERT_NOK(yb_admin_client_->RemoveUniverseKeys({old_key_id}));
   ASSERT_OK(external_mini_cluster()->SetFlagOnMasters("persist_tserver_registry", "true"));
 
   ASSERT_NO_FATALS(AddUniverseKeys());
@@ -707,17 +727,26 @@ TEST_F_EX(EncryptionTest, RetireKeyAfterRotation, EncryptionKeyRetirementTest) {
   WriteWorkload(kNumKeys, 2 * kNumKeys);
 
   // Files written before the rotation still need the old key.
-  auto resp = ASSERT_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false));
+  auto resp = ASSERT_RESULT(yb_admin_client_->GetUniverseKeyUsage());
   ASSERT_TRUE(InUse(resp, old_key_id)) << resp.ShortDebugString();
-  ASSERT_EQ(PrunedKeyIds(resp), std::vector<std::string>());
+  ASSERT_EQ(UnusedKeyIds(resp), std::vector<std::string>());
+  auto remove_in_use = yb_admin_client_->RemoveUniverseKeys({old_key_id});
+  ASSERT_NOK(remove_in_use);
+  ASSERT_STR_CONTAINS(remove_in_use.ToString(), "in use");
 
   ASSERT_OK(MoveFilesOffKey(old_key_id));
-  resp = ASSERT_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false));
-  ASSERT_EQ(PrunedKeyIds(resp), std::vector<std::string>{old_key_id});
-  // The latest key is never pruned while encryption is enabled.
-  resp = ASSERT_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true));
-  ASSERT_EQ(PrunedKeyIds(resp), std::vector<std::string>());
+  ASSERT_OK(RemoveUnusedKeys({old_key_id}));
+  resp = ASSERT_RESULT(yb_admin_client_->GetUniverseKeyUsage());
+  ASSERT_EQ(FindKey(resp, old_key_id), nullptr) << resp.ShortDebugString();
+  ASSERT_NOK(yb_admin_client_->RemoveUniverseKeys({old_key_id}));
+  // Every tserver encrypts new files with the latest key, so it is in use.
+  const auto* latest = FindKey(resp, current_key_id_);
+  ASSERT_NE(latest, nullptr) << resp.ShortDebugString();
+  ASSERT_TRUE(latest->is_latest()) << resp.ShortDebugString();
   ASSERT_TRUE(InUse(resp, current_key_id_)) << resp.ShortDebugString();
+  auto remove_latest = yb_admin_client_->RemoveUniverseKeys({current_key_id_});
+  ASSERT_NOK(remove_latest);
+  ASSERT_STR_CONTAINS(remove_latest.ToString(), "in use");
 
   // With no stale key left, opening a tablet does not rewrite IDENTITY. Tablets that moved during
   // the restarts are not compared.
@@ -735,61 +764,62 @@ TEST_F_EX(EncryptionTest, RetireKeyAfterRotation, EncryptionKeyRetirementTest) {
   ASSERT_GT(compared, 0);
 }
 
-// A tablet server that registers while the master collects key usage was not asked, so the prune
+// A tablet server that registers while the master collects key usage was not asked, so removal
 // refuses and asks for a retry. The retry includes it.
-TEST_F_EX(EncryptionTest, PruneRefusesTServerRegisteredDuringCollection,
+TEST_F_EX(EncryptionTest, RemoveRefusesTServerRegisteredDuringCollection,
           EncryptionKeyRetirementTest) {
   WriteWorkload(0, kNumKeys);
-  constexpr auto kPauseFlag = "TEST_pause_prune_universe_keys_after_collecting_usage";
+  constexpr auto kPauseFlag = "TEST_pause_after_collecting_universe_key_usage";
   auto* leader = external_mini_cluster()->GetLeaderMaster();
   LogWaiter paused(leader, Format("Pausing due to flag $0", kPauseFlag));
   ASSERT_OK(external_mini_cluster()->SetFlag(leader, kPauseFlag, "true"));
-  auto prune = std::async(std::launch::async, [this] {
-    return yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false);
+  auto remove = std::async(std::launch::async, [this] {
+    return yb_admin_client_->RemoveUniverseKeys({current_key_id_});
   });
   ASSERT_OK(paused.WaitFor(30s));
   ASSERT_OK(external_mini_cluster()->AddTabletServer());
   ASSERT_OK(external_mini_cluster()->SetFlag(leader, kPauseFlag, "false"));
-  auto result = prune.get();
+  auto result = remove.get();
   ASSERT_NOK(result);
-  ASSERT_STR_CONTAINS(result.status().ToString(), "Registered while universe key usage");
+  ASSERT_STR_CONTAINS(result.ToString(), "Registered while universe key usage");
 
   ASSERT_OK(LoggedWaitFor([&]() -> Result<bool> {
-    auto resp = VERIFY_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true));
+    auto resp = VERIFY_RESULT(yb_admin_client_->GetUniverseKeyUsage());
     LOG(INFO) << "Universe key usage: " << resp.ShortDebugString();
     return resp.blockers().empty();
   }, 60s, "Wait for the new tablet server to report its universe key usage"));
-  ASSERT_OK(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false));
 }
 
 // A key rotated in during collection may be used by a tserver that already reported, so it is
 // not known to be unused.
-TEST_F_EX(EncryptionTest, PruneRefusesKeyRotatedDuringCollection, EncryptionKeyRetirementTest) {
-  constexpr auto kPauseFlag = "TEST_pause_prune_universe_keys_after_collecting_usage";
+TEST_F_EX(EncryptionTest, RemoveRefusesKeyRotatedDuringCollection, EncryptionKeyRetirementTest) {
+  const auto old_key_id = current_key_id_;
+  constexpr auto kPauseFlag = "TEST_pause_after_collecting_universe_key_usage";
   auto* leader = external_mini_cluster()->GetLeaderMaster();
   LogWaiter paused(leader, Format("Pausing due to flag $0", kPauseFlag));
   ASSERT_OK(external_mini_cluster()->SetFlag(leader, kPauseFlag, "true"));
-  auto prune = std::async(std::launch::async, [this] {
-    return yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false);
+  auto remove = std::async(std::launch::async, [this, &old_key_id] {
+    return yb_admin_client_->RemoveUniverseKeys({old_key_id});
   });
   ASSERT_OK(paused.WaitFor(30s));
   ASSERT_NO_FATALS(AddUniverseKeys());
   ASSERT_NO_FATALS(RotateKey());
   ASSERT_OK(external_mini_cluster()->SetFlag(leader, kPauseFlag, "false"));
-  auto result = prune.get();
+  auto result = remove.get();
   ASSERT_NOK(result);
-  ASSERT_STR_CONTAINS(result.status().ToString(), "universe key registry changed");
-  ASSERT_OK(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false));
+  ASSERT_STR_CONTAINS(result.ToString(), "universe key registry changed");
+  auto resp = ASSERT_RESULT(yb_admin_client_->GetUniverseKeyUsage());
+  ASSERT_TRUE(resp.blockers().empty()) << resp.ShortDebugString();
 }
 
 // A remote bootstrap copies files under the source's keys, so a tserver running one is a blocker.
-TEST_F_EX(EncryptionTest, PruneReportsRemoteBootstrap, EncryptionKeyRetirementTest) {
+TEST_F_EX(EncryptionTest, KeyUsageReportsRemoteBootstrap, EncryptionKeyRetirementTest) {
   WriteWorkload(0, kNumKeys);
   ASSERT_OK(external_mini_cluster()->AddTabletServer(
       ExternalMiniClusterOptions::kDefaultStartCqlProxy, {"--TEST_pause_before_remote_bootstrap"}));
   auto* new_ts = external_mini_cluster()->tablet_server(num_tablet_servers());
   ASSERT_OK(LoggedWaitFor([&]() -> Result<bool> {
-    auto resp = VERIFY_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true));
+    auto resp = VERIFY_RESULT(yb_admin_client_->GetUniverseKeyUsage());
     LOG(INFO) << "Universe key usage: " << resp.ShortDebugString();
     for (const auto& blocker : resp.blockers()) {
       if (blocker.tserver_uuid() == new_ts->uuid() &&
@@ -805,44 +835,39 @@ TEST_F_EX(EncryptionTest, PruneReportsRemoteBootstrap, EncryptionKeyRetirementTe
 
 // Each tserver reports the key it encrypts new files with, even before it has written any file
 // under it, because a tserver that has not yet heard of a newer key keeps using it.
-TEST_F_EX(EncryptionTest, PruneKeepsTServerLatestKey, EncryptionKeyRetirementTest) {
+TEST_F_EX(EncryptionTest, KeyUsageIncludesTServerLatestKey, EncryptionKeyRetirementTest) {
   ASSERT_NO_FATALS(AddUniverseKeys());
   ASSERT_NO_FATALS(RotateKey());
   SleepFor(MonoDelta::FromMilliseconds(2 * FLAGS_heartbeat_interval_ms));
-  auto resp = ASSERT_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true));
-  bool found = false;
-  for (const auto& key : resp.keys_in_use()) {
-    if (key.universe_key_id() == current_key_id_) {
-      found = true;
-      ASSERT_EQ(static_cast<size_t>(key.tserver_uuids_size()), num_tablet_servers())
-          << resp.ShortDebugString();
-    }
-  }
-  ASSERT_TRUE(found) << resp.ShortDebugString();
+  auto resp = ASSERT_RESULT(yb_admin_client_->GetUniverseKeyUsage());
+  const auto* key = FindKey(resp, current_key_id_);
+  ASSERT_NE(key, nullptr) << resp.ShortDebugString();
+  ASSERT_EQ(static_cast<size_t>(key->tserver_uuids_size()), num_tablet_servers())
+      << resp.ShortDebugString();
 }
 
 // A tserver that is live but does not answer is reported as a blocker in time for the client to
 // receive the response, rather than the client timing out.
-TEST_F_EX(EncryptionTest, PruneReportsUnresponsiveTServer, EncryptionKeyRetirementTest) {
+TEST_F_EX(EncryptionTest, KeyUsageReportsUnresponsiveTServer, EncryptionKeyRetirementTest) {
   auto* paused_ts = external_mini_cluster()->tablet_server(0);
   ASSERT_OK(paused_ts->Pause());
   ScopedResumeExternalDaemon resume(paused_ts);
-  auto resp = ASSERT_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true));
+  auto resp = ASSERT_RESULT(yb_admin_client_->GetUniverseKeyUsage());
   ASSERT_EQ(resp.blockers_size(), 1) << resp.ShortDebugString();
   ASSERT_EQ(resp.blockers(0).tserver_uuid(), paused_ts->uuid()) << resp.ShortDebugString();
 }
 
 // With no live tserver there is nothing to ask, so the master finishes on the RPC thread.
-TEST_F_EX(EncryptionTest, PruneWithNoLiveTServer, EncryptionKeyRetirementTest) {
+TEST_F_EX(EncryptionTest, KeyUsageWithNoLiveTServer, EncryptionKeyRetirementTest) {
   for (auto* ts : external_mini_cluster()->tserver_daemons()) {
     ts->Shutdown();
   }
-  master::PruneUniverseKeysResponsePB resp;
+  master::GetUniverseKeyUsageResponsePB resp;
   ASSERT_OK(WaitFor([this, &resp]() -> Result<bool> {
-    resp = VERIFY_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true));
+    resp = VERIFY_RESULT(yb_admin_client_->GetUniverseKeyUsage());
     return std::cmp_equal(resp.blockers_size(), num_tablet_servers());
   }, 30s, "All tablet servers reported as not live"));
-  ASSERT_NOK(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false));
+  ASSERT_NOK(yb_admin_client_->RemoveUniverseKeys({current_key_id_}));
   for (auto* ts : external_mini_cluster()->tserver_daemons()) {
     ASSERT_OK(ts->Restart());
   }
@@ -855,13 +880,13 @@ TEST_F_EX(EncryptionTest, RetireKeyAfterDisablingEncryption, EncryptionKeyRetire
   SleepFor(MonoDelta::FromMilliseconds(2 * FLAGS_heartbeat_interval_ms));
   WriteWorkload(kNumKeys, 2 * kNumKeys);
 
-  auto resp = ASSERT_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true));
+  auto resp = ASSERT_RESULT(yb_admin_client_->GetUniverseKeyUsage());
   ASSERT_TRUE(InUse(resp, old_key_id)) << resp.ShortDebugString();
 
   ASSERT_OK(MoveFilesOffKey(old_key_id));
-  resp = ASSERT_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false));
-  ASSERT_EQ(PrunedKeyIds(resp), std::vector<std::string>{old_key_id});
-  ASSERT_EQ(resp.keys_in_use_size(), 0) << resp.ShortDebugString();
+  ASSERT_OK(RemoveUnusedKeys({old_key_id}));
+  resp = ASSERT_RESULT(yb_admin_client_->GetUniverseKeyUsage());
+  ASSERT_EQ(resp.keys_size(), 0) << resp.ShortDebugString();
 
   ASSERT_NO_FATALS(VerifyAfterRestart());
 }
@@ -877,11 +902,10 @@ TEST_F_EX(EncryptionTest, RetireKeyWithTombstones, EncryptionKeyRetirementTest) 
   ASSERT_NO_FATALS(AddUniverseKeys());
   ASSERT_NO_FATALS(RotateKey());
   ASSERT_OK(MoveFilesOffKey(old_key_id));
-  auto resp = ASSERT_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false));
-  ASSERT_EQ(PrunedKeyIds(resp), std::vector<std::string>{old_key_id});
+  ASSERT_OK(RemoveUnusedKeys({old_key_id}));
 }
 
-// Pruning every key keeps the operator's algorithm for when encryption is enabled again.
+// Removing every key keeps the operator's algorithm for when encryption is enabled again.
 TEST_F_EX(EncryptionTest, RetireAllKeysKeepsAlgorithm, EncryptionKeyRetirementTest) {
   const auto old_key_id = current_key_id_;
   ASSERT_OK(yb_admin_client_->SetEncryptionAlgorithm(
@@ -890,8 +914,7 @@ TEST_F_EX(EncryptionTest, RetireAllKeysKeepsAlgorithm, EncryptionKeyRetirementTe
   SleepFor(MonoDelta::FromMilliseconds(2 * FLAGS_heartbeat_interval_ms));
   WriteWorkload(0, kNumKeys);
   ASSERT_OK(MoveFilesOffKey(old_key_id));
-  auto resp = ASSERT_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false));
-  ASSERT_EQ(PrunedKeyIds(resp), std::vector<std::string>{old_key_id});
+  ASSERT_OK(RemoveUnusedKeys({old_key_id}));
 
   ASSERT_NO_FATALS(AddUniverseKeys());
   ASSERT_NO_FATALS(RotateKey());

@@ -917,10 +917,16 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   Status SetEncryptionAlgorithm(
       const SetEncryptionAlgorithmRequestPB* req, SetEncryptionAlgorithmResponsePB* resp);
 
-  // Removes from the universe key registry the keys that no file on any tserver needs. Calls done
-  // once every tserver has reported; nothing waits for them.
-  void PruneUniverseKeys(
-      const PruneUniverseKeysRequestPB* req, PruneUniverseKeysResponsePB* resp,
+  // Reports every universe key in the registry and the files on each tserver that need it. Calls
+  // done once every tserver has reported; nothing waits for them.
+  void GetUniverseKeyUsage(
+      const GetUniverseKeyUsageRequestPB* req, GetUniverseKeyUsageResponsePB* resp,
+      CoarseTimePoint deadline, const LeaderEpoch& epoch, StdStatusCallback done);
+
+  // Removes the requested universe keys from the registry, after checking that no file on any
+  // tserver needs them. Calls done as GetUniverseKeyUsage does.
+  void RemoveUniverseKeys(
+      const RemoveUniverseKeysRequestPB* req, RemoveUniverseKeysResponsePB* resp,
       CoarseTimePoint deadline, const LeaderEpoch& epoch, StdStatusCallback done);
 
   // Applies update to the cluster config's encryption info, persists it, and resends the universe
@@ -3538,23 +3544,42 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   Result<std::optional<CDCStreamInfoPtr>> GetReplicationSlotStreamForDelete(
       const ReplicationSlotName& slot_name, bool force_delete) REQUIRES_SHARED(mutex_);
 
-  // Returns the live tablet servers, which must report the universe keys their files need. Adds a
-  // blocker to resp for each tablet server that may hold files but cannot report.
-  Result<TSDescriptorVector> UniverseKeyUsageServers(PruneUniverseKeysResponsePB* resp);
+  // Called once universe key usage is collected, under the leader lock. encryption_info_at_start
+  // is the cluster config's encryption info from before the tablet servers were asked.
+  using UniverseKeyUsageFinish = std::function<Status(
+      GetUniverseKeyUsageResponsePB* usage, const EncryptionInfoPB& encryption_info_at_start)>;
 
-  // Asks servers for the universe keys their files need, fills resp->keys_in_use from their reports
-  // and adds a blocker for each server whose report is missing or incomplete, then calls done.
+  // Collects into usage the universe keys that files on every tablet server need, with a blocker
+  // for anything that prevents a complete answer, then calls done with the status of finish.
+  void CheckUniverseKeyUsage(
+      CoarseTimePoint deadline, const LeaderEpoch& epoch, GetUniverseKeyUsageResponsePB* usage,
+      UniverseKeyUsageFinish finish, StdStatusCallback done);
+
+  // Returns the live tablet servers, which must report the universe keys their files need. Adds a
+  // blocker to usage for each tablet server that may hold files but cannot report.
+  Result<TSDescriptorVector> UniverseKeyUsageServers(GetUniverseKeyUsageResponsePB* usage);
+
+  // Asks servers for the universe keys their files need, fills usage->keys from their reports and
+  // adds a blocker for each server whose report is missing or incomplete, then calls done.
   void CollectUniverseKeyUsage(
       const TSDescriptorVector& servers, CoarseTimePoint deadline,
-      PruneUniverseKeysResponsePB* resp, std::function<void()> done);
+      GetUniverseKeyUsageResponsePB* usage, std::function<void()> done);
 
-  // Prunes, or with dry_run reports, the keys not in resp->keys_in_use, unless resp has blockers.
-  // queried are the tablet servers that were asked for their key usage. encryption_info_at_start is
-  // the cluster config's encryption info from before they were asked.
-  Status FinishPruneUniverseKeys(
-      const PruneUniverseKeysRequestPB* req, PruneUniverseKeysResponsePB* resp,
-      const std::set<TabletServerId>& queried, const EncryptionInfoPB& encryption_info_at_start,
-      const LeaderEpoch& epoch);
+  // Checks that leadership has not changed, adds a blocker for each tablet server that was not in
+  // queried and one if the registry changed, then runs finish under the leader lock.
+  Status FinishUniverseKeyUsage(
+      GetUniverseKeyUsageResponsePB* usage, const std::set<TabletServerId>& queried,
+      const EncryptionInfoPB& encryption_info_at_start, const LeaderEpoch& epoch,
+      const UniverseKeyUsageFinish& finish);
+
+  // Adds the registry's keys to usage. Runs under the leader lock.
+  Status AddRegistryToUniverseKeyUsage(GetUniverseKeyUsageResponsePB* usage);
+
+  // Removes key_ids from the registry, unless usage has blockers or any of them is in use. Runs
+  // under the leader lock.
+  Status RemoveUnusedUniverseKeys(
+      const std::set<std::string>& key_ids, const GetUniverseKeyUsageResponsePB& usage,
+      const EncryptionInfoPB& encryption_info_at_start);
 
   Status FillHeartbeatResponseEncryption(
       const SysClusterConfigEntryPB& cluster_config,

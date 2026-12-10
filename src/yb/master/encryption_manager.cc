@@ -134,13 +134,13 @@ Status EncryptionManager::SetEncryptionAlgorithm(const SetEncryptionAlgorithmReq
   return master::SetEncryptionAlgorithm(Slice(universe_key), req->algorithm(), encryption_info);
 }
 
-Result<std::vector<std::string>> EncryptionManager::PruneUniverseKeys(
-    const std::set<std::string>& keys_in_use, bool dry_run, EncryptionInfoPB* encryption_info) {
+Status EncryptionManager::RemoveUniverseKeys(
+    const std::set<std::string>& key_ids, EncryptionInfoPB* encryption_info) {
   std::string universe_key;
   if (encryption_info->encryption_enabled()) {
     universe_key = VERIFY_RESULT(GetLatestUniverseKey(encryption_info));
   }
-  return master::PruneUniverseKeys(Slice(universe_key), keys_in_use, dry_run, encryption_info);
+  return master::RemoveUniverseKeys(Slice(universe_key), key_ids, encryption_info);
 }
 
 Status EncryptionManager::IsEncryptionEnabled(const EncryptionInfoPB& encryption_info,
@@ -199,7 +199,7 @@ EncryptionManager::EncryptionState EncryptionManager::GetEncryptionState(
             universe_key_registry.status(), "Unable to determine if encryption is Disabled");
       } else if (!universe_key_registry->universe_keys().empty() ||
                  universe_key_registry->has_encryption_algorithm()) {
-        // A registry that prune_universe_keys emptied keeps its encryption algorithm.
+        // A registry that remove_universe_keys emptied keeps its encryption algorithm.
         state = EncryptionState::kDisabled;
       }
     }

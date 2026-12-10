@@ -138,8 +138,9 @@ DEFINE_test_flag(bool, import_snapshot_failed, false,
 DEFINE_test_flag(bool, skip_oid_advance_on_restore, false,
     "Skip advancing OID counters on restore if true.");
 
-DEFINE_test_flag(bool, pause_prune_universe_keys_after_collecting_usage, false,
-    "Pause PruneUniverseKeys after every tablet server has reported its universe key usage.");
+DEFINE_test_flag(bool, pause_after_collecting_universe_key_usage, false,
+    "Pause GetUniverseKeyUsage and RemoveUniverseKeys after every tablet server has reported its "
+    "universe key usage.");
 
 DEFINE_RUNTIME_uint64(import_snapshot_max_concurrent_create_table_requests, 20,
     "Maximum number of create table requests to the master that can be outstanding "
@@ -1782,9 +1783,13 @@ Status CatalogManager::UpdateEncryptionInfo(
 
 namespace {
 
-void AddPruneBlocker(
-    const std::string& tserver_uuid, const std::string& reason, PruneUniverseKeysResponsePB* resp) {
-  auto& blocker = *resp->add_blockers();
+constexpr auto kUniverseKeyRegistryChanged =
+    "The universe key registry changed while key usage was collected. Retry";
+
+void AddUniverseKeyUsageBlocker(
+    const std::string& tserver_uuid, const std::string& reason,
+    GetUniverseKeyUsageResponsePB* usage) {
+  auto& blocker = *usage->add_blockers();
   blocker.set_tserver_uuid(tserver_uuid);
   blocker.set_reason(reason);
 }
@@ -1803,33 +1808,34 @@ CoarseTimePoint CalcTaskDeadline(CoarseTimePoint deadline) {
   return deadline;
 }
 
-// Adds each tablet server's report to resp->keys_in_use, and a blocker for each tablet server whose
+// Adds each tablet server's report to usage->keys, and a blocker for each tablet server whose
 // report is missing or incomplete.
 void AddUniverseKeyUsage(
     const std::vector<TabletServerId>& uuids,
     const std::vector<std::shared_ptr<AsyncGetUniverseKeyUsage>>& tasks,
-    const std::vector<Status>& statuses, PruneUniverseKeysResponsePB* resp) {
-  std::map<std::string, PruneUniverseKeysResponsePB::KeyUsage> usage;
+    const std::vector<Status>& statuses, GetUniverseKeyUsageResponsePB* usage) {
+  std::map<std::string, UniverseKeyUsagePB> by_key;
   for (size_t i = 0; i != uuids.size(); ++i) {
     const auto& uuid = uuids[i];
     if (!statuses[i].ok()) {
-      AddPruneBlocker(uuid, Format("Getting universe key usage failed: $0", statuses[i]), resp);
+      AddUniverseKeyUsageBlocker(
+          uuid, Format("Getting universe key usage failed: $0", statuses[i]), usage);
       continue;
     }
     const auto& report = tasks[i]->response();
     if (report.unreadable_files() != 0) {
-      AddPruneBlocker(
-          uuid, Format("Could not read the header of $0 files", report.unreadable_files()), resp);
+      AddUniverseKeyUsageBlocker(
+          uuid, Format("Could not read the header of $0 files", report.unreadable_files()), usage);
     }
     if (report.file_relocations() != 0) {
-      AddPruneBlocker(
+      AddUniverseKeyUsageBlocker(
           uuid,
           Format("$0 operations moved files while they were read, such as a remote bootstrap, "
                  "snapshot, tablet split or restore. Retry", report.file_relocations()),
-          resp);
+          usage);
     }
     for (const auto& key : report.keys()) {
-      auto& entry = usage[key.universe_key_id()];
+      auto& entry = by_key[key.universe_key_id()];
       entry.set_universe_key_id(key.universe_key_id());
       entry.set_files(entry.files() + key.files());
       entry.set_bytes(entry.bytes() + key.bytes());
@@ -1837,7 +1843,7 @@ void AddUniverseKeyUsage(
     }
     // Files the tserver's walk may have missed can be under these, even if it found none.
     for (const auto& key_id : report.universe_key_ids_for_new_files()) {
-      auto& entry = usage[key_id];
+      auto& entry = by_key[key_id];
       entry.set_universe_key_id(key_id);
       const auto& uuids_using_key = entry.tserver_uuids();
       if (std::find(uuids_using_key.begin(), uuids_using_key.end(), uuid) ==
@@ -1846,8 +1852,8 @@ void AddUniverseKeyUsage(
       }
     }
   }
-  for (auto& [key_id, entry] : usage) {
-    *resp->add_keys_in_use() = std::move(entry);
+  for (auto& [key_id, entry] : by_key) {
+    *usage->add_keys() = std::move(entry);
   }
 }
 
@@ -1857,39 +1863,71 @@ void AddUniverseKeyUsage(
 // check and the registry update, but only within that short window.
 void AddBlockersForNewTabletServers(
     TSManager& ts_manager, const std::set<TabletServerId>& queried,
-    PruneUniverseKeysResponsePB* resp) {
+    GetUniverseKeyUsageResponsePB* usage) {
   std::set<TabletServerId> known = queried;
-  for (const auto& blocker : resp->blockers()) {
+  for (const auto& blocker : usage->blockers()) {
     known.insert(blocker.tserver_uuid());
   }
   for (const auto& desc : ts_manager.GetAllDescriptors()) {
     if (!known.contains(desc->permanent_uuid())) {
-      AddPruneBlocker(
-          desc->permanent_uuid(), "Registered while universe key usage was collected. Retry", resp);
+      AddUniverseKeyUsageBlocker(
+          desc->permanent_uuid(), "Registered while universe key usage was collected. Retry",
+          usage);
     }
   }
 }
 
-Status BlockersError(const PruneUniverseKeysResponsePB& resp) {
+Status BlockersError(const GetUniverseKeyUsageResponsePB& usage) {
   std::vector<std::string> reasons;
-  for (const auto& blocker : resp.blockers()) {
+  for (const auto& blocker : usage.blockers()) {
     reasons.push_back(blocker.tserver_uuid().empty()
         ? blocker.reason() : Format("$0: $1", blocker.tserver_uuid(), blocker.reason()));
   }
-  return STATUS_FORMAT(IllegalState, "Cannot prune universe keys: $0", JoinStrings(reasons, "; "));
+  return STATUS_FORMAT(
+      IllegalState, "Cannot remove universe keys: $0", JoinStrings(reasons, "; "));
 }
 
 } // namespace
 
-void CatalogManager::PruneUniverseKeys(
-    const PruneUniverseKeysRequestPB* req, PruneUniverseKeysResponsePB* resp,
+void CatalogManager::GetUniverseKeyUsage(
+    const GetUniverseKeyUsageRequestPB* req, GetUniverseKeyUsageResponsePB* resp,
     CoarseTimePoint deadline, const LeaderEpoch& epoch, StdStatusCallback done) {
+  CheckUniverseKeyUsage(
+      deadline, epoch, resp,
+      [this](GetUniverseKeyUsageResponsePB* usage, const EncryptionInfoPB&) {
+        return AddRegistryToUniverseKeyUsage(usage);
+      },
+      std::move(done));
+}
+
+void CatalogManager::RemoveUniverseKeys(
+    const RemoveUniverseKeysRequestPB* req, RemoveUniverseKeysResponsePB* resp,
+    CoarseTimePoint deadline, const LeaderEpoch& epoch, StdStatusCallback done) {
+  std::set<std::string> key_ids(req->universe_key_ids().begin(), req->universe_key_ids().end());
+  if (key_ids.empty()) {
+    done(STATUS(InvalidArgument, "No universe key to remove given"));
+    return;
+  }
+  // Kept alive by the finish callback, which runs before done.
+  auto usage = std::make_shared<GetUniverseKeyUsageResponsePB>();
+  CheckUniverseKeyUsage(
+      deadline, epoch, usage.get(),
+      [this, key_ids = std::move(key_ids), usage](
+          GetUniverseKeyUsageResponsePB*, const EncryptionInfoPB& encryption_info) {
+        return RemoveUnusedUniverseKeys(key_ids, *usage, encryption_info);
+      },
+      std::move(done));
+}
+
+void CatalogManager::CheckUniverseKeyUsage(
+    CoarseTimePoint deadline, const LeaderEpoch& epoch, GetUniverseKeyUsageResponsePB* usage,
+    UniverseKeyUsageFinish finish, StdStatusCallback done) {
   // Every tserver must answer: a tserver that is down still has files that need their keys, and
-  // pruning a key that one of them needs makes that tserver unable to open its tablets. Anything
-  // that prevents a complete answer is a blocker: a dry run reports blockers next to the usage it
-  // did collect, and a real prune refuses.
+  // removing a key that one of them needs makes that tserver unable to open its tablets. Anything
+  // that prevents a complete answer is a blocker: usage reports blockers next to the usage it did
+  // collect, and removal refuses.
   // The leader lock is released before collecting usage, since with no tablet server to ask, done
-  // runs on this thread and FinishPruneUniverseKeys takes the lock.
+  // runs on this thread and FinishUniverseKeyUsage takes the lock.
   Result<TSDescriptorVector> servers = TSDescriptorVector();
   EncryptionInfoPB encryption_info;
   {
@@ -1897,7 +1935,7 @@ void CatalogManager::PruneUniverseKeys(
     if (!leader_lock.IsInitializedAndIsLeader() || leader_lock.epoch() != epoch) {
       servers = STATUS(IllegalState, "Master leadership changed. Retry");
     } else {
-      servers = UniverseKeyUsageServers(resp);
+      servers = UniverseKeyUsageServers(usage);
       encryption_info = ClusterConfig()->LockForRead()->pb.encryption_info();
     }
   }
@@ -1910,21 +1948,22 @@ void CatalogManager::PruneUniverseKeys(
     queried.insert(server->permanent_uuid());
   }
   CollectUniverseKeyUsage(
-      *servers, deadline, resp,
-      [this, req, resp, epoch, queried = std::move(queried),
-       encryption_info = std::move(encryption_info), done = std::move(done)] {
-        done(FinishPruneUniverseKeys(req, resp, queried, encryption_info, epoch));
+      *servers, deadline, usage,
+      [this, usage, epoch, queried = std::move(queried),
+       encryption_info = std::move(encryption_info), finish = std::move(finish),
+       done = std::move(done)] {
+        done(FinishUniverseKeyUsage(usage, queried, encryption_info, epoch, finish));
       });
 }
 
 Result<TSDescriptorVector> CatalogManager::UniverseKeyUsageServers(
-    PruneUniverseKeysResponsePB* resp) {
+    GetUniverseKeyUsageResponsePB* usage) {
   // Without the persisted registry, a new master leader knows only the tservers that have
   // heartbeated to it.
   if (!FLAGS_persist_tserver_registry) {
-    AddPruneBlocker(
+    AddUniverseKeyUsageBlocker(
         "", "persist_tserver_registry is off, so not every registered tablet server may be known",
-        resp);
+        usage);
   }
   std::set<std::string> registered;
   TSDescriptorVector live_descs;
@@ -1933,9 +1972,9 @@ Result<TSDescriptorVector> CatalogManager::UniverseKeyUsageServers(
     if (desc->IsLive()) {
       live_descs.push_back(desc);
     } else {
-      AddPruneBlocker(
+      AddUniverseKeyUsageBlocker(
           desc->permanent_uuid(), "Not live. Bring it back, or remove it with remove_tablet_server",
-          resp);
+          usage);
     }
   }
 
@@ -1957,16 +1996,16 @@ Result<TSDescriptorVector> CatalogManager::UniverseKeyUsageServers(
     }
   }
   for (const auto& uuid : unknown_peers) {
-    AddPruneBlocker(
+    AddUniverseKeyUsageBlocker(
         uuid, "In a tablet Raft config but not registered. Bring it back, or move its replicas "
-              "off it", resp);
+              "off it", usage);
   }
   return live_descs;
 }
 
 void CatalogManager::CollectUniverseKeyUsage(
     const TSDescriptorVector& servers, CoarseTimePoint deadline,
-    PruneUniverseKeysResponsePB* resp, std::function<void()> done) {
+    GetUniverseKeyUsageResponsePB* usage, std::function<void()> done) {
   std::vector<TabletServerId> uuids;
   uuids.reserve(servers.size());
   for (const auto& server : servers) {
@@ -1984,60 +2023,76 @@ void CatalogManager::CollectUniverseKeyUsage(
             std::move(callback)));
         return tasks->back();
       },
-      [uuids, tasks, resp, done = std::move(done)](std::vector<Status> statuses) {
-        AddUniverseKeyUsage(uuids, *tasks, statuses, resp);
+      [uuids, tasks, usage, done = std::move(done)](std::vector<Status> statuses) {
+        AddUniverseKeyUsage(uuids, *tasks, statuses, usage);
         done();
       });
 }
 
-Status CatalogManager::FinishPruneUniverseKeys(
-    const PruneUniverseKeysRequestPB* req, PruneUniverseKeysResponsePB* resp,
-    const std::set<TabletServerId>& queried, const EncryptionInfoPB& encryption_info_at_start,
-    const LeaderEpoch& epoch) {
-  TEST_PAUSE_IF_FLAG(TEST_pause_prune_universe_keys_after_collecting_usage);
+Status CatalogManager::FinishUniverseKeyUsage(
+    GetUniverseKeyUsageResponsePB* usage, const std::set<TabletServerId>& queried,
+    const EncryptionInfoPB& encryption_info_at_start, const LeaderEpoch& epoch,
+    const UniverseKeyUsageFinish& finish) {
+  TEST_PAUSE_IF_FLAG(TEST_pause_after_collecting_universe_key_usage);
   SCOPED_LEADER_SHARED_LOCK(leader_lock, this);
   SCHECK(
       leader_lock.IsInitializedAndIsLeader() && leader_lock.epoch() == epoch, IllegalState,
       "Master leadership changed while collecting universe key usage. Retry");
+  AddBlockersForNewTabletServers(*master_->ts_manager(), queried, usage);
+  // After a rotation, or disabling encryption, during collection, a tserver that already reported
+  // may have started using a key it did not report.
+  if (!pb_util::ArePBsEqual(
+          ClusterConfig()->LockForRead()->pb.encryption_info(), encryption_info_at_start,
+          /* diff_str= */ nullptr)) {
+    AddUniverseKeyUsageBlocker("", kUniverseKeyRegistryChanged, usage);
+  }
+  return finish(usage, encryption_info_at_start);
+}
 
-  // A rotation, or disabling encryption, during collection can leave a key that a tserver started
-  // using after it reported neither in keys_in_use nor kept as the latest key.
-  constexpr auto kRegistryChanged =
-      "The universe key registry changed while key usage was collected. Retry";
-  AddBlockersForNewTabletServers(*master_->ts_manager(), queried, resp);
-  if (req->dry_run()) {
-    auto encryption_info = ClusterConfig()->LockForRead()->pb.encryption_info();
-    if (!pb_util::ArePBsEqual(encryption_info, encryption_info_at_start, /* diff_str= */ nullptr)) {
-      AddPruneBlocker("", kRegistryChanged, resp);
-    }
-  }
-  if (resp->blockers_size() != 0) {
-    return req->dry_run() ? Status::OK() : BlockersError(*resp);
-  }
+Status CatalogManager::AddRegistryToUniverseKeyUsage(GetUniverseKeyUsageResponsePB* usage) {
+  auto encryption_info = ClusterConfig()->LockForRead()->pb.encryption_info();
+  GetFullUniverseKeyRegistryResponsePB registry_resp;
+  RETURN_NOT_OK(encryption_manager_->GetFullUniverseKeyRegistry(encryption_info, &registry_resp));
+  const auto& registry = registry_resp.universe_key_registry();
 
-  std::set<std::string> keys_in_use;
-  for (const auto& key : resp->keys_in_use()) {
-    keys_in_use.insert(key.universe_key_id());
+  std::map<std::string, UniverseKeyUsagePB*> by_id;
+  for (auto& key : *usage->mutable_keys()) {
+    by_id[key.universe_key_id()] = &key;
   }
-  std::vector<std::string> pruned;
-  if (req->dry_run()) {
-    auto encryption_info = ClusterConfig()->LockForRead()->pb.encryption_info();
-    pruned = VERIFY_RESULT(encryption_manager_->PruneUniverseKeys(
-        keys_in_use, /* dry_run= */ true, &encryption_info));
-  } else {
-    RETURN_NOT_OK(UpdateEncryptionInfo([&](EncryptionInfoPB* encryption_info) -> Status {
-      SCHECK(
-          pb_util::ArePBsEqual(*encryption_info, encryption_info_at_start, /* diff_str= */ nullptr),
-          IllegalState, kRegistryChanged);
-      pruned = VERIFY_RESULT(encryption_manager_->PruneUniverseKeys(
-          keys_in_use, /* dry_run= */ false, encryption_info));
-      return Status::OK();
-    }));
-  }
-  for (const auto& key_id : pruned) {
-    resp->add_pruned_key_ids(key_id);
+  for (const auto& [key_id, params] : registry.universe_keys()) {
+    auto it = by_id.find(key_id);
+    auto* key = it != by_id.end() ? it->second : usage->add_keys();
+    key->set_universe_key_id(key_id);
+    key->set_in_registry(true);
+    key->set_is_latest(
+        encryption_info.encryption_enabled() && key_id == registry.latest_version_id());
+    key->set_key_size_bytes(narrow_cast<uint32_t>(params.data_key().size()));
   }
   return Status::OK();
+}
+
+Status CatalogManager::RemoveUnusedUniverseKeys(
+    const std::set<std::string>& key_ids, const GetUniverseKeyUsageResponsePB& usage,
+    const EncryptionInfoPB& encryption_info_at_start) {
+  if (usage.blockers_size() != 0) {
+    return BlockersError(usage);
+  }
+  std::vector<std::string> in_use;
+  for (const auto& key : usage.keys()) {
+    if (key_ids.contains(key.universe_key_id()) && !key.tserver_uuids().empty()) {
+      in_use.push_back(Format(
+          "$0 ($1 files on tablet servers $2)", key.universe_key_id(), key.files(),
+          key.tserver_uuids()));
+    }
+  }
+  SCHECK(in_use.empty(), IllegalState,
+         "Cannot remove universe keys in use: $0", JoinStrings(in_use, "; "));
+  return UpdateEncryptionInfo([&](EncryptionInfoPB* encryption_info) -> Status {
+    SCHECK(
+        pb_util::ArePBsEqual(*encryption_info, encryption_info_at_start, /* diff_str= */ nullptr),
+        IllegalState, kUniverseKeyRegistryChanged);
+    return encryption_manager_->RemoveUniverseKeys(key_ids, encryption_info);
+  });
 }
 
 Status CatalogManager::IsEncryptionEnabled(const IsEncryptionEnabledRequestPB* req,

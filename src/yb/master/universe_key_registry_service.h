@@ -14,7 +14,6 @@
 
 #include <set>
 #include <string>
-#include <vector>
 
 #include "yb/encryption/encryption.pb.h"
 
@@ -45,12 +44,18 @@ Status SetEncryptionAlgorithm(
     const Slice& universe_key, encryption::EncryptionAlgorithmPB algorithm,
     EncryptionInfoPB* encryption_info);
 
-// Removes from the universe key registry every key not in keys_in_use. While encryption is enabled
-// the latest key is kept, and universe_key must be it, since the registry is encrypted with it;
-// while encryption is disabled the registry is stored in plaintext and universe_key is unused.
-// Returns the ids of the removed keys. With dry_run, encryption_info is left unchanged.
-Result<std::vector<std::string>> PruneUniverseKeys(
-    const Slice& universe_key, const std::set<std::string>& keys_in_use, bool dry_run,
+// Returns the universe key registry. While encryption is enabled universe_key must be the latest
+// key, which the registry is encrypted with; while it is disabled the registry is stored in
+// plaintext and universe_key is unused.
+Result<encryption::UniverseKeyRegistryPB> ParseUniverseKeyRegistry(
+    const Slice& universe_key, const EncryptionInfoPB& encryption_info);
+
+// Removes key_ids from the universe key registry. Fails, changing nothing, if key_ids is empty or
+// any of them is not in the registry or is the latest key while encryption is enabled. Whether a
+// file still needs a key is the caller's to check. universe_key is as in ParseUniverseKeyRegistry.
+Status RemoveUniverseKeys(
+    const Slice& universe_key, const std::set<std::string>& key_ids,
     EncryptionInfoPB* encryption_info);
+
 } // namespace master
 } // namespace yb

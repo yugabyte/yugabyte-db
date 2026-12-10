@@ -4234,21 +4234,39 @@ Status ClusterAdminClient::SetEncryptionAlgorithm(encryption::EncryptionAlgorith
   return Status::OK();
 }
 
-Result<master::PruneUniverseKeysResponsePB> ClusterAdminClient::PruneUniverseKeys(bool dry_run) {
+Result<master::GetUniverseKeyUsageResponsePB> ClusterAdminClient::GetUniverseKeyUsage() {
   RETURN_NOT_OK_PREPEND(WaitUntilMasterLeaderReady(), "Wait for master leader failed!");
   rpc::RpcController rpc;
   rpc.set_timeout(timeout_);
 
-  master::PruneUniverseKeysRequestPB req;
-  master::PruneUniverseKeysResponsePB resp;
-  req.set_dry_run(dry_run);
+  master::GetUniverseKeyUsageRequestPB req;
+  master::GetUniverseKeyUsageResponsePB resp;
   RETURN_NOT_OK_PREPEND(
-      master_encryption_proxy_->PruneUniverseKeys(req, &resp, &rpc),
-      "MasterServiceImpl::PruneUniverseKeys call fails.");
+      master_encryption_proxy_->GetUniverseKeyUsage(req, &resp, &rpc),
+      "MasterServiceImpl::GetUniverseKeyUsage call fails.");
   if (resp.has_error()) {
     return StatusFromPB(resp.error().status());
   }
   return resp;
+}
+
+Status ClusterAdminClient::RemoveUniverseKeys(const std::vector<std::string>& key_ids) {
+  RETURN_NOT_OK_PREPEND(WaitUntilMasterLeaderReady(), "Wait for master leader failed!");
+  rpc::RpcController rpc;
+  rpc.set_timeout(timeout_);
+
+  master::RemoveUniverseKeysRequestPB req;
+  master::RemoveUniverseKeysResponsePB resp;
+  for (const auto& key_id : key_ids) {
+    req.add_universe_key_ids(key_id);
+  }
+  RETURN_NOT_OK_PREPEND(
+      master_encryption_proxy_->RemoveUniverseKeys(req, &resp, &rpc),
+      "MasterServiceImpl::RemoveUniverseKeys call fails.");
+  if (resp.has_error()) {
+    return StatusFromPB(resp.error().status());
+  }
+  return Status::OK();
 }
 
 Status ClusterAdminClient::DisableEncryptionInMemory() {

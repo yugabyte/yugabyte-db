@@ -2320,19 +2320,36 @@ Status SetEncryptionAlgorithmAction(
   return Status::OK();
 }
 
-const auto prune_universe_keys_args = "[dry_run]";
-Status prune_universe_keys_action(
+const auto get_universe_key_usage_args = "";
+Status get_universe_key_usage_action(
     const ClusterAdminCli::CLIArguments& args, ClusterAdminClient* client) {
-  if (args.size() > 1 || (args.size() == 1 && args[0] != "dry_run")) {
+  if (!args.empty()) {
     return ClusterAdminCli::kInvalidArguments;
   }
-  const bool dry_run = args.size() == 1;
   auto resp = VERIFY_RESULT_PREPEND(
-      client->PruneUniverseKeys(dry_run), "Unable to prune universe keys.");
-  for (const auto& key : resp.keys_in_use()) {
-    std::cout << Format("In use: $0 ($1 files, $2 bytes, on tablet servers $3)\n",
-                        key.universe_key_id(), key.files(), key.bytes(),
-                        AsString(key.tserver_uuids()));
+      client->GetUniverseKeyUsage(), "Unable to get universe key usage.");
+  for (const auto& key : resp.keys()) {
+    std::vector<std::string> notes;
+    if (!key.in_registry()) {
+      notes.push_back("not in the registry");
+    }
+    if (key.is_latest()) {
+      notes.push_back("latest");
+    }
+    std::cout << key.universe_key_id();
+    if (key.in_registry()) {
+      std::cout << Format(" ($0-byte key)", key.key_size_bytes());
+    }
+    if (key.tserver_uuids().empty()) {
+      std::cout << ": unused";
+    } else {
+      std::cout << Format(": in use, $0 files, $1 bytes, on tablet servers $2",
+                          key.files(), key.bytes(), AsString(key.tserver_uuids()));
+    }
+    if (!notes.empty()) {
+      std::cout << " [" << JoinStrings(notes, ", ") << "]";
+    }
+    std::cout << "\n";
   }
   for (const auto& blocker : resp.blockers()) {
     std::cout << "Blocked: "
@@ -2340,16 +2357,21 @@ Status prune_universe_keys_action(
               << blocker.reason() << "\n";
   }
   if (!resp.blockers().empty()) {
-    std::cout << "Key usage above is incomplete; no universe key can be pruned until the blockers "
-                 "are resolved\n";
-    return Status::OK();
+    std::cout << "Key usage above is incomplete; no universe key can be removed until the "
+                 "blockers are resolved\n";
   }
-  for (const auto& key_id : resp.pruned_key_ids()) {
-    std::cout << (dry_run ? "Would prune: " : "Pruned: ") << key_id << "\n";
+  return Status::OK();
+}
+
+const auto remove_universe_keys_args = "<key_id> [<key_id>...]";
+Status remove_universe_keys_action(
+    const ClusterAdminCli::CLIArguments& args, ClusterAdminClient* client) {
+  if (args.empty()) {
+    return ClusterAdminCli::kInvalidArguments;
   }
-  if (resp.pruned_key_ids().empty()) {
-    std::cout << "No universe keys to prune\n";
-  }
+  RETURN_NOT_OK_PREPEND(
+      client->RemoveUniverseKeys(args), "Unable to remove universe keys.");
+  std::cout << "Removed universe keys: " << JoinStrings(args, ", ") << "\n";
   return Status::OK();
 }
 
@@ -3718,7 +3740,8 @@ void ClusterAdminCli::RegisterCommandHandlers() {
       "set_encryption_algorithm",
       "<" + JoinStrings(encryption::EncryptionAlgorithmNames(), "|") + ">",
       SetEncryptionAlgorithmAction);
-  REGISTER_COMMAND(prune_universe_keys);
+  REGISTER_COMMAND(get_universe_key_usage);
+  REGISTER_COMMAND(remove_universe_keys);
   REGISTER_COMMAND(disable_encryption_in_memory);
   REGISTER_COMMAND(write_universe_key_to_file);
   REGISTER_COMMAND(are_nodes_safe_to_take_down);

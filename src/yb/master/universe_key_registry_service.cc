@@ -83,7 +83,7 @@ Status RotateUniverseKey(const Slice& old_universe_key,
     LOG_IF(DFATAL, new_universe_key.empty());
     // Only a universe that never had a universe key gets the new-universe algorithm; a universe
     // that enabled encryption at rest before keeps its algorithm until an operator changes it,
-    // even if prune_universe_keys has since removed every key.
+    // even if remove_universe_keys has since removed every key.
     if (universe_key_registry.universe_keys().empty() &&
         !universe_key_registry.has_encryption_algorithm()) {
       universe_key_registry.set_encryption_algorithm(
@@ -128,31 +128,31 @@ Status SetEncryptionAlgorithm(
   return Status::OK();
 }
 
-Result<std::vector<std::string>> PruneUniverseKeys(
-    const Slice& universe_key, const std::set<std::string>& keys_in_use, bool dry_run,
-    EncryptionInfoPB* encryption_info) {
-  const bool enabled = encryption_info->encryption_enabled();
+Result<encryption::UniverseKeyRegistryPB> ParseUniverseKeyRegistry(
+    const Slice& universe_key, const EncryptionInfoPB& encryption_info) {
   std::string decrypted;
-  Slice registry_slice(encryption_info->universe_key_registry_encoded());
-  if (enabled) {
+  Slice registry_slice(encryption_info.universe_key_registry_encoded());
+  if (encryption_info.encryption_enabled()) {
     decrypted = VERIFY_RESULT(DecryptUniverseKeyRegistry(registry_slice, universe_key));
     registry_slice = Slice(decrypted);
   }
-  auto registry =
-      VERIFY_RESULT(pb_util::ParseFromSlice<encryption::UniverseKeyRegistryPB>(registry_slice));
+  return pb_util::ParseFromSlice<encryption::UniverseKeyRegistryPB>(registry_slice);
+}
 
-  std::vector<std::string> pruned;
-  for (const auto& [key_id, _] : registry.universe_keys()) {
-    if (keys_in_use.contains(key_id) || (enabled && key_id == registry.latest_version_id())) {
-      continue;
-    }
-    pruned.push_back(key_id);
-  }
-  if (dry_run || pruned.empty()) {
-    return pruned;
+Status RemoveUniverseKeys(
+    const Slice& universe_key, const std::set<std::string>& key_ids,
+    EncryptionInfoPB* encryption_info) {
+  SCHECK(!key_ids.empty(), InvalidArgument, "No universe key to remove given");
+  const bool enabled = encryption_info->encryption_enabled();
+  auto registry = VERIFY_RESULT(ParseUniverseKeyRegistry(universe_key, *encryption_info));
+  for (const auto& key_id : key_ids) {
+    SCHECK(registry.universe_keys().contains(key_id), NotFound,
+           "Universe key $0 is not in the registry", key_id);
+    SCHECK(!enabled || key_id != registry.latest_version_id(), InvalidArgument,
+           "Universe key $0 is the latest key, which new files are encrypted with", key_id);
   }
 
-  for (const auto& key_id : pruned) {
+  for (const auto& key_id : key_ids) {
     registry.mutable_universe_keys()->erase(key_id);
     if (key_id == registry.latest_version_id()) {
       // Only reachable with encryption disabled. Enabling it again rotates in a new key.
@@ -160,7 +160,7 @@ Result<std::vector<std::string>> PruneUniverseKeys(
       encryption_info->clear_latest_version_id();
     }
   }
-  LOG(INFO) << Format("Pruned universe keys $0; $1 remain", pruned,
+  LOG(INFO) << Format("Removed universe keys $0; $1 remain", key_ids,
                       registry.universe_keys().size());
 
   faststring encoded;
@@ -171,7 +171,7 @@ Result<std::vector<std::string>> PruneUniverseKeys(
   } else {
     encryption_info->set_universe_key_registry_encoded(encoded.data(), encoded.size());
   }
-  return pruned;
+  return Status::OK();
 }
 
 } // namespace master

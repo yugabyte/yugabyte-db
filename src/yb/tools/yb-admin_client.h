@@ -445,8 +445,10 @@ class ClusterAdminClient {
 
   Status SetEncryptionAlgorithm(encryption::EncryptionAlgorithmPB algorithm);
 
-  // Removes the universe keys that no file on any tserver needs. With dry_run, only reports.
-  Result<master::PruneUniverseKeysResponsePB> PruneUniverseKeys(bool dry_run);
+  Result<master::GetUniverseKeyUsageResponsePB> GetUniverseKeyUsage();
+
+  // Fails, removing nothing, if any of key_ids is in use or the latest key, or there are blockers.
+  Status RemoveUniverseKeys(const std::vector<std::string>& key_ids);
 
   Status DisableEncryptionInMemory();
 
