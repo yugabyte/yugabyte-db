@@ -19,6 +19,7 @@ import com.yugabyte.yw.models.AlertDefinition;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.filters.AlertDefinitionFilter;
+import com.yugabyte.yw.models.helpers.KnownAlertLabels;
 import java.util.List;
 import org.junit.Before;
 import org.junit.Test;
@@ -81,5 +82,30 @@ public class CreateAlertDefinitionsTest extends FakeDBApplication {
 
     List<AlertDefinition> createdDefinitions = alertDefinitionService.list(definitionFilter);
     assertEquals(plannedDefinitions, createdDefinitions.size());
+  }
+
+  @Test
+  public void testRunWithSeveralUniverses() {
+    // The customer's universes are loaded once and reused for every configuration.
+    Universe u2 = ModelFactory.createUniverse("Test Universe 2", customer.getId());
+    Universe u3 = ModelFactory.createUniverse("Test Universe 3", customer.getId());
+
+    CreateAlertDefinitions alertDefinitionTask = new CreateAlertDefinitions(baseTaskDependencies);
+    UniverseTaskParams taskParams = new UniverseTaskParams();
+    taskParams.setUniverseUUID(u3.getUniverseUUID());
+    alertDefinitionTask.initialize(taskParams);
+    alertDefinitionTask.run();
+
+    for (Universe universe : List.of(u, u2, u3)) {
+      AlertDefinitionFilter universeFilter =
+          AlertDefinitionFilter.builder()
+              .customerUuid(customer.getUuid())
+              .label(KnownAlertLabels.UNIVERSE_UUID, universe.getUniverseUUID().toString())
+              .build();
+      assertEquals(plannedDefinitions, alertDefinitionService.list(universeFilter).size());
+    }
+    AlertDefinitionFilter definitionFilter =
+        AlertDefinitionFilter.builder().customerUuid(customer.getUuid()).build();
+    assertEquals(3 * plannedDefinitions, alertDefinitionService.list(definitionFilter).size());
   }
 }
