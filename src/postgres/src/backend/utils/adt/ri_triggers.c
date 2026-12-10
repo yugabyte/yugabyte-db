@@ -2032,7 +2032,6 @@ YbTryBatchCascadeDel(TriggerData *trigdata, const RI_ConstraintInfo *riinfo)
 }
 
 
-
 /*
  * RI_FKey_cascade_del -
  *
@@ -5604,4 +5603,3 @@ HasNonRITrigger(const TriggerDesc *trigDesc)
 	}
 	return false;
 }
-
