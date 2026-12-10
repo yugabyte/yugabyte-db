@@ -5,7 +5,6 @@ package com.yugabyte.yw.cloud.azu;
 import static play.mvc.Http.Status.BAD_REQUEST;
 import static play.mvc.Http.Status.NOT_FOUND;
 
-import com.azure.core.exception.AzureException;
 import com.azure.core.exception.HttpResponseException;
 import com.azure.resourcemanager.AzureResourceManager;
 import com.azure.resourcemanager.network.models.NetworkSecurityGroup;
@@ -48,7 +47,11 @@ public class AZUNetworkLookup implements CloudNetworkLookup {
         }
       }
       return Page.of(networks, n -> n.getResourceGroup() + "/" + n.getId());
-    } catch (AzureException e) {
+    } catch (PlatformServiceException e) {
+      throw e;
+    } catch (RuntimeException e) {
+      // Besides AzureException, timeouts and connection errors come out of the SDK as plain
+      // runtime exceptions.
       throw cloudError("VNets", e);
     }
   }
@@ -65,7 +68,11 @@ public class AZUNetworkLookup implements CloudNetworkLookup {
         }
       }
       return Page.of(subnets, Subnet::getId);
-    } catch (AzureException e) {
+    } catch (PlatformServiceException e) {
+      throw e;
+    } catch (RuntimeException e) {
+      // Besides AzureException, timeouts and connection errors come out of the SDK as plain
+      // runtime exceptions.
       throw cloudError("subnets", e);
     }
   }
@@ -93,7 +100,11 @@ public class AZUNetworkLookup implements CloudNetworkLookup {
         }
       }
       return Page.of(groups, g -> g.getResourceGroup() + "/" + g.getId());
-    } catch (AzureException e) {
+    } catch (PlatformServiceException e) {
+      throw e;
+    } catch (RuntimeException e) {
+      // Besides AzureException, timeouts and connection errors come out of the SDK as plain
+      // runtime exceptions.
       throw cloudError("NSGs", e);
     }
   }
@@ -105,7 +116,11 @@ public class AZUNetworkLookup implements CloudNetworkLookup {
     }
     try {
       return clientFactory.getHostResourceManager(scope.getSubscriptionId());
-    } catch (AzureException e) {
+    } catch (PlatformServiceException e) {
+      throw e;
+    } catch (RuntimeException e) {
+      // Besides AzureException, timeouts and connection errors come out of the SDK as plain
+      // runtime exceptions.
       throw cloudError("credentials", e);
     }
   }
@@ -170,7 +185,7 @@ public class AZUNetworkLookup implements CloudNetworkLookup {
         || (actual != null && actual.replace(" ", "").equalsIgnoreCase(wanted.replace(" ", "")));
   }
 
-  private static PlatformServiceException cloudError(String what, AzureException e) {
+  private static PlatformServiceException cloudError(String what, RuntimeException e) {
     log.warn("Azure lookup of {} failed", what, e);
     return CloudNetworkLookup.cloudError("Azure", what, e);
   }

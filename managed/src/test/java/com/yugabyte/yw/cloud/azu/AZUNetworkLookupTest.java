@@ -205,6 +205,16 @@ public class AZUNetworkLookupTest {
   }
 
   @Test
+  public void timeoutIsBadGateway() {
+    when(networks.list())
+        .thenThrow(new RuntimeException(new java.util.concurrent.TimeoutException("20 s")));
+
+    PlatformServiceException e =
+        assertThrows(PlatformServiceException.class, () -> lookup.listNetworks(scope(null, null)));
+    assertEquals(502, e.getHttpStatus());
+  }
+
+  @Test
   public void listSecurityGroupsInVnetRegion() {
     Network vnet = vnet("yb-vnet", "eastus", "net-rg", Map.of());
     when(networks.getByResourceGroup("net-rg", "yb-vnet")).thenReturn(vnet);
