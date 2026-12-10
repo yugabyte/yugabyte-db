@@ -58,7 +58,7 @@ The following features are currently included in EPCM.
 | [Parallel query](#parallel-query)<sup>2</sup><br>- Parallel append<br>- Parallel query | <br>[yb_enable_parallel_append](../../../additional-features/parallel-query/)<br>[yb_parallel_range_rows](../../../additional-features/parallel-query/) | {{<release "2024.2.3.0">}} | {{<release "2025.1.0.0">}} |
 
 (1) Wait-on-conflict concurrency and Batched nested loop join are enabled by default in v2024.1 and later.<br>
-(2) Parallel query is not included in EPCM, but is included here because it contributes to PostgreSQL parity.
+(2) Parallel query is not included in EPCM, but is included here because it contributes to PostgreSQL parity. The EA and GA releases listed are for colocated tables. Parallel query for hash- and range-sharded tables is EA in v2025.2.3 and GA in v2026.2.
 
 ### Read committed
 
@@ -149,7 +149,7 @@ Configuration parameters:
   - `yb_parallel_range_rows=10000` (recommended)
 - Parallel append - `yb_enable_parallel_append=true`
 
-Enables the use of [PostgreSQL parallel queries](https://www.postgresql.org/docs/15/parallel-query.html). Using parallel queries, the query planner can devise plans that leverage multiple CPUs to answer queries faster. YugabyteDB supports parallel query for colocated, hash-, and range-sharded tables.
+Enables the use of [PostgreSQL parallel queries](https://www.postgresql.org/docs/15/parallel-query.html). Using parallel queries, the query planner can devise plans that leverage multiple CPUs to answer queries faster. YugabyteDB supports parallel query for colocated tables, and, in v2026.2 and later, for hash- and range-sharded tables.
 
 Parallel query provides feature compatibility and improved performance parity.
 

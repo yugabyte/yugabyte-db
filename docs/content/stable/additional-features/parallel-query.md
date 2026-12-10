@@ -14,9 +14,7 @@ type: docs
 
 YugabyteDB supports the use of [PostgreSQL parallel queries](https://www.postgresql.org/docs/15/parallel-query.html). Using parallel queries, the [query planner](../../architecture/query-layer/planner-optimizer/) can devise plans that leverage multiple CPUs to answer queries faster.
 
-YugabyteDB supports parallel queries for [colocated](../colocation/) tables.
-
-{{<tags/feature/ea idea="1516">}}[Hash- and range-sharded](../../architecture/docdb-sharding/sharding/) tables are also supported in v2025.2.3 and later.
+YugabyteDB supports parallel queries for [colocated](../colocation/) tables, and, in v2026.2 and later, for [hash- and range-sharded](../../architecture/docdb-sharding/sharding/) tables. (Support for hash- and range-sharded tables was added as Early Access in v2025.2.3.)
 
 To configure parallel queries, set the following configuration parameters.
 
@@ -25,10 +23,10 @@ To configure parallel queries, set the following configuration parameters.
 | yb_enable_parallel_append | Enables the planner's use of parallel append plans. This is an alias of the PostgreSQL parameter enable_parallel_append. | `true` |
 | enable_parallel_append | PostgreSQL parameter for enabling the planner's use of parallel append plans. For more information, refer to [Parallel Append](https://www.postgresql.org/docs/15/parallel-plans.html#PARALLEL-APPEND) in the PostgreSQL documentation. | `true` |
 | yb_enable_parallel_scan_colocated | Enables the planner's use of parallel queries for colocated tables.<br>This flag was added in v2025.2.2. | `true` |
-| {{<tags/feature/ea idea="1516">}}yb_enable_parallel_scan_hash_sharded | Enables the planner's use of parallel queries for hash-sharded tables.<br>v2025.2.3 and later. | `false` |
-| {{<tags/feature/ea idea="1516">}}yb_enable_parallel_scan_range_sharded | Enables the planner's use of parallel queries for range-sharded tables.<br>v2025.2.3 and later. | `false` |
+| yb_enable_parallel_scan_hash_sharded | Enables the planner's use of parallel queries for hash-sharded tables.<br>This flag was added in v2025.2.3. The default changed from `false` to `true` in v2026.2. | `true` |
+| yb_enable_parallel_scan_range_sharded | Enables the planner's use of parallel queries for range-sharded tables.<br>This flag was added in v2025.2.3. The default changed from `false` to `true` in v2026.2. | `true` |
 | yb_parallel_range_rows | The number of rows to plan per parallel worker. | `0` |
-| yb_parallel_range_size | Approximate size of parallel range for DocDB relation scans. Numeric with memory unit (B, kB, MB, or GB). | `1MB` |
+| yb_parallel_range_size | Approximate size of parallel range for DocDB relation scans. Numeric with memory unit (B, kB, MB, or GB). | `16MB` |
 
 In addition, you can use the following PostgreSQL configuration parameters to configure parallel queries:
 
@@ -46,12 +44,19 @@ For more information, refer to [How Parallel Query Works](https://www.postgresql
 
 ## Enable parallel query
 
-To enable parallel query in v2025.2.2 or later, set the following parameters:
+To enable parallel query in v2026.2 or later, set the following parameters:
 
 - yb_enable_parallel_append: `true`.
 - yb_parallel_range_rows: a value other than 0 (10000 recommended).
-- yb_enable_parallel_scan_colocated: `true`.
-- yb_enable_parallel_scan_hash_sharded, and/or yb_enable_parallel_scan_range_sharded: `true` (v2025.2.3 and later only).
+
+yb_enable_parallel_scan_colocated, yb_enable_parallel_scan_hash_sharded, and yb_enable_parallel_scan_range_sharded are `true` by default. To turn off parallel query for a table type, set its parameter to `false`.
+
+To enable parallel query in v2025.2.2 through v2026.1, set the following parameters:
+
+- yb_enable_parallel_append: `true`.
+- yb_parallel_range_rows: a value other than 0 (10000 recommended).
+- yb_enable_parallel_scan_colocated: `true` (the default).
+- yb_enable_parallel_scan_hash_sharded, and/or yb_enable_parallel_scan_range_sharded: `true` (v2025.2.3 and later only; Early Access).
 
 To enable parallel query in v2025.2.1 and earlier, set the following parameters:
 
