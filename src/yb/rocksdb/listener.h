@@ -145,7 +145,8 @@ YB_DEFINE_ENUM(FlushReason,
   // target ([R] regular vs intents) is visible in the log line.
   (kIntentsApply)
 
-  // Intents DB idle vs raft log apply (`FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush`).
+  // Intents DB idle vs raft log apply (`FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush`)
+  // or for `FLAGS_force_idle_intents_db_flush_sec`.
   (kIdleIntents)
 
   // Flush of an idle DB, so that its writes no longer need to be recovered from a log.

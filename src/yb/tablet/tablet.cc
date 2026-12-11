@@ -173,6 +173,12 @@ DEFINE_UNKNOWN_int32(num_raft_ops_to_force_idle_intents_db_to_flush, 1000,
     "the last write to the intents RocksDB "
     "is greater than this value, the intents RocksDB would be requested to flush.");
 
+DEFINE_RUNTIME_int32(force_idle_intents_db_flush_sec, 600,
+    "When the op id of the newest intents RocksDB memtable write stays unchanged for this many "
+    "seconds, the intents RocksDB is requested to flush, so that it does not hold WAL GC on a "
+    "tablet with few writes. 0 disables it.");
+TAG_FLAG(force_idle_intents_db_flush_sec, advanced);
+
 DEFINE_RUNTIME_uint64(intents_db_wal_size_mb_to_force_flush, 1024,
     "When the WAL retained for the oldest unflushed write of the intents RocksDB is larger than "
     "this many MB, the intents RocksDB is requested to flush. 0 disables it.");
@@ -5233,14 +5239,33 @@ void Tablet::FlushIntentsDbIfNecessary(
 
   auto newest_op_id = frontier_op_id(storage::UpdateUserValueType::kLargest);
   if (!newest_op_id) {
+    std::lock_guard lock(intents_idle_mutex_);
+    intents_idle_ = {};
     return;
   }
   auto index_delta = lastest_log_entry_op_id.index - newest_op_id->index;
-  if (index_delta > FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush) {
+  auto max_idle = MonoDelta::FromSeconds(FLAGS_force_idle_intents_db_flush_sec);
+  auto now = CoarseMonoClock::Now();
+  MonoDelta idle;
+  bool is_idle;
+  {
+    std::lock_guard lock(intents_idle_mutex_);
+    if (intents_idle_.op_id != *newest_op_id) {
+      intents_idle_ = {.op_id = *newest_op_id, .since = now};
+    }
+    idle = now - intents_idle_.since;
+    is_idle = index_delta > FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush ||
+              (max_idle > MonoDelta::kZero && idle > max_idle);
+    if (is_idle) {
+      // Batches of a long apply or intents removal share one op id, so restart the idle clock.
+      intents_idle_.since = now;
+    }
+  }
+  if (is_idle) {
     LOG_WITH_PREFIX(INFO)
-        << "Force flushing intents DB since it was not flushed for " << index_delta
-        << " operations, while only " << FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush
-        << " is allowed";
+        << "Force flushing idle intents DB, its last write is " << index_delta
+        << " operations behind and unchanged for " << idle << ", while the limits are "
+        << FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush << " operations and " << max_idle;
     flush(rocksdb::FlushReason::kIdleIntents);
     return;
   }
