@@ -305,6 +305,7 @@
 /* YB includes */
 #include "executor/ybModifyTable.h"
 #include "pg_yb_utils.h"
+#include "utils/builtins.h"
 #include "utils/catcache.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 
@@ -499,6 +500,23 @@ static List *on_commit_wakeup_workers_subids = NIL;
 
 bool		in_remote_transaction = false;
 static XLogRecPtr remote_final_lsn = InvalidXLogRecPtr;
+
+/*
+ * YB: true when the publisher this worker is connected to is a YugabyteDB
+ * instance.  Detected once per connection by yb_detect_publisher_type().
+ * Process-local, so a subscription to a PG publisher and one to a YB
+ * publisher can coexist; each worker sees its own publisher's type.
+ */
+bool		yb_publisher_is_yb = false;
+
+/*
+ * YB: Hybrid-time-based synchronization variables. These carry the raw hybrid
+ * time from the protocol committime field (when the publisher is YB) and are
+ * used instead of remote_final_lsn for tablesync coordination.
+ * remote_final_lsn itself is left untouched to preserve all PG LSN assertions.
+ */
+static XLogRecPtr yb_remote_commit_ht = InvalidXLogRecPtr;
+static XLogRecPtr yb_last_commit_ht = InvalidXLogRecPtr;
 
 /* fields valid only when processing streamed transaction */
 static bool in_streamed_transaction = false;
@@ -750,9 +768,40 @@ should_apply_changes_for_rel(LogicalRepRelMapEntry *rel)
 			return rel->state == SUBREL_STATE_READY;
 
 		case WORKERTYPE_APPLY:
-			return (rel->state == SUBREL_STATE_READY ||
-					(rel->state == SUBREL_STATE_SYNCDONE &&
-					 rel->statelsn <= remote_final_lsn));
+			{
+				bool		result;
+
+				if (yb_publisher_is_yb)
+
+					/*
+					 * YB publisher: Use strict < for the HT comparison.  The
+					 * tablesync COPY reads at exactly statelsn (the snapshot
+					 * HT from CREATE_REPLICATION_SLOT), so all rows with
+					 * commit_ht <= statelsn are already captured by the COPY.
+					 * Only transactions committed strictly after the snapshot
+					 * should be applied by the streaming apply worker.
+					 */
+					result = (rel->state == SUBREL_STATE_READY ||
+							  (rel->state == SUBREL_STATE_SYNCDONE &&
+							   rel->statelsn < yb_remote_commit_ht));
+				else
+					result = (rel->state == SUBREL_STATE_READY ||
+							  (rel->state == SUBREL_STATE_SYNCDONE &&
+							   rel->statelsn <= remote_final_lsn));
+
+				if (!result)
+					elog(WARNING, "YB_PG_SUB: SKIPPING DML for rel %u (\"%s\"): "
+						 "state='%c' statelsn=%X/%X remote_final_lsn=%X/%X "
+						 "yb_remote_commit_ht=%lu",
+						 rel->localreloid,
+						 rel->localrel ? RelationGetRelationName(rel->localrel) : "?",
+						 rel->state,
+						 LSN_FORMAT_ARGS(rel->statelsn),
+						 LSN_FORMAT_ARGS(remote_final_lsn),
+						 (unsigned long) yb_remote_commit_ht);
+
+				return result;
+			}
 
 		case WORKERTYPE_SEQUENCESYNC:
 			/* Should never happen. */
@@ -1320,6 +1369,13 @@ apply_handle_begin(StringInfo s)
 	if (IsYugaByteEnabled())
 		replorigin_xact_state.origin_timestamp = begin_data.committime;
 
+	if (yb_publisher_is_yb)
+		yb_remote_commit_ht = (XLogRecPtr) begin_data.committime;
+
+	elog(DEBUG2, "YB_PG_SUB: [6/6 APPLY] BEGIN xid=%u final_lsn=%X/%X commit_ht=%lu",
+		 begin_data.xid, LSN_FORMAT_ARGS(begin_data.final_lsn),
+		 (unsigned long) yb_remote_commit_ht);
+
 	maybe_start_skipping_changes(begin_data.final_lsn);
 
 	in_remote_transaction = true;
@@ -1352,7 +1408,10 @@ apply_handle_commit(StringInfo s)
 	 * Process any tables that are being synchronized in parallel, as well as
 	 * any newly added tables or sequences.
 	 */
-	ProcessSyncingRelations(commit_data.end_lsn);
+	if (yb_publisher_is_yb)
+		ProcessSyncingRelations(yb_last_commit_ht);
+	else
+		ProcessSyncingRelations(commit_data.end_lsn);
 
 	pgstat_report_activity(STATE_IDLE, NULL);
 	reset_apply_error_context_info();
@@ -1382,6 +1441,9 @@ apply_handle_begin_prepare(StringInfo s)
 
 	if (IsYugaByteEnabled())
 		replorigin_xact_state.origin_timestamp = begin_data.prepare_time;
+
+	if (yb_publisher_is_yb)
+		yb_remote_commit_ht = (XLogRecPtr) begin_data.prepare_time;
 
 	maybe_start_skipping_changes(begin_data.prepare_lsn);
 
@@ -1480,7 +1542,10 @@ apply_handle_prepare(StringInfo s)
 	 * Process any tables that are being synchronized in parallel, as well as
 	 * any newly added tables or sequences.
 	 */
-	ProcessSyncingRelations(prepare_data.end_lsn);
+	if (yb_publisher_is_yb)
+		ProcessSyncingRelations(yb_last_commit_ht);
+	else
+		ProcessSyncingRelations(prepare_data.end_lsn);
 
 	/*
 	 * Since we have already prepared the transaction, in a case where the
@@ -1539,7 +1604,10 @@ apply_handle_commit_prepared(StringInfo s)
 	 * Process any tables that are being synchronized in parallel, as well as
 	 * any newly added tables or sequences.
 	 */
-	ProcessSyncingRelations(prepare_data.end_lsn);
+	if (yb_publisher_is_yb)
+		ProcessSyncingRelations(yb_last_commit_ht);
+	else
+		ProcessSyncingRelations(prepare_data.end_lsn);
 
 	clear_subscription_skip_lsn(prepare_data.end_lsn);
 
@@ -1608,7 +1676,10 @@ apply_handle_rollback_prepared(StringInfo s)
 	 * Process any tables that are being synchronized in parallel, as well as
 	 * any newly added tables or sequences.
 	 */
-	ProcessSyncingRelations(rollback_data.rollback_end_lsn);
+	if (yb_publisher_is_yb)
+		ProcessSyncingRelations(yb_last_commit_ht);
+	else
+		ProcessSyncingRelations(rollback_data.rollback_end_lsn);
 
 	pgstat_report_activity(STATE_IDLE, NULL);
 	reset_apply_error_context_info();
@@ -1749,7 +1820,10 @@ apply_handle_stream_prepare(StringInfo s)
 	 * Process any tables that are being synchronized in parallel, as well as
 	 * any newly added tables or sequences.
 	 */
-	ProcessSyncingRelations(prepare_data.end_lsn);
+	if (yb_publisher_is_yb)
+		ProcessSyncingRelations(yb_last_commit_ht);
+	else
+		ProcessSyncingRelations(prepare_data.end_lsn);
 
 	/*
 	 * Similar to prepare case, the subskiplsn could be left in a case of
@@ -2605,7 +2679,10 @@ apply_handle_stream_commit(StringInfo s)
 	 * Process any tables that are being synchronized in parallel, as well as
 	 * any newly added tables or sequences.
 	 */
-	ProcessSyncingRelations(commit_data.end_lsn);
+	if (yb_publisher_is_yb)
+		ProcessSyncingRelations(yb_last_commit_ht);
+	else
+		ProcessSyncingRelations(commit_data.end_lsn);
 
 	pgstat_report_activity(STATE_IDLE, NULL);
 
@@ -2653,9 +2730,15 @@ apply_handle_commit_internal(LogicalRepCommitData *commit_data)
 			CommitTransactionCommand();
 		}
 
+		if (yb_publisher_is_yb)
+			yb_last_commit_ht = (XLogRecPtr) commit_data->committime;
+
 		pgstat_report_stat(false);
 
 		store_flush_position(commit_data->end_lsn, XactLastCommitEnd);
+		elog(DEBUG2, "YB_PG_SUB: [6/6 APPLY] COMMIT end_lsn=%X/%X last_commit_ht=%lu",
+			 LSN_FORMAT_ARGS(commit_data->end_lsn),
+			 (unsigned long) yb_last_commit_ht);
 	}
 	else
 	{
@@ -2805,6 +2888,9 @@ apply_handle_insert(StringInfo s)
 	slot_store_data(remoteslot, rel, &newtup);
 	slot_fill_defaults(rel, estate, remoteslot);
 	MemoryContextSwitchTo(oldctx);
+
+	elog(DEBUG2, "YB_PG_SUB: [6/6 APPLY] INSERT on \"%s\"",
+		 RelationGetRelationName(rel->localrel));
 
 	/* For a partitioned table, insert the tuple into a partition. */
 	if (rel->localrel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
@@ -3036,6 +3122,9 @@ apply_handle_update(StringInfo s)
 					has_oldtup ? &oldtup : &newtup);
 	MemoryContextSwitchTo(oldctx);
 
+	elog(DEBUG2, "YB_PG_SUB: [6/6 APPLY] UPDATE on \"%s\"",
+		 RelationGetRelationName(rel->localrel));
+
 	/* YB: decided here because the local row may not be read at all. */
 	edata->yb_needs_local_row =
 		YbReplUpdateNeedsLocalRow(rel, has_oldtup, &oldtup, &newtup,
@@ -3240,6 +3329,9 @@ apply_handle_delete(StringInfo s)
 	oldctx = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
 	slot_store_data(remoteslot, rel, &oldtup);
 	MemoryContextSwitchTo(oldctx);
+
+	elog(DEBUG2, "YB_PG_SUB: [6/6 APPLY] DELETE on \"%s\"",
+		 RelationGetRelationName(rel->localrel));
 
 	/* For a partitioned table, apply delete to correct partition. */
 	if (rel->localrel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
@@ -4297,6 +4389,46 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 	error_context_stack = &errcallback;
 	apply_error_context_stack = error_context_stack;
 
+	/*
+	 * YB: Seed yb_last_commit_ht with the starting position so that the
+	 * CATCHUP->SYNCDONE and SYNCDONE->READY comparisons succeed immediately
+	 * when no DML has been received yet.  This mirrors how PG's last_received
+	 * is seeded with origin_startpos.
+	 *
+	 * Only seed when last_received looks like a Hybrid Time (> 2^40).
+	 * On apply worker restart, origin_startpos comes from
+	 * replorigin_session_get_progress() which stores the sequential VWAL LSN
+	 * (a small value like 0/30D8).  Seeding yb_last_commit_ht with a
+	 * sequential LSN would leave it stuck at a tiny value that can never
+	 * satisfy the SYNCDONE->READY comparison against the tablesync snapshot
+	 * HT.  In that case, leave yb_last_commit_ht at 0 and let incoming data
+	 * messages or keepalives advance it.
+	 *
+	 * IMPORTANT: After seeding yb_last_commit_ht, reset last_received to
+	 * InvalidXLogRecPtr.  The last_received variable is used by
+	 * send_feedback() to report the flush/write/apply positions back to the
+	 * publisher's VWAL.  The VWAL expects sequential LSN values (starting
+	 * from 1), not hybrid time values.  If we leave the HT value in
+	 * last_received, send_feedback() will send it as confirmed_flush_lsn,
+	 * causing the VWAL to believe all data has been consumed and return
+	 * only empty responses.
+	 */
+	if (yb_publisher_is_yb)
+	{
+		if (last_received > ((XLogRecPtr) 1 << 40))
+			yb_last_commit_ht = last_received;
+		else
+			elog(DEBUG2, "YB_PG_SUB: [6/6 APPLY] not seeding yb_last_commit_ht "
+				 "from origin_startpos %X/%X (sequential VWAL LSN, not HT)",
+				 LSN_FORMAT_ARGS(last_received));
+		last_received = InvalidXLogRecPtr;
+	}
+
+	elog(DEBUG2, "YB_PG_SUB: [6/6 APPLY] entering apply loop, last_received=%X/%X "
+		 "yb_last_commit_ht=%X/%X",
+		 LSN_FORMAT_ARGS(last_received),
+		 LSN_FORMAT_ARGS(yb_last_commit_ht));
+
 	/* This outer loop iterates once per wait. */
 	for (;;)
 	{
@@ -4371,6 +4503,21 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 						if (last_received < end_lsn)
 							last_received = end_lsn;
 
+						/*
+						 * YB: Do NOT advance yb_last_commit_ht from the data
+						 * message send_time here.  The send_time carries the
+						 * VWAL safe_time, which reflects the last COMMIT in
+						 * the batch — potentially a later transaction than the
+						 * one this record belongs to.  Advancing
+						 * yb_last_commit_ht prematurely could cause the
+						 * SYNCDONE->READY comparison to succeed before the
+						 * current transaction is committed.
+						 *
+						 * yb_last_commit_ht is advanced by:
+						 *  - apply_handle_commit (committime of each txn)
+						 *  - keepalive handler (safe_time during idle)
+						 */
+
 						UpdateWorkerStats(last_received, send_time, false);
 
 						apply_dispatch(&s);
@@ -4389,6 +4536,22 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 
 						if (last_received < end_lsn)
 							last_received = end_lsn;
+
+						/*
+						 * YB: The walsender repurposes the keepalive timestamp
+						 * to carry the VWAL safe_time (Hybrid Time).  Advance
+						 * yb_last_commit_ht so the SYNCDONE->READY transition
+						 * can succeed even when no DML is flowing.
+						 */
+						if (yb_publisher_is_yb &&
+							(XLogRecPtr) timestamp > yb_last_commit_ht)
+						{
+							elog(DEBUG2, "YB_PG_SUB: keepalive advancing "
+								 "yb_last_commit_ht from %X/%X to %X/%X",
+								 LSN_FORMAT_ARGS(yb_last_commit_ht),
+								 LSN_FORMAT_ARGS((XLogRecPtr) timestamp));
+							yb_last_commit_ht = (XLogRecPtr) timestamp;
+						}
 
 						send_feedback(last_received, reply_requested, false);
 
@@ -4471,7 +4634,10 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 			 * Process any relations that are being synchronized in parallel
 			 * and any newly added tables or sequences.
 			 */
-			ProcessSyncingRelations(last_received);
+			if (yb_publisher_is_yb)
+				ProcessSyncingRelations(yb_last_commit_ht);
+			else
+				ProcessSyncingRelations(last_received);
 		}
 
 		/* Cleanup the memory. */
@@ -5917,6 +6083,22 @@ set_stream_options(WalRcvStreamOptions *options,
 
 	options->proto.logical.twophase = false;
 	options->proto.logical.origin = pstrdup(MySubscription->origin);
+
+	/*
+	 * YB: for a tablesync worker of a YB publisher, origin_startpos is a
+	 * hybrid time (the slot's snapshot), not a VWAL LSN.  The VWAL's LSNs
+	 * start from 1, so using the HT as the START_REPLICATION startpoint
+	 * would make the walsender skip every record.  Stream from the start;
+	 * origin_startpos still seeds yb_last_commit_ht in LogicalRepApplyLoop.
+	 */
+	if (yb_publisher_is_yb && am_tablesync_worker())
+	{
+		elog(DEBUG2, "YB_PG_SUB: [6/6 APPLY] tablesync: overriding "
+			 "options.startpoint from %X/%X (HT) to 0/0 for "
+			 "START_REPLICATION; HT preserved in origin_startpos",
+			 LSN_FORMAT_ARGS(options->startpoint));
+		options->startpoint = InvalidXLogRecPtr;
+	}
 }
 
 /*
@@ -5944,6 +6126,9 @@ cleanup_subxact_info(void)
 void
 start_apply(XLogRecPtr origin_startpos)
 {
+	elog(DEBUG2, "YB_PG_SUB: [6/6 APPLY] starting apply loop for subscription \"%s\", origin_startpos=%X/%X",
+		 MySubscription->name, LSN_FORMAT_ARGS(origin_startpos));
+
 	PG_TRY();
 	{
 		LogicalRepApplyLoop(origin_startpos);
@@ -5974,6 +6159,68 @@ start_apply(XLogRecPtr origin_startpos)
 		}
 	}
 	PG_END_TRY();
+}
+
+/*
+ * YB: detect whether the publisher on the other end of LogRepWorkerWalRcvConn
+ * is a YugabyteDB instance, and set yb_publisher_is_yb accordingly.  Values
+ * that are hybrid times on a YB publisher (the CREATE_REPLICATION_SLOT
+ * snapshot name, protocol commit times) are ordinary PG values on a
+ * PostgreSQL publisher and must not be reinterpreted.
+ *
+ * walrcv_exec with nRetTypes > 0 builds a TupleDesc via TupleDescInitEntry,
+ * which does a syscache lookup requiring an active transaction.
+ */
+void
+yb_detect_publisher_type(void)
+{
+	WalRcvExecResult *res;
+	Oid			textoid = TEXTOID;
+	TupleTableSlot *slot;
+	bool		isnull;
+	char	   *version_str;
+
+	yb_publisher_is_yb = false;
+
+	if (!IsYugaByteEnabled())
+		return;
+
+	StartTransactionCommand();
+
+	res = walrcv_exec(LogRepWorkerWalRcvConn,
+					  "SELECT version()",
+					  1, &textoid);
+
+	/*
+	 * Refuse rather than guess: a YB publisher taken for PostgreSQL has its
+	 * hybrid times read as ordinary values, and that failure is silent.  This
+	 * exits the worker, which the launcher then retries, exactly as it does for
+	 * the failed connection its caller reports.
+	 */
+	if (res->status != WALRCV_OK_TUPLES)
+		ereport(ERROR,
+				(errcode(ERRCODE_CONNECTION_FAILURE),
+				 errmsg("could not fetch version from publisher: %s", res->err)));
+
+	slot = MakeSingleTupleTableSlot(res->tupledesc, &TTSOpsMinimalTuple);
+	if (!tuplestore_gettupleslot(res->tuplestore, true, false, slot))
+		ereport(ERROR,
+				(errcode(ERRCODE_CONNECTION_FAILURE),
+				 errmsg("publisher returned no version")));
+
+	version_str = TextDatumGetCString(slot_getattr(slot, 1, &isnull));
+	Assert(!isnull);
+	yb_publisher_is_yb = (strstr(version_str, "-YB-") != NULL);
+	pfree(version_str);
+
+	ExecDropSingleTupleTableSlot(slot);
+	walrcv_clear_result(res);
+
+	CommitTransactionCommand();
+
+	ereport(LOG,
+			(errmsg("logical replication connected to %s publisher",
+					yb_publisher_is_yb ? "YugabyteDB" : "PostgreSQL")));
 }
 
 /*
@@ -6043,6 +6290,9 @@ run_apply_worker(void)
 	 * some initializations on the upstream so let's still call it.
 	 */
 	(void) walrcv_identify_system(LogRepWorkerWalRcvConn, &startpointTLI, NULL);
+
+	/* YB: detect whether the publisher is YB or PG. */
+	yb_detect_publisher_type();
 
 	/*
 	 * If retain_dead_tuples is enabled, verify that the publisher is
@@ -6250,6 +6500,14 @@ InitializeLogRepWorker(void)
 	CacheRegisterSyscacheCallback(AUTHOID,
 								  subscription_change_cb,
 								  (Datum) 0);
+
+	if (am_tablesync_worker())
+		elog(DEBUG2, "YB_PG_SUB: [4/6 WORKER] tablesync worker started for subscription \"%s\" (oid=%u), table oid=%u (\"%s\"), pid=%d",
+			 MySubscription->name, MySubscription->oid,
+			 MyLogicalRepWorker->relid, get_rel_name(MyLogicalRepWorker->relid), MyProcPid);
+	else
+		elog(DEBUG2, "YB_PG_SUB: [4/6 WORKER] apply worker started for subscription \"%s\" (oid=%u), pid=%d",
+			 MySubscription->name, MySubscription->oid, MyProcPid);
 
 	if (am_tablesync_worker())
 		ereport(LOG,
