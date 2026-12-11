@@ -206,15 +206,20 @@ class SharedExchangeHeader {
       if (state == SharedExchangeState::kShutdown) {
         return STATUS_FORMAT(ShutdownInProgress, "Shutting down shared exchange");
       }
+
       auto wait_status = semaphore->TimedWait(deadline);
-      state = state_.load(std::memory_order_acquire);
-      if (state == expected_state) {
-        return Status::OK();
-      }
       if (wait_status.IsTimedOut()) {
         return STATUS_FORMAT(TimedOut, "Timed out waiting $0, state: $1", expected_state, state);
       }
       RETURN_NOT_OK(wait_status);
+
+      // Only check if we acquired the semaphore (did not error or timeout above), since we
+      // synchronize the shared memory on the semaphore, and expect the semaphore to be acquired at
+      // this point.
+      state = state_.load(std::memory_order_acquire);
+      if (state == expected_state) {
+        return Status::OK();
+      }
     }
   }
 
