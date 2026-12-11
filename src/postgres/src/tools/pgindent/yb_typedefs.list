@@ -425,6 +425,7 @@ YbgStatus
 YbgStatusData
 YbgTypeDesc
 YbginBuildState
+YbginRequiredEntry
 YbginScanOpaque
 YbginScanOpaqueData
 YbpgmCatalogCacheMetricsEntry

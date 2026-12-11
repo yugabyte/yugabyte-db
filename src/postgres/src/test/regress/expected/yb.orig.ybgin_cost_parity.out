@@ -90,9 +90,10 @@ base(qid, descr, labels, tmpl) as (
      '{gin_tags,lsm_org,seq}',
      $q$select * from @T@ t where tags @> '{104321, 1}' and org = 21$q$),
     -- 4xx: a text search on the tsvector column, for two lexemes written in
-    -- either order, for one lexeme and for a prefix.  Every row has 'all',
-    -- one row has 'id4321', 100 rows have 'org21', and 1100 rows have a
-    -- lexeme that begins with 'org2'.
+    -- either order, for one lexeme, for a prefix, and for a lexeme and a
+    -- prefix written in either order.  Every row has 'all', one row has
+    -- 'id4321', 100 rows have 'org21', and 1100 rows have a lexeme that
+    -- begins with 'org2'.  625 words start with 'k'.
     (401, 'v @@ common & unique',
      '{gin_v,lsm_org,seq}',
      $q$select * from @T@ t where v @@ 'all & id4321' and org = 21$q$),
@@ -105,6 +106,12 @@ base(qid, descr, labels, tmpl) as (
     (404, 'v @@ prefix',
      '{gin_v,seq}',
      $q$select * from @T@ t where v @@ 'org2:*'$q$),
+    (405, 'v @@ unique & prefix',
+     '{gin_v,gin_word,lsm_word,seq}',
+     $q$select * from @T@ t where v @@ 'id4321 & org2:*' and word like 'k%'$q$),
+    (406, 'v @@ prefix & unique',
+     '{gin_v,gin_word,lsm_word,seq}',
+     $q$select * from @T@ t where v @@ 'org2:* & id4321' and word like 'k%'$q$),
     -- 9xx: pairs of a ybgin index scan (odd qid) and an LSM index scan (the
     -- next qid) that return the same rows: one row, the 100 rows of an org,
     -- and the 6667 rows with flag 1.
@@ -139,6 +146,8 @@ select qid, query from queries order by qid;
   402 | select * from d t where v @@ 'id4321 & all' and org = 21
   403 | select * from d t where v @@ 'org21' and flag = 1
   404 | select * from d t where v @@ 'org2:*'
+  405 | select * from d t where v @@ 'id4321 & org2:*' and word like 'k%'
+  406 | select * from d t where v @@ 'org2:* & id4321' and word like 'k%'
   901 | select * from d t where j @> '{"id": 4321}'
   902 | select * from d t where code = '00004321'
   903 | select * from d t where tags @> '{31}'
@@ -157,13 +166,15 @@ select qid, query from queries order by qid;
  1402 | select * from dC t where v @@ 'id4321 & all' and org = 21
  1403 | select * from dC t where v @@ 'org21' and flag = 1
  1404 | select * from dC t where v @@ 'org2:*'
+ 1405 | select * from dC t where v @@ 'id4321 & org2:*' and word like 'k%'
+ 1406 | select * from dC t where v @@ 'org2:* & id4321' and word like 'k%'
  1901 | select * from dC t where j @> '{"id": 4321}'
  1902 | select * from dC t where code = '00004321'
  1903 | select * from dC t where tags @> '{31}'
  1904 | select * from dC t where org = 21
  1905 | select * from dC t where tags @> '{2}'
  1906 | select * from dC t where flag = 1
-(36 rows)
+(40 rows)
 
 ------------------------------------------------------------------------------
 -- Plan validation: every (query, method) pair must have planned to the
@@ -210,8 +221,8 @@ from queries q join scan_choice c using (qid) join m using (qid)
 where m.rt_rank = 1
 group by q.qid, q.descr, c.chosen
 order by q.qid;
- qid  |             descr             |  chosen   |   least_work    
-------+-------------------------------+-----------+-----------------
+ qid  |             descr             |  chosen   |    least_work     
+------+-------------------------------+-----------+-------------------
   101 | code = const [d]              | lsm_code  | lsm_code
   102 | word = const [d]              | lsm_word  | lsm_word
   201 | j @> one id [d]               | gin_jpath | gin_jpath
@@ -224,6 +235,8 @@ order by q.qid;
   402 | v @@ unique & common [d]      | lsm_org   | lsm_org
   403 | v @@ one lexeme [d]           | gin_v     | gin_v
   404 | v @@ prefix [d]               | gin_v     | gin_v
+  405 | v @@ unique & prefix [d]      | lsm_word  | gin_word=lsm_word
+  406 | v @@ prefix & unique [d]      | gin_v     | gin_v
  1101 | code = const [dC]             | lsm_code  | lsm_code
  1102 | word = const [dC]             | lsm_word  | lsm_word
  1201 | j @> one id [dC]              | gin_jpath | gin_jpath
@@ -236,7 +249,9 @@ order by q.qid;
  1402 | v @@ unique & common [dC]     | lsm_org   | lsm_org
  1403 | v @@ one lexeme [dC]          | gin_v     | gin_v
  1404 | v @@ prefix [dC]              | gin_v     | gin_v
-(24 rows)
+ 1405 | v @@ unique & prefix [dC]     | lsm_word  | gin_word=lsm_word
+ 1406 | v @@ prefix & unique [dC]     | gin_v     | gin_v
+(28 rows)
 
 ------------------------------------------------------------------------------
 -- The queries whose scans the cost model mis-ranks.
@@ -299,10 +314,10 @@ order by g.qid;
 -- requests differ, or when the rows differ by more than a tenth and by more
 -- than two rows.  Should return only the rows explained below.
 --
--- Each row is a scan of dC whose query has a condition on org.  The
--- condition is a Storage Filter of the scan, and the rows that pass it come
--- back in one request.  The estimate has one request for every 1024 rows
--- that the scan reads from the table.
+-- Each row is a scan of dC whose query has a condition on org or on word.
+-- The condition is a Storage Filter of the scan, and the rows that pass it
+-- come back in one request.  The estimate has one request for every 1024
+-- rows that the scan reads from the table.
 ------------------------------------------------------------------------------
 select qid, descr, label, est_read_reqs, read_reqs, est_nexts, rows_scanned
 from costs
@@ -318,7 +333,8 @@ order by qid, label;
  1202 | j @> common type [dC]         | gin_jpath |             8 |         1 |     16162 |        16000
  1301 | tags @> {common, unique} [dC] | gin_tags  |            10 |         1 |     20000 |        20000
  1402 | v @@ unique & common [dC]     | gin_v     |            10 |         1 |     20000 |        20000
-(6 rows)
+ 1405 | v @@ unique & prefix [dC]     | gin_v     |             2 |         1 |      2200 |         2200
+(7 rows)
 
 ------------------------------------------------------------------------------
 -- Queries that are planned without the frequency of an entry: the text
