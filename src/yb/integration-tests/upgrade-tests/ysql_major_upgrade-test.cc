@@ -2388,7 +2388,7 @@ TEST_P(YsqlMajorUpgradeTest, YbSuperuserRole) {
   ASSERT_EQ(granted, "pg_read_all_stats");
 }
 
-TEST_F(YsqlMajorUpgradeTest, YbSuperuserExtraRole) {
+TEST_P(YsqlMajorUpgradeTest, YbSuperuserExtraRole) {
   // User roles. yb_role is a plain yb_ name. yb_superuser_extra starts with
   // yb_superuser but is not that role. The upgrade precheck rejects both.
   ASSERT_OK(ExecuteStatement("CREATE ROLE \"yb_role\" NOINHERIT"));
