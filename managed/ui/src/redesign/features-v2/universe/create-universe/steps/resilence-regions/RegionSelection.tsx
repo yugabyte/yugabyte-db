@@ -4,6 +4,7 @@ import {
   useMemo,
   type HTMLAttributes
 } from 'react';
+import { useRuntimeConfigValues } from '../../helpers/utils';
 import { CloudIconBox } from '../../helpers/CloudIconBox';
 import { isEmpty, uniqBy } from 'lodash';
 import { useQueries, useQuery } from 'react-query';
@@ -161,7 +162,8 @@ export const RegionSelection = ({ showErrorsAfterSubmit = true }: RegionSelectio
 
   const formMode = watch(RESILIENCE_FORM_MODE);
   const providers = getProviderConfigurations(generalSettings);
-  const multiPlacement = isMultiProviderPlacement(generalSettings, formMode);
+  const { enableMultiProviderUi } = useRuntimeConfigValues();
+  const multiPlacement = isMultiProviderPlacement(enableMultiProviderUi, generalSettings, formMode);
   const providerUUID = getPrimaryProvider(generalSettings)?.uuid;
 
   const regionsByProvider = watch(REGIONS_BY_PROVIDER) ?? {};
