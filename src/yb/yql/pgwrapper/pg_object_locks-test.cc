@@ -15,6 +15,7 @@
 #include "yb/client/transaction_pool.h"
 #include "yb/common/common_flags.h"
 #include "yb/common/ddl_mode-test-util.h"
+#include "yb/common/schema.h"
 #include "yb/docdb/object_lock_shared_state_manager.h"
 
 #include "yb/tserver/mini_tablet_server.h"
@@ -58,6 +59,7 @@ DECLARE_bool(ysql_disable_index_backfill);
 DECLARE_bool(ysql_enable_concurrent_ddl);
 DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
 DECLARE_bool(ysql_yb_enable_colocated_tables_with_tablespaces);
+DECLARE_bool(ysql_yb_enable_ddl_savepoint_support);
 DECLARE_bool(TEST_allow_wait_for_alter_table_to_finish);
 DECLARE_bool(TEST_check_broadcast_address);
 DECLARE_bool(TEST_consider_all_local_transaction_tables_local);
@@ -71,6 +73,8 @@ DECLARE_uint64(pg_client_heartbeat_interval_ms);
 DECLARE_uint64(refresh_waiter_timeout_ms);
 DECLARE_uint64(transaction_heartbeat_usec);
 DECLARE_int32(transaction_table_num_tablets);
+DECLARE_int32(TEST_alter_schema_delay_ms);
+DECLARE_uint64(object_lock_cleanup_interval_ms);
 DECLARE_uint64(master_ysql_operation_lease_ttl_ms);
 DECLARE_bool(TEST_tserver_enable_ysql_lease_refresh);
 DECLARE_int64(olm_poll_interval_ms);
@@ -1093,6 +1097,166 @@ INSTANTIATE_TEST_CASE_P(
       true
     ),
     DdlVerificationTaskToName);
+
+// The master drops the async release-all sent on session expiry because the txn has a DDL
+// verification entry. The DDL rollback then clears the table's DDL state on disk and waits in
+// memory for the tablets to apply the reverted schema before it erases the entry and releases the
+// locks. A master restart in that window loses the entry, so the dropped release has to be
+// persisted for the restarted master to send it.
+TEST_F(PgObjectLocksTestRF1SessionExpiry, DroppedReleaseSurvivesMasterRestart) {
+  // Keep the session's ysql lease alive across the master restart, so that lease expiry does not
+  // release the locks instead.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_master_ysql_operation_lease_ttl_ms) = 120000;
+  const auto table_id = ASSERT_RESULT(GetTableIDFromTableName("test_table"));
+  using TableState = std::pair<bool /* has_ddl_state */, master::SysTablesEntryPB::State>;
+  auto table_state = [this, &table_id]() -> Result<TableState> {
+    auto table = cluster_->mini_master()->catalog_manager_impl().GetTableInfo(table_id);
+    SCHECK(table, NotFound, Format("Table $0 not found", table_id));
+    auto l = table->LockForRead();
+    return std::make_pair(l->has_ysql_ddl_txn_verifier_state(), l->pb.state());
+  };
+
+  auto conn = ASSERT_RESULT(Connect());
+  auto pid = ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT pg_backend_pid();"));
+  // Keep the ALTER RPC from returning, so that the session dies while the txn has a DDL
+  // verification entry.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_block_alter_table) = "completion";
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([&conn]() {
+    ASSERT_OK(conn.Execute("BEGIN TRANSACTION;"));
+    ASSERT_NOK(conn.Execute("ALTER TABLE test_table ADD COLUMN bar TEXT"));
+  });
+  // Wait for the ALTER to reach the tablets, so that only the rollback's AlterSchema is delayed.
+  ASSERT_OK(LoggedWaitFor(
+      [&table_state]() -> Result<bool> {
+        auto [has_ddl_state, state] = VERIFY_RESULT(table_state());
+        return has_ddl_state && state == master::SysTablesEntryPB::RUNNING;
+      },
+      30s * kTimeMultiplier, "Wait for the ALTER to be applied on the tablets"));
+  // Outlasts the rollback, the master restart and the checks below. Clearing the flag does not cut
+  // short an AlterSchema that is already sleeping.
+  const auto kAlterSchemaDelay = 60s * kTimeMultiplier;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_alter_schema_delay_ms) = static_cast<int32_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(kAlterSchemaDelay).count());
+
+  ExpireSessionWithPid(pid);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_block_alter_table) = "";
+  // On session expiry the txn aborts and the rollback clears the DDL state on disk, then waits for
+  // the tablets to report the reverted schema version.
+  ASSERT_OK(LoggedWaitFor(
+      [&table_state]() -> Result<bool> {
+        auto [has_ddl_state, state] = VERIFY_RESULT(table_state());
+        return !has_ddl_state && state == master::SysTablesEntryPB::ALTERING;
+      },
+      kSessionTimeout * 4, "Wait for the rollback to clear the DDL state on disk"));
+  ASSERT_GE(NumGrantedLocksOnMaster(), 1);
+
+  ASSERT_OK(cluster_->mini_master()->Restart(/* wait_until_catalog_manager_is_leader = */ true));
+  Init();
+  // The restarted master must keep the locks until the reverted schema reaches the tablets. Two
+  // cleanup intervals guarantee a poll that sees the deferred release.
+  const auto check_until =
+      CoarseMonoClock::Now() + 2ms * FLAGS_object_lock_cleanup_interval_ms;
+  while (CoarseMonoClock::Now() < check_until) {
+    ASSERT_EQ(ASSERT_RESULT(table_state()).second, master::SysTablesEntryPB::ALTERING);
+    ASSERT_GE(NumGrantedLocksOnMaster(), 1);
+    SleepFor(500ms);
+  }
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_alter_schema_delay_ms) = 0;
+  ASSERT_OK(WaitToReleaseAllLocks(kAlterSchemaDelay + 60s * kTimeMultiplier));
+}
+
+class PgObjectLocksTestRF1Savepoint : public PgObjectLocksTestRF1 {
+ protected:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_ddl_savepoint_support) = true;
+    PgObjectLocksTestRF1::SetUp();
+  }
+};
+
+// After a master restart, one txn's verification entry is rebuilt both from a table whose DDL a
+// savepoint rollback undid (a pending cleanup) and from a table that still has DDL state. Aborting
+// the txn must roll the second table back, finish the pending cleanup once the tablets apply it,
+// and release the txn's object locks.
+TEST_F(PgObjectLocksTestRF1Savepoint, MixedDdlEntryAfterMasterRestart) {
+  // Keep the session's ysql lease alive across the master restart, so that lease expiry does not
+  // release the locks instead.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_master_ysql_operation_lease_ttl_ms) = 120000;
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE a (k INT PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE b (k INT PRIMARY KEY)"));
+  const auto a_id = ASSERT_RESULT(GetTableIDFromTableName("a"));
+  const auto b_id = ASSERT_RESULT(GetTableIDFromTableName("b"));
+  struct TableState {
+    bool has_ddl_state;
+    int pending_cleanups;
+    master::SysTablesEntryPB::State state;
+    size_t num_columns;
+  };
+  auto table_state = [this](const TableId& table_id) -> Result<TableState> {
+    auto table = cluster_->mini_master()->catalog_manager_impl().GetTableInfo(table_id);
+    SCHECK(table, NotFound, Format("Table $0 not found", table_id));
+    auto schema = VERIFY_RESULT(table->GetSchema());
+    auto l = table->LockForRead();
+    return TableState{
+        .has_ddl_state = l->has_ysql_ddl_txn_verifier_state(),
+        .pending_cleanups = l->pb.ysql_ddl_txn_pending_cleanup_size(),
+        .state = l->pb.state(),
+        .num_columns = schema.num_columns()};
+  };
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("ALTER TABLE b ADD COLUMN x INT"));
+  ASSERT_OK(conn.Execute("SAVEPOINT s"));
+  ASSERT_OK(conn.Execute("ALTER TABLE a ADD COLUMN y INT"));
+  ASSERT_OK(LoggedWaitFor(
+      [&]() -> Result<bool> {
+        return VERIFY_RESULT(table_state(a_id)).state == master::SysTablesEntryPB::RUNNING;
+      },
+      30s * kTimeMultiplier, "Wait for the ALTER of a to be applied on the tablets"));
+  // Hold back the AlterSchema that reverts a, so that its cleanup stays pending.
+  const auto kAlterSchemaDelay = 60s * kTimeMultiplier;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_alter_schema_delay_ms) = static_cast<int32_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(kAlterSchemaDelay).count());
+
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([&conn] {
+    // Returns once the master leader that took over reports the rollback done.
+    ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT s"));
+  });
+  ASSERT_OK(LoggedWaitFor(
+      [&]() -> Result<bool> {
+        auto a = VERIFY_RESULT(table_state(a_id));
+        auto b = VERIFY_RESULT(table_state(b_id));
+        return a.pending_cleanups == 1 && a.state == master::SysTablesEntryPB::ALTERING &&
+               b.has_ddl_state;
+      },
+      30s * kTimeMultiplier, "Wait for a's cleanup to be pending while b keeps its DDL state"));
+
+  ASSERT_OK(cluster_->mini_master()->Restart(/* wait_until_catalog_manager_is_leader = */ true));
+  Init();
+  thread_holder.JoinAll();
+  ASSERT_GE(NumGrantedLocksOnMaster(), 1);
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_alter_schema_delay_ms) = 0;
+  // The abort's own release waits for the DDL verification, which may outlast its deadline.
+  WARN_NOT_OK(conn.Execute("ROLLBACK"), "ROLLBACK failed");
+
+  ASSERT_OK(LoggedWaitFor(
+      [&]() -> Result<bool> {
+        auto a = VERIFY_RESULT(table_state(a_id));
+        auto b = VERIFY_RESULT(table_state(b_id));
+        return !a.has_ddl_state && a.pending_cleanups == 0 && !b.has_ddl_state &&
+               b.pending_cleanups == 0 && NumGrantedLocks() == 0 &&
+               NumGrantedLocksOnMaster() == 0;
+      },
+      kAlterSchemaDelay + 60s * kTimeMultiplier,
+      "Wait for the DDL cleanups to finish and the locks to be released"));
+  // Both ALTERs were rolled back, since the txn aborted.
+  ASSERT_EQ(ASSERT_RESULT(table_state(a_id)).num_columns, 1);
+  ASSERT_EQ(ASSERT_RESULT(table_state(b_id)).num_columns, 1);
+}
 
 // Test that the exclusive locks are released only after the DDL schema changes have been applied
 // at the docdb layer.

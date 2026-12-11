@@ -289,6 +289,13 @@ class ObjectLockInfoManager::Impl {
       const ReleaseObjectLocksGlobalRequestPB& master_request,
       tserver::ReleaseObjectLockRequestPB&& tserver_request, CoarseTimePoint deadline);
   void UnlockObject(const TransactionId& txn_id);
+  Status PersistReleaseLocksForTxn(const TransactionId& txn_id, const LeaderEpoch& epoch)
+      EXCLUDES(mutex_);
+  // Persists req, a release of all of txn_id's locks, as in progress without launching it, unless
+  // txn_id already has one.
+  Status PersistReleaseAllIfAbsent(
+      LeaderEpoch epoch, const ReleaseObjectLockRequestPB& req, const TransactionId& txn_id)
+      EXCLUDES(mutex_);
   void WaitForLockersMultipleGlobal(
       WaitForLockersMultipleRequestPB&& req, CoarseTimePoint deadline,
       StdStatusCallback&& callback);
@@ -889,6 +896,11 @@ void ObjectLockInfoManager::ReleaseLocksForTxn(const TransactionId& txn_id) {
   impl_->UnlockObject(txn_id);
 }
 
+Status ObjectLockInfoManager::PersistReleaseLocksForTxn(
+    const TransactionId& txn_id, const LeaderEpoch& epoch) {
+  return impl_->PersistReleaseLocksForTxn(txn_id, epoch);
+}
+
 Status ObjectLockInfoManager::RefreshYsqlLease(
     const RefreshYsqlLeaseRequestPB& req, RefreshYsqlLeaseResponsePB& resp, rpc::RpcContext& rpc,
     const LeaderEpoch& epoch) {
@@ -1126,8 +1138,16 @@ tserver::DdlLockEntriesPB ObjectLockInfoManager::Impl::ExportObjectLockInfoUnloc
     for (const auto& [host_uuid, per_host_entry] : object_lock_infos_map_) {
       auto l = per_host_entry->LockForRead();
       for (const auto& [_, release_req] : l->pb.in_progress_release_request()) {
-        auto it = in_progress_release_txns.try_emplace(
-            CHECK_RESULT(FullyDecodeTransactionId(release_req.txn_id()))).first;
+        auto txn_id = CHECK_RESULT(FullyDecodeTransactionId(release_req.txn_id()));
+        // A release-all persisted while the txn has a DDL verification entry is not launched until
+        // the entry is gone, so the txn still holds its locks. Checked under mutex_, which a
+        // release's launch also takes to pick the tservers with a live lease: either this export
+        // runs first and the launch includes the new tserver, or the entry is already gone here.
+        // Takes ddl_txn_verifier_mutex_ under mutex_; nothing takes them in the other order.
+        if (IsReleaseAll(release_req) && catalog_manager_.HasDdlVerificationState(txn_id)) {
+          continue;
+        }
+        auto it = in_progress_release_txns.try_emplace(txn_id).first;
         it->second.insert(release_req.has_subtxn_id() ? release_req.subtxn_id() : 0);
       }
     }
@@ -1427,17 +1447,6 @@ Status ObjectLockInfoManager::Impl::UnlockObject(
   }
   auto txn_id = std::move(*txn_id_result);
 
-  // Check if DDL verification is in progress
-  if (catalog_manager_.DeferObjectLockReleaseToDdlVerifier(txn_id, IsReleaseAll(req))) {
-    VLOG(1) << "Transaction " << txn_id << " is already scheduled for ddl verification. "
-            << "Ignoring release request, as the locks are released once its verification "
-            << "state goes away.";
-    return callback_and_return(Status::OK());
-  }
-
-  VLOG(2) << "Processing release request for transaction " << txn_id << ": "
-          << ReleaseObjectLockRequestToString(req);
-
   // Get leader lock and epoch if not provided
   LeaderEpoch epoch;
   if (leader_epoch.has_value()) {
@@ -1450,6 +1459,20 @@ Status ObjectLockInfoManager::Impl::UnlockObject(
     }
     epoch = l.epoch();
   }
+
+  // Check if DDL verification is in progress
+  if (catalog_manager_.DeferObjectLockReleaseToDdlVerifier(txn_id, IsReleaseAll(req))) {
+    VLOG(1) << "Transaction " << txn_id << " is already scheduled for ddl verification. "
+            << "Deferring release request until its verification state goes away.";
+    // A release-all may be the only one the txn sends (e.g. on session expiry), so it is
+    // persisted for any master leader to launch once the entry is gone. A subtransaction's locks
+    // are covered by the txn's final release.
+    return callback_and_return(
+        IsReleaseAll(req) ? PersistReleaseAllIfAbsent(epoch, req, txn_id) : Status::OK());
+  }
+
+  VLOG(2) << "Processing release request for transaction " << txn_id << ": "
+          << ReleaseObjectLockRequestToString(req);
 
   const auto request_id = req.request_id();
   {
@@ -1510,14 +1533,84 @@ Status ObjectLockInfoManager::Impl::PopulateHostInfo(
   return Status::OK();
 }
 
+namespace {
+
+const ReleaseObjectLockRequestPB* FindInProgressReleaseAll(
+    const SysObjectLockEntryPB& pb, const TransactionId& txn_id) {
+  for (const auto& [_, request] : pb.in_progress_release_request()) {
+    if (!IsReleaseAll(request)) {
+      continue;
+    }
+    auto request_txn_id = FullyDecodeTransactionId(request.txn_id());
+    if (request_txn_id.ok() && *request_txn_id == txn_id) {
+      return &request;
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
 void ObjectLockInfoManager::Impl::UnlockObject(const TransactionId& txn_id) {
   ReleaseObjectLockRequestPB req;
   req.set_txn_id(txn_id.data(), txn_id.size());
-  req.set_request_id(next_request_id());
   if (!PopulateHostInfo(txn_id, req).ok()) {
     return;
   }
+  // Reuse the release persisted when post-processing started, if any.
+  {
+    auto l = GetOrCreateObjectLockInfo(req.session_host_uuid())->LockForRead();
+    if (const auto* persisted = FindInProgressReleaseAll(l->pb, txn_id)) {
+      req = *persisted;
+    }
+  }
+  if (req.has_request_id()) {
+    LockGuard lock(mutex_);
+    if (in_flight_releases_.contains(req.request_id())) {
+      // RetryFailedReleases launched it once the entry was gone.
+      return;
+    }
+  } else {
+    req.set_request_id(next_request_id());
+  }
   WARN_NOT_OK(UnlockObject(std::move(req)), "Failed to enqueue request for unlock object");
+}
+
+Status ObjectLockInfoManager::Impl::PersistReleaseLocksForTxn(
+    const TransactionId& txn_id, const LeaderEpoch& epoch) {
+  ReleaseObjectLockRequestPB req;
+  req.set_txn_id(txn_id.data(), txn_id.size());
+  if (!PopulateHostInfo(txn_id, req).ok()) {
+    // The txn holds no locks.
+    return Status::OK();
+  }
+  // Called once per post-processing step of the txn, so the common case writes nothing.
+  if (FindInProgressReleaseAll(
+          GetOrCreateObjectLockInfo(req.session_host_uuid())->LockForRead()->pb, txn_id)) {
+    return Status::OK();
+  }
+  req.set_request_id(next_request_id());
+  return PersistReleaseAllIfAbsent(epoch, req, txn_id);
+}
+
+Status ObjectLockInfoManager::Impl::PersistReleaseAllIfAbsent(
+    LeaderEpoch epoch, const ReleaseObjectLockRequestPB& req, const TransactionId& txn_id) {
+  auto object_lock_info = GetOrCreateObjectLockInfo(req.session_host_uuid());
+  auto lock = object_lock_info->LockForWrite();
+  if (FindInProgressReleaseAll(lock->pb, txn_id)) {
+    return Status::OK();
+  }
+  auto existing = lock->pb.in_progress_release_request().find(req.request_id());
+  if (existing != lock->pb.in_progress_release_request().end()) {
+    LOG(DFATAL) << "Release request id " << req.request_id() << " of txn " << txn_id
+                << " is already used by " << ReleaseObjectLockRequestToString(existing->second);
+    return STATUS_FORMAT(IllegalState, "Release request id $0 is in use", req.request_id());
+  }
+  (*lock.mutable_data()->pb.mutable_in_progress_release_request())[req.request_id()] =
+      ReleaseRequestToPersist(req);
+  RETURN_NOT_OK(catalog_manager_.sys_catalog()->Upsert(epoch, object_lock_info));
+  lock.Commit();
+  return Status::OK();
 }
 
 void ObjectLockInfoManager::Impl::WaitForLockersMultipleGlobal(
@@ -1973,6 +2066,11 @@ void ObjectLockInfoManager::Impl::RetryFailedReleases(const LeaderEpoch& leader_
     }
   }
   for (auto& request : requests) {
+    auto txn_id = FullyDecodeTransactionId(request.txn_id());
+    if (IsReleaseAll(request) && txn_id.ok() && catalog_manager_.HasDdlVerificationState(*txn_id)) {
+      // Waits for the DDL verifier, which launches it once the entry is gone.
+      continue;
+    }
     VLOG(1) << "Retrying release request " << request.request_id();
     // Per request, so that a backlog of serial relaunches cannot expire it before it is sent.
     const auto deadline =

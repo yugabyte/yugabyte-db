@@ -1078,6 +1078,7 @@ void RemoveTableIdsFromTabletInfo(
 Status PersistCleanUpOfDeletedTables(
     CatalogManager& cm, const LeaderEpoch& epoch, std::vector<TableInfo*>&& tables,
     std::vector<std::pair<TableInfo::WriteLock, TransactionId>> table_locks,
+    std::vector<std::vector<TransactionId>> pending_cleanup_txns,
     const TabletInfoPtr& sys_catalog_tablet_info) {
   if (tables.empty()) {
     return Status::OK();
@@ -1104,8 +1105,10 @@ Status PersistCleanUpOfDeletedTables(
     sys_tablet_l->Commit();
   }
   DCHECK_EQ(tables.size(), table_locks.size());
+  DCHECK_EQ(tables.size(), pending_cleanup_txns.size());
   for (size_t i = 0; i < tables.size(); ++i) {
     auto table = tables[i];
+    cm.RemoveDdlTransactionState(table->id(), pending_cleanup_txns[i]);
     auto transaction_id = table_locks[i].second;
     // Clean up any DDL verification state that is waiting for this table to start deleting.
     if (transaction_id.IsNil()) {
@@ -8472,7 +8475,7 @@ bool CatalogManager::ShouldDeleteTable(const TableInfoPtr& table) {
 }
 
 std::pair<TableInfo::WriteLock, TransactionId> CatalogManager::PrepareTableDeletion(
-    const TableInfoPtr& table) {
+    const TableInfoPtr& table, std::vector<TransactionId>* pending_cleanup_txns) {
   TEST_SYNC_POINT_CALLBACK("CatalogManager::PrepareTableDeletion", table.get());
   auto lock = table->LockForWrite();
   if (lock->is_hiding()) {
@@ -8503,6 +8506,18 @@ std::pair<TableInfo::WriteLock, TransactionId> CatalogManager::PrepareTableDelet
     lock.mutable_data()->pb.clear_ysql_ddl_txn_verifier_state();
     lock.mutable_data()->pb.clear_transaction();
   }
+  // The table is still in the verification entry of each txn with a pending cleanup, and its
+  // tablets will not report the awaited schema version.
+  for (const auto& cleanup : lock->pb.ysql_ddl_txn_pending_cleanup()) {
+    auto pending_txn = PendingDdlCleanupTxn(cleanup);
+    if (!pending_txn.ok()) {
+      LOG(DFATAL) << "Bad pending DDL cleanup txn id on table " << table->ToString() << ": "
+                  << pending_txn.status();
+    } else if (*pending_txn != transaction_id) {
+      pending_cleanup_txns->push_back(*pending_txn);
+    }
+  }
+  lock.mutable_data()->pb.clear_ysql_ddl_txn_pending_cleanup();
 
   return {std::move(lock), transaction_id};
 }
@@ -8561,20 +8576,24 @@ void CatalogManager::CleanUpDeletedTables(const LeaderEpoch& epoch) {
   // Separate pass: mutex_ (GetTableInfo above, LockGuards below) must not be taken while holding
   // the table write locks from PrepareTableDeletion. PersistCleanUpOfDeletedTables takes them by
   // value, so they are released when it returns, even on failure.
+  std::vector<std::vector<TransactionId>> pending_cleanup_txns;
   for (const auto& table : tables_to_prepare) {
-    auto lock_and_transaction_id = PrepareTableDeletion(table);
+    std::vector<TransactionId> table_pending_cleanup_txns;
+    auto lock_and_transaction_id = PrepareTableDeletion(table, &table_pending_cleanup_txns);
     if (lock_and_transaction_id.first.locked()) {
       if (lock_and_transaction_id.first.data().is_hidden()) {
         newly_hidden_tables.push_back(table.get());
       }
       table_lock_and_transaction_ids.push_back(std::move(lock_and_transaction_id));
+      pending_cleanup_txns.push_back(std::move(table_pending_cleanup_txns));
       tables_to_update_on_disk.push_back(table.get());
     }
   }
   WARN_NOT_OK(
       PersistCleanUpOfDeletedTables(
           *this, epoch, std::move(tables_to_update_on_disk),
-          std::move(table_lock_and_transaction_ids), sys_catalog_tablet_info),
+          std::move(table_lock_and_transaction_ids), std::move(pending_cleanup_txns),
+          sys_catalog_tablet_info),
       "Error marking tables as DELETED");
 
   if (!newly_hidden_tables.empty()) {
@@ -9889,7 +9908,8 @@ Status CatalogManager::CheckNoYsqlDdlVerificationInProgress(
   SharedLock lock(mutex_);
   for (const auto& table : tables_->GetAllTables()) {
     auto l = table->LockForRead();
-    if (l->namespace_id() == namespace_id && l->has_ysql_ddl_txn_verifier_state()) {
+    if (l->namespace_id() == namespace_id &&
+        (l->has_ysql_ddl_txn_verifier_state() || l->pb.ysql_ddl_txn_pending_cleanup_size() > 0)) {
       return STATUS_FORMAT(
           IllegalState, "Table $0 is undergoing DDL verification, retry later", table->id());
     }
@@ -13016,7 +13036,7 @@ Status CatalogManager::HandleTabletSchemaVersionReport(
   }
 
   // Clean up any DDL verification state that is waiting for this Alter to complete.
-  RemoveDdlTransactionState(table->id(), table->EraseDdlTxnsWaitingForSchemaVersion(version));
+  FinishDdlCleanupsWaitingForSchemaVersion(table, version, epoch);
 
   if (FLAGS_ysql_yb_enable_ddl_savepoint_support) {
     RemoveDdlRollbackToSubTxnState(
@@ -14902,7 +14922,8 @@ void CatalogManager::CheckTableDeleted(const TableInfoPtr& table, const LeaderEp
     if (table->is_index()) {
       indexed_table = GetTableInfo(table->indexed_table_id());
     }
-    auto [lock, transaction_id] = PrepareTableDeletion(table);
+    std::vector<TransactionId> pending_cleanup_txns;
+    auto [lock, transaction_id] = PrepareTableDeletion(table, &pending_cleanup_txns);
     if (!lock.locked()) {
       return;
     }
@@ -14961,6 +14982,7 @@ void CatalogManager::CheckTableDeleted(const TableInfoPtr& table, const LeaderEp
       RemoveDdlTransactionState(table->id(), {transaction_id});
       TEST_SYNC_POINT("CatalogManager::CheckTableDeleted:AfterRemoveDdlTransactionState");
     }
+    RemoveDdlTransactionState(table->id(), pending_cleanup_txns);
   }), "Failed to submit update table task");
 }
 

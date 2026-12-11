@@ -245,6 +245,19 @@ message SysTablesEntryPB {
   // it are detailed in 'ysql_ddl_txn_state' above.
   optional TransactionMetadataPB transaction = 29;
 
+  // Added when DDL post-processing for a txn (txn end, or a savepoint rollback that undoes all of
+  // the txn's DDL on this table) clears 'transaction' and 'ysql_ddl_txn_verifier_state' and waits
+  // for the tablets to report 'schema_version'. Until then the txn's DDL verification entry must
+  // keep this table, since erasing the entry releases the txn's object locks. A new master leader
+  // rebuilds the entry and the wait from this, because the wait itself is only in memory.
+  message YsqlDdlTxnPendingCleanupPB {
+    optional TransactionMetadataPB transaction = 1;
+    optional uint32 schema_version = 2;
+    // The txn had finished when post-processing started.
+    optional bool txn_finished = 3;
+  }
+  repeated YsqlDdlTxnPendingCleanupPB ysql_ddl_txn_pending_cleanup = 48;
+
   repeated StatefulServiceKind hosted_stateful_services = 39;
 
   // Time when an admin compaction was last requested. Raw representation of a HybridTime.
