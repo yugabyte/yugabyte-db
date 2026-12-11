@@ -155,6 +155,10 @@ YB_STRONGLY_TYPED_BOOL(IsSystemObject);
 // max_concurrent_alter_table_rpcs.
 YB_STRONGLY_TYPED_BOOL(UseAlterTableThrottler);
 
+// Used by ALTER PUBLICATION ... ADD TABLE so that its AlterTable replies only update existing
+// cdc_state rows. See AlterTableBatchTracker.
+YB_STRONGLY_TYPED_BOOL(UpdateExistingTabletRowOnly);
+
 // A publication within its database, built by CdcsdkPublicationDdlStateInfo::MakeId.
 YB_STRONGLY_TYPED_STRING(CdcsdkPublicationId);
 

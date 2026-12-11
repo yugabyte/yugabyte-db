@@ -1108,9 +1108,9 @@ YbcStatus YBCPgUpdatePublicationTableList(
     const char *stream_id, const YbcPgOid database_oid, YbcPgOid *relations, YbcPgOid *relfilenodes,
     size_t num_relations);
 
-YbcStatus YBCPgAlterPublicationAddTables(
-    const YbcPgOid database_oid, const char *publication_name, YbcPgOid *relfilenodes,
-    size_t num_relations);
+YbcStatus YBCPgAlterPublicationModifyTables(
+    const YbcPgOid database_oid, const char *publication_name, YbcPgOid *added_relfilenodes,
+    size_t num_added, YbcPgOid *dropped_relfilenodes, size_t num_dropped);
 
 YbcStatus YBCPgDestroyVirtualWalForCDC();
 
