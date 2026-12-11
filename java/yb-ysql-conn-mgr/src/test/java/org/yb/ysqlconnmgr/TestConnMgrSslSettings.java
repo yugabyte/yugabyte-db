@@ -70,9 +70,7 @@ import org.yb.util.RequiresLinux;
  *
  * The client connects through JDBC with {@link TlsProbeFactory} as its sslfactory, which is what
  * lets a test choose which protocols and cipher suites the client offers and then read back what
- * the handshake settled on. Asking the server (pg_stat_ssl, ssl_version()) would not work here,
- * because through the pooler that describes the conn mgr to PostgreSQL connection rather than this
- * one.
+ * the handshake settled on.
  */
 @RequiresLinux
 @RunWith(value = YBParameterizedTestRunner.class)

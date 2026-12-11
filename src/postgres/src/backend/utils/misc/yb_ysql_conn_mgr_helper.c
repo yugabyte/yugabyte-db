@@ -36,6 +36,7 @@
 #include "catalog/pg_type.h"
 #include "catalog/pg_yb_role_profile.h"
 #include "commands/dbcommands.h"
+#include "common/base64.h"
 #include "common/ip.h"
 #include "common/pg_yb_conn_mgr_protocol.h"
 #include "common/string.h"
@@ -1410,6 +1411,271 @@ assign_yb_conn_mgr_client_port(int newval, void *extra)
 		return;
 
 	yb_pgstat_set_ycm_client_info(NULL, &newval, NULL);
+}
+
+/*
+ * GUC storage variables for the TLS details of the connection that the logical
+ * client attached to this backend has with the connection manager.
+ */
+int			yb_ycm_internal_client_ssl_bits;
+char	   *yb_ycm_internal_client_ssl_cipher;
+char	   *yb_ycm_internal_client_ssl_client_dn;
+char	   *yb_ycm_internal_client_ssl_client_serial;
+char	   *yb_ycm_internal_client_ssl_issuer_dn;
+char	   *yb_ycm_internal_client_ssl_version;
+
+/*
+ * The values of those GUCs in the form pg_stat_ssl reports them, with the
+ * distinguished names decoded. The assign hooks keep it in step with the GUCs
+ * and publish it to this backend's PgBackendStatus entry. It is all zeroes
+ * when the logical client's connection is not encrypted.
+ */
+static PgBackendSSLStatus yb_conn_mgr_client_sslstatus;
+
+const PgBackendSSLStatus *
+YbGetConnMgrClientSslStatus(void)
+{
+	return &yb_conn_mgr_client_sslstatus;
+}
+
+/*
+ * A TLS session always has a protocol version, so the connection manager
+ * sends one exactly when the logical client's connection is encrypted.
+ */
+bool
+YbConnMgrClientSslInUse(void)
+{
+	return yb_conn_mgr_client_sslstatus.ssl_version[0] != '\0';
+}
+
+/*
+ * Likewise, a certificate always has a serial number.
+ */
+bool
+YbConnMgrClientCertPresent(void)
+{
+	return yb_conn_mgr_client_sslstatus.ssl_client_serial[0] != '\0';
+}
+
+/*
+ * Like the address and port of the logical client, its TLS details can only
+ * be set by the connection manager. See check_yb_conn_mgr_client_addr() about
+ * parallel workers.
+ */
+static bool
+yb_check_conn_mgr_client_ssl_source(void)
+{
+	if (!YbIsClientYsqlConnMgr() && !yb_is_parallel_worker)
+	{
+		GUC_check_errmsg("TLS details of the logical client can only be set "
+						 "by YSQL Connection Manager");
+		return false;
+	}
+
+	return true;
+}
+
+/*
+ * Parallel workers have no client of their own, so they keep the values but
+ * do not show them in pg_stat_ssl.
+ */
+static void
+yb_publish_conn_mgr_client_sslstatus(void)
+{
+	if (!YbIsClientYsqlConnMgr() || yb_is_parallel_worker)
+		return;
+
+	yb_pgstat_set_ycm_client_sslstatus(&yb_conn_mgr_client_sslstatus);
+}
+
+static void
+yb_assign_conn_mgr_client_ssl_string(char *field, const char *newval)
+{
+	strlcpy(field, newval, NAMEDATALEN);
+	yb_publish_conn_mgr_client_sslstatus();
+}
+
+bool
+check_yb_conn_mgr_client_ssl_bits(int *newval, void **extra, GucSource source)
+{
+	/* Always allow reset to 0 */
+	if (*newval == 0)
+		return true;
+
+	return yb_check_conn_mgr_client_ssl_source();
+}
+
+void
+assign_yb_conn_mgr_client_ssl_bits(int newval, void *extra)
+{
+	yb_conn_mgr_client_sslstatus.ssl_bits = newval;
+	yb_publish_conn_mgr_client_sslstatus();
+}
+
+/*
+ * Check hook of the protocol version, the cipher name and the certificate
+ * serial number. All three are printable ASCII: names that OpenSSL defines
+ * and a decimal number.
+ */
+bool
+check_yb_conn_mgr_client_ssl_string(char **newval, void **extra,
+									GucSource source)
+{
+	/* Always allow reset to empty string */
+	if ((*newval)[0] == '\0')
+		return true;
+
+	if (!yb_check_conn_mgr_client_ssl_source())
+		return false;
+
+	if (strlen(*newval) >= NAMEDATALEN)
+	{
+		GUC_check_errdetail("The value must be shorter than %d bytes.",
+							NAMEDATALEN);
+		return false;
+	}
+
+	for (const char *p = *newval; *p != '\0'; p++)
+	{
+		if (*p < 0x20 || *p > 0x7e)
+		{
+			GUC_check_errdetail("The value must be printable ASCII.");
+			return false;
+		}
+	}
+
+	return true;
+}
+
+void
+assign_yb_conn_mgr_client_ssl_version(const char *newval, void *extra)
+{
+	yb_assign_conn_mgr_client_ssl_string(yb_conn_mgr_client_sslstatus.ssl_version,
+										 newval);
+}
+
+void
+assign_yb_conn_mgr_client_ssl_cipher(const char *newval, void *extra)
+{
+	yb_assign_conn_mgr_client_ssl_string(yb_conn_mgr_client_sslstatus.ssl_cipher,
+										 newval);
+}
+
+void
+assign_yb_conn_mgr_client_ssl_client_serial(const char *newval, void *extra)
+{
+	yb_assign_conn_mgr_client_ssl_string(yb_conn_mgr_client_sslstatus.ssl_client_serial,
+										 newval);
+}
+
+/*
+ * Check hook of the subject and issuer names of the logical client's
+ * certificate, see YbSetConnMgrClientCertGucs(). The decoded name is passed to
+ * the assign hook as extra, NULL standing for the empty name.
+ */
+bool
+check_yb_conn_mgr_client_ssl_dn(char **newval, void **extra, GucSource source)
+{
+	uint8		decoded[2 * NAMEDATALEN];
+	int			len = strlen(*newval);
+	int			dnlen;
+	char	   *dn;
+
+	/* Always allow reset to empty string */
+	if (len == 0)
+		return true;
+
+	if (!yb_check_conn_mgr_client_ssl_source())
+		return false;
+
+	dnlen = -1;
+	if (pg_b64_dec_len(len) <= (int) sizeof(decoded))
+		dnlen = pg_b64_decode(*newval, len, decoded, sizeof(decoded));
+	if (dnlen < 0 || dnlen >= NAMEDATALEN ||
+		memchr(decoded, '\0', dnlen) != NULL)
+	{
+		GUC_check_errdetail("The value must be a base64 encoded name shorter "
+							"than %d bytes.",
+							NAMEDATALEN);
+		return false;
+	}
+
+	dn = guc_malloc(LOG, NAMEDATALEN);
+	if (!dn)
+		return false;
+	memcpy(dn, decoded, dnlen);
+	dn[dnlen] = '\0';
+	*extra = dn;
+	return true;
+}
+
+void
+assign_yb_conn_mgr_client_ssl_client_dn(const char *newval, void *extra)
+{
+	yb_assign_conn_mgr_client_ssl_string(yb_conn_mgr_client_sslstatus.ssl_client_dn,
+										 extra ? (const char *) extra : "");
+}
+
+void
+assign_yb_conn_mgr_client_ssl_issuer_dn(const char *newval, void *extra)
+{
+	yb_assign_conn_mgr_client_ssl_string(yb_conn_mgr_client_sslstatus.ssl_issuer_dn,
+										 extra ? (const char *) extra : "");
+}
+
+static void
+yb_set_conn_mgr_client_ssl_dn_guc(const char *name, const char *dn)
+{
+	int			len = strlen(dn);
+	int			enclen = pg_b64_enc_len(len);
+	char	   *encoded = palloc(enclen + 1);
+
+	enclen = pg_b64_encode((const uint8 *) dn, len, encoded, enclen);
+	if (enclen < 0)
+		elog(ERROR, "could not encode the value of %s", name);
+	encoded[enclen] = '\0';
+
+	SetConfigOption(name, encoded, PGC_BACKEND, PGC_S_CLIENT);
+	pfree(encoded);
+}
+
+/*
+ * Set the GUCs with the details of the certificate that the logical client
+ * presented to the connection manager, which forwarded it in the startup
+ * packet (see be_tls_open_server()). This is called while applying the startup
+ * options of a client being authenticated on the connection manager's behalf,
+ * so the connection manager gets them with the client's other startup
+ * settings and replays them on every attach.
+ *
+ * They are set for every client, to empty strings when it presented no
+ * certificate: a client without them would keep, on each backend it attaches
+ * to, the certificate details of the client served before it.
+ *
+ * A distinguished name can hold any text, while a GUC value is converted to
+ * the client's encoding on its way to the connection manager, so the names
+ * are base64 encoded. They are the names pg_stat_ssl shows, cut to
+ * NAMEDATALEN like there.
+ */
+void
+YbSetConnMgrClientCertGucs(Port *port)
+{
+	char		client_dn[NAMEDATALEN] = "";
+	char		client_serial[NAMEDATALEN] = "";
+	char		issuer_dn[NAMEDATALEN] = "";
+
+#ifdef USE_SSL
+	if (port->peer_cert_valid)
+	{
+		be_tls_get_peer_subject_name(port, client_dn, NAMEDATALEN);
+		be_tls_get_peer_serial(port, client_serial, NAMEDATALEN);
+		be_tls_get_peer_issuer_name(port, issuer_dn, NAMEDATALEN);
+	}
+#endif
+
+	yb_set_conn_mgr_client_ssl_dn_guc(YB_YCM_CLIENT_SSL_CLIENT_DN, client_dn);
+	SetConfigOption(YB_YCM_CLIENT_SSL_CLIENT_SERIAL, client_serial,
+					PGC_BACKEND, PGC_S_CLIENT);
+	yb_set_conn_mgr_client_ssl_dn_guc(YB_YCM_CLIENT_SSL_ISSUER_DN, issuer_dn);
 }
 
 /*
