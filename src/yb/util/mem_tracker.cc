@@ -122,6 +122,10 @@ DEFINE_RUNTIME_int64(mem_tracker_tcmalloc_gc_release_bytes, -1,
     "page heap freelist. A higher value implies less aggressive GC, i.e. higher memory "
     "overhead, but more efficient in terms of runtime.");
 
+DEFINE_test_flag(int64, tcmalloc_gc_soft_limit_bytes, -1,
+    "If non-negative, GcTcmallocIfNeeded compares the TCMalloc heap size with this instead of "
+    "the root memory tracker's soft limit.");
+
 DECLARE_int64(server_tcmalloc_max_total_thread_cache_bytes);
 
 namespace yb {
@@ -140,6 +144,21 @@ namespace {
 // Total amount of memory from calls to Release() since the last GC. If this
 // is greater than mem_tracker_tcmalloc_gc_release_bytes, this will trigger a tcmalloc gc.
 Atomic64 released_memory_since_gc;
+
+#if YB_TCMALLOC_ENABLED
+// How far the TCMalloc heap is above the root soft limit, or a value <= 0 if it is not or there is
+// no limit. Root consumption leaves out free page heap bytes by default, so it can't tell whether
+// free memory is pushing the process over its limit. The TCMalloc heap size counts them.
+int64_t TCMallocHeapBytesAboveSoftLimit() {
+  const auto& root = MemTracker::GetRootTracker();
+  if (!root->has_limit()) {
+    return 0;
+  }
+  const auto soft_limit = FLAGS_TEST_tcmalloc_gc_soft_limit_bytes >= 0
+      ? FLAGS_TEST_tcmalloc_gc_soft_limit_bytes : root->soft_limit();
+  return GetTCMallocCurrentHeapSizeBytes() - soft_limit;
+}
+#endif
 
 DEFINE_validator(default_memory_limit_to_ram_ratio, &::yb::internal::ValidateMemoryLimitToRamRatio);
 
@@ -795,6 +814,14 @@ bool MemTracker::GcMemory(int64_t max_consumption) {
 bool MemTracker::GcTcmallocIfNeeded() {
 #ifdef YB_TCMALLOC_ENABLED
   released_memory_since_gc = 0;
+  // A burst release holds the page heap lock throughout and stalls every thread that allocates
+  // from the page heap, so leave the release to the background thread unless memory is short.
+  const bool background_release = TCMallocBackgroundReleaseEnabled();
+  const int64_t bytes_above_soft_limit =
+      background_release ? TCMallocHeapBytesAboveSoftLimit() : 0;
+  if (background_release && bytes_above_soft_limit <= 0) {
+    return false;
+  }
   TRACE_EVENT0("process", "MemTracker::GcTcmallocIfNeeded");
 
   // Number of bytes in the 'NORMAL' free list (i.e reserved by tcmalloc but
@@ -808,16 +835,20 @@ bool MemTracker::GcTcmallocIfNeeded() {
   if (extra <= 0) {
     return false;
   }
-  while (extra > 0) {
-    // Release 1MB at a time, so that tcmalloc releases its page heap lock
-    // allowing other threads to make progress. This still disrupts the current
-    // thread, but is better than disrupting all.
-#if YB_GOOGLE_TCMALLOC
-    tcmalloc::MallocExtension::ReleaseMemoryToSystem(1024 * 1024);
-#else
-    MallocExtension::instance()->ReleaseToSystem(1024 * 1024);
-#endif  // YB_GOOGLE_TCMALLOC
-    extra -= 1024 * 1024;
+  // Release in one call. Releasing in small steps does not let other threads in, because the page
+  // heap lock is not fair: this thread usually takes it back before a waiting thread wakes up.
+  // When TCMalloc's skip-subrelease check holds the free memory back, each step would also repeat
+  // that check under the lock, once per MiB of extra, while releasing nothing.
+  if (background_release) {
+    // The heap is above the soft limit. TCMalloc keeps free pages that its demand over the last
+    // tcmalloc_skip_subrelease_*_interval_secs says may be reused soon, and those are often the
+    // recently freed pages that pushed the heap over the limit, so release them too.
+    // Release only what puts the heap back under the soft limit and leave the rest to the
+    // background thread: extra does not depend on how far the heap is over the limit, and can be
+    // gigabytes after a large eviction, which would hold the page heap lock for seconds.
+    TCMallocReleaseMemoryToSystemIgnoringRecentDemand(std::min(extra, bytes_above_soft_limit));
+  } else {
+    TCMallocReleaseMemoryToSystem(extra);
   }
   return true;
 #else

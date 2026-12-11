@@ -12,22 +12,31 @@
 
 #include "yb/util/tcmalloc_util.h"
 
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 
 #include <boost/preprocessor/cat.hpp>
 #include <boost/preprocessor/stringize.hpp>
 
 #include "yb/gutil/sysinfo.h"
 
+#include "yb/util/flag_validators.h"
 #include "yb/util/flags.h"
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
 #include "yb/util/size_literals.h"
 #include "yb/util/status_log.h"
+#include "yb/util/strongly_typed_bool.h"
 #include "yb/util/tcmalloc_impl_util.h"
+#include "yb/util/thread.h"
 
 #if YB_GPERFTOOLS_TCMALLOC
 #include <gperftools/heap-profiler.h>
+#endif
+
+#if YB_GOOGLE_TCMALLOC
+#include <tcmalloc/internal/parameter_accessors.h>
 #endif
 
 using yb::operator""_MB;
@@ -75,6 +84,41 @@ DEFINE_RUNTIME_bool(mem_tracker_include_pageheap_free_in_root_consumption, false
     "memory limits being hit when we actually have available memory in the pageheap. So we "
     "exclude it by default.");
 TAG_FLAG(mem_tracker_include_pageheap_free_in_root_consumption, advanced);
+
+DEFINE_NON_RUNTIME_bool(tcmalloc_background_thread, true,
+    "Whether yb-master and yb-tserver run Google TCMalloc's background thread, which reclaims "
+    "idle per-CPU and transfer caches and releases free page heap memory to the OS at "
+    "tcmalloc_background_release_rate_bytes_per_sec. Has no effect without Google TCMalloc.");
+TAG_FLAG(tcmalloc_background_thread, advanced);
+
+DEFINE_RUNTIME_int64(tcmalloc_background_release_rate_bytes_per_sec, 16_MB,
+    "Rate at which the TCMalloc background thread releases free page heap memory to the OS. "
+    "While the thread runs and this is positive, free memory is released in a burst only when "
+    "the TCMalloc heap, free pages included, is above the root soft memory limit, and only as "
+    "much as puts the heap back under it. Set to 0 to "
+    "release it in bursts instead, from the thread that frees memory or serves a webserver "
+    "request, and to restore TCMalloc's default release of free pages on partially released "
+    "hugepages and of HugeRegion hugepages; the thread keeps reclaiming idle per-CPU and transfer "
+    "caches. A burst holds the "
+    "TCMalloc page heap lock for ~150 ms per GB released, which blocks every thread that "
+    "allocates from the page heap.");
+TAG_FLAG(tcmalloc_background_release_rate_bytes_per_sec, advanced);
+
+DEFINE_RUNTIME_int32(tcmalloc_skip_subrelease_short_interval_secs, 60,
+    "While the TCMalloc background thread runs, free pages in partially allocated hugepages are "
+    "not released if the short-term demand fluctuation seen over this many seconds may need them "
+    "again. Lower values return free memory to the OS sooner at the cost of more page faults when "
+    "it is reused. 0 disables this check.");
+TAG_FLAG(tcmalloc_skip_subrelease_short_interval_secs, advanced);
+DEFINE_validator(tcmalloc_skip_subrelease_short_interval_secs, FLAG_RANGE_VALIDATOR(0, 600));
+
+DEFINE_RUNTIME_int32(tcmalloc_skip_subrelease_long_interval_secs, 300,
+    "While the TCMalloc background thread runs, free pages in partially allocated hugepages are "
+    "not released if the long-term demand trend seen over this many seconds may need them again. "
+    "Lower values return free memory to the OS sooner at the cost of more page faults when it is "
+    "reused. 0 disables this check.");
+TAG_FLAG(tcmalloc_skip_subrelease_long_interval_secs, advanced);
+DEFINE_validator(tcmalloc_skip_subrelease_long_interval_secs, FLAG_RANGE_VALIDATOR(0, 600));
 
 DECLARE_string(tmp_dir);
 
@@ -176,9 +220,22 @@ void TCMallocReleaseMemoryToSystem(int64_t bytes) {
 #endif
 }
 
+#if YB_GOOGLE_TCMALLOC
+namespace {
+
+// Serializes changes to TCMalloc's skip-subrelease intervals, so that restoring them after a
+// release with its own lookbacks does not overwrite a concurrent tcmalloc_skip_subrelease_*
+// flag update. The background thread reads the intervals without it, so a background pass that
+// runs during such a release uses its lookbacks.
+std::mutex skip_subrelease_mutex;
+
+}  // namespace
+#endif  // YB_GOOGLE_TCMALLOC
+
 void TCMallocReleaseMemoryToSystemWithLookbacks(
     int64_t bytes, int64_t short_interval_ms, int64_t long_interval_ms) {
 #if YB_GOOGLE_TCMALLOC
+  std::lock_guard lock(skip_subrelease_mutex);
   const auto short_interval = tcmalloc::MallocExtension::GetSkipSubreleaseShortInterval();
   const auto long_interval = tcmalloc::MallocExtension::GetSkipSubreleaseLongInterval();
   tcmalloc::MallocExtension::SetSkipSubreleaseShortInterval(
@@ -306,6 +363,113 @@ void SetTCMallocSamplingPeriod(int64_t sample_period_bytes) {
 #elif YB_GPERFTOOLS_TCMALLOC
   MallocExtension::instance()->SetProfileSamplingRate(sample_period_bytes);
 #endif
+}
+
+namespace {
+
+YB_STRONGLY_TYPED_BOOL(ReleasePartialAllocPages);
+YB_STRONGLY_TYPED_BOOL(HugeRegionDemandBasedRelease);
+
+std::atomic<bool> background_thread_running{false};
+
+void SetBackgroundReleaseRate(int64_t bytes_per_sec) {
+#if YB_GOOGLE_TCMALLOC
+  tcmalloc::MallocExtension::SetBackgroundReleaseRate(tcmalloc::MallocExtension::BytesPerSecond{
+      static_cast<size_t>(std::max<int64_t>(bytes_per_sec, 0))});
+#endif
+}
+
+// Google TCMalloc raises every release request to at least 10% of the free pages on partially
+// released hugepages unless this is disabled, so a small periodic release can turn into a long
+// one.
+void SetReleasePartialAllocPages(ReleasePartialAllocPages enabled) {
+#if YB_GOOGLE_TCMALLOC
+  if (&TCMalloc_Internal_SetReleasePartialAllocPagesEnabled != nullptr) {
+    TCMalloc_Internal_SetReleasePartialAllocPagesEnabled(enabled.get());
+  }
+#endif
+}
+
+// Without demand-based release (Google TCMalloc's default), every release request also releases
+// 10% of the free hugepages in HugeRegions, with the page heap lock held, however few bytes it
+// asks for. With it, HugeRegions release only what the request still needs after the huge page
+// cache, subject to the skip-subrelease intervals.
+void SetHugeRegionDemandBasedRelease(HugeRegionDemandBasedRelease enabled) {
+#if YB_GOOGLE_TCMALLOC
+  if (&TCMalloc_Internal_SetHugeRegionDemandBasedRelease != nullptr) {
+    TCMalloc_Internal_SetHugeRegionDemandBasedRelease(enabled.get());
+  }
+#endif
+}
+
+void UpdateBackgroundReleaseRate() {
+  if (background_thread_running.load(std::memory_order_acquire)) {
+    const auto rate = FLAGS_tcmalloc_background_release_rate_bytes_per_sec;
+    SetBackgroundReleaseRate(rate);
+    // Releasing extra pages from partially released hugepages, or a fixed fraction of the free
+    // hugepages in HugeRegions, makes a background pass much larger than the rate. Without
+    // background release, keep TCMalloc's defaults.
+    SetReleasePartialAllocPages(ReleasePartialAllocPages(rate <= 0));
+    SetHugeRegionDemandBasedRelease(HugeRegionDemandBasedRelease(rate > 0));
+  }
+}
+
+// Sets how far back Google TCMalloc looks at recent demand when it decides which free pages in
+// partially allocated hugepages to keep mapped instead of releasing them. Zero disables the check.
+void UpdateSkipSubreleaseIntervals() {
+#if YB_GOOGLE_TCMALLOC
+  if (background_thread_running.load(std::memory_order_acquire)) {
+    std::lock_guard lock(skip_subrelease_mutex);
+    tcmalloc::MallocExtension::SetSkipSubreleaseShortInterval(
+        absl::Seconds(FLAGS_tcmalloc_skip_subrelease_short_interval_secs));
+    tcmalloc::MallocExtension::SetSkipSubreleaseLongInterval(
+        absl::Seconds(FLAGS_tcmalloc_skip_subrelease_long_interval_secs));
+  }
+#endif
+}
+
+REGISTER_CALLBACK(tcmalloc_background_release_rate_bytes_per_sec,
+                  "Update TCMalloc background release rate", &UpdateBackgroundReleaseRate);
+REGISTER_CALLBACK(tcmalloc_skip_subrelease_short_interval_secs,
+                  "Update TCMalloc skip subrelease intervals", &UpdateSkipSubreleaseIntervals);
+REGISTER_CALLBACK(tcmalloc_skip_subrelease_long_interval_secs,
+                  "Update TCMalloc skip subrelease intervals", &UpdateSkipSubreleaseIntervals);
+
+}  // namespace
+
+Status StartTCMallocBackgroundThread() {
+#if YB_GOOGLE_TCMALLOC
+  if (!FLAGS_tcmalloc_background_thread) {
+    return Status::OK();
+  }
+  {
+    static std::mutex mutex;
+    std::lock_guard lock(mutex);
+    if (background_thread_running.load(std::memory_order_acquire) ||
+        !tcmalloc::MallocExtension::NeedsProcessBackgroundActions()) {
+      return Status::OK();
+    }
+    // Call through a lambda: taking the address of ProcessBackgroundActions would need an eager
+    // relocation, which fails to resolve in binaries that link yb_util without tcmalloc.
+    RETURN_NOT_OK(Thread::Create(
+        "tcmalloc", "tcmalloc_bkgrnd",
+        [] { tcmalloc::MallocExtension::ProcessBackgroundActions(); }, nullptr));
+    background_thread_running.store(true, std::memory_order_release);
+  }
+  UpdateBackgroundReleaseRate();
+  UpdateSkipSubreleaseIntervals();
+  LOG(INFO) << "Started TCMalloc background thread, release rate "
+            << FLAGS_tcmalloc_background_release_rate_bytes_per_sec
+            << " bytes/s, skip subrelease intervals "
+            << FLAGS_tcmalloc_skip_subrelease_short_interval_secs << "s/"
+            << FLAGS_tcmalloc_skip_subrelease_long_interval_secs << "s";
+#endif
+  return Status::OK();
+}
+
+bool TCMallocBackgroundReleaseEnabled() {
+  return background_thread_running.load(std::memory_order_acquire) &&
+         FLAGS_tcmalloc_background_release_rate_bytes_per_sec > 0;
 }
 
 }  // namespace yb
