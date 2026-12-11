@@ -254,6 +254,46 @@ When creating the universe, you also choose CPU architecture (x86 or ARM) and, f
 
 For Kubernetes, set cores, memory, and volume size for TServer and Master separately rather than selecting a cloud instance type.
 
+### User-level OOM killer
+
+{{<tags/feature/ga idea="1804">}} Available in YugabyteDB Anywhere v2026.2 and later.
+
+When a node runs out of memory, the Linux kernel's out-of-memory (OOM) killer stops a process to free memory. It can choose YB-TServer or YB-Master, which takes the node out of the universe until the process restarts.
+
+earlyoom is a service that YugabyteDB Anywhere can install on database nodes to act before the kernel does. When available memory falls below a threshold, earlyoom stops a process itself, and it chooses PostgreSQL backend processes first. Each PostgreSQL backend serves a single YSQL connection, so only the query running on that connection fails, and YB-TServer and YB-Master keep running.
+
+#### Prerequisites
+
+- The universe runs on an AWS, GCP, Azure, OCI, or on-premises provider. Kubernetes universes and manually provisioned on-premises providers are not supported.
+- The nodes run a [node agent](../../../faq/yugabyte-platform/#what-is-a-node-agent). YugabyteDB Anywhere installs earlyoom through the node agent. New universes get a node agent during provisioning; on an existing universe, earlyoom is installed only on nodes that already have one.
+
+#### Enable earlyoom
+
+earlyoom is disabled by default. To have YugabyteDB Anywhere install earlyoom on new universes, set the following [runtime configuration](../../administer-yugabyte-platform/manage-runtime-config/) settings to true:
+
+- Enables Earlyoom Installation on Nodes (`yb.ui.feature_flags.enable_earlyoom`), at Global or Customer scope.
+- Enable earlyoom by default (`yb.node_agent.enable_earlyoom_by_default`), at Global, Customer, or Provider scope.
+
+Only a Super Admin can change a global runtime configuration.
+
+YugabyteDB Anywhere then installs and starts earlyoom when it provisions the nodes of universes you create afterward. earlyoom runs with the arguments `-m 5 -r 240 --prefer 'postgres' -K`, so it acts when available memory falls to 5% of the node. For a description of each option, refer to the [earlyoom command line options](https://github.com/yugabyte/earlyoom/tree/yb-master#command-line-options). To use different arguments, contact {{% support-platform %}}. The new arguments apply to universes you create afterward.
+
+#### Install earlyoom on existing universes
+
+To install earlyoom on an existing universe on AWS, GCP, Azure, or OCI, do the following:
+
+1. Set the two runtime configuration settings described in [Enable earlyoom](#enable-earlyoom) to true.
+1. Set Whether to install and enable earlyoom during OS upgrade (`yb.node_agent.enable_earlyoom_on_os_upgrade`) to true.
+1. [Upgrade the Linux version](../../manage-deployments/upgrade-nodes-csp/#upgrade-linux-version) of the universe. The upgrade installs earlyoom if the universe does not already run it.
+
+#### Universes with multiple providers
+
+If a universe uses more than one provider, earlyoom is installed only when every provider resolves Enable earlyoom by default to true. Set the settings at Global scope so that every provider inherits them, or set the same value on each provider.
+
+#### Disable earlyoom
+
+Setting Enable earlyoom by default to false applies only to universes you create afterward. Universes that already run earlyoom keep running it, including after a Linux version upgrade.
+
 ### YugabyteDB version
 
 Universes are created using a YugabyteDB release that is available in your YugabyteDB Anywhere instance. You choose the version when you create the universe.
