@@ -45,7 +45,7 @@ You enable encryption as follows:
     openssl rand -out /path/to/universe_key 48
     ```
 
-    The first 16 bytes of the key file are used as the nonce and counter, and the rest is the AES key. A 48-byte file is therefore an AES-256 key. Key files of 32 and 40 bytes are also accepted, and give AES-128 and AES-192 respectively.
+    The first 16 bytes of the key file are used as the nonce and counter, and the rest is the AES key. A 48-byte file is therefore an AES-256 key. Key files of 32 and 40 bytes hold AES-128 and AES-192 keys. A universe key shorter than the cluster's data keys limits their protection to its own size, so on a cluster that uses AES-256 `rotate_universe_key_in_memory` rejects such a key unless you pass `allow_short_key`, and `set_encryption_algorithm` rejects a change to an algorithm whose data keys are longer than the latest universe key.
 
 1. Copy the key to master nodes. In the following example, assume a 3-node RF=3 cluster with `MASTER_ADDRESSES=ip1:7100,ip2:7100,ip3:7100`. Choose any string `<key_id>` for this key and use yb-admin to copy the key to each of the masters:
 
