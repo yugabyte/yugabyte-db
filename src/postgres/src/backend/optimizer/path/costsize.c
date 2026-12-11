@@ -8973,6 +8973,31 @@ yb_remove_or_quals_implied_by_indexclauses(List *qual_clauses,
 	return qual_clauses;
 }
 
+/*
+ * yb_index_scan_filters
+ *	  The conditions of an index path that are not index conditions, i.e. the
+ *	  filters of the scan, as a list of RestrictInfos.
+ *
+ * As in cost_index(), the rel's restriction clauses come from indrestrictinfo
+ * and not from baserestrictinfo, because a clause that the index's predicate
+ * implies needs no check.
+ */
+static List *
+yb_index_scan_filters(IndexPath *path)
+{
+	List	   *filters;
+
+	filters = extract_nonindex_conditions(path->indexinfo->indrestrictinfo,
+										  path->indexclauses);
+	if (path->path.param_info)
+		filters = list_concat(filters,
+							  extract_nonindex_conditions(path->path.param_info->ppi_clauses,
+														  path->indexclauses));
+
+	return yb_remove_or_quals_implied_by_indexclauses(filters,
+													  path->indexclauses);
+}
+
 static Selectivity
 yb_bitmap_index_selectivity(IndexPath *path,
 							PlannerInfo *root,
@@ -10386,32 +10411,12 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		path->path.parallel_aware = true;
 	}
 
-	/*
-	 * Extract non-index conditions ie. filters.
-	 *
-	 * We need not check any quals that are implied by the index's predicate,
-	 * so we can use indrestrictinfo not baserestrictinfo as the list of
-	 * relevant restriction clauses for the rel.
-	 */
 	if (path->path.param_info)
-	{
 		path->path.rows = path->path.param_info->ppi_rows;
-		/* qpquals come from the rel's restriction clauses and ppi_clauses */
-		qpquals =
-			list_concat(extract_nonindex_conditions(path->indexinfo->indrestrictinfo,
-													path->indexclauses),
-						extract_nonindex_conditions(path->path.param_info->ppi_clauses,
-													path->indexclauses));
-	}
 	else
-	{
 		path->path.rows = baserel->rows;
-		/* qpquals come from just the rel's restriction clauses */
-		qpquals = extract_nonindex_conditions(path->indexinfo->indrestrictinfo,
-											  path->indexclauses);
-	}
-	qpquals = yb_remove_or_quals_implied_by_indexclauses(qpquals,
-														 path->indexclauses);
+
+	qpquals = yb_index_scan_filters(path);
 
 	/*
 	 * Sort the filters into `local_clauses`, `base_table_pushed_down_clauses`
@@ -11795,17 +11800,20 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
  *
  * As in yb_cost_index() for a secondary index scan that is not index-only,
  * the cost is made of the index seek and nexts, the index and table blocks,
- * the ybctid transfer when the base table is not colocated, and the base
- * table fetch.  Unlike yb_cost_index(), every base row counts as returned:
- * no storage filter removes one, and no LIMIT bounds the first response.
+ * the ybctid transfer when the base table is not colocated, the base table
+ * fetch, and the storage filters on the base rows.  Unlike yb_cost_index(),
+ * no LIMIT bounds the first response.
  *
- * Sets the path's yb_plan_info.  The cost of the filters and of the target
- * list is left to the caller.
+ * *result_rows is set to the number of base rows that pass the storage
+ * filters, which are the rows that DocDB returns.  Sets the path's
+ * yb_plan_info.  The cost of the local filters and of the target list is left
+ * to the caller.
  */
 void
 yb_cost_index_range_fetch(PlannerInfo *root, IndexPath *path,
 						  Cardinality index_rows, int32 index_key_width,
-						  Cost *startup_cost, Cost *run_cost)
+						  Cost *startup_cost, Cost *run_cost,
+						  Cardinality *result_rows)
 {
 	IndexOptInfo *index = path->indexinfo;
 	RelOptInfo *baserel = index->rel;
@@ -11836,6 +11844,9 @@ yb_cost_index_range_fetch(PlannerInfo *root, IndexPath *path,
 	Cardinality	table_blocks;
 	double		index_first_batch_frac;
 	double		table_first_batch_frac;
+	List	   *local_filters = NIL;
+	List	   *storage_filters = NIL;
+	List	   *storage_filter_colrefs = NIL;
 
 	RelationClose(base_rel);
 
@@ -11844,6 +11855,27 @@ yb_cost_index_range_fetch(PlannerInfo *root, IndexPath *path,
 
 	*startup_cost = 0;
 	*run_cost = 0;
+
+	/*
+	 * Unlike yb_cost_index(), count every storage filter as a filter on the
+	 * base rows.  A storage filter that reads no column is evaluated on the
+	 * index rows, and counting it here only leaves the fetch of the base rows
+	 * that it removes in the cost.
+	 */
+	yb_extract_pushdown_restrictinfos(yb_index_scan_filters(path),
+									  NULL, /* indexinfo */
+									  false,	/* bitmapindex */
+									  &local_filters,
+									  &storage_filters,
+									  &storage_filter_colrefs,
+									  NULL, /* idx_remote_quals */
+									  NULL, /* idx_colrefs */
+									  baserel_oid,
+									  NULL);	/* non_pushable_attnums */
+	*result_rows =
+		clamp_row_est(index_rows *
+					  clauselist_selectivity(root, storage_filters,
+											 baserel->relid, JOIN_INNER, NULL));
 
 	/* The width of a response row that has every column of the base row */
 	result_width =
@@ -11890,7 +11922,7 @@ yb_cost_index_range_fetch(PlannerInfo *root, IndexPath *path,
 	num_baserel_result_pages =
 		yb_base_table_result_pages(&path->path,
 								   index_rows,	/* tuples */
-								   index_rows,	/* result_tuples */
+								   *result_rows,	/* result_tuples */
 								   result_width,
 								   0,	/* precomputed_result_pages */
 								   0,	/* max_result_pages */
@@ -11948,7 +11980,7 @@ yb_cost_index_range_fetch(PlannerInfo *root, IndexPath *path,
 	}
 
 	yb_add_base_table_fetch_cost(index_rows,
-								 index_rows,
+								 *result_rows,
 								 result_width,
 								 num_baserel_result_pages,
 								 baserel_per_seek_cost, per_next_cost,
@@ -11956,6 +11988,11 @@ yb_cost_index_range_fetch(PlannerInfo *root, IndexPath *path,
 								 table_first_batch_frac,
 								 &num_seeks, &num_nexts,
 								 startup_cost, run_cost);
+
+	if (storage_filters != NIL)
+		yb_add_remote_filter_cost(root, storage_filters, index_rows,
+								  table_first_batch_frac,
+								  startup_cost, run_cost);
 
 	path->yb_plan_info.estimated_ybctid_width = ybctid_width;
 	path->yb_plan_info.estimated_docdb_result_width = result_width;

@@ -228,12 +228,7 @@ order by g.qid;
 -- against read_reqs, and est_nexts against rows_scanned, since the scan
 -- reports one next for each row that it reads.  A scan is printed when the
 -- requests differ, or when the rows differ by more than a tenth and by more
--- than two rows.  Should return only the rows explained below.
---
--- Each row is a scan of dC whose query has a condition on org or on word.
--- The condition is a Storage Filter of the scan, and the rows that pass it
--- come back in one request.  The estimate has one request for every 1024
--- rows that the scan reads from the table.
+-- than two rows.  Expect no rows.
 ------------------------------------------------------------------------------
 select qid, descr, label, est_read_reqs, read_reqs, est_nexts, rows_scanned
 from costs
@@ -252,7 +247,7 @@ explain (costs off) select id from d t where v @@ '';
 
 set plan_cache_mode = force_generic_plan;
 prepare tags_contain(int[]) as select id from d t where tags @> $1;
-explain (costs off) execute tags_contain('{1, 104321}');
+explain (costs off) execute tags_contain('{104321}');
 deallocate tags_contain;
 reset plan_cache_mode;
 
