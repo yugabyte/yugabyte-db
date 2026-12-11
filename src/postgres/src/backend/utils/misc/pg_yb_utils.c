@@ -2463,6 +2463,7 @@ int			yb_parallel_range_size = 16 * 1024 * 1024;
 bool		yb_disable_parallel_query_in_ddl = true;
 bool		yb_enable_advanced_index_cond_fold = true;
 bool		yb_enable_pg_subscription = false;
+bool		yb_test_subscription_skip_feedback = false;
 int			yb_insert_on_conflict_read_batch_size = 1024;
 int			yb_subscription_reread_interval_ms = 10000; /* 10 s */
 int			yb_subscription_takeover_probe_interval_ms = 60000; /* 60 s */
