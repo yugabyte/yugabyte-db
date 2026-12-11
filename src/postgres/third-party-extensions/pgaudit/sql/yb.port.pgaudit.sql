@@ -983,6 +983,66 @@ DROP INDEX h_idx;
 DROP TABLE h;
 
 --
+-- Test that foreign key validation is not logged against the ALTER TABLE.
+-- The tables must be populated so the constraint is validated by
+-- RI_Initial_Check(), which checks permissions outside the executor.  Both
+-- commands that validate reach it, i.e. adding a constraint and validating one
+-- that was added NOT VALID.
+CREATE TABLE fk_pk (id int PRIMARY KEY);
+INSERT INTO fk_pk VALUES (1);
+CREATE TABLE fk_fk (id int);
+INSERT INTO fk_fk VALUES (1);
+ALTER TABLE fk_fk ADD CONSTRAINT fk_fk_id_fkey FOREIGN KEY (id) REFERENCES fk_pk(id);
+ALTER TABLE fk_fk ADD CONSTRAINT fk_fk_id_fkey_nv FOREIGN KEY (id) REFERENCES fk_pk(id) NOT VALID;
+ALTER TABLE fk_fk VALIDATE CONSTRAINT fk_fk_id_fkey_nv;
+DROP TABLE fk_fk;
+DROP TABLE fk_pk;
+
+--
+-- Test that FK checks made by the RI fast path are not logged against the
+-- statement.  Since PostgreSQL 19 the fast path checks permissions from the FK
+-- trigger, which runs after the statement's own check or, when the constraint
+-- is deferred, at COMMIT.  A top-level COMMIT runs with the stack empty, while
+-- one made by a procedure or DO block runs with the CALL or DO on top.
+CREATE TABLE ri_pk (id int PRIMARY KEY);
+CREATE TABLE ri_fk (id int REFERENCES ri_pk (id) DEFERRABLE);
+INSERT INTO ri_pk VALUES (1), (2);
+
+INSERT INTO ri_fk VALUES (1);
+
+BEGIN;
+SET CONSTRAINTS ALL DEFERRED;
+INSERT INTO ri_fk VALUES (2);
+COMMIT;
+
+COPY ri_fk FROM stdin;
+1
+2
+\.
+
+CREATE PROCEDURE ri_proc() LANGUAGE plpgsql AS $$
+BEGIN
+	SET CONSTRAINTS ALL DEFERRED;
+	INSERT INTO ri_fk VALUES (1);
+	COMMIT;
+	INSERT INTO ri_fk VALUES (2);
+END $$;
+
+CALL ri_proc();
+
+DO $$
+BEGIN
+	SET CONSTRAINTS ALL DEFERRED;
+	INSERT INTO ri_fk VALUES (1);
+	COMMIT;
+END $$;
+
+DROP PROCEDURE ri_proc();
+
+DROP TABLE ri_fk;
+DROP TABLE ri_pk;
+
+--
 -- Test rows retrived or affected by statements
 \connect - :current_user
 
@@ -1657,6 +1717,67 @@ DROP INDEX h_idx;
 DROP TABLE h;
 
 --
+-- Test that FK checks made by the RI fast path are not logged against the
+-- statement.  Since PostgreSQL 19 the fast path checks permissions from the FK
+-- trigger, which runs after the statement's own check or, when the constraint
+-- is deferred, at SET CONSTRAINTS ... IMMEDIATE or COMMIT, including a COMMIT
+-- made by a procedure or DO block.
+CREATE TABLE ri_pk (id int PRIMARY KEY);
+CREATE TABLE ri_fk (id int REFERENCES ri_pk (id) DEFERRABLE);
+INSERT INTO ri_pk VALUES (1), (2);
+
+INSERT INTO ri_fk VALUES (1), (2);
+
+BEGIN;
+SET CONSTRAINTS ALL DEFERRED;
+INSERT INTO ri_fk VALUES (1), (2);
+-- YB: TODO(GH#34311): SET CONSTRAINTS ALL IMMEDIATE reports a false FK violation
+SET CONSTRAINTS ALL IMMEDIATE;
+COMMIT;
+
+COPY ri_fk FROM stdin;
+1
+2
+\.
+
+CREATE PROCEDURE ri_proc() LANGUAGE plpgsql AS $$
+BEGIN
+	SET CONSTRAINTS ALL DEFERRED;
+	INSERT INTO ri_fk VALUES (1);
+	COMMIT;
+	INSERT INTO ri_fk VALUES (2);
+END $$;
+
+CALL ri_proc();
+
+DO $$
+BEGIN
+	SET CONSTRAINTS ALL DEFERRED;
+	INSERT INTO ri_fk VALUES (1);
+	COMMIT;
+END $$;
+
+DROP PROCEDURE ri_proc();
+
+DROP TABLE ri_fk;
+DROP TABLE ri_pk;
+
+--
+-- Test DDL logged by the event triggers.  The extension was dropped before the
+-- log_rows tests so the DDL above is logged without the event triggers.  The
+-- queries run by the event triggers check permissions while the DDL statement
+-- is on top of the stack so those checks must not be saved on the DDL
+-- statement's stack item.  Both event triggers are covered, i.e.
+-- ddl_command_end for CREATE and ALTER and sql_drop for DROP.
+CREATE EXTENSION pgaudit;
+
+CREATE TABLE ddl_rows (id int);
+ALTER TABLE ddl_rows ADD COLUMN name text;
+DROP TABLE ddl_rows;
+
+DROP EXTENSION pgaudit;
+
+--
 -- Change configuration of user 1 so that full statements are not logged
 \connect - :current_user
 ALTER ROLE regress_user1 RESET pgaudit.log_relation;
@@ -1753,29 +1874,6 @@ RESET parallel_tuple_cost;
 RESET parallel_setup_cost;
 RESET min_parallel_table_scan_size;
 RESET min_parallel_index_scan_size;
-
--- Test logging of SQL/PGQ property graphs queried via GRAPH_TABLE.  A property
--- graph is rewritten into a subquery but keeps relkind 'g' and its
--- perminfoindex, so it reaches log_select_dml() as an RTE_SUBQUERY that is not
--- a view.
-SET pgaudit.log_relation = on;
-
-CREATE TABLE graph_vertex (id int PRIMARY KEY, name text);
-INSERT INTO graph_vertex VALUES (1, 'alice'), (2, 'bob');
-
-CREATE PROPERTY GRAPH graph_test VERTEX TABLES (graph_vertex); -- YB: property graphs not supported
-
---
--- Session logged on the property graph (object type PROPERTY GRAPH) and on the
--- underlying vertex table because log = read and log_relation = on
-SELECT name
-  FROM GRAPH_TABLE (graph_test MATCH (v IS graph_vertex) COLUMNS (v.name))
- ORDER BY name; -- YB: fails due to prior CREATE failure
-
-SELECT 'yb'; -- YB: bump audit number to stay same with upstream
-
-DROP PROPERTY GRAPH graph_test; -- YB: fails due to prior CREATE failure
-DROP TABLE graph_vertex;
 
 --
 -- Test that a role substatement (GRANT) collected as the last command of a DDL

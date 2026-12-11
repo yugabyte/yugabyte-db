@@ -36,6 +36,15 @@ public class TestPgRegressThirdPartyExtensionsPgaudit extends BasePgRegressTestP
     Map<String, String> flags = super.getTServerFlags();
     appendToYsqlPgConf(flags, TURN_OFF_COPY_FROM_BATCH_TRANSACTION);
     flags.put("ysql_conn_mgr_alter_guc_stale_backend_ttl_ms", "-1");
+    // The FK tests expect the audited query of RI_Initial_Check(), which needs the new DDL mode.
+    toggleDDLMode(flags, /* useLegacy */ false);
+    return flags;
+  }
+
+  @Override
+  protected Map<String, String> getMasterFlags() {
+    Map<String, String> flags = super.getMasterFlags();
+    toggleDDLMode(flags, /* useLegacy */ false);
     return flags;
   }
 

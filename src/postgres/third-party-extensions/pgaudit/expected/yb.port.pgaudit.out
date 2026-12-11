@@ -1447,6 +1447,92 @@ NOTICE:  AUDIT: SESSION,98,1,DDL,DROP INDEX,,,DROP INDEX h_idx,<none>
 DROP TABLE h;
 NOTICE:  AUDIT: SESSION,99,1,DDL,DROP TABLE,,,DROP TABLE h,<none>
 --
+-- Test that foreign key validation is not logged against the ALTER TABLE.
+-- The tables must be populated so the constraint is validated by
+-- RI_Initial_Check(), which checks permissions outside the executor.  Both
+-- commands that validate reach it, i.e. adding a constraint and validating one
+-- that was added NOT VALID.
+CREATE TABLE fk_pk (id int PRIMARY KEY);
+NOTICE:  AUDIT: SESSION,100,1,DDL,CREATE TABLE,,,CREATE TABLE fk_pk (id int PRIMARY KEY),<none>
+INSERT INTO fk_pk VALUES (1);
+NOTICE:  AUDIT: SESSION,101,1,WRITE,INSERT,TABLE,public.fk_pk,INSERT INTO fk_pk VALUES (1),<none>
+CREATE TABLE fk_fk (id int);
+NOTICE:  AUDIT: SESSION,102,1,DDL,CREATE TABLE,,,CREATE TABLE fk_fk (id int),<none>
+INSERT INTO fk_fk VALUES (1);
+NOTICE:  AUDIT: SESSION,103,1,WRITE,INSERT,TABLE,public.fk_fk,INSERT INTO fk_fk VALUES (1),<none>
+ALTER TABLE fk_fk ADD CONSTRAINT fk_fk_id_fkey FOREIGN KEY (id) REFERENCES fk_pk(id);
+NOTICE:  AUDIT: SESSION,104,1,READ,SELECT,TABLE,public.fk_fk,"SELECT fk.""id"" FROM ONLY ""public"".""fk_fk"" fk LEFT OUTER JOIN ONLY ""public"".""fk_pk"" pk ON ( pk.""id"" OPERATOR(pg_catalog.=) fk.""id"") WHERE pk.""id"" IS NULL AND (fk.""id"" IS NOT NULL)",<none>
+NOTICE:  AUDIT: SESSION,104,1,READ,SELECT,TABLE,public.fk_pk,"SELECT fk.""id"" FROM ONLY ""public"".""fk_fk"" fk LEFT OUTER JOIN ONLY ""public"".""fk_pk"" pk ON ( pk.""id"" OPERATOR(pg_catalog.=) fk.""id"") WHERE pk.""id"" IS NULL AND (fk.""id"" IS NOT NULL)",<none>
+NOTICE:  AUDIT: SESSION,104,2,DDL,ALTER TABLE,,,ALTER TABLE fk_fk ADD CONSTRAINT fk_fk_id_fkey FOREIGN KEY (id) REFERENCES fk_pk(id),<none>
+ALTER TABLE fk_fk ADD CONSTRAINT fk_fk_id_fkey_nv FOREIGN KEY (id) REFERENCES fk_pk(id) NOT VALID;
+NOTICE:  AUDIT: SESSION,105,1,DDL,ALTER TABLE,,,ALTER TABLE fk_fk ADD CONSTRAINT fk_fk_id_fkey_nv FOREIGN KEY (id) REFERENCES fk_pk(id) NOT VALID,<none>
+ALTER TABLE fk_fk VALIDATE CONSTRAINT fk_fk_id_fkey_nv;
+NOTICE:  AUDIT: SESSION,106,1,READ,SELECT,TABLE,public.fk_fk,"SELECT fk.""id"" FROM ONLY ""public"".""fk_fk"" fk LEFT OUTER JOIN ONLY ""public"".""fk_pk"" pk ON ( pk.""id"" OPERATOR(pg_catalog.=) fk.""id"") WHERE pk.""id"" IS NULL AND (fk.""id"" IS NOT NULL)",<none>
+NOTICE:  AUDIT: SESSION,106,1,READ,SELECT,TABLE,public.fk_pk,"SELECT fk.""id"" FROM ONLY ""public"".""fk_fk"" fk LEFT OUTER JOIN ONLY ""public"".""fk_pk"" pk ON ( pk.""id"" OPERATOR(pg_catalog.=) fk.""id"") WHERE pk.""id"" IS NULL AND (fk.""id"" IS NOT NULL)",<none>
+NOTICE:  AUDIT: SESSION,106,2,DDL,ALTER TABLE,,,ALTER TABLE fk_fk VALIDATE CONSTRAINT fk_fk_id_fkey_nv,<none>
+DROP TABLE fk_fk;
+NOTICE:  AUDIT: SESSION,107,1,DDL,DROP TABLE,,,DROP TABLE fk_fk,<none>
+DROP TABLE fk_pk;
+NOTICE:  AUDIT: SESSION,108,1,DDL,DROP TABLE,,,DROP TABLE fk_pk,<none>
+--
+-- Test that FK checks made by the RI fast path are not logged against the
+-- statement.  Since PostgreSQL 19 the fast path checks permissions from the FK
+-- trigger, which runs after the statement's own check or, when the constraint
+-- is deferred, at COMMIT.  A top-level COMMIT runs with the stack empty, while
+-- one made by a procedure or DO block runs with the CALL or DO on top.
+CREATE TABLE ri_pk (id int PRIMARY KEY);
+NOTICE:  AUDIT: SESSION,109,1,DDL,CREATE TABLE,,,CREATE TABLE ri_pk (id int PRIMARY KEY),<none>
+CREATE TABLE ri_fk (id int REFERENCES ri_pk (id) DEFERRABLE);
+NOTICE:  AUDIT: SESSION,110,1,DDL,CREATE TABLE,,,CREATE TABLE ri_fk (id int REFERENCES ri_pk (id) DEFERRABLE),<none>
+INSERT INTO ri_pk VALUES (1), (2);
+NOTICE:  AUDIT: SESSION,111,1,WRITE,INSERT,TABLE,public.ri_pk,"INSERT INTO ri_pk VALUES (1), (2)",<none>
+INSERT INTO ri_fk VALUES (1);
+NOTICE:  AUDIT: SESSION,112,1,WRITE,INSERT,TABLE,public.ri_fk,INSERT INTO ri_fk VALUES (1),<none>
+BEGIN;
+SET CONSTRAINTS ALL DEFERRED;
+INSERT INTO ri_fk VALUES (2);
+NOTICE:  AUDIT: SESSION,113,1,WRITE,INSERT,TABLE,public.ri_fk,INSERT INTO ri_fk VALUES (2),<none>
+COMMIT;
+COPY ri_fk FROM stdin;
+NOTICE:  AUDIT: SESSION,114,1,WRITE,COPY,TABLE,public.ri_fk,COPY ri_fk FROM stdin,<none>
+CREATE PROCEDURE ri_proc() LANGUAGE plpgsql AS $$
+BEGIN
+	SET CONSTRAINTS ALL DEFERRED;
+	INSERT INTO ri_fk VALUES (1);
+	COMMIT;
+	INSERT INTO ri_fk VALUES (2);
+END $$;
+NOTICE:  AUDIT: SESSION,115,1,DDL,CREATE PROCEDURE,,,"CREATE PROCEDURE ri_proc() LANGUAGE plpgsql AS $$
+BEGIN
+	SET CONSTRAINTS ALL DEFERRED;
+	INSERT INTO ri_fk VALUES (1);
+	COMMIT;
+	INSERT INTO ri_fk VALUES (2);
+END $$",<none>
+CALL ri_proc();
+NOTICE:  AUDIT: SESSION,116,1,FUNCTION,EXECUTE,FUNCTION,public.ri_proc,CALL ri_proc(),<none>
+NOTICE:  AUDIT: SESSION,116,2,WRITE,INSERT,TABLE,public.ri_fk,INSERT INTO ri_fk VALUES (1),<none>
+NOTICE:  AUDIT: SESSION,116,3,WRITE,INSERT,TABLE,public.ri_fk,INSERT INTO ri_fk VALUES (2),<none>
+DO $$
+BEGIN
+	SET CONSTRAINTS ALL DEFERRED;
+	INSERT INTO ri_fk VALUES (1);
+	COMMIT;
+END $$;
+NOTICE:  AUDIT: SESSION,117,1,FUNCTION,DO,,,"DO $$
+BEGIN
+	SET CONSTRAINTS ALL DEFERRED;
+	INSERT INTO ri_fk VALUES (1);
+	COMMIT;
+END $$",<none>
+NOTICE:  AUDIT: SESSION,117,2,WRITE,INSERT,TABLE,public.ri_fk,INSERT INTO ri_fk VALUES (1),<none>
+DROP PROCEDURE ri_proc();
+NOTICE:  AUDIT: SESSION,118,1,DDL,DROP PROCEDURE,,,DROP PROCEDURE ri_proc(),<none>
+DROP TABLE ri_fk;
+NOTICE:  AUDIT: SESSION,119,1,DDL,DROP TABLE,,,DROP TABLE ri_fk,<none>
+DROP TABLE ri_pk;
+NOTICE:  AUDIT: SESSION,120,1,DDL,DROP TABLE,,,DROP TABLE ri_pk,<none>
+--
 -- Test rows retrived or affected by statements
 \connect - :current_user
 SET pgaudit.log = 'all';
@@ -2688,6 +2774,84 @@ NOTICE:  AUDIT: SESSION,150,1,DDL,DROP INDEX,,,DROP INDEX h_idx,<none>,0
 DROP TABLE h;
 NOTICE:  AUDIT: SESSION,151,1,DDL,DROP TABLE,,,DROP TABLE h,<none>,0
 --
+-- Test that FK checks made by the RI fast path are not logged against the
+-- statement.  Since PostgreSQL 19 the fast path checks permissions from the FK
+-- trigger, which runs after the statement's own check or, when the constraint
+-- is deferred, at SET CONSTRAINTS ... IMMEDIATE or COMMIT, including a COMMIT
+-- made by a procedure or DO block.
+CREATE TABLE ri_pk (id int PRIMARY KEY);
+NOTICE:  AUDIT: SESSION,152,1,DDL,CREATE TABLE,,,CREATE TABLE ri_pk (id int PRIMARY KEY),<none>,0
+CREATE TABLE ri_fk (id int REFERENCES ri_pk (id) DEFERRABLE);
+NOTICE:  AUDIT: SESSION,153,1,DDL,CREATE TABLE,,,CREATE TABLE ri_fk (id int REFERENCES ri_pk (id) DEFERRABLE),<none>,0
+INSERT INTO ri_pk VALUES (1), (2);
+NOTICE:  AUDIT: SESSION,154,1,WRITE,INSERT,TABLE,public.ri_pk,"INSERT INTO ri_pk VALUES (1), (2)",<none>,2
+INSERT INTO ri_fk VALUES (1), (2);
+NOTICE:  AUDIT: SESSION,155,1,WRITE,INSERT,TABLE,public.ri_fk,"INSERT INTO ri_fk VALUES (1), (2)",<none>,2
+BEGIN;
+SET CONSTRAINTS ALL DEFERRED;
+INSERT INTO ri_fk VALUES (1), (2);
+NOTICE:  AUDIT: SESSION,156,1,WRITE,INSERT,TABLE,public.ri_fk,"INSERT INTO ri_fk VALUES (1), (2)",<none>,2
+-- YB: TODO(GH#34311): SET CONSTRAINTS ALL IMMEDIATE reports a false FK violation
+SET CONSTRAINTS ALL IMMEDIATE;
+ERROR:  insert or update on table "ri_fk" violates foreign key constraint "ri_fk_id_fkey"
+COMMIT;
+COPY ri_fk FROM stdin;
+NOTICE:  AUDIT: SESSION,157,1,WRITE,COPY,TABLE,public.ri_fk,COPY ri_fk FROM stdin,<none>,2
+CREATE PROCEDURE ri_proc() LANGUAGE plpgsql AS $$
+BEGIN
+	SET CONSTRAINTS ALL DEFERRED;
+	INSERT INTO ri_fk VALUES (1);
+	COMMIT;
+	INSERT INTO ri_fk VALUES (2);
+END $$;
+NOTICE:  AUDIT: SESSION,158,1,DDL,CREATE PROCEDURE,,,"CREATE PROCEDURE ri_proc() LANGUAGE plpgsql AS $$
+BEGIN
+	SET CONSTRAINTS ALL DEFERRED;
+	INSERT INTO ri_fk VALUES (1);
+	COMMIT;
+	INSERT INTO ri_fk VALUES (2);
+END $$",<none>,0
+CALL ri_proc();
+NOTICE:  AUDIT: SESSION,159,1,FUNCTION,EXECUTE,FUNCTION,public.ri_proc,CALL ri_proc(),<none>,0
+NOTICE:  AUDIT: SESSION,159,2,WRITE,INSERT,TABLE,public.ri_fk,INSERT INTO ri_fk VALUES (1),<none>,1
+NOTICE:  AUDIT: SESSION,159,3,WRITE,INSERT,TABLE,public.ri_fk,INSERT INTO ri_fk VALUES (2),<none>,1
+DO $$
+BEGIN
+	SET CONSTRAINTS ALL DEFERRED;
+	INSERT INTO ri_fk VALUES (1);
+	COMMIT;
+END $$;
+NOTICE:  AUDIT: SESSION,160,1,FUNCTION,DO,,,"DO $$
+BEGIN
+	SET CONSTRAINTS ALL DEFERRED;
+	INSERT INTO ri_fk VALUES (1);
+	COMMIT;
+END $$",<none>,0
+NOTICE:  AUDIT: SESSION,160,2,WRITE,INSERT,TABLE,public.ri_fk,INSERT INTO ri_fk VALUES (1),<none>,1
+DROP PROCEDURE ri_proc();
+NOTICE:  AUDIT: SESSION,161,1,DDL,DROP PROCEDURE,,,DROP PROCEDURE ri_proc(),<none>,0
+DROP TABLE ri_fk;
+NOTICE:  AUDIT: SESSION,162,1,DDL,DROP TABLE,,,DROP TABLE ri_fk,<none>,0
+DROP TABLE ri_pk;
+NOTICE:  AUDIT: SESSION,163,1,DDL,DROP TABLE,,,DROP TABLE ri_pk,<none>,0
+--
+-- Test DDL logged by the event triggers.  The extension was dropped before the
+-- log_rows tests so the DDL above is logged without the event triggers.  The
+-- queries run by the event triggers check permissions while the DDL statement
+-- is on top of the stack so those checks must not be saved on the DDL
+-- statement's stack item.  Both event triggers are covered, i.e.
+-- ddl_command_end for CREATE and ALTER and sql_drop for DROP.
+CREATE EXTENSION pgaudit;
+NOTICE:  AUDIT: SESSION,164,1,DDL,CREATE EXTENSION,,,CREATE EXTENSION pgaudit,<none>,0
+CREATE TABLE ddl_rows (id int);
+NOTICE:  AUDIT: SESSION,165,1,DDL,CREATE TABLE,TABLE,public.ddl_rows,CREATE TABLE ddl_rows (id int),<none>,0
+ALTER TABLE ddl_rows ADD COLUMN name text;
+NOTICE:  AUDIT: SESSION,166,1,DDL,ALTER TABLE,TABLE,public.ddl_rows,ALTER TABLE ddl_rows ADD COLUMN name text,<none>,0
+DROP TABLE ddl_rows;
+NOTICE:  AUDIT: SESSION,167,1,DDL,DROP TABLE,TABLE,public.ddl_rows,DROP TABLE ddl_rows,<none>,0
+DROP EXTENSION pgaudit;
+NOTICE:  AUDIT: SESSION,168,1,DDL,DROP EXTENSION,,,DROP EXTENSION pgaudit,<none>,0
+--
 -- Change configuration of user 1 so that full statements are not logged
 \connect - :current_user
 ALTER ROLE regress_user1 RESET pgaudit.log_relation;
@@ -2802,32 +2966,6 @@ RESET parallel_tuple_cost;
 RESET parallel_setup_cost;
 RESET min_parallel_table_scan_size;
 RESET min_parallel_index_scan_size;
--- Test logging of SQL/PGQ property graphs queried via GRAPH_TABLE.  A property
--- graph is rewritten into a subquery but keeps relkind 'g' and its
--- perminfoindex, so it reaches log_select_dml() as an RTE_SUBQUERY that is not
--- a view.
-SET pgaudit.log_relation = on;
-CREATE TABLE graph_vertex (id int PRIMARY KEY, name text);
-INSERT INTO graph_vertex VALUES (1, 'alice'), (2, 'bob');
-CREATE PROPERTY GRAPH graph_test VERTEX TABLES (graph_vertex); -- YB: property graphs not supported
-ERROR:  syntax error at or near "PROPERTY" at character 8
---
--- Session logged on the property graph (object type PROPERTY GRAPH) and on the
--- underlying vertex table because log = read and log_relation = on
-SELECT name
-  FROM GRAPH_TABLE (graph_test MATCH (v IS graph_vertex) COLUMNS (v.name))
- ORDER BY name; -- YB: fails due to prior CREATE failure
-ERROR:  syntax error at or near "MATCH" at character 44
-SELECT 'yb'; -- YB: bump audit number to stay same with upstream
-NOTICE:  AUDIT: SESSION,14,1,READ,SELECT,,,SELECT 'yb',<not logged>
- ?column? 
-----------
- yb
-(1 row)
-
-DROP PROPERTY GRAPH graph_test; -- YB: fails due to prior CREATE failure
-ERROR:  syntax error at or near "PROPERTY" at character 6
-DROP TABLE graph_vertex;
 --
 -- Test that a role substatement (GRANT) collected as the last command of a DDL
 -- statement does not cause the statement to be logged a second time by the
@@ -2840,7 +2978,7 @@ SET pgaudit.log_level = 'notice';
 SET pgaudit.log_relation = off;
 SET pgaudit.log = 'ddl';
 CREATE TABLE schema_grant_tbl (id int);
-NOTICE:  AUDIT: SESSION,15,1,DDL,CREATE TABLE,TABLE,public.schema_grant_tbl,CREATE TABLE schema_grant_tbl (id int),<not logged>
+NOTICE:  AUDIT: SESSION,14,1,DDL,CREATE TABLE,TABLE,public.schema_grant_tbl,CREATE TABLE schema_grant_tbl (id int),<not logged>
 CREATE ROLE regress_schema_grant;
 CREATE SCHEMA schema_grant
 	GRANT SELECT
