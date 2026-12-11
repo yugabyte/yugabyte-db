@@ -64,7 +64,6 @@
 #include "utils/yb_tuplecache.h"
 #include "yb/yql/pggate/ybc_gflags.h"
 
-
 /* GUC variables */
 int			SessionReplicationRole = SESSION_REPLICATION_ROLE_ORIGIN;
 
@@ -5310,6 +5309,7 @@ AfterTriggerEndQuery(EState *estate)
 	 * If we find no firable events, we don't have to increment
 	 * firing_counter.
 	 */
+yb_fire_events:
 	qs = &afterTriggers.query_stack[afterTriggers.query_depth];
 
 	for (;;)
@@ -5348,6 +5348,13 @@ AfterTriggerEndQuery(EState *estate)
 		else
 			break;
 	}
+
+	/*
+	 * YB: flushing batched FK cascade deletes queues their AFTER events at
+	 * this query level, so fire those too, until no batch is left.
+	 */
+	if (YbRIFlushCascadeBatches(estate))
+		goto yb_fire_events;
 
 	/* Release query-level-local storage, including tuplestores if any */
 	AfterTriggerFreeQuery(&afterTriggers.query_stack[afterTriggers.query_depth]);

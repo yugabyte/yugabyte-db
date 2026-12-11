@@ -66,11 +66,14 @@
 /* YB includes */
 #include "access/tupconvert.h"
 #include "catalog/catalog.h"
+#include "catalog/pg_trigger.h"
 #include "catalog/yb_type.h"
 #include "executor/execPartition.h"
+#include "executor/instrument.h"
 #include "executor/ybModifyTable.h"
 #include "fmgr.h"
 #include "pg_yb_utils.h"
+#include "utils/array.h"
 #include "yb/yql/pggate/ybc_pg_typedefs.h"
 
 /*
@@ -101,6 +104,9 @@
 #define RI_PLAN_SETNULL_ONUPDATE		8
 #define RI_PLAN_SETDEFAULT_ONDELETE		9
 #define RI_PLAN_SETDEFAULT_ONUPDATE		10
+
+/* YB plan types start well above upstream's RI_PLAN_* range to avoid clashes. */
+#define YB_RI_PLAN_CASCADE_ONDELETE_BATCH	1000
 
 #define MAX_QUOTED_NAME_LEN  (NAMEDATALEN*2+3)
 #define MAX_QUOTED_REL_NAME_LEN  (MAX_QUOTED_NAME_LEN*2)
@@ -291,6 +297,59 @@ static int	ri_executing_depth = 0;
 static int	ri_executing_maxdepth = 0;
 static List *ri_plan_dead_list = NIL;
 
+/* YB: per-column PK metadata + buffered values for a batched cascade DELETE. */
+typedef struct YbCascadeColumnInfo
+{
+	Datum	   *keys;			/* Datum[state->batch_size]; lazy in key_ctx */
+	Oid			type;
+	int16		attlen;
+	bool		byval;
+	char		align;
+} YbCascadeColumnInfo;
+
+/* YB: per-(constraint, fk_rel) accumulator for a batched cascade DELETE. */
+typedef struct YbRICascadeBatch
+{
+	const RI_ConstraintInfo *riinfo;
+	YbCascadeColumnInfo *key_columns;	/* nkeys entries */
+	int			num_buffered_keys;
+	MemoryContext key_ctx;		/* holds copied payloads; reset per flush */
+	TriggerInstrumentation *trig_instr;	/* EXPLAIN slot; NULL unless ANALYZE */
+} YbRICascadeBatch;
+
+/* Cached batchability decision; stored on EState as int, see execnodes.h. */
+typedef enum YbCascadeBatchDecision
+{
+	YB_CASCADE_BATCH_UNDECIDED = 0,
+	YB_CASCADE_BATCH_ENABLED,
+	YB_CASCADE_BATCH_DISABLED
+} YbCascadeBatchDecision;
+
+/* Per-statement batching state; allocated only when batching is on. */
+typedef struct YbRICascadeBatchState
+{
+	List	   *entries;		/* list of YbRICascadeBatch * */
+	int			batch_size;		/* GUC snapshot, one per statement */
+} YbRICascadeBatchState;
+
+static YbRICascadeBatchState *YbGetOrCreateRICascadeBatchState(EState *estate);
+static void YbFlushAllRICascadeBatches(EState *estate, bool attribute_time);
+static bool YbHasPendingRICascadeBatches(EState *estate);
+static bool YbCascadeIsBatchable(EState *estate, Relation pk_rel);
+static YbRICascadeBatch *YbFindRICascadeBatch(YbRICascadeBatchState *state,
+											  const RI_ConstraintInfo *riinfo);
+static YbRICascadeBatch *YbGetOrCreateRICascadeBatch(YbRICascadeBatchState *state,
+													 const RI_ConstraintInfo *riinfo,
+													 TriggerData *trigdata);
+static void YbAddKeyToRICascadeBatch(YbRICascadeBatchState *state,
+									 YbRICascadeBatch *entry,
+									 Datum *keys, bool *nulls);
+static SPIPlanPtr YbBuildCascadeDelBatchPlan(const RI_ConstraintInfo *riinfo,
+											 Relation fk_rel, Relation pk_rel);
+static void YbFlushOneRICascadeBatch(YbRICascadeBatch *entry,
+									 bool attribute_time);
+
+
 /*
  * Local function prototypes
  */
@@ -343,6 +402,11 @@ static bool ri_PerformCheck(const RI_ConstraintInfo *riinfo,
 							TupleTableSlot *oldslot, TupleTableSlot *newslot,
 							bool is_restrict,
 							bool detectNewRows, int expect_OK);
+static bool YbRIPerformCheckWithValues(const RI_ConstraintInfo *riinfo,
+							 RI_QueryKey *qkey, SPIPlanPtr qplan,
+							 Relation fk_rel, Relation pk_rel,
+							 Datum *vals, char *nulls,
+							 bool detectNewRows, int expect_OK);
 static bool ri_FastPathCheck(RI_ConstraintInfo *riinfo,
 							 Relation fk_rel, TupleTableSlot *newslot);
 static bool ri_FastPathProbeOne(Relation pk_rel, Relation idx_rel,
@@ -1395,6 +1459,516 @@ ri_restrict(TriggerData *trigdata, bool is_no_action)
 }
 
 
+/* Count the DML nodes in the statement (top-level plan + modifying CTEs). */
+static int
+YbCountModifyRoots(PlannedStmt *pstmt)
+{
+	int			n = 0;
+	ListCell   *lc;
+
+	if (pstmt->planTree && IsA(pstmt->planTree, ModifyTable))
+		n++;
+	foreach(lc, pstmt->subplans)
+	{
+		Plan	   *sp = (Plan *) lfirst(lc);
+
+		if (sp && IsA(sp, ModifyTable))
+			n++;
+	}
+	return n;
+}
+
+/* Lazy alloc; called only when batching is on for this statement. */
+static YbRICascadeBatchState *
+YbGetOrCreateRICascadeBatchState(EState *estate)
+{
+	YbRICascadeBatchState *state = estate->yb_ri_cascade_batch_state;
+	MemoryContext oldctx;
+
+	if (state != NULL)
+		return state;
+
+	oldctx = MemoryContextSwitchTo(estate->es_query_cxt);
+	state = (YbRICascadeBatchState *) palloc0(sizeof(YbRICascadeBatchState));
+	state->entries = NIL;
+	state->batch_size = yb_fk_cascade_delete_batch_size;
+	MemoryContextSwitchTo(oldctx);
+
+	estate->yb_ri_cascade_batch_state = state;
+
+	return state;
+}
+
+static YbRICascadeBatch *
+YbFindRICascadeBatch(YbRICascadeBatchState *state,
+					 const RI_ConstraintInfo *riinfo)
+{
+	ListCell   *lc;
+
+	foreach(lc, state->entries)
+	{
+		YbRICascadeBatch *entry = (YbRICascadeBatch *) lfirst(lc);
+
+		if (entry->riinfo == riinfo)
+			return entry;
+	}
+	return NULL;
+}
+
+/* Find this trigger's Instrumentation slot; NULL when not EXPLAIN ANALYZE. */
+static TriggerInstrumentation *
+YbFindTriggerInstrument(EState *estate, Oid pk_relid, Oid tgoid)
+{
+	ResultRelInfo *rInfo = ExecGetTriggerResultRel(estate, pk_relid, NULL);
+
+	if (rInfo->ri_TrigInstrument == NULL || rInfo->ri_TrigDesc == NULL)
+		return NULL;
+
+	for (int i = 0; i < rInfo->ri_TrigDesc->numtriggers; i++)
+		if (rInfo->ri_TrigDesc->triggers[i].tgoid == tgoid)
+			return rInfo->ri_TrigInstrument + i;
+
+	return NULL;
+}
+
+static YbRICascadeBatch *
+YbGetOrCreateRICascadeBatch(YbRICascadeBatchState *state,
+								 const RI_ConstraintInfo *riinfo,
+								 TriggerData *trigdata)
+{
+	MemoryContext oldctx;
+	YbRICascadeBatch *entry;
+	Relation	pk_rel = trigdata->tg_relation;
+
+	entry = YbFindRICascadeBatch(state, riinfo);
+	if (entry != NULL)
+		return entry;
+
+	oldctx = MemoryContextSwitchTo(trigdata->estate->es_query_cxt);
+	entry = (YbRICascadeBatch *) palloc0(sizeof(YbRICascadeBatch));
+	entry->riinfo = riinfo;
+	entry->num_buffered_keys = 0;
+	entry->key_ctx = AllocSetContextCreate(trigdata->estate->es_query_cxt,
+										   "YbRICascadeKeyCtx",
+										   ALLOCSET_SMALL_SIZES);
+
+	/* Per-column info; Datum arrays lazy-allocated in key_ctx per flush. */
+	entry->key_columns = (YbCascadeColumnInfo *)
+		palloc0(sizeof(YbCascadeColumnInfo) * riinfo->nkeys);
+	for (int i = 0; i < riinfo->nkeys; i++)
+	{
+		YbCascadeColumnInfo *c = &entry->key_columns[i];
+
+		c->type = RIAttType(pk_rel, riinfo->pk_attnums[i]);
+		get_typlenbyvalalign(c->type, &c->attlen, &c->byval, &c->align);
+		/* c->keys stays NULL; palloc'd inside key_ctx on first buffer. */
+	}
+
+	entry->trig_instr = YbFindTriggerInstrument(trigdata->estate,
+												riinfo->pk_relid,
+												trigdata->tg_trigger->tgoid);
+
+	state->entries = lappend(state->entries, entry);
+	MemoryContextSwitchTo(oldctx);
+
+	return entry;
+}
+
+static bool
+YbWalkCascadeSubtree(Relation pk_rel, List **visited)
+{
+	Oid			pk_relid = RelationGetRelid(pk_rel);
+	TriggerDesc *trigdesc = pk_rel->trigdesc;
+	ListCell   *lc;
+
+	/* since this function recurses, it could be driven to stack overflow */
+	check_stack_depth();
+
+	/* Cycle detection: already on the current walk. */
+	foreach(lc, *visited)
+		if (lfirst_oid(lc) == pk_relid)
+			return true;
+
+	*visited = lappend_oid(*visited, pk_relid);
+
+	/* Partitioned tables: sibling-partition triggers/FKs aren't visible; fall back. */
+	if (pk_rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE ||
+		pk_rel->rd_rel->relispartition)
+		return false;
+
+	if (trigdesc == NULL)
+		return true;
+
+	for (int i = 0; i < trigdesc->numtriggers; i++)
+	{
+		Trigger    *trig = &trigdesc->triggers[i];
+		Oid			tgf = trig->tgfoid;
+		const RI_ConstraintInfo *cinfo;
+		Relation	fk_rel;
+		bool		child_ok;
+
+		/* User DELETE trigger: fall back. */
+		if (!trig->tgisinternal && TRIGGER_FOR_DELETE(trig->tgtype))
+			return false;
+
+		if (tgf == F_RI_FKEY_SETNULL_DEL || tgf == F_RI_FKEY_SETDEFAULT_DEL ||
+			tgf == F_RI_FKEY_RESTRICT_DEL || tgf == F_RI_FKEY_NOACTION_DEL)
+			return false;
+
+		if (tgf != F_RI_FKEY_CASCADE_DEL)
+			continue;
+
+		if (trig->tgdeferrable)
+			return false;
+
+		cinfo = ri_FetchConstraintInfo(trig, pk_rel, true);
+
+		fk_rel = table_open(cinfo->fk_relid, AccessShareLock);
+		child_ok = YbWalkCascadeSubtree(fk_rel, visited);
+		table_close(fk_rel, AccessShareLock);
+
+		if (!child_ok)
+			return false;
+	}
+
+	return true;
+}
+
+/* Decide once per statement whether batching applies; cache on EState. */
+static bool
+YbCascadeIsBatchable(EState *estate, Relation pk_rel)
+{
+	List	   *visited;
+	bool		is_batchable;
+
+	if (estate->yb_cascade_batch_decision != YB_CASCADE_BATCH_UNDECIDED)
+		return estate->yb_cascade_batch_decision == YB_CASCADE_BATCH_ENABLED;
+
+	/* Data-modifying CTE with more than one DML root: skip. */
+	if (estate->es_plannedstmt != NULL &&
+		estate->es_plannedstmt->hasModifyingCTE &&
+		YbCountModifyRoots(estate->es_plannedstmt) > 1)
+	{
+		estate->yb_cascade_batch_decision = YB_CASCADE_BATCH_DISABLED;
+		return false;
+	}
+
+	visited = NIL;
+	is_batchable = YbWalkCascadeSubtree(pk_rel, &visited);
+	list_free(visited);
+
+	estate->yb_cascade_batch_decision = is_batchable ? YB_CASCADE_BATCH_ENABLED
+													 : YB_CASCADE_BATCH_DISABLED;
+	return is_batchable;
+}
+
+/*
+ * Flush 'entry' now, but flush any earlier entries first so the cascade
+ * deletes still go out in level order (shallower levels before deeper).
+ */
+static void
+YbFlushEntryInOrder(YbRICascadeBatchState *state, YbRICascadeBatch *entry)
+{
+	ListCell   *lc;
+
+	/* Pause 'entry's Instr so ahead flushes don't count as its time. */
+	if (entry->trig_instr)
+		InstrStopTrigger(entry->trig_instr, 0);
+
+	foreach(lc, state->entries)
+	{
+		YbRICascadeBatch *ahead = (YbRICascadeBatch *) lfirst(lc);
+
+		if (ahead == entry)
+			break;
+		if (ahead->num_buffered_keys > 0)
+			YbFlushOneRICascadeBatch(ahead, true);
+	}
+
+	if (entry->trig_instr)
+		InstrStartTrigger(entry->trig_instr);
+
+	YbFlushOneRICascadeBatch(entry, false);
+}
+
+/* Append one parent tuple's key columns; flush eagerly when the batch is full. */
+static void
+YbAddKeyToRICascadeBatch(YbRICascadeBatchState *state,
+						 YbRICascadeBatch *entry, Datum *keys, bool *nulls)
+{
+	MemoryContext oldctx;
+	int			nkeys = entry->riinfo->nkeys;
+
+	/* NULL in any column can never match; skip the tuple. */
+	for (int i = 0; i < nkeys; i++)
+		if (nulls[i])
+			return;
+
+	/* Lazy-alloc Datum arrays in key_ctx so each flush frees them. */
+	if (entry->key_columns[0].keys == NULL)
+	{
+		oldctx = MemoryContextSwitchTo(entry->key_ctx);
+		for (int i = 0; i < nkeys; i++)
+			entry->key_columns[i].keys =
+				(Datum *) palloc(sizeof(Datum) * state->batch_size);
+		Assert(entry->num_buffered_keys == 0);
+		MemoryContextSwitchTo(oldctx);
+	}
+
+	/* Deep-copy into key_ctx; source slot is reused. */
+	oldctx = MemoryContextSwitchTo(entry->key_ctx);
+	for (int i = 0; i < nkeys; i++)
+		entry->key_columns[i].keys[entry->num_buffered_keys] =
+			datumCopy(keys[i], entry->key_columns[i].byval, entry->key_columns[i].attlen);
+	entry->num_buffered_keys++;
+	MemoryContextSwitchTo(oldctx);
+
+	/* Buffer full: eager-flush, preserving level order. */
+	if (entry->num_buffered_keys >= state->batch_size)
+		YbFlushEntryInOrder(state, entry);
+}
+
+/* DELETE ... WHERE col = ANY($1); composite FK joins with unnest() per key. */
+static SPIPlanPtr
+YbBuildCascadeDelBatchPlan(const RI_ConstraintInfo *riinfo,
+						   Relation fk_rel, Relation pk_rel)
+{
+	StringInfoData querybuf;
+	char		fkrelname[MAX_QUOTED_REL_NAME_LEN];
+	char		attname[MAX_QUOTED_NAME_LEN];
+	char		fkcol[MAX_QUOTED_NAME_LEN + 2];
+	char		keycol[16];
+	const char *fk_only;
+	const char *querysep;
+	Oid			queryoids[RI_MAX_NUMKEYS];
+	Oid			any_opr = InvalidOid;
+	RI_QueryKey qkey;
+	int			nkeys = riinfo->nkeys;
+
+	initStringInfo(&querybuf);
+	fk_only = fk_rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE ? "" : "ONLY ";
+	quoteRelationName(fkrelname, fk_rel);
+
+	for (int i = 0; i < nkeys; i++)
+	{
+		Oid			pk_type = RIAttType(pk_rel, riinfo->pk_attnums[i]);
+		Oid			pk_array_type = get_array_type(pk_type);
+
+		if (!OidIsValid(pk_array_type))
+			elog(ERROR, "no array type for pk type %u", pk_type);
+		queryoids[i] = pk_array_type;
+	}
+
+	/* ANY needs the FK column on the left, so use the commutator. */
+	if (nkeys == 1)
+		any_opr = get_commutator(riinfo->pf_eq_oprs[0]);
+
+	if (OidIsValid(any_opr))
+	{
+		Oid			lefttype;
+		Oid			righttype;
+
+		op_input_types(any_opr, &lefttype, &righttype);
+		quoteOneName(attname, RIAttName(fk_rel, riinfo->fk_attnums[0]));
+		appendStringInfo(&querybuf, "DELETE FROM %s%s WHERE ",
+						 fk_only, fkrelname);
+		generate_operator_clause(&querybuf,
+								 attname,
+								 RIAttType(fk_rel, riinfo->fk_attnums[0]),
+								 any_opr,
+								 "ANY ($1)", righttype);
+	}
+	else
+	{
+		/* Multi-argument unnest() can't be schema-qualified. */
+		appendStringInfo(&querybuf, "DELETE FROM %s%s c USING ROWS FROM (",
+						 fk_only, fkrelname);
+		for (int i = 0; i < nkeys; i++)
+			appendStringInfo(&querybuf, "%spg_catalog.unnest($%d)",
+							 i > 0 ? ", " : "", i + 1);
+		appendStringInfoString(&querybuf, ") AS k(");
+		for (int i = 0; i < nkeys; i++)
+			appendStringInfo(&querybuf, "%sa%d", i > 0 ? ", " : "", i + 1);
+		appendStringInfoChar(&querybuf, ')');
+		querysep = "WHERE";
+		for (int i = 0; i < nkeys; i++)
+		{
+			quoteOneName(attname, RIAttName(fk_rel, riinfo->fk_attnums[i]));
+			snprintf(fkcol, sizeof(fkcol), "c.%s", attname);
+			snprintf(keycol, sizeof(keycol), "k.a%d", i + 1);
+			ri_GenerateQual(&querybuf, querysep,
+							keycol, RIAttType(pk_rel, riinfo->pk_attnums[i]),
+							riinfo->pf_eq_oprs[i],
+							fkcol, RIAttType(fk_rel, riinfo->fk_attnums[i]));
+			querysep = "AND";
+		}
+	}
+
+	ri_BuildQueryKey(&qkey, riinfo, YB_RI_PLAN_CASCADE_ONDELETE_BATCH);
+	return ri_PlanCheck(querybuf.data, nkeys, queryoids, &qkey, fk_rel, pk_rel);
+}
+
+/* Issue one batched DELETE (no-op if empty).  See YbFlushAllRICascadeBatches. */
+static void
+YbFlushOneRICascadeBatch(YbRICascadeBatch *entry, bool attribute_time)
+{
+	RI_QueryKey qkey;
+	SPIPlanPtr	qplan;
+	Datum		vals[RI_MAX_NUMKEYS];
+	int			nkeys = entry->riinfo->nkeys;
+	Relation volatile fk_rel = NULL;
+	Relation volatile pk_rel = NULL;
+
+	if (entry->num_buffered_keys == 0)
+		return;
+
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "SPI_connect failed");
+
+	/* Outer PG_FINALLY closes the relations on any error path. */
+	PG_TRY();
+	{
+		fk_rel = table_open(entry->riinfo->fk_relid, RowExclusiveLock);
+		pk_rel = table_open(entry->riinfo->pk_relid, AccessShareLock);
+
+		ri_BuildQueryKey(&qkey, entry->riinfo, YB_RI_PLAN_CASCADE_ONDELETE_BATCH);
+		if ((qplan = ri_FetchPreparedPlan(&qkey)) == NULL)
+			qplan = YbBuildCascadeDelBatchPlan(entry->riinfo, fk_rel, pk_rel);
+
+		for (int i = 0; i < nkeys; i++)
+		{
+			YbCascadeColumnInfo *c = &entry->key_columns[i];
+			ArrayType  *arr = construct_array(c->keys, entry->num_buffered_keys,
+											  c->type, c->attlen,
+											  c->byval, c->align);
+
+			vals[i] = PointerGetDatum(arr);
+		}
+
+		/* Reset the batch: vals[] already has the keys, key_ctx can be freed. */
+		entry->num_buffered_keys = 0;
+		MemoryContextReset(entry->key_ctx);
+		for (int i = 0; i < nkeys; i++)
+			entry->key_columns[i].keys = NULL;
+
+		if (attribute_time && entry->trig_instr)
+			InstrStartTrigger(entry->trig_instr);
+
+		/* Nested AR events queue here; AfterTriggerEndQuery() fires them. */
+		PG_TRY();
+		{
+			YbRIPerformCheckWithValues(entry->riinfo, &qkey, qplan, fk_rel, pk_rel,
+							 vals, NULL, true, SPI_OK_DELETE);
+		}
+		PG_CATCH();
+		{
+			if (attribute_time && entry->trig_instr)
+				InstrStopTrigger(entry->trig_instr, 0);
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
+
+		if (attribute_time && entry->trig_instr)
+			InstrStopTrigger(entry->trig_instr, 0);
+	}
+	PG_FINALLY();
+	{
+		if (pk_rel != NULL)
+			table_close(pk_rel, AccessShareLock);
+		if (fk_rel != NULL)
+			table_close(fk_rel, RowExclusiveLock);
+	}
+	PG_END_TRY();
+
+	if (SPI_finish() != SPI_OK_FINISH)
+		elog(ERROR, "SPI_finish failed");
+}
+
+/* Flush all entries. attribute_time=false skips InstrStart/StopTrigger. */
+static void
+YbFlushAllRICascadeBatches(EState *estate, bool attribute_time)
+{
+	YbRICascadeBatchState *state;
+	ListCell   *lc;
+	int			nentries PG_USED_FOR_ASSERTS_ONLY;
+
+	if (estate == NULL)
+		return;
+
+	state = estate->yb_ri_cascade_batch_state;
+	if (state == NULL || state->entries == NIL)
+		return;
+
+	/* fire_triggers=false only queues events; list is stable during foreach. */
+	nentries = list_length(state->entries);
+	foreach(lc, state->entries)
+		YbFlushOneRICascadeBatch((YbRICascadeBatch *) lfirst(lc), attribute_time);
+	Assert(list_length(state->entries) == nentries);
+}
+
+/* True if any entry on this EState still has keys to flush. */
+static bool
+YbHasPendingRICascadeBatches(EState *estate)
+{
+	YbRICascadeBatchState *state = estate->yb_ri_cascade_batch_state;
+	ListCell   *lc;
+
+	if (state == NULL)
+		return false;
+
+	foreach(lc, state->entries)
+	{
+		YbRICascadeBatch *entry = (YbRICascadeBatch *) lfirst(lc);
+
+		if (entry->num_buffered_keys > 0)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Flush every pending batch.  Called by AfterTriggerEndQuery() after it has
+ * fired the statement's AFTER events; returns true if anything was flushed,
+ * in which case the caller fires the events the deletes queued (which may
+ * fill the batches again) and calls this again.
+ */
+bool
+YbRIFlushCascadeBatches(EState *estate)
+{
+	if (estate == NULL || !YbHasPendingRICascadeBatches(estate))
+		return false;
+
+	YbFlushAllRICascadeBatches(estate, true /* attribute_time */ );
+	return true;
+}
+
+/* Returns true if the key was buffered; false means caller should use legacy. */
+static bool
+YbTryBatchCascadeDel(TriggerData *trigdata, const RI_ConstraintInfo *riinfo)
+{
+	EState	   *estate = trigdata->estate;
+	YbRICascadeBatchState *state;
+	YbRICascadeBatch *entry;
+	Datum		keys[RI_MAX_NUMKEYS];
+	bool		nulls[RI_MAX_NUMKEYS];
+
+	if (yb_fk_cascade_delete_batch_size <= 0 || estate == NULL)
+		return false;
+
+	if (!YbCascadeIsBatchable(estate, trigdata->tg_relation))
+		return false;
+
+	state = YbGetOrCreateRICascadeBatchState(estate);
+
+	entry = YbGetOrCreateRICascadeBatch(state, riinfo, trigdata);
+	for (int i = 0; i < riinfo->nkeys; i++)
+		keys[i] = slot_getattr(trigdata->tg_trigslot, riinfo->pk_attnums[i],
+							   &nulls[i]);
+	YbAddKeyToRICascadeBatch(state, entry, keys, nulls);
+	return true;
+}
+
+
 /*
  * RI_FKey_cascade_del -
  *
@@ -1416,6 +1990,9 @@ RI_FKey_cascade_del(PG_FUNCTION_ARGS)
 
 	riinfo = ri_FetchConstraintInfo(trigdata->tg_trigger,
 									trigdata->tg_relation, true);
+
+	if (YbTryBatchCascadeDel(trigdata, riinfo))
+		return PointerGetDatum(NULL);
 
 	/*
 	 * Get the relation descriptors of the FK and PK tables and the old tuple.
@@ -3267,6 +3844,89 @@ ri_PerformCheck(const RI_ConstraintInfo *riinfo,
 						   newslot ? newslot : oldslot,
 						   NULL,
 						   qkey->constr_queryno, is_restrict, false);
+
+	return SPI_processed != 0;
+}
+
+/*
+ * Like ri_PerformCheck, but the caller supplies vals/nulls directly.
+ * Same transaction plumbing so both paths stay in sync.
+ */
+static bool
+YbRIPerformCheckWithValues(const RI_ConstraintInfo *riinfo,
+				 RI_QueryKey *qkey, SPIPlanPtr qplan,
+				 Relation fk_rel, Relation pk_rel,
+				 Datum *vals, char *nulls,
+				 bool detectNewRows, int expect_OK)
+{
+	Relation	query_rel;
+	Snapshot	test_snapshot;
+	Snapshot	crosscheck_snapshot;
+	int			limit;
+	int			spi_result;
+	int			exec_depth;
+	Oid			save_userid;
+	int			save_sec_context;
+
+	if (qkey->constr_queryno <= RI_PLAN_LAST_ON_PK)
+		query_rel = pk_rel;
+	else
+		query_rel = fk_rel;
+
+	if (IsolationUsesXactSnapshot() && detectNewRows)
+	{
+		CommandCounterIncrement();
+		test_snapshot = GetLatestSnapshot();
+		crosscheck_snapshot = GetTransactionSnapshot();
+	}
+	else
+	{
+		test_snapshot = InvalidSnapshot;
+		crosscheck_snapshot = InvalidSnapshot;
+	}
+
+	limit = (expect_OK == SPI_OK_SELECT) ? 1 : 0;
+
+	GetUserIdAndSecContext(&save_userid, &save_sec_context);
+	SetUserIdAndSecContext(RelationGetForm(query_rel)->relowner,
+						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE |
+						   SECURITY_NOFORCE_RLS);
+
+	/* Keep qplan from being freed by a nested check; see ri_PerformCheck(). */
+	exec_depth = ri_PushExecutingPlan(qplan);
+	PG_TRY();
+	{
+		spi_result = SPI_execute_snapshot(qplan,
+										  vals, nulls,
+										  test_snapshot, crosscheck_snapshot,
+										  false, false, limit);
+	}
+	PG_CATCH();
+	{
+		ri_executing_depth = exec_depth;
+		SetUserIdAndSecContext(save_userid, save_sec_context);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	ri_executing_depth = exec_depth;
+	SetUserIdAndSecContext(save_userid, save_sec_context);
+
+	if (ri_plan_dead_list != NIL)
+		ri_FreeDeadPlans();
+
+	if (spi_result < 0)
+		elog(ERROR, "SPI_execute_snapshot returned %s",
+			 SPI_result_code_string(spi_result));
+
+	if (expect_OK >= 0 && spi_result != expect_OK)
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("referential integrity query on \"%s\" from constraint \"%s\" on \"%s\" gave unexpected result",
+						RelationGetRelationName(pk_rel),
+						NameStr(riinfo->conname),
+						RelationGetRelationName(fk_rel)),
+				 errhint("This is most likely due to a rule having rewritten the query.")));
 
 	return SPI_processed != 0;
 }
