@@ -56,6 +56,10 @@ class YsqlAdvisoryLocksTable {
 
   Result<std::vector<client::YBOperationPtr>> MakeUnlockAllOps(uint32_t db_oid) EXCLUDES(mutex_);
 
+  // The table is missing until the master creates it, which during a YSQL major upgrade from a
+  // release without DocDB advisory locks happens only at finalize.
+  Result<bool> TableExists() EXCLUDES(mutex_);
+
   auto TEST_GetTable() { return GetTable(); }
 
   Result<std::vector<client::internal::RemoteTabletPtr>> LookupAllTablets(
