@@ -176,6 +176,7 @@ class ConsensusMetadata {
 
   // Accessors for committed configuration.
   const RaftConfigPB& committed_config() const;
+  // Once this object is shared, the caller must hold ReplicaState::update_lock_.
   void set_committed_config(const RaftConfigPB& config);
 
   // Returns whether a pending configuration is set.
@@ -269,6 +270,11 @@ class ConsensusMetadata {
   // A lock-free way to read role and term atomically.
   std::pair<PeerRole, int64_t> GetRoleAndTerm() const;
 
+  // Lock-free read of committed_config().committed_op_index(); kInvalidOpIdIndex until set.
+  int64_t committed_config_index() const {
+    return committed_config_index_.load(std::memory_order_acquire);
+  }
+
   // Used internally for storing the role + term combination atomically.
   using PackedRoleAndTerm = uint64;
 
@@ -319,9 +325,14 @@ class ConsensusMetadata {
   // The on-disk size of the consensus metadata, as of the last call to Load() or Flush().
   std::atomic<uint64_t> on_disk_size_;
 
-  // Active role and term. Stored as a separate atomic field for fast read-only access. This is
-  // still only modified under the lock.
+  // Active role and term, packed into one atomic for lock-free reads. Written only by this class's
+  // setters. Once the object is shared, those are called only by ReplicaState with its update_lock_
+  // held; before that, by construction, Load, and bootstrap code.
   std::atomic<PackedRoleAndTerm> role_and_term_cache_;
+
+  // committed_op_index of pb_.committed_config(), for lock-free reads. Written wherever the
+  // committed config is written, under the same rule as role_and_term_cache_.
+  std::atomic<int64_t> committed_config_index_;
 
   DISALLOW_COPY_AND_ASSIGN(ConsensusMetadata);
 };
