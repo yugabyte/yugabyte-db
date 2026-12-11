@@ -267,6 +267,9 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   // Tasks that modify cluster placement.
   // If one of such tasks is failed, we should not allow starting most of other tasks,
   // until failed task is retried.
+  // The default of yb.task.universe_unlock_retry_timeout.
+  private static final Duration UNLOCK_RETRY_TIMEOUT_FALLBACK = Duration.ofMinutes(2);
+
   private static final Set<TaskType> PLACEMENT_MODIFICATION_TASKS =
       ImmutableSet.of(
           TaskType.CreateUniverse,
@@ -1200,8 +1203,18 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           log.error(msg);
           throw new RuntimeException(msg);
         }
+        if (universeDetails.lockingTaskUUID != null
+            && !universeDetails.lockingTaskUUID.equals(getUserTaskUUID())) {
+          String msg =
+              String.format(
+                  "Universe %s is locked by a different task %s",
+                  universe.getUniverseUUID(), universeDetails.lockingTaskUUID);
+          log.error(msg);
+          throw new RuntimeException(msg);
+        }
         TaskType owner = getTaskExecutor().getTaskType(UniverseTaskBase.this.getClass());
         universeDetails.updateInProgress = false;
+        universeDetails.lockingTaskUUID = null;
         if (updaterConfig.isFreezeUniverse()) {
           // The below fields are set inside isFreezeUniverse conditional block in locking updater.
           if (owner != universeDetails.updatingTask
@@ -1297,6 +1310,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     UniverseDefinitionTaskParams universeDetails = universe.getUniverseDetails();
     // This locks the universe.
     universeDetails.updateInProgress = true;
+    universeDetails.lockingTaskUUID = getUserTaskUUID();
     if (updaterConfig.isFreezeUniverse()) {
       universeDetails.updatingTask = owner;
       universeDetails.updatingTaskUUID = getUserTaskUUID();
@@ -1733,10 +1747,62 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     // Update the progress flag to false irrespective of the version increment failure.
     // Universe version in master does not need to be updated as this does not change
     // the Universe state. It simply sets updateInProgress flag to false.
-    Universe universe = Universe.saveDetails(universeUUID, updater, false);
+    Universe universe = saveUnlockWithRetry(universeUUID, updater);
     executionContext.unlockUniverse(universeUUID);
     log.info("Unlocked universe {} for updates.", universeUUID);
     return universe;
+  }
+
+  // A failed release leaves the universe locked after the task ends, so a transient error (a
+  // database error, or the random source failing while the universe is loaded) is retried until
+  // yb.task.universe_unlock_retry_timeout. A refusal from the updater itself and a universe that no
+  // longer exists are not retried. The sleep is not abort-aware because the unlock also runs while
+  // a task is being aborted.
+  private Universe saveUnlockWithRetry(UUID universeUUID, UniverseUpdater updater) {
+    long startMs = System.currentTimeMillis();
+    AtomicBoolean refused = new AtomicBoolean();
+    int attempt = 0;
+    while (true) {
+      try {
+        return Universe.saveDetails(
+            universeUUID,
+            universe -> {
+              try {
+                updater.run(universe);
+              } catch (RuntimeException e) {
+                refused.set(true);
+                throw e;
+              }
+            },
+            false);
+      } catch (RuntimeException e) {
+        if (refused.get()
+            || e instanceof PlatformServiceException
+            || System.currentTimeMillis() - startMs >= unlockRetryTimeoutMs()) {
+          throw e;
+        }
+        long delayMs = Util.getExponentialBackoffDelayMs(1000, 15000, attempt++);
+        log.warn("Failed to unlock universe {}, retrying in {}ms", universeUUID, delayMs, e);
+        try {
+          Thread.sleep(delayMs);
+        } catch (InterruptedException ie) {
+          Thread.currentThread().interrupt();
+          throw e;
+        }
+      }
+    }
+  }
+
+  // Read after a failure rather than before the first attempt, so that the unlock is retried even
+  // when this read fails, as it can on the same database error.
+  private long unlockRetryTimeoutMs() {
+    try {
+      return confGetter.getGlobalConf(GlobalConfKeys.universeUnlockRetryTimeout).toMillis();
+    } catch (RuntimeException e) {
+      log.warn(
+          "Failed to read the unlock retry timeout, using {}", UNLOCK_RETRY_TIMEOUT_FALLBACK, e);
+      return UNLOCK_RETRY_TIMEOUT_FALLBACK.toMillis();
+    }
   }
 
   public SubTaskGroup getUpdateParentTaskParamsTask(Consumer<TaskInfo> taskInfoConsumer) {
