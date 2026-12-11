@@ -3797,9 +3797,13 @@ CDCServiceImpl::PopulateSysCatalogTabletCheckPointInfo(TableIdToStreamIdMap* exp
 
     const bool is_logical_replication_stream = stream_metadata.IsLogicalReplicationStream();
     // To update the restart time of a gRPC stream entry, we need to track min(cdc_sdk_safe_time)
-    // from all the gRPC tablet-stream entries for each gRPC stream.
+    // from all the gRPC tablet-stream entries for each gRPC stream. An entry in "uninitialized
+    // state" (e.g. a table created after the stream, not yet polled) holds no history, as in
+    // ProcessEntryForCdcsdk, so its safe time of 0 is skipped.
+    const bool is_uninitialized_entry =
+        entry.checkpoint == OpId::Invalid() && entry.active_time == 0;
     if (!is_logical_replication_stream && entry.key.tablet_id != kCDCSDKSlotEntryTabletId &&
-        entry.cdc_sdk_safe_time.has_value()) {
+        entry.cdc_sdk_safe_time.has_value() && !is_uninitialized_entry) {
       auto safe_time = HybridTime(*entry.cdc_sdk_safe_time);
       auto [it, inserted] = grpc_stream_to_min_safe_time.try_emplace(stream_id, safe_time);
       if (!inserted) {
@@ -3872,19 +3876,24 @@ CDCServiceImpl::PopulateSysCatalogTabletCheckPointInfo(TableIdToStreamIdMap* exp
   // - For a gRPC slot entry, the restart time is the minimum of the safe times of all the gRPC
   // tablet-stream entries for that stream. So, minimum restart time across all gRPC slot entries is
   // the minimum of the safe times of all the gRPC tablet-stream entries in the cdc_state table.
-  for (const auto& [stream_id, safe_time] : grpc_stream_to_min_safe_time) {
+  for (auto it = grpc_stream_to_min_safe_time.begin(); it != grpc_stream_to_min_safe_time.end();) {
+    const auto& [stream_id, safe_time] = *it;
     auto stream_restart_time = grpc_stream_to_restart_time.find(stream_id);
     if (stream_restart_time == grpc_stream_to_restart_time.end()) {
       LOG(WARNING) << "Slot entry not found for gRPC stream " << stream_id;
     } else if (stream_restart_time->second > safe_time) {
-      // This is an unexpected case. The already existing restart time should not be greater than
-      // the computed cdc_sdk_safe_time.
-      return STATUS_FORMAT(
-          InvalidArgument,
-          "Restart time $0 for gRPC stream $1 is unexpectedly greater than computed safe time $2",
-          stream_restart_time->second, stream_id, safe_time);
+      // The restart time must not move back. Keep it, and hold the history from it, until the
+      // stream's tablets catch up. Failing here would stop the sys_catalog barrier refresh for all
+      // streams.
+      YB_LOG_EVERY_N_SECS(WARNING, 300)
+          << "Restart time " << stream_restart_time->second << " for gRPC stream " << stream_id
+          << " is greater than computed safe time " << safe_time << ", not updating it";
+      info.cdc_sdk_safe_time = std::min(info.cdc_sdk_safe_time, stream_restart_time->second);
+      it = grpc_stream_to_min_safe_time.erase(it);
+      continue;
     }
     info.cdc_sdk_safe_time = std::min(info.cdc_sdk_safe_time, safe_time);
+    ++it;
   }
 
   for (const auto& [stream_id, restart_time] : logical_replication_stream_to_restart_time) {
