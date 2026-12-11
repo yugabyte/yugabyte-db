@@ -42,12 +42,15 @@ import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.gflags.GFlagsValidation;
 import com.yugabyte.yw.common.services.YBClientService;
 import com.yugabyte.yw.common.utils.Pair;
+import com.yugabyte.yw.forms.CreatePitrConfigParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.XClusterConfigCreateFormData;
 import com.yugabyte.yw.forms.XClusterConfigTaskParams;
 import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.CustomerTask.TargetType;
 import com.yugabyte.yw.models.HighAvailabilityConfig;
+import com.yugabyte.yw.models.PitrConfig;
+import com.yugabyte.yw.models.Restore;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
@@ -451,11 +454,14 @@ public class CreateXClusterConfigTest extends CommissionerBaseTest {
         .setNamespace(namespaceInfo);
   }
 
-  private void runAndAssertDbScopedTask(
-      XClusterConfig xClusterConfig,
-      List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> sourceTableInfo,
-      MasterTypes.NamespaceIdentifierPB namespaceInfo)
-      throws Exception {
+  /**
+   * Sets up the mocks needed to run a db scoped create task with bootstrapping.
+   *
+   * @return The mocked response of the create snapshot schedule rpc, so the caller can make the
+   *     PITR config creation fail
+   */
+  private CreateSnapshotScheduleResponse initDbScopedTaskMocks(
+      MasterTypes.NamespaceIdentifierPB namespaceInfo) throws Exception {
     XClusterCreateOutboundReplicationGroupResponse outReplGroupResp =
         mock(XClusterCreateOutboundReplicationGroupResponse.class);
     lenient().when(outReplGroupResp.hasError()).thenReturn(false);
@@ -533,6 +539,15 @@ public class CreateXClusterConfigTest extends CommissionerBaseTest {
         .thenReturn(successShellResponse);
     when(mockClient.isCreateXClusterReplicationDone(anyString(), anySet()))
         .thenReturn(isDoneResponse);
+    return createPITRResponse;
+  }
+
+  private void runAndAssertDbScopedTask(
+      XClusterConfig xClusterConfig,
+      List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> sourceTableInfo,
+      MasterTypes.NamespaceIdentifierPB namespaceInfo)
+      throws Exception {
+    initDbScopedTaskMocks(namespaceInfo);
 
     TaskInfo taskInfo = submitTask(xClusterConfig, sourceTableInfo);
     assertNotNull(taskInfo);
@@ -611,6 +626,126 @@ public class CreateXClusterConfigTest extends CommissionerBaseTest {
         .thenReturn(sourceTableListResponse);
 
     runAndAssertDbScopedTask(xClusterConfig, sourceTableInfo, namespaceInfo);
+  }
+
+  private long countSubTasks(TaskInfo taskInfo, TaskType taskType) {
+    return taskInfo.getSubTasks().stream().filter(ti -> ti.getTaskType() == taskType).count();
+  }
+
+  /**
+   * Runs a db scoped create task that fails to create the PITR config after the restore has
+   * completed, and then runs it again as its retry would.
+   *
+   * @return The task info of the retry
+   */
+  private TaskInfo runDbScopedTaskFailingPitrCreationAndRetry(XClusterConfig xClusterConfig)
+      throws Exception {
+    MasterTypes.NamespaceIdentifierPB namespaceInfo = getNamespaceInfo();
+    List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> sourceTableInfo =
+        List.of(getTableInfoBuilder(namespaceInfo).build());
+
+    ListTablesResponse sourceTableListResponse = mock(ListTablesResponse.class);
+    when(sourceTableListResponse.getTableInfoList()).thenReturn(sourceTableInfo);
+    ListTablesResponse targetTableListResponse = mock(ListTablesResponse.class);
+    when(targetTableListResponse.getTableInfoList()).thenReturn(List.of());
+    ListNamespacesResponse lnr = mock(ListNamespacesResponse.class);
+    when(lnr.getNamespacesList()).thenReturn(List.of(namespaceInfo));
+    when(mockClient.getNamespacesList()).thenReturn(lnr);
+    when(mockClient.getTablesList(eq(null), anyBoolean(), eq(null)))
+        .thenReturn(sourceTableListResponse)
+        .thenReturn(targetTableListResponse)
+        .thenReturn(sourceTableListResponse);
+
+    CreateSnapshotScheduleResponse createPitrResponse = initDbScopedTaskMocks(namespaceInfo);
+
+    // First attempt: the restore succeeds, then creating the PITR config fails.
+    when(createPitrResponse.hasError()).thenReturn(true);
+    TaskInfo taskInfo = submitTask(xClusterConfig, sourceTableInfo);
+    assertNotNull(taskInfo);
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertEquals(1, countSubTasks(taskInfo, TaskType.RestoreBackupYb));
+    xClusterConfig.refresh();
+    assertEquals(XClusterConfigStatusType.Failed, xClusterConfig.getStatus());
+    assertEquals(
+        Restore.State.Completed,
+        xClusterConfig
+            .getNamespaceById(namespaceInfo.getId().toStringUtf8())
+            .getRestore()
+            .getState());
+    assertTrue(xClusterConfig.getPitrConfigs().isEmpty());
+
+    // Retry: the restore is skipped, and the PITR configs are created on both universes.
+    when(createPitrResponse.hasError()).thenReturn(false);
+    taskInfo = submitTask(xClusterConfig, sourceTableInfo);
+    assertNotNull(taskInfo);
+    assertEquals(Success, taskInfo.getTaskState());
+    assertEquals(0, countSubTasks(taskInfo, TaskType.BackupTableYb));
+    assertEquals(0, countSubTasks(taskInfo, TaskType.RestoreBackupYb));
+    assertEquals(2, countSubTasks(taskInfo, TaskType.CreatePitrConfig));
+    xClusterConfig.refresh();
+    assertEquals(XClusterConfigStatusType.Running, xClusterConfig.getStatus());
+    return taskInfo;
+  }
+
+  private Map<UUID, PitrConfig> getPitrConfigByUniverseUuid(XClusterConfig xClusterConfig) {
+    return xClusterConfig.getPitrConfigs().stream()
+        .collect(
+            Collectors.toMap(
+                pitrConfig -> pitrConfig.getUniverse().getUniverseUUID(),
+                pitrConfig -> pitrConfig));
+  }
+
+  // The restore is marked as completed before the PITR configs are created. A retry after a
+  // failure in between must not restore again, but it must still create the PITR configs.
+  @Test
+  public void testCreateDbScopedRetryAfterPitrCreationFailure() throws Exception {
+    XClusterConfig xClusterConfig = setupDbScopedDrConfig();
+
+    runDbScopedTaskFailingPitrCreationAndRetry(xClusterConfig);
+
+    Map<UUID, PitrConfig> pitrConfigs = getPitrConfigByUniverseUuid(xClusterConfig);
+    assertEquals(
+        Set.of(sourceUniverse.getUniverseUUID(), targetUniverseUUID), pitrConfigs.keySet());
+    assertTrue(pitrConfigs.get(sourceUniverse.getUniverseUUID()).isCreatedForDr());
+    assertTrue(pitrConfigs.get(targetUniverseUUID).isCreatedForDr());
+
+    xClusterConfig.delete();
+  }
+
+  // A PITR config that the user had on the target database is deleted to drop the database before
+  // the restore. The PITR config that replaces it must not become owned by DR, even when it is
+  // created by a retry that cannot see the deleted one anymore.
+  @Test
+  public void testCreateDbScopedRetryKeepsOwnershipOfPreExistingTargetPitr() throws Exception {
+    XClusterConfig xClusterConfig = setupDbScopedDrConfig();
+
+    CreatePitrConfigParams userPitrParams = new CreatePitrConfigParams();
+    userPitrParams.setUniverseUUID(targetUniverseUUID);
+    userPitrParams.customerUUID = defaultCustomer.getUuid();
+    userPitrParams.keyspaceName = namespace1Name;
+    userPitrParams.tableType = CommonTypes.TableType.PGSQL_TABLE_TYPE;
+    userPitrParams.retentionPeriodInSeconds = 1;
+    userPitrParams.intervalInSeconds = 1;
+    userPitrParams.createdForDr = false;
+    userPitrParams.name = "user-pitr";
+    UUID userPitrUuid = PitrConfig.create(UUID.randomUUID(), userPitrParams).getUuid();
+
+    runDbScopedTaskFailingPitrCreationAndRetry(xClusterConfig);
+
+    assertFalse(PitrConfig.maybeGet(userPitrUuid).isPresent());
+    Map<UUID, PitrConfig> pitrConfigs = getPitrConfigByUniverseUuid(xClusterConfig);
+    assertEquals(
+        Set.of(sourceUniverse.getUniverseUUID(), targetUniverseUUID), pitrConfigs.keySet());
+    assertTrue(pitrConfigs.get(sourceUniverse.getUniverseUUID()).isCreatedForDr());
+    assertFalse(pitrConfigs.get(targetUniverseUUID).isCreatedForDr());
+    // It is the PITR config of the user under another UUID, so it is found by the same name.
+    assertEquals("user-pitr", pitrConfigs.get(targetUniverseUUID).getName());
+    assertNull(pitrConfigs.get(sourceUniverse.getUniverseUUID()).getName());
+    // The ownership is recorded on the PITR config again, so the record that carried it across
+    // the attempts must be gone; it would wrongly apply to a PITR config created later.
+    assertFalse(xClusterConfig.isPitrConfigExternallyOwned(targetUniverseUUID, namespace1Name));
+
+    xClusterConfig.delete();
   }
 
   @Test

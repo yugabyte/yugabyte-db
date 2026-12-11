@@ -4965,11 +4965,35 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       long snapshotIntervalSeconds,
       @Nullable XClusterConfig xClusterConfig,
       boolean createdForDr) {
+    return createCreatePitrConfigTask(
+        universe,
+        keyspaceName,
+        tableType,
+        retentionPeriodSeconds,
+        snapshotIntervalSeconds,
+        xClusterConfig,
+        createdForDr,
+        null /* name */);
+  }
+
+  /**
+   * @param name The name of the PITR config; when it replaces a PITR config that had a name, it
+   *     must be that name, because that is how the owner of that PITR config refers to it
+   */
+  protected SubTaskGroup createCreatePitrConfigTask(
+      Universe universe,
+      String keyspaceName,
+      TableType tableType,
+      long retentionPeriodSeconds,
+      long snapshotIntervalSeconds,
+      @Nullable XClusterConfig xClusterConfig,
+      boolean createdForDr,
+      @Nullable String name) {
     SubTaskGroup subTaskGroup = createSubTaskGroup("CreatePitrConfig");
     CreatePitrConfigParams createPitrConfigParams = new CreatePitrConfigParams();
     createPitrConfigParams.setUniverseUUID(universe.getUniverseUUID());
     createPitrConfigParams.customerUUID = Customer.get(universe.getCustomerId()).getUuid();
-    createPitrConfigParams.name = null;
+    createPitrConfigParams.name = name;
     createPitrConfigParams.keyspaceName = keyspaceName;
     createPitrConfigParams.tableType = tableType;
     createPitrConfigParams.retentionPeriodInSeconds = retentionPeriodSeconds;
@@ -5000,11 +5024,26 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
   protected SubTaskGroup createDeletePitrConfigTask(
       UUID pitrConfigUuid, UUID universeUUID, boolean ignoreErrors) {
+    return createDeletePitrConfigTask(
+        pitrConfigUuid, universeUUID, ignoreErrors, null /* recreatingXClusterConfig */);
+  }
+
+  /**
+   * @param recreatingXClusterConfig The xCluster config that deletes the PITR config in order to
+   *     recreate it; the subtask records on it that the PITR config was not created for DR, if that
+   *     is the case, for the PITR config that replaces it to keep that ownership
+   */
+  protected SubTaskGroup createDeletePitrConfigTask(
+      UUID pitrConfigUuid,
+      UUID universeUUID,
+      boolean ignoreErrors,
+      @Nullable XClusterConfig recreatingXClusterConfig) {
     SubTaskGroup subTaskGroup = createSubTaskGroup("DeletePitrConfig");
     DeletePitrConfig.Params deletePitrConfigParams = new DeletePitrConfig.Params();
     deletePitrConfigParams.setUniverseUUID(universeUUID);
     deletePitrConfigParams.pitrConfigUuid = pitrConfigUuid;
     deletePitrConfigParams.ignoreErrors = ignoreErrors;
+    deletePitrConfigParams.recreatingXClusterConfig = recreatingXClusterConfig;
 
     DeletePitrConfig task = createTask(DeletePitrConfig.class);
     task.initialize(deletePitrConfigParams);
@@ -7119,13 +7158,18 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     return subTaskGroup;
   }
 
+  /**
+   * @param droppedDatabases The names of the databases that stop being part of the xCluster config
+   *     because all of their tables in it are deleted from it
+   */
   protected SubTaskGroup createDeleteXClusterTableConfigEntryTask(
-      XClusterConfig xClusterConfig, Set<String> tableIds) {
+      XClusterConfig xClusterConfig, Set<String> tableIds, @Nullable Set<String> droppedDatabases) {
     SubTaskGroup subTaskGroup = createSubTaskGroup("DeleteXClusterTableConfigEntry");
     DeleteXClusterTableConfigEntry.Params params = new DeleteXClusterTableConfigEntry.Params();
     params.setUniverseUUID(xClusterConfig.getTargetUniverseUUID());
     params.xClusterConfig = xClusterConfig;
     params.tableIds = tableIds;
+    params.droppedDatabases = droppedDatabases;
 
     DeleteXClusterTableConfigEntry task = createTask(DeleteXClusterTableConfigEntry.class);
     task.initialize(params);
@@ -7310,7 +7354,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
     if (!keepEntry) {
       // Delete the xCluster table configs from DB.
-      createDeleteXClusterTableConfigEntryTask(xClusterConfig, tableIds);
+      createDeleteXClusterTableConfigEntryTask(xClusterConfig, tableIds, droppedDatabases);
     } else {
       // Reset the backup/restore objects for the config to ensure bootstrapping happens
       // properly. These fields are set in the parent task and thus cannot be reset in the subtasks.

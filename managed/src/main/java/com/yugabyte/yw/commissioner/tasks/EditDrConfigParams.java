@@ -5,14 +5,11 @@ package com.yugabyte.yw.commissioner.tasks;
 import com.google.inject.Inject;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.UserTaskDetails;
-import com.yugabyte.yw.common.DrConfigStates.State;
 import com.yugabyte.yw.common.XClusterUniverseService;
 import com.yugabyte.yw.forms.DrConfigTaskParams;
 import com.yugabyte.yw.models.DrConfig;
-import com.yugabyte.yw.models.PitrConfig;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.XClusterConfig;
-import com.yugabyte.yw.models.XClusterConfig.XClusterConfigStatusType;
 import java.util.List;
 import lombok.extern.slf4j.Slf4j;
 
@@ -58,35 +55,40 @@ public class EditDrConfigParams extends XClusterConfigTaskBase {
             targetUniverse.getUniverseUUID(), targetUniverse.getVersion(), null /* Txn callback */);
         {
           try {
-
-            createXClusterConfigSetStatusTask(xClusterConfig, XClusterConfigStatusType.Updating);
-
+            // Editing the parameters does not change the replication. So this task, whether it
+            // succeeds or fails, leaves the DR config state and the xCluster config status as
+            // they are. They describe the replication, and other tasks rely on them to tell
+            // what the last task that changed the replication left behind.
             if (taskParams().getPitrParams() != null) {
+              // Bring the PITR config of every replicated database, on both universes, to the
+              // requested parameters. This is derived from the databases in replication rather
+              // than the PITR configs that currently exist, so that running the edit again after
+              // it failed between deleting and recreating a PITR config recreates that one too.
+              // A halted DR config is left out: the target of its xCluster config is the old
+              // primary, which may be down after the failover, and the restart that repairs the
+              // DR config brings the PITR configs to the parameters stored below.
+              if (!xClusterConfig.isSkipSnapshotSchedules() && !drConfig.isHalted()) {
+                for (String dbName :
+                    getReplicatedDbNames(ybService, xClusterConfig, sourceUniverse)) {
+                  for (Universe universe : List.of(targetUniverse, sourceUniverse)) {
+                    createPitrConfigIfRequired(
+                        xClusterConfig,
+                        universe,
+                        xClusterConfig.getTableTypeAsCommonType(),
+                        dbName,
+                        taskParams().getPitrParams());
+                  }
+                }
+              }
+
+              // Record the new parameters on the DR config only after all the PITR configs that
+              // this edit changes have them, so that the DR config does not claim parameters that
+              // were not applied and the same edit can be requested again after a failure.
               createUpdateDrConfigParamsTask(
                   drConfig.getUuid(),
                   null /* bootstrapParams */,
                   taskParams().getPitrParams(),
                   null /* webhookUrls */);
-
-              long pitrRetentionPeriodSec = taskParams().getPitrParams().retentionPeriodSec;
-              long pitrSnapshotIntervalSec = taskParams().getPitrParams().snapshotIntervalSec;
-
-              List<PitrConfig> pitrConfigs = xClusterConfig.getPitrConfigs();
-              pitrConfigs.forEach(
-                  pitrConfig -> {
-                    createDeletePitrConfigTask(
-                        pitrConfig.getUuid(),
-                        pitrConfig.getUniverse().getUniverseUUID(),
-                        false /* ignoreErrors */);
-                    createCreatePitrConfigTask(
-                        pitrConfig.getUniverse(),
-                        pitrConfig.getDbName(),
-                        pitrConfig.getTableType(),
-                        pitrRetentionPeriodSec,
-                        pitrSnapshotIntervalSec,
-                        xClusterConfig,
-                        true /* createdForDr */);
-                  });
             }
 
             if (taskParams().getBootstrapParams() != null) {
@@ -104,17 +106,6 @@ public class EditDrConfigParams extends XClusterConfigTaskBase {
                   null /* pitrParams */,
                   taskParams().getWebhookUrls());
             }
-
-            createSetDrStatesTask(
-                    xClusterConfig,
-                    State.Replicating,
-                    null /* sourceUniverseState */,
-                    null /* targetUniverseState */,
-                    null /* keyspacePending */)
-                .setSubTaskGroupType(UserTaskDetails.SubTaskGroupType.ConfigureUniverse);
-
-            createXClusterConfigSetStatusTask(xClusterConfig, XClusterConfigStatusType.Running)
-                .setSubTaskGroupType(UserTaskDetails.SubTaskGroupType.ConfigureUniverse);
 
             createMarkUniverseUpdateSuccessTasks(targetUniverse.getUniverseUUID())
                 .setSubTaskGroupType(UserTaskDetails.SubTaskGroupType.ConfigureUniverse);
@@ -134,7 +125,6 @@ public class EditDrConfigParams extends XClusterConfigTaskBase {
       }
     } catch (Exception e) {
       log.error("{} hit error : {}", getName(), e.getMessage());
-      xClusterConfig.updateStatus(XClusterConfigStatusType.Failed);
       throw new RuntimeException(e);
     } finally {
       // Unlock the source universe.

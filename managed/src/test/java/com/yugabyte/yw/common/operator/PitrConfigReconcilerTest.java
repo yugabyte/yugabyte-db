@@ -22,6 +22,7 @@ import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.operator.utils.KubernetesClientFactory;
 import com.yugabyte.yw.common.operator.utils.OperatorUtils;
 import com.yugabyte.yw.common.operator.utils.OperatorWorkQueue;
+import com.yugabyte.yw.common.operator.utils.ResourceAnnotationKeys;
 import com.yugabyte.yw.common.operator.utils.UniverseImporter;
 import com.yugabyte.yw.common.pitr.PitrConfigHelper;
 import com.yugabyte.yw.common.services.YBClientService;
@@ -38,13 +39,18 @@ import io.fabric8.kubernetes.client.dsl.Resource;
 import io.fabric8.kubernetes.client.informers.SharedIndexInformer;
 import io.yugabyte.operator.v1alpha1.PitrConfig;
 import io.yugabyte.operator.v1alpha1.PitrConfigSpec;
+import io.yugabyte.operator.v1alpha1.PitrConfigStatus;
 import java.util.Collections;
+import java.util.Map;
 import java.util.UUID;
+import java.util.function.UnaryOperator;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnitRunner;
+import org.yb.CommonTypes;
 
 @RunWith(MockitoJUnitRunner.class)
 public class PitrConfigReconcilerTest extends FakeDBApplication {
@@ -207,5 +213,98 @@ public class PitrConfigReconcilerTest extends FakeDBApplication {
     pitrConfigReconciler.createActionReconcile(pitrConfig, testCustomer);
 
     verify(mockPitrConfigHelper, never()).createPitrConfig(any(), any(), any(), any(), any());
+  }
+
+  /**
+   * Creates a resource for database db1 whose status names a PITR config that does not exist
+   * anymore, as it is after a DR config has deleted that PITR config to recreate it.
+   */
+  private PitrConfig createPitrConfigCrNamingDeletedPitrConfig() throws Exception {
+    PitrConfig pitrConfig = createPitrConfigCr("test-pitr");
+    pitrConfig.getSpec().setDatabase("db1");
+    PitrConfigStatus status = new PitrConfigStatus();
+    status.setResourceUUID(UUID.randomUUID().toString());
+    pitrConfig.setStatus(status);
+
+    doReturn(new CreatePitrConfigParams())
+        .when(mockOperatorUtils)
+        .getCreatePitrConfigParamsFromCr(any());
+    doReturn(testUniverse)
+        .when(mockOperatorUtils)
+        .getUniverseFromNameAndNamespace(eq(testCustomer.getId()), anyString(), anyString());
+    return pitrConfig;
+  }
+
+  private com.yugabyte.yw.models.PitrConfig createPitrConfigModel(boolean createdForDr) {
+    CreatePitrConfigParams params = new CreatePitrConfigParams();
+    params.setUniverseUUID(testUniverse.getUniverseUUID());
+    params.customerUUID = testCustomer.getUuid();
+    params.name = "test-pitr";
+    params.keyspaceName = "db1";
+    params.tableType = CommonTypes.TableType.PGSQL_TABLE_TYPE;
+    params.retentionPeriodInSeconds = 7200L;
+    params.intervalInSeconds = 1200L;
+    params.createdForDr = createdForDr;
+    return com.yugabyte.yw.models.PitrConfig.create(UUID.randomUUID(), params);
+  }
+
+  // The PITR config that a DR config creates in place of the one that the resource manages has
+  // another UUID. The resource must follow it instead of failing on the one that is gone.
+  @Test
+  @SuppressWarnings("unchecked")
+  public void testCreateFollowsPitrConfigThatReplacedTheOneInStatus() throws Exception {
+    PitrConfig pitrConfig = createPitrConfigCrNamingDeletedPitrConfig();
+    com.yugabyte.yw.models.PitrConfig replacement = createPitrConfigModel(false /* createdForDr */);
+
+    pitrConfigReconciler.createActionReconcile(pitrConfig, testCustomer);
+
+    assertEquals(replacement.getUuid().toString(), pitrConfig.getStatus().getResourceUUID());
+    verify(mockPitrConfigHelper, never()).createPitrConfig(any(), any(), any(), any(), any());
+
+    // What is written to the resource on the server.
+    PitrConfig latest = createPitrConfigCr("test-pitr");
+    latest.setStatus(new PitrConfigStatus());
+    latest.getMetadata().setAnnotations(Map.of(ResourceAnnotationKeys.YBA_RESOURCE_ID, "old"));
+    ArgumentCaptor<UnaryOperator<PitrConfig>> statusEdit =
+        ArgumentCaptor.forClass(UnaryOperator.class);
+    verify(mockPitrConfigResource).editStatus(statusEdit.capture());
+    assertEquals(
+        replacement.getUuid().toString(),
+        statusEdit.getValue().apply(latest).getStatus().getResourceUUID());
+    ArgumentCaptor<UnaryOperator<PitrConfig>> metadataEdit =
+        ArgumentCaptor.forClass(UnaryOperator.class);
+    verify(mockPitrConfigResource).edit(metadataEdit.capture());
+    assertEquals(
+        replacement.getUuid(),
+        OperatorUtils.getYbaResourceId(metadataEdit.getValue().apply(latest).getMetadata()));
+  }
+
+  // A PITR config that DR created for the database is not the one of the user, so the resource
+  // must not take it over.
+  @Test
+  public void testCreateDoesNotFollowPitrConfigCreatedForDr() throws Exception {
+    PitrConfig pitrConfig = createPitrConfigCrNamingDeletedPitrConfig();
+    String resourceUuid = pitrConfig.getStatus().getResourceUUID();
+    createPitrConfigModel(true /* createdForDr */);
+
+    pitrConfigReconciler.createActionReconcile(pitrConfig, testCustomer);
+
+    assertEquals(resourceUuid, pitrConfig.getStatus().getResourceUUID());
+    verify(mockPitrConfigResource, never()).editStatus(any());
+  }
+
+  // When nothing has replaced the PITR config that the status names, e.g., the DR task failed
+  // before recreating it, the PITR config is created again as the resource describes it.
+  @Test
+  public void testCreateWhenPitrConfigInStatusIsGone() throws Exception {
+    PitrConfig pitrConfig = createPitrConfigCrNamingDeletedPitrConfig();
+    UUID taskUUID = UUID.randomUUID();
+    when(mockPitrConfigHelper.createPitrConfig(any(), any(), any(), any(), any()))
+        .thenReturn(taskUUID);
+
+    pitrConfigReconciler.createActionReconcile(pitrConfig, testCustomer);
+
+    verify(mockPitrConfigHelper, times(1)).createPitrConfig(any(), any(), any(), any(), any());
+    verify(mockPitrConfigResource, never()).editStatus(any());
   }
 }
