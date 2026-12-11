@@ -2,8 +2,13 @@
 
 package com.yugabyte.yw.commissioner.tasks.subtasks;
 
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.not;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyMap;
@@ -176,6 +181,157 @@ public class ValidateGFlagsTest extends CommissionerBaseTest {
     PlatformServiceException exception =
         assertThrows(PlatformServiceException.class, () -> task.run());
     assertEquals(BAD_REQUEST, exception.getHttpStatus());
+    assertThat(exception.getMessage(), containsString("ERROR invalid gflag"));
+  }
+
+  // The DB's own flag checks abort with a glog FATAL line instead of gflags' "ERROR" line. That is
+  // still a rejected flag, and the user must see the reason.
+  @Test
+  public void testValidationFailsWithDbFatalFlagCheck() throws Exception {
+    setUpSingleNodeUniverse();
+    when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList(), eq(false)))
+        .thenReturn(ShellResponse.create(134, PREVIEW_FLAG_ABORT_OUTPUT));
+
+    PlatformServiceException exception =
+        assertThrows(PlatformServiceException.class, () -> createCliTask().run());
+
+    assertEquals(BAD_REQUEST, exception.getHttpStatus());
+    assertThat(exception.getMessage(), containsString("GFlags validation failed"));
+    assertThat(exception.getMessage(), containsString("Invalid gflags detected on node 'node-1'"));
+    assertThat(
+        exception.getMessage(),
+        containsString(
+            "Flag 'ysql_pack_inserted_value' protects a feature that is currently in"
+                + " preview"));
+    assertThat(exception.getMessage(), not(containsString("InitGoogleLogging")));
+  }
+
+  // A binary that could not run is not a flag error, but its output must still reach the task
+  // error instead of only the YBA log.
+  @Test
+  public void testCliRunFailureKeepsCauseInTaskError() throws Exception {
+    setUpSingleNodeUniverse();
+    when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList(), eq(false)))
+        .thenReturn(
+            ShellResponse.create(126, "/home/yugabyte/master/bin/yb-master: Permission denied"));
+
+    PlatformServiceException exception =
+        assertThrows(PlatformServiceException.class, () -> createCliTask().run());
+
+    assertEquals(BAD_REQUEST, exception.getHttpStatus());
+    assertThat(
+        exception.getMessage(),
+        containsString("Failed to validate gflags in one or more AZs in cluster"));
+    assertThat(exception.getMessage(), containsString("node 'node-1' (exit code 126)"));
+    assertThat(exception.getMessage(), containsString("Permission denied"));
+    assertThat(exception.getMessage(), not(containsString("Invalid gflags")));
+  }
+
+  @Test
+  public void testRpcFailureKeepsCauseInTaskError() throws Exception {
+    setUpSingleNodeUniverse();
+    when(mockGFlagsValidation.validateGFlagsViaRpc(
+            any(YBClientApi.class), any(HostAndPort.class), anyMap(), any(ServerType.class)))
+        .thenThrow(new RuntimeException("Connection refused"));
+
+    ValidateGFlags.Params params = new ValidateGFlags.Params();
+    params.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    params.ybSoftwareVersion = "2026.2.0.0-b1";
+    params.useCLIBinary = false;
+    ValidateGFlags task = AbstractTaskBase.createTask(ValidateGFlags.class);
+    task.initialize(params);
+
+    PlatformServiceException exception =
+        assertThrows(PlatformServiceException.class, () -> task.run());
+
+    assertEquals(BAD_REQUEST, exception.getHttpStatus());
+    assertThat(
+        exception.getMessage(),
+        containsString("Failed to validate gflags with YBClient: Connection refused"));
+  }
+
+  // The per-AZ cause goes into the persisted task error, so it must be redacted even on paths that
+  // don't redact their own messages.
+  @Test
+  public void testAzFailureMessageIsRedacted() throws Exception {
+    setUpSingleNodeUniverse();
+    when(mockGFlagsValidation.validateGFlagsViaRpc(
+            any(YBClientApi.class), any(HostAndPort.class), anyMap(), any(ServerType.class)))
+        .thenThrow(new RuntimeException("Bad request: ldapbindpasswd=secret123"));
+
+    ValidateGFlags.Params params = new ValidateGFlags.Params();
+    params.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    params.ybSoftwareVersion = "2026.2.0.0-b1";
+    params.useCLIBinary = false;
+    ValidateGFlags task = AbstractTaskBase.createTask(ValidateGFlags.class);
+    task.initialize(params);
+
+    PlatformServiceException exception =
+        assertThrows(PlatformServiceException.class, () -> task.run());
+
+    assertThat(exception.getMessage(), containsString("Failed to validate gflags with YBClient"));
+    assertThat(exception.getMessage(), not(containsString("secret123")));
+  }
+
+  // A flag validator's reason is on the glog ERROR line; gflags' "ERROR:" line names only the flag.
+  @Test
+  public void testValidationFailsWithValidatorReason() throws Exception {
+    setUpSingleNodeUniverse();
+    when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList(), eq(false)))
+        .thenReturn(ShellResponse.create(1, VALIDATOR_REJECTION_OUTPUT));
+
+    PlatformServiceException exception =
+        assertThrows(PlatformServiceException.class, () -> createCliTask().run());
+
+    assertEquals(BAD_REQUEST, exception.getHttpStatus());
+    assertThat(exception.getMessage(), containsString("Must be at least 16"));
+    assertThat(
+        exception.getMessage(),
+        containsString("ERROR: failed validation of new value '11' for flag"));
+  }
+
+  @Test
+  public void testIsFlagRejection() {
+    assertTrue(ValidateGFlags.isFlagRejection(PREVIEW_FLAG_ABORT_OUTPUT));
+    assertTrue(
+        ValidateGFlags.isFlagRejection(
+            "E0101 00:00:00.000000 12345 common_flags.cc:249] Invalid value '11' for flag 'x'"));
+    assertTrue(ValidateGFlags.isFlagRejection("ERROR: unknown command line flag 'foo'"));
+    assertFalse(
+        ValidateGFlags.isFlagRejection("ssh: connect to host 192.0.2.1: Connection refused"));
+    assertFalse(ValidateGFlags.isFlagRejection("Foo 12:00:00.1 bar.cc:1] not fatal"));
+    // glog INFO and WARNING lines are not rejections.
+    assertFalse(
+        ValidateGFlags.isFlagRejection(
+            "W0101 00:00:00.000000 12345 flags.cc:1] Logging before InitGoogleLogging()"));
+    assertFalse(
+        ValidateGFlags.isFlagRejection("I0101 00:00:00.000000 12345 server.cc:1] Starting"));
+    // Only a full glog timestamp counts, not text that happens to start with E or F and digits.
+    assertFalse(ValidateGFlags.isFlagRejection("E1234 is not a log line"));
+    assertFalse(ValidateGFlags.isFlagRejection("F0101 00:00:00 missing microseconds"));
+    assertFalse(ValidateGFlags.isFlagRejection(""));
+    assertFalse(ValidateGFlags.isFlagRejection(null));
+  }
+
+  @Test
+  public void testSummarizeBinaryOutput() {
+    assertEquals(
+        "F0101 00:00:00.000000 12345 flags.cc:700] Check failed: _s.ok() Bad status: Invalid"
+            + " argument (yb/util/flags/flags.cc:886): Flag 'ysql_pack_inserted_value'"
+            + " protects a feature that is currently in preview. In order for it to be modified,"
+            + " you must acknowledge the risks by adding 'ysql_pack_inserted_value' to"
+            + " the flag 'allowed_preview_flags_csv'",
+        ValidateGFlags.summarizeBinaryOutput(PREVIEW_FLAG_ABORT_OUTPUT));
+    assertEquals(
+        "E0101 00:00:00.000000 12345 common_flags.cc:249] Invalid value '11' for flag"
+            + " 'rpc_throttle_threshold_bytes': Must be at least 16 ERROR: failed validation of"
+            + " new value '11' for flag 'rpc_throttle_threshold_bytes'",
+        ValidateGFlags.summarizeBinaryOutput(VALIDATOR_REJECTION_OUTPUT));
+    assertEquals(
+        "line one line two", ValidateGFlags.summarizeBinaryOutput("line one\n  line two\n"));
+    assertEquals("(no output)", ValidateGFlags.summarizeBinaryOutput(""));
+    String longOutput = "ERROR: " + "x".repeat(5000);
+    assertEquals(1000, ValidateGFlags.summarizeBinaryOutput(longOutput).length());
   }
 
   @Test
@@ -199,6 +355,42 @@ public class ValidateGFlagsTest extends CommissionerBaseTest {
     List<String> cmdFalse = new ArrayList<>();
     ValidateGFlags.appendGflagCliArg(cmdFalse, "enable_feature", "0", boolMeta);
     assertEquals("--noenable_feature", cmdFalse.get(0));
+  }
+
+  // Output of `yb-tserver --version` with a preview flag missing from allowed_preview_flags_csv.
+  private static final String PREVIEW_FLAG_ABORT_OUTPUT =
+      "WARNING: Logging before InitGoogleLogging() is written to STDERR\n"
+          + "F0101 00:00:00.000000 12345 flags.cc:700] Check failed: _s.ok() Bad status: Invalid"
+          + " argument (yb/util/flags/flags.cc:886): Flag 'ysql_pack_inserted_value'"
+          + " protects a feature that is currently in preview. In order for it to be modified, you"
+          + " must acknowledge the risks by adding 'ysql_pack_inserted_value' to the flag"
+          + " 'allowed_preview_flags_csv'\n"
+          + "*** Check failure stack trace: ***\n";
+
+  // Output of `yb-tserver --version --rpc_throttle_threshold_bytes=11`.
+  private static final String VALIDATOR_REJECTION_OUTPUT =
+      "WARNING: Logging before InitGoogleLogging() is written to STDERR\n"
+          + "E0101 00:00:00.000000 12345 common_flags.cc:249] Invalid value '11' for flag"
+          + " 'rpc_throttle_threshold_bytes': Must be at least 16\n"
+          + "ERROR: failed validation of new value '11' for flag 'rpc_throttle_threshold_bytes'\n";
+
+  private void setUpSingleNodeUniverse() {
+    UniverseDefinitionTaskParams details = defaultUniverse.getUniverseDetails();
+    details.getPrimaryCluster().userIntent.ybSoftwareVersion = "2025.1.0.0-b168";
+    details.nodeDetailsSet.clear();
+    details.nodeDetailsSet.add(createNode("node-1", az1, true, false));
+    defaultUniverse.setUniverseDetails(details);
+    defaultUniverse.save();
+  }
+
+  private ValidateGFlags createCliTask() {
+    ValidateGFlags.Params params = new ValidateGFlags.Params();
+    params.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    params.ybSoftwareVersion = "2025.1.0.0-b168";
+    params.useCLIBinary = true;
+    ValidateGFlags task = AbstractTaskBase.createTask(ValidateGFlags.class);
+    task.initialize(params);
+    return task;
   }
 
   private NodeDetails createNode(
