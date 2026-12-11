@@ -61,6 +61,7 @@
 #include "yb/yql/pggate/ybc_pggate.h"
 #include "yb_ash.h"
 #include "yb_query_diagnostics.h"
+#include "yb_ysql_conn_mgr_helper.h"
 
 /* The number of columns in different versions of the view */
 #define ACTIVE_SESSION_HISTORY_COLS_V1 12
@@ -187,6 +188,7 @@ static int	yb_ash_cb_max_entries(void);
 static void YbAshSetQueryPlanPair(YbcAshQueryPlanPair qp_pair);
 static void YbAshResetQueryPlanPair(YbcAshQueryPlanPair qp_pair);
 static void YbAshFlushDeferredPop(void);
+static void YbAshSetClientAddr(void);
 static uint64 yb_ash_utility_query_id(const char *query, int query_len,
 									  int query_location,
 									  bool is_sensitive_stmt);
@@ -732,6 +734,13 @@ YbAshSetMetadata(void)
 
 	/* Populate current effective user id into ASH metadata */
 	MyProc->yb_ash_metadata.user_id = GetUserId();
+
+	/*
+	 * With Ysql Connection Manager, the backend may serve a different logical
+	 * client from one request to the next.
+	 */
+	if (YbIsClientYsqlConnMgr())
+		YbAshSetClientAddr();
 }
 
 /*
@@ -913,6 +922,42 @@ YbAshSetOneTimeMetadata()
 
 	/* Setting port */
 	MyProc->yb_ash_metadata.client_port = atoi(MyProcPort->remote_port);
+}
+
+/*
+ * Sets the logical client's address and port in ASH metadata. With Ysql
+ * Connection Manager they can change on any request. Called from
+ * YbAshSetMetadata, so it doesn't need locks either.
+ */
+static void
+YbAshSetClientAddr(void)
+{
+	YbcAshMetadata *metadata = &MyProc->yb_ash_metadata;
+
+	/* A logical client without an address is connected over a Unix socket. */
+	metadata->addr_family = AF_UNIX;
+	MemSet(metadata->client_addr, 0, sizeof(metadata->client_addr));
+	metadata->client_port = 0;
+
+	if (!YbHasConnMgrLogicalClientAddr())
+		return;
+
+	/*
+	 * Ysql Connection Manager doesn't support IPv6 clients yet. IPv6 is
+	 * still parsed, as pg_stat_activity and inet_client_addr() do for the
+	 * same address, so that ASH needs no change once it does.
+	 */
+	if (inet_pton(AF_INET, yb_ycm_internal_client_addr,
+				  metadata->client_addr) == 1)
+		metadata->addr_family = AF_INET;
+#ifdef HAVE_IPV6
+	else if (inet_pton(AF_INET6, yb_ycm_internal_client_addr,
+					   metadata->client_addr) == 1)
+		metadata->addr_family = AF_INET6;
+#endif
+
+	if (yb_ycm_internal_client_port >= 0)
+		metadata->client_port = yb_ycm_internal_client_port;
 }
 
 void

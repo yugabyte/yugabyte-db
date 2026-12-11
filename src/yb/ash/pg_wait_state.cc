@@ -12,6 +12,10 @@
 //
 #include "yb/ash/pg_wait_state.h"
 
+#include <arpa/inet.h>
+
+#include <cstring>
+
 #include "yb/util/status_format.h"
 
 namespace yb::ash {
@@ -20,7 +24,14 @@ namespace {
 
 HostPort GetHostPort(const YbcPgAshConfig& config) {
   if (config.metadata->addr_family == AF_INET || config.metadata->addr_family == AF_INET6) {
-    return HostPort(config.host, config.metadata->client_port);
+    if (!config.is_conn_mgr_client || !*config.is_conn_mgr_client) {
+      return HostPort(config.host, config.metadata->client_port);
+    }
+    // config.host is the address the backend started with, not the logical client's.
+    char host[INET6_ADDRSTRLEN];
+    if (inet_ntop(config.metadata->addr_family, config.metadata->client_addr, host, sizeof(host))) {
+      return HostPort(host, config.metadata->client_port);
+    }
   }
   return HostPort();
 }
@@ -79,12 +90,30 @@ AshMetadata PgWaitStateInfo::metadata() {
       Slice(config_.metadata->root_request_id, sizeof(config_.metadata->root_request_id)));
   cached_metadata_.database_id = config_.metadata->database_id;
   cached_metadata_.user_id = config_.metadata->user_id;
+  if (config_.is_conn_mgr_client && *config_.is_conn_mgr_client) {
+    UpdateConnMgrClientAddress();
+  }
 #ifndef NDEBUG
   const auto s = VerifyMetadata(cached_metadata_, config_);
   LOG_IF(DFATAL, !s.ok()) << "ASH metadata verification failed: " << s;
 #endif
 
   return cached_metadata_;
+}
+
+// With Ysql Connection Manager, the backend serves a different logical client from one request to
+// the next, so the client address can change.
+void PgWaitStateInfo::UpdateConnMgrClientAddress() {
+  const auto& metadata = *config_.metadata;
+  if (metadata.addr_family == cached_metadata_.addr_family &&
+      metadata.client_port == client_port_ &&
+      std::memcmp(metadata.client_addr, client_addr_, sizeof(client_addr_)) == 0) {
+    return;
+  }
+  client_port_ = metadata.client_port;
+  std::memcpy(client_addr_, metadata.client_addr, sizeof(client_addr_));
+  cached_metadata_.client_host_port = GetHostPort(config_);
+  cached_metadata_.addr_family = metadata.addr_family;
 }
 
 } // namespace yb::ash
