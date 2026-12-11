@@ -330,7 +330,7 @@ Status EnableEncryption(
   RETURN_NOT_OK(client.AddUniverseKeyToAllMasters(key_id, std::string{key.begin(), key.end()}));
   // need to do a wait loop here?
   RETURN_NOT_OK(client.AllMastersHaveUniverseKeyInMemory(key_id));
-  RETURN_NOT_OK(client.RotateUniverseKeyInMemory(key_id, tools::AllowShortUniverseKey::kFalse));
+  RETURN_NOT_OK(client.RotateUniverseKeyInMemory(key_id));
   return client.IsEncryptionEnabled();
 }
 
