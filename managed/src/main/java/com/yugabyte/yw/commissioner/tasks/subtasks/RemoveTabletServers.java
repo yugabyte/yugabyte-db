@@ -192,8 +192,9 @@ public class RemoveTabletServers extends UniverseTaskBase {
   }
 
   /**
-   * Tries to remove every registry entry that registered one of the node's IPs, as a broadcast or
-   * private RPC address. An IP reused from an earlier tserver can match more than one entry.
+   * Tries to remove every registry entry whose address is one of the node's IPs. Usually one entry;
+   * more when an earlier tserver's dead entry has the same address, such as a Kubernetes pod name
+   * reused after a scale down and up.
    * Returns true when the node is finished: each entry was removed, was already gone, or was
    * refused for a reason that does not clear with time (logged; the entry stays). Returns false
    * when the node needs another try: the master refused an entry for a reason that clears with
@@ -208,7 +209,7 @@ public class RemoveTabletServers extends UniverseTaskBase {
       Map<String, String> lastFailures) {
     Set<String> uuids =
         servers.stream()
-            .filter(s -> s.getRegisteredHosts().stream().anyMatch(ips::contains))
+            .filter(s -> ips.contains(s.getHost()))
             .map(ServerInfo::getUuid)
             .collect(Collectors.toSet());
     boolean done = true;

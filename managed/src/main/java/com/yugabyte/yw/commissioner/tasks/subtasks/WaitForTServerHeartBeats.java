@@ -25,17 +25,18 @@ import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.yb.client.ListTabletServersResponse;
 import org.yb.client.YBClientApi;
+import org.yb.util.ServerInfo;
 
 // Waits until the master leader has a registry entry for every tserver of the universe, matched by
-// the node's IPs against any address the entry registered (broadcast or private RPC), so that the
-// next tasks, like creating a table, do not lack tserver resources. With
+// the node's IPs against the entry's address (its broadcast address, else its private RPC address),
+// so that the next tasks, like creating a table, do not lack tserver resources. With
 // yb.task.wait_for_tservers_by_address or yb.task.verify_cluster_state off, it waits only until the
 // registry holds as many entries as the universe has tservers, dead entries included.
 // An entry counts whether or not it is live, so a tserver that is down does not fail the wait.
 // Known limits:
 // - An earlier tserver's dead entry at the same IP satisfies the wait before the new tserver
 //   registers, for example after Remove node and Add node on the same node.
-// - A tserver none of whose registered addresses is an address YBA has for the node never matches.
+// - A tserver whose address is not one YBA has for the node never matches.
 // - After a master leader change on a DB without a persisted tserver registry, a tserver that is
 //   down has an entry only if a tablet's Raft config still lists it, so the wait can fail.
 @Slf4j
@@ -96,7 +97,7 @@ public class WaitForTServerHeartBeats extends AbstractTaskBase {
           if (byAddress) {
             Set<String> registeredHosts =
                 response.getTabletServersList().stream()
-                    .flatMap(server -> server.getRegisteredHosts().stream())
+                    .map(ServerInfo::getHost)
                     .collect(Collectors.toSet());
             missing.removeIf(name -> isRegistered(universe.getNode(name), registeredHosts));
           } else {

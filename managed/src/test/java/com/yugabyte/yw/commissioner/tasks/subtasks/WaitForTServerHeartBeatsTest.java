@@ -150,22 +150,6 @@ public class WaitForTServerHeartBeatsTest extends FakeDBApplication {
   }
 
   @Test
-  public void testMatchesAnyRegisteredAddress() throws Exception {
-    List<ServerInfo> servers = new ArrayList<>();
-    servers.add(new ServerInfo("ts-1", "10.0.0.1", 9100, false, ""));
-    ServerInfo overridden = new ServerInfo("ts-2", "172.16.0.9", 9100, false, "");
-    overridden.setRegisteredHosts(List.of("172.16.0.9", "127.0.0.1", "10.0.0.2"));
-    servers.add(overridden);
-    ListTabletServersResponse response = mock(ListTabletServersResponse.class);
-    when(response.getTabletServersList()).thenReturn(servers);
-    when(mockClient.listTabletServers()).thenReturn(response);
-
-    run();
-
-    verify(mockClient, times(1)).listTabletServers();
-  }
-
-  @Test
   public void testCountsEntriesWhenMatchByAddressIsOff() throws Exception {
     setMatchByAddress(false);
     ListTabletServersResponse oneEntry = mock(ListTabletServersResponse.class);
