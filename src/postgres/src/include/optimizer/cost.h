@@ -335,5 +335,9 @@ extern void yb_init_bnl_workspace(JoinCostWorkspace *workspace,
 extern List *yb_batched_clauses(PlannerInfo *root, RelOptInfo *rel,
 								List *clauses, Relids batchedrelids,
 								List *groups);
+extern void yb_cost_index_range_fetch(PlannerInfo *root, IndexPath *path,
+									  Cardinality index_rows,
+									  int32 index_key_width,
+									  Cost *startup_cost, Cost *run_cost);
 
 #endif							/* COST_H */
