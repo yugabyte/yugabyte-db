@@ -498,6 +498,21 @@ OpId LastOpIdAfterRequest(const LWConsensusRequestPB& request, const OpId& prece
   return request.ops().empty() ? preceding_id : OpId::FromPB(request.ops().rbegin()->id());
 }
 
+// CDC WAL reads return this close to the deadline, leaving time for the CDC producer and the
+// virtual WAL to process the records read.
+bool IsNearCDCWalReadDeadline(CoarseTimePoint deadline) {
+  return deadline - CoarseMonoClock::Now() <= FLAGS_cdcsdk_wal_reads_deadline_buffer_secs * 1s;
+}
+
+// Returns false once committed_index reaches target_index; otherwise sleeps before the next check.
+bool WaitForCDCCommit(int64_t committed_index, int64_t target_index) {
+  if (committed_index >= target_index) {
+    return false;
+  }
+  SleepFor(FLAGS_cdcsdk_commit_index_poll_interval_ms * 1ms);
+  return true;
+}
+
 } // namespace
 
 Status PeerMessageQueue::RequestForPeer(const string& uuid,
@@ -989,25 +1004,9 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesForConsistentCDC(
   int64_t committed_op_id_index = -1;
   uint64_t last_read_hybrid_time = 0;
 
-  // Return close to the deadline, providing time for cdc producer and virtual WAL to process the
-  // records.
-  auto near_deadline = [&] {
-    return deadline - CoarseMonoClock::Now() <= FLAGS_cdcsdk_wal_reads_deadline_buffer_secs * 1s ||
-           PREDICT_FALSE(FLAGS_TEST_cdc_hit_deadline_on_wal_read);
-  };
-
-  // Returns false once majority_replicated_op_id_index is committed; otherwise sleeps before the
-  // next check.
-  auto wait_for_commit = [&] {
-    if (committed_op_id_index >= majority_replicated_op_id_index) {
-      return false;
-    }
-    SleepFor(FLAGS_cdcsdk_commit_index_poll_interval_ms * 1ms);
-    return true;
-  };
-
   do {
-    if (near_deadline()) {
+    if (IsNearCDCWalReadDeadline(deadline) ||
+        PREDICT_FALSE(FLAGS_TEST_cdc_hit_deadline_on_wal_read)) {
       res.have_more_messages = HaveMoreMessages(true);
       return res;
     }
@@ -1020,7 +1019,7 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesForConsistentCDC(
     if (repl_index) {
       *repl_index = committed_op_id_index;
     }
-  } while (wait_for_commit());
+  } while (WaitForCDCCommit(committed_op_id_index, majority_replicated_op_id_index));
 
   if (last_op_id.index >= committed_op_id_index && !fetch_single_entry) {
     // Nothing to read.
@@ -1028,7 +1027,8 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesForConsistentCDC(
   }
 
   do {
-    if (near_deadline()) {
+    if (IsNearCDCWalReadDeadline(deadline) ||
+        PREDICT_FALSE(FLAGS_TEST_cdc_hit_deadline_on_wal_read)) {
       res.have_more_messages = HaveMoreMessages(true);
       return res;
     }
@@ -1071,20 +1071,11 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesInSegmentForCDC(
   int64_t last_replicated_op_id_index = -1;
   bool pending_messages;
 
-  // Returns false once the segment is committed; otherwise sleeps before the next check.
-  auto wait_for_segment_commit = [&] {
-    if (segment_last_index <= committed_op_id_index) {
-      return false;
-    }
-    SleepFor(FLAGS_cdcsdk_commit_index_poll_interval_ms * 1ms);
-    return true;
-  };
-
   do {
     // We wait till committed_op_id_index becomes >= last index of the segment that contains the
     // from_op_id. If we reach deadline, then return have_more_messages as true to wait for wal
     // update.
-    if (deadline - CoarseMonoClock::Now() <= FLAGS_cdcsdk_wal_reads_deadline_buffer_secs * 1s) {
+    if (IsNearCDCWalReadDeadline(deadline)) {
       LOG(INFO) << "Deadline reached on tablet: " << tablet_id_
                 << " while waiting for committed_op_id_index: " << committed_op_id_index
                 << " to become >= segment's last index: " << segment_last_index
@@ -1146,7 +1137,7 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesInSegmentForCDC(
       segment_last_index =
           VERIFY_RESULT(log_cache_.GetMaxReplicateIndexFromSegmentFooter(current_segment_num));
     }
-  } while (wait_for_segment_commit());
+  } while (WaitForCDCCommit(committed_op_id_index, segment_last_index));
 
   auto consistent_stream_safe_time =
       VERIFY_RESULT(log_cache_.GetMinStartTimeRunningTxnsFromSegmentFooter(current_segment_num));
