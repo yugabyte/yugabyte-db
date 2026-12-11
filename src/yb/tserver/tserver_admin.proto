@@ -594,14 +594,38 @@ message GetUniverseKeyUsageResponsePB {
   // Files whose header could not be read and directories that could not be listed; they may hold
   // files that need any key.
   optional uint64 unreadable_files = 3;
-  // Operations that linked, renamed or copied existing files during the walk, such as remote
-  // bootstraps, snapshots, splits and restores. The walk may have missed the files they moved.
-  optional uint64 file_relocations = 4;
+  // The tserver's file relocation counts from before the walk, for GetFileRelocationsSince.
+  optional FileRelocationCountsPB file_relocations_before = 4;
   // Every key that new files could be encrypted with while the walk ran: each key that was latest
   // while encryption was enabled, and the keys of files open for writing. The walk may have missed
   // files under them. A latest key can be older than the master's until the tserver's next
   // heartbeat, and may have no files yet.
   repeated bytes universe_key_ids_for_new_files = 5;
+  // Identifies this run of the tserver process. Relocation counts start over at restart.
+  optional fixed64 instance_seqno = 6;
+}
+
+message FileRelocationCountsPB {
+  optional uint64 started = 1;
+  optional uint64 in_progress = 2;
+}
+
+// Asked once every tserver has finished its GetUniverseKeyUsage walk. A tserver's walk can miss a
+// file that an operation linked, renamed or copied in after the walk started: a file moved from a
+// directory it had not read into one it had, or a file copied by a remote bootstrap after the walk
+// finished, from a source tserver that dropped its own copy before walking. Counting from this
+// tserver's walk start until every walk has finished covers both.
+message GetFileRelocationsSinceRequestPB {
+  optional FileRelocationCountsPB since = 1;
+  // From the GetUniverseKeyUsage response. The request fails if the tserver restarted since.
+  optional fixed64 instance_seqno = 2;
+}
+
+message GetFileRelocationsSinceResponsePB {
+  optional TabletServerErrorPB error = 1;
+  // Operations that linked, renamed or copied existing files since the counts in the request were
+  // read, such as remote bootstraps, snapshots, splits and restores.
+  optional uint64 file_relocations = 2;
 }
 
 service TabletServerAdminService {
@@ -700,4 +724,7 @@ service TabletServerAdminService {
   rpc GetActiveRbsInfo(GetActiveRbsInfoRequestPB) returns (GetActiveRbsInfoResponsePB);
 
   rpc GetUniverseKeyUsage(GetUniverseKeyUsageRequestPB) returns (GetUniverseKeyUsageResponsePB);
+
+  rpc GetFileRelocationsSince(GetFileRelocationsSinceRequestPB)
+      returns (GetFileRelocationsSinceResponsePB);
 }

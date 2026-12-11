@@ -140,7 +140,7 @@ DEFINE_test_flag(bool, skip_oid_advance_on_restore, false,
 
 DEFINE_test_flag(bool, pause_after_collecting_universe_key_usage, false,
     "Pause GetUniverseKeyUsage and RemoveUniverseKeys after every tablet server has reported its "
-    "universe key usage.");
+    "universe key usage, before asking them for their file relocations since.");
 
 DEFINE_RUNTIME_uint64(import_snapshot_max_concurrent_create_table_requests, 20,
     "Maximum number of create table requests to the master that can be outstanding "
@@ -1827,13 +1827,6 @@ void AddUniverseKeyUsage(
       AddUniverseKeyUsageBlocker(
           uuid, Format("Could not read the header of $0 files", report.unreadable_files()), usage);
     }
-    if (report.file_relocations() != 0) {
-      AddUniverseKeyUsageBlocker(
-          uuid,
-          Format("$0 operations moved files while they were read, such as a remote bootstrap, "
-                 "snapshot, tablet split or restore. Retry", report.file_relocations()),
-          usage);
-    }
     for (const auto& key : report.keys()) {
       auto& entry = by_key[key.universe_key_id()];
       entry.set_universe_key_id(key.universe_key_id());
@@ -1854,6 +1847,49 @@ void AddUniverseKeyUsage(
   }
   for (auto& [key_id, entry] : by_key) {
     *usage->add_keys() = std::move(entry);
+  }
+}
+
+// One request for each tablet server whose report arrived, asking for its file relocations since
+// its walk started.
+std::vector<FileRelocationsSinceRequest> FileRelocationsSinceRequests(
+    const std::vector<TabletServerId>& uuids,
+    const std::vector<std::shared_ptr<AsyncGetUniverseKeyUsage>>& tasks,
+    const std::vector<Status>& statuses) {
+  std::vector<FileRelocationsSinceRequest> result;
+  for (size_t i = 0; i != uuids.size(); ++i) {
+    if (!statuses[i].ok()) {
+      continue;
+    }
+    const auto& report = tasks[i]->response();
+    auto& [uuid, req] = result.emplace_back();
+    uuid = uuids[i];
+    *req.mutable_since() = report.file_relocations_before();
+    req.set_instance_seqno(report.instance_seqno());
+  }
+  return result;
+}
+
+void AddFileRelocationBlockers(
+    const std::vector<FileRelocationsSinceRequest>& requests,
+    const std::vector<std::shared_ptr<AsyncGetFileRelocationsSince>>& tasks,
+    const std::vector<Status>& statuses, GetUniverseKeyUsageResponsePB* usage) {
+  for (size_t i = 0; i != requests.size(); ++i) {
+    const auto& uuid = requests[i].first;
+    if (!statuses[i].ok()) {
+      AddUniverseKeyUsageBlocker(
+          uuid, Format("Getting file relocations since its walk failed: $0. Retry", statuses[i]),
+          usage);
+      continue;
+    }
+    const auto relocations = tasks[i]->response().file_relocations();
+    if (relocations != 0) {
+      AddUniverseKeyUsageBlocker(
+          uuid,
+          Format("$0 operations moved files while universe key usage was collected, such as a "
+                 "remote bootstrap, snapshot, tablet split or restore. Retry", relocations),
+          usage);
+    }
   }
 }
 
@@ -2023,8 +2059,35 @@ void CatalogManager::CollectUniverseKeyUsage(
             std::move(callback)));
         return tasks->back();
       },
-      [uuids, tasks, usage, done = std::move(done)](std::vector<Status> statuses) {
+      [this, uuids, tasks, deadline, usage, done = std::move(done)](std::vector<Status> statuses) {
         AddUniverseKeyUsage(uuids, *tasks, statuses, usage);
+        TEST_PAUSE_IF_FLAG(TEST_pause_after_collecting_universe_key_usage);
+        CheckFileRelocationsSinceUsage(
+            FileRelocationsSinceRequests(uuids, *tasks, statuses), deadline, usage,
+            std::move(done));
+      });
+}
+
+void CatalogManager::CheckFileRelocationsSinceUsage(
+    std::vector<FileRelocationsSinceRequest> requests, CoarseTimePoint deadline,
+    GetUniverseKeyUsageResponsePB* usage, std::function<void()> done) {
+  const auto task_deadline = CalcTaskDeadline(deadline);
+  auto shared_requests =
+      std::make_shared<const std::vector<FileRelocationsSinceRequest>>(std::move(requests));
+  // Read by done only after every task has finished, so after every task has been added.
+  auto tasks = std::make_shared<std::vector<std::shared_ptr<AsyncGetFileRelocationsSince>>>();
+  tasks->reserve(shared_requests->size());
+  LaunchTServerFanout(
+      *this, shared_requests->size(),
+      [this, &shared_requests, &tasks, task_deadline](size_t i, StdStatusCallback callback) {
+        const auto& [uuid, req] = (*shared_requests)[i];
+        tasks->push_back(std::make_shared<AsyncGetFileRelocationsSince>(
+            master_, AsyncTaskPool(), uuid, MonoTime(ToSteady(task_deadline)), req,
+            std::move(callback)));
+        return tasks->back();
+      },
+      [shared_requests, tasks, usage, done = std::move(done)](std::vector<Status> statuses) {
+        AddFileRelocationBlockers(*shared_requests, *tasks, statuses, usage);
         done();
       });
 }
@@ -2033,7 +2096,6 @@ Status CatalogManager::FinishUniverseKeyUsage(
     GetUniverseKeyUsageResponsePB* usage, const std::set<TabletServerId>& queried,
     const EncryptionInfoPB& encryption_info_at_start, const LeaderEpoch& epoch,
     const UniverseKeyUsageFinish& finish) {
-  TEST_PAUSE_IF_FLAG(TEST_pause_after_collecting_universe_key_usage);
   SCOPED_LEADER_SHARED_LOCK(leader_lock, this);
   SCHECK(
       leader_lock.IsInitializedAndIsLeader() && leader_lock.epoch() == epoch, IllegalState,

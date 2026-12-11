@@ -1649,6 +1649,40 @@ bool AsyncGetUniverseKeyUsage::SendRequest(int attempt) {
 void AsyncGetUniverseKeyUsage::Finished(const Status& status) { callback_(status); }
 
 // ============================================================================
+//  Class AsyncGetFileRelocationsSince.
+// ============================================================================
+AsyncGetFileRelocationsSince::AsyncGetFileRelocationsSince(
+    Master* master, ThreadPool* callback_pool, const TabletServerId& ts_uuid, MonoTime deadline,
+    tserver::GetFileRelocationsSinceRequestPB req, StdStatusCallback callback)
+    : RetrySpecificTSRpcTask(master, callback_pool, ts_uuid, /* async_task_throttler= */ nullptr),
+      req_(std::move(req)),
+      callback_(std::move(callback)) {
+  deadline_ = deadline;
+}
+
+std::string AsyncGetFileRelocationsSince::description() const {
+  return Format("Get file relocations since universe key usage from TServer $0", permanent_uuid_);
+}
+
+void AsyncGetFileRelocationsSince::HandleResponse(int attempt) {
+  if (resp_.has_error()) {
+    // A restarted TServer cannot count from before its restart, so retrying cannot help.
+    TransitionToFailedState(
+        server::MonitoredTaskState::kRunning, StatusFromPB(resp_.error().status()));
+    return;
+  }
+  TransitionToCompleteState();
+}
+
+bool AsyncGetFileRelocationsSince::SendRequest(int attempt) {
+  ts_admin_proxy_->GetFileRelocationsSinceAsync(req_, &resp_, &rpc_, BindRpcCallback());
+  VLOG_WITH_PREFIX(1) << "Sent " << description();
+  return true;
+}
+
+void AsyncGetFileRelocationsSince::Finished(const Status& status) { callback_(status); }
+
+// ============================================================================
 //  Class AsyncTsTestRetry.
 // ============================================================================
 AsyncTsTestRetry::AsyncTsTestRetry(

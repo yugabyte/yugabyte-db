@@ -4477,9 +4477,13 @@ void TabletServiceAdminImpl::GetUniverseKeyUsage(
     return;
   }
   auto se = ScopeExit([this] { collecting_universe_key_usage_ = false; });
-  // A file linked, renamed or copied in during the walk may not be seen by it.
-  auto& relocations = server_->fs_manager()->file_relocation_tracker();
-  const auto relocations_before = relocations.GetCounts();
+  // The master asks for the relocations since these counts once every tserver has walked.
+  const auto relocations_before =
+      server_->fs_manager()->file_relocation_tracker().GetCounts();
+  auto& relocations_before_pb = *resp->mutable_file_relocations_before();
+  relocations_before_pb.set_started(relocations_before.started);
+  relocations_before_pb.set_in_progress(relocations_before.in_progress);
+  resp->set_instance_seqno(server_->instance_pb().instance_seqno());
   // Without a universe key manager, no file can be encrypted.
   auto* universe_key_manager = server_->GetUniverseKeyManager();
   if (universe_key_manager) {
@@ -4515,12 +4519,27 @@ void TabletServiceAdminImpl::GetUniverseKeyUsage(
     *resp->add_keys() = std::move(entry);
   }
   resp->set_unreadable_files(report->unreadable_files);
-  resp->set_file_relocations(relocations.RelocationsSince(relocations_before));
   if (universe_key_manager) {
     for (const auto& key_id : universe_key_manager->StopRecordingKeysForNewFiles()) {
       resp->add_universe_key_ids_for_new_files(key_id);
     }
   }
+  context.RespondSuccess();
+}
+
+void TabletServiceAdminImpl::GetFileRelocationsSince(
+    const GetFileRelocationsSinceRequestPB* req, GetFileRelocationsSinceResponsePB* resp,
+    rpc::RpcContext context) {
+  if (req->instance_seqno() != server_->instance_pb().instance_seqno()) {
+    SetupErrorAndRespond(
+        resp->mutable_error(),
+        STATUS(IllegalState, "Restarted since its universe key usage was collected"), &context);
+    return;
+  }
+  resp->set_file_relocations(server_->fs_manager()->file_relocation_tracker().RelocationsSince({
+      .started = req->since().started(),
+      .in_progress = req->since().in_progress(),
+  }));
   context.RespondSuccess();
 }
 

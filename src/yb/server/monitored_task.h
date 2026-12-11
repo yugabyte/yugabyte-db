@@ -96,6 +96,7 @@ YB_DEFINE_ENUM(MonitoredTaskType,
   (kUpdateTransactionTablesVersion)
   (kApplyXClusterGuardedInfoIfNewer)
   (kGetUniverseKeyUsage)
+  (kGetFileRelocationsSince)
   (kAddTableToXClusterTarget)
   (kMarkTableAsRunning)
   (kAddTableToXClusterSource)

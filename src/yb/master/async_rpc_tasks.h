@@ -897,4 +897,37 @@ class AsyncGetUniverseKeyUsage : public RetrySpecificTSRpcTask {
   tserver::GetUniverseKeyUsageResponsePB resp_;
 };
 
+// Asks one TServer how many file relocations it ran since the counts it reported with its universe
+// key usage.
+class AsyncGetFileRelocationsSince : public RetrySpecificTSRpcTask {
+ public:
+  AsyncGetFileRelocationsSince(
+      Master* master, ThreadPool* callback_pool, const TabletServerId& ts_uuid, MonoTime deadline,
+      tserver::GetFileRelocationsSinceRequestPB req, StdStatusCallback callback);
+
+  server::MonitoredTaskType type() const override {
+    return server::MonitoredTaskType::kGetFileRelocationsSince;
+  }
+
+  std::string type_name() const override { return "Get File Relocations Since"; }
+
+  std::string description() const override;
+
+  // Valid once the task has finished with an OK status.
+  const tserver::GetFileRelocationsSinceResponsePB& response() const { return resp_; }
+
+ private:
+  TabletId tablet_id() const override { return {}; }
+
+  MonoTime ComputeDeadline() const override { return deadline_; }
+
+  void HandleResponse(int attempt) override;
+  bool SendRequest(int attempt) override;
+  void Finished(const Status& status) override;
+
+  const tserver::GetFileRelocationsSinceRequestPB req_;
+  StdStatusCallback callback_;
+  tserver::GetFileRelocationsSinceResponsePB resp_;
+};
+
 } // namespace yb::master

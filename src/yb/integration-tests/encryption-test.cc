@@ -37,7 +37,11 @@
 
 #include "yb/master/encryption_manager.h"
 
+#include "yb/tablet/metadata.pb.h"
+
 #include "yb/tools/yb-admin_client.h"
+
+#include "yb/tserver/tserver_service.pb.h"
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/curl_util.h"
@@ -823,7 +827,7 @@ TEST_F_EX(EncryptionTest, KeyUsageReportsRemoteBootstrap, EncryptionKeyRetiremen
     LOG(INFO) << "Universe key usage: " << resp.ShortDebugString();
     for (const auto& blocker : resp.blockers()) {
       if (blocker.tserver_uuid() == new_ts->uuid() &&
-          blocker.reason().find("moved files while they were read") != std::string::npos) {
+          blocker.reason().find("moved files while universe key usage") != std::string::npos) {
         return true;
       }
     }
@@ -831,6 +835,42 @@ TEST_F_EX(EncryptionTest, KeyUsageReportsRemoteBootstrap, EncryptionKeyRetiremen
   }, 60s, "Wait for the new tablet server's remote bootstrap to be a blocker"));
   ASSERT_OK(
       external_mini_cluster()->SetFlag(new_ts, "TEST_pause_before_remote_bootstrap", "false"));
+}
+
+// A remote bootstrap can copy files to a tablet server after its walk, from a source that drops its
+// copy before its own walk, so neither walk sees them. Relocations are counted until every walk has
+// finished, so a remote bootstrap after all the walks still makes removal refuse.
+TEST_F_EX(EncryptionTest, RemoveRefusesRemoteBootstrapAfterWalk, EncryptionKeyRetirementTest) {
+  WriteWorkload(0, kNumKeys);
+  ASSERT_OK(external_mini_cluster()->SetFlagOnMasters("enable_load_balancing", "false"));
+  ASSERT_OK(external_mini_cluster()->AddTabletServer());
+  ASSERT_OK(external_mini_cluster()->WaitForTabletServerCount(num_tablet_servers() + 1, 30s));
+  auto* new_ts = external_mini_cluster()->tablet_server(num_tablet_servers());
+
+  constexpr auto kPauseFlag = "TEST_pause_after_collecting_universe_key_usage";
+  auto* leader = external_mini_cluster()->GetLeaderMaster();
+  LogWaiter paused(leader, Format("Pausing due to flag $0", kPauseFlag));
+  ASSERT_OK(external_mini_cluster()->SetFlag(leader, kPauseFlag, "true"));
+  auto remove = std::async(std::launch::async, [this] {
+    return yb_admin_client_->RemoveUniverseKeys({current_key_id_});
+  });
+  ASSERT_OK(paused.WaitFor(30s));
+  // Every tablet server has walked, the new one with no tablets yet.
+  ASSERT_OK(external_mini_cluster()->SetFlagOnMasters("enable_load_balancing", "true"));
+  ASSERT_OK(LoggedWaitFor([&]() -> Result<bool> {
+    for (const auto& tablet : VERIFY_RESULT(external_mini_cluster()->GetTablets(new_ts))) {
+      if (tablet.state() == tablet::RUNNING) {
+        return true;
+      }
+    }
+    return false;
+  }, 60s, "Wait for a tablet to be remote bootstrapped to the new tablet server"));
+  ASSERT_OK(external_mini_cluster()->SetFlag(leader, kPauseFlag, "false"));
+  auto result = remove.get();
+  ASSERT_NOK(result);
+  ASSERT_STR_CONTAINS(result.ToString(), new_ts->uuid());
+  ASSERT_STR_CONTAINS(
+      result.ToString(), "operations moved files while universe key usage was collected");
 }
 
 // Each tserver reports the key it encrypts new files with, even before it has written any file

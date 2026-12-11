@@ -429,6 +429,10 @@ class TabletServiceAdminImpl : public TabletServerAdminServiceIf {
       const GetUniverseKeyUsageRequestPB* req, GetUniverseKeyUsageResponsePB* resp,
       rpc::RpcContext context) override;
 
+  void GetFileRelocationsSince(
+      const GetFileRelocationsSinceRequestPB* req, GetFileRelocationsSinceResponsePB* resp,
+      rpc::RpcContext context) override;
+
   void GetPgSocketDir(
       const GetPgSocketDirRequestPB* req, GetPgSocketDirResponsePB* resp,
       rpc::RpcContext context) override;

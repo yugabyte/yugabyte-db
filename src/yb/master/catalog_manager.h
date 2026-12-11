@@ -125,6 +125,10 @@ enum RaftGroupStatePB : int;
 
 }  // namespace tablet
 
+namespace tserver {
+class GetFileRelocationsSinceRequestPB;
+}  // namespace tserver
+
 namespace cdc {
 class CDCServiceProxy;
 class CDCStateTable;
@@ -158,6 +162,11 @@ using PlacementId = std::string;
 using TabletToTabletServerMap = std::unordered_map<TabletId, TabletServerId>;
 
 using TableToTabletInfos = std::unordered_map<TableId, std::vector<TabletInfoPtr>>;
+
+// A tablet server and the request asking for its file relocations since its universe key usage
+// walk started.
+using FileRelocationsSinceRequest =
+    std::pair<TabletServerId, tserver::GetFileRelocationsSinceRequestPB>;
 
 YB_DEFINE_ENUM(CDCSDKStreamCreationState,
     // Stream has been initialized but no in-memory data structures or sys-catalog have been
@@ -3560,9 +3569,18 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   Result<TSDescriptorVector> UniverseKeyUsageServers(GetUniverseKeyUsageResponsePB* usage);
 
   // Asks servers for the universe keys their files need, fills usage->keys from their reports and
-  // adds a blocker for each server whose report is missing or incomplete, then calls done.
+  // adds a blocker for each server whose report is missing or incomplete. Once every server has
+  // reported, checks their file relocations since, then calls done.
   void CollectUniverseKeyUsage(
       const TSDescriptorVector& servers, CoarseTimePoint deadline,
+      GetUniverseKeyUsageResponsePB* usage, std::function<void()> done);
+
+  // Asks each tablet server in requests how many file relocations it ran since its walk started,
+  // adds a blocker to usage for each that ran any or could not answer, then calls done. Asked only
+  // once every walk has finished, so that a remote bootstrap that copies files to a tablet server
+  // after its walk, from a source that drops its copy before its own walk, is still counted.
+  void CheckFileRelocationsSinceUsage(
+      std::vector<FileRelocationsSinceRequest> requests, CoarseTimePoint deadline,
       GetUniverseKeyUsageResponsePB* usage, std::function<void()> done);
 
   // Checks that leadership has not changed, adds a blocker for each tablet server that was not in
