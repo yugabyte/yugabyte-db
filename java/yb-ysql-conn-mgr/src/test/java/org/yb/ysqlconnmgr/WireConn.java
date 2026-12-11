@@ -289,6 +289,11 @@ public class WireConn implements AutoCloseable {
         if (msg.type != PgWireProtocol.BE_ERROR_RESPONSE) {
           fail("Expected startup to be rejected with an ErrorResponse, got " + msg);
         }
+        // Odyssey returns the control backend to its pool before closing the client, so
+        // waiting for the close keeps the next connection from spawning another backend.
+        if (!conn.awaitClose(socketTimeoutMs)) {
+          fail("Server did not close the connection after rejecting startup");
+        }
         return ErrorResponse.parse(msg.body);
       } finally {
         conn.closeAbruptly();
