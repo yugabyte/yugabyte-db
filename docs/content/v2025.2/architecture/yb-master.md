@@ -16,7 +16,7 @@ The YB-Master service keeps the system metadata and records, such as tables and 
 
 The YB-Master service is also responsible for coordinating background operations, such as cluster balancing or initiating replication of under-replicated data, as well as performing a variety of administrative operations such as creating, altering, and dropping tables.
 
-The YB-Master is [highly available](#high-availability), as it forms a Raft group with its peers, and it is not in the critical path of I/O against user tables.
+The YB-Master is [highly available](#high-availability), as it forms a Raft group with its peers.
 
 ![master_overview](/images/architecture/master_overview.png)
 

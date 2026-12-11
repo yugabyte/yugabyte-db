@@ -13,6 +13,7 @@
 
 #include "yb/docdb/ql_rocksdb_storage.h"
 
+#include <optional>
 #include <utility>
 
 #include "yb/common/ql_protocol.messages.h"
@@ -22,6 +23,7 @@
 #include "yb/dockv/partition.h"
 #include "yb/dockv/primitive_value_util.h"
 
+#include "yb/docdb/doc_pgsql_scanspec.h"
 #include "yb/docdb/doc_read_context.h"
 #include "yb/docdb/doc_rowwise_iterator.h"
 #include "yb/docdb/doc_ql_scanspec.h"
@@ -242,6 +244,11 @@ Status QLRocksDBStorage::GetIterator(
   SCHECK(!request.has_where_expr(),
          InternalError,
          "WHERE clause is not yet supported in docdb::pgsql");
+  std::optional<HashKeyOptions> hash_key_options;
+  if (request.has_encoded_hash_keys()) {
+    hash_key_options = VERIFY_RESULT(HashKeyOptions::Decode(
+        request.encoded_hash_keys(), schema, request.is_forward_scan()));
+  }
   RETURN_NOT_OK(doc_iter->Init(
       DocPgsqlScanSpec(
           schema,
@@ -258,7 +265,8 @@ Status QLRocksDBStorage::GetIterator(
           request.is_forward_scan(),
           lower_doc_key,
           upper_doc_key,
-          request.prefix_length()),
+          request.prefix_length(),
+          hash_key_options ? &*hash_key_options : nullptr),
       skip_seek));
 
   *iter = std::move(doc_iter);

@@ -50,6 +50,8 @@
 #include "yb/common/hybrid_time.h"
 #include "yb/dockv/partition.h"
 
+#include "yb/fs/fs_manager.h"
+
 #include "yb/gutil/algorithm.h"
 
 #include "yb/integration-tests/mini_cluster.h"
@@ -58,6 +60,8 @@
 #include "yb/master/master.h"
 #include "yb/master/mini_master.h"
 
+#include "yb/util/env.h"
+#include "yb/util/flags.h"
 #include "yb/util/logging.h"
 #include "yb/util/memory/arena_fwd.h"
 #include "yb/util/status.h"
@@ -67,6 +71,8 @@
 #include "yb/util/uuid.h"
 
 using std::vector;
+
+DECLARE_bool(TEST_enable_remote_bootstrap);
 
 namespace yb {
 namespace master {
@@ -262,6 +268,25 @@ TEST_F(MasterReplicationTest, TestCycleThroughAllMasters) {
   EXPECT_OK(builder.Build());
 
   ASSERT_OK(ThreadJoiner(start_thread.get()).Join());
+}
+
+// A follower master going into shell mode must succeed and delete its on-disk state.
+TEST_F(MasterReplicationTest, GoIntoShellMode) {
+  DontVerifyClusterBeforeNextTearDown();
+  // The master stays in the Raft config, so without this the leader remote bootstraps it right
+  // after it goes into shell mode, and that bootstrap retries the leader forever on teardown.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_remote_bootstrap) = false;
+  const auto leader_idx = cluster_->LeaderMasterIdx();
+  ASSERT_GE(leader_idx, 0);
+  auto* mini_master = cluster_->mini_master((leader_idx + 1) % num_masters_);
+  auto* master = mini_master->master();
+  const auto instance_path = master->fs_manager()->GetInstanceMetadataPath(
+      *master->fs_manager()->GetFsRootDirs().begin());
+  ASSERT_TRUE(Env::Default()->FileExists(instance_path));
+
+  ASSERT_OK(master->GoIntoShellMode());
+  ASSERT_TRUE(master->IsShellMode());
+  ASSERT_FALSE(Env::Default()->FileExists(instance_path));
 }
 
 }  // namespace master

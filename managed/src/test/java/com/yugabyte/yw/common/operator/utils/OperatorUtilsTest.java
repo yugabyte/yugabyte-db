@@ -23,6 +23,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yugabyte.yw.cloud.PublicCloudConstants;
+import com.yugabyte.yw.commissioner.Common.CloudType;
+import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.BeanValidator;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.KubernetesManagerFactory;
@@ -34,6 +36,7 @@ import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.export.TelemetryConfig;
+import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.common.kms.util.AwsEARServiceUtil.AwsKmsAuthConfigField;
 import com.yugabyte.yw.common.kms.util.AzuEARServiceUtil.AzuKmsAuthConfigField;
 import com.yugabyte.yw.common.kms.util.CiphertrustEARServiceUtil.CipherTrustKmsAuthConfigField;
@@ -47,16 +50,25 @@ import com.yugabyte.yw.common.services.YBClientService;
 import com.yugabyte.yw.forms.BackupRequestParams;
 import com.yugabyte.yw.forms.BackupTableParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntentOverrides;
+import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Backup;
 import com.yugabyte.yw.models.Backup.BackupState;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.KmsConfig;
+import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Release;
 import com.yugabyte.yw.models.ReleaseArtifact;
 import com.yugabyte.yw.models.Schedule;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.configs.CustomerConfig;
+import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.MetricCollectionLevel;
+import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.TimeUnit;
 import com.yugabyte.yw.models.helpers.exporters.audit.AuditLogConfig;
@@ -117,6 +129,7 @@ import io.yugabyte.operator.v1alpha1.kmsconfigspec.oci.PrivateKeySecret;
 import io.yugabyte.operator.v1alpha1.kmsconfigspec.vault.AppRole;
 import io.yugabyte.operator.v1alpha1.kmsconfigspec.vault.TokenSecret;
 import io.yugabyte.operator.v1alpha1.kmsconfigspec.vault.approle.SecretIdSecret;
+import io.yugabyte.operator.v1alpha1.ybuniversespec.ReadReplica;
 import io.yugabyte.operator.v1alpha1.ybuniversespec.Telemetry;
 import io.yugabyte.operator.v1alpha1.ybuniversespec.telemetry.Metrics;
 import java.nio.charset.StandardCharsets;
@@ -2692,5 +2705,195 @@ public class OperatorUtilsTest extends FakeDBApplication {
     // createBackupScheduleCr wraps anything it catches, so the guard message lands on the cause.
     assertNotNull(ex.getCause());
     assertTrue(ex.getCause().getMessage().contains("has no Kubernetes resource details"));
+  }
+
+  /*--- checkIfDeviceInfoChanged for the read replica ---*/
+
+  private static void setTserverAZVolumeSize(UserIntent userIntent, UUID azUUID, int volumeSize) {
+    DeviceInfo azDeviceInfo = new DeviceInfo();
+    azDeviceInfo.volumeSize = volumeSize;
+    UserIntentOverrides overrides = new UserIntentOverrides();
+    overrides.updateAZOverride(
+        azUUID,
+        azO -> azO.updatePerProcess(ServerType.TSERVER, p -> p.setDeviceInfo(azDeviceInfo)));
+    userIntent.setUserIntentOverrides(overrides);
+  }
+
+  private static Cluster readReplicaWithAZVolume(Provider provider, UUID azUUID, int volumeSize) {
+    UserIntent userIntent = new UserIntent();
+    userIntent.provider = provider.getUuid().toString();
+    userIntent.providerType = CloudType.kubernetes;
+    userIntent.deviceInfo = new DeviceInfo();
+    userIntent.deviceInfo.volumeSize = 50;
+    userIntent.deviceInfo.numVolumes = 1;
+    setTserverAZVolumeSize(userIntent, azUUID, volumeSize);
+    Cluster cluster = new Cluster(ClusterType.ASYNC, userIntent);
+    cluster.placementInfo = ModelFactory.constructPlacementInfoObject(Map.of(azUUID, 1));
+    return cluster;
+  }
+
+  private static YBUniverse ybUniverseWithReadReplicaPerAZ(
+      Provider provider, String azCode, long volumeSize) {
+    YBUniverse ybUniverse = ModelFactory.createYbUniverse("rr-volume", provider);
+    io.yugabyte.operator.v1alpha1.ybuniversespec.readreplica.tservervolume.PerAZ azVolume =
+        new io.yugabyte.operator.v1alpha1.ybuniversespec.readreplica.tservervolume.PerAZ();
+    azVolume.setVolumeSize(volumeSize);
+    io.yugabyte.operator.v1alpha1.ybuniversespec.readreplica.TserverVolume rrVolume =
+        new io.yugabyte.operator.v1alpha1.ybuniversespec.readreplica.TserverVolume();
+    rrVolume.setVolumeSize(50L);
+    rrVolume.setNumVolumes(1L);
+    rrVolume.setPerAZ(Map.of(azCode, azVolume));
+    ReadReplica readReplica = new ReadReplica();
+    readReplica.setNumNodes(1L);
+    readReplica.setReplicationFactor(1L);
+    readReplica.setTserverVolume(rrVolume);
+    ybUniverse.getSpec().setReadReplica(readReplica);
+    return ybUniverse;
+  }
+
+  private static void usePrimaryTserverVolumeWithoutPerAZ(YBUniverse ybUniverse) {
+    io.yugabyte.operator.v1alpha1.ybuniversespec.TserverVolume tserverVolume =
+        new io.yugabyte.operator.v1alpha1.ybuniversespec.TserverVolume();
+    tserverVolume.setVolumeSize(50L);
+    ybUniverse.getSpec().setDeviceInfo(null);
+    ybUniverse.getSpec().setTserverVolume(tserverVolume);
+  }
+
+  @Test
+  public void testReadReplicaPerAZVolumeChangeDetectedWithPrimaryTserverVolume() {
+    Provider provider = ModelFactory.kubernetesProvider(testCustomer);
+    Region region = Region.create(provider, "region-1", "Region 1", "default-image");
+    AvailabilityZone az = AvailabilityZone.createOrThrow(region, "az-1", "AZ 1", "subnet-1");
+    YBUniverse ybUniverse = ybUniverseWithReadReplicaPerAZ(provider, az.getCode(), 80L);
+    usePrimaryTserverVolumeWithoutPerAZ(ybUniverse);
+    Cluster readReplica = readReplicaWithAZVolume(provider, az.getUuid(), 60);
+    UserIntent incoming = readReplica.userIntent.clone();
+    setTserverAZVolumeSize(incoming, az.getUuid(), 80);
+
+    assertTrue(operatorUtils.checkIfDeviceInfoChanged(readReplica, incoming, ybUniverse));
+  }
+
+  @Test
+  public void testReadReplicaPerAZVolumeChangeDetectedWithLegacyPrimaryDeviceInfo() {
+    Provider provider = ModelFactory.kubernetesProvider(testCustomer);
+    Region region = Region.create(provider, "region-1", "Region 1", "default-image");
+    AvailabilityZone az = AvailabilityZone.createOrThrow(region, "az-1", "AZ 1", "subnet-1");
+    // createYbUniverse gives the primary the legacy spec.deviceInfo.
+    YBUniverse ybUniverse = ybUniverseWithReadReplicaPerAZ(provider, az.getCode(), 80L);
+    Cluster readReplica = readReplicaWithAZVolume(provider, az.getUuid(), 60);
+    UserIntent incoming = readReplica.userIntent.clone();
+    setTserverAZVolumeSize(incoming, az.getUuid(), 80);
+
+    assertTrue(operatorUtils.checkIfDeviceInfoChanged(readReplica, incoming, ybUniverse));
+  }
+
+  @Test
+  public void testReadReplicaPerAZVolumeUnchangedNotDetected() {
+    Provider provider = ModelFactory.kubernetesProvider(testCustomer);
+    Region region = Region.create(provider, "region-1", "Region 1", "default-image");
+    AvailabilityZone az = AvailabilityZone.createOrThrow(region, "az-1", "AZ 1", "subnet-1");
+    YBUniverse ybUniverse = ybUniverseWithReadReplicaPerAZ(provider, az.getCode(), 60L);
+    usePrimaryTserverVolumeWithoutPerAZ(ybUniverse);
+    Cluster readReplica = readReplicaWithAZVolume(provider, az.getUuid(), 60);
+
+    assertFalse(
+        operatorUtils.checkIfDeviceInfoChanged(
+            readReplica, readReplica.userIntent.clone(), ybUniverse));
+  }
+
+  /*--- per-AZ gflags: import round trip ---*/
+
+  // Puts the primary cluster's nodes in az1 and az2, with a per-AZ tserver gflag on az1 and on an
+  // AZ that has since been deleted.
+  private Universe universeWithPerAZGFlags(AvailabilityZone az1, AvailabilityZone az2) {
+    ModelFactory.addNodesToUniverse(testUniverse.getUniverseUUID(), 2);
+    return Universe.saveDetails(
+        testUniverse.getUniverseUUID(),
+        u -> {
+          UniverseDefinitionTaskParams details = u.getUniverseDetails();
+          details.getPrimaryCluster().userIntent.provider = az1.getProvider().getUuid().toString();
+          int i = 0;
+          for (NodeDetails node : details.nodeDetailsSet) {
+            if (!node.isInPlacement(details.getPrimaryCluster().uuid)) {
+              continue;
+            }
+            AvailabilityZone az = i++ % 2 == 0 ? az1 : az2;
+            node.azUuid = az.getUuid();
+            node.cloudInfo.az = az.getCode();
+          }
+          SpecificGFlags gflags =
+              SpecificGFlags.construct(
+                  new HashMap<>(), new HashMap<>(Map.of("ysql_enable_packed_row", "true")));
+          SpecificGFlags.PerProcessFlags az1Flags = new SpecificGFlags.PerProcessFlags();
+          az1Flags.value.put(
+              ServerType.TSERVER, new HashMap<>(Map.of("log_min_seconds_to_retain", "1000")));
+          gflags.getPerAZ().put(az1.getUuid(), az1Flags);
+          SpecificGFlags.PerProcessFlags deletedAzFlags = new SpecificGFlags.PerProcessFlags();
+          deletedAzFlags.value.put(ServerType.TSERVER, new HashMap<>(Map.of("v", "2")));
+          gflags.getPerAZ().put(UUID.randomUUID(), deletedAzFlags);
+          details.getPrimaryCluster().userIntent.specificGFlags = gflags;
+          u.setUniverseDetails(details);
+        },
+        false);
+  }
+
+  private YBUniverse ybUniverseWithEmptySpec() {
+    YBUniverse ybUniverse = new YBUniverse();
+    ybUniverse.setMetadata(
+        new ObjectMetaBuilder().withName("operator-universe").withNamespace("test-ns").build());
+    ybUniverse.setSpec(new YBUniverseSpec());
+    return ybUniverse;
+  }
+
+  @Test
+  public void testImportedPerAZGFlagsMatchUniverse() {
+    Provider provider = ModelFactory.kubernetesProvider(testCustomer);
+    Region region = Region.create(provider, "region-1", "Region 1", "default-image");
+    AvailabilityZone az1 = AvailabilityZone.createOrThrow(region, "az-1", "AZ 1", "subnet-1");
+    AvailabilityZone az2 = AvailabilityZone.createOrThrow(region, "az-2", "AZ 2", "subnet-2");
+    Universe universe = universeWithPerAZGFlags(az1, az2);
+    YBUniverse ybUniverse = ybUniverseWithEmptySpec();
+
+    new UniverseImporter(mockYbcManager).setGflagsSpecFromUniverse(ybUniverse.getSpec(), universe);
+
+    assertEquals(Set.of("az-1"), ybUniverse.getSpec().getGFlags().getPerAZ().keySet());
+    SpecificGFlags fromSpec = operatorUtils.getGFlagsFromSpec(ybUniverse, provider);
+    assertEquals(
+        "1000",
+        fromSpec.getGFlags(az1.getUuid(), ServerType.TSERVER).get("log_min_seconds_to_retain"));
+    // A difference here makes the operator's first sync after the import run a gflags upgrade.
+    assertFalse(
+        operatorUtils.checkIfGFlagsChanged(
+            universe,
+            universe.getUniverseDetails().getPrimaryCluster().userIntent.specificGFlags,
+            fromSpec));
+  }
+
+  @Test
+  public void testPerAZGFlagsKeyedByAzUuidAreIgnored() {
+    Provider provider = ModelFactory.kubernetesProvider(testCustomer);
+    Region region = Region.create(provider, "region-1", "Region 1", "default-image");
+    AvailabilityZone az1 = AvailabilityZone.createOrThrow(region, "az-1", "AZ 1", "subnet-1");
+    AvailabilityZone az2 = AvailabilityZone.createOrThrow(region, "az-2", "AZ 2", "subnet-2");
+    Universe universe = universeWithPerAZGFlags(az1, az2);
+    YBUniverse ybUniverse = ybUniverseWithEmptySpec();
+    new UniverseImporter(mockYbcManager).setGflagsSpecFromUniverse(ybUniverse.getSpec(), universe);
+    // Older imports keyed perAZ by AZ UUID; the operator reads only AZ codes.
+    ybUniverse
+        .getSpec()
+        .getGFlags()
+        .setPerAZ(
+            Map.of(
+                az1.getUuid().toString(),
+                ybUniverse.getSpec().getGFlags().getPerAZ().get(az1.getCode())));
+
+    SpecificGFlags fromSpec = operatorUtils.getGFlagsFromSpec(ybUniverse, provider);
+
+    assertTrue(fromSpec.getPerAZ().isEmpty());
+    assertTrue(
+        operatorUtils.checkIfGFlagsChanged(
+            universe,
+            universe.getUniverseDetails().getPrimaryCluster().userIntent.specificGFlags,
+            fromSpec));
   }
 }

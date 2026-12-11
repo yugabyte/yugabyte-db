@@ -11,6 +11,7 @@
 package com.yugabyte.yw.forms;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import io.swagger.annotations.ApiModelProperty;
 
@@ -24,6 +25,9 @@ public class UniverseConfigureTaskParams extends UniverseDefinitionTaskParams {
 
   @Deprecated @ApiModelProperty public Boolean regionsChanged;
 
+  // Set only by the v2 handler. v1 requests always take the default-region path, so the field is
+  // not read from request JSON.
+  @JsonProperty(access = JsonProperty.Access.READ_ONLY)
   public boolean newUI;
 
   public enum ClusterOperationType {

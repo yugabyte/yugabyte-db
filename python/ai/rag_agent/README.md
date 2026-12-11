@@ -53,6 +53,41 @@ export AWS_REGION=us-east-2
 export AWS_S3_BUCKET_NAME=
 ```
 
+`EMBED_CONCURRENCY` (default 1, max 32) sets how many embedding calls KB ingestion runs at once
+for Bedrock models that take one text per call, such as Titan. OpenAI and Bedrock Cohere
+already send a batch per call and ignore it, and prompt and column embedding never read it. Every worker in an AWS account shares one Bedrock
+requests-per-minute quota (2,000/min for Titan Text Embeddings v1), so 2-4 is the useful range.
+
+#### PDF conversion (`ENABLE_FINETUNING=true`)
+
+Docling runs in a child process (`pdf_processing/docling_supervisor.py`). The worker kills it
+when the memory in use passes a budget, and fails that one document with the
+reason in `pipeline_details.last_error_message`, instead of the container being OOMKilled. The
+budget has to be under the container limit: on cgroup v2 Kubernetes sets `memory.oom.group`, so
+an OOM kill takes the worker as well. The child keeps the models loaded between documents, and
+is replaced before a document only when the memory in use, plus what the document's largest
+range of pages is expected to add, would pass the budget. Every setting below has a default;
+the budget left unset is a share of the container's memory limit.
+
+| Variable | Default | |
+|---|---|---|
+| `DOCLING_MAX_MEMORY_BYTES` | 90% of the memory limit | Memory in use, over which the child is killed: the cgroup's `anon` + `shmem`, or outside a container the worker's and child's. Not RSS, which also counts mapped libraries the kernel reclaims. 0 turns the check off |
+| `DOCLING_SECONDS_PER_PAGE` | 120 | Time each range of pages may take, per page in it; over it the child is killed. Opening the PDF gets 600 s |
+| `DOCLING_CONVERSION_TIMEOUT_SECONDS` | 0 (none) | Whole document. A 1,000-page scan takes about 3 hours on 3 CPUs |
+| `DOCLING_PAGE_RANGES` | false | Convert large or scanned PDFs in ranges of pages, which bounds memory. Off, every PDF is one Docling call, and one that needs more than `DOCLING_MAX_MEMORY_BYTES` fails. The three settings below apply only when it is on |
+| `DOCLING_SINGLE_PASS_MAX_PAGES` | 100 | Up to this many pages, and images within `DOCLING_RANGE_MAX_IMAGE_MB`, one Docling call. Other PDFs go in ranges, which bounds memory but splits a paragraph that crosses a range boundary |
+| `DOCLING_PAGE_RANGE_SIZE` | 25 | Most pages in a range |
+| `DOCLING_RANGE_MAX_IMAGE_MB` | 400 | Most a range's images may decode to; a scanned page costs its image's decoded size (a 300 dpi A4 colour scan is ~26 MB). 0 sizes ranges by page count only |
+| `DOCLING_QUEUE_MAX_SIZE` | Docling's own (100) | Pages buffered between Docling's stages |
+| `PDF_MAX_PAGES` | 2000 | |
+| `PDF_MAX_PAGE_MEGAPIXELS` | 150 | One page rendered for OCR (A4 is ~4.5) |
+| `PDF_MAX_IMAGE_MEGAPIXELS` | 300 | One embedded image, decoded |
+| `PDF_LIMITS_ENFORCE` | false | false logs `PDF over limit, not enforced` and converts the file; true rejects it |
+| `DOCLING_ISOLATION` | true | false converts in the worker, with no budget or timeout |
+
+The child also gets `MALLOC_ARENA_MAX=2` unless it is already set, and `DOCLING_NUM_THREADS` and
+`OMP_NUM_THREADS` set to the container's CPU limit unless either of those is already set.
+
 ### 3. Run the Server
 
 ```bash

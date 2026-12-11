@@ -166,78 +166,108 @@ yb_frontend_error_is_role_does_not_exist(od_client_t *client)
 	return strcmp(error.code, KIWI_INVALID_AUTHORIZATION_SPECIFICATION) == 0;
 }
 
-/*
- * Startup parameters starting with YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX 
- * name as prefix are reserved to be used by conn mgr. External clients are
- * not allowed to supply them because Postgres uses them to decide whether 
- * authentication metadata came from a trusted connection manager.
- */
-static inline bool
-yb_is_conn_mgr_reserved_startup_parameter(const char *name)
+static void reject_unsupported_proto_version(od_client_t *client)
 {
-	/*
-	 * YB: The legacy guc names as well as reserved prefix names can't
-	 * be set by external clients.
-	 */
-	return strncasecmp(name, YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX,
-			   sizeof(YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX) - 1) == 0 ||
-		   strcasecmp(name, "yb_is_client_ysqlconnmgr") == 0 ||
-		   strcasecmp(name, "yb_use_tserver_key_auth") == 0;
+	od_frontend_fatal(
+		client, KIWI_FEATURE_NOT_SUPPORTED,
+		"unsupported frontend protocol %u.%u: server supports %u.0 to %u.%u",
+		PG_PROTOCOL_MAJOR(client->startup.proto_version),
+		PG_PROTOCOL_MINOR(client->startup.proto_version),
+		PG_PROTOCOL_MAJOR(PG_PROTOCOL_EARLIEST),
+		PG_PROTOCOL_MAJOR(PG_PROTOCOL_LATEST),
+		PG_PROTOCOL_MINOR(PG_PROTOCOL_LATEST));
 }
 
-static inline int
-yb_frontend_validate_startup_parameters(od_client_t *client)
+static inline int yb_is_protocol_option(kiwi_var_t *var)
 {
-	kiwi_vars_t *startup_settings = &client->yb_startup_settings;
+	return strncmp(var->name, "_pq_.", sizeof("_pq_.") - 1) == 0;
+}
 
-	for (int i = 0; i < startup_settings->size; ++i) {
-		kiwi_var_t *startup_parameter = &startup_settings->vars[i];
-		const char *name = startup_parameter->name;
+static int has_unsupported_features(od_client_t *client)
+{
+	kiwi_vars_t *vars = &client->yb_startup_settings;
 
-		if (yb_is_conn_mgr_reserved_startup_parameter(name)) {
-			od_frontend_fatal(client, KIWI_PROTOCOL_VIOLATION,
-					  "startup parameter \"%s\" is reserved for "
-					  "the connection manager",
-					  name);
-			return -1;
-		}
+	for (int i = 0; i < vars->size; i++) {
+		if (yb_is_protocol_option(&vars->vars[i]))
+			return 1;
+	}
+	return 0;
+}
 
-		/*
-		 * YB: The options could also contain startup parameters that are
-		 * reserved for the connection manager. So parse --options string
-		 * and validate the startup parameters.
-		 */
-		if (strcmp(name, "options") == 0) {
-			char *options = malloc(startup_parameter->value_len);
-			kiwi_vars_t option_vars;
+/*
+ * YB: Upstream lists only "_pq_.test_protocol_negotiation" in its reply and
+ * silently drops every other "_pq_." option, so the client treats those as
+ * accepted. Here every "_pq_." option is listed, so none is taken as accepted,
+ * and then dropped so it never reaches the backend, which would answer it with
+ * a NegotiateProtocolVersion of its own. A parameter whose name or value is too
+ * long for KIWI_MAX_NAME_SIZE or KIWI_MAX_VAR_SIZE is discarded on arrival,
+ * like any other startup parameter, so it is neither listed nor forwarded.
+ */
+static int send_negotiate(od_client_t *client)
+{
+	kiwi_vars_t *vars = &client->yb_startup_settings;
 
-			if (options == NULL)
-				return -1;
-			memcpy(options, startup_parameter->value,
-			       startup_parameter->value_len);
-			kiwi_vars_init(&option_vars, false);
-			kiwi_parse_options_and_update_vars(
-				&option_vars, options, startup_parameter->value_len);
-			free(options);
+	/* + 1 so malloc is never called with 0 when there are no options */
+	const char **unsupported =
+		malloc((vars->size + 1) * sizeof(*unsupported));
+	if (unsupported == NULL)
+		return -1;
+	size_t nunsupported = 0;
 
-			for (int j = 0; j < option_vars.size; ++j) {
-				name = option_vars.vars[j].name;
-				if (yb_is_conn_mgr_reserved_startup_parameter(
-					    name)) {
-					od_frontend_fatal(
-						client, KIWI_PROTOCOL_VIOLATION,
-						"startup parameter \"%s\" is "
-						"reserved for the connection "
-						"manager",
-						name);
-					yb_kiwi_vars_free(&option_vars);
-					return -1;
-				}
-			}
-			yb_kiwi_vars_free(&option_vars);
-		}
+	for (int i = 0; i < vars->size; i++) {
+		if (yb_is_protocol_option(&vars->vars[i]))
+			unsupported[nunsupported++] = vars->vars[i].name;
 	}
 
+	machine_msg_t *msg = kiwi_be_write_protocol_negotiation(
+		NULL, PG_PROTOCOL_LATEST, unsupported, nunsupported);
+	free(unsupported);
+	if (msg == NULL)
+		return -1;
+
+	/* the names have been copied into msg */
+	for (int i = 0; i < vars->size;) {
+		kiwi_var_t *var = &vars->vars[i];
+
+		if (yb_is_protocol_option(var))
+			yb_kiwi_vars_remove_if_exists(vars, var->name,
+						      var->name_len);
+		else
+			i++;
+	}
+
+	return od_write(&client->io, &msg);
+}
+
+/*
+ * YB: How a client's StartupMessage is answered:
+ *
+ *   3.0, no "_pq_." options:  no reply here; authentication follows.
+ *   3.1+ or "_pq_." options:  NegotiateProtocolVersion(3.0, the "_pq_." names),
+ *                             then authentication. The client continues at
+ *                             3.0, and the options are not forwarded to the
+ *                             backend.
+ *   any other major version:  FATAL, sent while parsing, before this point.
+ *
+ * Upstream makes this check once, after its startup loop. Here it runs at
+ * both exits of od_frontend_startup, after od_tls_frontend_accept has had the
+ * chance to reject the client (e.g. "SSL is required").
+ */
+static int yb_frontend_negotiate_protocol(od_client_t *client)
+{
+	od_instance_t *instance = client->global->instance;
+
+	if (PG_PROTOCOL_MINOR(client->startup.proto_version) >
+		    PG_PROTOCOL_MINOR(PG_PROTOCOL_LATEST) ||
+	    has_unsupported_features(client)) {
+		int rc = send_negotiate(client);
+		if (rc != 0) {
+			od_error(&instance->logger, "startup", client, NULL,
+				 "negotiation sending failed: %s",
+				 od_io_error(&client->io));
+			return -1;
+		}
+	}
 	return 0;
 }
 
@@ -248,20 +278,22 @@ static int od_frontend_startup(od_client_t *client)
 
 	for (uint32_t startup_attempt = 0;
 	     startup_attempt < MAX_STARTUP_ATTEMPTS; startup_attempt++) {
-		msg = od_read_startup(
-			&client->io,
-			client->config_listen->client_login_timeout);
+		/* YB */
+		msg = od_read_startup(&client->io,
+				      yb_od_client_login_time_left_ms(client));
 		if (msg == NULL)
 			goto error;
 
 		int rc = kiwi_be_read_startup(
-			machine_msg_data(msg), machine_msg_size(msg),
+			machine_msg_data(msg),
+			machine_msg_size(msg) - 1 /* extra 0-terminator */,
 			&client->startup, &client->yb_startup_settings);
 		machine_msg_free(msg);
-		if (rc == -1)
+		if (rc != KIWI_STARTUP_READ_OK) {
+			if (rc == KIWI_STARTUP_INVALID_MAJOR_ERROR)
+				reject_unsupported_proto_version(client);
 			goto error;
-		if (yb_frontend_validate_startup_parameters(client) == -1)
-			goto error;
+		}
 
 		if (!client->startup.unsupported_request)
 			break;
@@ -289,6 +321,8 @@ static int od_frontend_startup(od_client_t *client)
 		goto error;
 
 	if (!client->startup.is_ssl_request) {
+		if (yb_frontend_negotiate_protocol(client) == -1)
+			goto error;
 		rc = od_compression_frontend_setup(
 			client, client->config_listen, &instance->logger);
 		if (rc == -1)
@@ -299,17 +333,23 @@ static int od_frontend_startup(od_client_t *client)
 	/* read startup-cancel message followed after ssl
 	 * negotiation */
 	assert(client->startup.is_ssl_request);
+	/* YB */
 	msg = od_read_startup(&client->io,
-			      client->config_listen->client_login_timeout);
+			      yb_od_client_login_time_left_ms(client));
 	if (msg == NULL)
 		return -1;
-	rc = kiwi_be_read_startup(machine_msg_data(msg), machine_msg_size(msg),
+	rc = kiwi_be_read_startup(machine_msg_data(msg),
+				  machine_msg_size(msg) -
+					  1 /* extra 0-terminator */,
 				  &client->startup,
 				  &client->yb_startup_settings);
 	machine_msg_free(msg);
-	if (rc == -1)
+	if (rc != KIWI_STARTUP_READ_OK) {
+		if (rc == KIWI_STARTUP_INVALID_MAJOR_ERROR)
+			reject_unsupported_proto_version(client);
 		goto error;
-	if (yb_frontend_validate_startup_parameters(client) == -1)
+	}
+	if (yb_frontend_negotiate_protocol(client) == -1)
 		goto error;
 
 	rc = od_compression_frontend_setup(client, client->config_listen,
@@ -389,10 +429,17 @@ od_frontend_attach(od_client_t *client, char *context,
 			return OD_OK;
 		}
 
+		/* YB: Stop client read while backend connects to avoid busy looping epoll */
+		bool yb_restart_read = client->io.io &&
+				       od_io_read_active(&client->io);
+		if (yb_restart_read)
+			od_io_read_stop(&client->io);
+
 		int rc;
 		od_atomic_u32_inc(&router->servers_routing);
 		rc = od_backend_connect(server, context, route_params, client);
 		od_atomic_u32_dec(&router->servers_routing);
+
 		if (rc == -1) {
 			/* In case of 'too many connections' error, retry attach attempt by
 			 * waiting for a idle server connection for pool_timeout ms
@@ -408,8 +455,15 @@ od_frontend_attach(od_client_t *client, char *context,
 						instance->config
 							.server_login_retry);
 				}
+				/* YB: Start client read only after the sleep */
+				if (yb_restart_read)
+					od_io_read_start(&client->io);
 				continue;
 			}
+
+			/* YB */
+			if (yb_restart_read)
+				od_io_read_start(&client->io);
 
 			/* YB: check auth failure status codes to update OID status */
 			if (yb_frontend_error_is_db_does_not_exist(client))
@@ -419,6 +473,10 @@ od_frontend_attach(od_client_t *client, char *context,
 
 			return OD_ESERVER_CONNECT;
 		}
+
+		/* YB */
+		if (yb_restart_read)
+			od_io_read_start(&client->io);
 
 		/* YB: In case we create a new server but the logical client version of
 		 * transactional backend is greater than the client's version then disconnect
@@ -1140,6 +1198,11 @@ static od_frontend_status_t od_frontend_remote_server(od_relay_t *relay,
 		if (!is_deploy)
 			yb_backend_handle_query_ack(server, "yb query ack");
 		break;
+	case YB_KIWI_BE_OBJECT_DROPPED:
+		skip_forward_to_client = true;
+		if (yb_handle_object_dropped_pkt(server, data, size) == -1)
+			return relay->error_read;
+		break;
 #ifndef YB_SUPPORT_FOUND
 	case KIWI_BE_PARSE_COMPLETE:
 		if (route->rule->pool->reserve_prepared_statement) {
@@ -1542,7 +1605,22 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 			rc = kiwi_be_read_describe(data, size, &operator_name,
 						   &operator_name_len, &type);
 			if (rc == -1) {
+#ifndef YB_SUPPORT_FOUND
 				return OD_ECLIENT_READ;
+#else // YB_SUPPORT_FOUND
+				retstatus = yb_frontend_throw_error(
+					relay, client, server, "08P01",
+					"invalid string in message");
+				break;
+#endif // YB_SUPPORT_FOUND
+			}
+			if (type != KIWI_FE_DESCRIBE_PORTAL &&
+			    type != KIWI_FE_DESCRIBE_PREPARED_STATEMENT) {
+				retstatus = yb_frontend_throw_error(
+					relay, client, server, "08P01",
+					"invalid DESCRIBE message subtype %d",
+					(int)(unsigned char)type);
+				break;
 			}
 			if (type == KIWI_FE_DESCRIBE_PORTAL) {
 				break; // skip this, we obly need to rewrite statement
@@ -1747,7 +1825,14 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 			int rc;
 			rc = kiwi_be_read_parse_dest(data, size, &desc);
 			if (rc) {
+#ifndef YB_SUPPORT_FOUND
 				return OD_ECLIENT_READ;
+#else // YB_SUPPORT_FOUND
+				retstatus = yb_frontend_throw_error(
+					relay, client, server, "08P01",
+					"invalid string in message");
+				break;
+#endif // YB_SUPPORT_FOUND
 			}
 
 			/* YB: unnamed prepared statement, separately track */
@@ -1968,7 +2053,14 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 				data, size, &operator_name, &operator_name_len);
 
 			if (rc == -1) {
+#ifndef YB_SUPPORT_FOUND
 				return OD_ECLIENT_READ;
+#else // YB_SUPPORT_FOUND
+				retstatus = yb_frontend_throw_error(
+					relay, client, server, "08P01",
+					"invalid string in message");
+				break;
+#endif // YB_SUPPORT_FOUND
 			}
 
 			/* YB: unnamed prepared statement, check if re-parse needed */
@@ -2176,7 +2268,14 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 			if (od_frontend_parse_close(data, size, &name,
 						    &name_len,
 						    &type) != OK_RESPONSE) {
+#ifndef YB_SUPPORT_FOUND
 				return OD_ESERVER_WRITE;
+#else // YB_SUPPORT_FOUND
+				retstatus = yb_frontend_throw_error(
+					relay, client, server, "08P01",
+					"invalid string in message");
+				break;
+#endif // YB_SUPPORT_FOUND
 			}
 
 			if (type == KIWI_FE_CLOSE_PREPARED_STATEMENT &&
@@ -2356,6 +2455,46 @@ od_frontend_remote_process_server(od_server_t *server, od_client_t *client)
 	return OD_OK;
 }
 
+/*
+ * YB: A client paused after a Sync is read at most until its readahead is
+ * full, so its EOF can sit unread behind the bytes it pipelined. Poll it for
+ * a disconnect instead, about once a second, as Postgres does with
+ * client_connection_check_interval. A half-closed client counts as
+ * disconnected.
+ *
+ * The disconnect is seen before the bytes queued ahead of the FIN are read, so
+ * batches the client pipelined after this Sync are dropped, not run. Postgres
+ * does the same once client_connection_check_interval fires; with its default
+ * of 0 it runs them.
+ *
+ * Poll only once the whole batch is on the server: on exit we flush the rest
+ * after we stop reading the server, which blocks forever if the server is
+ * blocked writing results.
+ */
+#define YB_PAUSED_CLIENT_POLL_MS 1000
+
+static bool yb_paused_client_disconnected(od_client_t *client,
+					  uint64_t *last_poll_ms)
+{
+	od_relay_t *relay = &client->relay;
+
+	if (!yb_is_relay_paused(relay) || machine_iov_pending(relay->iov))
+		return false;
+	if (machine_time_ms() - *last_poll_ms < YB_PAUSED_CLIENT_POLL_MS)
+		return false;
+	*last_poll_ms = machine_time_ms();
+
+	od_io_poll(relay->src);
+	if (machine_connected(relay->src->io))
+		return false;
+	/* Name the cause in the cleanup log instead of a stale errno string. */
+	snprintf(relay->src->yb_error, sizeof(relay->src->yb_error),
+		 "seen by poll while paused after Sync");
+	/* Level-triggered epoll would keep reporting it during the cleanup. */
+	od_io_read_stop(relay->src);
+	return true;
+}
+
 static od_frontend_status_t od_frontend_remote(od_client_t *client)
 {
 	od_route_t *route = client->route;
@@ -2389,6 +2528,8 @@ static od_frontend_status_t od_frontend_remote(od_client_t *client)
 
 	od_server_t *server = NULL;
 	od_instance_t *instance = client->global->instance;
+	/* YB */
+	uint64_t yb_last_poll_ms = 0;
 
 	for (;;) {
 		for (;;) {
@@ -2396,6 +2537,15 @@ static od_frontend_status_t od_frontend_remote(od_client_t *client)
 				/* Odyssey is going to shut down or client conn is dropped
 				* due some idle timeout, we drop the connection  */
 				/* a sort of EAGAIN */
+				status = OD_ECLIENT_READ;
+				break;
+			}
+
+			/* YB */
+			if (yb_paused_client_disconnected(client,
+							  &yb_last_poll_ms)) {
+				od_debug(&instance->logger, "wait sync", client, server,
+					 "client disconnected while paused after Sync");
 				status = OD_ECLIENT_READ;
 				break;
 			}
@@ -2414,7 +2564,11 @@ static od_frontend_status_t od_frontend_remote(od_client_t *client)
 #endif
 #endif
 			/* one minute */
-			if (machine_cond_wait(client->cond, 60000) == 0) {
+			/* YB: Or the disconnect poll interval while paused */
+			if (machine_cond_wait(client->cond,
+					      yb_is_relay_paused(&client->relay) ?
+						      YB_PAUSED_CLIENT_POLL_MS :
+						      60000) == 0) {
 				client->time_last_active = machine_time_us();
 #ifndef YB_SUPPORT_FOUND
 				od_dbg_printf_on_dvl_lvl(
@@ -2980,6 +3134,51 @@ void od_frontend(void *arg)
 		return;
 	}
 
+	/*
+	 * YB: Parse repl options once, into the client, as upstream Odyssey does
+	 * in od_frontend_startup. The router builds the route id from these
+	 * fields, and the control connections copy them.
+	 */
+	if (client->startup.replication.value_len != 0) {
+		if (strcmp(client->startup.replication.value, "database") ==
+		    0) {
+			client->logical_rep = true;
+		} else if (!parse_bool(client->startup.replication.value,
+				       &client->physical_rep)) {
+			char peer[128];
+			od_getpeername(client->io.io, peer, sizeof(peer), 1, 1);
+			od_error(
+				&instance->logger, "startup", client, NULL,
+				"invalid value for parameter \"replication\" for client '%s'",
+				peer);
+			od_frontend_error(
+				client, KIWI_CONNECTION_FAILURE,
+				"invalid value for parameter \"replication\"");
+			od_frontend_close(client);
+			od_atomic_u32_dec(&router->clients_routing);
+			return;
+		}
+	}
+
+	/*
+	 * YB: YugabyteDB does not support physical replication, so reject a
+	 * replication=true client here, before authentication. Routing does not
+	 * tell physical replication pools apart from regular ones (see
+	 * od_route_id_compare), and authentication already routes a control
+	 * connection with the client's replication parameter. Letting the client
+	 * in would make the regular pool of its user and database start physical
+	 * walsender backends, which fail every regular client of that pool.
+	 */
+	if (client->physical_rep) {
+		od_error(&instance->logger, "startup", client, NULL,
+			 "rejecting physical replication connection");
+		od_frontend_error(client, KIWI_FEATURE_NOT_SUPPORTED,
+				  "physical replication is not supported");
+		od_frontend_close(client);
+		od_atomic_u32_dec(&router->clients_routing);
+		return;
+	}
+
 	/* Use client id as backend key for the client.
 	 *
 	 * This key will be used to identify a server by
@@ -3018,26 +3217,17 @@ void od_frontend(void *arg)
 	 * Client hostname GUC is updated by doing DNS lookup on the client ip addr in postgres
 	 * during authentication and parameter status is returned to cache it client struct as
 	 * done for any other startup guc.
+	 * They are reserved parameters, so they are written before the
+	 * YB_YCM_INTERNAL_END marker and not mixed with the client's own settings.
 	 */
 	if (client_ip[0] != '\0' && client_ip[0] != '<') {
-		char client_port[8];
-		od_getpeername(client->io.io, client_port,
-			       sizeof(client_port), 0, 1);
-
-		kiwi_vars_update(&client->yb_startup_settings,
-				 YB_YCM_CLIENT_ADDR,
-				 sizeof(YB_YCM_CLIENT_ADDR),
-				 client_ip,
-				 strlen(client_ip) + 1);
-
-		kiwi_vars_update(&client->yb_startup_settings,
-				 YB_YCM_CLIENT_PORT,
-				 sizeof(YB_YCM_CLIENT_PORT),
-				 client_port,
-				 strlen(client_port) + 1);
+		snprintf(client->yb_ycm_client_addr,
+			 sizeof(client->yb_ycm_client_addr), "%s", client_ip);
+		od_getpeername(client->io.io, client->yb_ycm_client_port,
+			       sizeof(client->yb_ycm_client_port), 0, 1);
 		od_debug(&instance->logger, "startup", client, NULL,
-				 "injected " YB_YCM_CLIENT_ADDR " = %s, " YB_YCM_CLIENT_PORT " = %s",
-				 client_ip, client_port);
+				 "client " YB_YCM_CLIENT_ADDR " = %s, " YB_YCM_CLIENT_PORT " = %s",
+				 client->yb_ycm_client_addr, client->yb_ycm_client_port);
 	}
 
 	/* client authentication */
@@ -3274,6 +3464,8 @@ int yb_execute_on_control_connection(od_client_t *client,
 			client->startup.replication.value,
 			client->startup.replication.value_len);
 	}
+	control_conn_client->physical_rep = client->physical_rep;
+	control_conn_client->logical_rep = client->logical_rep;
 
 	/* set control connection route user and database */
 #ifndef YB_GUC_SUPPORT_VIA_SHMEM
@@ -3436,6 +3628,8 @@ int yb_auth_via_auth_backend(od_client_t *client)
 			client->startup.replication.value,
 			client->startup.replication.value_len);
 	}
+	control_conn_client->physical_rep = client->physical_rep;
+	control_conn_client->logical_rep = client->logical_rep;
 
 	/*
 	 * Set control connection route user and database. The auth-backend is
