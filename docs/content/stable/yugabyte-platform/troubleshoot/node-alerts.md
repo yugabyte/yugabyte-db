@@ -61,20 +61,36 @@ This alert fires when Prometheus is unable to scrape a node for metrics for (by 
 
 1. If the host is running, check the status of the node_exporter process. Prometheus uses the node_exporter service to export metrics, and if the service is down, the node will appear unreachable.
 
-    - Connect to the node and check the status of node_exporter by running the following command:
+    - Connect to the node and check the status of node_exporter.
+
+        On YugabyteDB Anywhere v2026.2.0.0 and later, node_exporter runs as a user-level unit of the `yugabyte` user. Refer to [Node exporter](../../security/enable-encryption-in-transit/#node-exporter).
 
         ```sh
         ps -ef | grep node_exporter
+        sudo -u yugabyte XDG_RUNTIME_DIR=/run/user/$(id -u yugabyte) systemctl --user status node_exporter
+        ```
+
+        On earlier releases, node_exporter runs as a system unit:
+
+        ```sh
         systemctl status node_exporter
         ```
 
-    - Restart node_exporter if needed:
+    - Restart node_exporter if needed.
+
+        User-level unit:
+
+        ```sh
+        sudo -u yugabyte XDG_RUNTIME_DIR=/run/user/$(id -u yugabyte) systemctl --user restart node_exporter
+        ```
+
+        System unit:
 
         ```sh
         sudo systemctl restart node_exporter
         ```
 
-    - Confirm node_exporter access at `http://<node_ip>:9300`.
+    - Confirm access at `http://<node_ip>:9300` when node_exporter serves HTTP. When the universe serves node_exporter over HTTPS, use `https://<node_ip>:9300` and the universe CA. `systemctl status node_exporter` reports no unit after the root-level unit has been removed.
 
 ### DB Node Restart
 

@@ -272,6 +272,10 @@ Finally, when creating universes using the provider, set YB-Master and YB-TServe
 
 ## Install Prometheus Node Exporter
 
+{{<note title="v2026.2.0.0 and later">}}
+The steps below install the root-level node_exporter unit. Fully manual provisioning remains supported, and a universe that uses this unit serves node_exporter over HTTP. On v2026.2.0.0 and later, HTTPS needs the user-level unit. On a node that is already in a universe, move it with [Re-provision nodes of an existing universe](../software-on-prem/#re-provision-nodes-of-an-existing-universe-non-sudo-on-premises), one node at a time, using the v2026.2.0.0 package. The script does not switch the universe to HTTPS by itself. Use the script for new nodes, and don't mix manually provisioned nodes with script-provisioned nodes in one provider. Refer to [Node exporter](../../../security/enable-encryption-in-transit/#node-exporter).
+{{</note>}}
+
 Download the Prometheus Node Exporter, as follows:
 
 ```sh

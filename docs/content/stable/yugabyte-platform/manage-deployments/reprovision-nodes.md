@@ -60,7 +60,7 @@ For a non-privileged universe, or for nodes you [prepared by hand](../../prepare
 
 A node prepared using `node-agent-provision.sh` runs a user-level node agent. When that node belongs to a privileged provider (YugabyteDB Anywhere has passwordless sudo), the UI still shows the action and the API accepts the request. The task then fails its precheck, because YugabyteDB Anywhere provisioning does not manage a user-level node agent. Re-apply OS settings by running `node-agent-provision.sh` on the node.
 
-Reprovisioning leaves the universe on the access model used to create it. It does not move a hand-prepared node onto privileged provisioning, and it does not switch a node to user-level systemd. Moving a hand-prepared universe onto the provisioning script is optional. See [Node provisioning](../../upgrade/prepare-to-upgrade/#node-provisioning).
+Reprovisioning leaves the universe on the access model used to create it. It does not move a hand-prepared node onto privileged provisioning, and it does not move node agent between the system systemd and the `yugabyte` user's systemd. Starting in v2026.2.0.0, it does move `node_exporter` to a user-level unit. See [Node exporter](#node-exporter). Moving a hand-prepared universe onto the provisioning script is optional. See [Node provisioning](../../upgrade/prepare-to-upgrade/#node-provisioning).
 
 This action does not replace [patching the Linux OS](../upgrade-nodes/) or replacing a boot disk. After a boot disk replacement, continue to follow that procedure, which reinstalls YugabyteDB software on the node.
 
@@ -87,6 +87,12 @@ YugabyteDB Anywhere starts a **ProvisionUniverseNodes** task. For each node, it 
 - Starts the processes again, and waits for the server to be ready.
 
 The task is rolling, [abortable, and retryable](../retry-failed-task/).
+
+## Node exporter
+
+Starting in v2026.2.0.0, reprovisioning moves node_exporter from the root-level systemd unit to a user-level unit of the `yugabyte` user. When node-to-node encryption is on, the universe switches node_exporter to HTTPS at the end of a run that uses **All nodes in this Universe** (or an API call with an empty `nodeNames`). A **Selected node** run moves that node's unit but doesn't switch the universe, even for the last root-level node. To switch after moving nodes one at a time, run **All nodes in this Universe**, or turn node-to-node encryption off and on. This action fails its precheck on a node that runs a user-level node agent. Re-run [`node-agent-provision.sh`](../../prepare/server-nodes-software/software-on-prem/#re-provision-nodes-of-an-existing-universe-non-sudo-on-premises) on that node instead.
+
+The task still stops YB-Master, YB-TServer, and YB Controller on each node, including when you run it to move node_exporter. For a replication factor less than 3, the universe is unavailable for reads and writes while a node restarts. Refer to [Node exporter](../../security/enable-encryption-in-transit/#node-exporter).
 
 ## Use the API
 

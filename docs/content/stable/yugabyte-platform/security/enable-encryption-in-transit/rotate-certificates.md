@@ -22,6 +22,8 @@ You must rotate (refresh) TLS certificates before they expire to avoid service i
 
 - Custom CA certificate.
 
+Rotating a node server certificate doesn't restart node_exporter. When the universe serves node_exporter over HTTPS, the exporter reads the certificate again on the next TLS connection. Refer to [Node exporter](../#node-exporter).
+
 If you are using [automatically generated universe certificates](../auto-certificate/), you must still rotate the certificate; YugabyteDB Anywhere can generate new certificates for you.
 
 If you are using your own certificates, before rotating certificates, ensure that you have added the new certificates to YugabyteDB Anywhere. Refer to [Add certificates](../add-certificate-self/).
