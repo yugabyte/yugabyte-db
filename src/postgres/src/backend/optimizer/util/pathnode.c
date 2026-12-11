@@ -2184,13 +2184,14 @@ create_append_path(PlannerInfo *root,
 		cost_append(pathnode, root);
 
 	/*
-	 * YB: cost_append() charges every subpath for each rescan.  Where the
-	 * parameters of the path select one partition, one subpath runs, and each
-	 * of the others would be charged a storage request that is never made.
+	 * YB: cost_append() charges every subpath for each rescan.  Where each
+	 * value of the path's parameters selects one partition, a rescan runs
+	 * only the subpaths that its values select, and each of the others would
+	 * be charged a storage request that is never made.
 	 */
 	if (yb_enable_base_scans_cost_model && root &&
 		list_length(pathnode->subpaths) > 1)
-		yb_cost_append_for_one_partition(root, pathnode);
+		yb_cost_append_for_exec_pruning(root, pathnode);
 
 	/* If the caller provided a row estimate, override the computed value. */
 	if (rows >= 0)

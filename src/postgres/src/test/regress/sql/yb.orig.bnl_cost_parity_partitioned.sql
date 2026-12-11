@@ -22,18 +22,15 @@
 -- keys of the batch.  The batched nested loop makes the fewest requests,
 -- except with the 1-row outer, where the two nested loops make the same two
 -- requests.  The nested loop is costed for one partition for each outer row.
--- The batched nested loop is costed as if every key of the batch matched in
--- every partition, including the partitions that run-time pruning skips,
--- which comes to about the partition count times its cost over ce.r (#35742).
--- The planner chooses:
---   1-row outer     the nested loop.
---   16-row outer    the batched nested loop over ce.rP.  Over ce.rP16, the
---                   nested loop, which makes 17 requests where the batched
---                   nested loop makes 7 (#35742).
---   256-row outer   the batched nested loop.
---   1024-row outer  the merge join, which makes 7 requests where the batched
---                   nested loop makes 3 or 4 (#35742).
--- 611-613 and 652 fail until the batched nested loop's cost is fixed (#34914).
+-- The batched nested loop is costed for the partitions that a batch is
+-- expected to reach if its keys are spread over the partitions as the
+-- table's rows are.  With the 1-row outer, the two nested loops are costed
+-- alike.  The planner chooses the batched nested loop, except with the
+-- 1024-row outer, where it chooses the merge join, which makes 7 requests
+-- where the batched nested loop makes 3 or 4.  The keys of ce.s are in two of
+-- ce.rP's four leaf partitions, and the batched nested loop is costed for all
+-- four.
+-- 611-613 fail until the cost follows where the outer rows' keys are (#34914).
 --
 -- Join on b.  Both nested loops read every partition, for each outer row or
 -- for the batch, and both are costed for every partition.  The planner

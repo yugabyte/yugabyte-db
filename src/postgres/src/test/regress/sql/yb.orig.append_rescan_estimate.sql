@@ -8,8 +8,11 @@ set client_min_messages to 'warning';
 -- side is an Append over the partitions of a table and the join clauses
 -- equate every partition key column with a value of the outer row, run-time
 -- pruning leaves at most one partition for each rescan, and the Append is
--- costed as one partition (#35742).  For the Append under the nested loop of
--- each query, this test compares
+-- costed as one partition (#35742).  A batched nested loop rescans its inner
+-- side for each batch of outer rows.  Pruning then leaves the partitions that
+-- the keys of the batch select, and the Append is costed as each partition by
+-- the probability that a key of the batch selects it (#34914).  For the
+-- Append under the nested loop of each query, this test compares
 --   the Append's cost, less its own cost for each row, with the cost of the
 --     subplans that ran for each rescan, each at its own estimate;
 --   the Append's estimated rows with its actual rows for each rescan.
@@ -109,21 +112,27 @@ insert into ar.s_skew values (1, 0), (2, 0), (3, 0), (4, 5);
 analyze ar.s_skew;
 
 create table ar.queries (qid int primary key, descr text, settings text,
-                         query text);
+                         query text, batched bool default false);
 
--- Plan and run a query as a nested loop and return the nested loop's inner
--- child.  Memoize and Materialize are off so that the inner child is the
--- rescanned Append whatever the Append costs.  Settings turn the other join
--- methods off, because a NestLoop hint allows Memoize and Materialize whatever
--- enable_memoize and enable_material say (#36917).
-create function ar.inner_node(settings text, query text) returns jsonb
+-- Plan and run a query as a nested loop, batched when 'batched' is true, and
+-- return the nested loop's inner child.  Memoize and Materialize are off so
+-- that the inner child is the rescanned Append whatever the Append costs.
+-- Settings turn the other join methods off, because a NestLoop hint allows
+-- Memoize and Materialize whatever enable_memoize and enable_material say
+-- (#36917).
+create function ar.inner_node(batched bool, settings text, query text)
+returns jsonb
 language sql as
 $$
     select jsonb_path_query_first(
-               explain_join_json('Set(enable_hashjoin off) Set(enable_mergejoin off) Set(yb_bnl_batch_size 1) Set(enable_memoize off) Set(enable_material off) '
+               explain_join_json('Set(enable_hashjoin off) Set(enable_mergejoin off) '
+                                 || case when batched
+                                         then 'Set(enable_nestloop off) '
+                                         else 'Set(yb_bnl_batch_size 1) ' end
+                                 || 'Set(enable_memoize off) Set(enable_material off) '
                                  || settings,
                                  query),
-               'strict $.**{0 to last} ? (@."Node Type" == "Nested Loop")')
+               'strict $.**{0 to last} ? (@."Node Type" == "Nested Loop" || @."Node Type" == "YB Batched Nested Loop")')
            ->'Plans'->1;
 $$;
 
@@ -149,7 +158,8 @@ select
     round((est_cost / nullif(act_cost, 0))::numeric, 2) cost_ratio,
     est_rows, act_rows,
     ar.verdict(est_cost, act_cost) "Cost Estimates",
-    ar.verdict(est_rows, act_rows) "Row Estimates"
+    ar.verdict(est_rows, act_rows) "Row Estimates",
+    startup_cost <= max_subplan_startup_cost startup_within_subplans
 from (
     select
         q.qid,
@@ -163,14 +173,17 @@ from (
               * (n->>'Plan Rows')::float8                        est_cost,
         p.ran_cost / (n->>'Actual Loops')::float8                act_cost,
         (n->>'Plan Rows')::float8                                est_rows,
-        (n->>'Actual Rows')::float8                              act_rows
+        (n->>'Actual Rows')::float8                              act_rows,
+        (n->>'Startup Cost')::float8                             startup_cost,
+        p.max_startup_cost                                       max_subplan_startup_cost
     from
         ar.queries q,
-        lateral ar.inner_node(q.settings, q.query) n,
+        lateral ar.inner_node(q.batched, q.settings, q.query) n,
         lateral (
             select sum((c->>'Actual Loops')::float8) loops,
                    sum((c->>'Total Cost')::float8
-                       * (c->>'Actual Loops')::float8) ran_cost
+                       * (c->>'Actual Loops')::float8) ran_cost,
+                   max((c->>'Startup Cost')::float8) max_startup_cost
             from jsonb_array_elements(n->'Plans') c
         ) p
 ) v;
@@ -182,6 +195,7 @@ from (
 --   4x: the join clauses or the settings leave several partitions for a
 --       rescan
 --   5x: no partition holds the outer rows' keys
+--   6x: the nested loop is batched
 insert into ar.queries values
     (11, 'range', '',
      'select * from ar.s s join ar.r_range r on r.k = s.id'),
@@ -214,9 +228,28 @@ insert into ar.queries values
     (51, 'range, keys above every partition', '',
      'select * from ar.s s left join ar.r_range r on r.k = s.id + 4000');
 
+insert into ar.queries values
+    (61, 'batched, range', '',
+     'select * from ar.s s join ar.r_range r on r.k = s.id', true),
+    (62, 'batched, range, keys in two partitions', '',
+     'select * from ar.s s join ar.r_range r on r.k = s.id where s.id in (50, 2050)', true),
+    (63, 'batched, range, keys in one partition', '',
+     'select * from ar.s s join ar.r_range r on r.k = s.id where s.id <= 400', true),
+    (64, 'batched, list, 500 rows for each key', '',
+     'select * from ar.s s join ar.r_list r on r.g = s.g', true),
+    (65, 'batched, hash on two columns', '',
+     'select * from ar.s s join ar.r_hash2 r on r.a = s.a and r.b = s.b where s.id in (50, 2050)', true);
+
 -- Every query runs as a nested loop over an Append.  should return no rows.
 select qid, descr, node_type from ar.check_append_rescan_estimates
 where node_type is distinct from 'Append'
+order by qid;
+
+-- The Append's first row comes from the first subplan that runs, so its
+-- startup cost is not above the highest of its subplans' startup costs.
+-- should return no rows.
+select qid, descr from ar.check_append_rescan_estimates
+where startup_within_subplans is distinct from true
 order by qid;
 
 -- should show 'failed' only in the rows explained below.
@@ -241,6 +274,14 @@ order by qid;
 -- Append is costed as one partition and one row for each rescan, because the
 -- estimate does not compare the outer rows' values with the partition bounds
 -- (#35742).
+-- 63: the keys of the batch are all in the first partition, so one partition
+-- runs.  The Append is costed as the partitions that a batch of its size is
+-- expected to reach if the keys are spread over the partitions as the rows
+-- are, 3.47 of the four here (#34914).
+-- 65: the two join clauses are compared with the batch as one row value,
+-- which pruning does not use, so every partition runs, and the Append is
+-- costed so.  Its row estimate is the sum of the partitions' estimates, each
+-- of which takes both keys of the batch to be in its partition (#35742).
 select qid, descr, rescans, act_partitions, cost_ratio, est_rows, act_rows,
        "Cost Estimates", "Row Estimates"
 from ar.check_append_rescan_estimates
