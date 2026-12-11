@@ -2405,6 +2405,45 @@ YbResetYsqlConnMgrGucDefaults(void)
 }
 
 /*
+ * YB: Remove the placeholder variables that are back in their initial,
+ * never-set state, i.e. the ones a freshly started backend would not have.
+ * Must be called outside a transaction.
+ */
+void
+YbRemoveUnsetGucPlaceholders(void)
+{
+	HASH_SEQ_STATUS status;
+	GUCHashEntry *hentry;
+
+	ReportChangedGUCOptions();
+
+	hash_seq_init(&status, guc_hashtab);
+	while ((hentry = (GUCHashEntry *) hash_seq_search(&status)) != NULL)
+	{
+		struct config_generic *gconf = hentry->gucvar;
+
+		/*
+		 * A fresh backend has a placeholder only when postgresql.conf or
+		 * ALTER ROLE/DATABASE ... SET gives it a value.
+		 */
+		if (!(gconf->flags & GUC_CUSTOM_PLACEHOLDER) ||
+			gconf->reset_source != PGC_S_DEFAULT)
+			continue;
+
+		/* No transaction can restore a value on it, and its reports are sent */
+		Assert(gconf->source == PGC_S_DEFAULT);
+		Assert(gconf->stack == NULL);
+		Assert(gconf->ysql_conn_mgr_saved_default == NULL);
+		Assert(!(gconf->status & GUC_NEEDS_REPORT));
+
+		hash_search(guc_hashtab, &gconf->name, HASH_REMOVE, NULL);
+		guc_free(gconf->last_reported);
+		guc_free(gconf->sourcefile);
+		free_placeholder(gconf);
+	}
+}
+
+/*
  * Apply a change to a GUC variable's "source" field.
  *
  * Use this rather than just assigning, to ensure that the variable's
@@ -3874,6 +3913,72 @@ yb_conn_mgr_save_default_value(struct config_generic *gconf)
 	}
 
 	gconf->ysql_conn_mgr_saved_default = stack;
+}
+
+/* Free the default saved by connection manager's 'G' without restoring it */
+static void
+yb_conn_mgr_discard_saved_default(struct config_generic *gconf)
+{
+	GucStack   *saved = gconf->ysql_conn_mgr_saved_default;
+
+	if (!saved)
+		return;
+
+	discard_stack_value(gconf, &saved->prior);
+	pfree(saved);
+	gconf->ysql_conn_mgr_saved_default = NULL;
+}
+
+/*
+ * Move the default saved by connection manager's 'G' from a placeholder to the
+ * real variable that is replacing it, converted to the variable's type.  Must
+ * run once the variable has replaced the placeholder in guc_hashtab, and before
+ * the placeholder's own reset value is applied to the variable.
+ * define_custom_variable() discards it again if the variable rejects that
+ * value.
+ *
+ * Otherwise, when a logical client sets an extension's variable as a startup
+ * option before the extension is loaded, the saved default is lost with the
+ * placeholder: the variable takes the client's value as its reset value, and
+ * connection manager's reset ('g') leaves it in place for every later logical
+ * client on the backend.
+ */
+static void
+yb_conn_mgr_move_saved_default(struct config_generic *variable,
+							   struct config_generic *pHolder)
+{
+	GucStack   *saved = pHolder->ysql_conn_mgr_saved_default;
+
+	if (!saved)
+		return;
+
+	/*
+	 * A placeholder is PGC_USERSET, so 'G' saves a default on it whatever the
+	 * variable's context.  Keep it only for a variable 'G' could have set,
+	 * since only those are reset by 'g' (see ResetAllOptions()).  Any other
+	 * variable rejects the placeholder's reset value anyway.
+	 */
+	if (variable->context == PGC_USERSET ||
+		variable->context == PGC_SUSET ||
+		variable->context == PGC_BACKEND ||
+		variable->context == PGC_SU_BACKEND)
+	{
+		/*
+		 * NULL means the placeholder had no reset value, so the variable keeps
+		 * its boot value.  As in define_custom_variable(), a value the
+		 * variable rejects only draws a WARNING and leaves it at its boot
+		 * value, as on a fresh backend loading the extension.
+		 */
+		if (saved->prior.val.stringval)
+			(void) set_config_option_ext(variable->name,
+										 saved->prior.val.stringval,
+										 saved->scontext, saved->source,
+										 saved->srole, GUC_ACTION_SET, true,
+										 WARNING, false);
+		yb_conn_mgr_save_default_value(variable);
+	}
+
+	yb_conn_mgr_discard_saved_default(pHolder);
 }
 
 /*
@@ -5799,6 +5904,9 @@ define_custom_variable(struct config_generic *variable)
 	 */
 	RemoveGUCFromLists(pHolder);
 
+	/* YB: Keep connection manager's saved default across the replacement */
+	yb_conn_mgr_move_saved_default(variable, pHolder);
+
 	/*
 	 * Assign the string value(s) stored in the placeholder to the real
 	 * variable.  Essentially, we need to duplicate all the active and stacked
@@ -5811,12 +5919,24 @@ define_custom_variable(struct config_generic *variable)
 	 */
 
 	/* First, apply the reset value if any */
-	if (pHolder->_string.reset_val)
-		(void) set_config_option_ext(name, pHolder->_string.reset_val,
-									 pHolder->reset_scontext,
-									 pHolder->reset_source,
-									 pHolder->reset_srole,
-									 GUC_ACTION_SET, true, WARNING, false);
+	if (pHolder->_string.reset_val &&
+		set_config_option_ext(name, pHolder->_string.reset_val,
+							  pHolder->reset_scontext,
+							  pHolder->reset_source,
+							  pHolder->reset_srole,
+							  GUC_ACTION_SET, true, WARNING, false) == 0)
+	{
+		/*
+		 * YB: If the placeholder has a saved default, its reset value is the
+		 * one 'G' set.  The variable rejected it, so its reset value is still
+		 * the saved default and 'g' has nothing to restore.  Kept, the saved
+		 * default could sit on a variable at PGC_S_DEFAULT, which 'g' never
+		 * visits (ResetAllOptions() walks only guc_nondef_list): the next 'G'
+		 * of the variable would find it already set, and after a config
+		 * reload 'g' would restore it as a stale reset value.
+		 */
+		yb_conn_mgr_discard_saved_default(variable);
+	}
 	/* That should not have resulted in stacking anything */
 	Assert(variable->stack == NULL);
 
