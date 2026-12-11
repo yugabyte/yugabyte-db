@@ -962,7 +962,38 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
     }
 
     // Bring up new tservers.
+    Set<NodeDetails> newTservers =
+        tserversToAdd.isEmpty()
+            ? Collections.emptySet()
+            : withPodAddresses(
+                universe,
+                newCluster.uuid,
+                newPI,
+                Maps.filterKeys(tserversToAddAzMap, az -> !fullMoveTserverAZs.contains(az)),
+                isMultiAZ,
+                isReadOnlyCluster);
     if (!tserversToAdd.isEmpty()) {
+      // Blacklist the new tservers before they start, as the VM edit does, so no data moves onto
+      // them before the rollback checkpoint. A retry skips the ones already running, which may
+      // hold data: an earlier attempt may have taken them off the blacklist after the checkpoint,
+      // or, on an earlier YBA build, never blacklisted them. They are matched by address because a
+      // pod that started before POD_INFO ran is in no universe. The masters asked are current's,
+      // since universe holds the first attempt's nodes.
+      Set<String> liveTserverHosts =
+          isFirstTry()
+              ? Collections.emptySet()
+              : getLiveTabletServers(current).stream()
+                  .map(ts -> ts.getPrivateAddress().getHost())
+                  .collect(Collectors.toSet());
+      Set<NodeDetails> tserversToBlacklist =
+          newTservers.stream()
+              .filter(n -> !liveTserverHosts.contains(n.cloudInfo.private_ip))
+              .collect(Collectors.toSet());
+      if (!tserversToBlacklist.isEmpty()) {
+        createModifyBlackListTask(
+                tserversToBlacklist, null /* removeNodes */, false /* isLeaderBlacklist */)
+            .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
+      }
       startNewPods(
           universe.getName(),
           tserversToAdd,
@@ -999,6 +1030,11 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
     // blacklisting of existing tservers (mirrors the VM EditUniverse checkpoint before
     // createPlacementInfoTask). New-pod scale-up above stays in the safe window.
     createMarkRollbackUnsafeTaskOnce();
+    if (!newTservers.isEmpty()) {
+      createModifyBlackListTask(
+              null /* addNodes */, newTservers /* removeNodes */, false /* isLeaderBlacklist */)
+          .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
+    }
     // Update the blacklist servers on master leader.
     createPlacementInfoTask(tserversToRemove, taskParams().clusters)
         .setSubTaskGroupType(SubTaskGroupType.WaitForDataMigration);
