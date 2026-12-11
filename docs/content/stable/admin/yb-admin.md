@@ -2021,20 +2021,6 @@ yb-admin \
 * *master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
 * *algorithm*: `AES_256_CTR` or `AES_128_CTR`.
 
-#### prune_universe_keys
-
-Removes from the universe key registry the universe keys that no file on any YB-TServer needs. While encryption at rest is enabled, the latest universe key is kept. Fails if any YB-TServer is not live, or moved existing files while they were being read, for example by bootstrapping a tablet or creating a snapshot; in that case, run the command again. See [Retire an old universe key](../../secure/encryption-at-rest/#retire-an-old-universe-key).
-
-**Syntax**
-
-```sh
-yb-admin \
-    --master_addresses <master-addresses> prune_universe_keys [dry_run]
-```
-
-* *master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
-* `dry_run`: List the keys in use and the keys that would be removed, without removing them. If any YB-TServer cannot answer, lists it as blocked with the reason, and reports usage from the others.
-
 #### disable_encryption_in_memory
 
 Disables the in-memory encryption at rest for newly-written data files.
