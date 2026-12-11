@@ -171,6 +171,30 @@ check "rolled archives: the script's default regex takes indexed names" \
   "$(rolled_selection UTC 2026-01-14T06:00:00Z "")" \
   "application-log-2026-01-13.1.gz application-log-2026-01-14.gz application-log-2026-01-15.0.gz "
 
+# With a log file name prefix, YBA passes the prefixed live log name and the patterns
+# ApplicationLogFileNames builds; files under the unprefixed names are not YBA's current logs.
+PREFIX_LOG_DIR="$TMP_ROOT/prefix-logs"
+mkdir -p "$PREFIX_LOG_DIR"
+for f in yb-platform-application.log yb-platform-application-log-2026-01-13.0.gz \
+    yb-platform-application-log-2026-01-14.0.gz application.log \
+    application-log-2026-01-14.0.gz; do
+  printf 'line\n' > "$PREFIX_LOG_DIR/$f"
+done
+prefix_out="$TMP_ROOT/out/prefix.tar.gz"
+TZ=UTC bash "$YBA_UTILS" create_application_logs_bundle \
+  --log_dir "$PREFIX_LOG_DIR" \
+  --start_date "2026-01-14T00:00:00Z" \
+  --end_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  --local_tar_path "$prefix_out" \
+  --live_log_name yb-platform-application.log \
+  --application_logs_regex 'yb\-platform\-application\-log\-\d{4}\-\d{2}\-\d{2}(\.\d+)?(\.gz)?' \
+  --application_logs_sdf "'yb-platform-application-log-'yyyy-MM-dd" > /dev/null 2>&1
+prefix_want="yb-platform-application-log-2026-01-13.0.gz"
+prefix_want+=" yb-platform-application-log-2026-01-14.0.gz yb-platform-application.log "
+check "prefix: only the prefixed live log and archives are collected" \
+  "$(tar -tzf "$prefix_out" | grep -v '/$' | sed 's|.*/||' | LC_ALL=C sort | tr '\n' ' ')" \
+  "$prefix_want"
+
 # v1 keeps the live log when the window ends at or after the host's local midnight.
 utc_midnight=$(date -u -d "$(date -u +%F)" +%s)
 live_end="$(date -u -d "@$((utc_midnight - 3600))" +%Y-%m-%dT%H:%M:%SZ)"

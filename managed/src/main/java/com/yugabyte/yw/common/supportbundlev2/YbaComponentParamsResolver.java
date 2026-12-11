@@ -9,8 +9,8 @@ import static com.yugabyte.yw.common.supportbundlev2.ScriptParamsFlags.replaceFl
 import static com.yugabyte.yw.common.supportbundlev2.ScriptParamsFlags.truncateToDay;
 
 import com.typesafe.config.Config;
-import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.common.supportbundle.ApplicationLogFileNames;
 import com.yugabyte.yw.models.helpers.BundleDetails.ComponentType;
 import java.nio.file.Paths;
 import java.util.Date;
@@ -58,16 +58,13 @@ final class YbaComponentParamsResolver {
       resolved = ensureFlagValue(resolved, "--log_dir", logDir);
     }
     if (confGetter != null) {
+      ApplicationLogFileNames logFileNames =
+          ApplicationLogFileNames.fromConfig(confGetter.getGlobalConf());
+      resolved = ensureFlagValue(resolved, "--live_log_name", logFileNames.getLiveLogName());
       resolved =
-          ensureFlagValue(
-              resolved,
-              "--application_logs_regex",
-              confGetter.getGlobalConf(GlobalConfKeys.supportBundleApplicationLogsRegexPattern));
+          ensureFlagValue(resolved, "--application_logs_regex", logFileNames.getArchiveRegex());
       resolved =
-          ensureFlagValue(
-              resolved,
-              "--application_logs_sdf",
-              confGetter.getGlobalConf(GlobalConfKeys.supportBundleApplicationLogsSdfPattern));
+          ensureFlagValue(resolved, "--application_logs_sdf", logFileNames.getArchiveSdfPattern());
     }
     return resolved;
   }

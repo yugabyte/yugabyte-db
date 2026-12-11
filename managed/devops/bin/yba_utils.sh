@@ -58,6 +58,7 @@ create_application_logs_bundle() {
   local_tar_path=""
   application_logs_regex=""
   application_logs_sdf=""
+  live_log_name=""
 
   while [ "$#" -gt 0 ]
   do
@@ -86,6 +87,10 @@ create_application_logs_bundle() {
         application_logs_sdf=$2
         shift 2
         ;;
+      --live_log_name)
+        live_log_name=$2
+        shift 2
+        ;;
       *)
         echo "Unknown argument: $1"
         echo "BUNDLE_STATUS=FAILED"
@@ -108,6 +113,10 @@ create_application_logs_bundle() {
   if [ -z "$application_logs_sdf" ]
   then
     application_logs_sdf="'application-log-'yyyy-MM-dd"
+  fi
+  if [ -z "$live_log_name" ]
+  then
+    live_log_name="application.log"
   fi
 
   if [ ! -d "$log_dir" ]
@@ -141,7 +150,7 @@ create_application_logs_bundle() {
   file_list_path="$tmp_root/files.txt"
 
   if ! "$python_bin" - "$log_dir" "$start_date" "$end_date" \
-      "$application_logs_regex" "$application_logs_sdf" "$file_list_path" <<'PY'
+      "$application_logs_regex" "$application_logs_sdf" "$file_list_path" "$live_log_name" <<'PY'
 import datetime as dt
 import re
 import sys
@@ -153,6 +162,7 @@ end_raw = sys.argv[3].strip()
 regex_pattern = sys.argv[4]
 sdf_pattern = sys.argv[5]
 output_path = Path(sys.argv[6])
+live_log_name = sys.argv[7]
 
 def parse_bound(raw: str) -> dt.datetime:
     raw = raw.strip()
@@ -225,10 +235,10 @@ def is_between(check: dt.datetime, start: dt.datetime, end: dt.datetime) -> bool
     return start <= check <= end
 
 selected = []
-# application.log holds everything since the last rollover, so it belongs whenever the window
+# The live log holds everything since the last rollover, so it belongs whenever the window
 # reaches today.
-if (log_dir / "application.log").is_file() and end_date >= today:
-    selected.append(log_dir / "application.log")
+if (log_dir / live_log_name).is_file() and end_date >= today:
+    selected.append(log_dir / live_log_name)
 
 compiled = re.compile(regex_pattern)
 strptime_pattern = java_simple_date_format_to_strptime(sdf_pattern)
@@ -247,7 +257,7 @@ def parse_file_date(name: str):
 rolled = []
 for entry in log_dir.iterdir():
     name = entry.name
-    if not entry.is_file() or name == "application.log" or not compiled.fullmatch(name):
+    if not entry.is_file() or name == live_log_name or not compiled.fullmatch(name):
         continue
     file_date = parse_file_date(name)
     if file_date is None:
