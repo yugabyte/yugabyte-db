@@ -109,7 +109,7 @@ Because LSNs aren't comparable across replication slots, avoid re-using Kafka to
 
     DDL operations should not be performed from the time of replication slot creation till the start of snapshot consumption of the last table.
 
-- CDC currently doesn't support [Transactional DDL](../../../architecture/transactions/transactional-ddl/). Do not enable the `ysql_yb_ddl_transaction_block_enabled` flag if you are using CDC.
+- Starting in v2026.2, CDC supports [transactional DDL](../../../architecture/transactions/transactional-ddl/). For behavior and limitations, see [Transactional DDL](./advanced-topic/#transactional-ddl). Every replication slot created before v2026.2 must be prepared during the upgrade to v2026.2, whether or not you use transactional DDL. See [Upgrade YugabyteDB to v2026.2 or later](./upgrade-connector/#transactional-ddl-upgrade). In versions earlier than v2026.2, CDC doesn't support transactional DDL, so don't enable the `ysql_yb_ddl_transaction_block_enabled` flag on those versions if you use CDC.
 
 - CDC is not supported on tables that are also the target of xCluster replication (see issue {{<issue 15534>}}). However, both CDC and xCluster can work simultaneously on the same source tables.
 

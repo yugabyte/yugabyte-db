@@ -148,7 +148,7 @@ For more information on using the locks, refer to [Advisory locks](../../../arch
 
 ## Table-level locks
 
-{{<tags/feature/ea idea="1114">}}YSQL supports table-level locks (also known as object locks) to coordinate between DML and DDL operations. This ensures that DDLs wait for in-progress DMLs to finish before making schema changes, and gates new DMLs behind any waiting DDLs, providing concurrency handling that closely matches PostgreSQL behavior.
+YSQL supports table-level locks (also known as object locks) to coordinate between DML and DDL operations. This ensures that DDLs wait for in-progress DMLs to finish before making schema changes, and gates new DMLs behind any waiting DDLs, providing concurrency handling that closely matches PostgreSQL behavior.
 
 Table-level locks depend on:
 
@@ -160,6 +160,6 @@ Table-level locking provides serializable semantics between DMLs and DDLs for YS
 
 To prevent dead TServers holding locks from permanently blocking subsequent DMLs or DDLs, YugabyteDB internally uses the [YSQL lease mechanism](../../../architecture/transactions/concurrency-control/#ysql-lease-mechanism) between TServers and the Master leader to serve any YSQL DMLs. All locks held by a TServer are released when its lease expires.
 
-Table-level locks are disabled by default. To enable the feature, see [Enable table-level locks](../../../architecture/transactions/concurrency-control/#enable-table-level-locks).
+Starting in v2026.2, table-level locks are enabled by default. For details, see [Enable table-level locks](../../../architecture/transactions/concurrency-control/#enable-table-level-locks).
 
 For more information on the lock scopes and lifecycle, see [Table-level locks](../../../architecture/transactions/concurrency-control/#table-level-locks).

@@ -2313,6 +2313,67 @@ streams {
 }
 ```
 
+#### prepare_replication_slots_for_transactional_ddl
+
+Prepares logical replication slots created before v2026.2 for transactional DDL, and converts paused slots that use periodic publication detection to implicit publication detection. Marks every other slot that uses periodic publication detection as unusable. Run it after the upgrade to v2026.2 is finalized. For the procedure, see [Upgrade replication slots for transactional DDL](../../manage/upgrade-logical-replication-transactional-ddl/).
+
+**Syntax**
+
+```sh
+yb-admin \
+    --master_addresses <master-addresses> \
+    prepare_replication_slots_for_transactional_ddl [<replication-slot-name>]
+```
+
+* *master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
+* *replication-slot-name*: (Optional) The slot to prepare. Without it, the command prepares every replication slot in the universe.
+
+#### set_replication_slot_catalog_barrier
+
+Sets a catalog barrier on a logical replication slot that uses periodic publication detection, as the first step of converting it to implicit publication detection during an upgrade to v2026.2. Run it after all YB-Masters and YB-TServers run the new version, and before the upgrade is finalized. If the universe ran a version earlier than v2026.1 before the upgrade, first set `cdc_enable_dynamic_schema_changes` to true on all YB-Masters and YB-TServers. The command prints the barrier time. For the procedure, see [Upgrade replication slots for transactional DDL](../../manage/upgrade-logical-replication-transactional-ddl/).
+
+**Syntax**
+
+```sh
+yb-admin \
+    --master_addresses <master-addresses> \
+    set_replication_slot_catalog_barrier <replication-slot-name>
+```
+
+* *master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
+* *replication-slot-name*: The slot to set the barrier on.
+
+#### pause_replication_slot
+
+Waits until the restart time of a logical replication slot reaches its catalog barrier time, and then pauses the slot for conversion to implicit publication detection. Run it before the upgrade to v2026.2 is finalized. For the procedure, see [Upgrade replication slots for transactional DDL](../../manage/upgrade-logical-replication-transactional-ddl/).
+
+**Syntax**
+
+```sh
+yb-admin \
+    --master_addresses <master-addresses> \
+    pause_replication_slot <replication-slot-name> [<timeout-secs>]
+```
+
+* *master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
+* *replication-slot-name*: The slot to pause.
+* *timeout-secs*: (Optional) How long to wait for the restart time to reach the barrier time. Default is 1800 (30 minutes).
+
+#### release_replication_slot
+
+Removes the catalog barrier and the pause from a logical replication slot, so that it streams using periodic publication detection again without being converted. Run it before you roll back an upgrade to v2026.2, while the YB-Masters still run the new version. For the procedure, see [Upgrade replication slots for transactional DDL](../../manage/upgrade-logical-replication-transactional-ddl/).
+
+**Syntax**
+
+```sh
+yb-admin \
+    --master_addresses <master-addresses> \
+    release_replication_slot <replication-slot-name>
+```
+
+* *master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
+* *replication-slot-name*: The slot to release.
+
 #### get_change_data_stream_info
 
 Get the information associated with a particular CDC DB stream.

@@ -1268,6 +1268,28 @@ Default: `180`
 
 Timeout, in seconds, for YSQL DDL operations. This flag can be changed at runtime, but the flag is read by the PostgreSQL process, so a change takes effect only after PostgreSQL restarts.
 
+##### --ysql_yb_ddl_transaction_block_enabled
+
+{{% tags/wrap %}}
+
+Default: `false`
+{{% /tags/wrap %}}
+
+Runs DDL statements in the enclosing transaction block, so that they commit or roll back with the transaction. Requires `enable_object_locking_for_table_locks` and `ysql_yb_ddl_rollback_enabled`. For details, see [Transactional DDL](../../../architecture/transactions/transactional-ddl/).
+
+Starting in v2026.2, the default is `true`.
+
+##### --ysql_yb_enable_ddl_savepoint_support
+
+{{% tags/wrap %}}
+
+Default: `false`
+{{% /tags/wrap %}}
+
+Supports savepoints in transaction blocks that run DDL statements. Takes effect only when `ysql_yb_ddl_transaction_block_enabled` is true and the upgrade to v2026.2 is finalized.
+
+Starting in v2026.2, the default is `true`.
+
 ### Change data capture (CDC) flags
 
 To learn about CDC, see [Change data capture (CDC)](../../../additional-features/change-data-capture/).
