@@ -2205,8 +2205,7 @@ ApplyPendingListenActions(bool isCommit)
 						 * localChannelTable entry was created during
 						 * PreCommit and should be kept.
 						 */
-						if (listeners[i].removeOnAbort)
-							ybOnListenCommit(pending->channel);	/* YB */
+						ybOnListenCommit(pending->channel);	/* YB */
 						listeners[i].removeOnAbort = false;
 						removeLocal = false;
 					}
@@ -5159,8 +5158,8 @@ ybSignalAllListeners(void)
 }
 
 /*
- * Runs when a LISTEN commits for a channel this backend was not yet listening
- * on (the point where pre-PG18 Exec_ListenCommit ran).
+ * Runs for every committed LISTEN, also for a channel this backend already
+ * listens on (the point where pre-PG18 Exec_ListenCommit ran).
  */
 static void
 ybOnListenCommit(const char *channel)
