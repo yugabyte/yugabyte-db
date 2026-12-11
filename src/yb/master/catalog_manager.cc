@@ -8592,9 +8592,9 @@ void CatalogManager::CleanUpDeletedTables(const LeaderEpoch& epoch) {
     TEST_PAUSE_IF_FLAG(TEST_pause_before_removing_deleted_tables_from_map);
     LockGuard lock(mutex_);
     auto table_map_checkout = tables_.CheckOut();
-    // Since the copy of tables_ above, CreateTable may have replaced a DELETED YSQL table with a
-    // new one that has the same id (example: pg_upgrade recreating template1). Erase only the ids
-    // that still map to the DELETED table.
+    // Since the copy of tables_ above, CreateTableInMemory may have replaced a DELETED YSQL table
+    // with a new one that has the same id (example: pg_upgrade recreating template1). Erase only
+    // the ids that still map to the DELETED table.
     for (const auto table : tables_to_remove_from_map) {
       if (table_map_checkout->FindTableOrNull(table->id()).get() == table) {
         table_map_checkout->Erase(table->id());
