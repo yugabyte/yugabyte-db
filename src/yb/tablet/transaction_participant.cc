@@ -16,7 +16,7 @@
 #include "yb/tablet/transaction_participant.h"
 
 #include <ctime>
-#include <queue>
+#include <deque>
 
 #include <boost/multi_index/hashed_index.hpp>
 #include <boost/multi_index/mem_fun.hpp>
@@ -50,6 +50,7 @@
 #include "yb/tablet/cleanup_intents_task.h"
 #include "yb/tablet/operations/update_txn_operation.h"
 #include "yb/tablet/running_transaction.h"
+#include "yb/tablet/running_requests_shard.h"
 #include "yb/tablet/running_transaction_context.h"
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/transaction_loader.h"
@@ -63,6 +64,8 @@
 #include "yb/util/async_util.h"
 #include "yb/util/callsite_profiling.h"
 #include "yb/util/countdown_latch.h"
+#include "yb/util/cpu_sharded.h"
+#include "yb/util/flag_validators.h"
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
 #include "yb/util/lru_cache.h"
@@ -112,6 +115,17 @@ DEFINE_UNKNOWN_bool(transactions_poll_check_aborted, true,
 DEFINE_NON_RUNTIME_int32(wait_queue_poll_interval_ms, 100,
     "The interval duration between wait queue polls to fetch transaction statuses of "
     "active blockers.");
+
+DEFINE_NON_RUNTIME_uint32(transaction_participant_request_shards, 0,
+    "Number of shards that the running requests of a tablet's transaction participant are split "
+    "into, read when the tablet is opened. A request registers in the shard of its CPU, so more "
+    "shards mean less contention between concurrent requests of a tablet, but more memory per "
+    "tablet and slower min running request computations, which lock all shards. Zero picks an "
+    "eighth of the CPUs, at least 1 and at most 64.");
+DEFINE_validator(transaction_participant_request_shards, FLAG_RANGE_VALIDATOR(0, 64));
+static_assert(yb::tablet::RunningTransactionContext::kRequestIdRadix == 64,
+              "Update the transaction_participant_request_shards description and validator");
+TAG_FLAG(transaction_participant_request_shards, advanced);
 
 DEFINE_RUNTIME_AUTO_bool(cdc_write_post_apply_metadata, kLocalPersisted, false, true,
     "Write post-apply transaction metadata to intentsdb for transaction that have been applied but "
@@ -220,6 +234,7 @@ namespace yb::tablet {
 namespace {
 
 YB_STRONGLY_TYPED_BOOL(PostApplyCleanup);
+YB_STRONGLY_TYPED_BOOL(FrontWaitsForRequest);
 
 TransactionApplyData PendingApplyData(
     const TransactionId& id, const docdb::ApplyStateWithCommitInfo& apply) {
@@ -244,6 +259,9 @@ class PostponedForPendingApplies : public consensus::PostponedApply {
   // Weak, so the state kept by consensus does not hold transactions after they are removed.
   std::vector<std::weak_ptr<RunningTransaction>> transactions;
 };
+
+// How often completing requests check the remove queue while it is not empty.
+constexpr auto kRemoveQueueCheckInterval = 1ms;
 
 constexpr size_t kSIModeIdx = 0;
 constexpr size_t kRRRCModeIdx = 1;
@@ -298,6 +316,9 @@ class TransactionParticipant::Impl
             MemTracker::FindOrCreateTracker(kParentMemTrackerId, tablets_mem_tracker),
             AddToParent::kTrue,
             CreateMetrics::kFalse)),
+        running_requests_(std::min<size_t>(
+            NumCpuShards(FLAGS_transaction_participant_request_shards),
+            kRequestIdRadix)),
         recently_applied_(typename RecentlyAppliedTransactions::allocator_type(mem_tracker_)),
         loader_(this, entity),
         poller_(log_prefix_, [this] { Poll(); }),
@@ -384,10 +405,17 @@ class TransactionParticipant::Impl
 
     {
       UniqueLock lock(mutex_);
-      WaitOnConditionVariable(
-          &requests_completed_cond_, &lock,
-          [this] NO_THREAD_SAFETY_ANALYSIS { return running_requests_.empty(); });
-      running_requests_closed_ = true;
+      for (;;) {
+        WaitOnConditionVariable(
+            &requests_completed_cond_, &lock,
+            [this] { return !HasRunningRequests(); });
+        // A request registered with allow_when_closing could have slipped in after the wait.
+        std::lock_guard shards_lock(running_requests_);
+        if (!HasRunningRequestsUnlocked()) {
+          running_requests_closed_.store(true, std::memory_order_relaxed);
+          break;
+        }
+      }
 
       MinRunningNotifier min_running_notifier(nullptr /* applier */);
       DumpClear(RemoveReason::kShutdown);
@@ -660,41 +688,104 @@ class TransactionParticipant::Impl
       }
     }
 
-    std::lock_guard lock(mutex_);
-    if (running_requests_closed_) {
-      LOG_WITH_PREFIX(DFATAL) << "Forced register request on closed participant";
-      return STATUS(ShutdownInProgress, "Tablet is shutting down");
-    }
-    auto result = NextRequestIdUnlocked();
-    running_requests_.push_back(result);
-    return result;
+    auto shard_index = running_requests_.CurrentShardIndex();
+    return running_requests_.shard(shard_index).Register([this, shard_index]() -> Result<int64_t> {
+      if (running_requests_closed_.load(std::memory_order_relaxed)) {
+        LOG_WITH_PREFIX(DFATAL) << "Forced register request on closed participant";
+        return STATUS(ShutdownInProgress, "Tablet is shutting down");
+      }
+      return NextRequestId(shard_index);
+    });
   }
 
   // Unregisters a previously registered request.
   void UnregisterRequest(int64_t request) {
-    MinRunningNotifier min_running_notifier(&applier_);
-    bool notify_completed;
-    {
-      std::lock_guard lock(mutex_);
-      DCHECK(!running_requests_.empty());
-      if (running_requests_.front() != request) {
-        complete_requests_.push(request);
-        return;
+    using UnregisterResult = RunningRequestsShard::UnregisterResult;
+    auto result = running_requests_.shard(request % kRequestIdRadix).Unregister(request);
+
+    if (result == UnregisterResult::kEmpty && Closing()) {
+      {
+        std::lock_guard lock(mutex_);
       }
-      running_requests_.pop_front();
-      while (!complete_requests_.empty() && complete_requests_.top() == running_requests_.front()) {
-        complete_requests_.pop();
-        running_requests_.pop_front();
-      }
-
-      notify_completed = running_requests_.empty() && Closing();
-
-      CleanTransactionsUnlocked(&min_running_notifier);
-    }
-
-    if (notify_completed) {
       YB_PROFILE(requests_completed_cond_.notify_all());
     }
+
+    // The shard's first request completed, so the min running request could have advanced. Only
+    // a request below the bound can be what the immediate cleanup queue front waits for.
+    if (result != UnregisterResult::kEarlierRunning &&
+        request < cleanup_request_bound_.load(std::memory_order_seq_cst)) {
+      MinRunningNotifier min_running_notifier(&applier_);
+      std::lock_guard lock(mutex_);
+      if (!running_requests_closed_.load(std::memory_order_relaxed)) {
+        CleanTransactionsUnlocked(&min_running_notifier);
+      }
+      return;
+    }
+
+    MaybeProcessRemoveQueue();
+  }
+
+  // Remove queue entries wait for safe time, not for requests, so completing requests only
+  // check them at most once per kRemoveQueueCheckInterval, sooner than Poll.
+  void MaybeProcessRemoveQueue() EXCLUDES(mutex_) {
+    auto next = next_remove_queue_check_.load(std::memory_order_relaxed);
+    if (next == CoarseTimePoint::max()) {
+      return;
+    }
+    auto now = CoarseMonoClock::Now();
+    if (now < next || !next_remove_queue_check_.compare_exchange_strong(
+            next, now + kRemoveQueueCheckInterval, std::memory_order_relaxed)) {
+      return;
+    }
+    MinRunningNotifier min_running_notifier(&applier_);
+    std::lock_guard lock(mutex_);
+    if (!running_requests_closed_.load(std::memory_order_relaxed)) {
+      ProcessRemoveQueueUnlocked(&min_running_notifier);
+    }
+  }
+
+  // Shard locks are taken under mutex_, never the other way.
+  int64_t MinRunningRequest() REQUIRES(mutex_) {
+    int64_t result = std::numeric_limits<int64_t>::max();
+    running_requests_.ForEach([&result](RunningRequestsShard& shard) {
+      result = std::min(result, shard.MinRunning());
+    });
+    return result;
+  }
+
+  bool HasRunningRequests() {
+    bool result = false;
+    running_requests_.ForEach([&result](RunningRequestsShard& shard) {
+      result = result || shard.HasRunning();
+    });
+    return result;
+  }
+
+  bool HasRunningRequestsUnlocked() REQUIRES(running_requests_) {
+    bool result = false;
+    running_requests_.ForEach([&result](RunningRequestsShard& shard) {
+      result = result || shard.HasRunningUnlocked();
+    });
+    return result;
+  }
+
+  // Stored before a scan of the running requests, so a request that completes after the scan saw
+  // it running loads max or a bound that a later scan under mutex_ computed. Such a bound is below
+  // the request only if the queue front waits for an earlier request, whose completion runs the
+  // cleanup. Every store of a lower bound must follow such a scan.
+  void ResetCleanupRequestBound() REQUIRES(mutex_) {
+    cleanup_request_bound_.store(std::numeric_limits<int64_t>::max(), std::memory_order_seq_cst);
+  }
+
+  // front_waits_for_request: whether the scan of CleanTransactionsQueue found the immediate
+  // cleanup queue front waiting for a running request. A front that waits for something else
+  // (CDC retention, a tablet peer that is not running) is retried by Poll and
+  // SetIntentRetainOpIdAndTime, not by completing requests.
+  void UpdateCleanupRequestBoundUnlocked(FrontWaitsForRequest front_waits_for_request)
+      REQUIRES(mutex_) {
+    auto bound = !immediate_cleanup_queue_.empty() && front_waits_for_request
+        ? immediate_cleanup_queue_.front().request_id : 0;
+    cleanup_request_bound_.store(bound, std::memory_order_seq_cst);
   }
 
   // Cleans the intents those are consumed by consumers.
@@ -772,27 +863,32 @@ class TransactionParticipant::Impl
   void CleanTransactionsUnlocked(MinRunningNotifier* min_running_notifier) REQUIRES(mutex_) {
     ProcessRemoveQueueUnlocked(min_running_notifier);
 
-    CleanTransactionsQueue(&immediate_cleanup_queue_, min_running_notifier);
+    ResetCleanupRequestBound();
+    auto front_waits_for_request =
+        CleanTransactionsQueue(&immediate_cleanup_queue_, min_running_notifier);
     CleanTransactionsQueue(&graceful_cleanup_queue_, min_running_notifier);
+    UpdateCleanupRequestBoundUnlocked(front_waits_for_request);
   }
 
+  // Returns whether the queue front waits for a running request.
   template <class Queue>
-  void CleanTransactionsQueue(
+  FrontWaitsForRequest CleanTransactionsQueue(
       Queue* queue, MinRunningNotifier* min_running_notifier) REQUIRES(mutex_) {
     // The tablet peer is not ready yet, skip the clean up for now. Once the table peer is ready,
     // Poll will clean up the queue.
-    if (!participant_context_.IsRunning()) {
-      return;
+    if (!participant_context_.IsRunning() || queue->empty()) {
+      return FrontWaitsForRequest::kFalse;
     }
 
-    int64_t min_request = running_requests_.empty() ? std::numeric_limits<int64_t>::max()
-                                                    : running_requests_.front();
+    auto min_request = MinRunningRequest();
     HybridTime safe_time;
     OpId checkpoint_op_id = GetLatestCheckPointUnlocked();
     std::vector<PostApplyTransactionMetadata> post_apply_metadatas;
+    auto front_waits_for_request = FrontWaitsForRequest::kFalse;
     while (!queue->empty()) {
       const auto& front = queue->front();
-      if (front.request_id >= min_request) {
+      if (front.request_id > min_request) {
+        front_waits_for_request = FrontWaitsForRequest::kTrue;
         break;
       }
       if (!front.Ready(&participant_context_, &safe_time)) {
@@ -823,6 +919,7 @@ class TransactionParticipant::Impl
     }
 
     QueueWritePostApplyMetadata(std::move(post_apply_metadatas));
+    return front_waits_for_request;
   }
 
   void SignalAborted(const TransactionId& id) EXCLUDES(mutex_) override {
@@ -1223,7 +1320,7 @@ class TransactionParticipant::Impl
 
     if (cleanup_type == CleanupType::kGraceful) {
       graceful_cleanup_queue_.push_back(GracefulCleanupQueueEntry{
-        .request_id = request_serial_,
+        .request_id = LastRequestId(),
         .transaction_id = data.transaction_id,
         .reason = RemoveReason::kProcessCleanup,
         .required_safe_time = participant_context_.Now(),
@@ -1597,7 +1694,7 @@ class TransactionParticipant::Impl
       return txn->id();
     };
     VLOG_WITH_PREFIX(4) << "Transactions: " << AsString(transactions_, txn_to_id)
-                        << ", requests: " << AsString(running_requests_);
+                        << ", min running request: " << MinRunningRequest();
     return transactions_.size();
   }
 
@@ -1627,8 +1724,9 @@ class TransactionParticipant::Impl
     if (!remove_queue_.empty()) {
       result += "remove_queue_front: " + AsString(remove_queue_.front());
     }
-    if (!running_requests_.empty()) {
-      result += "running_requests_front: " + AsString(running_requests_.front());
+    if (auto min_request = MinRunningRequest();
+        min_request != std::numeric_limits<int64_t>::max()) {
+      result += "running_requests_front: " + AsString(min_request);
     }
     result += "}\n";
 
@@ -2137,6 +2235,17 @@ class TransactionParticipant::Impl
   }
 
   void ProcessRemoveQueueUnlocked(MinRunningNotifier* min_running_notifier) REQUIRES(mutex_) {
+    DoProcessRemoveQueueUnlocked(min_running_notifier);
+    if (remove_queue_.empty()) {
+      next_remove_queue_check_.store(CoarseTimePoint::max(), std::memory_order_relaxed);
+    } else if (next_remove_queue_check_.load(std::memory_order_relaxed) ==
+                   CoarseTimePoint::max()) {
+      next_remove_queue_check_.store(
+          CoarseMonoClock::Now() + kRemoveQueueCheckInterval, std::memory_order_relaxed);
+    }
+  }
+
+  void DoProcessRemoveQueueUnlocked(MinRunningNotifier* min_running_notifier) REQUIRES(mutex_) {
     if (!remove_queue_.empty()) {
       // When a transaction participant receives an "aborted" response from the coordinator,
       // it puts this transaction into a "remove queue", also storing the current hybrid
@@ -2274,7 +2383,10 @@ class TransactionParticipant::Impl
     OpId op_id = (**it).GetApplyOpId();
     const bool tablet_peer_running = participant_context_.IsRunning();
 
-    if (running_requests_.empty() && tablet_peer_running) {
+    // Before the scan, so the cleanup of the entry queued below runs once requests complete. See
+    // ResetCleanupRequestBound.
+    ResetCleanupRequestBound();
+    if (!HasRunningRequests() && tablet_peer_running) {
       auto result = HandleTransactionCleanup(it, reason, checkpoint_op_id);
 
       if (result.post_apply_metadata_entry.has_value()) {
@@ -2300,7 +2412,7 @@ class TransactionParticipant::Impl
     // DB, it is safe to complete removal at this point, because it means that there will be no more
     // queries to status of this transactions.
     immediate_cleanup_queue_.push_back(ImmediateCleanupQueueEntry {
-      .request_id = request_serial_,
+      .request_id = LastRequestId(),
       .transaction_id = (**it).id(),
       .reason = reason,
       .expected_deadlock_status = expected_deadlock_status,
@@ -2678,9 +2790,16 @@ class TransactionParticipant::Impl
       std::lock_guard lock(mutex_);
 
       ProcessRemoveQueueUnlocked(&min_running_notifier);
+      // Completing requests drive the immediate queue only while its front waits for one of them
+      // (bound between 0 and max). Otherwise, e.g. for a front held by CDC retention that expires,
+      // retry here. RemoveUnlocked leaves max when it removes its transaction without a scan.
+      auto bound = cleanup_request_bound_.load(std::memory_order_seq_cst);
       if (!immediate_cleanup_queue_.empty() &&
-          !immediate_cleanup_queue_.front().tablet_peer_running) {
-        CleanTransactionsQueue(&immediate_cleanup_queue_,  &min_running_notifier);
+          (!immediate_cleanup_queue_.front().tablet_peer_running || bound == 0 ||
+           bound == std::numeric_limits<int64_t>::max())) {
+        ResetCleanupRequestBound();
+        UpdateCleanupRequestBoundUnlocked(
+            CleanTransactionsQueue(&immediate_cleanup_queue_, &min_running_notifier));
       }
       CleanTransactionsQueue(&graceful_cleanup_queue_, &min_running_notifier);
       CleanDeadlockedTransactionsMapUnlocked();
@@ -3090,13 +3209,21 @@ class TransactionParticipant::Impl
   RWOperationCounter* pending_op_counter_blocking_rocksdb_shutdown_start_ = nullptr;
 
   Transactions transactions_;
-  // Ids of running requests, stored in increasing order.
-  std::deque<int64_t> running_requests_ GUARDED_BY(mutex_);
-  bool running_requests_closed_ = false;
-  // Ids of complete requests, minimal request is on top.
-  // Contains only ids greater than first running request id, otherwise entry is removed
-  // from both collections.
-  std::priority_queue<int64_t, std::vector<int64_t>, std::greater<void>> complete_requests_;
+
+  // Requests register in the shard of their CPU, so concurrent requests do not contend.
+  CpuSharded<RunningRequestsShard> running_requests_;
+  // Set under mutex_ with all shard locks held. The shard of a completing request no longer shows
+  // it running before the request takes mutex_ for its cleanup, so shutdown can close in between;
+  // the cleanup then must be skipped, since it uses participant_context_ (the tablet peer).
+  std::atomic<bool> running_requests_closed_{false};
+  // A completing request runs the cleanup of immediate_cleanup_queue_ when its id is below this
+  // bound: the queue front's request_id when the front waits for a running request, max from
+  // RemoveUnlocked or the start of a cleanup until the cleanup that follows, 0 otherwise, when
+  // Poll retries a non-empty queue. The graceful queue is processed by Poll.
+  std::atomic<int64_t> cleanup_request_bound_{0};
+  // When a completing request should next process remove_queue_, max when the queue is empty.
+  // Changed under mutex_, except that a completing request claims a check with a CAS.
+  std::atomic<CoarseTimePoint> next_remove_queue_check_{CoarseTimePoint::max()};
 
   // Queues of transaction ids that should be cleaned, paired with request that should be completed
   // in order to be able to do clean.
