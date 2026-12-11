@@ -1912,40 +1912,74 @@ class BackfillIndexRequest : public std::enable_shared_from_this<BackfillIndexRe
 
   CoarseTimePoint GetClientDeadline() const { return holder_->GetClientDeadline(); }
 
+  // The client deadline bounds the whole backfill (backfill_index_client_rpc_timeout_ms, 24h in
+  // release builds), but the master RPCs made while waiting on it return quickly. Giving each of
+  // them the client deadline would set controller timeouts above the 2h that Proxy::PrepareCall
+  // reports as DFATAL, once per progress poll (#31559). A master RPC that times out is re-sent
+  // until the client deadline passes, so a master outage fails the backfill no sooner than before.
+  Result<CoarseTimePoint> GetMasterRpcDeadline() const {
+    return std::min<CoarseTimePoint>(
+        GetClientDeadline(),
+        CoarseMonoClock::Now() + VERIFY_RESULT(client_.Get())->default_admin_operation_timeout());
+  }
+
   Status DoRun(const std::optional<TransactionMetadata>& txn_metadata) {
+    txn_metadata_ = txn_metadata;
+    return StartBackfill(Status::OK());
+  }
+
+  Status StartBackfill(const Status& status) {
+    RETURN_NOT_OK(status);
     VERIFY_RESULT(client_.Get())->BackfillIndexAsync(
-        index_id_, txn_metadata, GetClientDeadline(),
+        index_id_, txn_metadata_, VERIFY_RESULT(GetMasterRpcDeadline()),
         MakeCallback(&Self::HandleBackfillIndexResult));
     return Status::OK();
   }
 
   Status HandleBackfillIndexResult(Result<const TableId&>&& table_id) {
+    // Safe to resend: master answers a repeated BackfillIndex with success once the index is at
+    // DO_BACKFILL.
+    if (!table_id.ok() && ShouldResend(table_id.status())) {
+      return ScheduleWithBackoff(&Self::StartBackfill);
+    }
     table_id_ = VERIFY_RESULT_REF(std::move(table_id));
-    return ScheduleBackfillProgressCheck();
+    return ScheduleWithBackoff(&Self::CheckBackfillProgress);
   }
 
-  Status ScheduleBackfillProgressCheck() {
+  // Once the client deadline has passed, the RPC's own status is the one to report.
+  bool ShouldResend(const Status& status) const {
+    if (!status.IsTimedOut() || waiter_.ExpiredNow()) {
+      return false;
+    }
+    LOG(WARNING) << "Resending master RPC for backfill of " << index_id_ << ": " << status;
+    return true;
+  }
+
+  Status ScheduleWithBackoff(Status (Self::*method)(const Status&)) {
     waiter_.NextAttempt();
     SCHECK(!waiter_.ExpiredNow(), TimedOut, "Timed out waiting for Backfill Index");
     if (const auto delay = waiter_.DelayForNow(); delay > MonoDelta::kZero) {
       VERIFY_RESULT(client_.Get())->messenger()->scheduler().Schedule(
-          MakeCallback(&Self::CheckBackfillProgress), delay);
+          MakeCallback(method), delay);
       return Status::OK();
     }
-    return CheckBackfillProgress();
+    return std::invoke(method, this, Status::OK());
   }
 
-  Status CheckBackfillProgress(const Status& status = Status::OK()) {
+  Status CheckBackfillProgress(const Status& status) {
     RETURN_NOT_OK(status);
     VERIFY_RESULT(client_.Get())->IsBackfillIndexInProgressAsync(
-        table_id_, index_id_, GetClientDeadline(),
+        table_id_, index_id_, VERIFY_RESULT(GetMasterRpcDeadline()),
         MakeCallback(&Self::HandleIsBackfillIndexInProgressResult));
     return Status::OK();
   }
 
   Status HandleIsBackfillIndexInProgressResult(Result<bool>&& result) {
+    if (!result.ok() && ShouldResend(result.status())) {
+      return ScheduleWithBackoff(&Self::CheckBackfillProgress);
+    }
     if (VERIFY_RESULT(std::move(result))) {
-      return ScheduleBackfillProgressCheck();
+      return ScheduleWithBackoff(&Self::CheckBackfillProgress);
     }
     LOG(INFO) << "Backfilled index " << index_id_;
     holder_->RespondSuccess();
@@ -1964,6 +1998,7 @@ class BackfillIndexRequest : public std::enable_shared_from_this<BackfillIndexRe
   rpc::TypedPBRpcContextHolder<
       PgBackfillIndexRequestPB, PgBackfillIndexResponsePB, rpc::RpcCallPBParamsImpl> holder_;
 
+  std::optional<TransactionMetadata> txn_metadata_;
   TableId table_id_;
   TableId index_id_;
   CoarseBackoffWaiter waiter_;
