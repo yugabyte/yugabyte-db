@@ -529,7 +529,9 @@ public class DoCapacityReservation extends ServerSubTaskBase {
   }
 
   public static String getProviderStr(Provider provider, Universe universe) {
-    if (universe.getUniverseDetails().getPrimaryCluster().userIntent.isMulticloudSupport()) {
+    // Any cluster: a read replica can have provider specifications when the primary has none.
+    if (universe.getUniverseDetails().clusters.stream()
+        .anyMatch(c -> c.userIntent.isMulticloudSupport())) {
       SortedSet<UUID> s = new TreeSet<>();
       for (UniverseDefinitionTaskParams.Cluster cluster : universe.getUniverseDetails().clusters) {
         s.addAll(cluster.userIntent.getAllProviderUUIDs());

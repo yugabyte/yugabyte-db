@@ -1309,6 +1309,7 @@ public interface UserIntentMapper {
             .tserverSpecification(providerNodeSpecToNodeSpec(nodesSpecs.getTserverSpecification()))
             .masterSpecification(providerNodeSpecToNodeSpec(nodesSpecs.getMasterSpecification()))
             .build();
+    checkMasterNodeSpec(result.getMasterSpecification());
     if (nodesSpecs.getRegionNodesSpecs() != null) {
       result.setRegionNodesSpecs(
           nodesSpecs.getRegionNodesSpecs().stream()
@@ -1331,6 +1332,7 @@ public interface UserIntentMapper {
             .masterSpecification(
                 providerNodeSpecToNodeSpec(regionNodesSpec.getMasterSpecification()))
             .build();
+    checkMasterNodeSpec(result.getMasterSpecification());
     if (regionNodesSpec.getAzNodesSpecs() != null) {
       result.setAzNodesSpecs(
           regionNodesSpec.getAzNodesSpecs().stream()
@@ -1345,11 +1347,30 @@ public interface UserIntentMapper {
     if (azNodesSpec == null) {
       return null;
     }
-    return HierarchicalNodesSpec.AzNodesSpec.builder()
-        .azCode(azNodesSpec.getAzCode())
-        .tserverSpecification(providerNodeSpecToNodeSpec(azNodesSpec.getTserverSpecification()))
-        .masterSpecification(providerNodeSpecToNodeSpec(azNodesSpec.getMasterSpecification()))
-        .build();
+    HierarchicalNodesSpec.AzNodesSpec result =
+        HierarchicalNodesSpec.AzNodesSpec.builder()
+            .azCode(azNodesSpec.getAzCode())
+            .tserverSpecification(providerNodeSpecToNodeSpec(azNodesSpec.getTserverSpecification()))
+            .masterSpecification(providerNodeSpecToNodeSpec(azNodesSpec.getMasterSpecification()))
+            .build();
+    checkMasterNodeSpec(result.getMasterSpecification());
+    return result;
+  }
+
+  // cgroup_size limits postgres and backup_proxy_config is for backups, which run on tservers. The
+  // single-provider fields also have no room for them on masters, so a v1 edit would drop them.
+  static void checkMasterNodeSpec(HierarchicalNodesSpec.NodeSpec master) {
+    if (master == null) {
+      return;
+    }
+    if (master.getCgroupSize() != null) {
+      throw new PlatformServiceException(
+          Http.Status.BAD_REQUEST, "cgroup_size cannot be set in master_specification");
+    }
+    if (master.getBackupProxyConfig() != null) {
+      throw new PlatformServiceException(
+          Http.Status.BAD_REQUEST, "backup_proxy_config cannot be set in master_specification");
+    }
   }
 
   @Mapping(target = "storageSpec", source = "deviceInfo")
@@ -1512,6 +1533,7 @@ public interface UserIntentMapper {
     }
     if (masterSpec != null) {
       HierarchicalNodesSpec.NodeSpec master = resizeProviderNodeSpecToNodeSpec(masterSpec);
+      checkMasterNodeSpec(master);
       if (master != null) {
         master.mergeInto(target.getOrCreateMasterSpec());
       }
