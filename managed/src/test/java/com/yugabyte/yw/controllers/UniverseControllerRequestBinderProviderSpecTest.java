@@ -3,6 +3,8 @@
 package com.yugabyte.yw.controllers;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.eq;
@@ -16,6 +18,7 @@ import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.TestUtils;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
@@ -230,5 +233,87 @@ public class UniverseControllerRequestBinderProviderSpecTest {
               .cpuCoreCount,
           0.001);
     }
+  }
+
+  // v1 requests can't set or clear the flag the v2 API sets.
+  @Test
+  public void testKeepsStoredUseProviderSpecs() {
+    Universe universe = storedUniverse(twoProviders());
+    universe.getUniverseDetails().getPrimaryCluster().userIntent.useProviderSpecs = true;
+    UniverseDefinitionTaskParams request = request(twoProviders());
+
+    UniverseControllerRequestBinder.keepStoredUseProviderSpecs(request, universe);
+
+    assertTrue(request.getPrimaryCluster().userIntent.useProviderSpecs);
+  }
+
+  @Test
+  public void testIgnoresRequestedUseProviderSpecs() {
+    UniverseDefinitionTaskParams create = request(null);
+    create.getPrimaryCluster().userIntent.useProviderSpecs = true;
+
+    UniverseControllerRequestBinder.keepStoredUseProviderSpecs(create, null);
+
+    assertFalse(create.getPrimaryCluster().userIntent.useProviderSpecs);
+  }
+
+  // A new read replica takes the primary's value.
+  @Test
+  public void testNewClusterTakesPrimaryUseProviderSpecs() {
+    Universe universe = storedUniverse(twoProviders());
+    universe.getUniverseDetails().getPrimaryCluster().userIntent.useProviderSpecs = true;
+    UniverseDefinitionTaskParams request = request(twoProviders());
+    Cluster readReplica = new Cluster(ClusterType.ASYNC, new UserIntent());
+    request.clusters.add(readReplica);
+
+    UniverseControllerRequestBinder.keepStoredUseProviderSpecs(request, universe);
+
+    assertTrue(readReplica.userIntent.useProviderSpecs);
+  }
+
+  private static UserIntent singleProviderIntent(String instanceType) {
+    UserIntent userIntent = new UserIntent();
+    userIntent.provider = PROVIDER_1.toString();
+    userIntent.providerType = CloudType.aws;
+    userIntent.instanceType = instanceType;
+    return userIntent;
+  }
+
+  private static RuntimeConfGetter multicloudEnabled() {
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+    when(confGetter.getGlobalConf(GlobalConfKeys.multicloudEnabled)).thenReturn(true);
+    return confGetter;
+  }
+
+  @Test
+  public void testConvertsOnlyClustersStoredWithProviderSpecifications() {
+    UniverseDefinitionTaskParams stored = params(List.of(spec(PROVIDER_1, Map.of())));
+    Cluster storedReadReplica = new Cluster(ClusterType.ASYNC, singleProviderIntent("c5.large"));
+    stored.clusters.add(storedReadReplica);
+    UniverseDefinitionTaskParams request = params(null);
+    request.getPrimaryCluster().userIntent = singleProviderIntent("c5.xlarge");
+    Cluster readReplica = new Cluster(ClusterType.ASYNC, singleProviderIntent("c5.xlarge"));
+    readReplica.uuid = storedReadReplica.uuid;
+    request.clusters.add(readReplica);
+
+    Util.convertOldSchemaToProviderSpecifications(multicloudEnabled(), request, stored);
+
+    UserIntent primaryIntent = request.getPrimaryCluster().userIntent;
+    assertEquals(1, primaryIntent.providerSpecifications.size());
+    assertNull(primaryIntent.instanceType);
+    assertNull(readReplica.userIntent.providerSpecifications);
+    assertEquals("c5.xlarge", readReplica.userIntent.instanceType);
+  }
+
+  @Test
+  public void testConvertsNewClusterAsStoredPrimary() {
+    UniverseDefinitionTaskParams stored = params(List.of(spec(PROVIDER_1, Map.of())));
+    UniverseDefinitionTaskParams request = params(List.of(spec(PROVIDER_1, Map.of())));
+    Cluster readReplica = new Cluster(ClusterType.ASYNC, singleProviderIntent("c5.large"));
+    request.clusters.add(readReplica);
+
+    Util.convertOldSchemaToProviderSpecifications(multicloudEnabled(), request, stored);
+
+    assertEquals(1, readReplica.userIntent.providerSpecifications.size());
   }
 }

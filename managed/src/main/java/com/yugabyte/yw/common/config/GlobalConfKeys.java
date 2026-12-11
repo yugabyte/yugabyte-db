@@ -2625,6 +2625,18 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + "V1 API still pretend to use old schema.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Boolean> multicloudV2LegacyFieldsConversion =
+      new ConfKeyInfo<>(
+          "yb.multicloud.v2_legacy_fields_conversion",
+          ScopeType.GLOBAL,
+          "V2 API converts single-provider fields to provider specifications",
+          "When enabled, the v2 API shows and accepts a single provider specification as the"
+              + " single-provider fields for clusters not created or edited with provider_specs,"
+              + " and stores those fields as a provider specification as V1 does. When disabled,"
+              + " the v2 API shows and accepts stored provider specifications only as"
+              + " provider_specs.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Boolean> conditionalGetEnabled =
       new ConfKeyInfo<>(
           "yb.api.conditional_get.enabled",

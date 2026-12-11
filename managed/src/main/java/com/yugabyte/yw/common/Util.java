@@ -1250,6 +1250,63 @@ public class Util {
     }
   }
 
+  /** Whether the V2 API converts between the legacy fields and a single ProviderSpecification. */
+  public static boolean isV2LegacyFieldsConversionEnabled(RuntimeConfGetter confGetter) {
+    return confGetter.getGlobalConf(GlobalConfKeys.multicloudV2LegacyFieldsConversion);
+  }
+
+  /**
+   * For V2 API responses: a cluster that is not on provider_specs ({@link
+   * UserIntent#isProviderSpecsOnly}) shows its single provider specification as the legacy fields,
+   * as V1 does, whether or not multicloud is enabled now. Nothing is converted when {@link
+   * GlobalConfKeys#multicloudV2LegacyFieldsConversion} is off. Mutates {@code params} in place.
+   */
+  public static void convertSingleProviderSpecsToOldSchemaForV2(
+      RuntimeConfGetter confGetter, UniverseDefinitionTaskParams params) {
+    if (params == null
+        || params.clusters == null
+        || !isV2LegacyFieldsConversionEnabled(confGetter)) {
+      return;
+    }
+    for (Cluster cluster : params.clusters) {
+      UserIntent userIntent = cluster == null ? null : cluster.userIntent;
+      if (userIntent != null
+          && !userIntent.isProviderSpecsOnly()
+          && userIntent.providerSpecifications != null
+          && userIntent.providerSpecifications.size() == 1) {
+        doConvertSingleProviderSpecToOldSchema(userIntent);
+      }
+    }
+  }
+
+  /**
+   * For V2 API write paths: with {@link GlobalConfKeys#multicloudV2LegacyFieldsConversion} off, the
+   * V2 API shows a stored provider specification only as provider_specs, so each cluster that has
+   * one is on provider_specs from here on ({@link UserIntent#useProviderSpecs}).
+   */
+  public static void markProviderSpecsClustersWithoutConversionForV2(
+      RuntimeConfGetter confGetter, UniverseDefinitionTaskParams details) {
+    if (isV2LegacyFieldsConversionEnabled(confGetter)) {
+      return;
+    }
+    for (Cluster cluster : details.clusters) {
+      if (cluster.userIntent.isMulticloudSupport()) {
+        cluster.userIntent.useProviderSpecs = true;
+      }
+    }
+  }
+
+  /**
+   * For V2 API write paths: {@link #convertOldSchemaToProviderSpecifications}, as V1 does, unless
+   * {@link GlobalConfKeys#multicloudV2LegacyFieldsConversion} is off.
+   */
+  public static void convertOldSchemaToProviderSpecificationsForV2(
+      RuntimeConfGetter confGetter, UniverseDefinitionTaskParams params) {
+    if (isV2LegacyFieldsConversionEnabled(confGetter)) {
+      convertOldSchemaToProviderSpecifications(confGetter, params);
+    }
+  }
+
   /**
    * For V1 API write paths: convert a legacy single-provider UserIntent into a
    * ProviderSpecification. If the intent already has a single ProviderSpecification, missing old
@@ -1283,8 +1340,10 @@ public class Util {
 
   /**
    * Moves the legacy single-provider fields of {@code userIntent} into one ProviderSpecification,
-   * without checking whether multicloud is enabled. V2 does that when a request switches a cluster
-   * to provider_specs. The intent must have a provider and no provider specifications.
+   * without checking whether multicloud is enabled. V2 uses it where the cluster's state decides
+   * instead: when a request moves a cluster to provider_specs, and to store a single provider
+   * specification back after it was edited as the old fields. The intent must have a provider and
+   * no provider specifications.
    */
   public static void doConvertOldSchemaToProviderSpecification(UserIntent userIntent) {
     if (userIntent.providerType == null) {
@@ -1410,6 +1469,34 @@ public class Util {
     }
     for (Cluster cluster : params.clusters) {
       if (cluster != null) {
+        convertOldSchemaToProviderSpecification(confGetter, cluster.userIntent);
+      }
+    }
+  }
+
+  /**
+   * Applies {@link #convertOldSchemaToProviderSpecification} to each cluster of {@code params} that
+   * is stored with provider specifications in {@code storedDetails}. Deciding per cluster keeps a
+   * cluster on the old fields from being converted only because another cluster of the universe has
+   * specifications. A cluster the universe doesn't have yet follows the stored primary, since a
+   * read replica is on provider specifications exactly when its primary is.
+   */
+  public static void convertOldSchemaToProviderSpecifications(
+      RuntimeConfGetter confGetter,
+      UniverseDefinitionTaskParams params,
+      @Nullable UniverseDefinitionTaskParams storedDetails) {
+    if (params == null || params.clusters == null || storedDetails == null) {
+      return;
+    }
+    for (Cluster cluster : params.clusters) {
+      if (cluster == null) {
+        continue;
+      }
+      Cluster stored = cluster.uuid == null ? null : storedDetails.getClusterByUuid(cluster.uuid);
+      if (stored == null) {
+        stored = storedDetails.getPrimaryCluster();
+      }
+      if (stored != null && stored.userIntent != null && stored.userIntent.isMulticloudSupport()) {
         convertOldSchemaToProviderSpecification(confGetter, cluster.userIntent);
       }
     }
@@ -2691,8 +2778,13 @@ public class Util {
     return new IntentProviderInitializer(userIntent, providerUUID).setProviderType(cloudType);
   }
 
+  /** Kubernetes clusters stay on a single provider, so they never get provider specifications. */
+  public static boolean supportsProviderSpecifications(CloudType cloudType) {
+    return cloudType != CloudType.kubernetes;
+  }
+
   public static boolean isMulticloudEnabled(RuntimeConfGetter confGetter, CloudType cloudType) {
-    if (cloudType == CloudType.kubernetes) {
+    if (!supportsProviderSpecifications(cloudType)) {
       return false;
     }
     if (confGetter == null) { // Tests
@@ -2722,8 +2814,8 @@ public class Util {
     return null;
   }
 
+  /** Checks if any cluster of the universe uses providerSpecifications. */
   public static boolean isMulticloud(Universe universe) {
-    // Universe can't have both migrated and non-migrated so we can check any.
     return universe.getUniverseDetails().clusters.stream()
         .anyMatch(c -> c.userIntent.isMulticloudSupport());
   }

@@ -1355,6 +1355,17 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
 
     @ApiModelProperty public List<ProviderSpecification> providerSpecifications;
 
+    // Set by the v2 API when a request sets the cluster's provider_specs, and on every cluster with
+    // provider specifications while yb.multicloud.v2_legacy_fields_conversion is off. The v2 API
+    // then shows and accepts only provider_specs for the cluster; without it, a single provider
+    // specification is shown and edited as the single-provider fields. v1 clients can't change it:
+    // UniverseControllerRequestBinder keeps the stored value.
+    @ApiModelProperty(
+        hidden = true,
+        value = "YbaApi Internal. The cluster is managed through v2 provider_specs")
+    @YbaApi(visibility = YbaApiVisibility.INTERNAL, sinceYBAVersion = "2026.2.0.0")
+    public boolean useProviderSpecs;
+
     // The replication factor.
     @Constraints.Min(1)
     @ApiModelProperty
@@ -1784,6 +1795,7 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
       newUserIntent.universeName = universeName;
       newUserIntent.provider = provider;
       newUserIntent.providerType = providerType;
+      newUserIntent.useProviderSpecs = useProviderSpecs;
       newUserIntent.replicationFactor = replicationFactor;
       if (regionList != null) {
         newUserIntent.regionList = new ArrayList<>(regionList);
@@ -1857,6 +1869,17 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
     @JsonIgnore
     public boolean isMulticloudSupport() {
       return !CollectionUtils.isEmpty(providerSpecifications);
+    }
+
+    /**
+     * Whether the v2 API shows and accepts only provider_specs for this cluster. A cluster with
+     * several providers counts even without {@link #useProviderSpecs}, which older builds didn't
+     * set: its providers can't be shown as the single-provider fields.
+     */
+    @JsonIgnore
+    public boolean isProviderSpecsOnly() {
+      return useProviderSpecs
+          || (providerSpecifications != null && providerSpecifications.size() > 1);
     }
 
     public ProviderSpecification getProviderSpecification(UUID providerUUID) {
