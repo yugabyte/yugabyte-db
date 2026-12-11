@@ -96,7 +96,7 @@ extern bool YbIsInsertOnConflictReadBatchingPossible(ResultRelInfo *resultRelInf
  * strategy.  Pushdown takes precedence over the existing read-side
  * optimizations.
  */
-extern void YbInitIocStrategy(ResultRelInfo *resultRelInfo,
+extern void YbInitIocStrategy(ResultRelInfo *resultRelInfo, EState *estate,
 							  ModifyTable *node, int batch_size);
 
 /*
@@ -128,10 +128,10 @@ extern void YBCExecuteInsertForDb(Oid dboid,
 
 extern void YBCApplyWriteStmt(YbcPgStatement handle, Relation relation);
 
-extern bool YBCExecuteIocPushdown(Relation rel,
-								  TupleTableSlot *slot,
-								  EState *estate,
-								  OnConflictAction onConflictAction);
+extern YbcPgOnConflictOutcome YBCExecuteIocPushdown(ResultRelInfo *resultRelInfo,
+													TupleTableSlot *slot,
+													EState *estate,
+													ModifyTable *node);
 
 /*
  * Execute the insert outside of a transaction.

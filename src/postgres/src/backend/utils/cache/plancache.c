@@ -1317,9 +1317,12 @@ choose_custom_plan(CachedPlanSource *plansource, ParamListInfo boundParams)
 	 * be passed for the creation of the plan and hence we would need to
 	 * enforce a custom plan.
 	 *
-	 * INSERT ON CONFLICT is excluded from this rule because its pushdown plan
-	 * does not depend on bound parameter values.  Allowing it to use a generic
-	 * plan avoids replanning on every execution.
+	 * INSERT ON CONFLICT is excluded from this rule.  Its generic plan pushes
+	 * down whenever a custom plan would, except when a DO UPDATE SET entry
+	 * reads a parameter, which only a custom plan folds into a constant
+	 * (TODO(#39958)).  Forcing a custom plan for that case would also replan
+	 * statements that never push down, because only the executor checks the
+	 * target relation.
 	 */
 	if (plansource->gplan && list_length(plansource->gplan->stmt_list))
 	{

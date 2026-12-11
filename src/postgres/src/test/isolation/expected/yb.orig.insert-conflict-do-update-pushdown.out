@@ -1,0 +1,190 @@
+Parsed test spec with 2 sessions
+
+starting permutation: rc1 update1 rc2 upsert2 c1 c2 select2
+step rc1: BEGIN ISOLATION LEVEL READ COMMITTED;
+step update1: UPDATE upsert SET val = 's1', other = 's1' WHERE key = 1;
+step rc2: BEGIN ISOLATION LEVEL READ COMMITTED;
+step upsert2: INSERT INTO upsert VALUES (1, 's2', 's2') ON CONFLICT (key) DO UPDATE SET val = EXCLUDED.val RETURNING *; <waiting ...>
+step c1: COMMIT;
+step upsert2: <... completed>
+key|val|other
+---+---+-----
+  1|s2 |s1   
+(1 row)
+
+step c2: COMMIT;
+step select2: SELECT * FROM upsert;
+key|val|other
+---+---+-----
+  1|s2 |s1   
+(1 row)
+
+
+starting permutation: rc1 update1 rc2 upsert2 a1 c2 select2
+step rc1: BEGIN ISOLATION LEVEL READ COMMITTED;
+step update1: UPDATE upsert SET val = 's1', other = 's1' WHERE key = 1;
+step rc2: BEGIN ISOLATION LEVEL READ COMMITTED;
+step upsert2: INSERT INTO upsert VALUES (1, 's2', 's2') ON CONFLICT (key) DO UPDATE SET val = EXCLUDED.val RETURNING *; <waiting ...>
+step a1: ROLLBACK;
+step upsert2: <... completed>
+key|val|other
+---+---+-----
+  1|s2 |orig 
+(1 row)
+
+step c2: COMMIT;
+step select2: SELECT * FROM upsert;
+key|val|other
+---+---+-----
+  1|s2 |orig 
+(1 row)
+
+
+starting permutation: rc1 delete1 rc2 upsert2 c1 c2 select2
+step rc1: BEGIN ISOLATION LEVEL READ COMMITTED;
+step delete1: DELETE FROM upsert WHERE key = 1;
+step rc2: BEGIN ISOLATION LEVEL READ COMMITTED;
+step upsert2: INSERT INTO upsert VALUES (1, 's2', 's2') ON CONFLICT (key) DO UPDATE SET val = EXCLUDED.val RETURNING *; <waiting ...>
+step c1: COMMIT;
+step upsert2: <... completed>
+key|val|other
+---+---+-----
+  1|s2 |s2   
+(1 row)
+
+step c2: COMMIT;
+step select2: SELECT * FROM upsert;
+key|val|other
+---+---+-----
+  1|s2 |s2   
+(1 row)
+
+
+starting permutation: rc1 delete1 rc2 upsert2 a1 c2 select2
+step rc1: BEGIN ISOLATION LEVEL READ COMMITTED;
+step delete1: DELETE FROM upsert WHERE key = 1;
+step rc2: BEGIN ISOLATION LEVEL READ COMMITTED;
+step upsert2: INSERT INTO upsert VALUES (1, 's2', 's2') ON CONFLICT (key) DO UPDATE SET val = EXCLUDED.val RETURNING *; <waiting ...>
+step a1: ROLLBACK;
+step upsert2: <... completed>
+key|val|other
+---+---+-----
+  1|s2 |orig 
+(1 row)
+
+step c2: COMMIT;
+step select2: SELECT * FROM upsert;
+key|val|other
+---+---+-----
+  1|s2 |orig 
+(1 row)
+
+
+starting permutation: rc1 lock1 rc2 upsert2 c1 c2 select2
+step rc1: BEGIN ISOLATION LEVEL READ COMMITTED;
+step lock1: SELECT * FROM upsert WHERE key = 1 FOR UPDATE;
+key|val |other
+---+----+-----
+  1|orig|orig 
+(1 row)
+
+step rc2: BEGIN ISOLATION LEVEL READ COMMITTED;
+step upsert2: INSERT INTO upsert VALUES (1, 's2', 's2') ON CONFLICT (key) DO UPDATE SET val = EXCLUDED.val RETURNING *; <waiting ...>
+step c1: COMMIT;
+step upsert2: <... completed>
+key|val|other
+---+---+-----
+  1|s2 |orig 
+(1 row)
+
+step c2: COMMIT;
+step select2: SELECT * FROM upsert;
+key|val|other
+---+---+-----
+  1|s2 |orig 
+(1 row)
+
+
+starting permutation: rc1 update1 upsert2ac c1 select2
+step rc1: BEGIN ISOLATION LEVEL READ COMMITTED;
+step update1: UPDATE upsert SET val = 's1', other = 's1' WHERE key = 1;
+step upsert2ac: INSERT INTO upsert VALUES (1, 's2', 's2') ON CONFLICT (key) DO UPDATE SET val = EXCLUDED.val RETURNING *; <waiting ...>
+step c1: COMMIT;
+step upsert2ac: <... completed>
+key|val|other
+---+---+-----
+  1|s2 |s1   
+(1 row)
+
+step select2: SELECT * FROM upsert;
+key|val|other
+---+---+-----
+  1|s2 |s1   
+(1 row)
+
+
+starting permutation: rr2 read2 rc1 update1 c1 upsert2 c2 select2
+step rr2: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step read2: SELECT * FROM upsert;
+key|val |other
+---+----+-----
+  1|orig|orig 
+(1 row)
+
+step rc1: BEGIN ISOLATION LEVEL READ COMMITTED;
+step update1: UPDATE upsert SET val = 's1', other = 's1' WHERE key = 1;
+step c1: COMMIT;
+step upsert2: INSERT INTO upsert VALUES (1, 's2', 's2') ON CONFLICT (key) DO UPDATE SET val = EXCLUDED.val RETURNING *;
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step c2: COMMIT;
+step select2: SELECT * FROM upsert;
+key|val|other
+---+---+-----
+  1|s1 |s1   
+(1 row)
+
+
+starting permutation: rr2 read2 rc1 delete1 c1 upsert2 c2 select2
+step rr2: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step read2: SELECT * FROM upsert;
+key|val |other
+---+----+-----
+  1|orig|orig 
+(1 row)
+
+step rc1: BEGIN ISOLATION LEVEL READ COMMITTED;
+step delete1: DELETE FROM upsert WHERE key = 1;
+step c1: COMMIT;
+step upsert2: INSERT INTO upsert VALUES (1, 's2', 's2') ON CONFLICT (key) DO UPDATE SET val = EXCLUDED.val RETURNING *;
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step c2: COMMIT;
+step select2: SELECT * FROM upsert;
+key|val|other
+---+---+-----
+(0 rows)
+
+
+starting permutation: sr1 upsert1 sr2 upsert2 c1 c2 select2
+step sr1: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step upsert1: INSERT INTO upsert VALUES (1, 's1', 's1') ON CONFLICT (key) DO UPDATE SET val = EXCLUDED.val RETURNING *;
+key|val|other
+---+---+-----
+  1|s1 |orig 
+(1 row)
+
+step sr2: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step upsert2: INSERT INTO upsert VALUES (1, 's2', 's2') ON CONFLICT (key) DO UPDATE SET val = EXCLUDED.val RETURNING *; <waiting ...>
+step c1: COMMIT;
+step upsert2: <... completed>
+key|val|other
+---+---+-----
+  1|s2 |orig 
+(1 row)
+
+step c2: COMMIT;
+step select2: SELECT * FROM upsert;
+key|val|other
+---+---+-----
+  1|s2 |orig 
+(1 row)
+

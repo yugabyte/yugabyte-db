@@ -1,0 +1,2 @@
+test: yb.port.insert-conflict-do-update
+test: yb.orig.insert-conflict-do-update-pushdown
