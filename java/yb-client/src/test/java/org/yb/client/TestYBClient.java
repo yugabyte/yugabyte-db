@@ -655,7 +655,7 @@ public class TestYBClient extends BaseYBClientTest {
 
     String uuid = null;
     for (ServerInfo server : syncClient.listTabletServers().getTabletServersList()) {
-      if (server.getRegisteredHosts().contains(target.getHost())
+      if (server.getHost().equals(target.getHost())
           && server.getPort() == target.getPort()) {
         uuid = server.getUuid();
       }
