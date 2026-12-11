@@ -727,6 +727,10 @@ DEFINE_test_flag(bool, cdcsdk_disable_stream_drop_during_db_drop, false,
 DEFINE_test_flag(int32, delay_at_start_of_schedule_post_tablet_create_tasks_ms, 0,
     "Sleep at the start of SchedulePostTabletCreationTasks.");
 
+DEFINE_test_flag(bool, pause_before_removing_deleted_tables_from_map, false,
+    "Pause CleanUpDeletedTables after it has collected the DELETED tables and before it removes "
+    "them from the table map.");
+
 DECLARE_bool(create_initial_sys_catalog_snapshot);
 DECLARE_bool(enable_pg_cron);
 DECLARE_bool(enable_truncate_cdcsdk_table);
@@ -8585,10 +8589,16 @@ void CatalogManager::CleanUpDeletedTables(const LeaderEpoch& epoch) {
   }
 
   if (!tables_to_remove_from_map.empty()) {
+    TEST_PAUSE_IF_FLAG(TEST_pause_before_removing_deleted_tables_from_map);
     LockGuard lock(mutex_);
     auto table_map_checkout = tables_.CheckOut();
+    // Since the copy of tables_ above, CreateTableInMemory may have replaced a DELETED YSQL table
+    // with a new one that has the same id (example: pg_upgrade recreating template1). Erase only
+    // the ids that still map to the DELETED table.
     for (const auto table : tables_to_remove_from_map) {
-      table_map_checkout->Erase(table->id());
+      if (table_map_checkout->FindTableOrNull(table->id()).get() == table) {
+        table_map_checkout->Erase(table->id());
+      }
     }
     auto tablet_map_checkout = tablet_map_.CheckOut();
     for (const auto& tablet_map : tablets_to_remove_from_map) {
