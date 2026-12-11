@@ -38,6 +38,7 @@ import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.forms.ResizeNodeParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
@@ -53,6 +54,7 @@ import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
@@ -67,7 +69,9 @@ import javax.annotation.Nullable;
 import org.apache.commons.lang3.time.DateUtils;
 import org.junit.Before;
 import org.junit.Test;
+import org.yb.client.ListLiveTabletServersResponse;
 import org.yb.client.ListMasterRaftPeersResponse;
+import org.yb.util.TabletServerInfo;
 import play.libs.Json;
 
 /**
@@ -1208,6 +1212,207 @@ public class RollbackResizeNodeTest extends UpgradeTaskTest {
     for (NodeDetails node :
         Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getNodes()) {
       assertEquals(node.nodeName, NodeDetails.NodeState.Live, node.state);
+    }
+  }
+
+  @Test
+  public void testRollbackRefusesUnknownTserver() {
+    seedFailedResize(/* changeInstance */ true, /* growVolume */ false, /* changeIops */ false);
+    enableClusterConsistencyCheck();
+    List<String> liveIps = tserverIps();
+    liveIps.add("10.9.9.9");
+    stubLiveTabletServers(liveIps);
+
+    ResizeNodeParams rollbackParams = createRollbackParams();
+    // Precheck-only, so the failing check doesn't retry for its full two minutes.
+    rollbackParams.setRunOnlyPrechecks(true);
+    TaskInfo taskInfo = submitRollback(rollbackParams);
+    assertEquals(Failure, taskInfo.getTaskState());
+    TaskInfo check =
+        taskInfo.getSubTasks().stream()
+            .filter(t -> t.getTaskType() == TaskType.CheckForClusterServers)
+            .findFirst()
+            .orElseThrow();
+    assertEquals(Failure, check.getTaskState());
+    assertThat(check.getErrorMessage(), containsString("Unexpected TSERVER: 10.9.9.9"));
+  }
+
+  @Test
+  public void testRollbackConsistencyCheckAllowsStoppedTserver() {
+    // One of three masters left stopped: the others still elect a leader, so the check runs.
+    seedFailedResize(/* changeInstance */ true, /* growVolume */ false, /* changeIops */ false);
+    String stoppedNode = firstNodeName();
+    markLeftStopped(Set.of(stoppedNode));
+    enableClusterConsistencyCheck();
+    List<String> liveIps = tserverIps();
+    liveIps.remove(
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+            .getNode(stoppedNode)
+            .cloudInfo
+            .private_ip);
+    stubLiveTabletServers(liveIps);
+
+    TaskInfo taskInfo = submitRollback(createRollbackParams());
+    assertEquals(Success, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .anyMatch(t -> t.getTaskType() == TaskType.CheckForClusterServers));
+    assertTrue(startsServer(taskInfo, stoppedNode));
+  }
+
+  @Test
+  public void testRollbackConsistencyCheckRefusesWithNoMasterLeader() throws Exception {
+    // As on RF1, where the only master is left stopped: with no master leader, the consistency
+    // check fails and refuses the rollback.
+    seedFailedResize(/* changeInstance */ true, /* growVolume */ false, /* changeIops */ false);
+    Set<String> stoppedMasters =
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getMasters().stream()
+            .limit(2)
+            .map(n -> n.nodeName)
+            .collect(Collectors.toSet());
+    markLeftStopped(stoppedMasters);
+    enableClusterConsistencyCheck();
+    when(mockClient.getLeaderMasterHostAndPort()).thenReturn(null);
+
+    ResizeNodeParams rollbackParams = createRollbackParams();
+    rollbackParams.setRunOnlyPrechecks(true);
+    TaskInfo taskInfo = submitRollback(rollbackParams);
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertEquals(
+        Failure,
+        taskInfo.getSubTasks().stream()
+            .filter(t -> t.getTaskType() == TaskType.CheckForClusterServers)
+            .findFirst()
+            .orElseThrow()
+            .getTaskState());
+  }
+
+  @Test
+  public void testRollbackRunsConsistencyCheckAfterIopsAndGFlagsResizeFailedInDiskUpdate() {
+    // Disk_Update set every node Resizing with its processes up and failed before the gflags
+    // restart. The rollback restarts every master to revert the gflags, but they have a leader.
+    SpecificGFlags beforeFlags =
+        SpecificGFlags.construct(Map.of("master-before", "1"), Map.of("tserver-before", "2"));
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u ->
+                u.getUniverseDetails().getPrimaryCluster().userIntent.specificGFlags = beforeFlags);
+    seedFailedResize(/* changeInstance */ false, /* growVolume */ false, /* changeIops */ true);
+    seedFailedResizeTargetGFlags(
+        SpecificGFlags.construct(Map.of("master-before", "5"), Map.of("added-tserver", "y")));
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> u.getNodes().forEach(n -> n.state = NodeDetails.NodeState.Resizing));
+    stubCloudState(
+        DEFAULT_INSTANCE_TYPE,
+        NEW_DISK_IOPS,
+        NEW_DISK_THROUGHPUT,
+        DEFAULT_VOLUME_SIZE,
+        Instant.now().minus(Duration.ofHours(48)));
+    enableClusterConsistencyCheck();
+    stubLiveTabletServers(tserverIps());
+
+    ResizeNodeParams rollbackParams = createRollbackParams();
+    rollbackParams.getPrimaryCluster().userIntent.specificGFlags = beforeFlags;
+    rollbackParams.masterGFlags = new HashMap<>();
+    rollbackParams.tserverGFlags = new HashMap<>();
+    rollbackParams.getPrimaryCluster().userIntent.deviceInfo.diskIops = DEFAULT_DISK_IOPS;
+    rollbackParams.getPrimaryCluster().userIntent.deviceInfo.throughput = DEFAULT_DISK_THROUGHPUT;
+    rollbackParams.setRunOnlyPrechecks(true);
+    TaskInfo taskInfo = submitRollback(rollbackParams);
+    assertEquals(Success, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .anyMatch(t -> t.getTaskType() == TaskType.CheckForClusterServers));
+  }
+
+  @Test
+  public void testRollbackSkipNodeChecksSkipsConsistencyCheck() {
+    seedFailedResize(/* changeInstance */ true, /* growVolume */ false, /* changeIops */ false);
+    enableClusterConsistencyCheck();
+    List<String> liveIps = tserverIps();
+    liveIps.add("10.9.9.9");
+    stubLiveTabletServers(liveIps);
+
+    ResizeNodeParams rollbackParams = createRollbackParams();
+    rollbackParams.skipNodeChecks = true;
+    rollbackParams.setRunOnlyPrechecks(true);
+    TaskInfo taskInfo = submitRollback(rollbackParams);
+    assertEquals(Success, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.CheckForClusterServers));
+  }
+
+  @Test
+  public void testDiskOnlyRollbackSkipsConsistencyCheck() {
+    // The forward disk-only resize skips its prechecks, and so does reverting it.
+    seedFailedResize(/* changeInstance */ false, /* growVolume */ false, /* changeIops */ true);
+    stubCloudState(
+        DEFAULT_INSTANCE_TYPE,
+        NEW_DISK_IOPS,
+        NEW_DISK_THROUGHPUT,
+        DEFAULT_VOLUME_SIZE,
+        Instant.now().minus(Duration.ofHours(48)));
+    enableClusterConsistencyCheck();
+    List<String> liveIps = tserverIps();
+    liveIps.add("10.9.9.9");
+    stubLiveTabletServers(liveIps);
+
+    ResizeNodeParams rollbackParams = createRollbackParams();
+    rollbackParams.getPrimaryCluster().userIntent.deviceInfo.diskIops = DEFAULT_DISK_IOPS;
+    rollbackParams.getPrimaryCluster().userIntent.deviceInfo.throughput = DEFAULT_DISK_THROUGHPUT;
+    rollbackParams.setRunOnlyPrechecks(true);
+    TaskInfo taskInfo = submitRollback(rollbackParams);
+    assertEquals(Success, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.CheckForClusterServers));
+  }
+
+  /** The failed resize stopped these nodes, then failed back on the before type. */
+  private void markLeftStopped(Set<String> nodeNames) {
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u ->
+                nodeNames.forEach(
+                    name -> {
+                      NodeDetails node = u.getNode(name);
+                      node.cloudInfo.instance_type = DEFAULT_INSTANCE_TYPE;
+                      node.state = NodeDetails.NodeState.Resizing;
+                    }));
+  }
+
+  private void enableClusterConsistencyCheck() {
+    factory
+        .forUniverse(defaultUniverse)
+        .setValue(UniverseConfKeys.verifyClusterStateBeforeTask.getKey(), "true");
+  }
+
+  private List<String> tserverIps() {
+    return Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getNodes().stream()
+        .filter(n -> n.isTserver)
+        .map(n -> n.cloudInfo.private_ip)
+        .sorted()
+        .collect(Collectors.toCollection(ArrayList::new));
+  }
+
+  private void stubLiveTabletServers(List<String> ips) {
+    List<TabletServerInfo> servers = new ArrayList<>();
+    for (String ip : ips) {
+      TabletServerInfo info = new TabletServerInfo();
+      info.setPrivateRpcAddress(HostAndPort.fromParts(ip, 9100));
+      servers.add(info);
+    }
+    ListLiveTabletServersResponse response = mock(ListLiveTabletServersResponse.class);
+    when(response.getTabletServers()).thenReturn(servers);
+    try {
+      when(mockClient.listLiveTabletServers()).thenReturn(response);
+    } catch (Exception e) {
+      throw new RuntimeException(e);
     }
   }
 
