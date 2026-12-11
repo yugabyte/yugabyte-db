@@ -12,6 +12,8 @@ import {
 } from '@yugabyte-ui-library/core';
 import { QUERY_KEY, api } from '@app/redesign/features/universe/universe-form/utils/api';
 import {
+  BaselineDiskLimitExceeded,
+  getBaselineDiskLimitWarnings,
   getDeviceInfoFromInstance,
   getIopsByStorageType,
   getStorageTypeOptions,
@@ -205,6 +207,8 @@ export const VolumeInfoField: FC<VolumeInfoFieldProps> = ({
 
   //render
   if (!instance) return null;
+
+  const limitWarnings = getBaselineDiskLimitWarnings(instance, fieldValue);
 
   const { volumeDetailsList } = instance?.instanceTypeDetails;
   const { volumeType } = volumeDetailsList[0];
@@ -499,6 +503,23 @@ export const VolumeInfoField: FC<VolumeInfoFieldProps> = ({
     );
   };
 
+  const renderBaselineLimitWarning = (
+    exceeded: BaselineDiskLimitExceeded | undefined,
+    messageKey: string
+  ) => {
+    if (!exceeded) return null;
+    return (
+      <Box mt={1} sx={{ maxWidth: 480 }}>
+        <YBHelper variant={YBHelperVariants.WARNING}>
+          {t(messageKey, {
+            requested: exceeded.requested,
+            baseline: Math.floor(exceeded.baseline)
+          })}
+        </YBHelper>
+      </Box>
+    );
+  };
+
   const isGcpDedicatedUniverse = provider?.code === CloudType.gcp && useDedicatedNodes;
   return (
     <Controller
@@ -532,7 +553,15 @@ export const VolumeInfoField: FC<VolumeInfoFieldProps> = ({
               {fieldValue.storageType && !isGcpDedicatedUniverse && (
                 <Box display="flex" width="100%" flexDirection="column">
                   {renderDiskIops()}
+                  {renderBaselineLimitWarning(
+                    limitWarnings.iops,
+                    'createUniverseV2.instanceSettings.baselineIopsExceeded'
+                  )}
                   {renderThroughput()}
+                  {renderBaselineLimitWarning(
+                    limitWarnings.throughput,
+                    'createUniverseV2.instanceSettings.baselineThroughputExceeded'
+                  )}
                 </Box>
               )}
             </Box>

@@ -11,6 +11,7 @@ import {
 import {
   CloudType,
   DeviceInfo,
+  getBaselineDiskLimits,
   InstanceType,
   RunTimeConfigEntry,
   StorageType
@@ -191,6 +192,42 @@ export const getThroughputByStorageType = (storageType: StorageType) => {
     return HB_DEFAULT_DISK_THROUGHPUT;
   }
   return null;
+};
+
+export interface BaselineDiskLimitExceeded {
+  requested: number;
+  baseline: number;
+}
+
+export const getBaselineDiskLimitWarnings = (
+  instance: InstanceType,
+  deviceInfo: DeviceInfo | null
+) => {
+  const warnings: { throughput?: BaselineDiskLimitExceeded; iops?: BaselineDiskLimitExceeded } = {};
+  const storageType = deviceInfo?.storageType;
+  const numVolumes = deviceInfo?.numVolumes;
+  if (!storageType || !numVolumes) return warnings;
+
+  const limits = getBaselineDiskLimits(instance.instanceTypeDetails, storageType);
+
+  // Backend stores MB/s; throughput is entered in MiB/s.
+  const baselineMiBps = limits?.throughputMBps
+    ? (limits.throughputMBps * 1_000_000) / 1_048_576
+    : null;
+  const totalThroughput = numVolumes * (deviceInfo?.throughput ?? 0);
+  if (
+    getThroughputByStorageType(storageType) !== null &&
+    baselineMiBps &&
+    totalThroughput > baselineMiBps
+  ) {
+    warnings.throughput = { requested: totalThroughput, baseline: baselineMiBps };
+  }
+
+  const totalIops = numVolumes * (deviceInfo?.diskIops ?? 0);
+  if (getIopsByStorageType(storageType) !== null && limits?.iops && totalIops > limits.iops) {
+    warnings.iops = { requested: totalIops, baseline: limits.iops };
+  }
+  return warnings;
 };
 
 export const getThroughputByIops = (
