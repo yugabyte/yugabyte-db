@@ -122,6 +122,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -3252,6 +3253,16 @@ public class UniverseCRUDHandler {
               universe.getUniverseDetails().nodePrefix, taskParams.nodePrefix));
     }
 
+    // Ahead of the update options check, which reports a TLS-only change as having no changes.
+    checkEncryptionInTransitUnchanged(universe, taskParams);
+    // The edit keeps the stored CAs, which change through the TLS toggle and cert rotation tasks.
+    // The edit task saves the request's clientRootCA and rootAndClientRootCASame and gives new
+    // nodes its client CA, and clients such as the CLI leave them out (an omitted
+    // rootAndClientRootCASame reads as true).
+    taskParams.rootCA = universeDetails.rootCA;
+    taskParams.setClientRootCA(universeDetails.getRawClientRootCA());
+    taskParams.rootAndClientRootCASame = universeDetails.rootAndClientRootCASame;
+
     for (Cluster cluster : taskParams.clusters) {
       cluster.userIntent.setManagedLoadBalancer(
           ManagedLoadBalancerUtil.getEditedSetting(
@@ -3518,6 +3529,45 @@ public class UniverseCRUDHandler {
       if (CollectionUtils.isNotEmpty(toBeAdded)) {
         newCluster.validateProxyConfig(newIntent, toBeAdded);
       }
+    }
+  }
+
+  /**
+   * TLS changes go through the TLS toggle task, which updates every cluster and the certificates
+   * together. An edit applies them only to the nodes it adds or rolls; on Kubernetes it also
+   * deletes the TLS Secrets that the master pods it doesn't roll still mount.
+   */
+  private static void checkEncryptionInTransitUnchanged(
+      Universe universe, UniverseDefinitionTaskParams taskParams) {
+    Set<String> changes = new LinkedHashSet<>();
+    for (Cluster newCluster : taskParams.clusters) {
+      UserIntent curIntent = universe.getCluster(newCluster.uuid).userIntent;
+      UserIntent newIntent = newCluster.userIntent;
+      addIfChanged(
+          changes,
+          "enableNodeToNodeEncrypt",
+          curIntent.enableNodeToNodeEncrypt,
+          newIntent.enableNodeToNodeEncrypt);
+      addIfChanged(
+          changes,
+          "enableClientToNodeEncrypt",
+          curIntent.enableClientToNodeEncrypt,
+          newIntent.enableClientToNodeEncrypt);
+    }
+    if (!changes.isEmpty()) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          String.format(
+              "Cannot change encryption in transit through EditUniverse (%s). Use the TLS toggle"
+                  + " (upgrade/tls) API instead.",
+              String.join(", ", changes)));
+    }
+  }
+
+  private static void addIfChanged(
+      Set<String> changes, String field, Object current, Object requested) {
+    if (!Objects.equals(current, requested)) {
+      changes.add(String.format("%s from %s to %s", field, current, requested));
     }
   }
 
