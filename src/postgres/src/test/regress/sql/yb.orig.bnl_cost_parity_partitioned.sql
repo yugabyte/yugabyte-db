@@ -1,24 +1,46 @@
 -- Cost parity of the four join methods over a partitioned inner relation, with
--- the planner's own choice.  The joins are yb.orig.bnl_cost_parity's #30580
--- unique-key probes with ce.rP, a partitioned copy of ce.r, as the inner; one
--- partition of ce.rP is itself partitioned.  The batched nested loop takes the
--- batch in every partition and does the least work.  chosen is the join method
--- planned when the hint fixes only the join order.  Without an Append whose
--- partitions all take the batch, the BNL rows fail the plan validation and
+-- the planner's own choice.  The inner is ce.rP or ce.rP16, two partitioned
+-- copies of ce.r, and the joins on the partition key are
+-- yb.orig.bnl_cost_parity's #30580 unique-key probes.  chosen is the join
+-- method planned when the hint fixes only the join order.  The batched nested
+-- loop needs an Append in which every partition's scan takes the batch of
+-- keys.  Without such an Append, the BNL rows fail the plan validation and
 -- chosen is never BNL (#35384, #35551).
 --
--- With a 256-row outer the planner chooses the batched nested loop on cost.
--- With a 1024-row outer it chooses the merge join: the batched nested loop is
--- costed as if every key of the batch matched in every partition, including
--- the partitions that run-time pruning skips, which comes to about the
--- partition count times its cost over ce.r (#35742).
+-- Cases:
+--   601-633  ce.rP, which has four leaf partitions (one of its three
+--            partitions is itself partitioned), joined on its partition key
+--            pk: inner, semi and anti joins with a 256-, 1024-, 1- and 16-row
+--            outer.
+--   641      ce.rP joined on b, which is not its partition key: an inner join
+--            with a 4-row outer.
+--   651-653  ce.rP16, which has 16 partitions, joined on its partition key:
+--            inner joins with a 1-, 16- and 256-row outer.
+--
+-- Join on the partition key.  The nested loop reads one partition for each
+-- outer row, and the batched nested loop reads the partitions that hold the
+-- keys of the batch.  The batched nested loop makes the fewest requests,
+-- except with the 1-row outer, where the two nested loops make the same two
+-- requests.  The nested loop is costed for one partition for each outer row.
+-- The batched nested loop is costed for the partitions that a batch is
+-- expected to reach if its keys are spread over the partitions as the
+-- table's rows are.  With the 1-row outer, the two nested loops are costed
+-- alike.  The planner chooses the batched nested loop, except with the
+-- 1024-row outer, where it chooses the merge join, which makes 7 requests
+-- where the batched nested loop makes 3 or 4.  The keys of ce.s are in two of
+-- ce.rP's four leaf partitions, and the batched nested loop is costed for all
+-- four.
+-- 611-613 fail until the cost follows where the outer rows' keys are (#34914).
+--
+-- Join on b.  Both nested loops read every partition, for each outer row or
+-- for the batch, and both are costed for every partition.  The planner
+-- chooses the batched nested loop, which makes the fewest requests.
 --
 -- DEPENDENCY: yb.orig.bnl_cost_parity_setup
 --
 -- The columns are those of yb.orig.bnl_cost_parity's #30580 report.  Unlike
 -- that report, this one also prints the queries whose cost and work orders
--- agree, because the planner's choice of the batched nested loop on the
--- 256-row outers is part of the assertion.
+-- agree, because the planner's choice is part of the assertion.
 \c bnl_cost_parity_test
 set client_min_messages to 'warning';
 
@@ -44,15 +66,43 @@ create table ce.rP_mid_hi partition of ce.rP_mid for values from (6000) to (8000
     with (colocation = off);
 create table ce.rP_hi partition of ce.rP for values from (8000) to (maxvalue)
     with (colocation = off);
+create index nonconcurrently on ce.rP (b asc);
 alter table ce.rP alter column e set statistics 10000;
 insert into ce.rP select * from ce.r;
 analyze ce.rP;
+
+create table ce.rP16 (
+    pk int,
+    a int,
+    a5 int,
+    b int,
+    c char(10),
+    d int,
+    e int,
+    bl bool,
+    v char(666),
+    primary key (pk asc)
+) partition by range (pk);
+do $$
+begin
+    for i in 0..15 loop
+        execute format(
+            'create table ce.rP16_%s partition of ce.rP16'
+            ' for values from (%s) to (%s) with (colocation = off)',
+            i,
+            case when i = 0 then 'minvalue' else (i * 800)::text end,
+            case when i = 15 then 'maxvalue' else ((i + 1) * 800)::text end);
+    end loop;
+end $$;
+alter table ce.rP16 alter column e set statistics 10000;
+insert into ce.rP16 select * from ce.r;
+analyze ce.rP16;
 
 delete from queries;
 delete from query_method_hints;
 insert into queries (qid, descr, query)
 with outers(qoff, n) as (
-    values (0, 256), (10, 1024)
+    values (0, 256), (10, 1024), (20, 1), (30, 16)
 ),
 base(qid, descr, tmpl) as (
     values
@@ -66,6 +116,16 @@ base(qid, descr, tmpl) as (
 select b.qid + o.qoff, b.descr || ' ' || o.n || '-outer',
        replace(b.tmpl, '@N@', o.n::text)
 from base b, outers o;
+
+insert into queries (qid, descr, query) values
+    (641, 'b  inner 4-outer',
+        'select s.id from ce.s s join ce.rP r on r.b = s.x where s.z <= 4 and r.e <= 600 order by s.x');
+
+insert into queries (qid, descr, query)
+select 650 + o.i, 'rP16 pk ' || o.n || '-outer',
+       replace('select s.id from ce.s s join ce.rP16 r on r.pk = s.id where s.z <= @N@ and r.e <= 600 order by s.id',
+               '@N@', o.n::text)
+from (values (1, 1), (2, 16), (3, 256)) o(i, n);
 
 -- With the 1024-row outer, the batched nested loop of the inner join and the
 -- semijoin costs about the same whether it reads the outer in primary key
@@ -112,3 +172,4 @@ reset yb_bnl_batch_size;
 delete from queries;
 delete from query_method_hints;
 drop table ce.rP;
+drop table ce.rP16;
