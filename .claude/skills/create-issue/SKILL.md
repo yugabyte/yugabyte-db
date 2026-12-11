@@ -6,7 +6,7 @@ description: >-
   before opening a PR/diff, or to file a standalone bug/feature request — and
   whenever the user asks to file a JIRA ticket for DB code, which must go to
   GitHub unless it is sensitive.
-allowed-tools: Bash(gh issue create *), Bash(gh issue view *), Bash(gh issue comment *), Bash(gh issue edit *), Bash(gh search issues *), Bash(gh auth status), Read
+allowed-tools: Bash(gh issue create *), Bash(gh issue view *), Bash(gh issue comment *), Bash(gh issue edit *), Bash(gh search issues *), Bash(gh auth status), Bash(mktemp *), Read
 model: sonnet
 ---
 
@@ -77,7 +77,7 @@ For JIRA tickets, the Atlassian MCP tool `createJiraIssue` must be available
   field set to `Yes` (Step 3b), a `Vulnerability` ticket (below), or a
   security report. For a security report, draft it in the policy's format and
   hand it to the user to send; file no issue. Then check for duplicates as it
-  describes.
+  describes, and act on the result in Step 1a.
 - YBA / platform code (`managed/`) → **JIRA ticket**.
 - A security vulnerability found by an internal filer, in any part of the
   repo → **JIRA ticket** of type `Vulnerability`, never `Task` or `Bug` and
@@ -101,6 +101,28 @@ non-sensitive `DB` ticket created in JIRA therefore becomes a blank public
 GitHub issue. Setting the sensitive-information field to `Yes` stops the GitHub
 issue from being created at all.
 
+### Step 1a: If the duplicate check found an existing issue
+
+Read the existing issue (`gh issue view <number> --repo yugabyte/yugabyte-db
+--json title,state,body,comments`) and pick the case filing-issues.md
+describes:
+
+- **Same problem, same repro:** file nothing. Skip to Step 4.
+- **Same problem, materially different repro:** file no new issue; comment
+  on the existing one. Skip Steps 2 and 3a except as named here: draft the
+  comment as Step 2.3 describes, from the Summary down, scrub it as you
+  would an issue, and confirm it with the user. Write it to a temp file as
+  in Step 3a.5 and post it with `gh issue comment <number> --repo
+  yugabyte/yugabyte-db --body-file <temp file>`. Then go to Step 4. For a
+  sensitive issue filed in JIRA, post no comment; name the existing issue
+  in the JIRA ticket instead.
+- **A closed issue:** it can't be used as is. If it was fixed in a later
+  version than the one the problem was found on, report that fix and file
+  nothing. Otherwise ask the user whether to reopen it, or, if the problem
+  is different, file a new issue. Comment on it only after the user chose to
+  reopen it.
+- **Not a duplicate:** continue with Step 2.
+
 ### Step 2: Gather title metadata
 
 1. **Component** — infer from the files changed or the conversation
@@ -120,8 +142,21 @@ issue from being created at all.
 
 3. **Description** — the "what / why": what the issue is, repro steps for a bug,
    or the motivation for a feature. Draft it and confirm with the user.
-   **YSQL:** read [ysql.md](../../../.github/issue-guides/ysql.md) and
-   build the description from it.
+   **Core DB code:** lay it out as "Body" in
+   [filing-issues.md](../../../.github/issue-guides/filing-issues.md)
+   says, whatever the component. **YSQL:** also read
+   [ysql.md](../../../.github/issue-guides/ysql.md) for what to cover.
+
+4. **Facts only.** Every statement in the title and description comes from
+   what the user told you or from a run, log or source file you read in
+   this session. Don't fill a gap from general knowledge, from the wording
+   of a title, or by extending a value from one step, build or setting to
+   another. What you don't know stays out of the issue: no guess, and no
+   "unknown" or "n/a" in its place.
+
+   When you confirm the draft with the user, list next to it, not in it,
+   the parts of the layout you left out for lack of facts, so they can
+   supply them before the issue is public.
 
 ### Step 3a: Create a GitHub issue
 
@@ -143,16 +178,47 @@ issue from being created at all.
    `feature_request.yml`.
 
 2. **Read the chosen template YAML.** Then:
-   - (a) Collect its `labels:` list and pass them via `--label`.
-   - (b) Construct a markdown body **mirroring the template's `body` sections**.
-     For each field:
-     - A `textarea` labeled *Description* → a `## Description` heading followed by
-       the user-facing content.
-     - An `Issue Type` `dropdown` → pick one of the listed `options` (e.g.
-       `kind/bug`, `kind/enhancement`, `kind/failing-test`, `kind/new-feature`)
-       that matches the change, and state it in the body.
-     - The sensitivity `checkboxes` → include a line confirming the issue contains
-       no sensitive information (you've scrubbed per the Confidentiality section).
+   - (a) Collect its `labels:` list and pass them via `--label`, plus
+     exactly one `kind/*` label. With an `Issue Type` dropdown, it is the
+     value picked in (b). Without one, pick it per "Label" in
+     filing-issues.md; if the template's `labels:` already hold a different
+     `kind/*`, drop that one, and replace a `[New Feature]` title prefix
+     with the component from Step 2.
+   - (b) Construct a markdown body **mirroring the template's `body` sections**
+     the way the web form renders them: each field's `label` as a `###`
+     heading, then its value. For each field:
+     - A `textarea` → `### <label>` (for example `### Description`) followed by
+       the content. Headings inside Description use `####` or bold labels,
+       so they stay under it.
+     - An `Issue Type` `dropdown` → `### Issue Type`, then one of the listed
+       `options` (e.g. `kind/bug`, `kind/enhancement`, `kind/failing-test`,
+       `kind/new-feature`) that matches the change.
+     - The sensitivity `checkboxes` → `### <label>` with the full label
+       text, then the option as a checked box, `- [x] <option label>`
+       (you've scrubbed per the Confidentiality section).
+     - Any other field (for example the version and connector fields in
+       `cdc.yml`) → `### <label>` and its value, or `_No response_` when
+       there is nothing to say. A version given there still gets its row
+       in the Builds table.
+
+     Keep the `### Issue Type` section even though the label is also passed
+     in (a): automation labels the issue from it, and adds
+     `kind/enhancement` when it is missing. A body for `docDB.yml`:
+
+     ```
+     ### Description
+
+     #### Summary
+     ...
+
+     ### Issue Type
+
+     kind/bug
+
+     ### Warning: Please confirm that this issue does not contain any sensitive information
+
+     - [x] I confirm this issue does not contain any sensitive information.
+     ```
 
 3. **Confirm the title and body with the user before creating.**
 
@@ -161,15 +227,17 @@ issue from being created at all.
    explicitly named an assignee should you pass `--assignee <username>` (use
    `@me` if they asked to assign it to themselves).
 
-5. Write the body to a temp file and run (shown here unassigned; add
-   `--assignee <username>` only if the user named an assignee in step 4):
+5. Create a temp directory of your own with `mktemp -d`, so concurrent runs
+   don't overwrite each other's body, write the body to a new file in it,
+   and run (shown here unassigned; add `--assignee <username>` only if the
+   user named an assignee in step 4):
 
    ```
    gh issue create \
      --repo yugabyte/yugabyte-db \
      --title "<title>" \
-     --body-file /tmp/claude/issue-body.md \
-     --label "<comma-separated labels from template>"
+     --body-file <temp file> \
+     --label "<template labels>,<kind/* label>"
    ```
 
 6. Capture the issue number from the URL `gh issue create` prints.
@@ -202,12 +270,9 @@ Output:
 For a security report (Step 1), report that no issue was filed and that the
 user has the draft to send; there is no tracker reference.
 
-If the duplicate check found an existing issue instead, report
-its number and say that no new issue was filed. An open issue serves as the
-tracker. A closed one can't be used as is. Read it first: if it was fixed in
-a later version than the one the problem was found on, report that fix
-instead. Otherwise ask the user whether to reopen it, or, if the problem is
-different, file a new issue.
+If Step 1a found an existing issue instead, report its number, say that no
+new issue was filed, and give the comment URL if you posted one. An open
+issue serves as the tracker.
 
 Then clean up any temp files created during this run.
 
