@@ -13,6 +13,8 @@
 //
 //--------------------------------------------------------------------------------------------------
 
+#include <sched.h>
+
 #include <chrono>
 
 #include "yb/common/common_flags.h"
@@ -22,11 +24,14 @@
 #include "yb/yql/pggate/ybc_pggate.h"
 
 #include "yb/util/size_literals.h"
+#include "yb/util/status_format.h"
+#include "yb/util/tostring.h"
 
 #include "yb/yql/pgwrapper/libpq_utils.h"
 
 DECLARE_int32(heartbeat_interval_ms);
 DECLARE_bool(ysql_yb_enable_invalidation_messages);
+DECLARE_bool(ysql_tcmalloc_per_cpu_caches);
 
 using std::string;
 
@@ -225,6 +230,82 @@ TEST_F(PgHeapSnapshotTest, TestYsqlLogHeapSnapshotPermissions) {
     Format("SELECT yb_log_backend_heap_snapshot($0)", test_user2_pid));
   ASSERT_TRUE(res.ok()) << "Expected success when executing yb_log_backend_heap_snapshot() "
                         << "with same role permissions";
+}
+
+// glibc.pthread.rseq=0 is how tserver launchers give TCMalloc per-CPU caches on glibc that
+// registers rseq itself. It is set here so that the per-CPU run below gets per-CPU caches on any
+// glibc.
+class PgTCMallocCacheModeTest : public PgMiniTestBase {
+ protected:
+  void SetUp() override {
+    if (const char* tunables = getenv("GLIBC_TUNABLES")) {
+      saved_tunables_ = tunables;
+    }
+    setenv("GLIBC_TUNABLES", "glibc.pthread.rseq=0", /* overwrite = */ 1);
+    PgMiniTestBase::SetUp();
+  }
+
+  void DoTearDown() override {
+    PgMiniTestBase::DoTearDown();
+    if (saved_tunables_) {
+      setenv("GLIBC_TUNABLES", saved_tunables_->c_str(), /* overwrite = */ 1);
+    } else {
+      unsetenv("GLIBC_TUNABLES");
+    }
+  }
+
+  // Moves one backend across `cpus`, as the scheduler would, running an allocation-heavy statement
+  // on each. Returns the free bytes in TCMalloc's front-end caches and central free lists after
+  // each statement.
+  Result<std::vector<int64_t>> RunOnEachCpu(const std::vector<int>& cpus) {
+    auto conn = VERIFY_RESULT(Connect());
+    RETURN_NOT_OK(conn.Execute("SET work_mem = '256MB'"));
+    const auto pid = VERIFY_RESULT(conn.FetchRow<int32_t>("SELECT pg_backend_pid()"));
+    std::vector<int64_t> cache_free;
+    for (auto cpu : cpus) {
+      cpu_set_t cpu_set;
+      CPU_ZERO(&cpu_set);
+      CPU_SET(cpu, &cpu_set);
+      SCHECK_EQ(sched_setaffinity(pid, sizeof(cpu_set), &cpu_set), 0, IllegalState,
+                Format("sched_setaffinity failed: $0", strerror(errno)));
+      // Sorts 200k strings of 64 sizes.
+      RETURN_NOT_OK(conn.Fetch(
+          "SELECT count(*) FROM (SELECT repeat('x', (i % 64) * 16) || i AS s "
+          "FROM generate_series(1, 200000) i ORDER BY s) t"));
+      cache_free.push_back(VERIFY_RESULT(conn.FetchRow<int64_t>(
+          "SELECT total_heap_requested - total_heap_allocation - cached_free_memory "
+          "FROM yb_heap_stats()")));
+    }
+    return cache_free;
+  }
+
+  std::optional<std::string> saved_tunables_;
+};
+
+TEST_F(PgTCMallocCacheModeTest, YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(PerThreadCachesByDefault)) {
+  std::vector<int> cpus;
+  cpu_set_t allowed;
+  ASSERT_EQ(sched_getaffinity(0, sizeof(allowed), &allowed), 0);
+  for (int cpu = 0; cpu < CPU_SETSIZE && cpus.size() < 8; ++cpu) {
+    if (CPU_ISSET(cpu, &allowed)) {
+      cpus.push_back(cpu);
+    }
+  }
+  if (cpus.size() < 4) {
+    GTEST_SKIP() << "Needs 4 CPUs, has " << cpus.size();
+  }
+
+  auto per_thread = ASSERT_RESULT(RunOnEachCpu(cpus));
+  LOG(INFO) << "Cache free bytes with per-thread caches: " << AsString(per_thread);
+  ASSERT_LT(per_thread.back() - per_thread.front(), 1_MB);
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_tcmalloc_per_cpu_caches) = true;
+  ASSERT_OK(RestartPostgres());
+  auto per_cpu = ASSERT_RESULT(RunOnEachCpu(cpus));
+  LOG(INFO) << "Cache free bytes with per-CPU caches: " << AsString(per_cpu);
+  // Checks that the workload shows the problem: each statement leaves about 1 MB in the cache of
+  // the CPU it ran on.
+  ASSERT_GT(per_cpu.back() - per_cpu.front(), static_cast<int64_t>((cpus.size() - 1) * 512_KB));
 }
 
 }  // namespace yb::pgwrapper

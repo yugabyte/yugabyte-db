@@ -398,3 +398,44 @@ YbReleaseTCMallocMemoryAfterStatement(void)
 													  yb_tcmalloc_skip_subrelease_short_interval,
 													  yb_tcmalloc_skip_subrelease_long_interval);
 }
+
+#ifdef YB_GOOGLE_TCMALLOC
+/*
+ * TCMalloc internal: sets TCMalloc's per_cpu_caches parameter.  The public
+ * setter refuses to disable per-CPU caches unless TCMalloc is built for
+ * per-thread mode; this variant skips that check.  Weak because this file is
+ * also linked into libyb_pgbackend.so, which the tserver and master load, and
+ * they do not export TCMalloc's symbols.
+ */
+extern void TCMalloc_Internal_SetPerCpuCachesEnabledNoBuildRequirement(bool v);
+#pragma weak TCMalloc_Internal_SetPerCpuCachesEnabledNoBuildRequirement
+
+static void YbSetTCMallocCacheMode(void) __attribute__((constructor(101)));
+
+/*
+ * Keeps TCMalloc from using per-CPU caches in the postmaster and the backends
+ * it forks.  A backend allocates almost entirely on one thread, so per-CPU
+ * caches only leave it a separate cache on each CPU the scheduler moves it
+ * to; per-thread caches keep one.
+ *
+ * pg_wrapper sets YB_PG_TCMALLOC_DISABLE_PER_CPU_CACHES=1 when it starts the
+ * postmaster (gflag ysql_tcmalloc_per_cpu_caches).  Checking it, and not just
+ * the weak symbol, keeps this constructor from touching the tserver, which
+ * loads libyb_pgbackend.so too.
+ *
+ * TCMalloc activates per-CPU caches in a static constructor of its own, and
+ * cannot deactivate them later, so the parameter must be set before that
+ * constructor runs.  TCMalloc is linked statically into the postgres
+ * executable and registers no prioritized constructors, so this one, with a
+ * priority, runs first.
+ */
+static void
+YbSetTCMallocCacheMode(void)
+{
+	const char *disable = getenv("YB_PG_TCMALLOC_DISABLE_PER_CPU_CACHES");
+
+	if (disable != NULL && strcmp(disable, "1") == 0 &&
+		TCMalloc_Internal_SetPerCpuCachesEnabledNoBuildRequirement != NULL)
+		TCMalloc_Internal_SetPerCpuCachesEnabledNoBuildRequirement(false);
+}
+#endif

@@ -464,6 +464,11 @@ DEFINE_RUNTIME_PG_FLAG(bool, yb_tcmalloc_drain_cpu_caches_after_statement, false
     "After each statement, return the objects cached in the TCMalloc per-CPU caches of the YSQL "
     "backend to the central free lists.");
 
+DEFINE_NON_RUNTIME_bool(ysql_tcmalloc_per_cpu_caches, false,
+    "Let TCMalloc use per-CPU caches in YSQL processes. A backend allocates almost entirely on one "
+    "thread, so per-CPU caches leave it a separate cache on every CPU it has run on; per-thread "
+    "caches keep one.");
+
 DEFINE_RUNTIME_PG_FLAG(bool, yb_enable_nop_alter_role_optimization, true,
     "Enable nop alter role statement optimization.");
 
@@ -1257,6 +1262,10 @@ Status PgWrapper::Start() {
       FLAGS_enable_ysql_conn_mgr ? "1" : "0");
 
   rpc::SetOpenSSLEnv(&*proc_);
+
+  // Read by a constructor in the postgres executable (yb_tcmalloc_utils.c), before main().
+  proc_->SetEnv("YB_PG_TCMALLOC_DISABLE_PER_CPU_CACHES",
+                FLAGS_ysql_tcmalloc_per_cpu_caches ? "0" : "1");
 
 #ifdef __linux__
   if (!FLAGS_postmaster_cgroup.empty()) {
