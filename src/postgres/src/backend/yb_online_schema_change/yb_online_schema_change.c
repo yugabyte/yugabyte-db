@@ -20,6 +20,7 @@
 
 #include "access/htup_details.h"
 #include "access/table.h"
+#include "catalog/partition.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_namespace.h"
 #include "fmgr.h"
@@ -295,11 +296,25 @@ BeginOnlineSchemaChange(YbOscStepArgs *args)
 			 YB_OSC_TRIGGER_NAME_PREFIX, (long long) jobId);
 	YbOscCreateTrigger(srcRel, triggerName, dstOid, transformOid);
 
+	/*
+	 * The master also takes the job's fence, which from begin's commit until
+	 * finish or abort commits blocks DDL on both tables and user writes on the
+	 * target.
+	 */
+	YbcPgOid	srcNodeOid = srcOid;
+	YbcPgOid	dstNodeOid = dstOid;
+	YbcPgOnlineSchemaChangeTableLists lists = {
+		.source_node_oids = &srcNodeOid,
+		.num_source_node_oids = 1,
+		.target_node_oids = &dstNodeOid,
+		.num_target_node_oids = 1,
+	};
+
 	HandleYBStatus(YBCPgStartTableBackfill(MyDatabaseId,
 										   YbGetRelfileNodeId(srcRel),
 										   YbGetRelfileNodeId(dstRel),
 										   transformOid,
-										   backfillTimeHt, jobId));
+										   backfillTimeHt, jobId, &lists));
 
 	table_close(dstRel, NoLock);
 	table_close(srcRel, NoLock);
@@ -397,16 +412,19 @@ FinishOnlineSchemaChange(YbOscStepArgs *args)
 	ErrorIfCopyFailed(jobId, &bf);
 
 	/*
-	 * Nothing blocks DDL on either table while the job runs, so check again
-	 * before the swap.  The key witness may be a secondary unique index,
-	 * which unlike a YB primary key can be dropped; then another index may be
+	 * The key witness may be a secondary unique index, which unlike a YB
+	 * primary key can be dropped while the job runs: the job's fence blocks
+	 * that, but not while object locking is off.  Then another index may be
 	 * the witness now, so check the transform's body against it again, not
-	 * only that a witness exists.  A foreign key may have been added to the
-	 * source.
+	 * only that a witness exists.
 	 */
 	YbOscCheckTransformBody(job.transform_fn_oid, srcRel, dstRel);
 
 	YbOscEnsureSrcNoForeignKeys(srcRel);
+
+	/* The job's fence goes when this transaction commits. */
+	HandleYBStatus(YBCPgAbortTableBackfill(MyDatabaseId, YbGetRelfileNodeId(srcRel),
+										   jobId, true /* cutover */ ));
 
 	YbOscDropTrigger(srcRel);
 
@@ -447,7 +465,13 @@ yb_finish_mirror_table(PG_FUNCTION_ARGS)
 	args.srcOid = job.source_table_oid;
 	args.dstOid = job.target_table_oid;
 
+	/*
+	 * The job's own locks pass its fence.  An error resets this when the
+	 * (sub)transaction aborts.
+	 */
+	YbSetObjectLockFenceJob(args.jobId);
 	RunAsDdlTransaction(FinishOnlineSchemaChange, &args);
+	YbSetObjectLockFenceJob(0);
 
 	PG_RETURN_VOID();
 }
@@ -479,7 +503,7 @@ AbortOnlineSchemaChange(YbOscStepArgs *args)
 		 */
 		HandleYBStatus(YBCPgAbortTableBackfill(MyDatabaseId,
 											   YbGetRelfileNodeId(srcRel),
-											   jobId));
+											   jobId, false /* cutover */ ));
 		YbOscDropTrigger(srcRel);
 		table_close(srcRel, NoLock);
 	}
@@ -505,7 +529,13 @@ yb_abort_mirror_table(PG_FUNCTION_ARGS)
 	args.srcOid = job.source_table_oid;
 	args.dstOid = job.target_table_oid;
 
+	/*
+	 * The job's own locks pass its fence.  An error resets this when the
+	 * (sub)transaction aborts.
+	 */
+	YbSetObjectLockFenceJob(args.jobId);
 	RunAsDdlTransaction(AbortOnlineSchemaChange, &args);
+	YbSetObjectLockFenceJob(0);
 
 	PG_RETURN_VOID();
 }
@@ -556,4 +586,12 @@ yb_online_schema_change_progress(PG_FUNCTION_ARGS)
 	}
 
 	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
+}
+
+int64
+YbOscActiveJobFor(Oid relid)
+{
+	List	   *relids = get_partition_ancestors(relid);
+
+	return YbOscFindActiveJob(lappend_oid(relids, relid));
 }

@@ -359,6 +359,7 @@ YbcPgMetricsCaptureType
 YbcPgOid
 YbcPgOnConflictAction
 YbcPgOnConflictOutcome
+YbcPgOnlineSchemaChangeTableLists
 YbcPgPrepareParameters
 YbcPgReplicaIdentityDescriptor
 YbcPgReplicationSlotSnapshotAction

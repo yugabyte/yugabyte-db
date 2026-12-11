@@ -198,6 +198,26 @@ extern struct YbPgExecOutParam *yb_osc_backfill_out_param;
 extern bool yb_osc_backfill_outer_started;
 
 /*
+ * Whether the object locks this backend requests may pass an online schema
+ * change fence: the given job's (0 for none), or any.  Callers restore the
+ * previous setting in PG_FINALLY.
+ */
+extern void YbSetObjectLockFenceJob(int64 jobId);
+extern void YbSetObjectLockPassAnyFence(bool pass);
+
+/*
+ * HandleYBStatus for an object lock request on locktag, which reports a
+ * relation's online schema change fence by the relation's name and the job.
+ */
+extern void YbHandleObjectLockStatus(YbcStatus status, const struct LOCKTAG *locktag);
+
+/*
+ * The id of the active online schema change job on relid or on an ancestor
+ * partitioned table, or 0.  Defined in yb_online_schema_change.c.
+ */
+extern int64 YbOscActiveJobFor(Oid relid);
+
+/*
  * Errors out of a DDL that changes or drops function fn_oid while it is the
  * transform of an active online schema change job.  ddl is the verb for the
  * message, e.g. "replace".  Defined in yb_osc_catalog.c.

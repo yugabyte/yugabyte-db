@@ -500,6 +500,96 @@ char	   *yb_osc_backfill_bfinstr = NULL;
 struct YbPgExecOutParam *yb_osc_backfill_out_param = NULL;
 bool		yb_osc_backfill_outer_started = false;
 
+static int64 yb_object_lock_fence_job_id = 0;
+static bool yb_object_lock_pass_any_fence = false;
+
+static void
+YbResetObjectLockFenceOptions(void)
+{
+	if (yb_object_lock_fence_job_id == 0 && !yb_object_lock_pass_any_fence)
+		return;
+	yb_object_lock_fence_job_id = 0;
+	yb_object_lock_pass_any_fence = false;
+	YBCSetObjectLockFenceOptions(0, false);
+}
+
+static void
+YbFenceOptionsXactCallback(XactEvent event, void *arg)
+{
+	if (event == XACT_EVENT_ABORT || event == XACT_EVENT_PARALLEL_ABORT)
+		YbResetObjectLockFenceOptions();
+}
+
+static void
+YbFenceOptionsSubXactCallback(SubXactEvent event, SubTransactionId mySubid,
+							  SubTransactionId parentSubid, void *arg)
+{
+	if (event == SUBXACT_EVENT_ABORT_SUB)
+		YbResetObjectLockFenceOptions();
+}
+
+/*
+ * The object locks this backend requests from here on may pass the fence of
+ * online schema change job jobId (0 for none): the job's own writers.  A
+ * (sub)transaction abort resets it, so a caller interrupted by an error never
+ * leaves the backend passing the fence.
+ */
+void
+YbSetObjectLockFenceJob(int64 jobId)
+{
+	static bool callbacks_registered = false;
+
+	if (!callbacks_registered)
+	{
+		RegisterXactCallback(YbFenceOptionsXactCallback, NULL);
+		RegisterSubXactCallback(YbFenceOptionsSubXactCallback, NULL);
+		callbacks_registered = true;
+	}
+	yb_object_lock_fence_job_id = jobId;
+	YBCSetObjectLockFenceOptions(yb_object_lock_fence_job_id,
+								 yb_object_lock_pass_any_fence);
+}
+
+void
+YbHandleObjectLockStatus(YbcStatus status, const LOCKTAG *locktag)
+{
+	if (!status || YBCStatusPgsqlError(status) != ERRCODE_OBJECT_IN_USE ||
+		locktag->locktag_type != LOCKTAG_RELATION)
+	{
+		HandleYBStatus(status);
+		return;
+	}
+
+	Oid			relid = locktag->locktag_field2;
+	char	   *relname = get_rel_name(relid);
+	int64		jobId = YbOscActiveJobFor(relid);
+
+	YBCFreeStatus(status);
+	if (jobId == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_IN_USE),
+				 errmsg("relation \"%s\" is locked by an online schema change",
+						relname ? relname : "?")));
+	ereport(ERROR,
+			(errcode(ERRCODE_OBJECT_IN_USE),
+			 errmsg("relation \"%s\" is locked by online schema change job %lld",
+					relname ? relname : "?", (long long) jobId),
+			 errhint("Wait for the job to finish, or end it with yb_finish_mirror_table(%lld) or yb_abort_mirror_table(%lld).",
+					 (long long) jobId, (long long) jobId)));
+}
+
+/*
+ * The object locks this backend requests from here on may pass any online
+ * schema change fence: for statements that change no schema, such as ANALYZE.
+ */
+void
+YbSetObjectLockPassAnyFence(bool pass)
+{
+	yb_object_lock_pass_any_fence = pass;
+	YBCSetObjectLockFenceOptions(yb_object_lock_fence_job_id,
+								 yb_object_lock_pass_any_fence);
+}
+
 bool
 IsYugaByteEnabled()
 {

@@ -31,6 +31,7 @@
 #include "yb/common/common_flags.h"
 #include "yb/common/ddl_mode-test-util.h"
 #include "yb/common/entity_ids.h"
+#include "yb/docdb/object_lock_data.h"
 #include "yb/common/pgsql_error.h"
 #include "yb/common/schema.h"
 
@@ -46,6 +47,7 @@
 #include "yb/master/catalog_manager.h"
 #include "yb/master/catalog_manager_if.h"
 #include "yb/master/mini_master.h"
+#include "yb/master/object_lock_info_manager.h"
 #include "yb/master/pg_catalog_versions_cache.h"
 #include "yb/master/sys_catalog.h"
 #include "yb/master/sys_catalog_constants.h"
@@ -69,6 +71,7 @@
 
 #include "yb/gutil/casts.h"
 
+#include "yb/util/async_util.h"
 #include "yb/util/atomic.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/cgroups.h"
@@ -441,6 +444,101 @@ class PgMiniPgClientServiceCleanupTest : public PgMiniTestSingleNode {
     ASSERT_OK(WaitForListenNotifyBootstrap());
   }
 };
+
+namespace {
+
+// Takes a fence for job `job_id` on `table` in `lock_type`, through the master, as an online
+// schema change job does.
+Status LockFenceOnTable(
+    MiniCluster& cluster, PGConn* conn, int64_t job_id, const std::string& table,
+    TableLockType lock_type) {
+  const auto db_oid = VERIFY_RESULT(conn->FetchRow<PGOid>(
+      "SELECT oid FROM pg_database WHERE datname = current_database()"));
+  const auto rel_oid = VERIFY_RESULT(conn->FetchRow<PGOid>(
+      Format("SELECT '$0'::regclass::oid", table)));
+  google::protobuf::RepeatedPtrField<docdb::ObjectLockPB> locks;
+  auto* lock = locks.Add();
+  lock->set_database_oid(db_oid);
+  lock->set_relation_oid(rel_oid);
+  lock->set_object_oid(0);
+  lock->set_object_sub_oid(0);
+  lock->set_lock_type(lock_type);
+  Synchronizer synchronizer;
+  cluster.mini_master()->master()->catalog_manager_impl()->object_lock_info_manager()
+      ->LockOnlineSchemaChangeFence(
+          docdb::OnlineSchemaChangeFenceId(job_id), TransactionId::Nil(), locks,
+          CoarseMonoClock::Now() + 30s, synchronizer.AsStdStatusCallback());
+  return synchronizer.Wait();
+}
+
+void ReleaseFence(MiniCluster& cluster, int64_t job_id) {
+  cluster.mini_master()->master()->catalog_manager_impl()->object_lock_info_manager()
+      ->ReleaseLocksForTxn(docdb::OnlineSchemaChangeFenceId(job_id));
+}
+
+}  // namespace
+
+// A SHARE UPDATE EXCLUSIVE fence (an online schema change's source) fails DDL at once and lets
+// DML, reads and ANALYZE through.
+TEST_F(PgMiniOnlineSchemaChangeTest, ObjectLockFenceOnSource) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO t VALUES (1, 1)"));
+  ASSERT_OK(LockFenceOnTable(
+      *cluster_, &conn, 42, "t", TableLockType::SHARE_UPDATE_EXCLUSIVE));
+
+  for (const auto* ddl : {
+           "ALTER TABLE t ADD COLUMN w INT", "CREATE INDEX ON t (v)", "TRUNCATE t",
+           "CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW "
+           "EXECUTE FUNCTION suppress_redundant_updates_trigger()",
+           "COMMENT ON TABLE t IS 'x'"}) {
+    const auto start = CoarseMonoClock::Now();
+    auto status = conn.Execute(ddl);
+    ASSERT_NOK(status) << ddl;
+    ASSERT_STR_CONTAINS(status.ToString(), "relation \"t\" is locked by an online schema change");
+    ASSERT_LT(CoarseMonoClock::Now() - start, 5s) << ddl;
+  }
+
+  ASSERT_OK(conn.Execute("INSERT INTO t VALUES (2, 2)"));
+  ASSERT_OK(conn.Execute("UPDATE t SET v = 3 WHERE k = 1"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t")), 2);
+  ASSERT_OK(conn.Execute("ANALYZE t"));
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("ANALYZE t"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+
+  ReleaseFence(*cluster_, 42);
+  ASSERT_OK(WaitFor(
+      [&conn]() -> Result<bool> { return conn.Execute("ALTER TABLE t ADD COLUMN w INT").ok(); },
+      30s, "ALTER after the fence is released"));
+}
+
+// An EXCLUSIVE fence (an online schema change's target) also fails writes, and lets reads and
+// ANALYZE through. A failed ANALYZE does not leave the backend passing fences.
+TEST_F(PgMiniOnlineSchemaChangeTest, ObjectLockFenceOnTarget) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO t VALUES (1, 1)"));
+  ASSERT_OK(LockFenceOnTable(*cluster_, &conn, 43, "t", TableLockType::EXCLUSIVE));
+
+  for (const auto* stmt : {
+           "INSERT INTO t VALUES (2, 2)", "UPDATE t SET v = 2", "DELETE FROM t",
+           "SELECT * FROM t FOR UPDATE", "ALTER TABLE t ADD COLUMN w INT"}) {
+    ASSERT_NOK_STR_CONTAINS(
+        conn.Execute(stmt), "relation \"t\" is locked by an online schema change");
+  }
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t")), 1);
+  ASSERT_OK(conn.Execute("ANALYZE t"));
+  ASSERT_NOK(conn.Execute("ANALYZE t (no_such_column)"));
+  ASSERT_NOK_STR_CONTAINS(
+      conn.Execute("ALTER TABLE t ADD COLUMN w INT"),
+      "relation \"t\" is locked by an online schema change");
+
+  ReleaseFence(*cluster_, 43);
+  ASSERT_OK(WaitFor(
+      [&conn]() -> Result<bool> { return conn.Execute("INSERT INTO t VALUES (2, 2)").ok(); },
+      30s, "INSERT after the fence is released"));
+}
 
 // A freshly connected backend's session has recorded the backend's database, although the backend
 // has not yet touched any of the database's relations.
@@ -1940,7 +2038,87 @@ Result<TableId> YsqlTableId(PGConn* conn, const std::string& table) {
   return GetPgsqlTableId(db_oid, relfilenode);
 }
 
+// Waits until `stmt` succeeds: a fence is released asynchronously after the commit that ends it.
+Status WaitForStatementToSucceed(PGConn* conn, const std::string& stmt) {
+  return WaitFor(
+      [conn, &stmt]() -> Result<bool> { return conn->Execute(stmt).ok(); }, 30s,
+      Format("$0 succeeds", stmt));
+}
+
 }  // namespace
+
+// While a job runs, its fence fails DDL on both tables and user writes to the target at once;
+// writes to the source still replay through the capture trigger, and ANALYZE runs. Finish
+// releases the fence.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeFence) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+
+  auto other = ASSERT_RESULT(Connect());
+  for (const auto* stmt : {
+           "ALTER TABLE t1 ADD COLUMN w INT", "ALTER TABLE t2 ADD COLUMN w INT",
+           "CREATE INDEX ON t1 (v)", "DROP INDEX t2_pkey", "TRUNCATE t2",
+           "INSERT INTO t2 VALUES (10, 'x', 'y')", "DELETE FROM t2",
+           "COMMENT ON TABLE t1 IS 'x'"}) {
+    const auto start = CoarseMonoClock::Now();
+    ASSERT_NOK_STR_CONTAINS(other.Execute(stmt), "locked by online schema change job");
+    ASSERT_LT(CoarseMonoClock::Now() - start, 5s) << stmt;
+  }
+  // The error names the relation and the job, and how to end it.
+  const auto job_id = ASSERT_RESULT(OnlineSchemaChangeJobId(&conn, "t1", "t2"));
+  auto status = other.Execute("ALTER TABLE t2 ADD COLUMN w INT");
+  ASSERT_STR_CONTAINS(
+      status.ToString(),
+      Format("relation \"t2\" is locked by online schema change job $0", job_id));
+  ASSERT_STR_CONTAINS(status.ToString(), Format("yb_abort_mirror_table($0)", job_id));
+  ASSERT_OK(other.Execute("INSERT INTO t1 VALUES (3, 'c')"));
+  ASSERT_OK(other.Execute("UPDATE t1 SET v = 'b2' WHERE id = 2"));
+  ASSERT_OK(other.Execute("ANALYZE t1"));
+  ASSERT_OK(other.Execute("ANALYZE t2"));
+  ASSERT_GE(ASSERT_RESULT(other.FetchRow<int64_t>("SELECT count(*) FROM t2")), 1);
+
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(other.FetchRow<std::string>("SELECT v2 FROM t1 WHERE id = 2")), "b2_x");
+  ASSERT_OK(WaitForStatementToSucceed(&other, "ALTER TABLE t1 ADD COLUMN w INT"));
+}
+
+// Abort releases the fence.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeFenceReleasedByAbort) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_NOK_STR_CONTAINS(
+      conn.Execute("ALTER TABLE t1 ADD COLUMN w INT"), "locked by online schema change job");
+  ASSERT_OK(AbortOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(WaitForStatementToSucceed(&conn, "ALTER TABLE t1 ADD COLUMN w INT"));
+  ASSERT_OK(WaitForStatementToSucceed(&conn, "INSERT INTO t2 VALUES (10, 'x', 'y')"));
+}
+
+// A begin that rolls back leaves no fence; a finish that rolls back keeps it.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeFenceFollowsTransactions) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+  ASSERT_OK(WaitForStatementToSucceed(&conn, "ALTER TABLE t2 ADD COLUMN w INT"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t2 DROP COLUMN w"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+  SleepFor(2s);
+  ASSERT_NOK_STR_CONTAINS(
+      conn.Execute("ALTER TABLE t2 ADD COLUMN w INT"), "locked by online schema change job");
+
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(WaitForStatementToSucceed(&conn, "ALTER TABLE t1 ADD COLUMN w INT"));
+}
 
 // The master copies nothing until begin's transaction commits. Once COMMIT returns, the job has
 // left WAITING_FOR_BEGIN: the commit waits for the DDL verification that moves it on.
@@ -2087,7 +2265,7 @@ TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeCutoverRetriedAfterCommit
 }
 
 // Foreign keys are not supported yet: begin refuses a source or a target that has one, or a
-// source that one references, and finish refuses a source that gained one while the job ran.
+// source that one references. While the job runs, its fence refuses a new one on the source.
 TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeForeignKeysRejected) {
   auto conn = ASSERT_RESULT(Connect());
 
@@ -2121,10 +2299,9 @@ TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeForeignKeysRejected) {
 
   ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
   ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
-  ASSERT_OK(conn.Execute("ALTER TABLE t1 ADD FOREIGN KEY (pid) REFERENCES parent(id)"));
   ASSERT_NOK_STR_CONTAINS(
-      FinishOnlineSchemaChange(&conn, "t1", "t2"), "must not have foreign keys");
-  ASSERT_OK(conn.Execute("ALTER TABLE t1 DROP CONSTRAINT t1_pid_fkey"));
+      conn.Execute("ALTER TABLE t1 ADD FOREIGN KEY (pid) REFERENCES parent(id)"),
+      "locked by online schema change job");
   ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
   ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "finished");
 }
@@ -2185,8 +2362,35 @@ TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeKeyWitnessSecondaryUnique
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1 WHERE a = 4")), 0);
 }
 
-// Nothing blocks DDL while the job runs, so the witness can be dropped, and another unique index
-// may then qualify. The swap checks the transform against the witness it finds
+// A secondary-index witness, unlike a YB primary key, could be dropped while the job runs, but the
+// job's fence keeps it.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeKeyWitnessKeptByFence) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t1 (a INT NOT NULL, b INT NOT NULL, v TEXT, PRIMARY KEY (a, b))"));
+  ASSERT_OK(conn.Execute("CREATE UNIQUE INDEX t1_a_uniq ON t1 (a)"));
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO t1 SELECT i, i * 10, 'v_' || i FROM generate_series(1, 10) AS i"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (a INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.a, src.v)::t2; END $$"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+
+  // The job's fence keeps the witness from being dropped while the job runs.
+  ASSERT_NOK_STR_CONTAINS(
+      conn.Execute("DROP INDEX t1_a_uniq"), "locked by online schema change job");
+  ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "ready");
+
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1")), 10);
+}
+
+// Without the fence (object locking off), the witness can be dropped while the job runs, and
+// another unique index may then qualify. The swap checks the transform against the witness it finds
 // then: here b, which the transform does not pass through, so source rows with equal a and
 // distinct b could have reached one target row.
 TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeKeyWitnessRecheckedAtCutover) {
@@ -2203,9 +2407,10 @@ TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeKeyWitnessRecheckedAtCuto
       "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.a, 0, src.v)::t2; END $$"));
 
-  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  const auto job_id = ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
   ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
 
+  ReleaseFence(*cluster_, job_id);
   ASSERT_OK(conn.Execute("DROP INDEX t1_a_uniq"));
   ASSERT_NOK_STR_CONTAINS(
       FinishOnlineSchemaChange(&conn, "t1", "t2"),
@@ -2903,7 +3108,10 @@ TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeCaptureTriggersAreInterna
       "LIMIT 1"));
   ASSERT_NOK_STR_CONTAINS(conn.ExecuteFormat("DROP TRIGGER $0 ON t1", trigger),
                           "because table t1 requires it");
-  ASSERT_OK(conn.ExecuteFormat("ALTER TRIGGER $0 ON t1 RENAME TO renamed", trigger));
+  // The job's fence refuses the rename.
+  ASSERT_NOK_STR_CONTAINS(
+      conn.ExecuteFormat("ALTER TRIGGER $0 ON t1 RENAME TO renamed", trigger),
+      "locked by online schema change job");
 
   ASSERT_OK(AbortOnlineSchemaChange(&conn, "t1", "t2"));
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
