@@ -2681,10 +2681,9 @@ void TSTabletManager::OpenTablet(
   // target for new flushes/compactions, before the DB is actually opened below. OpenTablet is
   // the point every path that can make meta's cached target_tier_path_id stale passes
   // through before opening RocksDB, so repairing it here means every other tiered-storage code
-  // path (flush, compaction, AlterTabletTier) can trust what's persisted in meta, with one
-  // exception: a target tier with no disks on this node cannot be repaired, and its stale path_id
-  // stays in use. Only the AlterTabletTier handler re-checks it (IsTargetTierPathIdValid); the
-  // DB open, compactions and reconciler passes do not (follow-up work).
+  // path (flush, compaction, AlterTabletTier) can trust what's persisted in meta. A target tier
+  // with no disks on this node is left as persisted, which is path_id 0 (home): see
+  // ResolveTargetTierPathId.
   auto resolved_target_path_id = ResolveTargetTierPathId(meta);
   if (!resolved_target_path_id.ok()) {
     LOG(DFATAL) << kLogPrefix << "Failed to resolve tiered-storage target path_id: "
@@ -4201,15 +4200,24 @@ Result<uint32_t> TSTabletManager::ResolveTargetTierPathId(
   auto resolved = SelectPathIdForTier(*meta, meta->table_id(), target_tier);
   if (!resolved.ok()) {
     if (resolved.status().IsNotFound()) {
-      // Tier has no disks on this node at all. Deliberately do NOT overwrite the persisted
-      // target_tier_path_id: if the tier's disks come back (e.g. --fs_data_dirs is fixed on
-      // restart), the original intent should still be honored. OpenTablet uses only the status of
-      // this result, so the regular DB still opens with the stale path_id, and flushes, compaction
-      // output and reconciler passes keep targeting its directory until then (follow-up work).
-      LOG(WARNING) << "TieredStorage ResolveTargetTierPathId: tablet=" << meta->raft_group_id()
-                   << " target_tier=" << target_tier << " has no disks on this node; keeping "
-                   << "the persisted path_id " << cached_path_id << " until the tier becomes "
-                   << "available: " << resolved.status();
+      // Tier has no disks on this node at all. --fs_data_dirs is fixed for the life of the node, so
+      // the tier was already missing when the tablet was created or remote-bootstrapped here, and
+      // both persist path_id 0: the regular DB opens on home and the reconciler scans against it.
+      // The persisted pair is left alone.
+      if (cached_path_id != 0) {
+        // Only reachable by changing --fs_data_dirs on an existing node, which is not supported.
+        // OpenTablet uses only the status of this result, so the regular DB still opens with
+        // cached_path_id.
+        LOG(WARNING) << "TieredStorage ResolveTargetTierPathId: tablet=" << meta->raft_group_id()
+                     << " target_tier=" << target_tier << " has no disks on this node, but the "
+                     << "persisted path_id is " << cached_path_id << ": --fs_data_dirs must not "
+                     << "change on an existing node. New files keep going to path_id "
+                     << cached_path_id << ": " << resolved.status();
+      } else {
+        LOG(WARNING) << "TieredStorage ResolveTargetTierPathId: tablet=" << meta->raft_group_id()
+                     << " target_tier=" << target_tier << " has no disks on this node; new files "
+                     << "land on home (path_id 0): " << resolved.status();
+      }
       return 0;
     }
     return resolved.status();
