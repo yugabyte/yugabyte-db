@@ -1816,8 +1816,8 @@ YbFlushOneRICascadeBatch(YbRICascadeBatch *entry, bool attribute_time)
 	SPIPlanPtr	qplan;
 	Datum		vals[RI_MAX_NUMKEYS];
 	int			nkeys = entry->riinfo->nkeys;
-	Relation	fk_rel = NULL;
-	Relation	pk_rel = NULL;
+	Relation volatile fk_rel = NULL;
+	Relation volatile pk_rel = NULL;
 
 	if (entry->num_buffered_keys == 0)
 		return;
