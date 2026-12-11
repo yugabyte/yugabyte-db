@@ -1552,6 +1552,53 @@ templates:
         {{ $value | printf "%.0f" }} tablet(s) remain under-replicated
         for more than {{ $labels.threshold }} seconds in universe '{{ $labels.source_name }}'
 
+  TSERVER_FOLLOWER_LAG:
+    name: TServer follower lag growing
+    description: Follower lag of TServer tablet(s) grows at close to clock rate, so the
+      followers get no updates from their leaders
+    queryTemplate: max by (universe_uuid) (deriv(follower_lag_ms{export_type="tserver_export",
+      universe_uuid="__universeUuid__"}[5m]) / 10) {{ query_condition }} {{ query_threshold }}
+    createForNewCustomer: true
+    defaultDurationSec: 300
+    defaultThresholdMap:
+      SEVERE:
+        threshold: 90.0
+    targetType: UNIVERSE
+    defaultThresholdCondition: GREATER_THAN
+    defaultThresholdUnit: PERCENT
+    thresholdMaxValue: 100.0
+    thresholdUnitName: '%'
+    labels:
+      affected_node_names: >-
+        {{ range $index, $element := query "max by (universe_uuid, node_name)
+        (deriv(follower_lag_ms{export_type='tserver_export',
+        universe_uuid='{{ $labels.universe_uuid }}'}[5m]) / 10)
+        {{ query_condition }} {{ query_threshold }}" }}{{if $index}},{{end}}{{
+        $element.Labels.node_name }}{{ end }}
+      top_lagging_table_names: >-
+        {{ range $index, $element := query "sort_desc(topk(5,
+        max by (universe_uuid, namespace_name, table_name)
+        (follower_lag_ms{export_type='tserver_export',
+        universe_uuid='{{ $labels.universe_uuid }}'})
+        and max by (universe_uuid, namespace_name, table_name)
+        (deriv(follower_lag_ms{export_type='tserver_export',
+        universe_uuid='{{ $labels.universe_uuid }}'}[5m]) / 10)
+        {{ query_condition }} {{ query_threshold }}))" }}{{if $index}},{{end}}{{
+        $element.Labels.namespace_name }}.{{ $element.Labels.table_name }}{{ end }}
+    testAlertSettings:
+      additionalLabels:
+        - name: top_lagging_table_names
+          value: db1.table1,db1.table2
+    annotations:
+      summary: >-
+        Follower lag of TServer tablet(s) in universe '{{ $labels.source_name }}'
+        grows at {{ $value | printf "%.0f" }}% of clock rate, so these followers get
+        no updates from their leaders.
+
+        Affected nodes: {{ $labels.affected_node_names }}
+
+        Top lagging tables: {{ $labels.top_lagging_table_names }}
+
   UNIVERSE_METRIC_COLLECTION_FAILURE:
     name: Metric Collection Failure
     description: Metric Collection failed for universe
