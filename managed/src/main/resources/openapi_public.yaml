@@ -3926,6 +3926,9 @@ paths:
           description: Invalid input
         '403':
           description: Resource is controlled by the Kubernetes operator
+        '404':
+          description: A provider in remove_provider_specs has no provider spec in
+            the cluster
         '409':
           description: Request conflicts with the current state of the universe
         '500':
@@ -14202,6 +14205,20 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ClusterPerProviderSpec'
+        remove_provider_specs:
+          description: '<b style="color:#FFA500">WARNING: This is a preview API in
+            YBA version 2026.2.0.0 that could change.</b></p>UUIDs of the cloud providers
+            whose provider specs to remove from this multi-provider cluster. The cluster
+            must have no nodes in a removed provider, and the edited placement must
+            not use any of its zones; at least one provider spec must remain. A provider
+            cannot be both removed and listed in provider_specs. A provider the cluster
+            has no spec for is answered with 404.'
+          type: array
+          items:
+            type: string
+            format: uuid
+          x-yba-api-since: 2026.2.0.0
+          x-yba-api-visibility: preview
         instance_tags:
           description: A map of strings representing a set of Tags and Values to apply
             on nodes in the aws/gcp/azu cloud. See https://docs.yugabyte.com/preview/yugabyte-platform/manage-deployments/instance-tags/.

@@ -31,6 +31,14 @@ properties:
     type: array
     items:
       $ref: "./ClusterPerProviderSpec.yaml"
+  remove_provider_specs:
+    description: 'UUIDs of the cloud providers whose provider specs to remove from this multi-provider cluster. The cluster must have no nodes in a removed provider, and the edited placement must not use any of its zones; at least one provider spec must remain. A provider cannot be both removed and listed in provider_specs. A provider the cluster has no spec for is answered with 404.'
+    type: array
+    items:
+      type: string
+      format: uuid
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
   partitions_spec:
     type: array
     items:
