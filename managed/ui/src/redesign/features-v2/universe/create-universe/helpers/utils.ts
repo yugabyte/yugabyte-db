@@ -40,8 +40,11 @@ export const useRuntimeConfigValues = (providerUUID?: string) => {
 
   const enableAzOverridesK8s = getConfigValue(RuntimeConfigKey.ENABLE_AZ_OVERRIDES_K8S) === 'true';
 
+  // The backend rejects provider_specs unless yb.multicloud.enabled is set, so the UI flag alone
+  // would offer universes that can't be created.
   const enableMultiProviderUi =
-    getConfigValue(RuntimeConfigKey.ENABLE_MULTI_PROVIDER_UI) === 'true';
+    getConfigValue(RuntimeConfigKey.ENABLE_MULTI_PROVIDER_UI) === 'true' &&
+    getConfigValue(RuntimeConfigKey.MULTICLOUD_ENABLED) === 'true';
 
   const enablePrimaryRf9 = getConfigValue(RuntimeConfigKey.ENABLE_PRIMARY_RF_9) === 'true';
 

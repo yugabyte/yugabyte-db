@@ -40,9 +40,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import javax.annotation.Nullable;
 import lombok.extern.slf4j.Slf4j;
 import play.libs.Json;
@@ -235,6 +237,12 @@ public class UniverseControllerRequestBinder {
     }
   }
 
+  private static Predicate<UUID> multicloudClustersPredicate(Universe universe) {
+    return universe == null
+        ? x -> true
+        : uuid -> Util.getMulticloudClusterUUIDs(universe).contains(uuid);
+  }
+
   /**
    * Binds JSON, merges with the given universe, then fixes provider fields and redacted gflags from
    * DB. Request gflags stay unless a value still contains the platform redaction token.
@@ -245,14 +253,14 @@ public class UniverseControllerRequestBinder {
         bindFormDataToTaskParamsWithoutProviderConversion(request, paramType, params -> universe);
     if (!RedactingService.isGFlagsSensitiveDataApiRedactionEnabled()) {
       Util.convertOldSchemaToProviderSpecifications(
-          confGetter, taskParams, universe == null ? null : universe.getUniverseDetails());
+          confGetter, taskParams, multicloudClustersPredicate(universe));
       return taskParams;
     }
     T merged = mergeBoundTaskParamsWithUniverse(taskParams, universe, paramType);
     // Convert after merge so request flat-field updates win and Spec arrays are not replaced
     // with a partial Spec built from the request alone.
     Util.convertOldSchemaToProviderSpecifications(
-        confGetter, merged, universe == null ? null : universe.getUniverseDetails());
+        confGetter, merged, multicloudClustersPredicate(universe));
     return merged;
   }
 
@@ -373,7 +381,7 @@ public class UniverseControllerRequestBinder {
       Http.Request request, Class<T> paramType, UUID universeUUID, RuntimeConfGetter confGetter) {
     try {
       Universe universe = Universe.getOrBadRequest(universeUUID);
-
+      Set<UUID> multicloudClusters = Util.getMulticloudClusterUUIDs(universe);
       ObjectNode formData = (ObjectNode) request.body().asJson();
       ArrayNode clustersJson = (ArrayNode) formData.get("clusters");
       List<UniverseDefinitionTaskParams.Cluster> clusters = new ArrayList<>();
@@ -489,7 +497,7 @@ public class UniverseControllerRequestBinder {
 
       // V1 clients send the legacy flat schema; persist/operate on ProviderSpecification.
       Util.convertOldSchemaToProviderSpecifications(
-          confGetter, taskParams, universe.getUniverseDetails());
+          confGetter, taskParams, multicloudClusters::contains);
 
       return taskParams;
     } catch (JsonProcessingException exception) {
