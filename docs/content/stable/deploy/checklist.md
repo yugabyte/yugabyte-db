@@ -194,13 +194,32 @@ It is recommended to plan for about 20% headroom on each node to allow space for
 
 ### Ephemeral disks
 
-{{<tags/feature/ea idea="2298">}} Ephemeral or local disks are physically attached storage that exists only for the life of the virtual machine (VM). They deliver extremely fast I/O but data is not persistent. If a VM stops, hard reboots, or terminates, its local disk data is lost. Only the boot disk (with the OS) is persistent, but the database data directory on the ephemeral disk will be wiped.  On the major public clouds, such disks are variously called "Instance Stores" (on AWS), "Local SSDs" (on GCP), and "Temporary Disks" (on Azure).
+{{<tags/feature/ea idea="2298">}} Ephemeral or local disks are physically attached storage that exists only for the life of the virtual machine (VM). They deliver extremely fast I/O but data is not persistent. If a VM stops, hard reboots, or terminates, its local disk data is lost. Only the boot disk (with the OS) is persistent, but the database data directory on the ephemeral disk will be wiped.  On the major public clouds, such disks are variously called "Instance Stores" (on AWS), "Local SSDs" (on GCP), "Temporary Disks" (on Azure), and local NVMe on OCI Dense I/O and HPC instance types.
 
-Ephemeral disk support is limited to [manual YugabyteDB deployments](../manual-deployment/) and [YugabyteDB Anywhere with an on-premises provider](../../yugabyte-platform/configure-yugabyte-platform/on-premises/). It is not supported for public cloud providers (AWS, GCP, or Azure) in YugabyteDB Anywhere. Refer to [Additional tips](#additional-tips).
+Ephemeral disk support in YugabyteDB Anywhere is available for an [on-premises provider](../../yugabyte-platform/configure-yugabyte-platform/on-premises/) and, starting in v2026.2.0.0, for OCI Dense I/O and HPC instance types. It is not supported for AWS, GCP, or Azure providers. [Manual deployments](../manual-deployment/) can use ephemeral disks on any cloud. Refer to [Additional tips](#additional-tips).
 
 Ephemeral storage is an excellent choice for YugabyteDB if your primary goal is to optimize for low-latency read-heavy workloads. Our internal benchmarks show that using local SSDs instead of remote, network-attached cloud disks can reduce latency for read-heavy operations by up to 30%. This performance gain can be significant for applications where every millisecond of latency is critical.
 
 However, if performance is not your primary concern, network-attached storage offers more reliability and is easier to manage.
+
+#### OCI local NVMe
+
+Starting in YugabyteDB Anywhere v2026.2.0.0, a universe on a Dense I/O or HPC instance type stores database data on the local NVMe disks that come with that instance type. You don't choose a block volume type (Balanced, Higher Performance, or Lower Cost), and you can't change the disk count or size. The estimated cost includes that local NVMe capacity.
+
+Data on these disks is wiped if the node is stopped, rebooted, or fails.
+
+On these universes, YugabyteDB Anywhere doesn't support the following:
+
+- Pausing the universe
+- Increasing the disk size
+- Changing the instance type in place
+- Upgrading the Linux version in place
+
+To change the instance type, edit the universe and select the new instance type. YugabyteDB Anywhere adds new nodes and removes the old ones.
+
+To change the Linux version, use **Upgrade Linux Version**. When the current or target image is a Marketplace image, including the AlmaLinux images YugabyteDB Anywhere manages, that dialog replaces the nodes. When both images are Oracle platform images, the dialog tries an in-place upgrade, which these instance types don't support, and the task fails. To replace the nodes instead, edit the universe through the API and set `image_bundle_uuid` in each cluster's `provider_spec` to the target Linux version.
+
+<!-- QUESTION: This section opens with an Early Access tag (IDEA-2298). OCI Dense I/O in v2026.2 is GA. Should the OCI subsection sit outside that tag? -->
 
 #### Key considerations and risks
 
@@ -212,7 +231,7 @@ Operating a distributed database on ephemeral storage requires careful planning.
 
   - Unplanned events. Events like power outages or host failures result in lost data on the local disk. While the node's OS and binaries (on the boot disk) may survive, all YugabyteDB data on the ephemeral volume is lost.
 
-  - Planned operations. Any planned operations that cause VMs to start, stop, or reboot will wipe the VMs' ephemeral disks.  While Yugabyte software does not (and cannot) directly trigger such VM actions (whether YugabyteDB is deployed manually or managed using YugabyteDB Anywhere), be aware that some user operations, such as disaster recovery (DR) testing or switchover can trigger such VM actions and be problematic.
+  - Planned operations. Any planned operations that cause VMs to start, stop, or reboot will wipe the VMs' ephemeral disks. On an on-premises provider, and for a manual deployment, YugabyteDB Anywhere does not stop, start, or terminate the VMs. On OCI, YugabyteDB Anywhere does. An in-place Linux upgrade stops each instance, and that upgrade is not available for Dense I/O and HPC instance types. See [OCI local NVMe](#oci-local-nvme). Some user operations, such as disaster recovery (DR) testing or switchover, can also stop or reboot a VM.
 
 - Double fault scenarios: The probability of a "double fault" (losing two nodes at once) is higher with ephemeral storage. This is because nodes with ephemeral disks take longer to recover. For example, if a node goes down and then revives within 15 minutes, if it has a persistent disk, it can recover quickly via an incremental (WAL-based) replication. But nodes with ephemeral disks require much longer (minutes to hours) to recover because they must perform a full (and not incremental) re-replication of all data destined for that node. This extended recovery window also extends the window in which a double fault scenario could happen. Losing two out of three replicas (in an RF3 configuration of a cluster or a tablespace) can result in a majority loss, leading to potential data loss.
 
@@ -254,7 +273,9 @@ Working with ephemeral storage requires careful attention to standard operationa
 
 ##### Operating system patching and node reboots
 
-In YugabyteDB Anywhere, you perform OS patching for on-premises universes via scripts that call YugabyteDB Anywhere APIs. See [Patch and upgrade the Linux operating system](../../yugabyte-platform/manage-deployments/upgrade-nodes/) for the recommended workflow.
+In YugabyteDB Anywhere, you perform OS patching for on-premises universes via scripts that call YugabyteDB Anywhere APIs. See [Patch and upgrade the Linux operating system](../../yugabyte-platform/manage-deployments/upgrade-nodes/) for that workflow.
+
+Starting in v2026.2.0.0, use [Upgrade Linux Version](../../yugabyte-platform/manage-deployments/upgrade-nodes-csp/#upgrade-an-oci-universe) for an OCI universe. On Dense I/O and HPC instance types the upgrade can't replace the boot volume in place. When the image is a Marketplace image, including the AlmaLinux images YugabyteDB Anywhere manages, that dialog replaces the nodes. See [OCI local NVMe](#oci-local-nvme).
 
 When patching or performing maintenance, if you must reboot the OS on a node, be sure to drain or remove the node from the cluster first. The recommended approach is to remove and then re-add the node.
 
@@ -271,7 +292,7 @@ In the event of an unplanned outage, assume the node's data is lost and proceed 
 
 This operation is not supported or safe with ephemeral disks. Stopping all nodes means every node's local disk is wiped, resulting in total data loss. Never shut down all nodes simultaneously.
 
-YugabyteDB Anywhere does not perform this action for universes created using an on-premises provider. But you must ensure your own automation scripts also avoid this.
+YugabyteDB Anywhere does not perform this action for universes created using an on-premises provider. Pause is also unavailable for OCI Dense I/O and HPC universes. You must ensure your own automation scripts also avoid stopping every node.
 
 ##### Software upgrades (YugabyteDB version upgrades)
 
@@ -279,9 +300,11 @@ In YugabyteDB Anywhere, the [Upgrade Database Version](../../yugabyte-platform/m
 
 ##### Scaling and adding/removing nodes
 
-- [Vertical scaling](../../explore/linear-scalability/horizontal-vs-vertical-scaling/#vertical-scale-up) (Instance type change to add memory, CPU or storage): For YugabyteDB Anywhere on-premises universes, vertical scaling (resizing a VM) is a manual operation.
+- [Vertical scaling](../../explore/linear-scalability/horizontal-vs-vertical-scaling/#vertical-scale-up) (Instance type change to add memory, CPU or storage): You cannot detach and re-attach ephemeral disks to a new VM. Instead, perform a full move: add new nodes, and then remove the old ones.
 
-    You cannot detach and re-attach ephemeral disks to a new VM. Instead, perform a full move: add new nodes, and then remove the old ones.
+    On OCI Dense I/O and HPC universes, changing the instance type in place isn't supported. Edit the universe and select the new instance type. YugabyteDB Anywhere adds new nodes and removes the old ones. See [OCI local NVMe](#oci-local-nvme).
+
+    For YugabyteDB Anywhere on-premises universes, vertical scaling is a manual operation:
 
   1. Add a new instance type to the on-premises provider for the new VM type.
   1. Add new nodes of this type to match the current universe count.

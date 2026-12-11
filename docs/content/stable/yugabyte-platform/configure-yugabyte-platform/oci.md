@@ -151,7 +151,16 @@ To add your own machine images to the catalog:
 
 1. Click **Add Linux Version**.
 
-To edit custom Linux versions, remove Linux versions, and set a version as the default to use when creating universes, click **...** for the version you want to modify.
+On first boot, the image must read the SSH public key from the instance metadata (`ssh_authorized_keys`) and authorize it for the SSH user. Images from OCI already do this. After an in-place Linux upgrade, YugabyteDB Anywhere reconnects to the node with the universe's existing SSH key.
+
+The image also decides how a later [Linux upgrade](../../manage-deployments/upgrade-nodes-csp/#upgrade-an-oci-universe) runs:
+
+- An Oracle platform image, such as Oracle Linux, or a custom image built from one, is upgraded in place. The instance, private IP address, and node name stay the same.
+- An OCI Marketplace image, or a custom image built from one, is upgraded by replacing the nodes. The new nodes have new private IP addresses and names.
+
+The AlmaLinux OS 9 images that YugabyteDB Anywhere manages come from the Partner Image Catalog. YugabyteDB Anywhere treats them as Marketplace images, so a universe that uses one is upgraded by replacing the nodes. To upgrade one of these images in place, see [Run an in-place upgrade](../../manage-deployments/upgrade-nodes-csp/#run-an-in-place-upgrade).
+
+To edit custom Linux versions, remove Linux versions, and set a version as the default to use when creating universes, click **...** for the version you want to modify. Add a new Linux version when the image changes. YugabyteDB Anywhere rejects a change to the image of a Linux version that a universe is using. You can add that image for a new region. The global runtime configuration `yb.edit_provider.new.allow_used_bundle_edit` allows the edit. Universes that already use that Linux version keep the previous image. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/).
 
 ### SSH Key Pairs
 
@@ -210,4 +219,6 @@ If you use YBA-managed Linux versions, before you can proceed to creating a univ
 
 While logged into the OCI Console, go to **Compute > Partner Images** (or **Marketplace**), subscribe to AlmaLinux OS 9 for both x86_64 and AArch64, and accept the terms.
 
-Do this in every region where you intend to deploy database clusters.
+Do this in every region where you intend to deploy database clusters, in the compartment where YugabyteDB Anywhere creates the universe's instances.
+
+A subscription covers one image version. This applies to the AlmaLinux OS 9 Partner Image Catalog listings and to other Marketplace listings. Subscribing to an earlier version of the same listing doesn't cover a later version. YugabyteDB Anywhere moves its managed Linux versions to newer AlmaLinux versions, so accept the terms for each new version in the OCI Console, in each of those regions and that compartment. YugabyteDB Anywhere doesn't accept the terms for you. Without that subscription, creating a universe and a [node replacement](../../manage-deployments/upgrade-nodes-csp/#replace-the-nodes) both fail when the first new node is created.
