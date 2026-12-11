@@ -13,6 +13,7 @@
 
 #include "yb/yql/pgwrapper/pg_mini_test_base.h"
 
+#include "yb/common/pgsql_error.h"
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_peer.h"
 #include "yb/tserver/ysql_advisory_lock_table.h"
@@ -286,9 +287,9 @@ TEST_F(PgAdvisoryLockTest, YB_DISABLE_TEST_IN_TSAN(PgLocksSanityTest)) {
   ASSERT_OK(conn.Fetch("select pg_advisory_unlock(10)"));
 }
 
-// The deprecated GUC must not skip YB advisory locks.
+// While advisory locks are available, the silence GUC must not skip YB advisory locks.
 TEST_F(PgAdvisoryLockTest,
-       YB_DISABLE_TEST_IN_TSAN(DeprecatedSilenceGucStillAcquiresYbAdvisoryLocks)) {
+       YB_DISABLE_TEST_IN_TSAN(SilenceGucStillAcquiresYbAdvisoryLocks)) {
   constexpr int kMinTxnAgeMs = 0;
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("SET yb_silence_advisory_locks_not_supported_error = on"));
@@ -408,6 +409,11 @@ TEST_F(PgAdvisoryLockTest, ToggleAdvisoryLockFlag) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_advisory_locks) = false;
   // Verify that lock attempts fail with advisory lock disabled error.
   auto s = conn.Fetch("SELECT pg_advisory_lock(10);");
+  ASSERT_NOK(s);
+  ASSERT_STR_CONTAINS(s.status().message().ToBuffer(), "ERROR:  advisory locks are disabled");
+  // The silence GUC doesn't apply once the advisory locks table exists.
+  ASSERT_OK(conn.Execute("SET yb_silence_advisory_locks_not_supported_error = on"));
+  s = conn.Fetch("SELECT pg_try_advisory_lock(10);");
   ASSERT_NOK(s);
   ASSERT_STR_CONTAINS(s.status().message().ToBuffer(), "ERROR:  advisory locks are disabled");
   // Unlock should succeed, this because it ensures that any acquired advisory locks can
