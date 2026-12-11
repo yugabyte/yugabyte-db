@@ -3,12 +3,18 @@
 package com.yugabyte.yw.common;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.Mockito.when;
 import static play.mvc.Http.Status.BAD_REQUEST;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.yugabyte.yw.cloud.PublicCloudConstants;
 import com.yugabyte.yw.commissioner.Common;
+import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.forms.HierarchicalNodesSpec;
@@ -31,6 +37,7 @@ import java.util.UUID;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.Mockito;
+import play.libs.Json;
 
 public class ProviderSpecificationTest extends FakeDBApplication {
 
@@ -416,6 +423,9 @@ public class ProviderSpecificationTest extends FakeDBApplication {
                                     .build())
                             .build())));
     userIntent.providerSpecifications = Collections.singletonList(providerSpecification);
+    JsonNode original = Json.toJson(providerSpecification);
+    assertTrue(providerSpecification.isRepresentableAsLegacyFields());
+    assertFalse(userIntent.isProviderSpecsOnly());
     RuntimeConfGetter confGetter = Mockito.mock(RuntimeConfGetter.class);
     when(confGetter.getGlobalConf(GlobalConfKeys.multicloudEnabled)).thenReturn(true);
     Util.convertSingleProviderSpecToOldSchema(confGetter, userIntent);
@@ -478,6 +488,177 @@ public class ProviderSpecificationTest extends FakeDBApplication {
             .get(0)
             .getTserverSpecification()
             .getInstanceType());
+    assertEquals(original, Json.toJson(roundTrip));
+  }
+
+  @Test
+  public void testNotRepresentableSpecIsNotConvertedToOldSchema() {
+    Region region = Region.create(provider, "r1", "Region 1", "yb-image");
+    AvailabilityZone az = AvailabilityZone.createOrThrow(region, "z1", "Zone 1", "subnet");
+    RuntimeConfGetter confGetter = Mockito.mock(RuntimeConfGetter.class);
+    when(confGetter.getGlobalConf(GlobalConfKeys.multicloudEnabled)).thenReturn(true);
+    UniverseDefinitionTaskParams.UserIntent.K8SNodeResourceSpec k8sSpec =
+        new UniverseDefinitionTaskParams.UserIntent.K8SNodeResourceSpec();
+
+    List<HierarchicalNodesSpec.RootNodesSpec> notRepresentable =
+        List.of(
+            rootSpec(HierarchicalNodesSpec.NodeSpec.builder().cgroupSize(5).build()),
+            rootSpec(
+                HierarchicalNodesSpec.NodeSpec.builder().backupProxyConfig(proxyConfig).build()),
+            rootSpec(null)
+                .addRegion(
+                    RegionNodesSpec.builder()
+                        .regionCode(region.getCode())
+                        .tserverSpecification(
+                            HierarchicalNodesSpec.NodeSpec.builder().instanceType("r").build())
+                        .build()),
+            rootSpec(null)
+                .addRegion(
+                    RegionNodesSpec.builder()
+                        .regionCode(region.getCode())
+                        .build()
+                        .addZone(
+                            AzNodesSpec.builder()
+                                .azCode(az.getCode())
+                                .tserverSpecification(
+                                    HierarchicalNodesSpec.NodeSpec.builder()
+                                        .k8SNodeResourceSpec(k8sSpec)
+                                        .build())
+                                .build())),
+            rootSpec(null)
+                .addRegion(
+                    RegionNodesSpec.builder()
+                        .regionCode(region.getCode())
+                        .build()
+                        .addZone(
+                            AzNodesSpec.builder()
+                                .azCode(az.getCode())
+                                .masterSpecification(
+                                    HierarchicalNodesSpec.NodeSpec.builder().cgroupSize(5).build())
+                                .build())));
+    for (HierarchicalNodesSpec.RootNodesSpec nodesSpecs : notRepresentable) {
+      UniverseDefinitionTaskParams.ProviderSpecification spec =
+          new UniverseDefinitionTaskParams.ProviderSpecification();
+      spec.setProviderUUID(provider.getUuid());
+      spec.setProviderType(Common.CloudType.gcp);
+      spec.setNodesSpecs(nodesSpecs);
+      UniverseDefinitionTaskParams.UserIntent userIntent =
+          new UniverseDefinitionTaskParams.UserIntent();
+      userIntent.dedicatedNodes = true;
+      userIntent.providerSpecifications = List.of(spec);
+      JsonNode original = Json.toJson(spec);
+
+      assertFalse(spec.isRepresentableAsLegacyFields());
+      assertTrue(userIntent.isProviderSpecsOnly());
+      Util.convertSingleProviderSpecToOldSchema(confGetter, userIntent);
+      assertNull(userIntent.provider);
+      assertEquals(original, Json.toJson(userIntent.providerSpecifications.get(0)));
+      assertThrows(
+          IllegalStateException.class,
+          () -> Util.doConvertSingleProviderSpecToOldSchema(userIntent));
+    }
+  }
+
+  @Test
+  public void testDedicatedMasterCgroupSizeFallsBackToTserver() {
+    Region region = Region.create(provider, "r1", "Region 1", "yb-image");
+    AvailabilityZone az = AvailabilityZone.createOrThrow(region, "z1", "Zone 1", "subnet");
+    UniverseDefinitionTaskParams.ProviderSpecification spec =
+        new UniverseDefinitionTaskParams.ProviderSpecification();
+    spec.setProviderUUID(provider.getUuid());
+    spec.setProviderType(Common.CloudType.gcp);
+    spec.setNodesSpecs(
+        HierarchicalNodesSpec.RootNodesSpec.builder()
+            .tserverSpecification(HierarchicalNodesSpec.NodeSpec.builder().cgroupSize(10).build())
+            .masterSpecification(
+                HierarchicalNodesSpec.NodeSpec.builder().instanceType("masterType").build())
+            .build());
+    UniverseDefinitionTaskParams.UserIntent userIntent =
+        new UniverseDefinitionTaskParams.UserIntent();
+    userIntent.dedicatedNodes = true;
+    userIntent.providerSpecifications = List.of(spec);
+
+    assertEquals(
+        Integer.valueOf(10),
+        userIntent.getCGroupSize(az.getUuid(), UniverseTaskBase.ServerType.MASTER));
+
+    spec.getNodesSpecs().getMasterSpecification().setCgroupSize(5);
+    assertEquals(
+        Integer.valueOf(5),
+        userIntent.getCGroupSize(az.getUuid(), UniverseTaskBase.ServerType.MASTER));
+    assertEquals(
+        Integer.valueOf(10),
+        userIntent.getCGroupSize(az.getUuid(), UniverseTaskBase.ServerType.TSERVER));
+  }
+
+  @Test
+  public void testAzSpecKeepsUnsetOverrideFields() {
+    Region region = Region.create(provider, "r1", "Region 1", "yb-image");
+    AvailabilityZone az = AvailabilityZone.createOrThrow(region, "z1", "Zone 1", "subnet");
+    DeviceInfo azDeviceInfo = new DeviceInfo();
+    azDeviceInfo.volumeSize = 200;
+    UniverseDefinitionTaskParams.ProviderSpecification spec =
+        new UniverseDefinitionTaskParams.ProviderSpecification();
+    spec.setProviderUUID(provider.getUuid());
+    spec.setProviderType(Common.CloudType.gcp);
+    spec.setNodesSpecs(
+        HierarchicalNodesSpec.RootNodesSpec.builder()
+            .tserverSpecification(
+                HierarchicalNodesSpec.NodeSpec.builder()
+                    .instanceType("tserverType")
+                    .deviceInfo(deviceInfo)
+                    .build())
+            .build()
+            .addRegion(
+                RegionNodesSpec.builder()
+                    .regionCode(region.getCode())
+                    .build()
+                    .addZone(
+                        AzNodesSpec.builder()
+                            .azCode(az.getCode())
+                            .tserverSpecification(
+                                HierarchicalNodesSpec.NodeSpec.builder()
+                                    .deviceInfo(azDeviceInfo)
+                                    .build())
+                            .build())));
+    UniverseDefinitionTaskParams.UserIntent userIntent =
+        new UniverseDefinitionTaskParams.UserIntent();
+    userIntent.providerSpecifications = List.of(spec);
+    // An override already there, as the legacy fields of a request can carry one.
+    UniverseDefinitionTaskParams.UserIntentOverrides overrides =
+        new UniverseDefinitionTaskParams.UserIntentOverrides();
+    overrides.updateAZOverride(
+        az.getUuid(),
+        azOverride -> {
+          azOverride.setInstanceType("az-type");
+          azOverride.setDeviceInfo(deviceInfo.clone());
+        });
+    userIntent.setUserIntentOverrides(overrides);
+
+    Util.doConvertSingleProviderSpecToOldSchema(userIntent);
+
+    UniverseDefinitionTaskParams.AZOverrides azOverrides =
+        userIntent.getUserIntentOverrides().getAzOverrides().get(az.getUuid());
+    assertEquals("az-type", azOverrides.getInstanceType());
+    assertEquals(Integer.valueOf(200), azOverrides.getDeviceInfo().volumeSize);
+    assertEquals(deviceInfo.numVolumes, azOverrides.getDeviceInfo().numVolumes);
+  }
+
+  private HierarchicalNodesSpec.RootNodesSpec rootSpec(HierarchicalNodesSpec.NodeSpec master) {
+    return HierarchicalNodesSpec.RootNodesSpec.builder()
+        .tserverSpecification(
+            HierarchicalNodesSpec.NodeSpec.builder()
+                .instanceType("tserverType")
+                .deviceInfo(deviceInfo)
+                .build())
+        .masterSpecification(
+            master == null
+                ? HierarchicalNodesSpec.NodeSpec.builder()
+                    .instanceType("masterType")
+                    .deviceInfo(deviceInfo)
+                    .build()
+                : master.toBuilder().instanceType("masterType").deviceInfo(deviceInfo).build())
+        .build();
   }
 
   @Test

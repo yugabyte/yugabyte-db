@@ -45,6 +45,7 @@ import com.yugabyte.yba.v2.client.models.ClusterPlacementSpec;
 import com.yugabyte.yba.v2.client.models.ClusterSpec;
 import com.yugabyte.yba.v2.client.models.ClusterStorageBase;
 import com.yugabyte.yba.v2.client.models.ClusterStorageSpec;
+import com.yugabyte.yba.v2.client.models.NodeProxyConfig;
 import com.yugabyte.yba.v2.client.models.PerProcessNodeSpec;
 import com.yugabyte.yba.v2.client.models.PerProviderResizeNodesSpec;
 import com.yugabyte.yba.v2.client.models.PlacementAZ;
@@ -1029,6 +1030,47 @@ public class UniverseApiControllerTest extends UniverseTestBase {
             ApiException.class, () -> api.checkResizeOptions(customer.getUuid(), uUUID, spec));
     assertEquals(400, ex.getCode());
     assertThat(ex.getResponseBody(), containsString("provider_nodes_specs"));
+  }
+
+  @Test
+  public void testCreateUniverseRejectsMasterCgroupSizeAndBackupProxy() {
+    UniverseCreateSpec cgroupSpec = getUniverseCreateSpecV2(true);
+    cgroupSpec
+        .getSpec()
+        .getClusters()
+        .get(0)
+        .getProviderSpecs()
+        .get(0)
+        .getNodesSpecs()
+        .masterSpecification(new ProviderNodeSpec().cgroupSize(5));
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () -> new UniverseApi().createUniverse(customer.getUuid(), cgroupSpec));
+    assertEquals(400, ex.getCode());
+    assertThat(
+        ex.getResponseBody(), containsString("cgroup_size cannot be set in master_specification"));
+
+    UniverseCreateSpec proxySpec = getUniverseCreateSpecV2(true);
+    proxySpec
+        .getSpec()
+        .getClusters()
+        .get(0)
+        .getProviderSpecs()
+        .get(0)
+        .getNodesSpecs()
+        .masterSpecification(
+            new ProviderNodeSpec()
+                .backupProxyConfig(new NodeProxyConfig().httpProxy("http://p:1")));
+    ex =
+        assertThrows(
+            ApiException.class,
+            () -> new UniverseApi().createUniverse(customer.getUuid(), proxySpec));
+    assertEquals(400, ex.getCode());
+    assertThat(
+        ex.getResponseBody(),
+        containsString("backup_proxy_config cannot be set in master_specification"));
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any());
   }
 
   @Test

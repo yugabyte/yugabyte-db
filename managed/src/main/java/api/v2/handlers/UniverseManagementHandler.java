@@ -148,7 +148,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
-import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import javax.validation.Valid;
@@ -163,13 +162,10 @@ import play.mvc.Http.Request;
 public class UniverseManagementHandler extends ApiControllerUtils {
   private static final String UNSUPPORTED_PROVIDER_SPECS_ERROR =
       "provider_specs is not supported for provider type ";
-  // A read replica is on provider specifications exactly when its primary cluster is.
-  private static final String RR_PROVIDER_SPECS_ERROR =
-      "provider_specs can be set on a read replica only when the primary cluster uses"
-          + " provider_specs";
-  private static final String EDIT_PROVIDER_SPECS_MIX_ERROR =
-      "The primary cluster and its read replicas must all use provider_specs or none of them;"
-          + " list every cluster that doesn't use them yet with provider_specs";
+  private static final String RR_SINGLE_PROVIDER_FIELDS_ERROR =
+      "The primary cluster uses provider_specs, so a read replica added with node_spec,"
+          + " provider_spec or instance_tags must set provider_specs too; omit all of them to"
+          + " use the primary's provider_specs";
 
   private final RuntimeConfGetter confGetter;
   private final ReleaseManager releaseManager;
@@ -397,11 +393,6 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     log.info("Edit Universe with v2 spec: {}", prettyPrint(universeEditSpec));
     markProviderSpecsClustersWithoutConversion(dbUniverse.getUniverseDetails());
     if (universeEditSpec.getClusters() != null) {
-      Set<UUID> convertedClusters =
-          universeEditSpec.getClusters().stream()
-              .filter(c -> !CollectionUtils.isEmpty(c.getProviderSpecs()))
-              .map(ClusterEditSpec::getUuid)
-              .collect(Collectors.toSet());
       for (ClusterEditSpec clusterEditSpec : universeEditSpec.getClusters()) {
         Cluster storedCluster =
             dbUniverse.getUniverseDetails().getClusterByUuid(clusterEditSpec.getUuid());
@@ -420,19 +411,6 @@ public class UniverseManagementHandler extends ApiControllerUtils {
             providerInstanceTags(storedCluster, clusterEditSpec.getProviderSpecs()));
         if (usesProviderSpecs) {
           clusterEditSpec.setInstanceTags(null);
-        }
-      }
-      // The primary and its read replicas must all have provider specifications or none of them,
-      // and there is no way back. Only the clusters the request lists with provider_specs move to
-      // them, so it has to list every cluster without them.
-      Predicate<Cluster> usesProviderSpecsAfterEdit =
-          c -> c.userIntent.isProviderSpecsOnly() || convertedClusters.contains(c.uuid);
-      if (dbUniverse.getUniverseDetails().clusters.stream().anyMatch(usesProviderSpecsAfterEdit)) {
-        for (Cluster cluster : dbUniverse.getUniverseDetails().clusters) {
-          if (!cluster.userIntent.isMulticloudSupport()
-              && !convertedClusters.contains(cluster.uuid)) {
-            throw new PlatformServiceException(BAD_REQUEST, EDIT_PROVIDER_SPECS_MIX_ERROR);
-          }
         }
       }
     }
@@ -776,11 +754,6 @@ public class UniverseManagementHandler extends ApiControllerUtils {
         Provider.getOrBadRequest(cUUID, clusterSpec.getProviderSpec().getProvider());
       }
       validateProviderSpecs(cUUID, clusterSpec.getProviderSpecs(), null);
-      if (!ClusterTypeEnum.PRIMARY.equals(clusterSpec.getClusterType())
-          && !CollectionUtils.isEmpty(clusterSpec.getProviderSpecs())
-          && CollectionUtils.isEmpty(primaryProviderSpecs)) {
-        throw new PlatformServiceException(BAD_REQUEST, RR_PROVIDER_SPECS_ERROR);
-      }
       // A read replica without its own provider_specs inherits the primary's.
       List<ClusterPerProviderSpec> providerSpecs =
           clusterSpec.getProviderSpecs() != null
@@ -924,6 +897,17 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     return tagsByProvider.values();
   }
 
+  // The fields checkNoSingleProviderFields rejects on a cluster with provider_specs.
+  private static boolean hasSingleProviderFields(
+      ClusterNodeSpec nodeSpec,
+      ClusterProviderEditSpec providerSpec,
+      Map<String, String> instanceTags) {
+    return (nodeSpec != null
+            && !nodeSpec.equals(new ClusterNodeSpec().dedicatedNodes(nodeSpec.getDedicatedNodes())))
+        || hasProviderEditSpecFields(providerSpec)
+        || MapUtils.isNotEmpty(instanceTags);
+  }
+
   private static boolean hasProviderEditSpecFields(ClusterProviderEditSpec providerSpec) {
     return providerSpec != null
         && !providerSpec.equals(
@@ -1000,21 +984,22 @@ public class UniverseManagementHandler extends ApiControllerUtils {
         cUUID,
         clusterAddSpec.getProviderSpecs(),
         dbUniverse.getUniverseDetails().getPrimaryCluster());
-    // The read replica starts as a copy of the primary.
+    // The read replica starts as a copy of the primary, and takes its provider settings from the
+    // request if it has any: provider_specs replace the primary's single-provider fields, and
+    // single-provider fields apply over the primary's. With neither, it keeps the primary's.
     boolean primaryUsesProviderSpecs =
         dbUniverse.getUniverseDetails().getPrimaryCluster().userIntent.isProviderSpecsOnly();
-    if (!CollectionUtils.isEmpty(clusterAddSpec.getProviderSpecs()) && !primaryUsesProviderSpecs) {
-      throw new PlatformServiceException(BAD_REQUEST, RR_PROVIDER_SPECS_ERROR);
-    }
-    // A read replica on provider_specs can't take node_spec or instance_tags, so it would only get
-    // the primary's providers; it has to state its own.
-    if (CollectionUtils.isEmpty(clusterAddSpec.getProviderSpecs()) && primaryUsesProviderSpecs) {
-      throw new PlatformServiceException(
-          BAD_REQUEST,
-          "provider_specs is required to add a read replica to a universe whose primary cluster"
-              + " uses provider_specs");
-    }
     boolean usesProviderSpecs = !CollectionUtils.isEmpty(clusterAddSpec.getProviderSpecs());
+    // Single-provider fields over the primary's provider_specs would leave the read replica with
+    // some settings of each, and the request has no field for its provider or access key.
+    if (!usesProviderSpecs
+        && primaryUsesProviderSpecs
+        && hasSingleProviderFields(
+            clusterAddSpec.getNodeSpec(),
+            clusterAddSpec.getProviderSpec(),
+            clusterAddSpec.getInstanceTags())) {
+      throw new PlatformServiceException(BAD_REQUEST, RR_SINGLE_PROVIDER_FIELDS_ERROR);
+    }
     checkNoSingleProviderFields(
         usesProviderSpecs,
         clusterAddSpec.getNodeSpec(),
@@ -1048,7 +1033,9 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     // one when multicloud is enabled) passes it to the copy. The request's single-provider fields
     // edit it as the old fields, and it moves back after.
     boolean replicaEditsSingleSpec =
-        !primaryUsesProviderSpecs && newReadReplica.userIntent.isMulticloudSupport();
+        !usesProviderSpecs
+            && !primaryUsesProviderSpecs
+            && newReadReplica.userIntent.isMulticloudSupport();
     if (replicaEditsSingleSpec) {
       Util.doConvertSingleProviderSpecToOldSchema(newReadReplica.userIntent);
     }

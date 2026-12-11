@@ -54,6 +54,7 @@ import com.yugabyte.yw.common.ReleaseContainer;
 import com.yugabyte.yw.common.ReleaseManager;
 import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
 import com.yugabyte.yw.common.utils.Pair;
@@ -421,6 +422,59 @@ public abstract class UniverseCreateControllerTestBase extends UniverseControlle
     assertThat(th.getTargetName(), allOf(notNullValue(), equalTo("SingleUserUniverse")));
     assertThat(th.getType(), allOf(notNullValue(), equalTo(CustomerTask.TaskType.Create)));
     assertAuditEntry(1, customer.getUuid());
+  }
+
+  // A v1 create sends the old fields, which are stored as a provider specification when multicloud
+  // is enabled for the provider type.
+  @Test
+  @Parameters({"true", "false"})
+  public void testUniverseCreateStoresProviderSpecificationWhenMulticloudEnabled(
+      boolean multicloudEnabled) {
+    when(mockRuntimeConfig.getBoolean(GlobalConfKeys.multicloudEnabled.getKey()))
+        .thenReturn(multicloudEnabled);
+    when(mockCommissioner.submit(
+            ArgumentMatchers.any(TaskType.class),
+            ArgumentMatchers.any(UniverseDefinitionTaskParams.class)))
+        .thenReturn(FakeDBApplication.buildTaskInfo(null, TaskType.CreateUniverse));
+
+    Provider p = ModelFactory.awsProvider(customer);
+    String accessKeyCode = "someKeyCode";
+    AccessKey.create(p.getUuid(), accessKeyCode, new AccessKey.KeyInfo());
+    Region r = Region.create(p, "region-1", "PlacementRegion 1", "default-image");
+    AvailabilityZone.createOrThrow(r, "az-1", "PlacementAZ 1", "subnet-1");
+    AvailabilityZone.createOrThrow(r, "az-2", "PlacementAZ 2", "subnet-2");
+    InstanceType i =
+        InstanceType.upsert(
+            p.getUuid(), "c3.xlarge", 10, 5.5, new InstanceType.InstanceTypeDetails());
+
+    ObjectNode bodyJson = Json.newObject();
+    ObjectNode userIntentJson =
+        Json.newObject()
+            .put("universeName", "MulticloudCreateUniverse")
+            .put("providerType", "aws")
+            .put("instanceType", i.getInstanceTypeCode())
+            .put("replicationFactor", 3)
+            .put("numNodes", 3)
+            .put("provider", p.getUuid().toString())
+            .put("accessKeyCode", accessKeyCode)
+            .put("ybSoftwareVersion", "0.0.0.1-b1");
+    userIntentJson.set("regionList", Json.newArray().add(r.getUuid().toString()));
+    userIntentJson.set("deviceInfo", createValidDeviceInfo(Common.CloudType.aws));
+    setClustersAndNodeDetailsSet(
+        bodyJson, userIntentJson, placement(p, 2), i.getInstanceTypeCode());
+
+    Result result = sendCreateRequest(bodyJson);
+    assertOk(result);
+    UUID universeUUID = UUID.fromString(getUniverseJson(result).get("universeUUID").asText());
+    UserIntent stored =
+        Universe.getOrBadRequest(universeUUID).getUniverseDetails().getPrimaryCluster().userIntent;
+    if (multicloudEnabled) {
+      assertEquals(1, stored.providerSpecifications.size());
+      assertEquals(p.getUuid(), stored.providerSpecifications.get(0).getProviderUUID());
+    } else {
+      assertNull(stored.providerSpecifications);
+      assertEquals(p.getUuid().toString(), stored.provider);
+    }
   }
 
   @Test
