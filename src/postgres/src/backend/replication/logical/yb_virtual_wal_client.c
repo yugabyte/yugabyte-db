@@ -458,9 +458,23 @@ YBCRemoveTablesWithoutPrimaryKeyIfNotAllowedBySlot(List **tables)
 		Oid table_oid = lfirst_oid(lc);
 		Relation rel = RelationIdGetRelation(table_oid);
 		bool has_pk = false;
+		YbcPgTableDesc ybc_tabledesc = NULL;
+		bool not_found = false;
 
 		Assert(RelationIsValid(rel));
-		has_pk = YBGetTablePrimaryKeyBms(rel) != NULL;
+
+		/*
+		 * The catalog is read at a historical time, so the table's DocDB table
+		 * may have been dropped since, e.g. by a later rewrite. One that was in
+		 * the stream is kept hidden and is found here. One that is gone was
+		 * never in the stream, so there is nothing to stream from it.
+		 */
+		HandleYBStatusIgnoreNotFound(YBCPgGetTableDesc(YBCGetDatabaseOid(rel),
+													   YbGetRelfileNodeId(rel),
+													   &ybc_tabledesc),
+									 &not_found);
+		if (!not_found)
+			has_pk = YBGetTablePrimaryKeyBms(rel) != NULL;
 		RelationClose(rel);
 		if (!has_pk)
 			*tables = foreach_delete_current(*tables, lc);
