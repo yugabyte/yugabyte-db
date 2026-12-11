@@ -10,4 +10,3 @@ test: yb.port.pg_lsn
 test: yb.port.inet
 test: yb.port.macaddr
 test: yb.port.macaddr8
-test: yb.orig.hash_func
