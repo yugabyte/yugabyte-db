@@ -42,6 +42,16 @@ groups:
         labels:
           saved_name: node_disk_write_bytes_irate
 
+      - record: universe_node_disk_baseline_iops
+        expr: "ybp_universe_node_disk_baseline_iops"
+        labels:
+          saved_name: universe_node_disk_baseline_iops
+
+      - record: universe_node_disk_baseline_throughput
+        expr: "ybp_universe_node_disk_baseline_throughput"
+        labels:
+          saved_name: universe_node_disk_baseline_throughput
+
       - record: container_cpu_usage
         expr:
           "avg(irate(container_cpu_usage_seconds_total[{{ range }}])) by (container_name, pod_name, namespace) /

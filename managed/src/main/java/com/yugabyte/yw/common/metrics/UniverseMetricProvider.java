@@ -39,6 +39,9 @@ import com.yugabyte.yw.models.AccessKeyId;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.ImageBundle;
 import com.yugabyte.yw.models.ImageBundle.ImageBundleType;
+import com.yugabyte.yw.models.InstanceType;
+import com.yugabyte.yw.models.InstanceType.BaselineDiskLimit;
+import com.yugabyte.yw.models.InstanceTypeKey;
 import com.yugabyte.yw.models.KmsConfig;
 import com.yugabyte.yw.models.KmsHistory;
 import com.yugabyte.yw.models.KmsHistoryId.TargetType;
@@ -53,6 +56,7 @@ import com.yugabyte.yw.models.helpers.PlatformMetrics;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -96,6 +100,8 @@ public class UniverseMetricProvider implements MetricsProvider {
           PlatformMetrics.UNIVERSE_REPLICATION_FACTOR,
           PlatformMetrics.UNIVERSE_NODE_PROVISIONED_IOPS,
           PlatformMetrics.UNIVERSE_NODE_PROVISIONED_THROUGHPUT,
+          PlatformMetrics.UNIVERSE_NODE_DISK_BASELINE_THROUGHPUT,
+          PlatformMetrics.UNIVERSE_NODE_DISK_BASELINE_IOPS,
           PlatformMetrics.UNIVERSE_RELEASE_FILES_STATUS,
           PlatformMetrics.UNIVERSE_ACTIVE_TASK_CODE);
 
@@ -112,6 +118,8 @@ public class UniverseMetricProvider implements MetricsProvider {
     boolean vmOsPatchingEnabled = confGetter.getGlobalConf(GlobalConfKeys.enableVMOSPatching);
     // Image bundles of the universes seen so far, fetched once per run. Null for a missing one.
     Map<UUID, ImageBundle> imageBundleMap = new HashMap<>();
+    // Instance types of the nodes seen so far, fetched once per run. Null for a missing one.
+    Map<InstanceTypeKey, InstanceType> instanceTypeMap = new HashMap<>();
 
     String ybaVersion = ConfigHelper.getCurrentVersion(environment);
     Map<String, ReleaseContainer> releaseContainers =
@@ -421,6 +429,17 @@ public class UniverseMetricProvider implements MetricsProvider {
                             "node_export",
                             throughput));
                   }
+                  if (!isK8SUniverse) {
+                    createBaselineDiskMetrics(
+                            customer,
+                            universe,
+                            cluster,
+                            nodeDetails,
+                            nodeInstance,
+                            deviceInfo,
+                            instanceTypeMap)
+                        .forEach(universeGroup::metric);
+                  }
                   if (isK8SUniverse) {
                     double cpuCoreCount =
                         KubernetesUtil.getCoreCountForUniverseForServer(
@@ -506,6 +525,74 @@ public class UniverseMetricProvider implements MetricsProvider {
       template.setLabel(KnownAlertLabels.NODE_IDENTIFIER, nodeInstance.getDetails().instanceName);
     }
     return template;
+  }
+
+  /**
+   * Baseline disk throughput (in bytes/s) and IOPS of the node's instance type, for the node's
+   * storage type. A value is left out when its limit is unknown, so the node never alerts on it.
+   */
+  @VisibleForTesting
+  List<Metric> createBaselineDiskMetrics(
+      Customer customer,
+      Universe universe,
+      UniverseDefinitionTaskParams.Cluster cluster,
+      NodeDetails nodeDetails,
+      NodeInstance nodeInstance,
+      DeviceInfo deviceInfo,
+      Map<InstanceTypeKey, InstanceType> instanceTypeMap) {
+    String instanceTypeCode = cluster.userIntent.getInstanceTypeForNode(nodeDetails);
+    UUID providerUuid =
+        cluster
+            .searchProviderUUIDByAz(nodeDetails.azUuid)
+            .orElseGet(
+                () ->
+                    cluster.userIntent.provider != null
+                        ? UUID.fromString(cluster.userIntent.provider)
+                        : null);
+    if (instanceTypeCode == null || providerUuid == null || deviceInfo == null) {
+      return Collections.emptyList();
+    }
+    InstanceTypeKey key = InstanceTypeKey.create(instanceTypeCode, providerUuid);
+    if (!instanceTypeMap.containsKey(key)) {
+      instanceTypeMap.put(key, InstanceType.get(providerUuid, instanceTypeCode));
+    }
+    InstanceType instanceType = instanceTypeMap.get(key);
+    if (instanceType == null || instanceType.getInstanceTypeDetails() == null) {
+      return Collections.emptyList();
+    }
+    BaselineDiskLimit baseline =
+        instanceType.getInstanceTypeDetails().getBaselineDiskLimit(deviceInfo.storageType);
+    if (baseline == null) {
+      return Collections.emptyList();
+    }
+    List<Metric> metrics = new ArrayList<>();
+    if (baseline.throughputMBps != null) {
+      metrics.add(
+          createNodeMetric(
+                  customer,
+                  universe,
+                  PlatformMetrics.UNIVERSE_NODE_DISK_BASELINE_THROUGHPUT,
+                  nodeDetails,
+                  nodeInstance,
+                  nodeDetails.nodeExporterPort,
+                  "node_export",
+                  baseline.throughputMBps * 1_000_000)
+              .setLabel(KnownAlertLabels.INSTANCE_TYPE, instanceTypeCode));
+    }
+    if (baseline.iops != null) {
+      metrics.add(
+          createNodeMetric(
+                  customer,
+                  universe,
+                  PlatformMetrics.UNIVERSE_NODE_DISK_BASELINE_IOPS,
+                  nodeDetails,
+                  nodeInstance,
+                  nodeDetails.nodeExporterPort,
+                  "node_export",
+                  baseline.iops)
+              .setLabel(KnownAlertLabels.INSTANCE_TYPE, instanceTypeCode));
+    }
+    return metrics;
   }
 
   // Create k8s node metric.
