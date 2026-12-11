@@ -2281,15 +2281,14 @@ CronBackgroundWorker(Datum main_arg)
 #endif
 
 	/* Prepare to execute the query. */
-	/* YB Note: Always read the latest entries in the catalog */
-	if (IsYugaByteEnabled())
-	{
-		YbInvalidateCatalogSnapshot();
-		YbUpdateCatalogCacheVersion(YbGetMasterCatalogVersion());
-	}
 	SetCurrentStatementStartTimestamp();
 	debug_query_string = command;
 	pgstat_report_activity(STATE_RUNNING, command);
+	/* YB Note: count this job in the DDL wait for backends' catalog versions */
+	if (IsYugaByteEnabled())
+		yb_pgstat_set_has_catalog_version(true);
+	/* YB Note: Always read the latest entries in the catalog */
+	YbEnsureFreshCatalog();
 	StartTransactionCommand();
 	if (StatementTimeout > 0)
 		enable_timeout_after(STATEMENT_TIMEOUT, StatementTimeout);
@@ -2303,6 +2302,8 @@ CronBackgroundWorker(Datum main_arg)
 	disable_timeout(STATEMENT_TIMEOUT, false);
 	CommitTransactionCommand();
 	pgstat_report_activity(STATE_IDLE, command);
+	if (IsYugaByteEnabled())
+		yb_pgstat_set_has_catalog_version(false);
 	pgstat_report_stat(true);
 
 	/* Signal that we are done. */
