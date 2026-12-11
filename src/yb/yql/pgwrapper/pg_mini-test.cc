@@ -32,6 +32,7 @@
 #include "yb/common/entity_ids.h"
 #include "yb/common/pgsql_error.h"
 #include "yb/common/schema.h"
+#include "yb/common/wire_protocol.h"
 
 #include "yb/dockv/doc_key.h"
 #include "yb/dockv/value_type.h"
@@ -60,6 +61,7 @@
 #include "yb/tserver/pg_client.proxy.h"
 #include "yb/tserver/pg_client_service.h"
 #include "yb/tserver/tablet_server.h"
+#include "yb/tserver/tserver_shared_mem.h"
 
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_metadata.h"
@@ -79,6 +81,7 @@
 #include "yb/util/random_util.h"
 #include "yb/util/range.h"
 #include "yb/util/metrics.h"
+#include "yb/util/pb_util.h"
 #include "yb/util/result.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/status_log.h"
@@ -87,7 +90,10 @@
 #include "yb/util/test_thread_holder.h"
 #include "yb/util/tsan_util.h"
 
+#include "yb/rpc/call_data.h"
+#include "yb/rpc/outbound_call.h"
 #include "yb/rpc/rpc_context.h"
+#include "yb/rpc/rpc_controller.h"
 
 #include "yb/yql/pggate/pggate_flags.h"
 
@@ -6329,6 +6335,70 @@ TEST_F(PgMiniTestSingleNodeObjectLockFastpath, OnlineSchemaChangeTriggerFlushPlp
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t2")), kIters);
   ASSERT_LE(osc_spec, base_spec + 5)
       << "trigger flush defeats yb_speculatively_execute_pl_statements";
+}
+
+namespace {
+
+// Decodes a response that the tserver wrote to a shared exchange, the way pggate does.
+template <class ResponsePB>
+Result<ResponsePB> ParseSharedExchangeResponse(Slice response) {
+  rpc::CallData call_data(response.size());
+  response.CopyTo(call_data.data());
+  rpc::CallResponse call_response;
+  RETURN_NOT_OK(call_response.ParseFrom(&call_data));
+  return pb_util::ParseFromSlice<ResponsePB>(call_response.serialized_response());
+}
+
+} // namespace
+
+// A shared-memory request shorter than the 8-byte timeout at the start of its body must fail on
+// its own instead of aborting the tserver (#40703).
+TEST_F(PgMiniTestSingleNode, SharedExchangeRequestShorterThanHeader) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_use_shared_memory) = true;
+
+  // Open a session the way pggate does, then write raw requests to its exchange.
+  tserver::PgClientServiceProxy proxy(
+      &client_->proxy_cache(),
+      HostPort::FromBoundEndpoint(cluster_->mini_tablet_server(0)->bound_rpc_addr()));
+  tserver::PgHeartbeatRequestPB heartbeat_req;
+  heartbeat_req.set_pid(getpid());
+  tserver::PgHeartbeatResponsePB heartbeat_resp;
+  rpc::RpcController controller;
+  controller.set_timeout(30s * kTimeMultiplier);
+  ASSERT_OK(proxy.Heartbeat(heartbeat_req, &heartbeat_resp, &controller));
+  ASSERT_FALSE(heartbeat_resp.instance_id().empty()) << "The session got no shared exchange";
+  auto shared_mem = ASSERT_RESULT(tserver::PgSessionSharedMemoryManager::Make(
+      heartbeat_resp.instance_id(), heartbeat_resp.session_id(), tserver::Create::kFalse));
+  auto& exchange = shared_mem.exchange();
+
+  for (auto type : {tserver::PgSharedExchangeReqType::PERFORM,
+                    tserver::PgSharedExchangeReqType::ACQUIRE_OBJECT_LOCK}) {
+    // The request type byte, then fewer bytes than the timeout.
+    for (size_t size = 1; size <= sizeof(uint64_t); ++size) {
+      SCOPED_TRACE(Format("Request type: $0, size: $1",
+                          tserver::PgSharedExchangeReqType_Name(type), size));
+      auto* request = exchange.Obtain(size);
+      ASSERT_NE(request, nullptr);
+      memset(request, 0, size);
+      request[0] = static_cast<std::byte>(type);
+      ASSERT_OK(exchange.SendRequest());
+      auto response = ASSERT_RESULT(
+          exchange.FetchResponse(CoarseMonoClock::Now() + 30s * kTimeMultiplier));
+      AppStatusPB status;
+      if (type == tserver::PgSharedExchangeReqType::PERFORM) {
+        status = ASSERT_RESULT(
+            ParseSharedExchangeResponse<tserver::PgPerformResponsePB>(response)).status();
+      } else {
+        status = ASSERT_RESULT(
+            ParseSharedExchangeResponse<tserver::PgAcquireObjectLockResponsePB>(response)).status();
+      }
+      ASSERT_NOK(StatusFromPB(status));
+    }
+  }
+
+  // The tserver keeps serving other sessions.
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT 1")), 1);
 }
 
 }  // namespace yb::pgwrapper
