@@ -537,3 +537,28 @@ CREATE INDEX "Test_""_index_WITH_""""_different'_'quotes' and spaces" ON "Test T
 \d "Test Index """
 \d "Test ""Index"""
 \d "Test_""_index_WITH_""""_different'_'quotes' and spaces"
+
+-- Index builds with a whole-row reference in the predicate or expressions
+-- (#35808). The dropped column must not be read.
+CREATE TABLE wholerow_tbl (k int PRIMARY KEY, v text, d int);
+ALTER TABLE wholerow_tbl DROP COLUMN d;
+INSERT INTO wholerow_tbl VALUES (1, 'a'), (2, NULL);
+CREATE INDEX wholerow_pred_idx ON wholerow_tbl (k) WHERE wholerow_tbl IS NOT NULL;
+CREATE INDEX wholerow_expr_idx ON wholerow_tbl ((wholerow_tbl IS NOT NULL));
+CREATE INDEX NONCONCURRENTLY wholerow_pred_nc_idx ON wholerow_tbl (v)
+    WHERE wholerow_tbl IS NOT NULL;
+SELECT indexrelid::regclass, indisvalid FROM pg_index
+    WHERE indrelid = 'wholerow_tbl'::regclass ORDER BY 1;
+EXPLAIN (COSTS OFF) /*+ IndexScan(wholerow_tbl wholerow_pred_idx) */
+SELECT k FROM wholerow_tbl WHERE wholerow_tbl IS NOT NULL ORDER BY k;
+/*+ IndexScan(wholerow_tbl wholerow_pred_idx) */
+SELECT k FROM wholerow_tbl WHERE wholerow_tbl IS NOT NULL ORDER BY k;
+EXPLAIN (COSTS OFF) /*+ IndexScan(wholerow_tbl wholerow_expr_idx) */
+SELECT k FROM wholerow_tbl WHERE (wholerow_tbl IS NOT NULL) = false ORDER BY k;
+/*+ IndexScan(wholerow_tbl wholerow_expr_idx) */
+SELECT k FROM wholerow_tbl WHERE (wholerow_tbl IS NOT NULL) = false ORDER BY k;
+EXPLAIN (COSTS OFF) /*+ IndexScan(wholerow_tbl wholerow_pred_nc_idx) */
+SELECT k, v FROM wholerow_tbl WHERE wholerow_tbl IS NOT NULL ORDER BY v;
+/*+ IndexScan(wholerow_tbl wholerow_pred_nc_idx) */
+SELECT k, v FROM wholerow_tbl WHERE wholerow_tbl IS NOT NULL ORDER BY v;
+DROP TABLE wholerow_tbl;
