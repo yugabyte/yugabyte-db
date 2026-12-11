@@ -286,12 +286,17 @@ insert into queries values
     (82013, $$select * from ce.rC where d = -1 limit 1$$),
     (82014, $$select * from ce.rC where e = 500 limit 10$$);
 
--- 83xxx: LIMIT + OFFSET; the pushed-down bound is count + offset.
+-- 83xxx: LIMIT + OFFSET; the pushed-down bound is count + offset.  83005
+-- skips the rows of a full response at a row limit of 128, and 83006 at the
+-- default 1024; the row that the Limit returns is then the first row of the
+-- scan's second response.
 insert into queries values
     (83001, $$select * from ce.r where pk between 1 and 12345 limit 10 offset 90$$),
     (83002, $$select b from ce.r where b between 1 and 12345 limit 100 offset 1000$$),
     (83003, $$select v from ce.rC where b between 1 and 12345 limit 5 offset 2$$),
-    (83004, $$select b from ce.r where b between 1 and 12345 limit 1 offset 3000$$);
+    (83004, $$select b from ce.r where b between 1 and 12345 limit 1 offset 3000$$),
+    (83005, $$select b from ce.r where b between 1 and 2048 limit 1 offset 128$$),
+    (83006, $$select b from ce.r where b between 1 and 2048 limit 1 offset 1024$$);
 
 -- 84xxx: no trim, but the scan is fully consumed: est == act full pull.
 insert into queries values
@@ -389,6 +394,11 @@ order by qid, nid;
 -- 82002: the cost model takes the rows of a response as the scan's rows over
 -- its estimated pages, which is 4215 / 5 = 843 rows where a response holds
 -- 1024, so it prices the bound's 1000 rows as reaching into a second request.
+-- 83006: the Limit's startup cost pays for the 1024 rows that the Limit skips.
+-- The scan's first response holds those rows, so the Limit's startup cost is
+-- the startup cost of the Limit's input.  The scan makes its second request
+-- for the row that the Limit returns, and that row is charged to the Limit's
+-- run cost.
 select qid, "Node Type", "Index Name", "First Fetch Limit",
        "Input Rows", "Limit Rows",
        "Storage Table Read Requests" act_t, "Storage Index Read Requests" act_i,
@@ -431,6 +441,9 @@ order by qid, nid;
 -- the cost model takes a response as the scan's rows over its 97 estimated
 -- pages, about 127.3 rows, and prices the last row of the bound as reaching
 -- into a second request.
+-- 83005: as for 83006 above.  The scan's first response holds the 128 rows
+-- that the Limit skips, and the scan makes its second request for the row
+-- that the Limit returns.
 select qid, "Node Type", "Index Name", "First Fetch Limit",
        "Input Rows", "Limit Rows",
        "Storage Table Read Requests" act_t, "Storage Index Read Requests" act_i,

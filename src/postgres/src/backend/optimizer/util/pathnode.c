@@ -6054,6 +6054,15 @@ yb_adjust_limit_costs_for_startup_rows(Path *subpath,
 			count_rows = limit_rows;
 	}
 
+	/*
+	 * As in adjust_limit_rows_costs(), the startup cost is charged for the
+	 * rows that the Limit skips and not for the first row that the Limit
+	 * returns.  A nested loop's startup cost already includes the startup
+	 * cost of its first inner scan, and a row's share of the nested loop's
+	 * run cost holds a share of the startup costs of the later inner scans,
+	 * so charging the first returned row as well would add the startup cost
+	 * of an inner scan that the row does not need.
+	 */
 	*startup_cost = subpath->startup_cost +
 		yb_run_cost_for_rows(input_run_cost, even_run_cost, input_rows,
 							 startup_rows, offset_rows);
