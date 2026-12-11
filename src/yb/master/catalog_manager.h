@@ -1180,6 +1180,11 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // initialized before calling this method.
   Status CheckIsLeaderAndReady() const override;
 
+  // Returns the leader epoch if SCOPED_LEADER_SHARED_LOCK succeeds right now. The lock is released
+  // before returning, so use it for work that validates the epoch itself. Must not be called with
+  // the leader shared lock held: the lock is not reentrant.
+  Result<LeaderEpoch> CheckIsLeaderAndGetEpoch();
+
   Status IsEpochValid(const LeaderEpoch& epoch) const;
 
   auto GetValidateEpochFunc() const {
@@ -2295,10 +2300,16 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
                           const NamespaceId& id,
                           int64_t term) REQUIRES(mutex_);
 
-  void ProcessPendingNamespace(const NamespaceId& id,
-                               const std::vector<TableInfoPtr>& template_tables,
-                               const TransactionMetadata& txn,
-                               const LeaderEpoch& epoch);
+  Status SubmitProcessPendingNamespace(
+      const NamespaceId& id, const std::vector<TableInfoPtr>& template_tables,
+      const TransactionMetadata& txn, const LeaderEpoch& epoch);
+
+  // Fails only when this master is not the leader. Failures of the namespace creation itself are
+  // recorded in the namespace state.
+  Status ProcessPendingNamespace(const NamespaceId& id,
+                                 const std::vector<TableInfoPtr>& template_tables,
+                                 const TransactionMetadata& txn,
+                                 const LeaderEpoch& epoch);
 
   // Called when transaction associated with NS create finishes. Verifies postgres layer present.
   void ScheduleVerifyNamespacePgLayer(TransactionMetadata txn,

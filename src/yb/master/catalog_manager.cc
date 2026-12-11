@@ -2422,6 +2422,11 @@ Status CatalogManager::CheckIsLeaderAndReady() const {
   return Status::OK();
 }
 
+Result<LeaderEpoch> CatalogManager::CheckIsLeaderAndGetEpoch() {
+  SCOPED_LEADER_SHARED_LOCK(l, this);
+  return l.epoch();
+}
+
 Status CatalogManager::IsEpochValid(const LeaderEpoch& epoch) const {
   SCHECK_EQ(epoch, GetLeaderEpochInternal(), IllegalState, "Master leader epoch has changed");
   RETURN_NOT_OK(CheckIsLeaderAndReady());
@@ -3094,7 +3099,6 @@ Status CatalogManager::DoRefreshTablespaceInfo(const LeaderEpoch& epoch) {
   shared_ptr<TablespaceIdToReplicationInfoMap> tablespace_info;
   {
     SCOPED_LEADER_SHARED_LOCK(l, this);
-    RETURN_NOT_OK(l.first_failed_status());
     // First refresh the tablespace info in memory.
     tablespace_info = VERIFY_RESULT(GetYsqlTablespaceInfo());
   }
@@ -7764,9 +7768,6 @@ Status CatalogManager::GetObjectLockStatus(
   std::shared_ptr<tserver::TSLocalLockManager> local_lock_manager;
   {
     SCOPED_LEADER_SHARED_LOCK(l, this);
-    if (!l.IsInitializedAndIsLeader()) {
-      return STATUS(IllegalState, "Fail to get object lock status, master is not the leader");
-    }
     local_lock_manager = object_lock_info_manager_->ts_local_lock_manager();
   }
   local_lock_manager->PopulateObjectLocks(resp->mutable_object_lock_infos());
@@ -10520,9 +10521,7 @@ Status CatalogManager::CreateNamespace(const CreateNamespaceRequestPB* req,
 
   if (db_type == YQL_DATABASE_PGSQL) {
     LOG(INFO) << "Keyspace create enqueued for later processing: " << ns->ToString();
-    RETURN_NOT_OK(background_tasks_thread_pool_->SubmitFunc(std::bind(
-        &CatalogManager::ProcessPendingNamespace, this, ns->id(), pgsql_tables, txn, epoch)));
-    return Status::OK();
+    return SubmitProcessPendingNamespace(ns->id(), pgsql_tables, txn, epoch);
   } else {
     auto l = ns->LockForWrite();
     SysNamespaceEntryPB& metadata = ns->mutable_metadata()->mutable_dirty()->pb;
@@ -10547,7 +10546,18 @@ Status CatalogManager::CreateNamespace(const CreateNamespaceRequestPB* req,
   return return_status;
 }
 
-void CatalogManager::ProcessPendingNamespace(
+Status CatalogManager::SubmitProcessPendingNamespace(
+    const NamespaceId& id, const std::vector<TableInfoPtr>& template_tables,
+    const TransactionMetadata& txn, const LeaderEpoch& epoch) {
+  return background_tasks_thread_pool_->SubmitFunc([this, id, template_tables, txn, epoch] {
+    // Not retried: in-memory state has to be reset after losing the leader election.
+    WARN_NOT_OK(
+        ProcessPendingNamespace(id, template_tables, txn, epoch),
+        Format("Abandoned processing of pending namespace $0", id));
+  });
+}
+
+Status CatalogManager::ProcessPendingNamespace(
     const NamespaceId& id,
     const std::vector<TableInfoPtr>& template_tables,
     const TransactionMetadata& txn,
@@ -10557,11 +10567,6 @@ void CatalogManager::ProcessPendingNamespace(
   // Ensure that we are the leader and our view of the term does not change while handling DDL
   // operations (to avoid losing and regaining leadership, and having the catalog loaders run).
   SCOPED_LEADER_SHARED_LOCK(l, this);
-  if (!l.IsInitializedAndIsLeader()) {
-    LOG(WARNING) << l.failed_status_string();
-    // Don't try again, we have to reset in-memory state after losing leader election.
-    return;
-  }
   auto term = leader_ready_term();
 
   if (PREDICT_FALSE(FLAGS_TEST_hang_on_namespace_transition)) {
@@ -10570,10 +10575,9 @@ void CatalogManager::ProcessPendingNamespace(
               << "ms) on namespace creation for " << id;
     SleepFor(MonoDelta::FromMilliseconds(FLAGS_catalog_manager_bg_task_wait_ms));
     WARN_NOT_OK(
-        background_tasks_thread_pool_->SubmitFunc(std::bind(
-            &CatalogManager::ProcessPendingNamespace, this, id, template_tables, txn, epoch)),
+        SubmitProcessPendingNamespace(id, template_tables, txn, epoch),
         "Could not submit ProcessPendingNamespaces to thread pool");
-    return;
+    return Status::OK();
   }
 
   auto ns_res = FindNamespaceById(id);
@@ -10581,7 +10585,7 @@ void CatalogManager::ProcessPendingNamespace(
     LOG(WARNING) << Format(
         "Pending namespace with id $0 not found in ids map, cannot finish namespace creation",
         id);
-    return;
+    return Status::OK();
   }
   auto& ns = **ns_res;
 
@@ -10593,7 +10597,7 @@ void CatalogManager::ProcessPendingNamespace(
   if (metadata.state() != SysNamespaceEntryPB::PREPARING) {
     LOG(DFATAL) << "Bad keyspace state (" << metadata.state() << "), abandoning creation work for "
                 << ns.ToString();
-    return;
+    return Status::OK();
   }
   auto cleanup = ScopeExit([this, &status, &ns_write_lock, &ns, &metadata] {
     if (status.ok()) return;
@@ -10618,7 +10622,7 @@ void CatalogManager::ProcessPendingNamespace(
 
   if (!status.ok()) {
     status = status.CloneAndPrepend("Error copying PGSQL system tables for pending namespace");
-    return;
+    return Status::OK();
   }
 
   metadata.set_state(SysNamespaceEntryPB::RUNNING);
@@ -10627,7 +10631,7 @@ void CatalogManager::ProcessPendingNamespace(
   if (!status.ok()) {
     status = status.CloneAndPrepend(Format(
         "An error occurred while modifying keyspace to $0 in sys-catalog", metadata.state()));
-    return;
+    return Status::OK();
   }
   TRACE("Done processing keyspace");
   LOG(INFO) << "Processed keyspace: " << ns.ToString();
@@ -10638,6 +10642,7 @@ void CatalogManager::ProcessPendingNamespace(
               << ", txn_id: " << txn.transaction_id;
     ScheduleVerifyNamespacePgLayer(txn, *ns_res, epoch);
   }
+  return Status::OK();
 }
 
 void CatalogManager::ScheduleVerifyNamespacePgLayer(
@@ -14809,7 +14814,7 @@ void CatalogManager::RebuildYQLSystemPartitions() {
 
   if (YQLPartitionsVTable::ShouldGeneratePartitionsVTableWithBgTask() ||
       use_bg_thread_to_update_cache) {
-    SCOPED_LEADER_SHARED_LOCK(l, this);
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, this);
     if (l.IsInitializedAndIsLeader()) {
       if (system_partitions_tablet_ != nullptr) {
         Status s = ResultToStatus(GetYqlPartitionsVtable().GenerateAndCacheData());

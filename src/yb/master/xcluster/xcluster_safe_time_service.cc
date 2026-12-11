@@ -712,11 +712,6 @@ Status XClusterSafeTimeService::CleanupEntriesFromTable(
 
 Result<int64_t> XClusterSafeTimeService::GetLeaderTermFromCatalogManager() {
   SCOPED_LEADER_SHARED_LOCK(l, catalog_manager_);
-
-  if (!l.IsInitializedAndIsLeader()) {
-    return l.first_failed_status();
-  }
-
   return l.GetLeaderReadyTerm();
 }
 

@@ -70,7 +70,6 @@
 #include "yb/master/master_ddl.pb.h"
 #include "yb/master/mini_master.h"
 #include "yb/master/object_lock_info_manager.h"
-#include "yb/master/scoped_leader_shared_lock.h"
 #include "yb/master/ts_manager.h"
 
 #include "yb/rocksdb/db/db_impl.h"
@@ -612,8 +611,7 @@ ssize_t MiniCluster::LeaderMasterIdx() {
       if (master->master() == nullptr || master->master()->IsShutdown()) {
         continue;
       }
-      SCOPED_LEADER_SHARED_LOCK(l, master->master()->catalog_manager_impl());
-      if (l.IsInitializedAndIsLeader()) {
+      if (master->master()->catalog_manager_impl()->CheckIsLeaderAndGetEpoch().ok()) {
         return i;
       }
     }

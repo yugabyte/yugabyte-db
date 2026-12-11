@@ -255,7 +255,7 @@ class MasterSnapshotCoordinator::Impl {
       SnapshotCoordinatorContext* context, CatalogManager* cm,
       TabletSplitManager& tablet_split_manager)
       : context_(*context), cm_(cm), tablet_split_manager_(tablet_split_manager),
-        poller_(std::bind(&Impl::Poll, this)) {}
+        poller_([this] { WARN_NOT_OK(Poll(), "Snapshot coordinator poll failed"); }) {}
 
   Result<TxnSnapshotId> Create(
       const SysRowEntries& entries, bool imported, int64_t leader_term, CoarseTimePoint deadline,
@@ -1531,15 +1531,12 @@ class MasterSnapshotCoordinator::Impl {
     ScheduleMinRestoreTime schedule_min_restore_time;
   };
 
-  void Poll() {
+  Status Poll() {
     auto leader_term = context_.LeaderTerm();
     if (leader_term < 0) {
-      return;
+      return Status::OK();
     }
     SCOPED_LEADER_SHARED_LOCK(l, cm_);
-    if (!l.IsInitializedAndIsLeader()) {
-      return;
-    }
     LongOperationTracker long_operation_tracker("Poll", 1s);
     VLOG(4) << __func__ << "()";
     std::vector<TxnSnapshotId> cleanup_snapshots;
@@ -1594,6 +1591,7 @@ class MasterSnapshotCoordinator::Impl {
     ScheduleOperations(operations, leader_term);
     PollSchedulesComplete(schedules_data, l.epoch());
     ScheduleOperations(restore_operations, leader_term);
+    return Status::OK();
   }
 
   void TryDeleteSnapshot(SnapshotState* snapshot, PollSchedulesData* data) {
@@ -1963,7 +1961,7 @@ class MasterSnapshotCoordinator::Impl {
         // of master snapshot coordinator which can be too slow.
         context_.Scheduler().io_service().post([this]() {
           LOG(INFO) << "Rescheduling Snapshot RPCs out of band.";
-          Poll();
+          WARN_NOT_OK(Poll(), "Snapshot coordinator poll failed");
         });
       }
       return;
@@ -2000,7 +1998,7 @@ class MasterSnapshotCoordinator::Impl {
           // of master snapshot coordinator which can be too slow.
           context_.Scheduler().io_service().post([this]() {
             LOG(INFO) << "Rescheduling restoration RPCs out of band.";
-            Poll();
+            WARN_NOT_OK(Poll(), "Snapshot coordinator poll failed");
           });
         }
         return;

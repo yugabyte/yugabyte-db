@@ -345,7 +345,7 @@ void CatalogManagerBgTasks::MaybeRunClusterBalancer(
 void CatalogManagerBgTasks::Run() {
   while (!closing_.load()) {
     TEST_PAUSE_IF_FLAG(TEST_pause_catalog_manager_bg_loop_start);
-    SCOPED_LEADER_SHARED_LOCK(l, catalog_manager_);
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, catalog_manager_);
     if (!l.catalog_status().ok()) {
       LOG(WARNING) << "Catalog manager background task thread going to sleep: "
                    << l.catalog_status().ToString();

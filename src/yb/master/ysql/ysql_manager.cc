@@ -493,9 +493,11 @@ void YsqlManager::RefreshTablespaceInfoPeriodically() {
     return;
   }
 
+  // Clear running_ under the leader lock so that a new term's catalog load, which takes the lock
+  // exclusively, cannot restart the task in between.
   LeaderEpoch epoch;
   {
-    SCOPED_LEADER_SHARED_LOCK(l, &catalog_manager_);
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, &catalog_manager_);
     if (!l.IsInitializedAndIsLeader()) {
       LOG(INFO) << "No longer the leader, so cancelling tablespace info task";
       tablespace_bg_task_running_ = false;
@@ -574,7 +576,9 @@ std::optional<std::chrono::milliseconds> YsqlManager::RefreshPgCatalogVersionCac
   }
 
   {
-    SCOPED_LEADER_SHARED_LOCK(l, &catalog_manager_);
+    // Stop and reset under the leader lock so this finishes before a new term's catalog load, which
+    // takes the lock exclusively, can restart the task or repopulate the cache.
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, &catalog_manager_);
     if (!l.IsInitializedAndIsLeader()) {
       VLOG(2) << "No longer the leader, stopping catalog versions task";
       pg_catalog_versions_bg_task_running_ = false;
@@ -731,9 +735,10 @@ void YsqlManager::RetriggerDdlPostProcessingFailedVerificationPeriodically() {
     return;
   }
 
+  // Clear running_ under the leader lock, as in RefreshTablespaceInfoPeriodically.
   LeaderEpoch epoch;
   {
-    SCOPED_LEADER_SHARED_LOCK(l, &catalog_manager_);
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, &catalog_manager_);
     if (!l.IsInitializedAndIsLeader()) {
       LOG(INFO) << "No longer the leader, cancelling DDL post-processing failed verification "
                 << "retrigger task";
