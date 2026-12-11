@@ -34,6 +34,7 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import com.yugabyte.yw.models.helpers.PlacementInfo.PlacementAZ;
+import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import com.yugabyte.yw.models.helpers.UpgradeDetails.YsqlMajorVersionUpgradeState;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -42,6 +43,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -1342,6 +1344,55 @@ public abstract class UpgradeTaskBase extends UniverseDefinitionTaskBase {
    */
   protected boolean isIgnoreStopError(UpgradeContext upgradeContext, NodeDetails nodeDetails) {
     return !isFirstTry() && upgradeContext.nodesAreStopped && nodeDetails.state != NodeState.Live;
+  }
+
+  /**
+   * Clusters used as the "old" side of gflag diffs and conf rewrites, in universe order. Forward
+   * tasks use the universe's own. A rollback uses the failed task's target instead (see {@link
+   * #getFailedTaskTargetGFlagsClusters}), so nodes the failed task already updated are rewritten
+   * back, and the flags it added are removed from their conf.
+   */
+  protected Map<UUID, UniverseDefinitionTaskParams.Cluster> getGFlagsBaselineClusters(
+      Universe universe) {
+    Map<UUID, UniverseDefinitionTaskParams.Cluster> clusters = new LinkedHashMap<>();
+    universe.getUniverseDetails().clusters.forEach(c -> clusters.put(c.uuid, c));
+    return clusters;
+  }
+
+  /** The universe's clusters, each with the gflags of the failed task's checkpoint target. */
+  protected static Map<UUID, UniverseDefinitionTaskParams.Cluster>
+      getFailedTaskTargetGFlagsClusters(Universe universe) {
+    StateTransitionDetails details = universe.getStateTransitionDetails();
+    if (details == null) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "Cannot roll back: state_transition_details is missing (no delta was captured on"
+              + " freeze)");
+    }
+    UniverseDefinitionTaskParams target = details.getTargetUniverseDetails();
+    Map<UUID, UniverseDefinitionTaskParams.Cluster> baseline = new LinkedHashMap<>();
+    for (UniverseDefinitionTaskParams.Cluster current : universe.getUniverseDetails().clusters) {
+      UniverseDefinitionTaskParams.Cluster cluster =
+          new UniverseDefinitionTaskParams.Cluster(current.clusterType, current.userIntent.clone());
+      cluster.uuid = current.uuid;
+      UniverseDefinitionTaskParams.Cluster targetCluster = target.getClusterByUuid(current.uuid);
+      if (targetCluster != null) {
+        copyGFlags(targetCluster, cluster);
+      }
+      baseline.put(cluster.uuid, cluster);
+    }
+    return baseline;
+  }
+
+  /**
+   * Copies every gflags field of the cluster intent. The legacy top-level maps are params fields,
+   * not cluster fields, so a task that takes them must copy them into its checkpoint target itself.
+   */
+  protected static void copyGFlags(
+      UniverseDefinitionTaskParams.Cluster from, UniverseDefinitionTaskParams.Cluster to) {
+    to.userIntent.specificGFlags = from.userIntent.specificGFlags;
+    to.userIntent.masterGFlags = from.userIntent.masterGFlags;
+    to.userIntent.tserverGFlags = from.userIntent.tserverGFlags;
   }
 
   @Value

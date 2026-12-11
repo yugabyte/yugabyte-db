@@ -2199,6 +2199,15 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + " is out of scope.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> allowGFlagsUpgradeRollback =
+      new ConfKeyInfo<>(
+          "yb.task.allow_gflags_upgrade_rollback",
+          ScopeType.GLOBAL,
+          "Allow Rollback of GFlags Upgrade Tasks",
+          "Allow rolling back a failed VM gflags upgrade task via the task rollback API. Refused"
+              + " when the upgrade changed an AutoFlag.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Boolean> allowResizeNodeRollback =
       new ConfKeyInfo<>(
           "yb.task.allow_resize_node_rollback",
