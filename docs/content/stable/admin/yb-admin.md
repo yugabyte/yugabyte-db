@@ -2114,6 +2114,33 @@ yb-admin \
 * *master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
 * *algorithm*: `AES_256_CTR` or `AES_128_CTR`.
 
+#### get_universe_key_usage
+
+Lists every universe key in the universe key registry, and every key that a file on a YB-TServer needs, with the number of files and bytes that need it and the YB-TServers that hold them. Keys that no file needs are listed as `unused`. The latest universe key is marked `latest` while encryption at rest is enabled. The command reads the header of every file on every YB-TServer. If a YB-TServer cannot answer, for example because it is down, the output lists it as `Blocked` with the reason, and the key usage covers only the other YB-TServers. See [Retire an old universe key](../../secure/encryption-at-rest/#retire-an-old-universe-key).
+
+**Syntax**
+
+```sh
+yb-admin \
+    --master_addresses <master-addresses> get_universe_key_usage
+```
+
+* *master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
+
+#### remove_universe_keys
+
+Removes the listed universe keys from the universe key registry. Checks key usage the same way as [get_universe_key_usage](#get-universe-key-usage) first, and removes nothing if any listed key is in use, is not in the registry, or is the latest universe key while encryption at rest is enabled, or if any YB-TServer is blocked. Also fails, removing nothing, if a YB-TServer moved existing files while key usage was being collected, for example by bootstrapping a tablet or creating a snapshot, or if the universe key was rotated meanwhile; in that case, run the command again. It also fails while an imported snapshot has not been restored, or an xCluster replication bootstrap is in progress, because either can copy in files from another universe.
+
+**Syntax**
+
+```sh
+yb-admin \
+    --master_addresses <master-addresses> remove_universe_keys <key-id> [<key-id>...]
+```
+
+* *master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
+* *key-id*: Identifier of a universe key to remove, as listed by `get_universe_key_usage`.
+
 #### disable_encryption_in_memory
 
 Disables the in-memory encryption at rest for newly-written data files.
