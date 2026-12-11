@@ -211,7 +211,6 @@ Status QLEnv::CreateKeyspace(const std::string& keyspace_name) {
   // A new keyspace name cannot contain '/'. One that already exists still reports AlreadyPresent,
   // so CREATE KEYSPACE IF NOT EXISTS keeps working for it.
   if (keyspace_name.find('/') != std::string::npos) {
-    // Same lookup the master does before it reports AlreadyPresent.
     master::GetNamespaceInfoResponsePB resp;
     const auto s = client_->GetNamespaceInfo(keyspace_name, YQLDatabase::YQL_DATABASE_CQL, &resp);
     if (s.ok()) {
