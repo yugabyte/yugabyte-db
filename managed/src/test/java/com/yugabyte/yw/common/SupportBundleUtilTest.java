@@ -4,6 +4,8 @@ package com.yugabyte.yw.common;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -13,8 +15,10 @@ import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -34,6 +38,8 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.InjectMocks;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 import org.mockito.MockitoAnnotations;
 import play.libs.Json;
 
@@ -599,7 +605,8 @@ public class SupportBundleUtilTest extends FakeDBApplication {
       assertFalse(supportBundleUtil.writeKubectlOutputToFile("ycql_ldap_bind_passwd: s\n", path));
     }
     assertEquals(
-        "Output withheld: redaction failed, see the YBA log.\n", Files.readString(Paths.get(path)));
+        "Contents withheld: redaction failed, see the YBA log.\n",
+        Files.readString(Paths.get(path)));
   }
 
   @Test
@@ -668,5 +675,24 @@ public class SupportBundleUtilTest extends FakeDBApplication {
     String written = writeAndRead(podSpec);
     assertNoLdapSecrets(written);
     assertTrue(written, written.contains("image: quay.io/yugabyte/yugabyte:2.20.0.0-b1"));
+  }
+
+  @Test
+  public void testServerConfThatFailsRedactionIsWithheld() throws IOException {
+    Path conf = overriddenConfigTestDir.resolve("node-1/tserver/conf/server.conf");
+    Files.createDirectories(conf.getParent());
+    Files.write(conf, "--ycql_ldap_bind_passwd=dummy-ycql-pw\n".getBytes(StandardCharsets.UTF_8));
+    Customer customer = ModelFactory.testCustomer("rf", "redaction-fail-co");
+    Universe universe = ModelFactory.createUniverse("redaction-fail-universe", customer.getId());
+    try (MockedStatic<RedactingService> redactingService =
+        Mockito.mockStatic(RedactingService.class, Mockito.CALLS_REAL_METHODS)) {
+      redactingService
+          .when(() -> RedactingService.redactSensitiveInfoInString(anyString(), any(), any()))
+          .thenThrow(new IllegalStateException());
+      supportBundleUtil.redactSensitiveFilesInBundle(overriddenConfigTestDir.toString(), universe);
+    }
+    String content = new String(Files.readAllBytes(conf), StandardCharsets.UTF_8);
+    assertFalse(content, content.contains("dummy-"));
+    assertTrue(content, content.startsWith("Contents withheld"));
   }
 }
