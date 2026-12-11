@@ -21,6 +21,8 @@ import com.azure.resourcemanager.network.models.NetworkSecurityGroups;
 import com.azure.resourcemanager.network.models.Networks;
 import com.azure.resourcemanager.network.models.Subnet;
 import com.yugabyte.yw.cloud.CloudNetworkLookup;
+import com.yugabyte.yw.cloud.CloudNetworkLookup.ListError;
+import com.yugabyte.yw.cloud.CloudNetworkLookup.NetworkDetails;
 import com.yugabyte.yw.cloud.CloudNetworkLookup.Page;
 import com.yugabyte.yw.cloud.CloudNetworkLookup.Scope;
 import com.yugabyte.yw.cloud.CloudNetworkLookup.SecurityGroup;
@@ -49,6 +51,10 @@ public class AZUNetworkLookupTest {
     when(factory.getHostResourceManager(SUB)).thenReturn(azure);
     when(azure.networks()).thenReturn(networks);
     when(azure.networkSecurityGroups()).thenReturn(nsgs);
+    PagedIterable<NetworkSecurityGroup> noNsgs = paged(List.of());
+    when(nsgs.list()).thenReturn(noNsgs);
+    PagedIterable<NetworkSecurityGroup> noNsgsInRg = paged(List.of());
+    when(nsgs.listByResourceGroup(org.mockito.ArgumentMatchers.anyString())).thenReturn(noNsgsInRg);
     lookup = new AZUNetworkLookup(factory);
   }
 
@@ -135,7 +141,8 @@ public class AZUNetworkLookupTest {
     PagedIterable<Network> all = paged(List.of(other, vnet));
     when(networks.list()).thenReturn(all);
 
-    Page<CloudNetworkLookup.Subnet> page = lookup.listSubnets(scope(null, null), "yb-vnet");
+    Page<CloudNetworkLookup.Subnet> page =
+        lookup.getNetworkDetails(scope(null, null), "yb-vnet").getSubnets();
 
     assertEquals(
         List.of(
@@ -154,7 +161,8 @@ public class AZUNetworkLookupTest {
     Network vnet = vnet("yb-vnet", "eastus", "net-rg", Map.of("multi", multi));
     when(networks.getByResourceGroup("net-rg", "yb-vnet")).thenReturn(vnet);
 
-    Page<CloudNetworkLookup.Subnet> page = lookup.listSubnets(scope(null, "net-rg"), "yb-vnet");
+    Page<CloudNetworkLookup.Subnet> page =
+        lookup.getNetworkDetails(scope(null, "net-rg"), "yb-vnet").getSubnets();
 
     assertEquals(
         List.of(new CloudNetworkLookup.Subnet("multi", "multi", "eastus", null, "10.0.4.0/24")),
@@ -170,7 +178,8 @@ public class AZUNetworkLookupTest {
 
     PlatformServiceException e =
         assertThrows(
-            PlatformServiceException.class, () -> lookup.listSubnets(scope(null, null), "yb-vnet"));
+            PlatformServiceException.class,
+            () -> lookup.getNetworkDetails(scope(null, null), "yb-vnet"));
     assertEquals(400, e.getHttpStatus());
   }
 
@@ -186,7 +195,7 @@ public class AZUNetworkLookupTest {
     PlatformServiceException e =
         assertThrows(
             PlatformServiceException.class,
-            () -> lookup.listSubnets(scope(null, "net-rg"), "nope"));
+            () -> lookup.getNetworkDetails(scope(null, "net-rg"), "nope"));
     assertEquals(404, e.getHttpStatus());
   }
 
@@ -222,9 +231,47 @@ public class AZUNetworkLookupTest {
         paged(List.of(nsg("yb-nsg", "eastus", "net-rg"), nsg("west-nsg", "westus2", "net-rg")));
     when(nsgs.listByResourceGroup("net-rg")).thenReturn(inRg);
 
-    Page<SecurityGroup> page = lookup.listSecurityGroups(scope(null, "net-rg"), "yb-vnet");
+    NetworkDetails details = lookup.getNetworkDetails(scope(null, "net-rg"), "yb-vnet");
 
     assertEquals(
-        List.of(new SecurityGroup("yb-nsg", "yb-nsg", null, "eastus", "net-rg")), page.getItems());
+        new CloudNetworkLookup.Network(
+            "yb-vnet", "yb-vnet", List.of("10.0.0.0/16"), "eastus", "net-rg"),
+        details.getNetwork());
+    assertEquals(
+        List.of(new SecurityGroup("yb-nsg", "yb-nsg", null, "eastus", "net-rg")),
+        details.getSecurityGroups().getItems());
+    assertEquals(Page.empty(), details.getFirewallTags());
+  }
+
+  @Test
+  public void deniedNsgsKeepTheSubnets() {
+    Network vnet = vnet("yb-vnet", "eastus", "net-rg", Map.of("a", subnet("a", "10.0.1.0/24")));
+    when(networks.getByResourceGroup("net-rg", "yb-vnet")).thenReturn(vnet);
+    HttpResponse response = mock(HttpResponse.class);
+    when(response.getStatusCode()).thenReturn(403);
+    when(nsgs.listByResourceGroup("net-rg"))
+        .thenThrow(
+            new ManagementException(
+                "denied", response, new ManagementError("AuthorizationFailed", "denied")));
+
+    NetworkDetails details = lookup.getNetworkDetails(scope(null, "net-rg"), "yb-vnet");
+
+    assertEquals(1, details.getSubnets().getItems().size());
+    assertEquals(ListError.PERMISSION_DENIED, details.getSecurityGroups().getError().getCode());
+    assertEquals(0, details.getSecurityGroups().getItems().size());
+  }
+
+  @Test
+  public void nsgTimeoutIsBadGateway() {
+    Network vnet = vnet("yb-vnet", "eastus", "net-rg", Map.of());
+    when(networks.getByResourceGroup("net-rg", "yb-vnet")).thenReturn(vnet);
+    when(nsgs.listByResourceGroup("net-rg"))
+        .thenThrow(new RuntimeException(new java.util.concurrent.TimeoutException("20 s")));
+
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class,
+            () -> lookup.getNetworkDetails(scope(null, "net-rg"), "yb-vnet"));
+    assertEquals(502, e.getHttpStatus());
   }
 }

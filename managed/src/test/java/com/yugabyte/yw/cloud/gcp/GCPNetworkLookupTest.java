@@ -26,6 +26,8 @@ import com.google.api.services.compute.model.SubnetworkAggregatedList;
 import com.google.api.services.compute.model.SubnetworkList;
 import com.google.api.services.compute.model.SubnetworksScopedList;
 import com.yugabyte.yw.cloud.CloudNetworkLookup;
+import com.yugabyte.yw.cloud.CloudNetworkLookup.ListError;
+import com.yugabyte.yw.cloud.CloudNetworkLookup.NetworkDetails;
 import com.yugabyte.yw.cloud.CloudNetworkLookup.Page;
 import com.yugabyte.yw.cloud.CloudNetworkLookup.Scope;
 import com.yugabyte.yw.cloud.CloudNetworkLookup.Subnet;
@@ -49,6 +51,7 @@ public class GCPNetworkLookupTest {
   private Compute.Networks.List networksList;
   private Compute.Networks.Get networksGet;
   private Compute.Subnetworks subnetworks;
+  private Compute.Firewalls.List firewallsList;
   private GCPNetworkLookup lookup;
 
   @Before
@@ -65,8 +68,17 @@ public class GCPNetworkLookupTest {
     when(networksList.setPageToken(any())).thenReturn(networksList);
     when(networks.get(PROJECT, "yb-net")).thenReturn(networksGet);
     when(networksGet.execute()).thenReturn(new Network().setName("yb-net").setSelfLink(NET_URL));
+    Compute.Firewalls firewalls = mock(Compute.Firewalls.class);
+    firewallsList = mock(Compute.Firewalls.List.class);
+    when(compute.firewalls()).thenReturn(firewalls);
+    when(firewalls.list(PROJECT)).thenReturn(firewallsList);
+    when(firewallsList.setFilter(anyString())).thenReturn(firewallsList);
+    when(firewallsList.setMaxResults(anyLong())).thenReturn(firewallsList);
+    when(firewallsList.setPageToken(any())).thenReturn(firewallsList);
+    when(firewallsList.execute()).thenReturn(new FirewallList());
+    // Reads the lists on the test thread.
     lookup =
-        new GCPNetworkLookup() {
+        new GCPNetworkLookup(Runnable::run) {
           @Override
           protected Compute compute() {
             return compute;
@@ -164,7 +176,7 @@ public class GCPNetworkLookupTest {
                         // A server that ignored the filter.
                         subnet("not-ours", "us-west1", OTHER_URL, "10.9.0.0/24"))));
 
-    Page<Subnet> page = lookup.listSubnets(scope("us-west1"), "yb-net");
+    Page<Subnet> page = lookup.getNetworkDetails(scope("us-west1"), "yb-net").getSubnets();
 
     assertEquals(
         List.of(new Subnet("yb-west", "yb-west", "us-west1", null, "10.0.1.0/24")),
@@ -197,7 +209,7 @@ public class GCPNetworkLookupTest {
                         "regions/europe-west1",
                         new SubnetworksScopedList())));
 
-    Page<Subnet> page = lookup.listSubnets(scope(null), "yb-net");
+    Page<Subnet> page = lookup.getNetworkDetails(scope(null), "yb-net").getSubnets();
 
     assertEquals(
         List.of(
@@ -216,7 +228,8 @@ public class GCPNetworkLookupTest {
 
     PlatformServiceException e =
         assertThrows(
-            PlatformServiceException.class, () -> lookup.listSubnets(scope("us-west1"), "nope"));
+            PlatformServiceException.class,
+            () -> lookup.getNetworkDetails(scope("us-west1"), "nope"));
     assertEquals(404, e.getHttpStatus());
     verify(subnetworks, never()).list(anyString(), anyString());
   }
@@ -234,15 +247,14 @@ public class GCPNetworkLookupTest {
   }
 
   @Test
-  public void listFirewallTagsOfNetwork() throws IOException {
-    Compute.Firewalls firewalls = mock(Compute.Firewalls.class);
-    Compute.Firewalls.List list = mock(Compute.Firewalls.List.class);
-    when(compute.firewalls()).thenReturn(firewalls);
-    when(firewalls.list(PROJECT)).thenReturn(list);
-    when(list.setFilter(anyString())).thenReturn(list);
-    when(list.setMaxResults(anyLong())).thenReturn(list);
-    when(list.setPageToken(any())).thenReturn(list);
-    when(list.execute())
+  public void networkDetailsHaveFirewallTagsAndNoSecurityGroups() throws IOException {
+    Compute.Subnetworks.AggregatedList subnetList = mock(Compute.Subnetworks.AggregatedList.class);
+    when(subnetworks.aggregatedList(PROJECT)).thenReturn(subnetList);
+    when(subnetList.setFilter(anyString())).thenReturn(subnetList);
+    when(subnetList.setMaxResults(anyLong())).thenReturn(subnetList);
+    when(subnetList.setPageToken(any())).thenReturn(subnetList);
+    when(subnetList.execute()).thenReturn(new SubnetworkAggregatedList());
+    when(firewallsList.execute())
         .thenReturn(
             new FirewallList()
                 .setItems(
@@ -252,9 +264,52 @@ public class GCPNetworkLookupTest {
                         new Firewall().setNetwork(NET_URL),
                         new Firewall().setNetwork(OTHER_URL).setTargetTags(List.of("web")))));
 
-    Page<String> page = lookup.listFirewallTags(scope(null), "yb-net");
+    NetworkDetails details = lookup.getNetworkDetails(scope(null), "yb-net");
 
-    assertEquals(List.of("ssh", "yb-db"), page.getItems());
-    assertFalse(page.isTruncated());
+    assertEquals(
+        new CloudNetworkLookup.Network("yb-net", "yb-net", List.of(), null, null),
+        details.getNetwork());
+    assertEquals(List.of("ssh", "yb-db"), details.getFirewallTags().getItems());
+    assertFalse(details.getFirewallTags().isTruncated());
+    assertEquals(Page.empty(), details.getSecurityGroups());
+  }
+
+  @Test
+  public void deniedFirewallRulesKeepTheSubnets() throws IOException {
+    Compute.Subnetworks.List subnetList = mock(Compute.Subnetworks.List.class);
+    when(subnetworks.list(PROJECT, "us-west1")).thenReturn(subnetList);
+    when(subnetList.setFilter(anyString())).thenReturn(subnetList);
+    when(subnetList.setMaxResults(anyLong())).thenReturn(subnetList);
+    when(subnetList.setPageToken(any())).thenReturn(subnetList);
+    when(subnetList.execute())
+        .thenReturn(
+            new SubnetworkList()
+                .setItems(List.of(subnet("yb-west", "us-west1", NET_URL, "10.0.1.0/24"))));
+    when(firewallsList.execute())
+        .thenThrow(
+            new GoogleJsonResponseException(
+                new HttpResponseException.Builder(403, "Forbidden", new HttpHeaders()), null));
+
+    NetworkDetails details = lookup.getNetworkDetails(scope("us-west1"), "yb-net");
+
+    assertEquals(1, details.getSubnets().getItems().size());
+    assertEquals(0, details.getFirewallTags().getItems().size());
+    assertEquals(ListError.PERMISSION_DENIED, details.getFirewallTags().getError().getCode());
+  }
+
+  @Test
+  public void otherListFailureIsBadGateway() throws IOException {
+    Compute.Subnetworks.List subnetList = mock(Compute.Subnetworks.List.class);
+    when(subnetworks.list(PROJECT, "us-west1")).thenReturn(subnetList);
+    when(subnetList.setFilter(anyString())).thenReturn(subnetList);
+    when(subnetList.setMaxResults(anyLong())).thenReturn(subnetList);
+    when(subnetList.setPageToken(any())).thenReturn(subnetList);
+    when(subnetList.execute()).thenThrow(new java.net.SocketTimeoutException("read timed out"));
+
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class,
+            () -> lookup.getNetworkDetails(scope("us-west1"), "yb-net"));
+    assertEquals(502, e.getHttpStatus());
   }
 }

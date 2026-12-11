@@ -23,7 +23,9 @@ import static play.mvc.Http.Status.UNAUTHORIZED;
 import static play.test.Helpers.contentAsString;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.yugabyte.yw.cloud.CloudNetworkLookup.ListError;
 import com.yugabyte.yw.cloud.CloudNetworkLookup.Network;
+import com.yugabyte.yw.cloud.CloudNetworkLookup.NetworkDetails;
 import com.yugabyte.yw.cloud.CloudNetworkLookup.Page;
 import com.yugabyte.yw.cloud.CloudNetworkLookup.Scope;
 import com.yugabyte.yw.cloud.CloudNetworkLookup.SecurityGroup;
@@ -101,7 +103,8 @@ public class CloudResourcesApiTest extends FakeDBApplication {
         .thenReturn(
             new Page<>(
                 List.of(new Network("vpc-1", "prod", List.of("10.0.0.0/16"), "us-west-2", null)),
-                false));
+                false,
+                null));
 
     JsonNode body = getOk("aws/networks?region=us-west-2");
 
@@ -118,26 +121,55 @@ public class CloudResourcesApiTest extends FakeDBApplication {
   }
 
   @Test
-  public void awsSubnetsAndSecurityGroups() {
-    when(awsLookup.listSubnets(any(), eq("vpc-1")))
+  public void awsNetworkDetails() {
+    when(awsLookup.getNetworkDetails(any(), eq("vpc-1")))
         .thenReturn(
-            new Page<>(
-                List.of(new Subnet("subnet-1", null, "us-west-2", "us-west-2a", "10.0.1.0/24")),
-                true));
-    when(awsLookup.listSecurityGroups(any(), eq("vpc-1")))
-        .thenReturn(
-            new Page<>(List.of(new SecurityGroup("sg-1", "yb", "YB", "us-west-2", null)), false));
+            new NetworkDetails(
+                new Network("vpc-1", "prod", List.of("10.0.0.0/16"), "us-west-2", null),
+                new Page<>(
+                    List.of(new Subnet("subnet-1", null, "us-west-2", "us-west-2a", "10.0.1.0/24")),
+                    true,
+                    null),
+                new Page<>(
+                    List.of(new SecurityGroup("sg-1", "yb", "YB", "us-west-2", null)), false, null),
+                Page.empty()));
 
     assertEquals(
         Json.parse(
-            "{\"items\": [{\"id\": \"subnet-1\", \"region\": \"us-west-2\", \"zone\":"
-                + " \"us-west-2a\", \"cidr\": \"10.0.1.0/24\"}], \"truncated\": true}"),
-        getOk("aws/networks/vpc-1/subnets?region=us-west-2"));
+            "{\"network\": {\"id\": \"vpc-1\", \"name\": \"prod\", \"cidrs\":"
+                + " [\"10.0.0.0/16\"], \"region\": \"us-west-2\"},"
+                + " \"subnets\": {\"items\": [{\"id\": \"subnet-1\", \"region\": \"us-west-2\","
+                + " \"zone\": \"us-west-2a\", \"cidr\": \"10.0.1.0/24\"}], \"truncated\": true},"
+                + " \"security_groups\": {\"items\": [{\"id\": \"sg-1\", \"name\": \"yb\","
+                + " \"description\": \"YB\", \"region\": \"us-west-2\"}], \"truncated\": false},"
+                + " \"firewall_tags\": {\"items\": [], \"truncated\": false}}"),
+        getOk("aws/networks/vpc-1?region=us-west-2"));
+  }
+
+  @Test
+  public void listErrorIsReturnedWithTheOtherLists() {
+    when(awsLookup.getNetworkDetails(any(), eq("vpc-1")))
+        .thenReturn(
+            new NetworkDetails(
+                new Network("vpc-1", null, List.of("10.0.0.0/16"), "us-west-2", null),
+                new Page<>(
+                    List.of(new Subnet("subnet-1", null, "us-west-2", "us-west-2a", "10.0.1.0/24")),
+                    false,
+                    null),
+                Page.failed(
+                    new ListError(
+                        ListError.PERMISSION_DENIED,
+                        "not authorized to perform ec2:DescribeSecurityGroups")),
+                Page.empty()));
+
+    JsonNode body = getOk("aws/networks/vpc-1?region=us-west-2");
+
+    assertEquals(1, body.get("subnets").get("items").size());
     assertEquals(
         Json.parse(
-            "{\"items\": [{\"id\": \"sg-1\", \"name\": \"yb\", \"description\": \"YB\","
-                + " \"region\": \"us-west-2\"}], \"truncated\": false}"),
-        getOk("aws/networks/vpc-1/security-groups?region=us-west-2"));
+            "{\"items\": [], \"truncated\": false, \"error\": {\"code\": \"permission_denied\","
+                + " \"message\": \"not authorized to perform ec2:DescribeSecurityGroups\"}}"),
+        body.get("security_groups"));
   }
 
   @Test
@@ -164,7 +196,7 @@ public class CloudResourcesApiTest extends FakeDBApplication {
     when(mockHostCloudDetector.getHostCloud()).thenReturn(Optional.of(CloudType.gcp));
     when(mockCloudQueryHelper.getCurrentHostInfo(CloudType.gcp))
         .thenReturn(Json.parse("{\"project\": \"host-proj\", \"region\": \"us-west1\"}"));
-    when(gcpLookup.listNetworks(any())).thenReturn(new Page<>(List.of(), false));
+    when(gcpLookup.listNetworks(any())).thenReturn(Page.empty());
 
     getOk("gcp/networks?region=us-west1");
 
@@ -175,25 +207,28 @@ public class CloudResourcesApiTest extends FakeDBApplication {
 
   @Test
   public void gcpExplicitProjectSkipsHostMetadata() {
-    when(gcpLookup.listFirewallTags(any(), eq("yb-net")))
-        .thenReturn(new Page<>(List.of("yb-db"), false));
+    when(gcpLookup.getNetworkDetails(any(), eq("yb-net")))
+        .thenReturn(
+            new NetworkDetails(
+                new Network("yb-net", "yb-net", List.of(), null, null),
+                Page.empty(),
+                Page.empty(),
+                new Page<>(List.of("yb-db"), false, null)));
+
+    JsonNode body = getOk("gcp/networks/yb-net?project=shared-host");
 
     assertEquals(
-        Json.parse("{\"tags\": [\"yb-db\"], \"truncated\": false}"),
-        getOk("gcp/networks/yb-net/firewall-tags?project=shared-host"));
-
+        Json.parse("{\"items\": [\"yb-db\"], \"truncated\": false}"), body.get("firewall_tags"));
     ArgumentCaptor<Scope> scope = ArgumentCaptor.forClass(Scope.class);
-    verify(gcpLookup).listFirewallTags(scope.capture(), eq("yb-net"));
+    verify(gcpLookup).getNetworkDetails(scope.capture(), eq("yb-net"));
     assertEquals(Scope.builder().project("shared-host").build(), scope.getValue());
     verify(mockCloudQueryHelper, never()).getCurrentHostInfo(any());
   }
 
   @Test
-  public void lookupsThatDontApplyToTheCloudAreBadRequest() {
-    assertEquals(BAD_REQUEST, errorStatus("gcp/networks/yb-net/security-groups"));
-    assertEquals(BAD_REQUEST, errorStatus("aws/networks/vpc-1/firewall-tags"));
-    assertEquals(BAD_REQUEST, errorStatus("azu/networks/yb-vnet/firewall-tags"));
-    verifyNoInteractions(awsLookup, gcpLookup, azuLookup);
+  public void removedListPathsAreNotRouted() {
+    assertEquals(NOT_FOUND, get("aws/networks/vpc-1/subnets?region=us-west-2", apiToken).status());
+    verifyNoInteractions(awsLookup);
   }
 
   @Test
@@ -202,30 +237,36 @@ public class CloudResourcesApiTest extends FakeDBApplication {
     when(mockCloudQueryHelper.getCurrentHostInfo(CloudType.azu))
         .thenReturn(
             Json.parse("{\"compute\": {\"subscriptionId\": \"sub-1\", \"location\": \"eastus\"}}"));
-    when(azuLookup.listSecurityGroups(any(), eq("yb-vnet")))
+    when(azuLookup.getNetworkDetails(any(), eq("yb-vnet")))
         .thenReturn(
-            new Page<>(List.of(new SecurityGroup("nsg", "nsg", null, "eastus", "rg")), false));
+            new NetworkDetails(
+                new Network("yb-vnet", "yb-vnet", List.of("10.0.0.0/16"), "eastus", "rg"),
+                Page.empty(),
+                new Page<>(
+                    List.of(new SecurityGroup("nsg", "nsg", null, "eastus", "rg")), false, null),
+                Page.empty()));
+
+    JsonNode body = getOk("azu/networks/yb-vnet?resource_group=rg");
 
     assertEquals(
         Json.parse(
             "{\"items\": [{\"id\": \"nsg\", \"name\": \"nsg\", \"region\": \"eastus\","
                 + " \"resource_group\": \"rg\"}], \"truncated\": false}"),
-        getOk("azu/networks/yb-vnet/security-groups?resource_group=rg"));
-
+        body.get("security_groups"));
     ArgumentCaptor<Scope> scope = ArgumentCaptor.forClass(Scope.class);
-    verify(azuLookup).listSecurityGroups(scope.capture(), eq("yb-vnet"));
+    verify(azuLookup).getNetworkDetails(scope.capture(), eq("yb-vnet"));
     assertEquals(
         Scope.builder().subscriptionId("sub-1").resourceGroup("rg").build(), scope.getValue());
   }
 
   @Test
   public void lookupErrorsKeepTheirStatus() {
-    when(azuLookup.listSubnets(any(), eq("nope")))
+    when(azuLookup.getNetworkDetails(any(), eq("nope")))
         .thenThrow(new PlatformServiceException(NOT_FOUND, "VNet nope not found"));
     when(azuLookup.listNetworks(any()))
         .thenThrow(new PlatformServiceException(BAD_GATEWAY, "Azure lookup of VNets failed"));
 
-    assertEquals(NOT_FOUND, errorStatus("azu/networks/nope/subnets?subscription_id=s"));
+    assertEquals(NOT_FOUND, errorStatus("azu/networks/nope?subscription_id=s"));
     assertEquals(BAD_GATEWAY, errorStatus("azu/networks?subscription_id=s"));
   }
 

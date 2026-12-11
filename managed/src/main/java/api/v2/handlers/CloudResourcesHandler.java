@@ -5,7 +5,10 @@ package api.v2.handlers;
 import static play.mvc.Http.Status.BAD_REQUEST;
 
 import api.v2.models.CloudFirewallTagList;
+import api.v2.models.CloudLookupError;
+import api.v2.models.CloudLookupErrorCode;
 import api.v2.models.CloudNetwork;
+import api.v2.models.CloudNetworkDetails;
 import api.v2.models.CloudNetworkList;
 import api.v2.models.CloudSecurityGroup;
 import api.v2.models.CloudSecurityGroupList;
@@ -15,6 +18,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.yugabyte.yw.cloud.CloudNetworkLookup;
+import com.yugabyte.yw.cloud.CloudNetworkLookup.ListError;
+import com.yugabyte.yw.cloud.CloudNetworkLookup.NetworkDetails;
 import com.yugabyte.yw.cloud.CloudNetworkLookup.Page;
 import com.yugabyte.yw.cloud.CloudNetworkLookup.Scope;
 import com.yugabyte.yw.cloud.aws.AWSNetworkLookup;
@@ -63,19 +68,12 @@ public class CloudResourcesHandler {
     return new CloudNetworkList()
         .items(
             page.getItems().stream()
-                .map(
-                    n ->
-                        new CloudNetwork()
-                            .id(n.getId())
-                            .name(n.getName())
-                            .cidrs(n.getCidrs())
-                            .region(n.getRegion())
-                            .resourceGroup(n.getResourceGroup()))
+                .map(CloudResourcesHandler::toCloudNetwork)
                 .collect(Collectors.toList()))
         .truncated(page.isTruncated());
   }
 
-  public CloudSubnetList listSubnets(
+  public CloudNetworkDetails getNetworkDetails(
       String cloud,
       String networkId,
       String region,
@@ -84,54 +82,65 @@ public class CloudResourcesHandler {
       String resourceGroup) {
     CloudType type = cloudType(cloud);
     Scope scope = scope(type, region, project, subscriptionId, resourceGroup);
-    Page<CloudNetworkLookup.Subnet> page = lookup(type).listSubnets(scope, networkId);
-    return new CloudSubnetList()
-        .items(
-            page.getItems().stream()
-                .map(
-                    s ->
-                        new CloudSubnet()
-                            .id(s.getId())
-                            .name(s.getName())
-                            .region(s.getRegion())
-                            .zone(s.getZone())
-                            .cidr(s.getCidr()))
-                .collect(Collectors.toList()))
-        .truncated(page.isTruncated());
+    NetworkDetails details = lookup(type).getNetworkDetails(scope, networkId);
+    Page<CloudNetworkLookup.Subnet> subnets = details.getSubnets();
+    Page<CloudNetworkLookup.SecurityGroup> groups = details.getSecurityGroups();
+    Page<String> tags = details.getFirewallTags();
+    return new CloudNetworkDetails()
+        .network(toCloudNetwork(details.getNetwork()))
+        .subnets(
+            new CloudSubnetList()
+                .items(
+                    subnets.getItems().stream()
+                        .map(
+                            s ->
+                                new CloudSubnet()
+                                    .id(s.getId())
+                                    .name(s.getName())
+                                    .region(s.getRegion())
+                                    .zone(s.getZone())
+                                    .cidr(s.getCidr()))
+                        .collect(Collectors.toList()))
+                .truncated(subnets.isTruncated())
+                .error(toCloudLookupError(subnets.getError())))
+        .securityGroups(
+            new CloudSecurityGroupList()
+                .items(
+                    groups.getItems().stream()
+                        .map(
+                            g ->
+                                new CloudSecurityGroup()
+                                    .id(g.getId())
+                                    .name(g.getName())
+                                    .description(g.getDescription())
+                                    .region(g.getRegion())
+                                    .resourceGroup(g.getResourceGroup()))
+                        .collect(Collectors.toList()))
+                .truncated(groups.isTruncated())
+                .error(toCloudLookupError(groups.getError())))
+        .firewallTags(
+            new CloudFirewallTagList()
+                .items(tags.getItems())
+                .truncated(tags.isTruncated())
+                .error(toCloudLookupError(tags.getError())));
   }
 
-  public CloudSecurityGroupList listSecurityGroups(
-      String cloud, String networkId, String region, String subscriptionId, String resourceGroup) {
-    CloudType type = cloudType(cloud);
-    if (type == CloudType.gcp) {
-      throw new PlatformServiceException(
-          BAD_REQUEST, "GCP has no security groups: use the firewall-tags lookup");
-    }
-    Scope scope = scope(type, region, null, subscriptionId, resourceGroup);
-    Page<CloudNetworkLookup.SecurityGroup> page = lookup(type).listSecurityGroups(scope, networkId);
-    return new CloudSecurityGroupList()
-        .items(
-            page.getItems().stream()
-                .map(
-                    g ->
-                        new CloudSecurityGroup()
-                            .id(g.getId())
-                            .name(g.getName())
-                            .description(g.getDescription())
-                            .region(g.getRegion())
-                            .resourceGroup(g.getResourceGroup()))
-                .collect(Collectors.toList()))
-        .truncated(page.isTruncated());
+  private static CloudNetwork toCloudNetwork(CloudNetworkLookup.Network n) {
+    return new CloudNetwork()
+        .id(n.getId())
+        .name(n.getName())
+        .cidrs(n.getCidrs())
+        .region(n.getRegion())
+        .resourceGroup(n.getResourceGroup());
   }
 
-  public CloudFirewallTagList listFirewallTags(String cloud, String networkId, String project) {
-    CloudType type = cloudType(cloud);
-    if (type != CloudType.gcp) {
-      throw new PlatformServiceException(BAD_REQUEST, "Firewall tags are a GCP lookup only");
+  private static CloudLookupError toCloudLookupError(ListError error) {
+    if (error == null) {
+      return null;
     }
-    Scope scope = scope(type, null, project, null, null);
-    Page<String> page = gcpLookup.listFirewallTags(scope, networkId);
-    return new CloudFirewallTagList().tags(page.getItems()).truncated(page.isTruncated());
+    return new CloudLookupError()
+        .code(CloudLookupErrorCode.fromValue(error.getCode()))
+        .message(error.getMessage());
   }
 
   private static CloudType cloudType(String cloud) {

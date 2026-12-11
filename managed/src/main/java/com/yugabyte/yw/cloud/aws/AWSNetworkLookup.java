@@ -2,15 +2,23 @@
 
 package com.yugabyte.yw.cloud.aws;
 
+import static com.yugabyte.yw.cloud.CloudNetworkLookup.await;
+import static com.yugabyte.yw.cloud.CloudNetworkLookup.awaitAll;
+import static com.yugabyte.yw.cloud.CloudNetworkLookup.readAsync;
 import static play.mvc.Http.Status.BAD_REQUEST;
+import static play.mvc.Http.Status.FORBIDDEN;
 import static play.mvc.Http.Status.NOT_FOUND;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
+import com.yugabyte.yw.cloud.CloudLookupExecutor;
 import com.yugabyte.yw.cloud.CloudNetworkLookup;
 import com.yugabyte.yw.common.PlatformServiceException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 import software.amazon.awssdk.awscore.exception.AwsServiceException;
@@ -35,10 +43,17 @@ public class AWSNetworkLookup implements CloudNetworkLookup {
   private static final int PAGE_SIZE = 1000;
 
   private final AWSCloudImpl awsCloudImpl;
+  private final Executor executor;
 
   @Inject
-  public AWSNetworkLookup(AWSCloudImpl awsCloudImpl) {
+  public AWSNetworkLookup(AWSCloudImpl awsCloudImpl, CloudLookupExecutor executor) {
+    this(awsCloudImpl, (Executor) executor);
+  }
+
+  @VisibleForTesting
+  AWSNetworkLookup(AWSCloudImpl awsCloudImpl, Executor executor) {
     this.awsCloudImpl = awsCloudImpl;
+    this.executor = executor;
   }
 
   @Override
@@ -61,65 +76,76 @@ public class AWSNetworkLookup implements CloudNetworkLookup {
   }
 
   @Override
-  public Page<Subnet> listSubnets(Scope scope, String networkId) {
+  public NetworkDetails getNetworkDetails(Scope scope, String networkId) {
     String region = requireRegion(scope);
     try (Ec2Client ec2 = awsCloudImpl.getHostEC2Client(region)) {
-      requireVpc(ec2, networkId);
-      List<Subnet> subnets = new ArrayList<>();
-      String token = null;
-      do {
-        DescribeSubnetsResponse resp =
-            ec2.describeSubnets(
-                DescribeSubnetsRequest.builder()
-                    .filters(vpcFilter(networkId))
-                    .maxResults(PAGE_SIZE)
-                    .nextToken(token)
-                    .build());
-        resp.subnets()
-            .forEach(
-                s ->
-                    subnets.add(
-                        new Subnet(
-                            s.subnetId(),
-                            nameTag(s.tags()),
-                            region,
-                            s.availabilityZone(),
-                            s.cidrBlock())));
-        token = resp.nextToken();
-      } while (token != null && !CloudNetworkLookup.isFull(subnets));
-      return Page.of(subnets, Subnet::getId);
+      Network network = describeVpc(ec2, networkId, region);
+      CompletableFuture<Page<Subnet>> subnets =
+          readAsync(
+              executor, () -> listSubnets(ec2, networkId, region), AWSNetworkLookup::listError);
+      CompletableFuture<Page<SecurityGroup>> groups =
+          readAsync(
+              executor,
+              () -> listSecurityGroups(ec2, networkId, region),
+              AWSNetworkLookup::listError);
+      awaitAll(subnets, groups);
+      return new NetworkDetails(
+          network,
+          await(subnets, e -> cloudError("subnets", e)),
+          await(groups, e -> cloudError("security groups", e)),
+          Page.empty());
     } catch (SdkException e) {
-      throw cloudError("subnets", e);
+      throw cloudError("VPC", e);
     }
   }
 
-  @Override
-  public Page<SecurityGroup> listSecurityGroups(Scope scope, String networkId) {
-    String region = requireRegion(scope);
-    try (Ec2Client ec2 = awsCloudImpl.getHostEC2Client(region)) {
-      requireVpc(ec2, networkId);
-      List<SecurityGroup> groups = new ArrayList<>();
-      String token = null;
-      do {
-        DescribeSecurityGroupsResponse resp =
-            ec2.describeSecurityGroups(
-                DescribeSecurityGroupsRequest.builder()
-                    .filters(vpcFilter(networkId))
-                    .maxResults(PAGE_SIZE)
-                    .nextToken(token)
-                    .build());
-        resp.securityGroups()
-            .forEach(
-                sg ->
-                    groups.add(
-                        new SecurityGroup(
-                            sg.groupId(), sg.groupName(), sg.description(), region, null)));
-        token = resp.nextToken();
-      } while (token != null && !CloudNetworkLookup.isFull(groups));
-      return Page.of(groups, SecurityGroup::getId);
-    } catch (SdkException e) {
-      throw cloudError("security groups", e);
-    }
+  private static Page<Subnet> listSubnets(Ec2Client ec2, String vpcId, String region) {
+    List<Subnet> subnets = new ArrayList<>();
+    String token = null;
+    do {
+      DescribeSubnetsResponse resp =
+          ec2.describeSubnets(
+              DescribeSubnetsRequest.builder()
+                  .filters(vpcFilter(vpcId))
+                  .maxResults(PAGE_SIZE)
+                  .nextToken(token)
+                  .build());
+      resp.subnets()
+          .forEach(
+              s ->
+                  subnets.add(
+                      new Subnet(
+                          s.subnetId(),
+                          nameTag(s.tags()),
+                          region,
+                          s.availabilityZone(),
+                          s.cidrBlock())));
+      token = resp.nextToken();
+    } while (token != null && !CloudNetworkLookup.isFull(subnets));
+    return Page.of(subnets, Subnet::getId);
+  }
+
+  private static Page<SecurityGroup> listSecurityGroups(
+      Ec2Client ec2, String vpcId, String region) {
+    List<SecurityGroup> groups = new ArrayList<>();
+    String token = null;
+    do {
+      DescribeSecurityGroupsResponse resp =
+          ec2.describeSecurityGroups(
+              DescribeSecurityGroupsRequest.builder()
+                  .filters(vpcFilter(vpcId))
+                  .maxResults(PAGE_SIZE)
+                  .nextToken(token)
+                  .build());
+      resp.securityGroups()
+          .forEach(
+              sg ->
+                  groups.add(
+                      new SecurityGroup(
+                          sg.groupId(), sg.groupName(), sg.description(), region, null)));
+      token = resp.nextToken();
+    } while (token != null && !CloudNetworkLookup.isFull(groups));
+    return Page.of(groups, SecurityGroup::getId);
   }
 
   private static String requireRegion(Scope scope) {
@@ -129,17 +155,50 @@ public class AWSNetworkLookup implements CloudNetworkLookup {
     return scope.getRegion();
   }
 
-  // DescribeSubnets and DescribeSecurityGroups return an empty list for a VPC that doesn't exist.
-  private static void requireVpc(Ec2Client ec2, String vpcId) {
+  private static Network describeVpc(Ec2Client ec2, String vpcId, String region) {
     try {
-      ec2.describeVpcs(DescribeVpcsRequest.builder().vpcIds(vpcId).build());
+      List<Vpc> vpcs = ec2.describeVpcs(DescribeVpcsRequest.builder().vpcIds(vpcId).build()).vpcs();
+      if (vpcs.isEmpty()) {
+        throw notFound(vpcId);
+      }
+      return toNetwork(vpcs.get(0), region);
     } catch (AwsServiceException e) {
-      String code = e.awsErrorDetails() == null ? null : e.awsErrorDetails().errorCode();
+      String code = errorCode(e);
       if ("InvalidVpcID.NotFound".equals(code) || "InvalidVpcID.Malformed".equals(code)) {
-        throw new PlatformServiceException(NOT_FOUND, "VPC " + vpcId + " not found");
+        throw notFound(vpcId);
       }
       throw e;
     }
+  }
+
+  /** A permission or not-found error of one list; null for the other failures. */
+  private static ListError listError(Exception e) {
+    if (!(e instanceof AwsServiceException)) {
+      return null;
+    }
+    AwsServiceException ae = (AwsServiceException) e;
+    String code = errorCode(ae);
+    String message =
+        ae.awsErrorDetails() != null && ae.awsErrorDetails().errorMessage() != null
+            ? ae.awsErrorDetails().errorMessage()
+            : ae.getMessage();
+    if (ae.statusCode() == FORBIDDEN
+        || "UnauthorizedOperation".equals(code)
+        || (code != null && code.startsWith("AccessDenied"))) {
+      return new ListError(ListError.PERMISSION_DENIED, message);
+    }
+    if (code != null && code.endsWith(".NotFound")) {
+      return new ListError(ListError.NOT_FOUND, message);
+    }
+    return null;
+  }
+
+  private static String errorCode(AwsServiceException e) {
+    return e.awsErrorDetails() == null ? null : e.awsErrorDetails().errorCode();
+  }
+
+  private static PlatformServiceException notFound(String vpcId) {
+    return new PlatformServiceException(NOT_FOUND, "VPC " + vpcId + " not found");
   }
 
   private static Filter vpcFilter(String vpcId) {
@@ -169,7 +228,7 @@ public class AWSNetworkLookup implements CloudNetworkLookup {
         .orElse(null);
   }
 
-  private static PlatformServiceException cloudError(String what, SdkException e) {
+  private static PlatformServiceException cloudError(String what, Exception e) {
     log.warn("AWS lookup of {} failed", what, e);
     return CloudNetworkLookup.cloudError("AWS", what, e);
   }

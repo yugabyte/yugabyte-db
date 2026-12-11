@@ -1,7 +1,0 @@
-description: Target tags of the firewall rules of a GCP network
-content:
-  application/json:
-    schema:
-      $ref: "../schemas/CloudFirewallTagList.yaml"
-x-yba-api-since: 2026.2.0.0
-x-yba-api-visibility: preview

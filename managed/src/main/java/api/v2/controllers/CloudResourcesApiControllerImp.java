@@ -3,10 +3,8 @@
 package api.v2.controllers;
 
 import api.v2.handlers.CloudResourcesHandler;
-import api.v2.models.CloudFirewallTagList;
+import api.v2.models.CloudNetworkDetails;
 import api.v2.models.CloudNetworkList;
-import api.v2.models.CloudSecurityGroupList;
-import api.v2.models.CloudSubnetList;
 import com.google.inject.Inject;
 import com.typesafe.config.Config;
 import com.yugabyte.yw.common.audit.AuditService;
@@ -41,7 +39,7 @@ public class CloudResourcesApiControllerImp extends CloudResourcesApiControllerI
   }
 
   @Override
-  public CloudSubnetList listCloudSubnets(
+  public CloudNetworkDetails getCloudNetworkDetails(
       Http.Request request,
       UUID cUUID,
       String cloud,
@@ -50,26 +48,7 @@ public class CloudResourcesApiControllerImp extends CloudResourcesApiControllerI
       String project,
       String subscriptionId,
       String resourceGroup) {
-    return cloudResourcesHandler.listSubnets(
+    return cloudResourcesHandler.getNetworkDetails(
         cloud, networkId, region, project, subscriptionId, resourceGroup);
-  }
-
-  @Override
-  public CloudSecurityGroupList listCloudSecurityGroups(
-      Http.Request request,
-      UUID cUUID,
-      String cloud,
-      String networkId,
-      String region,
-      String subscriptionId,
-      String resourceGroup) {
-    return cloudResourcesHandler.listSecurityGroups(
-        cloud, networkId, region, subscriptionId, resourceGroup);
-  }
-
-  @Override
-  public CloudFirewallTagList listCloudFirewallTags(
-      Http.Request request, UUID cUUID, String cloud, String networkId, String project) {
-    return cloudResourcesHandler.listFirewallTags(cloud, networkId, project);
   }
 }

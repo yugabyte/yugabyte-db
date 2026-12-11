@@ -3,6 +3,7 @@
 package com.yugabyte.yw.cloud.azu;
 
 import static play.mvc.Http.Status.BAD_REQUEST;
+import static play.mvc.Http.Status.FORBIDDEN;
 import static play.mvc.Http.Status.NOT_FOUND;
 
 import com.azure.core.exception.HttpResponseException;
@@ -34,13 +35,7 @@ public class AZUNetworkLookup implements CloudNetworkLookup {
       List<Network> networks = new ArrayList<>();
       for (com.azure.resourcemanager.network.models.Network vnet : vnets(azure, scope)) {
         if (inRegion(vnet.regionName(), scope.getRegion())) {
-          networks.add(
-              new Network(
-                  vnet.name(),
-                  vnet.name(),
-                  new ArrayList<>(vnet.addressSpaces()),
-                  vnet.regionName(),
-                  vnet.resourceGroupName()));
+          networks.add(toNetwork(vnet));
           if (CloudNetworkLookup.isFull(networks)) {
             break;
           }
@@ -56,57 +51,77 @@ public class AZUNetworkLookup implements CloudNetworkLookup {
     }
   }
 
+  /**
+   * The subnets come with the VNet. NSGs aren't part of a VNet: this lists the NSGs in the region
+   * of the VNet, or in the region asked for.
+   */
   @Override
-  public Page<Subnet> listSubnets(Scope scope, String networkId) {
+  public NetworkDetails getNetworkDetails(Scope scope, String networkId) {
     AzureResourceManager azure = resourceManager(scope);
+    com.azure.resourcemanager.network.models.Network vnet;
     try {
-      com.azure.resourcemanager.network.models.Network vnet = requireVnet(azure, scope, networkId);
-      List<Subnet> subnets = new ArrayList<>();
-      if (inRegion(vnet.regionName(), scope.getRegion())) {
-        for (com.azure.resourcemanager.network.models.Subnet s : vnet.subnets().values()) {
-          subnets.add(new Subnet(s.name(), s.name(), vnet.regionName(), null, cidr(s)));
-        }
-      }
-      return Page.of(subnets, Subnet::getId);
+      vnet = requireVnet(azure, scope, networkId);
     } catch (PlatformServiceException e) {
       throw e;
     } catch (RuntimeException e) {
       // Besides AzureException, timeouts and connection errors come out of the SDK as plain
       // runtime exceptions.
-      throw cloudError("subnets", e);
+      throw cloudError("VNet", e);
     }
+    List<Subnet> subnets = new ArrayList<>();
+    if (inRegion(vnet.regionName(), scope.getRegion())) {
+      for (com.azure.resourcemanager.network.models.Subnet s : vnet.subnets().values()) {
+        subnets.add(new Subnet(s.name(), s.name(), vnet.regionName(), null, cidr(s)));
+      }
+    }
+    String region = scope.getRegion() != null ? scope.getRegion() : vnet.regionName();
+    Page<SecurityGroup> groups;
+    try {
+      groups = listSecurityGroups(azure, scope.getResourceGroup(), region);
+    } catch (RuntimeException e) {
+      ListError error = listError(e);
+      if (error == null) {
+        throw cloudError("NSGs", e);
+      }
+      groups = Page.failed(error);
+    }
+    return new NetworkDetails(
+        toNetwork(vnet), Page.of(subnets, Subnet::getId), groups, Page.empty());
   }
 
-  /** NSGs aren't part of a VNet: this lists the NSGs in the region of the VNet. */
-  @Override
-  public Page<SecurityGroup> listSecurityGroups(Scope scope, String networkId) {
-    AzureResourceManager azure = resourceManager(scope);
-    try {
-      com.azure.resourcemanager.network.models.Network vnet = requireVnet(azure, scope, networkId);
-      String region = scope.getRegion() != null ? scope.getRegion() : vnet.regionName();
-      Iterable<NetworkSecurityGroup> all =
-          scope.getResourceGroup() != null
-              ? azure.networkSecurityGroups().listByResourceGroup(scope.getResourceGroup())
-              : azure.networkSecurityGroups().list();
-      List<SecurityGroup> groups = new ArrayList<>();
-      for (NetworkSecurityGroup nsg : all) {
-        if (inRegion(nsg.regionName(), region)) {
-          groups.add(
-              new SecurityGroup(
-                  nsg.name(), nsg.name(), null, nsg.regionName(), nsg.resourceGroupName()));
-          if (CloudNetworkLookup.isFull(groups)) {
-            break;
-          }
+  private static Page<SecurityGroup> listSecurityGroups(
+      AzureResourceManager azure, String resourceGroup, String region) {
+    Iterable<NetworkSecurityGroup> all =
+        resourceGroup != null
+            ? azure.networkSecurityGroups().listByResourceGroup(resourceGroup)
+            : azure.networkSecurityGroups().list();
+    List<SecurityGroup> groups = new ArrayList<>();
+    for (NetworkSecurityGroup nsg : all) {
+      if (inRegion(nsg.regionName(), region)) {
+        groups.add(
+            new SecurityGroup(
+                nsg.name(), nsg.name(), null, nsg.regionName(), nsg.resourceGroupName()));
+        if (CloudNetworkLookup.isFull(groups)) {
+          break;
         }
       }
-      return Page.of(groups, g -> g.getResourceGroup() + "/" + g.getId());
-    } catch (PlatformServiceException e) {
-      throw e;
-    } catch (RuntimeException e) {
-      // Besides AzureException, timeouts and connection errors come out of the SDK as plain
-      // runtime exceptions.
-      throw cloudError("NSGs", e);
     }
+    return Page.of(groups, g -> g.getResourceGroup() + "/" + g.getId());
+  }
+
+  /** A permission or not-found error of one list; null for the other failures. */
+  private static ListError listError(RuntimeException e) {
+    if (e instanceof HttpResponseException) {
+      HttpResponseException he = (HttpResponseException) e;
+      int status = he.getResponse() == null ? 0 : he.getResponse().getStatusCode();
+      if (status == FORBIDDEN) {
+        return new ListError(ListError.PERMISSION_DENIED, he.getMessage());
+      }
+      if (status == NOT_FOUND) {
+        return new ListError(ListError.NOT_FOUND, he.getMessage());
+      }
+    }
+    return null;
   }
 
   private AzureResourceManager resourceManager(Scope scope) {
@@ -163,6 +178,15 @@ public class AZUNetworkLookup implements CloudNetworkLookup {
           "Several VNets are named " + name + ": set resource_group to choose one of them");
     }
     return matches.get(0);
+  }
+
+  private static Network toNetwork(com.azure.resourcemanager.network.models.Network vnet) {
+    return new Network(
+        vnet.name(),
+        vnet.name(),
+        new ArrayList<>(vnet.addressSpaces()),
+        vnet.regionName(),
+        vnet.resourceGroupName());
   }
 
   // A subnet with several ranges sets only addressPrefixes; this returns the first one.

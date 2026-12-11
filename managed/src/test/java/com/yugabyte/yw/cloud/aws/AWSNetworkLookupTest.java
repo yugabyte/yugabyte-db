@@ -4,6 +4,7 @@ package com.yugabyte.yw.cloud.aws;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -14,7 +15,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.yugabyte.yw.cloud.CloudNetworkLookup;
+import com.yugabyte.yw.cloud.CloudNetworkLookup.ListError;
 import com.yugabyte.yw.cloud.CloudNetworkLookup.Network;
+import com.yugabyte.yw.cloud.CloudNetworkLookup.NetworkDetails;
 import com.yugabyte.yw.cloud.CloudNetworkLookup.Page;
 import com.yugabyte.yw.cloud.CloudNetworkLookup.Scope;
 import com.yugabyte.yw.cloud.CloudNetworkLookup.SecurityGroup;
@@ -52,7 +55,8 @@ public class AWSNetworkLookupTest {
     awsCloudImpl = mock(AWSCloudImpl.class);
     ec2 = mock(Ec2Client.class);
     when(awsCloudImpl.getHostEC2Client("us-west-2")).thenReturn(ec2);
-    lookup = new AWSNetworkLookup(awsCloudImpl);
+    // Reads the lists on the test thread.
+    lookup = new AWSNetworkLookup(awsCloudImpl, Runnable::run);
   }
 
   private static Vpc vpc(String id, String name, String... cidrs) {
@@ -133,10 +137,7 @@ public class AWSNetworkLookupTest {
     verify(awsCloudImpl, never()).getHostEC2Client(any());
   }
 
-  @Test
-  public void listSubnetsOfVpc() {
-    when(ec2.describeVpcs(any(DescribeVpcsRequest.class)))
-        .thenReturn(DescribeVpcsResponse.builder().vpcs(vpc("vpc-1", null)).build());
+  private void subnetsReturned() {
     when(ec2.describeSubnets(any(DescribeSubnetsRequest.class)))
         .thenReturn(
             DescribeSubnetsResponse.builder()
@@ -153,41 +154,23 @@ public class AWSNetworkLookupTest {
                         .tags(Tag.builder().key("Name").value("private-a").build())
                         .build())
                 .build());
+  }
 
-    Page<Subnet> page = lookup.listSubnets(SCOPE, "vpc-1");
-
-    assertEquals(
-        List.of(
-            new Subnet("subnet-a", "private-a", "us-west-2", "us-west-2a", "10.0.1.0/24"),
-            new Subnet("subnet-b", null, "us-west-2", "us-west-2b", "10.0.2.0/24")),
-        page.getItems());
-    ArgumentCaptor<DescribeSubnetsRequest> req =
-        ArgumentCaptor.forClass(DescribeSubnetsRequest.class);
-    verify(ec2).describeSubnets(req.capture());
-    assertEquals("vpc-id", req.getValue().filters().get(0).name());
-    assertEquals(List.of("vpc-1"), req.getValue().filters().get(0).values());
+  private static Ec2Exception ec2Error(int status, String code) {
+    return (Ec2Exception)
+        Ec2Exception.builder()
+            .awsErrorDetails(
+                AwsErrorDetails.builder().errorCode(code).errorMessage(code + " message").build())
+            .statusCode(status)
+            .build();
   }
 
   @Test
-  public void missingVpcIsNotFound() {
+  public void networkDetails() {
     when(ec2.describeVpcs(any(DescribeVpcsRequest.class)))
-        .thenThrow(
-            Ec2Exception.builder()
-                .awsErrorDetails(
-                    AwsErrorDetails.builder().errorCode("InvalidVpcID.NotFound").build())
-                .statusCode(400)
-                .build());
-
-    PlatformServiceException e =
-        assertThrows(PlatformServiceException.class, () -> lookup.listSubnets(SCOPE, "vpc-x"));
-    assertEquals(404, e.getHttpStatus());
-    verify(ec2, never()).describeSubnets(any(DescribeSubnetsRequest.class));
-  }
-
-  @Test
-  public void listSecurityGroupsOfVpc() {
-    when(ec2.describeVpcs(any(DescribeVpcsRequest.class)))
-        .thenReturn(DescribeVpcsResponse.builder().vpcs(vpc("vpc-1", null)).build());
+        .thenReturn(
+            DescribeVpcsResponse.builder().vpcs(vpc("vpc-1", "prod", "10.0.0.0/16")).build());
+    subnetsReturned();
     when(ec2.describeSecurityGroups(any(DescribeSecurityGroupsRequest.class)))
         .thenReturn(
             DescribeSecurityGroupsResponse.builder()
@@ -199,11 +182,69 @@ public class AWSNetworkLookupTest {
                         .build())
                 .build());
 
-    Page<SecurityGroup> page = lookup.listSecurityGroups(SCOPE, "vpc-1");
+    NetworkDetails details = lookup.getNetworkDetails(SCOPE, "vpc-1");
 
     assertEquals(
+        new Network("vpc-1", "prod", List.of("10.0.0.0/16"), "us-west-2", null),
+        details.getNetwork());
+    assertEquals(
+        List.of(
+            new Subnet("subnet-a", "private-a", "us-west-2", "us-west-2a", "10.0.1.0/24"),
+            new Subnet("subnet-b", null, "us-west-2", "us-west-2b", "10.0.2.0/24")),
+        details.getSubnets().getItems());
+    assertNull(details.getSubnets().getError());
+    assertEquals(
         List.of(new SecurityGroup("sg-1", "yb-db", "YB nodes", "us-west-2", null)),
-        page.getItems());
+        details.getSecurityGroups().getItems());
+    assertEquals(Page.empty(), details.getFirewallTags());
+    ArgumentCaptor<DescribeSubnetsRequest> req =
+        ArgumentCaptor.forClass(DescribeSubnetsRequest.class);
+    verify(ec2).describeSubnets(req.capture());
+    assertEquals("vpc-id", req.getValue().filters().get(0).name());
+    assertEquals(List.of("vpc-1"), req.getValue().filters().get(0).values());
+    verify(ec2, times(1)).close();
+  }
+
+  @Test
+  public void missingVpcIsNotFound() {
+    when(ec2.describeVpcs(any(DescribeVpcsRequest.class)))
+        .thenThrow(ec2Error(400, "InvalidVpcID.NotFound"));
+
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class, () -> lookup.getNetworkDetails(SCOPE, "vpc-x"));
+    assertEquals(404, e.getHttpStatus());
+    verify(ec2, never()).describeSubnets(any(DescribeSubnetsRequest.class));
+  }
+
+  @Test
+  public void deniedSecurityGroupsKeepTheSubnets() {
+    when(ec2.describeVpcs(any(DescribeVpcsRequest.class)))
+        .thenReturn(DescribeVpcsResponse.builder().vpcs(vpc("vpc-1", null)).build());
+    subnetsReturned();
+    when(ec2.describeSecurityGroups(any(DescribeSecurityGroupsRequest.class)))
+        .thenThrow(ec2Error(403, "UnauthorizedOperation"));
+
+    NetworkDetails details = lookup.getNetworkDetails(SCOPE, "vpc-1");
+
+    assertEquals(2, details.getSubnets().getItems().size());
+    assertEquals(
+        Page.failed(new ListError(ListError.PERMISSION_DENIED, "UnauthorizedOperation message")),
+        details.getSecurityGroups());
+  }
+
+  @Test
+  public void otherListFailureIsBadGateway() {
+    when(ec2.describeVpcs(any(DescribeVpcsRequest.class)))
+        .thenReturn(DescribeVpcsResponse.builder().vpcs(vpc("vpc-1", null)).build());
+    subnetsReturned();
+    when(ec2.describeSecurityGroups(any(DescribeSecurityGroupsRequest.class)))
+        .thenThrow(ec2Error(503, "RequestLimitExceeded"));
+
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class, () -> lookup.getNetworkDetails(SCOPE, "vpc-1"));
+    assertEquals(502, e.getHttpStatus());
   }
 
   @Test
