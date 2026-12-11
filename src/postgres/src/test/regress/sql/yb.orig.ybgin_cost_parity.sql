@@ -95,9 +95,10 @@ base(qid, descr, labels, tmpl) as (
      $q$select * from @T@ t where tags @> '{104321, 1}' and org = 21$q$),
 
     -- 4xx: a text search on the tsvector column, for two lexemes written in
-    -- either order, for one lexeme and for a prefix.  Every row has 'all',
-    -- one row has 'id4321', 100 rows have 'org21', and 1100 rows have a
-    -- lexeme that begins with 'org2'.
+    -- either order, for one lexeme, for a prefix, and for a lexeme and a
+    -- prefix written in either order.  Every row has 'all', one row has
+    -- 'id4321', 100 rows have 'org21', and 1100 rows have a lexeme that
+    -- begins with 'org2'.  625 words start with 'k'.
     (401, 'v @@ common & unique',
      '{gin_v,lsm_org,seq}',
      $q$select * from @T@ t where v @@ 'all & id4321' and org = 21$q$),
@@ -110,6 +111,12 @@ base(qid, descr, labels, tmpl) as (
     (404, 'v @@ prefix',
      '{gin_v,seq}',
      $q$select * from @T@ t where v @@ 'org2:*'$q$),
+    (405, 'v @@ unique & prefix',
+     '{gin_v,gin_word,lsm_word,seq}',
+     $q$select * from @T@ t where v @@ 'id4321 & org2:*' and word like 'k%'$q$),
+    (406, 'v @@ prefix & unique',
+     '{gin_v,gin_word,lsm_word,seq}',
+     $q$select * from @T@ t where v @@ 'org2:* & id4321' and word like 'k%'$q$),
 
     -- 9xx: pairs of a ybgin index scan (odd qid) and an LSM index scan (the
     -- next qid) that return the same rows: one row, the 100 rows of an org,
@@ -223,10 +230,10 @@ order by g.qid;
 -- requests differ, or when the rows differ by more than a tenth and by more
 -- than two rows.  Should return only the rows explained below.
 --
--- Each row is a scan of dC whose query has a condition on org.  The
--- condition is a Storage Filter of the scan, and the rows that pass it come
--- back in one request.  The estimate has one request for every 1024 rows
--- that the scan reads from the table.
+-- Each row is a scan of dC whose query has a condition on org or on word.
+-- The condition is a Storage Filter of the scan, and the rows that pass it
+-- come back in one request.  The estimate has one request for every 1024
+-- rows that the scan reads from the table.
 ------------------------------------------------------------------------------
 select qid, descr, label, est_read_reqs, read_reqs, est_nexts, rows_scanned
 from costs
