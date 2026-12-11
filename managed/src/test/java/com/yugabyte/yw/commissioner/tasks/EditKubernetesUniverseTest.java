@@ -138,6 +138,10 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
 
   private Map<String, String> config = new HashMap<>();
 
+  // When set, the fake master quorum reports each master's YBA address only as its broadcast
+  // address, and a different Raft private address, as masters do on K8s with Istio.
+  private boolean raftPrivateDiffersFromYbaAddress = false;
+
   @Before
   public void setUp() {
     setFollowerLagMock();
@@ -4431,8 +4435,15 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
                 voters.forEach(
                     (host, port) -> {
                       PeerInfo peer = new PeerInfo();
-                      peer.setLastKnownPrivateIps(
-                          ImmutableList.of(HostAndPort.fromParts(host, port)));
+                      if (raftPrivateDiffersFromYbaAddress) {
+                        peer.setLastKnownPrivateIps(
+                            ImmutableList.of(HostAndPort.fromParts("headless." + host, port)));
+                        peer.setLastKnownBroadcastIps(
+                            ImmutableList.of(HostAndPort.fromParts(host, port)));
+                      } else {
+                        peer.setLastKnownPrivateIps(
+                            ImmutableList.of(HostAndPort.fromParts(host, port)));
+                      }
                       peers.add(peer);
                     });
               }
@@ -4679,6 +4690,32 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
                 UniverseDefinitionTaskParams.class)
             .getPrimaryCluster()
             .getMasterMoveStage());
+  }
+
+  /**
+   * With Istio, the Raft config names each master by a different address than YBA does, and YBA's
+   * address is the broadcast address. The master move still finds the masters and pushes YBA's
+   * addresses.
+   */
+  @Test
+  public void testZoneReplaceWithRaftPrivateAddressDifferentFromYba() throws Exception {
+    setupMasterMoveUniverse(FULL_MOVE_VERSION);
+    raftPrivateDiffersFromYbaAddress = true;
+    List<String> events = Collections.synchronizedList(new ArrayList<>());
+
+    TaskInfo taskInfo =
+        runZoneReplaceThroughMasterMove(zoneReplacePlacement(), events, Collections.emptySet());
+
+    assertTrue(describeFailure(taskInfo), describeFailure(taskInfo).contains("stop after"));
+    Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    String masterC = universe.getNode("yb-master-0_az-3").cloudInfo.private_ip;
+    String masterD = universe.getNode("yb-master-0_az-4").cloudInfo.private_ip;
+    assertTrue(events.toString(), events.contains("REMOVE " + masterC));
+    List<String> pushes =
+        events.stream().filter(e -> e.startsWith("SET")).collect(Collectors.toList());
+    // The pushed value lists host:port, while the push target appears as a bare host.
+    assertTrue(events.toString(), pushes.stream().anyMatch(e -> e.contains(masterD + ":")));
+    assertTrue(events.toString(), pushes.stream().noneMatch(e -> e.contains("headless.")));
   }
 
   /**
