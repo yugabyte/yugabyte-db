@@ -81,6 +81,7 @@
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/proxy.h"
 #include "yb/rpc/rpc_controller.h"
+#include "yb/rpc/rpc_introspection.pb.h"
 
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_metadata.h"
@@ -139,6 +140,7 @@ DECLARE_int32(rocksdb_level0_file_num_compaction_trigger);
 DECLARE_bool(rocksdb_disable_compactions);
 DECLARE_bool(TEST_do_not_start_election_test_only);
 DECLARE_int32(TEST_apply_tablet_split_inject_delay_ms);
+DECLARE_int32(TEST_find_target_key_step_delay_ms);
 DECLARE_int32(heartbeat_interval_ms);
 DECLARE_int32(leader_lease_duration_ms);
 DECLARE_int32(raft_heartbeat_interval_ms);
@@ -3193,6 +3195,69 @@ TEST_P(TabletNSplitSingleServerITest, GetSplitKeys) {
         resp.split_partition_keys(narrow_cast<int>(i)));
     EXPECT_EQ(decoded_partition_key_hash, expected_split_key_hash);
   }
+}
+
+// The master gives up on GetSplitKey after its RPC timeout and retries; a search that keeps running
+// past that holds a worker thread, and the retries pile up (#39028).
+TEST_P(TabletNSplitSingleServerITest, GetSplitKeyStopsAtClientDeadline) {
+  CreateSingleTablet();
+  ASSERT_OK(WriteRowsAndGetMiddleHashCode(kDefaultNumRows));
+  const auto source_tablet_id =
+      ASSERT_RESULT(GetSingleTestTabletInfo(ASSERT_RESULT(catalog_manager())))->id();
+  auto tablet_peer = ASSERT_RESULT(GetSingleTabletLeaderPeer());
+  auto tablet = ASSERT_RESULT(tablet_peer->shared_tablet());
+  ASSERT_OK(tablet->Flush(tablet::FlushMode::kSync, rocksdb::FlushReason::kTestOnly));
+
+  // Count the search's steps from the extra time a short per-step delay adds. Without a deadline
+  // check the slow search below runs for steps * kStepDelay, which must clearly exceed the time
+  // the test allows the tserver to stop in, or the test could pass without the check.
+  constexpr std::chrono::milliseconds kProbeStepDelay = 100ms;
+  constexpr std::chrono::milliseconds kStepDelay = 2s;
+  constexpr std::chrono::milliseconds kClientTimeout = 500ms;
+  const MonoDelta stop_bound = kStepDelay + 2s * kTimeMultiplier;
+  auto se = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_find_target_key_step_delay_ms) = 0;
+  });
+  auto time_search = [&tablet, this]() -> Result<CoarseDuration> {
+    const auto start = CoarseMonoClock::Now();
+    RETURN_NOT_OK(tablet->GetSplitKeys(cluster_->GetSplitFactor()));
+    return CoarseMonoClock::Now() - start;
+  };
+  const auto undelayed = ASSERT_RESULT(time_search());
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_find_target_key_step_delay_ms) =
+      narrow_cast<int32_t>(kProbeStepDelay.count());
+  const auto delayed = ASSERT_RESULT(time_search());
+  const auto steps = (delayed - undelayed) / kProbeStepDelay;
+  LOG(INFO) << "Split-key search took about " << steps << " steps";
+  ASSERT_GT(MonoDelta(steps * kStepDelay), MonoDelta(kClientTimeout) + stop_bound)
+      << "The search takes too few steps to tell a stopped search from a finished one";
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_find_target_key_step_delay_ms) =
+      narrow_cast<int32_t>(kStepDelay.count());
+  const auto resp = SendTServerRpcSyncGetSplitKey(source_tablet_id, kClientTimeout);
+  ASSERT_NOK(resp);
+  ASSERT_TRUE(resp.status().IsTimedOut()) << resp.status();
+
+  auto get_split_key_running = [this]() -> Result<bool> {
+    rpc::DumpRunningRpcsRequestPB req;
+    rpc::DumpRunningRpcsResponsePB dump;
+    RETURN_NOT_OK(cluster_->mini_tablet_server(0)->server()->messenger()->DumpRunningRpcs(
+        req, &dump));
+    for (const auto& connection : dump.inbound_connections()) {
+      for (const auto& call : connection.calls_in_flight()) {
+        if (call.header().remote_method().method_name() == "GetSplitKey") {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  // The first step's sleep outlasts the client timeout, so the call must still be running here;
+  // otherwise the wait below could pass without ever having seen it.
+  ASSERT_TRUE(ASSERT_RESULT(get_split_key_running()));
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> { return !VERIFY_RESULT(get_split_key_running()); },
+      stop_bound, "GetSplitKey stopped on the tserver after its client deadline"));
 }
 
 TEST_F(TabletSplitSingleServerITest, SplitKeyNotSupportedForTTLTablets) {
