@@ -822,6 +822,14 @@ class TSLocalLockManager::Impl {
     object_lock_manager_.UpdateStatusTablet(txn_id, status_tablet);
   }
 
+  std::vector<TransactionId> TransactionsWithoutSharedLocks() {
+    return object_lock_manager_.TransactionsWithoutSharedLocks();
+  }
+
+  bool CheckTransactionsKnown(std::span<const TransactionId> txn_ids) {
+    return object_lock_manager_.CheckTransactionsKnown(txn_ids);
+  }
+
   void TEST_ConsumePendingSharedLockRequests() {
     object_lock_manager_.ConsumePendingSharedLockRequests();
   }
@@ -875,6 +883,14 @@ Result<docdb::TxnBlockedTableLockRequests> TSLocalLockManager::ReleaseObjectLock
   auto ret = impl_->ReleaseObjectLocks(req, deadline);
   DVLOG_WITH_FUNC(3) << "Dumping after release : " << impl_->DumpLocksToHtml();
   return ret;
+}
+
+Result<docdb::TxnBlockedTableLockRequests> TSLocalLockManager::ReleaseObjectLocks(
+    TransactionId txn_id) {
+  ReleaseObjectLockRequestPB request;
+  auto s = txn_id.AsSlice();
+  request.set_txn_id(s.data(), s.size());
+  return ReleaseObjectLocks(request, CoarseTimePoint::max());
 }
 
 void TSLocalLockManager::WaitForLockersAsync(
@@ -933,6 +949,14 @@ void TSLocalLockManager::PopulateObjectLocks(
 
 void TSLocalLockManager::UpdateStatusTablet(TransactionId txn_id, const TabletId& tablet_id) {
   impl_->UpdateStatusTablet(txn_id, tablet_id);
+}
+
+std::vector<TransactionId> TSLocalLockManager::TransactionsWithoutSharedLocks() {
+  return impl_->TransactionsWithoutSharedLocks();
+}
+
+bool TSLocalLockManager::CheckTransactionsKnown(std::span<const TransactionId> txn_ids) {
+  return impl_->CheckTransactionsKnown(txn_ids);
 }
 
 size_t TSLocalLockManager::TEST_WaitingLocksSize() {

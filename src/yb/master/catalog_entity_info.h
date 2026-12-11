@@ -73,6 +73,7 @@ class RetryingRpcTask;
 
 YB_STRONGLY_TYPED_BOOL(DeactivateOnly);
 YB_STRONGLY_TYPED_BOOL(SkipFreedTablets);
+YB_STRONGLY_TYPED_BOOL(ForceNewLease);
 
 // Per table structure for external cluster snapshot importing to this cluster.
 // Old IDs mean IDs on external/source cluster, new IDs - IDs on this cluster.
@@ -1299,7 +1300,8 @@ class ObjectLockInfo : public MetadataCowWrapper<PersistentObjectLockInfo> {
   virtual const std::string& id() const override { return ts_uuid_; }
 
   Result<std::variant<ObjectLockInfo::WriteLock, SysObjectLockEntryPB::LeaseInfoPB>>
-  RefreshYsqlOperationLease(const RefreshYsqlLeaseRequestPB& req, MonoDelta lease_ttl)
+  RefreshYsqlOperationLease(
+      const RefreshYsqlLeaseRequestPB& req, MonoDelta lease_ttl, ForceNewLease force_new_lease)
       EXCLUDES(mutex_);
 
   virtual void Load(const SysObjectLockEntryPB& metadata) override;
