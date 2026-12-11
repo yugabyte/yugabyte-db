@@ -78,55 +78,20 @@ var editArchitectureReleaseCmd = &cobra.Command{
 			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 
-		releaseExistingArch := requestedRelease.GetArtifacts()
-		var requestedArchitecture ybaclient.Artifact
-		requestedArchitectureIndex := -1
-
-		for i, v := range releaseExistingArch {
-			if strings.Compare(v.GetPlatform(), "LINUX") == 0 &&
-				strings.Compare(v.GetArchitecture(), strings.ToLower(architecture)) == 0 {
-				requestedArchitecture = v
-				requestedArchitectureIndex = i
-				break
-			} else if strings.Compare(v.GetPlatform(), "KUBERNETES") == 0 {
-				requestedArchitecture = v
-				requestedArchitectureIndex = i
-				break
-			}
-		}
-
-		if requestedArchitectureIndex == -1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No architecture: %s of platform: %s found for version: %s\n",
-						architecture, platform, version),
-					formatter.RedColor,
-				))
-		}
-
 		sha256, err := cmd.Flags().GetString("sha256")
 		if err != nil {
 			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 
-		if !util.IsEmptyString(sha256) {
-			logrus.Debug("Updating SHA256\n")
-			requestedArchitecture.SetSha256(sha256)
-			releaseExistingArch[requestedArchitectureIndex] = requestedArchitecture
-		}
-
-		req := ybaclient.UpdateRelease{
-			State:        requestedRelease.GetState(),
-			ReleaseTag:   requestedRelease.GetReleaseTag(),
-			ReleaseDate:  requestedRelease.GetReleaseDateMsecs() / 1000,
-			ReleaseNotes: requestedRelease.GetReleaseNotes(),
-			Artifacts:    releaseExistingArch,
-		}
-
-		rUpdate, response, err := authAPI.UpdateNewRelease(
-			requestedRelease.GetReleaseUuid()).Release(req).Execute()
+		req, err := releaseutil.EditArchitectureRequest(
+			requestedRelease, platform, strings.ToLower(architecture), sha256)
 		if err != nil {
-			util.FatalHTTPError(response, err, "Release Architecture", "Edit - Update Release")
+			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		}
+
+		rUpdate, err := authAPI.UpdateNewReleaseRest(requestedRelease.GetReleaseUuid(), req)
+		if err != nil {
+			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 
 		if !rUpdate.GetSuccess() {
