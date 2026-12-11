@@ -10,7 +10,6 @@ import static play.libs.Json.toJson;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
@@ -294,16 +293,15 @@ public class YsqlQueryExecutor {
                   authEnabled,
                   cpEnabled,
                   logCmdOutput)
-              .processErrors("Ysql Query Execution Error");
+              .processErrors("Ysql Query Execution Error", logCmdOutput);
     } catch (RuntimeException e) {
       response.put("error", ShellResponse.cleanedUpErrorMessage(e.getMessage()));
       return response;
     }
     try {
-      ObjectMapper objectMapper = new ObjectMapper();
       if (queryType.equals("SELECT")) {
         JsonNode jsonNode =
-            objectMapper.readTree(CommonUtils.extractJsonisedSqlResponse(shellResponse));
+            Util.OBJECT_MAPPER.readTree(CommonUtils.extractJsonisedSqlResponse(shellResponse));
         response.set("result", jsonNode);
       } else {
         response.put("queryType", queryType);
@@ -311,7 +309,15 @@ public class YsqlQueryExecutor {
       }
 
     } catch (Exception e) {
-      LOG.error(e.getMessage(), e);
+      if (logCmdOutput) {
+        LOG.error(e.getMessage(), e);
+      } else {
+        // The parser's message can quote the response.
+        LOG.error(
+            "Failed to parse the response of a query on node {}: {}",
+            node.getNodeName(),
+            e.getClass().getSimpleName());
+      }
       response.put("error", "Failed to parse response: " + e.getMessage());
     }
     return response;
@@ -382,7 +388,7 @@ public class YsqlQueryExecutor {
           nodeUniverseManager
               .runYsqlBatchCommands(
                   node, universe, dbName, queries, timeoutSec, authEnabled, cpEnabled, logCmdOutput)
-              .processErrors("YSQL query batch execution error");
+              .processErrors("YSQL query batch execution error", logCmdOutput);
       response.put("result", shellResponse.message);
     } catch (RuntimeException e) {
       response.put("error", ShellResponse.cleanedUpErrorMessage(e.getMessage()));
@@ -706,9 +712,9 @@ public class YsqlQueryExecutor {
       }
     }
     if (response != null && response.has("result")) {
-      ObjectMapper mapper = new ObjectMapper();
       try {
-        return mapper.treeToValue(response.get("result").get(0), ConsistencyInfoResp.class);
+        return Util.OBJECT_MAPPER.treeToValue(
+            response.get("result").get(0), ConsistencyInfoResp.class);
       } catch (JsonProcessingException e) {
         LOG.warn("Error parsing consistency info response: " + e.getMessage());
       }

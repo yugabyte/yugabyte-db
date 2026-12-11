@@ -2,7 +2,8 @@
 
 These apply to changes under `managed/` in addition to the repo-root [REVIEW.md](../REVIEW.md).
 Skip this file for backport PRs. For v2 API changes, also check the contract rules in
-[AGENTS.md](AGENTS.md#contract-rules).
+[AGENTS.md](AGENTS.md#contract-rules). For changes under `yba-cli/`, also check
+[yba-cli/REVIEW.md](yba-cli/REVIEW.md).
 
 YBA orchestrates long-lived universes and upgrades in place, keeping its own database. Most YBA
 bugs that reach customers are not wrong lines in the diff. They come from a change that holds on
@@ -90,8 +91,10 @@ and leaves out nulls, which decides how each kind of change fails:
 - **Constructors and polymorphism:** a class without a no-arg constructor, or one built through
   `@JsonCreator`, must accept old JSON that lacks the new arguments. A removed or renamed
   `@JsonSubTypes` name breaks every stored object of that type.
-- **Mapper:** read stored JSON with `Json.mapper()` or the injected mapper. A new `ObjectMapper()`
-  fails on unknown properties by default, so it throws on old data the shared mapper accepts.
+- **Mapper:** read stored JSON with `Json.mapper()` or the injected mapper. A plain
+  `new ObjectMapper()`, including `Util.OBJECT_MAPPER`, fails on unknown properties, so it throws
+  on old data the shared mapper accepts. Don't build a mapper per call on hot paths, and never
+  configure a shared one.
 
 Test a POJO change by reading JSON an older build wrote: a fixture in the test or a migration test,
 not a round trip through the new class.

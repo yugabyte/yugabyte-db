@@ -17,6 +17,7 @@
 #include "yb/common/colocated_util.h"
 
 #include "yb/consensus/log.h"
+#include "yb/consensus/raft_consensus.h"
 
 #include "yb/docdb/consensus_frontier.h"
 
@@ -475,6 +476,27 @@ Status DirectRead(
   return Status::OK();
 }
 
+// Returns the tserver read request of a point read on table_id by the query.
+Result<tserver::ReadRequestPB> CaptureRead(
+    PGConn& conn, const TableId& table_id, const std::string& query) {
+  tserver::ReadRequestPB captured;
+  {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_sync_points) = true;
+    SyncPointScope sync_point;
+    sync_point->SetCallBack("TabletServiceImpl::Read", [&captured, &table_id](void* arg) {
+      auto& req = *static_cast<tserver::ReadRequestMsg*>(arg);
+      if (!req.pgsql_batch().empty() && req.pgsql_batch().front().table_id() == table_id) {
+        req.ToGoogleProtobuf(&captured);
+      }
+    });
+    sync_point->EnableProcessing();
+    RETURN_NOT_OK(conn.Fetch(query));
+  }
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_sync_points) = false;
+  SCHECK_EQ(captured.pgsql_batch_size(), 1, IllegalState, captured.ShortDebugString());
+  return captured;
+}
+
 void SetReadKey(tserver::ReadRequestMsg& req, Slice key) {
   auto& batch = req.mutable_pgsql_batch()->front();
   batch.mutable_ybctid_column_value()->mutable_value()->ref_binary_value(key);
@@ -496,21 +518,7 @@ TEST_F(PgSingleTServerTest, DirectReadBenchmark) {
   ASSERT_OK(cluster_->FlushTablets());
   auto table_id = ASSERT_RESULT(GetTableIDFromTableName("kv"));
 
-  tserver::ReadRequestPB captured;
-  {
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_sync_points) = true;
-    SyncPointScope sync_point;
-    sync_point->SetCallBack("TabletServiceImpl::Read", [&captured, &table_id](void* arg) {
-      auto& req = *static_cast<tserver::ReadRequestMsg*>(arg);
-      if (!req.pgsql_batch().empty() && req.pgsql_batch().front().table_id() == table_id) {
-        req.ToGoogleProtobuf(&captured);
-      }
-    });
-    sync_point->EnableProcessing();
-    ASSERT_OK(conn.Fetch("SELECT v FROM kv WHERE k = 1"));
-  }
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_sync_points) = false;
-  ASSERT_EQ(captured.pgsql_batch_size(), 1) << captured.ShortDebugString();
+  auto captured = ASSERT_RESULT(CaptureRead(conn, table_id, "SELECT v FROM kv WHERE k = 1"));
   // The benchmark threads replace the key in the ybctid batch argument.
   ASSERT_EQ(captured.pgsql_batch(0).batch_arguments_size(), 1) << captured.ShortDebugString();
   ASSERT_TRUE(captured.pgsql_batch(0).has_ybctid_column_value()) << captured.ShortDebugString();
@@ -605,6 +613,40 @@ TEST_F(PgSingleTServerTest, DirectReadBenchmark) {
             << " retention_calls/s=" << retention_calls.load() / duration.ToSeconds()
             << " failed=" << failed_reads.load();
   ASSERT_EQ(failed_reads.load(), 0);
+}
+
+// A read returns the tablet's committed Raft config only to a client whose config is older.
+TEST_F(PgSingleTServerTest, ReadReturnsConsensusInfoToStaleClient) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE kv (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO kv VALUES (1, 1)"));
+  auto table_id = ASSERT_RESULT(GetTableIDFromTableName("kv"));
+  auto captured = ASSERT_RESULT(CaptureRead(conn, table_id, "SELECT v FROM kv WHERE k = 1"));
+  auto peer = ASSERT_RESULT(cluster_->mini_tablet_server(0)->server()->tablet_manager()
+      ->GetServingTablet(captured.tablet_id()));
+  const auto config_index =
+      ASSERT_RESULT(peer->GetRaftConsensus())->CommittedConfig().committed_op_index();
+  LOG(INFO) << "Client config index: " << captured.raft_config_opid_index()
+            << ", committed: " << config_index;
+
+  auto proxy = cluster_->GetTServerProxy<tserver::TabletServerServiceProxy>(0);
+  for (auto stale : {false, true}) {
+    auto req = captured;
+    req.set_raft_config_opid_index(config_index - stale);
+    tserver::ReadResponsePB resp;
+    rpc::RpcController controller;
+    controller.set_timeout(10s);
+    ASSERT_OK(proxy.Read(req, &resp, &controller));
+    ASSERT_FALSE(resp.has_error()) << resp.ShortDebugString();
+    if (!stale) {
+      ASSERT_FALSE(resp.has_tablet_consensus_info()) << resp.ShortDebugString();
+      continue;
+    }
+    const auto& info = resp.tablet_consensus_info();
+    ASSERT_EQ(info.tablet_id(), captured.tablet_id());
+    ASSERT_EQ(info.consensus_state().config().committed_op_index(), config_index);
+    ASSERT_EQ(info.consensus_state().config().peers_size(), 1) << info.ShortDebugString();
+  }
 }
 
 namespace {
