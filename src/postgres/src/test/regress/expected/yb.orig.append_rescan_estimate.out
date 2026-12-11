@@ -7,11 +7,11 @@ set client_min_messages to 'warning';
 -- side is an Append over the partitions of a table and the join clauses
 -- equate every partition key column with a value of the outer row, run-time
 -- pruning leaves at most one partition for each rescan, and the Append is
--- costed as one partition (#35742).  A batched nested loop rescans its inner
--- side for each batch of outer rows.  Pruning then leaves the partitions that
--- the keys of the batch select, and the Append is costed as each partition by
--- the probability that a key of the batch selects it (#34914).  For the
--- Append under the nested loop of each query, this test compares
+-- costed as one partition.  A batched nested loop rescans its inner side for
+-- each batch of outer rows.  Pruning then leaves the partitions that the keys
+-- of the batch select, and the Append is costed as each partition by the
+-- probability that a key of the batch selects it (#35742).  For the Append
+-- under the nested loop of each query, this test compares
 --   the Append's cost, less its own cost for each row, with the cost of the
 --     subplans that ran for each rescan, each at its own estimate;
 --   the Append's estimated rows with its actual rows for each rescan.
