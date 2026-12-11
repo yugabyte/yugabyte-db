@@ -270,7 +270,8 @@ class MasterHeartbeatServiceImpl : public MasterServiceBase, public MasterHeartb
   bool ReplicaMapDiffersFromConsensusState(
       const TabletInfoPtr& tablet, const ConsensusStatePB& cstate);
 
-  void ProcessTabletMetadata(
+  // Returns false if the master does not know the tablet or has no replica of it on ts_uuid yet.
+  bool ProcessTabletMetadata(
       const std::string& ts_uuid,
       const TabletInfoPtr& tablet,
       const TabletDriveStorageMetadataPB& storage_metadata);
@@ -280,7 +281,7 @@ class MasterHeartbeatServiceImpl : public MasterServiceBase, public MasterHeartb
       const TabletInfoPtr& tablet,
       const TabletLeaderMetricsPB& leader_info);
 
-  void ProcessTabletReplicaFullCompactionStatus(
+  bool ProcessTabletReplicaFullCompactionStatus(
       const TabletServerId& ts_uuid, const TabletInfoPtr& tablet,
       const FullCompactionStatusPB& full_compaction_status);
 
@@ -603,11 +604,16 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
         const auto compaction_tablets = all_tablets.subspan(
             num_reported_tablets + req->storage_metadata_size() + req->leader_info_size());
         DCHECK_EQ(std::ssize(compaction_tablets), req->full_compaction_statuses_size());
+        // Replica entries come from tablet reports, which are chunked; metadata for a tablet not
+        // yet reported finds none and the tserver resends it.
+        bool processed = true;
         for (int i = 0; i < req->storage_metadata_size(); ++i) {
           const auto& metadata = req->storage_metadata(i);
           const auto& tablet = metadata_tablets[i];
           DCHECK(!tablet || tablet->id() == metadata.tablet_id());
-          ProcessTabletMetadata(ts_desc->id(), tablet, metadata);
+          if (!ProcessTabletMetadata(ts_desc->id(), tablet, metadata)) {
+            resp->add_tablet_metadata_not_applied(metadata.tablet_id());
+          }
         }
         for (int i = 0; i < req->leader_info_size(); ++i) {
           const auto& info = req->leader_info(i);
@@ -624,10 +630,15 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
             const auto& full_compaction_status = req->full_compaction_statuses(i);
             const auto& tablet = compaction_tablets[i];
             DCHECK(!tablet || tablet->id() == full_compaction_status.tablet_id());
-            ProcessTabletReplicaFullCompactionStatus(
-                ts_desc->permanent_uuid(), tablet, full_compaction_status);
+            if (!ProcessTabletReplicaFullCompactionStatus(
+                    ts_desc->permanent_uuid(), tablet, full_compaction_status)) {
+              resp->add_tablet_metadata_not_applied(full_compaction_status.tablet_id());
+            }
           }
+        } else if (!req->full_compaction_statuses().empty()) {
+          processed = false;
         }
+        resp->set_tablet_metadata_processed(processed);
       }
     }
 
@@ -1531,6 +1542,7 @@ void MasterHeartbeatServiceImpl::UpdateTabletReplicasAfterConfigChange(
     auto replica = CreateNewReplicaForLocalMemory(ts_desc, &consensus_state, report, replica_state);
     if (existing_replica) {
       replica.UpdateDriveInfo(existing_replica->drive_info);
+      replica.full_compaction_status = existing_replica->full_compaction_status;
       // Lease state is kept only for the leader.
       if (replica.role == PeerRole::LEADER) {
         replica.UpdateLeaderLeaseInfo(existing_replica->leader_lease_info);
@@ -1624,14 +1636,14 @@ bool IsHtLeaseExpiredForTooLong(MicrosTime now, MicrosTime ht_lease_exp) {
       FLAGS_maximum_tablet_leader_lease_expired_secs;
 }
 
-void MasterHeartbeatServiceImpl::ProcessTabletMetadata(
+bool MasterHeartbeatServiceImpl::ProcessTabletMetadata(
     const std::string& ts_uuid,
     const TabletInfoPtr& tablet,
     const TabletDriveStorageMetadataPB& storage_metadata) {
   const string& tablet_id = storage_metadata.tablet_id();
   if (!tablet) {
     VLOG(1) << Format("Tablet $0 not found", tablet_id);
-    return;
+    return false;
   }
   auto drive_info = TabletReplicaDriveInfo {
     .sst_files_size = storage_metadata.sst_file_size(),
@@ -1642,7 +1654,7 @@ void MasterHeartbeatServiceImpl::ProcessTabletMetadata(
     .vector_index_size = storage_metadata.vector_index_size(),
     .has_active_vector_index_backfill = storage_metadata.has_active_vector_index_backfill(),
   };
-  tablet->UpdateReplicaInfo(ts_uuid, drive_info);
+  return tablet->UpdateReplicaInfo(ts_uuid, drive_info);
 }
 
 void MasterHeartbeatServiceImpl::ProcessLeaderInfo(
@@ -1664,12 +1676,12 @@ void MasterHeartbeatServiceImpl::ProcessLeaderInfo(
               master_->clock()->Now().GetPhysicalValueMicros(), ht_lease_exp));
 }
 
-void MasterHeartbeatServiceImpl::ProcessTabletReplicaFullCompactionStatus(
+bool MasterHeartbeatServiceImpl::ProcessTabletReplicaFullCompactionStatus(
     const TabletServerId& ts_uuid, const TabletInfoPtr& tablet,
     const FullCompactionStatusPB& full_compaction_status) {
   if (!full_compaction_status.has_tablet_id()) {
     VLOG(1) << "Tablet id not found";
-    return;
+    return true;
   }
 
   const TabletId& tablet_id = full_compaction_status.tablet_id();
@@ -1677,21 +1689,22 @@ void MasterHeartbeatServiceImpl::ProcessTabletReplicaFullCompactionStatus(
   if (!full_compaction_status.has_full_compaction_state()) {
     LOG(WARNING) << Format(
         "Full compaction status not reported for tablet $0 on tserver $1", tablet_id, ts_uuid);
-    return;
+    return true;
   }
 
   if (!full_compaction_status.has_last_full_compaction_time()) {
     LOG(WARNING) << Format(
         "Last full compaction time not reported for tablet $0 on tserver $1", tablet_id, ts_uuid);
-    return;
+    return true;
   }
 
+  // The replica entry may not exist yet (chunked tablet report); the tserver resends on false.
   if (!tablet) {
     LOG_WITH_FUNC(WARNING) << Format("Tablet $0 not found", tablet_id);
-    return;
+    return false;
   }
 
-  tablet->UpdateReplicaFullCompactionStatus(
+  return tablet->UpdateReplicaFullCompactionStatus(
       ts_uuid, FullCompactionStatus{
                    full_compaction_status.full_compaction_state(),
                    HybridTime(full_compaction_status.last_full_compaction_time())});

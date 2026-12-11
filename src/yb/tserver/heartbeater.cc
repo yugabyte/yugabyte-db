@@ -88,6 +88,7 @@ DEFINE_test_flag(bool, tserver_disable_catalog_refresh_on_heartbeat, false,
 
 DECLARE_bool(enable_db_history_retention_pins);
 DECLARE_bool(skip_fields_moved_to_xcluster_guarded_info);
+DECLARE_bool(TEST_running_test);
 
 using yb::master::GetLeaderMasterRpc;
 using yb::rpc::RpcController;
@@ -108,6 +109,15 @@ class HeartbeatPoller : public MasterLeaderPollerInterface {
   void ResetProxy() override;
   std::string name() override;
   const std::string& LogPrefix() const override;
+
+  std::optional<bool> TEST_last_tablet_metadata_processed() const {
+    auto value = TEST_last_tablet_metadata_processed_.load(std::memory_order_acquire);
+    return value < 0 ? std::nullopt : std::optional(value > 0);
+  }
+
+  size_t TEST_num_tablet_metadata_unprocessed() const {
+    return TEST_num_tablet_metadata_unprocessed_.load(std::memory_order_acquire);
+  }
 
  private:
   Status DoPoll();
@@ -130,6 +140,10 @@ class HeartbeatPoller : public MasterLeaderPollerInterface {
   // This field has value of the sequence number of the first heartbeat in this scenario.
   std::optional<int32> full_report_seq_no_;
 
+  // -1 until the first successful response.
+  std::atomic<int8_t> TEST_last_tablet_metadata_processed_{-1};
+  std::atomic<size_t> TEST_num_tablet_metadata_unprocessed_{0};
+
   std::vector<std::unique_ptr<HeartbeatDataProvider>> data_providers_;
 };
 
@@ -151,6 +165,14 @@ class Heartbeater::Impl {
   }
 
   HostPort get_master_leader_hostport() { return finder_.get_master_leader_hostport(); }
+
+  std::optional<bool> TEST_last_tablet_metadata_processed() const {
+    return poller_->TEST_last_tablet_metadata_processed();
+  }
+
+  size_t TEST_num_tablet_metadata_unprocessed() const {
+    return poller_->TEST_num_tablet_metadata_unprocessed();
+  }
 
  private:
   const std::string& LogPrefix() const { return server_.LogPrefix(); }
@@ -189,6 +211,14 @@ void Heartbeater::set_master_addresses(server::MasterAddressesPtr master_address
 
 HostPort Heartbeater::get_master_leader_hostport() {
   return impl_->get_master_leader_hostport();
+}
+
+std::optional<bool> Heartbeater::TEST_last_tablet_metadata_processed() const {
+  return impl_->TEST_last_tablet_metadata_processed();
+}
+
+size_t Heartbeater::TEST_num_tablet_metadata_unprocessed() const {
+  return impl_->TEST_num_tablet_metadata_unprocessed();
 }
 
 
@@ -517,6 +547,15 @@ Status HeartbeatPoller::TryHeartbeat() {
     // the last heartbeat response. This invalidates resp so we should use last_hb_response_ instead
     // below (hence using the nested scope for resp until here).
     last_hb_response_.Swap(&resp);
+    if (PREDICT_FALSE(FLAGS_TEST_running_test)) {
+      const bool all_confirmed = last_hb_response_.tablet_metadata_processed() &&
+                                 last_hb_response_.tablet_metadata_not_applied().empty();
+      TEST_last_tablet_metadata_processed_.store(
+          all_confirmed ? 1 : 0, std::memory_order_release);
+      if (!all_confirmed) {
+        TEST_num_tablet_metadata_unprocessed_.fetch_add(1, std::memory_order_release);
+      }
+    }
     heartbeat_rtt_ = end_time.GetDeltaSince(start_time);
     server_.SetMasterHeartbeatInfo({
         .uuid = last_hb_response_.master_instance().permanent_uuid(),
@@ -524,6 +563,10 @@ Status HeartbeatPoller::TryHeartbeat() {
         .time = end_time,
         .rtt = heartbeat_rtt_,
         .last_failure = Status::OK()});
+  }
+
+  for (auto& data_provider : data_providers_) {
+    data_provider->OnHeartbeatResponse(last_hb_response_);
   }
 
   // The master rejects ysql lease requests from a tablet server until it registers.
