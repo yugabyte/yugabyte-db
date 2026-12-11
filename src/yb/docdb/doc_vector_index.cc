@@ -105,6 +105,9 @@ DEFINE_test_flag(bool, vector_index_skip_reverse_mapping_write, false,
 DEFINE_test_flag(bool, vector_index_duplicate_inserted_vectors, false,
     "Insert every vector into vector indexes twice, into different chunks.");
 
+DEFINE_test_flag(bool, vector_index_insert_ineligible_vectors, false,
+    "Insert ineligible vectors into vector indexes.");
+
 // An AutoFlag because chunks store normalized vectors in place of the row vectors, which the vector
 // index check of an older binary reports as mismatches. Hidden because turning it off brings back
 // the NaN distances of #37160 for the vectors inserted after that.
@@ -115,7 +118,6 @@ TAG_FLAG(vector_index_normalize_cosine_vectors, hidden);
 
 DECLARE_bool(vector_index_dump_stats);
 DECLARE_bool(vector_index_skip_filter_check);
-DECLARE_bool(TEST_vector_index_insert_ineligible_vectors);
 
 namespace yb::docdb {
 
@@ -357,28 +359,39 @@ Result<bool> IsPayloadWithinKeyBounds(const KeyBounds& key_bounds, Slice payload
   return key_bounds.IsWithinBounds(VERIFY_RESULT(dockv::DocVectorIndexPayloadYbctid(payload)));
 }
 
-class VectorMergeFilter : public vector_index::VectorLSMMergeFilter {
+template<vector_index::IndexableVectorType Vector>
+class VectorMergeFilter : public vector_index::VectorLSMMergeFilter<Vector> {
  public:
   // reverse_mapping_reader is null when the index has no reverse mapping, see
   // DocVectorIndex::HasReverseMapping.
   VectorMergeFilter(
       const std::string& log_prefix, const KeyBounds& key_bounds,
-      DocVectorIndexReverseMappingReaderPtr reverse_mapping_reader)
+      DocVectorIndexReverseMappingReaderPtr reverse_mapping_reader, bool discard_zero_vectors)
       : log_prefix_(log_prefix), key_bounds_(key_bounds),
-        reverse_mapping_reader_(std::move(reverse_mapping_reader)) {
+        reverse_mapping_reader_(std::move(reverse_mapping_reader)),
+        discard_zero_vectors_(discard_zero_vectors) {
   }
 
   const std::string& LogPrefix() const {
     return log_prefix_;
   }
 
-  rocksdb::FilterDecision Filter(vector_index::VectorId vector_id, Slice payload) override {
+  rocksdb::FilterDecision Filter(
+      const vector_index::VectorIndexIteratorEntry<Vector>& entry) override {
+    // A cosine index built before GH#37194 could get zero vectors, see
+    // DocVectorIndexImpl::DiscardsZeroVectors. The compaction log line does not count them, as it
+    // reports only what VectorLSM itself drops.
+    if (discard_zero_vectors_ && vector_index::IsZeroVector(entry.vector)) {
+      VLOG_WITH_PREFIX(4) << "Filtering zero vector " << entry.vector_id;
+      return rocksdb::FilterDecision::kDiscard;
+    }
+
     if (FLAGS_vector_index_skip_filter_check) {
       return rocksdb::FilterDecision::kKeep;
     }
 
-    auto decision = DoFilter(vector_id, payload);
-    VLOG_WITH_PREFIX(4) << "Filtering " << vector_id << " => " << decision;
+    auto decision = DoFilter(entry.vector_id, entry.payload);
+    VLOG_WITH_PREFIX(4) << "Filtering " << entry.vector_id << " => " << decision;
     return decision;
   }
 
@@ -421,6 +434,7 @@ class VectorMergeFilter : public vector_index::VectorLSMMergeFilter {
   const std::string& log_prefix_;
   const KeyBounds& key_bounds_;
   DocVectorIndexReverseMappingReaderPtr reverse_mapping_reader_;
+  const bool discard_zero_vectors_;
 };
 
 template<vector_index::IndexableVectorType Vector,
@@ -514,8 +528,8 @@ class DocVectorIndexImpl : public DocVectorIndex {
         reader =
             VERIFY_RESULT(context_->CreateReverseMappingReader(ReadHybridTime::Max(), nullptr));
       }
-      return std::make_unique<VectorMergeFilter>(
-          lsm_.LogPrefix(), context_->key_bounds(), std::move(reader));
+      return std::make_unique<VectorMergeFilter<Vector>>(
+          lsm_.LogPrefix(), context_->key_bounds(), std::move(reader), DiscardsZeroVectors());
     };
 
     name_ = RemoveLogPrefixColon(log_prefix);
@@ -575,14 +589,13 @@ class DocVectorIndexImpl : public DocVectorIndex {
     typename LSM::InsertEntries lsm_entries;
     if (!FLAGS_TEST_vector_index_skip_insert) {
       lsm_entries.reserve(entries.size());
-      const bool skip_zero_vectors =
-          !ZeroVectorsEligible() && !FLAGS_TEST_vector_index_insert_ineligible_vectors;
+      const bool discard_zero_vectors = DiscardsZeroVectors();
       for (const auto& entry : entries) {
         auto lsm_entry = VERIFY_RESULT(ConvertEntry<Vector>(
             entry, StoresPayload(), options_.tenant_hash_group_and_range_components()));
         // Not SquaredLength(vector) != 0: it gives the same answer, but goes through all
         // coordinates, while IsZeroVector usually stops at the first one.
-        if (skip_zero_vectors && vector_index::IsZeroVector(lsm_entry.vector)) {
+        if (discard_zero_vectors && vector_index::IsZeroVector(lsm_entry.vector)) {
           continue;
         }
         lsm_entries.push_back(std::move(lsm_entry));
@@ -958,6 +971,11 @@ class DocVectorIndexImpl : public DocVectorIndex {
   // ahead of farther vectors. So zero vectors are not eligible for a cosine index, as in pgvector.
   bool ZeroVectorsEligible() const {
     return options_.dist_type() != PgVectorDistanceType::DIST_COSINE;
+  }
+
+  // Whether inserts and compactions discard zero vectors.
+  bool DiscardsZeroVectors() const {
+    return !ZeroVectorsEligible() && !FLAGS_TEST_vector_index_insert_ineligible_vectors;
   }
 
   const TableId table_id_;

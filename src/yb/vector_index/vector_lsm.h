@@ -98,14 +98,19 @@ template<IndexableVectorType Vector,
          ValidDistanceResultType DistanceResult>
 class VectorLSMMergeRegistry;
 
+template<IndexableVectorType Vector>
 class VectorLSMMergeFilter {
  public:
   virtual ~VectorLSMMergeFilter() = default;
 
-  // payload is attached to the vector, empty when the vector has no payload.
-  virtual storage::FilterDecision Filter(VectorId vector_id, Slice payload) = 0;
+  // Compaction calls the filter before it normalizes the vectors of older chunks, so the vector
+  // may not be normalized yet, see VectorLSMChunkPB::vectors_normalized. The payload is empty
+  // when the vector has none.
+  virtual storage::FilterDecision Filter(const VectorIndexIteratorEntry<Vector>& entry) = 0;
 };
-using VectorLSMMergeFilterPtr = std::unique_ptr<VectorLSMMergeFilter>;
+
+template<IndexableVectorType Vector>
+using VectorLSMMergeFilterPtr = std::unique_ptr<VectorLSMMergeFilter<Vector>>;
 
 // Whether vectors were normalized to unit length before they were stored, see
 // VectorLSMChunkPB::vectors_normalized.
@@ -118,7 +123,7 @@ template<IndexableVectorType Vector,
          ValidDistanceResultType DistanceResult>
 struct VectorLSMOptions {
   using VectorIndexTraits = vector_index::VectorIndexTraitsPtr<Vector, DistanceResult>;
-  using MergeFilterFactory = std::function<Result<VectorLSMMergeFilterPtr>()>;
+  using MergeFilterFactory = std::function<Result<VectorLSMMergeFilterPtr<Vector>>()>;
   using FrontiersFactory   = std::function<storage::UserFrontiersPtr()>;
   using FrontierDurabilityWaiter = std::function<void(const storage::UserFrontier&)>;
   using DeletionsCutoffProvider = std::function<Result<HybridTime>()>;
