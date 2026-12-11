@@ -558,6 +558,9 @@ extern void YbSetTxnUsesTempRel(void);
 extern void YBMarkTxnUsesTempRelAndSetTxnId();
 extern bool YbCurrentTxnUsesTempRel(void);
 extern void YbBeginInternalSubTransactionForReadCommittedStatement();
+extern bool YbUsesInternalStatementSavepoint(void);
+extern void YbReplaceInternalStatementSavepoint(bool push_new);
+extern bool YbHasUserSavepoint(void);
 
 /*
  * Determine if the transaction block contains a savepoint other than the

@@ -26,18 +26,18 @@ import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
 
 /**
- * Tests to validate how a query-layer transaction restart treats protocol portals that pgjdbc
- * leaves open in a pipeline. The other restart cases are in the regress tests in
+ * Tests to validate how a query-layer retry inside a transaction block treats protocol portals
+ * that pgjdbc leaves open in a pipeline. The other retry cases are in the regress tests in
  * TestPgRegressTransactionRestart. psql cannot create the named portals required by the tests in
  * this file.
  *
  * The statement under test calls a function that raises a retryable error on its first call only,
- * counted with a sequence, so it needs at most one transaction restart.
+ * counted with a sequence, so it needs at most one retry.
  */
 @RunWith(value = YBTestRunner.class)
 public class TestPgTransactionRestartCleanup extends BasePgSQLTest {
-  private static final String PORTAL_REFUSAL =
-      "a portal or cursor opened by an earlier statement would not survive the transaction restart";
+  private static final String SNAPSHOT_REFUSAL =
+      "an earlier statement of the transaction already used its snapshot";
 
   @Override
   protected Map<String, String> getTServerFlags() {
@@ -56,7 +56,7 @@ public class TestPgTransactionRestartCleanup extends BasePgSQLTest {
       stmt.execute("CREATE FUNCTION fail_first_call() RETURNS int LANGUAGE plpgsql STABLE AS $$ "
           + "BEGIN "
           + "IF nextval('first_call') = 1 THEN "
-          + "RAISE EXCEPTION 'injected kAborted' USING ERRCODE = 'YB001'; "
+          + "RAISE EXCEPTION 'injected kConflict' USING ERRCODE = 'YB003'; "
           + "END IF; "
           + "RETURN 1; END $$");
     }
@@ -70,9 +70,9 @@ public class TestPgTransactionRestartCleanup extends BasePgSQLTest {
   }
 
   /**
-   * Test to validate that a SELECT's portal still counts as open after it has been read to the end.
-   * Running such a portal again returns no rows rather than failing, so a later statement in the
-   * same pipeline that needs a transaction restart is refused.
+   * Test to validate that a SELECT read to the end earlier in the pipeline still counts as having
+   * used the transaction snapshot, so a later statement in the same pipeline whose retry would take
+   * a new snapshot is refused.
    */
   @Test
   @BypassConnMgr(reason = UNIQUE_PHYSICAL_CONNS_NEEDED)
@@ -87,10 +87,10 @@ public class TestPgTransactionRestartCleanup extends BasePgSQLTest {
       stmt.setFetchSize(10);
       try {
         stmt.execute("SELECT k FROM t; UPDATE t SET v = v + fail_first_call() WHERE k = 1");
-        fail("the UPDATE should fail instead of restarting the transaction");
+        fail("the UPDATE should fail instead of being retried");
       } catch (SQLException e) {
         assertTrue("unexpected error: " + e.getMessage(),
-            e.getMessage().contains(PORTAL_REFUSAL));
+            e.getMessage().contains(SNAPSHOT_REFUSAL));
       }
       conn.rollback();
 
@@ -102,10 +102,10 @@ public class TestPgTransactionRestartCleanup extends BasePgSQLTest {
   }
 
   /**
-   * Test to validate that a finished portal does not block a transaction restart.
+   * Test to validate that a finished portal does not block a retry.
    * JDBC sends BEGIN on the unnamed portal together with the first query, which runs on a named
-   * portal. When that query needs a transaction restart, the finished BEGIN portal is dropped, and
-   * COMMIT, which replaces the unnamed portal, succeeds.
+   * portal. When that query is retried, the finished BEGIN portal is unaffected, and COMMIT, which
+   * replaces the unnamed portal, succeeds.
    */
   @Test
   @BypassConnMgr(reason = UNIQUE_PHYSICAL_CONNS_NEEDED)
@@ -121,7 +121,7 @@ public class TestPgTransactionRestartCleanup extends BasePgSQLTest {
       }
       conn.commit();
 
-      // Called twice: the failure was retried by a transaction restart.
+      // Called twice: the failure was retried.
       assertOneRow(stmt, "SELECT currval('first_call')", 2L);
       conn.commit();
     }

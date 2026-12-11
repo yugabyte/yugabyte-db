@@ -4584,6 +4584,13 @@
   boot_val => 'true',
 },
 
+{ name => 'yb_enable_savepoint_based_txn_retry', type => 'bool', context => 'PGC_USERSET', group => 'COMPAT_OPTIONS_PREVIOUS',
+  short_desc => 'Retry a statement inside a transaction block only by rolling back to its internal savepoint, in every isolation level.',
+  long_desc => 'REPEATABLE READ and SERIALIZABLE blocks get the per-statement savepoint READ COMMITTED always had, and kDeadlock/kAborted errors inside any block are returned to the client instead of restarting the transaction. When disabled, such errors restart the transaction in place without aborting the PostgreSQL-side transaction, which can leak state of the failed attempt into the retry. Provided only as a fallback to the old behavior.',
+  variable => 'yb_enable_savepoint_based_txn_retry',
+  boot_val => 'true',
+},
+
 { name => 'yb_enable_sequence_pushdown', type => 'bool', context => 'PGC_USERSET', group => 'QUERY_TUNING_METHOD',
   short_desc => 'Allow nextval() to fetch the value range and advance the sequence value in a single operation.',
   variable => 'yb_enable_sequence_pushdown',

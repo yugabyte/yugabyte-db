@@ -101,6 +101,10 @@ bool IsInParallelModeNoOp() {
   return false;
 }
 
+bool HasUserSavepointNoOp() {
+  return false;
+}
+
 uint32_t GetInnermostSavepointSubTransactionIdNoOp() {
   return 0;
 }
@@ -201,6 +205,7 @@ Status PggateTest::Init(
   callbacks.HasProcessableAbortInterrupt =
       &HasProcessableAbortInterruptNoOp;
   callbacks.IsInParallelMode = &IsInParallelModeNoOp;
+  callbacks.HasUserSavepoint = &HasUserSavepointNoOp;
   callbacks.GetInnermostSavepointSubTransactionId = &GetInnermostSavepointSubTransactionIdNoOp;
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_pggate_tserver_shared_memory_uuid) =
