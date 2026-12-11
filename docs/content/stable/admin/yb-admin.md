@@ -850,7 +850,7 @@ yb-admin \
 * *master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
 * *table-id*: UUID of the table to hash. Obtain this from [list_tables](#list-tables).
 * *read-ht*: Hybrid timestamp at which to read, as a 64-bit integer. Defaults to the current time; pass `0` to keep the default when supplying later positional arguments. Use the same value on both clusters when comparing hashes. To compare an xCluster target with its source, take the database's `safe_time_epoch` from [get_xcluster_safe_time](#get-xcluster-safe-time) on the target and multiply it by 4096.
-* *start-key-hex*: Inclusive lower bound of the key range to hash, hex-encoded. Pass an empty string (`""`) for no lower bound. To take bounds from [list_tablets](#list-tablets), see the partition-key range example below.
+* *start-key-hex*: Inclusive lower bound of the key range to hash, hex-encoded. Pass an empty string (`""`) for no lower bound. To take bounds from [list_tablets](#list-tablets), see Example: Hash a partition-key range in this section.
 * *end-key-hex*: Exclusive upper bound of the key range, hex-encoded. Pass an empty string (`""`) for no upper bound.
 
 **Notes**
@@ -892,7 +892,7 @@ Total XOR hash: 1948762961
 
 **Example: Hash a partition-key range**
 
-Use this to bisect after a whole-table mismatch, or to split a full scan into non-overlapping ranges run in parallel. *start-key-hex* and *end-key-hex* are a tablet's partition key boundaries, hex-encoded, from [list_tablets](#list-tablets). For hash-partitioned tables, `list_tablets` prints each tablet's range as `hash_split: [0x..., 0x...]`; remove `0x` and add 1 to the inclusive end. For the last tablet, whose end is `0xFFFF`, pass an empty *end-key-hex* rather than overflowing it. The range is logical: each cluster resolves it against its own tablet boundaries.
+Use this to bisect after a whole-table mismatch, or to split a full scan into non-overlapping ranges run in parallel. *start-key-hex* and *end-key-hex* are a tablet's partition key boundaries, hex-encoded, from [list_tablets](#list-tablets). For range-partitioned tables, `list_tablets` prints a debug string that can't be converted into keys. Instead, query [yb_local_tablets](../../launch-and-manage/monitor-and-alert/tablet-metadata/) on a node that hosts the tablet, and pass `encode(partition_key_start, 'hex')` and `encode(partition_key_end, 'hex')` unchanged. Both values are already in the start-inclusive, end-exclusive form that `get_table_hash` expects. For hash-partitioned tables, `list_tablets` prints each tablet's range as `hash_split: [0x..., 0x...]`; remove `0x` and add 1 to the inclusive end. For the last tablet, whose end is `0xFFFF`, pass an empty *end-key-hex* rather than overflowing it. The range is logical: each cluster resolves it against its own tablet boundaries.
 
 ```sh
 ./bin/yb-admin \
