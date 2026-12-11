@@ -107,6 +107,13 @@ The following integration guides were contributed by members of the YugabyteDB c
     </a>
   </li>
 
+  <li>
+    <a href="tabularis/">
+      <img src="/images/develop/tools/tabularis/tabularis-icon.png">
+      Tabularis
+    </a>
+  </li>
+
 </ul>
 
 ## YugabyteDB prerequisites
