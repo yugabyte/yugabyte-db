@@ -1,0 +1,414 @@
+# Reviewed class of every leaf command of the bundled yba CLI, with and without preview.
+#   read:   yba_run_read can run it.
+#   write:  changes YBA state. No tool runs it until yba_run_write exists.
+#   denied: no tool runs it. The comment gives the reason.
+# A leaf with no entry here is denied, and TestEveryLeafHasAClass fails. Review every new entry.
+# A file flag of a read or write must also be in reviewedFileFlags in classes.go. A read runs
+# with no confirmation, so a read whose file flag would read a local file stays denied.
+# Excluded commands (auth, login, completion, ...) are in classes.go, not here.
+
+# Reads that stop after each page and prompt "List more entries". The server adds --force, which
+# only skips the prompt. A list that reads every page without a prompt does not go here.
+prompts_per_page:
+  - alert list
+  - alert policy list
+  - backup list
+  - backup restore list
+  - backup schedule list
+
+commands:
+  alert acknowledge: write
+  alert channel delete: write
+  alert channel describe: read
+  alert channel email create: write
+  alert channel email delete: write
+  alert channel email describe: read
+  alert channel email list: read
+  alert channel email update: write
+  alert channel list: read
+  alert channel pagerduty create: write
+  alert channel pagerduty delete: write
+  alert channel pagerduty describe: read
+  alert channel pagerduty list: read
+  alert channel pagerduty update: write
+  alert channel slack create: write
+  alert channel slack delete: write
+  alert channel slack describe: read
+  alert channel slack list: read
+  alert channel slack update: write
+  alert channel webhook create: write
+  alert channel webhook delete: write
+  alert channel webhook describe: read
+  alert channel webhook list: read
+  alert channel webhook update: write
+  alert control: write
+  alert count: read
+  alert describe: read
+  alert destination create: write
+  alert destination delete: write
+  alert destination describe: read
+  alert destination list: read
+  alert destination update: write
+  alert list: read
+  alert maintenance-window create: write
+  alert maintenance-window delete: write
+  alert maintenance-window describe: read
+  alert maintenance-window list: read
+  alert maintenance-window update: write
+  alert policy create: write
+  alert policy delete: write
+  alert policy describe: read
+  alert policy list: read
+  alert policy template list: read
+  alert policy test-alert: write
+  alert policy update: write
+  backup create: write
+  backup delete: write
+  backup describe: read
+  backup list: read
+  backup list-increments: read
+  backup pitr create: write
+  backup pitr delete: write
+  backup pitr edit: write
+  backup pitr list: read
+  backup pitr recover: write
+  backup restore create: write
+  backup restore describe: read
+  backup restore list: read
+  backup schedule create: write
+  backup schedule delete: write
+  backup schedule describe: read
+  backup schedule list: read
+  backup update: write
+  customer describe: read
+  customer list: read
+  ear aws create: write
+  ear aws delete: write
+  ear aws describe: read
+  ear aws list: read
+  ear aws refresh: write
+  ear aws update: write
+  ear azure create: write
+  ear azure delete: write
+  ear azure describe: read
+  ear azure list: read
+  ear azure refresh: write
+  ear azure update: write
+  ear ciphertrust create: write
+  ear ciphertrust delete: write
+  ear ciphertrust describe: read
+  ear ciphertrust list: read
+  ear ciphertrust refresh: write
+  ear ciphertrust update: write
+  ear delete: write
+  ear describe: read
+  ear gcp create: write
+  ear gcp delete: write
+  ear gcp describe: read
+  ear gcp list: read
+  ear gcp refresh: write
+  ear gcp update: write
+  ear hashicorp-vault create: write
+  ear hashicorp-vault delete: write
+  ear hashicorp-vault describe: read
+  ear hashicorp-vault list: read
+  ear hashicorp-vault refresh: write
+  ear hashicorp-vault update: write
+  ear list: read
+  ear oci create: write
+  ear oci delete: write
+  ear oci describe: read
+  ear oci list: read
+  ear oci refresh: write
+  ear oci update: write
+  ear refresh: write
+  eit custom-ca create: write
+  eit custom-ca delete: write
+  eit custom-ca describe: read
+  eit custom-ca download root: read
+  eit custom-ca list: read
+  eit delete: write
+  eit describe: read
+  eit download client: denied  # prints a client private key
+  eit download root: read
+  eit hashicorp-vault create: write
+  eit hashicorp-vault delete: write
+  eit hashicorp-vault describe: read
+  eit hashicorp-vault download client: denied  # prints a client private key
+  eit hashicorp-vault download root: read
+  eit hashicorp-vault list: read
+  eit hashicorp-vault update: write
+  eit k8s-cert-manager create: write
+  eit k8s-cert-manager delete: write
+  eit k8s-cert-manager describe: read
+  eit k8s-cert-manager download root: read
+  eit k8s-cert-manager list: read
+  eit list: read
+  eit self-signed create: write
+  eit self-signed delete: write
+  eit self-signed describe: read
+  eit self-signed download client: denied  # prints a client private key
+  eit self-signed download root: read
+  eit self-signed list: read
+  group create: write
+  group delete: write
+  group list: read
+  group update: write
+  ha create: denied  # prints the HA cluster key
+  ha delete: write
+  ha describe: denied  # prints the HA cluster key
+  ha generate-cluster-key: denied  # prints a new HA cluster key
+  ha instance create: write
+  ha instance delete: write
+  ha instance get-local: read
+  ha instance promote-instance: write
+  ha list-backup: read
+  ha replication describe: read
+  ha replication start: write
+  ha replication stop: write
+  ha update: denied  # prints the HA cluster key
+  ldap configure: write
+  ldap describe: read
+  ldap disable: write
+  oidc configure: write
+  oidc describe: read
+  oidc disable: write
+  perf-advisor collector describe: read
+  perf-advisor endpoint create: write
+  perf-advisor endpoint delete: write
+  perf-advisor endpoint describe: read
+  perf-advisor endpoint list: read
+  perf-advisor endpoint update: write
+  perf-advisor universe register: write
+  perf-advisor universe status: read
+  perf-advisor universe unregister: write
+  provider aws create: write
+  provider aws delete: write
+  provider aws describe: read
+  provider aws instance-type add: write
+  provider aws instance-type describe: read
+  provider aws instance-type list: read
+  provider aws instance-type remove: write
+  provider aws instance-type supported-storage: read
+  provider aws list: read
+  provider aws update: write
+  provider azure create: write
+  provider azure delete: write
+  provider azure describe: read
+  provider azure instance-type add: write
+  provider azure instance-type describe: read
+  provider azure instance-type list: read
+  provider azure instance-type remove: write
+  provider azure instance-type supported-storage: read
+  provider azure list: read
+  provider azure update: write
+  provider delete: write
+  provider describe: read
+  provider gcp create: write
+  provider gcp delete: write
+  provider gcp describe: read
+  provider gcp instance-type add: write
+  provider gcp instance-type describe: read
+  provider gcp instance-type list: read
+  provider gcp instance-type remove: write
+  provider gcp instance-type supported-storage: read
+  provider gcp list: read
+  provider gcp update: write
+  provider kubernetes create: write
+  provider kubernetes delete: write
+  provider kubernetes describe: read
+  provider kubernetes list: read
+  provider kubernetes update: write
+  provider list: read
+  provider oci create: write
+  provider oci delete: write
+  provider oci describe: read
+  provider oci instance-type add: write
+  provider oci instance-type describe: read
+  provider oci instance-type list: read
+  provider oci instance-type remove: write
+  provider oci instance-type supported-storage: read
+  provider oci list: read
+  provider oci update: write
+  provider onprem create: write
+  provider onprem delete: write
+  provider onprem describe: read
+  provider onprem instance-type add: write
+  provider onprem instance-type describe: read
+  provider onprem instance-type list: read
+  provider onprem instance-type remove: write
+  provider onprem list: read
+  provider onprem node add: write
+  provider onprem node list: read
+  provider onprem node preflight: write
+  provider onprem node remove: write
+  provider onprem update: write
+  rbac permission describe: read
+  rbac permission list: read
+  rbac role create: write
+  rbac role delete: write
+  rbac role describe: read
+  rbac role list: read
+  rbac role update: write
+  rbac role-binding add: write
+  rbac role-binding delete: write
+  rbac role-binding describe: read
+  rbac role-binding list: read
+  runtime-config key-info describe: read
+  runtime-config key-info list: read
+  runtime-config scope describe: denied  # can print unmasked secrets (D3)
+  runtime-config scope key delete: write
+  runtime-config scope key get: denied  # can print unmasked secrets (D3)
+  runtime-config scope key set: write
+  runtime-config scope list: read
+  storage-config azure create: write
+  storage-config azure delete: write
+  storage-config azure describe: read
+  storage-config azure list: read
+  storage-config azure update: write
+  storage-config delete: write
+  storage-config describe: read
+  storage-config gcs create: write
+  storage-config gcs delete: write
+  storage-config gcs describe: read
+  storage-config gcs list: read
+  storage-config gcs update: write
+  storage-config list: read
+  storage-config nfs create: write
+  storage-config nfs delete: write
+  storage-config nfs describe: read
+  storage-config nfs list: read
+  storage-config nfs update: write
+  storage-config oci create: write
+  storage-config oci delete: write
+  storage-config oci describe: read
+  storage-config oci list: read
+  storage-config oci update: write
+  storage-config s3 create: write
+  storage-config s3 delete: write
+  storage-config s3 describe: read
+  storage-config s3 list: read
+  storage-config s3 update: write
+  task abort: write
+  task describe: read
+  task list: read
+  task retry: write
+  telemetry-provider awscloudwatch create: write
+  telemetry-provider awscloudwatch delete: write
+  telemetry-provider awscloudwatch describe: read
+  telemetry-provider awscloudwatch list: read
+  telemetry-provider datadog create: write
+  telemetry-provider datadog delete: write
+  telemetry-provider datadog describe: read
+  telemetry-provider datadog list: read
+  telemetry-provider delete: write
+  telemetry-provider describe: read
+  telemetry-provider dynatrace create: write
+  telemetry-provider dynatrace delete: write
+  telemetry-provider dynatrace describe: read
+  telemetry-provider dynatrace list: read
+  telemetry-provider gcpcloudmonitoring create: write
+  telemetry-provider gcpcloudmonitoring delete: write
+  telemetry-provider gcpcloudmonitoring describe: read
+  telemetry-provider gcpcloudmonitoring list: read
+  telemetry-provider list: read
+  telemetry-provider loki create: write
+  telemetry-provider loki delete: write
+  telemetry-provider loki describe: read
+  telemetry-provider loki list: read
+  telemetry-provider otlp create: write
+  telemetry-provider otlp delete: write
+  telemetry-provider otlp describe: read
+  telemetry-provider otlp list: read
+  telemetry-provider s3 create: write
+  telemetry-provider s3 delete: write
+  telemetry-provider s3 describe: read
+  telemetry-provider s3 list: read
+  telemetry-provider splunk create: write
+  telemetry-provider splunk delete: write
+  telemetry-provider splunk describe: read
+  telemetry-provider splunk list: read
+  telemetry-provider types: read
+  universe attach: write
+  universe create: write
+  universe create-read-replica: write
+  universe delete: write
+  universe delete-metadata: write
+  universe delete-read-replica: write
+  universe describe: read
+  universe detach: denied  # writes a file at a model path
+  universe edit cluster primary: write
+  universe edit cluster read-replica: write
+  universe edit cluster smart-resize: write
+  universe edit ycql: write
+  universe edit ysql: write
+  universe file-collection create: write
+  universe file-collection delete: write
+  universe file-collection download: denied  # writes a file at a model path
+  universe list: read
+  universe node decommission: write
+  universe node hard-reboot: write
+  universe node list: read
+  universe node reboot: write
+  universe node replace: write
+  universe node reprovision: write
+  universe node start-master: write
+  universe node start-processes: write
+  universe node stop-processes: write
+  universe pause: write
+  universe restart: write
+  universe resume: write
+  universe run-sample-apps: denied  # prints commands to run on the user machine
+  universe run-script: denied  # runs code on DB nodes
+  universe security ear: write
+  universe security eit cert: write
+  universe security eit tls: write
+  universe support-bundle create: write
+  universe support-bundle delete: write
+  universe support-bundle describe: read
+  universe support-bundle download: denied  # writes a file at a model path
+  universe support-bundle list: read
+  universe support-bundle list-components: read
+  universe support-bundlev2 create: write
+  universe support-bundlev2 delete: write
+  universe support-bundlev2 download: denied  # writes a file at a model path
+  universe support-bundlev2 estimate: denied  # a read with a local file (--manifest-file)
+  universe support-bundlev2 list: read
+  universe table describe: read
+  universe table list: read
+  universe table namespace list: read
+  universe table tablespace describe: read
+  universe table tablespace list: read
+  universe upgrade export-telemetry-configs get: read
+  universe upgrade export-telemetry-configs set: write
+  universe upgrade finalize: write
+  universe upgrade gflags get: read
+  universe upgrade gflags set: write
+  universe upgrade os: write
+  universe upgrade rollback: write
+  universe upgrade software: write
+  user create: write
+  user delete: write
+  user describe: read
+  user list: read
+  user reset-password: denied  # changes the login password
+  user update: write
+  xcluster create: write
+  xcluster delete: write
+  xcluster describe: read
+  xcluster list: read
+  xcluster needs-full-copy-tables: read
+  xcluster pause: write
+  xcluster restart: write
+  xcluster resume: write
+  xcluster sync: write
+  xcluster update: write
+  yb-db-version architecture add: write
+  yb-db-version architecture edit: write
+  yb-db-version artifact-create upload: write
+  yb-db-version artifact-create url: write
+  yb-db-version create: write
+  yb-db-version delete: write
+  yb-db-version describe: read
+  yb-db-version list: read
+  yb-db-version update: write
