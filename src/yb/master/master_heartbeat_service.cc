@@ -1629,6 +1629,8 @@ void MasterHeartbeatServiceImpl::ProcessTabletMetadata(
   consensus::LeaderLeaseStatus leader_lease_status =
       consensus::LeaderLeaseStatus::NO_MAJORITY_REPLICATED_LEASE;
   bool leader_lease_info_initialized = false;
+  // A tserver sends leader_info only for the tablets that it leads, see
+  // TServerMetricsHeartbeatDataProvider::DoAddData.
   if (leader_metrics.has_value()) {
     auto existing_leader_lease_info = tablet->GetLeaderLeaseInfoIfLeader(ts_uuid);
     // If the peer is the current leader, update the counter to track heartbeats that

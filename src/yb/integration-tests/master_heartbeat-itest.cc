@@ -1152,6 +1152,38 @@ TEST_F(HeartbeatMetadataTest, SkipProcessingTabletMetadataCoversCompactionStatus
       kCompactionTime);
 }
 
+// The tserver sends leader_info only for the tablets that it leads. That is correct only while
+// the master ignores leader_info from a tserver that it does not hold as the tablet's leader.
+TEST_F(HeartbeatMetadataTest, LeaderInfoFromNonLeaderIgnored) {
+  const auto& tablet = tablets_[0];
+  const auto leader_uuid = ASSERT_RESULT(tablet->GetLeader())->permanent_uuid();
+  // Send as a tserver that the master does not hold as the leader of the tablet.
+  for (const auto& [uuid, replica] : *tablet->GetReplicaLocations()) {
+    if (uuid != leader_uuid) {
+      ts_uuid_ = uuid;
+      ts_ = replica.ts_desc.lock();
+      break;
+    }
+  }
+  ASSERT_NE(ts_uuid_, leader_uuid);
+  ASSERT_TRUE(ts_);
+
+  master::TSHeartbeatRequestPB with_leader_info;
+  AddStorageMetadata(&with_leader_info, tablet->id(), 1);
+  auto* leader_info = with_leader_info.add_leader_info();
+  leader_info->set_tablet_id(tablet->id());
+  leader_info->set_leader_lease_status(consensus::LeaderLeaseStatus::NO_MAJORITY_REPLICATED_LEASE);
+  ASSERT_OK(SendHeartbeat(&with_leader_info));
+  ASSERT_EQ(Replica(tablet).drive_info.sst_files_size, 1ULL);
+  const auto lease_info = Replica(tablet).leader_lease_info;
+
+  master::TSHeartbeatRequestPB without_leader_info;
+  AddStorageMetadata(&without_leader_info, tablet->id(), 2);
+  ASSERT_OK(SendHeartbeat(&without_leader_info));
+  ASSERT_EQ(Replica(tablet).drive_info.sst_files_size, 2ULL);
+  ASSERT_EQ(Replica(tablet).leader_lease_info.ToString(), lease_info.ToString());
+}
+
 class PersistTabletServerRegistryUpgradeTest : public MasterHeartbeatITest {
  public:
   void SetUp() override {
