@@ -120,6 +120,10 @@ If you are using S3 storage with custom self-signed or CA certificates, do the f
 - Add the certificates to the YugabyteDB Anywhere Trust Store. Refer to [Add certificates to your trust store](../../security/enable-encryption-in-transit/trust-store/).
 - If you previously disabled certificate validation using the `yb.certVerifyBackupRestore.is_enforced` runtime configuration, re-enable it (set it to 'true'). Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/).
 
+## LDAP bind passwords
+
+In v2026.2 and later, YugabyteDB Anywhere redacts LDAP bind passwords in API responses by default. Before you upgrade, update any automation that reads universe details from the API and sends them back, such as the YugabyteDB Anywhere Terraform provider or custom API clients, so that it handles `REDACTED` values. Refer to [Redact LDAP bind passwords in API responses](../../security/authentication/ldap-authentication-platform/#before-you-upgrade).
+
 ## xCluster DR
 
 Manual schema change mode is deprecated.
