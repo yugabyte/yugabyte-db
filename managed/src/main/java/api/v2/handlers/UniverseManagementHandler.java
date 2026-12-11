@@ -161,18 +161,15 @@ import play.mvc.Http.Request;
 
 @Slf4j
 public class UniverseManagementHandler extends ApiControllerUtils {
-  private static final String K8S_PROVIDER_SPECS_ERROR =
-      "provider_specs is not supported for Kubernetes providers";
+  private static final String UNSUPPORTED_PROVIDER_SPECS_ERROR =
+      "provider_specs is not supported for provider type ";
   // A read replica is on provider specifications exactly when its primary cluster is.
   private static final String RR_PROVIDER_SPECS_ERROR =
       "provider_specs can be set on a read replica only when the primary cluster uses"
           + " provider_specs";
   private static final String EDIT_PROVIDER_SPECS_MIX_ERROR =
       "The primary cluster and its read replicas must all use provider_specs or none of them;"
-          + " set provider_specs on every cluster in the request that doesn't use them yet, or"
-          + " leave it out to have it converted";
-  private static final String PROVIDER_SPECS_PARTITIONS_ERROR =
-      "provider_specs requires the cluster to use partitions_spec";
+          + " list every cluster that doesn't use them yet with provider_specs";
 
   private final RuntimeConfGetter confGetter;
   private final ReleaseManager releaseManager;
@@ -352,11 +349,12 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     UniverseConfigureTaskParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toUniverseConfigureTaskParams(
             v1DefnParams, request);
+    // As in V1, a single-provider cluster is stored as a provider specification.
+    Util.convertOldSchemaToProviderSpecificationsForV2(confGetter, v1Params);
     log.debug("Create Universe translated to v1 spec: {}", prettyPrint(v1Params));
     // create universe with v1 spec
     v1Params.clusterOperation = UniverseConfigureTaskParams.ClusterOperationType.CREATE;
     v1Params.currentClusterType = ClusterType.PRIMARY;
-    checkProviderSpecsUsePartitions(v1Params);
     boolean primaryUsesPartitions = usePartitionsPath(ClusterType.PRIMARY, v1Params);
     v1Params.newUI = primaryUsesPartitions;
     if (primaryUsesPartitions) {
@@ -397,10 +395,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     boolean oldGeoPartitioned = isOldGeoPartitioned(dbUniverse.getUniverseDetails());
     UniverseCRUDHandler.checkInstanceTypeConsistency(dbUniverse);
     log.info("Edit Universe with v2 spec: {}", prettyPrint(universeEditSpec));
-    boolean sendsProviderSpecs =
-        universeEditSpec.getClusters() != null
-            && universeEditSpec.getClusters().stream()
-                .anyMatch(c -> !CollectionUtils.isEmpty(c.getProviderSpecs()));
+    markProviderSpecsClustersWithoutConversion(dbUniverse.getUniverseDetails());
     if (universeEditSpec.getClusters() != null) {
       Set<UUID> convertedClusters =
           universeEditSpec.getClusters().stream()
@@ -408,22 +403,12 @@ public class UniverseManagementHandler extends ApiControllerUtils {
               .map(ClusterEditSpec::getUuid)
               .collect(Collectors.toSet());
       for (ClusterEditSpec clusterEditSpec : universeEditSpec.getClusters()) {
-        validateProviderSpecs(
-            cUUID,
-            clusterEditSpec.getProviderSpecs(),
-            dbUniverse.getUniverseDetails().getClusterByUuid(clusterEditSpec.getUuid()));
-        checkClusterAllowsProviderSpecs(
-            dbUniverse.getUniverseDetails().getClusterByUuid(clusterEditSpec.getUuid()),
-            clusterEditSpec.getProviderSpecs());
         Cluster storedCluster =
             dbUniverse.getUniverseDetails().getClusterByUuid(clusterEditSpec.getUuid());
-        // The mapper applies these fields to a single stored provider specification, but can't
-        // tell which of several they are meant for.
+        validateProviderSpecs(cUUID, clusterEditSpec.getProviderSpecs(), storedCluster);
         boolean usesProviderSpecs =
             !CollectionUtils.isEmpty(clusterEditSpec.getProviderSpecs())
-                || (storedCluster != null
-                    && storedCluster.userIntent.providerSpecifications != null
-                    && storedCluster.userIntent.providerSpecifications.size() > 1);
+                || (storedCluster != null && storedCluster.userIntent.isProviderSpecsOnly());
         if (usesProviderSpecs) {
           applyClusterInstanceTagsToProviderSpecs(clusterEditSpec, storedCluster);
         }
@@ -437,27 +422,16 @@ public class UniverseManagementHandler extends ApiControllerUtils {
           clusterEditSpec.setInstanceTags(null);
         }
       }
-      // The primary and its read replicas must all use provider specifications or none of them, and
-      // there is no way back from them: once a cluster uses them after the edit, convert the rest.
-      // This also fixes a universe already stored with a mix. A cluster the request lists has to
-      // state provider_specs itself, since its single-provider fields would be dropped. It runs after
-      // the checks above, which must see the stored state, and on the mapper's target, so the edit
-      // task saves the result.
+      // The primary and its read replicas must all have provider specifications or none of them,
+      // and there is no way back. Only the clusters the request lists with provider_specs move to
+      // them, so it has to list every cluster without them.
       Predicate<Cluster> usesProviderSpecsAfterEdit =
-          c -> c.userIntent.isMulticloudSupport() || convertedClusters.contains(c.uuid);
+          c -> c.userIntent.isProviderSpecsOnly() || convertedClusters.contains(c.uuid);
       if (dbUniverse.getUniverseDetails().clusters.stream().anyMatch(usesProviderSpecsAfterEdit)) {
-        Set<UUID> listedClusters =
-            universeEditSpec.getClusters().stream()
-                .map(ClusterEditSpec::getUuid)
-                .collect(Collectors.toSet());
         for (Cluster cluster : dbUniverse.getUniverseDetails().clusters) {
-          if (!usesProviderSpecsAfterEdit.test(cluster) && listedClusters.contains(cluster.uuid)) {
+          if (!cluster.userIntent.isMulticloudSupport()
+              && !convertedClusters.contains(cluster.uuid)) {
             throw new PlatformServiceException(BAD_REQUEST, EDIT_PROVIDER_SPECS_MIX_ERROR);
-          }
-        }
-        for (Cluster cluster : dbUniverse.getUniverseDetails().clusters) {
-          if (!usesProviderSpecsAfterEdit.test(cluster)) {
-            Util.doConvertOldSchemaToProviderSpecification(cluster.userIntent);
           }
         }
       }
@@ -530,6 +504,25 @@ public class UniverseManagementHandler extends ApiControllerUtils {
         }
       }
     }
+    // As in V1, a listed cluster stored with provider specifications keeps them; clusters the
+    // request leaves out are not touched. The stored state is read from the snapshot taken before
+    // the mapping, which writes into the universe's details.
+    if (Util.isV2LegacyFieldsConversionEnabled(confGetter)) {
+      UniverseDefinitionTaskParams storedDetails =
+          Json.fromJson(dbUniverseDetailsJson, UniverseDefinitionTaskParams.class);
+      Set<UUID> listedClusters =
+          universeEditSpec.getClusters().stream()
+              .map(ClusterEditSpec::getUuid)
+              .collect(Collectors.toSet());
+      for (Cluster cluster : v1Params.clusters) {
+        Cluster stored = storedDetails.getClusterByUuid(cluster.uuid);
+        if (listedClusters.contains(cluster.uuid)
+            && stored != null
+            && stored.userIntent.isMulticloudSupport()) {
+          Util.convertOldSchemaToProviderSpecification(confGetter, cluster.userIntent);
+        }
+      }
+    }
     log.debug("Edit Universe translated to v1 spec: {}", prettyPrint(v1Params));
     if (oldGeoPartitioned) {
       checkOldGeoPartitionedConversionAllowed(dbUniverse, v1Params);
@@ -549,11 +542,6 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     // edit universe with v1 spec
     v1Params.clusterOperation = UniverseConfigureTaskParams.ClusterOperationType.EDIT;
     v1Params.currentClusterType = ClusterType.PRIMARY;
-    // Only when the request sends provider_specs, so a universe stored with provider
-    // specifications and no partitions can still be edited.
-    if (sendsProviderSpecs) {
-      checkProviderSpecsUsePartitions(v1Params);
-    }
     // configure() reads newUI for the current cluster only, so decide it per cluster: an old
     // geo-partitioned primary must stay on the default-region path even if its read replica has
     // partitions.
@@ -942,6 +930,14 @@ public class UniverseManagementHandler extends ApiControllerUtils {
             new ClusterProviderEditSpec().regionList(providerSpec.getRegionList()));
   }
 
+  private static void checkProviderSpecificationsSupported(Collection<Common.CloudType> types) {
+    for (Common.CloudType type : types) {
+      if (!Util.supportsProviderSpecifications(type)) {
+        throw new PlatformServiceException(BAD_REQUEST, UNSUPPORTED_PROVIDER_SPECS_ERROR + type);
+      }
+    }
+  }
+
   // The mappers and the v1 handlers look providers up by UUID alone, so a provider of another
   // customer has to be rejected before the spec is mapped.
   // storedCluster is the cluster the specs apply to, or the one it is copied from; null on create.
@@ -958,12 +954,16 @@ public class UniverseManagementHandler extends ApiControllerUtils {
       throw new PlatformServiceException(
           BAD_REQUEST, "provider_specs requires yb.multicloud.enabled to be set");
     }
+    // Checked by provider type only: Util.isMulticloudEnabled also reads yb.multicloud.enabled,
+    // which would undo the exception above. The stored cluster's types count too, so provider_specs
+    // can't move a cluster of an unsupported type to them or add a provider to it.
+    if (storedCluster != null) {
+      checkProviderSpecificationsSupported(storedCluster.userIntent.getAllCloudTypes());
+    }
     for (ClusterPerProviderSpec providerSpec : providerSpecs) {
       if (providerSpec != null && providerSpec.getProvider() != null) {
         Provider provider = Provider.getOrBadRequest(cUUID, providerSpec.getProvider());
-        if (provider.getCloudCode() == Common.CloudType.kubernetes) {
-          throw new PlatformServiceException(BAD_REQUEST, K8S_PROVIDER_SPECS_ERROR);
-        }
+        checkProviderSpecificationsSupported(List.of(provider.getCloudCode()));
       }
     }
   }
@@ -988,18 +988,6 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     }
   }
 
-  // Kubernetes clusters stay on a single provider, so provider_specs must not add a VM provider to
-  // one or move it to provider specifications.
-  private static void checkClusterAllowsProviderSpecs(
-      Cluster cluster, List<ClusterPerProviderSpec> providerSpecs) {
-    if (cluster == null || CollectionUtils.isEmpty(providerSpecs)) {
-      return;
-    }
-    if (cluster.userIntent.getAllCloudTypes().contains(Common.CloudType.kubernetes)) {
-      throw new PlatformServiceException(BAD_REQUEST, K8S_PROVIDER_SPECS_ERROR);
-    }
-  }
-
   public YBATask addCluster(
       Request request, UUID cUUID, UUID uniUUID, ClusterAddSpec clusterAddSpec) {
     Customer customer = Customer.getOrNotFound(cUUID);
@@ -1007,21 +995,20 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     boolean primaryUsesPartitions =
         usePartitionsPath(ClusterType.PRIMARY, dbUniverse.getUniverseDetails());
     log.info("Add cluster to Universe with v2 spec: {}", prettyPrint(clusterAddSpec));
+    markProviderSpecsClustersWithoutConversion(dbUniverse.getUniverseDetails());
     validateProviderSpecs(
         cUUID,
         clusterAddSpec.getProviderSpecs(),
         dbUniverse.getUniverseDetails().getPrimaryCluster());
     // The read replica starts as a copy of the primary.
-    checkClusterAllowsProviderSpecs(
-        dbUniverse.getUniverseDetails().getPrimaryCluster(), clusterAddSpec.getProviderSpecs());
-    if (!CollectionUtils.isEmpty(clusterAddSpec.getProviderSpecs())
-        && !dbUniverse.getUniverseDetails().getPrimaryCluster().userIntent.isMulticloudSupport()) {
+    boolean primaryUsesProviderSpecs =
+        dbUniverse.getUniverseDetails().getPrimaryCluster().userIntent.isProviderSpecsOnly();
+    if (!CollectionUtils.isEmpty(clusterAddSpec.getProviderSpecs()) && !primaryUsesProviderSpecs) {
       throw new PlatformServiceException(BAD_REQUEST, RR_PROVIDER_SPECS_ERROR);
     }
-    // The read replica would inherit the primary's provider specifications and lose its node_spec
-    // and instance_tags (Util.cleanOldProviderFields), so it has to state its own.
-    if (CollectionUtils.isEmpty(clusterAddSpec.getProviderSpecs())
-        && dbUniverse.getUniverseDetails().getPrimaryCluster().userIntent.isMulticloudSupport()) {
+    // A read replica on provider_specs can't take node_spec or instance_tags, so it would only get
+    // the primary's providers; it has to state its own.
+    if (CollectionUtils.isEmpty(clusterAddSpec.getProviderSpecs()) && primaryUsesProviderSpecs) {
       throw new PlatformServiceException(
           BAD_REQUEST,
           "provider_specs is required to add a read replica to a universe whose primary cluster"
@@ -1057,7 +1044,18 @@ public class UniverseManagementHandler extends ApiControllerUtils {
         KubernetesUtil.clearK8sNodeResourceSpec(newReadReplica.userIntent, ServerType.TSERVER);
       }
     }
+    // A primary stored with a single provider specification that isn't on provider_specs (v1 writes
+    // one when multicloud is enabled) passes it to the copy. The request's single-provider fields
+    // edit it as the old fields, and it moves back after.
+    boolean replicaEditsSingleSpec =
+        !primaryUsesProviderSpecs && newReadReplica.userIntent.isMulticloudSupport();
+    if (replicaEditsSingleSpec) {
+      Util.doConvertSingleProviderSpecToOldSchema(newReadReplica.userIntent);
+    }
     newReadReplica = ClusterMapper.INSTANCE.overwriteClusterAddSpec(clusterAddSpec, newReadReplica);
+    if (replicaEditsSingleSpec) {
+      Util.doConvertOldSchemaToProviderSpecification(newReadReplica.userIntent);
+    }
     checkKubernetesReadReplicas(
         dbUniverse.getUniverseDetails().getPrimaryCluster(), List.of(newReadReplica));
     if (Util.isKubernetesBased(newReadReplica)) {
@@ -1104,7 +1102,6 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     v1Params.clusters.add(newReadReplica);
 
     prepareReadReplicas(v1Params, primaryUsesPartitions);
-    checkProviderSpecsUsePartitions(v1Params);
     fillAndVerifyK8sResourceSpecs(newReadReplica);
 
     universeCRUDHandler.configure(customer, v1Params);
@@ -1686,10 +1683,10 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     UniverseConfigureTaskParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toUniverseConfigureTaskParams(
             v1DefnParams, request);
+    Util.convertOldSchemaToProviderSpecificationsForV2(confGetter, v1Params);
 
     v1Params.clusterOperation = UniverseConfigureTaskParams.ClusterOperationType.CREATE;
     v1Params.currentClusterType = ClusterType.PRIMARY;
-    checkProviderSpecsUsePartitions(v1Params);
     boolean primaryUsesPartitions = usePartitionsPath(ClusterType.PRIMARY, v1Params);
     v1Params.newUI = primaryUsesPartitions;
     if (primaryUsesPartitions) {
@@ -2365,13 +2362,8 @@ public class UniverseManagementHandler extends ApiControllerUtils {
         || (clusterType == ClusterType.ASYNC && hasPartitions(ClusterType.PRIMARY, paramsList));
   }
 
-  private void checkProviderSpecsUsePartitions(UniverseDefinitionTaskParams params) {
-    for (Cluster cluster : params.clusters) {
-      if (cluster.userIntent.isMulticloudSupport()
-          && !usePartitionsPath(cluster.clusterType, params)) {
-        throw new PlatformServiceException(BAD_REQUEST, PROVIDER_SPECS_PARTITIONS_ERROR);
-      }
-    }
+  private void markProviderSpecsClustersWithoutConversion(UniverseDefinitionTaskParams details) {
+    Util.markProviderSpecsClustersWithoutConversionForV2(confGetter, details);
   }
 
   private boolean hasPartitions(
@@ -2450,16 +2442,21 @@ public class UniverseManagementHandler extends ApiControllerUtils {
           BAD_REQUEST,
           String.format("Cluster with UUID '%s' does not exist.", spec.getClusterUuid()));
     }
+    markProviderSpecsClustersWithoutConversion(taskParams);
+    if (spec.getNodeSpec() != null) {
+      UserIntentMapper.checkNoSingleProviderField(
+          cluster.userIntent, "node_spec", "provider_nodes_specs");
+    }
     if (CollectionUtils.isNotEmpty(spec.getProviderNodesSpecs())) {
-      if (!cluster.userIntent.isMulticloudSupport()) {
-        throw new PlatformServiceException(
-            BAD_REQUEST, "provider_nodes_specs is only supported for multicloud clusters");
-      }
+      UserIntentMapper.checkOnProviderSpecs(cluster.userIntent, "provider_nodes_specs");
       UserIntentMapper.INSTANCE.applyPerProviderResizeNodesSpecsToUserIntent(
           spec.getProviderNodesSpecs(), cluster.userIntent);
     } else if (spec.getNodeSpec() != null) {
-      UserIntentMapper.INSTANCE.fillUserIntentFromClusterNodeSpec(
-          spec.getNodeSpec(), cluster.userIntent);
+      UserIntentMapper.applyToSingleProviderFields(
+          cluster.userIntent,
+          () ->
+              UserIntentMapper.INSTANCE.fillUserIntentFromClusterNodeSpec(
+                  spec.getNodeSpec(), cluster.userIntent));
     }
     Universe dbUniverse = Universe.getOrBadRequest(uniUUID, customer);
 

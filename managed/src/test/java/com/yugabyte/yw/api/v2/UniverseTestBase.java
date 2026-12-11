@@ -250,6 +250,13 @@ public class UniverseTestBase extends UniverseControllerTestBase {
     Configuration.setDefaultApiClient(v2ApiClient);
     setupProvider(CloudType.aws);
     setupCerts();
+    // On by default, as in reference.conf.
+    setV2LegacyFieldsConversion(true);
+  }
+
+  protected void setV2LegacyFieldsConversion(boolean enabled) {
+    when(mockRuntimeConfig.getBoolean(GlobalConfKeys.multicloudV2LegacyFieldsConversion.getKey()))
+        .thenReturn(enabled);
   }
 
   // provider_specs is rejected unless multicloud is enabled. It is off by default, as in

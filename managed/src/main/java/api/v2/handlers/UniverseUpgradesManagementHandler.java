@@ -589,6 +589,7 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
     Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
 
+    Util.markProviderSpecsClustersWithoutConversionForV2(confGetter, universe.getUniverseDetails());
     ResizeNodeParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toResizeNodeParams(
             universe.getUniverseDetails(), request);
@@ -607,6 +608,7 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
     Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrNotFound(uniUUID, cUUID);
 
+    Util.markProviderSpecsClustersWithoutConversionForV2(confGetter, universe.getUniverseDetails());
     ProxyConfigUpdateParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toProxyConfigUpdateParams(
             universe.getUniverseDetails(), request);

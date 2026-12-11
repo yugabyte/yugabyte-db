@@ -391,7 +391,8 @@ public class UpgradeUniverseControllerTest extends PlatformGuiceApplicationBaseT
                 Util.doConvertOldSchemaToProviderSpecification(intent);
               }
             });
-    UniverseDefinitionTaskParams.Cluster primary = universe.getUniverseDetails().getPrimaryCluster();
+    UniverseDefinitionTaskParams.Cluster primary =
+        universe.getUniverseDetails().getPrimaryCluster();
     UniverseDefinitionTaskParams.ProviderSpecification spec =
         primary.userIntent.providerSpecifications.get(0);
     if (changed) {
@@ -399,8 +400,7 @@ public class UpgradeUniverseControllerTest extends PlatformGuiceApplicationBaseT
     }
     ObjectNode clusterJson = Json.newObject().put("uuid", primary.uuid.toString());
     clusterJson.set(
-        "userIntent",
-        Json.newObject().set("providerSpecifications", Json.toJson(List.of(spec))));
+        "userIntent", Json.newObject().set("providerSpecifications", Json.toJson(List.of(spec))));
     ObjectNode bodyJson = Json.newObject().put("upgradeOption", "Rolling");
     bodyJson.putArray("clusters").add(clusterJson);
     String url =
