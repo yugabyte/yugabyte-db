@@ -938,6 +938,18 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
     }
 
     @JsonIgnore
+    public Set<UUID> getAllRegionUUIDs() {
+      PlacementInfo overallPlacement = getOverallPlacement();
+      if (overallPlacement != null) {
+        return overallPlacement
+            .azInfoStream()
+            .map(azInfo -> azInfo.region.uuid)
+            .collect(Collectors.toCollection(LinkedHashSet::new)); // keep the order.
+      }
+      return Collections.emptySet();
+    }
+
+    @JsonIgnore
     public PlacementInfo getOverallPlacement() {
       if (!CollectionUtils.isEmpty(partitions)) {
         Collection<PlacementInfo> allPlacements = new ArrayList<>();

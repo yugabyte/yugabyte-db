@@ -901,7 +901,7 @@ public class YbcManager {
     Architecture arch = universe.getUniverseDetails().arch;
     String ybServerPackage =
         nodeManager.getYbServerPackageName(
-            ybSoftwareVersion, getFirstRegion(universe, Objects.requireNonNull(nodeCluster)), arch);
+            ybSoftwareVersion, getFirstRegion(Objects.requireNonNull(nodeCluster)), arch);
     return Util.getYbcPackageDetailsFromYbServerPackage(ybServerPackage);
   }
 
@@ -940,8 +940,7 @@ public class YbcManager {
     } else {
       ybcServerPackage =
           releaseMetadata.getFilePath(
-              getFirstRegion(
-                  universe, Objects.requireNonNull(universe.getCluster(node.placementUuid))));
+              getFirstRegion(Objects.requireNonNull(universe.getCluster(node.placementUuid))));
     }
     if (StringUtils.isBlank(ybcServerPackage)) {
       throw new RuntimeException("Ybc package cannot be empty.");
@@ -1126,24 +1125,24 @@ public class YbcManager {
         .getFirst();
   }
 
-  private Region getFirstRegion(Universe universe, Cluster cluster) {
-    Customer customer = Customer.get(universe.getCustomerId());
-    UUID providerUuid = UUID.fromString(cluster.userIntent.provider);
-    UUID regionUuid = cluster.userIntent.regionList.get(0);
-    return Region.getOrBadRequest(customer.getUuid(), providerUuid, regionUuid);
+  private Region getFirstRegion(Cluster cluster) {
+    // Getting region just by UUID (without checking customer and provider) since
+    // nodes are already using it anyway.
+    return Region.getOrBadRequest(Util.getFirstRegionUUID(cluster));
   }
 
   @VisibleForTesting
   protected int getCoreCountForTserver(Universe u, NodeDetails n) {
     int hardwareConcurrency = 2;
-    UserIntent userIntent = u.getUniverseDetails().getClusterByUuid(n.placementUuid).userIntent;
+    Cluster cluster = u.getUniverseDetails().getClusterByUuid(n.placementUuid);
+    UserIntent userIntent = cluster.userIntent;
     if (!(Util.isKubernetesBasedUniverse(u)
         && confGetter.getGlobalConf(GlobalConfKeys.usek8sCustomResources))) {
+      UUID providerUUID = cluster.getProviderUUIDForNode(n);
       hardwareConcurrency =
           (int)
               Math.ceil(
-                  InstanceType.getOrBadRequest(
-                          UUID.fromString(userIntent.provider), n.cloudInfo.instance_type)
+                  InstanceType.getOrBadRequest(providerUUID, n.cloudInfo.instance_type)
                       .getNumCores());
     } else {
       if (userIntent.tserverK8SNodeResourceSpec != null) {
@@ -1195,7 +1194,7 @@ public class YbcManager {
 
     String ybcPackage = releaseMetadata.filePath;
     UUID providerUUID =
-        UUID.fromString(universe.getCluster(nodeDetails.placementUuid).userIntent.provider);
+        universe.getCluster(nodeDetails.placementUuid).getProviderUUIDForNode(nodeDetails);
     Provider provider =
         Provider.get(Customer.get(universe.getCustomerId()).getUuid(), providerUUID);
     boolean listenOnAllInterfaces =
