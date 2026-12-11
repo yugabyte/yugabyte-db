@@ -1,0 +1,152 @@
+Parsed test spec with 6 sessions
+
+starting permutation: b_begin b_gate b_upd a_rc a_selg b_c a_c
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_gate: SELECT pg_advisory_xact_lock(1);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step b_upd: UPDATE t SET v = v + 1 WHERE k = 1;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_selg: SELECT k, v FROM t WHERE k = 1 AND gate(1); <waiting ...>
+step b_c: COMMIT;
+step a_selg: <... completed>
+k| v
+-+--
+1|10
+(1 row)
+
+step a_c: COMMIT;
+
+starting permutation: a_rr a_one b_upd a_sel a_c
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_one: SELECT 1 AS one;
+one
+---
+  1
+(1 row)
+
+step b_upd: UPDATE t SET v = v + 1 WHERE k = 1;
+step a_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step a_c: COMMIT;
+
+starting permutation: a_rc a_decl b_upd a_fetch a_c
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_decl: DECLARE c CURSOR FOR SELECT k, v FROM t WHERE k <= 2 ORDER BY k;
+step b_upd: UPDATE t SET v = v + 1 WHERE k = 1;
+step a_fetch: FETCH ALL c;
+k| v
+-+--
+1|10
+2|20
+(2 rows)
+
+step a_c: COMMIT;
+
+starting permutation: b_begin_a02 b_gate_a02 b_ins2_a02 s_ins_a02 b_c_a02 s_show_a02
+step b_begin_a02: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_gate_a02: SELECT pg_advisory_xact_lock(1);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step b_ins2_a02: INSERT INTO t2 VALUES (1);
+step s_ins_a02: INSERT INTO trg_t SELECT k, 0 FROM t WHERE k = 1; <waiting ...>
+step b_c_a02: COMMIT;
+step s_ins_a02: <... completed>
+step s_show_a02: SELECT 'trg_t' AS tbl, k, v FROM trg_t UNION ALL SELECT 'trg_a', k, v FROM trg_a UNION ALL SELECT 'audit', n, NULL FROM audit ORDER BY 1, 2;
+tbl  |k|v
+-----+-+-
+trg_t|1|1
+(1 row)
+
+
+starting permutation: b_begin_a02 b_gate_a02 b_ins2_a02 s_insa_a02 b_c_a02 s_show_a02
+step b_begin_a02: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_gate_a02: SELECT pg_advisory_xact_lock(1);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step b_ins2_a02: INSERT INTO t2 VALUES (1);
+step s_insa_a02: INSERT INTO trg_a SELECT k, 0 FROM t WHERE k = 1; <waiting ...>
+step b_c_a02: COMMIT;
+step s_insa_a02: <... completed>
+step s_show_a02: SELECT 'trg_t' AS tbl, k, v FROM trg_t UNION ALL SELECT 'trg_a', k, v FROM trg_a UNION ALL SELECT 'audit', n, NULL FROM audit ORDER BY 1, 2;
+tbl  |k|v
+-----+-+-
+audit|1| 
+trg_a|1|1
+(2 rows)
+
+
+starting permutation: a_rr_a03 a_sel_a03 b_inspp_a03 a_inscpp_a03 a_c_a03
+step a_rr_a03: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel_a03: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step b_inspp_a03: INSERT INTO pp VALUES (5);
+step a_inscpp_a03: INSERT INTO cpp VALUES (1, 5);
+step a_c_a03: COMMIT;
+
+starting permutation: a_rr_a03 a_sel_a03 a_sleep_a03 b_inspp_a03 a_inscpp_a03 a_c_a03
+step a_rr_a03: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel_a03: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step a_sleep_a03: SELECT pg_sleep(0.7) IS NULL AS slept;
+slept
+-----
+f    
+(1 row)
+
+step b_inspp_a03: INSERT INTO pp VALUES (5);
+step a_inscpp_a03: INSERT INTO cpp VALUES (1, 5);
+step a_c_a03: COMMIT;
+
+starting permutation: a_rr_a03 a_sel_a03 b_insp6_a03 a_c12_3_a03 a_c_a03
+step a_rr_a03: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel_a03: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step b_insp6_a03: INSERT INTO p VALUES (6);
+step a_c12_3_a03: INSERT INTO c VALUES (102, 6);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_pref_fkey"
+step a_c_a03: COMMIT;
+
+starting permutation: a_rr_a03 a_sel_a03 a_sleep_a03 b_insp6_a03 a_c12_3_a03 a_c_a03
+step a_rr_a03: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel_a03: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step a_sleep_a03: SELECT pg_sleep(0.7) IS NULL AS slept;
+slept
+-----
+f    
+(1 row)
+
+step b_insp6_a03: INSERT INTO p VALUES (6);
+step a_c12_3_a03: INSERT INTO c VALUES (102, 6);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_pref_fkey"
+step a_c_a03: COMMIT;

@@ -1,0 +1,78 @@
+Parsed test spec with 3 sessions
+
+starting permutation: b_begin b_upd1 a_begin a_one a_fothers b_c a_c r_sel r_retries
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 10 WHERE k = 1;
+step a_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_one: SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step a_fothers: SELECT f_others(); <waiting ...>
+step b_c: COMMIT;
+step a_fothers: <... completed>
+f_others
+--------
+ok      
+(1 row)
+
+step a_c: COMMIT;
+step r_sel: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+0| 0
+1|21
+2|20
+3|30
+(4 rows)
+
+step r_retries: 
+  DO $$ DECLARE r record; BEGIN
+    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
+      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
+    END LOOP;
+  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
+  END $$;
+
+
+starting permutation: a_rr a_selall b_begin b_upd1 a_fser b_c a_c r_sel r_retries
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_selall: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+0| 0
+1|10
+2|20
+3|30
+(4 rows)
+
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 10 WHERE k = 1;
+step a_fser: SELECT f_ser(); <waiting ...>
+step b_c: COMMIT;
+step a_fser: <... completed>
+f_ser       
+------------
+caught 40001
+(1 row)
+
+step a_c: COMMIT;
+step r_sel: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+0| 0
+1|20
+2|20
+3|30
+(4 rows)
+
+step r_retries: 
+  DO $$ DECLARE r record; BEGIN
+    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
+      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
+    END LOOP;
+  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
+  END $$;
+
