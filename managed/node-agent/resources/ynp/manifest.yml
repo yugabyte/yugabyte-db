@@ -1,0 +1,13 @@
+# Target version of each managed binary in this bundle, for the node-agent reconcile loop.
+# Changing a version means shipping a new bundle.
+# Bumping a version here does not change the YNP config version in configs/config.j2.
+schema_version: 1
+binaries:
+  otelcol:
+    version: 0.165.1-1-fips
+    # What the binary prints for --version. Used only to confirm a swap, never as the
+    # installed version (it drops the -fips suffix).
+    reported_version: 0.165.1-1
+    packages:
+      linux-amd64: otelcol-unified_0.165.1-1-fips_linux_amd64.tar.gz
+      linux-arm64: otelcol-unified_0.165.1-1-fips_linux_arm64.tar.gz
