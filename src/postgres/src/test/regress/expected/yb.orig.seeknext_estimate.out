@@ -893,9 +893,8 @@ select count(*) from pe where m in ('e3', 'e5');
 --
 -- The rest are plain scans under the regular model.  19704 and its colocated
 -- twin, an equality on the leading key column, estimate 12 nexts against 10.
--- 19901 and its backward and colocated twins (k = 3 on rq) are charged 24691
--- seeks, two per row of rq: 19901 measures 2, walking the range, and 19902
--- 11113, about one for each of the 11110 rows that fail k = 3.  The IN lists
+-- 19902 and its colocated twin (backward k = 3 on rq) are charged 24691
+-- seeks but measure 11113, about one for each rejected row.  The IN lists
 -- on a range key column (17121/17122/18121/18122, 19511-19514 and their
 -- colocated twins) are charged a seek and a group's rows for every listed
 -- value, present or not: 15 seeks and 165 nexts against 3 and 35 for the
@@ -960,7 +959,6 @@ order by qid, nid;
  19514 | select g from ps where g in (0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900) order by g desc  |   1 | Index Scan Backward               | ps_pkey     | (g = ANY ('{0,100,200,300,400,500,600,700,800,900,1000,1100,1200,1300,1400,1500,1600,1700,1800,1900}'::integer[])) |                      |                |        | failed         | passed         | failed
  19704 | select g from rp where g = 100                                                                                                                            |   1 | Index Scan                        | rp_pkey     | (g = 100)                                                                                                          |                      |                |        | passed         | failed         | passed
  19802 | select distinct u from rq where k = 3 order by u desc                                                                                                     |   1 | Distinct Index Scan Backward      | rq_pkey     | (k = 3)                                                                                                            |                      |                |        | passed         | failed         | failed
- 19901 | select u from rq where k = 3 order by u                                                                                                                   |   1 | Index Scan                        | rq_pkey     | (k = 3)                                                                                                            |                      |                |        | failed         | failed         | passed
  19902 | select u from rq where k = 3 order by u desc                                                                                                              |   1 | Index Scan Backward               | rq_pkey     | (k = 3)                                                                                                            |                      |                |        | failed         | failed         | failed
  21004 | select v, f3 from rC where f3 = 1                                                                                                                         |   1 | Index Scan                        | rc_f3_idx   | (f3 = 1)                                                                                                           |                      |                |        | passed         | failed         | passed
  21005 | select v, f4 from rC where f4 = 1                                                                                                                         |   1 | Index Scan                        | rc_f4_idx   | (f4 = 1)                                                                                                           |                      |                |        | passed         | failed         | passed
@@ -1005,7 +1003,131 @@ order by qid, nid;
  29514 | select g from psC where g in (0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900) order by g desc |   1 | Index Scan Backward               | psc_pkey    | (g = ANY ('{0,100,200,300,400,500,600,700,800,900,1000,1100,1200,1300,1400,1500,1600,1700,1800,1900}'::integer[])) |                      |                |        | failed         | passed         | failed
  29704 | select g from rpC where g = 100                                                                                                                           |   1 | Index Scan                        | rpc_pkey    | (g = 100)                                                                                                          |                      |                |        | passed         | failed         | passed
  29802 | select distinct u from rqC where k = 3 order by u desc                                                                                                    |   1 | Distinct Index Scan Backward      | rqc_pkey    | (k = 3)                                                                                                            |                      |                |        | passed         | failed         | failed
- 29901 | select u from rqC where k = 3 order by u                                                                                                                  |   1 | Index Scan                        | rqc_pkey    | (k = 3)                                                                                                            |                      |                |        | failed         | failed         | passed
  29902 | select u from rqC where k = 3 order by u desc                                                                                                             |   1 | Index Scan Backward               | rqc_pkey    | (k = 3)                                                                                                            |                      |                |        | failed         | failed         | failed
-(92 rows)
+(90 rows)
 
+-- Explicit estimates: the generic checker tolerates known seek discrepancies.
+DO $$
+DECLARE p json;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, DIST, DEBUG, FORMAT JSON) /*+ IndexOnlyScan(rq) */ SELECT u,k FROM rq WHERE k=3' INTO p;
+  IF p->0->'Plan'->>'Estimated Seeks' IS NULL OR p->0->'Plan'->>'Estimated Nexts' IS NULL OR (p->0->'Plan'->>'Estimated Seeks')::float8 > 20 OR
+     (p->0->'Plan'->>'Estimated Nexts')::float8 < 12000 THEN
+    RAISE EXCEPTION 'singleton suffix must walk prefilter rows';
+  END IF;
+END $$;
+SET enable_seqscan = on;
+-- A filtered hash prefix with unique unbound IDs must not prefer a full scan.
+CREATE TABLE short_pk (tenant int, id int, kind int, v text,
+  PRIMARY KEY ((tenant) HASH, id ASC, kind ASC)) WITH (colocation = off);
+INSERT INTO short_pk SELECT CASE WHEN g<=3500 THEN 1 ELSE 2+g%650 END,
+  g, 1, 'x' FROM generate_series(1,10000) g;
+ANALYZE short_pk;
+DO $$
+DECLARE p json;
+BEGIN
+  SELECT explain_line INTO p FROM explain_query_json(
+    'SELECT * FROM short_pk WHERE tenant=1 AND kind=1', false);
+  IF p->0->'Plan'->>'Node Type' <> 'Index Scan' THEN
+    RAISE EXCEPTION 'unique filtered prefix must choose index scan';
+  END IF;
+END $$;
+-- Joint NDV supplies singleton evidence when neither prefix key is unique.
+CREATE TABLE short_cover (id int PRIMARY KEY, a int, b int, k int, v text);
+CREATE INDEX NONCONCURRENTLY short_cover_idx ON short_cover (a ASC,b ASC,k ASC);
+INSERT INTO short_cover SELECT g, g%100, g/100, g%10,
+  repeat('x',2048) FROM generate_series(1,10000) g;
+CREATE STATISTICS short_cover_ndv (ndistinct) ON a,b FROM short_cover;
+ANALYZE short_cover;
+DO $$
+DECLARE p json;
+BEGIN
+  SELECT explain_line INTO p FROM explain_query_json(
+    'SELECT a,b,k FROM short_cover WHERE k=3', true);
+  IF p->0->'Plan'->>'Node Type' <> 'Index Only Scan' OR
+     p->0->'Plan'->>'Estimated Seeks' IS NULL OR p->0->'Plan'->>'Estimated Nexts' IS NULL OR
+     (p->0->'Plan'->>'Estimated Seeks')::float8 > 100 OR
+     (p->0->'Plan'->>'Estimated Nexts')::float8 < 9900 THEN
+    RAISE EXCEPTION 'joint singleton prefix must choose walking index scan';
+  END IF;
+END $$;
+-- Negative controls: these shapes must keep the legacy per-group seek charges.
+CREATE TABLE short_dup (a int, b int, k int, PRIMARY KEY (a ASC, b ASC, k ASC));
+INSERT INTO short_dup SELECT g%100, (g/100)%50, g FROM generate_series(1,10000) g;
+CREATE STATISTICS short_dup_ndv (ndistinct) ON a,b FROM short_dup;
+CREATE TABLE short_pk_dup (tenant int, id int, kind int,
+  PRIMARY KEY ((tenant) HASH, id ASC, kind ASC)) WITH (colocation = off);
+INSERT INTO short_pk_dup SELECT CASE WHEN g<=3500 THEN 1 ELSE 2+g%650 END,
+  g/2, g FROM generate_series(1,10000) g;
+-- Partial index: 10 large prefix groups, while table-wide prefix NDV is high.
+CREATE TABLE short_part (a int, b int, k int, f int, PRIMARY KEY (a ASC, b ASC, k ASC));
+INSERT INTO short_part SELECT CASE WHEN g <= 1000 THEN g % 10 ELSE g END,
+  CASE WHEN g <= 1000 THEN 0 ELSE g END, g, CASE WHEN g <= 1000 THEN 1 ELSE 0 END
+  FROM generate_series(1,10000) g;
+CREATE INDEX NONCONCURRENTLY short_part_idx ON short_part (a ASC, b ASC, k ASC) WHERE f = 1;
+CREATE STATISTICS short_part_ndv (ndistinct) ON a, b FROM short_part;
+ANALYZE short_dup, short_pk_dup, short_part;
+SET enable_sort = off;
+DO $$
+DECLARE
+  q text;
+  p json;
+BEGIN
+  FOREACH q IN ARRAY ARRAY[
+    '/*+ IndexOnlyScan(short_cover) */ SELECT a,b,k FROM short_cover WHERE k IN (3,4)',
+    '/*+ IndexOnlyScan(short_cover) */ SELECT a,b,k FROM short_cover WHERE k=3 ORDER BY a DESC, b DESC',
+    '/*+ IndexScan(short_dup) */ SELECT * FROM short_dup WHERE k=3',
+    '/*+ IndexScan(short_pk_dup) */ SELECT * FROM short_pk_dup WHERE tenant=1 AND kind=3',
+    '/*+ IndexOnlyScan(short_part short_part_idx) */ SELECT a,b,k FROM short_part WHERE f=1 AND k=3']
+  LOOP
+    EXECUTE 'EXPLAIN (ANALYZE, DIST, DEBUG, FORMAT JSON) ' || q INTO p;
+    IF p->0->'Plan'->>'Estimated Seeks' IS NULL OR
+       (p->0->'Plan'->>'Estimated Seeks')::float8 < 1000 OR
+       (q LIKE '%DESC%' AND p->0->'Plan'->>'Scan Direction' <> 'Backward') THEN
+      RAISE EXCEPTION 'ineligible shape lost legacy seeks: %', q;
+    END IF;
+  END LOOP;
+END $$;
+RESET enable_sort;
+-- Leading expression keys keep the legacy walk: the recurrence cannot look up their NDV.
+CREATE TABLE short_expr (id int PRIMARY KEY, bucket int, k int);
+INSERT INTO short_expr SELECT g, g, g % 10 FROM generate_series(1, 10000) g;
+CREATE INDEX NONCONCURRENTLY short_expr_idx ON short_expr ((bucket % 4) ASC, id ASC, k ASC);
+ANALYZE short_expr;
+DO $$
+DECLARE p json;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, DIST, DEBUG, FORMAT JSON) /*+ IndexScan(short_expr short_expr_idx) */ SELECT * FROM short_expr WHERE k = 3' INTO p;
+  IF p->0->'Plan'->>'Estimated Nexts' IS NULL OR
+     (p->0->'Plan'->>'Estimated Nexts')::float8 < 9000 THEN
+    RAISE EXCEPTION 'expression prefix must keep legacy nexts';
+  END IF;
+END $$;
+-- About 1.5 rows per prefix group (0 < q < 1): seeks and nexts both fall between
+-- the walk (no suffix condition) and the legacy estimate (backward scan).
+CREATE TABLE short_mid (a int, b int, k int, PRIMARY KEY (a ASC, b ASC, k ASC));
+INSERT INTO short_mid SELECT g % 100, (g / 100) % 67, g FROM generate_series(1, 10000) g;
+CREATE STATISTICS short_mid_ndv (ndistinct) ON a, b FROM short_mid;
+ANALYZE short_mid;
+SET enable_sort = off;
+DO $$
+DECLARE
+  mid json;
+  walk json;
+  legacy json;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, DIST, DEBUG, FORMAT JSON) /*+ IndexScan(short_mid) */ SELECT * FROM short_mid WHERE k = 3' INTO mid;
+  EXECUTE 'EXPLAIN (ANALYZE, DIST, DEBUG, FORMAT JSON) /*+ IndexScan(short_mid) */ SELECT * FROM short_mid ORDER BY a, b, k' INTO walk;
+  EXECUTE 'EXPLAIN (ANALYZE, DIST, DEBUG, FORMAT JSON) /*+ IndexScan(short_mid) */ SELECT * FROM short_mid WHERE k = 3 ORDER BY a DESC, b DESC' INTO legacy;
+  mid := mid->0->'Plan';
+  walk := walk->0->'Plan';
+  legacy := legacy->0->'Plan';
+  IF legacy->>'Scan Direction' <> 'Backward' OR
+     (mid->>'Estimated Seeks')::float8 <= (walk->>'Estimated Seeks')::float8 OR
+     (mid->>'Estimated Seeks')::float8 >= (legacy->>'Estimated Seeks')::float8 OR
+     (mid->>'Estimated Nexts')::float8 <= (walk->>'Estimated Nexts')::float8 OR
+     (mid->>'Estimated Nexts')::float8 >= (legacy->>'Estimated Prevs')::float8 THEN
+    RAISE EXCEPTION 'partial occupancy must interpolate seeks and nexts: % % %', mid, walk, legacy;
+  END IF;
+END $$;
+RESET enable_sort;
