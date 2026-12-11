@@ -13,6 +13,7 @@
 
 #include "yb/docdb/ql_rocksdb_storage.h"
 
+#include <cmath>
 #include <optional>
 #include <utility>
 
@@ -28,13 +29,42 @@
 #include "yb/docdb/doc_rowwise_iterator.h"
 #include "yb/docdb/doc_ql_scanspec.h"
 #include "yb/docdb/docdb_statistics.h"
+#include "yb/docdb/sample_block_resolver.h"
 
+#include "yb/rocksdb/db.h"
 #include "yb/rocksdb/util/statistics.h"
 
 #include "yb/qlexpr/ql_expr_util.h"
 
+#include "yb/util/flag_validators.h"
+#include "yb/util/flags.h"
+#include "yb/util/math_util.h"
+#include "yb/util/random_util.h"
 #include "yb/util/result.h"
 #include "yb/util/status_format.h"
+
+DECLARE_bool(rocksdb_write_cumulative_index_entry_counts);
+
+DEFINE_RUNTIME_PREVIEW_bool(ysql_docdb_blocks_sampling_use_position, false,
+    "Have ANALYZE pick sample blocks by position, using the counts that "
+    "rocksdb_write_cumulative_index_entry_counts writes into SST indexes. Requires that flag to be "
+    "on. A tablet walks the merged SST index instead if any of its SST files has a multi-level "
+    "index without cumulative entry counts, such as one written before the counts were on, or a "
+    "single-level index with index_block_restart_interval > 1.");
+
+DEFINE_validator(ysql_docdb_blocks_sampling_use_position,
+    FLAG_REQUIRES_FLAG_VALIDATOR(rocksdb_write_cumulative_index_entry_counts));
+
+DEFINE_RUNTIME_uint32(ysql_docdb_blocks_sampling_min_sst_index_entries_per_pick, 3,
+    "ANALYZE walks a tablet's merged SST index instead of picking sample blocks by position when "
+    "the tablet has fewer than this many SST index entries per pick. 0 always picks by position.");
+TAG_FLAG(ysql_docdb_blocks_sampling_min_sst_index_entries_per_pick, hidden);
+
+DEFINE_RUNTIME_uint32(ysql_docdb_blocks_sampling_extra_picks_percent, 15,
+    "Extra percent of positions ANALYZE draws when picking sample blocks by position, to make up "
+    "for positions that own no block. If too few blocks are found to fill the sample, the "
+    "tablet's merged SST index is walked instead.");
+TAG_FLAG(ysql_docdb_blocks_sampling_extra_picks_percent, hidden);
 
 namespace yb::docdb {
 
@@ -305,17 +335,6 @@ Result<Slice> ExtractDocKey(Slice encoded_key) {
   const auto doc_key_size = VERIFY_RESULT(
       dockv::DocKey::EncodedSize(encoded_key, dockv::DocKeyPart::kWholeDocKey));
   return Slice(encoded_key.data(), doc_key_size);
-}
-
-// If encoded_key_prefix contains full encoded doc key - extract encoded doc key and return it.
-// Otherwise, return encoded_key itself.
-Slice TryExtractDocKey(Slice encoded_key) {
-  const auto doc_key_size =
-      dockv::DocKey::TryGetEncodedSize(encoded_key, dockv::DocKeyPart::kWholeDocKey);
-  if (doc_key_size) {
-    return Slice(encoded_key.data(), *doc_key_size);
-  }
-  return encoded_key;
 }
 
 class SampleBlocksIterator {
@@ -648,7 +667,106 @@ void PutSampleBlockToReservoir(const std::pair<Slice, Slice> sample_block, size_
   (*reservoir)[index] = std::move(adjusted_sample_block_bounds);
 }
 
+// Whether walking the merged SST index is cheaper than resolving num_positions of its
+// num_sst_index_entries entries by position.
+bool WalkIsCheaper(uint64_t num_sst_index_entries, uint64_t num_positions) {
+  return num_sst_index_entries <
+      num_positions * FLAGS_ysql_docdb_blocks_sampling_min_sst_index_entries_per_pick;
+}
+
+// Returns a sparse reservoir for pggate to merge by slot index. Blocks first fill the slots not
+// yet collected, then replace uniformly random collected slots.
+YQLStorageIf::SampleBlocksReservoir PlaceInReservoir(
+    std::vector<SampleBlock> blocks, size_t num_blocks_for_sample,
+    YQLStorageIf::BlocksSamplingState* state) {
+  YQLStorageIf::SampleBlocksReservoir reservoir(num_blocks_for_sample);
+  const auto num_collected = state->num_blocks_collected;
+  const auto num_free = num_blocks_for_sample - std::min(num_collected, num_blocks_for_sample);
+  const auto num_filled = std::min(blocks.size(), num_free);
+  auto block_it = blocks.begin();
+  for (size_t slot = num_collected; slot != num_collected + num_filled; ++slot) {
+    reservoir[slot] = std::move(*block_it++);
+  }
+  const auto num_evicted = static_cast<uint64_t>(blocks.end() - block_it);
+  for (const auto slot : FloydSample(num_collected, num_evicted, /* rng = */ nullptr)) {
+    reservoir[slot] = std::move(*block_it++);
+  }
+  state->num_blocks_collected += num_filled;
+  return reservoir;
+}
+
 } // namespace
+
+Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::GetSampleBlocksByPosition(
+    const rocksdb::ReadOptions& read_options, const KeyBounds& bounds,
+    size_t num_blocks_for_sample, BlocksSamplingState* state) const {
+  SCHECK_LE(state->num_blocks_collected, num_blocks_for_sample, InvalidArgument,
+            "Sampling state has more blocks collected than the sample size");
+  auto sst_files = VERIFY_RESULT(doc_db_.regular->NewSstFileIndexIterators(read_options));
+  SampleBlockResolver resolver(*sst_files, bounds);
+  RETURN_NOT_OK(resolver.Init());
+  // Includes the resolver's one item for the tail block.
+  const auto num_sst_index_entries = resolver.num_items();
+  const auto num_blocks_processed = state->num_blocks_processed;
+  const auto num_candidates = num_blocks_processed + num_sst_index_entries;
+  const auto pool_size = std::min<uint64_t>(num_candidates, ceil_div<uint64_t>(
+      num_blocks_for_sample * (100 + FLAGS_ysql_docdb_blocks_sampling_extra_picks_percent), 100));
+  // Earlier tablets' blocks are candidates too, so this tablet gets its fair share of the sample.
+  auto pool = FloydSample(num_candidates, pool_size, /* rng = */ nullptr);
+  const uint64_t num_pool_in_tablet =
+      pool.end() - std::lower_bound(pool.begin(), pool.end(), num_blocks_processed);
+  if (WalkIsCheaper(num_sst_index_entries, num_pool_in_tablet)) {
+    return STATUS_FORMAT(
+        NotSupported,
+        "Cheaper to walk the merged SST index than to pick $0 of $1 SST index entries by position",
+        num_pool_in_tablet, num_sst_index_entries);
+  }
+  // Taking the pool in random order until the sample is full keeps the sample uniform.
+  std::shuffle(pool.begin(), pool.end(), ThreadLocalRandom());
+
+  uint64_t num_earlier_accepted = 0;
+  uint64_t num_resolved = 0;
+  std::vector<SampleBlock> blocks;
+  for (const auto value : pool) {
+    if (num_earlier_accepted + blocks.size() == num_blocks_for_sample) {
+      break;
+    }
+    // Values below num_blocks_processed are earlier tablets' blocks. They stay in the sample, no
+    // lookup needed.
+    if (value < num_blocks_processed) {
+      ++num_earlier_accepted;
+      continue;
+    }
+    auto block = VERIFY_RESULT(resolver.Resolve(value - num_blocks_processed));
+    ++num_resolved;
+    if (block) {
+      blocks.push_back(std::move(*block));
+    }
+  }
+
+  const auto num_accepted = num_earlier_accepted + blocks.size();
+  // Too few accepted would under-sample this tablet, unless the pool held all its positions. This
+  // walk should rarely happen: it needs more of this tablet's picks dropped than the extra
+  // picks make up for.
+  if (num_accepted < num_blocks_for_sample && num_pool_in_tablet < num_sst_index_entries) {
+    return STATUS_FORMAT(
+        NotSupported, "Pool of $0 values ($1 in this tablet) accepted only $2 for $3 slots",
+        pool.size(), num_pool_in_tablet, num_accepted, num_blocks_for_sample);
+  }
+
+  // pggate scales its row estimate by num_blocks_processed / num_blocks_collected, so count the
+  // sample blocks the walk would have seen: the entries less the share of resolved picks dropped,
+  // or all entries if none were resolved.
+  const auto num_blocks = num_resolved == 0
+      ? num_sst_index_entries
+      : static_cast<uint64_t>(
+            std::llround(1.0 * num_sst_index_entries * blocks.size() / num_resolved));
+  auto reservoir = PlaceInReservoir(std::move(blocks), num_blocks_for_sample, state);
+  state->num_blocks_processed += num_blocks;
+  LOG_WITH_PREFIX_AND_FUNC(INFO) << "Finished ANALYZE block sampling by position, state: "
+                                 << state->ToString();
+  return reservoir;
+}
 
 Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::GetSampleBlocks(
     std::reference_wrapper<const DocReadContext> doc_read_context,
@@ -680,8 +798,8 @@ Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::GetSampleBlocks(
     scoped_stats = std::make_unique<ScopedStats>(doc_db_, /* vlog_level = */ 2);
   }
 
-  LOG_WITH_PREFIX_AND_FUNC(INFO) << "num_blocks_for_sample: " << num_blocks_for_sample
-                                 << " state: " << state->ToString();
+  LOG_WITH_PREFIX_AND_FUNC(INFO) << "Starting ANALYZE block sampling, num_blocks_for_sample: "
+                                 << num_blocks_for_sample << " state: " << state->ToString();
 
   const auto is_colocated = doc_read_context.get().schema().is_colocated();
 
@@ -715,6 +833,36 @@ Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::GetSampleBlocks(
     read_options.statistics = scoped_stats->docdb_stats.RegularDBStatistics();
   }
 
+  if (FLAGS_ysql_docdb_blocks_sampling_use_position &&
+      blocks_sampling_method == DocDbBlocksSamplingMethod::SPLIT_INTERSECTING_BLOCKS_V3) {
+    auto blocks = GetSampleBlocksByPosition(
+        read_options, KeyBounds(partition_lower_bound_key, partition_upper_bound_key),
+        num_blocks_for_sample, state);
+    if (blocks.ok()) {
+      return blocks;
+    }
+    // NotSupported is expected, for example for a multi-level SST index written without counts.
+    // Other errors, such as Corruption in an SST index, still fall back but are worth a warning.
+    if (blocks.status().IsNotSupported()) {
+      LOG_WITH_PREFIX_AND_FUNC(INFO)
+          << "Walking the merged SST index, can't pick sample blocks by position: "
+          << blocks.status();
+    } else {
+      LOG_WITH_PREFIX_AND_FUNC(WARNING)
+          << "Walking the merged SST index, failed to pick sample blocks by position: "
+          << blocks.status();
+    }
+  }
+
+  return GetSampleBlocksByWalk(
+      read_options, blocks_sampling_method, partition_lower_bound_key, partition_upper_bound_key,
+      num_blocks_for_sample, state);
+}
+
+Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::GetSampleBlocksByWalk(
+    const rocksdb::ReadOptions& read_options, DocDbBlocksSamplingMethod blocks_sampling_method,
+    Slice partition_lower_bound_key, Slice partition_upper_bound_key,
+    size_t num_blocks_for_sample, BlocksSamplingState* state) const {
   // An index block contains one entry per data block, where the key is a string >= last key in that
   // data block and < the first key in the successive data block. The value is the BlockHandle
   // (file offset and length) for the data block.
@@ -723,9 +871,7 @@ Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::GetSampleBlocks(
   auto index_iter =
       doc_db_.regular->NewDataBlockAwareIndexIterator(read_options, rocksdb::SkipLastEntry::kTrue);
 
-  Slice table_rows_start = partition_lower_bound_key.empty()
-                               ? Slice(&dockv::kMinRegularDbTableRowFirstByte, 1)
-                               : partition_lower_bound_key;
+  const auto table_rows_start = TableRowsStart(partition_lower_bound_key);
   index_iter->Seek(table_rows_start);
   if (index_iter->Valid() && index_iter->key() == table_rows_start) {
     // Index iterator points to data block with keys <= table_rows_start, skip it.
@@ -768,7 +914,8 @@ Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::GetSampleBlocks(
     ++state->num_blocks_processed;
   }
 
-  LOG_WITH_PREFIX_AND_FUNC(INFO) << "state: " << state->ToString();
+  LOG_WITH_PREFIX_AND_FUNC(INFO) << "Finished ANALYZE block sampling by walk, state: "
+                                 << state->ToString();
 
   return std::move(blocks_reservoir);
 }
