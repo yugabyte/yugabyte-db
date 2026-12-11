@@ -15,9 +15,10 @@
     description: |
       Checks the network of a provider without creating it, and returns the task that runs the
       checks. The task runs the checks of the v1 provider create with validate=true (the provider
-      validators of the cloud), and also checks that the database ports and the SSH port are open
-      between the provider's subnets and from the YBA host, that the YBA host has a route to each
-      subnet, and that the subnets' CIDRs do not overlap. YBA reaches the cloud with the identity
+      validators of the cloud). It also checks that the database ports (master and tserver RPC,
+      YSQL, YCQL) are open between the provider's subnets, that SSH, the node agent port and the
+      RPC ports are open from the YBA host, that the YBA host has a route to each subnet, and that
+      the subnets' CIDRs do not overlap. YBA reaches the cloud with the identity
       of the YBA host (instance profile, service account or managed identity); the request has no
       credentials. Nothing is saved. Read the result, with an error for each field, with
       getProviderValidation and the task's UUID. The task fails when a check fails.

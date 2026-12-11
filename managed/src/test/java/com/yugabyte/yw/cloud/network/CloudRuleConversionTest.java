@@ -151,6 +151,24 @@ public class CloudRuleConversionTest {
             .setPriority(100)
             .setSourceRanges(List.of("10.9.0.0/16"))
             .setDenied(List.of(new Firewall.Denied().setIPProtocol("tcp").setPorts(List.of("22"))));
+    // A rule for a service account may or may not apply to the nodes.
+    Firewall serviceAccount =
+        new Firewall()
+            .setName("sa")
+            .setTargetServiceAccounts(List.of("nodes@proj.iam.gserviceaccount.com"))
+            .setSourceRanges(List.of("10.0.0.0/8"))
+            .setAllowed(List.of(new Firewall.Allowed().setIPProtocol("tcp")));
+    IngressRule saRule = GcpNetworkFactsCollector.toRules(serviceAccount, nodeTags).get(0);
+    assertEquals(Set.of(Source.UNRESOLVED), saRule.sourceTokens());
+    assertTrue(saRule.sources().isEmpty());
+    assertEquals(
+        ProviderNetworkChecker.Verdict.UNKNOWN,
+        ProviderNetworkChecker.evaluate(
+            List.of(saRule),
+            5433,
+            new ProviderNetworkChecker.TrafficSource(
+                Ipv4Cidr.parse("10.0.1.0/24").get(), true, true)));
+
     IngressRule denyRule = GcpNetworkFactsCollector.toRules(deny, nodeTags).get(0);
     assertFalse(denyRule.allow());
     assertEquals(List.of(Ipv4Cidr.parse("10.9.0.0/16").get()), denyRule.sources());

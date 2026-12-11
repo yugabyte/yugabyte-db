@@ -2386,14 +2386,16 @@ paths:
         checks. The task runs the checks of the v1 provider create with validate=true
         (the provider
 
-        validators of the cloud), and also checks that the database ports and the
-        SSH port are open
+        validators of the cloud). It also checks that the database ports (master and
+        tserver RPC,
 
-        between the provider''s subnets and from the YBA host, that the YBA host has
-        a route to each
+        YSQL, YCQL) are open between the provider''s subnets, that SSH, the node agent
+        port and the
 
-        subnet, and that the subnets'' CIDRs do not overlap. YBA reaches the cloud
-        with the identity
+        RPC ports are open from the YBA host, that the YBA host has a route to each
+        subnet, and that
+
+        the subnets'' CIDRs do not overlap. YBA reaches the cloud with the identity
 
         of the YBA host (instance profile, service account or managed identity); the
         request has no

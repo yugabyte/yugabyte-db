@@ -128,24 +128,38 @@ public class GcpNetworkFactsCollector implements NetworkFactsCollector {
    * All subnets of a GCP network route to each other, and so do networks peered with it. The
    * network has one route table for all regions, so the result is the same for each subnet.
    */
-  private HostRoute hostRoute(
-      GCPProjectApiClient client, String project, String network, Ipv4Cidr hostIp) {
+  HostRoute hostRoute(GCPProjectApiClient client, String project, String network, Ipv4Cidr hostIp) {
     try {
       JsonNode hostInfo = cloudQueryHelper.getCurrentHostInfo(CloudType.gcp);
+      // The metadata gives the host network's name, and the host's project; a shared VPC host
+      // network's project is known only by number. A name alone can match a network of another
+      // project (every project's auto network is "default"): such a match is unknown, not routed.
       String hostNetwork = hostInfo.path("network").asText(null);
+      String hostProject = hostInfo.path("project").asText(null);
+      boolean nameOnlyMatch = false;
       if (network.equals(hostNetwork)) {
-        return new HostRoute(Reach.ROUTED, false, "the YBA host is in network " + network);
+        if (project.equals(hostProject)) {
+          return new HostRoute(Reach.ROUTED, false, "the YBA host is in network " + network);
+        }
+        nameOnlyMatch = true;
       }
       Network gcpNetwork = client.getNetwork(project, network);
       List<NetworkPeering> peerings =
           Optional.ofNullable(gcpNetwork.getPeerings()).orElse(Collections.emptyList());
       for (NetworkPeering peering : peerings) {
-        if (hostNetwork != null
-            && "ACTIVE".equals(peering.getState())
-            && StringUtils.substringAfterLast(peering.getNetwork(), "/").equals(hostNetwork)) {
+        // .../projects/<project>/global/networks/<name>
+        String peerUrl = StringUtils.defaultString(peering.getNetwork());
+        if (hostNetwork == null
+            || !"ACTIVE".equals(peering.getState())
+            || !StringUtils.substringAfterLast(peerUrl, "/").equals(hostNetwork)) {
+          continue;
+        }
+        String peerProject = StringUtils.substringBetween(peerUrl, "/projects/", "/");
+        if (peerProject != null && peerProject.equals(hostProject)) {
           return new HostRoute(
               Reach.ROUTED, false, "network peering " + peering.getName() + " is active");
         }
+        nameOnlyMatch = true;
       }
       String filter =
           String.format("network eq %s", String.format(GCPUtil.NETWORK_SELFLINK, project, network));
@@ -157,6 +171,15 @@ public class GcpNetworkFactsCollector implements NetworkFactsCollector {
             && destination.get().contains(hostIp)) {
           return new HostRoute(Reach.ROUTED, false, "route " + route.getName());
         }
+      }
+      if (nameOnlyMatch) {
+        return new HostRoute(
+            Reach.UNKNOWN,
+            false,
+            String.format(
+                "the YBA host's network is named %s, but YBA could not tell whether it is in"
+                    + " project %s or peered with network %s",
+                hostNetwork, project, network));
       }
       return new HostRoute(
           Reach.NOT_ROUTED,
@@ -177,25 +200,19 @@ public class GcpNetworkFactsCollector implements NetworkFactsCollector {
     boolean nodeTarget =
         !isEmpty(firewall.getTargetTags())
             && firewall.getTargetTags().stream().anyMatch(nodeTags::contains);
-    if (!anyTarget && !nodeTarget) {
+    // YBA doesn't know which service account the nodes run as.
+    boolean serviceAccountTarget =
+        !anyTarget && !nodeTarget && !isEmpty(firewall.getTargetServiceAccounts());
+    if (!anyTarget && !nodeTarget && !serviceAccountTarget) {
       return List.of();
     }
     List<Ipv4Cidr> sources = new ArrayList<>();
     Set<Source> tokens = EnumSet.noneOf(Source.class);
-    Optional.ofNullable(firewall.getSourceRanges())
-        .orElse(Collections.emptyList())
-        .forEach(
-            r ->
-                Ipv4Cidr.parse(r)
-                    .ifPresent(c -> AwsNetworkFactsCollector.addSource(c, sources, tokens)));
-    if (!isEmpty(firewall.getSourceTags())) {
-      tokens.add(
-          firewall.getSourceTags().stream().anyMatch(nodeTags::contains)
-              ? Source.NODES
-              : Source.UNRESOLVED);
-    }
-    if (!isEmpty(firewall.getSourceServiceAccounts())) {
+    if (serviceAccountTarget) {
+      // The rule may or may not apply to the nodes: its decision is unknown.
       tokens.add(Source.UNRESOLVED);
+    } else {
+      addSources(firewall, nodeTags, sources, tokens);
     }
     int priority = firewall.getPriority() == null ? 1000 : firewall.getPriority();
     List<IngressRule> rules = new ArrayList<>();
@@ -226,6 +243,25 @@ public class GcpNetworkFactsCollector implements NetworkFactsCollector {
       }
     }
     return rules;
+  }
+
+  private static void addSources(
+      Firewall firewall, Set<String> nodeTags, List<Ipv4Cidr> sources, Set<Source> tokens) {
+    Optional.ofNullable(firewall.getSourceRanges())
+        .orElse(Collections.emptyList())
+        .forEach(
+            r ->
+                Ipv4Cidr.parse(r)
+                    .ifPresent(c -> AwsNetworkFactsCollector.addSource(c, sources, tokens)));
+    if (!isEmpty(firewall.getSourceTags())) {
+      tokens.add(
+          firewall.getSourceTags().stream().anyMatch(nodeTags::contains)
+              ? Source.NODES
+              : Source.UNRESOLVED);
+    }
+    if (!isEmpty(firewall.getSourceServiceAccounts())) {
+      tokens.add(Source.UNRESOLVED);
+    }
   }
 
   private static Optional<IngressRule> toRule(
