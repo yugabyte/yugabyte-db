@@ -242,15 +242,17 @@ public class CloudResourcesApiTest extends FakeDBApplication {
   }
 
   @Test
-  public void readOnlyUserIsAllowed() {
-    when(awsLookup.listNetworks(any())).thenReturn(new Page<>(List.of(), false));
+  public void readOnlyUserIsUnauthorized() {
     Users readOnly =
         ModelFactory.testUser(
             Customer.getOrBadRequest(customerUuid), "ro@example.com", Users.Role.ReadOnly);
 
+    // The lookups use the host identity in any project or subscription it reaches, so they need
+    // the permission to create a provider. The authorization layer answers its absence with 401.
     Result result = get("aws/networks?region=us-west-2", readOnly.upsertApiToken());
 
-    assertEquals(contentAsString(result), OK, result.status());
+    assertEquals(contentAsString(result), UNAUTHORIZED, result.status());
+    verifyNoInteractions(awsLookup);
   }
 
   @Test

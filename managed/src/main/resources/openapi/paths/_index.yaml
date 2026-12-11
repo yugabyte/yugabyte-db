@@ -746,7 +746,7 @@
       '400':
         description: 'Invalid request: a required query parameter is missing, a parameter does not apply to the cloud, or the lookup is not supported for the cloud'
       '401':
-        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no read permission on the customer'
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no create permission on the customer (as for creating a provider)'
       '500':
         description: Server error
       '502':
@@ -759,7 +759,7 @@
     x-yba-api-authz:
       - requiredPermission:
           resourceType: other
-          action: read
+          action: create
         resourceLocation:
           path: customers
           sourceType: endpoint
@@ -833,7 +833,7 @@
       '400':
         description: 'Invalid request: a required query parameter is missing, a parameter does not apply to the cloud, or the lookup is not supported for the cloud'
       '401':
-        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no read permission on the customer'
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no create permission on the customer (as for creating a provider)'
       '404':
         description: 'The network does not exist, or the YBA host identity cannot see it'
       '500':
@@ -848,7 +848,7 @@
     x-yba-api-authz:
       - requiredPermission:
           resourceType: other
-          action: read
+          action: create
         resourceLocation:
           path: customers
           sourceType: endpoint
@@ -915,7 +915,7 @@
       '400':
         description: 'Invalid request: a required query parameter is missing, a parameter does not apply to the cloud, or the lookup is not supported for the cloud'
       '401':
-        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no read permission on the customer'
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no create permission on the customer (as for creating a provider)'
       '404':
         description: 'The network does not exist, or the YBA host identity cannot see it'
       '500':
@@ -930,7 +930,7 @@
     x-yba-api-authz:
       - requiredPermission:
           resourceType: other
-          action: read
+          action: create
         resourceLocation:
           path: customers
           sourceType: endpoint
@@ -984,7 +984,7 @@
       '400':
         description: 'Invalid request: a required query parameter is missing, a parameter does not apply to the cloud, or the lookup is not supported for the cloud'
       '401':
-        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no read permission on the customer'
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no create permission on the customer (as for creating a provider)'
       '404':
         description: 'The network does not exist, or the YBA host identity cannot see it'
       '500':
@@ -999,7 +999,7 @@
     x-yba-api-authz:
       - requiredPermission:
           resourceType: other
-          action: read
+          action: create
         resourceLocation:
           path: customers
           sourceType: endpoint
