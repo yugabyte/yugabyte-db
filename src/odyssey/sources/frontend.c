@@ -3230,6 +3230,28 @@ void od_frontend(void *arg)
 				 client->yb_ycm_client_addr, client->yb_ycm_client_port);
 	}
 
+	/*
+	 * YB: The address and port the logical client connected to, for
+	 * inet_server_addr() and inet_server_port(), sent the same way as the
+	 * client's. The port always equals the ysql_conn_mgr_port flag, and so
+	 * does the address when pgsql_proxy_bind_address names a single one, so
+	 * Postgres could read both from the tserver. But a wildcard or
+	 * multi-address bind accepts on several addresses, and only this socket
+	 * knows which one the client used. Take both from it, the source of
+	 * truth, rather than keep a second path for the port.
+	 */
+	char server_ip[64];
+	od_getsockname(client->io.io, server_ip, sizeof(server_ip), 1, 0);
+	if (server_ip[0] != '\0' && server_ip[0] != '<') {
+		snprintf(client->yb_ycm_server_addr,
+			 sizeof(client->yb_ycm_server_addr), "%s", server_ip);
+		od_getsockname(client->io.io, client->yb_ycm_server_port,
+			       sizeof(client->yb_ycm_server_port), 0, 1);
+		od_debug(&instance->logger, "startup", client, NULL,
+				 "client " YB_YCM_SERVER_ADDR " = %s, " YB_YCM_SERVER_PORT " = %s",
+				 client->yb_ycm_server_addr, client->yb_ycm_server_port);
+	}
+
 	/* client authentication */
 	if (rc == OK_RESPONSE)
 		rc = od_auth_frontend(client);

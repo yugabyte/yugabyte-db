@@ -5857,6 +5857,27 @@
   assign_hook => 'yb_is_client_ysqlconnmgr_assign_hook',
 },
 
+# YB: Written by YSQL Connection Manager like yb_ycm_internal_client_addr and
+# yb_ycm_internal_client_port; inet_server_addr() and inet_server_port()
+# report them.
+{ name => 'yb_ycm_internal_server_addr', type => 'string', context => 'PGC_BACKEND', group => 'UNGROUPED',
+  short_desc => 'IP address of YSQL Connection Manager that the logical client connected to.',
+  flags => 'GUC_NOT_IN_SAMPLE | GUC_NO_SHOW_ALL',
+  variable => 'yb_ycm_internal_server_addr',
+  boot_val => '""',
+  check_hook => 'check_yb_conn_mgr_server_addr',
+},
+
+{ name => 'yb_ycm_internal_server_port', type => 'int', context => 'PGC_BACKEND', group => 'UNGROUPED',
+  short_desc => 'TCP port of YSQL Connection Manager that the logical client connected to.',
+  flags => 'GUC_NOT_IN_SAMPLE | GUC_NO_SHOW_ALL',
+  variable => 'yb_ycm_internal_server_port',
+  boot_val => '-1',
+  min => '-1',
+  max => '65535',
+  check_hook => 'check_yb_conn_mgr_server_port',
+},
+
 { name => 'yb_ycm_internal_use_tserver_key_auth', type => 'bool', context => 'PGC_BACKEND', group => 'UNGROUPED',
   short_desc => 'If set, the client connection will be authenticated via \'yb-tserver-key\' auth',
   flags => 'GUC_NOT_IN_SAMPLE',
