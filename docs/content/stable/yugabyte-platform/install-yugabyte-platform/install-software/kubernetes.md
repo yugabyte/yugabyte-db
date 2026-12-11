@@ -513,25 +513,31 @@ In addition, it is recommended to set a large initial storage size, because resi
 
 ## Enable FIPS
 
-Available in YugabyteDB Anywhere v2026.1.1.0 and later.
+Available in YugabyteDB Anywhere v2026.1.1.0 and later. In v2026.2 and later, FIPS mode uses FIPS 140-3 validated cryptographic modules {{<tags/feature/ea idea="1214">}}. Earlier versions use FIPS 140-2.
 
-You can install YugabyteDB Anywhere in FIPS-compliant mode on Kubernetes.
+You can install YugabyteDB Anywhere in FIPS mode on Kubernetes. In FIPS mode, YugabyteDB Anywhere uses FIPS-validated cryptographic modules (OpenSSL and BouncyCastle), enforces the FIPS password policy, and rejects certificates, key types, and flags that FIPS doesn't allow.
 
-To enable FIPS, add the following to your values file when you install YugabyteDB Anywhere:
+To enable FIPS, add the following to your values file when you install YugabyteDB Anywhere. The two settings must match, or the Helm chart fails to render.
 
 ```yaml
 # yba-values.yaml
 yugaware:
   fips:
     enabled: true
+perf-advisor-chart:
+  fips:
+    enabled: true
 ```
 
-After YugabyteDB Anywhere is installed in FIPS mode, create a Kubernetes provider configuration and create universes as usual. Universes are deployed with FIPS enabled automatically.
+After YugabyteDB Anywhere is installed in FIPS mode, create a provider configuration and create universes as usual. Universes are deployed with FIPS enabled automatically: YB-Master and YB-TServer run with the [openssl_require_fips](../../../../reference/configuration/yb-tserver/#openssl-require-fips) flag set to true.
+
+To install YugabyteDB Anywhere in FIPS mode on a VM, see [Enable FIPS](../installer/#enable-fips) for YBA Installer.
 
 Keep the following limitations in mind:
 
-- FIPS-enabled YugabyteDB Anywhere is only supported in Kubernetes environments.
-- Only the Kubernetes cloud provider supports FIPS-compliant universes.
+- In v2026.2 and later, FIPS-compliant universes are supported on AWS, GCP, Azure, OCI, on-premises, and Kubernetes providers. In earlier versions, only the Kubernetes provider is supported.
+- Universes must run YugabyteDB v2025.2.0.0 or later.
+- The database password must be at least 14 characters.
 - A FIPS-enabled YugabyteDB Anywhere always creates FIPS-enabled universes. You can't create a non-FIPS universe from a FIPS-enabled YugabyteDB Anywhere.
 - You can't upgrade an existing YugabyteDB Anywhere installation or an existing universe to become FIPS-compliant. Only greenfield deployments are supported.
 

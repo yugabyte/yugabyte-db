@@ -510,11 +510,9 @@ For record type `MODIFIED_COLUMNS_OLD_AND_NEW_IMAGES`, the update and delete rec
 
 ### Updating or deleting a row inserted in the same transaction
 
-By default, if a row is updated or deleted in the same transaction in which it was inserted, CDC cannot retrieve the before-image values for the UPDATE / DELETE event, because the before-image is derived only from the row's last committed state (the value before the transaction began), and no such state exists yet. If the before image record type is not CHANGE, then CDC will throw an error while processing such events.
+If a row is updated or deleted in the same transaction in which it was inserted, no committed state exists for the row before the transaction. How CDC computes the before-image for the UPDATE / DELETE event depends on the following YB-TServer flags:
 
-You can handle this scenario in one of two ways:
-
-- **Populate the actual intra-transactional before-image (recommended).** Set the YB-TServer flag [cdc_enable_intra_transactional_before_image](../../../../reference/configuration/yb-tserver/#cdc-enable-intra-transactional-before-image) to true. CDC then reads the row's effective value immediately before the operation, including changes made earlier in the same transaction, so the UPDATE / DELETE no longer errors and its before-image reports the real value instead of being unavailable. This also applies when a row is modified multiple times in one transaction: each UPDATE / DELETE reports the value written by the preceding operation as its before-image.
+- **Populate the actual intra-transactional before-image (default).** The YB-TServer flag [cdc_enable_intra_transactional_before_image](../../../../reference/configuration/yb-tserver/#cdc-enable-intra-transactional-before-image) is true by default in v2026.2.0 and later. CDC reads the row's effective value immediately before the operation, including changes made earlier in the same transaction, so the UPDATE / DELETE no longer errors and its before-image reports the real value instead of being unavailable. This also applies when a row is modified multiple times in one transaction: each UPDATE / DELETE reports the value written by the preceding operation as its before-image.
 
   For example:
 
@@ -526,6 +524,8 @@ You can handle this scenario in one of two ways:
     DELETE FROM t WHERE id = 1;         -- before-image of v: 30
   COMMIT;
   ```
+
+  If you set this flag to false, the before-image is derived only from the row's last committed state, which doesn't exist yet. If the before image record type is not CHANGE, CDC throws an error while processing such events.
 
 - **Emit a null before-image (fallback).** Set the YB-TServer flag [cdc_send_null_before_image_if_not_exists](../../../../reference/configuration/yb-tserver/#cdc-send-null-before-image-if-not-exists) to true. With this flag enabled, CDC sends a null before-image for such events instead of failing with an error. The before-image is not populated with the intra-transactional value. This is a runtime flag, so it can be changed without a YB-TServer restart.
 

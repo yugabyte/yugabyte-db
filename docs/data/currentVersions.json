@@ -10,9 +10,9 @@
       "appVersion": "2026.2.0.0-b65",
       "isStable": true,
       "isLTS": true,
-      "initialRelease": "2026-12-09",
-      "endOfMaintenance": "2028-12-09",
-      "endOfLife": "2029-06-09"
+      "initialRelease": "2026-12-17",
+      "endOfMaintenance": "2028-12-17",
+      "endOfLife": "2029-06-17"
     },
     {
       "series": "v2026.1",
