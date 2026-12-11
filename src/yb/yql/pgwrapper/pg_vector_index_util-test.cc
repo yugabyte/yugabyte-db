@@ -11,6 +11,7 @@
 // under the License.
 //
 
+#include "yb/client/snapshot_test_util.h"
 #include "yb/client/table.h"
 
 #include "yb/docdb/doc_vector_index.h"
@@ -1513,6 +1514,39 @@ TEST_F(PgVectorIndexSplitTest, SplitBackfilledTabletDuringCreateIndex) {
   auto query_vector = Vector(RandomUniformInt<size_t>(0, kNumRows - 1));
   auto num_found = ASSERT_RESULT(FetchAndVerifyOrder(conn, query_vector, kNumRows));
   ASSERT_EQ(num_found, kNumRows);
+}
+
+// A restore to a time uses a later snapshot, whose vector index keeps the vectors of rows the
+// restore removes. The restore records a vector deletion, so that a search checks the rows of its
+// candidates and skips those vectors, see #34971.
+TEST_F(PgVectorIndexUtilTest, RestoreToTimeSkipsRemovedVectors) {
+  client::SnapshotTestUtil snapshot_util;
+  snapshot_util.SetProxy(&client_->proxy_cache());
+  snapshot_util.SetCluster(cluster_.get());
+
+  constexpr size_t kNumRows = 10;
+  constexpr size_t kNumRemovedRows = 300;
+  auto conn = ASSERT_RESULT(MakeIndex());
+  ASSERT_OK(InsertRows(conn, 1, kNumRows));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  auto schedule_id = ASSERT_RESULT(snapshot_util.CreateSchedule(
+      nullptr, YQL_DATABASE_PGSQL, DbName(),
+      client::WaitSnapshot::kTrue, 1s * kTimeMultiplier, 60s * kTimeMultiplier));
+  auto restore_at = cluster_->mini_master(0)->Now();
+  // Closer to the query vector than any of the restored rows.
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO test SELECT i, ('[' || v || ', ' || v || ', ' || v || ']')::vector "
+      "FROM generate_series($0, $1) i, LATERAL (SELECT i * 0.0001 AS v) t",
+      kNumRows + 1, kNumRows + kNumRemovedRows));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_OK(cluster_->FlushTablets());
+  ASSERT_OK(snapshot_util.WaitScheduleSnapshot(schedule_id, cluster_->mini_master(0)->Now()));
+  ASSERT_OK(snapshot_util.RestoreSnapshotSchedule(schedule_id, restore_at));
+
+  conn = ASSERT_RESULT(Connect());
+  // Without the vector deletion, the search does not check the rows of its candidates.
+  ASSERT_OK(conn.Execute("SET statement_timeout = '60s'"));
+  ASSERT_EQ(ASSERT_RESULT(NearestIds(conn, 3)), "[1, 2, 3]");
 }
 
 }  // namespace yb::pgwrapper
