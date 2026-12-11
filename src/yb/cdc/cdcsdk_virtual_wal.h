@@ -74,8 +74,7 @@ class CDCSDKVirtualWAL {
       const std::unordered_set<TableId>& new_tables,
       const std::unordered_map<uint32_t, uint32_t>& new_oid_to_relfilenode, const HostPort hostport,
       const CoarseTimePoint deadline,
-      const std::unordered_set<uint32_t>& parent_partition_table_oids,
-      std::optional<bool> parent_partition_table_oids_known);
+      const std::unordered_set<uint32_t>& parent_partition_table_oids);
 
   xrepl::StreamId GetStreamId();
 
@@ -250,9 +249,7 @@ class CDCSDKVirtualWAL {
     kTableRewritten,
     kTableDropped,
     kReplicationOriginChanged,
-    // A pg_inherits row added or removed under a published partitioned table: ATTACH / DETACH /
-    // CREATE TABLE ... PARTITION OF. Takes the explicit-ALTER path so the walsender resets its
-    // per-relation publish caches.
+    // A pg_inherits row added or removed under a published partitioned table (ATTACH / DETACH).
     kPartitionHierarchyChanged,
   };
 
@@ -447,18 +444,14 @@ class CDCSDKVirtualWAL {
   // Used to detect partition attach/detach operations.
   TableId pg_inherits_table_id_;
 
-  // OIDs of partitioned (parent) tables in the publication. Passed from walsender during InitVWAL.
-  // Used to filter pg_inherits changes so that only ATTACH/DETACH of partitions belonging to
-  // published partitioned tables trigger a publication refresh.
+  // Published partitioned tables; only ATTACH/DETACH under these triggers a publication refresh.
   std::unordered_set<uint32_t> parent_partition_table_oids_;
 
   // True when parent_partition_table_oids_ was populated by a walsender that knows the field
   // (even if empty).
   bool parent_partition_table_oids_known_ = false;
 
-  // True when this stream polls pg_inherits: created with the dynamic partition tables flag on,
-  // implicit refresh, not FOR ALL TABLES. Gates the refresh-time start point and parking of
-  // removed tablets, so other streams keep their previous behavior.
+  // Stream tracks ATTACH/DETACH (flag on, not FOR ALL TABLES); other streams keep old behavior.
   bool poll_pg_inherits_ = false;
 
   // The PG database OID for the namespace on which this virtual WAL is polling.

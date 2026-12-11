@@ -9080,6 +9080,56 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     conn.close();
   }
 
+  // Changing publish_via_partition_root mid-stream changes only the name rows go out under: the
+  // same leaves are streamed, and ATTACH is still detected after the change.
+  @Test
+  public void testPartitionedTableAlterPublishViaPartitionRoot() throws Exception {
+    setFlagsForDynamicTablesTest(super.getTServerFlags(), super.getMasterFlags(),
+        false /* usePubRefresh */, false /* streamTablesWithoutPrimaryKey */);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE pt_avr (a int primary key, b text) PARTITION BY RANGE (a)");
+      stmt.execute("CREATE TABLE pt_avr_p1 PARTITION OF pt_avr FOR VALUES FROM (1) TO (100)");
+      stmt.execute("CREATE TABLE pt_avr_p2 (a int primary key, b text)");
+      stmt.execute("CREATE PUBLICATION pub_avr FOR TABLE pt_avr");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_avr_slot", YB_OUTPUT_PLUGIN_NAME);
+    PGReplicationStream stream = openStream(conn, "test_avr_slot", "pub_avr", 0);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO pt_avr VALUES (1, 'leaf')");
+    }
+    List<PgOutputMessage> streamed = new ArrayList<>(receiveThroughInsert(stream, "1", "leaf"));
+    assertEquals(relationMessage("pt_avr_p1", 'c'), relationForInsert(streamed, "1", "leaf"));
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("ALTER PUBLICATION pub_avr SET (publish_via_partition_root = true)");
+      stmt.execute("INSERT INTO pt_avr VALUES (2, 'root')");
+      stmt.execute("ALTER TABLE pt_avr ATTACH PARTITION pt_avr_p2 "
+          + "FOR VALUES FROM (100) TO (200)");
+      stmt.execute("INSERT INTO pt_avr VALUES (100, 'root')");
+    }
+    streamed.addAll(receiveThroughInsert(stream, "100", "root"));
+    assertEquals(relationMessage("pt_avr", 'c'), relationForInsert(streamed, "2", "root"));
+    assertEquals(relationMessage("pt_avr", 'c'), relationForInsert(streamed, "100", "root"));
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("ALTER PUBLICATION pub_avr SET (publish_via_partition_root = false)");
+      stmt.execute("INSERT INTO pt_avr VALUES (3, 'leaf')");
+      stmt.execute("INSERT INTO pt_avr VALUES (101, 'leaf')");
+    }
+    streamed.addAll(receiveThroughInsert(stream, "101", "leaf"));
+    assertEquals(relationMessage("pt_avr_p1", 'c'), relationForInsert(streamed, "3", "leaf"));
+    assertEquals(relationMessage("pt_avr_p2", 'c'), relationForInsert(streamed, "101", "leaf"));
+
+    stream.close();
+    replConnection.dropReplicationSlot("test_avr_slot");
+    conn.close();
+  }
+
   // On a colocated tablet VWAL ships rows of unpublished tables too, so the walsender caches the
   // standalone table as unpublished before it is attached.
   @Test

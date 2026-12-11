@@ -377,7 +377,6 @@ YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables,
 	if (publication_names != NIL)
 	{
 		YbPgInheritsCacheInvalidate(InvalidOid);
-
 		yb_publications =
 			YBGetPublicationsByNames(publication_names, false /* missing_ok */ );
 

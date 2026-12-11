@@ -1964,7 +1964,6 @@ class PgClient::Impl : public BigDataFetcher {
       for (const auto& parent_oid : parent_partition_table_oids) {
         req.add_parent_partition_table_oid(parent_oid);
       }
-      req.set_parent_partition_table_oids_known(true);
     }
 
     cdc::UpdatePublicationTableListResponsePB resp;

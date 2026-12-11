@@ -311,7 +311,6 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
   if (detect_publication_changes_implicitly_) {
     pub_all_tables_ = pub_all_tables;
     publications_list_ = std::move(publications_list);
-    // parent_partition_table_oids is a const reference; std::move would still copy.
     parent_partition_table_oids_ = parent_partition_table_oids;
     parent_partition_table_oids_known_ = parent_partition_table_oids_known;
 
@@ -323,7 +322,6 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
     pg_inherits_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgInheritsOid);
     pg_replication_origin_table_id_ = GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid);
     pg_publication_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgPublicationOid);
-
     table_list.emplace(pg_class_table_id_);
     table_list.emplace(pg_publication_rel_table_id_);
     table_list.emplace(pg_replication_origin_table_id_);
@@ -1989,8 +1987,7 @@ Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
     const std::unordered_set<TableId>& new_tables,
     const std::unordered_map<uint32_t, uint32_t>& new_oid_to_relfilenode, const HostPort hostport,
     const CoarseTimePoint deadline,
-    const std::unordered_set<uint32_t>& parent_partition_table_oids,
-    std::optional<bool> parent_partition_table_oids_known) {
+    const std::unordered_set<uint32_t>& parent_partition_table_oids) {
   std::unordered_set<TableId> tables_to_be_added;
   std::unordered_set<TableId> tables_to_be_removed;
 
@@ -1998,9 +1995,6 @@ Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
   // reflects the latest published partitioned tables (e.g. after ALTER PUBLICATION ADD TABLE adds
   // a new partitioned table).
   parent_partition_table_oids_ = parent_partition_table_oids;
-  if (parent_partition_table_oids_known.has_value()) {
-    parent_partition_table_oids_known_ = *parent_partition_table_oids_known;
-  }
 
   for (auto table_id : new_tables) {
     if (!publication_table_list_.contains(table_id)) {
@@ -2035,10 +2029,8 @@ Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
             Format("Error fetching tablet list & checkpoints for table_id: $0", table_id));
         RETURN_NOT_OK(s);
       }
-      // A table removed and re-added before its tablet drained (DETACH then ATTACH, or DROP/ADD
-      // TABLE) still has its old polling state and queue, which GetTabletListAndCheckpoint keeps.
-      // Un-park it and skip only what was committed while the table was out of the publication.
-      // Its checkpoint is left alone: unfetched records up to the removal must still ship.
+      // The table left the publication and came back before VWAL was done with its tablet.
+      // Keep reading from where it stopped, but skip records committed while it was out.
       for (const auto& tablet_id : GetTabletsForTable(table_id)) {
         auto cutoff_it = tablets_pending_drop_from_poll_.find(tablet_id);
         if (cutoff_it == tablets_pending_drop_from_poll_.end()) {
@@ -2294,10 +2286,8 @@ CDCSDKVirtualWAL::PubRefreshTrigger CDCSDKVirtualWAL::DeterminePubRefreshFromMas
 
     return PubRefreshTrigger::kPublicationTableChanged;
   } else if (table_id == pg_inherits_table_id_) {
-    // FOR ALL TABLES already includes every user table. ATTACH/DETACH do not change that set;
-    // CREATE TABLE ... PARTITION OF is handled via pg_class INSERT (relkind 'r').
-    // Old walsender (parent_partition_table_oids_known_ false) matches pre-change behavior: do not
-    // refresh from pg_inherits.
+    // Skip for FOR ALL TABLES (ATTACH/DETACH don't change its tables; new partitions come in
+    // through pg_class) and for old walsenders (keep previous behavior).
     if (pub_all_tables_ || !parent_partition_table_oids_known_) {
       return PubRefreshTrigger::kNone;
     }

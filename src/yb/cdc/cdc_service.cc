@@ -5999,19 +5999,15 @@ void CDCServiceImpl::UpdatePublicationTableList(
   }
 
   std::unordered_set<uint32_t> parent_partition_table_oids;
-  std::optional<bool> parent_partition_table_oids_known;
   if (FLAGS_ysql_yb_enable_cdc_dynamic_partition_tables) {
     for (const auto& parent_oid : req->parent_partition_table_oid()) {
       parent_partition_table_oids.insert(parent_oid);
-    }
-    if (req->has_parent_partition_table_oids_known()) {
-      parent_partition_table_oids_known = req->parent_partition_table_oids_known();
     }
   }
 
   Status s = virtual_wal->UpdatePublicationTableListInternal(
       new_table_list, new_oid_to_relfilenode, hostport, GetDeadline(context, client()),
-      parent_partition_table_oids, parent_partition_table_oids_known);
+      parent_partition_table_oids);
   if (!s.ok()) {
     std::string error_msg =
         Format("UpdatePublicationTableList failed for stream_id: $0", stream_id);

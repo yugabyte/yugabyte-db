@@ -739,9 +739,8 @@ Result<std::vector<TableId>> GetCatalogTableIdsPolledByLogicalReplication(
   return table_ids;
 }
 
-// pg_inherits is create-time only. Keep it eligible (so new streams are not stripped) but never
-// queue it as a "missing" table on existing streams -- that would mutate metadata on master load
-// and DFATAL an old VWAL during rolling upgrade.
+// pg_inherits is added only at stream creation. It stays eligible but is never added to existing
+// streams, since an old VWAL in a rolling upgrade DFATALs on it.
 bool IsPgInheritsCatalogTable(const TableInfo::ReadLock& lock, const TableId& table_id) {
   auto pg_oid = lock->GetPgTableOid(table_id);
   return pg_oid.ok() && *pg_oid == kPgInheritsOid;

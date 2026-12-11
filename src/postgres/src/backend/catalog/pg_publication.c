@@ -1970,12 +1970,7 @@ yb_pg_get_publications_tables(List *publications, bool *yb_is_pub_all_tables,
 			if (yb_dynamic_partitions &&
 				get_rel_relkind(rel) == RELKIND_PARTITIONED_TABLE)
 			{
-				/*
-				 * Partitioned tables are not polled. Explicit publications
-				 * still need their OIDs so VWAL can filter pg_inherits.
-				 * FOR ALL TABLES does not: ATTACH/DETACH cannot change that
-				 * published set.
-				 */
+				/* Not polled; tracked for pg_inherits except under ALL TABLES. */
 				if (!has_alltables && yb_parent_partition_table_oids)
 					*yb_parent_partition_table_oids =
 						lappend_oid(*yb_parent_partition_table_oids, rel);
