@@ -141,7 +141,7 @@ ybgin_entry_frequency(GinState *ginstate, VariableStatData *vardata,
 						 STATISTIC_KIND_MCELEM, InvalidOid,
 						 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
 	{
-		/* The numbers end with the lowest and the highest frequency. */
+		/* The numbers end with the minimum and the maximum frequency. */
 		if (sslot.valuetype ==
 			TupleDescAttr(ginstate->origTupdesc, 0)->atttypid &&
 			sslot.nnumbers >= sslot.nvalues + 2)
@@ -154,11 +154,12 @@ ybgin_entry_frequency(GinState *ginstate, VariableStatData *vardata,
 			}
 
 			/*
-			 * An element that is not listed is at most as frequent as the
-			 * least frequent listed one.  Where the scan reads no listed
-			 * element, take half of that, as arraycontsel() and tsmatchsel()
-			 * do.  A partial match can accept elements that are not listed
-			 * besides listed ones; the rows of the unlisted are not counted.
+			 * ANALYZE stores a minimum frequency after the listed elements,
+			 * and an element that is not listed is at most that frequent.
+			 * Where the scan reads no listed element, take half of the
+			 * minimum, as arraycontsel() and tsmatchsel() do.  A partial match
+			 * can accept elements that are not listed besides listed ones; the
+			 * rows of the unlisted are not counted.
 			 */
 			frequency = Max(frequency, sslot.numbers[sslot.nvalues] / 2);
 			/* Element frequencies are fractions of the non-null rows. */
