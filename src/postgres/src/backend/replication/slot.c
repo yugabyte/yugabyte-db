@@ -258,6 +258,7 @@ YbTryAcquireReplicationSlotLock(const char *slot_name, bool nowait)
 									YB_ADVISORY_LOCK_EXCLUSIVE,
 									/* wait= */ !nowait,
 									/* session= */ true);
+	YbRaiseIfAdvisoryLocksUnavailable(status);
 	if (!HandleStatusIgnoreSkipLocking(status))
 		return false;
 
