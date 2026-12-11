@@ -214,6 +214,7 @@ YbRemovedAclKind
 YbResetBatchFn_t
 YbRetryKind
 YbRowBounds
+YbRteSortKey
 YbRunWithPrefetcherContext
 YbSample
 YbSampleData
