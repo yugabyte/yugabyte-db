@@ -3521,13 +3521,20 @@ TEST_P(PgCatalogVersionConnManagerTest,
 
   ASSERT_OK(conn.Execute("CREATE TABLE test_table(id int)"));
   // Increase the catalog version to invalidate relcache init file.
+  // The 200 increments came with #28144, which makes a connection manager auth backend rebuild its
+  // relcache at the master's catalog version rather than the tserver's shared one. They were meant
+  // to leave the shared version behind the master's when conn3's auth backend started (the wait
+  // below now catches it up). Only Auth Backend mode reaches that path. In Auth Passthrough mode,
+  // the default since #30148, a control backend builds conn3's relcache at the master's version,
+  // so the test no longer exercises it.
   for (int i = 1; i <= 200; i++) {
     ASSERT_OK(IncrementAllDBCatalogVersions(conn, IsBreakingCatalogVersionChange::kFalse));
   }
 
-  // conn3's backend reads the catalog versions in tablet_server(1)'s shared memory, which only its
-  // next heartbeat brings up to date. Connecting before that, it would authenticate at conn2's
-  // version, whose response cache slot is still warm, and make one master read fewer.
+  // conn3's backend reads the catalog versions in tablet_server(1)'s shared memory, which only that
+  // tserver's heartbeats bring up to date. If none has arrived since the increments, conn3
+  // authenticates at the version the tserver started with, whose response cache slot is already
+  // warm, and makes one master read fewer.
   const auto db_oid = ASSERT_RESULT(GetDatabaseOid(&conn, kYugabyteDatabase));
   auto master_versions = ASSERT_RESULT(GetMasterCatalogVersionMap(&conn));
   ASSERT_OK(WaitFor([&]() -> Result<bool> {
