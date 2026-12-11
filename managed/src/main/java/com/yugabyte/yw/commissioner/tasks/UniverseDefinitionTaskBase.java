@@ -5143,14 +5143,8 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
   protected void clearCapacityReservationOnError(Throwable t, Universe universe) {
     if (universe.getUniverseDetails().getCapacityReservationState() != null
         && !universe.getUniverseDetails().getCapacityReservationState().isEmpty()) {
-      try {
-        setTaskQueueAndRun(
-            () -> createDeleteCapacityReservationTask(false /* deleteOnlyIfFullyUtilized */));
-      } catch (Exception ignored) {
-        // Not throwing exception that will overwrite the current one.
-        log.error("Failed to delete capacity reservations", ignored);
-        t.addSuppressed(ignored);
-      }
+      setTaskQueueAndRun(
+          t, () -> createDeleteCapacityReservationTask(false /* deleteOnlyIfFullyUtilized */));
     }
   }
 

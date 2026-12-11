@@ -401,13 +401,8 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
         // the blacklist leaves it there until a retry reaches the roll again. Clear it, as the K8s
         // upgrade tasks do. A failed clear is attached to the edit's error rather than replacing
         // it, so the task still reports why the edit failed.
-        try {
-          setTaskQueueAndRun(
-              () -> clearLeaderBlacklistIfAvailable(SubTaskGroupType.ConfigureUniverse));
-        } catch (Exception e) {
-          log.error("Failed to clear the leader blacklist after {} failed", getName(), e);
-          th.addSuppressed(e);
-        }
+        setTaskQueueAndRun(
+            th, () -> clearLeaderBlacklistIfAvailable(SubTaskGroupType.ConfigureUniverse));
       }
       kubernetesStatus.updateYBUniverseStatus(
           getUniverse(),

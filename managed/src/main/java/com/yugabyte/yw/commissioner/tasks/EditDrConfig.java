@@ -164,7 +164,7 @@ public class EditDrConfig extends CreateXClusterConfig {
         isLoadBalancerAltered = isLoadBalancerAltered || restore.isAlterLoadBalancer();
       }
       handleFailedBackupAndRestore(
-          backupList, restoreList, false /* isAbort */, isLoadBalancerAltered);
+          e, backupList, restoreList, false /* isAbort */, isLoadBalancerAltered);
       throw new RuntimeException(e);
     } finally {
       // Unlock the source universe.

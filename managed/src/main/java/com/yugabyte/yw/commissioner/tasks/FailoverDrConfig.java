@@ -248,7 +248,7 @@ public class FailoverDrConfig extends EditDrConfig {
           isLoadBalancerAltered = isLoadBalancerAltered || restore.isAlterLoadBalancer();
         }
         handleFailedBackupAndRestore(
-            backupList, restoreList, false /* isAbort */, isLoadBalancerAltered);
+            e, backupList, restoreList, false /* isAbort */, isLoadBalancerAltered);
         throw new RuntimeException(e);
       } finally {
         // Unlock the target universe.

@@ -222,6 +222,7 @@ public abstract class KubernetesUpgradeTaskBase extends KubernetesTaskBase {
       // If the task failed, we don't want the loadbalancer to be
       // disabled, so we enable it again in case of errors.
       setTaskQueueAndRun(
+          t,
           () -> createLoadBalancerStateChangeTask(true).setSubTaskGroupType(getTaskSubGroupType()));
       if (onFailureTask != null) {
         log.info("Running on failure upgrade task");
@@ -233,7 +234,7 @@ public abstract class KubernetesUpgradeTaskBase extends KubernetesTaskBase {
     } finally {
       try {
         setTaskQueueAndRun(
-            () -> clearLeaderBlacklistIfAvailable(SubTaskGroupType.ConfigureUniverse));
+            th, () -> clearLeaderBlacklistIfAvailable(SubTaskGroupType.ConfigureUniverse));
         if (taskParams().upgradeOption.equals(UpgradeOption.NON_ROLLING_UPGRADE)) {
           // Add logic for changing update-strategy here too.
           getRunnableTask().reset();

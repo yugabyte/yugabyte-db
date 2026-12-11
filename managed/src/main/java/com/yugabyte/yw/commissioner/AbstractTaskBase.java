@@ -53,6 +53,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import javax.annotation.Nullable;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import play.Application;
@@ -265,12 +266,23 @@ public abstract class AbstractTaskBase implements ITask {
   /**
    * Clears current task queue and runs tasks added by lambda.
    *
-   * @param setTaskQueueRunnable
+   * @param original the original throwable to be given preference.
+   * @param setTaskQueueRunnable the runnable to be invoked to add subtasks.
    */
-  protected void setTaskQueueAndRun(Runnable setTaskQueueRunnable) {
-    getRunnableTask().reset();
-    setTaskQueueRunnable.run();
-    getRunnableTask().runSubTasks();
+  protected void setTaskQueueAndRun(@Nullable Throwable original, Runnable setTaskQueueRunnable) {
+    try {
+      getRunnableTask().reset();
+      setTaskQueueRunnable.run();
+      getRunnableTask().runSubTasks();
+    } catch (Throwable t) {
+      if (original == null || t instanceof Error) {
+        throw t;
+      }
+      log.warn("Cleanup failed after error: {}", original.getMessage(), t);
+      // Prefer the original exception for non-errors.
+      // Stacktrace shows t as suppressed and causal chain does not return it.
+      original.addSuppressed(t);
+    }
   }
 
   /**
