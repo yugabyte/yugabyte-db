@@ -147,6 +147,9 @@ public class RollbackAddNodeToUniverse extends UniverseDefinitionTaskBase {
                 true /* skipDestroyPrecheck */)
             .setSubTaskGroupType(SubTaskGroupType.ReleasingInstance);
         // Match Release: clear blacklist for the IP that Add may have registered.
+        // No tserver registry removal here, unlike Release: rollback is allowed only before the
+        // add starts this tserver, so it never registered. An entry left by the node's earlier
+        // tserver may remain; removing it is the release's job.
         if (currentNode.cloudInfo != null
             && StringUtils.isNotBlank(currentNode.cloudInfo.private_ip)) {
           createModifyBlackListTask(

@@ -84,15 +84,8 @@ public class ModifyBlackList extends UniverseTaskBase {
         Function<NodeDetails, Provider> providerGetter = Util.getProviderGetter(universe);
         List<NodeDetails> modifiedRemoveNodes = new ArrayList<>(taskParams().removeNodes);
         for (NodeDetails node : taskParams().removeNodes) {
-          if (providerGetter.apply(node).getCloudCode() != Common.CloudType.onprem) {
-            continue;
-          }
-          Optional<NodeInstance> nodeInstanceOp = NodeInstance.maybeGet(node.getNodeUuid());
-          if (nodeInstanceOp.isPresent()) {
-            NodeInstance nodeInstance = nodeInstanceOp.get();
-            if (nodeInstance.getState().equals(NodeInstance.State.DECOMMISSIONED)) {
-              modifiedRemoveNodes.remove(node);
-            }
+          if (isDecommissionedOnPrem(providerGetter, node)) {
+            modifiedRemoveNodes.remove(node);
           }
         }
         taskParams().removeNodes = modifiedRemoveNodes;
@@ -138,5 +131,16 @@ public class ModifyBlackList extends UniverseTaskBase {
       }
     }
     return hostPorts;
+  }
+
+  /** Whether the node is on-prem and its instance is DECOMMISSIONED. */
+  public static boolean isDecommissionedOnPrem(
+      Function<NodeDetails, Provider> providerGetter, NodeDetails node) {
+    if (providerGetter.apply(node).getCloudCode() != Common.CloudType.onprem) {
+      return false;
+    }
+    Optional<NodeInstance> instance = NodeInstance.maybeGet(node.getNodeUuid());
+    return instance.isPresent()
+        && instance.get().getState().equals(NodeInstance.State.DECOMMISSIONED);
   }
 }
