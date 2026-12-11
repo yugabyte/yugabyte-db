@@ -381,6 +381,17 @@ EXPLAIN (COSTS false) SELECT * FROM t3 WHERE t3.id = 1;
 
 In the preceding examples, the first query is executed with no hint phrase and the planner chooses an index scan using the primary key index `t3_pkey`. However, the second query contains the hint `/*+ IndexScan(t3 t3_id2) */`, and hence it uses the secondary index `t3_id2` to perform the index scan. When the hint phrase `/*+ IndexScan(t3 no_exist) */` is provided, a warning is issued and the planner reverts to `SeqScan` as the index does not exist. You can also provide a selective list of indices in the hint phrases, and the query planner chooses among them.
 
+### Merge scan option
+
+`IndexScan` and `IndexOnlyScan` hints accept a `merge` option, which turns [merge scan](../../../../architecture/query-layer/merge-scan/) on or off for the hinted index. Put the option in parentheses after the index name, or after the table name to apply it to every index on the table:
+
+```sql
+/*+ IndexOnlyScan(orders orders_region_status_idx (merge=off)) */
+/*+ IndexScan(orders (merge=on)) */
+```
+
+For details, see [Control merge scan with a hint](../../../../architecture/query-layer/merge-scan/#control-merge-scan-with-a-hint).
+
 ### Hints for join methods
 
 Join method hints enforce the join methods for SQL statements. Using pg_hint_plan, you can specify the methodology by which tables should be joined. That is, for any logical join, a hint can be given to specify the physical join method to use for that logical join.

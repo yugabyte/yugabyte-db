@@ -14,7 +14,7 @@ menu:
 type: docs
 ---
 
-Learn how to distribute your entire time-ordered dataset across tablets and retrieve data efficiently.
+Learn how to distribute your entire time-ordered dataset across tablets and retrieve data efficiently. This page starts with a table ordered only by time, shows why it concentrates load on one tablet, and then spreads the data with a bucket column while keeping it in time order.
 
 ## Setup
 
@@ -81,27 +81,21 @@ SELECT * FROM global_order1 WHERE ts > '2023-07-01 00:01:00' AND ts < '2023-07-0
  2023-07-01 00:01:04 | car-2 |    60
 ```
 
-As the amount of data grows, the tablet splits and half moves to a different tablet, ensuring scalability. This also means that the data grows in one shard before moving to the next tablet. However, because a specific range could be in a single shard, this could lead to one shard becoming a hot shard.
+As the amount of data grows, the tablet splits and half moves to a different tablet, ensuring scalability. However, each new row has the latest timestamp so far, so every insert goes to the one tablet that holds the newest data, and so do queries for recent data. That tablet becomes a [hot shard](../../../hot-shards-ysql/#ever-increasing-keys), no matter how many tablets the table has.
 
 ## Bucket-based distribution
 
-To distribute ordered data across different tablets, you can use bucket-based distribution, where data is split into buckets and then distributed.
-
-To do this, modify the table to include a `bucketid` field that would have a small range of values, and distribute the buckets. For example:
+To distribute ordered data across tablets, add a bucket column and make it the first column of the primary key. This is a [bucket-based index](../../../bucket-based-index-ysql/) on the primary key. The bucket is computed from `ts`, so each row is assigned to one of three buckets, and the table is presplit so that each bucket has its own tablet:
 
 ```sql
 CREATE TABLE global_order2 (
-    ts timestamp,/* time at which the event was generated */
-    car varchar, /* name of the car */
-    speed int,   /* speed of your car */
-    bucketid smallint DEFAULT floor(random()*8), /* bucket id*/
-    PRIMARY KEY(bucketid HASH, ts ASC)
-) SPLIT INTO 3 TABLETS;
+    ts timestamp,  /* time at which the event was generated */
+    car varchar,   /* name of the car */
+    speed int,     /* speed of your car */
+    bucketid int GENERATED ALWAYS AS (yb_hash_code(ts) % 3) STORED,
+    PRIMARY KEY (bucketid ASC, ts ASC)
+) SPLIT AT VALUES ((1), (2));
 ```
-
-{{<note>}}The table is explicitly split into three tablets to better view the tablet information in the following examples.{{</note>}}
-
-This adds a `bucketid` to your data, consisting of a random number between `0` and `7`, and which you will use to distribute the data on the entity and `bucketid`.
 
 Add the same data to the new table as follows:
 
@@ -112,76 +106,73 @@ INSERT INTO global_order2 (ts, car, speed)
             FROM generate_series(1,100) AS id);
 ```
 
-Because the default value of `bucketid` is set to `floor(random()*8)`, you do not have to explicitly insert the value.
-
-Retrieve the data from the table as follows:
+The database computes `bucketid` for each row, so you don't insert it. The rows are spread across the three buckets:
 
 ```sql
-SELECT *, yb_hash_code(bucketid) % 3 as tablet FROM global_order2;
+SELECT bucketid, count(*) FROM global_order2 GROUP BY bucketid ORDER BY bucketid;
 ```
 
 ```output
-         ts          |  car  | speed | bucketid | tablet
----------------------+-------+-------+----------+--------
- 2023-07-01 00:00:24 | car-2 |    19 |        4 |      2
- 2023-07-01 00:00:25 | car-1 |    21 |        4 |      2
- 2023-07-01 00:00:26 | car-1 |    40 |        4 |      2
-...
- 2023-07-01 00:00:35 | car-1 |    46 |        0 |      1
- 2023-07-01 00:00:40 | car-1 |    16 |        0 |      1
- 2023-07-01 00:00:41 | car-2 |    34 |        0 |      1
-...
- 2023-07-01 00:00:22 | car-2 |    57 |        0 |      0
- 2023-07-01 00:00:35 | car-1 |    46 |        0 |      0
- 2023-07-01 00:00:40 | car-1 |    16 |        0 |      0
+ bucketid | count
+----------+-------
+        0 |    28
+        1 |    28
+        2 |    44
 ```
 
-Notice that the data is split into buckets and the buckets are distributed across different tablets. The data is ordered by `ts` in each bucket, but your result is not ordered.
-
-Because the query planner does not know about the different values of `bucketid`, it must perform a sequential scan for the preceding query. To efficiently retrieve all the data for a specific car, say `car-1`, modify the query to explicitly call out the buckets as follows:
+Within each bucket, the rows are ordered by `ts`. A query without ORDER BY returns them bucket by bucket, so the result isn't in time order:
 
 ```sql
-SELECT * FROM global_order2 WHERE bucketid IN (0,1,2,3,4,5,6,7) ORDER BY ts ASC;
+SELECT * FROM global_order2 LIMIT 6;
 ```
 
-```bash
+```output
          ts          |  car  | speed | bucketid
 ---------------------+-------+-------+----------
- 2023-07-01 00:00:01 | car-2 |     7 |        1
- 2023-07-01 00:00:02 | car-1 |    27 |        6
- 2023-07-01 00:00:03 | car-1 |    32 |        1
- 2023-07-01 00:00:04 | car-2 |    28 |        6
- 2023-07-01 00:00:05 | car-2 |    45 |        2
- 2023-07-01 00:00:06 | car-1 |    14 |        3
- 2023-07-01 00:00:07 | car-1 |    14 |        1
- 2023-07-01 00:00:08 | car-1 |    35 |        5
- 2023-07-01 00:00:09 | car-1 |    58 |        3
+ 2023-07-01 00:00:06 | car-1 |    57 |        0
+ 2023-07-01 00:00:07 | car-2 |    54 |        0
+ 2023-07-01 00:00:10 | car-1 |    11 |        0
+ 2023-07-01 00:00:12 | car-1 |    44 |        0
+ 2023-07-01 00:00:13 | car-2 |    40 |        0
+ 2023-07-01 00:00:14 | car-1 |    30 |        0
 ```
 
-You can execute an example query plan to verify that the preceding query uses the primary key index as follows:
+Add ORDER BY to get the rows in time order. You don't need to list the buckets in the query. For example, get the five most recent rows:
 
 ```sql
-EXPLAIN ANALYZE SELECT * FROM global_order2 WHERE bucketid IN (0,1,2,3,4,5,6,7) ORDER BY ts ASC;
+SELECT * FROM global_order2 ORDER BY ts DESC LIMIT 5;
+```
+
+```output
+         ts          |  car  | speed | bucketid
+---------------------+-------+-------+----------
+ 2023-07-01 00:01:40 | car-1 |    10 |        1
+ 2023-07-01 00:01:39 | car-2 |    40 |        1
+ 2023-07-01 00:01:38 | car-2 |     6 |        2
+ 2023-07-01 00:01:37 | car-2 |    38 |        0
+ 2023-07-01 00:01:36 | car-1 |    54 |        2
+```
+
+The query plan shows that the database read each bucket in order and merged the results, without a sort:
+
+```sql
+EXPLAIN (ANALYZE, COSTS off) SELECT * FROM global_order2 ORDER BY ts DESC LIMIT 5;
 ```
 
 ```sql{.nocopy}
-                                               QUERY PLAN
---------------------------------------------------------------------------------------------------------
- Sort (actual time=2.279..2.289 rows=95 loops=1)
-   Output: ts, car, speed, bucketid
-   Sort Key: global_order2.ts
-   Sort Method: quicksort  Memory: 32kB
-   ->  Index Scan using global_order2_pkey on public.global_order2 (actual time=2.139..2.207 rows=95 loops=1)
-         Output: ts, car, speed, bucketid
-         Index Cond: (global_order2.bucketid = ANY ('{0,1,2,3,4,5,6,7}'::integer[]))
- Planning Time: 0.180 ms
- Execution Time: 2.388 ms
- Peak Memory Usage: 34 kB
+ Limit (actual time=0.616..0.618 rows=5 loops=1)
+   ->  Index Scan Backward using global_order2_pkey on global_order2 (actual time=0.615..0.617 rows=5 loops=1)
+         Index Cond: (bucketid = ANY ('{0,1,2}'::integer[]))
+         Merge Sort Key: ts DESC
+         Merge Stream Key: bucketid
+         Merge Streams: 3
+ Planning Time: 0.023 ms
+ Execution Time: 0.634 ms
+ Peak Memory Usage: 72 kB
 ```
-
-This is how you can efficiently retrieve data from the distributed buckets in the correct order.
 
 ## Learn more
 
-- [Avoiding hotspots on Range-based data](https://www.yugabyte.com/blog/distributed-databases-hotspots-range-based-indexes/)
-- [Pagination for Distributed and Ordered data](https://www.yugabyte.com/blog/optimize-pagination-distributed-data-maintain-ordering/)
+- [Bucket-based indexes](../../../bucket-based-index-ysql/)
+- [Avoiding hotspots](../../../hot-shards-ysql/)
+- [Merge scan](../../../../../architecture/query-layer/merge-scan/)

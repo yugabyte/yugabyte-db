@@ -31,10 +31,10 @@ Learn how to geo-distribute your data using [tablespaces](./tablespaces).
 
 ## Configurable data sharding
 
-Sharding is a fundamental concept that determines how data is partitioned and distributed among multiple nodes, enabling horizontal scalability and high throughput. However, not all workloads and data access patterns are created equal, and a one-size-fits-all approach to data sharding may not always be optimal. YugabyteDB recognizes this and offers two data sharding techniques, Hash and Range, allowing you to tailor data distribution to your specific application requirements.
+Sharding is a fundamental concept that determines how data is partitioned and distributed among multiple nodes, enabling horizontal scalability and high throughput. However, not all workloads and data access patterns are created equal, and a one-size-fits-all approach to data sharding may not always be optimal. YugabyteDB recognizes this and offers two data sharding techniques, Hash and Range, allowing you to tailor data distribution to your specific application requirements. You can also combine them, leading a range-sharded key with a hash-based bucket, to spread inserts on ever-increasing keys while keeping rows in order.
 
 {{<lead link="./data-sharding/">}}
-Learn how and when to choose [hash and range sharding](./data-sharding/).
+Learn how and when to choose [hash, range, and bucket-based sharding](./data-sharding/).
 {{</lead>}}
 
 ## Native asynchronous replication

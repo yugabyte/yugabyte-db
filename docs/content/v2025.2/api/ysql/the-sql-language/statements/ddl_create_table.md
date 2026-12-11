@@ -198,6 +198,8 @@ In the example above, there are three split points and so four tablets will be c
 - tablet 3: `a=200, b=<lowest>` to `a=200, b=5`
 - tablet 4: `a=200, b=5` to `a=<highest>, b=<highest>`
 
+To give each bucket of a primary key with a [bucket column](/stable/develop/data-modeling/bucket-based-index-ysql/) its own tablet, split at the bucket values. For example, a primary key whose first column is a bucket with values 0 to 2 uses `SPLIT AT VALUES ((1), (2))`.
+
 ### COLOCATION
 
 To create a colocated table, use the following command:

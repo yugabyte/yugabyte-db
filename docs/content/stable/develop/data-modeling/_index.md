@@ -53,18 +53,18 @@ To model efficient `inet` and `cidr` lookup queries, see [CIDR range lookups](./
 
 ## Hot shards
 
-In distributed systems, a hot-spot or hot-shard refers to a node that is overloaded with queries due to disproportionate traffic compared to other nodes in the cluster.
+In distributed systems, a hot-spot or hot-shard refers to a node that is overloaded with queries due to disproportionate traffic compared to other nodes in the cluster. Common causes are keys that increase with each insert, such as timestamps and sequences, which send every insert to one tablet, and popular values that many queries look up.
 
 {{<lead link="./hot-shards-ysql/">}}
 To understand the hot-shard problem and solutions to overcome the issue, see [Hot shards](./hot-shards-ysql/).
 {{</lead>}}
 
-## Bucket-based indexing
+## Bucket-based indexes
 
-{{<tags/feature/ea idea="2275">}}Traditional leading range (ASC/DESC) indexes with monotonic inserts concentrate all writes on the "most recent" tablet, creating hot shards and uneven resource usage. By prepending a bucket column (often a hash code modulo of a key column) to the ASC/DESC key, writes can be evenly distributed across multiple tablets (buckets), achieving write scalability and balanced resource usage.
+A range-sharded index on a timestamp or sequence sends every insert to the tablet that holds the newest values. A bucket-based index puts a bucket column, `yb_hash_code(column) % N`, in front of the ordered column, so that inserts spread across N tablets. Queries that read rows in order, such as "latest N" queries and keyset pagination, still get ordered results without a sort, because the planner reads each bucket in order and merges the results.
 
 {{<lead link="bucket-based-index-ysql/">}}
-To understand how to use bucket-based indexes for faster retrieval, see [Bucket-based indexes](bucket-based-index-ysql/)
+To distribute writes on a monotonically increasing column and keep ordered reads fast, see [Bucket-based indexes](bucket-based-index-ysql/).
 {{</lead>}}
 
 ## Table partitioning

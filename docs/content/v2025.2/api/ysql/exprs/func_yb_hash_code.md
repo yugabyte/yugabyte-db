@@ -221,6 +221,10 @@ Summing up all the results of these queries gives us the equivalent of a `COUNT(
 
 An example of a script that performs the above on a YSQL instance can be found in the [yb-tools](https://github.com/yugabyte/yb-tools/blob/main/ysql_table_row_count.py) repository.
 
+### Bucket-based indexes
+
+The expression `yb_hash_code(column) % N` assigns each row to one of N buckets. Used as the first key column of an index or primary key, it spreads inserts on a monotonically increasing column, such as a timestamp, across N tablets. The query planner recognizes this expression and reads the buckets in order without a sort. See [Bucket-based indexes](/stable/develop/data-modeling/bucket-based-index-ysql/).
+
 ## See also
 
 - [partition_hash](../../../../api/ycql/expr_fcall/#partition-hash-function)

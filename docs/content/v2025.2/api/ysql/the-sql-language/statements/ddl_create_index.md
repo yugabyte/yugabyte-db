@@ -289,6 +289,8 @@ In the example above, there are three split points, so four tablets will be crea
 - tablet 3: `b=200, a=<lowest>` to `b=200, a=5`
 - tablet 4: `b=200, a=5` to `b=<highest>, a=<highest>`
 
+To give each bucket of a [bucket-based index](/stable/develop/data-modeling/bucket-based-index-ysql/) its own tablet, split at the bucket values. For example, an index whose first key column is `(yb_hash_code(created_at) % 3) ASC` uses `SPLIT AT VALUES ((1), (2))`.
+
 {{< note title="Note" >}}
 
 By default, YugabyteDB creates a range sharded index as a single tablet. The SPLIT AT clause can be used to override that setting on a per-index basis.
