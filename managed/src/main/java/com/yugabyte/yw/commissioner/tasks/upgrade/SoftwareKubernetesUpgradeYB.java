@@ -7,6 +7,7 @@ import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.CanRollback;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
+import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.KubernetesUpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase.UpgradeContext;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
@@ -27,7 +28,8 @@ import org.yb.master.MasterAdminOuterClass.YsqlMajorCatalogUpgradeState;
 @Abortable
 @Retryable
 @CanRollback
-public class SoftwareKubernetesUpgradeYB extends KubernetesUpgradeTaskBase {
+public class SoftwareKubernetesUpgradeYB extends KubernetesUpgradeTaskBase
+    implements SupportsRunOnlyPrechecks {
 
   private final SoftwareUpgradeHelper softwareUpgradeHelper;
 

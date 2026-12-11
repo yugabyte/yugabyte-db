@@ -8,6 +8,7 @@ import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.CanRollback;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
+import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.common.utils.ManagedLoadBalancerUtil;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
@@ -52,7 +53,7 @@ import lombok.extern.slf4j.Slf4j;
 @Abortable
 @Retryable
 @CanRollback(enabled = false)
-public class RollbackEditUniverse extends EditUniverseTaskBase {
+public class RollbackEditUniverse extends EditUniverseTaskBase implements SupportsRunOnlyPrechecks {
 
   /** Task runtime info, inherited by a retry of this task. */
   public static class RuntimeInfo {
@@ -131,10 +132,6 @@ public class RollbackEditUniverse extends EditUniverseTaskBase {
     Universe universe = null;
     String errorMessage = null;
     try {
-      if (maybeRunOnlyPrechecks()) {
-        return;
-      }
-
       // Skip optimistic version check; universe is already in a failed edit state.
       taskParams().expectedUniverseVersion = -1;
       universe =

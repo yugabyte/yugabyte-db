@@ -306,9 +306,6 @@ public abstract class UpgradeTaskBase extends UniverseDefinitionTaskBase {
       Runnable upgradeLambda,
       @Nullable Consumer<Universe> firstRunTxnCallback,
       Runnable onFailureTask) {
-    if (maybeRunOnlyPrechecks()) {
-      return;
-    }
     checkUniverseVersion();
     lockAndFreezeUniverseForUpdate(taskParams().expectedUniverseVersion, firstRunTxnCallback);
     boolean rollbackPerformed = false;

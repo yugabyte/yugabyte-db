@@ -5,6 +5,7 @@ package com.yugabyte.yw.commissioner.tasks.upgrade;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
+import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.forms.RestartTaskParams;
@@ -14,7 +15,7 @@ import javax.inject.Inject;
 
 @Retryable
 @Abortable
-public class RestartUniverse extends UpgradeTaskBase {
+public class RestartUniverse extends UpgradeTaskBase implements SupportsRunOnlyPrechecks {
 
   @Inject
   protected RestartUniverse(BaseTaskDependencies baseTaskDependencies) {

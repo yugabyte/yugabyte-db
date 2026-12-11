@@ -5,6 +5,7 @@ package com.yugabyte.yw.commissioner.tasks.upgrade;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
+import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
@@ -31,7 +32,7 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 @Abortable
 @Retryable
-public class TlsToggle extends UpgradeTaskBase {
+public class TlsToggle extends UpgradeTaskBase implements SupportsRunOnlyPrechecks {
 
   @Inject
   protected TlsToggle(BaseTaskDependencies baseTaskDependencies) {
@@ -57,6 +58,11 @@ public class TlsToggle extends UpgradeTaskBase {
   public void validateParams(boolean isFirstTry) {
     super.validateParams(isFirstTry);
     taskParams().verifyParams(getUniverse(), isFirstTry);
+    // In prechecks-only mode the handler doesn't generate missing CAs; see
+    // UpgradeUniverseHandler.toggleTls.
+    if (taskParams().isRunOnlyPrechecks()) {
+      return;
+    }
 
     if (EncryptionInTransitUtil.isRootCARequired(taskParams()) && taskParams().rootCA == null) {
       throw new IllegalArgumentException("Root certificate is null");

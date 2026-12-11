@@ -4,6 +4,7 @@ package com.yugabyte.yw.commissioner.tasks.upgrade;
 
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask;
+import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.TaskExecutor;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
@@ -25,7 +26,7 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 @EqualsAndHashCode(callSuper = false)
 @ITask.Retryable
-public class ModifyMetricsExportConfig extends UpgradeTaskBase {
+public class ModifyMetricsExportConfig extends UpgradeTaskBase implements SupportsRunOnlyPrechecks {
 
   @Inject
   protected ModifyMetricsExportConfig(BaseTaskDependencies baseTaskDependencies) {

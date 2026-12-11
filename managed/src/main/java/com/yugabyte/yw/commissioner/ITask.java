@@ -37,6 +37,26 @@ public interface ITask extends Runnable {
     boolean enabled() default true;
   }
 
+  /**
+   * Opt-in for user tasks that can be submitted with runOnlyPrechecks=true. TaskExecutor calls
+   * runOnlyPrechecks() instead of run() only for the top-level task; subtasks always run normally,
+   * even when their params were copied from a parent with the flag set. Submitting a task that
+   * doesn't implement this with the flag set is rejected.
+   *
+   * <p>Subclasses inherit support. A subclass whose run() bypasses the precheck path must return
+   * false from supportsRunOnlyPrechecks().
+   */
+  interface SupportsRunOnlyPrechecks {
+    default boolean supportsRunOnlyPrechecks() {
+      return true;
+    }
+
+    boolean isRunOnlyPrechecks();
+
+    /** Adds and runs the precheck subtasks. Must not lock or modify the universe. */
+    void runOnlyPrechecks();
+  }
+
   /** Annotation for task version of a ITask class. */
   @Retention(RetentionPolicy.RUNTIME)
   @Target(ElementType.TYPE)

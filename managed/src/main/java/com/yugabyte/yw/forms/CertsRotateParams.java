@@ -50,6 +50,14 @@ public class CertsRotateParams extends UpgradeTaskParams {
   @ApiModelProperty(hidden = true)
   public CertRotationType clientRootCARotationType = CertRotationType.None;
 
+  // Set in prechecks-only mode instead of generating a self-signed CA, so that the request
+  // validates as a rotation to a new CA while leaving no certificates behind.
+  @ApiModelProperty(hidden = true)
+  public boolean newSelfSignedRootCA = false;
+
+  @ApiModelProperty(hidden = true)
+  public boolean newSelfSignedClientRootCA = false;
+
   // Transient fields to track if rootCA/clientRootCA were explicitly set to null in the request
   // These are used to preserve null values during binding/merging
   @com.fasterxml.jackson.annotation.JsonIgnore
@@ -250,7 +258,8 @@ public class CertsRotateParams extends UpgradeTaskParams {
             rootAndClientRootCASame);
 
     // User cannot upgrade rootCA when there is no need for rootCA in the universe
-    if (!isRootCARequired && rootCA != null && !rootCA.equals(currentRootCA)) {
+    if (!isRootCARequired
+        && ((rootCA != null && !rootCA.equals(currentRootCA)) || newSelfSignedRootCA)) {
       throw new PlatformServiceException(
           Status.BAD_REQUEST,
           "rootCA is not required with the current TLS parameters and cannot upgrade.");
@@ -271,7 +280,10 @@ public class CertsRotateParams extends UpgradeTaskParams {
     // Request: { rootCA: UUID, clientRootCA: null, rootAndClientRootCASame: false }
     // This is invalid request because clientRootCA is null currently and
     // user is trying to update rootAndClientRootCASame without setting clientRootCA
-    if (isClientRootCARequired && currentClientRootCA == null && clientRootCA == null) {
+    if (isClientRootCARequired
+        && currentClientRootCA == null
+        && clientRootCA == null
+        && !newSelfSignedClientRootCA) {
       throw new PlatformServiceException(
           Status.BAD_REQUEST,
           "clientRootCA is required with the current TLS parameters and cannot upgrade.");
@@ -367,6 +379,10 @@ public class CertsRotateParams extends UpgradeTaskParams {
       }
     }
 
+    if (newSelfSignedRootCA) {
+      rootCARotationType = CertRotationType.RootCert;
+    }
+
     if (clientRootCA != null && !clientRootCA.equals(currentClientRootCA)) {
       // When the request comes to this block, this is when actual upgrade on clientRootCA
       // needs to be done. Now check on what kind of upgrade it is, RootCert or ServerCert
@@ -448,6 +464,10 @@ public class CertsRotateParams extends UpgradeTaskParams {
       }
     }
 
+    if (newSelfSignedClientRootCA) {
+      clientRootCARotationType = CertRotationType.RootCert;
+    }
+
     // When there is no upgrade needs to be done, fail the request
     if (rootCARotationType == CertRotationType.None
         && clientRootCARotationType == CertRotationType.None) {
@@ -463,12 +483,16 @@ public class CertsRotateParams extends UpgradeTaskParams {
 
   private void verifyParamsForKubernetesUpgrade(Universe universe, boolean isFirstTry) {
     UserIntent userIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
-    if (userIntent.enableNodeToNodeEncrypt && rootCA == null) {
+    if (userIntent.enableNodeToNodeEncrypt && rootCA == null && !newSelfSignedRootCA) {
       throw new PlatformServiceException(
           Status.BAD_REQUEST, "rootCA is null. Cannot perform any upgrade.");
     }
 
-    if (userIntent.enableClientToNodeEncrypt && rootCA == null && clientRootCA == null) {
+    if (userIntent.enableClientToNodeEncrypt
+        && rootCA == null
+        && clientRootCA == null
+        && !newSelfSignedRootCA
+        && !newSelfSignedClientRootCA) {
       throw new PlatformServiceException(
           Status.BAD_REQUEST,
           "rootCA or clientRootCA is null. Cannot perform any upgrade when client to node"
@@ -523,7 +547,8 @@ public class CertsRotateParams extends UpgradeTaskParams {
     }
 
     // Check if rootCA or clientRootCA has changed
-    boolean changeInRootCA = !Objects.equals(currentRootCA, rootCA);
+    boolean changeInRootCA =
+        !Objects.equals(currentRootCA, rootCA) || newSelfSignedRootCA || newSelfSignedClientRootCA;
 
     boolean changeInClientRootCA = !Objects.equals(currentClientRootCA, clientRootCA);
 
@@ -580,7 +605,9 @@ public class CertsRotateParams extends UpgradeTaskParams {
     UUID currentRootCA = universeDetails.rootCA;
     UUID currentClientRootCA = universeDetails.clientRootCA;
     if ((rootCA != null && !rootCA.equals(currentRootCA))
-        || (clientRootCA != null && !clientRootCA.equals(currentClientRootCA))) {
+        || (clientRootCA != null && !clientRootCA.equals(currentClientRootCA))
+        || newSelfSignedRootCA
+        || newSelfSignedClientRootCA) {
       rootCARotationType = CertRotationType.RootCert;
     } else if (selfSignedServerCertRotate && selfSignedClientCertRotate) {
       rootCARotationType = CertRotationType.ServerCert;

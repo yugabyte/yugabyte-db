@@ -15,6 +15,7 @@ import static play.mvc.Http.Status.BAD_REQUEST;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
+import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.common.NodeActionType;
@@ -30,7 +31,7 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 @Retryable
 @Abortable
-public class DecommissionNode extends EditUniverseTaskBase {
+public class DecommissionNode extends EditUniverseTaskBase implements SupportsRunOnlyPrechecks {
 
   @Inject
   protected DecommissionNode(BaseTaskDependencies baseTaskDependencies) {
@@ -110,9 +111,6 @@ public class DecommissionNode extends EditUniverseTaskBase {
 
   @Override
   public void run() {
-    if (maybeRunOnlyPrechecks()) {
-      return;
-    }
     log.info(
         "Started {} task for node {} in univ uuid={}",
         getName(),
