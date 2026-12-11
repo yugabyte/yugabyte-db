@@ -184,6 +184,7 @@ ADD_YB_TEST(cdcsdk_gflag-test)
 ADD_YB_TEST(stateful_services/stateful_service-itest)
 ADD_YB_TEST(master_heartbeat-itest)
 ADD_YB_TEST(tier_migration-itest)
+ADD_YB_TEST(connectivity_poller-itest)
 
 # Tests which fail on purpose for checking Jenkins test failures reporting, disabled
 # (commented out) by default:
