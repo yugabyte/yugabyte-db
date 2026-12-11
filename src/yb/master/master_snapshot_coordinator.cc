@@ -1981,9 +1981,11 @@ class MasterSnapshotCoordinator::Impl {
       LOG(DFATAL) << "Failed to prepare write batch for snapshot: " << status;
       return;
     }
-    lock->unlock();
 
+    // Submit under mutex_: once the snapshot looks complete, a restore may submit
+    // RESTORE_SYS_CATALOG, and followers must apply this write before it.
     Status submit_status = SubmitWrite(std::move(write_batch), leader_term, &context_);
+    lock->unlock();
     // TODO(submit_error): is this sufficient to handle this error?
     LOG_IF(DFATAL, !submit_status.ok())
         << "Failed to submit snapshot update operation: " << submit_status;
