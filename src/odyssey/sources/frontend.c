@@ -249,9 +249,9 @@ static int send_negotiate(od_client_t *client)
  *                             backend.
  *   any other major version:  FATAL, sent while parsing, before this point.
  *
- * Upstream makes this check once, after its startup loop. Here it runs at
- * both exits of od_frontend_startup, after od_tls_frontend_accept has had the
- * chance to reject the client (e.g. "SSL is required").
+ * As upstream, this check runs once, after the startup loop, by which point
+ * od_tls_frontend_accept has had the chance to reject the client (e.g. "SSL
+ * is required").
  */
 static int yb_frontend_negotiate_protocol(od_client_t *client)
 {
@@ -271,20 +271,59 @@ static int yb_frontend_negotiate_protocol(od_client_t *client)
 	return 0;
 }
 
+/*
+ * YB: Answer a GSSENCRequest with 'N': connection manager does not support
+ * GSSAPI encryption.
+ */
+static int yb_frontend_decline_gssenc(od_client_t *client)
+{
+	od_instance_t *instance = client->global->instance;
+
+	machine_msg_t *msg = machine_msg_create(sizeof(uint8_t));
+	if (msg == NULL)
+		return -1;
+	uint8_t *type = machine_msg_data(msg);
+	*type = 'N';
+	if (od_write(&client->io, &msg) == -1) {
+		od_error(&instance->logger, "unsupported protocol (gssapi)",
+			 client, NULL, "write error: %s",
+			 od_io_error(&client->io));
+		return -1;
+	}
+	od_debug(&instance->logger, "unsupported protocol (gssapi)", client,
+		 NULL, "ignoring");
+	return 0;
+}
+
 static int od_frontend_startup(od_client_t *client)
 {
 	od_instance_t *instance = client->global->instance;
 	machine_msg_t *msg;
+	int rc;
 
-	for (uint32_t startup_attempt = 0;
-	     startup_attempt < MAX_STARTUP_ATTEMPTS; startup_attempt++) {
+	/*
+	 * YB: The same rules as PostgreSQL's ProcessStartupPacket. Before its
+	 * StartupMessage or CancelRequest, a client may send one SSLRequest and
+	 * one GSSENCRequest, in either order, and no GSSENCRequest once TLS is
+	 * established. Any other SSLRequest or GSSENCRequest gets PostgreSQL's
+	 * FATAL "unsupported frontend protocol 1234.5679" (or 1234.5680), so the
+	 * loop only ends on a StartupMessage or a CancelRequest.
+	 *
+	 * The loop follows upstream odyssey's, which closes the connection on a
+	 * repeated request without the FATAL, and accepts a GSSENCRequest inside
+	 * TLS.
+	 */
+	bool ssl_done = false;
+	bool gss_done = false;
+
+	for (;;) {
 		/* YB */
 		msg = od_read_startup(&client->io,
 				      yb_od_client_login_time_left_ms(client));
 		if (msg == NULL)
 			goto error;
 
-		int rc = kiwi_be_read_startup(
+		rc = kiwi_be_read_startup(
 			machine_msg_data(msg),
 			machine_msg_size(msg) - 1 /* extra 0-terminator */,
 			&client->startup, &client->yb_startup_settings);
@@ -295,60 +334,52 @@ static int od_frontend_startup(od_client_t *client)
 			goto error;
 		}
 
-		if (!client->startup.unsupported_request)
-			break;
-		/* not supported 'N' */
-		msg = machine_msg_create(sizeof(uint8_t));
-		if (msg == NULL)
-			return -1;
-		uint8_t *type = machine_msg_data(msg);
-		*type = 'N';
-		rc = od_write(&client->io, &msg);
-		if (rc == -1) {
-			od_error(&instance->logger,
-				 "unsupported protocol (gssapi)", client, NULL,
-				 "write error: %s", od_io_error(&client->io));
-			return -1;
+		if (client->startup.is_ssl_request && !ssl_done) {
+			/* client ssl request */
+			rc = od_tls_frontend_accept(client, &instance->logger,
+						    client->config_listen,
+						    client->tls);
+			if (rc == -1)
+				goto error;
+			/* Cleared so that the next packet's kind can be told. */
+			client->startup.is_ssl_request = 0;
+			ssl_done = true;
+			if (client->startup.yb_ssl_established)
+				gss_done = true;
+			continue;
 		}
-		od_debug(&instance->logger, "unsupported protocol (gssapi)",
-			 client, NULL, "ignoring");
-	}
 
-	/* client ssl request */
-	int rc = od_tls_frontend_accept(client, &instance->logger,
-					client->config_listen, client->tls);
-	if (rc == -1)
-		goto error;
+		if (client->startup.unsupported_request && !gss_done) {
+			/* not supported 'N' */
+			if (yb_frontend_decline_gssenc(client) == -1)
+				return -1;
+			gss_done = true;
+			continue;
+		}
 
-	if (!client->startup.is_ssl_request) {
-		if (yb_frontend_negotiate_protocol(client) == -1)
-			goto error;
-		rc = od_compression_frontend_setup(
-			client, client->config_listen, &instance->logger);
-		if (rc == -1)
-			return -1;
-		return 0;
-	}
-
-	/* read startup-cancel message followed after ssl
-	 * negotiation */
-	assert(client->startup.is_ssl_request);
-	/* YB */
-	msg = od_read_startup(&client->io,
-			      yb_od_client_login_time_left_ms(client));
-	if (msg == NULL)
-		return -1;
-	rc = kiwi_be_read_startup(machine_msg_data(msg),
-				  machine_msg_size(msg) -
-					  1 /* extra 0-terminator */,
-				  &client->startup,
-				  &client->yb_startup_settings);
-	machine_msg_free(msg);
-	if (rc != KIWI_STARTUP_READ_OK) {
-		if (rc == KIWI_STARTUP_INVALID_MAJOR_ERROR)
+		if (client->startup.is_ssl_request ||
+		    client->startup.unsupported_request) {
+			client->startup.proto_version =
+				client->startup.is_ssl_request ?
+					NEGOTIATE_SSL_CODE :
+					NEGOTIATE_GSS_CODE;
 			reject_unsupported_proto_version(client);
-		goto error;
+			goto error;
+		}
+
+		/* StartupMessage or CancelRequest */
+		break;
 	}
+
+	if (!ssl_done) {
+		/* No SSLRequest: reject the client if SSL is required. */
+		rc = od_tls_frontend_accept(client, &instance->logger,
+					    client->config_listen, client->tls);
+		if (rc == -1)
+			goto error;
+	}
+	client->startup.is_ssl_request = ssl_done;
+
 	if (yb_frontend_negotiate_protocol(client) == -1)
 		goto error;
 
