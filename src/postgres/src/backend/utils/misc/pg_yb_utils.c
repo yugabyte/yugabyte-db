@@ -3934,7 +3934,8 @@ YBCommitTransactionContainingDDL()
 				 * cases
 				 * 1. Auth passthrough, where auth is performed against a pool of
 				 * control backends (only for a DDL run through conn mgr)
-				 * 2. The tserver response cache for auth (with or without Conn Mgr)
+				 * 2. The tserver response cache for auth. Regular backends use it
+				 * too, but this wait covers it only when Conn Mgr is enabled.
 				 * In these, cases, given we are using cached auth, maintaining this
 				 * guarantee requires that we ensure this catalog version is propagated
 				 * to all other nodes.
