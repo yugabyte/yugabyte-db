@@ -32,6 +32,8 @@ SET yb_enable_parallel_scan_range_sharded = on;
 SET yb_enable_parallel_scan_hash_sharded = on;
 ```
 
+In v2026.2 and later, the three `yb_enable_parallel_scan_*` parameters are `on` by default.
+
 For this example, set the session-level degree of parallelism (DOP) as follows:
 
 ```sql
