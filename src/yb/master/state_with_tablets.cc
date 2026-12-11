@@ -60,25 +60,30 @@ Result<SysSnapshotEntryPB::State> StateWithTablets::AggregatedState() const {
   if (tablets_.empty()) {
     return InitialStateToTerminalState(initial_state_);
   }
-  SysSnapshotEntryPB::State result = initial_state_;
-  bool has_initial = false;
-  for (const auto& tablet : tablets_) {
-    if (tablet.state == SysSnapshotEntryPB::FAILED) {
-      return SysSnapshotEntryPB::FAILED;
-    } else if (tablet.state == initial_state_) {
-      has_initial = true;
-    } else if (result == initial_state_) {
-      result = tablet.state;
-    } else if (tablet.state != result) {
+  if (NumTabletsInState(SysSnapshotEntryPB::FAILED) > 0) {
+    return SysSnapshotEntryPB::FAILED;
+  }
+  std::optional<SysSnapshotEntryPB::State> terminal_state;
+  for (size_t idx = 0; idx < num_tablets_in_state_.size(); ++idx) {
+    if (num_tablets_in_state_[idx] == 0) {
+      continue;
+    }
+    const auto state = static_cast<SysSnapshotEntryPB::State>(idx);
+    if (state == initial_state_) {
+      continue;
+    }
+    if (!terminal_state) {
+      terminal_state = state;
+    } else {
       // Should not happen.
-      return STATUS_FORMAT(IllegalState, "Tablets in different terminal states: $0 and $1",
-                           SysSnapshotEntryPB::State_Name(result),
-                           SysSnapshotEntryPB::State_Name(tablet.state));
+      return STATUS_FORMAT(
+          IllegalState, "Tablets in different terminal states: $0 and $1",
+          SysSnapshotEntryPB::State_Name(*terminal_state),
+          SysSnapshotEntryPB::State_Name(state));
     }
   }
-  if (has_initial) {
-    result = initial_state_;
-  }
+  const auto result =
+      NumTabletsInState(initial_state_) > 0 || !terminal_state ? initial_state_ : *terminal_state;
   VLOG_WITH_PREFIX_AND_FUNC(4)
       << "Tablets: " << AsString(tablets_) << ", result: "
       << SysSnapshotEntryPB::State_Name(result);
@@ -86,6 +91,9 @@ Result<SysSnapshotEntryPB::State> StateWithTablets::AggregatedState() const {
 }
 
 Status StateWithTablets::AnyFailure() const {
+  if (NumTabletsInState(SysSnapshotEntryPB::FAILED) == 0) {
+    return Status::OK();
+  }
   for (const auto& tablet : tablets_) {
     if (tablet.state == SysSnapshotEntryPB::FAILED) {
       return tablet.last_error;
@@ -95,7 +103,7 @@ Status StateWithTablets::AnyFailure() const {
 }
 
 bool StateWithTablets::AllTabletsDone() const {
-  return num_tablets_in_initial_state_ == 0;
+  return NumTabletsInState(initial_state_) == 0 && num_aborted_running_tablets_ == 0;
 }
 
 bool StateWithTablets::PassedSinceCompletion(const MonoDelta& duration) const {
@@ -148,11 +156,12 @@ bool StateWithTablets::Done(const TabletId& tablet_id, int64_t task_serial_no, S
 
   if (it->aborted) {
     LOG_WITH_PREFIX(INFO) << Format("Tablet $0 was aborted before task finished.", tablet_id);
-    DecrementTablets();
+    DecrementAbortedRunningTablets(tablet_id);
+    CheckCompleteness();
     return true;
   }
 
-  const auto& state = it->state;
+  const auto state = it->state;
   if (state != initial_state_) {
     LOG_WITH_PREFIX(DFATAL)
         << "Finished " << InitialStateName() << " at tablet " << tablet_id << " in a wrong state "
@@ -160,80 +169,139 @@ bool StateWithTablets::Done(const TabletId& tablet_id, int64_t task_serial_no, S
     return false;
   }
 
+  const size_t num_running = NumTabletsInState(initial_state_);
   status = CheckDoneStatus(status);
   if (status.ok()) {
-    tablets_.modify(
-        it, [terminal_state = InitialStateToTerminalState(initial_state_)](TabletData& data) {
-          data.state = terminal_state;
-        });
-    LOG_WITH_PREFIX(INFO) << "Finished " << InitialStateName() << " at " << tablet_id << ", "
-                          << num_tablets_in_initial_state_ << " was running";
+    TransitionTabletState(it, InitialStateToTerminalState(initial_state_));
+    CheckCompleteness();
+    if (AllTabletsDone()) {
+      LOG_WITH_PREFIX(INFO) << "Finished " << InitialStateName() << " at " << tablet_id
+                            << ", all " << tablets_.size() << " tablets done";
+    } else {
+      VLOG_WITH_PREFIX(1) << "Finished " << InitialStateName() << " at " << tablet_id << ", "
+                          << num_running << " was running";
+    }
   } else {
     auto full_status = status.CloneAndPrepend(
         Format("Failed to $0 snapshot at $1", InitialStateName(), tablet_id));
     auto maybe_terminal_state = GetTerminalStateForStatus(status);
-    tablets_.modify(it, [&full_status, maybe_terminal_state](TabletData& data) {
-      if (maybe_terminal_state) {
-        data.state = maybe_terminal_state.value();
-      }
+    tablets_.modify(it, [&full_status](TabletData& data) {
       data.last_error = full_status;
     });
 
     LOG_WITH_PREFIX(WARNING) << Format(
         "$0, terminal: $1, $2 was running", full_status, maybe_terminal_state.has_value(),
-        num_tablets_in_initial_state_);
+        num_running);
     if (!maybe_terminal_state) {
       return true;
     }
+    TransitionTabletState(it, *maybe_terminal_state);
+    CheckCompleteness();
   }
-  DecrementTablets();
   return true;
 }
 
 bool StateWithTablets::AllInState(SysSnapshotEntryPB::State state) const {
-  for (const auto& tablet : tablets_) {
-    if (tablet.state != state) {
-      return false;
-    }
-  }
-
-  return true;
+  return NumTabletsInState(state) == tablets_.size();
 }
 
-bool StateWithTablets::HasInState(SysSnapshotEntryPB::State state) {
-  for (const auto& tablet : tablets_) {
-    if (tablet.state == state) {
-      return true;
-    }
-  }
-
-  return false;
+bool StateWithTablets::HasInState(SysSnapshotEntryPB::State state) const {
+  return NumTabletsInState(state) > 0;
 }
 
 void StateWithTablets::SetInitialTabletsState(SysSnapshotEntryPB::State state) {
+  // Release in-flight serials and subclass throttler slots before clearing them; late Done()
+  // callbacks for superseded operations are ignored on serial mismatch and will not release slots.
+  ResetRunning();
   initial_state_ = state;
   for (auto it = tablets_.begin(); it != tablets_.end(); ++it) {
     tablets_.modify(it, [state](TabletData& data) {
       data.state = state;
-      data.running_task_serial_no = 0;
+      data.aborted = false;
     });
   }
-  num_tablets_in_initial_state_ = tablets_.size();
+  num_tablets_in_state_.fill(0);
+  num_aborted_running_tablets_ = 0;
+  IncrementStateCount(state, tablets_.size());
 }
 
 const std::string& StateWithTablets::InitialStateName() const {
   return SysSnapshotEntryPB::State_Name(initial_state_);
 }
 
+size_t StateWithTablets::NumTabletsInState(SysSnapshotEntryPB::State state) const {
+  const auto idx = static_cast<size_t>(state);
+  if (idx >= num_tablets_in_state_.size()) {
+    LOG_WITH_PREFIX(DFATAL) << "Invalid tablet snapshot state: " << state;
+    return 0;
+  }
+  return num_tablets_in_state_[idx];
+}
+
+void StateWithTablets::IncrementStateCount(SysSnapshotEntryPB::State state, size_t count) {
+  const auto idx = static_cast<size_t>(state);
+  if (idx >= num_tablets_in_state_.size()) {
+    LOG_WITH_PREFIX(DFATAL) << "Invalid tablet snapshot state: " << state;
+    return;
+  }
+  num_tablets_in_state_[idx] += count;
+}
+
+void StateWithTablets::DecrementStateCount(SysSnapshotEntryPB::State state) {
+  const auto idx = static_cast<size_t>(state);
+  if (idx >= num_tablets_in_state_.size()) {
+    LOG_WITH_PREFIX(DFATAL) << "Invalid tablet snapshot state: " << state;
+    return;
+  }
+  if (num_tablets_in_state_[idx] == 0) {
+    LOG_WITH_PREFIX(DFATAL)
+        << "State count underflow for " << SysSnapshotEntryPB::State_Name(state);
+    return;
+  }
+  --num_tablets_in_state_[idx];
+}
+
+void StateWithTablets::DecrementAbortedRunningTablets(const TabletId& tablet_id) {
+  if (num_aborted_running_tablets_ == 0) {
+    LOG_WITH_PREFIX(DFATAL) << "Aborted running tablets count underflow at " << tablet_id;
+    return;
+  }
+  --num_aborted_running_tablets_;
+}
+
+void StateWithTablets::TransitionTabletState(
+    Tablets::iterator it, SysSnapshotEntryPB::State new_state) {
+  const auto old_state = it->state;
+  if (old_state == new_state) {
+    return;
+  }
+  tablets_.modify(it, [new_state](TabletData& data) {
+    data.state = new_state;
+  });
+  DecrementStateCount(old_state);
+  IncrementStateCount(new_state);
+}
+
 void StateWithTablets::CheckCompleteness() {
-  if (num_tablets_in_initial_state_ == 0) {
+  if (AllTabletsDone()) {
     complete_at_ = CoarseMonoClock::Now();
   }
 }
 
 void StateWithTablets::RemoveTablets(const std::vector<std::string>& tablet_ids) {
+  const bool was_done = AllTabletsDone();
   for (const auto& id : tablet_ids) {
-    tablets_.erase(id);
+    auto it = tablets_.find(id);
+    if (it != tablets_.end()) {
+      if (it->aborted && it->running_task_serial_no != 0) {
+        DecrementAbortedRunningTablets(id);
+      }
+      DecrementStateCount(it->state);
+      tablets_.erase(it);
+    }
+  }
+  if (!was_done) {
+    CheckCompleteness();
   }
 }
 
@@ -245,6 +313,7 @@ size_t StateWithTablets::ResetRunning() {
   if (tablets_.empty()) {
     return 0;
   }
+  const bool was_done = AllTabletsDone();
   size_t result = 0;
   auto& index = tablets_.get<RunningTag>();
   for (;;) {
@@ -252,10 +321,16 @@ size_t StateWithTablets::ResetRunning() {
     if (!last->running_task_serial_no) {
       break;
     }
+    if (last->aborted) {
+      DecrementAbortedRunningTablets(last->id);
+    }
     index.modify(last, [](auto& tablet) {
       tablet.running_task_serial_no = 0;
     });
     ++result;
+  }
+  if (!was_done) {
+    CheckCompleteness();
   }
   return result;
 }

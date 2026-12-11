@@ -13,12 +13,16 @@
 
 #pragma once
 
+#include <array>
+
 #include <boost/iterator/transform_iterator.hpp>
+#include <boost/multi_index/composite_key.hpp>
 #include <boost/multi_index/hashed_index.hpp>
 #include <boost/multi_index/member.hpp>
 #include <boost/multi_index/ordered_index.hpp>
 #include <boost/multi_index_container.hpp>
 #include <boost/range/iterator_range_core.hpp>
+#include <boost/tuple/tuple.hpp>
 #include "yb/util/logging.h"
 
 #include "yb/gutil/casts.h"
@@ -66,16 +70,18 @@ class StateWithTablets {
   // Returns true if the tablet is in a terminal state now.
   bool Done(const TabletId& tablet_id, int64_t serial, Status status);
   bool AllInState(SysSnapshotEntryPB::State state) const;
-  bool HasInState(SysSnapshotEntryPB::State state);
+  bool HasInState(SysSnapshotEntryPB::State state) const;
   void SetInitialTabletsState(SysSnapshotEntryPB::State state);
 
   // Initialize tablet states from serialized data.
   template<class Tablets>
   void InitTablets(const Tablets& tablets) {
+    tablets_.clear();
+    num_tablets_in_state_.fill(0);
+    num_aborted_running_tablets_ = 0;
     for (const auto& tablet : tablets) {
-      tablets_.emplace(tablet.id(), tablet.state());
-      if (tablet.state() == initial_state_) {
-        ++num_tablets_in_initial_state_;
+      if (tablets_.emplace(tablet.id(), tablet.state()).second) {
+        IncrementStateCount(tablet.state());
       }
     }
     CheckCompleteness();
@@ -84,10 +90,12 @@ class StateWithTablets {
   template <class TabletIds>
   void InitTabletIds(const TabletIds& tablet_ids, SysSnapshotEntryPB::State state) {
     tablets_.clear();
+    num_tablets_in_state_.fill(0);
+    num_aborted_running_tablets_ = 0;
     for (const auto& id : tablet_ids) {
       tablets_.emplace(id, state);
     }
-    num_tablets_in_initial_state_ = state == initial_state_ ? tablet_ids.size() : 0;
+    IncrementStateCount(state, tablets_.size());
     CheckCompleteness();
   }
 
@@ -107,33 +115,34 @@ class StateWithTablets {
     }
   }
 
-  // Invoking callback for all operations that are not running and are still in the initial state.
-  // Marking such operations as running.
+  // Invoking callback for non-running operations that are still in the initial state, marking
+  // each accepted operation as running. Stops as soon as functor returns false (throttled).
   template <class Functor>
   void DoPrepareOperations(const Functor& functor) {
+    if (NumTabletsInState(initial_state_) == 0) {
+      return;
+    }
     auto& running_index = tablets_.get<RunningTag>();
     VLOG_WITH_PREFIX_AND_FUNC(4) << "tablets: " << AsString(running_index);
-    for (auto it = running_index.begin(); it != running_index.end();) {
-      if (it->running_task_serial_no != 0) {
-        // Could exit here, because we have already iterated over all non-running operations.
+    for (auto it = running_index.lower_bound(boost::make_tuple(int64_t{0}, initial_state_));
+         it != running_index.end() && it->running_task_serial_no == 0 &&
+             it->state == initial_state_;) {
+      auto running_serial = NextTaskSerialNo();
+      if (!functor(*it, running_serial)) {
+        // Callers only reject when the throttler has reached its concurrency limit, so no
+        // remaining tablets can be scheduled in this batch.
         break;
       }
-      auto running_serial = NextTaskSerialNo();
-      bool should_run = it->state == initial_state_ && functor(*it, running_serial);
-      if (should_run) {
-        VLOG_WITH_PREFIX_AND_FUNC(4) << "Prepare operation for " << it->ToString();
+      VLOG_WITH_PREFIX_AND_FUNC(4) << "Prepare operation for " << it->ToString();
 
-        // Here we modify indexed value, so iterator could be advanced to the next element.
-        // Taking next before modify.
-        auto new_it = it;
-        ++new_it;
-        running_index.modify(it, [running_serial](TabletData& data) {
-          data.running_task_serial_no = running_serial;
-        });
-        it = new_it;
-      } else {
-        ++it;
-      }
+      // Here we modify indexed value, so iterator could be advanced to the next element.
+      // Taking next before modify.
+      auto new_it = it;
+      ++new_it;
+      running_index.modify(it, [running_serial](TabletData& data) {
+        data.running_task_serial_no = running_serial;
+      });
+      it = new_it;
     }
   }
 
@@ -193,7 +202,11 @@ class StateWithTablets {
       >,
       boost::multi_index::ordered_non_unique<
         boost::multi_index::tag<RunningTag>,
-        boost::multi_index::member<TabletData, int64_t, &TabletData::running_task_serial_no>
+        boost::multi_index::composite_key<
+          TabletData,
+          boost::multi_index::member<TabletData, int64_t, &TabletData::running_task_serial_no>,
+          boost::multi_index::member<TabletData, SysSnapshotEntryPB::State, &TabletData::state>
+        >
       >
     >
   > Tablets;
@@ -202,9 +215,31 @@ class StateWithTablets {
     return tablets_;
   }
 
-  void DecrementTablets() {
-    --num_tablets_in_initial_state_;
-    CheckCompleteness();
+  // Marks every tablet still in initial_state_ as aborted/FAILED while preserving already-finished
+  // tablets (such as RESTORED). Tracks in-flight aborted tasks so AllTabletsDone() waits for their
+  // late Done() callbacks.
+  template <class MakeStatus>
+  void AbortTablets(const MakeStatus& make_status) {
+    const bool was_done = AllTabletsDone();
+    for (auto it = tablets_.begin(); it != tablets_.end(); ++it) {
+      if (it->state != initial_state_) {
+        continue;
+      }
+      const bool was_running = it->running_task_serial_no != 0;
+      const bool was_aborted = it->aborted;
+      auto status = make_status(it->id);
+      tablets_.modify(it, [&status](TabletData& data) {
+        data.aborted = true;
+        data.last_error = std::move(status);
+      });
+      TransitionTabletState(it, SysSnapshotEntryPB::FAILED);
+      if (was_running && !was_aborted) {
+        ++num_aborted_running_tablets_;
+      }
+    }
+    if (!was_done) {
+      CheckCompleteness();
+    }
   }
 
   SysSnapshotEntryPB::State initial_state_;
@@ -212,6 +247,11 @@ class StateWithTablets {
  private:
   static int64_t NextTaskSerialNo();
 
+  size_t NumTabletsInState(SysSnapshotEntryPB::State state) const;
+  void IncrementStateCount(SysSnapshotEntryPB::State state, size_t count = 1);
+  void DecrementStateCount(SysSnapshotEntryPB::State state);
+  void DecrementAbortedRunningTablets(const TabletId& tablet_id);
+  void TransitionTabletState(Tablets::iterator it, SysSnapshotEntryPB::State new_state);
   void CheckCompleteness();
 
   SnapshotCoordinatorContext& context_;
@@ -219,7 +259,10 @@ class StateWithTablets {
 
   Tablets tablets_;
 
-  size_t num_tablets_in_initial_state_ = 0;
+  std::array<size_t, SysSnapshotEntryPB::State_ARRAYSIZE> num_tablets_in_state_{};
+  // Number of tablets marked aborted while an async task was already running; decremented when
+  // those late callbacks arrive in Done() or when ResetRunning() clears in-flight state.
+  size_t num_aborted_running_tablets_ = 0;
   // Time when last tablet were transferred from initial state.
   CoarseTimePoint complete_at_;
 };
