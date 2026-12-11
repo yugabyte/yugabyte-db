@@ -25,7 +25,7 @@
 
 DEFINE_RUNTIME_bool(rocksdb_write_cumulative_index_entry_counts, false,
     "Write cumulative counts of bottom-level SST index entries into the upper-level entries of "
-    "multi-level SST indexes, for analyze_sample_blocks_by_position.");
+    "multi-level SST indexes, for ysql_docdb_blocks_sampling_use_position.");
 TAG_FLAG(rocksdb_write_cumulative_index_entry_counts, hidden);
 
 namespace rocksdb {

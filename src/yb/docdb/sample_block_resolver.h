@@ -51,7 +51,7 @@ using SampleBlock = std::pair<KeyBuffer, KeyBuffer>;
 // are empty and aren't sampled.
 //
 // SampleBlockResolver resolves positions of SST index entries into those sample blocks, so ANALYZE
-// can pick sample blocks by position instead of walking the whole SST index.
+// can pick sample blocks by position instead of walking the whole merged SST index.
 //
 // Items are the SST index entries the walk visits, numbered SST file by SST file, plus one item for
 // the tail block. Resolve() returns an item's sample block if it is non-empty, and nullopt
@@ -62,7 +62,7 @@ using SampleBlock = std::pair<KeyBuffer, KeyBuffer>;
 //
 // Init() and Resolve() return NotSupported if an SST file has a multi-level index without
 // cumulative entry counts (see rocksdb_write_cumulative_index_entry_counts), or a single-level
-// index with index_block_restart_interval > 1. The caller then walks the SST index.
+// index with index_block_restart_interval > 1. The caller then walks the merged SST index.
 //
 // Not thread-safe: every call moves the SST files' index iterators.
 class SampleBlockResolver {

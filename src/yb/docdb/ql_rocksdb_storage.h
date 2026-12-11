@@ -102,13 +102,13 @@ class QLRocksDBStorage : public YQLStorageIf {
     return log_prefix_;
   }
 
-  // Samples this tablet's blocks by picking random SST index positions. Doesn't change `state` on
-  // error, so the caller can fall back to the walk.
+  // GetSampleBlocks() by resolving random SST index positions, without visiting every entry.
+  // Leaves `state` unchanged on error, so the tablet can still be walked.
   Result<SampleBlocksReservoir> GetSampleBlocksByPosition(
       const rocksdb::ReadOptions& read_options, const KeyBounds& bounds,
       size_t num_blocks_for_sample, BlocksSamplingState* state) const;
 
-  // GetSampleBlocks() by walking every SST index entry within the bounds.
+  // GetSampleBlocks() by walking every merged SST index entry within the bounds.
   Result<SampleBlocksReservoir> GetSampleBlocksByWalk(
       const rocksdb::ReadOptions& read_options, DocDbBlocksSamplingMethod blocks_sampling_method,
       Slice partition_lower_bound_key, Slice partition_upper_bound_key,

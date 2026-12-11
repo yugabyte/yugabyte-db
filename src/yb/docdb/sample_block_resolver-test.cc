@@ -47,15 +47,15 @@
 #include "yb/util/status_log.h"
 #include "yb/util/test_macros.h"
 
-DECLARE_bool(analyze_sample_blocks_by_position);
 DECLARE_bool(rocksdb_write_cumulative_index_entry_counts);
 DECLARE_bool(rocksdb_disable_compactions);
+DECLARE_bool(ysql_docdb_blocks_sampling_use_position);
 DECLARE_int32(index_block_restart_interval);
 DECLARE_int64(db_block_size_bytes);
 DECLARE_int64(db_index_block_size_bytes);
 DECLARE_int64(db_min_keys_per_index_block);
 DECLARE_uint32(ysql_docdb_blocks_sampling_extra_picks_percent);
-DECLARE_uint32(ysql_docdb_blocks_sampling_min_index_entries_per_pick);
+DECLARE_uint32(ysql_docdb_blocks_sampling_min_sst_index_entries_per_pick);
 
 namespace yb::docdb {
 
@@ -67,8 +67,8 @@ namespace {
 
 YB_STRONGLY_TYPED_BOOL(ByPosition);
 
-// Logged only when GetSampleBlocks() picked sample blocks by position, rather than walking the SST
-// index.
+// Logged only when GetSampleBlocks() picked sample blocks by position, rather than walking the
+// merged SST index.
 constexpr auto kByPositionLog = "Finished ANALYZE block sampling by position";
 
 // Tiny blocks, so a few hundred rows give many data blocks per file and several index levels.
@@ -160,8 +160,10 @@ SampleLog ParseSampleLog(const StringVectorSink& sink) {
   SampleLog log;
   for (const auto& msg : sink.logged_msgs()) {
     const auto walked =
-        msg.find("Walking the index, can't pick sample blocks by position") != std::string::npos;
-    log.walk_is_cheaper |= walked && msg.find("Cheaper to walk the index") != std::string::npos;
+        msg.find("Walking the merged SST index, can't pick sample blocks by position") !=
+        std::string::npos;
+    log.walk_is_cheaper |=
+        walked && msg.find("Cheaper to walk the merged SST index") != std::string::npos;
     log.pool_ran_out |= walked && msg.find("accepted only") != std::string::npos;
     log.picked |= msg.find(kByPositionLog) != std::string::npos;
   }
@@ -183,9 +185,9 @@ class SampleBlockResolverTest : public DocDBTestBase {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_index_block_size_bytes) = kIndexBlockSize;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_min_keys_per_index_block) = 2;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_write_cumulative_index_entry_counts) = true;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_use_position) = true;
     // These tablets are small enough that walking would be cheaper. Pick by position anyway.
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_min_index_entries_per_pick) = 0;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_min_sst_index_entries_per_pick) = 0;
     // Every flush must stay its own SST file, so the files overlap.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_disable_compactions) = true;
     DocDBTestBase::SetUp();
@@ -342,14 +344,14 @@ class SampleBlockResolverTest : public DocDBTestBase {
 
     QLRocksDBStorage storage("", doc_db(), partition_bounds);
     YQLStorageIf::BlocksSamplingState state{.num_blocks_processed = 0, .num_blocks_collected = 0};
-    // Without position sampling, GetSampleBlocks() walks the index, which is what to compare
-    // against.
-    const bool by_position = FLAGS_analyze_sample_blocks_by_position;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = false;
+    // Without position sampling, GetSampleBlocks() walks the merged SST index, which is what to
+    // compare against.
+    const bool by_position = FLAGS_ysql_docdb_blocks_sampling_use_position;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_use_position) = false;
     auto reservoir_result = storage.GetSampleBlocks(
         doc_read_context, DocDbBlocksSamplingMethod::SPLIT_INTERSECTING_BLOCKS_V3,
         kNumBlocksForSample, &state);
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = by_position;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_use_position) = by_position;
     auto reservoir = ASSERT_RESULT(std::move(reservoir_result));
     ASSERT_LT(state.num_blocks_collected, kNumBlocksForSample);
     reservoir.resize(state.num_blocks_collected);
@@ -475,9 +477,9 @@ class SampleBlockResolverTest : public DocDBTestBase {
   // Every block of the tablet with `partition_bounds`, walked, as sorted strings.
   Result<std::pair<std::vector<std::string>, YQLStorageIf::BlocksSamplingState>> WalkedBlocks(
       const EncodedPartitionBounds& partition_bounds = {}) {
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = false;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_use_position) = false;
     auto result = SampleBlocks(kNumBlocksForSample, ByPosition::kFalse, partition_bounds);
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_use_position) = true;
     return result;
   }
 
@@ -639,13 +641,13 @@ TEST_F(SampleBlockResolverTest, NumDataBlocksMismatch) {
 
 // Picking sample blocks by position gives a subset of the walk's sample blocks, or all of them when
 // the sample is as large as the tablet. An SST file with a multi-level index and no counts makes
-// GetSampleBlocks() walk the SST index.
+// GetSampleBlocks() walk the merged SST index.
 TEST_F(SampleBlockResolverTest, GetSampleBlocksByPosition) {
   ASSERT_NO_FATALS(WriteHashFiles(4));
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_use_position) = false;
   const auto [walk, walk_state] =
       ASSERT_RESULT(SampleBlocks(kNumBlocksForSample, ByPosition::kFalse));
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_use_position) = true;
 
   const auto [all, all_state] =
       ASSERT_RESULT(SampleBlocks(kNumBlocksForSample, ByPosition::kTrue));
@@ -699,7 +701,7 @@ TEST_F(SampleBlockResolverTest, GetSampleBlocksByPosition) {
   ASSERT_NO_FATALS(CheckIndexLevels(5));
   const auto [fallback, fallback_state] =
       ASSERT_RESULT(SampleBlocks(kNumBlocksForSample, ByPosition::kFalse));
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_use_position) = false;
   const auto [walk_without_counts, walk_without_counts_state] =
       ASSERT_RESULT(SampleBlocks(kNumBlocksForSample, ByPosition::kFalse));
   ASSERT_EQ(fallback, walk_without_counts);
@@ -719,12 +721,26 @@ TEST_F(SampleBlockResolverTest, FillsReservoirDespiteDroppedPositions) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_extra_picks_percent) = 400;
   const auto num_blocks_for_sample = walk.size() / 3;
   ASSERT_LT(num_blocks_for_sample * 5, num_items);
-  const auto [some, some_state] =
-      ASSERT_RESULT(SampleBlocks(num_blocks_for_sample, ByPosition::kTrue));
-  ASSERT_EQ(some.size(), num_blocks_for_sample);
-  ASSERT_EQ(std::adjacent_find(some.begin(), some.end()), some.end());
-  ASSERT_TRUE(std::includes(walk.begin(), walk.end(), some.begin(), some.end()));
-  ASSERT_LT(some_state.num_blocks_processed, num_items);
+  // Fixed, so the check can't flake, although the tolerance is wide enough for any seed.
+  ThreadLocalRandom().seed(42);
+  // pggate scales its row estimate by num_blocks_processed. Here it is estimated from the share of
+  // resolved positions that own a block, so average it over runs.
+  constexpr int kNumRuns = 20;
+  double mean_num_blocks_processed = 0;
+  for (int run = 0; run != kNumRuns; ++run) {
+    const auto [some, some_state] =
+        ASSERT_RESULT(SampleBlocks(num_blocks_for_sample, ByPosition::kTrue));
+    ASSERT_EQ(some.size(), num_blocks_for_sample);
+    ASSERT_EQ(std::adjacent_find(some.begin(), some.end()), some.end());
+    ASSERT_TRUE(std::includes(walk.begin(), walk.end(), some.begin(), some.end()));
+    mean_num_blocks_processed += 1.0 * some_state.num_blocks_processed / kNumRuns;
+  }
+  LOG(INFO) << "Mean num_blocks_processed: " << mean_num_blocks_processed
+            << ", walk: " << walk_state.num_blocks_processed;
+  // A run's estimate has a standard deviation of about 10%, so the mean's is about 2%.
+  ASSERT_NEAR(
+      mean_num_blocks_processed, walk_state.num_blocks_processed,
+      0.1 * walk_state.num_blocks_processed);
 
   // Fewer slots than items, but a pool twice the sample's size holds them all.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_extra_picks_percent) = 100;
@@ -781,8 +797,8 @@ TEST_F(SampleBlockResolverTest, WalksWhenPoolRunsOut) {
       std::includes(first_walk.begin(), first_walk.end(), replaced.begin(), replaced.end()));
 }
 
-// A tablet with fewer index entries per position in its pool, margin included, than
-// ysql_docdb_blocks_sampling_min_index_entries_per_pick is walked instead.
+// A tablet with fewer SST index entries per position in its pool, margin included, than
+// ysql_docdb_blocks_sampling_min_sst_index_entries_per_pick is walked instead.
 TEST_F(SampleBlockResolverTest, WalksWhenCheaper) {
   ASSERT_NO_FATALS(WriteHashFiles(4));
   const auto [walk, walk_state] = ASSERT_RESULT(WalkedBlocks());
@@ -801,7 +817,7 @@ TEST_F(SampleBlockResolverTest, WalksWhenCheaper) {
     SCOPED_TRACE(Format(
         "min_items_per_pick: $0, extra_picks_percent: $1", min_items_per_pick,
         extra_picks_percent));
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_min_index_entries_per_pick) =
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_min_sst_index_entries_per_pick) =
         min_items_per_pick;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_extra_picks_percent) =
         extra_picks_percent;
