@@ -121,8 +121,9 @@ class PeriodicTimer : public std::enable_shared_from_this<PeriodicTimer> {
   //
   // If 'next_task_delta' is set, it is used verbatim as the delay for the next
   // task. Subsequent tasks will revert to the timer's regular period. The
-  // value of 'next_task_delta' must be greater than GetMinimumPeriod();
-  // otherwise the task is not guaranteed to run in a timely manner.
+  // value of 'next_task_delta' must be greater than GetMinimumPeriod(),
+  // unless the task itself snoozes; otherwise the task is not guaranteed to
+  // run in a timely manner.
   //
   // Note: Snooze() is not additive. That is, if called at time X and again at
   // time X + P/2, the timer is snoozed until X+P/2, not X+2P.

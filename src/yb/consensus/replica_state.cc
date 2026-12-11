@@ -1395,13 +1395,14 @@ bool ReplicaState::MajorityReplicatedLeaderLeaseExpired(CoarseTimePoint* now) co
   return expired();
 }
 
-void ReplicaState::PullMajorityLeasesUnlocked() const {
+void ReplicaState::PullMajorityLeasesUnlocked(FreezeMajorityLeases freeze) const {
   DCHECK(IsLocked());
+  // A freeze does not wait for the no-op: a stored lease is only reported, never used, by then.
   if (!majority_leases_source_ || GetActiveRoleUnlocked() != PeerRole::LEADER ||
-      !leader_no_op_committed_) {
+      (!leader_no_op_committed_ && !freeze)) {
     return;
   }
-  auto leases = majority_leases_source_(GetCurrentTermUnlocked());
+  auto leases = majority_leases_source_(GetCurrentTermUnlocked(), freeze);
   if (!leases) {
     return;
   }

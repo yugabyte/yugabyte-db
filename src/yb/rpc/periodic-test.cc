@@ -25,6 +25,7 @@
 
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/periodic.h"
+#include "yb/util/backoff_waiter.h"
 #include "yb/util/countdown_latch.h"
 #include "yb/util/dist_trace.h"
 #include "yb/util/dist_trace_test_util.h"
@@ -37,6 +38,8 @@
 
 using std::atomic;
 using std::shared_ptr;
+
+using namespace std::literals;
 
 namespace yb {
 namespace rpc {
@@ -198,6 +201,31 @@ TEST_F(PeriodicTimerTest, TestCallbackRestartsTimer) {
   // one to start scheduling the callback loop, one when it fires, and one more
   // after it has been replaced by a new callback loop.
   ASSERT_LE(timer->NumCallbacksForTests(), kPeriods * 3);
+}
+
+// A task that snoozes its timer for less than the minimum period runs again on time.
+TEST_F(PeriodicTimerTest, TaskSnoozesShort) {
+  const auto kPeriod = 2s;
+  const auto kSnooze = 100ms;
+  std::atomic<int> runs{0};
+  std::atomic<CoarseTimePoint> second_run_at{CoarseTimePoint()};
+  CoarseTimePoint first_run_at;
+  std::shared_ptr<PeriodicTimer> timer;
+  timer = PeriodicTimer::Create(
+      messenger_.get(),
+      [&] {
+        if (++runs == 1) {
+          first_run_at = CoarseMonoClock::Now();
+          timer->Snooze(MonoDelta(kSnooze));
+        } else {
+          second_run_at.store(CoarseMonoClock::Now());
+        }
+      },
+      MonoDelta(kPeriod));
+  timer->Start(MonoDelta(1ms));
+  ASSERT_OK(WaitFor([&] { return runs >= 2; }, kPeriod * 2, "Second run"));
+  timer->Stop();
+  ASSERT_LT(second_run_at.load() - first_run_at, kSnooze + 500ms * kTimeMultiplier);
 }
 
 class JitteredOneShotPeriodicTimerTest : public JitteredPeriodicTimerTest {

@@ -204,6 +204,15 @@ void PeriodicTimer::Callback(int64_t my_callback_generation) {
       // the correct thing to do.
       return;
     }
+
+    // Honor a snooze by the task itself, which may be shorter than the delay.
+    std::lock_guard l(lock_);
+    auto now = MonoTime::Now();
+    if (current_callback_generation_ == my_callback_generation &&
+        next_task_time_ < expected_callback_time_) {
+      delay = std::max(next_task_time_ - now, MonoDelta::kZero);
+      expected_callback_time_ = now + delay;
+    }
   }
 
   // Capture a weak_ptr reference into the submitted functor so that we can

@@ -120,6 +120,8 @@ set(CONSENSUS_SRCS
   consensus_peers.cc
   consensus_queue.cc
   consensus_round.cc
+  dormant_follower_side.cc
+  dormant_leader_side.cc
   dormant_raft.cc
   leader_election.cc
   log_cache.cc

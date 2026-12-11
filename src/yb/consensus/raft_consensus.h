@@ -399,6 +399,10 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // Takes no consensus lock.
   MicrosTime MajorityHtLeaseFromQueue(int64_t term) const;
 
+  // Leader side: whether the queue's majority hybrid time lease covers half the lease duration from
+  // now, or hybrid time leases are off. Takes no consensus lock.
+  bool MajorityHtLeaseFromQueueCoversHalfLease(int64_t term) const;
+
   // The majority hybrid time lease to advance a leader's propagated safe time with, from the queue,
   // or nullopt unless this replica leads with its no-op committed. kMaxHybridTimePhysicalMicros
   // when hybrid time leases are off. Takes no consensus lock.

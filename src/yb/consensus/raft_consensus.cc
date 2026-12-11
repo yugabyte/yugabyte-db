@@ -125,6 +125,9 @@ DEFINE_UNKNOWN_bool(enable_leader_failure_detection, true,
             "made to elect a follower as a new leader when the leader is detected to have failed.");
 TAG_FLAG(enable_leader_failure_detection, unsafe);
 
+DEFINE_test_flag(int32, dormant_raft_delay_entry_ms, 0,
+                 "Sleep this long before a leader tries to make a peer dormant.");
+
 DEFINE_test_flag(bool, do_not_start_election_test_only, false,
                  "Do not start election even if leader failure is detected. ");
 
@@ -158,6 +161,9 @@ DEFINE_test_flag(int32, delay_update_consensus_requests_ms, 0,
 
 DEFINE_test_flag(int32, delay_before_added_to_leader_ms, 0,
     "Delay a leader round before NotifyAddedToLeader, i.e. before its hybrid time is assigned.");
+
+DEFINE_test_flag(int32, delay_step_down_after_lease_pull_ms, 0,
+    "Delay a leader's step-down after it pulled the majority leases it reports to voters.");
 
 DEFINE_RUNTIME_uint32(raft_deferred_update_delay_ms, 5,
     "Defer an UpdateConsensus that would carry nothing a client waits on by this many "
@@ -532,9 +538,10 @@ RaftConsensus::RaftConsensus(
       this,
       retryable_requests,
       std::bind(&PeerMessageQueue::TrackOperationsMemory, queue_.get(), _1));
-  state_->SetMajorityLeasesSource([queue = queue_.get()](int64_t term) {
-    return queue->MajorityLeasesFor(term);
-  });
+  state_->SetMajorityLeasesSource(
+      [queue = queue_.get()](int64_t term, FreezeMajorityLeases freeze) {
+        return queue->MajorityLeasesFor(term, freeze);
+      });
 
   peer_manager_->SetConsensus(this);
 }
@@ -1289,8 +1296,16 @@ Status RaftConsensus::BecomeReplicaUnlocked(
 
   if (state_->GetActiveRoleUnlocked() == PeerRole::LEADER) {
     WithholdElectionAfterStepDown(new_leader_uuid);
-    // While the queue still leads: vote responses report these leases.
-    state_->PullMajorityLeasesUnlocked();
+    // Vote responses report the stored leases, so no lease read from now on may exceed them. A
+    // node heartbeat prepared after the tablet leaves the dormant sets does not carry it, and one
+    // prepared before used an acked lease that the queue already recorded. Then the stored leases
+    // are pulled from the queue while it still leads, and frozen there against later acks.
+    peer_manager_->CloseDormancy();
+    has_dormant_peers_ = false;
+    state_->PullMajorityLeasesUnlocked(FreezeMajorityLeases::kTrue);
+    if (PREDICT_FALSE(FLAGS_TEST_delay_step_down_after_lease_pull_ms > 0)) {
+      SleepFor(FLAGS_TEST_delay_step_down_after_lease_pull_ms * 1ms);
+    }
   }
 
   state_->BecomeReplicaUnlocked();
@@ -2421,6 +2436,9 @@ void RaftConsensus::WakeDormantPeersUnlocked() {
 void RaftConsensus::TryEnterDormant(
     const TabletServerId& follower_uuid, const OpId& follower_last_received,
     const OpId& sent_all_replicated_op_id) {
+  if (FLAGS_TEST_dormant_raft_delay_entry_ms > 0) {
+    SleepFor(MonoDelta::FromMilliseconds(FLAGS_TEST_dormant_raft_delay_entry_ms));
+  }
   ReplicaState::UniqueLock lock;
   if (!state_->LockForReplicate(&lock).ok()) {
     return;
@@ -2442,10 +2460,23 @@ void RaftConsensus::TryEnterDormant(
   if (stale && queue_->GetAllReplicatedOpId().index >= last_received.index) {
     return;
   }
+  // Node heartbeats wake a tablet without a lease, since it holds back the safe time of the others.
+  // The margin keeps a tablet whose lease barely covers now from entering just to be woken.
+  if (!MajorityHtLeaseFromQueueCoversHalfLease(term)) {
+    return;
+  }
+  // From the last response, at least the one that enters. NewLeaderLeaseRequest reads the coarse
+  // clock after the hybrid time and ends this lease 2 ms early, so both leases run from no earlier
+  // than its expiration less its duration.
+  auto lease_expiration = queue_->PeerLeaderLeaseExpiration(follower_uuid);
+  if (!lease_expiration) {
+    return;
+  }
   DormantLeaderTablet tablet {
     .term = term,
     .majority_size = MajoritySize(CountVoters(state_->GetActiveConfigUnlocked())),
     .consensus = shared_from_this(),
+    .lease_sent_at = *lease_expiration - FLAGS_leader_lease_duration_ms * 1ms,
   };
   if (peer_manager_->EnterDormant(follower_uuid, std::move(tablet))) {
     has_dormant_peers_ = true;
@@ -2462,6 +2493,13 @@ void RaftConsensus::DormantPeerAcked(
 MicrosTime RaftConsensus::MajorityHtLeaseFromQueue(int64_t term) const {
   auto leases = queue_->MajorityLeasesFor(term);
   return leases ? leases->ht_lease_expiration : PhysicalComponentLease::NoneValue();
+}
+
+bool RaftConsensus::MajorityHtLeaseFromQueueCoversHalfLease(int64_t term) const {
+  return FLAGS_ht_lease_duration_ms == 0 ||
+         MajorityHtLeaseFromQueue(term) >
+             clock_->Now().GetPhysicalValueMicros() +
+                 FLAGS_ht_lease_duration_ms * MonoTime::kMicrosecondsPerMillisecond / 2;
 }
 
 std::optional<MicrosTime> RaftConsensus::LeaderHtLeaseForSafeTime() const {
@@ -2532,7 +2570,13 @@ MonoDelta RaftConsensus::DormantLeaderAliveFor(MonoDelta timeout) const {
 MonoTime RaftConsensus::WithholdVotesUntilUnlocked() const {
   auto result = withhold_votes_until_.load(std::memory_order_acquire);
   auto grant = dormant_tablet_ ? dormant_tablet_->Grant() : std::nullopt;
-  return grant ? std::max(result, grant->received_at + MinimumElectionTimeout()) : result;
+  // Node heartbeats reach the followers up to the skew apart: without it, a follower with a newer
+  // grant would refuse the candidate whose timer ran out on an older one, which then backs off a
+  // whole election timeout.
+  return grant ? std::max(
+                     result, grant->received_at + MinimumElectionTimeout() -
+                                 MonoDelta(MaxNodeHeartbeatSkew()))
+               : result;
 }
 
 void RaftConsensus::AcceptLeaderMessageUnlocked(

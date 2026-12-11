@@ -90,6 +90,9 @@ class PeerManager {
   bool EnterDormant(const TabletServerId& peer_uuid, DormantLeaderTablet tablet);
 
   void WakeDormantPeers();
+
+  // Takes every peer out of the dormant set for good, as Close will.
+  void CloseDormancy();
   void WakeDormantPeer(const TabletServerId& peer_uuid);
 
   // Updates 'peers_' according to the new configuration config.

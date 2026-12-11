@@ -70,6 +70,8 @@ class PeerMessageQueueObserver;
 struct MajorityLeases;
 struct MajorityReplicatedData;
 
+YB_STRONGLY_TYPED_BOOL(FreezeMajorityLeases);
+
 // The id for the server-wide consensus queue MemTracker.
 extern const char kConsensusQueueParentTrackerId[];
 
@@ -390,6 +392,9 @@ class PeerMessageQueue {
   // Returns true if specified peer accepted our lease request.
   bool PeerAcceptedOurLease(const std::string& uuid) const;
 
+  // The expiration of the leader lease the peer acked last, if it acked one.
+  std::optional<CoarseTimePoint> PeerLeaderLeaseExpiration(const std::string& uuid) const;
+
   // Whether the peer is a voter with every op, all ops are committed, the request carries an
   // all-replicated op id, and nothing was appended for raft_dormant_idle_ms. NodeHeartbeat does not
   // carry the SST file count and post-split compaction state, so a peer must not be dormant with
@@ -399,8 +404,10 @@ class PeerMessageQueue {
       uint64_t sst_files_soft_limit) const;
 
   // The lease watermarks, or nullopt if this queue does not lead the given term, or any term if
-  // not given.
-  std::optional<MajorityLeases> MajorityLeasesFor(std::optional<int64_t> term);
+  // not given, or they were frozen. A leader that steps down freezes them as it stores them for
+  // its vote responses: no lease it later reads may exceed what it reports.
+  std::optional<MajorityLeases> MajorityLeasesFor(
+      std::optional<int64_t> term, FreezeMajorityLeases freeze = FreezeMajorityLeases::kFalse);
 
   // Records leases acked by a dormant peer while this queue leads the given term. Nothing is
   // notified: lease readers pull them with MajorityLeasesFor.
@@ -702,6 +709,9 @@ class PeerMessageQueue {
   using LockType = simple_spinlock;
   using LockGuard = std::lock_guard<LockType>;
   mutable LockType queue_lock_; // TODO: rename
+
+  // Reset when the queue becomes a leader.
+  bool majority_leases_frozen_ GUARDED_BY(queue_lock_) = false;
 
   // We assume that we never have multiple threads racing to append to the queue.  This fake mutex
   // adds some extra assurance that this implementation property doesn't change.

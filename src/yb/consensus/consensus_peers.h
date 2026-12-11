@@ -151,6 +151,9 @@ class Peer : public std::enable_shared_from_this<Peer> {
   // Leaves the dormant set and resumes heartbeats.
   void Wake();
 
+  // Leaves the dormant set for good, without resuming heartbeats. Close does it too.
+  void CloseDormancy();
+
   // Returns the PeerProxy if this is a remote peer or NULL if it
   // isn't. Used for tests to fiddle with the proxy and emulate remote
   // behavior.

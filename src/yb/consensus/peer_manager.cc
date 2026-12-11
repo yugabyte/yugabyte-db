@@ -145,6 +145,20 @@ void PeerManager::WakeDormantPeers() {
   }
 }
 
+void PeerManager::CloseDormancy() {
+  std::vector<PeerPtr> peers;
+  {
+    std::lock_guard lock(lock_);
+    peers.reserve(peers_.size());
+    for (const auto& [uuid, peer] : peers_) {
+      peers.push_back(peer);
+    }
+  }
+  for (const auto& peer : peers) {
+    peer->CloseDormancy();
+  }
+}
+
 void PeerManager::WakeDormantPeer(const TabletServerId& peer_uuid) {
   auto peer = GetPeer(peer_uuid);
   if (peer) {

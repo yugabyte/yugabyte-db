@@ -273,6 +273,7 @@ void PeerMessageQueue::SetLeaderMode(const OpId& committed_op_id,
       << queue_state_.active_config->ShortDebugString();
   queue_state_.majority_size_ = MajoritySize(CountVoters(*queue_state_.active_config));
   queue_state_.mode = Mode::LEADER;
+  majority_leases_frozen_ = false;
   // As a follower only the local peer is tracked, so all_applied_op_id holds the local applied op
   // id. Reset it until every remote peer has reported its applied op id.
   queue_state_.all_applied_op_id = OpId::Min();
@@ -2041,11 +2042,14 @@ bool PeerMessageQueue::CanPeerBeDormant(
          CoarseMonoClock::Now() >= last_append_time_ + FLAGS_raft_dormant_idle_ms * 1ms;
 }
 
-std::optional<MajorityLeases> PeerMessageQueue::MajorityLeasesFor(std::optional<int64_t> term) {
+std::optional<MajorityLeases> PeerMessageQueue::MajorityLeasesFor(
+    std::optional<int64_t> term, FreezeMajorityLeases freeze) {
   LockGuard lock(queue_lock_);
-  if (queue_state_.mode != Mode::LEADER || (term && queue_state_.current_term != *term)) {
+  if (queue_state_.mode != Mode::LEADER || (term && queue_state_.current_term != *term) ||
+      majority_leases_frozen_) {
     return std::nullopt;
   }
+  majority_leases_frozen_ = freeze.get();
   return MajorityLeases {
     .leader_lease_expiration = LeaderLeaseExpirationWatermark(),
     .ht_lease_expiration = HybridTimeLeaseExpirationWatermark(),
@@ -2078,6 +2082,16 @@ bool PeerMessageQueue::PeerAcceptedOurLease(const std::string& uuid) const {
   }
 
   return peer->leader_lease_expiration.last_received != CoarseTimePoint();
+}
+
+std::optional<CoarseTimePoint> PeerMessageQueue::PeerLeaderLeaseExpiration(
+    const std::string& uuid) const {
+  std::lock_guard lock(queue_lock_);
+  TrackedPeer* peer = FindPtrOrNull(peers_map_, uuid);
+  if (peer == nullptr || peer->leader_lease_expiration.last_received == CoarseTimePoint()) {
+    return std::nullopt;
+  }
+  return peer->leader_lease_expiration.last_received;
 }
 
 bool PeerMessageQueue::CanPeerBecomeLeader(const std::string& peer_uuid) const {
