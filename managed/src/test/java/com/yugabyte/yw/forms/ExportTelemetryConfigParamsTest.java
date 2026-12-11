@@ -17,6 +17,7 @@ import com.yugabyte.yw.models.TelemetryProvider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.exporters.audit.AuditLogConfig;
 import com.yugabyte.yw.models.helpers.exporters.audit.UniverseLogsExporterConfig;
+import com.yugabyte.yw.models.helpers.exporters.audit.YCQLAuditConfig;
 import com.yugabyte.yw.models.helpers.exporters.audit.YSQLAuditConfig;
 import com.yugabyte.yw.models.helpers.exporters.metrics.MetricsExportConfig;
 import com.yugabyte.yw.models.helpers.exporters.metrics.UniverseMetricsExporterConfig;
@@ -25,6 +26,7 @@ import com.yugabyte.yw.models.helpers.exporters.server.UniverseServerLogsExporte
 import com.yugabyte.yw.models.helpers.telemetry.AWSCloudWatchConfig;
 import com.yugabyte.yw.models.helpers.telemetry.DataDogConfig;
 import com.yugabyte.yw.models.helpers.telemetry.DynatraceConfig;
+import com.yugabyte.yw.models.helpers.telemetry.ExportType;
 import com.yugabyte.yw.models.helpers.telemetry.TelemetryProviderConfig;
 import java.util.Collections;
 import java.util.UUID;
@@ -117,6 +119,63 @@ public class ExportTelemetryConfigParamsTest extends FakeDBApplication {
     params.verifyParams(universe, true);
   }
 
+  @Test
+  public void testAuditLogRetentionRejectedOnKubernetes() {
+    Universe k8sUniverse = k8sUniverse();
+    ExportTelemetryConfigParams params =
+        paramsFor(TelemetryConfig.builder().auditLogConfig(retentionConfig(7, null)).build());
+    params.setModifiedExportTypes(Collections.singletonList(ExportType.AUDIT_LOGS));
+
+    PlatformServiceException exception =
+        assertThrows(PlatformServiceException.class, () -> params.verifyParams(k8sUniverse, true));
+    assertEquals(Status.BAD_REQUEST, exception.getHttpStatus());
+    assertTrue(exception.getMessage(), exception.getMessage().contains("retention"));
+
+    params.setTelemetryConfig(
+        TelemetryConfig.builder().auditLogConfig(retentionConfig(null, 3)).build());
+    assertThrows(PlatformServiceException.class, () -> params.verifyParams(k8sUniverse, true));
+  }
+
+  @Test
+  public void testAuditLogRetentionAllowedWhenUnsetOrUnchanged() {
+    Universe k8sUniverse = k8sUniverse();
+    ExportTelemetryConfigParams params =
+        paramsFor(TelemetryConfig.builder().auditLogConfig(retentionConfig(0, null)).build());
+    params.setModifiedExportTypes(Collections.singletonList(ExportType.AUDIT_LOGS));
+    params.verifyParams(k8sUniverse, true);
+
+    // VM universes keep retention.
+    params.setTelemetryConfig(
+        TelemetryConfig.builder().auditLogConfig(retentionConfig(7, 3)).build());
+    params.verifyParams(universe, true);
+  }
+
+  // Periods accepted before the check must not block other audit changes, such as the UI
+  // re-sending the stored YCQL config while it clears only the YSQL one.
+  @Test
+  public void testStoredAuditLogRetentionDoesNotBlockAuditChangesOnKubernetes() {
+    Universe k8sUniverse =
+        Universe.saveDetails(
+            k8sUniverse().getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.getPrimaryCluster().userIntent.auditLogConfig = retentionConfig(7, 3);
+              u.setUniverseDetails(details);
+            });
+    ExportTelemetryConfigParams params =
+        paramsFor(TelemetryConfig.builder().auditLogConfig(retentionConfig(7, 3)).build());
+    params.setModifiedExportTypes(Collections.singletonList(ExportType.AUDIT_LOGS));
+    params.verifyParams(k8sUniverse, true);
+
+    params.setTelemetryConfig(
+        TelemetryConfig.builder().auditLogConfig(retentionConfig(0, 3)).build());
+    params.verifyParams(k8sUniverse, true);
+
+    params.setTelemetryConfig(
+        TelemetryConfig.builder().auditLogConfig(retentionConfig(7, 5)).build());
+    assertThrows(PlatformServiceException.class, () -> params.verifyParams(k8sUniverse, true));
+  }
+
   private ExportTelemetryConfigParams paramsFor(TelemetryConfig telemetryConfig) {
     ExportTelemetryConfigParams params = new ExportTelemetryConfigParams();
     params.setUniverseUUID(universe.getUniverseUUID());
@@ -144,6 +203,26 @@ public class ExportTelemetryConfigParamsTest extends FakeDBApplication {
     auditLogConfig.setYsqlAuditConfig(ysqlAuditConfig);
     auditLogConfig.setExportActive(true);
     auditLogConfig.setUniverseLogsExporterConfig(Collections.singletonList(exporter));
+    return auditLogConfig;
+  }
+
+  private Universe k8sUniverse() {
+    return ModelFactory.createK8sUniverseCustomCores(
+        "k8s-universe", UUID.randomUUID(), customer.getId(), null, null, false, 1);
+  }
+
+  private static AuditLogConfig retentionConfig(Integer ysqlDays, Integer ycqlDays) {
+    YSQLAuditConfig ysqlAuditConfig = new YSQLAuditConfig();
+    ysqlAuditConfig.setEnabled(true);
+    ysqlAuditConfig.setLogRetentionDays(ysqlDays);
+    YCQLAuditConfig ycqlAuditConfig = new YCQLAuditConfig();
+    ycqlAuditConfig.setEnabled(true);
+    ycqlAuditConfig.setLogRetentionDays(ycqlDays);
+    AuditLogConfig auditLogConfig = new AuditLogConfig();
+    auditLogConfig.setYsqlAuditConfig(ysqlAuditConfig);
+    auditLogConfig.setYcqlAuditConfig(ycqlAuditConfig);
+    auditLogConfig.setExportActive(false);
+    auditLogConfig.setUniverseLogsExporterConfig(Collections.emptyList());
     return auditLogConfig;
   }
 

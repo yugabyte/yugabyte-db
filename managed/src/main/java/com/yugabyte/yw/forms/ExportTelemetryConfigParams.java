@@ -89,6 +89,10 @@ public class ExportTelemetryConfigParams extends UpgradeTaskParams {
     super.verifyParams(universe, isFirstTry);
 
     AuditLogConfig auditLogConfig = getAuditLogConfig();
+    AuditLogConfig.checkLogRetentionSupported(
+        auditLogConfig,
+        OtelCollectorUtil.getCurrentTelemetryConfig(universe).getAuditLogConfig(),
+        Util.isKubernetesBasedUniverse(universe));
     if (modifiedExportTypes.contains(ExportType.AUDIT_LOGS)
         && auditLogConfig != null
         && auditLogConfig.isExportActive()

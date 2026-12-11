@@ -63,7 +63,8 @@ public class YSQLAuditConfig {
       value =
           "Number of days to keep extracted YSQL audit log archives on the node."
               + " 0 or unset disables the dedicated audit-log retention pipeline and keeps the"
-              + " default size-based postgres log purge behavior.",
+              + " default size-based postgres log purge behavior. VM universes only: a new or"
+              + " changed value above 0 is rejected on a Kubernetes universe.",
       accessMode = READ_WRITE)
   private Integer logRetentionDays;
 

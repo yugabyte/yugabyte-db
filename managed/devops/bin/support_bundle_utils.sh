@@ -801,7 +801,7 @@ filter_pg_audit_log_file() {
   target_file_path=$2
 
   mkdir -p "$(dirname "$target_file_path")"
-  if [[ "$source_file_path" == *.log.gz ]]
+  if [[ "$source_file_path" == *.gz ]]
   then
     if zcat "$source_file_path" 2>/dev/null | awk '!/AUDIT:/' | gzip > "$target_file_path"
     then

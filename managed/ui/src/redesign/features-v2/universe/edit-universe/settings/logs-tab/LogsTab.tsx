@@ -10,6 +10,7 @@ import {
 } from '../../../create-universe/components/DefaultComponents';
 import {
   getClusterByType,
+  isKubernetesUniverse,
   useEditUniverseContext,
   useIsUniverseReady
 } from '../../EditUniverseUtils';
@@ -129,6 +130,7 @@ export const LogsTab = () => {
   const universeUuid = universeData?.info?.universe_uuid ?? '';
   const universeName = universeData?.spec?.name ?? '';
   const replicationFactor = primaryCluster?.replication_factor ?? 1;
+  const isKubernetes = !!universeData && isKubernetesUniverse(universeData);
   const isAuditLogEnabled = primaryCluster?.audit_log_config?.ysql_audit_config?.enabled;
   const isQueryLogEnabled = primaryCluster?.query_log_config?.ysql_query_log_config?.enabled;
   const telemetryExportTabRoute = getEditUniverseSettingsRoute(
@@ -278,6 +280,7 @@ export const LogsTab = () => {
           universeUuid={universeUuid}
           universeName={universeName}
           replicationFactor={replicationFactor}
+          isKubernetes={isKubernetes}
           onClose={() => setAuditLogSettingsModalOpen(false)}
         />
       )}
