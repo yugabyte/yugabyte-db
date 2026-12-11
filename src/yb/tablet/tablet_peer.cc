@@ -195,6 +195,7 @@ TabletPeer::TabletPeer(
     MetricRegistry* metric_registry,
     TabletSplitter* tablet_splitter,
     const PersistenceGate* persistence_gate,
+    const YsqlLeaseCheckFunc* ysql_lease_check,
     const std::shared_future<client::YBClient*>& client_future)
     : meta_(meta),
       tablet_id_(meta->raft_group_id()),
@@ -210,6 +211,7 @@ TabletPeer::TabletPeer(
       metric_registry_(metric_registry),
       tablet_splitter_(tablet_splitter),
       persistence_gate_(persistence_gate),
+      ysql_lease_check_(ysql_lease_check),
       client_future_(client_future),
       data_disk_space_checker_(meta->fs_manager()->env(), meta->data_root_dir()) {}
 
@@ -487,20 +489,57 @@ Status CheckWriteFence(const consensus::LWReplicateMsg& msg) {
       "Write is fenced: ignore_after_hybrid_time $0 is not after $1", fence, hybrid_time);
 }
 
+// Returns the YSQL lease stamp the check must judge, or nullptr if there is none.  Only writes and
+// commits are checked: refusing an abort or apply would wedge a transaction.
+const LWYsqlLeaseStampPB* YsqlLeaseStampToCheck(const consensus::LWReplicateMsg& replicate_msg) {
+  switch (replicate_msg.op_type()) {
+    case consensus::OperationType::WRITE_OP:
+      return replicate_msg.write().has_ysql_lease_stamp()
+          ? &replicate_msg.write().ysql_lease_stamp() : nullptr;
+    case consensus::OperationType::UPDATE_TRANSACTION_OP: {
+      const auto& state = replicate_msg.transaction_state();
+      return state.status() == TransactionStatus::COMMITTED && state.has_ysql_lease_stamp()
+          ? &state.ysql_lease_stamp() : nullptr;
+    }
+    default:
+      return nullptr;
+  }
+}
+
 }  // namespace
+
+Status TabletPeer::CheckYsqlLease(const consensus::LWReplicateMsg& replicate_msg) const {
+  if (!ysql_lease_check_) {
+    return Status::OK();
+  }
+  const auto* stamp = YsqlLeaseStampToCheck(replicate_msg);
+  if (!stamp) {
+    return Status::OK();
+  }
+  auto status = (*ysql_lease_check_)(*stamp);
+  if (!status.ok()) {
+    VLOG_WITH_PREFIX(1) << "Refusing " << consensus::OperationType_Name(replicate_msg.op_type())
+                        << " for its YSQL lease stamp: " << status;
+  }
+  return status;
+}
 
 Status TabletPeer::CheckReplicateAllowed(consensus::LWReplicateMsg& replicate_msg) {
   RETURN_NOT_OK(CheckWriteFence(replicate_msg));
   if (persistence_gate_) {
     RETURN_NOT_OK(persistence_gate_->CheckPersistAllowed(replicate_msg));
   }
-  // Only the persistence gate reads the stamps, so keep them out of the WAL and off the followers.
+  RETURN_NOT_OK(CheckYsqlLease(replicate_msg));
+  // Only the persistence gate and the YSQL lease check read the stamps, so keep them out of the WAL
+  // and off the followers.
   switch (replicate_msg.op_type()) {
     case consensus::OperationType::WRITE_OP:
       replicate_msg.mutable_write()->clear_origination_info();
+      replicate_msg.mutable_write()->clear_ysql_lease_stamp();
       break;
     case consensus::OperationType::UPDATE_TRANSACTION_OP:
       replicate_msg.mutable_transaction_state()->clear_origination_info();
+      replicate_msg.mutable_transaction_state()->clear_ysql_lease_stamp();
       break;
     default:
       break;

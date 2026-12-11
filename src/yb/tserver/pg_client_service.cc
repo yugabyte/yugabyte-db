@@ -812,6 +812,7 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
                                        ? &tablet_server_.ObjectLockSharedStateManager()->registry()
                                        : nullptr,
             .transaction_manager_provider = transaction_manager_provider_,
+            .tablet_server = tablet_server_,
 #ifdef __linux__
             .cgroup_manager = tablet_server_.cgroup_manager(),
 #endif
