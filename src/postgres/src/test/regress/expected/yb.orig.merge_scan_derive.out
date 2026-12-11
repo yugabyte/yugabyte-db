@@ -1775,3 +1775,120 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF
                                  Storage Table Rows Scanned: 1512
 (33 rows)
 
+--
+-- An OR of equality tuples on the index key binds a row array, which cannot
+-- carry a merge stream for the derived SAOP.
+--
+CREATE TABLE mt (id int, x int,
+                 bkt int GENERATED ALWAYS AS (yb_hash_code(id) % 3) STORED,
+                 PRIMARY KEY (id ASC));
+CREATE INDEX NONCONCURRENTLY mt_bkt_x ON mt (bkt ASC, x ASC);
+INSERT INTO mt (id, x) SELECT i, i % 10 FROM generate_series(1, 300) i;
+ANALYZE mt;
+SET yb_enable_cbo = on;
+\unset Q3
+\unset Q4
+\unset Q5
+\set query ':P :Q SELECT bkt, x FROM mt WHERE (bkt, x) IN ((0, 5), (1, 7)) ORDER BY x LIMIT 5;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(enable_parallel_append off) Set(yb_max_merge_scan_streams 0)*/ SELECT bkt, x FROM mt WHERE (bkt, x) IN ((0, 5), (1, 7)) ORDER BY x LIMIT 5;
+                                           QUERY PLAN                                           
+------------------------------------------------------------------------------------------------
+ Limit (actual rows=5 loops=1)
+   Output: bkt, x
+   ->  Sort (actual rows=5 loops=1)
+         Output: bkt, x
+         Sort Key: mt.x
+         Sort Method: top-N heapsort
+         ->  Index Only Scan using mt_bkt_x on public.mt (actual rows=20 loops=1)
+               Output: bkt, x
+               Index Cond: (ROW(mt.bkt, mt.x) = ANY (ARRAY[ROW(0, 5), ROW(1, 7)]))
+               Storage Filter: (((mt.bkt = 0) AND (mt.x = 5)) OR ((mt.bkt = 1) AND (mt.x = 7)))
+               Heap Fetches: 0
+               Storage Index Read Requests: 2
+               Storage Index Read Ops: 2
+               Storage Index Rows Scanned: 20
+(14 rows)
+
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(enable_parallel_append off) Set(yb_max_merge_scan_streams 64)*/ SELECT bkt, x FROM mt WHERE (bkt, x) IN ((0, 5), (1, 7)) ORDER BY x LIMIT 5;
+(output identical to previous)
+/*+Set(enable_parallel_append off) Set(yb_max_merge_scan_streams 0)*/ SELECT bkt, x FROM mt WHERE (bkt, x) IN ((0, 5), (1, 7)) ORDER BY x LIMIT 5;
+ bkt | x 
+-----+---
+   0 | 5
+   0 | 5
+   0 | 5
+   0 | 5
+   0 | 5
+(5 rows)
+
+/*+Set(enable_parallel_append off) Set(yb_max_merge_scan_streams 64)*/ SELECT bkt, x FROM mt WHERE (bkt, x) IN ((0, 5), (1, 7)) ORDER BY x LIMIT 5;
+(output identical to previous)
+--
+-- With many rows per tuple, a merge scan over the derived SAOP stops at the
+-- LIMIT, where the row-array bound reads and sorts every match.  The index
+-- keeps its paths without the bound, so costing can pick the merge scan.
+--
+CREATE TABLE md (id int, x int,
+                 bkt int GENERATED ALWAYS AS (yb_hash_code(id) % 3) STORED,
+                 PRIMARY KEY (id ASC));
+CREATE INDEX NONCONCURRENTLY md_bkt_x ON md (bkt ASC, x ASC);
+INSERT INTO md (id, x) SELECT i, i % 2 FROM generate_series(1, 6000) i;
+ANALYZE md;
+\set query ':P :Q SELECT x FROM md WHERE (bkt, x) IN ((0, 0), (1, 0), (2, 0), (0, 1)) ORDER BY x LIMIT 5;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(enable_parallel_append off) Set(yb_max_merge_scan_streams 0)*/ SELECT x FROM md WHERE (bkt, x) IN ((0, 0), (1, 0), (2, 0), (0, 1)) ORDER BY x LIMIT 5;
+                                                                            QUERY PLAN                                                                            
+------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=5 loops=1)
+   Output: x
+   ->  Sort (actual rows=5 loops=1)
+         Output: x
+         Sort Key: md.x
+         Sort Method: top-N heapsort
+         ->  Index Only Scan using md_bkt_x on public.md (actual rows=4024 loops=1)
+               Output: x
+               Storage Filter: (((md.bkt = 0) AND (md.x = 0)) OR ((md.bkt = 1) AND (md.x = 0)) OR ((md.bkt = 2) AND (md.x = 0)) OR ((md.bkt = 0) AND (md.x = 1)))
+               Heap Fetches: 0
+               Storage Index Read Requests: 252
+               Storage Index Read Ops: 252
+               Storage Index Rows Scanned: 6000
+(13 rows)
+
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(enable_parallel_append off) Set(yb_max_merge_scan_streams 64)*/ SELECT x FROM md WHERE (bkt, x) IN ((0, 0), (1, 0), (2, 0), (0, 1)) ORDER BY x LIMIT 5;
+                                                                         QUERY PLAN                                                                         
+------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=5 loops=1)
+   Output: x
+   ->  Index Only Scan using md_bkt_x on public.md (actual rows=5 loops=1)
+         Output: x
+         Index Cond: (md.bkt = ANY ('{0,1,2}'::integer[]))
+         Merge Sort Key: md.x
+         Merge Stream Key: md.bkt
+         Merge Streams: 3
+         Merge Cond: (md.bkt = ANY ('{0,1,2}'::integer[]))
+         Storage Filter: (((md.bkt = 0) AND (md.x = 0)) OR ((md.bkt = 1) AND (md.x = 0)) OR ((md.bkt = 2) AND (md.x = 0)) OR ((md.bkt = 0) AND (md.x = 1)))
+         Heap Fetches: 0
+         Storage Index Read Requests: 1
+         Storage Index Read Ops: 3
+         Storage Index Rows Scanned: 15
+(14 rows)
+
+/*+Set(enable_parallel_append off) Set(yb_max_merge_scan_streams 0)*/ SELECT x FROM md WHERE (bkt, x) IN ((0, 0), (1, 0), (2, 0), (0, 1)) ORDER BY x LIMIT 5;
+ x 
+---
+ 0
+ 0
+ 0
+ 0
+ 0
+(5 rows)
+
+/*+Set(enable_parallel_append off) Set(yb_max_merge_scan_streams 64)*/ SELECT x FROM md WHERE (bkt, x) IN ((0, 0), (1, 0), (2, 0), (0, 1)) ORDER BY x LIMIT 5;
+(output identical to previous)
+RESET yb_enable_cbo;
+DROP TABLE mt, md;
