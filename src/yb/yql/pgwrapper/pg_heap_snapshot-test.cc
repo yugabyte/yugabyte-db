@@ -26,6 +26,7 @@
 #include "yb/yql/pgwrapper/libpq_utils.h"
 
 DECLARE_int32(heartbeat_interval_ms);
+DECLARE_string(pg_mem_tracker_tcmalloc_gc_release_bytes);
 DECLARE_bool(ysql_yb_enable_invalidation_messages);
 
 using std::string;
@@ -42,6 +43,12 @@ class PgHeapSnapshotTest : public PgMiniTestBase {
       // Object locking and concurrent DDL require invalidation messages (see the gflag validator in
       // common_flags.cc), so keep them consistent with the flag disabled above.
       ToggleDDLMode(/* use_legacy = */ true);
+    }
+    if (std::string_view(CURRENT_TEST_NAME()) == "TCMallocReleaseAfterStatement") {
+      // The MemTracker GC trims the page heap after every few MB that PG frees, so without this
+      // the free bytes the test measures would depend on when the GC last ran.
+      ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_mem_tracker_tcmalloc_gc_release_bytes) =
+          std::to_string(std::numeric_limits<int64_t>::max());
     }
     LOG(INFO) << "FLAGS_ysql_yb_enable_invalidation_messages: "
               << FLAGS_ysql_yb_enable_invalidation_messages;
@@ -99,6 +106,9 @@ TEST_F(PgHeapSnapshotTest, YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(TestYsqlHeapSnap
 }
 
 TEST_F(PgHeapSnapshotTest, YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(TCMallocReleaseAfterStatement)) {
+  // The bootstrap's catalog changes make the backend refresh its caches between the release and
+  // the measurement.
+  ASSERT_OK(WaitForListenNotifyBootstrap());
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("SET work_mem = '1GB'"));
   // Sorts about 100 MB in memory and frees it when the statement ends.
@@ -127,8 +137,11 @@ TEST_F(PgHeapSnapshotTest, YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(TCMallocReleaseA
             << " without the release, " << free_with_lookback << " with the lookbacks, "
             << free_with_defaults << " with the defaults";
   ASSERT_GT(free_without_release, 2_MB);
-  ASSERT_GT(free_with_lookback, 1_MB);
-  ASSERT_LT(free_with_defaults, 512_KB);
+  // Only the pages of the measuring statement stay free (0 to 16 KB seen).
+  ASSERT_LT(free_with_defaults, 32_KB);
+  // The lookbacks keep only the free pages of partially used hugepages, whose amount depends on
+  // TCMalloc's placement (96 KB to 4 MB seen).
+  ASSERT_GT(free_with_lookback, free_with_defaults + 32_KB);
 }
 
 TEST_F(PgHeapSnapshotTest, TestYsqlHeapSnapshotPermissions) {
