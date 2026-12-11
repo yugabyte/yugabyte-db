@@ -294,6 +294,8 @@ class LockablePgClientSession {
       // (e.g., slow BackfillIndex) may hold mutex_ for an unbounded time.
       // Defer the drain to the messenger thread pool so session_.StartShutdown()
       // which aborts the session's transactions is not gated on that RPC.
+      // The pool drops this task when it is shutting down; CompleteShutdown() and the sequencer's
+      // destructor drain what is left then.
       messenger_.ThreadPool().EnqueueFunctor([shared_this = shared_this_] {
         auto obj = shared_this.lock();
         if (!obj) {
@@ -316,6 +318,14 @@ class LockablePgClientSession {
 
   void CompleteShutdown() {
     if (exchange_runnable_) {
+      // A shared memory request may still wait in the sequencer for a lost predecessor and would
+      // block the join below until its deadline. The registry completes a session with a busy
+      // exchange only while the service shuts down, after StartShutdown() has run, so taking
+      // mutex_ here does not delay the abort of the session's transactions.
+      if (!exchange_runnable_->ReadyToShutdown()) {
+        std::lock_guard lock(mutex_);
+        request_sequencer_.Shutdown();
+      }
       exchange_runnable_->CompleteShutdown();
     }
     session_.CompleteShutdown();

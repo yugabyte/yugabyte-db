@@ -19,6 +19,8 @@
 
 #include "yb/yql/pgwrapper/pg_mini_test_base.h"
 
+DECLARE_bool(enable_object_lock_fastpath);
+DECLARE_bool(pg_client_use_shared_memory);
 DECLARE_bool(TEST_emulate_op_lost_on_write);
 DECLARE_uint64(pg_client_session_expiration_ms);
 
@@ -34,11 +36,24 @@ class PgOpProcessingOrderTest : public PgMiniTestBase {
   size_t NumTabletServers() override {
     return 1;
   }
+
+  void TestShutdownTimeWithLostOp();
+  void TestBackendTerminationTimeWithLostOp();
+};
+
+// Runs the same scenarios with pg client requests sent over RPC, the default on macOS.
+class PgOpProcessingOrderRpcTest : public PgOpProcessingOrderTest {
+ protected:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_object_lock_fastpath) = false;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_use_shared_memory) = false;
+    PgOpProcessingOrderTest::SetUp();
+  }
 };
 
 // The test checks connection shutdown time when it waits for the arriving of operation which will
 // never come (i.e. operation is lost)
-TEST_F(PgOpProcessingOrderTest, ShutdownTimeWithLostOp) {
+void PgOpProcessingOrderTest::TestShutdownTimeWithLostOp() {
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("CREATE TABLE test (k INT PRIMARY KEY)"));
   auto insert_duration = 0ms;
@@ -67,7 +82,7 @@ TEST_F(PgOpProcessingOrderTest, ShutdownTimeWithLostOp) {
       << "Expected INSERT do be delayed due to operation lost";
 }
 
-TEST_F(PgOpProcessingOrderTest, BackendTerminationTimeWithLostOp) {
+void PgOpProcessingOrderTest::TestBackendTerminationTimeWithLostOp() {
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("CREATE TABLE test (k INT PRIMARY KEY)"));
   auto aux_conn = ASSERT_RESULT(Connect());
@@ -93,6 +108,22 @@ TEST_F(PgOpProcessingOrderTest, BackendTerminationTimeWithLostOp) {
       << "Expected INSERT do be delayed due to operation lost";
   ASSERT_LT(insert_duration, 0.8 * FLAGS_pg_client_session_expiration_ms * 1ms)
       << "Expected backed process will die faster than operation wait timeout";
+}
+
+TEST_F(PgOpProcessingOrderTest, ShutdownTimeWithLostOp) {
+  TestShutdownTimeWithLostOp();
+}
+
+TEST_F(PgOpProcessingOrderTest, BackendTerminationTimeWithLostOp) {
+  TestBackendTerminationTimeWithLostOp();
+}
+
+TEST_F(PgOpProcessingOrderRpcTest, ShutdownTimeWithLostOp) {
+  TestShutdownTimeWithLostOp();
+}
+
+TEST_F(PgOpProcessingOrderRpcTest, BackendTerminationTimeWithLostOp) {
+  TestBackendTerminationTimeWithLostOp();
 }
 
 }  // namespace yb::pgwrapper
