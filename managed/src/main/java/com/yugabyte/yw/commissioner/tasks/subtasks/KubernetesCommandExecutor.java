@@ -29,6 +29,7 @@ import com.yugabyte.yw.common.KubernetesManagerFactory;
 import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.ProviderInitializer;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
@@ -221,6 +222,8 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
 
   public static class Params extends UniverseTaskParams {
     public UUID providerUUID;
+    // False makes helm install and upgrade return without waiting for every pod to be Ready.
+    public boolean waitForReady = true;
     public String universeName;
     // universe details from user task params used to generate helm overrides
     public UniverseDefinitionTaskParams universeDetails;
@@ -447,6 +450,11 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         break;
       case HELM_INSTALL:
         overridesFile = this.generateHelmOverride();
+        if (!taskParams().waitForReady) {
+          log.info(
+              "Installing release {} without waiting for its pods to be Ready",
+              taskParams().helmReleaseName);
+        }
         kubernetesManagerFactory
             .getManager()
             .helmInstall(
@@ -456,7 +464,9 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
                 taskParams().providerUUID,
                 taskParams().helmReleaseName,
                 taskParams().namespace,
-                overridesFile);
+                overridesFile,
+                null /* postRendererPath */,
+                taskParams().waitForReady);
         break;
       case HELM_UPGRADE:
         handleHelmUpgradeAutoRecovery();
@@ -464,6 +474,11 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         // Only required for specific upgrade rollback task
         PgDataOwnershipPostRenderer.PostRenderer postRenderer =
             maybeCreatePgDataOwnershipPostRenderer(overridesFile);
+        if (!taskParams().waitForReady) {
+          log.info(
+              "Upgrading release {} without waiting for its pods to be Ready",
+              taskParams().helmReleaseName);
+        }
         try {
           kubernetesManagerFactory
               .getManager()
@@ -474,7 +489,8 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
                   taskParams().helmReleaseName,
                   taskParams().namespace,
                   overridesFile,
-                  postRenderer != null ? postRenderer.getScriptPath() : null);
+                  postRenderer != null ? postRenderer.getScriptPath() : null,
+                  taskParams().waitForReady);
         } finally {
           if (postRenderer != null) {
             postRenderer.cleanup();
@@ -1156,42 +1172,48 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         masterLimit.put("memory", "1Gi");
       }
     } else {
-      // Use defaults in case we don't find anythihng,
-      if (userIntent.masterK8SNodeResourceSpec == null) {
-        log.warn(
-            "master k8s node resources (cpu/memory) passed as null for universe: "
-                + taskUniverseDetails.getUniverseUUID()
-                + " readcluster: "
-                + taskParams().isReadOnlyCluster
-                + " Using default values.");
-        userIntent.masterK8SNodeResourceSpec = new UserIntent.K8SNodeResourceSpec();
+      ProviderInitializer initializer =
+          Util.providerInitializerForExistingIntent(userIntent, provider.getUuid());
+      UserIntent.K8SNodeResourceSpec tserverK8SNodeResourceSpec =
+          userIntent.getTserverK8SNodeResourceSpec(provider.getUuid());
+      // A read replica runs no masters and has no master spec; with masterResource left empty
+      // no master resource override is passed to helm.
+      if (!taskParams().isReadOnlyCluster) {
+        UserIntent.K8SNodeResourceSpec masterK8SNodeResourceSpec =
+            userIntent.getMasterK8SNodeResourceSpec(provider.getUuid());
+        // Use defaults in case we don't find anythihng,
+        if (masterK8SNodeResourceSpec == null) {
+          log.warn(
+              "master k8s node resources (cpu/memory) passed as null for universe: "
+                  + taskUniverseDetails.getUniverseUUID()
+                  + " Using default values.");
+          masterK8SNodeResourceSpec = new UserIntent.K8SNodeResourceSpec();
+          initializer.setNodeResourceSpec(masterK8SNodeResourceSpec, ServerType.MASTER);
+        }
+        masterResource.put(
+            "memory", String.format("%.2f%s", masterK8SNodeResourceSpec.memoryGib, "Gi"));
+        masterResource.put("cpu", String.format("%.2f", masterK8SNodeResourceSpec.cpuCoreCount));
+        // We are keeping requests and limits same.
+        masterLimit.put(
+            "memory", String.format("%.2f%s", masterK8SNodeResourceSpec.memoryGib, "Gi"));
+        masterLimit.put("cpu", String.format("%.2f", masterK8SNodeResourceSpec.cpuCoreCount));
       }
-      if (userIntent.tserverK8SNodeResourceSpec == null) {
+      if (tserverK8SNodeResourceSpec == null) {
         log.warn(
             "tserver k8s node resources (cpu/memory) passed as null for universe: "
                 + taskUniverseDetails.getUniverseUUID()
                 + " readcluster: "
                 + taskParams().isReadOnlyCluster
                 + " Using default values.");
-        userIntent.tserverK8SNodeResourceSpec = new UserIntent.K8SNodeResourceSpec();
+        tserverK8SNodeResourceSpec = new UserIntent.K8SNodeResourceSpec();
+        initializer.setNodeResourceSpec(tserverK8SNodeResourceSpec, ServerType.TSERVER);
       }
-      masterResource.put(
-          "memory", String.format("%.2f%s", userIntent.masterK8SNodeResourceSpec.memoryGib, "Gi"));
-      masterResource.put(
-          "cpu", String.format("%.2f", userIntent.masterK8SNodeResourceSpec.cpuCoreCount));
       tserverResource.put(
-          "memory", String.format("%.2f%s", userIntent.tserverK8SNodeResourceSpec.memoryGib, "Gi"));
-      tserverResource.put(
-          "cpu", String.format("%.2f", userIntent.tserverK8SNodeResourceSpec.cpuCoreCount));
-      // We are keeping requests and limits same.
-      masterLimit.put(
-          "memory", String.format("%.2f%s", userIntent.masterK8SNodeResourceSpec.memoryGib, "Gi"));
-      masterLimit.put(
-          "cpu", String.format("%.2f", userIntent.masterK8SNodeResourceSpec.cpuCoreCount));
+          "memory", String.format("%.2f%s", tserverK8SNodeResourceSpec.memoryGib, "Gi"));
+      tserverResource.put("cpu", String.format("%.2f", tserverK8SNodeResourceSpec.cpuCoreCount));
       tserverLimit.put(
-          "memory", String.format("%.2f%s", userIntent.tserverK8SNodeResourceSpec.memoryGib, "Gi"));
-      tserverLimit.put(
-          "cpu", String.format("%.2f", userIntent.tserverK8SNodeResourceSpec.cpuCoreCount));
+          "memory", String.format("%.2f%s", tserverK8SNodeResourceSpec.memoryGib, "Gi"));
+      tserverLimit.put("cpu", String.format("%.2f", tserverK8SNodeResourceSpec.cpuCoreCount));
     }
 
     Map<String, Object> resourceOverrides = new HashMap();

@@ -262,6 +262,9 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
 
   const std::string& proxy_uuid() const;
 
+  void SetYsqlLeaseEpoch(uint64_t ysql_lease_epoch) { ysql_lease_epoch_ = ysql_lease_epoch; }
+  uint64_t ysql_lease_epoch() const { return ysql_lease_epoch_; }
+
   MicrosTime rpcs_start_time_micros() const { return rpcs_start_time_micros_; }
 
   server::Clock* Clock() const;
@@ -337,6 +340,9 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
 
   void FlushFinished();
   void AllLookupsDone();
+
+  // Replaces ops whose rows span several table partitions with their single-partition parts.
+  Status SplitOpsByPartitions();
   Result<std::shared_ptr<AsyncRpc>> CreateRpc(
       const BatcherPtr& self, RemoteTablet* tablet, const InFlightOpsGroup& group,
       bool allow_local_calls_in_curr_thread, bool need_consistent_read);
@@ -437,6 +443,9 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
   MicrosTime rpcs_start_time_micros_ = 0;
 
   const int64_t leader_term_;
+
+  // YSQL lease epoch of the PG client session this batcher sends for, 0 if none.
+  uint64_t ysql_lease_epoch_ = 0;
 
   ThreadSafeArenaPtr arena_;
 

@@ -117,6 +117,7 @@ public class UpdateOOMServiceTaskTest extends CommissionerBaseTest {
 
   @Test
   public void testTurnOnForDisabled() throws InterruptedException {
+    factory.globalRuntimeConf().setValue("yb.ui.feature_flags.enable_earlyoom", "false");
     AdditionalServicesStateData data = new AdditionalServicesStateData();
     data.setEarlyoomEnabled(true);
     PlatformServiceException thrown =
@@ -163,6 +164,14 @@ public class UpdateOOMServiceTaskTest extends CommissionerBaseTest {
         new AdditionalServicesStateData.EarlyoomConfig();
     earlyoomConfig.setAvailMemoryTermKb(2024);
     earlyoomConfig.setAvailMemoryTermPercent(15);
+    // Start from a user opt-out, so turning earlyoom on has to clear the flag.
+    AdditionalServicesStateData optedOut = new AdditionalServicesStateData();
+    optedOut.setEarlyoomEnabled(false);
+    optedOut.setEarlyoomDisabledByUser(true);
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> u.getUniverseDetails().additionalServicesStateData = optedOut);
     AdditionalServicesStateData data = new AdditionalServicesStateData();
     data.setEarlyoomEnabled(true);
     data.setEarlyoomConfig(earlyoomConfig);
@@ -186,6 +195,11 @@ public class UpdateOOMServiceTaskTest extends CommissionerBaseTest {
     defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
     assertTrue(
         defaultUniverse.getUniverseDetails().additionalServicesStateData.isEarlyoomEnabled());
+    assertFalse(
+        defaultUniverse
+            .getUniverseDetails()
+            .additionalServicesStateData
+            .isEarlyoomDisabledByUser());
     assertEquals(
         earlyoomConfig,
         defaultUniverse.getUniverseDetails().additionalServicesStateData.getEarlyoomConfig());
@@ -229,6 +243,11 @@ public class UpdateOOMServiceTaskTest extends CommissionerBaseTest {
     defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
     assertFalse(
         defaultUniverse.getUniverseDetails().additionalServicesStateData.isEarlyoomEnabled());
+    assertTrue(
+        defaultUniverse
+            .getUniverseDetails()
+            .additionalServicesStateData
+            .isEarlyoomDisabledByUser());
     assertEquals(
         earlyoomConfig,
         defaultUniverse.getUniverseDetails().additionalServicesStateData.getEarlyoomConfig());
@@ -254,6 +273,8 @@ public class UpdateOOMServiceTaskTest extends CommissionerBaseTest {
     config.setSigkillOnly(false);
     args = AdditionalServicesStateData.toArgs(config);
     assertEquals("-M 1024,2048 -m 10,15 --prefer 'postgres' -r 1000", args);
+    // No -K in args parses back as null, not false.
+    config.setSigkillOnly(null);
     assertEquals(config, AdditionalServicesStateData.fromArgs(args, true));
 
     String incorrect = "-X 10 -M -m 10 -r 10a";

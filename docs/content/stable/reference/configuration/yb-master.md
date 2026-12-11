@@ -1200,7 +1200,7 @@ The number of tablets to use when creating the CDC state table. Used in both xCl
 Default: `28800` (8 hours)
 {{% /tags/wrap %}}
 
-WAL retention time, in seconds, to be used for tables for which a CDC stream was created. Used in both xCluster and CDCSDK.
+WAL retention time, in seconds, to be used for tables for which a CDC stream was created. Used in both xCluster and CDCSDK. `cdc_wal_retention_time_secs * 1000` must be at least `cdc_intent_retention_ms`. Equal values are valid, and the defaults are equal. If WAL retention is shorter, the process doesn't start and logs `Must be at least cdc_intent_retention_ms (in seconds)`.
 
 ##### --cdc_intent_retention_ms
 
@@ -1209,7 +1209,7 @@ WAL retention time, in seconds, to be used for tables for which a CDC stream was
 Default: `28800000` (8 hours)
 {{% /tags/wrap %}}
 
-The time period, in milliseconds, after which the intents will be cleaned up if there is no client polling for the change records.
+The time period, in milliseconds, after which the intents will be cleaned up if there is no client polling for the change records. The value must be no larger than `cdc_wal_retention_time_secs * 1000`. Equal values are valid, and the defaults are equal. If the value is larger, the process doesn't start and logs `Must be no larger than cdc_wal_retention_time_secs * 1000`.
 
 ##### --cdcsdk_tablet_not_of_interest_timeout_secs
 
@@ -2767,7 +2767,7 @@ Refer to [YSQL lease mechanism](../../../architecture/transactions/concurrency-c
 
 {{% tags/wrap %}}
 
-Default: `5 * 60 * 1000` (5 minutes)
+Default: `30 * 1000` (30 seconds)
 {{% /tags/wrap %}}
 
 Specifies base YSQL lease Time-To-Live (TTL). The YB-Master leader uses this value to determine the validity of a YB-TServer's YSQL lease.

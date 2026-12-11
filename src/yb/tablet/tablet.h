@@ -136,6 +136,8 @@ using AddTableListener = std::function<Status(const TableInfo&)>;
 YB_STRONGLY_TYPED_BOOL(AllowBootstrappingState);
 YB_STRONGLY_TYPED_BOOL(ResetSplit);
 
+class ActiveCompactionToken;
+
 struct ManualCompactionOptions {
   rocksdb::CompactionReason compaction_reason = rocksdb::CompactionReason::kUnknown;
   StdStatusCallback compaction_completion_callback;
@@ -594,6 +596,7 @@ class Tablet : public AbstractTablet,
   Status HandlePgsqlReadRequest(
       const docdb::ReadOperationData& read_operation_data,
       bool is_explicit_request_read_time,
+      const TableInfoPtr& table_info,
       const PgsqlReadRequestMsg& pgsql_read_request,
       const TransactionMetadataMsg& transaction_metadata,
       const SubTransactionMetadataMsg& subtransaction_metadata,
@@ -604,6 +607,7 @@ class Tablet : public AbstractTablet,
       TabletMetrics* metrics,
       const docdb::ReadOperationData& read_operation_data,
       bool is_explicit_request_read_time,
+      const TableInfo& table_info,
       const PgsqlReadRequestMsg& pgsql_read_request,
       const TransactionMetadataMsg& transaction_metadata,
       const SubTransactionMetadataMsg& subtransaction_metadata,
@@ -920,6 +924,10 @@ class Tablet : public AbstractTablet,
     return key_bounds_;
   }
 
+  const docdb::EncodedPartitionBounds& encoded_partition_bounds() const {
+    return encoded_partition_bounds_;
+  }
+
   docdb::DocDB doc_db(TabletMetrics* metrics = nullptr) const {
     return {
         .regular = regular_db_.get(),
@@ -1050,15 +1058,20 @@ class Tablet : public AbstractTablet,
 
   using LogIndexFactorCallback = std::function<
       void(const std::string& name, int64_t index, const std::string& extra)>;
+  // Returns the WAL size, in bytes, that log GC keeps while the given Raft index is needed.
+  using LogSizeRetainedCallback = std::function<uint64_t(int64_t index)>;
 
-  // Flushes storages idle for too long, then returns the lowest Raft index that is not yet
-  // flushed by some storage, so WAL entries from it on must be retained. Returns the max int64
-  // value when all storages are flushed. Reports each storage's bound via `add_factor`.
+  // Flushes storages idle for too long or holding too much WAL, then returns the lowest Raft index
+  // that is not yet flushed by some storage, so WAL entries from it on must be retained. Returns
+  // the max int64 value when all storages are flushed. Reports each storage's bound via
+  // `add_factor`.
   Result<int64_t> EarliestNeededLogIndex(
-      const yb::OpId& latest_log_entry_op_id, const LogIndexFactorCallback& add_factor);
+      const yb::OpId& latest_log_entry_op_id, const LogIndexFactorCallback& add_factor,
+      const LogSizeRetainedCallback& log_size_retained);
 
-  // Flushed intents db if necessary.
-  void FlushIntentsDbIfNecessary(const yb::OpId& lastest_log_entry_op_id);
+  // Flushes the intents DB if it is idle or holds too much WAL.
+  void FlushIntentsDbIfNecessary(
+      const yb::OpId& lastest_log_entry_op_id, const LogSizeRetainedCallback& log_size_retained);
 
   // The vector index part of EarliestNeededLogIndex: the lowest Raft index some vector index holds
   // only in memory. Along the way flushes every index whose oldest such operation is more than
@@ -1166,6 +1179,10 @@ class Tablet : public AbstractTablet,
   // previously by this tablet.
   void TriggerPostSplitCompactionIfNeeded();
 
+  // Triggers a compaction of the regular DB if it has files behind a hybrid time filter, which a
+  // restore or a clone leaves.
+  void TriggerHybridTimeFilterCompactionIfNeeded();
+
   // Triggers a manual compaction on this tablet (e.g. post tablet split, scheduled).
   // It is an error to call this function if it was called previously
   // and that compaction has not yet finished.
@@ -1183,6 +1200,13 @@ class Tablet : public AbstractTablet,
   // Indicates whether this tablet can currently be compacted by any (non-admin) triggered
   // full compaction.
   bool IsEligibleForFullCompaction();
+
+  // Returns ServiceUnavailable until DoEnableCompactions enables compactions, e.g. during startup.
+  Status CheckCompactionsEnabled() const;
+
+  // Waits until DoEnableCompactions enables compactions, which a tablet completing startup does
+  // soon. Fails if the tablet shuts down, or if its peer fails and so never completes startup.
+  Status WaitCompactionsEnabled(CoarseTimePoint deadline) const;
 
   // Verifies the data on this tablet for consistency. Returns status OK if checks pass.
   Status VerifyDataIntegrity();
@@ -1383,7 +1407,6 @@ class Tablet : public AbstractTablet,
  private:
   friend class Iterator;
   friend class TabletPeerTest;
-  friend class ScopedReadOperation;
   friend class TabletComponent;
 
   class RocksDbListener;
@@ -1552,6 +1575,21 @@ class Tablet : public AbstractTablet,
   // data still present, or with a vector index post-split compaction still required.
   bool NeedPostSplitCompaction();
 
+  bool HybridTimeFilterCompactionAllowed();
+  bool NeedHybridTimeFilterCompaction();
+  void SubmitHybridTimeFilterCompactionUnlocked() REQUIRES(full_compaction_token_mutex_);
+
+  // Requires a scoped RW operation and a regular DB.
+  std::vector<std::string> HybridTimeFilteredFiles();
+
+  Status CompactHybridTimeFilteredFiles();
+
+  // Releases the full compaction slot at the end of a full compaction task, and submits the
+  // compaction of the hybrid time filtered files if a trigger was turned away meanwhile. The
+  // analysis does not follow the try_lock loop that acquires full_compaction_token_mutex_.
+  void FinishFullCompaction(std::shared_ptr<ActiveCompactionToken> token)
+      NO_THREAD_SAFETY_ANALYSIS;
+
   // Split child whose RocksDB parent data has not been compacted away yet. The RocksDB half of
   // NeedPostSplitCompaction(); the tier migration pass waits on this alone.
   bool HasUncompactedRocksDbParentData() const;
@@ -1670,6 +1708,10 @@ class Tablet : public AbstractTablet,
     kShutdown
   };
   State state_ = kInitialized;
+
+  // Set by DoEnableCompactions. RocksDB instances are opened with compactions disabled, e.g. at
+  // startup and when a restore reopens them.
+  std::atomic<bool> compactions_enabled_{false};
 
   // Fault hooks. In production code, these will always be nullptr.
   std::shared_ptr<CompactionFaultHooks> compaction_hooks_;
@@ -1841,6 +1883,8 @@ class Tablet : public AbstractTablet,
 
   IsSysCatalogTablet is_sys_catalog_;
   TransactionsEnabled txns_enabled_;
+  // Primary table's is_transactional, fixed for the table's lifetime.
+  const bool is_transactional_table_;
 
   // Serial token on TabletInitData::intent_cleanup_pool for intent SST file cleanup and for the
   // regular DB flushes requested by the intents DB flush filter. Null without a transaction
@@ -1894,6 +1938,9 @@ class Tablet : public AbstractTablet,
       GUARDED_BY(full_compaction_token_mutex_);
 
   std::atomic<size_t> num_active_full_compactions_ GUARDED_BY(full_compaction_token_mutex_) = 0;
+  bool hybrid_time_filter_compaction_pending_ GUARDED_BY(full_compaction_token_mutex_) = false;
+  // Set while the compaction of the hybrid time filtered files waits for a running compaction.
+  std::atomic<bool> hybrid_time_filter_compaction_retry_{false};
 
   // Pointer to shared thread pool in TsTabletManager. Managed by the FullCompactionManager.
   ThreadPool* full_compaction_pool_ = nullptr;
@@ -1946,44 +1993,6 @@ class Tablet : public AbstractTablet,
   std::atomic<bool> TEST_disable_flush_on_shutdown_{false};
 
   DISALLOW_COPY_AND_ASSIGN(Tablet);
-};
-
-// A helper class to manage read transactions. Grabs and registers a read point with the tablet
-// when created, and deregisters the read point when this object is destructed.
-// TODO: should reference the tablet as a shared pointer (make sure there are no reference cycles.)
-class ScopedReadOperation {
- public:
-  ScopedReadOperation() : tablet_(nullptr) {}
-  ScopedReadOperation(ScopedReadOperation&& rhs)
-      : tablet_(rhs.tablet_), read_time_(rhs.read_time_) {
-    rhs.tablet_ = nullptr;
-  }
-
-  void operator=(ScopedReadOperation&& rhs);
-
-  static Result<ScopedReadOperation> Create(
-      AbstractTablet* tablet,
-      RequireLease require_lease,
-      ReadHybridTime read_time);
-
-  ScopedReadOperation(const ScopedReadOperation&) = delete;
-  void operator=(const ScopedReadOperation&) = delete;
-
-  ~ScopedReadOperation();
-
-  const ReadHybridTime& read_time() const { return read_time_; }
-
-  Status status() const { return status_; }
-
-  void Reset();
-
- private:
-  explicit ScopedReadOperation(
-      AbstractTablet* tablet, const ReadHybridTime& read_time);
-
-  AbstractTablet* tablet_;
-  ReadHybridTime read_time_;
-  Status status_;
 };
 
 bool IsSchemaVersionCompatible(

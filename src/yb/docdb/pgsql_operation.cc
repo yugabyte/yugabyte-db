@@ -43,6 +43,7 @@
 #include "yb/docdb/docdb_debug.h"
 #include "yb/docdb/docdb_rocksdb_util.h"
 #include "yb/docdb/docdb_statistics.h"
+#include "yb/docdb/hash_column_list_scan.h"
 #include "yb/docdb/intent_aware_iterator.h"
 #include "yb/docdb/pgsql_read_request_ybctid_provider.h"
 #include "yb/docdb/pgsql_read_result.h"
@@ -56,6 +57,7 @@
 #include "yb/dockv/pg_row.h"
 #include "yb/dockv/primitive_value_util.h"
 #include "yb/dockv/reader_projection.h"
+#include "yb/dockv/value_packing_v2.h"
 
 #include "yb/gutil/macros.h"
 
@@ -125,9 +127,6 @@ DEFINE_RUNTIME_bool(ysql_mark_update_packed_row, false,
     "Whether to mark packed rows created from UPDATE operations with a flag. "
     "This allows CDC to differentiate between INSERT and UPDATE packed rows."
     "Default is false.");
-
-DEFINE_RUNTIME_AUTO_bool(ysql_use_packed_row_v2, kExternal, false, true,
-    "Whether to use packed row V2 when row packing is enabled.");
 
 DEFINE_RUNTIME_AUTO_bool(ysql_skip_row_lock_for_update, kExternal, true, false,
     "By default DocDB operations for YSQL take row-level locks. If set to true, DocDB will instead "
@@ -213,6 +212,8 @@ class DocKeyColumnPathBuilderHolder {
 };
 
 YB_STRONGLY_TYPED_BOOL(KeyOnlyRequested);
+// Whether a tuple fetch is bounded to the tuple, see FilteringIterator::FetchTuple.
+YB_STRONGLY_TYPED_BOOL(BoundToTuple);
 
 YB_DEFINE_ENUM(IntentFeature, (kRegularRead)(kKeyOnlyRead)(kRowLock));
 
@@ -574,7 +575,10 @@ class FilteringIterator {
       const PgsqlReadRequestMsg& request,
       const dockv::ReaderProjection& projection,
       std::reference_wrapper<const DocReadContext> read_context) {
-    RETURN_NOT_OK(InitCommon(request, read_context.get().schema(), projection));
+    // A column-list scan re-inits once per chunk. The filter is on the request, not the chunk.
+    if (!filter_) {
+      RETURN_NOT_OK(InitCommon(request, read_context.get().schema(), projection));
+    }
     // For an index request the table iterator is positioned by tuple id, see FetchTuple.
     iterator_holder_ = VERIFY_RESULT(CreateIterator(
         data, request, projection, read_context, SkipSeek(request.has_index_request())));
@@ -618,8 +622,22 @@ class FilteringIterator {
     }
   }
 
-  Result<FetchResult> FetchTuple(Slice tuple_id, dockv::PgTableRow* row) {
-    iterator_holder_->SeekTuple(tuple_id);
+  // A vector search checks every candidate, and a fetch of a tuple the read does not see would
+  // step over the entries past it that the read does not see either, e.g. written after the read
+  // time. The bound stops it at the tuple. Other fetches look up tuples that an index or a batch
+  // of keys yields for the same read, so they keep the unbounded seek.
+  Result<FetchResult> FetchTuple(
+      Slice tuple_id, dockv::PgTableRow* row, BoundToTuple bound_to_tuple) {
+    if (bound_to_tuple) {
+      iterator_holder_->SeekSingleTuple(tuple_id);
+    } else {
+      iterator_holder_->SeekTuple(tuple_id);
+    }
+    auto clear_tuple_bound = ScopeExit([this, bound_to_tuple] {
+      if (bound_to_tuple) {
+        iterator_holder_->ClearTupleBound();
+      }
+    });
     if (!VERIFY_RESULT(iterator_holder_->PgFetchNext(row)) ||
         iterator_holder_->GetTupleId() != tuple_id) {
       return FetchResult::NotFound;
@@ -744,7 +762,8 @@ Result<TableRowFetch> FetchTableRow(
   }
 
   const auto fetch_result = VERIFY_RESULT(
-      index ? table_iter->FetchTuple(tuple_id, row) : table_iter->FetchNext(row));
+      index ? table_iter->FetchTuple(tuple_id, row, BoundToTuple::kFalse)
+            : table_iter->FetchNext(row));
   switch(fetch_result) {
     case FetchResult::NotFound: {
       if (index && index->delayed_failure.ok()) {
@@ -1016,12 +1035,15 @@ class VectorIndexKeyProvider {
     for (const auto& key : intent_keys_) {
       // A miss leaves the iterator done.
       iterator.Refresh();
-      if (VERIFY_RESULT(iterator.FetchTuple(key, &table_row)) != FetchResult::Found) {
+      if (VERIFY_RESULT(iterator.FetchTuple(key, &table_row, BoundToTuple::kTrue)) !=
+              FetchResult::Found) {
         continue;
       }
       auto vector_value = table_row.GetValueByIndex(indexed_column_index);
-      if (!vector_value) {
-        // A row with a NULL vector is not a search result.
+      // A row with a NULL or ineligible vector is not a search result, see
+      // DocVectorIndex::IsEligibleVector.
+      if (!vector_value ||
+          !VERIFY_RESULT(vector_index_.IsEligibleVector(vector_value->binary_value()))) {
         continue;
       }
       auto encoded_value = dockv::EncodedDocVectorValue::FromSlice(vector_value->binary_value());
@@ -1165,7 +1187,7 @@ class PgsqlVectorFilter {
     if (need_refresh_) {
       iter_.Refresh();
     }
-    auto fetch_result = iter_.FetchTuple(ybctid, &*row_);
+    auto fetch_result = iter_.FetchTuple(ybctid, &*row_, BoundToTuple::kTrue);
     if (!fetch_result.ok()) {
       status_ = std::move(fetch_result.status());
       return false;
@@ -1326,6 +1348,12 @@ class PgsqlWriteOperation::RowPackContext {
   Result<bool> Add(ColumnId column_id, const Value& value) {
     return std::visit([column_id, &value](auto& packer) {
       return packer.AddValue(column_id, value);
+    }, packer_);
+  }
+
+  Result<bool> Add(ColumnId column_id, dockv::PackedValueV2 value) {
+    return std::visit([column_id, value](auto& packer) {
+      return packer.AddValue(column_id, value, /* tail_size= */ 0);
     }, packer_);
   }
 
@@ -1735,11 +1763,14 @@ Status PgsqlWriteOperation::ApplyInsert(const DocOperationApplyData& data, IsUps
             DocPath(key), dockv::ValueControlFields(),
             ValueRef(packed_value), data.read_operation_data, request_.stmt_id()));
       } else {
-        SCHECK(packed_value.TryConsumeByte(dockv::ValueEntryTypeAsChar::kPackedRowV1),
-               InvalidArgument,
+        // pggate packs with V2 when ysql_use_packed_row_v2 was set at its start.
+        const auto version = dockv::GetPackedRowVersion(packed_value);
+        SCHECK(version, InvalidArgument,
                "Packed value in a wrong format: $0", packed_value.ToDebugHexString());
+        packed_value.RemovePrefix(1);
         const auto& packing = VERIFY_RESULT_REF(
             doc_read_context_->schema_packing_storage.GetPacking(&packed_value));
+        auto decoder = dockv::MakePackedRowDecoder(*version, packing, packed_value.data());
 
         std::optional<RowPackContext> pack_context;
         if (pack_row) {
@@ -1752,19 +1783,24 @@ Status PgsqlWriteOperation::ApplyInsert(const DocOperationApplyData& data, IsUps
               ValueRef(dockv::ValueEntryType::kNullLow),
               data.read_operation_data, request_.stmt_id()));
         }
-        for (size_t idx = 0; idx != packing.columns(); ++idx) {
-          auto value = dockv::PackedValueV1(packing.GetValue(idx, packed_value));
-          auto column_id = packing.column_packing_data(idx).id;
-          if (!pack_context || !VERIFY_RESULT(pack_context->Add(column_id, value))) {
-            if (value->empty()) {
-              static char null_column_type = dockv::ValueEntryTypeAsChar::kNullLow;
-              value = dockv::PackedValueV1(Slice(&null_column_type, sizeof(null_column_type)));
+        auto add_columns = [this, &data, &key, &packing, &pack_context](
+            auto& row_decoder) -> Status {
+          ValueBuffer buffer;
+          for (size_t idx = 0; idx != packing.columns(); ++idx) {
+            const auto& column_data = packing.column_packing_data(idx);
+            auto value = row_decoder.FetchValue(idx);
+            if (pack_context && VERIFY_RESULT(pack_context->Add(column_data.id, value))) {
+              continue;
             }
-            DocPath sub_path(key, KeyEntryValue::MakeColumnId(column_id));
+            DocPath sub_path(key, KeyEntryValue::MakeColumnId(column_data.id));
+            const auto encoded_value = VERIFY_RESULT(
+                dockv::PackedToColumnValue(value, column_data.data_type, buffer));
             RETURN_NOT_OK(data.doc_write_batch->SetPrimitive(
-                sub_path, ValueRef(*value), data.read_operation_data, request_.stmt_id()));
+                sub_path, ValueRef(encoded_value), data.read_operation_data, request_.stmt_id()));
           }
-        }
+          return Status::OK();
+        };
+        RETURN_NOT_OK(std::visit(add_columns, decoder));
         if (pack_context) {
           RETURN_NOT_OK(pack_context->Complete(key));
         }
@@ -2554,6 +2590,7 @@ Result<size_t> PgsqlReadOperation::Execute() {
     read_restart_data_->MakeAtLeast(VERIFY_RESULT(index_iter_->GetReadRestartData()));
   }
   read_restart_data_->MakeAtLeast(std::move(vector_search_read_restart_data_));
+  read_restart_data_->MakeAtLeast(std::move(replaced_iter_read_restart_data_));
   if (!read_restart_data_->is_valid()) {
     RETURN_NOT_OK(delayed_failure_);
   }
@@ -3057,17 +3094,21 @@ Result<size_t> PgsqlReadOperation::ExecuteVectorLSMSearch(const PgVectorReadOpti
   return result_size;
 }
 
-void PgsqlReadOperation::BindReadTimeToPagingState(const ReadHybridTime& read_time) {
-  auto paging_state = response_.mutable_paging_state();
-  if (FLAGS_pgsql_consistent_transactional_paging) {
-    read_time.AddToPB(paging_state);
-  } else {
-    // Using SingleTime will help avoid read restarts on second page and later but will
-    // potentially produce stale results on those pages.
-    auto per_row_consistent_read_time = ReadHybridTime::SingleTime(read_time.read);
-    per_row_consistent_read_time.AddToPB(paging_state);
-  }
+namespace {
+
+ReadHybridTime PagingStateReadTime(const ReadHybridTime& read_time) {
+  // Using SingleTime will help avoid read restarts on second page and later but will
+  // potentially produce stale results on those pages.
+  return FLAGS_pgsql_consistent_transactional_paging
+      ? read_time : ReadHybridTime::SingleTime(read_time.read);
 }
+
+} // namespace
+
+void PgsqlReadOperation::BindReadTimeToPagingState(const ReadHybridTime& read_time) {
+  PagingStateReadTime(read_time).AddToPB(response_.mutable_paging_state());
+}
+
 
 template <class Processor>
 Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteScalar() {
@@ -3087,10 +3128,21 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteScalar() {
     SCHECK_NE(idx, Schema::kColumnNotFound, Corruption, "ybidxbasectid not found in index schema");
     index_state.emplace(
         index_schema, request_.index_request(), &index_iter_, index_schema.column_id(idx));
-    RETURN_NOT_OK(index_state->iter.Init(
-        data_, request_.index_request(), index_state->projection, *data_.index_doc_read_context));
-  } else {
-    RETURN_NOT_OK(table_iter.Init(data_, request_, doc_projection, data_.doc_read_context));
+  }
+
+  // Hash-column IN lists live on the request that walks the hash keys. An index scan walks
+  // index_request; the base table is then fetched by ybctid.
+  const PgsqlReadRequestMsg& scan_request = index_state ? request_.index_request() : request_;
+  std::optional<HashColumnListScan> column_list_scan;
+  if (scan_request.has_column_lists()) {
+    column_list_scan.emplace(
+        scan_request,
+        index_state ? data_.index_doc_read_context->schema() : data_.doc_read_context.schema(),
+        data_.partition.get(), request_.return_paging_state(),
+        PagingStateReadTime(data_.read_operation_data.read_time));
+    if (!VERIFY_RESULT(column_list_scan->Start(response_))) {
+      return std::tuple<size_t, bool>{0, true};
+    }
   }
 
   Processor processor(request_, result_buffer_, &table_iter_);
@@ -3107,15 +3159,51 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteScalar() {
   auto fetch_limit = FetchLimit::kNotReached;
   dockv::PgTableRow row(doc_projection);
   const auto& table_id = request_.index_request().table_id();
+  bool first_chunk = true;
+  // Set when an index row's base-table row is missing. That ends the request, not just the chunk.
+  bool stop_for_missing_row = false;
+  // The scan stopped on the deadline after a chunk was fully read, so there is no next row key.
+  bool stopped_between_chunks = false;
+  // One chunk of column_lists per iteration. A chunk that returns fewer rows than the limit is
+  // followed by the next chunk in this same request.
+  do {
+    // Null when the chunk has no permutation in this tablet's hash range: nothing to scan.
+    const PgsqlReadRequestMsg* iterator_request = &scan_request;
+    if (column_list_scan) {
+      const size_t row_count_limit = processor.emitted_row_count_limit();
+      iterator_request = VERIFY_RESULT(column_list_scan->NextChunk(
+          row_count_limit == std::numeric_limits<size_t>::max()
+              ? std::nullopt
+              : std::make_optional(row_count_limit - processor.emitted_rows())));
+    }
+    if (iterator_request) {
+    // Init below replaces the previous chunk's iterator. Keep its read restart, or a write it saw
+    // in the uncertainty window would be lost and the read would return a stale result.
+    if (!first_chunk) {
+      auto& replaced_iter = index_state ? index_iter_ : table_iter_;
+      if (replaced_iter) {
+        replaced_iter_read_restart_data_.MakeAtLeast(
+            VERIFY_RESULT(replaced_iter->GetReadRestartData()));
+      }
+    }
+    if (index_state) {
+      RETURN_NOT_OK(index_state->iter.Init(
+          data_, *iterator_request, index_state->projection, *data_.index_doc_read_context));
+    } else {
+      RETURN_NOT_OK(
+          table_iter.Init(data_, *iterator_request, doc_projection, data_.doc_read_context));
+    }
+
   do {
     const auto fetch = VERIFY_RESULT(FetchTableRow(
         table_id, &table_iter, index_state ? &*index_state : nullptr, &row));
     // If changing this code, see also PgsqlReadOperation::ExecuteBatchKeys.
     if (fetch.result == FetchResult::NotFound) {
-      // The scan ends here.  An index row that points at a row missing from the table was read
-      // all the same, so account for it before leaving.
+      // Index-iterator exhaustion ends this chunk. A base-table row missing for an index row is
+      // corruption and ends the request; continuing would scan later chunks past it.
       if (fetch.read_index_row) {
         ++index_state->scanned_rows;
+        stop_for_missing_row = true;
       }
       break;
     }
@@ -3142,6 +3230,24 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteScalar() {
       fetch_limit = FetchLimit::kReached;
     }
   } while (fetch_limit == FetchLimit::kNotReached);
+    }
+    first_chunk = false;
+
+    if (stop_for_missing_row || !column_list_scan || fetch_limit != FetchLimit::kNotReached ||
+        column_list_scan->exhausted()) {
+      break;
+    }
+    RETURN_NOT_OK(column_list_scan->Advance());
+    // A chunk with no rows ends on iterator exhaustion, before the row loop checks the deadline,
+    // so check it between chunks too. The paging state then starts the next page at the next
+    // chunk, as when a chunk ends on the row limit.
+    if (CoarseMonoClock::now() >= stop_scan) {
+      scan_time_exceeded = true;
+      stopped_between_chunks = true;
+      fetch_limit = FetchLimit::kReached;
+      break;
+    }
+  } while (true);
 
   const size_t emitted_rows = VERIFY_RESULT(processor.Finish());
 
@@ -3159,7 +3265,8 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteScalar() {
   bool has_paging_state = false;
   // Unless iterated to the end, pack current iterator position into response, so follow up request
   // can seek to correct position and continue
-  if (request_.return_paging_state() && fetch_limit != FetchLimit::kNotReached) {
+  const bool stopped = request_.return_paging_state() && fetch_limit != FetchLimit::kNotReached;
+  if (stopped && !stopped_between_chunks) {
     auto* iterator = table_iter_.get();
     const auto* read_context = &data_.doc_read_context;
     if (index_state) {
@@ -3170,6 +3277,9 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteScalar() {
     has_paging_state = VERIFY_RESULT(SetPagingState(
         iterator, read_context->schema(), data_.read_operation_data.read_time,
         fetch_limit == FetchLimit::kExceeded ? ReadKey::kCurrent : ReadKey::kNext));
+  }
+  if (column_list_scan) {
+    has_paging_state = column_list_scan->FillPagingState(stopped, has_paging_state, response_);
   }
 
   if (index_state) {
@@ -3225,7 +3335,7 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteBatchKeys(KeyProvide
     }
 
     // If changing this code, see also PgsqlReadOperation::ExecuteScalar.
-    const auto fetch_result = VERIFY_RESULT(iter->FetchTuple(key, &row));
+    const auto fetch_result = VERIFY_RESULT(iter->FetchTuple(key, &row, BoundToTuple::kFalse));
     switch (fetch_result) {
       case FetchResult::NotFound:
         ++not_found_rows;

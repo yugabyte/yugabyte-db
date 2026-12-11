@@ -1121,7 +1121,8 @@ DBImpl::~DBImpl() {
 
     if (has_unpersisted_data_) {
       for (auto cfd : *versions_->GetColumnFamilySet()) {
-        if (!cfd->IsDropped() && !cfd->mem()->IsEmpty()) {
+        if (!cfd->IsDropped() &&
+            cfd->mem()->HasDataToFlush(IncludeMemTableWithoutEntries::kTrue)) {
           cfd->Ref();
           mutex_.Unlock();
           if (disable_flush_on_shutdown_) {
@@ -2682,6 +2683,10 @@ Status DBImpl::CompactFilesImpl(
       compact_options, input_files, output_level, version->storage_info(),
       *cfd->GetLatestMutableCFOptions(), output_path_id);
   if (!c) {
+    bg_compaction_scheduled_--;
+    if (bg_compaction_scheduled_ == 0) {
+      YB_PROFILE(bg_cv_.SignalAll());
+    }
     return STATUS(Aborted, "Another Level 0 compaction is running or nothing to compact");
   }
   c->SetInputVersion(version);
@@ -2693,6 +2698,9 @@ Status DBImpl::CompactFilesImpl(
       snapshots_.GetAll(&earliest_write_conflict_snapshot);
 
   assert(is_snapshot_supported_ || snapshots_.empty());
+  // Listeners track the files of the DB from the compaction events, e.g. the tablet's SST stats, so
+  // CompactFiles reports its compaction like the background ones.
+  CompactionJobStats compaction_job_stats;
   CompactionJob compaction_job(
       job_context->job_id, c.get(), db_options_, env_options_, versions_.get(),
       &shutting_down_, log_buffer, directories_.GetDbDir(),
@@ -2700,19 +2708,7 @@ Status DBImpl::CompactFilesImpl(
       snapshot_seqs, earliest_write_conflict_snapshot, pending_outputs_.get(), table_cache_,
       &event_logger_, c->mutable_cf_options()->paranoid_file_checks,
       c->mutable_cf_options()->compaction_measure_io_stats, dbname_,
-      nullptr);  // Here we pass a nullptr for CompactionJobStats because
-                 // CompactFiles does not trigger OnCompactionCompleted(),
-                 // which is the only place where CompactionJobStats is
-                 // returned.  The idea of not triggering OnCompationCompleted()
-                 // is that CompactFiles runs in the caller thread, so the user
-                 // should always know when it completes.  As a result, it makes
-                 // less sense to notify the users something they should already
-                 // know.
-                 //
-                 // In the future, if we would like to add CompactionJobStats
-                 // support for CompactFiles, we should have CompactFiles API
-                 // pass a pointer of CompactionJobStats as the out-value
-                 // instead of using EventListener.
+      &compaction_job_stats);
 
   // Creating a compaction influences the compaction score because the score
   // takes running compactions into account (by skipping files that are already
@@ -2743,6 +2739,8 @@ Status DBImpl::CompactFilesImpl(
           c->column_family_data(), job_context, *c->mutable_cf_options(),
           FlushReason::kPostCompactFiles);
     }
+    NotifyOnCompactionCompleted(
+        c->column_family_data(), c.get(), status, compaction_job_stats, job_context->job_id);
     c->ReleaseCompactionFiles(s);
   }
 
@@ -3246,6 +3244,7 @@ Status DBImpl::UpdateFrontiers(const yb::storage::UserFrontiers& frontiers) {
   auto* cfd = versions_->GetColumnFamilySet()->GetDefault();
   SCHECK(cfd, NotFound, "Column family not found");
   cfd->mem()->UpdateFrontiers(frontiers);
+  has_unpersisted_data_ = true;
   return Status::OK();
 }
 
@@ -3562,13 +3561,14 @@ void DBImpl::TEST_StopWrites() {
   cfd->TEST_StopWrites();
 }
 
-FlushAbility DBImpl::GetFlushAbility() {
+FlushAbility DBImpl::GetFlushAbility(IncludeMemTableWithoutEntries include_without_entries) {
   auto cfd = down_cast<ColumnFamilyHandleImpl*>(DefaultColumnFamily())->cfd();
   InstrumentedMutexLock guard_lock(&mutex_);
   if (cfd->imm()->NumNotFlushed() != 0) {
     return FlushAbility::kAlreadyFlushing;
   }
-  return cfd->mem()->IsEmpty() ? FlushAbility::kNoNewData : FlushAbility::kHasNewData;
+  return cfd->mem()->HasDataToFlush(include_without_entries) ? FlushAbility::kHasNewData
+                                                              : FlushAbility::kNoNewData;
 }
 
 Status DBImpl::FlushMemTable(ColumnFamilyData* cfd,
@@ -3582,7 +3582,8 @@ Status DBImpl::FlushMemTable(ColumnFamilyData* cfd,
       return STATUS(AlreadyPresent, "Mem table already flushed");
     }
 
-    if (cfd->imm()->NumNotFlushed() == 0 && cfd->mem()->IsEmpty()) {
+    if (cfd->imm()->NumNotFlushed() == 0 &&
+        !cfd->mem()->HasDataToFlush(IncludeMemTableWithoutEntries::kTrue)) {
       // Nothing to flush
       return Status::OK();
     }
@@ -6889,14 +6890,15 @@ yb::storage::FrontierInfo DBImpl::GetFrontiers(yb::storage::FrontierKinds kinds)
 }
 
 yb::storage::UserFrontierPtr DBImpl::GetMutableMemTableFrontier(
-    yb::storage::UpdateUserValueType type) {
+    yb::storage::UpdateUserValueType type, IncludeMemTableWithoutEntries include_without_entries) {
   InstrumentedMutexLock l(&mutex_);
   yb::storage::UserFrontierPtr accumulated;
   for (auto cfd : *versions_->GetColumnFamilySet()) {
     if (cfd) {
       const auto* mem = cfd->mem();
       if (mem) {
-        if (!cfd->IsDropped() && cfd->imm()->NumNotFlushed() == 0 && !mem->IsEmpty()) {
+        if (!cfd->IsDropped() && cfd->imm()->NumNotFlushed() == 0 &&
+            mem->HasDataToFlush(include_without_entries)) {
           auto frontier = mem->GetFrontier(type);
           // Non-empty MemTable could have no (or stale) frontier if we've written to the MemTable,
           // but not yet updated frontiers (this happens in scope of WriteThread::Writer, but not

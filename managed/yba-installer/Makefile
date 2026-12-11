@@ -39,7 +39,7 @@ CONFIG_EMBEDED_NAME:=$(CURDIR)/pkg/config/yba-ctl.yml
 VERSION_METADATA_JSON:=$(CURDIR)/version_metadata.json
 
 # get the perf advisor version to bundle
-PERF_ADVISOR_VERSION ?= 1.9.0-b9
+PERF_ADVISOR_VERSION ?= 1.9.0-b11
 PA_BINARY_NAME ?= perf_advisor-$(PERF_ADVISOR_VERSION).tar.gz
 PA_BINARY_URL := https://s3.us-west-2.amazonaws.com/releases.yugabyte.com/perf-advisor/$(PERF_ADVISOR_VERSION)/$(PA_BINARY_NAME)
 PA_BINARY_SHA_URL := $(PA_BINARY_URL).sha
@@ -54,7 +54,7 @@ PREREQS_DIR := ${TOP_BUILDDIR}/prereqs
 PROMETHEUS_VERSION ?= 3.16.0
 
 # Node Exporter Version
-NODE_EXPORTER_VERSION ?= 1.12.1-fips
+NODE_EXPORTER_VERSION ?= 1.13.1-fips
 
 # https://github.com/yugabyte/yba-pg-build/
 POSTGRES_VERSION ?= 18.7

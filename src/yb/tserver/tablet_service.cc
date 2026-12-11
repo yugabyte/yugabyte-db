@@ -259,6 +259,14 @@ DEFINE_test_flag(double, fail_tablet_split_probability, 0.0,
 DEFINE_test_flag(bool, pause_tserver_get_split_key, false,
     "Pause before processing a GetSplitKey request.");
 
+DEFINE_test_flag(bool, pause_pgsql_user_table_write_before_submit, false,
+    "Pause YSQL user table writes in PerformWrite after request validation (including the "
+    "catalog version check) and before the write is submitted to the tablet peer.");
+
+DEFINE_test_flag(bool, pause_ysql_commit_before_submit, false,
+    "Pause COMMITTED UpdateTransaction requests that carry a YSQL lease stamp before they are "
+    "submitted to the status tablet.");
+
 DEFINE_test_flag(bool, pause_wait_for_ysql_backends_catalog_version, false,
     "Pause any WaitForYsqlBackendsCatalogVersion requests until flags is reset.");
 
@@ -1635,6 +1643,9 @@ void TabletServiceImpl::UpdateTransaction(const UpdateTransactionRequestPB* req,
         "TabletServiceImpl::UpdateTransaction::BeforeStampedCommitAppend",
         const_cast<UpdateTransactionRequestPB*>(req));
   }
+  if (txn_status == TransactionStatus::COMMITTED && req->state().has_ysql_lease_stamp()) {
+    TEST_PAUSE_IF_FLAG(TEST_pause_ysql_commit_before_submit);
+  }
 
   auto state = std::make_unique<tablet::UpdateTxnOperation>(tablet.tablet);
   state->AllocateRequest()->CopyFrom(req->state());
@@ -2143,7 +2154,8 @@ Result<TableIdsPtr> CollectVectorIndexesForCompaction(const FlushTabletsRequestP
 Status TriggerCompact(
     TSTabletManager& tablet_manager,
     const TSTabletManager::TabletPtrs& tablets,
-    const FlushTabletsRequestPB& req) {
+    const FlushTabletsRequestPB& req,
+    CoarseTimePoint deadline) {
   // FlushCompactFlags for COMPACT operation:
   // 1. FLUSH_COMPACT_DEFAULT
   //    Compact regular + intents + vector indexes. If vector_index_ids field is not empty,
@@ -2171,6 +2183,9 @@ Status TriggerCompact(
     VERIFY_RESULT(CollectVectorIndexesForCompaction(req)),
     tablet::VectorIndexOnly(IsVectorIndexOnly(req))
   };
+  // Tablets of RUNNING peers can still be completing startup. Without this wait such a tablet
+  // fails the request, and the master retries it with all its tablets.
+  options.deadline = deadline;
 
   return tablet_manager.TriggerAdminCompaction(tablets, options);
 }
@@ -2241,7 +2256,8 @@ void TabletServiceAdminImpl::FlushTablets(const FlushTabletsRequestPB* req,
     }
     case FlushTabletsRequestPB::COMPACT: {
       RETURN_UNKNOWN_ERROR_IF_NOT_OK(
-          TriggerCompact(*server_->tablet_manager(), tablet_ptrs, *req),
+          TriggerCompact(
+              *server_->tablet_manager(), tablet_ptrs, *req, context.GetClientDeadline()),
           resp, &context);
       break;
     }
@@ -2977,6 +2993,10 @@ Status TabletServiceImpl::PerformWrite(
 
   query->AdjustYsqlQueryTransactionality(req->pgsql_write_batch_size());
 
+  if (is_pgsql_user_table_write) {
+    TEST_PAUSE_IF_FLAG(TEST_pause_pgsql_user_table_write_before_submit);
+  }
+
   tablet.peer->WriteAsync(std::move(query));
 
   return Status::OK();
@@ -3055,6 +3075,7 @@ void TabletServiceImpl::Read(const ReadRequestMsg* req,
   }
 
   VLOG(5) << "Read req: " << req->ShortDebugString();
+  TEST_SYNC_POINT_CALLBACK("TabletServiceImpl::Read", const_cast<ReadRequestMsg*>(req));
   PerformRead(server_, this, req, resp, std::move(context));
 }
 

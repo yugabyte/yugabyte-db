@@ -2,6 +2,9 @@
 
 package com.yugabyte.yw.common.operator.annotations;
 
+import static com.yugabyte.yw.models.common.YbaApiAction.PROVIDER_URL_PATTERN;
+import static com.yugabyte.yw.models.common.YbaApiAction.UNIVERSE_URL_PATTERN;
+
 import com.google.inject.Inject;
 import com.google.re2j.Matcher;
 import com.google.re2j.Pattern;
@@ -22,9 +25,6 @@ import play.mvc.Results;
 @Slf4j
 public class BlockOperatorResourceHandler extends Action<BlockOperatorResource> {
 
-  private static final String UUID_PATTERN =
-      "([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})";
-
   private final RuntimeConfigCache confGetter;
 
   @Inject
@@ -41,8 +41,7 @@ public class BlockOperatorResourceHandler extends Action<BlockOperatorResource> 
 
     switch (configuration.resource()) {
       case UNIVERSE:
-        Pattern uniRegex = Pattern.compile(String.format(".*/universes/%s/?.*", UUID_PATTERN));
-        UUID universeUUID = getUUIDFromPath(uniRegex, request.path());
+        UUID universeUUID = getUUIDFromPath(UNIVERSE_URL_PATTERN, request.path());
         if (universeUUID == null) {
           log.debug("No universe UUID found, assuming resource is not owned by the operator");
           return delegate.call(request);
@@ -57,8 +56,7 @@ public class BlockOperatorResourceHandler extends Action<BlockOperatorResource> 
         }
         return delegate.call(request);
       case PROVIDER:
-        Pattern pattern = Pattern.compile(String.format(".*/providers/%s/?.*", UUID_PATTERN));
-        UUID providerUUID = getUUIDFromPath(pattern, request.path());
+        UUID providerUUID = getUUIDFromPath(PROVIDER_URL_PATTERN, request.path());
         if (providerUUID == null) {
           log.debug("No provider UUID found, assuming resource is not owned by the operator");
           return delegate.call(request);

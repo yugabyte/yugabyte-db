@@ -141,6 +141,9 @@ struct AdminCompactionOptions {
   rocksdb::SkipCorruptDataBlocksUnsafe skip_corrupt_data_blocks_unsafe;
   TableIdsPtr vector_index_ids;
   tablet::VectorIndexOnly vector_index_only;
+  // Until when to wait for a tablet that is completing startup to enable compactions. The default
+  // does not wait.
+  CoarseTimePoint deadline = CoarseTimePoint();
 
   AdminCompactionOptions() = delete;
 
@@ -867,6 +870,10 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
   // their use of it: all peers are shut down (see CompleteShutdown) before this manager is
   // destroyed.
   std::unique_ptr<tablet::PersistenceGate> persistence_gate_;
+
+  // Given to every TabletPeer: refuses YSQL writes and commits whose session's YSQL lease epoch
+  // was revoked, or while this TServer's YSQL lease is not live.
+  tablet::YsqlLeaseCheckFunc ysql_lease_check_;
 
   consensus::RaftPeerPB local_peer_pb_;
 

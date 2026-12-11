@@ -15,26 +15,22 @@ import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yugabyte.yw.common.KubernetesOverridesRedactor;
+import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.RedactingService;
 import com.yugabyte.yw.common.Util;
-import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.GFlagsValidation;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.common.inject.StaticInjectorHolder;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
-import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
-import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent.K8SNodeResourceSpec;
 import com.yugabyte.yw.forms.UpgradeTaskParams;
 import com.yugabyte.yw.forms.UpgradeWithGFlags;
-import com.yugabyte.yw.models.InstanceType;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.CommonUtils;
 import java.io.IOException;
@@ -95,7 +91,6 @@ public class UniverseControllerRequestBinder {
   private static <T extends UniverseDefinitionTaskParams>
       T bindFormDataToTaskParamsWithoutProviderConversion(
           Http.Request request, Class<T> paramType) {
-    ObjectMapper mapper = Json.mapper();
     // Notes about code deleted from here:
     // 1 communicationPorts and expectedUniverseVersion - See UniverseTaskParams.BaseConverter
     //    We also changed the expectedUniverseVersion to non-primitive so that this logic can be
@@ -108,7 +103,6 @@ public class UniverseControllerRequestBinder {
     // Also eventually we will deprecate instanceType for k8s.
     RuntimeConfGetter runtimeConfGetter =
         StaticInjectorHolder.injector().instanceOf(RuntimeConfGetter.class);
-
     try {
       ObjectNode formData = (ObjectNode) request.body().asJson();
       List<UniverseDefinitionTaskParams.Cluster> clusters = mapClustersInParams(formData, true);
@@ -117,29 +111,8 @@ public class UniverseControllerRequestBinder {
       taskParams.clusters = clusters;
       taskParams.creatingUser = CommonUtils.getUserFromContext();
       taskParams.platformUrl = request.host();
-      if (UniverseDefinitionTaskParams.class.isAssignableFrom(paramType)) {
-        // We can get rid of this if when we default to new style resource spec.
-        for (Cluster cluster : taskParams.clusters) {
-          UserIntent ui = cluster.userIntent;
-          if (Util.isKubernetesBasedUniverse(taskParams)) {
-            UUID providerUUID = Util.getSingleProviderUUID(ui);
-            if (ui.getBaseInstanceType(providerUUID) != null) {
-              if (runtimeConfGetter.getGlobalConf(GlobalConfKeys.usek8sCustomResources)) {
-                InstanceType instanceType =
-                    InstanceType.getOrBadRequest(
-                        providerUUID, ui.getBaseInstanceType(providerUUID));
-                // set K8s resource spec from instance type data.
-                ui.masterK8SNodeResourceSpec = new K8SNodeResourceSpec();
-                ui.tserverK8SNodeResourceSpec = new K8SNodeResourceSpec();
-                ui.masterK8SNodeResourceSpec.memoryGib = instanceType.getMemSizeGB();
-                ui.masterK8SNodeResourceSpec.cpuCoreCount = instanceType.getNumCores();
-                ui.tserverK8SNodeResourceSpec.memoryGib = instanceType.getMemSizeGB();
-                ui.tserverK8SNodeResourceSpec.cpuCoreCount = instanceType.getNumCores();
-              }
-            }
-          }
-        }
-      }
+
+      KubernetesUtil.initializeK8sNodeResourceSpecsFromInstanceType(taskParams, runtimeConfGetter);
 
       return taskParams;
     } catch (JsonProcessingException exception) {
@@ -380,9 +353,11 @@ public class UniverseControllerRequestBinder {
 
       // Param classes extending UpgradeWithGFlags (e.g. GFlagsUpgradeParams and ResizeNodeParams)
       // skips this; UpgradeUniverseHandler has separate logic because we need to consider payload
-      // gflags too. Other upgrades will use copyGFlagsFromUniverseDetails here.
+      // gflags too. Other upgrades keep the stored gflags: Kubernetes upgrades pass these clusters'
+      // gflags to Helm. copyGFlagsFromUniverseDetails still restores the Kubernetes overrides.
       if (!UpgradeWithGFlags.class.isAssignableFrom(paramType)) {
         copyGFlagsFromUniverseDetails(taskParams, universe);
+        GFlagsUtil.keepStoredGFlags(taskParams.clusters, universe);
       }
 
       // V1 clients send the legacy flat schema; persist/operate on ProviderSpecification.
@@ -450,8 +425,8 @@ public class UniverseControllerRequestBinder {
   // Parses params into targetClass and returns that object.
   public static <T> T deepCopy(UniverseDefinitionTaskParams params, Class<T> targetClass) {
     try {
-      ObjectMapper mapper = new ObjectMapper();
-      return mapper.readValue(mapper.writeValueAsString(params), targetClass);
+      return Util.OBJECT_MAPPER.readValue(
+          Util.OBJECT_MAPPER.writeValueAsString(params), targetClass);
     } catch (IOException e) {
       String errMsg = "Serialization/Deserialization of universe details failed.";
       log.error(
@@ -494,8 +469,8 @@ public class UniverseControllerRequestBinder {
         } else {
           newClustersJsonArray.add(clusterJson);
           UniverseDefinitionTaskParams.Cluster cluster =
-              (new ObjectMapper())
-                  .treeToValue(clusterJson, UniverseDefinitionTaskParams.Cluster.class);
+              Util.OBJECT_MAPPER.treeToValue(
+                  clusterJson, UniverseDefinitionTaskParams.Cluster.class);
           clusters.add(cluster);
           continue;
         }
@@ -508,7 +483,7 @@ public class UniverseControllerRequestBinder {
       clusterJson.set("userIntent", userIntent);
       newClustersJsonArray.add(clusterJson);
       UniverseDefinitionTaskParams.Cluster cluster =
-          (new ObjectMapper()).treeToValue(clusterJson, UniverseDefinitionTaskParams.Cluster.class);
+          Util.OBJECT_MAPPER.treeToValue(clusterJson, UniverseDefinitionTaskParams.Cluster.class);
       cluster.userIntent.masterGFlags = masterGFlagsMap;
       cluster.userIntent.tserverGFlags = tserverGFlagsMap;
       // old flow - using UserIntent.

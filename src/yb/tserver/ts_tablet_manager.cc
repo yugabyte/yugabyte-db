@@ -110,6 +110,7 @@
 #include "yb/tserver/remote_bootstrap_client.h"
 #include "yb/tserver/remote_bootstrap_session.h"
 #include "yb/tserver/remote_snapshot_transfer_client.h"
+#include "yb/tserver/service_util.h"
 #include "yb/tserver/tablet_flusher.h"
 #include "yb/tserver/tablet_limits.h"
 #include "yb/tserver/tablet_server.h"
@@ -121,6 +122,7 @@
 #include "yb/tserver/tserver_error.h"
 #include "yb/tserver/tserver_xcluster_context_if.h"
 
+#include "yb/util/atomic.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/cgroups.h"
 #include "yb/util/debug-util.h"
@@ -195,6 +197,9 @@ DEFINE_test_flag(double, fault_crash_after_rb_finish_before_open, 0.0,
                  "Fraction of the time when the tablet will crash immediately "
                  "after RemoteBootstrapClient::Finish() has marked the superblock "
                  "as TABLET_DATA_READY but before OpenTablet() has been called.");
+
+DEFINE_test_flag(int32, sleep_before_open_remote_bootstrapped_tablet_ms, 0,
+                 "Sleep between remote bootstrap download and OpenTablet().");
 
 DEFINE_test_flag(double, fault_crash_in_split_after_log_copied, 0.0,
                  "Fraction of the time when the tablet will crash immediately after initiating a "
@@ -787,6 +792,10 @@ TSTabletManager::~TSTabletManager() {
 
 Status TSTabletManager::Init() {
   CHECK_EQ(state(), MANAGER_INITIALIZING);
+
+  ysql_lease_check_ = [server = server_](const LWYsqlLeaseStampPB& stamp) {
+    return CheckYsqlLeaseStamp(*server, stamp);
+  };
 
   // The term is unused: a TServer's map does not depend on the term its tablet leaders are in.
   // Without a lease the TServer cannot know whether StopPersisting has blocked a database, so it
@@ -2265,6 +2274,8 @@ Status TSTabletManager::StartRemoteBootstrap(const StartRemoteBootstrapRequestPB
 
   MAYBE_FAULT(FLAGS_TEST_fault_crash_after_rb_finish_before_open);
 
+  AtomicFlagSleepMs(&FLAGS_TEST_sleep_before_open_remote_bootstrapped_tablet_ms);
+
   LOG(INFO) << kLogPrefix << "Remote bootstrap: Opening tablet";
   OpenTablet(meta, nullptr, std::nullopt);
   // If OpenTablet fails, tablet_peer->error() will be set.
@@ -2362,6 +2373,7 @@ Result<TabletPeerPtr> TSTabletManager::CreateAndRegisterTabletPeer(
       metric_registry_,
       this,
       persistence_gate_.get(),
+      &ysql_lease_check_,
       server_->client_future()));
   std::lock_guard lock(mutex_);
   RETURN_NOT_OK(RegisterTabletUnlocked(tablet_id, tablet_peer, mode));
@@ -2977,6 +2989,10 @@ void TSTabletManager::OpenTablet(
     }
   }
 
+  // A restore or a clone leaves files behind a hybrid time filter. The trigger guards its own read
+  // of the storages.
+  tablet->TriggerHybridTimeFilterCompactionIfNeeded();
+
   if (tablet->ShouldDisableLbMove()) {
     std::lock_guard lock(mutex_);
     tablets_blocked_from_lb_.insert(tablet->tablet_id());
@@ -3020,7 +3036,25 @@ Status TSTabletManager::TriggerAdminCompaction(
   };
 
   for (auto tablet : tablets) {
-    RETURN_NOT_OK(tablet->TriggerAdminFullCompactionIfNeeded(tablet_compaction_options));
+    // Do not return here: callbacks of already submitted compactions reference this frame.
+    // The wait is short: a tablet object exists once bootstrap is done, so it is for the rest of
+    // TabletPeer::Start, or for a truncate or restore that reopened the DB to complete.
+    auto status = tablet->WaitCompactionsEnabled(options.deadline);
+    if (status.ok()) {
+      status = tablet->TriggerAdminFullCompactionIfNeeded(tablet_compaction_options);
+    }
+    if (!status.ok()) {
+      LOG_WITH_PREFIX(WARNING) << "Failed to trigger admin compaction of tablet "
+                               << tablet->tablet_id() << ": " << status;
+      {
+        std::lock_guard lock(first_compaction_error_mutex);
+        if (first_compaction_error.ok()) {
+          first_compaction_error = std::move(status);
+        }
+      }
+      latch.CountDown();
+      continue;
+    }
     tablet_ids.push_back(tablet->tablet_id());
     total_size += tablet->GetCurrentVersionSstFilesSize();
   }
@@ -3043,7 +3077,8 @@ Status TSTabletManager::TriggerAdminCompaction(
     }
   }
 
-  return Status::OK();
+  // Without should_wait, only a submission failure sets it.
+  return first_compaction_error;
 }
 
 void TSTabletManager::StartShutdown() {

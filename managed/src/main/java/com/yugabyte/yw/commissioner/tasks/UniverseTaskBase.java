@@ -6,6 +6,7 @@ import static com.yugabyte.yw.common.Util.SYSTEM_PLATFORM_DB;
 import static com.yugabyte.yw.common.Util.WRITE_READ_TABLE;
 import static com.yugabyte.yw.common.Util.getUUIDRepresentation;
 import static play.mvc.Http.Status.BAD_REQUEST;
+import static play.mvc.Http.Status.CONFLICT;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -107,6 +108,7 @@ import com.yugabyte.yw.common.utils.ManagedLoadBalancerUtil;
 import com.yugabyte.yw.forms.BackupRequestParams;
 import com.yugabyte.yw.forms.BackupTableParams;
 import com.yugabyte.yw.forms.BulkImportParams;
+import com.yugabyte.yw.forms.CertsRotateParams;
 import com.yugabyte.yw.forms.CreatePitrConfigParams;
 import com.yugabyte.yw.forms.DrConfigCreateForm;
 import com.yugabyte.yw.forms.DrConfigTaskParams;
@@ -127,6 +129,7 @@ import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeTaskType;
 import com.yugabyte.yw.forms.XClusterConfigCreateFormData;
 import com.yugabyte.yw.forms.XClusterConfigTaskParams;
 import com.yugabyte.yw.forms.YbcThrottleParameters;
+import com.yugabyte.yw.forms.backuprestore.BackupScheduleTaskParams;
 import com.yugabyte.yw.metrics.MetricQueryHelper;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Backup;
@@ -184,6 +187,7 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -191,6 +195,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -464,6 +469,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     private final boolean blacklistLeaders;
     private final int leaderBacklistWaitTimeMs;
     private final Duration waitForServerReadyTimeout;
+    private final Duration waitForServerReadyStallTimeout;
     private final boolean followerLagCheckEnabled;
     private boolean loadBalancerOff = false;
     private final Map<UUID, UniverseUpdaterConfig> lockedUniverses = new ConcurrentHashMap<>();
@@ -484,6 +490,9 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
       waitForServerReadyTimeout =
           confGetter.getConfForScope(universe, UniverseConfKeys.waitForServerReadyTimeout);
+
+      waitForServerReadyStallTimeout =
+          confGetter.getConfForScope(universe, UniverseConfKeys.waitForServerReadyStallTimeout);
     }
 
     public boolean isLoadBalancerOff() {
@@ -500,6 +509,10 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
     public Duration getWaitForServerReadyTimeout() {
       return waitForServerReadyTimeout;
+    }
+
+    public Duration getWaitForServerReadyStallTimeout() {
+      return waitForServerReadyStallTimeout;
     }
 
     public void lockUniverse(UUID universeUUID, UniverseUpdaterConfig config) {
@@ -1135,7 +1148,13 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           log.error(msg);
           throw new UniverseInProgressException(msg);
         }
-        if (taskParams().getPreviousTaskUUID() != null) {
+        // Another universe that this task locks without freezing never records the task, so a
+        // retry locks it as the first try did.
+        boolean isRetryOnThisUniverse =
+            taskParams().getPreviousTaskUUID() != null
+                && (getConfig().isFreezeUniverse()
+                    || universe.getUniverseUUID().equals(taskParams().getUniverseUUID()));
+        if (isRetryOnThisUniverse) {
           // Check this condition only on retry to retain same behavior as before.
           boolean isLastTaskOrLastPlacementTaskRetry = true;
           // For xCluster tasks, don't perform this check because the updatingTaskUUID is not set
@@ -3198,6 +3217,8 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     params.nodeName = node.nodeName;
     params.serverType = serverType;
     params.waitTimeMs = getOrCreateExecutionContext().getWaitForServerReadyTimeout().toMillis();
+    params.stallTimeoutMs =
+        getOrCreateExecutionContext().getWaitForServerReadyStallTimeout().toMillis();
     WaitForServerReady task = createTask(WaitForServerReady.class);
     task.initialize(params);
     return task;
@@ -3264,21 +3285,48 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       Universe universe,
       @Nullable Predicate<DumpEntitiesResponse> moreStopCondition,
       NodeUIApiHelper nodeUIApiHelper) {
-    // Wait for a maximum of 10 seconds for url to succeed.
-    NodeDetails masterLeaderNode = universe.getMasterLeaderNodeOrThrow();
-    HostAndPort masterLeaderHostPort =
-        HostAndPort.fromParts(
-            masterLeaderNode.cloudInfo.private_ip, masterLeaderNode.masterHttpPort);
-    String masterLeaderUrl =
-        String.format("http://%s%s", masterLeaderHostPort.toString(), DUMP_ENTITIES_URL_SUFFIX);
+    return dumpDbEntities(universe, moreStopCondition, nodeUIApiHelper, 60);
+  }
 
+  @VisibleForTesting
+  static DumpEntitiesResponse dumpDbEntities(
+      Universe universe,
+      @Nullable Predicate<DumpEntitiesResponse> moreStopCondition,
+      NodeUIApiHelper nodeUIApiHelper,
+      long timeoutSecs) {
+    // The leader is looked up on every attempt: it can move while this waits, e.g. when a new
+    // placement makes the current leader step down.
+    String noLeaderError =
+        "Could not find the master leader node in universe " + universe.getUniverseUUID();
+    AtomicBoolean leaderMissing = new AtomicBoolean();
     RetryTaskUntilCondition<DumpEntitiesResponse> waitForCheck =
         new RetryTaskUntilCondition<>(
             () -> {
+              NodeDetails masterLeaderNode = universe.getMasterLeaderNode();
+              leaderMissing.set(masterLeaderNode == null);
+              if (masterLeaderNode == null) {
+                log.warn(noLeaderError);
+                return null;
+              }
+              HostAndPort masterLeaderHostPort =
+                  HostAndPort.fromParts(
+                      masterLeaderNode.cloudInfo.private_ip, masterLeaderNode.masterHttpPort);
+              String masterLeaderUrl =
+                  String.format(
+                      "http://%s%s", masterLeaderHostPort.toString(), DUMP_ENTITIES_URL_SUFFIX);
               try {
                 log.debug("Making url request to endpoint: {}", masterLeaderUrl);
                 JsonNode masterLeaderDumpJson = nodeUIApiHelper.getRequest(masterLeaderUrl);
-                return Json.fromJson(masterLeaderDumpJson, DumpEntitiesResponse.class);
+                DumpEntitiesResponse response =
+                    Json.fromJson(masterLeaderDumpJson, DumpEntitiesResponse.class);
+                if (response.getError() != null) {
+                  log.warn(
+                      "Url request to {} failed with error {}",
+                      masterLeaderUrl,
+                      response.getError());
+                  return null;
+                }
+                return response;
               } catch (RuntimeException e) {
                 String errMsg =
                     String.format(
@@ -3288,17 +3336,15 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
               }
               return null;
             },
-            d -> {
-              if (d == null) {
-                return false;
-              }
-              if (d.getError() != null) {
-                log.warn("Url request to {} failed with error {}", masterLeaderUrl, d.getError());
-                return false;
-              }
-              return moreStopCondition == null ? true : moreStopCondition.test(d);
-            });
-    return waitForCheck.retryWithBackoff(1, 2, 60);
+            d -> d != null && (moreStopCondition == null || moreStopCondition.test(d)));
+    try {
+      return waitForCheck.retryWithBackoff(1, 2, timeoutSecs);
+    } catch (RuntimeException e) {
+      if (leaderMissing.get()) {
+        throw new IllegalStateException(noLeaderError, e);
+      }
+      throw e;
+    }
   }
 
   /**
@@ -3521,12 +3567,26 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       return client.listMasterRaftPeers().getPeersList().stream()
           .map(
               peerInfo -> {
-                String ipAddress = peerInfo.getLastKnownPrivateIps().get(0).getHost();
-                NodeDetails node = universe.getNodeByAnyIP(ipAddress);
-                if (node == null || !node.isMaster) {
+                // The Raft private address can differ from YBA's private_ip for the same pod,
+                // e.g. on K8s with Istio the master binds 0.0.0.0 and registers its headless
+                // Service name, while YBA stores the per-pod Service name, which is the
+                // broadcast address. hasHost matches either.
+                NodeDetails node =
+                    universe.getNodes().stream()
+                        .filter(n -> n.isMaster && n.cloudInfo != null)
+                        .filter(
+                            n ->
+                                peerInfo.hasHost(n.cloudInfo.private_ip)
+                                    || peerInfo.hasHost(n.cloudInfo.secondary_private_ip))
+                        .findFirst()
+                        .orElse(null);
+                if (node == null) {
                   String errMsg =
                       String.format(
-                          "Master %s on DB is not in YBA masters %s", ipAddress, masterAddresses);
+                          "Master %s (broadcast %s) on DB is not in YBA masters %s",
+                          peerInfo.getLastKnownPrivateIps(),
+                          peerInfo.getLastKnownBroadcastIps(),
+                          masterAddresses);
                   log.error(errMsg);
                   throw new IllegalStateException(errMsg);
                 }
@@ -7582,10 +7642,39 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       String replicationGroupName,
       File certificate,
       Universe universe) {
+    return createTransferXClusterCertsCopyTasks(
+        nodes, replicationGroupName, certificate, null /* rootCertUniverseUuid */, universe);
+  }
+
+  /**
+   * Like {@link #createTransferXClusterCertsCopyTasks(Collection, String, File, Universe)}, but
+   * copies {@code rootCertUniverse}'s node-to-node root CA as it is when the subtasks run.
+   */
+  protected SubTaskGroup createTransferXClusterCertsCopyTasks(
+      Collection<NodeDetails> nodes,
+      String replicationGroupName,
+      Universe rootCertUniverse,
+      Universe universe) {
+    return createTransferXClusterCertsCopyTasks(
+        nodes,
+        replicationGroupName,
+        null /* certificate */,
+        rootCertUniverse.getUniverseUUID(),
+        universe);
+  }
+
+  private SubTaskGroup createTransferXClusterCertsCopyTasks(
+      Collection<NodeDetails> nodes,
+      String replicationGroupName,
+      File certificate,
+      UUID rootCertUniverseUuid,
+      Universe universe) {
     SubTaskGroup subTaskGroup = createSubTaskGroup("TransferXClusterCerts");
     log.debug(
         "Creating subtasks to transfer {} to {} on nodes {} in universe {}",
-        certificate,
+        certificate != null
+            ? certificate
+            : "the root certificate of universe " + rootCertUniverseUuid,
         universe.getUniverseDetails().getSourceRootCertDirPath(),
         nodes.stream().map(node -> node.nodeName).collect(Collectors.toSet()),
         universe.getUniverseUUID());
@@ -7595,6 +7684,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       transferParams.nodeName = node.nodeName;
       transferParams.azUuid = node.azUuid;
       transferParams.rootCertPath = certificate;
+      transferParams.rootCertUniverseUuid = rootCertUniverseUuid;
       transferParams.action = TransferXClusterCerts.Params.Action.COPY;
       transferParams.replicationGroupName = replicationGroupName;
       transferParams.destinationCertsDir = universe.getUniverseDetails().getSourceRootCertDirPath();
@@ -7650,6 +7740,206 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
                           nodes, xClusterConfig.getReplicationGroupName(), cert, universe)
                       .setSubTaskGroupType(subTaskGroupType));
         });
+  }
+
+  /**
+   * Returns the xCluster configs whose other universe keeps a copy of this universe's root CA to
+   * verify its servers, keyed by that universe: the targets of the configs this universe is the
+   * source of, and the sources of the db-scoped configs it is the target of. Empty without
+   * node-to-node TLS, as xCluster then verifies no certificates.
+   */
+  protected static Map<UUID, List<XClusterConfig>> getXClusterPeersHoldingRootCert(
+      Universe universe) {
+    Map<UUID, List<XClusterConfig>> peerToConfigs = new LinkedHashMap<>();
+    if (!universe.getUniverseDetails().getPrimaryCluster().userIntent.enableNodeToNodeEncrypt) {
+      return peerToConfigs;
+    }
+    UUID universeUuid = universe.getUniverseUUID();
+    Stream.concat(
+            XClusterConfig.getBySourceUniverseUUID(universeUuid).stream(),
+            XClusterConfig.getByTargetUniverseUUID(universeUuid).stream()
+                .filter(xClusterConfig -> xClusterConfig.getType() == ConfigType.Db))
+        .filter(xClusterConfig -> !XClusterConfigTaskBase.isInMustDeleteStatus(xClusterConfig))
+        .forEach(
+            xClusterConfig -> {
+              UUID peerUuid =
+                  universeUuid.equals(xClusterConfig.getSourceUniverseUUID())
+                      ? xClusterConfig.getTargetUniverseUUID()
+                      : xClusterConfig.getSourceUniverseUUID();
+              if (peerUuid != null) {
+                peerToConfigs.computeIfAbsent(peerUuid, k -> new ArrayList<>()).add(xClusterConfig);
+              }
+            });
+    return peerToConfigs;
+  }
+
+  /**
+   * Fails if a universe from {@link #getXClusterPeersHoldingRootCert} cannot take this universe's
+   * new root CA: the rotation locks it and copies the CA to all its nodes. Call it before this
+   * universe is frozen, so that a peer that is busy or down fails the rotation before any change,
+   * not midway, where this universe then accepts only a retry.
+   */
+  protected void checkXClusterPeersCanTakeRootCert(Universe universe) {
+    TaskType taskType = getTaskExecutor().getTaskType(getClass());
+    for (UUID peerUuid : getXClusterPeersHoldingRootCert(universe).keySet()) {
+      Optional<Universe> maybePeer = Universe.maybeGet(peerUuid);
+      if (!maybePeer.isPresent()) {
+        continue;
+      }
+      Universe peer = maybePeer.get();
+      UniverseDefinitionTaskParams peerDetails = peer.getUniverseDetails();
+      String gflag = XClusterConfigTaskBase.XCLUSTER_ROOT_CERTS_DIR_GFLAG;
+      if (peerDetails.getSourceRootCertDirPath() == null) {
+        UserIntent peerIntent = peerDetails.getPrimaryCluster().userIntent;
+        String certsDir;
+        try {
+          certsDir = XClusterConfigTaskBase.getProducerCertsDir(peerIntent);
+        } catch (IllegalArgumentException e) {
+          // Its providers have different home directories.
+          certsDir = "a directory that exists on all its nodes";
+        }
+        throw xClusterPeerCannotTakeRootCert(
+            peer,
+            String.format(
+                "has no %s gflag to take the new root CA, so rotating it would stop that"
+                    + " replication. Set %s to %s on universe %s first.",
+                gflag, gflag, certsDir, peer.getName()));
+      }
+      if (peerDetails.universePaused) {
+        throw xClusterPeerCannotTakeRootCert(
+            peer, "is paused. The rotation copies the new root CA to it, so resume it first.");
+      }
+      if (peerDetails.updateInProgress) {
+        throw xClusterPeerCannotTakeRootCert(
+            peer,
+            "is being updated by another task. The rotation copies the new root CA to it, so wait"
+                + " for that task to finish first.");
+      }
+      // The same check as locking the peer, which this task does without freezing it.
+      try {
+        validateAllowedTasksOnFailure(peer, taskType);
+      } catch (RuntimeException e) {
+        throw xClusterPeerCannotTakeRootCert(
+            peer, "cannot be locked to take the new root CA. " + e.getMessage());
+      }
+      List<String> nonLiveNodes =
+          peer.getNodes().stream()
+              .filter(node -> node.state != NodeState.Live)
+              .map(node -> node.nodeName + " (" + node.state + ")")
+              .collect(Collectors.toList());
+      if (!nonLiveNodes.isEmpty()) {
+        throw xClusterPeerCannotTakeRootCert(
+            peer,
+            String.format(
+                "has nodes that are not Live: %s. The rotation copies the new root CA to all its"
+                    + " nodes, so bring them back first.",
+                String.join(", ", nonLiveNodes)));
+      }
+    }
+  }
+
+  private static PlatformServiceException xClusterPeerCannotTakeRootCert(
+      Universe peer, String reason) {
+    return new PlatformServiceException(
+        BAD_REQUEST,
+        String.format(
+            "Universe %s replicates with this universe over xCluster and %s",
+            peer.getName(), reason));
+  }
+
+  /**
+   * Locks the universes from {@link #getXClusterPeersHoldingRootCert} until the task ends, and
+   * returns those that still exist.
+   */
+  protected Map<UUID, List<XClusterConfig>> lockXClusterPeersHoldingRootCert(Universe universe) {
+    Map<UUID, List<XClusterConfig>> peerToConfigs = getXClusterPeersHoldingRootCert(universe);
+    // Added before locking, so a failed lock still unlocks the peers locked before it.
+    Set<UUID> lockedUniverseUuids = new HashSet<>(peerToConfigs.keySet());
+    if (lockedXClusterUniversesUuidSet != null) {
+      lockedUniverseUuids.addAll(lockedXClusterUniversesUuidSet);
+    }
+    lockedXClusterUniversesUuidSet = lockedUniverseUuids;
+    // Freezing would record this task as the peer's last task. That blocks the retry of the
+    // peer's own failed task, and the retry of this one once another task freezes the peer.
+    UniverseUpdaterConfig updaterConfig =
+        UniverseUpdaterConfig.builder().freezeUniverse(false).ignoreAbsence(true).build();
+    peerToConfigs
+        .keySet()
+        .removeIf(
+            peerUuid ->
+                lockUniverseForUpdate(peerUuid, getLockingUniverseUpdater(updaterConfig)) == null);
+    return peerToConfigs;
+  }
+
+  /**
+   * Copies this universe's node-to-node root CA, as it is when the subtasks run, to the universes
+   * from {@link #lockXClusterPeersHoldingRootCert} and hot-reloads it there. A universe that cannot
+   * hot-reload still gets the file and loads it when its servers restart.
+   */
+  protected void createTransferRootCertToXClusterPeersTasks(
+      Universe universe,
+      Map<UUID, List<XClusterConfig>> peerToConfigs,
+      SubTaskGroupType subTaskGroupType) {
+    peerToConfigs.forEach(
+        (peerUuid, xClusterConfigs) -> {
+          Universe peer = Universe.getOrBadRequest(peerUuid);
+          xClusterConfigs.forEach(
+              xClusterConfig ->
+                  createTransferXClusterCertsCopyTasks(
+                          peer.getNodes(), xClusterConfig.getReplicationGroupName(), universe, peer)
+                      .setSubTaskGroupType(subTaskGroupType));
+          if (!isCertReloadable(peer)) {
+            log.warn(
+                "Universe {} cannot hot-reload certificates. Its xCluster replication with"
+                    + " universe {} stops once the latter's servers present certificates of the"
+                    + " new root CA, until the servers of {} restart. Configs: {}",
+                peer.getName(),
+                universe.getName(),
+                peer.getName(),
+                xClusterConfigs);
+            return;
+          }
+          List<NodeDetails> masters = peer.getMasters();
+          CertReloadTaskCreator certReloadTaskCreator =
+              new CertReloadTaskCreator(
+                  peerUuid, getUserTaskUUID(), getRunnableTask(), getTaskExecutor(), masters);
+          certReloadTaskCreator.run(masters, Collections.singleton(ServerType.MASTER));
+          certReloadTaskCreator.run(
+              peer.getTServersInPrimaryCluster(), Collections.singleton(ServerType.TSERVER));
+        });
+  }
+
+  protected boolean isCertReloadable(Universe universe) {
+    boolean featureFlagEnabled = confGetter.getGlobalConf(GlobalConfKeys.enableCertReload);
+    boolean universeConfigured =
+        Boolean.parseBoolean(
+            universe
+                .getConfig()
+                .getOrDefault(Universe.KEY_CERT_HOT_RELOADABLE, Boolean.FALSE.toString()));
+    log.debug(
+        "cert reloadable => feature flag [{}], universe configured [{}]",
+        featureFlagEnabled,
+        universeConfigured);
+    if (!featureFlagEnabled || !universeConfigured) {
+      log.info(
+          "hot cert reload cannot be performed. Feature flag [{}], universe configured [{}]",
+          featureFlagEnabled,
+          universeConfigured);
+      return false;
+    }
+    UserIntent userIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
+    if (!CertsRotateParams.isHotCertReloadSupportedForUniverse(
+        userIntent.ybSoftwareVersion,
+        userIntent.enableClientToNodeEncrypt,
+        userIntent.enableNodeToNodeEncrypt)) {
+      log.info(
+          "hot cert reload cannot be performed for client-to-node-only universe with DB < {}",
+          CertsRotateParams.HOT_CERT_RELOAD_C2N_ONLY_MIN_VERSION);
+      return false;
+    }
+    return Util.compareYbVersions(
+            userIntent.ybSoftwareVersion, "2.14.0.0-b1", true /* suppressFormatError */)
+        >= 0;
   }
 
   protected SubTaskGroup createXClusterInfoPersistTask(
@@ -7876,16 +8166,22 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
   // Start Schedule backup methods
 
+  /**
+   * @param createTaskParams the create task's params; for the v2 create, their {@code
+   *     newScheduleUUID} is the UUID to create the schedule with
+   */
   protected void addAllCreateBackupScheduleTasks(
       Runnable backupScheduleSubTasks,
       BackupRequestParams scheduleParams,
       UUID customerUUID,
-      String stableYbcVersion) {
+      String stableYbcVersion,
+      BackupScheduleTaskParams createTaskParams) {
     addAllCreateBackupScheduleTasks(
         backupScheduleSubTasks,
         scheduleParams,
         customerUUID,
         stableYbcVersion,
+        createTaskParams,
         null /* kubernetesStatus */);
   }
 
@@ -7894,16 +8190,27 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       BackupRequestParams scheduleParams,
       UUID customerUUID,
       String stableYbcVersion,
+      BackupScheduleTaskParams createTaskParams,
       @Nullable KubernetesOperatorStatusUpdater kubernetesStatus) {
     Universe universe = getUniverse();
+    // The v2 create: the request picked the schedule's UUID; the row is created below, under the
+    // universe lock, as v1 creates it.
+    boolean v2Create = createTaskParams.newScheduleUUID != null;
     Schedule schedule = null;
-
-    // Lock universe
-    lockAndFreezeUniverseForUpdate(
-        universe.getUniverseUUID(), universe.getVersion(), null /* firstRunTxnCallback */);
+    boolean locked = false;
+    // Whether the subtasks that change the universe's history retention may have run.
+    boolean retentionMayHaveChanged = false;
     try {
+      // Lock universe. This runs the prechecks; a failure there leaves no schedule for the v2
+      // create.
+      lockAndFreezeUniverseForUpdate(
+          universe.getUniverseUUID(), universe.getVersion(), null /* firstRunTxnCallback */);
+      locked = true;
       // Create schedule
-      schedule = Schedule.getOrCreateSchedule(customerUUID, scheduleParams);
+      schedule =
+          v2Create
+              ? createTaskParams.findOrCreateNewSchedule()
+              : Schedule.getOrCreateSchedule(customerUUID, scheduleParams);
       UUID scheduleUUID = schedule.getScheduleUUID();
       log.info(
           "Creating backup schedule for customer {}, schedule uuid = {}.",
@@ -7945,6 +8252,10 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           .setSubTaskGroupType(SubTaskGroupType.PreflightChecks);
 
       if (scheduleParams.enablePointInTimeRestore) {
+        // Run the checks above first, so that a failure in them is told apart from one after the
+        // history retention may have changed.
+        getRunnableTask().runSubTasks();
+        retentionMayHaveChanged = true;
         backupScheduleSubTasks.run();
       }
 
@@ -7962,8 +8273,16 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       }
     } catch (Throwable t) {
       log.error("Error executing task {} with error='{}'.", getName(), t.getMessage(), t);
-      // Update schedule state to Error
-      if (schedule != null) {
+      if (v2Create && !retentionMayHaveChanged) {
+        // The v2 create: remove the schedule this task created, if it got that far, so that the
+        // name is free for a retry. The task fails with this error. Once the history retention
+        // may have changed, the schedule is kept in Error as in v1, so that deleting it restores
+        // the retention.
+        if (schedule != null) {
+          BackupScheduleTaskParams.removeCreatingSchedule(customerUUID, schedule.getScheduleUUID());
+        }
+      } else if (schedule != null) {
+        // Update schedule state to Error
         schedule =
             Schedule.updateStatusAndSave(
                 customerUUID, schedule.getScheduleUUID(), Schedule.State.Error);
@@ -7974,8 +8293,10 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       }
       throw t;
     } finally {
-      // Unlock the universe.
-      unlockUniverseForUpdate(universe.getUniverseUUID());
+      // Unlock the universe. A failed lock call unlocks it itself.
+      if (locked) {
+        unlockUniverseForUpdate(universe.getUniverseUUID());
+      }
     }
   }
 
@@ -8004,11 +8325,24 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     // Ok to fail, don't put this inside try block.
     Schedule.modifyScheduleRunningAndSave(
         customerUUID, schedule.getScheduleUUID(), true /* isRunning */);
-
-    // Lock universe if PIT based schedule
-    if (scheduleParams.enablePointInTimeRestore) {
-      lockAndFreezeUniverseForUpdate(
-          universe.getUniverseUUID(), universe.getVersion(), null /* firstRunTxnCallback */);
+    try {
+      // The schedule may have changed since the request checked it, e.g. a create or delete task
+      // moved it on. Fail without touching it when it can't be edited now.
+      State state = Schedule.getOrBadRequest(customerUUID, scheduleUUID).getStatus();
+      if (!state.stateTransitionAllowed(State.Editing)) {
+        throw new PlatformServiceException(
+            CONFLICT, String.format("Schedule is %s, so it can't be edited now", state));
+      }
+      // Lock universe if PIT based schedule
+      if (scheduleParams.enablePointInTimeRestore) {
+        lockAndFreezeUniverseForUpdate(
+            universe.getUniverseUUID(), universe.getVersion(), null /* firstRunTxnCallback */);
+      }
+    } catch (Throwable t) {
+      // Nothing changed; just release the schedule.
+      Schedule.modifyScheduleRunningAndSave(
+          customerUUID, schedule.getScheduleUUID(), false /* isRunning */);
+      throw t;
     }
     try {
       log.info(
@@ -8039,7 +8373,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
                 backup -> {
                   Date newExpiry =
                       new DateTime(backup.getCreateTime())
-                          .plusMillis((int) scheduleParams.timeBeforeDelete)
+                          .plus(scheduleParams.timeBeforeDelete)
                           .toDate();
                   backup.setExpiry(newExpiry);
                   backup.save();
@@ -8105,11 +8439,29 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     // Ok to fail, don't put this inside try block.
     Schedule.modifyScheduleRunningAndSave(
         customerUUID, schedule.getScheduleUUID(), true /* isRunning */);
-
-    // Lock universe if PIT based schedule
-    if (scheduleParams.enablePointInTimeRestore) {
-      lockAndFreezeUniverseForUpdate(
-          universe.getUniverseUUID(), universe.getVersion(), null /* firstRunTxnCallback */);
+    try {
+      // The schedule may have changed since the request checked it, e.g. an edit task ran while
+      // this task was queued. Fail without touching it when it can't be deleted now.
+      State state = Schedule.getOrBadRequest(customerUUID, scheduleUUID).getStatus();
+      if (!state.stateTransitionAllowed(State.Deleting)) {
+        throw new PlatformServiceException(
+            CONFLICT, String.format("Schedule is %s, so it can't be deleted now", state));
+      }
+      // Lock universe if PIT based schedule
+      if (scheduleParams.enablePointInTimeRestore) {
+        lockAndFreezeUniverseForUpdate(
+            universe.getUniverseUUID(), universe.getVersion(), null /* firstRunTxnCallback */);
+      }
+    } catch (Throwable t) {
+      // Nothing changed; just release the schedule, so that a later delete can run. The original
+      // error is the one reported.
+      try {
+        Schedule.modifyScheduleRunningAndSave(
+            customerUUID, schedule.getScheduleUUID(), false /* isRunning */);
+      } catch (Throwable releaseError) {
+        t.addSuppressed(releaseError);
+      }
+      throw t;
     }
     try {
       log.info(
@@ -8207,6 +8559,37 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       }
     }
     return activeNodes;
+  }
+
+  /**
+   * Throws if a master or tserver node of the universe has no cloud instance. Pausing stops
+   * processes on those nodes, which fails for a node whose instance is gone, and by then the
+   * universe is frozen, which blocks the Replace Node or Remove Node that would fix it. Other
+   * nodes, such as a removed and released one, are not stopped and may have no instance. Only
+   * existence is checked: a stopped VM must still pause.
+   */
+  protected void checkNodeInstancesExistForPause(Universe universe) {
+    if (universe.getUniverseDetails().isImportedUniverse()) {
+      return;
+    }
+    Set<String> existingNodeNames =
+        getActiveUniverseNodes(universe).stream().map(n -> n.nodeName).collect(Collectors.toSet());
+    List<String> missingNodeNames =
+        universe.getNodes().stream()
+            .filter(n -> n.isMaster || n.isTserver)
+            .map(n -> n.nodeName)
+            .filter(name -> !existingNodeNames.contains(name))
+            .sorted()
+            .collect(Collectors.toList());
+    if (!missingNodeNames.isEmpty()) {
+      String msg =
+          String.format(
+              "Unable to pause universe \"%s\": no cloud instance found for nodes %s. Replace or"
+                  + " remove these nodes first.",
+              universe.getName(), missingNodeNames);
+      log.error(msg);
+      throw new RuntimeException(msg);
+    }
   }
 
   public void createPauseUniverseTasks(Universe universe, UUID customerUUID) {

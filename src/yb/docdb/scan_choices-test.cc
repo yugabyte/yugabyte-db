@@ -14,21 +14,27 @@
 #include <memory>
 #include <string>
 
+#include "yb/common/pgsql_protocol.messages.h"
 #include "yb/common/pgsql_protocol.pb.h"
+#include "yb/common/ql_value.h"
 #include "yb/common/schema.h"
 
 #include "yb/docdb/doc_pgsql_scanspec.h"
 #include "yb/docdb/doc_read_context.h"
+#include "yb/docdb/hash_column_list_scan.h"
 #include "yb/docdb/hybrid_scan_choices.h"
 #include "yb/docdb/scan_choices.h"
 
 #include "yb/dockv/doc_key.h"
+#include "yb/dockv/partition.h"
 #include "yb/dockv/value_type.h"
 
 #include "yb/gutil/casts.h"
 
+#include "yb/util/memory/arena.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_util.h"
+#include "yb/util/yb_partition.h"
 
 using std::string;
 
@@ -469,6 +475,181 @@ TEST_F(ScanChoicesTest, MixedTupleFilterHybridScan) {
       conds,
       {{{11, 13, 9, 3, 12, 11}, {11, 14, 9, 3, 10, 10}},
        {{12, 11, 4, 23, 14, 22}, {12, 11, 4, 23, 14, 12}}});
+}
+
+namespace {
+
+// The encoded keys that ExpandHashColumnListChunk added to request.
+size_t HashColumnListChunkKeyCount(const LWPgsqlReadRequestPB& request) {
+  return request.encoded_hash_keys().keys().size();
+}
+
+} // namespace
+
+// A chunk with no permutation in the tablet's hash range builds no request, so nothing is scanned.
+TEST_F(ScanChoicesTest, HashColumnListsNoPermutationInTablet) {
+  const Schema schema(
+      {ColumnSchema("h", DataType::INT32, ColumnKind::HASH),
+       ColumnSchema("r", DataType::INT32, ColumnKind::RANGE_ASC_NULL_FIRST),
+       ColumnSchema("payload", DataType::INT32, ColumnKind::VALUE, Nullable::kTrue)},
+      {10_ColId, 11_ColId, 12_ColId});
+
+  ThreadSafeArena arena;
+  LWPgsqlReadRequestPB request(&arena);
+  auto* value = request.mutable_column_lists()->add_column_list()->mutable_list_value()
+      ->add_elems();
+  value->set_int32_value(1);
+  std::string compound;
+  AppendToKey(*value, &compound);
+  const uint16_t permutation_hash = YBPartition::HashColumnCompoundValue(compound);
+  const int32_t tablet_hash = permutation_hash == 0 ? 1 : permutation_hash - 1;
+  request.set_hash_code(tablet_hash);
+  request.set_max_hash_code(tablet_hash);
+
+  ThreadSafeArena chunk_arena;
+  const auto expanded = ASSERT_RESULT(ExpandHashColumnListChunk(
+      schema, request, HashColumnListChunk(), chunk_arena));
+  ASSERT_EQ(expanded.request, nullptr);
+  ASSERT_EQ(expanded.cursor.end, 1U);
+  ASSERT_TRUE(expanded.cursor.exhausted);
+
+  // The same permutation in range is scanned through the encoded hash key option group.
+  request.set_hash_code(permutation_hash);
+  request.set_max_hash_code(permutation_hash);
+  const auto in_range = ASSERT_RESULT(ExpandHashColumnListChunk(
+      schema, request, HashColumnListChunk(), chunk_arena));
+  ASSERT_NE(in_range.request, nullptr);
+  ASSERT_FALSE(in_range.request->has_column_lists());
+  ASSERT_FALSE(in_range.request->has_condition_expr());
+  const auto hash_key_options = ASSERT_RESULT(HashKeyOptions::Decode(
+      in_range.request->encoded_hash_keys(), schema, /* is_forward_scan= */ true));
+  dockv::KeyEntryValues empty_components;
+  const dockv::DocKey empty_key;
+  DocPgsqlScanSpec spec(
+      schema, rocksdb::kDefaultQueryId, SharedSmallArena(), {}, empty_components,
+      nullptr /* condition */, permutation_hash, permutation_hash, empty_key,
+      /* is_forward_scan= */ true, empty_key, empty_key, /* prefix_length= */ 0,
+      &hash_key_options);
+  ASSERT_NE(spec.options(), nullptr);
+  ASSERT_EQ((*spec.options())[0].size(), 1U);
+  ASSERT_EQ((*spec.options())[1].size(), 1U);
+
+  // A base request without column_lists gives the same keys.
+  ThreadSafeArena base_arena;
+  const auto* base = NewHashColumnListBaseRequest(request, base_arena);
+  ASSERT_FALSE(base->has_column_lists());
+  const auto from_base = ASSERT_RESULT(ExpandHashColumnListChunk(
+      schema, request, HashColumnListChunk(), chunk_arena, base));
+  ASSERT_NE(from_base.request, nullptr);
+  ASSERT_EQ(from_base.request->encoded_hash_keys().ShortDebugString(),
+            in_range.request->encoded_hash_keys().ShortDebugString());
+}
+
+// A growing chunk stops after kHashColumnListVisitCap permutations even when few of them hash into
+// the range, and the following chunks still find every permutation in the range.
+TEST_F(ScanChoicesTest, HashColumnListsVisitCap) {
+  const Schema schema(
+      {ColumnSchema("h1", DataType::INT32, ColumnKind::HASH),
+       ColumnSchema("h2", DataType::INT32, ColumnKind::HASH),
+       ColumnSchema("r", DataType::INT32, ColumnKind::RANGE_ASC_NULL_FIRST)},
+      {10_ColId, 11_ColId, 12_ColId});
+
+  // 1100 x 1000 permutations, more than the visit cap.
+  constexpr int kNumH1 = 1100;
+  constexpr int kNumH2 = 1000;
+  constexpr uint64_t kProduct = uint64_t{kNumH1} * kNumH2;
+  static_assert(kProduct > kHashColumnListVisitCap);
+  // A narrow hash range at the bottom of the hash space: about 16 / 65536 of the permutations fall
+  // in it, far below the key budget.
+  constexpr int32_t kHashLo = 0;
+  constexpr int32_t kHashHi = 15;
+  ThreadSafeArena arena;
+  LWPgsqlReadRequestPB request(&arena);
+  request.set_hash_code(kHashLo);
+  request.set_max_hash_code(kHashHi);
+  auto& column_lists = *request.mutable_column_lists();
+  for (int size : {kNumH1, kNumH2}) {
+    auto* list = column_lists.add_column_list()->mutable_list_value();
+    for (int i = 0; i < size; ++i) {
+      list->add_elems()->set_int32_value(i);
+    }
+  }
+
+  size_t expected = 0;
+  {
+    const auto& h1_list = column_lists.column_list().front().list_value().elems();
+    const auto& h2_list = column_lists.column_list().back().list_value().elems();
+    std::vector<const LWQLValuePB*> values(2);
+    for (const auto& v1 : h1_list) {
+      values[0] = &v1;
+      for (const auto& v2 : h2_list) {
+        values[1] = &v2;
+        expected += dockv::PartitionSchema::PgsqlHashCode(values) <= kHashHi;
+      }
+    }
+  }
+  ASSERT_GT(expected, 0U);
+
+  size_t found = 0;
+  HashColumnListChunk chunk;
+  for (int num_chunks = 1;; ++num_chunks) {
+    ThreadSafeArena chunk_arena;
+    const auto expanded = ASSERT_RESULT(ExpandHashColumnListChunk(
+        schema, request, chunk, chunk_arena));
+    const auto& cursor = expanded.cursor;
+    ASSERT_EQ(cursor.begin, chunk.begin);
+    ASSERT_EQ(cursor.end, std::min(chunk.begin + kHashColumnListVisitCap, kProduct));
+    if (expanded.request) {
+      found += HashColumnListChunkKeyCount(*expanded.request);
+    }
+    if (cursor.exhausted) {
+      ASSERT_EQ(num_chunks, 2);
+      break;
+    }
+    chunk.begin = cursor.end;
+  }
+  ASSERT_EQ(found, expected);
+}
+
+// Malformed column_lists from the wire fail with InvalidArgument instead of being read as an empty
+// or unconstrained scan.
+TEST_F(ScanChoicesTest, HashColumnListsProduct) {
+  ThreadSafeArena arena;
+  const auto make_lists = [&arena](std::initializer_list<size_t> sizes) {
+    auto* column_lists = arena.NewArenaObject<LWPgsqlHashColumnListsPB>();
+    for (const auto size : sizes) {
+      auto* list = column_lists->add_column_list()->mutable_list_value();
+      for (size_t i = 0; i < size; ++i) {
+        list->add_elems()->set_int32_value(narrow_cast<int32_t>(i));
+      }
+    }
+    return column_lists;
+  };
+  // Result::status() requires ok() to be checked first in debug builds.
+  const auto is_invalid_argument = [](Result<uint64_t> result) {
+    return !result.ok() && result.status().IsInvalidArgument();
+  };
+
+  ASSERT_EQ(ASSERT_RESULT(HashColumnListsProduct(*make_lists({3, 4}), 2)), 12U);
+
+  // No hash key columns, one list too few or too many, and an empty list.
+  ASSERT_TRUE(is_invalid_argument(HashColumnListsProduct(*make_lists({3}), 0)));
+  ASSERT_TRUE(is_invalid_argument(HashColumnListsProduct(*make_lists({3}), 2)));
+  ASSERT_TRUE(is_invalid_argument(HashColumnListsProduct(*make_lists({3, 4, 5}), 2)));
+  ASSERT_TRUE(is_invalid_argument(HashColumnListsProduct(*make_lists({3, 0}), 2)));
+
+  // A product past uint64_t: 2^16 values in each of 4 columns would be 2^64. Build the lists by
+  // reference to one value so the test stays small.
+  auto* wide = arena.NewArenaObject<LWPgsqlHashColumnListsPB>();
+  auto* shared_value = arena.NewArenaObject<LWQLValuePB>();
+  shared_value->set_int32_value(1);
+  for (int c = 0; c < 4; ++c) {
+    auto* elems = wide->add_column_list()->mutable_list_value()->mutable_elems();
+    for (int i = 0; i < (1 << 16); ++i) {
+      elems->push_back_ref(shared_value);
+    }
+  }
+  ASSERT_TRUE(is_invalid_argument(HashColumnListsProduct(*wide, 4)));
 }
 
 }  // namespace docdb
