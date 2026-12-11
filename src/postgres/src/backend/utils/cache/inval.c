@@ -1166,6 +1166,12 @@ YbMaybeRefreshCache(void)
 				 ", subsequent execution may be slow until caches are re-warmed",
 				 local_catalog_version, shared_catalog_version);
 			InvalidateSystemCachesExtended(false, false);
+			/*
+			 * Count this as a full refresh, so that RangeVarGetRelidExtended
+			 * repeats a name lookup that straddles it, as PG does after a
+			 * reset.
+			 */
+			YbIncrementCatCacheRefreshes();
 			YbUpdateCatalogCacheVersionNoPgStat(shared_catalog_version);
 			/* invalidate all docdb table caches */
 			HandleYBStatus(YBCPgInvalidateCache(shared_catalog_version));
