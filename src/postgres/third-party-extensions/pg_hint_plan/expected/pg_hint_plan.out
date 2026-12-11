@@ -692,14 +692,14 @@ error hint:
    ->  Sort
          Sort Key: t1.id
          ->  YB Batched Nested Loop Join
-               Join Filter: (t1.id = t2.id)
+               Join Filter: (t2.id = t1.id)
                ->  YB Batched Nested Loop Join
-                     Join Filter: (t1.id = t4.id)
+                     Join Filter: (t2.id = t4.id)
                      ->  Seq Scan on t4
-                     ->  Index Scan using t1_pkey on t1
+                     ->  Index Scan using t2_pkey on t2
                            Index Cond: (id = ANY (ARRAY[t4.id, $1, $2, ..., $1023]))
-               ->  Index Scan using t2_pkey on t2
-                     Index Cond: (id = ANY (ARRAY[t1.id, $1025, $1026, ..., $2047]))
+               ->  Index Scan using t1_pkey on t1
+                     Index Cond: (id = ANY (ARRAY[t2.id, $1025, $1026, ..., $2047]))
    ->  Sort
          Sort Key: t3.id
          ->  Seq Scan on t3
@@ -721,14 +721,14 @@ error hint:
    ->  Seq Scan on t3
    ->  Hash
          ->  YB Batched Nested Loop Join
-               Join Filter: (t1.id = t2.id)
+               Join Filter: (t2.id = t1.id)
                ->  YB Batched Nested Loop Join
-                     Join Filter: (t1.id = t4.id)
+                     Join Filter: (t2.id = t4.id)
                      ->  Seq Scan on t4
-                     ->  Index Scan using t1_pkey on t1
+                     ->  Index Scan using t2_pkey on t2
                            Index Cond: (id = ANY (ARRAY[t4.id, $1, $2, ..., $1023]))
-               ->  Index Scan using t2_pkey on t2
-                     Index Cond: (id = ANY (ARRAY[t1.id, $1025, $1026, ..., $2047]))
+               ->  Index Scan using t1_pkey on t1
+                     Index Cond: (id = ANY (ARRAY[t2.id, $1025, $1026, ..., $2047]))
 (13 rows)
 
 /*+NestLoop(t2 t3 t4 t1) IndexScan(t3)*/
@@ -744,18 +744,18 @@ error hint:
                                   QUERY PLAN                                   
 -------------------------------------------------------------------------------
  YB Batched Nested Loop Join
-   Join Filter: (t1.id = t2.id)
+   Join Filter: (t2.id = t1.id)
    ->  YB Batched Nested Loop Join
-         Join Filter: (t1.id = t3.id)
+         Join Filter: (t2.id = t3.id)
          ->  YB Batched Nested Loop Join
-               Join Filter: (t1.id = t4.id)
+               Join Filter: (t3.id = t4.id)
                ->  Seq Scan on t4
-               ->  Index Scan using t1_pkey on t1
+               ->  Index Scan using t3_pkey on t3
                      Index Cond: (id = ANY (ARRAY[t4.id, $1, $2, ..., $1023]))
-         ->  Index Scan using t3_pkey on t3
-               Index Cond: (id = ANY (ARRAY[t1.id, $1025, $1026, ..., $2047]))
-   ->  Index Scan using t2_pkey on t2
-         Index Cond: (id = ANY (ARRAY[t1.id, $2049, $2050, ..., $3071]))
+         ->  Index Scan using t2_pkey on t2
+               Index Cond: (id = ANY (ARRAY[t3.id, $1025, $1026, ..., $2047]))
+   ->  Index Scan using t1_pkey on t1
+         Index Cond: (id = ANY (ARRAY[t2.id, $2049, $2050, ..., $3071]))
 (13 rows)
 
 /*+NoNestLoop(t4 t1 t3 t2)*/
@@ -774,14 +774,14 @@ error hint:
    ->  Seq Scan on t3
    ->  Hash
          ->  YB Batched Nested Loop Join
-               Join Filter: (t1.id = t2.id)
+               Join Filter: (t2.id = t1.id)
                ->  YB Batched Nested Loop Join
-                     Join Filter: (t1.id = t4.id)
+                     Join Filter: (t2.id = t4.id)
                      ->  Seq Scan on t4
-                     ->  Index Scan using t1_pkey on t1
+                     ->  Index Scan using t2_pkey on t2
                            Index Cond: (id = ANY (ARRAY[t4.id, $1, $2, ..., $1023]))
-               ->  Index Scan using t2_pkey on t2
-                     Index Cond: (id = ANY (ARRAY[t1.id, $1025, $1026, ..., $2047]))
+               ->  Index Scan using t1_pkey on t1
+                     Index Cond: (id = ANY (ARRAY[t2.id, $1025, $1026, ..., $2047]))
 (13 rows)
 
 /*+Leading( */
@@ -791,18 +791,18 @@ DETAIL:  Closing parenthesis is necessary.
                                   QUERY PLAN                                   
 -------------------------------------------------------------------------------
  YB Batched Nested Loop Join
-   Join Filter: (t1.id = t2.id)
+   Join Filter: (t2.id = t1.id)
    ->  YB Batched Nested Loop Join
-         Join Filter: (t1.id = t3.id)
+         Join Filter: (t2.id = t3.id)
          ->  YB Batched Nested Loop Join
-               Join Filter: (t1.id = t4.id)
+               Join Filter: (t3.id = t4.id)
                ->  Seq Scan on t4
-               ->  Index Scan using t1_pkey on t1
+               ->  Index Scan using t3_pkey on t3
                      Index Cond: (id = ANY (ARRAY[t4.id, $1, $2, ..., $1023]))
-         ->  Index Scan using t3_pkey on t3
-               Index Cond: (id = ANY (ARRAY[t1.id, $1025, $1026, ..., $2047]))
-   ->  Index Scan using t2_pkey on t2
-         Index Cond: (id = ANY (ARRAY[t1.id, $2049, $2050, ..., $3071]))
+         ->  Index Scan using t2_pkey on t2
+               Index Cond: (id = ANY (ARRAY[t3.id, $1025, $1026, ..., $2047]))
+   ->  Index Scan using t1_pkey on t1
+         Index Cond: (id = ANY (ARRAY[t2.id, $2049, $2050, ..., $3071]))
 (13 rows)
 
 /*+Leading( )*/
@@ -819,18 +819,18 @@ Leading()
                                   QUERY PLAN                                   
 -------------------------------------------------------------------------------
  YB Batched Nested Loop Join
-   Join Filter: (t1.id = t2.id)
+   Join Filter: (t2.id = t1.id)
    ->  YB Batched Nested Loop Join
-         Join Filter: (t1.id = t3.id)
+         Join Filter: (t2.id = t3.id)
          ->  YB Batched Nested Loop Join
-               Join Filter: (t1.id = t4.id)
+               Join Filter: (t3.id = t4.id)
                ->  Seq Scan on t4
-               ->  Index Scan using t1_pkey on t1
+               ->  Index Scan using t3_pkey on t3
                      Index Cond: (id = ANY (ARRAY[t4.id, $1, $2, ..., $1023]))
-         ->  Index Scan using t3_pkey on t3
-               Index Cond: (id = ANY (ARRAY[t1.id, $1025, $1026, ..., $2047]))
-   ->  Index Scan using t2_pkey on t2
-         Index Cond: (id = ANY (ARRAY[t1.id, $2049, $2050, ..., $3071]))
+         ->  Index Scan using t2_pkey on t2
+               Index Cond: (id = ANY (ARRAY[t3.id, $1025, $1026, ..., $2047]))
+   ->  Index Scan using t1_pkey on t1
+         Index Cond: (id = ANY (ARRAY[t2.id, $2049, $2050, ..., $3071]))
 (13 rows)
 
 /*+Leading( t3 )*/
@@ -847,18 +847,18 @@ Leading(t3)
                                   QUERY PLAN                                   
 -------------------------------------------------------------------------------
  YB Batched Nested Loop Join
-   Join Filter: (t1.id = t2.id)
+   Join Filter: (t2.id = t1.id)
    ->  YB Batched Nested Loop Join
-         Join Filter: (t1.id = t3.id)
+         Join Filter: (t2.id = t3.id)
          ->  YB Batched Nested Loop Join
-               Join Filter: (t1.id = t4.id)
+               Join Filter: (t3.id = t4.id)
                ->  Seq Scan on t4
-               ->  Index Scan using t1_pkey on t1
+               ->  Index Scan using t3_pkey on t3
                      Index Cond: (id = ANY (ARRAY[t4.id, $1, $2, ..., $1023]))
-         ->  Index Scan using t3_pkey on t3
-               Index Cond: (id = ANY (ARRAY[t1.id, $1025, $1026, ..., $2047]))
-   ->  Index Scan using t2_pkey on t2
-         Index Cond: (id = ANY (ARRAY[t1.id, $2049, $2050, ..., $3071]))
+         ->  Index Scan using t2_pkey on t2
+               Index Cond: (id = ANY (ARRAY[t3.id, $1025, $1026, ..., $2047]))
+   ->  Index Scan using t1_pkey on t1
+         Index Cond: (id = ANY (ARRAY[t2.id, $2049, $2050, ..., $3071]))
 (13 rows)
 
 /*+Leading( t3 t4 )*/
@@ -873,18 +873,18 @@ error hint:
                                   QUERY PLAN                                   
 -------------------------------------------------------------------------------
  YB Batched Nested Loop Join
-   Join Filter: (t1.id = t2.id)
+   Join Filter: (t2.id = t1.id)
    ->  YB Batched Nested Loop Join
-         Join Filter: (t3.id = t1.id)
+         Join Filter: (t2.id = t3.id)
          ->  YB Batched Nested Loop Join
                Join Filter: (t3.id = t4.id)
                ->  Seq Scan on t4
                ->  Index Scan using t3_pkey on t3
                      Index Cond: (id = ANY (ARRAY[t4.id, $1, $2, ..., $1023]))
-         ->  Index Scan using t1_pkey on t1
+         ->  Index Scan using t2_pkey on t2
                Index Cond: (id = ANY (ARRAY[t3.id, $1025, $1026, ..., $2047]))
-   ->  Index Scan using t2_pkey on t2
-         Index Cond: (id = ANY (ARRAY[t1.id, $2049, $2050, ..., $3071]))
+   ->  Index Scan using t1_pkey on t1
+         Index Cond: (id = ANY (ARRAY[t2.id, $2049, $2050, ..., $3071]))
 (13 rows)
 
 /*+Leading(t3 t4 t1)*/
@@ -953,18 +953,18 @@ Leading(t3 t4 t1 t2 t1)
                                   QUERY PLAN                                   
 -------------------------------------------------------------------------------
  YB Batched Nested Loop Join
-   Join Filter: (t1.id = t2.id)
+   Join Filter: (t2.id = t1.id)
    ->  YB Batched Nested Loop Join
-         Join Filter: (t1.id = t3.id)
+         Join Filter: (t2.id = t3.id)
          ->  YB Batched Nested Loop Join
-               Join Filter: (t1.id = t4.id)
+               Join Filter: (t3.id = t4.id)
                ->  Seq Scan on t4
-               ->  Index Scan using t1_pkey on t1
+               ->  Index Scan using t3_pkey on t3
                      Index Cond: (id = ANY (ARRAY[t4.id, $1, $2, ..., $1023]))
-         ->  Index Scan using t3_pkey on t3
-               Index Cond: (id = ANY (ARRAY[t1.id, $1025, $1026, ..., $2047]))
-   ->  Index Scan using t2_pkey on t2
-         Index Cond: (id = ANY (ARRAY[t1.id, $2049, $2050, ..., $3071]))
+         ->  Index Scan using t2_pkey on t2
+               Index Cond: (id = ANY (ARRAY[t3.id, $1025, $1026, ..., $2047]))
+   ->  Index Scan using t1_pkey on t1
+         Index Cond: (id = ANY (ARRAY[t2.id, $2049, $2050, ..., $3071]))
 (13 rows)
 
 /*+Leading(t3 t4 t4)*/
@@ -981,25 +981,25 @@ Leading(t3 t4 t4)
                                   QUERY PLAN                                   
 -------------------------------------------------------------------------------
  YB Batched Nested Loop Join
-   Join Filter: (t1.id = t2.id)
+   Join Filter: (t2.id = t1.id)
    ->  YB Batched Nested Loop Join
-         Join Filter: (t1.id = t3.id)
+         Join Filter: (t2.id = t3.id)
          ->  YB Batched Nested Loop Join
-               Join Filter: (t1.id = t4.id)
+               Join Filter: (t3.id = t4.id)
                ->  Seq Scan on t4
-               ->  Index Scan using t1_pkey on t1
+               ->  Index Scan using t3_pkey on t3
                      Index Cond: (id = ANY (ARRAY[t4.id, $1, $2, ..., $1023]))
-         ->  Index Scan using t3_pkey on t3
-               Index Cond: (id = ANY (ARRAY[t1.id, $1025, $1026, ..., $2047]))
-   ->  Index Scan using t2_pkey on t2
-         Index Cond: (id = ANY (ARRAY[t1.id, $2049, $2050, ..., $3071]))
+         ->  Index Scan using t2_pkey on t2
+               Index Cond: (id = ANY (ARRAY[t3.id, $1025, $1026, ..., $2047]))
+   ->  Index Scan using t1_pkey on t1
+         Index Cond: (id = ANY (ARRAY[t2.id, $2049, $2050, ..., $3071]))
 (13 rows)
 
 EXPLAIN (COSTS false) SELECT * FROM t1, (VALUES(1,1),(2,2),(3,3)) AS t2(id,val) WHERE t1.id = t2.id;
                                    QUERY PLAN                                   
 --------------------------------------------------------------------------------
  YB Batched Nested Loop Join
-   Join Filter: (t1.id = "*VALUES*".column1)
+   Join Filter: ("*VALUES*".column1 = t1.id)
    ->  Values Scan on "*VALUES*"
    ->  Index Scan using t1_pkey on t1
          Index Cond: (id = ANY (ARRAY["*VALUES*".column1, $1, $2, ..., $1023]))
@@ -1623,8 +1623,6 @@ CREATE TABLE ischk_d1 PARTITION OF ischk FOR VALUES IN (0);
 CREATE TABLE ischk_d2 PARTITION OF ischk FOR VALUES IN (1);
 CREATE INDEX ischk_idx ON ischk USING gin (b);
 LOG:  substituting access method "ybgin" for "gin" in YugabyteDB
-LOG:  substituting access method "ybgin" for "gin" in YugabyteDB
-LOG:  substituting access method "ybgin" for "gin" in YugabyteDB
 /*+ IndexScan(ischk ischk_idx) */
 EXPLAIN (COSTS false) SELECT * FROM ischk WHERE b = 'x';
 LOG:  available indexes for IndexScan(ischk_d1): ischk_d1_b_idx
@@ -1636,15 +1634,15 @@ not used hint:
 duplication hint:
 error hint:
 
-                      QUERY PLAN                       
--------------------------------------------------------
- Gather
-   Workers Planned: 2
-   ->  Parallel Append
-         ->  Seq Scan on ischk_d1 ischk_1
-               Storage Filter: (b = '''x'''::tsvector)
-         ->  Seq Scan on ischk_d2 ischk_2
-               Storage Filter: (b = '''x'''::tsvector)
+                   QUERY PLAN                    
+-------------------------------------------------
+ Append
+   ->  Seq Scan on ischk_d1 ischk_1
+         Disabled: true
+         Storage Filter: (b = '''x'''::tsvector)
+   ->  Seq Scan on ischk_d2 ischk_2
+         Disabled: true
+         Storage Filter: (b = '''x'''::tsvector)
 (7 rows)
 
 DROP TABLE ischk;
@@ -1750,56 +1748,56 @@ SELECT max(t1_4.id) FROM t1 t1_4, t2 t2_4, t3 t3_4 WHERE t1_4.id = t2_4.id AND t
                                                         QUERY PLAN                                                         
 ---------------------------------------------------------------------------------------------------------------------------
  Nested Loop
-   InitPlan 1 (returns $2048)
+   InitPlan expr_1
      ->  Aggregate
            ->  YB Batched Nested Loop Join
-                 Join Filter: (t1_2.id = t2_2.id)
+                 Join Filter: (t2_2.id = t1_2.id)
                  ->  YB Batched Nested Loop Join
-                       Join Filter: (t1_2.id = t3_2.id)
+                       Join Filter: (t2_2.id = t3_2.id)
                        ->  Seq Scan on t3 t3_2
-                       ->  Index Scan using t1_pkey on t1 t1_2
+                       ->  Index Scan using t2_pkey on t2 t2_2
                              Index Cond: (id = ANY (ARRAY[t3_2.id, $1, $2, ..., $1023]))
-                 ->  Index Scan using t2_pkey on t2 t2_2
-                       Index Cond: (id = ANY (ARRAY[t1_2.id, $1025, $1026, ..., $2047]))
-   InitPlan 2 (returns $4097)
+                 ->  Index Scan using t1_pkey on t1 t1_2
+                       Index Cond: (id = ANY (ARRAY[t2_2.id, $1025, $1026, ..., $2047]))
+   InitPlan expr_2
      ->  Aggregate
            ->  YB Batched Nested Loop Join
-                 Join Filter: (t1_4.id = t2_4.id)
+                 Join Filter: (t2_4.id = t1_4.id)
                  ->  YB Batched Nested Loop Join
-                       Join Filter: (t1_4.id = t3_4.id)
+                       Join Filter: (t2_4.id = t3_4.id)
                        ->  Seq Scan on t3 t3_4
-                       ->  Index Scan using t1_pkey on t1 t1_4
+                       ->  Index Scan using t2_pkey on t2 t2_4
                              Index Cond: (id = ANY (ARRAY[t3_4.id, $2050, $2051, ..., $3072]))
-                 ->  Index Scan using t2_pkey on t2 t2_4
-                       Index Cond: (id = ANY (ARRAY[t1_4.id, $3074, $3075, ..., $4096]))
+                 ->  Index Scan using t1_pkey on t1 t1_4
+                       Index Cond: (id = ANY (ARRAY[t2_4.id, $3074, $3075, ..., $4096]))
    ->  Index Scan using t1_pkey on t1 t1_3
-         Index Cond: (id = $4097)
+         Index Cond: (id = (InitPlan expr_2).col1)
    ->  Nested Loop
          ->  Index Scan using t1_pkey on t1 t1_1
-               Index Cond: (id = $4097)
+               Index Cond: (id = (InitPlan expr_2).col1)
          ->  Nested Loop
                ->  Index Scan using t2_pkey on t2 t2_3
-                     Index Cond: (id = $4097)
+                     Index Cond: (id = (InitPlan expr_2).col1)
                ->  Nested Loop
                      ->  Index Scan using t2_pkey on t2 t2_1
-                           Index Cond: (id = $4097)
+                           Index Cond: (id = (InitPlan expr_2).col1)
                      ->  Nested Loop
                            ->  Index Scan using t3_pkey on t3 t3_3
-                                 Index Cond: (id = $4097)
+                                 Index Cond: (id = (InitPlan expr_2).col1)
                            ->  Nested Loop
                                  ->  Index Scan using t3_pkey on t3 t3_1
-                                       Index Cond: (id = $4097)
+                                       Index Cond: (id = (InitPlan expr_2).col1)
                                  ->  Aggregate
-                                       Filter: (max(t1_5.id) = $4097)
+                                       Filter: (max(t1_5.id) = (InitPlan expr_2).col1)
                                        ->  YB Batched Nested Loop Join
-                                             Join Filter: (t1_5.id = t2_5.id)
+                                             Join Filter: (t2_5.id = t1_5.id)
                                              ->  YB Batched Nested Loop Join
-                                                   Join Filter: (t1_5.id = t3_5.id)
+                                                   Join Filter: (t2_5.id = t3_5.id)
                                                    ->  Seq Scan on t3 t3_5
-                                                   ->  Index Scan using t1_pkey on t1 t1_5
+                                                   ->  Index Scan using t2_pkey on t2 t2_5
                                                          Index Cond: (id = ANY (ARRAY[t3_5.id, $4099, $4100, ..., $5121]))
-                                             ->  Index Scan using t2_pkey on t2 t2_5
-                                                   Index Cond: (id = ANY (ARRAY[t1_5.id, $5123, $5124, ..., $6145]))
+                                             ->  Index Scan using t1_pkey on t1 t1_5
+                                                   Index Cond: (id = ANY (ARRAY[t2_5.id, $5123, $5124, ..., $6145]))
 (51 rows)
 
 /*+HashJoin(t1_1 t3_1)MergeJoin(t1_3 t3_3)NestLoop(t1_2 t2_2)NestLoop(t1_4 t2_4)NestLoop(t1_5 t2_5)*/
@@ -1828,56 +1826,56 @@ error hint:
                                                         QUERY PLAN                                                         
 ---------------------------------------------------------------------------------------------------------------------------
  Nested Loop
-   InitPlan 1 (returns $2048)
+   InitPlan expr_1
      ->  Aggregate
            ->  YB Batched Nested Loop Join
-                 Join Filter: (t1_2.id = t2_2.id)
+                 Join Filter: (t2_2.id = t1_2.id)
                  ->  YB Batched Nested Loop Join
-                       Join Filter: (t1_2.id = t3_2.id)
+                       Join Filter: (t2_2.id = t3_2.id)
                        ->  Seq Scan on t3 t3_2
-                       ->  Index Scan using t1_pkey on t1 t1_2
+                       ->  Index Scan using t2_pkey on t2 t2_2
                              Index Cond: (id = ANY (ARRAY[t3_2.id, $1, $2, ..., $1023]))
-                 ->  Index Scan using t2_pkey on t2 t2_2
-                       Index Cond: (id = ANY (ARRAY[t1_2.id, $1025, $1026, ..., $2047]))
-   InitPlan 2 (returns $4097)
+                 ->  Index Scan using t1_pkey on t1 t1_2
+                       Index Cond: (id = ANY (ARRAY[t2_2.id, $1025, $1026, ..., $2047]))
+   InitPlan expr_2
      ->  Aggregate
            ->  YB Batched Nested Loop Join
-                 Join Filter: (t1_4.id = t2_4.id)
+                 Join Filter: (t2_4.id = t1_4.id)
                  ->  YB Batched Nested Loop Join
-                       Join Filter: (t1_4.id = t3_4.id)
+                       Join Filter: (t2_4.id = t3_4.id)
                        ->  Seq Scan on t3 t3_4
-                       ->  Index Scan using t1_pkey on t1 t1_4
+                       ->  Index Scan using t2_pkey on t2 t2_4
                              Index Cond: (id = ANY (ARRAY[t3_4.id, $2050, $2051, ..., $3072]))
-                 ->  Index Scan using t2_pkey on t2 t2_4
-                       Index Cond: (id = ANY (ARRAY[t1_4.id, $3074, $3075, ..., $4096]))
+                 ->  Index Scan using t1_pkey on t1 t1_4
+                       Index Cond: (id = ANY (ARRAY[t2_4.id, $3074, $3075, ..., $4096]))
    ->  Index Scan using t1_pkey on t1 t1_3
-         Index Cond: (id = $4097)
+         Index Cond: (id = (InitPlan expr_2).col1)
    ->  Nested Loop
          ->  Index Scan using t1_pkey on t1 t1_1
-               Index Cond: (id = $4097)
+               Index Cond: (id = (InitPlan expr_2).col1)
          ->  Nested Loop
                ->  Index Scan using t2_pkey on t2 t2_3
-                     Index Cond: (id = $4097)
+                     Index Cond: (id = (InitPlan expr_2).col1)
                ->  Nested Loop
                      ->  Index Scan using t2_pkey on t2 t2_1
-                           Index Cond: (id = $4097)
+                           Index Cond: (id = (InitPlan expr_2).col1)
                      ->  Nested Loop
                            ->  Index Scan using t3_pkey on t3 t3_3
-                                 Index Cond: (id = $4097)
+                                 Index Cond: (id = (InitPlan expr_2).col1)
                            ->  Nested Loop
                                  ->  Index Scan using t3_pkey on t3 t3_1
-                                       Index Cond: (id = $4097)
+                                       Index Cond: (id = (InitPlan expr_2).col1)
                                  ->  Aggregate
-                                       Filter: (max(t1_5.id) = $4097)
+                                       Filter: (max(t1_5.id) = (InitPlan expr_2).col1)
                                        ->  YB Batched Nested Loop Join
-                                             Join Filter: (t1_5.id = t2_5.id)
+                                             Join Filter: (t2_5.id = t1_5.id)
                                              ->  YB Batched Nested Loop Join
-                                                   Join Filter: (t1_5.id = t3_5.id)
+                                                   Join Filter: (t2_5.id = t3_5.id)
                                                    ->  Seq Scan on t3 t3_5
-                                                   ->  Index Scan using t1_pkey on t1 t1_5
+                                                   ->  Index Scan using t2_pkey on t2 t2_5
                                                          Index Cond: (id = ANY (ARRAY[t3_5.id, $4099, $4100, ..., $5121]))
-                                             ->  Index Scan using t2_pkey on t2 t2_5
-                                                   Index Cond: (id = ANY (ARRAY[t1_5.id, $5123, $5124, ..., $6145]))
+                                             ->  Index Scan using t1_pkey on t1 t1_5
+                                                   Index Cond: (id = ANY (ARRAY[t2_5.id, $5123, $5124, ..., $6145]))
 (51 rows)
 
 /*+HashJoin(t1_1 t3_1)MergeJoin(t1_3 t3_3)NestLoop(t1_2 t2_2)NestLoop(t1_4 t2_4)NestLoop(t1_5 t2_5)Leading(a t1_1 t1_2 t1_4 t1_5)*/
@@ -1907,56 +1905,56 @@ error hint:
                                                         QUERY PLAN                                                         
 ---------------------------------------------------------------------------------------------------------------------------
  Nested Loop
-   InitPlan 1 (returns $2048)
+   InitPlan expr_1
      ->  Aggregate
            ->  YB Batched Nested Loop Join
-                 Join Filter: (t1_2.id = t2_2.id)
+                 Join Filter: (t2_2.id = t1_2.id)
                  ->  YB Batched Nested Loop Join
-                       Join Filter: (t1_2.id = t3_2.id)
+                       Join Filter: (t2_2.id = t3_2.id)
                        ->  Seq Scan on t3 t3_2
-                       ->  Index Scan using t1_pkey on t1 t1_2
+                       ->  Index Scan using t2_pkey on t2 t2_2
                              Index Cond: (id = ANY (ARRAY[t3_2.id, $1, $2, ..., $1023]))
-                 ->  Index Scan using t2_pkey on t2 t2_2
-                       Index Cond: (id = ANY (ARRAY[t1_2.id, $1025, $1026, ..., $2047]))
-   InitPlan 2 (returns $4097)
+                 ->  Index Scan using t1_pkey on t1 t1_2
+                       Index Cond: (id = ANY (ARRAY[t2_2.id, $1025, $1026, ..., $2047]))
+   InitPlan expr_2
      ->  Aggregate
            ->  YB Batched Nested Loop Join
-                 Join Filter: (t1_4.id = t2_4.id)
+                 Join Filter: (t2_4.id = t1_4.id)
                  ->  YB Batched Nested Loop Join
-                       Join Filter: (t1_4.id = t3_4.id)
+                       Join Filter: (t2_4.id = t3_4.id)
                        ->  Seq Scan on t3 t3_4
-                       ->  Index Scan using t1_pkey on t1 t1_4
+                       ->  Index Scan using t2_pkey on t2 t2_4
                              Index Cond: (id = ANY (ARRAY[t3_4.id, $2050, $2051, ..., $3072]))
-                 ->  Index Scan using t2_pkey on t2 t2_4
-                       Index Cond: (id = ANY (ARRAY[t1_4.id, $3074, $3075, ..., $4096]))
+                 ->  Index Scan using t1_pkey on t1 t1_4
+                       Index Cond: (id = ANY (ARRAY[t2_4.id, $3074, $3075, ..., $4096]))
    ->  Index Scan using t1_pkey on t1 t1_3
-         Index Cond: (id = $4097)
+         Index Cond: (id = (InitPlan expr_2).col1)
    ->  Nested Loop
          ->  Index Scan using t1_pkey on t1 t1_1
-               Index Cond: (id = $4097)
+               Index Cond: (id = (InitPlan expr_2).col1)
          ->  Nested Loop
                ->  Index Scan using t2_pkey on t2 t2_3
-                     Index Cond: (id = $4097)
+                     Index Cond: (id = (InitPlan expr_2).col1)
                ->  Nested Loop
                      ->  Index Scan using t2_pkey on t2 t2_1
-                           Index Cond: (id = $4097)
+                           Index Cond: (id = (InitPlan expr_2).col1)
                      ->  Nested Loop
                            ->  Index Scan using t3_pkey on t3 t3_3
-                                 Index Cond: (id = $4097)
+                                 Index Cond: (id = (InitPlan expr_2).col1)
                            ->  Nested Loop
                                  ->  Index Scan using t3_pkey on t3 t3_1
-                                       Index Cond: (id = $4097)
+                                       Index Cond: (id = (InitPlan expr_2).col1)
                                  ->  Aggregate
-                                       Filter: (max(t1_5.id) = $4097)
+                                       Filter: (max(t1_5.id) = (InitPlan expr_2).col1)
                                        ->  YB Batched Nested Loop Join
-                                             Join Filter: (t1_5.id = t2_5.id)
+                                             Join Filter: (t2_5.id = t1_5.id)
                                              ->  YB Batched Nested Loop Join
-                                                   Join Filter: (t1_5.id = t3_5.id)
+                                                   Join Filter: (t2_5.id = t3_5.id)
                                                    ->  Seq Scan on t3 t3_5
-                                                   ->  Index Scan using t1_pkey on t1 t1_5
+                                                   ->  Index Scan using t2_pkey on t2 t2_5
                                                          Index Cond: (id = ANY (ARRAY[t3_5.id, $4099, $4100, ..., $5121]))
-                                             ->  Index Scan using t2_pkey on t2 t2_5
-                                                   Index Cond: (id = ANY (ARRAY[t1_5.id, $5123, $5124, ..., $6145]))
+                                             ->  Index Scan using t1_pkey on t1 t1_5
+                                                   Index Cond: (id = ANY (ARRAY[t2_5.id, $5123, $5124, ..., $6145]))
 (51 rows)
 
 /*+HashJoin(t1_1 t3_1)MergeJoin(t1_3 t3_3)NestLoop(t1_2 t2_2)NestLoop(t1_4 t2_4)NestLoop(t1_5 t2_5)Leading(a t3_2 t3_5 t2_2 c1_1 t3_4 t3_3 t2_3 t2_4 t1_3 t2_5 t1_2 t3_1 t1_4 t2_1 t1_5 t1_1)*/
@@ -1986,56 +1984,56 @@ error hint:
                                                         QUERY PLAN                                                         
 ---------------------------------------------------------------------------------------------------------------------------
  Nested Loop
-   InitPlan 1 (returns $2048)
+   InitPlan expr_1
      ->  Aggregate
            ->  YB Batched Nested Loop Join
-                 Join Filter: (t1_2.id = t2_2.id)
+                 Join Filter: (t2_2.id = t1_2.id)
                  ->  YB Batched Nested Loop Join
-                       Join Filter: (t1_2.id = t3_2.id)
+                       Join Filter: (t2_2.id = t3_2.id)
                        ->  Seq Scan on t3 t3_2
-                       ->  Index Scan using t1_pkey on t1 t1_2
+                       ->  Index Scan using t2_pkey on t2 t2_2
                              Index Cond: (id = ANY (ARRAY[t3_2.id, $1, $2, ..., $1023]))
-                 ->  Index Scan using t2_pkey on t2 t2_2
-                       Index Cond: (id = ANY (ARRAY[t1_2.id, $1025, $1026, ..., $2047]))
-   InitPlan 2 (returns $4097)
+                 ->  Index Scan using t1_pkey on t1 t1_2
+                       Index Cond: (id = ANY (ARRAY[t2_2.id, $1025, $1026, ..., $2047]))
+   InitPlan expr_2
      ->  Aggregate
            ->  YB Batched Nested Loop Join
-                 Join Filter: (t1_4.id = t2_4.id)
+                 Join Filter: (t2_4.id = t1_4.id)
                  ->  YB Batched Nested Loop Join
-                       Join Filter: (t1_4.id = t3_4.id)
+                       Join Filter: (t2_4.id = t3_4.id)
                        ->  Seq Scan on t3 t3_4
-                       ->  Index Scan using t1_pkey on t1 t1_4
+                       ->  Index Scan using t2_pkey on t2 t2_4
                              Index Cond: (id = ANY (ARRAY[t3_4.id, $2050, $2051, ..., $3072]))
-                 ->  Index Scan using t2_pkey on t2 t2_4
-                       Index Cond: (id = ANY (ARRAY[t1_4.id, $3074, $3075, ..., $4096]))
+                 ->  Index Scan using t1_pkey on t1 t1_4
+                       Index Cond: (id = ANY (ARRAY[t2_4.id, $3074, $3075, ..., $4096]))
    ->  Index Scan using t1_pkey on t1 t1_3
-         Index Cond: (id = $4097)
+         Index Cond: (id = (InitPlan expr_2).col1)
    ->  Nested Loop
          ->  Index Scan using t1_pkey on t1 t1_1
-               Index Cond: (id = $4097)
+               Index Cond: (id = (InitPlan expr_2).col1)
          ->  Nested Loop
                ->  Index Scan using t2_pkey on t2 t2_3
-                     Index Cond: (id = $4097)
+                     Index Cond: (id = (InitPlan expr_2).col1)
                ->  Nested Loop
                      ->  Index Scan using t2_pkey on t2 t2_1
-                           Index Cond: (id = $4097)
+                           Index Cond: (id = (InitPlan expr_2).col1)
                      ->  Nested Loop
                            ->  Index Scan using t3_pkey on t3 t3_3
-                                 Index Cond: (id = $4097)
+                                 Index Cond: (id = (InitPlan expr_2).col1)
                            ->  Nested Loop
                                  ->  Index Scan using t3_pkey on t3 t3_1
-                                       Index Cond: (id = $4097)
+                                       Index Cond: (id = (InitPlan expr_2).col1)
                                  ->  Aggregate
-                                       Filter: (max(t1_5.id) = $4097)
+                                       Filter: (max(t1_5.id) = (InitPlan expr_2).col1)
                                        ->  YB Batched Nested Loop Join
-                                             Join Filter: (t1_5.id = t2_5.id)
+                                             Join Filter: (t2_5.id = t1_5.id)
                                              ->  YB Batched Nested Loop Join
-                                                   Join Filter: (t1_5.id = t3_5.id)
+                                                   Join Filter: (t2_5.id = t3_5.id)
                                                    ->  Seq Scan on t3 t3_5
-                                                   ->  Index Scan using t1_pkey on t1 t1_5
+                                                   ->  Index Scan using t2_pkey on t2 t2_5
                                                          Index Cond: (id = ANY (ARRAY[t3_5.id, $4099, $4100, ..., $5121]))
-                                             ->  Index Scan using t2_pkey on t2 t2_5
-                                                   Index Cond: (id = ANY (ARRAY[t1_5.id, $5123, $5124, ..., $6145]))
+                                             ->  Index Scan using t1_pkey on t1 t1_5
+                                                   Index Cond: (id = ANY (ARRAY[t2_5.id, $5123, $5124, ..., $6145]))
 (51 rows)
 
 /*+HashJoin(t1_1 t3_1)MergeJoin(t1_3 t3_3)NestLoop(t1_2 t2_2)NestLoop(t1_4 t2_4)NestLoop(t1_5 t2_5)Leading(t3_5 t2_5 t1_5)Leading(t3_2 t2_2 t1_2)Leading(t3_4 t2_4 t1_4)Leading(c1_1 t3_3 t2_3 t1_3 t3_1 t2_1 t1_1)*/
@@ -2135,56 +2133,56 @@ SELECT max(t1_4.id) FROM t1 t1_4, t2 t2_4, t3 t3_4 WHERE t1_4.id = t2_4.id AND t
                                                   QUERY PLAN                                                   
 ---------------------------------------------------------------------------------------------------------------
  Nested Loop
-   InitPlan 1 (returns $2048)
+   InitPlan expr_1
      ->  Aggregate
            ->  YB Batched Nested Loop Join
-                 Join Filter: (t1_2.id = t2_2.id)
+                 Join Filter: (t2_2.id = t1_2.id)
                  ->  YB Batched Nested Loop Join
-                       Join Filter: (t1_2.id = t3_2.id)
+                       Join Filter: (t2_2.id = t3_2.id)
                        ->  Seq Scan on t3 t3_2
-                       ->  Index Scan using t1_pkey on t1 t1_2
+                       ->  Index Scan using t2_pkey on t2 t2_2
                              Index Cond: (id = ANY (ARRAY[t3_2.id, $1, $2, ..., $1023]))
-                 ->  Index Scan using t2_pkey on t2 t2_2
-                       Index Cond: (id = ANY (ARRAY[t1_2.id, $1025, $1026, ..., $2047]))
-   InitPlan 2 (returns $4097)
+                 ->  Index Scan using t1_pkey on t1 t1_2
+                       Index Cond: (id = ANY (ARRAY[t2_2.id, $1025, $1026, ..., $2047]))
+   InitPlan expr_2
      ->  Aggregate
            ->  YB Batched Nested Loop Join
-                 Join Filter: (t1_4.id = t2_4.id)
+                 Join Filter: (t2_4.id = t1_4.id)
                  ->  YB Batched Nested Loop Join
-                       Join Filter: (t1_4.id = t3_4.id)
+                       Join Filter: (t2_4.id = t3_4.id)
                        ->  Seq Scan on t3 t3_4
-                       ->  Index Scan using t1_pkey on t1 t1_4
+                       ->  Index Scan using t2_pkey on t2 t2_4
                              Index Cond: (id = ANY (ARRAY[t3_4.id, $2050, $2051, ..., $3072]))
-                 ->  Index Scan using t2_pkey on t2 t2_4
-                       Index Cond: (id = ANY (ARRAY[t1_4.id, $3074, $3075, ..., $4096]))
+                 ->  Index Scan using t1_pkey on t1 t1_4
+                       Index Cond: (id = ANY (ARRAY[t2_4.id, $3074, $3075, ..., $4096]))
    ->  Index Scan using t1_pkey on t1 t1_1
-         Index Cond: (id = $4097)
+         Index Cond: (id = (InitPlan expr_2).col1)
    ->  Nested Loop
          ->  Index Scan using t2_pkey on t2 t2_1
-               Index Cond: (id = $4097)
+               Index Cond: (id = (InitPlan expr_2).col1)
          ->  Nested Loop
                ->  Index Scan using t3_pkey on t3 t3_1
-                     Index Cond: (id = $4097)
+                     Index Cond: (id = (InitPlan expr_2).col1)
                ->  Nested Loop
                      ->  Aggregate
-                           Filter: (max(t1_5.id) = $4097)
+                           Filter: (max(t1_5.id) = (InitPlan expr_2).col1)
                            ->  YB Batched Nested Loop Join
-                                 Join Filter: (t1_5.id = t2_5.id)
+                                 Join Filter: (t2_5.id = t1_5.id)
                                  ->  YB Batched Nested Loop Join
-                                       Join Filter: (t1_5.id = t3_5.id)
+                                       Join Filter: (t2_5.id = t3_5.id)
                                        ->  Seq Scan on t3 t3_5
-                                       ->  Index Scan using t1_pkey on t1 t1_5
+                                       ->  Index Scan using t2_pkey on t2 t2_5
                                              Index Cond: (id = ANY (ARRAY[t3_5.id, $4099, $4100, ..., $5121]))
-                                 ->  Index Scan using t2_pkey on t2 t2_5
-                                       Index Cond: (id = ANY (ARRAY[t1_5.id, $5123, $5124, ..., $6145]))
+                                 ->  Index Scan using t1_pkey on t1 t1_5
+                                       Index Cond: (id = ANY (ARRAY[t2_5.id, $5123, $5124, ..., $6145]))
                      ->  Nested Loop
                            ->  Index Scan using t1_pkey on t1 t1_3
-                                 Index Cond: (id = $4097)
+                                 Index Cond: (id = (InitPlan expr_2).col1)
                            ->  Nested Loop
                                  ->  Index Scan using t2_pkey on t2 t2_3
-                                       Index Cond: (id = $4097)
+                                       Index Cond: (id = (InitPlan expr_2).col1)
                                  ->  Index Scan using t3_pkey on t3 t3_3
-                                       Index Cond: (id = $4097)
+                                       Index Cond: (id = (InitPlan expr_2).col1)
 (51 rows)
 
 /*+HashJoin(t1_1 t3_1)MergeJoin(t1_3 t3_3)NestLoop(t1_2 t2_2)NestLoop(t1_4 t2_4)NestLoop(t1_5 t2_5)*/
@@ -2213,56 +2211,56 @@ error hint:
                                                   QUERY PLAN                                                   
 ---------------------------------------------------------------------------------------------------------------
  Nested Loop
-   InitPlan 1 (returns $2048)
+   InitPlan expr_1
      ->  Aggregate
            ->  YB Batched Nested Loop Join
-                 Join Filter: (t1_2.id = t2_2.id)
+                 Join Filter: (t2_2.id = t1_2.id)
                  ->  YB Batched Nested Loop Join
-                       Join Filter: (t1_2.id = t3_2.id)
+                       Join Filter: (t2_2.id = t3_2.id)
                        ->  Seq Scan on t3 t3_2
-                       ->  Index Scan using t1_pkey on t1 t1_2
+                       ->  Index Scan using t2_pkey on t2 t2_2
                              Index Cond: (id = ANY (ARRAY[t3_2.id, $1, $2, ..., $1023]))
-                 ->  Index Scan using t2_pkey on t2 t2_2
-                       Index Cond: (id = ANY (ARRAY[t1_2.id, $1025, $1026, ..., $2047]))
-   InitPlan 2 (returns $4097)
+                 ->  Index Scan using t1_pkey on t1 t1_2
+                       Index Cond: (id = ANY (ARRAY[t2_2.id, $1025, $1026, ..., $2047]))
+   InitPlan expr_2
      ->  Aggregate
            ->  YB Batched Nested Loop Join
-                 Join Filter: (t1_4.id = t2_4.id)
+                 Join Filter: (t2_4.id = t1_4.id)
                  ->  YB Batched Nested Loop Join
-                       Join Filter: (t1_4.id = t3_4.id)
+                       Join Filter: (t2_4.id = t3_4.id)
                        ->  Seq Scan on t3 t3_4
-                       ->  Index Scan using t1_pkey on t1 t1_4
+                       ->  Index Scan using t2_pkey on t2 t2_4
                              Index Cond: (id = ANY (ARRAY[t3_4.id, $2050, $2051, ..., $3072]))
-                 ->  Index Scan using t2_pkey on t2 t2_4
-                       Index Cond: (id = ANY (ARRAY[t1_4.id, $3074, $3075, ..., $4096]))
+                 ->  Index Scan using t1_pkey on t1 t1_4
+                       Index Cond: (id = ANY (ARRAY[t2_4.id, $3074, $3075, ..., $4096]))
    ->  Index Scan using t1_pkey on t1 t1_1
-         Index Cond: (id = $4097)
+         Index Cond: (id = (InitPlan expr_2).col1)
    ->  Nested Loop
          ->  Index Scan using t2_pkey on t2 t2_1
-               Index Cond: (id = $4097)
+               Index Cond: (id = (InitPlan expr_2).col1)
          ->  Nested Loop
                ->  Index Scan using t3_pkey on t3 t3_1
-                     Index Cond: (id = $4097)
+                     Index Cond: (id = (InitPlan expr_2).col1)
                ->  Nested Loop
                      ->  Aggregate
-                           Filter: (max(t1_5.id) = $4097)
+                           Filter: (max(t1_5.id) = (InitPlan expr_2).col1)
                            ->  YB Batched Nested Loop Join
-                                 Join Filter: (t1_5.id = t2_5.id)
+                                 Join Filter: (t2_5.id = t1_5.id)
                                  ->  YB Batched Nested Loop Join
-                                       Join Filter: (t1_5.id = t3_5.id)
+                                       Join Filter: (t2_5.id = t3_5.id)
                                        ->  Seq Scan on t3 t3_5
-                                       ->  Index Scan using t1_pkey on t1 t1_5
+                                       ->  Index Scan using t2_pkey on t2 t2_5
                                              Index Cond: (id = ANY (ARRAY[t3_5.id, $4099, $4100, ..., $5121]))
-                                 ->  Index Scan using t2_pkey on t2 t2_5
-                                       Index Cond: (id = ANY (ARRAY[t1_5.id, $5123, $5124, ..., $6145]))
+                                 ->  Index Scan using t1_pkey on t1 t1_5
+                                       Index Cond: (id = ANY (ARRAY[t2_5.id, $5123, $5124, ..., $6145]))
                      ->  Nested Loop
                            ->  Index Scan using t1_pkey on t1 t1_3
-                                 Index Cond: (id = $4097)
+                                 Index Cond: (id = (InitPlan expr_2).col1)
                            ->  Nested Loop
                                  ->  Index Scan using t2_pkey on t2 t2_3
-                                       Index Cond: (id = $4097)
+                                       Index Cond: (id = (InitPlan expr_2).col1)
                                  ->  Index Scan using t3_pkey on t3 t3_3
-                                       Index Cond: (id = $4097)
+                                       Index Cond: (id = (InitPlan expr_2).col1)
 (51 rows)
 
 /*+HashJoin(t1_1 t3_1)MergeJoin(t1_3 t3_3)NestLoop(t1_2 t2_2)NestLoop(t1_4 t2_4)NestLoop(t1_5 t2_5)Leading(a t1_1 t1_2 t1_4 t1_5)*/
@@ -2292,56 +2290,56 @@ error hint:
                                                   QUERY PLAN                                                   
 ---------------------------------------------------------------------------------------------------------------
  Nested Loop
-   InitPlan 1 (returns $2048)
+   InitPlan expr_1
      ->  Aggregate
            ->  YB Batched Nested Loop Join
-                 Join Filter: (t1_2.id = t2_2.id)
+                 Join Filter: (t2_2.id = t1_2.id)
                  ->  YB Batched Nested Loop Join
-                       Join Filter: (t1_2.id = t3_2.id)
+                       Join Filter: (t2_2.id = t3_2.id)
                        ->  Seq Scan on t3 t3_2
-                       ->  Index Scan using t1_pkey on t1 t1_2
+                       ->  Index Scan using t2_pkey on t2 t2_2
                              Index Cond: (id = ANY (ARRAY[t3_2.id, $1, $2, ..., $1023]))
-                 ->  Index Scan using t2_pkey on t2 t2_2
-                       Index Cond: (id = ANY (ARRAY[t1_2.id, $1025, $1026, ..., $2047]))
-   InitPlan 2 (returns $4097)
+                 ->  Index Scan using t1_pkey on t1 t1_2
+                       Index Cond: (id = ANY (ARRAY[t2_2.id, $1025, $1026, ..., $2047]))
+   InitPlan expr_2
      ->  Aggregate
            ->  YB Batched Nested Loop Join
-                 Join Filter: (t1_4.id = t2_4.id)
+                 Join Filter: (t2_4.id = t1_4.id)
                  ->  YB Batched Nested Loop Join
-                       Join Filter: (t1_4.id = t3_4.id)
+                       Join Filter: (t2_4.id = t3_4.id)
                        ->  Seq Scan on t3 t3_4
-                       ->  Index Scan using t1_pkey on t1 t1_4
+                       ->  Index Scan using t2_pkey on t2 t2_4
                              Index Cond: (id = ANY (ARRAY[t3_4.id, $2050, $2051, ..., $3072]))
-                 ->  Index Scan using t2_pkey on t2 t2_4
-                       Index Cond: (id = ANY (ARRAY[t1_4.id, $3074, $3075, ..., $4096]))
+                 ->  Index Scan using t1_pkey on t1 t1_4
+                       Index Cond: (id = ANY (ARRAY[t2_4.id, $3074, $3075, ..., $4096]))
    ->  Index Scan using t1_pkey on t1 t1_1
-         Index Cond: (id = $4097)
+         Index Cond: (id = (InitPlan expr_2).col1)
    ->  Nested Loop
          ->  Index Scan using t2_pkey on t2 t2_1
-               Index Cond: (id = $4097)
+               Index Cond: (id = (InitPlan expr_2).col1)
          ->  Nested Loop
                ->  Index Scan using t3_pkey on t3 t3_1
-                     Index Cond: (id = $4097)
+                     Index Cond: (id = (InitPlan expr_2).col1)
                ->  Nested Loop
                      ->  Aggregate
-                           Filter: (max(t1_5.id) = $4097)
+                           Filter: (max(t1_5.id) = (InitPlan expr_2).col1)
                            ->  YB Batched Nested Loop Join
-                                 Join Filter: (t1_5.id = t2_5.id)
+                                 Join Filter: (t2_5.id = t1_5.id)
                                  ->  YB Batched Nested Loop Join
-                                       Join Filter: (t1_5.id = t3_5.id)
+                                       Join Filter: (t2_5.id = t3_5.id)
                                        ->  Seq Scan on t3 t3_5
-                                       ->  Index Scan using t1_pkey on t1 t1_5
+                                       ->  Index Scan using t2_pkey on t2 t2_5
                                              Index Cond: (id = ANY (ARRAY[t3_5.id, $4099, $4100, ..., $5121]))
-                                 ->  Index Scan using t2_pkey on t2 t2_5
-                                       Index Cond: (id = ANY (ARRAY[t1_5.id, $5123, $5124, ..., $6145]))
+                                 ->  Index Scan using t1_pkey on t1 t1_5
+                                       Index Cond: (id = ANY (ARRAY[t2_5.id, $5123, $5124, ..., $6145]))
                      ->  Nested Loop
                            ->  Index Scan using t1_pkey on t1 t1_3
-                                 Index Cond: (id = $4097)
+                                 Index Cond: (id = (InitPlan expr_2).col1)
                            ->  Nested Loop
                                  ->  Index Scan using t2_pkey on t2 t2_3
-                                       Index Cond: (id = $4097)
+                                       Index Cond: (id = (InitPlan expr_2).col1)
                                  ->  Index Scan using t3_pkey on t3 t3_3
-                                       Index Cond: (id = $4097)
+                                       Index Cond: (id = (InitPlan expr_2).col1)
 (51 rows)
 
 /*+HashJoin(t1_1 t3_1)MergeJoin(t1_3 t3_3)NestLoop(t1_2 t2_2)NestLoop(t1_4 t2_4)NestLoop(t1_5 t2_5)Leading(a t3_2 t3_5 t2_2 c1_1 t3_4 t3_3 t2_3 t2_4 t1_3 t2_5 t1_2 t3_1 t1_4 t2_1 t1_5 t1_1)*/
@@ -2371,56 +2369,56 @@ error hint:
                                                   QUERY PLAN                                                   
 ---------------------------------------------------------------------------------------------------------------
  Nested Loop
-   InitPlan 1 (returns $2048)
+   InitPlan expr_1
      ->  Aggregate
            ->  YB Batched Nested Loop Join
-                 Join Filter: (t1_2.id = t2_2.id)
+                 Join Filter: (t2_2.id = t1_2.id)
                  ->  YB Batched Nested Loop Join
-                       Join Filter: (t1_2.id = t3_2.id)
+                       Join Filter: (t2_2.id = t3_2.id)
                        ->  Seq Scan on t3 t3_2
-                       ->  Index Scan using t1_pkey on t1 t1_2
+                       ->  Index Scan using t2_pkey on t2 t2_2
                              Index Cond: (id = ANY (ARRAY[t3_2.id, $1, $2, ..., $1023]))
-                 ->  Index Scan using t2_pkey on t2 t2_2
-                       Index Cond: (id = ANY (ARRAY[t1_2.id, $1025, $1026, ..., $2047]))
-   InitPlan 2 (returns $4097)
+                 ->  Index Scan using t1_pkey on t1 t1_2
+                       Index Cond: (id = ANY (ARRAY[t2_2.id, $1025, $1026, ..., $2047]))
+   InitPlan expr_2
      ->  Aggregate
            ->  YB Batched Nested Loop Join
-                 Join Filter: (t1_4.id = t2_4.id)
+                 Join Filter: (t2_4.id = t1_4.id)
                  ->  YB Batched Nested Loop Join
-                       Join Filter: (t1_4.id = t3_4.id)
+                       Join Filter: (t2_4.id = t3_4.id)
                        ->  Seq Scan on t3 t3_4
-                       ->  Index Scan using t1_pkey on t1 t1_4
+                       ->  Index Scan using t2_pkey on t2 t2_4
                              Index Cond: (id = ANY (ARRAY[t3_4.id, $2050, $2051, ..., $3072]))
-                 ->  Index Scan using t2_pkey on t2 t2_4
-                       Index Cond: (id = ANY (ARRAY[t1_4.id, $3074, $3075, ..., $4096]))
+                 ->  Index Scan using t1_pkey on t1 t1_4
+                       Index Cond: (id = ANY (ARRAY[t2_4.id, $3074, $3075, ..., $4096]))
    ->  Index Scan using t1_pkey on t1 t1_1
-         Index Cond: (id = $4097)
+         Index Cond: (id = (InitPlan expr_2).col1)
    ->  Nested Loop
          ->  Index Scan using t2_pkey on t2 t2_1
-               Index Cond: (id = $4097)
+               Index Cond: (id = (InitPlan expr_2).col1)
          ->  Nested Loop
                ->  Index Scan using t3_pkey on t3 t3_1
-                     Index Cond: (id = $4097)
+                     Index Cond: (id = (InitPlan expr_2).col1)
                ->  Nested Loop
                      ->  Aggregate
-                           Filter: (max(t1_5.id) = $4097)
+                           Filter: (max(t1_5.id) = (InitPlan expr_2).col1)
                            ->  YB Batched Nested Loop Join
-                                 Join Filter: (t1_5.id = t2_5.id)
+                                 Join Filter: (t2_5.id = t1_5.id)
                                  ->  YB Batched Nested Loop Join
-                                       Join Filter: (t1_5.id = t3_5.id)
+                                       Join Filter: (t2_5.id = t3_5.id)
                                        ->  Seq Scan on t3 t3_5
-                                       ->  Index Scan using t1_pkey on t1 t1_5
+                                       ->  Index Scan using t2_pkey on t2 t2_5
                                              Index Cond: (id = ANY (ARRAY[t3_5.id, $4099, $4100, ..., $5121]))
-                                 ->  Index Scan using t2_pkey on t2 t2_5
-                                       Index Cond: (id = ANY (ARRAY[t1_5.id, $5123, $5124, ..., $6145]))
+                                 ->  Index Scan using t1_pkey on t1 t1_5
+                                       Index Cond: (id = ANY (ARRAY[t2_5.id, $5123, $5124, ..., $6145]))
                      ->  Nested Loop
                            ->  Index Scan using t1_pkey on t1 t1_3
-                                 Index Cond: (id = $4097)
+                                 Index Cond: (id = (InitPlan expr_2).col1)
                            ->  Nested Loop
                                  ->  Index Scan using t2_pkey on t2 t2_3
-                                       Index Cond: (id = $4097)
+                                       Index Cond: (id = (InitPlan expr_2).col1)
                                  ->  Index Scan using t3_pkey on t3 t3_3
-                                       Index Cond: (id = $4097)
+                                       Index Cond: (id = (InitPlan expr_2).col1)
 (51 rows)
 
 /*+HashJoin(t1_1 t3_1)MergeJoin(t1_3 t3_3)NestLoop(t1_2 t2_2)NestLoop(t1_4 t2_4)NestLoop(t1_5 t2_5)Leading(t3_5 t2_5 t1_5)Leading(t3_2 t2_2 t1_2)Leading(t3_4 t2_4 t1_4)Leading(c1_1 t3_3 t2_3 t1_3 t3_1 t2_1 t1_1)*/
@@ -2568,17 +2566,17 @@ Leading(t1 t2 t1)
 
 -- identifier length test
 EXPLAIN (COSTS false) SELECT * FROM t1 "123456789012345678901234567890123456789012345678901234567890123" JOIN t2 ON ("123456789012345678901234567890123456789012345678901234567890123".id = t2.id) JOIN t3 ON (t2.id = t3.id);
-                                                               QUERY PLAN                                                               
-----------------------------------------------------------------------------------------------------------------------------------------
+                                               QUERY PLAN                                               
+--------------------------------------------------------------------------------------------------------
  YB Batched Nested Loop Join
-   Join Filter: ("123456789012345678901234567890123456789012345678901234567890123".id = t2.id)
+   Join Filter: (t2.id = "123456789012345678901234567890123456789012345678901234567890123".id)
    ->  YB Batched Nested Loop Join
-         Join Filter: ("123456789012345678901234567890123456789012345678901234567890123".id = t3.id)
+         Join Filter: (t2.id = t3.id)
          ->  Seq Scan on t3
-         ->  Index Scan using t1_pkey on t1 "123456789012345678901234567890123456789012345678901234567890123"
+         ->  Index Scan using t2_pkey on t2
                Index Cond: (id = ANY (ARRAY[t3.id, $1, $2, ..., $1023]))
-   ->  Index Scan using t2_pkey on t2
-         Index Cond: (id = ANY (ARRAY["123456789012345678901234567890123456789012345678901234567890123".id, $1025, $1026, ..., $2047]))
+   ->  Index Scan using t1_pkey on t1 "123456789012345678901234567890123456789012345678901234567890123"
+         Index Cond: (id = ANY (ARRAY[t2.id, $1025, $1026, ..., $2047]))
 (9 rows)
 
 /*+

@@ -310,19 +310,25 @@ $q$);
          Disabled: true
  -- unbatched
  Nested Loop
+   Join Filter: (t2a.b = (t1b.b + t1a.b))
+   ->  Nested Loop
+         ->  Nested Loop
+               ->  Index Scan using t2_pkey on t2 t2a
+               ->  Memoize
+                     Cache Key: t2a.b
+                     Cache Mode: logical
+                     ->  Index Scan using t2_pkey on t2 t2b
+                           Index Cond: ((a = t2a.b) AND (b <= 3))
+         ->  Memoize
+               Cache Key: t2a.a
+               Cache Mode: logical
+               ->  Index Scan using t1_pkey on t1 t1a
+                     Index Cond: (a = t2a.a)
    ->  Seq Scan on t1 t1b
          Disabled: true
-   ->  Nested Loop
-         ->  Index Scan using t1_pkey on t1 t1a
-         ->  Nested Loop
-               Join Filter: ((t1b.b + t1a.b) = t2a.b)
-               ->  Index Scan using t2_pkey on t2 t2b
-                     Index Cond: ((a = (t1b.b + t1a.b)) AND (b <= 3))
-               ->  Index Scan using t2_pkey on t2 t2a
-                     Index Cond: ((a = t1a.a) AND (b = t2b.a))
  rows: parallel=1152 serial=1152 unbatched=1152
  parallel vs unbatched: same rows
  serial vs unbatched: same rows
-(44 rows)
+(55 rows)
 
 reset join_collapse_limit;
