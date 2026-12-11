@@ -41,7 +41,7 @@ YugabyteDB also provides tablet-level parallelism independently of PostgreSQL pa
 
 Enable the [cost-based optimizer](../../../../best-practices-operations/ysql-yb-enable-cbo/) and [parallel query](../../../../additional-features/parallel-query/).
 
-The parameter must match the sharding of the index being scanned. For this pattern that index is usually [range-sharded](../../../../architecture/docdb-sharding/sharding/#range-sharding), so set `yb_enable_parallel_scan_range_sharded`.
+The parameter must match the sharding of the index being scanned. For this pattern, that index is usually [range-sharded](../../../../architecture/docdb-sharding/sharding/#range-sharding), so set `yb_enable_parallel_scan_range_sharded`.
 
 - Colocated indexes: `yb_enable_parallel_scan_colocated`. This parameter is supported in v2025.2.2 and later and defaults to `false`.
 - {{<tags/feature/ea idea="1516">}}[Hash-sharded](../../../../architecture/docdb-sharding/sharding/#hash-sharding) indexes: `yb_enable_parallel_scan_hash_sharded`. [Range-sharded](../../../../architecture/docdb-sharding/sharding/#range-sharding) indexes: `yb_enable_parallel_scan_range_sharded`. These parameters are available in v2025.2.3 and later and default to `false`.
@@ -57,6 +57,6 @@ Before this plan was available, a common approach was to create bucketized index
 To improve the chances of getting a parallel index scan for temporal joins:
 
 - create an index whose leading column matches the temporal range predicate
-- enable the cost-based optimizer and the parallel scan parameter that matches the sharding of the index being scanned. For this pattern that index is usually range-sharded (`yb_enable_parallel_scan_range_sharded`)
+- enable the cost-based optimizer and the parallel scan parameter that matches the sharding of the index being scanned. For this pattern, that index is usually range-sharded (`yb_enable_parallel_scan_range_sharded`)
 - use a time window or result set large enough that parallelism is cost-effective
 - verify the plan with `EXPLAIN (ANALYZE, DIST)`
