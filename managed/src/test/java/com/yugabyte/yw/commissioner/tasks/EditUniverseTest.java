@@ -1172,6 +1172,8 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
     universe = Universe.getOrBadRequest(universe.getUniverseUUID());
     assertNotNull(universe.getStateTransitionDetails());
     assertTrue(universe.getStateTransitionDetails().isRollbackSafe());
+    // EditUniverse's rollback restores this checkpoint.
+    assertEquals(Boolean.TRUE, universe.getStateTransitionDetails().getRollbackSupported());
     assertNotNull(universe.getStateTransitionDetails().getDelta());
     JsonNode nodeDetailsDelta =
         universe.getStateTransitionDetails().getDelta().get("nodeDetailsSet");

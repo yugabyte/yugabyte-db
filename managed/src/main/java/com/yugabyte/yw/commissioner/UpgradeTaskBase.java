@@ -309,6 +309,10 @@ public abstract class UpgradeTaskBase extends UniverseDefinitionTaskBase {
     if (maybeRunOnlyPrechecks()) {
       return;
     }
+    // A first try that finds the placement lock already held is taking it over from a failed task
+    // (a rerun), which may have changed nodes before this run reserves capacity.
+    boolean tookOverFailedLock =
+        isFirstTry() && getUniverse().getUniverseDetails().placementModificationTaskUuid != null;
     checkUniverseVersion();
     lockAndFreezeUniverseForUpdate(taskParams().expectedUniverseVersion, firstRunTxnCallback);
     boolean rollbackPerformed = false;
@@ -367,10 +371,14 @@ public abstract class UpgradeTaskBase extends UniverseDefinitionTaskBase {
       boolean isCapacityFail =
           t instanceof DoCapacityReservation.CapacityReservationException
               || t.getCause() instanceof DoCapacityReservation.CapacityReservationException;
-      if (isCapacityFail && (isFirstTry() || universe.getUniverseDetails().autoRollbackPerformed)) {
+      if (isCapacityFail
+          && ((isFirstTry() && !tookOverFailedLock)
+              || universe.getUniverseDetails().autoRollbackPerformed)) {
         // Capacity reservation is run as a first task, so if we fail we can easily do rollback.
         // If current run is a retry - we need to check if previous run was rolled back
-        // (because in prev run execution could go much further)
+        // (because in prev run execution could go much further). A rerun isn't rolled back
+        // either: the unlock would then clear the failed task's checkpoint and release its lock
+        // while its changes remain.
         rollbackPerformed = true;
       }
       throw t;

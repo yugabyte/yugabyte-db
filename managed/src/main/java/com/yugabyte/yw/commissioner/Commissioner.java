@@ -587,7 +587,7 @@ public class Commissioner {
    * Whether rollback of this task type replays a {@code state_transition_details} checkpoint (edit
    * universe / add node). Such rollbacks are ineligible when no checkpoint was captured.
    */
-  private boolean rollbackRequiresStateTransitionDetails(TaskType taskType) {
+  public boolean rollbackRequiresStateTransitionDetails(TaskType taskType) {
     TaskRollbackComputer computer = taskRollbackComputers.get().get(taskType);
     return computer != null && computer.requiresStateTransitionDetails();
   }

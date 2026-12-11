@@ -72,6 +72,7 @@ import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
+import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.nodeagent.ConfigureServiceOutput;
 import io.ebean.DB;
@@ -88,6 +89,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
@@ -847,6 +849,124 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
     assertEquals("abc", getYnpMount(rerun, failedNode.get()));
     assertNoSavedMappings();
     checkUniverseNodesStates(defaultUniverse.getUniverseUUID());
+  }
+
+  @Test
+  public void testRerunKeepsTheFailedAttemptsBeforeState() {
+    ImageBundle ociBundle = addOciNodes();
+    AtomicInteger replacements = new AtomicInteger();
+    doAnswer(
+            inv ->
+                replacements.incrementAndGet() > 1
+                    ? ShellResponse.create(1, "Failed to update the boot volume")
+                    : new ShellResponse())
+        .when(mockNodeManager)
+        .nodeCommand(eq(NodeCommandType.Replace_Root_Volume), any());
+    TaskInfo failedTask = submitOciOnlyUpgradeTask(ociBundle, false);
+    assertEquals(TaskInfo.State.Failure, failedTask.getTaskState());
+    Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    NodeDetails finished =
+        universe.getNodes().stream().filter(n -> n.machineImage != null).findFirst().get();
+    StateTransitionDetails firstCheckpoint = universe.getStateTransitionDetails();
+    assertNull(beforeNode(firstCheckpoint, finished.nodeName).machineImage);
+    // VMImageUpgrade can't be rolled back yet.
+    assertEquals(Boolean.FALSE, firstCheckpoint.getRollbackSupported());
+
+    // A new submission, not a retry, that fails too.
+    TaskInfo rerun = submitOciOnlyUpgradeTask(ociBundle, false);
+    assertEquals(TaskInfo.State.Failure, rerun.getTaskState());
+    universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    assertEquals(rerun.getUuid(), universe.getUniverseDetails().placementModificationTaskUuid);
+    assertNotNull(universe.getNode(finished.nodeName).machineImage);
+    StateTransitionDetails checkpoint = universe.getStateTransitionDetails();
+    assertNull(beforeNode(checkpoint, finished.nodeName).machineImage);
+    assertTrue(checkpoint.isRollbackSafe());
+    assertEquals(Boolean.FALSE, checkpoint.getRollbackSupported());
+  }
+
+  @Test
+  public void testRerunKeepsACheckpointFromAnOlderBuildWithoutTheMarker() {
+    ImageBundle ociBundle = addOciNodes();
+    AtomicInteger replacements = new AtomicInteger();
+    doAnswer(
+            inv ->
+                replacements.incrementAndGet() > 1
+                    ? ShellResponse.create(1, "Failed to update the boot volume")
+                    : new ShellResponse())
+        .when(mockNodeManager)
+        .nodeCommand(eq(NodeCommandType.Replace_Root_Volume), any());
+    assertEquals(TaskInfo.State.Failure, submitOciOnlyUpgradeTask(ociBundle, false).getTaskState());
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> u.getStateTransitionDetails().setRollbackSupported(null));
+    int replacementsBeforeRerun = replacements.get();
+
+    TaskInfo rerun = submitOciOnlyUpgradeTask(ociBundle, false);
+    assertEquals(TaskInfo.State.Failure, rerun.getTaskState());
+    // It failed replacing a root volume, past the freeze.
+    assertTrue(replacements.get() > replacementsBeforeRerun);
+    assertNull(
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+            .getStateTransitionDetails()
+            .getRollbackSupported());
+  }
+
+  /**
+   * A rerun's capacity reservation runs after the failed attempt changed nodes, so its failure is
+   * not an auto-rollback: the rerun keeps the lock and the attempt's checkpoint.
+   */
+  @Test
+  public void testRerunFailingCapacityReservationKeepsTheCheckpoint() {
+    factory
+        .globalRuntimeConf()
+        .setValue(ProviderConfKeys.enableCapacityReservationAws.getKey(), "true");
+    factory.globalRuntimeConf().setValue("yb.task.capacity_reservation.max_retries", "1");
+    factory.globalRuntimeConf().setValue("yb.task.capacity_reservation.retry_delay_seconds", "0");
+    Region crRegion = prepareOsUpgradeUniverse(defaultProvider, ApiUtils.UTIL_INST_TYPE);
+    AtomicInteger replacements = new AtomicInteger();
+    doAnswer(
+            inv ->
+                replacements.incrementAndGet() > 1
+                    ? ShellResponse.create(1, "Failed to update the boot volume")
+                    : new ShellResponse())
+        .when(mockNodeManager)
+        .nodeCommand(eq(NodeCommandType.Replace_Root_Volume), any());
+    TaskInfo failedTask = submitOsUpgradeWithCapacityReservation(crRegion);
+    assertEquals(TaskInfo.State.Failure, failedTask.getTaskState());
+    defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    NodeDetails finished =
+        defaultUniverse.getNodes().stream().filter(n -> n.machineImage != null).findFirst().get();
+    assertNull(
+        beforeNode(defaultUniverse.getStateTransitionDetails(), finished.nodeName).machineImage);
+
+    doAnswer(
+            inv -> {
+              throw new RuntimeException("Insufficient capacity");
+            })
+        .when(cloudAPI)
+        .createCapacityReservation(
+            any(), anyString(), anyString(), anyString(), anyString(), any(Integer.class), any());
+    // A new submission, not a retry.
+    TaskInfo rerun = submitOsUpgradeWithCapacityReservation(crRegion);
+    assertEquals(TaskInfo.State.Failure, rerun.getTaskState());
+    assertTrue(
+        rerun.getSubTasks().stream()
+            .anyMatch(
+                t ->
+                    t.getTaskType() == TaskType.DoCapacityReservation
+                        && t.getTaskState() == TaskInfo.State.Failure));
+    Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    assertFalse(universe.getUniverseDetails().autoRollbackPerformed);
+    assertEquals(rerun.getUuid(), universe.getUniverseDetails().placementModificationTaskUuid);
+    assertNotNull(universe.getNode(finished.nodeName).machineImage);
+    assertNull(beforeNode(universe.getStateTransitionDetails(), finished.nodeName).machineImage);
+  }
+
+  private static NodeDetails beforeNode(StateTransitionDetails checkpoint, String nodeName) {
+    return checkpoint.getBeforeUniverseDetails().nodeDetailsSet.stream()
+        .filter(n -> n.nodeName.equals(nodeName))
+        .findFirst()
+        .get();
   }
 
   @Test
