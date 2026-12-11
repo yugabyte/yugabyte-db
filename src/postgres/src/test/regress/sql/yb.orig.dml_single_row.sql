@@ -1466,7 +1466,232 @@ CALL check_fast_path_txn('UPDATE sr_cross_real SET v = 6 WHERE k = 1.5::float8',
 CALL check_fast_path_txn('UPDATE sr_cross_date SET v = 6 WHERE k = ''2000-01-02''::timestamp', false);
 CALL check_fast_path_txn('UPDATE sr_cross_name SET v = 6 WHERE k = ''abc''::text', false);
 
+-- RETURNING reads the row from DocDB, not the WHERE values, which can have
+-- another integer width than the key (GH#37734).  A whole-row reference returns
+-- every column, as in PostgreSQL.
+CREATE TABLE sr_cross_ret (k bigint PRIMARY KEY, v int, w text);
+INSERT INTO sr_cross_ret VALUES (5, 0, 'x'), (6, 0, 'y');
+EXPLAIN (COSTS OFF) UPDATE sr_cross_ret SET v = 1 WHERE k = 5 RETURNING k::text;
+UPDATE sr_cross_ret SET v = 1 WHERE k = 5 RETURNING k::text;
+UPDATE sr_cross_ret SET v = 2 WHERE k = 5 RETURNING k + 1, v;
+UPDATE sr_cross_ret SET v = 3 WHERE k = 5 RETURNING k;
+UPDATE sr_cross_ret SET v = 4 WHERE k = 5 RETURNING sr_cross_ret;
+-- A bigint value has the key's type: the whole row still needs w, which is
+-- neither key nor SET.
+UPDATE sr_cross_ret SET v = 5 WHERE k = 5::bigint RETURNING sr_cross_ret;
+DELETE FROM sr_cross_ret WHERE k = 6 RETURNING k::text;
+UPDATE sr_cross_int4 SET v = 8 WHERE k = 2::bigint RETURNING k + 1;
+UPDATE sr_cross_int2 SET v = 8 WHERE k = 2 RETURNING k::text;
+UPDATE sr_cross_part SET v = 3 WHERE k = 150::bigint RETURNING k + 1, sr_cross_part;
+SET plan_cache_mode = force_generic_plan;
+PREPARE sr_cross_pr(int) AS
+	UPDATE sr_cross_ret SET v = 6 WHERE k = $1 RETURNING k::text, sr_cross_ret;
+EXPLAIN (COSTS OFF) EXECUTE sr_cross_pr(5);
+EXECUTE sr_cross_pr(5);
+DEALLOCATE sr_cross_pr;
+RESET plan_cache_mode;
+SELECT * FROM sr_cross_ret ORDER BY k;
+CALL check_fast_path_txn('UPDATE sr_cross_ret SET v = 7 WHERE k = 5 RETURNING k + 1', true);
+CALL check_fast_path_txn('UPDATE sr_cross_ret SET v = 8 WHERE k = 5 RETURNING sr_cross_ret', true);
+-- A dropped column is not part of the whole row.
+ALTER TABLE sr_cross_ret DROP COLUMN w;
+UPDATE sr_cross_ret SET v = 9 WHERE k = 5 RETURNING sr_cross_ret;
+-- A char(3) key holds 'a' padded to 'a  '; its WHERE value 'a' is not padded.
+CREATE TABLE sr_cross_char (k char(3) PRIMARY KEY, v int);
+INSERT INTO sr_cross_char VALUES ('a', 0);
+EXPLAIN (COSTS OFF) UPDATE sr_cross_char SET v = 1 WHERE k = 'a' RETURNING format('[%s]', k);
+UPDATE sr_cross_char SET v = 1 WHERE k = 'a' RETURNING format('[%s]', k);
+-- The check option of a view also reads the row after the write, with or
+-- without RETURNING.
+CREATE TABLE sr_cross_vc4 (t int, k int, v int, PRIMARY KEY (t, k));
+CREATE TABLE sr_cross_vc8 (t bigint, k bigint, v int, PRIMARY KEY (t, k));
+INSERT INTO sr_cross_vc4 VALUES (1, 1, 0);
+INSERT INTO sr_cross_vc8 VALUES (1, 1, 0);
+CREATE VIEW sr_cross_vc4_t1 WITH (check_option = cascaded) AS
+	SELECT k, v FROM sr_cross_vc4 WHERE t = 1;
+CREATE VIEW sr_cross_vc8_t1 WITH (check_option = cascaded) AS
+	SELECT k, v FROM sr_cross_vc8 WHERE t = 1;
+EXPLAIN (COSTS OFF) UPDATE sr_cross_vc8_t1 SET v = 1 WHERE k = 1;
+UPDATE sr_cross_vc4_t1 SET v = 1 WHERE k = 1 RETURNING *;
+UPDATE sr_cross_vc8_t1 SET v = 1 WHERE k = 1;
+SELECT * FROM sr_cross_vc8;
+CALL check_fast_path_txn('UPDATE sr_cross_vc8_t1 SET v = 2 WHERE k = 1', true);
+
+DROP VIEW sr_cross_vc4_t1;
+DROP VIEW sr_cross_vc8_t1;
 DROP TABLE sr_cross_int4, sr_cross_int2, sr_cross_int8, sr_cross_part, sr_cross_two,
 	sr_cross_mixed, sr_cross_asc, sr_cross_varchar, sr_cross_domain, sr_cross_double,
-	sr_cross_text, sr_cross_real, sr_cross_date, sr_cross_name;
+	sr_cross_text, sr_cross_real, sr_cross_date, sr_cross_name, sr_cross_ret,
+	sr_cross_char, sr_cross_vc4, sr_cross_vc8;
 DROP DOMAIN sr_cross_dom;
+
+--
+-- RETURNING and a view's check read the row from DocDB after the write.
+--
+-- A numeric(10,2) key holds 1.5 as 1.50; its WHERE value 1.5 is not scaled.
+CREATE TABLE sr_ret_num (k numeric(10,2) PRIMARY KEY, v int);
+INSERT INTO sr_ret_num VALUES (1.5, 0);
+EXPLAIN (COSTS OFF) UPDATE sr_ret_num SET v = 1 WHERE k = 1.5 RETURNING k;
+UPDATE sr_ret_num SET v = 1 WHERE k = 1.5 RETURNING k;
+-- Whole row, with a column of a type other than int.
+CREATE TABLE sr_ret_wr (k int PRIMARY KEY, v int, w int, doc jsonb);
+INSERT INTO sr_ret_wr VALUES (1, 0, 6, '{"a": 1}'), (2, 0, 7, '{"b": 2}'), (3, 0, 8, NULL);
+EXPLAIN (COSTS OFF) UPDATE sr_ret_wr SET v = 1 WHERE k = 1 RETURNING sr_ret_wr;
+UPDATE sr_ret_wr SET v = 1 WHERE k = 1 RETURNING sr_ret_wr;
+UPDATE sr_ret_wr SET v = 2 WHERE k = 1 RETURNING sr_ret_wr, w;
+UPDATE sr_ret_wr SET v = 3 WHERE k = 1 RETURNING row_to_json(sr_ret_wr);
+SET yb_enable_expression_pushdown TO on;
+EXPLAIN (COSTS OFF) UPDATE sr_ret_wr SET v = v + 1 WHERE k = 1 RETURNING v, sr_ret_wr;
+UPDATE sr_ret_wr SET v = v + 1 WHERE k = 1 RETURNING v, sr_ret_wr;
+SET yb_enable_expression_pushdown TO off;
+-- No row with the key: nothing is returned.
+UPDATE sr_ret_wr SET v = 5 WHERE k = 999 RETURNING k;
+UPDATE sr_ret_wr SET v = 5 WHERE k = 999 RETURNING sr_ret_wr;
+DELETE FROM sr_ret_wr WHERE k = 999 RETURNING sr_ret_wr;
+EXPLAIN (COSTS OFF) DELETE FROM sr_ret_wr WHERE k = 2 RETURNING k;
+DELETE FROM sr_ret_wr WHERE k = 2 RETURNING k;
+DELETE FROM sr_ret_wr WHERE k = 3 RETURNING sr_ret_wr;
+CALL check_fast_path_txn('UPDATE sr_ret_wr SET v = 6 WHERE k = 1 RETURNING sr_ret_wr', true);
+-- A column added after the row was written, and one added after a drop.
+ALTER TABLE sr_ret_wr ADD COLUMN d int DEFAULT 7;
+UPDATE sr_ret_wr SET v = 7 WHERE k = 1 RETURNING sr_ret_wr;
+ALTER TABLE sr_ret_wr DROP COLUMN w;
+ALTER TABLE sr_ret_wr ADD COLUMN e text DEFAULT 'e';
+UPDATE sr_ret_wr SET v = 8 WHERE k = 1 RETURNING sr_ret_wr;
+-- A generic plan made before ALTER TABLE ADD COLUMN.
+SET plan_cache_mode = force_generic_plan;
+PREPARE sr_ret_pr(int) AS UPDATE sr_ret_wr SET v = 9 WHERE k = $1 RETURNING sr_ret_wr;
+EXECUTE sr_ret_pr(1);
+ALTER TABLE sr_ret_wr ADD COLUMN f int DEFAULT 1;
+EXECUTE sr_ret_pr(1);
+DEALLOCATE sr_ret_pr;
+RESET plan_cache_mode;
+SELECT * FROM sr_ret_wr ORDER BY k;
+-- Domain, array, enum and composite columns.
+CREATE DOMAIN sr_ret_dom AS int CHECK (VALUE > 0);
+CREATE TYPE sr_ret_enum AS ENUM ('a', 'b');
+CREATE TYPE sr_ret_comp AS (x int, y text);
+CREATE TABLE sr_ret_types (k int PRIMARY KEY, v int, d sr_ret_dom, a int[], e sr_ret_enum,
+	c sr_ret_comp);
+INSERT INTO sr_ret_types VALUES (1, 0, 5, '{1,2}', 'b', ROW(3, 'z'));
+EXPLAIN (COSTS OFF) UPDATE sr_ret_types SET v = 1 WHERE k = 1 RETURNING sr_ret_types;
+UPDATE sr_ret_types SET v = 1 WHERE k = 1 RETURNING sr_ret_types;
+UPDATE sr_ret_types SET v = 2 WHERE k = 1 RETURNING d, a, e, c;
+-- A key with a non-C collation.
+CREATE TABLE sr_ret_coll (k text COLLATE "en-US-x-icu" PRIMARY KEY, v int);
+INSERT INTO sr_ret_coll VALUES ('Ab', 0);
+EXPLAIN (COSTS OFF) UPDATE sr_ret_coll SET v = 1 WHERE k = 'Ab' RETURNING k;
+UPDATE sr_ret_coll SET v = 1 WHERE k = 'Ab' RETURNING k, sr_ret_coll;
+-- A stored generated column, with both of its columns SET.
+CREATE TABLE sr_ret_gen (k int PRIMARY KEY, a int, b int,
+	g int GENERATED ALWAYS AS (a + b) STORED);
+INSERT INTO sr_ret_gen VALUES (1, 1, 1);
+EXPLAIN (COSTS OFF) UPDATE sr_ret_gen SET a = 2, b = 3 WHERE k = 1 RETURNING g;
+UPDATE sr_ret_gen SET a = 2, b = 3 WHERE k = 1 RETURNING g, sr_ret_gen;
+-- A big value, read back and SET.
+CREATE TABLE sr_ret_big (k int PRIMARY KEY, v int, doc jsonb);
+INSERT INTO sr_ret_big VALUES (1, 0,
+	jsonb_build_object('x', repeat(md5('x'), 31250)));  -- 1 MB json, i.e. '{"x": "9dd4.....67a6"}'
+EXPLAIN (COSTS OFF) UPDATE sr_ret_big SET v = 1 WHERE k = 1 RETURNING md5(doc::text), length(doc::text);
+UPDATE sr_ret_big SET v = 1 WHERE k = 1 RETURNING md5(doc::text), length(doc::text);
+EXPLAIN (COSTS OFF) UPDATE sr_ret_big SET doc = jsonb_build_object('x', repeat(md5('y'), 31250)) WHERE k = 1
+	RETURNING md5(doc::text);
+UPDATE sr_ret_big SET doc = jsonb_build_object('x', repeat(md5('y'), 31250)) WHERE k = 1
+	RETURNING md5(doc::text);
+SELECT md5(doc::text) FROM sr_ret_big;
+-- An unconstrained numeric SET value: DocDB stores 1.50 as 1.5 (GH#29099).
+CREATE TABLE sr_ret_numv (k int PRIMARY KEY, n numeric);
+INSERT INTO sr_ret_numv VALUES (1, 0);
+EXPLAIN (COSTS OFF) UPDATE sr_ret_numv SET n = 1.50 WHERE k = 1 RETURNING n;
+UPDATE sr_ret_numv SET n = 1.50 WHERE k = 1 RETURNING n;
+SELECT n FROM sr_ret_numv;
+-- An AFTER STATEMENT trigger keeps the single-row path.
+CREATE TABLE sr_ret_trg (k int PRIMARY KEY, v int, w int);
+INSERT INTO sr_ret_trg VALUES (1, 0, 6);
+CREATE FUNCTION sr_ret_trg_fn() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+CREATE TRIGGER sr_ret_trg_t AFTER UPDATE ON sr_ret_trg FOR EACH STATEMENT
+	EXECUTE FUNCTION sr_ret_trg_fn();
+EXPLAIN (COSTS OFF) UPDATE sr_ret_trg SET v = 1 WHERE k = 1 RETURNING sr_ret_trg;
+UPDATE sr_ret_trg SET v = 1 WHERE k = 1 RETURNING sr_ret_trg;
+-- A row security policy, whose WITH CHECK runs before the write.
+CREATE TABLE sr_ret_rls (k int PRIMARY KEY, v int, w int);
+INSERT INTO sr_ret_rls VALUES (1, 0, 6);
+ALTER TABLE sr_ret_rls ENABLE ROW LEVEL SECURITY;
+CREATE POLICY sr_ret_rls_p ON sr_ret_rls USING (true) WITH CHECK (v < 100);
+CREATE ROLE regress_sr_ret_user;
+GRANT ALL ON sr_ret_rls TO regress_sr_ret_user;
+SET ROLE regress_sr_ret_user;
+EXPLAIN (COSTS OFF) UPDATE sr_ret_rls SET v = 1 WHERE k = 1 RETURNING sr_ret_rls;
+UPDATE sr_ret_rls SET v = 1 WHERE k = 1 RETURNING sr_ret_rls;
+UPDATE sr_ret_rls SET v = 200 WHERE k = 1 RETURNING sr_ret_rls;
+RESET ROLE;
+SELECT * FROM sr_ret_rls;
+-- Partitioned tables.
+SET yb_enable_expression_pushdown TO on;
+CREATE TABLE sr_ret_p (id int PRIMARY KEY, bal int) PARTITION BY LIST (id);
+CREATE TABLE sr_ret_p1 PARTITION OF sr_ret_p FOR VALUES IN (1);
+CREATE TABLE sr_ret_p2 PARTITION OF sr_ret_p FOR VALUES IN (2);
+-- A partition with its columns in another order.
+CREATE TABLE sr_ret_p3 (bal int, id int PRIMARY KEY);
+ALTER TABLE sr_ret_p ATTACH PARTITION sr_ret_p3 FOR VALUES IN (3);
+-- A partition with a dropped column.
+CREATE TABLE sr_ret_p4 (x int, id int PRIMARY KEY, bal int);
+ALTER TABLE sr_ret_p4 DROP COLUMN x;
+ALTER TABLE sr_ret_p ATTACH PARTITION sr_ret_p4 FOR VALUES IN (4);
+INSERT INTO sr_ret_p VALUES (1, 103), (2, 103), (3, 103), (4, 103);
+EXPLAIN (COSTS OFF) UPDATE sr_ret_p SET bal = bal + 1 WHERE id = 2 RETURNING sr_ret_p;
+UPDATE sr_ret_p SET bal = bal + 1 WHERE id = 2 RETURNING sr_ret_p;
+UPDATE sr_ret_p SET bal = bal + 1 WHERE id = 2 RETURNING tableoid::regclass, sr_ret_p;
+EXPLAIN (COSTS OFF) UPDATE sr_ret_p SET bal = bal + 1 FROM (VALUES (2)) AS v(vid)
+	WHERE sr_ret_p.id = v.vid RETURNING sr_ret_p;
+UPDATE sr_ret_p SET bal = bal + 1 FROM (VALUES (2)) AS v(vid)
+	WHERE sr_ret_p.id = v.vid RETURNING sr_ret_p;
+EXPLAIN (COSTS OFF) UPDATE sr_ret_p SET bal = bal + 1 WHERE id = 3 RETURNING sr_ret_p;
+UPDATE sr_ret_p SET bal = bal + 1 WHERE id = 3 RETURNING sr_ret_p;
+UPDATE sr_ret_p SET bal = bal + 1 WHERE id = 4 RETURNING sr_ret_p;
+SELECT * FROM sr_ret_p ORDER BY id;
+SET yb_enable_expression_pushdown TO off;
+-- Views with check_option.
+CREATE TABLE sr_ret_vt (tenant int, k int, v int, note text, PRIMARY KEY (tenant, k));
+INSERT INTO sr_ret_vt VALUES (42, 1, 0, 'n');
+CREATE VIEW sr_ret_v42 WITH (check_option = cascaded) AS
+	SELECT k, v, note FROM sr_ret_vt WHERE tenant = 42;
+EXPLAIN (COSTS OFF) UPDATE sr_ret_v42 SET v = 1 WHERE k = 1 RETURNING note;
+UPDATE sr_ret_v42 SET v = 1 WHERE k = 1 RETURNING note;
+UPDATE sr_ret_v42 SET v = 2 WHERE k = 1 RETURNING sr_ret_v42;
+CALL check_fast_path_txn('UPDATE sr_ret_v42 SET v = 3 WHERE k = 1 RETURNING note', true);
+-- A view column that is the table's whole row.
+CREATE VIEW sr_ret_v42r WITH (check_option = cascaded) AS
+	SELECT k, v, sr_ret_vt AS r FROM sr_ret_vt WHERE tenant = 42;
+EXPLAIN (COSTS OFF) UPDATE sr_ret_v42r SET v = 4 WHERE k = 1 RETURNING r;
+UPDATE sr_ret_v42r SET v = 4 WHERE k = 1 RETURNING r;
+CREATE VIEW sr_ret_v42sb WITH (security_barrier, check_option = cascaded) AS
+	SELECT k, v, note FROM sr_ret_vt WHERE tenant = 42;
+EXPLAIN (COSTS OFF) UPDATE sr_ret_v42sb SET v = 5 WHERE k = 1 RETURNING note;
+UPDATE sr_ret_v42sb SET v = 5 WHERE k = 1 RETURNING note;
+-- Views on a view without check_option: LOCAL checks only its own condition,
+-- CASCADED also checks the inner view's.
+CREATE VIEW sr_ret_vn AS SELECT k, v, note FROM sr_ret_vt WHERE tenant = 42;
+CREATE VIEW sr_ret_vn_local WITH (check_option = local) AS
+	SELECT * FROM sr_ret_vn WHERE k = 1;
+CREATE VIEW sr_ret_vn_cascaded WITH (check_option = cascaded) AS
+	SELECT * FROM sr_ret_vn WHERE k = 1;
+EXPLAIN (COSTS OFF) UPDATE sr_ret_vn_local SET v = 6 RETURNING note;
+UPDATE sr_ret_vn_local SET v = 6 RETURNING note;
+EXPLAIN (COSTS OFF) UPDATE sr_ret_vn_cascaded SET v = 7 RETURNING note;
+UPDATE sr_ret_vn_cascaded SET v = 7 RETURNING note;
+SELECT * FROM sr_ret_vt;
+
+DROP VIEW sr_ret_vn_local;
+DROP VIEW sr_ret_vn_cascaded;
+DROP VIEW sr_ret_vn;
+DROP VIEW sr_ret_v42sb;
+DROP VIEW sr_ret_v42r;
+DROP VIEW sr_ret_v42;
+DROP TABLE sr_ret_num, sr_ret_wr, sr_ret_types, sr_ret_coll, sr_ret_gen, sr_ret_big,
+	sr_ret_numv, sr_ret_trg, sr_ret_rls, sr_ret_p, sr_ret_vt;
+DROP FUNCTION sr_ret_trg_fn;
+DROP DOMAIN sr_ret_dom;
+DROP TYPE sr_ret_enum;
+DROP TYPE sr_ret_comp;
+DROP ROLE regress_sr_ret_user;
