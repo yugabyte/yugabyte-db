@@ -11961,23 +11961,19 @@ yb_init_bnl_workspace(JoinCostWorkspace *workspace, PlannerInfo *root,
  * non-constant LIMIT or OFFSET leaves root->yb_limit_tuples at -1, and no
  * bound is modeled at all.
  *
- * A scan running under a Limit node has its first read request trimmed to
- * LIMIT count + OFFSET (nodeLimit.c stores the sum in
- * yb_exec_params.plan_limit and pg_doc_op.cc SetRequestPrefetchLimit sizes
- * the first request from it; any later page reverts to the default fetch
- * size, see PgsqlReadOp::PrepareNextRequest), unless one of the executor's
- * cancellation rules applies.  Each rule clears plan_limit, and each check
- * below mirrors one:
+ * A scan running under a Limit node has its first fetch trimmed to
+ * LIMIT count + OFFSET, unless one of the executor's cancellation rules
+ * applies.  Each rule clears plan_limit, and each check below mirrors one:
  *
  * - a Limit with a known bound (root->yb_limit_tuples) and no grouping,
  *   aggregation, window function or set-returning function above the scan
  *   (nodeAgg.c clears the bound; the others consume the whole input before
  *   producing).  DISTINCT passes: a Unique over the path's own ordering
- *   keeps the bound, but only the first request is trimmed, so the trim
+ *   keeps the bound, but only the first fetch is trimmed, so the trim
  *   counts only when the input's duplication (rows per distinct group over
  *   the path's rows; duplicates are adjacent in sorted input) leaves the
  *   bound's rows all distinct.  Otherwise the Unique pulls a default-sized
- *   second page and the untrimmed costing is the closer estimate.
+ *   second fetch and the untrimmed costing is the closer estimate.
  * - serial only: a parallel range is fetched whole, with the row and size
  *   limits lifted, regardless of any LIMIT
  *   (yb_scan_apply_next_parallel_range).
@@ -11987,19 +11983,19 @@ yb_init_bnl_workspace(JoinCostWorkspace *workspace, PlannerInfo *root,
  *   before pulling its input (nodeSort.c), so the bound reaches the scan
  *   only when this path needs no sort.  An Incremental Sort on a presorted
  *   prefix keeps the bound but must read past it to close its last group,
- *   again pulling a default-sized second page, so it is treated the same
+ *   again pulling a default-sized fetch, so it is treated the same
  *   way.  A path whose uniqkeys already satisfy the DISTINCT (a distinct
  *   index scan) gets no Sort for the DISTINCT in either scan direction, so
  *   only the ORDER BY's sort_pathkeys have to be satisfied.
  * - not parameterized: the inner side of a (batched) nested loop sizes its
  *   own requests; its LIMIT interaction is the join's to model.
  *
- * The bound only sizes the first response's share of the row-proportional
+ * The bound only sizes the first batch's share of the row-proportional
  * costs (yb_charge_startup_cost_by_first_batch); the scan is still
  * costed as a full pull, matching PostgreSQL's convention that the consumer
  * (cost_limit) prices an early stop.  Pricing the trim into total_cost here
  * too would double-count the savings.  Leaving the later, default-sized
- * pages in run_cost also matches the executor: only the first request
+ * fetches in run_cost also matches the executor: only the first fetch
  * carries the bound.
  */
 static Cardinality

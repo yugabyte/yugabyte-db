@@ -2,9 +2,8 @@
 -- DEPENDENCY: yb.orig.roundtrip_estimate_setup
 \c roundtrip_test
 set client_min_messages to 'warning';
--- A serial scan under a Limit has its first read request trimmed to
--- LIMIT count + OFFSET (nodeLimit.c / pg_doc_op.cc; later pages revert to
--- the default fetch size); the planner mirrors the executor's cancellation
+-- A serial scan under a Limit has its first fetch trimmed to
+-- LIMIT count + OFFSET; the planner mirrors the executor's cancellation
 -- rules in yb_first_fetch_limit and reports the bound as "First Fetch
 -- Limit".  The printed roundtrip estimates stay full-pull (consistent with
 -- total_cost), so this suite derives the expected actual roundtrips from
@@ -16,7 +15,7 @@ set client_min_messages to 'warning';
 --          limit GUC blocks below vary rows-per-page R, so the same k values
 --          cover k < R, k = R, k = R+1, k spanning many pages, k >= rows.
 --   82xxx: trimmed -- storage-filter scans + small LIMIT (DocDB scans many
---          rows to fill a small first response; d = -1 scans everything for
+--          rows to fill a small first fetch; d = -1 scans everything for
 --          an empty one).
 --   83xxx: trimmed -- LIMIT + OFFSET; the pushed bound is count + offset.
 --   84xxx: no trim, fully consumed -- a Sort/Agg above the scan re-enables
@@ -33,7 +32,7 @@ set client_min_messages to 'warning';
 --          without an outer LIMIT.
 --   89xxx: no trim, partially consumed -- excluded from the est-vs-act
 --          check: the Limit stops pulling early but no bound was pushed
---          down (local filter), or the trimmed first request cannot satisfy
+--          down (local filter), or the trimmed first fetch cannot satisfy
 --          the consumer (DISTINCT over duplicated keys, an Incremental Sort
 --          closing its last group), so the full-pull estimate exceeds the
 --          actuals by design.
@@ -214,7 +213,7 @@ insert into queries values
     (84002, $$select b % 100, count(*) from ce.r where b between 1 and 5000 group by b % 100 limit 10$$),
     (84003, $$select * from ce.r where pk between 1 and 2000 offset 1900$$);
 -- 85xxx: DISTINCT via a Unique over the scan's ordering; b is unique, so
--- the trimmed first request satisfies the LIMIT.
+-- the trimmed first fetch satisfies the LIMIT.
 insert into queries values
     (85001, $$select distinct b from ce.r where b between 1 and 12345 limit 10$$),
     (85002, $$select distinct b from ce.r where b between 1 and 12345 and b % 100 <= 33 limit 10$$),
@@ -254,7 +253,7 @@ insert into queries values
 -- a repeats every value 10 times, so a Unique needs more than the LIMIT's
 -- rows and the bound is not applied.  An Incremental Sort keeps the bound but
 -- must read past the LIMIT to close its last prefix group, so the trimmed
--- first request is never enough and a default-sized page follows (#34718).
+-- first fetch is never enough and a default-sized fetch follows (#34718).
 insert into queries values
     (89001, $$select v, b from ce.r where b between 1 and 5000 and non_pushable(b) <= 5000 limit 10$$),
     (89002, $$select distinct on (a) v, a from ce.r where a between 1 and 1234 order by a limit 7$$),
@@ -586,9 +585,9 @@ order by qid, nid;
 
 reset yb_test_force_parallel;
 reset max_parallel_workers_per_gather;
--- The scan under an Incremental Sort has its first request trimmed to the
+-- The scan under an Incremental Sort has its first fetch trimmed to the
 -- LIMIT, which cannot close the last prefix group (six rows for one-row
--- groups, eleven for ten-row groups), so a default-sized second page always
+-- groups, eleven for ten-row groups), so a default-sized second fetch always
 -- follows.  "Requests" compares the request count with the pages the rows
 -- the sort pulled take at the current fetch limit.
 -- TODO(#34718): the failed rows pass once the trim is lifted under this sort.
