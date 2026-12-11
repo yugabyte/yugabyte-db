@@ -34,4 +34,10 @@ For information on upgrading universes, see [Upgrade the YugabyteDB software](..
     href="upgrade-yp-installer/"
     icon="fa-thin fa-up-from-bracket">}}
 
+  {{<index/item
+    title="PostgreSQL 18 upgrade"
+    body="Prepare for the automatic upgrade of the YugabyteDB Anywhere database to PostgreSQL 18."
+    href="upgrade-yba-postgres/"
+    icon="fa-thin fa-database">}}
+
 {{</index/block>}}
