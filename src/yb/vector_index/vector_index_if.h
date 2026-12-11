@@ -117,7 +117,8 @@ using VectorTenantExtractor = std::function<Result<Slice>(Slice payload)>;
 struct SearchOptions {
   size_t max_num_results;
   size_t ef;
-  VectorFilter filter = [](const auto&, const auto&) { return true; };
+  // Null accepts every vector, and lets indexes skip reading the ids and payloads of candidates.
+  VectorFilter filter = nullptr;
   // Restricts the search to vectors of the tenant, see VectorTenantExtractor. Required by indexes
   // whose vectors belong to tenants, rejected by others.
   Slice tenant = Slice();
