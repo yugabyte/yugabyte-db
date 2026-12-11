@@ -317,7 +317,9 @@ ybgin_required_entry_selectivity(PlannerInfo *root, IndexOptInfo *index,
  *
  * As the amcostestimate contract defines it for a lossy scan,
  * *indexSelectivity is the fraction of the table's rows that the scan
- * fetches, which can be far above the fraction that satisfy the clauses.
+ * retrieves, which can be far above the fraction that satisfy the clauses.
+ * The retrieved rows are the rows that DocDB returns: the fetched rows that
+ * pass the scan's storage filters.
  */
 void
 ybgincostestimate(struct PlannerInfo *root, struct IndexPath *path,
@@ -333,6 +335,7 @@ ybgincostestimate(struct PlannerInfo *root, struct IndexPath *path,
 	Form_pg_attribute key;
 	Selectivity fetch_selec;
 	Cardinality fetched_rows;
+	Cardinality result_rows;
 	QualCost	recheck_cost;
 	Cost		startup_cost;
 	Cost		run_cost;
@@ -356,17 +359,17 @@ ybgincostestimate(struct PlannerInfo *root, struct IndexPath *path,
 
 	yb_cost_index_range_fetch(root, path, fetched_rows,
 							  get_typavgwidth(key->atttypid, key->atttypmod),
-							  &startup_cost, &run_cost);
+							  &startup_cost, &run_cost, &result_rows);
 	index_close(indexRel, NoLock);
 
-	/* The executor rechecks the index clauses on every fetched row. */
+	/* The executor rechecks the index clauses on every row that DocDB returns. */
 	cost_qual_eval(&recheck_cost, indexquals, root);
 	startup_cost += recheck_cost.startup;
-	run_cost += recheck_cost.per_tuple * fetched_rows;
+	run_cost += recheck_cost.per_tuple * result_rows;
 
 	*indexStartupCost = startup_cost;
 	*indexTotalCost = startup_cost + run_cost;
-	*indexSelectivity = fetch_selec;
+	*indexSelectivity = fetch_selec * result_rows / fetched_rows;
 }
 
 bytea *

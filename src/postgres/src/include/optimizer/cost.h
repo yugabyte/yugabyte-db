@@ -373,6 +373,7 @@ extern void yb_cost_append_for_one_partition(PlannerInfo *root,
 extern void yb_cost_index_range_fetch(PlannerInfo *root, IndexPath *path,
 									  Cardinality index_rows,
 									  int32 index_key_width,
-									  Cost *startup_cost, Cost *run_cost);
+									  Cost *startup_cost, Cost *run_cost,
+									  Cardinality *result_rows);
 
 #endif							/* COST_H */
