@@ -20,7 +20,7 @@ namespace yb {
 
 class BackupUpgradeTest : public UpgradeTestBase {
  public:
-  BackupUpgradeTest() : UpgradeTestBase(kBuild_2_31_0_1900) {}
+  BackupUpgradeTest() : UpgradeTestBase(kBuild_2_33_0_0) {}
 
   void SetUp() {
     TEST_SETUP_SUPER(UpgradeTestBase);

@@ -20,7 +20,7 @@ const MonoDelta kRpcTimeout = 5s * kTimeMultiplier;
 // Test upgrade and rollback with a simple workload with updates and selects.
 class AutoFlagUpgradeTest : public UpgradeTestBase {
  public:
-  AutoFlagUpgradeTest() : UpgradeTestBase(kBuild_2_31_0_1900) {}
+  AutoFlagUpgradeTest() : UpgradeTestBase(kBuild_2_33_0_0) {}
 
   Result<master::PromoteAutoFlagsResponsePB> PromoteAutoFlags(AutoFlagClass flag_class) {
     LOG(INFO) << "Promoting AutoFlags " << flag_class;
@@ -90,9 +90,13 @@ TEST_F(AutoFlagUpgradeTest, TestUpgrade) {
 
   ASSERT_OK(PromoteAutoFlags(AutoFlagClass::kLocalVolatile));
 
-  // Promote all AutoFlags.
+  // Promote all AutoFlags. This promotes something only if the current build has a kLocalPersisted
+  // or kExternal AutoFlag that the old build lacks.
   auto resp = ASSERT_RESULT(PromoteAutoFlags(AutoFlagClass::kExternal));
-  ASSERT_TRUE(resp.flags_promoted());
+  if (!resp.flags_promoted()) {
+    LOG(INFO) << "No kLocalPersisted or kExternal AutoFlag to promote";
+    return;
+  }
   ASSERT_GT(resp.new_config_version(), 1);
 
   // No more rollbacks.
