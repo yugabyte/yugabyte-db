@@ -8,13 +8,16 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import com.azure.resourcemanager.network.models.NetworkPeering;
 import com.azure.resourcemanager.network.models.NetworkSecurityRule;
 import com.azure.resourcemanager.network.models.SecurityRuleAccess;
 import com.azure.resourcemanager.network.models.SecurityRuleDirection;
 import com.azure.resourcemanager.network.models.SecurityRuleProtocol;
+import com.azure.resourcemanager.network.models.VirtualNetworkPeeringState;
 import com.google.api.services.compute.model.Firewall;
 import com.yugabyte.yw.cloud.network.IngressRule.PortRange;
 import com.yugabyte.yw.cloud.network.IngressRule.Source;
+import com.yugabyte.yw.cloud.network.NetworkFacts.HostRoute;
 import com.yugabyte.yw.cloud.network.NetworkFacts.Reach;
 import java.util.List;
 import java.util.Optional;
@@ -93,7 +96,7 @@ public class CloudRuleConversionTest {
                     .state(RouteState.BLACKHOLE)
                     .build())
             .build();
-    assertEquals(Reach.NOT_ROUTED, AwsNetworkFactsCollector.hostRoute(local, HOST).reach());
+    assertEquals(Reach.NOT_ROUTED, AwsNetworkFactsCollector.hostRoute(local, HOST, false).reach());
 
     RouteTable peered =
         RouteTable.builder()
@@ -104,7 +107,28 @@ public class CloudRuleConversionTest {
                     .state(RouteState.ACTIVE)
                     .build())
             .build();
-    assertEquals(Reach.ROUTED, AwsNetworkFactsCollector.hostRoute(peered, HOST).reach());
+    assertEquals(Reach.ROUTED, AwsNetworkFactsCollector.hostRoute(peered, HOST, false).reach());
+
+    // The default route and another VPC's local route contain the host's address without
+    // reaching it; the local route of the host's own VPC reaches it.
+    RouteTable sameCidr =
+        RouteTable.builder()
+            .routeTableId("rtb-4")
+            .routes(
+                Route.builder()
+                    .destinationCidrBlock("10.9.0.0/16")
+                    .gatewayId("local")
+                    .state(RouteState.ACTIVE)
+                    .build(),
+                Route.builder()
+                    .destinationCidrBlock("0.0.0.0/0")
+                    .gatewayId("igw-1")
+                    .state(RouteState.ACTIVE)
+                    .build())
+            .build();
+    assertEquals(
+        Reach.NOT_ROUTED, AwsNetworkFactsCollector.hostRoute(sameCidr, HOST, false).reach());
+    assertEquals(Reach.ROUTED, AwsNetworkFactsCollector.hostRoute(sameCidr, HOST, true).reach());
 
     RouteTable prefixList =
         RouteTable.builder()
@@ -112,8 +136,9 @@ public class CloudRuleConversionTest {
             .routes(
                 Route.builder().destinationPrefixListId("pl-1").state(RouteState.ACTIVE).build())
             .build();
-    assertEquals(Reach.UNKNOWN, AwsNetworkFactsCollector.hostRoute(prefixList, HOST).reach());
-    assertEquals(Reach.UNKNOWN, AwsNetworkFactsCollector.hostRoute(null, HOST).reach());
+    assertEquals(
+        Reach.UNKNOWN, AwsNetworkFactsCollector.hostRoute(prefixList, HOST, false).reach());
+    assertEquals(Reach.UNKNOWN, AwsNetworkFactsCollector.hostRoute(null, HOST, false).reach());
   }
 
   @Test
@@ -191,6 +216,46 @@ public class CloudRuleConversionTest {
     when(rule.destinationAddressPrefix()).thenReturn(destination);
     when(rule.destinationPortRange()).thenReturn(ports);
     return rule;
+  }
+
+  private static NetworkPeering peering(String remote, VirtualNetworkPeeringState state) {
+    NetworkPeering peering = mock(NetworkPeering.class);
+    when(peering.name()).thenReturn("to-yba");
+    when(peering.remoteNetworkId()).thenReturn(remote);
+    when(peering.state()).thenReturn(state);
+    return peering;
+  }
+
+  @Test
+  public void azureHostVnet() {
+    String vnet =
+        "/subscriptions/s/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/db";
+    String ybaVnet =
+        "/subscriptions/s/resourceGroups/yba/providers/Microsoft.Network/virtualNetworks/yba";
+    assertEquals(
+        Reach.ROUTED,
+        AzuNetworkFactsCollector.hostRoute(vnet, "db", List.of(), vnet.toUpperCase()).reach());
+    assertTrue(AzuNetworkFactsCollector.hostRoute(vnet, "db", List.of(), vnet).inVnet());
+    assertEquals(
+        Reach.ROUTED,
+        AzuNetworkFactsCollector.hostRoute(
+                vnet,
+                "db",
+                List.of(peering(ybaVnet, VirtualNetworkPeeringState.CONNECTED)),
+                ybaVnet)
+            .reach());
+    // Another VNet, unconnected, whatever its address space.
+    assertEquals(
+        Reach.NOT_ROUTED,
+        AzuNetworkFactsCollector.hostRoute(
+                vnet,
+                "db",
+                List.of(peering(ybaVnet, VirtualNetworkPeeringState.DISCONNECTED)),
+                ybaVnet)
+            .reach());
+    HostRoute unknown = AzuNetworkFactsCollector.hostRoute(vnet, "db", List.of(), null);
+    assertEquals(Reach.UNKNOWN, unknown.reach());
+    assertFalse(unknown.inVnet());
   }
 
   @Test

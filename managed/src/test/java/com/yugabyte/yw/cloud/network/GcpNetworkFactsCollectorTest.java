@@ -55,8 +55,21 @@ public class GcpNetworkFactsCollectorTest {
   }
 
   @Test
-  public void networkOfTheSameNameInAnotherProjectIsUnknown() {
+  public void networkOfTheSameNameInAnotherProjectIsUnknown() throws Exception {
     hostIn("yba-proj", "default");
+    // The network's own subnet route and default route contain the host's address, as the other
+    // network uses the same ranges, but don't reach it.
+    when(client.getRoutes(anyString(), anyString()))
+        .thenReturn(
+            List.of(
+                new Route()
+                    .setName("default-route-subnet")
+                    .setDestRange("10.9.0.0/20")
+                    .setNextHopNetwork("projects/proj/global/networks/default"),
+                new Route()
+                    .setName("default-internet")
+                    .setDestRange("0.0.0.0/0")
+                    .setNextHopGateway("projects/proj/global/gateways/default-internet-gateway")));
     assertEquals(Reach.UNKNOWN, reach("proj", "default"));
   }
 
@@ -105,7 +118,10 @@ public class GcpNetworkFactsCollectorTest {
         .thenReturn(
             List.of(
                 new Route().setName("default-internet").setDestRange("0.0.0.0/0"),
-                new Route().setName("to-yba").setDestRange("10.9.0.0/16")));
+                new Route()
+                    .setName("to-yba")
+                    .setDestRange("10.9.0.0/16")
+                    .setNextHopVpnTunnel("tunnel-1")));
     assertEquals(Reach.ROUTED, reach("proj", "db"));
   }
 

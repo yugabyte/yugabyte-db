@@ -2,6 +2,7 @@
 
 package com.yugabyte.yw.cloud.network;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.yugabyte.yw.cloud.aws.AWSCloudImpl;
@@ -11,6 +12,8 @@ import com.yugabyte.yw.cloud.network.NetworkFacts.HostRoute;
 import com.yugabyte.yw.cloud.network.NetworkFacts.Reach;
 import com.yugabyte.yw.cloud.network.NetworkFacts.RuleSet;
 import com.yugabyte.yw.cloud.network.NetworkFacts.SubnetFact;
+import com.yugabyte.yw.commissioner.Common.CloudType;
+import com.yugabyte.yw.common.CloudQueryHelper;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
@@ -50,10 +53,12 @@ import software.amazon.awssdk.services.ec2.model.Subnet;
 public class AwsNetworkFactsCollector implements NetworkFactsCollector {
 
   private final AWSCloudImpl awsCloudImpl;
+  private final CloudQueryHelper cloudQueryHelper;
 
   @Inject
-  public AwsNetworkFactsCollector(AWSCloudImpl awsCloudImpl) {
+  public AwsNetworkFactsCollector(AWSCloudImpl awsCloudImpl, CloudQueryHelper cloudQueryHelper) {
     this.awsCloudImpl = awsCloudImpl;
+    this.cloudQueryHelper = cloudQueryHelper;
   }
 
   @Override
@@ -62,10 +67,11 @@ public class AwsNetworkFactsCollector implements NetworkFactsCollector {
     List<String> warnings = new ArrayList<>();
     Set<String> providerGroups = new LinkedHashSet<>();
     provider.getRegions().forEach(r -> providerGroups.addAll(securityGroupIds(r)));
+    String hostVpc = hostIp == null ? null : hostVpc();
     for (int i = 0; i < provider.getRegions().size(); i++) {
       Region region = provider.getRegions().get(i);
       try {
-        subnets.addAll(collectRegion(provider, region, i, providerGroups, hostIp));
+        subnets.addAll(collectRegion(provider, region, i, providerGroups, hostIp, hostVpc));
       } catch (RuntimeException e) {
         log.warn("Failed to read the network of AWS region {}", region.getCode(), e);
         warnings.add(
@@ -83,7 +89,9 @@ public class AwsNetworkFactsCollector implements NetworkFactsCollector {
       Region region,
       int regionIndex,
       Set<String> providerGroups,
-      @Nullable Ipv4Cidr hostIp) {
+      @Nullable Ipv4Cidr hostIp,
+      @Nullable String hostVpc) {
+    boolean hostInVpc = hostVpc != null && hostVpc.equals(region.getVnetName());
     Ec2Client ec2 = awsCloudImpl.getEC2Client(provider, region.getCode());
     List<AvailabilityZone> zones = region.getZones();
     List<String> subnetIds = new ArrayList<>();
@@ -128,7 +136,9 @@ public class AwsNetworkFactsCollector implements NetworkFactsCollector {
               zone.getSubnet(),
               cidrOf(subnetsById.get(zone.getSubnet())),
               List.of(ruleSet),
-              hostIp == null ? null : hostRoute(routeTables.get(zone.getSubnet()), hostIp),
+              hostIp == null
+                  ? null
+                  : hostRoute(routeTables.get(zone.getSubnet()), hostIp, hostInVpc),
               false));
       if (StringUtils.isNotEmpty(zone.getSecondarySubnet())) {
         facts.add(
@@ -190,7 +200,24 @@ public class AwsNetworkFactsCollector implements NetworkFactsCollector {
     return bySubnet;
   }
 
-  static HostRoute hostRoute(@Nullable RouteTable table, Ipv4Cidr hostIp) {
+  /** The VPC of the YBA host, from its instance metadata, or null when unknown. */
+  @Nullable
+  private String hostVpc() {
+    try {
+      JsonNode vpc = cloudQueryHelper.getCurrentHostInfo(CloudType.aws).path("vpc-id");
+      return vpc.isTextual() ? vpc.asText() : null;
+    } catch (RuntimeException e) {
+      log.warn("Failed to read the VPC of the YBA host", e);
+      return null;
+    }
+  }
+
+  /**
+   * Whether the route table has a route that reaches the YBA host. The default route (0.0.0.0/0, to
+   * an internet or NAT gateway) never does, and the VPC's local route only when the host is in the
+   * same VPC: another VPC can use the same CIDR (every default VPC is 172.31.0.0/16).
+   */
+  static HostRoute hostRoute(@Nullable RouteTable table, Ipv4Cidr hostIp, boolean hostInVpc) {
     if (table == null) {
       return new HostRoute(Reach.UNKNOWN, false, "the subnet's route table was not found");
     }
@@ -203,7 +230,12 @@ public class AwsNetworkFactsCollector implements NetworkFactsCollector {
         prefixList = true;
       }
       Optional<Ipv4Cidr> destination = Ipv4Cidr.parse(route.destinationCidrBlock());
-      if (destination.isPresent() && destination.get().contains(hostIp)) {
+      if (destination.isEmpty()
+          || destination.get().equals(Ipv4Cidr.ANY)
+          || ("local".equals(route.gatewayId()) && !hostInVpc)) {
+        continue;
+      }
+      if (destination.get().contains(hostIp)) {
         return new HostRoute(
             Reach.ROUTED,
             false,

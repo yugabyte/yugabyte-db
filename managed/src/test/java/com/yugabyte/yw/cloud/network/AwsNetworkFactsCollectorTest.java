@@ -19,6 +19,8 @@ import com.yugabyte.yw.cloud.aws.AWSCloudImpl;
 import com.yugabyte.yw.cloud.network.NetworkFacts.Reach;
 import com.yugabyte.yw.cloud.network.NetworkFacts.SubnetFact;
 import com.yugabyte.yw.cloud.network.ProviderNetworkFinding.Check;
+import com.yugabyte.yw.commissioner.Common.CloudType;
+import com.yugabyte.yw.common.CloudQueryHelper;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.models.Provider;
 import java.util.ArrayList;
@@ -26,6 +28,7 @@ import java.util.List;
 import java.util.UUID;
 import org.junit.Before;
 import org.junit.Test;
+import play.libs.Json;
 import software.amazon.awssdk.services.ec2.Ec2Client;
 import software.amazon.awssdk.services.ec2.model.DescribeRouteTablesRequest;
 import software.amazon.awssdk.services.ec2.model.DescribeRouteTablesResponse;
@@ -49,12 +52,16 @@ public class AwsNetworkFactsCollectorTest extends FakeDBApplication {
   private static final Ipv4Cidr HOST = Ipv4Cidr.parse("10.9.0.5").get();
 
   private AWSCloudImpl awsCloudImpl;
+  private CloudQueryHelper cloudQueryHelper;
   private Ec2Client ec2;
   private Provider provider;
 
   @Before
   public void setUp() {
     awsCloudImpl = mock(AWSCloudImpl.class);
+    cloudQueryHelper = mock(CloudQueryHelper.class);
+    when(cloudQueryHelper.getCurrentHostInfo(CloudType.aws))
+        .thenReturn(Json.newObject().put("vpc-id", "vpc-yba").put("privateIp", "10.9.0.5"));
     ec2 = mock(Ec2Client.class);
     when(awsCloudImpl.getEC2Client(any(), anyString())).thenReturn(ec2);
     provider =
@@ -133,6 +140,13 @@ public class AwsNetworkFactsCollectorTest extends FakeDBApplication {
             .routes(
                 Route.builder()
                     .destinationCidrBlock("10.0.0.0/16")
+                    .gatewayId("local")
+                    .state(RouteState.ACTIVE)
+                    .build(),
+                // The default route contains every address but doesn't reach the YBA host.
+                Route.builder()
+                    .destinationCidrBlock("0.0.0.0/0")
+                    .gatewayId("igw-1")
                     .state(RouteState.ACTIVE)
                     .build())
             .build();
@@ -149,7 +163,8 @@ public class AwsNetworkFactsCollectorTest extends FakeDBApplication {
 
   @Test
   public void collectsSubnetsRulesAndRoutes() {
-    NetworkFacts facts = new AwsNetworkFactsCollector(awsCloudImpl).collect(provider, HOST);
+    NetworkFacts facts =
+        new AwsNetworkFactsCollector(awsCloudImpl, cloudQueryHelper).collect(provider, HOST);
     assertEquals(List.of(), facts.warnings());
     assertEquals(2, facts.subnets().size());
     SubnetFact a = facts.subnets().get(0);
@@ -171,7 +186,8 @@ public class AwsNetworkFactsCollectorTest extends FakeDBApplication {
 
   @Test
   public void withoutTheHostThereAreNoRoutes() {
-    NetworkFacts facts = new AwsNetworkFactsCollector(awsCloudImpl).collect(provider, null);
+    NetworkFacts facts =
+        new AwsNetworkFactsCollector(awsCloudImpl, cloudQueryHelper).collect(provider, null);
     assertNull(facts.subnets().get(0).hostRoute());
   }
 
@@ -179,7 +195,8 @@ public class AwsNetworkFactsCollectorTest extends FakeDBApplication {
   public void unreadableRegionIsAWarning() {
     when(ec2.describeSubnets(any(DescribeSubnetsRequest.class)))
         .thenThrow(Ec2Exception.builder().message("InvalidSubnetID.NotFound").build());
-    NetworkFacts facts = new AwsNetworkFactsCollector(awsCloudImpl).collect(provider, HOST);
+    NetworkFacts facts =
+        new AwsNetworkFactsCollector(awsCloudImpl, cloudQueryHelper).collect(provider, HOST);
     assertTrue(facts.subnets().isEmpty());
     assertEquals(1, facts.warnings().size());
     assertTrue(facts.warnings().get(0), facts.warnings().get(0).startsWith("network.regions[0]"));

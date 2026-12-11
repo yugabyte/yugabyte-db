@@ -11,6 +11,8 @@ import com.azure.resourcemanager.network.models.SecurityRuleAccess;
 import com.azure.resourcemanager.network.models.SecurityRuleDirection;
 import com.azure.resourcemanager.network.models.Subnet;
 import com.azure.resourcemanager.network.models.VirtualNetworkPeeringState;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.yugabyte.yw.cloud.azu.AZUResourceGroupApiClient;
 import com.yugabyte.yw.cloud.network.IngressRule.PortRange;
@@ -19,6 +21,8 @@ import com.yugabyte.yw.cloud.network.NetworkFacts.HostRoute;
 import com.yugabyte.yw.cloud.network.NetworkFacts.Reach;
 import com.yugabyte.yw.cloud.network.NetworkFacts.RuleSet;
 import com.yugabyte.yw.cloud.network.NetworkFacts.SubnetFact;
+import com.yugabyte.yw.commissioner.Common.CloudType;
+import com.yugabyte.yw.common.CloudQueryHelper;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
@@ -26,7 +30,6 @@ import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.provider.AzureCloudInfo;
 import com.yugabyte.yw.models.helpers.provider.region.AzureRegionCloudInfo;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Optional;
@@ -50,6 +53,13 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
   // The address of Azure's platform services, which the AzureLoadBalancer service tag names.
   private static final Ipv4Cidr AZURE_PLATFORM = Ipv4Cidr.parse("168.63.129.16/32").get();
 
+  private final CloudQueryHelper cloudQueryHelper;
+
+  @Inject
+  public AzuNetworkFactsCollector(CloudQueryHelper cloudQueryHelper) {
+    this.cloudQueryHelper = cloudQueryHelper;
+  }
+
   @Override
   public NetworkFacts collect(Provider provider, @Nullable Ipv4Cidr hostIp) {
     AzureCloudInfo cloudInfo = CloudInfoInterface.get(provider);
@@ -67,10 +77,11 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
       warnings.add("network.subscription_id: could not read the network: " + e.getMessage());
       return new NetworkFacts(subnets, warnings, false);
     }
+    String hostNetworkId = hostIp == null ? null : hostNetworkId(cloudInfo);
     for (int i = 0; i < provider.getRegions().size(); i++) {
       Region region = provider.getRegions().get(i);
       try {
-        subnets.addAll(collectRegion(azure, cloudInfo, region, i, hostIp));
+        subnets.addAll(collectRegion(azure, cloudInfo, region, i, hostIp, hostNetworkId));
       } catch (RuntimeException e) {
         log.warn("Failed to read the network of Azure region {}", region.getCode(), e);
         warnings.add(
@@ -92,7 +103,8 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
       AzureCloudInfo cloudInfo,
       Region region,
       int regionIndex,
-      @Nullable Ipv4Cidr hostIp) {
+      @Nullable Ipv4Cidr hostIp,
+      @Nullable String hostNetworkId) {
     AzureRegionCloudInfo regionInfo = region.getDetails().getCloudInfo().getAzu();
     String resourceGroup =
         StringUtils.firstNonEmpty(
@@ -105,7 +117,10 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
         nsgName.startsWith("/subscriptions/")
             ? azure.networkSecurityGroups().getById(nsgName)
             : azure.networkSecurityGroups().getByResourceGroup(resourceGroup, nsgName);
-    HostRoute hostRoute = hostIp == null ? null : hostRoute(network, hostIp);
+    HostRoute hostRoute =
+        hostIp == null
+            ? null
+            : hostRoute(network.id(), network.name(), network.peerings().list(), hostNetworkId);
 
     List<SubnetFact> facts = new ArrayList<>();
     for (int j = 0; j < region.getZones().size(); j++) {
@@ -147,13 +162,50 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
         .orElse(null);
   }
 
-  static HostRoute hostRoute(Network network, Ipv4Cidr hostIp) {
-    if (anyContains(network.addressSpaces(), hostIp)) {
-      return new HostRoute(Reach.ROUTED, true, "the YBA host is in VNet " + network.name());
+  /**
+   * The resource ID of the YBA host's VNet: the network of its VM's primary network interface, read
+   * with the VM's resource ID from the instance metadata. Null when it can't be read.
+   */
+  @Nullable
+  String hostNetworkId(AzureCloudInfo cloudInfo) {
+    try {
+      JsonNode compute = cloudQueryHelper.getCurrentHostInfo(CloudType.azu).path("compute");
+      String vmId = compute.path("resourceId").asText(null);
+      String subscription = compute.path("subscriptionId").asText(null);
+      if (vmId == null || subscription == null) {
+        return null;
+      }
+      AzureCloudInfo hostInfo = cloudInfo.toBuilder().azuSubscriptionId(subscription).build();
+      return resourceManager(hostInfo)
+          .virtualMachines()
+          .getById(vmId)
+          .getPrimaryNetworkInterface()
+          .primaryIPConfiguration()
+          .networkId();
+    } catch (RuntimeException e) {
+      log.warn("Failed to read the VNet of the YBA host", e);
+      return null;
     }
-    for (NetworkPeering peering : network.peerings().list()) {
+  }
+
+  /**
+   * Whether the YBA host is in the VNet, or in a VNet connected to it by peering, by VNet ID: VNets
+   * that aren't connected can use the same address space.
+   */
+  static HostRoute hostRoute(
+      String networkId,
+      String networkName,
+      Iterable<NetworkPeering> peerings,
+      @Nullable String hostNetworkId) {
+    if (hostNetworkId == null) {
+      return new HostRoute(Reach.UNKNOWN, false, "YBA could not read the VNet of the YBA host");
+    }
+    if (hostNetworkId.equalsIgnoreCase(networkId)) {
+      return new HostRoute(Reach.ROUTED, true, "the YBA host is in VNet " + networkName);
+    }
+    for (NetworkPeering peering : peerings) {
       if (peering.state() == VirtualNetworkPeeringState.CONNECTED
-          && anyContains(peering.remoteAddressSpaces(), hostIp)) {
+          && hostNetworkId.equalsIgnoreCase(peering.remoteNetworkId())) {
         return new HostRoute(
             Reach.ROUTED, true, "VNet peering " + peering.name() + " is connected");
       }
@@ -163,15 +215,7 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
         false,
         String.format(
             "the YBA host is neither in VNet %s nor in a VNet connected to it by peering",
-            network.name()));
-  }
-
-  private static boolean anyContains(@Nullable Collection<String> prefixes, Ipv4Cidr ip) {
-    return prefixes != null
-        && prefixes.stream()
-            .map(Ipv4Cidr::parse)
-            .flatMap(Optional::stream)
-            .anyMatch(c -> c.contains(ip));
+            networkName));
   }
 
   /** The inbound rules of the NSG, its default rules included, that apply to the subnet. */

@@ -164,6 +164,12 @@ public class GcpNetworkFactsCollector implements NetworkFactsCollector {
       String filter =
           String.format("network eq %s", String.format(GCPUtil.NETWORK_SELFLINK, project, network));
       for (Route route : client.getRoutes(filter, project)) {
+        // A subnet route of this network (next hop: the network) or the default route to the
+        // internet gateway doesn't leave the network: its range can contain the host's address
+        // only because another network uses the same range.
+        if (route.getNextHopNetwork() != null || route.getNextHopGateway() != null) {
+          continue;
+        }
         Optional<Ipv4Cidr> destination = Ipv4Cidr.parse(route.getDestRange());
         // The default route to the internet gateway doesn't reach a private address.
         if (destination.isPresent()
