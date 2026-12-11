@@ -35,7 +35,6 @@
 DECLARE_bool(TEST_disable_wal_retention_time);
 DECLARE_int32(log_min_segments_to_retain);
 DECLARE_bool(ysql_yb_enable_ddl_savepoint_support);
-DECLARE_bool(ysql_yb_enable_listen_notify);
 
 namespace yb {
 namespace cdc {
@@ -44,9 +43,6 @@ class CDCSDKConsumptionConsistentChangesTest : public CDCSDKYsqlTest {
  public:
   void SetUp() override {
     CDCSDKYsqlTest::SetUp();
-    // The VWAL streams the bootstrap's DDL from the catalog tablet if it lands after stream
-    // creation, and these tests assert exact records and transaction ids.
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_listen_notify) = false;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_consumption) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_cdcsdk_setting_get_changes_response_byte_limit) = true;
@@ -4107,8 +4103,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestColocationWithIndexes) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
 
   ASSERT_OK(SetUpWithParams(
-      1, 1, true /* colocated */, true /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, true /* colocated */, true /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
 
   // This array stores counts of DDL, INSERT, UPDATE, DELETE, READ, TRUNCATE, BEGIN, and COMMIT in
@@ -4329,8 +4324,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestHiddenTabletDeletionWithUnuse
 
   ASSERT_OK(SetUpWithParams(
       3 /* replication_factor */, 1 /* num_masters */, false /* colocated */,
-      true /* cdc_populate_safepoint_record */, false /* set_pgsql_proxy_bind_address */,
-      true /* requires_fresh_db */));
+      true /* cdc_populate_safepoint_record */, true /* requires_fresh_db */));
 
   // Create one table with single tablet.
   auto table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName));
@@ -4783,6 +4777,9 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestMovingRestartTimeForwardWhenN
 
 // This test verifies that we do not ship records with commit time < vwal_safe_time.
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestVWALSafeTimeWithDynamicTableAddition) {
+  // The test expects the publication refresh from one specific GetConsistentChanges call. A leader
+  // move of the test tablet before that call delays the refresh by one call.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_publication_list_refresh_interval_secs) = 30;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) =
       false;
@@ -4898,8 +4895,7 @@ void CDCSDKConsumptionConsistentChangesTest::TestColocatedUpdateWithIndex(bool u
   // Disable packed rows, else updates affecting all the non-key columns come as INSERTS.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_packed_row) = false;
   ASSERT_OK(SetUpWithParams(
-      1, 1, true /* colocated */, true /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, true /* colocated */, true /* cdc_populate_safepoint_record */));
 
   auto table = ASSERT_RESULT(CreateTable(
       &test_cluster_, test_namespace_name, kTableName, 1 /* num_tablets */, true /* add_pk */,
@@ -4946,8 +4942,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestColocatedUpdateWithIndexOnPKC
 // This test was added as a part of #27052.
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestColocatedUpdateWithIndexMultiColumnTable) {
   ASSERT_OK(SetUpWithParams(
-      1, 1, true /* colocated */, true /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, true /* colocated */, true /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
 
   ASSERT_OK(conn.Execute(
@@ -5051,6 +5046,11 @@ void CDCSDKConsumptionConsistentChangesTest::TestExplcictCheckpointMovementAfter
   // trying to fetch the already-GCed intents. This background barrier maintenance is orthogonal to
   // the data-tablet checkpoint movement this test validates.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdc_skip_master_bg_task) = true;
+
+  // A leader move of the test tablet after the DDL lets the DDL records be shipped before the
+  // tablet is polled with a newer explicit checkpoint. The test never acknowledges those records,
+  // so the checkpoint then stays put.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
 
   google::SetVLOGLevel("cdcsdk_virtual_wal", 3);
   ASSERT_OK(SetUpWithParams(
@@ -6332,9 +6332,6 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestPubRefreshStreamsWorkFineAfte
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) =
       false;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_publication_list_refresh_interval_secs) = 5;
-  // Set this to avoid destruction of VWALs due to them being classifed as expired sessions.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_delay_before_complete_expired_pg_sessions_shutdown_ms) =
-      100 * 1000;
 
   google::SetVLOGLevel("cdcsdk_virtual_wal", 3);
   ASSERT_OK(SetUpWithParams(
@@ -6351,6 +6348,12 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestPubRefreshStreamsWorkFineAfte
 
   // Create a pub refresh slot.
   auto pub_refresh_slot = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+
+  // Set this to avoid destruction of VWALs due to them being classifed as expired sessions. The
+  // delay runs in a tserver scheduler task once any PG session closes, and a DDL issued while it
+  // sleeps expires, so set it only after the DDLs above.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_delay_before_complete_expired_pg_sessions_shutdown_ms) =
+      100 * 1000;
 
   // Set the flag ysql_yb_enable_implicit_dynamic_tables_logical_replication to true. This simulates
   // an upgrade.
@@ -6977,7 +6980,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestReleaseOfRetentionBarriersOnD
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_num_shards_per_tserver) = 1;
   ASSERT_OK(SetUpWithParams(
       1 /* rf */, 1 /* num_masters */, false /* colocated */,
-      true /* cdc_populate_safepoint_record */, true /* set_pgsql_proxy_bind_address */));
+      true /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
 
   auto base_table =
@@ -7035,7 +7038,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestUPAMReleasesBarriersOnIndexTa
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_update_min_cdc_indices_interval_secs) = 0;
   ASSERT_OK(SetUpWithParams(
       1 /* rf */, 1 /* num_masters */, false /* colocated */,
-      true /* cdc_populate_safepoint_record */, true /* set_pgsql_proxy_bind_address */));
+      true /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
 
   auto base_table =
