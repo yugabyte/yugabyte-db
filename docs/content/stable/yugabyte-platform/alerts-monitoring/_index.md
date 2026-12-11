@@ -27,6 +27,23 @@ Use the Live Queries and Slow Queries dashboards to monitor and display current 
 
 Integrate with third-party tools such as Datadog, Dynatrace, OTLP-compatible backends, and Splunk to export database metrics and logs for analysis.
 
+## Advanced Observability
+
+Unlock additional insights with the Advanced Observability (available in v2026.1.3.0 and later) add-on:
+
+- [Cluster Load](cluster-load/) - See whether a universe was overloaded, and why.
+- [Additional metrics](anywhere-metrics/#advanced-metrics) - Tablet and Master server metrics, filtered by outlier nodes, tables, and databases.
+
+Advanced Observability requires the [Perf Advisor collector](../troubleshoot/universe-issues/#perf-advisor-collector).
+
+To enable Advanced Observability for the universe:
+
+1. Open the universe and click **Actions > More > Enable Performance Monitoring**.
+
+1. Under **Collection mode**, choose **Advanced observability** and click **Apply Changes**.
+
+Advanced Observability is a licensed feature. To obtain a license, contact {{% support-platform %}}.
+
 {{<index/block>}}
 
   {{<index/item
