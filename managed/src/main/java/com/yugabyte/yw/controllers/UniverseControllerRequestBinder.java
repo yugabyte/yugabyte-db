@@ -40,7 +40,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -99,10 +98,11 @@ public class UniverseControllerRequestBinder {
   /**
    * Checks the v1 create, configure and edit requests bound by {@link #bindFormDataToTaskParams}:
    * they may not create or change provider specifications, which is left to the v2 API. Such a
-   * request may send a cluster's providerSpecifications only as they are stored, which is what a
-   * client sends back after reading a universe with several providers. A cluster that is not stored
-   * yet, such as a read replica a client builds from a copy of the primary's userIntent, may send
-   * the primary's. An empty list counts as sent; only a missing one leaves the stored ones alone.
+   * request may send a cluster's providerSpecifications only as that cluster has them stored, which
+   * is what a client sends back after reading a universe with several providers. A cluster that is
+   * not stored yet, such as a new read replica, can't send them, even as a copy of the primary's:
+   * each cluster has its own. An empty list counts as sent; only a missing one leaves the stored
+   * ones alone.
    */
   static void rejectProviderSpecificationChanges(
       UniverseDefinitionTaskParams taskParams, @Nullable Universe universe) {
@@ -124,7 +124,7 @@ public class UniverseControllerRequestBinder {
   /**
    * v1 requests can't set or clear {@link
    * UniverseDefinitionTaskParams.UserIntent#useProviderSpecs}: a stored cluster keeps its value,
-   * and a new one, such as a read replica, takes the primary's.
+   * and a new one, which can't have provider specifications of its own, is off them.
    */
   static void keepStoredUseProviderSpecs(
       UniverseDefinitionTaskParams taskParams, @Nullable Universe universe) {
@@ -135,15 +135,13 @@ public class UniverseControllerRequestBinder {
       if (cluster.userIntent == null) {
         continue;
       }
-      UniverseDefinitionTaskParams.Cluster stored = null;
-      if (universe != null) {
-        UniverseDefinitionTaskParams details = universe.getUniverseDetails();
-        stored = cluster.uuid == null ? null : details.getClusterByUuid(cluster.uuid);
-        if (stored == null) {
-          stored = details.getPrimaryCluster();
-        }
-      }
-      cluster.userIntent.useProviderSpecs = stored != null && stored.userIntent.useProviderSpecs;
+      List<UniverseDefinitionTaskParams.Cluster> stored =
+          universe == null
+              ? List.of()
+              : storedClustersToMatch(cluster, universe.getUniverseDetails());
+      // Several read replicas sent without a uuid can't be told apart.
+      cluster.userIntent.useProviderSpecs =
+          stored.size() == 1 && stored.get(0).userIntent.useProviderSpecs;
     }
   }
 
@@ -162,9 +160,9 @@ public class UniverseControllerRequestBinder {
     }
   }
 
-  // The stored clusters a request cluster may match. Binding gives a cluster sent without a uuid a
+  // The stored clusters a request cluster may be. Binding gives a cluster sent without a uuid a
   // random one (Cluster.uuid's initializer), so a uuid that is not stored means either that or a
-  // new cluster: both are matched by type, and a new one may be a copy of the primary.
+  // new cluster: both are matched by type, against the stored clusters of that type only.
   private static List<UniverseDefinitionTaskParams.Cluster> storedClustersToMatch(
       UniverseDefinitionTaskParams.Cluster cluster, UniverseDefinitionTaskParams details) {
     UniverseDefinitionTaskParams.Cluster stored =
@@ -172,13 +170,11 @@ public class UniverseControllerRequestBinder {
     if (stored != null) {
       return List.of(stored);
     }
-    UniverseDefinitionTaskParams.Cluster primary = details.getPrimaryCluster();
     List<UniverseDefinitionTaskParams.Cluster> candidates = new ArrayList<>();
     if (cluster.clusterType == UniverseDefinitionTaskParams.ClusterType.PRIMARY) {
-      candidates.add(primary);
+      candidates.add(details.getPrimaryCluster());
     } else {
       candidates.addAll(details.getReadOnlyClusters());
-      candidates.add(primary);
     }
     candidates.removeIf(Objects::isNull);
     return candidates;
@@ -240,7 +236,7 @@ public class UniverseControllerRequestBinder {
   private static Predicate<UUID> multicloudClustersPredicate(Universe universe) {
     return universe == null
         ? x -> true
-        : uuid -> Util.getMulticloudClusterUUIDs(universe).contains(uuid);
+        : Util.isStoredWithProviderSpecifications(universe.getUniverseDetails());
   }
 
   /**
@@ -381,7 +377,8 @@ public class UniverseControllerRequestBinder {
       Http.Request request, Class<T> paramType, UUID universeUUID, RuntimeConfGetter confGetter) {
     try {
       Universe universe = Universe.getOrBadRequest(universeUUID);
-      Set<UUID> multicloudClusters = Util.getMulticloudClusterUUIDs(universe);
+      Predicate<UUID> storedWithProviderSpecifications =
+          Util.isStoredWithProviderSpecifications(universe.getUniverseDetails());
       ObjectNode formData = (ObjectNode) request.body().asJson();
       ArrayNode clustersJson = (ArrayNode) formData.get("clusters");
       List<UniverseDefinitionTaskParams.Cluster> clusters = new ArrayList<>();
@@ -497,7 +494,7 @@ public class UniverseControllerRequestBinder {
 
       // V1 clients send the legacy flat schema; persist/operate on ProviderSpecification.
       Util.convertOldSchemaToProviderSpecifications(
-          confGetter, taskParams, multicloudClusters::contains);
+          confGetter, taskParams, storedWithProviderSpecifications);
 
       return taskParams;
     } catch (JsonProcessingException exception) {

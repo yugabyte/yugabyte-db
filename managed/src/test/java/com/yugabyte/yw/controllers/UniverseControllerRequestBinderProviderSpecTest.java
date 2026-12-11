@@ -126,7 +126,7 @@ public class UniverseControllerRequestBinderProviderSpecTest {
         storedUniverse(twoProviders()));
   }
 
-  // A read replica a v1 client builds from a copy of the primary's userIntent.
+  // A new read replica, as a v1 client builds from a copy of the primary's userIntent.
   private static UniverseDefinitionTaskParams newReadReplicaRequest(
       List<ProviderSpecification> specs) {
     UniverseDefinitionTaskParams params = params(null);
@@ -139,10 +139,10 @@ public class UniverseControllerRequestBinderProviderSpecTest {
     return Json.fromJson(Json.toJson(params), UniverseDefinitionTaskParams.class);
   }
 
+  // Each cluster has its own provider specifications, so a new one can't take the primary's.
   @Test
-  public void testAllowsNewClusterWithPrimarySpecifications() {
-    UniverseControllerRequestBinder.rejectProviderSpecificationChanges(
-        newReadReplicaRequest(twoProviders()), storedUniverse(twoProviders()));
+  public void testRejectsNewClusterWithPrimarySpecifications() {
+    assertRejected(newReadReplicaRequest(twoProviders()), storedUniverse(twoProviders()));
   }
 
   @Test
@@ -257,9 +257,9 @@ public class UniverseControllerRequestBinderProviderSpecTest {
     assertFalse(create.getPrimaryCluster().userIntent.useProviderSpecs);
   }
 
-  // A new read replica takes the primary's value.
+  // A new read replica doesn't take the primary's value.
   @Test
-  public void testNewClusterTakesPrimaryUseProviderSpecs() {
+  public void testNewClusterIsOffProviderSpecs() {
     Universe universe = storedUniverse(twoProviders());
     universe.getUniverseDetails().getPrimaryCluster().userIntent.useProviderSpecs = true;
     UniverseDefinitionTaskParams request = request(twoProviders());
@@ -268,7 +268,8 @@ public class UniverseControllerRequestBinderProviderSpecTest {
 
     UniverseControllerRequestBinder.keepStoredUseProviderSpecs(request, universe);
 
-    assertTrue(readReplica.userIntent.useProviderSpecs);
+    assertTrue(request.getPrimaryCluster().userIntent.useProviderSpecs);
+    assertFalse(readReplica.userIntent.useProviderSpecs);
   }
 
   private static UserIntent singleProviderIntent(String instanceType) {
@@ -297,7 +298,7 @@ public class UniverseControllerRequestBinderProviderSpecTest {
     request.clusters.add(readReplica);
 
     Util.convertOldSchemaToProviderSpecifications(
-        multicloudEnabled(), request, Util.getMulticloudClusterUUIDs(stored)::contains);
+        multicloudEnabled(), request, Util.isStoredWithProviderSpecifications(stored));
 
     UserIntent primaryIntent = request.getPrimaryCluster().userIntent;
     assertEquals(1, primaryIntent.providerSpecifications.size());
@@ -314,7 +315,7 @@ public class UniverseControllerRequestBinderProviderSpecTest {
     request.clusters.add(readReplica);
 
     Util.convertOldSchemaToProviderSpecifications(
-        multicloudEnabled(), request, Util.getMulticloudClusterUUIDs(stored)::contains);
+        multicloudEnabled(), request, Util.isStoredWithProviderSpecifications(stored));
 
     assertEquals(1, readReplica.userIntent.providerSpecifications.size());
   }
