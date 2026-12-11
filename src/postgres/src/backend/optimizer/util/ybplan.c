@@ -21,6 +21,8 @@
  */
 #include "postgres.h"
 
+#include <limits.h>
+
 #include "access/htup_details.h"
 #include "access/relation.h"
 #include "catalog/pg_am_d.h"
@@ -359,12 +361,25 @@ is_index_only_attribute_nums(List *colrefs, IndexOptInfo *indexinfo,
 }
 
 /*
+ * Where a scan clause is evaluated. Index filters run before table filters,
+ * which run before local filters.
+ */
+typedef enum YbPushdownGroup
+{
+	YB_PUSHDOWN_IDX,
+	YB_PUSHDOWN_REL,
+	YB_PUSHDOWN_LOCAL,
+	YB_PUSHDOWN_NUM_GROUPS
+} YbPushdownGroup;
+
+/*
  * yb_extract_pushdown_quals
  *	  Distribute the clauses of a RestrictInfo list, as the actual clauses or
  *	  as the RestrictInfos ('actual_clauses'),
  * 	  between three groups:
- *	  - local_quals - conditions not eligible for pushdown. They are evaluated
- *	  on the Postgres side on the rows fetched from DocDB;
+ *	  - local_quals - conditions not eligible for pushdown, and pushable
+ *	  conditions held back by the security_level rule below. They are
+ *	  evaluated on the Postgres side on the rows fetched from DocDB;
  *	  - rel_remote_quals - conditions to pushdown with the request to the main
  *	  scanned relation. In the case of sequential scan or index only scan
  *	  the DocDB table or DocDB index respectively is the main (and only)
@@ -379,6 +394,12 @@ is_index_only_attribute_nums(List *colrefs, IndexOptInfo *indexinfo,
  *	  idx_colrefs may be NULL if the indexinfo is NULL.
  *    - relid is the OID of the relation being scanned.
  *
+ * A clause goes to the earliest group that can evaluate it, except that a
+ * non-leakproof clause moves to the last later group holding a clause of lower
+ * security_level, such as a row-level security policy qual that cannot be
+ * pushed down. So a pushable clause can land in local_quals, and a clause the
+ * index covers can land in rel_remote_quals.
+ *
  * Note - If you are modifying this function, consider changing
  * function yb_extract_pushdown_clauses_from_index_predicate as well.
  */
@@ -391,19 +412,38 @@ yb_extract_pushdown_quals(List *restrictinfo_list,
 						  List **idx_colrefs, Oid relid,
 						  Bitmapset *non_pushable_attnums)
 {
+	int			nclauses = list_length(restrictinfo_list);
+	YbPushdownGroup *groups;
+	List	  **clause_colrefs;
+	Index		min_security[YB_PUSHDOWN_NUM_GROUPS];
 	ListCell   *lc;
+	int			i;
 
+	if (nclauses == 0)
+		return;
+
+	groups = palloc(nclauses * sizeof(YbPushdownGroup));
+	clause_colrefs = palloc0(nclauses * sizeof(List *));
+	for (int g = 0; g < YB_PUSHDOWN_NUM_GROUPS; g++)
+		min_security[g] = UINT_MAX;
+
+	/* Pass 1: group by pushability. */
+	i = 0;
 	foreach(lc, restrictinfo_list)
 	{
 		RestrictInfo *ri = lfirst_node(RestrictInfo, lc);
-		Node	   *qual = actual_clauses ? (Node *) ri->clause : (Node *) ri;
 		List	   *colrefs = NIL;
+		bool		pushable;
+		YbPushdownGroup group;
 
 		/* ignore pseudoconstants */
 		if (ri->pseudoconstant)
+		{
+			groups[i++] = YB_PUSHDOWN_NUM_GROUPS;
 			continue;
+		}
 
-		bool		pushable = YbCanPushdownExpr(ri->clause, &colrefs, relid);
+		pushable = YbCanPushdownExpr(ri->clause, &colrefs, relid);
 
 		/*
 		 * If clause was found pushable before, that shouldn't change.
@@ -434,7 +474,7 @@ yb_extract_pushdown_quals(List *restrictinfo_list,
 		}
 
 		if (!pushable)
-			*local_quals = lappend(*local_quals, qual);
+			group = YB_PUSHDOWN_LOCAL;
 		/*
 		 * If there are both main and secondary (index) relations,
 		 * determine one to pushdown the condition. It is more efficient
@@ -443,16 +483,65 @@ yb_extract_pushdown_quals(List *restrictinfo_list,
 		 */
 		else if (indexinfo == NULL ||
 				 !is_index_only_attribute_nums(colrefs, indexinfo, bitmapindex))
-		{
-			*rel_colrefs = list_concat(*rel_colrefs, colrefs);
-			*rel_remote_quals = lappend(*rel_remote_quals, qual);
-		}
+			group = YB_PUSHDOWN_REL;
 		else
-		{
-			*idx_colrefs = list_concat(*idx_colrefs, colrefs);
-			*idx_remote_quals = lappend(*idx_remote_quals, qual);
-		}
+			group = YB_PUSHDOWN_IDX;
+
+		groups[i] = group;
+		clause_colrefs[i] = colrefs;
+		min_security[group] = Min(min_security[group], ri->security_level);
+		i++;
 	}
+
+	/*
+	 * Pass 2: a non-leakproof clause must not run before a clause of lower
+	 * security_level, such as a row-level security policy qual (see
+	 * order_qual_clauses). The groups run in order, so move such a clause to
+	 * the last later group that holds a lower-level clause.
+	 */
+	i = 0;
+	foreach(lc, restrictinfo_list)
+	{
+		RestrictInfo *ri = lfirst_node(RestrictInfo, lc);
+		Node	   *qual = actual_clauses ? (Node *) ri->clause : (Node *) ri;
+		YbPushdownGroup group = groups[i];
+
+		if (group == YB_PUSHDOWN_NUM_GROUPS)
+		{
+			i++;
+			continue;
+		}
+
+		if (!ri->leakproof)
+		{
+			for (int g = group + 1; g < YB_PUSHDOWN_NUM_GROUPS; g++)
+			{
+				if (min_security[g] < ri->security_level)
+					group = g;
+			}
+		}
+
+		switch (group)
+		{
+			case YB_PUSHDOWN_IDX:
+				*idx_colrefs = list_concat(*idx_colrefs, clause_colrefs[i]);
+				*idx_remote_quals = lappend(*idx_remote_quals, qual);
+				break;
+			case YB_PUSHDOWN_REL:
+				*rel_colrefs = list_concat(*rel_colrefs, clause_colrefs[i]);
+				*rel_remote_quals = lappend(*rel_remote_quals, qual);
+				break;
+			case YB_PUSHDOWN_LOCAL:
+				*local_quals = lappend(*local_quals, qual);
+				break;
+			default:
+				pg_unreachable();
+		}
+		i++;
+	}
+
+	pfree(groups);
+	pfree(clause_colrefs);
 }
 
 /*

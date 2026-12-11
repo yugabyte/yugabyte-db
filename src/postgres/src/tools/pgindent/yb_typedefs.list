@@ -189,6 +189,7 @@ YbPrefetcherStarterNoCache
 YbPrefetcherStarterWithCache
 YbProcState
 YbPushdownExprs
+YbPushdownGroup
 YbQdPgssStoreKind
 YbQpmConfiguration
 YbQpmHashEntry
