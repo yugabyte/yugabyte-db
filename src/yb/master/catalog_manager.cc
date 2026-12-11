@@ -8595,11 +8595,10 @@ void CatalogManager::CleanUpDeletedTables(const LeaderEpoch& epoch) {
     // Since the copy of tables_ above, CreateTable may have replaced a DELETED YSQL table with a
     // new one that has the same id (example: pg_upgrade recreating template1). Erase only the ids
     // that still map to the DELETED table.
-    std::erase_if(tables_to_remove_from_map, [&table_map_checkout](const TableInfo* table) {
-      return table_map_checkout->FindTableOrNull(table->id()).get() != table;
-    });
     for (const auto table : tables_to_remove_from_map) {
-      table_map_checkout->Erase(table->id());
+      if (table_map_checkout->FindTableOrNull(table->id()).get() == table) {
+        table_map_checkout->Erase(table->id());
+      }
     }
     auto tablet_map_checkout = tablet_map_.CheckOut();
     for (const auto& tablet_map : tablets_to_remove_from_map) {
