@@ -163,6 +163,18 @@ public class ExportTelemetryConfigParams extends UpgradeTaskParams {
         if (metricsSinks.contains(exporterUuid) && !providerType.isAllowedForMetrics) {
           throw exporterNotAllowed(provider, providerType, "metrics", universe);
         }
+        // All exporters share one yugabyte scrape job, so show_help is per universe. Without
+        // TYPE lines counters arrive untyped and Dynatrace's cumulativetodelta skips them.
+        if (metricsSinks.contains(exporterUuid)
+            && providerType == ProviderType.DYNATRACE
+            && !getMetricsExportConfig().isShowHelpEnabled()) {
+          throw new PlatformServiceException(
+              play.mvc.Http.Status.BAD_REQUEST,
+              String.format(
+                  "show_help cannot be false while metrics export to Dynatrace exporter '%s' (%s)"
+                      + " is configured on universe '%s'.",
+                  provider.getName(), exporterUuid, universe.getUniverseUUID()));
+        }
         if (logSinks.contains(exporterUuid) && !providerType.isAllowedForLogs) {
           throw exporterNotAllowed(provider, providerType, "logs", universe);
         }
