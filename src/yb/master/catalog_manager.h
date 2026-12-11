@@ -569,14 +569,16 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   Result<NamespaceId> GetTableNamespaceId(TableId table_id) EXCLUDES(mutex_);
 
   Status ScheduleYsqlTxnVerification(const TableInfoPtr& table,
-                                     const TransactionMetadata& txn, const LeaderEpoch& epoch)
+                                     const TransactionMetadata& txn,
+                                     const SubTransactionId subtxn_id,
+                                     const LeaderEpoch& epoch)
                                      EXCLUDES(ddl_txn_verifier_mutex_);
 
   // If YsqlDdlVerificationState already exists for 'txn', update it by adding an entry for 'table'.
   // Otherwise, create a new YsqlDdlVerificationState for 'txn' with an entry for 'table'.
   // Returns true if a new YsqlDdlVerificationState was created.
   bool CreateOrUpdateDdlTxnVerificationState(
-      const TableInfoPtr& table, const TransactionMetadata& txn)
+      const TableInfoPtr& table, const TransactionMetadata& txn, SubTransactionId subtxn_id)
       EXCLUDES(ddl_txn_verifier_mutex_);
 
   // Schedules a task to find the status of 'txn' and update the schema of 'table' based on whether
@@ -662,7 +664,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // release request yet. txn's locks are then released when the entry goes away: by the DDL
   // verifier once txn finishes, or by txn's own release-all if the entry was erased while txn was
   // running.
-  bool DeferObjectLockReleaseToDdlVerifier(const TransactionId& txn, bool release_all)
+  bool DeferObjectLockReleaseToDdlVerifier(
+      TransactionId txn, SubTransactionId subtxn_id, bool release_all)
       EXCLUDES(ddl_txn_verifier_mutex_);
   void RemoveDdlTransactionStateUnlocked(
       const TableId& table_id, const std::vector<TransactionId>& txn_ids)
@@ -3821,12 +3824,18 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
     // The processed_tables is used to avoid duplicated processing. Currently it is the set of
     // tables for which delete table has already been called. For PITR, we cannot make duplicate
     // delete table calls.
-    std::vector<TableInfoPtr> tables;
+    struct TableInfo {
+      TableInfoPtr info;
+      SubTransactionId subtxn_id;
+    };
+    UnorderedStringMap<TableId, TableInfo> tables;
     std::unordered_set<TableId> processed_tables;
     // Set of tables whose DocDB schema do not change.
     std::unordered_set<TableId> nochange_tables;
     // A release of all the txn's object locks was dropped while this entry existed.
     bool release_all_deferred = false;
+
+    std::vector<TableInfoPtr> table_infos() const;
   };
 
   struct YsqlDdlSubTransactionRollbackMetadata {

@@ -109,11 +109,19 @@ namespace yb::master {
  * e) When a DDL transaction is in kDdlPostProcessingFailed state, the master leader will
  *    re-trigger the DDL verification periodically via a background task.
 */
+
+std::vector<TableInfoPtr> CatalogManager::YsqlDdlTransactionState::table_infos() const {
+  return tables
+        | std::views::values
+        | std::views::transform(&YsqlDdlTransactionState::TableInfo::info)
+        | std::ranges::to<std::vector>();
+}
+
 Status CatalogManager::ScheduleYsqlTxnVerification(
-    const TableInfoPtr& table, const TransactionMetadata& txn,
+    const TableInfoPtr& table, const TransactionMetadata& txn, SubTransactionId subtxn_id,
     const LeaderEpoch& epoch) {
 
-  bool new_transaction = CreateOrUpdateDdlTxnVerificationState(table, txn);
+  bool new_transaction = CreateOrUpdateDdlTxnVerificationState(table, txn, subtxn_id);
 
   if (FLAGS_TEST_disable_ysql_ddl_txn_verification) {
     LOG(INFO) << "Skip scheduling table " << table->ToString() << " for transaction verification "
@@ -128,7 +136,7 @@ Status CatalogManager::ScheduleYsqlTxnVerification(
 }
 
 bool CatalogManager::CreateOrUpdateDdlTxnVerificationState(
-    const TableInfoPtr& table, const TransactionMetadata& txn) {
+    const TableInfoPtr& table, const TransactionMetadata& txn, SubTransactionId subtxn_id) {
   LockGuard lock(ddl_txn_verifier_mutex_);
   auto state = FindOrNull(ysql_ddl_txn_verfication_state_map_, txn.transaction_id);
   if (state) {
@@ -139,19 +147,23 @@ bool CatalogManager::CreateOrUpdateDdlTxnVerificationState(
         << table;
     LOG(INFO) << "Enqueuing table " << table->ToString()
               << " to the list of tables being verified for transaction " << txn
+              << ", subtxn_id: " << subtxn_id
               << ", txn_state: " << state->txn_state << ", state: " << state->state;
-    state->tables.push_back(table);
+    state->tables.try_emplace(table->id(), table, subtxn_id);
     return false;
   }
 
   LOG(INFO) << "Enqueuing table " << table->ToString()
             << " for schema comparison for transaction " << txn;
   ysql_ddl_txn_verfication_state_map_.emplace(txn.transaction_id,
-      YsqlDdlTransactionState{TxnState::kUnknown,
-                              txn.status_tablet,
-                              YsqlDdlVerificationState::kDdlInProgress,
-                              {table}, {} /* processed_tables */, {} /* nochange_tables */,
-                              ysql_ddl_txns_release_all_deferred_.erase(txn.transaction_id) > 0});
+      YsqlDdlTransactionState{
+        .txn_state = TxnState::kUnknown,
+        .txn_status_tablet = txn.status_tablet,
+        .state = YsqlDdlVerificationState::kDdlInProgress,
+        .tables = {{table->id(), {table, subtxn_id}}},
+        .processed_tables = {},
+        .nochange_tables = {},
+        .release_all_deferred = ysql_ddl_txns_release_all_deferred_.erase(txn.transaction_id) > 0});
   return true;
 }
 
@@ -201,10 +213,16 @@ Status CatalogManager::YsqlTableSchemaChecker(TableInfoPtr table,
 }
 
 bool CatalogManager::DeferObjectLockReleaseToDdlVerifier(
-    const TransactionId& txn, bool release_all) {
+    TransactionId txn, SubTransactionId subtxn_id, bool release_all) {
   LockGuard lock(ddl_txn_verifier_mutex_);
   auto verifier_state = FindOrNull(ysql_ddl_txn_verfication_state_map_, txn);
   if (!verifier_state) {
+    return false;
+  }
+  if (std::ranges::all_of(
+      verifier_state->tables | std::views::values |
+          std::views::transform(&YsqlDdlTransactionState::TableInfo::subtxn_id),
+      [subtxn_id](SubTransactionId id) { return id < subtxn_id; })) {
     return false;
   }
   if (release_all) {
@@ -282,7 +300,7 @@ Status CatalogManager::YsqlDdlTxnCompleteCallback(TableInfoPtr table,
       }
       verifier_state->state = YsqlDdlVerificationState::kDdlPostProcessing;
     }
-    tables = verifier_state->tables;
+    tables = verifier_state->table_infos();
     processed_tables = verifier_state->processed_tables;
     if (txn_state == TxnState::kNoChange) {
       DCHECK(table);
@@ -931,11 +949,7 @@ void CatalogManager::RemoveDdlTransactionStateUnlocked(
     }
     LOG(INFO) << "Removing " << table_id << " from DDL Verification state for " << txn_id;
     auto& tables = iter->second.tables;
-    const auto num_tables = std::erase_if(tables,
-        [&table_id](const TableInfoPtr& table) {
-          return table->id() == table_id;
-    });
-    DCHECK_LE(num_tables, 1);
+    tables.erase(table_id);
 
     // If savepoint support is enabled, also delete from the
     // ysql_ddl_txn_undergoing_subtransaction_rollback_map_ map since the entire
@@ -1056,7 +1070,7 @@ Status CatalogManager::TriggerDdlVerificationIfNeeded(
       }
       std::vector<TableId> table_ids;
       std::vector<TableId> remove_table_ids;
-      for (const auto& table : verifier_state->tables) {
+      for (const auto& [table, _] : verifier_state->tables | std::views::values) {
         table_ids.push_back(table->id());
         auto pb_txn_id = table->LockForRead()->pb_transaction_id();
         if (pb_txn_id.empty()) {
@@ -1106,17 +1120,18 @@ Status CatalogManager::TriggerDdlVerificationIfNeeded(
       return Status::OK();
     }
     // Pick a table that is not in nochange_tables.
-    for (size_t index = 0; index < verifier_state->tables.size(); ++index) {
-      table = verifier_state->tables[index];
-      if (!verifier_state->nochange_tables.contains(table->id())) {
-        VLOG(3) << "Picked table at index " << index << " out of " << verifier_state->tables.size();
+    for (const auto& [table_info, _] : verifier_state->tables | std::views::values) {
+      const auto& table_id = table->id();
+      if (!verifier_state->nochange_tables.contains(table_id)) {
+        VLOG(3) << "Picked table " << table_id;
+        table = table_info;
         break;
       }
     }
     // If none of the tables have schema change, pick the first table and use it
     // to complete the transaction.
     if (!table) {
-      table = verifier_state->tables.front();
+      table = verifier_state->tables.begin()->second.info;
     }
   }
 
@@ -1282,7 +1297,7 @@ Status CatalogManager::YsqlRollbackDocdbSchemaToSubTxn(const std::string& pb_txn
                                 {} /* tables */,
                                 {} /* indexes_skipped_due_to_base_table_deletion */});
 
-    tables = verifier_state->tables;
+    tables = verifier_state->table_infos();
   }
 
   vector<TableInfoPtr> tables_to_trigger_rollback_for;
@@ -1484,7 +1499,7 @@ Status CatalogManager::IsRollbackDocdbSchemaToSubtxnDone(
     const auto itr = ysql_ddl_txn_undergoing_subtransaction_rollback_map_.find(req_txn);
     if (itr == ysql_ddl_txn_undergoing_subtransaction_rollback_map_.end()) {
       if (const auto* verifier_state = FindOrNull(ysql_ddl_txn_verfication_state_map_, req_txn)) {
-        txn_tables = verifier_state->tables;
+        txn_tables = verifier_state->table_infos();
       }
     }
     // Rollback is done if:
