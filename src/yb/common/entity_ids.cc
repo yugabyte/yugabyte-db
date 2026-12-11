@@ -165,6 +165,22 @@ TableId GetPgsqlTableId(const uint32_t database_oid, const uint32_t table_oid) {
   return GetPgsqlTableIdInternal(database_oid, table_oid, /*is_current_version=*/true);
 }
 
+std::vector<TableId> GetLogicalReplicationCatalogTableIds(
+    const uint32_t database_oid, const bool transactional_ddl) {
+  std::vector<TableId> table_ids;
+  for (const auto table_oid : kLogicalReplicationCatalogTableOids) {
+    // pg_replication_origin is a shared table, stored only in template1.
+    table_ids.push_back(GetPgsqlTableId(
+        table_oid == kPgReplicationOriginOid ? kTemplate1Oid : database_oid, table_oid));
+  }
+  if (transactional_ddl) {
+    for (const auto table_oid : kTxnDdlCatalogTableOids) {
+      table_ids.push_back(GetPgsqlTableId(database_oid, table_oid));
+    }
+  }
+  return table_ids;
+}
+
 TablegroupId GetPgsqlTablegroupId(const uint32_t database_oid, const uint32_t tablegroup_oid) {
   return GetPgsqlTableId(database_oid, tablegroup_oid);
 }

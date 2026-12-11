@@ -679,8 +679,8 @@ std::string CDCStreamInfosAsString(const std::vector<CDCStreamInfoPointer>& cdc_
 }
 
 bool IsCatalogTableEligibleForCDC(uint32_t table_oid) {
-  return table_oid == kPgClassTableOid || table_oid == kPgPublicationRelOid ||
-         table_oid == kPgReplicationOriginOid || table_oid == kPgPublicationOid ||
+  return std::ranges::find(kLogicalReplicationCatalogTableOids, table_oid) !=
+             kLogicalReplicationCatalogTableOids.end() ||
          (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl &&
           std::ranges::find(kTxnDdlCatalogTableOids, table_oid) != kTxnDdlCatalogTableOids.end());
 }
@@ -723,18 +723,9 @@ const char* SkipReason(PrepareSlotForTxnDdlResult result) {
 
 Result<std::vector<TableId>> GetCatalogTableIdsPolledByLogicalReplication(
     const NamespaceId& namespace_id) {
-  auto database_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(namespace_id));
-  std::vector<TableId> table_ids;
-  table_ids.push_back(GetPgsqlTableId(database_oid, kPgClassTableOid));
-  if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) {
-    for (const auto table_oid : kTxnDdlCatalogTableOids) {
-      table_ids.push_back(GetPgsqlTableId(database_oid, table_oid));
-    }
-  }
-  table_ids.push_back(GetPgsqlTableId(database_oid, kPgPublicationRelOid));
-  table_ids.push_back(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
-  table_ids.push_back(GetPgsqlTableId(database_oid, kPgPublicationOid));
-  return table_ids;
+  return GetLogicalReplicationCatalogTableIds(
+      VERIFY_RESULT(GetPgsqlDatabaseOid(namespace_id)),
+      FLAGS_ysql_yb_enable_replication_slot_transactional_ddl);
 }
 
 ReplicationSlotName MakeGrpcSlotName(const xrepl::StreamId& stream_id) {
@@ -1377,7 +1368,7 @@ Status CatalogManager::CreateNewCDCStreamForNamespace(
     auto catalog_table_ids =
         VERIFY_RESULT(GetCatalogTableIdsPolledByLogicalReplication(namespace_id));
     table_ids.insert(table_ids.end(), catalog_table_ids.begin(), catalog_table_ids.end());
-    VLOG_WITH_FUNC(1) << "Added the catalog tables pg_class"
+    VLOG_WITH_FUNC(1) << "Added the catalog tables pg_class, pg_enum"
                       << (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl
                               ? ", pg_attribute, pg_namespace, pg_publication_rel_prpubid_index"
                               : "")

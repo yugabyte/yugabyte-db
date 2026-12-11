@@ -236,6 +236,9 @@ class CDCSDKVirtualWAL {
     kTableRewritten,
     kTableDropped,
     kReplicationOriginChanged,
+    // A pg_enum row added or updated: ALTER TYPE ... ADD VALUE / RENAME VALUE. Without
+    // transactional DDL, the refresh moves the walsender's catalog read time past the change.
+    kEnumLabelChanged,
   };
 
   PubRefreshTrigger DeterminePubRefreshFromMasterRecord(const RecordInfo& record_info);
@@ -394,6 +397,9 @@ class CDCSDKVirtualWAL {
 
   // The table ID of pg_class catalog table for the database on which virtual WAL is polling.
   TableId pg_class_table_id_;
+
+  // The table ID of pg_enum catalog table for the database on which virtual WAL is polling.
+  TableId pg_enum_table_id_;
 
   // The table ID of pg_attribute catalog table for the database on which virtual WAL is polling.
   // Only populated when ysql_yb_enable_replication_slot_transactional_ddl is enabled.

@@ -15,6 +15,7 @@
 
 #include <array>
 #include <string>
+#include <vector>
 
 #include "yb/common/entity_ids_types.h"
 
@@ -74,6 +75,11 @@ static const uint32_t kPgPublicationRelPrpubidIndexOid = 6116;
 // Hardcoded for pg_replication_origin (in pg_replication_origin.h).
 static const uint32_t kPgReplicationOriginOid = 6000;
 
+// Catalog tables that logical replication always polls.
+inline constexpr std::array<uint32_t, 5> kLogicalReplicationCatalogTableOids = {
+    kPgClassTableOid, kPgEnumTableOid, kPgPublicationRelOid, kPgReplicationOriginOid,
+    kPgPublicationOid};
+
 // Catalog tables that logical replication also polls when
 // ysql_yb_enable_replication_slot_transactional_ddl is on.
 inline constexpr std::array<uint32_t, 3> kTxnDdlCatalogTableOids = {
@@ -91,6 +97,11 @@ NamespaceId GetPgsqlNamespaceId(uint32_t database_oid);
 
 // Get YB table id for a Postgres table.
 TableId GetPgsqlTableId(uint32_t database_oid, uint32_t table_oid);
+
+// Table ids of the catalog tables that logical replication polls for a database:
+// kLogicalReplicationCatalogTableOids, plus kTxnDdlCatalogTableOids with 'transactional_ddl'.
+std::vector<TableId> GetLogicalReplicationCatalogTableIds(
+    uint32_t database_oid, bool transactional_ddl);
 
 // Get YB tablegroup id for a Postgres tablegroup.
 TablegroupId GetPgsqlTablegroupId(uint32_t database_oid, uint32_t tablegroup_oid);

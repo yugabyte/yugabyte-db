@@ -26,6 +26,7 @@
 #include <inttypes.h>
 
 #include "access/xact.h"
+#include "catalog/pg_enum.h"
 #include "catalog/pg_publication.h"
 #include "commands/yb_cmds.h"
 #include "pg_yb_utils.h"
@@ -506,6 +507,12 @@ YbSetVirtualWalCatalogSnapshot(uint64_t read_time_ht, uint64_t in_txn_limit_ht,
 			 "Setting yb_read_time for catalog snapshot to read_time_ht: %" PRIu64,
 			 read_time_ht);
 		YBCUpdateYbReadTimeAndInvalidateRelcache(read_time_ht);
+
+		/*
+		 * The pg_enum cache would otherwise keep returning the enum labels
+		 * read at the old yb_read_time.
+		 */
+		CatalogCacheFlushCatalog(EnumRelationId);
 	}
 }
 

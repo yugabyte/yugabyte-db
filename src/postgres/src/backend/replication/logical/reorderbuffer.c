@@ -117,6 +117,7 @@
 
 /* YB includes */
 #include "catalog/pg_class.h"
+#include "catalog/pg_enum.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_publication.h"
 #include "catalog/pg_publication_rel.h"
@@ -2708,8 +2709,14 @@ ReorderBufferProcessTXN(ReorderBuffer *rb, ReorderBufferTXN *txn,
 					 * change such as ALTER SCHEMA ... RENAME TO), flush
 					 * pg_namespace, or the RELATION message would carry the
 					 * old schema name.
+					 *
+					 * For a DDL record for pg_enum (from a pg_enum change
+					 * such as ALTER TYPE ... RENAME VALUE), flush pg_enum, or
+					 * the rows after it would carry the old enum label.
 					 */
-					if (OidIsValid(change->data.yb_ddl.table_oid))
+					if (change->data.yb_ddl.table_oid == EnumRelationId)
+						CatalogCacheFlushCatalog(EnumRelationId);
+					else if (OidIsValid(change->data.yb_ddl.table_oid))
 						CatalogCacheFlushCatalog(RelationRelationId);
 					else
 						CatalogCacheFlushCatalog(NamespaceRelationId);

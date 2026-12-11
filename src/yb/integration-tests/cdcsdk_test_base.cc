@@ -74,21 +74,15 @@ std::string GenerateRandomReplicationSlotName() {
 }
 
 int NumberOfCatalogTablesBeingPolledByCDC() {
-  return 4 + (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl
-                  ? static_cast<int>(kTxnDdlCatalogTableOids.size())
-                  : 0);
+  return static_cast<int>(
+      kLogicalReplicationCatalogTableOids.size() +
+      (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl ? kTxnDdlCatalogTableOids.size()
+                                                               : 0));
 }
 
 void AddCatalogTableIdsPolledByCDC(PgOid database_oid, std::unordered_set<TableId>* table_ids) {
-  table_ids->insert(GetPgsqlTableId(database_oid, kPgClassTableOid));
-  table_ids->insert(GetPgsqlTableId(database_oid, kPgPublicationRelOid));
-  table_ids->insert(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
-  table_ids->insert(GetPgsqlTableId(database_oid, kPgPublicationOid));
-  if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) {
-    for (const auto table_oid : kTxnDdlCatalogTableOids) {
-      table_ids->insert(GetPgsqlTableId(database_oid, table_oid));
-    }
-  }
+  table_ids->insert_range(GetLogicalReplicationCatalogTableIds(
+      database_oid, FLAGS_ysql_yb_enable_replication_slot_transactional_ddl));
 }
 
 void CDCSDKTestBase::TearDown() {
