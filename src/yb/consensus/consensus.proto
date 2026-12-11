@@ -436,6 +436,11 @@ message NodeHeartbeatResponsePB {
   // Tablets that are not dormant on the responder; the caller must wake them. Resent until the
   // caller acks the response that first carried them.
   repeated bytes wake_tablet_ids = 5;
+  // The number of tablets the responder has confirmed dormant toward the caller and the sum of
+  // their hashes, for the caller to check against its own set. Unset when the responder applied a
+  // newer heartbeat since this one.
+  optional uint64 num_confirmed_tablets = 6;
+  optional fixed64 confirmed_tablets_hash = 7;
 }
 
 message MultiRaftConsensusRequestPB {

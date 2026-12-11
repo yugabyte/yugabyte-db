@@ -397,9 +397,10 @@ class PeerMessageQueue {
       const TabletServerId& uuid, const std::optional<OpId>& sent_all_replicated_op_id,
       uint64_t sst_files_soft_limit) const;
 
-  // Records leases acked by a dormant peer and returns the new lease watermarks, or nullopt if this
-  // queue no longer leads the given term.
-  std::optional<MajorityReplicatedData> DormantPeerAcked(
+  // Records leases acked by a dormant peer. While this queue leads the given term, notifies the
+  // observers on the notifications strand as a response from the peer does, so that the leases and
+  // the leader's safe time are updated in the same order as for responses.
+  void DormantPeerAcked(
       const TabletServerId& uuid, int64_t term, CoarseTimePoint lease_expiration,
       MicrosTime ht_lease_expiration);
 

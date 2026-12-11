@@ -3205,7 +3205,12 @@ void ConsensusServiceImpl::NodeHeartbeat(const consensus::NodeHeartbeatRequestPB
   if (!CheckUuidMatchOrRespond(tablet_manager_, "NodeHeartbeat", req, resp, &context)) {
     return;
   }
-  tablet_manager_->dormant_raft_manager().follower().HandleNodeHeartbeat(*req, resp);
+  auto result = tablet_manager_->dormant_raft_manager().follower().HandleNodeHeartbeat(*req);
+  if (!result.ok()) {
+    SetupErrorAndRespond(resp->mutable_error(), result.status(), &context);
+    return;
+  }
+  *resp = std::move(*result);
   context.RespondSuccess();
 }
 

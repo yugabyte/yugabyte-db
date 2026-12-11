@@ -538,6 +538,8 @@ RaftConsensus::RaftConsensus(
 
 RaftConsensus::~RaftConsensus() {
   Shutdown();
+  // Otherwise the follower side keeps the tablet until a heartbeat finds it gone.
+  LOG_IF_WITH_PREFIX(DFATAL, dormant_tablet_) << "Destroyed while dormant";
 }
 
 void RaftConsensus::SetPerDbCgroup(Cgroup* cgroup) {
@@ -1186,6 +1188,13 @@ void RaftConsensus::ReportFailureDetectedTask() {
 }
 
 void RaftConsensus::ReportFailureDetected() {
+  // A dormant tablet's leader heartbeats it through NodeHeartbeat, which does not snooze the
+  // failure detector.
+  if (auto alive_for = DormantLeaderAliveFor(RandomizedElectionTimeout());
+      alive_for > MonoDelta::kZero) {
+    SnoozeFailureDetector(DO_NOT_LOG, alive_for);
+    return;
+  }
   if (FLAGS_raft_disallow_concurrent_outstanding_report_failure_tasks &&
       outstanding_report_failure_task_.exchange(true, std::memory_order_acq_rel)) {
     VLOG(4)
@@ -1588,7 +1597,15 @@ void RaftConsensus::UpdateMajorityReplicated(
     return;
   }
 
-  SetMajorityReplicatedLeasesUnlocked(majority_replicated_data);
+  s = state_->SetMajorityReplicatedLeaseExpirationUnlocked(
+      majority_replicated_data, [queue = queue_.get()](const auto& uuid) {
+    return queue->PeerAcceptedOurLease(uuid);
+  });
+  if (s.ok()) {
+    YB_PROFILE(leader_lease_wait_cond_.notify_all());
+  } else {
+    LOG(WARNING) << "Leader lease expiration was not set: " << s;
+  }
 
   VLOG_WITH_PREFIX(1) << "Marking majority replicated up to "
       << majority_replicated_data.ToString();
@@ -2356,12 +2373,19 @@ Result<RaftConsensus::UpdateReplicaResult> RaftConsensus::UpdateReplica(
       state_->GetLastReceivedOpIdUnlocked() == state_->GetCommittedOpIdUnlocked() &&
       state_->GetCommittedOpIdUnlocked().index == request.committed_op_id().index() &&
       state_->GetLastPendingOperationOpIdUnlocked().empty()) {
-    dormant_leader_term_ = state_->GetCurrentTermUnlocked();
-    dormant_leader_uuid_ = deduped_req.leader_uuid;
-    dormant_safe_time_ = request.has_propagated_safe_time()
-        ? HybridTime(request.propagated_safe_time()) : HybridTime::kMin;
-    peer_manager_->dormant_manager().follower().AddTablet(
-        deduped_req.leader_uuid, tablet_id(), dormant_leader_term_, shared_from_this());
+    auto dormant_tablet = peer_manager_->dormant_manager().follower().AddTablet(
+        deduped_req.leader_uuid, tablet_id(), state_->GetCurrentTermUnlocked(), shared_from_this(),
+        request.has_propagated_safe_time() ? HybridTime(request.propagated_safe_time())
+                                           : HybridTime::kMin);
+    {
+      std::lock_guard dormant_lock(dormant_tablet_mutex_);
+      dormant_tablet_ = std::move(dormant_tablet);
+    }
+    // Nothing is appended while dormant, so the next WAL sync check would come with the next
+    // UpdateConsensus.
+    if (FLAGS_enable_wal_sync_on_consensus_update) {
+      log_->MaybeSyncInBackground();
+    }
     response->set_dormant(true);
   }
 
@@ -2370,12 +2394,15 @@ Result<RaftConsensus::UpdateReplicaResult> RaftConsensus::UpdateReplica(
 }
 
 void RaftConsensus::LeaveDormantFollowerUnlocked() {
-  if (dormant_leader_term_ == OpId::kUnknownTerm) {
+  if (!dormant_tablet_) {
     return;
   }
-  peer_manager_->dormant_manager().follower().RemoveTablet(
-      dormant_leader_uuid_, tablet_id(), dormant_leader_term_);
-  dormant_leader_term_ = OpId::kUnknownTerm;
+  auto grant = peer_manager_->dormant_manager().follower().RemoveTablet(*dormant_tablet_);
+  if (grant) {
+    AcceptDormantGrantUnlocked(dormant_tablet_->leader_uuid(), *grant);
+  }
+  std::lock_guard dormant_lock(dormant_tablet_mutex_);
+  dormant_tablet_ = nullptr;
 }
 
 void RaftConsensus::WakeDormantPeersUnlocked() {
@@ -2416,69 +2443,64 @@ void RaftConsensus::TryEnterDormant(
   }
 }
 
-void RaftConsensus::SetMajorityReplicatedLeasesUnlocked(const MajorityReplicatedData& data) {
-  auto status = state_->SetMajorityReplicatedLeaseExpirationUnlocked(
-      data, [queue = queue_.get()](const auto& uuid) {
-    return queue->PeerAcceptedOurLease(uuid);
-  });
-  if (status.ok()) {
-    YB_PROFILE(leader_lease_wait_cond_.notify_all());
-  } else {
-    LOG(WARNING) << "Leader lease expiration was not set: " << status;
-  }
-}
-
 void RaftConsensus::DormantPeerAcked(
     const TabletServerId& follower_uuid, int64_t term, CoarseTimePoint lease_expiration,
     MicrosTime ht_lease_expiration) {
-  auto data = queue_->DormantPeerAcked(follower_uuid, term, lease_expiration, ht_lease_expiration);
-  if (!data) {
-    return;
-  }
-  ReplicaState::UniqueLock lock;
-  if (!state_->LockForMajorityReplicatedIndexUpdate(&lock).ok() ||
-      state_->GetCurrentTermUnlocked() != term) {
-    return;
-  }
-  SetMajorityReplicatedLeasesUnlocked(*data);
-  // As UpdateMajorityReplicated does: advances the leader's propagated safe time to the new lease.
-  if (state_->GetLeaderStateUnlocked().ok()) {
-    WARN_NOT_OK(state_->context()->MajorityReplicated(state_->GetCommittedOpIdUnlocked()),
-                "Dormant peer ack");
-  }
+  queue_->DormantPeerAcked(follower_uuid, term, lease_expiration, ht_lease_expiration);
 }
 
 void RaftConsensus::WakeDormantPeer(const TabletServerId& follower_uuid) {
   peer_manager_->WakeDormantPeer(follower_uuid);
 }
 
-bool RaftConsensus::DormantLeaderHeartbeat(
-    const DormantHeartbeat& heartbeat, int64_t term, HybridTime safe_time) {
+void RaftConsensus::DormantLeaderHeartbeat(const DormantHeartbeat& heartbeat) {
   follower_last_update_received_time_ms_.store(
-      clock_->Now().GetPhysicalValueMillis(), std::memory_order_release);
+      heartbeat.received_time_ms, std::memory_order_release);
   // As Update does for every UpdateConsensus: a dormant tablet gets no other WAL sync check.
   if (FLAGS_enable_wal_sync_on_consensus_update) {
     log_->MaybeSyncInBackground();
   }
-  ReplicaState::UniqueLock lock;
-  if (!state_->LockForUpdate(&lock).ok()) {
-    return false;
-  }
-  // Do not reset dormant_leader_term_ on a mismatch: it may belong to a newer leader.
-  if (dormant_leader_term_ != term || state_->GetCurrentTermUnlocked() != term ||
-      state_->GetActiveRoleUnlocked() == PeerRole::LEADER ||
-      state_->GetLeaderUuidUnlocked() != heartbeat.leader_uuid) {
-    return false;
-  }
-
-  AcceptLeaderMessageUnlocked(
-      heartbeat.leader_uuid, heartbeat.leader_lease_duration, heartbeat.ht_lease_expiration);
-  if (safe_time && safe_time > dormant_safe_time_) {
-    dormant_safe_time_ = safe_time;
-    state_->context()->SetMvccPropagatedSafeTime(safe_time);
+  if (heartbeat.safe_time) {
+    state_->context()->SetMvccPropagatedSafeTime(heartbeat.safe_time);
   }
   UpdateFollowerLastUpdateTime(heartbeat.leader_time);
-  return true;
+}
+
+void RaftConsensus::AcceptDormantGrantUnlocked(
+    const TabletServerId& leader_uuid, const DormantGrant& grant) {
+  auto snooze = grant.received_at + RandomizedElectionTimeout() - MonoTime::Now();
+  if (snooze > MonoDelta::kZero) {
+    SnoozeFailureDetector(DO_NOT_LOG, snooze);
+  }
+  state_->UpdateOldLeaderLeaseExpirationOnNonLeaderUnlocked(
+      CoarseTimeLeaseUpdate {
+        .holder_uuid = leader_uuid,
+        .expiration = grant.lease_expiration,
+      },
+      PhysicalComponentLeaseUpdate {
+        .holder_uuid = leader_uuid,
+        .expiration = grant.ht_lease_expiration,
+      });
+  UpdateAtomicMax(&withhold_votes_until_, grant.received_at + MinimumElectionTimeout());
+}
+
+MonoDelta RaftConsensus::DormantLeaderAliveFor(MonoDelta timeout) const {
+  DormantFollowerTabletPtr dormant_tablet;
+  {
+    std::lock_guard dormant_lock(dormant_tablet_mutex_);
+    dormant_tablet = dormant_tablet_;
+  }
+  auto grant = dormant_tablet ? dormant_tablet->Grant() : std::nullopt;
+  if (!grant) {
+    return MonoDelta::kZero;
+  }
+  return std::max(grant->received_at + timeout - MonoTime::Now(), MonoDelta::kZero);
+}
+
+MonoTime RaftConsensus::WithholdVotesUntilUnlocked() const {
+  auto result = withhold_votes_until_.load(std::memory_order_acquire);
+  auto grant = dormant_tablet_ ? dormant_tablet_->Grant() : std::nullopt;
+  return grant ? std::max(result, grant->received_at + MinimumElectionTimeout()) : result;
 }
 
 void RaftConsensus::AcceptLeaderMessageUnlocked(
@@ -2795,7 +2817,8 @@ Status RaftConsensus::RequestVote(const VoteRequestPB* request, VoteResponsePB* 
   RETURN_NOT_OK(state_->LockForConfigChange(&state_guard));
 
   if (PREDICT_FALSE(FLAGS_TEST_request_vote_respond_leader_still_alive)) {
-    return RequestVoteRespondLeaderIsAlive(request, response, "fake_peer_uuid");
+    return RequestVoteRespondLeaderIsAlive(
+        request, response, "fake_peer_uuid", WithholdVotesUntilUnlocked());
   }
 
   // If the node is not in the configuration, allow the vote (this is required by Raft)
@@ -2825,10 +2848,11 @@ Status RaftConsensus::RequestVote(const VoteRequestPB* request, VoteResponsePB* 
   // section 4.2.3.
   MonoTime now = MonoTime::Now();
   auto leader_uuid = state_->GetLeaderUuidUnlocked();
-  if (request->candidate_uuid() != leader_uuid &&
-      !request->ignore_live_leader() &&
-      now < withhold_votes_until_.load(std::memory_order_acquire)) {
-    return RequestVoteRespondLeaderIsAlive(request, response, leader_uuid);
+  if (request->candidate_uuid() != leader_uuid && !request->ignore_live_leader()) {
+    auto withhold_votes_until = WithholdVotesUntilUnlocked();
+    if (now < withhold_votes_until) {
+      return RequestVoteRespondLeaderIsAlive(request, response, leader_uuid, withhold_votes_until);
+    }
   }
 
   // Candidate is running behind.
@@ -3376,6 +3400,8 @@ void RaftConsensus::StartShutdown() {
     ReplicaState::UniqueLock lock;
     // Transition to kShuttingDown state.
     CHECK_OK(state_->LockForShutdown(&lock));
+    // NodeHeartbeat pushes into a dormant tablet until it leaves.
+    LeaveDormantFollowerUnlocked();
     step_down_check_tracker_.StartShutdown();
     deferred_signal_tracker_.StartShutdown();
   }
@@ -3609,13 +3635,14 @@ Status RaftConsensus::RequestVoteRespondLastOpIdTooOld(const OpIdPB& local_last_
 
 Status RaftConsensus::RequestVoteRespondLeaderIsAlive(const VoteRequestPB* request,
                                                       VoteResponsePB* response,
-                                                      const std::string& leader_uuid) {
+                                                      const std::string& leader_uuid,
+                                                      MonoTime withhold_votes_until) {
   FillVoteResponseVoteDenied(ConsensusErrorPB::LEADER_IS_ALIVE, response);
   std::string msg = Format(
       "$0: Denying vote to candidate $1 for term $2 because replica believes a valid leader to be "
       "alive (leader uuid: $3). Time left: $4",
       GetRequestVoteLogPrefix(*request), request->candidate_uuid(), request->candidate_term(),
-      leader_uuid, withhold_votes_until_.load(std::memory_order_acquire) - MonoTime::Now());
+      leader_uuid, withhold_votes_until - MonoTime::Now());
   LOG(INFO) << msg;
   StatusToPB(STATUS(InvalidArgument, msg), response->mutable_consensus_error()->mutable_status());
   return Status::OK();

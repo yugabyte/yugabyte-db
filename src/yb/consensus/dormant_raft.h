@@ -17,17 +17,22 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <map>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "yb/common/common_net.pb.h"
 #include "yb/common/entity_ids_types.h"
+#include "yb/common/hybrid_time.h"
 
 #include "yb/consensus/consensus_fwd.h"
 #include "yb/consensus/leader_lease.h"
 #include "yb/consensus/metadata.pb.h"
+
+#include "yb/gutil/thread_annotations.h"
 
 #include "yb/rpc/rpc_fwd.h"
 
@@ -45,12 +50,72 @@ namespace consensus {
 
 YB_STRONGLY_TYPED_BOOL(DormantAdded);
 
-// What a NodeHeartbeat grants to each dormant tablet on the follower.
+// What a NodeHeartbeat pushes into each dormant tablet on the follower. Pushing takes no consensus
+// lock.
 struct DormantHeartbeat {
-  TabletServerId leader_uuid;
-  MonoDelta leader_lease_duration;
-  MicrosTime ht_lease_expiration;
   HybridTime leader_time;
+  // Local physical time when the heartbeat arrived.
+  uint64_t received_time_ms;
+  // Invalid if not above what the tablet already has.
+  HybridTime safe_time;
+};
+
+// What a NodeHeartbeat grants to the tablets dormant toward its sender. The tablets pull it when
+// they need it.
+struct DormantGrant {
+  // Seq no of the heartbeat.
+  int64_t seq_no = 0;
+  MonoTime received_at;
+  CoarseTimePoint lease_expiration;
+  MicrosTime ht_lease_expiration = 0;
+};
+
+// The grants of one leader server, shared by the tablets dormant toward it.
+struct DormantGrants {
+  std::mutex mutex;
+  DormantGrant last GUARDED_BY(mutex);
+};
+
+// A tablet dormant toward its leader, as registered with DormantFollowerSide. The tablet holds it
+// while dormant and pulls the leader's liveness and lease from it.
+class DormantFollowerTablet {
+ public:
+  DormantFollowerTablet(
+      TabletId tablet_id, TabletServerId leader_uuid, int64_t term,
+      std::weak_ptr<RaftConsensus> consensus, std::shared_ptr<DormantGrants> grants,
+      HybridTime safe_time);
+
+  const TabletId& tablet_id() const { return tablet_id_; }
+  const TabletServerId& leader_uuid() const { return leader_uuid_; }
+  int64_t term() const { return term_; }
+
+  // The last grant of a heartbeat that the leader sent while it had this tablet dormant and that
+  // this server applied while it had the tablet confirmed. Nullopt if none.
+  std::optional<DormantGrant> Grant() const EXCLUDES(grants_->mutex);
+
+ private:
+  friend class DormantFollowerSide;
+
+  std::optional<DormantGrant> GrantUnlocked() const REQUIRES(grants_->mutex);
+  // Stops following the grants and returns the last one this tablet may use.
+  std::optional<DormantGrant> Deactivate() EXCLUDES(grants_->mutex);
+  // Returns false if the tablet is gone.
+  bool Push(DormantHeartbeat heartbeat) EXCLUDES(grants_->mutex);
+
+  const TabletId tablet_id_;
+  const TabletServerId leader_uuid_;
+  const int64_t term_;
+  const std::weak_ptr<RaftConsensus> consensus_;
+  const std::shared_ptr<DormantGrants> grants_;
+  CoarseTimePoint added_time_;
+  // Seq no of the heartbeat that confirmed this tablet, 0 while not confirmed yet. Written under
+  // both DormantFollowerSide::mutex_ and grants_->mutex, read under either.
+  int64_t confirmed_seq_no_ = 0;
+  // A tablet is deactivated before the grant of any heartbeat that the leader sent after it removed
+  // the tablet is published. Deactivation keeps the last grant the tablet may use.
+  bool active_ GUARDED_BY(grants_->mutex) = true;
+  std::optional<DormantGrant> last_grant_ GUARDED_BY(grants_->mutex);
+  HybridTime safe_time_ GUARDED_BY(grants_->mutex);
 };
 
 // Server settings from outside the consensus library, read on every use. An unset one does not
@@ -84,7 +149,7 @@ struct DormantLocalServer {
 };
 
 // Tablets this server leads that are dormant toward some follower. Sends one NodeHeartbeat per
-// follower server and pushes the leases it acks into each tablet.
+// follower server and records the leases it acks in each tablet's queue.
 //
 // Lock order: replica state lock, then Peer::dormant_mutex_, then mutex_.
 class DormantLeaderSide {
@@ -126,7 +191,8 @@ class DormantLeaderSide {
   struct FollowerServer {
     std::shared_ptr<ConsensusServiceProxy> proxy;
     HostPort proxy_host_port;
-    std::unordered_map<TabletId, Tablet> tablets;
+    // Ordered by id, as the follower's set, for the check of the tablets it confirmed.
+    std::map<TabletId, Tablet> tablets;
     // Changes of tablets since the last acked heartbeat.
     std::deque<Change> changes;
     int64_t session = 0;
@@ -140,7 +206,7 @@ class DormantLeaderSide {
 
     void AddChange(const TabletId& tablet_id, int64_t term, DormantAdded added);
     // Erases the tablet and queues its removal.
-    Tablet EraseTablet(std::unordered_map<TabletId, Tablet>::iterator it);
+    Tablet EraseTablet(std::map<TabletId, Tablet>::iterator it);
     // Erases every tablet and starts a new session instead of queuing removals, which only a
     // follower that comes back could ack. Nothing is sent until a tablet enters again.
     void Reset(TabletList* erased);
@@ -173,6 +239,8 @@ class DormantLeaderSide {
   void ProcessAckUnlocked(
       HeartbeatCall& call, FollowerServer& server, TabletList* to_wake, TabletList* to_ack)
       REQUIRES(mutex_);
+  // Whether the tablets the follower confirmed are the acked ones, if it reported them.
+  static bool ConfirmedTabletsMatch(const HeartbeatCall& call, const TabletList& acked);
 
   const DormantLocalServer& local_;
   std::shared_ptr<rpc::PeriodicTimer> timer_;
@@ -183,64 +251,64 @@ class DormantLeaderSide {
   std::unordered_map<TabletServerId, FollowerServer> followers_ GUARDED_BY(mutex_);
 };
 
-// Tablets this server follows that are dormant toward their leader. Handles NodeHeartbeat and
-// pushes the leases, liveness and safe time it receives into each tablet.
+// Tablets this server follows that are dormant toward their leader. Handles NodeHeartbeat: pushes
+// what needs no consensus lock into each tablet and publishes the rest as a grant they pull.
 //
-// Lock order: replica state lock, then mutex_.
+// Lock order: replica state lock, then mutex_, then DormantGrants::mutex, then the MVCC and log
+// locks that a push takes.
 class DormantFollowerSide {
  public:
   explicit DormantFollowerSide(const DormantLocalServer& local);
 
-  // The tablet becomes dormant once a NodeHeartbeat from the leader confirms it.
-  void AddTablet(const TabletServerId& leader_uuid, const TabletId& tablet_id, int64_t term,
-                 std::weak_ptr<RaftConsensus> consensus);
+  // The tablet becomes dormant once a NodeHeartbeat from the leader confirms it. safe_time is the
+  // last one the tablet got from its leader.
+  DormantFollowerTabletPtr AddTablet(
+      const TabletServerId& leader_uuid, const TabletId& tablet_id, int64_t term,
+      std::weak_ptr<RaftConsensus> consensus, HybridTime safe_time);
 
-  // Removes the tablet's entry of that term. A confirmed one is reported to the leader for waking,
-  // as a tablet that rejected a heartbeat is.
-  void RemoveTablet(const TabletServerId& leader_uuid, const TabletId& tablet_id, int64_t term);
+  // Removes the tablet and returns the last grant it may use. A confirmed tablet is reported to the
+  // leader for waking.
+  std::optional<DormantGrant> RemoveTablet(DormantFollowerTablet& tablet);
 
   // Refused before DormantRaftManager::Start and on an unsupported manager.
-  void HandleNodeHeartbeat(const NodeHeartbeatRequestPB& req, NodeHeartbeatResponsePB* resp);
+  Result<NodeHeartbeatResponsePB> HandleNodeHeartbeat(const NodeHeartbeatRequestPB& req);
 
   // Confirmed dormant tablets.
   size_t NumTablets() const;
 
  private:
-  struct Tablet {
-    int64_t term;
-    std::weak_ptr<RaftConsensus> consensus;
-    // Seq no of the heartbeat that confirmed this tablet, 0 while not confirmed yet.
-    int64_t confirmed_seq_no = 0;
-    CoarseTimePoint added_time;
-  };
-
   // State toward one leader server.
   struct LeaderServer {
     int64_t instance_seqno = -1;
     int64_t session = 0;
     int64_t last_seq_no = 0;
-    std::unordered_map<TabletId, Tablet> tablets;
+    std::shared_ptr<DormantGrants> grants = std::make_shared<DormantGrants>();
+    // Ordered by id, as the leader's set, for the check of the confirmed tablets.
+    std::map<TabletId, DormantFollowerTabletPtr> tablets;
     // Tablets reported for waking, with the seq no of the heartbeat that first reported them.
     std::unordered_map<TabletId, int64_t> pending_wakes;
+
+    // Erases the tablet and deactivates it.
+    void EraseTablet(std::map<TabletId, DormantFollowerTabletPtr>::iterator it);
   };
 
-  using TabletList = std::vector<std::pair<TabletId, Tablet>>;
+  using TabletList = std::vector<DormantFollowerTabletPtr>;
 
   Result<int64_t> LocalInstanceSeqno() const;
-  // Applies the request's changes and returns the confirmed tablets.
+  // Applies the request's changes, publishes its grant and returns the confirmed tablets.
   Result<TabletList> ApplyRequest(const NodeHeartbeatRequestPB& req);
   // Drops the tablets the leader confirmed, which it no longer has dormant.
   static void ResetUnlocked(LeaderServer& server);
   void ApplyChangesUnlocked(const NodeHeartbeatRequestPB& req, LeaderServer& server)
       REQUIRES(mutex_);
+  // Reports every confirmed tablet for waking.
+  static void WakeAllUnlocked(const NodeHeartbeatRequestPB& req, LeaderServer& server);
   // Also drops tablets left unconfirmed for too long.
   TabletList CollectConfirmedUnlocked(LeaderServer& server) REQUIRES(mutex_);
-  // Returns the tablets that rejected the heartbeat, with their confirmed seq nos.
-  std::vector<std::pair<TabletId, int64_t>> PushHeartbeat(
-      const NodeHeartbeatRequestPB& req, const TabletList& confirmed);
+  // Returns the tablets that are gone.
+  TabletList PushHeartbeat(const NodeHeartbeatRequestPB& req, const TabletList& confirmed);
   void ReportWakes(
-      const NodeHeartbeatRequestPB& req, const std::vector<std::pair<TabletId, int64_t>>& failed,
-      NodeHeartbeatResponsePB* resp);
+      const NodeHeartbeatRequestPB& req, const TabletList& gone, NodeHeartbeatResponsePB* resp);
 
   const DormantLocalServer& local_;
 

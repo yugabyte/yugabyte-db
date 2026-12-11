@@ -35,7 +35,7 @@ A Raft group whose followers have everything committed and applied, and that has
 
 Dormancy is per (tablet, follower) pair. A down or lagging follower keeps the usual per-tablet heartbeats, and the tablet's other followers can still be dormant. Otherwise, while one tserver is down, almost no tablet in a three-node cluster could become dormant.
 
-Each side pushes what a node heartbeat grants into every dormant tablet: a lock and a few stores per tablet, instead of an RPC, two thread hops and two timers. Reading the state on demand instead would avoid the per-tablet loop but touches every lease and safe time reader.
+The leader side records the leases an ack grants in every dormant tablet's queue, and the tablet's notifications strand stores them as it does for a response: a spinlock and a strand task per tablet, instead of an RPC, two thread hops and two timers. The follower side pushes only what takes no consensus lock. The tablets pull the leader's leases and liveness when they need them, so a tablet that holds its replica state lock for long does not hold up the heartbeat for the others.
 
 ```mermaid
 stateDiagram-v2
@@ -45,7 +45,7 @@ stateDiagram-v2
     Dormant --> Awake: op, step-down, peer closed, node heartbeat failed, follower asked
 ```
 
-`DormantRaftManager` (one per tserver) holds both sides, as `DormantLeaderSide` and `DormantFollowerSide`. They share no state and have separate mutexes. Lock order: replica state lock, the `Peer`'s dormant mutex (not its spinlock), leader side mutex; replica state lock, follower side mutex.
+`DormantRaftManager` (one per tserver) holds both sides, as `DormantLeaderSide` and `DormantFollowerSide`. They share no state and have separate mutexes. Lock order: replica state lock, the `Peer`'s dormant mutex (not its spinlock), leader side mutex; replica state lock, follower side mutex, the grants mutex of a leader server, MVCC.
 
 ### NodeHeartbeat
 
@@ -70,11 +70,17 @@ B accepts if it has nothing pending and its committed op id matches the leader's
 
 The next node heartbeat carries the addition. B confirms the tablet if it is still unconfirmed with the same term, otherwise it asks A to wake it. B drops unconfirmed tablets after ten heartbeat intervals.
 
+Both sets change incrementally, so B reports the number of tablets it confirmed and a stable hash of their ids and terms, combined in id order (both sides keep their sets in ordered maps), in the same critical section as the wake list, unless it applied a newer heartbeat since. B computes them from its map on every response rather than keeping them per change, so they also check that bookkeeping. A compares them with the tablets of the heartbeat that B did not list. A mismatch is a bug: it is a DFATAL, and in release A wakes every tablet toward B and starts a new session, which empties both sets.
+
 ### Leases and liveness
 
-On B, for each confirmed tablet, the heartbeat does what `UpdateReplica` does for an empty request: snooze the failure detector, record the old leader leases, and set `withhold_votes_until_`. It checks first, under the replica state lock, that the tablet is still a follower of A in the recorded term and was not woken. Otherwise B lists the tablet in the response. The failure detector keeps running, so when A's heartbeats stop, each tablet starts an election as it does today.
+On B, a heartbeat publishes a grant shared by the tablets dormant toward A: its seq no, when it arrived, and A's leases. A tablet reads it when it needs it. The failure detector snoozes instead of starting an election while the last grant is younger than the election timeout. A vote is refused while it is younger than `MinimumElectionTimeout()`, as `withhold_votes_until_` does. Leaving dormancy applies the last grant as `UpdateReplica` would have: it records the old leader leases, sets `withhold_votes_until_` and snoozes the failure detector. The failure detector keeps running, so when A's heartbeats stop, each tablet starts an election as it does today.
 
-On A, for each tablet in the heartbeat that B did not list, the ack raises B's lease watermarks in the queue and stores the new majority leases in `ReplicaState` directly, without the notifications strand.
+A tablet uses only grants of heartbeats that A sent while it had the tablet dormant. It ignores grants published before the heartbeat that confirmed it. B deactivates a tablet that A removed, or that B wakes because dormancy is off on B, before it publishes the grant of that heartbeat, and a deactivated tablet keeps the last grant it could use. A tablet that leaves on its own deactivates under the follower side mutex, so its last grant is either from a heartbeat applied before it left or none; in the first case A counts the ack, in the second B lists the tablet in the response.
+
+The heartbeat pushes into each confirmed tablet only what takes no consensus lock: the safe time, the follower lag metric and the WAL sync check. It pushes under the grants mutex and only into a tablet that is still active, so a tablet that left, which it does before it shuts down, gets nothing.
+
+On A, for each tablet in the heartbeat that B did not list, the ack raises B's lease watermarks in the queue and notifies the observers on the tablet's notifications strand, as `ResponseFromPeer` does. `UpdateMajorityReplicated` then stores the majority leases and advances the leader's safe time under the replica state lock, ordered with the updates from responses. Storing them on the heartbeat thread instead would make the strand a second writer: the leader's safe time could go back, which `MvccManager::UpdatePropagatedSafeTimeOnLeader` checks, and one tablet holding its lock would delay the acks of all others.
 
 ### Safe time
 

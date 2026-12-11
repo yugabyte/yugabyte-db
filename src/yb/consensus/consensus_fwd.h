@@ -70,7 +70,10 @@ class PostponedApply;
 using PostponedApplyPtr = std::unique_ptr<PostponedApply>;
 
 class MultiRaftHeartbeatBatcher;
+struct DormantGrant;
 struct DormantHeartbeat;
+class DormantFollowerTablet;
+using DormantFollowerTabletPtr = std::shared_ptr<DormantFollowerTablet>;
 using MultiRaftHeartbeatBatcherPtr = std::shared_ptr<MultiRaftHeartbeatBatcher>;
 
 using RaftConsensusPtr = std::shared_ptr<RaftConsensus>;
