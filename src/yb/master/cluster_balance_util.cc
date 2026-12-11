@@ -421,7 +421,7 @@ Status PerTableLoadState::UpdateTablet(TabletInfo *tablet) {
         continue;
       }
 
-      auto ci = GetValidPlacement(ts_uuid);
+      const auto& ci = GetValidPlacement(ts_uuid);
       if (ci.has_value()) {
         placement_to_replicas[*ci].emplace_back(ts_uuid, &replica);
       } else {
@@ -429,6 +429,10 @@ Status PerTableLoadState::UpdateTablet(TabletInfo *tablet) {
         // tablet should no longer live on this tablet server.
         VLOG(3) << "Replica " << ts_uuid << " is in wrong placement";
         tablet_meta.wrong_placement_tablet_servers.insert(ts_uuid);
+        // The lists also hold a tablet server that has a replica of the table.
+        if (ts_outside_placement_.erase(ts_uuid)) {
+          AddToSortedLists(ts_uuid);
+        }
       }
     }
 
@@ -535,10 +539,6 @@ void PerTableLoadState::UpdateTabletServer(std::shared_ptr<TSDescriptor> ts_desc
     }
   }
 
-  // Set as blacklisted if it matches.
-  bool is_blacklisted = (global_state_->blacklisted_servers_.count(ts_uuid) != 0);
-  bool is_leader_blacklisted = (global_state_->leader_blacklisted_servers_.count(ts_uuid) != 0);
-
   // // If the TS is perceived as DEAD then ignore it.
   if (check_ts_liveness_ && !ts_desc->IsLiveAndHasReported()) {
     VLOG(3) << "TS " << ts_uuid << " is DEAD";
@@ -573,6 +573,22 @@ void PerTableLoadState::UpdateTabletServer(std::shared_ptr<TSDescriptor> ts_desc
       break;
     }
   }
+  // The lists hold the tablet servers that the placement of the table allows. UpdateTablet adds
+  // a tablet server outside the placement when it has a replica of the table.
+  if (!GetValidPlacement(ts_uuid)) {
+    VLOG(3) << "TS " << ts_uuid << " is in no placement block of table " << table_id_;
+    ts_outside_placement_.insert(ts_uuid);
+    return;
+  }
+  AddToSortedLists(ts_uuid);
+}
+
+void PerTableLoadState::AddToSortedLists(const TabletServerId& ts_uuid) {
+  const auto& ts_desc = per_ts_meta_.at(ts_uuid).descriptor;
+  // Set as blacklisted if it matches.
+  bool is_blacklisted = (global_state_->blacklisted_servers_.count(ts_uuid) != 0);
+  bool is_leader_blacklisted = (global_state_->leader_blacklisted_servers_.count(ts_uuid) != 0);
+
   sorted_load_.push_back(ts_uuid);
   if (options_->type == ReplicaType::kReadOnly) {
     return;
@@ -646,7 +662,7 @@ Result<bool> PerTableLoadState::CanAddTabletToTabletServer(
   }
 
   // If we ask to use placement information, check against it.
-  const auto to_placement = GetValidPlacement(to_ts);
+  const auto& to_placement = GetValidPlacement(to_ts);
   if (placement_.placement_blocks_size() > 0 && !to_placement.has_value()) {
     YB_LOG_EVERY_N_SECS_OR_VLOG(INFO, 30, 4) << "tablet server " << to_ts << " has placement info "
         << "incompatible with tablet " << tablet_id << ". Not allowing it to host this tablet.";
@@ -675,7 +691,7 @@ Result<bool> PerTableLoadState::CanAddTabletToTabletServer(
     // The source is only removed once the add makes the tablet over-replicated, which an
     // under-replicated tablet never reaches.
     if (!from_ts.empty() && !tablet_meta.is_under_replicated) {
-      const auto from_placement = GetValidPlacement(from_ts);
+      const auto& from_placement = GetValidPlacement(from_ts);
       if (from_placement && cloud_equal_to()(*from_placement, *to_placement)) {
         DCHECK_GT(projected_count, 0);
         --projected_count;
@@ -733,7 +749,11 @@ Result<bool> PerTableLoadState::CanAddTabletToTabletServer(
 }
 
 void PerTableLoadState::CachePlacementBlockMaxReplicas() {
+  // The sorted lists are built from ts_valid_placement_, so the placement is set before them.
+  DCHECK(sorted_load_.empty());
+  DCHECK(ts_outside_placement_.empty());
   placement_block_max_replicas_.clear();
+  ts_valid_placement_.clear();
   for (const auto& pb : placement_.placement_blocks()) {
     placement_block_max_replicas_[pb.cloud_info()] =
         GetEffectiveMaxNumReplicas(pb, placement_.num_replicas());
@@ -783,23 +803,31 @@ bool PerTableLoadState::IsStorageTierEnforced(const std::optional<CloudInfoPB>& 
   return enforced;
 }
 
-std::optional<CloudInfoPB> PerTableLoadState::GetValidPlacement(const TabletServerId& ts_uuid) {
+const std::optional<CloudInfoPB>& PerTableLoadState::GetValidPlacement(
+    const TabletServerId& ts_uuid) {
+  auto [it, inserted] = ts_valid_placement_.try_emplace(ts_uuid);
+  auto& valid_placement = it->second;
+  if (!inserted) {
+    return valid_placement;
+  }
   if (!placement_.placement_blocks().empty()) {
     for (const auto& pb : placement_.placement_blocks()) {
       if (per_ts_meta_[ts_uuid].descriptor->MatchesCloudInfo(pb.cloud_info())) {
         VLOG(4) << "Found matching placement for ts " << ts_uuid
                 << ", placement: " << pb.cloud_info().ShortDebugString();
-        return pb.cloud_info();
+        valid_placement = pb.cloud_info();
+        return valid_placement;
       }
     }
     VLOG(4) << "Found no matching placement for ts " << ts_uuid;
-    return std::nullopt;
+    return valid_placement;
   }
   // Return the cloudInfoPB of TS if no placement policy is specified
   VLOG(4) << "No placement policy is specified so returning default cloud info of ts"
           << " uuid: " << ts_uuid << ", info: "
           << per_ts_meta_[ts_uuid].descriptor->GetCloudInfo().ShortDebugString();
-  return per_ts_meta_[ts_uuid].descriptor->GetCloudInfo();
+  valid_placement = per_ts_meta_[ts_uuid].descriptor->GetCloudInfo();
+  return valid_placement;
 }
 
 Result<bool> PerTableLoadState::CanSelectWrongPlacementReplicaToMove(
@@ -840,8 +868,8 @@ Result<bool> PerTableLoadState::CanSelectWrongPlacementReplicaToMove(
           // Note that we've assumed that for every TS there is a unique placement block
           // to which it can be mapped (see the validation rules in yb_admin-client).
           // If there is no unique placement block then it is simply the C.R.Z of the TS itself.
-          auto ci_from_ts = GetValidPlacement(from_uuid);
-          auto ci_to_ts = GetValidPlacement(to_uuid);
+          const auto& ci_from_ts = GetValidPlacement(from_uuid);
+          const auto& ci_to_ts = GetValidPlacement(to_uuid);
           if (ci_to_ts.has_value() && ci_from_ts.has_value() &&
               TSDescriptor::generate_placement_id(*ci_from_ts) ==
                   TSDescriptor::generate_placement_id(*ci_to_ts)) {
@@ -864,7 +892,7 @@ Result<bool> PerTableLoadState::CanSelectWrongPlacementReplicaToMove(
       }
     }
     if (fallback_to_uuid.empty()) {
-      const auto from_placement = GetValidPlacement(from_uuid);
+      const auto& from_placement = GetValidPlacement(from_uuid);
       const bool blocked_by_max = tablet_meta.is_under_replicated && from_placement &&
           FindWithDefault(tablet_meta.placement_replica_counts, *from_placement, 0uz) >=
               PlacementBlockMaxReplicas(*from_placement);
