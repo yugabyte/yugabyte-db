@@ -277,9 +277,10 @@ DROP TABLE t_simple;
 SELECT * FROM yb_pg_stat_plans /* __YB_STAT_PLANS_SKIP */;
 
 --
--- Statements in a SQL function that cannot be inlined run in the function's
--- memory context, which lives until the outer statement ends.  QPM must not
--- grow that context on every call, whether or not it can hint the statement.
+-- QPM must not grow a non-inlined SQL function's memory context on every
+-- call, whether or not it can hint the statement.  On PG15-based branches
+-- these statements run in that context, which lives until the outer
+-- statement ends; on master they run in the caller's per-row memory.
 --
 SET yb_pg_stat_plans_track = 'all';
 SET pg_stat_statements.track = 'all';

@@ -856,10 +856,9 @@ qpmProcess(QueryDesc *queryDesc)
 
 		CHECK_GLOBALS;
 		/*
-		 * The caller's context can outlive many executions (e.g. statements
-		 * in a SQL function live until the outer statement ends), so allocate
-		 * in the query's context, which standard_ExecutorEnd frees right
-		 * after this hook.
+		 * The caller's context can outlive this execution, so allocate in the
+		 * query's context, which standard_ExecutorEnd frees right after this
+		 * hook.
 		 */
 		oldContext = MemoryContextSwitchTo(queryDesc->estate->es_query_cxt);
 
