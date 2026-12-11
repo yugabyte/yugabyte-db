@@ -1862,6 +1862,9 @@ YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 					if (strcmp(def->defname, "yb_presplit") == 0)
 						continue;
 
+					if (strcmp(def->defname, "parallel_workers") == 0)
+						continue;
+
 					ereport(NOTICE,
 							(errmsg("storage parameter %s is currently ignored "
 									"for ALTER TABLE in YugabyteDB",
