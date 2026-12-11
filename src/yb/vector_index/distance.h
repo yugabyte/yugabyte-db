@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <span>
 #include <type_traits>
 
 #include "yb/common/vector_types.h"
@@ -31,17 +32,18 @@
 
 namespace yb::vector_index {
 
+// YbHnsw chunks persist these values, so they must not change.
 YB_DEFINE_ENUM(DistanceKind,
 
     // Squared Euclidean (L2) distance -- sum of squares between coordinate differences.
-    (kL2Squared)
+    ((kL2Squared, 0))
 
     // Inner product: 1 - (x dot product y).
-    (kInnerProduct)
+    ((kInnerProduct, 1))
 
     // Cosine (Angular) distance. Similar to Inner Product, but it has to normalize the vectors
     // first, so it is more expensive to compute.
-    (kCosine));
+    ((kCosine, 2)));
 
 template<typename T>
 concept ValidDistanceResultType =
@@ -149,9 +151,7 @@ bool IsZeroVector(const Vector& vector) {
 }
 
 // Sums the squares in double, which holds the square of any float.
-template<IndexableVectorType Vector>
-requires std::is_floating_point_v<typename Vector::value_type>
-double SquaredLength(const Vector& vector) {
+inline double SquaredLength(std::span<const float> vector) {
   double result = 0;
   for (auto x : vector) {
     result += static_cast<double>(x) * x;
@@ -160,9 +160,7 @@ double SquaredLength(const Vector& vector) {
 }
 
 // Scales the vector to unit length, leaving a zero vector as is.
-template<IndexableVectorType Vector>
-requires std::is_same_v<typename Vector::value_type, float>
-void NormalizeVector(Vector& vector) {
+inline void NormalizeVector(std::span<float> vector) {
   const auto squared_length = SquaredLength(vector);
   // Rounding to float moves each coordinate by up to half an ulp, so the squared length of a
   // normalized vector differs from 1 by up to an ulp of 1. Leaving such vectors as they are makes

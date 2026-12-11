@@ -317,7 +317,7 @@ class DocVectorIndex {
 
   // Returns true if all inherited parent-tablet chunks have been compacted away.
   // Caches the true result; ComputeParentDataCompacted() is the uncached check.
-  bool ParentDataCompacted();
+  bool ParentDataCompacted() const;
 
   // Whether the row with the specified key belongs to the indexed table.
   bool IsIndexedTableKey(Slice key) const;
@@ -332,7 +332,7 @@ class DocVectorIndex {
   virtual bool ComputeParentDataCompacted() const = 0;
 
   std::atomic<bool> backfill_done_cache_{false};
-  std::atomic<bool> parent_data_compacted_cache_{false};
+  mutable std::atomic<bool> parent_data_compacted_cache_{false};
   std::mutex backfill_status_mutex_;
   Status backfill_status_ GUARDED_BY(backfill_status_mutex_);
   std::atomic<HybridTime> deactivated_hybrid_time_{HybridTime()};

@@ -19,6 +19,7 @@
 #include <boost/container/flat_map.hpp>
 #include <boost/range/iterator_range.hpp>
 
+#include "yb/hnsw/rabitq.h"
 #include "yb/hnsw/types.h"
 
 #include "yb/rocksdb/util/heap.h"
@@ -69,6 +70,8 @@ class SearchCache {
   // data slice. The payload is an empty slice when there is no payload.
   std::pair<vector_index::VectorId, Slice> GetVectorIdAndPayload(size_t vector);
   const std::byte* CoordinatesPtr(size_t vector);
+  // The RaBitQ code of the vector, only for quantized vectors, see Header::rabitq.
+  const std::byte* CodePtr(size_t vector);
 
  private:
   Slice GetVectorDataSlice(size_t vector);
@@ -119,12 +122,29 @@ struct YbHnswSearchContext {
   ExtraTop extra_top;
   NextQueue next;
   SearchCache search_cache;
+
+  // Used only for RaBitQ quantized vectors.
+  RaBitQQuery rabitq_query;
+  // Candidates by the lower bound of their distance.
+  std::vector<HeapEntry> rerank_candidates;
+  // Reranked candidates by their exact distance.
+  Top reranked;
+};
+
+// The query of a search, with its RaBitQ form when vectors are quantized.
+struct YbHnswQuery {
+  const std::byte* vector;
+  const RaBitQQuery* rabitq;
 };
 
 class YbHnswMetric {
  public:
   virtual ~YbHnswMetric() = default;
   virtual HnswDistanceType Distance(const std::byte* lhs, const std::byte* rhs) = 0;
+
+  // The distance of float vectors the metric computes, nullopt for other metrics. Vectors are
+  // quantized only for such metrics.
+  virtual std::optional<vector_index::DistanceKind> Kind() const = 0;
 };
 
 class UsearchMetric : public YbHnswMetric {
@@ -134,6 +154,8 @@ class UsearchMetric : public YbHnswMetric {
   explicit UsearchMetric(const Impl& metric) : impl_(metric) {}
 
   HnswDistanceType Distance(const std::byte* lhs, const std::byte* rhs) override;
+
+  std::optional<vector_index::DistanceKind> Kind() const override;
 
  private:
   unum::usearch::metric_punned_t impl_;
@@ -197,27 +219,37 @@ class YbHnsw {
   // the directory block failed to load, see SearchCache::status().
   std::optional<VectorNo> FindTenantEntry(Slice tenant, SearchCache& cache) const;
 
+  // Checks where the header places coordinates and codes, and prepares rabitq_, see
+  // Header::coordinates_block and Header::rabitq.
+  Status InitLayout();
+
   // Searches starting from entry at its level.
   SearchResult SearchFrom(
-      const std::byte* query_vector, VectorNo entry, const vector_index::SearchOptions& options,
+      const YbHnswQuery& query, VectorNo entry, const vector_index::SearchOptions& options,
       YbHnswSearchContext& context) const;
 
   size_t VectorLevel(VectorNo vector) const;
 
   std::pair<VectorNo, DistanceType> SearchInNonBaseLayers(
-      const std::byte* query_vector, VectorNo entry, SearchCache& cache) const;
+      const YbHnswQuery& query, VectorNo entry, SearchCache& cache) const;
   void SearchInBaseLayer(
-      const std::byte* query_vector, VectorNo best_vector, DistanceType best_dist,
+      const YbHnswQuery& query, VectorNo best_vector, DistanceType best_dist,
       const vector_index::SearchOptions& options, YbHnswSearchContext& context) const;
   SearchResult MakeResult(size_t max_results, YbHnswSearchContext& context) const;
 
-  DistanceType Distance(const std::byte* lhs, size_t vector, SearchCache& cache) const;
+  // Replaces the estimated distances of the candidates in context.top with exact ones, computing
+  // them only for candidates that could be among the max_results closest by their error bounds.
+  void Rerank(const YbHnswQuery& query, size_t max_results, YbHnswSearchContext& context) const;
+
+  // The exact distance, or the estimated one when vectors are quantized.
+  DistanceType Distance(const YbHnswQuery& query, size_t vector, SearchCache& cache) const;
 
   MetricPtr metric_;
   const BlockCachePtr block_cache_;
 
   Header header_;
   FileBlockCachePtr file_block_cache_;
+  std::optional<RaBitQ> rabitq_;
 };
 
 // Looks up the deletions of a YbHnsw, see Header::deletion_block. Keeps the blocks it reads until

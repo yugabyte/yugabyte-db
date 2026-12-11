@@ -217,7 +217,7 @@ class PgVectorIndexTestBase : public PgMiniTestBase {
     return expected;
   }
 
-  unum::usearch::metric_kind_t UsearchMetricKind() const;
+  unum::usearch::metric_punned_t CreateMetric() const;
 
   template <class Vector>
   std::string DistanceToQuery(const Vector& vector) const {
@@ -328,8 +328,7 @@ Result<size_t> PgVectorIndexTestBase::FetchAndVerifyOrder(
   auto query = "SELECT id FROM test" + IndexQuerySuffix(query_vector, limit);
   auto result = VERIFY_RESULT(conn.FetchRows<int64_t>(query));
 
-  unum::usearch::metric_punned_t metric(
-      dimensions_, UsearchMetricKind(), unum::usearch::scalar_kind_t::f32_k);
+  auto metric = CreateMetric();
 
   std::vector<typename unum::usearch::metric_punned_t::result_t> distances;
   distances.reserve(result.size());
