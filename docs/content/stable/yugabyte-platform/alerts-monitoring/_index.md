@@ -66,6 +66,12 @@ Integrate with third-party tools such as Datadog, Dynatrace, OTLP-compatible bac
     icon="fa-thin fa-chart-column">}}
 
   {{<index/item
+    title="Databases"
+    body="Find large or busy databases, tables, and tablets."
+    href="databases/"
+    icon="fa-thin fa-database">}}
+
+  {{<index/item
     title="Latency histogram and P99 latencies"
     body="View latency histogram and P99 latency metrics."
     href="latency-histogram/"
