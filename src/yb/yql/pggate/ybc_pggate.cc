@@ -1624,8 +1624,8 @@ void YBCPgResetOperationsBuffering() {
   pgapi->ResetOperationsBuffering();
 }
 
-void YBCPgClearSessionState() {
-  pgapi->ClearSessionState();
+void YBCPgClearSessionState(uint32_t rolled_back_sub_txn_id) {
+  pgapi->ClearSessionState(rolled_back_sub_txn_id);
 }
 
 YbcStatus YBCPgFlushBufferedOperations(const YbcFlushDebugContext *debug_context) {

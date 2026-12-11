@@ -133,7 +133,10 @@ class PgSession final : public std::enable_shared_from_this<PgSession> {
   Status AdjustOperationsBuffering(int multiple = 1);
 
   Result<SetupPerformOptionsAccessorTag> FlushBufferedEntities(const PgFlushDebugContext& dbg_ctx);
-  SetupPerformOptionsAccessorTag ClearState();
+  // On rollback to a subtransaction pass its id: INSERT ... ON CONFLICT buffers of statements
+  // that started before it belong to statements still running, so they survive.
+  SetupPerformOptionsAccessorTag ClearState(
+      SubTransactionId rolled_back_sub_txn_id = kMinSubTransactionId);
 
   PgIsolationLevel GetIsolationLevel();
 
@@ -187,7 +190,8 @@ class PgSession final : public std::enable_shared_from_this<PgSession> {
 
   InsertOnConflictBuffer& GetInsertOnConflictBuffer(void* plan);
   InsertOnConflictBuffer& GetInsertOnConflictBuffer();
-  void ClearAllInsertOnConflictBuffers();
+  void ClearAllInsertOnConflictBuffers(
+      SubTransactionId min_sub_txn_id = kMinSubTransactionId);
   void ClearInsertOnConflictBuffer(void* plan);
   bool IsInsertOnConflictBufferEmpty() const;
 
@@ -325,7 +329,11 @@ class PgSession final : public std::enable_shared_from_this<PgSession> {
   uint64_t table_cache_min_ysql_catalog_version_ = 0;
   TableCache table_cache_;
 
-  using InsertOnConflictPlanBuffer = std::pair<void *, InsertOnConflictBuffer>;
+  struct InsertOnConflictPlanBuffer {
+    void* plan;
+    SubTransactionId sub_txn_id;  // Active when the statement created the buffer.
+    InsertOnConflictBuffer buffer;
+  };
   std::vector<InsertOnConflictPlanBuffer> insert_on_conflict_buffers_;
 
   PgDocMetrics metrics_;

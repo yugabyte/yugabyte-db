@@ -2360,7 +2360,7 @@ Status PgApiImpl::SetActiveSubTransaction(SubTransactionId id) {
 }
 
 Status PgApiImpl::RollbackToSubTransaction(SubTransactionId id) {
-  const auto status = pg_txn_manager_->RollbackToSubTransaction(ClearSessionState(), id);
+  const auto status = pg_txn_manager_->RollbackToSubTransaction(ClearSessionState(id), id);
   VLOG_WITH_FUNC(4) << "id: " << id << ", error: " << status;
   return status;
 }
@@ -2821,9 +2821,10 @@ Result<tserver::PgServersMetricsResponsePB> PgApiImpl::ServersMetrics() {
     return pg_client_.ServersMetrics();
 }
 
-SetupPerformOptionsAccessorTag PgApiImpl::ClearSessionState() {
+SetupPerformOptionsAccessorTag PgApiImpl::ClearSessionState(
+    SubTransactionId rolled_back_sub_txn_id) {
   fk_reference_cache_.Clear();
-  return pg_session_->ClearState();
+  return pg_session_->ClearState(rolled_back_sub_txn_id);
 }
 
 bool PgApiImpl::HasCronLease() const { return tserver_shared_object_.HasCronLease(); }
