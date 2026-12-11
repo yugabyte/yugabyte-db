@@ -26,6 +26,12 @@
 #
 # The whole-program link needs ~13 GiB of free RAM (same gate as yb_release's server link).
 #
+# On macOS, where no full-LTO third-party archive is published, the shim is a dynamic build:
+# lib/ holds libyb_thin_client.dylib and every non-system dylib it loads, all loading each other
+# through @loader_path (python/yugabyte/thin_client_mac_bundle.py). It builds in the external
+# build root (<src>__build), so --no-tcmalloc does not reconfigure the in-tree build of the same
+# build type.
+#
 # usage: src/yb/thin_client/yb_release [build_type]     (build_type defaults to "release")
 #        --destination <dir>   also copy the tarball into <dir> (like yb_release --destination)
 
@@ -51,8 +57,59 @@ validate_build_type "$build_type"
 activate_virtualenv
 set_pythonpath
 
-readonly lib_name="libyb_thin_client.so"
 readonly cmake_target="yb_thin_client"
+
+# Packages the contents of $1 as lib/, with the header and version file, into $YB_SRC_ROOT/build.
+package_release() {
+  local lib_stage=$1
+  local version commit arch system pkg_name stage pkg_dir release_dir tarball
+  version=$( tr -d '[:space:]' < "$yb_src_root/version.txt" 2>/dev/null || echo "0.0.0.0" )
+  commit=$( cd "$yb_src_root" && git rev-parse --short HEAD 2>/dev/null || echo unknown )
+  arch=$( uname -m )
+  system=$( uname -s | tr '[:upper:]' '[:lower:]' )
+  pkg_name="yb_thin_client-${version}-${commit}-${build_type}-${system}-${arch}"
+
+  stage=$( mktemp -d )
+  pkg_dir="$stage/$pkg_name"
+  mkdir -p "$pkg_dir/lib" "$pkg_dir/include"
+  cp -R "$lib_stage"/. "$pkg_dir/lib/"
+  cp "$script_dir/yb_thin_client.h" "$pkg_dir/include/yb_thin_client.h"
+  cp "$yb_src_root/version.txt" "$pkg_dir/version.txt"
+
+  release_dir="$yb_src_root/build"
+  mkdir -p "$release_dir"
+  tarball="$release_dir/${pkg_name}.tar.gz"
+  tar -czf "$tarball" -C "$stage" "$pkg_name"
+  rm -rf "$stage"
+  log "Packaged: $tarball ($( du -h "$tarball" | cut -f1 ))"
+
+  if [[ -n "$destination" ]]; then
+    [[ -d "$destination" ]] || fatal "Destination $destination is not a directory"
+    cp "$tarball" "$destination/"
+    log "Copied to $destination/${pkg_name}.tar.gz"
+  fi
+}
+
+if is_mac; then
+  export YB_USE_EXTERNAL_BUILD_ROOT=1
+  mkdir -p "${yb_src_root}__build"
+  log "Building $cmake_target (dynamic, no tcmalloc, $build_type)"
+  build_log=$( mktemp )
+  YB_BUILD_TESTS=false "$yb_src_root/yb_build.sh" "$build_type" --no-tcmalloc --skip-java \
+    --target "$cmake_target" 2>&1 | tee "$build_log"
+  build_root=$( grep -E '^Build directory' "$build_log" | tail -1 |
+                sed -E 's/^[^:]*:[[:space:]]*//' )
+  rm -f "$build_log"
+  [[ -d "$build_root" ]] || fatal "Could not determine the build root from the build output"
+
+  bundle_dir=$( mktemp -d )
+  python3 -m yugabyte.thin_client_mac_bundle --build-root "$build_root" --output-dir "$bundle_dir"
+  package_release "$bundle_dir"
+  rm -rf "$bundle_dir"
+  exit 0
+fi
+
+readonly lib_name="libyb_thin_client.so"
 
 # Configure only; the closure is compiled below. Building the yb_thin_client .so *target* would drag
 # in ~14000 files never linked into the client, because in ninja it carries order-only edges onto
@@ -173,28 +230,7 @@ if [[ -n $unexpected_needed ]]; then
     "${unexpected_needed//$'\n'/ }"
 fi
 
-version=$( tr -d '[:space:]' < "$yb_src_root/version.txt" 2>/dev/null || echo "0.0.0.0" )
-commit=$( cd "$yb_src_root" && git rev-parse --short HEAD 2>/dev/null || echo unknown )
-arch=$( uname -m )
-system=$( uname -s | tr '[:upper:]' '[:lower:]' )
-pkg_name="yb_thin_client-${version}-${commit}-${build_type}-${system}-${arch}"
-
-stage=$( mktemp -d )
-pkg_dir="$stage/$pkg_name"
-mkdir -p "$pkg_dir/lib" "$pkg_dir/include"
-cp "$lto_out" "$pkg_dir/lib/$lib_name"
-cp "$script_dir/yb_thin_client.h" "$pkg_dir/include/yb_thin_client.h"
-cp "$yb_src_root/version.txt" "$pkg_dir/version.txt"
-
-release_dir="$yb_src_root/build"
-mkdir -p "$release_dir"
-tarball="$release_dir/${pkg_name}.tar.gz"
-tar -czf "$tarball" -C "$stage" "$pkg_name"
-rm -rf "$stage"
-log "Packaged: $tarball ($( du -h "$tarball" | cut -f1 ))"
-
-if [[ -n "$destination" ]]; then
-  [[ -d "$destination" ]] || fatal "Destination $destination is not a directory"
-  cp "$tarball" "$destination/"
-  log "Copied to $destination/${pkg_name}.tar.gz"
-fi
+lib_stage=$( mktemp -d )
+cp "$lto_out" "$lib_stage/$lib_name"
+package_release "$lib_stage"
+rm -rf "$lib_stage"
