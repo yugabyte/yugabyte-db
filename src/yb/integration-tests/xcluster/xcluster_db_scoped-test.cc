@@ -1286,9 +1286,9 @@ TEST_F_EX(XClusterDBScopedTest, VectorIndexUpdatesWithDifferentTabletLayouts,
   TestVectorIndexUpdatesWithDifferentTabletLayouts();
 }
 
-// A table which writes no reverse mapping sends empty delete_vector_ids, which only mark the
-// vector deletion. Every target tablet holding rows of the batch has to mark it too, or its
-// searches skip the row check and return rows at the vectors left in the index.
+// A table which writes no reverse mapping sends the replaced vector ids in delete_vector_ids too.
+// Every target tablet holding rows of the batch has to mark the vector deletion, or its searches
+// skip the row check and return rows at the vectors left in the index.
 TEST_F_EX(XClusterDBScopedTest, VectorIndexStoredPayloadUpdatesWithDifferentTabletLayouts,
           XClusterDBScopedAutomaticModeTest) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;

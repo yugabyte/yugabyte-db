@@ -15,6 +15,7 @@
 
 #include <mutex>
 #include <optional>
+#include <span>
 
 #include "yb/common/column_id.h"
 #include "yb/common/doc_hybrid_time.h"
@@ -45,6 +46,7 @@
 #include "yb/util/strongly_typed_bool.h"
 
 #include "yb/vector_index/vector_index_fwd.h"
+#include "yb/vector_index/vector_lsm_deletions.h"
 
 namespace yb {
 
@@ -155,6 +157,9 @@ class DocVectorIndexContext {
 
   // Blocks until the WAL entry with op_id is durable, see VectorLSMOptions::wait_frontier_durable.
   virtual void WaitWalDurable(const OpId& op_id) const = 0;
+
+  // See VectorLSMOptions::deletions_cutoff.
+  virtual Result<HybridTime> DeletionsCutoff() const = 0;
 };
 
 using DocVectorIndexContextPtr = std::unique_ptr<DocVectorIndexContext>;
@@ -181,6 +186,11 @@ struct InsertOptions {
       rocksdb::Cache::ReservationMode::kAlways;
   // See vector_index::VectorLSMInsertContext::chunk_holds.
   vector_index::VectorLSMChunkHolds* chunk_holds = nullptr;
+  // See vector_index::VectorLSMInsertContext::deletions.
+  std::span<const vector_index::VectorLSMDeletion> deletions = {};
+  // The write times of the entries are hybrid times of an xCluster source, while the deletions are
+  // at local ones, so they give no VectorLSMInsertContext::min_vector_hybrid_time.
+  bool source_write_times = false;
 };
 
 class DocVectorIndex {

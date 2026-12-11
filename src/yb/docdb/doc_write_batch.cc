@@ -949,8 +949,7 @@ void DocWriteBatch::MoveToWriteBatchPB(LWKeyValueWriteBatchPB *kv_pb) const {
       kv_pair->set_pk_is_known(static_cast<bool>(entry.pk_is_known));
     }
   }
-  // Empty ids only mark the vector deletion, see MarkVectorDeletion.
-  if (has_vector_deletion_) {
+  if (!delete_vector_ids_.empty()) {
     kv_pb->dup_delete_vector_ids(delete_vector_ids_.AsSlice());
     if (FLAGS_vector_index_delete_list_after_rows) {
       kv_pb->set_delete_vector_ids_after_rows(true);
