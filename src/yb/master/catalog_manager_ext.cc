@@ -1973,6 +1973,12 @@ void CatalogManager::CheckUniverseKeyUsage(
     } else {
       servers = UniverseKeyUsageServers(usage);
       encryption_info = ClusterConfig()->LockForRead()->pb.encryption_info();
+      if (servers.ok()) {
+        auto status = AddBlockersForFilesFromOutsideUniverse(usage);
+        if (!status.ok()) {
+          servers = status;
+        }
+      }
     }
   }
   if (!servers.ok()) {
@@ -2092,6 +2098,71 @@ void CatalogManager::CheckFileRelocationsSinceUsage(
       });
 }
 
+std::vector<xcluster::ReplicationGroupId> CatalogManager::ReplicationGroupsBeingBootstrapped() {
+  std::vector<xcluster::ReplicationGroupId> result;
+  SharedLock lock(mutex_);
+  for (const auto& [replication_group_id, bootstrap_info] : universe_replication_bootstrap_map_) {
+    auto l = bootstrap_info->LockForRead();
+    if (!l->is_done() && !l->is_deleted_or_failed()) {
+      result.push_back(replication_group_id);
+    }
+  }
+  return result;
+}
+
+Result<std::vector<TxnSnapshotId>> CatalogManager::ImportedSnapshotsNotRestored() {
+  auto& coordinator = master_->snapshot_coordinator();
+  ListSnapshotRestorationsResponsePB restorations;
+  RETURN_NOT_OK(coordinator.ListRestorations(
+      TxnSnapshotRestorationId::Nil(), TxnSnapshotId::Nil(), &restorations));
+  std::set<std::string> restored;
+  for (const auto& restoration : restorations.restorations()) {
+    if (restoration.entry().state() == SysSnapshotEntryPB::RESTORED) {
+      restored.insert(restoration.entry().snapshot_id());
+    }
+  }
+  ListSnapshotsDetailOptionsPB options;
+  options.set_show_namespace_details(false);
+  options.set_show_udtype_details(false);
+  options.set_show_table_details(false);
+  options.set_show_tablet_details(false);
+  ListSnapshotsResponsePB snapshots;
+  RETURN_NOT_OK(coordinator.ListSnapshots(
+      TxnSnapshotId::Nil(), /* list_deleted= */ false, options, &snapshots));
+  std::vector<TxnSnapshotId> result;
+  for (const auto& snapshot : snapshots.snapshots()) {
+    if (snapshot.entry().imported() && !restored.contains(snapshot.id())) {
+      result.push_back(TryFullyDecodeTxnSnapshotId(snapshot.id()));
+    }
+  }
+  return result;
+}
+
+Status CatalogManager::AddBlockersForFilesFromOutsideUniverse(
+    GetUniverseKeyUsageResponsePB* usage) {
+  std::vector<std::string> reasons;
+  for (const auto& replication_group_id : ReplicationGroupsBeingBootstrapped()) {
+    reasons.push_back(Format(
+        "xCluster replication group $0 is being bootstrapped, which copies files from the source "
+        "universe. Retry after it finishes", replication_group_id));
+  }
+  for (const auto& snapshot_id : VERIFY_RESULT(ImportedSnapshotsNotRestored())) {
+    reasons.push_back(Format(
+        "Imported snapshot $0 is not restored, so files from another universe may still be "
+        "copied into it, as in a backup restore. Restore or delete it, then retry", snapshot_id));
+  }
+  // Checked before and after collection, so the same operation can be found twice.
+  for (const auto& reason : reasons) {
+    const auto& blockers = usage->blockers();
+    if (std::none_of(blockers.begin(), blockers.end(), [&reason](const auto& blocker) {
+          return blocker.reason() == reason;
+        })) {
+      AddUniverseKeyUsageBlocker("", reason, usage);
+    }
+  }
+  return Status::OK();
+}
+
 Status CatalogManager::FinishUniverseKeyUsage(
     GetUniverseKeyUsageResponsePB* usage, const std::set<TabletServerId>& queried,
     const EncryptionInfoPB& encryption_info_at_start, const LeaderEpoch& epoch,
@@ -2101,6 +2172,7 @@ Status CatalogManager::FinishUniverseKeyUsage(
       leader_lock.IsInitializedAndIsLeader() && leader_lock.epoch() == epoch, IllegalState,
       "Master leadership changed while collecting universe key usage. Retry");
   AddBlockersForNewTabletServers(*master_->ts_manager(), queried, usage);
+  RETURN_NOT_OK(AddBlockersForFilesFromOutsideUniverse(usage));
   // After a rotation, or disabling encryption, during collection, a tserver that already reported
   // may have started using a key it did not report.
   if (!pb_util::ArePBsEqual(

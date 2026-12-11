@@ -36,6 +36,9 @@
 #include "yb/integration-tests/cluster_verifier.h"
 
 #include "yb/master/encryption_manager.h"
+#include "yb/master/master_backup.proxy.h"
+
+#include "yb/rpc/rpc_controller.h"
 
 #include "yb/tablet/metadata.pb.h"
 
@@ -871,6 +874,42 @@ TEST_F_EX(EncryptionTest, RemoveRefusesRemoteBootstrapAfterWalk, EncryptionKeyRe
   ASSERT_STR_CONTAINS(result.ToString(), new_ts->uuid());
   ASSERT_STR_CONTAINS(
       result.ToString(), "operations moved files while universe key usage was collected");
+}
+
+// A backup restore copies files from another universe into an imported snapshot before restoring
+// it, and no tablet server counts that copy, so an imported snapshot that is not restored blocks
+// removal until it is restored or deleted.
+TEST_F_EX(EncryptionTest, KeyUsageReportsUnrestoredImportedSnapshot, EncryptionKeyRetirementTest) {
+  WriteWorkload(0, kNumKeys);
+  auto proxy = external_mini_cluster()->GetLeaderMasterProxy<master::MasterBackupProxy>();
+  master::CreateSnapshotRequestPB create_req;
+  create_req.add_tables()->set_table_id(table_->id());
+  create_req.set_imported(true);
+  master::CreateSnapshotResponsePB create_resp;
+  rpc::RpcController create_rpc;
+  create_rpc.set_timeout(30s);
+  ASSERT_OK(proxy.CreateSnapshot(create_req, &create_resp, &create_rpc));
+  ASSERT_FALSE(create_resp.has_error()) << create_resp.ShortDebugString();
+
+  auto resp = ASSERT_RESULT(yb_admin_client_->GetUniverseKeyUsage());
+  ASSERT_EQ(resp.blockers_size(), 1) << resp.ShortDebugString();
+  ASSERT_STR_CONTAINS(resp.blockers(0).reason(), "Imported snapshot");
+  auto result = yb_admin_client_->RemoveUniverseKeys({current_key_id_});
+  ASSERT_NOK(result);
+  ASSERT_STR_CONTAINS(result.ToString(), "Imported snapshot");
+
+  master::DeleteSnapshotRequestPB delete_req;
+  delete_req.set_snapshot_id(create_resp.snapshot_id());
+  master::DeleteSnapshotResponsePB delete_resp;
+  rpc::RpcController delete_rpc;
+  delete_rpc.set_timeout(30s);
+  ASSERT_OK(proxy.DeleteSnapshot(delete_req, &delete_resp, &delete_rpc));
+  ASSERT_FALSE(delete_resp.has_error()) << delete_resp.ShortDebugString();
+  ASSERT_OK(LoggedWaitFor([&]() -> Result<bool> {
+    auto resp = VERIFY_RESULT(yb_admin_client_->GetUniverseKeyUsage());
+    LOG(INFO) << "Universe key usage: " << resp.ShortDebugString();
+    return resp.blockers().empty();
+  }, 60s, "Wait for the deleted imported snapshot to stop blocking"));
 }
 
 // Each tserver reports the key it encrypts new files with, even before it has written any file

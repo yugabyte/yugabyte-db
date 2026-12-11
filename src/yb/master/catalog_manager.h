@@ -3590,6 +3590,20 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const EncryptionInfoPB& encryption_info_at_start, const LeaderEpoch& epoch,
       const UniverseKeyUsageFinish& finish);
 
+  // Files copied in from another universe are under that universe's keys, and no tablet server
+  // counts the copy: a backup restore copies files into an imported snapshot before restoring it,
+  // and an xCluster bootstrap transfers the source universe's snapshot files. Adds a blocker to
+  // usage for each imported snapshot not yet restored and each xCluster bootstrap in progress.
+  // Checked before and after collection: a copy that both starts and is restored in between is
+  // restored on each tablet server while its relocations are counted, or before its walk.
+  Status AddBlockersForFilesFromOutsideUniverse(GetUniverseKeyUsageResponsePB* usage)
+      EXCLUDES(mutex_);
+
+  std::vector<xcluster::ReplicationGroupId> ReplicationGroupsBeingBootstrapped() EXCLUDES(mutex_);
+
+  // Imported snapshots with no completed restoration.
+  Result<std::vector<TxnSnapshotId>> ImportedSnapshotsNotRestored();
+
   // Adds the registry's keys to usage. Runs under the leader lock.
   Status AddRegistryToUniverseKeyUsage(GetUniverseKeyUsageResponsePB* usage);
 
