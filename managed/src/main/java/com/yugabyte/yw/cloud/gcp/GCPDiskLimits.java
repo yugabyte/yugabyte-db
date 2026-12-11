@@ -90,12 +90,13 @@ public final class GCPDiskLimits {
 
   private GCPDiskLimits() {}
 
-  public static List<BaselineDiskLimit> forAllStorageTypes(String instanceTypeCode, int numCores) {
-    return forAllStorageTypes(TABLES, instanceTypeCode, numCores);
+  public static List<BaselineDiskLimit> getBaselineDiskLimits(
+      String instanceTypeCode, int numCores) {
+    return getBaselineDiskLimits(TABLES, instanceTypeCode, numCores);
   }
 
   @VisibleForTesting
-  static List<BaselineDiskLimit> forAllStorageTypes(
+  static List<BaselineDiskLimit> getBaselineDiskLimits(
       Tables tables, String instanceTypeCode, int numCores) {
     List<BaselineDiskLimit> result = new ArrayList<>();
     if (StringUtils.isBlank(instanceTypeCode)) {
@@ -150,7 +151,7 @@ public final class GCPDiskLimits {
   public static boolean setLimits(
       InstanceTypeDetails details, String instanceTypeCode, int numCores) {
     try {
-      List<BaselineDiskLimit> limits = forAllStorageTypes(instanceTypeCode, numCores);
+      List<BaselineDiskLimit> limits = getBaselineDiskLimits(instanceTypeCode, numCores);
       details.baselineDiskLimits = limits.isEmpty() ? null : limits;
       return !limits.isEmpty();
     } catch (Exception e) {

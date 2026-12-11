@@ -20,15 +20,19 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableList;
 import com.typesafe.config.Config;
+import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
+import com.yugabyte.yw.cloud.PublicCloudConstants.Tenancy;
 import com.yugabyte.yw.common.ConfigHelper;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.models.InstanceType.BaselineDiskLimit;
 import com.yugabyte.yw.models.InstanceType.InstanceTypeDetails;
 import com.yugabyte.yw.models.InstanceType.VolumeType;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -457,5 +461,59 @@ public class InstanceTypeTest extends FakeDBApplication {
     logicalInstanceType.setMemSizeGB(12.0);
     logicalInstanceType.setInstanceTypeDetails(details);
     InstanceType.validateInstanceType(azuProvider.getUuid(), logicalInstanceType);
+  }
+
+  private static List<BaselineDiskLimit> diskLimits(Double throughputMBps, Integer iops) {
+    BaselineDiskLimit limit = new BaselineDiskLimit();
+    limit.throughputMBps = throughputMBps;
+    limit.iops = iops;
+    return Collections.singletonList(limit);
+  }
+
+  private InstanceTypeDetails loadDetails(String code) {
+    return InstanceType.get(defaultProvider.getUuid(), code).getInstanceTypeDetails();
+  }
+
+  @Test
+  public void testUpdateBaselineDiskLimitsKeepsOtherDetails() {
+    defaultDetails.tenancy = Tenancy.Shared;
+    defaultDetails.arch = Architecture.x86_64;
+    InstanceType.upsert(defaultProvider.getUuid(), "c5.large", 2, 4.0, defaultDetails);
+    InstanceType stale = InstanceType.get(defaultProvider.getUuid(), "c5.large");
+    // Another writer changes the row after the caller loaded it.
+    InstanceType other = InstanceType.get(defaultProvider.getUuid(), "c5.large");
+    other.getInstanceTypeDetails().volumeDetailsList.get(0).volumeSizeGB = 500;
+    other.save();
+
+    assertTrue(
+        InstanceType.updateBaselineDiskLimits(
+            stale.getIdKey().getProviderUuid(),
+            stale.getInstanceTypeCode(),
+            diskLimits(81.25, 4000)));
+
+    InstanceTypeDetails details = loadDetails("c5.large");
+    assertEquals(diskLimits(81.25, 4000), details.baselineDiskLimits);
+    assertEquals(500, details.volumeDetailsList.get(0).volumeSizeGB.intValue());
+    assertEquals(Tenancy.Shared, details.tenancy);
+    assertEquals(Architecture.x86_64, details.arch);
+  }
+
+  @Test
+  public void testUpdateBaselineDiskLimitsReplacesExistingLimits() {
+    defaultDetails.baselineDiskLimits = diskLimits(50.0, 3000);
+    InstanceType.upsert(defaultProvider.getUuid(), "c5.large", 2, 4.0, defaultDetails);
+
+    assertTrue(
+        InstanceType.updateBaselineDiskLimits(
+            defaultProvider.getUuid(), "c5.large", diskLimits(81.25, 4000)));
+
+    assertEquals(diskLimits(81.25, 4000), loadDetails("c5.large").baselineDiskLimits);
+  }
+
+  @Test
+  public void testUpdateBaselineDiskLimitsMissingRow() {
+    assertFalse(
+        InstanceType.updateBaselineDiskLimits(
+            defaultProvider.getUuid(), "c5.large", diskLimits(81.25, 4000)));
   }
 }

@@ -17,6 +17,7 @@ import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import io.ebean.DB;
 import io.ebean.ExpressionList;
 import io.ebean.Finder;
 import io.ebean.Junction;
@@ -222,6 +223,30 @@ public class InstanceType extends Model {
     validateInstanceType(providerUuid, instanceType);
     instanceType.save();
     return instanceType;
+  }
+
+  /**
+   * Sets baselineDiskLimits in the stored details without writing the rest of the details, so a
+   * change made to the row by another writer is kept. The read and the write happen in one
+   * statement.
+   *
+   * @return false if no row was updated: the row is gone or has no details
+   */
+  public static boolean updateBaselineDiskLimits(
+      UUID providerUuid, String instanceTypeCode, List<BaselineDiskLimit> limits) {
+    // instance_type_details is json, and jsonb_set needs jsonb.
+    String sql =
+        "UPDATE instance_type SET instance_type_details = cast(jsonb_set("
+            + "cast(instance_type_details as jsonb), '{baselineDiskLimits}',"
+            + " cast(:limits as jsonb)) as json)"
+            + " WHERE provider_uuid = :providerUuid AND instance_type_code = :code"
+            + " AND jsonb_typeof(cast(instance_type_details as jsonb)) = 'object'";
+    return DB.sqlUpdate(sql)
+            .setParameter("limits", Json.toJson(limits).toString())
+            .setParameter("providerUuid", providerUuid)
+            .setParameter("code", instanceTypeCode)
+            .execute()
+        > 0;
   }
 
   /**
@@ -545,15 +570,17 @@ public class InstanceType extends Model {
     @ApiModelProperty(value = "Architecture for the instance.")
     public Architecture arch;
 
-    // Empty when unknown, e.g. the cloud lookup failed or the instance type has no published limit.
+    // Null when not looked up yet or the lookup failed, so the backfill tries again. Empty when an
+    // AWS or Azure lookup found no published limits, or no region of the provider offers the type,
+    // so the backfill does not call the cloud again; a refresh of the instance types clears it.
     // AWS and Azure store one entry with no storage type. GCP limits also depend on the disk type,
     // so GCP stores one entry per storage type that has published limits for the instance, and
     // none for the rest.
     @ApiModelProperty(
         value =
             "Baseline disk limits of the instance. An entry with no storage type applies to every"
-                + " storage type.")
-    @JsonInclude(Include.NON_EMPTY)
+                + " storage type. Empty when the cloud publishes no limits for the instance type.")
+    @JsonInclude(Include.NON_NULL)
     public List<BaselineDiskLimit> baselineDiskLimits;
 
     public void setVolumeDetailsList(int volumeCount, int volumeSizeGB, VolumeType volumeType) {
