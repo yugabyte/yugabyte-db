@@ -5,7 +5,6 @@ linkTitle: Faster writes to new tables
 description: Speed up writes into tables that the same transaction created or rebuilt.
 headcontent: Skip the provisional-write step when loading a table the same transaction created
 tags:
-  feature: early-access
   other: ysql
 menu:
   stable:
@@ -15,7 +14,7 @@ menu:
 type: docs
 ---
 
-YugabyteDB speeds up statements that load data into a table the same transaction just created or rebuilt. The optimization is {{<tags/feature/ea idea="2337">}} and available in v2026.1.2 and later. It is enabled by default for statements run on their own, outside an explicit transaction block, and requires no application change.
+YugabyteDB speeds up statements that load data into a table the same transaction just created or rebuilt. The optimization is enabled by default, both for statements run on their own and inside explicit transaction blocks, and requires no application change.
 
 {{<lead link="../../../architecture/transactions/skip-intents/">}}
 For write-path details, concurrent-reader behavior, and compatibility, see [Skip intents optimization](../../../architecture/transactions/skip-intents/).
@@ -58,15 +57,9 @@ The optimization applies to writes into a relation that the current transaction 
 
 Adding or dropping a primary key rebuilds the whole table in YugabyteDB, because rows are physically stored in primary-key order. These statements benefit more in YugabyteDB than the same statements would in PostgreSQL, where `ADD PRIMARY KEY` only builds an index.
 
-By default this applies to statements run on their own. To use it inside `BEGIN` … `COMMIT`, see [Use it inside transaction blocks](#use-it-inside-transaction-blocks).
-
 ## Use it inside transaction blocks
 
-{{<tags/feature/ea idea="2337">}} To use the optimization inside explicit transaction blocks, set the YB-TServer flag `ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks` to true. This also requires [Read Committed isolation](../isolation-levels/#read-committed-isolation) and [transactional DDL](../../../architecture/transactions/transactional-ddl/).
-
-Because `ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks` is a preview flag, add it to the [`allowed_preview_flags_csv`](../../../reference/configuration/yb-tserver/#allowed-preview-flags-csv) list before you set it. See [Enable for transaction blocks](../../../architecture/transactions/skip-intents/#enable-for-transaction-blocks) for the full flag list and a yugabyted example.
-
-A load then looks like this:
+The optimization also applies inside explicit transaction blocks (`BEGIN` … `COMMIT`), so you can create a table and load it in separate statements:
 
 ```plpgsql
 BEGIN;
@@ -75,7 +68,31 @@ COPY staging FROM '/data/load.csv' WITH (FORMAT csv);
 COMMIT;
 ```
 
-With this enabled, the optimization also covers statements inside `DO` blocks, inside procedures called with `CALL`, and inside trigger bodies.
+It also covers statements inside `DO` blocks, inside procedures called with `CALL`, and inside trigger bodies.
+
+Inside a transaction block, the optimization requires [transactional DDL](../../../architecture/transactions/transactional-ddl/), and applies under Read Committed and Repeatable Read isolation. For details, see [Transaction blocks](../../../architecture/transactions/skip-intents/#transaction-blocks).
+
+## Pre-split large target tables
+
+YugabyteDB does not automatically split a table until the transaction that created it commits. A `CREATE TABLE AS` or materialized view therefore loads all its rows into the table's initial tablets. For loads of a terabyte or more, this can make the load noticeably slower than loading into a table that already has enough tablets.
+
+For very large loads, create a hash-sharded table with enough tablets up front using [SPLIT INTO](../../../api/ysql/the-sql-language/statements/ddl_create_table/#split-into), and load it in the same transaction block:
+
+```plpgsql
+BEGIN;
+CREATE TABLE orders_copy (
+  id bigint,
+  customer_id int,
+  total numeric,
+  PRIMARY KEY (id HASH)
+) SPLIT INTO 48 TABLETS;
+INSERT INTO orders_copy SELECT id, customer_id, total FROM orders;
+COMMIT;
+```
+
+Because the table is created and loaded in the same transaction, the `INSERT` still gets the optimization, and the load is spread across all the tablets from the start.
+
+The YB-Master flag [enable_tablet_split_of_uncommitted_ysql_tables](../../../reference/configuration/yb-master/#enable-tablet-split-of-uncommitted-ysql-tables) controls whether tables can be split before the transaction that created them commits.
 
 ## Limitations
 
@@ -86,8 +103,8 @@ The following are not sped up. Statements still succeed; they use the normal wri
 - After a [SAVEPOINT](../../ysql-language-features/advanced-features/savepoints/), or inside a PL/pgSQL block with an `EXCEPTION` clause.
 - Databases that have a publication or a CDC stream.
 - `REFRESH MATERIALIZED VIEW CONCURRENTLY`.
-- Statements inside a transaction block under Repeatable Read or Serializable isolation, even with the preview setting enabled. Statements run on their own still benefit at every isolation level.
+- Statements inside a transaction block under Serializable isolation. Statements run on their own still benefit at every isolation level.
 
 If concurrent sessions may query the table while it is being loaded, turn the optimization off for that work, or see [Concurrent readers](../../../architecture/transactions/skip-intents/#concurrent-readers).
 
-For session settings and flags, see [`yb_enable_new_relation_fastpath_write`](../../../reference/configuration/yb-tserver/#yb-enable-new-relation-fastpath-write).
+For session settings and flags, see [yb_enable_new_relation_fastpath_write](../../../reference/configuration/yb-tserver/#yb-enable-new-relation-fastpath-write).
