@@ -5583,7 +5583,7 @@ yb_op_is_btree_equality(Oid opno)
  * Widening either would let more OR-arm cases derive.  See issue #31672.
  */
 static Expr *
-yb_find_eq_const_for_var_in_clauses(Var *var, List *clauses)
+yb_find_eq_const_for_var_in_clauses(Var *var, List *clauses, bool hash_only)
 {
 	ListCell   *lc;
 
@@ -5613,24 +5613,25 @@ yb_find_eq_const_for_var_in_clauses(Var *var, List *clauses)
 			rightop = (Node *) ((RelabelType *) rightop)->arg;
 
 		/*
-		 * The Const is substituted in place of the Var, so it must be
-		 * non-null (a Var = NULL binding does not pin the column to a value)
-		 * and must have the column's type or be an integer of another width,
-		 * which yb_expr_as_var_type converts --- see
-		 * yb_safe_to_substitute_for_var.
+		 * The Const is substituted in place of the Var, so it must be a value
+		 * yb_safe_to_substitute_for_var accepts.
 		 */
 		if (IsA(leftop, Var) && IsA(rightop, Const) &&
 			((Var *) leftop)->varno == var->varno &&
 			((Var *) leftop)->varattno == var->varattno &&
-			!((Const *) rightop)->constisnull &&
-			yb_safe_to_substitute_for_var((Expr *) rightop, var))
+			yb_safe_to_substitute_for_var((Expr *) rightop, var,
+										  opexpr->inputcollid,
+										  get_mergejoin_opfamilies(opexpr->opno),
+										  hash_only))
 			return (Expr *) rightop;
 
 		if (IsA(rightop, Var) && IsA(leftop, Const) &&
 			((Var *) rightop)->varno == var->varno &&
 			((Var *) rightop)->varattno == var->varattno &&
-			!((Const *) leftop)->constisnull &&
-			yb_safe_to_substitute_for_var((Expr *) leftop, var))
+			yb_safe_to_substitute_for_var((Expr *) leftop, var,
+										  opexpr->inputcollid,
+										  get_mergejoin_opfamilies(opexpr->opno),
+										  hash_only))
 			return (Expr *) leftop;
 	}
 	return NULL;
@@ -5641,6 +5642,7 @@ typedef struct
 {
 	Index		relid;
 	List	   *clauses;
+	bool		hash_only;		/* see yb_expr_hashes_only_vars */
 	bool		failed;
 } YbSubstConstsContext;
 
@@ -5659,7 +5661,8 @@ yb_substitute_consts_mutator(Node *node, void *context)
 		if (var->varno == ctx->relid && var->varattno > 0)
 		{
 			Expr	   *constval =
-				yb_find_eq_const_for_var_in_clauses(var, ctx->clauses);
+				yb_find_eq_const_for_var_in_clauses(var, ctx->clauses,
+													ctx->hash_only);
 
 			if (constval)
 				return (Node *) yb_expr_as_var_type(copyObject(constval), var);
@@ -5691,6 +5694,7 @@ yb_try_derive_equal_from_clauses(PlannerInfo *root, Index relid,
 
 	context.relid = relid;
 	context.clauses = clauses;
+	context.hash_only = yb_expr_hashes_only_vars(generation_expr);
 	context.failed = false;
 
 	substituted = (Expr *)
