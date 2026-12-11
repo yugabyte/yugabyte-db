@@ -53,10 +53,12 @@
 #include "yb/yql/pgwrapper/pg_vector_index_test_base.h"
 
 DECLARE_bool(enable_automatic_tablet_splitting);
+DECLARE_bool(enable_load_balancing);
 DECLARE_bool(vector_index_enable_compactions);
 DECLARE_bool(TEST_disable_apply_committed_transactions);
 DECLARE_bool(TEST_disable_wal_retention_time);
 DECLARE_bool(TEST_fail_vector_index_backfill);
+DECLARE_bool(TEST_skip_election_when_fail_detected);
 DECLARE_bool(TEST_skip_process_apply);
 DECLARE_int32(log_min_segments_to_retain);
 DECLARE_int32(retryable_request_timeout_secs);
@@ -1344,9 +1346,13 @@ TEST_P(PgVectorIndexBootstrapTest, RemoveIndexDuringBackfillInsert) {
 
   num_pre_split_tablets_ = 1;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+  // A leader move to the parked follower would make CREATE INDEX wait for the parked backfill.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
 
   auto conn = ASSERT_RESULT(MakeTable());
   ASSERT_OK(InsertRows(conn, 1, kNumRows));
+  // The tablet has a leader now. Also keep a failure-detected election from moving it.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_skip_election_when_fail_detected) = true;
 
   // Park a follower's backfill insert before it allocates its tasks. CREATE INDEX waits for the
   // leader's backfill only, so the leader proceeds and the DROP INDEX below can run. The follower
