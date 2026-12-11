@@ -77,9 +77,7 @@ EXPLAIN (COSTS FALSE) UPDATE single_row SET v2 = CASE v1 WHEN 1 THEN v2 * 2 ELSE
 EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = 1 WHERE k = 1 RETURNING old.v1;
 EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = 1 WHERE k = 1 RETURNING (SELECT old.v1);
 CREATE VIEW single_row_view AS SELECT k, v1, 1 AS one FROM single_row;
-SET yb_pg_stat_plans_track TO none; -- plan ID hashing does not support old/new of a view expression yet
 EXPLAIN (COSTS FALSE) UPDATE single_row_view SET v1 = 1 WHERE k = 1 RETURNING old.one;
-RESET yb_pg_stat_plans_track;
 DROP VIEW single_row_view;
 -- Nullable identity SET must not corrupt the identity column (GH-33845).
 -- With pushdown disabled, the identity target falls back to the non-single-row path.
