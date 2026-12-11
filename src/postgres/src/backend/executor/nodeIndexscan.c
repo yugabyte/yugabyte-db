@@ -2083,6 +2083,7 @@ yb_init_index_scandesc(IndexScanState *node)
 			YbInstantiateScanPushdownExprs(&node->yb_iss_pushdown_cxt, estate,
 										   &plan->yb_idx_pushdown);
 		scandesc->yb_aggrefs = node->yb_iss_aggrefs;
+		scandesc->yb_groupby_cols = node->yb_iss_groupby_cols;
 		scandesc->yb_distinct_prefixlen = plan->yb_distinct_prefixlen;
 		scandesc->fetch_ybctids_only = false;
 	}
@@ -2302,15 +2303,58 @@ ExecIndexScanRetrieveInstrumentation(IndexScanState *node)
 static void
 yb_agg_pushdown_init_scan_slot(IndexScanState *node)
 {
-	Assert(node->yb_iss_aggrefs);
-	/*
-	 * For aggregate pushdown, we only read aggregate results from
-	 * DocDB and pass that up to the aggregate node (agg pushdown
-	 * wouldn't be enabled if we needed to read other expressions). Set
-	 * up a dummy scan slot to hold as many attributes as there are
-	 * pushed aggregates.
-	 */
-	TupleDesc	tupdesc = CreateTemplateTupleDesc(list_length(node->yb_iss_aggrefs));
+	TupleDesc	tupdesc;
 
+	Assert(node->yb_iss_aggrefs);
+	tupdesc = YbBuildAggScanSlotDesc(RelationGetDescr(node->ss.ss_currentRelation),
+									 node->yb_iss_aggrefs,
+									 node->yb_iss_groupby_cols);
 	ExecInitScanTupleSlot(node->ss.ps.state, &node->ss, tupdesc, &TTSOpsVirtual, 0 /* flags */ );
+}
+
+/*
+ * Builds the scan slot descriptor for aggregate pushdown.
+ *
+ * For plain pushdown, the slot has one attribute per aggregate. For grouped
+ * pushdown, it is base_desc followed by one attribute per aggregate, so each
+ * column keeps its attno.
+ */
+TupleDesc
+YbBuildAggScanSlotDesc(TupleDesc base_desc, List *aggrefs, List *groupby_cols)
+{
+	int			nkeys = list_length(groupby_cols);
+	int			naggs = list_length(aggrefs);
+	int			attno;
+	TupleDesc	tupdesc;
+	ListCell   *lc;
+
+	/*
+	 * The executor reads the plain slot's values directly and never deforms
+	 * it, so its attributes are left uninitialized.
+	 */
+	if (nkeys == 0)
+		return CreateTemplateTupleDesc(naggs);
+
+	Assert(base_desc != NULL);
+	tupdesc = CreateTemplateTupleDesc(base_desc->natts + naggs);
+	for (attno = 1; attno <= base_desc->natts; attno++)
+		TupleDescCopyEntry(tupdesc, attno, base_desc, attno);
+
+	attno = base_desc->natts + 1;
+	foreach(lc, aggrefs)
+	{
+		Aggref	   *aggref = lfirst_node(Aggref, lc);
+
+		/*
+		 * DocDB returns values typed as the aggregate transition type
+		 * (see YbDmlAppendTargetsAggregate).
+		 */
+		TupleDescInitEntry(tupdesc, attno, NULL,
+						   aggref->aggtranstype, -1, 0);
+		TupleDescInitEntryCollation(tupdesc, attno, aggref->aggcollid);
+		attno++;
+	}
+
+	TupleDescFinalize(tupdesc);
+	return tupdesc;
 }

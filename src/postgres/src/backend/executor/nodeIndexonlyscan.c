@@ -912,6 +912,7 @@ yb_init_indexonly_scandesc(IndexOnlyScanState *node)
 			YbInstantiateScanPushdownExprs(&node->yb_ioss_pushdown_cxt, estate,
 										   &plan->yb_pushdown);
 		scandesc->yb_aggrefs = node->yb_ioss_aggrefs;
+		scandesc->yb_groupby_cols = node->yb_ioss_groupby_cols;
 		scandesc->yb_distinct_prefixlen = plan->yb_distinct_prefixlen;
 		scandesc->fetch_ybctids_only = false;
 	}
@@ -1134,16 +1135,25 @@ ExecIndexOnlyScanRetrieveInstrumentation(IndexOnlyScanState *node)
 static void
 yb_agg_pushdown_init_scan_slot(IndexOnlyScanState *node)
 {
-	Assert(node->yb_ioss_aggrefs);
-	/*
-	 * For aggregate pushdown, we only read aggregate results from
-	 * DocDB and pass that up to the aggregate node (agg pushdown
-	 * wouldn't be enabled if we needed to read other expressions). Set
-	 * up a dummy scan slot to hold as many attributes as there are
-	 * pushed aggregates.
-	 */
-	TupleDesc	tupdesc = CreateTemplateTupleDesc(list_length(node->yb_ioss_aggrefs));
+	TupleDesc	base_desc = NULL;
+	TupleDesc	tupdesc;
 
+	Assert(node->yb_ioss_aggrefs);
+
+	/*
+	 * Grouped keys are indextlist positions, so the grouped slot starts from
+	 * the indextlist descriptor that ExecInitIndexOnlyScan gave the scan slot.
+	 * If the slot was already widened, the aggregates would be appended twice.
+	 */
+	if (node->yb_ioss_groupby_cols != NIL)
+	{
+		base_desc = node->ss.ss_ScanTupleSlot->tts_tupleDescriptor;
+		if (base_desc->natts !=
+			list_length(((IndexOnlyScan *) node->ss.ps.plan)->indextlist))
+			elog(ERROR, "grouped pushdown scan slot is already set up");
+	}
+	tupdesc = YbBuildAggScanSlotDesc(base_desc, node->yb_ioss_aggrefs,
+									 node->yb_ioss_groupby_cols);
 	ExecInitScanTupleSlot(node->ss.ps.state, &node->ss, tupdesc, &TTSOpsVirtual, 0 /* flags */ );
 }
 

@@ -4917,3 +4917,21 @@ YbPlanStateTryGetAggrefs(PlanState *ps)
 			return NULL;
 	}
 }
+
+/*
+ * Returns the grouped pushdown key attnos of a scan. Only IndexScan and
+ * IndexOnlyScan have them. Other pushdown scans are never grouped.
+ */
+List	  **
+YbPlanStateTryGetGroupbyCols(PlanState *ps)
+{
+	switch (nodeTag(ps))
+	{
+		case T_IndexOnlyScanState:
+			return &castNode(IndexOnlyScanState, ps)->yb_ioss_groupby_cols;
+		case T_IndexScanState:
+			return &castNode(IndexScanState, ps)->yb_iss_groupby_cols;
+		default:
+			return NULL;
+	}
+}
