@@ -27,7 +27,7 @@ SELECT count(*) AS c2_remaining FROM fkcb_c2;
 -- Direct proof that the batched cascade SPI ran: two child DELETEs, one call each.
 SELECT count(*) AS batched_stmts, sum(calls) AS total_calls
   FROM pg_stat_statements
- WHERE query LIKE '%DELETE FROM ONLY%WHERE%= ANY ($1)%';
+ WHERE query LIKE '%DELETE FROM ONLY%WHERE%OPERATOR(pg_catalog.=) ANY ($1)%';
 RESET pg_stat_statements.track;
 RESET yb_fk_cascade_delete_batch_size;
 
@@ -406,7 +406,7 @@ SELECT count(*) AS fn_gc_remaining FROM fkcb_fn_gc;   -- 8
 -- One batched DELETE per child table, one call each.
 SELECT count(*) AS batched_stmts, sum(calls) AS total_calls
   FROM pg_stat_statements
- WHERE query LIKE '%DELETE FROM ONLY%fkcb_fn_%= ANY ($1)%';
+ WHERE query LIKE '%DELETE FROM ONLY%fkcb_fn_%OPERATOR(pg_catalog.=) ANY ($1)%';
 RESET pg_stat_statements.track;
 RESET yb_fk_cascade_delete_batch_size;
 
@@ -434,6 +434,55 @@ SELECT count(*) AS cyc_remaining FROM fkcb_cyc;   -- 0
 RESET yb_fk_cascade_delete_batch_size;
 RESET statement_timeout;
 
+-- ---------------------------------------------------------------------
+-- Batched DELETE uses the constraint's operator, not the "=" search_path
+-- finds.  fkcb_ops.= matches every row.
+-- ---------------------------------------------------------------------
+CREATE SCHEMA fkcb_ops;
+CREATE FUNCTION fkcb_ops.always_true(int, int) RETURNS bool
+    AS 'SELECT true' LANGUAGE sql IMMUTABLE;
+CREATE OPERATOR fkcb_ops.= (LEFTARG = int, RIGHTARG = int,
+                            FUNCTION = fkcb_ops.always_true);
+CREATE TABLE fkcb_op_p (id int PRIMARY KEY, a int, b int, UNIQUE (a, b));
+CREATE TABLE fkcb_op_c (id int PRIMARY KEY,
+                        pid int REFERENCES fkcb_op_p(id) ON DELETE CASCADE);
+CREATE TABLE fkcb_op_cc (id int PRIMARY KEY, a int, b int,
+                         FOREIGN KEY (a, b) REFERENCES fkcb_op_p(a, b) ON DELETE CASCADE);
+INSERT INTO fkcb_op_p VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3);
+INSERT INTO fkcb_op_c VALUES (10, 1), (20, 2), (30, 3);
+INSERT INTO fkcb_op_cc VALUES (10, 1, 1), (20, 2, 2), (30, 3, 3);
+
+SET search_path = fkcb_ops, public, pg_catalog;
+SET yb_fk_cascade_delete_batch_size = 1024;
+DELETE FROM fkcb_op_p WHERE id OPERATOR(pg_catalog.=) 1;
+RESET yb_fk_cascade_delete_batch_size;
+RESET search_path;
+SELECT * FROM fkcb_op_c ORDER BY id;    -- 20, 30
+SELECT * FROM fkcb_op_cc ORDER BY id;   -- 20, 30
+
+-- Key types whose equality operator needs a cast or is polymorphic.
+CREATE TYPE fkcb_ty_enum AS ENUM ('a', 'b', 'c');
+CREATE TABLE fkcb_ty_p (e fkcb_ty_enum PRIMARY KEY, t text UNIQUE,
+                        b bigint UNIQUE, n numeric UNIQUE);
+CREATE TABLE fkcb_ty_ce (id int PRIMARY KEY,
+                         e fkcb_ty_enum REFERENCES fkcb_ty_p(e) ON DELETE CASCADE);
+CREATE TABLE fkcb_ty_ct (id int PRIMARY KEY,
+                         t varchar REFERENCES fkcb_ty_p(t) ON DELETE CASCADE);
+CREATE TABLE fkcb_ty_cb (id int PRIMARY KEY,
+                         b int REFERENCES fkcb_ty_p(b) ON DELETE CASCADE);
+CREATE TABLE fkcb_ty_cn (id int PRIMARY KEY,
+                         n int REFERENCES fkcb_ty_p(n) ON DELETE CASCADE);
+INSERT INTO fkcb_ty_p VALUES ('a', 'x', 1, 1), ('b', 'y', 2, 2), ('c', 'z', 3, 3);
+INSERT INTO fkcb_ty_ce VALUES (1, 'a'), (2, 'b'), (3, 'c');
+INSERT INTO fkcb_ty_ct VALUES (1, 'x'), (2, 'y'), (3, 'z');
+INSERT INTO fkcb_ty_cb VALUES (1, 1), (2, 2), (3, 3);
+INSERT INTO fkcb_ty_cn VALUES (1, 1), (2, 2), (3, 3);
+SET yb_fk_cascade_delete_batch_size = 1024;
+DELETE FROM fkcb_ty_p WHERE e = 'a';
+RESET yb_fk_cascade_delete_batch_size;
+SELECT (SELECT count(*) FROM fkcb_ty_ce) AS ce, (SELECT count(*) FROM fkcb_ty_ct) AS ct,
+       (SELECT count(*) FROM fkcb_ty_cb) AS cb, (SELECT count(*) FROM fkcb_ty_cn) AS cn;   -- 2 each
+
 -- cleanup
 DROP TABLE fkcb_c1, fkcb_c2, fkcb_p CASCADE;
 DROP TABLE fkcb_ggc, fkcb_gc, fkcb_gp CASCADE;
@@ -454,3 +503,7 @@ DROP TABLE fkcb_ex_blocker, fkcb_ex_c, fkcb_ex_p CASCADE;
 DROP TABLE fkcb_fn_gc, fkcb_fn_c, fkcb_fn_p CASCADE;
 DROP TABLE fkcb_cyc CASCADE;
 DROP FUNCTION fkcb_gate_c1_br, fkcb_gate2_gA_br, fkcb_ex_try, fkcb_fn_delete;
+DROP TABLE fkcb_op_cc, fkcb_op_c, fkcb_op_p CASCADE;
+DROP SCHEMA fkcb_ops CASCADE;
+DROP TABLE fkcb_ty_ce, fkcb_ty_ct, fkcb_ty_cb, fkcb_ty_cn, fkcb_ty_p CASCADE;
+DROP TYPE fkcb_ty_enum;

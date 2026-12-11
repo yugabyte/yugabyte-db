@@ -1728,7 +1728,7 @@ YbAddKeyToRICascadeBatch(YbRICascadeBatchState *state,
 		YbFlushEntryInOrder(state, entry);
 }
 
-/* DELETE ... WHERE col = ANY($1); composite FK uses unnest($1,..,$N). */
+/* DELETE ... WHERE col = ANY($1); composite FK joins with unnest() per key. */
 static SPIPlanPtr
 YbBuildCascadeDelBatchPlan(const RI_ConstraintInfo *riinfo,
 						   Relation fk_rel, Relation pk_rel)
@@ -1736,8 +1736,12 @@ YbBuildCascadeDelBatchPlan(const RI_ConstraintInfo *riinfo,
 	StringInfoData querybuf;
 	char		fkrelname[MAX_QUOTED_REL_NAME_LEN];
 	char		attname[MAX_QUOTED_NAME_LEN];
+	char		fkcol[MAX_QUOTED_NAME_LEN + 2];
+	char		keycol[16];
 	const char *fk_only;
+	const char *querysep;
 	Oid			queryoids[RI_MAX_NUMKEYS];
+	Oid			any_opr = InvalidOid;
 	RI_QueryKey qkey;
 	int			nkeys = riinfo->nkeys;
 
@@ -1755,28 +1759,48 @@ YbBuildCascadeDelBatchPlan(const RI_ConstraintInfo *riinfo,
 		queryoids[i] = pk_array_type;
 	}
 
+	/* ANY needs the FK column on the left, so use the commutator. */
 	if (nkeys == 1)
+		any_opr = get_commutator(riinfo->pf_eq_oprs[0]);
+
+	if (OidIsValid(any_opr))
 	{
+		Oid			lefttype;
+		Oid			righttype;
+
+		op_input_types(any_opr, &lefttype, &righttype);
 		quoteOneName(attname, RIAttName(fk_rel, riinfo->fk_attnums[0]));
-		appendStringInfo(&querybuf,
-						 "DELETE FROM %s%s WHERE %s = ANY ($1)",
-						 fk_only, fkrelname, attname);
+		appendStringInfo(&querybuf, "DELETE FROM %s%s WHERE ",
+						 fk_only, fkrelname);
+		generate_operator_clause(&querybuf,
+								 attname,
+								 RIAttType(fk_rel, riinfo->fk_attnums[0]),
+								 any_opr,
+								 "ANY ($1)", righttype);
 	}
 	else
 	{
-		appendStringInfo(&querybuf, "DELETE FROM %s%s c USING unnest(",
+		/* Multi-argument unnest() can't be schema-qualified. */
+		appendStringInfo(&querybuf, "DELETE FROM %s%s c USING ROWS FROM (",
 						 fk_only, fkrelname);
 		for (int i = 0; i < nkeys; i++)
-			appendStringInfo(&querybuf, "%s$%d", i > 0 ? ", " : "", i + 1);
+			appendStringInfo(&querybuf, "%spg_catalog.unnest($%d)",
+							 i > 0 ? ", " : "", i + 1);
 		appendStringInfoString(&querybuf, ") AS k(");
 		for (int i = 0; i < nkeys; i++)
 			appendStringInfo(&querybuf, "%sa%d", i > 0 ? ", " : "", i + 1);
-		appendStringInfoString(&querybuf, ") WHERE ");
+		appendStringInfoChar(&querybuf, ')');
+		querysep = "WHERE";
 		for (int i = 0; i < nkeys; i++)
 		{
 			quoteOneName(attname, RIAttName(fk_rel, riinfo->fk_attnums[i]));
-			appendStringInfo(&querybuf, "%sc.%s = k.a%d",
-							 i > 0 ? " AND " : "", attname, i + 1);
+			snprintf(fkcol, sizeof(fkcol), "c.%s", attname);
+			snprintf(keycol, sizeof(keycol), "k.a%d", i + 1);
+			ri_GenerateQual(&querybuf, querysep,
+							keycol, RIAttType(pk_rel, riinfo->pk_attnums[i]),
+							riinfo->pf_eq_oprs[i],
+							fkcol, RIAttType(fk_rel, riinfo->fk_attnums[i]));
+			querysep = "AND";
 		}
 	}
 
