@@ -6,7 +6,6 @@ import static play.mvc.Http.Status.BAD_REQUEST;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.SetMultimap;
 import com.google.inject.Inject;
 import com.yugabyte.yw.commissioner.Common.CloudType;
@@ -19,6 +18,7 @@ import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.helpers.BaseBeanValidator;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
+import com.yugabyte.yw.models.helpers.CrossCloudFederationDirections;
 import com.yugabyte.yw.models.helpers.CrossCloudFederationTarget;
 import java.util.HashSet;
 import java.util.List;
@@ -55,16 +55,12 @@ public abstract class ProviderFieldsValidator extends BaseBeanValidator {
     throwMultipleBeanValidatorError(errorsMap, VALIDATION_ERROR_SOURCE, requestJson);
   }
 
-  /** Storage clouds federation can currently reach. */
-  private static final Set<CloudType> SUPPORTED_TARGET_CLOUDS =
-      ImmutableSet.of(CloudType.aws, CloudType.gcp);
-
   /**
    * Validates every configured cross-cloud federation target on its own: a provider may carry
    * several, and having one usable entry does not excuse a malformed other. Shared by every
-   * provider type so the same payload is accepted or rejected identically whichever cloud it is
-   * attached to. Validating at save keeps a malformed value from failing later on every node in
-   * ManageCloudFederation.
+   * provider type, so an entry's format is judged the same on each; its target cloud must be one
+   * the provider's cloud can reach. Validating at save keeps a bad value from failing later on
+   * every node in ManageCloudFederation.
    *
    * <p>Reads the raw configured targets rather than {@link
    * CloudInfoInterface#getCrossCloudFederationTargets}, which filters unusable entries out - that
@@ -83,14 +79,18 @@ public abstract class ProviderFieldsValidator extends BaseBeanValidator {
               + " entry per storage cloud this provider's nodes must reach.",
           null);
     }
+    CloudType providerCloud = provider.getCloudCode();
+    Set<CloudType> supportedTargets =
+        CrossCloudFederationDirections.configurableTargets(providerCloud);
     Set<CloudType> seen = new HashSet<>();
     for (CrossCloudFederationTarget target : targets) {
-      if (target.targetCloud == null || !SUPPORTED_TARGET_CLOUDS.contains(target.targetCloud)) {
+      if (target.targetCloud == null || !supportedTargets.contains(target.targetCloud)) {
         throwBeanProviderValidatorError(
             "FEDERATED_IAM_TARGET_CLOUD",
             String.format(
-                "Unsupported federated IAM target cloud %s. Supported: %s.",
-                target.targetCloud, SUPPORTED_TARGET_CLOUDS),
+                "Unsupported federated IAM target cloud %s on a provider for cloud %s. Supported:"
+                    + " %s.",
+                target.targetCloud, providerCloud, supportedTargets),
             null);
       }
       // One entry per cloud: two would make "the settings for reaching S3" ambiguous, and the
@@ -120,6 +120,29 @@ public abstract class ProviderFieldsValidator extends BaseBeanValidator {
                 + " arn:aws:iam::<12-digit-account>:role/<role-name>.",
             null);
       }
+    }
+    validateOciIdentityDomainUrl(provider);
+  }
+
+  /** An OCI provider needs a well-formed identity domain URL to federate. */
+  private void validateOciIdentityDomainUrl(Provider provider) {
+    if (provider.getCloudCode() != CloudType.oci) {
+      return;
+    }
+    String url = CloudInfoInterface.getOciIdentityDomainUrl(provider);
+    if (url == null) {
+      throwBeanProviderValidatorError(
+          "OCI_IDENTITY_DOMAIN_URL",
+          "Federated IAM is enabled but no OCI identity domain URL is set. Nodes on OCI exchange"
+              + " their identity at that domain to reach other clouds.",
+          null);
+    }
+    if (!CrossCloudFederationTarget.isValidOciIdentityDomainUrl(url)) {
+      throwBeanProviderValidatorError(
+          "OCI_IDENTITY_DOMAIN_URL",
+          "The OCI identity domain URL must be an https URL with only a host, for example"
+              + " https://idcs-<id>.identity.oraclecloud.com, with no path or trailing slash.",
+          null);
     }
   }
 
