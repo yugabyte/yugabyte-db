@@ -1,0 +1,22 @@
+title: CloudSubnetList
+description: |
+  CloudSubnetList
+
+  A bounded list of cloud subnets. Part of CloudNetworkDetails.
+type: object
+properties:
+  items:
+    description: 'The subnets found, sorted by ID'
+    type: array
+    items:
+      $ref: "./CloudSubnet.yaml"
+    readOnly: true
+  truncated:
+    description: True when the cloud has more items than the 1000 returned
+    type: boolean
+    readOnly: true
+  error:
+    description: 'Set when this list could not be read: the list is then empty. The other lists of the network are still returned.'
+    $ref: "./CloudLookupError.yaml"
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview

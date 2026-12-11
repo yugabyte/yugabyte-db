@@ -30,6 +30,8 @@ tags:
     description: Operations related to universe backup and restore
   - name: Certificate
     description: Certificate management
+  - name: Cloud Resources
+    description: Read-only lookups of cloud networks with the identity of the YBA host
   - name: Continuous Backup
     description: CRUD operations for Continuous YBA Backups
   - name: Customer

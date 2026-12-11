@@ -1,0 +1,29 @@
+title: CloudSecurityGroup
+description: |
+  CloudSecurityGroup
+
+  An AWS security group or an Azure NSG. Part of CloudSecurityGroupList.
+type: object
+properties:
+  id:
+    description: 'The ID to use in a provider: AWS security group ID, Azure NSG name'
+    type: string
+    readOnly: true
+  name:
+    description: Name of the security group or NSG
+    type: string
+    readOnly: true
+  description:
+    description: AWS only. Description of the security group.
+    type: string
+    readOnly: true
+  region:
+    description: Region of the security group or NSG
+    type: string
+    readOnly: true
+  resource_group:
+    description: Azure only. Resource group of the NSG.
+    type: string
+    readOnly: true
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview
