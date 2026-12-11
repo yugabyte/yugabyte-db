@@ -1599,6 +1599,64 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
   }
 
   @Test
+  public void replicationConnectionConsumptionWithExceptPublication() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("DROP PUBLICATION IF EXISTS pub_except");
+      stmt.execute("DROP PUBLICATION IF EXISTS pub2");
+      stmt.execute("DROP TABLE IF EXISTS test1");
+      stmt.execute("DROP TABLE IF EXISTS test2");
+      stmt.execute("CREATE TABLE test1 (a int primary key, b text)");
+      stmt.execute("CREATE TABLE test2 (a int primary key, b text)");
+      stmt.execute("CREATE PUBLICATION pub_except FOR ALL TABLES EXCEPT (TABLE test2)");
+      stmt.execute("CREATE PUBLICATION pub2 FOR TABLE test2");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    try (Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE_REPLICATION_SLOT slot_except LOGICAL yboutput (SNAPSHOT 'nothing')");
+      stmt.execute("CREATE_REPLICATION_SLOT slot_both LOGICAL yboutput (SNAPSHOT 'nothing')");
+    }
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO test1 VALUES (1, 'abcd')");
+      stmt.execute("INSERT INTO test2 VALUES (1, 'efgh')");
+      stmt.execute("INSERT INTO test1 VALUES (2, 'ijkl')");
+    }
+
+    // test2 is excluded, so only test1's 2 transactions are streamed:
+    // 2 * (BEGIN, INSERT, COMMIT) + 1 RELATION = 7 messages.
+    PGReplicationStream exceptStream = conn.unwrap(PGConnection.class)
+                                           .getReplicationAPI()
+                                           .replicationStream()
+                                           .logical()
+                                           .withSlotName("slot_except")
+                                           .withStartPosition(LogSequenceNumber.valueOf(0L))
+                                           .withSlotOption("proto_version", 1)
+                                           .withSlotOption("publication_names", "pub_except")
+                                           .start();
+    assertPublicationBoundStreamMessages(exceptStream, 7, 2 /* expectedInserts */,
+        0 /* expectedUpdates */, new HashSet<>(Arrays.asList("test1")));
+
+    // pub2 adds back the table pub_except excludes. pub_except is listed first, so this checks
+    // that the publications after an ALL TABLES one with an EXCEPT list are still read:
+    // 3 * (BEGIN, INSERT, COMMIT) + 2 RELATION = 11 messages.
+    Connection conn2 = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationStream bothStream = conn2.unwrap(PGConnection.class)
+                                         .getReplicationAPI()
+                                         .replicationStream()
+                                         .logical()
+                                         .withSlotName("slot_both")
+                                         .withStartPosition(LogSequenceNumber.valueOf(0L))
+                                         .withSlotOption("proto_version", 1)
+                                         .withSlotOption("publication_names", "pub_except,pub2")
+                                         .start();
+    assertPublicationBoundStreamMessages(bothStream, 11, 3 /* expectedInserts */,
+        0 /* expectedUpdates */, new HashSet<>(Arrays.asList("test1", "test2")));
+    exceptStream.close();
+    bothStream.close();
+  }
+
+  @Test
   public void replicationConnectionConsumptionAfterAlterPublicationAddTable() throws Exception {
     restartClusterWithPublicationScopedSlots();
 
