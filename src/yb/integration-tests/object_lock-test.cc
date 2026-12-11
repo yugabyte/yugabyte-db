@@ -1845,6 +1845,50 @@ TEST_F(ObjectLockTest, TestWaitForLockersMultiple) {
   ASSERT_OK(ResolveFutureStatus(wait_future_2));
 }
 
+TEST_F(ObjectLockTest, TestStaleTransactionCleanup) {
+  TransactionId txn1 = TransactionId::GenerateRandom();
+  TransactionId txn2 = TransactionId::GenerateRandom();
+
+  auto ts_local_lock_manager =
+      [&] { return cluster_->mini_tablet_server(0)->server()->ts_local_lock_manager(); };
+  auto acquire_lock_locally =
+      [&](TransactionId txn_id, uint32_t relation_oid, TableLockType lock_type) {
+        tserver::AcquireObjectLockRequestPB req;
+        auto s = txn_id.AsSlice();
+        req.set_txn_id(s.data(), s.size());
+        req.set_subtxn_id(1);
+        req.set_status_tablet("status_tablet");
+        auto& obj = *req.add_object_locks();
+        obj.set_database_oid(1);
+        obj.set_relation_oid(1);
+        obj.set_lock_type(lock_type);
+
+        CountDownLatch latch{1};
+        Status status;
+        ts_local_lock_manager()->AcquireObjectLocksAsync(req, CoarseTimePoint::max(), [&](auto s) {
+          status = s;
+          latch.CountDown();
+        });
+        latch.WaitFor(10s);
+        return status;
+      };
+
+  // Local transaction, should not be cleaned up.
+  ASSERT_OK(acquire_lock_locally(txn1, /*relation_oid=*/1, TableLockType::ACCESS_SHARE));
+  SleepFor(MonoDelta::FromMilliseconds(2 * kDefaultYSQLLeaseRefreshIntervalMilli));
+  ASSERT_FALSE(ts_local_lock_manager()->TEST_GetLockStateMapForTxn(txn1).empty());
+
+  // Global lock, but not present on master. Simulate stale transaction that needs cleaning up.
+  ASSERT_OK(acquire_lock_locally(txn2, /*relation_oid=*/2, TableLockType::EXCLUSIVE));
+
+  ASSERT_OK(WaitFor(
+      [&] -> Result<bool> {
+        LOG(INFO) << CollectionToString(ts_local_lock_manager()->TEST_GetLockStateMapForTxn(txn2));
+        return ts_local_lock_manager()->TEST_GetLockStateMapForTxn(txn2).empty();
+      },
+      30s, "Wait for stale transaction to be cleaned up"));
+}
+
 class ExternalObjectLockTestExpiry : public ExternalObjectLockTest,
                                      public ::testing::WithParamInterface<bool> {};
 

@@ -1557,6 +1557,17 @@ Status ObjectLockInfoManager::Impl::RefreshYsqlLease(
   if (!req.has_local_request_send_time_ms()) {
     return STATUS(InvalidArgument, "Missing required local_request_send_time_ms");
   }
+
+  auto staleness_check_transactions =
+      pb_util::RepeatedBytesToUUIDs<TransactionId, /*SkipCorrupted=*/true>(
+          req.staleness_check_transactions());
+  bool has_stale_transactions;
+  {
+    std::lock_guard lock(mutex_);
+    has_stale_transactions = !local_lock_manager_->CheckTransactionsKnown(
+        staleness_check_transactions);
+  }
+
   auto master_ttl = FLAGS_master_ysql_operation_lease_ttl_ms;
   auto buffer = FLAGS_ysql_operation_lease_ttl_client_buffer_ms;
   CHECK_GT(master_ttl, buffer);
@@ -1566,8 +1577,8 @@ Status ObjectLockInfoManager::Impl::RefreshYsqlLease(
   RETURN_NOT_OK(master_.ts_manager()->LookupTS(req.instance()));
   RETURN_NOT_OK(CheckLeaseFence(req.instance().permanent_uuid(), req.instance().instance_seqno()));
   auto object_lock_info = GetOrCreateObjectLockInfo(req.instance().permanent_uuid());
-  auto lock_variant = VERIFY_RESULT(
-      object_lock_info->RefreshYsqlOperationLease(req, MonoDelta::FromMilliseconds(master_ttl)));
+  auto lock_variant = VERIFY_RESULT(object_lock_info->RefreshYsqlOperationLease(
+      req, MonoDelta::FromMilliseconds(master_ttl), ForceNewLease(has_stale_transactions)));
   if (auto* lease_info = std::get_if<SysObjectLockEntryPB::LeaseInfoPB>(&lock_variant)) {
     resp.mutable_info()->set_lease_epoch(lease_info->lease_epoch());
     resp.mutable_info()->set_new_lease(false);

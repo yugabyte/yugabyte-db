@@ -90,6 +90,8 @@ class TSLocalLockManager {
   Result<docdb::TxnBlockedTableLockRequests> ReleaseObjectLocks(
       const tserver::ReleaseObjectLockRequestPB& req, CoarseTimePoint deadline);
 
+  Result<docdb::TxnBlockedTableLockRequests> ReleaseObjectLocks(TransactionId txn_id);
+
   void WaitForLockersAsync(
       const google::protobuf::RepeatedPtrField<docdb::ObjectLockPB>& object_locks,
       CoarseTimePoint deadline,
@@ -123,6 +125,9 @@ class TSLocalLockManager {
       google::protobuf::RepeatedPtrField<ObjectLockInfoPB>* object_lock_infos);
 
   void UpdateStatusTablet(TransactionId txn_id, const TabletId& status_tablet);
+
+  std::vector<TransactionId> TransactionsWithoutSharedLocks();
+  bool CheckTransactionsKnown(std::span<const TransactionId> txn_ids);
 
   size_t TEST_GrantedLocksSize();
   size_t TEST_WaitingLocksSize();

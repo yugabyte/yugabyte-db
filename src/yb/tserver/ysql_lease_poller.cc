@@ -25,12 +25,14 @@
 #include "yb/tserver/master_leader_poller.h"
 #include "yb/tserver/tablet_server.h"
 #include "yb/tserver/tserver_cgroup_manager.h"
+#include "yb/tserver/ts_local_lock_manager.h"
 #include "yb/tserver/ysql_lease.h"
 
 #include "yb/util/async_util.h"
 #include "yb/util/condition_variable.h"
 #include "yb/util/flags/flag_tags.h"
 #include "yb/util/mutex.h"
+#include "yb/util/pb_util.h"
 #include "yb/util/status.h"
 #include "yb/util/status_format.h"
 #include "yb/util/thread.h"
@@ -173,6 +175,7 @@ Status YsqlLeasePoller::Poll() {
     return Status::OK();
   }
 
+  auto lock_manager = server_.ts_local_lock_manager();
   auto timeout =
       MonoDelta::FromMilliseconds(FLAGS_ysql_lease_refresher_rpc_timeout_ms);
   if (!proxy_) {
@@ -188,12 +191,18 @@ Status YsqlLeasePoller::Poll() {
   req.set_local_request_send_time_ms(std::chrono::duration_cast<std::chrono::milliseconds>(
                                          CoarseMonoClock::now().time_since_epoch())
                                          .count());
+
+  auto txns = lock_manager->TransactionsWithoutSharedLocks();
+  if (!txns.empty()) {
+    VLOG(1) << "Checking transactions for staleness: " << CollectionToString(txns);
+    pb_util::UUIDsToRepeatedBytes(*req.mutable_staleness_check_transactions(), txns);
+  }
+
   rpc::RpcController rpc;
   rpc.set_timeout(timeout);
   master::RefreshYsqlLeaseResponsePB resp;
   RETURN_NOT_OK(proxy_->RefreshYsqlLease(req, &resp, &rpc));
-  if (RandomActWithProbability(
-          FLAGS_TEST_tserver_ysql_lease_refresh_failure_prob)) {
+  if (RandomActWithProbability(FLAGS_TEST_tserver_ysql_lease_refresh_failure_prob)) {
     return STATUS_FORMAT(NetworkError, "Pretending to fail ysql lease refresh RPC");
   }
   RETURN_NOT_OK(ResponseStatus(resp));

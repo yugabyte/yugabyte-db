@@ -1,5 +1,4 @@
 // Licensed to the Apache Software Foundation (ASF) under one
-// Licensed to the Apache Software Foundation (ASF) under one
 // or more contributor license agreements.  See the NOTICE file
 // distributed with this work for additional information
 // regarding copyright ownership.  The ASF licenses this file
@@ -36,13 +35,17 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include <google/protobuf/repeated_field.h>
 #include <gtest/gtest_prod.h>
 
 #include "yb/util/faststring.h"
+#include "yb/util/logging.h"
+#include "yb/util/result.h"
 #include "yb/util/slice.h"
 #include "yb/util/status_fwd.h"
+#include "yb/util/uuid.h"
 
 // Check that the provided fields have been set in the protobuf. If the check fails, this returns
 // an InvalidArgument Status who's message containing the list of missing fields.
@@ -98,6 +101,8 @@ class Message;
 } // namespace google
 
 namespace yb {
+
+using RepeatedBytes = google::protobuf::RepeatedPtrField<std::string>;
 
 namespace pb_util_internal {
 template <class T>
@@ -456,8 +461,33 @@ bool ArePBsEqual(const google::protobuf::Message& prev_pb,
                  const google::protobuf::Message& new_pb,
                  std::string* diff_str);
 
+template<typename UUID, bool SkipCorrupted>
+std::conditional_t<SkipCorrupted, std::vector<UUID>, Result<std::vector<UUID>>>
+RepeatedBytesToUUIDs(const RepeatedBytes& repeated) {
+  std::vector<UUID> output;
+  output.reserve(repeated.size());
+  for (const auto& bytes : repeated) {
+    Slice s = bytes;
+    auto result = Uuid::FullyDecode(s);
+    if (!result.ok()) [[unlikely]] {
+      if constexpr (SkipCorrupted) {
+        LOG(DFATAL) << "Bad uuid parsing repeated field: " << s.ToDebugHexString();
+        continue;
+      } else {
+        return result.status();
+      }
+    }
+    output.emplace_back(*result);
+  }
+  return output;
+}
+
+void UUIDsToRepeatedBytes(RepeatedBytes& repeated, auto&& ids) {
+  for (auto&& id : std::forward<decltype(ids)>(ids)) {
+    auto slice = id.AsSlice();
+    *repeated.Add() = std::string(slice.cdata(), slice.size());
+  }
+}
+
 } // namespace pb_util
-
-using RepeatedBytes = google::protobuf::RepeatedPtrField<std::string>;
-
 } // namespace yb
