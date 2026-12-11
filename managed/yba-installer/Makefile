@@ -148,7 +148,14 @@ ${PREREQS_DIR}/${YBDB_BINARY_NAME}:
 # libraries the bundle ships, which is what proves the trim is complete; that check needs a host
 # that can execute the target's binaries, so it is skipped when cross-building.
 ysql_dump_client: ${PREREQS_DIR}/${YSQL_DUMP_CLIENT_BUNDLE}
-${PREREQS_DIR}/${YSQL_DUMP_CLIENT_BUNDLE}:
+# yba-ctl expects the bundle under a fixed name, so this stamp makes a version or platform change
+# rebuild it. It is dot-named so package doesn't ship it.
+YSQL_DUMP_STAMP := ${PREREQS_DIR}/.ysql_dump_client-$(YSQL_DUMP_YBDB_VERSION)-$(YSQL_DUMP_YBDB_PLATFORM)
+${YSQL_DUMP_STAMP}:
+	mkdir -p ${PREREQS_DIR}
+	rm -f ${PREREQS_DIR}/.ysql_dump_client-*
+	touch $@
+${PREREQS_DIR}/${YSQL_DUMP_CLIENT_BUNDLE}: ${YSQL_DUMP_STAMP}
 	set -eu; \
 	tmp_dir=$$(mktemp -d); \
 	trap 'rm -rf "$$tmp_dir"' EXIT; \
@@ -221,7 +228,7 @@ clean: clean-bin clean-prereqs clean-package
 clean-bin:
 	rm -rf bin/*
 clean-prereqs:
-	rm -rf prereqs/*
+	rm -rf prereqs/* prereqs/.ysql_dump_client-*
 clean-package:
 	rm -rf ${PACKAGE_DIR}
 	rm -rf ${PACKAGE_NAME}
