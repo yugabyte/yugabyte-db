@@ -64,6 +64,9 @@ else
 ALWAYS_SUBDIRS += injection_points gin hash nbtree typcache
 endif
 
+# YB authentication unit tests
+SUBDIRS += yb_test_pam yb_test_pam_provider
+
 ifeq ($(with_ssl),openssl)
 SUBDIRS += ssl_passphrase_callback
 else
