@@ -33,7 +33,9 @@
 
 #include <atomic>
 #include <deque>
+#include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -404,6 +406,17 @@ class ReplicaState {
       const MajorityReplicatedData& majority_replicated_data,
       const boost::function<bool(const std::string&)>& filter);
 
+  // The queue's lease watermarks, or nullopt if it does not lead the given term. Set before start.
+  using MajorityLeasesSource = std::function<std::optional<MajorityLeases>(int64_t term)>;
+  void SetMajorityLeasesSource(MajorityLeasesSource source) {
+    majority_leases_source_ = std::move(source);
+  }
+
+  // Raises the stored majority leases to the source's. Dormant peers' acks reach only the queue:
+  // the lease readers pull when the stored lease does not cover the time they need, and a leader
+  // pulls before it steps down, so that its vote responses report every lease it used.
+  void PullMajorityLeasesUnlocked() const;
+
   // Checks two conditions:
   // - That the old leader definitely does not have a lease.
   // - That this leader has a committed lease.
@@ -586,8 +599,10 @@ class ReplicaState {
 
   // LEADER only: the latest committed hybrid time lease expiration deadline for the current leader.
   // The leader is allowed to add new log entries only when lease of old leader is expired.
-  std::atomic<MicrosTime> majority_replicated_ht_lease_expiration_{
+  mutable std::atomic<MicrosTime> majority_replicated_ht_lease_expiration_{
       PhysicalComponentLease::NoneValue()};
+
+  MajorityLeasesSource majority_leases_source_;
 
   RetryableRequests retryable_requests_;
 

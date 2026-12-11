@@ -18,8 +18,8 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <string>
 #include <map>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -148,8 +148,22 @@ struct DormantLocalServer {
   uint64_t sst_files_soft_limit() const;
 };
 
+// A tablet this server leads, dormant toward one follower.
+struct DormantLeaderTablet {
+  int64_t term;
+  // Voters of a majority, the leader included.
+  size_t majority_size;
+  std::weak_ptr<RaftConsensus> consensus;
+  // The first heartbeat toward the follower that carries the tablet. Set by AddTablet.
+  int64_t first_seq_no = 0;
+};
+
 // Tablets this server leads that are dormant toward some follower. Sends one NodeHeartbeat per
 // follower server and records the leases it acks in each tablet's queue.
+//
+// The follower safe time of a heartbeat is at most every tablet's majority hybrid time lease, which
+// a new leader waits out. With a majority of two, the leader and the follower, the follower's last
+// ack covers it, so no tablet is read; other tablets are read from their queues.
 //
 // Lock order: replica state lock, then Peer::dormant_mutex_, then mutex_.
 class DormantLeaderSide {
@@ -161,8 +175,7 @@ class DormantLeaderSide {
   void Shutdown();
 
   // Returns false if the tablet could not be added.
-  bool AddTablet(const RaftPeerPB& follower, const TabletId& tablet_id, int64_t term,
-                 std::weak_ptr<RaftConsensus> consensus);
+  bool AddTablet(const RaftPeerPB& follower, const TabletId& tablet_id, DormantLeaderTablet tablet);
   void RemoveTablet(const TabletServerId& follower_uuid, const TabletId& tablet_id);
 
   // Tablets dormant toward all followers, or toward the given one.
@@ -173,10 +186,7 @@ class DormantLeaderSide {
   size_t TEST_NumChanges(const TabletServerId& follower_uuid) const;
 
  private:
-  struct Tablet {
-    int64_t term;
-    std::weak_ptr<RaftConsensus> consensus;
-  };
+  using Tablet = DormantLeaderTablet;
 
   struct Change {
     int64_t version;
@@ -200,6 +210,9 @@ class DormantLeaderSide {
     int64_t last_seq_no = 0;
     bool in_flight = false;
     int64_t acked_seq_no = 0;
+    // The last heartbeat whose leases every tablet's queue recorded, and its hybrid time lease.
+    int64_t lease_acked_seq_no = 0;
+    MicrosTime acked_ht_lease = 0;
     int64_t instance_seqno = -1;
     // Start of the current run of failed heartbeats, max() if the last one succeeded.
     CoarseTimePoint failing_since = CoarseTimePoint::max();
@@ -231,6 +244,9 @@ class DormantLeaderSide {
       const TabletServerId& follower_uuid, FollowerServer& server, const Leases& leases)
       REQUIRES(mutex_);
 
+  // Sets the follower safe time of the call, prepared under mutex_. Reads the queues of the tablets
+  // the follower's acks do not cover, so takes no lock.
+  void SetSafeTime(HeartbeatCall& call) const;
   void HeartbeatDone(const HeartbeatCallPtr& call);
   // Also updates the clock from a successful response.
   Status ResponseStatus(const HeartbeatCall& call);

@@ -132,6 +132,7 @@ DEFINE_RUNTIME_int32(quiescent_tablet_idle_sec, 24 * 60 * 60,
     "A tablet enters the quiescent mode after nothing was appended to its log for this many "
     "seconds. 0 disables entering the mode.");
 
+DECLARE_int32(raft_heartbeat_interval_ms);
 DECLARE_bool(snapshot_wait_for_pending_applies);
 DECLARE_int32(ysql_transaction_abort_timeout_ms);
 
@@ -326,6 +327,29 @@ Status TabletPeer::InitTabletPeer(
         std::move(flush_bootstrap_state_pool_token));
 
     tablet_->SetHybridTimeLeaseProvider(std::bind(&TabletPeer::HybridTimeLease, this, _1, _2));
+    // Without GetRaftConsensus, which takes lock_.
+    tablet_->mvcc_manager()->SetLeaderLeaseProvider(
+        [consensus = std::weak_ptr<consensus::RaftConsensus>(consensus_), clock = clock_]()
+            -> std::optional<FixedHybridTimeLease> {
+          auto raft = consensus.lock();
+          if (!raft) {
+            return std::nullopt;
+          }
+          // Before the lease, as HybridTimeLease reads them.
+          auto now = clock->Now();
+          auto lease_micros = raft->LeaderHtLeaseForSafeTime();
+          if (!lease_micros) {
+            return std::nullopt;
+          }
+          if (*lease_micros >= kMaxHybridTimePhysicalMicros) {
+            return FixedHybridTimeLease();
+          }
+          return FixedHybridTimeLease {
+            .time = now,
+            .lease = HybridTime(*lease_micros, /* logical */ 0),
+          };
+        },
+        FLAGS_raft_heartbeat_interval_ms * 1ms);
     operation_tracker_.SetPostTracker(
         std::bind(&RaftConsensus::TrackOperationMemory, consensus_.get(), _1));
 

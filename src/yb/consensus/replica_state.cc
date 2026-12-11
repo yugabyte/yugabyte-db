@@ -72,6 +72,8 @@ TAG_FLAG(inject_delay_commit_pre_voter_to_voter_secs, hidden);
 
 DEFINE_RUNTIME_bool(enable_lease_revocation, true, "Enables Raft lease revocation mechanism");
 
+DECLARE_int32(raft_heartbeat_interval_ms);
+
 DEFINE_test_flag(bool, follower_fail_retryable_register, false,
                  "Whether the follower will fail on the retryable register");
 
@@ -1377,15 +1379,49 @@ struct GetLeaderLeaseStatusPolicy {
 };
 
 bool ReplicaState::MajorityReplicatedLeaderLeaseExpired(CoarseTimePoint* now) const {
-  if (majority_replicated_lease_expiration_ == CoarseTimePoint()) {
-    return true;
+  auto expired = [this, now] {
+    if (majority_replicated_lease_expiration_ == CoarseTimePoint()) {
+      return true;
+    }
+    if (*now == CoarseTimePoint()) {
+      *now = CoarseMonoClock::Now();
+    }
+    return *now >= majority_replicated_lease_expiration_;
+  };
+  if (!expired()) {
+    return false;
   }
+  PullMajorityLeasesUnlocked();
+  return expired();
+}
 
-  if (*now == CoarseTimePoint()) {
-    *now = CoarseMonoClock::Now();
+void ReplicaState::PullMajorityLeasesUnlocked() const {
+  DCHECK(IsLocked());
+  if (!majority_leases_source_ || GetActiveRoleUnlocked() != PeerRole::LEADER ||
+      !leader_no_op_committed_) {
+    return;
   }
-
-  return *now >= majority_replicated_lease_expiration_;
+  auto leases = majority_leases_source_(GetCurrentTermUnlocked());
+  if (!leases) {
+    return;
+  }
+  bool raised = false;
+  if (leases->leader_lease_expiration > majority_replicated_lease_expiration_) {
+    majority_replicated_lease_expiration_ = leases->leader_lease_expiration;
+    raised = true;
+  }
+  if (leases->ht_lease_expiration >
+          majority_replicated_ht_lease_expiration_.load(std::memory_order_acquire)) {
+    majority_replicated_ht_lease_expiration_.store(
+        leases->ht_lease_expiration, std::memory_order_release);
+    raised = true;
+  }
+  if (raised) {
+    // A cache without a lease does not expire by itself.
+    CoarseTimePoint now;
+    RefreshLeaderStateCacheUnlocked(now);
+    YB_PROFILE(cond_.notify_all());
+  }
 }
 
 LeaderLeaseStatus ReplicaState::GetLeaderLeaseStatusUnlocked(
@@ -1407,7 +1443,11 @@ LeaderLeaseStatus ReplicaState::GetLeaderLeaseStatusUnlocked(
 }
 
 bool ReplicaState::MajorityReplicatedHybridTimeLeaseExpiredAt(MicrosTime hybrid_time) const {
-  return hybrid_time >= majority_replicated_ht_lease_expiration_;
+  if (hybrid_time < majority_replicated_ht_lease_expiration_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  PullMajorityLeasesUnlocked();
+  return hybrid_time >= majority_replicated_ht_lease_expiration_.load(std::memory_order_acquire);
 }
 
 struct GetHybridTimeLeaseStatusAtPolicy {
@@ -1459,6 +1499,7 @@ PhysicalComponentLeaseUpdate ReplicaState::RemainingOldLeaderHtLease(
 }
 
 MonoDelta ReplicaState::RemainingMajorityReplicatedLeaderLeaseDuration(CoarseTimePoint now) const {
+  PullMajorityLeasesUnlocked();
   MonoDelta result;
   if (majority_replicated_lease_expiration_ == CoarseTimeLease::NoneValue()) {
     return result;
@@ -1490,22 +1531,23 @@ Result<MicrosTime> ReplicaState::MajorityReplicatedHtLeaseExpiration(
   if (result != PhysicalComponentLease::NoneValue()) {
     // Slow path
     UniqueLock l(update_lock_);
-    auto predicate = [this, &result, min_allowed] {
+    for (;;) {
       // Stop waiting once shutdown starts: the lease may never advance again, and LockForShutdown
       // notifies cond_ so we are woken here.
       if (state_ == kShuttingDown || state_ == kShutDown) {
-        return true;
+        return STATUS(ShutdownInProgress, "Replica is shutting down");
       }
+      PullMajorityLeasesUnlocked();
       result = majority_replicated_ht_lease_expiration_.load(std::memory_order_acquire);
-      return result >= min_allowed || result == PhysicalComponentLease::NoneValue();
-    };
-    if (deadline == CoarseTimePoint::max()) {
-      cond_.wait(l, predicate);
-    } else if (!cond_.wait_until(l, deadline, predicate)) {
-      return STATUS_FORMAT(TimedOut, "Timed out waiting leader lease: $0", min_allowed);
-    }
-    if (state_ == kShuttingDown || state_ == kShutDown) {
-      return STATUS(ShutdownInProgress, "Replica is shutting down");
+      if (result >= min_allowed || result == PhysicalComponentLease::NoneValue()) {
+        break;
+      }
+      auto now = CoarseMonoClock::Now();
+      if (now >= deadline) {
+        return STATUS_FORMAT(TimedOut, "Timed out waiting leader lease: $0", min_allowed);
+      }
+      // Dormant peers' acks notify nobody, so wake up to pull them.
+      cond_.wait_until(l, std::min(deadline, now + FLAGS_raft_heartbeat_interval_ms * 1ms));
     }
   }
 

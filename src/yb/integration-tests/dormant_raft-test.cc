@@ -295,6 +295,32 @@ TEST_F(DormantRaftTest, FollowerSafeTime) {
   }
 }
 
+// Follower-consistency reads, history cutoff and transaction cleanup on a leader use its
+// propagated safe time, which no UpdateConsensus response advances while its peers are dormant.
+TEST_F(DormantRaftTest, LeaderSafeTimeForFollower) {
+  ASSERT_OK(WaitAllDormant());
+  auto leaders = ListTableTabletPeers(cluster_.get(), table_->id(), ListPeersFilter::kLeaders);
+  ASSERT_FALSE(leaders.empty());
+  std::vector<HybridTime> before;
+  for (const auto& peer : leaders) {
+    before.push_back(ASSERT_RESULT(FollowerSafeTime(peer)));
+  }
+
+  constexpr auto kWait = 3s;
+  std::this_thread::sleep_for(kWait);
+
+  ASSERT_EQ(CountDormant().leader, NumPairs());
+  for (size_t i = 0; i != leaders.size(); ++i) {
+    auto after = ASSERT_RESULT(FollowerSafeTime(leaders[i]));
+    ASSERT_GE(after.PhysicalDiff(before[i]), MonoDelta(kWait / 2))
+        << leaders[i]->LogPrefix() << "before: " << before[i] << ", after: " << after;
+    // A read that needs the current time does not wait for a response that never comes.
+    auto tablet = ASSERT_RESULT(leaders[i]->shared_tablet());
+    ASSERT_OK(tablet->mvcc_manager()->SafeTimeForFollower(
+        tablet->clock()->Now(), CoarseMonoClock::Now() + 5s));
+  }
+}
+
 TEST_F(DormantRaftTest, TransferLeadership) {
   ASSERT_OK(WaitAllDormant());
   auto leaders = ASSERT_RESULT(GetLeaders());

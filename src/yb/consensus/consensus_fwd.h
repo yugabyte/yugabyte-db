@@ -72,6 +72,7 @@ using PostponedApplyPtr = std::unique_ptr<PostponedApply>;
 class MultiRaftHeartbeatBatcher;
 struct DormantGrant;
 struct DormantHeartbeat;
+struct DormantLeaderTablet;
 class DormantFollowerTablet;
 using DormantFollowerTabletPtr = std::shared_ptr<DormantFollowerTablet>;
 using MultiRaftHeartbeatBatcherPtr = std::shared_ptr<MultiRaftHeartbeatBatcher>;

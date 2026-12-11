@@ -146,7 +146,7 @@ class Peer : public std::enable_shared_from_this<Peer> {
 
   // Stops heartbeats to this peer and adds it to the server's dormant set. Returns false if the
   // peer is closed or already dormant.
-  bool EnterDormant(int64_t term, std::weak_ptr<RaftConsensus> consensus);
+  bool EnterDormant(DormantLeaderTablet tablet);
 
   // Leaves the dormant set and resumes heartbeats.
   void Wake();

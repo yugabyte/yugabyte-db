@@ -67,6 +67,7 @@ class ThreadPoolToken;
 namespace consensus {
 
 class PeerMessageQueueObserver;
+struct MajorityLeases;
 struct MajorityReplicatedData;
 
 // The id for the server-wide consensus queue MemTracker.
@@ -397,9 +398,12 @@ class PeerMessageQueue {
       const TabletServerId& uuid, const std::optional<OpId>& sent_all_replicated_op_id,
       uint64_t sst_files_soft_limit) const;
 
-  // Records leases acked by a dormant peer. While this queue leads the given term, notifies the
-  // observers on the notifications strand as a response from the peer does, so that the leases and
-  // the leader's safe time are updated in the same order as for responses.
+  // The lease watermarks, or nullopt if this queue does not lead the given term, or any term if
+  // not given.
+  std::optional<MajorityLeases> MajorityLeasesFor(std::optional<int64_t> term);
+
+  // Records leases acked by a dormant peer while this queue leads the given term. Nothing is
+  // notified: lease readers pull them with MajorityLeasesFor.
   void DormantPeerAcked(
       const TabletServerId& uuid, int64_t term, CoarseTimePoint lease_expiration,
       MicrosTime ht_lease_expiration);
@@ -727,6 +731,12 @@ inline std::ostream& operator <<(std::ostream& out, PeerMessageQueue::Mode mode)
 inline std::ostream& operator <<(std::ostream& out, PeerMessageQueue::State state) {
   return out << PeerMessageQueue::StateToStr(state);
 }
+
+// The majority leases a leader holds.
+struct MajorityLeases {
+  CoarseTimePoint leader_lease_expiration;
+  MicrosTime ht_lease_expiration;
+};
 
 struct MajorityReplicatedData {
   OpId op_id;

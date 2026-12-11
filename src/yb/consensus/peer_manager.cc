@@ -35,6 +35,7 @@
 #include <mutex>
 
 #include "yb/consensus/consensus_peers.h"
+#include "yb/consensus/dormant_raft.h"
 
 #include "yb/gutil/map-util.h"
 
@@ -125,10 +126,9 @@ PeerPtr PeerManager::GetPeer(const TabletServerId& peer_uuid) const {
   return FindPtrOrNull(peers_, peer_uuid);
 }
 
-bool PeerManager::EnterDormant(
-    const TabletServerId& peer_uuid, int64_t term, std::weak_ptr<RaftConsensus> consensus) {
+bool PeerManager::EnterDormant(const TabletServerId& peer_uuid, DormantLeaderTablet tablet) {
   auto peer = GetPeer(peer_uuid);
-  return peer && peer->EnterDormant(term, std::move(consensus));
+  return peer && peer->EnterDormant(std::move(tablet));
 }
 
 void PeerManager::WakeDormantPeers() {

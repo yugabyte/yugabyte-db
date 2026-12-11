@@ -532,6 +532,9 @@ RaftConsensus::RaftConsensus(
       this,
       retryable_requests,
       std::bind(&PeerMessageQueue::TrackOperationsMemory, queue_.get(), _1));
+  state_->SetMajorityLeasesSource([queue = queue_.get()](int64_t term) {
+    return queue->MajorityLeasesFor(term);
+  });
 
   peer_manager_->SetConsensus(this);
 }
@@ -1286,6 +1289,8 @@ Status RaftConsensus::BecomeReplicaUnlocked(
 
   if (state_->GetActiveRoleUnlocked() == PeerRole::LEADER) {
     WithholdElectionAfterStepDown(new_leader_uuid);
+    // While the queue still leads: vote responses report these leases.
+    state_->PullMajorityLeasesUnlocked();
   }
 
   state_->BecomeReplicaUnlocked();
@@ -2437,7 +2442,12 @@ void RaftConsensus::TryEnterDormant(
   if (stale && queue_->GetAllReplicatedOpId().index >= last_received.index) {
     return;
   }
-  if (peer_manager_->EnterDormant(follower_uuid, term, shared_from_this())) {
+  DormantLeaderTablet tablet {
+    .term = term,
+    .majority_size = MajoritySize(CountVoters(state_->GetActiveConfigUnlocked())),
+    .consensus = shared_from_this(),
+  };
+  if (peer_manager_->EnterDormant(follower_uuid, std::move(tablet))) {
     has_dormant_peers_ = true;
     has_stale_dormant_peers_ = has_stale_dormant_peers_ || stale;
   }
@@ -2447,6 +2457,28 @@ void RaftConsensus::DormantPeerAcked(
     const TabletServerId& follower_uuid, int64_t term, CoarseTimePoint lease_expiration,
     MicrosTime ht_lease_expiration) {
   queue_->DormantPeerAcked(follower_uuid, term, lease_expiration, ht_lease_expiration);
+}
+
+MicrosTime RaftConsensus::MajorityHtLeaseFromQueue(int64_t term) const {
+  auto leases = queue_->MajorityLeasesFor(term);
+  return leases ? leases->ht_lease_expiration : PhysicalComponentLease::NoneValue();
+}
+
+std::optional<MicrosTime> RaftConsensus::LeaderHtLeaseForSafeTime() const {
+  // Both statuses mean the no-op of the term is committed; the lease itself comes from the queue.
+  auto status = state_->GetLeaderState(/* allow_stale= */ true).status;
+  if (status != LeaderStatus::LEADER_AND_READY &&
+      status != LeaderStatus::LEADER_BUT_NO_MAJORITY_REPLICATED_LEASE) {
+    return std::nullopt;
+  }
+  if (FLAGS_ht_lease_duration_ms == 0) {
+    return kMaxHybridTimePhysicalMicros;
+  }
+  auto leases = queue_->MajorityLeasesFor(std::nullopt);
+  if (!leases || leases->ht_lease_expiration == PhysicalComponentLease::NoneValue()) {
+    return std::nullopt;
+  }
+  return leases->ht_lease_expiration;
 }
 
 void RaftConsensus::WakeDormantPeer(const TabletServerId& follower_uuid) {
@@ -2924,6 +2956,8 @@ Status RaftConsensus::RequestVote(const VoteRequestPB* request, VoteResponsePB* 
 
   {
     auto leases = state_->old_leader_ht_lease().leases;
+    // A leader that did not step down for this request may hold leases acked only by dormant peers.
+    state_->PullMajorityLeasesUnlocked();
     const auto ht_lease = VERIFY_RESULT(MajorityReplicatedHtLeaseExpiration(
         /* min_allowed = */ 0, /* deadline = */ CoarseTimePoint::max()));
     if (ht_lease) {

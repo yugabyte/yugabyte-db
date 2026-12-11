@@ -32,8 +32,10 @@
 #pragma once
 
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 #include "yb/common/opid.h"
@@ -150,6 +152,14 @@ class MvccManager {
   Result<HybridTime> SafeTimeForFollower(HybridTime min_allowed, CoarseTimePoint deadline) const
       EXCLUDES(mutex_);
 
+  // On a leader, Raft advances the propagated safe time for each response. A leader whose peers
+  // are dormant gets no responses, so SafeTimeForFollower pulls the leader's hybrid time lease from
+  // the provider when the propagated safe time is below min_allowed or older than pull_interval,
+  // and again every pull_interval while it waits. The provider returns nullopt unless this replica
+  // leads, and takes no lock a caller of SafeTimeForFollower may hold. Set before use.
+  using LeaderLeaseProvider = std::function<std::optional<FixedHybridTimeLease>()>;
+  void SetLeaderLeaseProvider(LeaderLeaseProvider provider, MonoDelta pull_interval);
+
   // Aborts any in-flight safe time waits and makes subsequent ones fail fast with a
   // ShutdownInProgress error. Called when the tablet is shutting down so that waiters blocked until
   // safe time advances -- which no longer happens once shutdown starts -- do not hang forever.
@@ -167,6 +177,13 @@ class MvccManager {
                            CoarseTimePoint deadline,
                            const FixedHybridTimeLease& ht_lease,
                            std::unique_lock<std::mutex>* lock) const REQUIRES(mutex_);
+
+  Result<HybridTime> DoSafeTimeForFollower(HybridTime min_allowed, CoarseTimePoint deadline) const
+      EXCLUDES(mutex_);
+
+  // Advances the propagated safe time with the provider's lease if it is below min_allowed or
+  // stale. Returns whether the provider gave a lease, i.e. this replica leads.
+  bool MaybePullLeaderSafeTime(HybridTime min_allowed) const EXCLUDES(mutex_);
 
   // A thread that waits for safe time to reach min_allowed. Shared ownership lets a waker signal a
   // waiter after releasing mutex_, and lets a timed-out waiter leave its entry for the next waker
@@ -195,7 +212,7 @@ class MvccManager {
 
   // Takes out the waiters that the current safe time could let through. The caller wakes them
   // after releasing mutex_.
-  [[nodiscard]] std::vector<std::shared_ptr<Synchronizer>> ExtractReachedWaiters()
+  [[nodiscard]] std::vector<std::shared_ptr<Synchronizer>> ExtractReachedWaiters() const
       REQUIRES(mutex_);
 
   SafeTimeWithSource FollowerSafeTime() const REQUIRES(mutex_);
@@ -250,7 +267,10 @@ class MvccManager {
   // If we are a follower, this is the latest safe time sent by the leader to us. If we are the
   // leader, this is a safe time that gets updated every time the majority-replicated watermarks
   // change.
-  HybridTime propagated_safe_time_ = HybridTime::kMin;
+  mutable HybridTime propagated_safe_time_ = HybridTime::kMin;
+
+  LeaderLeaseProvider leader_lease_provider_;
+  MonoDelta leader_lease_pull_interval_;
   // Special flag for RF==1 mode when propagated_safe_time_ can be not up-to-date.
   bool leader_only_mode_ = false;
 

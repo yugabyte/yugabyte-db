@@ -87,8 +87,7 @@ class PeerManager {
   }
 
   // Makes the peer dormant. Returns false if it could not.
-  bool EnterDormant(
-      const TabletServerId& peer_uuid, int64_t term, std::weak_ptr<RaftConsensus> consensus);
+  bool EnterDormant(const TabletServerId& peer_uuid, DormantLeaderTablet tablet);
 
   void WakeDormantPeers();
   void WakeDormantPeer(const TabletServerId& peer_uuid);

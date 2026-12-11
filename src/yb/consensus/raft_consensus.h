@@ -389,12 +389,21 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
       const OpId& sent_all_replicated_op_id) override;
 
   // Leader side: the follower server acked a NodeHeartbeat granting these leases to this tablet.
-  // Takes no consensus lock: the notifications strand stores the leases.
+  // Takes no consensus lock: lease readers pull them from the queue.
   void DormantPeerAcked(
       const TabletServerId& follower_uuid, int64_t term, CoarseTimePoint lease_expiration,
       MicrosTime ht_lease_expiration);
 
   // Leader side: resume UpdateConsensus to the follower.
+  // Leader side: the queue's majority hybrid time lease, or none if it does not lead the term.
+  // Takes no consensus lock.
+  MicrosTime MajorityHtLeaseFromQueue(int64_t term) const;
+
+  // The majority hybrid time lease to advance a leader's propagated safe time with, from the queue,
+  // or nullopt unless this replica leads with its no-op committed. kMaxHybridTimePhysicalMicros
+  // when hybrid time leases are off. Takes no consensus lock.
+  std::optional<MicrosTime> LeaderHtLeaseForSafeTime() const;
+
   void WakeDormantPeer(const TabletServerId& follower_uuid);
 
   // Follower side: applies what a NodeHeartbeat from the leader pushes. Takes no consensus lock,

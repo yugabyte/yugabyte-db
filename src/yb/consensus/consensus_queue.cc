@@ -2041,33 +2041,33 @@ bool PeerMessageQueue::CanPeerBeDormant(
          CoarseMonoClock::Now() >= last_append_time_ + FLAGS_raft_dormant_idle_ms * 1ms;
 }
 
+std::optional<MajorityLeases> PeerMessageQueue::MajorityLeasesFor(std::optional<int64_t> term) {
+  LockGuard lock(queue_lock_);
+  if (queue_state_.mode != Mode::LEADER || (term && queue_state_.current_term != *term)) {
+    return std::nullopt;
+  }
+  return MajorityLeases {
+    .leader_lease_expiration = LeaderLeaseExpirationWatermark(),
+    .ht_lease_expiration = HybridTimeLeaseExpirationWatermark(),
+  };
+}
+
 void PeerMessageQueue::DormantPeerAcked(
     const TabletServerId& uuid, int64_t term, CoarseTimePoint lease_expiration,
     MicrosTime ht_lease_expiration) {
-  MajorityReplicatedData majority_replicated;
-  {
-    LockGuard lock(queue_lock_);
-    if (queue_state_.mode != Mode::LEADER || queue_state_.current_term != term) {
-      return;
-    }
-    auto* peer = FindPtrOrNull(peers_map_, uuid);
-    if (!peer) {
-      return;
-    }
-    auto& lease = peer->leader_lease_expiration.last_received;
-    lease = std::max(lease, lease_expiration);
-    auto& ht_lease = peer->leader_ht_lease_expiration.last_received;
-    ht_lease = std::max(ht_lease, ht_lease_expiration);
-    peer->last_successful_communication_time = MonoTime::Now();
-    majority_replicated = MajorityReplicatedData {
-      .op_id = queue_state_.majority_replicated_op_id,
-      .leader_lease_expiration = LeaderLeaseExpirationWatermark(),
-      .ht_lease_expiration = HybridTimeLeaseExpirationWatermark(),
-      .num_sst_files = NumSSTFilesWatermark(),
-      .all_replicated_op_id = queue_state_.all_replicated_op_id,
-    };
+  LockGuard lock(queue_lock_);
+  if (queue_state_.mode != Mode::LEADER || queue_state_.current_term != term) {
+    return;
   }
-  NotifyObserversOfMajorityReplOpChange(majority_replicated);
+  auto* peer = FindPtrOrNull(peers_map_, uuid);
+  if (!peer) {
+    return;
+  }
+  auto& lease = peer->leader_lease_expiration.last_received;
+  lease = std::max(lease, lease_expiration);
+  auto& ht_lease = peer->leader_ht_lease_expiration.last_received;
+  ht_lease = std::max(ht_lease, ht_lease_expiration);
+  peer->last_successful_communication_time = MonoTime::Now();
 }
 
 bool PeerMessageQueue::PeerAcceptedOurLease(const std::string& uuid) const {

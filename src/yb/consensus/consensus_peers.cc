@@ -583,10 +583,11 @@ void Peer::ProcessResponse(TracePtr trace) {
   }
 }
 
-bool Peer::EnterDormant(int64_t term, std::weak_ptr<RaftConsensus> consensus) {
+bool Peer::EnterDormant(DormantLeaderTablet tablet) {
   std::lock_guard lock(dormant_mutex_);
+  auto term = tablet.term;
   if (dormant_state_.load(std::memory_order_relaxed) != DormantState::kAwake ||
-      !dormant_manager_.leader().AddTablet(peer_pb_, tablet_id_, term, std::move(consensus))) {
+      !dormant_manager_.leader().AddTablet(peer_pb_, tablet_id_, std::move(tablet))) {
     return false;
   }
   dormant_state_.store(DormantState::kDormant, std::memory_order_release);

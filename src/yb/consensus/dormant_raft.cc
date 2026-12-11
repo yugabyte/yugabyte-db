@@ -71,7 +71,11 @@ struct DormantLeaderSide::HeartbeatCall {
   int64_t version;
   CoarseTimePoint lease_expiration;
   MicrosTime ht_lease_expiration;
+  HybridTime now;
   std::vector<std::pair<TabletId, Tablet>> tablets;
+  // The lease the follower's acks cover, and the tablets they do not cover.
+  MicrosTime acked_ht_lease = std::numeric_limits<MicrosTime>::max();
+  std::vector<size_t> uncovered_tablets;
   NodeHeartbeatRequestPB req;
   NodeHeartbeatResponsePB resp;
   rpc::RpcController controller;
@@ -193,8 +197,7 @@ void DormantLeaderSide::WakeTablets(
 }
 
 bool DormantLeaderSide::AddTablet(
-    const RaftPeerPB& follower, const TabletId& tablet_id, int64_t term,
-    std::weak_ptr<RaftConsensus> consensus) {
+    const RaftPeerPB& follower, const TabletId& tablet_id, DormantLeaderTablet tablet) {
   std::lock_guard lock(mutex_);
   if (shutdown_) {
     return false;
@@ -206,10 +209,9 @@ bool DormantLeaderSide::AddTablet(
     server.proxy = std::make_shared<ConsensusServiceProxy>(local_.proxy_cache, host_port);
     server.proxy_host_port = std::move(host_port);
   }
-  server.tablets[tablet_id] = Tablet {
-    .term = term,
-    .consensus = std::move(consensus),
-  };
+  tablet.first_seq_no = server.last_seq_no + 1;
+  auto term = tablet.term;
+  server.tablets[tablet_id] = std::move(tablet);
   server.AddChange(tablet_id, term, DormantAdded::kTrue);
   return true;
 }
@@ -242,6 +244,7 @@ void DormantLeaderSide::SendHeartbeats() {
     WakeAll();
   }
   for (auto& call : PrepareHeartbeats()) {
+    SetSafeTime(*call);
     call->controller.set_timeout(FLAGS_raft_heartbeat_interval_ms * 2ms);
     call->controller.set_invoke_callback_mode(rpc::InvokeCallbackMode::kThreadPoolHigh);
     call->proxy->NodeHeartbeatAsync(
@@ -297,7 +300,16 @@ DormantLeaderSide::HeartbeatCallPtr DormantLeaderSide::PrepareHeartbeatUnlocked(
   call->version = server.version;
   call->lease_expiration = leases.lease.expiration;
   call->ht_lease_expiration = leases.lease.ht_expiration;
+  call->now = leases.now;
   call->tablets.assign(server.tablets.begin(), server.tablets.end());
+  for (size_t i = 0; i != call->tablets.size(); ++i) {
+    const auto& tablet = call->tablets[i].second;
+    if (tablet.majority_size <= 2 && tablet.first_seq_no <= server.lease_acked_seq_no) {
+      call->acked_ht_lease = std::min(call->acked_ht_lease, server.acked_ht_lease);
+    } else {
+      call->uncovered_tablets.push_back(i);
+    }
+  }
 
   auto& req = call->req;
   req.set_dest_uuid(follower_uuid);
@@ -308,23 +320,6 @@ DormantLeaderSide::HeartbeatCallPtr DormantLeaderSide::PrepareHeartbeatUnlocked(
   req.set_leader_lease_duration_ms(leases.lease.duration_ms);
   req.set_ht_lease_expiration(leases.lease.ht_expiration);
   req.set_propagated_hybrid_time(leases.now.ToPB());
-  if (local_.propagate_safe_time() && !call->tablets.empty()) {
-    // As PreparePeerRequest does, at most each tablet's majority hybrid time lease: a new leader
-    // waits it out. The follower's acks count toward it like UpdateConsensus responses do.
-    auto ht_lease = std::numeric_limits<MicrosTime>::max();
-    for (const auto& [tablet_id, tablet] : call->tablets) {
-      auto consensus = tablet.consensus.lock();
-      auto tablet_lease = consensus
-          ? consensus->MajorityReplicatedHtLeaseExpiration(0, CoarseTimePoint::max())
-          : Result<MicrosTime>(PhysicalComponentLease::NoneValue());
-      ht_lease = std::min(ht_lease, tablet_lease.ok() ? *tablet_lease
-                                                      : PhysicalComponentLease::NoneValue());
-    }
-    if (ht_lease != PhysicalComponentLease::NoneValue()) {
-      auto safe_time = std::min(leases.now, HybridTime::FromMicros(ht_lease).Decremented());
-      req.set_propagated_safe_time(safe_time.ToPB());
-    }
-  }
   req.set_acked_seq_no(server.acked_seq_no);
   for (const auto& change : server.changes) {
     auto& out = *req.add_changes();
@@ -334,6 +329,26 @@ DormantLeaderSide::HeartbeatCallPtr DormantLeaderSide::PrepareHeartbeatUnlocked(
   }
   server.in_flight = true;
   return call;
+}
+
+void DormantLeaderSide::SetSafeTime(HeartbeatCall& call) const {
+  if (!local_.propagate_safe_time() || call.tablets.empty()) {
+    return;
+  }
+  auto ht_lease = call.acked_ht_lease;
+  for (auto i : call.uncovered_tablets) {
+    const auto& tablet = call.tablets[i].second;
+    auto consensus = tablet.consensus.lock();
+    ht_lease = std::min(ht_lease, consensus ? consensus->MajorityHtLeaseFromQueue(tablet.term)
+                                            : PhysicalComponentLease::NoneValue());
+  }
+  if (FLAGS_ht_lease_duration_ms == 0) {
+    ht_lease = kMaxHybridTimePhysicalMicros;
+  }
+  if (ht_lease != PhysicalComponentLease::NoneValue()) {
+    auto safe_time = std::min(call.now, HybridTime::FromMicros(ht_lease).Decremented());
+    call.req.set_propagated_safe_time(safe_time.ToPB());
+  }
 }
 
 Status DormantLeaderSide::ResponseStatus(const HeartbeatCall& call) {
@@ -352,6 +367,7 @@ void DormantLeaderSide::HeartbeatDone(const HeartbeatCallPtr& call) {
   auto status = ResponseStatus(*call);
   TabletList to_wake;
   TabletList to_ack;
+  bool acked = false;
   {
     std::lock_guard lock(mutex_);
     auto& server = followers_[call->follower_uuid];
@@ -364,7 +380,9 @@ void DormantLeaderSide::HeartbeatDone(const HeartbeatCallPtr& call) {
       server.Reset(&to_wake);
     } else if (status.ok()) {
       ProcessAckUnlocked(*call, server, &to_wake, &to_ack);
-      if (!ConfirmedTabletsMatch(*call, to_ack)) {
+      if (ConfirmedTabletsMatch(*call, to_ack)) {
+        acked = true;
+      } else {
         // Waking every tablet brings both sides back to empty sets.
         to_ack.clear();
         server.Reset(&to_wake);
@@ -377,6 +395,16 @@ void DormantLeaderSide::HeartbeatDone(const HeartbeatCallPtr& call) {
     if (auto consensus = tablet.consensus.lock()) {
       consensus->DormantPeerAcked(
           call->follower_uuid, tablet.term, call->lease_expiration, call->ht_lease_expiration);
+    }
+  }
+  if (acked) {
+    // After the queues recorded it: a leader that steps down reports the leases in its queue, which
+    // must cover every safe time the followers got.
+    std::lock_guard lock(mutex_);
+    auto& server = followers_[call->follower_uuid];
+    if (call->seq_no > server.lease_acked_seq_no) {
+      server.lease_acked_seq_no = call->seq_no;
+      server.acked_ht_lease = call->ht_lease_expiration;
     }
   }
 }
