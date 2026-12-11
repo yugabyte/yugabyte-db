@@ -156,18 +156,23 @@ static inline int update_oid_entry_via_ctrl_conn(const int obj_type,
 		goto failed_to_acquire_control_connection;
 	}
 
-	/* attach */
-	status = od_router_attach(router, control_conn_client, false,
-				  control_conn_client);
-	if (status != OD_ROUTER_OK) {
-		od_error(
-			&instance->logger, "control connection",
-			control_conn_client, NULL,
-			"failed to attach internal client for control connection to route: %s",
-			od_router_status_to_str(status));
-		od_router_unroute(router, control_conn_client);
-		od_client_free_extended(control_conn_client);
-		goto failed_to_acquire_control_connection;
+	/* attach, retrying past control connections whose backend has died */
+	for (;;) {
+		status = od_router_attach(router, control_conn_client, false,
+					  control_conn_client);
+		if (status != OD_ROUTER_OK) {
+			od_error(
+				&instance->logger, "control connection",
+				control_conn_client, NULL,
+				"failed to attach internal client for control connection to route: %s",
+				od_router_status_to_str(status));
+			od_router_unroute(router, control_conn_client);
+			od_client_free_extended(control_conn_client);
+			goto failed_to_acquire_control_connection;
+		}
+		if (!yb_od_frontend_close_disconnected_server(
+			    control_conn_client, "control connection"))
+			break;
 	}
 
 	od_server_t *server;
