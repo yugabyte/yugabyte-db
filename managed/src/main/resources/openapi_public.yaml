@@ -54,6 +54,8 @@ tags:
   description: Point-in-time recovery configuration management
 - name: Perf Advisor Endpoint
   description: CRUD operations for external Perf Advisor destinations
+- name: Provider
+  description: Cloud provider validation
 - name: Session
   description: Session management
 - name: Storage Config
@@ -2361,6 +2363,140 @@ paths:
           path: universes
           sourceType: endpoint
         checkOnlyPermission: true
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+  /customers/{cUUID}/providers/validate:
+    parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    post:
+      operationId: validateProvider
+      summary: Validate a provider's network without creating the provider
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Checks the network of a provider
+        without creating it, and returns the task that runs the
+
+        checks. The task runs the checks of the v1 provider create with validate=true
+        (the provider
+
+        validators of the cloud). It also checks that the database ports (master and
+        tserver RPC,
+
+        YSQL, YCQL) are open between the provider''s subnets, that SSH, the node agent
+        port and the
+
+        RPC ports are open from the YBA host, that the YBA host has a route to each
+        subnet, and that
+
+        the subnets'' CIDRs do not overlap. YBA reaches the cloud with the identity
+
+        of the YBA host (instance profile, service account or managed identity); the
+        request has no
+
+        credentials. Nothing is saved. Read the result, with an error for each field,
+        with
+
+        getProviderValidation and the task''s UUID. The task fails when a check fails.
+
+        '
+      tags:
+      - Provider
+      requestBody:
+        $ref: '#/components/requestBodies/ProviderValidateReq'
+      responses:
+        '200':
+          $ref: '#/components/responses/YBATaskResp'
+        '400':
+          description: Invalid input, such as a region or zone listed twice, a blank
+            subnet or a port out of range. error.code is PROVIDER_SPEC_INVALID, with
+            error.errors listing the failures by field.
+        '401':
+          description: The request has no valid API or session token, cUUID is not
+            the caller's customer, or the caller's role has no create permission on
+            the customer
+        '500':
+          description: Server error
+        '409':
+          description: Conflict. Also returned while a request with the same Idempotency-Key
+            is still in progress.
+        '422':
+          description: The Idempotency-Key was already used for a different request
+      security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+      x-yba-api-audit:
+        noAudit: true
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: create
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+      x-yba-api-idempotent: true
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+      parameters:
+      - *id001
+  /customers/{cUUID}/providers/validations/{vUUID}:
+    parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: vUUID
+      in: path
+      description: 'UUID of the validation: the task_uuid that validateProvider returned'
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    get:
+      operationId: getProviderValidation
+      summary: Get the result of a provider validation
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Returns the state of a provider
+        validation that validateProvider started, with the spec that was checked and,
+        when it has finished, an error for each field that failed a check.'
+      tags:
+      - Provider
+      responses:
+        '200':
+          $ref: '#/components/responses/ProviderValidationResp'
+        '401':
+          description: The request has no valid API or session token, cUUID is not
+            the caller's customer, or the caller's role has no read permission on
+            the customer
+        '404':
+          description: The customer has no provider validation with this UUID
+        '500':
+          description: Server error
+      security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+      x-yba-api-audit:
+        noAudit: true
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
   /customers/{cUUID}/restores/page:
@@ -9058,6 +9194,565 @@ components:
           items:
             $ref: '#/components/schemas/PitrConfig'
           description: PITR configurations for this page.
+    ProviderNetworkCloud:
+      title: ProviderNetworkCloud
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>ProviderNetworkCloud
+
+
+        Cloud of a provider network: AWS, GCP or Azure. Part of ProviderNetworkSpec.
+
+        '
+      type: string
+      enum:
+      - AWS
+      - GCP
+      - AZU
+      x-enum-varnames:
+      - ProviderNetworkCloudAws
+      - ProviderNetworkCloudGcp
+      - ProviderNetworkCloudAzu
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    AwsProviderNetworkZone:
+      title: AwsProviderNetworkZone
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>AwsProviderNetworkZone
+
+
+        An AWS availability zone of a provider region. Part of AwsProviderNetworkRegion.
+
+        '
+      type: object
+      required:
+      - code
+      - subnet_id
+      properties:
+        code:
+          description: Availability zone code
+          type: string
+          example: us-west-2a
+          minLength: 1
+        subnet_id:
+          description: ID of the subnet of the zone, in the region's VPC
+          type: string
+          example: subnet-0a1b2c3d4e5f67890
+          minLength: 1
+        secondary_subnet_id:
+          description: ID of the subnet of the nodes' secondary network interface,
+            if any
+          type: string
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    AwsProviderNetworkRegion:
+      title: AwsProviderNetworkRegion
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>AwsProviderNetworkRegion
+
+
+        An AWS region of a provider. Part of AwsProviderNetworkSpec.
+
+        '
+      type: object
+      required:
+      - code
+      - vpc_id
+      - security_group_ids
+      - zones
+      properties:
+        code:
+          description: AWS region code
+          type: string
+          example: us-west-2
+          minLength: 1
+        vpc_id:
+          description: ID of the VPC of the region
+          type: string
+          example: vpc-0a1b2c3d4e5f67890
+          minLength: 1
+        security_group_ids:
+          description: IDs of the security groups that YBA attaches to the nodes.
+            They must be in the VPC.
+          type: array
+          items:
+            type: string
+            minLength: 1
+          minItems: 1
+        zones:
+          description: Availability zones of the region, each with its subnet
+          type: array
+          items:
+            $ref: '#/components/schemas/AwsProviderNetworkZone'
+          minItems: 1
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    AwsProviderNetworkSpec:
+      title: AwsProviderNetworkSpec
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>AwsProviderNetworkSpec
+
+
+        The VPCs, security groups and subnets of an AWS provider. Part of ProviderNetworkSpec.
+
+        '
+      type: object
+      required:
+      - cloud
+      - regions
+      properties:
+        cloud:
+          $ref: '#/components/schemas/ProviderNetworkCloud'
+        regions:
+          description: Regions of the provider, each with its VPC and a subnet for
+            each zone
+          type: array
+          items:
+            $ref: '#/components/schemas/AwsProviderNetworkRegion'
+          minItems: 1
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    GcpProviderNetworkRegion:
+      title: GcpProviderNetworkRegion
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>GcpProviderNetworkRegion
+
+
+        A GCP region of a provider. All zones of a GCP region use the same subnet.
+        Part of
+
+        GcpProviderNetworkSpec.
+
+        '
+      type: object
+      required:
+      - code
+      - subnet
+      properties:
+        code:
+          description: GCP region code
+          type: string
+          example: us-central1
+          minLength: 1
+        subnet:
+          description: Name of the subnet of the region, in the network
+          type: string
+          minLength: 1
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    GcpProviderNetworkSpec:
+      title: GcpProviderNetworkSpec
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>GcpProviderNetworkSpec
+
+
+        The VPC network, firewall tags and subnets of a GCP provider. Part of ProviderNetworkSpec.
+
+        '
+      type: object
+      required:
+      - cloud
+      - project
+      - network
+      - regions
+      properties:
+        cloud:
+          $ref: '#/components/schemas/ProviderNetworkCloud'
+        project:
+          description: GCP project of the nodes
+          type: string
+          minLength: 1
+        shared_vpc_project:
+          description: Host project of the network, when the network is a shared VPC
+            of another project
+          type: string
+        network:
+          description: Name of the VPC network. A GCP network is global, so all regions
+            use it.
+          type: string
+          minLength: 1
+        firewall_tags:
+          description: Network tags that YBA puts on the nodes, which the firewall
+            rules target
+          type: array
+          items:
+            type: string
+            minLength: 1
+        regions:
+          description: Regions of the provider, each with its subnet
+          type: array
+          items:
+            $ref: '#/components/schemas/GcpProviderNetworkRegion'
+          minItems: 1
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    AzuProviderNetworkZone:
+      title: AzuProviderNetworkZone
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>AzuProviderNetworkZone
+
+
+        An Azure zone of a provider region. Part of AzuProviderNetworkRegion.
+
+        '
+      type: object
+      required:
+      - code
+      - subnet
+      properties:
+        code:
+          description: Zone code, as YBA names it, e.g. westus2-1
+          type: string
+          example: westus2-1
+          minLength: 1
+        subnet:
+          description: Name of the subnet of the zone, in the region's VNet
+          type: string
+          minLength: 1
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    AzuProviderNetworkRegion:
+      title: AzuProviderNetworkRegion
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>AzuProviderNetworkRegion
+
+
+        An Azure region of a provider. Part of AzuProviderNetworkSpec.
+
+        '
+      type: object
+      required:
+      - code
+      - vnet
+      - security_group
+      - zones
+      properties:
+        code:
+          description: Azure region code
+          type: string
+          example: westus2
+          minLength: 1
+        vnet:
+          description: Name of the VNet of the region
+          type: string
+          minLength: 1
+        security_group:
+          description: Name or resource ID of the network security group that YBA
+            attaches to the nodes
+          type: string
+          minLength: 1
+        network_resource_group:
+          description: Resource group of the VNet and the network security group of
+            this region, when it is not the provider's
+          type: string
+        zones:
+          description: Zones of the region, each with its subnet
+          type: array
+          items:
+            $ref: '#/components/schemas/AzuProviderNetworkZone'
+          minItems: 1
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    AzuProviderNetworkSpec:
+      title: AzuProviderNetworkSpec
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>AzuProviderNetworkSpec
+
+
+        The subscription, resource groups, VNets, network security groups and subnets
+        of an Azure
+
+        provider. Part of ProviderNetworkSpec.
+
+        '
+      type: object
+      required:
+      - cloud
+      - subscription_id
+      - resource_group
+      - regions
+      properties:
+        cloud:
+          $ref: '#/components/schemas/ProviderNetworkCloud'
+        tenant_id:
+          description: Azure tenant ID
+          type: string
+        client_id:
+          description: Client ID of the managed identity of the YBA host to use, when
+            the host has more than one
+          type: string
+        subscription_id:
+          description: Subscription of the nodes
+          type: string
+          minLength: 1
+        resource_group:
+          description: Resource group of the nodes
+          type: string
+          minLength: 1
+        network_subscription_id:
+          description: Subscription of the network, when it is not subscription_id
+          type: string
+        network_resource_group:
+          description: Resource group of the network, when it is not resource_group
+          type: string
+        regions:
+          description: Regions of the provider, each with its VNet and a subnet for
+            each zone
+          type: array
+          items:
+            $ref: '#/components/schemas/AzuProviderNetworkRegion'
+          minItems: 1
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    ProviderNetworkSpec:
+      title: ProviderNetworkSpec
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>ProviderNetworkSpec
+
+
+        The networks that a provider of one cloud uses, which the customer has created:
+        YBA checks
+
+        them and never creates or changes them. cloud selects the variant. Part of
+
+        ProviderValidationSpec.
+
+        '
+      oneOf:
+      - $ref: '#/components/schemas/AwsProviderNetworkSpec'
+      - $ref: '#/components/schemas/GcpProviderNetworkSpec'
+      - $ref: '#/components/schemas/AzuProviderNetworkSpec'
+      discriminator:
+        propertyName: cloud
+        mapping:
+          AWS: '#/components/schemas/AwsProviderNetworkSpec'
+          GCP: '#/components/schemas/GcpProviderNetworkSpec'
+          AZU: '#/components/schemas/AzuProviderNetworkSpec'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    ProviderValidationPorts:
+      title: ProviderValidationPorts
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>ProviderValidationPorts
+
+
+        Ports that the universes of the provider will use, which the validation checks
+        are open. Each
+
+        defaults to the YugabyteDB default. Part of ProviderValidationSpec.
+
+        '
+      type: object
+      properties:
+        ssh:
+          description: SSH port of the nodes
+          type: integer
+          format: int32
+          default: 22
+          maximum: 65535
+          minimum: 1
+        node_agent:
+          description: Port of the node agent on the nodes
+          type: integer
+          format: int32
+          default: 9070
+          maximum: 65535
+          minimum: 1
+        master_rpc:
+          description: RPC port of the YB-Master
+          type: integer
+          format: int32
+          default: 7100
+          maximum: 65535
+          minimum: 1
+        tserver_rpc:
+          description: RPC port of the YB-TServer
+          type: integer
+          format: int32
+          default: 9100
+          maximum: 65535
+          minimum: 1
+        ysql:
+          description: YSQL port
+          type: integer
+          format: int32
+          default: 5433
+          maximum: 65535
+          minimum: 1
+        ycql:
+          description: YCQL port
+          type: integer
+          format: int32
+          default: 9042
+          maximum: 65535
+          minimum: 1
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    ProviderValidationSpec:
+      title: ProviderValidationSpec
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>ProviderValidationSpec
+
+
+        The network of a provider to validate, and the ports its universes will use.
+        Part of
+
+        ProviderValidateReq and ProviderValidation.
+
+        '
+      type: object
+      required:
+      - network
+      properties:
+        network:
+          $ref: '#/components/schemas/ProviderNetworkSpec'
+        ports:
+          $ref: '#/components/schemas/ProviderValidationPorts'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    ProviderValidationState:
+      title: ProviderValidationState
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>ProviderValidationState
+
+
+        State of a provider validation: running, passed (every check passed) or failed
+        (a check
+
+        failed, or the validation could not run). Part of ProviderValidationInfo.
+
+        '
+      type: string
+      readOnly: true
+      enum:
+      - RUNNING
+      - PASSED
+      - FAILED
+      x-enum-varnames:
+      - ProviderValidationStateRunning
+      - ProviderValidationStatePassed
+      - ProviderValidationStateFailed
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    ProviderValidationCheck:
+      title: ProviderValidationCheck
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>ProviderValidationCheck
+
+
+        The check that found an error: PROVIDER for the checks of the v1 provider
+        validators (resources
+
+        exist, belong together, permissions), PORT for a port that is not open, CIDR_OVERLAP
+        for subnets
+
+        whose CIDRs overlap, YBA_CONNECTION for a subnet that the YBA host cannot
+        reach, and INTERNAL
+
+        for a validation that could not run. Part of ProviderValidationError.
+
+        '
+      type: string
+      enum:
+      - PROVIDER
+      - PORT
+      - CIDR_OVERLAP
+      - YBA_CONNECTION
+      - INTERNAL
+      x-enum-varnames:
+      - ProviderValidationCheckProvider
+      - ProviderValidationCheckPort
+      - ProviderValidationCheckCidrOverlap
+      - ProviderValidationCheckYbaConnection
+      - ProviderValidationCheckInternal
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    ProviderValidationError:
+      title: ProviderValidationError
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>ProviderValidationError
+
+
+        A failed check of a provider validation. Part of ProviderValidationInfo.
+
+        '
+      type: object
+      required:
+      - field
+      - check
+      - message
+      properties:
+        field:
+          description: Path of the field of the spec that the error is about, e.g.
+            network.regions[0].zones[1].subnet_id or ports.ysql. Empty for an error
+            about the whole provider, such as missing permissions.
+          type: string
+        check:
+          $ref: '#/components/schemas/ProviderValidationCheck'
+        message:
+          description: What is wrong
+          type: string
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    ProviderValidationInfo:
+      title: ProviderValidationInfo
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>ProviderValidationInfo
+
+
+        State and result of a provider validation. Part of ProviderValidation.
+
+        '
+      type: object
+      required:
+      - state
+      properties:
+        uuid:
+          description: UUID of the validation, which is the UUID of its task
+          type: string
+          format: uuid
+          readOnly: true
+        state:
+          $ref: '#/components/schemas/ProviderValidationState'
+        errors:
+          description: The checks that failed, each for a field of the spec. Empty
+            while the validation runs and when it passed.
+          type: array
+          items:
+            $ref: '#/components/schemas/ProviderValidationError'
+          readOnly: true
+        warnings:
+          description: Checks that YBA could not complete, such as the connection
+            checks when YBA does not know its own address in the cloud. They do not
+            fail the validation.
+          type: array
+          items:
+            type: string
+          readOnly: true
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    ProviderValidation:
+      title: ProviderValidation
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>ProviderValidation
+
+
+        A check of a provider''s network that validateProvider started, and its result.
+        Part of
+
+        ProviderValidationResp.
+
+        '
+      type: object
+      required:
+      - spec
+      - info
+      properties:
+        spec:
+          $ref: '#/components/schemas/ProviderValidationSpec'
+        info:
+          $ref: '#/components/schemas/ProviderValidationInfo'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
     RestoreState:
       title: RestoreState
       description: Current state of a restore operation.
@@ -15718,6 +16413,14 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/PitrConfigPagedResp'
+    ProviderValidationResp:
+      description: A provider validation and its result
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ProviderValidation'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
     RestorePagedResp:
       description: successful operation
       content:
@@ -16020,6 +16723,14 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/PitrConfigPagedQuerySpec'
+    ProviderValidateReq:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ProviderValidationSpec'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
     RestorePagedReq:
       required: true
       content:

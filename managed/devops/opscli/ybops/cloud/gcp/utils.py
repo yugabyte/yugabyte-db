@@ -154,6 +154,10 @@ class GcpMetadata():
         return GcpMetadata._query_endpoint("instance/network-interfaces/0/network")
 
     @staticmethod
+    def private_ip():
+        return GcpMetadata._query_endpoint("instance/network-interfaces/0/ip")
+
+    @staticmethod
     def zone():
         # Of the form projects/PROJECT_NUMBER/zones/ZONE.
         zone = GcpMetadata._query_endpoint("instance/zone")
@@ -607,6 +611,7 @@ class GoogleCloudAdmin():
             "shared_vpc_project": shared_vpc_project,
             "project": project,
             "zone": zone,
+            "privateIp": GcpMetadata.private_ip(),
             # A zone is its region plus a one-letter suffix, e.g. us-central1-a.
             "region": zone.rsplit("-", 1)[0] if zone else None
         }
