@@ -170,12 +170,12 @@ void PgRowLockTest::TestStmtBeforeRowLock(
     std::this_thread::sleep_for(kSleepTime);
   }
 
-  if (statement == TestStatement::kInsert) {
-    ASSERT_OK(write_conn.ExecuteFormat("INSERT INTO t (i, j) VALUES ($0, $0)", kKeys));
-  } else {
-    ASSERT_OK(write_conn.ExecuteFormat(
-        "DELETE FROM t WHERE i = $0", RandomUniformInt(0, kKeys - 1)));
-  }
+  const auto write_status = statement == TestStatement::kInsert
+      ? write_conn.ExecuteFormat("INSERT INTO t (i, j) VALUES ($0, $0)", kKeys)
+      : write_conn.ExecuteFormat("DELETE FROM t WHERE i = $0", RandomUniformInt(0, kKeys - 1));
+  // With slow mode under serializable level, the SELECT on read_conn's transaction has taken a
+  // strong read lock on tablet level, so the INSERT/DELETE fails.
+  ASSERT_EQ(write_status.ok(), !slow_mode_serializable) << write_status;
   auto result = read_conn.FetchFormat("SELECT * FROM t FOR $0", row_mark_str);
   if (isolation == IsolationLevel::SNAPSHOT_ISOLATION && statement == TestStatement::kDelete) {
     ASSERT_NOK(result);
@@ -183,16 +183,12 @@ void PgRowLockTest::TestStmtBeforeRowLock(
     ASSERT_TRUE(status.IsNetworkError()) << status;
     ASSERT_TRUE(IsSerializeAccessError(status)) << status;
     ASSERT_OK(read_conn.RollbackTransaction());
-  } else if (slow_mode_serializable) {
-    // With slow mode under serializable level, a strong write lock is taken on tablet level for
-    // INSERT/DELETE with pk, so SELECT on read_conn's transaction will be aborted.
-    ASSERT_NOK(result);
   } else {
     ASSERT_OK(result);
     // NOTE: vanilla PostgreSQL expects kKeys rows, but kKeys +/- 1 rows are expected for
     // YugabyteDB.
     auto expected_keys = kKeys;
-    if (isolation != IsolationLevel::SNAPSHOT_ISOLATION) {
+    if (isolation != IsolationLevel::SNAPSHOT_ISOLATION && !slow_mode_serializable) {
       expected_keys += statement == TestStatement::kInsert ? 1 : -1;
     }
     ASSERT_EQ(PQntuples(result.get().get()), expected_keys);
@@ -413,8 +409,9 @@ class PgMiniTestNoTxnRetry : public PgRowLockTest {
                   commit1_fail_count,
                   insert2_fail_count,
                   commit2_fail_count);
-    ASSERT_GE(commit1_fail_count, iterations / 4);
-    ASSERT_GE(insert2_fail_count, iterations / 4);
+    // The second insert always loses the conflict to the first one.
+    ASSERT_EQ(commit1_fail_count, 0);
+    ASSERT_EQ(insert2_fail_count, iterations);
     ASSERT_EQ(commit2_fail_count, 0);
   }
 };
@@ -448,20 +445,20 @@ class PgMiniTestTxnHelper : public PgMiniTestNoTxnRetry {
     auto extra_conn = ASSERT_RESULT(Connect());
     ASSERT_OK(StartTxn(&extra_conn));
     ASSERT_OK(extra_conn.Execute("INSERT INTO fktable VALUES(1, 1, 2)"));
-    ASSERT_OK(conn.Execute("UPDATE pktable SET v = 20 WHERE k = 1"));
     // extra_conn creates weak read intent on (1) due to foreign key check.
     // conn UPDATE created strong write intent on (1, v).
     // As a result weak write intent is created for (1).
     // Weak read + weak write on (1) has no conflicts.
-    // Buf if it is SERIALIZABLE with skip_prefix_locks enabled, the txn in extra_conn will conflict
-    // with one in conn because strong locks on the tablet even if a pk is specified. The txn in
-    // extra_conn will be aborted because the single-shard txn in conn has higher priority.
-    auto status = extra_conn.Execute("COMMIT");
-    ASSERT_EQ(status.ok(), !SlowModeSerializable());
+    // Buf if it is SERIALIZABLE with skip_prefix_locks enabled, the UPDATE in conn will conflict
+    // with the txn in extra_conn because strong locks on the tablet even if a pk is specified, and
+    // fail.
+    auto status = conn.Execute("UPDATE pktable SET v = 20 WHERE k = 1");
+    ASSERT_EQ(status.ok(), !SlowModeSerializable()) << status;
+    ASSERT_OK(extra_conn.Execute("COMMIT"));
 
     auto res = ASSERT_RESULT(
         conn.template FetchRow<PGUint64>("SELECT COUNT(*) FROM pktable WHERE v = 20"));
-    ASSERT_EQ(res, 1);
+    ASSERT_EQ(res, SlowModeSerializable() ? 0 : 1);
 
     ASSERT_OK(conn.Execute("DROP TABLE fktable"));
     ASSERT_OK(conn.Execute("DROP TABLE pktable"));
@@ -472,8 +469,8 @@ class PgMiniTestTxnHelper : public PgMiniTestNoTxnRetry {
   // returned to the user are locked.
   void TestRowKeyShareLock(const std::string& cur_name = "") {
     const bool skip_prefix_locks = ANNOTATE_UNPROTECTED_READ(FLAGS_skip_prefix_locks);
-    auto conn = ASSERT_RESULT(SetHighPriTxn(Connect()));
-    auto extra_conn = ASSERT_RESULT(SetLowPriTxn(Connect()));
+    auto conn = ASSERT_RESULT(Connect());
+    auto extra_conn = ASSERT_RESULT(Connect());
 
     ASSERT_OK(conn.Execute(
         "CREATE TABLE t (h INT, r1 INT, r2 INT, v INT, PRIMARY KEY(h, r1, r2))"));
@@ -618,7 +615,7 @@ class PgMiniTestTxnHelper : public PgMiniTestNoTxnRetry {
   }
 
   void TestInOperatorLock() {
-    auto conn = ASSERT_RESULT(SetHighPriTxn(Connect()));
+    auto conn = ASSERT_RESULT(Connect());
     ASSERT_OK(conn.Execute(
         "CREATE TABLE t (h INT, r1 INT, r2 INT, PRIMARY KEY(h, r1 ASC, r2 ASC))"));
     ASSERT_OK(conn.Execute(
@@ -627,7 +624,7 @@ class PgMiniTestTxnHelper : public PgMiniTestNoTxnRetry {
     auto res = ASSERT_RESULT(conn.Fetch(
         "SELECT * FROM t WHERE h = 1 AND r1 IN (11, 12) AND r2 = 1 FOR KEY SHARE"));
 
-    auto extra_conn = ASSERT_RESULT(SetLowPriTxn(Connect()));
+    auto extra_conn = ASSERT_RESULT(Connect());
     ASSERT_OK(StartTxn(&extra_conn));
     ASSERT_NOK(extra_conn.Execute("DELETE FROM t WHERE h = 1 AND r1 = 11 AND r2 = 1"));
     ASSERT_OK(extra_conn.Execute("ROLLBACK"));
@@ -662,19 +659,19 @@ class PgMiniTestTxnHelper : public PgMiniTestNoTxnRetry {
 
   // Check that 2 rows with same PK can't be inserted from different txns.
   void TestDuplicateInsert() {
-    DuplicateInsertImpl(IndexRequirement::NO, true /* low_pri_txn_insert_same_key */);
+    DuplicateInsertImpl(IndexRequirement::NO, true /* insert_same_key */);
   }
 
   // Check that 2 rows with identical unique index can't be inserted from different txns.
   void TestDuplicateUniqueIndexInsert() {
-    DuplicateInsertImpl(IndexRequirement::UNIQUE, false /* low_pri_txn_insert_same_key */);
+    DuplicateInsertImpl(IndexRequirement::UNIQUE, false /* insert_same_key */);
   }
 
   // Check that 2 rows with identical non-unique index can be inserted from different txns.
   void TestDuplicateNonUniqueIndexInsert() {
     DuplicateInsertImpl(IndexRequirement::NON_UNIQUE,
-    false /* low_pri_txn_insert_same_key */,
-    true /* low_pri_txn_succeed */);
+    false /* insert_same_key */,
+    true /* both_txns_succeed */);
   }
 
   static Status StartTxn(PGConn* connection) {
@@ -697,30 +694,28 @@ class PgMiniTestTxnHelper : public PgMiniTestNoTxnRetry {
   };
 
   void DuplicateInsertImpl(
-    IndexRequirement index, bool low_pri_txn_insert_same_key, bool low_pri_txn_succeed = false) {
+    IndexRequirement index, bool insert_same_key, bool both_txns_succeed = false) {
 
-    auto conn = ASSERT_RESULT(SetHighPriTxn(Connect()));
+    auto conn = ASSERT_RESULT(Connect());
     ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
     if (index != IndexRequirement::NO) {
       ASSERT_OK(conn.Execute(Format("CREATE $0 INDEX ON t(v)",
                                     index == IndexRequirement::UNIQUE ? "UNIQUE" : "")));
     }
     ASSERT_OK(StartTxn(&conn));
-    auto extra_conn = ASSERT_RESULT(SetLowPriTxn(Connect()));
+    auto extra_conn = ASSERT_RESULT(Connect());
     ASSERT_OK(StartTxn(&extra_conn));
     ASSERT_OK(extra_conn.Execute(Format("INSERT INTO t VALUES($0, 10)",
-                                        low_pri_txn_insert_same_key ? "1" : "2")));
-    ASSERT_OK(conn.Execute("INSERT INTO t VALUES(1, 10)"));
-    ASSERT_OK(conn.Execute("COMMIT"));
-    const auto low_pri_txn_commit_status = extra_conn.Execute("COMMIT");
-    if (low_pri_txn_succeed && !SlowModeSerializable()) {
-      ASSERT_OK(low_pri_txn_commit_status);
-    } else {
-      ASSERT_NOK(low_pri_txn_commit_status);
-    }
+                                        insert_same_key ? "1" : "2")));
+    both_txns_succeed = both_txns_succeed && !SlowModeSerializable();
+    // On a conflict, the transaction that inserted first wins.
+    const auto second_insert_status = conn.Execute("INSERT INTO t VALUES(1, 10)");
+    ASSERT_EQ(second_insert_status.ok(), both_txns_succeed) << second_insert_status;
+    ASSERT_OK(conn.Execute(both_txns_succeed ? "COMMIT" : "ROLLBACK"));
+    ASSERT_OK(extra_conn.Execute("COMMIT"));
     const auto count = ASSERT_RESULT(
       extra_conn.template FetchRow<PGUint64>("SELECT COUNT(*) FROM t WHERE v = 10"));
-    ASSERT_EQ(low_pri_txn_succeed && !SlowModeSerializable() ? 2 : 1, count);
+    ASSERT_EQ(both_txns_succeed ? 2 : 1, count);
 
     ASSERT_OK(extra_conn.Execute("DROP TABLE t"));
   }
@@ -731,8 +726,8 @@ class PgMiniTestTxnHelperSerializable
  protected:
   // Check two SERIALIZABLE txns has no conflict in case of updating same column in same row.
   void TestSameColumnUpdate(bool enable_expression_pushdown) {
-    auto conn = ASSERT_RESULT(SetHighPriTxn(Connect()));
-    auto extra_conn = ASSERT_RESULT(SetLowPriTxn(Connect()));
+    auto conn = ASSERT_RESULT(Connect());
+    auto extra_conn = ASSERT_RESULT(Connect());
 
     ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v1 INT, v2 INT)"));
     ASSERT_OK(conn.Execute("INSERT INTO t VALUES(1, 2, 3)"));
@@ -772,8 +767,8 @@ class PgRowLockTxnHelperSnapshotTest
  protected:
   // Check two SNAPSHOT txns has a conflict in case of updating same column in same row.
   void TestSameColumnUpdate(bool enable_expression_pushdown) {
-    auto conn = ASSERT_RESULT(SetHighPriTxn(Connect()));
-    auto extra_conn = ASSERT_RESULT(SetLowPriTxn(Connect()));
+    auto conn = ASSERT_RESULT(Connect());
+    auto extra_conn = ASSERT_RESULT(Connect());
 
     if (!enable_expression_pushdown) {
       ASSERT_OK(conn.Execute("SET yb_enable_expression_pushdown TO false"));
@@ -1003,11 +998,11 @@ class PgMiniTestRowLockBatchFlush : public PgMiniTestNoTxnRetry {
 // The test checks that batcher row locks are flushed before execution of read operation
 // (i.e. read is performed after taking the lock)
 TEST_F_EX(PgRowLockTest, RowLockBatchFlushOnRead, PgMiniTestRowLockBatchFlush) {
-  auto conn = ASSERT_RESULT(SetHighPriTxn(Connect()));
+  auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(PrepareTables(conn));
   ASSERT_OK(CreateReadWithDelayFunction(conn));
   CountDownLatch latch(1);
-  auto aux_conn = ASSERT_RESULT(SetLowPriTxn(Connect()));
+  auto aux_conn = ASSERT_RESULT(Connect());
   TestThreadHolder threads;
   constexpr auto kShortDelay = 2s;
   constexpr auto kLongDelay = 5s;

@@ -109,8 +109,8 @@ TEST_P(PgMiscConflictsTest, TablegroupFKDelete) {
   constexpr auto* kRefTable = "ref_tbl";
   constexpr auto* kTable = "tbl";
 
-  auto conn = ASSERT_RESULT(SetHighPriTxn(Connect()));
-  auto aux_conn = ASSERT_RESULT(SetLowPriTxn(Connect()));
+  auto conn = ASSERT_RESULT(Connect());
+  auto aux_conn = ASSERT_RESULT(Connect());
 
   ASSERT_OK(conn.ExecuteFormat("DROP TABLE IF EXISTS $0", kTable));
   ASSERT_OK(conn.ExecuteFormat("DROP TABLE IF EXISTS $0", kRefTable));
@@ -139,8 +139,8 @@ TEST_P(PgMiscConflictsTest, SerializableIsolationWeakReadIntent) {
   const bool skip_prefix_locks = ANNOTATE_UNPROTECTED_READ(FLAGS_skip_prefix_locks);
   constexpr auto* kTable = "tbl";
 
-  auto conn = ASSERT_RESULT(SetHighPriTxn(Connect()));
-  auto aux_conn = ASSERT_RESULT(SetLowPriTxn(Connect()));
+  auto conn = ASSERT_RESULT(Connect());
+  auto aux_conn = ASSERT_RESULT(Connect());
 
   ASSERT_OK(conn.ExecuteFormat("DROP TABLE IF EXISTS $0", kTable));
   ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0 (k INT PRIMARY KEY, v INT)", kTable));
@@ -202,8 +202,8 @@ class PgRowLockTest : public PgMiscConflictsTestBase,
     ASSERT_OK(setup_conn.ExecuteFormat("CREATE TABLE $0 (k INT PRIMARY KEY, v INT)", kTable));
     ASSERT_OK(setup_conn.ExecuteFormat("INSERT INTO $0 VALUES (1, 10)", kTable));
 
-    auto conn = ASSERT_RESULT(SetHighPriTxn(Connect()));
-    auto aux_conn = ASSERT_RESULT(SetLowPriTxn(Connect()));
+    auto conn = ASSERT_RESULT(Connect());
+    auto aux_conn = ASSERT_RESULT(Connect());
     ASSERT_OK(conn.StartTransaction(IsolationLevel::SERIALIZABLE_ISOLATION));
     ASSERT_OK(conn.FetchFormat(
         "SELECT * FROM $0 WHERE k = 1 $1", kTable, ToQueryString(GetRowLock())));
@@ -243,8 +243,8 @@ TEST_P(PgRowLockTest, SerializableTxnUpdate) {
 }
 
 TEST_P(PgMiscConflictsTest, DifferentColumnsConcurrentUpdate) {
-  auto conn = ASSERT_RESULT(SetHighPriTxn(Connect()));
-  auto aux_conn = ASSERT_RESULT(SetLowPriTxn(Connect()));
+  auto conn = ASSERT_RESULT(Connect());
+  auto aux_conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("DROP TABLE IF EXISTS t"));
   ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v1 INT, v2 INT)"));
   ASSERT_OK(conn.Execute("INSERT INTO t VALUES(1, 1, 1)"));
@@ -310,8 +310,8 @@ INSTANTIATE_TEST_SUITE_P(
 // The test checks error messages in case of using batched and non batched mode for explicit
 // row locking match and both contains expected table name.
 TEST_P(PgExplicitRowLockingTest, ExplicitRowLockingSingleTableErrorMessage) {
-  auto conn = ASSERT_RESULT(SetHighPriTxn(Connect()));
-  auto low_pri_conn = ASSERT_RESULT(SetLowPriTxn(Connect()));
+  auto conn = ASSERT_RESULT(Connect());
+  auto low_pri_conn = ASSERT_RESULT(Connect());
   ASSERT_OK(CreateKVTableWithValues(conn, kTableName_1));
 
   ASSERT_OK(CheckRowLockErrorMessage(
@@ -322,8 +322,8 @@ TEST_P(PgExplicitRowLockingTest, ExplicitRowLockingSingleTableErrorMessage) {
 // The test checks error messages in case of using batched and non batched mode for explicit
 // row locking match and both contains expected table name.
 TEST_P(PgExplicitRowLockingTest, ExplicitRowLockingMultipleTablesErrorMessage) {
-  auto conn = ASSERT_RESULT(SetHighPriTxn(Connect()));
-  auto low_pri_conn = ASSERT_RESULT(SetLowPriTxn(Connect()));
+  auto conn = ASSERT_RESULT(Connect());
+  auto low_pri_conn = ASSERT_RESULT(Connect());
   ASSERT_OK(CreateKVTableWithValues(conn, kTableName_1));
   ASSERT_OK(CreateKVTableWithValues(conn, kTableName_2));
 

@@ -20,11 +20,6 @@ teardown
 }
 
 session "s1"
-# Note that priorities will only take effect/make sense when this test is run in Fail-on-Conflict
-# concurrency control mode and the isolation is not read committed.
-setup {
-  SET yb_transaction_priority_lower_bound = .9;
-}
 
 step "s1_serializable_txn"    { BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE; }
 step "s1_repeatable_read_txn" { BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ; }
@@ -38,9 +33,6 @@ step "s1_select"   { select *, v1 + v2 from t; }
 
 
 session "s2"
-setup {
-  SET yb_transaction_priority_upper_bound= .1;
-}
 
 step "s2_serializable_txn"    { BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE; }
 step "s2_repeatable_read_txn" { BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ; }
