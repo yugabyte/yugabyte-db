@@ -296,7 +296,8 @@ public class UniverseControllerRequestBinderProviderSpecTest {
     readReplica.uuid = storedReadReplica.uuid;
     request.clusters.add(readReplica);
 
-    Util.convertOldSchemaToProviderSpecifications(multicloudEnabled(), request, stored);
+    Util.convertOldSchemaToProviderSpecifications(
+        multicloudEnabled(), request, Util.getMulticloudClusterUUIDs(stored)::contains);
 
     UserIntent primaryIntent = request.getPrimaryCluster().userIntent;
     assertEquals(1, primaryIntent.providerSpecifications.size());
@@ -312,7 +313,8 @@ public class UniverseControllerRequestBinderProviderSpecTest {
     Cluster readReplica = new Cluster(ClusterType.ASYNC, singleProviderIntent("c5.large"));
     request.clusters.add(readReplica);
 
-    Util.convertOldSchemaToProviderSpecifications(multicloudEnabled(), request, stored);
+    Util.convertOldSchemaToProviderSpecifications(
+        multicloudEnabled(), request, Util.getMulticloudClusterUUIDs(stored)::contains);
 
     assertEquals(1, readReplica.userIntent.providerSpecifications.size());
   }

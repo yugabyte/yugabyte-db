@@ -1484,19 +1484,15 @@ public class Util {
   public static void convertOldSchemaToProviderSpecifications(
       RuntimeConfGetter confGetter,
       UniverseDefinitionTaskParams params,
-      @Nullable UniverseDefinitionTaskParams storedDetails) {
-    if (params == null || params.clusters == null || storedDetails == null) {
+      Predicate<UUID> clusterUUIDPredicate) {
+    if (params == null || params.clusters == null) {
       return;
     }
     for (Cluster cluster : params.clusters) {
       if (cluster == null) {
         continue;
       }
-      Cluster stored = cluster.uuid == null ? null : storedDetails.getClusterByUuid(cluster.uuid);
-      if (stored == null) {
-        stored = storedDetails.getPrimaryCluster();
-      }
-      if (stored != null && stored.userIntent != null && stored.userIntent.isMulticloudSupport()) {
+      if (clusterUUIDPredicate.test(cluster.uuid)) {
         convertOldSchemaToProviderSpecification(confGetter, cluster.userIntent);
       }
     }
@@ -2818,6 +2814,13 @@ public class Util {
   public static boolean isMulticloud(Universe universe) {
     return universe.getUniverseDetails().clusters.stream()
         .anyMatch(c -> c.userIntent.isMulticloudSupport());
+  }
+
+  public static Set<UUID> getMulticloudClusterUUIDs(Universe universe) {
+    return universe.getUniverseDetails().clusters.stream()
+        .filter(c -> c.userIntent.isMulticloudSupport())
+        .map(c -> c.uuid)
+        .collect(Collectors.toSet());
   }
 
   // For backward compatibility we need to choose single provider deterministically.
