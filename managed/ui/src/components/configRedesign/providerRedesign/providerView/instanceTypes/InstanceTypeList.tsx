@@ -23,11 +23,13 @@ interface InstanceTypeListProps {
   showAddInstanceTypeFormModal: () => void;
   showDeleteInstanceTypeModal: (instanceTypeField: InstanceType) => void;
 
+  isAddHidden?: boolean;
   isDisabled?: boolean;
   isError?: boolean;
 }
 
 export const InstanceTypeList = ({
+  isAddHidden,
   isDisabled,
   instanceTypes,
   isError,
@@ -57,7 +59,7 @@ export const InstanceTypeList = ({
     <span>{instanceTypeDetails.volumeDetailsList.length}</span>
   );
 
-  return instanceTypes.length === 0 && !isDisabled ? (
+  return instanceTypes.length === 0 && !isDisabled && !isAddHidden ? (
     <EmptyListPlaceholder
       variant="secondary"
       accessRequiredOn={ApiPermissionMap.CREATE_INSTANCE_TYPE}
