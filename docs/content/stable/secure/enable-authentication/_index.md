@@ -35,6 +35,12 @@ In YSQL, further fine-grained control over client authentication is provided by 
     icon="fa-thin fa-head-side">}}
 
   {{<index/item
+    title="Configure password expiry and reuse"
+    body="Make YSQL passwords expire, and prevent roles from reusing recent passwords."
+    href="ysql-password-policy/"
+    icon="fa-thin fa-key">}}
+
+  {{<index/item
     title="Configure client authentication"
     body="Use the ysql_hba_conf_csv flag to configure client authentication in YSQL."
     href="ysql_hba_conf-configuration/"

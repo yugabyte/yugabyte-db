@@ -143,6 +143,8 @@ WHERE usename = 'John';
 
 This confirms that the password for `John` will expire in approximately 4 hours.
 
+To make passwords expire automatically a set time after each password change, set [`yb_password_validity`](../../secure/enable-authentication/ysql-password-policy/#password-expiry) for the role or for all roles.
+
 ## Upgrade
 
 ### What exactly does the upgrade with rollback feature do?
