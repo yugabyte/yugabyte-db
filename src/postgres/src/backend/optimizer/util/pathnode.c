@@ -1032,7 +1032,8 @@ add_path(RelOptInfo *parent_rel, Path *new_path)
 bool
 add_path_precheck(RelOptInfo *parent_rel, int disabled_nodes,
 				  Cost startup_cost, Cost total_cost,
-				  List *pathkeys, Relids required_outer)
+				  List *pathkeys, Relids required_outer,
+				  bool yb_needs_batched_rels)
 {
 	List	   *new_path_pathkeys;
 	bool		consider_startup;
@@ -1062,6 +1063,15 @@ add_path_precheck(RelOptInfo *parent_rel, int disabled_nodes,
 		}
 		else if (total_cost <= old_path->total_cost * STD_FUZZ_FACTOR)
 			break;
+
+		/*
+		 * YB: As in add_path, a path that needs batched rels and one that does
+		 * not cannot dominate each other: the cost of a batched path covers a
+		 * batch of outer rows, the cost of the other one outer row.
+		 */
+		if ((yb_enable_base_scans_cost_model || yb_legacy_bnl_cost) &&
+			yb_needs_batched_rels != YB_PATH_NEEDS_BATCHED_RELS(old_path))
+			continue;
 
 		/*
 		 * We are looking for an old_path with the same parameterization (and
@@ -1381,7 +1391,8 @@ add_partial_path_precheck(RelOptInfo *parent_rel, int disabled_nodes,
 	 * the Gather node, we should definitely reject it.
 	 */
 	if (!add_path_precheck(parent_rel, disabled_nodes, startup_cost,
-						   total_cost, pathkeys, NULL))
+						   total_cost, pathkeys, NULL,
+						   false /* yb_needs_batched_rels */ ))
 		return false;
 
 	return true;

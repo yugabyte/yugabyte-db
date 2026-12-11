@@ -2156,15 +2156,11 @@ get_joinrel_parampathinfo(PlannerInfo *root, RelOptInfo *joinrel,
 	Assert(!bms_overlap(joinrel->relids, required_outer));
 
 	/* YB: Compute batched and unbatched relids. */
-	Relids		req_batchedids = bms_union(YB_PATH_REQ_OUTER_BATCHED(outer_path),
-										   YB_PATH_REQ_OUTER_BATCHED(inner_path));
+	Relids		req_batchedids = yb_join_req_outer_batched(outer_path,
+														   inner_path);
 
 	Relids		req_unbatchedids = bms_union(YB_PATH_REQ_OUTER_UNBATCHED(outer_path),
 											 YB_PATH_REQ_OUTER_UNBATCHED(inner_path));
-
-	req_batchedids = bms_difference(req_batchedids,
-									req_unbatchedids);
-	req_batchedids = bms_difference(req_batchedids, outer_path->parent->relids);
 
 	/*
 	 * Identify all joinclauses that are movable to this join rel given this
@@ -2490,6 +2486,28 @@ get_joinrel_parampathinfo(PlannerInfo *root, RelOptInfo *joinrel,
 	joinrel->ppilist = lappend(joinrel->ppilist, ppi);
 
 	return ppi;
+}
+
+/*
+ * yb_join_req_outer_batched
+ *	  The outer rels that a join of outer_path and inner_path needs batched:
+ *	  the rels either input needs batched, less the rels either input needs
+ *	  unbatched and the rels that outer_path supplies.
+ *
+ * get_joinrel_parampathinfo starts from this set and unbatches the rels of
+ * the parameterized clauses that it cannot relegate, so the set of the
+ * join path that it builds is a subset of this one.
+ */
+Relids
+yb_join_req_outer_batched(Path *outer_path, Path *inner_path)
+{
+	Relids		batched = bms_union(YB_PATH_REQ_OUTER_BATCHED(outer_path),
+									YB_PATH_REQ_OUTER_BATCHED(inner_path));
+	Relids		unbatched = bms_union(YB_PATH_REQ_OUTER_UNBATCHED(outer_path),
+									  YB_PATH_REQ_OUTER_UNBATCHED(inner_path));
+
+	batched = bms_difference(batched, unbatched);
+	return bms_difference(batched, outer_path->parent->relids);
 }
 
 bool
