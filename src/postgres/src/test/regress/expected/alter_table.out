@@ -121,6 +121,330 @@ ERROR:  column number 4 of relation "attmp_idx" does not exist
 ALTER INDEX attmp_idx ALTER COLUMN 2 SET STATISTICS -1;
 DROP TABLE attmp;
 --
+-- add attribute when the row type is in use
+--
+CREATE TABLE attmp (initial int4);
+CREATE TABLE attmp2 (t text, tbl attmp);
+INSERT INTO attmp2 VALUES ('foo', '(1)');
+-- Adding a column to 'attmp' is allowed, even though it's used as the
+-- column type in another table.
+ALTER TABLE attmp ADD COLUMN a int4;
+-- XXX: With a DEFAULT, it is currently not allowed, but there's no
+-- good reason not to.  The presence of the DEFAULT doesn't make any
+-- difference to what's stored in 'attmp2'.
+ALTER TABLE attmp ADD COLUMN b int4 DEFAULT 100; -- fails
+ERROR:  cannot alter table "attmp" because column "attmp2.tbl" uses its row type
+-- Changing between LOGGED and UNLOGGED is allowed
+ALTER TABLE attmp SET UNLOGGED;
+SELECT * from attmp2;
+  t  | tbl  
+-----+------
+ foo | (1,)
+(1 row)
+
+DROP TABLE attmp2, attmp;
+-- Adding a column with a DEFAULT is not allowed when the rowtype is
+-- used in expressions in catalogs.  With the current implementation,
+-- we won't rewrite the values stored in catalogs, so they would still
+-- be missing the value, which gets interpreted as NULL or the "fast
+-- default value", if that mechanism can be used.
+CREATE TABLE attmp (initial int4);
+CREATE VIEW attmpv AS SELECT '(1)'::attmp AS c;
+ALTER TABLE attmp ADD COLUMN b int; -- allowed
+ALTER TABLE attmp ADD COLUMN c int DEFAULT 0; -- fails
+ERROR:  cannot alter table "attmp" because rule _RETURN on view attmpv uses its row type
+-- Generated columns have similar problems.  It's not clear what
+-- should happen to existing datums if the expression is changed.
+alter table attmp add column d int generated always as (initial) virtual; -- fails
+ERROR:  cannot alter table "attmp" because rule _RETURN on view attmpv uses its row type
+alter table attmp add column e int generated always as (initial) stored; -- fails
+ERROR:  cannot alter table "attmp" because rule _RETURN on view attmpv uses its row type
+DROP VIEW attmpv;
+DROP TABLE attmp;
+--
+-- Test various ADD & DROP COLUMN patterns for composite types stored in a
+-- table, to ensures deforming etc correctly those patterns...
+--
+-- Leave these tables in place, so 002_pg_upgrade, 027_stream_regress (and
+-- through those pg_dump) have such a case to deal with.
+-- Store composite with various smaller natts and check they can be deformed.
+CREATE TABLE atcomp_inc (c1 int);
+CREATE TABLE atcomp_inc_ref (rownum text, r atcomp_inc);
+INSERT INTO atcomp_inc_ref VALUES ('1', '(1)');
+ALTER TABLE atcomp_inc ADD COLUMN c2 int;
+INSERT INTO atcomp_inc_ref VALUES ('2', '(2,20)');
+ALTER TABLE atcomp_inc ADD COLUMN c3 int;
+INSERT INTO atcomp_inc_ref VALUES ('3', '(3,30,300)');
+SELECT rownum, r, (r).c1 FROM atcomp_inc_ref ORDER BY rownum;
+ rownum |     r      | c1 
+--------+------------+----
+ 1      | (1,,)      |  1
+ 2      | (2,20,)    |  2
+ 3      | (3,30,300) |  3
+(3 rows)
+
+-- Store composites with columns that are then subsequently removed
+CREATE TABLE attdrop_tail (t1 int, t2 text, t3 int8, t4 float8);
+CREATE TABLE attdrop_mid (m1 int, m2 text, m3 int8, m4 float8);
+CREATE TABLE attdrop_tozero (z1 int);
+CREATE TABLE attdrop_toadd (a1 int, a2 int);
+CREATE TABLE attdrop_test(key text, tail attdrop_tail, mid attdrop_mid, tozero attdrop_tozero, toadd attdrop_toadd);
+INSERT INTO attdrop_test(key, tail, mid, tozero, toadd) VALUES
+   ('r1-all-present', ROW(1, 1, 1, 1), ROW(1, 1, 1, 1), ROW(1), ROW(1, 1)),
+   ('r2-some-nulls', ROW(2, NULL, 2, NULL), ROW(NULL, 2, NULL, 2), ROW(NULL), ROW(2, 2)),
+   ('r3-other-nulls', ROW(NULL, 3, NULL, 3), ROW(3, NULL, 3, NULL), ROW(1), ROW(3, 3)),
+   ('r4-null-rows', NULL, NULL, NULL, NULL);
+-- plain executor, before drop
+SELECT key, tail, mid, tozero, toadd, (tail).*, (mid).*, (tozero).*, (toadd).* FROM attdrop_test ORDER BY key;
+      key       |   tail    |    mid    | tozero | toadd | t1 | t2 | t3 | t4 | m1 | m2 | m3 | m4 | z1 | a1 | a2 
+----------------+-----------+-----------+--------+-------+----+----+----+----+----+----+----+----+----+----+----
+ r1-all-present | (1,1,1,1) | (1,1,1,1) | (1)    | (1,1) |  1 | 1  |  1 |  1 |  1 | 1  |  1 |  1 |  1 |  1 |  1
+ r2-some-nulls  | (2,,2,)   | (,2,,2)   | ()     | (2,2) |  2 |    |  2 |    |    | 2  |    |  2 |    |  2 |  2
+ r3-other-nulls | (,3,,3)   | (3,,3,)   | (1)    | (3,3) |    | 3  |    |  3 |  3 |    |  3 |    |  1 |  3 |  3
+ r4-null-rows   |           |           |        |       |    |    |    |    |    |    |    |    |    |    |   
+(4 rows)
+
+-- while at it, make sure this works not just for top-level SQL, but also
+-- plpgsql, by doing the drop inside a DO block.
+DO $$
+DECLARE
+    r1 attdrop_test;
+    r2 record;
+    r3 attdrop_test;
+    r3_t attdrop_tail;
+    r3_m attdrop_mid;
+    r3_z attdrop_tozero;
+    r3_a attdrop_toadd;
+BEGIN
+    r1 = at FROM attdrop_test at WHERE key = 'r1-all-present';
+    SELECT * INTO r2 FROM attdrop_test t WHERE key = 'r2-some-nulls';
+
+    r3 = at FROM attdrop_test at WHERE key = 'r3-other-nulls';
+    r3_t = tail FROM attdrop_test at WHERE key = 'r3-other-nulls';
+    r3_m = r3.mid;
+    r3_z = r3.tozero;
+    r3_a = r3.toadd;
+
+    -- show plpgsql before drop
+    RAISE NOTICE 'r1 before drop: %', r1;
+    RAISE NOTICE 'r2 before drop: %', r2;
+    RAISE NOTICE 'r3 before drop: %', r3;
+    RAISE NOTICE 'r3_* before drop: t: %, m: %, z: %, a: %', r3_t, r3_m, r3_z, r3_a;
+
+    ALTER TABLE attdrop_tail DROP COLUMN t4;
+    ALTER TABLE attdrop_mid DROP COLUMN m3;
+    ALTER TABLE attdrop_tozero DROP COLUMN z1;
+    ALTER TABLE attdrop_toadd DROP COLUMN a2;
+
+    -- show plpgsql after drop
+    RAISE NOTICE 'r1 after drop: %', r1;
+    RAISE NOTICE 'r2 after drop: %', r2;
+    RAISE NOTICE 'r3 after drop: %', r3;
+    RAISE NOTICE 'r3_* after drop: t: %, m: %, z: %, a: %', r3_t, r3_m, r3_z, r3_a;
+END;
+$$;
+NOTICE:  r1 before drop: (r1-all-present,"(1,1,1,1)","(1,1,1,1)","(1)","(1,1)")
+NOTICE:  r2 before drop: (r2-some-nulls,"(2,,2,)","(,2,,2)","()","(2,2)")
+NOTICE:  r3 before drop: (r3-other-nulls,"(,3,,3)","(3,,3,)","(1)","(3,3)")
+NOTICE:  r3_* before drop: t: (,3,,3), m: (3,,3,), z: (1), a: (3,3)
+NOTICE:  r1 after drop: (r1-all-present,"(1,1,1)","(1,1,1)","()","(1)")
+NOTICE:  r2 after drop: (r2-some-nulls,"(2,,2)","(,2,2)","()","(2)")
+NOTICE:  r3 after drop: (r3-other-nulls,"(,3,)","(3,,)","()","(3)")
+NOTICE:  r3_* after drop: t: (,3,), m: (3,,), z: (), a: (3)
+-- show plain executor after drop
+SELECT key, tail, mid, tozero, toadd, (tail).*, (mid).*, (tozero).*, (toadd).* FROM attdrop_test ORDER BY key;
+      key       |  tail   |   mid   | tozero | toadd | t1 | t2 | t3 | m1 | m2 | m4 | a1 
+----------------+---------+---------+--------+-------+----+----+----+----+----+----+----
+ r1-all-present | (1,1,1) | (1,1,1) | ()     | (1)   |  1 | 1  |  1 |  1 | 1  |  1 |  1
+ r2-some-nulls  | (2,,2)  | (,2,2)  | ()     | (2)   |  2 |    |  2 |    | 2  |  2 |  2
+ r3-other-nulls | (,3,)   | (3,,)   | ()     | (3)   |    | 3  |    |  3 |    |    |  3
+ r4-null-rows   |         |         |        |       |    |    |    |    |    |    |   
+(4 rows)
+
+-- check that updating the datums works after the drop, and that a new rows look right too
+UPDATE attdrop_test SET tail.t1 = -(tail).t1, mid.m4 = -1, toadd.a1 = -(toadd).a1 WHERE key = 'r1-all-present';
+INSERT INTO attdrop_test(key, tail, mid, tozero, toadd) VALUES
+   ('r5-post-drop-1', ROW(5, 5, 5), ROW(5, 5, 5), ROW(), ROW(5)),
+   ('r6-post-drop-2', ROW(6, 6, 6), ROW(6, 6, 6), ROW(), ROW(6));
+SELECT key, tail, mid, tozero, toadd, (tail).*, (mid).*, (tozero).*, (toadd).* FROM attdrop_test ORDER BY key;
+      key       |   tail   |   mid    | tozero | toadd | t1 | t2 | t3 | m1 | m2 | m4 | a1 
+----------------+----------+----------+--------+-------+----+----+----+----+----+----+----
+ r1-all-present | (-1,1,1) | (1,1,-1) | ()     | (-1)  | -1 | 1  |  1 |  1 | 1  | -1 | -1
+ r2-some-nulls  | (2,,2)   | (,2,2)   | ()     | (2)   |  2 |    |  2 |    | 2  |  2 |  2
+ r3-other-nulls | (,3,)    | (3,,)    | ()     | (3)   |    | 3  |    |  3 |    |    |  3
+ r4-null-rows   |          |          |        |       |    |    |    |    |    |    |   
+ r5-post-drop-1 | (5,5,5)  | (5,5,5)  | ()     | (5)   |  5 | 5  |  5 |  5 | 5  |  5 |  5
+ r6-post-drop-2 | (6,6,6)  | (6,6,6)  | ()     | (6)   |  6 | 6  |  6 |  6 | 6  |  6 |  6
+(6 rows)
+
+-- add a new column, insert row, drop another set of columns
+ALTER TABLE attdrop_toadd ADD COLUMN a3 int;
+ALTER TABLE attdrop_tail DROP COLUMN t3;
+ALTER TABLE attdrop_mid DROP COLUMN m2;
+INSERT INTO attdrop_test(key, tail, mid, tozero, toadd) VALUES
+   ('r7-post-add', ROW(7, 7), ROW(7, 7), ROW(), ROW(7, 77));
+UPDATE attdrop_test SET tail.t2 = (tail).t2||'-u', mid.m4 = -2, toadd.a1 = -(toadd).a1, toadd.a3 = 23 WHERE key = 'r2-some-nulls';
+SELECT key, tail, mid, tozero, toadd, (tail).*, (mid).*, (tozero).*, (toadd).* FROM attdrop_test ORDER BY key;
+      key       |  tail  |  mid   | tozero |  toadd  | t1 | t2 | m1 | m4 | a1 | a3 
+----------------+--------+--------+--------+---------+----+----+----+----+----+----
+ r1-all-present | (-1,1) | (1,-1) | ()     | (-1,)   | -1 | 1  |  1 | -1 | -1 |   
+ r2-some-nulls  | (2,)   | (,-2)  | ()     | (-2,23) |  2 |    |    | -2 | -2 | 23
+ r3-other-nulls | (,3)   | (3,)   | ()     | (3,)    |    | 3  |  3 |    |  3 |   
+ r4-null-rows   |        |        |        |         |    |    |    |    |    |   
+ r5-post-drop-1 | (5,5)  | (5,5)  | ()     | (5,)    |  5 | 5  |  5 |  5 |  5 |   
+ r6-post-drop-2 | (6,6)  | (6,6)  | ()     | (6,)    |  6 | 6  |  6 |  6 |  6 |   
+ r7-post-add    | (7,7)  | (7,7)  | ()     | (7,77)  |  7 | 7  |  7 |  7 |  7 | 77
+(7 rows)
+
+-- Adding a column to a view goes through ATExecAddColumn; make sure that
+-- composite tuples using that row type can be deformed correctly.
+CREATE VIEW attview AS SELECT 't' AS a;
+CREATE TYPE attview_wrap AS (v attview, x int);
+CREATE TABLE attview_ref (key text, av attview, avw attview_wrap);
+INSERT INTO attview_ref(key, av, avw) VALUES ('before', ROW('a1'), ROW(ROW('av11'), 111));
+CREATE OR REPLACE VIEW attview AS SELECT 'b' AS a, 3 AS b;
+INSERT INTO attview_ref(key, av, avw) VALUES ('after', ROW('b2', '22'), ROW(ROW('bv22', 222), 222));
+SELECT key, av, avw, (av).*, (avw).* FROM attview_ref ORDER BY key DESC;
+  key   |   av    |        avw         | a  | b  |     v      |  x  
+--------+---------+--------------------+----+----+------------+-----
+ before | (a1,)   | ("(av11,)",111)    | a1 |    | (av11,)    | 111
+ after  | (b2,22) | ("(bv22,222)",222) | b2 | 22 | (bv22,222) | 222
+(2 rows)
+
+-- Set a few attribute options, otherwise that path turns out to not be
+-- really tested for pg_dump & pg_upgrade
+ALTER TABLE atcomp_inc ALTER COLUMN c2 SET (n_distinct_inherited = -0.5);
+ALTER TABLE attdrop_test ALTER COLUMN key SET (n_distinct = 100);
+ALTER TABLE attdrop_test ALTER COLUMN toadd SET (n_distinct = 99);
+-- The reserved attribute option that stores the attribute's version is
+-- maintained internally.  A spuriously supplied value (e.g. emitted by an
+-- older pg_dump that predates the reserved key) is ignored (with a debug
+-- message) rather than rejected, so such dumps still restore; other options
+-- are still applied.
+CREATE TABLE attresv (a int);
+ALTER TABLE attresv ALTER COLUMN a SET (pg_attver = '0/1');
+ALTER TABLE attresv ALTER COLUMN a
+  SET (pg_attver = '0/1', n_distinct = 5); -- keeps n_distinct
+-- the non-reserved option was applied ...
+SELECT o FROM pg_attribute a, unnest(a.attoptions) o
+  WHERE a.attrelid = 'attresv'::regclass AND a.attname = 'a'
+    AND NOT starts_with(o, 'pg_attver=');
+      o       
+--------------
+ n_distinct=5
+(1 row)
+
+-- ... and the spurious version value was not stored
+SELECT count(*) FROM pg_attribute a, unnest(a.attoptions) o
+  WHERE a.attrelid = 'attresv'::regclass AND a.attname = 'a'
+    AND o = 'pg_attver=0/1';
+ count 
+-------
+     0
+(1 row)
+
+-- RESET of the reserved option is ignored as well; other options are reset
+ALTER TABLE attresv ALTER COLUMN a RESET (pg_attver, n_distinct);
+SELECT o FROM pg_attribute a, unnest(a.attoptions) o
+  WHERE a.attrelid = 'attresv'::regclass AND a.attname = 'a'
+    AND NOT starts_with(o, 'pg_attver=');
+ o 
+---
+(0 rows)
+
+-- A namespace-qualified option should be rejected as an unrecognized
+-- parameter namespace, like any other namespace-qualified attribute option.
+ALTER TABLE attresv ALTER COLUMN a SET (x.pg_attver = '0/1'); -- errors
+ERROR:  unrecognized parameter namespace "x"
+DROP TABLE attresv;
+-- A composite datum can be physically narrower than its tuple descriptor;
+-- most easily via a trigger's OLD/NEW row when the table has fast-default
+-- columns. Test that we can correctly deform such tuples even after more
+-- columns are added.
+CREATE TABLE attfd (id int, a int);
+INSERT INTO attfd VALUES (1, 10);
+ALTER TABLE attfd ADD COLUMN x int DEFAULT 4;   -- fast default: on-disk rows stay narrow
+CREATE TABLE attfd_store (r attfd);
+CREATE FUNCTION attfd_cap() RETURNS trigger LANGUAGE plpgsql AS
+  $$ BEGIN INSERT INTO attfd_store VALUES (OLD); RETURN NEW; END $$;
+CREATE TRIGGER attfd_tr BEFORE UPDATE ON attfd
+  FOR EACH ROW EXECUTE FUNCTION attfd_cap();
+UPDATE attfd SET a = 11;                         -- stores the narrow OLD row
+SELECT r FROM attfd_store;
+    r     
+----------
+ (1,10,4)
+(1 row)
+
+ALTER TABLE attfd ADD COLUMN y int;              -- increases natts
+SELECT r FROM attfd_store;                       -- must still deform
+     r     
+-----------
+ (1,10,4,)
+(1 row)
+
+DROP TABLE attfd_store;
+DROP TABLE attfd;
+DROP FUNCTION attfd_cap();
+-- An expanded-record composite (here a plpgsql composite variable with only
+-- one field assigned) is flattened to a physical tuple. Check that we can
+-- still deform it once the type gains another attribute.
+CREATE TYPE atexprec AS (a int, b int);
+CREATE FUNCTION atexprec_make() RETURNS atexprec LANGUAGE plpgsql AS
+  $$ DECLARE v atexprec; BEGIN v.a := 1; RETURN v; END $$;
+CREATE TABLE atexprec_store (r atexprec);
+INSERT INTO atexprec_store SELECT atexprec_make();
+SELECT r FROM atexprec_store;
+  r   
+------
+ (1,)
+(1 row)
+
+ALTER TYPE atexprec ADD ATTRIBUTE c int;
+SELECT r FROM atexprec_store;                    -- must still deform
+   r   
+-------
+ (1,,)
+(1 row)
+
+DROP TABLE atexprec_store;
+DROP FUNCTION atexprec_make();
+DROP TYPE atexprec;
+-- ADD COLUMN on a partitioned table recurses to the partitions. Datums of the
+-- parent's row type stored before the change are narrower than the new
+-- descriptor and must remain deformable.
+CREATE TABLE attpart (c1 int) PARTITION BY RANGE (c1);
+CREATE TABLE attpart_p1 PARTITION OF attpart FOR VALUES FROM (0) TO (100);
+CREATE TABLE attpart_ref (t text, r attpart);
+INSERT INTO attpart_ref VALUES ('one', '(1)');
+ALTER TABLE attpart ADD COLUMN c2 int;     -- cascades to partitions
+INSERT INTO attpart_ref VALUES ('two', '(2,20)');
+SELECT t, r FROM attpart_ref ORDER BY t;   -- old datum uses the per-column path
+  t  |   r    
+-----+--------
+ one | (1,)
+ two | (2,20)
+(2 rows)
+
+DROP TABLE attpart_ref, attpart;
+-- Same, for legacy inheritance: ADD COLUMN on the parent recurses to the child
+CREATE TABLE attinh (c1 int);
+CREATE TABLE attinh_child (c2 int) INHERITS (attinh);
+CREATE TABLE attinh_ref (t text, r attinh);
+INSERT INTO attinh_ref VALUES ('one', '(1)');
+ALTER TABLE attinh ADD COLUMN c3 int;      -- recurses to the child
+INSERT INTO attinh_ref VALUES ('two', '(2,20)');
+SELECT t, r FROM attinh_ref ORDER BY t;
+  t  |   r    
+-----+--------
+ one | (1,)
+ two | (2,20)
+(2 rows)
+
+DROP TABLE attinh_ref;
+DROP TABLE attinh_child;
+DROP TABLE attinh;
+--
 -- rename - check on both non-temp and temp tables
 --
 CREATE TABLE attmp (regtable int);
@@ -197,9 +521,9 @@ SELECT typname FROM pg_type WHERE oid = 'attmp_array[]'::regtype;
 (1 row)
 
 SELECT typname FROM pg_type WHERE oid = '_attmp_array[]'::regtype;
-    typname     
-----------------
- ___attmp_array
+     typname     
+-----------------
+ __attmp_array_1
 (1 row)
 
 DROP TABLE _attmp_array;
@@ -350,7 +674,8 @@ NOTICE:  merging constraint "con1" with inherited definition
  d      | integer |           |          | 
 Check constraints:
     "con1" CHECK (a > 0)
-Inherits: constraint_rename_test
+Inherits:
+    constraint_rename_test
 
 ALTER TABLE constraint_rename_test2 RENAME CONSTRAINT con1 TO con1foo; -- fail
 ERROR:  cannot rename inherited constraint "con1"
@@ -378,7 +703,8 @@ Number of child tables: 1 (Use \d+ to list them.)
  d      | integer |           |          | 
 Check constraints:
     "con1foo" CHECK (a > 0)
-Inherits: constraint_rename_test
+Inherits:
+    constraint_rename_test
 
 ALTER TABLE constraint_rename_test ADD CONSTRAINT con2 CHECK (b > 0) NO INHERIT;
 ALTER TABLE ONLY constraint_rename_test RENAME CONSTRAINT con2 TO con2foo; -- ok
@@ -405,7 +731,8 @@ Number of child tables: 1 (Use \d+ to list them.)
  d      | integer |           |          | 
 Check constraints:
     "con1foo" CHECK (a > 0)
-Inherits: constraint_rename_test
+Inherits:
+    constraint_rename_test
 
 ALTER TABLE constraint_rename_test ADD CONSTRAINT con3 PRIMARY KEY (a);
 ALTER TABLE constraint_rename_test RENAME CONSTRAINT con3 TO con3foo; -- ok
@@ -433,7 +760,8 @@ Number of child tables: 1 (Use \d+ to list them.)
  d      | integer |           |          | 
 Check constraints:
     "con1foo" CHECK (a > 0)
-Inherits: constraint_rename_test
+Inherits:
+    constraint_rename_test
 
 DROP TABLE constraint_rename_test2;
 DROP TABLE constraint_rename_test;
@@ -507,11 +835,14 @@ ALTER TABLE attmp3 validate constraint attmpconstr;
 ALTER TABLE attmp3 ADD CONSTRAINT b_greater_than_ten CHECK (b > 10); -- fail
 ERROR:  check constraint "b_greater_than_ten" of relation "attmp3" is violated by some row
 ALTER TABLE attmp3 ADD CONSTRAINT b_greater_than_ten CHECK (b > 10) NOT VALID; -- succeeds
+ALTER TABLE attmp3 ADD CONSTRAINT b_greater_than_ten_not_enforced CHECK (b > 10) NOT ENFORCED; -- succeeds
 ALTER TABLE attmp3 VALIDATE CONSTRAINT b_greater_than_ten; -- fails
 ERROR:  check constraint "b_greater_than_ten" of relation "attmp3" is violated by some row
 DELETE FROM attmp3 WHERE NOT b > 10;
 ALTER TABLE attmp3 VALIDATE CONSTRAINT b_greater_than_ten; -- succeeds
 ALTER TABLE attmp3 VALIDATE CONSTRAINT b_greater_than_ten; -- succeeds
+ALTER TABLE attmp3 VALIDATE CONSTRAINT b_greater_than_ten_not_enforced; -- fail
+ERROR:  cannot validate NOT ENFORCED constraint
 -- Test inherited NOT VALID CHECK constraints
 select * from attmp3;
  a | b  
@@ -647,7 +978,8 @@ alter table nv_parent add check (d between '2001-01-01'::date and '2099-12-31'::
 Check constraints:
     "nv_child_2009_d_check" CHECK (d >= '01-01-2009'::date AND d <= '12-31-2009'::date)
     "nv_parent_d_check" CHECK (d >= '01-01-2001'::date AND d <= '12-31-2099'::date) NOT VALID
-Inherits: nv_parent
+Inherits:
+    nv_parent
 
 -- we leave nv_parent and children around to help test pg_dump logic
 -- Foreign key adding test with mixed types
@@ -659,12 +991,12 @@ CREATE TEMP TABLE FKTABLE (ftest1 inet);
 -- This next should fail, because int=inet does not exist
 ALTER TABLE FKTABLE ADD FOREIGN KEY(ftest1) references pktable;
 ERROR:  foreign key constraint "fktable_ftest1_fkey" cannot be implemented
-DETAIL:  Key columns "ftest1" and "ptest1" are of incompatible types: inet and integer.
+DETAIL:  Key columns "ftest1" of the referencing table and "ptest1" of the referenced table are of incompatible types: inet and integer.
 -- This should also fail for the same reason, but here we
 -- give the column name
 ALTER TABLE FKTABLE ADD FOREIGN KEY(ftest1) references pktable(ptest1);
 ERROR:  foreign key constraint "fktable_ftest1_fkey" cannot be implemented
-DETAIL:  Key columns "ftest1" and "ptest1" are of incompatible types: inet and integer.
+DETAIL:  Key columns "ftest1" of the referencing table and "ptest1" of the referenced table are of incompatible types: inet and integer.
 DROP TABLE FKTABLE;
 -- This should succeed, even though they are different types,
 -- because int=int8 exists and is a member of the integer opfamily
@@ -682,7 +1014,7 @@ DROP TABLE FKTABLE;
 CREATE TEMP TABLE FKTABLE (ftest1 numeric);
 ALTER TABLE FKTABLE ADD FOREIGN KEY(ftest1) references pktable;
 ERROR:  foreign key constraint "fktable_ftest1_fkey" cannot be implemented
-DETAIL:  Key columns "ftest1" and "ptest1" are of incompatible types: numeric and integer.
+DETAIL:  Key columns "ftest1" of the referencing table and "ptest1" of the referenced table are of incompatible types: numeric and integer.
 DROP TABLE FKTABLE;
 DROP TABLE PKTABLE;
 -- On the other hand, this should work because int implicitly promotes to
@@ -704,26 +1036,26 @@ CREATE TEMP TABLE PKTABLE (ptest1 int, ptest2 inet,
 CREATE TEMP TABLE FKTABLE (ftest1 cidr, ftest2 timestamp);
 ALTER TABLE FKTABLE ADD FOREIGN KEY(ftest1, ftest2) references pktable;
 ERROR:  foreign key constraint "fktable_ftest1_ftest2_fkey" cannot be implemented
-DETAIL:  Key columns "ftest1" and "ptest1" are of incompatible types: cidr and integer.
+DETAIL:  Key columns "ftest1" of the referencing table and "ptest1" of the referenced table are of incompatible types: cidr and integer.
 DROP TABLE FKTABLE;
 -- Again, so should this...
 CREATE TEMP TABLE FKTABLE (ftest1 cidr, ftest2 timestamp);
 ALTER TABLE FKTABLE ADD FOREIGN KEY(ftest1, ftest2)
      references pktable(ptest1, ptest2);
 ERROR:  foreign key constraint "fktable_ftest1_ftest2_fkey" cannot be implemented
-DETAIL:  Key columns "ftest1" and "ptest1" are of incompatible types: cidr and integer.
+DETAIL:  Key columns "ftest1" of the referencing table and "ptest1" of the referenced table are of incompatible types: cidr and integer.
 DROP TABLE FKTABLE;
 -- This fails because we mixed up the column ordering
 CREATE TEMP TABLE FKTABLE (ftest1 int, ftest2 inet);
 ALTER TABLE FKTABLE ADD FOREIGN KEY(ftest1, ftest2)
      references pktable(ptest2, ptest1);
 ERROR:  foreign key constraint "fktable_ftest1_ftest2_fkey" cannot be implemented
-DETAIL:  Key columns "ftest1" and "ptest2" are of incompatible types: integer and inet.
+DETAIL:  Key columns "ftest1" of the referencing table and "ptest2" of the referenced table are of incompatible types: integer and inet.
 -- As does this...
 ALTER TABLE FKTABLE ADD FOREIGN KEY(ftest2, ftest1)
      references pktable(ptest1, ptest2);
 ERROR:  foreign key constraint "fktable_ftest2_ftest1_fkey" cannot be implemented
-DETAIL:  Key columns "ftest2" and "ptest1" are of incompatible types: inet and integer.
+DETAIL:  Key columns "ftest2" of the referencing table and "ptest1" of the referenced table are of incompatible types: inet and integer.
 DROP TABLE FKTABLE;
 DROP TABLE PKTABLE;
 -- Test that ALTER CONSTRAINT updates trigger deferrability properly
@@ -1038,6 +1370,31 @@ ERROR:  column "test2" of relation "atacc1" contains null values
 -- now add a primary key column with a default (succeeds).
 alter table atacc1 add column test2 int default 0 primary key;
 drop table atacc1;
+-- Replacing a NOT NULL column must create a new constraint for the primary key.
+create table atacc1 (id int not null);
+alter table atacc1 drop column id, add column id int, add primary key (id);
+drop table atacc1;
+-- A NOT NULL constraint dropped in the same ALTER TABLE must be replaced.
+create table atacc1 (id int not null);
+alter table atacc1 alter column id drop not null, add primary key (id);
+drop table atacc1;
+create table atacc1 (id int constraint atacc1_id_nn not null);
+alter table atacc1 drop constraint atacc1_id_nn, add primary key (id);
+drop table atacc1;
+-- ADD PRIMARY KEY must prefer an explicitly named replacement NOT NULL.
+create table atacc1 (id int not null);
+alter table atacc1 alter column id drop not null,
+  add primary key (id), add constraint atacc1_id_nn not null id;
+drop table atacc1;
+create table atacc1 (id int not null);
+alter table atacc1 alter column id drop not null,
+  add constraint atacc1_id_nn not null id, add primary key (id);
+drop table atacc1;
+-- The replacement NOT NULL constraint must propagate to the partitions too.
+create table atacc1 (id int not null) partition by range (id);
+create table atacc1_1 partition of atacc1 for values from (0) to (10);
+alter table atacc1 alter column id drop not null, add primary key (id);
+drop table atacc1;
 -- this combination used to have order-of-execution problems (bug #15580)
 create table atacc1 (a int);
 insert into atacc1 values(1);
@@ -1118,10 +1475,32 @@ ERROR:  relation "non_existent" does not exist
 -- test checking for null values and primary key
 create table atacc1 (test int not null);
 alter table atacc1 add constraint "atacc1_pkey" primary key (test);
+\d atacc1
+               Table "public.atacc1"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ test   | integer |           | not null | 
+Indexes:
+    "atacc1_pkey" PRIMARY KEY, btree (test)
+
 alter table atacc1 alter column test drop not null;
 ERROR:  column "test" is in a primary key
+\d atacc1
+               Table "public.atacc1"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ test   | integer |           | not null | 
+Indexes:
+    "atacc1_pkey" PRIMARY KEY, btree (test)
+
 alter table atacc1 drop constraint "atacc1_pkey";
 alter table atacc1 alter column test drop not null;
+\d atacc1
+               Table "public.atacc1"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ test   | integer |           |          | 
+
 insert into atacc1 values (null);
 alter table atacc1 alter test set not null;
 ERROR:  column "test" of relation "atacc1" contains null values
@@ -1177,6 +1556,77 @@ alter table atacc1 alter test_a drop not null, alter test_b drop not null;
 alter table atacc1 add constraint atacc1_constr_b_valid check(test_b is not null);
 alter table atacc1 alter test_b set not null, alter test_a set not null;
 drop table atacc1;
+-- not null not valid with partitions
+CREATE TABLE atnnparted (id int, col1 int) PARTITION BY LIST (id);
+ALTER TABLE atnnparted ADD CONSTRAINT dummy_constr NOT NULL id NOT VALID;
+CREATE TABLE atnnpart1 (col1 int, id int);
+ALTER TABLE atnnpart1 ADD CONSTRAINT another_constr NOT NULL id;
+ALTER TABLE atnnpart1 ADD PRIMARY KEY (id);
+ALTER TABLE atnnparted ATTACH PARTITION atnnpart1 FOR VALUES IN ('1');
+\d+ atnnpart*
+                                 Table "public.atnnpart1"
+ Column |  Type   | Collation | Nullable | Default | Storage | Stats target | Description 
+--------+---------+-----------+----------+---------+---------+--------------+-------------
+ col1   | integer |           |          |         | plain   |              | 
+ id     | integer |           | not null |         | plain   |              | 
+Partition of: atnnparted FOR VALUES IN (1)
+Partition constraint: ((id IS NOT NULL) AND (id = 1))
+Indexes:
+    "atnnpart1_pkey" PRIMARY KEY, btree (id)
+Not-null constraints:
+    "another_constr" NOT NULL "id" (inherited)
+
+                 Index "public.atnnpart1_pkey"
+ Column |  Type   | Key? | Definition | Storage | Stats target 
+--------+---------+------+------------+---------+--------------
+ id     | integer | yes  | id         | plain   | 
+primary key, btree, for table "public.atnnpart1"
+
+                          Partitioned table "public.atnnparted"
+ Column |  Type   | Collation | Nullable | Default | Storage | Stats target | Description 
+--------+---------+-----------+----------+---------+---------+--------------+-------------
+ id     | integer |           | not null |         | plain   |              | 
+ col1   | integer |           |          |         | plain   |              | 
+Partition key: LIST (id)
+Not-null constraints:
+    "dummy_constr" NOT NULL "id" NOT VALID
+Partitions:
+    atnnpart1 FOR VALUES IN (1)
+
+BEGIN;
+ALTER TABLE atnnparted VALIDATE CONSTRAINT dummy_constr;
+\d+ atnnpart*
+                                 Table "public.atnnpart1"
+ Column |  Type   | Collation | Nullable | Default | Storage | Stats target | Description 
+--------+---------+-----------+----------+---------+---------+--------------+-------------
+ col1   | integer |           |          |         | plain   |              | 
+ id     | integer |           | not null |         | plain   |              | 
+Partition of: atnnparted FOR VALUES IN (1)
+Partition constraint: ((id IS NOT NULL) AND (id = 1))
+Indexes:
+    "atnnpart1_pkey" PRIMARY KEY, btree (id)
+Not-null constraints:
+    "another_constr" NOT NULL "id" (inherited)
+
+                 Index "public.atnnpart1_pkey"
+ Column |  Type   | Key? | Definition | Storage | Stats target 
+--------+---------+------+------------+---------+--------------
+ id     | integer | yes  | id         | plain   | 
+primary key, btree, for table "public.atnnpart1"
+
+                          Partitioned table "public.atnnparted"
+ Column |  Type   | Collation | Nullable | Default | Storage | Stats target | Description 
+--------+---------+-----------+----------+---------+---------+--------------+-------------
+ id     | integer |           | not null |         | plain   |              | 
+ col1   | integer |           |          |         | plain   |              | 
+Partition key: LIST (id)
+Not-null constraints:
+    "dummy_constr" NOT NULL "id"
+Partitions:
+    atnnpart1 FOR VALUES IN (1)
+
+ROLLBACK;
+-- leave a table in this state for the pg_upgrade test
 -- test inheritance
 create table parent (a int);
 create table child (b varchar(255)) inherits (parent);
@@ -1194,20 +1644,6 @@ alter table only parent alter a set not null;
 ERROR:  column "a" of relation "parent" contains null values
 alter table child alter a set not null;
 ERROR:  column "a" of relation "child" contains null values
-delete from parent;
-alter table only parent alter a set not null;
-insert into parent values (NULL);
-ERROR:  null value in column "a" of relation "parent" violates not-null constraint
-DETAIL:  Failing row contains (null).
-alter table child alter a set not null;
-insert into child (a, b) values (NULL, 'foo');
-ERROR:  null value in column "a" of relation "child" violates not-null constraint
-DETAIL:  Failing row contains (null, foo).
-delete from child;
-alter table child alter a set not null;
-insert into child (a, b) values (NULL, 'foo');
-ERROR:  null value in column "a" of relation "child" violates not-null constraint
-DETAIL:  Failing row contains (null, foo).
 drop table child;
 drop table parent;
 -- test setting and removing default values
@@ -1505,8 +1941,12 @@ ERROR:  column "........pg.dropped.1........" referenced in foreign key constrai
 drop table atacc2;
 create index "testing_idx" on atacc1(a);
 ERROR:  column "a" does not exist
+LINE 1: create index "testing_idx" on atacc1(a);
+                                             ^
 create index "testing_idx" on atacc1("........pg.dropped.1........");
 ERROR:  column "........pg.dropped.1........" does not exist
+LINE 1: create index "testing_idx" on atacc1("........pg.dropped.1.....
+                                             ^
 -- test create as and select into
 insert into atacc1 values (21, 22, 23);
 create table attest1 as select * from atacc1;
@@ -1681,6 +2121,13 @@ alter table renameColumn add column w int;
 -- this should fail
 alter table only renameColumn add column x int;
 ERROR:  column must be added to child tables too
+-- this should work
+alter table renameColumn add column x int check (x > 0) not enforced;
+-- this should fail
+alter table renameColumn add column y int check (x > 0) not enforced enforced;
+ERROR:  multiple ENFORCED/NOT ENFORCED clauses not allowed
+LINE 1: ...Column add column y int check (x > 0) not enforced enforced;
+                                                              ^
 -- Test corner cases in dropping of inherited columns
 create table p1 (f1 int, f2 int);
 create table c1 (f1 int not null) inherits(p1);
@@ -1954,7 +2401,8 @@ alter table anothertab alter column atcol1 drop default;
 alter table anothertab alter column atcol1 type boolean
         using case when atcol1 % 2 = 0 then true else false end; -- fails
 ERROR:  operator does not exist: boolean <= integer
-HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+DETAIL:  No operator of that name accepts the given argument types.
+HINT:  You might need to add explicit type casts.
 alter table anothertab drop constraint anothertab_chk;
 alter table anothertab drop constraint anothertab_chk; -- fails
 ERROR:  constraint "anothertab_chk" of relation "anothertab" does not exist
@@ -2062,16 +2510,16 @@ create table skip_wal_skip_rewrite_index (c varchar(10) primary key);
 alter table skip_wal_skip_rewrite_index alter c type varchar(20);
 commit;
 -- We disallow changing table's row type if it's used for storage
+-- (see alter_column_type for many more variants of these)
 create table at_tab1 (a int, b text);
 create table at_tab2 (x int, y at_tab1);
 alter table at_tab1 alter column b type varchar; -- fails
 ERROR:  cannot alter table "at_tab1" because column "at_tab2.y" uses its row type
 drop table at_tab2;
--- Use of row type in an expression is defended differently
+-- Or if it's used in expressions stored in catalogs
 create table at_tab2 (x int, y text, check((x,y)::at_tab1 = (1,'42')::at_tab1));
-alter table at_tab1 alter column b type varchar; -- allowed, but ...
-insert into at_tab2 values(1,'42'); -- ... this will fail
-ERROR:  ROW() column has type text instead of type character varying
+alter table at_tab1 alter column b type varchar; -- fails
+ERROR:  cannot alter table "at_tab1" because constraint at_tab2_check on table at_tab2 uses its row type
 drop table at_tab1, at_tab2;
 -- Check it for a partitioned table, too
 create table at_tab1 (a int, b text) partition by list(a);
@@ -2193,7 +2641,6 @@ select conname, obj_description(oid, 'pg_constraint') as desc
 (3 rows)
 
 alter table at_partitioned alter column name type varchar(127);
--- Note: these tests currently show the wrong behavior for comments :-(
 select relname,
   c.oid = oldoid as orig_oid,
   case relfilenode
@@ -2210,9 +2657,9 @@ select relname,
 ------------------------------+----------+---------+--------------
  at_partitioned               | t        | none    | 
  at_partitioned_0             | t        | own     | 
- at_partitioned_0_id_name_key | f        | own     | parent index
+ at_partitioned_0_id_name_key | f        | own     | 
  at_partitioned_1             | t        | own     | 
- at_partitioned_1_id_name_key | f        | own     | parent index
+ at_partitioned_1_id_name_key | f        | own     | 
  at_partitioned_id_name_key   | f        | none    | parent index
 (6 rows)
 
@@ -2244,7 +2691,7 @@ alter table recur1 add column f2 int;
 alter table recur1 alter column f2 type recur2; -- fails
 ERROR:  composite type recur1 cannot be made a member of itself
 -- SET STORAGE may need to add a TOAST table
-create table test_storage (a text);
+create table test_storage (a text, c text storage plain);
 select reltoastrelid <> 0 as has_toast_table
   from pg_class where oid = 'test_storage'::regclass;
  has_toast_table 
@@ -2262,7 +2709,7 @@ select reltoastrelid <> 0 as has_toast_table
  f
 (1 row)
 
-alter table test_storage alter a set storage extended; -- re-add TOAST table
+alter table test_storage alter a set storage default; -- re-add TOAST table
 select reltoastrelid <> 0 as has_toast_table
   from pg_class where oid = 'test_storage'::regclass;
  has_toast_table 
@@ -2270,6 +2717,9 @@ select reltoastrelid <> 0 as has_toast_table
  t
 (1 row)
 
+-- check STORAGE correctness
+create table test_storage_failed (a text, b int storage extended);
+ERROR:  column data type integer can only have storage PLAIN
 -- test that SET STORAGE propagates to index correctly
 create index test_storage_idx on test_storage (b, a);
 alter table test_storage alter column a set storage external;
@@ -2278,6 +2728,7 @@ alter table test_storage alter column a set storage external;
  Column |  Type   | Collation | Nullable |      Default      | Storage  | Stats target | Description 
 --------+---------+-----------+----------+-------------------+----------+--------------+-------------
  a      | text    |           |          |                   | external |              | 
+ c      | text    |           |          |                   | plain    |              | 
  b      | integer |           |          | random()::integer | plain    |              | 
 Indexes:
     "test_storage_idx" btree (b, a)
@@ -2311,7 +2762,8 @@ Number of child tables: 1 (Use \d+ to list them.)
  b      | double precision |           |          | 
 Check constraints:
     "test_inh_check_a_check" CHECK (a > 10.2::double precision)
-Inherits: test_inh_check
+Inherits:
+    test_inh_check
 
 select relname, conname, coninhcount, conislocal, connoinherit
   from pg_constraint c, pg_class r
@@ -2342,7 +2794,8 @@ Number of child tables: 1 (Use \d+ to list them.)
  b      | double precision |           |          | 
 Check constraints:
     "test_inh_check_a_check" CHECK (a::double precision > 10.2::double precision)
-Inherits: test_inh_check
+Inherits:
+    test_inh_check
 
 select relname, conname, coninhcount, conislocal, connoinherit
   from pg_constraint c, pg_class r
@@ -2382,7 +2835,8 @@ Check constraints:
     "blocal" CHECK (b < 1000::double precision)
     "bmerged" CHECK (b > 1::double precision)
     "test_inh_check_a_check" CHECK (a::double precision > 10.2::double precision)
-Inherits: test_inh_check
+Inherits:
+    test_inh_check
 
 select relname, conname, coninhcount, conislocal, connoinherit
   from pg_constraint c, pg_class r
@@ -2422,7 +2876,8 @@ Check constraints:
     "blocal" CHECK (b::double precision < 1000::double precision)
     "bmerged" CHECK (b::double precision > 1::double precision)
     "test_inh_check_a_check" CHECK (a::double precision > 10.2::double precision)
-Inherits: test_inh_check
+Inherits:
+    test_inh_check
 
 select relname, conname, coninhcount, conislocal, connoinherit
   from pg_constraint c, pg_class r
@@ -2489,8 +2944,8 @@ create view at_view_2 as select *, to_json(v1) as j from at_view_1 v1;
  id     | integer |           |          |         | plain    | 
  stuff  | text    |           |          |         | extended | 
 View definition:
- SELECT bt.id,
-    bt.stuff
+ SELECT id,
+    stuff
    FROM at_base_table bt;
 
 \d+ at_view_2
@@ -2501,8 +2956,8 @@ View definition:
  stuff  | text    |           |          |         | extended | 
  j      | json    |           |          |         | extended | 
 View definition:
- SELECT v1.id,
-    v1.stuff,
+ SELECT id,
+    stuff,
     to_json(v1.*) AS j
    FROM at_view_1 v1;
 
@@ -2528,8 +2983,8 @@ create or replace view at_view_1 as select *, 2+2 as more from at_base_table bt;
  stuff  | text    |           |          |         | extended | 
  more   | integer |           |          |         | plain    | 
 View definition:
- SELECT bt.id,
-    bt.stuff,
+ SELECT id,
+    stuff,
     2 + 2 AS more
    FROM at_base_table bt;
 
@@ -2541,8 +2996,8 @@ View definition:
  stuff  | text    |           |          |         | extended | 
  j      | json    |           |          |         | extended | 
 View definition:
- SELECT v1.id,
-    v1.stuff,
+ SELECT id,
+    stuff,
     to_json(v1.*) AS j
    FROM at_view_1 v1;
 
@@ -2808,6 +3263,8 @@ select * from my_locks order by 1;
 
 rollback;
 begin;
+create function ttdummy () returns trigger language plpgsql as
+$$ begin return new; end $$;
 create trigger ttdummy
 	before delete or update on alterlock
 	for each row
@@ -2841,11 +3298,12 @@ begin;
 alter table alterlock2
 add constraint alterlock2nv foreign key (f1) references alterlock (f1) NOT VALID;
 select * from my_locks order by 1;
-  relname   |     max_lockmode      
-------------+-----------------------
- alterlock  | ShareRowExclusiveLock
- alterlock2 | ShareRowExclusiveLock
-(2 rows)
+    relname     |     max_lockmode      
+----------------+-----------------------
+ alterlock      | ShareRowExclusiveLock
+ alterlock2     | ShareRowExclusiveLock
+ alterlock_pkey | AccessShareLock
+(3 rows)
 
 commit;
 begin;
@@ -3089,17 +3547,6 @@ ALTER TYPE test_type RENAME ATTRIBUTE d TO dd;
  dd     | boolean |           |          | 
 
 DROP TYPE test_type;
-CREATE TYPE test_type1 AS (a int, b text);
-CREATE TABLE test_tbl1 (x int, y test_type1);
-ALTER TYPE test_type1 ALTER ATTRIBUTE b TYPE varchar; -- fails
-ERROR:  cannot alter type "test_type1" because column "test_tbl1.y" uses it
-DROP TABLE test_tbl1;
-CREATE TABLE test_tbl1 (x int, y text);
-CREATE INDEX test_tbl1_idx ON test_tbl1((row(x,y)::test_type1));
-ALTER TYPE test_type1 ALTER ATTRIBUTE b TYPE varchar; -- fails
-ERROR:  cannot alter type "test_type1" because column "test_tbl1_idx.row" uses it
-DROP TABLE test_tbl1;
-DROP TYPE test_type1;
 CREATE TYPE test_type2 AS (a int, b text);
 CREATE TABLE test_tbl2 OF test_type2;
 CREATE TABLE test_tbl2_subclass () INHERITS (test_tbl2);
@@ -3209,7 +3656,8 @@ Typed table of type: test_type2
 --------+---------+-----------+----------+---------
  aa     | integer |           |          | 
  c      | text    |           |          | 
-Inherits: test_tbl2
+Inherits:
+    test_tbl2
 
 DROP TABLE test_tbl2_subclass, test_tbl2;
 DROP TYPE test_type2;
@@ -3360,6 +3808,7 @@ DROP TABLE tt9;
 -- Check that comments on constraints and indexes are not lost at ALTER TABLE.
 CREATE TABLE comment_test (
   id int,
+  constraint id_notnull_constraint not null id,
   positive_col int CHECK (positive_col > 0),
   indexed_col int,
   CONSTRAINT comment_test_pk PRIMARY KEY (id));
@@ -3368,6 +3817,7 @@ COMMENT ON COLUMN comment_test.id IS 'Column ''id'' on comment_test';
 COMMENT ON INDEX comment_test_index IS 'Simple index on comment_test';
 COMMENT ON CONSTRAINT comment_test_positive_col_check ON comment_test IS 'CHECK constraint on comment_test.positive_col';
 COMMENT ON CONSTRAINT comment_test_pk ON comment_test IS 'PRIMARY KEY constraint of comment_test';
+COMMENT ON CONSTRAINT id_notnull_constraint ON comment_test IS 'NOT NULL constraint of comment_test';
 COMMENT ON INDEX comment_test_pk IS 'Index backing the PRIMARY KEY of comment_test';
 SELECT col_description('comment_test'::regclass, 1) as comment;
            comment           
@@ -3387,7 +3837,8 @@ SELECT conname as constraint, obj_description(oid, 'pg_constraint') as comment F
 ---------------------------------+-----------------------------------------------
  comment_test_pk                 | PRIMARY KEY constraint of comment_test
  comment_test_positive_col_check | CHECK constraint on comment_test.positive_col
-(2 rows)
+ id_notnull_constraint           | NOT NULL constraint of comment_test
+(3 rows)
 
 -- Change the datatype of all the columns. ALTER TABLE is optimized to not
 -- rebuild an index if the new data type is binary compatible with the old
@@ -3399,6 +3850,19 @@ ALTER TABLE comment_test ALTER COLUMN id SET DATA TYPE int;
 ALTER TABLE comment_test ALTER COLUMN id SET DATA TYPE text;
 ALTER TABLE comment_test ALTER COLUMN positive_col SET DATA TYPE int;
 ALTER TABLE comment_test ALTER COLUMN positive_col SET DATA TYPE bigint;
+-- Some error cases.
+ALTER TABLE comment_test ALTER COLUMN xmin SET DATA TYPE x;
+ERROR:  cannot alter system column "xmin"
+LINE 1: ALTER TABLE comment_test ALTER COLUMN xmin SET DATA TYPE x;
+                                              ^
+ALTER TABLE comment_test ALTER COLUMN id SET DATA TYPE x;
+ERROR:  type "x" does not exist
+LINE 1: ALTER TABLE comment_test ALTER COLUMN id SET DATA TYPE x;
+                                                               ^
+ALTER TABLE comment_test ALTER COLUMN id SET DATA TYPE int COLLATE "C";
+ERROR:  collations are not supported by type integer
+LINE 1: ...LE comment_test ALTER COLUMN id SET DATA TYPE int COLLATE "C...
+                                                             ^
 -- Check that the comments are intact.
 SELECT col_description('comment_test'::regclass, 1) as comment;
            comment           
@@ -3418,7 +3882,8 @@ SELECT conname as constraint, obj_description(oid, 'pg_constraint') as comment F
 ---------------------------------+-----------------------------------------------
  comment_test_pk                 | PRIMARY KEY constraint of comment_test
  comment_test_positive_col_check | CHECK constraint on comment_test.positive_col
-(2 rows)
+ id_notnull_constraint           | NOT NULL constraint of comment_test
+(3 rows)
 
 -- Check compatibility for foreign keys and comments. This is done
 -- separately as rebuilding the column type of the parent leads
@@ -3433,7 +3898,7 @@ COMMENT ON CONSTRAINT comment_test_child_fk ON comment_test_child IS 'FOREIGN KE
 ALTER TABLE comment_test ALTER COLUMN id SET DATA TYPE text;
 ALTER TABLE comment_test ALTER COLUMN id SET DATA TYPE int USING id::integer;
 ERROR:  foreign key constraint "comment_test_child_fk" cannot be implemented
-DETAIL:  Key columns "id" and "id" are of incompatible types: text and integer.
+DETAIL:  Key columns "id" of the referencing table and "id" of the referenced table are of incompatible types: text and integer.
 -- Comments should be intact
 SELECT col_description('comment_test_child'::regclass, 1) as comment;
               comment              
@@ -3458,12 +3923,15 @@ SELECT conname as constraint, obj_description(oid, 'pg_constraint') as comment F
 -- filenode function call can return NULL for a relation dropped concurrently
 -- with the call's surrounding query, so ignore a NULL mapped_oid for
 -- relations that no longer exist after all calls finish.
+-- Temporary relations are ignored, as not supported by pg_filenode_relation().
 CREATE TEMP TABLE filenode_mapping AS
 SELECT
     oid, mapped_oid, reltablespace, relfilenode, relname
 FROM pg_class,
     pg_filenode_relation(reltablespace, pg_relation_filenode(oid)) AS mapped_oid
-WHERE relkind IN ('r', 'i', 'S', 't', 'm') AND mapped_oid IS DISTINCT FROM oid;
+WHERE relkind IN ('r', 'i', 'S', 't', 'm')
+  AND relpersistence != 't'
+  AND mapped_oid IS DISTINCT FROM oid;
 SELECT m.* FROM filenode_mapping m LEFT JOIN pg_class c ON c.oid = m.oid
 WHERE c.oid IS NOT NULL OR m.mapped_oid IS NOT NULL;
  oid | mapped_oid | reltablespace | relfilenode | relname 
@@ -3732,6 +4200,16 @@ Referenced by:
 ALTER TABLE test_add_column
 	ADD COLUMN IF NOT EXISTS c5 SERIAL CHECK (c5 > 10);
 NOTICE:  column "c5" of relation "test_add_column" already exists, skipping
+ALTER TABLE test_add_column
+	ADD c6 integer; -- omit COLUMN
+ALTER TABLE test_add_column
+	ADD IF NOT EXISTS c6 integer;
+NOTICE:  column "c6" of relation "test_add_column" already exists, skipping
+ALTER TABLE test_add_column
+	DROP c6; -- omit COLUMN
+ALTER TABLE test_add_column
+	DROP IF EXISTS c6;
+NOTICE:  column "c6" of relation "test_add_column" does not exist, skipping
 \d test_add_column*
                             Table "public.test_add_column"
  Column |  Type   | Collation | Nullable |                   Default                   
@@ -3830,33 +4308,69 @@ Referenced by:
     TABLE "ataddindex" CONSTRAINT "ataddindex_ref_id_fkey" FOREIGN KEY (ref_id) REFERENCES ataddindex(id)
 
 DROP TABLE ataddindex;
--- unsupported constraint types for partitioned tables
+CREATE TABLE atnotnull1 ();
+ALTER TABLE atnotnull1
+  ADD COLUMN a INT,
+  ALTER a SET NOT NULL;
+ALTER TABLE atnotnull1
+  ADD COLUMN b INT,
+  ADD NOT NULL b;
+ALTER TABLE atnotnull1
+  ADD COLUMN c INT,
+  ADD PRIMARY KEY (c);
+\d+ atnotnull1
+                                Table "public.atnotnull1"
+ Column |  Type   | Collation | Nullable | Default | Storage | Stats target | Description 
+--------+---------+-----------+----------+---------+---------+--------------+-------------
+ a      | integer |           | not null |         | plain   |              | 
+ b      | integer |           | not null |         | plain   |              | 
+ c      | integer |           | not null |         | plain   |              | 
+Indexes:
+    "atnotnull1_pkey" PRIMARY KEY, btree (c)
+Not-null constraints:
+    "atnotnull1_a_not_null" NOT NULL "a"
+    "atnotnull1_b_not_null" NOT NULL "b"
+    "atnotnull1_c_not_null" NOT NULL "c"
+
+-- cannot drop column that is part of the partition key
 CREATE TABLE partitioned (
 	a int,
 	b int
 ) PARTITION BY RANGE (a, (a+b+1));
-ALTER TABLE partitioned ADD EXCLUDE USING gist (a WITH &&);
-ERROR:  exclusion constraints are not supported on partitioned tables
-LINE 1: ALTER TABLE partitioned ADD EXCLUDE USING gist (a WITH &&);
-                                    ^
--- cannot drop column that is part of the partition key
 ALTER TABLE partitioned DROP COLUMN a;
 ERROR:  cannot drop column "a" because it is part of the partition key of relation "partitioned"
 ALTER TABLE partitioned ALTER COLUMN a TYPE char(5);
 ERROR:  cannot alter column "a" because it is part of the partition key of relation "partitioned"
+LINE 1: ALTER TABLE partitioned ALTER COLUMN a TYPE char(5);
+                                             ^
 ALTER TABLE partitioned DROP COLUMN b;
 ERROR:  cannot drop column "b" because it is part of the partition key of relation "partitioned"
 ALTER TABLE partitioned ALTER COLUMN b TYPE char(5);
 ERROR:  cannot alter column "b" because it is part of the partition key of relation "partitioned"
+LINE 1: ALTER TABLE partitioned ALTER COLUMN b TYPE char(5);
+                                             ^
+-- specifying storage parameters for partitioned tables is not supported
+ALTER TABLE partitioned SET (fillfactor=100);
+ERROR:  cannot specify storage parameters for a partitioned table
+HINT:  Specify storage parameters for its leaf partitions instead.
 -- partitioned table cannot participate in regular inheritance
 CREATE TABLE nonpartitioned (
 	a int,
 	b int
 );
-ALTER TABLE partitioned INHERIT nonpartitioned;
-ERROR:  cannot change inheritance of partitioned table
-ALTER TABLE nonpartitioned INHERIT partitioned;
+ALTER TABLE partitioned INHERIT nonpartitioned; -- fail
+ERROR:  ALTER action INHERIT cannot be performed on relation "partitioned"
+DETAIL:  This operation is not supported for partitioned tables.
+ALTER TABLE partitioned NO INHERIT nonpartitioned; -- fail
+ERROR:  ALTER action NO INHERIT cannot be performed on relation "partitioned"
+DETAIL:  This operation is not supported for partitioned tables.
+ALTER TABLE nonpartitioned INHERIT partitioned; -- fail
 ERROR:  cannot inherit from partitioned table "partitioned"
+CREATE TABLE partitioned_p1 PARTITION OF partitioned FOR VALUES FROM (0, 0) TO (10, 100);
+ALTER TABLE partitioned_p1 INHERIT nonpartitioned; -- fail
+ERROR:  cannot change inheritance of a partition
+ALTER TABLE partitioned_p1 NO INHERIT nonpartitioned; -- fail
+ERROR:  cannot change inheritance of a partition
 -- cannot add NO INHERIT constraint to partitioned tables
 ALTER TABLE partitioned ADD CONSTRAINT chk_a CHECK (a > 0) NO INHERIT;
 ERROR:  cannot add NO INHERIT constraint to partitioned table "partitioned"
@@ -3870,7 +4384,8 @@ CREATE TABLE unparted (
 );
 CREATE TABLE fail_part (like unparted);
 ALTER TABLE unparted ATTACH PARTITION fail_part FOR VALUES IN ('a');
-ERROR:  table "unparted" is not partitioned
+ERROR:  ALTER action ATTACH PARTITION cannot be performed on relation "unparted"
+DETAIL:  This operation is not supported for tables.
 DROP TABLE unparted, fail_part;
 -- check that partition bound is compatible
 CREATE TABLE list_parted (
@@ -3987,6 +4502,14 @@ SELECT conislocal, coninhcount FROM pg_constraint WHERE conrelid = 'part_1'::reg
  f          |           1
 (1 row)
 
+-- check that NOT NULL NO INHERIT cannot be merged to a normal NOT NULL
+CREATE TABLE part_fail (a int NOT NULL NO INHERIT,
+	b char(2) COLLATE "C",
+	CONSTRAINT check_a CHECK (a > 0)
+);
+ALTER TABLE list_parted ATTACH PARTITION part_fail FOR VALUES IN (2);
+ERROR:  constraint "part_fail_a_not_null" conflicts with non-inherited constraint on child table "part_fail"
+DROP TABLE part_fail;
 -- check that the new partition won't overlap with an existing partition
 CREATE TABLE fail_part (LIKE part_1 INCLUDING CONSTRAINTS);
 ALTER TABLE list_parted ATTACH PARTITION fail_part FOR VALUES IN (1);
@@ -4185,7 +4708,7 @@ CREATE TABLE quuux2 PARTITION OF quuux FOR VALUES IN (2);
 DROP TABLE quuux;
 -- check validation when attaching hash partitions
 -- Use hand-rolled hash functions and operator class to get predictable result
--- on different machines. part_test_int4_ops is defined in insert.sql.
+-- on different machines. part_test_int4_ops is defined in test_setup.sql.
 -- check that the new partition won't overlap with an existing partition
 CREATE TABLE hash_parted (
 	a int,
@@ -4240,7 +4763,14 @@ DROP TABLE fail_part;
 -- check that the table is partitioned at all
 CREATE TABLE regular_table (a int);
 ALTER TABLE regular_table DETACH PARTITION any_name;
-ERROR:  table "regular_table" is not partitioned
+ERROR:  ALTER action DETACH PARTITION cannot be performed on relation "regular_table"
+DETAIL:  This operation is not supported for tables.
+ALTER TABLE regular_table DETACH PARTITION any_name CONCURRENTLY;
+ERROR:  ALTER action DETACH PARTITION cannot be performed on relation "regular_table"
+DETAIL:  This operation is not supported for tables.
+ALTER TABLE regular_table DETACH PARTITION any_name FINALIZE;
+ERROR:  ALTER action DETACH PARTITION ... FINALIZE cannot be performed on relation "regular_table"
+DETAIL:  This operation is not supported for tables.
 DROP TABLE regular_table;
 -- check that the partition being detached exists at all
 ALTER TABLE list_parted2 DETACH PARTITION part_4;
@@ -4314,27 +4844,15 @@ ALTER TABLE range_parted2 DETACH PARTITION part_rp CONCURRENTLY;
 Partition key: RANGE (a)
 Number of partitions: 0
 
--- constraint should be created
-\d part_rp
-              Table "public.part_rp"
- Column |  Type   | Collation | Nullable | Default 
---------+---------+-----------+----------+---------
- a      | integer |           |          | 
-Check constraints:
-    "part_rp_a_check" CHECK (a IS NOT NULL AND a >= 0 AND a < 100)
-
-CREATE TABLE part_rp100 PARTITION OF range_parted2 (CHECK (a>=123 AND a<133 AND a IS NOT NULL)) FOR VALUES FROM (100) to (200);
-ALTER TABLE range_parted2 DETACH PARTITION part_rp100 CONCURRENTLY;
--- redundant constraint should not be created
-\d part_rp100
-             Table "public.part_rp100"
- Column |  Type   | Collation | Nullable | Default 
---------+---------+-----------+----------+---------
- a      | integer |           |          | 
-Check constraints:
-    "part_rp100_a_check" CHECK (a >= 123 AND a < 133 AND a IS NOT NULL)
-
 DROP TABLE range_parted2;
+-- Test that hash partitions continue to work after they're concurrently
+-- detached (bugs #18371, #19070)
+CREATE TABLE hash_parted2 (a int) PARTITION BY HASH(a);
+CREATE TABLE part_hp PARTITION OF hash_parted2 FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+ALTER TABLE hash_parted2 DETACH PARTITION part_hp CONCURRENTLY;
+DROP TABLE hash_parted2;
+INSERT INTO part_hp VALUES (1);
+DROP TABLE part_hp;
 -- Check ALTER TABLE commands for partitioned tables and partitions
 -- cannot add/drop column to/from *only* the parent
 ALTER TABLE ONLY list_parted2 ADD COLUMN c int;
@@ -4352,28 +4870,38 @@ ALTER TABLE part_2 RENAME COLUMN b to c;
 ERROR:  cannot rename inherited column "b"
 ALTER TABLE part_2 ALTER COLUMN b TYPE text;
 ERROR:  cannot alter inherited column "b"
--- cannot add/drop NOT NULL or check constraints to *only* the parent, when
+LINE 1: ALTER TABLE part_2 ALTER COLUMN b TYPE text;
+                                        ^
+-- cannot add NOT NULL or check constraints to *only* the parent, when
 -- partitions exist
 ALTER TABLE ONLY list_parted2 ALTER b SET NOT NULL;
 ERROR:  constraint must be added to child tables too
-DETAIL:  Column "b" of relation "part_2" is not already NOT NULL.
 HINT:  Do not specify the ONLY keyword.
 ALTER TABLE ONLY list_parted2 ADD CONSTRAINT check_b CHECK (b <> 'zz');
 ERROR:  constraint must be added to child tables too
+-- dropping them is ok though
 ALTER TABLE list_parted2 ALTER b SET NOT NULL;
 ALTER TABLE ONLY list_parted2 ALTER b DROP NOT NULL;
-ERROR:  cannot remove constraint from only the partitioned table when partitions exist
-HINT:  Do not specify the ONLY keyword.
 ALTER TABLE list_parted2 ADD CONSTRAINT check_b CHECK (b <> 'zz');
 ALTER TABLE ONLY list_parted2 DROP CONSTRAINT check_b;
-ERROR:  cannot remove constraint from only the partitioned table when partitions exist
-HINT:  Do not specify the ONLY keyword.
+-- ... and the partitions should still have both
+\d+ part_2
+                                     Table "public.part_2"
+ Column |     Type     | Collation | Nullable | Default | Storage  | Stats target | Description 
+--------+--------------+-----------+----------+---------+----------+--------------+-------------
+ a      | integer      |           |          |         | plain    |              | 
+ b      | character(1) |           | not null |         | extended |              | 
+Partition of: list_parted2 FOR VALUES IN (2)
+Partition constraint: ((a IS NOT NULL) AND (a = 2))
+Check constraints:
+    "check_b" CHECK (b <> 'zz'::bpchar)
+Not-null constraints:
+    "list_parted2_b_not_null" NOT NULL "b"
+
 -- It's alright though, if no partitions are yet created
 CREATE TABLE parted_no_parts (a int) PARTITION BY LIST (a);
 ALTER TABLE ONLY parted_no_parts ALTER a SET NOT NULL;
 ALTER TABLE ONLY parted_no_parts ADD CONSTRAINT check_a CHECK (a > 0);
-ALTER TABLE ONLY parted_no_parts ALTER a DROP NOT NULL;
-ALTER TABLE ONLY parted_no_parts DROP CONSTRAINT check_a;
 DROP TABLE parted_no_parts;
 -- cannot drop inherited NOT NULL or check constraints from partition
 ALTER TABLE list_parted2 ALTER b SET NOT NULL, ADD CONSTRAINT check_a2 CHECK (a > 0);
@@ -4381,6 +4909,12 @@ ALTER TABLE part_2 ALTER b DROP NOT NULL;
 ERROR:  column "b" is marked NOT NULL in parent table
 ALTER TABLE part_2 DROP CONSTRAINT check_a2;
 ERROR:  cannot drop inherited constraint "check_a2" of relation "part_2"
+-- can't drop NOT NULL from under an invalid PK
+CREATE TABLE list_parted3 (a int NOT NULL) PARTITION BY LIST (a);
+CREATE TABLE list_parted3_1 PARTITION OF list_parted3 FOR VALUES IN (1);
+ALTER TABLE ONLY list_parted3 ADD PRIMARY KEY (a);
+ALTER TABLE ONLY list_parted3 DROP CONSTRAINT list_parted3_a_not_null;
+ERROR:  column "a" is in a primary key
 -- Doesn't make sense to add NO INHERIT constraints on partitioned tables
 ALTER TABLE list_parted2 add constraint check_b2 check (b <> 'zz') NO INHERIT;
 ERROR:  cannot add NO INHERIT constraint to partitioned table "list_parted2"
@@ -4399,6 +4933,8 @@ ALTER TABLE list_parted2 DROP COLUMN b;
 ERROR:  cannot drop column "b" because it is part of the partition key of relation "part_5"
 ALTER TABLE list_parted2 ALTER COLUMN b TYPE text;
 ERROR:  cannot alter column "b" because it is part of the partition key of relation "part_5"
+LINE 1: ALTER TABLE list_parted2 ALTER COLUMN b TYPE text;
+                                              ^
 -- dropping non-partition key columns should be allowed on the parent table.
 ALTER TABLE list_parted DROP COLUMN b;
 SELECT * FROM list_parted;
@@ -4407,7 +4943,7 @@ SELECT * FROM list_parted;
 (0 rows)
 
 -- cleanup
-DROP TABLE list_parted, list_parted2, range_parted;
+DROP TABLE list_parted, list_parted2, range_parted, list_parted3;
 DROP TABLE fail_def_part;
 DROP TABLE hash_parted;
 -- more tests for certain multi-level partitioning scenarios
@@ -4656,7 +5192,7 @@ alter table alter1.t1 set schema alter2;
  Column |  Type   | Collation | Nullable | Default | Storage | Stats target | Description 
 --------+---------+-----------+----------+---------+---------+--------------+-------------
  a      | integer |           |          |         | plain   |              | 
-Publications:
+Included in publications:
     "pub1"
 
 drop publication pub1;

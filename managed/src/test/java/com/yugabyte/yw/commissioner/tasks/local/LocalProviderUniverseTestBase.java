@@ -1586,7 +1586,7 @@ public abstract class LocalProviderUniverseTestBase extends CommissionerBaseTest
   }
 
   public static String getAllErrorsStr(TaskInfo taskInfo) {
-    StringBuilder sb = new StringBuilder(taskInfo.getErrorMessage());
+    StringBuilder sb = new StringBuilder(StringUtils.defaultString(taskInfo.getErrorMessage()));
     for (TaskInfo subTask : taskInfo.getSubTasks()) {
       if (!StringUtils.isEmpty(subTask.getErrorMessage())) {
         sb.append("\n").append(subTask.getErrorMessage());

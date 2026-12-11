@@ -20,6 +20,19 @@ public class PauseXClusterUniverses extends XClusterConfigTaskBase {
   }
 
   @Override
+  protected void createPrecheckTasks(Universe universe) {
+    super.createPrecheckTasks(universe);
+    XClusterConfig xClusterConfig = getXClusterConfigFromTaskParams();
+    // The source is frozen before the target's prechecks run, so check both while locking the
+    // source.
+    if (isFirstTry() && universe.getUniverseUUID().equals(xClusterConfig.getSourceUniverseUUID())) {
+      checkNodeInstancesExistForPause(universe);
+      checkNodeInstancesExistForPause(
+          Universe.getOrBadRequest(xClusterConfig.getTargetUniverseUUID()));
+    }
+  }
+
+  @Override
   public void run() {
     log.info("Running {}", getName());
 

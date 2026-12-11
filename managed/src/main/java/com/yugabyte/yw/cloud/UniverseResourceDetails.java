@@ -25,6 +25,7 @@ import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.common.AWSUtil;
 import com.yugabyte.yw.common.AZUtil;
 import com.yugabyte.yw.common.GCPUtil;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
@@ -434,6 +435,7 @@ public class UniverseResourceDetails {
       }
     }
     Collection<NodeDetails> providerNodes = new ArrayList<>();
+    boolean isK8s = Util.isKubernetesBasedUniverse(params);
     Map<UUID, UUID> providerUUIDByAZ = new HashMap<>();
     for (NodeDetails node : nodes) {
       Cluster cluster = params.getClusterByUuid(node.placementUuid);
@@ -464,16 +466,20 @@ public class UniverseResourceDetails {
         if (node.cloudInfo != null && node.cloudInfo.az != null) {
           details.addAz(node.cloudInfo.az);
           // If we have resource spec use that.
-          if (userIntent.tserverK8SNodeResourceSpec != null) {
+          UserIntent.K8SNodeResourceSpec tserverK8SNodeResourceSpec =
+              isK8s ? userIntent.getTserverK8SNodeResourceSpec(provider.getUuid()) : null;
+          if (tserverK8SNodeResourceSpec != null) {
             if (node.isTserver) {
-              details.addMemSizeGB(userIntent.tserverK8SNodeResourceSpec.memoryGib);
-              details.addNumCores(userIntent.tserverK8SNodeResourceSpec.cpuCoreCount);
+              details.addMemSizeGB(tserverK8SNodeResourceSpec.memoryGib);
+              details.addNumCores(tserverK8SNodeResourceSpec.cpuCoreCount);
             }
             // Check for master and add its resources too
-            if (userIntent.masterK8SNodeResourceSpec != null) {
+            UserIntent.K8SNodeResourceSpec masterK8SNodeResourceSpec =
+                userIntent.getMasterK8SNodeResourceSpec(provider.getUuid());
+            if (masterK8SNodeResourceSpec != null) {
               if (node.isMaster) {
-                details.addMemSizeGB(userIntent.masterK8SNodeResourceSpec.memoryGib);
-                details.addNumCores(userIntent.masterK8SNodeResourceSpec.cpuCoreCount);
+                details.addMemSizeGB(masterK8SNodeResourceSpec.memoryGib);
+                details.addNumCores(masterK8SNodeResourceSpec.cpuCoreCount);
               }
             }
           } else {

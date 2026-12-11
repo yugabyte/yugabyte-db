@@ -639,6 +639,36 @@ Status ObjectLockLoader::Visit(const std::string& host_uuid, const SysObjectLock
   VLOG(1) << "Metadata for type " << info->ToString() << ": " << pb.ShortDebugString();
   return Status::OK();
 }
+
+Status CdcsdkPublicationDdlStateLoader::Visit(
+    const std::string& id, const SysCdcsdkPublicationDdlStateEntryPB& pb) {
+  const auto transaction = VERIFY_RESULT(TransactionMetadata::FromPB(pb.transaction()));
+  auto info = std::make_shared<CdcsdkPublicationDdlStateInfo>(
+      CdcsdkPublicationId(id), transaction.transaction_id, catalog_manager_->GetTasksTracker());
+  info->Load(pb);
+
+  // The verification task of the leader that served the RPC died with it, so restart it for any
+  // record whose transaction has no outcome here yet.
+  if (pb.state() == SysCdcsdkPublicationDdlStateEntryPB::IN_PROGRESS) {
+    info->SetRpcLost();
+  }
+  if (pb.state() == SysCdcsdkPublicationDdlStateEntryPB::IN_PROGRESS ||
+      pb.state() == SysCdcsdkPublicationDdlStateEntryPB::AWAITING_COMMIT) {
+    state_->AddPostLoadTask(
+        std::bind(
+            &CatalogManager::ScheduleVerifyPublicationDdl, catalog_manager_, info, state_->epoch),
+        "Verify publication DDL " + id);
+  }
+  {
+    std::lock_guard lock(catalog_manager_->ddl_txn_verifier_mutex_);
+    catalog_manager_->cdcsdk_publication_ddl_state_map_[info->publication_id()] = info;
+  }
+
+  LOG(INFO) << "Loaded publication DDL record " << id << ": "
+            << info->LockForRead()->pb.ShortDebugString();
+  return Status::OK();
+}
+
 ////////////////////////////////////////////////////////////
 // Config Loader
 ////////////////////////////////////////////////////////////
