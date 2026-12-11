@@ -1050,7 +1050,6 @@ public class UniverseApiControllerTest extends UniverseTestBase {
             .provider(secondProvider.getUuid())
             .imageBundleUuid(imageBundle.getUuid())
             .accessKeyCode(ApiUtils.DEFAULT_ACCESS_KEY_CODE)
-            .networkingSpec(primaryProviderSpec.getNetworkingSpec())
             .instanceTags(Map.of("itag1", "ival1"))
             .nodesSpecs(
                 new ProviderRootNodesSpec()

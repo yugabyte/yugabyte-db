@@ -1279,8 +1279,6 @@ public class Util {
     if (userIntent.instanceTags != null) {
       spec.setInstanceTags(new HashMap<>(userIntent.instanceTags));
     }
-    spec.setEnableLoadBalancer(userIntent.enableLB);
-    spec.setExposingServiceState(userIntent.enableExposingService);
     spec.setHelmOverrides(userIntent.universeOverrides);
     if (userIntent.azOverrides != null) {
       spec.setAzHelmOverrides(new HashMap<>(userIntent.azOverrides));
@@ -1403,8 +1401,6 @@ public class Util {
     userIntent.instanceTags =
         spec.getInstanceTags() == null ? new HashMap<>() : new HashMap<>(spec.getInstanceTags());
     userIntent.awsArnString = spec.getAwsInstanceProfile();
-    userIntent.enableLB = spec.isEnableLoadBalancer();
-    userIntent.enableExposingService = spec.getExposingServiceState();
     userIntent.universeOverrides = spec.getHelmOverrides();
 
     userIntent.azOverrides =
