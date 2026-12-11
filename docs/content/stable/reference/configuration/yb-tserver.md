@@ -1530,16 +1530,16 @@ To instead populate the before-image with the actual intra-transactional value, 
 ##### --cdc_enable_intra_transactional_before_image
 
 {{% tags/wrap %}}
-{{<tags/feature/ea idea="2470">}}
+{{<tags/feature/ga idea="2470">}}
 {{<tags/feature/restart-needed>}}
-Default: `false`
+Default: `true`
 {{% /tags/wrap %}}
 
-Available in v2024.2.9.1 and later, and v2025.2.4.0 and later.
+Available in v2024.2.9.1 and later, and v2025.2.4.0 and later. Enabled by default in v2026.2.0 and later.
 
 Controls how the before-image of a change record is computed when the same row is modified more than once in a single transaction.
 
-By default, the before-image reflects only the row's last *committed* state, that is, its value before the transaction began. Any changes made earlier in the same transaction are ignored. When this flag is true, CDC instead uses the row's effective value at the point just before each operation, including uncommitted changes made earlier in the same transaction. As a result, the before-image of the second and subsequent operations on a row reflects the change that immediately preceded it.
+When this flag is false, the before-image reflects only the row's last *committed* state, that is, its value before the transaction began. Any changes made earlier in the same transaction are ignored. When this flag is true (the default), CDC instead uses the row's effective value at the point just before each operation, including uncommitted changes made earlier in the same transaction. As a result, the before-image of the second and subsequent operations on a row reflects the change that immediately preceded it.
 
 For example:
 
@@ -2761,7 +2761,7 @@ Set these flags on both YB-Master and YB-TServer.
 ##### --enable_qos
 
 {{% tags/wrap %}}
-{{<tags/feature/ea>}}
+{{<tags/feature/ga idea="2436">}}
 {{<tags/feature/restart-needed>}}
 {{<tags/feature/t-server>}}
 Default: `false`
@@ -2772,7 +2772,7 @@ Enables per-database CPU limits and the maximum database count cap. When `false`
 ##### --qos_max_db_cpu_percent
 
 {{% tags/wrap %}}
-{{<tags/feature/ea>}}
+{{<tags/feature/ga idea="2436">}}
 {{<tags/feature/t-server>}}
 Default: `100.0`
 {{% /tags/wrap %}}
@@ -2782,7 +2782,7 @@ The maximum percentage (0.0–100.0) of the node's non-system-reserved CPU that 
 ##### --qos_evaluation_window_us
 
 {{% tags/wrap %}}
-{{<tags/feature/ea>}}
+{{<tags/feature/ga idea="2436">}}
 {{<tags/feature/t-server>}}
 Default: `100000`
 {{% /tags/wrap %}}
@@ -2792,7 +2792,7 @@ Advanced flag that maps directly to the Linux `cfs_period_us` parameter: the per
 ##### --qos_system_high_cpu_reserved_percent
 
 {{% tags/wrap %}}
-{{<tags/feature/ea>}}
+{{<tags/feature/ga idea="2436">}}
 {{<tags/feature/t-server>}}
 Default: `0`
 {{% /tags/wrap %}}

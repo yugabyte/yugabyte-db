@@ -27,6 +27,7 @@ Unless otherwise noted, operating systems are supported by all supported version
 | Red Hat Enterprise Linux 8 CIS Hardened | {{<icon/yes>}} |      | |
 | Red Hat Enterprise Linux&nbsp;9.3 and later | {{<icon/yes>}} |  | |
 | Red Hat Enterprise Linux&nbsp;9 CIS Hardened | {{<icon/yes>}} |  |  |
+| Red Hat Enterprise Linux 10 | {{<icon/yes>}} |  | v2026.2 and later. To back up to NFS, install the `nfs-utils` package; the official RHEL 10 images don't include it. |
 | Rocky Linux 8    | {{<icon/yes>}} |                | |
 | Rocky Linux 9    | {{<icon/yes>}} |                | Supported in v2025.2 and later  {{<tags/feature/ea idea="1956">}} |
 | SUSE&nbsp;Linux&nbsp;Enterprise&nbsp;Server&nbsp;15&nbsp;SP5 | {{<icon/yes>}} |     | {{<tags/feature/ea>}} |

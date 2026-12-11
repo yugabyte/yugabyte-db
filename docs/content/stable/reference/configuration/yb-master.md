@@ -2162,7 +2162,7 @@ For information on other Resource Governance configuration flags, see the [YB-TS
 ##### --enable_qos
 
 {{% tags/wrap %}}
-{{<tags/feature/ea>}}
+{{<tags/feature/ga idea="2436">}}
 {{<tags/feature/restart-needed>}}
 {{<tags/feature/t-server>}}
 Default: `false`
@@ -2173,7 +2173,7 @@ Enables per-database CPU limits and the maximum database count cap. When `false`
 ##### --qos_max_db_count
 
 {{% tags/wrap %}}
-{{<tags/feature/ea>}}
+{{<tags/feature/ga idea="2436">}}
 Default: `0`
 {{% /tags/wrap %}}
 

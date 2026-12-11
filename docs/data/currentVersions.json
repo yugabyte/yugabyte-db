@@ -2,8 +2,20 @@
   "dbVersions":
   [
     {
-      "series": "v2026.1",
+      "series": "v2026.2",
       "alias": "stable",
+      "display": "v2026.2 (LTS)",
+      "version": "2026.2.0.0",
+      "versionShort": "2026.2.0",
+      "appVersion": "2026.2.0.0-b65",
+      "isStable": true,
+      "isLTS": true,
+      "initialRelease": "2026-12-17",
+      "endOfMaintenance": "2028-12-17",
+      "endOfLife": "2029-06-17"
+    },
+    {
+      "series": "v2026.1",
       "display": "v2026.1 (STS)",
       "version": "2026.1.3.2",
       "versionShort": "2026.1.3",

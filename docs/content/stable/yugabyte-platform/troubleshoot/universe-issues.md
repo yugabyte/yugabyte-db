@@ -109,7 +109,7 @@ The focus is to ensure that support bundle generation is successful in most case
 
 ### Perf Advisor Collector
 
-{{<tags/feature/ea idea="1428">}} The Perf Advisor (PA) collector collects performance monitoring data locally on the YugabyteDB Anywhere host. Use it to generate support bundles that include [Perf Advisor metrics](#perf-advisor-metrics), which you can share with {{% support-platform %}} for anomaly detection and cluster load analysis.
+{{<tags/feature/ga idea="2563">}} The Perf Advisor (PA) collector collects performance monitoring data locally on the YugabyteDB Anywhere host. Use it to generate support bundles that include [Perf Advisor metrics](#perf-advisor-metrics), which you can share with {{% support-platform %}} for anomaly detection and cluster load analysis.
 
 {{< note title="Automatic PA collector registration" >}}
 Starting in YugabyteDB Anywhere v2026.1.2.0, the [YBA installer](../../install-yugabyte-platform/install-software/installer/) automatically registers a Perf Advisor collector service during installation. On Kubernetes, [installing](../../install-yugabyte-platform/install-software/kubernetes/) or [upgrading](../../upgrade/upgrade-yp-kubernetes/) YugabyteDB Anywhere with Helm to v2026.1.2.0 or later automatically deploys the collector as a separate pod that requires 0.1 CPU and 512Mi of RAM. The collector is registered by default, but you must enable it for each universe before it begins collecting metadata.
@@ -306,7 +306,7 @@ You can also create "Custom Queries" by providing PromQL expressions; their resu
 
 #### Perf Advisor metrics
 
-{{<tags/feature/ea idea="1428">}} Performance monitoring metrics collected from the [Perf Advisor (PA) collector](#perf-advisor-collector) registered with YugabyteDB Anywhere. This component is available only when Performance Monitoring is enabled for the universe. If the collector is not enabled, **Perf Advisor metrics** does not appear in the support bundle component list.
+{{<tags/feature/ga idea="2563">}} Performance monitoring metrics collected from the [Perf Advisor (PA) collector](#perf-advisor-collector) registered with YugabyteDB Anywhere. This component is available only when Performance Monitoring is enabled for the universe. If the collector is not enabled, **Perf Advisor metrics** does not appear in the support bundle component list.
 
 When selected, YugabyteDB Anywhere requests a Perf Advisor support bundle dump for the specified date range and includes the results in the archive under `support_bundle/YBA/pa/`. Share this data with {{% support-platform %}} to help analyze anomalies and cluster load patterns.
 

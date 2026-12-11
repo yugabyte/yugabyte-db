@@ -25,7 +25,7 @@ You upgrade a universe in the following phases:
 <!-- (Roll back is available for universes being upgraded from YugabyteDB version 2.20.3 and later.) -->
 - Finalize - Depending on the changes included in the upgrade, you may need to finalize the upgrade to make the upgrade permanent. The system will tell you if this step is necessary. After finalizing, you can no longer roll back.
 
-{{<tags/feature/ea idea="486">}}Optionally, you can perform a [canary upgrade](#canary-upgrade). A canary upgrade is a standard rolling upgrade with optional pauses so you can monitor the cluster and choose to resume or roll back before continuing.
+{{<tags/feature/ga idea="486">}}Optionally, you can perform a [canary upgrade](#canary-upgrade). A canary upgrade is a standard rolling upgrade with optional pauses so you can monitor the cluster and choose to resume or roll back before continuing.
 
 For more information on upgrading universes, refer to [Upgrade FAQ](/stable/faq/operations-faq/#upgrade).
 
@@ -160,11 +160,11 @@ To finalize an upgrade, do the following:
 
 ## Canary upgrade
 
-{{<tags/feature/ea idea="486">}}A canary upgrade is a standard rolling upgrade with optional pauses so you can monitor the cluster and choose to resume or roll back before continuing.
+{{<tags/feature/ga idea="486">}}A canary upgrade is a standard rolling upgrade with optional pauses so you can monitor the cluster and choose to resume or roll back before continuing.
 
 Canary upgrade is not supported on Kubernetes-based universes.
 
-While in Early Access, canary upgrade is not available by default. To make it available, set the **Enable Canary Upgrade** Universe Runtime Configuration option (config key `yb.upgrade.enable_canary_upgrade`) to true. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/).
+Canary upgrade is available by default in v2026.2 and later. To turn it off for a universe, set the **Enable Canary Upgrade** Universe Runtime Configuration option (config key `yb.upgrade.enable_canary_upgrade`) to false. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/).
 
 You perform a canary upgrade on a live universe deployment as follows:
 
