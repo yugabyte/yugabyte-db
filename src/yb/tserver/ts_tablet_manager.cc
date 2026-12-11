@@ -2592,6 +2592,10 @@ void TSTabletManager::OpenTablet(
 
   tablet->TriggerPostSplitCompactionIfNeeded();
 
+  // A restore or a clone leaves files behind a hybrid time filter. The trigger guards its own read
+  // of the storages.
+  tablet->TriggerHybridTimeFilterCompactionIfNeeded();
+
   if (tablet->ShouldDisableLbMove()) {
     std::lock_guard lock(mutex_);
     tablets_blocked_from_lb_.insert(tablet->tablet_id());
