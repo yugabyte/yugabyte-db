@@ -247,6 +247,9 @@ class CatalogManagerIf : public tserver::TabletPeerLookupIf {
 
   virtual LeaderEpoch GetLeaderEpochInternal() const = 0;
 
+  // Returns OK if epoch is the current leader epoch and this master is the ready leader.
+  virtual Status IsEpochValid(const LeaderEpoch& epoch) const = 0;
+
   virtual Result<TabletInfoPtr> GetTabletInfo(TabletIdView tablet_id) const = 0;
 
   virtual bool AreTablesDeletingOrHiding() = 0;
