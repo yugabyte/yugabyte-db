@@ -103,11 +103,13 @@ class YsqlMajorUpgradeTestBase : public UpgradeTestBase,
 
 };
 
-// Runs every test of the fixture once from each PG15 source build.
+// Runs every test of the fixture once from the newest release of each PG15 series.
 #define INSTANTIATE_YSQL_MAJOR_UPGRADE_TEST_SUITE(fixture) \
   INSTANTIATE_TEST_SUITE_P( \
-      UpgradeFrom_2025_2_9_0, fixture, ::testing::Values(kBuild_2025_2_9_0)); \
+      UpgradeFrom_Latest_2025_2, fixture, ::testing::Values(kBuild_Latest_2025_2)); \
   INSTANTIATE_TEST_SUITE_P( \
-      UpgradeFrom_2026_1_4_0, fixture, ::testing::Values(kBuild_2026_1_4_0))
+      UpgradeFrom_Latest_2026_1, fixture, ::testing::Values(kBuild_Latest_2026_1)); \
+  INSTANTIATE_TEST_SUITE_P( \
+      UpgradeFrom_Latest_2026_2, fixture, ::testing::Values(kBuild_Latest_2026_2))
 
 }  // namespace yb

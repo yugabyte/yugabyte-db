@@ -17,9 +17,17 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
+#include <map>
+#include <optional>
+#include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
+#include <boost/algorithm/string/replace.hpp>
 #include <boost/algorithm/string/trim.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/xml_parser.hpp>
@@ -32,10 +40,13 @@
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/debug.h"
 #include "yb/util/env_util.h"
+#include "yb/util/faststring.h"
 #include "yb/util/scope_exit.h"
 #include "yb/common/version_info.h"
 #include "yb/util/status_format.h"
 #include "yb/util/stol_utils.h"
+#include "yb/util/string_util.h"
+#include "yb/util/subprocess.h"
 #include "yb/yql/pgwrapper/libpq_utils.h"
 
 #include "yb/server/server_base.pb.h"
@@ -329,15 +340,331 @@ Status ValidateYsqlMigrationCompatibility(const std::string& old_version_base_pa
   return Status::OK();
 }
 
+constexpr std::string_view kLatestPrefix = "latest:";
+const std::string kGitHubRepo = "https://github.com/yugabyte/yugabyte-db.git";
+
+using ReleaseVersion = std::array<int64_t, 4>;
+
+Result<ReleaseVersion> ParseReleaseVersion(const std::string& version) {
+  const auto parts = StringSplit(version, '.');
+  SCHECK_EQ(parts.size(), 4U, InvalidArgument, Format("Not a 4-part version: $0", version));
+  ReleaseVersion result;
+  for (size_t i = 0; i < result.size(); ++i) {
+    result[i] = VERIFY_RESULT(CheckedStoll(parts[i]));
+  }
+  return result;
+}
+
+}  // namespace
+
+Result<std::vector<ReleaseBuild>> ParseReleases(
+    const std::string& series, const std::string& ls_remote) {
+  constexpr std::string_view kTagRef = "refs/tags/";
+  std::unordered_map<std::string, std::string> commit_of_tag;
+  for (const auto& line : StringSplit(ls_remote, '\n')) {
+    const auto tab = line.find('\t');
+    if (tab == std::string::npos || line.compare(tab + 1, kTagRef.size(), kTagRef) != 0) {
+      continue;
+    }
+    auto tag = line.substr(tab + 1 + kTagRef.size());
+    // An annotated tag is listed twice: as the tag object, and peeled (^{}) as its commit.
+    const bool peeled = tag.ends_with("^{}");
+    if (peeled) {
+      tag.resize(tag.size() - 3);
+    }
+    if (peeled || !commit_of_tag.contains(tag)) {
+      commit_of_tag[tag] = line.substr(0, tab);
+    }
+  }
+
+  static const boost::regex kReleaseTag(R"(v(\d+\.\d+\.\d+\.\d+))");
+  static const boost::regex kBuildTag(R"((\d+\.\d+\.\d+\.\d+)-b(\d+))");
+  // (version, commit) -> highest build number tagged on that commit.
+  std::map<std::pair<std::string, std::string>, int64_t> builds;
+  std::vector<std::pair<ReleaseVersion, std::string>> releases;
+  bool has_series_build = false;
+  for (const auto& [tag, commit] : commit_of_tag) {
+    boost::smatch match;
+    if (boost::regex_match(tag, match, kBuildTag)) {
+      auto& build = builds[{match[1].str(), commit}];
+      build = std::max(build, VERIFY_RESULT(CheckedStoll(match[2].str())));
+      has_series_build = has_series_build || match[1].str().starts_with(series + ".");
+    } else if (boost::regex_match(tag, match, kReleaseTag) &&
+               match[1].str().starts_with(series + ".")) {
+      releases.emplace_back(VERIFY_RESULT(ParseReleaseVersion(match[1].str())), match[1].str());
+    }
+  }
+  SCHECK(has_series_build, NotFound, Format("No $0 build tags in the GitHub tag list", series));
+  std::sort(releases.rbegin(), releases.rend());
+
+  std::vector<ReleaseBuild> result;
+  for (const auto& [_, version] : releases) {
+    const auto it = builds.find({version, commit_of_tag["v" + version]});
+    if (it == builds.end()) {
+      LOG(WARNING) << "Release v" << version << " has no build tag on its commit";
+      continue;
+    }
+    result.push_back({version, Format("b$0", it->second)});
+  }
+  return result;
+}
+
+namespace {
+
+// The suffix of this platform's release packages, or empty if there are none.
+std::string PackagePlatform() {
+#if defined(__APPLE__) && defined(__aarch64__)
+  return "darwin-arm64";
+#elif defined(__linux__) && defined(__x86_64__)
+  return "linux-x86_64";
+#elif defined(__linux__) && defined(__aarch64__)
+  return "el8-aarch64";
+#else
+  return "";
+#endif
+}
+
+BuildInfo ReleaseBuildInfo(const ReleaseBuild& release) {
+  const auto url = [&release](const char* platform) {
+    return Format(
+        "https://downloads.yugabyte.com/releases/$0/yugabyte-$0-$1-$2.tar.gz", release.version,
+        release.build_number, platform);
+  };
+  BuildInfo build_info;
+  build_info.version = release.version;
+  build_info.build_number = release.build_number;
+  build_info.linux_release_x86_url = url("linux-x86_64");
+  build_info.linux_release_aarch64_url = url("el8-aarch64");
+  build_info.darwin_release_arm64_url = url("darwin-arm64");
+  return build_info;
+}
+
+// Parses <version>-b<N>, for example 2025.2.9.1-b3.
+std::optional<ReleaseBuild> ParseReleaseBuild(const std::string& str) {
+  static const boost::regex kReleaseBuild(R"((\d+\.\d+\.\d+\.\d+)-(b\d+))");
+  boost::smatch match;
+  if (!boost::regex_match(str, match, kReleaseBuild)) {
+    return std::nullopt;
+  }
+  return ReleaseBuild{match[1].str(), match[2].str()};
+}
+
+std::string ReleaseToString(const std::optional<ReleaseBuild>& release) {
+  return release ? release->version + "-" + release->build_number : "none";
+}
+
+// The HTTP status of `url` after redirects. Fails if the server does not answer.
+Result<int> HttpStatus(const std::string& url) {
+  std::string code, error;
+  auto status = Subprocess::Call(
+      {"curl", "-sSIL", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "30", url}, &code,
+      &error);
+  if (!status.ok()) {
+    return status.CloneAndAppend(error);
+  }
+  return CheckedStoi(boost::trim_copy(code));
+}
+
+// Asks GitHub for the newest published release of `series` that this build can upgrade from and
+// whose package for this platform is on downloads.yugabyte.com. nullopt if there is none.
+Result<std::optional<ReleaseBuild>> LookUpLatestRelease(const std::string& series) {
+  constexpr int kAttempts = 3;
+  std::string ls_remote, error;
+  Status status;
+  for (int attempt = 1; attempt <= kAttempts; ++attempt) {
+    ls_remote.clear();
+    error.clear();
+    // Give up on a stalled transfer instead of hanging the test.
+    status = Subprocess::Call(
+        {"git", "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30", "ls-remote",
+         "--tags", kGitHubRepo, Format("refs/tags/v$0.*", series),
+         Format("refs/tags/$0.*", series)},
+        &ls_remote, &error);
+    if (status.ok()) {
+      break;
+    }
+    status = status.CloneAndAppend(error);
+    LOG(WARNING) << "Attempt " << attempt << " of " << kAttempts << " to list the " << series
+                 << " tags on GitHub failed: " << status;
+    if (attempt < kAttempts) {
+      SleepFor(2s);
+    }
+  }
+  RETURN_NOT_OK(status);
+
+  for (const auto& release : VERIFY_RESULT(ParseReleases(series, ls_remote))) {
+    if (!IsUpgradeSupported(release.version)) {
+      break;  // Every older release is older still.
+    }
+    const auto url = GetRelevantUrl(ReleaseBuildInfo(release));
+    // A server that does not answer fails the lookup, so that an outage is not cached as "this
+    // release has no package".
+    const auto http_status = VERIFY_RESULT(HttpStatus(url));
+    if (http_status == 200) {
+      return std::optional<ReleaseBuild>(release);
+    }
+    SCHECK(
+        http_status >= 400 && http_status < 500, IllegalState,
+        Format("$0 returned HTTP $1", url, http_status));
+    LOG(WARNING) << url << " returned HTTP " << http_status << ", trying the previous release";
+  }
+  return std::optional<ReleaseBuild>();
+}
+
+// The latest:<series> answer is cached per machine in a file in kDownloadDir that holds
+// "<last_success> <last_attempt> <release>": Unix times, and <version>-b<N> or "none".
+// - Within kRefreshInterval of the last successful lookup, tests use the cached release.
+// - After that, the next test to start sets last_attempt to now and asks GitHub. Tests that start
+//   within kRetryInterval of last_attempt use the cached release instead of asking too, whether
+//   that lookup is still running, failed, or its test crashed. Nothing is locked, so nothing is
+//   ever left locked.
+// - A failed lookup keeps the cached release. A machine with no successful lookup yet uses
+//   DefaultRelease().
+// So a machine asks GitHub about a series at most once per kRefreshInterval, or once per
+// kRetryInterval while the lookup fails, however many tests it runs.
+constexpr int64_t kRefreshIntervalSec = std::chrono::seconds(4h).count();
+constexpr int64_t kRetryIntervalSec = std::chrono::seconds(15min).count();
+
+struct LatestReleaseCache {
+  int64_t last_success = 0;
+  int64_t last_attempt = 0;
+  // nullopt: no published release of the series can upgrade to this build.
+  std::optional<ReleaseBuild> release;
+};
+
+// Used until a machine's first successful lookup, so it does not need to follow new releases.
+std::optional<ReleaseBuild> DefaultRelease(const std::string& series) {
+  if (series == "2025.2") {
+    return ReleaseBuild{"2025.2.9.1", "b3"};
+  }
+  return std::nullopt;
+}
+
+std::string LatestReleaseCachePath(const std::string& series) {
+  return JoinPathSegments(kDownloadDir, Format("latest-$0-$1.txt", series, PackagePlatform()));
+}
+
+Result<LatestReleaseCache> ReadLatestReleaseCache(Env* env, const std::string& path) {
+  faststring contents;
+  RETURN_NOT_OK(ReadFileToString(env, path, &contents));
+  const auto fields = StringSplit(boost::trim_copy(contents.ToString()), ' ');
+  SCHECK_EQ(
+      fields.size(), 3U, Corruption, Format("Unexpected contents: '$0'", contents.ToString()));
+  LatestReleaseCache cache;
+  cache.last_success = VERIFY_RESULT(CheckedStoll(fields[0]));
+  cache.last_attempt = VERIFY_RESULT(CheckedStoll(fields[1]));
+  if (fields[2] != "none") {
+    cache.release = ParseReleaseBuild(fields[2]);
+    SCHECK(cache.release, Corruption, Format("Unexpected release: '$0'", fields[2]));
+  }
+  return cache;
+}
+
+// Written to a temporary file and renamed into place, so that readers never see part of it.
+Status WriteLatestReleaseCache(Env* env, const std::string& path, const LatestReleaseCache& cache) {
+  RETURN_NOT_OK(CreateSharedDirIfMissing(env, kDownloadDir));
+  const auto tmp_path = Format("$0.tmp.$1", path, getpid());
+  RETURN_NOT_OK(WriteStringToFileSync(
+      env,
+      Format(
+          "$0 $1 $2\n", cache.last_success, cache.last_attempt, ReleaseToString(cache.release)),
+      tmp_path));
+  auto status = env->RenameFile(tmp_path, path);
+  if (!status.ok()) {
+    WARN_NOT_OK(env->DeleteFile(tmp_path), "Failed to delete " + tmp_path);
+  }
+  return status;
+}
+
+// Never fails: when GitHub cannot be asked, the cached or default release is used. A failure to
+// write the cache file costs only extra lookups, so it is only logged.
+std::optional<ReleaseBuild> GetLatestRelease(const std::string& series) {
+  auto env = Env::Default();
+  const auto path = LatestReleaseCachePath(series);
+  LatestReleaseCache cache;
+  cache.release = DefaultRelease(series);
+  if (env->FileExists(path)) {
+    auto cached = ReadLatestReleaseCache(env, path);
+    if (cached.ok()) {
+      cache = std::move(*cached);
+    } else {
+      LOG(WARNING) << "Ignoring " << path << ": " << cached.status();
+    }
+  }
+
+  const auto now = static_cast<int64_t>(WallTime_Now());
+  if (now - cache.last_success < kRefreshIntervalSec) {
+    LOG(INFO) << "latest:" << series << " is " << ReleaseToString(cache.release)
+              << ", looked up " << now - cache.last_success << "s ago (" << path << ")";
+    return cache.release;
+  }
+  if (now - cache.last_attempt < kRetryIntervalSec) {
+    LOG(WARNING) << "Using " << ReleaseToString(cache.release) << " for latest:" << series
+                 << ": the lookup started " << now - cache.last_attempt
+                 << "s ago has not succeeded (" << path << ")";
+    return cache.release;
+  }
+
+  cache.last_attempt = now;
+  WARN_NOT_OK(WriteLatestReleaseCache(env, path, cache), "Failed to write " + path);
+  auto latest = LookUpLatestRelease(series);
+  if (!latest.ok()) {
+    LOG(WARNING) << "Using " << ReleaseToString(cache.release) << " for latest:" << series
+                 << ": looking up the newest release failed: " << latest.status();
+    return cache.release;
+  }
+  cache.last_success = now;
+  cache.release = std::move(*latest);
+  WARN_NOT_OK(WriteLatestReleaseCache(env, path, cache), "Failed to write " + path);
+  LOG(INFO) << "latest:" << series << " resolved to " << ReleaseToString(cache.release);
+  return cache.release;
+}
+
+// YB_UPGRADE_TEST_SOURCE_2025_2=2025.2.9.1-b3 makes latest:2025.2 use that release, to rerun a
+// failure from the release it hit after a newer one ships. run_tests_on_spark.py passes every YB_*
+// variable on to the test workers, so this also works for a CI rerun.
+Result<std::optional<ReleaseBuild>> GetSourceOverride(const std::string& series) {
+  const auto name = "YB_UPGRADE_TEST_SOURCE_" + boost::replace_all_copy(series, ".", "_");
+  const char* value = getenv(name.c_str());
+  if (!value) {
+    return std::optional<ReleaseBuild>();
+  }
+  auto release = ParseReleaseBuild(value);
+  SCHECK(release, InvalidArgument, Format("$0=$1: expected <version>-b<number>", name, value));
+  return release;
+}
+
+// A fixed version is looked up in builds.xml. latest:<series> is the release that
+// YB_UPGRADE_TEST_SOURCE_<series> names, else GetLatestRelease(). nullopt: no published release of
+// the series can upgrade to this build.
+Result<std::optional<BuildInfo>> ResolveSourceBuild(const std::string& from_version) {
+  if (!from_version.starts_with(kLatestPrefix)) {
+    return std::optional<BuildInfo>(VERIFY_RESULT(GetBuildInfoForVersion(from_version)));
+  }
+  if (PackagePlatform().empty()) {
+    // No URLs, so SetUp skips the test for this platform.
+    BuildInfo info;
+    info.version = from_version;
+    return std::optional<BuildInfo>(std::move(info));
+  }
+  const auto series = from_version.substr(kLatestPrefix.size());
+  auto release = VERIFY_RESULT(GetSourceOverride(series));
+  if (release) {
+    LOG(INFO) << from_version << " set by the environment to " << ReleaseToString(release);
+  } else {
+    release = GetLatestRelease(series);
+  }
+  if (!release) {
+    return std::optional<BuildInfo>();
+  }
+  return std::optional<BuildInfo>(ReleaseBuildInfo(*release));
+}
+
 }  // namespace
 
 const MonoDelta UpgradeTestBase::kNoDelayBetweenNodes = 0s;
 
-UpgradeTestBase::UpgradeTestBase(const std::string& from_version)
-    : old_version_info_(CHECK_RESULT(GetBuildInfoForVersion(from_version))) {
-  LOG(INFO) << "Old version: " << old_version_info_.version << ": "
-            << GetRelevantUrl(old_version_info_);
-}
+UpgradeTestBase::UpgradeTestBase(const std::string& from_version) : from_version_(from_version) {}
 
 void UpgradeTestBase::SetUp() {
   if (IsSanitizer()) {
@@ -351,6 +678,16 @@ void UpgradeTestBase::SetUp() {
     GTEST_SKIP() << "Upgrade testing not supported on mac spark machines";
   }
 #endif
+
+  // After the skips above, so that the builds they skip never look up a latest:<series> source.
+  auto source = ASSERT_RESULT(ResolveSourceBuild(from_version_));
+  if (!source) {
+    GTEST_SKIP() << "No published " << from_version_.substr(kLatestPrefix.size())
+                 << " release on downloads.yugabyte.com can upgrade to this build";
+  }
+  old_version_info_ = std::move(*source);
+  LOG(INFO) << "Old version: " << old_version_info_.version << ": "
+            << GetRelevantUrl(old_version_info_);
 
   if (GetRelevantUrl(old_version_info_).empty()) {
     GTEST_SKIP() << "Upgrade testing not supported from version " << old_version_info_.version
