@@ -95,6 +95,15 @@ std::vector<xrepl::StreamTabletStats> StreamMetadata::GetAllStreamTabletStats(
   return result;
 }
 
+void StreamMetadata::InitForSysCatalogChangeStream() {
+  std::lock_guard l(mutex_);
+  record_format_ = CDCRecordFormat::WAL;
+  source_type_ = CDCRequestSource::XCLUSTER;
+  transactional_.store(StreamModeTransactional::kTrue, std::memory_order_release);
+  state_.store(master::SysCDCStreamEntryPB::ACTIVE, std::memory_order_release);
+  loaded_.store(true, std::memory_order_release);
+}
+
 Status StreamMetadata::InitOrReloadIfNeeded(
     const xrepl::StreamId& stream_id, RefreshStreamMapOption opts, client::YBClient* client) {
   std::lock_guard l(load_mutex_);
