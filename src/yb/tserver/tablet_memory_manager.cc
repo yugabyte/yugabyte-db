@@ -97,6 +97,14 @@ DEFINE_RUNTIME_int32(db_block_cache_num_shard_bits, -1,
              "The maximum permissible value is 19.");
 TAG_FLAG(db_block_cache_num_shard_bits, advanced);
 
+DECLARE_string(db_block_cache_type);
+
+DEFINE_NON_RUNTIME_uint64(db_block_cache_hyper_clock_estimated_entry_charge, 0,
+    "For --db_block_cache_type=hyper_clock: the expected average charge of a block cache entry. "
+    "0 makes each shard's hash table grow as needed. A positive value sizes the tables up front, "
+    "which is slightly faster when the estimate is accurate.");
+TAG_FLAG(db_block_cache_hyper_clock_estimated_entry_charge, advanced);
+
 DEFINE_test_flag(bool, pretend_memory_exceeded_enforce_flush, false,
                   "Always pretend memory has been exceeded to enforce background flush.");
 
@@ -263,8 +271,13 @@ void TabletMemoryManager::InitBlockCache(
   // BlockBasedTableBuilder->[Regular|Intents]DB->tablet-<tablet_id>->Tablets_overhead->server->root
 
   if (block_cache_size_bytes != DB_CACHE_SIZE_CACHE_DISABLED) {
-    options->block_cache = rocksdb::NewLRUCache(block_cache_size_bytes,
-                                                GetDbBlockCacheNumShardBits());
+    const auto num_shard_bits = GetDbBlockCacheNumShardBits();
+    options->block_cache = rocksdb::NewCacheOfConfiguredType(
+        block_cache_size_bytes, num_shard_bits,
+        FLAGS_db_block_cache_hyper_clock_estimated_entry_charge);
+    LOG(INFO) << "Block cache: " << FLAGS_db_block_cache_type << ", "
+              << HumanReadableNumBytes::ToString(block_cache_size_bytes) << ", "
+              << (1 << num_shard_bits) << " shards";
     options->block_cache->SetMetrics(metrics);
     block_based_table_gc_ = std::make_shared<LRUCacheGC>(options->block_cache);
     block_based_table_mem_tracker_->AddGarbageCollector(block_based_table_gc_);
