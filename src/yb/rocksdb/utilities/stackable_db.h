@@ -317,6 +317,12 @@ class StackableDB : public DB {
     return db_->GetLiveFiles(vec, mfs, flush_memtable, flush_reason);
   }
 
+  Status GetLiveFilesWithPathIds(
+      std::vector<std::string>& vec, std::vector<uint32_t>* path_ids, uint64_t* mfs,
+      bool flush_memtable, FlushReason flush_reason) override {
+    return db_->GetLiveFilesWithPathIds(vec, path_ids, mfs, flush_memtable, flush_reason);
+  }
+
   virtual SequenceNumber GetLatestSequenceNumber() const override {
     return db_->GetLatestSequenceNumber();
   }

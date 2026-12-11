@@ -96,6 +96,13 @@ int DBImpl::IsFileDeletionsEnabled() const {
 Status DBImpl::GetLiveFiles(
     std::vector<std::string>& ret, uint64_t* manifest_file_size, bool flush_memtable,
     FlushReason flush_reason) {
+  std::vector<uint32_t> path_ids;
+  return GetLiveFilesWithPathIds(ret, &path_ids, manifest_file_size, flush_memtable, flush_reason);
+}
+
+Status DBImpl::GetLiveFilesWithPathIds(
+    std::vector<std::string>& ret, std::vector<uint32_t>* path_ids, uint64_t* manifest_file_size,
+    bool flush_memtable, FlushReason flush_reason) {
   *manifest_file_size = 0;
 
   mutex_.Lock();
@@ -138,6 +145,7 @@ Status DBImpl::GetLiveFiles(
   }
 
   ret.clear();
+  path_ids->clear();
   // For each block-based split SST table we expect one base file and one data file.
   // So, we reserve space in `ret` for this number of SST files.
   // Since we will be using block-based split SST for YB, we don't care about reserving more
@@ -152,10 +160,12 @@ Status DBImpl::GetLiveFiles(
     if (live_file.total_file_size > live_file.base_file_size) {
       ret.push_back(TableBaseToDataFileName(base_fname));
     }
+    path_ids->resize(ret.size(), live_file.GetPathId());
   }
 
   ret.push_back(CurrentFileName(""));
   ret.push_back(DescriptorFileName("", versions_->manifest_file_number()));
+  path_ids->resize(ret.size(), 0);
 
   // find length of manifest file while holding the mutex lock
   *manifest_file_size = versions_->manifest_file_size();

@@ -52,7 +52,19 @@ Status TabletTestHarness::Create(bool first_time) {
   std::pair<dockv::PartitionSchema, dockv::Partition> partition(CreateDefaultPartition(schema_));
 
   // Build the Tablet
-  fs_manager_.reset(new FsManager(options_.env, options_.root_dir, "tserver_test"));
+  if (options_.extra_data_dirs.empty()) {
+    fs_manager_.reset(new FsManager(options_.env, options_.root_dir, "tserver_test"));
+  } else {
+    FsManagerOpts fs_opts;
+    fs_opts.wal_paths = {options_.root_dir};
+    fs_opts.data_paths = {options_.root_dir};
+    for (const auto& [dir, tier] : options_.extra_data_dirs) {
+      fs_opts.data_paths.push_back(dir);
+      fs_opts.tier_by_path[dir] = tier;
+    }
+    fs_opts.server_type = "tserver_test";
+    fs_manager_.reset(new FsManager(options_.env, fs_opts));
+  }
   if (first_time) {
     RETURN_NOT_OK(fs_manager_->CreateInitialFileSystemLayout());
   }

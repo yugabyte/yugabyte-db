@@ -28,6 +28,7 @@ using std::string;
 using std::vector;
 
 static const string kSnapshotId = "0123456789ABCDEF0123456789ABCDEF";
+static const string kTwoTierPathsSnapshotId = "FEDCBA9876543210FEDCBA9876543210";
 
 class RemoteBootstrapRocksDBTest : public RemoteBootstrapSessionTest {
  public:
@@ -38,7 +39,7 @@ class RemoteBootstrapRocksDBTest : public RemoteBootstrapSessionTest {
     RemoteBootstrapSessionTest::InitSession();
   }
 
-  void CreateSnapshot() {
+  virtual void CreateSnapshot() {
     LOG(INFO) << "Creating Snapshot " << kSnapshotId << " ...";
     tablet::SnapshotOperation operation(tablet());
     auto& request = *operation.AllocateRequest();
@@ -77,6 +78,31 @@ class RemoteBootstrapRocksDBTest : public RemoteBootstrapSessionTest {
           JoinPathSegments(ignored_snapshot_dir, "ignored.sst"), &ignored_file));
       ASSERT_OK(ignored_file->Append(Slice("ignored")));
       ASSERT_OK(ignored_file->Close());
+    }
+  }
+
+  // Gives the tablet a second tier path, and adds a snapshot that has a directory on it, as a
+  // snapshot of a tablet with SST files on that tier path does.
+  void AddSnapshotOnTwoTierPaths() {
+    const auto& meta = tablet()->metadata();
+    const auto home_dir = meta->rocksdb_dir();
+    const auto other_dir = GetTestPath("other_disk") +
+        home_dir.substr(tablet::GetDataRootFromTabletDir(home_dir).size());
+    meta->TEST_SetTierPaths({
+        tablet::TierPathInfo{.path_id = 0, .tier = "ssd", .path = home_dir},
+        tablet::TierPathInfo{.path_id = 1, .tier = "hdd", .path = other_dir},
+    });
+
+    const auto snapshot_dirs = meta->TierPathDirs(
+        JoinPathSegments(meta->snapshots_dir(), kTwoTierPathsSnapshotId));
+    ASSERT_EQ(snapshot_dirs.size(), 2);
+    ASSERT_TRUE(snapshot_dirs[1].starts_with(GetTestPath("other_disk"))) << snapshot_dirs[1];
+    for (const auto& snapshot_dir : snapshot_dirs) {
+      ASSERT_OK(env_->CreateDirs(snapshot_dir));
+      std::unique_ptr<WritableFile> file;
+      ASSERT_OK(env_->NewWritableFile(JoinPathSegments(snapshot_dir, "000010.sst"), &file));
+      ASSERT_OK(file->Append(Slice("not sent")));
+      ASSERT_OK(file->Close());
     }
   }
 
@@ -139,6 +165,39 @@ class RemoteSnapshotTransferRocksDBTest : public RemoteBootstrapRocksDBTest {
 
 TEST_F(RemoteSnapshotTransferRocksDBTest, CheckSuperBlockHasSnapshotFields) {
   CheckSuperBlockHasSnapshotFields();
+}
+
+// Remote bootstrap does not send the SST files a snapshot keeps on the other tier paths yet. Such
+// a snapshot is left out of the session, which still starts and still has the other snapshots.
+template <class Base>
+class WithSnapshotOnTwoTierPaths : public Base {
+ public:
+  void CreateSnapshot() override {
+    // The tablet gets its second tier path only after this snapshot is there, so this one has
+    // nothing on it.
+    ASSERT_NO_FATAL_FAILURE(Base::CreateSnapshot());
+    ASSERT_NO_FATAL_FAILURE(this->AddSnapshotOnTwoTierPaths());
+  }
+
+  void CheckSnapshotOnTwoTierPathsIsLeftOut() {
+    ASSERT_TRUE(this->env_->FileExists(JoinPathSegments(
+        this->tablet()->metadata()->snapshots_dir(), kTwoTierPathsSnapshotId)));
+    // Checks that every file of the session is a file of kSnapshotId, and that none is missing.
+    ASSERT_NO_FATAL_FAILURE(this->CheckSuperBlockHasSnapshotFields());
+  }
+};
+
+using RemoteBootstrapTwoTierPathsRocksDBTest =
+    WithSnapshotOnTwoTierPaths<RemoteBootstrapRocksDBTest>;
+using RemoteSnapshotTransferTwoTierPathsRocksDBTest =
+    WithSnapshotOnTwoTierPaths<RemoteSnapshotTransferRocksDBTest>;
+
+TEST_F(RemoteBootstrapTwoTierPathsRocksDBTest, LeavesOutSnapshotOnTwoTierPaths) {
+  CheckSnapshotOnTwoTierPathsIsLeftOut();
+}
+
+TEST_F(RemoteSnapshotTransferTwoTierPathsRocksDBTest, LeavesOutSnapshotOnTwoTierPaths) {
+  CheckSnapshotOnTwoTierPathsIsLeftOut();
 }
 
 } // namespace yb::tserver
