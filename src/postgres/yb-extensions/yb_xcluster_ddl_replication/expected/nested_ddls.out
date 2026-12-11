@@ -97,3 +97,76 @@ select * from TEST_verify_replicated_ddls();
  t
 (1 row)
 
+CALL TEST_reset();
+-- CREATE TABLE AS that references PL/pgSQL variables is rejected: the target
+-- re-parses the query text without the variable values.
+CREATE TABLE ctas_base (k INT, v TEXT);
+DO $$
+#variable_conflict use_variable
+DECLARE
+  v BIGINT := 1;
+BEGIN
+  CREATE TABLE ctas_shadow AS SELECT k, v FROM ctas_base;
+END $$;
+ERROR:  CREATE TABLE AS with bound parameters is not supported
+DETAIL:  This database is being replicated using xCluster automatic mode, which does not support CREATE TABLE AS statements that reference variables or parameters.
+HINT:  Put the values in the statement text as literals, or use EXECUTE format().
+CONTEXT:  SQL statement "CREATE TABLE ctas_shadow AS SELECT k, v FROM ctas_base"
+PL/pgSQL function inline_code_block line 6 at SQL statement
+DO $$
+DECLARE
+  x INT := 1;
+BEGIN
+  CREATE TABLE ctas_var AS SELECT k, x AS v FROM ctas_base;
+END $$;
+ERROR:  CREATE TABLE AS with bound parameters is not supported
+DETAIL:  This database is being replicated using xCluster automatic mode, which does not support CREATE TABLE AS statements that reference variables or parameters.
+HINT:  Put the values in the statement text as literals, or use EXECUTE format().
+CONTEXT:  SQL statement "CREATE TABLE ctas_var AS SELECT k, x AS v FROM ctas_base"
+PL/pgSQL function inline_code_block line 5 at SQL statement
+DO $$
+DECLARE
+  x INT := 1;
+BEGIN
+  EXECUTE 'CREATE TABLE ctas_using AS SELECT k, $1 AS v FROM ctas_base' USING x;
+END $$;
+ERROR:  CREATE TABLE AS with bound parameters is not supported
+DETAIL:  This database is being replicated using xCluster automatic mode, which does not support CREATE TABLE AS statements that reference variables or parameters.
+HINT:  Put the values in the statement text as literals, or use EXECUTE format().
+CONTEXT:  SQL statement "CREATE TABLE ctas_using AS SELECT k, $1 AS v FROM ctas_base"
+PL/pgSQL function inline_code_block line 5 at EXECUTE
+-- With a temporary target table, CREATE TABLE AS with variables is allowed:
+-- temporary tables are not replicated.
+DO $$
+DECLARE
+  x INT := 1;
+BEGIN
+  CREATE TEMP TABLE ctas_temp AS SELECT k, x AS v FROM ctas_base;
+  CREATE TABLE pg_temp.ctas_pg_temp AS SELECT k, x AS v FROM ctas_base;
+  PERFORM set_config('search_path', 'pg_temp, public', true);
+  CREATE TABLE ctas_temp_path AS SELECT k, x AS v FROM ctas_base;
+END $$;
+-- Without parameters, CREATE TABLE AS in a DO block is still replicated, and
+-- so is one whose values are inlined with EXECUTE format().
+DO $$
+DECLARE
+  x BIGINT := 1;
+BEGIN
+  CREATE TABLE ctas_noparam AS SELECT k, v FROM ctas_base;
+  EXECUTE format('CREATE TABLE ctas_format AS SELECT k, %L::BIGINT AS v '
+                 'FROM ctas_base', x);
+END $$;
+SELECT yb_data FROM public.TEST_filtered_ddl_queue() ORDER BY ddl_end_time;
+                                                                                                                                                                                                                                                                                                                                yb_data                                                                                                                                                                                                                                                                                                                                 
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"user": "yugabyte", "query": "CREATE TABLE ctas_base (k INT, v TEXT)", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "standard_conforming_strings": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE TABLE", "new_rel_map": [{"rel_name": "ctas_base", "relfile_oid": "***", "rel_namespace": "public"}]}
+ {"user": "yugabyte", "query": "CREATE TABLE ctas_noparam AS SELECT k, v FROM ctas_base", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "standard_conforming_strings": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE TABLE AS", "new_rel_map": [{"rel_name": "ctas_noparam", "relfile_oid": "***", "rel_namespace": "public"}]}
+ {"user": "yugabyte", "query": "CREATE TABLE ctas_format AS SELECT k, '1'::BIGINT AS v FROM ctas_base", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "standard_conforming_strings": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "CREATE TABLE AS", "new_rel_map": [{"rel_name": "ctas_format", "relfile_oid": "***", "rel_namespace": "public"}]}
+(3 rows)
+
+select * from TEST_verify_replicated_ddls();
+ test_verify_replicated_ddls 
+-----------------------------
+ t
+(1 row)
+
