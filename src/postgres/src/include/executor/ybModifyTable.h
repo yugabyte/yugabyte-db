@@ -128,6 +128,13 @@ extern void YBCExecuteInsertForDb(Oid dboid,
 
 extern void YBCApplyWriteStmt(YbcPgStatement handle, Relation relation);
 
+/*
+ * Executes a prepared write statement, keeping the statement for reuse.
+ */
+extern void YBCExecWriteStmt(YbcPgStatement ybc_stmt,
+							 Relation rel,
+							 int *rows_affected_count);
+
 extern bool YBCExecuteIocPushdown(Relation rel,
 								  TupleTableSlot *slot,
 								  EState *estate,
@@ -316,3 +323,11 @@ extern bool YbSecondaryIndicesGetOneEntryPerRow(ResultRelInfo *resultRelInfo);
  */
 extern bool YbIsPartialIndexPredicateSatisfied(IndexInfo *indexInfo,
 											   EState *estate);
+
+/*
+ * Returns a statement inserting rows as a block of packed rows, or NULL when
+ * rows of resultRelInfo have to be inserted one by one.
+ */
+extern YbcPgStatement YbNewInsertBlockFor(ResultRelInfo *resultRelInfo,
+										  YbcPgTransactionSetting transaction_setting,
+										  OnConflictAction onConflictAction);
