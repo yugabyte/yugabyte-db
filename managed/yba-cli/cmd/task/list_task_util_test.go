@@ -6,13 +6,21 @@ package task
 
 import (
 	"fmt"
+	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
 	ybav2client "github.com/yugabyte/platform-go-client/v2"
+	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
+	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // fakeTaskServer serves total tasks, newest first, and records each request
@@ -195,6 +203,7 @@ func TestPageTasksOffsetOverflow(t *testing.T) {
 func TestCheckNoPagedOnlyFlags(t *testing.T) {
 	cmd := &cobra.Command{}
 	cmd.Flags().AddFlagSet(listTaskCmd.Flags())
+	cmd.Flags().AddFlagSet(newPagedTaskFlags())
 	if err := checkNoPagedOnlyFlags(cmd, "2025.2.0.0-b1"); err != nil {
 		t.Fatalf("no flags: unexpected error: %v", err)
 	}
@@ -209,6 +218,21 @@ func TestCheckNoPagedOnlyFlags(t *testing.T) {
 	}
 	if err := checkNoPagedOnlyFlags(cmd, "2025.2.0.0-b1"); err == nil {
 		t.Fatal("--status on an old YBA: got no error")
+	}
+}
+
+func TestPagedTaskFlagsNeedPreview(t *testing.T) {
+	for _, preview := range []string{"", "true"} {
+		t.Setenv("YBA_FF_PREVIEW", preview)
+		cmd := &cobra.Command{}
+		cmd.Flags().String("uuid", "", "")
+		cmd.Flags().String("universe-name", "", "")
+		addPagedTaskFlags(cmd)
+		for _, f := range pagedOnlyTaskFlags {
+			if got := cmd.Flags().Lookup(f) != nil; got != (preview == "true") {
+				t.Errorf("YBA_FF_PREVIEW=%q: --%s present = %v", preview, f, got)
+			}
+		}
 	}
 }
 
@@ -337,5 +361,52 @@ func TestSortTasksNewestFirst(t *testing.T) {
 	}
 	if want := "[b4 a3 b2 a1 none]"; fmt.Sprint(got) != want {
 		t.Fatalf("got %v, want %s", got, want)
+	}
+}
+
+func TestRunListTasksUsesPagedAPIOnlyWithPreview(t *testing.T) {
+	for _, preview := range []string{"", "true"} {
+		t.Setenv("YBA_FF_PREVIEW", preview)
+		var calls []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls = append(calls, r.Method+" "+r.URL.Path)
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/app_version"):
+				_, _ = w.Write([]byte(`{"version":"2026.2.0.0-b1"}`))
+			case strings.HasSuffix(r.URL.Path, "/tasks_list"):
+				_, _ = w.Write([]byte(`[]`))
+			case strings.HasSuffix(r.URL.Path, "/tasks/page"):
+				_, _ = w.Write([]byte(`{"entities":[],"hasNext":false,"hasPrev":false}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		u, _ := url.Parse(srv.URL)
+		insecure := viper.Get("insecure")
+		viper.Set("insecure", true)
+		c, err := ybaAuthClient.NewAuthAPIClientInitialize(u, "token")
+		viper.Set("insecure", insecure)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.CustomerUUID = "c1"
+		cmd := &cobra.Command{}
+		cmd.Flags().String("uuid", "", "")
+		cmd.Flags().String("universe-name", "", "")
+		cmd.Flags().AddFlagSet(newPagedTaskFlags())
+
+		runListTasks(cmd, c, formatter.Context{Output: io.Discard})
+		srv.Close()
+
+		got := strings.Join(calls, ", ")
+		usedPaged := strings.Contains(got, "/tasks/page")
+		usedV1 := strings.Contains(got, "/tasks_list")
+		if preview == "true" && (!usedPaged || usedV1) {
+			t.Errorf("preview on: calls %q; want the paged API only", got)
+		}
+		if preview == "" && (usedPaged || !usedV1 || strings.Contains(got, "app_version")) {
+			t.Errorf("preview off: calls %q; want only the v1 list", got)
+		}
 	}
 }
