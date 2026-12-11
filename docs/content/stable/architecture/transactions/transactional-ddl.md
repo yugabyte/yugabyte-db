@@ -31,7 +31,7 @@ To turn off transactional DDL on a running universe, first set `disable_global_o
 
 {{< warning title="Important" >}}
 
-Logical replication slots created before v2026.2 must be prepared during the upgrade to v2026.2, whether or not you use transactional DDL. Slots that you don't prepare become unusable, and you must drop them and re-snapshot. For the steps, see [Upgrade replication slots for transactional DDL](../../../manage/upgrade-logical-replication-transactional-ddl/).
+Logical replication slots created before v2026.2 must be prepared during the upgrade to v2026.2, whether or not you use transactional DDL. A slot that uses periodic publication detection and isn't paused before you finalize the upgrade becomes unusable, and you must drop it and re-snapshot. For the steps, see [Upgrade replication slots for transactional DDL](../../../manage/upgrade-logical-replication-transactional-ddl/).
 
 Starting in v2026.2, CDC supports transactional DDL in both [logical replication](../../../additional-features/change-data-capture/using-logical-replication/advanced-topic/#transactional-ddl) (PostgreSQL) and the [gRPC protocol](../../../additional-features/change-data-capture/using-yugabytedb-grpc-replication/). In earlier versions, don't enable transactional DDL if you use CDC.
 
