@@ -399,6 +399,15 @@ pgstat_bestart(void)
 		lbeentry.yb_st_allocated_mem_bytes = PgMemTracker.backend_cur_allocated_mem_bytes;
 	}
 
+	/*
+	 * YB: The slot still holds the previous process's catalog version status.
+	 * No process holds a catalog snapshot yet: a client backend sets
+	 * has_version per message in PostgresMain, and a pg_cron job worker for
+	 * the duration of its job.
+	 */
+	if (YBIsEnabledInPostgresEnvVar())
+		lbeentry.yb_st_catalog_version.has_version = false;
+
 	/* We have userid for client-backends, wal-sender and bgworker processes */
 	if (lbeentry.st_backendType == B_BACKEND
 		|| lbeentry.st_backendType == B_WAL_SENDER
