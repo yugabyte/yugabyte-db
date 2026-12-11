@@ -181,6 +181,7 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
           TaskType.UpdateYbcThrottleFlags,
           TaskType.UpdateK8sYbcThrottleFlags,
           TaskType.KubernetesToggleImmutableYbc,
+          TaskType.EnableNodeToNodeClientCerts,
           TaskType.OperatorImportUniverse,
           TaskType.CreatePitrConfig,
           TaskType.UpdatePitrConfig,
