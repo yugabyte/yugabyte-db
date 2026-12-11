@@ -986,15 +986,28 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesForConsistentCDC(
   // so once committed_op_id reaches this index, every op that safe time covers is readable. Read
   // it once, so that new writes cannot extend the wait.
   const auto majority_replicated_op_id_index = GetCommittedAndMajorityReplicatedIndex().second;
-  int64_t committed_op_id_index;
-  bool pending_messages = false;
+  int64_t committed_op_id_index = -1;
   uint64_t last_read_hybrid_time = 0;
 
+  // Return close to the deadline, providing time for cdc producer and virtual WAL to process the
+  // records.
+  auto near_deadline = [&] {
+    return deadline - CoarseMonoClock::Now() <= FLAGS_cdcsdk_wal_reads_deadline_buffer_secs * 1s ||
+           PREDICT_FALSE(FLAGS_TEST_cdc_hit_deadline_on_wal_read);
+  };
+
+  // Returns false once majority_replicated_op_id_index is committed; otherwise sleeps before the
+  // next check.
+  auto wait_for_commit = [&] {
+    if (committed_op_id_index >= majority_replicated_op_id_index) {
+      return false;
+    }
+    SleepFor(FLAGS_cdcsdk_commit_index_poll_interval_ms * 1ms);
+    return true;
+  };
+
   do {
-    // Return if we reach close to the deadline, providing time for cdc producer and virtual WAL
-    // to process the records.
-    if (deadline - CoarseMonoClock::Now() <= FLAGS_cdcsdk_wal_reads_deadline_buffer_secs * 1s ||
-        PREDICT_FALSE(FLAGS_TEST_cdc_hit_deadline_on_wal_read)) {
+    if (near_deadline()) {
       res.have_more_messages = HaveMoreMessages(true);
       return res;
     }
@@ -1004,21 +1017,20 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesForConsistentCDC(
     // until the deadline.
     committed_op_id_index = std::min(
         GetCommittedAndMajorityReplicatedIndex().first, majority_replicated_op_id_index);
-    pending_messages = committed_op_id_index < majority_replicated_op_id_index;
-    res.have_more_messages = HaveMoreMessages(pending_messages);
-
     if (repl_index) {
       *repl_index = committed_op_id_index;
     }
+  } while (wait_for_commit());
 
-    if (last_op_id.index >= committed_op_id_index && !fetch_single_entry) {
-      if (pending_messages) {
-        SleepFor(FLAGS_cdcsdk_commit_index_poll_interval_ms * 1ms);
-        continue;
-      } else {
-        // Nothing to read.
-        return res;
-      }
+  if (last_op_id.index >= committed_op_id_index && !fetch_single_entry) {
+    // Nothing to read.
+    return res;
+  }
+
+  do {
+    if (near_deadline()) {
+      res.have_more_messages = HaveMoreMessages(true);
+      return res;
     }
 
     // TODO(#28779): Switch this to obeying the memory limit.
@@ -1042,9 +1054,7 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesForConsistentCDC(
       // prevent unncessary looping.
       last_op_id = result.preceding_op;
     }
-
-  } while ((last_op_id.index < committed_op_id_index || pending_messages) &&
-           last_read_hybrid_time <= stream_safe_time);
+  } while (last_op_id.index < committed_op_id_index && last_read_hybrid_time <= stream_safe_time);
 
   return res;
 }
