@@ -121,6 +121,9 @@ RUN $yum_install \
     && python3 -m pip install --upgrade psutil \
     && python3 -m pip uninstall -y pip \
     && rpm -e python3.11-pip \
+    # A platform-python update brings platform-python-pip (pip 9.0.3) back as a weak dependency
+    # during the upgrade above.
+    && (! rpm -q platform-python-pip > /dev/null || rpm -e platform-python-pip) \
     && rm -rf /usr/share/python3-wheels/pip-9.0.3-py2.py3-none-any.whl \
     && rm -rf ~/.cache \
     && yum clean all && rm -rf /var/cache/yum
