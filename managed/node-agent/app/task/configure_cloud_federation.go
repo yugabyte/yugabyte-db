@@ -185,6 +185,9 @@ func (h *ConfigureCloudFederation) restartYbc(ctx context.Context) error {
 // Templates are deterministic, so identical inputs render identical files; comparing the hash to
 // the applied stamp is equivalent to comparing rendered content, without re-rendering here.
 func (h *ConfigureCloudFederation) desiredStateHash(ybHome string) (string, error) {
+	if err := validateFederationDirection(h.param.GetSourceCloud(), h.param.GetTargetCloud()); err != nil {
+		return "", err
+	}
 	var canonical string
 	switch h.param.GetTargetCloud() {
 	case pb.ConfigureCloudFederationInput_GCP:
@@ -483,7 +486,33 @@ func (h *ConfigureCloudFederation) dropInDir() (string, bool, error) {
 	return filepath.Join(systemSystemdUnitDir, ybcServiceDropInDirName), false, nil
 }
 
-// Audience allowlist for GCS-on-AWS: interpolated into the external_account JSON
+type federationDirection struct {
+	source, target pb.ConfigureCloudFederationInput_CloudProvider
+}
+
+// federationDirections lists the (node cloud -> storage cloud) pairs this node-agent can
+// configure. Keep in step with YBA's CrossCloudFederationDirections.
+var federationDirections = map[federationDirection]bool{
+	// GCS-on-AWS: the node presents its AWS identity to GCP Workload Identity Federation.
+	{pb.ConfigureCloudFederationInput_AWS, pb.ConfigureCloudFederationInput_GCP}: true,
+	// S3-on-GCP: the node exchanges its GCE token for AWS credentials.
+	{pb.ConfigureCloudFederationInput_GCP, pb.ConfigureCloudFederationInput_AWS}: true,
+}
+
+// validateFederationDirection rejects a pair this node-agent has no artifacts for, rather than
+// writing credentials that cannot work. A YBA that predates the source field sends none, and
+// the target alone decides.
+func validateFederationDirection(source, target pb.ConfigureCloudFederationInput_CloudProvider) error {
+	if source == pb.ConfigureCloudFederationInput_CLOUD_PROVIDER_UNSPECIFIED {
+		return nil
+	}
+	if !federationDirections[federationDirection{source, target}] {
+		return fmt.Errorf("federation from %s to %s is not supported", source, target)
+	}
+	return nil
+}
+
+// Audience allowlist for GCS federation: interpolated into the external_account JSON
 // template, so the charset excludes quotes/backslashes/whitespace (JSON-safe).
 var gcpAudienceRegex = regexp.MustCompile(`^[A-Za-z0-9._:/-]{1,512}$`)
 

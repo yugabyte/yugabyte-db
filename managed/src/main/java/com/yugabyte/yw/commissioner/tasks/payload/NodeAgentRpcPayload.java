@@ -48,6 +48,7 @@ import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.TelemetryProvider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
+import com.yugabyte.yw.models.helpers.CrossCloudFederationDirections;
 import com.yugabyte.yw.models.helpers.CrossCloudFederationTarget;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
@@ -745,6 +746,12 @@ public class NodeAgentRpcPayload {
     if (sourceCloud == null || target == null || target.targetCloud == null) {
       throw new RuntimeException(
           "Source and target cloud are required to configure cross-cloud federation");
+    }
+    if (!CrossCloudFederationDirections.isSupported(sourceCloud, target.targetCloud)) {
+      throw new RuntimeException(
+          String.format(
+              "Cross-cloud federation from %s to %s is not supported",
+              sourceCloud, target.targetCloud));
     }
     builder.setSourceCloud(toProto(sourceCloud));
     builder.setTargetCloud(toProto(target.targetCloud));
