@@ -4245,6 +4245,13 @@
   boot_val => 'true',
 },
 
+{ name => 'yb_enable_decimal_infinity_nan', type => 'bool', context => 'PGC_SUSET', group => 'CUSTOM_OPTIONS',
+  short_desc => 'Autoflag to enable DECIMAL Infinity and NaN support. Not to be touched by users.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_enable_decimal_infinity_nan',
+  boot_val => 'true',
+},
+
 { name => 'yb_enable_derived_equalities', type => 'bool', context => 'PGC_USERSET', group => 'QUERY_TUNING_METHOD',
   short_desc => 'Enable derivation of additional equalities for generated columns and expression indexes',
   flags => 'GUC_EXPLAIN',
