@@ -117,7 +117,9 @@ it asserts that no transaction is open.
 
 **Feedback.** Today `send_feedback()` reports the received position as flushed whenever
 `lsn_mapping` is empty, which is always on YB because `XactLastCommitEnd` is never set. That is
-safe only while everything received is either committed or part of the one open transaction.
+safe only while everything received is either committed or part of the one open transaction,
+and on a `HYBRID_TIME` slot not even then: each record of that transaction carries its commit LSN,
+so flush and apply stay at the last locally committed `end_lsn` while it is received.
 With a batch open it would acknowledge remote commits that are not committed here, and the
 virtual WAL moves its restart point past any transaction whose commit LSN is confirmed. So
 while a batch holds an uncommitted remote transaction, flush and apply positions stay at the
@@ -175,8 +177,8 @@ The warm-up needs no stored state, so it also holds when another node takes the 
 over. The serial path also runs while `subskiplsn` is set.
 
 Restart after a crash at any point is the existing mechanism at batch granularity: data and
-progress row commit together, the origin is seeded from the progress row, and
-`yb_xact_already_applied()` drops what the publisher resends.
+progress row commit together, the worker resumes from the progress row where the slot allows,
+and `yb_xact_already_applied()` drops what the publisher resends.
 
 Known cost: a failed batch costs up to about log2 of its size in worker restarts (`wal_retrieve_retry_interval`
 each). A failure that only occurs in batch mode repeats every batch; replication still

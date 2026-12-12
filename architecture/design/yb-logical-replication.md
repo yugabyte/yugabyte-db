@@ -55,9 +55,10 @@ assumptions fail.
 4. **Origin progress is durable through WAL.** PG writes the origin's position into the commit
    record and checkpoints it. YB has no local WAL, so nothing local records how far a worker
    has applied.
-5. **The publisher has a byte LSN to order on.** A YB publisher's LSNs are counters the virtual
-   WAL (VWAL) recomputes from the slot's restart point on every reconnect. Only commit hybrid
-   times and the VWAL safe time are stable orderings.
+5. **The publisher has a byte LSN to order on.** A YB slot's LSNs are whatever its LSN type
+   makes them: counters the virtual WAL (VWAL) recomputes from the slot's restart point on every
+   reconnect (`SEQUENCE`), or commit hybrid times (`HYBRID_TIME`). Only hybrid times mean the
+   same on every slot.
 
 ## Architecture
 
@@ -114,12 +115,19 @@ publisher.
 
 | Name | What it is | PG publisher | YB publisher |
 |---|---|---|---|
-| `end_lsn` | Commit end position from the COMMIT message | WAL byte position; stable | VWAL counter for this slot; stable for a resent transaction, but per slot |
+| `end_lsn` | Commit end position from the COMMIT message | WAL byte position; stable | `HYBRID_TIME` slot: `commit_ht + 1`, the same on every slot. `SEQUENCE` slot: VWAL counter, stable for a resent transaction but per slot |
 | `commit_ht` | Commit hybrid time from BEGIN/COMMIT | — | Raw hybrid time if the publisher has `ysql_yb_use_commit_time_ht_in_replication`; otherwise a timestamp that loses the logical part |
 | keepalive time | Timestamp field of a keepalive | Wall clock | VWAL safe time − 1 (below) |
 | `yb_last_commit_ht` | The worker's applied position, in shared memory and in `pg_stat_subscription.yb_last_commit_ht` | NULL | Max of committed `commit_ht`, keepalive time, and the durable progress row at start. Never moves backward. |
 | `srsublsn` / `relstate_lsn` | A table's sync position in `pg_subscription_rel` | LSN | Hybrid time: the copy's snapshot, then the catch-up end |
 | progress row | `(commit_ht, end_lsn)` of the last transaction committed locally | `commit_ht = 0` | Both set |
+
+Every record of a transaction on a `HYBRID_TIME` slot carries its commit hybrid time as its LSN
+(BEGIN's `final_lsn` is `commit_ht`, COMMIT's `end_lsn` is `commit_ht + 1`). The subscriber's
+own comparisons don't depend on the slot type: they use `commit_ht` and VWAL safe time, which
+both slot types carry. What depends on it is where a slot can resume
+([Slot LSN type](#slot-lsn-type)) and what feedback may confirm
+([Feedback](#what-the-subscriber-confirms)).
 
 For a YB publisher, the position passed to the tablesync state machine
 (`ProcessSyncingRelations`) is `yb_last_commit_ht`. For a PG publisher it is `last_received`,
@@ -149,9 +157,11 @@ sequenceDiagram
   else free
     L->>W: start worker
     W->>D: take advisory lock (exclusive, session), 3 tries 1 s apart, else exit
-    W->>D: read progress row (subid, 0)
-    W->>W: set origin to its end_lsn, moving backward if needed
+    W->>W: clear the origin in memory
     W->>P: connect, SELECT version()
+    W->>D: read progress row (subid, 0)
+    W->>P: slot's LSN type
+    W->>W: origin := end_lsn if the slot is HYBRID_TIME (or the publisher is PG)
     W->>P: START_REPLICATION from the origin (pull: prepare peek / get)
     W->>W: seed yb_last_commit_ht from the row's commit_ht
     W->>W: apply loop
@@ -166,9 +176,10 @@ That bounds how long a takeover takes. The worker still takes the lock itself
 race exits after three attempts.
 
 Origin memory is per node, and origin IDs are reused. So the apply worker never trusts the
-origin it finds: it sets the origin from the progress row before
-`replorigin_session_setup`. The origin is then advanced in memory at each local commit
-(`RecordTransactionCommit`, YB branch). It is never checkpointed: `StartupReplicationOrigin`
+origin it finds: it clears the origin before `replorigin_session_setup`, and once connected
+advances it to the progress row's `end_lsn` where the slot allows (`yb_apply_start_position`).
+The origin is then advanced in memory at each local commit (`RecordTransactionCommit`, YB
+branch). It is never checkpointed: `StartupReplicationOrigin`
 removes any checkpoint file an older binary left, so a rollback can't load stale progress.
 
 ### Takeover
@@ -337,15 +348,46 @@ sequenceDiagram
   end
 ```
 
-1. **Filtering on the publisher.** The origin is seeded from the progress row's `end_lsn` and
-   becomes the start point, so the walsender filters what it already confirmed. A YB slot's LSNs
-   are stable for a resent transaction: the VWAL renumbers from its persisted restart point. But
-   they are per slot, which is the root of the slot-change limitation below.
+1. **Filtering on the publisher.** On a `HYBRID_TIME` slot, or from a PG publisher, the
+   progress row's `end_lsn` becomes the start point, so the walsender filters what was already
+   applied. A `SEQUENCE` slot starts from its own confirmed position instead
+   ([Slot LSN type](#slot-lsn-type)). Pull mode has no start point: a peek always starts at the
+   slot's confirmed position.
 2. **Skipping on BEGIN.** Whatever still arrives is checked in `apply_handle_begin` by
    `yb_xact_already_applied`. Against PG the test is BEGIN's `final_lsn` below the row's
    `end_lsn`. Against YB it is BEGIN's commit time at or below the row's `commit_ht`. This works because the VWAL ships everything that
    shares a commit time as one transaction, so commit hybrid time strictly increases. A matching
    transaction is skipped through the `subskiplsn` path, so its commit is still acknowledged.
+
+### Slot LSN type
+
+The progress row outlives the slot it was recorded against: it survives `ALTER SUBSCRIPTION ...
+SET (slot_name)` and a slot dropped and recreated under the same name. So the apply worker
+resumes from the row's `end_lsn` only when that LSN means the same on whatever slot it uses
+now:
+
+| Slot | Resumes from | Resent after a restart |
+|---|---|---|
+| PG publisher | `end_lsn` (a WAL position) | Nothing the row covers |
+| YB, `HYBRID_TIME` | `end_lsn` (`commit_ht + 1`) | Nothing the row covers; a new slot starts past the old one's progress |
+| YB, `SEQUENCE` | The slot's confirmed position | Everything since that position, skipped on BEGIN |
+
+A `SEQUENCE` slot can't start at another slot's counter: the walsender would drop the new slot's
+transactions until its counter passed it, silently. A counter recorded on a `SEQUENCE` slot is
+below every hybrid time, so as a `HYBRID_TIME` slot's start point it filters nothing. The
+worker reads the type from `pg_replication_slots.yb_lsn_type` when it starts. A publisher
+without the column only has `SEQUENCE` slots.
+
+The subscriber creates `HYBRID_TIME` slots, for the subscription and for table sync, when the
+publisher allows LSN types (`ysql_yb_allow_replication_slot_lsn_types`, an AutoFlag that is on in
+new clusters). It reads that from `current_setting` before creating a slot
+(`YbQueryPublisher`); otherwise the slot is `SEQUENCE`. The type is not a subscription option
+or GUC:
+- Nothing makes `SEQUENCE` the better choice. It costs a resend on every restart, and it leaves
+  exactly-once to the BEGIN check alone, which needs commit hybrid times from the publisher.
+- No subscriber has been released that a change of default could surprise.
+- A user who wants a `SEQUENCE` slot creates one and uses `create_slot = false`. Either type is
+  detected and works.
 
 ### When exactly-once degrades
 
@@ -363,7 +405,9 @@ duplicate key until it is skipped:
 
 `send_feedback` reports `write` as the last position received, and `flush` and `apply` as the
 end LSN of the last transaction committed locally. Transactions in an open batch are received
-but not committed, so the publisher never discards something the subscriber could still lose. During a
+but not committed, so the publisher never discards something the subscriber could still lose.
+Nor is the transaction being received: on a `HYBRID_TIME` slot every record of it carries its
+commit LSN, and the VWAL counts a transaction confirmed once its commit LSN is (TAP 257). During a
 long drain the worker also confirms between transactions every `wal_receiver_status_interval`,
 so the walsender doesn't time out (TAP 230). There is no hybrid-time field in feedback: hybrid
 time progress exists only on the subscriber.
@@ -518,12 +562,13 @@ a parallel copy by key range, and phase 2, a table that already has rows, are de
 | Claim | Mechanism | Tests | Coverage |
 |---|---|---|---|
 | At most one apply worker per subscription in the cluster; tablesync workers only on its node | `worker.c:yb_acquire_subscription_lock`, `launcher.c:YbProbeSubscriptionOwnedElsewhere`, `worker.c:yb_apply_worker_onexit`, `tablesync.c:YbExitIfNoApplyWorker` | Java `TestPgSubscriptionLifecycleMultiNode` (`testOnlyOneApplyWorkerAcrossNodes`, `testApplyExitStopsTablesyncWorkers`) | Partial: no partition, lost lock or slow-exiting owner |
-| Exactly-once across an apply worker restart | `worker.c:yb_record_applied_xact`, `run_apply_worker` (origin seed), `yb_xact_already_applied` | TAP 204, 232 (killed with a batch open), 235 (killed 3× while draining), 240 (pull); Java `TestPgSubscriptionApplyProgress` | Full for a YB publisher; for PG, 204 rewinds the origin by hand |
+| Exactly-once across an apply worker restart | `worker.c:yb_record_applied_xact`, `yb_apply_start_position`, `yb_xact_already_applied` | TAP 204, 232 (killed with a batch open), 235 (killed 3× while draining), 240 (pull), 257 (`HYBRID_TIME`), 258 (`SEQUENCE`), 259 (pull, `HYBRID_TIME`); Java `TestPgSubscriptionApplyProgress` | Full for a YB publisher; for PG, 204 rewinds the origin by hand |
+| Exactly-once across a slot change | `worker.c:yb_apply_start_position` | TAP 258 (SET `slot_name` between and across types, a slot recreated under its name, `create_slot = false`), 259 (pull) | Full for a YB publisher |
 | Exactly-once across takeover by another node | Same; progress is in DocDB | TAP 206 with `SUB_JOIN_ADDRS` (tablesync rows only); Java failover tests check a worker restarts, not the data | Weak |
 | Publisher commit order; a batch is a contiguous run committed atomically | single apply worker; `worker.c:yb_close_batch` | TAP 232, 235 (final state), 236, 241 | Partial: no cross-table order check |
-| Progress is atomic with the applied rows, never moves backward, and goes with its scope | `worker.c:yb_record_applied_xact`, `yb_apply_progress.c`, deletions listed above | TAP 204, 250 (DDL rolled back with its progress); Java `TestPgSubscriptionApplyProgress` (DROP) | Partial: REFRESH deletion untested; slot change breaks it (limitation 2) |
-| Feedback never confirms past a local commit | `worker.c:send_feedback`, `store_flush_position`; pull `get` up to flush | TAP 232, 230 | Partial: none during a sync |
-| Tablesync hand-off loses and duplicates nothing | `tablesync.c:LogicalRepSyncTableStart` (S), `worker.c:should_apply_changes_for_rel`, `yb_set_last_commit_ht`, progress-row seed | TAP 205, 206; Java `TestPgSubscriptionLifecycle.testTableSyncWithCopyData` | Partial: 207 fails (limitation 1); no restart in SYNCWAIT or CATCHUP |
+| Progress is atomic with the applied rows, never moves backward, and goes with its scope | `worker.c:yb_record_applied_xact`, `yb_apply_progress.c`, deletions listed above | TAP 204, 250 (DDL rolled back with its progress); Java `TestPgSubscriptionApplyProgress` (DROP) | Partial: REFRESH deletion untested |
+| Feedback never confirms past a local commit | `worker.c:send_feedback`, `store_flush_position`; pull `get` up to flush | TAP 232, 230, 257 (inside a transaction) | Partial: none during a sync |
+| Tablesync hand-off loses and duplicates nothing | `tablesync.c:LogicalRepSyncTableStart` (S), `worker.c:should_apply_changes_for_rel`, `yb_set_last_commit_ht`, progress-row seed | TAP 205, 206, 257; Java `TestPgSubscriptionLifecycle.testTableSyncWithCopyData` | Partial: 207 fails (limitation 1); no restart in SYNCWAIT or CATCHUP |
 | Progress advances on an idle YB publisher; a keepalive never runs ahead of a later record | `cdcsdk_virtual_wal.cc` (`poll_round_complete`), `yb_virtual_wal_client.c:YBCGetVirtualWalSafeTime`, `walsender.c:WalSndKeepaliveIfNecessary` | C++ `TestGetConsistentChangesIncludesSafeTime`, `…PollRoundCompleteSignal`; Java `TestPgReplicationSlot.testKeepaliveSafeTimeViaPgRecvLogical`, `TestPgSubscription.testApplyProgressHybridTimeIsReported`; TAP 240 | Full (N/A for PG) |
 | Batching keeps upstream apply semantics except the listed divergences | see the semantics doc | TAP 231–239, 255 (a publication follow commits its batch) | Full; 234's TODOs pin the divergences |
 | A replayed DDL commits with its rows and progress, isn't rerun, and is ordered against table sync | `yb_apply_ddl.c:YbExecuteReplicatedDdl`, `tablesync.c:YbSyncTablesBeforeDdl`, `YbEndCatchupBeforeDdl` | TAP 250, 251, 253 (PG only), 254 | Full on one node; no multi-node test |
@@ -547,12 +592,9 @@ Nothing tests:
      without a primary key, a stuck duplicate-key error with one.
    - TAP 207 reproduces it as a TODO. Only a YB publisher is tested, but nothing in the path is
      specific to one.
-2. **The progress row survives a slot change.**
-   - A YB slot's LSNs are per slot, but the row survives `ALTER SUBSCRIPTION ... SET
-     (slot_name)` and a slot recreated under the same name.
-   - The new slot is seeded with the old `end_lsn`, and the walsender drops its first
-     transactions silently.
-   - Tracked as a TODO in `run_apply_worker`; no test.
+2. **The progress row assumes one publisher.** It survives `ALTER SUBSCRIPTION ... CONNECTION`
+   to another cluster, whose hybrid times it is then compared with, as a start position and on
+   BEGIN **[inferred]**. Untested.
 3. **No feedback during a long sync.** Nothing confirms that the walsender keeps its connection
    during a long COPY or catch-up, and no test covers it.
 4. **A pull-mode slot can hold its checkpoint.**
@@ -599,6 +641,7 @@ Publisher settings:
 | Setting | Purpose |
 |---|---|
 | `ysql_yb_use_commit_time_ht_in_replication` | Raw hybrid commit times; needed for exactly-once against a YB publisher |
+| `ysql_yb_allow_replication_slot_lsn_types` | Lets the subscriber create `HYBRID_TIME` slots; otherwise they are `SEQUENCE` |
 | `ysql_yb_publish_ddl_queue` | Lets `ddl_queue` into the stream; must match on masters and tservers |
 | `yb_xcluster_ddl_replication.capture_for_logical_replication` (per database) | Capture DDL for a subscriber rather than an xCluster target |
 | `yb_enable_replication_slot_query_api` | Required by pull mode |
@@ -606,7 +649,7 @@ Publisher settings:
 ## Testing
 
 - **TAP** (`src/postgres/src/test/yb_subscription`). Runs the upstream subscription suite,
-  plus YB tests 200–255, against an external YB subscriber
+  plus YB tests 200 and up, against an external YB subscriber
   (`YB_SUBSCRIBER_CONNSTR`) and an external publisher (`PG_PUBLISHER_CONNSTR`).
   - The publisher's type is read from `SELECT version()`, and tests that need one type skip on
     the other.
