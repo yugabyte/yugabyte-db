@@ -1469,9 +1469,9 @@ RecordTransactionCommit(void)
 		/*
 		 * YB: DocDB has already committed, so advance the session's origin
 		 * here, as PG does after writing the commit record.  In memory only: no
-		 * local WAL, and on YB it is never checkpointed.  Workers discard it at
-		 * start (yb_reset_origin_progress) and resume from the slot's confirmed
-		 * position.
+		 * local WAL, and on YB it is never checkpointed.  The apply worker sets it
+		 * at start from its durable progress row; a tablesync worker resuming
+		 * after its copy discards it (yb_reset_origin_progress).
 		 */
 		if (replorigin_xact_state.origin != InvalidReplOriginId &&
 			replorigin_xact_state.origin != DoNotReplicateId &&

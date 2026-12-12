@@ -8,8 +8,9 @@ one, runs each change at READ COMMITTED with a new snapshot, and finds the row t
 dirty-snapshot index scan followed by a lock taken with the latest snapshot
 (`RelationFindReplTupleByIndex`).
 
-Code references are to `src/postgres/src/backend/replication/logical/worker.c` at `d3684d917f5`
-unless another file is named.
+Code references are to `src/postgres/src/backend/replication/logical/worker.c` unless another
+file is named. Their line numbers are from the revision this note was written against and have
+since moved; search by the function name given with each.
 
 ## Reproductions and results
 

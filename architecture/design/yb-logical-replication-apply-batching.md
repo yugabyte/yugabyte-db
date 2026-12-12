@@ -1,8 +1,7 @@
 # Batching in the logical replication apply worker
 
-Status: design, not implemented. No measurement has been run yet; every cost below comes from
-reading the code, and the targets in [Measurement](#measurement) are provisional until the
-baseline exists.
+Status: phases 1 to 3 implemented. [Results](#results) has the measurements; the targets in
+[Measurement](#measurement) were set before them.
 
 ## Goal
 
@@ -324,9 +323,8 @@ rest of the current remote transaction's keys: one or two per transaction, as ab
 - **Tablesync.** The apply worker groups while tables are still syncing; state changes and the
   SYNCWAIT to CATCHUP hand-off happen in `process_syncing_tables()`, between batches, and the
   delay cap bounds how long a tablesync worker waits for one. `should_apply_changes_for_rel()`
-  keeps comparing each remote transaction's own position. A tablesync worker in catch-up
-  groups too: its target is fixed before it starts streaming, so it checks the target at every
-  remote COMMIT and closes the batch on the commit that reaches it.
+  keeps comparing each remote transaction's own position. A tablesync worker buffers its
+  catch-up transactions but does not group them (Open decision 4).
 - **Large transactions.** Buffering already bounds memory: sends every
   `ysql_session_max_batch_size` ops, at most `ysql_max_in_flight_ops` in flight. A transaction
   past the byte cap closes its batch at its commit.

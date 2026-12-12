@@ -25,7 +25,7 @@ and each answer is one diff away:
 
     diff -u ../subscription/t/001_rep_changes.pl t/001_rep_changes.pl
 
-200_* and 201_* have no upstream counterpart; they are YugabyteDB-only tests.
+200_* and above have no upstream counterpart; they are YugabyteDB-only tests.
 
 Running
 -------
@@ -126,6 +126,10 @@ explicitly to run it anyway.
 
 Measured coverage, YugabyteDB publisher and subscriber
 ------------------------------------------------------
+
+Measured before tests 202 and above existed; 020 has since been changed to
+assert that the message is rejected rather than crash.  Re-measure before
+quoting the counts.
 
 33 files, pgoutput on both sides, default replica identity: 11 pass, 5 fail
 part-way, 13 bail, 4 skip; 145 of 161 assertions.  Read that by cause rather
