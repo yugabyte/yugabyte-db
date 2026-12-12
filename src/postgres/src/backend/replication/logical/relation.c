@@ -543,6 +543,24 @@ logicalrep_rel_close(LogicalRepRelMapEntry *rel, LOCKMODE lockmode)
 }
 
 /*
+ * YB: the map entry of a remote relation whose local relation is known valid,
+ * without opening it, or NULL.  Unlike logicalrep_rel_open this raises no
+ * error, so the apply worker can decode changes it has not reached yet.
+ */
+LogicalRepRelMapEntry *
+yb_logicalrep_rel_peek(LogicalRepRelId remoteid)
+{
+	LogicalRepRelMapEntry *entry;
+
+	if (LogicalRepRelMap == NULL)
+		return NULL;
+	entry = hash_search(LogicalRepRelMap, (void *) &remoteid, HASH_FIND, NULL);
+	if (entry == NULL || !entry->localrelvalid || entry->attrmap == NULL)
+		return NULL;
+	return entry;
+}
+
+/*
  * Partition cache: look up partition LogicalRepRelMapEntry's
  *
  * Unlike relation map cache, this is keyed by partition OID, not remote

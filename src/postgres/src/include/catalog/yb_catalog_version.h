@@ -35,6 +35,8 @@ extern YbCatalogVersionType yb_catalog_version_type;
 
 /* Get the latest catalog version from the master leader. */
 extern uint64_t YbGetMasterCatalogVersion();
+extern bool YbGetMasterCatalogVersions(uint64_t *version,
+									   uint64_t *last_breaking_version);
 extern void YbMaybeLockMasterCatalogVersion();
 
 /* Send a request to increment the master catalog version. */

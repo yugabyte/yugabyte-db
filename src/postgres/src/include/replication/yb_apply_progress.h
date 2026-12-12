@@ -20,5 +20,6 @@ extern bool YbReadApplyProgress(Oid subid, Oid relid, uint64 *commit_ht,
 extern void YbWriteApplyProgress(Oid subid, Oid relid, uint64 commit_ht,
 								 XLogRecPtr end_lsn);
 extern void YbDeleteApplyProgress(Oid subid, Oid relid);
+extern bool YbApplyProgressIsRecorded(void);
 
 #endif							/* YB_APPLY_PROGRESS_H */

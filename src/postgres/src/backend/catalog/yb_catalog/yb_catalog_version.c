@@ -52,6 +52,7 @@ static FormData_pg_attribute Desc_pg_yb_catalog_version[Natts_pg_yb_catalog_vers
 };
 
 static bool YbGetMasterCatalogVersionFromTable(Oid db_oid, uint64_t *version,
+											   uint64_t *last_breaking_version,
 											   bool acquire_row_lock);
 static Datum YbGetMasterCatalogVersionTableEntryYbctid(Relation catalog_version_rel,
 													   Oid db_oid);
@@ -67,6 +68,7 @@ YbGetMasterCatalogVersionImpl(bool acquire_row_lock)
 	{
 		case CATALOG_VERSION_CATALOG_TABLE:
 			if (YbGetMasterCatalogVersionFromTable(YbMasterCatalogVersionTableDBOid(), &version,
+												   NULL /* last_breaking_version */ ,
 												   acquire_row_lock))
 				return version;
 			/*
@@ -94,6 +96,20 @@ uint64_t
 YbGetMasterCatalogVersion()
 {
 	return YbGetMasterCatalogVersionImpl(false /* acquire_row_lock */ );
+}
+
+/*
+ * The latest catalog version from the master leader and the version of its
+ * last breaking change.  False when versions are not kept in
+ * pg_yb_catalog_version (an old cluster), which has no breaking version.
+ */
+bool
+YbGetMasterCatalogVersions(uint64_t *version, uint64_t *last_breaking_version)
+{
+	return YbGetCatalogVersionType() == CATALOG_VERSION_CATALOG_TABLE &&
+		YbGetMasterCatalogVersionFromTable(YbMasterCatalogVersionTableDBOid(),
+										   version, last_breaking_version,
+										   false /* acquire_row_lock */ );
 }
 
 void
@@ -959,6 +975,7 @@ YbIsSystemCatalogChange(Relation rel)
 
 bool
 YbGetMasterCatalogVersionFromTable(Oid db_oid, uint64_t *version,
+								   uint64_t *last_breaking_version,
 								   bool acquire_row_lock)
 {
 	*version = 0;				/* unset; */
@@ -1050,6 +1067,9 @@ YbGetMasterCatalogVersionFromTable(Oid db_oid, uint64_t *version,
 		if (oid == db_oid)
 		{
 			*version = DatumGetUInt64(values[current_version_attnum - 1]);
+			if (last_breaking_version)
+				*last_breaking_version =
+					DatumGetUInt64(values[Anum_pg_yb_catalog_version_last_breaking_version - 1]);
 			result = true;
 			break;
 		}

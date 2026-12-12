@@ -55,4 +55,7 @@ extern void logicalrep_rel_close(LogicalRepRelMapEntry *rel,
 extern bool IsIndexUsableForReplicaIdentityFull(Relation idxrel, AttrMap *attrmap);
 extern Oid	GetRelationIdentityOrPK(Relation rel);
 
+/* YB */
+extern LogicalRepRelMapEntry *yb_logicalrep_rel_peek(LogicalRepRelId remoteid);
+
 #endif							/* LOGICALRELATION_H */

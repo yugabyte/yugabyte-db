@@ -243,9 +243,6 @@ sub reload
 	return;
 }
 
-# Resolved once and cached: wait_for_log tracks byte offsets, which only hold
-# if every call reads the same file.  A server that rotates its log mid-test
-# will therefore go unnoticed.
 # Where the server says it logs, or '' if it will not say.  Quiet, so arming the
 # mirror at construction does not warn about nodes whose log the test never reads.
 sub _resolve_server_logfile
@@ -289,7 +286,8 @@ sub _arm_log_baseline
 	return;
 }
 
-# The server's real log file.  Resolved once: log offsets need a stable path.
+# The server's log file the mirror reads, resolved once and then moved on by
+# logfile() when the server rotates to a new file.
 sub _server_logfile
 {
 	my ($self) = @_;
@@ -335,29 +333,52 @@ sub logfile
 	my $src = $self->_server_logfile;
 
 	my $size = (-s $src) || 0;
-	# A rotated or truncated log restarts the mirror rather than seeking past
-	# the end of the new file.
+	# A log truncated in place restarts the mirror rather than seeking past
+	# the end of the new content.
 	$self->{_logtaken} = 0 if $size < $self->{_logtaken};
+	$self->_mirror_log_from($src, $snap);
 
-	if ($size > $self->{_logtaken})
+	# A server that rotates its log starts a new file, named after the time
+	# (postgresql-%Y-%m-%d_%H%M%S.log), and leaves the old one as it was: take
+	# the files after the current one, in name order, each from its start, and
+	# follow the newest.  Busy servers rotate within a test: at DEBUG2 a
+	# YugabyteDB server fills its 10 MB file in seconds.
+	my ($dir, $base) = $src =~ m{^(.*)/([^/]+)$};
+	my ($prefix) = defined $base ? $base =~ /^([^0-9]*)/ : ('');
+	if (defined $dir && $prefix ne '')
 	{
-		if (open(my $in, '<', $src))
+		for my $next (sort grep { -f $_ && (m{/([^/]+)$})[0] gt $base }
+			glob("$dir/$prefix*"))
 		{
-			if (open(my $out, '>>', $snap))
-			{
-				binmode $in;
-				binmode $out;
-				seek($in, $self->{_logtaken}, 0);
-				my $buf;
-				while (read($in, $buf, 1 << 16)) { print $out $buf; }
-				close $out;
-				$self->{_logtaken} = $size;
-			}
-			close $in;
+			$self->{_logfile}  = $next;
+			$self->{_logtaken} = 0;
+			$self->_mirror_log_from($next, $snap);
 		}
 	}
 
 	return $snap;
+}
+
+# Append what $src has past the part already taken to the mirror $snap.
+sub _mirror_log_from
+{
+	my ($self, $src, $snap) = @_;
+	my $size = (-s $src) || 0;
+	return if $size <= $self->{_logtaken};
+
+	open(my $in, '<', $src) or return;
+	if (open(my $out, '>>', $snap))
+	{
+		binmode $in;
+		binmode $out;
+		seek($in, $self->{_logtaken}, 0);
+		my $buf;
+		while (read($in, $buf, 1 << 16)) { print $out $buf; }
+		close $out;
+		$self->{_logtaken} = $size;
+	}
+	close $in;
+	return;
 }
 
 sub log_content
