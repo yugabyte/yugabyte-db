@@ -426,6 +426,9 @@ class SysCatalogTable {
   // Shutdown the tablet peer and apply pool which are not needed in shell mode for this master.
   Status GoIntoShellMode();
 
+  // True if the tablet on disk is a tombstone waiting to be replaced by remote bootstrap.
+  bool IsTombstoned() const;
+
   // Initializes the RaftPeerPB for the local peer.
   // Crashes due to an invariant check if the rpc server is not running.
   void InitLocalRaftPeerPB();

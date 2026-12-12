@@ -32,6 +32,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <list>
 #include <map>
@@ -1179,6 +1180,11 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // cluster. So we enter a shell mode equivalent state, with no bg tasks and no tablet peer
   // nor consensus.
   Status GoIntoShellMode();
+
+  // Called by consensus, with its lock held, each time the leader reports that this master's sys
+  // catalog can no longer catch up by replication. Starts TombstoneSysCatalogAndCrash unless one
+  // is already running.
+  void ScheduleSysCatalogTombstone();
 
   // Setters and getters for the cluster config item.
   //
@@ -2544,6 +2550,10 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // Used on normal master startup or when master comes out of the shell mode.
   Status EnableBgTasks();
 
+  // Durably marks the sys catalog tombstoned and crashes the process. Does not return unless the
+  // tombstone could not be written.
+  void TombstoneSysCatalogAndCrash();
+
   // Helper function for RebuildYQLSystemPartitions to get the system.partitions tablet.
   Status GetYQLPartitionsVTable(std::shared_ptr<SystemTablet>* tablet) REQUIRES(mutex_);
   // Background task for automatically rebuilding system.partitions every
@@ -2776,6 +2786,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   // Set to true if this master has received at least the superblock from a remote master.
   bool tablet_exists_;
+
+  std::atomic<bool> sys_catalog_tombstone_scheduled_{false};
 
   // Background thread, used to execute the catalog manager tasks
   // like the assignment and cleaner.

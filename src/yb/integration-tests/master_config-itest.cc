@@ -222,8 +222,6 @@ void MasterChangeConfigTest::SetCurLogIndex() {
 class MasterLaggingFollowerTest : public MasterChangeConfigTest {
  protected:
   std::vector<std::string> ExtraMasterFlags() override {
-    // Roll and retire WAL segments quickly, so a few thousand sys catalog writes are enough to
-    // garbage collect what a paused follower needs.
     return {
       "--initial_log_segment_size_bytes=65536",
       "--log_segment_size_bytes=65536",
@@ -234,67 +232,138 @@ class MasterLaggingFollowerTest : public MasterChangeConfigTest {
       "--maintenance_manager_polling_interval_ms=100",
     };
   }
-};
 
-// A master follower that is down while the leader garbage collects the WAL segments it needs can
-// never catch up by replication. The leader tells it so on every heartbeat and it reports that as
-// a gauge. This covers detection only: evicting the follower and re-adding it for remote bootstrap
-// is not implemented yet.
-TEST_F(MasterLaggingFollowerTest, TestFollowerBehindLogGCReportsNeedsRemoteBootstrap) {
-  const auto leader_idx = ASSERT_RESULT(cluster_->GetLeaderMasterIndex());
-  const auto lagging_idx = (leader_idx + 1) % num_masters_;
-  const auto healthy_idx = (leader_idx + 2) % num_masters_;
-  ASSERT_OK(cluster_->master(lagging_idx)->Pause());
+  void SetUp() override {
+    MasterChangeConfigTest::SetUp();
+    leader_idx_ = ASSERT_RESULT(cluster_->GetLeaderMasterIndex());
+    lagging_idx_ = (leader_idx_ + 1) % num_masters_;
+    healthy_idx_ = (leader_idx_ + 2) % num_masters_;
+  }
 
-  auto proxy = cluster_->GetLeaderMasterProxy<master::MasterDdlProxy>();
-  for (int i = 0; i < 2000; ++i) {
+  // Takes the proxy because finding the leader waits out a timeout on a paused master.
+  void CreateNamespace(master::MasterDdlProxy* proxy, const std::string& name) {
     master::CreateNamespaceRequestPB req;
     master::CreateNamespaceResponsePB resp;
-    req.set_name(Format("ks$0", i));
+    req.set_name(name);
     req.set_database_type(YQL_DATABASE_CQL);
     rpc::RpcController rpc;
     rpc.set_timeout(30s);
-    ASSERT_OK(proxy.CreateNamespace(req, &resp, &rpc));
+    ASSERT_OK(proxy->CreateNamespace(req, &resp, &rpc));
     ASSERT_FALSE(resp.has_error()) << resp.error().ShortDebugString();
   }
 
-  // Log GC keeps every segment the sys catalog has not flushed, so flush, then hold the follower
-  // down until the leader has dropped the segments it needs.
-  auto* leader = cluster_->master(leader_idx);
-  auto leader_wal_size = [&]() -> Result<int64_t> {
-    return leader->GetMetric<int64>(
-        &METRIC_ENTITY_tablet, master::kSysCatalogTabletId, &METRIC_log_wal_size, "value");
-  };
-  const auto wal_size_before_gc = ASSERT_RESULT(leader_wal_size());
-  {
-    master::FlushSysCatalogRequestPB req;
-    master::FlushSysCatalogResponsePB resp;
-    rpc::RpcController rpc;
-    rpc.set_timeout(30s);
-    ASSERT_OK(cluster_->GetProxy<master::MasterAdminProxy>(leader).FlushSysCatalog(
-        req, &resp, &rpc));
-    ASSERT_FALSE(resp.has_error()) << resp.error().ShortDebugString();
+  // Pauses the lagging master and has the leader garbage collect the WAL segments it needs. The
+  // caller resumes it.
+  void MakeFollowerLag() {
+    ASSERT_OK(cluster_->master(lagging_idx_)->Pause());
+
+    auto proxy = cluster_->GetLeaderMasterProxy<master::MasterDdlProxy>();
+    for (int i = 0; i < 2000; ++i) {
+      ASSERT_NO_FATALS(CreateNamespace(&proxy, Format("ks$0", i)));
+    }
+
+    // Log GC keeps every segment the sys catalog has not flushed, so flush, then hold the follower
+    // down until the leader has dropped the segments it needs.
+    auto* leader = cluster_->master(leader_idx_);
+    auto leader_wal_size = [&]() -> Result<int64_t> {
+      return leader->GetMetric<int64>(
+          &METRIC_ENTITY_tablet, master::kSysCatalogTabletId, &METRIC_log_wal_size, "value");
+    };
+    const auto wal_size_before_gc = ASSERT_RESULT(leader_wal_size());
+    {
+      master::FlushSysCatalogRequestPB req;
+      master::FlushSysCatalogResponsePB resp;
+      rpc::RpcController rpc;
+      rpc.set_timeout(30s);
+      ASSERT_OK(cluster_->GetProxy<master::MasterAdminProxy>(leader).FlushSysCatalog(
+          req, &resp, &rpc));
+      ASSERT_FALSE(resp.has_error()) << resp.error().ShortDebugString();
+    }
+    ASSERT_OK(WaitFor([&]() -> Result<bool> {
+      return VERIFY_RESULT(leader_wal_size()) < wal_size_before_gc / 2;
+    }, 60s * kTimeMultiplier, "leader garbage collects its WAL"));
   }
-  ASSERT_OK(WaitFor([&]() -> Result<bool> {
-    return VERIFY_RESULT(leader_wal_size()) < wal_size_before_gc / 2;
-  }, 60s * kTimeMultiplier, "leader garbage collects its WAL"));
 
-  ASSERT_OK(cluster_->master(lagging_idx)->Resume());
-
-  auto needs_remote_bootstrap = [&](size_t idx) -> Result<int64_t> {
+  Result<int64_t> NeedsRemoteBootstrap(size_t idx) {
     return cluster_->master(idx)->GetMetric<int64>(
         &METRIC_ENTITY_tablet, master::kSysCatalogTabletId,
         &METRIC_follower_needs_remote_bootstrap, "value");
-  };
-  ASSERT_OK(WaitFor([&]() -> Result<bool> {
-    return VERIFY_RESULT(needs_remote_bootstrap(lagging_idx)) == 1;
-  }, 60s * kTimeMultiplier, "lagging master reports it needs a remote bootstrap"));
-  ASSERT_EQ(0, ASSERT_RESULT(needs_remote_bootstrap(healthy_idx)));
-  ASSERT_EQ(0, ASSERT_RESULT(needs_remote_bootstrap(leader_idx)));
+  }
 
-  // TODO: once the leader evicts such a follower and it re-adds itself, wait here for it to
-  // rejoin through remote bootstrap and for the gauge to return to 0.
+  Result<int64_t> LeaderConfigOpIdIndex() {
+    auto* leader = cluster_->master(leader_idx_);
+    consensus::GetConsensusStateRequestPB req;
+    consensus::GetConsensusStateResponsePB resp;
+    req.set_dest_uuid(leader->uuid());
+    req.set_tablet_id(master::kSysCatalogTabletId);
+    req.set_type(consensus::CONSENSUS_CONFIG_COMMITTED);
+    rpc::RpcController rpc;
+    rpc.set_timeout(30s);
+    RETURN_NOT_OK(cluster_->GetProxy<consensus::ConsensusServiceProxy>(leader).GetConsensusState(
+        req, &resp, &rpc));
+    SCHECK(!resp.has_error(), IllegalState, resp.error().ShortDebugString());
+    return resp.cstate().config().committed_op_index();
+  }
+
+  // The lagging master is a working follower again: it commits a new write, no longer reports
+  // that it needs a remote bootstrap, and the Raft config never changed.
+  void VerifyFollowerRecovered(int64_t config_opid_index_before) {
+    auto proxy = cluster_->GetLeaderMasterProxy<master::MasterDdlProxy>();
+    ASSERT_NO_FATALS(CreateNamespace(&proxy, "after_recovery"));
+    ASSERT_NO_FATALS(SetCurLogIndex());
+    ASSERT_OK(cluster_->WaitForMastersToCommitUpTo(cur_log_index_));
+    ASSERT_EQ(0, ASSERT_RESULT(NeedsRemoteBootstrap(lagging_idx_)));
+    ASSERT_EQ(leader_idx_, ASSERT_RESULT(cluster_->GetLeaderMasterIndex()));
+    ASSERT_EQ(config_opid_index_before, ASSERT_RESULT(LeaderConfigOpIdIndex()));
+    VerifyLeaderMasterPeerCount();
+  }
+
+  size_t leader_idx_ = 0;
+  size_t lagging_idx_ = 0;
+  size_t healthy_idx_ = 0;
+};
+
+class MasterLaggingFollowerRecoveryTest : public MasterLaggingFollowerTest {
+ protected:
+  std::vector<std::string> ExtraMasterFlags() override {
+    auto flags = MasterLaggingFollowerTest::ExtraMasterFlags();
+    flags.push_back("--master_restart_lagging_follower_for_remote_bootstrap=true");
+    return flags;
+  }
+};
+
+// By default a master follower that is down while the leader garbage collects the WAL segments it
+// needs stays as it is and reports that it needs a remote bootstrap.
+TEST_F(MasterLaggingFollowerTest, TestFollowerBehindLogGCReportsNeedsRemoteBootstrap) {
+  ASSERT_NO_FATALS(MakeFollowerLag());
+  ASSERT_OK(cluster_->master(lagging_idx_)->Resume());
+
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    return VERIFY_RESULT(NeedsRemoteBootstrap(lagging_idx_)) == 1;
+  }, 60s * kTimeMultiplier, "lagging master reports it needs a remote bootstrap"));
+  ASSERT_EQ(0, ASSERT_RESULT(NeedsRemoteBootstrap(healthy_idx_)));
+  ASSERT_EQ(0, ASSERT_RESULT(NeedsRemoteBootstrap(leader_idx_)));
   VerifyLeaderMasterPeerCount();
+}
+
+// With recovery enabled such a follower tombstones its sys catalog and crashes. Once restarted it
+// comes up in shell mode and the leader remote bootstraps it, without it leaving the Raft config.
+TEST_F(MasterLaggingFollowerRecoveryTest, TestFollowerBehindLogGCIsRemoteBootstrapped) {
+  const auto config_opid_index = ASSERT_RESULT(LeaderConfigOpIdIndex());
+  ASSERT_NO_FATALS(MakeFollowerLag());
+
+  auto* lagging = cluster_->master(lagging_idx_);
+  ASSERT_OK(lagging->Resume());
+  ASSERT_OK(WaitFor([&] {
+    return !lagging->IsProcessAlive();
+  }, 120s * kTimeMultiplier, "lagging master tombstones its sys catalog and crashes"));
+
+  lagging->Shutdown();
+  LogWaiter bootstrapped(lagging, "Master completed remote bootstrap and is out of shell mode");
+  ASSERT_OK(lagging->Restart());
+  ASSERT_OK(bootstrapped.WaitFor(120s * kTimeMultiplier));
+
+  ASSERT_NO_FATALS(VerifyFollowerRecovered(config_opid_index));
 }
 
 TEST_F(MasterChangeConfigTest, TestAddMaster) {

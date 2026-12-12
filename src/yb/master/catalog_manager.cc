@@ -292,6 +292,12 @@ TAG_FLAG(master_failover_catchup_timeout_ms, experimental);
 DECLARE_bool(master_ignore_deleted_on_load);
 
 // TODO: should this be a test flag?
+DEFINE_RUNTIME_bool(master_restart_lagging_follower_for_remote_bootstrap, false,
+    "Whether a master follower whose leader has garbage collected the log entries it needs "
+    "tombstones its copy of the sys catalog and exits. Once restarted it keeps its uuid and its "
+    "place in the Raft config and the leader restores it by remote bootstrap. When false such a "
+    "follower stays as it is and only reports follower_needs_remote_bootstrap.");
+
 DEFINE_RUNTIME_bool(catalog_manager_check_ts_count_for_create_table, true,
     "Whether the master should ensure that there are enough live tablet "
     "servers to satisfy the provided replication count before allowing "
@@ -2251,6 +2257,11 @@ Status CatalogManager::InitSysCatalogAsync() {
 
   // Optimistically try to load data from disk.
   Status s = sys_catalog_->Load(master_->fs_manager());
+  if (s.ok() && sys_catalog_->IsTombstoned()) {
+    master_->SetShellMode(true);
+    tablet_exists_ = true;
+    LOG(INFO) << "Starting master in shell mode on a tombstoned sys catalog.";
+  }
   if (s.ok() || !s.IsNotFound()) { return s; }
   LOG(INFO) << "Did not find previous SysCatalogTable data on disk. " << s;
 
@@ -14044,6 +14055,40 @@ Status CatalogManager::GoIntoShellMode() {
   LOG(INFO) << "Done going into shell mode.";
 
   return Status::OK();
+}
+
+void CatalogManager::ScheduleSysCatalogTombstone() {
+  if (!FLAGS_master_restart_lagging_follower_for_remote_bootstrap ||
+      sys_catalog_tombstone_scheduled_.exchange(true)) {
+    return;
+  }
+  auto status = async_task_pool_->SubmitFunc([this] { TombstoneSysCatalogAndCrash(); });
+  if (!status.ok()) {
+    LOG(WARNING) << "Failed to schedule the tombstone of the lagging sys catalog: " << status;
+    sys_catalog_tombstone_scheduled_ = false;
+  }
+}
+
+void CatalogManager::TombstoneSysCatalogAndCrash() {
+  auto peer = tablet_peer();
+  auto consensus = peer->GetConsensus();
+  if (consensus.ok()) {
+    LOG_IF(FATAL, (*consensus)->role() == PeerRole::LEADER)
+        << "The master leader cannot be behind its own log";
+  }
+
+  // No orderly shutdown: whatever made this master fall behind may hang that too. The durable
+  // tombstone is the whole handoff. The restarted process finds it, deletes the data and the log,
+  // and waits in shell mode for the leader to remote bootstrap it.
+  auto status = peer->tablet_metadata()->MarkTombstoned(peer->GetLatestLogEntryOpId());
+  if (!status.ok()) {
+    LOG(ERROR) << "Failed to tombstone the lagging sys catalog, will retry: " << status;
+    sys_catalog_tombstone_scheduled_ = false;
+    return;
+  }
+  LOG(FATAL) << "The master leader has garbage collected the log entries this master needs. "
+             << "Tombstoned the sys catalog; exiting to be restored by remote bootstrap after "
+             << "restart.";
 }
 
 Result<SysClusterConfigEntryPB> CatalogManager::GetClusterConfig() {

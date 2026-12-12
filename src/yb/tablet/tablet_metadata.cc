@@ -1189,6 +1189,17 @@ Status RaftGroupMetadata::ClearTargetTierPathId() {
   return Flush();
 }
 
+Status RaftGroupMetadata::MarkTombstoned(const OpId& last_logged_opid) {
+  {
+    std::lock_guard lock(data_mutex_);
+    tablet_data_state_ = TABLET_DATA_TOMBSTONED;
+    if (!last_logged_opid.empty()) {
+      tombstone_last_logged_opid_ = last_logged_opid;
+    }
+  }
+  return Flush();
+}
+
 Status RaftGroupMetadata::DeleteTabletData(TabletDataState delete_type,
                                            const OpId& last_logged_opid) {
   CHECK(delete_type == TABLET_DATA_DELETED ||

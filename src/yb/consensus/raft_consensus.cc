@@ -2292,6 +2292,71 @@ Result<RaftConsensus::UpdateReplicaResult> RaftConsensus::UpdateReplica(
           << "replica needs: last received index " << last_received_index << ", leader log floor "
           << request.log_floor_index() << ". This replica cannot catch up by replication and "
           << "needs a remote bootstrap.";
+      // The callback may discard this replica's data, so only take the word of a voter in the
+      // config this replica has committed.
+      if (needs_remote_bootstrap_clbk_) {
+        const auto now = MonoTime::Now();
+        if (!first_needs_remote_bootstrap_time_) {
+          first_needs_remote_bootstrap_time_ = now;
+          first_needs_remote_bootstrap_floor_ = request.log_floor_index();
+          requests_since_needs_remote_bootstrap_ = 0;
+        }
+        ++requests_since_needs_remote_bootstrap_;
+
+        // What this replica knows about why it fell behind. Everything here is read under the
+        // lock already held.
+        const auto leader_committed = OpId::FromPB(request.committed_op_id());
+        const auto& committed = state_->GetCommittedOpIdUnlocked();
+        YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 60)
+            << "Lagging replica, distance: " << request.log_floor_index() - last_received_index - 1
+            << " entries are no longer in the leader's log, " << leader_committed.index -
+            committed.index << " entries behind the leader's commit. Leader: committed "
+            << leader_committed << ", request preceding op " << OpId::FromPB(request.preceding_id())
+            << ", log floor " << request.log_floor_index() << ". This replica: last received "
+            << state_->GetLastReceivedOpIdUnlocked() << ", committed " << committed;
+        YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 60)
+            << "Lagging replica, receive vs apply: last received "
+            << state_->GetLastReceivedOpIdUnlocked() << ", last received from current leader "
+            << state_->GetLastReceivedOpIdCurLeaderUnlocked() << ", committed " << committed
+            << ", last applied " << state_->GetLastAppliedOpIdUnlocked()
+            << ", last pending operation " << state_->GetLastPendingOperationOpIdUnlocked()
+            << ". Leader's request answered with: "
+            << (response->status().has_error() ? AsString(response->status().error())
+                                               : std::string("no error"));
+        YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 60)
+            << "Lagging replica, history: term " << state_->GetCurrentTermUnlocked()
+            << ", leader term " << request.caller_term() << ", believed leader "
+            << state_->GetLeaderUuidUnlocked() << ". Last append "
+            << (last_append_time_ ? Format("$0 ago", now - last_append_time_)
+                                  : std::string("never since this process started"))
+            << ". First found unable to catch up " << now - first_needs_remote_bootstrap_time_
+            << " ago at leader log floor " << first_needs_remote_bootstrap_floor_
+            << "; the floor has advanced by "
+            << request.log_floor_index() - first_needs_remote_bootstrap_floor_ << " and "
+            << requests_since_needs_remote_bootstrap_ << " requests have been refused since";
+
+        const auto& committed_config = state_->GetCommittedConfigUnlocked();
+        const RaftPeerPB* caller = nullptr;
+        for (const auto& peer : committed_config.peers()) {
+          if (request.caller_uuid() == Slice(peer.permanent_uuid())) {
+            caller = &peer;
+            break;
+          }
+        }
+        if (caller && caller->member_type() == PeerMemberType::VOTER) {
+          needs_remote_bootstrap_clbk_();
+        } else {
+          YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 60)
+              << "Not acting on the log floor from leader " << request.caller_uuid().ToBuffer()
+              << ": "
+              << (caller ? Format("it is a $0, not a VOTER,",
+                                  PeerMemberType_Name(caller->member_type()))
+                         : std::string("it is not"))
+              << " in this replica's committed config: " << committed_config.ShortDebugString();
+        }
+      }
+    } else {
+      first_needs_remote_bootstrap_time_ = MonoTime();
     }
   }
 
@@ -2345,6 +2410,9 @@ Result<RaftConsensus::UpdateReplicaResult> RaftConsensus::UpdateReplica(
   // 3 - Enqueue the writes.
   auto last_from_leader = EnqueueWritesUnlocked(
       deduped_req, WriteEmpty(prev_committed_op_id != deduped_req.committed_op_id));
+  if (!deduped_req.messages.empty()) {
+    last_append_time_ = MonoTime::Now();
+  }
 
   if (PREDICT_FALSE(!deduped_req.messages.empty() &&
                     FLAGS_TEST_delay_update_consensus_before_mark_committed_ms != 0 &&
