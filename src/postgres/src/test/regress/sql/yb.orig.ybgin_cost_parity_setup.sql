@@ -1,10 +1,11 @@
--- Create database objects used by the ybgin cost parity test.
+-- Create database objects used by the ybgin cost parity tests.
 --
--- The parity test compares the planner's cost estimates for a single-table
--- query run with each of the scans that can serve it: an index scan of a
--- ybgin index, an index scan of an LSM index and a sequential scan.  It ranks
--- the scans by cost and by the work each one does (see the header of
--- yb.orig.ybgin_cost_parity.sql).
+-- yb.orig.ybgin_cost_parity compares the planner's cost estimates for a
+-- single-table query run with each of the scans that can serve it: an index
+-- scan of a ybgin index, an index scan of an LSM index and a sequential scan.
+-- It ranks the scans by cost and by the work each one does (see its header).
+-- yb.orig.ybgin_join_cost_parity does the same for a join to that table, run
+-- with each pair of a join method and a scan.
 set client_min_messages to 'warning';
 
 drop database if exists ybgin_cost_parity_test with (force);
@@ -17,8 +18,12 @@ create database ybgin_cost_parity_test with colocation = true;
 -- are not and are never printed.
 alter database ybgin_cost_parity_test set yb_explain_hide_non_deterministic_fields = off;
 alter database ybgin_cost_parity_test set yb_enable_cbo = on;
--- Keep plan shapes stable: every plan is one serial scan.
+-- Keep plan shapes stable: every scan is serial.
 alter database ybgin_cost_parity_test set max_parallel_workers_per_gather = 0;
+-- The join methods are ranked by cost alone.
+alter database ybgin_cost_parity_test set yb_prefer_bnl = false;
+-- A nested loop runs its inner side for every outer row (see join_methods).
+alter database ybgin_cost_parity_test set enable_memoize = off;
 
 \c ybgin_cost_parity_test
 set client_min_messages to 'warning';
@@ -286,3 +291,182 @@ from
     queries q,
     lateral explain_scan_json(null, q.query, false) plan,
     lateral (select plan->0->'Plan') r0(root);
+
+------------------------------------------------------------------------------
+-- Join framework, for yb.orig.ybgin_join_cost_parity.
+--
+-- o is the outer table of every join.  It has 50 rows, one for every 197th
+-- row of d, and each column holds a value that finds that row, or the rows
+-- that share its word, through an index of d:
+--   id, org, code, word : as in d.
+--   jdoc    : {"id": id}.
+--   tags_u  : {100000 + id}, the element that only this row has.
+--   tags_cu : {1, 100000 + id}: the element that every row has comes first.
+--   tags_m  : by id % 3: {3}, which a third of the rows of o have and which
+--             one row of d in three contains; NULL; or {2, 100000 + id},
+--             whose first element two rows of d in three have.
+--   tq_cu   : 'all & id<id>', and
+--   tq_uc   : 'id<id> & all': the lexeme that every row has and the one
+--             that only this row has, in either order.
+--   tag     : 100000 + id.  The statistics o_one_tag are on the expression
+--             array[1, tag], which builds the value of tags_cu.
+------------------------------------------------------------------------------
+create table o (
+    id int,
+    org int,
+    code text collate "C",
+    word text collate "C",
+    jdoc jsonb,
+    tags_u int[],
+    tags_cu int[],
+    tags_m int[],
+    tq_cu tsquery,
+    tq_uc tsquery,
+    tag int,
+    primary key (id asc)
+);
+
+insert into o
+select id, org, code, word, jsonb_build_object('id', id),
+       array[100000 + id], array[1, 100000 + id],
+       case id % 3 when 0 then array[3] when 2 then array[2, 100000 + id] end,
+       ('all & id' || id)::tsquery, ('id' || id || ' & all')::tsquery,
+       100000 + id
+from d
+where id % 197 = 0;
+
+create statistics o_one_tag on (array[1, tag]) from o;
+analyze o;
+
+------------------------------------------------------------------------------
+-- join_queries : joins of o to d or dC, aliased t, WITHOUT a hint.  prefix
+--                and labels are as in queries.  rows_first is the order of
+--                the two work counters that rank the query's methods (see
+--                the test's header).  whole_probes is whether every row of
+--                o probes t and every probe reads all of its rows: the
+--                query has no LIMIT and no probe stops at its first match.
+-- join_methods : a join method (bnl, nl or hj) with o as the outer side and
+--                one of the scans of methods for t, pinned by hints.  The
+--                label is the join's, then the scan's.  The hints of a
+--                nested loop rule out a Memoize above the scan of t, which
+--                a NestLoop hint allows whatever enable_memoize is.
+------------------------------------------------------------------------------
+create table join_queries (qid int primary key, descr text, query text,
+                           prefix text not null, labels text[] not null,
+                           rows_first boolean not null,
+                           whole_probes boolean not null);
+
+create table join_methods (label text primary key, hint text not null);
+insert into join_methods
+select j.label || '_' || m.label,
+       'Leading((o t)) ' || j.hint || ' ' || m.hint
+from (values ('bnl', 'YbBatchedNL(o t)'),
+             ('nl',  'NestLoop(o t) NoMemoize(o t)'),
+             ('hj',  'HashJoin(o t)')) j(label, hint),
+     methods m;
+
+-- The method label of a join plan: the join node's method, then the label of
+-- the scan of t.  A plan that does not have t on the inner side of the join
+-- gets no method's label.
+create function join_label(prefix text, plan jsonb) returns text
+language sql stable as
+$$
+    select case
+               when not jsonb_path_exists(
+                        j->'Plans'->1, 'strict $.** ? (@."Alias" == "t")')
+                   then 't is not the inner side: '
+               else ''
+           end
+        || case j->>'Node Type'
+               when 'YB Batched Nested Loop' then 'bnl'
+               when 'Nested Loop'            then 'nl'
+               when 'Hash Join'              then 'hj'
+               else coalesce(j->>'Node Type', 'no join')
+           end
+        || '_' || scan_label(prefix, t)
+    from jsonb_path_query_first(
+             plan, 'strict $.** ? (exists(@."Join Type"))') j,
+         jsonb_path_query_first(
+             plan, 'strict $.** ? (@."Alias" == "t")') t;
+$$;
+
+-- join_plans: the plan each (query, method) pair plans to, from a plain
+-- EXPLAIN, so nothing is executed.  Feeds the up-front plan validation
+-- (method_ok).
+create view join_plans as
+select
+    q.qid,
+    q.descr,
+    m.label,
+    join_label(q.prefix, plan)                           planned,
+    join_label(q.prefix, plan) = m.label                 method_ok
+from
+    join_queries q,
+    join_methods m,
+    lateral explain_scan_json(replace(m.hint, '@P@', q.prefix), q.query,
+                              false) plan
+where m.label = any (q.labels);
+
+-- join_costs: for every (query, method) pair, run the hinted EXPLAIN ANALYZE,
+-- then surface
+--   * the plan's cost,
+--   * the deterministic run-time work the plan did (rows_scanned and
+--     read_reqs, as in scan_costs),
+--   * of the scan of t: est_nexts, its estimate of the rows that one probe
+--     reads ("Estimated Nexts"), and probes, the times that it ran,
+--   * outer_rows, the rows that the scan of o returned.
+-- Wall-clock timings are intentionally not surfaced.
+create view join_costs as
+select
+    q.qid,
+    q.descr,
+    m.label,
+    (root->>'Startup Cost')::float8                      startup_cost,
+    (root->>'Total Cost')::float8                        total_cost,
+    (root->>'Actual Rows')::float8                       actual_rows,
+    coalesce((summary->>'Storage Rows Scanned')::float8, 0)   rows_scanned,
+    coalesce((summary->>'Storage Read Requests')::float8, 0)  read_reqs,
+    coalesce((t->>'Estimated Nexts')::float8, 0)         est_nexts,
+    (t->>'Actual Loops')::float8                         probes,
+    (o->>'Actual Rows')::float8                          outer_rows
+from
+    join_queries q,
+    join_methods m,
+    lateral explain_scan_json(replace(m.hint, '@P@', q.prefix), q.query) plan,
+    lateral (select plan->0, plan->0->'Plan') s0(summary, root),
+    lateral (
+        select jsonb_path_query_first(
+                   root, 'strict $.** ? (@."Alias" == "t")'),
+               jsonb_path_query_first(
+                   root, 'strict $.** ? (@."Alias" == "o")')
+    ) n(t, o)
+where m.label = any (q.labels);
+
+-- jcosts: join_costs as of one run, which the test fills, so that every
+-- report reads the same executions.
+create table jcosts as select * from join_costs with no data;
+
+-- join_ranks: jcosts with each method's rank among the methods of its query,
+-- by cost and by work.  The work counters are compared in the order that the
+-- query's rows_first gives.
+create view join_ranks as
+select
+    c.*,
+    rank() over (partition by c.qid
+                 order by c.total_cost, c.startup_cost)  cost_rank,
+    rank() over (partition by c.qid
+                 order by case when q.rows_first then c.rows_scanned
+                               else c.read_reqs end,
+                          case when q.rows_first then c.read_reqs
+                               else c.rows_scanned end)  rt_rank
+from jcosts c join join_queries q using (qid);
+
+-- join_choice: the method the planner picks when the hint fixes only the
+-- join order, from a plain EXPLAIN.
+create view join_choice as
+select
+    q.qid,
+    join_label(q.prefix, plan)                           chosen
+from
+    join_queries q,
+    lateral explain_scan_json('Leading((o t))', q.query, false) plan;

@@ -426,6 +426,8 @@ YbgStatus
 YbgStatusData
 YbgTypeDesc
 YbginBuildState
+YbginColumnEntries
+YbginEntryFrequency
 YbginRequiredEntry
 YbginScanOpaque
 YbginScanOpaqueData

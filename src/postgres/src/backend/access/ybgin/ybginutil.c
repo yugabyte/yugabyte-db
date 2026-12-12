@@ -53,6 +53,28 @@ typedef struct YbginRequiredEntry
 } YbginRequiredEntry;
 
 /*
+ * An entry that the statistics of an indexed column hold, with the index rows
+ * of that entry as a fraction of the table's rows.
+ */
+typedef struct YbginEntryFrequency
+{
+	Datum		entry;
+	Selectivity frequency;
+} YbginEntryFrequency;
+
+/*
+ * The entries that the statistics of an indexed column hold.
+ */
+typedef struct YbginColumnEntries
+{
+	YbginEntryFrequency *items;
+	int			nitems;
+	int			maxitems;
+	Selectivity unlisted_frequency; /* assumed for an entry not among them */
+	bool		sorted;			/* in the order of ginCompareEntries() */
+} YbginColumnEntries;
+
+/*
  * Whether a scan that looks up 'required' reads the index rows of 'entry'.
  * For a partial match the opclass decides, as in collectMatchBitmap().  The
  * opclass's answer agrees with the scan as long as the range of entries that
@@ -80,99 +102,96 @@ ybgin_scan_reads_entry(GinState *ginstate, YbginRequiredEntry *required,
 }
 
 /*
- * Number of index rows that a scan that looks up 'required' reads for a base
- * row whose indexed column is 'value'.  The entries of 'value' are extracted
- * in 'tmpcxt', which is reset before returning.
+ * Adds 'entry' to 'col', with the index rows that have it as a fraction of
+ * the table's rows.
  */
-static int
-ybgin_index_rows_read_for_value(GinState *ginstate, Datum value,
-								YbginRequiredEntry *required,
-								MemoryContext tmpcxt)
+static void
+ybgin_add_column_entry(YbginColumnEntries *col, Datum entry,
+					   Selectivity frequency)
 {
-	MemoryContext oldcxt = MemoryContextSwitchTo(tmpcxt);
+	if (col->nitems >= col->maxitems)
+	{
+		col->maxitems = Max(col->maxitems * 2, 256);
+		col->items = col->items ?
+			repalloc(col->items, col->maxitems * sizeof(YbginEntryFrequency)) :
+			palloc(col->maxitems * sizeof(YbginEntryFrequency));
+	}
+
+	col->items[col->nitems].entry = entry;
+	col->items[col->nitems].frequency = frequency;
+	col->nitems++;
+}
+
+/*
+ * Adds the entries of 'value' to 'col', extracted as the index build
+ * extracts them.  'value' is a value of the indexed column that stands for
+ * 'frequency' of the table's rows.
+ */
+static void
+ybgin_add_value_entries(GinState *ginstate, YbginColumnEntries *col,
+						Datum value, Selectivity frequency)
+{
 	Datum	   *entries;
 	GinNullCategory *categories;
 	int32		nentries;
-	int			nread = 0;
 
 	entries = ginExtractEntries(ginstate, 1, value, false, &nentries,
 								&categories);
 	for (int32 i = 0; i < nentries; i++)
 	{
-		if (categories[i] == GIN_CAT_NORM_KEY &&
-			ybgin_scan_reads_entry(ginstate, required, entries[i]))
-			nread++;
+		if (categories[i] == GIN_CAT_NORM_KEY)
+			ybgin_add_column_entry(col, entries[i], frequency);
 	}
-
-	MemoryContextSwitchTo(oldcxt);
-	MemoryContextReset(tmpcxt);
-
-	return nread;
 }
 
 /*
- * Number of index rows that a scan that looks up 'required' reads, as a
- * fraction of the table's rows and as far as the column's statistics tell.
- * The scan reads one index row for each base row that has the entry.  For a
- * partial match the scan reads the index rows of every entry that the opclass
- * accepts, so a base row counts once for each of its accepted entries.
+ * ybgin_collect_column_entries
+ *	  The entries of the indexed column and the index rows of each, as far as
+ *	  the column's statistics tell.
  *
  * Where ANALYZE collects the frequencies of the column's elements and the
  * elements are the index's entries, as for a tsvector or an array column,
- * the fraction is the sum of the frequencies of the listed elements that the
- * scan reads.  Otherwise the column's most common values and its histogram
- * stand for the column: the entries of each such value are extracted as the
- * index build extracts them, the way generic_restriction_selectivity()
- * applies an operator to those values.
+ * the listed elements are the entries.  Otherwise the column's most common
+ * values and its histogram stand for the column: the entries of each such
+ * value are extracted, the way generic_restriction_selectivity() applies an
+ * operator to those values.
+ *
+ * The entries stay in the current memory context, with the statistics that
+ * they point into.
  */
-static Selectivity
-ybgin_entry_frequency(GinState *ginstate, VariableStatData *vardata,
-					  YbginRequiredEntry *required)
+static void
+ybgin_collect_column_entries(GinState *ginstate, VariableStatData *vardata,
+							 YbginColumnEntries *col)
 {
 	Form_pg_statistic stats =
 		(Form_pg_statistic) GETSTRUCT(vardata->statsTuple);
-	Selectivity frequency = 0.0;
 	double		sumcommon = 0.0;
-	double		histogram_rows_read = 0.0;
 	AttStatsSlot sslot;
-	MemoryContext tmpcxt;
 
+	memset(col, 0, sizeof(YbginColumnEntries));
+
+	/* The numbers end with the minimum and the maximum frequency. */
 	if (get_attstatsslot(&sslot, vardata->statsTuple,
 						 STATISTIC_KIND_MCELEM, InvalidOid,
-						 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
+						 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS) &&
+		sslot.valuetype == TupleDescAttr(ginstate->origTupdesc, 0)->atttypid &&
+		sslot.nnumbers >= sslot.nvalues + 2)
 	{
-		/* The numbers end with the minimum and the maximum frequency. */
-		if (sslot.valuetype ==
-			TupleDescAttr(ginstate->origTupdesc, 0)->atttypid &&
-			sslot.nnumbers >= sslot.nvalues + 2)
-		{
-			for (int i = 0; i < sslot.nvalues; i++)
-			{
-				if (ybgin_scan_reads_entry(ginstate, required,
-										   sslot.values[i]))
-					frequency += sslot.numbers[i];
-			}
+		/* Element frequencies are fractions of the non-null rows. */
+		double		nonnull = 1.0 - stats->stanullfrac;
 
-			/*
-			 * ANALYZE stores a minimum frequency after the listed elements,
-			 * and an element that is not listed is at most that frequent.
-			 * Where the scan reads no listed element, take half of the
-			 * minimum, as arraycontsel() and tsmatchsel() do.  A partial match
-			 * can accept elements that are not listed besides listed ones; the
-			 * rows of the unlisted are not counted.
-			 */
-			frequency = Max(frequency, sslot.numbers[sslot.nvalues] / 2);
-			/* Element frequencies are fractions of the non-null rows. */
-			frequency *= 1.0 - stats->stanullfrac;
-			free_attstatsslot(&sslot);
-			return frequency;
-		}
-		free_attstatsslot(&sslot);
+		for (int i = 0; i < sslot.nvalues; i++)
+			ybgin_add_column_entry(col, sslot.values[i],
+								   sslot.numbers[i] * nonnull);
+
+		/*
+		 * ANALYZE stores a minimum frequency after the listed elements, and
+		 * an element that is not listed is at most that frequent.  Take half
+		 * of the minimum for it, as arraycontsel() and tsmatchsel() do.
+		 */
+		col->unlisted_frequency = sslot.numbers[sslot.nvalues] / 2 * nonnull;
+		return;
 	}
-
-	tmpcxt = AllocSetContextCreate(CurrentMemoryContext,
-								   "ybgin entry frequency",
-								   ALLOCSET_DEFAULT_SIZES);
 
 	if (get_attstatsslot(&sslot, vardata->statsTuple,
 						 STATISTIC_KIND_MCV, InvalidOid,
@@ -181,35 +200,190 @@ ybgin_entry_frequency(GinState *ginstate, VariableStatData *vardata,
 		for (int i = 0; i < sslot.nvalues; i++)
 		{
 			sumcommon += sslot.numbers[i];
-			frequency += sslot.numbers[i] *
-				ybgin_index_rows_read_for_value(ginstate, sslot.values[i],
-												required, tmpcxt);
+			ybgin_add_value_entries(ginstate, col, sslot.values[i],
+									sslot.numbers[i]);
 		}
-		free_attstatsslot(&sslot);
 	}
 
 	if (get_attstatsslot(&sslot, vardata->statsTuple,
 						 STATISTIC_KIND_HISTOGRAM, InvalidOid,
 						 ATTSTATSSLOT_VALUES))
 	{
+		/*
+		 * The histogram stands for the rows whose value is neither null nor
+		 * a most common value.
+		 */
+		Selectivity each = Max(1.0 - stats->stanullfrac - sumcommon, 0.0) /
+			sslot.nvalues;
+
 		for (int i = 0; i < sslot.nvalues; i++)
+			ybgin_add_value_entries(ginstate, col, sslot.values[i], each);
+	}
+}
+
+/* qsort_arg comparator of the entries of a YbginColumnEntries */
+static int
+ybgin_compare_column_entries(const void *a, const void *b, void *arg)
+{
+	return ginCompareEntries((GinState *) arg, 1,
+							 ((const YbginEntryFrequency *) a)->entry,
+							 GIN_CAT_NORM_KEY,
+							 ((const YbginEntryFrequency *) b)->entry,
+							 GIN_CAT_NORM_KEY);
+}
+
+/*
+ * ybgin_entry_frequency
+ *	  Number of index rows that a scan that looks up 'required' reads, as a
+ *	  fraction of the table's rows and as far as 'col' tells.
+ *
+ * The scan reads one index row for each base row that has the entry.  For a
+ * partial match the scan reads the index rows of every entry that the opclass
+ * accepts, so a base row counts once for each of its accepted entries.  A
+ * partial match can accept entries that 'col' does not hold besides ones
+ * that it holds; the rows of those are not counted.
+ */
+static Selectivity
+ybgin_entry_frequency(GinState *ginstate, YbginColumnEntries *col,
+					  YbginRequiredEntry *required)
+{
+	bool		in_order = col->sorted && !required->partial_match;
+	Selectivity frequency = 0.0;
+	int			first = 0;
+
+	if (in_order)
+	{
+		int			end = col->nitems;
+
+		/* Skip to the first entry that is not below the one looked up. */
+		while (first < end)
 		{
-			histogram_rows_read += (double)
-				ybgin_index_rows_read_for_value(ginstate, sslot.values[i],
-												required, tmpcxt) /
-				sslot.nvalues;
+			int			mid = first + (end - first) / 2;
+
+			if (ginCompareEntries(ginstate, 1, col->items[mid].entry,
+								  GIN_CAT_NORM_KEY, required->key,
+								  GIN_CAT_NORM_KEY) < 0)
+				first = mid + 1;
+			else
+				end = mid;
 		}
-		free_attstatsslot(&sslot);
 	}
 
-	MemoryContextDelete(tmpcxt);
+	for (int i = first; i < col->nitems; i++)
+	{
+		if (ybgin_scan_reads_entry(ginstate, required, col->items[i].entry))
+			frequency += col->items[i].frequency;
+		else if (in_order)
+			break;
+	}
 
-	/*
-	 * The histogram stands for the rows whose value is neither null nor a
-	 * most common value.
-	 */
-	frequency += Max(1.0 - stats->stanullfrac - sumcommon, 0.0) *
-		histogram_rows_read;
+	return Max(frequency, col->unlisted_frequency);
+}
+
+/*
+ * Sets 'required' to the entry that a scan with 'query' looks up, and returns
+ * false where the query has none.
+ *
+ * A scan binds one entry of the query, its required entry.  startScanEntry()
+ * estimates no frequency for an entry, so startScanKey() leaves the entries
+ * in the order in which the opclass extracts them from the query, and the
+ * required entry of a scan that ybgin can run is the first.
+ */
+static bool
+ybgin_required_entry(GinState *ginstate, Datum query, StrategyNumber strategy,
+					 YbginRequiredEntry *required)
+{
+	Datum	   *entries;
+	int32		nentries = 0;
+	bool	   *partial_matches = NULL;
+	Pointer    *extra_data = NULL;
+	bool	   *nullFlags = NULL;
+	int32		searchMode = GIN_SEARCH_MODE_DEFAULT;
+
+	/* As in ginNewScanKey() */
+	entries = (Datum *)
+		DatumGetPointer(FunctionCall7Coll(&ginstate->extractQueryFn[0],
+										  ginstate->supportCollation[0],
+										  query,
+										  PointerGetDatum(&nentries),
+										  UInt16GetDatum(strategy),
+										  PointerGetDatum(&partial_matches),
+										  PointerGetDatum(&extra_data),
+										  PointerGetDatum(&nullFlags),
+										  PointerGetDatum(&searchMode)));
+
+	if (nentries < 1 || (nullFlags && nullFlags[0]))
+		return false;
+
+	required->key = entries[0];
+	required->partial_match = ginstate->canPartialMatch[0] &&
+		partial_matches && partial_matches[0];
+	required->strategy = strategy;
+	required->extra_data = extra_data ? extra_data[0] : NULL;
+	return true;
+}
+
+/*
+ * ybgin_entry_frequency_over_queries
+ *	  ybgin_entry_frequency() of a scan whose query is a value of another
+ *	  relation, as in the inner scan of a nested loop join, averaged over the
+ *	  rows of that relation.
+ *
+ * 'queries' has the statistics of the query: its most common values and its
+ * histogram stand for its values, and a null has no index rows to read.  The
+ * result is zero, for no estimate, where the statistics hold no value, where
+ * a value has no entry to look up, and where a value has a partial match,
+ * which would take a pass over 'col' for each value.
+ */
+static Selectivity
+ybgin_entry_frequency_over_queries(GinState *ginstate, YbginColumnEntries *col,
+								   VariableStatData *queries,
+								   StrategyNumber strategy)
+{
+	Form_pg_statistic stats =
+		(Form_pg_statistic) GETSTRUCT(queries->statsTuple);
+	Selectivity frequency = 0.0;
+	double		sumcommon = 0.0;
+	AttStatsSlot sslot;
+	YbginRequiredEntry required;
+
+	qsort_arg(col->items, col->nitems, sizeof(YbginEntryFrequency),
+			  ybgin_compare_column_entries, ginstate);
+	col->sorted = true;
+
+	if (get_attstatsslot(&sslot, queries->statsTuple,
+						 STATISTIC_KIND_MCV, InvalidOid,
+						 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
+	{
+		for (int i = 0; i < sslot.nvalues; i++)
+		{
+			if (!ybgin_required_entry(ginstate, sslot.values[i], strategy,
+									  &required) ||
+				required.partial_match)
+				return 0.0;
+			sumcommon += sslot.numbers[i];
+			frequency += sslot.numbers[i] *
+				ybgin_entry_frequency(ginstate, col, &required);
+		}
+	}
+
+	if (get_attstatsslot(&sslot, queries->statsTuple,
+						 STATISTIC_KIND_HISTOGRAM, InvalidOid,
+						 ATTSTATSSLOT_VALUES))
+	{
+		Selectivity each = Max(1.0 - stats->stanullfrac - sumcommon, 0.0) /
+			sslot.nvalues;
+
+		for (int i = 0; i < sslot.nvalues; i++)
+		{
+			if (!ybgin_required_entry(ginstate, sslot.values[i], strategy,
+									  &required) ||
+				required.partial_match)
+				return 0.0;
+			frequency += each *
+				ybgin_entry_frequency(ginstate, col, &required);
+		}
+	}
 
 	return frequency;
 }
@@ -219,18 +393,17 @@ ybgin_entry_frequency(GinState *ginstate, VariableStatData *vardata,
  *	  Fraction of the table's rows that a scan with 'indexquals' fetches,
  *	  where 'qual_selec' is the fraction that satisfy them.
  *
- * A scan binds one entry of the query, its required entry.  The scan reads
- * the index rows of that entry or, for a partial match, of every entry that
- * the opclass accepts, and fetches the base row of each index row.  The
- * other entries of the query take part only in the recheck of the fetched
- * rows.  startScanEntry() estimates no frequency for an entry, so
- * startScanKey() leaves the entries in the order in which the opclass
- * extracts them from the query, and the required entry of a scan that ybgin
- * can run is the first.
+ * The scan reads the index rows of its required entry or, for a partial
+ * match, of every entry that the opclass accepts, and fetches the base row
+ * of each index row.  The other entries of the query take part only in the
+ * recheck of the fetched rows.
  *
  * The fetched fraction is ybgin_entry_frequency() of the required entry, no
- * less than 'qual_selec' and no more than one.  Where the query is not a
- * constant or the column has no statistics, the fraction is 'qual_selec'.
+ * less than 'qual_selec' and no more than one.  The query is a constant, or
+ * it is a value of another relation that has statistics, and then the
+ * fraction is the average for a row of that relation.  Where the query is
+ * neither or the indexed column has no statistics, the fraction is
+ * 'qual_selec'.
  */
 static Selectivity
 ybgin_required_entry_selectivity(PlannerInfo *root, IndexOptInfo *index,
@@ -238,66 +411,77 @@ ybgin_required_entry_selectivity(PlannerInfo *root, IndexOptInfo *index,
 								 Selectivity qual_selec)
 {
 	OpExpr	   *clause;
-	Node	   *operand;
+	Node	   *query;
+	bool		query_is_const;
 	int			strategy;
 	Oid			lefttype;
 	Oid			righttype;
-	Datum	   *entries;
-	int32		nentries = 0;
-	bool	   *partial_matches = NULL;
-	Pointer    *extra_data = NULL;
-	bool	   *nullFlags = NULL;
-	int32		searchMode = GIN_SEARCH_MODE_DEFAULT;
-	YbginRequiredEntry required;
 	VariableStatData vardata;
+	VariableStatData queries;
 	Selectivity frequency = 0.0;
 
 	if (list_length(indexquals) != 1)
 		return qual_selec;
 	clause = castNode(OpExpr, linitial_node(RestrictInfo, indexquals)->clause);
 
-	/* As in gincost_opexpr(), the query must reduce to a constant. */
-	operand = estimate_expression_value(root, (Node *) lsecond(clause->args));
-	if (IsA(operand, RelabelType))
-		operand = (Node *) ((RelabelType *) operand)->arg;
-	if (!IsA(operand, Const) || ((Const *) operand)->constisnull)
+	/* As in gincost_opexpr() */
+	query = estimate_expression_value(root, (Node *) lsecond(clause->args));
+	if (IsA(query, RelabelType))
+		query = (Node *) ((RelabelType *) query)->arg;
+	query_is_const = IsA(query, Const);
+	if (query_is_const && ((Const *) query)->constisnull)
 		return qual_selec;
 
 	get_op_opfamily_properties(clause->opno, index->opfamily[0], false,
 							   &strategy, &lefttype, &righttype);
 
-	/* As in ginNewScanKey() */
-	entries = (Datum *)
-		DatumGetPointer(FunctionCall7Coll(&ginstate->extractQueryFn[0],
-										  ginstate->supportCollation[0],
-										  ((Const *) operand)->constvalue,
-										  PointerGetDatum(&nentries),
-										  UInt16GetDatum(strategy),
-										  PointerGetDatum(&partial_matches),
-										  PointerGetDatum(&extra_data),
-										  PointerGetDatum(&nullFlags),
-										  PointerGetDatum(&searchMode)));
-
-	if (nentries < 1 || (nullFlags && nullFlags[0]))
-		return qual_selec;
-
-	required.key = entries[0];
-	required.partial_match = ginstate->canPartialMatch[0] &&
-		partial_matches && partial_matches[0];
-	required.strategy = strategy;
-	required.extra_data = extra_data ? extra_data[0] : NULL;
-
 	examine_variable(root, (Node *) linitial(clause->args),
 					 index->rel->relid, &vardata);
+	if (!query_is_const)
+		examine_variable(root, query, 0, &queries);
+
 	if (HeapTupleIsValid(vardata.statsTuple) &&
 		statistic_proc_security_check(&vardata,
 									  ginstate->extractValueFn[0].fn_oid) &&
 		statistic_proc_security_check(&vardata,
-									  ginstate->compareFn[0].fn_oid) &&
-		(!required.partial_match ||
-		 statistic_proc_security_check(&vardata,
-									   ginstate->comparePartialFn[0].fn_oid)))
-		frequency = ybgin_entry_frequency(ginstate, &vardata, &required);
+									  ginstate->compareFn[0].fn_oid))
+	{
+		MemoryContext tmpcxt = AllocSetContextCreate(CurrentMemoryContext,
+													 "ybgin entry frequency",
+													 ALLOCSET_DEFAULT_SIZES);
+		MemoryContext oldcxt = MemoryContextSwitchTo(tmpcxt);
+		YbginColumnEntries col;
+		YbginRequiredEntry required;
+
+		if (query_is_const)
+		{
+			if (ybgin_required_entry(ginstate, ((Const *) query)->constvalue,
+									 strategy, &required) &&
+				(!required.partial_match ||
+				 statistic_proc_security_check(&vardata,
+											   ginstate->comparePartialFn[0].fn_oid)))
+			{
+				ybgin_collect_column_entries(ginstate, &vardata, &col);
+				frequency = ybgin_entry_frequency(ginstate, &col, &required);
+			}
+		}
+		else if (HeapTupleIsValid(queries.statsTuple) &&
+				 statistic_proc_security_check(&queries,
+											   ginstate->extractQueryFn[0].fn_oid) &&
+				 statistic_proc_security_check(&queries,
+											   ginstate->compareFn[0].fn_oid))
+		{
+			ybgin_collect_column_entries(ginstate, &vardata, &col);
+			frequency = ybgin_entry_frequency_over_queries(ginstate, &col,
+														   &queries, strategy);
+		}
+
+		MemoryContextSwitchTo(oldcxt);
+		MemoryContextDelete(tmpcxt);
+	}
+
+	if (!query_is_const)
+		ReleaseVariableStats(queries);
 	ReleaseVariableStats(vardata);
 
 	return Min(Max(qual_selec, frequency), 1.0);
