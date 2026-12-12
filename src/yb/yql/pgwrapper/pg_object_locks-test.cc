@@ -765,6 +765,43 @@ TEST_F(PgObjectLocksImplicitTablegroupTest, MoveSeesDefaultTablegroupInTablespac
   ASSERT_EQ(ASSERT_RESULT(TablespaceOf(conn, "t2")), "ts2");
 }
 
+// ALTER ... ALL IN TABLESPACE collects the pg_class rows of the tablespace and locks each relation
+// as it goes. While it waits on the lock of an earlier relation, another session can drop a later
+// one; once the move resumes it must skip the dropped relation rather than crash on it (#40460).
+TEST_F(PgObjectLocksTestRF1, MoveAllInTablespaceSkipsConcurrentlyDroppedIndex) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLESPACE ts LOCATION '/data'"));
+  ASSERT_OK(conn.Execute("CREATE TABLESPACE ts2 LOCATION '/data'"));
+  // t1 is created first so that the move reaches it, and blocks, before it reaches t2_v_idx.
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (k INT PRIMARY KEY) TABLESPACE ts"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (k INT PRIMARY KEY, v INT) TABLESPACE ts"));
+  ASSERT_OK(conn.Execute("CREATE INDEX t2_v_idx ON t2 (v) TABLESPACE ts"));
+
+  auto holder = ASSERT_RESULT(Connect());
+  auto mover = ASSERT_RESULT(Connect());
+  auto dropper = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(holder.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(holder.Fetch("SELECT * FROM t1"));
+  auto move_future = std::async(std::launch::async, [&]() {
+    return mover.Execute("ALTER TABLE ALL IN TABLESPACE ts SET TABLESPACE ts2");
+  });
+  ASSERT_OK(WaitFor([&]() {
+    return NumWaitingLocks() >= 1 || NumWaitingLocksOnMaster() >= 1;
+  }, 10s * kTimeMultiplier, "Timed out waiting for the move to wait on t1"));
+
+  ASSERT_OK(dropper.Execute("DROP INDEX t2_v_idx"));
+  ASSERT_OK(holder.CommitTransaction());
+  ASSERT_OK(move_future.get());
+
+  auto checker = ASSERT_RESULT(Connect());
+  for (const auto* table : {"t1", "t2"}) {
+    ASSERT_EQ(ASSERT_RESULT(checker.FetchRow<std::string>(Format(
+        "SELECT s.spcname FROM pg_class c JOIN pg_tablespace s ON s.oid = c.reltablespace "
+        "WHERE c.oid = '$0'::regclass", table))), "ts2");
+  }
+}
+
 // A DDL blocked on a conflicting object lock used to fail with a transport timeout naming neither
 // the lock nor the holder. This only happens with lock_timeout at its default of 0; setting it arms
 // postgres' timer, which already reports the conflict correctly, so the test shortens the fallback
