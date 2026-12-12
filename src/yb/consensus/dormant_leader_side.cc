@@ -59,8 +59,8 @@ struct Change {
   DormantAdded added;
 };
 
-// From the preparation of the leases in force. The retry of a lost response is in flight 1.75
-// periods after it, at least a quarter period earlier (see the design doc).
+// From the preparation of the leases in force. The retry of a lost response is in flight 1.5
+// periods after it, at least half a period earlier (see the design doc).
 CoarseDuration WakeDelay() {
   return DormantFailureHorizon() / 2;
 }
@@ -141,7 +141,9 @@ DormantLeaderSide::~DormantLeaderSide() {
 
 void DormantLeaderSide::Start() {
   rpc::PeriodicTimer::Options options;
-  options.jitter_pct = kNodeHeartbeatJitter;
+  // One timer serves every follower, so there is nothing to spread out, and jitter would lengthen
+  // the gap between heartbeats that the wake time must cover.
+  options.jitter_pct = 0;
   timer_ = rpc::PeriodicTimer::Create(
       local_.messenger, [this] { SendHeartbeats(); }, NodeHeartbeatPeriod(), options);
   timer_->Start();

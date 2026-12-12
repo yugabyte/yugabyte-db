@@ -62,10 +62,9 @@ CoarseDuration NodeHeartbeatPeriod() {
 }
 
 CoarseDuration MaxNodeHeartbeatSkew() {
-  // A tick sends to every follower, ticks are at most 1 + jitter periods apart, and a call ends
-  // within its timeout, before the next tick.
-  return std::chrono::duration_cast<CoarseDuration>(
-      NodeHeartbeatPeriod() * (1 + kNodeHeartbeatJitter));
+  // A tick sends to every follower, ticks are a period apart, and a call ends within its timeout,
+  // before the next tick.
+  return NodeHeartbeatPeriod();
 }
 
 CoarseDuration MaxDormantEntryRoundTrip() {

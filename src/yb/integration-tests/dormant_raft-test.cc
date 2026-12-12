@@ -747,8 +747,8 @@ TEST_F(DormantRaftManyTabletsTest, EntriesShareNodeHeartbeats) {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_raft_enable_dormant_tablets) = true;
     ASSERT_OK(WaitAllDormant());
     auto elapsed = MonoDelta(CoarseMonoClock::Now() - start).ToSeconds();
-    // Timer ticks at least 0.75 periods apart, sends for entries at least half a period apart.
-    auto max_sent = static_cast<int64_t>(elapsed / period * (1 / 0.75 + 2)) + 2;
+    // Timer ticks a period apart, sends for entries at least half a period apart.
+    auto max_sent = static_cast<int64_t>(elapsed / period * 3) + 2;
     for (size_t j = 0; j != followers.size(); ++j) {
       auto sent = leader.TEST_NumHeartbeats(followers[j]) - sent_before[j];
       LOG(INFO) << "Entered in " << elapsed << "s with " << sent << " node heartbeats to "

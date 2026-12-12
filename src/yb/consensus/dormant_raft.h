@@ -45,9 +45,6 @@ CoarseDuration MaxNodeHeartbeatSkew();
 // node heartbeats to it would time out.
 CoarseDuration MaxDormantEntryRoundTrip();
 
-// The node heartbeat timer's jitter.
-constexpr double kNodeHeartbeatJitter = 0.25;
-
 CoarseDuration NodeHeartbeatTimeout();
 
 // Both sides combine their tablets in id order. Murmur instead of boost::hash_combine: the leader
