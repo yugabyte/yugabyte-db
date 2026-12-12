@@ -128,6 +128,8 @@
 #include "pg_yb_utils.h"
 #include "replication/yb_apply_progress.h"
 #include "tcop/tcopprot.h"
+#include "utils/uuid.h"
+#include "yb/yql/pggate/ybc_pggate.h"
 
 List	   *table_states_not_ready = NIL;
 
@@ -136,6 +138,7 @@ static StringInfo copybuf = NULL;
 /* YB declarations */
 static void YbExitIfNoApplyWorker(void);
 pg_noreturn static void YbExitNoApplyWorker(void);
+static const char *yb_universe_uuid_hex(void);
 
 /*
  * Wait until the relation sync state is set in the catalog to the expected
@@ -1298,6 +1301,19 @@ void
 ReplicationSlotNameForTablesync(Oid suboid, Oid relid,
 								char *syncslotname, Size szslot)
 {
+	/*
+	 * YB: every node has its own system identifier, and the slot is looked up
+	 * again by name from whichever node resumes the sync or drops the
+	 * subscription.  The universe UUID is what the nodes share.  With it the
+	 * name is at most 62 characters, which still fits a slot name.
+	 */
+	if (IsYugaByteEnabled())
+	{
+		snprintf(syncslotname, szslot, "pg_%u_sync_%u_%s", suboid, relid,
+				 yb_universe_uuid_hex());
+		return;
+	}
+
 	snprintf(syncslotname, szslot, "pg_%u_sync_%u_" UINT64_FORMAT, suboid,
 			 relid, GetSystemIdentifier());
 }
@@ -1881,4 +1897,38 @@ YbResetCatalogReadState(void)
 	YbInvalidateCatalogSnapshot();
 	YbResetTransactionReadPoint(true /* is_catalog_snapshot */ );
 	YbResetTransactionReadPoint(false /* is_catalog_snapshot */ );
+}
+
+/*
+ * YB: The universe UUID without its dashes, so that it can be part of a
+ * replication slot name.  It never changes, so it is fetched once per process.
+ */
+static const char *
+yb_universe_uuid_hex(void)
+{
+	static char hex[2 * UUID_LEN + 1] = "";
+
+	if (hex[0] == '\0')
+	{
+		YbcServerDescriptor *servers = NULL;
+		size_t		nservers = 0;
+		char		buf[sizeof(hex)];
+		size_t		len = 0;
+		const char *c;
+
+		HandleYBStatus(YBCGetTabletServerHosts(&servers, &nservers));
+		for (c = nservers > 0 ? servers[0].universe_uuid : ""; *c; c++)
+		{
+			if (*c != '-' && len < sizeof(buf) - 1)
+				buf[len++] = *c;
+		}
+		buf[len] = '\0';
+
+		if (len != 2 * UUID_LEN)
+			ereport(ERROR,
+					(errcode(ERRCODE_INTERNAL_ERROR),
+					 errmsg("could not determine the universe UUID")));
+		strlcpy(hex, buf, sizeof(hex));
+	}
+	return hex;
 }

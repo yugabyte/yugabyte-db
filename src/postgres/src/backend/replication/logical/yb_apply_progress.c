@@ -109,6 +109,8 @@ static bool yb_progress_missing = false;
  * is recorded or skipped, which is how apply behaved before; that is decided
  * once per process.  Like ybNotificationsRel(), only the fields the YB DML
  * helpers read are populated.
+ *
+ * Needs a transaction: the first call looks yb_system up in pg_database.
  */
 static Relation
 yb_progress_relation(bool warn_if_missing)
@@ -117,6 +119,8 @@ yb_progress_relation(bool warn_if_missing)
 	Oid			relfilenode = InvalidOid;
 	MemoryContext oldcxt;
 	Form_pg_class rel_form;
+
+	Assert(IsTransactionState());
 
 	if (yb_progress_rel || yb_progress_missing)
 		return yb_progress_rel;
@@ -178,22 +182,29 @@ yb_progress_key_slot(Relation rel, Oid subid, Oid relid)
 bool
 YbReadApplyProgress(Oid subid, Oid relid, uint64 *commit_ht, XLogRecPtr *end_lsn)
 {
-	Relation	rel = yb_progress_relation(true /* warn_if_missing */ );
+	Relation	rel;
 	TupleTableSlot *slot;
 	HeapTuple	tuple = NULL;
+	MemoryContext oldcxt = CurrentMemoryContext;
 	bool		started_tx = false;
-	bool		found;
+	bool		found = false;
 
 	*commit_ht = 0;
 	*end_lsn = InvalidXLogRecPtr;
-	if (!rel)
-		return false;
 
+	/*
+	 * A tablesync worker first gets here from apply_handle_begin(), outside
+	 * any transaction.
+	 */
 	if (!IsTransactionState())
 	{
 		StartTransactionCommand();
 		started_tx = true;
 	}
+
+	rel = yb_progress_relation(true /* warn_if_missing */ );
+	if (!rel)
+		goto done;
 
 	slot = yb_progress_key_slot(rel, subid, relid);
 	ExecStoreVirtualTuple(slot);
@@ -211,8 +222,12 @@ YbReadApplyProgress(Oid subid, Oid relid, uint64 *commit_ht, XLogRecPtr *end_lsn
 	}
 	ExecDropSingleTupleTableSlot(slot);
 
+done:
 	if (started_tx)
+	{
 		CommitTransactionCommand();
+		MemoryContextSwitchTo(oldcxt);
+	}
 	return found;
 }
 
@@ -228,7 +243,6 @@ YbWriteApplyProgress(Oid subid, Oid relid, uint64 commit_ht, XLogRecPtr end_lsn)
 
 	if (!rel)
 		return;
-	Assert(IsTransactionState());
 
 	slot = yb_progress_key_slot(rel, subid, relid);
 	slot->tts_values[2] = Int64GetDatum((int64) commit_ht);
@@ -252,7 +266,6 @@ YbDeleteApplyProgress(Oid subid, Oid relid)
 
 	if (!rel)
 		return;
-	Assert(IsTransactionState());
 
 	estate = CreateExecutorState();
 	slot = yb_progress_key_slot(rel, subid, relid);

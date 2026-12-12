@@ -52,6 +52,19 @@ PGC_POSTMASTER setting on a running server, and without it the last
 subscription never gets a tablesync worker and the test waits forever instead
 of failing.  Neither setting can be changed at runtime; restart the cluster.
 
+A subscriber with more than one node
+------------------------------------
+
+    SUB_JOIN_ADDRS="127.0.0.3 127.0.0.4" ./start_yb_clusters.sh pgoutput
+
+joins further nodes to the subscriber; PUB_ADDR and SUB_ADDR move the first
+node of each cluster off 127.0.0.1 and 127.0.0.2.  The apply worker runs on
+whichever node holds the subscription's advisory lock, and its log and worker
+state are local to that node, while the harness reads them from the one node in
+YB_SUBSCRIBER_CONNSTR.  So run the suite against a single-node subscriber, and
+use the extra nodes for the tests written for them: 206_yb_tablesync_slot_name
+moves the apply worker to another node when there is one.
+
 Extra flags for a YugabyteDB publisher
 --------------------------------------
 

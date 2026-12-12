@@ -23,8 +23,11 @@ YB_SRC="${YB_SRC_ROOT:-$(cd "$(dirname "$0")/../../../../.." && pwd)}"
 YUGABYTED="$YB_SRC/bin/yugabyted"
 PUB_DIR="${PUB_BASE_DIR:-/tmp/yb_subscription_tap/ybpub}"
 SUB_DIR="${SUB_BASE_DIR:-/tmp/yb_subscription_tap/ybsub}"
-PUB_ADDR=127.0.0.1
-SUB_ADDR=127.0.0.2
+PUB_ADDR="${PUB_ADDR:-127.0.0.1}"
+SUB_ADDR="${SUB_ADDR:-127.0.0.2}"
+# More subscriber nodes, space separated, each joined to SUB_ADDR.  The apply
+# worker can run on any node, so tests that move it need at least one.
+SUB_JOIN_ADDRS="${SUB_JOIN_ADDRS:-}"
 
 # The publisher's replica identity is the variable under test.  It must be the
 # gflag, not only the GUC: the master builds the stream's replica-identity map
@@ -64,10 +67,11 @@ yb_enable_replication_slot_exclusive_lock=on,wal_sender_timeout=6s,yb_enable_cbo
 
 start_one()
 {
-	local base_dir=$1 addr=$2 ri=$3 extra=$4
+	local base_dir=$1 addr=$2 ri=$3 extra=$4 join=$5
 	"$YUGABYTED" start \
 		--base_dir="$base_dir" \
 		--advertise_address="$addr" \
+		${join:+--join="$join"} \
 		--master_flags "master_auto_run_initdb=true,TEST_dcheck_for_missing_schema_packing=false,\
 ysql_yb_enable_pg_subscription=true,$ddl_flags" \
 		--tserver_flags "ysql_yb_enable_replication_commands=true,\
@@ -114,6 +118,9 @@ stop_one()
 echo "Stopping any running clusters..."
 stop_one "$PUB_DIR" "$PUB_ADDR"
 stop_one "$SUB_DIR" "$SUB_ADDR"
+for addr in $SUB_JOIN_ADDRS; do
+	stop_one "$SUB_DIR-$addr" "$addr"
+done
 
 echo "Starting publisher ($PUB_ADDR), replica identity $PUB_RI..."
 start_one "$PUB_DIR" "$PUB_ADDR" "$PUB_RI" ""
@@ -121,7 +128,11 @@ start_one "$PUB_DIR" "$PUB_ADDR" "$PUB_RI" ""
 # The subscriber's own tables' replica identity does not affect apply, so it is
 # held at DEFAULT in both modes to keep the publisher the only variable.
 echo "Starting subscriber ($SUB_ADDR)${SUB_EXTRA:+, $SUB_EXTRA}..."
-start_one "$SUB_DIR" "$SUB_ADDR" DEFAULT "$SUB_EXTRA"
+start_one "$SUB_DIR" "$SUB_ADDR" DEFAULT "$SUB_EXTRA" ""
+for addr in $SUB_JOIN_ADDRS; do
+	echo "Starting subscriber node $addr, joined to $SUB_ADDR..."
+	start_one "$SUB_DIR-$addr" "$addr" DEFAULT "$SUB_EXTRA" "$SUB_ADDR"
+done
 
 echo
 YSQLSH="$YB_SRC/build/latest/postgres/bin/ysqlsh"
@@ -144,7 +155,9 @@ wait_ready()
 
 echo "Waiting for YSQL on both clusters..."
 wait_ready "$PUB_ADDR"
-wait_ready "$SUB_ADDR"
+for addr in $SUB_ADDR $SUB_JOIN_ADDRS; do
+	wait_ready "$addr"
+done
 
 echo "Verifying the settings actually took effect:"
 "$YSQLSH" "host=$PUB_ADDR port=5433 user=yugabyte dbname=postgres" -t -A \
