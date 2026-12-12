@@ -1619,6 +1619,7 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 		XLogRecPtr	lsn_from_slot = InvalidXLogRecPtr;
 		char	   *snapshot_name;
 
+		yb_walrcv_create_slot_hybrid_time = yb_publisher_hybrid_time_slots;
 		snapshot_name = walrcv_create_slot(LogRepWorkerWalRcvConn,
 										   slotname, false /* permanent */ ,
 										   false /* two_phase */ ,

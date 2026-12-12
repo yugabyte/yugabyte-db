@@ -96,6 +96,7 @@ bool		hot_standby_feedback;
 static WalReceiverConn *wrconn = NULL;
 WalReceiverFunctionsType *WalReceiverFunctions = NULL;
 bool		yb_walrcv_connect_pull = false;	/* YB */
+bool		yb_walrcv_create_slot_hybrid_time = false;	/* YB */
 
 /*
  * These variables are used similarly to openLogFile/SegNo,

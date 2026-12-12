@@ -280,8 +280,10 @@ extern PGDLLIMPORT List *table_states_not_ready;
  * instance; see yb_detect_publisher_type().
  */
 extern PGDLLIMPORT bool yb_publisher_is_yb;
+extern PGDLLIMPORT bool yb_publisher_hybrid_time_slots;
 
 extern void yb_detect_publisher_type(void);
+extern bool YbQueryPublisher(WalReceiverConn *conn, bool *hybrid_time_slots);
 
 extern void logicalrep_worker_attach(int slot);
 extern LogicalRepWorker *logicalrep_worker_find(LogicalRepWorkerType wtype,

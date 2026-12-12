@@ -1060,6 +1060,11 @@ CreateSubscription(ParseState *pstate, CreateSubscriptionStmt *stmt,
 				if (opts.twophase && !opts.copy_data && has_tables)
 					twophase_enabled = true;
 
+				/* YB: see yb_walrcv_create_slot_hybrid_time. */
+				if (IsYugaByteEnabled())
+					(void) YbQueryPublisher(wrconn,
+											&yb_walrcv_create_slot_hybrid_time);
+
 				walrcv_create_slot(wrconn, opts.slot_name, false, twophase_enabled,
 								   opts.failover, CRS_NOEXPORT_SNAPSHOT, NULL);
 

@@ -515,6 +515,12 @@ static XLogRecPtr remote_final_lsn = InvalidXLogRecPtr;
 bool		yb_publisher_is_yb = false;
 
 /*
+ * YB: true when that publisher creates HYBRID_TIME LSN slots, so the slots
+ * this subscriber creates there are of that type.
+ */
+bool		yb_publisher_hybrid_time_slots = false;
+
+/*
  * YB: Hybrid-time-based synchronization variables. These carry the raw hybrid
  * time from the protocol committime field (when the publisher is YB) and are
  * used instead of remote_final_lsn for tablesync coordination.
@@ -539,12 +545,13 @@ YbPosBeforeRemoteXact(void)
  * YB: the last transaction this worker applied, as recorded in the
  * subscription progress table within that transaction.  YB does not persist
  * origin progress with the commit, so after a restart the publisher resends
- * whatever it had not been told was flushed.  end_lsn seeds the apply
- * worker's origin at start, so the walsender filters those transactions (see
- * ApplyWorkerMain); yb_xact_already_applied catches any that still arrive,
- * identifying them by commit hybrid time from a YugabyteDB publisher and by
- * commit end LSN from a PostgreSQL one.  Read once: at start by the apply
- * worker, on the first BEGIN by a tablesync worker.
+ * whatever it had not been told was flushed.  end_lsn is where the apply
+ * worker resumes, where the slot allows it, so the walsender filters those
+ * transactions (see yb_apply_start_position); yb_xact_already_applied catches
+ * any that still arrive, identifying them by commit hybrid time from a
+ * YugabyteDB publisher and by commit end LSN from a PostgreSQL one.  Read
+ * once: at start by the apply worker, on the first BEGIN by a tablesync
+ * worker.
  */
 static uint64 yb_applied_commit_ht = 0;
 static XLogRecPtr yb_applied_end_lsn = InvalidXLogRecPtr;
@@ -739,6 +746,8 @@ static void yb_set_last_commit_ht(XLogRecPtr ht);
 static void yb_load_applied_progress(void);
 static bool yb_xact_already_applied(LogicalRepBeginData *begin_data);
 static void yb_record_applied_xact(LogicalRepCommitData *commit_data);
+static bool yb_slot_is_hybrid_time(const char *slotname);
+static XLogRecPtr yb_apply_start_position(const char *slotname);
 
 static void apply_handle_commit_internal(LogicalRepCommitData *commit_data);
 static void apply_handle_insert_internal(ApplyExecutionData *edata,
@@ -4816,13 +4825,12 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 	 * when no DML has been received yet.  This mirrors how PG's last_received
 	 * is seeded with origin_startpos.
 	 *
-	 * Only seed when last_received looks like a Hybrid Time (> 2^40).
-	 * On apply worker restart, origin_startpos comes from
-	 * replorigin_session_get_progress() which stores the sequential VWAL LSN
-	 * (a small value like 0/30D8).  Seeding yb_last_commit_ht with a
-	 * sequential LSN would leave it stuck at a tiny value that can never
-	 * satisfy the SYNCDONE->READY comparison against the tablesync snapshot
-	 * HT.
+	 * Only a tablesync worker seeds from last_received, which is its copy's
+	 * snapshot hybrid time, and only when it looks like one (> 2^40): one
+	 * resumed after the copy starts from 0.  An apply worker's last_received
+	 * is the end of its last applied transaction: a sequential VWAL LSN, or on
+	 * a HYBRID_TIME slot that transaction's commit hybrid time + 1, which
+	 * another transaction can still commit at.
 	 *
 	 * A restarted apply worker starts from its durable progress instead.  It
 	 * is past every transaction up to there: the publisher does not send them
@@ -4831,25 +4839,17 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 	 * be told at least that; told 0, it finishes at once and the transactions
 	 * the apply worker left to it are applied by neither.
 	 *
-	 * IMPORTANT: After seeding yb_last_commit_ht, reset last_received to
-	 * InvalidXLogRecPtr.  The last_received variable is used by
-	 * send_feedback() to report the flush/write/apply positions back to the
-	 * publisher's VWAL.  The VWAL expects sequential LSN values (starting
-	 * from 1), not hybrid time values.  If we leave the HT value in
-	 * last_received, send_feedback() will send it as confirmed_flush_lsn,
-	 * causing the VWAL to believe all data has been consumed and return
-	 * only empty responses.
+	 * Then reset last_received, which send_feedback() confirms to the
+	 * publisher: a snapshot hybrid time is no position on a SEQUENCE slot,
+	 * and confirmed there it would tell the VWAL that everything was
+	 * consumed.
 	 */
 	if (yb_publisher_is_yb)
 	{
-		if (last_received > ((XLogRecPtr) 1 << 40))
-			yb_set_last_commit_ht(last_received);
-		else
-			elog(DEBUG2, "YB_PG_SUB: [6/6 APPLY] not seeding yb_last_commit_ht "
-				 "from origin_startpos %X/%X (sequential VWAL LSN, not HT)",
-				 LSN_FORMAT_ARGS(last_received));
 		if (!am_tablesync_worker())
 			yb_set_last_commit_ht((XLogRecPtr) yb_applied_commit_ht);
+		else if (last_received > ((XLogRecPtr) 1 << 40))
+			yb_set_last_commit_ht(last_received);
 		last_received = InvalidXLogRecPtr;
 	}
 
@@ -5274,9 +5274,12 @@ send_feedback(XLogRecPtr recvpos, bool force, bool requestReply)
 
 	/*
 	 * YB: the remote transactions that ended inside an open batch are not
-	 * committed here, and the publisher forgets what is confirmed.
+	 * committed here, and the publisher forgets what is confirmed.  Nor is
+	 * the one being received: a HYBRID_TIME slot gives each of its records the
+	 * transaction's commit LSN, so confirming any of them confirms it.
 	 */
-	if (yb_batch_xacts > 0)
+	if (yb_batch_xacts > 0 ||
+		(yb_publisher_is_yb && (in_remote_transaction || in_streamed_transaction)))
 		flushpos = writepos = yb_local_commit_lsn;
 
 	if (writepos < last_writepos)
@@ -6645,34 +6648,31 @@ start_apply(XLogRecPtr origin_startpos)
 }
 
 /*
- * YB: detect whether the publisher on the other end of LogRepWorkerWalRcvConn
- * is a YugabyteDB instance, and set yb_publisher_is_yb accordingly.  Values
- * that are hybrid times on a YB publisher (the CREATE_REPLICATION_SLOT
+ * YB: ask the publisher on conn whether it is a YugabyteDB instance, and
+ * whether it creates HYBRID_TIME LSN slots (ysql_yb_allow_replication_slot_lsn_types).
+ * Values that are hybrid times on a YB publisher (the CREATE_REPLICATION_SLOT
  * snapshot name, protocol commit times) are ordinary PG values on a
  * PostgreSQL publisher and must not be reinterpreted.
  *
- * walrcv_exec with nRetTypes > 0 builds a TupleDesc via TupleDescInitEntry,
- * which does a syscache lookup requiring an active transaction.
+ * Must run in a transaction: walrcv_exec with nRetTypes > 0 builds a
+ * TupleDesc via TupleDescInitEntry, which does a syscache lookup.
  */
-void
-yb_detect_publisher_type(void)
+bool
+YbQueryPublisher(WalReceiverConn *conn, bool *hybrid_time_slots)
 {
 	WalRcvExecResult *res;
-	Oid			textoid = TEXTOID;
+	Oid			types[2] = {TEXTOID, TEXTOID};
 	TupleTableSlot *slot;
 	bool		isnull;
 	char	   *version_str;
+	Datum		lsn_types;
+	bool		lsn_types_allowed = false;
+	bool		is_yb;
 
-	yb_publisher_is_yb = false;
-
-	if (!IsYugaByteEnabled())
-		return;
-
-	StartTransactionCommand();
-
-	res = walrcv_exec(LogRepWorkerWalRcvConn,
-					  "SELECT version()",
-					  1, &textoid);
+	res = walrcv_exec(conn,
+					  "SELECT version(), "
+					  "current_setting('yb_allow_replication_slot_lsn_types', true)",
+					  2, types);
 
 	/*
 	 * Refuse rather than guess: a YB publisher taken for PostgreSQL has its
@@ -6693,17 +6693,121 @@ yb_detect_publisher_type(void)
 
 	version_str = TextDatumGetCString(slot_getattr(slot, 1, &isnull));
 	Assert(!isnull);
-	yb_publisher_is_yb = (strstr(version_str, "-YB-") != NULL);
+	is_yb = (strstr(version_str, "-YB-") != NULL);
 	pfree(version_str);
+
+	/* NULL where the setting doesn't exist: PostgreSQL, or an older YB. */
+	lsn_types = slot_getattr(slot, 2, &isnull);
+	*hybrid_time_slots = is_yb && !isnull &&
+		parse_bool(TextDatumGetCString(lsn_types), &lsn_types_allowed) &&
+		lsn_types_allowed;
 
 	ExecDropSingleTupleTableSlot(slot);
 	walrcv_clear_result(res);
 
+	return is_yb;
+}
+
+/*
+ * YB: detect the type of the publisher on the other end of
+ * LogRepWorkerWalRcvConn; see YbQueryPublisher.
+ */
+void
+yb_detect_publisher_type(void)
+{
+	yb_publisher_is_yb = false;
+	yb_publisher_hybrid_time_slots = false;
+
+	if (!IsYugaByteEnabled())
+		return;
+
+	StartTransactionCommand();
+	yb_publisher_is_yb = YbQueryPublisher(LogRepWorkerWalRcvConn,
+										  &yb_publisher_hybrid_time_slots);
 	CommitTransactionCommand();
 
 	ereport(LOG,
 			(errmsg("logical replication connected to %s publisher",
 					yb_publisher_is_yb ? "YugabyteDB" : "PostgreSQL")));
+}
+
+/*
+ * YB: whether the publisher's slot numbers its LSNs by commit hybrid time.
+ * NULL from an older publisher without the column is taken as SEQUENCE, the
+ * only type it had.
+ */
+static bool
+yb_slot_is_hybrid_time(const char *slotname)
+{
+	WalRcvExecResult *res;
+	Oid			textoid = TEXTOID;
+	StringInfoData cmd;
+	TupleTableSlot *slot;
+	bool		isnull;
+	bool		result = false;
+
+	initStringInfo(&cmd);
+	appendStringInfo(&cmd,
+					 "SELECT yb_lsn_type FROM pg_catalog.pg_replication_slots "
+					 "WHERE slot_name = %s", quote_literal_cstr(slotname));
+	res = walrcv_exec(LogRepWorkerWalRcvConn, cmd.data, 1, &textoid);
+	pfree(cmd.data);
+
+	if (res->status == WALRCV_OK_TUPLES)
+	{
+		slot = MakeSingleTupleTableSlot(res->tupledesc, &TTSOpsMinimalTuple);
+		if (tuplestore_gettupleslot(res->tuplestore, true, false, slot))
+		{
+			Datum		type = slot_getattr(slot, 1, &isnull);
+
+			result = !isnull &&
+				strcmp(TextDatumGetCString(type), "HYBRID_TIME") == 0;
+		}
+		ExecDropSingleTupleTableSlot(slot);
+	}
+	walrcv_clear_result(res);
+
+	return result;
+}
+
+/*
+ * YB: the position the apply worker resumes streaming from: the end of the
+ * last transaction it applied, from the subscription progress table, or the
+ * slot's confirmed position when there is none.  It advances the session's
+ * origin to match.
+ *
+ * Only an LSN that means the same on every slot can be carried to whatever
+ * slot the subscription uses now: the progress row survives ALTER
+ * SUBSCRIPTION ... SET (slot_name) and a slot recreated under the same name.
+ * A PostgreSQL publisher's LSN is a WAL position, and a HYBRID_TIME slot's is
+ * a commit hybrid time.  A SEQUENCE slot's LSNs are its own counter, so
+ * starting another slot at one would make the walsender drop that slot's
+ * transactions silently; such a slot starts from its confirmed position, and
+ * whatever it resends is skipped on BEGIN (yb_xact_already_applied).
+ */
+static XLogRecPtr
+yb_apply_start_position(const char *slotname)
+{
+	bool		usable;
+
+	StartTransactionCommand();
+	yb_load_applied_progress();
+	usable = !yb_publisher_is_yb || yb_slot_is_hybrid_time(slotname);
+	CommitTransactionCommand();
+
+	if (!XLogRecPtrIsValid(yb_applied_end_lsn))
+		return InvalidXLogRecPtr;
+
+	if (!usable)
+	{
+		ereport(LOG,
+				(errmsg("replication slot \"%s\" has SEQUENCE LSNs; resuming from its confirmed position",
+						slotname)));
+		return InvalidXLogRecPtr;
+	}
+
+	replorigin_session_advance(yb_applied_end_lsn, InvalidXLogRecPtr);
+	return yb_applied_end_lsn;
 }
 
 /*
@@ -6750,25 +6854,14 @@ run_apply_worker(void)
 		originid = replorigin_create(originname);
 
 	/*
-	 * YB: set the origin from durable progress before resuming from it.  This
-	 * node's memory may hold a dropped origin's progress under a reused ID - a
-	 * drop clears it only on the node that runs the drop - and resuming from
-	 * that would skip this subscription's transactions.  The durable record is
-	 * the subscription progress table; with no row there, start from the
-	 * slot's confirmed position.
-	 *
-	 * TODO(known limitation): a YB SEQUENCE slot's LSNs are per slot, but the
-	 * progress row survives ALTER SUBSCRIPTION ... SET (slot_name) and a slot
-	 * recreated under the same name.  Seeding a new slot with the old slot's
-	 * end_lsn makes the walsender drop its first transactions silently.  Reset
-	 * the row and origin when the slot changes.
+	 * YB: never resume from the origin this node has in memory: it may hold a
+	 * dropped origin's progress under a reused ID - a drop clears it only on
+	 * the node that runs the drop - and resuming from that would skip this
+	 * subscription's transactions.  The position comes from durable progress
+	 * once the slot's type is known; see yb_apply_start_position.
 	 */
 	if (IsYugaByteEnabled())
-	{
-		yb_load_applied_progress();
-		replorigin_advance(originid, yb_applied_end_lsn, InvalidXLogRecPtr,
-						   true /* go backward */ , false /* WAL log */ );
-	}
+		yb_reset_origin_progress(originid);
 
 	replorigin_session_setup(originid, 0);
 	replorigin_xact_state.origin = originid;
@@ -6814,6 +6907,10 @@ run_apply_worker(void)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("yb_subscription_pull_mode needs a YugabyteDB publisher")));
+
+	/* YB: resume from durable progress. */
+	if (IsYugaByteEnabled())
+		origin_startpos = yb_apply_start_position(slotname);
 
 	/*
 	 * If retain_dead_tuples is enabled, verify that the publisher is

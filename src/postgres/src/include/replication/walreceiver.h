@@ -443,6 +443,12 @@ extern PGDLLIMPORT WalReceiverFunctionsType *WalReceiverFunctions;
  */
 extern PGDLLIMPORT bool yb_walrcv_connect_pull;
 
+/*
+ * YB: set before a logical walrcv_create_slot to ask a YugabyteDB publisher
+ * for a HYBRID_TIME LSN slot; reset by the call.
+ */
+extern PGDLLIMPORT bool yb_walrcv_create_slot_hybrid_time;
+
 #define walrcv_connect(conninfo, replication, logical, must_use_password, appname, err) \
 	WalReceiverFunctions->walrcv_connect(conninfo, replication, logical, must_use_password, appname, err)
 #define walrcv_check_conninfo(conninfo, must_use_password) \
