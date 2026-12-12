@@ -364,7 +364,8 @@ message ConsensusRequestPB {
 
   // No longer sent: a peer that received an op can still lose it in a power loss. Followers of an
   // older leader that sends it do not enter the quiescent mode.
-  optional OpIdPB all_replicated_op_id = 13;
+  reserved 13;
+  reserved "all_replicated_op_id";
 
   // The leader and all peers it tracks fsynced this operation, with all operations before it.
   optional OpIdPB all_durable_op_id = 14;

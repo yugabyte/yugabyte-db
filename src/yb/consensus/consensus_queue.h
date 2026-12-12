@@ -382,7 +382,6 @@ class PeerMessageQueue {
   // mode returns the value most recently sent by a leader.
   OpId GetAllDurableOpId() const;
 
-  // Stores the all durable op id that a leader sent to this follower.
   void SetAllDurableOpIdFromLeader(const OpId& op_id);
 
   OpId GetAllAppliedOpId() const;
