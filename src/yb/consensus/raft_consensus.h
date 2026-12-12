@@ -230,6 +230,9 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // This method is thread safe.
   ConsensusStatePB GetConsensusStateFromCache() const;
 
+  // committed_op_index of the cached committed config. Thread safe and lock free.
+  int64_t GetCachedCommittedConfigOpIndex() const;
+
   RaftConfigPB CommittedConfig() const override;
   RaftConfigPB CommittedConfigUnlocked() const;
 
@@ -261,6 +264,9 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   OpId GetLastReceivedOpId() override;
 
   OpId GetLastCommittedOpId() override;
+
+  // Same as GetLastCommittedOpId, but does not wait for the operations being applied.
+  OpId GetLastCommittedOpIdLockFree() const;
 
   OpId GetLastAppliedOpId() override;
 
@@ -634,8 +640,9 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // Start tracking the leader for failures. This typically occurs at startup
   // and when the local peer steps down as leader.
   //
-  // If 'delta' is set, it is used as the initial failure period. Otherwise,
-  // the minimum election timeout is used.
+  // If 'delta' is set, it is used as the initial failure period. Otherwise, the period is
+  // MinimumElectionTimeout() with the timer's own +/-25% jitter, which spreads out replicas whose
+  // detectors start together, for example when a cluster restarts.
   //
   // If the failure detector is already registered, has no effect.
   void EnableFailureDetector(MonoDelta delta = MonoDelta());
@@ -647,8 +654,7 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
 
   // "Reset" the failure detector to indicate leader activity.
   // When this is called a failure is guaranteed not to be detected
-  // before 'FLAGS_leader_failure_max_missed_heartbeat_periods' *
-  // 'FLAGS_raft_heartbeat_interval_ms' has elapsed, unless 'delta' is set, in
+  // before RandomizedElectionTimeout() has elapsed, unless 'delta' is set, in
   // which case its value is used as the next failure period.
   // If 'allow_logging' is set to ALLOW_LOGGING, then this method
   // will print a log message when called.
@@ -659,6 +665,11 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // Return the minimum election timeout. Due to backoff and random
   // jitter, election timeouts may be longer than this.
   MonoDelta MinimumElectionTimeout() const;
+
+  // Returns MinimumElectionTimeout() plus a random delay of up to
+  // leader_failure_detection_max_jitter_fraction heartbeat intervals, so that followers that last
+  // heard from the leader at the same moment don't time out together.
+  MonoDelta RandomizedElectionTimeout() const;
 
   // Calculates a snooze delta for leader election.
   // The delta increases exponentially with the difference

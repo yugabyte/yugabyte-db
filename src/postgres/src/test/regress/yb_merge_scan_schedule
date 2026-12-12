@@ -57,7 +57,7 @@ test: yb.orig.merge_scan_relabel
 test: yb.orig.merge_scan_cross_type
 
 # This test uses tv_tbl like the relabel test on an earlier line, adding an
-# index that it tears down.
+# index that it tears down.  It also defines and drops a table of its own.
 test: yb.orig.merge_scan_collation
 
 # This test uses bkt_tbl, adding an index and RLS state that it tears down for
@@ -74,3 +74,4 @@ test: yb.orig.merge_scan_subquery
 test: yb.orig.merge_scan_plan_cache
 test: yb.orig.merge_scan_dropped
 test: yb.orig.merge_scan_cost
+test: yb.orig.merge_scan_gap

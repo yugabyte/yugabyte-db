@@ -261,7 +261,8 @@ class Log : public RefCountedThreadSafe<Log> {
   // returns (0, 0)
   OpId GetLatestEntryOpId() const;
 
-  // Returns the state of the entry with op_id. Starts a background fsync when it is kAppended.
+  // Returns the state of the entry with op_id.
+  // Starts a background fsync when it is kAppended and already written.
   WalEntryState WalState(const OpId& op_id) EXCLUDES(background_sync_token_mutex_);
 
   int64_t GetMinReplicateIndex() const;
@@ -340,6 +341,12 @@ class Log : public RefCountedThreadSafe<Log> {
   // Returns the total size of the current segments, in bytes.
   // Returns 0 if the log is shut down.
   uint64_t OnDiskSize();
+
+  // Returns the size of the segments that log GC keeps while `earliest_needed_index` is needed, in
+  // bytes. Returns 0 if the log is shut down.
+  // Takes an index, not an OpId, although entries of different terms may share an index: log GC
+  // retains by index too, keeping every segment from the first one that may hold this index.
+  uint64_t OnDiskSizeRetainedFor(int64_t earliest_needed_index) const;
 
   // Set the schema for the _next_ log segment.
   //

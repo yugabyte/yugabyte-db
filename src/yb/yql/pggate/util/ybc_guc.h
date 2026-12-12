@@ -123,6 +123,12 @@ extern bool yb_run_with_explain_analyze;
 extern bool yb_enable_hash_batch_in;
 
 /*
+ * GUC variable that enables sending hash column lists to DocDB on
+ * PgsqlReadRequestPB. Tied to an auto-flag for rolling upgrades.
+ */
+extern bool yb_push_hash_column_lists_to_docdb;
+
+/*
  * GUC variable that enables using the default value for existing rows after
  * an ADD COLUMN ... DEFAULT operation.
  */
@@ -204,7 +210,9 @@ extern bool yb_cdcsdk_stream_tables_without_primary_key;
  */
 extern bool yb_cdcsdk_allow_dml_without_pk;
 
-extern bool yb_enable_object_locking_infra;
+extern bool yb_enable_replication_slot_transactional_ddl;
+
+extern bool yb_enable_global_object_locking_infra;
 
 extern bool yb_enable_ddl_savepoint_infra;
 
@@ -336,6 +344,8 @@ extern bool yb_disable_auto_analyze;
 extern int yb_major_version_upgrade_compatibility;
 
 extern bool yb_upgrade_to_pg15_completed;
+
+extern bool yb_upgrade_to_pg19_completed;
 
 extern bool yb_debug_log_catcache_events;
 

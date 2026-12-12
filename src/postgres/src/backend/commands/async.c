@@ -3,7 +3,7 @@
  * async.c
  *	  Asynchronous notification: NOTIFY, LISTEN, UNLISTEN
  *
- * Portions Copyright (c) 1996-2022, PostgreSQL Global Development Group
+ * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
  *
  * IDENTIFICATION
@@ -13,19 +13,16 @@
  */
 
 /*-------------------------------------------------------------------------
- * Async Notification Model as of 9.0:
+ * Async Notification Model as of v19:
  *
- * 1. Multiple backends on same machine. Multiple backends listening on
- *	  several channels. (Channels are also called "conditions" in other
- *	  parts of the code.)
+ * 1. Multiple backends on same machine.  Multiple backends may be listening
+ *	  on each of several channels.
  *
  * 2. There is one central queue in disk-based storage (directory pg_notify/),
  *	  with actively-used pages mapped into shared memory by the slru.c module.
  *	  All notification messages are placed in the queue and later read out
- *	  by listening backends.
- *
- *	  There is no central knowledge of which backend listens on which channel;
- *	  every backend has its own list of interesting channels.
+ *	  by listening backends.  The single queue allows us to guarantee that
+ *	  notifications are received in commit order.
  *
  *	  Although there is only one queue, notifications are treated as being
  *	  database-local; this is done by including the sender's database OID
@@ -62,22 +59,17 @@
  *	  page number and the offset in that page. This is done before marking the
  *	  transaction as committed in clog. If we run into problems writing the
  *	  notifications, we can still call elog(ERROR, ...) and the transaction
- *	  will roll back.
+ *	  will roll back safely.
  *
  *	  Once we have put all of the notifications into the queue, we return to
  *	  CommitTransaction() which will then do the actual transaction commit.
  *
  *	  After commit we are called another time (AtCommit_Notify()). Here we
- *	  make any actual updates to the effective listen state (listenChannels).
+ *	  make any required updates to the effective listen state (see below).
  *	  Then we signal any backends that may be interested in our messages
  *	  (including our own backend, if listening).  This is done by
- *	  SignalBackends(), which scans the list of listening backends and sends a
- *	  PROCSIG_NOTIFY_INTERRUPT signal to every listening backend (we don't
- *	  know which backend is listening on which channel so we must signal them
- *	  all).  We can exclude backends that are already up to date, though, and
- *	  we can also exclude backends that are in other databases (unless they
- *	  are way behind and should be kicked to make them advance their
- *	  pointers).
+ *	  SignalBackends(), which sends a PROCSIG_NOTIFY_INTERRUPT signal to
+ *	  each relevant backend, as described below.
  *
  *	  Finally, after we are out of the transaction altogether and about to go
  *	  idle, we scan the queue for messages that need to be sent to our
@@ -103,12 +95,52 @@
  *	  until we reach either a notification from an uncommitted transaction or
  *	  the head pointer's position.
  *
- * 6. To avoid SLRU wraparound and limit disk space consumption, the tail
- *	  pointer needs to be advanced so that old pages can be truncated.
- *	  This is relatively expensive (notably, it requires an exclusive lock),
- *	  so we don't want to do it often.  We make sending backends do this work
- *	  if they advanced the queue head into a new page, but only once every
- *	  QUEUE_CLEANUP_DELAY pages.
+ * 6. To limit disk space consumption, the tail pointer needs to be advanced
+ *	  so that old pages can be truncated. This is relatively expensive
+ *	  (notably, it requires an exclusive lock), so we don't want to do it
+ *	  often. We make sending backends do this work if they advanced the queue
+ *	  head into a new page, but only once every QUEUE_CLEANUP_DELAY pages.
+ *
+ * 7. So far we have not discussed how backends change their listening state,
+ *	  nor how notification senders know which backends to awaken.  To handle
+ *	  the latter, we maintain a global channel table (implemented as a dynamic
+ *	  shared hash table, or dshash) that maps channel names to the set of
+ *	  backends listening on each channel.  This table is created lazily on the
+ *	  first LISTEN command and grows dynamically as needed.  There is also a
+ *	  local channel table (a plain dynahash table) in each listening backend,
+ *	  tracking which channels that backend is listening to.  The local table
+ *	  serves to reduce the number of accesses needed to the shared table.
+ *
+ *	  If the current transaction has executed any LISTEN/UNLISTEN actions,
+ *	  PreCommit_Notify() prepares to commit those.  For LISTEN, it
+ *	  pre-allocates entries in both the per-backend localChannelTable and the
+ *	  shared globalChannelTable, marking new shared entries removeOnAbort.
+ *	  It also records the final per-channel intent in pendingListenActions,
+ *	  so post-commit/abort processing can apply that in a single step.
+ *	  Since all these allocations happen before committing to clog, we can
+ *	  safely abort the transaction on failure.
+ *
+ *	  After commit, AtCommit_Notify() runs through pendingListenActions and
+ *	  applies the final per-channel listen/unlisten state.  This happens
+ *	  before sending signals.
+ *
+ *	  SignalBackends() consults the shared global channel table to identify
+ *	  listeners for the channels that the current transaction sent
+ *	  notification(s) to.  Each selected backend is marked as having a wakeup
+ *	  pending to avoid duplicate signals, and a PROCSIG_NOTIFY_INTERRUPT
+ *	  signal is sent to it.
+ *
+ * 8. While writing notifications, PreCommit_Notify() records the queue head
+ *	  position both before and after the write.  Because all writers serialize
+ *	  on a cluster-wide heavyweight lock, no other backend can insert entries
+ *	  between these two points.  SignalBackends() uses this fact to directly
+ *	  advance the queue pointer for any backend that is still positioned at
+ *	  the old head, or within the range written, but is not interested in any
+ *	  of our notifications.  This avoids unnecessary wakeups for idle
+ *	  listeners that have nothing to read.  Backends that are not interested
+ *	  in our notifications, but cannot be directly advanced, are signaled only
+ *	  if they are far behind the current queue head; that is to ensure that
+ *	  we can advance the queue tail without undue delay.
  *
  * An application that listens on the same channel it notifies will get
  * NOTIFY messages for its own NOTIFYs.  These can be ignored, if not useful,
@@ -117,10 +149,10 @@
  * frontend during startup.)  The above design guarantees that notifies from
  * other backends will never be missed by ignoring self-notifies.
  *
- * The amount of shared memory used for notify management (NUM_NOTIFY_BUFFERS)
+ * The amount of shared memory used for notify management (notify_buffers)
  * can be varied without affecting anything but performance.  The maximum
  * amount of notification data that can be queued at one time is determined
- * by slru.c's wraparound limit; see QUEUE_MAX_PAGE below.
+ * by the max_notify_queue_pages GUC.
  *-------------------------------------------------------------------------
  */
 
@@ -138,31 +170,40 @@
 #include "commands/async.h"
 #include "common/hashfn.h"
 #include "funcapi.h"
+#include "lib/dshash.h"
 #include "libpq/libpq.h"
 #include "libpq/pqformat.h"
 #include "miscadmin.h"
+#include "storage/dsm_registry.h"
 #include "storage/ipc.h"
+#include "storage/latch.h"
 #include "storage/lmgr.h"
-#include "storage/proc.h"
-#include "storage/procarray.h"
 #include "storage/procsignal.h"
-#include "storage/sinval.h"
+#include "storage/subsystems.h"
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
+#include "utils/dsa.h"
+#include "utils/guc_hooks.h"
 #include "utils/memutils.h"
 #include "utils/ps_status.h"
 #include "utils/snapmgr.h"
 #include "utils/timestamp.h"
+#include "utils/tuplestore.h"
 
 /* YB includes */
 #include "catalog/pg_namespace_d.h"
+#include "commands/yb_cmds.h"
 #include "executor/ybModifyTable.h"
+#include "nodes/miscnodes.h"
 #include "pg_yb_utils.h"
 #include "postmaster/bgworker_internals.h"
 #include "postmaster/interrupt.h"
 #include "replication/slot.h"
 #include "replication/yb_decode.h"
 #include "replication/yb_virtual_wal_client.h"
+#include "utils/jsonb.h"
+#include "utils/numeric.h"
+#include "utils/wait_event.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
 
 /*
@@ -212,7 +253,7 @@ typedef struct AsyncQueueEntry
  */
 typedef struct QueuePosition
 {
-	int			page;			/* SLRU page number */
+	int64		page;			/* SLRU page number */
 	int			offset;			/* byte offset within page */
 } QueuePosition;
 
@@ -243,15 +284,21 @@ typedef struct QueuePosition
 	 (x).page != (y).page ? (x) : \
 	 (x).offset > (y).offset ? (x) : (y))
 
+/* returns true if x comes before y in queue order */
+#define QUEUE_POS_PRECEDES(x,y) \
+	(asyncQueuePagePrecedes((x).page, (y).page) || \
+	 ((x).page == (y).page && (x).offset < (y).offset))
+
 /*
  * Parameter determining how often we try to advance the tail pointer:
  * we do that after every QUEUE_CLEANUP_DELAY pages of NOTIFY data.  This is
- * also the distance by which a backend in another database needs to be
- * behind before we'll decide we need to wake it up to advance its pointer.
+ * also the distance by which a backend that's not interested in our
+ * notifications needs to be behind before we'll decide we need to wake it
+ * up so it can advance its pointer.
  *
  * Resist the temptation to make this really large.  While that would save
  * work in some places, it would add cost in others.  In particular, this
- * should likely be less than NUM_NOTIFY_BUFFERS, to ensure that backends
+ * should likely be less than notify_buffers, to ensure that backends
  * catch up before the pages they'll need to read fall out of SLRU cache.
  */
 #define QUEUE_CLEANUP_DELAY 4
@@ -263,8 +310,10 @@ typedef struct QueueBackendStatus
 {
 	int32		pid;			/* either a PID or InvalidPid */
 	Oid			dboid;			/* backend's database OID, or InvalidOid */
-	BackendId	nextListener;	/* id of next listener, or InvalidBackendId */
+	ProcNumber	nextListener;	/* id of next listener, or INVALID_PROC_NUMBER */
 	QueuePosition pos;			/* backend has read queue up to here */
+	bool		wakeupPending;	/* signal sent to backend, not yet processed */
+	bool		isAdvancing;	/* backend is advancing its position */
 } QueueBackendStatus;
 
 /*
@@ -279,22 +328,26 @@ typedef struct QueueBackendStatus
  * (since no other backend will inspect it).
  *
  * When holding NotifyQueueLock in EXCLUSIVE mode, backends can inspect the
- * entries of other backends and also change the head pointer. When holding
- * both NotifyQueueLock and NotifyQueueTailLock in EXCLUSIVE mode, backends
- * can change the tail pointers.
+ * entries of other backends and also change the head pointer. They can
+ * also advance other backends' queue positions, unless the other backend
+ * has isAdvancing set (i.e., is in process of doing that itself).
  *
- * NotifySLRULock is used as the control lock for the pg_notify SLRU buffers.
+ * When holding both NotifyQueueLock and NotifyQueueTailLock in EXCLUSIVE
+ * mode, backends can change the tail pointers.
+ *
+ * SLRU buffer pool is divided in banks and bank wise SLRU lock is used as
+ * the control lock for the pg_notify SLRU buffers.
  * In order to avoid deadlocks, whenever we need multiple locks, we first get
- * NotifyQueueTailLock, then NotifyQueueLock, and lastly NotifySLRULock.
+ * NotifyQueueTailLock, then NotifyQueueLock, then SLRU bank lock, and lastly
+ * globalChannelTable partition locks.
  *
  * Each backend uses the backend[] array entry with index equal to its
- * BackendId (which can range from 1 to MaxBackends).  We rely on this to make
- * SendProcSignal fast.
+ * ProcNumber.  We rely on this to make SendProcSignal fast.
  *
  * The backend[] array entries for actively-listening backends are threaded
  * together using firstListener and the nextListener links, so that we can
  * scan them without having to iterate over inactive entries.  We keep this
- * list in order by BackendId so that the scan is cache-friendly when there
+ * list in order by ProcNumber so that the scan is cache-friendly when there
  * are many active entries.
  */
 typedef struct AsyncQueueControl
@@ -302,15 +355,27 @@ typedef struct AsyncQueueControl
 	QueuePosition head;			/* head points to the next free location */
 	QueuePosition tail;			/* tail must be <= the queue position of every
 								 * listening backend */
-	int			stopPage;		/* oldest unrecycled page; must be <=
+	int64		stopPage;		/* oldest unrecycled page; must be <=
 								 * tail.page */
-	BackendId	firstListener;	/* id of first listener, or InvalidBackendId */
+	ProcNumber	firstListener;	/* id of first listener, or
+								 * INVALID_PROC_NUMBER */
 	TimestampTz lastQueueFillWarn;	/* time of last queue-full msg */
+	dsa_handle	globalChannelTableDSA;	/* global channel table's DSA handle */
+	dshash_table_handle globalChannelTableDSH;	/* and its dshash handle */
+	/* Array with room for MaxBackends entries: */
 	QueueBackendStatus backend[FLEXIBLE_ARRAY_MEMBER];
-	/* backend[0] is not used; used entries are from [1] to [MaxBackends] */
 } AsyncQueueControl;
 
 static AsyncQueueControl *asyncQueueControl;
+
+static void AsyncShmemRequest(void *arg);
+static void AsyncShmemInit(void *arg);
+
+const ShmemCallbacks AsyncShmemCallbacks = {
+	.request_fn = AsyncShmemRequest,
+	.init_fn = AsyncShmemInit,
+};
+
 
 #define QUEUE_HEAD					(asyncQueueControl->head)
 #define QUEUE_TAIL					(asyncQueueControl->tail)
@@ -320,51 +385,83 @@ static AsyncQueueControl *asyncQueueControl;
 #define QUEUE_BACKEND_DBOID(i)		(asyncQueueControl->backend[i].dboid)
 #define QUEUE_NEXT_LISTENER(i)		(asyncQueueControl->backend[i].nextListener)
 #define QUEUE_BACKEND_POS(i)		(asyncQueueControl->backend[i].pos)
+#define QUEUE_BACKEND_WAKEUP_PENDING(i)	(asyncQueueControl->backend[i].wakeupPending)
+#define QUEUE_BACKEND_IS_ADVANCING(i)	(asyncQueueControl->backend[i].isAdvancing)
 
 /*
  * The SLRU buffer area through which we access the notification queue
  */
-static SlruCtlData NotifyCtlData;
+static inline bool asyncQueuePagePrecedes(int64 p, int64 q);
+static int	asyncQueueErrdetailForIoError(const void *opaque_data);
 
-#define NotifyCtl					(&NotifyCtlData)
+static SlruDesc NotifySlruDesc;
+
+
+#define NotifyCtl					(&NotifySlruDesc)
 #define QUEUE_PAGESIZE				BLCKSZ
+
 #define QUEUE_FULL_WARN_INTERVAL	5000	/* warn at most once every 5s */
 #define YB_SIGKILL_TIMEOUT_MS		10000	/* escalate SIGTERM to SIGKILL */
 
 /*
- * Use segments 0000 through FFFF.  Each contains SLRU_PAGES_PER_SEGMENT pages
- * which gives us the pages from 0 to SLRU_PAGES_PER_SEGMENT * 0x10000 - 1.
- * We could use as many segments as SlruScanDirectory() allows, but this gives
- * us so much space already that it doesn't seem worth the trouble.
+ * Global channel table definitions
  *
- * The most data we can have in the queue at a time is QUEUE_MAX_PAGE/2
- * pages, because more than that would confuse slru.c into thinking there
- * was a wraparound condition.  With the default BLCKSZ this means there
- * can be up to 8GB of queued-and-not-read data.
- *
- * Note: it's possible to redefine QUEUE_MAX_PAGE with a smaller multiple of
- * SLRU_PAGES_PER_SEGMENT, for easier testing of queue-full behaviour.
+ * This hash table maps (database OID, channel name) keys to arrays of
+ * ProcNumbers representing the backends listening or about to listen
+ * on each channel.  The removeOnAbort flags allow us to create hash table
+ * entries pre-commit and not have to assume that creating them post-commit
+ * will succeed.
  */
-#define QUEUE_MAX_PAGE			(SLRU_PAGES_PER_SEGMENT * 0x10000 - 1)
+#define INITIAL_LISTENERS_ARRAY_SIZE 4
 
-bool		yb_enable_listen_notify = false;
+typedef struct GlobalChannelKey
+{
+	Oid			dboid;
+	char		channel[NAMEDATALEN];
+} GlobalChannelKey;
+
+typedef struct ListenerEntry
+{
+	ProcNumber	procNo;			/* listener's ProcNumber */
+	bool		removeOnAbort;	/* remove entry if current xact aborts */
+} ListenerEntry;
+
+typedef struct GlobalChannelEntry
+{
+	GlobalChannelKey key;		/* hash key */
+	dsa_pointer listenersArray; /* DSA pointer to ListenerEntry array */
+	int			numListeners;	/* Number of listeners currently stored */
+	int			allocatedListeners; /* Allocated size of array */
+} GlobalChannelEntry;
+
+static dshash_table *globalChannelTable = NULL;
+static dsa_area *globalChannelDSA = NULL;
+
+bool		yb_enable_listen_notify = true;
 bool		yb_test_fatal_after_notifs_queue_write = false;
+bool		yb_test_notifs_poller_error_holding_queue_lock = false;
+bool		yb_test_notifs_poller_error_before_init = false;
 int			yb_test_notifs_poller_init_delay_ms = 0;
 int			yb_test_notify_queue_max_pages = 0;
 int			yb_notifications_poll_sleep_duration_nonempty_ms = 1;
 int			yb_notifications_poll_sleep_duration_empty_ms = 100;
+int			yb_notifications_poller_no_progress_timeout_ms = 300000;
 
 /*
- * listenChannels identifies the channels we are actually listening to
- * (ie, have committed a LISTEN on).  It is a simple list of channel names,
- * allocated in TopMemoryContext.
+ * localChannelTable caches the channel names this backend is listening on
+ * (including those we have staged to be listened on, but not yet committed).
+ * Used by IsListeningOn() for fast lookups when reading notifications.
  */
-static List *listenChannels = NIL;	/* list of C strings */
+static HTAB *localChannelTable = NULL;
+
+/* We test this condition to detect that we're not listening at all */
+#define LocalChannelTableIsEmpty() \
+	(localChannelTable == NULL || hash_get_num_entries(localChannelTable) == 0)
 
 /*
  * State for pending LISTEN/UNLISTEN actions consists of an ordered list of
  * all actions requested in the current transaction.  As explained above,
- * we don't actually change listenChannels until we reach transaction commit.
+ * we don't actually change listen state until we reach transaction commit.
  *
  * The list is kept in CurTransactionContext.  In subtransactions, each
  * subtransaction has its own list in its own CurTransactionContext, but
@@ -375,7 +472,7 @@ typedef enum
 {
 	LISTEN_LISTEN,
 	LISTEN_UNLISTEN,
-	LISTEN_UNLISTEN_ALL
+	LISTEN_UNLISTEN_ALL,
 } ListenActionKind;
 
 typedef struct
@@ -392,6 +489,28 @@ typedef struct ActionList
 } ActionList;
 
 static ActionList *pendingActions = NULL;
+
+/*
+ * Hash table recording the final listen/unlisten intent per channel for
+ * the current transaction.  Key is channel name, value is PENDING_LISTEN or
+ * PENDING_UNLISTEN.  This keeps critical commit/abort processing to one step
+ * per channel instead of replaying every action.  This is built from the
+ * pendingActions list by PreCommit_Notify, then used by AtCommit_Notify or
+ * AtAbort_Notify.
+ */
+typedef enum
+{
+	PENDING_LISTEN,
+	PENDING_UNLISTEN,
+} PendingListenAction;
+
+typedef struct PendingListenEntry
+{
+	char		channel[NAMEDATALEN];	/* hash key */
+	PendingListenAction action; /* which action should we perform? */
+} PendingListenEntry;
+
+static HTAB *pendingListenActions = NULL;
 
 /*
  * State for outbound notifies consists of a list of all channels+payloads
@@ -433,17 +552,28 @@ typedef struct NotificationList
 	int			nestingLevel;	/* current transaction nesting depth */
 	List	   *events;			/* list of Notification structs */
 	HTAB	   *hashtab;		/* hash of NotificationHash structs, or NULL */
+	List	   *uniqueChannelNames; /* unique channel names being notified */
+	HTAB	   *uniqueChannelHash;	/* hash of unique channel names, or NULL */
 	struct NotificationList *upper; /* details for upper transaction levels */
 } NotificationList;
 
 #define MIN_HASHABLE_NOTIFIES 16	/* threshold to build hashtab */
 
-typedef struct NotificationHash
+struct NotificationHash
 {
 	Notification *event;		/* => the actual Notification struct */
-} NotificationHash;
+};
 
 static NotificationList *pendingNotifies = NULL;
+
+/*
+ * Hash entry in NotificationList.uniqueChannelHash or localChannelTable
+ * (both just carry the channel name, with no payload).
+ */
+typedef struct ChannelName
+{
+	char		channel[NAMEDATALEN];	/* hash key */
+} ChannelName;
 
 /*
  * Inbound notifications are initially processed by HandleNotifyInterrupt(),
@@ -460,11 +590,31 @@ static bool unlistenExitRegistered = false;
 /* True if we're currently registered as a listener in asyncQueueControl */
 static bool amRegisteredListener = false;
 
+/*
+ * Queue head positions for direct advancement.
+ * These are captured during PreCommit_Notify while holding the heavyweight
+ * lock on database 0, ensuring no other backend can insert notifications
+ * between them.  SignalBackends uses these to advance idle backends.
+ */
+static QueuePosition queueHeadBeforeWrite;
+static QueuePosition queueHeadAfterWrite;
+
+/*
+ * Workspace arrays for SignalBackends.  These are preallocated in
+ * PreCommit_Notify to avoid needing memory allocation after committing to
+ * clog.
+ */
+static int32 *signalPids = NULL;
+static ProcNumber *signalProcnos = NULL;
+
 /* have we advanced to a page that's a multiple of QUEUE_CLEANUP_DELAY? */
 static bool tryAdvanceTail = false;
 
-/* GUC parameter */
+/* GUC parameters */
 bool		Trace_notify = false;
+
+/* For 8 KB pages this gives 8 GB of disk space */
+int			max_notify_queue_pages = 1048576;
 
 /* YB file-scoped global variables */
 static FormData_pg_attribute yb_notif_uuid_att = {
@@ -472,7 +622,6 @@ static FormData_pg_attribute yb_notif_uuid_att = {
 	.atttypid = UUIDOID,
 	.attlen = UUID_LEN,
 	.attnum = 1,
-	.attcacheoff = -1,
 	.atttypmod = -1,
 	.attbyval = false,
 	.attalign = TYPALIGN_CHAR,
@@ -486,7 +635,6 @@ static FormData_pg_attribute yb_sender_node_uuid_att = {
 	.atttypid = UUIDOID,
 	.attlen = UUID_LEN,
 	.attnum = 2,
-	.attcacheoff = -1,
 	.atttypmod = -1,
 	.attbyval = false,
 	.attalign = TYPALIGN_CHAR,
@@ -500,7 +648,6 @@ static FormData_pg_attribute yb_sender_pid_att = {
 	.atttypid = INT4OID,
 	.attlen = 4,
 	.attnum = 3,
-	.attcacheoff = -1,
 	.atttypmod = -1,
 	.attbyval = true,
 	.attalign = TYPALIGN_INT,
@@ -514,7 +661,6 @@ static FormData_pg_attribute yb_db_oid_att = {
 	.atttypid = OIDOID,
 	.attlen = sizeof(Oid),
 	.attnum = 4,
-	.attcacheoff = -1,
 	.atttypmod = -1,
 	.attbyval = true,
 	.attalign = TYPALIGN_INT,
@@ -528,7 +674,6 @@ static FormData_pg_attribute yb_is_listen_att = {
 	.atttypid = BOOLOID,
 	.attlen = 1,
 	.attnum = 5,
-	.attcacheoff = -1,
 	.atttypmod = -1,
 	.attbyval = true,
 	.attalign = TYPALIGN_CHAR,
@@ -542,7 +687,6 @@ static FormData_pg_attribute yb_data_att = {
 	.atttypid = BYTEAOID,
 	.attlen = -1,
 	.attnum = 6,
-	.attcacheoff = -1,
 	.atttypmod = -1,
 	.attbyval = false,
 	.attalign = TYPALIGN_INT,
@@ -556,7 +700,6 @@ static FormData_pg_attribute yb_extra_options_att = {
 	.atttypid = JSONBOID,
 	.attlen = -1,
 	.attnum = 7,
-	.attcacheoff = -1,
 	.atttypmod = -1,
 	.attbyval = false,
 	.attalign = TYPALIGN_INT,
@@ -577,6 +720,14 @@ static FormData_pg_attribute *YbNotificationsAtts[] = {
 #define YB_NOTIFICATIONS_NATTS \
 	(sizeof(YbNotificationsAtts) / sizeof(YbNotificationsAtts[0]))
 
+/*
+ * Key in extra_options holding a notification's position within its sending
+ * transaction. Needed because CDC orders a transaction's rows by the hybrid
+ * time each tablet assigned them, so rows on different tablets of
+ * pg_yb_notifications can stream out of the order they were sent in.
+ */
+#define YB_NOTIF_SEQ_KEY "seq"
+
 static Relation pg_yb_notifications_relation = NULL;
 static Oid	pg_yb_notifications_reloid = InvalidOid;
 static Oid	pg_yb_notifications_relfilenode = InvalidOid;
@@ -589,8 +740,26 @@ static Oid	pg_yb_notifications_relfilenode = InvalidOid;
 static List *ybNotifsPollerPendingEntries = NIL;
 static TransactionId ybNotifsPollerProcessingXid = InvalidTransactionId;
 
+/*
+ * Element of ybNotifsPollerPendingEntries.
+ *
+ * A whole transaction is buffered until its COMMIT, so only qe.length bytes of
+ * qe are allocated: sizeof(AsyncQueueEntry) is about 8 KB, while a typical
+ * entry is under 100 bytes.  qe must therefore stay the last field.
+ */
+typedef struct YbNotifsPollerPendingEntry
+{
+	/* sort keys, see ybNotifsPollerPendingEntryCmp */
+	char		docdb_txn_id[37];	/* empty if the row has none */
+	int32		seq;
+	AsyncQueueEntry qe;
+} YbNotifsPollerPendingEntry;
+
 /* A notifications poller's own poller_id, see YbNotifsPollerShmemData. */
 static TimestampTz ybNotifsPollerId = 0;
+
+/* Set by ybNotifsPollerInit on an error that a restart cannot fix. */
+static bool ybNotifsPollerPermanentError = false;
 
 /*
  * The 'notifications poller' process batches the notifications of a transaction
@@ -621,7 +790,7 @@ static TimestampTz ybNotifsPollerId = 0;
  * within one incarnation of the slot.  Each incarnation has its own poller
  * (YbNotifsPollerShmemData.poller_id), and a backend only scans entries from
  * the poller it registered under, so this state is reset when the backend
- * registers under a different poller (see Exec_ListenPreCommit).
+ * registers under a different poller (see BecomeRegisteredListener).
  */
 typedef struct YbListenerQueueScanCurrentXactState
 {
@@ -640,8 +809,10 @@ static YbListenerQueueScanCurrentXactState ybListenerQueueScanCurrentXactState =
 };
 
 /*
- * Shared memory state used to communicate the initialization status of the
- * 'notifications poller' background worker back to the process that started it.
+ * Shared memory state reporting how the node's 'notifications poller' bg
+ * worker first initialized. Every LISTEN waits on it. The poller sets SUCCESS
+ * or FAILED, and ybCleanupListenState sets FAILED if the LISTEN that started
+ * the poller ends before the poller reports. Restarts leave SUCCESS alone.
  */
 typedef enum
 {
@@ -658,11 +829,12 @@ typedef struct
 
 	/*
 	 * Identifies the poller started for the node's current listeners; zero
-	 * when there are none. Protected by NotifyQueueLock. The postmaster
-	 * restarts a poller after a crash even if nothing tracks it any more, so
-	 * a poller whose id no longer matches exits instead of running. A poller
-	 * writes the fields above, and to the queue, only while it holds
-	 * NotifyQueueLock exclusively and its id matches.
+	 * when there are none, or once the LISTEN that started it has
+	 * unregistered before it reported. Protected by NotifyQueueLock.
+	 * The postmaster restarts a poller after a crash even if nothing tracks
+	 * it any more, so a poller whose id no longer matches exits instead of
+	 * running. A poller writes the fields above, and to the queue, only
+	 * while it holds NotifyQueueLock exclusively and its id matches.
 	 */
 	TimestampTz poller_id;
 
@@ -671,17 +843,44 @@ typedef struct
 	 * NotifyQueueLock.
 	 */
 	bool		has_bgw_handle;
+
+	/*
+	 * The first listener, which started the poller. Protected by
+	 * NotifyQueueLock. If it unregisters while init_status is still
+	 * NOT_STARTED, the poller will not come up, and the LISTENs that joined
+	 * meanwhile, waiting on init_status, must fail. Not reset when it leaves:
+	 * init_status is NOT_STARTED only until the poller reports, and it is
+	 * reset to NOT_STARTED only together with this field.
+	 */
+	ProcNumber	starter;
+
+	/*
+	 * When the poller last acked a transaction or found nothing to read. The
+	 * poller writes it without NotifyQueueLock, as it does so on every empty
+	 * read; a stale poller's write can only delay a termination.
+	 */
+	TimestampTz last_progress_time;
 } YbNotifsPollerShmemData;
 
 /* local function prototypes */
-static int	asyncQueuePageDiff(int p, int q);
-static bool asyncQueuePagePrecedes(int p, int q);
+static inline int64 asyncQueuePageDiff(int64 p, int64 q);
+static inline void GlobalChannelKeyInit(GlobalChannelKey *key, Oid dboid,
+										const char *channel);
+static dshash_hash globalChannelTableHash(const void *key, size_t size,
+										  void *arg);
+static void initGlobalChannelTable(void);
+static void initLocalChannelTable(void);
 static void queue_listen(ListenActionKind action, const char *channel);
 static void Async_UnlistenOnExit(int code, Datum arg);
-static void Exec_ListenPreCommit(void);
-static void Exec_ListenCommit(const char *channel);
-static void Exec_UnlistenCommit(const char *channel);
-static void Exec_UnlistenAllCommit(void);
+static void BecomeRegisteredListener(void);
+static void PrepareTableEntriesForListen(const char *channel);
+static void PrepareTableEntriesForUnlisten(const char *channel);
+static void PrepareTableEntriesForUnlistenAll(void);
+static void RemoveListenerFromChannel(GlobalChannelEntry **entry_ptr,
+									  ListenerEntry *listeners,
+									  int idx);
+static void ApplyPendingListenActions(bool isCommit);
+static void CleanupListenersOnExit(void);
 static bool IsListeningOn(const char *channel);
 static void asyncQueueUnregister(void);
 static bool asyncQueueIsFull(void);
@@ -692,9 +891,8 @@ static double asyncQueueUsage(void);
 static void asyncQueueFillWarning(void);
 static void SignalBackends(void);
 static void asyncQueueReadAllNotifications(void);
-static bool asyncQueueProcessPageEntries(volatile QueuePosition *current,
+static bool asyncQueueProcessPageEntries(QueuePosition *current,
 										 QueuePosition stop,
-										 char *page_buffer,
 										 Snapshot snapshot);
 static void asyncQueueAdvanceTail(void);
 static void ProcessIncomingNotify(bool flush);
@@ -706,17 +904,28 @@ static void ClearPendingActionsAndNotifies(void);
 
 /* YB: helper functions for NOTIFY */
 static void ybInsertPendingNotifiesToTable(void);
+static Datum ybNotificationExtraOptions(int32 seq);
 
 /* YB: helper functions for LISTEN/UNLISTEN */
 static void ybCreateNotifsReplicationSlot(void);
 static void ybStartNotifsPollerBgWorker(void);
-static void ybCleanupListenState(void);
-static BackgroundWorkerHandle *ybShmemNotifsPollerBgwHandle(bool *found);
-static YbNotifsPollerShmemData *ybShmemNotifsPollerData(bool *found);
+static void ybWaitForNotifsPollerInit(void);
+static void ybCleanupListenState(ProcNumber unregisteredBackend);
+static void ybStopNotifsPoller(void);
+
+/*
+ * YB: shmem of the notifications poller. Requested in AsyncShmemRequest(), so
+ * every process, the postmaster included, holds the pointers from startup.
+ */
+static YbNotifsPollerShmemData *ybNotifsPollerShmem = NULL;
+static BackgroundWorkerHandle *ybNotifsPollerBgwHandleShmem = NULL;
 
 /* YB: helper functions for 'notifications poller' bg worker */
 static bool ybIsStaleNotifsPoller(void);
-static void ybExitStaleNotifsPoller(const char *detail) pg_attribute_noreturn();
+pg_noreturn static void ybExitStaleNotifsPoller(const char *detail);
+pg_noreturn static void ybNotifsPollerExitOnError(const ErrorData *edata);
+static void ybCheckNotifsStreamNotExpired(void);
+static void ybNotifsPollerRecordProgress(void);
 static void ybNotifsPollerInit(void);
 static void ybNotifsPollerLoop(void);
 static void ybNotifsPollerProcessRecord(const YbcPgRowMessage *record);
@@ -726,12 +935,14 @@ static int32 ybEvictSlowestListener(TimestampTz *sigtermTime);
 static bool ybIsListenerPid(int32 pid);
 static bool ybPollEviction(int32 sigtermPid, TimestampTz sigtermTime);
 static void ybNotifsPollerAddPendingEntriesToQueue(void);
+static int	ybNotifsPollerPendingEntryCmp(const ListCell *a, const ListCell *b);
 static void ybFillBeginAsyncQueueEntry(AsyncQueueEntry *qe, TransactionId xid);
 static bool ybIsAsyncQueueBeginEntry(const AsyncQueueEntry *qe);
 static void ybAsyncQueueHandleBeginEntry(const AsyncQueueEntry *qe);
-static void ybRecordToAsyncQueueEntry(const YbcPgRowMessage *record,
-									  AsyncQueueEntry *qe);
+static bool ybRecordToAsyncQueueEntry(const YbcPgRowMessage *record,
+									  AsyncQueueEntry *qe, int32 *seq);
 static void ybSignalAllListeners(void);
+static void ybOnListenCommit(const char *channel);
 
 /* YB: common helper functions */
 static void ybListenNotifyPreChecks(void);
@@ -741,113 +952,246 @@ static Relation ybNotificationsRel(void);
 static Oid	ybNotificationsRelId(void);
 static void ybNotificationsRelInfo(Oid *reloid, Oid *relfilenode);
 
-/*
- * Compute the difference between two queue page numbers (i.e., p - q),
- * accounting for wraparound.
- */
 static int
-asyncQueuePageDiff(int p, int q)
+asyncQueueErrdetailForIoError(const void *opaque_data)
 {
-	int			diff;
+	const QueuePosition *position = opaque_data;
 
-	/*
-	 * We have to compare modulo (QUEUE_MAX_PAGE+1)/2.  Both inputs should be
-	 * in the range 0..QUEUE_MAX_PAGE.
-	 */
-	Assert(p >= 0 && p <= QUEUE_MAX_PAGE);
-	Assert(q >= 0 && q <= QUEUE_MAX_PAGE);
-
-	diff = p - q;
-	if (diff >= ((QUEUE_MAX_PAGE + 1) / 2))
-		diff -= QUEUE_MAX_PAGE + 1;
-	else if (diff < -((QUEUE_MAX_PAGE + 1) / 2))
-		diff += QUEUE_MAX_PAGE + 1;
-	return diff;
+	return errdetail("Could not access async queue at page %" PRId64 ", offset %d.",
+					 position->page, position->offset);
 }
 
 /*
- * Is p < q, accounting for wraparound?
- *
- * Since asyncQueueIsFull() blocks creation of a page that could precede any
- * extant page, we need not assess entries within a page.
+ * Compute the difference between two queue page numbers.
+ * Previously this function accounted for a wraparound.
  */
-static bool
-asyncQueuePagePrecedes(int p, int q)
+static inline int64
+asyncQueuePageDiff(int64 p, int64 q)
 {
-	return asyncQueuePageDiff(p, q) < 0;
+	return p - q;
 }
 
 /*
- * Report space needed for our shared memory area
+ * Determines whether p precedes q.
+ * Previously this function accounted for a wraparound.
  */
-Size
-AsyncShmemSize(void)
+static inline bool
+asyncQueuePagePrecedes(int64 p, int64 q)
+{
+	return p < q;
+}
+
+/*
+ * GlobalChannelKeyInit
+ *		Prepare a global channel table key for hashing.
+ */
+static inline void
+GlobalChannelKeyInit(GlobalChannelKey *key, Oid dboid, const char *channel)
+{
+	memset(key, 0, sizeof(GlobalChannelKey));
+	key->dboid = dboid;
+	strlcpy(key->channel, channel, NAMEDATALEN);
+}
+
+/*
+ * globalChannelTableHash
+ *		Hash function for global channel table keys.
+ */
+static dshash_hash
+globalChannelTableHash(const void *key, size_t size, void *arg)
+{
+	const GlobalChannelKey *k = (const GlobalChannelKey *) key;
+	dshash_hash h;
+
+	h = DatumGetUInt32(hash_uint32(k->dboid));
+	h ^= DatumGetUInt32(hash_any((const unsigned char *) k->channel,
+								 strnlen(k->channel, NAMEDATALEN)));
+
+	return h;
+}
+
+/* parameters for the global channel table */
+static const dshash_parameters globalChannelTableDSHParams = {
+	sizeof(GlobalChannelKey),
+	sizeof(GlobalChannelEntry),
+	dshash_memcmp,
+	globalChannelTableHash,
+	dshash_memcpy,
+	LWTRANCHE_NOTIFY_CHANNEL_HASH
+};
+
+/*
+ * initGlobalChannelTable
+ *		Lazy initialization of the global channel table.
+ */
+static void
+initGlobalChannelTable(void)
+{
+	MemoryContext oldcontext;
+
+	/* Quick exit if we already did this */
+	if (asyncQueueControl->globalChannelTableDSH != DSHASH_HANDLE_INVALID &&
+		globalChannelTable != NULL)
+		return;
+
+	/* Otherwise, use a lock to ensure only one process creates the table */
+	LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
+
+	/* Be sure any local memory allocated by DSA routines is persistent */
+	oldcontext = MemoryContextSwitchTo(TopMemoryContext);
+
+	if (asyncQueueControl->globalChannelTableDSH == DSHASH_HANDLE_INVALID)
+	{
+		/* Initialize dynamic shared hash table for global channels */
+		globalChannelDSA = dsa_create(LWTRANCHE_NOTIFY_CHANNEL_HASH);
+		dsa_pin(globalChannelDSA);
+		dsa_pin_mapping(globalChannelDSA);
+		globalChannelTable = dshash_create(globalChannelDSA,
+										   &globalChannelTableDSHParams,
+										   NULL);
+
+		/* Store handles in shared memory for other backends to use */
+		asyncQueueControl->globalChannelTableDSA = dsa_get_handle(globalChannelDSA);
+		asyncQueueControl->globalChannelTableDSH =
+			dshash_get_hash_table_handle(globalChannelTable);
+	}
+	else if (!globalChannelTable)
+	{
+		/* Attach to existing dynamic shared hash table */
+		globalChannelDSA = dsa_attach(asyncQueueControl->globalChannelTableDSA);
+		dsa_pin_mapping(globalChannelDSA);
+		globalChannelTable = dshash_attach(globalChannelDSA,
+										   &globalChannelTableDSHParams,
+										   asyncQueueControl->globalChannelTableDSH,
+										   NULL);
+	}
+
+	MemoryContextSwitchTo(oldcontext);
+	LWLockRelease(NotifyQueueLock);
+}
+
+/*
+ * initLocalChannelTable
+ *		Lazy initialization of the local channel table.
+ *		Once created, this table lasts for the life of the session.
+ */
+static void
+initLocalChannelTable(void)
+{
+	HASHCTL		hash_ctl;
+
+	/* Quick exit if we already did this */
+	if (localChannelTable != NULL)
+		return;
+
+	/* Initialize local hash table for this backend's listened channels */
+	hash_ctl.keysize = NAMEDATALEN;
+	hash_ctl.entrysize = sizeof(ChannelName);
+
+	localChannelTable =
+		hash_create("Local Listen Channels",
+					64,
+					&hash_ctl,
+					HASH_ELEM | HASH_STRINGS);
+}
+
+/*
+ * initPendingListenActions
+ *		Lazy initialization of the pending listen actions hash table.
+ *		This is allocated in CurTransactionContext during PreCommit_Notify,
+ *		and destroyed at transaction end.
+ */
+static void
+initPendingListenActions(void)
+{
+	HASHCTL		hash_ctl;
+
+	if (pendingListenActions != NULL)
+		return;
+
+	hash_ctl.keysize = NAMEDATALEN;
+	hash_ctl.entrysize = sizeof(PendingListenEntry);
+	hash_ctl.hcxt = CurTransactionContext;
+
+	pendingListenActions =
+		hash_create("Pending Listen Actions",
+					list_length(pendingActions->actions),
+					&hash_ctl,
+					HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
+}
+
+/*
+ * Register our shared memory needs
+ */
+static void
+AsyncShmemRequest(void *arg)
 {
 	Size		size;
 
-	/* This had better match AsyncShmemInit */
-	size = mul_size(MaxBackends + 1, sizeof(QueueBackendStatus));
+	size = mul_size(MaxBackends, sizeof(QueueBackendStatus));
 	size = add_size(size, offsetof(AsyncQueueControl, backend));
 
-	size = add_size(size, SimpleLruShmemSize(NUM_NOTIFY_BUFFERS, 0));
+	ShmemRequestStruct(.name = "Async Queue Control",
+					   .size = size,
+					   .ptr = (void **) &asyncQueueControl,
+		);
 
-	return size;
+	SimpleLruRequest(.desc = &NotifySlruDesc,
+					 .name = "notify",
+					 .Dir = "pg_notify",
+
+	/* long segment names are used in order to avoid wraparound */
+					 .long_segment_names = true,
+
+					 .nslots = notify_buffers,
+
+					 .sync_handler = SYNC_HANDLER_NONE,
+					 .PagePrecedes = asyncQueuePagePrecedes,
+					 .errdetail_for_io_error = asyncQueueErrdetailForIoError,
+
+					 .buffer_tranche_id = LWTRANCHE_NOTIFY_BUFFER,
+					 .bank_tranche_id = LWTRANCHE_NOTIFY_SLRU,
+		);
+
+	/* YB */
+	ShmemRequestStruct(.name = "YbNotifsPollerData",
+					   .size = sizeof(YbNotifsPollerShmemData),
+					   .ptr = (void **) &ybNotifsPollerShmem,
+		);
+	ShmemRequestStruct(.name = "YbNotifsPollerBgwHandle",
+					   .size = YbBackgroundWorkerHandleSize(),
+					   .ptr = (void **) &ybNotifsPollerBgwHandleShmem,
+		);
 }
 
-/*
- * Initialize our shared memory area
- */
-void
-AsyncShmemInit(void)
+static void
+AsyncShmemInit(void *arg)
 {
-	bool		found;
-	Size		size;
-
-	/*
-	 * Create or attach to the AsyncQueueControl structure.
-	 *
-	 * The used entries in the backend[] array run from 1 to MaxBackends; the
-	 * zero'th entry is unused but must be allocated.
-	 */
-	size = mul_size(MaxBackends + 1, sizeof(QueueBackendStatus));
-	size = add_size(size, offsetof(AsyncQueueControl, backend));
-
-	asyncQueueControl = (AsyncQueueControl *)
-		ShmemInitStruct("Async Queue Control", size, &found);
-
-	if (!found)
+	SET_QUEUE_POS(QUEUE_HEAD, 0, 0);
+	SET_QUEUE_POS(QUEUE_TAIL, 0, 0);
+	QUEUE_STOP_PAGE = 0;
+	QUEUE_FIRST_LISTENER = INVALID_PROC_NUMBER;
+	asyncQueueControl->lastQueueFillWarn = 0;
+	asyncQueueControl->globalChannelTableDSA = DSA_HANDLE_INVALID;
+	asyncQueueControl->globalChannelTableDSH = DSHASH_HANDLE_INVALID;
+	for (int i = 0; i < MaxBackends; i++)
 	{
-		/* First time through, so initialize it */
-		SET_QUEUE_POS(QUEUE_HEAD, 0, 0);
-		SET_QUEUE_POS(QUEUE_TAIL, 0, 0);
-		QUEUE_STOP_PAGE = 0;
-		QUEUE_FIRST_LISTENER = InvalidBackendId;
-		asyncQueueControl->lastQueueFillWarn = 0;
-		/* zero'th entry won't be used, but let's initialize it anyway */
-		for (int i = 0; i <= MaxBackends; i++)
-		{
-			QUEUE_BACKEND_PID(i) = InvalidPid;
-			QUEUE_BACKEND_DBOID(i) = InvalidOid;
-			QUEUE_NEXT_LISTENER(i) = InvalidBackendId;
-			SET_QUEUE_POS(QUEUE_BACKEND_POS(i), 0, 0);
-		}
+		QUEUE_BACKEND_PID(i) = InvalidPid;
+		QUEUE_BACKEND_DBOID(i) = InvalidOid;
+		QUEUE_NEXT_LISTENER(i) = INVALID_PROC_NUMBER;
+		SET_QUEUE_POS(QUEUE_BACKEND_POS(i), 0, 0);
+		QUEUE_BACKEND_WAKEUP_PENDING(i) = false;
+		QUEUE_BACKEND_IS_ADVANCING(i) = false;
 	}
 
-	/*
-	 * Set up SLRU management of the pg_notify data.
-	 */
-	NotifyCtl->PagePrecedes = asyncQueuePagePrecedes;
-	SimpleLruInit(NotifyCtl, "Notify", NUM_NOTIFY_BUFFERS, 0,
-				  NotifySLRULock, "pg_notify", LWTRANCHE_NOTIFY_BUFFER,
-				  SYNC_HANDLER_NONE);
+	/* YB */
+	memset(ybNotifsPollerShmem, 0, sizeof(YbNotifsPollerShmemData));
+	memset(ybNotifsPollerBgwHandleShmem, 0, YbBackgroundWorkerHandleSize());
 
-	if (!found)
-	{
-		/*
-		 * During start or reboot, clean out the pg_notify directory.
-		 */
-		(void) SlruScanDirectory(NotifyCtl, SlruScanDirCbDeleteAll, NULL);
-	}
+	/*
+	 * During start or reboot, clean out the pg_notify directory.
+	 */
+	(void) SlruScanDirectory(NotifyCtl, SlruScanDirCbDeleteAll, NULL);
 }
 
 
@@ -961,6 +1305,9 @@ Async_Notify(const char *channel, const char *payload)
 		notifies->events = list_make1(n);
 		/* We certainly don't need a hashtable yet */
 		notifies->hashtab = NULL;
+		/* We won't build uniqueChannelNames/Hash till later, either */
+		notifies->uniqueChannelNames = NIL;
+		notifies->uniqueChannelHash = NULL;
 		notifies->upper = pendingNotifies;
 		pendingNotifies = notifies;
 	}
@@ -987,8 +1334,8 @@ Async_Notify(const char *channel, const char *payload)
  *		Common code for listen, unlisten, unlisten all commands.
  *
  *		Adds the request to the list of pending actions.
- *		Actual update of the listenChannels list happens during transaction
- *		commit.
+ *		Actual update of localChannelTable and globalChannelTable happens during
+ *		PreCommit_Notify, with staged changes committed in AtCommit_Notify.
  */
 static void
 queue_listen(ListenActionKind action, const char *channel)
@@ -998,10 +1345,9 @@ queue_listen(ListenActionKind action, const char *channel)
 	int			my_level = GetCurrentTransactionNestLevel();
 
 	/*
-	 * Unlike Async_Notify, we don't try to collapse out duplicates. It would
-	 * be too complicated to ensure we get the right interactions of
-	 * conflicting LISTEN/UNLISTEN/UNLISTEN_ALL, and it's unlikely that there
-	 * would be any performance benefit anyway in sane applications.
+	 * Unlike Async_Notify, we don't try to collapse out duplicates here. We
+	 * keep the ordered list to preserve interactions like UNLISTEN ALL; the
+	 * final per-channel intent is computed during PreCommit_Notify.
 	 */
 	oldcontext = MemoryContextSwitchTo(CurTransactionContext);
 
@@ -1089,34 +1435,38 @@ Async_UnlistenAll(void)
 /*
  * SQL function: return a set of the channel names this backend is actively
  * listening to.
- *
- * Note: this coding relies on the fact that the listenChannels list cannot
- * change within a transaction.
  */
 Datum
 pg_listening_channels(PG_FUNCTION_ARGS)
 {
-	FuncCallContext *funcctx;
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 
-	/* stuff done only on the first call of the function */
-	if (SRF_IS_FIRSTCALL())
+	InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
+
+	/*
+	 * Complete the hash scan in one call, since the caller might not fetch
+	 * all the rows and would otherwise leave the scan registered until
+	 * transaction end.
+	 */
+	if (localChannelTable != NULL)
 	{
-		/* create a function context for cross-call persistence */
-		funcctx = SRF_FIRSTCALL_INIT();
+		HASH_SEQ_STATUS status;
+		ChannelName *channelEntry;
+
+		hash_seq_init(&status, localChannelTable);
+		while ((channelEntry = (ChannelName *) hash_seq_search(&status)) != NULL)
+		{
+			Datum		values[1];
+			bool		nulls[1];
+
+			values[0] = CStringGetTextDatum(channelEntry->channel);
+			nulls[0] = false;
+			tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc,
+								 values, nulls);
+		}
 	}
 
-	/* stuff done on every call of the function */
-	funcctx = SRF_PERCALL_SETUP();
-
-	if (funcctx->call_cntr < list_length(listenChannels))
-	{
-		char	   *channel = (char *) list_nth(listenChannels,
-												funcctx->call_cntr);
-
-		SRF_RETURN_NEXT(funcctx, CStringGetTextDatum(channel));
-	}
-
-	SRF_RETURN_DONE(funcctx);
+	return (Datum) 0;
 }
 
 /*
@@ -1129,7 +1479,7 @@ pg_listening_channels(PG_FUNCTION_ARGS)
 static void
 Async_UnlistenOnExit(int code, Datum arg)
 {
-	Exec_UnlistenAllCommit();
+	CleanupListenersOnExit();
 	asyncQueueUnregister();
 }
 
@@ -1176,8 +1526,16 @@ PreCommit_Notify(void)
 		elog(DEBUG1, "PreCommit_Notify");
 
 	/* Preflight for any pending listen/unlisten actions */
+	initGlobalChannelTable();
+
 	if (pendingActions != NULL)
 	{
+		/* Ensure we have a local channel table */
+		initLocalChannelTable();
+		/* Create pendingListenActions hash table for this transaction */
+		initPendingListenActions();
+
+		/* Stage all the actions this transaction wants to perform */
 		foreach(p, pendingActions->actions)
 		{
 			ListenAction *actrec = (ListenAction *) lfirst(p);
@@ -1185,13 +1543,14 @@ PreCommit_Notify(void)
 			switch (actrec->action)
 			{
 				case LISTEN_LISTEN:
-					Exec_ListenPreCommit();
+					BecomeRegisteredListener();
+					PrepareTableEntriesForListen(actrec->channel);
 					break;
 				case LISTEN_UNLISTEN:
-					/* there is no Exec_UnlistenPreCommit() */
+					PrepareTableEntriesForUnlisten(actrec->channel);
 					break;
 				case LISTEN_UNLISTEN_ALL:
-					/* there is no Exec_UnlistenAllPreCommit() */
+					PrepareTableEntriesForUnlistenAll();
 					break;
 			}
 		}
@@ -1210,6 +1569,60 @@ PreCommit_Notify(void)
 	else if (pendingNotifies)
 	{
 		ListCell   *nextNotify;
+		bool		firstIteration = true;
+
+		/*
+		 * Build list of unique channel names being notified for use by
+		 * SignalBackends().
+		 *
+		 * If uniqueChannelHash is available, use it to efficiently get the
+		 * unique channels.  Otherwise, fall back to the O(N^2) approach.
+		 */
+		pendingNotifies->uniqueChannelNames = NIL;
+		if (pendingNotifies->uniqueChannelHash != NULL)
+		{
+			HASH_SEQ_STATUS status;
+			ChannelName *channelEntry;
+
+			hash_seq_init(&status, pendingNotifies->uniqueChannelHash);
+			while ((channelEntry = (ChannelName *) hash_seq_search(&status)) != NULL)
+				pendingNotifies->uniqueChannelNames =
+					lappend(pendingNotifies->uniqueChannelNames,
+							channelEntry->channel);
+		}
+		else
+		{
+			/* O(N^2) approach is better for small number of notifications */
+			foreach_ptr(Notification, n, pendingNotifies->events)
+			{
+				char	   *channel = n->data;
+				bool		found = false;
+
+				/* Name present in list? */
+				foreach_ptr(char, oldchan, pendingNotifies->uniqueChannelNames)
+				{
+					if (strcmp(oldchan, channel) == 0)
+					{
+						found = true;
+						break;
+					}
+				}
+				/* Add if not already in list */
+				if (!found)
+					pendingNotifies->uniqueChannelNames =
+						lappend(pendingNotifies->uniqueChannelNames,
+								channel);
+			}
+		}
+
+		/* Preallocate workspace that will be needed by SignalBackends() */
+		if (signalPids == NULL)
+			signalPids = MemoryContextAlloc(TopMemoryContext,
+											MaxBackends * sizeof(int32));
+
+		if (signalProcnos == NULL)
+			signalProcnos = MemoryContextAlloc(TopMemoryContext,
+											   MaxBackends * sizeof(ProcNumber));
 
 		/*
 		 * Make sure that we have an XID assigned to the current transaction.
@@ -1238,6 +1651,23 @@ PreCommit_Notify(void)
 		LockSharedObject(DatabaseRelationId, InvalidOid, 0,
 						 AccessExclusiveLock);
 
+		/*
+		 * For the direct advancement optimization in SignalBackends(), we
+		 * need to ensure that no other backend can insert queue entries
+		 * between queueHeadBeforeWrite and queueHeadAfterWrite.  The
+		 * heavyweight lock above provides this guarantee, since it serializes
+		 * all writers.
+		 *
+		 * Note: if the heavyweight lock were ever removed for scalability
+		 * reasons, we could achieve the same guarantee by holding
+		 * NotifyQueueLock in EXCLUSIVE mode across all our insertions, rather
+		 * than releasing and reacquiring it for each page as we do below.
+		 */
+
+		/* Initialize values to a safe default in case list is empty */
+		SET_QUEUE_POS(queueHeadBeforeWrite, 0, 0);
+		SET_QUEUE_POS(queueHeadAfterWrite, 0, 0);
+
 		/* Now push the notifications into the queue */
 		nextNotify = list_head(pendingNotifies->events);
 		while (nextNotify != NULL)
@@ -1255,12 +1685,18 @@ PreCommit_Notify(void)
 			 * point in time we can still roll the transaction back.
 			 */
 			LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
+			if (firstIteration)
+			{
+				queueHeadBeforeWrite = QUEUE_HEAD;
+				firstIteration = false;
+			}
 			asyncQueueFillWarning();
 			if (asyncQueueIsFull())
 				ereport(ERROR,
 						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 						 errmsg("too many notifications in the NOTIFY queue")));
 			nextNotify = asyncQueueAddEntries(nextNotify);
+			queueHeadAfterWrite = QUEUE_HEAD;
 			LWLockRelease(NotifyQueueLock);
 		}
 
@@ -1273,7 +1709,7 @@ PreCommit_Notify(void)
  *
  *		This is called at transaction commit, after committing to clog.
  *
- *		Update listenChannels and clear transaction-local state.
+ *		Apply pending listen/unlisten changes and clear transaction-local state.
  *
  *		If we issued any notifications in the transaction, send signals to
  *		listening backends (possibly including ourselves) to process them.
@@ -1283,8 +1719,6 @@ PreCommit_Notify(void)
 void
 AtCommit_Notify(void)
 {
-	ListCell   *p;
-
 	/*
 	 * Allow transactions that have not executed LISTEN/UNLISTEN/NOTIFY to
 	 * return as soon as possible
@@ -1295,30 +1729,11 @@ AtCommit_Notify(void)
 	if (Trace_notify)
 		elog(DEBUG1, "AtCommit_Notify");
 
-	/* Perform any pending listen/unlisten actions */
-	if (pendingActions != NULL)
-	{
-		foreach(p, pendingActions->actions)
-		{
-			ListenAction *actrec = (ListenAction *) lfirst(p);
-
-			switch (actrec->action)
-			{
-				case LISTEN_LISTEN:
-					Exec_ListenCommit(actrec->channel);
-					break;
-				case LISTEN_UNLISTEN:
-					Exec_UnlistenCommit(actrec->channel);
-					break;
-				case LISTEN_UNLISTEN_ALL:
-					Exec_UnlistenAllCommit();
-					break;
-			}
-		}
-	}
+	/* Apply staged listen/unlisten changes */
+	ApplyPendingListenActions(true);
 
 	/* If no longer listening to anything, get out of listener array */
-	if (amRegisteredListener && listenChannels == NIL)
+	if (amRegisteredListener && LocalChannelTableIsEmpty())
 		asyncQueueUnregister();
 
 	/*
@@ -1352,16 +1767,16 @@ AtCommit_Notify(void)
 }
 
 /*
- * Exec_ListenPreCommit --- subroutine for PreCommit_Notify
+ * BecomeRegisteredListener --- subroutine for PreCommit_Notify
  *
  * This function must make sure we are ready to catch any incoming messages.
  */
 static void
-Exec_ListenPreCommit(void)
+BecomeRegisteredListener(void)
 {
 	QueuePosition head;
 	QueuePosition max;
-	BackendId	prevListener;
+	ProcNumber	prevListener;
 
 	Assert(yb_read_time == 0);
 
@@ -1373,7 +1788,7 @@ Exec_ListenPreCommit(void)
 		return;
 
 	if (Trace_notify)
-		elog(DEBUG1, "Exec_ListenPreCommit(%d)", MyProcPid);
+		elog(DEBUG1, "BecomeRegisteredListener(%d)", MyProcPid);
 
 	/*
 	 * Before registering, make sure we will unlisten before dying. (Note:
@@ -1408,36 +1823,28 @@ Exec_ListenPreCommit(void)
 	LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
 	head = QUEUE_HEAD;
 	max = QUEUE_TAIL;
-	prevListener = InvalidBackendId;
+	prevListener = INVALID_PROC_NUMBER;
 
-	bool		ybIsFirstListenerOnNode = QUEUE_FIRST_LISTENER == InvalidBackendId;
+	bool		ybIsFirstListenerOnNode = QUEUE_FIRST_LISTENER == INVALID_PROC_NUMBER;
 
 	if (!ybIsFirstListenerOnNode)
 	{
-		static YbNotifsPollerShmemData *poller_data = NULL;
-
-		if (poller_data == NULL)
-		{
-			bool		found;
-
-			poller_data = ybShmemNotifsPollerData(&found);
-		}
+		YbNotifsPollerShmemData *poller_data = ybNotifsPollerShmem;
 
 		if (poller_data->has_runtime_error)
 		{
 			LWLockRelease(NotifyQueueLock);
 			ereport(ERROR,
 					(errcode(ERRCODE_INTERNAL_ERROR),
-					 errmsg("notifications poller encountered a non-retryable "
-							"error, LISTEN is unavailable until existing "
+					 errmsg("notifications poller stopped after an error, "
+							"LISTEN is unavailable until existing "
 							"listeners terminate. Please re-try in some time"),
 					 errdetail("%s", poller_data->error_message)));
 		}
 	}
 	else
 	{
-		bool		found;
-		YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData(&found);
+		YbNotifsPollerShmemData *poller_data = ybNotifsPollerShmem;
 
 		/*
 		 * This listener starts a new poller, with a new id. Reset what the
@@ -1449,14 +1856,16 @@ Exec_ListenPreCommit(void)
 		poller_data->error_message[0] = '\0';
 		poller_data->has_runtime_error = false;
 		poller_data->poller_id = GetCurrentTimestamp();
+		poller_data->last_progress_time = poller_data->poller_id;
+		poller_data->starter = MyProcNumber;
 	}
 
-	for (BackendId i = QUEUE_FIRST_LISTENER; i > 0; i = QUEUE_NEXT_LISTENER(i))
+	for (ProcNumber i = QUEUE_FIRST_LISTENER; i != INVALID_PROC_NUMBER; i = QUEUE_NEXT_LISTENER(i))
 	{
 		if (QUEUE_BACKEND_DBOID(i) == MyDatabaseId)
 			max = QUEUE_POS_MAX(max, QUEUE_BACKEND_POS(i));
 		/* Also find last listening backend before this one */
-		if (i < MyBackendId)
+		if (i < MyProcNumber)
 			prevListener = i;
 	}
 
@@ -1470,8 +1879,7 @@ Exec_ListenPreCommit(void)
 	 */
 	if (IsYugaByteEnabled())
 	{
-		bool		found;
-		TimestampTz poller_id = ybShmemNotifsPollerData(&found)->poller_id;
+		TimestampTz poller_id = ybNotifsPollerShmem->poller_id;
 
 		max = head;
 		if (ybListenerQueueScanCurrentXactState.poller_id != poller_id)
@@ -1483,19 +1891,21 @@ Exec_ListenPreCommit(void)
 		}
 	}
 
-	QUEUE_BACKEND_POS(MyBackendId) = max;
-	QUEUE_BACKEND_PID(MyBackendId) = MyProcPid;
-	QUEUE_BACKEND_DBOID(MyBackendId) = MyDatabaseId;
+	QUEUE_BACKEND_POS(MyProcNumber) = max;
+	QUEUE_BACKEND_PID(MyProcNumber) = MyProcPid;
+	QUEUE_BACKEND_DBOID(MyProcNumber) = MyDatabaseId;
+	QUEUE_BACKEND_WAKEUP_PENDING(MyProcNumber) = false;
+	QUEUE_BACKEND_IS_ADVANCING(MyProcNumber) = false;
 	/* Insert backend into list of listeners at correct position */
-	if (prevListener > 0)
+	if (prevListener != INVALID_PROC_NUMBER)
 	{
-		QUEUE_NEXT_LISTENER(MyBackendId) = QUEUE_NEXT_LISTENER(prevListener);
-		QUEUE_NEXT_LISTENER(prevListener) = MyBackendId;
+		QUEUE_NEXT_LISTENER(MyProcNumber) = QUEUE_NEXT_LISTENER(prevListener);
+		QUEUE_NEXT_LISTENER(prevListener) = MyProcNumber;
 	}
 	else
 	{
-		QUEUE_NEXT_LISTENER(MyBackendId) = QUEUE_FIRST_LISTENER;
-		QUEUE_FIRST_LISTENER = MyBackendId;
+		QUEUE_NEXT_LISTENER(MyProcNumber) = QUEUE_FIRST_LISTENER;
+		QUEUE_FIRST_LISTENER = MyProcNumber;
 	}
 	LWLockRelease(NotifyQueueLock);
 
@@ -1513,6 +1923,13 @@ Exec_ListenPreCommit(void)
 	}
 
 	/*
+	 * YB: Wait for the poller to initialize, and fail if it does not, even
+	 * when another LISTEN is starting it. A LISTEN must not commit without a
+	 * poller to deliver its notifications.
+	 */
+	ybWaitForNotifsPollerInit();
+
+	/*
 	 * Try to move our pointer forward as far as possible.  This will skip
 	 * over already-committed notifications, which we want to do because they
 	 * might be quite stale.  Note that we are not yet listening on anything,
@@ -1525,110 +1942,392 @@ Exec_ListenPreCommit(void)
 }
 
 /*
- * Exec_ListenCommit --- subroutine for AtCommit_Notify
+ * PrepareTableEntriesForListen --- subroutine for PreCommit_Notify
  *
- * Add the channel to the list of channels we are listening on.
+ * Prepare a LISTEN by recording it in pendingListenActions, pre-allocating
+ * an entry in localChannelTable, and pre-allocating an entry in the shared
+ * globalChannelTable with removeOnAbort set.  AtCommit_Notify will clear
+ * removeOnAbort; abort processing will remove entries still marked so.
  */
 static void
-Exec_ListenCommit(const char *channel)
+PrepareTableEntriesForListen(const char *channel)
 {
-	MemoryContext oldcontext;
-
-	/* Do nothing if we are already listening on this channel */
-	if (IsListeningOn(channel))
-		return;
-
-	/*
-	 * Add the new channel name to listenChannels.
-	 *
-	 * XXX It is theoretically possible to get an out-of-memory failure here,
-	 * which would be bad because we already committed.  For the moment it
-	 * doesn't seem worth trying to guard against that, but maybe improve this
-	 * later.
-	 */
-	oldcontext = MemoryContextSwitchTo(TopMemoryContext);
-	listenChannels = lappend(listenChannels, pstrdup(channel));
-	MemoryContextSwitchTo(oldcontext);
+	GlobalChannelKey key;
+	GlobalChannelEntry *entry;
+	bool		found;
+	ListenerEntry *listeners;
+	PendingListenEntry *pending;
 
 	/*
-	 * If connection manager is used, mark the connection as sticky. Not doing
-	 * so can cause the listening client to miss notifications, while
-	 * non-listening clients receive spurious notifications.
+	 * Record in local pending hash that we want to LISTEN, overwriting any
+	 * earlier attempt to UNLISTEN.
 	 */
-	if (YbIsClientYsqlConnMgr())
+	pending = (PendingListenEntry *)
+		hash_search(pendingListenActions, channel, HASH_ENTER, NULL);
+	pending->action = PENDING_LISTEN;
+
+	/*
+	 * Ensure that there is an entry for the channel in localChannelTable.
+	 * (Should this fail, we can just roll back.)  If the transaction fails
+	 * after this point, we will remove the entry if appropriate during
+	 * ApplyPendingListenActions.  Note that this entry allows IsListeningOn()
+	 * to return TRUE; we assume nothing is going to consult that before
+	 * AtCommit_Notify/AtAbort_Notify.  However, if later actions attempt to
+	 * UNLISTEN this channel or UNLISTEN *, we need to have the local entry
+	 * present to ensure they do the right things; see
+	 * PrepareTableEntriesForUnlisten and PrepareTableEntriesForUnlistenAll.
+	 */
+	(void) hash_search(localChannelTable, channel, HASH_ENTER, NULL);
+
+	/* Pre-allocate entry in shared globalChannelTable */
+	GlobalChannelKeyInit(&key, MyDatabaseId, channel);
+	entry = dshash_find_or_insert(globalChannelTable, &key, &found);
+
+	if (!found)
 	{
-		elog(LOG, "Incrementing sticky object count for LISTEN %s", channel);
-		increment_sticky_object_count();
+		/* New channel entry, so initialize it to a safe state */
+		entry->listenersArray = InvalidDsaPointer;
+		entry->numListeners = 0;
+		entry->allocatedListeners = 0;
 	}
-}
 
-/*
- * Exec_UnlistenCommit --- subroutine for AtCommit_Notify
- *
- * Remove the specified channel name from listenChannels.
- */
-static void
-Exec_UnlistenCommit(const char *channel)
-{
-	ListCell   *q;
-
-	if (Trace_notify)
-		elog(DEBUG1, "Exec_UnlistenCommit(%s,%d)", channel, MyProcPid);
-
-	foreach(q, listenChannels)
+	/*
+	 * Create listenersArray if entry doesn't have one.  It's tempting to fold
+	 * this into the !found case, but this coding allows us to cope in case
+	 * dsa_allocate() failed in an earlier attempt.
+	 */
+	if (!DsaPointerIsValid(entry->listenersArray))
 	{
-		char	   *lchan = (char *) lfirst(q);
+		entry->listenersArray = dsa_allocate(globalChannelDSA,
+											 sizeof(ListenerEntry) * INITIAL_LISTENERS_ARRAY_SIZE);
+		entry->allocatedListeners = INITIAL_LISTENERS_ARRAY_SIZE;
+	}
 
-		if (strcmp(lchan, channel) == 0)
+	listeners = (ListenerEntry *)
+		dsa_get_address(globalChannelDSA, entry->listenersArray);
+
+	/*
+	 * Check if we already have a ListenerEntry (possibly from earlier in this
+	 * transaction)
+	 */
+	for (int i = 0; i < entry->numListeners; i++)
+	{
+		if (listeners[i].procNo == MyProcNumber)
 		{
-			listenChannels = foreach_delete_current(listenChannels, q);
-			pfree(lchan);
-			break;
+			/* Already have an entry; leave removeOnAbort as-is */
+			dshash_release_lock(globalChannelTable, entry);
+			return;
 		}
 	}
 
-	/*
-	 * We do not complain about unlistening something not being listened;
-	 * should we?
-	 */
+	/* Need to add a new entry; grow array if necessary */
+	if (entry->numListeners >= entry->allocatedListeners)
+	{
+		int			new_size = entry->allocatedListeners * 2;
+		dsa_pointer old_array = entry->listenersArray;
+		dsa_pointer new_array = dsa_allocate(globalChannelDSA,
+											 sizeof(ListenerEntry) * new_size);
+		ListenerEntry *new_listeners = (ListenerEntry *) dsa_get_address(globalChannelDSA, new_array);
+
+		memcpy(new_listeners, listeners, sizeof(ListenerEntry) * entry->numListeners);
+		entry->listenersArray = new_array;
+		entry->allocatedListeners = new_size;
+		dsa_free(globalChannelDSA, old_array);
+		listeners = new_listeners;
+	}
+
+	listeners[entry->numListeners].procNo = MyProcNumber;
+	listeners[entry->numListeners].removeOnAbort = true;
+	entry->numListeners++;
+
+	dshash_release_lock(globalChannelTable, entry);
 }
 
 /*
- * Exec_UnlistenAllCommit --- subroutine for AtCommit_Notify
+ * PrepareTableEntriesForUnlisten --- subroutine for PreCommit_Notify
  *
- *		Unlisten on all channels for this backend.
+ * Prepare an UNLISTEN by recording it in pendingListenActions, but only if
+ * we're currently listening (committed or staged).  We don't touch
+ * globalChannelTable yet - the listener keeps receiving signals until
+ * commit, when the entry is removed.
  */
 static void
-Exec_UnlistenAllCommit(void)
+PrepareTableEntriesForUnlisten(const char *channel)
 {
-	if (Trace_notify)
-		elog(DEBUG1, "Exec_UnlistenAllCommit(%d)", MyProcPid);
+	PendingListenEntry *pending;
 
-	list_free_deep(listenChannels);
-	listenChannels = NIL;
+	/*
+	 * If the channel name is not in localChannelTable, then we are neither
+	 * listening on it nor preparing to listen on it, so we don't need to
+	 * record an UNLISTEN action.
+	 */
+	Assert(localChannelTable != NULL);
+	if (hash_search(localChannelTable, channel, HASH_FIND, NULL) == NULL)
+		return;
+
+	/*
+	 * Record in local pending hash that we want to UNLISTEN, overwriting any
+	 * earlier attempt to LISTEN.  Don't touch localChannelTable or
+	 * globalChannelTable yet - we keep receiving signals until commit.
+	 */
+	pending = (PendingListenEntry *)
+		hash_search(pendingListenActions, channel, HASH_ENTER, NULL);
+	pending->action = PENDING_UNLISTEN;
+}
+
+/*
+ * PrepareTableEntriesForUnlistenAll --- subroutine for PreCommit_Notify
+ *
+ * Prepare UNLISTEN * by recording an UNLISTEN for all listened or
+ * about-to-be-listened channels in pendingListenActions.
+ */
+static void
+PrepareTableEntriesForUnlistenAll(void)
+{
+	HASH_SEQ_STATUS seq;
+	ChannelName *channelEntry;
+	PendingListenEntry *pending;
+
+	/*
+	 * Scan localChannelTable, which will have the names of all channels that
+	 * we are listening on or have prepared to listen on.  Record an UNLISTEN
+	 * action for each one, overwriting any earlier attempt to LISTEN.
+	 */
+	hash_seq_init(&seq, localChannelTable);
+	while ((channelEntry = (ChannelName *) hash_seq_search(&seq)) != NULL)
+	{
+		pending = (PendingListenEntry *)
+			hash_search(pendingListenActions, channelEntry->channel, HASH_ENTER, NULL);
+		pending->action = PENDING_UNLISTEN;
+	}
+}
+
+/*
+ * RemoveListenerFromChannel --- remove idx'th listener from global channel entry
+ *
+ * Decrements numListeners, compacts the array, and frees the entry if empty.
+ * Sets *entry_ptr to NULL if the entry was deleted.
+ *
+ * We could get the listeners pointer from the entry, but all callers
+ * already have it at hand.
+ */
+static void
+RemoveListenerFromChannel(GlobalChannelEntry **entry_ptr,
+						  ListenerEntry *listeners,
+						  int idx)
+{
+	GlobalChannelEntry *entry = *entry_ptr;
+
+	entry->numListeners--;
+	if (idx < entry->numListeners)
+		memmove(&listeners[idx], &listeners[idx + 1],
+				sizeof(ListenerEntry) * (entry->numListeners - idx));
+
+	if (entry->numListeners == 0)
+	{
+		dsa_free(globalChannelDSA, entry->listenersArray);
+		dshash_delete_entry(globalChannelTable, entry);
+		/* tells caller not to release the entry's lock: */
+		*entry_ptr = NULL;
+	}
+}
+
+/*
+ * ApplyPendingListenActions
+ *
+ * Apply, or revert, staged listen/unlisten changes to the local and global
+ * hash tables.
+ */
+static void
+ApplyPendingListenActions(bool isCommit)
+{
+	HASH_SEQ_STATUS seq;
+	PendingListenEntry *pending;
+
+	/* Quick exit if nothing to do */
+	if (pendingListenActions == NULL)
+		return;
+
+	/* We made a globalChannelTable before building pendingListenActions */
+	if (globalChannelTable == NULL)
+		elog(PANIC, "global channel table missing post-commit/abort");
+
+	/* For each staged action ... */
+	hash_seq_init(&seq, pendingListenActions);
+	while ((pending = (PendingListenEntry *) hash_seq_search(&seq)) != NULL)
+	{
+		GlobalChannelKey key;
+		GlobalChannelEntry *entry;
+		bool		removeLocal = true;
+		bool		foundListener = false;
+
+		/*
+		 * Find the global entry for this channel.  If isCommit, it had better
+		 * exist (it was created in PreCommit).  In an abort, it might not
+		 * exist, in which case we are not listening and should discard any
+		 * local entry that PreCommit may have managed to create.
+		 */
+		GlobalChannelKeyInit(&key, MyDatabaseId, pending->channel);
+		entry = dshash_find(globalChannelTable, &key, true);
+		if (entry != NULL)
+		{
+			/* Scan entry to find the ListenerEntry for this backend */
+			ListenerEntry *listeners;
+
+			listeners = (ListenerEntry *)
+				dsa_get_address(globalChannelDSA, entry->listenersArray);
+
+			for (int i = 0; i < entry->numListeners; i++)
+			{
+				if (listeners[i].procNo != MyProcNumber)
+					continue;
+				foundListener = true;
+				if (isCommit)
+				{
+					if (pending->action == PENDING_LISTEN)
+					{
+						/*
+						 * LISTEN being committed: entry is now permanent.
+						 * localChannelTable entry was created during
+						 * PreCommit and should be kept.
+						 */
+						if (listeners[i].removeOnAbort)
+							ybOnListenCommit(pending->channel);	/* YB */
+						listeners[i].removeOnAbort = false;
+						removeLocal = false;
+					}
+					else
+					{
+						/*
+						 * UNLISTEN being committed: remove pre-allocated
+						 * entries from both tables.
+						 */
+						RemoveListenerFromChannel(&entry, listeners, i);
+					}
+				}
+				else
+				{
+					/*
+					 * Note: this part is reachable only if the transaction
+					 * aborts after PreCommit_Notify() has made some
+					 * pendingListenActions entries, so it's pretty hard to
+					 * test.
+					 */
+					if (listeners[i].removeOnAbort)
+					{
+						/*
+						 * Staged LISTEN (or LISTEN+UNLISTEN) being aborted,
+						 * so remove pre-allocated entries from both tables.
+						 */
+						RemoveListenerFromChannel(&entry, listeners, i);
+					}
+					else
+					{
+						/*
+						 * Entry predates this transaction, so keep the
+						 * localChannelTable entry.
+						 */
+						removeLocal = false;
+					}
+				}
+				break;			/* there shouldn't be another match */
+			}
+
+			/* We might have already released the entry by removing it */
+			if (entry != NULL)
+				dshash_release_lock(globalChannelTable, entry);
+		}
+
+		/*
+		 * If we're committing a LISTEN action, we should have found a
+		 * matching ListenerEntry, but otherwise it's okay if we didn't.
+		 */
+		if (isCommit && pending->action == PENDING_LISTEN && !foundListener)
+			elog(PANIC, "could not find listener entry for channel \"%s\" backend %d",
+				 pending->channel, MyProcNumber);
+
+		/*
+		 * If we did not find a globalChannelTable entry for our backend, or
+		 * if we are unlistening, remove any localChannelTable entry that may
+		 * exist.  (Note in particular that this cleans up if we created a
+		 * localChannelTable entry and then failed while trying to create a
+		 * globalChannelTable entry.)
+		 */
+		if (removeLocal && localChannelTable != NULL)
+			(void) hash_search(localChannelTable, pending->channel,
+							   HASH_REMOVE, NULL);
+	}
+}
+
+/*
+ * CleanupListenersOnExit --- called from Async_UnlistenOnExit
+ *
+ *		Remove this backend from all channels in the shared global table.
+ */
+static void
+CleanupListenersOnExit(void)
+{
+	dshash_seq_status status;
+	GlobalChannelEntry *entry;
+
+	if (Trace_notify)
+		elog(DEBUG1, "CleanupListenersOnExit(%d)", MyProcPid);
+
+	/* Clear our local cache (not really necessary, but be consistent) */
+	if (localChannelTable != NULL)
+	{
+		hash_destroy(localChannelTable);
+		localChannelTable = NULL;
+	}
+
+	/* Now remove our entries from the shared globalChannelTable */
+	if (globalChannelTable == NULL)
+		return;
+
+	dshash_seq_init(&status, globalChannelTable, true);
+	while ((entry = dshash_seq_next(&status)) != NULL)
+	{
+		ListenerEntry *listeners;
+
+		if (entry->key.dboid != MyDatabaseId)
+			continue;			/* not relevant */
+
+		listeners = (ListenerEntry *)
+			dsa_get_address(globalChannelDSA, entry->listenersArray);
+
+		for (int i = 0; i < entry->numListeners; i++)
+		{
+			if (listeners[i].procNo == MyProcNumber)
+			{
+				entry->numListeners--;
+				if (i < entry->numListeners)
+					memmove(&listeners[i], &listeners[i + 1],
+							sizeof(ListenerEntry) * (entry->numListeners - i));
+
+				if (entry->numListeners == 0)
+				{
+					dsa_free(globalChannelDSA, entry->listenersArray);
+					dshash_delete_current(&status);
+				}
+				break;
+			}
+		}
+	}
+	dshash_seq_term(&status);
 }
 
 /*
  * Test whether we are actively listening on the given channel name.
  *
  * Note: this function is executed for every notification found in the queue.
- * Perhaps it is worth further optimization, eg convert the list to a sorted
- * array so we can binary-search it.  In practice the list is likely to be
- * fairly short, though.
  */
 static bool
 IsListeningOn(const char *channel)
 {
-	ListCell   *p;
+	if (localChannelTable == NULL)
+		return false;
 
-	foreach(p, listenChannels)
-	{
-		char	   *lchan = (char *) lfirst(p);
-
-		if (strcmp(lchan, channel) == 0)
-			return true;
-	}
-	return false;
+	return (hash_search(localChannelTable, channel, HASH_FIND, NULL) != NULL);
 }
 
 /*
@@ -1641,7 +2340,7 @@ IsListeningOn(const char *channel)
 static void
 asyncQueueUnregister(void)
 {
-	Assert(listenChannels == NIL);	/* else caller error */
+	Assert(LocalChannelTableIsEmpty()); /* else caller error */
 
 	if (!amRegisteredListener)	/* nothing to do */
 		return;
@@ -1651,28 +2350,30 @@ asyncQueueUnregister(void)
 	 */
 	LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
 	/* Mark our entry as invalid */
-	QUEUE_BACKEND_PID(MyBackendId) = InvalidPid;
-	QUEUE_BACKEND_DBOID(MyBackendId) = InvalidOid;
+	QUEUE_BACKEND_PID(MyProcNumber) = InvalidPid;
+	QUEUE_BACKEND_DBOID(MyProcNumber) = InvalidOid;
+	QUEUE_BACKEND_WAKEUP_PENDING(MyProcNumber) = false;
+	QUEUE_BACKEND_IS_ADVANCING(MyProcNumber) = false;
 	/* and remove it from the list */
-	if (QUEUE_FIRST_LISTENER == MyBackendId)
-		QUEUE_FIRST_LISTENER = QUEUE_NEXT_LISTENER(MyBackendId);
+	if (QUEUE_FIRST_LISTENER == MyProcNumber)
+		QUEUE_FIRST_LISTENER = QUEUE_NEXT_LISTENER(MyProcNumber);
 	else
 	{
-		for (BackendId i = QUEUE_FIRST_LISTENER; i > 0; i = QUEUE_NEXT_LISTENER(i))
+		for (ProcNumber i = QUEUE_FIRST_LISTENER; i != INVALID_PROC_NUMBER; i = QUEUE_NEXT_LISTENER(i))
 		{
-			if (QUEUE_NEXT_LISTENER(i) == MyBackendId)
+			if (QUEUE_NEXT_LISTENER(i) == MyProcNumber)
 			{
-				QUEUE_NEXT_LISTENER(i) = QUEUE_NEXT_LISTENER(MyBackendId);
+				QUEUE_NEXT_LISTENER(i) = QUEUE_NEXT_LISTENER(MyProcNumber);
 				break;
 			}
 		}
 	}
-	QUEUE_NEXT_LISTENER(MyBackendId) = InvalidBackendId;
+	QUEUE_NEXT_LISTENER(MyProcNumber) = INVALID_PROC_NUMBER;
 
 	/*
 	 * YB: YB-speicific LISTEN state cleanup.
 	 */
-	ybCleanupListenState();
+	ybCleanupListenState(MyProcNumber);
 
 	LWLockRelease(NotifyQueueLock);
 
@@ -1690,12 +2391,12 @@ YbCleanupListenStateForProc(PGPROC *proc)
 {
 	Assert(MyProcPid == PostmasterPid);
 
-	Assert(proc->backendId);
+	ProcNumber	procNumber = GetNumberFromPGProc(proc);
 
-	BackendId	backendId = proc->backendId;
+	Assert(procNumber != INVALID_PROC_NUMBER);
 
 	LWLockAcquire(NotifyQueueLock, LW_SHARED);
-	bool		cleanupNeeded = QUEUE_BACKEND_PID(backendId) == proc->pid;
+	bool		cleanupNeeded = QUEUE_BACKEND_PID(procNumber) == proc->pid;
 
 	LWLockRelease(NotifyQueueLock);
 	if (!cleanupNeeded)
@@ -1706,37 +2407,39 @@ YbCleanupListenStateForProc(PGPROC *proc)
 	 */
 	LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
 	/* Mark our entry as invalid */
-	QUEUE_BACKEND_PID(backendId) = InvalidPid;
-	QUEUE_BACKEND_DBOID(backendId) = InvalidOid;
+	QUEUE_BACKEND_PID(procNumber) = InvalidPid;
+	QUEUE_BACKEND_DBOID(procNumber) = InvalidOid;
 	/* and remove it from the list */
-	if (QUEUE_FIRST_LISTENER == backendId)
-		QUEUE_FIRST_LISTENER = QUEUE_NEXT_LISTENER(backendId);
+	if (QUEUE_FIRST_LISTENER == procNumber)
+		QUEUE_FIRST_LISTENER = QUEUE_NEXT_LISTENER(procNumber);
 	else
 	{
-		for (BackendId i = QUEUE_FIRST_LISTENER; i > 0; i = QUEUE_NEXT_LISTENER(i))
+		for (ProcNumber i = QUEUE_FIRST_LISTENER; i != INVALID_PROC_NUMBER; i = QUEUE_NEXT_LISTENER(i))
 		{
-			if (QUEUE_NEXT_LISTENER(i) == backendId)
+			if (QUEUE_NEXT_LISTENER(i) == procNumber)
 			{
-				QUEUE_NEXT_LISTENER(i) = QUEUE_NEXT_LISTENER(backendId);
+				QUEUE_NEXT_LISTENER(i) = QUEUE_NEXT_LISTENER(procNumber);
 				break;
 			}
 		}
 	}
-	QUEUE_NEXT_LISTENER(backendId) = InvalidBackendId;
+	QUEUE_NEXT_LISTENER(procNumber) = INVALID_PROC_NUMBER;
 
 	/*
 	 * YB: YB-speicific LISTEN state cleanup.
 	 */
-	ybCleanupListenState();
+	ybCleanupListenState(procNumber);
 
 	LWLockRelease(NotifyQueueLock);
 }
 
 /*
- * Perform YB-specific LISTEN state clean up.
+ * Perform YB-specific LISTEN state clean up after a backend has unregistered.
  *
  * If there are no listening backends left on the node, terminate the
- * 'notifications poller' bg worker and replication slot.
+ * 'notifications poller' bg worker and replication slot. If the unregistered
+ * backend started the poller, which has not yet reported, and others remain,
+ * terminate the poller and fail the LISTENs waiting for it.
  *
  * Caller must hold exclusive NotifyQueueLock.
  *
@@ -1745,45 +2448,73 @@ YbCleanupListenStateForProc(PGPROC *proc)
  * needs to be explicity called (postmaster cannot signal itself).
  */
 static void
-ybCleanupListenState(void)
+ybCleanupListenState(ProcNumber unregisteredBackend)
 {
-	/* Nothing to do if there are listening backends on this node.  */
-	if (QUEUE_FIRST_LISTENER != InvalidBackendId)
-		return;
-
-	bool		amPostmaster = MyProcPid == PostmasterPid;
-	bool		found;
-	YbNotifsPollerShmemData *yb_poller_data = ybShmemNotifsPollerData(&found);
+	YbNotifsPollerShmemData *poller_data = ybNotifsPollerShmem;
+	bool		noListenersRemain = QUEUE_FIRST_LISTENER == INVALID_PROC_NUMBER;
 
 	/*
-	 * Any poller still around is now stale. It is terminated here if its
-	 * handle is in shared memory; one left over from before a postmaster
-	 * restart exits when it next checks its id.
+	 * The unregistered backend started the poller, which has not reported
+	 * yet, so nobody will see its startup through.
 	 */
-	yb_poller_data->poller_id = 0;
+	bool		startupAbandoned =
+		poller_data->starter == unregisteredBackend &&
+		poller_data->init_status == YB_NOTIFS_POLLER_INIT_NOT_STARTED;
 
-	if (found && yb_poller_data->has_bgw_handle)
+	if (noListenersRemain)
 	{
-		BackgroundWorkerHandle *shm_handle =
-			ybShmemNotifsPollerBgwHandle(&found);
+		ybStopNotifsPoller();
 
-		Assert(found);
+		/*
+		 * The replication slot may also not exist if startup failed
+		 * partway through, so use yb_if_exists for the slot drop.
+		 */
+		if (MyProcPid != PostmasterPid)
+			ReplicationSlotDrop(ybNotifsReplicationSlotName(),
+								 /* nowait = */ true,
+								 /* yb_force = */ true,
+								 /* yb_if_exists = */ true);
+	}
+	else if (startupAbandoned)
+	{
+		/* Fail the remaining listeners, waiting in ybWaitForNotifsPollerInit. */
+		poller_data->init_status = YB_NOTIFS_POLLER_INIT_FAILED;
+		strlcpy(poller_data->error_message,
+				"The LISTEN in another session that was starting it did not complete.",
+				sizeof(poller_data->error_message));
+
+		/*
+		 * Stop the poller now, as it may be blocked acquiring the slot. The
+		 * slot itself is dropped when the last of these listeners leaves.
+		 */
+		ybStopNotifsPoller();
+	}
+}
+
+/*
+ * Make any poller still around stale, and terminate it if its handle is in
+ * shared memory; one left over from before a postmaster restart exits when it
+ * next checks its id.
+ *
+ * Caller must hold exclusive NotifyQueueLock.
+ */
+static void
+ybStopNotifsPoller(void)
+{
+	YbNotifsPollerShmemData *poller_data = ybNotifsPollerShmem;
+
+	poller_data->poller_id = 0;
+
+	if (poller_data->has_bgw_handle)
+	{
+		BackgroundWorkerHandle *shm_handle = ybNotifsPollerBgwHandleShmem;
+
 		TerminateBackgroundWorker(shm_handle);
-		if (amPostmaster)
+		if (MyProcPid == PostmasterPid)
 			BackgroundWorkerStateChange(false);
 		memset(shm_handle, 0, YbBackgroundWorkerHandleSize());
-		yb_poller_data->has_bgw_handle = false;
+		poller_data->has_bgw_handle = false;
 	}
-
-	/*
-	 * The replication slot may also not exist if startup failed
-	 * partway through, so use yb_if_exists for the slot drop.
-	 */
-	if (!amPostmaster)
-		ReplicationSlotDrop(ybNotifsReplicationSlotName(),
-							 /* nowait = */ true,
-							 /* yb_force = */ true,
-							 /* yb_if_exists = */ true);
 }
 
 /*
@@ -1794,43 +2525,19 @@ ybCleanupListenState(void)
 static bool
 asyncQueueIsFull(void)
 {
-	int			nexthead;
-	int			boundary;
+	int64		headPage = QUEUE_POS_PAGE(QUEUE_HEAD);
+	int64		tailPage = QUEUE_POS_PAGE(QUEUE_TAIL);
+	int64		occupied = headPage - tailPage;
 
 	/*
 	 * YB test hook: treat the queue as full once the head has advanced
 	 * yb_test_notify_queue_max_pages pages beyond the tail.
 	 */
-	if (yb_test_notify_queue_max_pages > 0)
-	{
-		int			headpage = QUEUE_POS_PAGE(QUEUE_HEAD);
-		int			tailpage = QUEUE_POS_PAGE(QUEUE_TAIL);
-		int			used = (headpage >= tailpage)
-			? headpage - tailpage
-			: (QUEUE_MAX_PAGE + 1 - tailpage) + headpage;
+	if (yb_test_notify_queue_max_pages > 0 &&
+		occupied >= yb_test_notify_queue_max_pages)
+		return true;
 
-		if (used >= yb_test_notify_queue_max_pages)
-			return true;
-	}
-
-	/*
-	 * The queue is full if creating a new head page would create a page that
-	 * logically precedes the current global tail pointer, ie, the head
-	 * pointer would wrap around compared to the tail.  We cannot create such
-	 * a head page for fear of confusing slru.c.  For safety we round the tail
-	 * pointer back to a segment boundary (truncation logic in
-	 * asyncQueueAdvanceTail does not do this, so doing it here is optional).
-	 *
-	 * Note that this test is *not* dependent on how much space there is on
-	 * the current head page.  This is necessary because asyncQueueAddEntries
-	 * might try to create the next head page in any case.
-	 */
-	nexthead = QUEUE_POS_PAGE(QUEUE_HEAD) + 1;
-	if (nexthead > QUEUE_MAX_PAGE)
-		nexthead = 0;			/* wrap around */
-	boundary = QUEUE_STOP_PAGE;
-	boundary -= boundary % SLRU_PAGES_PER_SEGMENT;
-	return asyncQueuePagePrecedes(nexthead, boundary);
+	return occupied >= max_notify_queue_pages;
 }
 
 /*
@@ -1841,7 +2548,7 @@ asyncQueueIsFull(void)
 static bool
 asyncQueueAdvance(volatile QueuePosition *position, int entryLength)
 {
-	int			pageno = QUEUE_POS_PAGE(*position);
+	int64		pageno = QUEUE_POS_PAGE(*position);
 	int			offset = QUEUE_POS_OFFSET(*position);
 	bool		pageJump = false;
 
@@ -1860,8 +2567,6 @@ asyncQueueAdvance(volatile QueuePosition *position, int entryLength)
 	if (offset + QUEUEALIGN(AsyncQueueEntryEmptySize) > QUEUE_PAGESIZE)
 	{
 		pageno++;
-		if (pageno > QUEUE_MAX_PAGE)
-			pageno = 0;			/* wrap around */
 		offset = 0;
 		pageJump = true;
 	}
@@ -1907,19 +2612,17 @@ asyncQueueNotificationToEntry(Notification *n, AsyncQueueEntry *qe)
  * Eventually we will return NULL indicating all is done.
  *
  * We are holding NotifyQueueLock already from the caller and grab
- * NotifySLRULock locally in this function.
+ * page specific SLRU bank lock locally in this function.
  */
 static ListCell *
 asyncQueueAddEntries(ListCell *nextNotify)
 {
 	AsyncQueueEntry qe;
 	QueuePosition queue_head;
-	int			pageno;
+	int64		pageno;
 	int			offset;
 	int			slotno;
-
-	/* We hold both NotifyQueueLock and NotifySLRULock during this operation */
-	LWLockAcquire(NotifySLRULock, LW_EXCLUSIVE);
+	LWLock	   *prevlock;
 
 	/*
 	 * We work with a local copy of QUEUE_HEAD, which we write back to shared
@@ -1938,16 +2641,17 @@ asyncQueueAddEntries(ListCell *nextNotify)
 	 * If this is the first write since the postmaster started, we need to
 	 * initialize the first page of the async SLRU.  Otherwise, the current
 	 * page should be initialized already, so just fetch it.
-	 *
-	 * (We could also take the first path when the SLRU position has just
-	 * wrapped around, but re-zeroing the page is harmless in that case.)
 	 */
 	pageno = QUEUE_POS_PAGE(queue_head);
+	prevlock = SimpleLruGetBankLock(NotifyCtl, pageno);
+
+	/* We hold both NotifyQueueLock and SLRU bank lock during this operation */
+	LWLockAcquire(prevlock, LW_EXCLUSIVE);
+
 	if (QUEUE_POS_IS_ZERO(queue_head))
 		slotno = SimpleLruZeroPage(NotifyCtl, pageno);
 	else
-		slotno = SimpleLruReadPage(NotifyCtl, pageno, true,
-								   InvalidTransactionId);
+		slotno = SimpleLruReadPage(NotifyCtl, pageno, true, &queue_head);
 
 	/* Note we mark the page dirty before writing in it */
 	NotifyCtl->shared->page_dirty[slotno] = true;
@@ -1955,7 +2659,12 @@ asyncQueueAddEntries(ListCell *nextNotify)
 	while (nextNotify != NULL)
 	{
 		if (IsYugaByteEnabled())
-			qe = *((AsyncQueueEntry *) lfirst(nextNotify));
+		{
+			YbNotifsPollerPendingEntry *entry = lfirst(nextNotify);
+
+			Assert(entry->qe.length <= sizeof(AsyncQueueEntry));
+			memcpy(&qe, &entry->qe, entry->qe.length);
+		}
 		else
 		{
 			Notification *n = (Notification *) lfirst(nextNotify);
@@ -1984,6 +2693,7 @@ asyncQueueAddEntries(ListCell *nextNotify)
 			 */
 			qe.length = QUEUE_PAGESIZE - offset;
 			qe.dboid = InvalidOid;
+			qe.xid = InvalidTransactionId;
 			qe.data[0] = '\0';	/* empty channel */
 			qe.data[1] = '\0';	/* empty payload */
 		}
@@ -1996,6 +2706,17 @@ asyncQueueAddEntries(ListCell *nextNotify)
 		/* Advance queue_head appropriately, and detect if page is full */
 		if (asyncQueueAdvance(&(queue_head), qe.length))
 		{
+			LWLock	   *lock;
+
+			pageno = QUEUE_POS_PAGE(queue_head);
+			lock = SimpleLruGetBankLock(NotifyCtl, pageno);
+			if (lock != prevlock)
+			{
+				LWLockRelease(prevlock);
+				LWLockAcquire(lock, LW_EXCLUSIVE);
+				prevlock = lock;
+			}
+
 			/*
 			 * Page is full, so we're done here, but first fill the next page
 			 * with zeroes.  The reason to do this is to ensure that slru.c's
@@ -2022,7 +2743,7 @@ asyncQueueAddEntries(ListCell *nextNotify)
 	/* Success, so update the global QUEUE_HEAD */
 	QUEUE_HEAD = queue_head;
 
-	LWLockRelease(NotifySLRULock);
+	LWLockRelease(prevlock);
 
 	return nextNotify;
 }
@@ -2059,22 +2780,14 @@ pg_notification_queue_usage(PG_FUNCTION_ARGS)
 static double
 asyncQueueUsage(void)
 {
-	int			headPage = QUEUE_POS_PAGE(QUEUE_HEAD);
-	int			tailPage = QUEUE_POS_PAGE(QUEUE_TAIL);
-	int			occupied;
-
-	occupied = headPage - tailPage;
+	int64		headPage = QUEUE_POS_PAGE(QUEUE_HEAD);
+	int64		tailPage = QUEUE_POS_PAGE(QUEUE_TAIL);
+	int64		occupied = headPage - tailPage;
 
 	if (occupied == 0)
 		return (double) 0;		/* fast exit for common case */
 
-	if (occupied < 0)
-	{
-		/* head has wrapped around, tail not yet */
-		occupied += QUEUE_MAX_PAGE + 1;
-	}
-
-	return (double) occupied / (double) ((QUEUE_MAX_PAGE + 1) / 2);
+	return (double) occupied / (double) max_notify_queue_pages;
 }
 
 /*
@@ -2103,7 +2816,7 @@ asyncQueueFillWarning(void)
 		QueuePosition min = QUEUE_HEAD;
 		int32		minPid = InvalidPid;
 
-		for (BackendId i = QUEUE_FIRST_LISTENER; i > 0; i = QUEUE_NEXT_LISTENER(i))
+		for (ProcNumber i = QUEUE_FIRST_LISTENER; i != INVALID_PROC_NUMBER; i = QUEUE_NEXT_LISTENER(i))
 		{
 			Assert(QUEUE_BACKEND_PID(i) != InvalidPid);
 			min = QUEUE_POS_MIN(min, QUEUE_BACKEND_POS(i));
@@ -2127,14 +2840,12 @@ asyncQueueFillWarning(void)
 /*
  * Send signals to listening backends.
  *
- * Normally we signal only backends in our own database, since only those
- * backends could be interested in notifies we send.  However, if there's
- * notify traffic in our database but no traffic in another database that
- * does have listener(s), those listeners will fall further and further
- * behind.  Waken them anyway if they're far enough behind, so that they'll
+ * Normally we signal only backends that are interested in the notifies that
+ * we just sent.  However, that will leave idle listeners falling further and
+ * further behind.  Waken them anyway if they're far enough behind, so they'll
  * advance their queue position pointers, allowing the global tail to advance.
  *
- * Since we know the BackendId and the Pid the signaling is quite cheap.
+ * Since we know the ProcNumber and the Pid the signaling is quite cheap.
  *
  * This is called during CommitTransaction(), so it's important for it
  * to have very low probability of failure.
@@ -2142,69 +2853,163 @@ asyncQueueFillWarning(void)
 static void
 SignalBackends(void)
 {
-	int32	   *pids;
-	BackendId  *ids;
 	int			count;
+
+	/* Can't get here without PreCommit_Notify having made the global table */
+	Assert(globalChannelTable != NULL);
+
+	/* It should have set up these arrays, too */
+	Assert(signalPids != NULL && signalProcnos != NULL);
 
 	/*
 	 * Identify backends that we need to signal.  We don't want to send
-	 * signals while holding the NotifyQueueLock, so this loop just builds a
-	 * list of target PIDs.
-	 *
-	 * XXX in principle these pallocs could fail, which would be bad. Maybe
-	 * preallocate the arrays?  They're not that large, though.
+	 * signals while holding the NotifyQueueLock, so this part just builds a
+	 * list of target PIDs in signalPids[] and signalProcnos[].
 	 */
-	pids = (int32 *) palloc(MaxBackends * sizeof(int32));
-	ids = (BackendId *) palloc(MaxBackends * sizeof(BackendId));
 	count = 0;
 
 	LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
-	for (BackendId i = QUEUE_FIRST_LISTENER; i > 0; i = QUEUE_NEXT_LISTENER(i))
+
+	/*
+	 * Scan each channel name that we notified in this transaction.
+	 *
+	 * YB: the notifications poller runs in yb_system and writes every
+	 * database's notifications, so it scans its pending queue entries and keys
+	 * on each entry's own dboid rather than MyDatabaseId.
+	 *
+	 * TODO: this does one dshash_find() per entry, not per distinct
+	 * (dboid, channel), under an exclusive NotifyQueueLock. Dedup with a local
+	 * hash if transactions with thousands of NOTIFYs make this hot.
+	 */
+	foreach_ptr(void, item, IsYugaByteEnabled() ?
+				ybNotifsPollerPendingEntries :
+				pendingNotifies->uniqueChannelNames)
 	{
-		int32		pid = QUEUE_BACKEND_PID(i);
+		GlobalChannelKey key;
+		GlobalChannelEntry *entry;
+		ListenerEntry *listeners;
+
+		/* YB */
+		Oid			yb_dboid = MyDatabaseId;
+		char	   *channel;
+
+		if (IsYugaByteEnabled())
+		{
+			AsyncQueueEntry *qe = &((YbNotifsPollerPendingEntry *) item)->qe;
+
+			if (!OidIsValid(qe->dboid))
+				continue;		/* txn BEGIN marker, no channel */
+			yb_dboid = qe->dboid;
+			channel = qe->data;
+		}
+		else
+			channel = item;
+
+		GlobalChannelKeyInit(&key, yb_dboid, channel);
+		entry = dshash_find(globalChannelTable, &key, false);
+		if (entry == NULL)
+			continue;			/* nobody is listening */
+
+		listeners = (ListenerEntry *) dsa_get_address(globalChannelDSA,
+													  entry->listenersArray);
+
+		/*
+		 * Identify listeners that now need waking, add them to arrays.
+		 *
+		 * Note that we signal listeners regardless of the state of their
+		 * removeOnAbort flags.  Hence a new listener that reached PreCommit,
+		 * but then failed before AtCommit_Notify, can receive a signal even
+		 * though it was never really listening.  This is okay because it will
+		 * not do anything in response to that signal.  If we did not do it
+		 * like this then a new listener might miss some messages due to the
+		 * direct-advance logic below.
+		 */
+		for (int j = 0; j < entry->numListeners; j++)
+		{
+			ProcNumber	i = listeners[j].procNo;
+			int32		pid;
+			QueuePosition pos;
+
+			if (QUEUE_BACKEND_WAKEUP_PENDING(i))
+				continue;		/* already signaled, no need to repeat */
+
+			pid = QUEUE_BACKEND_PID(i);
+			pos = QUEUE_BACKEND_POS(i);
+
+			if (QUEUE_POS_EQUAL(pos, QUEUE_HEAD))
+				continue;		/* it's fully caught up already */
+
+			Assert(pid != InvalidPid);
+
+			QUEUE_BACKEND_WAKEUP_PENDING(i) = true;
+			signalPids[count] = pid;
+			signalProcnos[count] = i;
+			count++;
+		}
+
+		dshash_release_lock(globalChannelTable, entry);
+	}
+
+	/*
+	 * Scan all listeners.  Any that are not already pending wakeup must not
+	 * be interested in our notifications (else we'd have set their wakeup
+	 * flags above).  Check to see if we can directly advance their queue
+	 * pointers to save a wakeup.  Otherwise, if they are far behind, wake
+	 * them anyway so they will catch up.
+	 */
+	for (ProcNumber i = QUEUE_FIRST_LISTENER; i != INVALID_PROC_NUMBER; i = QUEUE_NEXT_LISTENER(i))
+	{
+		int32		pid;
 		QueuePosition pos;
 
-		Assert(pid != InvalidPid);
+		if (QUEUE_BACKEND_WAKEUP_PENDING(i))
+			continue;
+
+		/* If it's currently advancing, we should not touch it */
+		if (QUEUE_BACKEND_IS_ADVANCING(i))
+			continue;
+
+		pid = QUEUE_BACKEND_PID(i);
 		pos = QUEUE_BACKEND_POS(i);
 
 		/*
-		 * YB note: In vanilla PG, this function is called by the backend
-		 * process executing NOTIFY. Hence, only the listeners in the current db
-		 * are signaled (unless a listener is far behind, see below). But in YB,
-		 * the bg 'notifications poller' process executes this. Hence, always
-		 * signal all the listeners in all the dbs, unless they are already
-		 * caught up.
+		 * We can directly advance the other backend's queue pointer if it's
+		 * not currently advancing (else there are race conditions), and its
+		 * current pointer is not behind queueHeadBeforeWrite (else we'd make
+		 * it miss some older messages), and we'd not be moving the pointer
+		 * backward.
+		 *
+		 * YB: never directly advance a listener's queue position. Each listener
+		 * must read every entry so that its replay duplicate-detection counters
+		 * stay aligned (see YbListenerQueueScanCurrentXactState). Uninterested
+		 * listeners are instead woken once they are far behind, below.
 		 */
-		if (QUEUE_BACKEND_DBOID(i) == MyDatabaseId || IsYugaByteEnabled())
+		if (!IsYugaByteEnabled() &&
+			!QUEUE_POS_PRECEDES(pos, queueHeadBeforeWrite) &&
+			QUEUE_POS_PRECEDES(pos, queueHeadAfterWrite))
 		{
-			/*
-			 * Always signal listeners in our own database, unless they're
-			 * already caught up (unlikely, but possible).
-			 */
-			if (QUEUE_POS_EQUAL(pos, QUEUE_HEAD))
-				continue;
+			/* We can directly advance its pointer past what we wrote */
+			QUEUE_BACKEND_POS(i) = queueHeadAfterWrite;
 		}
-		else
+		else if (asyncQueuePageDiff(QUEUE_POS_PAGE(QUEUE_HEAD),
+									QUEUE_POS_PAGE(pos)) >= QUEUE_CLEANUP_DELAY)
 		{
-			/*
-			 * Listeners in other databases should be signaled only if they
-			 * are far behind.
-			 */
-			if (asyncQueuePageDiff(QUEUE_POS_PAGE(QUEUE_HEAD),
-								   QUEUE_POS_PAGE(pos)) < QUEUE_CLEANUP_DELAY)
-				continue;
+			/* It's idle and far behind, so wake it up */
+			Assert(pid != InvalidPid);
+
+			QUEUE_BACKEND_WAKEUP_PENDING(i) = true;
+			signalPids[count] = pid;
+			signalProcnos[count] = i;
+			count++;
 		}
-		/* OK, need to signal this one */
-		pids[count] = pid;
-		ids[count] = i;
-		count++;
 	}
+
 	LWLockRelease(NotifyQueueLock);
 
 	/* Now send signals */
 	for (int i = 0; i < count; i++)
 	{
-		int32		pid = pids[i];
+		int32		pid = signalPids[i];
 
 		/*
 		 * If we are signaling our own process, no need to involve the kernel;
@@ -2222,12 +3027,9 @@ SignalBackends(void)
 		 * NotifyQueueLock; which is unlikely but certainly possible. So we
 		 * just log a low-level debug message if it happens.
 		 */
-		if (SendProcSignal(pid, PROCSIG_NOTIFY_INTERRUPT, ids[i]) < 0)
+		if (SendProcSignal(pid, PROCSIG_NOTIFY_INTERRUPT, signalProcnos[i]) < 0)
 			elog(DEBUG3, "could not signal backend with PID %d: %m", pid);
 	}
-
-	pfree(pids);
-	pfree(ids);
 }
 
 /*
@@ -2235,18 +3037,29 @@ SignalBackends(void)
  *
  *	This is called at transaction abort.
  *
- *	Gets rid of pending actions and outbound notifies that we would have
- *	executed if the transaction got committed.
+ *	Revert any staged listen/unlisten changes and clean up transaction state.
  */
 void
 AtAbort_Notify(void)
 {
 	/*
-	 * If we LISTEN but then roll back the transaction after PreCommit_Notify,
-	 * we have registered as a listener but have not made any entry in
-	 * listenChannels.  In that case, deregister again.
+	 * If we failed during asyncQueueReadAllNotifications(), clear our
+	 * isAdvancing flag, else SignalBackends() would never wake us again.
+	 * Since only our own process changes this flag, it is safe to check it
+	 * without the lock.
 	 */
-	if (amRegisteredListener && listenChannels == NIL)
+	if (amRegisteredListener && QUEUE_BACKEND_IS_ADVANCING(MyProcNumber))
+	{
+		LWLockAcquire(NotifyQueueLock, LW_SHARED);
+		QUEUE_BACKEND_IS_ADVANCING(MyProcNumber) = false;
+		LWLockRelease(NotifyQueueLock);
+	}
+
+	/* Revert any staged listen/unlisten changes */
+	ApplyPendingListenActions(false);
+
+	/* If we're no longer listening on anything, unregister */
+	if (amRegisteredListener && LocalChannelTableIsEmpty())
 		asyncQueueUnregister();
 
 	/* And clean up */
@@ -2382,8 +3195,7 @@ HandleNotifyInterrupt(void)
 	/* signal that work needs to be done */
 	notifyInterruptPending = true;
 
-	/* make sure the event is processed in due course */
-	SetLatch(MyLatch);
+	/* latch will be set by procsignal_sigusr1_handler */
 }
 
 /*
@@ -2421,30 +3233,30 @@ ProcessNotifyInterrupt(bool flush)
 static void
 asyncQueueReadAllNotifications(void)
 {
-	volatile QueuePosition pos;
+	QueuePosition pos;
 	QueuePosition head;
 	Snapshot	snapshot;
 
-	/* page_buffer must be adequately aligned, so use a union */
-	union
-	{
-		char		buf[QUEUE_PAGESIZE];
-		AsyncQueueEntry align;
-	}			page_buffer;
-
-	/* Fetch current state */
+	/*
+	 * Fetch current state, indicate to others that we have woken up, and that
+	 * we are in process of advancing our position.
+	 */
 	LWLockAcquire(NotifyQueueLock, LW_SHARED);
 	/* Assert checks that we have a valid state entry */
-	Assert(MyProcPid == QUEUE_BACKEND_PID(MyBackendId));
-	pos = QUEUE_BACKEND_POS(MyBackendId);
+	Assert(MyProcPid == QUEUE_BACKEND_PID(MyProcNumber));
+	QUEUE_BACKEND_WAKEUP_PENDING(MyProcNumber) = false;
+	pos = QUEUE_BACKEND_POS(MyProcNumber);
 	head = QUEUE_HEAD;
-	LWLockRelease(NotifyQueueLock);
 
 	if (QUEUE_POS_EQUAL(pos, head))
 	{
 		/* Nothing to do, we have read all notifications already. */
+		LWLockRelease(NotifyQueueLock);
 		return;
 	}
+
+	QUEUE_BACKEND_IS_ADVANCING(MyProcNumber) = true;
+	LWLockRelease(NotifyQueueLock);
 
 	/*----------
 	 * Get snapshot we'll use to decide which xacts are still in progress.
@@ -2480,7 +3292,7 @@ asyncQueueReadAllNotifications(void)
 	 *
 	 * What we do guarantee is that we'll see all notifications from
 	 * transactions committing after the snapshot we take here.
-	 * Exec_ListenPreCommit has already added us to the listener array,
+	 * BecomeRegisteredListener has already added us to the listener array,
 	 * so no not-yet-committed messages can be removed from the queue
 	 * before we see them.
 	 *----------
@@ -2491,49 +3303,27 @@ asyncQueueReadAllNotifications(void)
 	 * It is possible that we fail while trying to send a message to our
 	 * frontend (for example, because of encoding conversion failure).  If
 	 * that happens it is critical that we not try to send the same message
-	 * over and over again.  Therefore, we place a PG_TRY block here that will
-	 * forcibly advance our queue position before we lose control to an error.
-	 * (We could alternatively retake NotifyQueueLock and move the position
-	 * before handling each individual message, but that seems like too much
-	 * lock traffic.)
+	 * over and over again.  Therefore, we set ExitOnAnyError to upgrade any
+	 * ERRORs to FATAL, causing the client connection to be closed on error.
+	 *
+	 * We used to only skip over the offending message and try to soldier on,
+	 * but it was somewhat questionable to lose a notification and give the
+	 * client an ERROR instead.  A client application is not be prepared for
+	 * that and can't tell that a notification was missed.  It was also not
+	 * very useful in practice because notifications are often processed while
+	 * a connection is idle and reading a message from the client, and in that
+	 * state, any error is upgraded to FATAL anyway.  Closing the connection
+	 * is a clear signal to the application that it might have missed
+	 * notifications.
 	 */
-	PG_TRY();
 	{
+		bool		save_ExitOnAnyError = ExitOnAnyError;
 		bool		reachedStop;
+
+		ExitOnAnyError = true;
 
 		do
 		{
-			int			curpage = QUEUE_POS_PAGE(pos);
-			int			curoffset = QUEUE_POS_OFFSET(pos);
-			int			slotno;
-			int			copysize;
-
-			/*
-			 * We copy the data from SLRU into a local buffer, so as to avoid
-			 * holding the NotifySLRULock while we are examining the entries
-			 * and possibly transmitting them to our frontend.  Copy only the
-			 * part of the page we will actually inspect.
-			 */
-			slotno = SimpleLruReadPage_ReadOnly(NotifyCtl, curpage,
-												InvalidTransactionId);
-			if (curpage == QUEUE_POS_PAGE(head))
-			{
-				/* we only want to read as far as head */
-				copysize = QUEUE_POS_OFFSET(head) - curoffset;
-				if (copysize < 0)
-					copysize = 0;	/* just for safety */
-			}
-			else
-			{
-				/* fetch all the rest of the page */
-				copysize = QUEUE_PAGESIZE - curoffset;
-			}
-			memcpy(page_buffer.buf + curoffset,
-				   NotifyCtl->shared->page_buffer[slotno] + curoffset,
-				   copysize);
-			/* Release lock that we got from SimpleLruReadPage_ReadOnly() */
-			LWLockRelease(NotifySLRULock);
-
 			/*
 			 * Process messages up to the stop position, end of page, or an
 			 * uncommitted message.
@@ -2549,19 +3339,17 @@ asyncQueueReadAllNotifications(void)
 			 * rewrite pages under us. Especially we don't want to hold a lock
 			 * while sending the notifications to the frontend.
 			 */
-			reachedStop = asyncQueueProcessPageEntries(&pos, head,
-													   page_buffer.buf,
-													   snapshot);
+			reachedStop = asyncQueueProcessPageEntries(&pos, head, snapshot);
 		} while (!reachedStop);
-	}
-	PG_FINALLY();
-	{
+
 		/* Update shared state */
 		LWLockAcquire(NotifyQueueLock, LW_SHARED);
-		QUEUE_BACKEND_POS(MyBackendId) = pos;
+		QUEUE_BACKEND_POS(MyProcNumber) = pos;
+		QUEUE_BACKEND_IS_ADVANCING(MyProcNumber) = false;
 		LWLockRelease(NotifyQueueLock);
+
+		ExitOnAnyError = save_ExitOnAnyError;
 	}
-	PG_END_TRY();
 
 	/* Done with snapshot */
 	UnregisterSnapshot(snapshot);
@@ -2571,31 +3359,37 @@ asyncQueueReadAllNotifications(void)
  * Fetch notifications from the shared queue, beginning at position current,
  * and deliver relevant ones to my frontend.
  *
- * The current page must have been fetched into page_buffer from shared
- * memory.  (We could access the page right in shared memory, but that
- * would imply holding the NotifySLRULock throughout this routine.)
- *
- * We stop if we reach the "stop" position, or reach a notification from an
- * uncommitted transaction, or reach the end of the page.
- *
  * The function returns true once we have reached the stop position or an
  * uncommitted notification, and false if we have finished with the page.
  * In other words: once it returns true there is no need to look further.
  * The QueuePosition *current is advanced past all processed messages.
  */
 static bool
-asyncQueueProcessPageEntries(volatile QueuePosition *current,
+asyncQueueProcessPageEntries(QueuePosition *current,
 							 QueuePosition stop,
-							 char *page_buffer,
 							 Snapshot snapshot)
 {
+	int64		curpage = QUEUE_POS_PAGE(*current);
+	int			slotno;
+	char	   *page_buffer;
 	bool		reachedStop = false;
 	bool		reachedEndOfPage;
-	AsyncQueueEntry *qe;
+
+	/*
+	 * We copy the entries into a local buffer to avoid holding the SLRU lock
+	 * while we transmit them to our frontend.  The local buffer must be
+	 * adequately aligned.
+	 */
+	alignas(AsyncQueueEntry) char local_buf[QUEUE_PAGESIZE];
+	char	   *local_buf_end = local_buf;
+
+	slotno = SimpleLruReadPage_ReadOnly(NotifyCtl, curpage, current);
+	page_buffer = NotifyCtl->shared->page_buffer[slotno];
 
 	do
 	{
 		QueuePosition thisentry = *current;
+		AsyncQueueEntry *qe;
 
 		if (QUEUE_POS_EQUAL(thisentry, stop))
 			break;
@@ -2621,6 +3415,16 @@ asyncQueueProcessPageEntries(volatile QueuePosition *current,
 				ybAsyncQueueHandleBeginEntry(qe);
 				continue;
 			}
+
+			/*
+			 * Page-filler entries must not count toward duplicate detection:
+			 * a replayed transaction is written at the queue head, so its
+			 * fillers fall at different positions than the first write's.
+			 * This must follow the BEGIN check, since markers share the
+			 * InvalidOid dboid.
+			 */
+			if (qe->dboid == InvalidOid)
+				continue;
 
 			/*
 			 * Skip if we haven't seen a BEGIN marker yet (listener started
@@ -2670,18 +3474,25 @@ asyncQueueProcessPageEntries(volatile QueuePosition *current,
 				reachedStop = true;
 				break;
 			}
-			else if (IsYugaByteEnabled() || TransactionIdDidCommit(qe->xid))
+
+			/*
+			 * Quick check for the case that we're not listening on any
+			 * channels, before calling TransactionIdDidCommit().  This makes
+			 * that case a little faster, but more importantly, it ensures
+			 * that if there's a bad entry in the queue for which
+			 * TransactionIdDidCommit() fails for some reason, we can skip
+			 * over it on the first LISTEN in a session, and not get stuck on
+			 * it indefinitely.  (This is a little trickier than it looks: it
+			 * works because BecomeRegisteredListener runs this code before we
+			 * have made the first entry in localChannelTable.)
+			 */
+			if (LocalChannelTableIsEmpty())
+				continue;
+
+			if (IsYugaByteEnabled() || TransactionIdDidCommit(qe->xid))
 			{
-				/* qe->data is the null-terminated channel name */
-				char	   *channel = qe->data;
-
-				if (IsListeningOn(channel))
-				{
-					/* payload follows channel name */
-					char	   *payload = qe->data + strlen(channel) + 1;
-
-					NotifyMyFrontEnd(channel, payload, qe->srcPid);
-				}
+				memcpy(local_buf_end, qe, qe->length);
+				local_buf_end += qe->length;
 			}
 			else
 			{
@@ -2694,6 +3505,32 @@ asyncQueueProcessPageEntries(volatile QueuePosition *current,
 
 		/* Loop back if we're not at end of page */
 	} while (!reachedEndOfPage);
+
+	/* Release lock that we got from SimpleLruReadPage_ReadOnly() */
+	LWLockRelease(SimpleLruGetBankLock(NotifyCtl, curpage));
+
+	/*
+	 * Now that we have let go of the SLRU bank lock, send the notifications
+	 * to our backend
+	 */
+	Assert(local_buf_end - local_buf <= BLCKSZ);
+	for (char *p = local_buf; p < local_buf_end;)
+	{
+		AsyncQueueEntry *qe = (AsyncQueueEntry *) p;
+
+		/* qe->data is the null-terminated channel name */
+		char	   *channel = qe->data;
+
+		if (IsListeningOn(channel))
+		{
+			/* payload follows channel name */
+			char	   *payload = qe->data + strlen(channel) + 1;
+
+			NotifyMyFrontEnd(channel, payload, qe->srcPid);
+		}
+
+		p += qe->length;
+	}
 
 	if (QUEUE_POS_EQUAL(*current, stop))
 		reachedStop = true;
@@ -2712,9 +3549,9 @@ static void
 asyncQueueAdvanceTail(void)
 {
 	QueuePosition min;
-	int			oldtailpage;
-	int			newtailpage;
-	int			boundary;
+	int64		oldtailpage;
+	int64		newtailpage;
+	int64		boundary;
 
 	/* Restrict task to one backend per cluster; see SimpleLruTruncate(). */
 	LWLockAcquire(NotifyQueueTailLock, LW_EXCLUSIVE);
@@ -2738,7 +3575,7 @@ asyncQueueAdvanceTail(void)
 	 */
 	LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
 	min = QUEUE_HEAD;
-	for (BackendId i = QUEUE_FIRST_LISTENER; i > 0; i = QUEUE_NEXT_LISTENER(i))
+	for (ProcNumber i = QUEUE_FIRST_LISTENER; i != INVALID_PROC_NUMBER; i = QUEUE_NEXT_LISTENER(i))
 	{
 		Assert(QUEUE_BACKEND_PID(i) != InvalidPid);
 		min = QUEUE_POS_MIN(min, QUEUE_BACKEND_POS(i));
@@ -2759,19 +3596,127 @@ asyncQueueAdvanceTail(void)
 	if (asyncQueuePagePrecedes(oldtailpage, boundary))
 	{
 		/*
-		 * SimpleLruTruncate() will ask for NotifySLRULock but will also
+		 * SimpleLruTruncate() will ask for SLRU bank locks but will also
 		 * release the lock again.
 		 */
 		SimpleLruTruncate(NotifyCtl, newtailpage);
 
-		/*
-		 * Update QUEUE_STOP_PAGE.  This changes asyncQueueIsFull()'s verdict
-		 * for the segment immediately prior to the old tail, allowing fresh
-		 * data into that segment.
-		 */
 		LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
 		QUEUE_STOP_PAGE = newtailpage;
 		LWLockRelease(NotifyQueueLock);
+	}
+
+	LWLockRelease(NotifyQueueTailLock);
+}
+
+/*
+ * AsyncNotifyFreezeXids
+ *
+ * Prepare the async notification queue for CLOG truncation by freezing
+ * transaction IDs that are about to become inaccessible.
+ *
+ * This function is called by VACUUM before advancing datfrozenxid. It scans
+ * the notification queue and replaces XIDs that would become inaccessible
+ * after CLOG truncation with special markers:
+ * - Committed transactions are set to FrozenTransactionId
+ * - Aborted/crashed transactions are set to InvalidTransactionId
+ *
+ * Only XIDs < newFrozenXid are processed, as those are the ones whose CLOG
+ * pages will be truncated. If XID < newFrozenXid, it cannot still be running
+ * (or it would have held back newFrozenXid through ProcArray).
+ * Therefore, if TransactionIdDidCommit returns false, we know the transaction
+ * either aborted explicitly or crashed, and we can safely mark it invalid.
+ */
+void
+AsyncNotifyFreezeXids(TransactionId newFrozenXid)
+{
+	QueuePosition pos;
+	QueuePosition head;
+	int64		curpage = -1;
+	int			slotno = -1;
+	char	   *page_buffer = NULL;
+	bool		page_dirty = false;
+
+	/*
+	 * Acquire locks in the correct order to avoid deadlocks. As per the
+	 * locking protocol: NotifyQueueTailLock, then NotifyQueueLock, then SLRU
+	 * bank locks.
+	 *
+	 * We only need SHARED mode since we're just reading the head/tail
+	 * positions, not modifying them.
+	 */
+	LWLockAcquire(NotifyQueueTailLock, LW_SHARED);
+	LWLockAcquire(NotifyQueueLock, LW_SHARED);
+
+	pos = QUEUE_TAIL;
+	head = QUEUE_HEAD;
+
+	/* Release NotifyQueueLock early, we only needed to read the positions */
+	LWLockRelease(NotifyQueueLock);
+
+	/*
+	 * Scan the queue from tail to head, freezing XIDs as needed. We hold
+	 * NotifyQueueTailLock throughout to ensure the tail doesn't move while
+	 * we're working.
+	 */
+	while (!QUEUE_POS_EQUAL(pos, head))
+	{
+		AsyncQueueEntry *qe;
+		TransactionId xid;
+		int64		pageno = QUEUE_POS_PAGE(pos);
+		int			offset = QUEUE_POS_OFFSET(pos);
+
+		/* If we need a different page, release old lock and get new one */
+		if (pageno != curpage)
+		{
+			LWLock	   *lock;
+
+			/* Release previous page if any */
+			if (slotno >= 0)
+			{
+				if (page_dirty)
+				{
+					NotifyCtl->shared->page_dirty[slotno] = true;
+					page_dirty = false;
+				}
+				LWLockRelease(SimpleLruGetBankLock(NotifyCtl, curpage));
+			}
+
+			lock = SimpleLruGetBankLock(NotifyCtl, pageno);
+			LWLockAcquire(lock, LW_EXCLUSIVE);
+			slotno = SimpleLruReadPage(NotifyCtl, pageno, true, &pos);
+			page_buffer = NotifyCtl->shared->page_buffer[slotno];
+			curpage = pageno;
+		}
+
+		qe = (AsyncQueueEntry *) (page_buffer + offset);
+		xid = qe->xid;
+
+		if (TransactionIdIsNormal(xid) &&
+			TransactionIdPrecedes(xid, newFrozenXid))
+		{
+			if (TransactionIdDidCommit(xid))
+			{
+				qe->xid = FrozenTransactionId;
+				page_dirty = true;
+			}
+			else
+			{
+				qe->xid = InvalidTransactionId;
+				page_dirty = true;
+			}
+		}
+
+		/* Advance to next entry */
+		asyncQueueAdvance(&pos, qe->length);
+	}
+
+	/* Release final page lock if we acquired one */
+	if (slotno >= 0)
+	{
+		if (page_dirty)
+			NotifyCtl->shared->page_dirty[slotno] = true;
+		LWLockRelease(SimpleLruGetBankLock(NotifyCtl, curpage));
 	}
 
 	LWLockRelease(NotifyQueueTailLock);
@@ -2791,25 +3736,16 @@ asyncQueueAdvanceTail(void)
 static void
 ProcessIncomingNotify(bool flush)
 {
-	MemoryContext oldcontext;
-
 	/* We *must* reset the flag */
 	notifyInterruptPending = false;
 
 	/* Do nothing else if we aren't actively listening */
-	if (listenChannels == NIL)
+	if (LocalChannelTableIsEmpty())
 		return;
 
 	if (IsYugaByteEnabled())
 	{
-		static YbNotifsPollerShmemData *poller_data = NULL;
-
-		if (poller_data == NULL)
-		{
-			bool		found;
-
-			poller_data = ybShmemNotifsPollerData(&found);
-		}
+		YbNotifsPollerShmemData *poller_data = ybNotifsPollerShmem;
 
 		if (poller_data->has_runtime_error)
 			ereport(FATAL,
@@ -2825,20 +3761,13 @@ ProcessIncomingNotify(bool flush)
 
 	/*
 	 * We must run asyncQueueReadAllNotifications inside a transaction, else
-	 * bad things happen if it gets an error.  However, we need to preserve
-	 * the caller's memory context (typically MessageContext).
+	 * bad things happen if it gets an error.
 	 */
-	oldcontext = CurrentMemoryContext;
-
 	StartTransactionCommand();
 
 	asyncQueueReadAllNotifications();
 
 	CommitTransactionCommand();
-
-	/* Caller's context had better not have been transaction-local */
-	Assert(MemoryContextIsValid(oldcontext));
-	MemoryContextSwitchTo(oldcontext);
 
 	/*
 	 * If this isn't an end-of-command case, we must flush the notify messages
@@ -2863,7 +3792,7 @@ NotifyMyFrontEnd(const char *channel, const char *payload, int32 srcPid)
 	{
 		StringInfoData buf;
 
-		pq_beginmessage(&buf, 'A');
+		pq_beginmessage(&buf, PqMsg_NotificationResponse);
 		pq_sendint32(&buf, srcPid);
 		pq_sendstring(&buf, channel);
 		pq_sendstring(&buf, payload);
@@ -2926,7 +3855,7 @@ AddEventToPendingNotifies(Notification *n)
 {
 	Assert(pendingNotifies->events != NIL);
 
-	/* Create the hash table if it's time to */
+	/* Create the hash tables if it's time to */
 	if (list_length(pendingNotifies->events) >= MIN_HASHABLE_NOTIFIES &&
 		pendingNotifies->hashtab == NULL)
 	{
@@ -2935,7 +3864,7 @@ AddEventToPendingNotifies(Notification *n)
 
 		/* Create the hash table */
 		hash_ctl.keysize = sizeof(Notification *);
-		hash_ctl.entrysize = sizeof(NotificationHash);
+		hash_ctl.entrysize = sizeof(struct NotificationHash);
 		hash_ctl.hash = notification_hash;
 		hash_ctl.match = notification_match;
 		hash_ctl.hcxt = CurTransactionContext;
@@ -2945,37 +3874,58 @@ AddEventToPendingNotifies(Notification *n)
 						&hash_ctl,
 						HASH_ELEM | HASH_FUNCTION | HASH_COMPARE | HASH_CONTEXT);
 
+		/* Create the unique channel name table */
+		Assert(pendingNotifies->uniqueChannelHash == NULL);
+		hash_ctl.keysize = NAMEDATALEN;
+		hash_ctl.entrysize = sizeof(ChannelName);
+		hash_ctl.hcxt = CurTransactionContext;
+		pendingNotifies->uniqueChannelHash =
+			hash_create("Pending Notify Channel Names",
+						64L,
+						&hash_ctl,
+						HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
+
 		/* Insert all the already-existing events */
 		foreach(l, pendingNotifies->events)
 		{
 			Notification *oldn = (Notification *) lfirst(l);
-			NotificationHash *hentry;
+			char	   *channel = oldn->data;
 			bool		found;
 
-			hentry = (NotificationHash *) hash_search(pendingNotifies->hashtab,
-													  &oldn,
-													  HASH_ENTER,
-													  &found);
+			(void) hash_search(pendingNotifies->hashtab,
+							   &oldn,
+							   HASH_ENTER,
+							   &found);
 			Assert(!found);
-			hentry->event = oldn;
+
+			/* Add channel name to uniqueChannelHash; might be there already */
+			(void) hash_search(pendingNotifies->uniqueChannelHash,
+							   channel,
+							   HASH_ENTER,
+							   NULL);
 		}
 	}
 
 	/* Add new event to the list, in order */
 	pendingNotifies->events = lappend(pendingNotifies->events, n);
 
-	/* Add event to the hash table if needed */
+	/* Add event to the hash tables if needed */
 	if (pendingNotifies->hashtab != NULL)
 	{
-		NotificationHash *hentry;
+		char	   *channel = n->data;
 		bool		found;
 
-		hentry = (NotificationHash *) hash_search(pendingNotifies->hashtab,
-												  &n,
-												  HASH_ENTER,
-												  &found);
+		(void) hash_search(pendingNotifies->hashtab,
+						   &n,
+						   HASH_ENTER,
+						   &found);
 		Assert(!found);
-		hentry->event = n;
+
+		/* Add channel name to uniqueChannelHash; might be there already */
+		(void) hash_search(pendingNotifies->uniqueChannelHash,
+						   channel,
+						   HASH_ENTER,
+						   NULL);
 	}
 }
 
@@ -3025,6 +3975,17 @@ ClearPendingActionsAndNotifies(void)
 	 */
 	pendingActions = NULL;
 	pendingNotifies = NULL;
+	/* Also clear pendingListenActions, which is derived from pendingActions */
+	pendingListenActions = NULL;
+}
+
+/*
+ * GUC check_hook for notify_buffers
+ */
+bool
+check_notify_buffers(int *newval, void **extra, GucSource source)
+{
+	return check_slru_buffers("notify_buffers", newval);
 }
 
 /*
@@ -3032,6 +3993,10 @@ ClearPendingActionsAndNotifies(void)
  * to GC the tables, also perform a delete. This is fine because CDC logical
  * replication is used to stream the changes of this table (notifications) to
  * the tservers and CDC reads the records from WAL/intentsdb.
+ *
+ * The writes are transactional even outside a transaction block. A
+ * single-shard write would commit at once, so a query layer retry of the
+ * statement would deliver its notifications again.
  */
 static void
 ybInsertPendingNotifiesToTable(void)
@@ -3042,14 +4007,11 @@ ybInsertPendingNotifiesToTable(void)
 	TupleTableSlot *slot = MakeSingleTupleTableSlot(desc, &TTSOpsVirtual);
 	EState	   *estate = CreateExecutorState();
 
-	YbcPgTransactionSetting txn_setting = (IsTransactionBlock() ?
-										   YB_TRANSACTIONAL :
-										   YB_SINGLE_SHARD_TRANSACTION);
-
 	int			num_notifs = list_length(pendingNotifies->events);
 	Datum	   *uuids = (Datum *) palloc(num_notifs * sizeof(Datum));
 	int			i = 0;
 	ListCell   *nextNotify;
+	MemoryContext oldcontext;
 
 	YBBeginOperationsBuffering();
 
@@ -3072,7 +4034,7 @@ ybInsertPendingNotifiesToTable(void)
 
 		slot->tts_isnull[yb_sender_node_uuid_att.attnum - 1] = false;
 		slot->tts_values[yb_sender_node_uuid_att.attnum - 1] =
-			CStringGetDatum(YBCGetLocalTserverUuid());
+			CStringGetDatum((const char *) YBCGetLocalTserverUuid());
 
 		slot->tts_isnull[yb_sender_pid_att.attnum - 1] = false;
 		slot->tts_values[yb_sender_pid_att.attnum - 1] = Int32GetDatum(MyProcPid);
@@ -3084,14 +4046,22 @@ ybInsertPendingNotifiesToTable(void)
 		slot->tts_values[yb_is_listen_att.attnum - 1] = false;
 
 		slot->tts_isnull[yb_data_att.attnum - 1] = false;
-		slot->tts_values[yb_data_att.attnum - 1] = CStringGetDatum(cstring_to_text_with_len(n->data,
+		slot->tts_values[yb_data_att.attnum - 1] = PointerGetDatum(cstring_to_text_with_len(n->data,
 																							n->channel_len + n->payload_len + 2));
 
-		slot->tts_isnull[yb_extra_options_att.attnum - 1] = true;
+		slot->tts_isnull[yb_extra_options_att.attnum - 1] = false;
+		/*
+		 * The per-tuple context is reset every row; pggate copies the datum
+		 * when the insert binds it.
+		 */
+		oldcontext = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
+		slot->tts_values[yb_extra_options_att.attnum - 1] =
+			ybNotificationExtraOptions(i);
+		MemoryContextSwitchTo(oldcontext);
 		ExecStoreVirtualTuple(slot);
 
 		YBCExecuteInsertForDb(dboid, rel, slot, ONCONFLICT_NONE, NULL,
-							  txn_setting);
+							  YB_TRANSACTIONAL);
 		i++;
 		nextNotify = lnext(pendingNotifies->events, nextNotify);
 	}
@@ -3100,8 +4070,6 @@ ybInsertPendingNotifiesToTable(void)
 	 * Phase 2: All DELETEs. Only notif_uuid (the PK) is needed for ybctid
 	 * computation.
 	 */
-	bool		can_buffer_deletes = (txn_setting == YB_TRANSACTIONAL);
-
 	for (i = 0; i < num_notifs; i++)
 	{
 		ExecClearTuple(slot);
@@ -3111,19 +4079,18 @@ ybInsertPendingNotifiesToTable(void)
 		slot->tts_values[yb_notif_uuid_att.attnum - 1] = uuids[i];
 		ExecStoreVirtualTuple(slot);
 
-		if (can_buffer_deletes)
-			TABLETUPLE_YBCTID(slot) = YBCComputeYBTupleIdFromSlot(rel, slot);
+		TABLETUPLE_YBCTID(slot) = YBCComputeYBTupleIdFromSlot(rel, slot);
 
 		/*
-		 * Buffering of DELETE requires target_tuple_fetched to be true. Hence,
-		 * pass can_buffer_deletes as the target_tuple_fetched argument, even
-		 * though no tuple is fetched irrespective of can_buffer_deletes.
+		 * Buffering of DELETE requires target_tuple_fetched to be true, even
+		 * though no tuple is fetched.
 		 *
 		 * This hack will not be required if we can relax DELETE's buffering
 		 * requirement along the lines of UPDATE's (GHI #31856).
 		 */
-		YBCExecuteDelete(rel, slot, NIL, can_buffer_deletes /* target_tuple_fetched */ ,
-						 txn_setting, false /* changingPart */ , estate);
+		YBCExecuteDelete(rel, slot, NIL, true /* target_tuple_fetched */ ,
+						 YB_TRANSACTIONAL, false /* changingPart */ ,
+						 false /* persist_missing_row */ , estate);
 	}
 
 	YBEndOperationsBuffering();
@@ -3168,10 +4135,7 @@ ybStartNotifsPollerBgWorker(void)
 	BackgroundWorker worker;
 	BackgroundWorkerHandle *local_handle;
 	BackgroundWorkerHandle *shm_handle;
-	BgwHandleStatus status;
-	pid_t		pid;
-	bool		found;
-	YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData(&found);
+	YbNotifsPollerShmemData *poller_data = ybNotifsPollerShmem;
 
 	memset(&worker, 0, sizeof(worker));
 	sprintf(worker.bgw_name, "notifications poller");
@@ -3197,61 +4161,119 @@ ybStartNotifsPollerBgWorker(void)
 	 * registration, so it is valid before the worker starts and across its
 	 * restarts.
 	 */
-	shm_handle = ybShmemNotifsPollerBgwHandle(&found);
+	shm_handle = ybNotifsPollerBgwHandleShmem;
 	LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
 	memcpy(shm_handle, local_handle, YbBackgroundWorkerHandleSize());
 	poller_data->has_bgw_handle = true;
 	LWLockRelease(NotifyQueueLock);
 
-	status = WaitForBackgroundWorkerStartup(local_handle, &pid);
-	if (status != BGWH_STARTED)
-		ereport(ERROR,
-				(errcode(ERRCODE_INSUFFICIENT_RESOURCES),
-				 errmsg("could not start background process"),
-				 errhint("More details may be available in the server log.")));
-
 	/*
-	 * Wait for the bg worker to complete initialization. The worker signals
-	 * success or failure via shared memory before entering its main loop.
+	 * Don't wait for the worker to start here: ybWaitForNotifsPollerInit,
+	 * called next, already waits for that, and also reports a worker that
+	 * exits before it initializes with a clearer error.
 	 */
-	for (;;)
-	{
-		YbNotifsPollerInitStatus init_status = poller_data->init_status;
-
-		if (init_status == YB_NOTIFS_POLLER_INIT_SUCCESS)
-			break;
-
-		if (init_status == YB_NOTIFS_POLLER_INIT_FAILED)
-		{
-			TerminateBackgroundWorker(local_handle);
-			pfree(local_handle);
-			ereport(ERROR,
-					(errcode(ERRCODE_INTERNAL_ERROR),
-					 errmsg("notifications poller background worker "
-							"failed to initialize"),
-					 (poller_data->error_message[0] ?
-					  errdetail("%s", poller_data->error_message) : 0)));
-		}
-
-		CHECK_FOR_INTERRUPTS();
-		pg_usleep(10000L);
-	}
-
 	pfree(local_handle);
 }
 
-static BackgroundWorkerHandle *
-ybShmemNotifsPollerBgwHandle(bool *found)
+/*
+ * Has the node's notifications poller exited since this backend last saw it
+ * running? *seen_pid is the pid it was last seen running with, or 0. An
+ * exited worker shows as stopped until it is restarted, and with a new pid
+ * after that.
+ */
+static bool
+ybNotifsPollerExited(YbNotifsPollerShmemData *poller_data, pid_t *seen_pid)
 {
-	return ShmemInitStruct("YbNotifsPollerBgwHandle",
-						   YbBackgroundWorkerHandleSize(), found);
+	BackgroundWorkerHandle *shm_handle = ybNotifsPollerBgwHandleShmem;
+	BgwHandleStatus status = BGWH_NOT_YET_STARTED;
+	pid_t		pid = 0;
+
+	/*
+	 * No handle: the LISTEN starting the poller has not registered it yet,
+	 * or the poller was stopped, which happens only after init_status is set
+	 * to FAILED or once no listeners remain.
+	 */
+	LWLockAcquire(NotifyQueueLock, LW_SHARED);
+	if (poller_data->has_bgw_handle)
+		status = GetBackgroundWorkerPid(shm_handle, &pid);
+	LWLockRelease(NotifyQueueLock);
+
+	switch (status)
+	{
+		case BGWH_NOT_YET_STARTED:
+			return false;
+		case BGWH_STARTED:
+			if (*seen_pid == 0)
+				*seen_pid = pid;
+			return pid != *seen_pid;
+		default:
+			return true;
+	}
 }
 
-static YbNotifsPollerShmemData *
-ybShmemNotifsPollerData(bool *found)
+/*
+ * Wait for the node's notifications poller to initialize. Fail if init_status
+ * is set to FAILED, by the poller or by ybCleanupListenState when the LISTEN
+ * that started the poller unregisters, or if the poller exits with init_status
+ * still unset. A failed poller is restarted until the last listener
+ * unregisters, which on a first startup is right away, as every listener fails
+ * here. Later failures go through ybNotifsPollerExitOnError instead.
+ */
+static void
+ybWaitForNotifsPollerInit(void)
 {
-	return ShmemInitStruct("YbNotifsPollerData",
-						   sizeof(YbNotifsPollerShmemData), found);
+	YbNotifsPollerShmemData *poller_data = ybNotifsPollerShmem;
+	char		error_message[sizeof(poller_data->error_message)];
+	pid_t		poller_pid = 0;
+
+	for (;;)
+	{
+		/*
+		 * Check for an exit before reading init_status, so that a status the
+		 * poller set just before exiting is not missed.
+		 */
+		bool		exited = ybNotifsPollerExited(poller_data, &poller_pid);
+		YbNotifsPollerInitStatus init_status = poller_data->init_status;
+
+		if (init_status == YB_NOTIFS_POLLER_INIT_SUCCESS)
+			return;
+
+		if (init_status == YB_NOTIFS_POLLER_INIT_FAILED)
+		{
+			/* FAILED and error_message are set under the lock. */
+			LWLockAcquire(NotifyQueueLock, LW_SHARED);
+			strlcpy(error_message, poller_data->error_message,
+					sizeof(error_message));
+			LWLockRelease(NotifyQueueLock);
+			break;
+		}
+
+		if (exited)
+		{
+			strlcpy(error_message,
+					"The notifications poller exited before it initialized.",
+					sizeof(error_message));
+			break;
+		}
+
+		/*
+		 * Poll: the poller can exit without reporting, and cleanup may run in
+		 * the postmaster, so nothing reliably wakes this backend. Tests look
+		 * for this wait event to tell that a LISTEN has joined.
+		 */
+		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+						 10L, WAIT_EVENT_BGWORKER_STARTUP);
+		ResetLatch(MyLatch);
+		CHECK_FOR_INTERRUPTS();
+	}
+
+	ereport(ERROR,
+			(errcode(ERRCODE_INTERNAL_ERROR),
+			 errmsg("notifications poller background worker "
+					"failed to initialize"),
+			 (error_message[0] ? errdetail("%s", error_message) : 0),
+			 errhint("Retry the LISTEN. If it keeps failing, check the "
+					 "server log.")));
 }
 
 void
@@ -3259,7 +4281,16 @@ YbNotifsPollerMain(Datum main_arg)
 {
 	/* Set up signal handlers */
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
-	pqsignal(SIGINT, SignalHandlerForShutdownRequest);
+
+	/*
+	 * Ignore SIGINT (e.g. pg_cancel_backend()). The poller has no query to
+	 * cancel, and it can't skip the transaction it is processing without
+	 * losing notifications. Exiting with code 0 would make the postmaster
+	 * unregister it, silently stopping delivery on the node. Like the
+	 * bgwriter and walreceiver, which also ignore SIGINT, it is stopped with
+	 * SIGTERM.
+	 */
+	pqsignal(SIGINT, PG_SIG_IGN);
 	pqsignal(SIGTERM, die);
 	/* SIGQUIT handler was already set up by InitPostmasterChild */
 
@@ -3270,6 +4301,13 @@ YbNotifsPollerMain(Datum main_arg)
 	if (ybIsStaleNotifsPoller())
 		ybExitStaleNotifsPoller(NULL);
 	LWLockRelease(NotifyQueueLock);
+
+	/*
+	 * Test-only: exit before reporting an init status. The postmaster restarts
+	 * the poller.
+	 */
+	if (yb_test_notifs_poller_error_before_init)
+		elog(ERROR, "notifications poller failing before it initializes, for testing");
 
 	BackgroundWorkerInitializeConnection(YbSystemDbName, NULL, 0);
 
@@ -3297,17 +4335,8 @@ ybNotifsPublications()
 static bool
 ybIsStaleNotifsPoller(void)
 {
-	static YbNotifsPollerShmemData *poller_data = NULL;
-
-	if (poller_data == NULL)
-	{
-		bool		found;
-
-		poller_data = ybShmemNotifsPollerData(&found);
-	}
-
 	Assert(LWLockHeldByMe(NotifyQueueLock));
-	return poller_data->poller_id != ybNotifsPollerId;
+	return ybNotifsPollerShmem->poller_id != ybNotifsPollerId;
 }
 
 /*
@@ -3325,11 +4354,107 @@ ybExitStaleNotifsPoller(const char *detail)
 	proc_exit(0);
 }
 
+/*
+ * The read that hits stream expiry fails with only a message, so it is
+ * retried; this check on the restart makes it permanent.
+ */
+static void
+ybCheckNotifsStreamNotExpired(void)
+{
+	YbcReplicationSlotDescriptor *slot;
+
+	YBCGetReplicationSlot(ybNotifsReplicationSlotName(), &slot,
+						  /* if_exists */ false);
+	if (slot->expired)
+	{
+		ybNotifsPollerPermanentError = true;
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("replication slot \"%s\" for notifications has expired",
+						ybNotifsReplicationSlotName()),
+				 errdetail("It was not read for cdc_intent_retention_ms.")));
+	}
+}
+
+/*
+ * Counting an empty read as progress assumes that a restarted poller reads the
+ * transaction it failed on before any empty read; otherwise it would never
+ * terminate. testPollerErrorHoldingQueueLock checks this.
+ */
+static void
+ybNotifsPollerRecordProgress(void)
+{
+	ybNotifsPollerShmem->last_progress_time = GetCurrentTimestamp();
+}
+
+/*
+ * Exit to be restarted from the slot's restart LSN. Terminate the listeners
+ * instead on a permanent error, or if the poller has made no progress for
+ * yb_notifications_poller_no_progress_timeout_ms.
+ *
+ * Caller holds NotifyQueueLock exclusively and has checked that the poller
+ * isn't stale; this releases the lock.
+ */
+static void
+ybNotifsPollerExitOnError(const ErrorData *edata)
+{
+	YbNotifsPollerShmemData *poller_data = ybNotifsPollerShmem;
+	TimestampTz now = GetCurrentTimestamp();
+	char		message[sizeof(poller_data->error_message)];
+	int			len;
+	bool		timed_out;
+	bool		permanently_terminate;
+
+	if (edata->detail)
+		len = snprintf(message, sizeof(message), "%s: %s", edata->message,
+					   edata->detail);
+	else
+		len = strlcpy(message, edata->message, sizeof(message));
+
+	timed_out = TimestampDifferenceExceeds(poller_data->last_progress_time, now,
+										   yb_notifications_poller_no_progress_timeout_ms);
+	permanently_terminate = ybNotifsPollerPermanentError || timed_out;
+	if (!permanently_terminate)
+	{
+		LWLockRelease(NotifyQueueLock);
+		ereport(WARNING,
+				(errmsg("notifications poller restarting after an error"),
+				 errdetail("%s", message)));
+		proc_exit(1);
+	}
+
+	if (timed_out)
+	{
+		char		suffix[128];
+		int			suffix_len;
+
+		suffix_len = snprintf(suffix, sizeof(suffix),
+							  " (no progress for "
+							  "yb_notifications_poller_no_progress_timeout_ms"
+							  " = %d ms)",
+							  yb_notifications_poller_no_progress_timeout_ms);
+		/* If both don't fit, cut the error rather than the reason. */
+		len = Min(len, (int) sizeof(message) - 1 - suffix_len);
+		strlcpy(message + len, suffix, sizeof(message) - len);
+	}
+	strlcpy(poller_data->error_message, message,
+			sizeof(poller_data->error_message));
+	poller_data->has_runtime_error = true;
+	LWLockRelease(NotifyQueueLock);
+
+	ereport(WARNING,
+			(errmsg("notifications poller stopped after an error, "
+					"terminating all listening backends in this node"),
+			 errdetail("%s", message)));
+
+	ybSignalAllListeners();
+	proc_exit(0);
+}
+
 static void
 ybNotifsPollerInit(void)
 {
-	bool		shmem_found;
-	YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData(&shmem_found);
+	YbNotifsPollerShmemData *poller_data = ybNotifsPollerShmem;
 	List	   *publications = NIL;
 	MemoryContext caller_context = CurrentMemoryContext;
 
@@ -3344,14 +4469,17 @@ ybNotifsPollerInit(void)
 	{
 		if (!yb_enable_replication_commands ||
 			!yb_enable_replication_slot_consumption)
+		{
+			ybNotifsPollerPermanentError = true;
 			ereport(ERROR,
 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 					 errmsg("unable to poll notifications"),
 					 errdetail("For LISTEN/NOTIFY, yb_enable_replication_commands "
 							   "and yb_enable_replication_slot_consumption must be "
 							   "true.")));
+		}
 
-		CheckSlotRequirements();
+		CheckSlotRequirements(false /* repack */ );
 		Assert(!MyReplicationSlot);
 		/*
 		 * It is possible that there was a previous instance of poller process
@@ -3359,7 +4487,9 @@ ybNotifsPollerInit(void)
 		 * lock cleanup can take upto pg_client_session_expiration_ms. Wait for
 		 * that by setting nowait arg as false.
 		 */
-		ReplicationSlotAcquire(ybNotifsReplicationSlotName(), /* nowait = */ false);
+		ReplicationSlotAcquire(ybNotifsReplicationSlotName(), /* nowait = */ false,
+							   true /* error_if_invalid */ );
+		ybCheckNotifsStreamNotExpired();
 		publications = ybNotifsPublications();
 
 		YBCInitVirtualWal(publications);
@@ -3369,6 +4499,7 @@ ybNotifsPollerInit(void)
 	{
 		MemoryContext error_context = MemoryContextSwitchTo(caller_context);
 		ErrorData  *edata = CopyErrorData();
+		bool		is_restart;
 
 		LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
 		if (ybIsStaleNotifsPoller())
@@ -3376,6 +4507,20 @@ ybNotifsPollerInit(void)
 			FlushErrorState();
 			ybExitStaleNotifsPoller(edata->message);
 		}
+
+		is_restart = poller_data->init_status == YB_NOTIFS_POLLER_INIT_SUCCESS;
+
+		/*
+		 * On a restart, don't set init_status to FAILED: new LISTENs would
+		 * fail, but existing listeners would stay connected and get no
+		 * notifications or error. Retry like a runtime error.
+		 */
+		if (is_restart)
+		{
+			FlushErrorState();
+			ybNotifsPollerExitOnError(edata);
+		}
+
 		strlcpy(poller_data->error_message, edata->message,
 				sizeof(poller_data->error_message));
 		poller_data->init_status = YB_NOTIFS_POLLER_INIT_FAILED;
@@ -3405,8 +4550,6 @@ ybNotifsPollerLoop()
 {
 	YbVirtualWalRecord *record;
 	List	   *publications = ybNotifsPublications();
-	bool		shmem_found;
-	YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData(&shmem_found);
 
 	for (;;)
 	{
@@ -3417,9 +4560,6 @@ ybNotifsPollerLoop()
 			ConfigReloadPending = false;
 			ProcessConfigFile(PGC_SIGHUP);
 		}
-
-		if (ShutdownRequestPending)
-			proc_exit(0);
 
 		/*
 		 * YBCReadRecord sleeps using yb_walsender_poll_sleep_duration_*_ms.
@@ -3434,13 +4574,32 @@ ybNotifsPollerLoop()
 		PG_TRY();
 		{
 			record = YBCReadRecord(publications);
+			/*
+			 * Count an empty read as progress only between transactions. If a
+			 * transaction fails on every replay, empty reads in its middle
+			 * would keep resetting the no-progress timeout.
+			 */
 			if (record)
 				ybNotifsPollerProcessRecord(record);
+			else if (ybNotifsPollerProcessingXid == InvalidTransactionId)
+				ybNotifsPollerRecordProgress();
 		}
 		PG_CATCH();
 		{
-			MemoryContext error_cxt = MemoryContextSwitchTo(TopMemoryContext);
-			ErrorData  *edata = CopyErrorData();
+			ErrorData  *edata;
+
+			MemoryContextSwitchTo(TopMemoryContext);
+			edata = CopyErrorData();
+			FlushErrorState();
+
+			/*
+			 * The error may have been raised with NotifyQueueLock (and
+			 * NotifySLRULock) held, e.g. by an SLRU I/O failure while adding
+			 * entries to the queue. LWLocks are not re-entrant: acquiring
+			 * NotifyQueueLock below would wait on ourselves forever, and every
+			 * LISTEN on the node behind us.
+			 */
+			LWLockReleaseAll();
 
 			/*
 			 * A stale poller, say one whose slot was dropped under it, must
@@ -3449,30 +4608,8 @@ ybNotifsPollerLoop()
 			 */
 			LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
 			if (ybIsStaleNotifsPoller())
-			{
-				FlushErrorState();
 				ybExitStaleNotifsPoller(edata->message);
-			}
-
-			ereport(WARNING,
-					(errmsg("notifications poller encountered a non-retryable "
-							"error, terminating all listening backends in "
-							"this node"),
-					 errdetail("%s", edata->message)));
-
-			strlcpy(poller_data->error_message, edata->message,
-					sizeof(poller_data->error_message));
-			poller_data->has_runtime_error = true;
-			LWLockRelease(NotifyQueueLock);
-
-			FreeErrorData(edata);
-			MemoryContextSwitchTo(error_cxt);
-			FlushErrorState();
-
-			ybSignalAllListeners();
-
-			/* Nothing else to do, exit. */
-			proc_exit(0);
+			ybNotifsPollerExitOnError(edata);
 		}
 		PG_END_TRY();
 	}
@@ -3513,6 +4650,8 @@ ybNotifsPollerProcessRecord(const YbcPgRowMessage *record)
 			break;
 
 		case YB_PG_ROW_MESSAGE_ACTION_COMMIT:
+			list_sort(ybNotifsPollerPendingEntries,
+					  ybNotifsPollerPendingEntryCmp);
 			ybNotifsPollerAddPendingEntriesToQueue();
 			if (yb_test_fatal_after_notifs_queue_write)
 				ereport(FATAL,
@@ -3520,6 +4659,7 @@ ybNotifsPollerProcessRecord(const YbcPgRowMessage *record)
 						 errmsg("test-only: notifications poller simulated crash "
 								"before CDC ack")));
 			YBCCalculatePersistAndGetRestartLSN(record->lsn);
+			ybNotifsPollerRecordProgress();
 			ybNotifsPollerPendingEntries = NIL;
 			ybNotifsPollerProcessingXid = InvalidTransactionId;
 			AbortCurrentTransaction();
@@ -3539,12 +4679,60 @@ ybNotifsPollerProcessRecord(const YbcPgRowMessage *record)
 static void
 ybNotifsPollerAddRecordToPendingEntries(const YbcPgRowMessage *record)
 {
-	MemoryContext oldcontext = MemoryContextSwitchTo(CurTransactionContext);
-	AsyncQueueEntry *qe = palloc0(sizeof(AsyncQueueEntry));
+	AsyncQueueEntry qe;
+	int32		seq;
+	MemoryContext oldcontext;
+	YbNotifsPollerPendingEntry *entry;
 
-	ybRecordToAsyncQueueEntry(record, qe);
-	ybNotifsPollerPendingEntries = lappend(ybNotifsPollerPendingEntries, qe);
+	if (!ybRecordToAsyncQueueEntry(record, &qe, &seq))
+		return;
+
+	oldcontext = MemoryContextSwitchTo(CurTransactionContext);
+	entry = palloc0(offsetof(YbNotifsPollerPendingEntry, qe) + qe.length);
+	memcpy(&entry->qe, &qe, qe.length);
+	entry->seq = seq;
+	if (record->action == YB_PG_ROW_MESSAGE_ACTION_INSERT &&
+		record->has_docdb_txn_id)
+		strlcpy(entry->docdb_txn_id, record->docdb_txn_id,
+				sizeof(entry->docdb_txn_id));
+	/* A row from an older writer has no seq: keep its arrival position. */
+	if (record->action == YB_PG_ROW_MESSAGE_ACTION_INSERT && entry->seq < 0)
+		entry->seq = list_length(ybNotifsPollerPendingEntries);
+	ybNotifsPollerPendingEntries = lappend(ybNotifsPollerPendingEntries, entry);
 	MemoryContextSwitchTo(oldcontext);
+}
+
+/*
+ * Orders a transaction's pending entries as the sending backends issued them,
+ * see YB_NOTIF_SEQ_KEY. The BEGIN entry has no DocDB transaction id and seq -1,
+ * and so stays first.
+ *
+ * The virtual WAL streams DocDB transactions that commit at the same hybrid
+ * time as one transaction, each one's rows together and ordered by DocDB
+ * transaction id. Each sender numbers its notifications from 0, so sort by
+ * that id first to keep each sender's notifications together and in the
+ * virtual WAL's order.
+ *
+ * All rows of one sender carry a seq, or (older writer) none do and the
+ * arrival positions keep the order.
+ *
+ * The order is deterministic, so a transaction replayed after a poller crash
+ * is queued in the same order, as the listeners' duplicate-skipping requires.
+ */
+static int
+ybNotifsPollerPendingEntryCmp(const ListCell *a, const ListCell *b)
+{
+	const YbNotifsPollerPendingEntry *ea = lfirst(a);
+	const YbNotifsPollerPendingEntry *eb = lfirst(b);
+	int			cmp = strcmp(ea->docdb_txn_id, eb->docdb_txn_id);
+
+	if (cmp != 0)
+		return cmp;
+	if (ea->seq < eb->seq)
+		return -1;
+	if (ea->seq > eb->seq)
+		return 1;
+	return 0;
 }
 
 static void
@@ -3597,6 +4785,7 @@ ybAsyncQueueHandleBeginEntry(const AsyncQueueEntry *qe)
 
 	ybListenerQueueScanCurrentXactState.begin_xid = qe->xid;
 	ybListenerQueueScanCurrentXactState.scanned_notifs = 0;
+	/* A new txn means the duplicate copy ended; drop any unused skip budget. */
 	ybListenerQueueScanCurrentXactState.notifs_to_skip = 0;
 }
 
@@ -3614,7 +4803,7 @@ ybTerminateSlowestListener(void)
 	QueuePosition minPos = QUEUE_HEAD;
 	int32		minPid = InvalidPid;
 
-	for (BackendId i = QUEUE_FIRST_LISTENER; i > 0; i = QUEUE_NEXT_LISTENER(i))
+	for (ProcNumber i = QUEUE_FIRST_LISTENER; i != INVALID_PROC_NUMBER; i = QUEUE_NEXT_LISTENER(i))
 	{
 		Assert(QUEUE_BACKEND_PID(i) != InvalidPid);
 
@@ -3649,7 +4838,8 @@ ybEvictSlowestListener(TimestampTz *sigtermTime)
 {
 	int32		pid = InvalidPid;
 
-	SignalBackends();
+	/* Wake every listener, not just the interested ones, so the tail can move. */
+	ybSignalAllListeners();
 	CHECK_FOR_INTERRUPTS();
 	pg_usleep(500000L);
 	asyncQueueAdvanceTail();
@@ -3669,7 +4859,7 @@ ybEvictSlowestListener(TimestampTz *sigtermTime)
 static bool
 ybIsListenerPid(int32 pid)
 {
-	for (BackendId i = QUEUE_FIRST_LISTENER; i > 0; i = QUEUE_NEXT_LISTENER(i))
+	for (ProcNumber i = QUEUE_FIRST_LISTENER; i != INVALID_PROC_NUMBER; i = QUEUE_NEXT_LISTENER(i))
 	{
 		if (QUEUE_BACKEND_PID(i) == pid)
 			return true;
@@ -3722,6 +4912,18 @@ ybNotifsPollerAddPendingEntriesToQueue(void)
 	int32		sigtermPid = InvalidPid;
 	TimestampTz sigtermTime = 0;
 
+	/*
+	 * The poller never runs PreCommit_Notify, so set up what SignalBackends()
+	 * expects from it: the shared channel table and the signal work arrays.
+	 */
+	initGlobalChannelTable();
+	if (signalPids == NULL)
+		signalPids = MemoryContextAlloc(TopMemoryContext,
+										MaxBackends * sizeof(int32));
+	if (signalProcnos == NULL)
+		signalProcnos = MemoryContextAlloc(TopMemoryContext,
+										   MaxBackends * sizeof(ProcNumber));
+
 	while (nextQueueEntry != NULL)
 	{
 		CHECK_FOR_INTERRUPTS();
@@ -3734,6 +4936,12 @@ ybNotifsPollerAddPendingEntriesToQueue(void)
 		 */
 		if (ybIsStaleNotifsPoller())
 			ybExitStaleNotifsPoller(NULL);
+
+		if (yb_test_notifs_poller_error_holding_queue_lock)
+			ereport(ERROR,
+					(errcode(ERRCODE_INTERNAL_ERROR),
+					 errmsg("test-only: notifications poller error while "
+							"holding NotifyQueueLock")));
 
 		if (asyncQueueIsFull())
 		{
@@ -3762,16 +4970,19 @@ ybNotifsPollerAddPendingEntriesToQueue(void)
 
 /*
  * Fill the AsyncQueueEntry at *qe using the record received from the
- * replication slot.
+ * replication slot.  Returns false, leaving *qe unfilled, for a row whose data
+ * is not a NUL-terminated channel followed by a NUL-terminated payload.
  */
-static void
+static bool
 ybRecordToAsyncQueueEntry(const YbcPgRowMessage *record,
-						  AsyncQueueEntry *qe)
+						  AsyncQueueEntry *qe, int32 *seq)
 {
+	*seq = -1;
+
 	if (record->action == YB_PG_ROW_MESSAGE_ACTION_BEGIN)
 	{
 		ybFillBeginAsyncQueueEntry(qe, (TransactionId) record->xid);
-		return;
+		return true;
 	}
 
 	HeapTuple	tuple = YBGetHeapTuplesForRecord(record);
@@ -3796,7 +5007,26 @@ ybRecordToAsyncQueueEntry(const YbcPgRowMessage *record,
 	const void *data = DatumGetPointer(data_datum);
 	size_t		datalen = VARSIZE_ANY_EXHDR(data);
 
-	memcpy(qe->data, VARDATA_ANY(data), datalen);
+	const char *bytes = VARDATA_ANY(data);
+
+	/*
+	 * The table also takes plain SQL writes.  Listeners read the channel and
+	 * payload with strlen, so both must end inside the entry.
+	 */
+	if (datalen < 2 || datalen > NAMEDATALEN + NOTIFY_PAYLOAD_MAX_LENGTH ||
+		bytes[datalen - 1] != '\0' ||
+		memchr(bytes, '\0', datalen - 1) == NULL)
+	{
+		ereport(WARNING,
+				(errmsg("notifications poller skipped a malformed row of "
+						"pg_yb_notifications (xid %u, data length %zu)",
+						(TransactionId) record->xid, datalen)));
+		pfree(desc);
+		pfree(tuple);
+		return false;
+	}
+
+	memcpy(qe->data, bytes, datalen);
 
 	/*
 	 * Both AsyncQueueEntryEmptySize and datalen count the two null terminators
@@ -3807,8 +5037,59 @@ ybRecordToAsyncQueueEntry(const YbcPgRowMessage *record,
 	entryLength = QUEUEALIGN(entryLength);
 	qe->length = entryLength;
 
+	Datum		extra_options = heap_getattr(tuple, yb_extra_options_att.attnum,
+											 desc, &isnull);
+
+	/*
+	 * The table also takes plain SQL writes, so don't trust the value's shape:
+	 * an ERROR here would terminate every listener on the node. A value that
+	 * isn't an object with a non-negative int32 seq falls back to arrival
+	 * order; a fractional seq is rounded.
+	 */
+	if (!isnull)
+	{
+		Jsonb	   *jb = DatumGetJsonbP(extra_options);
+		JsonbValue	v;
+		ErrorSaveContext escontext = {T_ErrorSaveContext};
+		int32		val;
+
+		if (JsonContainerIsObject(&jb->root) &&
+			getKeyJsonValueFromContainer(&jb->root, YB_NOTIF_SEQ_KEY,
+										 strlen(YB_NOTIF_SEQ_KEY), &v) &&
+			v.type == jbvNumeric)
+		{
+			val = numeric_int4_safe(v.val.numeric, (Node *) &escontext);
+			if (!escontext.error_occurred && val >= 0)
+				*seq = val;
+		}
+	}
+
 	pfree(desc);
 	pfree(tuple);
+	return true;
+}
+
+/* Build the extra_options value of a pg_yb_notifications row. */
+static Datum
+ybNotificationExtraOptions(int32 seq)
+{
+	JsonbInState state;
+	JsonbValue	key;
+	JsonbValue	val;
+
+	key.type = jbvString;
+	key.val.string.val = (char *) YB_NOTIF_SEQ_KEY;
+	key.val.string.len = strlen(YB_NOTIF_SEQ_KEY);
+	val.type = jbvNumeric;
+	val.val.numeric = int64_to_numeric(seq);
+
+	memset(&state, 0, sizeof(JsonbInState));
+	pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
+	pushJsonbValue(&state, WJB_KEY, &key);
+	pushJsonbValue(&state, WJB_VALUE, &val);
+	pushJsonbValue(&state, WJB_END_OBJECT, NULL);
+
+	return JsonbPGetDatum(JsonbValueToJsonb(state.result));
 }
 
 /*
@@ -3820,15 +5101,15 @@ static void
 ybSignalAllListeners(void)
 {
 	int32	   *pids;
-	BackendId  *ids;
+	ProcNumber *ids;
 	int			count;
 
 	pids = (int32 *) palloc(MaxBackends * sizeof(int32));
-	ids = (BackendId *) palloc(MaxBackends * sizeof(BackendId));
+	ids = (ProcNumber *) palloc(MaxBackends * sizeof(ProcNumber));
 	count = 0;
 
 	LWLockAcquire(NotifyQueueLock, LW_SHARED);
-	for (BackendId i = QUEUE_FIRST_LISTENER; i > 0; i = QUEUE_NEXT_LISTENER(i))
+	for (ProcNumber i = QUEUE_FIRST_LISTENER; i != INVALID_PROC_NUMBER; i = QUEUE_NEXT_LISTENER(i))
 	{
 		int32		pid = QUEUE_BACKEND_PID(i);
 
@@ -3847,6 +5128,17 @@ ybSignalAllListeners(void)
 
 	pfree(pids);
 	pfree(ids);
+}
+
+/*
+ * Runs when a LISTEN commits for a channel this backend was not yet listening
+ * on (the point where pre-PG18 Exec_ListenCommit ran).
+ */
+static void
+ybOnListenCommit(const char *channel)
+{
+	if (YbIsClientYsqlConnMgr() && yb_conn_mgr_listen_permanent_sticky)
+		yb_ysql_conn_mgr_sticky_listen = true;
 }
 
 /*
@@ -3888,7 +5180,64 @@ YbHasPendingListenAction(void)
 bool
 YbHasActiveOrPendingListen(void)
 {
-	return listenChannels != NIL || YbHasPendingListenAction();
+	return !LocalChannelTableIsEmpty() || YbHasPendingListenAction();
+}
+
+/*
+ * Mark of pending notifications, including those in open subtransactions.
+ * READ COMMITTED merges the previous statement's notifications into the top
+ * level when the next statement starts, so the mark must include them to
+ * prevent rollback from dropping them.
+ */
+int
+YbPendingNotifiesMark(void)
+{
+	int			mark = 0;
+
+	for (NotificationList *notifies = pendingNotifies; notifies != NULL;
+		 notifies = notifies->upper)
+		mark += list_length(notifies->events);
+	return mark;
+}
+
+/*
+ * Drop the top-level pending notifications queued after mark. The query layer
+ * calls this when it retries a statement: the attempt it discards may have
+ * queued notifications that the retry queues again.
+ */
+void
+YbRollbackPendingNotifiesTo(int mark)
+{
+	NotificationList **notifies = &pendingNotifies;
+
+	while (*notifies != NULL && (*notifies)->nestingLevel > 1)
+		notifies = &(*notifies)->upper;
+	if (*notifies == NULL || list_length((*notifies)->events) <= mark)
+		return;
+
+	if (mark == 0)
+	{
+		*notifies = NULL;
+		return;
+	}
+
+	(*notifies)->events = list_truncate((*notifies)->events, mark);
+	if ((*notifies)->hashtab != NULL)
+	{
+		hash_destroy((*notifies)->hashtab);
+		(*notifies)->hashtab = NULL;
+	}
+	if ((*notifies)->uniqueChannelHash != NULL)
+	{
+		hash_destroy((*notifies)->uniqueChannelHash);
+		(*notifies)->uniqueChannelHash = NULL;
+	}
+}
+
+bool
+YbIsListening(void)
+{
+	return !LocalChannelTableIsEmpty();
 }
 
 static void

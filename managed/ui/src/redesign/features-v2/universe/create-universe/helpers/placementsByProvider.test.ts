@@ -13,7 +13,6 @@ import {
   stampRegionProviderUuid
 } from './placementsByProvider';
 import { ResilienceFormMode } from '../steps/resilence-regions/dtos';
-import { ENABLE_MULTI_PROVIDER_CREATE } from './providerConfigurations';
 
 function provider(uuid: string, code: CloudType = CloudType.aws): ProviderType {
   return { uuid, code } as ProviderType;
@@ -80,16 +79,17 @@ describe('placementsByProvider helpers', () => {
     expect(stampRegionProviderUuid(region('r1'), 'p1').providerUuid).toBe('p1');
   });
 
-  it('isMultiProviderPlacement includes Guided and Expert when flag on and count >= 2', () => {
+  it('isMultiProviderPlacement includes Guided and Expert only when enabled and count >= 2', () => {
     const multi = { providerConfigurations: [provider('a'), provider('b')] };
-    expect(isMultiProviderPlacement(multi, ResilienceFormMode.GUIDED)).toBe(
-      ENABLE_MULTI_PROVIDER_CREATE
-    );
-    expect(isMultiProviderPlacement(multi, ResilienceFormMode.EXPERT_MODE)).toBe(
-      ENABLE_MULTI_PROVIDER_CREATE
-    );
+    expect(isMultiProviderPlacement(true, multi, ResilienceFormMode.GUIDED)).toBe(true);
+    expect(isMultiProviderPlacement(true, multi, ResilienceFormMode.EXPERT_MODE)).toBe(true);
+    expect(isMultiProviderPlacement(false, multi, ResilienceFormMode.GUIDED)).toBe(false);
     expect(
-      isMultiProviderPlacement({ providerConfigurations: [provider('a')] }, ResilienceFormMode.EXPERT_MODE)
+      isMultiProviderPlacement(
+        true,
+        { providerConfigurations: [provider('a')] },
+        ResilienceFormMode.EXPERT_MODE
+      )
     ).toBe(false);
   });
 });

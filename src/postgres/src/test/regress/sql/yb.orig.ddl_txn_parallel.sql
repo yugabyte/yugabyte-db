@@ -10,7 +10,7 @@
 -- A worker launched there fails with "invalid attnum 3 for relation".
 --
 SET yb_enable_cbo = on;
-SET force_parallel_mode = on;
+SET debug_parallel_query = on;
 SET parallel_setup_cost = 0;
 SET parallel_tuple_cost = 0;
 SET min_parallel_table_scan_size = 0;
@@ -240,4 +240,4 @@ RESET parallel_leader_participation;
 DROP FUNCTION ddl_par_f(INT);
 DROP FUNCTION ddl_par_g();
 DROP TABLE ddl_par_gap;
-RESET force_parallel_mode;
+RESET debug_parallel_query;

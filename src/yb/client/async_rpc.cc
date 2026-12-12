@@ -724,6 +724,16 @@ FlushExtraResult AsyncRpcBase<Req, Resp>::MakeFlushExtraResult() {
                                      : ReadHybridTime()};
 }
 
+// Stamps req with the session's YSQL lease epoch, if it has one (see YsqlLeaseStampPB).
+template <class Req>
+void StampYsqlLease(const Batcher& batcher, Req* req) {
+  if (auto ysql_lease_epoch = batcher.ysql_lease_epoch()) {
+    auto& stamp = *req->mutable_ysql_lease_stamp();
+    stamp.dup_host_uuid(batcher.proxy_uuid());
+    stamp.set_lease_epoch(ysql_lease_epoch);
+  }
+}
+
 void HandleExtraFields(YBPgsqlLockOp* op, tserver::LWWriteRequestPB* req) {}
 void HandleExtraFields(YBRedisWriteOp* op, tserver::LWWriteRequestPB* req) {}
 
@@ -838,6 +848,7 @@ WriteRpc::WriteRpc(const AsyncRpcData& data, rpc::ThreadPoolTag pool_tag)
   VLOG(3) << "Created batch for " << data.tablet->tablet_id() << ":\n"
           << req_.ShortDebugString();
 
+  StampYsqlLease(*data.batcher, &req_);
   req_.set_use_async_write(data.use_async_write);
 
   if (batcher_->GetLeaderTerm() != OpId::kUnknownTerm) {
@@ -992,6 +1003,7 @@ ReadRpc::ReadRpc(
   VTRACE_TO(1, trace_, "Tablet $0 table $1", data.tablet->tablet_id(), table()->name().ToString());
   req_.set_consistency_level(yb_consistency_level);
   req_.dup_proxy_uuid(data.batcher->proxy_uuid());
+  StampYsqlLease(*data.batcher, &req_);
   req_.set_use_async_write(data.use_async_write);
   if (data.force_snapshot_read) {
     req_.set_force_snapshot_read(true);
@@ -1038,6 +1050,17 @@ ReadRpc::~ReadRpc() {
 
     read_rpc_time->Increment(ToMicroseconds(CoarseMonoClock::Now() - start_));
   }
+}
+
+bool ReadRpc::AppliedBeforeReplication() const {
+  if (!req_.use_async_write()) {
+    return false;
+  }
+  // The tserver writes intents for a read, and so may apply it early, only when the read takes row
+  // locks or runs in serializable isolation.
+  const auto isolation = batcher_->in_flight_ops().metadata.transaction.isolation;
+  return std::ranges::any_of(
+      ops_, [isolation](const auto& op) { return op.yb_op->should_apply_intents(isolation); });
 }
 
 void ReadRpc::CallRemoteMethod() {

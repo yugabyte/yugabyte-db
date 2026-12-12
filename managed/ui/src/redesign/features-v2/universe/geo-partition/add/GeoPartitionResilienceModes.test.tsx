@@ -34,6 +34,11 @@ vi.mock('react-i18next', () => ({
   Trans: ({ children }: { children?: React.ReactNode }) => children ?? null
 }));
 
+// ResilienceAndRegions reads runtime config, which needs a redux store and API in the real hook.
+vi.mock('../../create-universe/helpers/utils', () => ({
+  useRuntimeConfigValues: () => ({ enableMultiProviderUi: false, enablePrimaryRf9: false })
+}));
+
 vi.mock('@app/redesign/assets/map.svg', () => ({ default: () => null }));
 vi.mock('@app/redesign/assets/map_selected.svg', () => ({ default: () => null }));
 vi.mock('@app/redesign/assets/flash_transparent.svg', () => ({ default: () => null }));

@@ -238,6 +238,7 @@ class DBImpl : public DB {
 
   void GetLiveFilesMetaData(std::vector<LiveFileMetaData>* metadata) override;
   void GetLiveFileNumbersNotOnPath(uint32_t path_id, std::vector<uint64_t>* out) override;
+  size_t EvictTableReaders() override;
 
   yb::storage::FrontierInfo GetFrontiers(yb::storage::FrontierKinds kinds) override;
 
@@ -245,10 +246,11 @@ class DBImpl : public DB {
       yb::storage::UserFrontierPtr frontier,
       FrontierModificationMode mode) override;
 
-  FlushAbility GetFlushAbility() override;
+  FlushAbility GetFlushAbility(IncludeMemTableWithoutEntries include_without_entries) override;
 
   yb::storage::UserFrontierPtr GetMutableMemTableFrontier(
-      yb::storage::UpdateUserValueType type) override;
+      yb::storage::UpdateUserValueType type,
+      IncludeMemTableWithoutEntries include_without_entries) override;
 
   // Obtains the meta data of the specified column family of the DB.
   // STATUS(NotFound, "") will be returned if the current DB does not have
@@ -1044,8 +1046,8 @@ class DBImpl : public DB {
 
   // A flag indicating whether the current rocksdb database has any
   // data that is not yet persisted into either WAL or SST file.
-  // Used when disableWAL is true.
-  bool has_unpersisted_data_;
+  // Used when disableWAL is true. Also set by UpdateFrontiers.
+  std::atomic<bool> has_unpersisted_data_;
 
   static const int KEEP_LOG_FILE_NUM = 1000;
   // MSVC version 1800 still does not have constexpr for ::max()

@@ -14,9 +14,9 @@ import static com.yugabyte.yw.metrics.MetricQueryHelper.YBA_INSTANCE_ADDRESS;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.models.MetricConfigDefinition;
 import com.yugabyte.yw.models.MetricConfigDefinition.Layout;
 import java.util.ArrayList;
@@ -37,6 +37,8 @@ import org.slf4j.LoggerFactory;
 public class MetricQueryResponse {
   public static final Logger LOG = LoggerFactory.getLogger(MetricQueryResponse.class);
 
+  private static final Pattern DATA_DIR_PATTERN = Pattern.compile("(datadir\\d+)");
+
   public static class MetricsData {
     public String resultType;
     public ArrayNode result;
@@ -48,13 +50,12 @@ public class MetricQueryResponse {
   public String error;
 
   public static class Entry {
-    public HashMap<String, String> labels;
-    public ArrayList<ImmutablePair<Double, Double>> values;
+    public Map<String, String> labels;
+    public List<ImmutablePair<Double, Double>> values;
 
     public String toString() {
-      ObjectMapper objMapper = new ObjectMapper();
       try {
-        return objMapper.writeValueAsString(this);
+        return Util.OBJECT_MAPPER.writeValueAsString(this);
       } catch (JsonProcessingException je) {
         LOG.error("Invalid object", je);
         return "ResultEntry: [invalid]";
@@ -324,7 +325,7 @@ public class MetricQueryResponse {
         suffix += "_" + azName;
       }
       if (extractDatadir) {
-        Matcher matcher = Pattern.compile("(datadir\\d+)").matcher(baseLabel);
+        Matcher matcher = DATA_DIR_PATTERN.matcher(baseLabel);
         if (matcher.find()) {
           suffix += "_" + matcher.group(1);
         }
@@ -346,7 +347,6 @@ public class MetricQueryResponse {
       return null;
     }
     ArrayList<MetricQueryResponse.Entry> result = new ArrayList<>();
-    ObjectMapper objMapper = new ObjectMapper();
     for (final JsonNode entryNode : this.data.result) {
       try {
         final JsonNode metricNode = entryNode.get("metric");
@@ -357,7 +357,9 @@ public class MetricQueryResponse {
           continue;
         }
         MetricQueryResponse.Entry entry = new MetricQueryResponse.Entry();
-        entry.labels = objMapper.convertValue(metricNode, HashMap.class);
+
+        entry.labels =
+            Util.OBJECT_MAPPER.convertValue(metricNode, Util.MAP_STRING_STRING_JSON_TYPE);
         entry.values = new ArrayList<>();
         if (valueNode != null) {
           entry.values.add(
