@@ -39,13 +39,23 @@
 #include "utils/tuplestore.h"
 
 /* YB includes */
+#include "libpq/pqformat.h"
 #include "pg_yb_utils.h"
+#include "port/pg_bswap.h"
 #include "replication/slot.h"
+#include "utils/timestamp.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "libpqwalreceiver",
 					.version = PG_VERSION
 );
+
+/* YB: a pull-mode command in flight. */
+typedef enum YbPullCmd
+{
+	YB_PULL_CMD_PEEK,
+	YB_PULL_CMD_CONFIRM
+} YbPullCmd;
 
 struct WalReceiverConn
 {
@@ -55,6 +65,34 @@ struct WalReceiverConn
 	bool		logical;
 	/* Buffer for currently read records */
 	char	   *recvBuf;
+
+	/*
+	 * YB: pull mode (yb_subscription_pull_mode), see yb_pull_receive.  Polls
+	 * and confirmations are in flight in pipeline mode, in send order.
+	 */
+	bool		yb_pull;
+	char	   *yb_pull_slot;	/* quoted literal */
+	YbPullCmd	yb_pull_inflight[4];
+	int			yb_pull_head;
+	int			yb_pull_ninflight;
+	bool		yb_pull_peek_inflight;
+	int			yb_pull_limit;	/* row limit of the last poll sent, 0 none */
+	PGresult   *yb_pull_arrived;	/* a poll received, not yet handed out */
+	PGresult   *yb_pull_res;	/* the poll whose rows are handed out */
+	int			yb_pull_row;	/* next row of yb_pull_res */
+	uint64		yb_pull_safe_time;	/* of yb_pull_res, 0 if none */
+	bool		yb_pull_gap;	/* returned 0 before the safe time */
+	bool		yb_pull_handed; /* rows handed out since the last safe time */
+	bool		yb_pull_idle;	/* the last poll had nothing new */
+	XLogRecPtr	yb_pull_seen_lsn;	/* last row of the polls taken */
+	XLogRecPtr	yb_pull_repeat_lsn; /* rows of yb_pull_res up to it are repeats */
+	int			yb_pull_unconfirmed_rows;	/* taken, past the confirmation */
+	XLogRecPtr	yb_pull_confirmed;	/* confirmed, or queued to be */
+	XLogRecPtr	yb_pull_confirmed_done; /* confirmed by the publisher */
+	bool		yb_pull_confirm_failed; /* retry after the next poll */
+	XLogRecPtr	yb_pull_pending_flush;	/* to confirm after the one in flight */
+	TimestampTz yb_pull_last_poll;
+	StringInfo	yb_pull_msg;	/* the message being handed out */
 };
 
 /* Prototypes for interface functions */
@@ -123,6 +161,12 @@ static WalReceiverFunctionsType PQWalReceiverFunctions = {
 
 /* Prototypes for private functions */
 static char *stringlist_to_identifierstr(List *strings);
+static void yb_pull_start(WalReceiverConn *conn,
+						  const WalRcvStreamOptions *options);
+static int	yb_pull_receive(WalReceiverConn *conn, char **buffer,
+							pgsocket *wait_fd);
+static void yb_pull_send(WalReceiverConn *conn, const char *buffer,
+						 int nbytes);
 
 /*
  * Module initialization function
@@ -209,8 +253,12 @@ libpqrcv_connect(const char *conninfo, bool replication, bool logical,
 
 	if (replication)
 	{
-		keys[++i] = "replication";
-		vals[i] = logical ? "database" : "true";
+		/* YB: pull mode polls over an ordinary connection, not a walsender. */
+		if (!(logical && yb_walrcv_connect_pull))
+		{
+			keys[++i] = "replication";
+			vals[i] = logical ? "database" : "true";
+		}
 
 		if (logical)
 		{
@@ -231,6 +279,15 @@ libpqrcv_connect(const char *conninfo, bool replication, bool logical,
 			opt = libpqrcv_get_option_from_conninfo(conninfo, "options");
 			options_val = psprintf("%s -c datestyle=ISO -c intervalstyle=postgres -c extra_float_digits=3",
 								   (opt == NULL) ? "" : opt);
+
+			/*
+			 * YB: the publisher refuses the SQL decoding functions while the
+			 * catalog version check is on.  A poll that never catches up must
+			 * fail as a silent walsender would.
+			 */
+			if (yb_walrcv_connect_pull)
+				options_val = psprintf("%s -c yb_disable_catalog_version_check=on -c statement_timeout=%d",
+									   options_val, wal_receiver_timeout);
 			keys[++i] = "options";
 			vals[i] = options_val;
 			if (opt != NULL)
@@ -304,6 +361,7 @@ libpqrcv_connect(const char *conninfo, bool replication, bool logical,
 	}
 
 	conn->logical = logical;
+	conn->yb_pull = logical && yb_walrcv_connect_pull;
 
 	return conn;
 
@@ -622,6 +680,12 @@ libpqrcv_startstreaming(WalReceiverConn *conn,
 	Assert(options->logical == conn->logical);
 	Assert(options->slotname || !options->logical);
 
+	if (conn->yb_pull)
+	{
+		yb_pull_start(conn, options);
+		return true;
+	}
+
 	initStringInfo(&cmd);
 
 	/* Build the command. */
@@ -712,6 +776,12 @@ static void
 libpqrcv_endstreaming(WalReceiverConn *conn, TimeLineID *next_tli)
 {
 	PGresult   *res;
+
+	if (conn->yb_pull)
+	{
+		*next_tli = 0;
+		return;
+	}
 
 	/*
 	 * Send copy-end message.  As in libpqsrv_exec, this could theoretically
@@ -832,6 +902,8 @@ libpqrcv_readtimelinehistoryfile(WalReceiverConn *conn,
 static void
 libpqrcv_disconnect(WalReceiverConn *conn)
 {
+	PQclear(conn->yb_pull_res);
+	PQclear(conn->yb_pull_arrived);
 	libpqsrv_disconnect(conn->streamConn);
 	PQfreemem(conn->recvBuf);
 	pfree(conn);
@@ -858,6 +930,9 @@ libpqrcv_receive(WalReceiverConn *conn, char **buffer,
 				 pgsocket *wait_fd)
 {
 	int			rawlen;
+
+	if (conn->yb_pull)
+		return yb_pull_receive(conn, buffer, wait_fd);
 
 	PQfreemem(conn->recvBuf);
 	conn->recvBuf = NULL;
@@ -945,6 +1020,12 @@ libpqrcv_receive(WalReceiverConn *conn, char **buffer,
 static void
 libpqrcv_send(WalReceiverConn *conn, const char *buffer, int nbytes)
 {
+	if (conn->yb_pull)
+	{
+		yb_pull_send(conn, buffer, nbytes);
+		return;
+	}
+
 	if (PQputCopyData(conn->streamConn, buffer, nbytes) <= 0 ||
 		PQflush(conn->streamConn))
 		ereport(ERROR,
@@ -1319,4 +1400,473 @@ stringlist_to_identifierstr(List *strings)
 	}
 
 	return res.data;
+}
+
+/*
+ * YB: pull mode (yb_subscription_pull_mode).
+ *
+ * Polls run peek_binary_changes, which leaves the slot where it was: a poll
+ * returns everything after the slot's confirmed position, so it repeats what
+ * was handed out but not yet confirmed.  Those rows are dropped here by LSN,
+ * which the virtual WAL assigns in the order it ships transactions.  That lets
+ * the next poll be sent as soon as the previous one's rows arrive, so the
+ * publisher decodes it while the apply worker applies them.  A confirmation is
+ * get_binary_changes up to the flush position; get is not used to poll since it
+ * confirms what it returns before the subscriber has committed it.
+ *
+ * The connection is in pipeline mode, each command followed by its own sync,
+ * and receive never blocks: a result is taken once it has arrived.
+ */
+
+#define YB_PULL_PEEK "yb_pull_peek"
+#define YB_PULL_CONFIRM "yb_pull_confirm"
+
+static uint64
+yb_pull_get_uint64(PGresult *res, int row, int col)
+{
+	uint64		v;
+
+	if (PQgetlength(res, row, col) != sizeof(v))
+		ereport(ERROR,
+				(errcode(ERRCODE_PROTOCOL_VIOLATION),
+				 errmsg("unexpected field length %d in a replication slot poll",
+						PQgetlength(res, row, col))));
+	memcpy(&v, PQgetvalue(res, row, col), sizeof(v));
+	return pg_ntoh64(v);
+}
+
+static void
+yb_pull_error(WalReceiverConn *conn, PGresult *res)
+{
+	char	   *err = pchomp(res ? PQresultErrorMessage(res) :
+							 PQerrorMessage(conn->streamConn));
+
+	PQclear(res);
+	ereport(ERROR,
+			(errcode(ERRCODE_CONNECTION_FAILURE),
+			 errmsg("could not poll replication slot %s on the publisher: %s",
+					conn->yb_pull_slot, err)));
+}
+
+/* Wait for a command sent before pipeline mode is entered. */
+static PGresult *
+yb_pull_finish(WalReceiverConn *conn, ExecStatusType expect)
+{
+	PGresult   *res = NULL;
+	PGresult   *next;
+
+	while ((next = libpqsrv_get_result(conn->streamConn,
+									   WAIT_EVENT_LIBPQWALRECEIVER_RECEIVE)) != NULL)
+	{
+		PQclear(res);
+		res = next;
+	}
+	if (PQresultStatus(res) != expect)
+		yb_pull_error(conn, res);
+	return res;
+}
+
+static PGresult *
+yb_pull_exec(WalReceiverConn *conn, const char *query, ExecStatusType expect)
+{
+	if (!PQsendQueryParams(conn->streamConn, query, 0, NULL, NULL, NULL, NULL,
+						   1 /* binary results */ ))
+		yb_pull_error(conn, NULL);
+	return yb_pull_finish(conn, expect);
+}
+
+static void
+yb_pull_send_cmd(WalReceiverConn *conn, YbPullCmd cmd, const char *param)
+{
+	const char *stmt = cmd == YB_PULL_CMD_PEEK ? YB_PULL_PEEK : YB_PULL_CONFIRM;
+
+	Assert(conn->yb_pull_ninflight < lengthof(conn->yb_pull_inflight));
+	if (!PQsendQueryPrepared(conn->streamConn, stmt, 1, &param, NULL, NULL,
+							 1 /* binary results */ ) ||
+		!PQpipelineSync(conn->streamConn))
+		yb_pull_error(conn, NULL);
+	conn->yb_pull_inflight[(conn->yb_pull_head + conn->yb_pull_ninflight) %
+						   lengthof(conn->yb_pull_inflight)] = cmd;
+	conn->yb_pull_ninflight++;
+	if (cmd == YB_PULL_CMD_PEEK)
+		conn->yb_pull_peek_inflight = true;
+}
+
+static void yb_pull_confirm(WalReceiverConn *conn, XLogRecPtr flush);
+
+/*
+ * Take the results that have arrived, without waiting.  Each command yields
+ * its result, a NULL, then its sync.
+ */
+static void
+yb_pull_collect(WalReceiverConn *conn)
+{
+	if (PQconsumeInput(conn->streamConn) == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_CONNECTION_FAILURE),
+				 errmsg("lost the connection to the publisher: %s",
+						pchomp(PQerrorMessage(conn->streamConn)))));
+
+	while (conn->yb_pull_ninflight > 0 && !PQisBusy(conn->streamConn))
+	{
+		YbPullCmd	cmd = conn->yb_pull_inflight[conn->yb_pull_head];
+		PGresult   *res;
+		const char *sqlstate;
+		MemoryContext oldcxt;
+
+		/*
+		 * A backend PGresult is freed with the memory context current when it
+		 * is fetched, and a peek result is kept across messages
+		 * (yb_pull_arrived, then yb_pull_res) until PQclear.
+		 */
+		oldcxt = MemoryContextSwitchTo(TopMemoryContext);
+		res = PQgetResult(conn->streamConn);
+		MemoryContextSwitchTo(oldcxt);
+
+		if (res == NULL)
+			continue;
+		switch (PQresultStatus(res))
+		{
+			case PGRES_TUPLES_OK:
+				if (cmd == YB_PULL_CMD_PEEK)
+				{
+					Assert(conn->yb_pull_arrived == NULL);
+					conn->yb_pull_arrived = res;
+				}
+				else
+				{
+					PQclear(res);
+					conn->yb_pull_confirmed_done = conn->yb_pull_confirmed;
+				}
+				break;
+			case PGRES_PIPELINE_SYNC:
+				PQclear(res);
+				conn->yb_pull_head = (conn->yb_pull_head + 1) %
+					lengthof(conn->yb_pull_inflight);
+				conn->yb_pull_ninflight--;
+				if (cmd == YB_PULL_CMD_PEEK)
+				{
+					conn->yb_pull_peek_inflight = false;
+					if (conn->yb_pull_pending_flush > conn->yb_pull_confirmed)
+						yb_pull_confirm(conn, conn->yb_pull_pending_flush);
+				}
+				else if (conn->yb_pull_confirm_failed)
+					conn->yb_pull_confirm_failed = false;
+				else if (conn->yb_pull_pending_flush > conn->yb_pull_confirmed)
+					yb_pull_confirm(conn, conn->yb_pull_pending_flush);
+				break;
+			case PGRES_FATAL_ERROR:
+
+				/*
+				 * The slot is held by a session that has not finished yet,
+				 * typically the poll a previous apply worker left in flight
+				 * when it exited.  Not an apply error: try again later, the
+				 * poll after the interval and the confirmation after it.
+				 */
+				sqlstate = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+				if (sqlstate && strcmp(sqlstate, "55006") == 0)
+				{
+					elog(DEBUG1, "replication slot %s is in use, will retry: %s",
+						 conn->yb_pull_slot, pchomp(PQresultErrorMessage(res)));
+					PQclear(res);
+					if (cmd == YB_PULL_CMD_PEEK)
+					{
+						conn->yb_pull_idle = true;
+						conn->yb_pull_last_poll = GetCurrentTimestamp();
+					}
+					else
+					{
+						conn->yb_pull_pending_flush =
+							Max(conn->yb_pull_pending_flush, conn->yb_pull_confirmed);
+						conn->yb_pull_confirmed = conn->yb_pull_confirmed_done;
+						conn->yb_pull_confirm_failed = true;
+					}
+					break;
+				}
+				yb_pull_error(conn, res);
+				break;
+			default:
+				yb_pull_error(conn, res);
+		}
+	}
+}
+
+/* Send the next poll if one is due and none is in flight or waiting. */
+static void
+yb_pull_maybe_poll(WalReceiverConn *conn)
+{
+	char		limit[32];
+	int			max = yb_subscription_pull_max_changes;
+
+	if (conn->yb_pull_peek_inflight || conn->yb_pull_arrived)
+		return;
+	if (conn->yb_pull_idle &&
+		!TimestampDifferenceExceeds(conn->yb_pull_last_poll,
+									GetCurrentTimestamp(),
+									yb_subscription_pull_interval_ms))
+		return;
+
+	/*
+	 * The rows handed out but not confirmed come back first: ask for that many
+	 * more, or a poll could hold nothing new.
+	 */
+	if (max > 0)
+	{
+		conn->yb_pull_limit = max + conn->yb_pull_unconfirmed_rows;
+		snprintf(limit, sizeof(limit), "%d", conn->yb_pull_limit);
+	}
+	else
+		conn->yb_pull_limit = 0;
+	yb_pull_send_cmd(conn, YB_PULL_CMD_PEEK, max > 0 ? limit : NULL);
+	conn->yb_pull_last_poll = GetCurrentTimestamp();
+}
+
+/* Make the poll that has arrived the one being handed out. */
+static void
+yb_pull_take_arrived(WalReceiverConn *conn)
+{
+	PGresult   *res = conn->yb_pull_arrived;
+	int			n = PQntuples(res);
+	int			data_rows = 0;
+	int			row;
+
+	conn->yb_pull_arrived = NULL;
+	conn->yb_pull_res = res;
+	conn->yb_pull_row = 0;
+	conn->yb_pull_gap = false;
+	conn->yb_pull_safe_time = 0;
+	conn->yb_pull_idle = true;
+	conn->yb_pull_repeat_lsn = conn->yb_pull_seen_lsn;
+	for (row = 0; row < n; row++)
+	{
+		if (PQgetisnull(res, row, 1))
+			conn->yb_pull_safe_time = yb_pull_get_uint64(res, row, 2);
+		else
+		{
+			XLogRecPtr	lsn = yb_pull_get_uint64(res, row, 0);
+
+			data_rows++;
+			if (lsn > conn->yb_pull_seen_lsn)
+			{
+				conn->yb_pull_seen_lsn = lsn;
+				conn->yb_pull_unconfirmed_rows++;
+				conn->yb_pull_idle = false;
+			}
+		}
+	}
+
+	/*
+	 * Every commit at or before the hybrid time read ahead of the peek is in
+	 * the result, unless the row limit cut the peek short.
+	 */
+	if (conn->yb_pull_limit > 0 && data_rows >= conn->yb_pull_limit)
+		conn->yb_pull_safe_time = 0;
+}
+
+static void
+yb_pull_start(WalReceiverConn *conn, const WalRcvStreamOptions *options)
+{
+	MemoryContext oldcxt = MemoryContextSwitchTo(TopMemoryContext);
+	char	   *lit;
+	char	   *pubnames;
+	StringInfoData opts;
+	char	   *query;
+	PGresult   *res;
+
+	lit = PQescapeLiteral(conn->streamConn, options->slotname,
+						  strlen(options->slotname));
+	pubnames = stringlist_to_identifierstr(options->proto.logical.publication_names);
+	if (!lit || !pubnames)
+		yb_pull_error(conn, NULL);
+	conn->yb_pull_slot = pstrdup(lit);
+	PQfreemem(lit);
+	lit = PQescapeLiteral(conn->streamConn, pubnames, strlen(pubnames));
+	if (!lit)
+		yb_pull_error(conn, NULL);
+
+	initStringInfo(&opts);
+	appendStringInfo(&opts, "'proto_version', '%u', 'publication_names', %s",
+					 options->proto.logical.proto_version, lit);
+	PQfreemem(lit);
+	pfree(pubnames);
+	if (options->proto.logical.streaming_str)
+		appendStringInfo(&opts, ", 'streaming', '%s'",
+						 options->proto.logical.streaming_str);
+	if (options->proto.logical.twophase)
+		appendStringInfoString(&opts, ", 'two_phase', 'on'");
+	if (options->proto.logical.binary)
+		appendStringInfoString(&opts, ", 'binary', 'true'");
+	conn->yb_pull_msg = makeStringInfo();
+	MemoryContextSwitchTo(oldcxt);
+
+	/*
+	 * The peek's row limit depends on the hybrid time, so that it is read
+	 * before the peek starts; it comes back as the last row, with a null xid.
+	 */
+	query = psprintf("WITH t AS MATERIALIZED "
+					 "(SELECT pg_catalog.yb_get_current_hybrid_time_lsn() AS ht) "
+					 "SELECT c.lsn, c.xid, c.data FROM t, "
+					 "pg_catalog.pg_logical_slot_peek_binary_changes(%s, NULL, "
+					 "$1::int4 + 0 * (t.ht %% 2)::int4, %s) c "
+					 "UNION ALL SELECT NULL, NULL, pg_catalog.int8send(t.ht) FROM t",
+					 conn->yb_pull_slot, opts.data);
+	if (!PQsendPrepare(conn->streamConn, YB_PULL_PEEK, query, 0, NULL))
+		yb_pull_error(conn, NULL);
+	PQclear(yb_pull_finish(conn, PGRES_COMMAND_OK));
+	pfree(query);
+
+	query = psprintf("SELECT count(*) FROM "
+					 "pg_catalog.pg_logical_slot_get_binary_changes(%s, $1::pg_lsn, NULL, %s)",
+					 conn->yb_pull_slot, opts.data);
+	if (!PQsendPrepare(conn->streamConn, YB_PULL_CONFIRM, query, 0, NULL))
+		yb_pull_error(conn, NULL);
+	PQclear(yb_pull_finish(conn, PGRES_COMMAND_OK));
+	pfree(query);
+	pfree(opts.data);
+
+	/*
+	 * Confirming a position at or before the slot's own would move it back,
+	 * so start from what the slot has.
+	 */
+	query = psprintf("SELECT confirmed_flush_lsn FROM pg_catalog.pg_replication_slots "
+					 "WHERE slot_name = %s", conn->yb_pull_slot);
+	res = yb_pull_exec(conn, query, PGRES_TUPLES_OK);
+	pfree(query);
+	if (PQntuples(res) != 1)
+	{
+		PQclear(res);
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_OBJECT),
+				 errmsg("replication slot %s does not exist on the publisher",
+						conn->yb_pull_slot)));
+	}
+	conn->yb_pull_confirmed = PQgetisnull(res, 0, 0) ? InvalidXLogRecPtr :
+		yb_pull_get_uint64(res, 0, 0);
+	conn->yb_pull_confirmed_done = conn->yb_pull_confirmed;
+	PQclear(res);
+
+	if (!PQenterPipelineMode(conn->streamConn))
+		yb_pull_error(conn, NULL);
+	conn->yb_pull_idle = false;
+}
+
+static int
+yb_pull_receive(WalReceiverConn *conn, char **buffer, pgsocket *wait_fd)
+{
+	StringInfo	msg = conn->yb_pull_msg;
+	PGresult   *res;
+
+	*wait_fd = PQsocket(conn->streamConn);
+
+	for (;;)
+	{
+		if (conn->yb_pull_res == NULL)
+		{
+			yb_pull_collect(conn);
+			if (conn->yb_pull_arrived == NULL)
+			{
+				yb_pull_maybe_poll(conn);
+				return 0;
+			}
+			yb_pull_take_arrived(conn);
+			/* Overlap: the publisher decodes the next poll during apply. */
+			yb_pull_maybe_poll(conn);
+		}
+
+		res = conn->yb_pull_res;
+		while (conn->yb_pull_row < PQntuples(res))
+		{
+			int			row = conn->yb_pull_row++;
+			XLogRecPtr	lsn;
+
+			if (PQgetisnull(res, row, 1))
+				continue;
+			/*
+			 * Rows of one transaction can share an LSN, so compare with the
+			 * earlier polls only: a poll holds whole transactions.
+			 */
+			lsn = yb_pull_get_uint64(res, row, 0);
+			if (lsn <= conn->yb_pull_repeat_lsn)
+				continue;
+
+			conn->yb_pull_handed = true;
+			resetStringInfo(msg);
+			pq_sendbyte(msg, 'w');
+			pq_sendint64(msg, lsn);
+			pq_sendint64(msg, lsn);
+			pq_sendint64(msg, GetCurrentTimestamp());
+			appendBinaryStringInfo(msg, PQgetvalue(res, row, 2),
+								   PQgetlength(res, row, 2));
+			*buffer = msg->data;
+			return msg->len;
+		}
+
+		/*
+		 * The safe time, as a keepalive that asks for no reply and reports no
+		 * position of its own.  The apply worker takes a keepalive's time only
+		 * between batches and closes a batch when nothing more is available, so
+		 * report that once first.
+		 */
+		if (conn->yb_pull_safe_time != 0)
+		{
+			if (conn->yb_pull_handed && !conn->yb_pull_gap)
+			{
+				conn->yb_pull_gap = true;
+				SetLatch(MyLatch);
+				return 0;
+			}
+			resetStringInfo(msg);
+			pq_sendbyte(msg, 'k');
+			pq_sendint64(msg, InvalidXLogRecPtr);
+			pq_sendint64(msg, (int64) conn->yb_pull_safe_time);
+			pq_sendbyte(msg, 0);
+			conn->yb_pull_safe_time = 0;
+			conn->yb_pull_handed = false;
+			*buffer = msg->data;
+			return msg->len;
+		}
+
+		PQclear(res);
+		conn->yb_pull_res = NULL;
+	}
+}
+
+static void
+yb_pull_confirm(WalReceiverConn *conn, XLogRecPtr flush)
+{
+	char		lsn[32];
+
+	snprintf(lsn, sizeof(lsn), "%X/%X", LSN_FORMAT_ARGS(flush));
+	yb_pull_send_cmd(conn, YB_PULL_CMD_CONFIRM, lsn);
+	conn->yb_pull_confirmed = flush;
+	if (flush >= conn->yb_pull_seen_lsn)
+		conn->yb_pull_unconfirmed_rows = 0;
+}
+
+/*
+ * Only a standby status update has a pull-mode equivalent: confirming its
+ * flush position.  One confirmation is in flight at a time; a position that
+ * arrives meanwhile is sent when it completes.
+ */
+static void
+yb_pull_send(WalReceiverConn *conn, const char *buffer, int nbytes)
+{
+	XLogRecPtr	flush;
+	int			i;
+
+	if (nbytes < 1 + 2 * sizeof(int64) || buffer[0] != 'r')
+		return;
+	memcpy(&flush, buffer + 1 + sizeof(int64), sizeof(flush));
+	flush = pg_ntoh64(flush);
+	if (flush <= conn->yb_pull_confirmed)
+		return;
+	for (i = 0; i < conn->yb_pull_ninflight; i++)
+		if (conn->yb_pull_inflight[(conn->yb_pull_head + i) %
+								   lengthof(conn->yb_pull_inflight)] ==
+			YB_PULL_CMD_CONFIRM)
+		{
+			conn->yb_pull_pending_flush = Max(conn->yb_pull_pending_flush, flush);
+			return;
+		}
+	yb_pull_confirm(conn, flush);
 }

@@ -6674,6 +6674,9 @@ run_apply_worker(void)
 	char	   *err;
 	bool		must_use_password;
 
+	/* YB declarations */
+	bool		yb_pull = false;
+
 	if (IsYugaByteEnabled())
 		yb_acquire_subscription_lock();
 
@@ -6727,9 +6730,13 @@ run_apply_worker(void)
 	must_use_password = MySubscription->passwordrequired &&
 		!MySubscription->ownersuperuser;
 
+	/* YB: the table sync workers keep streaming; they are short-lived. */
+	yb_pull = IsYugaByteEnabled() && yb_subscription_pull_mode;
+	yb_walrcv_connect_pull = yb_pull;
 	LogRepWorkerWalRcvConn = walrcv_connect(MySubscriptionConninfo, true,
 											true, must_use_password,
 											MySubscription->name, &err);
+	yb_walrcv_connect_pull = false;
 
 	if (LogRepWorkerWalRcvConn == NULL)
 		ereport(ERROR,
@@ -6740,11 +6747,24 @@ run_apply_worker(void)
 	/*
 	 * We don't really use the output identify_system for anything but it does
 	 * some initializations on the upstream so let's still call it.
+	 *
+	 * YB: a pull-mode connection is not a replication connection.
 	 */
-	(void) walrcv_identify_system(LogRepWorkerWalRcvConn, &startpointTLI, NULL);
+	if (!yb_pull)
+		(void) walrcv_identify_system(LogRepWorkerWalRcvConn, &startpointTLI,
+									  NULL);
 
 	/* YB: detect whether the publisher is YB or PG. */
 	yb_detect_publisher_type();
+
+	/*
+	 * YB: the safe-time row, which advances apply progress while nothing is
+	 * replicated, exists only on a YugabyteDB publisher.
+	 */
+	if (yb_pull && !yb_publisher_is_yb)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("yb_subscription_pull_mode needs a YugabyteDB publisher")));
 
 	/*
 	 * If retain_dead_tuples is enabled, verify that the publisher is
