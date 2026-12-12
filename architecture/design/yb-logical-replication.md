@@ -525,7 +525,7 @@ a parallel copy by key range, and phase 2, a table that already has rows, are de
 | Feedback never confirms past a local commit | `worker.c:send_feedback`, `store_flush_position`; pull `get` up to flush | TAP 232, 230 | Partial: none during a sync |
 | Tablesync hand-off loses and duplicates nothing | `tablesync.c:LogicalRepSyncTableStart` (S), `worker.c:should_apply_changes_for_rel`, `yb_set_last_commit_ht`, progress-row seed | TAP 205, 206; Java `TestPgSubscriptionLifecycle.testTableSyncWithCopyData` | Partial: 207 fails (limitation 1); no restart in SYNCWAIT or CATCHUP |
 | Progress advances on an idle YB publisher; a keepalive never runs ahead of a later record | `cdcsdk_virtual_wal.cc` (`poll_round_complete`), `yb_virtual_wal_client.c:YBCGetVirtualWalSafeTime`, `walsender.c:WalSndKeepaliveIfNecessary` | C++ `TestGetConsistentChangesIncludesSafeTime`, `…PollRoundCompleteSignal`; Java `TestPgReplicationSlot.testKeepaliveSafeTimeViaPgRecvLogical`, `TestPgSubscription.testApplyProgressHybridTimeIsReported`; TAP 240 | Full (N/A for PG) |
-| Batching keeps upstream apply semantics except the listed divergences | see the semantics doc | TAP 231–239, 255 | Full; 234's TODOs pin the divergences, 255's the extra restarts of limitation 6 |
+| Batching keeps upstream apply semantics except the listed divergences | see the semantics doc | TAP 231–239, 255 (a publication follow commits its batch) | Full; 234's TODOs pin the divergences |
 | A replayed DDL commits with its rows and progress, isn't rerun, and is ordered against table sync | `yb_apply_ddl.c:YbExecuteReplicatedDdl`, `tablesync.c:YbSyncTablesBeforeDdl`, `YbEndCatchupBeforeDdl` | TAP 250, 251, 253 (PG only), 254 | Full on one node; no multi-node test |
 | A failed copy is removed before retry; a non-empty target is refused | `tablesync.c:YbRemovePartialCopy`, `yb_logicalrep_check_table_is_empty` | TAP 220, 221; Java `testTableSyncRetriesAfterCopyFailure` | Full |
 
@@ -564,22 +564,11 @@ Nothing tests:
    another node removes tables. Its fix is not in this series.
    `TestPgSubscriptionLifecycleMultiNode.testCrossNodeRefreshRemovingTables` runs only in release
    builds until it lands.
-6. **A replayed publication change inside an open batch restarts with the batch.**
-   - `apply_handle_commit` exits through `YbRestartAfterCommit` after
-     `apply_handle_commit_internal`, which may have kept the batch open.
-   - The open batch then rolls back with its progress row, so nothing is lost. But the
-     transaction is retried with the batch cap at 1, 2, 4, …, until it is the last transaction
-     of its batch: about log2 of its position in extra restarts, with no livelock.
-   - TAP 255 reproduces it against a YB publisher as a TODO: 3 restarts where 1 is expected, no
-     row lost or duplicated. It raises `yb_subscription_apply_batch_max_delay_ms`, so whether the
-     default delay hits it is untested.
-   - Candidate fixes: have `yb_batch_add_xact` refuse to extend a batch while a follow is
-     pending, or close the batch before the exit.
-7. **A replayed DDL doesn't flush buffered writes before it runs [inferred].** A replicated
+6. **A replayed DDL doesn't flush buffered writes before it runs [inferred].** A replicated
    TRUNCATE does. Untested.
-8. **No conflict reports** for `insert_exists` or `update_exists` (#34102).
-9. **REFRESH that removes a syncing table** fails on every node while no apply worker runs.
-10. **Fast copy phases 1b and 2** are design only.
+7. **No conflict reports** for `insert_exists` or `update_exists` (#34102).
+8. **REFRESH that removes a syncing table** fails on every node while no apply worker runs.
+9. **Fast copy phases 1b and 2** are design only.
 
 ## Configuration
 

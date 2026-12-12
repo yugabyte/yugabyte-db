@@ -5,10 +5,10 @@
 # Following it makes the apply worker restart once the transaction commits,
 # since a YugabyteDB walsender reads its publication's tables only when it
 # starts streaming.  The restart comes after the remote commit, which a batch
-# may leave open for the next remote transaction; exiting then rolls back the
-# whole batch, the DDL with it, and the worker applies it again from the batch's
-# start.  Nothing is lost, because the progress row rolls back too, but the
-# follow is retried until it is the last transaction of its batch.
+# may leave open for the next remote transaction, so the worker commits the
+# batch before it exits.  Exiting with it open would roll back the whole batch,
+# the DDL with it, and replay it until the DDL is the last transaction of its
+# batch.
 use strict;
 use warnings;
 use PostgreSQL::Test::Cluster;
@@ -174,13 +174,7 @@ my @sizes = ($log =~ /YB_PG_SUB: batch of (\d+) remote transactions/g);
 note("publication-follow restarts: $restarts; apply worker starts: $starts");
 note('batch sizes: ' . join(',', @sizes));
 
-cmp_ok($restarts, '>=', 1, 'the worker restarts to follow the publication');
-TODO:
-{
-	local $TODO =
-	  'a batch left open over a publication follow is rolled back by the restart';
-	is($restarts, 1, 'the follow restarts the worker once');
-}
+is($restarts, 1, 'the follow restarts the worker once');
 
 $node_subscriber->append_conf('postgresql.conf', "log_min_messages = $log_level");
 sub_query("DROP SUBSCRIPTION $sub");
