@@ -17,13 +17,16 @@ Implemented:
 - One apply worker per subscription across the cluster, with takeover by another node.
 - Durable apply progress and exactly-once apply across restarts and takeover.
 - Hybrid-time positions for a YugabyteDB publisher, including progress while it is idle.
+- `HYBRID_TIME` LSN slots on a YugabyteDB publisher, so progress survives a slot change.
 - Apply batching, pull mode, DDL replication and fast tablesync copy phase 1a.
 
 Enable with `yb_enable_pg_subscription` on the subscriber. Set it as the gflag
 `ysql_yb_enable_pg_subscription`, not only through `ysql_pg_conf_csv`: the master reads the
 gflag to create the progress table, and without the table the subscriber falls back to
 at-least-once ([Durable progress](#durable-progress-and-exactly-once)). Against a YugabyteDB
-publisher, exactly-once also needs `ysql_yb_use_commit_time_ht_in_replication` on the publisher.
+publisher, exactly-once also needs `ysql_yb_use_commit_time_ht_in_replication` on the publisher,
+and `HYBRID_TIME` slots need `ysql_yb_allow_replication_slot_lsn_types` there
+([Slot LSN type](#slot-lsn-type)).
 
 | Layer | What it adds | Design doc |
 |---|---|---|
@@ -38,6 +41,11 @@ publisher, exactly-once also needs `ysql_yb_use_commit_time_ht_in_replication` o
 | 9 | Apply batching | [apply-batching](yb-logical-replication-apply-batching.md), [semantics](yb-logical-replication-apply-batching-semantics.md) |
 | 10 | Pull mode | [pull-mode](yb-logical-replication-pull-mode.md) |
 | 11 | DDL replication | [ddl](yb-logical-replication-ddl.md), [multi-database](yb-logical-replication-ddl-multi-database.md) |
+
+Two changes sit on top of layer 11 and are not in a layer yet:
+- `HYBRID_TIME` slots ([Slot LSN type](#slot-lsn-type)).
+- A replayed publication change commits its open batch before the worker restarts (DDL
+  replication in [Feature layers](#feature-layers)).
 
 ## What upstream assumes that YugabyteDB breaks
 
@@ -131,9 +139,9 @@ both slot types carry. What depends on it is where a slot can resume
 
 For a YB publisher, the position passed to the tablesync state machine
 (`ProcessSyncingRelations`) is `yb_last_commit_ht`. For a PG publisher it is `last_received`,
-as upstream. The worker learns which publisher type it has from `SELECT version()` right after
-connecting (`yb_detect_publisher_type`). It refuses to start if it can't read the version: a YB
-publisher mistaken for PG fails silently.
+as upstream. Right after connecting, the worker reads the publisher's `version()` and whether it
+allows LSN types, in one query (`YbQueryPublisher`). It refuses to start if it can't read the
+version: a YB publisher mistaken for PG fails silently.
 
 `yb_last_commit_ht` moves only on COMMIT and on keepalives, never on a data message's
 `send_time`. The walsender puts the VWAL safe time in `send_time`, and that can be ahead of the
@@ -335,8 +343,8 @@ sequenceDiagram
   participant D as DocDB
   participant P as publisher
   W->>D: read progress row
-  W->>W: origin := end_lsn
-  W->>P: START_REPLICATION from origin
+  W->>W: origin := end_lsn (HYBRID_TIME slot or PG publisher)
+  W->>P: START_REPLICATION from origin (SEQUENCE: the slot's confirmed position)
   P-->>P: filter transactions at or before the start point
   P->>W: BEGIN of a transaction still resent
   W->>W: yb_xact_already_applied?
@@ -409,8 +417,9 @@ but not committed, so the publisher never discards something the subscriber coul
 Nor is the transaction being received: on a `HYBRID_TIME` slot every record of it carries its
 commit LSN, and the VWAL counts a transaction confirmed once its commit LSN is (TAP 257). During a
 long drain the worker also confirms between transactions every `wal_receiver_status_interval`,
-so the walsender doesn't time out (TAP 230). There is no hybrid-time field in feedback: hybrid
-time progress exists only on the subscriber.
+so the walsender doesn't time out (TAP 230). It sends nothing while it waits for a table's
+catch-up, which a long sync can make time out (limitation 3). There is no hybrid-time field in
+feedback: hybrid time progress exists only on the subscriber.
 
 ### VWAL safe time on a YB publisher
 
@@ -547,6 +556,11 @@ together. Three rules keep replayed DDL and table sync apart:
 - a DDL runs only when no table that has started its copy is short of READY;
 - catch-up never crosses a DDL.
 
+A replayed `ALTER PUBLICATION` that adds tables makes the apply worker exit after the commit,
+since a YB walsender reads its publication's tables only when it starts. The worker commits any
+batch it kept open first; exiting with it open replayed the batch until the DDL ended one
+(TAP 255).
+
 **DDL across databases and global objects**
 ([ddl-multi-database](yb-logical-replication-ddl-multi-database.md)). Design only. Covers which
 worker runs each database's DDL and in what order, and how roles and other cluster-wide objects
@@ -633,6 +647,12 @@ Nothing tests:
       expected.
     - TAP 020 expects a publisher error message that exists only in the test.
     - Upstream ports 003, 013, 027, 031, 037 and 038 fail some subtests.
+    - TAP 234's TODO 28 passes, while its siblings 20–27 still fail; the TODO is stale or the
+      case no longer pins a divergence. Not looked into.
+    - Java `TestPgSubscriptionCatalogRefresh` and `…IndexBuild` never start a cluster: they turn
+      off `ysql_yb_ddl_transaction_block_enabled`, and a dependent flag check aborts the master.
+    - Java `TestPgSubscriptionLifecycleMultiNode.testApplyWorkerFailsOverAfterNodeKill` passes
+      its failover check, then the cluster restart hits a tserver shutdown crash.
 
 ## Configuration
 
