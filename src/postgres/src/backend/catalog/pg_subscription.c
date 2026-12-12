@@ -39,6 +39,7 @@
 
 /* YB includes */
 #include "pg_yb_utils.h"
+#include "replication/yb_apply_ddl.h"
 
 static List *textarray_to_stringlist(ArrayType *textarray);
 
@@ -563,6 +564,18 @@ RemoveSubscriptionRel(Oid subid, Oid relid)
 		Form_pg_subscription_rel subrel;
 
 		subrel = (Form_pg_subscription_rel) GETSTRUCT(tup);
+
+		/* YB: a replicated DROP TABLE takes the unfinished sync with it. */
+		if (IsYugaByteEnabled() && !OidIsValid(subid) &&
+			subrel->srsubstate != SUBREL_STATE_READY &&
+			YbReplicatedDdlDropsSync(subrel->srsubid, relid,
+									 subrel->srsubstate))
+		{
+			YB_BEGIN_NON_DDL_SYS_TABLE_WRITE();
+			CatalogTupleDelete(rel, tup);
+			YB_END_NON_DDL_SYS_TABLE_WRITE();
+			continue;
+		}
 
 		/*
 		 * We don't allow to drop the relation mapping when the table

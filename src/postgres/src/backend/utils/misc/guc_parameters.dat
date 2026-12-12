@@ -5151,6 +5151,14 @@
   boot_val => 'true',
 },
 
+{ name => 'yb_publish_ddl_queue', type => 'bool', context => 'PGC_POSTMASTER', group => 'REPLICATION_SENDING',
+  short_desc => 'Make yb_xcluster_ddl_replication.ddl_queue eligible for replication slots and FOR ALL TABLES publications.',
+  long_desc => 'Set through the ysql_yb_publish_ddl_queue flag, on masters and tservers alike.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_publish_ddl_queue',
+  boot_val => 'false',
+},
+
 { name => 'yb_pushdown_is_not_null', type => 'bool', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
   short_desc => 'DEPRECATED: no-op.',
   flags => 'GUC_NOT_IN_SAMPLE | GUC_EXPLAIN',
@@ -5417,6 +5425,14 @@
   long_desc => 'Needs a YugabyteDB publisher with ysql_yb_enable_replication_slot_query_api. Read when the worker starts. Table synchronization workers still stream.',
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'yb_subscription_pull_mode',
+  boot_val => 'false',
+},
+
+{ name => 'yb_subscription_replicate_ddl', type => 'bool', context => 'PGC_SUSET', group => 'REPLICATION_SUBSCRIBERS',
+  short_desc => 'Replay DDL that the publisher queued in yb_xcluster_ddl_replication.ddl_queue.',
+  long_desc => 'The apply worker runs each queued statement inside the transaction that replicates it, with the rights of the subscription owner. Set it for the database or in the configuration file, so that the workers and the session that creates the subscription agree.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_subscription_replicate_ddl',
   boot_val => 'false',
 },
 

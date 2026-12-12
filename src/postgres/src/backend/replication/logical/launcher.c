@@ -524,6 +524,8 @@ retry:
 	TIMESTAMP_NOBEGIN(worker->reply_time);
 	worker->last_seqsync_start_time = 0;
 	worker->yb_owns_subscription = false;
+	worker->yb_copy_snapshot_lsn = InvalidXLogRecPtr;
+	worker->yb_copy_released = false;
 
 	/* Before releasing lock, remember generation for future identification. */
 	generation = worker->generation;

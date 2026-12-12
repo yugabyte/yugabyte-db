@@ -133,6 +133,7 @@
 #include "pg_yb_utils.h"
 #include "replication/yb_apply_progress.h"
 #include "tcop/tcopprot.h"
+#include "utils/memutils.h"
 #include "utils/relcache.h"
 #include "utils/uuid.h"
 #include "yb/yql/pggate/ybc_pggate.h"
@@ -146,6 +147,22 @@ static void YbExitIfNoApplyWorker(void);
 pg_noreturn static void YbExitNoApplyWorker(void);
 static const char *yb_universe_uuid_hex(void);
 static void YbRemovePartialCopy(void);
+static void yb_wait_for_apply_before_copy(XLogRecPtr snapshot_lsn);
+static void yb_prune_copies_in_flight(bool *started_tx);
+static void yb_stop_waiting_copies(XLogRecPtr pos);
+static void yb_advance_sync_origin(ReplOriginId originid, XLogRecPtr startpos);
+
+/*
+ * YB: Tables whose copy this apply worker let start and that are not READY
+ * yet.  A replicated DDL waits for them; see YbSyncTablesBeforeDdl().
+ */
+static List *yb_copies_in_flight = NIL;
+
+/* YB: the apply worker is waiting for those tables at a replicated DDL. */
+static bool yb_waiting_at_ddl = false;
+
+/* YB: the transaction whose replicated DDL last found none of them. */
+static XLogRecPtr yb_ddl_synced_pos = InvalidXLogRecPtr;
 
 /*
  * Wait until the relation sync state is set in the catalog to the expected
@@ -417,6 +434,10 @@ ProcessSyncingTablesForApply(XLogRecPtr current_lsn)
 	/* We need up-to-date sync state info for subscription tables here. */
 	FetchRelationStates(NULL, NULL, &started_tx);
 
+	/* YB: a replicated DDL must not wait for a table that is done. */
+	if (yb_copies_in_flight != NIL)
+		yb_prune_copies_in_flight(&started_tx);
+
 	/*
 	 * Prepare a hash table for tracking last start times of workers, to avoid
 	 * immediate restarts.  We don't need it if there are no tables that need
@@ -525,6 +546,10 @@ ProcessSyncingTablesForApply(XLogRecPtr current_lsn)
 				UpdateSubscriptionRelState(MyLogicalRepWorker->subid,
 										   rstate->relid, rstate->state,
 										   rstate->lsn, true);
+
+				/* YB: a DDL in the next transaction need not wait for it. */
+				yb_copies_in_flight = list_delete_oid(yb_copies_in_flight,
+													  rstate->relid);
 			}
 			else
 			{
@@ -538,6 +563,9 @@ ProcessSyncingTablesForApply(XLogRecPtr current_lsn)
 		else
 		{
 			LogicalRepWorker *syncworker;
+
+			/* YB declarations */
+			bool		yb_let_copy_start = false;
 
 			/*
 			 * Look for a sync worker for this relation.
@@ -564,7 +592,31 @@ ProcessSyncingTablesForApply(XLogRecPtr current_lsn)
 					syncworker->relstate_lsn =
 						Max(syncworker->relstate_lsn, current_lsn);
 				}
+
+				/*
+				 * YB: every replicated DDL up to the copy's snapshot has run
+				 * here, so the copy may start; see
+				 * yb_wait_for_apply_before_copy().
+				 */
+				if (!XLogRecPtrIsInvalid(syncworker->yb_copy_snapshot_lsn) &&
+					!syncworker->yb_copy_released && !yb_waiting_at_ddl &&
+					syncworker->yb_copy_snapshot_lsn <= current_lsn)
+				{
+					syncworker->yb_copy_released = true;
+					yb_let_copy_start = true;
+				}
 				SpinLockRelease(&syncworker->relmutex);
+
+				if (yb_let_copy_start)
+				{
+					MemoryContext yb_oldctx = MemoryContextSwitchTo(CacheMemoryContext);
+
+					yb_copies_in_flight = list_append_unique_oid(yb_copies_in_flight,
+																 rstate->relid);
+					MemoryContextSwitchTo(yb_oldctx);
+					if (syncworker->proc)
+						logicalrep_worker_wakeup_ptr(syncworker);
+				}
 
 				/* If we told worker to catch up, wait for it. */
 				if (rstate->state == SUBREL_STATE_SYNCWAIT)
@@ -623,6 +675,14 @@ ProcessSyncingTablesForApply(XLogRecPtr current_lsn)
 
 				/* Now safe to release the LWLock */
 				LWLockRelease(LogicalRepWorkerLock);
+
+				/*
+				 * YB: at a replicated DDL, start no copy; it would only wait
+				 * for this worker.
+				 */
+				if (yb_waiting_at_ddl &&
+					!list_member_oid(yb_copies_in_flight, rstate->relid))
+					continue;
 
 				hentry = hash_search(last_start_times, &rstate->relid,
 									 HASH_ENTER, &found);
@@ -1593,11 +1653,35 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 	 *
 	 * The purpose of doing these before the copy is to avoid doing the copy
 	 * again due to any error in advancing or setting up origin tracking.
+	 *
+	 * YB: the advance is committed before the copy, not with it.  The tserver
+	 * holds an object lock until commit even after it is released, so
+	 * advancing in the copy transaction would hold pg_replication_origin for
+	 * the whole copy: no other table could create its origin and the apply
+	 * worker could not drop one at READY.  A failed copy leaves the origin,
+	 * which the DATASYNC retry above drops.
+	 *
+	 * Under yb_subscription_replicate_ddl, wait for the apply worker first,
+	 * without holding the table: a DDL it replays meanwhile may alter or drop
+	 * it.
 	 */
-	LockRelationOid(ReplicationOriginRelationId, RowExclusiveLock);
-	replorigin_advance(originid, *origin_startpos, InvalidXLogRecPtr,
-					   true /* go backward */ , true /* WAL log */ );
-	UnlockRelationOid(ReplicationOriginRelationId, RowExclusiveLock);
+	if (IsYugaByteEnabled())
+	{
+		table_close(rel, NoLock);
+		CommitTransactionCommand();
+		if (yb_subscription_replicate_ddl)
+			yb_wait_for_apply_before_copy(*origin_startpos);
+		yb_advance_sync_origin(originid, *origin_startpos);
+		StartTransactionCommand();
+		rel = table_open(MyLogicalRepWorker->relid, RowExclusiveLock);
+	}
+	else
+	{
+		LockRelationOid(ReplicationOriginRelationId, RowExclusiveLock);
+		replorigin_advance(originid, *origin_startpos, InvalidXLogRecPtr,
+						   true /* go backward */ , true /* WAL log */ );
+		UnlockRelationOid(ReplicationOriginRelationId, RowExclusiveLock);
+	}
 
 	replorigin_session_setup(originid, 0);
 	replorigin_xact_state.origin = originid;
@@ -2122,4 +2206,287 @@ YbRemovePartialCopy(void)
 	ereport(LOG,
 			(errmsg("logical replication table synchronization worker for subscription \"%s\" removed the rows of an unfinished initial copy from table \"%s\"",
 					MySubscription->name, relname)));
+}
+
+/*
+ * YB: Advance the tablesync origin to the copy's start position, in a
+ * transaction of its own.
+ */
+static void
+yb_advance_sync_origin(ReplOriginId originid, XLogRecPtr startpos)
+{
+	StartTransactionCommand();
+	LockRelationOid(ReplicationOriginRelationId, RowExclusiveLock);
+	replorigin_advance(originid, startpos, InvalidXLogRecPtr,
+					   true /* go backward */ , true /* WAL log */ );
+	UnlockRelationOid(ReplicationOriginRelationId, RowExclusiveLock);
+	CommitTransactionCommand();
+}
+
+/*
+ * YB: Hold the copy until the apply worker has passed its snapshot.  Every
+ * replicated DDL the snapshot contains has run here by then, so the table has
+ * the shape of the rows about to be copied.  The apply worker lets the copy
+ * start from ProcessSyncingTablesForApply(), or stops this worker when it
+ * reaches a DDL the snapshot does not contain.
+ */
+static void
+yb_wait_for_apply_before_copy(XLogRecPtr snapshot_lsn)
+{
+	SpinLockAcquire(&MyLogicalRepWorker->relmutex);
+	MyLogicalRepWorker->yb_copy_snapshot_lsn = snapshot_lsn;
+	SpinLockRelease(&MyLogicalRepWorker->relmutex);
+
+	for (;;)
+	{
+		LogicalRepWorker *worker;
+		bool		released;
+
+		CHECK_FOR_INTERRUPTS();
+
+		SpinLockAcquire(&MyLogicalRepWorker->relmutex);
+		released = MyLogicalRepWorker->yb_copy_released;
+		SpinLockRelease(&MyLogicalRepWorker->relmutex);
+		if (released)
+			return;
+
+		LWLockAcquire(LogicalRepWorkerLock, LW_SHARED);
+		worker = logicalrep_worker_find(WORKERTYPE_APPLY,
+										MyLogicalRepWorker->subid, InvalidOid,
+										false);
+		if (worker && worker->proc)
+			logicalrep_worker_wakeup_ptr(worker);
+		LWLockRelease(LogicalRepWorkerLock);
+		if (!worker)
+			YbExitIfNoApplyWorker();
+
+		(void) WaitLatch(MyLatch,
+						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+						 1000L, WAIT_EVENT_LOGICAL_SYNC_STATE_CHANGE);
+		ResetLatch(MyLatch);
+	}
+}
+
+/*
+ * YB: A tablesync worker in catch-up has reached a transaction that changes
+ * the schema.  Only the apply worker replays DDL, in commit order, so end the
+ * catch-up just before the transaction ('pos') and leave it to the apply
+ * worker.  Returns if the apply worker is already past the transaction, when
+ * stopping would lose the changes in between.
+ */
+void
+YbEndCatchupBeforeDdl(XLogRecPtr pos)
+{
+	bool		behind_apply;
+
+	SpinLockAcquire(&MyLogicalRepWorker->relmutex);
+	behind_apply = (MyLogicalRepWorker->relstate != SUBREL_STATE_CATCHUP ||
+					pos < MyLogicalRepWorker->relstate_lsn);
+	if (!behind_apply)
+		MyLogicalRepWorker->relstate_lsn = pos;
+	SpinLockRelease(&MyLogicalRepWorker->relmutex);
+	if (behind_apply)
+		return;
+
+	ereport(LOG,
+			(errmsg("logical replication table synchronization worker for subscription \"%s\", table %u stops before a replicated DDL",
+					MySubscription->name, MyLogicalRepWorker->relid)));
+
+	/* Discard this transaction's changes so far. */
+	AbortOutOfAnyTransaction();
+	ProcessSyncingTablesForSync(pos);
+	pg_unreachable();
+}
+
+/*
+ * YB: Seed yb_copies_in_flight when the apply worker starts: the tables whose
+ * copy is done according to the catalog, and those a tablesync worker that
+ * outlived the previous apply worker is still copying.
+ */
+void
+YbLoadCopiesInFlight(void)
+{
+	List	   *found = NIL;
+	List	   *workers;
+	ListCell   *lc;
+	MemoryContext oldctx;
+
+	StartTransactionCommand();
+	foreach(lc, GetSubscriptionRelations(MySubscription->oid, true, false,
+											true))
+	{
+		SubscriptionRelState *rstate = (SubscriptionRelState *) lfirst(lc);
+
+		if (rstate->state != SUBREL_STATE_INIT &&
+			rstate->state != SUBREL_STATE_DATASYNC)
+			found = lappend_oid(found, rstate->relid);
+	}
+
+	LWLockAcquire(LogicalRepWorkerLock, LW_SHARED);
+	workers = logicalrep_workers_find(MyLogicalRepWorker->subid, false, false);
+	foreach(lc, workers)
+	{
+		LogicalRepWorker *w = (LogicalRepWorker *) lfirst(lc);
+		bool		copying;
+
+		if (w->type != WORKERTYPE_TABLESYNC)
+			continue;
+		SpinLockAcquire(&w->relmutex);
+		copying = w->yb_copy_released;
+		SpinLockRelease(&w->relmutex);
+		if (copying)
+			found = list_append_unique_oid(found, w->relid);
+	}
+	LWLockRelease(LogicalRepWorkerLock);
+
+	oldctx = MemoryContextSwitchTo(CacheMemoryContext);
+	yb_copies_in_flight = list_copy(found);
+	MemoryContextSwitchTo(oldctx);
+	CommitTransactionCommand();
+}
+
+/*
+ * YB: Forget the tables that became READY, left the subscription, or are back
+ * before their copy because it failed (the retry takes a new snapshot).
+ */
+static void
+yb_prune_copies_in_flight(bool *started_tx)
+{
+	ListCell   *lc;
+
+	foreach(lc, yb_copies_in_flight)
+	{
+		Oid			relid = lfirst_oid(lc);
+		LogicalRepWorker *worker;
+		bool		copying = false;
+		char		state;
+		XLogRecPtr	statelsn;
+
+		LWLockAcquire(LogicalRepWorkerLock, LW_SHARED);
+		worker = logicalrep_worker_find(WORKERTYPE_TABLESYNC,
+										MyLogicalRepWorker->subid, relid,
+										false);
+		if (worker)
+		{
+			SpinLockAcquire(&worker->relmutex);
+			copying = worker->yb_copy_released;
+			SpinLockRelease(&worker->relmutex);
+		}
+		LWLockRelease(LogicalRepWorkerLock);
+		if (copying)
+			continue;
+
+		/* The cached states are overwritten with the workers' own. */
+		if (!IsTransactionState())
+		{
+			StartTransactionCommand();
+			*started_tx = true;
+		}
+		YbResetCatalogReadState();
+		InvalidateCatalogSnapshot();
+		state = GetSubscriptionRelState(MyLogicalRepWorker->subid, relid,
+										&statelsn);
+		if (state == SUBREL_STATE_READY || state == SUBREL_STATE_UNKNOWN ||
+			state == SUBREL_STATE_INIT || state == SUBREL_STATE_DATASYNC)
+			yb_copies_in_flight = foreach_delete_current(yb_copies_in_flight,
+														 lc);
+	}
+}
+
+/*
+ * YB: Stop the tablesync workers that have not started their copy and whose
+ * snapshot is at or before 'pos'.  A copy from that snapshot would load rows
+ * of the old shape after the DDL at 'pos' has run; the restarted worker takes
+ * a snapshot that contains the DDL.
+ */
+static void
+yb_stop_waiting_copies(XLogRecPtr pos)
+{
+	List	   *workers;
+	List	   *relids = NIL;
+	ListCell   *lc;
+
+	LWLockAcquire(LogicalRepWorkerLock, LW_SHARED);
+	workers = logicalrep_workers_find(MyLogicalRepWorker->subid, false, false);
+	foreach(lc, workers)
+	{
+		LogicalRepWorker *w = (LogicalRepWorker *) lfirst(lc);
+
+		if (w->type != WORKERTYPE_TABLESYNC)
+			continue;
+		SpinLockAcquire(&w->relmutex);
+		if (XLogRecPtrIsValid(w->yb_copy_snapshot_lsn) &&
+			!w->yb_copy_released && w->yb_copy_snapshot_lsn <= pos)
+			relids = lappend_oid(relids, w->relid);
+		SpinLockRelease(&w->relmutex);
+	}
+	LWLockRelease(LogicalRepWorkerLock);
+
+	foreach(lc, relids)
+		logicalrep_worker_stop(WORKERTYPE_TABLESYNC, MyLogicalRepWorker->subid,
+							   lfirst_oid(lc));
+}
+
+/*
+ * YB: Called by the apply worker before it replays a DDL, in the transaction
+ * that carries it.  'pos' is the position just before that transaction.
+ *
+ * A table that has started its copy is behind this transaction, and its rows
+ * up to here have the shape the table has now.  So the DDL waits until every
+ * such table is READY at 'pos'.  The hand-over needs this worker outside a
+ * transaction, hence: abort, hand over until none is left, and exit; the
+ * launcher restarts the worker and the transaction is applied again.
+ */
+void
+YbSyncTablesBeforeDdl(XLogRecPtr pos)
+{
+	MemoryContext waitctx;
+
+	if (pos == yb_ddl_synced_pos)
+		return;
+
+	yb_stop_waiting_copies(pos);
+	if (yb_copies_in_flight == NIL)
+	{
+		/* Nothing can start a copy until this transaction ends. */
+		yb_ddl_synced_pos = pos;
+		return;
+	}
+
+	ereport(LOG,
+			(errmsg("logical replication apply worker for subscription \"%s\" waits for table synchronization before a replicated DDL",
+					MySubscription->name)));
+
+	AbortOutOfAnyTransaction();
+
+	/* The publisher need not keep sending to a worker that is not reading. */
+	walrcv_disconnect(LogRepWorkerWalRcvConn);
+	LogRepWorkerWalRcvConn = NULL;
+
+	yb_waiting_at_ddl = true;
+	waitctx = AllocSetContextCreate(TopMemoryContext, "YbSyncTablesBeforeDdl",
+									ALLOCSET_DEFAULT_SIZES);
+	for (;;)
+	{
+		CHECK_FOR_INTERRUPTS();
+
+		MemoryContextSwitchTo(waitctx);
+		MemoryContextReset(waitctx);
+
+		/* A copy that has not started holds a sync worker slot for nothing. */
+		yb_stop_waiting_copies(PG_UINT64_MAX);
+		ProcessSyncingTablesForApply(pos);
+		if (yb_copies_in_flight == NIL)
+			break;
+
+		(void) WaitLatch(MyLatch,
+						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+						 1000L, WAIT_EVENT_LOGICAL_SYNC_STATE_CHANGE);
+		ResetLatch(MyLatch);
+	}
+
+	ereport(LOG,
+			(errmsg("logical replication apply worker for subscription \"%s\" will restart to replay a replicated DDL",
+					MySubscription->name)));
+	proc_exit(0);
 }

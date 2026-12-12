@@ -119,6 +119,14 @@ typedef struct LogicalRepWorker
 	 * times.  Stays 0 against a PostgreSQL publisher.
 	 */
 	XLogRecPtr	yb_last_commit_ht;
+
+	/*
+	 * Tablesync worker under yb_subscription_replicate_ddl: the position of
+	 * the copy's snapshot, and whether the apply worker has let the copy
+	 * start.  Protected by relmutex.
+	 */
+	XLogRecPtr	yb_copy_snapshot_lsn;
+	bool		yb_copy_released;
 } LogicalRepWorker;
 
 /*
@@ -425,5 +433,9 @@ extern void YbResetCatalogReadState(void);
 extern void yb_reset_origin_progress(ReplOriginId originid);
 extern bool yb_logicalrep_table_has_rows(Oid relid);
 extern void yb_logicalrep_check_table_is_empty(Oid relid);
+extern XLogRecPtr YbPosBeforeRemoteXact(void);
+extern void YbLoadCopiesInFlight(void);
+extern void YbSyncTablesBeforeDdl(XLogRecPtr pos);
+extern void YbEndCatchupBeforeDdl(XLogRecPtr pos);
 
 #endif							/* WORKER_INTERNAL_H */
