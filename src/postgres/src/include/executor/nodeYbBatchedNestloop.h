@@ -30,5 +30,6 @@ extern YbBatchedNestLoopState *ExecInitYbBatchedNestLoop(YbBatchedNestLoop *node
 extern void ExecEndYbBatchedNestLoop(YbBatchedNestLoopState *node);
 extern void ExecReScanYbBatchedNestLoop(YbBatchedNestLoopState *node);
 extern bool YbBnlUseHash(const YbBatchedNestLoop *plan);
+extern bool YbBnlSortedArrayHasKey(const YbBatchedNestLoop *plan);
 
 #endif							/* NODEYBBATCHEDNESTLOOP_H */
