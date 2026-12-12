@@ -567,18 +567,17 @@ a parallel copy by key range, and phase 2, a table that already has rows, are de
 | Exactly-once across takeover by another node | Same; progress is in DocDB | TAP 206 with `SUB_JOIN_ADDRS` (tablesync rows only); Java failover tests check a worker restarts, not the data | Weak |
 | Publisher commit order; a batch is a contiguous run committed atomically | single apply worker; `worker.c:yb_close_batch` | TAP 232, 235 (final state), 236, 241 | Partial: no cross-table order check |
 | Progress is atomic with the applied rows, never moves backward, and goes with its scope | `worker.c:yb_record_applied_xact`, `yb_apply_progress.c`, deletions listed above | TAP 204, 250 (DDL rolled back with its progress); Java `TestPgSubscriptionApplyProgress` (DROP) | Partial: REFRESH deletion untested |
-| Feedback never confirms past a local commit | `worker.c:send_feedback`, `store_flush_position`; pull `get` up to flush | TAP 232, 230, 257 (inside a transaction) | Partial: none during a sync |
+| Feedback never confirms past a local commit | `worker.c:send_feedback`, `store_flush_position`; pull `get` up to flush | TAP 232, 230, 257 (inside a transaction); 270 (a long sync, failing) | Partial: fails during a sync (limitation 3) |
 | Tablesync hand-off loses and duplicates nothing | `tablesync.c:LogicalRepSyncTableStart` (S), `worker.c:should_apply_changes_for_rel`, `yb_set_last_commit_ht`, progress-row seed | TAP 205, 206, 257; Java `TestPgSubscriptionLifecycle.testTableSyncWithCopyData` | Partial: 207 fails (limitation 1); no restart in SYNCWAIT or CATCHUP |
 | Progress advances on an idle YB publisher; a keepalive never runs ahead of a later record | `cdcsdk_virtual_wal.cc` (`poll_round_complete`), `yb_virtual_wal_client.c:YBCGetVirtualWalSafeTime`, `walsender.c:WalSndKeepaliveIfNecessary` | C++ `TestGetConsistentChangesIncludesSafeTime`, `…PollRoundCompleteSignal`; Java `TestPgReplicationSlot.testKeepaliveSafeTimeViaPgRecvLogical`, `TestPgSubscription.testApplyProgressHybridTimeIsReported`; TAP 240 | Full (N/A for PG) |
 | Batching keeps upstream apply semantics except the listed divergences | see the semantics doc | TAP 231–239, 255 (a publication follow commits its batch) | Full; 234's TODOs pin the divergences |
-| A replayed DDL commits with its rows and progress, isn't rerun, and is ordered against table sync | `yb_apply_ddl.c:YbExecuteReplicatedDdl`, `tablesync.c:YbSyncTablesBeforeDdl`, `YbEndCatchupBeforeDdl` | TAP 250, 251, 253 (PG only), 254 | Full on one node; no multi-node test |
+| A replayed DDL commits with its rows and progress, isn't rerun, and is ordered against table sync | `yb_apply_ddl.c:YbExecuteReplicatedDdl`, `tablesync.c:YbSyncTablesBeforeDdl`, `YbEndCatchupBeforeDdl` | TAP 250, 251, 253 (PG only), 254, 256 (inside an open batch) | Partial: a rewrite is applied twice (limitation 6); no multi-node test |
 | A failed copy is removed before retry; a non-empty target is refused | `tablesync.c:YbRemovePartialCopy`, `yb_logicalrep_check_table_is_empty` | TAP 220, 221; Java `testTableSyncRetriesAfterCopyFailure` | Full |
 
 Nothing tests:
 - the progress row's deletion on REFRESH;
 - apply-stream exactly-once across a takeover;
 - an apply restart while a table is in SYNCWAIT or CATCHUP;
-- feedback during a long COPY;
 - pull mode against streaming as a differential test;
 - DDL replay on a multi-node subscriber.
 
@@ -595,8 +594,18 @@ Nothing tests:
 2. **The progress row assumes one publisher.** It survives `ALTER SUBSCRIPTION ... CONNECTION`
    to another cluster, whose hybrid times it is then compared with, as a start position and on
    BEGIN **[inferred]**. Untested.
-3. **No feedback during a long sync.** Nothing confirms that the walsender keeps its connection
-   during a long COPY or catch-up, and no test covers it.
+3. **A long table sync goes quiet on the publisher.** TAP 270 holds each window past a lowered
+   bound, and all three fail (TODO):
+   - The tablesync slot isn't polled during the COPY or in SYNCWAIT. Once the two outlast
+     `cdc_intent_retention_ms` (8 h by default), its first `START_REPLICATION` fails with
+     "Cannot add tablet … unqualified for stream". Every retry reuses the slot, so the worker
+     restarts every 5 s and the table never reaches READY.
+   - The apply worker waits for SYNCDONE (`wait_for_table_state_change`) without reading its
+     stream or sending feedback. A catch-up longer than `wal_sender_timeout` makes the publisher
+     drop it. The worker restarts once and nothing is lost.
+   - Related, seen only at a lowered retention: `ALTER PUBLICATION ... ADD TABLE` fails the same
+     way for a table that existed when the stream was created and went unpolled longer than the
+     retention, and the apply worker restart-loops.
 4. **A pull-mode slot can hold its checkpoint.**
    - A transaction with no output, such as a DDL, is confirmed only by the next confirmation of a
      later row.
@@ -606,11 +615,24 @@ Nothing tests:
    another node removes tables. Its fix is not in this series.
    `TestPgSubscriptionLifecycleMultiNode.testCrossNodeRefreshRemovingTables` runs only in release
    builds until it lands.
-6. **A replayed DDL doesn't flush buffered writes before it runs [inferred].** A replicated
-   TRUNCATE does. Untested.
+6. **A replayed table rewrite applies the table's rows twice.** A YB publisher streams the rows
+   its rewrite (`ALTER COLUMN TYPE`) copied as INSERTs in the DDL's transaction, ahead of the
+   queue row, and the subscriber's replay of the rewrite copies them again. TAP 256 shows it as a
+   TODO. Buffered writes are not the problem: pggate sends them before each DocDB schema change
+   in transactional DDL mode (`PgSession::SetupPerformOptionsForDdl`), and 256 checks that an
+   added column, a rewrite and a drop each see the rows written before them in the batch.
 7. **No conflict reports** for `insert_exists` or `update_exists` (#34102).
 8. **REFRESH that removes a syncing table** fails on every node while no apply worker runs.
 9. **Fast copy phases 1b and 2** are design only.
+10. **The publisher's LSN-type GUC and gflag can disagree [inferred].** The subscriber asks for a
+    `HYBRID_TIME` slot when `yb_allow_replication_slot_lsn_types` is on. With the gflag off,
+    `CREATE_REPLICATION_SLOT` was seen to fail ("invalid lsn_type 0") rather than fall back.
+    Untested from the subscriber.
+11. **Failing tests with either slot type.**
+    - TAP 231 test 2: a 2000-row transaction takes 2001 write RPCs, where fewer than 200 are
+      expected.
+    - TAP 020 expects a publisher error message that exists only in the test.
+    - Upstream ports 003, 013, 027, 031, 037 and 038 fail some subtests.
 
 ## Configuration
 
