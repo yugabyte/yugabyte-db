@@ -1572,6 +1572,13 @@ apply_handle_commit(StringInfo s)
 	/* YB: see YbRestartAfterCommit(). */
 	if (yb_publisher_is_yb && YbRestartAfterCommit())
 	{
+		/*
+		 * This transaction may have been kept open for the next one; exiting
+		 * would roll it back with the batch and replay the batch until this
+		 * transaction ends one.
+		 */
+		if (yb_batch_xacts > 0)
+			yb_close_batch();
 		ereport(LOG,
 				(errmsg("logical replication apply worker for subscription \"%s\" will restart because a replicated DDL added tables to its publication",
 						MySubscription->name)));

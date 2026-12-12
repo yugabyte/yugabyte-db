@@ -244,7 +244,9 @@ after later statements. That has limits, each of which stops the subscriber as `
   tables, whose leaves depend on `publish_via_partition_root`) are not followed.
 
 A YugabyteDB publisher reads a slot's tables when it starts streaming, so after a transaction that
-added tables the apply worker exits and the launcher restarts it. A PostgreSQL publisher's pgoutput
+added tables the apply worker commits the batch that transaction is in, exits, and the launcher
+restarts it (TAP 255). Exiting with the batch open would roll the transaction back with it and
+replay the batch until the transaction ended one. A PostgreSQL publisher's pgoutput
 picks the change up at its position.
 
 `CREATE TABLE` membership still assumes `FOR ALL TABLES`: under a narrower publication a new
