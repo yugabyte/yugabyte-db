@@ -500,7 +500,7 @@ insert into test1 values (1,0,2,0,1), (1,0,2,0,2), (2,0,3,0,3), (2,0,4,0,4), (2,
 explain (costs off) select * from test1 p1 join test2 p2 on p1.a = p2.a AND p1.b = p2.b AND p1.c = p2.c;
 select * from test1 p1 join test2 p2 on p1.a = p2.a AND p1.b = p2.b AND p1.c = p2.c;
 
--- Test on unhashable join operations. These should use the tuplestore
+-- Test on unhashable join operations. These should use the sorted array
 -- strategy.
 CREATE TABLE m1 (a money, primary key(a asc));
 INSERT INTO m1 SELECT i*2 FROM generate_series(1, 2000) i;
@@ -516,6 +516,35 @@ SELECT * FROM m2 t1 LEFT JOIN m1 t2 ON t1.a = t2.a WHERE t1.a <= 50::money;
 
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM m2 t1 WHERE NOT EXISTS (SELECT 1 FROM m1 t2 WHERE t1.a = t2.a) AND t1.a <= 50::money;
 SELECT * FROM m2 t1 WHERE NOT EXISTS (SELECT 1 FROM m1 t2 WHERE t1.a = t2.a) AND t1.a <= 50::money;
+
+-- Sorted array on a key with duplicates and NULLs on both sides: an inner row
+-- must match every outer row in its run of equal keys, and a NULL key must
+-- match nothing. The merge join results are the reference.
+CREATE TABLE bnl_mo (k int PRIMARY KEY, a money);
+CREATE TABLE bnl_mi (k int PRIMARY KEY, a money);
+CREATE INDEX bnl_mi_a ON bnl_mi (a ASC);
+INSERT INTO bnl_mo
+  SELECT g, CASE WHEN g % 7 = 0 THEN NULL ELSE (g % 5)::money END
+  FROM generate_series(1, 40) g;
+INSERT INTO bnl_mi
+  SELECT g, CASE WHEN g % 6 = 0 THEN NULL ELSE (g % 4)::money END
+  FROM generate_series(1, 20) g;
+ANALYZE bnl_mo, bnl_mi;
+/*+ Leading((o i)) YbBatchedNL(o i) SeqScan(o) IndexScan(i bnl_mi_a)
+    Set(yb_bnl_batch_size 8) */
+EXPLAIN (COSTS OFF)
+SELECT count(*), count(i.k) FROM bnl_mo o LEFT JOIN bnl_mi i ON o.a = i.a;
+/*+ Leading((o i)) YbBatchedNL(o i) SeqScan(o) IndexScan(i bnl_mi_a)
+    Set(yb_bnl_batch_size 8) */
+SELECT count(*), count(i.k) FROM bnl_mo o JOIN bnl_mi i ON o.a = i.a;
+/*+ Leading((o i)) MergeJoin(o i) */
+SELECT count(*), count(i.k) FROM bnl_mo o JOIN bnl_mi i ON o.a = i.a;
+/*+ Leading((o i)) YbBatchedNL(o i) SeqScan(o) IndexScan(i bnl_mi_a)
+    Set(yb_bnl_batch_size 8) */
+SELECT count(*), count(i.k) FROM bnl_mo o LEFT JOIN bnl_mi i ON o.a = i.a;
+/*+ Leading((o i)) MergeJoin(o i) */
+SELECT count(*), count(i.k) FROM bnl_mo o LEFT JOIN bnl_mi i ON o.a = i.a;
+DROP TABLE bnl_mo, bnl_mi;
 
 create table q1 (c1 int, c2 int, primary key (c1 asc, c2 asc));
 create table q2 (c1 int, c2 int, primary key (c2 hash, c1 asc));
@@ -1652,3 +1681,36 @@ SELECT o.n, o.lo, s.a
        LATERAL (SELECT ss1.a FROM rk1 ss1, rk2 ss2
                 WHERE ss1.a = ss2.a AND ss1.a > o.lo
                 ORDER BY ss1.a LIMIT o.n) s;
+
+-- #39021: with hashing off, a batch is matched with a sorted array. Its
+-- pass-by-reference join keys (varchar here) must stay valid for the whole
+-- batch; a batch larger than work_mem must not free the tuples they point
+-- into. Every bnl_bo row matches 4 bnl_bi rows, so the join returns 8000 rows.
+-- The same holds when the join key is a stored generated column (gv, text).
+CREATE TABLE bnl_bo (k int PRIMARY KEY, v varchar(10), pad text,
+                     gv text GENERATED ALWAYS AS ('v' || (k % 50)) STORED);
+CREATE TABLE bnl_bi (k int PRIMARY KEY, v varchar(10));
+CREATE INDEX bnl_bi_v ON bnl_bi (v);
+INSERT INTO bnl_bo
+  SELECT g, 'v' || (g % 50), repeat('x', 200) FROM generate_series(1, 2000) g;
+INSERT INTO bnl_bi SELECT g, 'v' || (g % 50) FROM generate_series(1, 200) g;
+ANALYZE bnl_bo, bnl_bi;
+SET work_mem = 64;
+SET yb_bnl_enable_hashing = off;
+/*+ Leading((bnl_bo bnl_bi)) YbBatchedNL(bnl_bo bnl_bi)
+    IndexScan(bnl_bi bnl_bi_v) Set(yb_bnl_batch_size 1024) */
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM bnl_bo JOIN bnl_bi ON bnl_bi.v = bnl_bo.v;
+/*+ Leading((bnl_bo bnl_bi)) YbBatchedNL(bnl_bo bnl_bi)
+    IndexScan(bnl_bi bnl_bi_v) Set(yb_bnl_batch_size 1024) */
+SELECT count(*) FROM bnl_bo JOIN bnl_bi ON bnl_bi.v = bnl_bo.v;
+/*+ Leading((bnl_bo bnl_bi)) YbBatchedNL(bnl_bo bnl_bi)
+    IndexScan(bnl_bi bnl_bi_v) Set(yb_bnl_batch_size 1024) */
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM bnl_bo JOIN bnl_bi ON bnl_bi.v = bnl_bo.gv;
+/*+ Leading((bnl_bo bnl_bi)) YbBatchedNL(bnl_bo bnl_bi)
+    IndexScan(bnl_bi bnl_bi_v) Set(yb_bnl_batch_size 1024) */
+SELECT count(*) FROM bnl_bo JOIN bnl_bi ON bnl_bi.v = bnl_bo.gv;
+RESET yb_bnl_enable_hashing;
+RESET work_mem;
+DROP TABLE bnl_bo, bnl_bi;
