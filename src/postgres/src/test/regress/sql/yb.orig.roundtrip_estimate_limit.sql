@@ -25,10 +25,11 @@ set client_min_messages to 'warning';
 --          LIMIT has no known bound: estimated == actual full pull.
 --   85xxx: trimmed -- DISTINCT resolved by a Unique over the scan's own
 --          ordering passes the bound through (#32804); the trim applies
---          when the bound's rows are expected to be all distinct.  851xx: the
---          scan is a distinct index scan, which returns one row per group, so
---          the bound passes through whatever the column's duplication; 852xx
---          are the 851xx scans without DISTINCT.
+--          when the bound's rows are expected to be all distinct, or when
+--          the Unique's estimated rows are within 1% of the scan's.  851xx:
+--          the scan is a distinct index scan, which returns one row per
+--          group, so the bound passes through whatever the column's
+--          duplication; 852xx are the 851xx scans without DISTINCT.
 --   86xxx: trimmed -- MIN/MAX optimized into an InitPlan runs under its own
 --          Limit 1, so its index scan is trimmed to one row with or
 --          without an outer LIMIT.
@@ -308,11 +309,15 @@ insert into queries values
     (84003, $$select * from ce.r where pk between 1 and 2000 offset 1900$$);
 
 -- 85xxx: DISTINCT via a Unique over the scan's ordering; b is unique, so
--- the trimmed first request satisfies the LIMIT.
+-- the trimmed first request satisfies the LIMIT.  85004 is a DISTINCT on two
+-- columns: every (g, h) is distinct but neither column is unique, and the
+-- Unique's estimated rows are a little below the scan's.  The first request
+-- of 85004 is trimmed as well.
 insert into queries values
     (85001, $$select distinct b from ce.r where b between 1 and 12345 limit 10$$),
     (85002, $$select distinct b from ce.r where b between 1 and 12345 and b % 100 <= 33 limit 10$$),
     (85003, $$select distinct on (b) v, b from ce.r where b between 1 and 5000 order by b limit 7$$),
+    (85004, $$select distinct g, h from sn.rgh where g between 1 and 120 limit 100$$),
     (85011, $$select distinct b from ce.rC where b between 1 and 12345 limit 10$$);
 
 -- 851xx: DISTINCT resolved by a distinct index scan.  a repeats every value

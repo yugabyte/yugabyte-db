@@ -24,10 +24,11 @@ set client_min_messages to 'warning';
 --          LIMIT has no known bound: estimated == actual full pull.
 --   85xxx: trimmed -- DISTINCT resolved by a Unique over the scan's own
 --          ordering passes the bound through (#32804); the trim applies
---          when the bound's rows are expected to be all distinct.  851xx: the
---          scan is a distinct index scan, which returns one row per group, so
---          the bound passes through whatever the column's duplication; 852xx
---          are the 851xx scans without DISTINCT.
+--          when the bound's rows are expected to be all distinct, or when
+--          the Unique's estimated rows are within 1% of the scan's.  851xx:
+--          the scan is a distinct index scan, which returns one row per
+--          group, so the bound passes through whatever the column's
+--          duplication; 852xx are the 851xx scans without DISTINCT.
 --   86xxx: trimmed -- MIN/MAX optimized into an InitPlan runs under its own
 --          Limit 1, so its index scan is trimmed to one row with or
 --          without an outer LIMIT.
@@ -294,11 +295,15 @@ insert into queries values
     (84002, $$select b % 100, count(*) from ce.r where b between 1 and 5000 group by b % 100 limit 10$$),
     (84003, $$select * from ce.r where pk between 1 and 2000 offset 1900$$);
 -- 85xxx: DISTINCT via a Unique over the scan's ordering; b is unique, so
--- the trimmed first request satisfies the LIMIT.
+-- the trimmed first request satisfies the LIMIT.  85004 is a DISTINCT on two
+-- columns: every (g, h) is distinct but neither column is unique, and the
+-- Unique's estimated rows are a little below the scan's.  The first request
+-- of 85004 is trimmed as well.
 insert into queries values
     (85001, $$select distinct b from ce.r where b between 1 and 12345 limit 10$$),
     (85002, $$select distinct b from ce.r where b between 1 and 12345 and b % 100 <= 33 limit 10$$),
     (85003, $$select distinct on (b) v, b from ce.r where b between 1 and 5000 order by b limit 7$$),
+    (85004, $$select distinct g, h from sn.rgh where g between 1 and 120 limit 100$$),
     (85011, $$select distinct b from ce.rC where b between 1 and 12345 limit 10$$);
 -- 851xx: DISTINCT resolved by a distinct index scan.  a repeats every value
 -- 10 times and g every 10 rows, but the scan returns one row per group, so
@@ -409,6 +414,7 @@ select * from queries order by qid;
  85001 | select distinct b from ce.r where b between 1 and 12345 limit 10
  85002 | select distinct b from ce.r where b between 1 and 12345 and b % 100 <= 33 limit 10
  85003 | select distinct on (b) v, b from ce.r where b between 1 and 5000 order by b limit 7
+ 85004 | select distinct g, h from sn.rgh where g between 1 and 120 limit 100
  85011 | select distinct b from ce.rC where b between 1 and 12345 limit 10
  85101 | select distinct a from ce.r where a between 1 and 1235 limit 7
  85102 | select distinct a from ce.r where a between 1 and 1235 limit 200
@@ -435,7 +441,7 @@ select * from queries order by qid;
  89003 | select pk, a, b, e from ce.r order by pk, e limit 5
  89004 | select pk, a, b, e from ce.r order by a, b limit 5
  89013 | select pk, a, b, e from ce.rC order by pk, e limit 5
-(87 rows)
+(88 rows)
 
 update explain_query_options set with_analyze = true;
 -- Baseline: scan node shapes and the pushed-down bound decisions.  Later
@@ -510,6 +516,7 @@ select * from baseline_scan_nodes order by qid, nid;
  85001 |   1 | Index Only Scan          | r_b_idx    | ((b >= 1) AND (b <= 12345))   |                      |                     |                                     |                10
  85002 |   1 | Index Only Scan          | r_b_idx    | ((b >= 1) AND (b <= 12345))   |                      | ((b % 100) <= 33)   |                                     |                10
  85003 |   1 | Index Scan               | r_b_idx    | ((b >= 1) AND (b <= 5000))    |                      |                     |                                     |                 7
+ 85004 |   1 | Index Scan               | rgh_pkey   | ((g >= 1) AND (g <= 120))     |                      |                     |                                     |               100
  85011 |   1 | Index Only Scan          | rc_b_idx   | ((b >= 1) AND (b <= 12345))   |                      |                     |                                     |                10
  85101 |   1 | Distinct Index Only Scan | r_a_idx    | ((a >= 1) AND (a <= 1235))    |                      |                     |                                     |                 7
  85102 |   1 | Distinct Index Only Scan | r_a_idx    | ((a >= 1) AND (a <= 1235))    |                      |                     |                                     |               200
@@ -536,7 +543,7 @@ select * from baseline_scan_nodes order by qid, nid;
  89003 |   1 | Index Scan               | r_pkey     |                               |                      |                     |                                     |                 0
  89004 |   1 | Index Scan               | r_a_idx    |                               |                      |                     |                                     |                 0
  89013 |   1 | Index Scan               | rc_pkey    |                               |                      |                     |                                     |                 0
-(87 rows)
+(88 rows)
 
 -- should not return any row.
 select qid, nid, "Node Type", "Index Name",
