@@ -1012,6 +1012,172 @@ TEST_F(CDCSDKYsqlTest, TestSlotCreationWaitsForPublicationDdl) {
       /* include_catalog_tables */ true);
 }
 
+// While the tables dropped from a publication are cleaned up from its bound slot, ALTER PUBLICATION
+// and the creation of a slot bound to the publication get TryAgain. Otherwise an ALTER PUBLICATION
+// ... ADD TABLE could find a table still in the slot and skip setting it up, and the cleanup would
+// then take the table out of the slot.
+TEST_F(CDCSDKYsqlTest, TestPublicationDdlWaitsForCleanupOfPublicationDroppedTables) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_publication_dropped_tables_cleanup_interval_secs) = 1;
+  ToggleDDLMode(/* use_legacy = */ false);
+  ASSERT_OK(SetUpWithParams(
+      1 /* replication_factor */, 1 /* num_masters */, false /* colocated */,
+      true /* cdc_populate_safepoint_record */));
+
+  auto table1 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
+  auto table2 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test2"));
+  auto table3 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test3"));
+
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub1 FOR TABLE test1, test2"));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
+      "rs1", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
+      test_namespace_name, "pgoutput", "pub1"));
+
+  // Hold the cleanup once it has locked pub1.
+  std::atomic<bool> cleanup_paused{false};
+  std::atomic<bool> resume_cleanup{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "CleanUpPublicationDroppedTables::PublicationLocked", [&](void*) {
+        cleanup_paused = true;
+        while (!resume_cleanup) {
+          SleepFor(MonoDelta::FromMilliseconds(10));
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto se_sync_point = ScopeExit([&resume_cleanup] {
+    resume_cleanup = true;
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 DROP TABLE test2"));
+  // Acknowledging a row written after the drop moves the slot past it.
+  ASSERT_OK(conn.Execute("INSERT INTO test1 VALUES (1, 1)"));
+  auto change_resp = ASSERT_RESULT(GetAllPendingTxnsFromVirtualWAL(
+      stream_id, {table1.table_id(), table2.table_id()}, 1 /* expected_dml_records */,
+      true /* init_virtual_wal */, kVWALSessionId1, false /* allow_sending_feedback */));
+  const auto restart_lsn = change_resp.records.back().row_message().pg_lsn() + 1;
+  ASSERT_OK(UpdateAndPersistLSN(stream_id, restart_lsn, restart_lsn));
+  ASSERT_OK(WaitFor(
+      [&cleanup_paused] { return cleanup_paused.load(); },
+      MonoDelta::FromSeconds(30 * kTimeMultiplier), "The cleanup did not lock pub1"));
+
+  for (const auto* ddl :
+       {"ALTER PUBLICATION pub1 ADD TABLE test3", "ALTER PUBLICATION pub1 DROP TABLE test1"}) {
+    const auto status = conn.Execute(ddl);
+    ASSERT_NOK(status);
+    ASSERT_STR_CONTAINS(
+        status.ToString(), "Tables dropped from publication pub1 are being cleaned up");
+  }
+  auto refused = CreateConsistentSnapshotStreamWithReplicationSlot(
+      "rs2", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
+      test_namespace_name, "pgoutput", "pub1");
+  ASSERT_NOK(refused);
+  ASSERT_STR_CONTAINS(
+      refused.status().ToString(), "Tables dropped from publication pub1 are being cleaned up");
+
+  resume_cleanup = true;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        return !VERIFY_RESULT(GetPendingCleanupTimeOfPublicationDroppedTable(stream_id, table2))
+                    .is_valid();
+      },
+      MonoDelta::FromSeconds(30 * kTimeMultiplier), "Waiting for the cleanup of test2"));
+  VerifyTablesInStreamMetadata(
+      stream_id, {table1.table_id()}, "test2 is not cleaned up from the slot", std::nullopt,
+      /* include_catalog_tables */ true);
+
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE test3"));
+  VerifyTablesInStreamMetadata(
+      stream_id, {table1.table_id(), table3.table_id()}, "test3 is not added to the slot",
+      std::nullopt, /* include_catalog_tables */ true);
+}
+
+// The commit report and the verification task can both resolve a committed ALTER PUBLICATION ...
+// DROP TABLE, and both must save the same drop time. A later time saved by the slower one could be
+// after the time the table was added back meanwhile, and the cleanup would then take the table out
+// of the slot although it is in the publication again.
+TEST_F(CDCSDKYsqlTest, TestPublicationDropResolvedTwiceSavesOneDropTime) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  // No cleanup until the end of the test.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_publication_dropped_tables_cleanup_interval_secs) = 3600;
+  ToggleDDLMode(/* use_legacy = */ false);
+  ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */, false));
+
+  auto table1 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
+  auto table2 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test2"));
+
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub1 FOR TABLE test1, test2"));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
+      "rs1", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
+      test_namespace_name, "pgoutput", "pub1"));
+
+  // Make both the poller and the commit report do the post-commit work of the DROP, the poller
+  // first. The poller picks the drop time and is paused before it saves anything. The commit report
+  // is held until the poller is paused. Then the commit report saves the pending cleanup of test2
+  // and deletes the DROP's record, and the DROP statement returns. The poller is resumed after
+  // test2 is added back.
+  std::atomic<bool> poller_paused{false};
+  std::atomic<bool> resume_poller{false};
+  std::atomic<bool> report_held{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "ResolvePublicationDdlState::AfterOutcomeCheck", [&](void*) {
+        if (poller_paused.exchange(true)) {
+          return;
+        }
+        while (!resume_poller) {
+          SleepFor(MonoDelta::FromMilliseconds(10));
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "PgClientSession::DdlAtomicityFinishTransaction:BeforeReportYsqlDdlTxnStatus", [&](void*) {
+        if (report_held.exchange(true)) {
+          return;
+        }
+        // Bounded, so that the test fails instead of hanging if the poller is never paused.
+        WARN_NOT_OK(
+            WaitFor(
+                [&poller_paused] { return poller_paused.load(); },
+                MonoDelta::FromSeconds(30 * kTimeMultiplier),
+                "The poller was not paused"),
+            "Sending the commit report anyway");
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto se_sync_point = ScopeExit([&resume_poller] {
+    resume_poller = true;
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 DROP TABLE test2"));
+  ASSERT_TRUE(poller_paused);
+  const auto drop_time =
+      ASSERT_RESULT(GetPendingCleanupTimeOfPublicationDroppedTable(stream_id, table2));
+  ASSERT_TRUE(drop_time.is_valid());
+
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE test2"));
+  ASSERT_GT(ASSERT_RESULT(GetTimeTableLastAddedToPublication(table2, "pub1")), drop_time);
+
+  resume_poller = true;
+  // Nothing signals when the poller is done, so give it time to save the drop time.
+  SleepFor(MonoDelta::FromSeconds(2 * kTimeMultiplier));
+  ASSERT_EQ(
+      ASSERT_RESULT(GetPendingCleanupTimeOfPublicationDroppedTable(stream_id, table2)), drop_time);
+
+  // test2 was added back after its drop, so the cleanup drops its pending cleanup and keeps it.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_publication_dropped_tables_cleanup_interval_secs) = 1;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        return !VERIFY_RESULT(GetPendingCleanupTimeOfPublicationDroppedTable(stream_id, table2))
+                    .is_valid();
+      },
+      MonoDelta::FromSeconds(30 * kTimeMultiplier), "Waiting for the pending cleanup of test2"));
+  VerifyTablesInStreamMetadata(
+      stream_id, {table1.table_id(), table2.table_id()}, "test2 is not kept in the slot",
+      std::nullopt, /* include_catalog_tables */ true);
+}
 
 // A table that ALTER PUBLICATION added to a bound stream is one of the stream's own tables: it
 // stays across a master restart, and a rewrite of it joins the stream.

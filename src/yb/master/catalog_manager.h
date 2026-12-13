@@ -3522,10 +3522,12 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const CdcsdkPublicationDdlStateInfo& state, const LeaderEpoch& epoch) EXCLUDES(mutex_);
 
   // Called when a publication DDL that dropped tables commits. In each active stream bound to the
-  // publication, saves a pending cleanup for every dropped table the stream holds, with a time at
-  // or after the DDL's commit. Safe to call again for the same DDL.
+  // publication, saves a pending cleanup at 'drop_time' for every dropped table the stream holds.
+  // 'drop_time' must not be before the commit, because the slot still streams the changes made to
+  // the dropped tables before the commit. Safe to call again for the same DDL.
   Status ScheduleCleanupOfPublicationDroppedTables(
-      const CdcsdkPublicationDdlStateInfo& state, const LeaderEpoch& epoch) EXCLUDES(mutex_);
+      const CdcsdkPublicationDdlStateInfo& state, HybridTime drop_time, const LeaderEpoch& epoch)
+      EXCLUDES(mutex_);
 
   // Pending cleanups of tables dropped from a publication: table id -> drop time.
   using PublicationDroppedTablesCandidates = std::vector<std::pair<TableId, uint64_t>>;

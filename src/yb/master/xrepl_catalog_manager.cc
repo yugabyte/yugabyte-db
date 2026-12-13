@@ -125,13 +125,11 @@ DEFINE_test_flag(bool, cdcsdk_skip_updating_cdc_state_entries_on_table_removal, 
 
 DEFINE_test_flag(bool, cdcsdk_add_indexes_to_stream, false, "Allows addition of index to a stream");
 
-DEFINE_test_flag(
-    int32, cdcsdk_publication_ddl_delay_before_awaiting_commit_ms, 0,
+DEFINE_test_flag(int32, cdcsdk_publication_ddl_delay_before_awaiting_commit_ms, 0,
     "Delay a publication DDL's master RPC after it sets up the added tables, just before it "
     "answers OK.");
 
-DEFINE_RUNTIME_uint32(
-    cdcsdk_publication_dropped_tables_cleanup_interval_secs, 60,
+DEFINE_RUNTIME_uint32(cdcsdk_publication_dropped_tables_cleanup_interval_secs, 60,
     "How often the master checks whether tables dropped from a publication can be cleaned up from "
     "the replication slots bound to it. A later cleanup only keeps the old changes of such tables "
     "a little longer.");
@@ -4035,7 +4033,7 @@ Status CatalogManager::SetTimeTablesLastAddedToPublication(
 }
 
 Status CatalogManager::ScheduleCleanupOfPublicationDroppedTables(
-    const CdcsdkPublicationDdlStateInfo& state, const LeaderEpoch& epoch) {
+    const CdcsdkPublicationDdlStateInfo& state, HybridTime drop_time, const LeaderEpoch& epoch) {
   NamespaceId namespace_id;
   std::string publication_name;
   std::vector<TableId> table_ids;
@@ -4049,11 +4047,7 @@ Status CatalogManager::ScheduleCleanupOfPublicationDroppedTables(
     return Status::OK();
   }
 
-  // A slot reads the dropped tables up to the DDL's commit, so it must not lose them before it is
-  // past the commit. The commit report and the verification task both move the clock past the
-  // commit before the outcome is applied, so now is at or after it. A retry picks a later time,
-  // which only delays the cleanup.
-  const auto drop_time = master_->clock()->Now();
+  SCHECK(drop_time.is_valid(), InvalidArgument, "No drop time provided for the dropped tables");
 
   std::vector<CDCStreamInfoPtr> streams;
   {
@@ -4239,6 +4233,7 @@ Status CatalogManager::CleanUpPublicationDroppedTables(const LeaderEpoch& epoch)
         cdcsdk_publication_ddl_state_map_.erase(it);
       }
     });
+    TEST_SYNC_POINT("CleanUpPublicationDroppedTables::PublicationLocked");
     WARN_NOT_OK(
         CleanUpPublicationDroppedTablesFromStreams(
             publication_cleanup.publication_name, std::move(streams_with_ready_candidates_per_pub),

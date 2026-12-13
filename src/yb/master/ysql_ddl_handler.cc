@@ -1642,6 +1642,7 @@ Status CatalogManager::HandlePublicationDdlTxnCompletion(
 Status CatalogManager::ResolvePublicationDdlState(
     const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, bool committed,
     const LeaderEpoch& epoch) {
+  HybridTime drop_time;
   {
     auto l = state->LockForWrite();
     if (state->deleted()) {
@@ -1665,7 +1666,18 @@ Status CatalogManager::ResolvePublicationDdlState(
       case SysCdcsdkPublicationDdlStateEntryPB::UNKNOWN:
         return Status::OK();
     }
+    if (committed) {
+      // The drop time must not be before the commit. The slot still streams the changes made to the
+      // dropped tables before the commit, and the cleanup takes a table out of the slot once the
+      // slot is past the drop time. The commit report and the verification task both move the
+      // clock past the commit before they get here, so Now() is not before the commit.
+      if (!state->drop_time().is_valid()) {
+        state->set_drop_time(master_->clock()->Now());
+      }
+      drop_time = state->drop_time();
+    }
   }
+  TEST_SYNC_POINT("ResolvePublicationDdlState::AfterOutcomeCheck");
 
   if (!committed) {
     return MarkPublicationDdlStateAborted(state, epoch);
@@ -1675,7 +1687,7 @@ Status CatalogManager::ResolvePublicationDdlState(
   // unlocks the publication.
   LOG_WITH_FUNC(INFO) << "Publication DDL " << state->id() << " committed";
   RETURN_NOT_OK(SetTimeTablesLastAddedToPublication(*state, epoch));
-  RETURN_NOT_OK(ScheduleCleanupOfPublicationDroppedTables(*state, epoch));
+  RETURN_NOT_OK(ScheduleCleanupOfPublicationDroppedTables(*state, drop_time, epoch));
   return DeletePublicationDdlState(state, epoch);
 }
 

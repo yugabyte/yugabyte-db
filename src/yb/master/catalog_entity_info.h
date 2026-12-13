@@ -1283,6 +1283,14 @@ class CdcsdkPublicationDdlStateInfo
   void SetDeleted() { deleted_ = true; }
   bool deleted() const { return deleted_; }
 
+  // Used only when the ALTER PUBLICATION drops tables from the publication, such as with DROP TABLE
+  // or with a SET TABLE that leaves some tables out. It is the drop time saved in each dropped
+  // table's pending cleanup. After the ALTER PUBLICATION commits, both the commit report and the
+  // verification task handle the commit: the first one picks this time and the other one reuses it.
+  // Set and read only while holding the record's write lock.
+  void set_drop_time(HybridTime drop_time) { drop_time_ = drop_time; }
+  HybridTime drop_time() const { return drop_time_; }
+
  private:
   // namespace_id + publication name, built by MakeId.
   const CdcsdkPublicationId publication_id_;
@@ -1290,6 +1298,7 @@ class CdcsdkPublicationDdlStateInfo
   std::atomic<bool> txn_aborted_while_in_progress_{false};
   std::atomic<bool> rpc_lost_{false};
   std::atomic<bool> deleted_{false};
+  HybridTime drop_time_;
 
   DISALLOW_COPY_AND_ASSIGN(CdcsdkPublicationDdlStateInfo);
 };
