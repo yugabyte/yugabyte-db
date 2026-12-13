@@ -1670,9 +1670,12 @@ Status CatalogManager::ResolvePublicationDdlState(
   if (!committed) {
     return MarkPublicationDdlStateAborted(state, epoch);
   }
-  // The RPC did all the work before PG committed, so only the record is left to delete, which
+  // The RPC set up the added tables before PG committed. Now save the time they were added to the
+  // publication, and the pending cleanups of the dropped tables, then delete the record, which
   // unlocks the publication.
   LOG_WITH_FUNC(INFO) << "Publication DDL " << state->id() << " committed";
+  RETURN_NOT_OK(SetTimeTablesLastAddedToPublication(*state, epoch));
+  RETURN_NOT_OK(ScheduleCleanupOfPublicationDroppedTables(*state, epoch));
   return DeletePublicationDdlState(state, epoch);
 }
 

@@ -548,6 +548,10 @@ struct PersistentTableInfo : public Persistent<SysTablesEntryPB> {
     return HybridTime::FromPB(pb.hide_hybrid_time());
   }
 
+  // The time this table was last added to the publication while a replication slot was bound to
+  // it, or kInvalid if none is saved.
+  HybridTime last_added_to_publication_hybrid_time(const std::string& publication_name) const;
+
   // Return the table's namespace id.
   const NamespaceId& namespace_id() const { return pb.namespace_id(); }
   // Return the table's namespace name.
@@ -1255,6 +1259,11 @@ class CdcsdkPublicationDdlStateInfo
   }
 
   const TransactionId& transaction_id() const { return transaction_id_; }
+
+  // Checks if this is an in-memory record that the cleanup of tables dropped from the publication
+  // adds while it changes the publication's slots (see
+  // CatalogManager::CleanUpPublicationDroppedTables).
+  bool is_publication_table_cleanup_record() const { return transaction_id_.IsNil(); }
 
   // Set when PG aborts the DDL while its AlterPublicationModifyTables RPC is still running, e.g.
   // after PG timed out waiting for the RPC. Before writing AWAITING_COMMIT, the RPC checks this
