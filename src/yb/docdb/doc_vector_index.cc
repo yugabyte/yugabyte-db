@@ -258,6 +258,8 @@ template<vector_index::IndexableVectorType Vector>
 class DocVectorIndexInsertBatchImpl : public DocVectorIndexInsertBatch {
  public:
   using Entries = std::vector<vector_index::VectorLSMInsertEntry<Vector>>;
+  // Otherwise std::vector copies the buffered vectors each time entries_ grows.
+  static_assert(std::is_nothrow_move_constructible_v<typename Entries::value_type>);
 
   DocVectorIndexInsertBatchImpl(
       vector_index::StoreVectorPayload store_payload, size_t tenant_components,
