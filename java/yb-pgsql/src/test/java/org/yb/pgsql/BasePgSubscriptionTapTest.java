@@ -1,0 +1,468 @@
+// Copyright (c) YugabyteDB, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.  You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software distributed under the License
+// is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
+// or implied.  See the License for the specific language governing permissions and limitations
+// under the License.
+//
+package org.yb.pgsql;
+
+import static org.yb.AssertionWrappers.fail;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.InputStreamReader;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import org.apache.commons.io.FileUtils;
+import org.junit.AfterClass;
+import org.junit.Assume;
+import org.junit.Before;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.yb.client.IsInitDbDoneResponse;
+import org.yb.client.TestUtils;
+import org.yb.minicluster.MiniYBCluster;
+import org.yb.minicluster.MiniYBClusterBuilder;
+import org.yb.util.EnvAndSysPropertyUtil;
+import org.yb.util.ProcessUtil;
+
+/**
+ * Runs the logical replication subscriber TAP tests (src/postgres/src/test/yb_subscription) as
+ * JUnit tests, one per .pl file, between two YugabyteDB clusters.
+ *
+ * The harness (SubscriptionCommon.pm) needs two separate clusters rather than two databases of
+ * one: both nodes use the database 'postgres', and the publisher and subscriber each get reset
+ * as a whole between tests.  The base class's miniCluster is the subscriber; the publisher is a
+ * second MiniYBCluster that lives for the whole class.  Both are kept across tests, since the
+ * harness resets them itself, and recreated only after a failure so one broken test does not
+ * leave state for the next.
+ *
+ * Both clusters get the flags start_yb_clusters.sh gives them in its pgoutput mode; see the
+ * yb_subscription README for why each one is needed.
+ */
+public abstract class BasePgSubscriptionTapTest extends BasePgSQLTest {
+  private static final Logger LOG = LoggerFactory.getLogger(BasePgSubscriptionTapTest.class);
+
+  protected static final File YB_TAP_DIR =
+      new File(TestUtils.findYbRootDir(), "src/postgres/src/test/yb_subscription");
+  protected static final File PG_TAP_DIR =
+      new File(TestUtils.findYbRootDir(), "src/postgres/src/test/subscription");
+
+  // The publisher, started after the subscriber and torn down with it.
+  protected static MiniYBCluster publisherCluster;
+
+  // False from the start of a test until it passes or skips, so cleanUpAfter can tell a failed
+  // (or timed out) test and recreate both clusters.
+  private static boolean lastTestSucceeded = true;
+
+  // Tests that cannot run against these clusters at all, whatever the build.  They build extra
+  // local nodes with initdb, which YugabyteDB's initdb cannot do standalone, and BAIL_OUT.
+  private static final Map<String, String> NEEDS_LOCAL_INITDB = new TreeMap<>();
+  static {
+    for (String t : new String[] {"022_twophase_cascade", "030_origin",
+                                  "038_walsnd_shutdown_timeout", "100_bugs"}) {
+      NEEDS_LOCAL_INITDB.put(t, "builds extra local PostgreSQL nodes with initdb, which "
+          + "YugabyteDB's initdb cannot do standalone");
+    }
+  }
+
+  // Tests that run but are known to fail with a YugabyteDB publisher and subscriber, for reasons
+  // already understood and tracked outside this suite.  Reported as skipped so the suite stays
+  // green; set YB_TAP_RUN_KNOWN_FAILURES=1 to run them.
+  private static final Map<String, String> KNOWN_FAILURES = new TreeMap<>();
+  static {
+    KNOWN_FAILURES.put("003_constraints", "column trigger (#6)");
+    KNOWN_FAILURES.put("013_partition",
+        "replica trigger records INSERT for UPDATE (#11, #14)");
+    KNOWN_FAILURES.put("020_messages",
+        "expects 'logical decoding messages are not supported', which no build emits");
+    KNOWN_FAILURES.put("027_nosuperuser", "hash partitioning (#7)");
+    KNOWN_FAILURES.put("031_column_list", "#9, #25");
+    KNOWN_FAILURES.put("037_except",
+        "#1, then 'getting logical slot changes is unavailable' (slot query API is off)");
+    KNOWN_FAILURES.put("207_yb_tablesync_resume_snapshot",
+        "on a MiniCluster the apply worker is held again before it answers the resumed "
+        + "tablesync worker on all 10 restarts (#2); passes on yugabyted clusters");
+  }
+
+  private static final Pattern PLAN_RE =
+      Pattern.compile("^1\\.\\.(\\d+)(?:\\s*#\\s*(?i:skip)\\s*(.*))?$");
+  private static final Pattern NOT_OK_RE = Pattern.compile("^not ok \\d+.*");
+  private static final Pattern TODO_RE = Pattern.compile("#\\s*TODO\\b", Pattern.CASE_INSENSITIVE);
+  private static final Pattern OK_TODO_RE = Pattern.compile("^ok \\d+.*#\\s*TODO\\b",
+      Pattern.CASE_INSENSITIVE);
+
+  @Override
+  public int getTestMethodTimeoutSec() {
+    // 270 alone holds connections quiet for longer than wal_sender_timeout several times.
+    return 1800;
+  }
+
+  @Override
+  protected int getReplicationFactor() {
+    return 1;
+  }
+
+  @Override
+  protected int getInitialNumMasters() {
+    return 1;
+  }
+
+  // One tserver: 206 builds connection strings for other nodes by swapping only the host, which
+  // reaches nothing in a MiniCluster where every tserver has its own port too.
+  @Override
+  protected int getInitialNumTServers() {
+    return 1;
+  }
+
+  // The replica identity a cluster's new tables get.  The publisher's is the variable under test.
+  protected String publisherReplicaIdentity() {
+    return "DEFAULT";
+  }
+
+  /** Extra ysql_pg_conf_csv settings for the subscriber only. */
+  protected List<String> extraSubscriberPgConf() {
+    return Collections.emptyList();
+  }
+
+  @Override
+  protected Map<String, String> getMasterFlags() {
+    Map<String, String> flagMap = super.getMasterFlags();
+    flagMap.put("TEST_dcheck_for_missing_schema_packing", "false");
+    flagMap.put("ysql_yb_enable_pg_subscription", "true");
+    flagMap.put("ysql_yb_publish_ddl_queue", "true");
+    flagMap.put("ysql_yb_allow_replication_slot_lsn_types", "true");
+    flagMap.put("ysql_yb_enable_advisory_locks", "true");
+    putYugabytedDefaults(flagMap);
+    return flagMap;
+  }
+
+  @Override
+  protected Map<String, String> getTServerFlags() {
+    return tserverFlags("subscriber", "DEFAULT", extraSubscriberPgConf());
+  }
+
+  private Map<String, String> tserverFlags(String role, String replicaIdentity,
+                                           List<String> extraPgConf) {
+    Map<String, String> flagMap = super.getTServerFlags();
+    flagMap.put("ysql_yb_enable_replication_commands", "true");
+    flagMap.put("ysql_yb_enable_pg_subscription", "true");
+    flagMap.put("ysql_yb_publish_ddl_queue", "true");
+    flagMap.put("ysql_yb_use_commit_time_ht_in_replication", "true");
+    flagMap.put("ysql_yb_allow_replication_slot_lsn_types", "true");
+    flagMap.put("ysql_yb_enable_advisory_locks", "true");
+    flagMap.put("ysql_yb_default_replica_identity", replicaIdentity);
+    flagMap.put("TEST_dcheck_for_missing_schema_packing", "false");
+    flagMap.put("cdc_enable_intra_transactional_before_image", "true");
+    flagMap.put("ysql_enable_auto_analyze", "false");
+    putYugabytedDefaults(flagMap);
+    appendToYsqlPgConf(flagMap, "yb_enable_pg_subscription=on");
+    appendToYsqlPgConf(flagMap, "max_logical_replication_workers=6");
+    appendToYsqlPgConf(flagMap, "yb_enable_replication_slot_exclusive_lock=on");
+    appendToYsqlPgConf(flagMap, "wal_sender_timeout=6s");
+    appendToYsqlPgConf(flagMap, "yb_enable_cbo=on");
+    appendToYsqlPgConf(flagMap, "yb_default_replica_identity=" + replicaIdentity);
+    // Tests read the servers' logs through pg_current_logfile(), which is empty unless the
+    // logging collector is on.  The tserver turns it on only when it logs to files itself, and
+    // MiniCluster's --logtostderr comes last on the command line, so turn it on here instead.
+    // Postgres output then goes to this directory rather than to the test log.
+    File logDir = new File(TestUtils.getBaseTmpDir(),
+        "pg_subscription_tap_logs/" + role + "-" + System.nanoTime());
+    logDir.mkdirs();
+    appendToYsqlPgConf(flagMap, "logging_collector=on");
+    appendToYsqlPgConf(flagMap, "log_directory='" + logDir.getPath() + "'");
+    for (String conf : extraPgConf) {
+      appendToYsqlPgConf(flagMap, conf);
+    }
+    return flagMap;
+  }
+
+  // Defaults the suite is characterized with under start_yb_clusters.sh that a MiniCluster does
+  // not have.  Transactional DDL is on by default in release builds and off in debug ones; the
+  // flag validators tie these four together on masters and tservers alike.
+  private static void putYugabytedDefaults(Map<String, String> flagMap) {
+    // yugabyted turns read committed on.  Without it 207's triggers poll for gate rows that the
+    // worker's REPEATABLE READ snapshot never sees.
+    flagMap.put("yb_enable_read_committed_isolation", "true");
+    flagMap.put("ysql_yb_ddl_transaction_block_enabled", "true");
+    flagMap.put("enable_object_locking_for_table_locks", "true");
+    flagMap.put("ysql_enable_concurrent_ddl", "true");
+    flagMap.put("ysql_yb_enable_ddl_savepoint_support", "true");
+  }
+
+  @Before
+  public void startPublisherBefore() throws Exception {
+    if (publisherCluster != null) {
+      return;
+    }
+    LOG.info("Starting the publisher cluster");
+    publisherCluster = new MiniYBClusterBuilder()
+        .numMasters(1)
+        .numTservers(1)
+        .replicationFactor(1)
+        .numShardsPerTServer(getNumShardsPerTServer())
+        .defaultTimeoutMs(DEFAULT_SLEEP)
+        .testClassName(getClass().getName() + "-publisher")
+        .masterFlags(getMasterFlags())
+        .commonTServerFlags(
+            tserverFlags("publisher", publisherReplicaIdentity(), Collections.emptyList()))
+        .enableYsql(true)
+        .build();
+    if (!publisherCluster.waitForTabletServers(1)) {
+      fail("The publisher's tablet server never registered");
+    }
+    TestUtils.waitFor(() -> {
+      IsInitDbDoneResponse resp = publisherCluster.getClient().getIsInitDbDone();
+      String error = resp.getInitDbError();
+      if (resp.hasError() || (error != null && !error.isEmpty())) {
+        throw new RuntimeException("publisher initdb failed: " + error);
+      }
+      return resp.isDone();
+    }, 600000);
+    TestUtils.waitFor(() -> runYsqlsh(publisherConnstr(), "SELECT 1") == 0, 120000);
+  }
+
+  // initPostgresBefore creates the test role before every test, and the cluster outlives a test.
+  @Override
+  protected Connection createTestRole() throws Exception {
+    try (Connection conn = getConnectionBuilder().withUser(DEFAULT_PG_USER).connect();
+         Statement stmt = conn.createStatement();
+         ResultSet rs = stmt.executeQuery(
+             "SELECT 1 FROM pg_roles WHERE rolname = '" + TEST_PG_USER + "'")) {
+      if (rs.next()) {
+        return getConnectionBuilder().connect();
+      }
+    }
+    return super.createTestRole();
+  }
+
+  @Override
+  public void cleanUpAfter() throws Exception {
+    // Unlike BasePgSQLTest, keep the clusters for the next test unless this one failed.
+    if (!lastTestSucceeded) {
+      LOG.info("Recreating both clusters after a failed test");
+      markClusterNeedsRecreation();
+      destroyPublisher();
+    }
+  }
+
+  @AfterClass
+  public static void destroyPublisherAfterClass() throws Exception {
+    destroyPublisher();
+  }
+
+  private static void destroyPublisher() throws Exception {
+    if (publisherCluster != null) {
+      publisherCluster.shutdown();
+      publisherCluster = null;
+    }
+  }
+
+  /** Every TAP test the shell runner would run: upstream files, with the YB copy winning. */
+  protected static List<Object[]> discoverTapTests() {
+    TreeSet<String> names = new TreeSet<>();
+    for (File dir : new File[] {new File(PG_TAP_DIR, "t"), new File(YB_TAP_DIR, "t")}) {
+      File[] files = dir.listFiles((d, n) -> n.endsWith(".pl"));
+      if (files == null) {
+        throw new IllegalStateException("No TAP tests found in " + dir);
+      }
+      for (File f : files) {
+        names.add(f.getName().replaceFirst("\\.pl$", ""));
+      }
+    }
+    List<Object[]> params = new ArrayList<>();
+    for (String name : names) {
+      params.add(new Object[] {name});
+    }
+    return params;
+  }
+
+  private static File resolveTapFile(String name) {
+    File yb = new File(YB_TAP_DIR, "t/" + name + ".pl");
+    return yb.exists() ? yb : new File(PG_TAP_DIR, "t/" + name + ".pl");
+  }
+
+  private static String connstr(MiniYBCluster cluster) {
+    InetSocketAddress addr = cluster.getPostgresContactPoints().get(0);
+    return String.format("host=%s port=%d user=%s", addr.getHostString(), addr.getPort(),
+                         DEFAULT_PG_USER);
+  }
+
+  protected String publisherConnstr() {
+    return connstr(publisherCluster);
+  }
+
+  protected String subscriberConnstr() {
+    return connstr(miniCluster) + " dbname=yugabyte";
+  }
+
+  private File ysqlsh() {
+    return new File(pgBinDir, "ysqlsh");
+  }
+
+  private int runYsqlsh(String connstr, String sql) throws Exception {
+    Process p = new ProcessBuilder(ysqlsh().getPath(), connstr + " dbname=yugabyte", "-XAtq",
+                                   "-c", sql)
+        .redirectErrorStream(true).redirectOutput(new File("/dev/null")).start();
+    return p.waitFor(60, TimeUnit.SECONDS) ? p.exitValue() : -1;
+  }
+
+  /**
+   * A configure setting from the PostgreSQL build, as the PostgreSQL makefiles would export it:
+   * the upstream tests read some from the environment and die if they are unset.
+   */
+  private static String pgConfigureVar(String name, String dflt) throws Exception {
+    File makefile = new File(TestUtils.getBuildRootDir(), "postgres_build/src/Makefile.global");
+    if (makefile.exists()) {
+      Pattern re = Pattern.compile("^" + name + "\\s*=\\s*(\\S*)");
+      for (String line : Files.readAllLines(makefile.toPath(), StandardCharsets.UTF_8)) {
+        Matcher m = re.matcher(line);
+        if (m.find() && !m.group(1).isEmpty()) {
+          return m.group(1);
+        }
+      }
+    }
+    return dflt;
+  }
+
+  private static String publisherTserverRpcAddr() {
+    return publisherCluster.getTabletServers().keySet().iterator().next().toString();
+  }
+
+  /**
+   * Runs one TAP file to completion and turns its result into a JUnit one: pass, skip (a
+   * skip_all plan) or fail.  Like prove, a failing test marked # TODO counts as passing.
+   */
+  protected void runTapTest(String name) throws Exception {
+    lastTestSucceeded = false;
+
+    String skip = NEEDS_LOCAL_INITDB.get(name);
+    if (skip == null && KNOWN_FAILURES.containsKey(name) &&
+        !EnvAndSysPropertyUtil.isEnvVarOrSystemPropertyTrue("YB_TAP_RUN_KNOWN_FAILURES")) {
+      skip = "known failure: " + KNOWN_FAILURES.get(name)
+          + " (set YB_TAP_RUN_KNOWN_FAILURES=1 to run it)";
+    }
+    if (skip != null) {
+      lastTestSucceeded = true;
+      Assume.assumeTrue(name + ": " + skip, false);
+    }
+
+    File tapFile = resolveTapFile(name);
+    File testDir = new File(TestUtils.getBaseTmpDir(), "pg_subscription_tap/" + name);
+    FileUtils.deleteQuietly(testDir);
+    new File(testDir, "tmp_check").mkdirs();
+    new File(testDir, "log").mkdirs();
+
+    String perl = System.getenv("YB_TAP_PERL");
+    if (perl == null || perl.isEmpty()) {
+      perl = "perl";
+    }
+    List<String> cmd = new ArrayList<>();
+    cmd.add(perl);
+    cmd.add("-I" + new File(PG_TAP_DIR.getParentFile(), "perl"));
+    cmd.add("-I" + YB_TAP_DIR);
+    // -M runs before the script body, so Cluster->new() is patched before the test calls it.
+    cmd.add("-MSubscriptionCommon");
+    cmd.add(tapFile.getPath());
+
+    ProcessBuilder pb = new ProcessBuilder(cmd).directory(YB_TAP_DIR).redirectErrorStream(true);
+    Map<String, String> env = pb.environment();
+    env.put("PATH", pgBinDir + File.pathSeparator + env.getOrDefault("PATH", ""));
+    env.put("PG_PUBLISHER_CONNSTR", publisherConnstr());
+    env.put("PG_PUBLISHER_PSQL_PATH", ysqlsh().getPath());
+    env.put("YB_SUBSCRIBER_CONNSTR", subscriberConnstr());
+    env.put("YB_YSQLSH_PATH", ysqlsh().getPath());
+    env.put("YB_PUBLISHER_TSERVER_RPC_ADDR", publisherTserverRpcAddr());
+    // The server is handed paths under these, so they must be absolute.
+    env.put("TESTDIR", testDir.getPath());
+    env.put("TESTDATADIR", new File(testDir, "tmp_check").getPath());
+    env.put("TESTLOGDIR", new File(testDir, "log").getPath());
+    env.put("with_icu", pgConfigureVar("with_icu", "no"));
+    env.put("enable_injection_points", pgConfigureVar("enable_injection_points", "no"));
+
+    LOG.info("Running TAP test {}: {}", name, String.join(" ", cmd));
+    long start = System.currentTimeMillis();
+    Process proc = pb.start();
+    int pid = ProcessUtil.pidOfProcess(proc);
+    List<String> failures = new ArrayList<>();
+    List<String> todoPasses = new ArrayList<>();
+    String plan = null;
+    String skipReason = null;
+    boolean bailedOut = false;
+    int exitCode;
+    try {
+      try (BufferedReader reader = new BufferedReader(
+               new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+        String line;
+        while ((line = reader.readLine()) != null) {
+          LOG.info("tap|{}| {}", name, line);
+          Matcher planMatcher = PLAN_RE.matcher(line);
+          if (planMatcher.matches()) {
+            plan = planMatcher.group(1);
+            skipReason = planMatcher.group(2);
+          } else if (NOT_OK_RE.matcher(line).matches() && !TODO_RE.matcher(line).find()) {
+            failures.add(line);
+          } else if (OK_TODO_RE.matcher(line).find()) {
+            todoPasses.add(line);
+          } else if (line.startsWith("Bail out!")) {
+            bailedOut = true;
+          }
+        }
+      }
+      exitCode = proc.waitFor();
+    } finally {
+      // A JUnit timeout interrupts this thread; take the test and its psql children down too.
+      if (proc.isAlive()) {
+        new ProcessBuilder("pkill", "-KILL", "-P", Integer.toString(pid)).start().waitFor();
+        proc.destroyForcibly();
+      }
+    }
+    LOG.info("TAP test {} exited with {} after {} s", name, exitCode,
+             (System.currentTimeMillis() - start) / 1000);
+    if (!todoPasses.isEmpty()) {
+      LOG.info("TAP test {}: TODO tests that now pass: {}", name, todoPasses);
+    }
+
+    if (exitCode == 0 && "0".equals(plan)) {
+      lastTestSucceeded = true;
+      Assume.assumeTrue(name + " skipped itself: " + skipReason, false);
+    }
+    List<String> problems = new ArrayList<>();
+    if (exitCode != 0) {
+      problems.add("exit code " + exitCode);
+    }
+    if (bailedOut) {
+      problems.add("bailed out");
+    }
+    if (plan == null) {
+      problems.add("no TAP plan");
+    }
+    if (!failures.isEmpty()) {
+      problems.add("failed: " + failures);
+    }
+    if (!problems.isEmpty()) {
+      fail("TAP test " + name + " (" + tapFile + "): " + String.join("; ", problems));
+    }
+    lastTestSucceeded = true;
+  }
+}

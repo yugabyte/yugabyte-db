@@ -37,6 +37,22 @@ with PG_PUBLISHER_CONNSTR, PG_PUBLISHER_PSQL_PATH, YB_SUBSCRIBER_CONNSTR and
 YB_YSQLSH_PATH exported.  run_subscription_tap_manual.sh does the same without
 the environment checks, for driving the pieces by hand.
 
+Running under JUnit
+-------------------
+
+org.yb.pgsql.TestPgSubscriptionTap runs every test here, and every upstream
+one this directory does not override, as one JUnit test per file between two
+MiniClusters started with the flags below (pgoutput mode):
+
+    ./yb_build.sh release --java-test \
+      'org.yb.pgsql.TestPgSubscriptionTap#testTap[001_rep_changes]'
+
+A new .pl file in either t/ directory is picked up without a Java change.
+TestPgSubscriptionTapYbOutput runs 203 in yboutput mode.  Perl needs IPC::Run
+(PERL5LIB is passed through; YB_TAP_PERL picks the interpreter).  The class
+skips the tests that need a local initdb and a list of known failures, each
+with its reason; YB_TAP_RUN_KNOWN_FAILURES=1 runs the latter.
+
 Subscriber flags
 ----------------
 
