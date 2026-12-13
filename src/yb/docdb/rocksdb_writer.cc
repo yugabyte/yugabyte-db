@@ -1523,9 +1523,6 @@ Status NonTransactionalBatchWriter::Apply(rocksdb::DirectWriteHandler& handler) 
   FlushSchemaVersion();
   if (vector_indexes_updater_) {
     RETURN_NOT_OK(vector_indexes_updater_->Complete());
-    // The indexes copied the vectors, so do not keep them while the op waits for its intents DB
-    // write.
-    vector_indexes_updater_.reset();
   }
 
   if (put_batch_.has_delete_vector_ids()) {
@@ -1707,7 +1704,7 @@ Status VectorIndexesUpdater::Feed(
         column_id = VERIFY_RESULT(ColumnId::Decode(&column_id_slice));
         auto ybctid = key.Prefix(sizes.doc_key_size).WithoutPrefix(sizes.prefix_size);
         DocVectorIndex::ApplyReverseEntry(
-            handler, ybctid, value, write_time_,
+            handler, ybctid, dockv::EncodedDocVectorValue::FromSlice(value).id, write_time_,
             column_id, key.Prefix(sizes.prefix_size));
         need_reverse_entry = false; // Apply only once, not during vector index processing.
       }
@@ -1728,18 +1725,12 @@ Status VectorIndexesUpdater::Feed(
             auto ybctid = key.Prefix(sizes.doc_key_size).WithoutPrefix(
                 vector_index.indexed_table_key_prefix().size());
             if (ApplyToVectorIndex(i)) {
-              auto& batch = batches_[i];
-              batch.should_apply = true;
-              batch.entries.push_back(DocVectorIndexInsertEntry {
-                .value = ValueBuffer(value.WithoutPrefix(1)),
-                .ybctid = KeyBuffer(ybctid),
-                .write_time = write_time_,
-              });
+              RETURN_NOT_OK(Batch(i).Add(value.WithoutPrefix(1), ybctid, write_time_));
             }
             if (need_reverse_entry &&
                 VERIFY_RESULT(TableWritesVectorReverseMapping(key.Prefix(sizes.prefix_size)))) {
               DocVectorIndex::ApplyReverseEntry(
-                  handler, ybctid, value, write_time_);
+                  handler, ybctid, dockv::EncodedDocVectorValue::FromSlice(value).id, write_time_);
               need_reverse_entry = false; // Apply only once, not for every vector index.
             }
           }
@@ -1838,7 +1829,7 @@ Status VectorIndexesUpdater::FeedPackedRowTableOwnedReverseMapping(
     if (!is_null && apply_to_storages_.TestRegularDB() &&
         VERIFY_RESULT(TableWritesVectorReverseMapping(table_key_prefix))) {
       DocVectorIndex::ApplyReverseEntry(
-          handler, ybctid, *column_value, write_time_,
+          handler, ybctid, dockv::EncodedDocVectorValue::FromSlice(*column_value).id, write_time_,
           column_id, table_key_prefix);
     }
 
@@ -1852,14 +1843,10 @@ Status VectorIndexesUpdater::FeedPackedRowTableOwnedReverseMapping(
           table_key_prefix == vector_index.indexed_table_key_prefix() &&
           IntentApplyShouldUpdateVectorIndex(vector_index, write_time_.hybrid_time()) &&
           ApplyToVectorIndex(index_idx)) {
-        auto& batch = batches_[index_idx];
-        batch.should_apply = true;
+        auto& batch = Batch(index_idx);
         if (!is_null) {
-          batch.entries.push_back(DocVectorIndexInsertEntry {
-            .value = ValueBuffer(column_value->WithoutPrefix(kValuePrefixToStrip)),
-            .ybctid = KeyBuffer(ybctid),
-            .write_time = write_time_,
-          });
+          RETURN_NOT_OK(batch.Add(
+              column_value->WithoutPrefix(kValuePrefixToStrip), ybctid, write_time_));
         }
       }
     }
@@ -1891,20 +1878,15 @@ Status VectorIndexesUpdater::FeedPackedRowLegacyVectorIndexes(
       prev_index_column_id = vector_index.column_id();
       column_value = decoder.FetchValue(prev_index_column_id);
     }
-    if (ApplyToVectorIndex(i)) {
-      batches_[i].should_apply = true;
-    }
+    auto* batch = ApplyToVectorIndex(i) ? &Batch(i) : nullptr;
     if (column_value.IsNull()) {
       VLOG_WITH_FUNC(3) << "Ignoring null vector value, key: '" << key.ToDebugHexString() << "'";
       continue;
     }
 
-    if (ApplyToVectorIndex(i)) {
-      batches_[i].entries.push_back(DocVectorIndexInsertEntry {
-        .value = ValueBuffer(column_value->WithoutPrefix(kValuePrefixToStrip)),
-        .ybctid = KeyBuffer(ybctid),
-        .write_time = write_time_,
-      });
+    if (batch) {
+      RETURN_NOT_OK(batch->Add(
+          column_value->WithoutPrefix(kValuePrefixToStrip), ybctid, write_time_));
     }
 
     if (apply_to_storages_.TestRegularDB() &&
@@ -1914,7 +1896,8 @@ Status VectorIndexesUpdater::FeedPackedRowLegacyVectorIndexes(
           std::max(columns_added_to_vector_index.size(), column_index + 1));
       if (!columns_added_to_vector_index.test_set(column_index)) {
         DocVectorIndex::ApplyReverseEntry(
-            handler, ybctid, *column_value, write_time_);
+            handler, ybctid, dockv::EncodedDocVectorValue::FromSlice(*column_value).id,
+            write_time_);
       }
     }
   }
@@ -1944,17 +1927,26 @@ Status VectorIndexesUpdater::Complete() {
     // Bootstrap replays an op into the index until the index flushes it, and decodes its rows with
     // their schema packings. So insert even when all vectors are NULL: the frontiers keep the
     // schema versions, and so the packings.
-    const auto& batch = batches_[i];
-    if (batch.should_apply) {
+    auto& batch = batches_[i];
+    if (batch) {
       InsertOptions options = {
         .frontiers = &frontiers_,
         .reservation_mode = rocksdb::Cache::ReservationMode::kAlways,
         .chunk_holds = &chunk_holds_,
       };
-      RETURN_NOT_OK((*indexes_)[i]->Insert(batch.entries, options));
+      RETURN_NOT_OK((*indexes_)[i]->Insert(std::move(*batch), options));
+      batch.reset();
     }
   }
   return Status::OK();
+}
+
+DocVectorIndexInsertBatch& VectorIndexesUpdater::Batch(size_t index) {
+  auto& batch = batches_[index];
+  if (!batch) {
+    batch = (*indexes_)[index]->CreateInsertBatch();
+  }
+  return *batch;
 }
 
 } // namespace yb::docdb

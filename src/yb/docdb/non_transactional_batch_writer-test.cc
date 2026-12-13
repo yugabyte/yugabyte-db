@@ -41,6 +41,15 @@ static const char* kTxnId = "0000000000000001";
 // else is unreachable on this path and fatal if called.
 class CountingVectorIndex : public DocVectorIndex {
  public:
+  struct CountingBatch : public DocVectorIndexInsertBatch {
+    Status Add(Slice value, Slice ybctid, DocHybridTime write_time) override {
+      ++num_entries;
+      return Status::OK();
+    }
+
+    size_t num_entries = 0;
+  };
+
   CountingVectorIndex(Slice table_key_prefix, ColumnId column_id, HybridTime hybrid_time)
       : table_key_prefix_(table_key_prefix.ToBuffer()), column_id_(column_id),
         hybrid_time_(hybrid_time) {}
@@ -49,11 +58,15 @@ class CountingVectorIndex : public DocVectorIndex {
   ColumnId column_id() const override { return column_id_; }
   HybridTime hybrid_time() const override { return hybrid_time_; }
   uint64_t split_generation() const override { return 0; }
+  DocVectorIndexInsertBatchPtr CreateInsertBatch() const override {
+    return std::make_unique<CountingBatch>();
+  }
   Result<size_t> Insert(
-      const DocVectorIndexInsertEntries& entries, const InsertOptions& options) override {
-    inserted_entries_ += entries.size();
+      DocVectorIndexInsertBatch&& batch, const InsertOptions& options) override {
+    auto num_entries = down_cast<CountingBatch&>(batch).num_entries;
+    inserted_entries_ += num_entries;
     ++insert_calls_;
-    return entries.size();
+    return num_entries;
   }
   size_t inserted_entries() const { return inserted_entries_; }
   size_t insert_calls() const { return insert_calls_; }
