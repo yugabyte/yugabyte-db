@@ -605,7 +605,11 @@ void AsyncAlterTable::HandleResponse(int attempt) {
             master_->catalog_manager()->PopulateCDCStateTableWithCDCSDKSnapshotSafeOpIdDetails(
                 table(), tablet_id(), cdc_sdk_stream_id_, resp_.cdc_sdk_snapshot_safe_op_id(),
                 HybridTime::FromPB(resp_.propagated_hybrid_time()),
-                cdc_sdk_require_history_cutoff_),
+                cdc_sdk_require_history_cutoff_,
+                cdc_alter_batch_tracker_
+                    ? cdc_alter_batch_tracker_->update_existing_tablet_row_only()
+                    : UpdateExistingTabletRowOnly::kFalse,
+                cdc_alter_batch_tracker_ ? cdc_alter_batch_tracker_->active_time() : std::nullopt),
             Format(
               "$0 failed while populating cdc_state table in AsyncAlterTable::HandleResponse. "
               "Response $1", description(),
