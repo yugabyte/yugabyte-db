@@ -975,15 +975,14 @@ void PublicationVerificationTask::CreateAndStartTask(
 }
 
 Status PublicationVerificationTask::FirstStep() {
-  // Schedule verify transaction with some delay.
-  this->ScheduleNextStepWithDelay(
-      [this] { return VerifyTransaction(); }, "VerifyTransaction",
-      MonoDelta::FromMilliseconds(FLAGS_ysql_transaction_bg_task_wait_ms));
+  TransactionPending();
   return Status::OK();
 }
 
 void PublicationVerificationTask::TransactionPending() {
-  this->ScheduleNextStep([this] { return VerifyTransaction(); }, "VerifyTransaction");
+  this->ScheduleNextStepWithDelay(
+      [this] { return VerifyTransaction(); }, "VerifyTransaction",
+      MonoDelta::FromMilliseconds(FLAGS_ysql_transaction_bg_task_wait_ms));
 }
 
 Status PublicationVerificationTask::ValidateRunnable() {
