@@ -11,12 +11,14 @@
 // under the License.
 //
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <vector>
 
 #include "yb/vector_index/distance.h"
+#include "yb/vector_index/float_distance.h"
 
 #include "yb/util/random_util.h"
 #include "yb/util/test_util.h"
@@ -71,6 +73,49 @@ TEST_F(DistanceTest, IsZeroVector) {
   ASSERT_FALSE(IsZeroVector(std::vector<float>{0, 0, kDenormMin}));
   ASSERT_TRUE(IsZeroVector(std::vector<uint8_t>(4)));
   ASSERT_FALSE(IsZeroVector(std::vector<uint8_t>{0, 0, 1}));
+}
+
+// Every float distance function this CPU runs must match the reference functions up to rounding,
+// including dimensions that leave a tail after the vectorized part.
+TEST_F(DistanceTest, FloatDistanceFunctions) {
+  std::normal_distribution<float> distribution;
+  auto& rng = ThreadLocalRandom();
+  std::vector<size_t> dimensions_list;
+  for (size_t dimensions = 1; dimensions <= 130; ++dimensions) {
+    dimensions_list.push_back(dimensions);
+  }
+  dimensions_list.insert(dimensions_list.end(), {1535, 1536, 2049});
+  for (auto kind : DistanceKindList()) {
+    auto reference = GetDistanceFunction<FloatVector, float>(kind);
+    auto implementations = TEST_FloatDistanceImplementations(kind);
+    ASSERT_TRUE(std::ranges::any_of(implementations, [kind](const auto& implementation) {
+      return implementation.second == GetFloatDistanceFunction(kind);
+    })) << AsString(kind);
+    for (const auto& [isa, function] : implementations) {
+      LOG(INFO) << "Checking " << isa << ", " << AsString(kind);
+      for (auto dimensions : dimensions_list) {
+        FloatVector lhs(dimensions);
+        FloatVector rhs(dimensions);
+        for (size_t i = 0; i != dimensions; ++i) {
+          lhs[i] = distribution(rng);
+          rhs[i] = distribution(rng);
+        }
+        auto expected = reference(lhs, rhs);
+        auto actual = function(lhs.data(), rhs.data(), &dimensions);
+        // The sums reach about dimensions in magnitude, and reordering them changes the last bits.
+        ASSERT_NEAR(actual, expected, 1e-5 * (dimensions + 1))
+            << isa << ", " << AsString(kind) << ", dimensions: " << dimensions;
+      }
+      FloatVector zero(8);
+      FloatVector one(8);
+      one[3] = 1;
+      size_t dimensions = 8;
+      ASSERT_EQ(function(zero.data(), zero.data(), &dimensions), reference(zero, zero))
+          << isa << ", " << AsString(kind);
+      ASSERT_EQ(function(zero.data(), one.data(), &dimensions), reference(zero, one))
+          << isa << ", " << AsString(kind);
+    }
+  }
 }
 
 }  // namespace yb::vector_index
