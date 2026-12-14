@@ -568,6 +568,29 @@ SET yb_format_funcs_include_yb_metadata = off;
 \set Q4 '<= (1, 9)'
 \set query 'SELECT a, b FROM row_cmp_colo_:R WHERE (a, b) :Q ORDER BY a, b;'
 \i :run_query
+-- A row bound on top of equality on every key column.  PgGate looks such rows
+-- up by ybctid and drops each ybctid that falls outside the row bound (#40821).
+EXPLAIN (COSTS OFF) SELECT a, b FROM row_cmp_colo_true
+    WHERE a = 1 AND b = 1 AND (a, b) <= (2, 2);
+\set Q1 'a = 1 AND b = 1 AND (a, b) <= (2, 2)'
+\set Q2 'a = 1 AND b = 1 AND (a, b) < (2, 2)'
+\set Q3 'a = 1 AND b = 1 AND (a, b) <= (1, 1)'
+\set Q4 'a = 1 AND b IN (1, 9) AND (a, b) <= (2, 2)'
+\set Q5 'a = 1 AND b = 1 AND (a, b) >= (0, 0) AND (a, b) <= (2, 2)'
+\set query 'SELECT a, b FROM row_cmp_colo_:R WHERE :Q ORDER BY a, b;'
+\i :run_query
+\set Q1 'a = 1 AND b = 1 AND (a, b) < (1, 1)'
+\set Q2 'a = 1 AND b = 1 AND (a, b) >= (1, 1)'
+\set Q3 'a = 1 AND b = 1 AND (a, b) > (1, 1)'
+\set Q4 'a = 1 AND b = 1 AND (a, b) > (5, 5)'
+\unset Q5
+\i :run_query
+SET plan_cache_mode = force_generic_plan;
+\set query 'PREPARE row_cmp_:R (int, int, int, int) AS SELECT a, b FROM row_cmp_colo_:R WHERE a = $1 AND b = $2 AND (a, b) <= ($3, $4);'
+\i :run_query
+\set query 'EXECUTE row_cmp_:R (1, 1, 2, 2);'
+\i :run_query
+RESET plan_cache_mode;
 
 \c yugabyte
 DROP DATABASE colocation_test;

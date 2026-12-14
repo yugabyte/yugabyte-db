@@ -218,12 +218,18 @@ LWPgsqlReadRequestPB& AsReadReq(const PgsqlOpPtr& op) {
 
 // Returns a checker telling whether a ybctid satisfies the given request bound. The bound's kind
 // is resolved once here, so the checker only compares the ybctid with the bound key.
-std::function<bool(Slice)> MakeBoundChecker(const LWPgsqlPartitionBound* bound, bool is_lower) {
+// A bound built from key values carries the table prefix of a colocated table (#40821), while a
+// ybctid never does. DocDB reads the bound the same with or without the prefix, so drop it here.
+std::function<bool(Slice)> MakeBoundChecker(
+    const LWPgsqlPartitionBound* bound, bool is_lower, Slice table_prefix) {
   if (!bound) {
     return [](Slice) { return true; };
   }
   DCHECK(!dockv::PartitionSchema::IsValidHashPartitionKeyBound(bound->key()));
-  const auto key = bound->key();
+  auto key = bound->key();
+  if (key.starts_with(table_prefix)) {
+    key.RemovePrefix(table_prefix.size());
+  }
   if (is_lower) {
     if (bound->is_inclusive()) {
       return [key](Slice ybctid) { return ybctid >= key; };
@@ -1072,12 +1078,14 @@ Status PgDocReadOp::DoPopulateByYbctidOps(const YbctidGenerator& generator, Keep
   VLOG(1) << "Row order " << (keep_order ? "is" : "is not") << " important";
   // The template carries the request bounds, so an out of bounds ybctid does not cause a clone.
   const auto& template_req = GetTemplateReadReq();
+  dockv::KeyBytes table_prefix;
+  dockv::DocKeyEncoder(&table_prefix).Schema(table_->schema());
   const auto satisfies_lower_bound = MakeBoundChecker(
       template_req.has_lower_bound() ? &template_req.lower_bound() : nullptr,
-      /* is_lower= */ true);
+      /* is_lower= */ true, table_prefix.AsSlice());
   const auto satisfies_upper_bound = MakeBoundChecker(
       template_req.has_upper_bound() ? &template_req.upper_bound() : nullptr,
-      /* is_lower= */ false);
+      /* is_lower= */ false, table_prefix.AsSlice());
   // This batch's operators, by partition. Operators left in pgsql_ops_ by a previous batch are
   // never assigned ybctids, as they may still be active.
   std::vector<PgsqlOpPtr> partition_ops(table_->GetPartitionListSize());
