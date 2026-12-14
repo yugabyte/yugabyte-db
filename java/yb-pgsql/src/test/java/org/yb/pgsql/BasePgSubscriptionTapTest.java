@@ -58,7 +58,9 @@ import org.yb.util.ProcessUtil;
  * leave state for the next.
  *
  * Both clusters get the flags start_yb_clusters.sh gives them in its pgoutput mode; see the
- * yb_subscription README for why each one is needed.
+ * yb_subscription README for why each one is needed.  The two flag sets are the same apart from
+ * the replica identity, so either cluster can publish and subscribe: 030_origin and 100_bugs put
+ * nodes that do both on each of them.
  */
 public abstract class BasePgSubscriptionTapTest extends BasePgSQLTest {
   private static final Logger LOG = LoggerFactory.getLogger(BasePgSubscriptionTapTest.class);
@@ -75,17 +77,6 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSQLTest {
   // (or timed out) test and recreate both clusters.
   private static boolean lastTestSucceeded = true;
 
-  // Tests that cannot run against these clusters at all, whatever the build.  They build extra
-  // local nodes with initdb, which YugabyteDB's initdb cannot do standalone, and BAIL_OUT.
-  private static final Map<String, String> NEEDS_LOCAL_INITDB = new TreeMap<>();
-  static {
-    for (String t : new String[] {"022_twophase_cascade", "030_origin",
-                                  "038_walsnd_shutdown_timeout", "100_bugs"}) {
-      NEEDS_LOCAL_INITDB.put(t, "builds extra local PostgreSQL nodes with initdb, which "
-          + "YugabyteDB's initdb cannot do standalone");
-    }
-  }
-
   // Tests that run but are known to fail with a YugabyteDB publisher and subscriber, for reasons
   // already understood and tracked outside this suite.  Reported as skipped so the suite stays
   // green; set YB_TAP_RUN_KNOWN_FAILURES=1 to run them.
@@ -97,9 +88,16 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSQLTest {
     KNOWN_FAILURES.put("020_messages",
         "expects 'logical decoding messages are not supported', which no build emits");
     KNOWN_FAILURES.put("027_nosuperuser", "hash partitioning (#7)");
+    KNOWN_FAILURES.put("030_origin",
+        "a YugabyteDB publisher ignores origin = none (yb_decode.c never calls FilterByOrigin), "
+        + "so A <-> B sends each row back to where it came from; then no conflict reports "
+        + "(#34102)");
     KNOWN_FAILURES.put("031_column_list", "#9, #25");
     KNOWN_FAILURES.put("037_except",
         "#1, then 'getting logical slot changes is unavailable' (slot query API is off)");
+    KNOWN_FAILURES.put("100_bugs",
+        "UNLOGGED tables are logged, so FOR ALL TABLES checks their replica identity (#3), "
+        + "then REPLICA IDENTITY USING INDEX, which YugabyteDB does not support");
     KNOWN_FAILURES.put("207_yb_tablesync_resume_snapshot",
         "on a MiniCluster the apply worker is held again before it answers the resumed "
         + "tablesync worker on all 10 restarts (#2); passes on yugabyted clusters");
@@ -356,15 +354,11 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSQLTest {
   protected void runTapTest(String name) throws Exception {
     lastTestSucceeded = false;
 
-    String skip = NEEDS_LOCAL_INITDB.get(name);
-    if (skip == null && KNOWN_FAILURES.containsKey(name) &&
+    if (KNOWN_FAILURES.containsKey(name) &&
         !EnvAndSysPropertyUtil.isEnvVarOrSystemPropertyTrue("YB_TAP_RUN_KNOWN_FAILURES")) {
-      skip = "known failure: " + KNOWN_FAILURES.get(name)
-          + " (set YB_TAP_RUN_KNOWN_FAILURES=1 to run it)";
-    }
-    if (skip != null) {
       lastTestSucceeded = true;
-      Assume.assumeTrue(name + ": " + skip, false);
+      Assume.assumeTrue(name + ": known failure: " + KNOWN_FAILURES.get(name)
+          + " (set YB_TAP_RUN_KNOWN_FAILURES=1 to run it)", false);
     }
 
     File tapFile = resolveTapFile(name);
@@ -393,6 +387,8 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSQLTest {
     env.put("YB_SUBSCRIBER_CONNSTR", subscriberConnstr());
     env.put("YB_YSQLSH_PATH", ysqlsh().getPath());
     env.put("YB_PUBLISHER_TSERVER_RPC_ADDR", publisherTserverRpcAddr());
+    // For connection strings a test builds itself from host and port (100_bugs).
+    env.put("PGUSER", "yugabyte");
     // The server is handed paths under these, so they must be absolute.
     env.put("TESTDIR", testDir.getPath());
     env.put("TESTDATADIR", new File(testDir, "tmp_check").getPath());
