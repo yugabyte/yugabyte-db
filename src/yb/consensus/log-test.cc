@@ -56,6 +56,7 @@
 #include "yb/util/size_literals.h"
 #include "yb/util/stopwatch.h"
 #include "yb/util/sync_point.h"
+#include "yb/util/test_thread_holder.h"
 
 DEFINE_NON_RUNTIME_int32(num_batches, 10000,
              "Number of batches to write to/read from the Log in TestWriteManyBatches");
@@ -1259,6 +1260,69 @@ TEST_F(LogTest, TestGCOfIndexChunks) {
   ASSERT_EQ(1, num_gced_segments);
 
   auto result = log_reader->LookupOpId(entries_per_chunk - 5);
+  ASSERT_TRUE(!result.ok() && result.status().IsNotFound()) << "unexpected result: " << result;
+}
+
+// With log_min_segments_to_retain=1, GC can delete every closed segment and leave only the active
+// one, which has no footer. The log index must still be GCed, or lookups of the deleted ops return
+// segments that no longer exist.
+TEST_F(LogTest, TestGCOfIndexWhenOnlyActiveSegmentRemains) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_min_segments_to_retain) = 1;
+  BuildLog();
+
+  // Closed segments hold 1.1-1.5 and 1.6-1.10; the active one holds 1.11-1.15.
+  OpIdPB op_id = MakeOpId(1, 1);
+  ASSERT_OK(AppendMultiSegmentSequence(
+      /* num_total_segments= */ 3, /* num_ops_per_segment= */ 5, &op_id, /* anchors= */ nullptr));
+
+  int num_gced_segments = 0;
+  ASSERT_OK(log_->TEST_GC(op_id.index(), &num_gced_segments));
+  ASSERT_EQ(2, num_gced_segments);
+
+  auto log_reader = ASSERT_RESULT(log_->GetLogReader());
+  auto result = log_reader->LookupOpWalSegmentNumber(10);
+  ASSERT_TRUE(!result.ok() && result.status().IsNotFound()) << "unexpected result: " << result;
+  ASSERT_EQ(yb::OpId(1, 11), ASSERT_RESULT(log_reader->LookupOpId(11)));
+}
+
+// Log::GC reads the active segment's min index, then the closed segments'. A rollover between the
+// two reads must not make GC drop the index entries of the segment that was just closed.
+TEST_F(LogTest, TestGCOfIndexWithRolloverDuringGC) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_min_segments_to_retain) = 1;
+  BuildLog();
+
+  // The closed segment holds 1.1-1.5; the active one holds 1.6-1.10.
+  OpIdPB op_id = MakeOpId(1, 1);
+  ASSERT_OK(AppendMultiSegmentSequence(
+      /* num_total_segments= */ 2, /* num_ops_per_segment= */ 5, &op_id, /* anchors= */ nullptr));
+  const auto gc_index = op_id.index();
+
+  // Once GC has read the active segment's min index, close that segment and append 1.11-1.15 to
+  // a new one before GC reads the closed segments' min index.
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"Log::GC:AfterReadActiveSegmentMinIndex", "TestGCOfIndexWithRolloverDuringGC::Start"},
+       {"TestGCOfIndexWithRolloverDuringGC::Done", "Log::GC:BeforeReadReaderMinIndex"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([this, gc_index] {
+    int num_gced_segments = 0;
+    ASSERT_OK(log_->TEST_GC(gc_index, &num_gced_segments));
+    ASSERT_EQ(1, num_gced_segments);
+  });
+
+  TEST_SYNC_POINT("TestGCOfIndexWithRolloverDuringGC::Start");
+  ASSERT_OK(RollLog());
+  ASSERT_OK(AppendNoOps(&op_id, 5));
+  TEST_SYNC_POINT("TestGCOfIndexWithRolloverDuringGC::Done");
+  thread_holder.JoinAll();
+  SyncPoint::GetInstance()->DisableProcessing();
+
+  auto log_reader = ASSERT_RESULT(log_->GetLogReader());
+  for (int64_t index = 6; index <= 10; ++index) {
+    ASSERT_EQ(yb::OpId(1, index), ASSERT_RESULT(log_reader->LookupOpId(index)));
+  }
+  auto result = log_reader->LookupOpId(5);
   ASSERT_TRUE(!result.ok() && result.status().IsNotFound()) << "unexpected result: " << result;
 }
 
