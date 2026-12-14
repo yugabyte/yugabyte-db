@@ -159,8 +159,16 @@ class AwsCreateRootVolumesMethod(CreateRootVolumesMethod):
 
         self.create_method.run_create_instance(args)
         host_info = self.cloud.get_host_info(args)
-
-        self.delete_instance(args, host_info["id"])
+        if not host_info:
+            raise YBOpsRuntimeError(
+                "Could not find AWS instance {} created for the master volume.".format(
+                    args.search_pattern))
+        try:
+            self.wait_for_master_instance_boot(args, host_info)
+        finally:
+            # On failure the volume is left detached and tagged; the next successful
+            # DeleteRootVolumes removes it.
+            self.delete_instance(args, host_info["id"])
         return host_info["root_volume"]
 
     def delete_instance(self, args, instance_id):

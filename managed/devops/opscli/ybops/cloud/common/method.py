@@ -800,6 +800,55 @@ class CreateRootVolumesMethod(AbstractInstancesMethod):
                                         format(args.machine_image))
         print(json.dumps(output))
 
+    def wait_for_master_instance_boot(self, args, host_info):
+        """Waits until the temporary instance that builds the master volume has finished its first
+        boot, and checks that the current access key logs in.
+
+        cloud-init installs the instance's SSH key during that boot, and the master volume is
+        copied to every node. A node's own first boot adds only its launch key, which is stale
+        after an access key rotation. Deleting the instance before cloud-init is done leaves no
+        usable key on the copies, so SetupYNP fails after the root volumes were already swapped.
+        """
+        # The node's node agent is passed in for this command, but this instance has none.
+        connect_options = {
+            "connection_type": "ssh",
+            "ssh_user": args.ssh_user or self.create_method.get_ssh_user()
+            or self.create_method.SSH_USER,
+            "private_key_file": args.private_key_file,
+            "ssh2_enabled": args.ssh2_enabled,
+            "ssh_host": host_info["private_ip"],
+        }
+        ssh_ports = [DEFAULT_SSH_PORT]
+        if args.custom_ssh_port and int(args.custom_ssh_port) != DEFAULT_SSH_PORT:
+            ssh_ports.append(int(args.custom_ssh_port))
+        connect_options["ssh_port"] = self.cloud.wait_for_server_ports(
+            connect_options["ssh_host"], args.search_pattern, ssh_ports)
+
+        logging.info("Waiting for {} to accept the access key as {} on port {}".format(
+            args.search_pattern, connect_options["ssh_user"], connect_options["ssh_port"]))
+        if not wait_for_server(connect_options):
+            raise YBOpsRecoverableError(
+                "Could not log in to {} as {} on port {} with the access key, so its root volume "
+                "would not accept the key either".format(
+                    args.search_pattern, connect_options["ssh_user"],
+                    connect_options["ssh_port"]))
+
+        logging.info("Waiting for the first boot to finish on {}".format(args.search_pattern))
+        retries = 0
+        while not self.cloud.wait_for_startup_script(args, connect_options):
+            retries += 1
+            if retries > 5:
+                raise YBOpsRecoverableError(
+                    "First boot did not finish on {}".format(args.search_pattern))
+            time.sleep(2 ** retries)
+
+        # Deleting the instance can be a hard power off, which loses unflushed writes.
+        rc, stdout, stderr = remote_exec_command(connect_options, "sync")
+        if rc != 0:
+            raise YBOpsRecoverableError("Failed to sync the file systems on {}: {} {}".format(
+                args.search_pattern, stdout, stderr))
+        logging.info("First boot finished on {}".format(args.search_pattern))
+
 
 class DeleteRootVolumesMethod(AbstractInstancesMethod):
     """Superclass for deleting root volumes.

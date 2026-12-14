@@ -700,6 +700,14 @@ public class VMImageUpgrade extends UpgradeTaskBase {
           fillCreateParamsForNode(cluster.getProviderUUIDForNode(node), params, userIntent, node);
           params.numVolumes = numVolumes;
           params.setMachineImage(machineImage);
+          // The temporary instance runs the target image, and ybops logs in to it to wait for its
+          // first boot, so it needs that image's SSH user and port, not the node's current ones.
+          if (StringUtils.isNotBlank(imageSettings.sshUserOverride)) {
+            params.sshUserOverride = imageSettings.sshUserOverride;
+          }
+          if (imageSettings.sshPortOverride != null) {
+            params.sshPortOverride = imageSettings.sshPortOverride;
+          }
           params.bootDisksPerNodePerZone = this.replacementRootVolumes;
           params.rootDevicePerZone = this.replacementRootDevices;
           params.nodeNames =
