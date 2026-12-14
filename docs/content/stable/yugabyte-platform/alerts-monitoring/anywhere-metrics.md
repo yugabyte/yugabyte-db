@@ -133,20 +133,20 @@ Per process metrics provide details about the distribution of resources among YB
 | Virtual Memory | Virtual memory size for a process. | ![Virtual Memory](/images/yp/metrics108.png) |
 | RSS Memory | The resident set size (RSS) for a process. This is the portion of memory occupied by a process that is held in main memory (RAM). | ![RSS Memory](/images/yp/metrics109.png) |
 | Postgres PSS Memory | Memory used by the PostgreSQL processes (postmaster and backends) on a node. Because these processes share memory, their RSS values overlap; the proportional set size (PSS) divides each shared page by the number of processes sharing it, giving a more accurate total.<br><br>By default, PSS isn't collected, and the graph shows a single Postgres (approximation) line, calculated as `sum(RssAnon) + max(RssShmem) + max(RssFile)` across the PostgreSQL processes. The approximation is typically within 15% of the actual PSS.<br><br>When [PSS collection](#postgres-pss-collection) is on, the graph shows the actual PSS as a single Postgres line instead of the approximation. | |
-| Postgres Worker PSS (Max) | The highest PSS of any single PostgreSQL backend process on a node. Use it to find a backend that is using much more memory than others.<br><br>Shown only when [PSS collection](#postgres-pss-collection) is on. | |
-| Postgres Worker PSS (P95) | The 95th percentile of PSS across PostgreSQL backend processes on a node.<br><br>Shown only when [PSS collection](#postgres-pss-collection) is on. | |
+| Postgres Worker PSS (Max) | The highest PSS of any single PostgreSQL worker process (a child process of the postmaster) on a node. Use it to find a process that is using much more memory than others.<br><br>Shown only when [PSS collection](#postgres-pss-collection) is on. | |
+| Postgres Worker PSS (P95) | The 95th percentile of PSS across PostgreSQL worker processes (child processes of the postmaster) on a node.<br><br>Shown only when [PSS collection](#postgres-pss-collection) is on. | |
 | IO Read | The I/O read bytes for a process, indicating the actual number of bytes retrieved from the storage layer by the process. | ![IO Read](/images/yp/metrics111.png) |
 | IO Write | The I/O write bytes for a process, specifying the actual number of bytes written to the storage layer by the process. | ![IO Write](/images/yp/metrics112.png) |
 | Open files | Number of open files for the process. | ![IO Write](/images/yp/metrics113.png) |
 
 #### Postgres PSS collection
 
-Collecting PSS requires reading memory maps for every PostgreSQL backend process, which adds overhead on nodes with many connections or high memory use. For this reason, YugabyteDB Anywhere doesn't collect PSS by default, and shows an approximation instead.
+Collecting PSS requires reading memory maps for every PostgreSQL backend process, which adds overhead on nodes with many connections or high memory use. For this reason, YugabyteDB Anywhere doesn't collect PSS by default and shows an approximation instead.
 
 To collect PSS, set the **Minimum interval between postgres PSS collections** Universe Runtime Configuration option (config key `yb.health_checks.postgres_pss_collection_interval_secs`) to one of the following values:
 
 - `0` to collect PSS on every health check run.
-- A positive number of seconds to collect PSS at most once per that interval. Health check runs that occur sooner report the last collected values.
+- A positive number of seconds to collect PSS no more than once per that interval. PSS is collected only during health check runs, so the effective interval is never shorter than the [health check interval](../set-up-alerts-health-check/#configure-health-check). Runs that occur before the interval elapses report the last collected values.
 
 The default is `-1`, which turns off PSS collection. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/).
 
