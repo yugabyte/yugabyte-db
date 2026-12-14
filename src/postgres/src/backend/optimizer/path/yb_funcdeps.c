@@ -88,6 +88,14 @@ typedef struct YbSubstituteValuesContext
 	List	   *values;
 } YbSubstituteValuesContext;
 
+/* Answer to "do the kept clauses imply this clause?" */
+typedef enum YbImplication
+{
+	YB_CLAUSE_NOT_IMPLIED,		/* cannot tell, or the clause adds a bound */
+	YB_CLAUSE_IMPLIED,			/* true for every row the kept clauses allow */
+	YB_CLAUSE_REFUTED			/* false for every such row */
+} YbImplication;
+
 bool		yb_enable_implied_clause_detection;
 
 static Node *
@@ -949,7 +957,7 @@ yb_side_implied_by(PlannerInfo *root, Node *node, RestrictInfo *rinfo,
  * - node is an array comparison that lists every value of the dependent.  It
  *   is implied by any set, even an empty one.
  */
-YbImplication
+static YbImplication
 yb_clause_implied_by(PlannerInfo *root, Node *node, List *kept)
 {
 	RestrictInfo *rinfo;
