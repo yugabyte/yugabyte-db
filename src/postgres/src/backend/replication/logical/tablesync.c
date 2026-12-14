@@ -126,7 +126,6 @@
 
 /* YB includes */
 #include "pg_yb_utils.h"
-#include "tcop/tcopprot.h"
 
 List	   *table_states_not_ready = NIL;
 
@@ -1419,18 +1418,9 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 	CommitTransactionCommand();
 	pgstat_report_stat(true);
 
-	/*
-	 * YB: copy with the current catalog, and report its version until the
-	 * copy commits; see begin_replication_step.
-	 */
-	if (IsYugaByteEnabled())
-	{
-		YbInvalidateCatalogSnapshot();
-		YBCheckSharedCatalogCacheVersion();
-	}
+	/* YB: copy with the current catalog */
+	YbEnsureFreshCatalog();
 	StartTransactionCommand();
-	if (IsYugaByteEnabled())
-		yb_pgstat_set_has_catalog_version(true);
 
 	/*
 	 * Use a standard write lock here. It might be better to disallow access
@@ -1547,8 +1537,6 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 							   false);
 
 	CommitTransactionCommand();
-	if (IsYugaByteEnabled())
-		yb_pgstat_set_has_catalog_version(false);
 
 copy_table_done:
 

@@ -1535,6 +1535,7 @@ typedef struct
 static YbDdlTransactionState ddl_transaction_state = {0};
 
 static void YBResetEnableSpecialDDLMode();
+static void YBResetDdlState();
 
 void
 YBCRecreateTransaction()
@@ -2801,11 +2802,7 @@ YBClearDdlTransactionState()
 	};
 }
 
-/*
- * Exported so callers that enter DDL mode outside ProcessUtility (the logical
- * replication apply worker) can recover the same way on error.
- */
-void
+static void
 YBResetDdlState()
 {
 	YbcStatus	status = NULL;
