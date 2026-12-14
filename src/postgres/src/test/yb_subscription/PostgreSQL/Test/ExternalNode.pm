@@ -97,6 +97,63 @@ sub stop
 	return;
 }
 
+# No restart either; append_conf has already reloaded what can be reloaded.
+sub restart
+{
+	my ($self, %params) = @_;
+	return;
+}
+
+# Upstream starts a new log file, so later reads see only what follows; start
+# the mirror (see logfile) over from the server's current end instead.
+sub rotate_logfile
+{
+	my ($self) = @_;
+	delete $self->{_logsnap};
+	$self->_arm_log_baseline;
+	return $self->logfile;
+}
+
+sub host
+{
+	my ($self) = @_;
+	return ($self->{_connstr} =~ /\bhost=(\S+)/) ? $1 : undef;
+}
+
+sub port
+{
+	my ($self) = @_;
+	return ($self->{_connstr} =~ /\bport=(\d+)/) ? $1 : undef;
+}
+
+# As in PostgreSQL::Test::Cluster.
+sub check_extension
+{
+	my ($self, $extension_name) = @_;
+
+	my $result = $self->safe_psql('postgres',
+		"SELECT count(*) > 0 FROM pg_available_extensions WHERE name = '$extension_name';"
+	);
+
+	return $result eq 't' ? 1 : 0;
+}
+
+# As in PostgreSQL::Test::Cluster.
+sub wait_for_event
+{
+	my ($self, $backend_type, $wait_event_name) = @_;
+
+	$self->poll_query_until(
+		'postgres', qq[
+		SELECT count(*) > 0 FROM pg_stat_activity
+		WHERE backend_type = '$backend_type' AND wait_event = '$wait_event_name'
+	])
+	  or croak
+	  qq(timed out when waiting for $backend_type to reach wait event '$wait_event_name');
+
+	return;
+}
+
 # Append to the server's own config file when we can reach it, so settings the
 # tests rely on actually take effect.  $filename is ignored: the server is asked
 # where it reads its configuration (on YugabyteDB that is ysql_pg.conf, not
@@ -404,13 +461,37 @@ sub connstr
 		$dbname =~ s#\'#\\\'#g;
 		$connstr = $connstr . " dbname='$dbname'";
 	}
+	elsif ($self->{_db_suffix} ne '')
+	{
+		# Tests name a publisher as $node->connstr . ' dbname=postgres', which
+		# bypasses the mapping above.  Tag the bare form with the node, so
+		# _yb_map_node_dbnames can find it in the subscription's SQL and point
+		# it at this node's database.  An untouched tag only sets a fallback
+		# application_name.
+		$connstr .= " fallback_application_name=$self->{_name}";
+	}
 	return $connstr;
+}
+
+# Rewrite '<tagged connstr> dbname=X' (see connstr) to the tagged node's own
+# database, X<suffix>.
+sub _yb_map_node_dbnames
+{
+	my ($self, $sql) = @_;
+	return $sql unless defined $sql;
+	foreach my $node (@ALL_NODES)
+	{
+		next if $node->{_db_suffix} eq '';
+		my $tagged = quotemeta($node->connstr);
+		$sql =~ s{$tagged\s+dbname=(\w+)}{$node->{_connstr} dbname=$1$node->{_db_suffix}}g;
+	}
+	return $sql;
 }
 
 sub safe_psql
 {
 	my ($self, $dbname, $sql, %params) = @_;
-	$sql = $self->_yb_disable_before_drop($sql);
+	$sql = $self->_yb_disable_before_drop($self->_yb_map_node_dbnames($sql));
 	my $connstr = $self->connstr($dbname);
 	my @cmd = ($self->{_psql}, '-XAtq', '-d', $connstr, '-v', 'ON_ERROR_STOP=1', '-f', '-');
 	my ($stdout, $stderr);
@@ -433,7 +514,7 @@ sub safe_psql
 sub psql
 {
 	my ($self, $dbname, $sql, %params) = @_;
-	$sql = $self->_yb_disable_before_drop($sql);
+	$sql = $self->_yb_disable_before_drop($self->_yb_map_node_dbnames($sql));
 	my $connstr = $self->connstr($dbname);
 	my @cmd = ($self->{_psql}, '-XAtq', '-d', $connstr, '-f', '-');
 
@@ -441,6 +522,7 @@ sub psql
 	# after a failed statement, and callers check the exit code.
 	$params{on_error_stop} = 1 unless defined $params{on_error_stop};
 	push @cmd, '-v', 'ON_ERROR_STOP=1' if $params{on_error_stop};
+	push @cmd, @{ $params{extra_params} } if defined $params{extra_params};
 	my ($stdout_ref, $stderr_ref) = (\my $out, \my $err);
 	$stdout_ref = $params{stdout} if defined $params{stdout};
 	$stderr_ref = $params{stderr} if defined $params{stderr};
@@ -583,9 +665,10 @@ sub _yb_find_downstream
 	        OR subname = $lit
 	     ORDER BY subname LIMIT 1];
 
-	foreach my $node (@ALL_NODES)
+	# Self last: a node is its own downstream only when it subscribes to
+	# itself (100_bugs' 'twoways').
+	foreach my $node ((grep { $_ != $self } @ALL_NODES), $self)
 	{
-		next if $node == $self;
 		my $subname = $node->safe_psql('postgres', $query);
 		return ($node, $subname) if defined($subname) && $subname ne '';
 	}
