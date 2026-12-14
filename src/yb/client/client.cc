@@ -3425,6 +3425,10 @@ void YBClient::MarkTServersAsFollowers(const std::vector<std::string>& ts_uuids)
   data_->meta_cache_->MarkTServersAsFollowers(ts_uuids);
 }
 
+void YBClient::SetLeaderBlacklist(std::vector<HostPort> hosts) {
+  data_->meta_cache_->SetLeaderBlacklist(std::move(hosts));
+}
+
 template <class PB>
 bool YBClient::DoRefreshTabletInfoWithConsensusInfo(const PB& newly_received_info) {
   auto status = data_->meta_cache_->RefreshTabletInfoWithConsensusInfo(newly_received_info);

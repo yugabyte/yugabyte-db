@@ -3786,6 +3786,7 @@ void CatalogManager::FillHeartbeatResponseClusterConfig(
   if (req.cluster_config_version() < cluster_config.version()) {
     resp->set_cluster_config_version(cluster_config.version());
     *resp->mutable_cluster_replication_info() = cluster_config.replication_info();
+    *resp->mutable_leader_blacklist() = cluster_config.leader_blacklist().hosts();
   }
 }
 

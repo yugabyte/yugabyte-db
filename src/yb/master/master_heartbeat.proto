@@ -388,6 +388,10 @@ message TSHeartbeatResponsePB {
 
   optional ReplicationInfoPB cluster_replication_info = 31;
 
+  // Full leader blacklist at cluster_config_version, sent with cluster_replication_info.
+  // An empty list in a newer config replaces a previously received list.
+  repeated HostPortPB leader_blacklist = 39;
+
   // UUIDs of tservers that are currently leader-blacklisted and with no active leaders
   // as per master's view. Tservers use this to proactively mark replicas hosted by
   // these tservers as followers in their meta-cache.

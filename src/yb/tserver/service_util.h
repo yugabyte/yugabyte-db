@@ -326,14 +326,10 @@ Status CheckPeerIsLeader(const tablet::TabletPeer& tablet_peer);
 Status CheckPeerIsReady(
   const tablet::TabletPeer& tablet_peer, AllowSplitTablet allow_split_tablet);
 
-// With refuse_follower_reads, a non-STRONG read at a peer that is not the leader fails with a
-// plain IllegalState instead of being served, which makes the client mark this replica failed
-// and read elsewhere. Used by a leader blacklisted tserver that is about to be taken down.
 Result<std::shared_ptr<tablet::AbstractTablet>> GetTablet(
     TabletPeerLookupIf* tablet_manager, TabletIdView tablet_id,
     tablet::TabletPeerPtr tablet_peer, YBConsistencyLevel consistency_level,
-    AllowSplitTablet allow_split_tablet, ReadResponseMsg* resp = nullptr,
-    RefuseFollowerReads refuse_follower_reads = RefuseFollowerReads::kFalse);
+    AllowSplitTablet allow_split_tablet, ReadResponseMsg* resp = nullptr);
 
 Status CheckWriteThrottling(double score, tablet::TabletPeer* tablet_peer);
 

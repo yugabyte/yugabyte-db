@@ -13,9 +13,7 @@
 
 #include <atomic>
 #include <fstream>
-#include <functional>
 #include <limits>
-#include <numeric>
 #include <optional>
 #include <thread>
 #include <string_view>
@@ -65,7 +63,6 @@
 
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_metadata.h"
-#include "yb/tablet/tablet_metrics.h"
 #include "yb/tablet/tablet_peer.h"
 #include "yb/tablet/transaction_participant.h"
 
@@ -143,7 +140,6 @@ DECLARE_int32(auto_compact_check_interval_sec);
 DECLARE_int32(gzip_stream_compression_level);
 DECLARE_int32(heartbeat_interval_ms);
 DECLARE_int32(history_cutoff_propagation_interval_ms);
-DECLARE_int32(lookup_cache_refresh_secs);
 DECLARE_int32(sampled_trace_1_in_n);
 DECLARE_int32(pg_client_extra_timeout_ms);
 DECLARE_int32(stream_compression_algo);
@@ -185,6 +181,7 @@ DECLARE_bool(ysql_enable_relcache_init_optimization);
 METRIC_DECLARE_entity(tablet);
 METRIC_DECLARE_gauge_uint64(aborted_transactions_pending_cleanup);
 METRIC_DECLARE_histogram(handler_latency_outbound_transfer);
+METRIC_DECLARE_histogram(handler_latency_yb_tserver_TabletServerService_Read);
 METRIC_DECLARE_gauge_int64(rpc_busy_reactors);
 METRIC_DECLARE_gauge_uint64(wal_replayable_applied_transactions);
 
@@ -609,21 +606,16 @@ TEST_F(PgMiniTest, MultiColFollowerReads) {
   ASSERT_EQ(row, (decltype(row){1, "NEW", "NEW"}));
 }
 
-// Once the master reports the tserver Postgres is attached to as leader blacklisted and drained,
-// that tserver refuses follower reads: the first one is retried at the leader and marks the local
-// replica failed in the tserver's meta cache, so the rest go to the other replicas. Taking it off
-// the blacklist lets it serve again, and the local replica returns at the next meta cache refresh.
 TEST_F(PgMiniTest, FollowerReadsAvoidLeaderBlacklistedTServers) {
-  // A failed replica re-enters the meta cache only on a refresh, which a CONSISTENT_PREFIX read
-  // triggers once this many seconds have passed since the last one and a replica is missing.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_lookup_cache_refresh_secs) = 1;
+  auto& catalog_manager = ASSERT_RESULT(cluster_->GetLeaderMiniMaster())->catalog_manager_impl();
+  // Isolate blacklist routing from leader moves and the separate post-drain notification.
+  catalog_manager.SetLoadBalancerEnabled(false);
 
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
   constexpr uint64_t kNumRows = 100;
   ASSERT_OK(conn.ExecuteFormat(
       "INSERT INTO t SELECT i, i FROM generate_series(1, $0) AS i", kNumRows));
-  const auto table_id = ASSERT_RESULT(GetTableIDFromTableName("t"));
 
   // Follower reads happen at now - staleness, so wait that long for the rows to become visible.
   constexpr int32_t kStalenessMs = 4000 * kTimeMultiplier;
@@ -633,87 +625,72 @@ TEST_F(PgMiniTest, FollowerReadsAvoidLeaderBlacklistedTServers) {
   SleepFor(MonoDelta::FromMilliseconds(kStalenessMs));
 
   const auto num_tservers = cluster_->num_tablet_servers();
+  ASSERT_EQ(num_tservers, 3);
+  const auto remote_idx = (kPgTsIndex + 1) % num_tservers;
+  const auto remaining_idx = (kPgTsIndex + 2) % num_tservers;
   auto* pg_ts = cluster_->mini_tablet_server(kPgTsIndex)->server();
 
-  // consistent_prefix_read_requests of the table's replica on each tserver. A refused read is not
-  // counted: the counter is incremented only once the tablet has been handed out for reading.
-  auto count_follower_reads = [&]() -> std::vector<uint64_t> {
-    std::vector<uint64_t> counts(num_tservers);
-    for (const auto& peer : ListTableActiveTabletPeers(cluster_.get(), table_id)) {
-      for (size_t i = 0; i < num_tservers; ++i) {
-        if (cluster_->mini_tablet_server(i)->server()->permanent_uuid() == peer->permanent_uuid()) {
-          counts[i] = CHECK_RESULT(peer->shared_tablet())->metrics()->Get(
-              tablet::TabletCounters::kConsistentPrefixReadRequests);
-        }
-      }
+  // Count every Read RPC received, including refusals, to detect even one attempt at a drained
+  // server that would be masked by a successful retry elsewhere.
+  std::vector<scoped_refptr<Histogram>> read_rpcs;
+  for (size_t i = 0; i < num_tservers; ++i) {
+    read_rpcs.push_back(cluster_->mini_tablet_server(i)->metric_entity().FindOrCreateMetric<
+        Histogram>(&METRIC_handler_latency_yb_tserver_TabletServerService_Read));
+  }
+  auto count_reads = [&] {
+    std::vector<uint64_t> counts;
+    for (const auto& histogram : read_rpcs) {
+      counts.push_back(histogram->TotalCount());
     }
     return counts;
   };
 
-  constexpr int kNumReads = 5;
+  constexpr uint64_t kNumReads = 5;
   auto run_reads = [&]() -> Result<std::vector<uint64_t>> {
-    auto before = count_follower_reads();
-    for (int i = 0; i < kNumReads; ++i) {
+    auto before = count_reads();
+    for (uint64_t i = 0; i < kNumReads; ++i) {
       SCHECK_EQ(
           VERIFY_RESULT(conn.FetchRow<PGUint64>("SELECT COUNT(*) FROM t")), kNumRows, IllegalState,
           "Unexpected row count");
     }
-    auto after = count_follower_reads();
-    std::vector<uint64_t> delta(num_tservers);
+    auto delta = count_reads();
     for (size_t i = 0; i < num_tservers; ++i) {
-      delta[i] = after[i] - before[i];
+      delta[i] -= before[i];
     }
-    LOG(INFO) << "Follower reads per tserver: " << AsString(delta);
     return delta;
   };
-  auto total = [](const std::vector<uint64_t>& delta) {
-    return std::accumulate(delta.begin(), delta.end(), uint64_t{0});
-  };
-  auto wait_for_drained = [&](bool expected) {
-    return WaitFor(
-        [&]() { return pg_ts->leader_blacklisted_and_drained() == expected; },
-        60s * kTimeMultiplier, Format("leader_blacklisted_and_drained == $0", expected));
-  };
-  // Runs batches of reads until one is distributed as expected. A single batch is not enough: a
-  // follower that is momentarily behind the read time (e.g. right after a leader change) hands the
-  // read to the leader through the same client path, which the counts cannot tell apart.
-  auto wait_for_reads = [&](const std::function<bool(const std::vector<uint64_t>&)>& expected,
-                            const std::string& description) {
-    return WaitFor([&]() -> Result<bool> {
-      return expected(VERIFY_RESULT(run_reads()));
-    }, 30s * kTimeMultiplier, description);
+  auto wait_for_config = [&]() -> Status {
+    const auto version = VERIFY_RESULT(catalog_manager.GetClusterConfigVersion());
+    return WaitFor([&] { return pg_ts->cluster_config_version() >= version; },
+                   30s * kTimeMultiplier, Format("cluster config version $0", version));
   };
 
-  // The local replica serves every follower read.
-  ASSERT_OK(wait_for_reads(
-      [&](const auto& delta) { return delta[kPgTsIndex] >= kNumReads; },
-      "local replica serves the follower reads"));
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    return VERIFY_RESULT(run_reads())[kPgTsIndex] >= kNumReads;
+  }, 30s * kTimeMultiplier, "follower reads prefer the local replica"));
 
-  // Leader blacklist the Postgres tserver. The load balancer moves its leaders away, the master
-  // reports it drained, and from then on it refuses the local follower read; the client retries
-  // that one at the leader and reads from the other replicas afterwards. A refused read is not
-  // counted on the local replica.
   ASSERT_OK(cluster_->AddTServerToLeaderBlacklist(kPgTsIndex));
-  ASSERT_OK(wait_for_drained(true));
-  ASSERT_OK(wait_for_reads(
-      [&](const auto& delta) { return delta[kPgTsIndex] == 0 && total(delta) >= kNumReads; },
-      "drained tserver serves no follower reads"));
+  ASSERT_OK(cluster_->AddTServerToLeaderBlacklist(remote_idx));
+  ASSERT_OK(wait_for_config());
+  const auto avoided = ASSERT_RESULT(run_reads());
+  ASSERT_EQ(avoided[kPgTsIndex], 0);
+  ASSERT_EQ(avoided[remote_idx], 0);
+  ASSERT_GE(avoided[remaining_idx], kNumReads);
 
-  // Taking it off the blacklist changes the cluster config, which lets it serve follower reads
-  // again; the local replica is used again once the meta cache has refreshed.
-  ASSERT_OK(cluster_->ClearBlacklist());
-  ASSERT_OK(wait_for_drained(false));
-  ASSERT_OK(wait_for_reads(
-      [&](const auto& delta) { return delta[kPgTsIndex] >= kNumReads; },
-      "local replica serves the follower reads again"));
-
-  // With the flag off a drained tserver keeps serving follower reads.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_follower_reads_avoid_leader_blacklisted_tservers) = false;
-  ASSERT_OK(cluster_->AddTServerToLeaderBlacklist(kPgTsIndex));
-  ASSERT_OK(wait_for_drained(true));
-  ASSERT_OK(wait_for_reads(
-      [&](const auto& delta) { return delta[kPgTsIndex] >= kNumReads; },
-      "drained tserver serves the follower reads with the flag off"));
+  ASSERT_GE(ASSERT_RESULT(run_reads())[kPgTsIndex], kNumReads);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_follower_reads_avoid_leader_blacklisted_tservers) = true;
+
+  // An empty snapshot immediately readmits the local replica without a tablet lookup.
+  ASSERT_OK(cluster_->ClearBlacklist());
+  ASSERT_OK(wait_for_config());
+  ASSERT_GE(ASSERT_RESULT(run_reads())[kPgTsIndex], kNumReads);
+
+  for (size_t i = 0; i < num_tservers; ++i) {
+    ASSERT_OK(cluster_->AddTServerToLeaderBlacklist(i));
+  }
+  ASSERT_OK(wait_for_config());
+  ASSERT_GE(ASSERT_RESULT(run_reads())[kPgTsIndex], kNumReads);
 }
 
 TEST_F(PgMiniTest, Simple) {

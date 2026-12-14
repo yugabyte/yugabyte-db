@@ -149,7 +149,6 @@ DECLARE_int32(rocksdb_level0_file_num_compaction_trigger);
 METRIC_DECLARE_counter(rpcs_queue_overflow);
 
 DECLARE_bool(enable_metacache_partial_refresh);
-DECLARE_bool(follower_reads_avoid_leader_blacklisted_tservers);
 
 DECLARE_bool(ysql_enable_auto_analyze_infra);
 
@@ -2483,83 +2482,6 @@ TEST_F(ClientTest, TestReadFromFollower) {
       ASSERT_EQ(key * 3, row.column(3).int32_value());
     }
   }
-}
-
-// A leader blacklisted tserver stops serving CONSISTENT_PREFIX reads for tablets it does not lead
-// once the master reports that its leaders have drained, resumes when the cluster config next
-// changes (here: when it is taken off the blacklist), and never refuses with the flag off. The read
-// RPCs are sent directly so the replica under test is deterministic; the client-side failover is
-// covered by PgMiniTest.FollowerReadsAvoidLeaderBlacklistedTServers.
-TEST_F(ClientTest, FollowerReadsAvoidLeaderBlacklistedTServers) {
-  const YBTableName kTable(YQL_DATABASE_CQL, kKeyspaceName, "FollowerReadsBlacklist");
-  TableHandle table;
-  ASSERT_NO_FATALS(CreateTable(kTable, /* num_tablets = */ 1, &table));
-  ASSERT_NO_FATALS(InsertTestRows(table, 1));
-  // A follower that has not heard from the leader rejects the read as stale, which would be
-  // indistinguishable from the refusal under test.
-  ASSERT_OK(WaitAllReplicasSynchronizedWithLeader(
-      cluster_.get(), 10s * kTimeMultiplier, RequireLeaderIsReady::kTrue));
-
-  const auto tablet_id = GetFirstTabletId(table.table().get());
-  size_t leader_idx = 0;
-  ASSERT_NE(GetLeaderForTablet(cluster_.get(), tablet_id, &leader_idx), nullptr);
-  const auto follower_idx = (leader_idx + 1) % cluster_->num_tablet_servers();
-  auto* follower = cluster_->mini_tablet_server(follower_idx);
-
-  auto client_messenger =
-      CreateAutoShutdownMessengerHolder(ASSERT_RESULT(CreateMessenger("client")));
-  rpc::ProxyCache proxy_cache(client_messenger.get());
-  tserver::TabletServerServiceProxy follower_proxy(
-      &proxy_cache, HostPort::FromBoundEndpoint(follower->bound_rpc_addr()));
-
-  // A follower read of the tablet at that tserver: OK when served, the tserver's error otherwise.
-  auto follower_read = [&]() -> Status {
-    tserver::ReadRequestPB req;
-    tserver::ReadResponsePB resp;
-    rpc::RpcController controller;
-    req.set_tablet_id(tablet_id);
-    req.set_consistency_level(YBConsistencyLevel::CONSISTENT_PREFIX);
-    auto* ql_read = req.mutable_ql_batch()->Add();
-    auto* rsrow_desc = ql_read->mutable_rsrow_desc();
-    const auto& columns = schema_.columns();
-    for (size_t i = 0; i < columns.size(); i++) {
-      const auto column_id = narrow_cast<int32_t>(kFirstColumnId + i);
-      ql_read->add_selected_exprs()->set_column_id(column_id);
-      ql_read->mutable_column_refs()->add_ids(column_id);
-      auto* rscol_desc = rsrow_desc->add_rscol_descs();
-      rscol_desc->set_name(columns[i].name());
-      columns[i].type()->ToQLTypePB(rscol_desc->mutable_ql_type());
-    }
-    RETURN_NOT_OK(follower_proxy.Read(req, &resp, &controller));
-    return resp.has_error() ? StatusFromPB(resp.error().status()) : Status::OK();
-  };
-  auto wait_for_drained = [&](bool expected) {
-    return WaitFor(
-        [&]() { return follower->server()->leader_blacklisted_and_drained() == expected; },
-        60s * kTimeMultiplier, Format("tserver $0 leader_blacklisted_and_drained == $1",
-                                      follower_idx, expected));
-  };
-
-  ASSERT_OK(follower_read());
-
-  // The follower may lead other tablets; the load balancer moves those off before the master
-  // reports it as drained.
-  ASSERT_OK(cluster_->AddTServerToLeaderBlacklist(follower_idx));
-  ASSERT_OK(wait_for_drained(true));
-  auto status = follower_read();
-  ASSERT_TRUE(status.IsIllegalState()) << status;
-  ASSERT_STR_CONTAINS(status.ToString(), "not serving follower reads");
-
-  // Taking it off the blacklist changes the cluster config, which lets it serve them again.
-  ASSERT_OK(cluster_->ClearBlacklist());
-  ASSERT_OK(wait_for_drained(false));
-  ASSERT_OK(follower_read());
-
-  // With the flag off a drained tserver keeps serving follower reads.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_follower_reads_avoid_leader_blacklisted_tservers) = false;
-  ASSERT_OK(cluster_->AddTServerToLeaderBlacklist(follower_idx));
-  ASSERT_OK(wait_for_drained(true));
-  ASSERT_OK(follower_read());
 }
 
 TEST_F(ClientTest, TestCreateTableWithRangePartition) {

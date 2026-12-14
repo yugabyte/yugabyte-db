@@ -1961,9 +1961,9 @@ Failed followers will be evicted from the Raft group and the data will be re-rep
 Default: `true`
 {{% /tags/wrap %}}
 
-By default, a YB-TServer that is on the leader blacklist (see [change_leader_blacklist](../../../admin/yb-admin/#change-leader-blacklist)) stops serving [follower reads](../../../explore/going-beyond-sql/follower-reads-ysql/) for the tablets it does not lead as soon as all of its tablet leaders have moved away, that is, when `get_leader_blacklist_completion` reports 100%. Clients retry the first such read at the leader and send later follower reads of that tablet to another replica, so a node that is leader blacklisted before maintenance stops receiving follower reads before it is taken down rather than only after. The YB-TServer serves follower reads again when it is taken off the leader blacklist (or when the cluster configuration next changes), or after a restart.
+By default, YB-TServers route [follower reads](../../../explore/going-beyond-sql/follower-reads-ysql/) to replicas outside the leader blacklist (see [change_leader_blacklist](../../../admin/yb-admin/#change-leader-blacklist)). This applies once the YB-TServer issuing the read receives the updated cluster configuration. If no replica outside the list is available, it uses regular replica selection. A removed YB-TServer becomes eligible again when the issuer receives the updated list.
 
-To retain the previous behavior, set this flag to `false` on the YB-TServers you leader blacklist.
+To retain the previous behavior, set this flag to `false` on the YB-TServers issuing follower reads.
 
 ##### --leader_failure_max_missed_heartbeat_periods
 

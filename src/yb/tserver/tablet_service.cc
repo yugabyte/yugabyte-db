@@ -186,14 +186,6 @@ DEFINE_RUNTIME_bool(yb_fail_catalog_write_on_catalog_version_mismatch, false,
 
 DEFINE_test_flag(bool, tserver_noop_read_write, false, "Respond NOOP to read/write.");
 
-DEFINE_RUNTIME_bool(follower_reads_avoid_leader_blacklisted_tservers, true,
-    "When set, a tserver that the master reports as leader blacklisted with all of its leaders "
-    "drained stops serving follower (CONSISTENT_PREFIX) reads for tablets it does not lead, so "
-    "that clients fail over to another replica before the tserver is taken down for maintenance. "
-    "The tserver resumes serving them when the cluster config next changes, e.g. when it is "
-    "taken off the leader blacklist, or when it restarts.");
-TAG_FLAG(follower_reads_avoid_leader_blacklisted_tservers, advanced);
-
 DEFINE_RUNTIME_uint64(index_backfill_upperbound_for_user_enforced_txn_duration_ms, 65000,
     "For Non-Txn tables, it is impossible to know at the tservers "
     "whether or not an 'old transaction' is still active. To avoid "
@@ -743,12 +735,8 @@ Result<std::shared_ptr<tablet::AbstractTablet>> TabletServiceImpl::GetTabletForR
   TabletIdView tablet_id, tablet::TabletPeerPtr tablet_peer,
   YBConsistencyLevel consistency_level, tserver::AllowSplitTablet allow_split_tablet,
   tserver::ReadResponseMsg* resp) {
-  const auto refuse_follower_reads = RefuseFollowerReads(
-      consistency_level != YBConsistencyLevel::STRONG &&
-      FLAGS_follower_reads_avoid_leader_blacklisted_tservers &&
-      server_->leader_blacklisted_and_drained());
   return GetTablet(server_->tablet_peer_lookup(), tablet_id, std::move(tablet_peer),
-                   consistency_level, allow_split_tablet, resp, refuse_follower_reads);
+                   consistency_level, allow_split_tablet, resp);
 }
 
 TabletServiceImpl::TabletServiceImpl(TabletServerIf* server)
