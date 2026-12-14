@@ -649,8 +649,40 @@ ON CONFLICT (a) DO UPDATE SET b = excluded.b, c = excluded.c;
 -- Verify final state: column values and lengths must line up exactly.
 SELECT a, length(b) AS b_len, left(b,1) AS b_first, c FROM tt_ioc_root ORDER BY a;
 
+-- Siblings that can't use ON CONFLICT read batching: one with a BEFORE ROW
+-- trigger, and one with a non-FK AFTER ROW trigger and its own column
+-- layout.  A row routed to either one makes YbFlushSlotsFromBatch flush the
+-- pending tt_ioc_child rows first.  The row must then be captured from its
+-- own slot, not from a batched row's slot that the flush already dropped.
+CREATE TABLE tt_ioc_before PARTITION OF tt_ioc_root FOR VALUES IN (5,6);
+CREATE TABLE tt_ioc_after (c numeric, xdrop int, a int UNIQUE, b text);
+ALTER TABLE tt_ioc_after DROP COLUMN xdrop;
+ALTER TABLE tt_ioc_root ATTACH PARTITION tt_ioc_after FOR VALUES IN (7,8);
+
+CREATE FUNCTION tt_ioc_noop() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER tt_ioc_before_row BEFORE INSERT ON tt_ioc_before
+  FOR EACH ROW EXECUTE FUNCTION tt_ioc_noop();
+CREATE TRIGGER tt_ioc_after_row AFTER INSERT ON tt_ioc_after
+  FOR EACH ROW EXECUTE FUNCTION tt_ioc_noop();
+
+-- Batched tt_ioc_child rows, each followed by a row for a sibling.
+INSERT INTO tt_ioc_root (a,b,c) VALUES
+  (2, 'dos', 2.0), (5, 'five', 5.5), (4, 'cuatro', 4.0), (7, 'seven', 7.7)
+ON CONFLICT DO NOTHING;
+INSERT INTO tt_ioc_root (a,b,c) VALUES
+  (1, 'uno', 1.0), (6, 'six', 6.6), (3, 'tres', 3.0), (8, 'eight', 8.8)
+ON CONFLICT (a) DO UPDATE SET b = excluded.b, c = excluded.c;
+
+SELECT tableoid::regclass, a, length(b) AS b_len, left(b,1) AS b_first, c
+  FROM tt_ioc_root ORDER BY a;
+
 DROP TABLE tt_ioc_root;
 DROP FUNCTION tt_ioc_cap();
+DROP FUNCTION tt_ioc_noop();
 
 ----------------------------------------------------------------------
 -- Section 14: Single-row (primary key) UPDATE/DELETE on a partitioned table
@@ -699,46 +731,6 @@ UPDATE tt_sr_leaf SET val = 'y' WHERE id = 4;
 SELECT * FROM tt_sr ORDER BY id;
 
 DROP TABLE tt_sr;
-
-----------------------------------------------------------------------
--- Section 15: INSERT ON CONFLICT routing rows to batched and non-batched
--- partitions
-----------------------------------------------------------------------
-
--- Partitions with a BEFORE ROW or a non-FK AFTER ROW trigger are not
--- batched, so a row routed to one of them flushes the pending batch first.
-SET yb_insert_on_conflict_read_batch_size = 1024;
-CREATE TABLE tt_iocb (id int, r text, v int, PRIMARY KEY (id, r))
-  PARTITION BY LIST (r);
-CREATE TABLE tt_iocb_a PARTITION OF tt_iocb FOR VALUES IN ('a');
-CREATE TABLE tt_iocb_b PARTITION OF tt_iocb FOR VALUES IN ('b');
--- Column layout differs from the root
-CREATE TABLE tt_iocb_c (xdrop int, v int, r text, id int, PRIMARY KEY (id, r));
-ALTER TABLE tt_iocb_c DROP COLUMN xdrop;
-ALTER TABLE tt_iocb ATTACH PARTITION tt_iocb_c FOR VALUES IN ('c');
-
-CREATE FUNCTION tt_iocb_row() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-  RETURN NEW;
-END;
-$$;
-CREATE TRIGGER tt_iocb_b_before BEFORE INSERT ON tt_iocb_b
-  FOR EACH ROW EXECUTE FUNCTION tt_iocb_row();
-CREATE TRIGGER tt_iocb_c_after AFTER INSERT ON tt_iocb_c
-  FOR EACH ROW EXECUTE FUNCTION tt_iocb_row();
-CREATE TRIGGER tt_iocb_ins AFTER INSERT ON tt_iocb
-  REFERENCING NEW TABLE AS new_table
-  FOR EACH STATEMENT EXECUTE FUNCTION tt_log_insert();
-
-INSERT INTO tt_iocb VALUES (1, 'a', 10), (2, 'b', 20), (3, 'a', 30), (4, 'c', 40)
-  ON CONFLICT DO NOTHING;
-INSERT INTO tt_iocb VALUES (1, 'a', 11), (5, 'c', 50), (3, 'a', 31), (6, 'b', 60)
-  ON CONFLICT (id, r) DO UPDATE SET v = excluded.v;
-SELECT * FROM tt_iocb ORDER BY id;
-
-DROP TABLE tt_iocb;
-DROP FUNCTION tt_iocb_row();
-RESET yb_insert_on_conflict_read_batch_size;
 
 ----------------------------------------------------------------------
 -- Cleanup
