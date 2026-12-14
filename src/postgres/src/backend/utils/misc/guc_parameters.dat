@@ -5162,6 +5162,14 @@
   boot_val => 'true',
 },
 
+{ name => 'yb_push_hash_column_lists_to_docdb', type => 'bool', context => 'PGC_USERSET', group => 'QUERY_TUNING_METHOD',
+  short_desc => 'Push hash column lists to DocDB.',
+  long_desc => 'Intended for rolling upgrade scenarios; tied to an auto-flag.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_push_hash_column_lists_to_docdb',
+  boot_val => 'true',
+},
+
 { name => 'yb_pushdown_is_not_null', type => 'bool', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
   short_desc => 'DEPRECATED: no-op.',
   flags => 'GUC_NOT_IN_SAMPLE | GUC_EXPLAIN',
