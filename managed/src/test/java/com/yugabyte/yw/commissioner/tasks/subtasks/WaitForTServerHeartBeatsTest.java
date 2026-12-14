@@ -52,7 +52,6 @@ public class WaitForTServerHeartBeatsTest extends FakeDBApplication {
     when(mockTaskExecutor.getRunnableTask(any())).thenReturn(mockRunnable);
     when(mockYbClientService.getUniverseClient(any())).thenReturn(mockClient);
     when(mockBaseTaskDependencies.getConfGetter()).thenReturn(mockConfGetter);
-    setMatchByAddress(true);
     setVerifyClusterState(true);
     addNode("n1", "10.0.0.1");
     addNode("n2", "10.0.0.2");
@@ -70,12 +69,6 @@ public class WaitForTServerHeartBeatsTest extends FakeDBApplication {
     Universe.saveDetails(
         universe.getUniverseUUID(), u -> u.getUniverseDetails().nodeDetailsSet.add(node));
     return node;
-  }
-
-  private void setMatchByAddress(boolean value) {
-    when(mockConfGetter.getConfForScope(
-            any(Universe.class), eq(UniverseConfKeys.waitForTserversByAddress)))
-        .thenReturn(value);
   }
 
   private void setVerifyClusterState(boolean value) {
@@ -164,20 +157,6 @@ public class WaitForTServerHeartBeatsTest extends FakeDBApplication {
     run();
 
     verify(mockClient, times(1)).listTabletServers();
-  }
-
-  @Test
-  public void testCountsEntriesWhenMatchByAddressIsOff() throws Exception {
-    setMatchByAddress(false);
-    ListTabletServersResponse oneEntry = mock(ListTabletServersResponse.class);
-    when(oneEntry.getTabletServersCount()).thenReturn(1);
-    ListTabletServersResponse otherAddresses = registered("10.0.0.8", "10.0.0.9");
-    when(otherAddresses.getTabletServersCount()).thenReturn(2);
-    when(mockClient.listTabletServers()).thenReturn(oneEntry).thenReturn(otherAddresses);
-
-    run();
-
-    verify(mockClient, times(2)).listTabletServers();
   }
 
   @Test
