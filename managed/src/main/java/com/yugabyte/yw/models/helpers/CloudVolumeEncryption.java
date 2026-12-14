@@ -14,4 +14,12 @@ public class CloudVolumeEncryption {
 
   @ApiModelProperty(value = "KMS config UUID to be used for volume encryption")
   public UUID kmsConfigUUID;
+
+  @Override
+  public CloudVolumeEncryption clone() {
+    CloudVolumeEncryption result = new CloudVolumeEncryption();
+    result.enableVolumeEncryption = enableVolumeEncryption;
+    result.kmsConfigUUID = kmsConfigUUID;
+    return result;
+  }
 }

@@ -3,6 +3,9 @@
 package com.yugabyte.yw.common;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.Mockito.when;
 import static play.mvc.Http.Status.BAD_REQUEST;
@@ -19,9 +22,12 @@ import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
+import com.yugabyte.yw.models.helpers.CloudVolumeEncryption;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.ProxyConfig;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -196,6 +202,102 @@ public class ProviderSpecificationTest extends FakeDBApplication {
     assertEquals("default-type", userIntent.getInstanceTypeForNode(r1Node));
     assertEquals("az-r2-type", userIntent.getInstanceTypeForNode(r2z1Node));
     assertEquals("az-r2z2-type", userIntent.getInstanceTypeForNode(r2z2Node));
+  }
+
+  @Test
+  public void testMulticloudDeviceInfoKeepsCloudVolumeEncryption() {
+    Provider awsProvider = ModelFactory.awsProvider(customer);
+    Region region = Region.create(awsProvider, "us-west-2", "US West 2", "yb-image");
+    AvailabilityZone az1 = AvailabilityZone.createOrThrow(region, "az1", "AZ 1", "subnet-1");
+    AvailabilityZone az2 = AvailabilityZone.createOrThrow(region, "az2", "AZ 2", "subnet-2");
+
+    UUID kmsConfigUUID = UUID.randomUUID();
+    UniverseDefinitionTaskParams.UserIntent userIntent =
+        multicloudIntentWithVolumeEncryption(awsProvider, kmsConfigUUID);
+    DeviceInfo azOverride = new DeviceInfo();
+    azOverride.volumeSize = 2000;
+    userIntent
+        .providerSpecifications
+        .get(0)
+        .getNodesSpecs()
+        .addRegion(
+            RegionNodesSpec.builder()
+                .regionCode("us-west-2")
+                .build()
+                .addZone(
+                    AzNodesSpec.builder()
+                        .azCode("az2")
+                        .tserverSpecification(
+                            HierarchicalNodesSpec.NodeSpec.builder().deviceInfo(azOverride).build())
+                        .build()));
+
+    for (AvailabilityZone az : List.of(az1, az2)) {
+      NodeDetails node = new NodeDetails();
+      node.azUuid = az.getUuid();
+      CloudVolumeEncryption encryption =
+          userIntent.evaluateDeviceInfoForNode(node).cloudVolumeEncryption;
+      assertNotNull("cloudVolumeEncryption dropped for " + az.getCode(), encryption);
+      assertTrue(encryption.enableVolumeEncryption);
+      assertEquals(kmsConfigUUID, encryption.kmsConfigUUID);
+    }
+  }
+
+  @Test
+  public void testMulticloudValidateRejectsVolumeEncryptionWhenNotAllowed() {
+    // yb.universe.allow_cloud_volume_encryption defaults to false.
+    Provider awsProvider = ModelFactory.awsProvider(customer);
+    Region region = Region.create(awsProvider, "us-west-2", "US West 2", "yb-image");
+    AvailabilityZone az = AvailabilityZone.createOrThrow(region, "az1", "AZ 1", "subnet-1");
+
+    UniverseDefinitionTaskParams.UserIntent userIntent =
+        multicloudIntentWithVolumeEncryption(awsProvider, UUID.randomUUID());
+    userIntent.enableYSQL = true;
+    UniverseDefinitionTaskParams.Cluster cluster =
+        new UniverseDefinitionTaskParams.Cluster(
+            UniverseDefinitionTaskParams.ClusterType.PRIMARY, userIntent);
+    cluster.placementInfo = new PlacementInfo();
+    PlacementInfoUtil.addPlacementZone(az.getUuid(), cluster.placementInfo);
+
+    NodeDetails node = new NodeDetails();
+    node.azUuid = az.getUuid();
+    node.placementUuid = cluster.uuid;
+
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class,
+            () -> cluster.validate(false, false, false, false, Set.of(node)));
+    assertEquals(BAD_REQUEST, e.getHttpStatus());
+    assertTrue(
+        e.getMessage(), e.getMessage().contains("yb.universe.allow_cloud_volume_encryption"));
+  }
+
+  private UniverseDefinitionTaskParams.UserIntent multicloudIntentWithVolumeEncryption(
+      Provider awsProvider, UUID kmsConfigUUID) {
+    DeviceInfo encryptedDeviceInfo = new DeviceInfo();
+    encryptedDeviceInfo.storageType = PublicCloudConstants.StorageType.GP2;
+    encryptedDeviceInfo.numVolumes = 1;
+    encryptedDeviceInfo.volumeSize = 100;
+    encryptedDeviceInfo.cloudVolumeEncryption = new CloudVolumeEncryption();
+    encryptedDeviceInfo.cloudVolumeEncryption.enableVolumeEncryption = true;
+    encryptedDeviceInfo.cloudVolumeEncryption.kmsConfigUUID = kmsConfigUUID;
+
+    UniverseDefinitionTaskParams.ProviderSpecification providerSpecification =
+        new UniverseDefinitionTaskParams.ProviderSpecification();
+    providerSpecification.setProviderUUID(awsProvider.getUuid());
+    providerSpecification.setProviderType(Common.CloudType.aws);
+    providerSpecification.setNodesSpecs(
+        HierarchicalNodesSpec.RootNodesSpec.builder()
+            .tserverSpecification(
+                HierarchicalNodesSpec.NodeSpec.builder()
+                    .instanceType("c5.large")
+                    .deviceInfo(encryptedDeviceInfo)
+                    .build())
+            .build());
+
+    UniverseDefinitionTaskParams.UserIntent userIntent =
+        new UniverseDefinitionTaskParams.UserIntent();
+    userIntent.providerSpecifications = new ArrayList<>(List.of(providerSpecification));
+    return userIntent;
   }
 
   @Test
