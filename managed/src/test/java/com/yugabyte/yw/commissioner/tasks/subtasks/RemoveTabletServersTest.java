@@ -165,17 +165,6 @@ public class RemoveTabletServersTest extends FakeDBApplication {
   }
 
   @Test
-  public void testRemovesEveryEntryOnTheNodesIp() throws Exception {
-    mockServers(server(UUID_A, "10.0.0.1"), server(UUID_B, "10.0.0.1"));
-    when(mockClient.removeTabletServer(anyString())).thenReturn(ok());
-
-    run(universe, node);
-
-    verify(mockClient).removeTabletServer(UUID_A);
-    verify(mockClient).removeTabletServer(UUID_B);
-  }
-
-  @Test
   public void testNoEntryMeansDone() throws Exception {
     mockServers(server(UUID_B, "10.0.0.2"));
 

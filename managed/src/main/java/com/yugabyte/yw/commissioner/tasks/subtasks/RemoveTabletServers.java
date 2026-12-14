@@ -192,13 +192,12 @@ public class RemoveTabletServers extends UniverseTaskBase {
   }
 
   /**
-   * Tries to remove every registry entry whose address is one of the node's IPs. Usually one entry;
-   * more when an earlier tserver's dead entry has the same address, such as a Kubernetes pod name
-   * reused after a scale down and up.
+   * Tries to remove the registry entry whose address is one of the node's IPs. The master lists at
+   * most one entry per address: a tserver that registers on a known address replaces the old entry.
    *
-   * <p>Returns true when the node is finished: each entry was removed, was already gone, or was
+   * <p>Returns true when the node is finished: its entry was removed, was already gone, or was
    * refused for a reason that does not clear with time (logged; the entry stays). Returns false
-   * when the node needs another try: the master refused an entry for a reason that clears with
+   * when the node needs another try: the master refused the entry for a reason that clears with
    * time, or the call failed.
    */
   private boolean tryRemove(
@@ -208,40 +207,40 @@ public class RemoveTabletServers extends UniverseTaskBase {
       List<ServerInfo> servers,
       Map<String, String> lastRefusals,
       Map<String, String> lastFailures) {
-    Set<String> uuids =
+    String uuid =
         servers.stream()
             .filter(s -> ips.contains(s.getHost()))
             .map(ServerInfo::getUuid)
-            .collect(Collectors.toSet());
-    boolean done = true;
-    for (String uuid : uuids) {
-      String refusal;
-      try {
-        refusal = removeTabletServer(client, uuid);
-      } catch (Exception e) {
-        lastFailures.put(nodeName, e.getMessage());
-        log.debug(
-            "Failed to remove tserver {} of node {}, retrying: {}", uuid, nodeName, e.getMessage());
-        done = false;
-        continue;
-      }
-      lastFailures.remove(nodeName);
-      if (refusal == null) {
-        log.info("Removed tserver {} of node {} from the master", uuid, nodeName);
-      } else if (RETRYABLE_REFUSALS.stream().anyMatch(refusal::contains)) {
-        lastRefusals.put(nodeName, refusal);
-        log.debug(
-            "Master refused to remove tserver {} of node {} yet: {}", uuid, nodeName, refusal);
-        done = false;
-      } else {
-        log.warn(
-            "Master refused to remove tserver {} of node {}; it stays registered as dead: {}",
-            uuid,
-            nodeName,
-            refusal);
-      }
+            .findFirst()
+            .orElse(null);
+    if (uuid == null) {
+      return true;
     }
-    return done;
+    String refusal;
+    try {
+      refusal = removeTabletServer(client, uuid);
+    } catch (Exception e) {
+      lastFailures.put(nodeName, e.getMessage());
+      log.debug(
+          "Failed to remove tserver {} of node {}, retrying: {}", uuid, nodeName, e.getMessage());
+      return false;
+    }
+    lastFailures.remove(nodeName);
+    if (refusal == null) {
+      log.info("Removed tserver {} of node {} from the master", uuid, nodeName);
+      return true;
+    }
+    if (RETRYABLE_REFUSALS.stream().anyMatch(refusal::contains)) {
+      lastRefusals.put(nodeName, refusal);
+      log.debug("Master refused to remove tserver {} of node {} yet: {}", uuid, nodeName, refusal);
+      return false;
+    }
+    log.warn(
+        "Master refused to remove tserver {} of node {}; it stays registered as dead: {}",
+        uuid,
+        nodeName,
+        refusal);
+    return true;
   }
 
   // Returns null when the tserver is removed or already gone, else the master's refusal.
