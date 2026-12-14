@@ -547,8 +547,18 @@ CREATE INDEX wholerow_pred_idx ON wholerow_tbl (k) WHERE wholerow_tbl IS NOT NUL
 CREATE INDEX wholerow_expr_idx ON wholerow_tbl ((wholerow_tbl IS NOT NULL));
 CREATE INDEX NONCONCURRENTLY wholerow_pred_nc_idx ON wholerow_tbl (v)
     WHERE wholerow_tbl IS NOT NULL;
+-- The build pushes k > 0 down to DocDB as a scan filter and evaluates the
+-- whole predicate in the backend, which has to leave out k = 2.
+CREATE INDEX wholerow_mixed_idx ON wholerow_tbl (k)
+    WHERE k > 0 AND wholerow_tbl IS NOT NULL;
 SELECT indexrelid::regclass, indisvalid FROM pg_index
     WHERE indrelid = 'wholerow_tbl'::regclass ORDER BY 1;
+-- Rows inserted after the build.
+INSERT INTO wholerow_tbl VALUES (3, 'c'), (4, NULL);
+SELECT yb_index_check('wholerow_pred_idx'::regclass);
+SELECT yb_index_check('wholerow_expr_idx'::regclass);
+SELECT yb_index_check('wholerow_pred_nc_idx'::regclass);
+SELECT yb_index_check('wholerow_mixed_idx'::regclass);
 EXPLAIN (COSTS OFF) /*+ IndexScan(wholerow_tbl wholerow_pred_idx) */
 SELECT k FROM wholerow_tbl WHERE wholerow_tbl IS NOT NULL ORDER BY k;
 /*+ IndexScan(wholerow_tbl wholerow_pred_idx) */

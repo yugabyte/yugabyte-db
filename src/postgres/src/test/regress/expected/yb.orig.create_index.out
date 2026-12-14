@@ -1808,6 +1808,10 @@ CREATE INDEX wholerow_pred_idx ON wholerow_tbl (k) WHERE wholerow_tbl IS NOT NUL
 CREATE INDEX wholerow_expr_idx ON wholerow_tbl ((wholerow_tbl IS NOT NULL));
 CREATE INDEX NONCONCURRENTLY wholerow_pred_nc_idx ON wholerow_tbl (v)
     WHERE wholerow_tbl IS NOT NULL;
+-- The build pushes k > 0 down to DocDB as a scan filter and evaluates the
+-- whole predicate in the backend, which has to leave out k = 2.
+CREATE INDEX wholerow_mixed_idx ON wholerow_tbl (k)
+    WHERE k > 0 AND wholerow_tbl IS NOT NULL;
 SELECT indexrelid::regclass, indisvalid FROM pg_index
     WHERE indrelid = 'wholerow_tbl'::regclass ORDER BY 1;
       indexrelid      | indisvalid 
@@ -1816,7 +1820,30 @@ SELECT indexrelid::regclass, indisvalid FROM pg_index
  wholerow_pred_idx    | t
  wholerow_expr_idx    | t
  wholerow_pred_nc_idx | t
-(4 rows)
+ wholerow_mixed_idx   | t
+(5 rows)
+
+-- Rows inserted after the build.
+INSERT INTO wholerow_tbl VALUES (3, 'c'), (4, NULL);
+SELECT yb_index_check('wholerow_pred_idx'::regclass);
+ yb_index_check 
+----------------
+(0 rows)
+
+SELECT yb_index_check('wholerow_expr_idx'::regclass);
+ yb_index_check 
+----------------
+(0 rows)
+
+SELECT yb_index_check('wholerow_pred_nc_idx'::regclass);
+ yb_index_check 
+----------------
+(0 rows)
+
+SELECT yb_index_check('wholerow_mixed_idx'::regclass);
+ yb_index_check 
+----------------
+(0 rows)
 
 EXPLAIN (COSTS OFF) /*+ IndexScan(wholerow_tbl wholerow_pred_idx) */
 SELECT k FROM wholerow_tbl WHERE wholerow_tbl IS NOT NULL ORDER BY k;
@@ -1832,7 +1859,8 @@ SELECT k FROM wholerow_tbl WHERE wholerow_tbl IS NOT NULL ORDER BY k;
  k 
 ---
  1
-(1 row)
+ 3
+(2 rows)
 
 EXPLAIN (COSTS OFF) /*+ IndexScan(wholerow_tbl wholerow_expr_idx) */
 SELECT k FROM wholerow_tbl WHERE (wholerow_tbl IS NOT NULL) = false ORDER BY k;
@@ -1849,7 +1877,8 @@ SELECT k FROM wholerow_tbl WHERE (wholerow_tbl IS NOT NULL) = false ORDER BY k;
  k 
 ---
  2
-(1 row)
+ 4
+(2 rows)
 
 EXPLAIN (COSTS OFF) /*+ IndexScan(wholerow_tbl wholerow_pred_nc_idx) */
 SELECT k, v FROM wholerow_tbl WHERE wholerow_tbl IS NOT NULL ORDER BY v;
@@ -1865,6 +1894,7 @@ SELECT k, v FROM wholerow_tbl WHERE wholerow_tbl IS NOT NULL ORDER BY v;
  k | v 
 ---+---
  1 | a
-(1 row)
+ 3 | c
+(2 rows)
 
 DROP TABLE wholerow_tbl;
