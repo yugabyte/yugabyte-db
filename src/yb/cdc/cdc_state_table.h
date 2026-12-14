@@ -44,6 +44,7 @@ class CreateTableRequestPB;
 
 namespace cdc {
 static const char* const kCdcStateTableName = "cdc_state";
+static const char* const kCDCSDKVWALInstanceId = "vwal_instance_id";
 
 YB_STRONGLY_TYPED_BOOL(SetActiveTimeToCurrent);
 
@@ -150,6 +151,12 @@ class ShutDownState {
 // uses the YBClient and YBSession to access the table.
 class CDCStateTable {
  public:
+  // Write condition on an entry of the data map column: data[key] = value.
+  struct DataEntryCondition {
+    std::string key;
+    std::string value;
+  };
+
   explicit CDCStateTable(std::shared_future<client::YBClient*> client_future);
 
   static const std::string& GetNamespaceName();
@@ -165,10 +172,10 @@ class CDCStateTable {
   Status UpsertEntries(
       const std::vector<CDCStateTableEntry>& entries, const bool replace_full_map = false,
       const std::vector<std::string>& keys_to_delete = {}) EXCLUDES(mutex_);
-  // Updates each entry only if its vwal_instance_id equals the given one. If it doesn't, the entry
-  // is left unchanged and the call still returns OK.
-  Status UpdateEntriesIfVWALInstanceId(
-      const std::vector<CDCStateTableEntry>& entries, const std::string& vwal_instance_id)
+  // Updates each entry only if its stored data map satisfies the condition. If it doesn't, the
+  // entry is left unchanged and the call still returns OK.
+  Status UpdateEntriesIfDataEntryEquals(
+      const std::vector<CDCStateTableEntry>& entries, const DataEntryCondition& condition)
       EXCLUDES(mutex_);
   Status DeleteEntries(const std::vector<CDCStateTableKey>& entry_keys) EXCLUDES(mutex_);
 
@@ -189,12 +196,6 @@ class CDCStateTable {
   void Shutdown();
 
  private:
-  // Write condition on an entry of the data map column: data[key] = value.
-  struct DataEntryCondition {
-    std::string key;
-    std::string value;
-  };
-
   // Returns ShutdownInProgress if the client initializer published a null client, which happens
   // when the server shuts down before the client could be built.
   Result<client::YBClient&> client();

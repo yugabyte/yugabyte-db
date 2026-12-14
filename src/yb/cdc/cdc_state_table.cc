@@ -71,7 +71,6 @@ static const char* const kCDCSDKLastDecidedPubRefreshTime = "last_decided_pub_re
 static const char* const kCDCSDKStartHashRange = "start_hash_range";
 static const char* const kCDCSDKEndHashRange = "end_hash_range";
 static const char* const kCDCSDKActivePid = "active_pid";
-static const char* const kCDCSDKVWALInstanceId = "vwal_instance_id";
 
 namespace {
 const client::YBTableName kCdcStateYBTableName(
@@ -717,12 +716,13 @@ Status CDCStateTable::UpsertEntries(
       entries, QLWriteRequestPB::QL_STMT_UPDATE, QL_OP_NOOP, replace_full_map, keys_to_delete);
 }
 
-Status CDCStateTable::UpdateEntriesIfVWALInstanceId(
-    const std::vector<CDCStateTableEntry>& entries, const std::string& vwal_instance_id) {
-  VLOG_WITH_FUNC(1) << AsString(entries) << ", vwal_instance_id: " << vwal_instance_id;
+Status CDCStateTable::UpdateEntriesIfDataEntryEquals(
+    const std::vector<CDCStateTableEntry>& entries, const DataEntryCondition& condition) {
+  VLOG_WITH_FUNC(1) << AsString(entries) << ", condition: data[" << condition.key
+                    << "] = " << condition.value;
   return WriteEntries(
       entries, QLWriteRequestPB::QL_STMT_UPDATE, QL_OP_NOOP, /*replace_full_map=*/false,
-      /*keys_to_delete=*/{}, DataEntryCondition{kCDCSDKVWALInstanceId, vwal_instance_id});
+      /*keys_to_delete=*/{}, condition);
 }
 
 Status CDCStateTable::DeleteEntries(const std::vector<CDCStateTableKey>& entry_keys) {
