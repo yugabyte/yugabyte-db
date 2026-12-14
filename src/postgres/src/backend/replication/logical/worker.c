@@ -303,7 +303,6 @@
 #include "utils/wait_event.h"
 
 /* YB includes */
-#include "executor/ybModifyTable.h"
 #include "pg_yb_utils.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 
