@@ -73,6 +73,15 @@ GetTupleTransactionInfo(TupleTableSlot *localslot, TransactionId *xmin,
 	Assert(!isnull);
 
 	/*
+	 * YB: TODO: a YB row has no xmin (it reads as 0), so with
+	 * track_commit_timestamp on, TransactionIdGetCommitTsData below raises
+	 * "cannot retrieve commit timestamp for transaction 0" and every
+	 * replicated UPDATE/DELETE on a YB relation fails.  Return false for YB
+	 * relations until origin and commit time can be read from the row's CDR
+	 * stamp; until then *_origin_differs is never reported for them.
+	 */
+
+	/*
 	 * The commit timestamp data is not available if track_commit_timestamp is
 	 * disabled.
 	 */
