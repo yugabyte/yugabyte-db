@@ -1313,16 +1313,18 @@ This flag can be changed at runtime without restarting YB-Master.
 
 ### LISTEN/NOTIFY flags
 
-{{<tags/feature/ea idea="1901">}}Available in v2025.2.3 and later. To learn about LISTEN/NOTIFY, see [LISTEN, NOTIFY, and UNLISTEN](../../../api/ysql/the-sql-language/statements/cmd_listen_notify/).
+{{<tags/feature/ga idea="1901">}}Available in v2025.2.3 and later. To learn about LISTEN/NOTIFY, see [LISTEN, NOTIFY, and UNLISTEN](../../../api/ysql/the-sql-language/statements/cmd_listen_notify/).
 
 ##### --ysql_yb_enable_listen_notify
 
 {{% tags/wrap %}}
 {{<tags/feature/t-server>}}
-Default: `false`
+Default: `true`
 {{% /tags/wrap %}}
 
-Enables YSQL LISTEN/NOTIFY.
+Enables YSQL LISTEN/NOTIFY. When enabled, the leader YB-Master creates the internal objects that LISTEN/NOTIFY uses. This flag is an AutoFlag. On clusters upgraded from an earlier version, the feature turns on after you finalize the upgrade.
+
+To disable LISTEN/NOTIFY, set the [YB-TServer flag](../yb-tserver/#ysql-yb-enable-listen-notify) to `false`. You don't need to change this flag on YB-Masters.
 
 ### File expiration based on TTL flags
 

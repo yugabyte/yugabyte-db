@@ -1595,16 +1595,18 @@ The time interval, in seconds, to retain history/older versions of the system ca
 
 ### LISTEN/NOTIFY flags
 
-{{<tags/feature/ea idea="1901">}}Available in v2025.2.3 and later. To learn about LISTEN/NOTIFY, see [LISTEN, NOTIFY, and UNLISTEN](../../../api/ysql/the-sql-language/statements/cmd_listen_notify/).
+{{<tags/feature/ga idea="1901">}}Available in v2025.2.3 and later. To learn about LISTEN/NOTIFY, see [LISTEN, NOTIFY, and UNLISTEN](../../../api/ysql/the-sql-language/statements/cmd_listen_notify/).
 
 ##### --ysql_yb_enable_listen_notify
 
 {{% tags/wrap %}}
 {{<tags/feature/t-server>}}
-Default: `false`
+Default: `true`
 {{% /tags/wrap %}}
 
-Enables YSQL LISTEN/NOTIFY.
+Enables YSQL LISTEN/NOTIFY. This flag is an AutoFlag. On clusters upgraded from an earlier version, the feature turns on after you finalize the upgrade.
+
+Set to `false` on all YB-TServers to disable new `LISTEN` and `NOTIFY` commands.
 
 ##### --ysql_yb_notifications_poll_sleep_duration_nonempty_ms
 
