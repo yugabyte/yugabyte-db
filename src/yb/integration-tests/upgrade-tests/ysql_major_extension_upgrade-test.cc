@@ -192,6 +192,62 @@ TEST_F(YsqlMajorExtensionUpgradeTest, PgStatStatements) {
   ASSERT_NO_FATALS(check_query(kMixedModeTserverPg11, /*after_upgrade=*/ true));
 }
 
+// Ensure the ACL of pg_stat_statements_reset survives its signature going 0 to 3 args in PG15.
+TEST_F(YsqlMajorExtensionUpgradeTest, PgStatStatementsResetAcl) {
+  using AclRow = std::tuple<std::string, std::string, std::string, bool>;
+  // Every entry in the ACL, named rather than by OID and sorted, so that it compares across the
+  // upgrade.
+  auto fetch_acl = [this](std::optional<size_t> tserver_idx) -> Result<std::vector<AclRow>> {
+    auto conn = VERIFY_RESULT(CreateConnToTs(tserver_idx));
+    return conn.FetchRows<std::string, std::string, std::string, bool>(
+        "SELECT pg_get_userbyid(a.grantee), pg_get_userbyid(a.grantor), a.privilege_type, "
+        "a.is_grantable FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a "
+        "WHERE p.pronamespace = 'pg_catalog'::regnamespace "
+        "AND p.proname = 'pg_stat_statements_reset' "
+        "ORDER BY 1, 2, 3");
+  };
+  auto expected_acl = std::make_shared<std::vector<AclRow>>();
+  auto check_acl = [fetch_acl, expected_acl](std::optional<size_t> tserver_idx) {
+    ASSERT_EQ(ASSERT_RESULT(fetch_acl(tserver_idx)), *expected_acl);
+  };
+
+  // No owner change here: the dump does not carry one for an extension member.
+  const std::string granted_role = "dba_ops";
+  const std::string delegated_role = "dba_reader";
+  auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverPg11));
+  const std::string owner = ASSERT_RESULT(conn.FetchRow<std::string>(
+      "SELECT pg_get_userbyid(p.proowner) FROM pg_proc p "
+      "WHERE p.pronamespace = 'pg_catalog'::regnamespace "
+      "AND p.proname = 'pg_stat_statements_reset'"));
+  // The extension grants EXECUTE to the owner alone, so the owner is the one role we can
+  // revoke.
+  const std::string revoked_role = owner;
+
+  ASSERT_OK(ExecuteStatement(Format("CREATE ROLE $0 NOLOGIN", granted_role)));
+  ASSERT_OK(ExecuteStatement(Format("CREATE ROLE $0 NOLOGIN", delegated_role)));
+  ASSERT_OK(ExecuteStatement(Format(
+      "GRANT EXECUTE ON FUNCTION pg_stat_statements_reset() TO $0 WITH GRANT OPTION",
+      granted_role)));
+  ASSERT_OK(ExecuteStatement(
+      "GRANT EXECUTE ON FUNCTION pg_stat_statements_reset() TO PUBLIC"));
+  ASSERT_OK(ExecuteStatement(Format(
+      "REVOKE EXECUTE ON FUNCTION pg_stat_statements_reset() FROM $0", revoked_role)));
+
+  // Granted by a non-owner through its grant option, so the grantor is not the owner.
+  ASSERT_OK(conn.Execute(Format("SET SESSION AUTHORIZATION $0", granted_role)));
+  ASSERT_OK(conn.Execute(Format(
+      "GRANT EXECUTE ON FUNCTION pg_stat_statements_reset() TO $0", delegated_role)));
+  ASSERT_OK(conn.Execute("RESET SESSION AUTHORIZATION"));
+
+  *expected_acl = ASSERT_RESULT(fetch_acl(kMixedModeTserverPg11));
+
+  ASSERT_OK(UpgradeClusterToMixedMode());
+  ASSERT_NO_FATALS(check_acl(kMixedModeTserverPg15));
+  ASSERT_NO_FATALS(check_acl(kMixedModeTserverPg11));
+  ASSERT_OK(FinalizeUpgradeFromMixedMode());
+  ASSERT_NO_FATALS(check_acl(kAnyTserver));
+}
+
 TEST_F(YsqlMajorExtensionUpgradeTest, PostgresFdw) {
   ASSERT_OK(ExecuteStatement(Format("CREATE EXTENSION postgres_fdw")));
   auto check_query = [&](const std::optional<size_t> tserver_idx, bool should_fail) {
@@ -323,16 +379,28 @@ TEST_F(YsqlMajorExtensionUpgradeTest, PgStatMonitor) {
   const std::vector<std::string> expected_error = {
       "In database: yugabyte",
       "  pg_stat_monitor",
+      "  pgrowlocks",
+      "  pgstattuple",
       "Your installation contains extensions that are not compatible",
       "with YSQL major version upgrade. Please uninstall the extensions",
       "using DROP EXTENSION, and reinstall them after the upgrade. A list of",
       "extensions with problems is printed above and in the file:",
   };
   ASSERT_OK(ExecuteStatement(Format("CREATE EXTENSION pg_stat_monitor")));
+  ASSERT_OK(ExecuteStatement("CREATE EXTENSION pgrowlocks"));
+  ASSERT_OK(ExecuteStatement("CREATE EXTENSION pgstattuple"));
   ASSERT_OK(ValidateUpgradeCompatibilityFailure(expected_error));
   ASSERT_OK(ExecuteStatement("DROP EXTENSION pg_stat_monitor"));
+  ASSERT_OK(ExecuteStatement("DROP EXTENSION pgrowlocks"));
+  ASSERT_OK(ExecuteStatement("DROP EXTENSION pgstattuple"));
   ASSERT_OK(UpgradeClusterToCurrentVersion());
   ASSERT_OK(ExecuteStatement(Format("CREATE EXTENSION pg_stat_monitor")));
+  // Unlike pg_stat_monitor, these two can no longer be created.
+  for (const auto* extension : {"pgrowlocks", "pgstattuple"}) {
+    ASSERT_NOK_STR_CONTAINS(
+        ExecuteStatement(Format("CREATE EXTENSION $0", extension)),
+        Format("extension \"$0\" is not available", extension));
+  }
 }
 
 TEST_F(YsqlMajorExtensionUpgradeTest, Anon) {

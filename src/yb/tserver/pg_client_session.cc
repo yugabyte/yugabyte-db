@@ -441,9 +441,11 @@ Status ProcessUsedReadTime(uint64_t session_id,
   }
 
   if (op.table()->schema().table_properties().is_ysql_catalog_table()) {
-    // Non empty used_read_time field in catalog read operation means this is the very first
-    // catalog read operation after catalog read time resetting. read_time for the operation
-    // has been chosen by master. All further reads from catalog must use same read point.
+    // Non empty used_read_time field means read_time for the operation has been chosen by master.
+    // All further reads from catalog must use same read point. Only catalog reads riding the
+    // transactional session (DDL mode, yb_non_ddl_txn_for_sys_tables_allowed) get here; legacy
+    // catalog session reads always carry a read time or a clamp request, and DoPerform reports the
+    // clamped time.
     auto catalog_read_time = op_used_read_time;
 
     // We set global limit to read time to avoid read restart errors because they are
@@ -547,11 +549,16 @@ struct FetchedVector {
 struct VectorIndexQueryPartitionData {
   size_t number_of_vectors_returned_to_postgres = 0;
   size_t number_of_vectors_fetched_from_tablet = 0;
+  // Fetched vectors that were dropped as not farther than max_fetched_distance.
+  size_t number_of_vectors_dropped = 0;
+  std::optional<uint64_t> max_fetched_distance;
+  bool last_fetch_dropped = false;
   bool whether_all_vectors_was_fetched = false;
 
   std::string ToString() const {
     return YB_STRUCT_TO_STRING(
         number_of_vectors_returned_to_postgres, number_of_vectors_fetched_from_tablet,
+        number_of_vectors_dropped, max_fetched_distance, last_fetch_dropped,
         whether_all_vectors_was_fetched);
   }
 };
@@ -597,9 +604,7 @@ class VectorIndexQuery {
         partition_state.whether_all_vectors_was_fetched = true;
       }
       VLOG_WITH_FUNC(4) << partition_idx << ": " << partition_state.ToString();
-      if (!partition_state.whether_all_vectors_was_fetched &&
-          partition_state.number_of_vectors_returned_to_postgres + prefetch_size_
-              > partition_state.number_of_vectors_fetched_from_tablet) {
+      if (NeedsFetch(partition_state)) {
         auto new_read_req = std::make_unique<PgsqlReadRequestPB>(read_req);
         new_read_req->set_partition_key(key);
         auto& vector_idx_options = *new_read_req->mutable_index_request()
@@ -671,7 +676,17 @@ class VectorIndexQuery {
     auto& out_resp = *responses.Add();
     auto& write_buffer = sidecars.Start();
 
+    // Rows are merged in order only while each partition that could have more has prefetch_size_
+    // rows buffered. A partition left short by dropped rows could have nearer rows than those
+    // buffered, so return nothing and requery it, which moves past the dropped rows. Other short
+    // pages are returned: their requery may repeat itself and stall the query. The gate applies to
+    // stale pages too: their buffered rows may be out of order as well.
     size_t response_size = std::min(prefetch_size_, vectors_.size());
+    if (std::ranges::any_of(partitions_, [this](const auto& partition) {
+      return partition.last_fetch_dropped && NeedsFetch(partition);
+    })) {
+      response_size = 0;
+    }
 
     pggate::PgWire::WriteInt64(response_size, &write_buffer);
     for (size_t i = 0; i != response_size; ++i) {
@@ -809,6 +824,13 @@ class VectorIndexQuery {
     return Status::OK();
   }
 
+  // Whether the partition could have more rows and has fewer than prefetch_size_ buffered.
+  bool NeedsFetch(const VectorIndexQueryPartitionData& partition) const {
+    return !partition.whether_all_vectors_was_fetched &&
+           partition.number_of_vectors_fetched_from_tablet - partition.number_of_vectors_dropped
+               - partition.number_of_vectors_returned_to_postgres < prefetch_size_;
+  }
+
   bool CouldFetchMore() const {
     if (!vectors_.empty()) {
       return true;
@@ -845,17 +867,37 @@ class VectorIndexQuery {
       }
       auto& distances = op_resp.vector_index_distances();
       auto& ends = op_resp.vector_index_ends();
+      auto& partition_state = partitions_[op.partition_idx];
+      // A later page re-runs the search and skips the rows fetched before by count. The new search
+      // may find rows the earlier one missed, so a skipped row may be returned again. Keep only
+      // the rows farther than all fetched before. Rows the re-run newly finds within that distance
+      // are lost, as approximate search allows, and so are ties past
+      // vector_index_max_extra_tied_results. A compaction that moves a cosine vector between
+      // chunks with and without VectorLSMChunkPB::vectors_normalized can change its distance in
+      // the last bits, so a row at the page boundary may be returned twice.
+      const auto skip_distances_up_to = partition_state.max_fetched_distance;
+      const auto dropped_before = partition_state.number_of_vectors_dropped;
       size_t sidecar_offset = 8;
       for (int index = 0; index != distances.size(); ++index) {
         auto new_offset = ends[index];
-        vectors_.push_back(FetchedVector {
-          .distance = distances[index],
-          .data = op_sidecars.SubSlice(sidecar_offset, new_offset),
-          .partition_idx = op.partition_idx,
-        });
+        auto distance = distances[index];
+        if (!skip_distances_up_to || distance > *skip_distances_up_to) {
+          vectors_.push_back(FetchedVector {
+            .distance = distance,
+            .data = op_sidecars.SubSlice(sidecar_offset, new_offset),
+            .partition_idx = op.partition_idx,
+          });
+          partition_state.max_fetched_distance = std::max(
+              partition_state.max_fetched_distance.value_or(0), distance);
+        } else {
+          ++partition_state.number_of_vectors_dropped;
+        }
         sidecar_offset = new_offset;
       }
-      partitions_[op.partition_idx].number_of_vectors_fetched_from_tablet += distances.size();
+      partition_state.last_fetch_dropped =
+          partition_state.number_of_vectors_dropped != dropped_before;
+      // Counts the dropped rows too: the tablet skips them on the next page.
+      partition_state.number_of_vectors_fetched_from_tablet += distances.size();
       if (!op_resp.vector_index_could_have_more_data()) {
         partitions_[op.partition_idx].whether_all_vectors_was_fetched = true;
       }
@@ -1673,8 +1715,8 @@ DeferReadPoint GetDeferReadPoint(const Req& req) {
 
 Result<std::pair<PgClientSessionOperations, VectorIndexQueryPtr>> PrepareOperations(
     PgPerformRequestPB* req, client::YBSession* session, rpc::Sidecars* sidecars,
-    const PgTablesQueryResult& tables, VectorIndexQueryPtr& vector_index_query,
-    bool has_distributed_txn,
+    const PgTablesQueryResult& tables, PgTableCache& table_cache,
+    VectorIndexQueryPtr& vector_index_query, bool has_distributed_txn,
     const LWFunction<Result<TransactionMetadata>()>& object_locking_txn_meta_provider,
     IsTxnUsingTableLocks is_txn_using_table_locks,
     const PgClientSessionMetrics& metrics) {
@@ -1687,12 +1729,29 @@ Result<std::pair<PgClientSessionOperations, VectorIndexQueryPtr>> PrepareOperati
   const auto read_from_followers = req->options().read_from_followers();
   bool has_write_ops = false;
 
+  // Index names for the rpc.table_names span attribute, one cache-only lookup for the batch.
+  boost::container::small_vector<client::YBTablePtr, 4> index_tables;
+  if (dist_trace::HasActiveContext()) {
+    boost::container::small_vector<TableId, 4> index_table_ids;
+    for (const auto& op : req->ops()) {
+      if (op.has_read() && op.read().has_index_request()) {
+        index_table_ids.push_back(op.read().index_request().table_id());
+      }
+    }
+    table_cache.GetIfCached(index_table_ids, index_tables);
+  }
+  auto next_index_table = index_tables.begin();
+
   // TODO(vector_index): it is unexpected to have a mix of vector index read ops and
   // non-vector index read ops. A sanity DCHECK is required.
   for (auto& op : *req->mutable_ops()) {
     if (op.has_read()) {
       auto& read = *op.mutable_read();
       RETURN_NOT_OK(GetTable(read.table_id(), tables, &table));
+      client::YBTablePtr index_table;
+      if (read.has_index_request() && next_index_table != index_tables.end()) {
+        index_table = std::move(*next_index_table++);
+      }
       if (read.index_request().has_vector_idx_options()) {
         if (req->ops_size() != 1) {
           auto status = STATUS_FORMAT(
@@ -1709,6 +1768,9 @@ Result<std::pair<PgClientSessionOperations, VectorIndexQueryPtr>> PrepareOperati
         RETURN_NOT_OK(result.second->Prepare(read, table, ops));
       } else {
         auto read_op = std::make_shared<client::YBPgsqlReadOp>(table, *sidecars, &read);
+        if (index_table) {
+          read_op->set_index_table(index_table);
+        }
         if (read_from_followers) {
           read_op->set_yb_consistency_level(YBConsistencyLevel::CONSISTENT_PREFIX);
         }
@@ -2188,6 +2250,16 @@ class PgClientSession::Impl {
       }
     }
 
+    std::optional<std::string> bound_publication_name;
+    std::vector<TableId> bound_publication_table_ids;
+    bool bound_publication_all_tables = false;
+    if (!req.bound_publication_name().empty()) {
+      bound_publication_name = req.bound_publication_name();
+      bound_publication_table_ids.assign(
+          req.bound_publication_table_ids().begin(), req.bound_publication_table_ids().end());
+      bound_publication_all_tables = req.bound_publication_all_tables();
+    }
+
     uint64_t consistent_snapshot_time;
     auto stream_result = VERIFY_RESULT(client_.CreateCDCSDKStreamForNamespace(
         GetPgsqlNamespaceId(req.database_oid()), options,
@@ -2198,7 +2270,11 @@ class PgClientSession::Impl {
         CDCSDKDynamicTablesOption::DYNAMIC_TABLES_ENABLED,
         &consistent_snapshot_time,
         lsn_type,
-        ordering_mode));
+        ordering_mode,
+        /* bound_table_ids */ {},
+        bound_publication_name,
+        bound_publication_table_ids,
+        bound_publication_all_tables));
     *resp->mutable_stream_id() = stream_result.ToString();
     resp->set_cdcsdk_consistent_snapshot_time(consistent_snapshot_time);
     return Status::OK();
@@ -3453,11 +3529,43 @@ class PgClientSession::Impl {
 
     MaybePauseReadWithPagingStateForTesting(data->req);
 
+    // A request that is not part of a connection start's prefetch drops the session's
+    // reference to the claim here rather than leaving it for the session to go away. A round
+    // still in flight holds the same token, so the database stays counted until that round
+    // lands. Such a request usually means the prefetch is over, having finished or given up.
+    //
+    // The exception is a read of a sys table the prefetch did not register, which carries no
+    // caching info either: it drops the claim while the prefetch is still running, so the gaps
+    // between its remaining requests go uncounted until its next fill takes a fresh token.
+    // What is lost is the gap cover, not the protection while a round is filling. pggate logs
+    // such a read as not prefetched, and the answer to it is to register the table.
+    //
+    // TODO(#34309): a connection start whose last YbPrefetch has nothing registered issues no
+    // request at all -- the preload note beside that call in relcache.c -- so no completing
+    // round reaches the cache and no round ends its claim. A pooled backend idle after startup
+    // sends nothing outside a prefetch either, so its database stays counted until the session
+    // exits. In that configuration nothing records a version either, so nothing asks and the
+    // held claim costs nothing; it bites only on a node that recorded one before the preload
+    // list grew to cover that round.
+    //
+    // TODO(#34309): the no-cache starter is the wider case. It runs a connection start's
+    // rounds with no caching info at all -- YBCStartSysTablePrefetchingNoCache passes none --
+    // so its first round ends the claim and the whole uncached catalog read runs uncounted,
+    // not just the gaps. Reaching it needs the earlier starters to fail on a snapshot too old
+    // in turn, which is why this is a note rather than a fix: carrying
+    // part_of_connection_prefetch there means giving a prefetch that wants no cache something
+    // to put it in.
+    if (!options.has_caching_info() ||
+        !options.caching_info().part_of_connection_prefetch()) {
+      prefetch_fill_token_.reset();
+    }
+
     if (options.has_caching_info()) {
       VLOG_WITH_PREFIX(3)
           << "Executing read from response cache for session " << data->req.session_id();
       data->cache_setter = VERIFY_RESULT(response_cache().Get(
-          options.mutable_caching_info(), deadline, data));
+          options.mutable_caching_info(), deadline, data, data->req.session_id(),
+          &prefetch_fill_token_));
       if (!data->cache_setter) {
         return Status::OK();
       }
@@ -3474,6 +3582,16 @@ class PgClientSession::Impl {
 
     if (transaction && options.xrepl_origin_id()) {
       transaction->SetOriginId(options.xrepl_origin_id());
+    }
+
+    // A catalog read time picked here rather than by the storage layer is not echoed back via
+    // used_read_time, so report it explicitly to keep all further catalog reads of the session on
+    // the same snapshot. See ProcessUsedReadTime for the other case.
+    if (options.use_catalog_session() && !options.has_read_time()) {
+      const auto read_time = session->read_point()->GetReadTime();
+      if (read_time) {
+        read_time.ToPB(data->resp.mutable_catalog_read_time());
+      }
     }
 
     TracePtr trace = Trace::CurrentTrace();
@@ -3519,7 +3637,8 @@ class PgClientSession::Impl {
     data->subtxn_id = options.active_sub_transaction_id();
 
     std::tie(data->ops, data->vector_index_query) = VERIFY_RESULT(PrepareOperations(
-        &data->req, session, &data->sidecars, tables, vector_index_query_data_,
+        &data->req, session, &data->sidecars, tables, table_cache(),
+        vector_index_query_data_,
         data->transaction != nullptr /* has_distributed_txn */,
         make_lw_function([this, locality, deadline] {
           return NextObjectLockingTxnMeta(locality, deadline);
@@ -3859,7 +3978,6 @@ class PgClientSession::Impl {
       }
     }
 
-    // Do not clamp uncertainty window for legacy catalog reads.
     // TODO(#30357): Measure the performance of picking time here instead of the storage layer.
     if (options.clamp_uncertainty_window() && !session.read_point()->GetReadTime()) {
       RSTATUS_DCHECK(
@@ -4516,6 +4634,18 @@ class PgClientSession::Impl {
 
   std::atomic<bool> plain_session_has_exclusive_object_locks_{false};
   VectorIndexQueryPtr vector_index_query_data_;
+
+  // This session's claim on its database while a connection start's prefetch runs. Held here
+  // rather than by the request that took it, so the gaps between that prefetch's requests do
+  // not read as an idle database. Three things end it: the request that completes the prefetch,
+  // the next request that is not part of one, which DoPerform resets it on, and the session.
+  //
+  // The pointer is only touched under the session lock, but the token it names is not: the
+  // setter releases it from FlushDone with the lock already dropped. That is one thread; a
+  // second arrives only where parallel workers run a connection start of their own, which
+  // needs preload_rel_cache, since they share their leader's session and so this slot.
+  // FillToken::Release carries both.
+  PgResponseCache::FillTokenPtr prefetch_fill_token_;
 
   std::optional<SubTransactionId> subtxn_with_session_object_locks_;
 };

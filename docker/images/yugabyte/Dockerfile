@@ -87,7 +87,10 @@ RUN set -x; \
   && rm -rf ~/.cache \
   && yum clean all && rm -rf /var/cache/yum
 
-# Install required packages that are universal across RHEL versions
+# Install required packages that are universal across RHEL versions.
+# pip is only needed to install the Python packages below. The upgraded copy in /usr/local and
+# the python3.11-pip package are both removed afterwards. rpm -e rather than yum remove, so
+# python3.11-setuptools stays installed.
 RUN $yum_install \
       bind-utils \
       diffutils \
@@ -116,6 +119,8 @@ RUN $yum_install \
     && python3 -m pip install --upgrade lxml \
     && python3 -m pip install --upgrade s3cmd \
     && python3 -m pip install --upgrade psutil \
+    && python3 -m pip uninstall -y pip \
+    && rpm -e python3.11-pip \
     && rm -rf /usr/share/python3-wheels/pip-9.0.3-py2.py3-none-any.whl \
     && rm -rf ~/.cache \
     && yum clean all && rm -rf /var/cache/yum
@@ -173,7 +178,7 @@ RUN mkdir /licenses && \
       -o /licenses/POLYFORM-FREE-TRIAL-LICENSE-1.0.0.txt
 
 # Install azcopy
-ARG AZV=10.32.7
+ARG AZV=10.34.2
 RUN set -x; \
     [[ "$(uname -m)" == "aarch64" ]] && arch='arm64' || arch='amd64'; \
     pkg_name="azcopy_linux_${arch}_${AZV}"; \

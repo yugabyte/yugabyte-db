@@ -102,7 +102,9 @@ class AnsibleProcess(object):
         node_agent_ip = vars.pop("node_agent_ip", None)
         node_agent_port = vars.pop("node_agent_port", None)
         node_agent_cert_path = vars.pop("node_agent_cert_path", None)
-        node_agent_auth_token = vars.pop("node_agent_auth_token", None)
+        # The node agent JWT reaches the connection plugin through the env, never extra-vars,
+        # which are on the ansible-playbook command line.
+        vars.pop("node_agent_auth_token", None)
         offload = vars.pop("offload_ansible", False) and not disable_offloading
         remote_tmp_dir = vars.get("remote_tmp_dir", "/tmp")
         env = os.environ.copy()
@@ -183,7 +185,6 @@ class AnsibleProcess(object):
                   "node_agent_ip": node_agent_ip,
                   "node_agent_port": node_agent_port,
                   "node_agent_cert_path": node_agent_cert_path,
-                  "node_agent_auth_token": node_agent_auth_token,
                 })
                 inventory_target = self.build_connection_target(node_agent_ip)
         elif ssh_port is None or ssh_host is None:

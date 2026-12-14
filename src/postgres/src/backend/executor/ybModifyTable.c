@@ -32,12 +32,14 @@
 #include "catalog/catalog.h"
 #include "catalog/heap.h"
 #include "catalog/indexing.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_attribute.h"
 #include "catalog/pg_auth_members_d.h"
 #include "catalog/pg_authid_d.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_db_role_setting_d.h"
 #include "catalog/pg_namespace.h"
+#include "catalog/pg_parameter_acl_d.h"
 #include "catalog/pg_replication_origin_d.h"
 #include "catalog/pg_shseclabel_d.h"
 #include "catalog/pg_tablespace_d.h"
@@ -110,10 +112,29 @@ YbIsSingleRowModifyTxnPlanned(PlannedStmt *pstmt, EState *estate)
 
 	Assert(ActivePortal);
 
-	return ActivePortal->stmts->length == 1 &&
-		YBCIsSingleRowModify(pstmt) &&
-		(pstmt->commandType == CMD_UPDATE ||
-		 YBCIsSingleRowTxnCapableRel((ResultRelInfo *) linitial(estate->es_opened_result_relations)));
+	if (ActivePortal->stmts->length != 1 || !YBCIsSingleRowModify(pstmt))
+		return false;
+
+	ResultRelInfo *resultRelInfo =
+		(ResultRelInfo *) linitial(estate->es_opened_result_relations);
+
+	/*
+	 * For a single-row UPDATE, the planner skips scanning the row in a few
+	 * cases, including statement-level UPDATE triggers without transition
+	 * tables.  With such triggers, the UPDATE must not use the single-shard
+	 * path, which commits the write on its own: the write has to commit or
+	 * roll back with the triggers.  A partitioned table's statement triggers
+	 * are on the root, the first opened result relation.
+	 */
+	if (pstmt->commandType == CMD_UPDATE)
+	{
+		TriggerDesc *trigdesc = resultRelInfo->ri_TrigDesc;
+
+		return !(trigdesc && (trigdesc->trig_update_before_statement ||
+							  trigdesc->trig_update_after_statement));
+	}
+
+	return YBCIsSingleRowTxnCapableRel(resultRelInfo);
 }
 
 /*
@@ -300,6 +321,9 @@ YBCExecWriteStmt(YbcPgStatement ybc_stmt,
 				   relid == ReplicationOriginRelationId ||
 				   relid == ReplicationOriginIdentIndex ||
 				   relid == ReplicationOriginNameIndex ||
+				   relid == ParameterAclRelationId ||
+				   relid == ParameterAclParnameIndexId ||
+				   relid == ParameterAclOidIndexId ||
 
 				   relid == DatabaseNameIndexId ||
 				   relid == SharedSecLabelRelationId ||
@@ -573,12 +597,13 @@ YBCHeapInsert(ResultRelInfo *resultRelInfo,
 }
 
 bool
-YbIsInsertOnConflictReadBatchingPossible(ResultRelInfo *resultRelInfo)
+YbIsInsertOnConflictReadBatchingPossible(ResultRelInfo *resultRelInfo,
+										 int batch_size)
 {
 	/*
 	 * TODO(jason): figure out how to enable triggers.
 	 */
-	if (yb_insert_on_conflict_read_batch_size == 0 ||
+	if (batch_size == 0 ||
 		!IsYBRelation(resultRelInfo->ri_RelationDesc) ||
 		IsCatalogRelation(resultRelInfo->ri_RelationDesc) ||
 		(resultRelInfo->ri_TrigDesc &&
@@ -1567,6 +1592,58 @@ YBCRelInfoHasSecondaryIndices(ResultRelInfo *resultRelInfo)
 			 !resultRelInfo->ri_IndexRelationDescs[0]->rd_index->indisprimary));
 }
 
+/*
+ * Returns whether inserts into this result relation may use upsert mode
+ * (blind writes).  Call it only for a statement that asked for upsert mode,
+ * because when the relation is unsafe it also warns or errors (see below).
+ *
+ * is_copy_replace says how the statement asked for it: true for COPY ...
+ * WITH (REPLACE), false for the yb_enable_upsert_mode setting (COPY or
+ * INSERT).  It decides what happens when the relation is unsafe, i.e. has
+ * secondary indexes, triggers, or rules (see YBIsUpsertUnsafeOnRel()): true
+ * raises an error; false emits a warning, and the caller falls back to a
+ * normal insert.
+ *
+ * A partitioned target routes each row to a leaf partition, which can have
+ * its own indexes or triggers, so callers must ask about each partition that
+ * rows are routed to, not only about the target.  The answer is cached in the
+ * ResultRelInfo, so each relation is checked, and warned about, once per
+ * statement.
+ */
+bool
+YbCanUseUpsertMode(ResultRelInfo *resultRelInfo, bool is_copy_replace)
+{
+	Relation	rel = resultRelInfo->ri_RelationDesc;
+
+	if (resultRelInfo->ri_ybUpsertModeChecked)
+		return resultRelInfo->ri_ybUpsertModeAllowed;
+
+	resultRelInfo->ri_ybUpsertModeChecked = true;
+	resultRelInfo->ri_ybUpsertModeAllowed = !YBIsUpsertUnsafeOnRel(rel);
+
+	if (!resultRelInfo->ri_ybUpsertModeAllowed)
+	{
+		if (is_copy_replace)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("COPY with REPLACE is not supported on "
+							"table \"%s\" because it has secondary "
+							"indexes, triggers, or foreign key "
+							"constraints", RelationGetRelationName(rel)),
+					 errhint("Consider using INSERT ... ON CONFLICT "
+							 "for true upsert semantics instead.")));
+		ereport(WARNING,
+				(errmsg("upsert mode disabled for table \"%s\" "
+						"because it has secondary indexes, "
+						"triggers, or foreign key constraints",
+						RelationGetRelationName(rel)),
+				 errhint("Consider using INSERT ... ON CONFLICT "
+						 "for true upsert semantics instead.")));
+	}
+
+	return resultRelInfo->ri_ybUpsertModeAllowed;
+}
+
 int
 YBCRelInfoGetSecondaryIndicesCount(ResultRelInfo *resultRelInfo)
 {
@@ -1585,6 +1662,33 @@ YBCRelInfoGetSecondaryIndicesCount(ResultRelInfo *resultRelInfo)
 	}
 
 	return count;
+}
+
+/*
+ * Returns whether inserting a row writes exactly one entry to each secondary
+ * index.
+ */
+bool
+YbSecondaryIndicesGetOneEntryPerRow(ResultRelInfo *resultRelInfo)
+{
+	for (int i = 0; i < resultRelInfo->ri_NumIndices; i++)
+	{
+		Relation	index = resultRelInfo->ri_IndexRelationDescs[i];
+		IndexInfo  *indexInfo = resultRelInfo->ri_IndexRelationInfo[i];
+
+		if (index->rd_index->indisprimary)
+			continue;
+
+		/*
+		 * Partial and not-yet-ready indexes skip rows, ybgin writes one entry
+		 * per key, and DocDB writes ybhnsw entries along with the row.
+		 */
+		if (indexInfo->ii_Predicate != NIL || !indexInfo->ii_ReadyForInserts ||
+			indexInfo->ii_Am != LSM_AM_OID)
+			return false;
+	}
+
+	return true;
 }
 
 /*

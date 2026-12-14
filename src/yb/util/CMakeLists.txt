@@ -334,7 +334,7 @@ ADD_YB_LIBRARY(yb_util_shmem
 ADD_YB_TEST_LIBRARY(
   yb_test_util
   SRCS logging_test_util.cc memory/memory_usage_test_util.cc test_util.cc
-       multi_drive_test_env.cc
+       multi_drive_test_env.cc power_loss_env.cc
   DEPS gflags glog gmock gtest yb_util yb_util_shmem)
 
 #######################################
@@ -355,6 +355,7 @@ endif()
 
 set(YB_TEST_LINK_LIBS yb_test_util gutil gmock gtest
     ${YB_MIN_TEST_LIBS})
+ADD_YB_TEST(absl_mutex-test)
 ADD_YB_TEST(atomic-test)
 ADD_YB_TEST(background_task-test)
 ADD_YB_TEST(backoff_waiter-test)

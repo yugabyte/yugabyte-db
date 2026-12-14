@@ -723,6 +723,13 @@ Status TableInfo::AddTabletUnlocked(
   }
 
   auto old_tablet = VERIFY_RESULT(PromoteTabletPointer(it->second));
+  if (old_tablet == tablet) {
+    // Defensive: a table id listed twice in a tablet's table_ids used to add the same tablet twice
+    // on load (github issue 34672). TabletLoader::Visit now drops repeated ids, so this is not
+    // expected, but adding the same tablet again is harmless.
+    LOG_WITH_PREFIX(WARNING) << "Tablet " << tablet->id() << " was already added to this table";
+    return Status::OK();
+  }
   auto old_tablet_lock = old_tablet->LockForRead();
   const auto old_split_depth = old_tablet_lock->pb.split_depth();
   if (tablet_meta.split_depth() > old_split_depth || old_tablet_lock->is_deleted()) {
@@ -964,12 +971,16 @@ bool TableInfo::HasPartitions(const std::vector<PartitionKey> other) const {
   return true;
 }
 
-Result<TabletInfos> TableInfo::GetTabletsIncludeInactive() const {
+Result<TabletInfos> TableInfo::GetTabletsIncludeInactive(SkipFreedTablets skip_freed) const {
   TabletInfos result;
   SharedLock<decltype(lock_)> l(lock_);
   result.reserve(tablets_.size());
   for (const auto& [_, tablet_weak_ptr] : tablets_) {
-    result.push_back(VERIFY_RESULT(PromoteTabletPointer(tablet_weak_ptr)));
+    auto tablet =
+        skip_freed ? tablet_weak_ptr.lock() : VERIFY_RESULT(PromoteTabletPointer(tablet_weak_ptr));
+    if (tablet) {
+      result.push_back(std::move(tablet));
+    }
   }
   return result;
 }
@@ -1038,7 +1049,7 @@ qlexpr::IndexInfo TableInfo::GetIndexInfo(const TableId& index_id) const {
   auto l = LockForRead();
   for (const auto& index_info_pb : l->pb.indexes()) {
     if (index_info_pb.table_id() == index_id) {
-      return qlexpr::IndexInfo(index_info_pb);
+      return qlexpr::IndexInfo(index_info_pb, HybridTime::kInvalid);
     }
   }
   return qlexpr::IndexInfo();
@@ -1574,6 +1585,21 @@ HybridTime CDCStreamInfo::GetConsistentSnapshotHybridTime() const {
 const ReplicationSlotName CDCStreamInfo::GetCdcsdkYsqlReplicationSlotName() const {
   auto l = LockForRead();
   return ReplicationSlotName(l->pb.cdcsdk_ysql_replication_slot_name());
+}
+
+bool CDCStreamInfo::IsCdcsdkYsqlPublicationsBoundStream() const {
+  auto l = LockForRead();
+  return l->pb.cdcsdk_ysql_publications_bound_stream();
+}
+
+const std::string CDCStreamInfo::GetCdcsdkYsqlBoundPublicationName() const {
+  auto l = LockForRead();
+  return l->pb.cdcsdk_ysql_bound_publication_name();
+}
+
+bool CDCStreamInfo::CdcsdkYsqlIncludesNewTables() const {
+  auto l = LockForRead();
+  return l->pb.cdcsdk_ysql_include_new_tables();
 }
 
 bool CDCStreamInfo::IsConsistentSnapshotStream() const {

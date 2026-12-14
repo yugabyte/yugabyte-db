@@ -833,7 +833,7 @@ TEST_F(QLTabletTest, WaitFlush) {
       if (!tablet) {
         continue;
       }
-      auto flushed_op_id = ASSERT_RESULT(tablet->MaxPersistentOpId()).regular;
+      auto flushed_op_id = ASSERT_RESULT(tablet->GetPersistentState()).regular;
       auto latest_entry_op_id = peer->log()->GetLatestEntryOpId();
       ASSERT_LE(flushed_op_id.index, latest_entry_op_id.index);
     }
@@ -845,7 +845,7 @@ TEST_F(QLTabletTest, WaitFlush) {
     if (!tablet) {
       continue;
     }
-    auto flushed_op_id = ASSERT_RESULT(tablet->MaxPersistentOpId()).regular;
+    auto flushed_op_id = ASSERT_RESULT(tablet->GetPersistentState()).regular;
     ASSERT_GE(flushed_op_id.index, 100);
   }
 
@@ -1436,6 +1436,40 @@ TEST_F(QLTabletTest, HistoryCutoff) {
       FLAGS_timestamp_history_retention_interval_sec * 1s +
       FLAGS_history_cutoff_propagation_interval_ms * 3ms);
   ASSERT_NO_FATALS(VerifyHistoryCutoff(cluster_.get(), &committed_history_cutoff, "Final"));
+}
+
+// The history cutoff of every replica, capped at its safe time, keeps advancing while the tablet
+// gets no writes, e.g. for TTL expiration in compactions.
+TEST_F(QLTabletTest, HistoryCutoffAdvancesWithoutWrites) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 0;
+
+  CreateTable(kTable1Name, &table1_, /* num_tablets= */ 1);
+  FillTable(0, 10, table1_);
+
+  auto peers = ListTableActiveTabletPeers(cluster_.get(), table1_.table()->id());
+  ASSERT_EQ(peers.size(), cluster_->num_tablet_servers());
+  int64_t committed_idx = -1;
+  for (const auto& peer : peers) {
+    auto consensus = ASSERT_RESULT(peer->GetConsensus());
+    if (consensus->GetLeaderStatus() != consensus::LeaderStatus::NOT_LEADER) {
+      committed_idx = std::max(committed_idx, consensus->GetLastCommittedOpId().index);
+    }
+  }
+  ASSERT_GE(committed_idx, 0);
+  for (const auto& peer : peers) {
+    ASSERT_OK(WaitFor([&peer, committed_idx]() -> Result<bool> {
+      return VERIFY_RESULT(peer->GetConsensus())->GetLastAppliedOpId().index >= committed_idx;
+    }, 30s * kTimeMultiplier, Format("$0applies $1", peer->LogPrefix(), committed_idx)));
+  }
+
+  for (const auto& peer : peers) {
+    auto tablet = ASSERT_RESULT(peer->shared_tablet());
+    const auto last_write_ht = tablet->mvcc_manager()->LastReplicatedHybridTime();
+    ASSERT_OK(WaitFor([&tablet, last_write_ht] {
+      return tablet->RetentionPolicy()->GetRetentionDirective().history_cutoff.primary_cutoff_ht >
+             last_write_ht;
+    }, 10s * kTimeMultiplier, Format("$0history cutoff passes the last write", peer->LogPrefix())));
+  }
 }
 
 class QLTabletRf1Test : public QLTabletTest {

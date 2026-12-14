@@ -133,6 +133,9 @@ struct TableInfo {
   // See TableInfoPB::vector_index_deactivated_ht. Invalid while the vector index is active.
   HybridTime vector_index_deactivated_ht;
 
+  // See TableInfoPB::vector_reverse_mapping_repair_pending.
+  bool vector_reverse_mapping_repair_pending = false;
+
   // Public ctor with private argument to allow std::make_shared, but prevent public usage.
   TableInfo(const std::string& log_prefix,
             TableType table_type,
@@ -214,6 +217,8 @@ struct TableInfo {
   static TableInfoPtr TEST_Create(Args&&... args) {
     return TEST_CreateWithLogPrefix("TEST: ", std::forward<Args>(args)...);
   }
+
+  void EraseDeletedColumnsInSchema();
 
  private:
   Status DoLoadFromPB(Primary primary, const TableInfoPB& pb);
@@ -345,6 +350,10 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
   Result<TableInfoPtr> GetTableInfo(const TableId& table_id) const;
   Result<TableInfoPtr> GetTableInfoUnlocked(const TableId& table_id) const REQUIRES(data_mutex_);
 
+  // Unlike GetTableInfo, cheap when the table is missing: debug builds format all tables into the
+  // NotFound status.
+  bool HasTable(const TableId& table_id) const EXCLUDES(data_mutex_);
+
   Result<TableInfoPtr> GetTableInfo(ColocationId colocation_id) const;
   Result<TableInfoPtr> GetTableInfoUnlocked(ColocationId colocation_id) const REQUIRES(data_mutex_);
 
@@ -420,6 +429,13 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
   std::string intents_rocksdb_dir() const;
   std::string snapshots_dir() const;
   std::string vector_index_dir(const PgVectorIdxOptionsPB& vector_index_options) const;
+  // Storage dirs of the vector indexes this tablet lists.
+  std::vector<std::string> vector_index_dirs() const;
+  // Deletes the storage dir of each "vi-*" name in storage_names, see
+  // docdb::GetVectorIndexStorageName, whose index this tablet does not list, with its removal mark.
+  // Ignores other names. DeleteTabletData destroys only the storages of listed indexes.
+  // Best effort.
+  void DeleteUnlistedVectorIndexStorages(const std::vector<std::string>& storage_names) const;
 
   const std::string& lower_bound_key() const { return kv_store_.lower_bound_key; }
   const std::string& upper_bound_key() const { return kv_store_.upper_bound_key; }
@@ -581,7 +597,8 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
       HybridTime ht,
       const TableId& pg_table_id,
       const SkipTableTombstoneCheck skip_table_tombstone_check,
-      const google::protobuf::RepeatedPtrField<dockv::SchemaPackingPB>& old_schema_packings)
+      const google::protobuf::RepeatedPtrField<dockv::SchemaPackingPB>& old_schema_packings,
+      bool vector_reverse_mapping_repair_pending = false)
       EXCLUDES(data_mutex_);
 
   void RemoveTable(const TableId& table_id, const OpId& op_id);
@@ -783,6 +800,10 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
   void OnChangeMetadataOperationApplied(const OpId& applied_opid);
 
   OpId MinUnflushedChangeMetadataOpId() const;
+
+  // See TableInfoPB::vector_reverse_mapping_repair_pending. Does not flush the superblock.
+  Status SetVectorReverseMappingRepairPending(const TableId& table_id, bool pending)
+      EXCLUDES(data_mutex_);
 
   // Called to update related metadata when index table backfilling is complete.
   // Returns kStatusNotFound if table is not found in kv_store, in other case returns kStatusOk.
