@@ -17,7 +17,6 @@ import static org.yb.AssertionWrappers.assertTrue;
 
 import java.sql.Connection;
 import java.sql.Statement;
-import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -33,31 +32,15 @@ import org.yb.client.TestUtils;
 
 /**
  * CREATE INDEX on a subscribed table while a worker writes it inside a
- * transaction.  Without object locking, CREATE INDEX waits for backends on an
- * older catalog version before it backfills; the worker must be among them, or
- * rows it writes with a table definition from before the index lack index
- * entries.  With object locking the table lock orders the two, so it is forced
- * off here (debug and release builds default differently).
+ * transaction.  The worker's table lock orders the two, so every row the
+ * worker writes gets index entries, whether it commits before or after the
+ * index build.
  */
 @RunWith(value = YBTestRunner.class)
 public class TestPgSubscriptionIndexBuild extends BasePgSubscriptionApplyTest {
   private static final Logger LOG = LoggerFactory.getLogger(TestPgSubscriptionIndexBuild.class);
   private static final int NUM_ROWS = 100;
   private static final int LOCK_KEY = 4242;
-
-  @Override
-  protected Map<String, String> getTServerFlags() {
-    Map<String, String> flagMap = super.getTServerFlags();
-    toggleDDLMode(flagMap, true /* useLegacy */);
-    return flagMap;
-  }
-
-  @Override
-  protected Map<String, String> getMasterFlags() {
-    Map<String, String> flagMap = super.getMasterFlags();
-    toggleDDLMode(flagMap, true /* useLegacy */);
-    return flagMap;
-  }
 
   private interface Action {
     void run() throws Exception;
@@ -146,8 +129,8 @@ public class TestPgSubscriptionIndexBuild extends BasePgSubscriptionApplyTest {
             "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"));
       }, TIMEOUT_MS, POLL_INTERVAL_MS);
 
-      // With the worker counted, CREATE INDEX waits for its transaction, so it
-      // runs on another thread while this one releases the lock.
+      // CREATE INDEX waits for the worker's table lock, so it runs on another
+      // thread while this one releases the advisory lock.
       Future<?> createIndex = ddlThread.submit(() -> {
         exec(ddlConn, "CREATE INDEX t_val_idx ON t (val)");
         return null;
