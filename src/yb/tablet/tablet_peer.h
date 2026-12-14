@@ -146,6 +146,8 @@ YB_DEFINE_ENUM(TabletObjectState,
 // A tablet enters the quiescent mode after nothing was appended to its log for this time.
 CoarseDuration QuiescentTabletIdleTime();
 
+YB_STRONGLY_TYPED_BOOL(LockFreeRead);
+
 // A peer is a tablet consensus configuration, which coordinates writes to tablets.
 // Each time Write() is called this class appends a new entry to a replicated
 // state machine through a consensus algorithm, which makes sure that other
@@ -164,6 +166,9 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
   // `tablet_splitter` will be used for applying split tablet Raft operation.
   // `persistence_gate` may refuse to let stamped YSQL writes and commits replicate, and may have
   // this tablet's transaction coordinator abort stamped pending transactions; nullptr does neither.
+  // `ysql_lease_check` must pass for YSQL writes and commits with a YSQL lease stamp to replicate
+  // (see YsqlLeaseStampPB); nullptr checks nothing. It must outlive this peer, and is called under
+  // the Raft lock, so it must be cheap and must not block.
   TabletPeer(
       const RaftGroupMetadataPtr& meta,
       const consensus::RaftPeerPB& local_peer_pb,
@@ -173,6 +178,7 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
       MetricRegistry* metric_registry,
       TabletSplitter* tablet_splitter,
       const PersistenceGate* persistence_gate,
+      const YsqlLeaseCheckFunc* ysql_lease_check,
       const std::shared_future<client::YBClient*>& client_future);
 
   ~TabletPeer() override;
@@ -269,6 +275,7 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
   Result<HybridTime> WaitForSafeTime(HybridTime safe_time, CoarseTimePoint deadline) override;
 
   Status GetLastReplicatedData(RemoveIntentsData* data) override;
+  Status GetLastReplicatedDataLockFree(RemoveIntentsData* data) override;
 
   void GetTabletStatusPB(TabletStatusPB* status_pb_out);
 
@@ -287,6 +294,10 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
   bool ShouldApplyWrite() override;
 
   bool AreWritesStopped() override;
+
+  consensus::PostponedApplyPtr PostponeApply(
+      const consensus::LWReplicateMsg& replicate_msg,
+      consensus::PostponedApplyPtr postponed) override;
 
   // Returns valid shared pointer to the consensus. Returns a not OK status if the consensus is not
   // in a valid state or a peer is not running (shutting down or shut down).
@@ -548,7 +559,8 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
   Result<consensus::RetryableRequests> GetRetryableRequests();
   Status FlushBootstrapState();
   Result<OpId> CopyBootstrapStateTo(const std::string& dest_path);
-  Status CopyBootstrapStateForTabletSplit(const std::string& child_wal_dir);
+  // Returns the op id the child's bootstrap state covers.
+  Result<OpId> CopyBootstrapStateForTabletSplit(const std::string& child_wal_dir);
   Status SubmitFlushBootstrapStateTask();
 
   void EnableFlushBootstrapState();
@@ -610,12 +622,12 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
 
   const consensus::RaftPeerPB local_peer_pb_;
 
-  // The atomics state_, error_ and has_consensus_ maintain information about the tablet peer.
+  // The atomics state_, error_ and consensus_obj_state_ maintain information about the tablet peer.
   // While modifying the other fields in tablet peer, state_ is modified last.
   // error_ is set before state_ is set to an error state.
   std::atomic<enum RaftGroupStatePB> state_;
   AtomicUniquePtr<Status> error_;
-  std::atomic<bool> has_consensus_ = {false};
+  std::atomic<TabletObjectState> consensus_obj_state_{TabletObjectState::kUninitialized};
 
   OperationTracker operation_tracker_;
 
@@ -627,6 +639,9 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
   std::atomic<TabletObjectState> tablet_obj_state_{TabletObjectState::kUninitialized};
 
   std::shared_ptr<consensus::RaftConsensus> consensus_ GUARDED_BY(lock_);
+  // Written at most once, before consensus_obj_state_ becomes kAvailable, so a reader that sees a
+  // state other than kUninitialized reads it without lock_.
+  std::weak_ptr<consensus::RaftConsensus> consensus_weak_;
   std::unique_ptr<TabletStatusListener> status_listener_;
   simple_spinlock prepare_replicate_lock_;
 
@@ -679,6 +694,8 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
   MonoTime cdc_sdk_safe_time_refresh_time_ = MonoTime::Min();
 
  private:
+  Status DoGetLastReplicatedData(RemoveIntentsData* data, LockFreeRead lock_free_read);
+
   // Checks whether the barrier last refreshed at refresh_time is stale.
   bool is_cdc_barrier_stale(const MonoTime& refresh_time, double* seconds_since_last_refresh_ptr)
       const REQUIRES(cdc_resource_refresh_time_lock_);
@@ -689,17 +706,24 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
 
   log::WalEntryState WalState(const OpId& op_id) override;
 
+  bool Failed() const override {
+    return error_.get(std::memory_order_acquire) != nullptr;
+  }
+
   Result<HybridTime> PreparePeerRequest() override;
   Status MajorityReplicated(const OpId& committed_op_id) override;
   void BecomeReplica() override;
   void ChangeConfigReplicated(const consensus::RaftConfigPB& config) override;
   uint64_t NumSSTFiles() override;
   void ListenNumSSTFilesChanged(std::function<void()> listener) override;
+  bool PendingPostSplitCompaction() override;
   rpc::Scheduler& scheduler() const override;
   Status CheckOperationAllowed(
       const OpId& op_id, consensus::OperationType op_type) override;
   Status CheckReplicateAllowed(consensus::LWReplicateMsg& replicate_msg) override;
   bool ShouldRelinquishLeadership() override;
+  // Returns an error if replicate_msg is a YSQL write or commit that ysql_lease_check_ refuses.
+  Status CheckYsqlLease(const consensus::LWReplicateMsg& replicate_msg) const;
   // Return granular types of on-disk size of this tablet replica, in bytes.
   TabletOnDiskSizeInfo GetOnDiskSizeInfoUnlocked() const REQUIRES(lock_);
 
@@ -721,6 +745,8 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
   TabletSplitter* tablet_splitter_;
 
   const PersistenceGate* const persistence_gate_;
+
+  const YsqlLeaseCheckFunc* const ysql_lease_check_;
 
   std::shared_future<client::YBClient*> client_future_;
   mutable std::atomic<client::YBClient*> client_cache_{nullptr};

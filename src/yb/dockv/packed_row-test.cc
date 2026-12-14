@@ -11,6 +11,8 @@
 // under the License.
 //
 
+#include <array>
+
 #include <gtest/gtest.h>
 
 #include "yb/common/ql_value.h"
@@ -241,6 +243,51 @@ TEST(PackedRowTest, LongStringV2) {
   TestRowPacking<RowPackerV2, PackedRowDecoderV2>(schema, {value2, value1});
 }
 
+namespace {
+
+// Columns taken out of a packed row decode as column values, a NULL one as kNullLow.
+template <class Packer, class Decoder>
+void TestPackedToColumnValue() {
+  SchemaBuilder builder;
+  ASSERT_OK(builder.AddHashKeyColumn("h", DataType::INT32));
+  ASSERT_OK(builder.AddNullableColumn("i", DataType::INT64));
+  ASSERT_OK(builder.AddNullableColumn("s", DataType::STRING));
+  ASSERT_OK(builder.AddNullableColumn("n", DataType::STRING));
+  auto schema = builder.Build();
+  SchemaPacking schema_packing(TableType::PGSQL_TABLE_TYPE, schema);
+  Packer packer(
+      /* version= */ 0, schema_packing, std::numeric_limits<int64_t>::max(), Slice());
+  std::array<QLValuePB, 3> values;
+  values[0].set_int64_value(42);
+  values[1].set_string_value("text");
+  for (size_t i = 0; i != values.size(); ++i) {
+    ASSERT_TRUE(ASSERT_RESULT(packer.AddValue(schema.column_id(i + 1), values[i])));
+  }
+  auto packed = ASSERT_RESULT(packer.Complete());
+  packed.consume_byte();
+  ASSERT_RESULT(FastDecodeUnsignedVarInt(&packed));
+  Decoder decoder(schema_packing, packed.data());
+  ValueBuffer buffer;
+  for (size_t i = 0; i != values.size(); ++i) {
+    auto column_value = ASSERT_RESULT(PackedToColumnValue(
+        decoder.FetchValue(i), schema_packing.column_packing_data(i).data_type, buffer));
+    PrimitiveValue decoded;
+    ASSERT_OK(decoded.DecodeFromValue(column_value));
+    if (IsNull(values[i])) {
+      ASSERT_EQ(decoded.value_type(), ValueEntryType::kNullLow);
+    } else {
+      ASSERT_EQ(decoded, PrimitiveValue::FromQLValuePB(values[i])) << i;
+    }
+  }
+}
+
+} // namespace
+
+TEST(PackedRowTest, PackedToColumnValue) {
+  TestPackedToColumnValue<RowPackerV1, PackedRowDecoderV1>();
+  TestPackedToColumnValue<RowPackerV2, PackedRowDecoderV2>();
+}
+
 TEST(PackedRowTest, UpdateFlagV2) {
   // Check that kIsUpdateFlag is correctly set in packed rows based on is_update parameter
   constexpr int kVersion = 1;
@@ -300,6 +347,70 @@ TEST(PackedRowTest, UpdateFlagV2) {
     ASSERT_EQ(header.IsUpdate(), test_case.is_update)
         << test_case.description << ", header.IsUpdate() mismatch";
   }
+}
+
+// After a concurrent ALTER TABLE ... ADD COLUMN, YSQL can send an insert without the new columns.
+// Each of them, not only the last one, should be packed with its missing value.
+template <class Packer, class Decoder>
+void TestCompleteWithMissingColumns() {
+  SchemaBuilder builder;
+  ASSERT_OK(builder.AddHashKeyColumn("h1", DataType::INT32));
+  ASSERT_OK(builder.AddNullableColumn("v1", DataType::INT32));
+  QLValuePB missing_bool;
+  missing_bool.set_bool_value(false);
+  ColumnSchema c1("c1", DataType::BOOL, ColumnKind::VALUE, Nullable::kTrue);
+  c1.set_missing_value(missing_bool);
+  ASSERT_OK(builder.AddColumn(c1));
+  ASSERT_OK(builder.AddNullableColumn("c2", DataType::INT16));
+  QLValuePB missing_int;
+  missing_int.set_int64_value(42);
+  ColumnSchema c3("c3", DataType::INT64, ColumnKind::VALUE, Nullable::kTrue);
+  c3.set_missing_value(missing_int);
+  ASSERT_OK(builder.AddColumn(c3));
+  auto schema = builder.Build();
+
+  constexpr int kVersion = 1;
+  SchemaPacking schema_packing(TableType::PGSQL_TABLE_TYPE, schema);
+  QLValuePB v1;
+  v1.set_int32_value(7);
+  auto pack = [&](size_t packed_size_limit) {
+    Packer packer(
+        kVersion, schema_packing, packed_size_limit, /* value_control_fields= */ Slice());
+    EXPECT_TRUE(EXPECT_RESULT(packer.AddValue(schema_packing.column_packing_data(0).id, v1)));
+    return EXPECT_RESULT(packer.Complete()).ToBuffer();
+  };
+  const auto full_row = pack(std::numeric_limits<int64_t>::max());
+  Slice packed(full_row);
+  ASSERT_EQ(static_cast<ValueEntryType>(packed.consume_byte()), Decoder::kValueEntryType);
+  auto version = ASSERT_RESULT(FastDecodeUnsignedVarInt(&packed));
+  ASSERT_EQ(version, kVersion);
+
+  Decoder decoder(schema_packing, packed.data());
+  const std::vector<QLValuePB> expected = {v1, missing_bool, QLValuePB(), missing_int};
+  for (size_t i = 0; i != expected.size(); ++i) {
+    const auto& column = schema.column(schema.num_key_columns() + i);
+    SCOPED_TRACE(Format("column: $0", column.name()));
+    auto value_slice = decoder.FetchValue(i);
+    ASSERT_EQ(value_slice.IsNull(), IsNull(expected[i]));
+    if (IsNull(expected[i])) {
+      continue;
+    }
+    auto decoded_value = ASSERT_RESULT(UnpackPrimitiveValue(
+        value_slice, column.type_info()->type));
+    ASSERT_EQ(decoded_value, PrimitiveValue::FromQLValuePB(expected[i]));
+  }
+
+  // With the limit right after v1, every missing value goes over it and still gets packed.
+  const auto v1_end = Decoder(schema_packing, packed.data()).FetchValue(0)->end();
+  ASSERT_EQ(pack(v1_end - Slice(full_row).data()), full_row);
+}
+
+TEST(PackedRowTest, CompleteWithMissingColumns) {
+  TestCompleteWithMissingColumns<RowPackerV1, PackedRowDecoderV1>();
+}
+
+TEST(PackedRowTest, CompleteWithMissingColumnsV2) {
+  TestCompleteWithMissingColumns<RowPackerV2, PackedRowDecoderV2>();
 }
 
 template <class Packer>

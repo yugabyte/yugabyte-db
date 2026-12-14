@@ -32,12 +32,14 @@
 
 #include "yb/master/catalog_loaders.h"
 
+#include <string_view>
+#include <unordered_set>
+
 #include "yb/cdc/cdc_util.h"
 
 #include "yb/common/colocated_util.h"
 #include "yb/common/constants.h"
 
-#include "yb/master/async_rpc_tasks.h"
 #include "yb/master/backfill_index.h"
 #include "yb/master/master_defaults.h"
 #include "yb/master/master_util.h"
@@ -261,8 +263,26 @@ Status TabletLoader::Visit(const TabletId& tablet_id, const SysTabletsEntryPB& m
       table_ids = state_->parent_to_child_tables[primary_table->id()];
       table_ids.push_back(primary_table->id());
     } else {
-      for (int k = 0; k < metadata.table_ids_size(); ++k) {
-        table_ids.push_back(metadata.table_ids(k));
+      std::unordered_set<std::string_view> seen_table_ids;
+      std::vector<std::string_view> repeated_table_ids;
+      for (const auto& table_id : metadata.table_ids()) {
+        if (seen_table_ids.insert(table_id).second) {
+          table_ids.emplace_back(table_id);
+        } else {
+          repeated_table_ids.push_back(table_id);
+        }
+      }
+      // A retried creation of a ysql system table could list its id twice under the sys catalog
+      // tablet, see github issue 34672. Drop the repeated ids from the persisted entry as well.
+      if (!repeated_table_ids.empty()) {
+        LOG(WARNING) << Format("Removing repeated table ids $0 from the table_ids field of tablet "
+            "$1. Sys catalog will be updated asynchronously.", repeated_table_ids, tablet->id());
+        auto& pb = l.mutable_data()->pb;
+        pb.clear_table_ids();
+        for (const auto& table_id : table_ids) {
+          pb.add_table_ids(table_id);
+        }
+        needs_async_write_to_sys_catalog = true;
       }
       // This is for backwards compatibility: we want to ensure that the table_ids
       // list contains the first table that created the tablet. If the table_ids field
@@ -288,8 +308,6 @@ Status TabletLoader::Visit(const TabletId& tablet_id, const SysTabletsEntryPB& m
     bool should_delete_tablet = !tablet_deleted;
     bool should_hide_tablet = !tablet_deleted && !l.mutable_data()->is_hidden();
 
-    std::shared_ptr<std::atomic<size_t>> add_table_to_tablet_counter;
-    std::vector<std::shared_ptr<AsyncAddTableToTablet>> add_table_to_tablet_tasks;
     for (const auto& table_id : table_ids) {
       TableInfoPtr table = catalog_manager_->tables_->FindTableOrNull(table_id);
 
@@ -357,24 +375,8 @@ Status TabletLoader::Visit(const TabletId& tablet_id, const SysTabletsEntryPB& m
         }
 
         if (table->IsPreparing()) {
-          DCHECK(!table->HasTasks(server::MonitoredTaskType::kAddTableToTablet));
-          if (!add_table_to_tablet_counter) {
-            add_table_to_tablet_counter = std::make_shared<std::atomic<size_t>>(0);
-          }
-          auto call = std::make_shared<AsyncAddTableToTablet>(
-              catalog_manager_->master_, catalog_manager_->AsyncTaskPool(), tablet, table,
-              state_->epoch, add_table_to_tablet_counter);
-          table->AddTask(call);
-          add_table_to_tablet_tasks.push_back(call);
+          state_->preparing_colocated_tables.emplace(table_id, table);
         }
-      }
-    }
-
-    if (!add_table_to_tablet_tasks.empty()) {
-      *add_table_to_tablet_counter = add_table_to_tablet_tasks.size();
-      for (const auto& call : add_table_to_tablet_tasks) {
-        WARN_NOT_OK(
-            catalog_manager_->ScheduleTask(call), "Failed to send AddTableToTablet request");
       }
     }
 
@@ -637,6 +639,36 @@ Status ObjectLockLoader::Visit(const std::string& host_uuid, const SysObjectLock
   VLOG(1) << "Metadata for type " << info->ToString() << ": " << pb.ShortDebugString();
   return Status::OK();
 }
+
+Status CdcsdkPublicationDdlStateLoader::Visit(
+    const std::string& id, const SysCdcsdkPublicationDdlStateEntryPB& pb) {
+  const auto transaction = VERIFY_RESULT(TransactionMetadata::FromPB(pb.transaction()));
+  auto info = std::make_shared<CdcsdkPublicationDdlStateInfo>(
+      CdcsdkPublicationId(id), transaction.transaction_id, catalog_manager_->GetTasksTracker());
+  info->Load(pb);
+
+  // The verification task of the leader that served the RPC died with it, so restart it for any
+  // record whose transaction has no outcome here yet.
+  if (pb.state() == SysCdcsdkPublicationDdlStateEntryPB::IN_PROGRESS) {
+    info->SetRpcLost();
+  }
+  if (pb.state() == SysCdcsdkPublicationDdlStateEntryPB::IN_PROGRESS ||
+      pb.state() == SysCdcsdkPublicationDdlStateEntryPB::AWAITING_COMMIT) {
+    state_->AddPostLoadTask(
+        std::bind(
+            &CatalogManager::ScheduleVerifyPublicationDdl, catalog_manager_, info, state_->epoch),
+        "Verify publication DDL " + id);
+  }
+  {
+    std::lock_guard lock(catalog_manager_->ddl_txn_verifier_mutex_);
+    catalog_manager_->cdcsdk_publication_ddl_state_map_[info->publication_id()] = info;
+  }
+
+  LOG(INFO) << "Loaded publication DDL record " << id << ": "
+            << info->LockForRead()->pb.ShortDebugString();
+  return Status::OK();
+}
+
 ////////////////////////////////////////////////////////////
 // Config Loader
 ////////////////////////////////////////////////////////////

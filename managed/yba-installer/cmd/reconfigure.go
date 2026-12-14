@@ -13,6 +13,7 @@ import (
 	"github.com/yugabyte/yugabyte-db/managed/yba-installer/pkg/config"
 	log "github.com/yugabyte/yugabyte-db/managed/yba-installer/pkg/logging"
 	"github.com/yugabyte/yugabyte-db/managed/yba-installer/pkg/preflight"
+	"github.com/yugabyte/yugabyte-db/managed/yba-installer/pkg/systemd"
 	"github.com/yugabyte/yugabyte-db/managed/yba-installer/pkg/ybactlstate"
 )
 
@@ -110,6 +111,14 @@ func prepareServiceReconfigure(name string, state *ybactlstate.State) []componen
 // reconfigureServices stops the given services, regenerates their configuration from yba-ctl.yml
 // and starts them again. Every service is stopped before any is started.
 func reconfigureServices(services []components.Service) {
+	// A full reconfigure also restarts postgres, which recovers a postgres whose shared memory
+	// logind already removed. A single-service reconfigure does not restart postgres.
+	if common.HasSudoAccess() {
+		if err := systemd.EnableLingerIfRemoveIPC(); err != nil {
+			log.Fatal(err.Error())
+		}
+	}
+
 	// Always regenerate the server.pem file
 	if err := createPemFormatKeyAndCert(); err != nil {
 		log.Fatal("failed to create server.pem: " + err.Error())

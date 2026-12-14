@@ -59,5 +59,8 @@ class ProxyContext {
   virtual ~ProxyContext() {}
 };
 
+// Returns the pool that runs callbacks in the given mode, or nullptr to run them on the reactor.
+ThreadPool* CallbackThreadPoolForMode(ProxyContext& context, InvokeCallbackMode mode);
+
 } // namespace rpc
 } // namespace yb

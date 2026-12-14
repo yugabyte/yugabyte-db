@@ -13,6 +13,7 @@ import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
 import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.NodeAgentClient;
 import com.yugabyte.yw.common.NodeManager;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.NodeUniverseManager;
 import com.yugabyte.yw.common.PlatformScheduler;
 import com.yugabyte.yw.common.ShellProcessContext;
@@ -551,7 +552,6 @@ public class YbcUpgrade {
       UpgradeResultRequest request =
           UpgradeResultRequest.newBuilder().setYbcVersion(ybcVersion).build();
       int ybcPort = universe.getUniverseDetails().communicationPorts.ybControllerrRpcPort;
-      String certFile = universe.getCertificateNodetoNode();
       boolean success = true;
       for (NodeDetails node : universe.getNodes()) {
         // Polling a master fails the upgrade, so the version is never stamped (PLAT-22025).
@@ -562,7 +562,7 @@ public class YbcUpgrade {
         String nodeIp = node.cloudInfo.private_ip;
         YbcClient client = null;
         try {
-          client = ybcClientService.getNewClient(nodeIp, ybcPort, certFile);
+          client = ybcClientService.getNewClient(nodeIp, ybcPort, universe);
           UpgradeResultResponse resp = client.UpgradeResult(request);
           if (resp == null) {
             success = false;
@@ -607,12 +607,11 @@ public class YbcUpgrade {
 
   public synchronized void shutdownYbcOnNode(Universe universe, NodeDetails node) {
     int ybcPort = universe.getUniverseDetails().communicationPorts.ybControllerrRpcPort;
-    String certFile = universe.getCertificateNodetoNode();
     ShutdownRequest request = ShutdownRequest.newBuilder().build();
     String nodeIp = node.cloudInfo.private_ip;
     YbcClient client = null;
     try {
-      client = ybcClientService.getNewClient(nodeIp, ybcPort, certFile);
+      client = ybcClientService.getNewClient(nodeIp, ybcPort, universe);
       if (client == null) {
         // Assuming ybc is already dead if YBA is unable to create yb-client.
         return;
@@ -659,7 +658,7 @@ public class YbcUpgrade {
                         ybcClientService.getNewClient(
                             node.cloudInfo.private_ip,
                             universe.getUniverseDetails().communicationPorts.ybControllerrRpcPort,
-                            universe.getCertificateNodetoNode());
+                            universe);
                     if (client != null) {
                       VersionRequest req = VersionRequest.newBuilder().build();
                       VersionResponse resp = client.version(req);
@@ -696,7 +695,10 @@ public class YbcUpgrade {
             .build();
     String targetFile = ybcManager.getYbcPackageTmpLocation(universe, node, ybcVersion);
     nodeUniverseManager.uploadFileToNode(
-        node, universe, ybcServerPackage, targetFile, PACKAGE_PERMISSIONS, context);
+        NodeUniverseContext.of(universe, node, context),
+        ybcServerPackage,
+        targetFile,
+        PACKAGE_PERMISSIONS);
   }
 
   private void checkCronStatus(Universe universe, NodeDetails node) {
@@ -728,6 +730,8 @@ public class YbcUpgrade {
     cmd.add(")");
     cmd.add("|");
     cmd.addAll(Arrays.asList("crontab", "-", ";"));
-    nodeUniverseManager.runCommand(node, universe, cmd, context).processErrors();
+    nodeUniverseManager
+        .runCommand(NodeUniverseContext.of(universe, node, context), cmd)
+        .processErrors();
   }
 }

@@ -108,6 +108,7 @@
 #include "yb/tserver/tablet_flusher.h"
 #include "yb/tserver/tablet_server.h"
 #include "yb/tserver/ts_local_lock_manager.h"
+#include "yb/tserver/tier_migration_reconciler.h"
 #include "yb/tserver/ts_tablet_manager.h"
 #include "yb/tserver/tserver_error.h"
 #include "yb/tserver/tserver_fwd.h"
@@ -258,14 +259,33 @@ DEFINE_test_flag(double, fail_tablet_split_probability, 0.0,
 DEFINE_test_flag(bool, pause_tserver_get_split_key, false,
     "Pause before processing a GetSplitKey request.");
 
+DEFINE_test_flag(bool, pause_pgsql_user_table_write_before_submit, false,
+    "Pause YSQL user table writes in PerformWrite after request validation (including the "
+    "catalog version check) and before the write is submitted to the tablet peer.");
+
+DEFINE_test_flag(bool, pause_ysql_commit_before_submit, false,
+    "Pause COMMITTED UpdateTransaction requests that carry a YSQL lease stamp before they are "
+    "submitted to the status tablet.");
+
 DEFINE_test_flag(bool, pause_wait_for_ysql_backends_catalog_version, false,
     "Pause any WaitForYsqlBackendsCatalogVersion requests until flags is reset.");
+
+DEFINE_test_flag(bool, pause_ysql_upgrade, false,
+    "Pause any UpgradeYsql requests, after they start the upgrade, until flag is reset.");
 
 DEFINE_test_flag(bool, pause_wait_for_lockers, false,
     "Pause any WaitForLockers requests until flags is reset.");
 
 DEFINE_test_flag(bool, fail_wait_for_lockers, false,
     "Fail any WaitForLockers requests received by this tserver.");
+
+DEFINE_test_flag(bool, fail_release_object_locks, false,
+    "Fail any ReleaseObjectLocks requests received by the tserver whose uuid is "
+    "TEST_fail_release_object_locks_on_tserver_uuid.");
+
+DEFINE_test_flag(string, fail_release_object_locks_on_tserver_uuid, "",
+    "The tserver that TEST_fail_release_object_locks applies to. Set it before enabling that flag "
+    "and leave it unchanged while releases may be in flight.");
 
 DECLARE_int32(heartbeat_interval_ms);
 DECLARE_uint64(rocksdb_max_file_size_for_compaction);
@@ -349,7 +369,6 @@ DEFINE_test_flag(bool, persistence_dfatal_unstamped_pgsql_write, false,
 
 DECLARE_bool(enable_object_locking_for_table_locks);
 DECLARE_bool(enable_tiered_storage);
-DECLARE_bool(ysql_enable_object_locking_infra);
 DECLARE_bool(enable_active_table_metrics_filtering);
 DECLARE_uint32(max_active_table_metrics_table_count);
 
@@ -364,6 +383,10 @@ TAG_FLAG(ysql_debug_log_write_requests, unsafe);
 
 DEFINE_test_flag(bool, cdc_fail_before_setting_barrier, false,
   "Fail CreateTablet before setting CDC retention barriers");
+
+DEFINE_test_flag(int32, mark_non_concurrent_index_done_delay_ms, 0,
+    "Delay handling a MarkNonConcurrentIndexDone RPC by this many milliseconds before submitting "
+    "it.");
 
 double TEST_delay_create_transaction_probability = 0;
 
@@ -705,15 +728,14 @@ class ScanResultChecksummer {
         value.value().AppendToString(&buffer_);
       }
     }
-    crc_->Compute(buffer_.c_str(), buffer_.size(), &agg_checksum_, nullptr);
+    crc_.Feed(buffer_.data(), buffer_.size());
   }
 
   // Accessors for initializing / setting the checksum.
-  uint64_t agg_checksum() const { return agg_checksum_; }
+  uint64_t agg_checksum() const { return crc_.result(); }
 
  private:
-  crc::Crc* const crc_ = crc::GetCrc32cInstance();
-  uint64_t agg_checksum_ = 0;
+  crc::Crc32Accumulator crc_;
   std::string buffer_;
 };
 
@@ -742,28 +764,51 @@ std::string TabletServiceAdminImpl::LogPrefix() const {
 void TabletServiceAdminImpl::BackfillDone(
     const tablet::ChangeMetadataRequestPB* req, ChangeMetadataResponsePB* resp,
     rpc::RpcContext context) {
-  if (!CheckUuidMatchOrRespond(server_->tablet_manager(), "BackfillDone", req, resp, &context)) {
+  SubmitChangeMetadataOnLeader("BackfillDone", req, resp, &context);
+}
+
+void TabletServiceAdminImpl::MarkNonConcurrentIndexDone(
+    const tablet::ChangeMetadataRequestPB* req, ChangeMetadataResponsePB* resp,
+    rpc::RpcContext context) {
+  // Reject anything else here, where failing is safe: once replicated, a change metadata operation
+  // that fails to apply is fatal.
+  if (!req->has_mark_non_concurrent_index_done()) {
+    SetupErrorAndRespond(
+        resp->mutable_error(), STATUS(InvalidArgument, "mark_non_concurrent_index_done is not set"),
+        &context);
     return;
   }
-  DVLOG(3) << "Received BackfillDone RPC: " << req->DebugString();
+  if (FLAGS_TEST_mark_non_concurrent_index_done_delay_ms > 0) {
+    SleepFor(MonoDelta::FromMilliseconds(FLAGS_TEST_mark_non_concurrent_index_done_delay_ms));
+  }
+  SubmitChangeMetadataOnLeader("MarkNonConcurrentIndexDone", req, resp, &context);
+}
+
+void TabletServiceAdminImpl::SubmitChangeMetadataOnLeader(
+    const char* method_name, const tablet::ChangeMetadataRequestPB* req,
+    ChangeMetadataResponsePB* resp, rpc::RpcContext* context) {
+  if (!CheckUuidMatchOrRespond(server_->tablet_manager(), method_name, req, resp, context)) {
+    return;
+  }
+  DVLOG(3) << "Received " << method_name << " RPC: " << req->DebugString();
 
   server::UpdateClock(*req, server_->Clock());
 
   // For now, we shall only allow this RPC on the leader.
   auto tablet =
-      LookupLeaderTabletOrRespond(server_->tablet_peer_lookup(), req->tablet_id(), resp, &context);
+      LookupLeaderTabletOrRespond(server_->tablet_peer_lookup(), req->tablet_id(), resp, context);
   if (!tablet) {
     return;
   }
 
   auto operation = std::make_unique<ChangeMetadataOperation>(
       tablet.tablet, tablet.peer->log());
-  operation->AllocateRequest()->CopyFrom(*req);
+  operation->AllocateRequest(*req);
 
   operation->set_completion_callback(
-      MakeRpcOperationCompletionCallback(std::move(context), resp, server_->Clock()));
+      MakeRpcOperationCompletionCallback(std::move(*context), resp, server_->Clock()));
 
-  // Submit the alter schema op. The RPC will be responded to asynchronously.
+  // Submit the change metadata op. The RPC will be responded to asynchronously.
   tablet.peer->Submit(std::move(operation), tablet.leader_term);
 }
 
@@ -987,7 +1032,7 @@ void TabletServiceAdminImpl::BackfillIndex(
   for (const auto& idx : req->indexes()) {
     index_ids.push_back(idx.table_id());
     if (is_pg_table) {
-      indexes_to_backfill.emplace_back(idx);
+      indexes_to_backfill.emplace_back(idx, HybridTime::kInvalid);
       continue;
     }
     auto result = index_map->FindIndex(idx.table_id());
@@ -1067,11 +1112,19 @@ void TabletServiceAdminImpl::BackfillIndex(
     DCHECK_EQ(indexes_to_backfill.size(), 1)
         << "We don't support batching index backfill in YSQL yet";
     const qlexpr::IndexInfo& index_to_backfill = indexes_to_backfill[0];
+    // The backfill's writes carry the origination time recorded on the index by the CREATE INDEX
+    // that created it.  One BACKFILL INDEX runs with one origination time override, so batching
+    // indexes with different origination times into it would need a different way to stamp their
+    // writes; whoever adds batching must decide how.  qlexpr::IndexInfo does not keep this field,
+    // so read it from the request.
+    DCHECK_EQ(req->indexes_size(), 1) << "We don't support batching index backfill in YSQL yet";
+    const auto origination_ht = HybridTime::FromPB(req->indexes(0).backfill_origination_ht());
     backfill_status = tablet.tablet->BackfillIndexesForYsql(
         index_to_backfill,
         req->start_key(),
         deadline,
         read_at,
+        origination_ht,
         server_->pgsql_proxy_bind_address(),
         req->namespace_name(),
         server_->GetSharedMemoryPostgresAuthKey(),
@@ -1126,6 +1179,102 @@ void TabletServiceAdminImpl::BackfillIndex(
     return;
   }
 
+  context.RespondSuccess();
+}
+
+void TabletServiceAdminImpl::TableBackfillChunk(
+    const TableBackfillChunkRequestPB* req,
+    TableBackfillChunkResponsePB* resp,
+    rpc::RpcContext context) {
+  if (!CheckUuidMatchOrRespond(
+          server_->tablet_manager(), "TableBackfillChunk", req, resp, &context)) {
+    return;
+  }
+  DVLOG(3) << "Received TableBackfillChunk RPC: " << req->DebugString();
+
+  server::UpdateClock(*req, server_->Clock());
+
+  auto tablet =
+      LookupLeaderTabletOrRespond(server_->tablet_peer_lookup(), req->tablet_id(), resp, &context);
+  if (!tablet) {
+    return;
+  }
+
+  const CoarseTimePoint& deadline = context.GetClientDeadline();
+  const auto coarse_start = CoarseMonoClock::Now();
+  {
+    std::unique_lock<std::mutex> l(backfill_lock_);
+    while (num_tablets_backfilling_ >= FLAGS_num_concurrent_backfills_allowed) {
+      if (backfill_cond_.wait_until(l, deadline) == std::cv_status::timeout) {
+        SetupErrorAndRespond(
+            resp->mutable_error(),
+            STATUS_FORMAT(ServiceUnavailable,
+                          "Already running $0 backfill requests", num_tablets_backfilling_),
+            &context);
+        return;
+      }
+    }
+    num_tablets_backfilling_++;
+  }
+  auto se = ScopeExit([this] {
+    std::unique_lock<std::mutex> l(this->backfill_lock_);
+    this->num_tablets_backfilling_--;
+    YB_PROFILE(this->backfill_cond_.notify_all());
+  });
+
+  const HybridTime read_at(req->read_at_hybrid_time());
+  const auto safe_time =
+      tablet.tablet->SafeTime(tablet::RequireLease::kFalse, read_at, deadline);
+  if (!safe_time.ok()) {
+    LOG(WARNING) << "Could not get safe time for online schema change backfill: "
+                 << safe_time.ToString();
+    SetupErrorAndRespond(resp->mutable_error(), safe_time.status(), &context);
+    return;
+  }
+
+  const auto coarse_now = CoarseMonoClock::Now();
+  if (deadline - coarse_now < coarse_now - coarse_start) {
+    SetupErrorAndRespond(
+        resp->mutable_error(),
+        STATUS_FORMAT(ServiceUnavailable, "Not enough time left $0", deadline - coarse_now),
+        &context);
+    return;
+  }
+
+  if (!req->has_namespace_name()) {
+    SetupErrorAndRespond(
+        resp->mutable_error(),
+        STATUS(InvalidArgument, "Online schema change backfill requires database name"),
+        TabletServerErrorPB::OPERATION_NOT_SUPPORTED,
+        &context);
+    return;
+  }
+
+  std::string backfilled_until;
+  uint64_t num_rows_processed = 0;
+
+  auto backfill_status = tablet.tablet->BackfillTableForYsql(
+      req->source_table_oid(),
+      req->target_table_oid(),
+      req->transform_fn_oid(),
+      req->start_key(),
+      deadline,
+      read_at,
+      server_->pgsql_proxy_bind_address(),
+      req->namespace_name(),
+      server_->GetSharedMemoryPostgresAuthKey(),
+      &num_rows_processed,
+      &backfilled_until);
+
+  if (!backfill_status.ok()) {
+    SetupErrorAndRespond(resp->mutable_error(), backfill_status, &context);
+    return;
+  }
+
+  resp->set_backfilled_until(backfilled_until);
+  resp->set_num_rows_processed(num_rows_processed);
+
+  resp->set_propagated_hybrid_time(server_->Clock()->Now().ToUint64());
   context.RespondSuccess();
 }
 
@@ -1292,8 +1441,7 @@ void TabletServiceAdminImpl::AlterSchema(const tablet::ChangeMetadataRequestPB* 
   }
   auto operation = std::make_unique<ChangeMetadataOperation>(
       tablet.tablet, tablet.peer->log());
-  auto request = operation->AllocateRequest();
-  request->CopyFrom(*req);
+  operation->AllocateRequest(*req);
 
   // CDC SDK Create Stream Context
   if (req->has_retention_requester_id()) {
@@ -1494,6 +1642,9 @@ void TabletServiceImpl::UpdateTransaction(const UpdateTransactionRequestPB* req,
     TEST_SYNC_POINT_CALLBACK(
         "TabletServiceImpl::UpdateTransaction::BeforeStampedCommitAppend",
         const_cast<UpdateTransactionRequestPB*>(req));
+  }
+  if (txn_status == TransactionStatus::COMMITTED && req->state().has_ysql_lease_stamp()) {
+    TEST_PAUSE_IF_FLAG(TEST_pause_ysql_commit_before_submit);
   }
 
   auto state = std::make_unique<tablet::UpdateTxnOperation>(tablet.tablet);
@@ -1820,7 +1971,9 @@ Status TabletServiceAdminImpl::DoCreateTablet(const CreateTabletRequestPB* req,
       tablet::Primary::kTrue, req->table_id(), req->namespace_name(), req->namespace_id(),
       req->table_name(),
       req->table_type(), schema, qlexpr::IndexMap(),
-      req->has_index_info() ? std::optional<qlexpr::IndexInfo>(req->index_info()) : std::nullopt,
+      req->has_index_info()
+          ? std::make_optional<qlexpr::IndexInfo>(req->index_info(), HybridTime::kInvalid)
+          : std::nullopt,
       0 /* schema_version */, partition_schema, OpId{}, HybridTime{}, req->pg_table_id(),
       tablet::SkipTableTombstoneCheck(FLAGS_ysql_yb_enable_alter_table_rewrite));
 
@@ -2001,7 +2154,8 @@ Result<TableIdsPtr> CollectVectorIndexesForCompaction(const FlushTabletsRequestP
 Status TriggerCompact(
     TSTabletManager& tablet_manager,
     const TSTabletManager::TabletPtrs& tablets,
-    const FlushTabletsRequestPB& req) {
+    const FlushTabletsRequestPB& req,
+    CoarseTimePoint deadline) {
   // FlushCompactFlags for COMPACT operation:
   // 1. FLUSH_COMPACT_DEFAULT
   //    Compact regular + intents + vector indexes. If vector_index_ids field is not empty,
@@ -2029,6 +2183,9 @@ Status TriggerCompact(
     VERIFY_RESULT(CollectVectorIndexesForCompaction(req)),
     tablet::VectorIndexOnly(IsVectorIndexOnly(req))
   };
+  // Tablets of RUNNING peers can still be completing startup. Without this wait such a tablet
+  // fails the request, and the master retries it with all its tablets.
+  options.deadline = deadline;
 
   return tablet_manager.TriggerAdminCompaction(tablets, options);
 }
@@ -2099,7 +2256,8 @@ void TabletServiceAdminImpl::FlushTablets(const FlushTabletsRequestPB* req,
     }
     case FlushTabletsRequestPB::COMPACT: {
       RETURN_UNKNOWN_ERROR_IF_NOT_OK(
-          TriggerCompact(*server_->tablet_manager(), tablet_ptrs, *req),
+          TriggerCompact(
+              *server_->tablet_manager(), tablet_ptrs, *req, context.GetClientDeadline()),
           resp, &context);
       break;
     }
@@ -2116,35 +2274,6 @@ void TabletServiceAdminImpl::FlushTablets(const FlushTabletsRequestPB* req,
 }
 
 namespace {
-
-TierMigrationStatusPB::State ToTierMigrationStatePB(tablet::TierMigrationStatus::State state) {
-  switch (state) {
-    case tablet::TierMigrationStatus::State::kNone:
-      return TierMigrationStatusPB::NONE;
-    case tablet::TierMigrationStatus::State::kInProgress:
-      return TierMigrationStatusPB::IN_PROGRESS;
-    case tablet::TierMigrationStatus::State::kDone:
-      return TierMigrationStatusPB::DONE;
-    case tablet::TierMigrationStatus::State::kFailed:
-      return TierMigrationStatusPB::FAILED;
-  }
-  FATAL_INVALID_ENUM_VALUE(tablet::TierMigrationStatus::State, state);
-}
-
-void FillTierMigrationStatusPB(
-    const tablet::TierMigrationStatus& status, TierMigrationStatusPB* pb) {
-  pb->set_state(ToTierMigrationStatePB(status.state));
-  pb->set_pass_in_flight(status.pass_in_flight);
-  pb->set_files_total(status.files_total);
-  pb->set_files_moved(status.files_moved);
-  pb->set_files_failed(status.files_failed);
-  pb->set_files_deferred(status.files_deferred);
-  pb->set_obsoleted(status.obsoleted);
-  pb->set_consecutive_failed_passes(status.consecutive_failed_passes);
-  if (!status.last_error.ok()) {
-    pb->set_last_error(status.last_error.ToString());
-  }
-}
 
 // Tiered storage is a preview feature. Its admin RPCs are refused, not silently ignored, so a
 // caller never believes a migration was started or reads tier info that nothing maintains.
@@ -2193,14 +2322,22 @@ void TabletServiceAdminImpl::AlterTabletTier(
                         << context.requestor_string();
 
   const auto meta = peer_tablet.tablet_peer->tablet_metadata();
+  auto* tablet_manager = server_->tablet_manager();
 
-  // Keep the disk already resolved for this tier when the tier is unchanged. Re-running the
-  // least-loaded-disk policy could pick a different disk within the same tier purely because the
-  // first call changed the load counts, forcing a pointless rewrite of every SST.
-  Result<uint32_t> path_id = meta->target_storage_tier() == req->target_tier()
-      ? server_->tablet_manager()->ResolveTargetTierPathId(meta)
-      : server_->tablet_manager()->SelectPathIdForTier(
-            *meta, meta->table_id(), req->target_tier());
+  // Same tier: reuse the persisted disk while it still passes OpenTablet's checks; re-resolving
+  // could pick another disk in the tier just because the load counts changed, rewriting every
+  // SST for nothing. OpenTablet leaves a stale path_id behind when the tier has no disks on this
+  // node, and SelectPathIdForTier then refuses with NotFound, as for a tier change. Nothing is
+  // persisted here: the tablet's guarded write stays the only writer. The pair is read once and
+  // the path_id validated and sent is the one read; a concurrent AlterTabletTier can still switch
+  // the tablet underneath, and the tablet refuses a path_id that is not a disk of the tier.
+  const auto persisted_tier = meta->target_storage_tier();
+  const auto persisted_path_id = meta->target_tier_path_id();
+  Result<uint32_t> path_id =
+      persisted_tier == req->target_tier() &&
+              tablet_manager->IsTargetTierPathIdValid(*meta, persisted_tier, persisted_path_id)
+          ? Result<uint32_t>(persisted_path_id)
+          : tablet_manager->SelectPathIdForTier(*meta, meta->table_id(), req->target_tier());
   if (!path_id.ok()) {
     SetupErrorAndRespond(resp->mutable_error(), path_id.status(), &context);
     return;
@@ -2289,6 +2426,22 @@ void TabletServiceAdminImpl::CountIntents(
     total_intents += *num_intents;
   }
   resp->set_num_intents(total_intents);
+  context.RespondSuccess();
+}
+
+void TabletServiceAdminImpl::ClearRocksDBCache(
+    const ClearRocksDBCacheRequestPB* req,
+    ClearRocksDBCacheResponsePB* resp,
+    rpc::RpcContext context) {
+  if (!CheckUuidMatchOrRespond(
+          server_->tablet_manager(), "ClearRocksDBCache", req, resp, &context)) {
+    return;
+  }
+  const auto result = server_->tablet_manager()->ClearRocksDBCache();
+  if (result.block_cache_evicted_bytes) {
+    resp->set_block_cache_evicted_bytes(*result.block_cache_evicted_bytes);
+  }
+  resp->set_table_readers_evicted(result.table_readers_evicted);
   context.RespondSuccess();
 }
 
@@ -2508,7 +2661,23 @@ void TabletServiceAdminImpl::UpgradeYsql(
     return;
   }
 
+  // A caller that times out does not stop the upgrade it started, so its retry can arrive while
+  // that upgrade is still running. Two upgrades running at once apply the same migrations to the
+  // same databases and fail each other with serialization errors. Wait for the running upgrade
+  // instead. If it succeeded, this upgrade finds nothing left to do. Reserve 1s to respond before
+  // the caller's deadline.
+  std::unique_lock lock(ysql_upgrade_mutex_, std::defer_lock);
+  if (!lock.try_lock_until(context.GetClientDeadline() - 1s)) {
+    SetupErrorAndRespond(
+        resp->mutable_error(),
+        STATUS(TimedOut, "Timed out waiting for a YSQL upgrade already in progress"),
+        &context);
+    return;
+  }
+
   LOG(INFO) << "Starting YSQL upgrade";
+
+  TEST_PAUSE_IF_FLAG(TEST_pause_ysql_upgrade);
 
   pgwrapper::YsqlUpgradeHelper upgrade_helper(server_->pgsql_proxy_bind_address(),
                                               server_->GetSharedMemoryPostgresAuthKey(),
@@ -2824,6 +2993,10 @@ Status TabletServiceImpl::PerformWrite(
 
   query->AdjustYsqlQueryTransactionality(req->pgsql_write_batch_size());
 
+  if (is_pgsql_user_table_write) {
+    TEST_PAUSE_IF_FLAG(TEST_pause_pgsql_user_table_write_before_submit);
+  }
+
   tablet.peer->WriteAsync(std::move(query));
 
   return Status::OK();
@@ -2902,6 +3075,7 @@ void TabletServiceImpl::Read(const ReadRequestMsg* req,
   }
 
   VLOG(5) << "Read req: " << req->ShortDebugString();
+  TEST_SYNC_POINT_CALLBACK("TabletServiceImpl::Read", const_cast<ReadRequestMsg*>(req));
   PerformRead(server_, this, req, resp, std::move(context));
 }
 
@@ -2920,6 +3094,9 @@ void ConsensusServiceImpl::CompleteUpdateConsensusResponse(
   auto tablet = tablet_peer->shared_tablet_maybe_null();
   if (tablet) {
     resp->set_num_sst_files(tablet->GetCurrentVersionNumSSTFiles());
+    if (tablet->ShouldDisableLbMove()) {
+      resp->set_pending_post_split_compaction(true);
+    }
   }
   resp->set_propagated_hybrid_time(tablet_peer->clock().Now().ToUint64());
 }
@@ -4129,6 +4306,13 @@ void TabletServiceImpl::ReleaseObjectLocks(
     LOG_WITH_FUNC(INFO)
         << "Flag enable_object_locking_for_table_locks disabled. Ignoring release request.";
     return context.RespondSuccess();
+  }
+
+  if (PREDICT_FALSE(FLAGS_TEST_fail_release_object_locks) &&
+      FLAGS_TEST_fail_release_object_locks_on_tserver_uuid == server_->permanent_uuid()) {
+    return SetupErrorAndRespond(
+        resp->mutable_error(),
+        STATUS(TimedOut, "TEST_fail_release_object_locks_on_tserver_uuid set"), &context);
   }
 
   if (auto s = CheckLocalLeaseEpoch(GetRecipientLeaseEpoch(*req)); !s.ok()) {

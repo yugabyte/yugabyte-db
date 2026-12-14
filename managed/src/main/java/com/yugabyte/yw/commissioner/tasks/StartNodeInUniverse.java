@@ -27,9 +27,11 @@ import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.MasterState;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import com.yugabyte.yw.models.helpers.NodeStatus;
+import java.util.Collections;
 import java.util.Set;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 
 /**
@@ -80,6 +82,12 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
     }
     if (isFirstTry()) {
       verifyClustersConsistency(Set.of(taskParams().nodeName));
+      // instanceExists() is true for a stopped cloud VM, so check the node is reachable before
+      // the universe is frozen.
+      if (confGetter.getConfForScope(universe, UniverseConfKeys.enableComprehensivePrechecks)) {
+        createCheckNodeCommandExecutionTasks(Collections.singletonList(currentNode))
+            .setSubTaskGroupType(SubTaskGroupType.PreflightChecks);
+      }
     }
   }
 
@@ -114,13 +122,21 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
 
       // Bring up any masters, as needed:
       // - Masters should be under replicated;
-      // - If GP is on, currentNode should be in default region (when GP and default
-      // region is defined, we can have masters only in the default region).
-      String defaultRegionCode = PlacementInfoUtil.getDefaultRegionCode(taskParams());
-      boolean startMaster =
-          areMastersUnderReplicated(currentNode, universe)
-              && (defaultRegionCode == null
-                  || StringUtils.equals(defaultRegionCode, currentNode.cloudInfo.region));
+      // - currentNode should be in a zone that can host masters: the default partition's zones
+      // for clusters with partitions, otherwise the default region (if defined).
+      UniverseDefinitionTaskParams.Cluster primaryCluster =
+          universe.getUniverseDetails().getPrimaryCluster();
+      boolean canHostMaster;
+      if (!CollectionUtils.isEmpty(primaryCluster.getPartitions())) {
+        canHostMaster =
+            PlacementInfoUtil.getZonesForMasters(primaryCluster).contains(currentNode.azUuid);
+      } else {
+        String defaultRegionCode = PlacementInfoUtil.getDefaultRegionCode(taskParams());
+        canHostMaster =
+            defaultRegionCode == null
+                || StringUtils.equals(defaultRegionCode, currentNode.cloudInfo.region);
+      }
+      boolean startMaster = areMastersUnderReplicated(currentNode, universe) && canHostMaster;
 
       if (!startMaster
           && (currentNode.masterState == MasterState.ToStart

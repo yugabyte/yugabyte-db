@@ -14,6 +14,7 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.util.Collections;
 import java.util.Set;
+import java.util.stream.Collectors;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 
@@ -69,10 +70,11 @@ public class ReplaceNodeInUniverse extends EditUniverseTaskBase {
 
   @Override
   protected void freezeUniverseInTxn(Universe universe) {
-    super.freezeUniverseInTxn(universe);
+    // Set before the parent persists the task params, so that a retry resolves the same cluster.
     NodeDetails currentNode = universe.getNode(taskParams().nodeName);
     taskParams().azUuid = currentNode.azUuid;
     taskParams().placementUuid = currentNode.placementUuid;
+    super.freezeUniverseInTxn(universe);
   }
 
   @Override
@@ -130,9 +132,12 @@ public class ReplaceNodeInUniverse extends EditUniverseTaskBase {
       // Configure cross-cloud federated IAM on the cluster's nodes (so the replacement is set up)
       // only if the universe is already federated.
       if (isUniverseFederationConfigured()) {
+        // The replaced node is gone from the universe by the time this runs.
         createConfigureCloudFederationTasks(
             taskParamsCluster.userIntent,
-            taskParams().getNodesInCluster(taskParamsCluster.uuid),
+            taskParams().getNodesInCluster(taskParamsCluster.uuid).stream()
+                .filter(n -> n.state != NodeDetails.NodeState.ToBeRemoved)
+                .collect(Collectors.toList()),
             true);
       }
 

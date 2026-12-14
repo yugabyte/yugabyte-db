@@ -8,6 +8,7 @@
  * http://github.com/YugaByte/yugabyte-db/blob/master/licenses/POLYFORM-FREE-TRIAL-LICENSE-1.0.0.txt
  */
 
+import { useRuntimeConfigValues } from '../../helpers/utils';
 import { forwardRef, useContext, useEffect, useImperativeHandle, useMemo, useRef } from 'react';
 import { FormProvider, useForm } from 'react-hook-form';
 import { useQuery } from 'react-query';
@@ -53,7 +54,6 @@ import { Box } from '@material-ui/core';
 import {
   cloudCodes,
   crossedProviderCountBoundary,
-  ENABLE_MULTI_PROVIDER_CREATE,
   includesKubernetesCloud
 } from '../../helpers/providerConfigurations';
 import { providerUuidSetKey } from '../../helpers/instanceByProvider';
@@ -118,7 +118,8 @@ export const GeneralSettings = forwardRef<StepsRef>((_, forwardRef) => {
   const { errors } = methods.formState;
   const cloud = methods.watch(CLOUD);
   // Library toggle stores multi mode as a cloud array.
-  const multiUi = ENABLE_MULTI_PROVIDER_CREATE && Array.isArray(cloud);
+  const { enableMultiProviderUi } = useRuntimeConfigValues();
+  const multiUi = enableMultiProviderUi && Array.isArray(cloud);
   const selectedClouds = cloudCodes(cloud);
   const providerConfigurations = methods.watch(PROVIDER_CONFIGURATIONS);
   const primaryProviderUuid = providerConfigurations?.[0]?.uuid;
@@ -162,6 +163,11 @@ export const GeneralSettings = forwardRef<StepsRef>((_, forwardRef) => {
     saveInstanceByProvider({});
   }, [providerSetKey, providerCount, saveInstanceByProvider]);
 
+  // The lowercase rule depends on the selected providers; resolvers only revalidate the changed field.
+  useEffect(() => {
+    if (methods.getValues(UNIVERSE_NAME)) methods.trigger(UNIVERSE_NAME);
+  }, [providerSetKey, methods]);
+
   // The library span toggle cannot be disabled. Kubernetes stays single-cloud.
   useEffect(() => {
     if (!Array.isArray(cloud) || !includesKubernetesCloud(cloud)) return;
@@ -200,7 +206,7 @@ export const GeneralSettings = forwardRef<StepsRef>((_, forwardRef) => {
             <CloudField<GeneralSettingsProps>
               name={CLOUD}
               label={t('cloudProvider')}
-              showMultiToggle={ENABLE_MULTI_PROVIDER_CREATE}
+              showMultiToggle={enableMultiProviderUi}
               multiToggleLabel={t('spanAcrossProviders')}
               disableKubernetes={multiUi}
             />
