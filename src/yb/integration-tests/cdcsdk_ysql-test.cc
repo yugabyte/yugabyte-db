@@ -14393,10 +14393,10 @@ TEST_F(CDCSDKYsqlTest, TestGetChangesWhenSegmentGCedBeforeFooterRead) {
   SyncPoint::GetInstance()->DisableProcessing();
 
   ASSERT_FALSE(change_resp.has_error()) << change_resp.ShortDebugString();
-  auto checkpoint = MakeCheckpoint(checkpoint_op_id);
-  auto all_changes = GetAllPendingChangesFromCdc(stream_id, tablets, &checkpoint);
-  // record_count[1] counts INSERTs.
-  ASSERT_EQ(all_changes.record_count[1], 10);
+  const auto num_inserts = std::count_if(
+      change_resp.cdc_sdk_proto_records().begin(), change_resp.cdc_sdk_proto_records().end(),
+      [](const auto& record) { return record.row_message().op() == RowMessage::INSERT; });
+  ASSERT_EQ(num_inserts, 10) << change_resp.ShortDebugString();
 }
 
 TEST_F(CDCSDKYsqlTest, TestPopulationOfDroppedTableListInStreamMetadata) {

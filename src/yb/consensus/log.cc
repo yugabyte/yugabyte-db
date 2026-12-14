@@ -1960,8 +1960,9 @@ Status Log::GC(const MinRetainLogIndexInfo& min_retain_log_index_info, int32_t* 
     *num_gced = static_cast<int32_t>(segments_to_delete.size());
 
     // Determine the minimum remaining replicate index in order to properly GC the index chunks.
-    // No closed segment left (log_min_segments_to_retain=1): use the active segment's min index.
-    // Read it before the reader's, so a rollover in between can't drop the closed segment's ops.
+    // No closed segment left (log_min_segments_to_retain=1): use the active segment's min index. GC
+    // keeps the segment with the latest op, so the active segment has ops here. Read it before the
+    // reader's, so a rollover in between can't drop the closed segment's ops.
     const auto active_segment_min_op_idx = GetMinReplicateIndex();
     TEST_SYNC_POINT("Log::GC:AfterReadActiveSegmentMinIndex");
     TEST_SYNC_POINT("Log::GC:BeforeReadReaderMinIndex");
