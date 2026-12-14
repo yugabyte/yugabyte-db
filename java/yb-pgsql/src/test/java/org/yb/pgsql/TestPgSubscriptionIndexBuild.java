@@ -45,24 +45,17 @@ public class TestPgSubscriptionIndexBuild extends BasePgSubscriptionApplyTest {
   private static final int NUM_ROWS = 100;
   private static final int LOCK_KEY = 4242;
 
-  private static void disableObjectLocking(Map<String, String> flagMap) {
-    flagMap.put("ysql_yb_ddl_transaction_block_enabled", "false");
-    flagMap.put("enable_object_locking_for_table_locks", "false");
-    flagMap.put("ysql_enable_concurrent_ddl", "false");
-    flagMap.put("ysql_yb_enable_ddl_savepoint_support", "false");
-  }
-
   @Override
   protected Map<String, String> getTServerFlags() {
     Map<String, String> flagMap = super.getTServerFlags();
-    disableObjectLocking(flagMap);
+    toggleDDLMode(flagMap, true /* useLegacy */);
     return flagMap;
   }
 
   @Override
   protected Map<String, String> getMasterFlags() {
     Map<String, String> flagMap = super.getMasterFlags();
-    disableObjectLocking(flagMap);
+    toggleDDLMode(flagMap, true /* useLegacy */);
     return flagMap;
   }
 
