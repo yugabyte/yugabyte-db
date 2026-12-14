@@ -68,7 +68,7 @@ As in PostgreSQL, `LISTEN` and `NOTIFY` take effect at transaction commit (no ef
 
 ## Enable and disable LISTEN/NOTIFY
 
-LISTEN/NOTIFY is controlled by the [ysql_yb_enable_listen_notify](../../../../../reference/configuration/yb-tserver/#ysql-yb-enable-listen-notify) flag, which is enabled by default. The flag is an AutoFlag. On a new cluster, the feature is on as soon as the cluster starts. On a cluster upgraded from an earlier version, the feature turns on only after you finalize the upgrade and the AutoFlags are promoted.
+LISTEN/NOTIFY is controlled by the [ysql_yb_enable_listen_notify](../../../../../reference/configuration/yb-tserver/#ysql-yb-enable-listen-notify) flag, which is enabled by default. On a new cluster, the feature is on as soon as the cluster starts. On a cluster upgraded from an earlier version, the feature turns on only after you finalize the upgrade.
 
 When the feature is on, the leader Master creates internal objects (including the `yb_system` database and the `yb_system.pg_yb_notifications` table) in the background. It creates them on every cluster, even if no session ever runs `LISTEN`. If you run `LISTEN` or `NOTIFY` before those objects exist, you may see an error asking you to retry shortly. Waiting a few seconds and retrying is expected during startup or right after the feature turns on.
 

@@ -1604,7 +1604,7 @@ The time interval, in seconds, to retain history/older versions of the system ca
 Default: `true`
 {{% /tags/wrap %}}
 
-Enables YSQL LISTEN/NOTIFY. This flag is an AutoFlag. On clusters upgraded from an earlier version, the feature turns on after you finalize the upgrade.
+Enables YSQL LISTEN/NOTIFY. On clusters upgraded from an earlier version, the feature turns on after you finalize the upgrade.
 
 Set to `false` on all YB-TServers to disable new `LISTEN` and `NOTIFY` commands.
 

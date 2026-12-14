@@ -1322,7 +1322,7 @@ This flag can be changed at runtime without restarting YB-Master.
 Default: `true`
 {{% /tags/wrap %}}
 
-Enables YSQL LISTEN/NOTIFY. When enabled, the leader YB-Master creates the internal objects that LISTEN/NOTIFY uses. This flag is an AutoFlag. On clusters upgraded from an earlier version, the feature turns on after you finalize the upgrade.
+Enables YSQL LISTEN/NOTIFY. When enabled, the leader YB-Master creates the internal objects that LISTEN/NOTIFY uses. On clusters upgraded from an earlier version, the feature turns on after you finalize the upgrade.
 
 To disable LISTEN/NOTIFY, set the [YB-TServer flag](../yb-tserver/#ysql-yb-enable-listen-notify) to `false`. You don't need to change this flag on YB-Masters.
 
