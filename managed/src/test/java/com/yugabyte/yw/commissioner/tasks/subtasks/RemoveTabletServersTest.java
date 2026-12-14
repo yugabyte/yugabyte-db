@@ -229,6 +229,39 @@ public class RemoveTabletServersTest extends FakeDBApplication {
   }
 
   @Test
+  public void testRetriesDoNotRelist() throws Exception {
+    ListTabletServersResponse first = mock(ListTabletServersResponse.class);
+    when(first.getTabletServersList()).thenReturn(List.of(server(UUID_A, "10.0.0.1")));
+    ListTabletServersResponse replaced = mock(ListTabletServersResponse.class);
+    when(replaced.getTabletServersList()).thenReturn(List.of(server(UUID_B, "10.0.0.1")));
+    when(mockClient.listTabletServers()).thenReturn(first).thenReturn(replaced);
+    when(mockClient.removeTabletServer(UUID_A))
+        .thenThrow(refused("Cannot remove tablet server tserver-a because it is live"))
+        .thenReturn(ok());
+
+    run(universe, node);
+
+    verify(mockClient, times(1)).listTabletServers();
+    verify(mockClient, times(2)).removeTabletServer(UUID_A);
+    verify(mockClient, never()).removeTabletServer(UUID_B);
+  }
+
+  @Test
+  public void testRetriesFailedList() throws Exception {
+    ListTabletServersResponse response = mock(ListTabletServersResponse.class);
+    when(response.getTabletServersList()).thenReturn(List.of(server(UUID_A, "10.0.0.1")));
+    when(mockClient.listTabletServers())
+        .thenThrow(new RuntimeException("no master leader"))
+        .thenReturn(response);
+    when(mockClient.removeTabletServer(UUID_A)).thenReturn(ok());
+
+    run(universe, node);
+
+    verify(mockClient, times(2)).listTabletServers();
+    verify(mockClient, times(1)).removeTabletServer(UUID_A);
+  }
+
+  @Test
   public void testOtherRefusalIsNotRetried() throws Exception {
     mockServers(server(UUID_A, "10.0.0.1"));
     when(mockClient.removeTabletServer(UUID_A))

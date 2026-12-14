@@ -92,32 +92,45 @@ public class RemoveTabletServers extends UniverseTaskBase {
         confGetter.getConfForScope(universe, UniverseConfKeys.ybEditRemoveDeadTserversTimeout);
     // Per node, the last refusal or failed call, for the give-up warning.
     Map<String, String> lastError = new HashMap<>();
+    // Node -> the UUID of its registry entry, filled by the first successful listing.
+    Map<String, String> pendingUuids = new HashMap<>();
     try (YBClientApi client = ybService.getUniverseClient(universe)) {
       boolean done =
           doWithConstTimeout(
               RETRY_INTERVAL.toMillis(),
               timeout.toMillis(),
               () -> {
-                try {
-                  List<ServerInfo> servers = client.listTabletServers().getTabletServersList();
-                  pendingIps
-                      .entrySet()
-                      .removeIf(
-                          e -> tryRemove(client, e.getKey(), e.getValue(), servers, lastError));
-                } catch (Exception e) {
-                  pendingIps
-                      .keySet()
-                      .forEach(nodeName -> lastError.put(nodeName, "failed: " + e.getMessage()));
-                  log.debug("Failed to list tservers on the master, retrying: {}", e.getMessage());
+                if (!pendingIps.isEmpty()) {
+                  // The master lists at most one entry per address. Matched once: a tserver that
+                  // registers later on a node's address is a new tserver, not the node's.
+                  try {
+                    List<ServerInfo> servers = client.listTabletServers().getTabletServersList();
+                    pendingIps.forEach(
+                        (nodeName, ips) ->
+                            servers.stream()
+                                .filter(s -> Util.isTServerOnIps(s, ips))
+                                .findFirst()
+                                .ifPresent(s -> pendingUuids.put(nodeName, s.getUuid())));
+                    pendingIps.clear();
+                  } catch (Exception e) {
+                    pendingIps.keySet().forEach(n -> lastError.put(n, "failed: " + e.getMessage()));
+                    log.debug(
+                        "Failed to list tservers on the master, retrying: {}", e.getMessage());
+                    return false;
+                  }
                 }
-                return pendingIps.isEmpty();
+                pendingUuids
+                    .entrySet()
+                    .removeIf(e -> tryRemove(client, e.getKey(), e.getValue(), lastError));
+                return pendingUuids.isEmpty();
               });
       if (!done) {
         Map<String, String> pendingErrors = new TreeMap<>();
-        pendingIps.keySet().forEach(n -> pendingErrors.put(n, lastError.getOrDefault(n, "")));
+        pendingNodes(pendingIps, pendingUuids)
+            .forEach(n -> pendingErrors.put(n, lastError.getOrDefault(n, "")));
         log.warn(
             "Gave up removing the tservers of nodes {} from the master after {}: {}",
-            new TreeSet<>(pendingIps.keySet()),
+            pendingErrors.keySet(),
             timeout,
             pendingErrors);
       }
@@ -126,9 +139,16 @@ public class RemoveTabletServers extends UniverseTaskBase {
     } catch (Exception e) {
       log.warn(
           "Master client failed while removing dead tservers; nodes still pending: {}",
-          new TreeSet<>(pendingIps.keySet()),
+          pendingNodes(pendingIps, pendingUuids),
           e);
     }
+  }
+
+  private static Set<String> pendingNodes(
+      Map<String, Set<String>> pendingIps, Map<String, String> pendingUuids) {
+    Set<String> nodes = new TreeSet<>(pendingIps.keySet());
+    nodes.addAll(pendingUuids.keySet());
+    return nodes;
   }
 
   /**
@@ -160,30 +180,13 @@ public class RemoveTabletServers extends UniverseTaskBase {
   }
 
   /**
-   * Tries to remove the registry entry on one of the node's IPs (Util.isTServerOnIps). The master
-   * lists at most one entry per address: a tserver that registers on a known address replaces the
-   * old entry.
-   *
-   * <p>Returns true when the node is finished: its entry was removed, was already gone, or was
-   * refused for a reason that does not clear with time (logged; the entry stays). Returns false
-   * when the node needs another try: the master refused the entry for a reason that clears with
-   * time, or the call failed.
+   * Tries to remove the node's registry entry. Returns true when the node is finished: its entry
+   * was removed, was already gone, or was refused for a reason that does not clear with time
+   * (logged; the entry stays). Returns false when the node needs another try: the master refused
+   * the entry for a reason that clears with time, or the call failed.
    */
   private boolean tryRemove(
-      YBClientApi client,
-      String nodeName,
-      Set<String> ips,
-      List<ServerInfo> servers,
-      Map<String, String> lastError) {
-    String uuid =
-        servers.stream()
-            .filter(s -> Util.isTServerOnIps(s, ips))
-            .map(ServerInfo::getUuid)
-            .findFirst()
-            .orElse(null);
-    if (uuid == null) {
-      return true;
-    }
+      YBClientApi client, String nodeName, String uuid, Map<String, String> lastError) {
     try {
       client.removeTabletServer(uuid);
     } catch (MasterErrorException e) {
