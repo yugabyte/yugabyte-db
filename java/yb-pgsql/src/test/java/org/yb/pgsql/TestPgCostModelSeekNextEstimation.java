@@ -1500,9 +1500,12 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
           "/*+ BitmapScan(t_37603 t_37603_bucket_idx) */ SELECT id FROM t_37603 WHERE ";
       assertDerivedBucketIsLikeWritten(stmt, bitmapScanQuery + "c2 = 7",
           bitmapScanQuery + bucketAndC2Is7, NODE_YB_BITMAP_TABLE_SCAN, NODE_BITMAP_INDEX_SCAN);
-      // Each arm of an OR derives its own bucket.
-      assertDerivedBucketIsLikeWritten(stmt, bitmapScanQuery + "c2 = 7 OR c2 = 9",
-          bitmapScanQuery + "(" + bucketAndC2Is7 + ") OR (" + bucketAndC2Is9 + ")",
+      // Each arm of an OR derives its own bucket.  Each arm has a second condition.  Without
+      // it PG turns the OR into one "c2 = ANY" condition.
+      assertDerivedBucketIsLikeWritten(stmt,
+          bitmapScanQuery + "(c2 = 7 AND c3 < 250) OR (c2 = 9 AND c3 >= 250)",
+          bitmapScanQuery + "(" + bucketAndC2Is7 + " AND c3 < 250) OR ("
+              + bucketAndC2Is9 + " AND c3 >= 250)",
           NODE_YB_BITMAP_TABLE_SCAN, NODE_BITMAP_INDEX_SCAN);
       // A batched nested loop derives the bucket from the batched join clause.  The scan then
       // seeks to each (bucket, c2) pair of the batch.  Without the bucket it skips over all 16
