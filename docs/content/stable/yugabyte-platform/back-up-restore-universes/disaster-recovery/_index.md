@@ -140,6 +140,24 @@ If **Enable xCluster DR Automatic Mode** is `false` while **Enable xCluster DR S
 
 To set these options and their default behavior, refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/).
 
+## Failover without PITR snapshot schedules
+
+{{<tags/feature/ea idea="2539">}}By default, DR configures [point-in-time recovery](../pitr/) (PITR) on the DR replica, and uses it during failover to restore the replica databases to a consistent state. PITR takes snapshots on a continuous schedule, which uses additional disk space on the DR replica.
+
+In YugabyteDB Anywhere v2026.1.0.0 and later, you can instead set up DR configurations that don't use PITR snapshot schedules. During failover, these configurations take a snapshot of each database on demand, and restore the DR replica to the current xCluster safe time. Because no snapshot schedules run while replication is ongoing, they don't add disk overhead.
+
+To use on-demand snapshot failover, the following requirements must be met:
+
+- The DR configuration uses [automatic mode](#automatic-mode). Semi-automatic and manual mode configurations always use PITR.
+- Both universes are running YugabyteDB v2026.1.0.0 or later. YugabyteDB Anywhere doesn't check the version.
+- The **Skip PITR snapshot schedules for DB-scoped xCluster configs** Universe Runtime Configuration option (config key `yb.xcluster.db_scoped.skip_snapshot_schedules`) is set to true on the DR replica universe _before_ you create the DR configuration. The default is false. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/).
+
+Keep in mind the following:
+
+- The setting only takes effect when a DR configuration is created. Changing it doesn't affect existing DR configurations.
+- Existing DR configurations continue to use PITR for failover, and YugabyteDB Anywhere doesn't delete their snapshot schedules. To switch an existing DR configuration to on-demand snapshot failover, set the option on the DR replica, then [remove](./disaster-recovery-setup/#remove-disaster-recovery) and [re-create](./disaster-recovery-setup/#set-up-disaster-recovery) the DR configuration.
+- Failover always restores the DR replica to the current safe time. You can't specify a different restore time.
+
 ## Upgrading universes in DR
 
 Use the same version of YugabyteDB on both the DR primary and DR replica.

@@ -35,7 +35,9 @@ If the DR primary is terminated for some reason, do the following:
 
 1. Enter the name of the DR replica and click **Initiate Failover**.
 
-    YugabyteDB Anywhere switches the DR replica universe to be the DR primary.
+    YugabyteDB Anywhere restores the DR replica databases to a consistent state as of the current safe time, and switches the DR replica universe to be the DR primary.
+
+    By default, YugabyteDB Anywhere uses the PITR snapshot schedules created during DR setup to restore the databases. For DR configurations created without PITR snapshot schedules, YugabyteDB Anywhere takes a snapshot of each database at failover time and restores to the current safe time. In this case, you can't specify a different restore time. Refer to [Failover without PITR snapshot schedules](../#failover-without-pitr-snapshot-schedules).
 
 1. Resume the application traffic on the new DR primary.
 

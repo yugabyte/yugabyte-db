@@ -32,6 +32,8 @@ Ensure the universes have the following characteristics:
 
     PITR is used by DR during failover to restore the database to a consistent state. Note that if the DR replica universe already has PITR configured, that configuration is replaced by the DR configuration.
 
+    In v2026.1.0.0 and later, DR configurations in automatic mode can skip PITR snapshot schedules and use on-demand snapshots during failover instead. To use this option, enable it on the DR replica before you set up DR. Refer to [Failover without PITR snapshot schedules](../#failover-without-pitr-snapshot-schedules).
+
 - They have network connectivity; see [Networking for xCluster](../../../prepare/networking/#networking-for-xcluster). If the source and target universe Master and TServer nodes use DNS addresses, those addresses must be resolvable on all nodes.
 
 Prepare your database and tables on the DR primary. Make sure the database and tables aren't already being used for xCluster replication; databases and tables can only be used in one replication at a time. DR primary databases must have at least one table, but tables can be empty or have data. If the DR primary tables have a lot of data, the DR setup will take longer because the data must be copied in full to the DR replica before ongoing asynchronous replication starts.
@@ -84,6 +86,8 @@ To set up disaster recovery for a universe, do the following:
 1. Click **Next: Configure PITR Settings**.
 
     Set the retention period for PITR snapshots.
+
+    If [PITR snapshot schedules are skipped](../#failover-without-pitr-snapshot-schedules) for the DR replica, this step isn't displayed.
 
 1. Click **Next: Confirm Alert Threshold**.
 
