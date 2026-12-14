@@ -1319,6 +1319,29 @@ TEST_F(PgWrapperCoDependentFlagsTest, ValidateCoDependentFlags) {
       {"cdc_wal_retention_time_secs", std::to_string(9 * 3600)},
   }));
 
+  // FLAG_DELAYED_COND_VALIDATOR (cdc intent retention vs the two barrier refresh intervals)
+  const string thirty_secs_ms = std::to_string(30 * 1000);
+  ASSERT_NO_FATALS(expect_err({{"cdc_intent_retention_ms", thirty_secs_ms}},
+                              "cdc_intent_retention_ms"));
+  ASSERT_NO_FATALS(expect_err({
+      {"cdc_intent_retention_ms", thirty_secs_ms},
+      {"update_min_cdc_indices_interval_secs", "30"},
+  }, "cdc_intent_retention_ms"));
+  ASSERT_NO_FATALS(expect_err({
+      {"cdc_intent_retention_ms", thirty_secs_ms},
+      {"update_min_cdc_indices_master_interval_secs", "30"},
+  }, "cdc_intent_retention_ms"));
+  ASSERT_NO_FATALS(expect_ok({
+      {"cdc_intent_retention_ms", thirty_secs_ms},
+      {"update_min_cdc_indices_interval_secs", "30"},
+      {"update_min_cdc_indices_master_interval_secs", "30"},
+  }));
+  const string nine_hour_secs = std::to_string(9 * 3600);
+  ASSERT_NO_FATALS(expect_err({{"update_min_cdc_indices_interval_secs", nine_hour_secs}},
+                              "update_min_cdc_indices_interval_secs"));
+  ASSERT_NO_FATALS(expect_err({{"update_min_cdc_indices_master_interval_secs", nine_hour_secs}},
+                              "update_min_cdc_indices_master_interval_secs"));
+
   // FLAG_DELAYED_COND_VALIDATOR (follower unavailability vs heartbeat)
   ASSERT_NO_FATALS(expect_err({{"follower_unavailable_considered_failed_sec", "1"}},
                               "follower_unavailable_considered_failed_sec"));

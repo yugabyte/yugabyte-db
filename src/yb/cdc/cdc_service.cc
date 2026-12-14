@@ -111,13 +111,6 @@ DEPRECATE_FLAG(int32, cdc_ybclient_reactor_threads, "09_2023");
 DEFINE_RUNTIME_int32(cdc_state_checkpoint_update_interval_ms, kUpdateIntervalMs,
     "Rate at which CDC state's checkpoint is updated.");
 
-DEFINE_RUNTIME_int32(update_min_cdc_indices_interval_secs, 60,
-    "How often to read cdc_state table to get the minimum applied index for each tablet "
-    "across all streams. This information is used to correctly keep log files that "
-    "contain unapplied entries. This is also the rate at which a tablet's minimum "
-    "replicated index across all streams is sent to the other peers in the configuration. "
-    "If flag enable_log_retention_by_op_idx is disabled, this flag has no effect.");
-
 DEFINE_RUNTIME_int32(update_metrics_interval_ms, kUpdateIntervalMs,
     "How often to update xDC cluster metrics.");
 
@@ -232,6 +225,8 @@ DEFINE_test_flag(bool, cdc_skip_master_bg_task, false,
     "Used to test upgrade scenarios where the bg task should not run until explicitly allowed.");
 
 DECLARE_int32(log_min_seconds_to_retain);
+
+DECLARE_int32(update_min_cdc_indices_interval_secs);
 
 static bool ValidateMaxRefreshInterval(const char* flag_name, uint32 value) {
   // This validation depends on the value of other flag(s):
