@@ -29,7 +29,6 @@
 
 #include "access/xact.h"
 #include "catalog/yb_type.h"
-#include "parser/parse_relation.h"
 #include "pg_yb_utils.h"
 #include "replication/walsender_private.h"
 #include "replication/yb_decode.h"
@@ -55,6 +54,8 @@ static void YbQlValueToDatum(const YbcPgDatumMessage *col, bool after_op,
 							 TupleDesc tupdesc, int attr_idx, Datum *datum,
 							 bool *is_null);
 static void YBHandleRelcacheRefresh(LogicalDecodingContext *ctx, XLogReaderState *record);
+static bool YbFindAttributeIndexByName(Relation relation, TupleDesc tupdesc,
+									   const char *column_name, int *attr_idx);
 static bool YbRecordHasColumnMissingInRelcache(const YbVirtualWalRecord *yb_record);
 static bool YbDmlHistoricalReadParams(const YbVirtualWalRecord *yb_record,
 									  uint64_t *read_time,
@@ -665,29 +666,8 @@ YBFindAttributeIndexInDescriptor(Relation relation, TupleDesc tupdesc,
 		return attr_num - 1;
 	}
 
-	/*
-	 * Column name is null when both new and old values are omitted. If this
-	 * were to happen here, this would indicate that an empty column value was
-	 * sent from the CDC service which should have been caught in ybc_pggate.
-	 */
-	Assert(column_name);
-
-	/*
-	 * 'ybrowid' is an internal primary key column added by DocDB for tables
-	 * without a primary key. Skip this column.
-	 */
-	if (YBGetTablePrimaryKeyBms(relation) == NULL &&
-		strcmp(column_name, "ybrowid") == 0)
-		return -1;
-
-	for (attr_idx = 0; attr_idx < tupdesc->natts; attr_idx++)
-	{
-		if (TupleDescAttr(tupdesc, attr_idx)->attisdropped)
-			continue;
-
-		if (!strcmp(TupleDescAttr(tupdesc, attr_idx)->attname.data, column_name))
-			return attr_idx;
-	}
+	if (YbFindAttributeIndexByName(relation, tupdesc, column_name, &attr_idx))
+		return attr_idx;
 
 	/*
 	 * The tablets and the catalog do not change together. ADD COLUMN and
@@ -708,7 +688,7 @@ YBFindAttributeIndexInDescriptor(Relation relation, TupleDesc tupdesc,
 
 		if (attr->attisdropped)
 			return -1;
-		if (!col->type_entity || col->type_entity->type_oid == attr->atttypid)
+		if (col->type_entity && col->type_entity->type_oid == attr->atttypid)
 			return col->column_attr_num - 1;
 	}
 
@@ -717,6 +697,47 @@ YBFindAttributeIndexInDescriptor(Relation relation, TupleDesc tupdesc,
 			 errmsg("could not find column with name %s in tuple"
 					" descriptor", column_name)));
 	return -1;					/* keep compiler quiet */
+}
+
+/*
+ * Looks the column up by name. Returns false if the descriptor has no such
+ * column. Sets attr_idx to -1 for a column the caller should skip.
+ */
+static bool
+YbFindAttributeIndexByName(Relation relation, TupleDesc tupdesc,
+						   const char *column_name, int *attr_idx)
+{
+	/*
+	 * Column name is null when both new and old values are omitted. If this
+	 * were to happen here, this would indicate that an empty column value was
+	 * sent from the CDC service which should have been caught in ybc_pggate.
+	 */
+	Assert(column_name);
+
+	/*
+	 * 'ybrowid' is an internal primary key column added by DocDB for tables
+	 * without a primary key. Skip this column.
+	 */
+	if (YBGetTablePrimaryKeyBms(relation) == NULL &&
+		strcmp(column_name, "ybrowid") == 0)
+	{
+		*attr_idx = -1;
+		return true;
+	}
+
+	for (int i = 0; i < tupdesc->natts; i++)
+	{
+		if (TupleDescAttr(tupdesc, i)->attisdropped)
+			continue;
+
+		if (!strcmp(TupleDescAttr(tupdesc, i)->attname.data, column_name))
+		{
+			*attr_idx = i;
+			return true;
+		}
+	}
+
+	return false;
 }
 
 /*
@@ -869,11 +890,12 @@ YbRecordHasColumnMissingInRelcache(const YbVirtualWalRecord *yb_record)
 
 	for (int col_idx = 0; col_idx < yb_record->col_count && !missing; col_idx++)
 	{
-		const char *column_name = yb_record->cols[col_idx].column_name;
+		int			attr_idx;
 
-		/* ybrowid is the hidden key of a table without a primary key. */
-		missing = column_name && strcmp(column_name, "ybrowid") != 0 &&
-			attnameAttNum(relation, column_name, false) == InvalidAttrNumber;
+		missing = !YbFindAttributeIndexByName(relation,
+											  RelationGetDescr(relation),
+											  yb_record->cols[col_idx].column_name,
+											  &attr_idx);
 	}
 
 	RelationClose(relation);
