@@ -690,9 +690,11 @@ SICleanupQueue(bool callerHasWriteLock, int minFree)
 	 * YbResetCatalogCacheVersion to reset yb_catalog_cache_version to 0,
 	 * leading to "Catalog snapshot used for this transaction has been
 	 * invalidated" error in backend B. To reduce such likehood, we try to
-	 * avoid resetState for backend B if possible: backend B only processes
-	 * an invalidation message when the yb_sender_pid of the message matches
-	 * backend B's pid, or, for a logical replication worker, when it is a
+	 * avoid resetState for backend B if possible: backend B only applies the
+	 * invalidation messages it sent itself (yb_sender_pid matches its pid)
+	 * and subscription messages from any process
+	 * (YbIsCrossProcessInvalMessage), and it is reset only if a discarded
+	 * message is one it sent or, for a logical replication worker, a
 	 * subscription message for the worker's database (see
 	 * YbLogicalWorkerAppliesMessage).
 	 */
