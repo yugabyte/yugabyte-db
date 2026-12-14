@@ -591,6 +591,32 @@ SET plan_cache_mode = force_generic_plan;
 \set query 'EXECUTE row_cmp_:R (1, 1, 2, 2);'
 \i :run_query
 RESET plan_cache_mode;
+-- With a DESC first key column, (a, b) >= (0, 0) bounds the scan from above in
+-- DocDB key order, so it hits the same ybctid filter as an upper bound (#40821).
+\set query 'CREATE TABLE row_cmp_desc_:R (a int, b int, PRIMARY KEY (a DESC, b ASC)) WITH (colocation = :R);'
+\i :run_query
+\set query 'INSERT INTO row_cmp_desc_:R VALUES (1, 1), (1, 9), (2, 5);'
+\i :run_query
+EXPLAIN (COSTS OFF) SELECT a, b FROM row_cmp_desc_true
+    WHERE a = 1 AND b = 1 AND (a, b) >= (0, 0);
+\set Q1 'a = 1 AND b = 1 AND (a, b) >= (0, 0)'
+\set Q2 'a = 1 AND b = 1 AND (a, b) <= (2, 2)'
+\unset Q3
+\unset Q4
+\set query 'SELECT a, b FROM row_cmp_desc_:R WHERE :Q ORDER BY a, b;'
+\i :run_query
+-- UPDATE and DELETE find their rows through the same ybctid lookup.  Before the
+-- fix they changed no rows (#40821).
+\set query 'CREATE TABLE row_cmp_dml_:R (a int, b int, v int, PRIMARY KEY (a ASC, b ASC)) WITH (colocation = :R);'
+\i :run_query
+\set query 'INSERT INTO row_cmp_dml_:R VALUES (1, 1, 0), (1, 2, 0);'
+\i :run_query
+\set query 'UPDATE row_cmp_dml_:R SET v = 1 WHERE a = 1 AND b = 1 AND (a, b) <= (2, 2);'
+\i :run_query
+\set query 'DELETE FROM row_cmp_dml_:R WHERE a = 1 AND b = 2 AND (a, b) <= (2, 2);'
+\i :run_query
+\set query 'SELECT * FROM row_cmp_dml_:R ORDER BY a, b;'
+\i :run_query
 
 \c yugabyte
 DROP DATABASE colocation_test;

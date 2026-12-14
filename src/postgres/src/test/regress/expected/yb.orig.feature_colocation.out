@@ -1507,5 +1507,85 @@ EXECUTE row_cmp_true (1, 1, 2, 2);
 EXECUTE row_cmp_false (1, 1, 2, 2);
 (output identical to previous)
 RESET plan_cache_mode;
+-- With a DESC first key column, (a, b) >= (0, 0) bounds the scan from above in
+-- DocDB key order, so it hits the same ybctid filter as an upper bound (#40821).
+\set query 'CREATE TABLE row_cmp_desc_:R (a int, b int, PRIMARY KEY (a DESC, b ASC)) WITH (colocation = :R);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+CREATE TABLE row_cmp_desc_true (a int, b int, PRIMARY KEY (a DESC, b ASC)) WITH (colocation = true);
+CREATE TABLE row_cmp_desc_false (a int, b int, PRIMARY KEY (a DESC, b ASC)) WITH (colocation = false);
+\set query 'INSERT INTO row_cmp_desc_:R VALUES (1, 1), (1, 9), (2, 5);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+INSERT INTO row_cmp_desc_true VALUES (1, 1), (1, 9), (2, 5);
+INSERT INTO row_cmp_desc_false VALUES (1, 1), (1, 9), (2, 5);
+EXPLAIN (COSTS OFF) SELECT a, b FROM row_cmp_desc_true
+    WHERE a = 1 AND b = 1 AND (a, b) >= (0, 0);
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Index Scan using row_cmp_desc_true_pkey on row_cmp_desc_true
+   Index Cond: ((ROW(a, b) >= ROW(0, 0)) AND (a = 1) AND (b = 1))
+(2 rows)
+
+\set Q1 'a = 1 AND b = 1 AND (a, b) >= (0, 0)'
+\set Q2 'a = 1 AND b = 1 AND (a, b) <= (2, 2)'
+\unset Q3
+\unset Q4
+\set query 'SELECT a, b FROM row_cmp_desc_:R WHERE :Q ORDER BY a, b;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+SELECT a, b FROM row_cmp_desc_true WHERE a = 1 AND b = 1 AND (a, b) >= (0, 0) ORDER BY a, b;
+ a | b 
+---+---
+ 1 | 1
+(1 row)
+
+SELECT a, b FROM row_cmp_desc_false WHERE a = 1 AND b = 1 AND (a, b) >= (0, 0) ORDER BY a, b;
+(output identical to previous)
+SELECT a, b FROM row_cmp_desc_true WHERE a = 1 AND b = 1 AND (a, b) <= (2, 2) ORDER BY a, b;
+(output identical to previous)
+SELECT a, b FROM row_cmp_desc_false WHERE a = 1 AND b = 1 AND (a, b) <= (2, 2) ORDER BY a, b;
+(output identical to previous)
+-- UPDATE and DELETE find their rows through the same ybctid lookup.  Before the
+-- fix they changed no rows (#40821).
+\set query 'CREATE TABLE row_cmp_dml_:R (a int, b int, v int, PRIMARY KEY (a ASC, b ASC)) WITH (colocation = :R);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+CREATE TABLE row_cmp_dml_true (a int, b int, v int, PRIMARY KEY (a ASC, b ASC)) WITH (colocation = true);
+CREATE TABLE row_cmp_dml_false (a int, b int, v int, PRIMARY KEY (a ASC, b ASC)) WITH (colocation = false);
+\set query 'INSERT INTO row_cmp_dml_:R VALUES (1, 1, 0), (1, 2, 0);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+INSERT INTO row_cmp_dml_true VALUES (1, 1, 0), (1, 2, 0);
+INSERT INTO row_cmp_dml_false VALUES (1, 1, 0), (1, 2, 0);
+\set query 'UPDATE row_cmp_dml_:R SET v = 1 WHERE a = 1 AND b = 1 AND (a, b) <= (2, 2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+UPDATE row_cmp_dml_true SET v = 1 WHERE a = 1 AND b = 1 AND (a, b) <= (2, 2);
+UPDATE row_cmp_dml_false SET v = 1 WHERE a = 1 AND b = 1 AND (a, b) <= (2, 2);
+\set query 'DELETE FROM row_cmp_dml_:R WHERE a = 1 AND b = 2 AND (a, b) <= (2, 2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+DELETE FROM row_cmp_dml_true WHERE a = 1 AND b = 2 AND (a, b) <= (2, 2);
+DELETE FROM row_cmp_dml_false WHERE a = 1 AND b = 2 AND (a, b) <= (2, 2);
+\set query 'SELECT * FROM row_cmp_dml_:R ORDER BY a, b;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+SELECT * FROM row_cmp_dml_true ORDER BY a, b;
+ a | b | v 
+---+---+---
+ 1 | 1 | 1
+(1 row)
+
+SELECT * FROM row_cmp_dml_false ORDER BY a, b;
+(output identical to previous)
 \c yugabyte
 DROP DATABASE colocation_test;
