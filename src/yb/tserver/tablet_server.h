@@ -414,6 +414,17 @@ class TabletServer : public DbServerBase, public TabletServerIf {
 
   virtual int32_t cluster_config_version() const override;
 
+  bool leader_blacklisted_and_drained() const override {
+    return leader_blacklisted_and_drained_.load(std::memory_order_acquire);
+  }
+
+  // Called by the heartbeater when the master's leader_blacklisted_tservers_with_no_leaders names
+  // this tserver. Cleared by the next cluster config change (the blacklist lives there) or a
+  // restart, since the master sends that list once and never a removal.
+  void SetLeaderBlacklistedAndDrained() {
+    leader_blacklisted_and_drained_.store(true, std::memory_order_release);
+  }
+
   Result<uint32_t> XClusterConfigVersion() const;
 
   Status SetPausedXClusterProducerStreams(
@@ -514,10 +525,6 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   Status ClearMetacache(const std::string& namespace_id) override;
 
   void MarkTServersAsFollowers(const std::vector<std::string>& ts_uuids);
-
-  // Replace the shared client's view of which tservers are leader blacklisted. Driven by the
-  // master's leader_blacklisted_tservers heartbeat field; a no-op while the client is initializing.
-  void UpdateLeaderBlacklistedTServers(const std::vector<std::string>& ts_uuids);
 
   Status ClearYCQLMetaDataCache() override;
 
@@ -745,6 +752,9 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   };
 
   ClusterConfig cluster_config_;
+
+  // See leader_blacklisted_and_drained().
+  std::atomic<bool> leader_blacklisted_and_drained_{false};
 
   mutable std::mutex active_table_metrics_mutex_;
   ActiveTableIdsForMetrics active_table_ids_for_metrics_ GUARDED_BY(active_table_metrics_mutex_);

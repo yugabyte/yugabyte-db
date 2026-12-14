@@ -32,6 +32,7 @@
 
 #include "yb/tserver/heartbeater.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <iosfwd>
 #include <memory>
@@ -501,16 +502,14 @@ Status HeartbeatPoller::TryHeartbeat() {
           resp.leader_blacklisted_tservers_with_no_leaders().begin(),
           resp.leader_blacklisted_tservers_with_no_leaders().end());
       server_.MarkTServersAsFollowers(blacklisted_uuids);
-    }
-
-    // A response that asks us to re-register is built before the master fills in any per-cluster
-    // list, so it says nothing about the leader blacklist; keep the current set in that case.
-    // Otherwise apply the list on every heartbeat, including an empty one: that is how a tserver
-    // taken off the leader blacklist (or a master that stops sending the list) clears the
-    // exclusion. The client ignores an update that changes nothing.
-    if (!resp.needs_reregister()) {
-      server_.UpdateLeaderBlacklistedTServers(std::vector<std::string>(
-          resp.leader_blacklisted_tservers().begin(), resp.leader_blacklisted_tservers().end()));
+      // The list names this tserver too when it is the one being drained: from now until the
+      // cluster config next changes it stops serving follower reads for tablets it does not lead,
+      // so clients read elsewhere before it is taken down.
+      if (std::find(blacklisted_uuids.begin(), blacklisted_uuids.end(), server_.permanent_uuid()) !=
+          blacklisted_uuids.end()) {
+        LOG_WITH_PREFIX(INFO) << "This tserver is leader blacklisted and has no leaders left";
+        server_.SetLeaderBlacklistedAndDrained();
+      }
     }
 
     // At this point we know resp is a successful heartbeat response from the master so set it as

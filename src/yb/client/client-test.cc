@@ -32,7 +32,6 @@
 
 #include <algorithm>
 #include <functional>
-#include <numeric>
 #include <regex>
 #include <set>
 #include <thread>
@@ -96,7 +95,6 @@
 
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_metadata.h"
-#include "yb/tablet/tablet_metrics.h"
 #include "yb/tablet/tablet_peer.h"
 
 #include "yb/tserver/mini_tablet_server.h"
@@ -2487,85 +2485,81 @@ TEST_F(ClientTest, TestReadFromFollower) {
   }
 }
 
-// CONSISTENT_PREFIX reads skip tservers on the leader blacklist by default, unless every replica of
-// the tablet is blacklisted. The blacklist is pushed into the client directly here; the heartbeat
-// path that feeds a tserver's embedded client is covered by
-// PgMiniTest.FollowerReadsAvoidLeaderBlacklistedTServers.
+// A leader blacklisted tserver stops serving CONSISTENT_PREFIX reads for tablets it does not lead
+// once the master reports that its leaders have drained, resumes when the cluster config next
+// changes (here: when it is taken off the blacklist), and never refuses with the flag off. The read
+// RPCs are sent directly so the replica under test is deterministic; the client-side failover is
+// covered by PgMiniTest.FollowerReadsAvoidLeaderBlacklistedTServers.
 TEST_F(ClientTest, FollowerReadsAvoidLeaderBlacklistedTServers) {
-  // One tablet, so each tserver hosts exactly one replica of it.
   const YBTableName kTable(YQL_DATABASE_CQL, kKeyspaceName, "FollowerReadsBlacklist");
   TableHandle table;
   ASSERT_NO_FATALS(CreateTable(kTable, /* num_tablets = */ 1, &table));
-  ASSERT_NO_FATALS(InsertTestRows(table, FLAGS_test_scan_num_rows));
-  // A follower that has not heard from the leader rejects the read as stale and the client retries
-  // at the leader, which would make the per-tserver counts below ambiguous.
+  ASSERT_NO_FATALS(InsertTestRows(table, 1));
+  // A follower that has not heard from the leader rejects the read as stale, which would be
+  // indistinguishable from the refusal under test.
   ASSERT_OK(WaitAllReplicasSynchronizedWithLeader(
       cluster_.get(), 10s * kTimeMultiplier, RequireLeaderIsReady::kTrue));
 
-  const auto num_tservers = cluster_->num_tablet_servers();
-  std::vector<std::string> ts_uuids;
-  for (size_t i = 0; i < num_tservers; ++i) {
-    ts_uuids.push_back(cluster_->mini_tablet_server(i)->server()->permanent_uuid());
-  }
+  const auto tablet_id = GetFirstTabletId(table.table().get());
+  size_t leader_idx = 0;
+  ASSERT_NE(GetLeaderForTablet(cluster_.get(), tablet_id, &leader_idx), nullptr);
+  const auto follower_idx = (leader_idx + 1) % cluster_->num_tablet_servers();
+  auto* follower = cluster_->mini_tablet_server(follower_idx);
 
-  // consistent_prefix_read_requests of the table's replica on each tserver.
-  auto count_follower_reads = [&]() -> std::vector<uint64_t> {
-    std::vector<uint64_t> counts(num_tservers);
-    for (const auto& peer : ListTableActiveTabletPeers(cluster_.get(), table->id())) {
-      auto it = std::find(ts_uuids.begin(), ts_uuids.end(), peer->permanent_uuid());
-      CHECK(it != ts_uuids.end());
-      counts[it - ts_uuids.begin()] = CHECK_RESULT(peer->shared_tablet())->metrics()->Get(
-          tablet::TabletCounters::kConsistentPrefixReadRequests);
+  auto client_messenger =
+      CreateAutoShutdownMessengerHolder(ASSERT_RESULT(CreateMessenger("client")));
+  rpc::ProxyCache proxy_cache(client_messenger.get());
+  tserver::TabletServerServiceProxy follower_proxy(
+      &proxy_cache, HostPort::FromBoundEndpoint(follower->bound_rpc_addr()));
+
+  // A follower read of the tablet at that tserver: OK when served, the tserver's error otherwise.
+  auto follower_read = [&]() -> Status {
+    tserver::ReadRequestPB req;
+    tserver::ReadResponsePB resp;
+    rpc::RpcController controller;
+    req.set_tablet_id(tablet_id);
+    req.set_consistency_level(YBConsistencyLevel::CONSISTENT_PREFIX);
+    auto* ql_read = req.mutable_ql_batch()->Add();
+    auto* rsrow_desc = ql_read->mutable_rsrow_desc();
+    const auto& columns = schema_.columns();
+    for (size_t i = 0; i < columns.size(); i++) {
+      const auto column_id = narrow_cast<int32_t>(kFirstColumnId + i);
+      ql_read->add_selected_exprs()->set_column_id(column_id);
+      ql_read->mutable_column_refs()->add_ids(column_id);
+      auto* rscol_desc = rsrow_desc->add_rscol_descs();
+      rscol_desc->set_name(columns[i].name());
+      columns[i].type()->ToQLTypePB(rscol_desc->mutable_ql_type());
     }
-    return counts;
+    RETURN_NOT_OK(follower_proxy.Read(req, &resp, &controller));
+    return resp.has_error() ? StatusFromPB(resp.error().status()) : Status::OK();
+  };
+  auto wait_for_drained = [&](bool expected) {
+    return WaitFor(
+        [&]() { return follower->server()->leader_blacklisted_and_drained() == expected; },
+        60s * kTimeMultiplier, Format("tserver $0 leader_blacklisted_and_drained == $1",
+                                      follower_idx, expected));
   };
 
-  constexpr int kNumReads = 5;
-  auto run_reads = [&](std::vector<uint64_t>* delta) {
-    auto before = count_follower_reads();
-    for (int i = 0; i < kNumReads; ++i) {
-      ASSERT_EQ(
-          CountRowsFromClient(table, YBConsistencyLevel::CONSISTENT_PREFIX, kNoBound, kNoBound),
-          implicit_cast<size_t>(FLAGS_test_scan_num_rows));
-    }
-    auto after = count_follower_reads();
-    for (size_t i = 0; i < num_tservers; ++i) {
-      (*delta)[i] = after[i] - before[i];
-    }
-    LOG(INFO) << "Follower reads per tserver: " << AsString(*delta);
-  };
-  auto total = [](const std::vector<uint64_t>& delta) {
-    return std::accumulate(delta.begin(), delta.end(), uint64_t{0});
-  };
+  ASSERT_OK(follower_read());
 
-  // Blacklist each tserver in turn: it gets none of the reads, the others get all of them.
-  for (size_t blacklisted = 0; blacklisted < num_tservers; ++blacklisted) {
-    client_->UpdateLeaderBlacklistedTServers({ts_uuids[blacklisted]});
-    std::vector<uint64_t> delta(num_tservers);
-    ASSERT_NO_FATALS(run_reads(&delta));
-    ASSERT_EQ(delta[blacklisted], 0) << "ts" << blacklisted << " is leader blacklisted";
-    ASSERT_GE(total(delta), kNumReads);
-  }
+  // The follower may lead other tablets; the load balancer moves those off before the master
+  // reports it as drained.
+  ASSERT_OK(cluster_->AddTServerToLeaderBlacklist(follower_idx));
+  ASSERT_OK(wait_for_drained(true));
+  auto status = follower_read();
+  ASSERT_TRUE(status.IsIllegalState()) << status;
+  ASSERT_STR_CONTAINS(status.ToString(), "not serving follower reads");
 
-  // With every replica blacklisted the reads still have to be served by someone.
-  client_->UpdateLeaderBlacklistedTServers(ts_uuids);
-  {
-    std::vector<uint64_t> delta(num_tservers);
-    ASSERT_NO_FATALS(run_reads(&delta));
-    ASSERT_GE(total(delta), kNumReads);
-  }
+  // Taking it off the blacklist changes the cluster config, which lets it serve them again.
+  ASSERT_OK(cluster_->ClearBlacklist());
+  ASSERT_OK(wait_for_drained(false));
+  ASSERT_OK(follower_read());
 
-  // With the flag off the blacklist is ignored: all replicas are equally close to this client, so
-  // the reads are spread across them, blacklisted or not.
+  // With the flag off a drained tserver keeps serving follower reads.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_follower_reads_avoid_leader_blacklisted_tservers) = false;
-  uint64_t reads_on_blacklisted = 0;
-  for (size_t blacklisted = 0; blacklisted < num_tservers; ++blacklisted) {
-    client_->UpdateLeaderBlacklistedTServers({ts_uuids[blacklisted]});
-    std::vector<uint64_t> delta(num_tservers);
-    ASSERT_NO_FATALS(run_reads(&delta));
-    reads_on_blacklisted += delta[blacklisted];
-  }
-  ASSERT_GT(reads_on_blacklisted, 0);
+  ASSERT_OK(cluster_->AddTServerToLeaderBlacklist(follower_idx));
+  ASSERT_OK(wait_for_drained(true));
+  ASSERT_OK(follower_read());
 }
 
 TEST_F(ClientTest, TestCreateTableWithRangePartition) {

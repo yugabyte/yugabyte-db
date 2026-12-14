@@ -216,6 +216,11 @@ class TabletServerIf : public LocalTabletServer {
   virtual ReplicationInfoPB GetClusterReplicationInfo() const = 0;
 
   virtual int32_t cluster_config_version() const = 0;
+
+  // Whether the master has reported this tserver as leader blacklisted with all of its leaders
+  // drained, i.e. about to be taken down. Only a yb-tserver can be; the master's embedded tserver
+  // never is.
+  virtual bool leader_blacklisted_and_drained() const { return false; }
 };
 
 } // namespace tserver

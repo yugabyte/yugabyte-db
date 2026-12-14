@@ -74,6 +74,7 @@ class YsqlAdvisoryLocksTable;
 enum class TabletServerServiceRpcMethodIndexes;
 
 YB_STRONGLY_TYPED_BOOL(AllowSplitTablet);
+YB_STRONGLY_TYPED_BOOL(RefuseFollowerReads);
 
 using TSLocalLockManagerPtr = std::shared_ptr<TSLocalLockManager>;
 using TransactionManagerProvider = std::function<client::TransactionManager&()>;

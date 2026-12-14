@@ -308,7 +308,8 @@ Result<TabletPeerTablet> LookupTabletPeer(
 Result<std::shared_ptr<tablet::AbstractTablet>> GetTablet(
     TabletPeerLookupIf* tablet_manager, TabletIdView tablet_id,
     tablet::TabletPeerPtr tablet_peer, YBConsistencyLevel consistency_level,
-    AllowSplitTablet allow_split_tablet, ReadResponseMsg* resp) {
+    AllowSplitTablet allow_split_tablet, ReadResponseMsg* resp,
+    RefuseFollowerReads refuse_follower_reads) {
   tablet::TabletPtr tablet_ptr = nullptr;
   if (tablet_peer) {
     DCHECK_EQ(tablet_peer->tablet_id(), tablet_id);
@@ -339,6 +340,15 @@ Result<std::shared_ptr<tablet::AbstractTablet>> GetTablet(
     // Peer is not the leader, so check that the time since it last heard from the leader is less
     // than FLAGS_max_stale_read_bound_time_ms.
     if (PREDICT_FALSE(!s.ok())) {
+      if (refuse_follower_reads) {
+        // Deliberately no TabletServerError code: the client handles a plain IllegalState from a
+        // follower read the same way as the safe-time handoff in ReadQuery::WaitForSafeTime,
+        // marking this replica failed and retrying at the leader, so its later follower reads of
+        // this tablet go elsewhere until its next meta cache refresh.
+        return STATUS_FORMAT(
+            IllegalState, "$0Leader blacklisted tserver is not serving follower reads",
+            tablet_peer->LogPrefix());
+      }
       if (FLAGS_max_stale_read_bound_time_ms > 0) {
         // TODO(hector): This safe time could be reused by the read operation.
         auto tablet = VERIFY_RESULT(tablet_peer->shared_tablet());

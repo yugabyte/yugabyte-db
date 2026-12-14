@@ -107,7 +107,6 @@
 #include "yb/tserver/tserver_xcluster_context.h"
 #include "yb/tserver/xcluster_consumer_if.h"
 
-#include "yb/util/async_util.h"
 #include "yb/util/cgroups.h"
 #include "yb/util/env.h"
 #include "yb/util/flag_validators.h"
@@ -2709,6 +2708,10 @@ Status TabletServer::ClusterConfigHandleMasterHeartbeatResponse(
       cluster_config_.replication_info = resp.cluster_replication_info();
       cluster_config_.version.store(v, std::memory_order_release);
     }
+    // The leader blacklist is part of the cluster config, so any change to the config may have
+    // taken this tserver off it. The heartbeater re-arms the flag from the same response if the
+    // master still names this tserver as drained.
+    leader_blacklisted_and_drained_.store(false, std::memory_order_release);
   }
   return Status::OK();
 }
@@ -2997,18 +3000,6 @@ Status TabletServer::ClearMetacache(const std::string& namespace_id) {
 
 void TabletServer::MarkTServersAsFollowers(const std::vector<std::string>& ts_uuids) {
   client()->MarkTServersAsFollowers(ts_uuids);
-}
-
-void TabletServer::UpdateLeaderBlacklistedTServers(const std::vector<std::string>& ts_uuids) {
-  // Do not block the heartbeat thread on a client that is still initializing: the master resends
-  // the full set on every heartbeat, so a skipped update is applied on the next one.
-  const auto& future = client_future();
-  if (!IsReady(future)) {
-    return;
-  }
-  if (auto* shared_client = future.get()) {
-    shared_client->UpdateLeaderBlacklistedTServers(ts_uuids);
-  }
 }
 
 Status TabletServer::ClearYCQLMetaDataCache() {
