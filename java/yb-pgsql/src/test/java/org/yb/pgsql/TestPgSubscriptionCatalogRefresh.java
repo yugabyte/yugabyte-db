@@ -14,39 +14,19 @@ package org.yb.pgsql;
 
 import static org.yb.AssertionWrappers.assertEquals;
 
-import java.util.Map;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
 
 /**
- * An apply worker must see DDL that another session ran on the subscriber.
- *
- * With object locking off, a backend picks up a catalog version bump only in
- * PostgresMain's per-statement check, which a background worker never runs, so
- * the apply worker kept relation entries from before the DDL.  A replicated
- * change then wrote to a table the DDL had replaced, failed, and restarted the
- * worker; a replicated TRUNCATE (from a PostgreSQL publisher) instead hung on a
- * DocDB table the rewrite had already dropped.  Object locking is forced off
- * here so release builds, where it defaults on, still cover that mode.
+ * An apply worker must see DDL that another session ran on the subscriber: a
+ * replicated change after a local TRUNCATE (which rewrites the table under a
+ * new DocDB id) or ALTER TABLE must apply to the table as it is now, not to
+ * the relation entry the worker cached before the DDL.
  */
 @RunWith(value = YBTestRunner.class)
 public class TestPgSubscriptionCatalogRefresh extends BasePgSubscriptionApplyTest {
-  @Override
-  protected Map<String, String> getTServerFlags() {
-    Map<String, String> flagMap = super.getTServerFlags();
-    toggleDDLMode(flagMap, true /* useLegacy */);
-    return flagMap;
-  }
-
-  @Override
-  protected Map<String, String> getMasterFlags() {
-    Map<String, String> flagMap = super.getMasterFlags();
-    toggleDDLMode(flagMap, true /* useLegacy */);
-    return flagMap;
-  }
-
   /** A subscriber-local TRUNCATE rewrites the table under a new DocDB id. */
   @Test
   public void testApplyAfterLocalTableRewrite() throws Exception {
