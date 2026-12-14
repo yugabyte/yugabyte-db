@@ -146,7 +146,8 @@ class RestorationState : public StateWithTablets {
 
   uint64_t StartCompletion() {
     completion_in_progress_ = true;
-    return ++completion_attempt_;
+    completion_attempt_ = NextCompletionAttempt();
+    return completion_attempt_;
   }
 
   void AbortCompletion(uint64_t attempt) {
@@ -156,6 +157,8 @@ class RestorationState : public StateWithTablets {
   }
 
  private:
+  static uint64_t NextCompletionAttempt();
+
   std::optional<SysSnapshotEntryPB::State> GetTerminalStateForStatus(const Status& status) override;
   Status ToEntryPB(ForClient for_client, SysRestorationEntryPB* out) const;
   Status EntryToKeyValuePair(const SysRestorationEntryPB& entry, docdb::KeyValuePairPB* pair);

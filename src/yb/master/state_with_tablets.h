@@ -40,6 +40,12 @@ YB_STRONGLY_TYPED_BOOL(ForClient);
 
 class StateWithTablets {
  public:
+  enum class PrepareResult {
+    kScheduled,
+    kSkip,
+    kStop,
+  };
+
   StateWithTablets(
       SnapshotCoordinatorContext* context, SysSnapshotEntryPB::State initial_state,
       std::string log_prefix);
@@ -65,7 +71,8 @@ class StateWithTablets {
   Status AnyFailure() const;
   bool AllTabletsDone() const;
   bool PassedSinceCompletion(const MonoDelta& duration) const;
-  std::vector<TabletId> TabletIdsInState(SysSnapshotEntryPB::State state);
+  std::vector<TabletId> TabletIdsInState(SysSnapshotEntryPB::State state) const;
+  std::vector<TabletId> TabletIdsInStateOrDispatched(SysSnapshotEntryPB::State state) const;
 
   // Returns true if the tablet is in a terminal state now.
   bool Done(const TabletId& tablet_id, int64_t serial, Status status);
@@ -115,8 +122,8 @@ class StateWithTablets {
     }
   }
 
-  // Invoking callback for non-running operations that are still in the initial state, marking
-  // each accepted operation as running. Stops as soon as functor returns false (throttled).
+  // Invokes callback for non-running operations that are still in the initial state.
+  // Marks each tablet running on kScheduled, advances on kSkip, and stops the batch on kStop.
   template <class Functor>
   void DoPrepareOperations(const Functor& functor) {
     if (NumTabletsInState(initial_state_) == 0) {
@@ -128,10 +135,14 @@ class StateWithTablets {
          it != running_index.end() && it->running_task_serial_no == 0 &&
              it->state == initial_state_;) {
       auto running_serial = NextTaskSerialNo();
-      if (!functor(*it, running_serial)) {
-        // Callers only reject when the throttler has reached its concurrency limit, so no
-        // remaining tablets can be scheduled in this batch.
-        break;
+      switch (functor(*it, running_serial)) {
+        case PrepareResult::kStop:
+          return;
+        case PrepareResult::kSkip:
+          ++it;
+          continue;
+        case PrepareResult::kScheduled:
+          break;
       }
       VLOG_WITH_PREFIX_AND_FUNC(4) << "Prepare operation for " << it->ToString();
 
@@ -141,6 +152,7 @@ class StateWithTablets {
       ++new_it;
       running_index.modify(it, [running_serial](TabletData& data) {
         data.running_task_serial_no = running_serial;
+        data.dispatched = true;
       });
       it = new_it;
     }
@@ -179,6 +191,8 @@ class StateWithTablets {
     // running.
     int64_t running_task_serial_no = 0;
     bool aborted = false;
+    // True once an operation for the current initial_state_ has been prepared for this tablet.
+    bool dispatched = false;
 
     TabletData(const TabletId& id_, SysSnapshotEntryPB::State state_)
         : id(id_), state(state_) {

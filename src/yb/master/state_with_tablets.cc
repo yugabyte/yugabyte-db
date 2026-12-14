@@ -120,11 +120,23 @@ bool StateWithTablets::PassedSinceCompletion(const MonoDelta& duration) const {
   return CoarseMonoClock::Now() > complete_at_ + duration;
 }
 
-std::vector<TabletId> StateWithTablets::TabletIdsInState(SysSnapshotEntryPB::State state) {
+std::vector<TabletId> StateWithTablets::TabletIdsInState(SysSnapshotEntryPB::State state) const {
   std::vector<TabletId> result;
   result.reserve(tablets_.size());
   for (const auto& tablet : tablets_) {
     if (tablet.state == state) {
+      result.push_back(tablet.id);
+    }
+  }
+  return result;
+}
+
+std::vector<TabletId> StateWithTablets::TabletIdsInStateOrDispatched(
+    SysSnapshotEntryPB::State state) const {
+  std::vector<TabletId> result;
+  result.reserve(tablets_.size());
+  for (const auto& tablet : tablets_) {
+    if (tablet.state == state || tablet.dispatched) {
       result.push_back(tablet.id);
     }
   }
@@ -218,6 +230,7 @@ void StateWithTablets::SetInitialTabletsState(SysSnapshotEntryPB::State state) {
     tablets_.modify(it, [state](TabletData& data) {
       data.state = state;
       data.aborted = false;
+      data.dispatched = false;
     });
   }
   num_tablets_in_state_.fill(0);

@@ -918,6 +918,30 @@ TEST_F(SnapshotStateTest, ThrottledPrepareOperations) {
   }
   ASSERT_TRUE(early_del.AllTabletsDone());
   ASSERT_EQ(ASSERT_RESULT(early_del.AggregatedState()), SysSnapshotEntryPB::DELETED);
+
+  // DoPrepareOperations distinguishes kSkip (advance past one tablet) from kStop (end the batch).
+  SnapshotState skip_stop_snap(
+      &context_, TxnSnapshotId::GenerateRandom(), MakeCreateRequest(/* num_tablets= */ 5));
+  std::vector<TabletId> seen;
+  std::vector<TabletId> scheduled;
+  skip_stop_snap.DoPrepareOperations(
+      [&](const auto& data, int64_t /* serial_no */) -> StateWithTablets::PrepareResult {
+    seen.push_back(data.id);
+    if (seen.size() == 1) {
+      return StateWithTablets::PrepareResult::kSkip;
+    }
+    if (seen.size() == 2) {
+      scheduled.push_back(data.id);
+      return StateWithTablets::PrepareResult::kScheduled;
+    }
+    return StateWithTablets::PrepareResult::kStop;
+  });
+  ASSERT_EQ(seen.size(), 3);
+  ASSERT_EQ(scheduled.size(), 1);
+  // The skipped tablet and remaining tablets stay unscheduled; a subsequent pass picks them up.
+  TabletSnapshotOperations remaining_after_skip;
+  skip_stop_snap.PrepareOperations(&remaining_after_skip);
+  ASSERT_EQ(remaining_after_skip.size(), 4);
 }
 
 TEST_F(SnapshotStateTest, RestorationAbortQueuedAndInFlight) {
@@ -988,6 +1012,16 @@ TEST_F(SnapshotStateTest, RestorationAbortQueuedAndInFlight) {
   restoration.Throttler().RemoveOutstandingTask();
   ASSERT_EQ(ASSERT_RESULT(restoration.AggregatedState()), SysSnapshotEntryPB::FAILED);
   ASSERT_TRUE(restoration.AllTabletsDone());
+  {
+    auto dispatched_or_restored =
+        restoration.TabletIdsInStateOrDispatched(SysSnapshotEntryPB::RESTORED);
+    ASSERT_EQ(dispatched_or_restored.size(), 3);
+    std::unordered_set<TabletId> ids(
+        dispatched_or_restored.begin(), dispatched_or_restored.end());
+    ASSERT_TRUE(ids.contains(ops[0].tablet_id));
+    ASSERT_TRUE(ids.contains(ops[1].tablet_id));
+    ASSERT_TRUE(ids.contains(ops[2].tablet_id));
+  }
 
   // Case 2: Abort() with only queued tablets (0 in flight) completes immediately.
   RestorationState queued_only(
@@ -998,6 +1032,7 @@ TEST_F(SnapshotStateTest, RestorationAbortQueuedAndInFlight) {
   ASSERT_EQ(ASSERT_RESULT(queued_only.AggregatedState()), SysSnapshotEntryPB::FAILED);
   ASSERT_TRUE(queued_only.AllInState(SysSnapshotEntryPB::FAILED));
   ASSERT_TRUE(queued_only.AllTabletsDone());
+  ASSERT_TRUE(queued_only.TabletIdsInStateOrDispatched(SysSnapshotEntryPB::RESTORED).empty());
 
   // Case 3: Abort() rejects an already-completed restoration.
   RestorationState completed(
@@ -1038,6 +1073,23 @@ TEST_F(SnapshotStateTest, RestorationAbortQueuedAndInFlight) {
   ASSERT_FALSE(remove_after_abort.AllTabletsDone());
   remove_after_abort.RemoveTablets({remove_ops[1].tablet_id});
   ASSERT_TRUE(remove_after_abort.AllTabletsDone());
+
+  // Case 6: Completion attempt IDs are unique across distinct RestorationState instances (e.g.
+  // after LoadEntry replaces the object), so a late failure from the old object cannot clear
+  // CompletionInProgress() on the replacement.
+  RestorationState old_rest(
+      &context_, TxnSnapshotRestorationId::GenerateRandom(), &snapshot,
+      HybridTime::FromMicros(1000), IsSysCatalogRestored::kTrue);
+  RestorationState replacement_rest(
+      &context_, old_rest.restoration_id(), &snapshot, HybridTime::FromMicros(1000),
+      IsSysCatalogRestored::kTrue);
+  const uint64_t old_attempt = old_rest.StartCompletion();
+  const uint64_t new_attempt = replacement_rest.StartCompletion();
+  ASSERT_NE(old_attempt, new_attempt);
+  replacement_rest.AbortCompletion(old_attempt);
+  ASSERT_TRUE(replacement_rest.CompletionInProgress());
+  replacement_rest.AbortCompletion(new_attempt);
+  ASSERT_FALSE(replacement_rest.CompletionInProgress());
 }
 
 TEST_F(SnapshotStateTest, NamespaceAnchorConcurrentSnapshotsAndEarlyDelete) {
@@ -1279,8 +1331,8 @@ TEST_F(SnapshotStateTest, RestorationAbortCompletionAndFailover) {
   const auto snap_pair = snap_batch.write_pairs(0);
   ASSERT_OK(coordinator.ApplyWritePair(snap_pair.key(), snap_pair.value()));
 
-  // Case A: AbortRestore with 0 tasks in flight persists complete_time_ht and sends
-  // RESTORE_FINISHED to all tablets immediately.
+  // Case A: AbortRestore with 0 dispatched tasks persists complete_time_ht immediately and sends
+  // no RESTORE_FINISHED RPCs (untouched tablets must not have their transactions aborted).
   const auto rest_zero = TxnSnapshotRestorationId::GenerateRandom();
   RestorationState queued_rest(
       &ctx, rest_zero, &complete_snap, HybridTime::FromMicros(1000), IsSysCatalogRestored::kTrue);
@@ -1289,29 +1341,29 @@ TEST_F(SnapshotStateTest, RestorationAbortCompletionAndFailover) {
   ASSERT_OK(coordinator.ApplyWritePair(
       queued_batch.write_pairs(0).key(), queued_batch.write_pairs(0).value()));
 
+  TSHeartbeatResponsePB hb_before_zero;
+  ASSERT_OK(coordinator.FillHeartbeatResponse(&hb_before_zero));
   ASSERT_OK(coordinator.AbortRestore(rest_zero, /* leader_term= */ 1, CoarseMonoClock::Now() + 5s));
-  auto finished_zero = ASSERT_RESULT(ctx.WaitForOpsByType(kRestoreFinishedOp, kTablets.size()));
-  ASSERT_EQ(finished_zero.size(), kTablets.size());
-  {
-    std::unordered_set<TabletId> finished_ids;
-    for (const auto& op : finished_zero) {
-      finished_ids.insert(op->tablet_id_copy());
-    }
-    ASSERT_EQ(finished_ids.size(), kTablets.size());
-  }
   ASSERT_OK(WaitFor(
       [&]() -> Result<bool> {
         ListSnapshotRestorationsResponsePB resp;
         RETURN_NOT_OK(coordinator.ListRestorations(rest_zero, TxnSnapshotId::Nil(), &resp));
-        return resp.restorations_size() == 1 &&
-               resp.restorations(0).entry().state() == SysSnapshotEntryPB::FAILED &&
-               resp.restorations(0).entry().has_complete_time_ht();
+        if (resp.restorations_size() != 1 ||
+            resp.restorations(0).entry().state() != SysSnapshotEntryPB::FAILED ||
+            !resp.restorations(0).entry().has_complete_time_ht()) {
+          return false;
+        }
+        TSHeartbeatResponsePB hb_after;
+        RETURN_NOT_OK(coordinator.FillHeartbeatResponse(&hb_after));
+        return hb_after.snapshots_info().last_restorations_update_ht() !=
+               hb_before_zero.snapshots_info().last_restorations_update_ht();
       },
       10s, "Wait for zero-in-flight aborted restoration complete_time_ht"));
+  ASSERT_EQ(ctx.PendingOpCount(kRestoreFinishedOp), 0);
 
   // Case B: AbortRestore with 1 already-RESTORED, 2 in-flight, and 1 queued tablet persists
-  // FAILED first, then completes and sends RESTORE_FINISHED to all 4 tablets once late callbacks
-  // arrive.
+  // FAILED first, then completes once late callbacks arrive and sends RESTORE_FINISHED only to the
+  // 3 restored/dispatched tablets (excluding the 4th queued-only tablet).
   coordinator.Start();
   const auto rest_mixed = ASSERT_RESULT(
       coordinator.Restore(snap_id, HybridTime::FromMicros(1000), /* leader_term= */ 1));
@@ -1363,27 +1415,32 @@ TEST_F(SnapshotStateTest, RestorationAbortCompletionAndFailover) {
   first_batch[1]->InvokeCallback(tserver::TabletSnapshotOpResponsePB());
   next_op[0]->InvokeCallback(STATUS(Aborted, "rpc aborted"));
 
-  auto finished_mixed = ASSERT_RESULT(ctx.WaitForOpsByType(kRestoreFinishedOp, kTablets.size()));
-  ASSERT_EQ(finished_mixed.size(), kTablets.size());
+  auto finished_mixed = ASSERT_RESULT(ctx.WaitForOpsByType(kRestoreFinishedOp, 3));
+  ASSERT_EQ(finished_mixed.size(), 3);
   {
     std::unordered_set<TabletId> finished_ids;
     for (const auto& op : finished_mixed) {
       finished_ids.insert(op->tablet_id_copy());
     }
-    ASSERT_EQ(finished_ids.size(), kTablets.size());
+    ASSERT_EQ(finished_ids.size(), 3);
+    ASSERT_TRUE(finished_ids.contains(first_batch[0]->tablet_id_copy()));
+    ASSERT_TRUE(finished_ids.contains(first_batch[1]->tablet_id_copy()));
+    ASSERT_TRUE(finished_ids.contains(next_op[0]->tablet_id_copy()));
   }
+  ASSERT_EQ(ctx.PendingOpCount(kRestoreFinishedOp), 0);
 
   // Case C: Master failover right after AbortRestore persisted FAILED without complete_time_ht,
-  // with a transient completion-write failure before Poll() retries, plus one DELETED tablet and
-  // one missing (nullptr) tablet that must be skipped without DFATAL.
+  // with a transient completion-write failure before Poll() retries. Only live RESTORED tablets
+  // receive RESTORE_FINISHED (FAILED tablets rely on heartbeat CheckRestorations; deleted and
+  // missing RESTORED tablets are skipped without DFATAL).
   ManualCallbackCoordinatorContext ctx2(sys_tablet);
   MasterSnapshotCoordinator coordinator2(
       &ctx2, cm, mini_master.master()->tablet_split_manager());
   ctx2.set_coordinator(&coordinator2);
   ctx2.set_apply_write_ops(true);
   ctx2.set_fail_next_write_count(1);
-  ctx2.mark_tablet_deleted("rt-2");
-  ctx2.mark_tablet_missing("rt-3");
+  ctx2.mark_tablet_deleted("rf-2");
+  ctx2.mark_tablet_missing("rf-3");
   auto cleanup2 = ScopeExit([&] {
     coordinator2.Shutdown();
     ctx2.Shutdown();
@@ -1401,12 +1458,37 @@ TEST_F(SnapshotStateTest, RestorationAbortCompletionAndFailover) {
   ASSERT_TRUE(coordinator2.AbortRestore(
       rest_pending_sys, /* leader_term= */ 1, CoarseMonoClock::Now() + 5s).IsIllegalState());
 
+  // Build a second failover entry with live, deleted, and missing RESTORED tablets plus a FAILED
+  // tablet to verify deleted/missing RESTORED tablets are skipped and FAILED tablets are excluded.
+  const auto rest_deleted_missing = TxnSnapshotRestorationId::GenerateRandom();
+  SysRestorationEntryPB partial_entry;
+  partial_entry.set_state(SysSnapshotEntryPB::RESTORING);
+  partial_entry.set_snapshot_id(snap_id.data(), snap_id.size());
+  partial_entry.set_is_sys_catalog_restored(true);
+  partial_entry.set_restore_at_ht(HybridTime::FromMicros(1000).ToUint64());
+  partial_entry.set_version(1);
+  auto add_tablet_state = [&partial_entry](const TabletId& id, SysSnapshotEntryPB::State st) {
+    auto* t = partial_entry.add_tablet_restorations();
+    t->set_id(id);
+    t->set_state(st);
+  };
+  add_tablet_state("rf-0", SysSnapshotEntryPB::RESTORED);
+  add_tablet_state("rf-1", SysSnapshotEntryPB::FAILED);
+  add_tablet_state("rf-2", SysSnapshotEntryPB::RESTORED);
+  add_tablet_state("rf-3", SysSnapshotEntryPB::RESTORED);
+  RestorationState partial_rest(&ctx2, rest_deleted_missing, partial_entry);
+  docdb::KeyValueWriteBatchPB partial_batch;
+  ASSERT_OK(partial_rest.StoreToWriteBatch(&partial_batch));
+
   ASSERT_OK(coordinator2.ApplyWritePair(snap_pair.key(), snap_pair.value()));
   ASSERT_OK(coordinator2.ApplyWritePair(aborted_write_pair.first, aborted_write_pair.second));
+  ASSERT_OK(coordinator2.ApplyWritePair(
+      partial_batch.write_pairs(0).key(), partial_batch.write_pairs(0).value()));
   coordinator2.SysCatalogLoaded(/* leader_term= */ 1);
   coordinator2.Start();
 
-  // Only the 2 live tablets ("rt-0", "rt-1") should receive RESTORE_FINISHED.
+  // Only the 2 live RESTORED tablets (first_batch[0] from aborted_write_pair and "rf-0" from
+  // partial_rest) should receive RESTORE_FINISHED.
   auto finished_failover = ASSERT_RESULT(ctx2.WaitForOpsByType(kRestoreFinishedOp, 2));
   ASSERT_EQ(finished_failover.size(), 2);
   {
@@ -1414,21 +1496,23 @@ TEST_F(SnapshotStateTest, RestorationAbortCompletionAndFailover) {
     for (const auto& op : finished_failover) {
       finished_ids.insert(op->tablet_id_copy());
     }
-    ASSERT_TRUE(finished_ids.contains("rt-0"));
-    ASSERT_TRUE(finished_ids.contains("rt-1"));
+    ASSERT_TRUE(finished_ids.contains(first_batch[0]->tablet_id_copy()));
+    ASSERT_TRUE(finished_ids.contains("rf-0"));
   }
   ASSERT_OK(WaitFor(
       [&]() -> Result<bool> {
         TSHeartbeatResponsePB hb;
         RETURN_NOT_OK(coordinator2.FillHeartbeatResponse(&hb));
+        size_t completed_count = 0;
         for (const auto& r : hb.snapshots_info().restorations()) {
           if (r.has_complete_time_ht()) {
-            return true;
+            ++completed_count;
           }
         }
-        return false;
+        return completed_count == 2;
       },
-      10s, "Wait for failover leader to advertise aborted restoration complete_time_ht"));
+      10s, "Wait for failover leader to advertise aborted restorations complete_time_ht"));
+  ASSERT_EQ(ctx2.PendingOpCount(kRestoreFinishedOp), 0);
 }
 
 TEST_F(SnapshotStateTest, ScheduleEditSerializedWithRestorationCompletion) {

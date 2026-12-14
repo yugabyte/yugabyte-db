@@ -2259,16 +2259,31 @@ class MasterSnapshotCoordinator::Impl {
                   << " not found" << ": " << schedule.status();
       }
     }
+    // Capture target tablets before SubmitWrite because applying the version+1 completion write
+    // replaces RestorationState via LoadEntry and drops in-memory dispatched bits.
+    // For failed/aborted restorations, send RESTORE_FINISHED only to tablets that reached RESTORED
+    // or had RESTORE_ON_TABLET dispatched; sending restoration_hybrid_time to untouched queued
+    // tablets would abort their live transactions in Tablet::RestoreFinished().
+    auto restore_finished_tablets = std::make_shared<std::vector<TabletId>>();
+    if (!FLAGS_TEST_skip_sending_restore_finished) {
+      if (restoration->HasInState(SysSnapshotEntryPB::FAILED)) {
+        *restore_finished_tablets =
+            restoration->TabletIdsInStateOrDispatched(SysSnapshotEntryPB::RESTORED);
+      } else {
+        *restore_finished_tablets = restoration->TabletIdsInState(SysSnapshotEntryPB::RESTORED);
+      }
+    }
     status = SubmitWrite(
         std::move(write_batch), leader_term, &context_,
         [this, restoration_id = restoration->restoration_id(), schedule_id, schedule_gate,
-         leader_term, attempt](const Status& write_status) {
+         restore_finished_tablets, leader_term, attempt](const Status& write_status) {
           // Runs from Raft apply, or inline from SubmitWrite with mutex_ held.
           context_.Scheduler().io_service().post(
-              [this, restoration_id, schedule_id, schedule_gate, leader_term, attempt,
-               write_status] {
+              [this, restoration_id, schedule_id, schedule_gate, restore_finished_tablets,
+               leader_term, attempt, write_status] {
             RestorationCompletePersisted(
-                restoration_id, schedule_id, schedule_gate, leader_term, attempt, write_status);
+                restoration_id, schedule_id, schedule_gate, restore_finished_tablets, leader_term,
+                attempt, write_status);
           });
         });
     if (!status.ok()) {
@@ -2286,7 +2301,8 @@ class MasterSnapshotCoordinator::Impl {
 
   void RestorationCompletePersisted(
       const TxnSnapshotRestorationId& restoration_id, const SnapshotScheduleId& schedule_id,
-      const std::shared_ptr<InFlightScheduleWrite>& schedule_gate, int64_t leader_term,
+      const std::shared_ptr<InFlightScheduleWrite>& schedule_gate,
+      const std::shared_ptr<std::vector<TabletId>>& restore_finished_tablets, int64_t leader_term,
       uint64_t attempt, const Status& status) EXCLUDES(mutex_) {
     bool failed = false;
     HybridTime complete_time;
@@ -2330,16 +2346,8 @@ class MasterSnapshotCoordinator::Impl {
       complete_time = restoration->complete_time();
       loaded_schedule_id = restoration->schedule_id();
 
-      if (!FLAGS_TEST_skip_sending_restore_finished) {
-        if (failed) {
-          // Send RESTORE_FINISHED to all tablets of a failed/aborted restoration so both
-          // already-RESTORED tablets and in-flight tablets whose RESTORE_ON_TABLET raced with
-          // abort receive cleanup ordered after any RESTORE_ON_TABLET in tablet Raft.
-          auto all_ids = restoration->tablet_ids();
-          tablet_ids.assign(all_ids.begin(), all_ids.end());
-        } else {
-          tablet_ids = restoration->TabletIdsInState(SysSnapshotEntryPB::RESTORED);
-        }
+      if (!FLAGS_TEST_skip_sending_restore_finished && restore_finished_tablets) {
+        tablet_ids = std::move(*restore_finished_tablets);
       }
       if (loaded_schedule_id) {
         for (const auto& entry : restoration->MasterMetadata()) {
@@ -2366,29 +2374,31 @@ class MasterSnapshotCoordinator::Impl {
 
     // Release mutex_ before GetTabletInfos()/tablet->LockForRead() to avoid lock-order inversion
     // with ShouldRetainHiddenTablet() (which acquires tablet LockForRead() then mutex_).
-    auto tablets = context_.GetTabletInfos(tablet_ids);
-    auto epoch = LeaderEpoch(leader_term, context_.pitr_count());
-    int tablet_ids_counter = 0;
-    for (const auto& tablet : tablets) {
-      if (tablet) {
-        if (failed && tablet->LockForRead()->is_deleted()) {
-          tablet_ids_counter++;
-          continue;
+    if (!tablet_ids.empty()) {
+      auto tablets = context_.GetTabletInfos(tablet_ids);
+      auto epoch = LeaderEpoch(leader_term, context_.pitr_count());
+      int tablet_ids_counter = 0;
+      for (const auto& tablet : tablets) {
+        if (tablet) {
+          if (failed && tablet->LockForRead()->is_deleted()) {
+            tablet_ids_counter++;
+            continue;
+          }
+          auto task = context_.CreateAsyncTabletSnapshotOp(
+              tablet, std::string(), tserver::TabletSnapshotOpRequestPB::RESTORE_FINISHED, epoch,
+              /* callback= */ nullptr);
+          task->SetRestorationId(restoration_id);
+          task->SetRestorationTime(complete_time);
+          context_.ScheduleTabletSnapshotOp(task);
+        } else if (failed) {
+          LOG(WARNING) << Format(
+              "Tablet info not found for $0 while cleaning up failed restoration $1",
+              tablet_ids[tablet_ids_counter], restoration_id);
+        } else {
+          LOG(DFATAL) << Format("Tablet info not found for $0", tablet_ids[tablet_ids_counter]);
         }
-        auto task = context_.CreateAsyncTabletSnapshotOp(
-            tablet, std::string(), tserver::TabletSnapshotOpRequestPB::RESTORE_FINISHED, epoch,
-            /* callback= */ nullptr);
-        task->SetRestorationId(restoration_id);
-        task->SetRestorationTime(complete_time);
-        context_.ScheduleTabletSnapshotOp(task);
-      } else if (failed) {
-        LOG(WARNING) << Format(
-            "Tablet info not found for $0 while cleaning up failed restoration $1",
-            tablet_ids[tablet_ids_counter], restoration_id);
-      } else {
-        LOG(DFATAL) << Format("Tablet info not found for $0", tablet_ids[tablet_ids_counter]);
+        tablet_ids_counter++;
       }
-      tablet_ids_counter++;
     }
 
     // Resume index backfill for restored tables.

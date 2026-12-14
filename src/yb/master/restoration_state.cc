@@ -11,6 +11,8 @@
 // under the License.
 //
 
+#include <atomic>
+
 #include "yb/docdb/docdb.pb.h"
 
 #include "yb/dockv/key_bytes.h"
@@ -140,9 +142,9 @@ void RestorationState::PrepareOperations(
     std::optional<int64_t> db_oid) {
   DoPrepareOperations(
       [this, &operations, &snapshot_tablets, &db_oid](
-          const TabletData& data, int64_t serial_no) -> bool {
+          const TabletData& data, int64_t serial_no) -> PrepareResult {
     if (Throttler().Throttle()) {
-      return false;
+      return PrepareResult::kStop;
     }
     operations->push_back(TabletRestoreOperation {
       .tablet_id = data.id,
@@ -155,7 +157,7 @@ void RestorationState::PrepareOperations(
       .schedule_id = schedule_id_,
       .serial_no = serial_no,
     });
-    return true;
+    return PrepareResult::kScheduled;
   });
 }
 
@@ -233,6 +235,11 @@ Status RestorationState::EntryToKeyValuePair(
   RETURN_NOT_OK(pb_util::AppendToString(entry, &value));
   pair->set_value(value.data(), value.size());
   return Status::OK();
+}
+
+uint64_t RestorationState::NextCompletionAttempt() {
+  static std::atomic<uint64_t> completion_attempt_counter_{0};
+  return ++completion_attempt_counter_;
 }
 
 } // namespace master
