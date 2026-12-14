@@ -3458,6 +3458,47 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
   }
 
   @Test
+  public void testShrinkRemovesTserversFromMaster() throws Exception {
+    Universe universe = defaultUniverse;
+    factory
+        .forUniverse(universe)
+        .setValue(UniverseConfKeys.ybEditRemoveDeadTservers.getKey(), "true");
+    factory.globalRuntimeConf().setValue("yb.checks.change_master_config.enabled", "false");
+    factory.forUniverse(universe).setValue("yb.checks.node_disk_size.target_usage_percentage", "0");
+    UniverseDefinitionTaskParams taskParams = performShrink(universe);
+    List<ServerInfo> removedTservers = new ArrayList<>();
+    for (NodeDetails node : taskParams.nodeDetailsSet) {
+      if (node.state == NodeState.ToBeRemoved) {
+        removedTservers.add(
+            new ServerInfo("ts-" + node.getNodeName(), node.cloudInfo.private_ip, 9100, false, ""));
+      }
+    }
+    assertFalse(removedTservers.isEmpty());
+    ListTabletServersResponse listResponse = mock(ListTabletServersResponse.class);
+    when(listResponse.getTabletServersList()).thenReturn(removedTservers);
+    // The heartbeat wait counts entries here: tests run with verify_cluster_state off.
+    when(listResponse.getTabletServersCount()).thenReturn(taskParams.nodeDetailsSet.size());
+    when(mockClient.listTabletServers()).thenReturn(listResponse);
+    when(mockClient.removeTabletServer(anyString()))
+        .thenReturn(new RemoveTabletServerResponse(0, ""));
+    NodeDetails liveNode =
+        taskParams.nodeDetailsSet.stream()
+            .filter(n -> n.state != NodeState.ToBeRemoved)
+            .findFirst()
+            .get();
+    setDumpEntitiesMock(universe, "", false);
+    when(mockClient.getLeaderMasterHostAndPort())
+        .thenReturn(HostAndPort.fromHost(liveNode.cloudInfo.private_ip));
+
+    TaskInfo taskInfo = submitTask(taskParams);
+
+    assertEquals(Success, taskInfo.getTaskState());
+    for (ServerInfo tserver : removedTservers) {
+      verify(mockClient).removeTabletServer(tserver.getUuid());
+    }
+  }
+
+  @Test
   public void testRollbackEditUniverseAfterPartialCreateFailure() throws InterruptedException {
     // U4: some Creates succeed, one fails - manual rollback destroys surviving ADD instances.
     ShellResponse bad = new ShellResponse();
