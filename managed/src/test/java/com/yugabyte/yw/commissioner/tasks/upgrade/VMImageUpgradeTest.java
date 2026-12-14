@@ -95,6 +95,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.commons.lang3.ArrayUtils;
@@ -696,18 +697,7 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
                 clusterUuid, awsBundle.getUuid(), defaultProvider.getUuid()),
             new VMImageUpgradeParams.ImageBundleUpgradeInfo(
                 clusterUuid, ociBundle.getUuid(), ociBundle.getProvider().getUuid()));
-    for (AvailabilityZone az : Arrays.asList(az1, az2, az3)) {
-      when(mockNodeManager.nodeCommand(
-              eq(NodeCommandType.Create_Root_Volumes),
-              argThat(new CreateRootVolumesMatcher(az.getUuid()))))
-          .thenReturn(
-              ShellResponse.create(
-                  0,
-                  String.format(
-                      "{\"boot_disks_per_zone\":[\"root-volume-%s\"], "
-                          + "\"root_device_name\":\"/dev/sda1\"}",
-                      az.getCode())));
-    }
+    stubAwsRootVolumeCreation();
 
     TaskInfo taskInfo = submitTask(taskParams, defaultUniverse.getVersion());
     if (taskInfo.getTaskState() == TaskInfo.State.Failure) {
@@ -761,6 +751,96 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
     for (String nodeName : Arrays.asList("host-n4", "host-n5")) {
       assertEquals("oci-target-image", replaced.get(nodeName).replacementDisk);
       assertFalse(replaced.get(nodeName).forceReplacement);
+    }
+  }
+
+  @Test
+  public void testVMImageUpgradeMulticloudRetryRecordsBundleOfFinishedProvider() {
+    checkBundleOfFinishedProviderRecorded(false /* rerun */);
+  }
+
+  @Test
+  public void testVMImageUpgradeMulticloudRerunRecordsBundleOfFinishedProvider() {
+    checkBundleOfFinishedProviderRecorded(true /* rerun */);
+  }
+
+  /** Fails the upgrade once one provider has finished, then retries or reruns it. */
+  private void checkBundleOfFinishedProviderRecorded(boolean rerun) {
+    ImageBundle awsBundle =
+        ImageBundle.create(defaultProvider, "ib-1", getImageBundleDetails(1), true);
+    ImageBundle ociBundle = addOciNodes();
+    Supplier<TaskInfo> submit =
+        () -> {
+          defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+          UUID clusterUuid = defaultUniverse.getUniverseDetails().getPrimaryCluster().uuid;
+          VMImageUpgradeParams taskParams = new VMImageUpgradeParams();
+          taskParams.clusters = defaultUniverse.getUniverseDetails().clusters;
+          taskParams.machineImages = null;
+          taskParams.imageBundles =
+              Arrays.asList(
+                  new VMImageUpgradeParams.ImageBundleUpgradeInfo(
+                      clusterUuid, awsBundle.getUuid(), defaultProvider.getUuid()),
+                  new VMImageUpgradeParams.ImageBundleUpgradeInfo(
+                      clusterUuid, ociBundle.getUuid(), ociBundle.getProvider().getUuid()));
+          return submitTask(taskParams, defaultUniverse.getVersion());
+        };
+    stubAwsRootVolumeCreation();
+    Set<String> awsNodes = ImmutableSet.of("host-n1", "host-n2", "host-n3");
+    Set<String> ociNodes = ImmutableSet.of("host-n4", "host-n5");
+    // Fails one replacement, the first that comes after every node of the other provider was
+    // replaced, so that provider finishes before the failure whichever order the nodes go in.
+    Set<String> replacedNodes = ConcurrentHashMap.newKeySet();
+    AtomicReference<String> failedNode = new AtomicReference<>();
+    doAnswer(
+            inv -> {
+              String nodeName = ((ReplaceRootVolume.Params) inv.getArgument(1)).nodeName;
+              Set<String> otherProviderNodes = awsNodes.contains(nodeName) ? ociNodes : awsNodes;
+              if (replacedNodes.containsAll(otherProviderNodes)
+                  && failedNode.compareAndSet(null, nodeName)) {
+                return ShellResponse.create(1, "Failed to update the boot volume");
+              }
+              replacedNodes.add(nodeName);
+              return new ShellResponse();
+            })
+        .when(mockNodeManager)
+        .nodeCommand(eq(NodeCommandType.Replace_Root_Volume), any());
+
+    TaskInfo failedTask = submit.get();
+    assertEquals(TaskInfo.State.Failure, failedTask.getTaskState());
+    assertNotNull(failedNode.get());
+    boolean awsFinished = ociNodes.contains(failedNode.get());
+    String finishedImage = awsFinished ? "region-1-yb-image" : "oci-target-image";
+    Universe failedUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    // The finished provider's nodes have the target image saved, so a rerun skips them.
+    for (String nodeName : awsFinished ? awsNodes : ociNodes) {
+      assertEquals(nodeName, finishedImage, failedUniverse.getNode(nodeName).machineImage);
+    }
+    assertSucceeded(rerun ? submit.get() : retryUpgrade(failedTask));
+
+    UserIntent intent =
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+            .getUniverseDetails()
+            .getPrimaryCluster()
+            .userIntent;
+    assertEquals(
+        awsBundle.getUuid(), intent.getImageBundleUUIDForProvider(defaultProvider.getUuid()));
+    assertEquals(
+        ociBundle.getUuid(),
+        intent.getImageBundleUUIDForProvider(ociBundle.getProvider().getUuid()));
+  }
+
+  private void stubAwsRootVolumeCreation() {
+    for (AvailabilityZone az : Arrays.asList(az1, az2, az3)) {
+      when(mockNodeManager.nodeCommand(
+              eq(NodeCommandType.Create_Root_Volumes),
+              argThat(new CreateRootVolumesMatcher(az.getUuid()))))
+          .thenReturn(
+              ShellResponse.create(
+                  0,
+                  String.format(
+                      "{\"boot_disks_per_zone\":[\"root-volume-%s\"], "
+                          + "\"root_device_name\":\"/dev/sda1\"}",
+                      az.getCode())));
     }
   }
 
