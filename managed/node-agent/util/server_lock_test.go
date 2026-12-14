@@ -9,7 +9,7 @@ import (
 )
 
 func TestLockFileAllowsOneHolder(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "node-agent.lock")
+	path := filepath.Join(t.TempDir(), serverLockFileName)
 	first, err := lockFile(path)
 	if err != nil {
 		t.Fatalf("first lock failed: %v", err)
@@ -30,7 +30,7 @@ func TestLockFileAllowsOneHolder(t *testing.T) {
 
 // A lock file this user cannot write, e.g. one that a root process created, must still lock.
 func TestLockFileOnReadOnlyFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "node-agent.lock")
+	path := filepath.Join(t.TempDir(), serverLockFileName)
 	if err := os.WriteFile(path, nil, 0444); err != nil {
 		t.Fatal(err)
 	}
