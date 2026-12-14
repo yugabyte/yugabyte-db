@@ -362,6 +362,7 @@ public class VMImageUpgrade extends UpgradeTaskBase {
 
           createPersistCpuCgroupConfiguredTask(universe);
 
+          addBundlesOfNodesOnTargetImage(universe, allNodesSet, nodeToImageBundleMap);
           // Update the imageBundleUUID in the cluster -> userIntent
           if (!nodeToImageBundleMap.isEmpty()) {
             createClusterUserIntentUpdateTask(nodeToImageBundleMap)
@@ -494,13 +495,8 @@ public class VMImageUpgrade extends UpgradeTaskBase {
           sshUserOverride,
           sshPortOverride);
 
-      String existingMachineImage = node.machineImage;
-      if (StringUtils.isBlank(existingMachineImage)) {
-        existingMachineImage = retreiveMachineImageForNode(node);
-      }
-
       if (!taskParams().forceVMImageUpgrade
-          && StringUtils.equals(machineImage, existingMachineImage)) {
+          && StringUtils.equals(machineImage, getCurrentMachineImage(node))) {
         log.info(
             "Skipping node {} as it's already running on {} and force flag is not set",
             node.nodeName,
@@ -851,6 +847,40 @@ public class VMImageUpgrade extends UpgradeTaskBase {
 
     getRunnableTask().addSubTaskGroup(subTaskGroup);
     return subTaskGroup;
+  }
+
+  /**
+   * Adds the target bundle of each node the upgrade leaves alone because it already runs the
+   * bundle's image. An earlier attempt that a retry or a rerun picks up from has saved the target
+   * image on the nodes it finished, so without this a provider all of whose nodes finished before
+   * the failure would keep its old bundle in the user intent.
+   */
+  private void addBundlesOfNodesOnTargetImage(
+      Universe universe, Collection<NodeDetails> nodes, Map<String, UUID> nodeToImageBundleMap) {
+    for (NodeDetails node : nodes) {
+      if (nodeToImageBundleMap.containsKey(node.nodeName)) {
+        continue;
+      }
+      Optional<VMImageUpgradeParams.ImageBundleUpgradeInfo> upgradeInfo =
+          VMImageUpgradeParams.findForNode(taskParams().imageBundles, universe, node);
+      if (upgradeInfo.isEmpty()) {
+        continue;
+      }
+      UUID imageBundleUUID = upgradeInfo.get().getImageBundleUuid();
+      String targetImage =
+          imageBundleUtil
+              .getNodePropertiesOrFail(imageBundleUUID, node.cloudInfo.region, node.cloudInfo.cloud)
+              .getMachineImage();
+      if (StringUtils.equals(targetImage, getCurrentMachineImage(node))) {
+        nodeToImageBundleMap.put(node.nodeName, imageBundleUUID);
+      }
+    }
+  }
+
+  private String getCurrentMachineImage(NodeDetails node) {
+    return StringUtils.isNotBlank(node.machineImage)
+        ? node.machineImage
+        : retreiveMachineImageForNode(node);
   }
 
   private String retreiveMachineImageForNode(NodeDetails node) {
