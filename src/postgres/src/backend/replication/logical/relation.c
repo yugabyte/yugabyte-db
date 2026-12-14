@@ -316,13 +316,13 @@ logicalrep_rel_mark_updatable(LogicalRepRelMapEntry *entry)
 
 	/*
 	 * YB: RelationGetIndexAttrBitmap indexes the bitmap from
-	 * YBGetFirstLowInvalidAttributeNumber for YB relations, so convert back
+	 * YBGetFirstLowInvalidAttributeNumber, which differs from
+	 * FirstLowInvalidHeapAttributeNumber for YB relations, so convert back
 	 * with the same base - otherwise every membership test below lands on the
 	 * neighbouring column and the relation is wrongly deemed not updatable.
 	 */
-	AttrNumber	yb_attr_offset = IsYugaByteEnabled() ?
-		YBGetFirstLowInvalidAttributeNumber(entry->localrel) :
-		FirstLowInvalidHeapAttributeNumber;
+	AttrNumber	yb_attr_offset =
+		YBGetFirstLowInvalidAttributeNumber(entry->localrel);
 
 	entry->updatable = true;
 
