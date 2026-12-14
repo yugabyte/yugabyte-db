@@ -1530,6 +1530,16 @@ ApplyLauncherMain(Datum main_arg)
 							TimestampDifferenceMilliseconds(GetCurrentTimestamp(),
 															yb_next_probe));
 
+		/*
+		 * YB: subscription DDL on another node does not wake this launcher.
+		 * Rescan at least once per probe interval, or a subscription created
+		 * or enabled there stays unknown here, and so does its owner's death,
+		 * for up to DEFAULT_NAPTIME_PER_CYCLE.
+		 */
+		if (IsYugaByteEnabled())
+			wait_time = Min(wait_time,
+							yb_subscription_takeover_probe_interval_ms);
+
 		/* Wait for more work. */
 		rc = WaitLatch(MyLatch,
 					   WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,

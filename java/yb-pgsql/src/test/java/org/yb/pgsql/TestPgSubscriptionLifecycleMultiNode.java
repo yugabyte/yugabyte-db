@@ -445,9 +445,37 @@ public class TestPgSubscriptionLifecycleMultiNode
    */
   @Test
   public void testApplyWorkerFailsOverAfterNodeKill() throws Exception {
-    createSingleTableSubscription(false /* copyData */);
+    // The publisher must outlive the victim, which may be node 0: list every
+    // node, and libpq connects to the first one that answers.
+    createPublishedTable("t");
+    try (Statement pub = pubConn.createStatement()) {
+      pub.execute("CREATE PUBLICATION " + PUB_NAME + " FOR TABLE t");
+    }
+    StringBuilder hosts = new StringBuilder();
+    StringBuilder ports = new StringBuilder();
+    for (int node = 0; node < NUM_NODES; node++) {
+      hosts.append(node == 0 ? "" : ",").append(getPgHost(node));
+      ports.append(node == 0 ? "" : ",").append(getPgPort(node));
+    }
+    try (Statement sub = subConn.createStatement()) {
+      sub.execute(String.format(
+          "CREATE SUBSCRIPTION %s CONNECTION 'host=%s port=%s dbname=%s user=%s' "
+          + "PUBLICATION %s WITH (copy_data = false)",
+          SUB_NAME, hosts, ports, PUB_DB, TEST_PG_USER, PUB_NAME));
+    }
     TestUtils.waitFor(() -> nodesRunningApplyWorker() == 1,
                       CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+
+    // A new cluster creates some system tablets (transactions,
+    // pg_advisory_locks) while only two tservers are up and adds the third
+    // replica moments later.  Killing a node before that leaves those tablets
+    // without a quorum, and the survivors' advisory lock probes hang.
+    assertTrue("load balancer did not finish",
+               miniCluster.getClient().waitForLoadBalance(
+                   CROSS_NODE_TIMEOUT_MS, NUM_NODES));
+    assertTrue("load balancer did not go idle",
+               miniCluster.getClient().waitForLoadBalancerIdle(
+                   CROSS_NODE_TIMEOUT_MS));
 
     int ownerNode = findApplyWorkerNode();
     assertTrue("an apply worker must be running somewhere", ownerNode >= 0);
@@ -457,17 +485,34 @@ public class TestPgSubscriptionLifecycleMultiNode
 
     miniCluster.killTabletServerOnHostPort(victim);
 
-    // No launcher nudge needed: the survivors' launchers already see the
-    // subscription as remotely owned and re-probe its advisory lock every
-    // yb_subscription_takeover_probe_interval_ms.
+    // No launcher nudge needed: every launcher rescans pg_subscription and
+    // re-probes the advisory lock at least every
+    // yb_subscription_takeover_probe_interval_ms, even one that has not seen
+    // the subscription yet.
     LOG.info("Waiting for a surviving node to take over the subscription");
     TestUtils.waitFor(() -> reachableNodesRunningApplyWorker() == 1,
                       FAILOVER_TIMEOUT_MS, POLL_INTERVAL_MS);
     LOG.info("Subscription failed over to a surviving node");
 
     // Leave a healthy cluster behind: the remaining tests expect NUM_NODES.
+    // The connections to the killed node can no longer be closed cleanly.
+    closeQuietly(pubConn);
+    closeQuietly(subConn);
+    closeQuietly(connection);
+    connection = null;
     restartClusterWithFlags(Collections.<String, String>emptyMap(),
                             Collections.<String, String>emptyMap());
+    setUpPublisherAndSubscriber();
+  }
+
+  private static void closeQuietly(Connection conn) {
+    try {
+      if (conn != null) {
+        conn.close();
+      }
+    } catch (SQLException e) {
+      LOG.info("ignoring close failure: {}", e.getMessage());
+    }
   }
 
   /**
