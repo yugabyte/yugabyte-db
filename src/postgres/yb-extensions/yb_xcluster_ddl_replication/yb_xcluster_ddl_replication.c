@@ -29,6 +29,7 @@
 #include "nodes/queryjumble.h"
 #include "pg_yb_utils.h"
 #include "source_ddl_end_handler.h"
+#include "tcop/utility.h"
 #include "utils/builtins.h"
 #include "utils/fmgrprotos.h"
 
@@ -64,42 +65,57 @@ static int	replication_role = XCLUSTER_ROLE_UNAVAILABLE;
 static int	replication_role_override = XCLUSTER_ROLE_UNSPECIFIED;
 
 /*
- * Information about the current DDL.
- * The query string, location and length represent the substring of the query
- * that is currently being processed. This enables to capture only the DDL part
- * of a multi-statement query, or a FUNCTION with multiple statements.
+ * The complete utility statement currently running: the substring of its
+ * source text (only the DDL part of a multi-statement query or a function
+ * body), and its command tag.
+ *
+ * Each complete statement captures itself on entry and restores its enclosing
+ * statement's capture on exit, so statements nested under it (user event
+ * triggers, SPI) cannot overwrite it.
  */
-static const char *query_string = NULL;
-static int	query_location = 0;
-static int	query_len = 0;
-static Node *parsetree = NULL;
+typedef struct YbCapturedStmt
+{
+	const char *query_string;
+	int			query_location;
+	int			query_len;
+	CommandTag	tag;
+} YbCapturedStmt;
+
+static YbCapturedStmt captured_stmt = {0};
 
 static void
 CaptureStatement(PlannedStmt *pstmt, const char *queryString)
 {
-	query_location = pstmt->stmt_location;
-	query_len = pstmt->stmt_len;
+	captured_stmt.query_location = pstmt->stmt_location;
+	captured_stmt.query_len = pstmt->stmt_len;
 
 	/*
 	 * Given a possibly multi-statement source string, confine our attention
 	 * to the relevant part of the string.
 	 */
-	query_string = CleanQuerytext(queryString, &query_location, &query_len);
-	parsetree = pstmt->utilityStmt;
+	captured_stmt.query_string = CleanQuerytext(queryString,
+												&captured_stmt.query_location,
+												&captured_stmt.query_len);
+	captured_stmt.tag = CreateCommandTag(pstmt->utilityStmt);
 }
 
+/* Sanity check: ensure the captured text matches the trigger's tag. */
 static void
-ClearCapturedStatement()
+CheckCapturedStatement(EventTriggerData *trig_data)
 {
-	query_location = 0;
-	query_len = 0;
-	query_string = NULL;
-	parsetree = NULL;
+	const char *trigger_tag = GetCommandTagName(trig_data->tag);
+
+	if (captured_stmt.query_string == NULL || captured_stmt.query_len <= 0)
+		elog(ERROR, "xCluster DDL replication captured no statement for %s",
+			 trigger_tag);
+	if (captured_stmt.tag != trig_data->tag)
+		elog(ERROR, "xCluster DDL replication captured %s for %s",
+			 GetCommandTagName(captured_stmt.tag), trigger_tag);
 }
 
 /*
  * Statements form a tree via nested execution.  Once a node is processed
- * (captured for replication), the rest of its subtree is ignored, since
+ * (considered for replication), the rest of its subtree is ignored, since
  * replaying it on the target reproduces the subtree.  processed_ddl_depth is
  * the depth of the node being processed (0 = none); anything deeper is ignored.
  */
@@ -114,17 +130,6 @@ static int processed_ddl_depth = 0;
  * subtree (will equal current_process_utility_depth).
  */
 static int self_extension_ddl_depth = 0;
-
-/*
- * Is the current statement nested underneath the node being processed?
- * The processed node's own invocation (equal depth) is not "inside".
- */
-static bool
-InsideProcessedDdlSubtree()
-{
-	return processed_ddl_depth != 0 &&
-		   current_process_utility_depth > processed_ddl_depth;
-}
 
 /*
  * The end-of-statement handlers depend on state set by handle_ddl_start
@@ -266,11 +271,8 @@ IsDisabled()
 	/*
 	 * Disabled if we are not in xCluster automatic mode.
 	 * Disabled while inside a DDL operating on this extension.
-	 * Disabled for statements nested under the node being processed.
 	 */
-	return !IsInAutomaticMode() ||
-		   self_extension_ddl_depth != 0 ||
-		   InsideProcessedDdlSubtree();
+	return !IsInAutomaticMode() || self_extension_ddl_depth != 0;
 }
 
 PG_FUNCTION_INFO_V1(get_replication_role);
@@ -355,8 +357,7 @@ HandleQueryStart(PlannedStmt *pstmt, const char *queryString)
 	 */
 	yb_xcluster_target_ddl_bypass = true;
 
-	if (!InsideProcessedDdlSubtree())
-		CaptureStatement(pstmt, queryString);
+	CaptureStatement(pstmt, queryString);
 }
 
 void
@@ -369,10 +370,6 @@ HandleQueryEnd()
 	/* The node being processed is finishing. */
 	if (processed_ddl_depth == current_process_utility_depth)
 		processed_ddl_depth = 0;
-
-	/* Only the node that captured the statement should clear it. */
-	if (!InsideProcessedDdlSubtree())
-		ClearCapturedStatement();
 }
 
 static void
@@ -386,6 +383,7 @@ XClusterProcessUtility(PlannedStmt *pstmt,
 					   QueryCompletion *qc)
 {
 	bool is_complete_query = (context != PROCESS_UTILITY_SUBCOMMAND);
+	YbCapturedStmt enclosing_stmt = captured_stmt;
 
 	current_process_utility_depth++;
 
@@ -405,6 +403,7 @@ XClusterProcessUtility(PlannedStmt *pstmt,
 	{
 		if (is_complete_query)
 			HandleQueryEnd();
+		captured_stmt = enclosing_stmt;
 		current_process_utility_depth--;
 	}
 	PG_END_TRY();
@@ -456,7 +455,8 @@ InsertIntoReplicatedDDLs(int64 ddl_end_time, int64 query_id)
 	JsonbInState *state = &istate;
 
 	(void) pushJsonbValue(state, WJB_BEGIN_OBJECT, NULL);
-	(void) AddNStringJsonEntry(state, "query", query_string, query_len);
+	(void) AddNStringJsonEntry(state, "query", captured_stmt.query_string,
+							   captured_stmt.query_len);
 	(void) pushJsonbValue(state, WJB_END_OBJECT, NULL);
 	JsonbValue *jsonb_val = state->result;
 	Jsonb	   *jsonb = JsonbValueToJsonb(jsonb_val);
@@ -484,7 +484,8 @@ HandleSourceDDLEnd(EventTriggerData *trig_data)
 
 	(void) pushJsonbValue(state, WJB_BEGIN_OBJECT, NULL);
 	(void) AddNumericJsonEntry(state, "version", 1);
-	(void) AddNStringJsonEntry(state, "query", query_string, query_len);
+	(void) AddNStringJsonEntry(state, "query", captured_stmt.query_string,
+							   captured_stmt.query_len);
 	(void) AddStringJsonEntry(state, "command_tag",
 							  GetCommandTagName(trig_data->tag));
 
@@ -677,7 +678,7 @@ HandleTargetDDLStart(EventTriggerData *trig_data)
 {
 	yb_xcluster_target_ddl_bypass = false;
 
-	yb_xcluster_handle_phantom_indexes(parsetree);
+	yb_xcluster_handle_phantom_indexes(trig_data->parsetree);
 
 	/* Bypass DDLs executed in manual mode, or from the target poller. */
 	if (enable_manual_ddl_replication || yb_xcluster_automatic_mode_target_ddl)
@@ -700,7 +701,7 @@ HandleTargetDDLStart(EventTriggerData *trig_data)
  * of that extension.  Otherwise returns NULL.
  */
 static char *
-GetExtensionName(CommandTag tag)
+GetExtensionName(CommandTag tag, Node *parsetree)
 {
 	/*
 	 * Postgres is in the middle of running an extension's script (see the
@@ -709,7 +710,7 @@ GetExtensionName(CommandTag tag)
 	if (creating_extension)
 		return get_extension_name(CurrentExtensionObject);
 
-	if (!IsExtensionDdl(tag) || InsideProcessedDdlSubtree())
+	if (!IsExtensionDdl(tag))
 		return NULL;
 
 	/* Otherwise get the name from the parsetree. */
@@ -751,9 +752,10 @@ GetExtensionName(CommandTag tag)
  * not reusable here since we need to ignore this DDL itself (+ its subtree).
  */
 static void
-DetectSelfExtensionDdl(CommandTag command_tag)
+DetectSelfExtensionDdl(EventTriggerData *trig_data)
 {
-	char	   *extension_name = GetExtensionName(command_tag);
+	char	   *extension_name = GetExtensionName(trig_data->tag,
+												  trig_data->parsetree);
 
 	if (extension_name != NULL &&
 		strcmp(extension_name, YB_XCLUSTER_DDL_REPLICATION_NAME) == 0 &&
@@ -775,19 +777,18 @@ handle_ddl_start(PG_FUNCTION_ARGS)
 	if (creating_extension && IsInAutomaticMode())
 		ValidateExtensionScriptStatement(trig_data->tag);
 
-	if (IsDisabled())
+	/* Statements nested under the node being processed are ignored. */
+	if (IsDisabled() || processed_ddl_depth != 0)
 		PG_RETURN_NULL();
 
 	/* DDLs operating on this extension itself are ignored. */
-	DetectSelfExtensionDdl(trig_data->tag);
+	DetectSelfExtensionDdl(trig_data);
 	if (self_extension_ddl_depth != 0)
 		PG_RETURN_NULL();
 
-	/*
-	 * Process this node: everything nested beneath it will be ignored.
-	 * IsDisabled has already filtered out nested statements.
-	 */
-	Assert(processed_ddl_depth == 0);
+	CheckCapturedStatement(trig_data);
+
+	/* Process this node: everything nested beneath it will be ignored. */
 	processed_ddl_depth = current_process_utility_depth;
 
 	if (IsReplicationSource())
@@ -814,8 +815,7 @@ handle_ddl_end(PG_FUNCTION_ARGS)
 
 	EventTriggerData *trig_data = (EventTriggerData *) fcinfo->context;
 
-	Assert(query_string != NULL);
-	Assert(query_len > 0);
+	CheckCapturedStatement(trig_data);
 
 	if (IsReplicationSource())
 	{

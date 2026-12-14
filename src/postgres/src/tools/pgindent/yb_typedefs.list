@@ -57,6 +57,7 @@ YbBundleInfo
 YbCRSLsnType
 YbCRSOrderingMode
 YbCacheReplacementAlgorithmEnum
+YbCapturedStmt
 YbCatCListIterator
 YbCatCacheInfo
 YbCatNamePfId
