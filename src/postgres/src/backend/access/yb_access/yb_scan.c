@@ -1230,7 +1230,7 @@ YbShouldPushdownScanPrimaryKey(YbScanPlan scan_plan, AttrNumber attnum,
 		 * NOT IN will generate <> which is not a supported LSM/BTREE
 		 * operator, so it should not get to this point.
 		 */
-		return key->sk_strategy == BTEqualStrategyNumber;
+		return YbCanBindSearchArray(key->sk_strategy);
 	}
 
 	if (key->sk_flags & SK_ROW_MEMBER)
@@ -1477,6 +1477,18 @@ YbIsScanCompatible(Oid column_typid,
 			/* Conservatively return false. */
 			return false;
 	}
+}
+
+/*
+ * Whether a YB index scan binds a search array condition, indexkey op ANY
+ * (array), of the given strategy.  DocDB binds an array only as an IN list,
+ * so only the equality strategy qualifies.
+ * TODO(#37239): bind an inequality on a range column as a range bound.
+ */
+bool
+YbCanBindSearchArray(StrategyNumber strategy)
+{
+	return strategy == BTEqualStrategyNumber;
 }
 
 static bool
@@ -1835,8 +1847,11 @@ YbBindRowComparisonKeys(YbScanDesc ybScan, YbScanPlan scan_plan,
 
 			if (is_column_specified)
 			{
-				int			att_idx = YBAttnumToBmsIndex(((TableScanDesc) ybScan)->rs_rd,
-														 subkeys[subkey_index]->sk_attno);
+				/* passing attnum here not sk_attno */
+				AttrNumber	attnum =
+					scan_plan->bind_key_attnums[skey_index + 1 + subkey_index];
+				int			att_idx = YBAttnumToBmsIndex(scan_plan->target_relation,
+														 attnum);
 
 				/* Set the first column in this RC to not null. */
 				is_not_null[att_idx] |= subkey_index == 0;

@@ -31,7 +31,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.yb.minicluster.MiniYBCluster;
 import org.yb.minicluster.MiniYBClusterBuilder;
 import org.yb.pgsql.ConnectionBuilder;
 import org.yb.pgsql.ConnectionEndpoint;
@@ -80,14 +79,14 @@ public class TestInactiveRouteCleanup extends BaseYsqlConnMgr {
 
   // A fresh backend on the connection manager's node has to see the DDL, otherwise the backend
   // spawned by the trigger query could succeed and the route would never be marked inactive.
-  // The sleep lets the control backends on that node see the DDL too, so that the probe is
-  // rejected during auth. A probe that gets past auth spawns a backend which fails and marks the
-  // route inactive before the trigger query runs.
+  // Probe postgres directly: a failed backend spawned via the connection manager would itself
+  // mark the routes inactive, so the trigger query would fail to attach with a different error.
   private void waitForDdlToBeVisible(String db, String user, String expectedErr)
       throws Exception {
-    Thread.sleep(MiniYBCluster.TSERVER_HEARTBEAT_INTERVAL_MS * 2);
     for (int retry = 1; retry <= NUM_RETRIES; ++retry) {
-      try (Connection conn = connectConnMgr(db, user)) {
+      try (Connection conn = getConnectionBuilder().withTServer(CONN_MGR_TSERVER_IDX)
+               .withConnectionEndpoint(ConnectionEndpoint.POSTGRES)
+               .withDatabase(db).withUser(user).connect()) {
         LOG.info("Backend for " + db + "." + user + " still starts, retrying");
       } catch (SQLException e) {
         if (e.getMessage().contains(expectedErr))

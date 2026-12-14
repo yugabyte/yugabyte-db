@@ -50,6 +50,7 @@ GRPC_KEEPALIVE_TIME_MS_DEFAULT = "10000"
 GRPC_KEEPALIVE_TIMEOUT_MS_DEFAULT = "10000"
 DESCRIBE_POLL_DEADLINE_MS_ENV = "node_agent_describe_poll_deadline"
 DESCRIBE_POLL_DEADLINE_MS_DEFAULT = "10000"
+NODE_AGENT_AUTH_TOKEN_ENV = "node_agent_auth_token"
 
 # Max attempt is capped at 5 internally by the underlying client.
 # Below values are large enough to detect permanently unreachable server much faster,

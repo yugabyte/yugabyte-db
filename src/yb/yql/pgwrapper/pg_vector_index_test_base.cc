@@ -17,7 +17,6 @@
 
 #include "yb/client/client_error.h"
 #include "yb/client/meta_cache.h"
-#include "yb/client/snapshot_test_util.h"
 #include "yb/client/table.h"
 #include "yb/client/yb_table_name.h"
 
@@ -47,6 +46,7 @@
 #include "yb/tserver/tablet_server.h"
 #include "yb/tserver/tserver_service.proxy.h"
 
+#include "yb/util/async_util.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/mem_tracker.h"
 #include "yb/util/metrics.h"
@@ -56,7 +56,6 @@
 
 METRIC_DECLARE_event_stats(vector_index_partitions_queried);
 
-DECLARE_bool(enable_db_clone);
 DECLARE_bool(enable_object_locking_for_table_locks);
 DECLARE_bool(enable_tablet_split_of_tables_with_vector_index);
 DECLARE_bool(vector_index_enable_compactions);
@@ -99,11 +98,24 @@ std::vector<tablet::TabletPeerPtr> ListTabletPeersWithVectorIndexes(
 
 Status WaitAllReplicasAppliedLeaderCommitted(MiniCluster* cluster, CoarseDuration timeout) {
   std::unordered_map<TabletId, int64_t> leader_committed_idx;
-  for (const auto& peer : ListTabletPeers(cluster, ListPeersFilter::kLeaders)) {
-    leader_committed_idx.emplace(
-        peer->tablet_id(), VERIFY_RESULT(peer->GetConsensus())->GetLastCommittedOpId().index);
-  }
   const auto deadline = CoarseMonoClock::Now() + timeout;
+  // After a restart, some tablets may still be electing a leader.
+  RETURN_NOT_OK(Wait(
+      [cluster, &leader_committed_idx]() -> Result<bool> {
+        leader_committed_idx.clear();
+        for (const auto& peer : ListTabletPeers(cluster, ListPeersFilter::kLeaders)) {
+          leader_committed_idx.emplace(
+              peer->tablet_id(),
+              VERIFY_RESULT(peer->GetConsensus())->GetLastCommittedOpId().index);
+        }
+        for (const auto& peer : ListTabletPeers(cluster, ListPeersFilter::kAll)) {
+          if (!leader_committed_idx.contains(peer->tablet_id())) {
+            return false;
+          }
+        }
+        return true;
+      },
+      deadline, "Wait for all tablet leaders"));
   for (const auto& peer : ListTabletPeers(cluster, ListPeersFilter::kAll)) {
     auto it = leader_committed_idx.find(peer->tablet_id());
     SCHECK(it != leader_committed_idx.end(), IllegalState,
@@ -331,6 +343,21 @@ Status PgVectorIndexTestBase::WaitForVectorIndexBackfills(
     }
     return true;
   }, 60s * kTimeMultiplier, description);
+}
+
+Status PgVectorIndexTestBase::WaitForVectorIndexBackfillsStarted(size_t expected_num_indexes) {
+  return WaitFor([this, expected_num_indexes]() -> Result<bool> {
+    auto indexes = ListVectorIndexes(cluster_.get());
+    if (indexes.size() != expected_num_indexes) {
+      return false;
+    }
+    for (const auto& index : indexes) {
+      if (index->metrics().backfill_inserted_entries->value() == 0) {
+        return false;
+      }
+    }
+    return true;
+  }, 30s * kTimeMultiplier, "Backfills started");
 }
 
 FloatVector PgVectorIndexTestBase::RandomVector() {
@@ -799,41 +826,6 @@ std::string ParamsToString(
       !is_colocated.has_value() ? "" : *is_colocated ? "Colocated" : "Distributed",
       ToString(engine).substr(1),
       packing_mode == PackingMode::kNone ? "" : "Packing" + ToString(packing_mode).substr(1));
-}
-
-Result<PGConn> PgVectorIndexColocationOnlyTest::CreateSourceTable(size_t num_rows) {
-  dimensions_ = 3;
-  auto admin_conn = VERIFY_RESULT(PgMiniTestBase::Connect());
-  RETURN_NOT_OK(admin_conn.ExecuteFormat(
-      "CREATE DATABASE $0$1", kSourceDb, IsColocated() ? " COLOCATION = true" : ""));
-  auto conn = VERIFY_RESULT(ConnectToDB(kSourceDb));
-  RETURN_NOT_OK(conn.Execute("CREATE EXTENSION vector"));
-  RETURN_NOT_OK(conn.ExecuteFormat(
-      "CREATE TABLE test (id bigserial PRIMARY KEY, embedding vector(3))$0",
-      IsColocated() ? " WITH (COLOCATED = 1)" : " SPLIT INTO 1 TABLETS"));
-  for (size_t i = 1; i <= num_rows; ++i) {
-    RETURN_NOT_OK(conn.ExecuteFormat(
-        "INSERT INTO test (id, embedding) VALUES ($0, '$1')", i, AsString(Vector(i))));
-  }
-  return conn;
-}
-
-Status PgVectorIndexColocationOnlyTest::CreateSourceSnapshotSchedule() {
-  client::SnapshotTestUtil snapshot_util;
-  snapshot_util.SetProxy(&client_->proxy_cache());
-  snapshot_util.SetCluster(cluster_.get());
-  // Retention must outlive the clone, which takes minutes under sanitizers; otherwise the source
-  // snapshot is GC'd before the clone is applied.
-  return ResultToStatus(snapshot_util.CreateSchedule(
-      nullptr, YQL_DATABASE_PGSQL, kSourceDb,
-      client::WaitSnapshot::kTrue, 10s * kTimeMultiplier, 1h));
-}
-
-Status PgVectorIndexColocationOnlyTest::CloneSourceDbWithExistingSchedule() {
-  // Cloning a database is off by default on this branch.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_db_clone) = true;
-  auto admin_conn = VERIFY_RESULT(PgMiniTestBase::Connect());
-  return admin_conn.ExecuteFormat("CREATE DATABASE $0 TEMPLATE $1", kCloneDb, kSourceDb);
 }
 
 std::string TestKVFormatter::Format(

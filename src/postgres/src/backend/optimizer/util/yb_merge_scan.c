@@ -488,8 +488,8 @@ ybIsEqualityOnIndexCol(IndexOptInfo *index, int indexcol, Expr *clause)
  * The first equality index clause on index column indexcol, or NULL if there
  * is none.
  */
-static Expr *
-ybEqualityIndexClause(IndexOptInfo *index, List *indexclauses, int indexcol)
+Expr *
+yb_equality_index_clause(IndexOptInfo *index, List *indexclauses, int indexcol)
 {
 	ListCell   *lc;
 
@@ -522,8 +522,8 @@ static bool
 ybIsSingleValueStreamCol(IndexOptInfo *index, List *indexclauses,
 						 int indexcol, Expr **clause)
 {
-	Expr	   *eq_clause = ybEqualityIndexClause(index, indexclauses,
-												  indexcol);
+	Expr	   *eq_clause = yb_equality_index_clause(index, indexclauses,
+													 indexcol);
 
 	if (clause)
 		*clause = eq_clause;
@@ -683,8 +683,8 @@ yb_finalize_merge_scan_info(IndexOptInfo *index, Relids relids,
 	 * Find the merge sort columns and the gap columns.  (Parts copied from
 	 * prepare_sort_from_pathkeys.)
 	 *
-	 * No check here keeps two pathkeys from resolving to the same index column
-	 * (see #38181), so count one merge sort column for each pathkey, as
+	 * No check here keeps two pathkeys from resolving to the same index
+	 * column, so count one merge sort column for each pathkey, as
 	 * prepare_sort_from_pathkeys does.  The gap columns are distinct, since
 	 * each pathkey looks for them only after the previous merge sort column,
 	 * and they are key columns, since each comes before a merge sort column,
@@ -711,15 +711,26 @@ yb_finalize_merge_scan_info(IndexOptInfo *index, Relids relids,
 		int			gap_indexcol;
 
 		/*
-		 * Take the first tlist item found in the EC, skipping the SAOP columns
-		 * in stream_cols.  A SAOP column can belong to a sort EquivalenceClass
-		 * when a clause equates it to a sort column.
-		 * TODO(#38181): the match ignores collation, so it can take an earlier
-		 * index column that holds the same column in another collation.
+		 * Take the first tlist item found in the EC, skipping:
+		 * - the SAOP columns in stream_cols, since such a column can belong to
+		 *   a sort EquivalenceClass when a clause equates it to a sort column
+		 * - the columns whose opfamily or collation is not the pathkey's
+		 * TODO(#36000): take the key column build_index_pathkeys made the
+		 * pathkey from.
+		 * TODO(#40087): also skip the columns that the pathkeys walk skipped
+		 * as repeats of a SAOP stream key column.
 		 */
 		foreach(j, index->indextlist)
 		{
-			if (bms_is_member(foreach_current_index(j), saop_idxs))
+			int			indexcol = foreach_current_index(j);
+
+			/* Only key columns can be merge sort columns. */
+			if (indexcol >= index->nkeycolumns)
+				break;
+
+			if (bms_is_member(indexcol, saop_idxs) ||
+				index->sortopfamily[indexcol] != pathkey->pk_opfamily ||
+				index->indexcollations[indexcol] != ec->ec_collation)
 				continue;
 			tle = (TargetEntry *) lfirst(j);
 			em = find_ec_member_matching_expr(ec, tle->expr, relids);
@@ -737,9 +748,8 @@ yb_finalize_merge_scan_info(IndexOptInfo *index, Relids relids,
 			return NULL;
 
 		/*
-		 * build_index_pathkeys makes pathkeys only from key columns, so this
-		 * column and the gap columns before it are key columns, as the merge
-		 * sort arrays assume.
+		 * The loop above stops at the first non-key column, so this column and
+		 * the gap columns before it are key columns.
 		 */
 		Assert(tle->resno <= index->nkeycolumns);
 

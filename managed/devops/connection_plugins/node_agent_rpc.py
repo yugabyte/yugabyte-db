@@ -53,6 +53,8 @@ DOCUMENTATION = """
           - Auth token to authenticate the RPC requests.
         vars:
           - name: node_agent_auth_token
+        env:
+          - name: node_agent_auth_token
         required: True
 """
 

@@ -53,6 +53,7 @@
 #include "yb/tablet/preparer.h"
 #include "yb/tablet/tablet_bootstrap_state_flusher.h"
 #include "yb/tablet/tablet_bootstrap_state_manager.h"
+#include "yb/tablet/tablet_context.h"
 #include "yb/tablet/tablet_fwd.h"
 #include "yb/tablet/tablet_options.h"
 #include "yb/tablet/transaction_coordinator.h"
@@ -141,6 +142,8 @@ YB_DEFINE_ENUM(
     (kAvailable)
     (kDestroyed));
 
+YB_STRONGLY_TYPED_BOOL(LockFreeRead);
+
 // A peer is a tablet consensus configuration, which coordinates writes to tablets.
 // Each time Write() is called this class appends a new entry to a replicated
 // state machine through a consensus algorithm, which makes sure that other
@@ -148,6 +151,7 @@ YB_DEFINE_ENUM(
 // class also splits the work and coordinates multi-threaded execution.
 class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
                    public consensus::ConsensusContext,
+                   public TabletContext,
                    public TransactionParticipantContext,
                    public TransactionCoordinatorContext,
                    public WriteQueryContext {
@@ -255,6 +259,7 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
   Result<HybridTime> WaitForSafeTime(HybridTime safe_time, CoarseTimePoint deadline) override;
 
   Status GetLastReplicatedData(RemoveIntentsData* data) override;
+  Status GetLastReplicatedDataLockFree(RemoveIntentsData* data) override;
 
   void GetTabletStatusPB(TabletStatusPB* status_pb_out);
 
@@ -273,6 +278,10 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
   bool ShouldApplyWrite() override;
 
   bool AreWritesStopped() override;
+
+  consensus::PostponedApplyPtr PostponeApply(
+      const consensus::LWReplicateMsg& replicate_msg,
+      consensus::PostponedApplyPtr postponed) override;
 
   // Returns valid shared pointer to the consensus. Returns a not OK status if the consensus is not
   // in a valid state or a peer is not running (shutting down or shut down).
@@ -638,9 +647,14 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
   MonoTime cdc_min_replicated_index_refresh_time_ = MonoTime::Min();
 
  private:
+  Status DoGetLastReplicatedData(RemoveIntentsData* data, LockFreeRead lock_free_read);
+
   Result<HybridTime> ReportReadRestart() override;
 
   Result<FixedHybridTimeLease> HybridTimeLease(HybridTime min_allowed, CoarseTimePoint deadline);
+
+  log::WalEntryState WalState(const OpId& op_id) override;
+
   Result<HybridTime> PreparePeerRequest() override;
   Status MajorityReplicated(const OpId& committed_op_id) override;
   void BecomeReplica() override;

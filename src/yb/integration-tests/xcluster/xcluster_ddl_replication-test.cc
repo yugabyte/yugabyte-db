@@ -11,6 +11,9 @@
 // under the License.
 //
 
+#include <fstream>
+
+#include "yb/cdc/cdc_service.h"
 #include "yb/cdc/xcluster_types.h"
 
 #include "yb/client/schema.h"
@@ -24,27 +27,35 @@
 #include "yb/docdb/doc_vector_index.h"
 
 #include "yb/integration-tests/mini_cluster.h"
+#include "yb/integration-tests/path_handlers_util.h"
 #include "yb/integration-tests/xcluster/xcluster_ddl_replication_test_base.h"
 #include "yb/integration-tests/xcluster/xcluster_test_base.h"
 #include "yb/integration-tests/xcluster/xcluster_test_utils.h"
 
+#include "yb/master/catalog_entity_info.h"
 #include "yb/master/catalog_manager.h"
 #include "yb/master/master_ddl.pb.h"
+#include "yb/master/master_replication.pb.h"
 #include "yb/master/master_replication.proxy.h"
 #include "yb/master/mini_master.h"
 #include "yb/master/xcluster/xcluster_manager.h"
+#include "yb/master/xcluster/xcluster_source_manager.h"
 #include "yb/master/xcluster/xcluster_status.h"
 
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_bootstrap_if.h"
+#include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_peer.h"
 
 #include "yb/tserver/mini_tablet_server.h"
 #include "yb/tserver/tablet_server.h"
+#include "yb/tserver/ts_tablet_manager.h"
 #include "yb/tserver/tserver_xcluster_context_if.h"
 #include "yb/tserver/xcluster_consumer_if.h"
 #include "yb/tserver/xcluster_poller.h"
 #include "yb/tserver/xcluster_poller_stats.h"
+
+#include "yb/gutil/casts.h"
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/countdown_latch.h"
@@ -58,12 +69,16 @@
 
 #include "yb/yql/pgwrapper/libpq_utils.h"
 
+DECLARE_int32(cdc_parent_tablet_deletion_task_retry_secs);
 DECLARE_int32(cdc_state_checkpoint_update_interval_ms);
+DECLARE_uint32(cdc_wal_retention_time_secs);
 DECLARE_bool(enable_load_balancing);
 DECLARE_bool(enable_pg_cron);
+DECLARE_bool(enable_tablet_split_of_xcluster_replicated_tables);
 DECLARE_uint64(master_ysql_operation_lease_ttl_ms);
 DECLARE_uint32(replication_failure_delay_exponent);
 DECLARE_int32(timestamp_history_retention_interval_sec);
+DECLARE_int32(update_min_cdc_indices_interval_secs);
 DECLARE_int32(xcluster_cleanup_tables_frequency_secs);
 DECLARE_bool(xcluster_kill_ddl_queue_pg_connection_on_pause);
 DECLARE_int32(xcluster_automatic_target_create_table_ddl_rpc_timeout_sec);
@@ -73,8 +88,10 @@ DECLARE_int64(xcluster_ddl_queue_advisory_lock_key);
 DECLARE_uint32(xcluster_consistent_wal_safe_time_frequency_ms);
 DECLARE_uint32(xcluster_max_old_schema_versions);
 DECLARE_uint32(xcluster_poller_task_delay_considered_stuck_secs);
+DECLARE_bool(xcluster_enable_index_backfill_replication);
 DECLARE_bool(xcluster_target_manual_override);
 DECLARE_string(ysql_cron_database_name);
+DECLARE_int32(ysql_ddl_post_processing_failed_verification_retry_secs);
 DECLARE_bool(ysql_enable_packed_row);
 DECLARE_uint32(ysql_oid_cache_prefetch_size);
 DECLARE_bool(enable_object_locking_for_table_locks);
@@ -87,6 +104,7 @@ DECLARE_uint32(wait_for_ysql_backends_catalog_version_client_master_rpc_timeout_
 DECLARE_uint64(master_ysql_operation_lease_ttl_ms);
 DECLARE_bool(ysql_yb_enable_update_reltuples_after_create_index);
 DECLARE_int32(ysql_yb_major_version_upgrade_compatibility);
+DECLARE_string(ysql_yb_test_block_index_phase);
 
 DECLARE_int32(TEST_delay_at_start_of_schedule_post_tablet_create_tasks_ms);
 DECLARE_bool(TEST_fail_vector_index_backfill);
@@ -97,15 +115,20 @@ DECLARE_bool(TEST_pause_vector_reverse_mapping_repair);
 DECLARE_string(TEST_skip_async_insert_packed_schema_for_tablet_id);
 DECLARE_bool(TEST_skip_oid_advance_on_restore);
 DECLARE_int32(TEST_sleep_before_vector_index_backfill_seconds);
+DECLARE_int32(TEST_slowdown_backfill_by_ms);
 DECLARE_bool(TEST_xcluster_ddl_queue_handler_cache_connection);
 DECLARE_bool(TEST_xcluster_ddl_queue_handler_fail_at_end);
 DECLARE_bool(TEST_xcluster_ddl_queue_handler_fail_at_start);
 DECLARE_bool(TEST_xcluster_ddl_queue_handler_fail_before_incremental_safe_time_bump);
 DECLARE_bool(TEST_xcluster_ddl_queue_handler_fail_ddl);
+DECLARE_string(TEST_xcluster_ddl_queue_handler_fail_ddl_matching);
+DECLARE_bool(TEST_xcluster_fail_table_stream_checkpoint);
 DECLARE_bool(TEST_xcluster_increment_logical_commit_time);
+DECLARE_bool(TEST_xcluster_pause_wal_anchor_deletion);
 DECLARE_int32(TEST_xcluster_producer_modify_sent_apply_safe_time_ms);
 DECLARE_int32(TEST_xcluster_simulated_lag_ms);
 DECLARE_string(TEST_xcluster_simulated_lag_tablet_filter);
+DECLARE_bool(TEST_xcluster_wal_anchor_deletion_skip_marker_clear);
 DECLARE_bool(TEST_vector_index_exact);
 DECLARE_bool(TEST_block_apply_intent);
 DECLARE_uint64(vector_index_initial_chunk_size);
@@ -845,6 +868,39 @@ TEST_F(XClusterDDLReplicationTest, CreateIndexWithPartitions) {
   // Allow extra time for the DDLs to replicate now.
   propagation_timeout_ += MonoDelta::FromSeconds(60 * kTimeMultiplier);
   ASSERT_OK(WaitForSafeTimeToAdvanceToNow({namespace_name}));
+}
+
+// Tests that the target gets every index entry when a new index splits before the target replays
+// its CREATE INDEX.
+TEST_F(XClusterDDLReplicationTest, SplitIndexBeforeTargetCreatesIt) {
+  ASSERT_OK(SetUpClustersAndReplication());
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tablet_split_of_xcluster_replicated_tables) = true;
+
+  ASSERT_OK(producer_conn_->Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(producer_conn_->Execute("INSERT INTO t SELECT i, i FROM generate_series(1, 500) i"));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_at_start) = true;
+  ASSERT_OK(producer_conn_->Execute("CREATE INDEX t_v_idx ON t (v ASC)"));
+  const auto index_name = ASSERT_RESULT(
+      GetYsqlTable(&producer_cluster_, namespace_name, /*schema_name=*/"", "t_v_idx"));
+  std::shared_ptr<client::YBTable> index_table;
+  ASSERT_OK(producer_client()->OpenTable(index_name, &index_table));
+  // These index entries are only in the split parent's WAL, so they only reach the target if it
+  // starts from the parent.
+  ASSERT_OK(producer_conn_->Execute("INSERT INTO t SELECT i, i FROM generate_series(501, 1000) i"));
+  ASSERT_OK(SplitTabletsOnce(producer_cluster_, index_table->id()));
+  ASSERT_OK(
+      producer_conn_->Execute("INSERT INTO t SELECT i, i FROM generate_series(1001, 1500) i"));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_at_start) = false;
+  propagation_timeout_ += MonoDelta::FromSeconds(60 * kTimeMultiplier);
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+
+  ASSERT_OK(consumer_conn_->Execute("SET enable_seqscan = off"));
+  const auto query = "SELECT count(*) FROM t WHERE v > 0";
+  ASSERT_TRUE(ASSERT_RESULT(consumer_conn_->HasIndexScan(query)));
+  ASSERT_EQ(ASSERT_RESULT(consumer_conn_->FetchRow<int64_t>(query)), 1500);
 }
 
 TEST_F(XClusterDDLReplicationTest, MultistatementQuery) {
@@ -5679,6 +5735,505 @@ TEST_F(XClusterDDLReplicationTest, CreatePartitionSkipsDefaultPartitionScanOnTar
       "would be violated by some row");
 }
 
+class XClusterWalAnchorStreamTest : public XClusterDDLReplicationTest {
+ public:
+  void SetUp() override {
+    // The source tservers refresh cdc_min_replicated_index on a timer, lower it so the WAL pin
+    // check below observe fresh values quickly.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_update_min_cdc_indices_interval_secs) = 1;
+    XClusterDDLReplicationTest::SetUp();
+  }
+
+  Result<TableId> GetSourceTableId(const std::string& table_name) {
+    auto table = VERIFY_RESULT(GetProducerTable(VERIFY_RESULT(
+        GetYsqlTable(&producer_cluster_, namespace_name, /*schema_name=*/"", table_name))));
+    return table->id();
+  }
+
+  Result<TableId> GetTargetTableId(const std::string& table_name) {
+    auto table = VERIFY_RESULT(GetConsumerTable(VERIFY_RESULT(
+        GetYsqlTable(&consumer_cluster_, namespace_name, /*schema_name=*/"", table_name))));
+    return table->id();
+  }
+
+  Result<master::XClusterManager*> SourceXClusterManager() {
+    auto* leader = VERIFY_RESULT(producer_cluster_.mini_cluster_->GetLeaderMiniMaster());
+    return leader->catalog_manager_impl().GetXClusterManagerImpl();
+  }
+
+  // The WAL anchor stream id for source_table_id, or empty string if the table has no anchor.
+  Result<std::string> GetWalAnchorStreamId(const TableId& source_table_id) {
+    return VERIFY_RESULT(SourceXClusterManager())->TEST_GetWalAnchorStreamId(source_table_id);
+  }
+
+  Result<bool> HasWalAnchorStream(const TableId& source_table_id) {
+    return !VERIFY_RESULT(GetWalAnchorStreamId(source_table_id)).empty();
+  }
+
+  Status WaitForWalAnchorDeletion(const TableId& source_table_id) {
+    return LoggedWaitFor(
+        [this, source_table_id]() -> Result<bool> {
+          return !VERIFY_RESULT(HasWalAnchorStream(source_table_id));
+        },
+        kTimeout, Format("WAL anchor stream for $0 to be deleted", source_table_id));
+  }
+
+  Status WaitForNoSourceStreams(const TableId& source_table_id) {
+    return LoggedWaitFor(
+        [this, source_table_id]() -> Result<bool> {
+          return VERIFY_RESULT(SourceStreamIdsForTable(source_table_id)).empty();
+        },
+        kTimeout, Format("all source streams for $0 to be deleted", source_table_id));
+  }
+
+  // Returns nullopt while the tserver's checkpoint map is stale.
+  Result<std::optional<int64_t>> SourceXClusterMinRequiredIndex(const TableId& source_table_id) {
+    SCHECK_EQ(
+        producer_cluster_.mini_cluster_->num_tablet_servers(), 1, IllegalState,
+        "Expected a single source tserver");
+    auto* tserver = producer_cluster_.mini_cluster_->mini_tablet_server(0)->server();
+    auto* cdc_service = down_cast<cdc::CDCServiceImpl*>(tserver->GetCDCService().get());
+
+    int64_t min_index = std::numeric_limits<int64_t>::max();
+    for (const auto& peer : tserver->tablet_manager()->GetTabletPeers()) {
+      auto metadata = peer->tablet_metadata();
+      if (!metadata || metadata->table_id() != source_table_id) {
+        continue;
+      }
+      auto tablet_index = cdc_service->TryGetXClusterMinRequiredIndex(peer->tablet_id());
+      if (!tablet_index) {
+        return std::nullopt;
+      }
+      min_index = std::min(min_index, *tablet_index);
+    }
+    return min_index;
+  }
+
+  Status WaitForWalPinnedAtZero(const TableId& source_table_id) {
+    return LoggedWaitFor(
+        [this, source_table_id]() -> Result<bool> {
+          auto min_index = VERIFY_RESULT(SourceXClusterMinRequiredIndex(source_table_id));
+          return min_index.has_value() && *min_index == 0;
+        },
+        kTimeout, Format("WAL for $0 to be pinned at index 0 by the anchor", source_table_id));
+  }
+
+  Status WaitForWalUnpinned(const TableId& source_table_id) {
+    return LoggedWaitFor(
+        [this, source_table_id]() -> Result<bool> {
+          auto min_index = VERIFY_RESULT(SourceXClusterMinRequiredIndex(source_table_id));
+          return min_index.has_value() && *min_index > 0 &&
+                 *min_index != std::numeric_limits<int64_t>::max();
+        },
+        kTimeout, Format("WAL for $0 to be released after anchor deletion", source_table_id));
+  }
+
+  Result<master::ListCDCStreamsResponsePB> ListSourceStreamsForTable(
+      const TableId& source_table_id) {
+    auto* leader = VERIFY_RESULT(producer_cluster_.mini_cluster_->GetLeaderMiniMaster());
+    master::ListCDCStreamsRequestPB req;
+    master::ListCDCStreamsResponsePB resp;
+    req.set_table_id(source_table_id);
+    RETURN_NOT_OK(leader->catalog_manager_impl().ListCDCStreams(&req, &resp));
+    SCHECK(!resp.has_error(), IllegalState, "ListCDCStreams failed");
+    return resp;
+  }
+
+  Result<std::set<std::string>> SourceStreamIdsForTable(const TableId& source_table_id) {
+    const auto resp = VERIFY_RESULT(ListSourceStreamsForTable(source_table_id));
+
+    std::set<std::string> stream_ids;
+    for (const auto& stream : resp.streams()) {
+      stream_ids.insert(stream.stream_id());
+    }
+    return stream_ids;
+  }
+
+  Result<std::set<std::string>> SourceWalAnchorStreamIdsForTable(const TableId& source_table_id) {
+    const auto resp = VERIFY_RESULT(ListSourceStreamsForTable(source_table_id));
+
+    std::set<std::string> stream_ids;
+    for (const auto& stream : resp.streams()) {
+      if (stream.xcluster_is_wal_anchor()) {
+        stream_ids.insert(stream.stream_id());
+      }
+    }
+    return stream_ids;
+  }
+
+  Result<size_t> CountAllSourceXClusterStreams() {
+    auto* leader = VERIFY_RESULT(producer_cluster_.mini_cluster_->GetLeaderMiniMaster());
+    master::ListCDCStreamsRequestPB req;
+    master::ListCDCStreamsResponsePB resp;
+    RETURN_NOT_OK(leader->catalog_manager_impl().ListCDCStreams(&req, &resp));
+    SCHECK(!resp.has_error(), IllegalState, "ListCDCStreams failed");
+    return static_cast<size_t>(resp.streams_size());
+  }
+
+  Result<bool> TargetHasPendingDeletionMarker(const TableId& target_table_id) {
+    auto* leader = VERIFY_RESULT(consumer_cluster_.mini_cluster_->GetLeaderMiniMaster());
+    auto table_info = leader->catalog_manager_impl().GetTableInfo(target_table_id);
+    SCHECK(table_info != nullptr, NotFound, "Target table info not found");
+    return table_info->LockForRead()
+        ->pb.has_xcluster_pending_wal_anchor_deletion_source_table_id();
+  }
+
+  Status WaitForTargetDeletionMarkerCleared(const TableId& target_table_id) {
+    return LoggedWaitFor(
+        [this, target_table_id]() -> Result<bool> {
+          return !VERIFY_RESULT(TargetHasPendingDeletionMarker(target_table_id));
+        },
+        kTimeout, "target WAL anchor stream deletion marker to be cleared");
+  }
+
+  // Simulate a target retry after a DDL/transaction rollback. Ensure that the anchor stream is
+  // created, pinned at 0, and deleted after the target rolls back the DDL.
+  void RunBaseCase(
+      const std::function<Status()>& run_ddl, const std::string& table_name,
+      const std::vector<TableName>& verify_tables) {
+    // Keep the anchor around after commit so we can inspect later.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_pause_wal_anchor_deletion) = true;
+    // Fail the CREATE TABLE on the target after it has been added to replication.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_ddl) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_xcluster_ddl_queue_max_retries_per_ddl) = 1000;
+
+    ASSERT_OK(run_ddl());
+
+    const auto source_table_id = ASSERT_RESULT(GetSourceTableId(table_name));
+    ASSERT_OK(LoggedWaitFor(
+        [this, source_table_id]() { return HasWalAnchorStream(source_table_id); }, kTimeout,
+        "WAL anchor stream to be created"));
+    const auto anchor_id_before = ASSERT_RESULT(GetWalAnchorStreamId(source_table_id));
+
+    // Verify the target failed the DDL and rolled it back.
+    ASSERT_OK(StringWaiterLogSink("Failed DDL operation as requested").WaitFor(kTimeout));
+
+    // Allow the retry to succeed and the data replays from the anchored WAL.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_ddl) = false;
+    ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+    ASSERT_OK(VerifyWrittenRecords(verify_tables));
+
+    const auto target_table_id = ASSERT_RESULT(GetTargetTableId(table_name));
+
+    // WAL_ANCHOR deletion is paused, so post-commit the anchor is still present, and same id.
+    ASSERT_EQ(anchor_id_before, ASSERT_RESULT(GetWalAnchorStreamId(source_table_id)));
+    ASSERT_EQ(ASSERT_RESULT(SourceStreamIdsForTable(source_table_id)).size(), 2);
+    ASSERT_EQ(
+        ASSERT_RESULT(SourceWalAnchorStreamIdsForTable(source_table_id)),
+        std::set<std::string>{anchor_id_before});
+    // Target still have the durable pending deletion marker.
+    ASSERT_TRUE(ASSERT_RESULT(TargetHasPendingDeletionMarker(target_table_id)));
+    // The anchor pins the WAL, the min required index for the table is held at 0.
+    ASSERT_OK(WaitForWalPinnedAtZero(source_table_id));
+
+    // Resume deletion, the anchor is cleaned up and the marker cleared, leaving just the regular
+    // stream.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_pause_wal_anchor_deletion) = false;
+    ASSERT_OK(WaitForWalAnchorDeletion(source_table_id));
+    ASSERT_OK(WaitForTargetDeletionMarkerCleared(target_table_id));
+    ASSERT_EQ(ASSERT_RESULT(SourceStreamIdsForTable(source_table_id)).size(), 1);
+    ASSERT_TRUE(ASSERT_RESULT(SourceWalAnchorStreamIdsForTable(source_table_id)).empty());
+    // With the anchor gone, the WAL is no longer pinned at 0.
+    ASSERT_OK(WaitForWalUnpinned(source_table_id));
+  }
+};
+
+TEST_F(XClusterWalAnchorStreamTest, BasicRollbackThenRetrySucceeds) {
+  ASSERT_OK(SetUpClustersAndReplication());
+
+  const auto kTableName = "anchor_basic";
+  RunBaseCase(
+      [&]() -> Status {
+        RETURN_NOT_OK(producer_conn_->ExecuteFormat(
+            "CREATE TABLE $0 (key int PRIMARY KEY, v int UNIQUE)", kTableName));
+        return producer_conn_->ExecuteFormat(
+            "INSERT INTO $0 SELECT i, i * 2 FROM generate_series(1, 100) as i", kTableName);
+      },
+      /*table_name=*/kTableName, /*verify_tables=*/{kTableName});
+}
+
+TEST_F(XClusterWalAnchorStreamTest, CreateIndexBackfillRollbackThenRetrySucceeds) {
+  ASSERT_OK(SetUpClustersAndReplication());
+
+  const auto kBaseTable = "anchor_idx_base";
+  const auto kIndexName = "anchor_idx";
+  ASSERT_OK(producer_conn_->ExecuteFormat(
+      "CREATE TABLE $0 (key int PRIMARY KEY, v int)", kBaseTable));
+  ASSERT_OK(producer_conn_->ExecuteFormat(
+      "INSERT INTO $0 SELECT i, i * 2 FROM generate_series(1, 100) as i", kBaseTable));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+
+  RunBaseCase(
+      [&]() -> Status {
+        return producer_conn_->ExecuteFormat("CREATE INDEX $0 ON $1(v ASC)",
+                                             kIndexName, kBaseTable);
+      },
+      /*table_name=*/kIndexName, /*verify_tables=*/{kBaseTable});
+}
+
+TEST_F(XClusterWalAnchorStreamTest, TableRewriteRollbackThenRetrySucceeds) {
+  ASSERT_OK(SetUpClustersAndReplication());
+
+  const auto kBaseTable = "anchor_rewrite_base";
+  ASSERT_OK(producer_conn_->ExecuteFormat("CREATE TABLE $0 (key int, v int)", kBaseTable));
+  ASSERT_OK(producer_conn_->ExecuteFormat(
+      "INSERT INTO $0 SELECT i, i * 2 FROM generate_series(1, 100) as i", kBaseTable));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+
+  // ADD PRIMARY KEY rewrites the table, creating a new table id with a new anchor under the same
+  // name, table_name resolves to that new id after the DDL runs.
+  RunBaseCase(
+      [&]() -> Status {
+        return producer_conn_->ExecuteFormat(
+            "ALTER TABLE $0 ADD PRIMARY KEY (key ASC)", kBaseTable);
+      },
+      /*table_name=*/kBaseTable, /*verify_tables=*/{kBaseTable});
+}
+
+// Tests that the target gets every row when the table splits while the target keeps rolling back
+// its CREATE TABLE.
+TEST_F(XClusterWalAnchorStreamTest, SplitBeforeRollbackRetrySucceeds) {
+  ASSERT_OK(SetUpClustersAndReplication());
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tablet_split_of_xcluster_replicated_tables) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_ddl) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_xcluster_ddl_queue_max_retries_per_ddl) = 1000;
+
+  const auto kTableName = "anchor_split";
+  ASSERT_OK(producer_conn_->ExecuteFormat(
+      "CREATE TABLE $0 (key int PRIMARY KEY, v int) SPLIT INTO 1 TABLETS", kTableName));
+  ASSERT_OK(producer_conn_->ExecuteFormat(
+      "INSERT INTO $0 SELECT i, i * 2 FROM generate_series(1, 100) as i", kTableName));
+  ASSERT_OK(StringWaiterLogSink("Failed DDL operation as requested").WaitFor(kTimeout));
+
+  const auto source_table_id = ASSERT_RESULT(GetSourceTableId(kTableName));
+  ASSERT_OK(SplitTabletsOnce(producer_cluster_, source_table_id));
+  ASSERT_OK(producer_conn_->ExecuteFormat(
+      "INSERT INTO $0 SELECT i, i * 2 FROM generate_series(101, 200) as i", kTableName));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_ddl) = false;
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(VerifyWrittenRecords(std::vector<TableName>{kTableName}));
+}
+
+// The stream created for a reconnecting table is not usable until its checkpoint lands. Until then
+// the target must keep retrying, without leaking a stream per attempt.
+TEST_F(XClusterWalAnchorStreamTest, ReconnectCheckpointFailureAndRetrySucceeds) {
+  ASSERT_OK(SetUpClustersAndReplication());
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_pause_wal_anchor_deletion) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_ddl) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_xcluster_ddl_queue_max_retries_per_ddl) = 1000;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_fail_table_stream_checkpoint) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_ddl_post_processing_failed_verification_retry_secs) = 1;
+
+  const auto kTableName = "anchor_reprovision_retry";
+  ASSERT_OK(
+      producer_conn_->ExecuteFormat("CREATE TABLE $0 (key int PRIMARY KEY, v int)", kTableName));
+  ASSERT_OK(producer_conn_->ExecuteFormat(
+      "INSERT INTO $0 SELECT i, i * 2 FROM generate_series(1, 50) as i", kTableName));
+
+  const auto source_table_id = ASSERT_RESULT(GetSourceTableId(kTableName));
+  ASSERT_OK(LoggedWaitFor(
+      [this, source_table_id]() { return HasWalAnchorStream(source_table_id); }, kTimeout,
+      "WAL anchor stream to be created"));
+  const auto anchor_id = ASSERT_RESULT(GetWalAnchorStreamId(source_table_id));
+
+  ASSERT_OK(
+      StringWaiterLogSink("Failing table stream checkpoint for testing").WaitFor(kTimeout));
+
+  // The new table stream exists but is still is_checkpointing, so it is not usable.
+  // it must stay stuck until the source finishes the checkpoint.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_ddl) = false;
+
+  // Wait for the old table stream's async DELETING cleanup so the count is stable at 2.
+  ASSERT_OK(LoggedWaitFor(
+      [this, source_table_id]() -> Result<bool> {
+        return VERIFY_RESULT(SourceStreamIdsForTable(source_table_id)).size() == 2;
+      },
+      kTimeout, Format("source streams for $0 to settle at 2", source_table_id)));
+  ASSERT_EQ(anchor_id, ASSERT_RESULT(GetWalAnchorStreamId(source_table_id)));
+  ASSERT_OK(WaitForWalPinnedAtZero(source_table_id));
+
+  // Target DDL retries are running, but the source refuses to hand out the is_checkpointing stream,
+  // so the CREATE just keeps retrying.
+  ASSERT_NOK_STR_CONTAINS(
+      consumer_conn_->FetchAllAsString(Format("SELECT * FROM $0", kTableName)), "does not exist");
+  ASSERT_EQ(ASSERT_RESULT(SourceStreamIdsForTable(source_table_id)).size(), 2);
+
+  // Once the checkpoint can succeed, the next connect attempt gets the stream and the DDL goes
+  // through replaying the WAL the anchor held.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_fail_table_stream_checkpoint) = false;
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(VerifyWrittenRecords(std::vector<TableName>{kTableName}));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_pause_wal_anchor_deletion) = false;
+  ASSERT_OK(WaitForWalAnchorDeletion(source_table_id));
+  ASSERT_EQ(ASSERT_RESULT(SourceStreamIdsForTable(source_table_id)).size(), 1);
+}
+
+// The deletion task must be durable across a target master leader crash at either point of the
+// two step deletion: before the anchor is deleted, and after the delete RPC but before the marker
+// clear was durable.
+TEST_F(XClusterWalAnchorStreamTest, GcTaskSurvivesTargetMasterRestart) {
+  ASSERT_OK(SetUpClustersAndReplication());
+
+  // Pause deletion so the anchor + durable marker persist up to the first restart.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_pause_wal_anchor_deletion) = true;
+
+  const auto kTableName = "anchor_crash_before_gc";
+  ASSERT_OK(producer_conn_->ExecuteFormat("CREATE TABLE $0 (key int PRIMARY KEY)", kTableName));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+
+  const auto source_table_id = ASSERT_RESULT(GetSourceTableId(kTableName));
+  const auto target_table_id = ASSERT_RESULT(GetTargetTableId(kTableName));
+  ASSERT_TRUE(ASSERT_RESULT(HasWalAnchorStream(source_table_id)));
+  ASSERT_TRUE(ASSERT_RESULT(TargetHasPendingDeletionMarker(target_table_id)));
+
+  // Crash between the DDL commit and the deletion. The marker is durable, so after recovery the
+  // leader still sees it and the source still holds the anchor.
+  ASSERT_OK(ASSERT_RESULT(consumer_cluster()->GetLeaderMiniMaster())->Restart());
+  ASSERT_TRUE(ASSERT_RESULT(TargetHasPendingDeletionMarker(target_table_id)));
+  ASSERT_TRUE(ASSERT_RESULT(HasWalAnchorStream(source_table_id)));
+
+  // Let the recovered leader send the delete RPC, but stop it short of clearing the marker.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_wal_anchor_deletion_skip_marker_clear) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_pause_wal_anchor_deletion) = false;
+  ASSERT_OK(WaitForWalAnchorDeletion(source_table_id));
+  ASSERT_TRUE(ASSERT_RESULT(TargetHasPendingDeletionMarker(target_table_id)));
+
+  // Crash again, now after the RPC but before the marker clear was durable.
+  ASSERT_OK(ASSERT_RESULT(consumer_cluster()->GetLeaderMiniMaster())->Restart());
+  ASSERT_TRUE(ASSERT_RESULT(TargetHasPendingDeletionMarker(target_table_id)));
+
+  // The task will resend the delete (an idempotent no-op since the anchor is already gone) and
+  // then clear the marker.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_wal_anchor_deletion_skip_marker_clear) = false;
+  ASSERT_OK(WaitForTargetDeletionMarkerCleared(target_table_id));
+  ASSERT_FALSE(ASSERT_RESULT(HasWalAnchorStream(source_table_id)));
+}
+
+// Deleting the whole replication group while an anchor is still live tears down both the
+// main and the anchor stream.
+TEST_F(XClusterWalAnchorStreamTest, DeleteReplicationGroupTearsDownAnchor) {
+  ASSERT_OK(SetUpClustersAndReplication());
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_pause_wal_anchor_deletion) = true;
+
+  const auto kTableName = "anchor_drop_group";
+  ASSERT_OK(producer_conn_->ExecuteFormat("CREATE TABLE $0 (key int PRIMARY KEY)", kTableName));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+
+  const auto source_table_id = ASSERT_RESULT(GetSourceTableId(kTableName));
+  ASSERT_EQ(ASSERT_RESULT(SourceStreamIdsForTable(source_table_id)).size(), 2);
+
+  ASSERT_OK(DeleteOutboundReplicationGroup());
+
+  ASSERT_OK(WaitForNoSourceStreams(source_table_id));
+}
+
+class XClusterWalAnchorStreamTxnBlockTest : public XClusterWalAnchorStreamTest {
+ public:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_ddl_transaction_block_enabled) = true;
+    // Sweep the hidden tables of dropped tables often, so that their anchors get dropped promptly
+    // once cdc_wal_retention_time_secs elapses.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_parent_tablet_deletion_task_retry_secs) = 1;
+    XClusterWalAnchorStreamTest::SetUp();
+  }
+};
+
+// Make sure Create and Drop in one transaction works, including when the target rolls the DDL
+// back. By the time the target connects the table again the source has already dropped it, so
+// creating a stream on a hidden table has to work.
+TEST_F(XClusterWalAnchorStreamTxnBlockTest, CreateAndDropSameTableInTxnLeavesNoStreams) {
+  ASSERT_OK(SetUpClustersAndReplication());
+
+  const auto baseline_streams = ASSERT_RESULT(CountAllSourceXClusterStreams());
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_ddl) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_xcluster_ddl_queue_max_retries_per_ddl) = 1000;
+
+  const auto kTableName = "anchor_create_drop_txn";
+  ASSERT_OK(producer_conn_->Execute("BEGIN"));
+  ASSERT_OK(producer_conn_->ExecuteFormat("CREATE TABLE $0 (key int PRIMARY KEY)", kTableName));
+  ASSERT_OK(producer_conn_->ExecuteFormat("DROP TABLE $0", kTableName));
+  ASSERT_OK(producer_conn_->Execute("COMMIT"));
+
+  ASSERT_OK(StringWaiterLogSink("Failed DDL operation as requested").WaitFor(kTimeout));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_ddl) = false;
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+
+  // The target never asks the source to delete the anchor of a dropped table, since it cannot tell
+  // a committed drop from rollback. The source drops it once the hidden table
+  // has outlived cdc_wal_retention_time_secs.
+  // TODO(#33446): Distinguish commit vs rollback for CREATE+DROP in one txn so we can delete the
+  // WAL anchor immediately instead of waiting for hidden-table expiry.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_wal_retention_time_secs) = 5;
+
+  // No streams should leak.
+  ASSERT_OK(LoggedWaitFor(
+      [&]() -> Result<bool> {
+        return VERIFY_RESULT(CountAllSourceXClusterStreams()) == baseline_streams;
+      },
+      kTimeout, "source xCluster streams to return to baseline after create+drop in one txn"));
+}
+
+TEST_F(XClusterWalAnchorStreamTxnBlockTest, AnchorsHeldPerTableInTransactionBlock) {
+  ASSERT_OK(SetUpClustersAndReplication());
+
+  // Keep anchors around after commit so we can inspect them.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_pause_wal_anchor_deletion) = true;
+
+  // Fail the second CREATE of the transaction block, so the first table is already created on the
+  // target when the transaction rolls back.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_ddl_matching) =
+      "anchor_txn_b";
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_xcluster_ddl_queue_max_retries_per_ddl) = 1000;
+
+  ASSERT_OK(producer_conn_->Execute(
+      "BEGIN; "
+      "CREATE TABLE anchor_txn_a (key int PRIMARY KEY, v int); "
+      "CREATE TABLE anchor_txn_b (key int PRIMARY KEY, v int); "
+      "COMMIT"));
+  ASSERT_OK(producer_conn_->Execute(
+      "INSERT INTO anchor_txn_a SELECT i, i FROM generate_series(1, 50) as i"));
+  ASSERT_OK(producer_conn_->Execute(
+      "INSERT INTO anchor_txn_b SELECT i, i FROM generate_series(1, 50) as i"));
+
+  ASSERT_OK(StringWaiterLogSink("Failed DDL operation as requested").WaitFor(kTimeout));
+
+  // Allow the retry to roll forward off the anchored WAL.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_ddl_matching) = "";
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+
+  struct AnchoredTable {
+    TableId source_table_id;
+    TableId target_table_id;
+  };
+  std::vector<AnchoredTable> tables;
+  for (const auto& table_name : {"anchor_txn_a", "anchor_txn_b"}) {
+    ASSERT_OK(VerifyWrittenRecords(std::vector<TableName>{table_name}));
+    tables.push_back(
+        {ASSERT_RESULT(GetSourceTableId(table_name)),
+         ASSERT_RESULT(GetTargetTableId(table_name))});
+  }
+
+  // Every table got an anchor, a durable deletion marker, and its WAL pinned at 0.
+  for (const auto& [source_table_id, target_table_id] : tables) {
+    ASSERT_TRUE(ASSERT_RESULT(HasWalAnchorStream(source_table_id)));
+    ASSERT_TRUE(ASSERT_RESULT(TargetHasPendingDeletionMarker(target_table_id)));
+    ASSERT_OK(WaitForWalPinnedAtZero(source_table_id));
+  }
+
+  // Resume deletion, every anchor is cleaned up, every marker cleared, and no WAL stays pinned.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_pause_wal_anchor_deletion) = false;
+  for (const auto& [source_table_id, target_table_id] : tables) {
+    ASSERT_OK(WaitForWalAnchorDeletion(source_table_id));
+    ASSERT_OK(WaitForTargetDeletionMarkerCleared(target_table_id));
+    ASSERT_OK(WaitForWalUnpinned(source_table_id));
+  }
+}
+
 TEST_F(XClusterDDLReplicationTest, VectorIndex) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_vector_index_exact) = true;
   ASSERT_OK(SetUpClusters());
@@ -6843,6 +7398,305 @@ TEST_F(XClusterDDLReplicationTest, VectorIndexFailedTargetBuildIsRetried) {
   ASSERT_TRUE(ASSERT_RESULT(consumer_conn_->FetchRow<bool>(
       "SELECT EXISTS (SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
       "WHERE c.relname = 'vec_test_idx' AND i.indisready AND i.indisvalid)")));
+}
+
+// Tests for replicating index backfill writes from the source instead of rerunning the backfill
+// locally on the target, gated by the xcluster_use_target_applied_filter autoflag
+class XClusterDDLReplicationIndexBackfillTest : public XClusterDDLReplicationTest {
+ protected:
+  static constexpr auto kTableName = "idx_backfill_src";
+  static constexpr auto kIndexName = "idx_backfill_src_idx";
+  static constexpr auto kIndexName2 = "idx_backfill_src_idx2";
+  static constexpr auto kCol = "val";
+  static constexpr int kNumRows = 500;
+
+  Status CreateBaseTable() {
+    RETURN_NOT_OK(producer_conn_->ExecuteFormat(
+        "CREATE TABLE $0(key int PRIMARY KEY, $1 int)", kTableName, kCol));
+    RETURN_NOT_OK(producer_conn_->ExecuteFormat(
+        "INSERT INTO $0 SELECT i, i % 7 FROM generate_series(1, $1) AS i", kTableName, kNumRows));
+    RETURN_NOT_OK(WaitForSafeTimeToAdvanceToNow());
+    return VerifyWrittenRecords(std::vector<TableName>{kTableName});
+  }
+
+  // Verifies the new filter bit set on the index table's stream, both on the source
+  // SysCDCStreamEntryPB and mirrored onto the target's consumer registry cdc::StreamEntryPB.
+  void VerifyFilterTargetAppliedBit(bool expected, const std::string& index_name = kIndexName) {
+    auto producer_table = ASSERT_RESULT(
+        GetYsqlTable(&producer_cluster_, namespace_name, /*schema_name=*/"", index_name));
+    master::ListCDCStreamsResponsePB stream_resp;
+    ASSERT_OK(GetCDCStreamForTable(producer_table.table_id(), &stream_resp));
+    ASSERT_EQ(stream_resp.streams_size(), 1);
+    EXPECT_EQ(stream_resp.streams(0).xcluster_use_target_applied_filter(), expected);
+
+    auto stream_id = ASSERT_RESULT(GetCDCStreamID(producer_table.table_id()));
+    auto producer_map = ASSERT_RESULT(GetClusterConfig(consumer_cluster_))
+                            .consumer_registry().producer_map();
+    ASSERT_TRUE(ContainsKey(producer_map, kReplicationGroupId.ToString()));
+    const auto& stream_map = producer_map.at(kReplicationGroupId.ToString()).stream_map();
+    ASSERT_TRUE(ContainsKey(stream_map, stream_id.ToString()));
+    EXPECT_EQ(stream_map.at(stream_id.ToString()).xcluster_use_target_applied_filter(), expected);
+  }
+
+  std::string IndexCountStmt(const std::string& index_name = kIndexName) const {
+    return Format(
+        "/*+ IndexScan($0) */ SELECT COUNT(*) FROM $1 WHERE $2 >= 0", index_name, kTableName, kCol);
+  }
+
+  void VerifyIndex(const std::string& description, const std::string& index_name = kIndexName) {
+    const auto index_count_stmt = IndexCountStmt(index_name);
+    ASSERT_OK(LoggedWaitFor(
+        [&]() -> Result<bool> { return consumer_conn_->HasIndexScan(index_count_stmt); },
+        kTimeout, description));
+    ASSERT_EQ(ASSERT_RESULT(consumer_conn_->FetchRow<int64_t>(index_count_stmt)), kNumRows);
+    ASSERT_OK(VerifyWrittenRecords(std::vector<TableName>{kTableName}));
+  }
+
+  // Runs an UPDATE inside the source's index backfill window, so the source writes an index
+  // tombstone at a time after the backfill read time. The target must end up with no index entry
+  // for the pre-UPDATE value.
+  void TestConcurrentUpdateDuringBackfill(bool colocated) {
+    auto params = XClusterDDLReplicationTestBase::kDefaultParams;
+    params.is_colocated = colocated;
+    ASSERT_OK(SetUpClustersAndReplication(params));
+    ASSERT_OK(CreateBaseTable());
+
+    // One sleep at the top of BackfillIndexesForYsql, so this is the whole window for the UPDATE.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_slowdown_backfill_by_ms) = 3000 * kTimeMultiplier;
+    StringWaiterLogSink target_deferred_log("Skipping local index backfill for indexed_table");
+    // Logged before the slowdown sleep, so the read time is already chosen when this fires.
+    StringWaiterLogSink backfill_started_log("Begin BackfillIndexesForYsql");
+
+    TestThreadHolder thread_holder;
+    thread_holder.AddThreadFunctor([this]() {
+      auto conn = ASSERT_RESULT(producer_cluster_.ConnectToDB(namespace_name));
+      ASSERT_OK(conn.ExecuteFormat("CREATE INDEX $0 ON $1($2 ASC)", kIndexName, kTableName, kCol));
+    });
+    ASSERT_OK(backfill_started_log.WaitFor(kTimeout));
+    ASSERT_OK(producer_conn_->ExecuteFormat("UPDATE $0 SET $1 = -$1", kTableName, kCol));
+
+    thread_holder.JoinAll();
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_slowdown_backfill_by_ms) = 0;
+    ASSERT_OK(target_deferred_log.WaitFor(kTimeout));
+
+    // Every value is negative now, so an index scan of the positive range must return nothing, and
+    // each cluster's index must agree with its own base table.
+    const auto scan_stmt = Format(
+        "/*+ IndexScan($0) */ SELECT COUNT(*) FROM $1 WHERE $2 > 0", kIndexName, kTableName, kCol);
+    const auto index_check =
+        Format("SELECT COUNT(*) FROM yb_index_check('$0'::regclass)", kIndexName);
+    ASSERT_OK(producer_conn_->Execute("SET enable_seqscan = off"));
+    ASSERT_OK(consumer_conn_->Execute("SET enable_seqscan = off"));
+    ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+    ASSERT_OK(LoggedWaitFor(
+        [&]() -> Result<bool> { return consumer_conn_->HasIndexScan(scan_stmt); }, kTimeout,
+        "Replicated backfill index ready on consumer"));
+    ASSERT_OK(VerifyWrittenRecords(std::vector<TableName>{kTableName}));
+    ASSERT_EQ(ASSERT_RESULT(producer_conn_->FetchRow<int64_t>(scan_stmt)), 0);
+    ASSERT_EQ(ASSERT_RESULT(consumer_conn_->FetchRow<int64_t>(scan_stmt)), 0);
+    ASSERT_EQ(ASSERT_RESULT(producer_conn_->FetchRow<int64_t>(index_check)), 0);
+    ASSERT_EQ(ASSERT_RESULT(consumer_conn_->FetchRow<int64_t>(index_check)), 0);
+  }
+
+  Result<ColocationId> GetSourceColocationId(const std::string& table_name) {
+    auto table = VERIFY_RESULT(GetProducerTable(VERIFY_RESULT(
+        GetYsqlTable(&producer_cluster_, namespace_name, /*schema_name=*/"", table_name))));
+    return table->schema().colocation_id();
+  }
+
+  Result<tablet::TabletPeerPtr> GetConsumerColocatedTabletPeer() {
+    auto peers = ListTableActiveTabletPeers(
+        consumer_cluster(), VERIFY_RESULT(GetColocatedDatabaseParentTableId(&consumer_cluster_)));
+    SCHECK_EQ(peers.size(), 1U, IllegalState, "Expected one colocated tablet peer");
+    return peers[0];
+  }
+
+  // Retention 0 puts the cutoff at the xCluster safe time.
+  Status CompactConsumer() {
+    const auto saved_retention_sec = FLAGS_timestamp_history_retention_interval_sec;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 0;
+    auto status = consumer_cluster()->CompactTablets();
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) =
+        saved_retention_sec;
+    return status;
+  }
+};
+
+// Base case, flag on, and index backfill replicated from source.
+TEST_F(XClusterDDLReplicationIndexBackfillTest, ReplicatedFromSource) {
+  ASSERT_OK(SetUpClustersAndReplication());
+  ASSERT_OK(CreateBaseTable());
+
+  StringWaiterLogSink source_checkpoint_skip_log(
+      "Skipping past-backfill checkpoint of xCluster stream");
+  StringWaiterLogSink target_defer_backfill_log(
+      "Skipping local index backfill for indexed_table");
+
+  ASSERT_OK(producer_conn_->ExecuteFormat(
+      "CREATE INDEX $0 ON $1($2 ASC)", kIndexName, kTableName, kCol));
+
+  // Verify target local backfill is skipped.
+  ASSERT_OK(source_checkpoint_skip_log.WaitFor(kTimeout));
+  ASSERT_OK(target_defer_backfill_log.WaitFor(kTimeout));
+  // Verify both producer and consumer are using the new filter.
+  VerifyFilterTargetAppliedBit(/*expected=*/true);
+
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+
+  VerifyIndex("Replicated backfill index ready on consumer");
+
+  const auto full_scan = Format(
+      "/*+ IndexScan($0) */ SELECT key, $1 FROM $2 WHERE $1 >= 0 ORDER BY $1, key", kIndexName,
+      kCol, kTableName);
+  ASSERT_EQ(
+      ASSERT_RESULT(producer_conn_->FetchAllAsString(full_scan)),
+      ASSERT_RESULT(consumer_conn_->FetchAllAsString(full_scan)));
+  ASSERT_OK(producer_conn_->ExecuteFormat(
+      "INSERT INTO $0 SELECT i, i % 7 FROM generate_series(501, 550) AS i", kTableName));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_EQ(ASSERT_RESULT(consumer_conn_->FetchRow<int64_t>(IndexCountStmt())), 550);
+}
+
+// Flag off, so the target falls back to the legacy behavior of running its own local backfill.
+// Also verify changing the flag after the stream is created does not affect the backfill decision.
+TEST_F(XClusterDDLReplicationIndexBackfillTest, LegacyLocalBackfill) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_xcluster_enable_index_backfill_replication) = false;
+  ASSERT_OK(SetUpClustersAndReplication());
+  ASSERT_OK(CreateBaseTable());
+
+  StringWaiterLogSink target_local_backfill_log(
+      "Using provided xcluster_backfill_hybrid_time");
+
+  // Pause the replication to the target, and the source creates the index's stream first
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_simulated_lag_ms) = -1;
+  ASSERT_OK(producer_conn_->ExecuteFormat(
+      "CREATE INDEX $0 ON $1($2 ASC)", kIndexName, kTableName, kCol));
+
+  // Turn the flag on after the stream already exists, which should not affect backfill decision.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_xcluster_enable_index_backfill_replication) = true;
+
+  // Unblock the replication to the target and the target takes the local backfill path.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_simulated_lag_ms) = 0;
+  ASSERT_OK(target_local_backfill_log.WaitFor(kTimeout));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  VerifyFilterTargetAppliedBit(/*expected=*/false);
+  VerifyIndex("Local-backfill index ready on consumer");
+
+  // New index should use the new setting.
+  StringWaiterLogSink source_checkpoint_skip_log(
+      "Skipping past-backfill checkpoint of xCluster stream");
+  StringWaiterLogSink target_defer_backfill_log(
+      "Skipping local index backfill for indexed_table");
+
+  ASSERT_OK(producer_conn_->ExecuteFormat(
+      "CREATE INDEX $0 ON $1($2 DESC)", kIndexName2, kTableName, kCol));
+
+  ASSERT_OK(source_checkpoint_skip_log.WaitFor(kTimeout));
+  ASSERT_OK(target_defer_backfill_log.WaitFor(kTimeout));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  VerifyFilterTargetAppliedBit(/*expected=*/true, kIndexName2);
+  VerifyIndex("Replicated-backfill index ready on consumer", kIndexName2);
+}
+
+// Ensure target must not finalize a replicated index backfill until the source's backfill writes
+// has actually been replicated.
+TEST_F(XClusterDDLReplicationIndexBackfillTest, TargetWaitsForReplicatedBackfill) {
+  ASSERT_OK(SetUpClustersAndReplication());
+  ASSERT_OK(CreateBaseTable());
+
+  // Pause the replication to the target, and the source creates the index first.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_simulated_lag_ms) = -1;
+  ASSERT_OK(producer_conn_->ExecuteFormat(
+      "CREATE INDEX $0 ON $1($2 ASC)", kIndexName, kTableName, kCol));
+
+  // Lag only the index's tablets. The base table and ddl_queue keep replicating, so the target runs
+  // CREATE INDEX, but the index's backfill writes stay blocked.
+  auto index_table = ASSERT_RESULT(
+      GetYsqlTable(&producer_cluster_, namespace_name, /*schema_name=*/"", kIndexName));
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> index_tablets;
+  ASSERT_OK(producer_client()->GetTabletsFromTableId(index_table.table_id(), 0, &index_tablets));
+  std::string index_tablet_filter;
+  for (const auto& tablet : index_tablets) {
+    if (!index_tablet_filter.empty()) {
+      index_tablet_filter += ",";
+    }
+    index_tablet_filter += tablet.tablet_id();
+  }
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_simulated_lag_tablet_filter) = index_tablet_filter;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_simulated_lag_ms) = -1;
+
+  // The target blocks in AddTableToXClusterTargetTask waiting for the index's backfill writes.
+  StringWaiterLogSink target_wait_backfill_log("Waiting for xCluster safe time");
+  ASSERT_OK(target_wait_backfill_log.WaitFor(kTimeout));
+
+  // The index is not usable on the target while its backfill is still blocked.
+  ASSERT_FALSE(ASSERT_RESULT(consumer_conn_->HasIndexScan(IndexCountStmt())));
+
+  // Unblock the index's backfill writes; it catches up, is finalized, and is correct.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_simulated_lag_tablet_filter) = "";
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_simulated_lag_ms) = 0;
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  VerifyFilterTargetAppliedBit(/*expected=*/true);
+  VerifyIndex("Replicated backfill index ready on consumer after backfill unblocked");
+}
+
+// An UPDATE during the source's index backfill must leave no stale index entry on the target.
+TEST_F(XClusterDDLReplicationIndexBackfillTest, ConcurrentUpdateDuringBackfill) {
+  TestConcurrentUpdateDuringBackfill(/*colocated=*/false);
+}
+
+TEST_F(XClusterDDLReplicationIndexBackfillTest, ConcurrentUpdateDuringBackfillColocated) {
+  TestConcurrentUpdateDuringBackfill(/*colocated=*/true);
+}
+
+// A colocated index's backfilled rows are older than its CREATE INDEX commit, which is where the
+// ddl_queue holds the target's history cutoff. So the cutoff can pass backfill writes before the
+// target has the index. Target compactions must keep them.
+TEST_F(XClusterDDLReplicationIndexBackfillTest, TargetCompactionKeepsUpcomingColocatedIndex) {
+  auto params = XClusterDDLReplicationTestBase::kDefaultParams;
+  params.is_colocated = true;
+  ASSERT_OK(SetUpClustersAndReplication(params));
+  ASSERT_OK(CreateBaseTable());
+  auto peer = ASSERT_RESULT(GetConsumerColocatedTabletPeer());
+
+  // Let the backfill writes replicate, then let the source commit.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_at_start) = true;
+  ASSERT_OK(SET_FLAG(ysql_yb_test_block_index_phase, "postbackfill"));
+  StringWaiterLogSink backfill_done_log("Completed backfilling the index table");
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([this]() {
+    auto conn = ASSERT_RESULT(producer_cluster_.ConnectToDB(namespace_name));
+    ASSERT_OK(conn.ExecuteFormat("CREATE INDEX $0 ON $1($2 ASC)", kIndexName, kTableName, kCol));
+  });
+  ASSERT_OK(backfill_done_log.WaitFor(kTimeout));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(SET_FLAG(ysql_yb_test_block_index_phase, "none"));
+  thread_holder.JoinAll();
+
+  // This compaction shouldn't remove the index's backfill writes.
+  const auto colocation_id = ASSERT_RESULT(GetSourceColocationId(kIndexName));
+  ASSERT_NOK(peer->tablet_metadata()->GetTableInfo(colocation_id));
+  ASSERT_OK(CompactConsumer());
+
+  // Simulate a rollback of the index's CREATE INDEX. Between the rollback and next retry,
+  // run another compaction, which also shouldn't remove the index's backfill writes.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_xcluster_ddl_queue_max_retries_per_ddl) = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_ddl) = true;
+  StringWaiterLogSink paused_log("DDL replication is paused due to repeated failures");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_at_start) = false;
+  ASSERT_OK(paused_log.WaitFor(kTimeout));
+  ASSERT_OK(LoggedWaitFor(
+      [&]() -> Result<bool> {
+        return !peer->tablet_metadata()->GetTableInfo(colocation_id).ok();
+      },
+      kTimeout, "Rollback removes the index from the target tablet"));
+  ASSERT_OK(CompactConsumer());
+
+  // Allow the next retry to succeed, and verify the backfill writes are still present.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_ddl) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_xcluster_ddl_queue_max_retries_per_ddl) = 1000;
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  VerifyIndex("Replicated backfill index ready on consumer");
 }
 
 }  // namespace yb
