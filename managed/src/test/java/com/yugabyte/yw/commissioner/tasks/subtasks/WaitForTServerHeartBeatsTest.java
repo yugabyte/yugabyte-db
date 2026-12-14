@@ -136,6 +136,23 @@ public class WaitForTServerHeartBeatsTest extends FakeDBApplication {
   }
 
   @Test
+  public void testMatchesPrivateRpcHostUnderBroadcastOverride() throws Exception {
+    List<ServerInfo> servers = new ArrayList<>();
+    for (String ip : List.of("10.0.0.1", "10.0.0.2")) {
+      ServerInfo server = new ServerInfo("ts-" + ip, "172.16.0.9", 9100, false, "");
+      server.setPrivateRpcHost(ip);
+      servers.add(server);
+    }
+    ListTabletServersResponse response = mock(ListTabletServersResponse.class);
+    when(response.getTabletServersList()).thenReturn(servers);
+    when(mockClient.listTabletServers()).thenReturn(response);
+
+    run();
+
+    verify(mockClient, times(1)).listTabletServers();
+  }
+
+  @Test
   public void testDeadEntryCounts() throws Exception {
     List<ServerInfo> servers = new ArrayList<>();
     servers.add(new ServerInfo("ts-1", "10.0.0.1", 9100, false, "ALIVE"));

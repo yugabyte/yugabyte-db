@@ -6018,8 +6018,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   /**
    * Removes tservers that were just deleted from the server blacklist, after waiting {@code
    * yb.edit.wait_before_blacklist_clear} (when set) so the master stops treating them as live
-   * first. Before the clear, also removes them from the master's registry when {@code
-   * yb.edit.remove_dead_tservers} is on and the DB version has the master RPC.
+   * first. Before the clear, also removes them from the master's registry.
    */
   public void createClearTserverBlacklistTasks(
       Universe universe, Collection<NodeDetails> tservers) {
@@ -6393,10 +6392,8 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   }
 
   /**
-   * Creates a task list to wait until the master leader has a registry entry for every tserver of
-   * the universe, matched by the node's IPs, or, with {@code yb.task.wait_for_tservers_by_address}
-   * or {@code yb.task.verify_cluster_state} off, as many registry entries as the universe has
-   * tservers.
+   * Creates a task list to wait until every tserver of the universe has registered with the master
+   * leader (see WaitForTServerHeartBeats).
    */
   public SubTaskGroup createWaitForTServerHeartBeatsTask() {
     SubTaskGroup subTaskGroup = createSubTaskGroup("WaitForTServerHeartBeats");

@@ -128,6 +128,7 @@ import org.postgresql.util.PSQLException;
 import org.postgresql.util.PSQLState;
 import org.postgresql.util.ServerErrorMessage;
 import org.slf4j.MDC;
+import org.yb.util.ServerInfo;
 import play.libs.Json;
 
 @Slf4j
@@ -964,6 +965,16 @@ public class Util {
     return Stream.of(node.cloudInfo.private_ip, node.cloudInfo.secondary_private_ip)
         .filter(ip -> StringUtils.isNotBlank(ip) && !"null".equals(ip))
         .collect(Collectors.toSet());
+  }
+
+  /**
+   * Whether a tserver registry entry is on one of the given IPs. It checks the private RPC host as
+   * well as the reported host (the broadcast address, if any), because a Kubernetes {@code
+   * serverBroadcastAddress} override broadcasts the host machine's IP, which YBA does not record.
+   */
+  public static boolean isTServerOnIps(ServerInfo server, Set<String> ips) {
+    return ips.contains(server.getHost())
+        || (server.getPrivateRpcHost() != null && ips.contains(server.getPrivateRpcHost()));
   }
 
   /**

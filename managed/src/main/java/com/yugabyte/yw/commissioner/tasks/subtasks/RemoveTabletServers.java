@@ -41,7 +41,8 @@ import org.yb.util.ServerInfo;
  * Removes the tservers of nodes that are gone for good from the master's tserver registry. Without
  * this the master keeps a dead entry that every tserver keeps pinging. Runs before the nodes are
  * cleared from the server blacklist, which the master requires. It never fails the task: a node
- * whose tserver cannot be removed keeps its registry entry, as before.
+ * whose tserver cannot be removed keeps its registry entry, as before. It logs instead of throwing
+ * because even an ignoreErrors group fails the parent task once the other groups have run.
  */
 @Slf4j
 public class RemoveTabletServers extends UniverseTaskBase {
@@ -192,8 +193,9 @@ public class RemoveTabletServers extends UniverseTaskBase {
   }
 
   /**
-   * Tries to remove the registry entry whose address is one of the node's IPs. The master lists at
-   * most one entry per address: a tserver that registers on a known address replaces the old entry.
+   * Tries to remove the registry entry on one of the node's IPs (Util.isTServerOnIps). The master
+   * lists at most one entry per address: a tserver that registers on a known address replaces the
+   * old entry.
    *
    * <p>Returns true when the node is finished: its entry was removed, was already gone, or was
    * refused for a reason that does not clear with time (logged; the entry stays). Returns false
@@ -209,7 +211,7 @@ public class RemoveTabletServers extends UniverseTaskBase {
       Map<String, String> lastFailures) {
     String uuid =
         servers.stream()
-            .filter(s -> ips.contains(s.getHost()))
+            .filter(s -> Util.isTServerOnIps(s, ips))
             .map(ServerInfo::getUuid)
             .findFirst()
             .orElse(null);
