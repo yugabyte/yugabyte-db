@@ -5689,7 +5689,15 @@ void CDCServiceImpl::InitVirtualWALForCDC(
   if (!s.ok()) {
     {
       std::lock_guard l(mutex_);
+      auto stream_it = stream_to_session_.find(stream_id);
+      if (stream_it != stream_to_session_.end() && stream_it->second == session_id) {
+        stream_to_session_.erase(stream_it);
+      }
       session_virtual_wal_.erase(session_id);
+    }
+
+    if (!ResetActivePidInSlotEntry(*virtual_wal).ok()) {
+      VLOG(2) << "Failed to reset active_pid for stream_id: " << stream_id;
     }
 
     std::string error_msg = Format(
