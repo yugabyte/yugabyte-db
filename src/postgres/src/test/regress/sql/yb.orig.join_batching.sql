@@ -81,11 +81,15 @@ CREATE TABLE t12 (c4 int, c2 int, y int);
 INSERT INTO t12 VALUES (3,7,0),(6,9,0),(9,7,0),(4,9,0);
 ANALYZE t10, t11, t12;
 
-/*+ Leading((t12 (t11 t10))) YbBatchedNL(t12 t11 t10) YbBatchedNL(t11 t10) SeqScan(t12) SeqScan(t11) IndexOnlyScan(t10 i_t) */
-EXPLAIN (COSTS OFF) SELECT t10.* FROM t12, t11, t10 WHERE x = y AND c1 = r1 AND c2 = r2 AND c3 = r3 AND c4 = r4 order by c1, c2, c3, c4;
+-- Unbatched and batched parameters from different loop levels in one index
+-- condition: t11's keys arrive as a batch, t12's as per-row parameters.
+-- OFFSET 0 keeps the subquery from being pulled up, so the loop over t12
+-- stays unbatched.
+/*+ Leading((t11 t10)) YbBatchedNL(t11 t10) SeqScan(t12) SeqScan(t11) IndexOnlyScan(t10 i_t) */
+EXPLAIN (COSTS OFF) SELECT s.* FROM t12, LATERAL (SELECT t10.* FROM t11, t10 WHERE x = y AND c1 = r1 AND c2 = r2 AND c3 = r3 AND c4 = r4 OFFSET 0) s order by r1, r2, r3, r4;
 
-/*+ Leading((t12 (t11 t10))) YbBatchedNL(t12 t11 t10) YbBatchedNL(t11 t10) SeqScan(t12) SeqScan(t11) IndexOnlyScan(t10 i_t) */
-SELECT t10.* FROM t12, t11, t10 WHERE x = y AND c1 = r1 AND c2 = r2 AND c3 = r3 AND c4 = r4 order by c1, c2, c3, c4;
+/*+ Leading((t11 t10)) YbBatchedNL(t11 t10) SeqScan(t12) SeqScan(t11) IndexOnlyScan(t10 i_t) */
+SELECT s.* FROM t12, LATERAL (SELECT t10.* FROM t11, t10 WHERE x = y AND c1 = r1 AND c2 = r2 AND c3 = r3 AND c4 = r4 OFFSET 0) s order by r1, r2, r3, r4;
 
 CREATE TABLE strtable(a varchar(26), b varchar(23), primary key(a, b));
 CREATE TABLE strtable2(a varchar(26), b varchar(23), primary key(a, b));
