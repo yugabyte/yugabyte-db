@@ -102,8 +102,8 @@ Because the poller relies on logical replication internally, notification delive
 | `ysql_yb_enable_replication_slot_consumption` | `true` | LISTEN fails if set to `false`. |
 | `ysql_yb_allow_replication_slot_lsn_types` | `true` | LISTEN fails if set to `false`. |
 | `ysql_yb_allow_replication_slot_ordering_modes` | `false` | LISTEN fails if set to `true`. |
-| `max_replication_slots` | `10` | The notification system creates one internal replication slot per node. Ensure this limit is large enough to accommodate it alongside any user-created replication slots. |
-| `cdc_max_virtual_wal_per_tserver` | `5` | The notification system creates one virtual WAL per node. Ensure this limit is large enough to accommodate it alongside any user-created CDC streams. |
+| `max_replication_slots` | `10` | The notification system creates one internal replication slot per node with listening sessions. Ensure this limit is large enough to accommodate these slots alongside any user-created replication slots. |
+| `cdc_max_virtual_wal_per_tserver` | `5` | The notification system creates one virtual WAL per node with listening sessions. Ensure this limit is large enough to accommodate it alongside any user-created CDC streams. |
 
 ## Differences from PostgreSQL
 

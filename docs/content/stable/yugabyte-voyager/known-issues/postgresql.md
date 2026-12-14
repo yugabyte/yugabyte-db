@@ -969,13 +969,15 @@ CREATE EXTENSION IF NOT EXISTS postgis WITH SCHEMA public;
 
 **GitHub**: Issue [#1872](https://github.com/yugabyte/yugabyte-db/issues/1872)
 
-**Description**: If your application queries or PL/pgSQL objects rely on **LISTEN/NOTIFY events** in the source PostgreSQL database, these functionalities will not work after migrating to YugabyteDB. Currently, LISTEN/NOTIFY events are a no-op in YugabyteDB, and any attempt to use them will trigger a warning instead of performing the expected event-driven operations:
+**Description**: If your application queries or PL/pgSQL objects rely on **LISTEN/NOTIFY events** in the source PostgreSQL database, these functionalities will not work after migrating to versions of YugabyteDB that do not support LISTEN/NOTIFY. In those versions, LISTEN/NOTIFY events are a no-op, and any attempt to use them will trigger a warning instead of performing the expected event-driven operations:
 
 ```sql
 WARNING:  LISTEN not supported yet and will be ignored
 ```
 
-**Workaround**: Currently, there is no workaround.
+**Workaround**: Migrate to a version of YugabyteDB that supports LISTEN/NOTIFY. Refer to [LISTEN/NOTIFY](../../../api/ysql/the-sql-language/statements/cmd_listen_notify/).
+
+**Fixed In**: {{<release "2025.2">}} {{<tags/feature/ea>}} and v2026.2 {{<tags/feature/ga>}}.
 
 **Example:**
 
