@@ -658,6 +658,7 @@ public class TestYBClient extends BaseYBClientTest {
       if (server.getHost().equals(target.getHost())
           && server.getPort() == target.getPort()) {
         uuid = server.getUuid();
+        assertEquals(target.getHost(), server.getPrivateRpcHost());
       }
     }
     assertNotNull(uuid);

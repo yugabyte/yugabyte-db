@@ -434,16 +434,12 @@ public class YBClient implements YBClientApi {
   }
 
   /**
-   * Remove a tablet server from the master's registry. The master accepts it only for a tserver
-   * that is not live, is on the server blacklist and hosts no tablet replicas; newer masters also
-   * refuse one that may still hold an xCluster-guarded information lease. Masters older than
-   * 2025.1.0.0-b1 and 2.25.0.0-b87 lack this RPC and fail the call with a NonRecoverableException,
-   * so callers check the master's version first.
+   * Remove a tablet server from the master's registry; see {@link
+   * AsyncYBClient#removeTabletServer}.
    *
    * @param permanentUuid the tablet server's permanent UUID
-   * @return the master's response
-   * @throws MasterErrorException when the master refuses, including for a tablet server it does
-   *     not know (TABLET_SERVER_NOT_FOUND); its {@code error} field carries the master's error
+   * @throws MasterErrorException when the master refuses, including for an unknown tablet server
+   *     (TABLET_SERVER_NOT_FOUND)
    */
   @Override
   public RemoveTabletServerResponse removeTabletServer(String permanentUuid) throws Exception {
