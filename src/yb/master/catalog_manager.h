@@ -2131,7 +2131,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // Calculate the total number of replicas which are being handled by servers in state.
   int64_t GetNumRelevantReplicas(const BlacklistPB& state, bool leaders_only);
 
-  // Latches once every live tserver has completed a full tablet report after the catalog load.
+  // Latches once every known live tserver has completed a full report after the catalog load.
   // Call before scanning replica maps; callers must hold the leader lock against catalog reloads.
   bool AreTabletReportsComplete();
 

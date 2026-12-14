@@ -14634,8 +14634,8 @@ bool CatalogManager::AreTabletReportsComplete() {
       return false;
     }
   }
-  // A full report reconstructs each reported tablet's replica map from its Raft config. Once
-  // populated, the maps survive tserver restarts, so later registrations need not reopen the latch.
+  // Reports normally populate replica maps from consensus state, which bootstrapping tablets may
+  // omit. Populated maps survive tserver restarts, so re-registration need not reopen the latch.
   tablet_reports_complete_.store(true, std::memory_order_release);
   return true;
 }

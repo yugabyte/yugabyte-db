@@ -41,9 +41,11 @@ DEFINE_RUNTIME_bool(delay_leader_blacklist_completion_percent_until_tservers_hea
 TAG_FLAG(delay_leader_blacklist_completion_percent_until_tservers_heartbeat, advanced);
 
 DEFINE_RUNTIME_bool(wait_for_full_tablet_reports_on_blacklist_completion, false,
-    "Hold blacklist completion at zero until every live tserver has completed a full tablet "
-    "report after master failover. A live tserver that never completes its report blocks "
-    "completion; disable this flag to restore the time-based grace period.");
+    "When no blacklisted replicas are found after master failover, wait for full tablet reports "
+    "from all known live tservers before reporting 100% completion. Requires "
+    "persist_tserver_registry to include live tservers that have not heartbeated to this leader. "
+    "A live tserver that never completes its report can block completion; disable this flag to "
+    "restore the time-based grace period.");
 TAG_FLAG(wait_for_full_tablet_reports_on_blacklist_completion, advanced);
 
 namespace yb::master {
@@ -248,9 +250,9 @@ Status MasterClusterHandler::GetLoadMoveCompletionPercent(
   if (blacklist_replicas == 0 &&
       (waiting_for_reports || catalog_manager_->TimeSinceElectedLeader() <=
           MonoDelta::FromSeconds(FLAGS_blacklist_progress_initial_delay_secs))) {
-    LOG(INFO) << "Master leadership has changed. Reporting progress as 0 until the catalog "
-              << "manager gets the correct estimates of the remaining load on the blacklisted"
-              << "tservers.";
+    LOG(INFO) << "Reporting blacklist progress as 0% with no remaining load observed: "
+              << (waiting_for_reports ? "waiting for full tablet reports after master failover."
+                                      : "within the post-failover grace period.");
     resp->set_percent(0);
     resp->set_total(initial_load);
     resp->set_remaining(initial_load);
