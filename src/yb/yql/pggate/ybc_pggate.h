@@ -959,7 +959,11 @@ YbcStatus YBCGetIndexBackfillProgress(YbcPgOid* index_oids, YbcPgOid* database_o
                                       uint64_t* num_rows_read_from_table,
                                       double* num_rows_backfilled, int num_indexes);
 
-void YBCStartSysTablePrefetchingNoCache(YbcPgSysTablePrefetchKind kind);
+// part_of_connection_prefetch says this prefetch is a connection start's. These rounds carry no
+// caching info, so without it the first of them would look like an ordinary read and drop the
+// claim. See PgPerformOptionsPB.part_of_connection_prefetch.
+void YBCStartSysTablePrefetchingNoCache(
+    YbcPgSysTablePrefetchKind kind, bool part_of_connection_prefetch);
 
 // send_away_if_fill_in_flight asks the tserver to answer Incomplete rather than queue this
 // prefetch behind a fill already under way in the same database, so the caller reads the older
@@ -968,9 +972,8 @@ void YBCStartSysTablePrefetchingNoCache(YbcPgSysTablePrefetchKind kind);
 // one, or the two would answer each other. It reaches the wire only on the prefetch's opening
 // round; a round after that has fetched data a send-away would throw away.
 //
-// part_of_connection_prefetch says this prefetch is a connection start's, which keeps the tserver
-// counting the database as busy for the whole of it rather than only while one of its requests is
-// in flight.
+// part_of_connection_prefetch says this prefetch is a connection start's.
+// See PgPerformOptionsPB.part_of_connection_prefetch.
 void YBCStartSysTablePrefetching(
     YbcPgOid database_oid,
     YbcPgLastKnownCatalogVersionInfo catalog_version,
@@ -1023,6 +1026,10 @@ YbcStatus YBCPgNewCreateReplicationSlot(const char *slot_name,
                                         YbcPgReplicationSlotSnapshotAction snapshot_action,
                                         YbcLsnType lsn_type,
                                         YbcOrderingMode ordering_mode,
+                                        const char *yb_publication_name,
+                                        const YbcPgOid *yb_publication_relfilenodes,
+                                        size_t yb_num_publication_tables,
+                                        bool yb_publication_all_tables,
                                         YbcPgStatement *handle);
 YbcStatus YBCPgExecCreateReplicationSlot(YbcPgStatement handle,
                                          uint64_t *consistent_snapshot_time);
@@ -1048,6 +1055,10 @@ YbcStatus YBCPgGetLagMetrics(const char *stream_id, int64_t *lag_metric);
 
 YbcStatus YBCPgUpdatePublicationTableList(
     const char *stream_id, const YbcPgOid database_oid, YbcPgOid *relations, YbcPgOid *relfilenodes,
+    size_t num_relations);
+
+YbcStatus YBCPgAlterPublicationAddTables(
+    const YbcPgOid database_oid, const char *publication_name, YbcPgOid *relfilenodes,
     size_t num_relations);
 
 YbcStatus YBCPgDestroyVirtualWalForCDC();

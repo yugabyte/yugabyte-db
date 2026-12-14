@@ -32,6 +32,7 @@
 
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_bootstrap_if.h"
+#include "yb/tablet/tablet_context.h"
 #include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_peer.h"
 
@@ -212,6 +213,7 @@ Status MiniSysCatalogTable::OpenTablet(const scoped_refptr<tablet::RaftGroupMeta
       .tablet_options = tablet_options_,
       .mutable_tablet_options = tablet::MutableTabletOptions{},
       .log_prefix_suffix = "",
+      .tablet_context = &tablet::StandaloneTabletContext::Instance(),
       .transaction_participant_context = tablet_peer_.get(),
       .local_tablet_filter = nullptr,
       .transaction_coordinator_context = nullptr,
@@ -962,7 +964,8 @@ Result<string> SysCatalogTool::ReadIntoString(const ReadFilters& filters) {
       RETURN_NOT_OK(WritePBDescriptor(*master::SysRowEntry::descriptor()));
 
       for (int type = master::SysRowEntryType_MIN; type <= master::SysRowEntryType_MAX; ++type) {
-        if (type != SysRowEntryType::UNKNOWN) {
+        // IsValid skips the numbers SysRowEntryType reserves.
+        if (type != SysRowEntryType::UNKNOWN && master::SysRowEntryType_IsValid(type)) {
           RETURN_NOT_OK(WriteEntryDescriptor(static_cast<SysRowEntryType>(type)));
         }
       }
@@ -1288,7 +1291,8 @@ struct DumpArguments {
 unique_ptr<OptionsDescription> DumpOptions() {
   string types;
   for (int type = master::SysRowEntryType_MIN; type <= master::SysRowEntryType_MAX; ++type) {
-    if (type != SysRowEntryType::UNKNOWN) {
+    // IsValid skips the numbers SysRowEntryType reserves.
+    if (type != SysRowEntryType::UNKNOWN && master::SysRowEntryType_IsValid(type)) {
       types += (types.empty() ? " " : ", ");
       types += master::SysRowEntryType_Name(static_cast<SysRowEntryType>(type));
     }

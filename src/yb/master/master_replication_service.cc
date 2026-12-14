@@ -51,6 +51,7 @@ class MasterReplicationServiceImpl : public MasterServiceBase, public MasterRepl
     (RemoveUserTableFromCDCSDKStream)
     (ValidateAndSyncCDCStateEntriesForCDCSDKStream)
     (RemoveTablesFromCDCSDKStream)
+    (AlterPublicationAddTables)
   )
 
   MASTER_SERVICE_IMPL_ON_LEADER_WITH_LOCK(
@@ -70,6 +71,8 @@ class MasterReplicationServiceImpl : public MasterServiceBase, public MasterRepl
       (IsAlterXClusterReplicationDone)
       (RepairOutboundXClusterReplicationGroupAddTable)
       (RepairOutboundXClusterReplicationGroupRemoveTable)
+      (DeleteXClusterWalAnchorStreams)
+      (RecordXClusterStreamBootstrapInfo)
       (GetXClusterOutboundReplicationGroups)
       (GetXClusterOutboundReplicationGroupInfo)
       (GetUniverseReplications)

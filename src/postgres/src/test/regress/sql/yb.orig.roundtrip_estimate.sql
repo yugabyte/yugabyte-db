@@ -12,6 +12,9 @@ delete from queries;
 --   5xxxx: seeknext-style contiguous index ranges
 --   6xxxx: narrow ybctid-projecting PK Index Scan width probes
 --   7xxxx: serial-only cardinality-estimate consistency cases
+--   9xxxx: filters on dependent columns under dependency statistics (PK
+--          Index Scan, non-PK Index Scan, Index Only Scan); +1000 for the
+--          colocated table.
 
 -- generate colocation x scan kind x index cond range combinations
 insert into queries (qid, query)
@@ -153,6 +156,17 @@ from colocations c_colo,
      scans s,
      columns c
 where not (s.is_only_scan and c.col = 'pk');
+
+-- filters on dependent columns: k = 5 implies s = 0, and the dependency
+-- statistics on (k, s) give the scans the rows of the condition on k alone.
+-- The ordered ones are Index Scans on the primary key.
+insert into queries values
+    (90001, $$select * from ce.rd where k = 5 and s = 0 order by pk$$),
+    (90002, $$select v from ce.rd where k = 5 and s = 0$$),
+    (90003, $$select k from ce.rd where k = 5 and s = 0$$),
+    (91001, $$select * from ce.rdC where k = 5 and s = 0 order by pk$$),
+    (91002, $$select v from ce.rdC where k = 5 and s = 0$$),
+    (91003, $$select k from ce.rdC where k = 5 and s = 0$$);
 
 set enable_seqscan = off;
 set enable_bitmapscan = off;

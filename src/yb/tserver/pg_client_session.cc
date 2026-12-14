@@ -158,6 +158,17 @@ DEFINE_test_flag(bool, fail_create_table_rpc, false,
 DEFINE_test_flag(bool, pause_session_lock_before_release, false,
     "Pause before releasing session object lock.");
 
+DEFINE_test_flag(bool, fail_cached_connection_prefetch, false,
+    "Fail the rounds of a connection start's prefetch that the cache gives a setter, with a "
+    "snapshot-too-old error. PG then falls through its cached prefetch starters to the one that "
+    "reads without the cache, which otherwise needs a real read to run out of snapshot three "
+    "times over.");
+
+DEFINE_test_flag(bool, pause_uncached_connection_prefetch, false,
+    "Hold every round of a connection start's prefetch that carries no caching info, so a test "
+    "can let another connection arrive while such a read is in flight. Pauses after the claim "
+    "has been settled for the round, which is what that other connection reads.");
+
 DEFINE_test_flag(bool, pause_perform_with_paging_state, false,
     "Pause Perform requests that contain a read operation with a "
     "paging state, until the flag is reset.");
@@ -652,7 +663,9 @@ class VectorIndexQuery {
       // may find rows the earlier one missed, so a skipped row may be returned again. Keep only
       // the rows farther than all fetched before. Rows the re-run newly finds within that distance
       // are lost, as approximate search allows, and so are ties past
-      // vector_index_max_extra_tied_results.
+      // vector_index_max_extra_tied_results. A compaction that moves a cosine vector between
+      // chunks with and without VectorLSMChunkPB::vectors_normalized can change its distance in
+      // the last bits, so a row at the page boundary may be returned twice.
       const auto skip_distances_up_to = partition_state.max_fetched_distance;
       const auto dropped_before = partition_state.number_of_vectors_dropped;
       size_t sidecar_offset = 8;
@@ -815,6 +828,9 @@ struct QueryData<PerformQueryTraits> final : public QueryDataBase<PerformQueryTr
   SubTransactionId subtxn_id;
   UsedReadTimeApplier used_read_time_applier;
   PgResponseCache::Setter cache_setter;
+  // Set only for the last request of a connection start that reads without the cache, which has
+  // no setter to end its claim.
+  PgResponseCache::FillTokenPtr completes_prefetch_token;
   HybridTime used_in_txn_limit;
   VectorIndexQueryPtr vector_index_query;
 
@@ -854,6 +870,7 @@ struct QueryData<PerformQueryTraits> final : public QueryDataBase<PerformQueryTr
     if (cache_setter) {
       cache_setter({resp, ExtractRowsSidecar(resp, sidecars)});
     }
+    PgResponseCache::EndConnectionPrefetchClaim(resp, completes_prefetch_token);
     if (used_read_time_applier) {
       used_read_time_applier(std::move(used_read_time));
     }
@@ -1923,6 +1940,26 @@ class PgClientSession::Impl {
     return client_.TruncateTable(PgObjectId::GetYbTableIdFromPB(req.table_id()));
   }
 
+  Status AlterPublicationAddTables(
+      const PgAlterPublicationAddTablesRequestPB& req,
+      PgAlterPublicationAddTablesResponsePB* resp, rpc::RpcContext* context) {
+    RETURN_NOT_OK(SetupSessionForDdl(
+        req.use_regular_transaction_block(), req.options(), context->GetClientDeadline()));
+    const auto* metadata = VERIFY_RESULT(GetDdlTransactionMetadata(
+        true /* use_transaction */, req.use_regular_transaction_block(),
+        context->GetClientDeadline(),
+        IsTxnUsingTableLocks(req.options().is_using_table_locks()),
+        GetDeferReadPoint(req)));
+    TableIds table_ids(req.added_table_ids().begin(), req.added_table_ids().end());
+    const auto master_time = VERIFY_RESULT(client_.AlterPublicationAddTables(
+        GetPgsqlNamespaceId(req.database_oid()), req.publication_name(), table_ids, *metadata,
+        context->GetClientDeadline()));
+    if (master_time.is_valid()) {
+      clock()->Update(master_time);
+    }
+    return Status::OK();
+  }
+
   Status CreateReplicationSlot(
       const PgCreateReplicationSlotRequestPB& req, PgCreateReplicationSlotResponsePB* resp,
       rpc::RpcContext* context) {
@@ -1982,6 +2019,16 @@ class PgClientSession::Impl {
       }
     }
 
+    std::optional<std::string> bound_publication_name;
+    std::vector<TableId> bound_publication_table_ids;
+    bool bound_publication_all_tables = false;
+    if (!req.bound_publication_name().empty()) {
+      bound_publication_name = req.bound_publication_name();
+      bound_publication_table_ids.assign(
+          req.bound_publication_table_ids().begin(), req.bound_publication_table_ids().end());
+      bound_publication_all_tables = req.bound_publication_all_tables();
+    }
+
     uint64_t consistent_snapshot_time;
     auto stream_result = VERIFY_RESULT(client_.CreateCDCSDKStreamForNamespace(
         GetPgsqlNamespaceId(req.database_oid()), options,
@@ -1992,7 +2039,11 @@ class PgClientSession::Impl {
         CDCSDKDynamicTablesOption::DYNAMIC_TABLES_ENABLED,
         &consistent_snapshot_time,
         lsn_type,
-        ordering_mode));
+        ordering_mode,
+        /* bound_table_ids */ {},
+        bound_publication_name,
+        bound_publication_table_ids,
+        bound_publication_all_tables));
     *resp->mutable_stream_id() = stream_result.ToString();
     resp->set_cdcsdk_consistent_snapshot_time(consistent_snapshot_time);
     return Status::OK();
@@ -3298,29 +3349,15 @@ class PgClientSession::Impl {
     // still in flight holds the same token, so the database stays counted until that round
     // lands. Such a request usually means the prefetch is over, having finished or given up.
     //
-    // The exception is a read of a sys table the prefetch did not register, which carries no
-    // caching info either: it drops the claim while the prefetch is still running, so the gaps
-    // between its remaining requests go uncounted until its next fill takes a fresh token.
-    // What is lost is the gap cover, not the protection while a round is filling. pggate logs
-    // such a read as not prefetched, and the answer to it is to register the table.
-    //
-    // TODO(#34309): a connection start whose last YbPrefetch has nothing registered issues no
-    // request at all -- the preload note beside that call in relcache.c -- so no completing
-    // round reaches the cache and no round ends its claim. A pooled backend idle after startup
-    // sends nothing outside a prefetch either, so its database stays counted until the session
-    // exits. In that configuration nothing records a version either, so nothing asks and the
-    // held claim costs nothing; it bites only on a node that recorded one before the preload
-    // list grew to cover that round.
-    //
-    // TODO(#34309): the no-cache starter is the wider case. It runs a connection start's
-    // rounds with no caching info at all -- YBCStartSysTablePrefetchingNoCache passes none --
-    // so its first round ends the claim and the whole uncached catalog read runs uncounted,
-    // not just the gaps. Reaching it needs the earlier starters to fail on a snapshot too old
-    // in turn, which is why this is a note rather than a fix: carrying
-    // part_of_connection_prefetch there means giving a prefetch that wants no cache something
-    // to put it in.
-    if (!options.has_caching_info() ||
-        !options.caching_info().part_of_connection_prefetch()) {
+    // The exception is a read of a sys table the prefetch did not register: it drops the claim
+    // while the prefetch is still running, so the gaps between its remaining requests go
+    // uncounted until its next fill takes a fresh token. What is lost is the gap cover, not the
+    // protection while a round is filling. pggate logs such a read as not prefetched, and the
+    // answer to it is to register the table.
+    const PgResponseCache::ConnectionPrefetchInfo prefetch{
+        .part_of_connection_prefetch = options.part_of_connection_prefetch(),
+        .completes_connection_prefetch = options.completes_connection_prefetch()};
+    if (!prefetch.part_of_connection_prefetch) {
       prefetch_fill_token_.reset();
     }
 
@@ -3328,10 +3365,29 @@ class PgClientSession::Impl {
       VLOG_WITH_PREFIX(3)
           << "Executing read from response cache for session " << data->req.session_id();
       data->cache_setter = VERIFY_RESULT(response_cache().Get(
-          options.mutable_caching_info(), deadline, data, &prefetch_fill_token_));
+          options.mutable_caching_info(), prefetch, deadline, data, &prefetch_fill_token_));
       if (!data->cache_setter) {
         return Status::OK();
       }
+    } else if (prefetch.completes_connection_prefetch) {
+      // A connection start that reads without the cache leaves the cache no setter and no stored
+      // response to test, so the claim is ended from FlushDone instead. The token is whatever an
+      // earlier caching attempt of this session left in the slot, which may be nothing.
+      data->completes_prefetch_token = prefetch_fill_token_;
+    }
+
+    // After the cache call, so a failing round leaves behind what a real snapshot-too-old
+    // partway through a prefetch does.
+    if (FLAGS_TEST_fail_cached_connection_prefetch &&
+        prefetch.part_of_connection_prefetch && options.has_caching_info()) {
+      return STATUS(
+          InternalError, "TEST_fail_cached_connection_prefetch",
+          TransactionError(TransactionErrorCode::kSnapshotTooOld));
+    }
+
+    if (FLAGS_TEST_pause_uncached_connection_prefetch &&
+        prefetch.part_of_connection_prefetch && !options.has_caching_info()) {
+      TEST_PAUSE_IF_FLAG(TEST_pause_uncached_connection_prefetch);
     }
 
     const auto in_txn_limit = GetInTxnLimit(options, clock().get());

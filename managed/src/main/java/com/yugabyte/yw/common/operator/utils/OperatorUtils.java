@@ -88,6 +88,7 @@ import com.yugabyte.yw.models.XClusterConfig;
 import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.configs.data.CustomerConfigData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageAzureData;
+import com.yugabyte.yw.models.configs.data.CustomerConfigStorageData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageGCSData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageNFSData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageS3Data;
@@ -885,6 +886,14 @@ public class OperatorUtils {
                       pPFlags.value.put(ServerType.MASTER, e.getValue().getMasterGFlags());
                     }
                     azOverridesMap.put(oAz.get().getUuid(), pPFlags);
+                  } else {
+                    log.warn(
+                        "Ignoring gFlags.perAZ entry '{}' of YBUniverse {}/{}: no active"
+                            + " availability zone with that code in provider {}",
+                        e.getKey(),
+                        ybUniverse.getMetadata().getNamespace(),
+                        ybUniverse.getMetadata().getName(),
+                        provider.getName());
                   }
                 });
         specificGFlags.setPerAZ(azOverridesMap);
@@ -2665,6 +2674,7 @@ public class OperatorUtils {
         default:
           throw new Exception(String.format("Unsupported storage config type: %s", cfg.getName()));
       }
+      specData.setIMMUTABLE_STORAGE(((CustomerConfigStorageData) data).immutableStorage);
       spec.setData(specData);
       storageConfig.setSpec(spec);
       StorageConfigStatus status = new StorageConfigStatus();

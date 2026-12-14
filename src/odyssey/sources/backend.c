@@ -535,19 +535,32 @@ int od_backend_ready(od_server_t *server, char *data, uint32_t size)
 	// sticky, and then assumes the usual code workflow of being outside the 
 	// transaction block.
 	if (status == 'I' || status == 'i') {
+		od_route_t *route = server->route;
 		if (status == 'i') {
 			if(!yb_is_control_pool(server->route)) {
 				/* increment only if becoming sticky for the first time */
-				if (!server->yb_sticky_connection)
-					((od_route_t *)(server->route))->server_pool.yb_count_sticky++;
-	
+				if (!server->yb_sticky_connection) {
+					/*
+					 * YB: guard the route-shared sticky counter with the route
+					 * lock. od_router_attach/od_router_detach mutate the same
+					 * counter under this lock, so an unlocked update here races
+					 * with connection churn (e.g. on ysql lease loss).
+					 */
+					od_route_lock(route);
+					route->server_pool.yb_count_sticky++;
+					od_route_unlock(route);
+				}
+
 				server->yb_sticky_connection = true;
 			}
 			*kiwi_header_data((kiwi_header_t *)data) = 'I';
 		} else {
 			/* decrement only if transitioning from sticky to unsticky */
-			if (server->yb_sticky_connection)
-				((od_route_t *)(server->route))->server_pool.yb_count_sticky--;
+			if (server->yb_sticky_connection) {
+				od_route_lock(route);
+				route->server_pool.yb_count_sticky--;
+				od_route_unlock(route);
+			}
 			server->yb_sticky_connection = false;
 		}
 		/* no active transaction */
@@ -694,7 +707,7 @@ static inline int od_backend_startup(od_server_t *server,
 
 	od_client_t *external_client = client->yb_external_client;
 	int argc = 0;
-	const int max_default_args = 18;
+	const int max_default_args = 24;
 	int num_startup_args =
 		external_client ? external_client->yb_startup_settings.size : 0;
 
@@ -742,7 +755,30 @@ static inline int od_backend_startup(od_server_t *server,
 		yb_kiwi_set_fe_arg(&argv[argc++],
 				   YB_NAME_AND_SIZEOF(YB_YCM_LOGICAL_CONN_TYPE));
 		yb_kiwi_set_fe_arg(&argv[argc++], yb_logical_conn_type, 2);
+
+		/* send the logical client's addr/port to the auth backend. */
+		if (external_client->yb_ycm_client_addr[0] != '\0') {
+			yb_kiwi_set_fe_arg(
+				&argv[argc++],
+				YB_NAME_AND_SIZEOF(YB_YCM_CLIENT_ADDR));
+			yb_kiwi_set_fe_arg(
+				&argv[argc++], external_client->yb_ycm_client_addr,
+				strlen(external_client->yb_ycm_client_addr) + 1);
+			yb_kiwi_set_fe_arg(
+				&argv[argc++],
+				YB_NAME_AND_SIZEOF(YB_YCM_CLIENT_PORT));
+			yb_kiwi_set_fe_arg(
+				&argv[argc++], external_client->yb_ycm_client_port,
+				strlen(external_client->yb_ycm_client_port) + 1);
+		}
 	}
+
+	/*
+	 * Must follow every reserved parameter: Postgres rejects reserved names
+	 * after it, which is where the logical client's settings go.
+	 */
+	yb_kiwi_set_fe_arg(&argv[argc++], YB_NAME_AND_SIZEOF(YB_YCM_INTERNAL_END));
+	yb_kiwi_set_fe_arg(&argv[argc++], "", 1);
 
 	/* We only allocated max_default_args spaces for these variables, so assert that */
 	assert(argc <= max_default_args);

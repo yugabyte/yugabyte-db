@@ -548,11 +548,13 @@ std::string MakeTabletLogPrefix(
 // log_ht - apply raft operation hybrid time.
 // commit_ht - transaction commit hybrid time.
 // So frontiers should cover range of those times.
+// log_ht is not known for applies resumed after a restart, and HybridTime::kInvalid would be the
+// largest one, so their frontiers cover commit_ht only.
 void InitFrontiers(
     OpId op_id, HybridTime log_ht, HybridTime commit_ht, docdb::ConsensusFrontiers& frontiers) {
   set_op_id(op_id, &frontiers);
-  HybridTime min_ht = log_ht;
-  HybridTime max_ht = log_ht;
+  HybridTime min_ht = log_ht ? log_ht : commit_ht;
+  HybridTime max_ht = min_ht;
   if (commit_ht) {
     min_ht = std::min(min_ht, commit_ht);
     max_ht = std::max(max_ht, commit_ht);
@@ -602,6 +604,15 @@ class Tablet::RocksDbListener : public rocksdb::EventListener {
  public:
   RocksDbListener(Tablet& tablet, const std::string& log_prefix)
       : tablet_(tablet), log_prefix_(log_prefix) {}
+
+  void OnFlushScheduled(rocksdb::DB*, const storage::UserFrontier* largest_frontier) override {
+    // WalState starts the WAL fsync if needed, so the flush filter usually finds the memtables
+    // durable on the first attempt.
+    if (largest_frontier) {
+      tablet_.tablet_context_->WalState(
+          down_cast<const docdb::ConsensusFrontier&>(*largest_frontier).op_id());
+    }
+  }
 
   void OnFlushCompleted(rocksdb::DB*, const rocksdb::FlushJobInfo&) override {
     if (auto* participant = tablet_.transaction_participant()) {
@@ -782,11 +793,13 @@ Tablet::Tablet(const TabletInitData& data)
       metadata_cache_(data.metadata_cache),
       local_tablet_filter_(data.local_tablet_filter),
       log_prefix_suffix_(data.log_prefix_suffix),
+      tablet_context_(DCHECK_NOTNULL(data.tablet_context)),
       is_sys_catalog_(data.is_sys_catalog),
       txns_enabled_(data.txns_enabled),
       allowed_history_cutoff_provider_(data.allowed_history_cutoff_provider),
       retention_policy_(std::make_shared<TabletRetentionPolicy>(
-          clock_, [this](const auto&) { return AllowedHistoryCutoff(); }, metadata_.get())),
+          clock_, [this](const auto&) { return AllowedHistoryCutoff(); }, metadata_.get(),
+          data.is_transactional_xcluster_target_provider)),
       full_compaction_pool_(data.full_compaction_pool),
       admin_triggered_compaction_pool_(data.admin_triggered_compaction_pool),
       ts_post_split_compaction_added_(std::move(data.post_split_compaction_added)),
@@ -1032,6 +1045,46 @@ struct Tablet::IntentsDbFlushFilterState {
   }
 };
 
+Result<bool> Tablet::RegularDbFlushFilter(const rocksdb::MemTable& memtable) {
+  auto frontiers = memtable.Frontiers();
+  if (frontiers) {
+    const auto& op_id = down_cast<const docdb::ConsensusFrontier&>(frontiers->Largest()).op_id();
+    auto wal_state = tablet_context_->WalState(op_id);
+    switch (wal_state) {
+      case log::WalEntryState::kNone:
+        YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 10)
+            << "Skipping flush on memtable with ops not in log, memtable op id: " << op_id;
+        return false;
+      case log::WalEntryState::kAppended:
+        // A power loss could drop it from the WAL while it is flushed, and bootstrap would fail
+        // with "WAL files missing". The flush is retried after the fsync.
+        return false;
+      case log::WalEntryState::kSyncFailed:
+        // Waiting could block flushes, including the shutdown one, for as long as fsync keeps
+        // failing, so risk the power loss case instead.
+        YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 10)
+            << "Flushing memtable with ops not fsynced in log, memtable op id: " << op_id;
+        return true;
+      case log::WalEntryState::kDurable:
+        return true;
+    }
+    FATAL_INVALID_ENUM_VALUE(log::WalEntryState, wal_state);
+  }
+
+  // It is correct to not have frontiers when memtable is empty
+  if (memtable.IsEmpty()) {
+    return true;
+  }
+
+  // This is a degenerate case that should ideally never occur. An empty memtable got into the
+  // list of immutable memtables. We say it is OK to flush it and move on.
+  static const char* error_msg =
+      "A memtable with no frontiers set found when deciding what memtables to "
+      "flush! This should not happen.";
+  LOG_WITH_PREFIX(DFATAL) << error_msg;
+  return STATUS(IllegalState, error_msg);
+}
+
 Result<bool> Tablet::IntentsDbFlushFilter(
     const rocksdb::MemTable& memtable, bool write_blocked,
     std::shared_ptr<Tablet::IntentsDbFlushFilterState> state) {
@@ -1042,9 +1095,11 @@ Result<bool> Tablet::IntentsDbFlushFilter(
   }
 
   auto frontiers = memtable.Frontiers();
+  OpId memtable_op_id;
   int64_t memtable_index = std::numeric_limits<int64_t>::max();
   if (frontiers) {
-    memtable_index = down_cast<const docdb::ConsensusFrontier&>(frontiers->Largest()).op_id().index;
+    memtable_op_id = down_cast<const docdb::ConsensusFrontier&>(frontiers->Largest()).op_id();
+    memtable_index = memtable_op_id.index;
 
     if (state->largest_flushed_index.empty()) {
       // We allow to flush intents DB only after regular DB.
@@ -1093,7 +1148,14 @@ Result<bool> Tablet::IntentsDbFlushFilter(
   // without apply, so it is OK to flush the intents RocksDB.
   if (!state->HasNewData(memtable_index)) {
     VLOG_WITH_PREFIX_AND_FUNC(4) << "No new data: " << state->ToString();
-    return true;
+    // Regular DB flushed op id does not bound this flush, so the intents must be durable in WAL.
+    // See RegularDbFlushFilter for kSyncFailed.
+    if (!frontiers) {
+      return true;
+    }
+    auto wal_state = tablet_context_->WalState(memtable_op_id);
+    return wal_state == log::WalEntryState::kDurable ||
+           wal_state == log::WalEntryState::kSyncFailed;
   }
 
   // Force flush of regular DB if we were not able to flush for too long.
@@ -1286,13 +1348,9 @@ Status Tablet::OpenRegularDB(const rocksdb::Options& common_options) {
       metadata_.get(), vector_indexes_.get());
 
   regular_rocksdb_options.mem_table_flush_filter_factory = MakeMemTableFlushFilterFactory([this] {
-    {
-      std::lock_guard lock(flush_filter_mutex_);
-      if (mem_table_flush_filter_factory_) {
-        return mem_table_flush_filter_factory_();
-      }
-    }
-    return rocksdb::MemTableFilter();
+    return [this](const rocksdb::MemTable& memtable, bool) {
+      return RegularDbFlushFilter(memtable);
+    };
   });
 
   regular_rocksdb_options.listeners.push_back(
@@ -2605,6 +2663,16 @@ const std::string* Tablet::NextReadPartitionKey(
   return &partition_key;
 }
 
+bool Tablet::SwitchToNextTablet(
+    const PgsqlReadRequestMsg& pgsql_read_request, const PgsqlResponseMsg& response) const {
+  if (response.has_paging_state()) {
+    const auto& paging_state = response.paging_state();
+    VLOG_WITH_FUNC(3) << "Paging state: " << paging_state.ShortDebugString();
+    return !paging_state.has_next_partition_key();
+  }
+  return true;
+}
+
 namespace {
 
 void SetBackfillSpecForYsqlBackfill(
@@ -2649,12 +2717,19 @@ Status Tablet::CreatePagingStateForRead(const PgsqlReadRequestMsg& pgsql_read_re
   if (MayTargetMultipleTablets(pgsql_read_request, row_count)) {
     const auto* next_partition_key = NextReadPartitionKey(pgsql_read_request);
     if (next_partition_key) {
-      if (!response->has_paging_state()) {
-        // DocDB has done with the current tablet, time to switch to the next one
+      if (SwitchToNextTablet(pgsql_read_request, *response)) {
         response->mutable_paging_state()->dup_next_partition_key(*next_partition_key);
       }
       response->mutable_paging_state()->dup_next_tablet_bound(*next_partition_key);
     }
+  }
+
+  // Next partition/row key hasn't been added, neither by the DocDB nor by the above logic, remove
+  // the paging state to prevent further pagination.
+  if (response->has_paging_state() &&
+      !response->paging_state().has_next_partition_key() &&
+      !response->paging_state().has_next_row_key()) {
+    response->clear_paging_state();
   }
 
   // If there is a paging state, update the total number of rows read so far.
@@ -2779,8 +2854,8 @@ docdb::ApplyTransactionState Tablet::ApplyIntents(const TransactionApplyData& da
 
   HybridTime min_running_ht = transaction_participant_->MinRunningHybridTime();
 
-  if (TEST_sleep_before_apply_intents_) {
-    std::this_thread::sleep_for(TEST_sleep_before_apply_intents_.ToSteadyDuration());
+  if (auto sleep = TEST_sleep_before_apply_intents_.load(std::memory_order_relaxed)) {
+    std::this_thread::sleep_for(sleep.ToSteadyDuration());
   }
   // This flag enables tests to induce a situation where a transaction has committed but its intents
   // haven't yet moved to regular db for a sufficiently long period. For example, it can help a test
@@ -3175,7 +3250,14 @@ Status Tablet::AddTableInMemory(const TableInfoPB& table_info, const OpId& op_id
 
   std::optional<qlexpr::IndexInfo> index_info;
   if (table_info.has_index_info()) {
-    index_info.emplace(table_info.index_info());
+    index_info.emplace(table_info.index_info(), ht);
+  }
+
+  // A restore can add back a vector index whose storage is still being destroyed, or was left by a
+  // crash during its removal. The metadata must not list the index before the storage is gone, see
+  // RemoveTable. Blocks the apply, but only in that case.
+  if (index_info && index_info->is_vector_index()) {
+    RETURN_NOT_OK(vector_indexes_->PrepareAddIndex(table_info.table_id(), *index_info));
   }
 
   // Decided before the table is added, so that the mark goes into the superblock together with the
@@ -3198,7 +3280,9 @@ Status Tablet::AddTableInMemory(const TableInfoPB& table_info, const OpId& op_id
     auto indexed_table_info = VERIFY_RESULT(metadata_->GetTableInfo(
         index_info->indexed_table_id()));
     VLOG_WITH_PREFIX_AND_FUNC(3) << table_info_ptr->ToString();
-    RETURN_NOT_OK(vector_indexes_->CreateIndex(
+    // AddTable above keeps the existing table info for a repeated add, so an existing index stays
+    // as it is.
+    RETURN_NOT_OK(vector_indexes_->CreateIndexIfMissing(
         *table_info_ptr, indexed_table_info, state_ == State::kBootstrapping));
   }
 
@@ -3419,9 +3503,11 @@ Status Tablet::AddMultipleTables(
 }
 
 Status Tablet::RemoveTable(const std::string& table_id, const OpId& op_id) {
-  RETURN_NOT_OK(vector_indexes_->Remove(table_id));
+  auto complete_remove_vector_index = VERIFY_RESULT(vector_indexes_->Remove(table_id));
   metadata_->RemoveTable(table_id, op_id);
   RETURN_NOT_OK(metadata_->Flush());
+  // Not before the flush: bootstrap fails to open a listed index from partly deleted storage.
+  complete_remove_vector_index();
   return Status::OK();
 }
 
@@ -6816,6 +6902,12 @@ Status Tablet::GetTabletKeyRanges(
 }
 
 docdb::HistoryCutoff Tablet::AllowedHistoryCutoff() {
+  // MVCC operations this replica has not applied yet are above its safe time, and some read the
+  // history at their hybrid time, e.g. a vector index backfill (ChangeMetadataRequestPB::use_mvcc).
+  // Read before the caps below: an operation applied before this read already registered what they
+  // check, e.g. its vector index, and one applied after it is above this safe time.
+  // SafeTimeForFollower returns at once for min_allowed kMin.
+  auto safe_time = mvcc_.SafeTimeForFollower(HybridTime::kMin, CoarseTimePoint::max());
   docdb::HistoryCutoff result = {
     .cotables_cutoff_ht = HybridTime::kInvalid,
     .primary_cutoff_ht = HybridTime::kMax,
@@ -6825,6 +6917,16 @@ docdb::HistoryCutoff Tablet::AllowedHistoryCutoff() {
   }
   result.primary_cutoff_ht.MakeAtMost(snapshots_->AllowedHistoryCutoff());
   result.primary_cutoff_ht.MakeAtMost(vector_indexes_->AllowedHistoryCutoff());
+  if (!safe_time.ok()) {
+    YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 10)
+        << "Failed to get safe time, not moving history cutoff: " << safe_time.status();
+  }
+  auto safe_time_cap = safe_time.ok() ? *safe_time : HybridTime::kMin;
+  result.primary_cutoff_ht.MakeAtMost(safe_time_cap);
+  // An invalid cotables cutoff means that the tablet has none, and MakeAtMost would set one.
+  if (result.cotables_cutoff_ht) {
+    result.cotables_cutoff_ht.MakeAtMost(safe_time_cap);
+  }
   return result;
 }
 

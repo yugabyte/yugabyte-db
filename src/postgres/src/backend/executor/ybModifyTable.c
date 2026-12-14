@@ -32,6 +32,7 @@
 #include "catalog/catalog.h"
 #include "catalog/heap.h"
 #include "catalog/indexing.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_attribute.h"
 #include "catalog/pg_auth_members_d.h"
 #include "catalog/pg_authid_d.h"
@@ -111,10 +112,29 @@ YbIsSingleRowModifyTxnPlanned(PlannedStmt *pstmt, EState *estate)
 
 	Assert(ActivePortal);
 
-	return ActivePortal->stmts->length == 1 &&
-		YBCIsSingleRowModify(pstmt) &&
-		(pstmt->commandType == CMD_UPDATE ||
-		 YBCIsSingleRowTxnCapableRel((ResultRelInfo *) linitial(estate->es_opened_result_relations)));
+	if (ActivePortal->stmts->length != 1 || !YBCIsSingleRowModify(pstmt))
+		return false;
+
+	ResultRelInfo *resultRelInfo =
+		(ResultRelInfo *) linitial(estate->es_opened_result_relations);
+
+	/*
+	 * For a single-row UPDATE, the planner skips scanning the row in a few
+	 * cases, including statement-level UPDATE triggers without transition
+	 * tables.  With such triggers, the UPDATE must not use the single-shard
+	 * path, which commits the write on its own: the write has to commit or
+	 * roll back with the triggers.  A partitioned table's statement triggers
+	 * are on the root, the first opened result relation.
+	 */
+	if (pstmt->commandType == CMD_UPDATE)
+	{
+		TriggerDesc *trigdesc = resultRelInfo->ri_TrigDesc;
+
+		return !(trigdesc && (trigdesc->trig_update_before_statement ||
+							  trigdesc->trig_update_after_statement));
+	}
+
+	return YBCIsSingleRowTxnCapableRel(resultRelInfo);
 }
 
 /*
@@ -1574,6 +1594,33 @@ YBCRelInfoGetSecondaryIndicesCount(ResultRelInfo *resultRelInfo)
 	}
 
 	return count;
+}
+
+/*
+ * Returns whether inserting a row writes exactly one entry to each secondary
+ * index.
+ */
+bool
+YbSecondaryIndicesGetOneEntryPerRow(ResultRelInfo *resultRelInfo)
+{
+	for (int i = 0; i < resultRelInfo->ri_NumIndices; i++)
+	{
+		Relation	index = resultRelInfo->ri_IndexRelationDescs[i];
+		IndexInfo  *indexInfo = resultRelInfo->ri_IndexRelationInfo[i];
+
+		if (index->rd_index->indisprimary)
+			continue;
+
+		/*
+		 * Partial and not-yet-ready indexes skip rows, ybgin writes one entry
+		 * per key, and DocDB writes ybhnsw entries along with the row.
+		 */
+		if (indexInfo->ii_Predicate != NIL || !indexInfo->ii_ReadyForInserts ||
+			indexInfo->ii_Am != LSM_AM_OID)
+			return false;
+	}
+
+	return true;
 }
 
 /*

@@ -101,6 +101,7 @@ DECLARE_int32(backfill_index_client_rpc_timeout_ms);
 DECLARE_uint32(wait_for_ysql_backends_catalog_version_client_master_rpc_margin_ms);
 DECLARE_uint32(wait_for_ysql_backends_catalog_version_client_master_rpc_timeout_ms);
 DECLARE_bool(use_node_hostname_for_local_tserver);
+DECLARE_int32(ysql_ddl_rpc_timeout_sec);
 
 DEFINE_RUNTIME_PREVIEW_bool(ysql_pack_inserted_value, false,
      "Enabled packing inserted columns into a single packed value in postgres layer.");
@@ -2572,11 +2573,14 @@ void PgApiImpl::RestoreSessionState(const YbcPgSessionState& session_data) {
 Status PgApiImpl::NewCreateReplicationSlot(
     const char* slot_name, const char* plugin_name, PgOid database_oid,
     YbcPgReplicationSlotSnapshotAction snapshot_action, YbcLsnType lsn_type,
-    YbcOrderingMode ordering_mode, PgStatement** handle) {
+    YbcOrderingMode ordering_mode, const char* yb_publication_name,
+    const PgOid* yb_publication_relfilenodes, size_t yb_num_publication_tables,
+    bool yb_publication_all_tables, PgStatement** handle) {
   return AddToCurrentPgMemctx(
       std::make_unique<PgCreateReplicationSlot>(
           pg_session_, slot_name, plugin_name, database_oid, snapshot_action, lsn_type,
-          ordering_mode),
+          ordering_mode, yb_publication_name, yb_publication_relfilenodes,
+          yb_num_publication_tables, yb_publication_all_tables),
       handle);
 }
 
@@ -2611,6 +2615,25 @@ Result<cdc::InitVirtualWALForCDCResponsePB> PgApiImpl::InitVirtualWALForCDC(
 Result<cdc::GetLagMetricsResponsePB> PgApiImpl::GetLagMetrics(
     const std::string& stream_id, int64_t* lag_metric) {
   return pg_client_.GetLagMetrics(stream_id, lag_metric);
+}
+
+Status PgApiImpl::AlterPublicationAddTables(
+    PgOid database_oid, const std::string& publication_name,
+    const std::vector<PgObjectId>& tables_to_add) {
+  SCHECK(pg_txn_manager_->IsDdlMode(), IllegalState,
+         "Publication bound CDCSDK streams are being updated outside of DDL mode");
+  tserver::PgAlterPublicationAddTablesRequestPB req;
+  req.set_database_oid(database_oid);
+  req.set_publication_name(publication_name);
+  for (const auto& table_id : tables_to_add) {
+    *req.add_added_table_ids() = table_id.GetYbTableId();
+  }
+  req.set_use_regular_transaction_block(pg_txn_manager_->IsDdlModeWithRegularTransactionBlock());
+  RETURN_NOT_OK(SetupPerformOptionsForDdlIfNeeded(*pg_session_, req));
+  // Before sending: if this call times out, the abort still has to reach the master.
+  pg_txn_manager_->SetDdlHasSyscatalogChanges();
+  return pg_client_.AlterPublicationAddTables(
+      &req, CoarseMonoClock::now() + (FLAGS_ysql_ddl_rpc_timeout_sec * 1s));
 }
 
 Result<cdc::UpdatePublicationTableListResponsePB> PgApiImpl::UpdatePublicationTableList(

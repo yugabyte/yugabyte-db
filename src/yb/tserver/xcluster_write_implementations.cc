@@ -186,6 +186,12 @@ Status CombineExternalIntents(
   return provider.GetOutcome();
 }
 
+// A record's rows are written at the source's WAL op time unless the record carries its own time.
+// See CDCRecordPB::external_hybrid_time.
+uint64_t DocWriteTime(const cdc::CDCRecordPB& record) {
+  return record.has_external_hybrid_time() ? record.external_hybrid_time() : record.time();
+}
+
 Status AddRecord(
     const ProcessRecordInfo& process_record_info, const cdc::CDCRecordPB& record,
     std::unordered_set<SchemaVersion>& used_packed_schema_versions,
@@ -252,7 +258,7 @@ Status AddRecord(
       // Used only for testing external hybrid time.
       write_pair->set_external_hybrid_time(yb::kInitialHybridTimeValue);
     } else {
-      write_pair->set_external_hybrid_time(record.time());
+      write_pair->set_external_hybrid_time(DocWriteTime(record));
     }
 
     if (new_schema_version) {
@@ -351,6 +357,8 @@ class XClusterWriteImplementation : public XClusterWriteInterface {
     auto write_request = rpc::SharedMessage<LWWriteRequestPB>();
     write_request->dup_tablet_id(tablet_id);
     write_request->set_external_hybrid_time(record.time());
+    // Set on all consumer writes, but only used for producer filters on automatic mode.
+    write_request->set_xcluster_target_applied(true);
     return records_.emplace(tablet_id, TabletRequest{.request = std::move(write_request)})
         .first->second;
   }

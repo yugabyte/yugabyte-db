@@ -1245,7 +1245,7 @@ YbShouldPushdownScanKey(YbScanPlan scan_plan, AttrNumber attnum,
 		 * NOT IN will generate <> which is not a supported LSM/BTREE
 		 * operator, so it should not get to this point.
 		 */
-		return key->sk_strategy == BTEqualStrategyNumber;
+		return YbCanBindSearchArray(key->sk_strategy);
 	}
 
 	if (key->sk_flags & SK_ROW_MEMBER)
@@ -1703,9 +1703,8 @@ YbBindRowComparisonKeys(YbScanDesc ybScan, YbScanPlan scan_plan,
 		 */
 		if (subkey_index == 0)
 		{
-			AttrNumber	attno = current->sk_attno;
-			int			att_idx = YBAttnumToBmsIndex(ybScan->table,
-													attno);
+			/* passing attnum here not current->sk_attno */
+			int att_idx = YBAttnumToBmsIndex(scan_plan->target_relation, attnum);
 
 			if (fold[att_idx].type == YB_FOLD_NONE)
 				fold[att_idx].type = YB_FOLD_IS_NOT_NULL;

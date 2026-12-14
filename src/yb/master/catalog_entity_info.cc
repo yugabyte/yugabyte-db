@@ -1044,7 +1044,7 @@ qlexpr::IndexInfo TableInfo::GetIndexInfo(const TableId& index_id) const {
   auto l = LockForRead();
   for (const auto& index_info_pb : l->pb.indexes()) {
     if (index_info_pb.table_id() == index_id) {
-      return qlexpr::IndexInfo(index_info_pb);
+      return qlexpr::IndexInfo(index_info_pb, HybridTime::kInvalid);
     }
   }
   return qlexpr::IndexInfo();
@@ -1582,6 +1582,21 @@ const ReplicationSlotName CDCStreamInfo::GetCdcsdkYsqlReplicationSlotName() cons
   return ReplicationSlotName(l->pb.cdcsdk_ysql_replication_slot_name());
 }
 
+bool CDCStreamInfo::IsCdcsdkYsqlPublicationsBoundStream() const {
+  auto l = LockForRead();
+  return l->pb.cdcsdk_ysql_publications_bound_stream();
+}
+
+const std::string CDCStreamInfo::GetCdcsdkYsqlBoundPublicationName() const {
+  auto l = LockForRead();
+  return l->pb.cdcsdk_ysql_bound_publication_name();
+}
+
+bool CDCStreamInfo::CdcsdkYsqlIncludesNewTables() const {
+  auto l = LockForRead();
+  return l->pb.cdcsdk_ysql_include_new_tables();
+}
+
 bool CDCStreamInfo::IsConsistentSnapshotStream() const {
   auto l = LockForRead();
   return l->pb.has_cdcsdk_stream_metadata() &&
@@ -1651,6 +1666,15 @@ Result<std::shared_ptr<XClusterRpcTasks>> UniverseReplicationInfoBase::GetOrCrea
   xcluster_rpc_tasks_ = rpc_task;
   master_addrs_ = master_addrs;
   return rpc_task;
+}
+
+Status UniverseReplicationInfoBase::ReloadCertificates() {
+  std::shared_ptr<XClusterRpcTasks> xcluster_rpc_tasks;
+  {
+    std::lock_guard l(lock_);
+    xcluster_rpc_tasks = xcluster_rpc_tasks_;
+  }
+  return xcluster_rpc_tasks ? xcluster_rpc_tasks->ReloadCertificates() : Status::OK();
 }
 
 // ================================================================================================

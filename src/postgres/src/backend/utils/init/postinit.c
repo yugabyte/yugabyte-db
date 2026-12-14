@@ -1205,7 +1205,7 @@ InitPostgresImpl(const char *in_dbname, Oid dboid,
 										YbAuthPrefetchKind(), false, false);
 		}
 		else
-			YBCStartSysTablePrefetchingNoCache(YbAuthPrefetchKind());
+			YBCStartSysTablePrefetchingNoCache(YbAuthPrefetchKind(), false);
 		YbRegisterSysTableForPrefetching(AuthIdRelationId); /* pg_authid */
 		YbRegisterSysTableForPrefetching(DatabaseRelationId);	/* pg_database */
 
@@ -1963,7 +1963,16 @@ YbAuthPassthroughSetupGUCAndReport(Oid dboid)
 	 * to do here since this is what sets the GUC values sent to the client.
 	 */
 	if (MyProcPort != NULL)
+	{
 		process_startup_options(MyProcPort, superuser_arg(GetSessionUserId()));
+
+		/*
+		 * A reserved name in "options" has failed this logical connection,
+		 * see process_postgres_switches().
+		 */
+		if (MyProcPort->yb_has_auth_passthrough_finished)
+			return;
+	}
 
 	if (YBIsDBLogicalClientVersionMode())
 	{

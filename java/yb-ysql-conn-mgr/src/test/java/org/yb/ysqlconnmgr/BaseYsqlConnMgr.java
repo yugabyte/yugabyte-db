@@ -255,6 +255,14 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
     }
   }
 
+  // /connections is served by the YSQL webserver, which the postmaster on that node starts after
+  // the node's connection manager is already listening. waitForDatabaseToStart only verifies
+  // TSERVER_IDX, and nodes come up serially, so a test reading stats off any other node can beat
+  // that node's webserver to the port.
+  protected void waitForConnectionStats(int tserverIndex) throws Exception {
+    TestUtils.waitFor(() -> getConnectionStats(tserverIndex) != null, 30000);
+  }
+
   protected JsonObject getPool(String db_name, String user_name) throws Exception {
     return getPool(db_name, user_name, TSERVER_IDX);
   }
@@ -695,7 +703,9 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
                                            throws Exception {
     HashSet<Integer> pids = new HashSet<>();
     ResultSet rs;
-    for (int i = 0; i < 10; i++) {
+    // Right after startup few idle backends may exist, so for the non-sticky
+    // case keep sampling (bounded) until a second backend shows up.
+    for (int i = 0; i < 10 || (!expectedSticky && pids.size() < 2 && i < 200); i++) {
       rs = stmt.executeQuery("SELECT pg_backend_pid()");
       assertTrue(rs.next());
       pids.add(rs.getInt(1));
@@ -721,11 +731,9 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
     private final Thread thread;
     private volatile Exception error;
 
-    private QueuedClient() {
+    private QueuedClient(ConnectionBuilder builder) {
       thread = new Thread(() -> {
-        try (Connection conn = getConnectionBuilder()
-                .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
-                .connect();
+        try (Connection conn = builder.connect();
              Statement stmt = conn.createStatement()) {
           stmt.execute("SELECT 1");
         } catch (Exception e) {
@@ -751,7 +759,12 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
   }
 
   protected QueuedClient startQueuedClient() {
-    return new QueuedClient();
+    return startQueuedClient(getConnectionBuilder()
+        .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR));
+  }
+
+  protected QueuedClient startQueuedClient(ConnectionBuilder builder) {
+    return new QueuedClient(builder);
   }
 
   protected void assertQueuedClientServed() throws Exception {
