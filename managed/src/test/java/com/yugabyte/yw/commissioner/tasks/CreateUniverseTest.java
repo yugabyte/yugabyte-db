@@ -18,6 +18,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -25,6 +26,7 @@ import static org.mockito.Mockito.when;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.net.HostAndPort;
+import com.yugabyte.yw.cloud.InstanceTypeDiskLimitsUpdater;
 import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
 import com.yugabyte.yw.cloud.aws.AWSCloudImpl;
 import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleCreateServer;
@@ -303,7 +305,7 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
   }
 
   @Test
-  public void testCreateUniverseBackfillsInstanceTypeDiskLimits() {
+  public void testCreateUniverseBackfillsInstanceTypeDiskLimits() throws Exception {
     factory
         .forProvider(defaultProvider)
         .setValue(ProviderConfKeys.storeInstanceTypeDiskLimits.getKey(), "true");
@@ -314,6 +316,7 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
 
     TaskInfo taskInfo = submitTask(getTaskParams(true));
     assertEquals(Success, taskInfo.getTaskState());
+    app.injector().instanceOf(InstanceTypeDiskLimitsUpdater.class).awaitBackgroundUpdates();
 
     List<InstanceType.BaselineDiskLimit> limits =
         InstanceType.get(defaultProvider.getUuid(), "c5.large")
@@ -326,7 +329,7 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
   }
 
   @Test
-  public void testCreateUniverseSucceedsWhenDiskLimitsFetchFails() {
+  public void testCreateUniverseSucceedsWhenDiskLimitsFetchFails() throws Exception {
     factory
         .forProvider(defaultProvider)
         .setValue(ProviderConfKeys.storeInstanceTypeDiskLimits.getKey(), "true");
@@ -337,6 +340,23 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
 
     TaskInfo taskInfo = submitTask(getTaskParams(true));
     assertEquals(Success, taskInfo.getTaskState());
+    app.injector().instanceOf(InstanceTypeDiskLimitsUpdater.class).awaitBackgroundUpdates();
+    assertNull(
+        InstanceType.get(defaultProvider.getUuid(), "c5.large")
+            .getInstanceTypeDetails()
+            .baselineDiskLimits);
+  }
+
+  @Test
+  public void testCreateUniverseSkipsDiskLimitsWhenDisabled() throws Exception {
+    InstanceType.upsert(
+        defaultProvider.getUuid(), "c5.large", 2, 4.0, new InstanceType.InstanceTypeDetails());
+
+    TaskInfo taskInfo = submitTask(getTaskParams(true));
+    assertEquals(Success, taskInfo.getTaskState());
+    app.injector().instanceOf(InstanceTypeDiskLimitsUpdater.class).awaitBackgroundUpdates();
+
+    verify(mockAWSCloudImpl, never()).getInstanceTypeDiskLimits(any(), any(), any());
     assertNull(
         InstanceType.get(defaultProvider.getUuid(), "c5.large")
             .getInstanceTypeDetails()
