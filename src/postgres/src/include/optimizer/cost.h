@@ -370,5 +370,7 @@ extern Cost yb_run_cost_for_rows(Cost run_cost, Cost even_run_cost,
 								 double rows);
 extern void yb_cost_append_for_one_partition(PlannerInfo *root,
 											 AppendPath *apath);
+extern double yb_seqscan_parallel_ranges(PlannerInfo *root,
+										 RelOptInfo *baserel);
 
 #endif							/* COST_H */

@@ -20,6 +20,7 @@ delete from queries;
 --   4xxxx: clustered IN-list key probes
 --   5xxxx: seeknext-style contiguous index ranges
 --   6xxxx: narrow ybctid-projecting Parallel Index Scan width probes
+--   7xxxx: Seq Scan of a table in one parallel range at the default range size
 
 -- range queries.
 insert into queries (qid, query)
@@ -145,6 +146,11 @@ from colocations c_colo,
 insert into queries values
     (60001, $$select ybctid, a from ce.r where pk <= 1000$$),
     (61001, $$select ybctid, a from ce.rC where pk <= 1000$$);
+
+-- Parallel Seq Scan of a table smaller than the default parallel range size.
+insert into queries values
+    (70001, $$select * from sn.r$$),
+    (71001, $$select * from sn.rC$$);
 
 -- Block 1 (baseline): force parallel paths to surface estimation errors.
 -- Range-size-vs-loops policy: if a block's range count creates per-executor
@@ -290,6 +296,47 @@ where "Total Estimates" <> 'passed' or "Field Layout" <> 'passed'
 order by qid, nid;
 
 reset parallel_leader_participation;
+
+-- Block 4: the planner's own number of workers.  Unlike force,
+-- yb_test_force_parallel = prefer keeps the computed number of workers,
+-- which is limited to the executors that the parallel ranges of the scan can
+-- keep busy: the ranges of the table for a sequential scan, and the ranges
+-- that the index conditions cover for an index scan (#37392).  The IN-list
+-- categories (3xxxx, 4xxxx) are left out: the number of ranges that their
+-- elements fall in is an estimate that takes the elements as spread evenly.
+set yb_test_force_parallel = prefer;
+
+-- should not return any row: no parallel scan has fewer requests than
+-- executors.  At the default range size the index conditions of these
+-- queries cover one range, and so do the tables of the sn schema.
+select qid, nid, "Node Type", "Index Name",
+       "Planned Loops" plan_loops, "Actual Total Roundtrips" act_total
+from check_roundtrip_estimates
+where "Node Type" like 'Parallel%'
+  and "Actual Total Roundtrips" < "Planned Loops"
+  and qid / 10000 not in (3, 4)
+order by qid, nid;
+
+-- With smaller ranges the same queries get parallel scans.
+set yb_parallel_range_size = 1048576;
+
+-- should not return any row
+select qid, nid, "Node Type", "Index Name",
+       "Planned Loops" plan_loops, "Actual Total Roundtrips" act_total
+from check_roundtrip_estimates
+where "Node Type" like 'Parallel%'
+  and "Actual Total Roundtrips" < "Planned Loops"
+  and qid / 10000 not in (3, 4)
+order by qid, nid;
+
+select "Node Type" like '%Seq Scan' is_seq_scan, count(*) > 0 has_parallel_scans
+from check_roundtrip_estimates
+where "Node Type" like 'Parallel%'
+  and qid / 10000 not in (3, 4)
+group by 1 order by 1;
+
+reset yb_parallel_range_size;
+reset yb_test_force_parallel;
 
 drop table baseline_scan_nodes;
 
