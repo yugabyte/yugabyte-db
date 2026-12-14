@@ -1208,6 +1208,14 @@ ApplyLauncherForgetWorkerStartTime(Oid subid)
 void
 AtEOXact_ApplyLauncher(bool isCommit)
 {
+	/*
+	 * YB: only a committed DDL makes the launcher forget its probe times.  The
+	 * exchange is a full barrier, so the launcher sees the flag once the wakeup
+	 * below reaches it.
+	 */
+	if (IsYugaByteEnabled() && isCommit && on_commit_launcher_wakeup)
+		pg_atomic_exchange_u32(&LogicalRepCtx->yb_forget_probe_times, 1);
+
 	if (isCommit)
 	{
 		if (on_commit_launcher_wakeup)
@@ -1229,13 +1237,6 @@ ApplyLauncherWakeupAtCommit(void)
 {
 	if (!on_commit_launcher_wakeup)
 		on_commit_launcher_wakeup = true;
-
-	/*
-	 * YB: set before commit; if the transaction aborts, the launcher only
-	 * probes once more than it needed to.
-	 */
-	if (IsYugaByteEnabled())
-		pg_atomic_write_u32(&LogicalRepCtx->yb_forget_probe_times, 1);
 }
 
 /*
