@@ -52,22 +52,12 @@ typedef struct YbFuncDep
 	List	   *determinant_ecs;	/* parallel to determinants */
 } YbFuncDep;
 
-/* Answer to "do the kept clauses imply this clause?" */
-typedef enum YbImplication
-{
-	YB_CLAUSE_NOT_IMPLIED,		/* cannot tell, or the clause adds a bound */
-	YB_CLAUSE_IMPLIED,			/* true for every row the kept clauses allow */
-	YB_CLAUSE_REFUTED			/* false for every such row */
-} YbImplication;
-
 extern PGDLLIMPORT bool yb_enable_implied_clause_detection;
 
 extern YbFuncDep *yb_find_func_dep(PlannerInfo *root, RelOptInfo *rel,
 								   AttrNumber attnum, Node *expr);
 extern Node *yb_func_dep_value(PlannerInfo *root, YbFuncDep *fd, List *kept,
 							   Node *self, bool for_estimate, bool *all_const);
-extern YbImplication yb_clause_implied_by(PlannerInfo *root, Node *node,
-										  List *kept);
 extern bool yb_equality_pins_dependent(PlannerInfo *root, Node *node,
 									   Node *dependent, List *kept);
 extern List *yb_remove_implied_clauses(PlannerInfo *root, List *clauses,
