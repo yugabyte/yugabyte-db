@@ -671,6 +671,22 @@ public class UpgradeUniverseHandler {
   }
 
   public UUID rotateCerts(CertsRotateParams requestParams, Customer customer, Universe universe) {
+    return rotateCerts(requestParams, customer, universe, false, false);
+  }
+
+  /**
+   * Rotates certs. The newSelfSigned arguments are for callers that resolved a new self-signed CA
+   * themselves in prechecks-only mode; request bodies bind straight into CertsRotateParams, so the
+   * params' own values for these fields are never trusted.
+   */
+  public UUID rotateCerts(
+      CertsRotateParams requestParams,
+      Customer customer,
+      Universe universe,
+      boolean newSelfSignedRootCA,
+      boolean newSelfSignedClientRootCA) {
+    requestParams.newSelfSignedRootCA = newSelfSignedRootCA;
+    requestParams.newSelfSignedClientRootCA = newSelfSignedClientRootCA;
 
     // Restore explicitly set null values for rootCA and clientRootCA
     // This ensures that when a user explicitly sets these to null, they are preserved
@@ -697,7 +713,8 @@ public class UpgradeUniverseHandler {
     UserIntent userIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
     // A prechecks-only run must not leave new certificates behind. Instead of generating a CA it
     // marks it as new, which CertsRotateParams validates as a rotation to a new self-signed CA.
-    // Prechecks lose nothing: only user-supplied CustomCertHostPath certs are checked on nodes.
+    // No node check is lost: only user-supplied CustomCertHostPath certs are checked on nodes, and
+    // CertsRotate skips that check for a CA marked as new.
     boolean createCerts = !requestParams.isRunOnlyPrechecks();
 
     if (userIntent.enableNodeToNodeEncrypt) {
@@ -713,6 +730,17 @@ public class UpgradeUniverseHandler {
               requestParams.rootCA,
               universe.getUniverseUUID());
         } else {
+          // The generated CA would differ from the requested clientRootCA. Reject it here, since
+          // rootCA is set to clientRootCA below and CertsRotateParams would find them equal. A
+          // caller that passed newSelfSignedRootCA gets the new CA as its clientRootCA too.
+          if (!newSelfSignedRootCA
+              && requestParams.rootAndClientRootCASame
+              && requestParams.getRawClientRootCA() != null) {
+            throw new PlatformServiceException(
+                BAD_REQUEST,
+                "RootCA and ClientRootCA cannot be different when rootAndClientRootCASame is"
+                    + " true.");
+          }
           requestParams.newSelfSignedRootCA = true;
         }
       }

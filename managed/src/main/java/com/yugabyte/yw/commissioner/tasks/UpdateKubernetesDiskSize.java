@@ -13,6 +13,7 @@ import com.nimbusds.oauth2.sdk.util.MapUtils;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.CanRollback;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.common.KubernetesManagerFactory;
@@ -37,6 +38,8 @@ import lombok.extern.slf4j.Slf4j;
 @Retryable
 // Opts out of the rollback inherited from EditKubernetesUniverse: k8s cannot shrink a grown PVC.
 @CanRollback(enabled = false)
+// run() doesn't go through EditKubernetesUniverse's precheck path.
+@PrechecksOnly(enabled = false)
 public class UpdateKubernetesDiskSize extends EditKubernetesUniverse {
 
   private YbcManager ybcManager;
@@ -63,12 +66,6 @@ public class UpdateKubernetesDiskSize extends EditKubernetesUniverse {
   // The disk resize pushes no universe key, so it needs no KMS check.
   @Override
   protected boolean rollsMasterPods(Universe universe) {
-    return false;
-  }
-
-  // run() doesn't go through EditKubernetesUniverse's precheck path.
-  @Override
-  public boolean supportsRunOnlyPrechecks() {
     return false;
   }
 

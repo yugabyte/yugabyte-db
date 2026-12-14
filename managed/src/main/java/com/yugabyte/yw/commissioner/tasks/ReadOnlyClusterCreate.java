@@ -15,8 +15,8 @@ import com.google.common.collect.ImmutableMap;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.CanRollback;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
-import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.common.DnsManager;
 import com.yugabyte.yw.common.PlacementInfoUtil;
@@ -35,8 +35,8 @@ import lombok.extern.slf4j.Slf4j;
 @Abortable
 @Retryable
 @CanRollback
-public class ReadOnlyClusterCreate extends UniverseDefinitionTaskBase
-    implements SupportsRunOnlyPrechecks {
+@PrechecksOnly
+public class ReadOnlyClusterCreate extends UniverseDefinitionTaskBase {
 
   @Inject
   protected ReadOnlyClusterCreate(BaseTaskDependencies baseTaskDependencies) {

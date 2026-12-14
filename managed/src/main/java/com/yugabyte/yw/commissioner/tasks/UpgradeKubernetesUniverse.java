@@ -11,7 +11,7 @@
 package com.yugabyte.yw.commissioner.tasks;
 
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
-import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.KubernetesCommandExecutor.CommandType;
 import com.yugabyte.yw.common.KubernetesUtil;
@@ -37,8 +37,8 @@ import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
-public class UpgradeKubernetesUniverse extends KubernetesTaskBase
-    implements SupportsRunOnlyPrechecks {
+@PrechecksOnly
+public class UpgradeKubernetesUniverse extends KubernetesTaskBase {
   private final OperatorStatusUpdater kubernetesStatus;
 
   @Inject

@@ -273,8 +273,8 @@ def process_visibility_in_schemas_and_properties():
                 add_visibility_desc(schema, visibility)
 
             # process properties
-            if "properties" in schema:
-                for prop_name, prop in schema["properties"].items():
+            for props in schema_property_maps(schema):
+                for prop_name, prop in props.items():
                     if has_visibility(prop, visibility):
                         if X_YBA_API_SINCE not in prop:
                             props_with_errors.append((prop_name, schema_name))
@@ -460,6 +460,18 @@ def has_visibility(obj, visibility):
 # checks if this object has the x-yba-api-visibility defined
 def has_visibility_defined(obj):
     return X_YBA_API_VISIBILITY in obj
+
+
+# returns the property maps of a schema: its own, and those of its inline allOf members. A $ref
+# member is a schema of its own and is processed under its own name.
+def schema_property_maps(schema):
+    maps = []
+    if schema.get("properties"):
+        maps.append(schema["properties"])
+    for entry in schema.get("allOf") or []:
+        if isinstance(entry, dict) and entry.get("properties"):
+            maps.append(entry["properties"])
+    return maps
 
 
 # adds a deprecated or preview message to given obj's description

@@ -789,7 +789,9 @@ public class UniverseManagementHandler extends ApiControllerUtils {
 
     // start the add cluster task
     UUID taskUUID = universeCRUDHandler.createCluster(customer, dbUniverse, v1Params);
-    return new YBATask().resourceUuid(newReadReplica.uuid).taskUuid(taskUUID);
+    // A prechecks-only run never creates the cluster, so its UUID would name nothing.
+    UUID resourceUUID = v1Params.runOnlyPrechecks ? null : newReadReplica.uuid;
+    return new YBATask().resourceUuid(resourceUUID).taskUuid(taskUUID);
   }
 
   // Drop settings cloned from a dedicated primary onto a non-dedicated cluster.

@@ -512,8 +512,11 @@ public class CertsRotateParams extends UpgradeTaskParams {
           Status.BAD_REQUEST, "rootAndClientRootCASame cannot be false for Kubernetes universes.");
     }
 
-    if (userIntent.useNodeToNodeClientCerts && rootCA != null) {
-      RpcClientCert.validateRootCA(rootCA);
+    // In prechecks-only mode a new self-signed CA is only marked, and rootCA is null or still the
+    // current CA. Validate it as no supported CA, so that it fails as the real rotation does.
+    boolean newSelfSignedCA = newSelfSignedRootCA || newSelfSignedClientRootCA;
+    if (userIntent.useNodeToNodeClientCerts && (rootCA != null || newSelfSignedCA)) {
+      RpcClientCert.validateRootCA(newSelfSignedCA ? null : rootCA);
     }
 
     UUID currentRootCA = universe.getUniverseDetails().rootCA;

@@ -2,6 +2,8 @@
 
 package com.yugabyte.yw.commissioner.tasks;
 
+import static org.hamcrest.CoreMatchers.containsString;
+import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
@@ -67,9 +69,12 @@ public class DeleteBackupScheduleTest extends CommissionerBaseTest {
       params.scheduleParams = scheduleParams;
       params.customerUUID = defaultCustomer.getUuid();
       params.scheduleUUID = scheduleUUID;
-      // The universe lock throws before it locks anything for a prechecks-only run. A universe
-      // that's already locked can't stand in: the submit itself rejects it.
-      params.setRunOnlyPrechecks(failUniverseLock);
+      if (failUniverseLock) {
+        // The universe lock rejects a retry of any task but the universe's last one, which the
+        // submit doesn't check. A universe that's already locked can't stand in: the submit itself
+        // rejects it.
+        params.setPreviousTaskUUID(createFailedTask().getUuid());
+      }
       UUID taskUUID = commissioner.submit(TaskType.DeleteBackupSchedule, params);
       TestUtils.setFakeHttpContext(defaultUser);
       CustomerTask.create(
@@ -84,6 +89,16 @@ public class DeleteBackupScheduleTest extends CommissionerBaseTest {
       assertNull(e.getMessage());
     }
     return null;
+  }
+
+  /** A failed delete task that isn't recorded as the universe's last task. */
+  private TaskInfo createFailedTask() {
+    TaskInfo taskInfo = new TaskInfo(TaskType.DeleteBackupSchedule, null);
+    taskInfo.setOwner("test");
+    taskInfo.setTaskState(TaskInfo.State.Failure);
+    taskInfo.setTaskParams(Json.newObject());
+    taskInfo.save();
+    return taskInfo;
   }
 
   private Schedule createSchedule(boolean pointInTimeRestore) {
@@ -115,6 +130,7 @@ public class DeleteBackupScheduleTest extends CommissionerBaseTest {
     TaskInfo tInfo = submitTask(schedule, true /* failUniverseLock */);
 
     assertEquals(TaskInfo.State.Failure, tInfo.getTaskState());
+    assertThat(tInfo.getErrorMessage(), containsString("can be retried"));
     schedule = Schedule.getOrBadRequest(defaultCustomer.getUuid(), scheduleUUID);
     // Untouched and released, so that a later delete can run.
     assertEquals(State.Active, schedule.getStatus());

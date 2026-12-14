@@ -14,8 +14,8 @@ import static play.mvc.Http.Status.BAD_REQUEST;
 
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
-import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.common.NodeActionType;
@@ -31,7 +31,8 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 @Retryable
 @Abortable
-public class DecommissionNode extends EditUniverseTaskBase implements SupportsRunOnlyPrechecks {
+@PrechecksOnly
+public class DecommissionNode extends EditUniverseTaskBase {
 
   @Inject
   protected DecommissionNode(BaseTaskDependencies baseTaskDependencies) {
@@ -119,10 +120,10 @@ public class DecommissionNode extends EditUniverseTaskBase implements SupportsRu
         taskParams().getUniverseUUID());
     checkUniverseVersion();
 
-    Universe universe =
-        lockAndFreezeUniverseForUpdate(
-            taskParams().expectedUniverseVersion, this::freezeUniverseInTxn);
     try {
+      Universe universe =
+          lockAndFreezeUniverseForUpdate(
+              taskParams().expectedUniverseVersion, this::freezeUniverseInTxn);
       NodeDetails currentNode = universe.getNode(taskParams().nodeName);
       if (isFirstTry()) {
         if (currentNode == null) {
@@ -170,6 +171,7 @@ public class DecommissionNode extends EditUniverseTaskBase implements SupportsRu
       log.error("Error executing task {} with error='{}'.", getName(), t.getMessage(), t);
       throw t;
     } finally {
+      releaseReservedNodes();
       unlockUniverseForUpdate();
     }
     log.info("Finished {} task.", getName());

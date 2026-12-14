@@ -18,6 +18,7 @@ import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static play.mvc.Http.Status.BAD_REQUEST;
 
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
@@ -238,6 +239,40 @@ public class UpgradeUniverseHandlerTest extends FakeDBApplication {
       assertEquals(generatedCA, captor.getValue().rootCA);
       assertEquals(generatedCA, captor.getValue().getClientRootCA());
     }
+  }
+
+  // With the CAs the same and no CA yet, only the createCerts guard keeps toggleTls from looking up
+  // a null rootCA for the legacy client certificate.
+  @Test
+  @Parameters({"true", "false"})
+  public void testToggleTlsPrechecksOnlySameRootAndClientRootCA(boolean enableNodeToNodeEncrypt) {
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.TlsToggle);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+    Customer c = ModelFactory.testCustomer();
+    Universe u = ModelFactory.createUniverse(c.getId());
+    TlsToggleParams params = new TlsToggleParams();
+    params.setUniverseUUID(u.getUniverseUUID());
+    params.clusters = u.getUniverseDetails().clusters;
+    params.upgradeOption = UpgradeTaskParams.UpgradeOption.NON_ROLLING_UPGRADE;
+    params.enableNodeToNodeEncrypt = enableNodeToNodeEncrypt;
+    params.enableClientToNodeEncrypt = true;
+    params.rootAndClientRootCASame = true;
+    params.runOnlyPrechecks = true;
+
+    try (MockedStatic<CertificateHelper> mockedCertificateHelper =
+        mockStatic(CertificateHelper.class)) {
+      handler.toggleTls(params, c, u);
+      mockedCertificateHelper.verify(
+          () -> CertificateHelper.createClientCertificate(any(), any(), any()), never());
+    }
+
+    ArgumentCaptor<TlsToggleParams> captor = ArgumentCaptor.forClass(TlsToggleParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.TlsToggle), captor.capture());
+    verify(mockCertificateHelper, never()).createRootCA(any(), anyString(), any());
+    verify(mockCertificateHelper, never()).createClientRootCA(any(), anyString(), any());
+    assertNull(captor.getValue().rootCA);
+    assertNull(captor.getValue().getClientRootCA());
   }
 
   @Test
@@ -2261,6 +2296,93 @@ public class UpgradeUniverseHandlerTest extends FakeDBApplication {
     assertEquals(CertsRotateParams.CertRotationType.RootCert, captured.rootCARotationType);
   }
 
+  // The real rotation generates the CA first and then rejects it, so the prechecks must too.
+  @Test
+  public void testRotateCertsKubernetesPrechecksOnlyRejectsNewCAWithNodeToNodeClientCerts()
+      throws IOException, NoSuchAlgorithmException {
+    when(mockRuntimeConfigFactory.staticApplicationConf()).thenReturn(app.config());
+    Customer c = ModelFactory.testCustomer();
+    UUID certManagerRootCA = UUID.randomUUID();
+    String certBasePath = TestHelper.TMP_PATH + "/" + UUID.randomUUID();
+    TestHelper.createTempFile(certBasePath, "test.crt", "test-cert");
+    CertificateInfo.create(
+        certManagerRootCA,
+        c.getUuid(),
+        "cert-manager-cert",
+        new Date(),
+        new Date(),
+        "privateKey",
+        certBasePath + "/test.crt",
+        CertConfigType.K8SCertManager);
+    Universe u = createKubernetesUniverseInternal(c, null, true, false, "2026.1.0.0-b1");
+    u =
+        Universe.saveDetails(
+            u.getUniverseUUID(),
+            universe -> {
+              UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+              details.getPrimaryCluster().userIntent.useNodeToNodeClientCerts = true;
+              details.rootCA = certManagerRootCA;
+            });
+
+    // rotateCerts leaves rootCA null; tlsConfigUpdate with createNewRootCA passes the current one.
+    for (UUID requestRootCA : new UUID[] {null, certManagerRootCA}) {
+      CertsRotateParams params = new CertsRotateParams();
+      params.setUniverseUUID(u.getUniverseUUID());
+      params.clusters = u.getUniverseDetails().clusters;
+      params.rootCA = requestRootCA;
+      params.rootAndClientRootCASame = true;
+      params.runOnlyPrechecks = true;
+      Universe universe = u;
+      PlatformServiceException exception =
+          assertThrows(
+              PlatformServiceException.class,
+              () ->
+                  handler.rotateCerts(
+                      params,
+                      c,
+                      universe,
+                      requestRootCA != null /* newSelfSignedRootCA */,
+                      false /* newSelfSignedClientRootCA */));
+      assertEquals(BAD_REQUEST, exception.getHttpStatus());
+      assertEquals(
+          "useNodeToNodeClientCerts requires a K8SCertManager root CA", exception.getMessage());
+    }
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any(ITaskParams.class));
+  }
+
+  // The real rotation generates a rootCA that differs from the requested clientRootCA.
+  @Test
+  public void testRotateCertsPrechecksOnlyRejectsNewRootCAWithClientRootCA() {
+    when(mockRuntimeConfigFactory.staticApplicationConf()).thenReturn(app.config());
+    Customer c = ModelFactory.testCustomer();
+    for (CloudType cloudType : new CloudType[] {CloudType.aws, CloudType.kubernetes}) {
+      Universe u =
+          Universe.saveDetails(
+              ModelFactory.createUniverse("certs-" + cloudType, c.getId()).getUniverseUUID(),
+              universe -> {
+                UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+                details.getPrimaryCluster().userIntent.providerType = cloudType;
+                details.getPrimaryCluster().userIntent.enableNodeToNodeEncrypt = true;
+                details.getPrimaryCluster().userIntent.enableClientToNodeEncrypt = true;
+              });
+      CertsRotateParams params = new CertsRotateParams();
+      params.setUniverseUUID(u.getUniverseUUID());
+      params.clusters = u.getUniverseDetails().clusters;
+      params.rootCA = null;
+      params.setClientRootCA(UUID.randomUUID());
+      params.rootAndClientRootCASame = true;
+      params.runOnlyPrechecks = true;
+
+      PlatformServiceException exception =
+          assertThrows(PlatformServiceException.class, () -> handler.rotateCerts(params, c, u));
+      assertEquals(BAD_REQUEST, exception.getHttpStatus());
+      assertEquals(
+          "RootCA and ClientRootCA cannot be different when rootAndClientRootCASame is true.",
+          exception.getMessage());
+    }
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any(ITaskParams.class));
+  }
+
   @Test
   public void testRotateCertsPrechecksOnlyCreatesNoClientRootCA()
       throws IOException, NoSuchAlgorithmException {
@@ -2303,6 +2425,61 @@ public class UpgradeUniverseHandlerTest extends FakeDBApplication {
     params.rootAndClientRootCASame = false;
     params.runOnlyPrechecks = true;
 
+    handler.rotateCerts(params, c, u);
+
+    ArgumentCaptor<CertsRotateParams> captor = ArgumentCaptor.forClass(CertsRotateParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.CertsRotate), captor.capture());
+    verify(mockCertificateHelper, never()).createClientRootCA(any(), anyString(), any());
+    CertsRotateParams captured = captor.getValue();
+    assertTrue(captured.newSelfSignedClientRootCA);
+    assertEquals(CertsRotateParams.CertRotationType.RootCert, captured.clientRootCARotationType);
+  }
+
+  // With the CAs the same and the rootCA rotated to a new self-signed one, only the createCerts
+  // guard keeps rotateCerts from looking up a null clientRootCA for the legacy client certificate.
+  @Test
+  public void testRotateCertsPrechecksOnlySameRootAndClientRootCA()
+      throws IOException, NoSuchAlgorithmException {
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.CertsRotate);
+    when(mockCommissioner.submit(any(TaskType.class), any(ITaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+    when(mockRuntimeConfigFactory.staticApplicationConf()).thenReturn(app.config());
+
+    UUID existingRootCA = UUID.randomUUID();
+    Customer c = ModelFactory.testCustomer();
+    Universe u = ModelFactory.createUniverse(c.getId());
+    u =
+        Universe.saveDetails(
+            u.getUniverseUUID(),
+            universe -> {
+              UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+              details.getPrimaryCluster().userIntent.providerType = CloudType.aws;
+              details.getPrimaryCluster().userIntent.enableNodeToNodeEncrypt = true;
+              details.getPrimaryCluster().userIntent.enableClientToNodeEncrypt = true;
+              details.rootCA = existingRootCA;
+              details.rootAndClientRootCASame = true;
+              universe.setUniverseDetails(details);
+            });
+    String certBasePath = TestHelper.TMP_PATH + "/" + UUID.randomUUID();
+    TestHelper.createTempFile(certBasePath, "test.crt", "test-cert");
+    CertificateInfo.create(
+        existingRootCA,
+        c.getUuid(),
+        "test-cert",
+        new Date(),
+        new Date(),
+        "privateKey",
+        certBasePath + "/test.crt",
+        CertConfigType.SelfSigned);
+
+    CertsRotateParams params = new CertsRotateParams();
+    params.setUniverseUUID(u.getUniverseUUID());
+    params.clusters = u.getUniverseDetails().clusters;
+    params.rootCA = null;
+    params.setClientRootCA(null);
+    params.rootAndClientRootCASame = true;
+    params.runOnlyPrechecks = true;
+
     try (MockedStatic<CertificateHelper> mockedCertificateHelper =
         mockStatic(CertificateHelper.class)) {
       handler.rotateCerts(params, c, u);
@@ -2312,10 +2489,14 @@ public class UpgradeUniverseHandlerTest extends FakeDBApplication {
 
     ArgumentCaptor<CertsRotateParams> captor = ArgumentCaptor.forClass(CertsRotateParams.class);
     verify(mockCommissioner).submit(eq(TaskType.CertsRotate), captor.capture());
+    verify(mockCertificateHelper, never()).createRootCA(any(), anyString(), any());
     verify(mockCertificateHelper, never()).createClientRootCA(any(), anyString(), any());
     CertsRotateParams captured = captor.getValue();
+    // verifyParams keeps the current rootCA; newSelfSignedRootCA marks the rotation.
+    assertEquals(existingRootCA, captured.rootCA);
+    assertTrue(captured.newSelfSignedRootCA);
     assertTrue(captured.newSelfSignedClientRootCA);
-    assertEquals(CertsRotateParams.CertRotationType.RootCert, captured.clientRootCARotationType);
+    assertEquals(CertsRotateParams.CertRotationType.RootCert, captured.rootCARotationType);
   }
 
   @Test

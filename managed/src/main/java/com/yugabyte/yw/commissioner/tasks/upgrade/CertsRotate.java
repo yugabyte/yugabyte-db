@@ -4,8 +4,8 @@ package com.yugabyte.yw.commissioner.tasks.upgrade;
 
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
-import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
@@ -45,7 +45,8 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 @Abortable
 @Retryable
-public class CertsRotate extends UpgradeTaskBase implements SupportsRunOnlyPrechecks {
+@PrechecksOnly
+public class CertsRotate extends UpgradeTaskBase {
 
   @Inject
   protected CertsRotate(BaseTaskDependencies baseTaskDependencies) {
@@ -320,11 +321,17 @@ public class CertsRotate extends UpgradeTaskBase implements SupportsRunOnlyPrech
   public void createCheckCertificateConfigTask(Universe universe) {
     MastersAndTservers nodes = getNodesToBeRestarted();
     Set<NodeDetails> allNodes = toOrderedSet(nodes.asPair());
+    // For a CA that a prechecks-only run marks as new, the params still hold the current CA, which
+    // the rotation replaces. getClientRootCA() returns rootCA when the two are the same.
+    boolean newRootCA = taskParams().newSelfSignedRootCA;
+    boolean newClientRootCA =
+        taskParams().newSelfSignedClientRootCA
+            || (newRootCA && taskParams().rootAndClientRootCASame);
     createCheckCertificateConfigTask(
         taskParams().clusters,
         allNodes,
-        taskParams().rootCA,
-        taskParams().getClientRootCA(),
+        newRootCA ? null : taskParams().rootCA,
+        newClientRootCA ? null : taskParams().getClientRootCA(),
         universe.getUniverseDetails().getPrimaryCluster().userIntent.enableClientToNodeEncrypt,
         NodeManager.YUGABYTE_USER);
   }

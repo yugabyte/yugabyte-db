@@ -92,8 +92,9 @@ public class {{classname}} {
   public {{#returnType}}{{{.}}} {{/returnType}}{{^returnType}}void {{/returnType}}{{operationId}}({{#allParams}}{{>nullable_var_annotations}} {{{dataType}}} {{paramName}}{{^-last}}, {{/-last}}{{/allParams}}) throws ApiException {
     {{#returnType}}return {{/returnType}}{{operationId}}WithHttpInfo({{#allParams}}{{paramName}}{{^-last}}, {{/-last}}{{/allParams}}){{#returnType}}.getData(){{/returnType}};
   }
-  {{! YBA: keep the signature an operation had before an optional parameter marked
-      x-yba-api-added-optional-param was added, so existing callers still compile. The section
+  {{! YBA: keep the signatures an operation had before an optional parameter marked
+      x-yba-api-added-optional-param was added, so existing callers still compile; the
+      WithHttpInfo method gets the same overload further down. The section
       renders once per marked parameter, so an operation may have only one. Path parameters
       come first, so the first parameter is never the omitted one. Inside the section the context
       is the parameter, whose isDeprecated shadows the operation's, so the overload isn't marked
@@ -223,6 +224,23 @@ public class {{classname}} {
                                {{#headerParams}}{{#-first}}localVarHeaderParams{{/-first}}{{/headerParams}}{{^headerParams}}new LinkedHashMap<>(){{/headerParams}}, {{#cookieParams}}{{#-first}}localVarCookieParams{{/-first}}{{/cookieParams}}{{^cookieParams}}new LinkedHashMap<>(){{/cookieParams}}, {{#formParams}}{{#-first}}localVarFormParams{{/-first}}{{/formParams}}{{^formParams}}new LinkedHashMap<>(){{/formParams}}, localVarAccept, localVarContentType,
                                {{#hasAuthMethods}}localVarAuthNames{{/hasAuthMethods}}{{^hasAuthMethods}}null{{/hasAuthMethods}}, {{#returnType}}localVarReturnType{{/returnType}}{{^returnType}}null{{/returnType}}, {{#bodyParam}}{{#isNullable}}true{{/isNullable}}{{^isNullable}}false{{/isNullable}}{{/bodyParam}}{{^bodyParam}}false{{/bodyParam}});
   }
+  {{^vendorExtensions.x-group-parameters}}
+  {{! YBA: the WithHttpInfo counterpart of the overload above. }}
+  {{#allParams}}
+  {{#vendorExtensions.x-yba-api-added-optional-param}}
+
+  /**
+   * {{summary}}
+   * Sends {{paramName}} as null.
+   * @return ApiResponse&lt;{{returnType}}{{^returnType}}Void{{/returnType}}&gt;
+   * @throws ApiException if fails to make API call
+   */
+  public ApiResponse<{{{returnType}}}{{^returnType}}Void{{/returnType}}> {{operationId}}WithHttpInfo({{#allParams}}{{^vendorExtensions.x-yba-api-added-optional-param}}{{^-first}}, {{/-first}}{{>nullable_var_annotations}} {{{dataType}}} {{paramName}}{{/vendorExtensions.x-yba-api-added-optional-param}}{{/allParams}}) throws ApiException {
+    return {{operationId}}WithHttpInfo({{#allParams}}{{^-first}}, {{/-first}}{{#vendorExtensions.x-yba-api-added-optional-param}}null{{/vendorExtensions.x-yba-api-added-optional-param}}{{^vendorExtensions.x-yba-api-added-optional-param}}{{paramName}}{{/vendorExtensions.x-yba-api-added-optional-param}}{{/allParams}});
+  }
+  {{/vendorExtensions.x-yba-api-added-optional-param}}
+  {{/allParams}}
+  {{/vendorExtensions.x-group-parameters}}
   {{#vendorExtensions.x-group-parameters}}
 
   public class API{{operationId}}Request {

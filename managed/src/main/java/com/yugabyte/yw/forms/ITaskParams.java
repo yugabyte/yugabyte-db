@@ -20,4 +20,9 @@ public interface ITaskParams {
   UUID getOriginalTaskUUID();
 
   UUID getTargetUuid(TaskType taskType);
+
+  /** Whether the submitter asked to run only the task's prechecks. */
+  default boolean requestsOnlyPrechecks() {
+    return false;
+  }
 }
