@@ -195,7 +195,8 @@ public class RemoveTabletServers extends UniverseTaskBase {
    * Tries to remove every registry entry whose address is one of the node's IPs. Usually one entry;
    * more when an earlier tserver's dead entry has the same address, such as a Kubernetes pod name
    * reused after a scale down and up.
-   * Returns true when the node is finished: each entry was removed, was already gone, or was
+   *
+   * <p>Returns true when the node is finished: each entry was removed, was already gone, or was
    * refused for a reason that does not clear with time (logged; the entry stays). Returns false
    * when the node needs another try: the master refused an entry for a reason that clears with
    * time, or the call failed.
