@@ -773,15 +773,6 @@ begin_replication_step(void)
 	if (!IsTransactionState())
 	{
 		StartTransactionCommand();
-
-		/*
-		 * YB: report the catalog version this transaction runs on until the
-		 * worker goes idle, so that DDL waiting for backends on older
-		 * versions (CREATE INDEX without object locking) waits for it, as it
-		 * does for a PostgresMain backend inside a transaction.
-		 */
-		if (IsYugaByteEnabled())
-			yb_pgstat_set_has_catalog_version(true);
 		maybe_reread_subscription();
 	}
 
@@ -3870,9 +3861,6 @@ apply_handle_truncate(StringInfo s)
 	ListCell   *lc;
 	LOCKMODE	lockmode = AccessExclusiveLock;
 
-	/* YB declarations */
-	bool		yb_separate_ddl_txn = false;
-
 	/*
 	 * Quick return if we are skipping data modification changes or handling
 	 * streamed transactions.
@@ -3952,58 +3940,34 @@ apply_handle_truncate(StringInfo s)
 	}
 
 	/*
-	 * YB: TRUNCATE is a DDL here, so join the surrounding transaction when that
-	 * is supported, otherwise run a separate DDL transaction - in which case
-	 * TRUNCATE mixed with DML no longer applies atomically.
+	 * YB: TRUNCATE is a DDL here.  It runs in the surrounding transaction, so
+	 * it applies atomically with the transaction's DML, and an error aborts
+	 * both.
 	 */
 	if (IsYugaByteEnabled())
-	{
-		yb_separate_ddl_txn = !YBIsDdlTransactionBlockEnabled();
-		if (yb_separate_ddl_txn)
-			YBIncrementDdlNestingLevel(YB_DDL_MODE_VERSION_INCREMENT);
-		else
-			YBAddDdlTxnState(YB_DDL_MODE_VERSION_INCREMENT);
-	}
+		YBAddDdlTxnState(YB_DDL_MODE_VERSION_INCREMENT);
 
-	PG_TRY();
-	{
-		/*
-		 * Even if we used CASCADE on the upstream primary we explicitly default
-		 * to replaying changes without further cascading. This might be later
-		 * changeable with a user specified option.
-		 *
-		 * MySubscription->runasowner tells us whether we want to execute
-		 * replication actions as the subscription owner; the last argument to
-		 * TruncateGuts tells it whether we want to switch to the table owner.
-		 * Those are exactly opposite conditions.
-		 */
-		ExecuteTruncateGuts(rels,
-							relids,
-							relids_logged,
-							DROP_RESTRICT,
-							restart_seqs,
-							!MySubscription->runasowner,
-							false /* yb_is_top_level */ );
+	/*
+	 * Even if we used CASCADE on the upstream primary we explicitly default
+	 * to replaying changes without further cascading. This might be later
+	 * changeable with a user specified option.
+	 *
+	 * MySubscription->runasowner tells us whether we want to execute
+	 * replication actions as the subscription owner; the last argument to
+	 * TruncateGuts tells it whether we want to switch to the table owner.
+	 * Those are exactly opposite conditions.
+	 */
+	ExecuteTruncateGuts(rels,
+						relids,
+						relids_logged,
+						DROP_RESTRICT,
+						restart_seqs,
+						!MySubscription->runasowner,
+						false /* yb_is_top_level */ );
 
-		if (IsYugaByteEnabled())
-		{
-			if (yb_separate_ddl_txn)
-				YBDecrementDdlNestingLevel();
-			else
-				YBMergeDdlTxnState();
-		}
-	}
-	PG_CATCH();
-	{
-		/*
-		 * Reset rather than decrement: the nesting level can be wrong after an
-		 * error.  Matches how ProcessUtility recovers.
-		 */
-		if (yb_separate_ddl_txn)
-			YBResetDdlState();
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+	if (IsYugaByteEnabled())
+		YBMergeDdlTxnState();
+
 	foreach(lc, remote_rels)
 	{
 		LogicalRepRelMapEntry *rel = lfirst(lc);
@@ -4411,10 +4375,6 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 			 * now.
 			 */
 			AcceptInvalidationMessages();
-
-			/* YB: idle; see begin_replication_step. */
-			if (IsYugaByteEnabled() && !IsTransactionState())
-				yb_pgstat_set_has_catalog_version(false);
 
 			maybe_reread_subscription();
 
