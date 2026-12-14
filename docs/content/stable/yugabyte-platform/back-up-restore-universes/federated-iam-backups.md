@@ -4,6 +4,8 @@ headerTitle: Federated IAM backups
 linkTitle: Federated IAM backups
 description: Back up YugabyteDB Anywhere universes to another cloud using each node's own identity.
 headContent: Back up to another cloud using each database node's own identity
+tags:
+  feature: early-access
 menu:
   stable_yugabyte-platform:
     parent: back-up-restore-universes
@@ -38,7 +40,7 @@ The database nodes read and write the backup data in the bucket. YugabyteDB Anyw
 
 ## Enable the feature
 
-The Cross-Cloud Federated IAM feature is not available by default. To turn it on, set the **Enable Cross-Cloud Federated IAM** Global Runtime Configuration option (config key `yb.ui.feature_flags.enable_cross_cloud_federated_iam`) to true. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/). You must be a Super Admin to set global runtime configuration flags. A provider or storage configuration that already has federation set keeps working if you turn the option off.
+{{<tags/feature/ea idea="2509">}}Cross-Cloud Federated IAM is not available by default. To turn it on, set the **Enable Cross-Cloud Federated IAM** Global Runtime Configuration option (config key `yb.ui.feature_flags.enable_cross_cloud_federated_iam`) to true. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/). You must be a Super Admin to set global runtime configuration flags. A provider or storage configuration that already has federation set keeps working if you turn the option off.
 
 ## Prepare Google Cloud Storage for AWS nodes
 
