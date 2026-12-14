@@ -977,7 +977,7 @@ WARNING:  LISTEN not supported yet and will be ignored
 
 **Workaround**: Migrate to a version of YugabyteDB that supports LISTEN/NOTIFY. Refer to [LISTEN/NOTIFY](../../../api/ysql/the-sql-language/statements/cmd_listen_notify/).
 
-**Fixed In**: {{<release "2025.2">}} {{<tags/feature/ea>}} and v2026.2 {{<tags/feature/ga>}}.
+**Fixed In**: {{<release "2025.2">}} {{<tags/feature/ea>}} and {{<release "2026.2">}} {{<tags/feature/ga>}}.
 
 **Example:**
 
