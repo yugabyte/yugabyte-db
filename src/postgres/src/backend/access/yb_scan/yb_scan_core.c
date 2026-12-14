@@ -258,7 +258,10 @@ ybcBindColumnCondIn(YbOpaque ybScan, TupleDesc bind_desc, AttrNumber attnum,
 		ybc_exprs[i] = YBCNewConstant(ybScan->handle, atttypid, attcollation,
 									  values[i], false /* is_null */ );
 
-	/* Create expr for NULL if bind_to_null is set. */
+	/*
+	 * Create expr for NULL if bind_to_null is set.  DocDB relies on NULL being
+	 * the last element of the list (see SortedInListValues).
+	 */
 	if (bind_to_null)
 		ybc_exprs[nvalues] = YBCNewConstant(ybScan->handle, atttypid,
 											attcollation, (Datum) 0,

@@ -239,15 +239,7 @@ void DocPgsqlScanSpec::InitOptions(const ConditionPB& condition) {
           (*options_)[key_idx].reserve(opt_size);
 
           // IN arguments should have been de-duplicated and ordered ascendingly by the executor.
-          // Place NULL so that the options follow the encoded key order.
-          std::vector<decltype(&*options.elems().begin())> ordered;
-          ordered.reserve(opt_size);
-          for (const auto& elem : options.elems()) {
-            ordered.push_back(&elem);
-          }
-          if (qlexpr::IsInListNullFirst(options, sorting_type)) {
-            std::rotate(ordered.begin(), ordered.end() - 1, ordered.end());
-          }
+          auto ordered = qlexpr::SortedInListValues(options, sorting_type);
           if (get_scan_direction(col_idx)) {
             std::reverse(ordered.begin(), ordered.end());
           }

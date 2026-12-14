@@ -183,37 +183,57 @@ SortingType RangeSortingType(const Schema& schema, ColumnId column_id) {
   return GetSortingType(schema, idx == Schema::kColumnNotFound ? kYbHashCodeColId : idx);
 }
 
-// Value order with NULL placed as IsNullGreatestValue describes.  The QLValuePB comparison
-// operators cannot be used for this, because they return false when either side is NULL.
+// QL bounds and IN options are ordered by value, and NULL has no value order.  The sorting type of
+// the column decides which end of that order NULL takes, so that it matches the encoded key order.
+// Returns true when NULL comes after every non-NULL value.
+bool IsNullGreatestValue(SortingType sorting_type) {
+  return (dockv::NullKeyEntryType(sorting_type) == dockv::KeyEntryType::kNullHigh) ==
+         (dockv::SortOrderFromColumnSchemaSortingType(sorting_type) == SortOrder::kAscending);
+}
+
+// Three-way value comparison with NULL placed as IsNullGreatestValue describes.  Compare() and the
+// QLValuePB comparison operators cannot be used for this, because they do not order NULL.
 template <class Value>
-bool LessWithNull(const Value& lhs, const Value& rhs, SortingType sorting_type) {
+int CompareWithNull(const Value& lhs, const Value& rhs, SortingType sorting_type) {
   const auto lhs_null = IsNull(lhs);
   const auto rhs_null = IsNull(rhs);
   if (lhs_null || rhs_null) {
-    return lhs_null != rhs_null && rhs_null == IsNullGreatestValue(sorting_type);
+    if (lhs_null == rhs_null) {
+      return 0;
+    }
+    return rhs_null == IsNullGreatestValue(sorting_type) ? -1 : 1;
   }
-  return lhs < rhs;
+  return Compare(lhs, rhs);
 }
 
 template <class SeqValuePB>
-bool DoIsInListNullFirst(const SeqValuePB& in_list, SortingType sorting_type) {
+auto DoSortedInListValues(const SeqValuePB& in_list, SortingType sorting_type) {
   const auto& elems = in_list.elems();
-  return elems.size() > 1 && IsNull(*--elems.end()) && !IsNullGreatestValue(sorting_type);
+  std::vector<decltype(&*elems.begin())> result;
+  result.reserve(elems.size());
+  for (const auto& elem : elems) {
+    result.push_back(&elem);
+  }
+  DCHECK(result.empty() ||
+         std::none_of(result.begin(), std::prev(result.end()),
+                      [](const auto* elem) { return IsNull(*elem); }))
+      << "The executor must send NULL as the last element of a scalar IN list";
+  if (result.size() > 1 && IsNull(*result.back()) && !IsNullGreatestValue(sorting_type)) {
+    std::rotate(result.begin(), std::prev(result.end()), result.end());
+  }
+  return result;
 }
 
 } // namespace
 
-bool IsNullGreatestValue(SortingType sorting_type) {
-  return sorting_type == SortingType::kAscendingNullsLast ||
-         sorting_type == SortingType::kDescending;
+std::vector<const QLValuePB*> SortedInListValues(
+    const QLSeqValuePB& in_list, SortingType sorting_type) {
+  return DoSortedInListValues(in_list, sorting_type);
 }
 
-bool IsInListNullFirst(const QLSeqValuePB& in_list, SortingType sorting_type) {
-  return DoIsInListNullFirst(in_list, sorting_type);
-}
-
-bool IsInListNullFirst(const LWQLSeqValuePB& in_list, SortingType sorting_type) {
-  return DoIsInListNullFirst(in_list, sorting_type);
+std::vector<const LWQLValuePB*> SortedInListValues(
+    const LWQLSeqValuePB& in_list, SortingType sorting_type) {
+  return DoSortedInListValues(in_list, sorting_type);
 }
 
 template <class Cond>
@@ -370,20 +390,11 @@ void QLScanRange::Init(const Schema& schema, const Cond& condition) {
           if (in_size > 0) {
             if (column_value.column_ids.empty()) {
               auto& range = ranges_[column_value.column_id];
-              auto first = column_value.value->list_value().elems().begin();
-              auto last = column_value.value->list_value().elems().end();
-              --last;
-              // NULL is then the minimum, and the value before it is the maximum.
-              if (IsInListNullFirst(
-                      column_value.value->list_value(),
-                      RangeSortingType(schema, column_value.column_id))) {
-                first = last;
-                --last;
-              }
-              QLLowerBound lower_bound(*first, true);
-              range.min_bound = lower_bound;
-              QLUpperBound upper_bound(*last, true);
-              range.max_bound = upper_bound;
+              const auto sorted = DoSortedInListValues(
+                  column_value.value->list_value(),
+                  RangeSortingType(schema, column_value.column_id));
+              range.min_bound = QLLowerBound(*sorted.front(), true);
+              range.max_bound = QLUpperBound(*sorted.back(), true);
             } else {
               std::vector<ColumnId> col_ids = column_value.column_ids;
               const auto& options = column_value.value->list_value().elems();
@@ -418,10 +429,10 @@ void QLScanRange::Init(const Schema& schema, const Cond& condition) {
                     continue;
                   }
 
-                  if (LessWithNull(*tuple_itr, **l_itr, *sorting_itr)) {
+                  if (CompareWithNull(*tuple_itr, **l_itr, *sorting_itr) < 0) {
                     *l_itr = &*tuple_itr;
                   }
-                  if (LessWithNull(**u_itr, *tuple_itr, *sorting_itr)) {
+                  if (CompareWithNull(**u_itr, *tuple_itr, *sorting_itr) < 0) {
                     *u_itr = &*tuple_itr;
                   }
                   ++tuple_itr;
@@ -719,27 +730,16 @@ auto DoGetTuplesSortedByOrdering(
         auto li = tuple1.elems().begin();
         auto ri = tuple2.elems().begin();
         for (decltype(tuple1.elems().size()) i = 0; i < tuple1.elems().size(); ++i, ++li, ++ri) {
-          const auto l_null = IsNull(*li);
-          const auto r_null = IsNull(*ri);
-          if (l_null && r_null) {
-            continue;
-          }
           auto sorting_type = GetSortingType(schema, col_idxs[i]);
-          bool less;
-          if (l_null || r_null) {
-            less = r_null == IsNullGreatestValue(sorting_type);
-          } else {
-            int result = Compare(*li, *ri);
-            if (result == 0) {
-              continue;
-            }
-            less = result < 0;
+          const auto cmp = CompareWithNull(*li, *ri, sorting_type);
+          if (cmp == 0) {
+            continue;
           }
           auto is_reverse_order =
                is_forward_scan ^ (sorting_type == SortingType::kAscending ||
                                   sorting_type == SortingType::kAscendingNullsLast ||
                                   sorting_type == SortingType::kNotSpecified);
-          return less != is_reverse_order;
+          return (cmp < 0) != is_reverse_order;
         }
         return false;
       });

@@ -349,15 +349,13 @@ class QLScanSpec : public YQLScanSpec {
 
 using ColumnListVector = std::vector<int>;
 
-// QL bounds and IN options are ordered by value, and NULL has no value order.  The sorting type of
-// the column decides which end of that order NULL takes, so that it matches the encoded key order.
-// Returns true when NULL comes after every non-NULL value.
-bool IsNullGreatestValue(SortingType sorting_type);
-
-// The executor orders the elements of a scalar IN list ascending and appends NULL, if any, last.
-// Returns true when that NULL comes before the other elements in value order.
-bool IsInListNullFirst(const QLSeqValuePB& in_list, SortingType sorting_type);
-bool IsInListNullFirst(const LWQLSeqValuePB& in_list, SortingType sorting_type);
+// The elements of a scalar IN list in ascending value order, with NULL at the end where the sorting
+// type of the column places it.  Relies on the executor sending the values ascending and NULL, if
+// any, last.
+std::vector<const QLValuePB*> SortedInListValues(
+    const QLSeqValuePB& in_list, SortingType sorting_type);
+std::vector<const LWQLValuePB*> SortedInListValues(
+    const LWQLSeqValuePB& in_list, SortingType sorting_type);
 
 std::vector<const QLValuePB*> GetTuplesSortedByOrdering(
     const QLSeqValuePB& options, const Schema& schema, bool is_forward_scan,
