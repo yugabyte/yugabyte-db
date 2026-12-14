@@ -1650,6 +1650,11 @@ YbExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo, EState *estate,
 		 * YB: the ybctid is the row's DocDB key, so a key change cannot be
 		 * applied in place - delete plus insert, as ExecUpdateAct routes it.
 		 * The row was read to detect the change, so it exists.
+		 *
+		 * TODO: no Java test covers this branch.  A subscriber BEFORE UPDATE
+		 * trigger that changes the key reaches it from a YB publisher, but the
+		 * delete plus insert does not behave as upstream's in-place UPDATE
+		 * there.  Document that difference, then add the test.
 		 */
 		YBCExecuteUpdateReplace(rel, searchslot, slot, estate);
 	}
