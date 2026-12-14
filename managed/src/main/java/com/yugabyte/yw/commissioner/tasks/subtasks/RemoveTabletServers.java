@@ -15,21 +15,18 @@ import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.forms.UniverseTaskParams;
-import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.NodeInstance;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.time.Duration;
 import java.util.Collection;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.CancellationException;
-import java.util.function.Function;
-import java.util.stream.Collectors;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.yb.client.MasterErrorException;
@@ -48,16 +45,15 @@ import org.yb.util.ServerInfo;
 public class RemoveTabletServers extends UniverseTaskBase {
 
   // First builds whose master has the RemoveTabletServer RPC.
-  public static final String MIN_VERSION_REMOVE_TSERVER_STABLE = "2025.1.0.0-b1";
-  public static final String MIN_VERSION_REMOVE_TSERVER_PREVIEW = "2.25.0.0-b87";
+  private static final String MIN_VERSION_REMOVE_TSERVER_STABLE = "2025.1.0.0-b1";
+  private static final String MIN_VERSION_REMOVE_TSERVER_PREVIEW = "2.25.0.0-b87";
 
   // Refusals that clear on their own without a heartbeat from the tserver. The master stops
   // treating it as live after tserver_unresponsive_timeout_ms (60 s by default). Masters that hold
   // xCluster-guarded leases release the lease after xcluster_guarded_lease_duration_ms (120 s by
   // default) plus twice the maximum clock skew.
-  private static final String LIVE_REFUSAL = "because it is live";
   private static final List<String> RETRYABLE_REFUSALS =
-      List.of(LIVE_REFUSAL, "xCluster-guarded information lease");
+      List.of("because it is live", "xCluster-guarded information lease");
 
   private static final Duration RETRY_INTERVAL = Duration.ofSeconds(5);
 
@@ -88,15 +84,14 @@ public class RemoveTabletServers extends UniverseTaskBase {
   @Override
   public void run() {
     Universe universe = getUniverse();
-    Map<String, Set<String>> pendingIps = mapNodesToIps(universe);
+    Map<String, Set<String>> pendingIps = mapNodesToIps();
     if (pendingIps.isEmpty()) {
       return;
     }
     Duration timeout =
         confGetter.getConfForScope(universe, UniverseConfKeys.ybEditRemoveDeadTserversTimeout);
-    // Per node, the master's last refusal and the last failed call, for the give-up warning.
-    Map<String, String> lastRefusals = new HashMap<>();
-    Map<String, String> lastFailures = new HashMap<>();
+    // Per node, the last refusal or failed call, for the give-up warning.
+    Map<String, String> lastError = new HashMap<>();
     try (YBClientApi client = ybService.getUniverseClient(universe)) {
       boolean done =
           doWithConstTimeout(
@@ -108,88 +103,60 @@ public class RemoveTabletServers extends UniverseTaskBase {
                   pendingIps
                       .entrySet()
                       .removeIf(
-                          e ->
-                              tryRemove(
-                                  client,
-                                  e.getKey(),
-                                  e.getValue(),
-                                  servers,
-                                  lastRefusals,
-                                  lastFailures));
-                } catch (CancellationException e) {
-                  throw e;
+                          e -> tryRemove(client, e.getKey(), e.getValue(), servers, lastError));
                 } catch (Exception e) {
                   pendingIps
                       .keySet()
-                      .forEach(nodeName -> lastFailures.put(nodeName, e.getMessage()));
+                      .forEach(nodeName -> lastError.put(nodeName, "failed: " + e.getMessage()));
                   log.debug("Failed to list tservers on the master, retrying: {}", e.getMessage());
                 }
                 return pendingIps.isEmpty();
               });
       if (!done) {
-        lastRefusals.keySet().retainAll(pendingIps.keySet());
-        lastFailures.keySet().retainAll(pendingIps.keySet());
+        Map<String, String> pendingErrors = new TreeMap<>();
+        pendingIps.keySet().forEach(n -> pendingErrors.put(n, lastError.getOrDefault(n, "")));
         log.warn(
-            "Gave up removing the tservers of nodes {} from the master after {}; a tserver the"
-                + " master last refused as live may still be running. Last refusals: {}. Last"
-                + " failed calls: {}",
+            "Gave up removing the tservers of nodes {} from the master after {}: {}",
             new TreeSet<>(pendingIps.keySet()),
             timeout,
-            new TreeMap<>(lastRefusals),
-            new TreeMap<>(lastFailures));
+            pendingErrors);
       }
     } catch (CancellationException e) {
       throw e;
     } catch (Exception e) {
       log.warn(
-          "Failed to remove the tservers of nodes {} from the master: {}",
-          pendingIps.keySet(),
-          e.getMessage());
+          "Master client failed while removing dead tservers; nodes still pending: {}",
+          new TreeSet<>(pendingIps.keySet()),
+          e);
     }
   }
 
   /**
-   * Maps each node to its IPs, skipping nodes without one, nodes whose provider cannot be read, and
-   * on-prem nodes whose instance is DECOMMISSIONED: their servers may still run, so they stay
-   * blacklisted and registered. An IP that another node of the universe also has is left out, so
-   * that node's registry entry is never touched.
+   * Maps each node to its IPs, skipping nodes without one and on-prem nodes whose instance is
+   * DECOMMISSIONED: their servers may still run, so they stay blacklisted and registered.
    */
-  private Map<String, Set<String>> mapNodesToIps(Universe universe) {
-    Set<String> removedNames =
-        taskParams().nodes.stream().map(NodeDetails::getNodeName).collect(Collectors.toSet());
-    Set<String> otherIps =
-        universe.getNodes().stream()
-            .filter(n -> !removedNames.contains(n.getNodeName()))
-            .flatMap(n -> Util.getNodeIps(n).stream())
-            .collect(Collectors.toSet());
-    Function<NodeDetails, Provider> providerGetter = Util.getProviderGetter(universe);
+  private Map<String, Set<String>> mapNodesToIps() {
     Map<String, Set<String>> nodeIps = new HashMap<>();
     for (NodeDetails node : taskParams().nodes) {
-      try {
-        if (ModifyBlackList.isDecommissionedOnPrem(providerGetter, node)) {
-          log.info("Skipping node {}: its on-prem instance is decommissioned", node.getNodeName());
-          continue;
-        }
-      } catch (Exception e) {
-        // The node's cluster or provider can no longer be read.
-        log.warn(
-            "Skipping node {}: failed to read its provider; its tserver stays registered as dead:"
-                + " {}",
-            node.getNodeName(),
-            e.getMessage());
+      Set<String> ips = Util.getNodeIps(node);
+      if (ips.isEmpty()) {
         continue;
       }
-      Set<String> ips = new HashSet<>(Util.getNodeIps(node));
-      if (ips.removeIf(otherIps::contains)) {
-        log.info(
-            "Not removing tservers on node {}'s IPs that another node of the universe also has",
-            node.getNodeName());
+      if (isDecommissioned(node)) {
+        log.info("Skipping node {}: its on-prem instance is decommissioned", node.getNodeName());
+        continue;
       }
-      if (!ips.isEmpty()) {
-        nodeIps.put(node.getNodeName(), ips);
-      }
+      nodeIps.put(node.getNodeName(), ips);
     }
     return nodeIps;
+  }
+
+  // Only on-prem nodes have a NodeInstance; older cloud nodes have no node UUID.
+  private static boolean isDecommissioned(NodeDetails node) {
+    return node.nodeUuid != null
+        && NodeInstance.maybeGet(node.nodeUuid)
+            .map(i -> i.getState() == NodeInstance.State.DECOMMISSIONED)
+            .orElse(false);
   }
 
   /**
@@ -207,8 +174,7 @@ public class RemoveTabletServers extends UniverseTaskBase {
       String nodeName,
       Set<String> ips,
       List<ServerInfo> servers,
-      Map<String, String> lastRefusals,
-      Map<String, String> lastFailures) {
+      Map<String, String> lastError) {
     String uuid =
         servers.stream()
             .filter(s -> Util.isTServerOnIps(s, ips))
@@ -218,46 +184,33 @@ public class RemoveTabletServers extends UniverseTaskBase {
     if (uuid == null) {
       return true;
     }
-    String refusal;
     try {
-      refusal = removeTabletServer(client, uuid);
+      client.removeTabletServer(uuid);
+    } catch (MasterErrorException e) {
+      if (e.error.getCode() == MasterErrorPB.Code.TABLET_SERVER_NOT_FOUND) {
+        log.info("Tserver {} of node {} is already gone from the master", uuid, nodeName);
+        return true;
+      }
+      String refusal = e.error.getStatus().getMessage();
+      if (RETRYABLE_REFUSALS.stream().anyMatch(refusal::contains)) {
+        lastError.put(nodeName, "refused: " + refusal);
+        log.debug(
+            "Master refused to remove tserver {} of node {} yet: {}", uuid, nodeName, refusal);
+        return false;
+      }
+      log.warn(
+          "Master refused to remove tserver {} of node {}; it stays registered as dead: {}",
+          uuid,
+          nodeName,
+          refusal);
+      return true;
     } catch (Exception e) {
-      lastFailures.put(nodeName, e.getMessage());
+      lastError.put(nodeName, "failed: " + e.getMessage());
       log.debug(
           "Failed to remove tserver {} of node {}, retrying: {}", uuid, nodeName, e.getMessage());
       return false;
     }
-    lastFailures.remove(nodeName);
-    if (refusal == null) {
-      log.info("Removed tserver {} of node {} from the master", uuid, nodeName);
-      return true;
-    }
-    if (RETRYABLE_REFUSALS.stream().anyMatch(refusal::contains)) {
-      lastRefusals.put(nodeName, refusal);
-      log.debug("Master refused to remove tserver {} of node {} yet: {}", uuid, nodeName, refusal);
-      return false;
-    }
-    log.warn(
-        "Master refused to remove tserver {} of node {}; it stays registered as dead: {}",
-        uuid,
-        nodeName,
-        refusal);
+    log.info("Removed tserver {} of node {} from the master", uuid, nodeName);
     return true;
-  }
-
-  // Returns null when the tserver is removed or already gone, else the master's refusal.
-  private String removeTabletServer(YBClientApi client, String uuid) throws Exception {
-    try {
-      client.removeTabletServer(uuid);
-      return null;
-    } catch (MasterErrorException e) {
-      if (e.error == null) {
-        throw e;
-      }
-      if (e.error.getCode() == MasterErrorPB.Code.TABLET_SERVER_NOT_FOUND) {
-        return null;
-      }
-      return e.error.getStatus().getMessage();
-    }
   }
 }
