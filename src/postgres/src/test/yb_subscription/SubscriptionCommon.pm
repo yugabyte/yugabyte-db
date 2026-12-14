@@ -17,19 +17,39 @@ use IPC::Run ();
 
 # Tests that use several nodes of the same role (013_partition has two
 # subscribers, 100_bugs several publishers) cannot each get their own cluster
-# here, so each node gets its own database on the one external cluster instead:
-# a subscription and a publication both live in a single database, so the nodes
-# stay independent.  '' keeps the database the tests actually name ('postgres').
-my %SUB_SUFFIX = (
-	'subscriber'  => '',
-	'subscriber1' => '_s1',
-	'subscriber2' => '_s2',
-	'subscriber3' => '_s3');
-my %PUB_SUFFIX = (
-	'publisher'  => '',
-	'publisher1' => '_p1',
-	'publisher2' => '_p2',
-	'publisher3' => '_p3');
+# here, so each node gets its own database on one of the two external clusters
+# instead: a subscription and a publication both live in a single database, so
+# the nodes stay independent.  '' keeps the database the tests actually name
+# ('postgres').  Each node maps to [cluster, database suffix].
+#
+# 030_origin and 100_bugs build their own topologies, with nodes that both
+# publish and subscribe, so both clusters must be able to do both.  Their nodes
+# alternate between the clusters, so every hop of a chain or a cycle crosses
+# from one cluster to the other, except 'twoways', which subscribes to itself.
+# It keeps suffix '' because it creates and names its own databases (d1, d2).
+my %NODES = (
+	'publisher'   => [ 'pub', '' ],
+	'publisher1'  => [ 'pub', '_p1' ],
+	'publisher2'  => [ 'pub', '_p2' ],
+	'publisher3'  => [ 'pub', '_p3' ],
+	'subscriber'  => [ 'sub', '' ],
+	'subscriber1' => [ 'sub', '_s1' ],
+	'subscriber2' => [ 'sub', '_s2' ],
+	'subscriber3' => [ 'sub', '_s3' ],
+	# 030_origin: A <-> B, C -> B.
+	'node_A' => [ 'pub', '_a' ],
+	'node_B' => [ 'sub', '_b' ],
+	'node_C' => [ 'pub', '_c' ],
+	# 100_bugs: testpublisher1 -> testpublisher_subscriber -> testsubscriber1.
+	'testpublisher1'           => [ 'pub', '_tp1' ],
+	'testpublisher_subscriber' => [ 'sub', '_tps' ],
+	'testsubscriber1'          => [ 'pub', '_ts1' ],
+	'twoways'                  => [ 'sub', '' ]);
+
+# Databases a test creates for itself under fixed names, so a run that died
+# before dropping them would make the next run's CREATE DATABASE fail.
+my %TEST_OWN_DBS = (
+	'100_bugs.pl' => { pub => ['regress_db'], sub => [ 'd1', 'd2' ] });
 
 # Database the tests connect to, and therefore the one we reset.
 my $TEST_DB = 'postgres';
@@ -230,7 +250,7 @@ sub _drop_slots
 
 sub _reset_db
 {
-	my ($role, $db) = @_;
+	my ($role, $db, $drop_only) = @_;
 
 	_drop_subscriptions($role, $db);
 	_drop_orphaned_origins($role, $db);
@@ -246,8 +266,9 @@ sub _reset_db
 		return;
 	}
 
-	_run_sql($role, _admin_db($role),
-		qq{DROP DATABASE IF EXISTS "$db";\nCREATE DATABASE "$db";\n});
+	my $sql = qq{DROP DATABASE IF EXISTS "$db";\n};
+	$sql .= qq{CREATE DATABASE "$db";\n} unless $drop_only;
+	_run_sql($role, _admin_db($role), $sql);
 	return;
 }
 
@@ -300,6 +321,7 @@ my %YB_UNSUPPORTED = (
 	'012_collation.pl'       => 'nondeterministic collations',
 	'014_binary.pl'          => 'a PRIMARY KEY over an array type',
 	'021_twophase.pl'        => 'PREPARE TRANSACTION',
+	'022_twophase_cascade.pl' => 'PREPARE TRANSACTION',
 	'023_twophase_stream.pl' => 'PREPARE TRANSACTION',
 	'034_temporal.pl'        => 'a PRIMARY KEY over a range type (temporal keys)',
 	'035_conflicts.pl'       => 'conflict detection and logging, and retain_dead_tuples',
@@ -309,10 +331,12 @@ my %YB_UNSUPPORTED = (
 # partly depends on one skips just that part in its copy in t/ (013, 028).
 my %YB_PUBLISHER_UNSUPPORTED = (
 	'010_truncate.pl'               => 'replicating TRUNCATE (#29674)',
-	'025_rep_changes_for_schema.pl' => 'publications FOR TABLES IN SCHEMA');
+	'025_rep_changes_for_schema.pl' => 'publications FOR TABLES IN SCHEMA',
+	'038_walsnd_shutdown_timeout.pl' => 'a physical standby');
 
+my ($TEST_FILE) = $0 =~ m{([^/]+)$};
 {
-	my ($test) = $0 =~ m{([^/]+)$};
+	my $test = $TEST_FILE;
 	my $reason;
 	if (!defined $test)
 	{
@@ -337,9 +361,18 @@ my %YB_PUBLISHER_UNSUPPORTED = (
 
 # Order matters across nodes: every subscription anywhere has to be gone before
 # the publisher's slots can be dropped, otherwise the slots are still active.
-if ($ENV{YB_SUBSCRIBER_CONNSTR})
+# Either cluster can hold subscriptions (030_origin's node_A).
+my %own_dbs = %{ $TEST_OWN_DBS{ $TEST_FILE // '' } // {} };
+for my $role ('pub', 'sub')
 {
-	_drop_subscriptions('sub', $_) for _existing_test_dbs('sub');
+	next unless _base_connstr($role);
+	_drop_subscriptions($role, $_)
+	  for _existing_test_dbs($role), @{ $own_dbs{$role} // [] };
+}
+for my $role ('pub', 'sub')
+{
+	next unless _base_connstr($role);
+	_reset_db($role, $_, 1) for @{ $own_dbs{$role} // [] };
 }
 _reset_db('pub', $TEST_DB) if $ENV{PG_PUBLISHER_CONNSTR};
 _reset_db('sub', $TEST_DB) if $ENV{YB_SUBSCRIBER_CONNSTR};
@@ -358,24 +391,19 @@ no warnings 'redefine';
 *PostgreSQL::Test::Cluster::new = sub {
 	my ($class, $name, @rest) = @_;
 
-	if (defined($name) && exists($PUB_SUFFIX{$name}) && $ENV{PG_PUBLISHER_CONNSTR})
+	if (defined($name) && exists($NODES{$name}))
 	{
-		my $suffix = $PUB_SUFFIX{$name};
-		# The extra databases are only reset when a test actually asks for the
-		# node, so single-node tests do not pay for them.
-		_reset_db('pub', $TEST_DB . $suffix) if $suffix ne '';
-		return PostgreSQL::Test::ExternalNode->new(
-			$ENV{PG_PUBLISHER_CONNSTR}, $name,
-			psql_path => $ENV{PG_PUBLISHER_PSQL_PATH} || 'psql',
-			db_suffix => $suffix);
-	}
-	if (defined($name) && exists($SUB_SUFFIX{$name}) && $ENV{YB_SUBSCRIBER_CONNSTR})
-	{
-		my $suffix = $SUB_SUFFIX{$name};
-		_reset_db('sub', $TEST_DB . $suffix) if $suffix ne '';
-		return PostgreSQL::Test::ExternalNode->new(
-			$ENV{YB_SUBSCRIBER_CONNSTR}, $name,
-			db_suffix => $suffix);
+		my ($role, $suffix) = @{ $NODES{$name} };
+		if (_base_connstr($role))
+		{
+			# The extra databases are only reset when a test actually asks for
+			# the node, so single-node tests do not pay for them.
+			_reset_db($role, $TEST_DB . $suffix) if $suffix ne '';
+			return PostgreSQL::Test::ExternalNode->new(
+				_base_connstr($role), $name,
+				psql_path => _psql_path($role),
+				db_suffix => $suffix);
+		}
 	}
 	return $orig_cluster_new->($class, $name, @rest);
 };
