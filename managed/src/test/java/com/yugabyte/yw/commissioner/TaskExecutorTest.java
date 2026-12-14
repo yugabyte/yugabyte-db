@@ -38,7 +38,7 @@ import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.typesafe.config.Config;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
-import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.TaskExecutor.RunnableTask;
 import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
 import com.yugabyte.yw.commissioner.TaskExecutor.TaskCache;
@@ -266,7 +266,8 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
     public void run() {}
   }
 
-  static class PrecheckTask extends AbstractTaskBase implements SupportsRunOnlyPrechecks {
+  @PrechecksOnly
+  static class PrecheckTask extends AbstractTaskBase {
     @Inject
     PrecheckTask(BaseTaskDependencies baseTaskDependencies) {
       super(baseTaskDependencies);
@@ -276,19 +277,13 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
     public void run() {}
 
     @Override
-    public boolean isRunOnlyPrechecks() {
-      return false;
-    }
-
-    @Override
     public void runOnlyPrechecks() {}
   }
 
-  private PrecheckTask mockPrecheckTask(boolean runOnlyPrechecks) {
+  private PrecheckTask mockPrecheckTask() {
     PrecheckTask task = spy(app.injector().instanceOf(PrecheckTask.class));
     doReturn("PrecheckTask").when(task).getName();
     doReturn(mapper.createObjectNode()).when(task).getTaskParams();
-    doReturn(runOnlyPrechecks).when(task).isRunOnlyPrechecks();
     return task;
   }
 
@@ -353,9 +348,8 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
 
   @Test
   public void testRunOnlyPrechecksRunsPrechecksOnlyForTopLevelTask() {
-    PrecheckTask task = mockPrecheckTask(true);
-    // A subtask whose params were copied from the parent still runs normally.
-    PrecheckTask subTask = mockPrecheckTask(true);
+    PrecheckTask task = mockPrecheckTask();
+    PrecheckTask subTask = mockPrecheckTask();
     AtomicReference<UUID> taskUUIDRef = new AtomicReference<>();
     doAnswer(
             inv -> {
@@ -369,7 +363,9 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
         .when(task)
         .runOnlyPrechecks();
 
-    RunnableTask taskRunner = taskExecutor.createRunnableTask(task, null);
+    RunnableTask taskRunner =
+        taskExecutor.createRunnableTask(
+            task, null /* taskUUID */, null /* previousTaskUUID */, true /* runOnlyPrechecks */);
     taskUUIDRef.set(taskRunner.getTaskUUID());
     UUID taskUUID = taskExecutor.submit(taskRunner, Executors.newFixedThreadPool(1));
     TaskInfo taskInfo = waitForTask(taskUUID);
@@ -383,7 +379,7 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
 
   @Test
   public void testTaskWithPrecheckSupportRunsNormallyWithoutFlag() {
-    PrecheckTask task = mockPrecheckTask(false);
+    PrecheckTask task = mockPrecheckTask();
     RunnableTask taskRunner = taskExecutor.createRunnableTask(task, null);
     UUID taskUUID = taskExecutor.submit(taskRunner, Executors.newFixedThreadPool(1));
     TaskInfo taskInfo = waitForTask(taskUUID);

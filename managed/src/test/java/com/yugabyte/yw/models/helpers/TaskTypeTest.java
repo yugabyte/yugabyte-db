@@ -4,12 +4,9 @@ package com.yugabyte.yw.models.helpers;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.fail;
-import static org.mockito.Mockito.CALLS_REAL_METHODS;
-import static org.mockito.Mockito.mock;
 
 import com.google.common.collect.ImmutableSet;
-import com.yugabyte.yw.commissioner.ITask;
-import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
+import com.yugabyte.yw.commissioner.TaskExecutor;
 import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.models.CustomerTask;
 import java.util.Arrays;
@@ -111,14 +108,8 @@ public class TaskTypeTest {
   public void testRunOnlyPrechecksTasks() {
     Set<TaskType> actual =
         Arrays.stream(TaskType.values())
-            .filter(t -> supportsRunOnlyPrechecks(t.getTaskClass()))
+            .filter(t -> TaskExecutor.canRunOnlyPrechecks(t.getTaskClass()))
             .collect(Collectors.toSet());
     assertEquals(RUN_ONLY_PRECHECKS_TASKS, actual);
-  }
-
-  private static boolean supportsRunOnlyPrechecks(Class<? extends ITask> taskClass) {
-    return SupportsRunOnlyPrechecks.class.isAssignableFrom(taskClass)
-        && ((SupportsRunOnlyPrechecks) mock(taskClass, CALLS_REAL_METHODS))
-            .supportsRunOnlyPrechecks();
   }
 }

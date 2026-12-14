@@ -8,8 +8,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
-import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
@@ -54,7 +54,8 @@ import play.libs.Json;
 @Slf4j
 @Retryable
 @Abortable
-public class GFlagsUpgrade extends UpgradeTaskBase implements SupportsRunOnlyPrechecks {
+@PrechecksOnly
+public class GFlagsUpgrade extends UpgradeTaskBase {
 
   private final XClusterUniverseService xClusterUniverseService;
   private final AuditService auditService;

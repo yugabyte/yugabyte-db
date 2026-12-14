@@ -4,8 +4,8 @@ package com.yugabyte.yw.commissioner.tasks.upgrade;
 
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
-import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.forms.ThirdpartySoftwareUpgradeParams;
@@ -21,7 +21,8 @@ import lombok.extern.slf4j.Slf4j;
 @EqualsAndHashCode(callSuper = false)
 @Retryable
 @Abortable
-public class ThirdpartySoftwareUpgrade extends UpgradeTaskBase implements SupportsRunOnlyPrechecks {
+@PrechecksOnly
+public class ThirdpartySoftwareUpgrade extends UpgradeTaskBase {
 
   @Inject
   protected ThirdpartySoftwareUpgrade(BaseTaskDependencies baseTaskDependencies) {

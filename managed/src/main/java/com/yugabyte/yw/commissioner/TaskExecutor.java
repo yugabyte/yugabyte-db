@@ -19,8 +19,8 @@ import com.google.common.collect.Sets;
 import com.google.inject.Provider;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.CanRollback;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
-import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.ITask.TaskVersion;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.common.DrainableMap;
@@ -35,7 +35,6 @@ import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.ha.PlatformReplicationManager;
 import com.yugabyte.yw.forms.ITaskParams;
-import com.yugabyte.yw.forms.UniverseTaskParams;
 import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.HighAvailabilityConfig;
 import com.yugabyte.yw.models.ScheduleTask;
@@ -272,6 +271,18 @@ public class TaskExecutor {
   }
 
   /**
+   * Whether the task can be submitted with params requesting only prechecks.
+   *
+   * <p>See {@link TaskExecutor#isTaskRetryable(Class)}
+   */
+  public static boolean canRunOnlyPrechecks(Class<? extends ITask> taskClass) {
+    checkNotNull(taskClass, "Task class must be non-null");
+    return CommonUtils.isAnnotatedWith(taskClass, PrechecksOnly.class)
+        .map(PrechecksOnly::enabled)
+        .orElse(false);
+  }
+
+  /**
    * Returns the task type for the given task class.
    *
    * @param taskClass the given task class.
@@ -388,16 +399,15 @@ public class TaskExecutor {
     checkNotNull(params.getTaskType(), "Task type must be set");
     checkNotNull(params.getTaskParams(), "Task params must be set");
     ITaskParams taskParams = params.getTaskParams();
-    ITask task = taskTypeMap.get(params.getTaskType()).get();
-    task.initialize(taskParams);
-    if (taskParams instanceof UniverseTaskParams universeTaskParams
-        && universeTaskParams.isRunOnlyPrechecks()
-        && !(task instanceof SupportsRunOnlyPrechecks precheckTask
-            && precheckTask.supportsRunOnlyPrechecks())) {
+    boolean runOnlyPrechecks = taskParams.requestsOnlyPrechecks();
+    if (runOnlyPrechecks && !canRunOnlyPrechecks(params.getTaskType().getTaskClass())) {
       throw new PlatformServiceException(
           BAD_REQUEST, "Task " + params.getTaskType() + " doesn't support running only prechecks");
     }
-    return createRunnableTask(task, params.getTaskUuid(), taskParams.getPreviousTaskUUID());
+    ITask task = taskTypeMap.get(params.getTaskType()).get();
+    task.initialize(taskParams);
+    return createRunnableTask(
+        task, params.getTaskUuid(), taskParams.getPreviousTaskUUID(), runOnlyPrechecks);
   }
 
   /* Creates a RunnableTask instance for the given task. */
@@ -410,6 +420,16 @@ public class TaskExecutor {
   @VisibleForTesting
   RunnableTask createRunnableTask(
       ITask task, @Nullable UUID taskUUID, @Nullable UUID previousTaskUUID) {
+    return createRunnableTask(task, taskUUID, previousTaskUUID, false /* runOnlyPrechecks */);
+  }
+
+  /* Creates a RunnableTask instance for the given task. */
+  @VisibleForTesting
+  RunnableTask createRunnableTask(
+      ITask task,
+      @Nullable UUID taskUUID,
+      @Nullable UUID previousTaskUUID,
+      boolean runOnlyPrechecks) {
     TaskInfo taskInfo = createTaskInfo(task, taskUUID, previousTaskUUID);
     taskInfo.setPosition(-1);
     taskInfo.save();
@@ -420,7 +440,7 @@ public class TaskExecutor {
         taskInfo.getTaskType(),
         taskInfo.getUuid(),
         taskInfo.getTaskVersion());
-    return new RunnableTask(task, taskInfo.getUuid());
+    return new RunnableTask(task, taskInfo.getUuid(), runOnlyPrechecks);
   }
 
   /**
@@ -1302,20 +1322,24 @@ public class TaskExecutor {
     // Set when the task is paused by a subtask group.
     private volatile boolean paused = false;
 
+    // Decided at creation from the submitted params. Subtasks never see it, even when their params
+    // were copied from a parent with the flag set.
+    private final boolean runOnlyPrechecks;
+
     @Override
     protected void invokeTask() {
-      if (getTask() instanceof SupportsRunOnlyPrechecks precheckTask
-          && precheckTask.isRunOnlyPrechecks()) {
+      if (runOnlyPrechecks) {
         log.debug("Running only prechecks for task {}", getTask().getName());
-        precheckTask.runOnlyPrechecks();
+        getTask().runOnlyPrechecks();
       } else {
         getTask().run();
       }
     }
 
-    RunnableTask(ITask task, UUID taskUuid) {
+    RunnableTask(ITask task, UUID taskUuid, boolean runOnlyPrechecks) {
       super(task);
       super.setTaskUUID(taskUuid);
+      this.runOnlyPrechecks = runOnlyPrechecks;
       // When reusing the same parent task row (e.g. canary resume), continue subTaskPosition past
       // any surviving children so new subtasks get strictly higher positions than prior Success
       // rows.

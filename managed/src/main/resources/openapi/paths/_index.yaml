@@ -3556,6 +3556,7 @@
     summary: Add a cluster to a YugabyteDB Universe
     description: |
       Add a cluster (eg. read replica cluster) to a YugabyteDB universe.
+      The returned resource_uuid is the new cluster's UUID. With run_only_prechecks, no cluster is created and resource_uuid is not set.
       Kubernetes universes don't support run_only_prechecks; the request is rejected with 400.
     tags:
       - Universe

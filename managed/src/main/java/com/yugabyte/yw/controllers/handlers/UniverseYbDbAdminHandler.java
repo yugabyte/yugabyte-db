@@ -22,6 +22,7 @@ import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.tasks.subtasks.KubernetesCommandExecutor;
 import com.yugabyte.yw.common.ConfigHelper;
+import com.yugabyte.yw.common.CustomerTaskManager;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.SoftwareUpgradeHelper;
 import com.yugabyte.yw.common.Util;
@@ -303,7 +304,9 @@ public class UniverseYbDbAdminHandler {
         taskUUID,
         CustomerTask.TargetType.Universe,
         CustomerTask.TaskType.ConfigureDBApis,
-        universe.getName());
+        universe.getName(),
+        CustomerTaskManager.getCustomTaskName(
+            CustomerTask.TaskType.ConfigureDBApis, requestParams, null));
     LOG.info(
         "Saved task uuid {} in customer tasks table for universe {} : {}.",
         taskUUID,
@@ -337,7 +340,9 @@ public class UniverseYbDbAdminHandler {
         taskUUID,
         CustomerTask.TargetType.Universe,
         CustomerTask.TaskType.ConfigureDBApis,
-        universe.getName());
+        universe.getName(),
+        CustomerTaskManager.getCustomTaskName(
+            CustomerTask.TaskType.ConfigureDBApis, requestParams, null));
     LOG.info(
         "Saved task uuid {} in customer tasks table for universe {} : {}.",
         taskUUID,

@@ -1469,8 +1469,10 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     when(mockCommissioner.submit(any(TaskType.class), any(UniverseConfigureTaskParams.class)))
         .thenReturn(fakeTaskUUID);
 
-    new UniverseApi()
-        .addCluster(customer.getUuid(), universeUuid, getReadReplicaClusterAddSpec(), true);
+    YBATask task =
+        new UniverseApi()
+            .addCluster(customer.getUuid(), universeUuid, getReadReplicaClusterAddSpec(), true);
+    assertNull(task.getResourceUuid());
 
     ArgumentCaptor<UniverseConfigureTaskParams> captor =
         ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);

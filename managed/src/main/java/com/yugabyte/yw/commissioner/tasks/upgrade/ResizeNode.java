@@ -8,8 +8,8 @@ import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.CanRollback;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
-import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails;
@@ -51,7 +51,8 @@ import lombok.extern.slf4j.Slf4j;
 @Retryable
 @Abortable
 @CanRollback
-public class ResizeNode extends UpgradeTaskBase implements SupportsRunOnlyPrechecks {
+@PrechecksOnly
+public class ResizeNode extends UpgradeTaskBase {
 
   @Inject
   protected ResizeNode(BaseTaskDependencies baseTaskDependencies) {

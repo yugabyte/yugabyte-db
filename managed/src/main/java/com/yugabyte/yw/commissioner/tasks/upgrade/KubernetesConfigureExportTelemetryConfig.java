@@ -4,7 +4,7 @@ package com.yugabyte.yw.commissioner.tasks.upgrade;
 
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask;
-import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.KubernetesUpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
@@ -19,8 +19,8 @@ import lombok.extern.slf4j.Slf4j;
 /** Kubernetes counterpart of {@link ConfigureExportTelemetryConfig}. */
 @Slf4j
 @ITask.Retryable
-public class KubernetesConfigureExportTelemetryConfig extends KubernetesUpgradeTaskBase
-    implements SupportsRunOnlyPrechecks {
+@PrechecksOnly
+public class KubernetesConfigureExportTelemetryConfig extends KubernetesUpgradeTaskBase {
 
   @Inject
   protected KubernetesConfigureExportTelemetryConfig(

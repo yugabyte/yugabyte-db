@@ -671,6 +671,22 @@ public class UpgradeUniverseHandler {
   }
 
   public UUID rotateCerts(CertsRotateParams requestParams, Customer customer, Universe universe) {
+    return rotateCerts(requestParams, customer, universe, false, false);
+  }
+
+  /**
+   * Rotates certs. The newSelfSigned arguments are for callers that resolved a new self-signed CA
+   * themselves in prechecks-only mode; request bodies bind straight into CertsRotateParams, so the
+   * params' own values for these fields are never trusted.
+   */
+  public UUID rotateCerts(
+      CertsRotateParams requestParams,
+      Customer customer,
+      Universe universe,
+      boolean newSelfSignedRootCA,
+      boolean newSelfSignedClientRootCA) {
+    requestParams.newSelfSignedRootCA = newSelfSignedRootCA;
+    requestParams.newSelfSignedClientRootCA = newSelfSignedClientRootCA;
 
     // Restore explicitly set null values for rootCA and clientRootCA
     // This ensures that when a user explicitly sets these to null, they are preserved

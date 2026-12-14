@@ -4105,6 +4105,9 @@ paths:
         version 2024.2.0.0 that could change.</b></p>Add a cluster (eg. read replica
         cluster) to a YugabyteDB universe.
 
+        The returned resource_uuid is the new cluster''s UUID. With run_only_prechecks,
+        no cluster is created and resource_uuid is not set.
+
         Kubernetes universes don''t support run_only_prechecks; the request is rejected
         with 400.
 
@@ -13050,9 +13053,11 @@ components:
             allOf:
             - $ref: '#/components/schemas/ExposingServiceState'
           managed_load_balancer:
-            description: Load balancers that YBA creates, manages and deletes. Set
-              it when the universe is created, or turn it on or off later with an
-              edit of the universe. Do not combine with enable_lb.
+            description: '<b style="color:#FFA500">WARNING: This is a preview API
+              in YBA version 2.31.0.0 that could change.</b></p>Load balancers that
+              YBA creates, manages and deletes. Set it when the universe is created,
+              or turn it on or off later with an edit of the universe. Do not combine
+              with enable_lb.'
             $ref: '#/components/schemas/ManagedLoadBalancerSpec'
             x-yba-api-since: 2.31.0.0
             x-yba-api-visibility: preview
@@ -14644,20 +14649,18 @@ components:
             description: The target release version to upgrade to.
             type: string
           run_only_prechecks:
-            description: If true, only run prechecks for the upgrade without executing
-              the upgrade. Deprecated, use the run_only_prechecks query parameter
-              instead.
+            description: <b style="color:#ff0000">Deprecated since YBA version 2026.2.0.0.</b></p>If
+              true, only run prechecks for the upgrade without executing the upgrade.
+              Deprecated, use the run_only_prechecks query parameter instead.
             type: boolean
             default: false
             x-yba-api-since: 2026.2.0.0
             x-yba-api-visibility: deprecated
+            deprecated: true
           canary_upgrade_config:
-            description: 'Optional canary upgrade configuration (AZ order and pause
-              points).
-
-              Preview API since 2026.1.0.0-b0.
-
-              '
+            description: '<b style="color:#FFA500">WARNING: This is a preview API
+              in YBA version 2026.1.0.0-b0 that could change.</b></p>Optional canary
+              upgrade configuration (AZ order and pause points).'
             $ref: '#/components/schemas/CanaryUpgradeConfigSpec'
             x-yba-api-since: 2026.1.0.0-b0
             x-yba-api-visibility: preview
@@ -14843,7 +14846,9 @@ components:
             type: boolean
             default: true
           roll_max_batch_size:
-            description: Suggested number of tservers to roll during restart if available.
+            description: '<b style="color:#FFA500">WARNING: This is a preview API
+              in YBA version 2026.2.0.0 that could change.</b></p>Suggested number
+              of tservers to roll during restart if available.'
             $ref: '#/components/schemas/RollMaxBatchSize'
             x-yba-api-since: 2026.2.0.0
             x-yba-api-visibility: preview
@@ -15476,7 +15481,9 @@ components:
             items:
               $ref: '#/components/schemas/UniverseResizeNodesCluster'
           roll_max_batch_size:
-            description: Suggested number of tservers to roll during resize if available.
+            description: '<b style="color:#FFA500">WARNING: This is a preview API
+              in YBA version 2026.2.0.0 that could change.</b></p>Suggested number
+              of tservers to roll during resize if available.'
             $ref: '#/components/schemas/RollMaxBatchSize'
             x-yba-api-since: 2026.2.0.0
             x-yba-api-visibility: preview

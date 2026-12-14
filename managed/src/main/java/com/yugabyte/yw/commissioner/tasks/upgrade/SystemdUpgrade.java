@@ -4,8 +4,8 @@ package com.yugabyte.yw.commissioner.tasks.upgrade;
 
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
-import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.common.Util;
@@ -18,7 +18,8 @@ import javax.inject.Inject;
 
 @Abortable
 @Retryable
-public class SystemdUpgrade extends UpgradeTaskBase implements SupportsRunOnlyPrechecks {
+@PrechecksOnly
+public class SystemdUpgrade extends UpgradeTaskBase {
 
   @Inject
   protected SystemdUpgrade(BaseTaskDependencies baseTaskDependencies) {
