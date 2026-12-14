@@ -286,7 +286,9 @@ instead of costing a round trip.
 
 The row is written from the commit path, inside the transaction being committed
 (`yb_record_applied_xact`), as an upsert, and only when the new position is past the stored one.
-It is deleted with its scope: a tablesync worker's row when its table goes READY, the rows of
+A tablesync worker's row is first written by its copy's transaction (see
+[Table synchronization](#table-synchronization)). The row is deleted with its scope: a tablesync
+worker's row when its table goes READY, the rows of
 tables a REFRESH removes, all rows on DROP, and a table's row when a replicated DDL drops the
 table.
 
@@ -365,8 +367,10 @@ stateDiagram-v2
 
 On a YB publisher the snapshot name returned by `CREATE_REPLICATION_SLOT` is a hybrid time S,
 and the COPY reads at exactly S, so it holds every commit with `commit_ht <= S`: in LSN form,
-every commit with `end_lsn <= S + 1`. S + 1 is the tablesync worker's start position. From there
-the hand-off is upstream's.
+every commit with `end_lsn <= S + 1`. S + 1 is the tablesync worker's start position, and the
+copy's own transaction writes it as the worker's progress row, so the copy and its position commit
+together. A tablesync worker that restarts after its copy resumes its catch-up from that row,
+never from 0. From there the hand-off is upstream's.
 
 ```mermaid
 sequenceDiagram
@@ -376,6 +380,7 @@ sequenceDiagram
   T->>P: CREATE_REPLICATION_SLOT → snapshot S
   T->>T: advance origin to S + 1, own transaction
   T->>P: COPY at S
+  T->>T: commit the copy with progress row (subid, relid, S + 1)
   T->>T: FINISHEDCOPY, then SYNCWAIT
   A->>T: CATCHUP, target = max(S + 1, last_received)
   T->>P: stream from its slot: commits after S
@@ -599,10 +604,15 @@ byte LSNs. On a `SEQUENCE` slot it fails: the two slots' counters are unrelated.
 its position starts at R (G3), so it never answers SYNCWAIT with a position below transactions it
 already skipped as the tablesync worker's.
 
-**Invariant 4.3: a copy starts on an empty table,** so a retry neither duplicates rows nor hits a
+**Invariant 4.3: a resumed tablesync worker never catches up from below its copy.** Its start
+position S + 1 commits in the same transaction as the copy, so a worker that restarts after
+FINISHEDCOPY reads it back and can't reach SYNCDONE at or below S, which would hand the apply
+worker a transaction the copy already holds.
+
+**Invariant 4.4: a copy starts on an empty table,** so a retry neither duplicates rows nor hits a
 unique key.
 
-**Invariant 4.4: a sync finds its slot from any node.** The name depends only on the
+**Invariant 4.5: a sync finds its slot from any node.** The name depends only on the
 subscription, the table and the universe.
 
 ### G5. Batching, pull mode and DDL keep G3
@@ -742,7 +752,7 @@ asynchronous apply.
 | G2 apply path | `TestPgSubscription`, `…ApplyChecks`, `…IndexBuild`, `…PartitionUpdate`, `…SecondaryIndex`, `…SkipTransaction`, `…SubscriberOnlyColumn`, `…YbOutputChange` | A key-changing UPDATE; TRUNCATE in DDL mode |
 | G3 exactly-once, feedback | `TestPgSubscriptionApplyProgress` (resend skip, repeated restarts, DROP removes the row), `…HybridTime` (slots are `HYBRID_TIME`, a `SEQUENCE` slot is refused, restart resumes from the row, feedback never passes a transaction being received or the progress row), `…FailoverExactlyOnce` (about 15,000 rows across a node kill, with and without feedback) | Two owners at once (3.6) |
 | P1 keepalive contract | `TestPgReplicationSlot`; C++ `cdcsdk_consumption_consistent_changes-test` (safe time monotonicity, `poll_round_complete`) | — |
-| G4 table sync | `TestPgSubscriptionLifecycle.testTableSyncWithCopyData`, `testTableSyncRetriesAfterCopyFailure`, `…HybridTime` (READY on an idle publisher) | Slot names; a restart in SYNCWAIT or CATCHUP; a sync resumed from FINISHEDCOPY |
+| G4 table sync | `TestPgSubscriptionLifecycle.testTableSyncWithCopyData`, `testTableSyncRetriesAfterCopyFailure`, `…HybridTime` (READY on an idle publisher; a sync that fails after its copy resumes from S + 1 and applies every row once) | Slot names; a restart in SYNCWAIT or CATCHUP; a commit at exactly S, which a test can't arrange (argued in 4.1) |
 | G5 batching, pull mode, DDL | none yet | All three need Java tests |
 
 The drain benchmark behind the batching numbers is in `src/postgres/src/test/yb_subscription/bench`.
@@ -757,37 +767,33 @@ Known failing tests:
 
 ## Limitations and future work
 
-1. **A tablesync worker resumed from FINISHEDCOPY forgets its copy's snapshot** (#40435).
-   `yb_reset_origin_progress` zeroes its origin, so its catch-up target is only the apply worker's
-   position.
-2. **A long table sync goes quiet on the publisher.** The tablesync slot isn't polled during the
+1. **A long table sync goes quiet on the publisher.** The tablesync slot isn't polled during the
    COPY or in SYNCWAIT. Once both outlast `cdc_intent_retention_ms` (8 h by default), its first
    `START_REPLICATION` fails with "Cannot add tablet … unqualified for stream", and the worker
    restarts every 5 s without the table reaching READY. The apply worker also sends no feedback
    while it waits for SYNCDONE, so a catch-up longer than `wal_sender_timeout` makes the publisher
    drop it once.
-3. **A COPY restarts from scratch** whenever its apply worker exits. Fast copy phases 1b (a
+2. **A COPY restarts from scratch** whenever its apply worker exits. Fast copy phases 1b (a
    parallel copy by key range) and 2 (a table that already has rows) are design only.
-4. **A REFRESH that removes a syncing table** fails on every node while no apply worker runs.
-5. **The progress row assumes one publisher.** It survives `ALTER SUBSCRIPTION ... CONNECTION` to
+3. **A REFRESH that removes a syncing table** fails on every node while no apply worker runs.
+4. **The progress row assumes one publisher.** It survives `ALTER SUBSCRIPTION ... CONNECTION` to
    another cluster, whose positions it is then compared with **[inferred]**.
-6. **A replayed table rewrite applies the table's rows twice.** A YB publisher streams the rows its
+5. **A replayed table rewrite applies the table's rows twice.** A YB publisher streams the rows its
    rewrite (`ALTER COLUMN TYPE`) copied as INSERTs in the DDL's transaction, ahead of the queue
    row, and the subscriber's replay of the rewrite copies them again. Needs P2.
-7. **`origin = none` doesn't filter on a YB publisher.** `yb_decode.c` sets each change's
+6. **`origin = none` doesn't filter on a YB publisher.** `yb_decode.c` sets each change's
    `origin_id` from the record but never calls `FilterByOrigin`, the only way into pgoutput's
    origin filter, so two-way replication loops. Needs P3.
-8. **A pull-mode slot can hold its checkpoint.** A transaction with no output, such as a DDL, is
+7. **A pull-mode slot can hold its checkpoint.** A transaction with no output, such as a DDL, is
    confirmed only by the next confirmation of a later row, and on an idle publisher the slot holds
    retention until then.
-9. **No conflict reports** for `insert_exists` or `update_exists` (#34102).
-10. **Without DDL in a transaction block**, a TRUNCATE mixed with DML is not applied atomically.
-11. **Lifecycle gaps found in review:**
-    - After DISABLE and then ENABLE, a node that cached the subscription as owned elsewhere may not
-      start a worker until that entry is pruned.
-    - A concurrent probe from another launcher reads as owned elsewhere, so if that launcher can't
-      start a worker, this node waits a full probe interval.
-    - REASSIGN OWNED rewrites `pg_subscription.subowner` without bumping the catalog version.
+8. **No conflict reports** for `insert_exists` or `update_exists` (#34102).
+9. **Without DDL in a transaction block**, a TRUNCATE mixed with DML is not applied atomically.
+10. **Takeover after a node dies can take minutes.** A surviving launcher's no-wait probe of the
+    advisory lock blocks until DocDB cleans up the dead node's lock and transaction. On a macOS
+    MiniCluster a survivor took over after about 3 minutes, and sometimes not within 4.
+11. **A concurrent probe reads as owned elsewhere.** If another node's launcher probed at the same
+    moment and then can't start a worker, this node waits a probe interval before trying.
 
 ## Miscellaneous
 
@@ -855,8 +861,8 @@ flowchart LR
 | 7 | Pull mode | [Pull mode](#pull-mode) | Code ready, to rebase |
 | 8 | DDL replication | [DDL replication](#ddl-replication) | Code ready, to rebase |
 | P1 | VWAL safe time as the keepalive position | [Feedback](#feedback-and-an-idle-publisher) | Publisher (CDC) |
-| P2 | Skip the rows a table rewrite copies (#31636) | limitation 6 | Publisher, later |
-| P3 | Filter by origin | limitation 7 | Publisher, TODO |
+| P2 | Skip the rows a table rewrite copies (#31636) | limitation 5 | Publisher, later |
+| P3 | Filter by origin | limitation 6 | Publisher, TODO |
 
 Each layer will get its own explanation doc, describing its code and how it reaches the design
 above.
