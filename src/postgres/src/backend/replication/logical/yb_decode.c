@@ -690,12 +690,15 @@ YBFindAttributeIndexInDescriptor(Relation relation, TupleDesc tupdesc,
 	}
 
 	/*
-	 * The tablets get a new schema before the DDL transaction commits, so a
-	 * row that commits in between can be ahead of the catalog as of its commit
-	 * time, which YBHandleRelcacheRefresh has loaded by now. Decode it the way
-	 * a scan at that time reads it: a scan requests columns by attribute
-	 * number, so it does not see a column added by the DDL, and it sees a
-	 * renamed column under the name the catalog has.
+	 * The tablets and the catalog do not change together. ADD COLUMN and
+	 * RENAME COLUMN change the tablets before the DDL transaction commits,
+	 * and DROP COLUMN removes the column from the tablets only after it
+	 * commits. A row that commits in between has a column that the catalog as
+	 * of its commit time, which YBHandleRelcacheRefresh has loaded by now,
+	 * does not have. Decode it the way a scan at that time reads it: a scan
+	 * requests columns by attribute number, so it sees neither an added nor a
+	 * dropped column, and it sees a renamed column under the name the catalog
+	 * has.
 	 */
 	if (col->column_attr_num > tupdesc->natts)
 		return -1;
