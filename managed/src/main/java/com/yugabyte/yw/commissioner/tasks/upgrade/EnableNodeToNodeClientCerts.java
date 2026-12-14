@@ -16,7 +16,8 @@ import javax.inject.Inject;
 /**
  * Turns on node-to-node client cert auth for a Kubernetes universe. YBA starts presenting its
  * client cert before the servers restart to require one, since a server that doesn't require it
- * ignores it; that order also keeps a retry after a partial restart safe.
+ * ignores it; that order also keeps a retry after a partial restart safe. It is a placement
+ * modification task, so a failure after the setting is saved restricts the universe to a retry.
  */
 @Abortable
 @Retryable
@@ -51,6 +52,9 @@ public class EnableNodeToNodeClientCerts extends KubernetesUpgradeTaskBase {
     if (!CertificateHelper.checkNode2NodeCertsExpiry(universe)) {
       addBasicPrecheckTasks();
     }
+    // A precheck runs before the universe is frozen, so a universe whose issuer has no client
+    // cert for it is left as it was.
+    createWaitForRpcClientCertTask(universe.getUniverseUUID());
   }
 
   @Override
@@ -58,15 +62,13 @@ public class EnableNodeToNodeClientCerts extends KubernetesUpgradeTaskBase {
     runUpgrade(
         () -> {
           Universe universe = getUniverse();
-          // Before saving the setting, so a universe whose issuer has no client cert for it is
-          // left as it was.
-          createWaitForRpcClientCertTask(universe.getUniverseUUID());
           createUpdateUniverseFieldsTask(
               u ->
                   u.getUniverseDetails()
                       .clusters
                       .forEach(c -> c.userIntent.useNodeToNodeClientCerts = true));
-          // The helm overrides are rendered from the task params.
+          // The helm overrides are rendered from the task params. The primary cluster's pods
+          // restart together, then the read replica's.
           taskParams().clusters.forEach(c -> c.userIntent.useNodeToNodeClientCerts = true);
           createNonRollingUpgradeTask(
               universe,

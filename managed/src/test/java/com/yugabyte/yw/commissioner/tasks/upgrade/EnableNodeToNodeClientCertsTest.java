@@ -13,6 +13,8 @@ import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.yugabyte.yw.commissioner.Common.CloudType;
+import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.TestHelper;
 import com.yugabyte.yw.common.certmgmt.CertConfigType;
@@ -26,8 +28,10 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.SoftwareUpgradeState;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeOption;
 import com.yugabyte.yw.models.CertificateInfo;
+import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.XClusterConfig;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.io.FileInputStream;
 import java.io.InputStream;
@@ -61,11 +65,7 @@ public class EnableNodeToNodeClientCertsTest extends KubernetesUpgradeTaskTest {
   // A K8s universe that supports client certs but doesn't use them yet.
   private void setupSupportedUniverse() throws Exception {
     setupUniverseSingleAZ(false /* setMasters */, true /* mockGetLeaderMaster */);
-    String caCertFile =
-        TestHelper.createTempFile(
-            TestHelper.TMP_PATH + "/" + UUID.randomUUID(),
-            "ca.root.crt",
-            CertificateHelper.getAsPemString(RpcClientCertTest.ROOT_CA.getRight()));
+    String caCertFile = writeRootCAFile();
     rootCA = UUID.randomUUID();
     CertificateInfo.create(
         rootCA,
@@ -83,6 +83,13 @@ public class EnableNodeToNodeClientCertsTest extends KubernetesUpgradeTaskTest {
           intent.enableNodeToNodeEncrypt = true;
           intent.ybSoftwareVersion = SUPPORTED_VERSION;
         });
+  }
+
+  private static String writeRootCAFile() throws Exception {
+    return TestHelper.createTempFile(
+        TestHelper.TMP_PATH + "/" + UUID.randomUUID(),
+        "ca.root.crt",
+        CertificateHelper.getAsPemString(RpcClientCertTest.ROOT_CA.getRight()));
   }
 
   // Saved without a version bump, as submitTask expects version 2.
@@ -217,5 +224,90 @@ public class EnableNodeToNodeClientCertsTest extends KubernetesUpgradeTaskTest {
             .getPrimaryCluster()
             .userIntent
             .useNodeToNodeClientCerts);
+  }
+
+  @Test
+  public void testEnableRetries() throws Exception {
+    setupSupportedUniverse();
+    when(mockKubernetesManager.getSecret(any(), any(), any()))
+        .thenReturn(RpcClientCertTest.secret(RpcClientCertTest.newCertPem(Duration.ofDays(90))));
+    EnableNodeToNodeClientCertsParams params = new EnableNodeToNodeClientCertsParams();
+    params.rootCA = rootCA;
+    params.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    params.expectedUniverseVersion = -1;
+    params.sleepAfterMasterRestartMillis = 0;
+    params.sleepAfterTServerRestartMillis = 0;
+    super.verifyTaskRetries(
+        defaultCustomer,
+        CustomerTask.TaskType.EnableNodeToNodeClientCerts,
+        CustomerTask.TargetType.Universe,
+        defaultUniverse.getUniverseUUID(),
+        TaskType.EnableNodeToNodeClientCerts,
+        params);
+    assertTrue(
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+            .getUniverseDetails()
+            .getPrimaryCluster()
+            .userIntent
+            .useNodeToNodeClientCerts);
+  }
+
+  @Test
+  public void testRejectsNonKubernetes() throws Exception {
+    setupSupportedUniverse();
+    updateUniverse(d -> d.getPrimaryCluster().userIntent.providerType = CloudType.aws);
+    assertRejected(new EnableNodeToNodeClientCertsParams(), "only supported on Kubernetes");
+  }
+
+  @Test
+  public void testRejectsOtherRootCAType() throws Exception {
+    setupSupportedUniverse();
+    UUID selfSigned = UUID.randomUUID();
+    CertificateInfo.create(
+        selfSigned,
+        defaultCustomer.getUuid(),
+        "self-signed-ca",
+        new Date(),
+        new Date(),
+        "",
+        writeRootCAFile(),
+        CertConfigType.SelfSigned);
+    updateUniverse(d -> d.rootCA = selfSigned);
+    assertRejected(new EnableNodeToNodeClientCertsParams(), "requires a K8SCertManager root CA");
+  }
+
+  @Test
+  public void testRejectsHandSetUseClientCertificatesGFlag() throws Exception {
+    setupSupportedUniverse();
+    updateUniverse(
+        d ->
+            d.getPrimaryCluster().userIntent.masterGFlags =
+                Map.of(GFlagsUtil.USE_CLIENT_CERTIFICATES, "false"));
+    assertRejected(new EnableNodeToNodeClientCertsParams(), GFlagsUtil.USE_CLIENT_CERTIFICATES);
+  }
+
+  @Test
+  public void testRejectsOldYbc() throws Exception {
+    setupSupportedUniverse();
+    updateUniverse(
+        d -> {
+          d.setYbcInstalled(true);
+          d.setYbcSoftwareVersion("2.2.0.4-b12");
+          d.getPrimaryCluster().userIntent.setUseYbdbInbuiltYbc(false);
+        });
+    assertRejected(new EnableNodeToNodeClientCertsParams(), "require YBC");
+
+    // YBC bundled in the DB image is covered by the DB version floor.
+    updateUniverse(d -> d.getPrimaryCluster().userIntent.setUseYbdbInbuiltYbc(true));
+    EnableNodeToNodeClientCertsParams.validateEligible(
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()));
+  }
+
+  @Test
+  public void testRejectsXClusterUniverse() throws Exception {
+    setupSupportedUniverse();
+    Universe target = ModelFactory.createUniverse("xcluster-target", defaultCustomer.getId());
+    XClusterConfig.create("repl", defaultUniverse.getUniverseUUID(), target.getUniverseUUID());
+    assertRejected(new EnableNodeToNodeClientCertsParams(), "xCluster or DR config");
   }
 }

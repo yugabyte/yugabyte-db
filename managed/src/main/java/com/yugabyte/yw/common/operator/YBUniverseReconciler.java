@@ -15,6 +15,7 @@ import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.AllowedTasks;
 import com.yugabyte.yw.common.CustomerTaskManager;
 import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.PlacementInfoUtil;
+import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ProviderInitializer;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
@@ -922,7 +923,8 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
           kubernetesStatusUpdater.updateUniverseState(k8ResourceDetails, UniverseState.EDITING);
           taskUUID = toggleTlsYbUniverse(universeDetails, cust, ybUniverse);
           // After the TLS toggle, which turns on the node-to-node encryption this needs.
-        } else if (operatorUtils.shouldEnableNodeToNodeClientCerts(currentUserIntent, ybUniverse)) {
+        } else if (operatorUtils.shouldEnableNodeToNodeClientCerts(currentUserIntent, ybUniverse)
+            && canEnableNodeToNodeClientCerts(universe, k8ResourceDetails)) {
           log.info("Enabling node-to-node client certificates");
           kubernetesStatusUpdater.createYBUniverseEventStatus(
               universe, k8ResourceDetails, TaskType.EnableNodeToNodeClientCerts.name());
@@ -1501,9 +1503,36 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
     }
     // Non-rolling only, so the spec's upgradeOption doesn't apply.
     applyUpgradeOptions(requestParams, ybUniverse, UpgradeOption.NON_ROLLING_UPGRADE);
-    Universe oldUniverse = resolveExistingUniverseQuietly(cust, ybUniverse).orElseThrow();
+    Universe oldUniverse =
+        resolveExistingUniverseQuietly(cust, ybUniverse)
+            .orElseThrow(
+                () ->
+                    new RuntimeException(
+                        "Universe not found: " + ybUniverse.getMetadata().getName()));
     requestParams.setUniverseUUID(oldUniverse.getUniverseUUID());
     return upgradeUniverseHandler.enableNodeToNodeClientCerts(requestParams, cust, oldUniverse);
+  }
+
+  /**
+   * Whether the universe can have client certs turned on now. If not, the reason goes to a CR event
+   * and the reconcile goes on to the spec's other changes: the CRD doesn't let the field go back to
+   * false, and some fixes (a software upgrade, a gflags upgrade) come later in the chain.
+   */
+  private boolean canEnableNodeToNodeClientCerts(
+      Universe universe, KubernetesResourceDetails k8ResourceDetails) {
+    try {
+      EnableNodeToNodeClientCertsParams.validateEligible(universe);
+      return true;
+    } catch (PlatformServiceException e) {
+      String message =
+          "Not enabling node-to-node client certificates on universe "
+              + universe.getName()
+              + ": "
+              + e.getMessage();
+      log.warn(message);
+      kubernetesStatusUpdater.doKubernetesEventUpdate(k8ResourceDetails, message);
+      return false;
+    }
   }
 
   private UUID toggleTlsYbUniverse(

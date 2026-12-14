@@ -308,6 +308,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           TaskType.CertsRotate,
           TaskType.TlsToggle,
           TaskType.TlsToggleKubernetes,
+          TaskType.EnableNodeToNodeClientCerts,
           TaskType.MasterFailover,
           TaskType.SyncMasterAddresses,
           TaskType.PauseUniverse,

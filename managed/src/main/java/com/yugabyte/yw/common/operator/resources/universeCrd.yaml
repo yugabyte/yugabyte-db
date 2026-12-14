@@ -179,8 +179,9 @@ spec:
                   root CA on node-to-node RPCs (node_to_node_encryption_use_client_certificates).
                   YugabyteDB Anywhere presents the client certificate cert-manager issues for the
                   universe. Supported only with a K8S_CERT_MANAGER rootCA. Turning it on for an
-                  existing universe restarts all its pods at once. It can't be turned off, and
-                  node-to-node encryption can't be turned off while it is on.
+                  existing universe is a non-rolling restart: the primary cluster's pods restart
+                  together, then the read replica's. It can't be turned off, and node-to-node
+                  encryption can't be turned off while it is on.
                 type: boolean
                 default: false
                 x-kubernetes-validations:

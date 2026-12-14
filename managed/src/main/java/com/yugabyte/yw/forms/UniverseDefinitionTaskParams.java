@@ -1468,7 +1468,8 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
                 + " RPC (node_to_node_encryption_use_client_certificates). Supported only on"
                 + " Kubernetes universes whose node-to-node encryption uses a cert-manager"
                 + " (K8SCertManager) root CA; VM universes and Kubernetes universes with other root"
-                + " CA types are not supported. Can only be set at universe creation.")
+                + " CA types are not supported. Set it at universe creation, or turn it on later"
+                + " with the node_to_node_client_certs upgrade. It can't be turned off.")
     @YbaApi(visibility = YbaApiVisibility.PREVIEW, sinceYBAVersion = "2026.2.0.0")
     public boolean useNodeToNodeClientCerts = false;
 

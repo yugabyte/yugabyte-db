@@ -25,6 +25,8 @@ import com.yugabyte.yw.common.ValidatingFormFactory;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
 import com.yugabyte.yw.common.certmgmt.CertConfigType;
+import com.yugabyte.yw.common.certmgmt.CertificateHelper;
+import com.yugabyte.yw.common.certmgmt.RpcClientCertTest;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
@@ -1094,8 +1096,38 @@ public class YBUniverseReconcilerTest extends FakeDBApplication {
         operatorUtils.universeAndSpecMismatch(
             defaultCustomer, universe, ybUniverse, incomingIntent, null));
 
-    // CR edits arrive as No-Op actions; without a mismatch the enable never runs.
+    // A universe that can't have client certs isn't a mismatch, so the CR edit doesn't queue an
+    // update that would fail.
     ybUniverse.getSpec().setUseNodeToNodeClientCerts(true);
+    assertFalse(
+        operatorUtils.universeAndSpecMismatch(
+            defaultCustomer, universe, ybUniverse, incomingIntent, null));
+
+    // CR edits arrive as No-Op actions; without a mismatch the enable never runs.
+    UUID rootCA = UUID.randomUUID();
+    CertificateInfo.create(
+        rootCA,
+        defaultCustomer.getUuid(),
+        "cert-manager-ca",
+        new Date(),
+        new Date(),
+        "",
+        createTempFile(
+            TestHelper.TMP_PATH + "/" + UUID.randomUUID(),
+            "ca.root.crt",
+            CertificateHelper.getAsPemString(RpcClientCertTest.ROOT_CA.getRight())),
+        CertConfigType.K8SCertManager);
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> {
+              u.getUniverseDetails().rootCA = rootCA;
+              UserIntent intent = u.getUniverseDetails().getPrimaryCluster().userIntent;
+              intent.enableNodeToNodeEncrypt = true;
+              intent.ybSoftwareVersion = "2026.1.4.0-b100";
+            });
+    ybUniverse.getSpec().setEnableNodeToNodeEncrypt(true);
+    ybUniverse.getSpec().setYbSoftwareVersion("2026.1.4.0-b100");
     assertTrue(
         operatorUtils.universeAndSpecMismatch(
             defaultCustomer, universe, ybUniverse, incomingIntent, null));
