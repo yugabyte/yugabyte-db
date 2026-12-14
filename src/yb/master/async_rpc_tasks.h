@@ -501,12 +501,12 @@ class AsyncChangeConfigTask : public CommonInfoForRaftTask {
   void HandleResponse(int attempt) override;
   bool SendRequest(int attempt) override;
 
-  // Whether NOT_THE_LEADER and LEADER_NEEDS_STEP_DOWN are retried, with the leader picked again,
-  // rather than ending the task.
-  virtual bool RetryOnLeaderChange() const { return false; }
-
   consensus::ChangeConfigRequestPB req_;
   consensus::ChangeConfigResponsePB resp_;
+
+  // Whether NOT_THE_LEADER and LEADER_NEEDS_STEP_DOWN are retried, with the leader picked again,
+  // rather than ending the task.
+  bool retry_on_leader_change_ = false;
 
  private:
   std::string reason_;
@@ -551,9 +551,10 @@ class AsyncRemoveServerTask : public AsyncChangeConfigTask {
       LeaderEpoch epoch, const std::string& reason,
       MonoDelta leader_change_retry_window = MonoDelta())
       : AsyncChangeConfigTask(
-            master, callback_pool, tablet, cstate, change_config_ts_uuid, std::move(epoch), reason),
-        retry_on_leader_change_(leader_change_retry_window.Initialized()) {
-    if (retry_on_leader_change_) {
+            master, callback_pool, tablet, cstate, change_config_ts_uuid, std::move(epoch),
+            reason) {
+    if (leader_change_retry_window.Initialized()) {
+      retry_on_leader_change_ = true;
       deadline_ = MonoTime::Now() + leader_change_retry_window;
     }
   }
@@ -568,11 +569,6 @@ class AsyncRemoveServerTask : public AsyncChangeConfigTask {
 
  protected:
   Status PrepareRequest(int attempt) override;
-
-  bool RetryOnLeaderChange() const override { return retry_on_leader_change_; }
-
- private:
-  const bool retry_on_leader_change_;
 };
 
 // Task to step down tablet server leader and optionally to remove it from an overly-replicated

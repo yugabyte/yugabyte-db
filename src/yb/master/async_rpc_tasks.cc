@@ -968,7 +968,7 @@ void AsyncChangeConfigTask::HandleResponse(int attempt) {
       break;
     case TabletServerErrorPB::LEADER_NEEDS_STEP_DOWN:
     case TabletServerErrorPB::NOT_THE_LEADER:
-      if (!RetryOnLeaderChange()) {
+      if (!retry_on_leader_change_) {
         stop_retrying();
         break;
       }
