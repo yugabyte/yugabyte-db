@@ -26,6 +26,7 @@
 #include <atomic>
 #include <future>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <thread>
@@ -148,6 +149,40 @@ void OnReadDone(void* ctx, ybthin_status status, ybthin_read_result* result) {
       }
       if (op.paging_state) {
         out.paging_state.assign(op.paging_state, op.paging_state + op.paging_state_len);
+      }
+    }
+    ybthin_read_result_free(result);
+  }
+  promise->set_value(std::move(out));
+}
+
+// Bridges an async shim read of a multi-op batch to a future: per op, its column-0 integers and
+// its paging state.
+struct BatchOutcome {
+  ybthin_status_code code = YBTHIN_OTHER;
+  std::string message;
+  std::vector<std::vector<int64_t>> values;
+  std::vector<std::vector<uint8_t>> paging_states;
+};
+
+void OnBatchReadDone(void* ctx, ybthin_status status, ybthin_read_result* result) {
+  auto* promise = static_cast<std::promise<BatchOutcome>*>(ctx);
+  BatchOutcome out;
+  out.code = status.code;
+  if (status.message) {
+    out.message = status.message;
+    ybthin_string_free(status.message);
+  }
+  if (result) {
+    for (size_t op_idx = 0; op_idx < result->n_ops; ++op_idx) {
+      const ybthin_read_op_result& op = result->results[op_idx];
+      auto& values = out.values.emplace_back();
+      for (size_t row = 0; row < op.n_rows; ++row) {
+        values.push_back(op.cells[row * op.n_cols].int_value);
+      }
+      auto& paging_state = out.paging_states.emplace_back();
+      if (op.paging_state) {
+        paging_state.assign(op.paging_state, op.paging_state + op.paging_state_len);
       }
     }
     ybthin_read_result_free(result);
@@ -1444,6 +1479,85 @@ TEST_F(PgThinClientTest, RangeScanStopsAtTheEndOfItsKeyRange) {
   check_table(desc_table_oid, "k1 DESC");
 
   ybthin_client_destroy(client);
+}
+
+// Two scans batched into one Perform must be able to continue together. Both start in the first
+// tablet, so no batch-wide read time is picked and that tablet picks its own: the scan that stops
+// at its row limit reports it in its paging state, but the one that runs off the end of the tablet
+// gets a paging state with no read time. Its continuation must still carry the batch's time, or
+// the next batch mixes two read times and the shim refuses it.
+TEST_F(PgThinClientTest, BatchedScansContinueAcrossATabletBoundary) {
+  constexpr int kRows = 20;
+  constexpr int kRowAfter = 25;
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE rs (r int, v int, PRIMARY KEY(r ASC)) SPLIT AT VALUES ((10))"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO rs SELECT r, r FROM generate_series(0, $0) r", kRows - 1));
+  const TableOids oids{
+      ASSERT_RESULT(FetchOid(&conn, kDbOidQuery)),
+      ASSERT_RESULT(FetchOid(&conn, "SELECT 'rs'::regclass::oid"))};
+
+  auto client = ASSERT_RESULT(CreateThinClient({TServerAddr()}, nullptr, 60000));
+  auto table = ASSERT_RESULT(ThinTable::Open(client.get(), oids));
+  int32_t target_ids[] = {table.ColumnId(0)};
+
+  // The first scan reads the whole first tablet and stops at its end; the second stops at its row
+  // limit inside it.
+  constexpr uint64_t kLimits[] = {100, 3};
+  constexpr size_t kNumOps = std::size(kLimits);
+  std::vector<std::vector<uint8_t>> paging_states(kNumOps);
+  std::vector<std::vector<int64_t>> seen(kNumOps);
+  std::vector<size_t> active = {0, 1};
+  for (int round = 1; !active.empty(); ++round) {
+    SCOPED_TRACE(Format("round $0", round));
+    ASSERT_LT(round, 100) << "paging did not terminate";
+    std::vector<ybthin_read_op> ops;
+    for (auto op_idx : active) {
+      ybthin_read_op op = {};
+      op.table = table.get();
+      op.spec.target_ids = target_ids;
+      op.spec.n_targets = 1;
+      op.spec.limit = kLimits[op_idx];
+      op.spec.is_forward_scan = 1;
+      const auto& paging_state = paging_states[op_idx];
+      op.paging_state_in = paging_state.empty() ? nullptr : paging_state.data();
+      op.paging_state_in_len = paging_state.size();
+      ops.push_back(op);
+    }
+    std::promise<BatchOutcome> promise;
+    auto future = promise.get_future();
+    ybthin_read_async(
+        client.get(), ops.data(), ops.size(), /* options= */ nullptr, &OnBatchReadDone, &promise);
+    auto out = future.get();
+    ASSERT_EQ(out.code, YBTHIN_OK) << out.message;
+    ASSERT_EQ(out.values.size(), active.size());
+    if (round == 1) {
+      ASSERT_EQ(out.values[0].size(), 10U) << "the first scan should end at the tablet boundary";
+      ASSERT_EQ(out.values[1].size(), kLimits[1]);
+      ASSERT_FALSE(out.paging_states[0].empty());
+      ASSERT_FALSE(out.paging_states[1].empty());
+      // Written after the batch's snapshot, so neither scan may see it.
+      ASSERT_OK(conn.ExecuteFormat("INSERT INTO rs VALUES ($0, $0)", kRowAfter));
+    }
+    std::vector<size_t> next;
+    for (size_t slot = 0; slot < active.size(); ++slot) {
+      const auto op_idx = active[slot];
+      auto& values = out.values[slot];
+      seen[op_idx].insert(seen[op_idx].end(), values.begin(), values.end());
+      paging_states[op_idx] = std::move(out.paging_states[slot]);
+      if (!paging_states[op_idx].empty()) {
+        next.push_back(op_idx);
+      }
+    }
+    active = std::move(next);
+  }
+
+  std::vector<int64_t> expected(kRows);
+  std::iota(expected.begin(), expected.end(), 0);
+  for (size_t op_idx = 0; op_idx < kNumOps; ++op_idx) {
+    ASSERT_EQ(seen[op_idx], expected) << "op " << op_idx;
+  }
 }
 
 // A write the server has ALREADY replicated must report success, not failure.

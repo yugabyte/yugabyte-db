@@ -835,9 +835,16 @@ void FinishRead(ReadCall* read_call) {
   result->results = static_cast<ybthin_read_op_result*>(
       calloc(n_ops ? n_ops : 1, sizeof(ybthin_read_op_result)));
 
-  // A fresh batch's snapshot is reported in the paging state; surface it so the caller can pin
-  // follow-up batches to the same one.
-  uint64_t picked_read_ht = 0;
+  // The batch's snapshot: the time we pinned, or the one the server reports in a paging state. A
+  // page that ends at a tablet boundary may carry none, so find it before stamping any op: a
+  // continuation stamped with 0 would never share a batch with one stamped with the real time.
+  uint64_t batch_read_ht = call->read_ht;
+  for (int op_idx = 0; batch_read_ht == 0 && op_idx < call->resp.responses_size(); ++op_idx) {
+    const auto& op = call->resp.responses(op_idx);
+    if (op.has_paging_state() && op.paging_state().read_time().has_read_ht()) {
+      batch_read_ht = op.paging_state().read_time().read_ht();
+    }
+  }
 
   for (size_t op_idx = 0; op_idx < n_ops; ++op_idx) {
     const auto& op = call->resp.responses(static_cast<int>(op_idx));
@@ -865,22 +872,15 @@ void FinishRead(ReadCall* read_call) {
     // No paging_state means the scan is exhausted. Otherwise add the pinning header, so a
     // continuation returns to this batch's session.
     if (op.has_paging_state()) {
-      if (op.paging_state().read_time().has_read_ht()) {
-        picked_read_ht = op.paging_state().read_time().read_ht();
-      }
-      // The next page has to read at this page's snapshot: the time we pinned, or the one the
-      // server picked and reported here.
-      const uint64_t scan_read_ht = call->read_ht != 0 ? call->read_ht : picked_read_ht;
       std::string srv;
       op.paging_state().SerializeToString(&srv);
       std::string wrapped = WrapPagingState(
-          call->session_index, call->generation, scan_read_ht, call->read_from_followers, srv);
+          call->session_index, call->generation, batch_read_ht, call->read_from_followers, srv);
       op_result.paging_state = DupBytes(wrapped.data(), wrapped.size());
       op_result.paging_state_len = wrapped.size();
     }
   }
-  // Pinned batch: echo the time we sent. Fresh batch: report the server-picked one.
-  result->used_read_time_ht = call->read_ht != 0 ? call->read_ht : picked_read_ht;
+  result->used_read_time_ht = batch_read_ht;
   call->cb(call->ctx, OkStatus(), result);
 }
 
