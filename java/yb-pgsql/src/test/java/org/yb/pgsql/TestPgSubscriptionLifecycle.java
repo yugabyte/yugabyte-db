@@ -445,11 +445,10 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
   }
 
   /**
-   * A tablesync worker that fails mid-copy must be able to retry.  It creates
-   * its replication origin before copying, and in legacy DDL mode that write is
-   * durable even though the worker's transaction aborted, so the retry has to
-   * drop the leftover origin or every attempt fails with "replication origin
-   * already exists" and the table never syncs.
+   * A tablesync worker that fails mid-copy must be able to retry.  It commits
+   * its replication origin before copying, so the retry must find and reuse
+   * that origin, or every attempt fails with "replication origin already
+   * exists" and the table never syncs.
    */
   @Test
   public void testTableSyncRetriesAfterCopyFailure() throws Exception {

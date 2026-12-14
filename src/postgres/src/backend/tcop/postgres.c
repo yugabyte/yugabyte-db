@@ -5439,8 +5439,8 @@ YbRefreshCacheBetweenStatements(uint64_t catalog_master_version, bool is_retry)
 	PG_END_TRY();
 }
 
-void
-YBCheckSharedCatalogCacheVersion(void)
+static void
+YBCheckSharedCatalogCacheVersion()
 {
 	/*
 	 * We cannot refresh the cache if we are already inside a transaction, so don't
