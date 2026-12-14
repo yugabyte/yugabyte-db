@@ -1362,20 +1362,6 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 		 * seems like a better bet.
 		 */
 		ReplicationSlotDropAtPubNode(LogRepWorkerWalRcvConn, slotname, true);
-
-		/*
-		 * YB: In legacy DDL mode the origin write is durable immediately,
-		 * so a worker failing between origin creation and FINISHEDCOPY
-		 * leaves a stale origin and the retry fails with "already exists".
-		 * Drop it (missing_ok: no-op when it rolled back, as with
-		 * yb_ddl_transaction_block_enabled).
-		 */
-		if (IsYugaByteEnabled())
-		{
-			StartTransactionCommand();
-			replorigin_drop_by_name(originname, true, false);
-			CommitTransactionCommand();
-		}
 	}
 	else if (MyLogicalRepWorker->relstate == SUBREL_STATE_FINISHEDCOPY)
 	{
@@ -1729,6 +1715,11 @@ UpdateTwoPhaseState(Oid suboid, char new_state)
 		   new_state == LOGICALREP_TWOPHASE_STATE_ENABLED);
 
 	rel = table_open(SubscriptionRelationId, RowExclusiveLock);
+
+	/* YB: read the row as committed now (see YbFlushSubscriptionCache) */
+	if (IsYugaByteEnabled())
+		YbFlushSubscriptionCache();
+
 	tup = SearchSysCacheCopy1(SUBSCRIPTIONOID, ObjectIdGetDatum(suboid));
 	if (!HeapTupleIsValid(tup))
 		elog(ERROR,
@@ -1778,18 +1769,4 @@ YbExitNoApplyWorker(void)
 			(errmsg("logical replication table synchronization worker for subscription %u, table %u will stop because this node no longer runs the subscription's apply worker",
 					MyLogicalRepWorker->subid, MyLogicalRepWorker->relid)));
 	proc_exit(0);
-}
-
-/*
- * YB: Drop the pinned catalog read time and the read points so the next
- * pg_subscription_rel read sees the latest committed state.  Legacy catalog
- * mode pins the transaction read point and object locking mode the catalog
- * one, so reset both.
- */
-void
-YbResetCatalogReadState(void)
-{
-	YbInvalidateCatalogSnapshot();
-	YbResetTransactionReadPoint(true /* is_catalog_snapshot */ );
-	YbResetTransactionReadPoint(false /* is_catalog_snapshot */ );
 }

@@ -651,7 +651,6 @@ static void on_exit_clear_xact_state(int code, Datum arg);
 #define YB_SUBSCRIPTION_LOCK_ATTEMPTS 3
 
 static void yb_force_subscription_reread(void);
-static void yb_catch_up_catalog_version(void);
 static void yb_apply_worker_onexit(int code, Datum arg);
 static void yb_acquire_subscription_lock(void);
 
@@ -768,11 +767,6 @@ begin_replication_step(void)
 		YbEnsureFreshCatalog();
 
 		StartTransactionCommand();
-
-		/* YB: DDL may have committed since the check above */
-		if (IsYugaByteEnabled())
-			yb_catch_up_catalog_version();
-
 		maybe_reread_subscription();
 	}
 
@@ -6345,6 +6339,10 @@ clear_subscription_skip_lsn(XLogRecPtr finish_lsn)
 
 	rel = table_open(SubscriptionRelationId, RowExclusiveLock);
 
+	/* YB: read the row as committed now (see YbFlushSubscriptionCache) */
+	if (IsYugaByteEnabled())
+		YbFlushSubscriptionCache();
+
 	/* Fetch the existing tuple. */
 	tup = SearchSysCacheCopy1(SUBSCRIPTIONOID,
 							  ObjectIdGetDatum(MySubscription->oid));
@@ -6381,9 +6379,14 @@ clear_subscription_skip_lsn(XLogRecPtr finish_lsn)
 
 		tup = heap_modify_tuple(tup, RelationGetDescr(rel), values, nulls,
 								replaces);
-		YB_BEGIN_NON_DDL_SYS_TABLE_WRITE();
+
+		/*
+		 * YB: other nodes cache the row too, and an ALTER SUBSCRIPTION there
+		 * would write the old subskiplsn back
+		 */
+		YB_BEGIN_VERSION_INCREMENT_SYS_TABLE_WRITE();
 		CatalogTupleUpdate(rel, &tup->t_self, tup);
-		YB_END_NON_DDL_SYS_TABLE_WRITE();
+		YB_END_VERSION_INCREMENT_SYS_TABLE_WRITE();
 
 		if (myskiplsn != finish_lsn)
 			ereport(WARNING,
@@ -6678,26 +6681,6 @@ yb_force_subscription_reread(void)
 	CatalogCacheFlushCatalog(SubscriptionRelRelationId);
 	CatalogCacheFlushCatalog(SubscriptionRelationId);
 	MySubscriptionValid = false;
-}
-
-/*
- * YB: StartTransaction stamps a background worker's origination time, which
- * must not be later than the catalog its writes are built on (see
- * yb_origination_time).  Without object locking nothing refreshes the caches
- * inside a transaction, so if DDL committed since YbEnsureFreshCatalog, restart
- * the transaction on the newer catalog.
- */
-static void
-yb_catch_up_catalog_version(void)
-{
-	for (int retries = 0;
-		 retries < 3 && YbGetSharedCatalogVersion() > YbGetCatalogCacheVersion();
-		 retries++)
-	{
-		CommitTransactionCommand();
-		YbEnsureFreshCatalog();
-		StartTransactionCommand();
-	}
 }
 
 /*

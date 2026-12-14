@@ -229,6 +229,11 @@ FetchRelationStates(bool *has_pending_subtables,
 		list_free_deep(table_states_not_ready);
 		table_states_not_ready = NIL;
 
+		/*
+		 * YB: tablesync workers update pg_subscription_rel without a catalog
+		 * version bump, so a cached catalog read point can predate their
+		 * writes.  Reset it so the rebuild reads the current states.
+		 */
 		if (IsYugaByteEnabled())
 			YbResetCatalogReadState();
 

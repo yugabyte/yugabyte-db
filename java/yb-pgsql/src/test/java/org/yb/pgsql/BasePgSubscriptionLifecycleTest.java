@@ -38,6 +38,9 @@ public abstract class BasePgSubscriptionLifecycleTest extends BasePgSQLTest {
   @Override
   protected Map<String, String> getTServerFlags() {
     Map<String, String> flagMap = super.getTServerFlags();
+    // Subscriptions assume transactional DDL and object locking, which debug
+    // builds leave off by default.
+    toggleDDLMode(flagMap, false /* useLegacy */);
     appendToYsqlPgConf(flagMap, "yb_enable_pg_subscription=true");
     // The production default (60s) only slows the takeover and restart waits
     // in the multi-node suite; probe at the worker's reread cadence instead.
@@ -60,6 +63,7 @@ public abstract class BasePgSubscriptionLifecycleTest extends BasePgSQLTest {
   @Override
   protected Map<String, String> getMasterFlags() {
     Map<String, String> flagMap = super.getMasterFlags();
+    toggleDDLMode(flagMap, false /* useLegacy */);
     flagMap.put("TEST_dcheck_for_missing_schema_packing", "false");
     flagMap.put("ysql_yb_enable_advisory_locks", "true");
     return flagMap;

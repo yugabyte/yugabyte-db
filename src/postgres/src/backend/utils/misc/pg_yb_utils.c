@@ -79,6 +79,7 @@
 #include "catalog/pg_statistic_d.h"
 #include "catalog/pg_statistic_ext_d.h"
 #include "catalog/pg_statistic_ext_data_d.h"
+#include "catalog/pg_subscription_d.h"
 #include "catalog/pg_tablespace.h"
 #include "catalog/pg_trigger.h"
 #include "catalog/pg_type.h"
@@ -138,6 +139,7 @@
 #include "utils/datum.h"
 #include "utils/fmgroids.h"
 #include "utils/guc_hooks.h"
+#include "utils/catcache.h"
 #include "utils/hsearch.h"
 #include "utils/inval.h"
 #include "utils/jsonb.h"
@@ -11731,4 +11733,32 @@ YbEnsureFreshCatalog(void)
 		YbInvalidateCatalogSnapshot();
 	if (!YbUsingObjectLocksLocally() || !YbIsInvalidationMessageEnabled())
 		YbMaybeRefreshCache();
+}
+
+/*
+ * Make the next catalog read see the latest committed state: drop the pinned
+ * catalog read time and the catalog snapshot's read point.  For catalog rows
+ * written without a catalog version bump, such as pg_subscription_rel.
+ */
+void
+YbResetCatalogReadState(void)
+{
+	YbInvalidateCatalogSnapshot();
+	YbResetTransactionReadPoint(true /* is_catalog_snapshot */ );
+}
+
+/*
+ * Drop this backend's cached pg_subscription rows and catalog read point, so
+ * the next lookup reads the row as committed now.  Call it before a
+ * read-modify-write of a pg_subscription row outside subscription DDL.  YB
+ * writes back every column of an updated catalog row, so writing a stale
+ * cached row would silently undo an ALTER SUBSCRIPTION that another node
+ * committed after this backend cached the row.  PG fails with "tuple
+ * concurrently updated" there instead.
+ */
+void
+YbFlushSubscriptionCache(void)
+{
+	YbResetCatalogReadState();
+	CatalogCacheFlushCatalog(SubscriptionRelationId);
 }

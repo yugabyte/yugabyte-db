@@ -1317,8 +1317,15 @@ ApplyLauncherMain(Datum main_arg)
 
 		/*
 		 * YB: Reset the catalog read time so the scan of pg_subscription
-		 * reads fresh data from DocDB.  Forget the probe times before the
-		 * scan, so that the scan sees the DDL that asked for it.
+		 * reads fresh data from DocDB.
+		 *
+		 * A committed subscription DDL asks the launcher to forget its probe
+		 * times (AtEOXact_ApplyLauncher), so this cycle probes every
+		 * subscription owned elsewhere again instead of waiting out its
+		 * probe interval: after DISABLE and ENABLE, for example, the old
+		 * owner may have released the lock.  Take the request before the
+		 * scan: a DDL that commits during the scan sets the flag again, so
+		 * the next cycle still sees it.
 		 */
 		if (IsYugaByteEnabled())
 		{
@@ -1519,26 +1526,29 @@ ApplyLauncherMain(Datum main_arg)
 		MemoryContextDelete(subctx);
 
 		/*
-		 * YB: while another node owns a subscription this node would
-		 * otherwise run, wake up when its next probe is due, so this node
-		 * takes over within the probe interval if the owner dies.
+		 * YB: drop the probe times of subscriptions this cycle did not probe
+		 * (see YbPruneProbeTimes).
+		 *
+		 * Subscription DDL on another node does not wake this launcher, so
+		 * rescan at least once per probe interval; otherwise a subscription
+		 * created or enabled there, and its owner's death, would go
+		 * unnoticed here for up to DEFAULT_NAPTIME_PER_CYCLE.
+		 *
+		 * If an enabled subscription has no worker here because another
+		 * node's worker holds its advisory lock, wake up as soon as its next
+		 * probe is due, so this node takes over within the probe interval if
+		 * that worker dies.
 		 */
 		if (IsYugaByteEnabled())
+		{
 			YbPruneProbeTimes();
-		if (yb_remote_owned)
-			wait_time = Min(wait_time,
-							TimestampDifferenceMilliseconds(GetCurrentTimestamp(),
-															yb_next_probe));
-
-		/*
-		 * YB: subscription DDL on another node does not wake this launcher.
-		 * Rescan at least once per probe interval, or a subscription created
-		 * or enabled there stays unknown here, and so does its owner's death,
-		 * for up to DEFAULT_NAPTIME_PER_CYCLE.
-		 */
-		if (IsYugaByteEnabled())
 			wait_time = Min(wait_time,
 							yb_subscription_takeover_probe_interval_ms);
+			if (yb_remote_owned)
+				wait_time = Min(wait_time,
+								TimestampDifferenceMilliseconds(GetCurrentTimestamp(),
+																yb_next_probe));
+		}
 
 		/* Wait for more work. */
 		rc = WaitLatch(MyLatch,
@@ -2009,8 +2019,10 @@ YbProbeSubscriptionOwnedElsewhere(Subscription *sub, TimestampTz *next_probe)
 }
 
 /*
- * YB: Forget subscriptions this cycle did not probe (dropped, disabled, or
- * now run here), so they are probed at once if they need it again.
+ * YB: Remove the probe times of subscriptions this cycle did not probe:
+ * dropped, disabled, or now run by a worker on this node.  This keeps the
+ * table to the subscriptions owned elsewhere, and one that needs a probe again
+ * later is probed at once rather than at a stale time.
  */
 static void
 YbPruneProbeTimes(void)

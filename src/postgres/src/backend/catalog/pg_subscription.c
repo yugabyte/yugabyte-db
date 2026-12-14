@@ -283,6 +283,11 @@ DisableSubscription(Oid subid)
 
 	/* Look up the subscription in the catalog */
 	rel = table_open(SubscriptionRelationId, RowExclusiveLock);
+
+	/* YB: read the row as committed now (see YbFlushSubscriptionCache) */
+	if (IsYugaByteEnabled())
+		YbFlushSubscriptionCache();
+
 	tup = SearchSysCacheCopy1(SUBSCRIPTIONOID, ObjectIdGetDatum(subid));
 
 	if (!HeapTupleIsValid(tup))
@@ -421,13 +426,7 @@ UpdateSubscriptionRelState(Oid subid, Oid relid, char state,
 		Assert(CheckRelationOidLockedByMe(SubscriptionRelRelationId,
 										  RowExclusiveLock, true));
 		SET_LOCKTAG_OBJECT(tag, InvalidOid, SubscriptionRelationId, subid, 0);
-
-		/*
-		 * YB: without PG object locking LockAcquire records nothing, as in
-		 * CheckRelationLockedByMe.
-		 */
-		if (YBGetObjectLockMode() == PG_OBJECT_LOCK_MODE)
-			Assert(LockHeldByMe(&tag, AccessShareLock, true));
+		Assert(LockHeldByMe(&tag, AccessShareLock, true));
 #endif
 
 		rel = table_open(SubscriptionRelRelationId, NoLock);

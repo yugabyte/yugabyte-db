@@ -2017,6 +2017,8 @@ extern void HandleExplicitRowLockStatus(YbcPgExplicitRowLockStatus status);
 extern YbcAdvisoryLockId GetYBAdvisoryLockId(LOCKTAG tag);
 extern YbcAdvisoryLockId YbSubscriptionAdvisoryLockId(Oid subid);
 extern void YbEnsureFreshCatalog(void);
+extern void YbResetCatalogReadState(void);
+extern void YbFlushSubscriptionCache(void);
 extern bool HandleStatusIgnoreSkipLocking(YbcStatus status);
 
 /*
@@ -2047,11 +2049,10 @@ extern void YbAssertSubscriptionInvalsOnly(void);
  * untouched; that code must not return, goto, or break out.
  *
  * The call sites are the pg_subscription_rel writes (AddSubscriptionRelState,
- * UpdateSubscriptionRelState, RemoveSubscriptionRel) and the subskiplsn clear
- * in clear_subscription_skip_lsn.  Made by a logical replication worker,
- * their consumers are on the worker's own node and reached by sinval (a stale
- * subskiplsn elsewhere is harmless), except ALTER SUBSCRIPTION ... REFRESH,
- * which flushes the cache before reading table states on any node.  Assert
+ * UpdateSubscriptionRelState, RemoveSubscriptionRel).  Made by a logical
+ * replication worker, their consumers are on the worker's own node and
+ * reached by sinval, except ALTER SUBSCRIPTION ... REFRESH, which flushes the
+ * cache before reading table states on any node.  Assert
  * builds check the write queued no invalidation for any other catalog
  * (YbAssertSubscriptionInvalsOnly).
  * Rows written by CREATE SUBSCRIPTION are new, so no node has them cached;
@@ -2084,34 +2085,22 @@ extern void YbAssertSubscriptionInvalsOnly(void);
  * YB_BEGIN_VERSION_INCREMENT_SYS_TABLE_WRITE() and
  * YB_END_VERSION_INCREMENT_SYS_TABLE_WRITE() as a DDL that bumps the catalog
  * version, so other nodes refresh their cached rows.  For the pg_subscription
- * writes made outside a subscription DDL statement: DisableSubscription and
- * UpdateTwoPhaseState.
+ * writes made outside a subscription DDL statement: DisableSubscription,
+ * UpdateTwoPhaseState and clear_subscription_skip_lsn.
  *
- * Unlike mage's YB_BEGIN_TRANSACTIONAL_DDL, nothing ends the DDL on error:
- * without a DDL transaction block, ending it at nesting level 0 commits it.
- * The error aborts the transaction instead, and the DDL state is reset by
- * YBTxnDdlProcessUtility (a nested call) or by the worker exiting.
+ * Requires transactional DDL (YBAddDdlTxnStateExtended asserts it): the write
+ * runs in the enclosing transaction, and an error aborts both.
  */
 #define YB_BEGIN_VERSION_INCREMENT_SYS_TABLE_WRITE() \
 	do { \
-		bool		yb_use_regular_txn_block_ = \
-			YBIsDdlTransactionBlockEnabled(); \
 		if (IsYugaByteEnabled()) \
-		{ \
-			if (yb_use_regular_txn_block_) \
-				YBAddDdlTxnState(YB_DDL_MODE_VERSION_INCREMENT); \
-			else \
-				YBIncrementDdlNestingLevel(YB_DDL_MODE_VERSION_INCREMENT); \
-		}
+			YBAddDdlTxnState(YB_DDL_MODE_VERSION_INCREMENT); \
+	} while (0)
 
 #define YB_END_VERSION_INCREMENT_SYS_TABLE_WRITE() \
+	do { \
 		if (IsYugaByteEnabled()) \
-		{ \
-			if (yb_use_regular_txn_block_) \
-				YBMergeDdlTxnState(); \
-			else \
-				YBDecrementDdlNestingLevel(); \
-		} \
+			YBMergeDdlTxnState(); \
 	} while (0)
 
 #endif							/* PG_YB_UTILS_H */

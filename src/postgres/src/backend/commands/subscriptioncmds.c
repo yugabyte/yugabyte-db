@@ -1470,9 +1470,7 @@ AlterSubscription_refresh_seq(Subscription *sub, char *conninfo)
 		LOCKTAG		tag;
 
 		SET_LOCKTAG_OBJECT(tag, InvalidOid, SubscriptionRelationId, sub->oid, 0);
-		/* YB: see UpdateSubscriptionRelState */
-		if (YBGetObjectLockMode() == PG_OBJECT_LOCK_MODE)
-			Assert(LockHeldByMe(&tag, AccessExclusiveLock, true));
+		Assert(LockHeldByMe(&tag, AccessExclusiveLock, true));
 	}
 #endif
 
@@ -2594,10 +2592,11 @@ DropSubscription(DropSubscriptionStmt *stmt, bool isTopLevel)
 		PreventInTransactionBlock(isTopLevel, "DROP SUBSCRIPTION");
 
 	/*
-	 * YB: logicalrep_worker_stop below reaches only this node.  An apply
-	 * worker on another node exits only once it sees this DROP committed, so
-	 * the slot drop below would wait for it forever.  After a committed
-	 * DISABLE it exits on its own, and the slot drop waits only for that.
+	 * YB: an enabled subscription's workers may run on another node, which
+	 * logicalrep_worker_stop below does not reach.  The slot drop below would
+	 * wait for those workers to exit, while they exit only once they see this
+	 * DROP committed: a deadlock.  After a committed DISABLE they exit on
+	 * their own.
 	 */
 	if (IsYugaByteEnabled() && form->subenabled)
 		ereport(ERROR,
