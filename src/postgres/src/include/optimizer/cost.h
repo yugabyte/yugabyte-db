@@ -335,5 +335,7 @@ extern void yb_init_bnl_workspace(JoinCostWorkspace *workspace,
 extern List *yb_batched_clauses(PlannerInfo *root, RelOptInfo *rel,
 								List *clauses, Relids batchedrelids,
 								List *groups);
+extern double yb_seqscan_parallel_ranges(PlannerInfo *root,
+										 RelOptInfo *baserel);
 
 #endif							/* COST_H */

@@ -980,7 +980,8 @@ create_plain_partial_paths(PlannerInfo *root, RelOptInfo *rel)
 		parallel_workers =
 			yb_compute_parallel_worker(rel,
 									   YbGetTableDistributionById(rte->relid),
-									   max_parallel_workers_per_gather);
+									   max_parallel_workers_per_gather,
+									   yb_seqscan_parallel_ranges(root, rel));
 	}
 	else
 		parallel_workers =
@@ -5474,10 +5475,18 @@ compute_parallel_worker(RelOptInfo *rel, double heap_pages, double index_pages,
  * Rules and limitations implemented in compute_parallel_worker are still apply:
  * user specified number of workers takes precedence and result would
  * not exceed "max_workers", typically coming from a GUC.
+ *
+ * "num_ranges" is the estimated number of parallel ranges that hold the rows
+ * of the scan, or -1 when the caller has no estimate.  The executors of a
+ * parallel scan (the workers, and the leader when it participates) take whole
+ * ranges, so an executor beyond the number of ranges gets no rows.  The
+ * default number of workers is therefore limited to the executors that the
+ * ranges can keep busy.  A user specified number of workers is kept.
  */
 int
 yb_compute_parallel_worker(RelOptInfo *rel,
-						   YbTableDistribution yb_dist, int max_workers)
+						   YbTableDistribution yb_dist, int max_workers,
+						   double num_ranges)
 {
 	int			parallel_workers = 0;
 
@@ -5508,6 +5517,15 @@ yb_compute_parallel_worker(RelOptInfo *rel,
 			(yb_dist == YB_SYSTEM && yb_enable_parallel_scan_system))
 		{
 			parallel_workers = ybParallelWorkers(rel->tuples);
+
+			if (num_ranges >= 0)
+			{
+				double		max_range_workers =
+					rint(num_ranges) - (parallel_leader_participation ? 1 : 0);
+
+				if (parallel_workers > max_range_workers)
+					parallel_workers = (int) Max(max_range_workers, 0);
+			}
 		}
 	}
 

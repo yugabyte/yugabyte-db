@@ -12,6 +12,7 @@ SET parallel_setup_cost = 0;
 SET parallel_tuple_cost = 0;
 SET min_parallel_table_scan_size = 0;
 SET yb_parallel_range_rows = 1;
+SET yb_test_force_parallel = force;
 
 CREATE TABLE ddl_sp_par (id INT, PRIMARY KEY (id ASC));
 INSERT INTO ddl_sp_par SELECT i FROM generate_series(1, 1000) i;

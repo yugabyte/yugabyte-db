@@ -232,6 +232,8 @@ ANALYZE pagg_tab_ml;
 -- For Parallel Append
 SET max_parallel_workers_per_gather TO 2;
 SET parallel_setup_cost = 0;
+-- YB: split the partitions into multiple parallel ranges
+SET yb_parallel_range_size TO '32kB';
 
 -- Full aggregation at level 1 as GROUP BY clause matches with PARTITION KEY
 -- for level 1 only. For subpartitions, GROUP BY clause does not match with
@@ -347,6 +349,7 @@ RESET min_parallel_table_scan_size;
 RESET parallel_setup_cost;
 
 RESET yb_parallel_range_rows;
+RESET yb_parallel_range_size;
 
 EXPLAIN (COSTS OFF)
 SELECT x, sum(y), avg(y), count(*) FROM pagg_tab_para GROUP BY x HAVING avg(y) < 7 ORDER BY 1, 2, 3;
