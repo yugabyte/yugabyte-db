@@ -39,6 +39,7 @@ import {
   getIsDbUpgradeTask,
   getIsEditUniverseRollbackTask,
   getIsEditUniverseTask,
+  getIsLinuxUpgradePrecheckTask,
   getIsSoftwareUpgradeLockingTask,
   getLatestSoftwareUpgradeLockingTaskForUniverse,
   isSoftwareUpgradeFailed,
@@ -49,9 +50,10 @@ import {
   patchTasksForCustomer,
   showTaskInDrawer
 } from '../../../../actions/tasks';
-import { Task, TaskState } from '../dtos';
+import { Task, TaskState, TaskType } from '../dtos';
 import { DbUpgradeFinalizeTaskBanner } from './clusterBanner/DbUpgradeFinalizeTaskBanner';
 import { DbUpgradePrecheckTaskBanner } from './clusterBanner/DbUpgradePrecheckTaskBanner';
+import { LinuxUpgradePrecheckTaskBanner } from './clusterBanner/LinuxUpgradePrecheckTaskBanner';
 import { DbUpgradeRollbackTaskBanner } from './clusterBanner/DbUpgradeRollbackTaskBanner';
 import { DbUpgradeTaskBanner } from './clusterBanner/DbUpgradeTaskBanner';
 import { EditUniverseRollbackTaskBanner } from './clusterBanner/EditUniverseRollbackTaskBanner';
@@ -192,6 +194,8 @@ export const TaskDetailBanner: FC<TaskDetailBannerProps> = ({ universeUUID }) =>
 
   // Status-only banners for tasks without a dedicated banner component.
   const renderGenericTaskBanner = (bannerTask: Task) => {
+    // The federation modal polls this task and reports the result via toast instead.
+    if (bannerTask.type === TaskType.MANAGE_CROSS_CLOUD_FEDERATION) return null;
     switch (bannerTask.status) {
       case TaskState.RUNNING:
         return (
@@ -290,6 +294,18 @@ export const TaskDetailBanner: FC<TaskDetailBannerProps> = ({ universeUUID }) =>
 
     if (isBannerDismissedForTask(bannerTask.id)) {
       return null;
+    }
+
+    if (getIsLinuxUpgradePrecheckTask(bannerTask) && bannerTask.status === TaskState.SUCCESS) {
+      return (
+        <div className={classes.bannerContainer}>
+          <LinuxUpgradePrecheckTaskBanner
+            task={bannerTask}
+            universeData={universeData}
+            onDismiss={() => hideBanner(bannerTask.id)}
+          />
+        </div>
+      );
     }
 
     if (getIsEditUniverseRollbackTask(bannerTask)) {

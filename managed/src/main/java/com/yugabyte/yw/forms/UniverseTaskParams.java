@@ -4,6 +4,7 @@ package com.yugabyte.yw.forms;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.yugabyte.yw.common.DeltaEvaluator.DeltaRetainLatest;
 import com.yugabyte.yw.models.Users;
 import com.yugabyte.yw.models.XClusterConfig;
 import com.yugabyte.yw.models.common.YbaApi;
@@ -26,9 +27,23 @@ import lombok.Getter;
 import lombok.Setter;
 
 public class UniverseTaskParams extends AbstractTaskParams {
-  @Nullable public Integer sleepAfterMasterRestartMillis;
+  @ApiModelProperty(
+      value =
+          "Used only by upgrade tasks. Wait after each master restart, in ms. When not set, YBA"
+              + " uses the value stored with the universe, or the runtime config when none is"
+              + " stored.",
+      required = false)
+  @Nullable
+  public Integer sleepAfterMasterRestartMillis;
 
-  @Nullable public Integer sleepAfterTServerRestartMillis;
+  @ApiModelProperty(
+      value =
+          "Used only by upgrade tasks. Wait after each tserver restart, in ms. When not set, YBA"
+              + " uses the value stored with the universe, or the runtime config when none is"
+              + " stored.",
+      required = false)
+  @Nullable
+  public Integer sleepAfterTServerRestartMillis;
 
   @ApiModel(description = "Communication ports")
   public static class CommunicationPorts {
@@ -298,14 +313,14 @@ public class UniverseTaskParams extends AbstractTaskParams {
 
   // This returns true if YBC is enabled irrespective of the installation status.
   // E.g a new universe which is yet to have YBC installed.
-  @ApiModelProperty @Getter @Setter private boolean enableYbc = false;
+  @DeltaRetainLatest @ApiModelProperty @Getter @Setter private boolean enableYbc = false;
 
-  @ApiModelProperty @Getter @Setter private String ybcSoftwareVersion = null;
+  @DeltaRetainLatest @ApiModelProperty @Getter @Setter private String ybcSoftwareVersion = null;
 
   @ApiModelProperty public boolean installYbc = false;
 
   // This returns true for existing universes only when YBC is installed.
-  @ApiModelProperty @Getter @Setter private boolean ybcInstalled = false;
+  @DeltaRetainLatest @ApiModelProperty @Getter @Setter private boolean ybcInstalled = false;
 
   // Expected version of the universe for operation execution. Set to -1 if an operation should
   // not verify expected version of the universe.

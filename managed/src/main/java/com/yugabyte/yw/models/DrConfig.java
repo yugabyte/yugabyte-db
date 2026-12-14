@@ -32,6 +32,8 @@ import jakarta.persistence.ManyToOne;
 import jakarta.persistence.OneToMany;
 import jakarta.persistence.Transient;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Objects;
@@ -140,6 +142,28 @@ public class DrConfig extends Model {
       PitrParams pitrParams,
       Set<String> sourceNamespaceIds,
       boolean isAutomaticDdlMode) {
+    return create(
+        name,
+        sourceUniverseUUID,
+        targetUniverseUUID,
+        bootstrapBackupParams,
+        pitrParams,
+        sourceNamespaceIds,
+        isAutomaticDdlMode,
+        false /* skipSnapshotSchedules */);
+  }
+
+  // For DB scoped replication.
+  @Transactional
+  public static DrConfig create(
+      String name,
+      UUID sourceUniverseUUID,
+      UUID targetUniverseUUID,
+      BootstrapParams.BootstrapBackupParams bootstrapBackupParams,
+      PitrParams pitrParams,
+      Set<String> sourceNamespaceIds,
+      boolean isAutomaticDdlMode,
+      boolean skipSnapshotSchedules) {
     DrConfig drConfig = new DrConfig();
     drConfig.name = name;
     drConfig.setCreateTime(new Date());
@@ -152,7 +176,11 @@ public class DrConfig extends Model {
 
     XClusterConfig xClusterConfig =
         drConfig.addXClusterConfig(
-            sourceUniverseUUID, targetUniverseUUID, ConfigType.Db, isAutomaticDdlMode);
+            sourceUniverseUUID,
+            targetUniverseUUID,
+            ConfigType.Db,
+            isAutomaticDdlMode,
+            skipSnapshotSchedules);
     xClusterConfig.updateNamespaces(sourceNamespaceIds);
     drConfig.save();
     return drConfig;
@@ -169,6 +197,24 @@ public class DrConfig extends Model {
       UUID targetUniverseUUID,
       ConfigType type,
       boolean isAutomaticDdlMode) {
+    return addXClusterConfig(
+        sourceUniverseUUID,
+        targetUniverseUUID,
+        type,
+        isAutomaticDdlMode,
+        false /* skipSnapshotSchedules */);
+  }
+
+  /**
+   * @param skipSnapshotSchedules Whether the xCluster config is set up without PITR snapshot
+   *     schedules; it is only honored for db scoped configs in automatic DDL mode
+   */
+  public XClusterConfig addXClusterConfig(
+      UUID sourceUniverseUUID,
+      UUID targetUniverseUUID,
+      ConfigType type,
+      boolean isAutomaticDdlMode,
+      boolean skipSnapshotSchedules) {
     XClusterConfig xClusterConfig =
         XClusterConfig.create(
             this.getNewXClusterConfigName(sourceUniverseUUID, targetUniverseUUID),
@@ -187,6 +233,8 @@ public class DrConfig extends Model {
     } else {
       xClusterConfig.setAutomaticDdlMode(false);
     }
+    xClusterConfig.setSkipSnapshotSchedules(
+        xClusterConfig.isAutomaticDdlMode() && skipSnapshotSchedules);
     xClusterConfig.update();
     this.setModifyTime(new Date());
     return xClusterConfig;
@@ -392,6 +440,18 @@ public class DrConfig extends Model {
 
   public static List<DrConfig> getByStorageConfigUuid(UUID storageConfigUuid) {
     return find.query().where().eq("storageConfigUuid", storageConfigUuid).findList();
+  }
+
+  /** DR configs using any of the given storage configs, with their xCluster configs. */
+  public static List<DrConfig> getByStorageConfigUuids(Collection<UUID> storageConfigUuids) {
+    if (storageConfigUuids.isEmpty()) {
+      return Collections.emptyList();
+    }
+    return find.query()
+        .fetch("xClusterConfigs")
+        .where()
+        .in("storageConfigUuid", storageConfigUuids)
+        .findList();
   }
 
   @JsonIgnore

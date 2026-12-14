@@ -27,6 +27,7 @@ import com.yugabyte.yw.common.KubernetesManagerFactory;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.NodeAgentClient;
 import com.yugabyte.yw.common.NodeManager;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.NodeUniverseManager;
 import com.yugabyte.yw.common.PlatformScheduler;
 import com.yugabyte.yw.common.ReleaseManager;
@@ -110,7 +111,7 @@ public class YbcUpgradeTest extends FakeDBApplication {
 
     ShellResponse dummyShellUploadResponse = ShellResponse.create(0, "");
     lenient()
-        .when(mockNodeUniverseManager.runCommand(any(), any(), anyList(), any()))
+        .when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList()))
         .thenReturn(dummyShellUploadResponse);
     lenient().when(mockYbcManager.getYbcPackageTmpLocation(any(), any(), any())).thenReturn("/tmp");
     mockYbcClient = mock(YbcClient.class);
@@ -376,15 +377,15 @@ public class YbcUpgradeTest extends FakeDBApplication {
     when(mockYbcClient.UpgradeResult(any())).thenReturn(upgradeResultResponse);
     List<NodeDetails> nodes = new ArrayList<>(defaultUniverse.getNodes());
     when(mockYbcClientService.getNewClient(
-            nodes.get(0).cloudInfo.private_ip,
-            defaultUniverse.getUniverseDetails().communicationPorts.ybControllerrRpcPort,
-            defaultUniverse.getCertificateNodetoNode()))
+            eq(nodes.get(0).cloudInfo.private_ip),
+            eq(defaultUniverse.getUniverseDetails().communicationPorts.ybControllerrRpcPort),
+            any()))
         .thenReturn(mockYbcClient);
     when(mockYbcClient2.UpgradeResult(any())).thenReturn(upgradeResultResponseFail);
     when(mockYbcClientService.getNewClient(
-            nodes.get(1).cloudInfo.private_ip,
-            defaultUniverse.getUniverseDetails().communicationPorts.ybControllerrRpcPort,
-            defaultUniverse.getCertificateNodetoNode()))
+            eq(nodes.get(1).cloudInfo.private_ip),
+            eq(defaultUniverse.getUniverseDetails().communicationPorts.ybControllerrRpcPort),
+            any()))
         .thenReturn(mockYbcClient2);
     String oldYbcVersion = defaultUniverse.getUniverseDetails().getYbcSoftwareVersion();
     ybcUpgrade.scheduleRunner();
@@ -395,9 +396,9 @@ public class YbcUpgradeTest extends FakeDBApplication {
             .getYbcSoftwareVersion());
     when(mockYbcClient2.UpgradeResult(any())).thenReturn(upgradeResultResponse);
     when(mockYbcClientService.getNewClient(
-            nodes.get(1).cloudInfo.private_ip,
-            defaultUniverse.getUniverseDetails().communicationPorts.ybControllerrRpcPort,
-            defaultUniverse.getCertificateNodetoNode()))
+            eq(nodes.get(1).cloudInfo.private_ip),
+            eq(defaultUniverse.getUniverseDetails().communicationPorts.ybControllerrRpcPort),
+            any()))
         .thenReturn(mockYbcClient2);
     ybcUpgrade.scheduleRunner();
     ybcUpgrade.scheduleRunner();

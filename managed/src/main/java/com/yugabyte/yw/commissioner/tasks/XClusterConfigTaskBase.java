@@ -52,6 +52,7 @@ import com.yugabyte.yw.common.services.YBClientService;
 import com.yugabyte.yw.common.table.TableInfoUtil;
 import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.controllers.handlers.UniverseTableHandler;
+import com.yugabyte.yw.forms.DrConfigCreateForm;
 import com.yugabyte.yw.forms.DrConfigTaskParams;
 import com.yugabyte.yw.forms.ITaskParams;
 import com.yugabyte.yw.forms.TableInfoForm.NamespaceInfoResp;
@@ -91,6 +92,7 @@ import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -208,14 +210,16 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
         ImmutableList.of(
             TaskType.CreateXClusterConfig,
             TaskType.DeleteXClusterConfig,
-            TaskType.RestartXClusterConfig));
+            TaskType.RestartXClusterConfig,
+            TaskType.EditDrConfigParams));
     STATUS_TO_ALLOWED_TASKS.put(
         XClusterConfigStatusType.Running,
         ImmutableList.of(
             TaskType.EditXClusterConfig,
             TaskType.DeleteXClusterConfig,
             TaskType.RestartXClusterConfig,
-            TaskType.SyncXClusterConfig));
+            TaskType.SyncXClusterConfig,
+            TaskType.EditDrConfigParams));
     STATUS_TO_ALLOWED_TASKS.put(
         XClusterConfigStatusType.Updating,
         ImmutableList.of(TaskType.DeleteXClusterConfig, TaskType.RestartXClusterConfig));
@@ -229,10 +233,15 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
 
     DR_CONFIG_STATE_TO_ALLOWED_TASKS.put(
         State.Initializing, ImmutableList.of(TaskType.RestartDrConfig, TaskType.DeleteDrConfig));
+    // The DR config is in this state while its create task runs, and stays in it when that task
+    // dies without running its failure handler.
+    DR_CONFIG_STATE_TO_ALLOWED_TASKS.put(
+        State.Updating, ImmutableList.of(TaskType.RestartDrConfig, TaskType.DeleteDrConfig));
     DR_CONFIG_STATE_TO_ALLOWED_TASKS.put(
         State.Replicating,
         ImmutableList.of(
             TaskType.EditDrConfig,
+            TaskType.EditDrConfigParams,
             TaskType.SwitchoverDrConfig,
             TaskType.FailoverDrConfig,
             TaskType.EditXClusterConfig,
@@ -249,7 +258,11 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
         ImmutableList.of(TaskType.RestartDrConfig, TaskType.DeleteDrConfig));
     DR_CONFIG_STATE_TO_ALLOWED_TASKS.put(
         State.Halted,
-        ImmutableList.of(TaskType.RestartDrConfig, TaskType.DeleteDrConfig, TaskType.EditDrConfig));
+        ImmutableList.of(
+            TaskType.RestartDrConfig,
+            TaskType.DeleteDrConfig,
+            TaskType.EditDrConfig,
+            TaskType.EditDrConfigParams));
     DR_CONFIG_STATE_TO_ALLOWED_TASKS.put(
         State.Failed, ImmutableList.of(TaskType.RestartDrConfig, TaskType.DeleteDrConfig));
     DR_CONFIG_STATE_TO_ALLOWED_TASKS.put(
@@ -258,6 +271,7 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
             TaskType.RestartDrConfig,
             TaskType.DeleteDrConfig,
             TaskType.EditDrConfig,
+            TaskType.EditDrConfigParams,
             TaskType.FailoverDrConfig,
             TaskType.EditXClusterConfig));
   }
@@ -319,14 +333,53 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
     return X_CLUSTER_CONFIG_MUST_DELETE_STATUS_LIST.contains(xClusterConfig.getStatus());
   }
 
-  /** Materialized views are not considered supported; see the overload taking matviewSupported. */
-  public static boolean isXClusterSupported(
-      MasterDdlOuterClass.ListTablesResponsePB.TableInfo tableInfo) {
-    return isXClusterSupported(tableInfo, false /* matviewSupported */);
+  /**
+   * Returns the ids of the materialized views in the given list. Pass the complete table list of a
+   * universe, so that an index can be matched to the table it indexes.
+   */
+  public static Set<String> getMatviewTableIds(
+      List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> tableInfoList) {
+    return tableInfoList.stream()
+        .filter(TableInfoUtil::isMatviewTable)
+        .map(XClusterConfigTaskBase::getTableId)
+        .collect(Collectors.toSet());
   }
 
+  /**
+   * Returns the ids of the indexes whose indexed table is a materialized view. Pass the complete
+   * table list of a universe, so that an index can be matched to the table it indexes.
+   *
+   * <p>Such an index is not selectable for a config that cannot replicate materialized views, but
+   * configs created before that rule, and db scoped configs (whose tables the master picks), can
+   * already have one in replication. Checks of what is already in replication use this set to
+   * tolerate it.
+   */
+  public static Set<String> getIndexOnMatviewTableIds(
+      List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> tableInfoList) {
+    Set<String> matviewTableIds = getMatviewTableIds(tableInfoList);
+    return tableInfoList.stream()
+        .filter(
+            tableInfo ->
+                TableInfoUtil.isIndexTable(tableInfo)
+                    && matviewTableIds.contains(tableInfo.getIndexedTableId()))
+        .map(XClusterConfigTaskBase::getTableId)
+        .collect(Collectors.toSet());
+  }
+
+  /**
+   * Whether the table may take part in xCluster replication.
+   *
+   * @param tableInfo the table to check
+   * @param matviewSupported whether materialized views may be part of the config; see {@link
+   *     com.yugabyte.yw.common.XClusterUtil#isMatviewReplicationSupported(XClusterConfig)}
+   * @param matviewTableIds the ids of all the materialized views of the universe the table belongs
+   *     to; see {@link #getMatviewTableIds(List)}. An index on a materialized view is supported
+   *     only when materialized views are.
+   */
   public static boolean isXClusterSupported(
-      MasterDdlOuterClass.ListTablesResponsePB.TableInfo tableInfo, boolean matviewSupported) {
+      MasterDdlOuterClass.ListTablesResponsePB.TableInfo tableInfo,
+      boolean matviewSupported,
+      Set<String> matviewTableIds) {
     // Tables ddl_queue and sequences_data are supported for xCluster, although they are system
     // tables.
     if (tableInfo.getRelationType() == RelationType.SYSTEM_TABLE_RELATION
@@ -335,6 +388,13 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
       return true;
     }
     if (!getSupportedTableRelationTypes(matviewSupported).contains(tableInfo.getRelationType())) {
+      return false;
+    }
+    // An index follows the table it indexes: replicating the index of a materialized view without
+    // the view itself breaks REFRESH on the source and leaves a dangling index on the target.
+    if (!matviewSupported
+        && TableInfoUtil.isIndexTable(tableInfo)
+        && matviewTableIds.contains(tableInfo.getIndexedTableId())) {
       return false;
     }
     // We only pass colocated parent tables and not colocated child tables for xcluster.
@@ -364,13 +424,19 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
     return true;
   }
 
+  /**
+   * @param tableInfoList the tables to partition
+   * @param universeTableInfoList all the table infos of the universe the tables belong to
+   */
   public static Map<Boolean, List<String>> getTableIdsPartitionedByIsXClusterSupported(
       List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> tableInfoList,
+      List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> universeTableInfoList,
       boolean matviewSupported) {
+    Set<String> matviewTableIds = getMatviewTableIds(universeTableInfoList);
     return tableInfoList.stream()
         .collect(
             Collectors.partitioningBy(
-                tableInfo -> isXClusterSupported(tableInfo, matviewSupported),
+                tableInfo -> isXClusterSupported(tableInfo, matviewSupported, matviewTableIds),
                 Collectors.mapping(XClusterConfigTaskBase::getTableId, Collectors.toList())));
   }
 
@@ -1797,6 +1863,7 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
       List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> sourceTableInfoList,
       Set<String> tableIdsInReplication,
       boolean matviewSupported) {
+    Set<String> matviewTableIds = getMatviewTableIds(sourceTableInfoList);
     XClusterConfigTaskBase.groupByNamespaceId(
             XClusterConfigTaskBase.filterTableInfoListByTableIds(
                 sourceTableInfoList, tableIdsInReplication))
@@ -1807,7 +1874,7 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
                       .filter(
                           tableInfo ->
                               XClusterConfigTaskBase.isXClusterSupported(
-                                      tableInfo, matviewSupported)
+                                      tableInfo, matviewSupported, matviewTableIds)
                                   && tableInfo
                                       .getNamespace()
                                       .getId()
@@ -1852,9 +1919,15 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
       Set<String> tableIdsInReplication,
       CustomerTask.TaskType taskType,
       boolean matviewSupported) {
+    Set<String> matviewTableIds = getMatviewTableIds(targetTableInfoList);
+    // An index on a materialized view that is already in replication is neither required nor
+    // reported as dropped; see getIndexOnMatviewTableIds.
+    Set<String> indexOnMatviewTableIds =
+        matviewSupported ? Collections.emptySet() : getIndexOnMatviewTableIds(targetTableInfoList);
     Set<String> filteredTableIdsInReplication =
         tableIdsInReplication.stream()
             .filter(tableId -> !isTableIdForSequencesDataTable(tableId))
+            .filter(tableId -> !indexOnMatviewTableIds.contains(tableId))
             .collect(Collectors.toSet());
     XClusterConfigTaskBase.groupByNamespaceId(
             XClusterConfigTaskBase.filterTableInfoListByTableIds(
@@ -1871,7 +1944,7 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
                         .filter(
                             tableInfo ->
                                 XClusterConfigTaskBase.isXClusterSupported(
-                                        tableInfo, matviewSupported)
+                                        tableInfo, matviewSupported, matviewTableIds)
                                     && tableInfo
                                         .getNamespace()
                                         .getId()
@@ -2001,7 +2074,7 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
     CustomerConfig customerConfig =
         customerConfigService.getOrBadRequest(
             customerUUID, bootstrapBackupParams.storageConfigUUID);
-    if (!customerConfig.getState().equals(CustomerConfig.ConfigState.Active)) {
+    if (!customerConfig.isActive()) {
       throw new PlatformServiceException(
           Status.BAD_REQUEST, "Cannot create backup as config is queued for deletion.");
     }
@@ -3212,10 +3285,12 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
       // replication but not in the tablesIdsInReplication are the tables that are not in
       // replication.
       boolean matviewSupported = XClusterUtil.isMatviewReplicationSupported(xClusterConfig);
+      Set<String> matviewTableIds = getMatviewTableIds(allTables);
       tableIdsNotInReplication =
           allTables.stream()
               .filter(tableInfo -> namespaceIdsInReplication.contains(getNamespaceId(tableInfo)))
-              .filter(tableInfo -> isXClusterSupported(tableInfo, matviewSupported))
+              .filter(
+                  tableInfo -> isXClusterSupported(tableInfo, matviewSupported, matviewTableIds))
               .filter(tableInfo -> !tablesIdsInReplication.contains(getTableId(tableInfo)))
               .map(tableInfo -> getTableId(tableInfo))
               .collect(Collectors.toSet());
@@ -3373,6 +3448,30 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
     }
   }
 
+  /**
+   * Returns the names of the databases that the xCluster config replicates, sorted. These are the
+   * databases that need a PITR config on both universes unless the config was created without
+   * snapshot schedules.
+   */
+  public static Set<String> getReplicatedDbNames(
+      YBClientService ybService, XClusterConfig xClusterConfig, Universe sourceUniverse) {
+    Set<MasterTypes.NamespaceIdentifierPB> namespaces;
+    if (xClusterConfig.getType() == ConfigType.Db) {
+      Set<String> dbIds = xClusterConfig.getDbIds();
+      // An empty filter would return all the databases of the universe.
+      namespaces =
+          dbIds.isEmpty()
+              ? Collections.emptySet()
+              : getNamespaces(ybService, sourceUniverse, dbIds);
+    } else {
+      namespaces =
+          getNamespaces(getTableInfoList(ybService, sourceUniverse, xClusterConfig.getTableIds()));
+    }
+    return namespaces.stream()
+        .map(MasterTypes.NamespaceIdentifierPB::getName)
+        .collect(Collectors.toCollection(TreeSet::new));
+  }
+
   public static List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> filterIndexTableInfoList(
       List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> tableInfoList) {
     return tableInfoList.stream()
@@ -3401,11 +3500,12 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
       Set<String> dbIds,
       List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> sourceTableInfoList,
       boolean matviewSupported) {
+    Set<String> matviewTableIds = getMatviewTableIds(sourceTableInfoList);
     List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> requestedTableInfoList =
         sourceTableInfoList.stream()
             .filter(
                 tableInfo ->
-                    isXClusterSupported(tableInfo, matviewSupported)
+                    isXClusterSupported(tableInfo, matviewSupported, matviewTableIds)
                         && dbIds.contains(tableInfo.getNamespace().getId().toStringUtf8()))
             .collect(Collectors.toList());
     Set<String> foundDbIds =
@@ -3434,17 +3534,18 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
         (node, params) -> {
           params.force = true;
           params.gflags = new HashMap<>();
+          Map<String, String> oldGFlags =
+              GFlagsUtil.getGFlagsForNode(
+                  node,
+                  ServerType.TSERVER,
+                  universe.getUniverseDetails().getPrimaryCluster(),
+                  universe.getUniverseDetails().clusters);
+          addUserYsqlPgConfCsv(params.gflags, oldGFlags);
 
           if (action == XClusterUniverseAction.PAUSE) {
             params.gflags.put(
                 GFlagsUtil.LOG_MIN_SECONDS_TO_RETAIN, Integer.toString(Integer.MAX_VALUE));
           } else if (action == XClusterUniverseAction.RESUME) {
-            Map<String, String> oldGFlags =
-                GFlagsUtil.getGFlagsForNode(
-                    node,
-                    ServerType.TSERVER,
-                    universe.getUniverseDetails().getPrimaryCluster(),
-                    universe.getUniverseDetails().clusters);
             params.gflags.put(
                 GFlagsUtil.LOG_MIN_SECONDS_TO_RETAIN,
                 oldGFlags.getOrDefault(GFlagsUtil.LOG_MIN_SECONDS_TO_RETAIN, "900"));
@@ -3476,6 +3577,93 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
       task.setUserTaskUUID(getUserTaskUUID());
       subTaskGroup.addSubTask(task);
       getRunnableTask().addSubTaskGroup(subTaskGroup);
+    }
+  }
+
+  /**
+   * Adds the subtasks that make the database on the universe have a PITR config with the parameters
+   * that the xCluster config requires, and that attach it to the xCluster config. It is safe to
+   * call again after a failed attempt: a PITR config that already has the right parameters is
+   * reused, one with other parameters is replaced, and a missing one is created. The ownership
+   * ({@code createdForDr}) and the name of a replaced PITR config are preserved.
+   *
+   * @param pitrParams The PITR parameters to use for a DR config; if null, or the xCluster config
+   *     is not used for DR, the defaults from the runtime config are used
+   */
+  protected void createPitrConfigIfRequired(
+      XClusterConfig xClusterConfig,
+      Universe universe,
+      TableType tableType,
+      String dbName,
+      @Nullable DrConfigCreateForm.PitrParams pitrParams) {
+    long retentionPeriodSeconds;
+    long snapshotIntervalSeconds;
+    if (xClusterConfig.isUsedForDr() && Objects.nonNull(pitrParams)) {
+      retentionPeriodSeconds = pitrParams.retentionPeriodSec;
+      snapshotIntervalSeconds = pitrParams.snapshotIntervalSec;
+    } else {
+      retentionPeriodSeconds =
+          confGetter
+              .getConfForScope(universe, UniverseConfKeys.txnXClusterPitrDefaultRetentionPeriod)
+              .getSeconds();
+      snapshotIntervalSeconds =
+          confGetter
+              .getConfForScope(universe, UniverseConfKeys.txnXClusterPitrDefaultSnapshotInterval)
+              .getSeconds();
+    }
+    log.info(
+        "Using retentionPeriodSeconds={} and snapshotIntervalSeconds={} as PITR params",
+        retentionPeriodSeconds,
+        snapshotIntervalSeconds);
+    Optional<PitrConfig> pitrConfigOptional =
+        PitrConfig.maybeGet(universe.getUniverseUUID(), tableType, dbName);
+    if (pitrConfigOptional.isPresent()) {
+      // Only delete and recreate if the PITR config parameters differ from taskParams.
+      if (pitrConfigOptional.get().getRetentionPeriod() != retentionPeriodSeconds
+          || pitrConfigOptional.get().getScheduleInterval() != snapshotIntervalSeconds) {
+        log.info(
+            "Deleting the existing PITR config and creating a new one with the new"
+                + " parameters");
+        // The new PITR config keeps the ownership and the name of the one it replaces: one that
+        // was not created for DR must not be deleted with the DR config, and its owner refers to
+        // it by its name. In Future, we will set the PITR config with old params if it not
+        // required by DR. The delete subtask records both on the xCluster config so that an
+        // attempt after a failure between the following two subtasks recreates the PITR config
+        // the same way.
+        boolean createdForDr = pitrConfigOptional.get().isCreatedForDr();
+        createDeletePitrConfigTask(
+            pitrConfigOptional.get().getUuid(),
+            universe.getUniverseUUID(),
+            false /* ignoreErrors */,
+            xClusterConfig /* recreatingXClusterConfig */);
+        createCreatePitrConfigTask(
+            universe,
+            dbName,
+            tableType,
+            retentionPeriodSeconds,
+            snapshotIntervalSeconds,
+            xClusterConfig,
+            createdForDr,
+            pitrConfigOptional.get().getName());
+      } else {
+        // Reusing the existing PITR config.
+        createAddExistingPitrToXClusterConfig(xClusterConfig, pitrConfigOptional.get());
+      }
+    } else {
+      // It is created for DR unless it replaces a PITR config that was not, which a previous
+      // attempt has deleted; then it also takes the name of that one.
+      boolean createdForDr =
+          !xClusterConfig.isPitrConfigExternallyOwned(universe.getUniverseUUID(), dbName);
+      log.info("Creating a new PITR config with createdForDr={}", createdForDr);
+      createCreatePitrConfigTask(
+          universe,
+          dbName,
+          tableType,
+          retentionPeriodSeconds,
+          snapshotIntervalSeconds,
+          xClusterConfig,
+          createdForDr,
+          xClusterConfig.getExternallyOwnedPitrConfigName(universe.getUniverseUUID(), dbName));
     }
   }
 
@@ -3698,13 +3886,14 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
    * @return The created subtask group
    */
   protected SubTaskGroup createXClusterRemoveNamespaceFromOutboundReplicationGroupTask(
-      XClusterConfig xClusterConfig, String dbId, boolean keepEntry) {
+      XClusterConfig xClusterConfig, String dbId, @Nullable String dbName, boolean keepEntry) {
     SubTaskGroup subTaskGroup =
         createSubTaskGroup("XClusterRemoveNamespaceFromOutboundReplication");
     XClusterRemoveNamespaceFromOutboundReplicationGroup.Params taskParams =
         new XClusterRemoveNamespaceFromOutboundReplicationGroup.Params();
     taskParams.xClusterConfig = xClusterConfig;
     taskParams.dbToRemove = dbId;
+    taskParams.dbNameToRemove = dbName;
     taskParams.keepEntry = keepEntry;
     XClusterRemoveNamespaceFromOutboundReplicationGroup task =
         createTask(XClusterRemoveNamespaceFromOutboundReplicationGroup.class);

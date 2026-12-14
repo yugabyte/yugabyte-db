@@ -61,7 +61,6 @@ import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
 import org.yb.CommonTypes;
-import org.yb.CommonTypes.TableType;
 import org.yb.client.IsXClusterBootstrapRequiredResponse;
 import org.yb.client.YBClientApi;
 import org.yb.master.MasterDdlOuterClass;
@@ -245,13 +244,13 @@ public class CreateXClusterConfig extends XClusterConfigTaskBase {
     Universe targetUniverse = Universe.getOrBadRequest(xClusterConfig.getTargetUniverseUUID());
     boolean taskSucceeded = false;
     try {
-      // Lock the target universe.
+      // Lock the source universe.
       lockAndFreezeUniverseForUpdate(
-          targetUniverse.getUniverseUUID(), targetUniverse.getVersion(), null /* Txn callback */);
+          sourceUniverse.getUniverseUUID(), sourceUniverse.getVersion(), null /* Txn callback */);
       try {
-        // Lock the source universe.
+        // Lock the target universe.
         lockAndFreezeUniverseForUpdate(
-            sourceUniverse.getUniverseUUID(), sourceUniverse.getVersion(), null /* Txn callback */);
+            targetUniverse.getUniverseUUID(), targetUniverse.getVersion(), null /* Txn callback */);
 
         // Check equality of auto flags on both universes only if universe is used for DR.
         createCheckXUniverseAutoFlag(sourceUniverse, targetUniverse, xClusterConfig.isUsedForDr())
@@ -304,45 +303,45 @@ public class CreateXClusterConfig extends XClusterConfigTaskBase {
 
         getRunnableTask().runSubTasks();
         taskSucceeded = true;
-      } catch (Exception e) {
-        log.error("{} hit error : {}", getName(), e.getMessage());
-        xClusterConfig.refresh();
-        // Set xCluster config status to failed.
-        xClusterConfig.updateStatus(XClusterConfigStatusType.Failed);
-        // Set tables in updating status to failed.
-        Set<String> tablesInPendingStatus =
-            xClusterConfig.getTableIdsInStatus(
-                getTableIds(taskParams().getTableInfoList()),
-                X_CLUSTER_TABLE_CONFIG_PENDING_STATUS_LIST);
-        xClusterConfig.updateStatusForTables(
-            tablesInPendingStatus, XClusterTableConfig.Status.Failed);
-
-        if (xClusterConfig.isUsedForDr()) {
-          // Prevent all other DR tasks except delete from running.
-          log.info(
-              "Setting the dr config state of xCluster config {} to {} from {}",
-              xClusterConfig.getUuid(),
-              State.Failed,
-              xClusterConfig.getDrConfig().getState());
-          xClusterConfig.getDrConfig().setState(State.Failed);
-          xClusterConfig.getDrConfig().update();
-        }
-
-        // Set backup and restore status to failed and alter load balanced.
-        boolean isLoadBalancerAltered = false;
-        for (Restore restore : restoreList) {
-          isLoadBalancerAltered = isLoadBalancerAltered || restore.isAlterLoadBalancer();
-        }
-        handleFailedBackupAndRestore(
-            backupList, restoreList, false /* isAbort */, isLoadBalancerAltered);
-        throw new RuntimeException(e);
       } finally {
-        // Unlock the source universe.
-        unlockUniverseForUpdate(sourceUniverse.getUniverseUUID());
+        // Unlock the target universe.
+        unlockUniverseForUpdate(targetUniverse.getUniverseUUID());
       }
+    } catch (Exception e) {
+      log.error("{} hit error : {}", getName(), e.getMessage());
+      xClusterConfig.refresh();
+      // Set xCluster config status to failed.
+      xClusterConfig.updateStatus(XClusterConfigStatusType.Failed);
+      // Set tables in updating status to failed.
+      Set<String> tablesInPendingStatus =
+          xClusterConfig.getTableIdsInStatus(
+              getTableIds(taskParams().getTableInfoList()),
+              X_CLUSTER_TABLE_CONFIG_PENDING_STATUS_LIST);
+      xClusterConfig.updateStatusForTables(
+          tablesInPendingStatus, XClusterTableConfig.Status.Failed);
+
+      if (xClusterConfig.isUsedForDr()) {
+        // Prevent all other DR tasks except delete from running.
+        log.info(
+            "Setting the dr config state of xCluster config {} to {} from {}",
+            xClusterConfig.getUuid(),
+            State.Failed,
+            xClusterConfig.getDrConfig().getState());
+        xClusterConfig.getDrConfig().setState(State.Failed);
+        xClusterConfig.getDrConfig().update();
+      }
+
+      // Set backup and restore status to failed and alter load balanced.
+      boolean isLoadBalancerAltered = false;
+      for (Restore restore : restoreList) {
+        isLoadBalancerAltered = isLoadBalancerAltered || restore.isAlterLoadBalancer();
+      }
+      handleFailedBackupAndRestore(
+          backupList, restoreList, false /* isAbort */, isLoadBalancerAltered);
+      throw new RuntimeException(e);
     } finally {
-      // Unlock the target universe.
-      unlockUniverseForUpdate(targetUniverse.getUniverseUUID());
+      // Unlock the source universe.
+      unlockUniverseForUpdate(sourceUniverse.getUniverseUUID());
       if (xClusterConfig.isUsedForDr()) {
         DrConfig drConfig = xClusterConfig.getDrConfig();
         drConfig.refresh();
@@ -749,6 +748,10 @@ public class CreateXClusterConfig extends XClusterConfigTaskBase {
       // Once the restore has completed, the backup is not needed anymore and may already be
       // deleted, so on a retry neither the backup nor the restore subtasks must run again.
       boolean restoreCompleted = restore != null && restore.getState() == Restore.State.Completed;
+      // PITR configs are required for txn and db scoped xCluster, unless the config was created
+      // without snapshot schedules.
+      boolean pitrConfigsRequired =
+          xClusterConfig.getType() != ConfigType.Basic && !xClusterConfig.isSkipSnapshotSchedules();
 
       if (!restoreCompleted
           && (backup == null || backup.getState() != Backup.BackupState.Completed)) {
@@ -810,11 +813,14 @@ public class CreateXClusterConfig extends XClusterConfigTaskBase {
 
             // Delete the PITR config if the the bootstrap required predicate is true (db cannot
             // be dropped if there is a PITR config associated to it) or the PITR config has
-            // different parameters.
+            // different parameters. It is recreated long after this, so the delete subtask
+            // records its ownership on the xCluster config for an attempt after a failure in
+            // between to recreate it with the same ownership.
             createDeletePitrConfigTask(
                     pitrConfig.getUuid(),
                     targetUniverse.getUniverseUUID(),
-                    false /* ignoreErrors */)
+                    false /* ignoreErrors */,
+                    xClusterConfig /* recreatingXClusterConfig */)
                 .setShouldRunPredicate(
                     bootstrapRequiredPredicate.or(
                         task ->
@@ -909,15 +915,11 @@ public class CreateXClusterConfig extends XClusterConfigTaskBase {
         }
 
         // Recreate the PITR config for txn xCluster (skip when snapshot schedules are disabled).
-        boolean skipSnapshotSchedules =
-            xClusterConfig.isAutomaticDdlMode()
-                && confGetter.getConfForScope(
-                    targetUniverse, UniverseConfKeys.skipXClusterSnapshotSchedules);
-        if (xClusterConfig.getType() != ConfigType.Basic && !skipSnapshotSchedules) {
+        if (pitrConfigsRequired) {
           if (pitrConfigOnTargetOptional.isPresent()) {
             PitrConfig pitrConfig = pitrConfigOnTargetOptional.get();
             // Create the PITR config on the target if the predicate is true which means the
-            // previously existed PITR is deleted.
+            // previously existed PITR is deleted. It replaces that one, so it keeps its name.
             createCreatePitrConfigTask(
                     targetUniverse,
                     namespaceName,
@@ -925,7 +927,8 @@ public class CreateXClusterConfig extends XClusterConfigTaskBase {
                     retentionPeriodSeconds,
                     snapshotIntervalSeconds,
                     xClusterConfig,
-                    oldPitrCreatedForDr /* createdForDr */)
+                    oldPitrCreatedForDr /* createdForDr */,
+                    pitrConfig.getName())
                 .setShouldRunPredicate(
                     bootstrapRequiredPredicate.or(
                         task ->
@@ -939,11 +942,24 @@ public class CreateXClusterConfig extends XClusterConfigTaskBase {
                 retentionPeriodSeconds,
                 snapshotIntervalSeconds,
                 xClusterConfig,
-                true /* createdForDr */);
+                !xClusterConfig.isPitrConfigExternallyOwned(
+                    targetUniverse.getUniverseUUID(), namespaceName) /* createdForDr */,
+                xClusterConfig.getExternallyOwnedPitrConfigName(
+                    targetUniverse.getUniverseUUID(), namespaceName));
           }
           createPitrConfigIfRequired(
               xClusterConfig, sourceUniverse, tableType, namespaceName, pitrParams);
         }
+      } else if (pitrConfigsRequired) {
+        // The restore is marked as completed before the PITR configs are (re)created, so a
+        // previous attempt may have stopped in between and left one or both universes without a
+        // PITR config. The restore must not run again, but the PITR configs must still exist
+        // before replication is set up. This is a no-op for the PITR configs that the previous
+        // attempt has already created.
+        createPitrConfigIfRequired(
+            xClusterConfig, targetUniverse, tableType, namespaceName, pitrParams);
+        createPitrConfigIfRequired(
+            xClusterConfig, sourceUniverse, tableType, namespaceName, pitrParams);
       }
 
       if (backup != null) {
@@ -1227,72 +1243,6 @@ public class CreateXClusterConfig extends XClusterConfigTaskBase {
           cert ->
               createTransferXClusterCertsCopyTasks(
                   sourceUniverse.getNodes(), replicationGroupName, cert, sourceUniverse));
-    }
-  }
-
-  protected void createPitrConfigIfRequired(
-      XClusterConfig xClusterConfig,
-      Universe universe,
-      TableType tableType,
-      String dbName,
-      @Nullable DrConfigCreateForm.PitrParams pitrParams) {
-    long retentionPeriodSeconds;
-    long snapshotIntervalSeconds;
-    if (xClusterConfig.isUsedForDr() && Objects.nonNull(pitrParams)) {
-      retentionPeriodSeconds = pitrParams.retentionPeriodSec;
-      snapshotIntervalSeconds = pitrParams.snapshotIntervalSec;
-    } else {
-      retentionPeriodSeconds =
-          confGetter
-              .getConfForScope(universe, UniverseConfKeys.txnXClusterPitrDefaultRetentionPeriod)
-              .getSeconds();
-      snapshotIntervalSeconds =
-          confGetter
-              .getConfForScope(universe, UniverseConfKeys.txnXClusterPitrDefaultSnapshotInterval)
-              .getSeconds();
-    }
-    log.info(
-        "Using retentionPeriodSeconds={} and snapshotIntervalSeconds={} as PITR params",
-        retentionPeriodSeconds,
-        snapshotIntervalSeconds);
-    Optional<PitrConfig> pitrConfigOptional =
-        PitrConfig.maybeGet(universe.getUniverseUUID(), tableType, dbName);
-    if (pitrConfigOptional.isPresent()) {
-      // Only delete and recreate if the PITR config parameters differ from taskParams.
-      if (pitrConfigOptional.get().getRetentionPeriod() != retentionPeriodSeconds
-          || pitrConfigOptional.get().getScheduleInterval() != snapshotIntervalSeconds) {
-        log.info(
-            "Deleting the existing PITR config and creating a new one with the new"
-                + " parameters");
-        createDeletePitrConfigTask(
-            pitrConfigOptional.get().getUuid(),
-            universe.getUniverseUUID(),
-            false /* ignoreErrors */);
-        // We mark this PITR config as not created during DR as it existed before DR with
-        // different params.
-        // In Future, we will set the PITR config with old params if it not required by DR.
-        createCreatePitrConfigTask(
-            universe,
-            dbName,
-            tableType,
-            retentionPeriodSeconds,
-            snapshotIntervalSeconds,
-            xClusterConfig,
-            false /* createdForDr */);
-      } else {
-        // Reusing the existing PITR config.
-        createAddExistingPitrToXClusterConfig(xClusterConfig, pitrConfigOptional.get());
-      }
-    } else {
-      log.info("Creating a new PITR config");
-      createCreatePitrConfigTask(
-          universe,
-          dbName,
-          tableType,
-          retentionPeriodSeconds,
-          snapshotIntervalSeconds,
-          xClusterConfig,
-          true /* createdForDr */);
     }
   }
 }

@@ -176,9 +176,9 @@ public class TestYbPlanId extends BasePgSQLTest {
                       "SELECT * FROM t1 z, t1 x, t1 y WHERE x.a1=y.a1 " +
                         "AND y.b1=z.b1 AND y.c1=1 AND z.c1=2", false));
 
-    arr.add(Triple.of("SELECT z.*, x.*, y.* FROM t1 x, t1 y, t1 z WHERE x.a1=y.a1 " +
+    arr.add(Triple.of("SELECT z.*, x.*, y.* FROM t1 x, t1 y, t1 z WHERE x.d1=y.a1 " +
                         "AND y.b1=z.b1 AND y.c1=1 AND z.c1=2",
-                      "SELECT z.*, x.*, y.* FROM t1 z, t1 x, t1 y WHERE x.a1=y.a1 " +
+                      "SELECT z.*, x.*, y.* FROM t1 z, t1 x, t1 y WHERE x.d1=y.a1 " +
                         "AND y.b1=z.b1 AND y.c1=1 AND z.c1=2", true));
     return arr;
   }

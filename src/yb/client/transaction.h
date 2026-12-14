@@ -99,8 +99,11 @@ class YBTransaction : public std::enable_shared_from_this<YBTransaction> {
   // lifetime of the transaction it describes. It also must not be committed or aborted.
   // Used to read data written by an already committed transaction, see
   // TransactionMetadata::is_read_only_historical_committed_txn.
+  // For a historical read transaction, aborted are the subtransactions rolled back to a savepoint,
+  // whose intents the reads skip.
   static YBTransactionPtr Fabricate(
-      TransactionManager* manager, const TransactionMetadata& metadata);
+      TransactionManager* manager, const TransactionMetadata& metadata,
+      SubtxnSet aborted = SubtxnSet());
 
   // Creates "child" transaction.
   // Child transaction shares same metadata as parent transaction, so all writes are done
@@ -207,6 +210,10 @@ class YBTransaction : public std::enable_shared_from_this<YBTransaction> {
   OriginationInfo GetOriginationInfo() const;
   void SetOriginationInfo(const OriginationInfo& origination_info);
 
+  // YSQL lease epoch of the PG client session that owns this transaction, stamped with the local
+  // TServer on the transaction's commit (see YsqlLeaseStampPB).  0 (the default) sends no stamp.
+  void SetYsqlLeaseEpoch(uint64_t ysql_lease_epoch);
+
   Status RollbackToSubTransaction(
       SubTransactionId id, CoarseTimePoint deadline,
       bool* is_heartbeat_aborted_or_expired = nullptr);
@@ -237,6 +244,9 @@ class YBTransaction : public std::enable_shared_from_this<YBTransaction> {
   void SetBackgroundTransaction(const YBTransactionPtr& background_transaction);
 
   const ash::WaitStateInfoPtr wait_state();
+
+  // Fixed on the first call, so that the transaction doesn't switch modes.
+  bool UseAsyncWrites() const;
 
   // Records the Async Write OpId. Returns true if the query was recorded, false if it already
   // existed.
@@ -269,6 +279,8 @@ class YBSubTransaction {
   void SetActiveSubTransaction(SubTransactionId id);
 
   Status RollbackToSubTransaction(SubTransactionId id);
+
+  void SetAborted(SubtxnSet aborted);
 
   bool HasSubTransaction(SubTransactionId id) const;
 

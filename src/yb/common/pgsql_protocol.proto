@@ -357,14 +357,43 @@ message PgsqlWriteRequestPB {
   // ON CONFLICT resolution for a PGSQL_INSERT.
   optional PgsqlOnConflictAction on_conflict_action = 33 [default = PGSQL_ON_CONFLICT_NONE];
 
-  // Set when the transaction uses object locks. The tserver skips the catalog version check only
-  // for such requests.
-  optional bool is_using_table_locks = 34 [default = false];
+  // Set when the transaction runs with global object locking: its DDLs take global object locks.
+  // The transaction itself may hold only local locks, as a DML-only transaction does.
+  optional bool using_table_locks_globally = 34 [default = false];
+
+  // Conflict detection and resolution (CDR) for logical replication: what DocDB should do when the
+  // read-before-write finds the row was last written by an origin other than the one this apply is
+  // replaying. Whether a conflict exists is DocDB's concern; what it means and what to do about it
+  // stays in YSQL.
+  enum CdrCheck {
+    // Do not compare. No conflict facts are reported.
+    CDR_CHECK_NONE = 0;
+    // Compare, apply the write regardless, and report what was found on the response.
+    CDR_CHECK_REPORT = 1;
+    // Compare and, on a conflict, do not write - fail the operation with PGSQL_STATUS_CDR_REFUSED.
+    CDR_CHECK_REFUSE = 2;
+  }
+  optional CdrCheck cdr_check = 35 [default = CDR_CHECK_NONE];
 }
 
 //--------------------------------------------------------------------------------------------------
 // Data Reading Instructions - SELECT
 //--------------------------------------------------------------------------------------------------
+
+// How far a column_lists read has got in a hash range: the chunk [begin, end) of the linear index
+// over the cartesian product, and, when the page ended inside that chunk, the row key to seek to.
+// end and row_key are set together. Used by PgsqlPagingStatePB.
+message PgsqlHashColumnListPositionPB {
+  // Hash codes [hash_lo, hash_end). hash_end is 65536 for the last tablet. hash_lo is set only on
+  // hash_column_list_position.
+  optional uint32 hash_lo = 1;
+  optional uint32 hash_end = 2;
+  optional uint64 begin = 3;
+  optional uint64 end = 4;
+  // Unset on hash_column_list_position, whose row key is next_row_key. A pending position keeps
+  // its own, because a follow-up is routed by the hash of next_row_key.
+  optional bytes row_key = 5;
+}
 
 // Paging state for continuing a read request.
 //
@@ -417,6 +446,29 @@ message PgsqlPagingStatePB {
   // To hint PgGate about upcoming tablet switch
   // may be expected in cross tablet scan, or may indicate tablet split
   optional bytes next_tablet_bound = 9;
+
+  // Requests to fetch a batch of keys return the number of keys processed so far to quickly
+  // position in the batch to read the next page.
+  optional uint64 batch_keys_processed = 10;
+
+  repeated uint64 batch_keys_missing = 11;
+
+  // The column_lists position of the tablet that returned this page; [hash_lo, hash_end) is that
+  // tablet's hash range. The last hash column is the fast digit of the linear index, and only
+  // permutations whose yb_hash_code falls in the tablet count toward the chunk budget.
+  // When next_row_key is set, end is set too: the next page rebuilds [begin, end) and seeks to
+  // next_row_key. Otherwise end is unset and begin is the first index of the next chunk.
+  // A tablet that gets a position from a wider hash range knows that range has split since.
+  optional PgsqlHashColumnListPositionPB hash_column_list_position = 12;
+
+  // Positions for the hash ranges above the current tablet that the read has not reached yet, in
+  // hash order. Each covers the hash codes from the previous one's hash_end (or the current
+  // tablet's end) up to its own hash_end. A range with no entry starts at the first chunk.
+  // Chunks are not in key order, so when a tablet splits, the position it had reached applies to
+  // every child: the read visits the children in partition order and starts each from that
+  // position, trimmed to the child's hash range. A paging state with entries here and no
+  // hash_column_list_position starts the next tablet.
+  repeated PgsqlHashColumnListPositionPB hash_column_list_pending = 13;
 }
 
 // Given: master --chunk--> tserver --batch--> postgres --page--> tserver
@@ -470,6 +522,18 @@ message GetTabletKeyRangesEmbeddedRequestPB {
   optional bytes upper_bound_key = 2;
   optional uint64 range_size_bytes = 3;
   optional uint32 max_key_length = 4;
+}
+
+message PgsqlHashColumnListsPB {
+  repeated QLValuePB column_list = 1;
+}
+
+// Hash keys to scan, in place of a ROW(yb_hash_code, ...) IN condition.
+message PgsqlEncodedKeysPB {
+  // Key columns of each key after its yb_hash_code, in key order.
+  repeated int32 column_ids = 1;
+  // One key per entry: the encoded yb_hash_code, then the encoded column values.
+  repeated bytes keys = 2;
 }
 
 // TODO(neil) The protocol for select needs to be changed accordingly when we introduce and cache
@@ -671,8 +735,18 @@ message PgsqlReadRequestPB {
   // has not started, and could shed a connection that had already paid for the large read.
   optional bool catalog_prefetch_continuation = 49;
 
-  // See PgsqlWriteRequestPB::is_using_table_locks.
-  optional bool is_using_table_locks = 50 [default = false];
+  // See PgsqlWriteRequestPB::using_table_locks_globally.
+  optional bool using_table_locks_globally = 50 [default = false];
+
+  // Hash key IN lists, one per hash key column, sent in place of partition_column_values. DocDB
+  // expands their cartesian product per tablet. Each per-tablet clone carries its own copy;
+  // pggate caps the lists bytes times the tablets (HashColumnListsWithinBudget).
+  optional PgsqlHashColumnListsPB column_lists = 51
+      [(rpc.lightweight_field).pointer = true];
+
+  // DocDB sets this on its local copy of a column_lists request for each chunk it scans
+  // (HashColumnListScan). pggate does not send it yet.
+  optional PgsqlEncodedKeysPB encoded_hash_keys = 52;
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -724,6 +798,7 @@ message PgsqlResponsePB {
     PGSQL_STATUS_USAGE_ERROR = 3;
     PGSQL_STATUS_RESTART_REQUIRED_ERROR = 4;
     PGSQL_STATUS_DUPLICATE_KEY_ERROR = 5;
+    PGSQL_STATUS_CDR_REFUSED = 6;
   }
 
   enum PgsqlOnConflictOutcome {
@@ -817,6 +892,35 @@ message PgsqlResponsePB {
 
   // Metrics changes as a result of processing the request.
   optional PgsqlRequestMetricsPB metrics = 17;
+
+  // What the read-before-write found at the key this operation targeted. Only set for a
+  // replication apply.
+  optional PgsqlConflictFactsPB conflict_facts = 23 [(rpc.lightweight_field).pointer = true];
+}
+
+// What DocDB saw at the key a write targeted, for conflict detection and resolution in logical
+// replication.
+message PgsqlConflictFactsPB {
+  enum RowState {
+    ROW_STATE_UNKNOWN = 0;
+    ROW_STATE_PRESENT = 1;
+    ROW_STATE_MISSING = 2;
+  }
+
+  optional RowState row_state = 1;
+
+  // Replication origin of its last writer. Unset means that writer was local.
+  optional uint32 existing_origin = 2;
+
+  // Source commit time of that writer. Unset for a local write.
+  optional uint64 existing_source_write_ht = 3;
+
+  // DocDB write time of the row version.
+  optional uint64 existing_write_ht = 4;
+
+  // ybctid of the base table row that owns the conflicting index entry. Set only for an index
+  // tablet, in place of the three fields above.
+  optional bytes existing_index_base_ybctid = 5;
 }
 
 message PgsqlAdvisoryLockPB {

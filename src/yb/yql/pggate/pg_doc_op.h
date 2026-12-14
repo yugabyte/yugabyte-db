@@ -33,6 +33,7 @@
 #include "yb/util/concepts.h"
 #include "yb/util/locks.h"
 #include "yb/util/lw_function.h"
+#include "yb/util/memory/arena_list.h"
 #include "yb/util/ref_cnt_buffer.h"
 #include "yb/util/result.h"
 #include "yb/util/slice.h"
@@ -118,6 +119,8 @@ YB_STRONGLY_TYPED_BOOL(KeepOrder);
 //    - PopulateParallelSelectOps() Parallel processing of aggregate requests or requests with
 //      WHERE expressions filtering rows in DocDB.
 //      The same requests are constructed for each tablet server.
+//    - PopulateHashColumnListsOps() Parallel processing SELECT by hash conditions sent to DocDB
+//      as column_lists. One request per covered tablet.
 //    - PopulateNextHashPermutationOps() Parallel processing SELECT by hash conditions.
 //      Hash permutations will be group into different request based on their hash_codes.
 //    - PopulateByYbctidOps() Parallel processing SELECT by ybctid values.
@@ -360,6 +363,10 @@ class PgDocOp {
 
   virtual bool IsWrite() const = 0;
 
+  // Whether this op sends hash IN lists to DocDB as column_lists. Only PgDocReadOp can; a
+  // write op or a read served from prefetched catalog data never does.
+  virtual bool UseHashColumnLists() { return false; }
+
   Result<size_t> CreateRequests();
 
   const PgTable& table() const { return table_; }
@@ -486,6 +493,13 @@ class PgDocOp {
   DISALLOW_COPY_AND_ASSIGN(PgDocOp);
 };
 
+// Whether the hash key binds in req.partition_column_values are sent to DocDB as column_lists
+// instead of being expanded into permutations in pggate. PgDmlRead::ProcessEmptyKeyBinds places
+// range key binds and PgDocReadOp picks the request path based on this, so both must use this
+// function.
+[[nodiscard]] bool CanPushHashColumnLists(
+    const LWPgsqlReadRequestPB& req, bool hash_batching_enabled);
+
 class PgDocReadOp : public PgDocOp {
  public:
   PgDocReadOp(const PgSessionPtr& pg_session, PgTable* table, PgsqlReadOpPtr read_op);
@@ -507,6 +521,11 @@ class PgDocReadOp : public PgDocOp {
 
   Status ResetPgsqlOps();
 
+  // CanPushHashColumnLists() for the template request, computed once and cached. PgDmlRead asks
+  // this op too (ProcessEmptyKeyBinds), so both sides see one decision even if the GUC changes
+  // between the calls or before a rescan.
+  bool UseHashColumnLists() override;
+
  protected:
   Status CompleteProcessResponse() override;
 
@@ -527,9 +546,7 @@ class PgDocReadOp : public PgDocOp {
   //   * The higher the number of partition_count, the higher the parallelism level.
   //   * If (partition_count == 1), only one operator is needed for the entire partition range.
   //   * If (partition_count > 1), each operator is used for a specific partition range.
-  //   * This optimization is used by
-  //       PopulateByYbctidOps()
-  //       PopulateParallelSelectOps()
+  //   * This optimization is used by PopulateParallelSelectOps().
   // - When parallelism by arguments is applied, each operator has only one argument.
   //   When tablet server will run the requests in parallel as it assigned one thread per request.
   //       PopulateNextHashPermutationOps()
@@ -567,7 +584,6 @@ class PgDocReadOp : public PgDocOp {
   // Create protobuf requests using template_op_.
   Result<bool> DoCreateRequests() override;
 
-  // Create operators by partition.
   // - Optimization for statement
   //     SELECT xxx FROM <table> WHERE ybctid IN (SELECT ybctid FROM INDEX)
   // - After being queried from inner select, ybctids are used for populate request for outer query.
@@ -595,16 +611,44 @@ class PgDocReadOp : public PgDocOp {
   Result<bool> BindExprsRegular(
       PgTable& table, LWPgsqlReadRequestPB& read_req, const QLValuePBs& values);
 
+  using ReadOpProvider = LWFunction<Result<PgsqlReadOp&>()>;
+  // Takes the partition op for the tablet of partition_key from read_op_provider on the first
+  // visit, if the template request intersects the partition, then applies the partition bounds
+  // and runs init_fn. Returns nullptr if the partition cannot produce results. If unclassified is
+  // set, it is decremented the first time this partition is classified (covered or skipped).
+  using PartitionOpInitFn = LWFunction<void(PartitionBatch&, LWPgsqlReadRequestPB&)>;
+  Result<PartitionBatch*> EnsurePartitionBatch(
+      PartitionBatches& partition_batches,
+      const std::string& partition_key,
+      const ReadOpProvider& read_op_provider,
+      const PartitionOpInitFn& init_fn,
+      size_t* unclassified = nullptr);
+  // Skips a permutation that lies fully outside the batch's request range, when that range is
+  // narrower than the partition.
+  Result<bool> PermutationInRequestRange(
+      const PartitionBatch& batch, uint16_t hash_code, const QLValuePBs& values);
   // Binds the given values to the partition defined by hash column values.
   // The partition_batches vector for each partition stores the flag indicating the partition
   // has been initialized, and the references to initialized RHSs of the batched IN expression,
   // or null, if the partition batch is inactive.
   // Batch may be inactive if it has not been yet initialized, or its request range is empty.
-  using ReadOpProvider = LWFunction<Result<PgsqlReadOp&>()>;
   Result<bool> BindExprsToBatch(
       PartitionBatches& partition_batches, const QLValuePBs& values,
       const ReadOpProvider& read_op_provider);
   LWPgsqlExpressionPB* InitHashPermutationBatch(LWPgsqlReadRequestPB& read_req);
+
+  // Routes a hash permutation to its partition op for the column_lists path. Unlike
+  // BindExprsToBatch, this does not materialize the permutation: it only ensures the covered
+  // partition's op exists (a clone of the template, which carries column_lists) and marks it
+  // active. DocDB expands and filters the hash product per tablet.
+  Result<bool> ActivatePartitionForPermutation(
+      PartitionBatches& partition_batches, const QLValuePBs& values,
+      const ReadOpProvider& read_op_provider,
+      size_t* unclassified);
+  // Create one operator per tablet covered by the hash permutations, each a clone of the template
+  // with its column_lists.
+  Result<bool> PopulateHashColumnListsOps();
+
   // Create operators by partitions.
   // - Optimization for aggregating or filtering requests.
   Result<bool> PopulateParallelSelectOps();
@@ -665,6 +709,17 @@ class PgDocReadOp : public PgDocOp {
   // partition_column_values. PgGate makes one batch per tablet.
   std::optional<InPermutationGenerator> hash_permutations_;
   std::optional<bool> is_hash_batched_;
+  std::optional<bool> use_hash_column_lists_;
+  // Set when the column lists times the tablets they can reach exceed the permutations' size or
+  // the size cap (HashColumnListsWithinBudget). This op then builds every batch from hash
+  // permutations: its binds do not change, and a permutation pass that takes several batches must
+  // not restart as column lists.
+  bool hash_column_lists_over_budget_ = false;
+  // While the template carries column_lists, the hash binds it replaced. The list elems and
+  // hash_column_list_permutations_ point into them.
+  std::optional<ArenaList<LWPgsqlExpressionPB>> hash_column_binds_;
+  // Routes the column_lists permutations to tablets. Built once, with the lists.
+  std::optional<InPermutationGenerator> hash_column_list_permutations_;
 };
 
 //--------------------------------------------------------------------------------------------------

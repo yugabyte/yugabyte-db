@@ -11,8 +11,10 @@
 // under the License.
 //
 
+#include <atomic>
 #include <optional>
 
+#include "yb/client/client-test-util.h"
 #include "yb/client/snapshot_test_util.h"
 
 #include "yb/common/ddl_mode-test-util.h"
@@ -24,6 +26,7 @@
 
 #include "yb/integration-tests/packed_row_test_base.h"
 
+#include "yb/master/catalog_manager.h"
 #include "yb/master/mini_master.h"
 
 #include "yb/rocksdb/db/db_impl.h"
@@ -1006,8 +1009,11 @@ TEST_P(PgPackedRowTest, CleanupIntentDocHt) {
   ASSERT_OK(conn.Execute("CREATE TABLE t (key INT PRIMARY KEY, value INT) SPLIT INTO 1 TABLETS"));
   ASSERT_OK(conn.Execute("INSERT INTO t VALUES (1, 2)"));
 
+  // Both the updated column, which compaction merges into row 1, and the packed row 2 are applied
+  // from the transaction with the intent doc hybrid time.
   ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
   ASSERT_OK(conn.Execute("UPDATE t SET value = 3 WHERE key = 1"));
+  ASSERT_OK(conn.Execute("INSERT INTO t VALUES (2, 4)"));
   ASSERT_OK(conn.CommitTransaction());
 
   ASSERT_OK(WaitFor([this] {
@@ -1018,16 +1024,23 @@ TEST_P(PgPackedRowTest, CleanupIntentDocHt) {
 
   auto peers = ListTabletPeers(cluster_.get(), ListPeersFilter::kLeaders);
   for (const auto& peer : peers) {
+    if (peer->TEST_table_type() != TableType::PGSQL_TABLE_TYPE) {
+      continue;
+    }
     auto tablet = peer->shared_tablet_maybe_null();
-    if (!tablet) {
+    if (!tablet || !tablet->regular_db()) {
       continue;
     }
-    if (!tablet->regular_db()) {
-      continue;
+    // The dump does not show the intent doc hybrid time, so check the stored values.
+    std::unique_ptr<rocksdb::Iterator> iter(
+        tablet->regular_db()->NewIterator(rocksdb::ReadOptions()));
+    size_t num_values = 0;
+    for (iter->SeekToFirst(); ASSERT_RESULT(iter->CheckedValid()); iter->Next(), ++num_values) {
+      auto value = iter->value();
+      ASSERT_FALSE(value.TryConsumeByte(dockv::KeyEntryTypeAsChar::kHybridTime))
+          << iter->key().ToDebugHexString() << " => " << iter->value().ToDebugHexString();
     }
-    auto dump = tablet->TEST_DocDBDumpStr(docdb::IncludeIntents::kTrue);
-    LOG(INFO) << "Dump: " << dump;
-    ASSERT_EQ(dump.find("intent doc ht"), std::string::npos);
+    ASSERT_EQ(num_values, 2);
   }
 }
 
@@ -1434,6 +1447,46 @@ TEST_P(PgPackedRowTestDisableTableLocks, DropColumnAfterReadStart) {
       "ALTER TABLE test DROP COLUMN value2",
       "SELECT SUM(value2) FROM test WHERE value = 1",
       42);
+}
+
+// An insert from a writer with a stale catalog omits both columns added by one ALTER TABLE.
+TEST_P(PgPackedRowTestDisableTableLocks, StaleWriterDuringMultiColumnAdd) {
+  constexpr auto kDdlDelay = 10s * kTimeMultiplier;
+
+  auto conn = ASSERT_RESULT(Connect());
+  auto writer = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE test(key INT PRIMARY KEY, value INT) SPLIT INTO 1 TABLETS"));
+  ASSERT_OK(writer.Execute("INSERT INTO test VALUES (1, 1)"));
+  const auto table_id = ASSERT_RESULT(GetTableIdByTableName(client_.get(), "yugabyte", "test"));
+
+  // Tablets get the new schema version before the catalog version is incremented.
+  ASSERT_OK(conn.ExecuteFormat("SET yb_test_delay_next_ddl = $0", ToMilliseconds(kDdlDelay)));
+  std::atomic<bool> ddl_done{false};
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([&conn, &ddl_done] {
+    ASSERT_OK(conn.Execute(
+        "ALTER TABLE test ADD COLUMN c1 BOOL DEFAULT FALSE NOT NULL, ADD COLUMN c2 INT"));
+    ddl_done = true;
+  });
+
+  // In a transaction block, the mismatch only invalidates the table cache entry.
+  ASSERT_OK(LoggedWaitFor([&writer]() -> Result<bool> {
+    RETURN_NOT_OK(writer.Execute("BEGIN"));
+    auto status = writer.Execute("INSERT INTO test VALUES (2, 2)");
+    RETURN_NOT_OK(writer.Execute("ROLLBACK"));
+    return status.ToString().find("schema version mismatch") != std::string::npos;
+  }, kDdlDelay / 2, "Waiting for schema version mismatch"));
+  // The master returns the old schema version until it handles the tablets' alter responses.
+  ASSERT_OK(ASSERT_RESULT(catalog_manager_impl())->WaitForAlterTableToFinish(
+      table_id, CoarseMonoClock::now() + kDdlDelay / 2));
+  ASSERT_OK(writer.Execute("INSERT INTO test VALUES (2, 2)"));
+  // Otherwise the insert could have used the new catalog.
+  ASSERT_FALSE(ddl_done);
+  thread_holder.JoinAll();
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT COUNT(*) FROM test WHERE c1::text IS NULL")), 0);
+  ASSERT_FALSE(ASSERT_RESULT(conn.FetchRow<bool>("SELECT c1 FROM test WHERE key = 2")));
 }
 
 namespace {
