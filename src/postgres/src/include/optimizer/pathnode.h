@@ -401,7 +401,8 @@ extern RelAggInfo *create_rel_agg_info(PlannerInfo *root, RelOptInfo *rel,
 									   bool calculate_grouped_rows);
 
 /* YB */
-extern Relids yb_join_req_outer_batched(Path *outer_path, Path *inner_path);
+extern Relids yb_join_req_outer_batched(Path *outer_path, Path *inner_path,
+										Relids *req_outer_unbatched);
 extern bool yb_has_same_batching_reqs(List *paths);
 extern ParamPathInfo *yb_find_batched_param_path_info(RelOptInfo *rel,
 													  Relids required_outer,
