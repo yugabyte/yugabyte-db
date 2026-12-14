@@ -218,8 +218,10 @@ LWPgsqlReadRequestPB& AsReadReq(const PgsqlOpPtr& op) {
 
 // Returns a checker telling whether a ybctid satisfies the given request bound. The bound's kind
 // is resolved once here, so the checker only compares the ybctid with the bound key.
-// A bound built from key values carries the table prefix of a colocated table (#40821), while a
-// ybctid never does. DocDB reads the bound the same with or without the prefix, so drop it here.
+// The checker compares bytes, and a ybctid never carries the table prefix that a colocated table's
+// row bound does (#40821). With an int32 key the ybctid starts 0x48 and the bound 0x30, so every
+// ybctid sorts above every upper bound. Remove the prefix so both sides use the ybctid format; the
+// bound still names the same key, as DocDB decodes a bound with or without the prefix.
 std::function<bool(Slice)> MakeBoundChecker(
     const LWPgsqlPartitionBound* bound, bool is_lower, Slice table_prefix) {
   if (!bound) {
