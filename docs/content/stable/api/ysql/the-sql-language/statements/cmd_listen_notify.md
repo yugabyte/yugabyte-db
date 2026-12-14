@@ -87,7 +87,7 @@ In vanilla PostgreSQL, notifications are written through shared memory. In Yugab
 A TServer creates its replication slot, named after the node identity (`yb_notifications_<tserver-uuid>`), when the first session on that node runs `LISTEN`. The slot is dropped when the last listening session on that node ends. Nodes with no listening sessions don't have a slot.
 
 {{< note title="Replication slot limit" >}}
-Each `yb_notifications_*` slot counts against the `max_replication_slots` limit (default 10), alongside any slots you create for CDC or logical replication. If you use CDC or logical replication and plan to use LISTEN/NOTIFY, check this limit before you upgrade to v2026.2, and raise it if your slots plus one slot per node with listening sessions could exceed it.
+Each `yb_notifications_*` slot counts against the cluster-wide `max_replication_slots` limit (default 10), alongside any slots you create for CDC or logical replication. Check this limit before you upgrade to v2026.2, and raise it if your slots plus one slot per node with listening sessions could exceed it.
 {{< /note >}}
 
 {{< warning >}}
