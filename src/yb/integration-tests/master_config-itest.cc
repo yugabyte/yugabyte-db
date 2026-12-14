@@ -366,6 +366,39 @@ TEST_F(MasterLaggingFollowerRecoveryTest, TestFollowerBehindLogGCIsRemoteBootstr
   ASSERT_NO_FATALS(VerifyFollowerRecovered(config_opid_index));
 }
 
+// The leader keeps asking a tombstoned follower to remote bootstrap for as long as the copy runs,
+// and keeps taking writes. The follower must turn the repeats away, finish the one copy, and catch
+// up on those writes by replication.
+TEST_F(MasterLaggingFollowerRecoveryTest, TestSlowRemoteBootstrapOfLaggingFollower) {
+  const auto config_opid_index = ASSERT_RESULT(LeaderConfigOpIdIndex());
+  ASSERT_NO_FATALS(MakeFollowerLag());
+
+  auto* lagging = cluster_->master(lagging_idx_);
+  ASSERT_OK(lagging->Resume());
+  ASSERT_OK(WaitFor([&] {
+    return !lagging->IsProcessAlive();
+  }, 120s * kTimeMultiplier, "lagging master tombstones its sys catalog and crashes"));
+
+  lagging->Shutdown();
+  lagging->mutable_flags()->push_back("--TEST_inject_latency_during_remote_bootstrap_secs=10");
+  {
+    LogWaiter copying(lagging, "seconds of latency for test");
+    ASSERT_OK(lagging->Restart());
+    ASSERT_OK(copying.WaitFor(120s * kTimeMultiplier));
+  }
+  // A daemon has one log listener at a time, so this one starts once the copy is under way.
+  LogWaiter bootstrapped(lagging, "Master completed remote bootstrap and is out of shell mode");
+
+  auto proxy = cluster_->GetProxy<master::MasterDdlProxy>(cluster_->master(leader_idx_));
+  for (int i = 0; i < 200; ++i) {
+    ASSERT_NO_FATALS(CreateNamespace(&proxy, Format("during_copy$0", i)));
+  }
+
+  ASSERT_OK(bootstrapped.WaitFor(120s * kTimeMultiplier));
+  ASSERT_NO_FATALS(VerifyFollowerRecovered(config_opid_index));
+  ASSERT_TRUE(lagging->IsProcessAlive());
+}
+
 TEST_F(MasterChangeConfigTest, TestAddMaster) {
   // NOTE: Not using smart pointer as ExternalMaster is derived from a RefCounted base class.
   auto new_master = ASSERT_RESULT(cluster_->StartShellMaster());
