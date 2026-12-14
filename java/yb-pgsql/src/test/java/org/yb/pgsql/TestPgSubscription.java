@@ -13,6 +13,7 @@
 package org.yb.pgsql;
 
 import static org.yb.AssertionWrappers.assertEquals;
+import static org.yb.AssertionWrappers.assertTrue;
 import java.sql.Statement;
 import java.util.Arrays;
 import java.util.List;
@@ -243,12 +244,45 @@ public class TestPgSubscription extends BasePgSubscriptionApplyTest {
     execOnPublisher("INSERT INTO t VALUES (NULL, 'x'), (1, 'y')");
     waitForRowCount("t", 2);
 
+    // A sequential scan finds the same rows, since tuples_equal matches NULLs,
+    // so the rows alone can't tell the index was used: its idx_scan must move.
+    // Keep this session's own reads off the index so only the worker counts.
+    exec(subConn, "SET enable_indexscan = off");
+    exec(subConn, "SET enable_indexonlyscan = off");
+    exec(subConn, "SET enable_bitmapscan = off");
+    long scans = indexScans("t_a");
+
     execOnPublisher("UPDATE t SET b = 'x2' WHERE a IS NULL");
     waitForRows("SELECT a, b FROM t ORDER BY b",
                 Arrays.asList(row(null, "x2"), row("1", "y")));
+    scans = waitForIndexScansAbove("t_a", scans, "the UPDATE");
 
     execOnPublisher("DELETE FROM t WHERE a IS NULL");
     waitForRows("SELECT a, b FROM t ORDER BY b", Arrays.asList(row("1", "y")));
+    waitForIndexScansAbove("t_a", scans, "the DELETE");
+  }
+
+  private long indexScans(String index) throws Exception {
+    return Long.parseLong(scalar(subConn, "SELECT idx_scan FROM pg_stat_user_indexes "
+                                          + "WHERE indexrelname = '" + index + "'"));
+  }
+
+  /**
+   * Waits for the apply worker's scans of index to exceed before, and returns
+   * the new count.  The worker flushes its stats when it goes idle, about a
+   * second after the change.
+   */
+  private long waitForIndexScansAbove(String index, long before, String change)
+      throws Exception {
+    long deadline = System.currentTimeMillis() + 30000;
+    long after = indexScans(index);
+    while (after <= before && System.currentTimeMillis() < deadline) {
+      Thread.sleep(POLL_INTERVAL_MS);
+      after = indexScans(index);
+    }
+    assertTrue("the apply worker must look up the row of " + change + " through "
+               + index + ": idx_scan stayed at " + before, after > before);
+    return after;
   }
 
   // ----- Group 3: Primary key variations -----
