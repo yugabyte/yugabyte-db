@@ -752,6 +752,40 @@ TEST_F(SampleBlockResolverTest, FillsReservoirDespiteDroppedPositions) {
   ASSERT_EQ(all_state.num_blocks_processed, walk_state.num_blocks_processed);
 }
 
+// A tablet that no pool value lands in still counts only the sample blocks the walk would see, not
+// every position: about half the positions of identical files own no block.
+TEST_F(SampleBlockResolverTest, CountsBlocksWithoutPoolInTablet) {
+  ASSERT_NO_FATALS(WriteIdenticalFiles());
+  const auto [walk, walk_state] = ASSERT_RESULT(WalkedBlocks());
+  const auto num_items = ASSERT_RESULT(NumItems());
+  ASSERT_GT(num_items, walk.size() * 3 / 2);
+
+  // So many earlier blocks that no pool value lands in this tablet, and a full reservoir.
+  constexpr size_t kNumBlocks = 20;
+  const YQLStorageIf::BlocksSamplingState earlier{
+      .num_blocks_processed = 1'000'000'000'000, .num_blocks_collected = kNumBlocks};
+  // Fixed, so the check can't flake, although the tolerance is wide enough for any seed.
+  ThreadLocalRandom().seed(42);
+  constexpr int kNumRuns = 500;
+  double mean_num_blocks = 0;
+  for (int run = 0; run != kNumRuns; ++run) {
+    auto state = earlier;
+    SampleLog log;
+    const auto reservoir = ASSERT_RESULT(TabletSampleBlocks({}, kNumBlocks, &state, &log));
+    ASSERT_TRUE(log.picked);
+    ASSERT_TRUE(FilledSlots(reservoir).empty());
+    ASSERT_EQ(state.num_blocks_collected, kNumBlocks);
+    mean_num_blocks +=
+        1.0 * (state.num_blocks_processed - earlier.num_blocks_processed) / kNumRuns;
+  }
+  LOG(INFO) << "Mean blocks counted: " << mean_num_blocks
+            << ", walk: " << walk_state.num_blocks_processed << ", items: " << num_items;
+  // A run resolves one position, as the pool puts almost none in this tablet, so its count is all
+  // the items or none. The mean over the runs has a standard deviation of about 4%.
+  ASSERT_NEAR(
+      mean_num_blocks, walk_state.num_blocks_processed, 0.12 * walk_state.num_blocks_processed);
+}
+
 // A pool that runs out walks this tablet, whether pggate's reservoir has free slots or is full, but
 // the next tablet still picks by position.
 TEST_F(SampleBlockResolverTest, WalksWhenPoolRunsOut) {

@@ -755,12 +755,23 @@ Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::GetSampleBlocksByP
   }
 
   // pggate scales its row estimate by num_blocks_processed / num_blocks_collected, so count the
-  // sample blocks the walk would have seen: the entries less the share of resolved picks dropped,
-  // or all entries if none were resolved.
-  const auto num_blocks = num_resolved == 0
-      ? num_sst_index_entries
-      : static_cast<uint64_t>(
-            std::llround(1.0 * num_sst_index_entries * blocks.size() / num_resolved));
+  // sample blocks the walk would have seen: the entries times the share of resolved positions that
+  // own a block. With no pool value resolved here, resolve this tablet's expected share of the pool
+  // only to measure that share.
+  uint64_t num_owning = blocks.size();
+  if (num_resolved == 0) {
+    const auto num_positions = std::max<uint64_t>(
+        1, ceil_div<uint64_t>(pool_size * num_sst_index_entries, num_candidates));
+    for (const auto position :
+         FloydSample(num_sst_index_entries, num_positions, /* rng = */ nullptr)) {
+      if (VERIFY_RESULT(resolver.Resolve(position))) {
+        ++num_owning;
+      }
+      ++num_resolved;
+    }
+  }
+  const auto num_blocks = static_cast<uint64_t>(
+      std::llround(1.0 * num_sst_index_entries * num_owning / num_resolved));
   auto reservoir = PlaceInReservoir(std::move(blocks), num_blocks_for_sample, state);
   state->num_blocks_processed += num_blocks;
   LOG_WITH_PREFIX_AND_FUNC(INFO) << "Finished ANALYZE block sampling by position, state: "
