@@ -30,6 +30,7 @@
 #include "yb/util/condition_variable.h"
 #include "yb/util/mutex.h"
 #include "yb/util/status_fwd.h"
+#include "yb/util/tostring.h"
 
 namespace yb {
 
@@ -155,6 +156,8 @@ class CDCStateTable {
   struct DataEntryCondition {
     std::string key;
     std::string value;
+
+    std::string ToString() const { return YB_STRUCT_TO_STRING(key, value); }
   };
 
   explicit CDCStateTable(std::shared_future<client::YBClient*> client_future);
@@ -172,11 +175,11 @@ class CDCStateTable {
   Status UpsertEntries(
       const std::vector<CDCStateTableEntry>& entries, const bool replace_full_map = false,
       const std::vector<std::string>& keys_to_delete = {}) EXCLUDES(mutex_);
-  // Updates each entry only if its stored data map satisfies the condition. If it doesn't, the
-  // entry is left unchanged and the call still returns OK.
-  Status UpdateEntriesIfDataEntryEquals(
-      const std::vector<CDCStateTableEntry>& entries, const DataEntryCondition& condition)
-      EXCLUDES(mutex_);
+  // Updates each entry only if its stored data map satisfies all the conditions. If it doesn't,
+  // the entry is left unchanged and the call still returns OK.
+  Status UpdateEntriesIfDataEntriesEqual(
+      const std::vector<CDCStateTableEntry>& entries,
+      const std::vector<DataEntryCondition>& data_entry_conditions) EXCLUDES(mutex_);
   Status DeleteEntries(const std::vector<CDCStateTableKey>& entry_keys) EXCLUDES(mutex_);
 
   Result<CDCStateTableRange> GetTableRange(
@@ -205,13 +208,13 @@ class CDCStateTable {
   Result<std::shared_ptr<client::TableHandle>> GetTable() EXCLUDES(mutex_);
   Result<std::shared_ptr<client::TableHandle>> OpenTable();
 
-  // data_entry_condition, when set, is the condition of the write instead of condition_op.
+  // The write is applied only if condition_op and all data_entry_conditions hold.
   template <class CDCEntry>
   Status WriteEntriesAsync(
       const std::vector<CDCEntry>& entries, QLWriteRequestPB::QLStmtType statement_type,
       StdStatusCallback callback, QLOperator condition_op = QL_OP_NOOP,
       const bool replace_full_map = false, const std::vector<std::string>& keys_to_delete = {},
-      const std::optional<DataEntryCondition>& data_entry_condition = std::nullopt)
+      const std::vector<DataEntryCondition>& data_entry_conditions = {})
       EXCLUDES(mutex_);
 
   template <class CDCEntry>
@@ -219,7 +222,7 @@ class CDCStateTable {
       const std::vector<CDCEntry>& entries, QLWriteRequestPB::QLStmtType statement_type,
       QLOperator condition_op = QL_OP_NOOP, const bool replace_full_map = false,
       const std::vector<std::string>& keys_to_delete = {},
-      const std::optional<DataEntryCondition>& data_entry_condition = std::nullopt)
+      const std::vector<DataEntryCondition>& data_entry_conditions = {})
       EXCLUDES(mutex_);
 
   std::shared_mutex mutex_;

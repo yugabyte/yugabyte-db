@@ -284,16 +284,17 @@ void SerializeEntry(
   }
 }
 
-void SetDataEntryCondition(
-    int32_t data_column_id, std::string_view key, std::string_view value, QLWriteRequestMsg* req) {
-  auto* condition = req->mutable_if_expr()->mutable_condition();
+// Adds data[key] = value as an operand of and_condition.
+template <class ConditionPB>
+void AddDataEntryCondition(
+    int32_t data_column_id, const CDCStateTable::DataEntryCondition& data_entry_condition,
+    ConditionPB* and_condition) {
+  auto* condition = and_condition->add_operands()->mutable_condition();
   condition->set_op(QL_OP_EQUAL);
   auto* data_entry = condition->add_operands()->mutable_subscripted_col();
   data_entry->set_column_id(data_column_id);
-  SetStringValue(*data_entry->add_subscript_args()->mutable_value(), key);
-  SetStringValue(*condition->add_operands()->mutable_value(), value);
-  // The condition is evaluated on the columns that the write reads.
-  req->mutable_column_refs()->add_ids(data_column_id);
+  SetStringValue(*data_entry->add_subscript_args()->mutable_value(), data_entry_condition.key);
+  SetStringValue(*condition->add_operands()->mutable_value(), data_entry_condition.value);
 }
 
 Status DeserializeColumn(
@@ -608,7 +609,7 @@ Status CDCStateTable::WriteEntriesAsync(
     const std::vector<CDCEntry>& entries, QLWriteRequestPB::QLStmtType statement_type,
     StdStatusCallback callback, QLOperator condition_op, const bool replace_full_map,
     const std::vector<std::string>& keys_to_delete,
-    const std::optional<DataEntryCondition>& data_entry_condition) {
+    const std::vector<DataEntryCondition>& data_entry_conditions) {
   if (entries.empty()) {
     callback(Status::OK());
     return Status::OK();
@@ -625,10 +626,18 @@ Status CDCStateTable::WriteEntriesAsync(
 
     SerializeEntry(entry, cdc_table.get(), req, replace_full_map);
 
-    if (data_entry_condition) {
-      SetDataEntryCondition(
-          cdc_table->ColumnId(kCdcData), data_entry_condition->key, data_entry_condition->value,
-          req);
+    if (!data_entry_conditions.empty()) {
+      const auto data_column_id = cdc_table->ColumnId(kCdcData);
+      auto* condition = req->mutable_if_expr()->mutable_condition();
+      condition->set_op(QL_OP_AND);
+      if (condition_op != QL_OP_NOOP) {
+        condition->add_operands()->mutable_condition()->set_op(condition_op);
+      }
+      for (const auto& data_entry_condition : data_entry_conditions) {
+        AddDataEntryCondition(data_column_id, data_entry_condition, condition);
+      }
+      // The condition is evaluated on the columns that the write reads.
+      req->mutable_column_refs()->add_ids(data_column_id);
     } else if (condition_op != QL_OP_NOOP) {
       auto* condition = req->mutable_if_expr()->mutable_condition();
       condition->set_op(condition_op);
@@ -672,14 +681,14 @@ Status CDCStateTable::WriteEntries(
     const std::vector<CDCEntry>& entries, QLWriteRequestPB::QLStmtType statement_type,
     QLOperator condition_op, const bool replace_full_map,
     const std::vector<std::string>& keys_to_delete,
-    const std::optional<DataEntryCondition>& data_entry_condition) {
+    const std::vector<DataEntryCondition>& data_entry_conditions) {
   // TODO(async_flush): https://github.com/yugabyte/yugabyte-db/issues/12173
   // The callback holds a weak reference, so returning on an error without waiting is safe even if
   // the callback runs later.
   auto sync = std::make_shared<Synchronizer>();
   RETURN_NOT_OK(WriteEntriesAsync<CDCEntry>(
       entries, statement_type, Synchronizer::AsStdStatusCallback(sync), condition_op,
-      replace_full_map, keys_to_delete, data_entry_condition));
+      replace_full_map, keys_to_delete, data_entry_conditions));
   return sync->Wait();
 }
 
@@ -716,13 +725,14 @@ Status CDCStateTable::UpsertEntries(
       entries, QLWriteRequestPB::QL_STMT_UPDATE, QL_OP_NOOP, replace_full_map, keys_to_delete);
 }
 
-Status CDCStateTable::UpdateEntriesIfDataEntryEquals(
-    const std::vector<CDCStateTableEntry>& entries, const DataEntryCondition& condition) {
-  VLOG_WITH_FUNC(1) << AsString(entries) << ", condition: data[" << condition.key
-                    << "] = " << condition.value;
+Status CDCStateTable::UpdateEntriesIfDataEntriesEqual(
+    const std::vector<CDCStateTableEntry>& entries,
+    const std::vector<DataEntryCondition>& data_entry_conditions) {
+  VLOG_WITH_FUNC(1) << AsString(entries) << ", data_entry_conditions: "
+                    << AsString(data_entry_conditions);
   return WriteEntries(
       entries, QLWriteRequestPB::QL_STMT_UPDATE, QL_OP_NOOP, /*replace_full_map=*/false,
-      /*keys_to_delete=*/{}, condition);
+      /*keys_to_delete=*/{}, data_entry_conditions);
 }
 
 Status CDCStateTable::DeleteEntries(const std::vector<CDCStateTableKey>& entry_keys) {
