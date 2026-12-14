@@ -642,7 +642,13 @@ Nothing tests:
     `HYBRID_TIME` slot when `yb_allow_replication_slot_lsn_types` is on. With the gflag off,
     `CREATE_REPLICATION_SLOT` was seen to fail ("invalid lsn_type 0") rather than fall back.
     Untested from the subscriber.
-11. **Failing tests with either slot type.**
+11. **TODO: `origin = none` doesn't filter on a YB publisher.** `yb_decode.c` sets each change's
+    `origin_id` from the record but never calls `FilterByOrigin`, the only way into pgoutput's
+    origin filter, so a YB publisher streams changes that a subscription applied. Two-way
+    replication loops: TAP 030 dies at its first catch-up, with A's worker restarting on a
+    duplicate key. It's a publisher fix, outside the subscriber stack; 030's later sections, the
+    conflict checks included, run only after it.
+12. **Failing tests with either slot type.**
     - TAP 231 test 2: a 2000-row transaction takes 2001 write RPCs, where fewer than 200 are
       expected.
     - TAP 020 expects a publisher error message that exists only in the test.
