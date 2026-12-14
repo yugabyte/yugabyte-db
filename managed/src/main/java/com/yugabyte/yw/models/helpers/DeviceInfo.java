@@ -93,6 +93,8 @@ public class DeviceInfo {
     result.diskIops = diskIops;
     result.storageClass = storageClass;
     result.throughput = throughput;
+    result.cloudVolumeEncryption =
+        cloudVolumeEncryption == null ? null : cloudVolumeEncryption.clone();
     return result;
   }
 
