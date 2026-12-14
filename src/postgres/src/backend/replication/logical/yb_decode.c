@@ -29,6 +29,7 @@
 
 #include "access/xact.h"
 #include "catalog/yb_type.h"
+#include "parser/parse_relation.h"
 #include "pg_yb_utils.h"
 #include "replication/walsender_private.h"
 #include "replication/yb_decode.h"
@@ -54,6 +55,7 @@ static void YbQlValueToDatum(const YbcPgDatumMessage *col, bool after_op,
 							 TupleDesc tupdesc, int attr_idx, Datum *datum,
 							 bool *is_null);
 static void YBHandleRelcacheRefresh(LogicalDecodingContext *ctx, XLogReaderState *record);
+static bool YbRecordHasColumnMissingInRelcache(const YbVirtualWalRecord *yb_record);
 static bool YbDmlHistoricalReadParams(const YbVirtualWalRecord *yb_record,
 									  uint64_t *read_time,
 									  uint64_t *in_txn_limit,
@@ -687,6 +689,26 @@ YBFindAttributeIndexInDescriptor(Relation relation, TupleDesc tupdesc,
 			return attr_idx;
 	}
 
+	/*
+	 * The tablets get a new schema before the DDL transaction commits, so a
+	 * row that commits in between can be ahead of the catalog as of its commit
+	 * time, which YBHandleRelcacheRefresh has loaded by now. Decode it the way
+	 * a scan at that time reads it: a scan requests columns by attribute
+	 * number, so it does not see a column added by the DDL, and it sees a
+	 * renamed column under the name the catalog has.
+	 */
+	if (col->column_attr_num > tupdesc->natts)
+		return -1;
+	if (col->column_attr_num > 0)
+	{
+		Form_pg_attribute attr = TupleDescAttr(tupdesc, col->column_attr_num - 1);
+
+		if (attr->attisdropped)
+			return -1;
+		if (!col->type_entity || col->type_entity->type_oid == attr->atttypid)
+			return col->column_attr_num - 1;
+	}
+
 	ereport(ERROR,
 			(errcode(ERRCODE_INTERNAL_ERROR),
 			 errmsg("could not find column with name %s in tuple"
@@ -804,6 +826,20 @@ YBHandleRelcacheRefresh(LogicalDecodingContext *ctx, XLogReaderState *record)
 								HASH_REMOVE, &found);
 					Assert(found);
 				}
+				else if (yb_read_time < record->yb_virtual_wal_record->commit_time_ht &&
+						 YbRecordHasColumnMissingInRelcache(record->yb_virtual_wal_record))
+				{
+					/*
+					 * The DDL record carries the time the tablets got the new
+					 * schema. A DML that commits between that and the commit
+					 * of the DDL transaction takes the refresh above, which
+					 * then reads the catalog from before the DDL. A column
+					 * the relcache does not have is the sign of that, so
+					 * refresh again at this record's commit time (#38595).
+					 */
+					YBCUpdateYbReadTimeAndInvalidateRelcache(record->yb_virtual_wal_record->commit_time_ht);
+					YBReorderBufferSchemaChange(ctx->reorder, table_oid);
+				}
 				break;
 			}
 
@@ -817,6 +853,28 @@ YBHandleRelcacheRefresh(LogicalDecodingContext *ctx, XLogReaderState *record)
 		case YB_PG_ROW_MESSAGE_ACTION_PUBLICATION_REFRESH:
 			return;
 	}
+}
+
+static bool
+YbRecordHasColumnMissingInRelcache(const YbVirtualWalRecord *yb_record)
+{
+	Relation	relation = RelationIdGetRelation(yb_record->table_oid);
+	bool		missing = false;
+
+	if (!RelationIsValid(relation))
+		return false;
+
+	for (int col_idx = 0; col_idx < yb_record->col_count && !missing; col_idx++)
+	{
+		const char *column_name = yb_record->cols[col_idx].column_name;
+
+		/* ybrowid is the hidden key of a table without a primary key. */
+		missing = column_name && strcmp(column_name, "ybrowid") != 0 &&
+			attnameAttNum(relation, column_name, false) == InvalidAttrNumber;
+	}
+
+	RelationClose(relation);
+	return missing;
 }
 
 static bool
