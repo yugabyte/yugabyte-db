@@ -4,13 +4,13 @@ package com.yugabyte.yw.common;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.Security;
 import java.time.Duration;
+import java.util.Optional;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -50,33 +50,36 @@ public class EntropySourceConfigTest {
 
   @Test
   public void testNonFipsUsesNonBlockingSource() {
-    EntropySourceConfig.configure(false, "Linux", OLD_KERNEL, () -> false);
+    EntropySourceConfig.configure(false);
     assertEquals(
         EntropySourceConfig.NON_BLOCKING_STRONG_ALGORITHMS,
         Security.getProperty(EntropySourceConfig.STRONG_ALGORITHMS));
   }
 
   @Test
-  public void testFipsKeepsJdkSource() {
-    EntropySourceConfig.configure(
-        true,
-        "Linux",
-        NEW_KERNEL,
-        () -> {
-          throw new AssertionError("probed /dev/random on a kernel where it does not block");
-        });
-    EntropySourceConfig.configure(true, "Linux", OLD_KERNEL, () -> true);
+  public void testCheckFipsEntropySource() throws Exception {
+    Path full = tmp.newFile("random").toPath();
+    Files.write(full, new byte[EntropySourceConfig.DEV_RANDOM_PROBE_BYTES]);
+    Path missing = tmp.getRoot().toPath().resolve("missing");
+
+    // Kernels from 5.6 are not probed.
     assertEquals(
-        savedStrongAlgorithms, Security.getProperty(EntropySourceConfig.STRONG_ALGORITHMS));
+        Optional.empty(), EntropySourceConfig.checkFipsEntropySource("Linux", NEW_KERNEL, missing));
+    // An entropy daemon keeps /dev/random returning data on older kernels.
+    assertEquals(
+        Optional.empty(), EntropySourceConfig.checkFipsEntropySource("Linux", OLD_KERNEL, full));
+
+    Optional<String> problem =
+        EntropySourceConfig.checkFipsEntropySource("Linux", OLD_KERNEL, missing);
+    assertTrue(problem.isPresent());
+    assertTrue(problem.get(), problem.get().contains("rngd"));
   }
 
   @Test
-  public void testFipsRejectsOldKernelWithoutEntropyDaemon() {
-    IllegalStateException e =
-        assertThrows(
-            IllegalStateException.class,
-            () -> EntropySourceConfig.configure(true, "Linux", OLD_KERNEL, () -> false));
-    assertTrue(e.getMessage(), e.getMessage().contains("rngd"));
+  public void testFipsKeepsJdkSource() {
+    EntropySourceConfig.configure(true);
+    assertEquals(
+        savedStrongAlgorithms, Security.getProperty(EntropySourceConfig.STRONG_ALGORITHMS));
   }
 
   @Test

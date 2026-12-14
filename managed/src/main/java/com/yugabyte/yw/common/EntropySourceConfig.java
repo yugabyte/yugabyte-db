@@ -8,9 +8,9 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.Security;
 import java.time.Duration;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import lombok.extern.slf4j.Slf4j;
@@ -42,33 +42,43 @@ public class EntropySourceConfig {
    * up.
    */
   public static void configure(boolean fipsEnabled) {
-    configure(
-        fipsEnabled,
-        System.getProperty("os.name"),
-        System.getProperty("os.version"),
-        () ->
-            devRandomKeepsUp(
-                Paths.get("/dev/random"), DEV_RANDOM_PROBE_BYTES, DEV_RANDOM_PROBE_TIMEOUT));
-  }
-
-  static void configure(
-      boolean fipsEnabled, String osName, String osVersion, BooleanSupplier devRandomKeepsUp) {
     if (!fipsEnabled) {
       Security.setProperty(STRONG_ALGORITHMS, NON_BLOCKING_STRONG_ALGORITHMS);
       log.info("Seeding SecureRandom from {}", NON_BLOCKING_STRONG_ALGORITHMS);
       return;
     }
-    if (devRandomMayBlock(osName, osVersion) && !devRandomKeepsUp.getAsBoolean()) {
-      throw new IllegalStateException(
-          "FIPS mode on Linux kernel "
-              + osVersion
-              + " needs an entropy daemon such as rngd (rng-tools) or haveged, or kernel 5.6 or"
-              + " later: /dev/random, which seeds the FIPS module, did not return "
-              + DEV_RANDOM_PROBE_BYTES
-              + " bytes within "
-              + DEV_RANDOM_PROBE_TIMEOUT.toSeconds()
-              + "s");
+    checkFipsEntropySource()
+        .ifPresent(
+            problem -> {
+              throw new IllegalStateException(problem);
+            });
+  }
+
+  /**
+   * Why /dev/random cannot seed the FIPS module on this host, if it cannot. YBAUpgradePrecheck runs
+   * it too, so an upgrade fails before the new version refuses to start.
+   */
+  public static Optional<String> checkFipsEntropySource() {
+    return checkFipsEntropySource(
+        System.getProperty("os.name"), System.getProperty("os.version"), Paths.get("/dev/random"));
+  }
+
+  static Optional<String> checkFipsEntropySource(String osName, String osVersion, Path devRandom) {
+    if (!devRandomMayBlock(osName, osVersion)
+        || devRandomKeepsUp(devRandom, DEV_RANDOM_PROBE_BYTES, DEV_RANDOM_PROBE_TIMEOUT)) {
+      return Optional.empty();
     }
+    return Optional.of(
+        "FIPS mode on Linux kernel "
+            + osVersion
+            + " needs an entropy daemon such as rngd (rng-tools) or haveged, or kernel 5.6 or"
+            + " later: "
+            + devRandom
+            + ", which seeds the FIPS module, did not return "
+            + DEV_RANDOM_PROBE_BYTES
+            + " bytes within "
+            + DEV_RANDOM_PROBE_TIMEOUT.toSeconds()
+            + "s");
   }
 
   /** True for Linux kernels before 5.6, whose /dev/random blocks while the entropy pool is low. */
