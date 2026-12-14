@@ -50,8 +50,8 @@ MiniClusters started with the flags below (pgoutput mode):
 A new .pl file in either t/ directory is picked up without a Java change.
 TestPgSubscriptionTapYbOutput runs 203 in yboutput mode.  Perl needs IPC::Run
 (PERL5LIB is passed through; YB_TAP_PERL picks the interpreter).  The class
-skips the tests that need a local initdb and a list of known failures, each
-with its reason; YB_TAP_RUN_KNOWN_FAILURES=1 runs the latter.
+skips a list of known failures, each with its reason; YB_TAP_RUN_KNOWN_FAILURES=1
+runs them.
 
 Subscriber flags
 ----------------
@@ -116,16 +116,19 @@ Known gaps with a YugabyteDB publisher
 
 Some upstream tests cannot pass and are not adapted, because the publisher-side
 feature does not exist on YugabyteDB rather than because replication is wrong:
-PREPARE TRANSACTION (021, 023, 029), CREATE/ALTER PUBLICATION ... SCHEMA (025,
-028), ALTER TABLE ... REPLICA IDENTITY USING INDEX (031, #1124), a PRIMARY KEY
-over some column types (002, 014), and non-UTF8 database encodings (005).
+PREPARE TRANSACTION (021, 022, 023, 029), CREATE/ALTER PUBLICATION ... SCHEMA
+(025, 028), ALTER TABLE ... REPLICA IDENTITY USING INDEX (031, #1124), a PRIMARY
+KEY over some column types (002, 014), non-UTF8 database encodings (005), and
+physical standbys (038).
 
-022_twophase_cascade and 100_bugs build extra local PostgreSQL nodes with
-initdb, which YugabyteDB's initdb cannot do standalone, so they need a real
-community PostgreSQL binary on PATH and do not run here.  They do not merely
-fail, they BAIL_OUT, and prove abandons everything queued behind a bailout, so
-run_subscription_tap.sh leaves them out of a no-argument run; name one
-explicitly to run it anyway.
+030_origin and 100_bugs build their own topologies, out of nodes that both
+publish and subscribe.  SubscriptionCommon.pm gives each node its own database
+on one of the two clusters (%NODES), so both clusters need the publisher's and
+the subscriber's flags.  Their nodes alternate between the clusters, so A <-> B
+in 030 is a two-way replication between two YugabyteDB clusters, while 100's
+'twoways' is one cluster subscribing to itself.  stop, start and restart do
+nothing, so the parts of either test that depend on a restart taking effect
+cannot pass.
 
 Measured coverage, YugabyteDB publisher and subscriber
 ------------------------------------------------------
