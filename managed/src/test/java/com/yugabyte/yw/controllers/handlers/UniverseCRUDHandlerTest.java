@@ -1035,6 +1035,27 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
             () -> UniverseCRUDHandler.validateK8sStorageClassChange(next, curr));
     assertEquals(BAD_REQUEST, e.getHttpStatus());
     assertTrue(e.getMessage(), e.getMessage().contains("az-1"));
+    assertTrue(e.getMessage(), e.getMessage().contains("per-AZ overrides"));
+  }
+
+  // The remedy the error names: change the per-AZ storage class in the same edit.
+  @Test
+  public void validateK8sStorageClassChangeAllowsWhenZoneOverridesAlsoChange() {
+    Provider k8sProvider = ModelFactory.kubernetesProvider(customer);
+    Region region = Region.create(k8sProvider, "region-1", "Region 1", "default-image");
+    AvailabilityZone az1 = createK8sAZ(region, "az-1", "yb-standard");
+    AvailabilityZone az2 = createK8sAZ(region, "az-2", "yb-standard");
+
+    Cluster curr = buildK8sClusterWithVolumeOverrides(k8sProvider, "yb-standard", az1, az2);
+    Cluster next = buildK8sClusterWithVolumeOverrides(k8sProvider, "premium-rwo", az1, az2);
+    for (AZOverrides azOverride :
+        next.userIntent.getUserIntentOverrides().getAzOverrides().values()) {
+      for (PerProcessDetails perProcess : azOverride.getPerProcess().values()) {
+        perProcess.getDeviceInfo().storageClass = "premium-rwo";
+      }
+    }
+
+    UniverseCRUDHandler.validateK8sStorageClassChange(next, curr);
   }
 
   @Test

@@ -516,6 +516,19 @@ public class UniverseManagementHandler extends ApiControllerUtils {
         applyK8sPlacementFinalization(
             savedK8sStsIndices, v1Params, v1Params.getReadOnlyClusters().get(0));
       }
+      if (!v1Params.isKubernetesOperatorControlled) {
+        UniverseCRUDHandler.validateK8sStorageClassChange(
+            primaryCluster, storedUniverse.getUniverseDetails().getPrimaryCluster());
+        if (isRREdited && !v1Params.getReadOnlyClusters().isEmpty()) {
+          Cluster readOnlyCluster = v1Params.getReadOnlyClusters().get(0);
+          Cluster storedReadOnlyCluster =
+              storedUniverse.getUniverseDetails().getClusterByUuid(readOnlyCluster.uuid);
+          if (storedReadOnlyCluster != null) {
+            UniverseCRUDHandler.validateK8sStorageClassChange(
+                readOnlyCluster, storedReadOnlyCluster);
+          }
+        }
+      }
     } else {
       universeCRUDHandler.mergeNodeExporterInfo(dbUniverse, v1Params);
     }
