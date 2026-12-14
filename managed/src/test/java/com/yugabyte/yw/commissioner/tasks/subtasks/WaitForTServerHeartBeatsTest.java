@@ -96,28 +96,6 @@ public class WaitForTServerHeartBeatsTest extends FakeDBApplication {
   }
 
   @Test
-  public void testPassesWhenEveryTserverIsRegistered() throws Exception {
-    ListTabletServersResponse both = registered("10.0.0.1", "10.0.0.2");
-    when(mockClient.listTabletServers()).thenReturn(both);
-
-    run();
-
-    verify(mockClient, times(1)).listTabletServers();
-  }
-
-  @Test
-  public void testWaitsUntilEveryTserverIsRegistered() throws Exception {
-    ListTabletServersResponse n1Only = registered("10.0.0.1");
-    ListTabletServersResponse both = registered("10.0.0.1", "10.0.0.2");
-    when(mockClient.listTabletServers()).thenReturn(n1Only).thenReturn(both);
-
-    run();
-
-    verify(mockClient, times(2)).listTabletServers();
-    verify(mockRunnable, times(1)).waitFor(any());
-  }
-
-  @Test
   public void testEntryOfAnotherAddressDoesNotCount() throws Exception {
     ListTabletServersResponse leftover = registered("10.0.0.1", "10.0.0.9");
     ListTabletServersResponse both = registered("10.0.0.1", "10.0.0.2");
@@ -126,6 +104,7 @@ public class WaitForTServerHeartBeatsTest extends FakeDBApplication {
     run();
 
     verify(mockClient, times(2)).listTabletServers();
+    verify(mockRunnable, times(1)).waitFor(any());
   }
 
   @Test

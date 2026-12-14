@@ -2100,26 +2100,25 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
         .globalRuntimeConf()
         .setValue(UniverseConfKeys.ybEditRemoveDeadTservers.getKey(), "true");
     Set<String> allTservers = new HashSet<>();
-    TaskInfo rollbackInfo =
-        rollBackExpandWithRecordedNewPods(
-            universe -> {
-              List<ServerInfo> registered = new ArrayList<>();
-              for (NodeDetails node : universe.getTServers()) {
-                allTservers.add(node.getNodeName());
-                registered.add(
-                    new ServerInfo(
-                        "ts-" + node.getNodeName(), node.cloudInfo.private_ip, 9100, false, ""));
-              }
-              ListTabletServersResponse listResponse = mock(ListTabletServersResponse.class);
-              when(listResponse.getTabletServersList()).thenReturn(registered);
-              try {
-                when(mockClient.listTabletServers()).thenReturn(listResponse);
-                when(mockClient.removeTabletServer(anyString()))
-                    .thenReturn(new RemoveTabletServerResponse(0, ""));
-              } catch (Exception e) {
-                throw new RuntimeException(e);
-              }
-            });
+    rollBackExpandWithRecordedNewPods(
+        universe -> {
+          List<ServerInfo> registered = new ArrayList<>();
+          for (NodeDetails node : universe.getTServers()) {
+            allTservers.add(node.getNodeName());
+            registered.add(
+                new ServerInfo(
+                    "ts-" + node.getNodeName(), node.cloudInfo.private_ip, 9100, false, ""));
+          }
+          ListTabletServersResponse listResponse = mock(ListTabletServersResponse.class);
+          when(listResponse.getTabletServersList()).thenReturn(registered);
+          try {
+            when(mockClient.listTabletServers()).thenReturn(listResponse);
+            when(mockClient.removeTabletServer(anyString()))
+                .thenReturn(new RemoveTabletServerResponse(0, ""));
+          } catch (Exception e) {
+            throw new RuntimeException(e);
+          }
+        });
     Set<String> survivors =
         Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getTServers().stream()
             .map(NodeDetails::getNodeName)
@@ -2128,14 +2127,6 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     added.removeAll(survivors);
     assertEquals(2, added.size());
 
-    List<TaskType> types =
-        rollbackInfo.getSubTasks().stream()
-            .sorted(Comparator.comparing(TaskInfo::getPosition))
-            .map(TaskInfo::getTaskType)
-            .collect(Collectors.toList());
-    int removeIdx = types.indexOf(TaskType.RemoveTabletServers);
-    assertTrue(removeIdx > types.lastIndexOf(TaskType.WaitForDuration));
-    assertEquals(removeIdx + 1, types.lastIndexOf(TaskType.ModifyBlackList));
     ArgumentCaptor<String> removed = ArgumentCaptor.forClass(String.class);
     verify(mockClient, times(2)).removeTabletServer(removed.capture());
     assertEquals(

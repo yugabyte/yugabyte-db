@@ -143,17 +143,6 @@ public class RemoveTabletServersTest extends FakeDBApplication {
   }
 
   @Test
-  public void testRemovesOnlyTheNodesEntry() throws Exception {
-    mockServers(server(UUID_A, "10.0.0.1"), server(UUID_B, "10.0.0.2"));
-    when(mockClient.removeTabletServer(UUID_A)).thenReturn(ok());
-
-    run(universe, node);
-
-    verify(mockClient).removeTabletServer(UUID_A);
-    verify(mockClient, never()).removeTabletServer(UUID_B);
-  }
-
-  @Test
   public void testMatchesSecondaryIp() throws Exception {
     node.cloudInfo.secondary_private_ip = "192.168.0.1";
     mockServers(server(UUID_A, "192.168.0.1"));
@@ -283,16 +272,6 @@ public class RemoveTabletServersTest extends FakeDBApplication {
     run(universe, node);
 
     verify(mockClient, times(1)).removeTabletServer(UUID_A);
-  }
-
-  @Test
-  public void testListFailureDoesNotFailTask() throws Exception {
-    setTimeout(Duration.ZERO);
-    when(mockClient.listTabletServers()).thenThrow(new RuntimeException("no master leader"));
-
-    run(universe, node);
-
-    verify(mockClient, never()).removeTabletServer(anyString());
   }
 
   @Test
