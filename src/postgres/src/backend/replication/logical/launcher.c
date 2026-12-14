@@ -49,6 +49,7 @@
 
 /* YB includes */
 #include "pg_yb_utils.h"
+#include "port/atomics.h"
 #include "utils/hsearch.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 
@@ -70,6 +71,9 @@ typedef struct LogicalRepCtxStruct
 	/* Hash table holding last start times of subscriptions' apply workers. */
 	dsa_handle	last_start_dsa;
 	dshash_table_handle last_start_dsh;
+
+	/* YB: set to make the launcher forget its probe times (see yb_probe_times) */
+	pg_atomic_uint32 yb_forget_probe_times;
 
 	/* Background workers. */
 	LogicalRepWorker workers[FLEXIBLE_ARRAY_MEMBER];
@@ -131,9 +135,15 @@ static void YbPruneProbeTimes(void);
 
 /*
  * YB: when this launcher next probes each subscription it last found owned by
- * another node.  The launcher also wakes for subscription DDL, worker exits
- * and launch retries; probing on each of those cycles would tie the probe
- * rate to them instead of yb_subscription_takeover_probe_interval_ms.
+ * another node.  The launcher also wakes for worker exits and launch retries;
+ * probing on each of those cycles would tie the probe rate to them instead of
+ * yb_subscription_takeover_probe_interval_ms.
+ *
+ * Subscription DDL that wakes the launcher (ApplyLauncherWakeupAtCommit) also
+ * makes it forget these times.  The owner may have stopped since the last
+ * probe, and the launcher never ran while the subscription was disabled, so a
+ * remembered time would hold back an ENABLE on this node for up to the probe
+ * interval although the lock is free.
  */
 typedef struct YbProbeTime
 {
@@ -1080,6 +1090,9 @@ ApplyLauncherShmemInit(void *arg)
 	LogicalRepCtx->last_start_dsa = DSA_HANDLE_INVALID;
 	LogicalRepCtx->last_start_dsh = DSHASH_HANDLE_INVALID;
 
+	/* YB fields */
+	pg_atomic_init_u32(&LogicalRepCtx->yb_forget_probe_times, 0);
+
 	/* Initialize memory and spin locks for each worker slot. */
 	for (slot = 0; slot < max_logical_replication_workers; slot++)
 	{
@@ -1216,6 +1229,13 @@ ApplyLauncherWakeupAtCommit(void)
 {
 	if (!on_commit_launcher_wakeup)
 		on_commit_launcher_wakeup = true;
+
+	/*
+	 * YB: set before commit; if the transaction aborts, the launcher only
+	 * probes once more than it needed to.
+	 */
+	if (IsYugaByteEnabled())
+		pg_atomic_write_u32(&LogicalRepCtx->yb_forget_probe_times, 1);
 }
 
 /*
@@ -1296,10 +1316,20 @@ ApplyLauncherMain(Datum main_arg)
 
 		/*
 		 * YB: Reset the catalog read time so the scan of pg_subscription
-		 * reads fresh data from DocDB.
+		 * reads fresh data from DocDB.  Forget the probe times before the
+		 * scan, so that the scan sees the DDL that asked for it.
 		 */
 		if (IsYugaByteEnabled())
+		{
+			if (pg_atomic_exchange_u32(&LogicalRepCtx->yb_forget_probe_times,
+									   0) &&
+				yb_probe_times != NULL)
+			{
+				hash_destroy(yb_probe_times);
+				yb_probe_times = NULL;
+			}
 			YbInvalidateCatalogSnapshot();
+		}
 
 		/*
 		 * Start any missing workers for enabled subscriptions.
@@ -1867,6 +1897,11 @@ pg_stat_get_subscription(PG_FUNCTION_ARGS)
 /*
  * YB: Probe (acquire no-wait + release) whether another node's apply worker
  * holds the subscription's advisory lock; true also if the probe itself fails.
+ *
+ * Another launcher's probe holding the lock at that moment also reads as
+ * true.  That launcher then starts a worker, or retries every
+ * wal_retrieve_retry_interval if it cannot, so this node waits a probe
+ * interval only while that node keeps failing to start one.
  */
 static bool
 YbSubscriptionOwnedElsewhere(Subscription *sub)

@@ -24,6 +24,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Collections;
+import java.util.Map;
 
 import org.junit.After;
 import org.junit.Before;
@@ -248,6 +249,23 @@ public class TestPgSubscriptionLifecycleMultiNode
          Statement stmt = conn.createStatement()) {
       stmt.execute("ALTER SUBSCRIPTION " + SUB_NAME + " ENABLE");
     }
+  }
+
+  /**
+   * Restarts the cluster with extra ysql_pg_conf_csv settings, then recreates
+   * what setUpPublisherAndSubscriber made.  The next test gets a new cluster
+   * with the class defaults.
+   */
+  private void restartWithPgConf(String... settings) throws Exception {
+    pubConn.close();
+    subConn.close();
+    Map<String, String> tserverFlags = getTServerFlags();
+    for (String setting : settings) {
+      appendToYsqlPgConf(tserverFlags, setting);
+    }
+    markClusterNeedsRecreation();
+    restartClusterWithFlags(Collections.<String, String>emptyMap(), tserverFlags);
+    setUpPublisherAndSubscriber();
   }
 
   private void createPublishedTable(String table) throws Exception {
@@ -510,6 +528,46 @@ public class TestPgSubscriptionLifecycleMultiNode
       assertTrue(rs.next());
       assertEquals("subscription row must be gone", 0, rs.getInt(1));
     }
+  }
+
+  /**
+   * A launcher that found the subscription owned elsewhere must probe again
+   * when the subscription is re-enabled on its node.  The owner's worker
+   * exited on DISABLE and freed the lock, but the launcher never ran while
+   * the subscription was disabled, so it still remembers the old probe.  The
+   * probe interval here is longer than the test, and the old owner's launcher
+   * naps 180s after its worker exits, so only that re-probe starts a worker in
+   * time.
+   */
+  @Test
+  public void testReenableAfterDisableStartsWorker() throws Exception {
+    restartWithPgConf("yb_subscription_takeover_probe_interval_ms=3600000");
+    createSingleTableSubscription(false /* copyData */);
+    TestUtils.waitFor(() -> nodesStreamingForSubscription() == 1,
+                      CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+    int ownerNode = findApplyWorkerNode();
+    int enableNode = otherNode(ownerNode);
+
+    // enableNode's launcher probes and remembers the subscription as owned.
+    wakeLauncherOnNode(enableNode);
+    Thread.sleep(LOCK_LOSER_SETTLE_MS);
+    assertEquals(1, nodesRunningApplyWorker());
+
+    // DISABLE on the owner's node, so its worker exits on the local sinval.
+    try (Connection conn = nodeConn(ownerNode, SUB_DB);
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("ALTER SUBSCRIPTION " + SUB_NAME + " DISABLE");
+    }
+    TestUtils.waitFor(() -> nodesRunningApplyWorker() == 0,
+                      CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+
+    LOG.info("Re-enabling the subscription on node {}", enableNode);
+    try (Connection conn = nodeConn(enableNode, SUB_DB);
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("ALTER SUBSCRIPTION " + SUB_NAME + " ENABLE");
+    }
+    TestUtils.waitFor(() -> nodesStreamingForSubscription() == 1,
+                      CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
   }
 
   /** Whether pg_subscription reports SUB_NAME enabled, read via a node. */
