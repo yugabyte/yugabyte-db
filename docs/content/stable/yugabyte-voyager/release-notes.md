@@ -29,6 +29,16 @@ Oracle and MySQL [offline migration](../migrate/migrate-steps/) was deprecated o
 
 Contact {{% support-general %}} to discuss alternative tools and migration approaches.
 
+## v2026.12.2 - December 15, 2026
+
+### Enhancements
+
+- Added support for pgvector on YugabyteDB v2026.1.1.0 and later. [assess-migration](../reference/assess-migration/) and [analyze-schema](../reference/schema-migration/analyze-schema/) no longer flag pgvector as an unsupported extension when the target is one of these versions.
+- assess-migration and analyze-schema now flag pgvector indexes that YugabyteDB v2026.1.1.0 and later don't support, including the following:
+  - `ivfflat` indexes.
+  - `hnsw` indexes that use an unsupported operator class or have `m` or `ef_construction` values outside the supported range. For supported values, see [HNSW index options](../../additional-features/pg-extensions/extension-pgvector/#hnsw-index-options).
+  - Partial vector indexes (indexes with a `WHERE` clause).
+
 ## v2026.12.1 - December 1, 2026
 
 ### Enhancements
