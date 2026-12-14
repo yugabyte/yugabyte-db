@@ -312,6 +312,10 @@ If you have [tablet limits](../../../../architecture/docdb-sharding/tablet-split
 
 - Cloning as of a time close to the limit of the history retention period may fail. For example, if you have a history retention period of 10 minutes and you create a clone as of 9 minutes ago, the clone operation may fail. Use a slightly larger history retention period than you think you need.
 - Cloning to a point in time during which a DDL was running may fail. See issue {{<issue 28814>}}.
-- Roles are not cloned. Object ownership and privileges in the clone are reapplied by role name as they were at the clone time. If a role was renamed or dropped after that time, its ownership and privileges are skipped in the clone. If a role name was reassigned to a different role (for example, two roles swapped names), that role receives the ownership and privileges. Verify ownership and grants on the clone if roles changed after the clone time.
+- Roles are not cloned as they are not per-database objects. Ownership and privileges of per-database objects like tables in the clone are applied best-effort by role name as they were at the clone time. Best-effort application means the following -
+1. If a role was renamed or dropped after that time, its ownership and privileges are skipped in the clone. 
+2. If a role name was reassigned to a different role (for example, two roles swapped names), that role receives the ownership and privileges. 
+
+You should verify ownership and grants on the clone if roles changed after the clone time.
 - Cloning is not supported for databases with [vector indexes](../../../../additional-features/pg-extensions/extension-pgvector/#vector-indexing).
 - Databases with many objects in multi-region deployments may take longer to clone. If the operation takes longer than 10 minutes, increase the `ysql_clone_pg_schema_rpc_timeout_ms` YB-TServer runtime flag.
