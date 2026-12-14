@@ -220,6 +220,15 @@ static bool yb_need_cache_refresh = false;
  */
 static bool yb_is_multi_statement_query = false;
 
+/*
+ * YB: template1's shared catalog version at which, and the time when, this auth
+ * passthrough control backend started its auth catalog table prefetcher.  The
+ * version is YB_CATCACHE_VERSION_UNINITIALIZED when the prefetcher is stopped.
+ * Only consulted while prefetching is started.
+ */
+static uint64_t yb_auth_cat_table_prefetch_shared_version = YB_CATCACHE_VERSION_UNINITIALIZED;
+static TimestampTz yb_auth_cat_table_prefetch_time = 0;
+
 static long YbNumCatalogCacheRefreshes = 0;
 static long YbNumCatalogCacheDeltaRefreshes = 0;
 
@@ -4690,6 +4699,44 @@ process_postgres_switches(int argc, char *argv[], GucContext ctx,
 									 errmsg("-c %s requires a value",
 											optarg)));
 					}
+
+					/*
+					 * YB: In connection manager auth, "options" always comes
+					 * from the logical client, so it must not set a parameter
+					 * reserved for the connection manager.  In auth
+					 * passthrough this runs on the shared control backend, so
+					 * fail only the logical connection, as a failed auth
+					 * does, and skip the parameter.
+					 * YbAuthPassthroughSetupGUCAndReport() then skips the
+					 * rest of the setup.
+					 */
+					if (YbIsPerformingConnMgrAuth() &&
+						YbIsConnMgrReservedStartupParameter(name))
+					{
+						bool		yb_auth_passthrough =
+							YbIsAuthPassthroughInProgress(MyProcPort);
+
+						/* In auth passthrough, report only the first one. */
+						if (!yb_auth_passthrough ||
+							!MyProcPort->yb_has_auth_passthrough_finished)
+						{
+							if (yb_auth_passthrough)
+							{
+								YbSendFatalForLogicalConnectionPacket();
+								MyProcPort->yb_has_auth_passthrough_finished = true;
+							}
+							ereport(YbAuthFailedErrorLevel(yb_auth_passthrough),
+									(errcode(ERRCODE_PROTOCOL_VIOLATION),
+									 errmsg("startup parameter \"%s\" is "
+											"reserved for the connection "
+											"manager", name)));
+						}
+						free(name);
+						if (value)
+							free(value);
+						break;
+					}
+
 					SetConfigOption(name, value, ctx, gucsource);
 					free(name);
 					if (value)
@@ -4749,12 +4796,17 @@ process_postgres_switches(int argc, char *argv[], GucContext ctx,
  * up needing to do another cache refresh later.
  * See the comment for yb_catalog_cache_version in 'pg_yb_utils.h' for
  * more details.
+ *
+ * Must be called with prefetching stopped: otherwise the catalog reads issued
+ * here are answered from prefetched rows that can predate the version
+ * recorded.  See YBStopAuthPrefetcher().
  */
 static void
 YBRefreshCache()
 {
 	YbNumCatalogCacheRefreshes++;
 	Assert(OidIsValid(MyDatabaseId));
+	Assert(!YBCIsSysTablePrefetchingStarted());
 
 	/*
 	 * Check that we are not already inside a transaction or we might end up
@@ -4956,6 +5008,34 @@ YBRefreshCacheWrapper(uint64_t catalog_master_version, bool is_retry)
 	(void) YBRefreshCacheWrapperImpl(catalog_master_version, is_retry, true);
 }
 
+/*
+ * An auth passthrough control backend keeps its auth prefetcher started across
+ * authentications, which makes it the only backend that can reach a catalog
+ * cache refresh with prefetching started.  Every refresh path that can run
+ * there must call this first.
+ */
+static void
+YBStopAuthPrefetcher(void)
+{
+	if (!YBCIsSysTablePrefetchingStarted())
+		return;
+
+	Assert(YbIsAuthPassthroughControlBackend());
+	YBCStopSysTablePrefetching();
+	yb_auth_cat_table_prefetch_shared_version = YB_CATCACHE_VERSION_UNINITIALIZED;
+}
+
+/*
+ * For refreshes reachable while an auth passthrough control backend still has
+ * its auth prefetcher started.
+ */
+static void
+YBStopAuthPrefetcherAndRefreshCache(uint64_t catalog_master_version, bool is_retry)
+{
+	YBStopAuthPrefetcher();
+	YBRefreshCacheWrapper(catalog_master_version, is_retry);
+}
+
 static bool
 YBTableSchemaVersionMismatchError(ErrorData *edata, char **table_id)
 {
@@ -5113,7 +5193,12 @@ YBPrepareCacheRefreshIfNeeded(ErrorData *edata,
 
 		/* Refresh cache now so that the retry uses latest version. */
 		if (need_global_cache_refresh)
-			YBRefreshCacheWrapper(catalog_master_version, true /* is_retry */ );
+		{
+			YBStopAuthPrefetcherAndRefreshCache(catalog_master_version,
+												true /* is_retry */ );
+			/* The refresh may have moved past the catalog read time. */
+			YbInvalidateCatalogSnapshot();
+		}
 
 		*need_retry = true;
 	}
@@ -5305,13 +5390,16 @@ YBCheckSharedCatalogCacheVersion()
 						__func__, shared_catalog_version)));
 	}
 	if (need_global_cache_refresh)
-		YBRefreshCacheWrapper(YB_CATCACHE_VERSION_UNINITIALIZED,
-							  false /* is_retry */ );
+		YBStopAuthPrefetcherAndRefreshCache(YB_CATCACHE_VERSION_UNINITIALIZED,
+											false /* is_retry */ );
 	else
 	{
 		yb_pgstat_set_catalog_version(local_catalog_version);
 		if (yb_test_preload_catalog_tables)
+		{
+			YBStopAuthPrefetcher();
 			YBRefreshCache();
+		}
 	}
 }
 
@@ -6208,6 +6296,8 @@ yb_exec_query_wrapper_one_attempt(MemoryContext exec_context,
 								  int attempt,
 								  bool *retry)
 {
+	int			pending_notifies_mark = YbPendingNotifiesMark();
+
 	elog(DEBUG2, "yb_exec_query_wrapper attempt %d for %s", attempt, retry_data->query_string);
 	YBSaveOutputBufferPosition(!yb_is_begin_transaction(retry_data->command_tag));
 	PG_TRY();
@@ -6226,6 +6316,7 @@ yb_exec_query_wrapper_one_attempt(MemoryContext exec_context,
 			YbClearParallelContexts();
 		YBResetOperationTracking();
 		yb_attempt_to_retry_on_error(attempt, retry_data, exec_context);
+		YbRollbackPendingNotifiesTo(pending_notifies_mark);
 	}
 	PG_END_TRY();
 }
@@ -6878,8 +6969,8 @@ PostgresMain(const char *dbname, const char *username)
 				long		stats_timeout;
 
 				if (yb_need_cache_refresh)
-					YBRefreshCacheWrapper(YB_CATCACHE_VERSION_UNINITIALIZED,
-										  true /* is_retry */ );
+					YBStopAuthPrefetcherAndRefreshCache(YB_CATCACHE_VERSION_UNINITIALIZED,
+														true /* is_retry */ );
 
 				/*
 				 * Process incoming notifies (including self-notifies), if
@@ -7775,8 +7866,63 @@ PostgresMain(const char *dbname, const char *username)
 					MyProcPort->yb_is_auth_passthrough_req = true;
 					MyProcPort->yb_has_auth_passthrough_finished = false;
 
-					if (!YBCIsSysTablePrefetchingStarted() &&
-						YbUseTserverResponseCacheForAuth(YbGetSharedCatalogVersion()))
+					uint64_t	shared_catalog_version;
+
+					HandleYBStatus(YBCGetSharedCatalogVersion(&shared_catalog_version));
+
+					/*
+					 * With yb_read_time set, YbRunWithPrefetcher would bypass
+					 * the response cache and read each table at yb_read_time,
+					 * so skip the prefetch and use the standard catalog
+					 * lookups, as when the response cache is not used for
+					 * auth.
+					 */
+					bool		use_response_cache =
+						yb_read_time == 0 &&
+						YbUseTserverResponseCacheForAuth(shared_catalog_version);
+
+					int			prefetch_lifetime_ms =
+						*YBCGetGFlags()->pg_cache_response_trust_auth_lifetime_limit_ms;
+					bool		prefetch_expired =
+						TimestampDifferenceExceeds(yb_auth_cat_table_prefetch_time,
+												   GetCurrentTimestamp(),
+												   prefetch_lifetime_ms);
+
+					/*
+					 * A previous auth on this control backend may have left
+					 * its prefetcher started.  Reuse its entries only while
+					 * template1's shared catalog version, which keys the
+					 * response cache entry they came from (see
+					 * YbRunWithPrefetcher), is unchanged, and for at most
+					 * pg_cache_response_trust_auth_lifetime_limit_ms, the
+					 * tserver's lifetime for that entry.  The top-of-loop
+					 * version check usually stops the prefetcher first, but
+					 * can miss a bump after a full refresh takes master's
+					 * version ahead of shared memory.  ALTER DATABASE (other
+					 * than RENAME and OWNER TO), and any shared catalog DDL
+					 * with ysql_disable_global_impact_ddl_statements, change
+					 * prefetched rows without bumping template1's version, so
+					 * such a change can take up to about twice the limit to be
+					 * seen: the entry may already be nearly the limit old when
+					 * prefetched, and is then reused for up to the limit.
+					 * Rows already in this backend's catalog caches stay until
+					 * its next cache refresh either way.
+					 *
+					 * YbRunWithPrefetcher reads the version again, so the
+					 * entries may be pinned to a newer version than the one
+					 * recorded below; the next auth then just prefetches
+					 * again.
+					 */
+					bool		reuse_prefetched_auth_catalog_tables =
+						use_response_cache &&
+						YBCIsSysTablePrefetchingStarted() &&
+						yb_auth_cat_table_prefetch_shared_version == shared_catalog_version &&
+						!prefetch_expired;
+
+					if (!reuse_prefetched_auth_catalog_tables)
+						YBStopAuthPrefetcher();
+
+					if (!YBCIsSysTablePrefetchingStarted() && use_response_cache)
 					{
 						/*
 						 * Use catalog table entries from the Tserver's response
@@ -7790,10 +7936,23 @@ PostgresMain(const char *dbname, const char *username)
 						 * from the Tserver's response cache when prefetching is
 						 * started.
 						 */
+						elog(LOG,
+							 "YB auth passthrough: prefetching catalogs at "
+							 "shared catalog version %" PRIu64,
+							 shared_catalog_version);
+						TimestampTz prefetch_time = GetCurrentTimestamp();
+
 						start_xact_command();
 						YbPrefetchRequiredData(false);
 						finish_xact_command();
+						yb_auth_cat_table_prefetch_shared_version = shared_catalog_version;
+						yb_auth_cat_table_prefetch_time = prefetch_time;
 					}
+					else if (reuse_prefetched_auth_catalog_tables)
+						elog(DEBUG1,
+							 "YB auth passthrough: reusing prefetched auth catalog "
+							 "tables at shared catalog version %" PRIu64,
+							 shared_catalog_version);
 
 					/* Store a copy of the old context */
 					char	   *db_name = MyProcPort->database_name;
@@ -7804,6 +7963,12 @@ PostgresMain(const char *dbname, const char *username)
 					int			conn_salen = MyProcPort->raddr.salen;
 					List	   *guc_options = MyProcPort->guc_options;
 					char	   *cmdline_options = MyProcPort->cmdline_options;
+					char	   *app_name = MyProcPort->application_name;
+					char	   *hostname = MyProcPort->remote_hostname;
+					int			hostname_resolv =
+						MyProcPort->remote_hostname_resolv;
+					int			hostname_errcode =
+						MyProcPort->remote_hostname_errcode;
 
 					/*
 					 * Clear guc_options sent in startup packet for
@@ -7818,6 +7983,20 @@ PostgresMain(const char *dbname, const char *username)
 					 */
 					MyProcPort->authn_id = NULL;
 
+					/*
+					 * The startup packet sets application_name only if the
+					 * client sent one, and check_hostname() caches the
+					 * client's reverse-resolved name and its verdict.  Both
+					 * names are allocated in the transaction context below.
+					 * Clear them so that each client is logged with its own
+					 * application_name and its hostname-based pg_hba rules
+					 * are evaluated against its own address, not a previous
+					 * client's freed values.
+					 */
+					MyProcPort->application_name = NULL;
+					MyProcPort->remote_hostname = NULL;
+					MyProcPort->remote_hostname_resolv = 0;
+					MyProcPort->remote_hostname_errcode = 0;
 					/*
 					 * HARD Code connection type between client and
 					 * ysql_conn_mgr to AF_INET (only supported) for
@@ -7861,7 +8040,13 @@ PostgresMain(const char *dbname, const char *username)
 						enable_timeout_after(STATEMENT_TIMEOUT,
 											 AuthenticationTimeout * 1000);
 
-						ClientAuthentication(MyProcPort);
+						/*
+						 * YB: The startup packet may already have failed this
+						 * logical connection (a reserved top-level parameter
+						 * or a missing end marker).
+						 */
+						if (!MyProcPort->yb_has_auth_passthrough_finished)
+							ClientAuthentication(MyProcPort);
 
 						/*
 						 * Done with authentication.  Disable the timeout, and
@@ -7907,20 +8092,14 @@ PostgresMain(const char *dbname, const char *username)
 					MyProcPort->raddr.salen = conn_salen;
 					MyProcPort->guc_options = guc_options;
 					MyProcPort->cmdline_options = cmdline_options;
+					MyProcPort->application_name = app_name;
+					MyProcPort->remote_hostname = hostname;
+					MyProcPort->remote_hostname_resolv = hostname_resolv;
+					MyProcPort->remote_hostname_errcode = hostname_errcode;
 					inet_pton(AF_INET, MyProcPort->remote_host,
 							  &(ip_address_1->sin_addr));
 
 					MyProcPort->authn_id = authn_id;
-
-
-					/*
-					 * Stop prefetching to allow invalidation messages to be processed.
-					 * Refer to `YBRefreshCacheUsingInvalMsgs` for more details.
-					 * If this is skipped, the local cache is never invalidated,
-					 * and the subsequent queries will use the stale cache.
-					 */
-					if (YBCIsSysTablePrefetchingStarted())
-						YBCStopSysTablePrefetching();
 
 					send_ready_for_query = true;
 				}

@@ -102,10 +102,11 @@ DEFINE_NON_RUNTIME_uint64(ysql_catalog_prefetch_size_limit, 5 * 1024 * 1024,
 // Backs the yb_enable_stale_catalog_prefetch GUC: pg_wrapper writes this into postgresql.conf
 // under the name without the ysql_ prefix, and a runtime change reloads it.
 DEFINE_RUNTIME_PG_FLAG(bool, yb_enable_stale_catalog_prefetch, true,
-    "Whether a connection starting while the master leader reports that it is shedding catalog "
-    "prefetches may read the catalog at a version this node already has cached, instead of "
-    "fetching the whole catalog from the leader. Also decides the admission priority of the read "
-    "a backend makes ahead of authentication: on, that read is admitted ahead of prefetches "
+    "Whether a connection starting may read the catalog at a version this node already has "
+    "cached, instead of fetching the whole catalog from the leader. It does so while the master "
+    "leader reports that it is shedding catalog prefetches, and when another connection is "
+    "already filling the catalog for its database. Also decides the admission priority of the "
+    "read a backend makes ahead of authentication: on, that read is admitted ahead of prefetches "
     "waiting to begin; off, it takes the ordinary priority.");
 
 DEFINE_RUNTIME_bool(ysql_preload_pg_authid_for_auth, true,
@@ -208,6 +209,7 @@ DECLARE_bool(TEST_ysql_log_perdb_allocated_new_objectid);
 DECLARE_bool(use_fast_backward_scan);
 DECLARE_uint32(ysql_max_invalidation_message_queue_size);
 DECLARE_uint32(max_replication_slots);
+DECLARE_uint32(pg_cache_response_trust_auth_lifetime_limit_ms);
 DECLARE_int32(timestamp_history_retention_interval_sec);
 DECLARE_string(placement_cloud);
 DECLARE_string(placement_region);
@@ -320,6 +322,8 @@ const YbcPgGFlagsAccessor* YBCGetGFlags() {
       .ysql_catalog_prefetch_size_limit = &FLAGS_ysql_catalog_prefetch_size_limit,
       .ysql_enable_startup_client_connection_check =
           &FLAGS_ysql_enable_startup_client_connection_check,
+      .pg_cache_response_trust_auth_lifetime_limit_ms =
+          &FLAGS_pg_cache_response_trust_auth_lifetime_limit_ms,
   };
   // clang-format on
   return &accessor;

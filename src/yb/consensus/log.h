@@ -39,6 +39,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 
 #include <boost/atomic.hpp>
@@ -103,7 +104,8 @@ YB_DEFINE_ENUM(
     (kOpIdIsInsideAndNotLast)
     // OpId corresponds to the last operation in the segment
     (kOpIdIsLast)
-    // OpId is after the segment
+    // Segment holds nothing past OpId: copy it whole and continue. OpId can still be the segment's
+    // last entry when this is decided from the footer.
     (kOpIdAfterSegment)
 );
 
@@ -259,6 +261,9 @@ class Log : public RefCountedThreadSafe<Log> {
   // returns (0, 0)
   OpId GetLatestEntryOpId() const;
 
+  // Returns the state of the entry with op_id. Starts a background fsync when it is kAppended.
+  WalEntryState WalState(const OpId& op_id) EXCLUDES(background_sync_token_mutex_);
+
   int64_t GetMinReplicateIndex() const;
 
   // Runs the garbage collector on the set of previous segments. Segments that only refer to in-mem
@@ -371,6 +376,11 @@ class Log : public RefCountedThreadSafe<Log> {
 
   Status TEST_SubmitFuncToAppendToken(const std::function<void()>& func);
 
+  // Number of segments GetSegmentOpIdRelation has read in full.
+  size_t TEST_NumSegmentOpIdRelationReads() const {
+    return num_segment_op_id_relation_reads_.load(std::memory_order_acquire);
+  }
+
   // Returns the number of segments.
   size_t num_segments() const;
 
@@ -399,11 +409,12 @@ class Log : public RefCountedThreadSafe<Log> {
 
   // Copies log to a new dir. Expects dest_wal_dir to be absent.
   // If max_included_op_id is specified - only part of the log up to and including
-  // max_included_op_id is copied.
+  // max_included_op_id is copied. max_included_op_id must be committed: GetSegmentOpIdRelation
+  // relies on no later entry having an index <= max_included_op_id.index.
   // Flushes necessary files and uses hard links where it is safe.
   Status CopyTo(const std::string& dest_wal_dir, OpId max_included_op_id = OpId());
 
-  // Waits until all entries flushed, then reset last received op id to specified one.
+  // Waits until all entries flushed, then resets last appended, synced and durable op ids to op_id.
   Status ResetLastSyncedEntryOpId(const OpId& op_id);
 
   Status TEST_WriteCorruptedEntryBatchAndSync();
@@ -539,7 +550,15 @@ class Log : public RefCountedThreadSafe<Log> {
   // - time interval/unsynced data exceeds upper limits
   //   time upper limit: interval_durable_wal_write_
   //   data upper limit: bytes_durable_wal_write_mb_ (MB)
-  Status DoSync() EXCLUDES(active_segment_mutex_);
+  // written_op_id must already be written to the log; it is durable once DoSync succeeds.
+  // Without it, the last synced entry op id is read under active_segment_mutex_, so it cannot race
+  // with the reset in DoResetLastSyncedEntryOpId.
+  Status DoSync(std::optional<OpId> written_op_id) EXCLUDES(active_segment_mutex_);
+
+  // Runs on the appender thread, which owns last_appended_entry_op_id_.
+  void DoResetLastSyncedEntryOpId(
+      const OpId& op_id, const StatusCallback& callback, const Status& status)
+      EXCLUDES(active_segment_mutex_);
 
   // Calls ::DoSync and resets fsync_task_in_queue_.
   void DoSyncAndResetTaskInQueue() EXCLUDES(active_segment_mutex_);
@@ -575,7 +594,8 @@ class Log : public RefCountedThreadSafe<Log> {
   WritableFileOptions GetNewSegmentWritableFileOptions();
 
   // See SegmentOpIdRelation comments.
-  // Returns SegmentOpIdRelation::kOpIdAfterSegment if op_id is not valid or empty.
+  // Returns SegmentOpIdRelation::kOpIdAfterSegment if op_id is not valid or empty, or if the
+  // footer shows no entry with an index above op_id.index (op_id must be committed).
   // Note: this function can potentially read all entries from WAL segment that might a large amount
   // of data.
   Result<SegmentOpIdRelation> GetSegmentOpIdRelation(
@@ -672,6 +692,13 @@ class Log : public RefCountedThreadSafe<Log> {
   // NOTE: this op is not necessarily durable unless gflag durable_wal_write is true.
   boost::atomic<OpId> last_synced_entry_op_id_{OpId()};
 
+  // The last known OpId for a REPLICATE message that is fsynced, with all entries before it.
+  // Lowered by ResetLastSyncedEntryOpId, since the replacing tail could have an earlier term.
+  std::atomic<OpId> last_durable_entry_op_id_{OpId()};
+
+  // Whether the last fsync failed.
+  std::atomic<bool> sync_failed_{false};
+
   // The last know OpId for a REPLICATE message appended to this log (any segment).
   // This variable is not accessed concurrently.
   OpId last_appended_entry_op_id_;
@@ -750,6 +777,8 @@ class Log : public RefCountedThreadSafe<Log> {
 
   // The cached on-disk size of the log, used to track its size even if it has been closed.
   std::atomic<uint64_t> on_disk_size_;
+
+  std::atomic<size_t> num_segment_op_id_relation_reads_{0};
 
   // Listener that will be invoked after new entry was appended to the log.
   std::function<void()> post_append_listener_;

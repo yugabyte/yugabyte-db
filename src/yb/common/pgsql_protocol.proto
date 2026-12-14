@@ -219,7 +219,7 @@ message PgsqlWriteRequestPB {
   optional PgsqlStmtType stmt_type = 3;    // required
 
   // Table id.
-  optional bytes table_id = 4; // required
+  optional bytes table_id = 4 [(yb.rpc.trace) = {enabled: true, bytes_as_string: true}]; // required
 
   // Table schema version.
   optional uint32 schema_version = 5; // required
@@ -403,6 +403,12 @@ message PgsqlPagingStatePB {
   // To hint PgGate about upcoming tablet switch
   // may be expected in cross tablet scan, or may indicate tablet split
   optional bytes next_tablet_bound = 9;
+
+  // Requests to fetch a batch of keys return the number of keys processed so far to quickly
+  // position in the batch to read the next page.
+  optional uint64 batch_keys_processed = 10;
+
+  repeated uint64 batch_keys_missing = 11;
 }
 
 // Given: master --chunk--> tserver --batch--> postgres --page--> tserver
@@ -467,8 +473,8 @@ message PgsqlReadRequestPB {
   // Statement info. There's only SELECT, so we don't need different request type.
   optional uint64 stmt_id = 2; // required
 
-  // Table id.
-  optional bytes table_id = 19; // required
+  // Table id. Required.
+  optional bytes table_id = 19 [(yb.rpc.trace) = {enabled: true, bytes_as_string: true}];
 
   // Table schema version
   optional uint32 schema_version = 3; // required

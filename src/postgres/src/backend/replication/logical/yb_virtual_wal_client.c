@@ -27,7 +27,6 @@
 
 #include "access/xact.h"
 #include "catalog/pg_publication.h"
-#include "catalog/yb_type.h"
 #include "commands/yb_cmds.h"
 #include "pg_yb_utils.h"
 #include "replication/slot.h"
@@ -42,6 +41,7 @@
 static MemoryContext virtual_wal_context = NULL;
 static MemoryContext cached_records_context = NULL;
 static MemoryContext unacked_txn_list_context = NULL;
+static MemoryContext decode_record_context = NULL;
 
 /* Cached records received from the CDC service. */
 static YbcPgChangeRecordBatch *cached_records = NULL;
@@ -119,6 +119,33 @@ static Oid *YBCGetTableOids(List *tables);
 static void YBCRefreshReplicaIdentities(Oid *table_oids, int num_tables);
 static void ValidateReplicaIdentities(Oid *table_oids, int num_tables);
 
+/*
+ * Validate that a slot statically bound to a publication is being used with
+ * exactly that publication.
+ */
+void
+YBCValidateBoundPublication(List *yb_publication_names)
+{
+	const char *bound_publication_name =
+		NameStr(MyReplicationSlot->data.yb_bound_publication_name);
+
+	if (bound_publication_name[0] == '\0')
+		return;
+
+	/* Elements of yb_publication_names are raw strings, not String nodes. */
+	if (list_length(yb_publication_names) != 1 ||
+		strcmp((const char *) linitial(yb_publication_names),
+			   bound_publication_name) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("replication slot \"%s\" is bound to "
+						"publication \"%s\"",
+						NameStr(MyReplicationSlot->data.name),
+						bound_publication_name),
+				 errdetail("The slot can only be used with exactly the "
+						   "publication it is bound to.")));
+}
+
 void
 YBCInitVirtualWal(List *yb_publication_names)
 {
@@ -138,6 +165,9 @@ YBCInitVirtualWal(List *yb_publication_names)
 												   "YB cached record batch "
 												   "context",
 												   ALLOCSET_DEFAULT_SIZES);
+	decode_record_context = AllocSetContextCreate(virtual_wal_context,
+												  "YB decode record context",
+												  ALLOCSET_DEFAULT_SIZES);
 	/*
 	 * A separate memory context for the unacked txn list as a child of the
 	 * virtual wal context.
@@ -188,6 +218,11 @@ YBCDestroyVirtualWal()
 	if (virtual_wal_context)
 		MemoryContextDelete(virtual_wal_context);
 
+	unacked_txn_list_context = NULL;
+	cached_records_context = NULL;
+	virtual_wal_context = NULL;
+	decode_record_context = NULL;
+
 	last_filtered_commit_lsn = InvalidXLogRecPtr;
 	needs_publication_table_list_refresh = false;
 
@@ -208,7 +243,8 @@ YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables)
 		yb_publications =
 			YBGetPublicationsByNames(publication_names, false /* missing_ok */ );
 
-		tables = yb_pg_get_publications_tables(yb_publications, yb_is_pub_all_tables);
+		tables = yb_pg_get_publications_tables(yb_publications, yb_is_pub_all_tables,
+											   true /* yb_expand_all_tables_pub */ );
 		list_free(yb_publications);
 	}
 	else
@@ -389,31 +425,11 @@ InitVirtualWal(List *publication_names,
 	pfree(yb_publication_oids);
 }
 
-static const YbcPgTypeEntity *
-GetDynamicTypeEntity(int attr_num, Oid relid)
+MemoryContext
+YBCGetDecodeRecordContext(void)
 {
-	bool		is_in_txn = IsTransactionOrTransactionBlock();
-	MemoryContext caller_context = CurrentMemoryContext;
-
-	if (!is_in_txn)
-		StartTransactionCommand();
-
-	Relation	rel = RelationIdGetRelation(relid);
-
-	if (!RelationIsValid(rel))
-		elog(ERROR, "Could not open relation with OID %u", relid);
-	Oid			type_oid = GetTypeId(attr_num, RelationGetDescr(rel));
-
-	RelationClose(rel);
-	const YbcPgTypeEntity *type_entity = YbDataTypeFromOidMod(attr_num, type_oid);
-
-	if (!is_in_txn)
-	{
-		AbortCurrentTransaction();
-		MemoryContextSwitchTo(caller_context);
-	}
-
-	return type_entity;
+	Assert(decode_record_context);
+	return decode_record_context;
 }
 
 YbVirtualWalRecord *
@@ -493,8 +509,9 @@ YBCReadRecord(List *publication_names)
 
 		AckFilteredTransactions();
 
+		Assert(CurrentMemoryContext == cached_records_context);
 		YBCGetCDCConsistentChanges(MyReplicationSlot->data.yb_stream_id,
-								   &cached_records, &GetDynamicTypeEntity);
+								   &cached_records);
 
 		cached_records_last_sent_row_idx = 0;
 		YbWalSndTotalTimeInYBDecodeMicros = 0;
@@ -554,15 +571,6 @@ PreProcessBeforeFetchingNextBatch()
 		TimestampDifference(last_getconsistentchanges_response_receipt_time,
 							GetCurrentTimestamp(), &secs, &microsecs);
 
-		/*
-		 * Note that this processing time does not include the time taken for
-		 * the conversion from QLValuePB (proto) to PG datum values. This is
-		 * done in ybc_pggate and is logged separately.
-		 *
-		 * The time being logged here is the total time it took for processing
-		 * and sending a whole batch AFTER converting all the values to the PG
-		 * format.
-		 */
 		elog(DEBUG1,
 			 "Walsender processing time for the last batch is (%ld s, %d us)",
 			 secs, microsecs);

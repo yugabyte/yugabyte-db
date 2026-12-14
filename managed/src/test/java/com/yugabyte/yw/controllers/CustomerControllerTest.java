@@ -71,6 +71,7 @@ import com.yugabyte.yw.models.Users;
 import com.yugabyte.yw.models.Users.Role;
 import com.yugabyte.yw.models.XClusterConfig;
 import com.yugabyte.yw.models.configs.CustomerConfig;
+import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.io.File;
@@ -717,7 +718,7 @@ public class CustomerControllerTest extends FakeDBApplication {
 
     doReturn(response)
         .when(mockMetricQueryHelper)
-        .query(any(), anyList(), anyMap(), anyMap(), anyBoolean());
+        .query(any(), anyList(), anyMap(), anyMap(), anyBoolean(), any());
     Result result =
         route(
             fakeRequest("POST", baseRoute + customer.getUuid() + "/metrics")
@@ -737,27 +738,40 @@ public class CustomerControllerTest extends FakeDBApplication {
     Universe u1 = createUniverse("demo", customer.getId(), CloudType.kubernetes);
     Provider provider = Util.getSingleProvider(u1.getUniverseDetails().getPrimaryCluster());
     Region r = Region.create(provider, "region-1", "PlacementRegion-1", "default-image");
-    AvailabilityZone.createOrThrow(r, "az-1", "PlacementAZ-1", "subnet-1");
+    AvailabilityZone az1 = AvailabilityZone.createOrThrow(r, "az-1", "PlacementAZ-1", "subnet-1");
     Region r1 = Region.create(provider, "region-2", "PlacementRegion-2", "default-image");
-    AvailabilityZone.createOrThrow(r1, "az-2", "PlacementAZ-2", "subnet-2");
+    AvailabilityZone az2 = AvailabilityZone.createOrThrow(r1, "az-2", "PlacementAZ-2", "subnet-2");
     AvailabilityZone az3 = AvailabilityZone.createOrThrow(r1, "az-3", "PlacementAZ-3", "subnet-3");
-    az3.updateConfig(ImmutableMap.of("KUBENAMESPACE", "test-ns-1"));
+    // Each zone carries its kubeconfig, as a multi-cluster provider's zones do.
+    for (AvailabilityZone az : ImmutableList.of(az1, az2)) {
+      az.updateConfig(ImmutableMap.of("KUBECONFIG", "/tmp/kubeconfig"));
+      az.save();
+    }
+    az3.updateConfig(
+        ImmutableMap.of("KUBECONFIG", "/tmp/kubeconfig", "KUBENAMESPACE", "test-ns-1"));
     az3.save();
 
     ObjectNode response = Json.newObject();
     response.put("foo", "bar");
     ArgumentCaptor<ArrayList> metricKeys = ArgumentCaptor.forClass(ArrayList.class);
     ArgumentCaptor<Map> queryParams = ArgumentCaptor.forClass(Map.class);
+    ArgumentCaptor<Map> filterOverrides = ArgumentCaptor.forClass(Map.class);
     doReturn(response)
         .when(mockMetricQueryHelper)
-        .query(any(), anyList(), anyMap(), anyMap(), anyBoolean());
+        .query(any(), anyList(), anyMap(), anyMap(), anyBoolean(), any());
     Result result =
         doRequestWithAuthTokenAndBody(
             "POST", baseRoute + customer.getUuid() + "/metrics", authToken, params);
     verify(mockMetricQueryHelper)
-        .query(any(), metricKeys.capture(), queryParams.capture(), anyMap(), anyBoolean());
+        .query(
+            any(),
+            metricKeys.capture(),
+            queryParams.capture(),
+            filterOverrides.capture(),
+            anyBoolean(),
+            any());
     assertThat(queryParams.getValue(), is(notNullValue()));
-    JsonNode filters = Json.parse(queryParams.getValue().get("filters").toString());
+    JsonNode filters = capturedFilters(queryParams, filterOverrides);
     assertValue(filters, "namespace", "yb-tc-demo-az-1|yb-tc-demo-az-2|test-ns-1");
     assertEquals(OK, result.status());
     assertThat(contentAsString(result), allOf(notNullValue(), containsString("{\"foo\":\"bar\"}")));
@@ -786,6 +800,9 @@ public class CustomerControllerTest extends FakeDBApplication {
               u1.getUniverseUUID(), ApiUtils.mockUniverseUpdaterWithHelmNamingStyle(true));
     }
     Provider provider = Util.getSingleProvider(u1.getUniverseDetails().getPrimaryCluster());
+    CloudInfoInterface.setCloudProviderInfoFromConfig(
+        provider, ImmutableMap.of("KUBECONFIG", "/tmp/kubeconfig"));
+    provider.save();
     Region r = Region.create(provider, "region-1", "PlacementRegion-1", "default-image");
     AvailabilityZone.createOrThrow(r, "az-1", "PlacementAZ-1", "subnet-1");
 
@@ -793,16 +810,23 @@ public class CustomerControllerTest extends FakeDBApplication {
     response.put("foo", "bar");
     ArgumentCaptor<ArrayList> metricKeys = ArgumentCaptor.forClass(ArrayList.class);
     ArgumentCaptor<Map> queryParams = ArgumentCaptor.forClass(Map.class);
+    ArgumentCaptor<Map> filterOverrides = ArgumentCaptor.forClass(Map.class);
     doReturn(response)
         .when(mockMetricQueryHelper)
-        .query(any(), anyList(), anyMap(), anyMap(), anyBoolean());
+        .query(any(), anyList(), anyMap(), anyMap(), anyBoolean(), any());
     Result result =
         doRequestWithAuthTokenAndBody(
             "POST", baseRoute + customer.getUuid() + "/metrics", authToken, params);
     verify(mockMetricQueryHelper)
-        .query(any(), metricKeys.capture(), queryParams.capture(), anyMap(), anyBoolean());
+        .query(
+            any(),
+            metricKeys.capture(),
+            queryParams.capture(),
+            filterOverrides.capture(),
+            anyBoolean(),
+            any());
     assertThat(queryParams.getValue(), is(notNullValue()));
-    JsonNode filters = Json.parse(queryParams.getValue().get("filters").toString());
+    JsonNode filters = capturedFilters(queryParams, filterOverrides);
     assertValue(filters, "namespace", "yb-tc-demo");
     if (helmNewNamingStyle) {
       assertValue(filters, "pod_name", "ybdemo-xlrv-yb-tserver-(.*)");
@@ -845,16 +869,23 @@ public class CustomerControllerTest extends FakeDBApplication {
     response.put("foo", "bar");
     ArgumentCaptor<ArrayList> metricKeys = ArgumentCaptor.forClass(ArrayList.class);
     ArgumentCaptor<Map> queryParams = ArgumentCaptor.forClass(Map.class);
+    ArgumentCaptor<Map> filterOverrides = ArgumentCaptor.forClass(Map.class);
     doReturn(response)
         .when(mockMetricQueryHelper)
-        .query(any(), anyList(), anyMap(), anyMap(), anyBoolean());
+        .query(any(), anyList(), anyMap(), anyMap(), anyBoolean(), any());
     Result result =
         doRequestWithAuthTokenAndBody(
             "POST", baseRoute + customer.getUuid() + "/metrics", authToken, params);
     verify(mockMetricQueryHelper)
-        .query(any(), metricKeys.capture(), queryParams.capture(), anyMap(), anyBoolean());
+        .query(
+            any(),
+            metricKeys.capture(),
+            queryParams.capture(),
+            filterOverrides.capture(),
+            anyBoolean(),
+            any());
     assertThat(queryParams.getValue(), is(notNullValue()));
-    JsonNode filters = Json.parse(queryParams.getValue().get("filters").toString());
+    JsonNode filters = capturedFilters(queryParams, filterOverrides);
     assertValue(filters, "namespace", "diff-ns");
     assertValue(filters, "pod_name", "yb-pod-name-az");
     assertEquals(OK, result.status());
@@ -875,7 +906,7 @@ public class CustomerControllerTest extends FakeDBApplication {
 
     doReturn(response)
         .when(mockMetricQueryHelper)
-        .query(any(), anyList(), anyMap(), anyMap(), anyBoolean());
+        .query(any(), anyList(), anyMap(), anyMap(), anyBoolean(), any());
     Result result =
         routeWithYWErrHandler(
             fakeRequest("POST", baseRoute + customer.getUuid() + "/metrics")
@@ -904,14 +935,21 @@ public class CustomerControllerTest extends FakeDBApplication {
 
     ArgumentCaptor<ArrayList> metricKeys = ArgumentCaptor.forClass(ArrayList.class);
     ArgumentCaptor<Map> queryParams = ArgumentCaptor.forClass(Map.class);
+    ArgumentCaptor<Map> filterOverrides = ArgumentCaptor.forClass(Map.class);
     routeWithYWErrHandler(
         fakeRequest("POST", baseRoute + customer.getUuid() + "/metrics")
             .cookie(validCookie)
             .bodyJson(params));
     verify(mockMetricQueryHelper)
-        .query(any(), metricKeys.capture(), queryParams.capture(), anyMap(), anyBoolean());
+        .query(
+            any(),
+            metricKeys.capture(),
+            queryParams.capture(),
+            filterOverrides.capture(),
+            anyBoolean(),
+            any());
     assertThat(queryParams.getValue(), is(notNullValue()));
-    JsonNode filters = Json.parse(queryParams.getValue().get("filters").toString());
+    JsonNode filters = capturedFilters(queryParams, filterOverrides);
     String tableName = filters.get("table_name").asText();
     assertThat(tableName, allOf(notNullValue(), equalTo("redis")));
     assertAuditEntry(0, customer.getUuid());
@@ -930,7 +968,7 @@ public class CustomerControllerTest extends FakeDBApplication {
     response.put("foo", "bar");
     doReturn(response)
         .when(mockMetricQueryHelper)
-        .query(any(), anyList(), anyMap(), anyMap(), anyBoolean());
+        .query(any(), anyList(), anyMap(), anyMap(), anyBoolean(), any());
 
     ObjectNode params = Json.newObject();
     params.set("metrics", Json.toJson(ImmutableList.of("metric")));
@@ -939,14 +977,21 @@ public class CustomerControllerTest extends FakeDBApplication {
 
     ArgumentCaptor<ArrayList> metricKeys = ArgumentCaptor.forClass(ArrayList.class);
     ArgumentCaptor<Map> queryParams = ArgumentCaptor.forClass(Map.class);
+    ArgumentCaptor<Map> filterOverrides = ArgumentCaptor.forClass(Map.class);
     route(
         fakeRequest("POST", baseRoute + customer.getUuid() + "/metrics")
             .cookie(validCookie)
             .bodyJson(params));
     verify(mockMetricQueryHelper)
-        .query(any(), metricKeys.capture(), queryParams.capture(), anyMap(), anyBoolean());
+        .query(
+            any(),
+            metricKeys.capture(),
+            queryParams.capture(),
+            filterOverrides.capture(),
+            anyBoolean(),
+            any());
     assertThat(queryParams.getValue(), is(notNullValue()));
-    JsonNode filters = Json.parse(queryParams.getValue().get("filters").toString());
+    JsonNode filters = capturedFilters(queryParams, filterOverrides);
     assertThat(filters.get("table_name"), nullValue());
   }
 
@@ -964,7 +1009,7 @@ public class CustomerControllerTest extends FakeDBApplication {
     response.put("foo", "bar");
     doReturn(response)
         .when(mockMetricQueryHelper)
-        .query(any(), anyList(), anyMap(), anyMap(), anyBoolean());
+        .query(any(), anyList(), anyMap(), anyMap(), anyBoolean(), any());
 
     ObjectNode params = Json.newObject();
     params.set("metrics", Json.toJson(ImmutableList.of("metric")));
@@ -977,10 +1022,17 @@ public class CustomerControllerTest extends FakeDBApplication {
         fakeRequest("POST", baseRoute + customer.getUuid() + "/metrics")
             .cookie(validCookie)
             .bodyJson(params));
+    ArgumentCaptor<Map> filterOverrides = ArgumentCaptor.forClass(Map.class);
     verify(mockMetricQueryHelper)
-        .query(any(), metricKeys.capture(), queryParams.capture(), anyMap(), anyBoolean());
+        .query(
+            any(),
+            metricKeys.capture(),
+            queryParams.capture(),
+            filterOverrides.capture(),
+            anyBoolean(),
+            any());
     assertThat(queryParams.getValue(), is(notNullValue()));
-    JsonNode filters = Json.parse(queryParams.getValue().get("filters"));
+    JsonNode filters = capturedFilters(queryParams, filterOverrides);
     String tableId = filters.get("table_id").asText();
     assertThat(tableId, allOf(notNullValue(), equalTo("fd601f9c19074262906638c8bd203971")));
   }
@@ -1010,7 +1062,7 @@ public class CustomerControllerTest extends FakeDBApplication {
     response.put("foo", "bar");
     doReturn(response)
         .when(mockMetricQueryHelper)
-        .query(any(), anyList(), anyMap(), anyMap(), anyBoolean());
+        .query(any(), anyList(), anyMap(), anyMap(), anyBoolean(), any());
 
     ObjectNode params = Json.newObject();
     params.set("metrics", Json.toJson(ImmutableList.of("metric")));
@@ -1023,10 +1075,17 @@ public class CustomerControllerTest extends FakeDBApplication {
         fakeRequest("POST", baseRoute + customer.getUuid() + "/metrics")
             .cookie(validCookie)
             .bodyJson(params));
+    ArgumentCaptor<Map> filterOverrides = ArgumentCaptor.forClass(Map.class);
     verify(mockMetricQueryHelper)
-        .query(any(), metricKeys.capture(), queryParams.capture(), anyMap(), anyBoolean());
+        .query(
+            any(),
+            metricKeys.capture(),
+            queryParams.capture(),
+            filterOverrides.capture(),
+            anyBoolean(),
+            any());
     assertThat(queryParams.getValue(), is(notNullValue()));
-    JsonNode filters = Json.parse(queryParams.getValue().get("filters"));
+    JsonNode filters = capturedFilters(queryParams, filterOverrides);
     String tableId = filters.get("table_id").asText();
     assertThat(
         tableId,
@@ -1057,7 +1116,7 @@ public class CustomerControllerTest extends FakeDBApplication {
 
     doThrow(new PlatformServiceException(BAD_REQUEST, userVisibleMessage))
         .when(mockMetricQueryHelper)
-        .query(any(), anyList(), anyMap(), anyMap(), anyBoolean());
+        .query(any(), anyList(), anyMap(), anyMap(), anyBoolean(), any());
     Result result =
         routeWithYWErrHandler(fakeRequest(method, uri).cookie(validCookie).bodyJson(params));
     assertEquals(BAD_REQUEST, result.status());
@@ -1085,17 +1144,24 @@ public class CustomerControllerTest extends FakeDBApplication {
     response.put("foo", "bar");
     ArgumentCaptor<ArrayList> metricKeys = ArgumentCaptor.forClass(ArrayList.class);
     ArgumentCaptor<Map> queryParams = ArgumentCaptor.forClass(Map.class);
+    ArgumentCaptor<Map> filterOverrides = ArgumentCaptor.forClass(Map.class);
 
     routeWithYWErrHandler(
         fakeRequest("POST", baseRoute + customer.getUuid() + "/metrics")
             .cookie(validCookie)
             .bodyJson(params));
     verify(mockMetricQueryHelper)
-        .query(any(), metricKeys.capture(), queryParams.capture(), anyMap(), anyBoolean());
+        .query(
+            any(),
+            metricKeys.capture(),
+            queryParams.capture(),
+            filterOverrides.capture(),
+            anyBoolean(),
+            any());
 
     assertThat(metricKeys.getValue(), is(notNullValue()));
     assertThat(queryParams.getValue(), is(notNullValue()));
-    JsonNode filters = Json.parse(queryParams.getValue().get("filters").toString());
+    JsonNode filters = capturedFilters(queryParams, filterOverrides);
     String nodePrefix = filters.get("node_prefix").asText();
     assertThat(nodePrefix, allOf(notNullValue(), containsString("host-a")));
     assertThat(nodePrefix, allOf(notNullValue(), containsString("host-b")));
@@ -1117,7 +1183,7 @@ public class CustomerControllerTest extends FakeDBApplication {
     response.put("foo", "bar");
     doReturn(response)
         .when(mockMetricQueryHelper)
-        .query(any(), anyList(), anyMap(), anyMap(), anyBoolean());
+        .query(any(), anyList(), anyMap(), anyMap(), anyBoolean(), any());
 
     ObjectNode params = Json.newObject();
     params.set("metrics", Json.toJson(ImmutableList.of("metric")));
@@ -1126,14 +1192,21 @@ public class CustomerControllerTest extends FakeDBApplication {
 
     ArgumentCaptor<ArrayList> metricKeys = ArgumentCaptor.forClass(ArrayList.class);
     ArgumentCaptor<Map> queryParams = ArgumentCaptor.forClass(Map.class);
+    ArgumentCaptor<Map> filterOverrides = ArgumentCaptor.forClass(Map.class);
     route(
         fakeRequest("POST", baseRoute + customer.getUuid() + "/metrics")
             .cookie(validCookie)
             .bodyJson(params));
     verify(mockMetricQueryHelper)
-        .query(any(), metricKeys.capture(), queryParams.capture(), anyMap(), anyBoolean());
+        .query(
+            any(),
+            metricKeys.capture(),
+            queryParams.capture(),
+            filterOverrides.capture(),
+            anyBoolean(),
+            any());
     assertThat(queryParams.getValue(), is(notNullValue()));
-    JsonNode filters = Json.parse(queryParams.getValue().get("filters").toString());
+    JsonNode filters = capturedFilters(queryParams, filterOverrides);
     String nodePrefix = filters.get("node_prefix").asText();
     assertThat(nodePrefix, allOf(notNullValue(), equalTo("host-1")));
   }
@@ -1149,7 +1222,7 @@ public class CustomerControllerTest extends FakeDBApplication {
     response.put("foo", "bar");
     doReturn(response)
         .when(mockMetricQueryHelper)
-        .query(any(), anyList(), anyMap(), anyMap(), anyBoolean());
+        .query(any(), anyList(), anyMap(), anyMap(), anyBoolean(), any());
 
     ObjectNode params = Json.newObject();
     params.set("metrics", Json.toJson(ImmutableList.of("metric")));
@@ -1160,12 +1233,19 @@ public class CustomerControllerTest extends FakeDBApplication {
     params.put("nodeNames", nodeNames);
     ArgumentCaptor<ArrayList> metricKeys = ArgumentCaptor.forClass(ArrayList.class);
     ArgumentCaptor<Map> queryParams = ArgumentCaptor.forClass(Map.class);
+    ArgumentCaptor<Map> filterOverrides = ArgumentCaptor.forClass(Map.class);
     doRequestWithAuthTokenAndBody(
         "POST", baseRoute + customer.getUuid() + "/metrics", authToken, params);
     verify(mockMetricQueryHelper)
-        .query(any(), metricKeys.capture(), queryParams.capture(), any(), anyBoolean());
+        .query(
+            any(),
+            metricKeys.capture(),
+            queryParams.capture(),
+            filterOverrides.capture(),
+            anyBoolean(),
+            any());
     assertThat(queryParams.getValue(), is(notNullValue()));
-    JsonNode filters = Json.parse(queryParams.getValue().get("filters").toString());
+    JsonNode filters = capturedFilters(queryParams, filterOverrides);
     String nodeName = filters.get("exported_instance").asText();
     assertThat(nodeName, allOf(notNullValue(), equalTo("host-n1")));
   }
@@ -1201,5 +1281,18 @@ public class CustomerControllerTest extends FakeDBApplication {
     responseNode.put("azu", response);
     assertEquals(json, responseNode);
     assertAuditEntry(0, customer.getUuid());
+  }
+
+  // Node and universe filters reach MetricQueryHelper per metric, in filterOverrides; the
+  // filters param carries only the ones every metric shares. Each test requests one metric.
+  @SuppressWarnings("unchecked")
+  private JsonNode capturedFilters(
+      ArgumentCaptor<? extends Map> queryParams, ArgumentCaptor<Map> filterOverrides) {
+    ObjectNode filters = (ObjectNode) Json.parse(queryParams.getValue().get("filters").toString());
+    Map<String, Map<String, String>> overrides = filterOverrides.getValue();
+    if (overrides != null) {
+      overrides.values().forEach(metricFilters -> metricFilters.forEach(filters::put));
+    }
+    return filters;
   }
 }

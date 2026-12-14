@@ -984,7 +984,11 @@
             "YBA_K8S_CPU_USAGE",
             "YBA_K8S_MEMORY_USAGE",
             "YBA_K8S_DISK_USAGE",
-            "OTEL_COLLECTOR_RESTART"
+            "OTEL_COLLECTOR_RESTART",
+            "DB_K8S_CPU_USAGE",
+            "DB_K8S_MEMORY_USAGE",
+            "DB_K8S_DATA_VOLUME_USAGE",
+            "NODE_METRICS_COLLECTION_FAILURE"
           ],
           "type" : "string"
         },
@@ -1186,7 +1190,11 @@
             "YBA_K8S_CPU_USAGE",
             "YBA_K8S_MEMORY_USAGE",
             "YBA_K8S_DISK_USAGE",
-            "OTEL_COLLECTOR_RESTART"
+            "OTEL_COLLECTOR_RESTART",
+            "DB_K8S_CPU_USAGE",
+            "DB_K8S_MEMORY_USAGE",
+            "DB_K8S_DATA_VOLUME_USAGE",
+            "NODE_METRICS_COLLECTION_FAILURE"
           ],
           "type" : "string"
         },
@@ -1484,7 +1492,11 @@
             "YBA_K8S_CPU_USAGE",
             "YBA_K8S_MEMORY_USAGE",
             "YBA_K8S_DISK_USAGE",
-            "OTEL_COLLECTOR_RESTART"
+            "OTEL_COLLECTOR_RESTART",
+            "DB_K8S_CPU_USAGE",
+            "DB_K8S_MEMORY_USAGE",
+            "DB_K8S_DATA_VOLUME_USAGE",
+            "NODE_METRICS_COLLECTION_FAILURE"
           ],
           "type" : "string"
         },
@@ -2983,7 +2995,8 @@
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
             "RunUpgradeNodeAgent",
-            "CreateYbStorageDatabase"
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -5890,7 +5903,8 @@
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
             "RunUpgradeNodeAgent",
-            "CreateYbStorageDatabase"
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -9061,7 +9075,8 @@
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
             "RunUpgradeNodeAgent",
-            "CreateYbStorageDatabase"
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -9895,7 +9910,8 @@
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
             "RunUpgradeNodeAgent",
-            "CreateYbStorageDatabase"
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -11436,7 +11452,8 @@
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
             "RunUpgradeNodeAgent",
-            "CreateYbStorageDatabase"
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -12183,7 +12200,8 @@
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
             "RunUpgradeNodeAgent",
-            "CreateYbStorageDatabase"
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -16012,12 +16030,22 @@
           ],
           "type" : "string"
         },
+        "maxFileSize" : {
+          "description" : "WARNING: This is a preview API that could change. Maximum size of the active application log file before it is rolled over, for example \"1024MB\" or \"1GB\". Minimum 256MB.",
+          "example" : "1024MB",
+          "type" : "string"
+        },
         "maxHistory" : {
           "format" : "int32",
           "minimum" : 0,
           "type" : "integer"
         },
         "rolloverPattern" : {
+          "type" : "string"
+        },
+        "totalSizeCap" : {
+          "description" : "WARNING: This is a preview API that could change. Total size of retained application log archives, for example \"20GB\". Archives are deleted oldest first once this is exceeded, so on a high volume node this binds before maxHistory and retains fewer days than maxHistory allows. Minimum 5GB.",
+          "example" : "20GB",
           "type" : "string"
         }
       },
@@ -16984,7 +17012,8 @@
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
             "RunUpgradeNodeAgent",
-            "CreateYbStorageDatabase"
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -17685,7 +17714,8 @@
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
             "RunUpgradeNodeAgent",
-            "CreateYbStorageDatabase"
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -18771,7 +18801,8 @@
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
             "RunUpgradeNodeAgent",
-            "CreateYbStorageDatabase"
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -19628,7 +19659,8 @@
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
             "RunUpgradeNodeAgent",
-            "CreateYbStorageDatabase"
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -21183,7 +21215,8 @@
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
             "RunUpgradeNodeAgent",
-            "CreateYbStorageDatabase"
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -21876,7 +21909,8 @@
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
             "RunUpgradeNodeAgent",
-            "CreateYbStorageDatabase"
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -22307,7 +22341,8 @@
               "SaveSoftwareUpgradeProgress",
               "CheckDuplicateInstance",
               "RunUpgradeNodeAgent",
-              "CreateYbStorageDatabase"
+              "CreateYbStorageDatabase",
+              "WaitForRpcClientCert"
             ],
             "type" : "string"
           },
@@ -22892,7 +22927,8 @@
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
             "RunUpgradeNodeAgent",
-            "CreateYbStorageDatabase"
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -23685,7 +23721,8 @@
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
             "RunUpgradeNodeAgent",
-            "CreateYbStorageDatabase"
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -24860,7 +24897,8 @@
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
             "RunUpgradeNodeAgent",
-            "CreateYbStorageDatabase"
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -26207,7 +26245,8 @@
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
             "RunUpgradeNodeAgent",
-            "CreateYbStorageDatabase"
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -26907,7 +26946,8 @@
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
             "RunUpgradeNodeAgent",
-            "CreateYbStorageDatabase"
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -27748,7 +27788,8 @@
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
             "RunUpgradeNodeAgent",
-            "CreateYbStorageDatabase"
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -28413,7 +28454,8 @@
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
             "RunUpgradeNodeAgent",
-            "CreateYbStorageDatabase"
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -29077,7 +29119,8 @@
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
             "RunUpgradeNodeAgent",
-            "CreateYbStorageDatabase"
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -29452,35 +29495,6 @@
           "type" : "string"
         }
       },
-      "type" : "object"
-    },
-    "UpdateLoadBalancerConfig" : {
-      "properties" : {
-        "firstTry" : {
-          "type" : "boolean"
-        },
-        "name" : {
-          "type" : "string"
-        },
-        "retryLimit" : {
-          "format" : "int32",
-          "type" : "integer"
-        },
-        "sleepMultiplier" : {
-          "format" : "int32",
-          "type" : "integer"
-        },
-        "taskInfo" : {
-          "type" : "string"
-        }
-      },
-      "required" : [
-        "firstTry",
-        "name",
-        "retryLimit",
-        "sleepMultiplier",
-        "taskInfo"
-      ],
       "type" : "object"
     },
     "UpdatePitrConfigParams" : {
@@ -30259,7 +30273,8 @@
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
             "RunUpgradeNodeAgent",
-            "CreateYbStorageDatabase"
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -30476,6 +30491,10 @@
           "type" : "string"
         },
         "useHostname" : {
+          "type" : "boolean"
+        },
+        "useNodeToNodeClientCerts" : {
+          "description" : "WARNING: This is a preview API that could change. Servers require a client cert on RPC (node_to_node_encryption_use_client_certificates). Supported only on Kubernetes universes whose node-to-node encryption uses a cert-manager (K8SCertManager) root CA; VM universes and Kubernetes universes with other root CA types are not supported. Can only be set at universe creation.",
           "type" : "boolean"
         },
         "useSpotInstance" : {
@@ -31421,7 +31440,8 @@
             "SaveSoftwareUpgradeProgress",
             "CheckDuplicateInstance",
             "RunUpgradeNodeAgent",
-            "CreateYbStorageDatabase"
+            "CreateYbStorageDatabase",
+            "WaitForRpcClientCert"
           ],
           "type" : "string"
         },
@@ -45497,7 +45517,7 @@
     },
     "/api/v1/customers/{cUUID}/universes/{uniUUID}/update_lb_config" : {
       "put" : {
-        "description" : "WARNING: This is a preview API that could change.",
+        "description" : "WARNING: This is a preview API that could change. Queues a task that updates the load balancers a universe uses. YBA does not create these load balancers. Send the current universe definition with `universeUUID` set to the universe in the path. For each existing cluster, YBA saves `userIntent.enableLB`, each region's `lbFQDN` and each zone's `lbName`. YBA registers the nodes in `nodeDetailsSet` on those load balancers and removes them from load balancers no longer named.",
         "operationId" : "updateLoadBalancerConfig",
         "parameters" : [
           {
@@ -45518,13 +45538,21 @@
             "in" : "query",
             "name" : "request",
             "required" : false
+          },
+          {
+            "in" : "body",
+            "name" : "UpdateLoadBalancerConfigRequest",
+            "required" : true,
+            "schema" : {
+              "$ref" : "#/definitions/UniverseDefinitionTaskParams"
+            }
           }
         ],
         "responses" : {
           "200" : {
             "description" : "successful operation",
             "schema" : {
-              "$ref" : "#/definitions/UpdateLoadBalancerConfig"
+              "$ref" : "#/definitions/YBPTask"
             }
           }
         },
@@ -45532,7 +45560,7 @@
           "200" : {
             "description" : "successful operation",
             "schema" : {
-              "$ref" : "#/definitions/UpdateLoadBalancerConfig"
+              "$ref" : "#/definitions/YBPTask"
             }
           }
         },

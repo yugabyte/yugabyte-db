@@ -180,6 +180,7 @@ Result<FileNumbersHolder> FlushJob::Run(FileMetaData* file_meta) {
 
     return FileNumbersHolder();
   }
+  picked_memtables_ = true;
 
   // entries mems are (implicitly) sorted in ascending order by their created
   // time. We will use the first memtable's `edit` to keep the meta info for
@@ -344,7 +345,9 @@ Result<FileNumbersHolder> FlushJob::WriteLevel0Table(
     if (!db_options_.disableDataSync && output_file_directory_ != nullptr) {
       RETURN_NOT_OK(output_file_directory_->Fsync());
     }
-    DEBUG_ONLY_TEST_SYNC_POINT("FlushJob::WriteLevel0Table");
+    // The DB's log prefix lets a test tell which DB's flush reached this point.
+    DEBUG_ONLY_TEST_SYNC_POINT_CALLBACK(
+        "FlushJob::WriteLevel0Table", const_cast<std::string*>(&db_options_.log_prefix));
     db_mutex_->Lock();
   }
 

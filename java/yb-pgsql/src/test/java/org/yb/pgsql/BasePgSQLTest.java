@@ -244,11 +244,14 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
     ROUND_ROBIN
   }
 
-  protected static ConnectionManagerWarmupMode warmupMode = ConnectionManagerWarmupMode.RANDOM;
+  private static final ConnectionManagerWarmupMode WARMUP_MODE_DEFAULT =
+      ConnectionManagerWarmupMode.RANDOM;
+  protected static ConnectionManagerWarmupMode warmupMode = WARMUP_MODE_DEFAULT;
 
   protected static final int CONN_MGR_WARMUP_BACKEND_COUNT = 3;
 
-  protected static boolean ysql_conn_mgr_superuser_sticky = false;
+  private static final boolean SUPERUSER_STICKY_DEFAULT = false;
+  protected static boolean ysql_conn_mgr_superuser_sticky = SUPERUSER_STICKY_DEFAULT;
 
   // CQL and Redis settings, will be reset before each test via resetSettings method.
   protected boolean startCqlProxy = false;
@@ -445,12 +448,37 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
   protected Connection createTestRole() throws Exception {
     try (Connection initialConnection = getConnectionBuilder().withUser(DEFAULT_PG_USER).connect();
          Statement statement = initialConnection.createStatement()) {
-        statement.execute(
+        executeSetupStatementWithConflictRetry(statement,
             String.format("CREATE ROLE %s SUPERUSER CREATEROLE CREATEDB BYPASSRLS LOGIN ",
                           TEST_PG_USER));
     }
 
     return getConnectionBuilder().connect();
+  }
+
+  /**
+   * Executes a cluster-setup DDL statement, retrying on a transient serialization conflict.
+   *
+   * With ysql_yb_enable_listen_notify enabled, the background LISTEN/NOTIFY bootstrap DDL bumps
+   * pg_yb_catalog_version concurrently with the first setup statements. Both are max-priority DDL
+   * transactions, so the setup statement may lose the race and fail with a serialization conflict
+   * (SERIALIZATION_FAILURE_PSQL_STATE). Retrying matches standard YSQL client behavior and is a
+   * no-op when no background DDL is running.
+   */
+  private void executeSetupStatementWithConflictRetry(Statement statement, String sql)
+      throws SQLException {
+    for (int attempt = 1; ; ++attempt) {
+      try {
+        statement.execute(sql);
+        return;
+      } catch (SQLException ex) {
+        if (attempt >= 10 || !SERIALIZATION_FAILURE_PSQL_STATE.equals(ex.getSQLState())) {
+          throw ex;
+        }
+        LOG.info("Setup statement hit serialization conflict, retrying (attempt " + attempt +
+                 "): " + sql);
+      }
+    }
   }
 
   public void verifyClusterAcceptsPGConnections(long timeoutMs) throws Exception {
@@ -490,7 +518,7 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
 
   private void allowSchemaPublic() throws Exception {
     try (Statement statement = connection.createStatement()) {
-      statement.execute("GRANT ALL ON SCHEMA public TO public");
+      executeSetupStatementWithConflictRetry(statement, "GRANT ALL ON SCHEMA public TO public");
     }
   }
 
@@ -554,6 +582,16 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
   public void cleanUpAfter() throws Exception {
     LOG.info("Cleaning up after {}", getCurrentTestMethodName());
     markClusterNeedsRecreation();
+  }
+
+  /*
+   * The cluster recreated for the next test method is built from these statics, which the
+   * *AndRestartCluster helpers change. Kept apart from cleanUpAfter, which subclasses override.
+   */
+  @After
+  public void resetClusterCustomizations() {
+    warmupMode = WARMUP_MODE_DEFAULT;
+    ysql_conn_mgr_superuser_sticky = SUPERUSER_STICKY_DEFAULT;
   }
 
   public String formatPGId(String str) {

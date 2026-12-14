@@ -290,7 +290,7 @@ const std::string& Master::permanent_uuid() const {
 void Master::SetupAsyncClientInit(client::AsyncClientInitializer* async_client_init) {
   async_client_init->builder()
       .set_master_address_flag_name("master_addresses")
-      .default_admin_operation_timeout(MonoDelta::FromMilliseconds(FLAGS_master_rpc_timeout_ms))
+      .default_admin_operation_timeout(default_client_timeout())
       .AddMasterAddressSource([this] {
         return catalog_manager_->GetMasterAddresses();
   });
@@ -538,6 +538,10 @@ Status Master::ListMasters(std::vector<ServerEntryPB>* masters) const {
       return STATUS(NotFound, "No raft config found.");
   }
 
+  // Per-follower heartbeat delay; empty unless this master is the Raft leader.
+  const auto follower_heartbeat_delay_map =
+      catalog_manager_impl()->GetMasterFollowerHeartbeatDelaysMs();
+
   for (const RaftPeerPB& peer : cpb.config().peers()) {
     // Get all network addresses associated with this peer master
     std::vector<HostPort> addrs;
@@ -571,6 +575,13 @@ Status Master::ListMasters(std::vector<ServerEntryPB>* masters) const {
       reg->mutable_private_rpc_addresses()->CopyFrom(peer.last_known_private_addr());
       reg->mutable_broadcast_addresses()->CopyFrom(peer.last_known_broadcast_addr());
     }
+
+    // Annotate with heartbeat delay when this master is the leader.
+    const auto it = follower_heartbeat_delay_map.find(peer.permanent_uuid());
+    if (it != follower_heartbeat_delay_map.end()) {
+      peer_entry.set_heartbeat_delay_ms(it->second);
+    }
+
     masters->push_back(peer_entry);
   }
 
@@ -773,9 +784,16 @@ Status Master::ReloadKeysAndCertificates() {
     return Status::OK();
   }
 
-  return rpc::ReloadSecureContextKeysAndCertificates(
+  RETURN_NOT_OK(rpc::ReloadSecureContextKeysAndCertificates(
       secure_context_.get(), fs_manager_->GetDefaultRootDir(), rpc::SecureContextType::kInternal,
-      options_.HostsString());
+      options_.HostsString()));
+
+  // The clients of source universes cached per replication group load their own copy of the node
+  // certificate.
+  for (const auto& universe : catalog_manager_impl()->GetAllUniverseReplications()) {
+    RETURN_NOT_OK(universe->ReloadCertificates());
+  }
+  return Status::OK();
 }
 
 std::string Master::GetCertificateDetails() {

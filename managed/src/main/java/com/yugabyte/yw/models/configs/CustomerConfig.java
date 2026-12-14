@@ -29,6 +29,7 @@ import com.yugabyte.yw.models.configs.data.CustomerConfigStorageOCIData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageS3Data;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageS3Data.ProxySetting;
 import com.yugabyte.yw.models.helpers.CommonUtils;
+import com.yugabyte.yw.models.helpers.CustomerConfigConsts;
 import io.ebean.Finder;
 import io.ebean.Model;
 import io.ebean.annotation.DbJson;
@@ -53,9 +54,9 @@ import javax.validation.constraints.Size;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
 import lombok.experimental.Accessors;
+import org.apache.commons.collections4.CollectionUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.util.CollectionUtils;
 import play.libs.Json;
 
 @Entity
@@ -71,6 +72,10 @@ public class CustomerConfig extends Model {
   public static final String SMTP_INFO = "smtp info";
   public static final String PASSWORD_POLICY = "password policy";
   public static final String CALLHOME_PREFERENCES = "callhome level";
+
+  // Maps array field name → the keys within each element used to match originals on update.
+  public static final Map<String, List<String>> ARRAY_IDENTITY_FIELDS =
+      CustomerConfigConsts.STORAGE_CONFIG_ARRAY_MERGE_FIELDS;
 
   public enum ConfigType {
     @EnumValue("STORAGE")
@@ -199,7 +204,7 @@ public class CustomerConfig extends Model {
   }
 
   public CustomerConfig unmaskAndSetData(ObjectNode data) {
-    this.setData(CommonUtils.unmaskJsonObject(this.getData(), data));
+    this.setData(CommonUtils.unmaskJsonObject(this.getData(), data, ARRAY_IDENTITY_FIELDS));
     return this;
   }
 

@@ -37,6 +37,7 @@ import com.yugabyte.yw.common.certmgmt.CertConfigType;
 import com.yugabyte.yw.common.certmgmt.CertificateDetails;
 import com.yugabyte.yw.common.certmgmt.CertificateHelper;
 import com.yugabyte.yw.common.certmgmt.EncryptionInTransitUtil;
+import com.yugabyte.yw.common.certmgmt.RpcClientCert;
 import com.yugabyte.yw.common.certmgmt.providers.CertificateProviderInterface;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
@@ -254,8 +255,17 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     // The target cluster's config.
     public Map<String, String> config = null;
 
-    // YBC server name
+    // YBC server name (NodeDetails.nodeName at the time this params was built).
+    // Kept for backward compatibility and for logging (getTaskDetails). Prefer
+    // resolving the target NodeDetails via {@link #nodeUuid} below, which stays
+    // stable across processNodeInfo re-runs even when nodeName changes (e.g.
+    // after a provider mod that flips PlacementInfoUtil.isMultiAZ(provider)).
     public String ybcServerName = null;
+    // Stable NodeDetails identifier used by COPY_PACKAGE / YBC_ACTION lookups.
+    // Populated alongside ybcServerName by callers in UniverseTaskBase. When
+    // set, the subtask resolves the node by UUID first and only falls back to
+    // ybcServerName for legacy subtasks queued before this field existed.
+    public UUID nodeUuid = null;
     public Map<String, String> ybcGflags = new HashMap<>();
     public String command = null;
     public String azCode = null;
@@ -270,7 +280,7 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     // Telemetry export state to render into the otel collector overrides, populated via
     // KubernetesTaskBase.getDesiredTelemetryConfig: the persisted export_telemetry_config row for
     // regular helm flows, or the desired state while the export-telemetry configure task runs.
-    // When null (no persisted row yet), helm overrides fall back to the userIntent copies.
+    // When null (no persisted row yet), helm overrides render no telemetry export.
     public TelemetryConfig telemetryConfig = null;
     // Only set false for create universe case initially
     public boolean masterJoinExistingCluster = true;
@@ -351,6 +361,27 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     return podName + "_" + commandType + "_started";
   }
 
+  /**
+   * Resolves the target NodeDetails for COPY_PACKAGE / YBC_ACTION subtasks.
+   *
+   * <p>Prefers a lookup by the stable {@link Params#nodeUuid} so it survives a rename of {@link
+   * NodeDetails#nodeName} between subtask queuing and execution (for example, a provider edit that
+   * adds a region flips {@code PlacementInfoUtil.isMultiAZ(provider)} to true, which causes {@code
+   * processNodeInfo} to rebuild the node set with new names). Falls back to {@link
+   * Params#ybcServerName} for backward compatibility with subtasks queued before {@code nodeUuid}
+   * was populated. May return {@code null} if neither lookup succeeds; callers are expected to
+   * handle that as they did before this helper existed.
+   */
+  private NodeDetails resolveTargetNode(Universe universe) {
+    if (taskParams().nodeUuid != null) {
+      NodeDetails byUuid = universe.getNodeByUuid(taskParams().nodeUuid);
+      if (byUuid != null) {
+        return byUuid;
+      }
+    }
+    return universe.getNode(taskParams().ybcServerName);
+  }
+
   @Override
   public void run() {
     if (getTaskUUID() != null) {
@@ -370,10 +401,13 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
           pi = universe.getUniverseDetails().getPrimaryCluster().placementInfo;
         }
       }
-      Map<String, Map<String, String>> k8sConfigMap =
-          KubernetesUtil.getKubernetesConfigPerPodName(
-              pi, Collections.singleton(universe.getNode(taskParams().ybcServerName)));
-      config = k8sConfigMap.get(taskParams().ybcServerName);
+      NodeDetails targetNode = resolveTargetNode(universe);
+      config = null;
+      if (targetNode != null) {
+        Map<String, Map<String, String>> k8sConfigMap =
+            KubernetesUtil.getKubernetesConfigPerPodName(pi, Collections.singleton(targetNode));
+        config = k8sConfigMap.get(targetNode.nodeName);
+      }
       if (config == null) {
         config = getConfig();
       }
@@ -551,13 +585,13 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         break;
       case COPY_PACKAGE:
         u = Universe.getOrBadRequest(taskParams().getUniverseUUID());
-        NodeDetails nodeDetails = u.getNode(taskParams().ybcServerName);
+        NodeDetails nodeDetails = resolveTargetNode(u);
         ybcManager.copyYbcPackagesOnK8s(
             config, u, nodeDetails, taskParams().getYbcSoftwareVersion(), taskParams().ybcGflags);
         break;
       case YBC_ACTION:
         u = Universe.getOrBadRequest(taskParams().getUniverseUUID());
-        nodeDetails = u.getNode(taskParams().ybcServerName);
+        nodeDetails = resolveTargetNode(u);
         List<String> commandArgs =
             Arrays.asList(
                 "/bin/bash",
@@ -675,9 +709,9 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         // chart as a prefix, we are removing the yb-<server>-N part
         // from it. It is blank in case of old naming style.
         pod.put("helmFullNameWithSuffix", hostname.substring(0, ybIdx));
-        // We leave out the Helm name prefix from the pod hostname,
-        // and use the name like yb-<server>-N[_<az-name>] as nodeName
-        // i.e. yb-master-0, and yb-master-0_az1 in case of multi-az.
+        // We leave out the Helm name prefix from the pod hostname and use the name
+        // yb-<server>-N_<az-name> (e.g. yb-master-0_az1) as nodeName in
+        // multi-AZ case, yb-<server>-N (e.g. yb-master-0) as nodeName in single-AZ case.
         String nodeName = hostname.substring(ybIdx, hostname.length());
         nodeName = isMultiAz ? String.format("%s_%s", nodeName, azName) : nodeName;
 
@@ -701,6 +735,21 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
                       ? universe.getUniverseDetails().getReadOnlyClusters().get(0).uuid
                       : universe.getUniverseDetails().getPrimaryCluster().uuid);
           NodeDetails defaultNode = defaultNodes.iterator().next();
+          // Preserve the existing nodeUuid across processNodeInfo re-runs so that
+          // subtasks captured by UUID (KubernetesCommandExecutor.Params.nodeUuid)
+          // still resolve after a rename (e.g. after a provider mod that flips
+          // PlacementInfoUtil.isMultiAZ(provider) - which would rebuild
+          // NodeDetails.nodeName from scratch below). Key on the pod hostname,
+          // which is derived from the immutable statefulset ordinal + AZ.
+          Map<String, UUID> podNameToExistingNodeUuid = new HashMap<>();
+          for (NodeDetails existing : defaultNodes) {
+            if (existing.cloudInfo != null
+                && StringUtils.isNotBlank(existing.cloudInfo.kubernetesPodName)
+                && existing.nodeUuid != null) {
+              podNameToExistingNodeUuid.put(
+                  existing.cloudInfo.kubernetesPodName, existing.nodeUuid);
+            }
+          }
           Set<NodeDetails> nodeDetailsSet = new HashSet<>();
           Iterator<Map.Entry<String, JsonNode>> iter = pods.fields();
           Map<String, String> azConfig;
@@ -771,6 +820,16 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
                 taskParams().isReadOnlyCluster
                     ? String.format("%s%s", nodeName, Universe.READONLY)
                     : nodeName;
+            // Prefer the previously-assigned UUID so subtask lookups by
+            // nodeUuid keep working even after a rename; only generate a fresh
+            // one for pods we haven't seen before. Deriving from
+            // (universeUuid, initial nodeName) mirrors setCloudNodeUuids for
+            // non-K8s clouds - stable and reproducible.
+            UUID preservedUuid = podNameToExistingNodeUuid.get(hostname);
+            nodeDetail.nodeUuid =
+                preservedUuid != null
+                    ? preservedUuid
+                    : Util.generateNodeUUID(u.getUniverseUUID(), nodeDetail.nodeName);
             nodeDetailsSet.add(nodeDetail);
           }
           // Remove existing cluster nodes and add nodeDetailsSet
@@ -828,6 +887,16 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
               .getCertChecksum(
                   taskParams().namespace, taskParams().helmReleaseName, taskParams().config);
     }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> getOrCreateMap(Map<String, Object> parent, String key) {
+    Object value = parent.get(key);
+    if (!(value instanceof Map)) {
+      value = new HashMap<String, Object>();
+      parent.put(key, value);
+    }
+    return (Map<String, Object>) value;
   }
 
   private String generateHelmOverride() {
@@ -1276,6 +1345,9 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     if (taskParams().masterJoinExistingCluster) {
       masterGFlags.put(GFlagsUtil.MASTER_JOIN_EXISTING_UNIVERSE, "true");
     }
+    if (primaryClusterIntent.useNodeToNodeClientCerts) {
+      masterGFlags.put(GFlagsUtil.USE_CLIENT_CERTIFICATES, "true");
+    }
     if (primaryClusterIntent.enableYSQL) {
       if (primaryClusterIntent.enableYSQLAuth) {
         masterGFlags.put("ysql_enable_auth", "true");
@@ -1287,7 +1359,7 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
            * https://docs.google.com/document/d/1SJzZJrAqc0wkXTCuMS7UKi1-5xEuYQKCOOa3QWYpMeM/edit
            */
           GFlagsUtil.processHbaConfFlagIfRequired(
-              null, masterGFlags, confGetter, taskUniverseDetails.getUniverseUUID());
+              null, masterGFlags, confGetter, taskUniverseDetails.getUniverseUUID(), placementUuid);
         }
         GFlagsUtil.mergeCSVs(
             masterGFlags,
@@ -1386,6 +1458,9 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     if (primaryClusterIntent.enableYCQL && primaryClusterIntent.enableYCQLAuth) {
       tserverGFlags.put("use_cassandra_authentication", "true");
     }
+    if (primaryClusterIntent.useNodeToNodeClientCerts) {
+      tserverGFlags.put(GFlagsUtil.USE_CLIENT_CERTIFICATES, "true");
+    }
     if (placementCloud != null && tserverGFlags.get("placement_cloud") == null) {
       tserverGFlags.put("placement_cloud", placementCloud);
     }
@@ -1432,17 +1507,12 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
       // Only audit/query logging contribute PostgreSQL settings; don't touch the gflag for
       // metrics-only or log-only (master/tserver glog) configs.
       if (telemetryConfig.requiresYsqlPgConfCsv()) {
-        String combinedPGConfCSV =
-            GFlagsUtil.mergeCSVs(
-                tserverGFlags.getOrDefault(GFlagsUtil.YSQL_PG_CONF_CSV, ""),
-                GFlagsUtil.getYsqlPgConfCsv(telemetryConfig.getAuditLogConfig()),
-                true);
-        combinedPGConfCSV =
-            GFlagsUtil.mergeCSVs(
-                combinedPGConfCSV,
-                GFlagsUtil.getYsqlPgConfCsv(telemetryConfig.getQueryLogConfig()),
-                true);
-        tserverGFlags.put(GFlagsUtil.YSQL_PG_CONF_CSV, combinedPGConfCSV);
+        tserverGFlags.put(
+            GFlagsUtil.YSQL_PG_CONF_CSV,
+            GFlagsUtil.overrideWithTelemetryYsqlPgConfCsv(
+                tserverGFlags.get(GFlagsUtil.YSQL_PG_CONF_CSV),
+                GFlagsUtil.getYsqlPgConfCsv(
+                    telemetryConfig.getAuditLogConfig(), telemetryConfig.getQueryLogConfig())));
       }
       String logLinePrefix =
           GFlagsUtil.getLogLinePrefix(
@@ -1503,6 +1573,9 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
               (long) Math.ceil(Double.parseDouble(tserverResource.get("cpu").toString())));
       ybcGflags.putAll(
           GFlagsUtil.getCommonYbcGflags(confGetter, universeFromDB, hardwareConcurrencyStr));
+      if (RpcClientCert.isClientCertRequired(universeFromDB)) {
+        ybcGflags.put(GFlagsUtil.YBC_REQUIRE_CLIENT_CERTIFICATES, "true");
+      }
       ybcGflags.putAll(primaryClusterIntent.ybcFlags);
       gflagOverrides.put("ybc", ybcGflags);
     }
@@ -1542,6 +1615,36 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
                   + "/yw-data/.pgpass"));
       masterOverrides.put("extraEnv", masterExtraEnv);
     }
+
+    // Tell k8s_parent.py the exact suffix that YBA puts after "yb-<server>-N" in
+    // NodeDetails.nodeName, so the pod's EXPORTED_INSTANCE / --metric_node_name
+    // matches the YBA node name used for Prometheus filtering:
+    //   ""                single-AZ primary
+    //   "_<az>"           multi-AZ  primary
+    //   "-readonly"       single-AZ RR
+    //   "_<az>-readonly"  multi-AZ RR
+    // We use PlacementInfoUtil.isMultiAZ(provider) (the same call site
+    // processNodeInfo uses to decide whether to append "_<az>" to nodeName),
+    // NOT the local isMultiAz variable above which is forced true for RR
+    // clusters at line ~851 for helm/partial-universe reasons.
+    String metricSuffixAzPart =
+        PlacementInfoUtil.isMultiAZ(provider) && StringUtils.isNotBlank(placementZone)
+            ? "_" + placementZone
+            : "";
+    String metricSuffixRrPart = taskParams().isReadOnlyCluster ? Universe.READONLY : "";
+    String metricNodeNameSuffix = metricSuffixAzPart + metricSuffixRrPart;
+    Map<String, String> metricSuffixEnv =
+        ImmutableMap.of("name", "YB_METRIC_NODE_NAME_SUFFIX", "value", metricNodeNameSuffix);
+    @SuppressWarnings("unchecked")
+    List<Object> tserverExtraEnvForMetricSuffix =
+        (List<Object>) tserverOverrides.computeIfAbsent("extraEnv", k -> new ArrayList<>());
+    tserverExtraEnvForMetricSuffix.add(metricSuffixEnv);
+    // RR K8s deployments have no masters, but keeping this on masterOverrides
+    // for primary clusters keeps master pods' EXPORTED_INSTANCE aligned too.
+    @SuppressWarnings("unchecked")
+    List<Object> masterExtraEnvForMetricSuffix =
+        (List<Object>) masterOverrides.computeIfAbsent("extraEnv", k -> new ArrayList<>());
+    masterExtraEnvForMetricSuffix.add(metricSuffixEnv);
 
     if (!masterOverrides.isEmpty()) {
       overrides.put("master", masterOverrides);
@@ -1640,15 +1743,28 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         HelmUtils.mergeYaml(overrides, azOverrides);
       }
     } catch (IOException e) {
-      log.error(
-          String.format(
-              "Error in writing overrides map to string or string to map: "
-                  + "universe overrides: %s, azOverrides: %s",
-              taskParams().universeOverrides, taskParams().azOverrides),
-          e);
+      // The overrides can hold secrets, so they are not logged.
+      log.error("Error in writing overrides map to string or string to map", e);
       throw new RuntimeException("Error in writing overrides map to string.");
     }
     // TODO gflags which have precedence over helm overrides should be merged here.
+    // Provider overrides are never validated, so for client certs the setting decides,
+    // since YBA presents a client cert only when it is on. While on, also drop the identity checks
+    // YBA's client cert can't pass. While off, only an override that set the gflag is changed, so
+    // other universes' gflags checksum, and with it their pods, stay as they were.
+    for (String server : List.of("master", "tserver")) {
+      if (primaryClusterIntent.useNodeToNodeClientCerts) {
+        Map<String, Object> serverGFlags =
+            getOrCreateMap(getOrCreateMap(overrides, "gflags"), server);
+        serverGFlags.put(GFlagsUtil.USE_CLIENT_CERTIFICATES, "true");
+        serverGFlags.remove(GFlagsUtil.NODE_TO_NODE_REQUIRED_UID);
+        serverGFlags.remove(GFlagsUtil.VERIFY_CLIENT_ENDPOINT);
+      } else if (overrides.get("gflags") instanceof Map<?, ?> gflags
+          && gflags.get(server) instanceof Map<?, ?> serverGFlags
+          && serverGFlags.containsKey(GFlagsUtil.USE_CLIENT_CERTIFICATES)) {
+        ((Map<String, Object>) serverGFlags).put(GFlagsUtil.USE_CLIENT_CERTIFICATES, "false");
+      }
+    }
 
     // For single AZ azUUID may be null, use non-null values
     UUID azUuid =
@@ -1979,7 +2095,8 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
       Map<String, Object> values = defaultValuesYaml.load(defaultValuesStr);
       // apply overrides on the helm chart default values
       HelmUtils.mergeYaml(values, overrides);
-      log.trace("Running validations on merged yaml: {}", values);
+      // The values hold the gflags, overrides and TLS keys, so they are not logged.
+      log.trace("Running validations on merged yaml");
       // run any validations against the final values for helm install/upgrade
       // allow K8SCertManager cert type only with override
       allowK8SCertManagerOnlyWithOverride(values);

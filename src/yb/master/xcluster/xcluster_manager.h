@@ -100,7 +100,7 @@ class XClusterManager : public XClusterManagerIf,
   Status GetXClusterSafeTime(
       const GetXClusterSafeTimeRequestPB* req, GetXClusterSafeTimeResponsePB* resp,
       rpc::RpcContext* rpc, const LeaderEpoch& epoch);
-  Result<std::optional<HybridTime>> TryGetXClusterSafeTimeForBackfill(
+  Result<XClusterBackfillDecision> TryGetXClusterInfoForIndexBackfill(
       const std::vector<TableId>& index_table_ids, const TableInfoPtr& indexed_table,
       const LeaderEpoch& epoch) const override;
 
@@ -231,6 +231,14 @@ class XClusterManager : public XClusterManagerIf,
       const RepairOutboundXClusterReplicationGroupRemoveTableRequestPB* req,
       RepairOutboundXClusterReplicationGroupRemoveTableResponsePB* resp, rpc::RpcContext* rpc,
       const LeaderEpoch& epoch);
+  Status DeleteXClusterWalAnchorStreams(
+      const DeleteXClusterWalAnchorStreamsRequestPB* req,
+      DeleteXClusterWalAnchorStreamsResponsePB* resp, rpc::RpcContext* rpc,
+      const LeaderEpoch& epoch);
+  Status RecordXClusterStreamBootstrapInfo(
+      const RecordXClusterStreamBootstrapInfoRequestPB* req,
+      RecordXClusterStreamBootstrapInfoResponsePB* resp, rpc::RpcContext* rpc,
+      const LeaderEpoch& epoch);
   Status GetXClusterOutboundReplicationGroups(
       const GetXClusterOutboundReplicationGroupsRequestPB* req,
       GetXClusterOutboundReplicationGroupsResponsePB* resp, rpc::RpcContext* rpc,
@@ -264,6 +272,8 @@ class XClusterManager : public XClusterManagerIf,
 
   Status ClearXClusterFieldsAfterYsqlDDL(
       TableInfoPtr table_info, SysTablesEntryPB& table_pb, const LeaderEpoch& epoch) override;
+
+  void MarkWalAnchorDeletionPending(const TableId& table_id) override;
 
   void NotifyAutoFlagsConfigChanged() override;
 

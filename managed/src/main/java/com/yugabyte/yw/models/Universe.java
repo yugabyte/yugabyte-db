@@ -21,6 +21,7 @@ import com.yugabyte.yw.common.RedactingService;
 import com.yugabyte.yw.common.RedactingService.RedactionTarget;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.concurrent.KeyLock;
+import com.yugabyte.yw.common.config.RuntimeConfigCacheInvalidator;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.SpecificGFlags.PerProcessFlags;
 import com.yugabyte.yw.common.inject.StaticInjectorHolder;
@@ -205,8 +206,12 @@ public class Universe extends Model {
   @Transient private UniverseDefinitionTaskParams universeDetails;
 
   public void setUniverseDetails(UniverseDefinitionTaskParams details) {
-    universeDetailsJson = Json.stringify(Json.toJson(details));
+    universeDetailsJson = toStoredDetailsJson(details);
     universeDetails = details;
+  }
+
+  private static String toStoredDetailsJson(UniverseDefinitionTaskParams details) {
+    return Json.stringify(RedactingService.filterSecretFieldsForStorage(Json.toJson(details)));
   }
 
   public void resetVersion() {
@@ -290,10 +295,7 @@ public class Universe extends Model {
     universe.setCustomerId(customerId);
     // Create the default universe details. This should be updated after creation.
     universe.universeDetails = taskParams;
-    universe.universeDetailsJson =
-        Json.stringify(
-            RedactingService.filterSecretFields(
-                Json.toJson(universe.universeDetails), RedactionTarget.APIS));
+    universe.universeDetailsJson = toStoredDetailsJson(universe.universeDetails);
     universe.swamperConfigWritten = true;
     LOG.info(
         "Created db entry for universe {} [{}]", universe.getName(), universe.getUniverseUUID());
@@ -663,6 +665,31 @@ public class Universe extends Model {
     Collection<NodeDetails> nodes = getNodes();
     for (NodeDetails node : nodes) {
       if (node.nodeName != null && node.nodeName.equals(nodeName)) {
+        return Optional.of(node);
+      }
+    }
+    return Optional.empty();
+  }
+
+  /**
+   * Returns details about a single node in the universe, looked up by its stable node UUID.
+   *
+   * <p>Prefer this over {@link #getNode(String)} for K8s subtasks whose node reference can outlive
+   * a rename of {@code NodeDetails.nodeName} (see {@code KubernetesCommandExecutor.processNodeInfo}
+   * which can rebuild the node set when {@code PlacementInfoUtil.isMultiAZ(provider)} flips).
+   *
+   * @return details about a node, null if it does not exist.
+   */
+  public NodeDetails getNodeByUuid(UUID nodeUuid) {
+    return maybeGetNodeByUuid(nodeUuid).orElse(null);
+  }
+
+  public Optional<NodeDetails> maybeGetNodeByUuid(UUID nodeUuid) {
+    if (nodeUuid == null) {
+      return Optional.empty();
+    }
+    for (NodeDetails node : getNodes()) {
+      if (nodeUuid.equals(node.nodeUuid)) {
         return Optional.of(node);
       }
     }
@@ -1085,10 +1112,7 @@ public class Universe extends Model {
    */
   public void save(boolean incrementVersion) {
     // Update the universe details json.
-    this.universeDetailsJson =
-        Json.stringify(
-            RedactingService.filterSecretFields(
-                Json.toJson(universeDetails), RedactionTarget.APIS));
+    this.universeDetailsJson = toStoredDetailsJson(universeDetails);
     this.setVersion(incrementVersion ? this.getVersion() + 1 : this.getVersion());
     super.save();
   }
@@ -1397,6 +1421,7 @@ public class Universe extends Model {
   @PostRemove
   public void cleanupUniverse() {
     RoleBindingUtil.cleanupRoleBindings(ResourceType.UNIVERSE, this.getUniverseUUID());
+    RuntimeConfigCacheInvalidator.invalidateScopeForDeletedEntity(getUniverseUUID());
   }
 
   @JsonIgnore

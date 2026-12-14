@@ -31,6 +31,7 @@ class Cache;
 }
 
 DECLARE_bool(TEST_vector_index_exact);
+DECLARE_bool(TEST_vector_index_insert_out_of_memory);
 
 namespace yb::vector_index {
 
@@ -77,6 +78,10 @@ class IndexWrapperBase : public VectorIndexIf<Vector, DistanceResult> {
     if (immutable_) {
       return STATUS_FORMAT(IllegalState, "Attempt to insert value to immutable vector");
     }
+    if (PREDICT_FALSE(FLAGS_TEST_vector_index_insert_out_of_memory)) {
+      return STATUS_FORMAT(
+          ServiceUnavailable, "TEST: not enough memory to insert vector $0", vector_id);
+    }
     if (PREDICT_FALSE(FLAGS_TEST_vector_index_exact)) {
       std::unique_lock lock(TEST_search_exact_mutex_);
       return impl().DoInsert(vector_id, v);
@@ -119,11 +124,13 @@ class IndexWrapperBase : public VectorIndexIf<Vector, DistanceResult> {
     return impl().DoSearch(query_vector, options);
   }
 
-  std::vector<VectorWithDistance<DistanceResult>> SearchExact(
+  Result<std::vector<VectorWithDistance<DistanceResult>>> SearchExact(
       const Vector& query_vector, const SearchOptions& options) const {
     using Entry = VectorWithDistance<DistanceResult>;
     rocksdb::BinaryHeap<Entry> top;
-    for (const auto& [vector_id, vector] : *this) {
+    auto it = this->CreateIterator();
+    for (; it->Valid(); it->Next()) {
+      const auto& [vector_id, vector] = it->Entry();
       if (options.filter && !options.filter(vector_id)) {
         continue;
       }
@@ -134,6 +141,7 @@ class IndexWrapperBase : public VectorIndexIf<Vector, DistanceResult> {
         top.replace_top(element);
       }
     }
+    RETURN_NOT_OK(it->status());
     return MakeResult<DistanceResult>(options.max_num_results, top.data());
   }
 

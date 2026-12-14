@@ -50,6 +50,7 @@
 #include "yb/docdb/docdb_rocksdb_util.h"
 #include "yb/docdb/docdb_statistics.h"
 #include "yb/docdb/intent_aware_iterator.h"
+#include "yb/docdb/pgsql_read_request_ybctid_provider.h"
 #include "yb/docdb/ql_storage_interface.h"
 
 #include "yb/dockv/doc_path.h"
@@ -145,6 +146,12 @@ DEFINE_RUNTIME_bool(vector_index_skip_filter_check, false,
 DEFINE_RUNTIME_bool(vector_index_no_deletions_skip_filter_check, true,
     "Whether to skip filter check during vector index search if table does not have "
     "updates/deletions.");
+
+DEFINE_RUNTIME_AUTO_bool(legacy_ybctid_batch_pagination, kLocalVolatile, true, false,
+    "Whether ybctid batch returns batch_arg_count to paginate. "
+    "In legacy mode batch_arg_count is returned when it is tablet split safe: the scan bound is "
+    "before the current tablet bound. If legacy mode is off, ybctid batch populates "
+    "the batch_keys_processed field of the paging_state.");
 
 DECLARE_uint64(rpc_max_message_size);
 DECLARE_double(max_buffer_size_to_rpc_limit_ratio);
@@ -685,6 +692,11 @@ concept BoundsProvider = requires(T& key_provider) {
 };
 
 template <typename T>
+concept PagingStateProvider = requires(T& key_provider) {
+    { key_provider.UpdatePagingState() } -> std::same_as<Status>;
+};
+
+template <typename T>
 YbctidBounds Bounds(const T& key_provider) {
   if constexpr (BoundsProvider<T>) {
     return key_provider.Bounds();
@@ -872,18 +884,45 @@ std::string DocDbStatsToString(const DocDBStatistics* doc_db_stats) {
   return ss.str();
 }
 
+// Returns the keys of the rows with intents visible at the read time, in key order.
+Result<std::vector<std::string>> ReadIntentRowKeys(
+    const PgsqlReadOperationData& data, ReadRestartData& read_restart_data) {
+  std::unique_ptr<YQLRowwiseIteratorIf> iterator_holder;
+  FilteringIterator iterator(&iterator_holder);
+  auto projection = CreateProjection(data.doc_read_context.schema(), data.request);
+  RETURN_NOT_OK(iterator.InitForYbctid(data, projection, data.doc_read_context, {}));
+  auto& iterator_impl = down_cast<DocRowwiseIterator&>(iterator.impl());
+  iterator_impl.Refresh(SeekFilter::kIntentsOnly);
+  iterator_impl.Seek(Slice());
+  std::vector<std::string> result;
+  dockv::PgTableRow row(projection);
+  // TODO(vector_index) Use limit during prefetch.
+  while (VERIFY_RESULT(iterator_impl.PgFetchNext(&row))) {
+    result.push_back(iterator_impl.GetTupleId().ToBuffer());
+  }
+  read_restart_data.MakeAtLeast(VERIFY_RESULT(iterator_impl.GetReadRestartData()));
+  return result;
+}
+
+// Whether key is among intent_keys, see ReadIntentRowKeys.
+bool IsIntentRow(const std::vector<std::string>& intent_keys, Slice key) {
+  return std::binary_search(
+      intent_keys.begin(), intent_keys.end(), key, [](Slice lhs, Slice rhs) { return lhs < rhs; });
+}
+
 class VectorIndexKeyProvider {
  public:
   VectorIndexKeyProvider(
       DocVectorIndexSearchResult& search_result, PgsqlResponseMsg& response,
-      DocVectorIndex& vector_index, Slice vector_slice, size_t num_top_vectors_to_remove,
-      size_t max_results, WriteBuffer& result_buffer)
+      DocVectorIndex& vector_index, Slice vector_slice, const std::vector<std::string>& intent_keys,
+      size_t num_top_vectors_to_remove, size_t max_results, WriteBuffer& result_buffer)
       : could_have_more_data_(search_result.could_have_more_data),
         result_entries_(search_result.entries), response_(response), vector_index_(vector_index),
-        vector_slice_(vector_slice), num_top_vectors_to_remove_(num_top_vectors_to_remove),
-        max_results_(max_results), result_buffer_(result_buffer) {}
+        vector_slice_(vector_slice), intent_keys_(intent_keys),
+        num_top_vectors_to_remove_(num_top_vectors_to_remove), max_results_(max_results),
+        result_buffer_(result_buffer) {}
 
-  Slice FetchKey() {
+  Result<Slice> FetchKey() {
     if (index_ >= result_entries_.size()) {
       VLOG_WITH_FUNC(4) << vector_index_.ToString()
                         << ", returned: " << response_.vector_index_distances().size()
@@ -901,43 +940,9 @@ class VectorIndexKeyProvider {
   }
 
   Status Prefetch(FilteringIterator& iterator, const dockv::ReaderProjection& projection) {
-    auto& iterator_impl = down_cast<DocRowwiseIterator&>(iterator.impl());
-    iterator_impl.Refresh(SeekFilter::kIntentsOnly);
-    iterator_impl.Seek(Slice());
-
-    auto indexed_column_index = projection.ColumnIdxById(vector_index_.column_id());
-    RSTATUS_DCHECK(indexed_column_index != dockv::ReaderProjection::kNotFoundIndex, Corruption,
-                   "Indexed column ($0) not found in projection: $1",
-                   vector_index_.column_id(), projection);
-    // TODO(vector_index) Use limit during prefetch.
-    dockv::PgTableRow table_row(projection);
-    size_t num_index_entries = result_entries_.size();
-    // Keys of the rows with intents, in key order.
-    std::vector<KeyBuffer> intent_keys;
-    while (VERIFY_RESULT(iterator.FetchNextMatch(&table_row))) {
-      intent_keys.emplace_back(iterator.impl().GetTupleId());
-      auto vector_value = table_row.GetValueByIndex(indexed_column_index);
-      if (!vector_value) {
-        // A row with a NULL vector is not a search result.
-        continue;
-      }
-      auto encoded_value = dockv::EncodedDocVectorValue::FromSlice(vector_value->binary_value());
-      result_entries_.push_back(DocVectorIndexSearchResultEntry {
-        // TODO(vector_index) Avoid decoding vector_slice for each vector
-        .encoded_distance = VERIFY_RESULT(vector_index_.Distance(
-            vector_slice_, encoded_value.data)),
-        .key = KeyBuffer(iterator.impl().GetTupleId()),
-      });
+    if (!intent_keys_.empty()) {
+      RETURN_NOT_OK(ReplaceIntentRows(iterator, projection));
     }
-    found_intents_ = result_entries_.size() - num_index_entries;
-    // Until a transaction is applied, the index keeps the vectors it replaced. So rows with intents
-    // replace their index entries.
-    auto index_end = result_entries_.begin() + num_index_entries;
-    result_entries_.erase(
-        std::remove_if(result_entries_.begin(), index_end, [&intent_keys](const auto& entry) {
-          return std::binary_search(intent_keys.begin(), intent_keys.end(), entry.key);
-        }),
-        index_end);
     prefetch_done_time_ = MonoTime::Now();
 
     auto cmp_keys = [](const auto& lhs, const auto& rhs) {
@@ -946,8 +951,8 @@ class VectorIndexKeyProvider {
     std::ranges::sort(result_entries_, cmp_keys);
 
     // Simulates reverse-mapping misses shrinking the result entries below the skip count.
-    // There are several scenarios where this can happen in production, for example: rows with
-    // intents replacing their index entries, reverse-mapping misses, etc.
+    // There are several scenarios where this can happen in production, for example: reverse-mapping
+    // misses, rows with intents that no longer match the filter, etc.
     if (TEST_vector_index_clear_result_entries_once && num_top_vectors_to_remove_ > 0) {
       result_entries_.clear();
       ANNOTATE_UNPROTECTED_WRITE(TEST_vector_index_clear_result_entries_once) = false;
@@ -959,9 +964,7 @@ class VectorIndexKeyProvider {
                       << ", result_entries_.size(): " << result_entries_.size()
                       << ", max_results_: " << max_results_
                       << ", num_top_vectors_to_remove_: " << num_top_vectors_to_remove_;
-    // A full index result could have more data, even if rows with intents replaced some of it.
-    could_have_more_data_ = could_have_more_data_ || num_index_entries >= max_results_ ||
-                            result_entries_.size() >= max_results_;
+    could_have_more_data_ = could_have_more_data_ || result_entries_.size() >= max_results_;
     if (result_entries_.size() > max_results_ || num_top_vectors_to_remove_ != 0) {
       std::ranges::sort(result_entries_, [](const auto& lhs, const auto& rhs) {
         return lhs.encoded_distance < rhs.encoded_distance;
@@ -992,11 +995,52 @@ class VectorIndexKeyProvider {
   }
 
  private:
+  // Until a committed transaction is applied, the index keeps the vectors it replaced, whatever
+  // the tablet's vector deletion mark says. The intents alone are not the current row either,
+  // e.g. when a later transaction is applied first. So the filter leaves out the index entries of
+  // rows with intents, and this adds such rows at their current version.
+  Status ReplaceIntentRows(FilteringIterator& iterator, const dockv::ReaderProjection& projection) {
+    auto indexed_column_index = projection.ColumnIdxById(vector_index_.column_id());
+    RSTATUS_DCHECK(indexed_column_index != dockv::ReaderProjection::kNotFoundIndex, Corruption,
+                   "Indexed column ($0) not found in projection: $1",
+                   vector_index_.column_id(), projection);
+    // Unless vector_index_skip_filter_check is set, the filter already left them out.
+    std::erase_if(result_entries_, [this](const auto& entry) {
+      return IsIntentRow(intent_keys_, entry.key.AsSlice());
+    });
+    dockv::PgTableRow table_row(projection);
+    size_t old_size = result_entries_.size();
+    for (const auto& key : intent_keys_) {
+      // A miss leaves the iterator done.
+      iterator.Refresh();
+      if (VERIFY_RESULT(iterator.FetchTuple(key, &table_row)) != FetchResult::Found) {
+        continue;
+      }
+      auto vector_value = table_row.GetValueByIndex(indexed_column_index);
+      // A row with a NULL or ineligible vector is not a search result, see
+      // DocVectorIndex::IsEligibleVector.
+      if (!vector_value ||
+          !VERIFY_RESULT(vector_index_.IsEligibleVector(vector_value->binary_value()))) {
+        continue;
+      }
+      auto encoded_value = dockv::EncodedDocVectorValue::FromSlice(vector_value->binary_value());
+      result_entries_.push_back(DocVectorIndexSearchResultEntry {
+        // TODO(vector_index) Avoid decoding vector_slice for each vector
+        .encoded_distance = VERIFY_RESULT(vector_index_.Distance(
+            vector_slice_, encoded_value.data)),
+        .key = KeyBuffer(key),
+      });
+    }
+    found_intents_ = result_entries_.size() - old_size;
+    return Status::OK();
+  }
+
   bool could_have_more_data_;
   DocVectorIndexSearchResultEntries& result_entries_;
   PgsqlResponseMsg& response_;
   DocVectorIndex& vector_index_;
   Slice vector_slice_;
+  const std::vector<std::string>& intent_keys_;
   const size_t num_top_vectors_to_remove_;
   // Please note that max_results_ includes vectors that should be removed.
   const size_t max_results_;
@@ -1016,19 +1060,19 @@ class PgsqlVectorFilter {
  public:
   PgsqlVectorFilter(
       std::reference_wrapper<const docdb::DocVectorIndexMetrics> metrics,
-      YQLRowwiseIteratorIf::UniPtr* table_iter)
-      : metrics_(metrics), iter_(table_iter) {
+      const std::vector<std::string>& intent_keys)
+      : metrics_(metrics), iter_(&iter_holder_), intent_keys_(intent_keys) {
   }
 
   ~PgsqlVectorFilter() {
-    if (row_) {
+    if (reverse_mapping_reader_) {
       metrics_.filter_checked->Increment(num_checked_entries_);
       metrics_.filter_accepted->Increment(num_accepted_entries_);
       metrics_.filter_removed->Increment(num_removed_);
       LOG_IF(INFO, FLAGS_vector_index_dump_stats)
           << "VI_STATS: PgsqlVectorFilter, checked: " << num_checked_entries_ << ", accepted: "
           << num_accepted_entries_ << ", num removed: " << num_removed_
-          << (iter_.has_filter() ? Format(", found: $0", num_found_entries_) : "");
+          << (row_ && iter_.has_filter() ? Format(", found: $0", num_found_entries_) : "");
     }
     DCHECK_LE(num_checked_entries_, TEST_vector_index_max_checked_entries);
   }
@@ -1037,12 +1081,22 @@ class PgsqlVectorFilter {
     if (FLAGS_vector_index_skip_filter_check) {
       return false;
     }
-    if (!data.table_has_vector_deletion && !FilteringIterator::NeedFilter(data.request) &&
-        FLAGS_vector_index_no_deletions_skip_filter_check) {
+    // Deleted and replaced vectors are detected by fetching the row they point to, which is needed
+    // only once the tablet has vector deletions.
+    auto check_rows = data.table_has_vector_deletion ||
+                      FilteringIterator::NeedFilter(data.request) ||
+                      !FLAGS_vector_index_no_deletions_skip_filter_check;
+    if (!check_rows && intent_keys_.empty()) {
       LOG_IF(INFO, FLAGS_vector_index_dump_stats)
           << "VI_STATS: PgsqlVectorFilter, "
              "skip because filter not specified and table does not have deletions";
       return false;
+    }
+    reverse_mapping_reader_ = VERIFY_RESULT(
+        data.vector_index->context().CreateReverseMappingReader(
+            data.read_operation_data.read_time, data.read_operation_data.statistics));
+    if (!check_rows) {
+      return true;
     }
     CHECK(TEST_vector_index_filter_allowed);
     std::vector<ColumnId> columns;
@@ -1061,16 +1115,11 @@ class PgsqlVectorFilter {
     projection_.Init(data.doc_read_context.schema(), columns);
     row_.emplace(projection_);
     RETURN_NOT_OK(iter_.InitForYbctid(data, projection_, data.doc_read_context, {}));
-
-    reverse_mapping_reader_ = VERIFY_RESULT(
-        data.vector_index->context().CreateReverseMappingReader(
-            data.read_operation_data.read_time, data.read_operation_data.statistics));
-
     return true;
   }
 
   bool operator()(const vector_index::VectorId& vector_id) {
-    if (!row_) {
+    if (!reverse_mapping_reader_) {
       return true;
     }
     if (!status_.ok()) {
@@ -1087,7 +1136,11 @@ class PgsqlVectorFilter {
       ++num_removed_;
       return false;
     }
-    if (!iter_.has_filter()) {
+    // Such a row is added at its current version, see VectorIndexKeyProvider::Prefetch.
+    if (IsIntentRow(intent_keys_, *ybctid)) {
+      return false;
+    }
+    if (!row_ || !iter_.has_filter()) {
       ++num_accepted_entries_;
       return true;
     }
@@ -1114,7 +1167,17 @@ class PgsqlVectorFilter {
     }
     auto encoded_value = dockv::EncodedDocVectorValue::FromSlice(vector_value->binary_value());
     if (vector_id.AsSlice() != encoded_value.id) {
-      LOG(DFATAL)
+      // The row no longer references this vector, i.e. the vector was replaced by an update. Such a
+      // vector is filtered out above by the reverse mapping, unless the update is in the
+      // uncertainty window: the row then reads at a later version than the read time, e.g. from the
+      // intents of a transaction committed after ReadIntentRowKeys. The read is restarted in that
+      // case, otherwise the reverse mapping and the row disagree.
+      auto read_restart_data = GetReadRestartData();
+      if (!read_restart_data.ok()) {
+        status_ = std::move(read_restart_data.status());
+        return false;
+      }
+      LOG_IF(DFATAL, !read_restart_data->is_valid())
           << "Referenced row with wrong vector id: " << encoded_value.DecodeId()
           << ", expected: " << vector_id;
       return false;
@@ -1133,9 +1196,28 @@ class PgsqlVectorFilter {
     return reverse_mapping_reader_.get();
   }
 
+  // The rows and reverse mapping entries the filter reads decide which vectors are search results,
+  // so the read has to be restarted when they are in the uncertainty window, even though
+  // ExecuteBatchKeys does not fetch the rows of the vectors left out.
+  Result<ReadRestartData> GetReadRestartData() const {
+    ReadRestartData result;
+    if (iter_holder_) {
+      result = VERIFY_RESULT(iter_holder_->GetReadRestartData());
+    }
+    if (reverse_mapping_reader_) {
+      result.MakeAtLeast(VERIFY_RESULT(reverse_mapping_reader_->GetReadRestartData()));
+    }
+    return result;
+  }
+
  private:
   const docdb::DocVectorIndexMetrics& metrics_;
+  // Not table_iter_ of the read operation: ExecuteBatchKeys replaces that one, discarding its read
+  // restart data.
+  YQLRowwiseIteratorIf::UniPtr iter_holder_;
   FilteringIterator iter_;
+  // Keys of the rows with intents, in key order.
+  const std::vector<std::string>& intent_keys_;
   dockv::ReaderProjection projection_;
   docdb::DocVectorIndexReverseMappingReaderPtr reverse_mapping_reader_;
   Status status_;
@@ -2174,70 +2256,6 @@ Status PgsqlWriteOperation::FillRemovedVectorId(
   return Status::OK();
 }
 
-class PgsqlReadRequestYbctidProvider {
- public:
-  explicit PgsqlReadRequestYbctidProvider(
-      const DocReadContext& doc_read_context, const PgsqlReadRequestMsg& request,
-      PgsqlResponseMsg& response)
-      : request_(request), response_(response) {
-    const auto& batch_args = request_.batch_arguments();
-
-    Slice min_arg;
-    Slice max_arg;
-
-    batch_arg_it_ = batch_args.begin();
-
-    if (!batch_args.empty()) {
-      min_arg = batch_arg_it_->ybctid().value().binary_value();
-      max_arg = min_arg;
-    }
-
-    for (auto& batch_arg_it : batch_args) {
-      const auto& val = batch_arg_it.ybctid().value().binary_value();
-      if (min_arg > val) {
-        min_arg = val;
-      }
-
-      if (max_arg < val) {
-        max_arg = val;
-      }
-    }
-
-    bounds_ = {min_arg, max_arg};
-  }
-
-  YbctidBounds Bounds() const { return bounds_; }
-
-  Slice FetchKey() {
-    if (!valid_ || batch_arg_it_ == request_.batch_arguments().end()) {
-      valid_ = false;
-      return Slice();
-    }
-
-    Slice ret = batch_arg_it_->ybctid().value().binary_value();
-    if (batch_arg_it_->has_order()) {
-      current_order_ = batch_arg_it_->order();
-    }
-
-    ++batch_arg_it_;
-    return ret;
-  }
-
-  void AddedKeyToResultSet() {
-    if (current_order_.has_value()) {
-      response_.add_batch_orders(*current_order_);
-    }
-  }
-
- private:
-  bool valid_ = true;
-  const PgsqlReadRequestMsg& request_;
-  PgsqlResponseMsg& response_;
-  PgsqlBatchArgumentMsgs::const_iterator batch_arg_it_;
-  YbctidBounds bounds_;
-  std::optional<int64> current_order_;
-};
-
 Result<size_t> PgsqlReadOperation::Execute() {
   // Verify that this request references no columns marked for deletion.
   RETURN_NOT_OK(VerifyNoRefColsMarkedForDeletion(data_.doc_read_context.schema(), request_));
@@ -2255,7 +2273,7 @@ Result<size_t> PgsqlReadOperation::Execute() {
   bool has_paging_state = false;
   if (request_.batch_arguments_size() > 0) {
     PgsqlReadRequestYbctidProvider key_provider(data_.doc_read_context, request_, response_);
-    fetched_rows = VERIFY_RESULT(ExecuteBatchKeys(key_provider));
+    std::tie(fetched_rows, has_paging_state) = VERIFY_RESULT(ExecuteBatchKeys(key_provider));
   } else if (request_.has_sampling_state()) {
     if (data_.doc_read_context.is_index) {
       return STATUS_FORMAT(
@@ -2292,6 +2310,7 @@ Result<size_t> PgsqlReadOperation::Execute() {
   if (index_iter_) {
     read_restart_data_->MakeAtLeast(VERIFY_RESULT(index_iter_->GetReadRestartData()));
   }
+  read_restart_data_->MakeAtLeast(std::move(vector_search_read_restart_data_));
   if (!read_restart_data_->is_valid()) {
     RETURN_NOT_OK(delayed_failure_);
   }
@@ -2732,8 +2751,8 @@ Result<size_t> PgsqlReadOperation::ExecuteVectorLSMSearch(const PgVectorReadOpti
   Slice vector_slice(options.vector().binary_value());
   size_t max_results = options.num_top_vectors_to_remove() + options.prefetch_size();
 
-  table_iter_.reset();
-  PgsqlVectorFilter filter(data_.vector_index->metrics(), &table_iter_);
+  auto intent_keys = VERIFY_RESULT(ReadIntentRowKeys(data_, vector_search_read_restart_data_));
+  PgsqlVectorFilter filter(data_.vector_index->metrics(), intent_keys);
   auto could_have_missing_entries = !VERIFY_RESULT(filter.Init(data_));
   auto backfill_done = VERIFY_RESULT(data_.vector_index->BackfillDone());
   RSTATUS_DCHECK(
@@ -2763,14 +2782,18 @@ Result<size_t> PgsqlReadOperation::ExecuteVectorLSMSearch(const PgVectorReadOpti
   ));
   RETURN_NOT_OK(filter.status());
   VLOG_WITH_FUNC(2) << "Search results: " << result.ToString();
+  vector_search_read_restart_data_.MakeAtLeast(VERIFY_RESULT(filter.GetReadRestartData()));
+  if (owned_reader) {
+    vector_search_read_restart_data_.MakeAtLeast(VERIFY_RESULT(owned_reader->GetReadRestartData()));
+  }
 
   // TODO(vector_index) Order keys by ybctid for fetching.
   auto dump_stats = FLAGS_vector_index_dump_stats;
   auto read_start_time = MonoTime::Now();
   VectorIndexKeyProvider key_provider(
-      result, response_, *data_.vector_index, vector_slice,
+      result, response_, *data_.vector_index, vector_slice, intent_keys,
       options.num_top_vectors_to_remove(), max_results, *result_buffer_);
-  auto result_size = VERIFY_RESULT(ExecuteBatchKeys(key_provider));
+  auto [result_size, _] = VERIFY_RESULT(ExecuteBatchKeys(key_provider));
   auto passed = MonoTime::Now() - key_provider.merge_done_time();
   auto read_intents_time = key_provider.prefetch_done_time() - read_start_time;
   auto merge_time = key_provider.merge_done_time() - key_provider.prefetch_done_time();
@@ -2926,7 +2949,7 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteScalar() {
 }
 
 template <class KeyProvider>
-Result<size_t> PgsqlReadOperation::ExecuteBatchKeys(KeyProvider& key_provider) {
+Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteBatchKeys(KeyProvider& key_provider) {
   // We limit the response's size.
   uint64_t response_size_limit = FLAGS_rpc_max_message_size *
                                  FLAGS_max_buffer_size_to_rpc_limit_ratio;
@@ -2934,8 +2957,8 @@ Result<size_t> PgsqlReadOperation::ExecuteBatchKeys(KeyProvider& key_provider) {
     response_size_limit = std::min(response_size_limit, request_.size_limit());
   }
   VLOG_WITH_FUNC(3) << "Started, response size limit: " << response_size_limit
-                    << " request_.batch_arguments_size(): " << request_.batch_arguments_size()
                     << " tablet: " << data_.ql_storage.ToString();
+  VLOG_WITH_FUNC(4) << "Request: " << request_.ShortDebugString();
 
   const auto& doc_read_context = data_.doc_read_context;
   auto projection = CreateProjection(doc_read_context.schema(), request_);
@@ -2957,7 +2980,7 @@ Result<size_t> PgsqlReadOperation::ExecuteBatchKeys(KeyProvider& key_provider) {
   }
 
   for (;;) {
-    auto key = key_provider.FetchKey();
+    auto key = VERIFY_RESULT(key_provider.FetchKey());
     if (key.empty()) {
       break;
     }
@@ -2977,6 +3000,9 @@ Result<size_t> PgsqlReadOperation::ExecuteBatchKeys(KeyProvider& key_provider) {
     switch (VERIFY_RESULT(iter->FetchTuple(key, &row))) {
       case FetchResult::NotFound:
         ++not_found_rows;
+        if constexpr (PagingStateProvider<KeyProvider>) {
+          key_provider.KeyNotFound();
+        }
         // rebuild iterator on next iteration
         iter = std::nullopt;
         break;
@@ -2989,23 +3015,30 @@ Result<size_t> PgsqlReadOperation::ExecuteBatchKeys(KeyProvider& key_provider) {
         ++scanned_table_rows_;
         if (request_.is_aggregate()) {
           RETURN_NOT_OK(EvalAggregate(row));
-        } else {
+        } else if constexpr (PagingStateProvider<KeyProvider>) { // NOLINT(readability/braces)
           auto row_start = result_buffer_->Position();
           RETURN_NOT_OK(PopulateResultSet(row, result_buffer_));
+          // To make sure that the batch makes progress it is sufficient to check that the
+          // processed_keys is greater than 0. However we don't check the size limit until there's
+          // at least one row in the buffer for efficiency. With processed_keys > 0 here, if the
+          // very first row in the buffer after some processed is about to exceed the limit,
+          // we would just return empty response, and for the next page would be in the same
+          // position, about to return one-enormous-row response. So we basically eliminating
+          // empty response roundtrips.
           if (fetched_rows > 0 && result_buffer_->size() > response_size_limit) {
-            VLOG(1) << "Response size exceeded after " << found_rows << " rows fetched (out of "
-                    << request_.batch_arguments_size() << " matches). Also " << filtered_rows
-                    << " rows filtered, " << not_found_rows << " rows not found. "
-                    << "Response buffer size: " << result_buffer_->size()
-                    << ", response size limit: " << response_size_limit;
+            VLOG_WITH_FUNC(1) << "Response size exceeded after " << found_rows << " rows fetched. "
+                              << "Also " << filtered_rows << " rows filtered, "
+                              << not_found_rows << " rows not found. "
+                              << "Response buffer size: " << result_buffer_->size()
+                              << ", response size limit: " << response_size_limit;
             RETURN_NOT_OK(result_buffer_->Truncate(row_start));
-            // TODO GHI #25788, for now fail instead of returning incomplete results
-            RSTATUS_DCHECK(!request_.batch_arguments().empty(),
-                           IllegalState, "Pagination is required, but not supported");
-            DCHECK(processed_keys < static_cast<size_t>(request_.batch_arguments_size()));
-            response_.set_batch_arg_count(processed_keys);
-            return fetched_rows;
+            RETURN_NOT_OK(key_provider.UpdatePagingState());
+            return std::tuple<size_t, bool>{fetched_rows, response_.has_paging_state()};
           }
+          key_provider.AddedKeyToResultSet();
+          ++fetched_rows;
+        } else { // non-paginating provider, fetch until the end
+          RETURN_NOT_OK(PopulateResultSet(row, result_buffer_));
           key_provider.AddedKeyToResultSet();
           ++fetched_rows;
         }
@@ -3020,22 +3053,17 @@ Result<size_t> PgsqlReadOperation::ExecuteBatchKeys(KeyProvider& key_provider) {
     ++fetched_rows;
   }
 
-  VLOG(1) << "Request completed after " << found_rows << " rows fetched (out of "
-          << request_.batch_arguments_size() << " matches). Also " << filtered_rows
-          << " rows filtered, " << not_found_rows << " rows not found. "
-          << "Response buffer size: " << result_buffer_->size()
-          << ", response size limit: " << response_size_limit;
+  VLOG_WITH_FUNC(1) << "Request completed after " << found_rows << " rows fetched. "
+                    << "Also " << filtered_rows << " rows filtered, "
+                    << not_found_rows << " rows not found. "
+                    << "Response buffer size: " << result_buffer_->size()
+                    << ", response size limit: " << response_size_limit;
 
-  // TODO GHI #25789 the KeyProvider should track processed_keys and paginate
-  if (request_.batch_arguments_size() > 0) {
-    DCHECK(processed_keys == static_cast<size_t>(request_.batch_arguments_size()));
-    response_.set_batch_arg_count(processed_keys);
-  }
-
-  VLOG_WITH_FUNC(3) << "Stopped, filtered_rows: " << filtered_rows << " found_rows: " << found_rows
+  VLOG_WITH_FUNC(3) << "Stopped, fetched_rows: " << fetched_rows
+                    << " processed_keys: " << processed_keys
                     << ". DocDB stats:\n"
                     << DocDbStatsToString(data_.read_operation_data.statistics);
-  return fetched_rows;
+  return std::tuple<size_t, bool>{fetched_rows, response_.has_paging_state()};
 }
 
 Result<bool> PgsqlReadOperation::SetPagingState(

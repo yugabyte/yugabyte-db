@@ -269,7 +269,8 @@ bool YBCStatusIsSnapshotTooOld(YbcStatus s) {
   return FetchErrorCode(s) == YBPgErrorCode::YB_PG_SNAPSHOT_TOO_OLD;
 }
 
-// The tserver response cache was asked for an entry it does not hold, under lookup_only.
+// The tserver response cache did not serve this read: either it was asked under lookup_only for
+// an entry it does not hold, or it sent the caller away from a fill already under way.
 bool YBCStatusIsResponseCacheMiss(YbcStatus s) {
   return StatusWrapper(s)->IsIncomplete();
 }
@@ -288,6 +289,10 @@ bool YBCStatusIsAlreadyPresent(YbcStatus s) {
 
 bool YBCStatusIsReplicationSlotLimitReached(YbcStatus s) {
   return StatusWrapper(s)->IsReplicationSlotLimitReached();
+}
+
+bool YBCStatusIsNotSupported(YbcStatus s) {
+  return StatusWrapper(s)->IsNotSupported();
 }
 
 uint32_t YBCStatusPgsqlError(YbcStatus s) {

@@ -21,6 +21,7 @@ import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.common.helm.HelmUtils;
+import com.yugabyte.yw.common.metrics.MetricService;
 import com.yugabyte.yw.common.operator.OperatorStatusUpdater.UniverseState;
 import com.yugabyte.yw.common.operator.helpers.OperatorPlacementInfoHelper;
 import com.yugabyte.yw.common.operator.utils.KubernetesEnvironmentVariables;
@@ -41,6 +42,7 @@ import com.yugabyte.yw.forms.KubernetesOverridesUpgradeParams;
 import com.yugabyte.yw.forms.KubernetesProviderFormData;
 import com.yugabyte.yw.forms.KubernetesToggleImmutableYbcParams;
 import com.yugabyte.yw.forms.PlatformResults.YBPTask;
+import com.yugabyte.yw.forms.ProxyConfigUpdateParams;
 import com.yugabyte.yw.forms.RollMaxBatchSize;
 import com.yugabyte.yw.forms.SoftwareUpgradeParams;
 import com.yugabyte.yw.forms.TlsToggleParams;
@@ -70,6 +72,7 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
+import com.yugabyte.yw.models.helpers.ProxyConfig;
 import com.yugabyte.yw.models.helpers.TaskType;
 import io.fabric8.kubernetes.api.model.ObjectMeta;
 import io.fabric8.kubernetes.api.model.Secret;
@@ -95,6 +98,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -126,6 +130,7 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
   private final CustomerTaskManager customerTaskManager;
   private final UniverseActionsHandler universeActionsHandler;
   private final YbcManager ybcManager;
+  private final MetricService metricService;
   private final Set<UUID> universeReadySet;
   private final Map<String, String> universeDeletionReferenceMap;
   private final Map<String, UUID> universeTaskMap;
@@ -147,7 +152,8 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
       CustomerTaskManager customerTaskManager,
       OperatorUtils operatorUtils,
       UniverseActionsHandler universeActionsHandler,
-      YbcManager ybcManager) {
+      YbcManager ybcManager,
+      MetricService metricService) {
     this(
         client,
         informerFactory,
@@ -162,7 +168,8 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
         customerTaskManager,
         operatorUtils,
         universeActionsHandler,
-        ybcManager);
+        ybcManager,
+        metricService);
   }
 
   @VisibleForTesting
@@ -180,7 +187,8 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
       CustomerTaskManager customerTaskManager,
       OperatorUtils operatorUtils,
       UniverseActionsHandler universeActionsHandler,
-      YbcManager ybcManager) {
+      YbcManager ybcManager,
+      MetricService metricService) {
 
     super(client, informerFactory, YBUniverse.class, operatorUtils, namespace);
     this.releaseInformer = informerFactory.getSharedIndexInformer(Release.class, client);
@@ -197,6 +205,7 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
     this.inProgressAutoProviderCRs = ConcurrentHashMap.newKeySet();
     this.universeActionsHandler = universeActionsHandler;
     this.ybcManager = ybcManager;
+    this.metricService = metricService;
   }
 
   @VisibleForTesting
@@ -359,6 +368,7 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
       if (TaskInfo.ERROR_STATES.contains(createTaskState)) {
         log.debug("Previous attempt to create Universe {} failed, retrying", ybaUniverseName);
         Universe.delete(u.getUniverseUUID());
+        metricService.markSourceRemoved(cust.getUuid(), u.getUniverseUUID());
         UniverseConfigureTaskParams taskParams =
             createTaskParams(ybUniverse, cust.getUuid(), getProvider(ybUniverse, cust.getUuid()));
         createUniverse(cust.getUuid(), taskParams, ybUniverse);
@@ -815,6 +825,18 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
                     incomingIntent.specificGFlags,
                     true /* isRerun */);
             break;
+          case UpdateProxyConfig:
+            if (checkAndHandleUniverseLock(
+                ybUniverse, universe, OperatorWorkQueue.ResourceAction.NO_OP)) {
+              return;
+            }
+            log.info("Re-running proxy configuration update");
+            kubernetesStatusUpdater.createYBUniverseEventStatus(
+                universe, k8ResourceDetails, TaskType.UpdateProxyConfig.name());
+            taskUUID =
+                updateProxyConfigYbUniverse(
+                    universeDetails, cust, ybUniverse, incomingIntent.getProxyConfig());
+            break;
           case CertsRotateKubernetesUpgrade:
             if (checkAndHandleUniverseLock(
                 ybUniverse, universe, OperatorWorkQueue.ResourceAction.NO_OP)) {
@@ -920,6 +942,19 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
           taskUUID =
               toggleYbcYbUniverse(
                   universeDetails, cust, ybUniverse, ybUniverse.getSpec().getUseYbdbInbuiltYbc());
+        } else if (!Objects.equals(
+            currentUserIntent.getProxyConfig(), incomingIntent.getProxyConfig())) {
+          log.info("Updating proxy configuration");
+          kubernetesStatusUpdater.createYBUniverseEventStatus(
+              universe, k8ResourceDetails, TaskType.UpdateProxyConfig.name());
+          if (checkAndHandleUniverseLock(
+              ybUniverse, universe, OperatorWorkQueue.ResourceAction.NO_OP)) {
+            return;
+          }
+          kubernetesStatusUpdater.updateUniverseState(k8ResourceDetails, UniverseState.EDITING);
+          taskUUID =
+              updateProxyConfigYbUniverse(
+                  universeDetails, cust, ybUniverse, incomingIntent.getProxyConfig());
           // Case with new edits
         } else if (!HelmUtils.equal(
             incomingIntent.universeOverrides, currentUserIntent.universeOverrides)) {
@@ -1271,6 +1306,30 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
 
     log.info("Upgrade universe overrides with new overrides");
     return upgradeUniverseHandler.upgradeKubernetesOverrides(requestParams, cust, oldUniverse);
+  }
+
+  private UUID updateProxyConfigYbUniverse(
+      UniverseDefinitionTaskParams taskParams,
+      Customer cust,
+      YBUniverse ybUniverse,
+      ProxyConfig proxyConfig) {
+    ObjectMapper mapper =
+        Json.mapper()
+            .copy()
+            .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+            .configure(SerializationFeature.FAIL_ON_EMPTY_BEANS, false);
+    ProxyConfigUpdateParams requestParams =
+        mapper.convertValue(taskParams, ProxyConfigUpdateParams.class);
+    requestParams.getPrimaryCluster().userIntent.setProxyConfig(proxyConfig);
+    applyUpgradeOptions(requestParams, ybUniverse);
+
+    Universe oldUniverse = resolveExistingUniverseQuietly(cust, ybUniverse).orElse(null);
+    if (oldUniverse == null) {
+      throw new RuntimeException("Universe not found: " + getUniverseName(ybUniverse));
+    }
+
+    requestParams.setUniverseUUID(oldUniverse.getUniverseUUID());
+    return upgradeUniverseHandler.updateProxyConfig(requestParams, cust, oldUniverse);
   }
 
   private UUID updateGflagsYbUniverse(
@@ -1704,6 +1763,7 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
               ? ((int) ybUniverse.getSpec().getNumNodes().longValue())
               : 0;
       userIntent.ybSoftwareVersion = ybUniverse.getSpec().getYbSoftwareVersion();
+      userIntent.setProxyConfig(toProxyConfig(ybUniverse.getSpec().getProxyConfig()));
       userIntent.accessKeyCode = "";
 
       // Use new volume fields if any are present, otherwise fall back to old deviceInfo fields
@@ -1733,6 +1793,8 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
       userIntent.enableYEDIS = false; // Always disable YEDIS
       userIntent.enableNodeToNodeEncrypt = ybUniverse.getSpec().getEnableNodeToNodeEncrypt();
       userIntent.enableClientToNodeEncrypt = ybUniverse.getSpec().getEnableClientToNodeEncrypt();
+      userIntent.useNodeToNodeClientCerts =
+          Boolean.TRUE.equals(ybUniverse.getSpec().getUseNodeToNodeClientCerts());
       userIntent.setUseYbdbInbuiltYbc(
           Boolean.TRUE.equals(ybUniverse.getSpec().getUseYbdbInbuiltYbc()));
       userIntent.kubernetesOperatorVersion = ybUniverse.getMetadata().getGeneration();
@@ -1800,6 +1862,18 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
           isCreate ? UniverseState.ERROR_CREATING : UniverseState.ERROR_UPDATING);
       throw e;
     }
+  }
+
+  private static ProxyConfig toProxyConfig(
+      io.yugabyte.operator.v1alpha1.ybuniversespec.ProxyConfig specProxyConfig) {
+    if (specProxyConfig == null) {
+      return null;
+    }
+    ProxyConfig proxyConfig = new ProxyConfig();
+    proxyConfig.setHttpProxy(specProxyConfig.getHttpProxy());
+    proxyConfig.setHttpsProxy(specProxyConfig.getHttpsProxy());
+    proxyConfig.setNoProxyList(specProxyConfig.getNoProxyList());
+    return proxyConfig;
   }
 
   private PlacementInfo createPlacementInfo(

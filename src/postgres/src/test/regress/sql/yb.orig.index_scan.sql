@@ -70,7 +70,12 @@ INSERT INTO usc_asc VALUES (44, NULL),(22, 20),(33, 30),(11, 10),(44, NULL);
 CREATE TABLE usc_multi_asc(k int, r int, v int) SPLIT INTO 1 TABLETS;
 CREATE INDEX ON usc_multi_asc(k, r ASC NULLS FIRST);
 INSERT INTO usc_multi_asc(k, r, v) VALUES (1, 10, 1),(1, NULL, 2),(1, 20, 3);
-\set query ':P SELECT * FROM usc_multi_asc WHERE k = 1;'
+-- YB divergence: this query originally had no ORDER BY and relied on the secondary index scan
+-- emitting rows in index order. YB sorts the batched ybctid fetch by ybctid for scans that don't
+-- require order, and this table has no primary key (ybctid is a random ybrowid), so that implicit
+-- order is not reproducible. Add ORDER BY matching the index; the :P EXPLAIN still
+-- shows an Index Scan with no Sort node, so index-order retrieval is still verified.
+\set query ':P SELECT * FROM usc_multi_asc WHERE k = 1 ORDER BY r ASC NULLS FIRST;'
 \i :run_query
 
 -- Test non-unique secondary index ordering
@@ -87,7 +92,9 @@ INSERT INTO sc_desc VALUES (4, NULL),(2, 20),(3, 30),(1, 10),(4, NULL);
 CREATE TABLE sc_multi_desc(k int, r int, v int) SPLIT INTO 1 TABLETS;
 CREATE INDEX ON sc_multi_desc(k, r DESC);
 INSERT INTO sc_multi_desc(k, r, v) VALUES (1, 10, 10),(1, 10, 10),(1, NULL, 2),(1, 20, 3);
-\set query ':P SELECT * FROM sc_multi_desc WHERE k = 1;'
+-- YB divergence (see usc_multi_asc above): explicit ORDER BY added so the no-PK result is
+-- reproducible; the index still supplies it with no Sort node (shown by the :P EXPLAIN).
+\set query ':P SELECT * FROM sc_multi_desc WHERE k = 1 ORDER BY r DESC NULLS FIRST;'
 \i :run_query
 
 -- Testing for the case in issue #12481
@@ -99,15 +106,25 @@ CREATE INDEX range_ind ON sc_multi_desc(v ASC, r ASC);
 CREATE TABLE sc_desc_nl(h int, r int, v int) SPLIT INTO 1 TABLETS;
 CREATE INDEX on sc_desc_nl(h HASH, r DESC NULLS LAST);
 INSERT INTO sc_desc_nl(h,r,v) values (1,1,1), (1,2,2), (1,3,3), (1,4,4), (1,5,5), (1, null, 6);
--- Rows should be ordered DESC NULLS LAST by r.
-SELECT * FROM sc_desc_nl WHERE h = 1;
-SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1);
-SELECT * FROM sc_desc_nl WHERE h = 1 AND r >= 2;
-SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r >= 2;
-SELECT * FROM sc_desc_nl WHERE h = 1 AND r < 4;
-SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r < 4;
-SELECT * FROM sc_desc_nl WHERE h = 1 AND r > 1 AND r <= 4;
-SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r > 1 AND r <= 4;
+-- YB divergence (see usc_multi_asc above): explicit ORDER BY added so the no-PK result is
+-- reproducible. Rows come DESC NULLS LAST on r directly from the index (Index Scan, no Sort
+-- node); the :P EXPLAIN proves the NULLS LAST encoding.
+\set query ':P SELECT * FROM sc_desc_nl WHERE h = 1 ORDER BY r DESC NULLS LAST;'
+\i :run_query
+\set query ':P SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) ORDER BY h, r DESC NULLS LAST;'
+\i :run_query
+\set query ':P SELECT * FROM sc_desc_nl WHERE h = 1 AND r >= 2 ORDER BY r DESC NULLS LAST;'
+\i :run_query
+\set query ':P SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r >= 2 ORDER BY h, r DESC NULLS LAST;'
+\i :run_query
+\set query ':P SELECT * FROM sc_desc_nl WHERE h = 1 AND r < 4 ORDER BY r DESC NULLS LAST;'
+\i :run_query
+\set query ':P SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r < 4 ORDER BY h, r DESC NULLS LAST;'
+\i :run_query
+\set query ':P SELECT * FROM sc_desc_nl WHERE h = 1 AND r > 1 AND r <= 4 ORDER BY r DESC NULLS LAST;'
+\i :run_query
+\set query ':P SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r > 1 AND r <= 4 ORDER BY h, r DESC NULLS LAST;'
+\i :run_query
 
 -- <value> >/>=/=/<=/< null is never true per SQL semantics.
 SELECT * FROM sc_desc_nl WHERE h = 1 AND r = null;
@@ -366,6 +383,101 @@ INSERT INTO pk_comp VALUES ('q', -5, 'a'), ('p', -1, 'b'), ('p', 5, 'b'), ('a', 
 \set query ':P SELECT * FROM pk_comp WHERE (a, b, c) >= (''p'', 4294967297, 'c') ORDER BY a, b, c;'
 \i :run_query
 DROP TABLE pk_comp;
+
+-- Row comparison on a range primary key whose columns are not at the same
+-- positions in the table as in the index (#39289).  The leading column's
+-- IS NOT NULL must be bound to that column, not to table column 1.  One
+-- table goes through column drops/adds and primary key changes, and the row
+-- comparisons are rerun after each step.
+CREATE TABLE pk_alter (c1 INT, k1 INT, c2 INT, k2 INT, v INT, PRIMARY KEY (k1 ASC, k2 DESC));
+INSERT INTO pk_alter SELECT NULL, i % 3, i % 6, i % 7, i FROM generate_series(0, 11) i;
+-- Column 1 is a live, all-NULL non-key column: rows must not be filtered on it.
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;'
+\i :run_query
+-- Drop the column before the key.
+ALTER TABLE pk_alter DROP COLUMN c1;
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;'
+\i :run_query
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2) >= (2, 1) ORDER BY v;'
+\i :run_query
+-- Drop the column between the key columns.
+ALTER TABLE pk_alter DROP COLUMN c2;
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;'
+\i :run_query
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2) >= (2, 1) ORDER BY v;'
+\i :run_query
+-- Add a column and put it in the middle of a new all-DESC key; its index
+-- column order (k1, k3, k2) no longer follows table order.
+ALTER TABLE pk_alter ADD COLUMN k3 INT;
+UPDATE pk_alter SET k3 = v % 2;
+ALTER TABLE pk_alter DROP CONSTRAINT pk_alter_pkey;
+ALTER TABLE pk_alter ADD PRIMARY KEY (k1 DESC, k3 DESC, k2 DESC);
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k3, k2) < (1, 1, 2) ORDER BY v;'
+\i :run_query
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k3) >= (2, 1) ORDER BY v;'
+\i :run_query
+-- Dropping a key column drops the primary key.
+ALTER TABLE pk_alter ADD COLUMN c3 INT;
+ALTER TABLE pk_alter DROP COLUMN k3;
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;'
+\i :run_query
+-- New key led by the last table column.
+UPDATE pk_alter SET c3 = 90 + (v * 5) % 12;
+ALTER TABLE pk_alter ADD PRIMARY KEY (c3 ASC, k1 ASC);
+\set query ':P SELECT * FROM pk_alter WHERE (c3, k1) < (93, 0) ORDER BY v;'
+\i :run_query
+\set query ':P SELECT * FROM pk_alter WHERE (c3, k1) >= (99, 2) ORDER BY v;'
+\i :run_query
+-- Mixed-direction key (ASC, DESC, ASC).
+ALTER TABLE pk_alter DROP CONSTRAINT pk_alter_pkey;
+ALTER TABLE pk_alter ADD PRIMARY KEY (k1 ASC, k2 DESC, v ASC);
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2, v) <= (1, 3, 10) ORDER BY v;'
+\i :run_query
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2, v) > (1, 3, 10) ORDER BY v;'
+\i :run_query
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2) < (2, 0) AND (k1, k2) >= (1, 1) ORDER BY v;'
+\i :run_query
+\set query ':P SELECT * FROM pk_alter WHERE k2 > 1 AND (k1, k2, v) <= (1, 3, 10) ORDER BY v;'
+\i :run_query
+-- A row comparison that does not start at the first key column is not
+-- pushed down; the condition on the first key column is.
+\set query ':P SELECT * FROM pk_alter WHERE k1 = 1 AND (k2, v) < (3, 10) ORDER BY v;'
+\i :run_query
+ALTER TABLE pk_alter DROP CONSTRAINT pk_alter_pkey;
+ALTER TABLE pk_alter ADD PRIMARY KEY (k1 DESC, k2 ASC, v DESC);
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2, v) <= (1, 3, 10) ORDER BY v;'
+\i :run_query
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2, v) > (1, 3, 10) ORDER BY v;'
+\i :run_query
+\set query ':P SELECT * FROM pk_alter WHERE k1 = 1 AND (k2, v) < (3, 10) ORDER BY v;'
+\i :run_query
+-- Single-column key.
+ALTER TABLE pk_alter DROP CONSTRAINT pk_alter_pkey;
+ALTER TABLE pk_alter ADD PRIMARY KEY (v ASC);
+\set query ':P SELECT * FROM pk_alter WHERE (v, v) < (3, 3) ORDER BY v;'
+\i :run_query
+DROP TABLE pk_alter;
+-- Partition with a dropped column, attached to a parent.
+CREATE TABLE pk_alter (x INT, y INT, z INT, PRIMARY KEY (x ASC, y ASC)) PARTITION BY RANGE (x);
+CREATE TABLE pk_alter_1 (junk INT, x INT, y INT, z INT, PRIMARY KEY (x ASC, y ASC));
+ALTER TABLE pk_alter_1 DROP COLUMN junk;
+ALTER TABLE pk_alter ATTACH PARTITION pk_alter_1 FOR VALUES FROM (0) TO (100);
+INSERT INTO pk_alter SELECT i % 10, i, i FROM generate_series(1, 50) i;
+\set query ':P SELECT * FROM pk_alter WHERE (x, y) < (3, 3) ORDER BY x, y;'
+\i :run_query
+DROP TABLE pk_alter;
+-- Secondary index on a table with a dropped column, in a different column
+-- order than the table.  Binds use index attnums, so the leading column's
+-- IS NOT NULL is on c and must filter the rows where c is NULL.
+CREATE TABLE sec_alter (junk INT, a INT, b INT, c INT, v INT PRIMARY KEY);
+ALTER TABLE sec_alter DROP COLUMN junk;
+CREATE INDEX sec_alter_cb ON sec_alter (c ASC, b DESC);
+INSERT INTO sec_alter SELECT i % 5, i % 3, NULLIF(i % 4, 0), i FROM generate_series(0, 11) i;
+\set query ':P /*+ IndexScan(sec_alter sec_alter_cb) */ SELECT * FROM sec_alter WHERE (c, b) < (2, 1) ORDER BY v;'
+\i :run_query
+\set query ':P /*+ IndexOnlyScan(sec_alter sec_alter_cb) */ SELECT c, b FROM sec_alter WHERE (c, b) >= (2, 1) ORDER BY c, b;'
+\i :run_query
+DROP TABLE sec_alter;
 
 -- test row comparison expressions where we have differing column orderings
 CREATE TABLE pk_range_asc_desc_asc (r1 BIGINT, r2 INT, r3 INT, v INT, PRIMARY KEY(r1 asc, r2 desc, r3 asc));

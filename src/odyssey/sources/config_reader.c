@@ -107,6 +107,7 @@ typedef enum {
 	OD_LPOOL_RESERVE_PREPARED_STATEMENT,
 	OD_LPOOL_CLIENT_IDLE_TIMEOUT,
 	OD_LPOOL_IDLE_IN_TRANSACTION_TIMEOUT,
+	OD_LPOOL_ATTACH_CHECK,
 	OD_LSTORAGE_DB,
 	OD_LSTORAGE_USER,
 	OD_LSTORAGE_PASSWORD,
@@ -149,7 +150,6 @@ typedef enum {
 
 	/* YB */
 	OD_YB_USE_AUTH_BACKEND,
-	OD_YB_OPTIMIZED_EXTENDED_QUERY_PROTOCOL,
 	OD_YB_ENABLE_MULTI_ROUTE_POOL,
 	OD_YB_YSQL_MAX_CONNECTIONS,
 	OD_YB_OPTIMIZED_SESSION_PARAMETERS,
@@ -281,6 +281,7 @@ static od_keyword_t od_config_keywords[] = {
 	od_keyword("pool_client_idle_timeout", OD_LPOOL_CLIENT_IDLE_TIMEOUT),
 	od_keyword("pool_idle_in_transaction_timeout",
 		   OD_LPOOL_IDLE_IN_TRANSACTION_TIMEOUT),
+	od_keyword("pool_attach_check", OD_LPOOL_ATTACH_CHECK),
 	od_keyword("storage_db", OD_LSTORAGE_DB),
 	od_keyword("storage_user", OD_LSTORAGE_USER),
 	od_keyword("storage_password", OD_LSTORAGE_PASSWORD),
@@ -335,8 +336,6 @@ static od_keyword_t od_config_keywords[] = {
 
 	/* YB */
 	od_keyword("yb_use_auth_backend", OD_YB_USE_AUTH_BACKEND),
-	od_keyword("yb_optimized_extended_query_protocol",
-		   OD_YB_OPTIMIZED_EXTENDED_QUERY_PROTOCOL),
 	od_keyword("yb_enable_multi_route_pool", OD_YB_ENABLE_MULTI_ROUTE_POOL),
 	od_keyword("yb_ysql_max_connections", OD_YB_YSQL_MAX_CONNECTIONS),
 	od_keyword("yb_optimized_session_parameters",
@@ -1467,6 +1466,13 @@ static int od_config_reader_rule_settings(od_config_reader_t *reader,
 				    &rule->pool->reserve_prepared_statement))
 				return NOT_OK_RESPONSE;
 			continue;
+		/* pool_attach_check */
+		case OD_LPOOL_ATTACH_CHECK:
+			if (!od_config_reader_yes_no(
+				    reader, &rule->pool->attach_check)) {
+				return NOT_OK_RESPONSE;
+			}
+			continue;
 		/* pool_client_idle_timeout */
 		case OD_LPOOL_CLIENT_IDLE_TIMEOUT:
 			if (!od_config_reader_number64(
@@ -2530,14 +2536,6 @@ static int od_config_reader_parse(od_config_reader_t *reader,
 		case OD_YB_USE_AUTH_BACKEND:
 			if (!od_config_reader_yes_no(reader,
 						     &config->yb_use_auth_backend)) {
-				goto error;
-			}
-			continue;
-		/* yb_optimized_extended_query_protocol */
-		case OD_YB_OPTIMIZED_EXTENDED_QUERY_PROTOCOL:
-			if (!od_config_reader_yes_no(
-				    reader,
-				    &config->yb_optimized_extended_query_protocol)) {
 				goto error;
 			}
 			continue;

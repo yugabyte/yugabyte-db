@@ -2,13 +2,19 @@
 package com.yugabyte.yw.common;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.when;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.typesafe.config.Config;
+import com.typesafe.config.ConfigFactory;
 import com.yugabyte.yw.commissioner.Common;
+import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -21,25 +27,47 @@ import java.util.List;
 import java.util.Map;
 import junitparams.JUnitParamsRunner;
 import junitparams.Parameters;
+import org.apache.commons.io.FileUtils;
+import org.apache.commons.lang3.time.DateUtils;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.InjectMocks;
 import org.mockito.MockitoAnnotations;
+import play.libs.Json;
 
 @RunWith(JUnitParamsRunner.class)
 public class SupportBundleUtilTest extends FakeDBApplication {
 
   @InjectMocks SupportBundleUtil supportBundleUtil;
   public static final String universe_logs_regex_pattern =
-      "((?:.*)(?:yb-)(?:master|tserver)(?:.*))(\\d{8})-(?:\\d*)\\.(?:.*)";
-  public static final String postgres_logs_regex_pattern = "((?:.*)(?:postgresql)-)(.{10})(?:.*)";
+      "((?:.*)(?:yb-)(?:master|tserver)(?:.*))(\\d{8}-\\d{6})\\.(?:.*)";
+  public static final String postgres_logs_regex_pattern =
+      "((?:.*)(?:postgresql)-)(\\d{4}-\\d{2}-\\d{2}_\\d{6})(?:.*)";
   public static final String connection_pooling_logs_regex_pattern =
-      "((?:.*)(?:ysql-conn-mgr)-)(.{10})(?:.*)";
+      "((?:.*)(?:ysql-conn-mgr)-)(\\d{4}-\\d{2}-\\d{2}_\\d{6})(?:.*)";
+  public static final String ybc_logs_regex_pattern =
+      "((?:.*)(?:yb-)(?:controller(?:-server)?)(?:.*))(\\d{8}-\\d{6})(?:\\..*)?";
+
+  private Path overriddenConfigTestDir;
 
   @Before
   public void setup() {
     MockitoAnnotations.initMocks(this);
+    try {
+      overriddenConfigTestDir =
+          Files.createTempDirectory("support-bundle-overridden-runtime-config-test");
+    } catch (IOException e) {
+      throw new RuntimeException(e);
+    }
+  }
+
+  @After
+  public void tearDownOverriddenConfigTestDir() throws IOException {
+    if (overriddenConfigTestDir != null) {
+      FileUtils.deleteDirectory(overriddenConfigTestDir.toFile());
+    }
   }
 
   @Test
@@ -51,6 +79,20 @@ public class SupportBundleUtilTest extends FakeDBApplication {
     Date dateAfter = sdf.parse(dateAfterStr);
     Date outputDate = supportBundleUtil.getDateNDaysAgo(dateAfter, Integer.parseInt(daysAgo));
     assertEquals(dateBefore, outputDate);
+  }
+
+  @Test
+  @Parameters({
+    "2022-03-06 00:00,2022-03-06",
+    "2022-03-06 10:30,2022-03-06",
+    "2022-03-06 23:59,2022-03-06"
+  })
+  public void testGetDateWithoutTime(String dateTimeStr, String dateStr) throws ParseException {
+    // Log file names carry no time of day, so any instant within a day must collapse to its
+    // midnight. This is what makes the support bundle window include the whole start day.
+    Date input = new SimpleDateFormat("yyyy-MM-dd HH:mm").parse(dateTimeStr);
+    Date expected = new SimpleDateFormat("yyyy-MM-dd").parse(dateStr);
+    assertEquals(expected, supportBundleUtil.getDateWithoutTime(input));
   }
 
   @Test
@@ -113,6 +155,25 @@ public class SupportBundleUtilTest extends FakeDBApplication {
   }
 
   @Test
+  public void testFilterListWithCompiledPatterns() throws ParseException {
+    List<String> unfilteredList =
+        Arrays.asList(
+            "application-log-2022-02-03.gz",
+            "application-log-2022-02-04.gz",
+            "application.log",
+            "application-log-2022-02-05.gz");
+    List<String> filteredList =
+        Arrays.asList(
+            "application-log-2022-02-03.gz",
+            "application-log-2022-02-04.gz",
+            "application-log-2022-02-05.gz");
+    List<String> outputList =
+        supportBundleUtil.filterList(
+            unfilteredList, Arrays.asList("application-log-\\d{4}-\\d{2}-\\d{2}\\.gz"));
+    assertEquals(outputList, filteredList);
+  }
+
+  @Test
   public void testDeleteFile() throws ParseException {
     Path tmpFilePath = Paths.get(TestHelper.createTempFile("sample-data-to-delete"));
     supportBundleUtil.deleteFile(tmpFilePath);
@@ -129,7 +190,11 @@ public class SupportBundleUtilTest extends FakeDBApplication {
                 + "yb-tserver.yb-dev-sahith-new-yb-tserver-1.root.log.INFO.20221116-093807.24.gz",
             "/mnt/disk0/yb-data/master/logs/"
                 + "yb-master.yb-dev-sahith-new-yb-master-1.root.log.WARNING.20221116-093807.24.gz",
-            "/mnt/disk0/yb-data/tserver/logs/ysql-conn-mgr-2024-12-24_065828.log.117963.gz");
+            "/mnt/disk0/yb-data/tserver/logs/ysql-conn-mgr-2024-12-24_065828.log.117963.gz",
+            "yb-controller-server.ip-10-9-84-145.us-west-2.compute.internal.log.INFO."
+                + "20260511-094842",
+            "/mnt/ybc-data/controller/logs/yb-controller.u-n1.yugabyte.log.INFO."
+                + "20220127-072322.1542.gz");
     List<String> expectedFileTypeList =
         Arrays.asList(
             "/mnt/disk0/yb-data/tserver/logs/postgresql-",
@@ -137,14 +202,17 @@ public class SupportBundleUtilTest extends FakeDBApplication {
                 + "yb-tserver.yb-dev-sahith-new-yb-tserver-1.root.log.INFO.",
             "/mnt/disk0/yb-data/master/logs/"
                 + "yb-master.yb-dev-sahith-new-yb-master-1.root.log.WARNING.",
-            "/mnt/disk0/yb-data/tserver/logs/ysql-conn-mgr-");
+            "/mnt/disk0/yb-data/tserver/logs/ysql-conn-mgr-",
+            "yb-controller-server.ip-10-9-84-145.us-west-2.compute.internal.log.INFO.",
+            "/mnt/ybc-data/controller/logs/yb-controller.u-n1.yugabyte.log.INFO.");
 
     for (int i = 0; i < fileNameList.size(); ++i) {
       List<String> fileRegexList =
           Arrays.asList(
               universe_logs_regex_pattern,
               postgres_logs_regex_pattern,
-              connection_pooling_logs_regex_pattern);
+              connection_pooling_logs_regex_pattern,
+              ybc_logs_regex_pattern);
       assertEquals(
           expectedFileTypeList.get(i),
           supportBundleUtil.extractFileTypeFromFileNameAndRegex(
@@ -153,11 +221,31 @@ public class SupportBundleUtilTest extends FakeDBApplication {
   }
 
   @Test
+  public void testExtractFileTypeFromFileNameAndCompiledPatterns() throws ParseException {
+    String fileName = "/mnt/disk0/yb-data/tserver/logs/postgresql-2022-11-16_093918.log.gz";
+    List<String> filePatterns = Arrays.asList(postgres_logs_regex_pattern);
+
+    assertEquals(
+        "/mnt/disk0/yb-data/tserver/logs/postgresql-",
+        supportBundleUtil.extractFileTypeFromFileNameAndRegex(fileName, filePatterns));
+  }
+
+  @Test
   public void testExtractDateFromFileNameAndRegex() throws ParseException {
+    SimpleDateFormat pgTs = new SimpleDateFormat("yyyy-MM-dd_HHmmss");
+    SimpleDateFormat ybTs = new SimpleDateFormat("yyyyMMdd-HHmmss");
+
     List<String> fileNameList =
         Arrays.asList(
+            "ysql-conn-mgr-2024-12-24_065828.log",
             "/mnt/disk0/yb-data/tserver/logs/ysql-conn-mgr-2024-12-24_065828.log.117963.gz",
             "/mnt/disk0/yb-data/tserver/logs/ysql-conn-mgr-2022-01-01_000000.log.117900",
+            "yb-controller-server.ip-10-9-84-145.us-west-2.compute.internal.log.INFO."
+                + "20260511-094842",
+            "/mnt/d0/ybc-data/controller/logs/yb-controller-server.ip-10-9-84-145.us-west-2."
+                + "compute.internal.log.INFO.20260511-094842.gz",
+            "/mnt/ybc-data/controller/logs/yb-controller.u-n1.yugabyte.log.INFO."
+                + "20220127-072322.1542.gz",
             "/mnt/disk0/yb-data/tserver/logs/postgresql-2022-11-16_093918.log.gz",
             "/mnt/disk0/yb-data/tserver/logs/postgresql-2021-12-31_000000.log.gz",
             "/mnt/disk0/yb-data/tserver/logs/postgresql-2020-01-01_000000.log.gz",
@@ -174,31 +262,169 @@ public class SupportBundleUtilTest extends FakeDBApplication {
             "/mnt/disk0/2022-11-16/yb-data/master/logs/"
                 + "yb-master.yb-dev-sahith-new-yb-master-1.root.log.WARNING.20221117-093807.24");
 
-    List<String> expectedDateList =
+    List<Date> expectedDates =
         Arrays.asList(
-            "2024-12-24",
-            "2022-01-01",
-            "2022-11-16",
-            "2021-12-31",
-            "2020-01-01",
-            "2022-11-16",
-            "2022-11-16",
-            "2022-11-16",
-            "2022-11-16",
-            "2022-11-17",
-            "2022-11-17");
+            pgTs.parse("2024-12-24_065828"),
+            pgTs.parse("2024-12-24_065828"),
+            pgTs.parse("2022-01-01_000000"),
+            ybTs.parse("20260511-094842"),
+            ybTs.parse("20260511-094842"),
+            ybTs.parse("20220127-072322"),
+            pgTs.parse("2022-11-16_093918"),
+            pgTs.parse("2021-12-31_000000"),
+            pgTs.parse("2020-01-01_000000"),
+            ybTs.parse("20221116-093807"),
+            ybTs.parse("20221116-093807"),
+            ybTs.parse("20221116-093807"),
+            ybTs.parse("20221116-093807"),
+            ybTs.parse("20221117-093807"),
+            ybTs.parse("20221117-093807"));
 
     for (int i = 0; i < fileNameList.size(); ++i) {
       List<String> fileRegexList =
           Arrays.asList(
               universe_logs_regex_pattern,
               postgres_logs_regex_pattern,
-              connection_pooling_logs_regex_pattern);
-      Date date = new SimpleDateFormat("yyyy-MM-dd").parse(expectedDateList.get(i));
+              connection_pooling_logs_regex_pattern,
+              ybc_logs_regex_pattern);
       assertEquals(
-          date,
+          expectedDates.get(i),
           supportBundleUtil.extractDateFromFileNameAndRegex(fileNameList.get(i), fileRegexList));
     }
+  }
+
+  @Test
+  public void testExtractDateTimeFromFileNameAndCompiledPatterns() throws ParseException {
+    SimpleDateFormat ybTs = new SimpleDateFormat("yyyyMMdd-HHmmss");
+    String fileName =
+        "/mnt/disk0/yb-data/tserver/logs/"
+            + "yb-tserver.yb-dev-sahith-new-yb-tserver-1.root.log.INFO.20221116-093807.24.gz";
+    List<String> filePatterns = Arrays.asList(universe_logs_regex_pattern);
+
+    assertEquals(
+        ybTs.parse("20221116-093807"),
+        supportBundleUtil.extractDateTimeFromFileNameAndRegex(fileName, filePatterns));
+  }
+
+  @Test
+  public void testGetValidStartAndEndDatesPreservesCallerTime() throws Exception {
+    Config config = ConfigFactory.parseString("yb.support_bundle.default_date_range = 7");
+    SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss");
+    Date start = sdf.parse("2026-05-06 09:17:13");
+    Date end = sdf.parse("2026-05-06 15:30:45");
+
+    Pair<Date, Date> result = supportBundleUtil.getValidStartAndEndDates(config, start, end);
+
+    assertEquals(start, result.getFirst());
+    assertEquals(end, result.getSecond());
+  }
+
+  @Test
+  public void testGetValidStartAndEndDatesDefaultRangeUsesCurrentTime() throws Exception {
+    Config config = ConfigFactory.parseString("yb.support_bundle.default_date_range = 3");
+    Date before = new Date();
+
+    Pair<Date, Date> result = supportBundleUtil.getValidStartAndEndDates(config, null, null);
+
+    Date after = new Date();
+    assertFalse(result.getSecond().before(before));
+    assertFalse(result.getSecond().after(after));
+    assertEquals(DateUtils.addDays(result.getSecond(), -3), result.getFirst());
+  }
+
+  @Test
+  public void testFilterFilePathsBetweenDatesWithTimeAwareRange() throws ParseException {
+    SimpleDateFormat pgTs = new SimpleDateFormat("yyyy-MM-dd_HHmmss");
+    SimpleDateFormat day = new SimpleDateFormat("yyyy-MM-dd");
+    Date startDate = pgTs.parse("2022-11-18_140000");
+    Date endDate = day.parse("2022-11-22");
+
+    List<String> logPaths =
+        Arrays.asList(
+            "/mnt/disk0/yb-data/tserver/logs/postgresql-2022-11-18_120000.log.gz",
+            "/mnt/disk0/yb-data/tserver/logs/postgresql-2022-11-18_160000.log.gz",
+            "/mnt/disk0/yb-data/tserver/logs/postgresql-2022-11-19_000000.log.gz");
+
+    List<String> filtered =
+        supportBundleUtil.filterFilePathsBetweenDates(
+            logPaths, Arrays.asList(postgres_logs_regex_pattern), startDate, endDate);
+
+    assertEquals(3, filtered.size());
+    String pgLogPrefix = "/mnt/disk0/yb-data/tserver/logs/postgresql-";
+    assertTrue(filtered.contains(pgLogPrefix + "2022-11-18_120000.log.gz"));
+    assertTrue(filtered.contains(pgLogPrefix + "2022-11-18_160000.log.gz"));
+    assertTrue(filtered.contains(pgLogPrefix + "2022-11-19_000000.log.gz"));
+  }
+
+  @Test
+  public void testFilterFilePathsBetweenDatesWithCompiledPatterns() throws ParseException {
+    SimpleDateFormat ybTs = new SimpleDateFormat("yyyyMMdd-HHmmss");
+    Date startDate = ybTs.parse("20221120-000000");
+    Date endDate = ybTs.parse("20221122-000000");
+    String fileTypePrefix = "/mnt/disk0/yb-data/tserver/logs/yb-tserver.test.log.INFO.";
+    List<String> logPaths =
+        Arrays.asList(
+            fileTypePrefix + "20221120-000001.00",
+            fileTypePrefix + "20221119-235959.00",
+            fileTypePrefix + "20221119-120000.00",
+            fileTypePrefix + "20221118-000000.00");
+    List<String> patterns = Arrays.asList(universe_logs_regex_pattern);
+
+    List<String> filtered =
+        supportBundleUtil.filterFilePathsBetweenDates(logPaths, patterns, startDate, endDate);
+
+    assertEquals(
+        Arrays.asList(fileTypePrefix + "20221120-000001.00", fileTypePrefix + "20221119-235959.00"),
+        filtered);
+  }
+
+  @Test
+  public void testFilterFilePathsBetweenDatesIncludesOnlyOnePreStartFile() throws ParseException {
+    SimpleDateFormat ybTs = new SimpleDateFormat("yyyyMMdd-HHmmss");
+    Date startDate = ybTs.parse("20221120-000000");
+    Date endDate = ybTs.parse("20221122-000000");
+    String fileTypePrefix = "/mnt/disk0/yb-data/tserver/logs/yb-tserver.test.log.INFO.";
+    List<String> logPaths =
+        Arrays.asList(
+            fileTypePrefix + "20221120-000001.00",
+            fileTypePrefix + "20221119-235959.00",
+            fileTypePrefix + "20221119-120000.00",
+            fileTypePrefix + "20221118-000000.00");
+
+    List<String> filtered =
+        supportBundleUtil.filterFilePathsBetweenDates(
+            logPaths, Arrays.asList(universe_logs_regex_pattern), startDate, endDate);
+
+    assertEquals(
+        Arrays.asList(fileTypePrefix + "20221120-000001.00", fileTypePrefix + "20221119-235959.00"),
+        filtered);
+  }
+
+  @Test
+  public void testFilterFilePathsBetweenDatesYbcLogs() throws ParseException {
+    SimpleDateFormat ybTs = new SimpleDateFormat("yyyyMMdd-HHmmss");
+    Date startDate = ybTs.parse("20260511-094800");
+    Date endDate = ybTs.parse("20260511-100000");
+    List<String> logPaths =
+        Arrays.asList(
+            "/mnt/d0/ybc-data/controller/logs/yb-controller-server.host.log.INFO."
+                + "20260511-094842",
+            "/mnt/d0/ybc-data/controller/logs/yb-controller-server.host.log.INFO."
+                + "20260511-093000.gz",
+            "/mnt/d0/ybc-data/controller/logs/yb-controller-server.host.log.INFO."
+                + "20260510-120000");
+
+    List<String> filtered =
+        supportBundleUtil.filterFilePathsBetweenDates(
+            logPaths, Arrays.asList(ybc_logs_regex_pattern), startDate, endDate);
+
+    assertEquals(
+        Arrays.asList(
+            "/mnt/d0/ybc-data/controller/logs/yb-controller-server.host.log.INFO."
+                + "20260511-094842",
+            "/mnt/d0/ybc-data/controller/logs/yb-controller-server.host.log.INFO."
+                + "20260511-093000.gz"),
+        filtered);
   }
 
   @Test
@@ -263,19 +489,14 @@ public class SupportBundleUtilTest extends FakeDBApplication {
             "/mnt/disk0/yb-data/tserver/logs/postgresql-2022-11-22_000000.log",
             "/mnt/disk0/yb-data/tserver/logs/ysql-conn-mgr-2022-11-18_065828.log.117963.gz",
             "/mnt/disk0/yb-data/tserver/logs/ysql-conn-mgr-2022-11-17_055828.log.117963.gz",
-            "/mnt/disk0/yb-data/tserver/logs/ysql-conn-mgr-2022-11-22_065828.log.117963",
             "/mnt/disk0/yb-data/tserver/logs/ysql-conn-mgr-2022-11-20_000000.log.117963.gz",
             "/mnt/disk0/yb-data/tserver/logs/ysql-conn-mgr-2022-11-20_000001.log.117963",
-            "/mnt/disk0/yb-data/tserver/logs/yb-tserver.yb-dev-sahith-new-yb-tserver-1.root."
-                + "log.INFO.20221116-000000.00.gz",
             "/mnt/disk0/yb-data/tserver/logs/yb-tserver.yb-dev-sahith-new-yb-tserver-1.root."
                 + "log.INFO.20221116-093807.24.gz",
             "/mnt/disk0/yb-data/tserver/logs/yb-tserver.yb-dev-sahith-new-yb-tserver-1.root."
                 + "log.INFO.20221118-145526.23",
             "/mnt/disk0/yb-data/tserver/logs/yb-tserver.yb-dev-sahith-new-yb-tserver-1.root."
                 + "log.INFO.20221121-000000.00.gz",
-            "/mnt/disk0/yb-data/tserver/logs/yb-tserver.yb-dev-sahith-new-yb-tserver-1.root."
-                + "log.WARNING.20221117-000000.00.gz",
             "/mnt/disk0/yb-data/tserver/logs/yb-tserver.yb-dev-sahith-new-yb-tserver-1.root."
                 + "log.WARNING.20221117-000000.01.gz",
             "/mnt/disk0/yb-data/tserver/logs/yb-tserver.yb-dev-sahith-new-yb-tserver-1.root."
@@ -327,5 +548,125 @@ public class SupportBundleUtilTest extends FakeDBApplication {
     assertEquals(
         "service-account",
         supportBundleUtil.getServiceAccountName(testProvider, mockKubernetesManager, envConfig));
+  }
+
+  private String writeAndRead(String content) throws IOException {
+    String path = overriddenConfigTestDir.resolve("k8s_output.yaml").toString();
+    assertTrue(supportBundleUtil.writeKubectlOutputToFile(content, path));
+    return Files.readString(Paths.get(path));
+  }
+
+  private static void assertNoLdapSecrets(String written) {
+    for (String secret : List.of("master-secret", "tserver-secret", "hba-secret")) {
+      assertFalse(written, written.contains(secret));
+    }
+  }
+
+  // The metadata JSON is tree-redacted before saveMetadata; the free-text pass would cut the HBA
+  // value, with its closing quote and comma, from ldapbindpasswd to the end of the line.
+  @Test
+  public void testSaveMetadataKeepsTreeRedactedHbaJsonParseable() throws IOException {
+    JsonNode metadata =
+        RedactingService.filterSecretFields(
+            Json.parse(
+                "{\"tserverGFlags\": {\"ysql_hba_conf_csv\": \"host all all 0.0.0.0/0 ldap"
+                    + " ldapserver=ldap.example.com ldapbindpasswd=hba-secret"
+                    + " ldapsearchattribute=uid\"}}"),
+            RedactingService.RedactionTarget.LOGS);
+    supportBundleUtil.saveMetadata(
+        ModelFactory.testCustomer(),
+        overriddenConfigTestDir.toString(),
+        metadata,
+        "universes.json");
+    String written = Files.readString(overriddenConfigTestDir.resolve("universes.json"));
+    assertEquals(metadata, Json.parse(written));
+    assertNoLdapSecrets(written);
+  }
+
+  @Test
+  public void testWriteKubectlOutputToFileHandlesNullAndRedactionFailure() throws IOException {
+    String path = overriddenConfigTestDir.resolve("k8s_output.yaml").toString();
+    // NativeKubernetesManager returns null for these commands.
+    assertTrue(supportBundleUtil.writeKubectlOutputToFile(null, path));
+    assertEquals("", Files.readString(Paths.get(path)));
+
+    try (org.mockito.MockedStatic<HbaConfRedactor> redactor =
+        org.mockito.Mockito.mockStatic(
+            HbaConfRedactor.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
+      redactor
+          .when(() -> HbaConfRedactor.redactFreeText(org.mockito.ArgumentMatchers.anyString()))
+          .thenThrow(new RuntimeException("dummy"));
+      assertFalse(supportBundleUtil.writeKubectlOutputToFile("ycql_ldap_bind_passwd: s\n", path));
+    }
+    assertEquals(
+        "Output withheld: redaction failed, see the YBA log.\n", Files.readString(Paths.get(path)));
+  }
+
+  @Test
+  public void testWriteKubectlOutputToFileRedactsLdapGFlagsInHelmValues() throws IOException {
+    String helmValues =
+        String.join(
+            "\n",
+            "gflags:",
+            "  master:",
+            "    ycql_ldap_bind_passwd: master-secret",
+            "  tserver:",
+            "    ycql_ldap_bind_passwd: tserver-secret",
+            "    ysql_enable_auth: \"true\"",
+            "    ysql_hba_conf_csv: '\"host all all 0.0.0.0/0 ldap ldapserver=ldap.example.com"
+                + " ldapbinddn=\"\"cn=admin,dc=example,dc=com\"\" ldapbindpasswd=hba-secret"
+                + " ldapsearchattribute=uid\"'",
+            "istioCompatibility:",
+            "  enabled: false",
+            "");
+    String written = writeAndRead(helmValues);
+    assertNoLdapSecrets(written);
+    assertTrue(written, written.contains("ycql_ldap_bind_passwd: REDACTED"));
+    assertTrue(written, written.contains("ldapserver=ldap.example.com"));
+    assertTrue(written, written.contains("ysql_enable_auth: \"true\""));
+    assertTrue(written, written.contains("istioCompatibility:\n  enabled: false"));
+  }
+
+  // Charts before PLAT-13974 pass the gflags as yb-tserver arguments in the container command,
+  // which kubectl prints as a block scalar or as one double-quoted string.
+  @Test
+  public void testWriteKubectlOutputToFileRedactsLdapGFlagsInPodSpecBlockScalar()
+      throws IOException {
+    String podSpec =
+        String.join(
+            "\n",
+            "    containers:",
+            "    - command:",
+            "      - /sbin/tini",
+            "      - --",
+            "      - /bin/bash",
+            "      - -c",
+            "      - |",
+            "        exec ${YB_HOME}/bin/yb-tserver \\",
+            "          --fs_data_dirs=/mnt/disk0 \\",
+            "          --ycql_ldap_bind_passwd=\"tserver-secret\" \\",
+            "          --ysql_hba_conf_csv=\"host all all 0.0.0.0/0 ldap"
+                + " ldapserver=ldap.example.com ldapbindpasswd=hba-secret\" \\",
+            "          --placement_cloud=kubernetes",
+            "      image: quay.io/yugabyte/yugabyte:2.20.0.0-b1",
+            "");
+    String written = writeAndRead(podSpec);
+    assertNoLdapSecrets(written);
+    assertTrue(written, written.contains("--fs_data_dirs=/mnt/disk0"));
+    assertTrue(written, written.contains("image: quay.io/yugabyte/yugabyte:2.20.0.0-b1"));
+  }
+
+  @Test
+  public void testWriteKubectlOutputToFileRedactsLdapGFlagsInPodSpecQuotedString()
+      throws IOException {
+    String podSpec =
+        "      - \"exec ${YB_HOME}/bin/yb-tserver \\\\\\n  --fs_data_dirs=/mnt/disk0 \\\\\\n"
+            + "  --ycql_ldap_bind_passwd=\\\"tserver-secret\\\" \\\\\\n"
+            + "  --ysql_hba_conf_csv=\\\"host all all 0.0.0.0/0 ldap ldapbindpasswd=hba-secret\\\""
+            + " \\\\\\n  --placement_cloud=kubernetes\"\n"
+            + "      image: quay.io/yugabyte/yugabyte:2.20.0.0-b1\n";
+    String written = writeAndRead(podSpec);
+    assertNoLdapSecrets(written);
+    assertTrue(written, written.contains("image: quay.io/yugabyte/yugabyte:2.20.0.0-b1"));
   }
 }

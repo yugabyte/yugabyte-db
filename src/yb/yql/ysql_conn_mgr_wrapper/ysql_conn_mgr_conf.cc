@@ -53,7 +53,6 @@ DECLARE_uint32(ysql_conn_mgr_tcp_keepalive_probes);
 DECLARE_uint32(ysql_conn_mgr_tcp_keepalive_usr_timeout);
 DECLARE_uint32(ysql_conn_mgr_control_connection_pool_size);
 DECLARE_uint32(ysql_conn_mgr_pool_timeout);
-DECLARE_bool(ysql_conn_mgr_optimized_extended_query_protocol);
 DECLARE_bool(ysql_conn_mgr_optimized_session_parameters);
 DECLARE_int32(ysql_conn_mgr_max_pools);
 DECLARE_uint32(ysql_conn_mgr_max_prepared_statements);
@@ -67,6 +66,7 @@ DECLARE_uint32(ysql_conn_mgr_auth_msg_timeout);
 DECLARE_uint32(ysql_conn_mgr_tcmalloc_gc_interval);
 DECLARE_uint32(ysql_conn_mgr_backend_drain_timeout_ms);
 DECLARE_uint32(ysql_conn_mgr_socket_listen_backlog);
+DECLARE_bool(ysql_conn_mgr_pool_attach_check);
 
 namespace yb {
 namespace ysql_conn_mgr_wrapper {
@@ -236,8 +236,6 @@ Result<std::string> YsqlConnMgrConf::CreateYsqlConnMgrConfigAndGetPath() {
     {"{%tcp_keepalive_usr_timeout%}",
      std::to_string(FLAGS_ysql_conn_mgr_tcp_keepalive_usr_timeout)},
     {"{%pool_timeout%}", std::to_string(FLAGS_ysql_conn_mgr_pool_timeout)},
-    {"{%yb_optimized_extended_query_protocol%}",
-      BoolToString(FLAGS_ysql_conn_mgr_optimized_extended_query_protocol)},
     {"{%yb_enable_multi_route_pool%}", BoolToString(FLAGS_ysql_conn_mgr_enable_multi_route_pool)},
     {"{%yb_ysql_max_connections%}", std::to_string(conf_->ysql_max_connections)},
     {"{%yb_optimized_session_parameters%}",
@@ -259,7 +257,8 @@ Result<std::string> YsqlConnMgrConf::CreateYsqlConnMgrConfigAndGetPath() {
       PgDeriveSocketDir(postgres_address_)}, // Return unix socket
             //  file path = "/tmp/.yb.host_ip:port"
     {"{%yb_socket_listen_backlog%}",
-      std::to_string(FLAGS_ysql_conn_mgr_socket_listen_backlog)}};
+      std::to_string(FLAGS_ysql_conn_mgr_socket_listen_backlog)},
+    {"{%pool_attach_check%}", BoolToString(FLAGS_ysql_conn_mgr_pool_attach_check)}};
 
   AddSslConfig(&ysql_conn_mgr_configs);
 

@@ -58,6 +58,7 @@ import com.yugabyte.yw.forms.EncryptionAtRestConfig;
 import com.yugabyte.yw.forms.KubernetesGFlagsUpgradeParams;
 import com.yugabyte.yw.forms.KubernetesOverridesUpgradeParams;
 import com.yugabyte.yw.forms.KubernetesProviderFormData;
+import com.yugabyte.yw.forms.ProxyConfigUpdateParams;
 import com.yugabyte.yw.forms.RestoreSnapshotScheduleParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
@@ -87,6 +88,7 @@ import com.yugabyte.yw.models.XClusterConfig;
 import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.configs.data.CustomerConfigData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageAzureData;
+import com.yugabyte.yw.models.configs.data.CustomerConfigStorageData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageGCSData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageNFSData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageS3Data;
@@ -884,6 +886,14 @@ public class OperatorUtils {
                       pPFlags.value.put(ServerType.MASTER, e.getValue().getMasterGFlags());
                     }
                     azOverridesMap.put(oAz.get().getUuid(), pPFlags);
+                  } else {
+                    log.warn(
+                        "Ignoring gFlags.perAZ entry '{}' of YBUniverse {}/{}: no active"
+                            + " availability zone with that code in provider {}",
+                        e.getKey(),
+                        ybUniverse.getMetadata().getNamespace(),
+                        ybUniverse.getMetadata().getName(),
+                        provider.getName());
                   }
                 });
         specificGFlags.setPerAZ(azOverridesMap);
@@ -1153,6 +1163,12 @@ public class OperatorUtils {
               Json.fromJson(prevTaskToRerun.getTaskParams(), KubernetesGFlagsUpgradeParams.class);
           return checkIfGFlagsChanged(
               u, gflagParams.getPrimaryCluster().userIntent.specificGFlags, specGFlags);
+        case UpdateProxyConfig:
+          ProxyConfigUpdateParams proxyConfigParams =
+              Json.fromJson(prevTaskToRerun.getTaskParams(), ProxyConfigUpdateParams.class);
+          return !Objects.equals(
+              proxyConfigParams.getPrimaryCluster().userIntent.getProxyConfig(),
+              newPrimaryIntent.getProxyConfig());
         default:
           // Return false for re-run cases.
           return false;
@@ -1177,6 +1193,11 @@ public class OperatorUtils {
             || shouldUpdatePrimaryCluster(
                 u.getUniverseDetails().getPrimaryCluster(), ybUniverse, newPrimaryIntent);
     log.trace("primary cluster mismatch: {}", mismatch);
+    mismatch =
+        mismatch
+            || !Objects.equals(
+                currentUserIntent.getProxyConfig(), newPrimaryIntent.getProxyConfig());
+    log.trace("proxy config mismatch: {}", mismatch);
     mismatch =
         mismatch || shouldAddReadReplica(u, ybUniverse) || shouldRemoveReadReplica(u, ybUniverse);
     log.trace("read replica count mismatch: {}", mismatch);
@@ -2653,6 +2674,7 @@ public class OperatorUtils {
         default:
           throw new Exception(String.format("Unsupported storage config type: %s", cfg.getName()));
       }
+      specData.setIMMUTABLE_STORAGE(((CustomerConfigStorageData) data).immutableStorage);
       spec.setData(specData);
       storageConfig.setSpec(spec);
       StorageConfigStatus status = new StorageConfigStatus();
@@ -3209,6 +3231,8 @@ public class OperatorUtils {
           universe.getUniverseDetails().getPrimaryCluster().userIntent.enableNodeToNodeEncrypt);
       spec.setEnableClientToNodeEncrypt(
           universe.getUniverseDetails().getPrimaryCluster().userIntent.enableClientToNodeEncrypt);
+      spec.setUseNodeToNodeClientCerts(
+          universe.getUniverseDetails().getPrimaryCluster().userIntent.useNodeToNodeClientCerts);
       spec.setYbSoftwareVersion(
           universe.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion);
       spec.setProviderName(providerName);

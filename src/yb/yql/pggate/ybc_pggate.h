@@ -31,7 +31,6 @@ extern "C" {
 
 typedef void (*YbcAshAcquireBufferLock)(bool);
 typedef YbcAshSample* (*YbcAshGetNextCircularBufferSlot)();
-typedef const YbcPgTypeEntity* (*YbcTypeEntityProvider)(int, YbcPgOid);
 typedef void (*YbcGetTableKeyRangesCallback)(void*, const char*, size_t);
 
 typedef void * YbcSliceVector;
@@ -650,6 +649,7 @@ YbcStatus YBCPgDecodePKColumnsFromBasectid(
 YbcStatus YBCPgStartOperationsBuffering();
 YbcStatus YBCPgStopOperationsBuffering();
 void YBCPgResetOperationsBuffering();
+void YBCPgClearSessionState();
 YbcStatus YBCPgFlushBufferedOperations(const YbcFlushDebugContext *debug_context);
 YbcStatus YBCPgAdjustOperationsBuffering(int multiple);
 
@@ -959,13 +959,28 @@ YbcStatus YBCGetIndexBackfillProgress(YbcPgOid* index_oids, YbcPgOid* database_o
                                       uint64_t* num_rows_read_from_table,
                                       double* num_rows_backfilled, int num_indexes);
 
-void YBCStartSysTablePrefetchingNoCache(YbcPgSysTablePrefetchKind kind);
+// part_of_connection_prefetch says this prefetch is a connection start's. These rounds carry no
+// caching info, so without it the first of them would look like an ordinary read and drop the
+// claim. See PgPerformOptionsPB.part_of_connection_prefetch.
+void YBCStartSysTablePrefetchingNoCache(
+    YbcPgSysTablePrefetchKind kind, bool part_of_connection_prefetch);
 
+// send_away_if_fill_in_flight asks the tserver to answer Incomplete rather than queue this
+// prefetch behind a fill already under way in the same database, so the caller reads the older
+// version this node holds instead. The caller must have somewhere to try: whether that read will
+// work is settled by making it, not before. It must not set this on the attempt that follows
+// one, or the two would answer each other. It reaches the wire only on the prefetch's opening
+// round; a round after that has fetched data a send-away would throw away.
+//
+// part_of_connection_prefetch says this prefetch is a connection start's.
+// See PgPerformOptionsPB.part_of_connection_prefetch.
 void YBCStartSysTablePrefetching(
     YbcPgOid database_oid,
     YbcPgLastKnownCatalogVersionInfo catalog_version,
     YbcPgSysTablePrefetcherCacheMode cache_mode,
-    YbcPgSysTablePrefetchKind kind);
+    YbcPgSysTablePrefetchKind kind,
+    bool send_away_if_fill_in_flight,
+    bool part_of_connection_prefetch);
 
 void YBCStopSysTablePrefetching();
 
@@ -1011,6 +1026,10 @@ YbcStatus YBCPgNewCreateReplicationSlot(const char *slot_name,
                                         YbcPgReplicationSlotSnapshotAction snapshot_action,
                                         YbcLsnType lsn_type,
                                         YbcOrderingMode ordering_mode,
+                                        const char *yb_publication_name,
+                                        const YbcPgOid *yb_publication_relfilenodes,
+                                        size_t yb_num_publication_tables,
+                                        bool yb_publication_all_tables,
                                         YbcPgStatement *handle);
 YbcStatus YBCPgExecCreateReplicationSlot(YbcPgStatement handle,
                                          uint64_t *consistent_snapshot_time);
@@ -1041,8 +1060,12 @@ YbcStatus YBCPgUpdatePublicationTableList(
 YbcStatus YBCPgDestroyVirtualWalForCDC();
 
 YbcStatus YBCPgGetCDCConsistentChanges(const char *stream_id,
-                                       YbcPgChangeRecordBatch **record_batch,
-                                       YbcTypeEntityProvider type_entity_provider);
+                                       YbcPgChangeRecordBatch **record_batch);
+
+void YBCPgFreeCDCConsistentChangesResponse(void *response);
+
+YbcStatus YBCQLValueToDatum(const YbcPgTypeEntity *type_entity, const void *ql_value,
+                            uint64_t *datum, bool *is_null);
 
 YbcStatus YBCPgUpdateAndPersistLSN(
     const char* stream_id, YbcPgXLogRecPtr restart_lsn_hint, YbcPgXLogRecPtr confirmed_flush,
