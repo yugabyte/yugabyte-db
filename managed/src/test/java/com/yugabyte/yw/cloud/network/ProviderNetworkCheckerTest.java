@@ -212,6 +212,128 @@ public class ProviderNetworkCheckerTest {
     assertTrue(findings.get(0).message(), findings.get(0).message().contains("9070 (node_agent)"));
   }
 
+  private static SubnetFact inNetwork(
+      String field, String id, String cidr, RuleSet rules, String network, String... peers) {
+    return new SubnetFact(
+        field, id, cidr(cidr), List.of(rules), ROUTED, false, network, Set.of(peers));
+  }
+
+  @Test
+  public void nodeTokenCoversOnlyTheNodesOfTheSameNetwork() {
+    // AWS: each region's security group references only itself.
+    RuleSet nodes = rules(rule(0, true, List.of(), Set.of(Source.NODES)));
+    List<ProviderNetworkFinding> findings =
+        check(
+            List.of(
+                inNetwork(
+                    "network.regions[0].zones[0].subnet_id",
+                    "subnet-a",
+                    "10.0.1.0/24",
+                    nodes,
+                    "vpc-1"),
+                inNetwork(
+                    "network.regions[0].zones[1].subnet_id",
+                    "subnet-b",
+                    "10.0.2.0/24",
+                    nodes,
+                    "vpc-1")),
+            null,
+            new ArrayList<>());
+    assertEquals(List.of(), findings);
+
+    findings =
+        check(
+            List.of(
+                inNetwork(
+                    "network.regions[0].zones[0].subnet_id",
+                    "subnet-a",
+                    "10.0.1.0/24",
+                    nodes,
+                    "vpc-1"),
+                inNetwork(
+                    "network.regions[1].zones[0].subnet_id",
+                    "subnet-c",
+                    "10.1.1.0/24",
+                    nodes,
+                    "vpc-2")),
+            null,
+            new ArrayList<>());
+    assertFalse(findings.isEmpty());
+    assertTrue(findings.stream().allMatch(f -> f.check() == Check.PORT));
+    assertTrue(
+        findings.get(0).message(),
+        findings
+            .get(0)
+            .message()
+            .contains("from subnet subnet-c (10.1.1.0/24) to subnet subnet-a"));
+  }
+
+  @Test
+  public void vnetTokenCoversOnlyTheVnetAndItsPeers() {
+    RuleSet vnet = rules(rule(65000, true, List.of(), Set.of(Source.VNET)));
+    List<ProviderNetworkFinding> findings =
+        check(
+            List.of(
+                inNetwork(
+                    "network.regions[0].zones[0].subnet",
+                    "east/default",
+                    "10.0.1.0/24",
+                    vnet,
+                    "east"),
+                inNetwork(
+                    "network.regions[1].zones[0].subnet",
+                    "west/default",
+                    "10.1.1.0/24",
+                    vnet,
+                    "west")),
+            null,
+            new ArrayList<>());
+    assertFalse(findings.isEmpty());
+
+    findings =
+        check(
+            List.of(
+                inNetwork(
+                    "network.regions[0].zones[0].subnet",
+                    "east/default",
+                    "10.0.1.0/24",
+                    vnet,
+                    "east",
+                    "west"),
+                inNetwork(
+                    "network.regions[1].zones[0].subnet",
+                    "west/default",
+                    "10.1.1.0/24",
+                    vnet,
+                    "west",
+                    "east")),
+            null,
+            new ArrayList<>());
+    assertEquals(List.of(), findings);
+  }
+
+  @Test
+  public void subnetsOfTheSameNameInTwoRegionsAreBothChecked() {
+    // GCP: an auto mode network has a "default" subnet in each region.
+    List<ProviderNetworkFinding> findings =
+        ProviderNetworkChecker.checkOverlaps(
+            List.of(
+                subnet(
+                    "network.regions[0].subnet",
+                    "us-west1/default",
+                    "10.138.0.0/20",
+                    openRules(),
+                    ROUTED),
+                subnet(
+                    "network.regions[1].subnet",
+                    "us-east1/default",
+                    "10.138.8.0/21",
+                    openRules(),
+                    ROUTED)));
+    assertEquals(1, findings.size());
+    assertEquals("network.regions[1].subnet", findings.get(0).field());
+  }
+
   @Test
   public void hostWithoutRouteIsReportedOnTheSubnet() {
     HostRoute notRouted = new HostRoute(Reach.NOT_ROUTED, false, "route table rtb-1 has no route");

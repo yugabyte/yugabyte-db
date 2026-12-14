@@ -7,6 +7,7 @@ import com.google.api.services.compute.model.Firewall;
 import com.google.api.services.compute.model.Network;
 import com.google.api.services.compute.model.NetworkPeering;
 import com.google.api.services.compute.model.Route;
+import com.google.api.services.compute.model.Router;
 import com.google.api.services.compute.model.Subnetwork;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
@@ -41,6 +42,8 @@ import org.apache.commons.lang3.StringUtils;
  * Reads, for a GCP provider, the CIDR of each region's subnet, the network's ingress firewall rules
  * that apply to the nodes (those with no target, or targeting a tag the nodes carry), and how the
  * YBA host's network reaches the provider's: the same network, an active peering, or a route.
+ * Dynamic routes of a Cloud Router aren't read: when the network has a Cloud Router with BGP
+ * sessions, a host found with no route is unknown.
  *
  * <p>A network firewall policy isn't evaluated: when the network has one, a port found closed is
  * only a warning. Hierarchical firewall policies of the organization aren't visible to the project
@@ -119,7 +122,18 @@ public class GcpNetworkFactsCollector implements NetworkFactsCollector {
         warnings.add(
             String.format("%s: could not read subnet %s: %s", field, subnet, e.getMessage()));
       }
-      subnets.add(new SubnetFact(field, subnet, cidr, List.of(ruleSet), hostRoute, false));
+      // Subnet names are unique only within a region (an auto mode network has a "default"
+      // subnet in each region).
+      subnets.add(
+          new SubnetFact(
+              field,
+              region.getCode() + "/" + subnet,
+              cidr,
+              List.of(ruleSet),
+              hostRoute,
+              false,
+              project + "/" + network,
+              Set.of()));
     }
     return new NetworkFacts(subnets, warnings, firewallIncomplete);
   }
@@ -187,13 +201,27 @@ public class GcpNetworkFactsCollector implements NetworkFactsCollector {
                     + " project %s or peered with network %s",
                 hostNetwork, project, network));
       }
-      return new HostRoute(
-          Reach.NOT_ROUTED,
-          false,
+      String detail =
           String.format(
               "network %s is not the YBA host's network (%s), has no active peering with it, and"
-                  + " has no route to the host",
-              network, hostNetwork));
+                  + " has no static route to the host",
+              network, hostNetwork);
+      // Dynamic routes, learned over a Cloud VPN or Interconnect BGP session, aren't in the route
+      // list.
+      for (Router router : client.getRouters(project)) {
+        if (StringUtils.substringAfterLast(StringUtils.defaultString(router.getNetwork()), "/")
+                .equals(network)
+            && !isEmpty(router.getBgpPeers())) {
+          return new HostRoute(
+              Reach.UNKNOWN,
+              false,
+              String.format(
+                  "%s, but Cloud Router %s has BGP sessions, whose dynamic routes YBA doesn't"
+                      + " read",
+                  detail, router.getName()));
+        }
+      }
+      return new HostRoute(Reach.NOT_ROUTED, false, detail);
     } catch (Exception e) {
       log.warn("Failed to read the routes of GCP network {}", network, e);
       return new HostRoute(Reach.UNKNOWN, false, e.getMessage());

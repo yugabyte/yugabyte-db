@@ -5,6 +5,7 @@ package com.yugabyte.yw.cloud.network;
 import com.azure.resourcemanager.AzureResourceManager;
 import com.azure.resourcemanager.network.models.Network;
 import com.azure.resourcemanager.network.models.NetworkPeering;
+import com.azure.resourcemanager.network.models.NetworkPeeringGatewayUse;
 import com.azure.resourcemanager.network.models.NetworkSecurityGroup;
 import com.azure.resourcemanager.network.models.NetworkSecurityRule;
 import com.azure.resourcemanager.network.models.SecurityRuleAccess;
@@ -31,7 +32,9 @@ import com.yugabyte.yw.models.helpers.provider.AzureCloudInfo;
 import com.yugabyte.yw.models.helpers.provider.region.AzureRegionCloudInfo;
 import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 import javax.annotation.Nullable;
@@ -43,8 +46,10 @@ import org.apache.commons.lang3.StringUtils;
  * of the region's network security group and of each subnet's own NSG (traffic must pass both), and
  * whether the YBA host is in the VNet or in a VNet peered with it.
  *
- * <p>Routes through a VPN or ExpressRoute gateway and user-defined routes aren't evaluated: a host
- * reached that way is reported as not routed.
+ * <p>Routes through a VPN or ExpressRoute gateway and user-defined routes aren't evaluated: when
+ * the host is in neither the VNet nor a peered VNet, but the VNet has a gateway subnet, the subnet
+ * a route table, or a peering uses the remote VNet's gateway, whether the host has a route is
+ * unknown.
  */
 @Slf4j
 @Singleton
@@ -52,6 +57,9 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
 
   // The address of Azure's platform services, which the AzureLoadBalancer service tag names.
   private static final Ipv4Cidr AZURE_PLATFORM = Ipv4Cidr.parse("168.63.129.16/32").get();
+
+  // The name Azure requires for the subnet of a VNet's VPN or ExpressRoute gateway.
+  private static final String GATEWAY_SUBNET = "GatewaySubnet";
 
   private final CloudQueryHelper cloudQueryHelper;
 
@@ -117,10 +125,19 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
         nsgName.startsWith("/subscriptions/")
             ? azure.networkSecurityGroups().getById(nsgName)
             : azure.networkSecurityGroups().getByResourceGroup(resourceGroup, nsgName);
+    List<NetworkPeering> peerings = new ArrayList<>();
+    network.peerings().list().forEach(peerings::add);
+    // The VNets that the VirtualNetwork service tag covers besides this one.
+    Set<String> peerNetworks = new HashSet<>();
+    for (NetworkPeering peering : peerings) {
+      if (peering.state() == VirtualNetworkPeeringState.CONNECTED
+          && peering.remoteNetworkId() != null) {
+        peerNetworks.add(peering.remoteNetworkId().toLowerCase(Locale.ROOT));
+      }
+    }
     HostRoute hostRoute =
-        hostIp == null
-            ? null
-            : hostRoute(network.id(), network.name(), network.peerings().list(), hostNetworkId);
+        hostIp == null ? null : hostRoute(network.id(), network.name(), peerings, hostNetworkId);
+    boolean gatewaySubnet = network.subnets().containsKey(GATEWAY_SUBNET);
 
     List<SubnetFact> facts = new ArrayList<>();
     for (int j = 0; j < region.getZones().size(); j++) {
@@ -145,7 +162,22 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
                 "Network security group " + subnetNsg.name() + " of subnet " + zone.getSubnet(),
                 toRules(subnetNsg, cidr)));
       }
-      facts.add(new SubnetFact(field, zone.getSubnet(), cidr, ruleSets, hostRoute, false));
+      facts.add(
+          new SubnetFact(
+              field,
+              network.name() + "/" + zone.getSubnet(),
+              cidr,
+              ruleSets,
+              hostRoute == null
+                  ? null
+                  : withGatewayPaths(
+                      hostRoute,
+                      gatewaySubnet,
+                      subnet == null ? null : subnet.routeTableId(),
+                      peerings),
+              false,
+              network.id().toLowerCase(Locale.ROOT),
+              peerNetworks));
     }
     return facts;
   }
@@ -218,6 +250,41 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
             networkName));
   }
 
+  /**
+   * A route that YBA found missing becomes unknown when the subnet may reach the host by a path
+   * that YBA doesn't read: a VPN or ExpressRoute gateway of the VNet (it has a gateway subnet), a
+   * route table of the subnet (user-defined routes, as to a hub's network virtual appliance), or a
+   * peering that uses the remote VNet's gateway.
+   */
+  static HostRoute withGatewayPaths(
+      HostRoute route,
+      boolean gatewaySubnet,
+      @Nullable String routeTableId,
+      Iterable<NetworkPeering> peerings) {
+    if (route.reach() != Reach.NOT_ROUTED) {
+      return route;
+    }
+    String path = null;
+    if (gatewaySubnet) {
+      path = "the VNet has a gateway subnet for a VPN or ExpressRoute gateway";
+    } else if (StringUtils.isNotEmpty(routeTableId)) {
+      path = "the subnet has route table " + StringUtils.substringAfterLast(routeTableId, "/");
+    } else {
+      for (NetworkPeering peering : peerings) {
+        if (peering.state() == VirtualNetworkPeeringState.CONNECTED
+            && peering.gatewayUse() == NetworkPeeringGatewayUse.BY_REMOTE_NETWORK) {
+          path = "VNet peering " + peering.name() + " uses the remote VNet's gateway";
+          break;
+        }
+      }
+    }
+    if (path == null) {
+      return route;
+    }
+    return new HostRoute(
+        Reach.UNKNOWN, false, route.detail() + ", but " + path + ", whose routes YBA doesn't read");
+  }
+
   /** The inbound rules of the NSG, its default rules included, that apply to the subnet. */
   static List<IngressRule> toRules(NetworkSecurityGroup nsg, @Nullable Ipv4Cidr target) {
     List<IngressRule> rules = new ArrayList<>();
@@ -240,10 +307,11 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
     Set<Source> tokens = EnumSet.noneOf(Source.class);
     List<String> destinations =
         prefixes(rule.destinationAddressPrefix(), rule.destinationAddressPrefixes());
-    if (destinations.isEmpty()) {
-      // The destination is an application security group.
-      tokens.add(Source.UNRESOLVED);
-    } else if (target != null
+    // An empty destination is an application security group, which YBA can't tell the nodes are
+    // in: the rule may or may not apply to them, whatever its sources.
+    boolean asgDestination = destinations.isEmpty();
+    if (!asgDestination
+        && target != null
         && destinations.stream().noneMatch(d -> destinationMatches(d, target))) {
       return Optional.empty();
     }
@@ -254,6 +322,17 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
         break;
       }
       GcpNetworkFactsCollector.parsePortRange(range).ifPresent(ports::add);
+    }
+    if (asgDestination) {
+      return Optional.of(
+          new IngressRule(
+              rule.priority(),
+              SecurityRuleAccess.ALLOW.equals(rule.access()),
+              true,
+              ports,
+              List.of(),
+              EnumSet.of(Source.UNRESOLVED),
+              rule.name()));
     }
     List<Ipv4Cidr> sources = new ArrayList<>();
     List<String> sourcePrefixes =

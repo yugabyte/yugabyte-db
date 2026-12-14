@@ -21,7 +21,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.HashMap;
-import java.util.LinkedHashSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -65,13 +65,11 @@ public class AwsNetworkFactsCollector implements NetworkFactsCollector {
   public NetworkFacts collect(Provider provider, @Nullable Ipv4Cidr hostIp) {
     List<SubnetFact> subnets = new ArrayList<>();
     List<String> warnings = new ArrayList<>();
-    Set<String> providerGroups = new LinkedHashSet<>();
-    provider.getRegions().forEach(r -> providerGroups.addAll(securityGroupIds(r)));
     String hostVpc = hostIp == null ? null : hostVpc();
     for (int i = 0; i < provider.getRegions().size(); i++) {
       Region region = provider.getRegions().get(i);
       try {
-        subnets.addAll(collectRegion(provider, region, i, providerGroups, hostIp, hostVpc));
+        subnets.addAll(collectRegion(provider, region, i, hostIp, hostVpc));
       } catch (RuntimeException e) {
         log.warn("Failed to read the network of AWS region {}", region.getCode(), e);
         warnings.add(
@@ -88,7 +86,6 @@ public class AwsNetworkFactsCollector implements NetworkFactsCollector {
       Provider provider,
       Region region,
       int regionIndex,
-      Set<String> providerGroups,
       @Nullable Ipv4Cidr hostIp,
       @Nullable String hostVpc) {
     boolean hostInVpc = hostVpc != null && hostVpc.equals(region.getVnetName());
@@ -107,6 +104,8 @@ public class AwsNetworkFactsCollector implements NetworkFactsCollector {
         .forEach(s -> subnetsById.put(s.subnetId(), s));
 
     List<String> groupIds = securityGroupIds(region);
+    // A security group can only reference groups of its own region.
+    Set<String> regionGroups = new HashSet<>(groupIds);
     List<SecurityGroup> groups =
         ec2.describeSecurityGroups(
                 DescribeSecurityGroupsRequest.builder().groupIds(groupIds).build())
@@ -114,7 +113,7 @@ public class AwsNetworkFactsCollector implements NetworkFactsCollector {
     List<IngressRule> rules = new ArrayList<>();
     for (SecurityGroup group : groups) {
       for (IpPermission permission : group.ipPermissions()) {
-        toRule(group.groupId(), permission, providerGroups).ifPresent(rules::add);
+        toRule(group.groupId(), permission, regionGroups).ifPresent(rules::add);
       }
     }
     RuleSet ruleSet =
@@ -139,7 +138,9 @@ public class AwsNetworkFactsCollector implements NetworkFactsCollector {
               hostIp == null
                   ? null
                   : hostRoute(routeTables.get(zone.getSubnet()), hostIp, hostInVpc),
-              false));
+              false,
+              region.getVnetName(),
+              Set.of()));
       if (StringUtils.isNotEmpty(zone.getSecondarySubnet())) {
         facts.add(
             new SubnetFact(
@@ -148,7 +149,9 @@ public class AwsNetworkFactsCollector implements NetworkFactsCollector {
                 cidrOf(subnetsById.get(zone.getSecondarySubnet())),
                 List.of(),
                 null,
-                true));
+                true,
+                region.getVnetName(),
+                Set.of()));
       }
     }
     return facts;
@@ -213,9 +216,10 @@ public class AwsNetworkFactsCollector implements NetworkFactsCollector {
   }
 
   /**
-   * Whether the route table has a route that reaches the YBA host. The default route (0.0.0.0/0, to
-   * an internet or NAT gateway) never does, and the VPC's local route only when the host is in the
-   * same VPC: another VPC can use the same CIDR (every default VPC is 172.31.0.0/16).
+   * Whether the route table has a route that reaches the YBA host. A route to an internet, NAT or
+   * carrier gateway (such as the default route 0.0.0.0/0) never does, and the VPC's local route
+   * only when the host is in the same VPC: another VPC can use the same CIDR (every default VPC is
+   * 172.31.0.0/16). A default route to a transit gateway, VPN gateway or peering can.
    */
   static HostRoute hostRoute(@Nullable RouteTable table, Ipv4Cidr hostIp, boolean hostInVpc) {
     if (table == null) {
@@ -231,7 +235,7 @@ public class AwsNetworkFactsCollector implements NetworkFactsCollector {
       }
       Optional<Ipv4Cidr> destination = Ipv4Cidr.parse(route.destinationCidrBlock());
       if (destination.isEmpty()
-          || destination.get().equals(Ipv4Cidr.ANY)
+          || toInternet(route)
           || ("local".equals(route.gatewayId()) && !hostInVpc)) {
         continue;
       }
@@ -254,6 +258,13 @@ public class AwsNetworkFactsCollector implements NetworkFactsCollector {
         Reach.NOT_ROUTED,
         false,
         String.format("route table %s has no active route that covers it", table.routeTableId()));
+  }
+
+  /** Whether the route's target leads out to the internet, which has no private addresses. */
+  private static boolean toInternet(Route route) {
+    return StringUtils.startsWith(route.gatewayId(), "igw-")
+        || route.natGatewayId() != null
+        || route.carrierGatewayId() != null;
   }
 
   static Optional<IngressRule> toRule(

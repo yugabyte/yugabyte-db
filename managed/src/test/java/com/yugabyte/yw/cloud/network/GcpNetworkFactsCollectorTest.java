@@ -3,19 +3,31 @@
 package com.yugabyte.yw.cloud.network;
 
 import static org.junit.Assert.assertEquals;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import api.v2.mappers.ProviderValidationMapper;
+import api.v2.models.GcpProviderNetworkRegion;
+import api.v2.models.GcpProviderNetworkSpec;
+import api.v2.models.ProviderNetworkCloud;
 import com.google.api.services.compute.model.Network;
 import com.google.api.services.compute.model.NetworkPeering;
 import com.google.api.services.compute.model.Route;
+import com.google.api.services.compute.model.Router;
+import com.google.api.services.compute.model.RouterBgpPeer;
+import com.google.api.services.compute.model.Subnetwork;
 import com.yugabyte.yw.cloud.gcp.GCPProjectApiClient;
 import com.yugabyte.yw.cloud.gcp.GCPProjectApiClientFactory;
 import com.yugabyte.yw.cloud.network.NetworkFacts.Reach;
+import com.yugabyte.yw.cloud.network.NetworkFacts.SubnetFact;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.CloudQueryHelper;
+import com.yugabyte.yw.models.Provider;
 import java.util.List;
+import java.util.UUID;
 import org.junit.Before;
 import org.junit.Test;
 import play.libs.Json;
@@ -123,6 +135,59 @@ public class GcpNetworkFactsCollectorTest {
                     .setDestRange("10.9.0.0/16")
                     .setNextHopVpnTunnel("tunnel-1")));
     assertEquals(Reach.ROUTED, reach("proj", "db"));
+  }
+
+  @Test
+  public void cloudRouterWithBgpSessionsMakesAMissingRouteUnknown() throws Exception {
+    hostIn("yba-proj", "yba-net");
+    String networkUrl = "https://www.googleapis.com/compute/v1/projects/proj/global/networks/%s";
+    // A Cloud Router for Cloud NAT only, and one with BGP sessions in another network.
+    when(client.getRouters(anyString()))
+        .thenReturn(
+            List.of(
+                new Router().setName("nat").setNetwork(String.format(networkUrl, "db")),
+                new Router()
+                    .setName("vpn")
+                    .setNetwork(String.format(networkUrl, "other"))
+                    .setBgpPeers(List.of(new RouterBgpPeer().setName("peer")))));
+    assertEquals(Reach.NOT_ROUTED, reach("proj", "db"));
+
+    when(client.getRouters(anyString()))
+        .thenReturn(
+            List.of(
+                new Router()
+                    .setName("vpn")
+                    .setNetwork(String.format(networkUrl, "db"))
+                    .setBgpPeers(List.of(new RouterBgpPeer().setName("peer")))));
+    assertEquals(Reach.UNKNOWN, reach("proj", "db"));
+  }
+
+  @Test
+  public void subnetsOfTheSameNameInTwoRegionsAreDistinct() throws Exception {
+    GCPProjectApiClientFactory factory = mock(GCPProjectApiClientFactory.class);
+    when(factory.getClient(any())).thenReturn(client);
+    when(client.getSubnetwork(anyString(), eq("us-west1"), eq("default")))
+        .thenReturn(new Subnetwork().setIpCidrRange("10.138.0.0/20"));
+    when(client.getSubnetwork(anyString(), eq("us-east1"), eq("default")))
+        .thenReturn(new Subnetwork().setIpCidrRange("10.142.0.0/20"));
+    Provider provider =
+        ProviderValidationMapper.toV1Provider(
+            UUID.randomUUID(),
+            new GcpProviderNetworkSpec()
+                .cloud(ProviderNetworkCloud.ProviderNetworkCloudGcp)
+                .project("proj")
+                .network("auto")
+                .regions(
+                    List.of(
+                        new GcpProviderNetworkRegion().code("us-west1").subnet("default"),
+                        new GcpProviderNetworkRegion().code("us-east1").subnet("default"))));
+    NetworkFacts facts =
+        new GcpNetworkFactsCollector(factory, cloudQueryHelper).collect(provider, null);
+    assertEquals(
+        List.of("us-west1/default", "us-east1/default"),
+        facts.subnets().stream().map(SubnetFact::id).toList());
+    // One network: the nodes' tags cover the nodes of every region.
+    assertEquals(facts.subnets().get(0).network(), facts.subnets().get(1).network());
   }
 
   @Test

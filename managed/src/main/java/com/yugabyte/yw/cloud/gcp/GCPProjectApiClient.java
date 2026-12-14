@@ -56,6 +56,9 @@ import com.google.api.services.compute.model.ReservationAggregatedList;
 import com.google.api.services.compute.model.ReservationList;
 import com.google.api.services.compute.model.ReservationsScopedList;
 import com.google.api.services.compute.model.RouteList;
+import com.google.api.services.compute.model.Router;
+import com.google.api.services.compute.model.RouterAggregatedList;
+import com.google.api.services.compute.model.RoutersScopedList;
 import com.google.api.services.compute.model.Subnetwork;
 import com.google.api.services.compute.model.SubnetworkList;
 import com.google.api.services.compute.model.TCPHealthCheck;
@@ -1008,6 +1011,25 @@ public class GCPProjectApiClient {
       request.setPageToken(response.getNextPageToken());
     } while (response.getNextPageToken() != null);
     return routes;
+  }
+
+  /** The Cloud Routers of the project in every region, all pages. Throws the SDK's exception. */
+  public List<Router> getRouters(String vpcProject) throws IOException {
+    List<Router> routers = new ArrayList<>();
+    Compute.Routers.AggregatedList request = compute.routers().aggregatedList(vpcProject);
+    RouterAggregatedList response;
+    do {
+      response = request.execute();
+      if (response.getItems() != null) {
+        for (RoutersScopedList scoped : response.getItems().values()) {
+          if (scoped.getRouters() != null) {
+            routers.addAll(scoped.getRouters());
+          }
+        }
+      }
+      request.setPageToken(response.getNextPageToken());
+    } while (response.getNextPageToken() != null);
+    return routers;
   }
 
   public List<Firewall> getFirewallRules(String filter, String vpcProject) {

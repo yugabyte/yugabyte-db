@@ -170,6 +170,7 @@ public class AwsNetworkFactsCollectorTest extends FakeDBApplication {
     SubnetFact a = facts.subnets().get(0);
     assertEquals("network.regions[0].zones[0].subnet_id", a.field());
     assertEquals(Ipv4Cidr.parse("10.0.1.0/24").get(), a.cidr());
+    assertEquals("vpc-1", a.network());
     assertEquals(Reach.ROUTED, a.hostRoute().reach());
     assertEquals(Reach.NOT_ROUTED, facts.subnets().get(1).hostRoute().reach());
 

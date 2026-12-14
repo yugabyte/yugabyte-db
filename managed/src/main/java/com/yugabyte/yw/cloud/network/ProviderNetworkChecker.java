@@ -50,8 +50,8 @@ public final class ProviderNetworkChecker {
    * Traffic to check against inbound rules.
    *
    * @param cidr the source addresses
-   * @param node whether the source is one of the provider's nodes
-   * @param inVnet whether the source is in the Azure VNet or a network peered with it
+   * @param node whether the source is one of the provider's nodes in the target's network
+   * @param inVnet whether the source is in the target's Azure VNet or a VNet peered with it
    */
   record TrafficSource(Ipv4Cidr cidr, boolean node, boolean inVnet) {}
 
@@ -116,7 +116,14 @@ public final class ProviderNetworkChecker {
       }
       for (Map.Entry<String, Integer> port : ports.betweenNodes().entrySet()) {
         for (SubnetFact source : distinctById(sources)) {
-          TrafficSource traffic = new TrafficSource(source.cidr(), true, true);
+          // A security group or network tag of the nodes covers only the nodes of its own
+          // network, and the VirtualNetwork tag only the VNet and the VNets peered with it.
+          boolean sameNetwork = source.network().equals(target.network());
+          TrafficSource traffic =
+              new TrafficSource(
+                  source.cidr(),
+                  sameNetwork,
+                  sameNetwork || target.peerNetworks().contains(source.network()));
           for (RuleSet rules : target.ruleSets()) {
             Verdict verdict = evaluate(rules.rules(), port.getValue(), traffic);
             String key = rules.field() + "\n" + rules.name() + "\n" + port.getKey();

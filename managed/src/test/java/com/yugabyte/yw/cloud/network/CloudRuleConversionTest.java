@@ -9,6 +9,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.azure.resourcemanager.network.models.NetworkPeering;
+import com.azure.resourcemanager.network.models.NetworkPeeringGatewayUse;
 import com.azure.resourcemanager.network.models.NetworkSecurityRule;
 import com.azure.resourcemanager.network.models.SecurityRuleAccess;
 import com.azure.resourcemanager.network.models.SecurityRuleDirection;
@@ -129,6 +130,30 @@ public class CloudRuleConversionTest {
     assertEquals(
         Reach.NOT_ROUTED, AwsNetworkFactsCollector.hostRoute(sameCidr, HOST, false).reach());
     assertEquals(Reach.ROUTED, AwsNetworkFactsCollector.hostRoute(sameCidr, HOST, true).reach());
+
+    // A default route to a transit gateway can reach the host; one to a NAT gateway can't.
+    RouteTable transit =
+        RouteTable.builder()
+            .routeTableId("rtb-5")
+            .routes(
+                Route.builder()
+                    .destinationCidrBlock("0.0.0.0/0")
+                    .transitGatewayId("tgw-1")
+                    .state(RouteState.ACTIVE)
+                    .build())
+            .build();
+    assertEquals(Reach.ROUTED, AwsNetworkFactsCollector.hostRoute(transit, HOST, false).reach());
+    RouteTable nat =
+        RouteTable.builder()
+            .routeTableId("rtb-6")
+            .routes(
+                Route.builder()
+                    .destinationCidrBlock("0.0.0.0/0")
+                    .natGatewayId("nat-1")
+                    .state(RouteState.ACTIVE)
+                    .build())
+            .build();
+    assertEquals(Reach.NOT_ROUTED, AwsNetworkFactsCollector.hostRoute(nat, HOST, false).reach());
 
     RouteTable prefixList =
         RouteTable.builder()
@@ -259,6 +284,38 @@ public class CloudRuleConversionTest {
   }
 
   @Test
+  public void azureGatewayPathsMakeAMissingRouteUnknown() {
+    HostRoute notRouted = new HostRoute(Reach.NOT_ROUTED, false, "not in VNet db");
+    assertEquals(
+        Reach.NOT_ROUTED,
+        AzuNetworkFactsCollector.withGatewayPaths(notRouted, false, null, List.of()).reach());
+    // A VPN or ExpressRoute gateway.
+    assertEquals(
+        Reach.UNKNOWN,
+        AzuNetworkFactsCollector.withGatewayPaths(notRouted, true, null, List.of()).reach());
+    // User-defined routes.
+    assertEquals(
+        Reach.UNKNOWN,
+        AzuNetworkFactsCollector.withGatewayPaths(
+                notRouted, false, "/subscriptions/s/routeTables/to-hub", List.of())
+            .reach());
+    // A spoke that uses the hub's gateway.
+    NetworkPeering toHub = peering("/hub", VirtualNetworkPeeringState.CONNECTED);
+    when(toHub.gatewayUse()).thenReturn(NetworkPeeringGatewayUse.BY_REMOTE_NETWORK);
+    assertEquals(
+        Reach.UNKNOWN,
+        AzuNetworkFactsCollector.withGatewayPaths(notRouted, false, null, List.of(toHub)).reach());
+    NetworkPeering plain = peering("/other", VirtualNetworkPeeringState.CONNECTED);
+    when(plain.gatewayUse()).thenReturn(NetworkPeeringGatewayUse.NONE);
+    assertEquals(
+        Reach.NOT_ROUTED,
+        AzuNetworkFactsCollector.withGatewayPaths(notRouted, false, null, List.of(plain)).reach());
+    // A route found stays.
+    HostRoute routed = new HostRoute(Reach.ROUTED, true, "in VNet db");
+    assertEquals(routed, AzuNetworkFactsCollector.withGatewayPaths(routed, true, null, List.of()));
+  }
+
+  @Test
   public void azureSecurityRules() {
     Ipv4Cidr subnet = Ipv4Cidr.parse("10.1.1.0/24").get();
     IngressRule vnet =
@@ -292,6 +349,25 @@ public class CloudRuleConversionTest {
             azureRule(
                 110, SecurityRuleAccess.ALLOW, SecurityRuleProtocol.TCP, "*", "10.1.2.0/24", "*"),
             subnet));
+    // To an application security group: whether the nodes are in it is unknown, so the rule's
+    // sources don't let them in.
+    IngressRule asg =
+        AzuNetworkFactsCollector.toRule(
+                azureRule(
+                    130,
+                    SecurityRuleAccess.ALLOW,
+                    SecurityRuleProtocol.TCP,
+                    "VirtualNetwork",
+                    null,
+                    "*"),
+                subnet)
+            .get();
+    assertEquals(Set.of(Source.UNRESOLVED), asg.sourceTokens());
+    assertTrue(asg.sources().isEmpty());
+    assertEquals(
+        ProviderNetworkChecker.Verdict.UNKNOWN,
+        ProviderNetworkChecker.evaluate(
+            List.of(asg), 5433, new ProviderNetworkChecker.TrafficSource(subnet, true, true)));
     // A service tag YBA can't resolve.
     assertEquals(
         Set.of(Source.UNRESOLVED),

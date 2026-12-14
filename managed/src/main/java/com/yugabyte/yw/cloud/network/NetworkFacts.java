@@ -3,6 +3,7 @@
 package com.yugabyte.yw.cloud.network;
 
 import java.util.List;
+import java.util.Set;
 import javax.annotation.Nullable;
 
 /**
@@ -29,6 +30,10 @@ public record NetworkFacts(
    *     the YBA host's address is unknown
    * @param overlapOnly whether only the CIDR overlap check applies, as to the subnet of the nodes'
    *     secondary network interface, which the database traffic doesn't use
+   * @param network the network the subnet is in (AWS VPC, GCP network, Azure VNet). A rule whose
+   *     source is the nodes' security group or tag covers only nodes in the same network.
+   * @param peerNetworks the other networks whose addresses the Azure VirtualNetwork service tag
+   *     covers for this subnet: the VNets connected to its VNet by peering
    */
   public record SubnetFact(
       String field,
@@ -36,7 +41,21 @@ public record NetworkFacts(
       @Nullable Ipv4Cidr cidr,
       List<RuleSet> ruleSets,
       @Nullable HostRoute hostRoute,
-      boolean overlapOnly) {}
+      boolean overlapOnly,
+      String network,
+      Set<String> peerNetworks) {
+
+    /** A subnet whose network has no name and no peerings: all such subnets share one network. */
+    public SubnetFact(
+        String field,
+        String id,
+        @Nullable Ipv4Cidr cidr,
+        List<RuleSet> ruleSets,
+        @Nullable HostRoute hostRoute,
+        boolean overlapOnly) {
+      this(field, id, cidr, ruleSets, hostRoute, overlapOnly, "", Set.of());
+    }
+  }
 
   /**
    * The inbound rules of a security group (or several AWS security groups, whose rules add up), of
