@@ -33,25 +33,17 @@ import org.yb.YBTestRunner;
  */
 @RunWith(value = YBTestRunner.class)
 public class TestPgSubscriptionCatalogRefresh extends BasePgSubscriptionApplyTest {
-  // The validators tie these together on the master and the tserver.
-  private static void disableObjectLocking(Map<String, String> flagMap) {
-    flagMap.put("enable_object_locking_for_table_locks", "false");
-    flagMap.put("ysql_enable_concurrent_ddl", "false");
-    flagMap.put("ysql_yb_ddl_transaction_block_enabled", "false");
-    flagMap.put("ysql_yb_enable_ddl_savepoint_support", "false");
-  }
-
   @Override
   protected Map<String, String> getTServerFlags() {
     Map<String, String> flagMap = super.getTServerFlags();
-    disableObjectLocking(flagMap);
+    toggleDDLMode(flagMap, true /* useLegacy */);
     return flagMap;
   }
 
   @Override
   protected Map<String, String> getMasterFlags() {
     Map<String, String> flagMap = super.getMasterFlags();
-    disableObjectLocking(flagMap);
+    toggleDDLMode(flagMap, true /* useLegacy */);
     return flagMap;
   }
 
