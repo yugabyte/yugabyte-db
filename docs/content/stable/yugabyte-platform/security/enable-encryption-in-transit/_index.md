@@ -89,10 +89,9 @@ Starting in YugabyteDB Anywhere v2026.2.0.0, node_exporter serves its metrics ov
 
 The exporter runs as a user-level systemd unit of the `yugabyte` user. The unit file is `.config/systemd/user/node_exporter.service` in the `yugabyte` user's home directory (not root's home directory, if you look for it as root or with sudo), and the install directory is `<yb_home>/node_exporter`. Earlier releases ran a root-level unit as the `prometheus` user from `/opt/prometheus`.
 
-A universe serves HTTPS when all of the following are true:
+A universe serves HTTPS when both of the following are true:
 
 - Node-to-node encryption is on.
-- The universe runtime configuration `yb.node_exporter.tls.enabled` is `true` (the default). Set it to `false` on one universe, or at global scope, to keep node_exporter on HTTP. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/).
 - Every node runs the user-level unit.
 
 YugabyteDB Anywhere checks these conditions when it creates a universe, when a reprovision or VM image upgrade covers every node, when it turns node-to-node encryption on or off, and when an edit replaces every node. It then switches every node at once. If a node fails to switch, it switches the others back and the task fails. Prometheus scrape targets follow the switch, as does the OpenTelemetry collector when metrics export is configured.
