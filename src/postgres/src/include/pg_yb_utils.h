@@ -2016,6 +2016,7 @@ extern void HandleExplicitRowLockStatus(YbcPgExplicitRowLockStatus status);
 
 extern YbcAdvisoryLockId GetYBAdvisoryLockId(LOCKTAG tag);
 extern YbcAdvisoryLockId YbSubscriptionAdvisoryLockId(Oid subid);
+extern void YbEnsureFreshCatalog(void);
 extern bool HandleStatusIgnoreSkipLocking(YbcStatus status);
 
 /*

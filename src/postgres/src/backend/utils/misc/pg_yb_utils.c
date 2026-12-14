@@ -11712,3 +11712,23 @@ YbSubscriptionAdvisoryLockId(Oid subid)
 						 /* objsubid= */ 2);
 	return GetYBAdvisoryLockId(tag);
 }
+
+/*
+ * Catch a background worker's catalog state up between transactions, as
+ * PostgresMain does before each statement and a background worker never
+ * does: reset the catalog read time in legacy catalog mode, and refresh the
+ * caches to the shared catalog version where AcceptInvalidationMessages will
+ * not (without object locking or invalidation messages).  Call it outside a
+ * transaction.
+ */
+void
+YbEnsureFreshCatalog(void)
+{
+	if (!IsYugaByteEnabled())
+		return;
+
+	if (YBCIsLegacyModeForCatalogOps())
+		YbInvalidateCatalogSnapshot();
+	if (!YbUsingObjectLocksLocally() || !YbIsInvalidationMessageEnabled())
+		YbMaybeRefreshCache();
+}
