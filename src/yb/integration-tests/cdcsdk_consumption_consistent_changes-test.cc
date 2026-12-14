@@ -8200,7 +8200,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestAddColumnWithOldSchemaCommitB
   ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(kSlotName));
 
   // Holds the next write to the table between replication and apply until the schema change has
-  // aborted the active transactions. With RF 3, replication to the followers takes this long.
+  // aborted the active transactions. Without the hold this gap is too short to hit at RF 1.
   CountDownLatch write_held(1);
   CountDownLatch active_txns_aborted(1);
   std::atomic<bool> hold_write{true};
