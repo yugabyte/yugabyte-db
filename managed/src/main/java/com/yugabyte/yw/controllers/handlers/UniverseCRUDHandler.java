@@ -1964,10 +1964,10 @@ public class UniverseCRUDHandler {
    * Rejects a cluster-level storage class change that some AZ would ignore. A provider zone's
    * storage class (or a K8s AZ override) is stored as a per-AZ override, which outranks the
    * cluster-level class, so the edit would record the new class while that AZ's PVCs keep the old
-   * one.
+   * one. An edit never regenerates a retained AZ's override from the provider, so the only remedy
+   * is to change the per-AZ override in the same request.
    */
-  @VisibleForTesting
-  static void validateK8sStorageClassChange(Cluster newCluster, Cluster currCluster) {
+  public static void validateK8sStorageClassChange(Cluster newCluster, Cluster currCluster) {
     UUID providerUUID = UUID.fromString(newCluster.userIntent.provider);
     for (ServerType serverType : List.of(ServerType.TSERVER, ServerType.MASTER)) {
       DeviceInfo newBase = newCluster.userIntent.getBaseDeviceInfo(providerUUID, serverType);
@@ -1989,9 +1989,10 @@ public class UniverseCRUDHandler {
         throw new PlatformServiceException(
             BAD_REQUEST,
             String.format(
-                "Cannot change %s storage class from '%s' to '%s': zones %s set their own storage"
-                    + " class, which takes precedence. Change it on the provider zones or in the"
-                    + " AZ overrides instead.",
+                "Cannot change %s storage class from '%s' to '%s': zones %s have their own"
+                    + " storage class, which takes precedence. Set the new storage class on those"
+                    + " zones' per-AZ overrides (userIntentOverrides, or az_node_spec in the v2"
+                    + " API) in the same edit.",
                 serverType,
                 StringUtils.trimToEmpty(currBase.storageClass),
                 StringUtils.trimToEmpty(newBase.storageClass),
