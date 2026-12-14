@@ -1312,11 +1312,14 @@ TEST_F(LogTest, TestGCOfIndexWithRolloverDuringGC) {
   });
 
   TEST_SYNC_POINT("TestGCOfIndexWithRolloverDuringGC::Start");
-  ASSERT_OK(RollLog());
-  ASSERT_OK(AppendNoOps(&op_id, 5));
+  // Check these only after Done, or a failed check would leave GC parked.
+  const auto roll_status = RollLog();
+  const auto append_status = AppendNoOps(&op_id, 5);
   TEST_SYNC_POINT("TestGCOfIndexWithRolloverDuringGC::Done");
   thread_holder.JoinAll();
   SyncPoint::GetInstance()->DisableProcessing();
+  ASSERT_OK(roll_status);
+  ASSERT_OK(append_status);
 
   auto log_reader = ASSERT_RESULT(log_->GetLogReader());
   for (int64_t index = 6; index <= 10; ++index) {
