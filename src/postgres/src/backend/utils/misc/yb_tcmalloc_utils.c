@@ -404,8 +404,10 @@ YbReleaseTCMallocMemoryAfterStatement(void)
  * TCMalloc internal: sets TCMalloc's per_cpu_caches parameter.  The public
  * setter refuses to disable per-CPU caches unless TCMalloc is built for
  * per-thread mode; this variant skips that check.  Weak because this file is
- * also linked into libyb_pgbackend.so, which the tserver and master load, and
- * they do not export TCMalloc's symbols.
+ * also linked into the tserver and master.  In non-LTO builds they load it as
+ * libyb_pgbackend.so and do not export TCMalloc's symbols, so it stays NULL.
+ * In LTO builds the backend objects are linked straight into the yb-master
+ * executable together with TCMalloc, so it resolves there.
  */
 extern void TCMalloc_Internal_SetPerCpuCachesEnabledNoBuildRequirement(bool v);
 #pragma weak TCMalloc_Internal_SetPerCpuCachesEnabledNoBuildRequirement
@@ -419,9 +421,10 @@ static void YbSetTCMallocCacheMode(void) __attribute__((constructor(101)));
  * to; per-thread caches keep one.
  *
  * pg_wrapper sets YB_PG_TCMALLOC_DISABLE_PER_CPU_CACHES=1 when it starts the
- * postmaster (gflag ysql_tcmalloc_per_cpu_caches).  Checking it, and not just
- * the weak symbol, keeps this constructor from touching the tserver, which
- * loads libyb_pgbackend.so too.
+ * postmaster (gflag ysql_tcmalloc_per_cpu_caches).  This constructor also runs
+ * in the tserver and master, and in LTO builds the weak symbol resolves there
+ * (see above), so the env var check is what keeps it from turning off their
+ * per-CPU caches.
  *
  * TCMalloc activates per-CPU caches in a static constructor of its own, and
  * cannot deactivate them later, so the parameter must be set before that
@@ -432,9 +435,7 @@ static void YbSetTCMallocCacheMode(void) __attribute__((constructor(101)));
 static void
 YbSetTCMallocCacheMode(void)
 {
-	const char *disable = getenv("YB_PG_TCMALLOC_DISABLE_PER_CPU_CACHES");
-
-	if (disable != NULL && strcmp(disable, "1") == 0 &&
+	if (YBCIsEnvVarTrue("YB_PG_TCMALLOC_DISABLE_PER_CPU_CACHES") &&
 		TCMalloc_Internal_SetPerCpuCachesEnabledNoBuildRequirement != NULL)
 		TCMalloc_Internal_SetPerCpuCachesEnabledNoBuildRequirement(false);
 }

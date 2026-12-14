@@ -13,9 +13,14 @@
 //
 //--------------------------------------------------------------------------------------------------
 
+#ifdef __linux__
 #include <sched.h>
+#include <sys/utsname.h>
+#endif
 
 #include <chrono>
+#include <fstream>
+#include <tuple>
 
 #include "yb/common/common_flags.h"
 #include "yb/common/ddl_mode-test-util.h"
@@ -232,16 +237,61 @@ TEST_F(PgHeapSnapshotTest, TestYsqlLogHeapSnapshotPermissions) {
                         << "with same role permissions";
 }
 
+// The CPU-affinity APIs used below are Linux-only.
+#ifdef __linux__
+
+namespace {
+
+// Same check as kernel_breaks_tcmalloc_rseq in bin/yugabyted and yb-server-exec.sh.j2: kernels
+// 6.19.0 through 7.0.13 break TCMalloc's own rseq registration (google/tcmalloc#292), so
+// glibc.pthread.rseq=0 must not be set there.
+bool KernelBreaksTCMallocRseq() {
+  struct utsname uts;
+  if (uname(&uts) != 0) {
+    return false;
+  }
+  std::string release = uts.release;
+  // Ubuntu's release (e.g. 7.0.0-14-generic) hides the upstream patch level, which is the last
+  // field of /proc/version_signature.
+  std::ifstream signature("/proc/version_signature");
+  std::string line;
+  if (std::getline(signature, line)) {
+    auto pos = line.find_last_of(' ');
+    release = pos == std::string::npos ? line : line.substr(pos + 1);
+  }
+  int major = 0, minor = 0, patch = 0;
+  if (sscanf(release.c_str(), "%d.%d.%d", &major, &minor, &patch) != 3) {
+    return false;
+  }
+  const auto version = std::make_tuple(major, minor, patch);
+  return std::make_tuple(6, 19, 0) <= version && version <= std::make_tuple(7, 0, 13);
+}
+
+}  // namespace
+
 // glibc.pthread.rseq=0 is how tserver launchers give TCMalloc per-CPU caches on glibc that
-// registers rseq itself. It is set here so that the per-CPU run below gets per-CPU caches on any
-// glibc.
+// registers rseq itself. It is appended here, as the launchers do, so that the per-CPU run below
+// gets per-CPU caches on any glibc. Where the launchers would not set it, the per-CPU run is
+// skipped.
 class PgTCMallocCacheModeTest : public PgMiniTestBase {
  protected:
   void SetUp() override {
-    if (const char* tunables = getenv("GLIBC_TUNABLES")) {
-      saved_tunables_ = tunables;
+    std::string tunables;
+    if (const char* value = getenv("GLIBC_TUNABLES")) {
+      saved_tunables_ = tunables = value;
     }
-    setenv("GLIBC_TUNABLES", "glibc.pthread.rseq=0", /* overwrite = */ 1);
+    if (tunables.find("glibc.pthread.rseq=") != std::string::npos) {
+      // An explicit setting is the operator's call; keep it.
+      if (tunables.find("glibc.pthread.rseq=0") == std::string::npos) {
+        per_cpu_skip_reason_ = "GLIBC_TUNABLES=" + tunables + " does not set rseq=0";
+      }
+    } else if (KernelBreaksTCMallocRseq()) {
+      per_cpu_skip_reason_ = "kernel breaks TCMalloc's rseq registration";
+    } else {
+      setenv("GLIBC_TUNABLES",
+             (tunables.empty() ? "" : tunables + ":").append("glibc.pthread.rseq=0").c_str(),
+             /* overwrite = */ 1);
+    }
     PgMiniTestBase::SetUp();
   }
 
@@ -280,6 +330,8 @@ class PgTCMallocCacheModeTest : public PgMiniTestBase {
   }
 
   std::optional<std::string> saved_tunables_;
+  // Set when the postmaster cannot get per-CPU caches.
+  std::string per_cpu_skip_reason_;
 };
 
 TEST_F(PgTCMallocCacheModeTest, YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(PerThreadCachesByDefault)) {
@@ -297,7 +349,11 @@ TEST_F(PgTCMallocCacheModeTest, YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(PerThreadCa
 
   auto per_thread = ASSERT_RESULT(RunOnEachCpu(cpus));
   LOG(INFO) << "Cache free bytes with per-thread caches: " << AsString(per_thread);
-  ASSERT_LT(per_thread.back() - per_thread.front(), 1_MB);
+  ASSERT_LT(per_thread.back() - per_thread.front(), static_cast<int64_t>(1_MB));
+
+  if (!per_cpu_skip_reason_.empty()) {
+    GTEST_SKIP() << "Skipping the per-CPU run: " << per_cpu_skip_reason_;
+  }
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_tcmalloc_per_cpu_caches) = true;
   ASSERT_OK(RestartPostgres());
@@ -307,5 +363,7 @@ TEST_F(PgTCMallocCacheModeTest, YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(PerThreadCa
   // the CPU it ran on.
   ASSERT_GT(per_cpu.back() - per_cpu.front(), static_cast<int64_t>((cpus.size() - 1) * 512_KB));
 }
+
+#endif // __linux__
 
 }  // namespace yb::pgwrapper
