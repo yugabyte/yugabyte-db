@@ -23,8 +23,13 @@
 #include "yb/integration-tests/mini_cluster.h"
 #include "yb/integration-tests/yb_table_test_base.h"
 
+#include "yb/consensus/consensus.h"
+
+#include "yb/master/async_rpc_tasks.h"
+#include "yb/master/catalog_manager_if.h"
 #include "yb/master/cluster_balance.h"
 #include "yb/master/master.h"
+#include "yb/master/mini_master.h"
 #include "yb/master/ts_manager.h"
 
 #include "yb/rocksdb/util/multi_drive_test_env.h"
@@ -49,6 +54,7 @@ METRIC_DECLARE_gauge_uint32(tablets_in_wrong_placement);
 METRIC_DECLARE_gauge_uint32(total_table_load_difference);
 
 DECLARE_bool(TEST_fail_async_delete_replica_task);
+DECLARE_bool(TEST_tserver_disable_heartbeat);
 DECLARE_bool(enable_load_balancing);
 DECLARE_bool(load_balancer_drive_aware);
 DECLARE_bool(tserver_heartbeat_metrics_add_drive_data);
@@ -708,6 +714,58 @@ TEST_F(LoadBalancerMiniClusterTest, ClearPendingDeletesOnFailure) {
     return num_delete_tasks > 0;
   }, kDefaultTimeout, "deleted tasks failed"));
   ASSERT_OK(WaitForNoPendingDeletes());
+}
+
+// The master learns of a new leader only from tablet reports, so the remove that follows a leader
+// stepdown reaches the old leader first. It must still remove the replica (#32364).
+TEST_F(LoadBalancerMiniClusterTest, RemoveSteppedDownLeaderBeforeNewLeaderIsReported) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
+  auto* mini_master = ASSERT_RESULT(mini_cluster()->GetLeaderMiniMaster());
+  auto& catalog_manager = mini_master->catalog_manager();
+  auto table = catalog_manager.GetTableInfoFromNamespaceNameAndTableName(
+      table_name().namespace_type(), table_name().namespace_name(), table_name().table_name());
+  ASSERT_NE(table, nullptr);
+  auto tablet = ASSERT_RESULT(table->GetTablets()).front();
+  const auto tablet_id = tablet->tablet_id();
+  const auto old_leader = ASSERT_RESULT(tablet->GetLeader())->id();
+  const auto cstate = tablet->LockForRead()->pb.committed_consensus_state();
+
+  auto find_leader = [&]() -> Result<tablet::TabletPeerPtr> {
+    for (const auto& peer : VERIFY_RESULT(ListTabletPeers(mini_cluster(), tablet_id))) {
+      if (VERIFY_RESULT(peer->GetConsensus())->GetLeaderStatus() !=
+          consensus::LeaderStatus::NOT_LEADER) {
+        return peer;
+      }
+    }
+    return STATUS(NotFound, "No leader");
+  };
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_tserver_disable_heartbeat) = true;
+  auto task = std::make_shared<master::AsyncTryStepDown>(
+      mini_master->master(), catalog_manager.AsyncTaskPool(), tablet, cstate, old_leader,
+      /* also_remove_replica = */ true, catalog_manager.GetLeaderEpochInternal(), "test");
+  table->AddTask(task);
+  ASSERT_OK(task->Run());
+
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    auto leader = find_leader();
+    return leader.ok() && (*leader)->permanent_uuid() != old_leader;
+  }, kDefaultTimeout, "New leader elected"));
+  // Let the remove reach the old leader while the master still has it as leader.
+  SleepFor(500ms);
+  ASSERT_EQ(ASSERT_RESULT(tablet->GetLeader())->id(), old_leader);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_tserver_disable_heartbeat) = false;
+
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    auto leader = find_leader();
+    if (!leader.ok()) {
+      return false;
+    }
+    const auto config = VERIFY_RESULT((*leader)->GetConsensus())->CommittedConfig();
+    return std::ranges::none_of(config.peers(), [&](const consensus::RaftPeerPB& peer) {
+      return peer.permanent_uuid() == old_leader;
+    });
+  }, kDefaultTimeout, "Old leader removed from the config"));
 }
 
 TEST_F(LoadBalancerMiniClusterTest, LeaderMovesWithGeopartitionedTables) {

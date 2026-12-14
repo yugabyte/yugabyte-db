@@ -501,6 +501,10 @@ class AsyncChangeConfigTask : public CommonInfoForRaftTask {
   void HandleResponse(int attempt) override;
   bool SendRequest(int attempt) override;
 
+  // Whether NOT_THE_LEADER and LEADER_NEEDS_STEP_DOWN are retried, with the leader picked again,
+  // rather than ending the task.
+  virtual bool RetryOnLeaderChange() const { return false; }
+
   consensus::ChangeConfigRequestPB req_;
   consensus::ChangeConfigResponsePB resp_;
 
@@ -537,13 +541,22 @@ class AsyncAddServerTask : public AsyncChangeConfigTask {
 // Task to remove a tablet server peer from an overly-replicated tablet config.
 class AsyncRemoveServerTask : public AsyncChangeConfigTask {
  public:
+  // An initialized leader_change_retry_window is for a remove sent right after the leader stepped
+  // down: the master learns the new leader only from the next tablet reports, so until then the
+  // request reaches a peer that is no longer leader, or one still waiting to step down. Those
+  // errors are retried, and the task fails once the window has passed.
   AsyncRemoveServerTask(
       Master* master, ThreadPool* callback_pool, const TabletInfoPtr& tablet,
       const consensus::ConsensusStatePB& cstate, const std::string& change_config_ts_uuid,
-      LeaderEpoch epoch, const std::string& reason)
+      LeaderEpoch epoch, const std::string& reason,
+      MonoDelta leader_change_retry_window = MonoDelta())
       : AsyncChangeConfigTask(
-            master, callback_pool, tablet, cstate, change_config_ts_uuid, std::move(epoch), reason)
-        {}
+            master, callback_pool, tablet, cstate, change_config_ts_uuid, std::move(epoch), reason),
+        retry_on_leader_change_(leader_change_retry_window.Initialized()) {
+    if (retry_on_leader_change_) {
+      deadline_ = MonoTime::Now() + leader_change_retry_window;
+    }
+  }
 
   server::MonitoredTaskType type() const override {
     return server::MonitoredTaskType::kRemoveServer;
@@ -555,6 +568,11 @@ class AsyncRemoveServerTask : public AsyncChangeConfigTask {
 
  protected:
   Status PrepareRequest(int attempt) override;
+
+  bool RetryOnLeaderChange() const override { return retry_on_leader_change_; }
+
+ private:
+  const bool retry_on_leader_change_;
 };
 
 // Task to step down tablet server leader and optionally to remove it from an overly-replicated
