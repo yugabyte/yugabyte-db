@@ -74,7 +74,7 @@ YB_STRONGLY_TYPED_BOOL(SkipLastEntry);
 using FlushAbility = yb::storage::FlushAbility;
 using IncludeMemTableWithoutEntries = yb::storage::IncludeMemTableWithoutEntries;
 
-// One index iterator per SST file of a DB version, in the order the merged index iterator adds
+// One index iterator per SST file of a DB version, in the order the merged SST index iterator adds
 // them. Keeps the version, and so its files, until destroyed.
 class SstFileIndexIterators : public Cleanable {
  public:

@@ -590,7 +590,7 @@ TEST_F(SampleBlockResolverTest, FallsBackWhenUnsupported) {
   ASSERT_NO_FATALS(WriteHashFiles(2));
   ASSERT_OK(InitResolver(rocksdb::ReadOptions()));
 
-  // The merged index iterator would skip the files a filter rejects.
+  // The merged SST index iterator would skip the files a filter rejects.
   class AcceptAllFilter : public rocksdb::ReadFileFilter {
    public:
     bool Filter(const rocksdb::FdWithBoundaries&) const override { return true; }
@@ -600,7 +600,7 @@ TEST_F(SampleBlockResolverTest, FallsBackWhenUnsupported) {
   auto status = InitResolver(filtered_read_options);
   ASSERT_TRUE(status.IsNotSupported()) << status;
 
-  // The merged index iterator rejects this read tier too.
+  // The merged SST index iterator rejects this read tier too.
   rocksdb::ReadOptions cache_only_read_options;
   cache_only_read_options.read_tier = rocksdb::kBlockCacheTier;
   status = InitResolver(cache_only_read_options);
@@ -625,7 +625,7 @@ TEST_F(SampleBlockResolverTest, FallsBackWhenUnsupported) {
   ASSERT_TRUE(status.IsNotSupported()) << status;
 }
 
-// A data block count in the table properties that doesn't match the index is Corruption.
+// A data block count in the table properties that doesn't match its SST index is Corruption.
 TEST_F(SampleBlockResolverTest, NumDataBlocksMismatch) {
   ASSERT_NO_FATALS(WriteHashFiles(2));
   for (int delta : {-1, 1}) {

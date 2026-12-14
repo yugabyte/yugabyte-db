@@ -56,7 +56,7 @@ using SampleBlock = std::pair<KeyBuffer, KeyBuffer>;
 // Items are the SST index entries the walk visits, numbered SST file by SST file, plus one item for
 // the tail block. Resolve() returns an item's sample block if it is non-empty, and nullopt
 // otherwise. Returning nullopt for an empty sample block, rather than the sample block of the entry
-// before it, keeps every non-empty sample block equally likely to be picked. The merged index
+// before it, keeps every non-empty sample block equally likely to be picked. The merged SST index
 // iterator orders equal keys in different SST files arbitrarily; the resolver orders them by SST
 // file, which gives the same sample blocks.
 //

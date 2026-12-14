@@ -68,7 +68,7 @@ Result<uint64_t> ItemsEnd(
 }
 
 // Init() numbers a file's items from the data block count in its table properties, so the count
-// must match the index: a wrong one would misplace the skipped last entry without an error.
+// must match its SST index: a wrong one would misplace the skipped last entry without an error.
 // NotSupported for a multi-level index without cumulative entry counts, or a single-level index
 // with index_block_restart_interval > 1.
 Status CheckSeekableByPosition(
