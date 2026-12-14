@@ -318,9 +318,9 @@ INSERT INTO PKTABLE VALUES (1);
 INSERT INTO FKTABLE VALUES ('one', 1);
 GRANT UPDATE ON FKTABLE TO regress_foreign_key_user;
 SET ROLE regress_foreign_key_user;
--- YB: succeeds: YB skips the check of an FK whose columns the UPDATE does not
--- set, without comparing the old and new key values.
-UPDATE FKTABLE SET ftest2 = 2; -- fails
+-- YB: YB skips the check of an FK whose columns the UPDATE does not set,
+-- without comparing the old and new key values.
+UPDATE FKTABLE SET ftest2 = 2; -- YB: succeeds, but fails in PG
 RESET ROLE;
 
 DROP TABLE FKTABLE;
