@@ -1463,10 +1463,11 @@ TEST_F(PgThinClientTest, RangeScanStopsAtTheEndOfItsKeyRange) {
 // the next batch mixes two read times and the shim refuses it.
 TEST_F(PgThinClientTest, BatchedScansContinueAcrossATabletBoundary) {
   constexpr int kRows = 20;
+  constexpr int kSplitAt = 10;
   constexpr int kRowAfter = 25;
   auto conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn.Execute(
-      "CREATE TABLE rs (r int, v int, PRIMARY KEY(r ASC)) SPLIT AT VALUES ((10))"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "CREATE TABLE rs (r int, v int, PRIMARY KEY(r ASC)) SPLIT AT VALUES (($0))", kSplitAt));
   ASSERT_OK(conn.ExecuteFormat(
       "INSERT INTO rs SELECT r, r FROM generate_series(0, $0) r", kRows - 1));
   const TableOids oids{
@@ -1509,7 +1510,8 @@ TEST_F(PgThinClientTest, BatchedScansContinueAcrossATabletBoundary) {
     ASSERT_EQ(out.code, YBTHIN_OK) << out.message;
     ASSERT_EQ(out.ops.size(), active.size());
     if (round == 1) {
-      ASSERT_EQ(out.ops[0].n_rows, 10U) << "the first scan should end at the tablet boundary";
+      ASSERT_EQ(out.ops[0].n_rows, static_cast<size_t>(kSplitAt))
+          << "the first scan should end at the tablet boundary";
       ASSERT_EQ(out.ops[1].n_rows, kLimits[1]);
       ASSERT_FALSE(out.ops[0].paging_state.empty());
       ASSERT_FALSE(out.ops[1].paging_state.empty());

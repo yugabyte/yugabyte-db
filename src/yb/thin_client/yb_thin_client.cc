@@ -824,8 +824,9 @@ void FinishRead(ReadCall* read_call) {
   // results.
   // The batch's snapshot is the time we pinned, or the one the server reports in a paging state. A
   // page that ends at a tablet boundary reports none, so find it before stamping any continuation.
-  // One Perform reads at one time, so every op that reports one reports the same.
-  uint64_t reported_read_ht = 0;
+  // One Perform reads at one time, so every op that reports one reports the same, and equals any
+  // pinned time.
+  uint64_t batch_read_ht = call->read_ht;
   for (size_t op_idx = 0; op_idx < n_ops; ++op_idx) {
     const auto& op = call->resp.responses(static_cast<int>(op_idx));
     if (op.status() != yb::PgsqlResponsePB::PGSQL_STATUS_OK) {
@@ -834,12 +835,11 @@ void FinishRead(ReadCall* read_call) {
     }
     if (op.has_paging_state() && op.paging_state().read_time().has_read_ht()) {
       const uint64_t op_read_ht = op.paging_state().read_time().read_ht();
-      DCHECK(reported_read_ht == 0 || reported_read_ht == op_read_ht)
-          << "ops of one batch reported read times " << reported_read_ht << " and " << op_read_ht;
-      reported_read_ht = op_read_ht;
+      DCHECK(batch_read_ht == 0 || batch_read_ht == op_read_ht)
+          << "batch read time " << batch_read_ht << " but an op reported " << op_read_ht;
+      batch_read_ht = op_read_ht;
     }
   }
-  const uint64_t batch_read_ht = call->read_ht != 0 ? call->read_ht : reported_read_ht;
 
   auto* result = static_cast<ybthin_read_result*>(calloc(1, sizeof(ybthin_read_result)));
   result->n_ops = n_ops;
