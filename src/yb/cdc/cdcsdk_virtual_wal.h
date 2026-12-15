@@ -233,8 +233,8 @@ class CDCSDKVirtualWAL {
     kPublicationUpdated,
     // A relation created under a FOR ALL TABLES publication.
     kTableCreated,
-    // As above, for a table with a primary key, refreshed once its primary key is written. ADD
-    // PRIMARY KEY without a rewrite copies the rows into its new table before that.
+    // As above, for a table that kTableCreated left out, refreshed once its primary key is
+    // written. ADD PRIMARY KEY without a rewrite copies the rows into its new table before that.
     kTableCreatedAtPrimaryKey,
     kTableRewritten,
     kTableDropped,
@@ -247,16 +247,13 @@ class CDCSDKVirtualWAL {
   // oid.
   std::optional<uint32_t> GetLastAttributeInsertRelId(const CDCSDKProtoRecordPB& record) const;
 
-  // Whether the record sets relhasindex on a new table waiting for its primary key. If so, the
-  // table is no longer waiting.
-  bool IsPrimaryKeyIndexOfTableBeingCreated(const CDCSDKProtoRecordPB& record);
+  // Whether the record sets relhasindex on a new table that isn't polled, i.e. one that
+  // kTableCreated left out for want of a primary key.
+  bool IsFirstIndexOfUnpolledTableBeingCreated(const CDCSDKProtoRecordPB& record);
 
   // Whether the record makes a table that isn't polled take the relfilenode of its rewrite's
   // transient relation.
   bool IsSwapIntoTableNotPolled(const CDCSDKProtoRecordPB& record);
-
-  // Whether the DocDB table has a user-specified primary key.
-  bool HasPrimaryKey(const TableId& table_id) const;
 
   bool IsCatalogTableEligibleForCDC(const TableId& table_id) const;
 
@@ -444,10 +441,9 @@ class CDCSDKVirtualWAL {
   // Indicates whether any of the publications being polled is an "ALL TABLES" publication.
   bool pub_all_tables_ = false;
 
-  // With transactional DDL, the tables created by the transaction being streamed whose
-  // publication refresh is yet to come, by oid, with the row that triggers it.
-  enum class TableCreationRefreshPoint { kLastAttribute, kPrimaryKey };
-  std::unordered_map<uint32_t, TableCreationRefreshPoint> tables_being_created_;
+  // With transactional DDL, the oids of the tables created by the transaction being streamed that
+  // haven't got an index yet.
+  std::unordered_set<uint32_t> tables_being_created_;
 
   // With transactional DDL, the relfilenodes of the transient relations of the table rewrites in
   // the transaction being streamed, with the oid of the table each one rewrites.

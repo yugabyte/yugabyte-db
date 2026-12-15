@@ -2581,6 +2581,228 @@ public class TestPgReplicationSlotWithTxnDdl extends BasePgSQLTest {
     }
   }
 
+  // A new table without a primary key gets an index in the same transaction. On a slot that
+  // leaves out tables without a primary key, the refresh at the index adds nothing.
+  @Test
+  public void createTablesWithSecondaryIndexOnPrimaryKeyOnlySlotInsideTransactionForAllTables()
+      throws Exception {
+    createTablesWithSecondaryIndexThenDropOtherTable(false /* streamTablesWithoutPrimaryKey */);
+  }
+
+  @Test
+  public void createTablesWithSecondaryIndexInsideTransactionForAllTables() throws Exception {
+    createTablesWithSecondaryIndexThenDropOtherTable(true /* streamTablesWithoutPrimaryKey */);
+  }
+
+  private void createTablesWithSecondaryIndexThenDropOtherTable(
+      boolean streamTablesWithoutPrimaryKey) throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t1 (a int primary key, b text)");
+      stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
+    }
+
+    setStreamTablesWithoutPrimaryKey(streamTablesWithoutPrimaryKey);
+    try {
+      Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+      PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+      createSlot(replConnection, "test_slot", YB_OUTPUT_PLUGIN_NAME);
+
+      try (Statement stmt = connection.createStatement()) {
+        stmt.execute("BEGIN");
+        stmt.execute("INSERT INTO t1 VALUES (1, 'before_create')");
+        stmt.execute("CREATE TABLE t2 (a int, b text UNIQUE)");
+        stmt.execute("INSERT INTO t2 VALUES (1, 'unique')");
+        stmt.execute("CREATE TABLE t3 (a int, b text)");
+        stmt.execute("INSERT INTO t3 VALUES (1, 'before_index')");
+        stmt.execute("CREATE INDEX NONCONCURRENTLY ON t3 (b)");
+        stmt.execute("INSERT INTO t3 VALUES (2, 'after_index')");
+        stmt.execute("INSERT INTO t1 VALUES (2, 'after_create')");
+        stmt.execute("DROP TABLE t1");
+        stmt.execute("COMMIT");
+        stmt.execute("INSERT INTO t2 VALUES (2, 'next_txn')");
+        stmt.execute("CREATE TABLE t4 (a int primary key, b text)");
+        stmt.execute("INSERT INTO t4 VALUES (1, 'next_txn')");
+      }
+
+      List<PgOutputMessage> expectedResult = new ArrayList<>(Arrays.asList(
+          beginMessage(2),
+          relation("t1", column("a", INT4_OID), column("b", TEXT_OID)),
+          insert("1", "before_create")));
+      if (streamTablesWithoutPrimaryKey) {
+        expectedResult.addAll(Arrays.asList(
+            relation("t2", column("a", INT4_OID), column("b", TEXT_OID)),
+            insert("1", "unique"),
+            relation("t3", column("a", INT4_OID), column("b", TEXT_OID)),
+            insert("1", "before_index"),
+            // CREATE INDEX updates t3's pg_class row, so RELATION(t3) is sent again.
+            relation("t3", column("a", INT4_OID), column("b", TEXT_OID)),
+            insert("2", "after_index")));
+      }
+      expectedResult.addAll(Arrays.asList(
+          insert("2", "after_create"),
+          commitMessage()));
+      if (streamTablesWithoutPrimaryKey) {
+        expectedResult.addAll(Arrays.asList(
+            beginMessage(3),
+            insert("2", "next_txn"),
+            commitMessage()));
+      }
+      // The CREATE TABLE of t4 is an empty transaction for the slot, but takes an xid.
+      expectedResult.addAll(Arrays.asList(
+          beginMessage(streamTablesWithoutPrimaryKey ? 5 : 4),
+          relation("t4", column("a", INT4_OID), column("b", TEXT_OID)),
+          insert("1", "next_txn"),
+          commitMessage()));
+
+      PGReplicationStream stream = startStream(replConnection, "test_slot", "pub");
+      List<PgOutputMessage> result = receiveMessageWithin(stream, expectedResult.size());
+      assertMessages(expectedResult, result);
+
+      stream.close();
+      conn.close();
+    } finally {
+      setStreamTablesWithoutPrimaryKey(true);
+    }
+  }
+
+  // The CREATE TABLE refresh reads the catalog before the new table's primary key is written. The
+  // UPDATE and DELETE on the table must still be decoded with its primary key as the replica
+  // identity.
+  @Test
+  public void updateAndDeleteOnCreatedTableWithReplicaIdentityDefault() throws Exception {
+    updateAndDeleteOnCreatedTable("DEFAULT", YB_OUTPUT_PLUGIN_NAME);
+  }
+
+  @Test
+  public void updateAndDeleteOnCreatedTableWithReplicaIdentityDefaultAndPgOutput()
+      throws Exception {
+    updateAndDeleteOnCreatedTable("DEFAULT", PG_OUTPUT_PLUGIN_NAME);
+  }
+
+  @Test
+  public void updateAndDeleteOnCreatedTableWithReplicaIdentityFull() throws Exception {
+    updateAndDeleteOnCreatedTable("FULL", YB_OUTPUT_PLUGIN_NAME);
+  }
+
+  private void updateAndDeleteOnCreatedTable(String replicaIdentity, String pluginName)
+      throws Exception {
+    restartWithDefaultReplicaIdentity(replicaIdentity);
+    final boolean full = replicaIdentity.equals("FULL");
+    final char identity = full ? 'f' : 'd';
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t1 (a int primary key, b text)");
+      stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_slot", pluginName);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("BEGIN");
+      stmt.execute("INSERT INTO t1 VALUES (1, 'before_create')");
+      stmt.execute("CREATE TABLE t2 (a int primary key, b text)");
+      stmt.execute("INSERT INTO t2 VALUES (1, 'one')");
+      stmt.execute("UPDATE t2 SET b = 'uno' WHERE a = 1");
+      stmt.execute("DELETE FROM t2 WHERE a = 1");
+      stmt.execute("INSERT INTO t1 VALUES (2, 'after_create')");
+      stmt.execute("DROP TABLE t1");
+      stmt.execute("COMMIT");
+      stmt.execute("BEGIN");
+      stmt.execute("INSERT INTO t2 VALUES (2, 'two')");
+      stmt.execute("UPDATE t2 SET b = 'dos' WHERE a = 2");
+      stmt.execute("DELETE FROM t2 WHERE a = 2");
+      stmt.execute("COMMIT");
+    }
+
+    List<PgOutputMessage> expectedResult = Arrays.asList(
+        beginMessage(2),
+        PgOutputRelationMessage.CreateForComparison("public", "t1", identity,
+            Arrays.asList(column("a", INT4_OID), column("b", TEXT_OID))),
+        insert("1", "before_create"),
+        PgOutputRelationMessage.CreateForComparison("public", "t2", identity,
+            Arrays.asList(column("a", INT4_OID), column("b", TEXT_OID))),
+        insert("1", "one"),
+        PgOutputUpdateMessage.CreateForComparison(
+            full ? new PgOutputMessageTuple("1", "one") : null,
+            new PgOutputMessageTuple("1", "uno")),
+        full ? PgOutputDeleteMessage.CreateForComparison(
+                   false /* hasKey */, new PgOutputMessageTuple("1", "uno"))
+             : PgOutputDeleteMessage.CreateForComparison(
+                   true /* hasKey */, new PgOutputMessageTuple("1", null)),
+        insert("2", "after_create"),
+        commitMessage(),
+        beginMessage(3),
+        insert("2", "two"),
+        PgOutputUpdateMessage.CreateForComparison(
+            full ? new PgOutputMessageTuple("2", "two") : null,
+            new PgOutputMessageTuple("2", "dos")),
+        full ? PgOutputDeleteMessage.CreateForComparison(
+                   false /* hasKey */, new PgOutputMessageTuple("2", "dos"))
+             : PgOutputDeleteMessage.CreateForComparison(
+                   true /* hasKey */, new PgOutputMessageTuple("2", null)),
+        commitMessage());
+
+    PGReplicationStream stream = startStream(replConnection, "test_slot", "pub");
+    List<PgOutputMessage> result = receiveMessageWithin(stream, expectedResult.size());
+    assertMessages(expectedResult, result);
+
+    stream.close();
+    conn.close();
+  }
+
+  // With ysql_enable_pack_full_row_update, an UPDATE of a whole catalog row is streamed as an
+  // INSERT. Debug builds have packed rows off by default.
+  private void restartClusterWithPackedRows() throws Exception {
+    Map<String, String> flags = new HashMap<>();
+    flags.put("ysql_enable_packed_row", "true");
+    flags.put("ysql_enable_pack_full_row_update", "true");
+    restartClusterWithFlags(flags, flags);
+  }
+
+  @Test
+  public void createTableThenDropOtherTableWithPackedRows() throws Exception {
+    restartClusterWithPackedRows();
+    createTableThenDropOtherTableInsideTransactionForAllTables();
+  }
+
+  @Test
+  public void createTablesOnPrimaryKeyOnlySlotWithPackedRows() throws Exception {
+    restartClusterWithPackedRows();
+    createTablesOnPrimaryKeyOnlySlotThenDropOtherTable(false /* flagOnWhenStreaming */);
+  }
+
+  @Test
+  public void createTablesWithSecondaryIndexOnPrimaryKeyOnlySlotWithPackedRows() throws Exception {
+    restartClusterWithPackedRows();
+    createTablesWithSecondaryIndexThenDropOtherTable(false /* streamTablesWithoutPrimaryKey */);
+  }
+
+  @Test
+  public void createTablesWithSecondaryIndexWithPackedRows() throws Exception {
+    restartClusterWithPackedRows();
+    createTablesWithSecondaryIndexThenDropOtherTable(true /* streamTablesWithoutPrimaryKey */);
+  }
+
+  @Test
+  public void addPrimaryKeyOnPrimaryKeyOnlySlotWithPackedRows() throws Exception {
+    restartClusterWithPackedRows();
+    addPrimaryKeyThenDropOtherTable(true /* useRewrite */, false /* flagOnWhenStreaming */);
+  }
+
+  @Test
+  public void addPrimaryKeyByCloneOnPrimaryKeyOnlySlotWithPackedRows() throws Exception {
+    restartClusterWithPackedRows();
+    addPrimaryKeyThenDropOtherTable(false /* useRewrite */, false /* flagOnWhenStreaming */);
+  }
+
+  @Test
+  public void createPartitionThenDropOtherTableWithPackedRows() throws Exception {
+    restartClusterWithPackedRows();
+    createPartitionThenDropOtherTable(false /* pubViaRoot */);
+  }
+
   // With publish_via_partition_root off, a partition created in a transaction is published as
   // itself.
   @Test

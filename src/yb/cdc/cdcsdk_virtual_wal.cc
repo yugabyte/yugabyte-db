@@ -18,8 +18,6 @@
 #include "yb/cdc/xrepl_stream_metadata.h"
 
 #include "yb/client/client.h"
-#include "yb/client/schema.h"
-#include "yb/client/table.h"
 #include "yb/common/entity_ids.h"
 #include "yb/common/pg_system_attr.h"
 #include "yb/common/pg_types.h"
@@ -2127,7 +2125,7 @@ CDCSDKVirtualWAL::PubRefreshTrigger CDCSDKVirtualWAL::DeterminePubRefreshFromMas
     }
 
     if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) {
-      if (IsPrimaryKeyIndexOfTableBeingCreated(*record)) {
+      if (IsFirstIndexOfUnpolledTableBeingCreated(*record)) {
         return PubRefreshTrigger::kTableCreatedAtPrimaryKey;
       }
       if (IsSwapIntoTableNotPolled(*record)) {
@@ -2150,8 +2148,8 @@ CDCSDKVirtualWAL::PubRefreshTrigger CDCSDKVirtualWAL::DeterminePubRefreshFromMas
     }
 
     // The table list is read in the middle of the transaction, once the walsender can open the new
-    // table and tell whether it has a primary key: after its last pg_attribute row, or after its
-    // primary key if it has one.
+    // table: after its last pg_attribute row. If that refresh leaves the table out for want of a
+    // primary key, the list is read again after the table's first index.
     auto oid = GetPgCatalogUint32Column(record->row_message(), "oid", true /* use_new_tuple */);
     auto relfilenode =
         GetPgCatalogUint32Column(record->row_message(), "relfilenode", true /* use_new_tuple */);
@@ -2163,11 +2161,10 @@ CDCSDKVirtualWAL::PubRefreshTrigger CDCSDKVirtualWAL::DeterminePubRefreshFromMas
       if (relfilenode) {
         transient_relfilenodes_[*relfilenode] = *relrewrite;
       }
-    } else if (oid && relfilenode) {
-      tables_being_created_[*oid] =
-          HasPrimaryKey(GetPgsqlTableId(pg_database_oid_, *relfilenode))
-              ? TableCreationRefreshPoint::kPrimaryKey
-              : TableCreationRefreshPoint::kLastAttribute;
+    } else if (oid && !GetPgCatalogBoolColumn(
+                           record->row_message(), "relhasindex", true /* use_new_tuple */)
+                           .value_or(false)) {
+      tables_being_created_.insert(*oid);
     }
     return PubRefreshTrigger::kNone;
   } else if (table_id == pg_publication_rel_table_id_ ||
@@ -2220,16 +2217,8 @@ CDCSDKVirtualWAL::PubRefreshTrigger CDCSDKVirtualWAL::DeterminePubRefreshFromMas
   if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl &&
     table_id == pg_attribute_table_id_) {
     auto attrelid = GetLastAttributeInsertRelId(*record);
-    if (!attrelid) {
-      return PubRefreshTrigger::kNone;
-    }
-    auto it = tables_being_created_.find(*attrelid);
-    if (it == tables_being_created_.end() ||
-        it->second != TableCreationRefreshPoint::kLastAttribute) {
-      return PubRefreshTrigger::kNone;
-    }
-    tables_being_created_.erase(it);
-    return PubRefreshTrigger::kTableCreated;
+    return attrelid && tables_being_created_.contains(*attrelid) ? PubRefreshTrigger::kTableCreated
+                                                                 : PubRefreshTrigger::kNone;
   }
 
   if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl &&
@@ -2271,25 +2260,19 @@ std::optional<uint32_t> CDCSDKVirtualWAL::GetLastAttributeInsertRelId(
   return GetPgCatalogUint32Column(row_message, "attrelid", true /* use_new_tuple */);
 }
 
-bool CDCSDKVirtualWAL::IsPrimaryKeyIndexOfTableBeingCreated(const CDCSDKProtoRecordPB& record) {
+bool CDCSDKVirtualWAL::IsFirstIndexOfUnpolledTableBeingCreated(
+    const CDCSDKProtoRecordPB& record) {
   const auto& row_message = record.row_message();
-  if (row_message.op() != RowMessage_Op_UPDATE) {
-    return false;
-  }
   // index_create() inserts the pg_index row, then sets relhasindex on the table's pg_class row.
   // The primary key is the first index of a new table.
   auto oid = GetPgCatalogUint32Column(row_message, "oid", true /* use_new_tuple */);
-  if (!oid) {
-    return false;
-  }
-  auto it = tables_being_created_.find(*oid);
-  if (it == tables_being_created_.end() || it->second != TableCreationRefreshPoint::kPrimaryKey ||
+  if (!oid || !tables_being_created_.contains(*oid) ||
       !GetPgCatalogBoolColumn(row_message, "relhasindex", true /* use_new_tuple */)
            .value_or(false)) {
     return false;
   }
-  tables_being_created_.erase(it);
-  return true;
+  tables_being_created_.erase(*oid);
+  return !oid_to_relfilenode_.contains(*oid);
 }
 
 bool CDCSDKVirtualWAL::IsSwapIntoTableNotPolled(const CDCSDKProtoRecordPB& record) {
@@ -2297,9 +2280,6 @@ bool CDCSDKVirtualWAL::IsSwapIntoTableNotPolled(const CDCSDKProtoRecordPB& recor
   // e.g. a table that gets a primary key on a slot that leaves out tables without one, is found by
   // the table taking the relfilenode of its rewrite's transient relation.
   const auto& row_message = record.row_message();
-  if (row_message.op() != RowMessage_Op_UPDATE) {
-    return false;
-  }
   auto oid = GetPgCatalogUint32Column(row_message, "oid", true /* use_new_tuple */);
   auto relfilenode = GetPgCatalogUint32Column(row_message, "relfilenode", true /* use_new_tuple */);
   if (!oid || !relfilenode) {
@@ -2310,23 +2290,6 @@ bool CDCSDKVirtualWAL::IsSwapIntoTableNotPolled(const CDCSDKProtoRecordPB& recor
     return false;
   }
   transient_relfilenodes_.erase(it);
-  return true;
-}
-
-bool CDCSDKVirtualWAL::HasPrimaryKey(const TableId& table_id) const {
-  client::YBTablePtr table;
-  auto s = cdc_service_->client()->OpenTable(table_id, &table, master::IncludeHidden::kTrue);
-  if (!s.ok()) {
-    LOG_WITH_PREFIX(INFO) << "Unable to open table " << table_id << ": " << s;
-    return false;
-  }
-
-  const auto& schema = table->schema();
-  for (size_t i = 0; i < schema.num_key_columns(); ++i) {
-    if (schema.Column(i).order() == std::to_underlying(PgSystemAttrNum::kYBRowId)) {
-      return false;
-    }
-  }
   return true;
 }
 
