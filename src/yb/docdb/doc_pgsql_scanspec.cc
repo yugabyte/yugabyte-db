@@ -239,13 +239,34 @@ void DocPgsqlScanSpec::InitOptions(const ConditionPB& condition) {
           (*options_)[key_idx].reserve(opt_size);
 
           // IN arguments should have been de-duplicated and ordered ascendingly by the executor.
-          auto ordered = qlexpr::SortedInListValues(options, sorting_type);
-          if (get_scan_direction(col_idx)) {
-            std::reverse(ordered.begin(), ordered.end());
+          const auto& elems = options.elems();
+          const bool is_reverse_order = get_scan_direction(col_idx);
+          const bool has_null = qlexpr::EndsWithNull(options);
+          auto values_end = elems.end();
+          if (has_null) {
+            --values_end;
           }
-          for (const auto* elem : ordered) {
+          // NULL goes to the end of the options where the key order of the column places it.
+          const bool null_first =
+              has_null && qlexpr::IsNullGreatestValue(sorting_type) == is_reverse_order;
+          auto add_option = [&](const auto& elem) {
             (*options_)[key_idx].push_back(dockv::EncodedKeyEntryValue(
-                arena(), *elem, sorting_type));
+                arena(), elem, sorting_type));
+          };
+          if (null_first) {
+            add_option(*values_end);
+          }
+          if (is_reverse_order) {
+            for (auto it = values_end; it != elems.begin();) {
+              add_option(*--it);
+            }
+          } else {
+            for (auto it = elems.begin(); it != values_end; ++it) {
+              add_option(*it);
+            }
+          }
+          if (has_null && !null_first) {
+            add_option(*values_end);
           }
         }
       } else if (lhs.has_tuple()) {

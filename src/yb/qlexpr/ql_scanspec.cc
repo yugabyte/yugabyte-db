@@ -15,6 +15,9 @@
 
 #include "yb/qlexpr/ql_scanspec.h"
 
+#include <algorithm>
+#include <ranges>
+
 #include "yb/common/pgsql_protocol.messages.h"
 #include "yb/common/ql_value.h"
 #include "yb/common/schema.h"
@@ -183,16 +186,7 @@ SortingType RangeSortingType(const Schema& schema, ColumnId column_id) {
   return GetSortingType(schema, idx == Schema::kColumnNotFound ? kYbHashCodeColId : idx);
 }
 
-// QL bounds and IN options are ordered by value, and NULL has no value order.  The sorting type of
-// the column decides which end of that order NULL takes, so that it matches the encoded key order.
-// Returns true when NULL comes after every non-NULL value.
-bool IsNullGreatestValue(SortingType sorting_type) {
-  return (dockv::NullKeyEntryType(sorting_type) == dockv::KeyEntryType::kNullHigh) ==
-         (dockv::SortOrderFromColumnSchemaSortingType(sorting_type) == SortOrder::kAscending);
-}
-
-// Three-way value comparison with NULL placed as IsNullGreatestValue describes.  Compare() and the
-// QLValuePB comparison operators cannot be used for this, because they do not order NULL.
+// The QLValuePB comparisons do not order NULL, so NULL is placed by the sorting type of the column.
 template <class Value>
 int CompareWithNull(const Value& lhs, const Value& rhs, SortingType sorting_type) {
   const auto lhs_null = IsNull(lhs);
@@ -207,33 +201,28 @@ int CompareWithNull(const Value& lhs, const Value& rhs, SortingType sorting_type
 }
 
 template <class SeqValuePB>
-auto DoSortedInListValues(const SeqValuePB& in_list, SortingType sorting_type) {
+bool DoEndsWithNull(const SeqValuePB& in_list) {
   const auto& elems = in_list.elems();
-  std::vector<decltype(&*elems.begin())> result;
-  result.reserve(elems.size());
-  for (const auto& elem : elems) {
-    result.push_back(&elem);
-  }
-  DCHECK(result.empty() ||
-         std::none_of(result.begin(), std::prev(result.end()),
-                      [](const auto* elem) { return IsNull(*elem); }))
+  DCHECK(std::ranges::none_of(
+      elems | std::views::reverse | std::views::drop(1),
+      [](const auto& elem) { return IsNull(elem); }))
       << "The executor must send NULL as the last element of a scalar IN list";
-  if (result.size() > 1 && IsNull(*result.back()) && !IsNullGreatestValue(sorting_type)) {
-    std::rotate(result.begin(), std::prev(result.end()), result.end());
-  }
-  return result;
+  return !elems.empty() && IsNull(*--elems.end());
 }
 
 } // namespace
 
-std::vector<const QLValuePB*> SortedInListValues(
-    const QLSeqValuePB& in_list, SortingType sorting_type) {
-  return DoSortedInListValues(in_list, sorting_type);
+bool IsNullGreatestValue(SortingType sorting_type) {
+  return (dockv::NullKeyEntryType(sorting_type) == dockv::KeyEntryType::kNullHigh) ==
+         (dockv::SortOrderFromColumnSchemaSortingType(sorting_type) == SortOrder::kAscending);
 }
 
-std::vector<const LWQLValuePB*> SortedInListValues(
-    const LWQLSeqValuePB& in_list, SortingType sorting_type) {
-  return DoSortedInListValues(in_list, sorting_type);
+bool EndsWithNull(const QLSeqValuePB& in_list) {
+  return DoEndsWithNull(in_list);
+}
+
+bool EndsWithNull(const LWQLSeqValuePB& in_list) {
+  return DoEndsWithNull(in_list);
 }
 
 template <class Cond>
@@ -390,11 +379,19 @@ void QLScanRange::Init(const Schema& schema, const Cond& condition) {
           if (in_size > 0) {
             if (column_value.column_ids.empty()) {
               auto& range = ranges_[column_value.column_id];
-              const auto sorted = DoSortedInListValues(
-                  column_value.value->list_value(),
-                  RangeSortingType(schema, column_value.column_id));
-              range.min_bound = QLLowerBound(*sorted.front(), true);
-              range.max_bound = QLUpperBound(*sorted.back(), true);
+              const auto& in_list = column_value.value->list_value();
+              auto min_it = in_list.elems().begin();
+              auto max_it = --in_list.elems().end();
+              // Where NULL is the lowest value, it is the min and the value before it is the max.
+              if (DoEndsWithNull(in_list) &&
+                  !IsNullGreatestValue(RangeSortingType(schema, column_value.column_id))) {
+                min_it = max_it;
+                if (in_size > 1) {
+                  --max_it;
+                }
+              }
+              range.min_bound = QLLowerBound(*min_it, true);
+              range.max_bound = QLUpperBound(*max_it, true);
             } else {
               std::vector<ColumnId> col_ids = column_value.column_ids;
               const auto& options = column_value.value->list_value().elems();
