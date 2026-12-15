@@ -290,6 +290,29 @@ public class ValidateGFlagsTest extends CommissionerBaseTest {
         containsString("ERROR: failed validation of new value '11' for flag"));
   }
 
+  // gflags' "ERROR:" line carries the raw value even for a sensitive_info flag.
+  @Test
+  public void testSensitiveFlagRejectionValueIsRedacted() throws Exception {
+    setUpSingleNodeUniverse();
+    when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList(), eq(false)))
+        .thenReturn(
+            ShellResponse.create(
+                1,
+                "E0101 00:00:00.000000 12345 flags.cc:900] Invalid value '***' for flag"
+                    + " 'ycql_ldap_bind_passwd': Bad value\n"
+                    + "ERROR: failed validation of new value 'secret123' for flag"
+                    + " 'ycql_ldap_bind_passwd'\n"));
+
+    PlatformServiceException exception =
+        assertThrows(PlatformServiceException.class, () -> createCliTask().run());
+
+    assertEquals(BAD_REQUEST, exception.getHttpStatus());
+    assertThat(exception.getMessage(), not(containsString("secret123")));
+    assertThat(
+        exception.getMessage(),
+        containsString("failed validation of new value 'REDACTED' for flag"));
+  }
+
   @Test
   public void testIsFlagRejection() {
     assertTrue(ValidateGFlags.isFlagRejection(PREVIEW_FLAG_ABORT_OUTPUT));
