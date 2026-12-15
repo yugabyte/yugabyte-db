@@ -1413,23 +1413,42 @@ assign_yb_conn_mgr_client_port(int newval, void *extra)
 }
 
 /*
- * Whether a startup parameter name is reserved for the connection manager:
- * anything with the yb_ycm_internal_ prefix, the legacy names that guc.c
- * still maps onto reserved parameters, and yb_conn_mgr_client_hostname, which
- * pg_stat_activity reports as the logical client's hostname.
- *
- * yb_internal_conn_kind is also listed: only internal connections, which
- * don't go through the connection manager, may set it, and
- * ProcessStartupPacket() raises a FATAL for an invalid value, which would
- * close the shared auth passthrough control backend.
+ * Startup parameter names reserved for the connection manager, besides
+ * everything with the yb_ycm_internal_ prefix.
+ */
+static const char *const YbConnMgrReservedStartupParameters[] = {
+	/* pg_stat_activity reports it as the logical client's hostname. */
+	"yb_conn_mgr_client_hostname",
+
+	/*
+	 * Only internal connections, which don't go through the connection
+	 * manager, may set it.  ProcessStartupPacket() raises a FATAL for an
+	 * invalid value, which would close the shared auth passthrough control
+	 * backend.
+	 */
+	"yb_internal_conn_kind",
+
+	/* Legacy names that guc.c still maps onto reserved parameters. */
+	"yb_is_client_ysqlconnmgr",
+	"yb_use_tserver_key_auth",
+};
+
+/*
+ * Whether a startup parameter name is reserved for the connection manager,
+ * so a logical client must not send it.
  */
 bool
 YbIsConnMgrReservedStartupParameter(const char *name)
 {
-	return pg_strncasecmp(name, YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX,
-						  strlen(YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX)) == 0 ||
-		pg_strcasecmp(name, "yb_conn_mgr_client_hostname") == 0 ||
-		pg_strcasecmp(name, "yb_internal_conn_kind") == 0 ||
-		pg_strcasecmp(name, "yb_is_client_ysqlconnmgr") == 0 ||
-		pg_strcasecmp(name, "yb_use_tserver_key_auth") == 0;
+	if (pg_strncasecmp(name, YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX,
+					   strlen(YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX)) == 0)
+		return true;
+
+	for (int i = 0; i < lengthof(YbConnMgrReservedStartupParameters); i++)
+	{
+		if (pg_strcasecmp(name, YbConnMgrReservedStartupParameters[i]) == 0)
+			return true;
+	}
+
+	return false;
 }
