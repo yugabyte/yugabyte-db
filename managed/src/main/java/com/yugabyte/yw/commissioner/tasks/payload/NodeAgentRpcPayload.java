@@ -540,8 +540,13 @@ public class NodeAgentRpcPayload {
     // still want audit-log setting changes to reach the node.
     boolean refreshScriptOnly = false;
     boolean disableCollector = false;
+    boolean undoOnStartFailure = false;
     if (taskParams instanceof ManageOtelCollector.Params) {
       ManageOtelCollector.Params params = (ManageOtelCollector.Params) taskParams;
+      undoOnStartFailure =
+          params.undoOnStartFailure
+              && confGetter.getConfForScope(
+                  universe, UniverseConfKeys.otelCollectorUndoFailedInstall);
       telemetryConfig = params.telemetryConfig;
       config = params.getAuditLogConfig();
       queryLogConfig = params.getQueryLogConfig();
@@ -585,6 +590,7 @@ public class NodeAgentRpcPayload {
     installOtelCollectorInputBuilder.setYbHomeDir(provider.getYbHome());
     installOtelCollectorInputBuilder.setRefreshScriptOnly(refreshScriptOnly);
     installOtelCollectorInputBuilder.setDisableCollector(disableCollector);
+    installOtelCollectorInputBuilder.setUndoOnStartFailure(undoOnStartFailure);
     // The kill switch for the root-unit stop. It applies to every call, not only to the disable.
     installOtelCollectorInputBuilder.setStopRootCollector(
         confGetter.getConfForScope(universe, UniverseConfKeys.otelCollectorStopRootUnit));

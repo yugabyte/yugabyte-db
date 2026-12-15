@@ -162,6 +162,151 @@ func TestHandleDisableWithRootStopTurnedOff(t *testing.T) {
 	}
 }
 
+// newInstallHandler returns a full-install handler on test directories. Only the unit file,
+// the systemd calls and the purge script are stubbed; start stands in for the unit start.
+func newInstallHandler(
+	t *testing.T,
+	undo bool,
+	start func(context.Context) error,
+) (*InstallOtelCollector, *installTestEnv) {
+	ybHome := t.TempDir()
+	tmp := t.TempDir()
+	// The packaged binary passes the config validation.
+	pkgDir := t.TempDir()
+	binary := filepath.Join(pkgDir, otelCollectorPackagedBinary)
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatalf("write binary: %v", err)
+	}
+	pkg := filepath.Join(tmp, "otelcol.tar.gz")
+	tarCmd := exec.Command("tar", "-czf", pkg, "-C", pkgDir, otelCollectorPackagedBinary)
+	if out, err := tarCmd.CombinedOutput(); err != nil {
+		t.Fatalf("tar: %v %s", err, out)
+	}
+	newConfig := filepath.Join(tmp, "otel-config.yml")
+	if err := os.WriteFile(newConfig, []byte("receivers:\n"), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	handler := newDisableCollectorHandler(t, ybHome)
+	handler.param.DisableCollector = false
+	handler.param.RemoteTmp = tmp
+	handler.param.OtelColPackagePath = pkg
+	handler.param.OtelColConfigFile = newConfig
+	handler.param.MountPoints = []string{t.TempDir()}
+	handler.param.OtelColAwsAccessKey = "AKIA"
+	handler.param.OtelColAwsSecretKey = "secret"
+	handler.param.UndoOnStartFailure = undo
+	handler.placeUnit = func(context.Context, map[string]any) error { return nil }
+	handler.disableUserUnit = func(context.Context) error { return nil }
+	handler.refreshPurge = func(context.Context, string) error { return nil }
+	handler.startUnit = start
+	env := &installTestEnv{
+		ybHome: ybHome,
+		config: filepath.Join(ybHome, "otel-collector", "config.yml"),
+		creds:  filepath.Join(ybHome, ".aws", "credentials"),
+	}
+	handler.stopRootUnit = func(context.Context) rootOtelCollectorStop {
+		env.rootStops++
+		return rootOtelCollectorNotRunning
+	}
+	skipIfUserOtelCollectorUnit(t, handler)
+	return handler, env
+}
+
+// installTestEnv holds the paths of a newInstallHandler node and its root stop count.
+type installTestEnv struct {
+	ybHome, config, creds string
+	rootStops             int
+}
+
+// With no export config saved, a collector that fails to start is disabled and loses its config
+// and credentials, so it does not crash-loop. The task still fails with the start error.
+func TestHandleUndoesFailedFirstEnable(t *testing.T) {
+	startErr := errors.New("service otel-collector.service did not become active")
+	handler, env := newInstallHandler(
+		t, true, func(context.Context) error { return startErr })
+
+	if _, err := handler.Handle(context.Background()); !errors.Is(err, startErr) {
+		t.Fatalf("want the start error, got %v", err)
+	}
+	// One root stop before the start, one in the undo.
+	if env.rootStops != 2 {
+		t.Fatalf("want the undo to stop the root unit again, got %d root stops", env.rootStops)
+	}
+	if _, err := os.Stat(env.config); !os.IsNotExist(err) {
+		t.Fatalf("config.yml should be removed, got err=%v", err)
+	}
+	if got, err := os.ReadFile(env.creds); err != nil ||
+		strings.Contains(string(got), otelAwsBlockBegin) {
+		t.Fatalf("the credentials block should be removed, got %q, err=%v", got, err)
+	}
+}
+
+// Without the undo flag, as from an older YBA or any path but the first enable, a failed start
+// leaves the collector and its files as they are.
+func TestHandleKeepsCollectorWithoutUndoFlag(t *testing.T) {
+	startErr := errors.New("service otel-collector.service did not become active")
+	handler, env := newInstallHandler(
+		t, false, func(context.Context) error { return startErr })
+
+	if _, err := handler.Handle(context.Background()); !errors.Is(err, startErr) {
+		t.Fatalf("want the start error, got %v", err)
+	}
+	if env.rootStops != 1 {
+		t.Fatalf("the undo ran without the flag: %d root stops", env.rootStops)
+	}
+	if _, err := os.Stat(env.config); err != nil {
+		t.Fatalf("config.yml should stay: %v", err)
+	}
+	if got, err := os.ReadFile(env.creds); err != nil ||
+		!strings.Contains(string(got), otelAwsBlockBegin) {
+		t.Fatalf("the credentials block should stay, got %q, err=%v", got, err)
+	}
+}
+
+// After a cancel or timeout there is no undo: a resubmitted enable may have started the collector.
+// The cleanup is left to a YBA disable.
+func TestHandleSkipsUndoAfterCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	handler, env := newInstallHandler(
+		t, true, func(context.Context) error {
+			cancel()
+			return context.Canceled
+		})
+
+	if _, err := handler.Handle(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("want the cancel error, got %v", err)
+	}
+	if env.rootStops != 1 {
+		t.Fatalf("the undo ran after a cancel: %d root stops", env.rootStops)
+	}
+	if _, err := os.Stat(env.config); err != nil {
+		t.Fatalf("config.yml should stay: %v", err)
+	}
+}
+
+// A failed undo keeps the start error and names the undo failure.
+func TestHandleReportsFailedUndo(t *testing.T) {
+	startErr := errors.New("service otel-collector.service did not become active")
+	handler, env := newInstallHandler(t, true, nil)
+	handler.startUnit = func(context.Context) error {
+		// A file where the undo needs the .aws directory makes its mkdir fail.
+		awsDir := filepath.Join(env.ybHome, ".aws")
+		if err := os.RemoveAll(awsDir); err != nil {
+			return err
+		}
+		if err := os.WriteFile(awsDir, nil, 0644); err != nil {
+			return err
+		}
+		return startErr
+	}
+
+	_, err := handler.Handle(context.Background())
+	if !errors.Is(err, startErr) || !strings.Contains(err.Error(), "also failed") {
+		t.Fatalf("want the start error and the undo failure, got %v", err)
+	}
+}
+
 // Only a failed user stop names the root collector in the error, unless the root stop is turned
 // off. Then the root unit is not read.
 func TestStopUserOtelCollectorForInstall(t *testing.T) {
