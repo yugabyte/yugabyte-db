@@ -69,7 +69,7 @@ flowchart LR
   subgraph PUB[Publisher]
     direction TB
     PGW[PG walsender]
-    YBW[YB walsender] --> VWAL[virtual WAL<br/>safe time] --> CDC[CDC service]
+    YBW[YB walsender] --> VWAL[virtual WAL<br/>restart time] --> CDC[CDC service]
     SQLB[YB backend<br/>pull: peek / get]
   end
   subgraph SUB[YugabyteDB subscriber]
@@ -90,7 +90,7 @@ flowchart LR
     M[master] -. creates .-> PR
   end
   PGW -- stream --> AW
-  YBW -- "stream; keepalive position = safe time" --> AW
+  YBW -- "stream; keepalive position = restart time" --> AW
   SQLB -- poll --> AW
   AW -- "rows + progress, one transaction" --> UT
   AW -- same transaction --> PR
@@ -108,7 +108,7 @@ flowchart LR
 | Apply worker | One per subscription across the cluster. Streams or polls from the publisher, applies changes to DocDB, records progress, and drives table sync. |
 | Tablesync workers | One per table being synced, only on the apply worker's node. |
 | `yb_system.pg_yb_subscription_progress` | Durable progress per worker: `(subid, relid) → end_lsn`; `relid = 0` is the apply worker. Created by the master. |
-| VWAL safe time | A hybrid time at or below which a YB publisher has sent every commit. Sent as the keepalive position. |
+| Slot restart time | A hybrid time below which a YB publisher's slot will send no more commits. It keeps moving while the publisher is idle, and is sent as the keepalive position. |
 
 A change's path, end to end:
 
@@ -143,7 +143,7 @@ upstream's LSN logic unchanged against both publisher types: `last_received`, or
 |---|---|---|---|
 | `final_lsn` (BEGIN) | Where the transaction's commit record starts | WAL byte position | `commit_ht` |
 | `end_lsn` (COMMIT) | Where the commit record ends | WAL byte position | `commit_ht + 1` |
-| keepalive position | Nothing that ends at or before it is still to come on the slot | WAL send position | VWAL safe time − 1 |
+| keepalive position | Nothing that ends at or before it is still to come on the slot | WAL send position | the later of the send position and the slot's restart time, less 1 |
 | `last_received` | Highest position received, from data or a keepalive | as upstream | as upstream |
 | progress row `end_lsn` | `end_lsn` of the last transaction committed locally | durable on YB | durable on YB |
 | `srsublsn` / `relstate_lsn` | A table's sync position | LSN | hybrid time, in LSN form |
@@ -240,7 +240,9 @@ catalog version and join the worker's transaction:
 Each of the three re-reads the row before updating it (`YbFlushSubscriptionCache`). YB writes back
 every column of an updated catalog row, so updating a cached copy would silently undo an
 `ALTER SUBSCRIPTION` that another node committed, where PG would fail with "tuple concurrently
-updated".
+updated". Under object locking, opening `pg_subscription` for the update already refreshes the
+catalog, because the ALTER's version reaches every node before it returns; the re-read doesn't
+rely on that.
 
 **DROP and REFRESH.** `DROP SUBSCRIPTION` requires a disabled subscription, unlike PG: DROP can
 stop workers only on its own node and then drops the slot with WAIT, so it would hang if the owner
@@ -291,10 +293,11 @@ flowchart TD
   `ALTER SUBSCRIPTION ... SKIP` needs. SKIP isn't checked against node-local origin progress.
 - **TRUNCATE** (only a PG publisher sends one) is a version-bumping DDL that joins the apply
   transaction.
-- **Commit timestamps.** A YB row has no `xmin`, so upstream's check that reads the local row's
-  commit timestamp (`GetTupleTransactionInfo`, with `track_commit_timestamp` on) finds nothing for
-  a YB table, and `update_origin_differs` and `delete_origin_differs` aren't reported
-  ([limitation 12](#limitations-and-future-work)).
+- **Commit timestamps.** A YB row has no `xmin`: the value read in its place is the formed
+  tuple's length header, which would match an unrelated local transaction. So upstream's lookup
+  of the local row's commit timestamp (`GetTupleTransactionInfo`, with `track_commit_timestamp`
+  on) reports none for a YB row, and `update_origin_differs` and `delete_origin_differs` aren't
+  reported for YB tables.
 
 ### Durable progress and restart
 
@@ -348,29 +351,37 @@ at-least-once.
 upstream reports the received position as flushed too, which on a YB publisher is the keepalive
 position.
 
-A YB publisher's position between transactions is the VWAL safe time, sent as the keepalive
-position on `HYBRID_TIME` slots, so upstream's `last_received` advances while the publisher is
-idle. Without it, a table can't reach READY and the slot can't advance until the next write.
+Upstream's walsender reports its send position in keepalives, which stays put while the
+publisher is idle. A table waiting to pass a position, such as one in SYNCDONE, would then wait
+for the next write. On a `HYBRID_TIME` slot the walsender reports the slot's restart time instead
+when it is later (P1), so upstream's `last_received` advances while the publisher is idle.
+
+The VWAL moves a slot's restart time to the commit time of a transaction the client acknowledged
+or, with nothing left to stream and everything it sent acknowledged, to its safe time, and it
+drops every later record that commits below it. While idle it moves at most once per
+`cdcsdk_update_restart_time_interval_secs` (60 s), and only after the worker's feedback has
+confirmed everything sent.
 
 ```mermaid
 sequenceDiagram
   participant V as VWAL
   participant S as walsender
   participant W as apply worker
-  V->>S: empty response, poll round complete, safe time T
-  S->>W: keepalive, position T − 1
+  W->>S: feedback: flush = end_lsn of the last commit
+  Note over V: nothing to stream, all sent confirmed:<br/>restart time := safe time T
+  V->>S: response with restart_time T
+  S->>W: keepalive, position max(sentPtr, T) − 1
   W->>W: last_received := max(last_received, T − 1)
   W->>W: process_syncing_tables(last_received)
   W->>S: feedback: nothing pending, flush = T − 1
 ```
 
-- `GetConsistentChangesResponsePB` carries `safe_time` and `poll_round_complete`.
-  `poll_round_complete` becomes true once the VWAL has polled every tablet queue at least once,
-  and stays true; before that, a safe time could still move backward.
-- The walsender sends a keepalive only when the last response was empty and the poll round is
-  complete (`YBCPollRoundCompleteWithNoRecords`).
-- The value (`YBCGetVirtualWalSafeTime`) is the VWAL safe time once the batch has been handed to
-  decoding, and otherwise the commit time of the last decoded record, minus 1 either way.
+- `GetConsistentChangesResponsePB` carries `restart_time`, the value last saved in `cdc_state`.
+  An older tserver sends none, and the walsender then reports `sentPtr − 1`, as upstream.
+- The position is the restart time less 1, because a record may still commit exactly at it.
+- The live VWAL safe time was rejected: it runs ahead of rows not yet sent, since a batch raises
+  it before its rows go out, so it needed a drained-batch check and a "first poll round complete"
+  signal. The restart time needs neither.
 
 ### Table synchronization
 
@@ -584,11 +595,12 @@ hold: on one, R would filter the wrong transactions, silently.
 - Confirming a keepalive position can move the slot past the last commit, which is correct: there
   is no commit between them.
 
-**Invariant 3.5: a keepalive never runs ahead of a later commit.** No keepalive is sent before
-the poll round completes, when the safe time could still move backward. The VWAL raises its safe
-time for a batch before any of the batch's rows are sent, so the walsender uses the safe time only
-once the batch has been handed to decoding. The decoder raises an ERROR if a record ever commits
-at or below a keepalive already sent.
+**Invariant 3.5: a keepalive never runs ahead of a later commit.** The position is the later of
+`sentPtr − 1`, which is at or above every commit already sent, and the restart time less 1. The
+VWAL drops every record committing below the restart time, and the restart time only moves past
+a transaction once the client confirmed it, or once nothing is left to stream and everything sent
+is confirmed. The decoder raises an ERROR if a record ever arrives at or below a position a
+keepalive reported.
 
 **Argument.** Take any remote transaction T with `end_lsn` E.
 - If the worker stops before T commits locally, T's rows and the row's advance to E abort together
@@ -729,11 +741,13 @@ The batching, DDL and fast-copy docs each list their own rejected alternatives.
 - **Subscriber requirements.** Transactional DDL (`ysql_yb_ddl_transaction_block_enabled`) and
   object locking (`enable_object_locking_for_table_locks`), the release defaults. Debug builds
   default both to off, so the tests turn them on. Nothing refuses a subscription without them yet
-  ([limitation 11](#limitations-and-future-work)).
+  ([limitation 12](#limitations-and-future-work)).
 - **Publisher requirements.**
   - A YB publisher must allow LSN types (`ysql_yb_allow_replication_slot_lsn_types`, an AutoFlag
     that is on in new clusters).
-  - It must send the VWAL safe time as the keepalive position (P1).
+  - It must send the slot's restart time as the keepalive position (P1). An older publisher
+    sends its send position, as upstream does, and a table then reaches READY only after the
+    next write.
   - The LSN-type GUC and gflag can disagree **[inferred]**: with the gflag off,
     `CREATE_REPLICATION_SLOT` was seen to fail ("invalid lsn_type 0") rather than fall back.
 - **Rollback.** Origin progress is never checkpointed, and `StartupReplicationOrigin` removes a
@@ -785,10 +799,10 @@ asynchronous apply.
 
 | Guarantee | Java tests | Gaps |
 |---|---|---|
-| G1 ownership, catalog freshness | `TestPgSubscriptionLifecycleMultiNode` (one worker across nodes, tablesync stopped on apply exit, failover, cross-node ALTER, DISABLE and REFRESH), `TestPgSubscriptionLifecycle`, `…CatalogRefresh` | A partition; a lost lock; a slow-exiting owner; a `subskiplsn` reset not undoing another node's ALTER (testable only once apply can fail on a YB table) |
-| G2 apply path | `TestPgSubscription` (a REPLICA IDENTITY FULL lookup uses the secondary index), `…ApplyChecks`, `…IndexBuild`, `…PartitionUpdate`, `…SecondaryIndex` (an UPDATE writes only the indexes whose columns changed), `…SkipTransaction`, `…SubscriberOnlyColumn`, `…YbOutputChange` | A key-changing UPDATE; TRUNCATE, which needs a PG publisher; `track_commit_timestamp` on |
+| G1 ownership, catalog freshness | `TestPgSubscriptionLifecycleMultiNode` (one worker across nodes, tablesync stopped on apply exit, failover, cross-node ALTER, DISABLE and REFRESH, `disable_on_error` keeping another node's ALTER), `TestPgSubscriptionLifecycle`, `…CatalogRefresh` | A partition; a lost lock; a slow-exiting owner |
+| G2 apply path | `TestPgSubscription` (a REPLICA IDENTITY FULL lookup uses the secondary index), `…ApplyChecks`, `…IndexBuild`, `…PartitionUpdate`, `…SecondaryIndex` (an UPDATE writes only the indexes whose columns changed), `…SkipTransaction`, `…SubscriberOnlyColumn`, `…YbOutputChange`, `…CommitTimestamp` (no origin reports for YB rows) | A key-changing UPDATE; TRUNCATE, which needs a PG publisher |
 | G3 exactly-once, feedback | `TestPgSubscriptionApplyProgress` (resend skip, repeated restarts, DROP removes the row), `…HybridTime` (slots are `HYBRID_TIME`, a `SEQUENCE` slot is refused, restart resumes from the row, feedback never passes a transaction being received or the progress row), `…FailoverExactlyOnce` (about 15,000 rows across a node kill, with and without feedback) | Two owners at once (3.6) |
-| P1 keepalive contract | `TestPgReplicationSlot`; C++ `cdcsdk_consumption_consistent_changes-test` (safe time monotonicity, `poll_round_complete`) | — |
+| P1 keepalive contract | `TestPgReplicationSlot.testHybridTimeKeepaliveCarriesRestartTime` (positions pass the publisher's hybrid time while idle and never go back); C++ `cdcsdk_consumption_consistent_changes-test` (`TestGetConsistentChangesIncludesRestartTime`, `TestMovingRestartTimeForwardWhenNothingToStream`) | — |
 | G4 table sync | `TestPgSubscriptionLifecycle.testTableSyncWithCopyData`, `testTableSyncRetriesAfterCopyFailure`, `…HybridTime` (READY on an idle publisher; a sync that fails after its copy resumes from S + 1 and applies every row once) | Slot names; a restart in SYNCWAIT or CATCHUP; a commit at exactly S, which a test can't arrange (argued in 4.1) |
 | G5 batching, pull mode, DDL | none yet | All three need Java tests |
 
@@ -806,35 +820,36 @@ Known failing tests:
    restarts every 5 s without the table reaching READY. The apply worker also sends no feedback
    while it waits for SYNCDONE, so a catch-up longer than `wal_sender_timeout` makes the publisher
    drop it once.
-2. **A COPY restarts from scratch** whenever its apply worker exits. Fast copy phases 1b (a
+2. **On an idle publisher a table reaches READY within a restart-time interval.** The keepalive
+   position moves at most once per `cdcsdk_update_restart_time_interval_secs` (60 s by default),
+   and only after the worker confirmed everything sent. The subscription tests set it to 1 s.
+3. **A COPY restarts from scratch** whenever its apply worker exits. Fast copy phases 1b (a
    parallel copy by key range) and 2 (a table that already has rows) are design only.
-3. **A REFRESH that removes a syncing table** fails on every node while no apply worker runs.
-4. **The progress row assumes one publisher.** It survives `ALTER SUBSCRIPTION ... CONNECTION` to
+4. **A REFRESH that removes a syncing table** fails on every node while no apply worker runs.
+5. **The progress row assumes one publisher.** It survives `ALTER SUBSCRIPTION ... CONNECTION` to
    another cluster, whose positions it is then compared with **[inferred]**.
-5. **A replayed table rewrite applies the table's rows twice.** A YB publisher streams the rows its
+6. **A replayed table rewrite applies the table's rows twice.** A YB publisher streams the rows its
    rewrite (`ALTER COLUMN TYPE`) copied as INSERTs in the DDL's transaction, ahead of the queue
    row, and the subscriber's replay of the rewrite copies them again. Needs P2.
-6. **`origin = none` doesn't filter on a YB publisher.** `yb_decode.c` sets each change's
+7. **`origin = none` doesn't filter on a YB publisher.** `yb_decode.c` sets each change's
    `origin_id` from the record but never calls `FilterByOrigin`, the only way into pgoutput's
    origin filter, so two-way replication loops. Needs P3.
-7. **A pull-mode slot can hold its checkpoint.** A transaction with no output, such as a DDL, is
+8. **A pull-mode slot can hold its checkpoint.** A transaction with no output, such as a DDL, is
    confirmed only by the next confirmation of a later row, and on an idle publisher the slot holds
    retention until then.
-8. **No conflict reports** for `insert_exists` or `update_exists` (#34102).
-9. **Takeover after a node dies waits for DocDB** to release the dead session's lock, then for
+9. **No conflict reports** for `insert_exists` or `update_exists` (#34102).
+10. **Takeover after a node dies waits for DocDB** to release the dead session's lock, then for
    the survivor's next probe, at most `yb_subscription_takeover_probe_interval_ms` (60 s) later.
    A three-node MiniCluster took over within 20 s of a node kill.
-10. **A concurrent probe reads as owned elsewhere.** If another node's launcher found the lock free
+11. **A concurrent probe reads as owned elsewhere.** If another node's launcher found the lock free
     at the same moment and keeps failing to start a worker, for example with its worker slots
     full, this node waits a probe interval before taking over.
-11. **Nothing refuses a subscription without transactional DDL and object locking.** A follow-up
+12. **Nothing refuses a subscription without transactional DDL and object locking.** A follow-up
     makes `yb_enable_pg_subscription` a gflag whose validators require both. During an upgrade,
     transactions run without global object locking until finalize, which a validator can't see,
     so the launcher must also refuse to start workers until then.
-12. **No `update_origin_differs` or `delete_origin_differs` reports for YB tables**, until DocDB
-    can give the commit time of a stored row. Today `track_commit_timestamp = on` makes every
-    replicated UPDATE and DELETE to a YB table fail ("cannot retrieve commit timestamp for
-    transaction 0") and retry; the fix makes `GetTupleTransactionInfo` find nothing for a YB row.
+13. **No `update_origin_differs` or `delete_origin_differs` reports for YB tables**, until DocDB
+    can give the commit time and origin of a stored row's write.
 
 ## Miscellaneous
 
@@ -884,7 +899,7 @@ flowchart LR
   L2 --> L3[3 HYBRID_TIME positions,<br/>exactly-once]
   L2 --> L4[4 tablesync]
   L3 <-. may depend .-> L4
-  P1[P1 publisher:<br/>safe time in keepalives] --> L3
+  P1[P1 publisher:<br/>restart time in keepalives] --> L3
   L3 --> L6[6 batching]
   L4 --> L6
   L6 --> L7[7 pull mode] --> L8[8 DDL replication]
@@ -895,15 +910,15 @@ flowchart LR
 |---|---|---|---|
 | 1 | Apply worker lifecycle | [Ownership and lifecycle](#ownership-and-lifecycle) | PR #40415, in review |
 | 2 | Apply path into YB relations | [Applying a change](#applying-a-change-to-docdb) | PR #40416, in review |
-| 3 | `HYBRID_TIME` positions, durable progress, resend skip | [Positions](#positions), [Durable progress](#durable-progress-and-restart), [Feedback](#feedback-and-an-idle-publisher) | Being rebuilt |
+| 3 | `HYBRID_TIME` positions, durable progress, resend skip | [Positions](#positions), [Durable progress](#durable-progress-and-restart), [Feedback](#feedback-and-an-idle-publisher) | Rebuilt locally, on PR2 |
 | 4 | Tablesync: slot names, failed copy | [Table synchronization](#table-synchronization) | Code ready, to rebase |
 | 5 | TAP suite and JUnit wrapper | [The TAP suite](#the-tap-suite) | Separate change |
 | 6 | Apply batching | [Apply batching](#apply-batching) | Code ready, to rebase |
 | 7 | Pull mode | [Pull mode](#pull-mode) | Code ready, to rebase |
 | 8 | DDL replication | [DDL replication](#ddl-replication) | Code ready, to rebase |
-| P1 | VWAL safe time as the keepalive position | [Feedback](#feedback-and-an-idle-publisher) | Publisher (CDC) |
-| P2 | Skip the rows a table rewrite copies (#31636) | limitation 5 | Publisher, later |
-| P3 | Filter by origin | limitation 6 | Publisher, TODO |
+| P1 | Slot restart time as the keepalive position | [Feedback](#feedback-and-an-idle-publisher) | PR #41020 against master, draft |
+| P2 | Skip the rows a table rewrite copies (#31636) | limitation 6 | Publisher, later |
+| P3 | Filter by origin | limitation 7 | Publisher, TODO |
 
 Each layer will get its own explanation doc, describing its code and how it reaches the design
 above.
