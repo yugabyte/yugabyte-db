@@ -1958,5 +1958,18 @@ key_t PgSupervisor::GetYsqlConnManagerStatsShmkey() {
   }
 }
 
+void PgSupervisor::RemoveYsqlConnManagerStatsShm() {
+  if (ysql_conn_mgr_stats_shmem_key_ <= 0) {
+    return;
+  }
+
+  const int shmid = shmget(ysql_conn_mgr_stats_shmem_key_, 0, 0666);
+  if (shmid == -1 || shmctl(shmid, IPC_RMID, nullptr) == -1) {
+    LOG(WARNING) << "Unable to remove the Ysql Connection Manager stats shared memory segment "
+                 << "with key " << ysql_conn_mgr_stats_shmem_key_ << ": " << ErrnoToString(errno);
+  }
+  ysql_conn_mgr_stats_shmem_key_ = 0;
+}
+
 }  // namespace pgwrapper
 }  // namespace yb

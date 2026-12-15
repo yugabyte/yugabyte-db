@@ -12,11 +12,15 @@
 
 #include "yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_wrapper.h"
 
+#include <sys/ipc.h>
+#include <sys/shm.h>
+
 #include <boost/algorithm/string.hpp>
 
 #include "yb/rpc/secure_stream.h"
 
 #include "yb/util/env_util.h"
+#include "yb/util/errno.h"
 #include "yb/util/flag_validators.h"
 #include "yb/util/flags/flags_callback.h"
 #include "yb/util/format.h"
@@ -303,7 +307,41 @@ Status YsqlConnMgrWrapper::PreflightCheck() {
   return CheckExecutableValid(GetYsqlConnMgrExecutablePath());
 }
 
+// OID -1 is what marks a slot free to the readers of the stats segment.
+Status YsqlConnMgrWrapper::MarkStatsSlotsFree() {
+  if (stat_shm_key_ <= 0) {
+    return Status::OK();
+  }
+
+  const int shmid = shmget(stat_shm_key_, 0, 0666);
+  if (shmid == -1) {
+    return STATUS_FROM_ERRNO(
+        Format("Unable to find the stats shared memory segment with key $0", stat_shm_key_),
+        errno);
+  }
+  void* addr = shmat(shmid, nullptr, 0);
+  if (addr == reinterpret_cast<void*>(-1)) {
+    return STATUS_FROM_ERRNO(
+        Format("Unable to attach to the stats shared memory segment with key $0", stat_shm_key_),
+        errno);
+  }
+
+  auto* stats = static_cast<ConnectionStats*>(addr);
+  for (int32_t i = 0; i < FLAGS_ysql_conn_mgr_max_pools; ++i) {
+    stats[i].database_oid = -1;
+    stats[i].user_oid = -1;
+  }
+  shmdt(addr);
+  return Status::OK();
+}
+
 Status YsqlConnMgrWrapper::Start() {
+  // The supervisor gets here only once the previous connection manager process, if any, has
+  // exited, so the stats it left behind describe pools that no longer exist. Drop them before
+  // any step that can fail: otherwise they would be reported for as long as the next process
+  // fails to start.
+  RETURN_NOT_OK(MarkStatsSlotsFree());
+
   auto ysql_conn_mgr_executable = GetYsqlConnMgrExecutablePath();
   RETURN_NOT_OK(CheckExecutableValid(ysql_conn_mgr_executable));
 

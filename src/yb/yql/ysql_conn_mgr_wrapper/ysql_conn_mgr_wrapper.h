@@ -82,6 +82,7 @@ class YsqlConnMgrWrapper : public yb::ProcessWrapper {
 
  private:
   std::string GetYsqlConnMgrExecutablePath();
+  Status MarkStatsSlotsFree();
   YsqlConnMgrConf conf_;
   key_t stat_shm_key_;
   PgProcessStartWaiter pg_start_waiter_;

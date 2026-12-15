@@ -21,6 +21,8 @@ struct od_instance {
 	char *orig_argv_ptr;
 	int64_t shutdown_worker_id;
 	struct ConnectionStats *yb_stats;
+	/* YB: the yb-tserver that started this process */
+	pid_t yb_parent_pid;
 };
 
 void od_instance_init(od_instance_t *);

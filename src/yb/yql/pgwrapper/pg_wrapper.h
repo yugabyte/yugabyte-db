@@ -200,6 +200,10 @@ class PgSupervisor : public ProcessSupervisor {
   // Get the shared memory key to be used by ysql connection manager to publish stats
   key_t GetYsqlConnManagerStatsShmkey();
 
+  // Removes that segment. Processes attached to it keep using it until they exit, but looking it
+  // up by key fails from then on, so call this only when the tserver is shutting down.
+  void RemoveYsqlConnManagerStatsShm();
+
  private:
   Status RegisterPgFlagChangeNotifications() REQUIRES(mtx_);
   Status RegisterReloadConfigCallback(const void* flag_ptr) REQUIRES(mtx_);

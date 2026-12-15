@@ -60,8 +60,20 @@ static inline void yb_stats_shmem_cleanup(od_instance_t *instance)
 			strerror(errno));
 	}
 
+	/*
+	 * YB: The yb-tserver owns the segment. It keeps it across a restart of
+	 * this process, which only attaches to it, and removes it when it shuts
+	 * down. Remove it here only if the yb-tserver died before it could: this
+	 * process has then been reparented.
+	 */
+	if (getppid() == instance->yb_parent_pid)
+		return;
+
 	int shmid = shmget(atoi(stats_shm_key), 0, 0);
 	if (shmid == -1) {
+		/* YB: The yb-tserver removed it before it died. */
+		if (errno == ENOENT)
+			return;
 		od_error(
 			&instance->logger, "stats shmem cleanup", NULL, NULL,
 			"Unable to delete the shared memeory segment related with stats, %s",

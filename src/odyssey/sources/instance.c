@@ -31,6 +31,7 @@ void od_instance_init(od_instance_t *instance)
 	instance->config_file = NULL;
 	instance->shutdown_worker_id = INVALID_COROUTINE_ID;
 	instance->yb_stats = NULL;
+	instance->yb_parent_pid = getppid();
 
 	sigset_t mask;
 	sigemptyset(&mask);
