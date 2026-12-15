@@ -785,8 +785,10 @@ struct PlannerInfo
 
 	/*
 	 * YB: The functional dependencies of the query's relations (YbFuncDep),
-	 * and the relations whose dependencies are in the list.  See
-	 * yb_funcdeps.c.  A YbFuncDep is not a Node, so the list is not written.
+	 * and the relations whose dependencies are in the list.  They are kept
+	 * here so that each relation is examined once per planner run.
+	 * yb_find_func_dep fills and reads them.  A YbFuncDep is not a Node, so
+	 * the list is not written.
 	 */
 	List	   *yb_func_deps pg_node_attr(read_write_ignore);
 	Relids		yb_func_dep_relids;

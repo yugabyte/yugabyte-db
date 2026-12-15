@@ -10074,15 +10074,18 @@ yb_distinct_rows_before_match(PlannerInfo *root, RelOptInfo *baserel,
  * that equalities alone pin is one group, which the scan leaves by a skip
  * like any other.
  *
- * 'index_conditions' is the list of all index conditions.
- * 'index_conditions_selectivity' is the selectivity of that list.  It does
- * not count a clause that the other index conditions imply.
+ * 'index_conditions_selectivity' is the selectivity of all index conditions.
+ * It does not count a clause that the other index conditions imply.
  *
- * The selectivity of each prefix column must leave out the same clauses.
- * The prefix's selectivity is the product of the column selectivities, and
- * it is divided into 'index_conditions_selectivity'.  If only one of the two
- * counted an implied clause, the result would be wrong by that clause's
- * selectivity.  The condition type of a column still uses every clause.
+ * The prefix's selectivity is the product of the selectivities of the prefix
+ * columns.  It gives the rows of the prefix's groups, and it is divided into
+ * 'index_conditions_selectivity'.  A column's selectivity leaves out a clause
+ * that the conditions on the prefix columns imply.  Counting it would make
+ * both the rows and the quotient wrong by that clause's selectivity.  A
+ * clause that only a condition past the prefix implies is counted.  It does
+ * limit the rows of the prefix, and the quotient is then the share of those
+ * rows that the conditions past the prefix keep.  The condition type of a
+ * column uses every clause.
  *
  * 'storage_filter_selectivity' is the selectivity of the storage filters
  * that DocDB evaluates on the rows it reads.  'backward' is the scan
@@ -10100,7 +10103,6 @@ yb_estimate_distinct_index_scan(PlannerInfo *root,
 								RelOptInfo *baserel,
 								int prefixlen,
 								List **index_conditions_on_each_column,
-								List *index_conditions,
 								Selectivity index_conditions_selectivity,
 								Selectivity storage_filter_selectivity,
 								bool backward,
@@ -10142,10 +10144,15 @@ yb_estimate_distinct_index_scan(PlannerInfo *root,
 	double		unmatched_seeks;
 	Cardinality	unmatched_steps;
 	double		filter_yield;
+	List	   *prefix_conditions = NIL;
 
 	Assert(prefixlen > 0 && prefixlen <= index->nkeycolumns);
 	Assert(*num_seeks == 0);
 	Assert(*num_dir_steps == 0);
+
+	for (int col = 0; col < prefixlen; col++)
+		prefix_conditions = list_concat_copy(prefix_conditions,
+											 index_conditions_on_each_column[col]);
 
 	for (int col = 0; col < prefixlen; col++)
 	{
@@ -10168,7 +10175,7 @@ yb_estimate_distinct_index_scan(PlannerInfo *root,
 			col_selectivity =
 				clauselist_selectivity(root,
 									   yb_remove_implied_clauses(root, conds,
-																 index_conditions,
+																 prefix_conditions,
 																 NULL),
 									   baserel->relid, JOIN_INNER, NULL);
 
@@ -10262,6 +10269,7 @@ yb_estimate_distinct_index_scan(PlannerInfo *root,
 		prev_ndv = ndv;
 	}
 	list_free(prefix_exprs);
+	list_free(prefix_conditions);
 
 	groups = clamp_row_est(groups);
 	group_rows = clamp_row_est(prefix_selectivity * tuples) / groups;
@@ -10758,7 +10766,6 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		yb_estimate_distinct_index_scan(root, index, baserel,
 										distinct_prefixlen,
 										index_conditions_on_each_column,
-										index_conditions,
 										index_conditions_selectivity,
 										storage_filter_selectivity,
 										path->indexscandir == BackwardScanDirection,
@@ -12292,6 +12299,13 @@ yb_plan_limit_bound(PlannerInfo *root, Path *path)
  * one.  eqsel applies them.  They scale the rows the clauses select and leave
  * the shares alone, so the seek and next estimate still counts one target per
  * tuple of the batch.
+ *
+ * A clause that the other clauses imply adds no values to its batch.  An
+ * example is the bucket condition that is derived from a batched join clause:
+ * the bucket of a tuple follows from its join key.  Such a clause takes a
+ * share of one and is left out of the sets above, so the other clauses divide
+ * the whole batch.  The estimates that count the clauses leave it out as well
+ * (yb_remove_implied_clauses).
  */
 List *
 yb_batched_clauses(PlannerInfo *root, RelOptInfo *rel, List *clauses,
@@ -12304,9 +12318,12 @@ yb_batched_clauses(PlannerInfo *root, RelOptInfo *rel, List *clauses,
 	Selectivity *sel = palloc0(nclauses * sizeof(Selectivity));
 	double	   *share = palloc0(nclauses * sizeof(double));
 	double	   *rows_scale = palloc0(nclauses * sizeof(double));
+	bool	   *shares_batch = palloc0(nclauses * sizeof(bool));
+	List	   *not_implied = yb_remove_implied_clauses(root, clauses, NIL, NULL);
 	List	   *result = NIL;
 	ListCell   *lc;
 
+	/* shares_batch marks the batched clauses that divide a batch. */
 	foreach(lc, clauses)
 	{
 		int			i = foreach_current_index(lc);
@@ -12316,13 +12333,15 @@ yb_batched_clauses(PlannerInfo *root, RelOptInfo *rel, List *clauses,
 		if (batched[i])
 			relids[i] = bms_intersect(batched[i]->right_relids,
 									  batchedrelids);
+		shares_batch[i] = (batched[i] != NULL &&
+						   list_member_ptr(not_implied, lfirst(lc)));
 		set[i] = i;
 	}
 
 	/* Label the clauses one batch feeds with one set number. */
 	for (int i = 0; i < nclauses; i++)
 	{
-		for (int j = i + 1; batched[i] && j < nclauses; j++)
+		for (int j = i + 1; shares_batch[i] && j < nclauses; j++)
 		{
 			bool		together = bms_overlap(relids[i], relids[j]);
 			ListCell   *lc2;
@@ -12336,7 +12355,7 @@ yb_batched_clauses(PlannerInfo *root, RelOptInfo *rel, List *clauses,
 					together = true;
 			}
 
-			if (batched[j] && together && set[j] != set[i])
+			if (shares_batch[j] && together && set[j] != set[i])
 			{
 				int			from = set[j];
 
@@ -12365,7 +12384,7 @@ yb_batched_clauses(PlannerInfo *root, RelOptInfo *rel, List *clauses,
 		{
 			double		batch_size;
 
-			if (!batched[i] || set[i] != s)
+			if (!shares_batch[i] || set[i] != s)
 				continue;
 
 			last = i;
@@ -12384,7 +12403,7 @@ yb_batched_clauses(PlannerInfo *root, RelOptInfo *rel, List *clauses,
 
 		for (int i = 0; i < last; i++)
 		{
-			if (!batched[i] || set[i] != s)
+			if (!shares_batch[i] || set[i] != s)
 				continue;
 
 			share[i] = remaining;
@@ -12404,7 +12423,7 @@ yb_batched_clauses(PlannerInfo *root, RelOptInfo *rel, List *clauses,
 			{
 				double		room;
 
-				if (!batched[i] || set[i] != s)
+				if (!shares_batch[i] || set[i] != s)
 					continue;
 
 				/* The factor that takes this clause's selectivity to one. */
@@ -12422,6 +12441,9 @@ yb_batched_clauses(PlannerInfo *root, RelOptInfo *rel, List *clauses,
 	{
 		int			i = foreach_current_index(lc);
 		RestrictInfo *rinfo = lfirst(lc);
+
+		if (batched[i] && !shares_batch[i])
+			share[i] = 1.0;
 
 		if (share[i] > 0)
 		{
@@ -12445,6 +12467,9 @@ yb_batched_clauses(PlannerInfo *root, RelOptInfo *rel, List *clauses,
 	pfree(sel);
 	pfree(share);
 	pfree(rows_scale);
+	pfree(shares_batch);
+	if (not_implied != clauses)
+		list_free(not_implied);
 
 	return result;
 }

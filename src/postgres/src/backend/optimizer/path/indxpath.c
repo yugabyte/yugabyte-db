@@ -5673,13 +5673,6 @@ yb_derive_equal_cond(PlannerInfo *root, RelOptInfo *rel,
 		if (fd == NULL)
 			continue;
 
-		/*
-		 * Skip a key whose EC has a constant.  The query already holds an
-		 * equality between the key and that constant.
-		 */
-		if (fd->dependent_ec != NULL && fd->dependent_ec->ec_has_const)
-			continue;
-
 		/* The record is shared.  A derived clause keeps parts of its inputs. */
 		inferrable_expr = (Expr *) copyObject(fd->dependent);
 		generation_expr = (Expr *) copyObject(fd->function);
