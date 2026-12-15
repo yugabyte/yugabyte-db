@@ -433,6 +433,63 @@ TEST_F(PgTransactionReplayTest, PipelinedSavepointNotLost) {
   ASSERT_EQ(ASSERT_RESULT(Attempts(setup_conn)), 1);
 }
 
+// The failed statement's Parse reply reaches the client before its Execute fails: a flush
+// request after the Parse sends it. Data sent after BEGIN does not count as sent until the next
+// statement starts, so the retry runs. The replay must not send ParseComplete a second time.
+TEST_F(PgTransactionReplayTest, FlushedParseReplyNotRepeated) {
+  auto setup_conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  const auto conn_str = Format(
+      "host=$0 port=$1 user=$2 dbname=yugabyte", pg_host_port().host(), pg_host_port().port(),
+      PGConnSettings::kDefaultUser);
+  PGConnPtr conn(PQconnectdb(conn_str.c_str()));
+  ASSERT_EQ(PQstatus(conn.get()), CONNECTION_OK) << PQerrorMessage(conn.get());
+  for (const auto* query : {"SET yb_max_query_layer_retries = 1",
+                            "SET default_transaction_isolation = 'repeatable read'", "BEGIN"}) {
+    PGResultPtr res(PQexec(conn.get(), query));
+    ASSERT_EQ(PQresultStatus(res.get()), PGRES_COMMAND_OK) << PQresultErrorMessage(res.get());
+  }
+
+  ASSERT_EQ(PQenterPipelineMode(conn.get()), 1) << PQerrorMessage(conn.get());
+  ASSERT_EQ(PQsendPrepare(conn.get(), "", "SELECT fail_first_call()", 0, nullptr), 1)
+      << PQerrorMessage(conn.get());
+  ASSERT_EQ(PQsendFlushRequest(conn.get()), 1) << PQerrorMessage(conn.get());
+  ASSERT_EQ(PQflush(conn.get()), 0) << PQerrorMessage(conn.get());
+  // ParseComplete arrived: the server flushed it before it saw the Execute.
+  {
+    PGResultPtr res(PQgetResult(conn.get()));
+    ASSERT_EQ(PQresultStatus(res.get()), PGRES_COMMAND_OK) << PQresultErrorMessage(res.get());
+    ASSERT_EQ(PQgetResult(conn.get()), nullptr);
+  }
+
+  ASSERT_EQ(PQsendQueryPrepared(conn.get(), "", 0, nullptr, nullptr, nullptr, 0), 1)
+      << PQerrorMessage(conn.get());
+  ASSERT_EQ(PQpipelineSync(conn.get()), 1) << PQerrorMessage(conn.get());
+  std::vector<std::string> results;
+  for (;;) {
+    PGResultPtr res(PQgetResult(conn.get()));
+    if (!res) {
+      ASSERT_NE(PQstatus(conn.get()), CONNECTION_BAD) << PQerrorMessage(conn.get());
+      continue;
+    }
+    const auto status = PQresultStatus(res.get());
+    if (status == PGRES_PIPELINE_SYNC) {
+      break;
+    }
+    results.push_back(
+        status == PGRES_TUPLES_OK ? std::string(PQgetvalue(res.get(), 0, 0))
+                                  : Format("$0: $1", PQresStatus(status),
+                                           PQresultErrorMessage(res.get())));
+  }
+  ASSERT_EQ(PQexitPipelineMode(conn.get()), 1) << PQerrorMessage(conn.get());
+  {
+    PGResultPtr res(PQexec(conn.get(), "COMMIT"));
+    ASSERT_EQ(PQresultStatus(res.get()), PGRES_COMMAND_OK) << PQresultErrorMessage(res.get());
+  }
+
+  ASSERT_EQ(results, std::vector<std::string>{"1"});
+  ASSERT_EQ(ASSERT_RESULT(Attempts(setup_conn)), 2);
+}
+
 // A fast-path function call (libpq's PQfn) is a statement other than BEGIN, so a later failure
 // is refused, as after any other statement. A replay would run the call again and send its reply
 // to the client again. The sequence fp_calls counts how many times the call runs.
