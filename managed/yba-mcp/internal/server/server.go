@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"regexp"
 	"sort"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/yugabyte/yugabyte-db/managed/yba-mcp/internal/calllog"
 	"github.com/yugabyte/yugabyte-db/managed/yba-mcp/internal/classes"
 	"github.com/yugabyte/yugabyte-db/managed/yba-mcp/internal/manifest"
 	"github.com/yugabyte/yugabyte-db/managed/yba-mcp/internal/runner"
@@ -39,8 +41,17 @@ type Server struct {
 	helpHome string
 	budget   int
 
-	mu    sync.Mutex
-	cache map[string]cached
+	// CallLog gets one line per tool call; nil turns the log off.
+	CallLog *calllog.Logger
+	// RateLimit is the max CLI runs per target per minute; 0 turns the limit off.
+	RateLimit int
+	// Now is the clock for the call log and the rate limit; nil means time.Now.
+	Now func() time.Time
+
+	mu      sync.Mutex
+	cache   map[string]cached
+	limiter rateLimiter
+	logWarn sync.Once
 }
 
 // cached is the full output of a recent read, kept so that a call with its output_id does not
@@ -74,6 +85,7 @@ func New(version string, m *manifest.Manifest, cf *classes.File, reg targets.Reg
 // MCP returns the MCP server with all read-only tools registered.
 func (s *Server) MCP() *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "yba-mcp", Version: s.Version}, nil)
+	srv.AddReceivingMiddleware(s.logCalls)
 	ro := &mcp.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: boolPtr(false),
 		OpenWorldHint: boolPtr(true)}
 	local := &mcp.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: boolPtr(false),
@@ -239,7 +251,7 @@ func (s *Server) getHelp(ctx context.Context, _ *mcp.CallToolRequest,
 	if err != nil {
 		return errResult("%v", err), nil, nil
 	}
-	res, err := s.run.Run(ctx, s.helpHome, append(append([]string{}, c.Path...), "--help"))
+	res, err := s.runCLI(ctx, s.helpHome, append(append([]string{}, c.Path...), "--help"))
 	if err != nil {
 		return errResult("help failed: %v", err), nil, nil
 	}
@@ -424,6 +436,7 @@ func (s *Server) runRead(ctx context.Context, _ *mcp.CallToolRequest,
 	if err != nil {
 		return errResult("%v", err), nil, nil
 	}
+	noteArgs(ctx, args)
 	if s.classes.PromptsPerPage(key) {
 		// Skips the "List more entries" prompt; the CLI then fetches every page.
 		args = append(args, "--force")
@@ -576,7 +589,14 @@ func (s *Server) exec(ctx context.Context, tg targets.Target,
 // as a warning.
 func (s *Server) execWarn(ctx context.Context, tg targets.Target,
 	args []string) (string, string, *mcp.CallToolResult) {
-	res, err := s.run.Run(ctx, "", args)
+	if s.RateLimit > 0 {
+		if wait, ok := s.limiter.allow(tg.Name, s.RateLimit, s.now()); !ok {
+			return "", "", errResult("rate limit: target %s had %d calls in the last minute. "+
+				"Try again in %ds. To follow a task, wait between calls.", tg.Name,
+				s.RateLimit, int(math.Ceil(wait.Seconds())))
+		}
+	}
+	res, err := s.runCLI(ctx, "", args)
 	if err != nil {
 		hint := ""
 		switch {

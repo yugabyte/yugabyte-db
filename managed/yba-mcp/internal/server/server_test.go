@@ -11,11 +11,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/yugabyte/yugabyte-db/managed/yba-mcp/internal/calllog"
 	"github.com/yugabyte/yugabyte-db/managed/yba-mcp/internal/classes"
 	"github.com/yugabyte/yugabyte-db/managed/yba-mcp/internal/manifest"
 	"github.com/yugabyte/yugabyte-db/managed/yba-mcp/internal/runner"
@@ -52,6 +54,13 @@ func testManifest() *manifest.Manifest {
 // session starts the server with a fake CLI script and returns a connected client.
 func session(t *testing.T, script string) *mcp.ClientSession {
 	t.Helper()
+	return sessionWith(t, script, nil)
+}
+
+// sessionWith is session, with setup to change the server and its MCP server before connect.
+func sessionWith(t *testing.T, script string,
+	setup func(*Server, *mcp.Server)) *mcp.ClientSession {
+	t.Helper()
 	dir := t.TempDir()
 	cli := filepath.Join(dir, "yba")
 	if err := os.WriteFile(cli, []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
@@ -71,9 +80,13 @@ func session(t *testing.T, script string) *mcp.ClientSession {
 	}
 	r := runner.New(cli, false, 5*time.Second, 1<<20, 2)
 	s := New("test", testManifest(), cf, reg, r, t.TempDir(), 2000)
+	srv := s.MCP()
+	if setup != nil {
+		setup(s, srv)
+	}
 	ct, st := mcp.NewInMemoryTransports()
 	ctx := context.Background()
-	if _, err := s.MCP().Connect(ctx, st, nil); err != nil {
+	if _, err := srv.Connect(ctx, st, nil); err != nil {
 		t.Fatal(err)
 	}
 	c := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, nil)
@@ -600,5 +613,230 @@ func TestStoreAgainKeepsOthers(t *testing.T) {
 		if _, ok := s.cache[fmt.Sprint(i)]; !ok || s.cache[last].out != "new" {
 			t.Errorf("key %d: cache %v", i, s.cache)
 		}
+	}
+}
+
+// fakeClock is a clock that the test moves.
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *fakeClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) add(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
+
+func readLog(t *testing.T, path string) []calllog.Entry {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []calllog.Entry
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		var e calllog.Entry
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			t.Fatalf("bad log line %q: %v", line, err)
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+func TestCallLogNeverHoldsSecrets(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "calls.log")
+	cs := sessionWith(t, `echo '[]'`, func(s *Server, _ *mcp.Server) {
+		s.CallLog = calllog.New(path)
+	})
+	call(t, cs, "yba_run_read", map[string]any{"command": []any{"universe", "create"},
+		"flags": map[string]any{"name": "u1", "ysql-password": "SEKRET1"}})
+	call(t, cs, "yba_run_read", map[string]any{"command": []any{"universe", "list"},
+		"flags": map[string]any{"--secret-access-key": "SEKRET2", "db-api-key": "SEKRET3",
+			"Access-Key-Id": "SEKRET4", "access_key_id": "SEKRET5",
+			"ssh_keypair_file_contents": "SEKRET6"}})
+	call(t, cs, "yba_run_read", map[string]any{"command": []any{"storage-config", "s3",
+		"create", "--secret-access-key=SEKRET7"}})
+	call(t, cs, "yba_run_read", map[string]any{"command": []any{"universe", "list"},
+		"flags": map[string]any{"name": "u1"}})
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "SEKRET") {
+		t.Fatalf("the call log holds a secret:\n%s", b)
+	}
+	es := readLog(t, path)
+	if len(es) != 4 {
+		t.Fatalf("want 4 lines, got %d", len(es))
+	}
+	if es[0].Flags["ysql-password"] != notLogged || es[0].Flags["name"] != notLogged ||
+		!es[0].Error || es[0].ExitCode != nil || es[0].Status != calllog.StatusNotRun {
+		t.Errorf("rejected call: %+v", es[0])
+	}
+	if len(es[1].Flags) != 5 || es[1].Flags["Access-Key-Id"] != notLogged {
+		t.Errorf("rejected call logs other than flag names: %+v", es[1])
+	}
+	if got := strings.Join(es[2].Command, " "); got != "storage-config s3 create "+notLogged {
+		t.Errorf("rejected call logs a command word that is not a name: %q", got)
+	}
+	last := es[3]
+	if last.Client != "test" || last.Tool != "yba_run_read" || last.Error ||
+		last.ExitCode == nil || *last.ExitCode != 0 || last.Status != calllog.StatusRan ||
+		strings.Join(last.Command, " ") != "universe list" || last.Flags["name"] != "u1" ||
+		len(last.Flags) != 1 {
+		t.Errorf("good call: %+v", last)
+	}
+}
+
+func TestCallLogExitCodeAndTask(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "calls.log")
+	cs := sessionWith(t, `echo boom >&2; exit 3`, func(s *Server, _ *mcp.Server) {
+		s.CallLog = calllog.New(path)
+	})
+	call(t, cs, "yba_get_task", map[string]any{"target": "local",
+		"task_uuid": "0e5c3b4e-1111-2222-3333-444455556666"})
+	e := readLog(t, path)[0]
+	if e.Target != "local" || !e.Error || e.ExitCode == nil || *e.ExitCode != 3 ||
+		strings.Join(e.Command, " ") != "task describe" ||
+		e.Flags["uuid"] != "0e5c3b4e-1111-2222-3333-444455556666" {
+		t.Errorf("task call: %+v", e)
+	}
+}
+
+// A CLI that started and was killed by the timeout logs as killed, with no exit code.
+func TestCallLogKilledRun(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "calls.log")
+	cs := sessionWith(t, `exec sleep 5`, func(s *Server, _ *mcp.Server) {
+		s.CallLog = calllog.New(path)
+		s.run.Timeout = 200 * time.Millisecond
+	})
+	call(t, cs, "yba_run_read", map[string]any{"command": []any{"universe", "list"}})
+	e := readLog(t, path)[0]
+	if e.Status != calllog.StatusKilled || e.ExitCode != nil || !e.Error ||
+		strings.Join(e.Command, " ") != "universe list" {
+		t.Errorf("killed call: %+v", e)
+	}
+}
+
+// Secret names match in any case and with '_' for '-'.
+func TestRedactNormalizesNames(t *testing.T) {
+	got := redact(map[string]any{"Access-Key-Id": "s1", "access_key_id": "s2",
+		"--SSH_KEYPAIR_FILE_CONTENTS": "s3", "Client_Secret": "s4", "name": "u1"})
+	for n, v := range got {
+		if (n == "name") != (v != redacted) {
+			t.Errorf("%s = %v", n, v)
+		}
+	}
+}
+
+// A call that passed BuildArgs logs its values, even when the rate limit stops the CLI.
+func TestCallLogKeepsBuiltFlags(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "calls.log")
+	cs := sessionWith(t, `echo '[]'`, func(s *Server, _ *mcp.Server) {
+		s.CallLog, s.RateLimit = calllog.New(path), 1
+	})
+	for i := 0; i < 2; i++ {
+		call(t, cs, "yba_run_read", map[string]any{"command": []any{"universe", "list"},
+			"flags": map[string]any{"name": "u1"}})
+	}
+	e := readLog(t, path)[1]
+	if e.Status != calllog.StatusNotRun || !e.Error || e.Flags["name"] != "u1" {
+		t.Errorf("rate-limited call: %+v", e)
+	}
+}
+
+func TestArgvFlagsDropsServerFlags(t *testing.T) {
+	path, flags := argvFlags([]string{"backup", "list", "--universe-name=u", "--force",
+		"--help", "--wait=false", "--config", "/c.yaml", "-o", "json", "--output=json"})
+	if strings.Join(path, " ") != "backup list" || len(flags) != 1 ||
+		flags["universe-name"] != "u" {
+		t.Errorf("argvFlags = %v %v", path, flags)
+	}
+}
+
+// A tool added later is logged by the middleware with no code of its own.
+func TestCallLogCoversNewTools(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "calls.log")
+	cs := sessionWith(t, `echo '{}'`, func(s *Server, srv *mcp.Server) {
+		s.CallLog = calllog.New(path)
+		mcp.AddTool(srv, &mcp.Tool{Name: "yba_new_tool"}, s.runRead)
+	})
+	call(t, cs, "yba_new_tool", map[string]any{"command": []any{"universe", "list"}})
+	e := readLog(t, path)[0]
+	if e.Tool != "yba_new_tool" || e.ExitCode == nil || *e.ExitCode != 0 {
+		t.Errorf("new tool: %+v", e)
+	}
+}
+
+func TestCallLogFailureDoesNotFailTheCall(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "file"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cs := sessionWith(t, `echo '[1]'`, func(s *Server, _ *mcp.Server) {
+		// The parent is a file, so every write fails.
+		s.CallLog = calllog.New(filepath.Join(dir, "file", "calls.log"))
+	})
+	for i := 0; i < 2; i++ {
+		out, isErr := call(t, cs, "yba_run_read",
+			map[string]any{"command": []any{"universe", "list"}})
+		if isErr || !strings.Contains(out, "1") {
+			t.Fatalf("call %d: %q %t", i, out, isErr)
+		}
+	}
+}
+
+func TestRateLimitPerTarget(t *testing.T) {
+	clk := &fakeClock{t: time.Unix(1000, 0)}
+	cs := sessionWith(t, `echo '[]'`, func(s *Server, _ *mcp.Server) {
+		s.RateLimit, s.Now = 60, clk.now
+	})
+	read := func() (string, bool) {
+		return call(t, cs, "yba_run_read", map[string]any{"command": []any{"universe", "list"}})
+	}
+	for i := 0; i < 60; i++ {
+		if out, isErr := read(); isErr {
+			t.Fatalf("call %d: %s", i+1, out)
+		}
+		clk.add(500 * time.Millisecond)
+	}
+	out, isErr := read()
+	if !isErr || !strings.Contains(out, "rate limit") || !strings.Contains(out, "in 30s") {
+		t.Fatalf("call 61: %q %t", out, isErr)
+	}
+	// Local tools do not count.
+	if _, isErr := call(t, cs, "yba_list_targets", nil); isErr {
+		t.Error("yba_list_targets hit the rate limit")
+	}
+	clk.add(30 * time.Second)
+	if out, isErr := read(); isErr {
+		t.Errorf("after the window: %s", out)
+	}
+}
+
+func TestRateLimiterIsPerTarget(t *testing.T) {
+	var r rateLimiter
+	now := time.Unix(0, 0)
+	for i := 0; i < 2; i++ {
+		if _, ok := r.allow("a", 2, now); !ok {
+			t.Fatal("a rejected early")
+		}
+	}
+	if _, ok := r.allow("a", 2, now); ok {
+		t.Error("a over the limit passed")
+	}
+	if _, ok := r.allow("b", 2, now); !ok {
+		t.Error("b rejected for calls to a")
+	}
+	if _, ok := r.allow("a", 2, now.Add(time.Minute)); !ok {
+		t.Error("a rejected after a minute")
 	}
 }
