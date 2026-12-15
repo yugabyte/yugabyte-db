@@ -2717,17 +2717,10 @@ static od_frontend_status_t od_frontend_remote(od_client_t *client)
 			continue;
 		} else if (status == OD_WAIT_SYNC) {
 			/*
-			 * YB: Park the client read by removing its FD from epoll
-			 * so co-routine doesn't get woken up for any bytes the client
-			 * pipelines after the Sync.
+			 * YB: The relay is paused (yb_paused): bytes after the Sync
+			 * are buffered but not processed. od_relay_step() stops the
+			 * client read once the readahead is full.
 			 */
-			int rc = od_io_read_stop(client->relay.src);
-			if (rc != 0) {
-				od_error(&instance->logger, "wait sync", client, server,
-					"failed to stop client read: %s",
-					od_io_error(client->relay.src));
-				return OD_ECLIENT_READ;
-			}
 			status = OD_OK;
 		} else if (status != OD_OK) {
 			break;
