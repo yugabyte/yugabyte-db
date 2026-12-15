@@ -13335,7 +13335,6 @@ components:
       type: object
       required:
       - cluster_type
-      - num_nodes
       properties:
         uuid:
           description: System generated cluster uuid used to lookup corresponding
@@ -13353,7 +13352,11 @@ components:
           - ASYNC
           - ADDON
         num_nodes:
-          description: The number of nodes (tservers) to provision in this cluster
+          description: 'The number of nodes (tservers) to provision in this cluster.
+            Required unless partitions are used (partitions_spec is set, or this is
+            a read replica of a primary with partitions). With partitions this is
+            read-only: the value sent is ignored and the node count is the sum of
+            num_nodes_in_az over all partition placements.'
           type: integer
           format: int32
           example: 3
@@ -14180,7 +14183,9 @@ components:
           format: uuid
           example: 19ebde21-d537-47dc-8fab-3edc243c6f68
         num_nodes:
-          description: Set the number of nodes (tservers) to provision in this cluster
+          description: 'Set the number of nodes (tservers) to provision in this cluster.
+            Read-only when the cluster has partitions: the value sent is ignored and
+            the node count is the sum of num_nodes_in_az over all partition placements.'
           type: integer
           format: int32
           example: 3
@@ -14336,7 +14341,6 @@ components:
       type: object
       required:
       - cluster_type
-      - num_nodes
       - node_spec
       - provider_spec
       properties:
@@ -14348,7 +14352,11 @@ components:
           - READ_REPLICA
           - ADDON
         num_nodes:
-          description: Set the number of nodes (tservers) to provision in this cluster
+          description: 'Set the number of nodes (tservers) to provision in this cluster.
+            Required unless partitions are used (partitions_spec is set or the primary
+            cluster has partitions). With partitions this is read-only: the value
+            sent is ignored and the node count is the sum of num_nodes_in_az over
+            all partition placements.'
           type: integer
           format: int32
           example: 3
