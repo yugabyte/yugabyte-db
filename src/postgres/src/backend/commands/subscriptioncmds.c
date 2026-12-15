@@ -910,6 +910,9 @@ CreateSubscription(ParseState *pstate, CreateSubscriptionStmt *stmt,
 	CatalogTupleInsert(rel, tup);
 	heap_freetuple(tup);
 
+	elog(DEBUG2, "YB_PG_SUB: [1/6 CREATE] inserted subscription oid=%u name=\"%s\" into pg_subscription",
+		 subid, stmt->subname);
+
 	recordDependencyOnOwner(SubscriptionRelationId, subid, owner);
 
 	ObjectAddressSet(myself, SubscriptionRelationId, subid);
@@ -1002,6 +1005,8 @@ CreateSubscription(ParseState *pstate, CreateSubscriptionStmt *stmt,
 				has_tables |= (relkind != RELKIND_SEQUENCE);
 				AddSubscriptionRelState(subid, relid, relation_state,
 										InvalidXLogRecPtr, true);
+				elog(DEBUG2, "YB_PG_SUB: [1/6 CREATE] added rel oid=%u to pg_subscription_rel with state='%c'",
+					 relid, relation_state);
 			}
 
 			/*
