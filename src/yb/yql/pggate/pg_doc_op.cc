@@ -1644,6 +1644,13 @@ Result<bool> PgDocReadOp::PopulateParallelSelectOps() {
   SCHECK(read_op_->read_request().partition_column_values().empty(),
          IllegalState,
          "Request with non empty partition_column_values can't be parallelized");
+  // A PG parallel worker runs this again for each parallel range, after ResetPgsqlOps. Clones
+  // on the template's arena would stay until the statement ends, one set per range, so put them
+  // on pgsql_op_arena_, which ResetPgsqlOps resets.
+  if (!pgsql_op_arena_) {
+    DCHECK(pgsql_ops_.empty());
+    pgsql_op_arena_ = SharedThreadSafeArena();
+  }
   // Create batch operators, one per partition, to execute in parallel.
   // TODO(tsplit): what if table partition is changed during PgDocReadOp lifecycle before or after
   // the following line?
