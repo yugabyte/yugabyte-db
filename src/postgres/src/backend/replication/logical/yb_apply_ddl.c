@@ -811,16 +811,6 @@ YbExecuteReplicatedDdl(YbReplicatedDdl *ddl, Oid subid)
 
 	if (!manual && YbReplicatedDdlChangesSchema(ddl))
 	{
-		/*
-		 * Without transactional DDL the statement would commit on its own,
-		 * and a restart could run it twice or lose the rows around it.
-		 */
-		if (!YBIsDdlTransactionBlockEnabled())
-			ereport(ERROR,
-					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-					 errmsg("cannot replay replicated DDL without transactional DDL"),
-					 errhint("Set ysql_yb_ddl_transaction_block_enabled, or turn off yb_subscription_replicate_ddl.")));
-
 		yb_replaying_ddl = true;
 		yb_run_replicated_ddl(root, ctx.query, subid);
 		yb_replaying_ddl = false;

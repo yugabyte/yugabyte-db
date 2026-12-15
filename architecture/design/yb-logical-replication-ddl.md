@@ -140,8 +140,8 @@ the DDL's DocDB transaction, so:
 
 Enabled by a GUC, `yb_subscription_replicate_ddl` (off by default, superuser only), set for the
 database or in the configuration file so that the workers and the session that creates the
-subscription agree. It requires `ysql_yb_ddl_transaction_block_enabled` (the release default);
-without it a queue row is an apply error.
+subscription agree. Like the rest of the subscriber, it assumes transactional DDL
+(`ysql_yb_ddl_transaction_block_enabled`, the release default).
 
 The leader apply worker recognizes `yb_xcluster_ddl_replication.ddl_queue` by the remote
 relation's name. On an insert into it, after inserting the row into the local `ddl_queue`:

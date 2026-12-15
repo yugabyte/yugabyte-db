@@ -30,11 +30,6 @@ if ($node_subscriber->safe_psql('postgres',
 {
 	plan skip_all => 'subscriber was not built with yb_subscription_replicate_ddl';
 }
-if ($node_subscriber->safe_psql('postgres',
-		"SELECT current_setting('yb_ddl_transaction_block_enabled', true)") ne 'on')
-{
-	plan skip_all => 'subscriber runs without transactional DDL';
-}
 
 my $pub_is_yb = $node_publisher->can('is_yb') && $node_publisher->is_yb;
 my $sub       = 'tap_sub_ddl';
