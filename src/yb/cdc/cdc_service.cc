@@ -5503,6 +5503,7 @@ Status CDCServiceImpl::PersistActivePidInSlotEntry(
 Status CDCServiceImpl::ResetActivePidInSlotEntry(const CDCSDKVirtualWAL& virtual_wal) {
   cdc::CDCStateTableEntry entry(kCDCSDKSlotEntryTabletId, virtual_wal.GetStreamId());
   entry.active_pid = 0;
+  entry.vwal_instance_id = "";
   return cdc_state_table_->UpdateEntriesIfDataEntriesEqual(
       {entry}, {{kCDCSDKVWALInstanceId, virtual_wal.GetInstanceId()}});
 }

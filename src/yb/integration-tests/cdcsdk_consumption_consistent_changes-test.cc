@@ -150,6 +150,10 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestDestroyVirtualWALKeepsActiveP
 
   ASSERT_OK(DestroyVirtualWAL(kVWALSessionId2));
   ASSERT_EQ(ASSERT_RESULT(active_pid()), 0);
+  auto slot_entry = ASSERT_RESULT(cdc_state_table.TryFetchEntry(
+      {kCDCSDKSlotEntryTabletId, stream_id}, CDCStateTableEntrySelector().IncludeData()));
+  ASSERT_TRUE(slot_entry);
+  ASSERT_EQ(slot_entry->vwal_instance_id, "");
 }
 
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestFailedInitVirtualWALResetsActivePid) {

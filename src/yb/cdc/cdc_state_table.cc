@@ -287,12 +287,12 @@ void SerializeEntry(
 // Adds data[key] = value as an operand of and_condition.
 template <class ConditionPB>
 void AddDataEntryCondition(
-    int32_t data_column_id, const CDCStateTable::DataEntryCondition& data_entry_condition,
-    ConditionPB* and_condition) {
+    const client::TableHandle* cdc_table,
+    const CDCStateTable::DataEntryCondition& data_entry_condition, ConditionPB* and_condition) {
   auto* condition = and_condition->add_operands()->mutable_condition();
   condition->set_op(QL_OP_EQUAL);
   auto* data_entry = condition->add_operands()->mutable_subscripted_col();
-  data_entry->set_column_id(data_column_id);
+  data_entry->set_column_id(cdc_table->ColumnId(kCdcData));
   SetStringValue(*data_entry->add_subscript_args()->mutable_value(), data_entry_condition.key);
   SetStringValue(*condition->add_operands()->mutable_value(), data_entry_condition.value);
 }
@@ -627,17 +627,16 @@ Status CDCStateTable::WriteEntriesAsync(
     SerializeEntry(entry, cdc_table.get(), req, replace_full_map);
 
     if (!data_entry_conditions.empty()) {
-      const auto data_column_id = cdc_table->ColumnId(kCdcData);
       auto* condition = req->mutable_if_expr()->mutable_condition();
       condition->set_op(QL_OP_AND);
       if (condition_op != QL_OP_NOOP) {
         condition->add_operands()->mutable_condition()->set_op(condition_op);
       }
       for (const auto& data_entry_condition : data_entry_conditions) {
-        AddDataEntryCondition(data_column_id, data_entry_condition, condition);
+        AddDataEntryCondition(cdc_table.get(), data_entry_condition, condition);
       }
       // The condition is evaluated on the columns that the write reads.
-      req->mutable_column_refs()->add_ids(data_column_id);
+      req->mutable_column_refs()->add_ids(cdc_table->ColumnId(kCdcData));
     } else if (condition_op != QL_OP_NOOP) {
       auto* condition = req->mutable_if_expr()->mutable_condition();
       condition->set_op(condition_op);
@@ -731,7 +730,7 @@ Status CDCStateTable::UpdateEntriesIfDataEntriesEqual(
   VLOG_WITH_FUNC(1) << AsString(entries) << ", data_entry_conditions: "
                     << AsString(data_entry_conditions);
   return WriteEntries(
-      entries, QLWriteRequestPB::QL_STMT_UPDATE, QL_OP_NOOP, /*replace_full_map=*/false,
+      entries, QLWriteRequestPB::QL_STMT_UPDATE, QL_OP_EXISTS, /*replace_full_map=*/false,
       /*keys_to_delete=*/{}, data_entry_conditions);
 }
 
