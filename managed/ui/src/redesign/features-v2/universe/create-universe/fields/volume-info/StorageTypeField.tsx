@@ -31,7 +31,8 @@ import {
   DEVICE_INFO_FIELD,
   INSTANCE_TYPE_FIELD,
   MASTER_DEVICE_INFO_FIELD,
-  MASTER_INSTANCE_TYPE_FIELD
+  MASTER_INSTANCE_TYPE_FIELD,
+  MASTER_TSERVER_SAME_FIELD
 } from '@app/redesign/features-v2/universe/create-universe/fields/FieldNames';
 import { parsePositiveIntegerInput } from '@app/redesign/features-v2/universe/create-universe/helpers/instanceNumericInput';
 
@@ -85,6 +86,7 @@ export const StorageTypeField: FC<StorageTypeFieldProps> = ({
   const masterFieldValue = watch(MASTER_DEVICE_INFO_FIELD);
   const instanceType = watch(INSTANCE_TYPE_FIELD);
   const masterInstanceType = watch(MASTER_INSTANCE_TYPE_FIELD);
+  const sameAsTserver = watch(MASTER_TSERVER_SAME_FIELD);
   const cpuArch = watch(CPU_ARCHITECTURE_FIELD);
   const { disableStorageType } = useVolumeControls();
   const deviceFieldErrors = errors.deviceInfo as
@@ -409,14 +411,12 @@ export const StorageTypeField: FC<StorageTypeFieldProps> = ({
       });
 
     const messages: string[] = [];
-    if (
-      tserverExceeded &&
-      masterExceeded &&
-      tserverExceeded.requested === masterExceeded.requested &&
-      Math.floor(tserverExceeded.baseline) === Math.floor(masterExceeded.baseline)
-    ) {
-      messages.push(formatMessage(tserverExceeded));
-    } else {
+    // With master kept the same as TServer, both checks are identical: showing one warning.
+    // Otherwise each server shows its own warning.
+    const sharedExceeded = sameAsTserver ? (tserverExceeded ?? masterExceeded) : undefined;
+    if (sharedExceeded) {
+      messages.push(formatMessage(sharedExceeded));
+    } else if (!sameAsTserver) {
       if (tserverExceeded) messages.push(forServer(t('universeForm.tserver'), tserverExceeded));
       if (masterExceeded) messages.push(forServer(t('universeForm.master'), masterExceeded));
     }

@@ -212,6 +212,8 @@ export const getBaselineDiskLimitWarnings = (
   // On AWS the root volume has the same storage type and gets the same provisioned IOPS
   // and throughput as the data volumes (ybops aws/utils.py create_instance), and the
   // instance baseline covers every attached EBS volume, so it counts toward the totals.
+  // GCP and Azure boot disks are created without the provisioned values, so only data volumes
+  // count there.
   const provisionedVolumes = instance.providerCode === CloudType.aws ? numVolumes + 1 : numVolumes;
 
   // Baselines are stored in MB/s. AWS throughput is entered in MiB/s, so convert the

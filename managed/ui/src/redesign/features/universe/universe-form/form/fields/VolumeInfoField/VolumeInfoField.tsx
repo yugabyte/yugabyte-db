@@ -568,12 +568,16 @@ export const VolumeInfoField: FC<VolumeInfoFieldProps> = ({
                       {renderDiskIops()}
                       {renderBaselineLimitWarning(
                         limitWarnings.iops,
-                        'universeForm.instanceConfig.baselineIopsExceeded'
+                        provider?.code === CloudType.aws
+                          ? 'universeForm.instanceConfig.baselineIopsExceededAws'
+                          : 'universeForm.instanceConfig.baselineIopsExceeded'
                       )}
                       {renderThroughput()}
                       {renderBaselineLimitWarning(
                         limitWarnings.throughput,
-                        'universeForm.instanceConfig.baselineThroughputExceeded'
+                        provider?.code === CloudType.aws
+                          ? 'universeForm.instanceConfig.baselineThroughputExceededAws'
+                          : 'universeForm.instanceConfig.baselineThroughputExceeded'
                       )}
                     </>
                   )}

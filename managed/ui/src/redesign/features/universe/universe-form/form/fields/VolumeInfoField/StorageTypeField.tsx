@@ -341,18 +341,11 @@ export const StorageTypeField: FC<StorageTypeFieldProps> = ({ isViewMode, isEdit
         message: formatMessage(exceeded)
       });
 
+    // The legacy form has no "keep master same as TServer" option, so each server always gets
+    // its own warning.
     const messages: string[] = [];
-    if (
-      tserverExceeded &&
-      masterExceeded &&
-      tserverExceeded.requested === masterExceeded.requested &&
-      Math.floor(tserverExceeded.baseline) === Math.floor(masterExceeded.baseline)
-    ) {
-      messages.push(formatMessage(tserverExceeded));
-    } else {
-      if (tserverExceeded) messages.push(forServer(t('universeForm.tserver'), tserverExceeded));
-      if (masterExceeded) messages.push(forServer(t('universeForm.master'), masterExceeded));
-    }
+    if (tserverExceeded) messages.push(forServer(t('universeForm.tserver'), tserverExceeded));
+    if (masterExceeded) messages.push(forServer(t('universeForm.master'), masterExceeded));
     return messages.map((message) => (
       <Grid container spacing={2} key={message}>
         <Grid item lg={6}>
