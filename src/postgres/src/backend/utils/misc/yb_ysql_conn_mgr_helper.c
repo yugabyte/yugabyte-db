@@ -1421,8 +1421,11 @@ assign_yb_conn_mgr_client_port(int newval, void *extra)
 }
 
 /*
- * Only the connection manager may set the server addr and port, the same as
- * the client's. See check_yb_conn_mgr_client_addr() about parallel workers.
+ * Only the connection manager may set the server addr and port. See
+ * check_yb_conn_mgr_client_addr() about parallel workers. Unlike the client
+ * addr, the server addr is not cleaned with pg_clean_ascii(): it is not
+ * published to pg_stat_activity, and its only reader, inet_server_addr(),
+ * parses it with network_in().
  */
 bool
 check_yb_conn_mgr_server_addr(char **newval, void **extra, GucSource source)
