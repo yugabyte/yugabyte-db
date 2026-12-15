@@ -188,10 +188,7 @@ public class ConfigureNodeExporterTls extends UniverseTaskBase {
         params.deviceInfo = cluster.userIntent.evaluateDeviceInfoForNode(node);
         params.gflags = GFlagsUtil.getGFlagsForNode(node, ServerType.TSERVER, cluster, clusters);
         NodeAgent nodeAgent = nodeAgentClient.getAndUpgradeOrThrow(node.cloudInfo.private_ip);
-        nodeAgentClient.runInstallOtelCollector(
-            nodeAgent,
-            nodeAgentRpcPayload.setupInstallOtelCollectorBits(universe, node, params, nodeAgent),
-            NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER);
+        nodeAgentRpcPayload.runOtelCollectorAndLogPurge(nodeAgent, universe, node, params);
       }
     }
   }

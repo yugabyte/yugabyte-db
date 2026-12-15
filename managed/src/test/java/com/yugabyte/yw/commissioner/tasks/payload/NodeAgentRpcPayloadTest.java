@@ -50,11 +50,14 @@ import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TelemetryProviderService;
 import com.yugabyte.yw.models.helpers.exporters.audit.AuditLogConfig;
 import com.yugabyte.yw.models.helpers.exporters.audit.UniverseLogsExporterConfig;
+import com.yugabyte.yw.models.helpers.exporters.audit.YCQLAuditConfig;
+import com.yugabyte.yw.models.helpers.exporters.audit.YSQLAuditConfig;
 import com.yugabyte.yw.models.helpers.exporters.metrics.MetricsExportConfig;
 import com.yugabyte.yw.models.helpers.exporters.metrics.UniverseMetricsExporterConfig;
 import com.yugabyte.yw.models.helpers.telemetry.DataDogConfig;
 import com.yugabyte.yw.models.helpers.telemetry.ProviderType;
 import com.yugabyte.yw.nodeagent.InstallOtelCollectorInput;
+import com.yugabyte.yw.nodeagent.RefreshLogPurgeInput;
 import java.nio.file.Paths;
 import java.util.Collections;
 import java.util.HashMap;
@@ -64,6 +67,7 @@ import java.util.UUID;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 
 public class NodeAgentRpcPayloadTest extends FakeDBApplication {
   private static final Map<String, String> SECRET_ENV =
@@ -177,7 +181,6 @@ public class NodeAgentRpcPayloadTest extends FakeDBApplication {
             universe, node, params(true, new TelemetryConfig()), nodeAgent);
 
     assertTrue(input.getDisableCollector());
-    assertFalse(input.getRefreshScriptOnly());
     assertEquals("", input.getOtelColPackagePath());
     assertEquals("", input.getOtelColConfigFile());
     assertTrue(input.getOtelColSecretEnvMap().isEmpty());
@@ -235,15 +238,139 @@ public class NodeAgentRpcPayloadTest extends FakeDBApplication {
     }
   }
 
+  // With no collector, the install would upload the package. Only the purge refresh may run.
   @Test
-  public void testCollectorNotInstalledUsesRefreshOnly() {
-    InstallOtelCollectorInput input =
-        payload.setupInstallOtelCollectorBits(
-            universe, node, params(false, new TelemetryConfig()), nodeAgent);
-
-    assertTrue(input.getRefreshScriptOnly());
-    assertFalse(input.getDisableCollector());
+  public void testCollectorNotInstalledRejectsInstall() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            payload.setupInstallOtelCollectorBits(
+                universe, node, params(false, new TelemetryConfig()), nodeAgent));
     verify(mockNodeAgentClient, never()).uploadFile(any(), any(), any(), any(), anyInt(), any());
+  }
+
+  private TelemetryConfig auditTelemetryConfig() {
+    YSQLAuditConfig ysqlAuditConfig = new YSQLAuditConfig();
+    ysqlAuditConfig.setLogRetentionDays(7);
+    YCQLAuditConfig ycqlAuditConfig = new YCQLAuditConfig();
+    ycqlAuditConfig.setLogLevel(YCQLAuditConfig.YCQLAuditLogLevel.WARNING);
+    ycqlAuditConfig.setLogRetentionDays(3);
+    AuditLogConfig auditLogConfig = new AuditLogConfig();
+    auditLogConfig.setYsqlAuditConfig(ysqlAuditConfig);
+    auditLogConfig.setYcqlAuditConfig(ycqlAuditConfig);
+    TelemetryConfig telemetryConfig = new TelemetryConfig();
+    telemetryConfig.setAuditLogConfig(auditLogConfig);
+    return telemetryConfig;
+  }
+
+  // The refresh carries the audit settings with or without a collector, and from every caller.
+  @Test
+  public void testRefreshLogPurgeCarriesAuditSettings() {
+    when(mockConfigGenerator.generateAuditLineStartEre(any())).thenReturn("^[0-9]{4}");
+    AnsibleConfigureServers.Params ansibleParams = new AnsibleConfigureServers.Params();
+    ansibleParams.nodeName = node.nodeName;
+    ansibleParams.setUniverseUUID(universe.getUniverseUUID());
+    ansibleParams.azUuid = node.azUuid;
+    ansibleParams.otelCollectorEnabled = true;
+    ansibleParams.telemetryConfig = auditTelemetryConfig();
+    for (NodeTaskParams taskParams :
+        List.of(
+            params(false, auditTelemetryConfig()),
+            params(true, auditTelemetryConfig()),
+            ansibleParams)) {
+      RefreshLogPurgeInput input = payload.setupRefreshLogPurgeBits(universe, node, taskParams);
+      assertEquals(
+          Util.getProviderForNode(node, universe.getUniverseDetails().getPrimaryCluster())
+              .getYbHome(),
+          input.getYbHomeDir());
+      assertEquals("WARNING", input.getYcqlAuditLogLevel());
+      assertEquals(7, input.getYsqlAuditLogRetentionDays());
+      assertEquals(3, input.getYcqlAuditLogRetentionDays());
+      assertEquals("^[0-9]{4}", input.getYsqlAuditLineStartRegex());
+    }
+    verify(mockNodeAgentClient, never()).uploadFile(any(), any(), any(), any(), anyInt(), any());
+  }
+
+  // A node agent not on the YBA version refreshes the purge script in the install, from these.
+  @Test
+  public void testInstallCarriesAuditSettingsOnlyForOlderNodeAgent() {
+    InstallOtelCollectorInput older =
+        payload.setupInstallOtelCollectorBits(
+            universe, node, params(true, auditTelemetryConfig()), nodeAgent("2025.2.0.0-b1"));
+    assertFalse(older.getRefreshScriptOnly());
+    assertEquals("WARNING", older.getYcqlAuditLogLevel());
+    assertEquals(7, older.getYsqlAuditLogRetentionDays());
+    assertEquals(3, older.getYcqlAuditLogRetentionDays());
+    // A current agent refreshes through RefreshLogPurge; set fields would refresh twice.
+    InstallOtelCollectorInput current =
+        payload.setupInstallOtelCollectorBits(
+            universe, node, params(true, auditTelemetryConfig()), nodeAgent);
+    assertEquals("", current.getYcqlAuditLogLevel());
+    assertEquals(0, current.getYsqlAuditLogRetentionDays());
+    assertEquals(0, current.getYcqlAuditLogRetentionDays());
+    assertEquals("", current.getYsqlAuditLineStartRegex());
+  }
+
+  // An agent built before refreshScriptOnly reads it as a full install with no package. When an
+  // install ran, the older agent already refreshed, so nothing more is sent.
+  @Test
+  public void testRefreshLogPurgeOnOlderNodeAgentAfterInstallSendsNothing() {
+    AnsibleConfigureServers.Params ansibleParams = new AnsibleConfigureServers.Params();
+    ansibleParams.nodeName = node.nodeName;
+    ansibleParams.setUniverseUUID(universe.getUniverseUUID());
+    ansibleParams.azUuid = node.azUuid;
+    ansibleParams.otelCollectorEnabled = true;
+    for (NodeTaskParams taskParams : List.of(params(true, auditTelemetryConfig()), ansibleParams)) {
+      payload.runRefreshLogPurge(nodeAgent("2025.2.0.0-b1"), universe, node, taskParams);
+    }
+    verify(mockNodeAgentClient, never()).runInstallOtelCollector(any(), any(), any());
+    verify(mockNodeAgentClient, never()).runRefreshLogPurge(any(), any(), any());
+  }
+
+  @Test
+  public void testRefreshLogPurgeOnCurrentNodeAgentUsesRefreshTask() {
+    payload.runRefreshLogPurge(nodeAgent, universe, node, params(false, auditTelemetryConfig()));
+    verify(mockNodeAgentClient).runRefreshLogPurge(eq(nodeAgent), any(), eq("yugabyte"));
+    verify(mockNodeAgentClient, never()).runInstallOtelCollector(any(), any(), any());
+  }
+
+  // A node agent whose upgrade did not happen lacks the RefreshLogPurge task.
+  @Test
+  public void testRefreshLogPurgeOnOlderNodeAgentUsesRefreshOnlyInstall() {
+    NodeAgent olderNodeAgent = nodeAgent("2026.1.0.0-b5");
+    payload.runRefreshLogPurge(
+        olderNodeAgent, universe, node, params(false, auditTelemetryConfig()));
+    ArgumentCaptor<InstallOtelCollectorInput> input =
+        ArgumentCaptor.forClass(InstallOtelCollectorInput.class);
+    verify(mockNodeAgentClient)
+        .runInstallOtelCollector(eq(olderNodeAgent), input.capture(), eq("yugabyte"));
+    verify(mockNodeAgentClient, never()).runRefreshLogPurge(any(), any(), any());
+    assertTrue(input.getValue().getRefreshScriptOnly());
+    assertEquals("WARNING", input.getValue().getYcqlAuditLogLevel());
+    assertEquals(7, input.getValue().getYsqlAuditLogRetentionDays());
+    assertEquals(3, input.getValue().getYcqlAuditLogRetentionDays());
+    assertEquals("", input.getValue().getOtelColPackagePath());
+  }
+
+  // An unknown params type has no telemetry config, so a refresh would turn audit retention off.
+  @Test
+  public void testUnknownParamsTypeRejectsRefresh() {
+    NodeTaskParams params = new NodeTaskParams();
+    params.nodeName = node.nodeName;
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> payload.runOtelCollectorAndLogPurge(nodeAgent, universe, node, params));
+    verify(mockNodeAgentClient, never()).runRefreshLogPurge(any(), any(), any());
+    verify(mockNodeAgentClient, never()).runInstallOtelCollector(any(), any(), any());
+  }
+
+  @Test
+  public void testRefreshLogPurgeWithoutAuditConfigTurnsAuditOff() {
+    RefreshLogPurgeInput input =
+        payload.setupRefreshLogPurgeBits(universe, node, params(false, null));
+    assertEquals("NONE", input.getYcqlAuditLogLevel());
+    assertEquals(0, input.getYsqlAuditLogRetentionDays());
+    assertEquals(0, input.getYcqlAuditLogRetentionDays());
   }
 
   @Test
@@ -253,7 +380,6 @@ public class NodeAgentRpcPayloadTest extends FakeDBApplication {
             universe, node, params(true, metricsExportTelemetryConfig()), nodeAgent);
 
     assertFalse(input.getDisableCollector());
-    assertFalse(input.getRefreshScriptOnly());
     assertFalse(input.getOtelColPackagePath().isEmpty());
     assertTrue(input.getOtelColConfigFile().endsWith("otel-collector-config.yml"));
     assertTrue(input.getOtelColSecretEnvMap().containsValue("apiKey"));

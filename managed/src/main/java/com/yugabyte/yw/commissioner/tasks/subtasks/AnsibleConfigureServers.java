@@ -313,11 +313,8 @@ public class AnsibleConfigureServers extends NodeTaskBase {
             nodeAgent, universe, nodeDetails, ServerType.CONTROLLER.toString(), taskParams());
       }
       if (taskParams().otelCollectorEnabled) {
-        nodeAgentClient.runInstallOtelCollector(
-            nodeAgent,
-            nodeAgentRpcPayload.setupInstallOtelCollectorBits(
-                universe, nodeDetails, taskParams(), nodeAgent),
-            NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER);
+        nodeAgentRpcPayload.runOtelCollectorAndLogPurge(
+            nodeAgent, universe, nodeDetails, taskParams());
       }
       if (taskParams().cgroupSize > 0) {
         nodeAgentClient.runSetupCGroupInput(
