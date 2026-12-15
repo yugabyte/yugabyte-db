@@ -29,7 +29,7 @@ Integrate with third-party tools such as Datadog, Dynatrace, OTLP-compatible bac
 
 ## Advanced Observability
 
-Unlock additional insights with the Advanced Observability (available in v2026.1.3.0 and later) add-on. Advanced Observability includes the following additioal features:
+Unlock additional insights with the Advanced Observability (available in v2026.1.3.0 and later) add-on. Advanced Observability includes the following additional features:
 
 - [Cluster Load](cluster-load/) - See whether a universe was overloaded, and why.
 - [Additional metrics](anywhere-metrics/#advanced-metrics) - Tablet and Master server metrics, filtered by outlier nodes, tables, and databases.
