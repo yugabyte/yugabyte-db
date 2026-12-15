@@ -1,6 +1,6 @@
 # Reviewed class of every leaf command of the bundled yba CLI, with and without preview.
 #   read:   yba_run_read can run it.
-#   write:  changes YBA state. No tool runs it until yba_run_write exists.
+#   write:  changes YBA state. yba_run_write runs it with --allow-writes, after a confirmation.
 #   denied: no tool runs it. The comment gives the reason.
 # Only commands in phase1_scope run; a read or write outside it is denied.
 # A leaf with no entry here is denied, and TestEveryLeafHasAClass fails. Review every new entry.

@@ -32,7 +32,10 @@ import (
 
 // Server holds the state shared by all tool calls.
 type Server struct {
-	Version  string
+	Version string
+	// AllowWrites registers yba_run_write. Set it before MCP.
+	AllowWrites bool
+
 	ix       *manifest.Index
 	root     map[string]bool // names of the root command's flags
 	classes  *classes.File
@@ -52,6 +55,7 @@ type Server struct {
 	cache   map[string]cached
 	limiter rateLimiter
 	logWarn sync.Once
+	pending map[string]pendingWrite // by confirmation nonce
 }
 
 // cached is the full output of a recent read, kept so that a call with its output_id does not
@@ -79,10 +83,12 @@ func New(version string, m *manifest.Manifest, cf *classes.File, reg targets.Reg
 		root[f.Name] = true
 	}
 	return &Server{Version: version, ix: manifest.NewIndex(m), root: root, classes: cf,
-		targets: reg, run: r, helpHome: helpHome, budget: budget, cache: map[string]cached{}}
+		targets: reg, run: r, helpHome: helpHome, budget: budget, cache: map[string]cached{},
+		pending: map[string]pendingWrite{}}
 }
 
-// MCP returns the MCP server with all read-only tools registered.
+// MCP returns the MCP server with the read-only tools, and yba_run_write when AllowWrites is
+// set.
 func (s *Server) MCP() *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "yba-mcp", Version: s.Version}, nil)
 	srv.AddReceivingMiddleware(s.logCalls)
@@ -96,7 +102,8 @@ func (s *Server) MCP() *mcp.Server {
 			"tokens."}, s.listTargets)
 	mcp.AddTool(srv, &mcp.Tool{Name: "yba_search_commands", Annotations: local,
 		Description: "Search the yba CLI commands by words in the path, alias, or summary. " +
-			"Each hit has its class: read (yba_run_read runs it), write, or denied. " +
+			"Each hit has its class: read (yba_run_read runs it), write (yba_run_write runs " +
+			"it, if the server allows writes), or denied. " +
 			`Examples: {"query":"universe list"}, {"query":"backup schedule"}`}, s.search)
 	mcp.AddTool(srv, &mcp.Tool{Name: "yba_get_command_help", Annotations: local,
 		Description: "Show the help text and flags of one yba command. Use it before " +
@@ -121,6 +128,21 @@ func (s *Server) MCP() *mcp.Server {
 			"it to follow a task that a write started. For a large result, pass 'fields', " +
 			"for example [\"status\",\"percent\",\"title\"]. " +
 			`Example: {"target":"prod","task_uuid":"0e5c3b4e-...."}`}, s.getTask)
+	if s.AllowWrites {
+		// A restore can overwrite existing tables, so a write counts as destructive.
+		w := &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(true),
+			IdempotentHint: false, OpenWorldHint: boolPtr(true)}
+		mcp.AddTool(srv, &mcp.Tool{Name: "yba_run_write", Annotations: w,
+			Description: "Run one write command of the yba CLI on a target, after the user " +
+				"confirms it in the client. Phase 1 writes are the day-0 creates of " +
+				"providers, storage configs, certs, KMS configs, universes, backups, backup " +
+				"schedules, and restores. The server adds --wait=false. A create that starts " +
+				"a task returns it; follow it with yba_get_task. Secrets never go in flags: " +
+				"the error names the variable or file to ask the user for. If the user " +
+				"declines, do not call again unless the user asks. Example: " +
+				`{"target":"prod","command":["backup","create"],"flags":{"universe-name":` +
+				`"u1","storage-config-name":"s3-prod"}}`}, s.runWrite)
+	}
 	return srv
 }
 
@@ -251,7 +273,8 @@ func (s *Server) getHelp(ctx context.Context, _ *mcp.CallToolRequest,
 	if err != nil {
 		return errResult("%v", err), nil, nil
 	}
-	res, err := s.runCLI(ctx, s.helpHome, append(append([]string{}, c.Path...), "--help"))
+	res, err := s.runCLI(ctx, s.helpHome, append(append([]string{}, c.Path...), "--help"),
+		false)
 	if err != nil {
 		return errResult("help failed: %v", err), nil, nil
 	}
@@ -399,43 +422,63 @@ func BuildArgs(c *manifest.Command, flags map[string]any, cfg string) ([]string,
 	return append(args, "--config", cfg, "-o", "json"), nil
 }
 
-func (s *Server) runRead(ctx context.Context, _ *mcp.CallToolRequest,
-	in runIn) (*mcp.CallToolResult, any, error) {
-	c, key, err := s.resolve(in.Command)
+// prepared is a checked call of yba_run_read or yba_run_write.
+type prepared struct {
+	key  string
+	tg   targets.Target
+	args []string
+}
+
+// prepare runs the checks that reads and writes share, and builds the argv. want is the class
+// the calling tool runs.
+func (s *Server) prepare(target string, command []string, flags map[string]any,
+	want classes.Class) (prepared, *mcp.CallToolResult) {
+	c, key, err := s.resolve(command)
 	if err != nil {
-		return errResult("%v", err), nil, nil
+		return prepared{}, errResult("%v", err)
 	}
 	if !c.Leaf {
-		return errResult("%q is a command group; pick one of its subcommands with "+
-			"yba_search_commands", key), nil, nil
+		return prepared{}, errResult("%q is a command group; pick one of its subcommands "+
+			"with yba_search_commands", key)
 	}
 	if s.classes.OutOfScope(key) {
-		return errResult("%q is outside the Phase 1 scope of yba-mcp. Phase 1 reads list "+
-			"and describe of the day-0 resources, and task list and task describe. The "+
-			"day-0 creates are kept for a later write tool", key), nil, nil
+		return prepared{}, errResult("%q is outside the Phase 1 scope of yba-mcp. Phase 1 "+
+			"reads list and describe of the day-0 resources, and task list and task "+
+			"describe; yba_run_write (serve --allow-writes) runs the day-0 creates", key)
 	}
-	if cl := s.classes.Of(key); cl != classes.Read {
-		return errResult("%q is class %s; yba_run_read runs only reads", key, cl), nil, nil
+	if cl := s.classes.Of(key); cl != want {
+		return prepared{}, errResult("%q is class %s; yba_run_%s runs only %ss", key, cl,
+			want, want)
 	}
-	tg, err := s.targets.Pick(in.Target)
+	tg, err := s.targets.Pick(target)
 	if err != nil {
-		return errResult("%v", err), nil, nil
+		return prepared{}, errResult("%v", err)
 	}
 	help := map[string]string{}
 	for _, f := range c.Flags {
 		help[f.Name] = f.Description
 	}
-	for n := range in.Flags {
+	for n := range flags {
 		name := strings.TrimLeft(n, "-")
 		if classes.UnreviewedFileFlag(key, name, help[name]) {
-			return errResult("flag --%s names a file and is not reviewed for reads", name),
-				nil, nil
+			return prepared{}, errResult("flag --%s names a file and is not reviewed for "+
+				"%ss", name, want)
 		}
 	}
-	args, err := BuildArgs(c, in.Flags, tg.Config)
+	args, err := BuildArgs(c, flags, tg.Config)
 	if err != nil {
-		return errResult("%v", err), nil, nil
+		return prepared{}, errResult("%v", err)
 	}
+	return prepared{key: key, tg: tg, args: args}, nil
+}
+
+func (s *Server) runRead(ctx context.Context, _ *mcp.CallToolRequest,
+	in runIn) (*mcp.CallToolResult, any, error) {
+	p, errRes := s.prepare(in.Target, in.Command, in.Flags, classes.Read)
+	if errRes != nil {
+		return errRes, nil, nil
+	}
+	key, tg, args := p.key, p.tg, p.args
 	noteArgs(ctx, args)
 	if s.classes.PromptsPerPage(key) {
 		// Skips the "List more entries" prompt; the CLI then fetches every page.
@@ -509,7 +552,7 @@ func (s *Server) cachedExec(ctx context.Context, tg targets.Target, args []strin
 	if key != "" && ok {
 		return c.out, "", c.at, true, nil
 	}
-	out, warn, errRes := s.execWarn(ctx, tg, args)
+	out, warn, errRes := s.execWarn(ctx, tg, args, false)
 	return out, warn, time.Time{}, false, errRes
 }
 
@@ -562,7 +605,7 @@ func (s *Server) getTask(ctx context.Context, _ *mcp.CallToolRequest,
 	if err != nil {
 		return errResult("%v", err), nil, nil
 	}
-	out, warn, errRes := s.execWarn(ctx, tg, args)
+	out, warn, errRes := s.execWarn(ctx, tg, args, false)
 	if errRes != nil {
 		return errRes, nil, nil
 	}
@@ -578,35 +621,56 @@ func (s *Server) getTask(ctx context.Context, _ *mcp.CallToolRequest,
 // The CLI prints the HTTP status of a failed API call, for example "401 Unauthorized".
 var authErrRE = regexp.MustCompile(`\b(401 Unauthorized|403 Forbidden)\b`)
 
-// exec runs the CLI. It returns the output, or an error result for a failed run.
+const (
+	readTimeoutHint = "\nHint: the YBA host may not answer, or the output is large. For a " +
+		"list, pass filter flags (see yba_get_command_help)."
+	writeTimeoutHint = "\nHint: the write may have reached YBA. Check with a list or " +
+		"describe before you call yba_run_write again."
+)
+
+// exec runs a read. It returns the output, or an error result for a failed run.
 func (s *Server) exec(ctx context.Context, tg targets.Target,
 	args []string) (string, *mcp.CallToolResult) {
-	out, _, errRes := s.execWarn(ctx, tg, args)
+	out, _, errRes := s.execWarn(ctx, tg, args, false)
 	return out, errRes
 }
 
+// rateLimited counts a CLI run on tg, or returns the error result when tg is over the limit.
+func (s *Server) rateLimited(tg targets.Target) *mcp.CallToolResult {
+	if s.RateLimit <= 0 {
+		return nil
+	}
+	if wait, ok := s.limiter.allow(tg.Name, s.RateLimit, s.now()); !ok {
+		return errResult("rate limit: target %s had %d calls in the last minute. Try again "+
+			"in %ds. To follow a task, wait between calls.", tg.Name, s.RateLimit,
+			int(math.Ceil(wait.Seconds())))
+	}
+	return nil
+}
+
 // execWarn is exec, and also returns what the CLI wrote to stderr on a run that worked, such
-// as a warning.
-func (s *Server) execWarn(ctx context.Context, tg targets.Target,
-	args []string) (string, string, *mcp.CallToolResult) {
+// as a warning. Only a confirmed write sets write, which passes its secrets. A write took its
+// rate-limit slot before the user was asked, so it is not checked again here.
+func (s *Server) execWarn(ctx context.Context, tg targets.Target, args []string,
+	write bool) (string, string, *mcp.CallToolResult) {
 	// Before the rate limit, so a refused call still logs what it would have run.
 	noteArgs(ctx, args)
-	if s.RateLimit > 0 {
-		if wait, ok := s.limiter.allow(tg.Name, s.RateLimit, s.now()); !ok {
-			return "", "", errResult("rate limit: target %s had %d calls in the last minute. "+
-				"Try again in %ds. To follow a task, wait between calls.", tg.Name,
-				s.RateLimit, int(math.Ceil(wait.Seconds())))
+	if !write {
+		if errRes := s.rateLimited(tg); errRes != nil {
+			return "", "", errRes
 		}
 	}
-	res, err := s.runCLI(ctx, "", args)
+	res, err := s.runCLI(ctx, "", args, write)
 	if err != nil {
 		hint := ""
 		switch {
 		case strings.Contains(err.Error(), "free CLI slot"):
 			hint = "\nHint: other calls hold every CLI slot; try again shortly."
+		case write && res.Started:
+			// The timeout can stop the CLI after YBA got the request.
+			hint = writeTimeoutHint
 		case strings.Contains(err.Error(), "timed out"):
-			hint = "\nHint: the YBA host may not answer, or the output is large. For a " +
-				"list, pass filter flags (see yba_get_command_help)."
+			hint = readTimeoutHint
 		}
 		return "", "", errResult("yba on target %s (%s): %v%s", tg.Name, tg.Host, err, hint)
 	}

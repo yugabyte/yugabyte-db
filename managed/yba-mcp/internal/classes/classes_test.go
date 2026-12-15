@@ -20,7 +20,7 @@ func TestEveryLeafHasAClass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	seen, flagSeen := map[string]bool{}, map[string]bool{}
+	seen, flagSeen, writeFlagSeen := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, preview := range []bool{false, true} {
 		m, err := manifest.Embedded(preview)
 		if err != nil {
@@ -44,6 +44,9 @@ func TestEveryLeafHasAClass(t *testing.T) {
 			for _, fl := range c.Flags {
 				key := k + " --" + fl.Name
 				flagSeen[key] = true
+				if f.Of(k) == Write {
+					writeFlagSeen[key] = true
+				}
 				if UnreviewedFileFlag(k, fl.Name, fl.Description) {
 					t.Errorf("%s %q has the file flag --%s; review it and add it to "+
 						"reviewedFileFlags, or make the command denied", f.Commands[k], k,
@@ -71,6 +74,11 @@ func TestEveryLeafHasAClass(t *testing.T) {
 	sort.Strings(staleFlags)
 	for _, k := range staleFlags {
 		t.Errorf("reviewedFileFlags has %q, which is not a flag of a read or write", k)
+	}
+	for k := range safetySkipFlags {
+		if !writeFlagSeen[k] {
+			t.Errorf("safetySkipFlags has %q, which is not a flag of an in-scope write", k)
+		}
 	}
 	for _, k := range duplicateFileFlags {
 		t.Errorf("reviewedFileFlags has %q under more than one reason", k)
@@ -195,5 +203,15 @@ func TestSecretHint(t *testing.T) {
 	}
 	if _, ok := SecretHint("universe list", "name"); ok {
 		t.Error("--name is a secret flag")
+	}
+}
+
+func TestSkipsSafetyCheck(t *testing.T) {
+	if !SkipsSafetyCheck("provider aws create", "skip-ssh-keypair-validation") {
+		t.Error("--skip-ssh-keypair-validation is not found")
+	}
+	if SkipsSafetyCheck("provider aws create", "force-x") ||
+		SkipsSafetyCheck("provider gcp create", "skip-ssh-keypair-validation") {
+		t.Error("a flag that is not on the reviewed list is found")
 	}
 }

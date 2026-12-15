@@ -1,7 +1,8 @@
 # yba-mcp
 
 A local MCP server (stdio) that lets AI clients run `yba` CLI commands on YugabyteDB Anywhere.
-It ships with the `yba` CLI of the same version. Phase 1 is read-only.
+It ships with the `yba` CLI of the same version. Phase 1 reads by default; with
+`--allow-writes` it also runs the day-0 creates, each after the user confirms it.
 
 ## Set up
 
@@ -48,6 +49,7 @@ It ships with the `yba` CLI of the same version. Phase 1 is read-only.
 | `yba_get_command_help` | Help text and allowed flags of one command. |
 | `yba_run_read` | Runs one read command with `-o json`. Takes `fields`, `offset` and `limit`. |
 | `yba_get_task` | Status of one task by UUID, with the errors of its failed subtasks. |
+| `yba_run_write` | Only with `--allow-writes`. Runs one write after the user confirms it. |
 
 ## Flags of `yba-mcp serve`
 
@@ -64,6 +66,7 @@ It ships with the `yba` CLI of the same version. Phase 1 is read-only.
   do not count.
 - `--call-log <path>`: local call log, default `~/.yba-mcp/calls.log`. An empty value turns it
   off.
+- `--allow-writes`: add `yba_run_write`. Without it, the tool is not listed.
 
 ## Call log
 
@@ -71,15 +74,16 @@ Every tool call adds one JSON line to the call log: time, client name, tool, tar
 path, flags, CLI status and exit code, duration in ms, and whether it failed. The status is
 `ran` (with the exit code), `killed` (the CLI started and a timeout or cancel stopped it, so the
 call may have reached YBA), or `not_run` (no CLI ran: a check refused the call, the page came
-from the cache, or the tool runs no CLI, such as `yba_list_targets`). The flags are the ones the
-model passed; the flags that the server adds, such as `--config`, `-o`, `--force` and `--help`,
-are not logged. The values of secret flags are removed, whatever the case of the name or '_' for
-'-'. A call that the server refused before it built the CLI command logs no flag values: it logs
-the target, the command words and flag names that are plain names, and `<not logged>` for the
-rest. The log stays on this machine; it rotates at 10 MiB and keeps 5 files (mode 0600). Give
-each server its own `--call-log` if several run at once: two servers that rotate the same file
-at the same time can lose one rotated file. A failed log write does not fail the call; the
-server prints it to stderr once.
+from the cache, a write waits for the user's answer, or the tool runs no CLI, such as
+`yba_list_targets`). The flags are the ones the model passed, with the local paths of a write
+made absolute. The flags that the server adds, such as `--config`, `-o`, `--force`, `--wait` and
+`--help`, are not logged. The values of secret flags are removed, whatever the case of the name
+or '_' for '-'. A call that the server refused before it built the CLI command logs no flag
+values: it logs the target, the command words and flag names that are plain names, and `<not
+logged>` for the rest. The log stays on this machine; it rotates at 10 MiB and keeps 5 files
+(mode 0600). Give each server its own `--call-log` if several run at once: two servers that
+rotate the same file at the same time can lose one rotated file. A failed log write does not
+fail the call; the server prints it to stderr once.
 
 ## Safety
 
@@ -103,20 +107,46 @@ server prints it to stderr once.
 - `internal/classes/classes.yaml` gives the reviewed class of every CLI command. A command with
   no class is denied. Only the commands in `phase1_scope` run: list and describe of the day-0
   resources (providers, storage configs, certs, KMS configs, universes, backups, backup
-  schedules, restores), and task list and task describe. The scope also lists the day-0
-  creates, kept for a later write tool. Commands that run code on DB nodes, print secrets, or
-  write files to the user's disk are denied.
+  schedules, restores), task list and task describe, and the day-0 creates, which only
+  `yba_run_write` runs. Commands that run code on DB nodes, print secrets, or write files to
+  the user's disk are denied.
 - A flag of a read or write that names a file or directory (`--path`, `--*-file`, `--*-dir`,
   `--credentials` and similar), or whose help shows a file path in its value, fails
   `make test` unless it is in `reviewedFileFlags` in `internal/classes/classes.go`, with a
-  reason. A read refuses such a flag unless it is reviewed. Many day-0 creates read a local
-  file (an SSH key, a GCP credentials file) and send it to YBA. When `yba_run_write` is
-  added, its confirmation must show these values.
+  reason. A read or write refuses such a flag unless it is reviewed. Many day-0 creates read a
+  local file (an SSH key, a GCP credentials file) and send it to YBA.
 - YBA returns some secrets unmasked (PLAT-23899): webhook token values, webhook and Slack URLs,
   OTLP headers, a Kubernetes provider kubeconfig made with the CLI, and on YBA before 2.29 the
   OTLP and Splunk tokens. The server masks these fields in each JSON value of the CLI output
   before the model gets it. Output that may hold one of them but is not JSON is an error. CLI
   error text is not masked.
+- `yba_run_write` runs only writes in `phase1_scope`, with the same flag checks as reads. The
+  server asks the user through MCP elicitation before each write. A write must name its
+  target; it never picks the only one. The confirmation shows the target name and host, the
+  full command, each path flag with its reason, the reviewed flags that skip a safety check
+  (`safetySkipFlags` in `internal/classes/classes.go`), and the names of the `YBA_MCP_`
+  secret variables the write gets, never their values. A write gets only the secrets that its
+  create reads; for a create that reads none, the confirmation names none. A relative path of
+  a local file becomes absolute, against the server's working directory, before the user sees
+  it, and the CLI gets that path. On decline or cancel, nothing runs. A client without
+  elicitation gets an error and nothing runs. The answer applies only to the exact command the
+  user saw, once, for 10 minutes. The server adds `--wait=false`. A create that starts a task
+  returns it for `yba_get_task`; storage-config and eit creates finish in the call.
+- Where a write sends a secret as is to a host in a flag, the confirmation shows that host on
+  its own line, for example `VAULT_TOKEN goes to --vault-address https://...`. This covers
+  `--vault-address` of `ear` and `eit hashicorp-vault create`, and `--backup-location` of
+  `storage-config azure create` (the SAS token). If the user sets `YBA_MCP_VAULT_ADDR`, a
+  write with another `--vault-address` fails and nothing runs.
+- A write takes its rate-limit slot before the user is asked. Over the limit, the user is not
+  asked and the error says when to try again. The limit never refuses a write the user
+  confirmed.
+- On clients older than protocol 2026-07-28, the confirmation happens inside one
+  `tools/call`, so the time the user takes to answer counts toward the client's request
+  timeout. Once the user accepts, a client cancel or timeout does not stop the write: the CLI
+  runs to its end, up to `--call-timeout`, and the call log has its real status. The client
+  then has no result, so check with a list or describe before running the write again. If
+  `--call-timeout` stops the CLI, the write may have reached YBA; the error result and the
+  call log (`killed`) say so.
 - The CLI output is read up to 32 MiB; more is an error that asks for filter flags.
 
 ## Large output
