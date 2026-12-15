@@ -1575,20 +1575,18 @@ templates:
         universe_uuid='{{ $labels.universe_uuid }}'}[5m]) / 10)
         {{ query_condition }} {{ query_threshold }}" }}{{if $index}},{{end}}{{
         $element.Labels.node_name }}{{ end }}
-      top_lagging_table_names: >-
-        {{ range $index, $element := query "sort_desc(topk(5,
-        max by (universe_uuid, namespace_name, table_name)
-        (follower_lag_ms{export_type='tserver_export',
-        universe_uuid='{{ $labels.universe_uuid }}'})
-        and max by (universe_uuid, namespace_name, table_name)
-        (deriv(follower_lag_ms{export_type='tserver_export',
-        universe_uuid='{{ $labels.universe_uuid }}'}[5m]) / 10)
-        {{ query_condition }} {{ query_threshold }}))" }}{{if $index}},{{end}}{{
-        $element.Labels.namespace_name }}.{{ $element.Labels.table_name }}{{ end }}
+    # The table list is in the summary, not in a label: labels are the alert identity, and a
+    # change in the list would restart the pending duration. Keep customMessage in sync with
+    # the summary; it replaces only the table query with sample tables.
     testAlertSettings:
-      additionalLabels:
-        - name: top_lagging_table_names
-          value: db1.table1,db1.table2
+      customMessage: >-
+        Follower lag of TServer tablet(s) in universe '{{ $labels.source_name }}'
+        grows at {{ $value | printf "%.0f" }}% of clock rate, so these followers get
+        no updates from their leaders.
+
+        Affected nodes: {{ $labels.affected_node_names }}
+
+        Top lagging tables: db1.table1,db1.table2
     annotations:
       summary: >-
         Follower lag of TServer tablet(s) in universe '{{ $labels.source_name }}'
@@ -1597,7 +1595,15 @@ templates:
 
         Affected nodes: {{ $labels.affected_node_names }}
 
-        Top lagging tables: {{ $labels.top_lagging_table_names }}
+        Top lagging tables: {{ range $index, $element := query "sort_desc(topk(5,
+        max by (universe_uuid, namespace_name, table_name)
+        (follower_lag_ms{export_type='tserver_export',
+        universe_uuid='{{ $labels.universe_uuid }}'})
+        and max by (universe_uuid, namespace_name, table_name)
+        (deriv(follower_lag_ms{export_type='tserver_export',
+        universe_uuid='{{ $labels.universe_uuid }}'}[5m]) / 10)
+        {{ query_condition }} {{ query_threshold }}))" }}{{if $index}},{{end}}{{
+        $element.Labels.namespace_name }}.{{ $element.Labels.table_name }}{{ end }}
 
   UNIVERSE_METRIC_COLLECTION_FAILURE:
     name: Metric Collection Failure

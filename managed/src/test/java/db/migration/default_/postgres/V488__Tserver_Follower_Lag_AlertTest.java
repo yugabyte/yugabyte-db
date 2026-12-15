@@ -30,7 +30,7 @@ import java.util.stream.Collectors;
 import org.apache.commons.io.IOUtils;
 import org.junit.Test;
 
-public class V486__Tserver_Follower_Lag_AlertTest extends FakeDBApplication {
+public class V488__Tserver_Follower_Lag_AlertTest extends FakeDBApplication {
 
   @Test
   public void testSevereConfigurationWithDefinitionsOnVmAndK8sUniverses() throws Exception {
@@ -71,10 +71,10 @@ public class V486__Tserver_Follower_Lag_AlertTest extends FakeDBApplication {
   private static void runMigration() throws Exception {
     String sql =
         IOUtils.toString(
-            V486__Tserver_Follower_Lag_AlertTest.class
+            V488__Tserver_Follower_Lag_AlertTest.class
                 .getClassLoader()
                 .getResourceAsStream(
-                    "db/migration/default_/postgres/V486__Tserver_Follower_Lag_Alert.sql"),
+                    "db/migration/default_/postgres/V488__Tserver_Follower_Lag_Alert.sql"),
             StandardCharsets.UTF_8);
     try (Connection connection = DB.getDefault().dataSource().getConnection();
         Statement statement = connection.createStatement()) {

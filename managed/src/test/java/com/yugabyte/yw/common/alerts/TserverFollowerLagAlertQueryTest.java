@@ -3,6 +3,7 @@
 package com.yugabyte.yw.common.alerts;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -94,11 +95,18 @@ public class TserverFollowerLagAlertQueryTest extends FakeDBApplication {
   }
 
   @Test
-  public void testTableLabelListsTopStuckTables() throws Exception {
+  public void testSummaryListsTopStuckTables() throws Exception {
     assumePromtool();
-    String label = renderedRuleLabel("top_lagging_table_names");
-    Matcher matcher = Pattern.compile("query \"(.*)\" }}", Pattern.DOTALL).matcher(label);
-    assertTrue(label, matcher.find());
+    Map<String, Object> rule = renderedRule();
+    // A label would be part of the alert identity, so a change in the list would restart the
+    // pending duration.
+    assertFalse(rule.toString(), labels(rule).containsKey("top_lagging_table_names"));
+    String summary = annotation(rule, "summary");
+    // The summary also holds the affected_node_names query, so match after the table list title.
+    Matcher matcher =
+        Pattern.compile("Top lagging tables: .*?query \"(.*)\" }}", Pattern.DOTALL)
+            .matcher(summary);
+    assertTrue(summary, matcher.find());
     String tableQuery = matcher.group(1);
     // t1..t6 are stuck on n1 and start at i * 100s of lag. t0 has a large but flat lag on n2.
     // topk(5) drops t1, which has the smallest lag. promtool ignores the order of the result,
@@ -120,7 +128,7 @@ public class TserverFollowerLagAlertQueryTest extends FakeDBApplication {
 
   // Renders the rule file the way SwamperHelper.writeAlertDefinition does.
   @SuppressWarnings("unchecked")
-  private String renderedRuleLabel(String name) throws IOException {
+  private Map<String, Object> renderedRule() throws IOException {
     AlertRuleTemplateSubstitutor substitutor =
         new AlertRuleTemplateSubstitutor(
             confGetter, description, configuration, definition, Severity.SEVERE, null);
@@ -128,8 +136,17 @@ public class TserverFollowerLagAlertQueryTest extends FakeDBApplication {
     file += substitutor.replace(resource("alert/alert_definition_rule.yml"));
     Map<String, Object> doc = new Yaml().load(file);
     Map<String, Object> group = ((List<Map<String, Object>>) doc.get("groups")).get(0);
-    Map<String, Object> rule = ((List<Map<String, Object>>) group.get("rules")).get(0);
-    return ((Map<String, String>) rule.get("labels")).get(name);
+    return ((List<Map<String, Object>>) group.get("rules")).get(0);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<String, String> labels(Map<String, Object> rule) {
+    return (Map<String, String>) rule.get("labels");
+  }
+
+  @SuppressWarnings("unchecked")
+  private static String annotation(Map<String, Object> rule, String name) {
+    return ((Map<String, String>) rule.get("annotations")).get(name);
   }
 
   private String resource(String path) throws IOException {
