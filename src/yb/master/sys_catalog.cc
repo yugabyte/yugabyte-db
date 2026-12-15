@@ -626,6 +626,11 @@ bool SysCatalogTable::IsTombstoned() const {
 void SysCatalogTable::SetupTabletPeer(const scoped_refptr<tablet::RaftGroupMetadata>& metadata) {
   InitLocalRaftPeerPB();
 
+  // A master waiting in shell mode on a tombstone already has a peer, and with it a manager that
+  // was never used, when remote bootstrap sets up the peer it will copy into.
+  if (multi_raft_manager_) {
+    multi_raft_manager_->StartShutdown();
+  }
   multi_raft_manager_ = std::make_unique<consensus::MultiRaftManager>(master_->messenger(),
                                                                       &master_->proxy_cache(),
                                                                       local_peer_pb_.cloud_info());

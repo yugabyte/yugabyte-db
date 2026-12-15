@@ -399,6 +399,75 @@ TEST_F(MasterLaggingFollowerRecoveryTest, TestSlowRemoteBootstrapOfLaggingFollow
   ASSERT_TRUE(lagging->IsProcessAlive());
 }
 
+// A follower killed in the middle of the copy restarts on a partly copied sys catalog. It must come
+// up in shell mode again and be remote bootstrapped from scratch.
+TEST_F(MasterLaggingFollowerRecoveryTest, TestCrashDuringRemoteBootstrapOfLaggingFollower) {
+  const auto config_opid_index = ASSERT_RESULT(LeaderConfigOpIdIndex());
+  ASSERT_NO_FATALS(MakeFollowerLag());
+
+  auto* lagging = cluster_->master(lagging_idx_);
+  ASSERT_OK(lagging->Resume());
+  ASSERT_OK(WaitFor([&] {
+    return !lagging->IsProcessAlive();
+  }, 120s * kTimeMultiplier, "lagging master tombstones its sys catalog and crashes"));
+
+  lagging->Shutdown();
+  lagging->mutable_flags()->push_back("--TEST_inject_latency_during_remote_bootstrap_secs=30");
+  {
+    LogWaiter copying(lagging, "seconds of latency for test");
+    ASSERT_OK(lagging->Restart());
+    ASSERT_OK(copying.WaitFor(120s * kTimeMultiplier));
+  }
+
+  lagging->Shutdown();
+  lagging->mutable_flags()->pop_back();
+  {
+    LogWaiter partly_copied(lagging, "SysCatalogTable on disk is TABLET_DATA_COPYING");
+    ASSERT_OK(lagging->Restart());
+    ASSERT_OK(partly_copied.WaitFor(120s * kTimeMultiplier));
+  }
+
+  ASSERT_NO_FATALS(VerifyFollowerRecovered(config_opid_index));
+  ASSERT_TRUE(lagging->IsProcessAlive());
+}
+
+// The leader changes while the follower sits tombstoned in shell mode. The new leader, in a later
+// term, finds the same "tablet not found" and remote bootstraps it.
+TEST_F(MasterLaggingFollowerRecoveryTest, TestLeaderChangeBeforeRemoteBootstrapOfLaggingFollower) {
+  const auto config_opid_index = ASSERT_RESULT(LeaderConfigOpIdIndex());
+  ASSERT_NO_FATALS(MakeFollowerLag());
+
+  // Keep either leader from restoring the follower until the leader has changed.
+  for (auto idx : {leader_idx_, healthy_idx_}) {
+    ASSERT_OK(cluster_->SetFlag(cluster_->master(idx), "TEST_enable_remote_bootstrap", "false"));
+  }
+
+  auto* lagging = cluster_->master(lagging_idx_);
+  ASSERT_OK(lagging->Resume());
+  ASSERT_OK(WaitFor([&] {
+    return !lagging->IsProcessAlive();
+  }, 120s * kTimeMultiplier, "lagging master tombstones its sys catalog and crashes"));
+
+  lagging->Shutdown();
+  {
+    LogWaiter shell_mode(lagging, "Starting master in shell mode on a tombstoned sys catalog");
+    ASSERT_OK(lagging->Restart());
+    ASSERT_OK(shell_mode.WaitFor(120s * kTimeMultiplier));
+  }
+
+  ASSERT_OK(cluster_->StepDownMasterLeaderAndWaitForNewLeader(
+      cluster_->master(healthy_idx_)->uuid()));
+  ASSERT_EQ(healthy_idx_, ASSERT_RESULT(cluster_->GetLeaderMasterIndex()));
+  std::swap(leader_idx_, healthy_idx_);
+
+  for (auto idx : {leader_idx_, healthy_idx_}) {
+    ASSERT_OK(cluster_->SetFlag(cluster_->master(idx), "TEST_enable_remote_bootstrap", "true"));
+  }
+
+  ASSERT_NO_FATALS(VerifyFollowerRecovered(config_opid_index));
+  ASSERT_TRUE(lagging->IsProcessAlive());
+}
+
 TEST_F(MasterChangeConfigTest, TestAddMaster) {
   // NOTE: Not using smart pointer as ExternalMaster is derived from a RefCounted base class.
   auto new_master = ASSERT_RESULT(cluster_->StartShellMaster());
