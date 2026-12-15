@@ -15,7 +15,6 @@ package org.yb.pgsql;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.client.TestUtils;
-import org.yb.minicluster.MiniYBClusterBuilder;
 import org.yb.YBTestRunner;
 
 import java.io.File;
@@ -25,14 +24,6 @@ public class TestPgRegressContribCitext extends BasePgRegressTest {
   @Override
   public int getTestMethodTimeoutSec() {
     return 1800;
-  }
-
-  @Override
-  protected void customizeMiniClusterBuilder(MiniYBClusterBuilder builder) {
-    super.customizeMiniClusterBuilder(builder);
-    // yb.port.create_index_acl creates objects inside a transaction block and expects ROLLBACK to
-    // remove them, so it needs the new DDL mode in every build type.
-    toggleDDLMode(builder, /* useLegacy */ false);
   }
 
   @Test
