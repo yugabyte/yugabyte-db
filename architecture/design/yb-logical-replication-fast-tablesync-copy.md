@@ -127,11 +127,10 @@ TRUNCATE by rewrite, not DELETE and not the in-place truncate.
 - DELETE of every row is a second full write pass plus tombstones that slow every later scan
   until compaction.
 - The in-place truncate (`YbUnsafeTruncate`) keeps the DocDB table but is not transactional, is
-  rejected in a transaction block when transactional DDL is on, and is the legacy path.
+  rejected in a transaction block, and is the legacy path.
 
 It is a DDL, treated like the replicated TRUNCATE in `apply_handle_truncate`: it joins the
-transaction when DDL transaction blocks are enabled and runs as a separate DDL transaction
-otherwise, with `YB_DDL_MODE_VERSION_INCREMENT`. Effects:
+worker's transaction with `YB_DDL_MODE_VERSION_INCREMENT`. Effects:
 
 - `AccessExclusiveLock` on the table and its indexes. It waits for local readers, and for the
   apply worker's current remote transaction if that transaction touched the relation map entry
@@ -263,7 +262,7 @@ fenced.
 Each is a test or a check at the start of implementation:
 
 1. What `YBCommitTransactionIntermediate()` does to DDL state merged into the transaction by the
-   origin creation when transactional DDL is on.
+   origin creation.
 2. That the truncated table is created with the current split points when tablets have split
    since creation. `YbRelationSetNewRelfileNode()` says so; no test splits a tablet.
 3. Whether a slot left unconsumed for longer than `cdc_intent_retention_ms` expires, and whether

@@ -1993,7 +1993,6 @@ static void
 YbRemovePartialCopy(void)
 {
 	Oid			relid = MyLogicalRepWorker->relid;
-	bool		separate_ddl_txn = !YBIsDdlTransactionBlockEnabled();
 	char		relname[NAMEDATALEN];
 	List	   *relids;
 	ListCell   *lc;
@@ -2031,57 +2030,40 @@ YbRemovePartialCopy(void)
 	/* Creating the new DocDB tables runs SQL, which wants a snapshot. */
 	PushActiveSnapshot(GetTransactionSnapshot());
 
-	if (separate_ddl_txn)
-		YBIncrementDdlNestingLevel(YB_DDL_MODE_VERSION_INCREMENT);
-	else
-		YBAddDdlTxnState(YB_DDL_MODE_VERSION_INCREMENT);
+	YBAddDdlTxnState(YB_DDL_MODE_VERSION_INCREMENT);
 
-	PG_TRY();
+	foreach(lc, relids)
 	{
-		foreach(lc, relids)
+		Relation	rel = table_open(lfirst_oid(lc), AccessExclusiveLock);
+
+		if (!RELKIND_HAS_STORAGE(rel->rd_rel->relkind))
 		{
-			Relation	rel = table_open(lfirst_oid(lc), AccessExclusiveLock);
-
-			if (!RELKIND_HAS_STORAGE(rel->rd_rel->relkind))
-			{
-				table_close(rel, NoLock);
-				continue;
-			}
-
-			if (YbUseUnsafeTruncate(rel) != YB_SAFE_TRUNCATE)
-				YbUnsafeTruncate(rel);
-			else
-			{
-				ReindexParams reindex_params = {0};
-
-				RelationSetNewRelfilenumber(rel, rel->rd_rel->relpersistence,
-											true /* yb_copy_split_options */ ,
-											NULL /* preserved_index_split_options */ );
-				reindex_relation(NULL, RelationGetRelid(rel),
-								 REINDEX_REL_PROCESS_TOAST,
-								 &reindex_params,
-								 true /* is_yb_table_rewrite */ ,
-								 true /* yb_copy_split_options */ ,
-								 NIL /* changedIndexNames */ ,
-								 NIL /* changedIndexSplitOpts */ );
-			}
-			pgstat_count_truncate(rel);
 			table_close(rel, NoLock);
+			continue;
 		}
 
-		if (separate_ddl_txn)
-			YBDecrementDdlNestingLevel();
+		if (YbUseUnsafeTruncate(rel) != YB_SAFE_TRUNCATE)
+			YbUnsafeTruncate(rel);
 		else
-			YBMergeDdlTxnState();
+		{
+			ReindexParams reindex_params = {0};
+
+			RelationSetNewRelfilenumber(rel, rel->rd_rel->relpersistence,
+										true /* yb_copy_split_options */ ,
+										NULL /* preserved_index_split_options */ );
+			reindex_relation(NULL, RelationGetRelid(rel),
+							 REINDEX_REL_PROCESS_TOAST,
+							 &reindex_params,
+							 true /* is_yb_table_rewrite */ ,
+							 true /* yb_copy_split_options */ ,
+							 NIL /* changedIndexNames */ ,
+							 NIL /* changedIndexSplitOpts */ );
+		}
+		pgstat_count_truncate(rel);
+		table_close(rel, NoLock);
 	}
-	PG_CATCH();
-	{
-		/* As in apply_handle_truncate(). */
-		if (separate_ddl_txn)
-			YBResetDdlState();
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+
+	YBMergeDdlTxnState();
 
 	PopActiveSnapshot();
 	CommitTransactionCommand();
