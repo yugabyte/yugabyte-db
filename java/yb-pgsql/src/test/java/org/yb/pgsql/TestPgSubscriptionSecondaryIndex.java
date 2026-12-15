@@ -13,19 +13,24 @@
 package org.yb.pgsql;
 
 import static org.yb.AssertionWrappers.assertEquals;
+import static org.yb.AssertionWrappers.assertTrue;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
+import org.yb.client.TestUtils;
 
 /**
  * Secondary index maintenance on the apply path.
  *
- * A DocDB row write does not touch index entries, so the apply worker deletes
- * the old entries and inserts the new ones itself; these tests check the pair
- * from the outside, by looking rows up through the index.
+ * A DocDB row write does not touch index entries, so the apply worker writes
+ * them itself; these tests check them from the outside, by looking rows up
+ * through the index, and by counting the index tablets' writes where an
+ * index must be left alone.
  *
  * Split out of {@link TestPgSubscription} for runtime: every test method
  * recreates the mini-cluster, so a single class holding all of them runs up
@@ -33,6 +38,15 @@ import org.yb.YBTestRunner;
  */
 @RunWith(value = YBTestRunner.class)
 public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTest {
+  /** Per-tablet count of IntentsDB writes; one or more for each index touched. */
+  private static final String INDEX_WRITES_METRIC = "intentsdb_rocksdb_write_self";
+
+  @Override
+  protected Map<String, String> getTServerFlags() {
+    Map<String, String> flagMap = super.getTServerFlags();
+    flagMap.put("export_intentdb_metrics", "true");
+    return flagMap;
+  }
 
   @Test
   public void testInsertWithSecondaryIndex() throws Exception {
@@ -196,6 +210,96 @@ public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTes
         "SELECT id FROM t WHERE val = 'movable'");
     assertEquals(1, lookup.size());
     assertEquals("2", lookup.get(0).get(0));
+  }
+
+  private Map<String, Long> indexWrites(String... indexes) throws Exception {
+    Map<String, Long> writes = new HashMap<>();
+    for (String index : indexes) {
+      writes.put(index, getTserverMetricCountForTable(INDEX_WRITES_METRIC, index));
+    }
+    return writes;
+  }
+
+  /**
+   * Index writes once they stop changing.  Applying a transaction's intents
+   * happens after its commit, so the counts can trail the row by a moment.
+   */
+  private Map<String, Long> settledIndexWrites(String... indexes) throws Exception {
+    Map<String, Long> last = new HashMap<>();
+    TestUtils.waitFor(() -> {
+      Map<String, Long> now = indexWrites(indexes);
+      boolean settled = now.equals(last);
+      last.clear();
+      last.putAll(now);
+      return settled;
+    }, TIMEOUT_MS, 1000);
+    return last;
+  }
+
+  /**
+   * A replicated UPDATE that read its old row writes only the indexes whose
+   * columns changed, as an SQL UPDATE does.  REPLICA IDENTITY FULL makes a
+   * YugabyteDB publisher send every column, not only the changed ones, so an
+   * unchanged one has to be recognised by comparing values; the text column
+   * checks that the comparison isn't thrown off by the message's 4-byte
+   * varlena headers, where the stored row has 1-byte ones.
+   *
+   * The indexes exist on the subscriber only, under names of their own, so the
+   * tablet metrics count the apply worker's writes and nothing else.
+   */
+  @Test
+  public void testUpdateWritesOnlyChangedIndexes() throws Exception {
+    exec(pubConn, "CREATE TABLE t (id INT PRIMARY KEY, n INT, s TEXT, other INT)");
+    exec(pubConn, "ALTER TABLE t REPLICA IDENTITY FULL");
+    exec(subConn, "CREATE TABLE t (id INT PRIMARY KEY, n INT, s TEXT, other INT)");
+    exec(subConn, "CREATE INDEX sub_idx_n ON t (n)");
+    exec(subConn, "CREATE INDEX sub_idx_s ON t (s)");
+    createPubSub("t");
+
+    execOnPublisher("INSERT INTO t VALUES (1, 10, 'abc', 0)");
+    waitForRows("SELECT id, n, s, other FROM t",
+                Arrays.asList(row("1", "10", "abc", "0")));
+    Map<String, Long> before = settledIndexWrites("sub_idx_n", "sub_idx_s");
+
+    // No indexed column changes: neither index may be written.
+    execOnPublisher("UPDATE t SET other = 1 WHERE id = 1");
+    waitForRows("SELECT id, n, s, other FROM t",
+                Arrays.asList(row("1", "10", "abc", "1")));
+    Map<String, Long> after = settledIndexWrites("sub_idx_n", "sub_idx_s");
+    assertEquals("an UPDATE of an unindexed column must not write the int index",
+                 before.get("sub_idx_n"), after.get("sub_idx_n"));
+    assertEquals("an unchanged text value must not write its index",
+                 before.get("sub_idx_s"), after.get("sub_idx_s"));
+
+    // Only the text column changes: only its index is written.
+    before = after;
+    execOnPublisher("UPDATE t SET s = 'abd' WHERE id = 1");
+    waitForRows("SELECT id, n, s, other FROM t",
+                Arrays.asList(row("1", "10", "abd", "1")));
+    after = settledIndexWrites("sub_idx_n", "sub_idx_s");
+    assertEquals("an UPDATE of s must not write the index on n",
+                 before.get("sub_idx_n"), after.get("sub_idx_n"));
+    assertTrue("an UPDATE of s must write the index on s",
+               after.get("sub_idx_s") > before.get("sub_idx_s"));
+
+    // Only the int column changes: only its index is written.
+    before = after;
+    execOnPublisher("UPDATE t SET n = 11 WHERE id = 1");
+    waitForRows("SELECT id, n, s, other FROM t",
+                Arrays.asList(row("1", "11", "abd", "1")));
+    after = settledIndexWrites("sub_idx_n", "sub_idx_s");
+    assertTrue("an UPDATE of n must write the index on n",
+               after.get("sub_idx_n") > before.get("sub_idx_n"));
+    assertEquals("an UPDATE of n must not write the index on s",
+                 before.get("sub_idx_s"), after.get("sub_idx_s"));
+
+    // The index that was written resolves to the row's new value only.
+    assertEquals(Arrays.asList(row("1")),
+                 fetchRows(subConn, "SELECT id FROM t WHERE n = 11"));
+    assertEquals(0, fetchRows(subConn, "SELECT id FROM t WHERE n = 10").size());
+    assertEquals(Arrays.asList(row("1")),
+                 fetchRows(subConn, "SELECT id FROM t WHERE s = 'abd'"));
+    assertEquals(0, fetchRows(subConn, "SELECT id FROM t WHERE s = 'abc'").size());
   }
 
   /**
