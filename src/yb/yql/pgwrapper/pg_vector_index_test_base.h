@@ -233,6 +233,9 @@ class PgVectorIndexTestBase : public PgMiniTestBase {
 
   Status WaitNoBackgroundInserts(WaitForIntents wait_for_intents, MonoDelta timeout);
 
+  // Compacts every vector index replica and waits for the compactions to finish.
+  Status CompactVectorIndexes();
+
   // Runs VerifyVectorIndexes on every tablet server, which checks every replica of every tablet
   // with a vector index. Fails when some index could not be checked.
   Result<std::vector<tserver::VectorIndexReplicaCheckPB>> VerifyVectorIndexes();

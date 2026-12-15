@@ -175,6 +175,6 @@ message VectorIndexCheckResultPB {
   optional bool truncated = 6;
   // Vectors in the index that it would not add now, e.g. zero vectors in a cosine index. They are
   // counted here rather than reported as inconsistencies, as rows reference them, but searches
-  // still return them, so the index has to be recreated to drop them.
+  // still return them until a manual compaction of the index drops them.
   optional uint64 num_ineligible_vectors = 7;
 }

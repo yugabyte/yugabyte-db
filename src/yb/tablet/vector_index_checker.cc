@@ -80,9 +80,11 @@ struct CollectedVector {
 // interleaved with applies. The vector index chunks carry no hybrid times, so the index is read
 // as is: a vector written after the read time resolves to no row at it and counts as
 // invisible, which is also what the search path does with it.
-// Compaction cannot drop a vector referenced at the read time: VectorMergeFilter drops a vector
-// only when its reverse mapping entry is gone, not just tombstoned, and regular compaction removes
-// a tombstone only below the history cutoff, which the read time is registered at or above.
+// Compaction cannot drop an eligible vector referenced at the read time: VectorMergeFilter drops
+// such a vector only when its reverse mapping entry is gone, not just tombstoned, and regular
+// compaction removes a tombstone only below the history cutoff, which the read time is registered
+// at or above. Compaction may drop an ineligible vector at any time, but the checker does not look
+// for those, see DocVectorIndex::IsEligibleVector.
 class VectorIndexChecker {
  public:
   VectorIndexChecker(

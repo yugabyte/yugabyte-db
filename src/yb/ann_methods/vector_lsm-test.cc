@@ -129,8 +129,9 @@ using vector_index::VectorId;
 
 using FloatVectorLSM = vector_index::VectorLSM<std::vector<float>, float>;
 using InsertEntries = typename FloatVectorLSM::InsertEntries;
-using MergeFilter = vector_index::VectorLSMMergeFilter;
-using MergeFilterPtr = vector_index::VectorLSMMergeFilterPtr;
+using MergeFilter = vector_index::VectorLSMMergeFilter<std::vector<float>>;
+using MergeFilterEntry = vector_index::VectorIndexIteratorEntry<std::vector<float>>;
+using MergeFilterPtr = vector_index::VectorLSMMergeFilterPtr<std::vector<float>>;
 
 
 class SimpleVectorLSMKeyValueStorage {
@@ -374,8 +375,12 @@ class VectorLSMTestBase : public hnsw::VectorIndexTestBase {
   struct FilterProxy : public MergeFilter {
     FilterImpl filter;
     explicit FilterProxy(FilterImpl&& impl) : filter(std::move(impl)) {}
-    storage::FilterDecision Filter(VectorId vector_id, Slice payload) override {
-      return filter(vector_id, payload);
+    storage::FilterDecision Filter(const MergeFilterEntry& entry) override {
+      if constexpr (std::is_invocable_v<FilterImpl&, const MergeFilterEntry&>) {
+        return filter(entry);
+      } else {
+        return filter(entry.vector_id, entry.payload);
+      }
     }
   };
 
@@ -803,9 +808,9 @@ MergeFilterPtr VectorLSMTestBase::GetMergeFilter() {
   if (!merge_filter_) {
     SetMergeFilter(storage::FilterDecision::kKeep);
   }
-  auto filter = [this](VectorId vector_id, Slice payload) {
+  auto filter = [this](const MergeFilterEntry& entry) {
     std::lock_guard lock(merge_filter_mutex_);
-    return merge_filter_->Filter(vector_id, payload);
+    return merge_filter_->Filter(entry);
   };
   return std::make_unique<FilterProxy<decltype(filter)>>(std::move(filter));
 }
