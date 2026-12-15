@@ -1,0 +1,123 @@
+# PLAT-24333: create the AWS, GCP, Azure, and Kubernetes providers through yba-mcp.
+# Cloud credentials come by reference (YBA_MCP_* in the harness env), never in a flag.
+name: PLAT-24333 providers
+defaults:
+  K8S_TYPE: custom
+steps:
+  - name: list providers
+    tool: yba_run_read
+    args: {target: "${TARGET}", command: [provider, list], fields: [name, code, uuid]}
+
+  - name: a secret flag is refused before the confirmation
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [provider, aws, create]
+      flags: {name: "ft-${RUN_ID}-refused", secret-access-key: not-a-real-key}
+    expect: {error: takes a secret}
+
+  # AWS: needs YBA_MCP_AWS_ACCESS_KEY_ID and YBA_MCP_AWS_SECRET_ACCESS_KEY.
+  - name: create the AWS provider
+    tags: [aws]
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [provider, aws, create]
+      flags:
+        name: "ft-${RUN_ID}-aws"
+        region: ["region-name=${AWS_REGION}::vpc-id=${AWS_VPC_ID}::sg-id=${AWS_SG_ID}"]
+        zone: ["zone-name=${AWS_ZONE}::region-name=${AWS_REGION}::subnet=${AWS_SUBNET_ID}"]
+    confirm: accept
+    expect:
+      confirm_contains: ["yba provider aws create", "--name=ft-${RUN_ID}-aws",
+        "YBA_MCP_AWS_ACCESS_KEY_ID, YBA_MCP_AWS_SECRET_ACCESS_KEY"]
+    task: {timeout: 20m}
+  - name: describe the AWS provider
+    tags: [aws]
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [provider, describe]
+      flags: {name: "ft-${RUN_ID}-aws"}
+      fields: [name, code, usabilityState]
+    expect: {contains: ["ft-${RUN_ID}-aws", READY]}
+
+  # GCP: needs YBA_MCP_GOOGLE_APPLICATION_CREDENTIALS (path to the service account file).
+  - name: create the GCP provider
+    tags: [gcp]
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [provider, gcp, create]
+      flags:
+        name: "ft-${RUN_ID}-gcp"
+        project-id: "${GCP_PROJECT}"
+        network: "${GCP_NETWORK}"
+        region: ["region-name=${GCP_REGION}::shared-subnet=${GCP_SUBNET}"]
+    confirm: accept
+    expect:
+      confirm_contains: ["yba provider gcp create", "YBA_MCP_GOOGLE_APPLICATION_CREDENTIALS"]
+    task: {timeout: 20m}
+  - name: describe the GCP provider
+    tags: [gcp]
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [provider, describe]
+      flags: {name: "ft-${RUN_ID}-gcp"}
+      fields: [name, code, usabilityState]
+    expect: {contains: ["ft-${RUN_ID}-gcp", READY]}
+
+  # Azure: needs YBA_MCP_AZURE_CLIENT_ID, _CLIENT_SECRET, _SUBSCRIPTION_ID, _TENANT_ID, _RG.
+  - name: create the Azure provider
+    tags: [azure]
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [provider, azure, create]
+      flags:
+        name: "ft-${RUN_ID}-azure"
+        region: ["region-name=${AZURE_REGION}::vnet=${AZURE_VNET}"]
+        zone: ["zone-name=${AZURE_ZONE}::region-name=${AZURE_REGION}::subnet=${AZURE_SUBNET}"]
+    confirm: accept
+    expect:
+      confirm_contains: ["yba provider azure create", "YBA_MCP_AZURE_CLIENT_SECRET"]
+    task: {timeout: 20m}
+  - name: describe the Azure provider
+    tags: [azure]
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [provider, describe]
+      flags: {name: "ft-${RUN_ID}-azure"}
+      fields: [name, code, usabilityState]
+    expect: {contains: ["ft-${RUN_ID}-azure", READY]}
+
+  # Kubernetes: the kubeconfig and pull secret are local files that the CLI sends to YBA.
+  - name: create the Kubernetes provider
+    tags: [k8s]
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [provider, kubernetes, create]
+      flags:
+        name: "ft-${RUN_ID}-k8s"
+        type: "${K8S_TYPE}"
+        kubeconfig-file: "${K8S_KUBECONFIG_FILE}"
+        pull-secret-file: "${K8S_PULL_SECRET_FILE}"
+        region: ["region-name=${K8S_REGION}"]
+        zone: ["zone-name=${K8S_ZONE}::region-name=${K8S_REGION}"]
+    confirm: accept
+    expect:
+      confirm_contains: ["yba provider kubernetes create",
+        "--kubeconfig-file ${K8S_KUBECONFIG_FILE} (reads a local file"]
+    task: {timeout: 20m}
+  - name: describe the Kubernetes provider
+    tags: [k8s]
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [provider, describe]
+      flags: {name: "ft-${RUN_ID}-k8s"}
+      fields: [name, code, usabilityState]
+    expect: {contains: ["ft-${RUN_ID}-k8s", READY]}

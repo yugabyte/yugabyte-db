@@ -1,0 +1,154 @@
+# PLAT-24336: create the AWS, GCP, Azure, HashiCorp Vault, and OCI KMS configs (encryption at
+# rest) through yba-mcp. Each create starts a task. ear oci create is a preview command, so the
+# server runs with --preview.
+name: PLAT-24336 KMS configs
+preview: true
+defaults:
+  GCP_KMS_LOCATION: global
+  VAULT_TRANSIT_MOUNT: transit/
+  VAULT_TRANSIT_KEY: key_yugabyte
+steps:
+  - name: list KMS configs
+    tool: yba_run_read
+    args: {target: "${TARGET}", command: [ear, list], fields: [name, provider, in_use]}
+
+  - name: a secret flag is refused before the confirmation
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [ear, azure, create]
+      flags: {name: "ft-${RUN_ID}-refused", vault-url: "https://none", key-name: none,
+        client-secret: not-a-real-secret}
+    expect: {error: takes a secret}
+
+  # AWS: needs YBA_MCP_AWS_ACCESS_KEY_ID and YBA_MCP_AWS_SECRET_ACCESS_KEY. An existing CMK
+  # keeps the flow from making a new key in the account.
+  - name: create the AWS KMS config
+    tags: [aws]
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [ear, aws, create]
+      flags: {name: "ft-${RUN_ID}-aws", region: "${AWS_KMS_REGION}", cmk-id: "${AWS_CMK_ID}"}
+    confirm: accept
+    expect:
+      confirm_contains: ["yba ear aws create",
+        "YBA_MCP_AWS_ACCESS_KEY_ID, YBA_MCP_AWS_SECRET_ACCESS_KEY"]
+    task: {timeout: 10m}
+  - name: describe the AWS KMS config
+    tags: [aws]
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [ear, describe]
+      flags: {name: "ft-${RUN_ID}-aws"}
+      fields: [name, provider]
+    expect: {contains: ["ft-${RUN_ID}-aws"]}
+
+  # GCP: needs YBA_MCP_GOOGLE_APPLICATION_CREDENTIALS. software keeps the key off HSM.
+  - name: create the GCP KMS config
+    tags: [gcp]
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [ear, gcp, create]
+      flags:
+        name: "ft-${RUN_ID}-gcp"
+        key-ring-name: "${GCP_KEY_RING}"
+        crypto-key-name: "${GCP_CRYPTO_KEY}"
+        location: "${GCP_KMS_LOCATION}"
+        protection-level: software
+    confirm: accept
+    expect:
+      confirm_contains: ["yba ear gcp create", "YBA_MCP_GOOGLE_APPLICATION_CREDENTIALS"]
+    task: {timeout: 10m}
+  - name: describe the GCP KMS config
+    tags: [gcp]
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [ear, describe]
+      flags: {name: "ft-${RUN_ID}-gcp"}
+      fields: [name, provider]
+    expect: {contains: ["ft-${RUN_ID}-gcp"]}
+
+  # Azure: needs YBA_MCP_AZURE_CLIENT_ID, YBA_MCP_AZURE_CLIENT_SECRET, YBA_MCP_AZURE_TENANT_ID.
+  - name: create the Azure KMS config
+    tags: [azure]
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [ear, azure, create]
+      flags:
+        name: "ft-${RUN_ID}-azure"
+        vault-url: "${AZURE_KEY_VAULT_URL}"
+        key-name: "${AZURE_KEY_NAME}"
+    confirm: accept
+    expect:
+      confirm_contains: ["yba ear azure create", "YBA_MCP_AZURE_CLIENT_SECRET"]
+    task: {timeout: 10m}
+  - name: describe the Azure KMS config
+    tags: [azure]
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [ear, describe]
+      flags: {name: "ft-${RUN_ID}-azure"}
+      fields: [name, provider]
+    expect: {contains: ["ft-${RUN_ID}-azure"]}
+
+  # Vault transit: needs YBA_MCP_VAULT_TOKEN. If YBA_MCP_VAULT_ADDR is set, it must equal
+  # VAULT_ADDR here.
+  - name: create the HashiCorp Vault KMS config
+    tags: [vault]
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [ear, hashicorp-vault, create]
+      flags:
+        name: "ft-${RUN_ID}-vault"
+        vault-address: "${VAULT_ADDR}"
+        mount-path: "${VAULT_TRANSIT_MOUNT}"
+        key-name: "${VAULT_TRANSIT_KEY}"
+    confirm: accept
+    expect:
+      confirm_contains: ["yba ear hashicorp-vault create", "YBA_MCP_VAULT_TOKEN",
+        "VAULT_TOKEN goes to --vault-address ${VAULT_ADDR}"]
+    task: {timeout: 10m}
+  - name: describe the HashiCorp Vault KMS config
+    tags: [vault]
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [ear, describe]
+      flags: {name: "ft-${RUN_ID}-vault"}
+      fields: [name, provider]
+    expect: {contains: ["ft-${RUN_ID}-vault"]}
+
+  # OCI: needs YBA_MCP_OCI_FINGERPRINT, YBA_MCP_OCI_PRIVATE_KEY_FILE, YBA_MCP_OCI_TENANCY, and
+  # YBA_MCP_OCI_USER.
+  - name: create the OCI KMS config
+    tags: [oci]
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [ear, oci, create]
+      flags:
+        name: "ft-${RUN_ID}-oci"
+        region: "${OCI_REGION}"
+        compartment-id: "${OCI_COMPARTMENT_ID}"
+        vault-id: "${OCI_VAULT_ID}"
+        key-name: "${OCI_KEY_NAME}"
+    confirm: accept
+    expect:
+      confirm_contains: ["yba ear oci create", "YBA_MCP_OCI_FINGERPRINT"]
+    task: {timeout: 10m}
+  - name: describe the OCI KMS config
+    tags: [oci]
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [ear, describe]
+      flags: {name: "ft-${RUN_ID}-oci"}
+      fields: [name, provider]
+    expect: {contains: ["ft-${RUN_ID}-oci"]}
