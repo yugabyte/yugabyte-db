@@ -1516,7 +1516,7 @@ Status TabletVectorIndexes::ModifyFlushedFrontier(
   for (const auto& vector_index : *list) {
     // An index already flushed at the OpId was stamped with it, e.g. by a restore through
     // docdb::ForceVectorIndexStorageOpId before opening it. No write is assigned the OpId of a
-    // truncate or a restore. Each stamp adds a frontier only chunk, so it is not repeated.
+    // truncate or a restore. Each stamp flushes and waits, so it is not repeated.
     auto flushed_frontier = vector_index->GetFlushedFrontier();
     if (flushed_frontier && flushed_frontier->op_id() == frontier.op_id()) {
       VLOG_WITH_PREFIX(1)

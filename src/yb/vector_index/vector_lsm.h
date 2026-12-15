@@ -201,8 +201,8 @@ class VectorLSM {
   // Returns the (smallest, largest) frontiers over the in-memory state that has not been flushed
   // to disk yet (the mutable chunk and immutable chunks not yet in the manifest).
   storage::UserFrontierRange GetInMemoryFrontiers();
-  // include_without_entries is not used yet: a mutable chunk has new data only with entries or
-  // deletions.
+  // With include_without_entries, a mutable chunk with only frontiers, e.g. of empty inserts, has
+  // new data too.
   storage::FlushAbility GetFlushAbility(
       storage::IncludeMemTableWithoutEntries include_without_entries);
 
@@ -212,7 +212,8 @@ class VectorLSM {
   Status Insert(std::vector<InsertEntry> entries, const VectorLSMInsertContext& context);
 
   // Records `frontiers` as flushed without a chunk file, when nothing is unflushed: the mutable
-  // chunk has no entries and every chunk is in the manifest. Returns false when skipped.
+  // chunk has no entries, deletions or frontiers, and every chunk is in the manifest. Returns false
+  // when skipped.
   Result<bool> AdvanceFlushedFrontier(const storage::UserFrontiers& frontiers);
 
   // Applies `modify` to the frontiers of every chunk, and saves them as a single reset update in a
@@ -380,6 +381,28 @@ class VectorLSM {
       EXCLUDES(mutex_);
   Status AddChunkToManifest(WritableFile& manifest_file, ImmutableChunk& chunk);
 
+  // Adds chunk, then every chunk saved after it, to the manifest, and releases the manifest.
+  Status AddSavedChunksToManifest(WritableFile& manifest_file, ImmutableChunkPtr chunk)
+      EXCLUDES(mutex_);
+
+  // Marks chunk, whose manifest update was just written, as in the manifest. Returns true when the
+  // manifest holds vector_index_max_manifest_updates updates since its last reset.
+  bool ChunkAddedToManifest(const ImmutableChunkPtr& chunk) EXCLUDES(mutex_);
+
+  // The next saved chunk to add to the manifest. Releases the manifest when there is none.
+  ImmutableChunkPtr NextChunkToManifest() EXCLUDES(mutex_);
+
+  // The first chunk of updates_queue_, when it is saved and waits for its manifest update.
+  ImmutableChunkPtr SavedChunkToManifest() const REQUIRES(mutex_);
+
+  // Replaces chunk, just added to the manifest, and the chunk before it with one chunk, when
+  // neither has a file. Their manifest records stay, and Open collapses them the same way.
+  void FoldFilelessChunk(const ImmutableChunkPtr& chunk) REQUIRES(mutex_);
+
+  // Rewrites the manifest as a single reset update of the chunks in it, in a new file, and returns
+  // that file. Requires the manifest to be acquired.
+  Result<WritableFile*> RewriteManifest() EXCLUDES(mutex_);
+
   bool ManifestAcquired() EXCLUDES(mutex_);
   Status AcquireManifest() EXCLUDES(mutex_);
   void ReleaseManifest() EXCLUDES(mutex_);
@@ -399,6 +422,11 @@ class VectorLSM {
   // a larger batch gets a chunk of its own size.
   Status CreateNewMutableChunk(
       size_t num_entries, const VectorLSMInsertContext& context) REQUIRES(mutex_);
+
+  // Whether the mutable chunk has entries or deletions, or with include_without_entries only
+  // frontiers, e.g. of empty inserts.
+  bool MutableChunkHasNewData(storage::IncludeMemTableWithoutEntries include_without_entries) const
+      REQUIRES(mutex_);
 
   struct ChunkIndex {
     VectorIndexPtr index;
@@ -506,6 +534,8 @@ class VectorLSM {
   // May be changed if new manifest file is created (due to absence or compaction).
   size_t next_manifest_file_no_ = 0;
   std::unique_ptr<WritableFile> manifest_file_ GUARDED_BY(mutex_);
+  // The updates in the manifest since its last reset.
+  size_t manifest_updates_ GUARDED_BY(mutex_) = 0;
   // TODO(vector_index): maybe replace writing_manifest_ with a mutex-like object.
   bool writing_manifest_ GUARDED_BY(mutex_) = false;
   std::condition_variable_any writing_manifest_done_cv_;
