@@ -18,5 +18,6 @@ option java_package = "org.yb.vector_index";
 
 message VectorLSMTestFrontierPB {
   bytes vertex_id = 1; // 16 bytes uuid
+  fixed64 history_cutoff = 2;
 }
 

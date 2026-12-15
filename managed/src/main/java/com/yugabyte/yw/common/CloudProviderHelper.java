@@ -707,18 +707,28 @@ public class CloudProviderHelper {
 
   // Fetches the secret secretName from the given namespace, removes
   // Extra metadata and returns the secret object.
-  // Returns null if the secret is not present.
+  // Returns null if no secret name is configured or the secret is not present.
   public Secret getKubernetesPullSecret(String secretName, String namespace) {
+    if (StringUtils.isBlank(secretName)) {
+      return null;
+    }
     Secret pullSecret;
     try {
       pullSecret = kubernetesManagerFactory.getManager().getSecret(null, secretName, namespace);
     } catch (RuntimeException e) {
+      // kubectl reports a missing secret as an error.
       if (e.getMessage().contains("Error from server (NotFound): secrets")) {
         log.debug(
             "The pull secret " + secretName + " is not present, provider won't have this field.");
         return null;
       }
       throw new PlatformServiceException(INTERNAL_SERVER_ERROR, "Unable to fetch the pull secret.");
+    }
+    // The fabric8 client returns null for a missing secret.
+    if (pullSecret == null) {
+      log.debug(
+          "The pull secret " + secretName + " is not present, provider won't have this field.");
+      return null;
     }
     if (pullSecret.getMetadata() == null) {
       log.error(

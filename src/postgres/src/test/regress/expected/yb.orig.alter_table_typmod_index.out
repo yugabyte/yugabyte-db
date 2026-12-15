@@ -329,6 +329,8 @@ CREATE INDEX NONCONCURRENTLY idx_dep_part_incl_b ON dep_test (k) INCLUDE (b) WHE
 -- expressions are not allowed in INCLUDE.
 CREATE INDEX NONCONCURRENTLY idx_dep_incl_expr ON dep_test (k) INCLUDE (lower(b));
 ERROR:  expressions are not supported in included columns
+LINE 1: ...RENTLY idx_dep_incl_expr ON dep_test (k) INCLUDE (lower(b));
+                                                             ^
 INSERT INTO dep_test VALUES (1, 'Abc', 'Def');
 CALL typmod_idx_snapshot('alter b, reuse off', 'idx_dep_expr_a');
 CALL typmod_idx_snapshot('alter b, reuse off', 'idx_dep_part_a');
