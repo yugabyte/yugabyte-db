@@ -1074,9 +1074,28 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
   public void setFlagsForDynamicTablesTest(Map<String, String> tserverFlags,
       Map<String, String> masterFlags, Boolean usePubRefresh, Boolean streamTablesWithoutPrimaryKey)
       throws Exception {
-    tserverFlags.put("allowed_preview_flags_csv",
-        "enable_table_rewrite_for_cdcsdk_table,ysql_yb_enable_cdc_dynamic_partition_tables");
-    tserverFlags.put("ysql_yb_enable_cdc_dynamic_partition_tables", "true");
+    setFlagsForDynamicTablesTest(tserverFlags, masterFlags, usePubRefresh,
+        streamTablesWithoutPrimaryKey, false /* dynamicPartitionTables */);
+  }
+
+  // The dynamic tables setup, plus the preview flag that makes new slots track partition
+  // ATTACH/DETACH.
+  private void setFlagsForDynamicPartitionTablesTest() throws Exception {
+    setFlagsForDynamicTablesTest(super.getTServerFlags(), super.getMasterFlags(),
+        false /* usePubRefresh */, false /* streamTablesWithoutPrimaryKey */,
+        true /* dynamicPartitionTables */);
+  }
+
+  private void setFlagsForDynamicTablesTest(Map<String, String> tserverFlags,
+      Map<String, String> masterFlags, Boolean usePubRefresh, Boolean streamTablesWithoutPrimaryKey,
+      boolean dynamicPartitionTables) throws Exception {
+    String previewFlags = "enable_table_rewrite_for_cdcsdk_table";
+    if (dynamicPartitionTables) {
+      previewFlags += ",ysql_yb_enable_cdc_dynamic_partition_tables";
+      tserverFlags.put("ysql_yb_enable_cdc_dynamic_partition_tables", "true");
+      masterFlags.put("ysql_yb_enable_cdc_dynamic_partition_tables", "true");
+    }
+    tserverFlags.put("allowed_preview_flags_csv", previewFlags);
     tserverFlags.put(
         "ysql_yb_enable_implicit_dynamic_tables_logical_replication",
         "" + !usePubRefresh);
@@ -1086,9 +1105,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     tserverFlags.put(
         "enable_table_rewrite_for_cdcsdk_table", "true");
 
-    masterFlags.put("allowed_preview_flags_csv",
-        "enable_table_rewrite_for_cdcsdk_table,ysql_yb_enable_cdc_dynamic_partition_tables");
-    masterFlags.put("ysql_yb_enable_cdc_dynamic_partition_tables", "true");
+    masterFlags.put("allowed_preview_flags_csv", previewFlags);
     masterFlags.put(
         "ysql_yb_enable_implicit_dynamic_tables_logical_replication",
         "" + !usePubRefresh);
@@ -8788,8 +8805,6 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
       stmt.execute("CREATE TABLE part2 PARTITION OF partitioned_table "
           + "FOR VALUES FROM (100) TO (200)");
       stmt.execute("CREATE PUBLICATION pub_partitioned FOR TABLE partitioned_table");
-      // Created up front: creating tables right after the first slot is dropped races with the
-      // master's async stream cleanup and trips a DCHECK in debug builds.
       stmt.execute("CREATE TABLE pt_one_leaf (a int primary key, b text) "
           + "PARTITION BY RANGE (a)");
       stmt.execute("CREATE TABLE pt_one_leaf_p1 PARTITION OF pt_one_leaf "
@@ -8842,8 +8857,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
 
   @Test
   public void testPartitionedTableAttachPartition() throws Exception {
-    setFlagsForDynamicTablesTest(super.getTServerFlags(), super.getMasterFlags(),
-        false /* usePubRefresh */, false /* streamTablesWithoutPrimaryKey */);
+    setFlagsForDynamicPartitionTablesTest();
 
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("CREATE TABLE pt_attach (a int primary key, b text) "
@@ -8886,8 +8900,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
 
   @Test
   public void testPartitionedTableDetachPartition() throws Exception {
-    setFlagsForDynamicTablesTest(super.getTServerFlags(), super.getMasterFlags(),
-        false /* usePubRefresh */, false /* streamTablesWithoutPrimaryKey */);
+    setFlagsForDynamicPartitionTablesTest();
 
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("CREATE TABLE pt_detach (a int primary key, b text) "
@@ -8930,8 +8943,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
 
   @Test
   public void testPartitionedTableNestedAttachPartition() throws Exception {
-    setFlagsForDynamicTablesTest(super.getTServerFlags(), super.getMasterFlags(),
-        false /* usePubRefresh */, false /* streamTablesWithoutPrimaryKey */);
+    setFlagsForDynamicPartitionTablesTest();
 
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("CREATE TABLE pt_nest (y int, a int, b text, PRIMARY KEY (y, a)) "
@@ -8969,8 +8981,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
 
   @Test
   public void testPartitionedTableNestedDetachMidLevelParent() throws Exception {
-    setFlagsForDynamicTablesTest(super.getTServerFlags(), super.getMasterFlags(),
-        false /* usePubRefresh */, false /* streamTablesWithoutPrimaryKey */);
+    setFlagsForDynamicPartitionTablesTest();
 
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("CREATE TABLE pt_ndet (y int, a int, b text, PRIMARY KEY (y, a)) "
@@ -9028,8 +9039,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
   }
 
   private void testPublishViaPartitionRootAttach(String pluginName) throws Exception {
-    setFlagsForDynamicTablesTest(super.getTServerFlags(), super.getMasterFlags(),
-        false /* usePubRefresh */, false /* streamTablesWithoutPrimaryKey */);
+    setFlagsForDynamicPartitionTablesTest();
 
     // pgoutput does not support replica identity CHANGE, the YB default.
     boolean usePgoutput = pluginName.equals(PG_OUTPUT_PLUGIN_NAME);
@@ -9084,8 +9094,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
   // same leaves are streamed, and ATTACH is still detected after the change.
   @Test
   public void testPartitionedTableAlterPublishViaPartitionRoot() throws Exception {
-    setFlagsForDynamicTablesTest(super.getTServerFlags(), super.getMasterFlags(),
-        false /* usePubRefresh */, false /* streamTablesWithoutPrimaryKey */);
+    setFlagsForDynamicPartitionTablesTest();
 
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("CREATE TABLE pt_avr (a int primary key, b text) PARTITION BY RANGE (a)");
@@ -9134,8 +9143,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
   // standalone table as unpublished before it is attached.
   @Test
   public void testPartitionedTableAttachPartitionColocated() throws Exception {
-    setFlagsForDynamicTablesTest(super.getTServerFlags(), super.getMasterFlags(),
-        false /* usePubRefresh */, false /* streamTablesWithoutPrimaryKey */);
+    setFlagsForDynamicPartitionTablesTest();
 
     try (Statement stmt = connection.createStatement()) {
       stmt.executeUpdate("DROP DATABASE IF EXISTS col_db");
@@ -9189,8 +9197,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
   // only through pub_md_leaf and must go out under its own name.
   @Test
   public void testPartitionedTableDetachPartitionMultiplePublications() throws Exception {
-    setFlagsForDynamicTablesTest(super.getTServerFlags(), super.getMasterFlags(),
-        false /* usePubRefresh */, false /* streamTablesWithoutPrimaryKey */);
+    setFlagsForDynamicPartitionTablesTest();
 
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("CREATE TABLE pt_md (a int primary key, b text) PARTITION BY RANGE (a)");
