@@ -208,8 +208,8 @@ extern HeapTuple ybc_getnext_heaptuple(YbOpaque ybScan, ScanDirection dir);
 extern IndexTuple ybc_getnext_indextuple(YbOpaque ybScan, ScanDirection dir);
 extern bool ybc_getnext_aggslot(IndexScanDesc scan, YbcPgStatement handle,
 								bool index_only_scan);
-extern void ybFetchNext(YbcPgStatement handle, TupleTableSlot *slot,
-						Oid relid);
+extern void ybFetchNext(YbcPgStatement handle, YbOpaque ybScan,
+						TupleTableSlot *slot, Oid relid);
 extern bool yb_scan_apply_next_parallel_range(YbcPgStatement handle,
 											  YbcPgExecParameters *exec_params,
 											  struct YBParallelPartitionKeysData *pscan);

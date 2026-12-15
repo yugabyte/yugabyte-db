@@ -197,3 +197,33 @@ k|v
 1|2
 (1 row)
 
+
+starting permutation: s1_begin_rr s2_begin_rr s1_update s2_nowait_seq s1_commit s2_rollback s1_select
+step s1_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step s2_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step s1_update: UPDATE nowait_t SET v = v + 1 WHERE k = 1;
+step s2_nowait_seq: SELECT * FROM nowait_t FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "nowait_t"
+step s1_commit: COMMIT;
+step s2_rollback: ROLLBACK;
+step s1_select: SELECT * FROM nowait_t;
+k|v
+-+-
+1|2
+(1 row)
+
+
+starting permutation: s1_begin_rr s2_begin_sr s1_update s2_nowait_seq s1_commit s2_rollback s1_select
+step s1_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step s2_begin_sr: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step s1_update: UPDATE nowait_t SET v = v + 1 WHERE k = 1;
+step s2_nowait_seq: SELECT * FROM nowait_t FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "nowait_t"
+step s1_commit: COMMIT;
+step s2_rollback: ROLLBACK;
+step s1_select: SELECT * FROM nowait_t;
+k|v
+-+-
+1|2
+(1 row)
+

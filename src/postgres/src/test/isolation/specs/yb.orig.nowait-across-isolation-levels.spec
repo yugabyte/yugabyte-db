@@ -26,6 +26,7 @@ step "s2_begin_rc"	{ BEGIN ISOLATION LEVEL READ COMMITTED; }
 step "s2_begin_rr"	{ BEGIN ISOLATION LEVEL REPEATABLE READ; }
 step "s2_begin_sr"	{ BEGIN ISOLATION LEVEL SERIALIZABLE; }
 step "s2_nowait"	{ SELECT * FROM nowait_t WHERE k = 1 FOR UPDATE NOWAIT; }
+step "s2_nowait_seq"	{ SELECT * FROM nowait_t FOR UPDATE NOWAIT; }
 step "s2_rollback"	{ ROLLBACK; }
 
 permutation "s1_begin_rc" "s2_begin_rc" "s1_update" "s2_nowait" "s1_commit" "s2_rollback" "s1_select"
@@ -42,3 +43,7 @@ permutation "s1_begin_sr" "s2_begin_sr" "s1_update" "s2_nowait" "s1_commit" "s2_
 permutation "s1_begin_rr" "s2_begin_rc" "s1_lock" "s2_nowait" "s1_update" "s1_commit" "s2_rollback" "s1_select"
 permutation "s1_begin_rr" "s2_begin_rr" "s1_lock" "s2_nowait" "s1_update" "s1_commit" "s2_rollback" "s1_select"
 permutation "s1_begin_sr" "s2_begin_sr" "s1_lock" "s2_nowait" "s1_update" "s1_commit" "s2_rollback" "s1_select"
+
+# A seq scan, whose fetch path differs from the primary key lookup's.
+permutation "s1_begin_rr" "s2_begin_rr" "s1_update" "s2_nowait_seq" "s1_commit" "s2_rollback" "s1_select"
+permutation "s1_begin_rr" "s2_begin_sr" "s1_update" "s2_nowait_seq" "s1_commit" "s2_rollback" "s1_select"
