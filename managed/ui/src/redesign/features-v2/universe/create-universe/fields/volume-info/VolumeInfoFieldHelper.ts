@@ -282,21 +282,27 @@ export const getBaselineDiskLimitWarnings = (
   if (!storageType || !numVolumes) return warnings;
 
   const limits = getBaselineDiskLimits(instance.instanceTypeDetails, storageType);
+  // On AWS the root volume has the same storage type and gets the same provisioned IOPS
+  // and throughput as the data volumes (ybops aws/utils.py create_instance), and the
+  // instance baseline covers every attached EBS volume, so it counts toward the totals.
+  const provisionedVolumes = instance.providerCode === CloudType.aws ? numVolumes + 1 : numVolumes;
 
-  // Backend stores MB/s; throughput is entered in MiB/s.
-  const baselineMiBps = limits?.throughputMBps
-    ? (limits.throughputMBps * 1_000_000) / 1_048_576
-    : null;
-  const totalThroughput = numVolumes * (deviceInfo?.throughput ?? 0);
+  // Baselines are stored in MB/s. AWS throughput is entered in MiB/s, so convert the
+  // baseline for AWS; GCP and Azure throughput is entered in MB/s and compared as is.
+  const baselineThroughput =
+    limits?.throughputMBps && instance.providerCode === CloudType.aws
+      ? (limits.throughputMBps * 1_000_000) / 1_048_576
+      : limits?.throughputMBps;
+  const totalThroughput = provisionedVolumes * (deviceInfo?.throughput ?? 0);
   if (
     getThroughputByStorageType(storageType) !== null &&
-    baselineMiBps &&
-    totalThroughput > baselineMiBps
+    baselineThroughput &&
+    totalThroughput > baselineThroughput
   ) {
-    warnings.throughput = { requested: totalThroughput, baseline: baselineMiBps };
+    warnings.throughput = { requested: totalThroughput, baseline: baselineThroughput };
   }
 
-  const totalIops = numVolumes * (deviceInfo?.diskIops ?? 0);
+  const totalIops = provisionedVolumes * (deviceInfo?.diskIops ?? 0);
   if (getIopsByStorageType(storageType) !== null && limits?.iops && totalIops > limits.iops) {
     warnings.iops = { requested: totalIops, baseline: limits.iops };
   }

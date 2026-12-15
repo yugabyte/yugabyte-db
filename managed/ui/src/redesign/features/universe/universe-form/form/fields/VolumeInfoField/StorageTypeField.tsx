@@ -15,6 +15,8 @@ import {
 import { UniverseFormContext } from '../../../UniverseFormContainer';
 import { IsOsPatchingEnabled } from '../../../../../../../components/configRedesign/providerRedesign/components/linuxVersionCatalog/LinuxVersionUtils';
 import {
+  BaselineDiskLimitExceeded,
+  getBaselineDiskLimitWarnings,
   getThroughputByStorageType,
   getStorageTypeOptions,
   getIopsByStorageType,
@@ -30,6 +32,7 @@ import {
   MASTER_DEVICE_INFO_FIELD,
   PROVIDER_FIELD,
   INSTANCE_TYPE_FIELD,
+  MASTER_INSTANCE_TYPE_FIELD,
   CPU_ARCHITECTURE_FIELD
 } from '../../../utils/constants';
 
@@ -76,6 +79,7 @@ export const StorageTypeField: FC<StorageTypeFieldProps> = ({ isViewMode, isEdit
   const masterFieldValue = useWatch({ name: MASTER_DEVICE_INFO_FIELD });
   const provider = useWatch({ name: PROVIDER_FIELD });
   const instanceType = useWatch({ name: INSTANCE_TYPE_FIELD });
+  const masterInstanceType = useWatch({ name: MASTER_INSTANCE_TYPE_FIELD });
   const cpuArch = useWatch({ name: CPU_ARCHITECTURE_FIELD });
   const { setValue } = useFormContext<UniverseFormData>();
   const { disableStorageType } = useVolumeControls(isEditMode, updateOptions);
@@ -140,6 +144,16 @@ export const StorageTypeField: FC<StorageTypeFieldProps> = ({ isViewMode, isEdit
 
   const instance = instanceTypes?.find((item) => item.instanceTypeCode === instanceType);
   if (!instance) return null;
+  const masterInstance = instanceTypes?.find(
+    (item) => item.instanceTypeCode === masterInstanceType
+  );
+
+  // Storage type, IOPS and throughput are shared, but master and TServer nodes can use
+  // different instance types and volume counts, so check each against its own baseline.
+  const tserverLimitWarnings = getBaselineDiskLimitWarnings(instance, fieldValue);
+  const masterLimitWarnings: ReturnType<typeof getBaselineDiskLimitWarnings> = masterInstance
+    ? getBaselineDiskLimitWarnings(masterInstance, masterFieldValue)
+    : {};
 
   const storageType = fieldValue.storageType;
 
@@ -309,6 +323,47 @@ export const StorageTypeField: FC<StorageTypeFieldProps> = ({ isViewMode, isEdit
     });
   };
 
+  const renderBaselineLimitWarnings = (metric: 'iops' | 'throughput', messageKey: string) => {
+    const tserverExceeded = tserverLimitWarnings[metric];
+    const masterExceeded = masterLimitWarnings[metric];
+    const formatMessage = (exceeded: BaselineDiskLimitExceeded) =>
+      t(messageKey, {
+        requested: exceeded.requested,
+        baseline: Math.floor(exceeded.baseline),
+        unit:
+          provider?.code === CloudType.aws
+            ? t('universeForm.instanceConfig.throughputUnitAws')
+            : t('universeForm.instanceConfig.throughputUnit')
+      });
+    const forServer = (server: string, exceeded: BaselineDiskLimitExceeded) =>
+      t('universeForm.instanceConfig.baselineExceededForServer', {
+        server,
+        message: formatMessage(exceeded)
+      });
+
+    const messages: string[] = [];
+    if (
+      tserverExceeded &&
+      masterExceeded &&
+      tserverExceeded.requested === masterExceeded.requested &&
+      Math.floor(tserverExceeded.baseline) === Math.floor(masterExceeded.baseline)
+    ) {
+      messages.push(formatMessage(tserverExceeded));
+    } else {
+      if (tserverExceeded) messages.push(forServer(t('universeForm.tserver'), tserverExceeded));
+      if (masterExceeded) messages.push(forServer(t('universeForm.master'), masterExceeded));
+    }
+    return messages.map((message) => (
+      <Grid container spacing={2} key={message}>
+        <Grid item lg={6}>
+          <Box mt={1}>
+            <YBHelper variant={YBHelperVariants.warning}>{message}</YBHelper>
+          </Box>
+        </Grid>
+      </Grid>
+    ));
+  };
+
   return (
     <Box display="flex" width="100%" flexDirection="column">
       <Box>
@@ -320,7 +375,15 @@ export const StorageTypeField: FC<StorageTypeFieldProps> = ({ isViewMode, isEdit
         {fieldValue.storageType && (
           <Box mt={2}>
             {renderDiskIops()}
+            {renderBaselineLimitWarnings(
+              'iops',
+              'universeForm.instanceConfig.baselineIopsExceeded'
+            )}
             {renderThroughput()}
+            {renderBaselineLimitWarnings(
+              'throughput',
+              'universeForm.instanceConfig.baselineThroughputExceeded'
+            )}
           </Box>
         )}
       </Box>

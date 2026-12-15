@@ -533,7 +533,11 @@ export const VolumeInfoField: FC<VolumeInfoFieldProps> = ({
             <YBHelper variant={YBHelperVariants.warning}>
               {t(messageKey, {
                 requested: exceeded.requested,
-                baseline: Math.floor(exceeded.baseline)
+                baseline: Math.floor(exceeded.baseline),
+                unit:
+                  provider?.code === CloudType.aws
+                    ? t('universeForm.instanceConfig.throughputUnitAws')
+                    : t('universeForm.instanceConfig.throughputUnit')
               })}
             </YBHelper>
           </Box>
