@@ -1126,15 +1126,6 @@ Default: `900` (15 minutes)
 
 If `cdc_min_replicated_index` hasn't been replicated in this amount of time, we reset its value to max int64 to avoid retaining any logs.
 
-##### --timestamp_history_retention_interval_sec
-
-{{% tags/wrap %}}
-
-Default: `900` (15 minutes)
-{{% /tags/wrap %}}
-
-Time interval (in seconds) to retain history or older versions of data.
-
 ##### --update_min_cdc_indices_interval_secs
 
 {{% tags/wrap %}}
