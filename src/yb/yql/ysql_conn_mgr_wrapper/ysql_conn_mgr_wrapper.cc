@@ -294,10 +294,12 @@ namespace yb {
 namespace ysql_conn_mgr_wrapper {
 
 YsqlConnMgrWrapper::YsqlConnMgrWrapper(
-    const YsqlConnMgrConf& conf, key_t stat_shm_key, PgProcessStartWaiter pg_start_waiter)
+    const YsqlConnMgrConf& conf, key_t stat_shm_key, PgProcessStartWaiter pg_start_waiter,
+    bool stats_shm_removed)
     : conf_(std::move(conf)),
       stat_shm_key_(std::move(stat_shm_key)),
-      pg_start_waiter_(std::move(pg_start_waiter)) {}
+      pg_start_waiter_(std::move(pg_start_waiter)),
+      stats_shm_removed_(stats_shm_removed) {}
 
 std::string YsqlConnMgrWrapper::GetYsqlConnMgrExecutablePath() {
   return JoinPathSegments(yb::env_util::GetRootDir("bin"), "bin", "odyssey");
@@ -336,6 +338,10 @@ Status YsqlConnMgrWrapper::MarkStatsSlotsFree() {
 }
 
 Status YsqlConnMgrWrapper::Start() {
+  if (stats_shm_removed_) {
+    return STATUS(IllegalState, "The tserver is shutting down and has removed the stats segment");
+  }
+
   // The supervisor gets here only once the previous connection manager process, if any, has
   // exited, so the stats it left behind describe pools that no longer exist. Drop them before
   // any step that can fail: otherwise they would be reported for as long as the next process
@@ -485,7 +491,8 @@ YsqlConnMgrSupervisor::YsqlConnMgrSupervisor(
       pg_start_waiter_(std::move(pg_start_waiter)) {}
 
 std::shared_ptr<ProcessWrapper> YsqlConnMgrSupervisor::CreateProcessWrapper() {
-  return std::make_shared<YsqlConnMgrWrapper>(conf_, stat_shm_key_, pg_start_waiter_);
+  return std::make_shared<YsqlConnMgrWrapper>(
+      conf_, stat_shm_key_, pg_start_waiter_, stats_shm_removed_);
 }
 
 void YsqlConnMgrSupervisor::UpdateAndReloadConfig() {

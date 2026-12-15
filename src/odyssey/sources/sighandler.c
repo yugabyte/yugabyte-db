@@ -48,49 +48,39 @@ static inline void od_system_cleanup(od_system_t *system)
 static inline void yb_stats_shmem_cleanup(od_instance_t *instance)
 {
 	char *stats_shm_key = getenv(YSQL_CONN_MGR_SHMEM_KEY_ENV_NAME);
-	if (stats_shm_key == NULL)
+	if (stats_shm_key == NULL || instance->yb_stats == NULL)
 		return;
 
-	// It is a good practice to detach the shared memory before deleting it, but not mandatory.
-	// So continue execution irrespective of the error while detaching.
-	if (instance->yb_stats != NULL && shmdt(instance->yb_stats) < 0) {
+	/*
+	 * YB: The yb-tserver owns the segment. It keeps it across a restart of
+	 * this process, which only attaches to it, and removes it when it shuts
+	 * down. Remove it here only once the yb-tserver is gone, in case it died
+	 * without removing it: this process has then been reparented.
+	 *
+	 * By id, not by key: if the yb-tserver did remove the segment, its key is
+	 * free and another yb-tserver on this host may be using it. And before
+	 * detaching: the id cannot go to a new segment while this process is
+	 * attached to the old one.
+	 */
+	if (getppid() != instance->yb_parent_pid) {
+		int shmid = instance->yb_stats_shmid;
+
+		if (shmctl(shmid, IPC_RMID, 0) == -1)
+			od_error(
+				&instance->logger, "stats shmem cleanup", NULL, NULL,
+				"Unable to delete the shared memeory segment related with stats, %s",
+				strerror(errno));
+		else
+			od_log(&instance->logger, "stats shmem cleanup", NULL, NULL,
+			       "Deleted the shared memory segment with id %d", shmid);
+	}
+
+	if (shmdt(instance->yb_stats) < 0) {
 		od_error(
 			&instance->logger, "stats shmem cleanup", NULL, NULL,
 			"Got error while detaching the stats in the shared memory, %s",
 			strerror(errno));
 	}
-
-	/*
-	 * YB: The yb-tserver owns the segment. It keeps it across a restart of
-	 * this process, which only attaches to it, and removes it when it shuts
-	 * down. Remove it here only if the yb-tserver died before it could: this
-	 * process has then been reparented.
-	 */
-	if (getppid() == instance->yb_parent_pid)
-		return;
-
-	int shmid = shmget(atoi(stats_shm_key), 0, 0);
-	if (shmid == -1) {
-		/* YB: The yb-tserver removed it before it died. */
-		if (errno == ENOENT)
-			return;
-		od_error(
-			&instance->logger, "stats shmem cleanup", NULL, NULL,
-			"Unable to delete the shared memeory segment related with stats, %s",
-			strerror(errno));
-		return;
-	}
-
-	if (shmctl(shmid, IPC_RMID, 0) == -1) {
-		od_error(
-			&instance->logger, "stats shmem cleanup", NULL, NULL,
-			"Unable to delete the shared memeory segment related with stats, %s",
-			strerror(errno));
-		return;
-	}
-
-	od_log(&instance->logger, "stats shmem cleanup", NULL, NULL,
-	       "Deleted the shared memory segment with id %d", shmid);
 }
 
 /*

@@ -1968,7 +1968,8 @@ void PgSupervisor::RemoveYsqlConnManagerStatsShm() {
     LOG(WARNING) << "Unable to remove the Ysql Connection Manager stats shared memory segment "
                  << "with key " << ysql_conn_mgr_stats_shmem_key_ << ": " << ErrnoToString(errno);
   }
-  ysql_conn_mgr_stats_shmem_key_ = 0;
+  // The key is kept. If it were reset, GetYsqlConnManagerStatsShmkey() would create a new segment
+  // for a Postgres that is restarted before this supervisor is stopped.
 }
 
 }  // namespace pgwrapper

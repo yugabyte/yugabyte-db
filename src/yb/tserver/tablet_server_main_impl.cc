@@ -422,6 +422,9 @@ Status StartServices(Services& services) {
 Status ShutdownServicesImpl(Services& services) {
   // Done first: whatever stops this process may kill it before the shutdown completes, as
   // yugabyted does. Processes attached to the segment keep using it until they exit.
+  if (services.ysql_conn_mgr_supervisor) {
+    services.ysql_conn_mgr_supervisor->SetStatsShmRemoved();
+  }
   if (services.pg_supervisor) {
     services.pg_supervisor->RemoveYsqlConnManagerStatsShm();
   }

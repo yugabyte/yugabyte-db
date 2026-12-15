@@ -12,6 +12,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include "yb/yql/process_wrapper/common_config.h"
 #include "yb/yql/process_wrapper/process_wrapper.h"
 
@@ -76,7 +78,8 @@ class YsqlConnMgrWrapper : public yb::ProcessWrapper {
   using PgProcessStartWaiter = std::function<Status(MonoDelta)>;
 
   YsqlConnMgrWrapper(
-      const YsqlConnMgrConf& conf, key_t stat_shm_key, PgProcessStartWaiter pg_start_waiter);
+      const YsqlConnMgrConf& conf, key_t stat_shm_key, PgProcessStartWaiter pg_start_waiter,
+      bool stats_shm_removed = false);
   Status PreflightCheck() override;
   Status Start() override;
 
@@ -86,6 +89,7 @@ class YsqlConnMgrWrapper : public yb::ProcessWrapper {
   YsqlConnMgrConf conf_;
   key_t stat_shm_key_;
   PgProcessStartWaiter pg_start_waiter_;
+  const bool stats_shm_removed_;
 
   Status ReloadConfig() override;
   Status UpdateAndReloadConfig() override;
@@ -105,6 +109,11 @@ class YsqlConnMgrSupervisor : public yb::ProcessSupervisor {
   void UpdateAndReloadConfig();
   Status StartIfNotStarted();
 
+  // The tserver calls this right before it removes the stats segment. No connection manager is
+  // started after that: it would look the segment up by its key, which another tserver on the
+  // host may have taken by then.
+  void SetStatsShmRemoved() { stats_shm_removed_ = true; }
+
  private:
   Status RegisterFlagChangeNotifications() REQUIRES(mtx_);
   Status RegisterReloadConfigCallback(const void* flag_ptr) REQUIRES(mtx_);
@@ -115,6 +124,7 @@ class YsqlConnMgrSupervisor : public yb::ProcessSupervisor {
 
   YsqlConnMgrConf conf_;
   key_t stat_shm_key_;
+  std::atomic<bool> stats_shm_removed_{false};
   YsqlConnMgrWrapper::PgProcessStartWaiter pg_start_waiter_;
   std::vector<FlagCallbackRegistration> flag_callbacks_ GUARDED_BY(mtx_);
   std::string GetProcessName() override {
