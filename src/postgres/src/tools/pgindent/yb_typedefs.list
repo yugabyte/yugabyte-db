@@ -187,6 +187,7 @@ YbPlanStatePtr
 YbPrefetcherStarterFunctor
 YbPrefetcherStarterNoCache
 YbPrefetcherStarterWithCache
+YbProbeTime
 YbProcState
 YbPushdownExprs
 YbQdPgssStoreKind

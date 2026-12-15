@@ -79,6 +79,7 @@
 #include "catalog/pg_statistic_d.h"
 #include "catalog/pg_statistic_ext_d.h"
 #include "catalog/pg_statistic_ext_data_d.h"
+#include "catalog/pg_subscription_d.h"
 #include "catalog/pg_tablespace.h"
 #include "catalog/pg_trigger.h"
 #include "catalog/pg_type.h"
@@ -135,6 +136,7 @@
 #include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/catcache.h"
 #include "utils/datum.h"
 #include "utils/fmgroids.h"
 #include "utils/guc_hooks.h"
@@ -2465,6 +2467,8 @@ bool		yb_disable_parallel_query_in_ddl = true;
 bool		yb_enable_advanced_index_cond_fold = true;
 bool		yb_enable_pg_subscription = false;
 int			yb_insert_on_conflict_read_batch_size = 1024;
+int			yb_subscription_reread_interval_ms = 10000; /* 10 s */
+int			yb_subscription_takeover_probe_interval_ms = 60000; /* 60 s */
 bool		yb_enable_fkey_catcache = true;
 bool		yb_enable_fkey_batched_docdb_lookup_when_types_mismatch = true;
 bool		yb_enable_nop_alter_role_optimization = true;
@@ -4537,7 +4541,6 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 		case T_DropOwnedStmt:
 		case T_DropReplicationSlotCmd:
 		case T_DropRoleStmt:
-		case T_DropSubscriptionStmt:
 		case T_DropTableSpaceStmt:
 		case T_DropUserMappingStmt:
 			break;
@@ -4621,13 +4624,11 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 		case T_AlterObjectSchemaStmt:
 		case T_AlterOpFamilyStmt:
 		case T_AlterOperatorStmt:
-		case T_AlterOwnerStmt:
 		case T_AlterPolicyStmt:
 		case T_AlterPublicationStmt:
 		case T_AlterRoleSetStmt:
 		case T_AlterSeqStmt:
 		case T_AlterStatsStmt:
-		case T_AlterSubscriptionStmt:
 		case T_AlterSystemStmt:
 		case T_AlterTSConfigurationStmt:
 		case T_AlterTSDictionaryStmt:
@@ -4638,6 +4639,29 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 		case T_AlternativeSubPlan:
 		case T_ReassignOwnedStmt:
 		case T_AlterTypeStmt:
+			break;
+
+		case T_AlterOwnerStmt:
+			/* See T_AlterSubscriptionStmt. */
+			if (castNode(AlterOwnerStmt, parsetree)->objectType ==
+				OBJECT_SUBSCRIPTION)
+			{
+				is_breaking_change = false;
+				is_version_increment = true;
+			}
+			break;
+
+		case T_AlterSubscriptionStmt:
+		case T_DropSubscriptionStmt:
+			/*
+			 * Changes no user table metadata, so concurrent transactions
+			 * need not abort.  Apply workers on other nodes re-read
+			 * pg_subscription only once the catalog version changes, so the
+			 * bump must not depend on
+			 * yb_always_increment_catalog_version_on_ddl.
+			 */
+			is_breaking_change = false;
+			is_version_increment = true;
 			break;
 
 		case T_AlterRoleStmt:
@@ -4725,6 +4749,12 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 					is_version_increment = false;
 					is_altering_existing_data = true;
 					YBMarkTxnUsesTempRelAndSetTxnId();
+				}
+				/* See T_AlterSubscriptionStmt. */
+				if (stmt->renameType == OBJECT_SUBSCRIPTION)
+				{
+					is_breaking_change = false;
+					is_version_increment = true;
 				}
 				break;
 			}
@@ -11665,4 +11695,70 @@ YbGetFederatedForeignTableBackingRelid(Oid ft_relid)
 		return InvalidOid;
 
 	return get_relname_relid(table_name, namespace_oid);
+}
+
+/*
+ * Lock id guarding which node's apply worker runs subscription subid.  Built
+ * like the replication slot lock (YbBuildReplicationSlotLockTag), so the two
+ * internal advisory lock kinds share one encoding.
+ */
+YbcAdvisoryLockId
+YbSubscriptionAdvisoryLockId(Oid subid)
+{
+	LOCKTAG		tag;
+
+	SET_LOCKTAG_ADVISORY(tag,
+						 YB_INTERNAL_ADVISORY_LOCK_DB_OID,
+						 ADVISORY_LOCK_CLASSID_SUBSCRIPTION,
+						 subid,
+						 /* objsubid= */ 2);
+	return GetYBAdvisoryLockId(tag);
+}
+
+/*
+ * Catch a background worker's catalog state up between transactions, as
+ * PostgresMain does before each statement and a background worker never
+ * does: reset the catalog read time in legacy catalog mode, and refresh the
+ * caches to the shared catalog version where AcceptInvalidationMessages will
+ * not (without object locking or invalidation messages).  Call it outside a
+ * transaction.
+ */
+void
+YbEnsureFreshCatalog(void)
+{
+	if (!IsYugaByteEnabled())
+		return;
+
+	if (YBCIsLegacyModeForCatalogOps())
+		YbInvalidateCatalogSnapshot();
+	if (!YbUsingObjectLocksLocally() || !YbIsInvalidationMessageEnabled())
+		YbMaybeRefreshCache();
+}
+
+/*
+ * Make the next catalog read see the latest committed state: drop the pinned
+ * catalog read time and the catalog snapshot's read point.  For catalog rows
+ * written without a catalog version bump, such as pg_subscription_rel.
+ */
+void
+YbResetCatalogReadState(void)
+{
+	YbInvalidateCatalogSnapshot();
+	YbResetTransactionReadPoint(true /* is_catalog_snapshot */ );
+}
+
+/*
+ * Drop this backend's cached pg_subscription rows and catalog read point, so
+ * the next lookup reads the row as committed now.  Call it before a
+ * read-modify-write of a pg_subscription row outside subscription DDL.  YB
+ * writes back every column of an updated catalog row, so writing a stale
+ * cached row would silently undo an ALTER SUBSCRIPTION that another node
+ * committed after this backend cached the row.  PG fails with "tuple
+ * concurrently updated" there instead.
+ */
+void
+YbFlushSubscriptionCache(void)
+{
+	YbResetCatalogReadState();
+	CatalogCacheFlushCatalog(SubscriptionRelationId);
 }
