@@ -57,7 +57,6 @@
 #include "utils/timeout.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 
-
 /* GUC variables */
 int			max_locks_per_xact; /* used to set the lock table size */
 bool		log_lock_failures = false;
