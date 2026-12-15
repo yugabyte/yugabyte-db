@@ -28,4 +28,5 @@ var listNFSStorageConfigurationCmd = &cobra.Command{
 
 func init() {
 	listNFSStorageConfigurationCmd.Flags().SortFlags = false
+	storageconfigurationutil.AddListPagingFlags(listNFSStorageConfigurationCmd)
 }

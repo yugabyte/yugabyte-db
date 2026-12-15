@@ -19,7 +19,9 @@ yba storage-config azure list
 ### Options
 
 ```
-  -h, --help   help for list
+      --offset int32   This is a preview flag (may change in future). [Optional] Number of storage configurations to skip from the start of the list. For example, --offset 200 --limit 100 lists storage configurations 201 to 300.
+      --limit int      This is a preview flag (may change in future). [Optional] Maximum number of storage configurations to list. The default, 0, lists all storage configurations.
+  -h, --help           help for list
 ```
 
 ### Options inherited from parent commands

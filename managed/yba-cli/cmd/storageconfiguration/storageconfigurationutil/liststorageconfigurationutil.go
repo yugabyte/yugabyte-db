@@ -19,9 +19,32 @@ import (
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter/storageconfiguration"
 )
 
+// ListStorageConfigurationUtil executes the list storage configuration command
 func ListStorageConfigurationUtil(cmd *cobra.Command, commandCall, storageCode string) {
 	authAPI := ybaAuthClient.NewAuthAPIClientAndCustomer()
 
+	storageConfigs := listStorageConfigs(cmd, authAPI, commandCall, storageCode)
+
+	storageCtx := formatter.Context{
+		Command: "list",
+		Output:  os.Stdout,
+		Format:  storageconfiguration.NewStorageConfigFormat(viper.GetString("output")),
+	}
+	if len(storageConfigs) < 1 {
+		util.LogEmptyList("No storage configurations found\n")
+		return
+	}
+	storageconfiguration.Write(storageCtx, storageConfigs)
+
+}
+
+// listStorageConfigs reads the storage configurations in one v1 call. With PREVIEW on, the
+// paging flags apply on the client: a server page would need one more call per item.
+func listStorageConfigs(
+	cmd *cobra.Command,
+	authAPI *ybaAuthClient.AuthAPIClient,
+	commandCall, storageCode string,
+) []ybaclient.CustomerConfigUI {
 	storageListRequest := authAPI.GetListOfCustomerConfig()
 
 	r, response, err := storageListRequest.Execute()
@@ -54,6 +77,11 @@ func ListStorageConfigurationUtil(cmd *cobra.Command, commandCall, storageCode s
 		}
 		storageConfigs = storageConfigsName
 	}
+	if util.IsFeatureFlagEnabled(util.PREVIEW) {
+		// YBA returns them in no fixed order. The code groups below keep this order.
+		util.SortByName(storageConfigs, (*ybaclient.CustomerConfigUI).GetConfigName,
+			(*ybaclient.CustomerConfigUI).GetConfigUUID)
+	}
 	var codes []string
 	if !util.IsEmptyString(storageCode) {
 		codes = []string{strings.ToUpper(storageCode)}
@@ -77,20 +105,14 @@ func ListStorageConfigurationUtil(cmd *cobra.Command, commandCall, storageCode s
 		}
 	}
 	storageConfigs = storageConfigsCode
-
-	storageCtx := formatter.Context{
-		Command: "list",
-		Output:  os.Stdout,
-		Format:  storageconfiguration.NewStorageConfigFormat(viper.GetString("output")),
+	if util.IsFeatureFlagEnabled(util.PREVIEW) {
+		storageConfigs = util.ListSlice(cmd, "storage configurations", storageConfigs)
 	}
-	if len(storageConfigs) < 1 {
-		if util.IsOutputType(formatter.TableFormatKey) {
-			logrus.Info("No storage configurations found\n")
-		} else {
-			logrus.Info("[]\n")
-		}
-		return
-	}
-	storageconfiguration.Write(storageCtx, storageConfigs)
+	return storageConfigs
+}
 
+// AddListPagingFlags adds --offset and --limit to a storage configuration list command when
+// PREVIEW is on
+func AddListPagingFlags(cmd *cobra.Command) {
+	util.AddPreviewPagingFlags(cmd, "storage configurations", "", false)
 }

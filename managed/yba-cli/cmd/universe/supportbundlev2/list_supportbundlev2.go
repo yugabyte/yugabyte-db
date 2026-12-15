@@ -37,10 +37,7 @@ yba universe support-bundlev2 list`,
 			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 
-		bundles, err := listSupportBundlesV2(target)
-		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
-		}
+		bundles := listSupportBundlesV2(cmd, target)
 
 		if !target.ybaOnly {
 			supportbundle.Universe = target.universe
@@ -61,22 +58,19 @@ yba universe support-bundlev2 list`,
 	},
 }
 
-// supportBundleV2PageSize is the maximum page size the paged list API accepts.
-const supportBundleV2PageSize = 500
-
-func listSupportBundlesV2(target *supportBundleV2Target) ([]ybaclient.SupportBundle, error) {
-	bundles := make([]ybaclient.SupportBundle, 0)
-	offset := int32(0)
-
-	for {
+func listSupportBundlesV2(
+	cmd *cobra.Command,
+	target *supportBundleV2Target,
+) []ybaclient.SupportBundle {
+	fetch := func(offset, limit int32) ([]ybaclient.SupportBundle, bool, error) {
 		query := ybav2client.PaginationSpec{
 			Offset:    ybav2client.PtrInt32(offset),
-			Limit:     ybav2client.PtrInt32(supportBundleV2PageSize),
+			Limit:     ybav2client.PtrInt32(limit),
 			Direction: ybav2client.PtrString("DESC"),
 		}
 		reqBytes, err := json.Marshal(query)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 
 		var respBytes []byte
@@ -86,22 +80,21 @@ func listSupportBundlesV2(target *supportBundleV2Target) ([]ybaclient.SupportBun
 			respBytes, err = target.authAPI.ListSupportBundleV2Raw(target.targetUUID, reqBytes)
 		}
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 
 		page, err := parseSupportBundlePage(respBytes)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
+		bundles := make([]ybaclient.SupportBundle, 0, len(page.Entities))
 		for _, entity := range page.Entities {
 			bundles = append(bundles, supportBundleV2ToClient(entity))
 		}
-
-		if !page.GetHasNext() || len(page.Entities) == 0 {
-			return bundles, nil
-		}
-		offset += int32(len(page.Entities))
+		return bundles, page.GetHasNext(), nil
 	}
+	return util.ListPages(cmd, "support bundles", false, fetch,
+		func(b ybaclient.SupportBundle) string { return b.GetBundleUUID() })
 }
 
 // parseSupportBundlePage decodes one page of the paged-list response. restAPICall turns a non-2xx

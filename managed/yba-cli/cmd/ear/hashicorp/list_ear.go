@@ -25,4 +25,5 @@ var listHashicorpVaultEARCmd = &cobra.Command{
 
 func init() {
 	listHashicorpVaultEARCmd.Flags().SortFlags = false
+	earutil.AddListPagingFlags(listHashicorpVaultEARCmd)
 }

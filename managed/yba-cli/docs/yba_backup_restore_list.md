@@ -22,7 +22,10 @@ yba backup restore list --universe-uuids <universe-uuid-1>,<universe-uuid-2> \
 ```
       --universe-uuids string   [Optional] Comma separated list of universe uuids
       --universe-names string   [Optional] Comma separated list of universe names
-  -f, --force                   [Optional] Bypass the prompt for non-interactive usage.
+  -f, --force                   [Optional] Bypass the prompt for non-interactive usage. With paging, all pages are listed without a prompt, and this flag is ignored.
+      --offset int32            This is a preview flag (may change in future). [Optional] Number of restores to skip from the start of the list. For example, --offset 200 --limit 100 lists restores 201 to 300.
+      --limit int               This is a preview flag (may change in future). [Optional] Maximum number of restores to list. The default, 0, lists all restores.
+      --page-size int32         This is a preview flag (may change in future). [Optional] Number of restores in one request to YugabyteDB Anywhere, from 1 to 500. (default 100)
   -h, --help                    help for list
 ```
 
