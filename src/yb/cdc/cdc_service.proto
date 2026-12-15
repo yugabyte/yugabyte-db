@@ -240,6 +240,12 @@ message GetConsistentChangesResponsePB {
   // Aborted subtransactions of the transactions whose BEGIN records the virtual WAL read for this
   // response, keyed by DocDB transaction id.
   map<string, CDCSDKAbortedSubtxnsPB> aborted_subtxns = 8;
+
+  // The slot's restart time, as persisted in cdc_state.  No record the virtual
+  // WAL sends from now on commits before it.  While nothing is left to stream
+  // and the client has acknowledged everything sent, the virtual WAL moves it
+  // forward (cdcsdk_update_restart_time_when_nothing_to_stream).
+  optional uint64 restart_time = 9;
 }
 
 message CDCSDKAbortedSubtxnsPB {
