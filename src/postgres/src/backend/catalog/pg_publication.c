@@ -45,6 +45,7 @@
 #include "catalog/index.h"
 #include "pg_yb_utils.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
+#include "yb/yql/pggate/ybc_gflags.h"
 
 /* Records association between publication and published table */
 typedef struct
@@ -1898,16 +1899,25 @@ pg_get_publication_sequences(PG_FUNCTION_ARGS)
  * If yb_expand_all_tables_pub is false, a FOR ALL TABLES publication adds no
  * tables to the result.  Slot creation passes false: the master adds every
  * table to such a slot itself, so there is no need to list them here.
+ *
+ * If yb_parent_partition_table_oids is not NULL, it is set to the partitioned
+ * tables of explicit publications, which VWAL uses to filter pg_inherits.
  */
 List *
 yb_pg_get_publications_tables(List *publications, bool *yb_is_pub_all_tables,
-							  bool yb_expand_all_tables_pub)
+							  bool yb_expand_all_tables_pub,
+							  List **yb_parent_partition_table_oids)
 {
 	/* hash table for O(1) rel_oid lookup */
 	HTAB	   *seen_tables;
 	HASHCTL		ctl;
 	List	   *tables = NIL;
 	ListCell   *lc;
+	bool		yb_dynamic_partitions =
+		*YBCGetGFlags()->ysql_yb_enable_cdc_dynamic_partition_tables;
+
+	if (yb_parent_partition_table_oids)
+		*yb_parent_partition_table_oids = NIL;
 
 	memset(&ctl, 0, sizeof(ctl));
 	ctl.keysize = sizeof(Oid);
@@ -1926,12 +1936,20 @@ yb_pg_get_publications_tables(List *publications, bool *yb_is_pub_all_tables,
 		Publication *pub = (Publication *) lfirst(lc);
 		bool		has_alltables = pub->alltables;
 
+		/*
+		 * VWAL polls leaves whatever pubviaroot is, and needs every
+		 * partitioned table's OID to filter pg_inherits. With the flag off,
+		 * existing slots keep their old membership.
+		 */
 		if (has_alltables)
 			pub_tables = yb_expand_all_tables_pub ?
 				GetAllPublicationRelations(pub->oid, RELKIND_RELATION,
-										   pub->pubviaroot) : NIL;
+										   pub->pubviaroot &&
+										   !yb_dynamic_partitions) : NIL;
 		else
 			pub_tables = GetIncludedPublicationRelations(pub->oid,
+														 yb_dynamic_partitions ?
+														 PUBLICATION_PART_ALL :
 														 pub->pubviaroot ?
 														 PUBLICATION_PART_ROOT :
 														 PUBLICATION_PART_LEAF);
@@ -1946,7 +1964,18 @@ yb_pg_get_publications_tables(List *publications, bool *yb_is_pub_all_tables,
 				continue;
 
 			hash_search(seen_tables, &rel, HASH_ENTER, &found);
-			if (!found)
+			if (found)
+				continue;
+
+			if (yb_dynamic_partitions &&
+				get_rel_relkind(rel) == RELKIND_PARTITIONED_TABLE)
+			{
+				/* Not polled; tracked for pg_inherits except under ALL TABLES. */
+				if (!has_alltables && yb_parent_partition_table_oids)
+					*yb_parent_partition_table_oids =
+						lappend_oid(*yb_parent_partition_table_oids, rel);
+			}
+			else
 				tables = lappend_oid(tables, rel);
 		}
 

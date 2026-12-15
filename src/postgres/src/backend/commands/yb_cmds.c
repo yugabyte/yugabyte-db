@@ -2284,7 +2284,8 @@ YbGetPublicationRelfileNodes(const char *publication_name, Oid **relfilenodes,
 	/* yb_pg_get_publications_tables() only sets *all_tables when it is true. */
 	*all_tables = false;
 	tables = yb_pg_get_publications_tables(list_make1(publication), all_tables,
-										   yb_expand_all_tables_pub);
+										   yb_expand_all_tables_pub,
+										   NULL /* yb_parent_partition_table_oids */ );
 
 	*num_tables = list_length(tables);
 	*relfilenodes = MemoryContextAlloc(caller_context,
@@ -2485,7 +2486,9 @@ YBCInitVirtualWalForCDC(const char *stream_id, Oid *relations,
 						const YbcReplicationSlotHashRange *slot_hash_range,
 						uint64_t active_pid,
 						Oid *publications, size_t numpublications,
-						bool yb_is_pub_all_tables)
+						bool yb_is_pub_all_tables,
+						Oid *parent_partition_table_oids,
+						size_t num_parent_partition_table_oids)
 {
 	Assert(MyDatabaseId);
 
@@ -2497,7 +2500,9 @@ YBCInitVirtualWalForCDC(const char *stream_id, Oid *relations,
 	HandleYBStatus(YBCPgInitVirtualWalForCDC(stream_id, MyDatabaseId, relations,
 											 relfilenodes, numrelations,
 											 slot_hash_range, active_pid, publications,
-											 numpublications, yb_is_pub_all_tables));
+											 numpublications, yb_is_pub_all_tables,
+											 parent_partition_table_oids,
+											 num_parent_partition_table_oids));
 
 	pfree(relfilenodes);
 }
@@ -2510,7 +2515,9 @@ YBCGetLagMetrics(const char *stream_id, int64_t *lag_metric)
 
 void
 YBCUpdatePublicationTableList(const char *stream_id, Oid *relations,
-							  size_t numrelations)
+							  size_t numrelations,
+							  Oid *parent_partition_table_oids,
+							  size_t num_parent_partition_table_oids)
 {
 	Assert(MyDatabaseId);
 
@@ -2521,7 +2528,9 @@ YBCUpdatePublicationTableList(const char *stream_id, Oid *relations,
 
 	HandleYBStatus(YBCPgUpdatePublicationTableList(stream_id, MyDatabaseId,
 												   relations, relfilenodes,
-												   numrelations));
+												   numrelations,
+												   parent_partition_table_oids,
+												   num_parent_partition_table_oids));
 
 	pfree(relfilenodes);
 }

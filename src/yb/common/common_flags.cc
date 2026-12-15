@@ -147,6 +147,11 @@ DEFINE_NON_RUNTIME_bool(ysql_yb_enable_implicit_dynamic_tables_logical_replicati
     "This replaces the previous mechanism of periodic publication refresh with PG "
     "like semantics for dynamic tables");
 
+DEFINE_NON_RUNTIME_PREVIEW_bool(ysql_yb_enable_cdc_dynamic_partition_tables, false,
+    "When true, logical replication slots created with this flag on poll pg_inherits, so a "
+    "partition ATTACH/DETACH under a published partitioned table triggers a publication "
+    "refresh. Slots created before the flag was turned on do not detect ATTACH/DETACH.");
+
 DEFINE_RUNTIME_bool(enable_table_rewrite_for_cdcsdk_table, true,
     "When set, CDC will not block DDLs causing table rewrites. Also records from the re-written "
     "tablets will be streamed by CDC after finishing the streaming of data from older tablets.");

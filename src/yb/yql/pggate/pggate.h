@@ -888,7 +888,8 @@ class PgApiImpl {
       const std::string& stream_id, const std::vector<PgObjectId>& table_ids,
       const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode,
       const YbcReplicationSlotHashRange* slot_hash_range, uint64_t active_pid,
-      const std::vector<PgOid>& publication_oids, bool pub_all_tables);
+      const std::vector<PgOid>& publication_oids, bool pub_all_tables,
+      const std::vector<PgOid>& parent_partition_table_oids);
 
   // Called from ALTER PUBLICATION ... ADD TABLE / SET TABLE before the DDL commits, so that CDC
   // retention barriers are in place on the newly covered tables before the membership change
@@ -899,7 +900,8 @@ class PgApiImpl {
 
   Result<cdc::UpdatePublicationTableListResponsePB> UpdatePublicationTableList(
       const std::string& stream_id, const std::vector<PgObjectId>& table_ids,
-      const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode);
+      const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode,
+      const std::vector<PgOid>& parent_partition_table_oids);
 
   Result<cdc::DestroyVirtualWALForCDCResponsePB> DestroyVirtualWALForCDC();
 

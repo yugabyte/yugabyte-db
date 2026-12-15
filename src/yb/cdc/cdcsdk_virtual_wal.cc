@@ -10,6 +10,7 @@
 // or implied.  See the License for the specific language governing permissions and limitations
 // under the License.
 
+#include <algorithm>
 #include <optional>
 #include <string>
 
@@ -240,7 +241,9 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
     std::unordered_set<TableId> table_list,
     const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode, const HostPort hostport,
     const CoarseTimePoint deadline, std::unique_ptr<ReplicationSlotHashRange> slot_hash_range,
-    const std::unordered_set<uint32_t>& publications_list, bool pub_all_tables) {
+    const std::unordered_set<uint32_t>& publications_list, bool pub_all_tables,
+    const std::unordered_set<uint32_t>& parent_partition_table_oids,
+    bool parent_partition_table_oids_known) {
   DCHECK_EQ(publication_table_list_.size(), 0);
   LOG_WITH_PREFIX(INFO) << "Publication table list: " << AsString(table_list);
   auto slot_entry_opt = VERIFY_RESULT(cdc_service_->cdc_state_table_->TryFetchEntry(
@@ -308,12 +311,15 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
   if (detect_publication_changes_implicitly_) {
     pub_all_tables_ = pub_all_tables;
     publications_list_ = std::move(publications_list);
+    parent_partition_table_oids_ = parent_partition_table_oids;
+    parent_partition_table_oids_known_ = parent_partition_table_oids_known;
 
     // Add the PG catalog tables to the table_list.
     auto namespace_id = stream->GetNamespaceId();
     pg_database_oid_ = VERIFY_RESULT(GetPgsqlDatabaseOid(namespace_id));
     pg_class_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgClassTableOid);
     pg_publication_rel_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgPublicationRelOid);
+    pg_inherits_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgInheritsOid);
     pg_replication_origin_table_id_ = GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid);
     pg_publication_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgPublicationOid);
     table_list.emplace(pg_class_table_id_);
@@ -329,12 +335,28 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
           GetPgsqlTableId(pg_database_oid_, kPgPublicationRelPrpubidIndexOid);
       table_list.emplace(pg_publication_rel_prpubid_index_table_id_);
     }
+
+    // Poll pg_inherits only for non-ALL-TABLES streams created with it, from a new walsender.
+    if (parent_partition_table_oids_known_ && !pub_all_tables_) {
+      const auto stream_table_ids = stream->GetTableIds();
+      poll_pg_inherits_ =
+          std::ranges::find(stream_table_ids, pg_inherits_table_id_) != stream_table_ids.end();
+      if (poll_pg_inherits_) {
+        table_list.emplace(pg_inherits_table_id_);
+      } else {
+        LOG_WITH_PREFIX(INFO)
+            << "pg_inherits is not in stream metadata; partition ATTACH/DETACH will not "
+            << "be detected for this stream";
+      }
+    }
+
     VLOG_WITH_PREFIX(1) << "Successfully added the catalog tables pg_class"
                         << (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl
                                 ? ", pg_attribute, pg_namespace, pg_publication_rel_prpubid_index"
                                 : "")
-                        << ", pg_publication_rel, pg_replication_origin and pg_publication to the "
-                           "polling list.";
+                        << ", pg_publication_rel, pg_replication_origin, pg_publication"
+                        << (poll_pg_inherits_ ? ", pg_inherits" : "")
+                        << " to the polling list.";
   }
 
   if (FLAGS_enable_table_rewrite_for_cdcsdk_table) {
@@ -436,7 +458,7 @@ Status CDCSDKVirtualWAL::ValidateTabletListCoverage(
 
 Status CDCSDKVirtualWAL::GetTabletListAndCheckpoint(
     const TableId table_id, const HostPort hostport, const CoarseTimePoint deadline,
-    const TabletId& parent_tablet_id) {
+    const TabletId& parent_tablet_id, uint64_t min_safe_hybrid_time) {
   GetTabletListToPollForCDCRequestPB req;
   GetTabletListToPollForCDCResponsePB resp;
   auto table_info = req.mutable_table_info();
@@ -553,7 +575,7 @@ Status CDCSDKVirtualWAL::GetTabletListAndCheckpoint(
       GetChangesRequestInfo info;
       info.from_op_id = OpId::FromPB(checkpoint);
       info.write_id = checkpoint.write_id();
-      info.safe_hybrid_time = checkpoint.snapshot_time();
+      info.safe_hybrid_time = std::max(checkpoint.snapshot_time(), min_safe_hybrid_time);
       info.wal_segment_index = 0;
       info.max_index_in_sort_window = 0;
       tablet_next_req_map_[tablet_id] = info;
@@ -639,6 +661,16 @@ Status CDCSDKVirtualWAL::UpdateTabletMapsOnSplit(
       VLOG_WITH_PREFIX(4) << "Succesfully removed entry for parent tablet_id: " << parent_tablet_id
                           << "from last_sent_req_for_begin_map corresponding to commit_lsn: "
                           << entry.first;
+    }
+  }
+
+  // Children resume from the parent's position, so they must keep skipping the same windows.
+  if (auto windows_it = tablet_unpublished_windows_.find(parent_tablet_id);
+      windows_it != tablet_unpublished_windows_.end()) {
+    auto parent_windows = std::move(windows_it->second);
+    tablet_unpublished_windows_.erase(windows_it);
+    for (const auto& [child_tablet_id, _] : children_tablet_to_next_req_info) {
+      tablet_unpublished_windows_[child_tablet_id] = parent_windows;
     }
   }
 
@@ -734,10 +766,15 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
   // We will poll only a maximum of 'FLAGS_cdcsdk_vwal_tablets_to_poll_batch_size' empty tablet
   // queues. If there are more than that, then their ids will be stored in 'empty_tablet_queues'.
   std::vector<TabletId> empty_tablet_queues;
+  std::vector<TabletId> empty_tablets_pending_drop;
   for (const auto& tablet_queue : tablet_queues_) {
     auto tablet_id = tablet_queue.first;
     auto records_queue = tablet_queue.second;
 
+    if (IsPendingDropDrained(tablet_id)) {
+      empty_tablets_pending_drop.push_back(tablet_id);
+      continue;
+    }
     if (records_queue.empty()) {
       if (tablet_id == kPublicationRefreshTabletID) {
         if (detect_publication_changes_implicitly_) {
@@ -759,6 +796,9 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
       }
     }
   }
+  for (const auto& tablet_id : empty_tablets_pending_drop) {
+    EraseTabletPollingState(tablet_id);
+  }
   if (!tablet_to_poll_list.empty()) {
     auto curr_time_micros = GetCurrentTimeMicros();
     RETURN_NOT_OK(GetChangesInternal(tablet_to_poll_list, hostport, deadline));
@@ -773,6 +813,9 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
     for (const auto& entry : tablet_queues_) {
       auto s = AddRecordToVirtualWalPriorityQueue(entry.first, &sorted_records);
       if (!s.ok()) {
+        if (IsPendingDropDrained(entry.first)) {
+          continue;
+        }
         VLOG_WITH_PREFIX(1) << "Couldnt add entries to the VirtualWAL Queue for stream_id: "
                             << stream_id_ << " and tablet_id: " << entry.first;
         RETURN_NOT_OK(s.CloneAndReplaceCode(Status::Code::kTryAgain));
@@ -810,7 +853,8 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
       if (pub_refresh_trigger != PubRefreshTrigger::kNone) {
         const bool explicit_alter_pub_detected =
             pub_refresh_trigger == PubRefreshTrigger::kPublicationTableChanged ||
-            pub_refresh_trigger == PubRefreshTrigger::kPublicationUpdated;
+            pub_refresh_trigger == PubRefreshTrigger::kPublicationUpdated ||
+            pub_refresh_trigger == PubRefreshTrigger::kPartitionHierarchyChanged;
         bool needs_table_list_refresh = true;
         last_pub_refresh_time = unique_id->GetCommitTime();
         if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) {
@@ -1377,6 +1421,24 @@ Status CDCSDKVirtualWAL::AddRecordToVirtualWalPriorityQueue(
         continue;
       }
 
+      if (SkipRecordInUnpublishedWindow(tablet_id, unique_id->GetCommitTime())) {
+        VLOG_WITH_PREFIX(3) << "Skipping record committed while its table was out of the "
+                            << "publication, tablet_id: " << tablet_id
+                            << ". The unique id for filtered record: " << unique_id->ToString();
+        tablet_queue->pop();
+        continue;
+      }
+
+      // Parked tablet: hold records past the cutoff in the queue instead of discarding them, in
+      // case the tablet is re-added before it is erased.
+      auto cutoff_it = tablets_pending_drop_from_poll_.find(tablet_id);
+      if (cutoff_it != tablets_pending_drop_from_poll_.end() &&
+          unique_id->GetCommitTime() > cutoff_it->second) {
+        return STATUS_FORMAT(
+            InternalError, "Tablet $0 is pending drop and has no records up to its cutoff $1",
+            tablet_id, cutoff_it->second);
+      }
+
       sorted_records->push({tablet_id, {unique_id, record}});
       break;
     } else {
@@ -1435,6 +1497,9 @@ Result<TabletRecordInfoPair> CDCSDKVirtualWAL::FindConsistentRecord(
   // Add next record from the tablet queue if available.
   auto s = AddRecordToVirtualWalPriorityQueue(tablet_id, sorted_records);
   if (!s.ok()) {
+    if (IsPendingDropDrained(tablet_id)) {
+      return tablet_record_info_pair;
+    }
     empty_tablet_queues->push_back(tablet_id);
   }
 
@@ -1822,6 +1887,58 @@ Status CDCSDKVirtualWAL::PushPublicationRefreshRecord(
   return Status::OK();
 }
 
+bool CDCSDKVirtualWAL::IsPendingDropDrained(const TabletId& tablet_id) const {
+  auto cutoff_it = tablets_pending_drop_from_poll_.find(tablet_id);
+  if (cutoff_it == tablets_pending_drop_from_poll_.end()) {
+    return false;
+  }
+  auto queue_it = tablet_queues_.find(tablet_id);
+  if (queue_it == tablet_queues_.end() || queue_it->second.empty()) {
+    // A transaction committed at the cutoff can arrive over several GetChanges batches. Keep
+    // polling until its rest is fetched.
+    auto req_it = tablet_next_req_map_.find(tablet_id);
+    return req_it == tablet_next_req_map_.end() || req_it->second.key.empty() ||
+           req_it->second.write_id == 0;
+  }
+  const auto& head = queue_it->second.front();
+  if (!CDCSDKUniqueRecordID::CanFormUniqueRecordId(
+          /*is_publication_refresh_record=*/false, head)) {
+    return false;
+  }
+  return CDCSDKUniqueRecordID(/*publication_refresh_record=*/false, head).GetCommitTime() >
+         cutoff_it->second;
+}
+
+bool CDCSDKVirtualWAL::SkipRecordInUnpublishedWindow(
+    const TabletId& tablet_id, uint64_t commit_time) {
+  auto it = tablet_unpublished_windows_.find(tablet_id);
+  if (it == tablet_unpublished_windows_.end()) {
+    return false;
+  }
+  // A tablet queue is in commit order, so windows the tablet has moved past never apply again.
+  auto& windows = it->second;
+  while (!windows.empty() && commit_time > windows.front().second) {
+    windows.erase(windows.begin());
+  }
+  if (windows.empty()) {
+    tablet_unpublished_windows_.erase(it);
+    return false;
+  }
+  return commit_time > windows.front().first;
+}
+
+void CDCSDKVirtualWAL::EraseTabletPollingState(const TabletId& tablet_id) {
+  tablet_id_to_table_id_map_.erase(tablet_id);
+  tablet_next_req_map_.erase(tablet_id);
+  tablet_queues_.erase(tablet_id);
+  tablet_last_sent_req_map_.erase(tablet_id);
+  for (auto& entry : commit_meta_and_last_req_map_) {
+    entry.second.last_sent_req_for_begin_map.erase(tablet_id);
+  }
+  tablets_pending_drop_from_poll_.erase(tablet_id);
+  tablet_unpublished_windows_.erase(tablet_id);
+}
+
 std::vector<TabletId> CDCSDKVirtualWAL::GetTabletsForTable(const TableId& table_id) {
   std::vector<TabletId> tablet_ids;
   for (const auto& entry : tablet_id_to_table_id_map_) {
@@ -1869,9 +1986,15 @@ void CDCSDKVirtualWAL::UpdateOidToRelfilenodeMap(
 Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
     const std::unordered_set<TableId>& new_tables,
     const std::unordered_map<uint32_t, uint32_t>& new_oid_to_relfilenode, const HostPort hostport,
-    const CoarseTimePoint deadline) {
+    const CoarseTimePoint deadline,
+    const std::unordered_set<uint32_t>& parent_partition_table_oids) {
   std::unordered_set<TableId> tables_to_be_added;
   std::unordered_set<TableId> tables_to_be_removed;
+
+  // Refresh the parent table OIDs so that the pg_inherits filter in DeterminePubRefreshFromMaster
+  // reflects the latest published partitioned tables (e.g. after ALTER PUBLICATION ADD TABLE adds
+  // a new partitioned table).
+  parent_partition_table_oids_ = parent_partition_table_oids;
 
   for (auto table_id : new_tables) {
     if (!publication_table_list_.contains(table_id)) {
@@ -1894,12 +2017,30 @@ Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
     // that is yet to be added to the stream will cause it to fail.
     RETURN_NOT_OK(ValidateTablesToBeAddedPresentInStream(tables_to_be_added, deadline));
     for (auto table_id : tables_to_be_added) {
-      // Initialize the tablet_queues_, tablet_id_to_table_id_map_, and tablet_next_req_map_
-      auto s = GetTabletListAndCheckpoint(table_id, hostport, deadline);
+      // Initialize the tablet_queues_, tablet_id_to_table_id_map_, and tablet_next_req_map_.
+      // On streams that poll pg_inherits, start at refresh HT - 1: earlier WAL is skipped, while
+      // DMLs in the same transaction as the DDL (same commit HT) still ship.
+      const uint64_t min_safe_hybrid_time =
+          (poll_pg_inherits_ && last_pub_refresh_time > 0) ? last_pub_refresh_time - 1 : 0;
+      auto s = GetTabletListAndCheckpoint(
+          table_id, hostport, deadline, /*parent_tablet_id=*/"", min_safe_hybrid_time);
       if (!s.ok()) {
         LOG_WITH_PREFIX(WARNING) << s.CloneAndPrepend(
             Format("Error fetching tablet list & checkpoints for table_id: $0", table_id));
         RETURN_NOT_OK(s);
+      }
+      // The table left the publication and came back before VWAL was done with its tablet.
+      // Keep reading from where it stopped, but skip records committed while it was out.
+      for (const auto& tablet_id : GetTabletsForTable(table_id)) {
+        auto cutoff_it = tablets_pending_drop_from_poll_.find(tablet_id);
+        if (cutoff_it == tablets_pending_drop_from_poll_.end()) {
+          continue;
+        }
+        if (min_safe_hybrid_time > cutoff_it->second) {
+          tablet_unpublished_windows_[tablet_id].emplace_back(
+              cutoff_it->second, min_safe_hybrid_time);
+        }
+        tablets_pending_drop_from_poll_.erase(cutoff_it);
       }
       publication_table_list_.insert(table_id);
       VLOG_WITH_PREFIX(1) << "Table: " << table_id << " added to polling list";
@@ -1920,26 +2061,17 @@ Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
         }
 
         if (!all_tables_deleted_for_tablet) {
-          break;
+          continue;
         }
 
-        tablet_id_to_table_id_map_.erase(tablet);
-        if (tablet_next_req_map_.contains(tablet)) {
-          tablet_next_req_map_.erase(tablet);
+        if (!poll_pg_inherits_ || last_pub_refresh_time == 0) {
+          EraseTabletPollingState(tablet);
+          continue;
         }
 
-        if (tablet_queues_.contains(tablet)) {
-          tablet_queues_.erase(tablet);
-        }
-
-        if (tablet_last_sent_req_map_.contains(tablet)) {
-          tablet_last_sent_req_map_.erase(tablet);
-        }
-
-        for (auto& entry : commit_meta_and_last_req_map_) {
-          if (entry.second.last_sent_req_for_begin_map.contains(tablet)) {
-            entry.second.last_sent_req_for_begin_map.erase(tablet);
-          }
+        tablets_pending_drop_from_poll_[tablet] = last_pub_refresh_time;
+        if (IsPendingDropDrained(tablet)) {
+          EraseTabletPollingState(tablet);
         }
       }
       VLOG_WITH_PREFIX(1) << "Table: " << table_id << " removed from the polling list";
@@ -2061,7 +2193,8 @@ std::vector<TabletId> CDCSDKVirtualWAL::GetTabletIdsFromVirtualWAL() {
 
 bool CDCSDKVirtualWAL::IsCatalogTableEligibleForCDC(const TableId& table_id) const {
   return table_id == pg_class_table_id_ || table_id == pg_publication_rel_table_id_ ||
-         table_id == pg_replication_origin_table_id_ || table_id == pg_publication_table_id_ ||
+         table_id == pg_inherits_table_id_ || table_id == pg_replication_origin_table_id_ ||
+         table_id == pg_publication_table_id_ ||
          (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl &&
           std::ranges::any_of(kTxnDdlCatalogTableOids, [&](uint32_t table_oid) {
             return table_id == GetPgsqlTableId(pg_database_oid_, table_oid);
@@ -2152,6 +2285,77 @@ CDCSDKVirtualWAL::PubRefreshTrigger CDCSDKVirtualWAL::DeterminePubRefreshFromMas
     }
 
     return PubRefreshTrigger::kPublicationTableChanged;
+  } else if (table_id == pg_inherits_table_id_) {
+    // Skip for FOR ALL TABLES (ATTACH/DETACH don't change its tables; new partitions come in
+    // through pg_class) and for old walsenders (keep previous behavior).
+    if (pub_all_tables_ || !parent_partition_table_oids_known_) {
+      return PubRefreshTrigger::kNone;
+    }
+
+    // DETACH PARTITION CONCURRENTLY's first transaction only UPDATEs inhdetachpending. The
+    // walsender's refresh runs without an active snapshot, so find_inheritance_children still
+    // returns the partition until the second transaction DELETEs the row.
+    const auto op = record->row_message().op();
+    const bool is_delete = op == RowMessage_Op_DELETE;
+    const bool is_insert = op == RowMessage_Op_INSERT;
+    if (!is_insert && !is_delete) {
+      return PubRefreshTrigger::kNone;
+    }
+
+    // INSERT carries values on the new tuple. DELETE ships only key columns on the old tuple.
+    auto inhrelid = GetPgCatalogUint32Column(
+        record->row_message(), "inhrelid", !is_delete /* use_new_tuple */);
+    auto inhparent = GetPgCatalogUint32Column(
+        record->row_message(), "inhparent", !is_delete /* use_new_tuple */);
+
+    if (is_delete) {
+      if (!inhrelid) {
+        LOG_WITH_PREFIX(INFO)
+            << "Partition hierarchy change detected in pg_inherits (DETACH) "
+            << "but inhrelid was missing; triggering a publication refresh"
+            << ", record commit_time: " << record_info.first->GetCommitTime();
+        return PubRefreshTrigger::kPartitionHierarchyChanged;
+      }
+      // Computed parent set (possibly empty): only refresh if this child is a published parent or
+      // a polled leaf.
+      const bool detached_tracked_parent = parent_partition_table_oids_.contains(*inhrelid);
+      const bool detached_polled_leaf =
+          GetPublishedTableIdForOid(*inhrelid).has_value();
+      if (!detached_tracked_parent && !detached_polled_leaf) {
+        VLOG_WITH_PREFIX(1) << "Ignoring pg_inherits DETACH for inhrelid: " << *inhrelid
+                            << " (not a published parent or polled leaf)";
+        return PubRefreshTrigger::kNone;
+      }
+      LOG_WITH_PREFIX(INFO) << "Partition hierarchy change detected in pg_inherits (DETACH)"
+                            << ", will trigger a publication refresh"
+                            << ", record commit_time: " << record_info.first->GetCommitTime()
+                            << ", inhrelid: " << *inhrelid;
+      return PubRefreshTrigger::kPartitionHierarchyChanged;
+    }
+
+    // Missing value columns: fail open and refresh rather than drop an ATTACH.
+    if (!inhrelid || !inhparent) {
+      LOG_WITH_PREFIX(INFO)
+          << "Partition hierarchy change detected in pg_inherits (ATTACH/CREATE) "
+          << "but inhrelid/inhparent was missing; triggering a publication refresh"
+          << ", record commit_time: " << record_info.first->GetCommitTime();
+      return PubRefreshTrigger::kPartitionHierarchyChanged;
+    }
+
+    // Only trigger a publication refresh if the parent table is one of the published partitioned
+    // tables.
+    if (!parent_partition_table_oids_.contains(*inhparent)) {
+      VLOG_WITH_PREFIX(1) << "Ignoring pg_inherits change for inhparent: " << *inhparent
+                          << ", inhrelid: " << *inhrelid << " (parent not in publication)";
+      return PubRefreshTrigger::kNone;
+    }
+
+    LOG_WITH_PREFIX(INFO) << "Partition hierarchy change detected in pg_inherits (ATTACH/CREATE)"
+                          << ", will trigger a publication refresh"
+                          << ", record commit_time: " << record_info.first->GetCommitTime()
+                          << ", inhrelid: " << *inhrelid
+                          << ", inhparent: " << *inhparent;
+    return PubRefreshTrigger::kPartitionHierarchyChanged;
   } else if (table_id == pg_replication_origin_table_id_) {
     if (record->row_message().op() != RowMessage_Op_INSERT &&
         record->row_message().op() != RowMessage_Op_DELETE) {
@@ -2178,7 +2382,8 @@ CDCSDKVirtualWAL::PubRefreshTrigger CDCSDKVirtualWAL::DeterminePubRefreshFromMas
   }
 
   // We should only receive records corresponding to pg_class, pg_attribute and pg_namespace (when
-  // detecting DDL from catalog DML), pg_publication_rel, pg_replication_origin and pg_publication
+  // detecting DDL from catalog DML), pg_publication_rel, pg_inherits, pg_replication_origin and
+  // pg_publication
   // tables. Only possibility of reaching here is when a DDL record is sent from sys catalog tablet,
   // for ex: when a new slot is created, the existing slot sees the CHANGE_METADATA_OP used for
   // setting retention barriers and sends a DDL record.
@@ -2191,6 +2396,7 @@ CDCSDKVirtualWAL::PubRefreshTrigger CDCSDKVirtualWAL::DeterminePubRefreshFromMas
       << " pg_publication_rel_table_id_ = " << pg_publication_rel_table_id_
       << " pg_publication_rel_prpubid_index_table_id_ = "
       << pg_publication_rel_prpubid_index_table_id_
+      << " pg_inherits_table_id_ = " << pg_inherits_table_id_
       << " pg_replication_origin_table_id_ = " << pg_replication_origin_table_id_
       << " pg_publication_table_id_ = " << pg_publication_table_id_;
   return PubRefreshTrigger::kNone;

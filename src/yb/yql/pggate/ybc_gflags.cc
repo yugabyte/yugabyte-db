@@ -215,6 +215,7 @@ DECLARE_bool(ysql_yb_pg_partman_use_native_txn_ddl_and_locks);
 DECLARE_bool(TEST_cdcsdk_enable_publication_scoped_replication_slots);
 DECLARE_bool(TEST_generate_ybrowid_sequentially);
 DECLARE_bool(TEST_ysql_log_perdb_allocated_new_objectid);
+DECLARE_bool(ysql_yb_enable_cdc_dynamic_partition_tables);
 
 DECLARE_bool(use_fast_backward_scan);
 DECLARE_uint32(ysql_max_invalidation_message_queue_size);
@@ -339,6 +340,8 @@ const YbcPgGFlagsAccessor* YBCGetGFlags() {
           &FLAGS_TEST_force_use_explicit_row_lock_skip_locked_read_ahead_optimization,
       .TEST_cdcsdk_enable_publication_scoped_replication_slots =
           &FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots,
+      .ysql_yb_enable_cdc_dynamic_partition_tables =
+          &FLAGS_ysql_yb_enable_cdc_dynamic_partition_tables,
       .wait_for_ysql_backends_catalog_version_client_master_rpc_timeout_ms =
           &FLAGS_wait_for_ysql_backends_catalog_version_client_master_rpc_timeout_ms,
       .ysql_catalog_prefetch_row_limit = &FLAGS_ysql_catalog_prefetch_row_limit,
