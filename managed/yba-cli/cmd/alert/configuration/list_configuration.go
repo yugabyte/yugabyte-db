@@ -201,6 +201,16 @@ var listConfigurationAlertCmd = &cobra.Command{
 			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 
+		if util.IsFeatureFlagEnabled(util.PREVIEW) {
+			listAlertPoliciesPaged(cmd, authAPI, alertCtx,
+				ybaclient.AlertConfigurationPagedApiQuery{
+					Filter:    alertConfigurationAPIFilter,
+					Direction: strings.ToUpper(alertAPIDirection),
+					SortBy:    sort,
+				})
+			return
+		}
+
 		alertAPIQuery := ybaclient.AlertConfigurationPagedApiQuery{
 			Filter:    alertConfigurationAPIFilter,
 			Direction: strings.ToUpper(alertAPIDirection),
@@ -223,11 +233,7 @@ var listConfigurationAlertCmd = &cobra.Command{
 
 			// Check if alerts found
 			if len(r.GetEntities()) < 1 {
-				if util.IsOutputType(formatter.TableFormatKey) {
-					logrus.Info("No alert policies found\n")
-				} else {
-					logrus.Info("[]\n")
-				}
+				util.LogEmptyList("No alert policies found\n")
 				return
 			}
 
@@ -316,4 +322,30 @@ func init() {
 
 	listConfigurationAlertCmd.Flags().BoolP("force", "f", false,
 		"[Optional] Bypass the prompt for non-interactive usage.")
+	util.AddPreviewPagingFlags(listConfigurationAlertCmd, "alert policies", "", true)
+}
+
+// listAlertPoliciesPaged lists the alert policies without a prompt, within the paging flags
+func listAlertPoliciesPaged(
+	cmd *cobra.Command,
+	authAPI *ybaAuthClient.AuthAPIClient,
+	alertCtx formatter.Context,
+	query ybaclient.AlertConfigurationPagedApiQuery,
+) {
+	fetch := func(offset, limit int32) ([]ybaclient.AlertConfiguration, bool, error) {
+		query.Offset, query.Limit = offset, limit
+		r, response, err := authAPI.PageAlertConfigurations().
+			PageAlertConfigurationsRequest(query).Execute()
+		if err != nil {
+			return nil, false, util.ErrorFromHTTPResponse(response, err, "Alert Policy", "List")
+		}
+		return r.GetEntities(), r.GetHasNext(), nil
+	}
+	alerts := util.ListPages(cmd, "alert policies", false, fetch,
+		func(a ybaclient.AlertConfiguration) string { return a.GetUuid() })
+	if len(alerts) < 1 {
+		util.LogEmptyList("No alert policies found\n")
+		return
+	}
+	configuration.Write(alertCtx, alerts)
 }

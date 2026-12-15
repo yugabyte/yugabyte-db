@@ -23,4 +23,6 @@ var listPITRCmd = &cobra.Command{
 
 func init() {
 	listPITRCmd.Flags().SortFlags = false
+	util.AddPreviewPagingFlags(listPITRCmd, "PITR configurations", " Needs YugabyteDB "+
+		"Anywhere "+util.HelpVersion(util.YBAAllowPagedListMinStableVersion)+" or later.", true)
 }
