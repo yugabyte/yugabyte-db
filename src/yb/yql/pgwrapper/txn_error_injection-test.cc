@@ -215,13 +215,60 @@ class PgTransactionReplayTest : public PgMiniTestBase {
   static Result<int64_t> Attempts(PGConn& conn) {
     return conn.FetchRow<int64_t>("SELECT last_value FROM attempts");
   }
+
+  // Sends the queries as one libpq pipeline with one Sync, so no reply reaches the client before
+  // the last statement ran. Returns each statement's result, or its error message, in order.
+  Result<std::vector<std::string>> RunPipeline(const std::vector<std::string>& queries) {
+    const auto conn_str = Format(
+        "host=$0 port=$1 user=$2 dbname=yugabyte", pg_host_port().host(), pg_host_port().port(),
+        PGConnSettings::kDefaultUser);
+    PGConnPtr conn(PQconnectdb(conn_str.c_str()));
+    SCHECK_EQ(PQstatus(conn.get()), CONNECTION_OK, IllegalState, PQerrorMessage(conn.get()));
+    for (const auto* setup : {"SET yb_max_query_layer_retries = 1",
+                              "SET default_transaction_isolation = 'repeatable read'"}) {
+      PGResultPtr res(PQexec(conn.get(), setup));
+      SCHECK_EQ(PQresultStatus(res.get()), PGRES_COMMAND_OK, IllegalState,
+                PQresultErrorMessage(res.get()));
+    }
+    SCHECK_EQ(PQenterPipelineMode(conn.get()), 1, IllegalState, PQerrorMessage(conn.get()));
+    for (const auto& query : queries) {
+      SCHECK_EQ(PQsendQueryParams(conn.get(), query.c_str(), 0, nullptr, nullptr, nullptr,
+                                  nullptr, 0),
+                1, IllegalState, PQerrorMessage(conn.get()));
+    }
+    SCHECK_EQ(PQpipelineSync(conn.get()), 1, IllegalState, PQerrorMessage(conn.get()));
+    std::vector<std::string> results;
+    for (;;) {
+      PGResultPtr res(PQgetResult(conn.get()));
+      if (!res) {
+        SCHECK_NE(PQstatus(conn.get()), CONNECTION_BAD, IllegalState, PQerrorMessage(conn.get()));
+        continue;
+      }
+      const auto status = PQresultStatus(res.get());
+      if (status == PGRES_PIPELINE_SYNC) {
+        break;
+      }
+      if (status == PGRES_TUPLES_OK) {
+        results.push_back(PQgetvalue(res.get(), 0, 0));
+      } else if (status == PGRES_COMMAND_OK) {
+        results.push_back(PQcmdStatus(res.get()));
+      } else if (status == PGRES_PIPELINE_ABORTED) {
+        results.push_back("aborted");
+      } else {
+        results.push_back(PQresultErrorMessage(res.get()));
+      }
+    }
+    SCHECK_EQ(PQexitPipelineMode(conn.get()), 1, IllegalState, PQerrorMessage(conn.get()));
+    return results;
+  }
 };
 
 // An autocommit statement in a Query message commits inside that message. The next statement is
 // a new transaction and must still be replayed.
 TEST_F(PgTransactionReplayTest, AutocommitStatementAfterAnother) {
   auto conn = ASSERT_RESULT(ConnectWithFailFirstCall());
-  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT 1")), 1);
+  // Execute sends a Query message; Fetch would use the extended protocol, which commits at Sync.
+  ASSERT_OK(conn.Execute("SELECT 1"));
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT fail_first_call()")), 1);
   ASSERT_EQ(ASSERT_RESULT(Attempts(conn)), 2);
 }
@@ -286,6 +333,84 @@ TEST_F(PgTransactionReplayTest, ErrorDuringReplay) {
   ASSERT_OK(conn.Execute("ROLLBACK"));
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT 2")), 2);
   ASSERT_EQ(ASSERT_RESULT(Attempts(conn)), 1);
+}
+
+// #39900: rows the failed attempt wrote to a temporary table are rolled back by the abort, so
+// the retry doesn't write them twice.
+TEST_F(PgTransactionReplayTest, TempTableRowsNotRepeated) {
+  auto conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  ASSERT_OK(conn.Execute("CREATE TEMP TABLE tt (k INT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO tt VALUES (1), (2 + fail_first_call())"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT COUNT(*) FROM tt WHERE k = 1")), 1);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT COUNT(*) FROM tt")), 2);
+  ASSERT_EQ(ASSERT_RESULT(Attempts(conn)), 2);
+}
+
+// #37758: a SECURITY DEFINER function switches the user; the abort switches it back, so the
+// session runs as its own user after the retry.
+TEST_F(PgTransactionReplayTest, SecurityDefinerUserRestored) {
+  auto conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  ASSERT_OK(conn.Execute("CREATE ROLE alice"));
+  ASSERT_OK(conn.Execute("ALTER FUNCTION fail_first_call() SECURITY DEFINER"));
+  ASSERT_OK(conn.Execute("GRANT USAGE ON SEQUENCE attempts TO alice"));
+  ASSERT_OK(conn.Execute("SET ROLE alice"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT fail_first_call()")), 1);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>("SELECT current_user::text")), "alice");
+  ASSERT_OK(conn.Execute("RESET ROLE"));
+  ASSERT_EQ(ASSERT_RESULT(Attempts(conn)), 2);
+}
+
+// #30540: PL/pgSQL's simple expressions belong to a resource owner the abort replaces; a later
+// call in the same transaction must still work.
+TEST_F(PgTransactionReplayTest, PlpgsqlAfterRetry) {
+  auto conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT fail_first_call()")), 1);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT fail_first_call()")), 1);
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_EQ(ASSERT_RESULT(Attempts(conn)), 3);
+}
+
+// #36726: settings the failed attempt made are undone by the abort, so the retry doesn't see
+// them.
+TEST_F(PgTransactionReplayTest, FailedAttemptSettingNotLeaked) {
+  auto conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION set_then_fail_first_call() RETURNS text LANGUAGE plpgsql STABLE AS $$ "
+      "BEGIN "
+      "IF nextval('attempts') = 1 THEN "
+      "PERFORM set_config('replay.leak', 'failed attempt', true); "
+      "RAISE EXCEPTION 'injected kAborted' USING ERRCODE = 'YB001'; "
+      "END IF; "
+      "RETURN coalesce(current_setting('replay.leak', true), ''); END $$"));
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>("SELECT set_then_fail_first_call()")), "");
+  ASSERT_OK(conn.Execute("COMMIT"));
+}
+
+// BEGIN and the statement in one pipeline: nothing reached the client before the failure. The
+// replay must still answer each message once, in order.
+TEST_F(PgTransactionReplayTest, PipelinedBeginAndStatement) {
+  auto setup_conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  auto results = ASSERT_RESULT(RunPipeline(
+      {"BEGIN", "SELECT fail_first_call()", "SELECT 2", "COMMIT"}));
+  ASSERT_EQ(results, (std::vector<std::string>{"BEGIN", "1", "2", "COMMIT"}));
+  ASSERT_EQ(ASSERT_RESULT(Attempts(setup_conn)), 2);
+}
+
+// #33921, #36679: a statement after an earlier one in the same pipeline (here SAVEPOINT) is not
+// replayed. The client gets the real error, not a later "savepoint does not exist".
+TEST_F(PgTransactionReplayTest, PipelinedSavepointNotLost) {
+  auto setup_conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  auto results = ASSERT_RESULT(RunPipeline(
+      {"BEGIN", "SAVEPOINT s", "SELECT fail_first_call()", "RELEASE SAVEPOINT s", "COMMIT"}));
+  ASSERT_EQ(results.size(), 5);
+  ASSERT_EQ(results[0], "BEGIN");
+  ASSERT_EQ(results[1], "SAVEPOINT");
+  ASSERT_STR_CONTAINS(results[2], "injected kAborted");
+  ASSERT_EQ(results[3], "aborted");
+  ASSERT_EQ(results[4], "aborted");
+  ASSERT_EQ(ASSERT_RESULT(Attempts(setup_conn)), 1);
 }
 
 } // namespace yb::pgwrapper
