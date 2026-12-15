@@ -35,9 +35,10 @@
  *	  same row.  A generated column with a constant expression has no
  *	  determinants.
  *
- * The EC fields are valid when ecs_resolved is set.  They are resolved for a
- * base relation once the ECs are final (root->ec_merging_done).  An EC field
- * is NULL when no EC has the expression as a member.
+ * determinant_ecs is valid when ecs_resolved is set.  It is resolved for a
+ * base relation once the ECs are final (root->ec_merging_done).  An entry is
+ * NULL when no EC has the determinant as a member.  yb_func_dep_value reads
+ * it to pass over the clauses of other ECs.
  */
 typedef struct YbFuncDep
 {
@@ -49,12 +50,20 @@ typedef struct YbFuncDep
 								 * 0 if the values are not known. */
 
 	bool		ecs_resolved;
-	EquivalenceClass *dependent_ec;
 	List	   *determinant_ecs;	/* parallel to determinants */
+
+	/*
+	 * The last evaluation of function over constants, kept so that the
+	 * implication tests of one query evaluate it once
+	 * (yb_folded_func_dep_value).  folded_input is the function with the
+	 * constants in place of the determinants.  folded_value is its result, or
+	 * NULL if it could not be evaluated.
+	 */
+	Node	   *folded_input;
+	Node	   *folded_value;
 } YbFuncDep;
 
-extern PGDLLIMPORT bool yb_enable_implied_clause_detection;
-
+extern int	yb_value_domain_size(Node *function);
 extern YbFuncDep *yb_find_func_dep(PlannerInfo *root, RelOptInfo *rel,
 								   AttrNumber attnum, Node *expr);
 extern Node *yb_func_dep_value(PlannerInfo *root, YbFuncDep *fd, List *kept,

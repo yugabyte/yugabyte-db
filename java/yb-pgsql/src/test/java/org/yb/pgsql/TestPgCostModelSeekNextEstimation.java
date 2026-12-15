@@ -1510,7 +1510,9 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
       // A batched nested loop derives the bucket from the batched join clause.  The scan then
       // seeks to each (bucket, c2) pair of the batch.  Without the bucket it skips over all 16
       // buckets for each c2 value.  So the derived bucket lowers the seeks.  It must not change
-      // the rows.
+      // the rows.  The bucket of a batch tuple follows from its c2 value, so the batch has 50
+      // targets with 100 rows each.  The scan seeks to each target and reads its rows, and it
+      // fetches each of the 5000 rows from the table.
       String batchedJoin =
           "/*+ Leading((t_37603_outer t_37603)) YbBatchedNL(t_37603_outer t_37603) "
               + "IndexScan(t_37603 t_37603_bucket_idx) */ "
@@ -1523,6 +1525,8 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
           batchedWith.get("Plan Rows").getAsDouble(), 0);
       assertTrue(batchedWith.get("Estimated Seeks").getAsDouble()
           <= batchedWithout.get("Estimated Seeks").getAsDouble());
+      assertEquals(5050, batchedWith.get("Estimated Seeks").getAsDouble(), 100);
+      assertEquals(10050, batchedWith.get("Estimated Nexts").getAsDouble(), 200);
 
       // The issue's query: c2 = 7 matches 100 rows and c3 = 107 matches 20, so the c3 index is
       // the cheaper path.  The derived bucket condition lets the bucket scan seek into one bucket
@@ -1601,11 +1605,9 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
   @Test
   public void test37603DerivedEqualityDistinctScan() throws Exception {
     /*
-     * #37603, distinct index scan: the prefix's selectivity is built from the per-column
-     * conditions, which must leave out a derived bucket the prefix's own source binds, or it
-     * no longer divides the index conditions' selectivity consistently.  The distinct scan on
-     * (bucket, c2, c3) must estimate the same seeks and nexts as the one on (c2, c3), which has
-     * no bucket to derive.
+     * #37603, distinct index scan.  The model divides the selectivity of all index conditions
+     * by the selectivity of the prefix.  Both must count a derived bucket condition the same
+     * way.
      */
     try (Statement stmt = this.connection2.createStatement()) {
       stmt.execute("CREATE TABLE t_37603 (id INT PRIMARY KEY, c2 INT, c3 INT) "
@@ -1613,18 +1615,35 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
       stmt.execute("CREATE INDEX t_37603_bucket_idx ON t_37603 "
           + "((yb_hash_code(c2) % 16) ASC, c2 ASC, c3 ASC)");
       stmt.execute("CREATE INDEX t_37603_plain_idx ON t_37603 (c2 ASC, c3 ASC)");
-      stmt.execute("INSERT INTO t_37603 SELECT s, s % 50, (s / 50) % 2 "
+      stmt.execute("CREATE INDEX t_37603_bucket_c3_idx ON t_37603 "
+          + "((yb_hash_code(c2) % 16) ASC, c3 ASC, c2 ASC)");
+      stmt.execute("INSERT INTO t_37603 SELECT s, s % 50, (s / 50) % 20 "
           + "FROM generate_series(0, 9999) s");
       stmt.execute("ANALYZE t_37603");
       stmt.execute("SET yb_enable_derived_saops = false");
       stmt.execute("SET yb_enable_derived_equalities = true");
 
+      // The prefix is (bucket, c2).  c2 = 7 implies the bucket condition, so neither
+      // selectivity counts it.  The scan is estimated like the one on (c2, c3), which has no
+      // bucket to derive.  This case is a control.  The prefix has one group, and the estimates
+      // of one group are the same when both selectivities count the bucket.
       String query = "SELECT DISTINCT c2 FROM t_37603 WHERE c2 = 7 AND c3 = 1";
       assertSameSeeksAndNexts(
           getPlanNode(stmt, "/*+ IndexScan(t_37603 t_37603_plain_idx) */ " + query,
               "Distinct Index Scan"),
           getPlanNode(stmt, "/*+ IndexScan(t_37603 t_37603_bucket_idx) */ " + query,
               "Distinct Index Scan"));
+
+      // Here the prefix is (bucket, c3), and c2 = 7 is a condition past the prefix.  The
+      // derived bucket limits the rows of the prefix to one bucket, so the prefix's selectivity
+      // counts it.  The selectivity of all index conditions does not count it next to c2 = 7.
+      // Every c3 value has rows with c2 = 7, so the scan returns all 20 values.  It makes
+      // about three seeks for each one.  Counting the bucket in both selectivities gave 13 rows
+      // and 54 seeks.
+      JsonObject scan = getPlanNode(stmt, "/*+ IndexScan(t_37603 t_37603_bucket_c3_idx) */ "
+          + "SELECT DISTINCT c3 FROM t_37603 WHERE c2 = 7", "Distinct Index Scan");
+      assertEquals(20, scan.get("Plan Rows").getAsDouble(), 1);
+      assertEquals(61, scan.get("Estimated Seeks").getAsDouble(), 3);
     }
   }
 
@@ -1697,6 +1716,13 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
       // planned.
       assertEquals(1,
           getSeqScanRows(stmt, seqScan + "b = " + bucket + " AND k1 = 3000000000"), 0);
+      // A record constant cannot be converted to the composite type of a column.  The query
+      // must still be planned.
+      stmt.execute("CREATE TYPE t_37603_pair AS (x INT, y INT)");
+      stmt.execute("CREATE TABLE t_37603_composite (id INT PRIMARY KEY, k t_37603_pair) "
+          + "WITH (colocation = false)");
+      stmt.execute("CREATE INDEX t_37603_composite_idx ON t_37603_composite (((k).x) ASC)");
+      stmt.execute("EXPLAIN SELECT * FROM t_37603_composite WHERE k = ROW(1, 2) AND (k).x = 1");
 
       // A bigint column is compared with an integer literal through a cross-type operator.
       // The literal stays an int4 constant.
@@ -1738,9 +1764,20 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
       stmt.execute("PREPARE by_const_b_k1(int) AS SELECT v1 FROM t_37603 "
           + "WHERE b = " + bucket + " AND k1 = $1");
       assertTrue(getTopPlanRows(stmt, "EXECUTE by_const_b_k1(7)") < genericRows / 2);
+      // The same holds for a bucket parameter next to a constant k1.
+      stmt.execute("PREPARE by_b_const_k1(int) AS SELECT v1 FROM t_37603 "
+          + "WHERE b = $1 AND k1 = 7");
+      assertTrue(getTopPlanRows(stmt, "EXECUTE by_b_const_k1(" + bucket + ")")
+          < genericRows / 2);
+      // A bucket that is written as the function of the k1 parameter is implied.
+      stmt.execute("PREPARE by_computed_b_k1(int) AS SELECT v1 FROM t_37603 "
+          + "WHERE b = yb_hash_code($1) % 16 AND k1 = $1");
+      assertEquals(genericRows, getTopPlanRows(stmt, "EXECUTE by_computed_b_k1(7)"), 0);
       stmt.execute("DEALLOCATE by_k1");
       stmt.execute("DEALLOCATE by_b_k1");
       stmt.execute("DEALLOCATE by_const_b_k1");
+      stmt.execute("DEALLOCATE by_b_const_k1");
+      stmt.execute("DEALLOCATE by_computed_b_k1");
       stmt.execute("RESET plan_cache_mode");
 
       // The join on k1 implies a join on the bucket columns of the two tables.  The second
@@ -1795,6 +1832,7 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
       stmt.execute("CREATE INDEX t_37603_const_idx ON t_37603_const (c ASC, k ASC)");
       stmt.execute("INSERT INTO t_37603_const (k, v) SELECT s, s FROM generate_series(1, 1000) s");
       stmt.execute("ANALYZE t_37603_const");
+      stmt.execute("SET yb_enable_derived_equalities = true");
       assertEquals("((c = 42) AND (k = 5))",
           getPlanNode(stmt, "/*+ IndexScan(t_37603_const t_37603_const_idx) */ "
               + "SELECT v FROM t_37603_const WHERE k = 5", NODE_INDEX_SCAN)
@@ -1917,6 +1955,27 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
       stmt.execute("SET yb_enable_implied_clause_detection = false");
       assertEquals(0, cost.compareTo(getExplainTotalCost(stmt, query)));
       stmt.execute("RESET yb_enable_implied_clause_detection");
+    }
+  }
+
+  @Test
+  public void test37603CancelDuringPlanTimeEvaluation() throws Exception {
+    /*
+     * #37603: the planner evaluates the expression of a generated column at plan time, and it
+     * ignores an error of the expression.  A statement timeout that fires during the
+     * evaluation is not such an error.  It must cancel the statement.
+     */
+    try (Statement stmt = this.connection2.createStatement()) {
+      stmt.execute("CREATE FUNCTION slow_bucket_37603(int) RETURNS int IMMUTABLE "
+          + "LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.5); RETURN $1 % 16; END $$");
+      stmt.execute("CREATE TABLE t_37603 (k1 INT PRIMARY KEY, v1 INT, "
+          + "b INT GENERATED ALWAYS AS (slow_bucket_37603(k1)) STORED) "
+          + "WITH (colocation = false)");
+      stmt.execute("CREATE INDEX t_37603_b_k1_idx ON t_37603 (b ASC, k1 ASC)");
+      stmt.execute("SET statement_timeout = 100");
+      runInvalidQuery(stmt, "EXPLAIN SELECT v1 FROM t_37603 WHERE b = 7 AND k1 = 7",
+          "canceling statement due to statement timeout");
+      stmt.execute("RESET statement_timeout");
     }
   }
 }

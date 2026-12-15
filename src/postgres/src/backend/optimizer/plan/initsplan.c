@@ -42,6 +42,7 @@
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_opfamily.h"
 #include "commands/defrem.h"
+#include "optimizer/yb_funcdeps.h"
 #include "parser/parse_coerce.h"
 #include "pg_yb_utils.h"
 #include "rewrite/rewriteHandler.h"
@@ -4510,46 +4511,13 @@ yb_make_derived_restrictinfo(PlannerInfo *root, OpExpr *clause)
  *
  *	  Currently allows yb_hash_code(...) and yb_hash_code(...) % const_int,
  *	  matching the cases the derived-equalities feature was built around
- *	  (sharding/bucket helpers).  Other shapes can be added here as needed.
+ *	  (sharding/bucket helpers).  yb_value_domain_size recognizes them.
+ *	  Other shapes can be added there as needed.
  */
 static bool
 yb_expr_safe_to_derive(Expr *expr)
 {
-	if (expr == NULL)
-		return false;
-
-	/* The expression itself may be wrapped in a no-op cast. */
-	while (expr && IsA(expr, RelabelType))
-		expr = ((RelabelType *) expr)->arg;
-
-	if (IsA(expr, FuncExpr) &&
-		((FuncExpr *) expr)->funcid == F_YB_HASH_CODE)
-		return true;
-
-	/* yb_hash_code(...) % const */
-	if (IsA(expr, OpExpr))
-	{
-		OpExpr	   *op = (OpExpr *) expr;
-		Node	   *lhs;
-		Node	   *rhs;
-
-		/* int4 modulus operator oid */
-		if (op->opno != 530 || list_length(op->args) != 2)
-			return false;
-		lhs = (Node *) linitial(op->args);
-		rhs = (Node *) lsecond(op->args);
-		while (lhs && IsA(lhs, RelabelType))
-			lhs = (Node *) ((RelabelType *) lhs)->arg;
-		while (rhs && IsA(rhs, RelabelType))
-			rhs = (Node *) ((RelabelType *) rhs)->arg;
-		if (lhs && IsA(lhs, FuncExpr) &&
-			((FuncExpr *) lhs)->funcid == F_YB_HASH_CODE &&
-			rhs && IsA(rhs, Const) &&
-			!((Const *) rhs)->constisnull)
-			return true;
-	}
-
-	return false;
+	return yb_value_domain_size((Node *) expr) > 0;
 }
 
 /*
@@ -4559,7 +4527,9 @@ yb_expr_safe_to_derive(Expr *expr)
  *	  derivation should be skipped because:
  *	  - folding itself errored (e.g. divide-by-zero in a folded
  *	    subexpression); we'd rather skip the derivation than fail
- *	    planning, so PG_TRY converts that outcome into NULL, or
+ *	    planning, so PG_TRY converts that outcome into NULL.  A query
+ *	    cancel, a shutdown request or a lack of resources is not an error
+ *	    of the expression, so it is thrown again, or
  *	  - the folded result is a NULL Const, which would make the
  *	    derived clause f(col) = NULL silently drop rows under SQL
  *	    three-valued logic.
@@ -4591,6 +4561,14 @@ yb_safely_fold_substituted(PlannerInfo *root, Expr *substituted)
 	}
 	PG_CATCH();
 	{
+		int			category = ERRCODE_TO_CATEGORY(geterrcode());
+
+		if (category == ERRCODE_OPERATOR_INTERVENTION ||
+			category == ERRCODE_INSUFFICIENT_RESOURCES)
+		{
+			CurrentResourceOwner = oldowner;
+			PG_RE_THROW();
+		}
 		FlushErrorState();
 	}
 	PG_END_TRY();

@@ -36,7 +36,7 @@
  * tell.  The dependency of b on k can.
  *
  * The dependencies of a query are kept in root->yb_func_deps.  Each one
- * points to the ECs of its dependent and of its determinants.
+ * points to the ECs of its determinants.
  *
  * yb_clause_implied_by is the one test built on them.  It asks whether a set
  * of kept clauses implies a clause.  The answer depends on the kept set, so
@@ -46,11 +46,12 @@
  *
  * The callers:
  * - yb_derive_equal_cond derives an equality on a dependent index key from
- *   the dependency.  It skips a key whose EC already has a constant.
+ *   the dependency.
  * - clauselist_selectivity_ext leaves the implied clauses out of a list.
  * - yb_cost_index does the same for the conditions on one index column.  Its
  *   seek model also asks which key columns an implied equality pins
  *   (yb_equality_pins_dependent).
+ * - yb_batched_clauses gives an implied batched clause a batch share of one.
  *
  *-------------------------------------------------------------------------
  */
@@ -66,6 +67,7 @@
 #include "nodes/nodeFuncs.h"
 #include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
+#include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
 #include "optimizer/planmain.h"
 #include "optimizer/yb_funcdeps.h"
@@ -152,12 +154,8 @@ yb_expr_matches(Node *expr, Node *target)
 static RelOptInfo *
 yb_table_rel(PlannerInfo *root, int varno)
 {
-	RelOptInfo *rel;
+	RelOptInfo *rel = find_base_rel_noerr(root, varno);
 
-	if (root->simple_rel_array == NULL ||
-		varno <= 0 || varno >= root->simple_rel_array_size)
-		return NULL;
-	rel = root->simple_rel_array[varno];
 	if (rel == NULL || rel->rtekind != RTE_RELATION)
 		return NULL;
 	return rel;
@@ -169,14 +167,21 @@ yb_table_rel(PlannerInfo *root, int varno)
  *	  if its values are not known.
  *
  * yb_hash_code is never null or negative.  So the values are known for
- * yb_hash_code(...) and for yb_hash_code(...) % N.
+ * yb_hash_code(...) and for yb_hash_code(...) % N.  The result of such an
+ * expression is never null either, which the derivation of join clauses
+ * relies on (yb_try_derive_equal_from_ec).
+ *
+ * The sign of a modulus does not change the values.  A modulus of zero gives
+ * an error for every row, so nothing is known then.
  */
-static int
+int
 yb_value_domain_size(Node *function)
 {
 	Node	   *hash = yb_strip_relabel(function);
-	int			size = YB_HASH_CODE_DOMAIN_SIZE;
+	int64		size = YB_HASH_CODE_DOMAIN_SIZE;
 
+	if (hash == NULL)
+		return 0;
 	if (IsA(hash, OpExpr) && list_length(((OpExpr *) hash)->args) == 2 &&
 		get_opcode(((OpExpr *) hash)->opno) == F_INT4MOD)
 	{
@@ -186,13 +191,14 @@ yb_value_domain_size(Node *function)
 		if (!IsA(modulus, Const) || ((Const *) modulus)->constisnull)
 			return 0;
 		size = DatumGetInt32(((Const *) modulus)->constvalue);
-		if (size <= 0 || size > YB_HASH_CODE_DOMAIN_SIZE)
+		if (size == 0)
 			return 0;
+		size = Min(i64abs(size), YB_HASH_CODE_DOMAIN_SIZE);
 		hash = yb_strip_relabel((Node *) linitial(((OpExpr *) hash)->args));
 	}
 	if (!IsA(hash, FuncExpr) || ((FuncExpr *) hash)->funcid != F_YB_HASH_CODE)
 		return 0;
-	return size;
+	return (int) size;
 }
 
 /*
@@ -356,7 +362,7 @@ yb_ec_of_expr(PlannerInfo *root, RelOptInfo *rel, Node *expr)
 		{
 			EquivalenceMember *em = (EquivalenceMember *) lfirst(lc);
 
-			if (em->em_is_const || em->em_is_child)
+			if (em->em_is_const)
 				continue;
 			if (yb_expr_matches(yb_strip_relabel((Node *) em->em_expr), expr))
 				return ec;
@@ -366,11 +372,12 @@ yb_ec_of_expr(PlannerInfo *root, RelOptInfo *rel, Node *expr)
 }
 
 /*
- * Fill the EC fields of fd.
+ * Fill the EC field of fd.
  *
- * ECs can still merge before root->ec_merging_done is set.  A child relation
- * has no members of its own in an EC that has a constant.  In both cases the
- * EC fields stay unset, and the clauses are matched by expression alone.
+ * ECs can still merge before root->ec_merging_done is set.  The members of a
+ * child relation are not in ec_members, which is all that yb_ec_of_expr
+ * reads.  In both cases the field stays unset, and the clauses are matched by
+ * expression alone.
  */
 static void
 yb_resolve_func_dep_ecs(PlannerInfo *root, RelOptInfo *rel, YbFuncDep *fd)
@@ -383,7 +390,6 @@ yb_resolve_func_dep_ecs(PlannerInfo *root, RelOptInfo *rel, YbFuncDep *fd)
 		return;
 
 	oldcxt = MemoryContextSwitchTo(root->planner_cxt);
-	fd->dependent_ec = yb_ec_of_expr(root, rel, fd->dependent);
 	foreach(lc, fd->determinants)
 		fd->determinant_ecs = lappend(fd->determinant_ecs,
 									  yb_ec_of_expr(root, rel,
@@ -528,6 +534,18 @@ yb_const_as_target_type(PlannerInfo *root, OpExpr *op, bool target_is_left,
 {
 	Node	   *converted;
 	Node	   *holds;
+	CoercionPathType pathtype;
+	Oid			castfunc;
+
+	/*
+	 * coerce_to_target_type raises an error for some pairs of types that it
+	 * accepts.  An example is a record constant and a composite type.  Convert
+	 * only through a cast function or an I/O conversion.
+	 */
+	pathtype = find_coercion_pathway(targettype, value->consttype,
+									 COERCION_ASSIGNMENT, &castfunc);
+	if (pathtype != COERCION_PATH_FUNC && pathtype != COERCION_PATH_COERCEVIAIO)
+		return NULL;
 
 	converted = coerce_to_target_type(NULL, (Node *) value, value->consttype,
 									  targettype, -1, COERCION_ASSIGNMENT,
@@ -758,6 +776,37 @@ yb_func_dep_value(PlannerInfo *root, YbFuncDep *fd, List *kept, Node *self,
 }
 
 /*
+ * yb_folded_func_dep_value
+ *	  Return the constant that 'value' evaluates to.  Return NULL if it
+ *	  cannot be evaluated or is null.
+ *
+ * value is the function of fd over constants (see yb_func_dep_value).
+ *
+ * One query asks for the same constants many times: once for each clause
+ * list and several times for each index path.  The function can be costly to
+ * evaluate, so fd keeps the last result.
+ */
+static Node *
+yb_folded_func_dep_value(PlannerInfo *root, YbFuncDep *fd, Node *value)
+{
+	MemoryContext oldcxt;
+	Node	   *folded;
+
+	if (fd->folded_input != NULL && equal(fd->folded_input, value))
+		return fd->folded_value;
+
+	folded = yb_safely_fold_substituted(root, (Expr *) value);
+	if (folded != NULL && !IsA(folded, Const))
+		folded = NULL;
+
+	oldcxt = MemoryContextSwitchTo(root->planner_cxt);
+	fd->folded_input = copyObject(value);
+	fd->folded_value = copyObject(folded);
+	MemoryContextSwitchTo(oldcxt);
+	return fd->folded_value;
+}
+
+/*
  * Return whether the array of saop holds every value from 0 to
  * domain_size - 1.  The comparison must be the int4 equality.
  *
@@ -810,7 +859,8 @@ yb_array_lists_domain(ScalarArrayOpExpr *saop, int domain_size)
 
 /*
  * Return whether 'other' always has the value 'value'.  value is the value
- * of a dependent, computed from values of other relations.
+ * of a dependent, computed from values of other relations or from values
+ * that are not known at plan time.
  *
  * This holds when other is the same expression.  A derived join clause has
  * this form.  It also holds when other is a dependent of its own relation,
@@ -897,34 +947,46 @@ yb_side_implied_by(PlannerInfo *root, Node *node, RestrictInfo *rinfo,
 	if (value == NULL)
 		return YB_CLAUSE_NOT_IMPLIED;
 
-	/* A value comes from another relation. */
-	if (contain_var_clause(value) || contain_var_clause(other))
-		return (!saop && yb_is_same_value(root, value, other)) ?
-			YB_CLAUSE_IMPLIED : YB_CLAUSE_NOT_IMPLIED;
+	/*
+	 * A value is not known at plan time, or it comes from another relation.
+	 * node is implied if it compares the dependent with the matching value.
+	 * A parameter of the query is expected to be that value.
+	 */
+	if (!all_const || contain_var_clause(other))
+	{
+		Node	   *param = yb_strip_relabel(other);
 
-	/* A value is not known at plan time.  A constant is not taken to match. */
-	if (!all_const)
-		return IsA(yb_strip_relabel(other), Const) ?
-			YB_CLAUSE_NOT_IMPLIED : YB_CLAUSE_IMPLIED;
+		if (!saop && yb_is_same_value(root, value, other))
+			return YB_CLAUSE_IMPLIED;
+		if (!contain_var_clause(value) && IsA(param, Param) &&
+			((Param *) param)->paramkind == PARAM_EXTERN)
+			return YB_CLAUSE_IMPLIED;
+		return YB_CLAUSE_NOT_IMPLIED;
+	}
 	if (!IsBinaryCoercible(exprType(value), exprType(dependent)))
 		return YB_CLAUSE_NOT_IMPLIED;
 
-	/* Evaluate the clause with the computed value as the dependent. */
-	folded = yb_safely_fold_substituted(root,
-										yb_clause_with_args(clause, argno,
-															value, other));
+	/*
+	 * Evaluate the clause with the computed value as the dependent.  Nothing
+	 * is known if the comparison cannot be evaluated.  This is the case when
+	 * the other side is not a constant.
+	 */
+	folded = yb_folded_func_dep_value(root, fd, value);
 	if (folded == NULL)
 		return YB_CLAUSE_NOT_IMPLIED;
 
 	/*
-	 * The comparison cannot be evaluated.  node is taken as implied if the
-	 * other side is not known at plan time.  If it is a constant, the operator
-	 * is the part that cannot be evaluated.  Then nothing is known.
+	 * A derived clause compares the dependent with the function over the
+	 * constants.  It need not be evaluated again.
 	 */
-	if (!IsA(folded, Const))
-		return IsA(yb_strip_relabel(other), Const) ?
-			YB_CLAUSE_NOT_IMPLIED : YB_CLAUSE_IMPLIED;
-	if (((Const *) folded)->consttype != BOOLOID)
+	if (!saop && equal(value, yb_strip_relabel(other)))
+		return YB_CLAUSE_IMPLIED;
+	value = folded;
+	folded = yb_safely_fold_substituted(root,
+										yb_clause_with_args(clause, argno,
+															value, other));
+	if (folded == NULL || !IsA(folded, Const) ||
+		((Const *) folded)->consttype != BOOLOID)
 		return YB_CLAUSE_NOT_IMPLIED;
 	return DatumGetBool(((Const *) folded)->constvalue) ?
 		YB_CLAUSE_IMPLIED : YB_CLAUSE_REFUTED;
@@ -943,17 +1005,19 @@ yb_side_implied_by(PlannerInfo *root, Node *node, RestrictInfo *rinfo,
  *   If all the values are constants, the dependent is computed from them.
  *   node is implied if it holds for the result, and refuted if it does not.
  *   A refuted clause is like an EC with two different constants: no row
- *   passes.
+ *   passes.  Nothing is known if node compares the dependent with a value
+ *   that is not a constant.  "b = $1" keeps its selectivity next to "k = 7".
  *   If a value is not known at plan time, it is a parameter or a stable
- *   expression.  node is taken as implied if it compares the dependent with
- *   another such value.  The query is expected to pass the matching value
- *   for the dependent.  A constant is not expected to match.  "b = 15" keeps
- *   its selectivity next to "k = $1".
+ *   expression.  node is implied if it compares the dependent with the same
+ *   function of that value (see yb_is_same_value).  A derived clause does so
+ *   by construction.  node is also taken as implied if it compares the
+ *   dependent with a parameter of the query.  A client that passes the key
+ *   and its bucket is expected to pass a matching pair.  A constant is not
+ *   expected to match.  "b = 15" keeps its selectivity next to "k = $1".
  *   If a value comes from another relation, node must compare the dependent
- *   with the matching value (see yb_is_same_value).  A derived clause does
- *   so by construction.  A comparison with anything else is not implied:
- *   "b = 15" still filters the rows of a join on the column b is computed
- *   from.
+ *   with the matching value (see yb_is_same_value).  A comparison with
+ *   anything else is not implied: "b = 15" still filters the rows of a join
+ *   on the column b is computed from.
  * - node is an array comparison that lists every value of the dependent.  It
  *   is implied by any set, even an empty one.
  *
