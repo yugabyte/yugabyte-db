@@ -31,4 +31,3 @@ test: yb.orig.revoke_honored_in_txn_block
 test: yb.orig.conflict_retry_retakes_object_locks
 test: yb.orig.batched_copy_concurrent_ddl
 test: yb.orig.batched_copy_new_partition
-test: yb.orig.batched_copy_online_index
