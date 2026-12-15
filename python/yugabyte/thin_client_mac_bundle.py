@@ -84,9 +84,12 @@ def collect(seed: str) -> Dict[str, str]:
     seed = os.path.realpath(seed)
     seed_dirs = rpath_dirs(seed)
     sources: Dict[str, str] = {}
+    names: Dict[str, str] = {}
     pending: List[Tuple[str, str, List[str]]] = [(SHIM_LIB, seed, [])]
     while pending:
         name, src, loader_dirs = pending.pop()
+        if names.setdefault(src, name) != name:
+            raise RuntimeError(f'{src} is loaded as both {names[src]} and {name}')
         if name in sources:
             if sources[name] != src:
                 raise RuntimeError(f'{name} resolves to both {sources[name]} and {src}')
