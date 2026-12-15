@@ -457,6 +457,12 @@ Status HeartbeatPoller::TryHeartbeat() {
       }
     }
 
+    // Apply validated hints even if an unrelated response handler below fails.
+    if (!resp.removed_tserver_uuids().empty() && resp.leader_master() && !resp.needs_reregister()) {
+      server_.InvalidateTServerReplicas({
+          resp.removed_tserver_uuids().begin(), resp.removed_tserver_uuids().end()});
+    }
+
     VLOG_WITH_PREFIX(2) << "Received heartbeat response:\n" << HeartbeatResponseToString(resp);
     if (resp.has_master_config()) {
       LOG_WITH_PREFIX(INFO) << "Received heartbeat response with config "
@@ -523,11 +529,6 @@ Status HeartbeatPoller::TryHeartbeat() {
           resp.leader_blacklisted_tservers_with_no_leaders().begin(),
           resp.leader_blacklisted_tservers_with_no_leaders().end());
       server_.MarkTServersAsFollowers(blacklisted_uuids);
-    }
-
-    if (!resp.needs_reregister() && !resp.removed_tserver_uuids().empty()) {
-      server_.InvalidateTServerReplicas({
-          resp.removed_tserver_uuids().begin(), resp.removed_tserver_uuids().end()});
     }
 
     // At this point we know resp is a successful heartbeat response from the master so set it as

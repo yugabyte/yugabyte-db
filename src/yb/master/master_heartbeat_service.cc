@@ -639,6 +639,7 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
 
   PopulatePgCatalogVersionInfo(*req, *resp);
 
+  TEST_SYNC_POINT_CALLBACK("MasterHeartbeatService::BeforeFinalLeaderCheck", &rpc);
   {
     SCOPED_LEADER_SHARED_LOCK(lock, catalog_manager_, leader_term);
 
@@ -648,7 +649,6 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
     }
     resp->set_leader_master(true);
 
-    TEST_SYNC_POINT_CALLBACK("MasterHeartbeatService::BeforeRemovedTServers", &rpc);
     // Do not spend attempts on responses already known to be unusable by the recipient.
     if (rpc.GetClientDeadline() > CoarseMonoClock::Now()) {
       for (const auto& uuid : ts_desc->TakeRemovedTServers()) {

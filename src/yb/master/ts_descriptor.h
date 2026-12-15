@@ -277,7 +277,7 @@ class TSDescriptor : public MetadataCowWrapper<PersistentTServerInfo> {
 
   void EnqueueRemovedTServer(const std::string& uuid) EXCLUDES(mutex_);
 
-  // Consumes one of three delivery attempts per UUID. Hints are not persisted or acknowledged.
+  // Consumes one delivery attempt per UUID. Hints are not persisted or acknowledged.
   std::set<std::string> TakeRemovedTServers() EXCLUDES(mutex_);
 
   MicrosTime physical_time() const {

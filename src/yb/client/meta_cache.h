@@ -655,7 +655,7 @@ class MetaCache : public RefCountedThreadSafe<MetaCache> {
 
   void InvalidateTServerReplicas(const std::vector<std::string>& ts_uuids);
 
-  struct InvalidationTestData {
+  struct TEST_ReplicaInvalidationData {
     YBClient* client;
     const std::vector<std::string>& ts_uuids;
     const std::vector<TabletId>& changed_tablets;

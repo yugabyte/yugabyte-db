@@ -559,8 +559,9 @@ bool TSDescriptor::HasTabletDeletePending() const {
 }
 
 void TSDescriptor::EnqueueRemovedTServer(const std::string& uuid) {
+  constexpr int kRemovedTServerHintAttempts = 3;
   std::lock_guard l(mutex_);
-  pending_removed_tservers_[uuid] = 3;
+  pending_removed_tservers_[uuid] = kRemovedTServerHintAttempts;
 }
 
 std::set<std::string> TSDescriptor::TakeRemovedTServers() {

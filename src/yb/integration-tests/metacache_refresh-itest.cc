@@ -447,7 +447,8 @@ TEST_F(RemovedTServerMetacacheITest, SharedSqlClientInvalidatesUntouchedWarmedTa
     sync_point->ClearAllCallBacks();
   });
   sync_point->SetCallBack("MetaCache::InvalidateTServerReplicas:Done", [&](void* arg) {
-    const auto& data = *static_cast<client::internal::MetaCache::InvalidationTestData*>(arg);
+    const auto& data =
+        *static_cast<client::internal::MetaCache::TEST_ReplicaInvalidationData*>(arg);
     if (data.client != gateway_client ||
         std::find(data.ts_uuids.begin(), data.ts_uuids.end(), victim_uuid) == data.ts_uuids.end()) {
       return;

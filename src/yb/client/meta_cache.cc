@@ -2625,7 +2625,7 @@ void MetaCache::InvalidateTServerReplicas(const std::vector<std::string>& ts_uui
       << "Invalidated replicas for removed tservers " << AsString(ts_uuids)
       << " in " << affected_tablets << " cached tablets";
   if (collect_tablets) {
-    InvalidationTestData data{client_, ts_uuids, changed_tablets};
+    TEST_ReplicaInvalidationData data{client_, ts_uuids, changed_tablets};
     TEST_SYNC_POINT_CALLBACK("MetaCache::InvalidateTServerReplicas:Done", &data);
   }
 }

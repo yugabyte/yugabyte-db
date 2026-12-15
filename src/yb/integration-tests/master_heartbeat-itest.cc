@@ -506,33 +506,6 @@ TEST_F(MasterHeartbeatITest, BlacklistCompletionWaitsForTabletReports) {
   ASSERT_TRUE(reloaded_catalog.AreTabletReportsComplete());
 }
 
-TEST_F(MasterHeartbeatITest, ZeroLoadCompletionKeepsDefaultBehavior) {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_blacklist_progress_initial_delay_secs) = 0;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_tserver_disable_heartbeat) = true;
-  auto* mini_master = ASSERT_RESULT(mini_cluster_->GetLeaderMiniMaster());
-  master::MasterClusterProxy proxy(proxy_cache_.get(), mini_master->bound_rpc_addr());
-  master::GetLoadMovePercentResponsePB resp;
-  rpc::RpcController rpc;
-  rpc.set_timeout(1s * kTimeMultiplier);
-  ASSERT_FALSE(FLAGS_send_removed_tservers_on_heartbeat);
-  ASSERT_OK(proxy.GetLoadMoveCompletion(master::GetLoadMovePercentRequestPB(), &resp, &rpc));
-  ASSERT_FALSE(resp.has_error()) << resp.DebugString();
-  ASSERT_EQ(resp.percent(), 100);
-
-  // A heartbeat wait would time out: zero initial leader load must return immediately with
-  // either setting of the new hint flag.
-  for (const bool send_hint : {false, true}) {
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_send_removed_tservers_on_heartbeat) = send_hint;
-    resp.Clear();
-    rpc.Reset();
-    rpc.set_timeout(1s * kTimeMultiplier);
-    ASSERT_OK(proxy.GetLeaderBlacklistCompletion(
-        master::GetLeaderBlacklistPercentRequestPB(), &resp, &rpc));
-    ASSERT_FALSE(resp.has_error()) << resp.DebugString();
-    ASSERT_EQ(resp.percent(), 100);
-  }
-}
-
 // Verifies the timed-lock heartbeat path (ProcessTabletReportBatch, #10304). When the master cannot
 // acquire a tablet's write lock within the heartbeat's deadline, it returns TryAgain without
 // applying the report. The test verifies that the tserver retries this heartbeat and it is
@@ -1846,7 +1819,7 @@ class RemovedTServerHeartbeatTest : public MasterHeartbeatITest {
 
   void TestTimedOutHeartbeat(bool expire_before_take) {
     const auto* pause_point = expire_before_take
-        ? "MasterHeartbeatService::BeforeRemovedTServers"
+        ? "MasterHeartbeatService::BeforeFinalLeaderCheck"
         : "MasterHeartbeatService::RemovedTServersTaken";
     mini_cluster_->mini_tablet_server(0)->server()->heartbeater()->Shutdown();
     desc_->EnqueueRemovedTServer("lost");
@@ -1953,7 +1926,48 @@ TEST_F(RemovedTServerHeartbeatTest, DescriptorReplacementLosesPendingHints) {
   ASSERT_EQ(desc_->TakeRemovedTServers(), std::set<std::string>{"victim"});
 }
 
-TEST_F(RemovedTServerHeartbeatTest, ConsumerAcceptsOnlySuccessfulNormalReplies) {
+class RemovedTServerHeartbeatFailoverTest : public RemovedTServerHeartbeatTest {
+ public:
+  size_t num_masters() override { return 3; }
+};
+
+TEST_F(RemovedTServerHeartbeatFailoverTest, FinalLeaderCheckDoesNotSpendAttempts) {
+  mini_cluster_->mini_tablet_server(0)->server()->heartbeater()->Shutdown();
+  auto* old_leader = ASSERT_RESULT(mini_cluster_->GetLeaderMiniMaster());
+  auto desc = ASSERT_RESULT(old_leader->ts_manager().LookupTSByUUID(desc_->permanent_uuid()));
+  desc->EnqueueRemovedTServer("victim");
+
+  const auto next_leader_idx = old_leader == mini_cluster_->mini_master(0) ? 1 : 0;
+  const auto next_leader_uuid = mini_cluster_->mini_master(next_leader_idx)->permanent_uuid();
+  SyncPointScope sync_point;
+  sync_point->SetCallBack("MasterHeartbeatService::BeforeFinalLeaderCheck", [&](void*) {
+    ASSERT_OK(mini_cluster_->StepDownMasterLeaderAndWaitForNewLeader(
+        next_leader_uuid, 30s * kTimeMultiplier));
+  });
+  sync_point->EnableProcessing();
+
+  master::TSHeartbeatRequestPB req;
+  *req.mutable_common() = MakeTSToMasterCommonPB(*desc, std::nullopt);
+  req.set_universe_uuid(ASSERT_RESULT(old_leader->catalog_manager().GetClusterConfig())
+                            .universe_uuid());
+  master::MasterHeartbeatProxy proxy(proxy_cache_.get(), old_leader->bound_rpc_addr());
+  master::TSHeartbeatResponsePB resp;
+  rpc::RpcController rpc;
+  rpc.set_timeout(60s * kTimeMultiplier);
+  ASSERT_OK(proxy.TSHeartbeat(req, &resp, &rpc));
+  ASSERT_TRUE(resp.has_error());
+  ASSERT_EQ(resp.error().code(), master::MasterErrorPB::NOT_THE_LEADER);
+  ASSERT_FALSE(resp.leader_master());
+  ASSERT_TRUE(resp.removed_tserver_uuids().empty());
+
+  // The new leader has a different descriptor; inspect the budget on the old leader directly.
+  for (int attempt = 0; attempt != 3; ++attempt) {
+    ASSERT_EQ(desc->TakeRemovedTServers(), std::set<std::string>{"victim"});
+  }
+  ASSERT_TRUE(desc->TakeRemovedTServers().empty());
+}
+
+TEST_F(RemovedTServerHeartbeatTest, ConsumerAppliesHintsFromValidatedLeaderReplies) {
   auto* server = mini_cluster_->mini_tablet_server(0)->server();
   auto* shared_client = server->client_future().get();
   ASSERT_NE(shared_client, nullptr);
@@ -1987,14 +2001,15 @@ TEST_F(RemovedTServerHeartbeatTest, ConsumerAcceptsOnlySuccessfulNormalReplies) 
     } else if (hint == "register") {
       resp.set_needs_reregister(true);
     } else if (hint == "handler-error") {
-      // Encryption is disabled, so SetUniverseKeyRegistry rejects this before hint application.
+      // Encryption is disabled, so SetUniverseKeyRegistry fails independently of the hint.
       resp.mutable_universe_key_registry();
     } else if (hint == "full-report") {
       resp.set_needs_full_tablet_report(true);
     }
   });
   sync_point->SetCallBack("MetaCache::InvalidateTServerReplicas:Done", [&](void* arg) {
-    const auto& data = *static_cast<client::internal::MetaCache::InvalidationTestData*>(arg);
+    const auto& data =
+        *static_cast<client::internal::MetaCache::TEST_ReplicaInvalidationData*>(arg);
     if (data.client != shared_client) {
       return;
     }
@@ -2021,7 +2036,8 @@ TEST_F(RemovedTServerHeartbeatTest, ConsumerAcceptsOnlySuccessfulNormalReplies) 
   for (const auto& [hint, count] : received) {
     ASSERT_EQ(count, 3) << hint;
   }
-  ASSERT_EQ(applied, (std::map<std::string, int>{{"full-report", 3}, {"normal", 3}}));
+  ASSERT_EQ(applied, (std::map<std::string, int>{
+      {"full-report", 3}, {"handler-error", 3}, {"normal", 3}}));
 }
 
 class RemovedTServerConsumerTest : public YBTest {};

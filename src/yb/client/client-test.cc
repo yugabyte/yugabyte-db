@@ -3228,7 +3228,7 @@ TEST_F(MetaCacheInvalidationTest, RemovesReplicasAndPreservesOtherState) {
     sync_point->ClearAllCallBacks();
   });
   sync_point->SetCallBack("MetaCache::InvalidateTServerReplicas:Done", [&](void* arg) {
-    const auto& data = *static_cast<internal::MetaCache::InvalidationTestData*>(arg);
+    const auto& data = *static_cast<internal::MetaCache::TEST_ReplicaInvalidationData*>(arg);
     ASSERT_EQ(data.client, client_.get());
     changed = data.changed_tablets;
     ++batches;

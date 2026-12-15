@@ -72,8 +72,8 @@ DEFINE_RUNTIME_bool(skip_tserver_version_checks, false, "Skip all tserver versio
 
 DEFINE_RUNTIME_bool(send_removed_tservers_on_heartbeat, false,
     "Queue advisory cache invalidations for live tservers after explicit tablet server removal. "
-    "Each hint is attempted in three heartbeat responses. Disabling stops new hints; "
-    "previously queued hints still drain.");
+    "Hints are retried across heartbeat responses without acknowledgment. "
+    "Disabling stops new hints; previously queued hints still drain.");
 TAG_FLAG(send_removed_tservers_on_heartbeat, advanced);
 
 DECLARE_uint32(initial_tserver_registration_duration_secs);
@@ -566,12 +566,12 @@ Status TSManager::RemoveTabletServer(
   {
     std::lock_guard map_l(map_lock_);
     servers_by_id_.erase(desc->id());
-    if (FLAGS_send_removed_tservers_on_heartbeat) {
-      for (const auto& [id, recipient] : servers_by_id_) {
-        if (recipient->IsLive()) {
-          recipient->EnqueueRemovedTServer(permanent_uuid);
-        }
-      }
+  }
+  if (FLAGS_send_removed_tservers_on_heartbeat) {
+    TSDescriptorVector live_descriptors;
+    GetAllLiveDescriptors(&live_descriptors);
+    for (const auto& recipient : live_descriptors) {
+      recipient->EnqueueRemovedTServer(permanent_uuid);
     }
   }
   return Status::OK();
