@@ -239,6 +239,18 @@ public class InstanceTypeTest extends FakeDBApplication {
   }
 
   @Test
+  public void testFindByProviderM9gGraviton() {
+    InstanceType.upsert(defaultProvider.getUuid(), "m9g.large", 2, 8.0, defaultDetails);
+    // m9gd is a separate family with local NVMe storage. Supporting m9g must not enable it.
+    InstanceType.upsert(defaultProvider.getUuid(), "m9gd.large", 2, 8.0, defaultDetails);
+    List<InstanceType> instanceTypeList =
+        InstanceType.findByProvider(defaultProvider, mockConfGetter);
+    assertNotNull(instanceTypeList);
+    assertEquals(1, instanceTypeList.size());
+    assertEquals("m9g.large", instanceTypeList.get(0).getInstanceTypeCode());
+  }
+
+  @Test
   public void testCreateWithValidMetadata() {
     ObjectNode metaData = Json.newObject();
     metaData.put("numCores", 4);
