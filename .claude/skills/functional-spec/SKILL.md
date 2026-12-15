@@ -14,7 +14,7 @@ pick a value, what the flags do and what it does not support yet. Engineering sp
 often skip this, or bury it under implementation detail. Readers are field engineers, QA, docs
 writers and product, plus reviewers who want one full example before reading the eng spec.
 
-Start from [template.md](template.md). Its eight sections are fixed in order; the subsections
+Start from [template.md](template.md). Its ten sections are fixed in order; the subsections
 under them are a checklist, kept only where the feature has something to say.
 
 ## Gather the sources
@@ -31,7 +31,17 @@ For each item in the template's checklists, find what the sources say. YugabyteD
 commonly have an answer to settle for: existing objects and ALTER, secondary indexes, partitioned
 tables (including ATTACH PARTITION), `LIKE ... INCLUDING`, colocated tables and tablegroups, temp
 tables and materialized views, `\d+` / `pg_get_*def()` / `ysql_dump`, backup/restore, PITR, clone,
-xCluster (each mode), upgrade finalization, flag off after on, and YCQL.
+xCluster (each mode), flag off after on, and YCQL.
+
+Two questions are easy to miss and costly to get wrong, so settle them for every feature that
+writes something an older release can't read or is gated by an AutoFlag:
+
+- **Upgrades and rollback.** Can the feature be used before the upgrade is finalized, while a
+  rollback is still possible? If it is used, can the cluster still roll back, and what does the
+  older release do with the new data or catalog entries?
+- **Interactions with other features.** Which other features change behavior, results or limits
+  when both are in use (xCluster, CDC, tablet splitting, tablespaces, table rewrites, concurrent
+  DDL), and which setting wins when they disagree?
 
 ## Write it
 
@@ -46,6 +56,8 @@ xCluster (each mode), upgrade finalization, flag off after on, and YCQL.
 - **Say why the design is this way** where a reviewer would ask (rejected alternatives,
   restrictions). That is what a functional-spec reader can't get elsewhere.
 - **No implementation detail** the user can't observe: file names, class names, catalog layout.
+- **Never assume upgrade safety.** If the sources don't say what an older release does with the
+  new data, or whether the feature waits for finalize, it goes under Points to confirm.
 - Plain words, short sentences, no restating. Name parameters, flags and statements exactly.
 
 ## Deliver it

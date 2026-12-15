@@ -14,9 +14,11 @@ A section that has nothing to say for this feature is dropped, not left with "N/
 3. Syntax and examples
 4. Choosing a good value / Using it well
 5. Flags
-6. Restrictions in this phase
-7. Points to confirm
-8. References
+6. Upgrades and rollback
+7. Interactions with other features
+8. Restrictions in this phase
+9. Points to confirm
+10. References
 
 ## Motivation and background
 
@@ -132,7 +134,8 @@ cannot set it (session, database). -->
 | On | |
 | Turned off after being on | |
 
-<!-- What to know before turning it off; per-node consistency; upgrade finalization. -->
+<!-- What to know before turning it off, and per-node consistency. Upgrade behavior goes under
+Upgrades and rollback. -->
 
 **Moving a schema between clusters.** <!-- What happens when the destination has the flag off
 or an older release. -->
@@ -152,6 +155,68 @@ restore, PITR, clone, xCluster (each mode)? -->
 | Flag | Default | Effect |
 | --- | --- | --- |
 | | | |
+
+## Upgrades and rollback
+
+<!--
+Keep this section whenever the feature writes data or catalog entries an older release can't
+read, adds syntax, or is gated by an AutoFlag. Drop it only when an older release sees nothing
+different, and then say so in one sentence under Proposal.
+Open with the rule in one sentence: from which point in an upgrade the feature can be used, and
+whether a cluster that has used it can still roll back. Then the reason: the AutoFlag and its
+class, or the new on-disk, catalog or wire format.
+-->
+
+| Upgrade phase | Can it be used? | What the user sees |
+| --- | --- | --- |
+| Rolling upgrade under way (mixed versions) | | |
+| All nodes upgraded, not finalized (rollback still possible) | | |
+| Finalized | | |
+| YSQL major upgrade in progress | | |
+
+**Before finalizing.** <!-- If it can't be used yet, what a user who tries gets: an error (quote
+it), a statement accepted with no effect, or behavior that starts later without a word. Name the
+AutoFlag and its class (kLocalVolatile, kLocalPersisted, kExternal). For kLocalVolatile, say
+whether turning it on early in the monitoring phase is supported. For kExternal, say whether both
+xCluster universes must be finalized first. If it can be used, say why that is safe. -->
+
+**Rolling back after using it.** <!-- What the older release does with objects or data that used
+the feature: ignores the setting, rejects the object, misreads the data, or fails to start. If a
+rollback is unsafe once the feature is used, say what stops a user from getting there (the
+feature refuses until finalize) rather than leaving it to a runbook. -->
+
+**After finalizing.** <!-- Only a restore or an export and import gets back to the old release.
+Say whether a backup or ysql_dump taken after using the feature loads there, by pointing to
+Moving a schema between clusters rather than repeating it. -->
+
+**Objects and data from before the upgrade.** <!-- Whether they pick up the new behavior, keep
+the old one, or need a rewrite (ALTER, recreate). Whether old files differ from newly flushed and
+compacted ones until a full compaction, and what that means for the user. -->
+
+## Interactions with other features
+
+<!--
+Open with one sentence naming the interactions that matter most. Then one row for each feature
+whose behavior, results or limits change when both are in use, or that a reader will ask about.
+Drop rows that don't apply and add others. Where Flags or Restrictions already covers a feature,
+point there instead of repeating it.
+-->
+
+| Feature | Behavior with <feature> |
+| --- | --- |
+| xCluster (each mode, including automatic DDL replication) | |
+| CDC and logical replication | |
+| Backup and restore, PITR, clone | |
+| Tablet splitting (automatic and manual) | |
+| Tablespaces, geo-partitioning, read replicas | |
+| Table rewrites (ALTER TABLE, TRUNCATE, REINDEX) | |
+| Concurrent DDL, online index backfill | |
+| Isolation levels and follower reads | |
+| YSQL Connection Manager | |
+
+<!-- Then a run-in paragraph for each interaction that needs more than a table cell: which
+setting wins when two features disagree, and whether turning the other feature on later changes
+this one. -->
 
 ## Restrictions in this phase
 
