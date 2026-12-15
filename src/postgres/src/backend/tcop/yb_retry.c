@@ -1148,13 +1148,24 @@ YbStartReplay(void)
 
 /* Called when a transaction starts. */
 void
+YbApplyRetryStartTimestamp(void)
+{
+	/*
+	 * Before pggate's transaction begins, which takes this start time: the
+	 * deadlock detector aborts the youngest transaction by it, and the wait
+	 * queue orders waiters by it, so the new transaction keeps the old one's.
+	 */
+	if (yb_replay.carry_pending)
+		YbSetCurrentTransactionStartTimestamp(yb_replay.xact_start_timestamp);
+}
+
+void
 YbApplyRetryCarryOver(void)
 {
 	if (!yb_replay.carry_pending)
 		return;
 	yb_replay.carry_pending = false;
 	YBCPgApplyStashedTxnStateForRetry();
-	YbSetCurrentTransactionStartTimestamp(yb_replay.xact_start_timestamp);
 }
 
 static void

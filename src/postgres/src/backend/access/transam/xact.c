@@ -2247,7 +2247,10 @@ YBStartTransaction(TransactionState s)
 	if (IsYugaByteEnabled())
 	{
 		YbEnableSkipIntentsForNewTransaction();
+		/* YB: a query-layer retry's new transaction keeps the old one's state */
+		YbApplyRetryStartTimestamp();
 		YBInitializeTransaction();
+		YbApplyRetryCarryOver();
 	}
 }
 
@@ -2518,7 +2521,6 @@ StartTransaction(void)
 	/* Check for superuser history to determine stickiness of connection */
 	if (YbIsClientYsqlConnMgr() && OidIsValid(s->prevUser))
 		yb_ysql_conn_mgr_superuser_existed = yb_ysql_conn_mgr_superuser_existed || superuser();
-	YbApplyRetryCarryOver();
 	ShowTransactionState("StartTransaction");
 }
 

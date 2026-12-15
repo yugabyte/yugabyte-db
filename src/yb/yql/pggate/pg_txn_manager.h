@@ -320,9 +320,6 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
     HybridTime global_limit_cap;
     google::protobuf::Map<std::string, uint64_t> local_limit_caps;
     bool read_restart_retry_in_progress = false;
-    // The deadlock detector aborts the youngest transaction by start time, and the wait queue
-    // orders waiters by it, so the new transaction keeps the aborted one's.
-    int64_t pg_txn_start_us = 0;
     uint64_t origination_time = 0;
   };
   std::optional<RetryCarryOver> retry_carry_over_;

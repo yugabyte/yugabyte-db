@@ -55,6 +55,7 @@ extern CommandDest YbReplayOutputDest(void);
 extern bool YbIsReplayRequested(void);
 extern void YbAbortForReplay(void);
 extern void YbStartReplay(void);
+extern void YbApplyRetryStartTimestamp(void);
 extern void YbApplyRetryCarryOver(void);
 
 /* Set by postgres.c for each simple-protocol message. */
