@@ -136,6 +136,8 @@ export type InstanceSettingsProps = {
   formDefaults?: InstanceSettingProps;
   /** Embedded: called after successful validate instead of advancing the wizard. */
   onValidated?: (data: InstanceSettingProps) => void;
+  /** Embedded: live form values, for cross-provider checks while the user edits. */
+  onValuesChange?: (data: InstanceSettingProps) => void;
   /** Skip step chrome + context persistence (Configure Instances modal). */
   embedded?: boolean;
 };
@@ -150,478 +152,499 @@ export const InstanceSettingsForm = forwardRef<StepsRef, InstanceSettingsProps>(
       regionsOverride,
       formDefaults,
       onValidated,
+      onValuesChange,
       embedded = false
     },
     forwardRef
   ) => {
-  const [
-    {
-      instanceSettings,
-      generalSettings,
-      nodesAvailabilitySettings,
-      resilienceAndRegionsSettings,
-      placementsByProvider,
-      securitySettings
-    },
-    { moveToNextPage, moveToPreviousPage, saveInstanceSettings, setActiveStep }
-  ] = useContext(CreateUniverseContext) as unknown as CreateUniverseContextMethods;
+    const [
+      {
+        instanceSettings,
+        generalSettings,
+        nodesAvailabilitySettings,
+        resilienceAndRegionsSettings,
+        placementsByProvider,
+        securitySettings
+      },
+      { moveToNextPage, moveToPreviousPage, saveInstanceSettings, setActiveStep }
+    ] = useContext(CreateUniverseContext) as unknown as CreateUniverseContextMethods;
 
-  const provider = providerOverride ?? getPrimaryProvider(generalSettings);
-  const effectiveRegions =
-    regionsOverride ?? getEffectiveRegions(resilienceAndRegionsSettings, placementsByProvider);
-  const isK8s = provider?.code === CloudType.kubernetes;
-  const isOnPrem = provider?.code === CloudType.onprem;
-  const useDedicatedNodes = nodesAvailabilitySettings?.useDedicatedNodes;
+    const provider = providerOverride ?? getPrimaryProvider(generalSettings);
+    const effectiveRegions =
+      regionsOverride ?? getEffectiveRegions(resilienceAndRegionsSettings, placementsByProvider);
+    const isK8s = provider?.code === CloudType.kubernetes;
+    const isOnPrem = provider?.code === CloudType.onprem;
+    const useDedicatedNodes = nodesAvailabilitySettings?.useDedicatedNodes;
 
-  //Runtime configs
-  const {
-    osPatchingEnabled,
-    useK8CustomResources,
-    maxVolumeCount,
-    canUseSpotInstance,
-    isRuntimeConfigLoading,
-    isProviderRuntimeConfigLoading,
-    ebsVolumeEnabled,
-    enableAzOverridesK8s
-  } = useRuntimeConfigValues(provider?.uuid);
+    //Runtime configs
+    const {
+      osPatchingEnabled,
+      useK8CustomResources,
+      maxVolumeCount,
+      canUseSpotInstance,
+      isRuntimeConfigLoading,
+      isProviderRuntimeConfigLoading,
+      ebsVolumeEnabled,
+      enableAzOverridesK8s
+    } = useRuntimeConfigValues(provider?.uuid);
 
-  const k8sOverrideEnabled = !!editMode && enableAzOverridesK8s;
-  //Runtime configs
+    const k8sOverrideEnabled = !!editMode && enableAzOverridesK8s;
+    //Runtime configs
 
-  const { t } = useTranslation('translation', {
-    keyPrefix: 'createUniverseV2.instanceSettings'
-  });
+    const { t } = useTranslation('translation', {
+      keyPrefix: 'createUniverseV2.instanceSettings'
+    });
 
-  const toast = useYBToast();
-  const earKMSConfig = securitySettings?.kmsConfig ?? null;
+    const toast = useYBToast();
+    const earKMSConfig = securitySettings?.kmsConfig ?? null;
 
-  const methods = useForm<InstanceSettingProps>({
-    defaultValues: formDefaults ?? instanceSettings,
-    mode: 'onSubmit',
-    reValidateMode: 'onChange',
-    context: {
-      earKmsConfig: earKMSConfig
-    },
-    resolver: yupResolver(
-      InstanceSettingsValidationSchema(
-        t,
-        useK8CustomResources,
-        provider?.code,
-        !!useDedicatedNodes,
-        maxVolumeCount,
-        viewMode,
-        editMode,
-        k8sOverrideEnabled
+    const methods = useForm<InstanceSettingProps>({
+      defaultValues: formDefaults ?? instanceSettings,
+      mode: 'onSubmit',
+      reValidateMode: 'onChange',
+      context: {
+        earKmsConfig: earKMSConfig
+      },
+      resolver: yupResolver(
+        InstanceSettingsValidationSchema(
+          t,
+          useK8CustomResources,
+          provider?.code,
+          !!useDedicatedNodes,
+          maxVolumeCount,
+          viewMode,
+          editMode,
+          k8sOverrideEnabled
+        )
       )
-    )
-  });
-  usePersistStepFormValues(
-    methods.watch,
-    methods.getValues,
-    embedded ? () => undefined : saveInstanceSettings
-  );
-  const { watch, setValue, control, trigger } = methods;
-  const {
-    formState: { isSubmitted }
-  } = methods;
+    });
+    usePersistStepFormValues(
+      methods.watch,
+      methods.getValues,
+      embedded ? () => undefined : saveInstanceSettings
+    );
+    const { watch, setValue, control, trigger } = methods;
+    useEffect(() => {
+      if (!onValuesChange) return;
+      onValuesChange(methods.getValues());
+      const sub = methods.watch(() => onValuesChange(methods.getValues()));
+      return () => sub.unsubscribe();
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- subscribe once per mounted form
+    }, []);
+    const {
+      formState: { isSubmitted }
+    } = methods;
 
-  const deviceInfo = watch(DEVICE_INFO_FIELD);
-  const sameAsTserver = watch(MASTER_TSERVER_SAME_FIELD);
-  const instanceType = watch(INSTANCE_TYPE_FIELD);
-  const nodeSpec = watch(TSERVER_K8_NODE_SPEC_FIELD);
-  const ebsEnabled = watch(ENABLE_EBS_CONFIG_FIELD);
-  const cpuArch = watch(CPU_ARCH_FIELD);
+    const deviceInfo = watch(DEVICE_INFO_FIELD);
+    const sameAsTserver = watch(MASTER_TSERVER_SAME_FIELD);
+    const instanceType = watch(INSTANCE_TYPE_FIELD);
+    const nodeSpec = watch(TSERVER_K8_NODE_SPEC_FIELD);
+    const ebsEnabled = watch(ENABLE_EBS_CONFIG_FIELD);
+    const cpuArch = watch(CPU_ARCH_FIELD);
 
-  const needsInstanceTypes = !isK8s || !useK8CustomResources;
-  const { zones, isLoadingZones } = useGetZones(provider, effectiveRegions);
-  const zoneNames = zones.map((zone: Placement) => zone.name);
-  const hasRegionsForZones = effectiveRegions.length > 0;
-  const instanceTypesQueryEnabled =
-    needsInstanceTypes && !!provider?.uuid && zoneNames.length > 0 && !isLoadingZones;
+    const needsInstanceTypes = !isK8s || !useK8CustomResources;
+    const { zones, isLoadingZones } = useGetZones(provider, effectiveRegions);
+    const zoneNames = zones.map((zone: Placement) => zone.name);
+    const hasRegionsForZones = effectiveRegions.length > 0;
+    const instanceTypesQueryEnabled =
+      needsInstanceTypes && !!provider?.uuid && zoneNames.length > 0 && !isLoadingZones;
 
-  const { isFetched: isInstanceTypesFetched, isError: isInstanceTypesError } = useQuery(
-    [
-      QUERY_KEY.getInstanceTypes,
-      provider?.uuid,
-      JSON.stringify(zoneNames),
-      osPatchingEnabled ? cpuArch : null
-    ],
-    () => api.getInstanceTypes(provider?.uuid, zoneNames, osPatchingEnabled ? cpuArch : null),
-    {
-      enabled: instanceTypesQueryEnabled,
-      refetchOnWindowFocus: false
-    }
-  );
+    const { isFetched: isInstanceTypesFetched, isError: isInstanceTypesError } = useQuery(
+      [
+        QUERY_KEY.getInstanceTypes,
+        provider?.uuid,
+        JSON.stringify(zoneNames),
+        osPatchingEnabled ? cpuArch : null
+      ],
+      () => api.getInstanceTypes(provider?.uuid, zoneNames, osPatchingEnabled ? cpuArch : null),
+      {
+        enabled: instanceTypesQueryEnabled,
+        refetchOnWindowFocus: false
+      }
+    );
 
-  // Don't paint the form until zones + the full instance-type list are ready.
-  // A disabled query is not "loading" in react-query v3, so isLoading alone
-  // lets the dropdown render empty and then jump when the list arrives.
-  const showInstanceTypesLoader =
-    needsInstanceTypes &&
-    !!provider?.uuid &&
-    hasRegionsForZones &&
-    (isLoadingZones ||
-      zoneNames.length === 0 ||
-      (instanceTypesQueryEnabled && !isInstanceTypesFetched && !isInstanceTypesError));
+    // Don't paint the form until zones + the full instance-type list are ready.
+    // A disabled query is not "loading" in react-query v3, so isLoading alone
+    // lets the dropdown render empty and then jump when the list arrives.
+    const showInstanceTypesLoader =
+      needsInstanceTypes &&
+      !!provider?.uuid &&
+      hasRegionsForZones &&
+      (isLoadingZones ||
+        zoneNames.length === 0 ||
+        (instanceTypesQueryEnabled && !isInstanceTypesFetched && !isInstanceTypesError));
 
-  useEffect(() => {
-    if (osPatchingEnabled && provider && !isImgBundleSupportedByProvider(provider)) {
-      setValue(LINUX_VERSION_FIELD, null);
-    }
-  }, [provider?.uuid]);
+    useEffect(() => {
+      if (osPatchingEnabled && provider && !isImgBundleSupportedByProvider(provider)) {
+        setValue(LINUX_VERSION_FIELD, null);
+      }
+    }, [provider?.uuid]);
 
-  useEffect(() => {
-    if (earKMSConfig && ebsEnabled) {
-      trigger(EBS_KMS_CONFIG_FIELD);
-    }
-  }, [earKMSConfig, ebsEnabled, trigger]);
+    useEffect(() => {
+      if (earKMSConfig && ebsEnabled) {
+        trigger(EBS_KMS_CONFIG_FIELD);
+      }
+    }, [earKMSConfig, ebsEnabled, trigger]);
 
-  useEffect(() => {
-    if (deviceInfo && sameAsTserver) {
-      setValue(MASTER_DEVICE_INFO_FIELD, deviceInfo, {
-        shouldValidate: isSubmitted,
-        shouldDirty: true
-      });
-      //instance type not present for k8s
-      if (instanceType) {
-        setValue(MASTER_INSTANCE_TYPE_FIELD, instanceType, {
+    useEffect(() => {
+      if (deviceInfo && sameAsTserver) {
+        setValue(MASTER_DEVICE_INFO_FIELD, deviceInfo, {
           shouldValidate: isSubmitted,
           shouldDirty: true
         });
-      }
-      //node spec for k8s
-      if (nodeSpec) {
-        setValue(MASTER_K8_NODE_SPEC_FIELD, nodeSpec, {
-          shouldValidate: isSubmitted,
-          shouldDirty: true
-        });
-      }
-    }
-  }, [deviceInfo, sameAsTserver, instanceType, nodeSpec, isSubmitted, setValue]);
-
-  // revalidate master when toggle changes
-  useEffect(() => {
-    if (!isSubmitted) return;
-    void trigger([MASTER_DEVICE_INFO_FIELD, MASTER_INSTANCE_TYPE_FIELD, MASTER_K8_NODE_SPEC_FIELD]);
-  }, [sameAsTserver, isSubmitted, trigger]);
-
-  useImperativeHandle(
-    forwardRef,
-    () => ({
-      onNext: () =>
-        methods.handleSubmit(
-          (data) => {
-            if (embedded) {
-              onValidated?.(data);
-              return;
-            }
-            moveToNextPage();
-          },
-          // never fail silently, even if the failing field isn't on screen
-          (errors) => toast.error(getFirstErrorMessage(errors) ?? t('validationFailed'))
-        )(),
-      onPrev: () => {
-        if (embedded) return;
-        if (resilienceAndRegionsSettings?.resilienceType === ResilienceType.SINGLE_NODE) {
-          setActiveStep(CreateUniverseSteps.RESILIENCE_AND_REGIONS);
-        } else {
-          moveToPreviousPage();
+        //instance type not present for k8s
+        if (instanceType) {
+          setValue(MASTER_INSTANCE_TYPE_FIELD, instanceType, {
+            shouldValidate: isSubmitted,
+            shouldDirty: true
+          });
+        }
+        //node spec for k8s
+        if (nodeSpec) {
+          setValue(MASTER_K8_NODE_SPEC_FIELD, nodeSpec, {
+            shouldValidate: isSubmitted,
+            shouldDirty: true
+          });
         }
       }
-    }),
-    [embedded, onValidated, toast, t, moveToNextPage, moveToPreviousPage, setActiveStep, resilienceAndRegionsSettings?.resilienceType, methods]
-  );
+    }, [deviceInfo, sameAsTserver, instanceType, nodeSpec, isSubmitted, setValue]);
 
-  const showDedicatedNodesSection = !!(
-    (useDedicatedNodes ?? false) ||
-    (useK8CustomResources && isK8s)
-  );
-  const isMasterOnlyDedicatedView = viewMode === 'masterOnly' && showDedicatedNodesSection;
-  const isTServerOnlyView = viewMode === 'tserverOnly';
+    // revalidate master when toggle changes
+    useEffect(() => {
+      if (!isSubmitted) return;
+      void trigger([
+        MASTER_DEVICE_INFO_FIELD,
+        MASTER_INSTANCE_TYPE_FIELD,
+        MASTER_K8_NODE_SPEC_FIELD
+      ]);
+    }, [sameAsTserver, isSubmitted, trigger]);
 
-  const dedicatedCounts = getDedicatedTserverMasterCounts(
-    resilienceAndRegionsSettings,
-    nodesAvailabilitySettings
-  );
-  const tserverNodeCount =
-    dedicatedCounts?.tserver ??
-    (resilienceAndRegionsSettings?.resilienceType === ResilienceType.SINGLE_NODE
-      ? 1
-      : getNodeCount(nodesAvailabilitySettings?.availabilityZones ?? {}));
-  const masterNodeCount = dedicatedCounts?.master ?? 0;
-  const goToNodesAvailibility = () => setActiveStep(CreateUniverseSteps.NODES_AVAILABILITY);
+    useImperativeHandle(
+      forwardRef,
+      () => ({
+        onNext: () =>
+          methods.handleSubmit(
+            (data) => {
+              if (embedded) {
+                onValidated?.(data);
+                return;
+              }
+              moveToNextPage();
+            },
+            // never fail silently, even if the failing field isn't on screen
+            (errors) => toast.error(getFirstErrorMessage(errors) ?? t('validationFailed'))
+          )(),
+        onPrev: () => {
+          if (embedded) return;
+          if (resilienceAndRegionsSettings?.resilienceType === ResilienceType.SINGLE_NODE) {
+            setActiveStep(CreateUniverseSteps.RESILIENCE_AND_REGIONS);
+          } else {
+            moveToPreviousPage();
+          }
+        }
+      }),
+      [
+        embedded,
+        onValidated,
+        toast,
+        t,
+        moveToNextPage,
+        moveToPreviousPage,
+        setActiveStep,
+        resilienceAndRegionsSettings?.resilienceType,
+        methods
+      ]
+    );
 
-  // this file is also used in edit universe hardware tab. To match the design there we need to conditionally change Panel and Content components
-  const Panel = editMode ? Box : StyledPanel;
-  const Content = editMode ? Box : StyledContent;
+    const showDedicatedNodesSection = !!(
+      (useDedicatedNodes ?? false) ||
+      (useK8CustomResources && isK8s)
+    );
+    const isMasterOnlyDedicatedView = viewMode === 'masterOnly' && showDedicatedNodesSection;
+    const isTServerOnlyView = viewMode === 'tserverOnly';
 
-  if (isRuntimeConfigLoading || isProviderRuntimeConfigLoading || showInstanceTypesLoader) {
-    if (embedded) {
+    const dedicatedCounts = getDedicatedTserverMasterCounts(
+      resilienceAndRegionsSettings,
+      nodesAvailabilitySettings
+    );
+    const tserverNodeCount =
+      dedicatedCounts?.tserver ??
+      (resilienceAndRegionsSettings?.resilienceType === ResilienceType.SINGLE_NODE
+        ? 1
+        : getNodeCount(nodesAvailabilitySettings?.availabilityZones ?? {}));
+    const masterNodeCount = dedicatedCounts?.master ?? 0;
+    const goToNodesAvailibility = () => setActiveStep(CreateUniverseSteps.NODES_AVAILABILITY);
+
+    // this file is also used in edit universe hardware tab. To match the design there we need to conditionally change Panel and Content components
+    const Panel = editMode ? Box : StyledPanel;
+    const Content = editMode ? Box : StyledContent;
+
+    if (isRuntimeConfigLoading || isProviderRuntimeConfigLoading || showInstanceTypesLoader) {
+      if (embedded) {
+        return (
+          <Box display="flex" alignItems="center" justifyContent="center" width="100%" py={4}>
+            <CircularProgress />
+          </Box>
+        );
+      }
       return (
-        <Box display="flex" alignItems="center" justifyContent="center" width="100%" py={4}>
-          <CircularProgress />
-        </Box>
+        <Panel>
+          {!editMode && <StyledHeader />}
+          <Content>
+            <PanelWrapper editMode={editMode}>
+              <Box display="flex" alignItems="center" justifyContent="center" width="100%">
+                <CircularProgress />
+              </Box>
+            </PanelWrapper>
+          </Content>
+        </Panel>
       );
     }
-    return (
-      <Panel>
-        {!editMode && <StyledHeader />}
-        <Content>
-          <PanelWrapper editMode={editMode}>
-            <Box display="flex" alignItems="center" justifyContent="center" width="100%">
-              <CircularProgress />
-            </Box>
-          </PanelWrapper>
-        </Content>
-      </Panel>
-    );
-  }
 
-  const tserverFormFields = (
-    <InstanceBox>
-      {osPatchingEnabled &&
-        provider &&
-        (isImgBundleSupportedByProvider(provider) || provider.code === CloudType.onprem) &&
-        !editMode && (
-          <>
-            <CPUArchField
-              supportedArchs={
-                provider.code === CloudType.onprem
-                  ? [ArchitectureType.X86_64, ArchitectureType.ARM64]
-                  : (provider.imageBundles?.map((img) => img.details.arch) ?? [])
-              }
-              disabled={false}
-            />
-            {provider.code !== CloudType.onprem && (
-              <LinuxVersionField disabled={false} provider={provider} />
-            )}
-          </>
-        )}
-      {provider && isSpotInstanceCloudType(provider.code) && canUseSpotInstance && (
-        <SpotInstanceField disabled={false} cloudType={provider.code} />
-      )}
-      {!isK8s && (
-        <>
-          <InstanceTypeField
-            isEditMode={editMode}
-            isMaster={false}
-            disabled={disableTserverFields}
-            provider={provider}
-            regions={effectiveRegions}
-          />
-          <VolumeInfoField
-            isEditMode={editMode}
-            isMaster={false}
-            maxVolumeCount={maxVolumeCount}
-            disabled={disableTserverFields}
-            provider={provider}
-            useDedicatedNodes={useDedicatedNodes}
-            regions={effectiveRegions}
-          />
-        </>
-      )}
-      {isK8s &&
-        (useK8CustomResources ? (
-          <>
-            <K8NodeSpecField
-              isMaster={false}
-              disabled={disableTserverFields}
-              provider={provider}
-            />
-            <K8VolumeInfoField
-              isMaster={false}
-              maxVolumeCount={maxVolumeCount}
-              disableVolumeSize={false}
-              disabled={disableTserverFields}
-              provider={provider}
-              isEditMode={editMode}
-              k8sOverrideEnabled={k8sOverrideEnabled}
-            />
-          </>
-        ) : (
-          <>
-            <InstanceTypeField
-              isEditMode={editMode}
-              isMaster={false}
-              disabled={disableTserverFields}
-              provider={provider}
-              regions={effectiveRegions}
-            />
-            <VolumeInfoField
-              isEditMode={editMode}
-              isMaster={false}
-              maxVolumeCount={maxVolumeCount}
-              disabled={disableTserverFields}
-              provider={provider}
-              useDedicatedNodes={useDedicatedNodes}
-              regions={effectiveRegions}
-            />
-          </>
-        ))}
-      {deviceInfo && provider?.code === CloudType.gcp && useDedicatedNodes && (
-        <StorageTypeField
-          disabled={disableTserverFields}
-          isEditMode={editMode}
-          provider={provider}
-        />
-      )}
-      {ebsVolumeEnabled && provider?.code === CloudType.aws && (
-        <EBSVolumeField disabled={disableTserverFields || editMode} />
-      )}
-      {ebsVolumeEnabled && provider?.code === CloudType.aws && ebsEnabled && (
-        <EBSKmsConfigField disabled={disableTserverFields || editMode} />
-      )}
-    </InstanceBox>
-  );
-
-  const masterNodesBadge =
-    !embedded && !editMode && useDedicatedNodes ? (
-      <Box sx={{ mb: 3 }}>
-        <TotalNodesBadge
-          label={t(isK8s ? 'totalMasterServerPods' : 'totalMasterServerNodes')}
-          count={masterNodeCount}
-          onEdit={goToNodesAvailibility}
-          dataTestId="instance-settings-total-master-nodes"
-        />
-      </Box>
-    ) : null;
-
-  const sameCheckbox = (
-    <Box mb={2}>
-      <YBCheckboxField
-        label={t('keepMasterTserverSame')}
-        control={control}
-        name={MASTER_TSERVER_SAME_FIELD}
-        size="large"
-        dataTestId="keep-master-tserver-same-field"
-      />
-    </Box>
-  );
-
-  const masterFormPanel = (
-    <PanelWrapper editMode={editMode || embedded}>
+    const tserverFormFields = (
       <InstanceBox>
-        {!isK8s && useDedicatedNodes && (
+        {osPatchingEnabled &&
+          provider &&
+          (isImgBundleSupportedByProvider(provider) || provider.code === CloudType.onprem) &&
+          !editMode && (
+            <>
+              <CPUArchField
+                supportedArchs={
+                  provider.code === CloudType.onprem
+                    ? [ArchitectureType.X86_64, ArchitectureType.ARM64]
+                    : (provider.imageBundles?.map((img) => img.details.arch) ?? [])
+                }
+                disabled={false}
+              />
+              {provider.code !== CloudType.onprem && (
+                <LinuxVersionField disabled={false} provider={provider} />
+              )}
+            </>
+          )}
+        {provider && isSpotInstanceCloudType(provider.code) && canUseSpotInstance && (
+          <SpotInstanceField disabled={false} cloudType={provider.code} />
+        )}
+        {!isK8s && (
           <>
             <InstanceTypeField
               isEditMode={editMode}
-              isMaster={true}
-              disabled={!!sameAsTserver}
+              isMaster={false}
+              disabled={disableTserverFields}
               provider={provider}
               regions={effectiveRegions}
             />
             <VolumeInfoField
               isEditMode={editMode}
-              isMaster={true}
+              isMaster={false}
               maxVolumeCount={maxVolumeCount}
-              disabled={!!sameAsTserver}
+              disabled={disableTserverFields}
               provider={provider}
               useDedicatedNodes={useDedicatedNodes}
               regions={effectiveRegions}
             />
           </>
         )}
-        {isK8s && useK8CustomResources && (
-          <>
-            <K8NodeSpecField isMaster={true} disabled={!!sameAsTserver} provider={provider} />
-            <K8VolumeInfoField
-              isMaster={true}
-              disableVolumeSize={false}
-              maxVolumeCount={maxVolumeCount}
-              disabled={!!sameAsTserver}
-              provider={provider}
-              isEditMode={editMode}
-              k8sOverrideEnabled={k8sOverrideEnabled}
-            />
-          </>
+        {isK8s &&
+          (useK8CustomResources ? (
+            <>
+              <K8NodeSpecField
+                isMaster={false}
+                disabled={disableTserverFields}
+                provider={provider}
+              />
+              <K8VolumeInfoField
+                isMaster={false}
+                maxVolumeCount={maxVolumeCount}
+                disableVolumeSize={false}
+                disabled={disableTserverFields}
+                provider={provider}
+                isEditMode={editMode}
+                k8sOverrideEnabled={k8sOverrideEnabled}
+              />
+            </>
+          ) : (
+            <>
+              <InstanceTypeField
+                isEditMode={editMode}
+                isMaster={false}
+                disabled={disableTserverFields}
+                provider={provider}
+                regions={effectiveRegions}
+              />
+              <VolumeInfoField
+                isEditMode={editMode}
+                isMaster={false}
+                maxVolumeCount={maxVolumeCount}
+                disabled={disableTserverFields}
+                provider={provider}
+                useDedicatedNodes={useDedicatedNodes}
+                regions={effectiveRegions}
+              />
+            </>
+          ))}
+        {deviceInfo && provider?.code === CloudType.gcp && useDedicatedNodes && (
+          <StorageTypeField
+            disabled={disableTserverFields}
+            isEditMode={editMode}
+            provider={provider}
+          />
+        )}
+        {ebsVolumeEnabled && provider?.code === CloudType.aws && (
+          <EBSVolumeField disabled={disableTserverFields || editMode} />
+        )}
+        {ebsVolumeEnabled && provider?.code === CloudType.aws && ebsEnabled && (
+          <EBSKmsConfigField disabled={disableTserverFields || editMode} />
         )}
       </InstanceBox>
-    </PanelWrapper>
-  );
+    );
 
-  // Multi-provider modal: keep-same checkbox lives on the page, so embedded shows the global-settings note instead.
-  const masterGlobalNote = (
-    <Typography sx={{ mt: 2, fontSize: '11.5px', lineHeight: '16px', color: '#4E5F6D' }}>
-      <Trans
-        t={t}
-        i18nKey={
-          provider?.code === CloudType.aws ? 'multiProvider.masterNoteAws' : 'multiProvider.masterNote'
-        }
-        components={{ b: <b /> }}
-      />
-    </Typography>
-  );
+    const masterNodesBadge =
+      !embedded && !editMode && useDedicatedNodes ? (
+        <Box sx={{ mb: 3 }}>
+          <TotalNodesBadge
+            label={t(isK8s ? 'totalMasterServerPods' : 'totalMasterServerNodes')}
+            count={masterNodeCount}
+            onEdit={goToNodesAvailibility}
+            dataTestId="instance-settings-total-master-nodes"
+          />
+        </Box>
+      ) : null;
 
-  const masterSection =
-    showDedicatedNodesSection && !isTServerOnlyView
-      ? isMasterOnlyDedicatedView || embedded
-        ? (
+    const sameCheckbox = (
+      <Box mb={2}>
+        <YBCheckboxField
+          label={t('keepMasterTserverSame')}
+          control={control}
+          name={MASTER_TSERVER_SAME_FIELD}
+          size="large"
+          dataTestId="keep-master-tserver-same-field"
+        />
+      </Box>
+    );
+
+    const masterFormPanel = (
+      <PanelWrapper editMode={editMode || embedded}>
+        <InstanceBox>
+          {!isK8s && useDedicatedNodes && (
+            <>
+              <InstanceTypeField
+                isEditMode={editMode}
+                isMaster={true}
+                disabled={!!sameAsTserver}
+                provider={provider}
+                regions={effectiveRegions}
+              />
+              <VolumeInfoField
+                isEditMode={editMode}
+                isMaster={true}
+                maxVolumeCount={maxVolumeCount}
+                disabled={!!sameAsTserver}
+                provider={provider}
+                useDedicatedNodes={useDedicatedNodes}
+                regions={effectiveRegions}
+              />
+            </>
+          )}
+          {isK8s && useK8CustomResources && (
+            <>
+              <K8NodeSpecField isMaster={true} disabled={!!sameAsTserver} provider={provider} />
+              <K8VolumeInfoField
+                isMaster={true}
+                disableVolumeSize={false}
+                maxVolumeCount={maxVolumeCount}
+                disabled={!!sameAsTserver}
+                provider={provider}
+                isEditMode={editMode}
+                k8sOverrideEnabled={k8sOverrideEnabled}
+              />
+            </>
+          )}
+        </InstanceBox>
+      </PanelWrapper>
+    );
+
+    // Multi-provider modal: keep-same checkbox lives on the page, so embedded shows the global-settings note instead.
+    const masterGlobalNote = (
+      <Typography sx={{ mt: 2, fontSize: '11.5px', lineHeight: '16px', color: '#4E5F6D' }}>
+        <Trans
+          t={t}
+          i18nKey={
+            provider?.code === CloudType.aws
+              ? 'multiProvider.masterNoteAws'
+              : 'multiProvider.masterNote'
+          }
+          components={{ b: <b /> }}
+        />
+      </Typography>
+    );
+
+    const masterSection =
+      showDedicatedNodesSection && !isTServerOnlyView ? (
+        isMasterOnlyDedicatedView || embedded ? (
+          <Box>
+            {masterNodesBadge}
+            {embedded ? null : sameCheckbox}
+            {masterFormPanel}
+            {embedded && isMasterOnlyDedicatedView && masterGlobalNote}
+          </Box>
+        ) : (
+          <YBAccordion defaultExpanded titleContent={<>{t('master')}</>} sx={{ width: '100%' }}>
             <Box>
               {masterNodesBadge}
-              {embedded ? null : sameCheckbox}
+              {sameCheckbox}
               {masterFormPanel}
-              {embedded && isMasterOnlyDedicatedView && masterGlobalNote}
             </Box>
-          )
-        : (
-            <YBAccordion defaultExpanded titleContent={<>{t('master')}</>} sx={{ width: '100%' }}>
-              <Box>
-                {masterNodesBadge}
-                {sameCheckbox}
-                {masterFormPanel}
-              </Box>
-            </YBAccordion>
-          )
-      : null;
+          </YBAccordion>
+        )
+      ) : null;
 
-  if (embedded) {
+    if (embedded) {
+      return (
+        <FormProvider {...methods}>
+          {!isMasterOnlyDedicatedView && <PanelWrapper editMode>{tserverFormFields}</PanelWrapper>}
+          {masterSection}
+        </FormProvider>
+      );
+    }
+
     return (
       <FormProvider {...methods}>
         {!isMasterOnlyDedicatedView && (
-          <PanelWrapper editMode>{tserverFormFields}</PanelWrapper>
+          <Panel>
+            {!editMode && (
+              <Box>
+                <StyledHeader>
+                  {showDedicatedNodesSection ? t('tserver') : t('clusterInstance')}
+                </StyledHeader>
+                <Box sx={{ px: '24px', pb: '16px' }}>
+                  <TotalNodesBadge
+                    label={
+                      useDedicatedNodes
+                        ? t(isK8s ? 'totalTServerPods' : 'totalTServerNodes')
+                        : t(isK8s ? 'totalPods' : 'totalNodes')
+                    }
+                    count={tserverNodeCount}
+                    onEdit={goToNodesAvailibility}
+                    dataTestId={
+                      useDedicatedNodes
+                        ? 'instance-settings-total-tserver-nodes'
+                        : 'instance-settings-total-nodes'
+                    }
+                  />
+                </Box>
+              </Box>
+            )}
+
+            <Content>
+              <PanelWrapper editMode={editMode}>{tserverFormFields}</PanelWrapper>
+            </Content>
+          </Panel>
         )}
         {masterSection}
       </FormProvider>
     );
   }
-
-  return (
-    <FormProvider {...methods}>
-      {!isMasterOnlyDedicatedView && (
-        <Panel>
-          {!editMode && (
-            <Box>
-              <StyledHeader>
-                {showDedicatedNodesSection ? t('tserver') : t('clusterInstance')}
-              </StyledHeader>
-              <Box sx={{ px: '24px', pb: '16px' }}>
-                <TotalNodesBadge
-                  label={
-                    useDedicatedNodes
-                      ? t(isK8s ? 'totalTServerPods' : 'totalTServerNodes')
-                      : t(isK8s ? 'totalPods' : 'totalNodes')
-                  }
-                  count={tserverNodeCount}
-                  onEdit={goToNodesAvailibility}
-                  dataTestId={
-                    useDedicatedNodes
-                      ? 'instance-settings-total-tserver-nodes'
-                      : 'instance-settings-total-nodes'
-                  }
-                />
-              </Box>
-            </Box>
-          )}
-
-          <Content>
-            <PanelWrapper editMode={editMode}>{tserverFormFields}</PanelWrapper>
-          </Content>
-        </Panel>
-      )}
-      {masterSection}
-    </FormProvider>
-  );
-});
+);
 
 InstanceSettingsForm.displayName = 'InstanceSettingsForm';
 

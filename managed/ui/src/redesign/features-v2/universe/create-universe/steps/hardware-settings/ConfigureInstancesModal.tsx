@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { mui, yba } from '@yugabyte-ui-library/core';
 import { StepsRef } from '../../CreateUniverseContext';
@@ -12,7 +12,15 @@ import {
   isTserverInstanceConfigured
 } from '../../helpers/instanceByProvider';
 import { CloudIconBox } from '../../helpers/CloudIconBox';
-import { Region } from '@app/redesign/features/universe/universe-form/utils/dto';
+import { InstanceType, Region } from '@app/redesign/features/universe/universe-form/utils/dto';
+import {
+  CrossProviderBanner,
+  CrossProviderContext,
+  InstanceCatalog,
+  InstanceCatalogLoader,
+  toProviderCapacity
+} from '../../helpers/CrossProviderCapacity';
+import { buildBanner } from '../../helpers/crossProviderValidation';
 import CheckWhiteIcon from '@app/redesign/assets/check-white.svg';
 
 const { YBModal } = yba;
@@ -32,6 +40,7 @@ type Props = {
   /** Committed values used to seed the draft when the modal opens. */
   initialByProvider: Record<string, InstanceSettingProps>;
   viewMode: Extract<InstanceSettingsViewMode, 'tserverOnly' | 'masterOnly'>;
+  useDedicatedNodes: boolean;
   startProviderUuid?: string;
   onClose: () => void;
   onCommit: (draft: Record<string, InstanceSettingProps>) => void;
@@ -43,6 +52,7 @@ export function ConfigureInstancesModal({
   regionsByProvider,
   initialByProvider,
   viewMode,
+  useDedicatedNodes,
   startProviderUuid,
   onClose,
   onCommit
@@ -56,11 +66,20 @@ export function ConfigureInstancesModal({
   // The form reads formDefaults only on mount, so it must not mount before the draft is seeded.
   const [seeded, setSeeded] = useState(false);
   const [stepIndex, setStepIndex] = useState(0);
+  const [catalog, setCatalog] = useState<InstanceCatalog>({});
+  // Unsaved values of the provider being edited, so checks update as the user types.
+  const [live, setLive] = useState<InstanceSettingProps>();
+  // Like the other create-universe steps, errors show only after the first Next click.
+  const [submitted, setSubmitted] = useState(false);
+  // Providers the user has interacted with; autofilled defaults must not count as edits.
+  const [touched, setTouched] = useState<Set<string>>(new Set());
 
   // Seed draft only when the modal opens so parent re-renders don't wipe in-progress edits.
   useEffect(() => {
     if (!open) {
       setSeeded(false);
+      setSubmitted(false);
+      setTouched(new Set());
       return;
     }
     const initialDraft: Record<string, InstanceSettingProps> = {};
@@ -79,6 +98,27 @@ export function ConfigureInstancesModal({
 
   const current = providers[stepIndex];
   const isLast = stepIndex >= providers.length - 1;
+  const master = viewMode === 'masterOnly';
+
+  const capacities = useMemo(
+    () =>
+      providers.map((provider) =>
+        toProviderCapacity(
+          provider,
+          provider.uuid === current?.uuid && live ? live : draft[provider.uuid],
+          touched.has(provider.uuid)
+            ? (initialByProvider[provider.uuid] ?? defaultInstanceSettings())
+            : undefined,
+          catalog,
+          master
+        )
+      ),
+    [providers, current?.uuid, live, draft, initialByProvider, catalog, master, touched]
+  );
+  const banner = useMemo(
+    () => (submitted ? buildBanner(capacities) : null),
+    [submitted, capacities]
+  );
 
   const handleValidated = (data: InstanceSettingProps) => {
     if (!current) return;
@@ -92,7 +132,15 @@ export function ConfigureInstancesModal({
     setStepIndex((idx) => idx + 1);
   };
 
+  const markTouched = () => {
+    if (current && !touched.has(current.uuid)) setTouched(new Set(touched).add(current.uuid));
+  };
+
   const handlePrimary = () => {
+    if (buildBanner(capacities)) {
+      setSubmitted(true);
+      return;
+    }
     void formRef.current?.onNext();
   };
 
@@ -103,7 +151,13 @@ export function ConfigureInstancesModal({
       open={open}
       onClose={onClose}
       // shortcut: no Back button between provider steps (YBModal has no secondary-action slot), add one if users need to revisit a provider.
-      title={t(viewMode === 'masterOnly' ? 'masterModalTitle' : 'tserverModalTitle')}
+      title={t(
+        viewMode === 'masterOnly'
+          ? 'masterModalTitle'
+          : useDedicatedNodes
+            ? 'tserverModalTitle'
+            : 'clusterModalTitle'
+      )}
       titleSeparator
       overrideWidth={800}
       overrideHeight="auto"
@@ -113,7 +167,7 @@ export function ConfigureInstancesModal({
       submitLabel={isLast ? tCommon('save') : tCommon('next')}
       cancelLabel={tCommon('cancel')}
       buttonProps={{
-        primary: { dataTestId: 'configure-instances-modal-next' }
+        primary: { dataTestId: 'configure-instances-modal-next', disabled: !!banner }
       }}
     >
       <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2, pb: 1 }}>
@@ -220,7 +274,7 @@ export function ConfigureInstancesModal({
                         '& svg': { width: 16, height: 16, display: 'block' }
                       }}
                     >
-                      <CheckWhiteIcon style={{ width: '24px', height: '24px' }}/>
+                      <CheckWhiteIcon style={{ width: '24px', height: '24px' }} />
                     </Box>
                     <Typography sx={{ ...providerLabelSx, color: '#4E5F6D' }}>
                       {codeLabel}
@@ -248,17 +302,50 @@ export function ConfigureInstancesModal({
           })}
         </Box>
 
+        {seeded &&
+          providers.map((provider) => (
+            <InstanceCatalogLoader
+              key={provider.uuid}
+              provider={provider}
+              regions={regionsByProvider[provider.uuid] ?? []}
+              cpuArch={draft[current.uuid]?.arch ?? null}
+              onLoaded={(uuid: string, types: InstanceType[]) =>
+                setCatalog((prev) => (prev[uuid] === types ? prev : { ...prev, [uuid]: types }))
+              }
+            />
+          ))}
+
+        <CrossProviderBanner banner={banner} />
+
         {seeded && (
-          <InstanceSettingsForm
-            key={`${current.uuid}-${viewMode}`}
-            ref={formRef}
-            embedded
-            viewMode={viewMode}
-            providerOverride={current}
-            regionsOverride={regionsByProvider[current.uuid] ?? []}
-            formDefaults={draft[current.uuid] ?? defaultInstanceSettings()}
-            onValidated={handleValidated}
-          />
+          <Box
+            onInputCapture={markTouched}
+            onChangeCapture={markTouched}
+            onClickCapture={(e) => {
+              // Autocomplete / select options are clicks, not input events.
+              if ((e.target as HTMLElement).closest('[role="option"]')) markTouched();
+            }}
+          >
+            <CrossProviderContext.Provider
+              value={{
+                capacities,
+                providerUuid: current.uuid,
+                committed: initialByProvider[current.uuid]
+              }}
+            >
+              <InstanceSettingsForm
+                key={`${current.uuid}-${viewMode}`}
+                ref={formRef}
+                embedded
+                viewMode={viewMode}
+                providerOverride={current}
+                regionsOverride={regionsByProvider[current.uuid] ?? []}
+                formDefaults={draft[current.uuid] ?? defaultInstanceSettings()}
+                onValidated={handleValidated}
+                onValuesChange={setLive}
+              />
+            </CrossProviderContext.Provider>
+          </Box>
         )}
       </Box>
     </YBModal>
