@@ -60,11 +60,6 @@
 #include "utils/builtins.h"
 #include "utils/inval.h"
 
-/* YB declarations */
-static void YbCommitCopyBatch(void);
-static bool YbReopenIndicesIfChanged(ResultRelInfo *resultRelInfo,
-									 EState *estate);
-
 /*
  * No more than this many tuples per CopyMultiInsertBuffer
  *
@@ -132,6 +127,11 @@ static void CopyFromBinaryInFunc(CopyFromState cstate, Oid atttypid,
 								 FmgrInfo *finfo, Oid *typioparam);
 static void CopyFromBinaryStart(CopyFromState cstate, TupleDesc tupDesc);
 static void CopyFromBinaryEnd(CopyFromState cstate);
+
+/* YB declarations */
+static void YbCommitCopyBatch(void);
+static bool YbReopenIndicesIfChanged(ResultRelInfo *resultRelInfo,
+									 EState *estate);
 
 
 /*
