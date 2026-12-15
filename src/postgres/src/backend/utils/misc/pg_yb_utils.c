@@ -556,6 +556,22 @@ IsYBBackedRelation(Relation relation)
 			 relation->rd_rel->relpersistence != RELPERSISTENCE_TEMP));
 }
 
+/*
+ * Raise an error if the relation is a YB relation.  Called by code that reads
+ * PostgreSQL pages or heap scan state, which YB relations do not have.
+ */
+void
+YbRejectPageAccess(Relation relation)
+{
+	if (IsYBRelation(relation))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot access pages of YugabyteDB relation \"%s\"",
+						RelationGetRelationName(relation)),
+				 errdetail("YugabyteDB relations are stored in DocDB, "
+						   "not in PostgreSQL pages.")));
+}
+
 bool
 YbIsTempRelation(Relation relation)
 {
@@ -2422,7 +2438,6 @@ bool		yb_enable_docdb_vector_type = false;
 bool		yb_enable_xcluster_analyze_replication = false;
 bool		yb_enable_colocated_tables_with_tablespaces = true;
 
-/* Deprecated; see pg_yb_utils.h. Value is not read for lock behavior. */
 bool		yb_silence_advisory_locks_not_supported_error = false;
 bool		yb_enable_invalidation_messages = true;
 bool		yb_enable_invalidate_table_cache_entry = true;

@@ -23,7 +23,9 @@ import static play.test.Helpers.contentAsString;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
+import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.ConfigHelper;
 import com.yugabyte.yw.common.ConfigHelper.ConfigType;
 import com.yugabyte.yw.common.FakeDBApplication;
@@ -54,6 +56,7 @@ import com.yugabyte.yw.models.NodeInstance;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Users;
+import com.yugabyte.yw.models.filters.NodeAgentFilter;
 import com.yugabyte.yw.models.helpers.NodeConfig;
 import com.yugabyte.yw.models.rbac.ResourceGroup;
 import com.yugabyte.yw.models.rbac.ResourceGroup.ResourceDefinition;
@@ -69,6 +72,8 @@ import java.time.Instant;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import org.junit.Before;
@@ -231,6 +236,28 @@ public class NodeAgentControllerTest extends FakeDBApplication {
   private void assertForbiddenRequest(String method, String uri, String jwt) {
     Result result = assertPlatformException(() -> doRequestWithJWT(method, uri, jwt));
     assertForbidden(result, "Forbidden");
+  }
+
+  private NodeAgentForm testNodeAgentForm(String name, String ip) {
+    NodeAgentForm formData = new NodeAgentForm();
+    formData.name = name;
+    formData.ip = ip;
+    formData.version = "2.16.0.0";
+    formData.osType = OSType.LINUX.name();
+    formData.archType = ArchType.AMD64.name();
+    formData.home = "/home/yugabyte/node-agent";
+    return formData;
+  }
+
+  private NodeAgent registerTestNodeAgent(String name, String ip) {
+    Result result = registerNodeAgent(testNodeAgentForm(name, ip));
+    assertOk(result);
+    return Json.fromJson(Json.parse(contentAsString(result)), NodeAgent.class);
+  }
+
+  private List<Map<String, Object>> joinResultsForIp(String ip) {
+    return NodeAgent.getJoinResults(
+        customer.getUuid(), NodeAgentFilter.builder().nodeIps(ImmutableSet.of(ip)).build());
   }
 
   @Test
@@ -397,6 +424,24 @@ public class NodeAgentControllerTest extends FakeDBApplication {
   }
 
   @Test
+  public void testJoinResultsMatchNodeIpsLiterally() {
+    NodeAgent nodeAgent1 = registerTestNodeAgent("test1", "10.20.30.41");
+    registerTestNodeAgent("test2", "10.20.30.42");
+    List<Map<String, Object>> results = joinResultsForIp("10.20.30.41");
+    assertEquals(1, results.size());
+    assertEquals(nodeAgent1.getUuid(), results.get(0).get("uuid"));
+    // Each of these would match every node agent, or fail, if the value were pasted into the SQL.
+    for (String ip :
+        Arrays.asList(
+            "x') or ('1'='1",
+            "10.20.30.41' or '1'='1",
+            "x') union select uuid, null, name, null, null, null, null, null, null, null"
+                + " from node_agent --")) {
+      assertTrue("Expected no match for " + ip, joinResultsForIp(ip).isEmpty());
+    }
+  }
+
+  @Test
   public void testNodeAgentTokenCannotAddOtherNode() {
     NodeAgent nodeAgent = registerReadyNodeAgent();
     String jwt = createNodeAgentToken(nodeAgent.getUuid(), user.getUuid());
@@ -449,6 +494,28 @@ public class NodeAgentControllerTest extends FakeDBApplication {
     NodeAgent nodeAgent = registerReadyNodeAgent();
     String jwt = createNodeAgentToken(nodeAgent.getUuid(), user.getUuid());
     assertOk(doRequestWithJWT("GET", "/api/customers/" + customer.getUuid() + "/providers", jwt));
+  }
+
+  @Test
+  public void testJoinResultsBindAllFilters() {
+    registerTestNodeAgent("test1", "10.20.30.41");
+    NodeAgentFilter filter =
+        NodeAgentFilter.builder()
+            .nodeIps(ImmutableSet.of("10.20.30.41", "10.20.30.42"))
+            .cloudType(CloudType.onprem)
+            .providerUuid(provider.getUuid())
+            .regionUuid(region.getUuid())
+            .zoneUuid(zone.getUuid())
+            .universeUuid(UUID.randomUUID())
+            .build();
+    // The agent is not in any universe, so nothing matches, but every binding must be valid.
+    assertTrue(NodeAgent.getJoinResults(customer.getUuid(), filter).isEmpty());
+    // Another customer's agents are never returned.
+    assertTrue(
+        NodeAgent.getJoinResults(
+                UUID.randomUUID(),
+                NodeAgentFilter.builder().nodeIps(ImmutableSet.of("10.20.30.41")).build())
+            .isEmpty());
   }
 
   @Test

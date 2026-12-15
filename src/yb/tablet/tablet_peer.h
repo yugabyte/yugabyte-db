@@ -166,6 +166,9 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
   // `tablet_splitter` will be used for applying split tablet Raft operation.
   // `persistence_gate` may refuse to let stamped YSQL writes and commits replicate, and may have
   // this tablet's transaction coordinator abort stamped pending transactions; nullptr does neither.
+  // `ysql_lease_check` must pass for YSQL writes and commits with a YSQL lease stamp to replicate
+  // (see YsqlLeaseStampPB); nullptr checks nothing. It must outlive this peer, and is called under
+  // the Raft lock, so it must be cheap and must not block.
   TabletPeer(
       const RaftGroupMetadataPtr& meta,
       const consensus::RaftPeerPB& local_peer_pb,
@@ -175,6 +178,7 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
       MetricRegistry* metric_registry,
       TabletSplitter* tablet_splitter,
       const PersistenceGate* persistence_gate,
+      const YsqlLeaseCheckFunc* ysql_lease_check,
       const std::shared_future<client::YBClient*>& client_future);
 
   ~TabletPeer() override;
@@ -711,6 +715,8 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
       const OpId& op_id, consensus::OperationType op_type) override;
   Status CheckReplicateAllowed(consensus::LWReplicateMsg& replicate_msg) override;
   bool ShouldRelinquishLeadership() override;
+  // Returns an error if replicate_msg is a YSQL write or commit that ysql_lease_check_ refuses.
+  Status CheckYsqlLease(const consensus::LWReplicateMsg& replicate_msg) const;
   // Return granular types of on-disk size of this tablet replica, in bytes.
   TabletOnDiskSizeInfo GetOnDiskSizeInfoUnlocked() const REQUIRES(lock_);
 
@@ -732,6 +738,8 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
   TabletSplitter* tablet_splitter_;
 
   const PersistenceGate* const persistence_gate_;
+
+  const YsqlLeaseCheckFunc* const ysql_lease_check_;
 
   std::shared_future<client::YBClient*> client_future_;
   mutable std::atomic<client::YBClient*> client_cache_{nullptr};

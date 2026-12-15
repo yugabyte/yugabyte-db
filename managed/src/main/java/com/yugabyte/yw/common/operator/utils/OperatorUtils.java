@@ -888,6 +888,14 @@ public class OperatorUtils {
                       pPFlags.value.put(ServerType.MASTER, e.getValue().getMasterGFlags());
                     }
                     azOverridesMap.put(oAz.get().getUuid(), pPFlags);
+                  } else {
+                    log.warn(
+                        "Ignoring gFlags.perAZ entry '{}' of YBUniverse {}/{}: no active"
+                            + " availability zone with that code in provider {}",
+                        e.getKey(),
+                        ybUniverse.getMetadata().getNamespace(),
+                        ybUniverse.getMetadata().getName(),
+                        provider.getName());
                   }
                 });
         specificGFlags.setPerAZ(azOverridesMap);

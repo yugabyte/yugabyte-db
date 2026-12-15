@@ -1356,12 +1356,17 @@ public class CertificateHelper {
               ? getRootCAWhenRootAndClientRootCASameIsTrue(universe)
               : universe.getUniverseDetails().rootCA;
       CertificateInfo oldRootCert = CertificateInfo.getOrBadRequest(rootCA);
-      CertificateInfo temporaryCert =
-          CertificateInfo.createCopy(
-              oldRootCert,
-              String.join("-", universe.getUniverseUUID().toString(), oldRootCert.getLabel())
-                  + EncryptionInTransitUtil.MULTI_ROOT_CERT_TMP_LABEL_SUFFIX,
-              new File(oldRootCert.getCertificate()).getAbsolutePath());
+      String label =
+          String.join("-", universe.getUniverseUUID().toString(), oldRootCert.getLabel())
+              + EncryptionInTransitUtil.MULTI_ROOT_CERT_TMP_LABEL_SUFFIX;
+      // A retry of a rotation that stopped before its MultiCert step finds the copy that its
+      // first try made, as labels are unique per customer.
+      CertificateInfo temporaryCert = CertificateInfo.get(oldRootCert.getCustomerUUID(), label);
+      if (temporaryCert == null) {
+        temporaryCert =
+            CertificateInfo.createCopy(
+                oldRootCert, label, new File(oldRootCert.getCertificate()).getAbsolutePath());
+      }
       return temporaryCert.getUuid();
     } catch (Exception e) {
       log.error("Failed to create temporary multi cert", e);

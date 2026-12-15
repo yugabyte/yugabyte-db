@@ -164,6 +164,7 @@ internal::BatcherPtr CreateBatcher(
       config.client, session, config.transaction, config.read_point(), config.force_consistent_read,
       config.leader_term, config.arena);
   batcher->SetRejectionScoreSource(config.rejection_score_source);
+  batcher->SetYsqlLeaseEpoch(config.ysql_lease_epoch);
   return batcher;
 }
 

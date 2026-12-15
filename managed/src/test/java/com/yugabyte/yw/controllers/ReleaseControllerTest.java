@@ -38,6 +38,7 @@ import com.yugabyte.yw.common.ReleaseManager;
 import com.yugabyte.yw.common.ReleasesUtils;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfService;
+import com.yugabyte.yw.models.Audit;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
@@ -246,6 +247,7 @@ public class ReleaseControllerTest extends FakeDBApplication {
     assertEquals(OK, result.status());
     assertTrue(json.get("success").asBoolean());
     assertAuditEntry(1, customer.getUuid());
+    assertEquals("2.17.1.0-foo", Audit.getAll(customer.getUuid()).get(0).getTargetID());
   }
 
   @Test

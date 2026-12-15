@@ -80,6 +80,7 @@ import com.yugabyte.yw.common.kms.util.EncryptionAtRestUtil;
 import com.yugabyte.yw.common.metrics.MetricService;
 import com.yugabyte.yw.common.operator.utils.KubernetesEnvironmentVariables;
 import com.yugabyte.yw.common.operator.utils.OperatorUtils;
+import com.yugabyte.yw.common.operator.utils.UniverseImporter;
 import com.yugabyte.yw.common.rbac.PermissionInfo.Action;
 import com.yugabyte.yw.common.rbac.PermissionInfo.ResourceType;
 import com.yugabyte.yw.common.rbac.RoleBindingUtil;
@@ -364,6 +365,9 @@ public class UniverseManagementHandler extends ApiControllerUtils {
             .filter(c -> !c.getUuid().equals(primaryV2Cluster.getUuid()))
             .findAny()
             .isPresent();
+    boolean isPrimaryEdited =
+        universeEditSpec.getClusters().stream()
+            .anyMatch(c -> c.getUuid().equals(primaryV2Cluster.getUuid()));
     // map universeEditSpec to v1 universe details
     UniverseDefinitionTaskParams v1DefnParams =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toV1UniverseDefinitionTaskParamsFromEditSpec(
@@ -395,6 +399,15 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     Cluster primaryCluster = v1Params.getPrimaryCluster();
     for (Cluster readOnlyCluster : dbUniverse.getUniverseDetails().getReadOnlyClusters()) {
       UniverseCRUDHandler.validateConsistency(primaryCluster, readOnlyCluster);
+    }
+    // Since we are starting edit task directly instead of calling UniverseCRUDHandler,
+    // have to validate it here.
+    if (isPrimaryEdited) {
+      PlacementInfoUtil.validateNoZoneDuplicates(primaryCluster.getOverallPlacement());
+    }
+    if (isRREdited && !v1Params.getReadOnlyClusters().isEmpty()) {
+      PlacementInfoUtil.validateNoZoneDuplicates(
+          v1Params.getReadOnlyClusters().get(0).getOverallPlacement());
     }
     // dbUniverse.getUniverseDetails() was the MapStruct @MappingTarget above, so it already holds
     // the request. Validate against the snapshot taken before that mapping.
@@ -1260,6 +1273,10 @@ public class UniverseManagementHandler extends ApiControllerUtils {
                   + " operator.",
               kmsConfig.getKeyProvider()));
     }
+
+    // Throws for a per-AZ gflags entry the operator can't resolve by AZ code. Checking here keeps
+    // it from failing the import halfway through.
+    UniverseImporter.getPerAZGFlagsByAzCode(universe);
     log.info("Universe {} precheck for operator import success", universe.getName());
   }
 
