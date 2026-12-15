@@ -290,6 +290,33 @@ public class ValidateGFlagsTest extends CommissionerBaseTest {
         containsString("ERROR: failed validation of new value '11' for flag"));
   }
 
+  // One AZ rejects a flag and the other can't run the binary: the rejection must not be dropped.
+  @Test
+  public void testRejectionKeptWhenAnotherAzFails() throws Exception {
+    UniverseDefinitionTaskParams details = defaultUniverse.getUniverseDetails();
+    details.getPrimaryCluster().userIntent.ybSoftwareVersion = "2025.1.0.0-b168";
+    details.nodeDetailsSet.clear();
+    details.nodeDetailsSet.add(createNode("node-1", az1, true, false));
+    details.nodeDetailsSet.add(createNode("node-2", az2, true, false));
+    defaultUniverse.setUniverseDetails(details);
+    defaultUniverse.save();
+    when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList(), eq(false)))
+        .thenReturn(ShellResponse.create(1, VALIDATOR_REJECTION_OUTPUT))
+        .thenReturn(
+            ShellResponse.create(126, "/home/yugabyte/master/bin/yb-master: Permission denied"));
+
+    PlatformServiceException exception =
+        assertThrows(PlatformServiceException.class, () -> createCliTask().run());
+
+    assertEquals(BAD_REQUEST, exception.getHttpStatus());
+    assertThat(exception.getMessage(), containsString("GFlags validation failed"));
+    assertThat(exception.getMessage(), containsString("Must be at least 16"));
+    assertThat(
+        exception.getMessage(),
+        containsString("Failed to validate gflags in one or more AZs in cluster"));
+    assertThat(exception.getMessage(), containsString("Permission denied"));
+  }
+
   // gflags' "ERROR:" line carries the raw value even for a sensitive_info flag.
   @Test
   public void testSensitiveFlagRejectionValueIsRedacted() throws Exception {

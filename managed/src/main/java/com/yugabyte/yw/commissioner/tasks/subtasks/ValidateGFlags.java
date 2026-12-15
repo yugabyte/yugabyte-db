@@ -145,6 +145,9 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
           INTERNAL_SERVER_ERROR, "Master or tserver node not found for dynamic gflag validation");
     }
 
+    // Rejections and AZ failures are reported together after every cluster, so that an AZ that
+    // can't be validated doesn't hide a flag another AZ or cluster rejected.
+    List<String> clusterFailures = new ArrayList<>();
     for (UniverseDefinitionTaskParams.Cluster cluster : clusters) {
       List<NodeDetails> nodes =
           universe.getNodes().stream()
@@ -167,28 +170,38 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
                 .findFirst()
                 .orElse(null);
       }
-      validateClusterGFlags(
-          cluster,
-          newCluster,
-          universe,
-          nodesGroupedByAZs,
-          validatorMaster,
-          validatorTserver,
-          gFlagsValidationErrors);
-    }
-    for (GFlagsValidation.GFlagsValidationErrorsPerAZ gFlagsValidationErrorsPerAZ :
-        gFlagsValidationErrors.gFlagsValidationErrorsPerAZs) {
-      if (!gFlagsValidationErrorsPerAZ.masterGFlagsErrors.isEmpty()
-          || !gFlagsValidationErrorsPerAZ.tserverGFlagsErrors.isEmpty()) {
-        String errorMsg =
-            String.format("GFlags validation failed %s", gFlagsValidationErrors.toString());
-        log.error(errorMsg);
-        throw new PlatformServiceException(BAD_REQUEST, errorMsg);
+      String clusterFailure =
+          validateClusterGFlags(
+              cluster,
+              newCluster,
+              universe,
+              nodesGroupedByAZs,
+              validatorMaster,
+              validatorTserver,
+              gFlagsValidationErrors);
+      if (clusterFailure != null) {
+        clusterFailures.add(clusterFailure);
       }
+    }
+    List<String> errors = new ArrayList<>();
+    boolean hasRejections =
+        gFlagsValidationErrors.gFlagsValidationErrorsPerAZs.stream()
+            .anyMatch(
+                perAZ ->
+                    !perAZ.masterGFlagsErrors.isEmpty() || !perAZ.tserverGFlagsErrors.isEmpty());
+    if (hasRejections) {
+      errors.add(String.format("GFlags validation failed %s", gFlagsValidationErrors.toString()));
+    }
+    errors.addAll(clusterFailures);
+    if (!errors.isEmpty()) {
+      String errorMsg = String.join("; ", errors);
+      log.error(errorMsg);
+      throw new PlatformServiceException(BAD_REQUEST, errorMsg);
     }
   }
 
-  private void validateClusterGFlags(
+  /** Returns the cluster's AZ failures as one message, or null if every AZ was validated. */
+  private String validateClusterGFlags(
       UniverseDefinitionTaskParams.Cluster cluster,
       UniverseDefinitionTaskParams.Cluster newCluster,
       Universe universe,
@@ -241,14 +254,13 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
     }
 
     if (!azFailures.isEmpty()) {
-      throw new PlatformServiceException(
-          BAD_REQUEST,
-          String.format(
-              "Failed to validate gflags in one or more AZs in cluster %s: %s",
-              cluster.uuid, String.join("; ", azFailures)));
+      return String.format(
+          "Failed to validate gflags in one or more AZs in cluster %s: %s",
+          cluster.uuid, String.join("; ", azFailures));
     }
 
     log.info(String.format("Completed gflags validation for all AZs in cluster %s", cluster.uuid));
+    return null;
   }
 
   private void validateGFlagsForAZ(
