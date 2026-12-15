@@ -48,18 +48,39 @@ func testManifest() *manifest.Manifest {
 		leaf("task list", "uuid:string"),
 		leaf("task describe", "uuid:string"),
 		leaf("auth"),
+		{Path: []string{"provider"}},
+		{Path: []string{"provider", "aws"}},
+		leaf("provider aws create", "name:string", "custom-ssh-keypair-file-path:string",
+			"skip-ssh-keypair-validation:bool", "secret-access-key:string"),
+		{Path: []string{"provider", "kubernetes"}},
+		leaf("provider kubernetes create", "name:string", "region:stringArray"),
+		{Path: []string{"ear"}},
+		{Path: []string{"ear", "hashicorp-vault"}},
+		leaf("ear hashicorp-vault create", "name:string", "vault-address:string",
+			"mount-path:string"),
+		{Path: []string{"storage-config"}},
+		{Path: []string{"storage-config", "azure"}},
+		leaf("storage-config azure create", "name:string", "backup-location:string"),
 	}}
 }
 
 // session starts the server with a fake CLI script and returns a connected client.
 func session(t *testing.T, script string) *mcp.ClientSession {
 	t.Helper()
-	return sessionWith(t, script, nil)
+	return sessionWith(t, script, sessOpts{})
 }
 
-// sessionWith is session, with setup to change the server and its MCP server before connect.
-func sessionWith(t *testing.T, script string,
-	setup func(*Server, *mcp.Server)) *mcp.ClientSession {
+// sessOpts sets up a session: writes sets --allow-writes, client holds the client options,
+// proto is the protocol version the client asks for (empty: the latest), and setup changes the
+// server and its MCP server before connect.
+type sessOpts struct {
+	writes bool
+	client *mcp.ClientOptions
+	proto  string
+	setup  func(*Server, *mcp.Server)
+}
+
+func sessionWith(t *testing.T, script string, o sessOpts) *mcp.ClientSession {
 	t.Helper()
 	dir := t.TempDir()
 	cli := filepath.Join(dir, "yba")
@@ -80,17 +101,18 @@ func sessionWith(t *testing.T, script string,
 	}
 	r := runner.New(cli, false, 5*time.Second, 1<<20, 2)
 	s := New("test", testManifest(), cf, reg, r, t.TempDir(), 2000)
+	s.AllowWrites = o.writes
 	srv := s.MCP()
-	if setup != nil {
-		setup(s, srv)
+	if o.setup != nil {
+		o.setup(s, srv)
 	}
 	ct, st := mcp.NewInMemoryTransports()
 	ctx := context.Background()
 	if _, err := srv.Connect(ctx, st, nil); err != nil {
 		t.Fatal(err)
 	}
-	c := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, nil)
-	cs, err := c.Connect(ctx, ct, nil)
+	c := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, o.client)
+	cs, err := c.Connect(ctx, ct, &mcp.ClientSessionOptions{ProtocolVersion: o.proto})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -667,9 +689,9 @@ func readLog(t *testing.T, path string) []calllog.Entry {
 
 func TestCallLogNeverHoldsSecrets(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "calls.log")
-	cs := sessionWith(t, `echo '[]'`, func(s *Server, _ *mcp.Server) {
+	cs := sessionWith(t, `echo '[]'`, sessOpts{setup: func(s *Server, _ *mcp.Server) {
 		s.CallLog = calllog.New(path)
-	})
+	}})
 	call(t, cs, "yba_run_read", map[string]any{"command": []any{"universe", "create"},
 		"flags": map[string]any{"name": "u1", "ysql-password": "SEKRET1"}})
 	call(t, cs, "yba_run_read", map[string]any{"command": []any{"universe", "list"},
@@ -717,9 +739,9 @@ func TestCallLogNeverHoldsSecrets(t *testing.T) {
 
 func TestCallLogExitCodeAndTask(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "calls.log")
-	cs := sessionWith(t, `echo boom >&2; exit 3`, func(s *Server, _ *mcp.Server) {
+	cs := sessionWith(t, `echo boom >&2; exit 3`, sessOpts{setup: func(s *Server, _ *mcp.Server) {
 		s.CallLog = calllog.New(path)
-	})
+	}})
 	call(t, cs, "yba_get_task", map[string]any{"target": "local",
 		"task_uuid": "0e5c3b4e-1111-2222-3333-444455556666"})
 	e := readLog(t, path)[0]
@@ -733,10 +755,10 @@ func TestCallLogExitCodeAndTask(t *testing.T) {
 // A CLI that started and was killed by the timeout logs as killed, with no exit code.
 func TestCallLogKilledRun(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "calls.log")
-	cs := sessionWith(t, `exec sleep 5`, func(s *Server, _ *mcp.Server) {
+	cs := sessionWith(t, `exec sleep 5`, sessOpts{setup: func(s *Server, _ *mcp.Server) {
 		s.CallLog = calllog.New(path)
 		s.run.Timeout = 200 * time.Millisecond
-	})
+	}})
 	call(t, cs, "yba_run_read", map[string]any{"command": []any{"universe", "list"}})
 	e := readLog(t, path)[0]
 	if e.Status != calllog.StatusKilled || e.ExitCode != nil || !e.Error ||
@@ -759,9 +781,9 @@ func TestRedactNormalizesNames(t *testing.T) {
 // A call that passed BuildArgs logs its values, even when the rate limit stops the CLI.
 func TestCallLogKeepsBuiltFlags(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "calls.log")
-	cs := sessionWith(t, `echo '[]'`, func(s *Server, _ *mcp.Server) {
+	cs := sessionWith(t, `echo '[]'`, sessOpts{setup: func(s *Server, _ *mcp.Server) {
 		s.CallLog, s.RateLimit = calllog.New(path), 1
-	})
+	}})
 	for i := 0; i < 2; i++ {
 		call(t, cs, "yba_run_read", map[string]any{"command": []any{"universe", "list"},
 			"flags": map[string]any{"name": "u1"}})
@@ -792,10 +814,10 @@ func TestArgvFlagsDropsServerFlags(t *testing.T) {
 // A tool added later is logged by the middleware with no code of its own.
 func TestCallLogCoversNewTools(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "calls.log")
-	cs := sessionWith(t, `echo '{}'`, func(s *Server, srv *mcp.Server) {
+	cs := sessionWith(t, `echo '{}'`, sessOpts{setup: func(s *Server, srv *mcp.Server) {
 		s.CallLog = calllog.New(path)
 		mcp.AddTool(srv, &mcp.Tool{Name: "yba_new_tool"}, s.runRead)
-	})
+	}})
 	call(t, cs, "yba_new_tool", map[string]any{"command": []any{"universe", "list"}})
 	e := readLog(t, path)[0]
 	if e.Tool != "yba_new_tool" || e.ExitCode == nil || *e.ExitCode != 0 {
@@ -808,10 +830,10 @@ func TestCallLogFailureDoesNotFailTheCall(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "file"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cs := sessionWith(t, `echo '[1]'`, func(s *Server, _ *mcp.Server) {
+	cs := sessionWith(t, `echo '[1]'`, sessOpts{setup: func(s *Server, _ *mcp.Server) {
 		// The parent is a file, so every write fails.
 		s.CallLog = calllog.New(filepath.Join(dir, "file", "calls.log"))
-	})
+	}})
 	for i := 0; i < 2; i++ {
 		out, isErr := call(t, cs, "yba_run_read",
 			map[string]any{"command": []any{"universe", "list"}})
@@ -823,9 +845,9 @@ func TestCallLogFailureDoesNotFailTheCall(t *testing.T) {
 
 func TestRateLimitPerTarget(t *testing.T) {
 	clk := &fakeClock{t: time.Unix(1000, 0)}
-	cs := sessionWith(t, `echo '[]'`, func(s *Server, _ *mcp.Server) {
+	cs := sessionWith(t, `echo '[]'`, sessOpts{setup: func(s *Server, _ *mcp.Server) {
 		s.RateLimit, s.Now = 60, clk.now
-	})
+	}})
 	read := func() (string, bool) {
 		return call(t, cs, "yba_run_read", map[string]any{"command": []any{"universe", "list"}})
 	}

@@ -54,10 +54,16 @@ func IsFileFlag(name, help string) bool {
 	return fileFlagRE.MatchString(name) || fileFlagNames[name] || helpFileRE.MatchString(help)
 }
 
+// Reasons in reviewedFileFlags for a value that is, or holds, a path on this machine.
+const (
+	ReadsLocalFile   = "reads a local file and sends its content to YBA"
+	ReadsLocalFields = "its config-file-path and overrides-file-path fields read local files"
+)
+
 // reviewedFileFlags maps the reviewer's reason to each "<command> --<flag>" that names a
 // file, or whose value holds a file path.
 var reviewedFileFlags = map[string][]string{
-	"reads a local file and sends its content to YBA": {
+	ReadsLocalFile: {
 		"ear aws create --cmk-policy-file-path",
 		"ear gcp create --credentials-file-path",
 		"ear gcp update --credentials-file-path",
@@ -111,7 +117,7 @@ var reviewedFileFlags = map[string][]string{
 	"a backup name on the HA leader, not a local file": {
 		"ha instance promote-instance --backup-file",
 	},
-	"its config-file-path and overrides-file-path fields read local files": {
+	ReadsLocalFields: {
 		"provider kubernetes create --region",
 		"provider kubernetes create --zone",
 		"provider kubernetes update --add-region",
@@ -158,8 +164,8 @@ var reviewed, duplicateFileFlags = func() (map[string]string, []string) {
 }()
 
 // FileFlagReason returns the reviewer's reason for the file flag key ("<command> --<flag>").
-// TestEveryLeafHasAClass fails on a file flag of a read or write that has no reason. When
-// yba_run_write is added, its confirmation must show the values of these flags.
+// TestEveryLeafHasAClass fails on a file flag of a read or write that has no reason. The
+// yba_run_write confirmation shows the value of each such flag, with its reason.
 func FileFlagReason(key string) (string, bool) {
 	why, ok := reviewed[key]
 	return why, ok
@@ -172,8 +178,17 @@ func UnreviewedFileFlag(key, name, help string) bool {
 	return IsFileFlag(name, help) && !ok
 }
 
+// safetySkipFlags lists each reviewed "<command> --<flag>" of an in-scope write that turns off
+// a check. The write confirmation names them on their own line.
+var safetySkipFlags = map[string]bool{
+	"provider aws create --skip-ssh-keypair-validation": true,
+}
+
+// SkipsSafetyCheck reports whether flag name of command key turns off a check.
+func SkipsSafetyCheck(key, name string) bool { return safetySkipFlags[key+" --"+name] }
+
 // SecretFlags take a secret value, which must never go through the model or show in the
-// process list. Each maps to the reference to use.
+// confirmation, the call log, or the process list. Each maps to the reference to use.
 var SecretFlags = map[string]string{
 	"access-key-id":     awsHint,
 	"secret-access-key": awsHint,

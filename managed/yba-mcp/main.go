@@ -32,7 +32,7 @@ var Version = "dev"
 
 const usage = `usage:
   yba-mcp serve [--target-file F] [--cli-path P] [--preview] [--call-timeout D]
-                [--max-result N] [--call-log F] [--rate-limit N]
+                [--max-result N] [--call-log F] [--rate-limit N] [--allow-writes]
   yba-mcp targets add <name> <yba-cli config file>
   yba-mcp targets list | remove <name>
   yba-mcp scan --cli-path P --out DIR     (build step: writes the command manifests)
@@ -78,6 +78,7 @@ func serveCmd(args []string) {
 	cli := fs.String("cli-path", "", "yba CLI binary (default: the one next to yba-mcp)")
 	reg := fs.String("target-file", targets.DefaultPath, "target registry file")
 	preview := fs.Bool("preview", false, "allow preview commands (YBA_FF_PREVIEW=true)")
+	writes := fs.Bool("allow-writes", false, "add yba_run_write; the user confirms each write")
 	// Below the 60s request timeout of common MCP clients, so the model gets this server's
 	// timeout error, with its filter-flag hint, not a generic client timeout.
 	timeout := fs.Duration("call-timeout", 45*time.Second, "per-call timeout")
@@ -129,6 +130,7 @@ func serveCmd(args []string) {
 	if *callLog != "" {
 		s.CallLog = calllog.New(logPath)
 	}
+	s.AllowWrites = *writes
 	// On SIGINT or SIGTERM, Run returns, so the deferred cleanup of the help HOME runs.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

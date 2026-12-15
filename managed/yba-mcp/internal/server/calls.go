@@ -189,10 +189,14 @@ func argvFlags(args []string) ([]string, map[string]any) {
 }
 
 // runCLI runs the CLI and notes the argv, status, and exit code in the call record. Every CLI
-// run of a tool goes through it.
-func (s *Server) runCLI(ctx context.Context, home string, args []string) (runner.Result,
-	error) {
-	res, err := s.run.Run(ctx, home, args)
+// run of a tool goes through it. Only a confirmed write sets write, which passes its secrets.
+func (s *Server) runCLI(ctx context.Context, home string, args []string,
+	write bool) (runner.Result, error) {
+	run := s.run.Run
+	if write {
+		run = s.run.RunWrite
+	}
+	res, err := run(ctx, home, args)
 	noteArgs(ctx, args)
 	if rec, ok := ctx.Value(recordKey{}).(*callRecord); ok {
 		rec.mu.Lock()
