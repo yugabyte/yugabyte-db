@@ -1,0 +1,39 @@
+<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 740 538' width='740' height='538' font-family='Helvetica, Arial, sans-serif'>
+<rect width='100%' height='100%' fill='#ffffff'/>
+<text x='40' y='34' font-size='17' font-weight='bold' fill='#1f2937'>Legacy mode: a DDL that isn't a breaking change doesn't reach a running block</text>
+<line x1='205' y1='86' x2='205' y2='524' stroke='#9ca3af' stroke-width='1.2' stroke-dasharray='4 4'/>
+<rect x='52.0' y='52' width='306' height='34' rx='6' fill='#1f2937'/>
+<text x='205' y='74' text-anchor='middle' font-size='14' font-weight='bold' fill='#ffffff'>Session A</text>
+<line x1='535' y1='86' x2='535' y2='524' stroke='#9ca3af' stroke-width='1.2' stroke-dasharray='4 4'/>
+<rect x='382.0' y='52' width='306' height='34' rx='6' fill='#1f2937'/>
+<text x='535' y='74' text-anchor='middle' font-size='14' font-weight='bold' fill='#ffffff'>Session B</text>
+<rect x='382.0' y='110' width='306' height='63' rx='6' fill='#e8f0fe' stroke='#2563eb' stroke-width='1.2'/>
+<text x='535' y='130' text-anchor='middle' font-size='13' font-weight='normal' fill='#1f2937' font-family='Menlo, Consolas, monospace'>BEGIN;</text>
+<text x='535' y='147' text-anchor='middle' font-size='13' font-weight='normal' fill='#1f2937' font-family='Menlo, Consolas, monospace'>SELECT * FROM customers;</text>
+<text x='535' y='164' text-anchor='middle' font-size='13' font-weight='normal' fill='#1f2937'>Caches customers: no trigger</text>
+<circle cx='382.0' cy='110' r='11' fill='#2563eb'/>
+<text x='382.0' y='114.5' text-anchor='middle' font-size='12' font-weight='bold' fill='#ffffff'>1</text>
+<rect x='52.0' y='195' width='306' height='80' rx='6' fill='#e8f0fe' stroke='#2563eb' stroke-width='1.2'/>
+<text x='205' y='215' text-anchor='middle' font-size='13' font-weight='normal' fill='#1f2937' font-family='Menlo, Consolas, monospace'>CREATE TRIGGER audit BEFORE INSERT</text>
+<text x='205' y='232' text-anchor='middle' font-size='13' font-weight='normal' fill='#1f2937' font-family='Menlo, Consolas, monospace'>  ON customers ...;</text>
+<text x='205' y='249' text-anchor='middle' font-size='13' font-weight='normal' fill='#1f2937'>Commits and increments the catalog version.</text>
+<text x='205' y='266' text-anchor='middle' font-size='13' font-weight='normal' fill='#1f2937'>Not a breaking change, no DocDB schema change</text>
+<circle cx='52.0' cy='195' r='11' fill='#2563eb'/>
+<text x='52.0' y='199.5' text-anchor='middle' font-size='12' font-weight='bold' fill='#ffffff'>2</text>
+<rect x='382.0' y='297' width='306' height='63' rx='6' fill='#fdecec' stroke='#c62828' stroke-width='1.2'/>
+<text x='535' y='317' text-anchor='middle' font-size='13' font-weight='normal' fill='#1f2937' font-family='Menlo, Consolas, monospace'>INSERT INTO customers ...;</text>
+<text x='535' y='334' text-anchor='middle' font-size='13' font-weight='normal' fill='#1f2937'>Uses the cached definition:</text>
+<text x='535' y='351' text-anchor='middle' font-size='13' font-weight='normal' fill='#1f2937'>the trigger doesn't fire, and no error</text>
+<circle cx='382.0' cy='297' r='11' fill='#c62828'/>
+<text x='382.0' y='301.5' text-anchor='middle' font-size='12' font-weight='bold' fill='#ffffff'>3</text>
+<rect x='382.0' y='382' width='306' height='29' rx='6' fill='#f3f4f6' stroke='#4b5563' stroke-width='1.2'/>
+<text x='535' y='402' text-anchor='middle' font-size='13' font-weight='normal' fill='#1f2937' font-family='Menlo, Consolas, monospace'>COMMIT;</text>
+<circle cx='382.0' cy='382' r='11' fill='#4b5563'/>
+<text x='382.0' y='386.5' text-anchor='middle' font-size='12' font-weight='bold' fill='#ffffff'>4</text>
+<rect x='382.0' y='433' width='306' height='63' rx='6' fill='#e7f6ec' stroke='#1b7f3b' stroke-width='1.2'/>
+<text x='535' y='453' text-anchor='middle' font-size='13' font-weight='normal' fill='#1f2937' font-family='Menlo, Consolas, monospace'>INSERT INTO customers ...;</text>
+<text x='535' y='470' text-anchor='middle' font-size='13' font-weight='normal' fill='#1f2937'>New transaction: refreshes the cache.</text>
+<text x='535' y='487' text-anchor='middle' font-size='13' font-weight='normal' fill='#1f2937'>The trigger fires</text>
+<circle cx='382.0' cy='433' r='11' fill='#1b7f3b'/>
+<text x='382.0' y='437.5' text-anchor='middle' font-size='12' font-weight='bold' fill='#ffffff'>5</text>
+</svg>

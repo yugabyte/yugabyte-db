@@ -48,6 +48,14 @@ YugabyteDB can roll back DDL statements that run inside a transaction block. Iso
 To learn how to enable transactional DDL and what it can roll back, see [Transactional DDL](transactional-ddl/).
 {{</lead>}}
 
+## DDL concurrency
+
+With table-level locks, DDL and concurrent statements wait for each other instead of failing and retrying.
+
+{{<lead link="ddl-correctness-and-concurrency/">}}
+To learn which features give DDL its atomicity, isolation and catalog cache consistency, and how DDL and concurrent statements interact, see [DDL correctness and concurrency](ddl-correctness-and-concurrency/).
+{{</lead>}}
+
 ## Skip intents optimization
 
 When a transaction creates or rebuilds a table and then writes into it, the table is invisible to other sessions until commit. YugabyteDB can skip writing provisional records and write those rows straight to the main store.
