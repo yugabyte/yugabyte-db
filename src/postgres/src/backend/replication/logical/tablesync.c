@@ -1376,6 +1376,10 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 		 * time this tablesync was launched.
 		 */
 		originid = replorigin_by_name(originname, false);
+
+		if (IsYugaByteEnabled())
+			yb_reset_origin_progress(originid);
+
 		replorigin_session_setup(originid, 0);
 		replorigin_xact_state.origin = originid;
 		*origin_startpos = replorigin_session_get_progress(false);
@@ -1414,6 +1418,8 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 	CommitTransactionCommand();
 	pgstat_report_stat(true);
 
+	/* YB: copy with the current catalog */
+	YbEnsureFreshCatalog();
 	StartTransactionCommand();
 
 	/*
