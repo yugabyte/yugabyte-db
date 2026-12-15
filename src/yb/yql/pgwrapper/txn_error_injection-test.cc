@@ -186,4 +186,80 @@ TEST_F(PgRetryAfterConcurrentDdlTest, DropIndexBetweenAttempts) {
   ASSERT_OK(conn.Execute("COMMIT"));
 }
 
+// A whole-transaction retry replays the transaction's messages. These tests check which
+// transactions get replayed: each one fails its statement's first attempt with a retryable error
+// (YB001, kAborted) from fail_first_call(), whose sequence counts the attempts, and expects the
+// retry to succeed. The sequence cache is 1, so last_value counts calls exactly; the function is
+// stable, so it doesn't advance the command id, which would stop the retry.
+class PgTransactionReplayTest : public PgMiniTestBase {
+ protected:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_sequence_cache_minval) = 1;
+    PgMiniTestBase::SetUp();
+  }
+
+  Result<PGConn> ConnectWithFailFirstCall() {
+    auto conn = VERIFY_RESULT(Connect());
+    RETURN_NOT_OK(conn.Execute("CREATE SEQUENCE attempts CACHE 1"));
+    RETURN_NOT_OK(conn.Execute(
+        "CREATE FUNCTION fail_first_call() RETURNS int LANGUAGE plpgsql STABLE AS $$ BEGIN "
+        "IF nextval('attempts') = 1 THEN "
+        "RAISE EXCEPTION 'injected kAborted' USING ERRCODE = 'YB001'; "
+        "END IF; "
+        "RETURN 1; END $$"));
+    RETURN_NOT_OK(conn.Execute("SET yb_max_query_layer_retries = 1"));
+    RETURN_NOT_OK(conn.Execute("SET default_transaction_isolation = 'repeatable read'"));
+    return conn;
+  }
+
+  static Result<int64_t> Attempts(PGConn& conn) {
+    return conn.FetchRow<int64_t>("SELECT last_value FROM attempts");
+  }
+};
+
+// An autocommit statement in a Query message commits inside that message. The next statement is
+// a new transaction and must still be replayed.
+TEST_F(PgTransactionReplayTest, AutocommitStatementAfterAnother) {
+  auto conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT 1")), 1);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT fail_first_call()")), 1);
+  ASSERT_EQ(ASSERT_RESULT(Attempts(conn)), 2);
+}
+
+// The same after a transaction block that a Query message's COMMIT ended.
+TEST_F(PgTransactionReplayTest, TransactionAfterCommittedOne) {
+  auto conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT 1")), 1);
+  ASSERT_OK(conn.Execute("COMMIT"));
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT fail_first_call()")), 1);
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_EQ(ASSERT_RESULT(Attempts(conn)), 2);
+}
+
+// BEGIN's reply reached the client before the statement failed. The replay runs BEGIN again;
+// its reply must not reach the client a second time, or every later reply on the connection
+// would be matched to the wrong query.
+TEST_F(PgTransactionReplayTest, BeginReplyNotRepeated) {
+  auto conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT fail_first_call()")), 1);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT 2")), 2);
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_EQ(ASSERT_RESULT(Attempts(conn)), 2);
+}
+
+// A later statement is not replayed: its error reaches the client.
+TEST_F(PgTransactionReplayTest, SecondStatementNotReplayed) {
+  auto conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT 1")), 1);
+  ASSERT_NOK_STR_CONTAINS(
+      conn.FetchRow<int32_t>("SELECT fail_first_call()"),
+      "a statement other than BEGIN ran earlier in the transaction");
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+}
+
 } // namespace yb::pgwrapper
