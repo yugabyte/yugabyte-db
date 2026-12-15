@@ -1051,13 +1051,18 @@ YbReadReplayedMessage(StringInfo inBuf, int *qtype, bool *extended)
 	StringInfo	replay = yb_replay.replay;
 	YbCopiedMessage header;
 
-	if (replay == NULL || replay->cursor == replay->len)
+	if (replay == NULL)
 		return false;
 	memcpy(&header, replay->data + replay->cursor, sizeof(header));
 	replay->cursor += sizeof(header);
 	resetStringInfo(inBuf);
 	appendBinaryStringInfo(inBuf, replay->data + replay->cursor, header.len);
 	replay->cursor += header.len;
+	if (replay->cursor == replay->len)
+	{
+		destroyStringInfo(replay);
+		yb_replay.replay = NULL;
+	}
 	YbSetIsBatchedExecution(header.batched);
 	*qtype = header.type;
 	*extended = header.extended;
@@ -1096,13 +1101,9 @@ yb_prepare_replay(void)
 
 	/*
 	 * The failed statement is the copy's last message, so an earlier replay
-	 * has handed out all of its messages by now.
+	 * has handed out, and freed, all of its messages by now.
 	 */
-	if (yb_replay.replay)
-	{
-		Assert(yb_replay.replay->cursor == yb_replay.replay->len);
-		destroyStringInfo(yb_replay.replay);
-	}
+	Assert(yb_replay.replay == NULL);
 	yb_replay.replay = yb_replay.input;
 	yb_replay.replay->cursor = 0;
 	yb_replay.input = NULL;		/* YbRecordInputMessage makes a new one */
