@@ -58,6 +58,22 @@ It ships with the `yba` CLI of the same version. Phase 1 is read-only.
 - `--max-result <bytes>`: max size of one tool result, default 40000, at least 8000. Keep it
   under the AI client's limit: Claude Code cuts a result at about 25k tokens.
 - `--cli-path <path>`: a `yba` binary other than the bundled one. It must be the same version.
+- `--rate-limit <n>`: max CLI calls per target per minute, default 60, 0 turns it off. A call
+  over the limit is an error with the time to wait. A reused page and help do not count.
+- `--call-log <path>`: local call log, default `~/.yba-mcp/calls.log`. An empty value turns it
+  off.
+
+## Call log
+
+Every tool call adds one JSON line to the call log: time, client name, tool, target, command
+path, flags, CLI status and exit code, duration in ms, and whether it failed. The status is
+`ran` (with the exit code), `killed` (the CLI started and a timeout or cancel stopped it, so
+the call may have reached YBA), or `not_run`. The flags are the ones the model passed; the
+flags that the server adds, such as `--config`, `-o`, `--force` and `--help`, are not logged.
+The values of secret flags are removed, whatever the case of the name or '_' for '-'. A call
+that the server refused before it built the CLI command logs only the flag names. The log
+stays on this machine; it rotates at 10 MiB and keeps 5 files (mode 0600). A failed log write
+does not fail the call; the server prints it to stderr once.
 
 ## Safety
 

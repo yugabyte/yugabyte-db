@@ -42,6 +42,7 @@ type Result struct {
 	Over     bool   // stdout was over the output cap and was cut
 	ExitCode int
 	Duration time.Duration
+	Started  bool // the process started; with an error, it was killed or failed to wait
 }
 
 // Run runs the CLI with no secrets. home sets HOME for the child when not empty. An error
@@ -84,7 +85,7 @@ func (r *Runner) run(ctx context.Context, home string, args []string, secrets bo
 	start := time.Now()
 	err := cmd.Run()
 	res := Result{Stdout: stdout.buf.String(), Stderr: StripANSI(stderr.String()),
-		Over: stdout.over, Duration: time.Since(start)}
+		Over: stdout.over, Duration: time.Since(start), Started: cmd.Process != nil}
 	if err := ctx.Err(); err != nil {
 		// The caller cancelled the call, or its own deadline ran out.
 		return res, err
