@@ -1154,10 +1154,6 @@ public class UniverseCRUDHandler {
     int sentOtelPort = taskParams.communicationPorts.otelCollectorMetricsPort;
     boolean otelPortSent =
         sentOtelPort != 0 && sentOtelPort != NodeDetails.DEFAULT_OTEL_COLLECTOR_METRICS_PORT;
-    if (otelPortSent && (sentOtelPort < 0 || sentOtelPort > 65535)) {
-      throw new PlatformServiceException(
-          BAD_REQUEST, "otelCollectorMetricsPort must be between 1 and 65535.");
-    }
 
     for (Cluster c : taskParams.clusters) {
       if (!c.userIntent.isMulticloudSupport()) {
@@ -1279,11 +1275,7 @@ public class UniverseCRUDHandler {
       }
     }
     // Checked after the provider config sets the other ports, such as the node exporter port.
-    if (otelPortSent
-        && UniverseTaskParams.CommunicationPorts.otelPortClashes(taskParams.communicationPorts)) {
-      throw new PlatformServiceException(
-          BAD_REQUEST, "otelCollectorMetricsPort must differ from the other ports.");
-    }
+    UniverseTaskParams.CommunicationPorts.validatePorts(taskParams.communicationPorts);
 
     if (taskParams.getPrimaryCluster() != null) {
       UniverseDefinitionTaskParams.UserIntent userIntent =
@@ -3287,10 +3279,13 @@ public class UniverseCRUDHandler {
 
     UniverseTaskParams.CommunicationPorts communicationPorts = taskParams.communicationPorts;
     if (communicationPorts != null
-        && !Objects.equals(communicationPorts, universe.getUniverseDetails().communicationPorts)
-        && isK8s) {
-      throw new PlatformServiceException(
-          BAD_REQUEST, "Cannot change communication ports for k8s universe");
+        && !Objects.equals(communicationPorts, universe.getUniverseDetails().communicationPorts)) {
+      if (isK8s) {
+        throw new PlatformServiceException(
+            BAD_REQUEST, "Cannot change communication ports for k8s universe");
+      }
+      // Only on a change, so a universe that already stores clashing ports can still be edited.
+      UniverseTaskParams.CommunicationPorts.validatePorts(communicationPorts);
     }
     boolean rfChangeEnabled = confGetter.getGlobalConf(GlobalConfKeys.enableRFChange);
 

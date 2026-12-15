@@ -490,7 +490,8 @@ public class UniverseYbDbAdminControllerTest extends UniverseControllerTestBase 
     result =
         assertPlatformException(
             () -> sendConfigurePortsRequest(vm, "ysql", "ysqlServerRpcPort", 7000));
-    assertBadRequest(result, "All ports must be different.");
+    assertBadRequest(
+        result, "Invalid communicationPorts: masterHttpPort, ysqlServerRpcPort share port 7000.");
 
     assertOk(sendConfigurePortsRequest(vm, "ycql", "yqlServerRpcPort", 9043));
     ArgumentCaptor<ConfigureDBApiParams> captor =

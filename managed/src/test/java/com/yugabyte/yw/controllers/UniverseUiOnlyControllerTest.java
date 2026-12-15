@@ -1393,6 +1393,16 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
     bodyJson.set("nodeDetailsSet", nodeDetailsJsonArray);
 
     String url = "/api/customers/" + customer.getUuid() + "/universes/" + u.getUniverseUUID();
+    // An edit validates a changed port as create does: 9300 is the node exporter port.
+    bodyJson.set("communicationPorts", Json.newObject().put("otelCollectorMetricsPort", 9300));
+    Result bad =
+        assertPlatformException(
+            () -> doRequestWithAuthTokenAndBody("PUT", url, authToken, bodyJson));
+    assertBadRequest(
+        bad,
+        "Invalid communicationPorts: nodeExporterPort, otelCollectorMetricsPort share port 9300.");
+    bodyJson.remove("communicationPorts");
+
     Result result = doRequestWithAuthTokenAndBody("PUT", url, authToken, bodyJson);
     assertOk(result);
     ArgumentCaptor<UniverseDefinitionTaskParams> captor =

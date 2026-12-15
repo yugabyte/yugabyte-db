@@ -27,6 +27,7 @@ import com.yugabyte.yw.models.XClusterConfig;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import javax.annotation.Nullable;
 import org.apache.commons.lang3.StringUtils;
@@ -61,8 +62,9 @@ public class ConfigureDBApiParams extends UpgradeTaskParams {
     Cluster primaryCluster = universe.getUniverseDetails().getPrimaryCluster();
     UserIntent userIntent = primaryCluster.userIntent;
     CommunicationPorts universePorts = universe.getUniverseDetails().communicationPorts;
-    if (CommunicationPorts.hasDuplicatePorts(communicationPorts)) {
-      throw new PlatformServiceException(BAD_REQUEST, "All ports must be different.");
+    // Only on a change, as on edit, so stored clashing ports do not block other settings.
+    if (!Objects.equals(communicationPorts, universePorts)) {
+      CommunicationPorts.validatePorts(communicationPorts);
     }
     boolean changeInYsql =
         (enableYSQL != userIntent.enableYSQL)

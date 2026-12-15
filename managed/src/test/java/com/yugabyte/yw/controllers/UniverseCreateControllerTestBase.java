@@ -245,7 +245,7 @@ public abstract class UniverseCreateControllerTestBase extends UniverseControlle
   }
 
   // A sent otel port is kept. A left-out, 0 or default (8889) one takes the provider config.
-  // An out-of-range port or one that another service uses gives 400.
+  // An out-of-range port or one that another service uses gives 400, for any port.
   @Test
   public void testUniverseCreateOtelPortFromRequestOrProviderConfig() {
     Provider p = ModelFactory.awsProvider(customer);
@@ -259,7 +259,7 @@ public abstract class UniverseCreateControllerTestBase extends UniverseControlle
         InstanceType.upsert(
             p.getUuid(), "c3.xlarge", 10, 5.5, new InstanceType.InstanceTypeDetails());
 
-    for (Integer requestedPort : new Integer[] {8897, 8889, 0, null, 70000, 9300}) {
+    for (Integer requestedPort : new Integer[] {8897, 8889, 0, null, 70000, 9300, -1}) {
       when(mockCommissioner.submit(
               ArgumentMatchers.any(TaskType.class),
               ArgumentMatchers.any(UniverseDefinitionTaskParams.class)))
@@ -288,14 +288,25 @@ public abstract class UniverseCreateControllerTestBase extends UniverseControlle
       }
       bodyJson.set("communicationPorts", ports);
 
+      if (requestedPort != null && requestedPort == -1) {
+        // A non-otel port clash: 7000 is the master HTTP port.
+        ports.remove("otelCollectorMetricsPort");
+        ports.put("tserverHttpPort", 7000);
+        Result bad = assertPlatformException(() -> sendCreateRequest(bodyJson));
+        assertBadRequest(
+            bad, "Invalid communicationPorts: masterHttpPort, tserverHttpPort share port 7000.");
+        continue;
+      }
       if (requestedPort != null && (requestedPort == 70000 || requestedPort == 9300)) {
         // 9300 is the node exporter port.
         Result bad = assertPlatformException(() -> sendCreateRequest(bodyJson));
         assertBadRequest(
             bad,
             requestedPort == 70000
-                ? "otelCollectorMetricsPort must be between 1 and 65535."
-                : "otelCollectorMetricsPort must differ from the other ports.");
+                ? "Invalid communicationPorts: otelCollectorMetricsPort 70000 must be between 1 and"
+                    + " 65535."
+                : "Invalid communicationPorts: nodeExporterPort, otelCollectorMetricsPort share"
+                    + " port 9300.");
         continue;
       }
       Result result = sendCreateRequest(bodyJson);

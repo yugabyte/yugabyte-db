@@ -87,10 +87,10 @@ public class UniverseControllerRequestBinder {
   }
 
   /**
-   * Like bindFormDataToTaskParams, but when the body's universeUUID names a universe of this
-   * customer, a communicationPorts key that the request leaves out keeps the universe's port.
+   * Binds a configure request, which serves both create and edit. On an edit, a left-out port keeps
+   * the universe's port: binding fills it with the default, too early for a later merge.
    */
-  static <T extends UniverseDefinitionTaskParams> T bindFormDataToTaskParams(
+  static <T extends UniverseDefinitionTaskParams> T bindConfigureParams(
       Http.Request request, Class<T> paramType, Customer customer, RuntimeConfGetter confGetter) {
     Universe universe = findCustomerUniverse(request.body().asJson(), customer);
     T taskParams = bindFormDataToTaskParamsWithoutProviderConversion(request, paramType, universe);
