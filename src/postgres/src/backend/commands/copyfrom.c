@@ -60,6 +60,11 @@
 #include "utils/builtins.h"
 #include "utils/inval.h"
 
+/* YB declarations */
+static void YbCommitCopyBatch(void);
+static bool YbReopenIndicesIfChanged(ResultRelInfo *resultRelInfo,
+									 EState *estate);
+
 /*
  * No more than this many tuples per CopyMultiInsertBuffer
  *
@@ -792,15 +797,6 @@ CopyMultiInsertInfoStore(CopyMultiInsertInfo *miinfo, ResultRelInfo *rri,
 uint64
 CopyFrom(CopyFromState cstate)
 {
-	/*
-	 * YB: Each later batch of a batched COPY starts here, after the batch
-	 * before it has committed.  Going through the declarations again gives
-	 * each variable its initial value, so the batch builds its indexes,
-	 * partition routing, triggers and constraints from the catalog as it is
-	 * now, like a new transaction.
-	 */
-yb_process_more_batches:
-	;
 	ResultRelInfo *resultRelInfo;
 	ResultRelInfo *target_resultRelInfo;
 	ResultRelInfo *prevResultRelInfo = NULL;
@@ -831,10 +827,8 @@ yb_process_more_batches:
 	bool		yb_is_copy_replace = false;
 	/* on_conflict_action for the relation or partition being inserted into */
 	OnConflictAction yb_on_conflict_action = ONCONFLICT_NONE;
-
-	/* YB: the rows of the batches loaded before this one */
-	processed = cstate->yb_processed;
-	excluded = cstate->yb_excluded;
+	/* the upsert choice before any relation was found unsafe for it */
+	OnConflictAction yb_requested_on_conflict_action = ONCONFLICT_NONE;
 
 	Assert(cstate->rel);
 	Assert(list_length(cstate->range_table) == 1);
@@ -1260,21 +1254,12 @@ yb_process_more_batches:
 		 * Was upsert requested, by WITH (REPLACE) or by
 		 * yb_enable_upsert_mode?
 		 */
-		/*
-		 * Each batch decides again, since a DDL between two batches can make
-		 * the target unsafe for upsert.  Decide from what the user asked for,
-		 * not from what the previous batch set below.
-		 */
-		if (!cstate->yb_loaded_a_batch)
-			cstate->yb_requested_on_conflict_action = cstate->opts.on_conflict_action;
-		else
-			cstate->opts.on_conflict_action = cstate->yb_requested_on_conflict_action;
-
 		if (cstate->opts.on_conflict_action == ONCONFLICT_YB_REPLACE)
 			yb_is_copy_replace = true;
 		else if (yb_enable_upsert_mode &&
 				 cstate->opts.on_conflict_action == ONCONFLICT_NONE)
 			cstate->opts.on_conflict_action = ONCONFLICT_YB_REPLACE;
+		yb_requested_on_conflict_action = cstate->opts.on_conflict_action;
 
 		/* If upsert was requested, drop it when the target is unsafe for it. */
 		if (cstate->opts.on_conflict_action == ONCONFLICT_YB_REPLACE &&
@@ -1321,9 +1306,9 @@ yb_process_more_batches:
 
 	/*
 	 * Warn if non-txn COPY enabled and relation does not meet non-txn
-	 * criteria.  YB: once per COPY, not once per batch.
+	 * criteria.
 	 */
-	if (YBIsNonTxnCopyEnabled() && !useNonTxnInsert && !cstate->yb_loaded_a_batch)
+	if (YBIsNonTxnCopyEnabled() && !useNonTxnInsert)
 		ereport(WARNING,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("non-transactional COPY is not supported on this relation; "
@@ -1333,10 +1318,8 @@ yb_process_more_batches:
 
 	has_more_tuples = true;
 
-	/* Skip num_initial_skipped_rows.  YB: in the first batch only. */
-	for (uint64 i = 0;
-		 !cstate->yb_loaded_a_batch && i < cstate->opts.num_initial_skipped_rows;
-		 i++)
+	/* Skip num_initial_skipped_rows. */
+	for (uint64 i = 0; i < cstate->opts.num_initial_skipped_rows; i++)
 	{
 		has_more_tuples = NextCopyFrom(cstate, econtext, NULL, NULL,
 									   true /* yb_skip_row */ );
@@ -1347,6 +1330,7 @@ yb_process_more_batches:
 	if (!has_more_tuples)
 		goto yb_no_more_tuples;
 
+yb_process_more_batches:
 	/*
 	 * When batch size is not provided from the query option,
 	 * default behavior is to read each line from the file
@@ -1744,23 +1728,100 @@ yb_process_more_batches:
 		}
 	}
 
-	/*
-	 * YB: A batch ends like a COPY: the code below fires the AFTER triggers
-	 * and closes what the batch opened.  If input is left, the batch is then
-	 * committed and the next one starts from the top.
-	 */
 	if (cstate->opts.batch_size > 0)
-		cstate->yb_more_batches = has_more_tuples;
+	{
+		/*
+		 * YB: Fire AFTER triggers in the query context, as upstream does
+		 * before AfterTriggerEndQuery() at the end of CopyFrom(). The last
+		 * batch gets here in the per-tuple context, from the break after
+		 * NextCopyFrom().
+		 */
+		MemoryContextSwitchTo(oldcontext);
 
-	/*
-	 * We need to flush buffered operations so that error callback is
-	 * executed
-	 */
-	YBFlushBufferedOperations(YBCMakeFlushDebugContextCopyBatch(processed, RelationGetRelationName(cstate->rel)));
+		/*
+		 * Handle queued AFTER triggers before committing. If there are errors,
+		 * do not commit the current batch.
+		 */
+		AfterTriggerEndQuery(estate);
 
-	/* Update progress of the COPY command as well */
-	pgstat_progress_update_param(PROGRESS_COPY_TUPLES_PROCESSED, processed);
-	pgstat_progress_update_param(PROGRESS_COPY_BYTES_PROCESSED, cstate->bytes_processed);
+		/*
+		 * Commit transaction per batch.
+		 * When CopyFrom method is called, we are already inside a transaction block
+		 * and relevant transaction state properties have been previously set.
+		 */
+		if (has_more_tuples)
+			YbCommitCopyBatch();
+		else
+			YBCommitTransactionIntermediate();
+
+		/*
+		 * Update progress of the COPY command as well.
+		 */
+		pgstat_progress_update_param(PROGRESS_COPY_TUPLES_PROCESSED, processed);
+		pgstat_progress_update_param(PROGRESS_COPY_BYTES_PROCESSED, cstate->bytes_processed);
+
+		/* Start a new AFTER trigger */
+		AfterTriggerBeginQuery();
+	}
+	else
+	{
+		/*
+		 * We need to flush buffered operations so that error callback is
+		 * executed
+		 */
+		YBFlushBufferedOperations(YBCMakeFlushDebugContextCopyBatch(processed, RelationGetRelationName(cstate->rel)));
+
+		/* Update progress of the COPY command as well */
+		pgstat_progress_update_param(PROGRESS_COPY_TUPLES_PROCESSED, processed);
+		pgstat_progress_update_param(PROGRESS_COPY_BYTES_PROCESSED, cstate->bytes_processed);
+	}
+
+	if (has_more_tuples)
+	{
+		if (cstate->opts.batch_size > 0)
+		{
+			bool		yb_indices_changed = false;
+
+			/*
+			 * A DDL that does not conflict with the locks COPY holds, such
+			 * as an online CREATE INDEX, can commit between two batches.
+			 * Process invalidations, as a new transaction does (see
+			 * AtStart_Cache), and open any new index of the relations this
+			 * COPY has opened so far, so that the next batch maintains it.
+			 * DDLs that change anything else conflict with those locks and
+			 * wait for the whole COPY.
+			 */
+			AcceptInvalidationMessages();
+
+			if (YbReopenIndicesIfChanged(target_resultRelInfo, estate))
+			{
+				yb_indices_changed = true;
+				cstate->opts.on_conflict_action = yb_requested_on_conflict_action;
+				if (cstate->opts.on_conflict_action == ONCONFLICT_YB_REPLACE &&
+					!YbCanUseUpsertMode(target_resultRelInfo,
+										yb_is_copy_replace))
+					cstate->opts.on_conflict_action = ONCONFLICT_NONE;
+				if (!proute)
+					yb_on_conflict_action = cstate->opts.on_conflict_action;
+			}
+
+			foreach_node(ResultRelInfo, yb_rri,
+						 estate->es_tuple_routing_result_relations)
+			{
+				if (YbReopenIndicesIfChanged(yb_rri, estate))
+					yb_indices_changed = true;
+			}
+
+			/*
+			 * Make the row loop decide upsert again for the partition of the
+			 * next row.  The decision is cached in each ResultRelInfo, so
+			 * only a relation whose indexes changed is checked again.
+			 */
+			if (yb_indices_changed)
+				prevResultRelInfo = NULL;
+		}
+		goto yb_process_more_batches;
+	}
 
 yb_no_more_tuples:
 	/* Flush any remaining buffered tuples */
@@ -1822,81 +1883,6 @@ yb_no_more_tuples:
 	ExecCloseRangeTableRelations(estate);
 
 	FreeExecutorState(estate);
-
-	/*
-	 * YB: Commit the batch and start the next one.
-	 *
-	 * The commit ends the YB transaction only.  The locks the batch holds are
-	 * carried across it with session locks, so that a DDL that conflicts with
-	 * them waits for the whole COPY.  A DDL that does not conflict, such as an
-	 * online CREATE INDEX, can commit between two batches; the next batch
-	 * sees it because it processes invalidations, as every new transaction
-	 * does (see AtStart_Cache), and then builds its state from the top.
-	 * Another backend's DDL reaches this backend's caches only through
-	 * YbMaybeRefreshCache, so this holds when invalidation messages are on.
-	 */
-	if (cstate->yb_more_batches)
-	{
-		cstate->yb_more_batches = false;
-		cstate->yb_loaded_a_batch = true;
-		cstate->yb_processed = processed;
-		cstate->yb_excluded = excluded;
-
-		if (YBGetObjectLockMode() == YB_OBJECT_LOCK_ENABLED)
-		{
-			/*
-			 * A session lock outlives the transaction, and a subtransaction
-			 * abort does not release it: an error caught by a subtransaction
-			 * would leave the session locks taken here held.
-			 *
-			 * Interrupts are held so that a cancel cannot land between the
-			 * tserver granting a session lock and the local lock table
-			 * recording it, which would leave a session lock that no release
-			 * names.
-			 */
-			HOLD_INTERRUPTS();
-			PG_TRY();
-			{
-				YbHoldTxnObjectLocksForSession();
-				YBCommitTransactionIntermediate();
-				YbReacquireTxnObjectLocks();
-			}
-			PG_CATCH();
-			{
-				/* Do not let a failed release replace the original error. */
-				YbReleaseAllSessionObjectLocks(WARNING);
-				RESUME_INTERRUPTS();
-				PG_RE_THROW();
-			}
-			PG_END_TRY();
-			RESUME_INTERRUPTS();
-		}
-		else
-			YBCommitTransactionIntermediate();
-
-		AcceptInvalidationMessages();
-
-		/*
-		 * The setup of each batch is allocated in the context current at the
-		 * top of CopyFrom.  Give each batch after the first its own context,
-		 * and delete the previous one, so that memory does not grow with the
-		 * number of batches.
-		 */
-		if (cstate->yb_batch_cxt == NULL)
-			cstate->yb_caller_cxt = CurrentMemoryContext;
-		MemoryContextSwitchTo(cstate->yb_caller_cxt);
-		if (cstate->yb_batch_cxt != NULL)
-			MemoryContextDelete(cstate->yb_batch_cxt);
-		cstate->yb_batch_cxt = AllocSetContextCreate(cstate->yb_caller_cxt,
-													 "YB COPY batch",
-													 ALLOCSET_DEFAULT_SIZES);
-		MemoryContextSwitchTo(cstate->yb_batch_cxt);
-
-		goto yb_process_more_batches;
-	}
-
-	if (cstate->yb_batch_cxt != NULL)
-		MemoryContextSwitchTo(cstate->yb_caller_cxt);
 
 	return processed;
 }
@@ -2394,4 +2380,101 @@ ClosePipeFromProgram(CopyFromState cstate)
 						cstate->filename),
 				 errdetail_internal("%s", wait_result_to_str(pclose_rc))));
 	}
+}
+
+/*
+ * YB: Commit the YB transaction of a batch of a batched COPY, keeping the
+ * locks it holds.
+ *
+ * DocDB releases a transaction's object locks when it commits, but the local
+ * lock table still shows them as held, so taking them again would not reach
+ * the tserver.  Carry them across the commit with session locks, so that a
+ * DDL that conflicts with them waits for the whole COPY.
+ */
+static void
+YbCommitCopyBatch(void)
+{
+	if (YBGetObjectLockMode() != YB_OBJECT_LOCK_ENABLED)
+	{
+		YBCommitTransactionIntermediate();
+		return;
+	}
+
+	/*
+	 * A session lock outlives the transaction, and a subtransaction abort
+	 * does not release it: an error caught by a subtransaction would leave
+	 * the session locks taken here held.
+	 *
+	 * Interrupts are held so that a cancel cannot land between the tserver
+	 * granting a session lock and the local lock table recording it, which
+	 * would leave a session lock that no release names.
+	 */
+	HOLD_INTERRUPTS();
+	PG_TRY();
+	{
+		YbHoldTxnObjectLocksForSession();
+		YBCommitTransactionIntermediate();
+		YbReacquireTxnObjectLocks();
+	}
+	PG_CATCH();
+	{
+		/* Do not let a failed release replace the original error. */
+		YbReleaseAllSessionObjectLocks(WARNING);
+		RESUME_INTERRUPTS();
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	RESUME_INTERRUPTS();
+}
+
+/*
+ * YB: If the index list of the relation changed since its indexes were
+ * opened, open them again and return true.  The upsert decision cached in
+ * resultRelInfo is reset, since a new index can make upsert unsafe.
+ *
+ * The new indexes are opened before the old ones are closed, so that the lock
+ * count of an index that stays never drops to zero.
+ */
+static bool
+YbReopenIndicesIfChanged(ResultRelInfo *resultRelInfo, EState *estate)
+{
+	Relation	rel = resultRelInfo->ri_RelationDesc;
+	List	   *index_oids;
+	bool		changed;
+	int			num_old;
+	RelationPtr old_descs;
+	IndexInfo **old_infos;
+	MemoryContext oldcontext;
+
+	index_oids = RelationGetForm(rel)->relhasindex ?
+		RelationGetIndexList(rel) : NIL;
+	changed = list_length(index_oids) != resultRelInfo->ri_NumIndices;
+	for (int i = 0; !changed && i < resultRelInfo->ri_NumIndices; i++)
+	{
+		Oid			oid = RelationGetRelid(resultRelInfo->ri_IndexRelationDescs[i]);
+
+		changed = !list_member_oid(index_oids, oid);
+	}
+	list_free(index_oids);
+
+	if (!changed)
+		return false;
+
+	num_old = resultRelInfo->ri_NumIndices;
+	old_descs = resultRelInfo->ri_IndexRelationDescs;
+	old_infos = resultRelInfo->ri_IndexRelationInfo;
+
+	oldcontext = MemoryContextSwitchTo(estate->es_query_cxt);
+	resultRelInfo->ri_NumIndices = 0;
+	ExecOpenIndices(resultRelInfo, false);
+	MemoryContextSwitchTo(oldcontext);
+
+	for (int i = 0; i < num_old; i++)
+	{
+		index_insert_cleanup(old_descs[i], old_infos[i]);
+		index_close(old_descs[i], RowExclusiveLock);
+	}
+
+	resultRelInfo->ri_ybUpsertModeChecked = false;
+	return true;
 }

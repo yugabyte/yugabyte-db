@@ -5508,7 +5508,12 @@ YbTxnObjectLockTags(void)
 			continue;
 		for (int i = 0; i < locallock->numLockOwners; i++)
 		{
-			if (locallock->lockOwners[i].owner != NULL)
+			/*
+			 * An owner whose lock was skipped (catalog locks taken during
+			 * cache prefetch) holds nothing in DocDB.
+			 */
+			if (locallock->lockOwners[i].owner != NULL &&
+				!locallock->lockOwners[i].yb_object_lock_skipped)
 			{
 				LOCALLOCKTAG *tag = palloc(sizeof(LOCALLOCKTAG));
 
