@@ -12,9 +12,12 @@
 
 #include "yb/util/tcmalloc_util.h"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
+#include <thread>
 
 #include <boost/preprocessor/cat.hpp>
 #include <boost/preprocessor/stringize.hpp>
@@ -229,28 +232,85 @@ namespace {
 // runs during such a release uses its lookbacks.
 std::mutex skip_subrelease_mutex;
 
+// Sets the skip-subrelease intervals while it exists, and restores the process-wide ones after.
+class ScopedSkipSubreleaseIntervals {
+ public:
+  ScopedSkipSubreleaseIntervals(int64_t short_interval_ms, int64_t long_interval_ms)
+      : lock_(skip_subrelease_mutex),
+        short_interval_(tcmalloc::MallocExtension::GetSkipSubreleaseShortInterval()),
+        long_interval_(tcmalloc::MallocExtension::GetSkipSubreleaseLongInterval()) {
+    tcmalloc::MallocExtension::SetSkipSubreleaseShortInterval(
+        absl::Milliseconds(short_interval_ms));
+    tcmalloc::MallocExtension::SetSkipSubreleaseLongInterval(
+        absl::Milliseconds(long_interval_ms));
+  }
+
+  ~ScopedSkipSubreleaseIntervals() {
+    tcmalloc::MallocExtension::SetSkipSubreleaseShortInterval(short_interval_);
+    tcmalloc::MallocExtension::SetSkipSubreleaseLongInterval(long_interval_);
+  }
+
+ private:
+  std::lock_guard<std::mutex> lock_;
+  const absl::Duration short_interval_;
+  const absl::Duration long_interval_;
+};
+
 }  // namespace
 #endif  // YB_GOOGLE_TCMALLOC
 
 void TCMallocReleaseMemoryToSystemWithLookbacks(
     int64_t bytes, int64_t short_interval_ms, int64_t long_interval_ms) {
 #if YB_GOOGLE_TCMALLOC
-  std::lock_guard lock(skip_subrelease_mutex);
-  const auto short_interval = tcmalloc::MallocExtension::GetSkipSubreleaseShortInterval();
-  const auto long_interval = tcmalloc::MallocExtension::GetSkipSubreleaseLongInterval();
-  tcmalloc::MallocExtension::SetSkipSubreleaseShortInterval(
-      absl::Milliseconds(short_interval_ms));
-  tcmalloc::MallocExtension::SetSkipSubreleaseLongInterval(absl::Milliseconds(long_interval_ms));
-  TCMallocReleaseMemoryToSystem(bytes);
-  tcmalloc::MallocExtension::SetSkipSubreleaseShortInterval(short_interval);
-  tcmalloc::MallocExtension::SetSkipSubreleaseLongInterval(long_interval);
-#else
-  TCMallocReleaseMemoryToSystem(bytes);
+  ScopedSkipSubreleaseIntervals intervals(short_interval_ms, long_interval_ms);
 #endif
+  TCMallocReleaseMemoryToSystem(bytes);
 }
 
 void TCMallocReleaseMemoryToSystemIgnoringRecentDemand(int64_t bytes) {
   TCMallocReleaseMemoryToSystemWithLookbacks(bytes, 0, 0);
+}
+
+int64_t TCMallocReleaseMemoryToSystemInChunksIgnoringRecentDemand(
+    int64_t max_bytes, int64_t chunk_bytes, int64_t pause_us, const std::function<bool()>& done) {
+  if (max_bytes <= 0) {
+    return 0;
+  }
+  if (chunk_bytes <= 0) {
+    chunk_bytes = max_bytes;
+  }
+#if YB_GOOGLE_TCMALLOC
+  ScopedSkipSubreleaseIntervals intervals(0, 0);
+#endif
+  int64_t released = 0;
+  int64_t requested = 0;
+  int empty_chunks = 0;
+  while (requested < max_bytes) {
+    const int64_t chunk = std::min(chunk_bytes, max_bytes - requested);
+    const int64_t unmapped_before = GetTCMallocPageHeapUnmappedBytes();
+    // Each call takes the page heap lock and holds it until the chunk is released.
+    TCMallocReleaseMemoryToSystem(chunk);
+    requested += chunk;
+    const int64_t chunk_released = GetTCMallocPageHeapUnmappedBytes() - unmapped_before;
+    released += std::max<int64_t>(chunk_released, 0);
+    // TCMalloc counts what an earlier call released beyond its request against the next one, so
+    // a single chunk can release nothing while free memory is left. Two in a row mean there is
+    // nothing left to release.
+    empty_chunks = chunk_released > 0 ? 0 : empty_chunks + 1;
+    if (requested >= max_bytes || empty_chunks >= 2 || done()) {
+      break;
+    }
+    // Let the threads that waited for the page heap lock during the chunk take it before the next
+    // chunk does. The lock is not fair, and a waiter that went to sleep needs time to wake up:
+    // with a yield alone, this thread takes the lock back first, and a 10 GB release kept other
+    // threads waiting for ~1 s, as one call does. A 200 us pause let them in after every chunk.
+    if (pause_us > 0) {
+      std::this_thread::sleep_for(std::chrono::microseconds(pause_us));
+    } else {
+      std::this_thread::yield();
+    }
+  }
+  return released;
 }
 
 void TCMallocDrainCpuCaches() {

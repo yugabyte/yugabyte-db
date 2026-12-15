@@ -16,6 +16,7 @@
 // and Google tcmalloc implementations, as well as the case when tcmalloc is not used.
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 
 #include "yb/util/status_fwd.h"
@@ -55,6 +56,14 @@ void TCMallocReleaseMemoryToSystemIgnoringRecentDemand(int64_t bytes);
 // of its process-wide lookbacks. Zero disables the corresponding lookback.
 void TCMallocReleaseMemoryToSystemWithLookbacks(
     int64_t bytes, int64_t short_interval_ms, int64_t long_interval_ms);
+
+// Like TCMallocReleaseMemoryToSystemIgnoringRecentDemand(max_bytes), but in calls of chunk_bytes
+// (one call if chunk_bytes <= 0). Each call holds the page heap lock only while it releases its
+// chunk; between calls this thread sleeps for pause_us (yields if 0), so that threads waiting for
+// the lock can take it. Stops after max_bytes, once done() returns true after a chunk, or when
+// there is nothing left to release. Returns the bytes released.
+int64_t TCMallocReleaseMemoryToSystemInChunksIgnoringRecentDemand(
+    int64_t max_bytes, int64_t chunk_bytes, int64_t pause_us, const std::function<bool()>& done);
 
 // Returns the objects cached in every per-CPU cache to the central free lists. Does nothing unless
 // Google TCMalloc runs with per-CPU caches.

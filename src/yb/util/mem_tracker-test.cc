@@ -32,8 +32,10 @@
 
 #include "yb/util/mem_tracker.h"
 
+#include <atomic>
 #include <chrono>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -66,6 +68,8 @@ DECLARE_int64(mem_tracker_tcmalloc_gc_release_bytes);
 DECLARE_int64(mem_tracker_update_consumption_interval_us);
 DECLARE_int64(tcmalloc_background_release_rate_bytes_per_sec);
 DECLARE_int64(TEST_tcmalloc_gc_soft_limit_bytes);
+DECLARE_int64(tcmalloc_soft_limit_release_chunk_bytes);
+DECLARE_int64(tcmalloc_soft_limit_release_pause_us);
 DECLARE_int32(tcmalloc_skip_subrelease_long_interval_secs);
 DECLARE_int32(tcmalloc_skip_subrelease_short_interval_secs);
 
@@ -603,6 +607,133 @@ TEST(MemTrackerTest, TcMallocBackgroundReleaseAboveSoftLimitReleasesOnlyExcess) 
   auto overhead_released = GetTCMallocPageHeapFreeBytes();
   LOG(INFO) << "Overhead after release: " << overhead_released;
   ASSERT_GT(overhead_released, overhead_after - 12_MB);
+}
+
+TEST(MemTrackerTest, TcMallocBackgroundReleaseAboveSoftLimitInChunks) {
+  constexpr int64_t kReleaseRate = 16_MB;
+  constexpr int64_t kBytesAboveLimit = 8_MB;
+  ASSERT_OK(SET_FLAG(tcmalloc_background_release_rate_bytes_per_sec, kReleaseRate));
+  ASSERT_OK(SET_FLAG(tcmalloc_soft_limit_release_chunk_bytes, static_cast<int64_t>(1_MB)));
+  ASSERT_OK(StartTCMallocBackgroundThread());
+  auto se = ScopeExit([] {
+    CHECK_OK(SET_FLAG(tcmalloc_background_release_rate_bytes_per_sec, int64_t{0}));
+    CHECK_OK(SET_FLAG(tcmalloc_soft_limit_release_chunk_bytes, static_cast<int64_t>(16_MB)));
+    CHECK_OK(SET_FLAG(TEST_tcmalloc_gc_soft_limit_bytes, int64_t{-1}));
+  });
+  tcmalloc::MallocExtension::SetBackgroundReleaseRate(
+      tcmalloc::MallocExtension::BytesPerSecond{0});
+
+  auto root = MemTracker::GetRootTracker();
+  MemTracker::TEST_SetReleasedMemorySinceGC(0);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_mem_tracker_tcmalloc_gc_release_bytes) = 1_MB;
+  std::vector<std::unique_ptr<char[]>> allocs;
+  for (int i = 0; i != 16; ++i) {
+    allocs.emplace_back(new char[4_MB]);
+    VLOG(8) << static_cast<void*>(allocs.back().get());
+  }
+  auto overhead_before = GetTCMallocPageHeapFreeBytes();
+  allocs.clear();
+  auto overhead_after = GetTCMallocPageHeapFreeBytes();
+  LOG(INFO) << "Overhead before free: " << overhead_before << ", after free: " << overhead_after;
+  ASSERT_GT(overhead_after, overhead_before + 16_MB);
+
+  const int64_t soft_limit = GetTCMallocCurrentHeapSizeBytes() - kBytesAboveLimit;
+  ASSERT_OK(SET_FLAG(TEST_tcmalloc_gc_soft_limit_bytes, soft_limit));
+  ASSERT_OK(WaitFor(
+      [root, soft_limit] {
+        root->Release(1_MB + 1);
+        return GetTCMallocCurrentHeapSizeBytes() <= soft_limit;
+      },
+      10s, "Chunked release puts the heap back under the soft limit"));
+  // The chunks stop once the heap is under the limit.
+  auto overhead_released = GetTCMallocPageHeapFreeBytes();
+  LOG(INFO) << "Overhead after release: " << overhead_released;
+  ASSERT_GT(overhead_released, overhead_after - 16_MB);
+}
+
+TEST(MemTrackerTest, TcMallocSoftLimitReleaseSkipsWhileAnotherRuns) {
+  constexpr int64_t kReleaseRate = 16_MB;
+  constexpr int64_t kBytesAboveLimit = 8_MB;
+  ASSERT_OK(SET_FLAG(tcmalloc_background_release_rate_bytes_per_sec, kReleaseRate));
+  ASSERT_OK(SET_FLAG(tcmalloc_soft_limit_release_chunk_bytes, static_cast<int64_t>(1_MB)));
+  // Long pauses, so that the first release is still running when the second call comes.
+  ASSERT_OK(SET_FLAG(tcmalloc_soft_limit_release_pause_us, int64_t{50'000}));
+  ASSERT_OK(StartTCMallocBackgroundThread());
+  auto se = ScopeExit([] {
+    CHECK_OK(SET_FLAG(tcmalloc_background_release_rate_bytes_per_sec, int64_t{0}));
+    CHECK_OK(SET_FLAG(tcmalloc_soft_limit_release_chunk_bytes, static_cast<int64_t>(16_MB)));
+    CHECK_OK(SET_FLAG(tcmalloc_soft_limit_release_pause_us, int64_t{200}));
+    CHECK_OK(SET_FLAG(TEST_tcmalloc_gc_soft_limit_bytes, int64_t{-1}));
+  });
+  tcmalloc::MallocExtension::SetBackgroundReleaseRate(
+      tcmalloc::MallocExtension::BytesPerSecond{0});
+
+  std::vector<std::unique_ptr<char[]>> allocs;
+  for (int i = 0; i != 16; ++i) {
+    allocs.emplace_back(new char[4_MB]);
+    VLOG(8) << static_cast<void*>(allocs.back().get());
+  }
+  allocs.clear();
+  ASSERT_OK(SET_FLAG(
+      TEST_tcmalloc_gc_soft_limit_bytes, GetTCMallocCurrentHeapSizeBytes() - kBytesAboveLimit));
+
+  std::atomic<bool> first_result{false};
+  std::thread first([&first_result] { first_result = MemTracker::GcTcmallocIfNeeded(); });
+  std::this_thread::sleep_for(20ms);
+  const auto second_start = std::chrono::steady_clock::now();
+  const bool second_result = MemTracker::GcTcmallocIfNeeded();
+  const auto second_time = std::chrono::steady_clock::now() - second_start;
+  first.join();
+  LOG(INFO) << "Second call took " << ToString(second_time);
+  ASSERT_TRUE(first_result);
+  ASSERT_FALSE(second_result);
+  ASSERT_LT(second_time, 20ms);
+}
+
+TEST(MemTrackerTest, TcMallocReleaseInChunks) {
+  auto free_memory = [] {
+    std::vector<std::unique_ptr<char[]>> allocs;
+    for (int i = 0; i != 16; ++i) {
+      allocs.emplace_back(new char[4_MB]);
+      VLOG(8) << static_cast<void*>(allocs.back().get());
+    }
+  };
+
+  // Stops when done() says so, after the chunk that made it true.
+  free_memory();
+  int done_calls = 0;
+  auto released = TCMallocReleaseMemoryToSystemInChunksIgnoringRecentDemand(
+      64_MB, 4_MB, 0, [&done_calls] { return ++done_calls == 3; });
+  LOG(INFO) << "Released " << released << " in " << done_calls << " chunks";
+  ASSERT_EQ(done_calls, 3);
+  ASSERT_GT(released, 0);
+  ASSERT_LE(released, 12_MB + 2_MB);
+
+  // Stops at max_bytes.
+  free_memory();
+  done_calls = 0;
+  released = TCMallocReleaseMemoryToSystemInChunksIgnoringRecentDemand(
+      8_MB, 2_MB, 0, [&done_calls] { ++done_calls; return false; });
+  LOG(INFO) << "Released " << released << " in " << done_calls + 1 << " chunks";
+  ASSERT_EQ(done_calls, 3);
+  ASSERT_LE(released, 8_MB + 2_MB);
+
+  // Stops when there is nothing left to release, well before max_bytes.
+  free_memory();
+  TCMallocReleaseMemoryToSystem(std::numeric_limits<int64_t>::max());
+  done_calls = 0;
+  released = TCMallocReleaseMemoryToSystemInChunksIgnoringRecentDemand(
+      int64_t{1} << 40, 16_MB, 0, [&done_calls] { ++done_calls; return false; });
+  LOG(INFO) << "Released " << released << " in " << done_calls + 1 << " chunks";
+  ASSERT_LE(done_calls, 10);
+
+  // A chunk size of 0 releases everything in one call.
+  free_memory();
+  done_calls = 0;
+  released = TCMallocReleaseMemoryToSystemInChunksIgnoringRecentDemand(
+      64_MB, 0, 0, [&done_calls] { ++done_calls; return false; });
+  ASSERT_EQ(done_calls, 0);
+  ASSERT_GT(released, 0);
 }
 #endif
 
