@@ -3,6 +3,7 @@ package com.yugabyte.yw.cloud.aws;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -13,6 +14,7 @@ import com.google.common.collect.ImmutableMap;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.models.AvailabilityZone;
@@ -149,12 +151,14 @@ public class AWSInitializerTest extends FakeDBApplication {
   }
 
   @Test
-  public void testAWSInitializerDiskLimitsFailureDoesNotFail() {
+  public void testAWSInitializerFailsWhenDiskLimitsFail() {
     when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), any(), any()))
         .thenThrow(new RuntimeException("UnauthorizedOperation"));
     awsInitializer = app.injector().instanceOf(AWSInitializer.class);
-    awsInitializer.initialize(customer.getUuid(), defaultProvider.getUuid());
 
+    assertThrows(
+        PlatformServiceException.class,
+        () -> awsInitializer.initialize(customer.getUuid(), defaultProvider.getUuid()));
     InstanceType c6a4x = InstanceType.get(defaultProvider.getUuid(), "c6a.4xlarge");
     assertNull(c6a4x.getInstanceTypeDetails().baselineDiskLimits);
   }

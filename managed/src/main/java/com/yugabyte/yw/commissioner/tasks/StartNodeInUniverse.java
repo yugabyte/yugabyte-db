@@ -27,6 +27,7 @@ import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.MasterState;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import com.yugabyte.yw.models.helpers.NodeStatus;
+import java.util.Collections;
 import java.util.Set;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
@@ -81,6 +82,12 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
     }
     if (isFirstTry()) {
       verifyClustersConsistency(Set.of(taskParams().nodeName));
+      // instanceExists() is true for a stopped cloud VM, so check the node is reachable before
+      // the universe is frozen.
+      if (confGetter.getConfForScope(universe, UniverseConfKeys.enableComprehensivePrechecks)) {
+        createCheckNodeCommandExecutionTasks(Collections.singletonList(currentNode))
+            .setSubTaskGroupType(SubTaskGroupType.PreflightChecks);
+      }
     }
   }
 

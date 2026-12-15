@@ -3567,12 +3567,26 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       return client.listMasterRaftPeers().getPeersList().stream()
           .map(
               peerInfo -> {
-                String ipAddress = peerInfo.getLastKnownPrivateIps().get(0).getHost();
-                NodeDetails node = universe.getNodeByAnyIP(ipAddress);
-                if (node == null || !node.isMaster) {
+                // The Raft private address can differ from YBA's private_ip for the same pod,
+                // e.g. on K8s with Istio the master binds 0.0.0.0 and registers its headless
+                // Service name, while YBA stores the per-pod Service name, which is the
+                // broadcast address. hasHost matches either.
+                NodeDetails node =
+                    universe.getNodes().stream()
+                        .filter(n -> n.isMaster && n.cloudInfo != null)
+                        .filter(
+                            n ->
+                                peerInfo.hasHost(n.cloudInfo.private_ip)
+                                    || peerInfo.hasHost(n.cloudInfo.secondary_private_ip))
+                        .findFirst()
+                        .orElse(null);
+                if (node == null) {
                   String errMsg =
                       String.format(
-                          "Master %s on DB is not in YBA masters %s", ipAddress, masterAddresses);
+                          "Master %s (broadcast %s) on DB is not in YBA masters %s",
+                          peerInfo.getLastKnownPrivateIps(),
+                          peerInfo.getLastKnownBroadcastIps(),
+                          masterAddresses);
                   log.error(errMsg);
                   throw new IllegalStateException(errMsg);
                 }
@@ -4951,11 +4965,35 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       long snapshotIntervalSeconds,
       @Nullable XClusterConfig xClusterConfig,
       boolean createdForDr) {
+    return createCreatePitrConfigTask(
+        universe,
+        keyspaceName,
+        tableType,
+        retentionPeriodSeconds,
+        snapshotIntervalSeconds,
+        xClusterConfig,
+        createdForDr,
+        null /* name */);
+  }
+
+  /**
+   * @param name The name of the PITR config; when it replaces a PITR config that had a name, it
+   *     must be that name, because that is how the owner of that PITR config refers to it
+   */
+  protected SubTaskGroup createCreatePitrConfigTask(
+      Universe universe,
+      String keyspaceName,
+      TableType tableType,
+      long retentionPeriodSeconds,
+      long snapshotIntervalSeconds,
+      @Nullable XClusterConfig xClusterConfig,
+      boolean createdForDr,
+      @Nullable String name) {
     SubTaskGroup subTaskGroup = createSubTaskGroup("CreatePitrConfig");
     CreatePitrConfigParams createPitrConfigParams = new CreatePitrConfigParams();
     createPitrConfigParams.setUniverseUUID(universe.getUniverseUUID());
     createPitrConfigParams.customerUUID = Customer.get(universe.getCustomerId()).getUuid();
-    createPitrConfigParams.name = null;
+    createPitrConfigParams.name = name;
     createPitrConfigParams.keyspaceName = keyspaceName;
     createPitrConfigParams.tableType = tableType;
     createPitrConfigParams.retentionPeriodInSeconds = retentionPeriodSeconds;
@@ -4986,11 +5024,26 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
   protected SubTaskGroup createDeletePitrConfigTask(
       UUID pitrConfigUuid, UUID universeUUID, boolean ignoreErrors) {
+    return createDeletePitrConfigTask(
+        pitrConfigUuid, universeUUID, ignoreErrors, null /* recreatingXClusterConfig */);
+  }
+
+  /**
+   * @param recreatingXClusterConfig The xCluster config that deletes the PITR config in order to
+   *     recreate it; the subtask records on it that the PITR config was not created for DR, if that
+   *     is the case, for the PITR config that replaces it to keep that ownership
+   */
+  protected SubTaskGroup createDeletePitrConfigTask(
+      UUID pitrConfigUuid,
+      UUID universeUUID,
+      boolean ignoreErrors,
+      @Nullable XClusterConfig recreatingXClusterConfig) {
     SubTaskGroup subTaskGroup = createSubTaskGroup("DeletePitrConfig");
     DeletePitrConfig.Params deletePitrConfigParams = new DeletePitrConfig.Params();
     deletePitrConfigParams.setUniverseUUID(universeUUID);
     deletePitrConfigParams.pitrConfigUuid = pitrConfigUuid;
     deletePitrConfigParams.ignoreErrors = ignoreErrors;
+    deletePitrConfigParams.recreatingXClusterConfig = recreatingXClusterConfig;
 
     DeletePitrConfig task = createTask(DeletePitrConfig.class);
     task.initialize(deletePitrConfigParams);
@@ -7105,13 +7158,18 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     return subTaskGroup;
   }
 
+  /**
+   * @param droppedDatabases The names of the databases that stop being part of the xCluster config
+   *     because all of their tables in it are deleted from it
+   */
   protected SubTaskGroup createDeleteXClusterTableConfigEntryTask(
-      XClusterConfig xClusterConfig, Set<String> tableIds) {
+      XClusterConfig xClusterConfig, Set<String> tableIds, @Nullable Set<String> droppedDatabases) {
     SubTaskGroup subTaskGroup = createSubTaskGroup("DeleteXClusterTableConfigEntry");
     DeleteXClusterTableConfigEntry.Params params = new DeleteXClusterTableConfigEntry.Params();
     params.setUniverseUUID(xClusterConfig.getTargetUniverseUUID());
     params.xClusterConfig = xClusterConfig;
     params.tableIds = tableIds;
+    params.droppedDatabases = droppedDatabases;
 
     DeleteXClusterTableConfigEntry task = createTask(DeleteXClusterTableConfigEntry.class);
     task.initialize(params);
@@ -7296,7 +7354,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
     if (!keepEntry) {
       // Delete the xCluster table configs from DB.
-      createDeleteXClusterTableConfigEntryTask(xClusterConfig, tableIds);
+      createDeleteXClusterTableConfigEntryTask(xClusterConfig, tableIds, droppedDatabases);
     } else {
       // Reset the backup/restore objects for the config to ensure bootstrapping happens
       // properly. These fields are set in the parent task and thus cannot be reset in the subtasks.
@@ -8545,6 +8603,37 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       }
     }
     return activeNodes;
+  }
+
+  /**
+   * Throws if a master or tserver node of the universe has no cloud instance. Pausing stops
+   * processes on those nodes, which fails for a node whose instance is gone, and by then the
+   * universe is frozen, which blocks the Replace Node or Remove Node that would fix it. Other
+   * nodes, such as a removed and released one, are not stopped and may have no instance. Only
+   * existence is checked: a stopped VM must still pause.
+   */
+  protected void checkNodeInstancesExistForPause(Universe universe) {
+    if (universe.getUniverseDetails().isImportedUniverse()) {
+      return;
+    }
+    Set<String> existingNodeNames =
+        getActiveUniverseNodes(universe).stream().map(n -> n.nodeName).collect(Collectors.toSet());
+    List<String> missingNodeNames =
+        universe.getNodes().stream()
+            .filter(n -> n.isMaster || n.isTserver)
+            .map(n -> n.nodeName)
+            .filter(name -> !existingNodeNames.contains(name))
+            .sorted()
+            .collect(Collectors.toList());
+    if (!missingNodeNames.isEmpty()) {
+      String msg =
+          String.format(
+              "Unable to pause universe \"%s\": no cloud instance found for nodes %s. Replace or"
+                  + " remove these nodes first.",
+              universe.getName(), missingNodeNames);
+      log.error(msg);
+      throw new RuntimeException(msg);
+    }
   }
 
   public void createPauseUniverseTasks(Universe universe, UUID customerUUID) {
