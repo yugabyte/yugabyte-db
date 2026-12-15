@@ -404,7 +404,8 @@ static inline od_frontend_status_t od_relay_pipeline(od_relay_t *relay)
 			 * YB: on_packet just processed a Sync and asked us to
 			 * park. Mark the relay as paused so subsequent calls
 			 * short-circuit, and bubble OD_WAIT_SYNC up to
-			 * od_relay_step so it can stop the src read on epoll.
+			 * od_relay_step. The src read stays armed until the
+			 * readahead is full (see yb_od_relay_stop_read_if_stuck()).
 			 * Bytes after the Sync stay in src->readahead and will
 			 * be processed once yb_resume_client_relay() resumes us.
 			 */
