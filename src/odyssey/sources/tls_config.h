@@ -58,5 +58,6 @@ typedef struct od_tls_opts od_tls_opts_t;
 
 od_tls_opts_t *od_tls_opts_alloc(void);
 od_retcode_t od_tls_opts_free(od_tls_opts_t *);
+od_retcode_t od_tls_opts_copy(od_tls_opts_t *dst, od_tls_opts_t *src);
 
 #endif /* ODYSSEY_TLS_CONFIG_H */

@@ -15,6 +15,7 @@ package org.yb.ysqlconnmgr;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.yb.AssertionWrappers.assertEquals;
+import static org.yb.AssertionWrappers.assertFalse;
 import static org.yb.AssertionWrappers.assertTrue;
 import static org.yb.AssertionWrappers.fail;
 
@@ -33,8 +34,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.Callable;
+import java.util.regex.Pattern;
 
 import javax.net.ssl.SSLContext;
+
+import com.google.common.net.HostAndPort;
 
 import org.hamcrest.CoreMatchers;
 import org.junit.Test;
@@ -42,8 +46,11 @@ import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 import org.yb.YBParameterizedTestRunner;
 import org.yb.client.TestUtils;
+import org.yb.minicluster.LogErrorListener;
 import org.yb.minicluster.MiniYBClusterBuilder;
+import org.yb.minicluster.MiniYBDaemon;
 import org.yb.pgsql.ConnectionEndpoint;
+import org.yb.util.ProcessUtil;
 import org.yb.util.RequiresLinux;
 import org.yb.ysqlconnmgr.TlsProbeFactory.RecordingKeyManager;
 
@@ -113,6 +120,95 @@ public class TestConnMgrSslSettings extends BaseYsqlConnMgr {
     tserverFlags.put("ysql_pg_conf_csv", pgConfCsv);
     LOG.info("Restarting cluster with ysql_pg_conf_csv: {}", pgConfCsv);
     restartClusterWithAdditionalFlags(new HashMap<>(), tserverFlags);
+  }
+
+  /** Sets ysql_pg_conf_csv at runtime on every tserver, without restarting anything. */
+  private void setPgConfCsvOnAllTServers(String pgConfCsv) throws Exception {
+    LOG.info("Setting ysql_pg_conf_csv at runtime: {}", pgConfCsv);
+    for (HostAndPort tserver : miniCluster.getTabletServers().keySet()) {
+      setServerFlag(tserver, "ysql_pg_conf_csv", pgConfCsv);
+    }
+  }
+
+  /*
+   * Like setPgConfCsvOnAllTServers(), but skips yb-ts-cli's validation of the value through
+   * PostgreSQL, so a bad value reaches ysql_pg.conf as a hand edit of the file would.
+   */
+  private void setUnvalidatedPgConfCsvOnAllTServers(String pgConfCsv) throws Exception {
+    LOG.info("Setting ysql_pg_conf_csv at runtime without validation: {}", pgConfCsv);
+    for (HostAndPort tserver : miniCluster.getTabletServers().keySet()) {
+      ProcessUtil.runProcess(Arrays.asList(
+          TestUtils.findBinary("yb-ts-cli"), "--server_address", tserver.toString(),
+          "--flag_validate=false", "set_flag", "ysql_pg_conf_csv", pgConfCsv),
+          60 /* timeoutSeconds */);
+    }
+  }
+
+  /**
+   * Starts collecting the output lines of tserver 0, the one connectOffering() goes through, that
+   * match the regex for the endpoint under test. Call it after any restart, since a restart
+   * replaces the daemons.
+   */
+  private TServerLogWatcher watchTServerLog(String postgresRegex, String connMgrRegex)
+      throws IOException {
+    String regex =
+        connectionEndpoint == ConnectionEndpoint.YSQL_CONN_MGR ? connMgrRegex : postgresRegex;
+    String host = miniCluster.getPostgresContactPoints().get(0).getHostName();
+    for (MiniYBDaemon daemon : miniCluster.getTabletServers().values()) {
+      if (host.equals(daemon.getLocalhostIP())) {
+        TServerLogWatcher watcher = new TServerLogWatcher(regex);
+        daemon.getLogPrinter().addErrorListener(watcher);
+        return watcher;
+      }
+    }
+    throw new IOException("No tserver daemon found for host " + host);
+  }
+
+  /*
+   * Buffers the tserver output lines (its own glog, its postmaster's and its conn mgr's) that match
+   * one regex, so a test can wait for the line a reload logs instead of sleeping.
+   */
+  private static class TServerLogWatcher implements LogErrorListener {
+    private final Pattern pattern;
+    private final List<String> matched = new ArrayList<>();
+
+    TServerLogWatcher(String regex) {
+      pattern = Pattern.compile(regex);
+    }
+
+    @Override
+    public synchronized void handleLine(String line) {
+      if (pattern.matcher(line).find()) {
+        matched.add(line);
+        notifyAll();
+      }
+    }
+
+    @Override
+    public void reportErrorsAtEnd() {}
+
+    /** Waits for a matching line, failing the test if none arrives within timeoutMs. */
+    synchronized void await(long timeoutMs) throws InterruptedException {
+      long deadline = System.currentTimeMillis() + timeoutMs;
+      while (matched.isEmpty()) {
+        long waitMs = deadline - System.currentTimeMillis();
+        if (waitMs <= 0) {
+          fail("No tserver log line matched '" + pattern + "' within " + timeoutMs + " ms");
+        }
+        wait(waitMs);
+      }
+      LOG.info("Matched tserver log line: {}", matched.get(0));
+    }
+  }
+
+  /** Whether a fresh TLS handshake offering only the given protocols succeeds. */
+  private boolean canConnectOffering(String... protocols) throws Exception {
+    try (Connection ignored = connectOffering(protocols)) {
+      return true;
+    } catch (Exception e) {
+      LOG.info("Handshake offering {} failed: {}", Arrays.toString(protocols), e.getMessage());
+      return false;
+    }
   }
 
   /** Asserts that a TLS handshake offering only the given protocol is refused. */
@@ -519,5 +615,122 @@ public class TestConnMgrSslSettings extends BaseYsqlConnMgr {
 
     assertClientCertRejected(REVOKED_CLIENT_CERT);
     assertClientCertAccepted(VALID_CLIENT_CERT);
+  }
+
+  /*
+   * ysql_pg_conf_csv is a runtime flag. Changing it rewrites ysql_pg.conf and SIGHUPs postgres,
+   * and conn mgr's supervisor then rebuilds ysql_conn_mgr.conf and SIGHUPs odyssey, which
+   * recreates its TLS context. Only new connections see the change; existing ones keep their
+   * session.
+   */
+  @Test
+  public void testSslMinProtocolVersionReloadedAtRuntime() throws Exception {
+    restartWithSslGucs("ssl_min_protocol_version='" + TLS_1_2 + "'");
+    assertTrue("Baseline must accept " + TLS_1_2, canConnectOffering(TLS_1_2));
+
+    setPgConfCsvOnAllTServers("ssl_min_protocol_version='" + TLS_1_3 + "'");
+    TestUtils.waitFor(() -> !canConnectOffering(TLS_1_2), 30000);
+    assertTrue(TLS_1_3 + " must still be accepted", canConnectOffering(TLS_1_3));
+
+    // Lower the floor again, so the reload is shown to work in both directions rather than
+    // only tightening.
+    setPgConfCsvOnAllTServers("ssl_min_protocol_version='" + TLS_1_2 + "'");
+    TestUtils.waitFor(() -> canConnectOffering(TLS_1_2), 30000);
+  }
+
+  /*
+   * A value PostgreSQL rejects on reload keeps that setting's previous value, in PostgreSQL and in
+   * conn mgr.
+   */
+  @Test
+  public void testBadValueAtRuntimeKeepsPreviousConfig() throws Exception {
+    restartWithSslGucs("ssl_min_protocol_version='" + TLS_1_3 + "'");
+    assertTrue(canConnectOffering(TLS_1_3));
+    assertFalse(canConnectOffering(TLS_1_2));
+
+    // Conn mgr keeps the previous value and still reloads.
+    TServerLogWatcher reload = watchTServerLog(
+        "contains errors; unaffected changes were applied", "reloaded tls options for");
+    setUnvalidatedPgConfCsvOnAllTServers("ssl_min_protocol_version='TLSv9.9'");
+    reload.await(30000);
+    assertTrue("Previous config must keep serving", canConnectOffering(TLS_1_3));
+    assertFalse("A rejected value must not lower the floor", canConnectOffering(TLS_1_2));
+
+    // The bad reload must not have wedged the path: a good value still lands afterwards.
+    setPgConfCsvOnAllTServers("ssl_min_protocol_version='" + TLS_1_2 + "'");
+    TestUtils.waitFor(() -> canConnectOffering(TLS_1_2), 30000);
+  }
+
+  /*
+   * A reload with one bad value still applies the others, as PostgreSQL's reload does ("contains
+   * errors; unaffected changes were applied"). Here the floor is lowered while the bad ceiling
+   * keeps its previous value, no ceiling.
+   */
+  @Test
+  public void testBadValueAtRuntimeAppliesOtherValues() throws Exception {
+    restartWithSslGucs("ssl_min_protocol_version='" + TLS_1_3 + "'");
+    assertFalse(canConnectOffering(TLS_1_2));
+
+    setUnvalidatedPgConfCsvOnAllTServers(
+        "ssl_min_protocol_version='" + TLS_1_2 + "',ssl_max_protocol_version='TLSv9.9'");
+    TestUtils.waitFor(() -> canConnectOffering(TLS_1_2), 30000);
+    assertTrue("The rejected ceiling must not cap " + TLS_1_3, canConnectOffering(TLS_1_3));
+  }
+
+  /*
+   * A reload naming an unrecognized parameter applies nothing, in PostgreSQL and in conn mgr.
+   */
+  @Test
+  public void testUnknownParameterAtRuntimeAppliesNothing() throws Exception {
+    restartWithSslGucs("ssl_min_protocol_version='" + TLS_1_3 + "'");
+    assertFalse(canConnectOffering(TLS_1_2));
+
+    // Conn mgr stops the config rebuild, so Odyssey is never asked to reload.
+    TServerLogWatcher reload = watchTServerLog(
+        "contains errors; no changes were applied", "Failed to update and reload config");
+    setUnvalidatedPgConfCsvOnAllTServers(
+        "ssl_min_protocol_version='" + TLS_1_2 + "',yb_no_such_guc=1");
+    reload.await(30000);
+    assertFalse("A file with an unknown name must not lower the floor",
+        canConnectOffering(TLS_1_2));
+    assertTrue("Previous config must keep serving", canConnectOffering(TLS_1_3));
+
+    setPgConfCsvOnAllTServers("ssl_min_protocol_version='" + TLS_1_2 + "'");
+    TestUtils.waitFor(() -> canConnectOffering(TLS_1_2), 30000);
+  }
+
+  /*
+   * Values each valid alone that be_tls_init() rejects together keep the previous TLS context, as
+   * the postmaster does on SIGHUP, rather than break every new handshake.
+   */
+  @Test
+  public void testInvalidTlsContextAtRuntimeKeepsPreviousConfig() throws Exception {
+    assertBadTlsContextAtRuntimeKeepsPreviousConfig(
+        "ssl_min_protocol_version='" + TLS_1_3 + "',ssl_max_protocol_version='" + TLS_1_2 + "'");
+  }
+
+  /* be_tls_init() fails to load a missing CRL file, so the previous TLS context is kept. */
+  @Test
+  public void testMissingSslCrlFileAtRuntimeKeepsPreviousConfig() throws Exception {
+    assertBadTlsContextAtRuntimeKeepsPreviousConfig(
+        "ssl_min_protocol_version='" + TLS_1_2 + "',ssl_crl_file='" + certsDir() +
+        "/no_such.crl'");
+  }
+
+  private void assertBadTlsContextAtRuntimeKeepsPreviousConfig(String pgConfCsv)
+      throws Exception {
+    restartWithSslGucs("ssl_min_protocol_version='" + TLS_1_2 + "'");
+    assertTrue(canConnectOffering(TLS_1_2));
+
+    TServerLogWatcher reload = watchTServerLog(
+        "SSL configuration was not reloaded", "keeping previous tls settings");
+    setPgConfCsvOnAllTServers(pgConfCsv);
+    reload.await(30000);
+    assertTrue("Previous config must keep serving " + TLS_1_2, canConnectOffering(TLS_1_2));
+    assertTrue("Previous config must keep serving " + TLS_1_3, canConnectOffering(TLS_1_3));
+
+    // The rejected reload must not have wedged the path: a good value still lands afterwards.
+    setPgConfCsvOnAllTServers("ssl_min_protocol_version='" + TLS_1_3 + "'");
+    TestUtils.waitFor(() -> !canConnectOffering(TLS_1_2), 30000);
   }
 }

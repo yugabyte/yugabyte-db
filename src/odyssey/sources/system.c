@@ -763,23 +763,44 @@ void od_system_config_reload(od_system_t *system)
 				       "(NULL)" :
 				       server->config->host,
 			       server->config->port);
-		} else if (server->config->tls_opts->tls_mode !=
-			   listen_config->tls_opts->tls_mode) {
+		} else if (od_tls_opts_copy(server->config->tls_opts,
+					    listen_config->tls_opts) !=
+			   OK_RESPONSE) {
+			od_error(&instance->logger, "reload-config", NULL, NULL,
+				 "failed to reload tls options for %s:%d",
+				 server->config->host == NULL ?
+					 "(NULL)" :
+					 server->config->host,
+				 server->config->port);
+		} else {
 			od_log(&instance->logger, "reload-config", NULL, NULL,
-			       "reloaded tls mode for %s:%d",
+			       "reloaded tls options for %s:%d",
 			       server->config->host == NULL ?
 				       "(NULL)" :
 				       server->config->host,
 			       server->config->port);
-
-			server->config->tls_opts->tls_mode =
-				listen_config->tls_opts->tls_mode;
 		}
 
 		if (server->config->tls_opts->tls_mode !=
 		    OD_CONFIG_TLS_DISABLE) {
 			machine_tls_t *tls = od_tls_frontend(server->config);
-			/* TODO: suppport changing cert files */
+
+			/*
+			 * YB: like the postmaster on SIGHUP, keep the previous
+			 * context if be_tls_init() rejects the new settings. A
+			 * rejected context is not cached, so freeing tls is safe.
+			 */
+			char yb_err[512];
+			if (tls != NULL &&
+			    yb_machine_tls_validate_server_context(
+				    tls, yb_err, sizeof(yb_err)) == -1) {
+				od_error(&instance->logger, "reload-config",
+					 NULL, NULL,
+					 "could not create SSL context: %s, keeping previous tls settings",
+					 yb_err);
+				machine_tls_free(tls);
+				tls = NULL;
+			}
 			if (tls != NULL) {
 				server->tls = tls;
 			}
