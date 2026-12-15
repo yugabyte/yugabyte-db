@@ -888,9 +888,7 @@ YbAshSetOneTimeMetadata()
 	switch (MyProcPort->raddr.addr.ss_family)
 	{
 		case AF_INET:
-#ifdef HAVE_IPV6
 		case AF_INET6:
-#endif
 			break;
 		default:
 			return;
@@ -950,11 +948,9 @@ YbAshSetClientAddr(void)
 	if (inet_pton(AF_INET, yb_ycm_internal_client_addr,
 				  metadata->client_addr) == 1)
 		metadata->addr_family = AF_INET;
-#ifdef HAVE_IPV6
 	else if (inet_pton(AF_INET6, yb_ycm_internal_client_addr,
 					   metadata->client_addr) == 1)
 		metadata->addr_family = AF_INET6;
-#endif
 
 	if (yb_ycm_internal_client_port >= 0)
 		metadata->client_port = yb_ycm_internal_client_port;
