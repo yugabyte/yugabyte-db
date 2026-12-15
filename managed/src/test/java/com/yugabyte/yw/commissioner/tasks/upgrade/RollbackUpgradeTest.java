@@ -477,9 +477,7 @@ public class RollbackUpgradeTest extends UpgradeTaskTest {
     TaskInfo taskInfo =
         submitRollbackWithKmsDown(true /* keyCached */, SoftwareUpgradeState.UpgradeFailed);
     assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
-    assertTrue(
-        taskInfo.getSubTasks().stream()
-            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+    assertNoKmsCheck(taskInfo);
   }
 
   @Test

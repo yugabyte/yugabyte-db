@@ -205,9 +205,7 @@ public class RestartUniverseTest extends UpgradeTaskTest {
   public void testRestartRetryWithCachedKeySkipsKmsCheck() {
     TaskInfo taskInfo = submitRestartRetryWithKmsDown(true /* keyCached */);
     assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
-    assertTrue(
-        taskInfo.getSubTasks().stream()
-            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+    assertNoKmsCheck(taskInfo);
   }
 
   // A YBA restart empties the cache, so the retry checks the key before it stops a process.
@@ -226,12 +224,7 @@ public class RestartUniverseTest extends UpgradeTaskTest {
     if (keyCached) {
       cacheUniverseKey(defaultUniverse.getUniverseUUID());
     }
-    UUID previousTaskUUID = UUID.randomUUID();
-    TaskInfo previousTask = new TaskInfo(TaskType.RestartUniverse, previousTaskUUID);
-    previousTask.setTaskParams(Json.newObject());
-    previousTask.setOwner("");
-    previousTask.setTaskState(TaskInfo.State.Failure);
-    previousTask.save();
+    UUID previousTaskUUID = createFailedTask(TaskType.RestartUniverse);
     defaultUniverse =
         Universe.saveDetails(
             defaultUniverse.getUniverseUUID(),

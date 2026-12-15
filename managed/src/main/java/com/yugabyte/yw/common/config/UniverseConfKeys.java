@@ -1365,6 +1365,15 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
               + " these on a rerun) skip the check when the key is in the YBA cache.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Duration> kmsUniverseKeyPrecheckTimeout =
+      new ConfKeyInfo<>(
+          "yb.checks.kms_universe_key.timeout",
+          ScopeType.UNIVERSE,
+          "KMS universe key check timeout",
+          "How long the KMS universe key check waits for KMS before it fails the task. The task"
+              + " usually holds the universe lock while it waits.",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
 
   public static final ConfKeyInfo<Boolean> enableComprehensivePrechecks =
       new ConfKeyInfo<>(

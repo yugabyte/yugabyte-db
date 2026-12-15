@@ -2,20 +2,29 @@
 
 package com.yugabyte.yw.commissioner.tasks.subtasks;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.base.Throwables;
 import com.yugabyte.yw.commissioner.AbstractTaskBase;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.kms.EncryptionAtRestManager;
+import com.yugabyte.yw.common.kms.KmsKeyCheckRunner;
+import com.yugabyte.yw.common.kms.KmsKeyCheckRunner.KmsNotAnsweringException;
 import com.yugabyte.yw.forms.UniverseTaskParams;
 import com.yugabyte.yw.models.KmsConfig;
 import com.yugabyte.yw.models.KmsHistory;
 import com.yugabyte.yw.models.KmsHistoryId;
+import com.yugabyte.yw.models.Universe;
+import java.time.Duration;
 import java.util.Base64;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeoutException;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.time.DurationFormatUtils;
 
 /**
  * Precheck that fails the task if YBA cannot get the active universe key from KMS. It skips the key
@@ -25,14 +34,18 @@ import org.apache.commons.lang3.StringUtils;
 public class CheckUniverseKeyInKms extends AbstractTaskBase {
 
   private final EncryptionAtRestManager keyManager;
+  private final KmsKeyCheckRunner kmsKeyCheckRunner;
 
   public static class Params extends UniverseTaskParams {}
 
   @Inject
   protected CheckUniverseKeyInKms(
-      BaseTaskDependencies baseTaskDependencies, EncryptionAtRestManager keyManager) {
+      BaseTaskDependencies baseTaskDependencies,
+      EncryptionAtRestManager keyManager,
+      KmsKeyCheckRunner kmsKeyCheckRunner) {
     super(baseTaskDependencies);
     this.keyManager = keyManager;
+    this.kmsKeyCheckRunner = kmsKeyCheckRunner;
   }
 
   @Override
@@ -65,15 +78,57 @@ public class CheckUniverseKeyInKms extends AbstractTaskBase {
               key.getConfigUuid(), UniverseConfKeys.kmsUniverseKeyPrecheckEnabled.getKey()));
     }
     byte[] keyRef = Base64.getDecoder().decode(key.getUuid().keyRef);
+    Duration timeout =
+        confGetter.getConfForScope(
+            Universe.getOrBadRequest(universeUUID), UniverseConfKeys.kmsUniverseKeyPrecheckTimeout);
+    // Ebean models are not thread-safe, so the call on the pool thread gets plain values.
+    String keyProvider = kmsConfig.getKeyProvider().name();
+    UUID configUUID = kmsConfig.getConfigUUID();
+    ObjectNode encryptionContext =
+        key.getEncryptionContext() == null ? null : key.getEncryptionContext().deepCopy();
     String cause = "KMS returned no key, see the YBA log";
     Exception kmsError = null;
     byte[] keyVal = null;
     try {
       keyVal =
-          keyManager
-              .getServiceInstance(kmsConfig.getKeyProvider().name())
-              .retrieveKeyFromKms(
-                  universeUUID, kmsConfig.getConfigUUID(), keyRef, key.getEncryptionContext());
+          kmsKeyCheckRunner.call(
+              configUUID,
+              () ->
+                  keyManager
+                      .getServiceInstance(keyProvider)
+                      .retrieveKeyFromKms(universeUUID, configUUID, keyRef, encryptionContext),
+              timeout);
+    } catch (TimeoutException e) {
+      throw new RuntimeException(
+          String.format(
+              "KMS config '%s' did not return the universe key within %s. Restore KMS access, or"
+                  + " raise the universe runtime flag %s. To skip this check, set the universe"
+                  + " runtime flag %s to false.",
+              kmsConfig.getName(),
+              DurationFormatUtils.formatDurationWords(timeout.toMillis(), true, true),
+              UniverseConfKeys.kmsUniverseKeyPrecheckTimeout.getKey(),
+              UniverseConfKeys.kmsUniverseKeyPrecheckEnabled.getKey()),
+          e);
+    } catch (KmsNotAnsweringException e) {
+      throw new RuntimeException(
+          String.format(
+              "KMS config '%s' is not answering: %s. Restore KMS access. If these calls stay"
+                  + " stuck after that, restart YBA. To skip this check, set the universe runtime"
+                  + " flag %s to false.",
+              kmsConfig.getName(),
+              e.getMessage(),
+              UniverseConfKeys.kmsUniverseKeyPrecheckEnabled.getKey()),
+          e);
+    } catch (RejectedExecutionException e) {
+      throw new RuntimeException(
+          String.format(
+              "Too many KMS universe key checks are waiting for KMS (yb.%s.max_threads), try again"
+                  + " later. To skip this check, set the universe runtime flag %s to false.",
+              KmsKeyCheckRunner.POOL_NAME, UniverseConfKeys.kmsUniverseKeyPrecheckEnabled.getKey()),
+          e);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new CancellationException("Interrupted while waiting for KMS");
     } catch (Exception e) {
       log.error("Failed to get universe key from KMS for universe {}", universeUUID, e);
       kmsError = e;

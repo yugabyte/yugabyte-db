@@ -369,9 +369,7 @@ public class StartNodeInUniverseTest extends CommissionerBaseTest {
     taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
     TaskInfo taskInfo = submitTask(taskParams, "host-n1");
     assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
-    assertTrue(
-        taskInfo.getSubTasks().stream()
-            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+    assertNoKmsCheck(taskInfo);
   }
 
   // PLAT-23125: a node can lose its master while stopped, so start node rewrites its collector
@@ -646,9 +644,7 @@ public class StartNodeInUniverseTest extends CommissionerBaseTest {
       assertKmsCheckFailed(taskInfo);
     } else {
       assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
-      assertTrue(
-          taskInfo.getSubTasks().stream()
-              .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+      assertNoKmsCheck(taskInfo);
     }
   }
 

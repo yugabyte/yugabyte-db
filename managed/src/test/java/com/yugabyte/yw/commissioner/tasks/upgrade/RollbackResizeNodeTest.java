@@ -872,9 +872,7 @@ public class RollbackResizeNodeTest extends UpgradeTaskTest {
     cacheUniverseKey(defaultUniverse.getUniverseUUID());
     TaskInfo taskInfo = submitRollback(createRollbackParams());
     assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
-    assertFalse(
-        taskInfo.getSubTasks().stream()
-            .anyMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+    assertNoKmsCheck(taskInfo);
   }
 
   @Test
@@ -882,9 +880,7 @@ public class RollbackResizeNodeTest extends UpgradeTaskTest {
     // A started rollback must finish, so a KMS outage with the key in the cache must not block it.
     TaskInfo retryInfo = retryRollbackWithKmsDown(true /* keyCached */);
     assertEquals(Success, retryInfo.getTaskState());
-    assertFalse(
-        retryInfo.getSubTasks().stream()
-            .anyMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+    assertNoKmsCheck(retryInfo);
   }
 
   @Test

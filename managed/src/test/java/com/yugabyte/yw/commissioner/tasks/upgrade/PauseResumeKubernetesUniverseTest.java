@@ -16,7 +16,6 @@ import java.util.UUID;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.junit.MockitoJUnitRunner;
-import play.libs.Json;
 
 // Silent: the tasks fail before most base-class stubs are used.
 @RunWith(MockitoJUnitRunner.Silent.class)
@@ -61,9 +60,7 @@ public class PauseResumeKubernetesUniverseTest extends KubernetesUpgradeTaskTest
   @Test
   public void testResumeRetrySkipsKmsCheck() {
     TaskInfo taskInfo = submitResumeRetryWithKmsDown(true /* keyCached */);
-    assertTrue(
-        taskInfo.getSubTasks().stream()
-            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+    assertNoKmsCheck(taskInfo);
     assertTrue(
         taskInfo.getSubTasks().stream()
             .anyMatch(t -> t.getTaskType() == TaskType.KubernetesCommandExecutor));
@@ -87,12 +84,7 @@ public class PauseResumeKubernetesUniverseTest extends KubernetesUpgradeTaskTest
   }
 
   private TaskInfo submitResumeRetryWithKmsDown(boolean keyCached) {
-    UUID previousTaskUUID = UUID.randomUUID();
-    TaskInfo previousTask = new TaskInfo(TaskType.ResumeKubernetesUniverse, previousTaskUUID);
-    previousTask.setTaskParams(Json.newObject());
-    previousTask.setOwner("");
-    previousTask.setTaskState(Failure);
-    previousTask.save();
+    UUID previousTaskUUID = createFailedTask(TaskType.ResumeKubernetesUniverse);
     setupUniverseSingleAZ(true /* setMasters */, false);
     if (keyCached) {
       cacheUniverseKey(defaultUniverse.getUniverseUUID());

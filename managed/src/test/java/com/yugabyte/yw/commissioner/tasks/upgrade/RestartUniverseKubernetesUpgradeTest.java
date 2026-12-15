@@ -43,9 +43,7 @@ public class RestartUniverseKubernetesUpgradeTest extends KubernetesUpgradeTaskT
   @Test
   public void testOperatorRerunWithCachedKeySkipsKmsCheck() {
     TaskInfo taskInfo = submitOperatorRerunWithKmsDown(true /* keyCached */);
-    assertTrue(
-        taskInfo.getSubTasks().stream()
-            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+    assertNoKmsCheck(taskInfo);
     assertTrue(
         taskInfo.getSubTasks().stream()
             .anyMatch(t -> t.getTaskType() == TaskType.KubernetesCommandExecutor));
@@ -62,9 +60,7 @@ public class RestartUniverseKubernetesUpgradeTest extends KubernetesUpgradeTaskT
   @Test
   public void testOperatorRerunWithSkipMatchAndCachedKeySkipsKmsCheck() {
     TaskInfo taskInfo = submitOperatorRerunWithKmsDown(true /* keyCached */, true /* skipMatch */);
-    assertTrue(
-        taskInfo.getSubTasks().stream()
-            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+    assertNoKmsCheck(taskInfo);
     assertTrue(
         taskInfo.getSubTasks().stream()
             .anyMatch(t -> t.getTaskType() == TaskType.KubernetesCommandExecutor));

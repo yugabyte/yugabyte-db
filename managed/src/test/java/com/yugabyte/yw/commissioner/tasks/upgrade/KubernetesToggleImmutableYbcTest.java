@@ -388,8 +388,6 @@ public class KubernetesToggleImmutableYbcTest extends KubernetesUpgradeTaskTest 
     taskParams.setUseYbdbInbuiltYbc(true);
     TaskInfo taskInfo = submitTask(taskParams);
     assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
-    assertTrue(
-        taskInfo.getSubTasks().stream()
-            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+    assertNoKmsCheck(taskInfo);
   }
 }

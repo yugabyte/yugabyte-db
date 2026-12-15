@@ -4,7 +4,6 @@ package com.yugabyte.yw.commissioner.tasks;
 
 import static com.yugabyte.yw.common.ModelFactory.createUniverse;
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
@@ -367,9 +366,7 @@ public class MasterFailoverTaskTest extends CommissionerBaseTest {
   public void testFailoverWithCachedKeySkipsKmsCheck() throws InterruptedException {
     TaskInfo taskInfo = submitFailoverWithKmsDown(true /* keyCached */);
     assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
-    assertFalse(
-        taskInfo.getSubTasks().stream()
-            .anyMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+    assertNoKmsCheck(taskInfo);
   }
 
   private TaskInfo submitFailoverWithKmsDown(boolean keyCached) throws InterruptedException {

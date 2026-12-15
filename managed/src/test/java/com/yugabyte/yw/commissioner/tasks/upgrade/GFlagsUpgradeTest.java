@@ -1822,8 +1822,6 @@ public class GFlagsUpgradeTest extends UpgradeTaskTest {
     taskParams.upgradeOption = UpgradeOption.NON_RESTART_UPGRADE;
     TaskInfo taskInfo = submitTask(taskParams);
     assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
-    assertTrue(
-        taskInfo.getSubTasks().stream()
-            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+    assertNoKmsCheck(taskInfo);
   }
 }

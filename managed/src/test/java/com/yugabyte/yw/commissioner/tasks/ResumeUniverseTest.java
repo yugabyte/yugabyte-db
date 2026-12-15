@@ -544,9 +544,7 @@ public class ResumeUniverseTest extends CommissionerBaseTest {
     taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
     TaskInfo taskInfo = submitTask(taskParams);
     assertEquals(Success, taskInfo.getTaskState());
-    assertTrue(
-        taskInfo.getSubTasks().stream()
-            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+    assertNoKmsCheck(taskInfo);
   }
 
   @Test
@@ -587,9 +585,7 @@ public class ResumeUniverseTest extends CommissionerBaseTest {
   public void testResumeRetrySkipsKmsCheck() {
     TaskInfo taskInfo = submitResumeRetryWithKmsDown(true /* keyCached */);
     assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
-    assertTrue(
-        taskInfo.getSubTasks().stream()
-            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+    assertNoKmsCheck(taskInfo);
   }
 
   // A YBA restart empties the cache, so the retry checks the key before it starts masters.
@@ -606,12 +602,7 @@ public class ResumeUniverseTest extends CommissionerBaseTest {
     if (keyCached) {
       cacheUniverseKey(defaultUniverse.getUniverseUUID());
     }
-    UUID previousTaskUUID = UUID.randomUUID();
-    TaskInfo previousTask = new TaskInfo(TaskType.ResumeUniverse, previousTaskUUID);
-    previousTask.setTaskParams(Json.newObject());
-    previousTask.setOwner("");
-    previousTask.setTaskState(Failure);
-    previousTask.save();
+    UUID previousTaskUUID = createFailedTask(TaskType.ResumeUniverse);
     defaultUniverse =
         Universe.saveDetails(
             defaultUniverse.getUniverseUUID(),

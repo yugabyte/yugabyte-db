@@ -1809,13 +1809,35 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
         universeUUID, "some_key_ref".getBytes(), "some_key_val".getBytes());
   }
 
+  /** The KMS precheck subtask of the task. */
+  protected TaskInfo getKmsCheck(TaskInfo taskInfo) {
+    return taskInfo.getSubTasks().stream()
+        .filter(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms)
+        .findFirst()
+        .orElseThrow(() -> new AssertionError("CheckUniverseKeyInKms did not run"));
+  }
+
+  protected void assertNoKmsCheck(TaskInfo taskInfo) {
+    assertTrue(
+        "CheckUniverseKeyInKms ran",
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+  }
+
+  /** Saves a failed task of the type, to be the previous task of a retry. */
+  protected UUID createFailedTask(TaskType taskType) {
+    UUID taskUUID = UUID.randomUUID();
+    TaskInfo task = new TaskInfo(taskType, taskUUID);
+    task.setTaskParams(Json.newObject());
+    task.setOwner("");
+    task.setTaskState(TaskInfo.State.Failure);
+    task.save();
+    return taskUUID;
+  }
+
   /** Asserts that the KMS precheck ran and failed with the KMS error. */
   protected void assertKmsCheckFailed(TaskInfo taskInfo) {
-    TaskInfo check =
-        taskInfo.getSubTasks().stream()
-            .filter(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms)
-            .findFirst()
-            .orElseThrow(() -> new AssertionError("CheckUniverseKeyInKms did not run"));
+    TaskInfo check = getKmsCheck(taskInfo);
     assertEquals(TaskInfo.State.Failure, check.getTaskState());
     assertTrue(check.getErrorMessage(), check.getErrorMessage().contains("KMS key disabled"));
     assertTrue(

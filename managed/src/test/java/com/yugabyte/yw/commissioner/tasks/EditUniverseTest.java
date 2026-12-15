@@ -5133,8 +5133,6 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
     setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), false /* kmsWorks */);
     TaskInfo taskInfo = submitTask(performExpand(defaultUniverse, false /* moveMaster */));
     assertEquals(Success, taskInfo.getTaskState());
-    assertTrue(
-        taskInfo.getSubTasks().stream()
-            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+    assertNoKmsCheck(taskInfo);
   }
 }

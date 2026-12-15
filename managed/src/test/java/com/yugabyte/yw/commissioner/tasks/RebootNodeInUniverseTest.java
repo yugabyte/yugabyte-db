@@ -470,9 +470,7 @@ public class RebootNodeInUniverseTest extends CommissionerBaseTest {
   public void testRebootTserverOnlyNodeSkipsKmsCheck() {
     TaskInfo taskInfo = submitRebootWithKmsDown(6, "host-n4");
     assertEquals(Success, taskInfo.getTaskState());
-    assertTrue(
-        taskInfo.getSubTasks().stream()
-            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+    assertNoKmsCheck(taskInfo);
   }
 
   private TaskInfo submitRebootWithKmsDown(int numNodes, String nodeName) {

@@ -1414,7 +1414,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   }
 
   /** Whether the YBA cache holds the active universe key, so a key push needs no KMS call. */
-  protected boolean isActiveUniverseKeyCached(Universe universe) {
+  private boolean isActiveUniverseKeyCached(Universe universe) {
     KmsHistory activeKey = EncryptionAtRestUtil.getActiveKey(universe.getUniverseUUID());
     // SetUniverseKey treats a key with no keyRef as no key.
     return activeKey != null

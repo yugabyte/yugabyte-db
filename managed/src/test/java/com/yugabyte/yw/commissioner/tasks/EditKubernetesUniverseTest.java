@@ -2379,9 +2379,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
 
   /** Asserts that the task ran no KMS check and froze the universe, which the prechecks precede. */
   private void assertSkippedKmsCheck(TaskInfo taskInfo) {
-    assertTrue(
-        taskInfo.getSubTasks().stream()
-            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+    assertNoKmsCheck(taskInfo);
     assertTrue(
         taskInfo.getSubTasks().stream()
             .anyMatch(

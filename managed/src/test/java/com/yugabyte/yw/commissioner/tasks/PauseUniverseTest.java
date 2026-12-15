@@ -20,26 +20,35 @@ import static org.mockito.Mockito.lenient;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ShellResponse;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.common.kms.KmsKeyCheckRunner;
+import com.yugabyte.yw.common.kms.services.EncryptionAtRestService;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.InstanceType;
+import com.yugabyte.yw.models.KmsHistory;
+import com.yugabyte.yw.models.KmsHistoryId;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 import org.junit.Before;
 import org.junit.Test;
@@ -289,6 +298,82 @@ public class PauseUniverseTest extends CommissionerBaseTest {
             CustomerTask.TaskType.Pause,
             defaultUniverse.getName());
     assertFalse(customerTaskManager.isTaskRetryable(customerTask, taskInfo));
+  }
+
+  // A hung KMS call fails the check at the universe timeout (1s), not the global one (1 minute).
+  @Test(timeout = 30000)
+  public void testPauseFailsWhenKmsHangs() throws Exception {
+    setupUniverse(false);
+    EncryptionAtRestService<?> keyService =
+        setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), true /* kmsWorks */);
+    CountDownLatch release = new CountDownLatch(1);
+    lenient()
+        .when(keyService.retrieveKeyFromKms(any(), any(), any(), any()))
+        .thenAnswer(
+            inv -> {
+              release.await();
+              return "some_key_val".getBytes();
+            });
+    factory
+        .forUniverse(defaultUniverse)
+        .setValue(UniverseConfKeys.kmsUniverseKeyPrecheckTimeout.getKey(), "1s");
+    try {
+      PauseUniverse.Params taskParams = new PauseUniverse.Params();
+      taskParams.customerUUID = defaultCustomer.getUuid();
+      TaskInfo taskInfo = submitTask(taskParams);
+      assertEquals(Failure, taskInfo.getTaskState());
+      TaskInfo check = getKmsCheck(taskInfo);
+      assertEquals(Failure, check.getTaskState());
+      assertThat(
+          check.getErrorMessage(),
+          containsString("did not return the universe key within 1 second"));
+      assertTrue(
+          taskInfo.getSubTasks().stream()
+              .noneMatch(t -> t.getTaskType() == TaskType.AnsibleClusterServerCtl));
+      assertFalse(
+          Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+              .getUniverseDetails()
+              .updateInProgress);
+    } finally {
+      release.countDown();
+    }
+  }
+
+  // A KMS config with 2 hung calls fails new checks at once, before they wait for the timeout.
+  @Test(timeout = 30000)
+  public void testPauseFailsAtOnceWhenKmsHasHungCalls() throws Exception {
+    setupUniverse(false);
+    setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), true /* kmsWorks */);
+    UUID configUuid =
+        KmsHistory.getActiveHistory(
+                defaultUniverse.getUniverseUUID(), KmsHistoryId.TargetType.UNIVERSE_KEY)
+            .getConfigUuid();
+    KmsKeyCheckRunner runner = app.injector().instanceOf(KmsKeyCheckRunner.class);
+    CountDownLatch release = new CountDownLatch(1);
+    try {
+      for (int i = 0; i < 2; i++) {
+        assertThrows(
+            TimeoutException.class,
+            () ->
+                runner.call(
+                    configUuid,
+                    () -> {
+                      // Like a socket read, ignores the interrupt of the timed-out wait.
+                      Uninterruptibles.awaitUninterruptibly(release);
+                      return null;
+                    },
+                    Duration.ofMillis(100)));
+      }
+      PauseUniverse.Params taskParams = new PauseUniverse.Params();
+      taskParams.customerUUID = defaultCustomer.getUuid();
+      TaskInfo taskInfo = submitTask(taskParams);
+      assertEquals(Failure, taskInfo.getTaskState());
+      assertThat(
+          getKmsCheck(taskInfo).getErrorMessage(),
+          containsString("is not answering: 2 earlier calls have not returned"));
+    } finally {
+      release.countDown();
+    }
   }
 
   // PLAT-24083: a node whose instance was terminated outside YBA must fail Pause before the
