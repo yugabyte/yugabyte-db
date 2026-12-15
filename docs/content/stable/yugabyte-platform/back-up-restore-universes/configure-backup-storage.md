@@ -614,6 +614,8 @@ For more information on the S3-compatible API, see [Amazon S3 Compatibility API]
 
 ## Network File System
 
+Before you create an NFS backup configuration, mount the NFS share on each node of the universes that use it. To mount the share, first install your operating system's NFS client package on each node, for example `nfs-utils` on RHEL-family systems or `nfs-common` on Ubuntu. Default RHEL 10 images don't include `nfs-utils`.
+
 You can configure Network File System (NFS) as your backup target, as follows:
 
 1. Navigate to **Integrations > Backup > Network File System**.
