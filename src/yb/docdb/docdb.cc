@@ -509,10 +509,5 @@ Result<ApplyTransactionState> GetIntentsBatchForCDC(
   return ApplyTransactionState{};
 }
 
-std::string ApplyTransactionState::ToString() const {
-  return Format(
-      "{ key: $0 write_id: $1 aborted: $2 }", Slice(key).ToDebugString(), write_id, aborted);
-}
-
 }  // namespace docdb
 }  // namespace yb
