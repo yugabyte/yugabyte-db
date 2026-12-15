@@ -29,7 +29,8 @@ type Manifest struct {
 
 // Binary is one managed binary in the manifest.
 type Binary struct {
-	// Version is the target. It also names the releases/<version> dir the binary is staged in.
+	// Version is the target. The PLAT-23539 reconcile loop will stage the binary in
+	// releases/<version>.
 	Version string `yaml:"version"`
 	// ReportedVersion is what the binary prints for --version.
 	ReportedVersion string `yaml:"reported_version"`
@@ -156,8 +157,7 @@ func (b *Binary) Package(goos, goarch string) (string, error) {
 }
 
 // CheckReportedVersion confirms the --version output of a swapped binary. It is a sanity
-// check only: the installed version is the staged releases/<version> dir, because --version
-// does not show the -fips suffix.
+// check only, because --version does not show the -fips suffix.
 func (b *Binary) CheckReportedVersion(output string) error {
 	output = strings.TrimSpace(output)
 	firstLine, _, _ := strings.Cut(output, "\n")
