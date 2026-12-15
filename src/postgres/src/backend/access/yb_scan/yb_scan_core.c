@@ -466,7 +466,7 @@ ybcFetchNextHeapTuple(YbOpaque ybScan, ScanDirection dir)
 										   &syscols,
 										   &has_data);
 
-		if (status)
+		if (status && !IsolationIsSerializable())
 		{
 			const uint32_t err_code = YBCStatusPgsqlError(status);
 

@@ -8505,15 +8505,22 @@ YBGetDocDBWaitPolicy(LockWaitPolicy pg_wait_policy)
 {
 	LockWaitPolicy result = pg_wait_policy;
 
-	if (pg_wait_policy == LockWaitSkip && IsolationIsSerializable())
+	if (!YBIsCurrentStmtDdl() && IsolationIsSerializable())
 	{
 		/*
-		 * TODO(concurrency-control): We don't honour SKIP LOCKED yet in serializable isolation
-		 * level.
+		 * TODO(concurrency-control): We don't honour SKIP LOCKED/ NO WAIT yet in serializable
+		 * isolation level.
+		 *
+		 * The !YBIsCurrentStmtDdl() check is to avoid the warning for DDLs because they try to
+		 * acquire a row lock on the catalog version with LockWaitError for Fail-on-Conflict
+		 * semantics.
 		 */
-		elog(WARNING,
-			 "SKIP LOCKED clause is not supported yet for SERIALIZABLE isolation "
-			 "(GH issue #11761)");
+		if (pg_wait_policy == LockWaitSkip || pg_wait_policy == LockWaitError)
+			elog(WARNING,
+				 "%s clause is not supported yet for SERIALIZABLE isolation "
+				 "(GH issue #11761)",
+				 pg_wait_policy == LockWaitSkip ? "SKIP LOCKED" : "NO WAIT");
+
 		result = LockWaitBlock;
 	}
 
