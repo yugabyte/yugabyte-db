@@ -335,16 +335,12 @@ For more information on xCluster limitations, refer to [Limitations](../../../ar
 
 **Automatic mode**
 
-In v2025.1.1 and later, pg_cron only executes on the Primary universe. On switchover, pg_cron automatically switches over to the new Primary universe as well.
+In v2025.1.1 and later, pg_cron runs jobs only on the primary universe, and moves to the new primary on switchover or failover. When using pg_partman, keep `cron.yb_enable_on_xcluster_target` set to `false`.
 
-Don't set `cron.yb_enable_on_xcluster_target` to `true` when using pg_partman. The standby's database is read-only, so the maintenance job can't run there: pg_cron can't start it, and pg_partman's partition DDL is rejected on an automatic mode target.
+In versions earlier than v2025.1.1, pg_cron runs on both universes, so enable the pg_partman maintenance job only on the primary. During switchover (or failover and repair):
 
-In versions earlier than v2025.1.1, the pg_partman maintenance cron job can only be enabled on the xCluster primary. Disable it on the xCluster standby.
-
-During disaster recovery switchover (or failover and repair):
-
-1. Disable the pg_partman cron job on the original xCluster primary before initiating switchover.
-1. After switchover or failover, enable the pg_partman cron job on the new primary.
+1. Disable the pg_partman cron job on the original primary before initiating switchover.
+1. After switchover or failover, enable it on the new primary.
 
 **Semi-automatic mode**
 
