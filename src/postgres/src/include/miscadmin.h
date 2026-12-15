@@ -317,6 +317,7 @@ extern PGDLLIMPORT char *YbSystemDbName;
 extern PGDLLIMPORT char *PgYbNotificationsTableName;
 extern PGDLLIMPORT char *PgYbNotificationsPublicationName;
 extern PGDLLIMPORT char *YbNotificationsSlotPrefix;
+extern PGDLLIMPORT char *PgYbReplicationOriginProgressTableName;
 
 
 /* in utils/misc/stack_depth.c */

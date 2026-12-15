@@ -27,7 +27,15 @@ public class TestPgRegressSubscription extends BasePgRegressTest {
   @Override
   protected Map<String, String> getTServerFlags() {
     Map<String, String> flagMap = super.getTServerFlags();
-    appendToYsqlPgConf(flagMap, "yb_enable_pg_subscription=true");
+    flagMap.put("ysql_yb_enable_pg_subscription", "true");
+    return flagMap;
+  }
+
+  // The masters create the table the subscriber persists origin progress in.
+  @Override
+  protected Map<String, String> getMasterFlags() {
+    Map<String, String> flagMap = super.getMasterFlags();
+    flagMap.put("ysql_yb_enable_pg_subscription", "true");
     return flagMap;
   }
 
