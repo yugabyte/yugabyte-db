@@ -61,6 +61,7 @@
 #include "access/relation.h"
 #include "catalog/pg_class.h"
 #include "optimizer/placeholder.h"
+#include "optimizer/planmain.h"
 #include "partitioning/partprune.h"
 #include "pg_yb_utils.h"
 #include "utils/fmgroids.h"
@@ -226,8 +227,8 @@ static bool perform_func_expr_pruning(PartitionPruneContext *context,
 static bool canUseFunctionForPartitionPruning(Oid funcoid);
 static bool yb_supports_run_time_pruning(PlannerInfo *root,
 										 RelOptInfo *parentrel);
-static bool yb_step_selects_one_partition(GeneratePruningStepsContext *context,
-										  int step_id);
+static int	yb_step_num_key_values(GeneratePruningStepsContext *context,
+								   int step_id);
 
 /*
  * make_partition_pruneinfo
@@ -4096,6 +4097,10 @@ typedef struct YbOtherRelVarsContext
  *	  with a PARAM_EXEC Param, as replace_nestloop_params() replaces the ones
  *	  an outer rel supplies.  The Params only stand for values known at each
  *	  scan: they have no slot and must not reach a plan.
+ *
+ * As there, a batched clause becomes an equality with any element of an
+ * array.  The array gets two elements here: pruning steps each element of an
+ * array on its own, whatever their number.
  */
 static Node *
 yb_other_rel_vars_to_params_mutator(Node *node, YbOtherRelVarsContext *context)
@@ -4113,6 +4118,23 @@ yb_other_rel_vars_to_params_mutator(Node *node, YbOtherRelVarsContext *context)
 														(PlaceHolderVar *) node);
 
 		replace = !bms_overlap(phinfo->ph_eval_at, context->relids);
+	}
+
+	if (IsA(node, OpExpr))
+	{
+		OpExpr	   *opexpr = (OpExpr *) node;
+
+		if (list_length(opexpr->args) >= 2 &&
+			IsA(lsecond(opexpr->args), YbBatchedExpr))
+		{
+			YbBatchedExpr *bexpr = (YbBatchedExpr *) lsecond(opexpr->args);
+			Node	   *value = (Node *) bexpr->orig_expr;
+
+			value = yb_other_rel_vars_to_params_mutator(value, context);
+			return (Node *) yb_make_batched_saop(opexpr,
+												 list_make2(value,
+															copyObject(value)));
+		}
 	}
 
 	if (replace)
@@ -4133,20 +4155,23 @@ yb_other_rel_vars_to_params_mutator(Node *node, YbOtherRelVarsContext *context)
 }
 
 /*
- * yb_step_selects_one_partition
- *	  Whether pruning step 'step_id' of 'context' leaves at most one partition
- *	  of context->rel.
+ * yb_step_num_key_values
+ *	  The number of partition key values that pruning step 'step_id' of
+ *	  'context' looks up, each of which leaves at most one partition of
+ *	  context->rel.  0 when the step may leave any number of partitions.
  *
- * A base step does when it looks up one value of the whole partition key: the
- * bound search then finds the one partition that accepts the value, or none.
- * A step that intersects the results of other steps does when one of them
- * does.
+ * A base step looks up one value when it has an equality for the whole
+ * partition key: the bound search then finds the one partition that accepts
+ * the value, or none.  A step that intersects the results of other steps
+ * leaves no more partitions than any one of them.  A step that unites the
+ * results of other steps, as for the elements of an array, leaves the
+ * partitions of them all.
  */
-static bool
-yb_step_selects_one_partition(GeneratePruningStepsContext *context,
-							  int step_id)
+static int
+yb_step_num_key_values(GeneratePruningStepsContext *context, int step_id)
 {
 	PartitionPruneStep *step = list_nth(context->steps, step_id);
+	int			result = 0;
 
 	if (IsA(step, PartitionPruneStepOp))
 	{
@@ -4158,10 +4183,10 @@ yb_step_selects_one_partition(GeneratePruningStepsContext *context,
 		 * or IS NULL for every key column.
 		 */
 		if (part_scheme->strategy == PARTITION_STRATEGY_HASH)
-			return opstep->opstrategy == HTEqualStrategyNumber;
+			return (opstep->opstrategy == HTEqualStrategyNumber) ? 1 : 0;
 
-		return opstep->opstrategy == BTEqualStrategyNumber &&
-			list_length(opstep->exprs) == part_scheme->partnatts;
+		return (opstep->opstrategy == BTEqualStrategyNumber &&
+				list_length(opstep->exprs) == part_scheme->partnatts) ? 1 : 0;
 	}
 
 	if (IsA(step, PartitionPruneStepCombine))
@@ -4169,46 +4194,55 @@ yb_step_selects_one_partition(GeneratePruningStepsContext *context,
 		PartitionPruneStepCombine *cstep = (PartitionPruneStepCombine *) step;
 		ListCell   *lc;
 
-		if (cstep->combineOp != PARTPRUNE_COMBINE_INTERSECT)
-			return false;
-
 		foreach(lc, cstep->source_stepids)
 		{
-			if (yb_step_selects_one_partition(context, lfirst_int(lc)))
-				return true;
+			int			nvalues = yb_step_num_key_values(context,
+														 lfirst_int(lc));
+
+			if (cstep->combineOp == PARTPRUNE_COMBINE_UNION)
+			{
+				if (nvalues == 0)
+					return 0;
+				result += nvalues;
+			}
+			else if (nvalues > 0 && (result == 0 || nvalues < result))
+				result = nvalues;
 		}
 	}
 
-	return false;
+	return result;
 }
 
 /*
- * yb_exec_pruning_leaves_one_subpath
- *	  Whether pruning in the executor leaves at most one of 'subpaths' to
- *	  each scan of an Append of them.
+ * yb_exec_pruning_num_key_values
+ *	  The number of partition key values that pruning in the executor looks
+ *	  up for each scan of an Append of 'subpaths', each of which leaves at
+ *	  most one of them.  0 when pruning may leave any number of them.
  *
  * The arguments are those of make_partition_pruneinfo(), except that
  * 'prunequal' has not been through replace_nestloop_params(): the planner
  * asks this while it costs the path, before a nested loop has assigned its
  * params.  The Vars of other rels in 'prunequal' are therefore replaced here
- * by Params that stand for them.
+ * by Params that stand for them, and a batched clause counts as two values
+ * (yb_other_rel_vars_to_params_mutator).
  *
  * As in make_partition_pruneinfo(), the partitioned tables between a subpath
  * and 'parentrel' each prune their own partitions, by the steps that
- * make_partitionedrel_pruneinfo() generates for per-scan pruning.  One
- * subpath is left when the steps of every one of those tables, 'parentrel'
- * included, leave one partition.
+ * make_partitionedrel_pruneinfo() generates for per-scan pruning.  The result
+ * is the largest number among those tables, 'parentrel' included, and 0 when
+ * it is 0 for one of them.
  */
-bool
-yb_exec_pruning_leaves_one_subpath(PlannerInfo *root, RelOptInfo *parentrel,
-								   List *subpaths, List *prunequal)
+int
+yb_exec_pruning_num_key_values(PlannerInfo *root, RelOptInfo *parentrel,
+							   List *subpaths, List *prunequal)
 {
 	YbOtherRelVarsContext mcontext;
 	Bitmapset  *checked_relids = NULL;
+	int			result = 0;
 	ListCell   *lc;
 
 	if (!yb_supports_run_time_pruning(root, parentrel))
-		return false;
+		return 0;
 
 	mcontext.root = root;
 	mcontext.relids = parentrel->relids;
@@ -4223,13 +4257,14 @@ yb_exec_pruning_leaves_one_subpath(PlannerInfo *root, RelOptInfo *parentrel,
 		{
 			GeneratePruningStepsContext context;
 			List	   *partprunequal = prunequal;
+			int			nvalues;
 
 			if (prel->reloptkind != RELOPT_OTHER_MEMBER_REL)
-				return false;
+				return 0;
 			prel = find_base_rel(root,
 								 root->append_rel_array[prel->relid]->parent_relid);
 			if (!IS_PARTITIONED_REL(prel))
-				return false;
+				return 0;
 			if (bms_is_member(prel->relid, checked_relids))
 				continue;
 
@@ -4243,14 +4278,17 @@ yb_exec_pruning_leaves_one_subpath(PlannerInfo *root, RelOptInfo *parentrel,
 			/* The last step yields the result of all of them. */
 			gen_partprune_steps(prel, partprunequal, PARTTARGET_EXEC,
 								&context);
-			if (context.contradictory || context.steps == NIL ||
-				!yb_step_selects_one_partition(&context,
-											   list_length(context.steps) - 1))
-				return false;
+			if (context.contradictory || context.steps == NIL)
+				return 0;
+			nvalues = yb_step_num_key_values(&context,
+											 list_length(context.steps) - 1);
+			if (nvalues == 0)
+				return 0;
 
+			result = Max(result, nvalues);
 			checked_relids = bms_add_member(checked_relids, prel->relid);
 		} while (prel != parentrel);
 	}
 
-	return true;
+	return result;
 }

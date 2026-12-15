@@ -238,7 +238,9 @@ insert into ar.queries values
     (64, 'batched, list, 500 rows for each key', '',
      'select * from ar.s s join ar.r_list r on r.g = s.g', true),
     (65, 'batched, hash on two columns', '',
-     'select * from ar.s s join ar.r_hash2 r on r.a = s.a and r.b = s.b where s.id in (50, 2050)', true);
+     'select * from ar.s s join ar.r_hash2 r on r.a = s.a and r.b = s.b where s.id in (50, 2050)', true),
+    (66, 'batched, hash, one column a constant', '',
+     'select * from ar.s s join ar.r_hash2 r on r.b = s.b where r.a = 11 and s.id in (50, 2100)', true);
 
 -- Every query runs as a nested loop over an Append.  should return no rows.
 select qid, descr, node_type from ar.check_append_rescan_estimates
@@ -282,6 +284,10 @@ order by qid;
 -- which pruning does not use, so every partition runs, and the Append is
 -- costed so.  Its row estimate is the sum of the partitions' estimates, each
 -- of which takes both keys of the batch to be in its partition (#35742).
+-- 66: the join clause has one of the two partition key columns, and the
+-- other is equated with a constant.  Pruning looks up each key of the batch
+-- without the constant, so every partition runs, and the Append is costed so.
+-- Its row estimate is too high as for 65.
 select qid, descr, rescans, act_partitions, cost_ratio, est_rows, act_rows,
        "Cost Estimates", "Row Estimates"
 from ar.check_append_rescan_estimates

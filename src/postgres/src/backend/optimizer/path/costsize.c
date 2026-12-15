@@ -12738,43 +12738,6 @@ yb_run_cost_for_rows(Cost run_cost, Cost even_run_cost, double path_rows,
 }
 
 /*
- * yb_only_batched_clause
- *	  The one clause of 'clauses' that has a batched form over
- *	  'batchedrelids' for the rel 'relids', or NULL when none or more than
- *	  one has.
- *
- * As in yb_get_actual_batched_clauses(), clauses that share a batched form
- * count as one.
- */
-static RestrictInfo *
-yb_only_batched_clause(List *clauses, Relids batchedrelids, Relids relids)
-{
-	RestrictInfo *result = NULL;
-	RestrictInfo *result_batched = NULL;
-	ListCell   *lc;
-
-	foreach(lc, clauses)
-	{
-		RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
-		RestrictInfo *batched = yb_get_batched_restrictinfo(rinfo,
-															batchedrelids,
-															relids);
-
-		if (batched == NULL ||
-			(result_batched != NULL &&
-			 batched->clause == result_batched->clause))
-			continue;
-		if (result != NULL)
-			return NULL;
-
-		result = rinfo;
-		result_batched = batched;
-	}
-
-	return result;
-}
-
-/*
  * yb_cost_append_for_exec_pruning
  *	  Redo the costs of cost_append() for an Append whose rescans each run
  *	  only the subpaths that the executor's partition pruning leaves.
@@ -12782,11 +12745,11 @@ yb_only_batched_clause(List *clauses, Relids batchedrelids, Relids relids)
  * Unlike cost_append(), which sums the subpaths, this charges a rescan the
  * subpaths that it is expected to run, when each value of the partition key
  * that a rescan brings selects at most one of them
- * (yb_exec_pruning_leaves_one_subpath).  Pruning does so when the join
- * clauses of the path's parameterization equate the whole partition key with
- * values of the outer row, so summing the subpaths charges a nested loop
- * every partition of its inner table for each outer row, or for each batch of
- * outer rows.
+ * (yb_exec_pruning_num_key_values).  Pruning does so when the join clauses of
+ * the path's parameterization equate the whole partition key with values of
+ * the outer row, so summing the subpaths charges a nested loop every
+ * partition of its inner table for each outer row, or for each batch of outer
+ * rows.
  *
  * Which subpath a value selects depends on the value, so each subpath is
  * weighted by the tuples of its partition: the values are assumed to reach
@@ -12812,6 +12775,7 @@ yb_cost_append_for_exec_pruning(PlannerInfo *root, AppendPath *apath)
 	RelOptInfo *rel = apath->path.parent;
 	ParamPathInfo *param_info = apath->path.param_info;
 	List	   *prunequal;
+	int			nvalues;
 	Relids		batchedrelids = YB_PATH_REQ_OUTER_BATCHED(&apath->path);
 	double		batch_values = 1;
 	double		total_tuples = 0;
@@ -12829,26 +12793,40 @@ yb_cost_append_for_exec_pruning(PlannerInfo *root, AppendPath *apath)
 	if (apath->path.pathkeys != NIL || apath->path.parallel_aware)
 		return;
 
+	/*
+	 * The clauses that create_append_plan() passes for run-time pruning.  A
+	 * rescan of an unbatched path brings one value, so pruning has to look up
+	 * one.  For a batched path, pruning looks up each value of the batch
+	 * when a batched clause takes part in it.
+	 */
+	prunequal = list_concat(extract_actual_clauses(rel->baserestrictinfo,
+												   false),
+							yb_get_append_prmquals(root, &apath->path,
+												   batchedrelids));
+	nvalues = yb_exec_pruning_num_key_values(root, rel, apath->subpaths,
+											 prunequal);
+	if (nvalues == 0 || (bms_is_empty(batchedrelids) && nvalues != 1))
+		return;
+
 	if (!bms_is_empty(batchedrelids))
 	{
-		RestrictInfo *clause;
-
 		/*
-		 * create_append_plan() passes a batched clause to pruning as an
-		 * equality with any value of the batch, which prunes for each value,
-		 * only when it is the path's one batched clause.  Several batched
-		 * clauses are zipped into one row comparison, which pruning does not
-		 * use.
+		 * The size of the batch, from the batched clause among them.  Several
+		 * batched clauses are passed as one row comparison, which gives no
+		 * size for a single clause.
 		 */
-		clause = yb_only_batched_clause(param_info->ppi_clauses,
-										batchedrelids, rel->relids);
-		if (clause == NULL)
-			return;
+		batch_values = 0;
+		foreach(lc, prunequal)
+		{
+			Node	   *clause = (Node *) lfirst(lc);
 
-		clause = yb_get_batched_restrictinfo(clause, batchedrelids,
-											 rel->relids);
-		batch_values = yb_batch_expr_size(root, rel->relid,
-										  get_rightop(clause->clause));
+			if (is_opclause(clause) &&
+				IsA(get_rightop(clause), YbBatchedExpr))
+				batch_values = yb_batch_expr_size(root, rel->relid,
+												  get_rightop(clause));
+		}
+		if (batch_values == 0)
+			return;
 	}
 
 	foreach(lc, apath->subpaths)
@@ -12859,27 +12837,8 @@ yb_cost_append_for_exec_pruning(PlannerInfo *root, AppendPath *apath)
 		if (subpath->parent->part_scheme != NULL)
 			return;
 
-		/* The rows of a batched subpath are scaled by its batched clause. */
-		if (batch_values > 1 &&
-			(subpath->param_info == NULL ||
-			 yb_only_batched_clause(subpath->param_info->ppi_clauses,
-									batchedrelids,
-									subpath->parent->relids) == NULL))
-			return;
-
 		total_tuples += subpath->parent->tuples;
 	}
-
-	/*
-	 * The clauses that create_append_plan() passes for run-time pruning, a
-	 * batched one as the equality with one value of its batch.
-	 */
-	prunequal = list_concat(extract_actual_clauses(rel->baserestrictinfo,
-												   false),
-							get_actual_clauses(param_info->ppi_clauses));
-	if (!yb_exec_pruning_leaves_one_subpath(root, rel, apath->subpaths,
-											prunequal))
-		return;
 
 	foreach(lc, apath->subpaths)
 	{
@@ -12896,27 +12855,43 @@ yb_cost_append_for_exec_pruning(PlannerInfo *root, AppendPath *apath)
 		rows_scale = weight;
 		if (batch_values > 1)
 		{
-			RestrictInfo *clause;
+			RestrictInfo *clause = NULL;
+			RestrictInfo *batched = NULL;
 			Selectivity value_sel;
-			double		matched;
+			Selectivity matched;
+			ListCell   *lc2;
 
 			/* The probability that a value of the batch selects the subpath. */
 			run = 1.0 - pow(1.0 - weight, batch_values);
 
+			/* The rows of a batched subpath are scaled by its batched clause. */
+			if (subpath->param_info == NULL)
+				return;
+			foreach(lc2, subpath->param_info->ppi_clauses)
+			{
+				clause = lfirst_node(RestrictInfo, lc2);
+				batched = yb_get_batched_restrictinfo(clause, batchedrelids,
+													  subpath->parent->relids);
+				if (batched != NULL)
+					break;
+			}
+			if (batched == NULL)
+				return;
+
 			/*
-			 * The subpath's rows are the fraction 'matched' of its partition:
-			 * what one value matches times the values of the batch, capped
-			 * at the whole partition.  Because of the cap, the scale is the
-			 * ratio of that fraction for the values that are expected to
-			 * reach the partition to 'matched', not the weight itself.
+			 * The subpath's rows are the fraction 'matched' of its partition,
+			 * the selectivity of the batched clause: what one value matches
+			 * times the values of the batch, capped at the whole partition.
+			 * Because of the cap, the scale is the ratio of that fraction for
+			 * the values that are expected to reach the partition to
+			 * 'matched', not the weight itself.
 			 */
-			clause = yb_only_batched_clause(subpath->param_info->ppi_clauses,
-											batchedrelids,
-											subpath->parent->relids);
 			value_sel = clause_selectivity(root, (Node *) clause,
 										   subpath->parent->relid,
 										   JOIN_INNER, NULL);
-			matched = Min(1.0, batch_values * value_sel);
+			matched = clause_selectivity(root, (Node *) batched,
+										 subpath->parent->relid,
+										 JOIN_INNER, NULL);
 			if (matched > 0)
 				rows_scale = Min(1.0, batch_values * weight * value_sel) /
 					matched;
