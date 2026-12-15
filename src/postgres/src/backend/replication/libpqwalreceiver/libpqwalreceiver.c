@@ -1060,8 +1060,16 @@ libpqrcv_create_slot(WalReceiverConn *conn, const char *slotname,
 		/*
 		 * YB: a HYBRID_TIME slot numbers its LSNs by commit hybrid time, so a
 		 * position from one slot means the same on any other slot of the
-		 * publisher.  A table sync relies on that: it catches up on its own
+		 * publisher, and on every node.  The subscriber's durable progress
+		 * relies on that, and so does a table sync: it catches up on its own
 		 * slot to a position the apply worker read from the subscription's.
+		 *
+		 * TODO: the YB walsender creates SEQUENCE slots unless LSN_TYPE says
+		 * otherwise.  Once HYBRID_TIME is its default, and the two other
+		 * TODOs that depend on the publisher type (the snapshot position
+		 * below, send_feedback) are done, publisher detection can go.  Check
+		 * first the other clients that create slots without naming an LSN
+		 * type, such as the YB Debezium connector.
 		 */
 		if (conn->yb_publisher_is_yb)
 			appendStringInfoString(&cmd, use_new_options_syntax ?

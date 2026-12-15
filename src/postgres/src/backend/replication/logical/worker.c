@@ -4436,6 +4436,10 @@ send_feedback(XLogRecPtr recvpos, bool force, bool requestReply)
 	if (!force && wal_receiver_status_interval <= 0)
 		return;
 
+	/* YB: unlike the check above, this also withholds forced replies. */
+	if (yb_test_subscription_skip_feedback)
+		return;
+
 	/* It's legal to not pass a recvpos */
 	if (recvpos < last_recvpos)
 		recvpos = last_recvpos;
@@ -5847,10 +5851,6 @@ run_apply_worker(void)
 	originid = replorigin_by_name(originname, true);
 	if (!OidIsValid(originid))
 		originid = replorigin_create(originname);
-
-	if (IsYugaByteEnabled())
-		yb_reset_origin_progress(originid);
-
 	replorigin_session_setup(originid, 0);
 	replorigin_xact_state.origin = originid;
 	origin_startpos = replorigin_session_get_progress(false);
@@ -6751,17 +6751,4 @@ yb_acquire_subscription_lock(void)
 	LWLockAcquire(LogicalRepWorkerLock, LW_EXCLUSIVE);
 	MyLogicalRepWorker->yb_owns_subscription = true;
 	LWLockRelease(LogicalRepWorkerLock);
-}
-
-/*
- * Reset an origin's progress on this node before a worker uses it.  The
- * progress is only in memory, and it can belong to a dropped origin with the
- * same ID, because a drop clears it only on the node that runs the drop.
- * After the reset, the worker starts from the slot's confirmed position.
- */
-void
-yb_reset_origin_progress(ReplOriginId originid)
-{
-	replorigin_advance(originid, InvalidXLogRecPtr, InvalidXLogRecPtr,
-					   true /* go backward */ , false /* WAL log */ );
 }

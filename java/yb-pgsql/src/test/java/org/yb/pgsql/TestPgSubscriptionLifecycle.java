@@ -499,8 +499,12 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
 
     waitForWorkerPid(SUB_NAME);
 
-    // SYNCDONE, or READY once the apply worker has caught up with the copy.
-    waitForTableState(SUB_NAME, "t", "sr");
+    /*
+     * The apply worker moves the table from SYNCDONE to READY once its
+     * position passes the table's.  With the publisher idle, only the
+     * keepalives, which follow the virtual WAL's safe time, move it there.
+     */
+    waitForTableState(SUB_NAME, "t", "r");
 
     try (Statement stmt = subConn.createStatement();
          ResultSet rs = stmt.executeQuery("SELECT count(*) FROM t")) {

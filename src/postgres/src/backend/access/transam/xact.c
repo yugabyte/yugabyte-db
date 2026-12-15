@@ -2810,9 +2810,8 @@ CommitTransaction(void)
 		 * unless the transaction uses a temporary table.  Advance it here,
 		 * after DocDB has committed.  Advancing it twice does no harm.
 		 *
-		 * The progress is kept only in memory.  A worker resets it at start
-		 * (yb_reset_origin_progress) and continues from the slot's confirmed
-		 * position.
+		 * This is only the copy in memory.  origin.c saved the progress before
+		 * the commit, in the same DocDB transaction.
 		 */
 		if (IsYugaByteEnabled() &&
 			replorigin_xact_state.origin != InvalidReplOriginId &&

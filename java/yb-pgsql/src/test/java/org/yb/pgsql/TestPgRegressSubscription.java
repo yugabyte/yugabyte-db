@@ -30,14 +30,16 @@ public class TestPgRegressSubscription extends BasePgRegressTest {
     // CREATE SUBSCRIPTION requires transactional DDL and cluster-wide object
     // locking, which debug builds leave off by default.
     toggleDDLMode(flagMap, false /* useLegacy */);
-    appendToYsqlPgConf(flagMap, "yb_enable_pg_subscription=true");
+    flagMap.put("ysql_yb_enable_pg_subscription", "true");
     return flagMap;
   }
 
+  // The masters create the table the subscriber persists origin progress in.
   @Override
   protected Map<String, String> getMasterFlags() {
     Map<String, String> flagMap = super.getMasterFlags();
     toggleDDLMode(flagMap, false /* useLegacy */);
+    flagMap.put("ysql_yb_enable_pg_subscription", "true");
     return flagMap;
   }
 

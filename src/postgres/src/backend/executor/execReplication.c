@@ -1528,10 +1528,9 @@ YbSimpleTableTupleInsert(Relation rel, TupleTableSlot *slot, EState *estate)
 	 * apply fails and is retried, as on PG, but the conflict is not reported
 	 * as insert_exists and not counted (#34102).
 	 *
-	 * This also happens if a transaction is sent again after a worker restart,
-	 * because the apply progress is not durable yet (see
-	 * yb_reset_origin_progress).  TODO: make the progress durable and skip
-	 * such transactions.
+	 * A transaction sent again after a worker restart does not cause this: the
+	 * worker continues from its origin's saved progress
+	 * (yb_origin_progress.c), and the publisher starts after it.
 	 */
 	YBCExecuteInsert(rel, slot, ONCONFLICT_NONE);
 
