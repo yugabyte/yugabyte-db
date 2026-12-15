@@ -54,6 +54,7 @@ class YCQLServerExternalInterface;
 }
 
 namespace tserver {
+class LocalCatalogCopy;
 class PgYCQLStatementStatsRequestPB;
 class PgYCQLStatementStatsResponsePB;
 
@@ -203,6 +204,9 @@ class TabletServerIf : public LocalTabletServer {
   virtual void ResetCatalogVersionsFingerprint() = 0;
 
   virtual Result<YSQLLeaseInfo> GetYSQLLeaseInfo() const = 0;
+
+  // The tserver's copy of the sys catalog tablet; null when enable_local_tserver_catalog is off.
+  virtual LocalCatalogCopy* local_catalog_copy() const { return nullptr; }
 
   virtual Status RestartPG() const = 0;
 

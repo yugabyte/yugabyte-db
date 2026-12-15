@@ -109,6 +109,7 @@ DECLARE_uint64(consensus_max_batch_size_bytes);
 DECLARE_uint64(rpc_max_message_size);
 DECLARE_uint64(transaction_resend_applying_interval_usec);
 
+METRIC_DECLARE_histogram(handler_latency_yb_tserver_TabletServerService_Read);
 METRIC_DECLARE_counter(local_catalog_apply_batches);
 METRIC_DECLARE_counter(local_catalog_apply_errors);
 METRIC_DECLARE_gauge_uint64(local_catalog_apply_safe_time_lag_ms);
@@ -2036,9 +2037,8 @@ class PgLocalCatalogApplyTest : public PgLocalCatalogCopyTest {
   // Sends a push directly to the copy tserver.
   Result<PushResponsePB> PushToCopy(
       const OpId& from_op_id, const OpId& to_op_id, bool reseed_required = false,
-      int64_t leader_term = -1) {
-    auto proxy =
-        cluster_->GetTServerProxy<tserver::LocalCatalogServiceProxy>(kCopyTsIndex);
+      int64_t leader_term = -1, size_t ts_idx = kCopyTsIndex) {
+    auto proxy = cluster_->GetTServerProxy<tserver::LocalCatalogServiceProxy>(ts_idx);
     tserver::PushCatalogChangesRequestPB req;
     from_op_id.ToPB(req.mutable_from_op_id());
     to_op_id.ToPB(req.mutable_to_op_id());
@@ -2415,6 +2415,203 @@ TEST_F(PgLocalCatalogApplyTest, OverlappingPushesAreIdempotent) {
   const Status& bad = result1.ok() ? result2 : result1;
   ASSERT_TRUE(bad.IsServiceUnavailable()) << bad;
   ASSERT_EQ(Copy().applied_op_id(), next);
+}
+
+class PgLocalCatalogReadTest : public PgLocalCatalogApplyTest {
+ protected:
+  // Read RPCs served by the master leader. A catalog read that a tserver forwards is one of them.
+  uint64_t MasterReadRpcs() {
+    return LeaderMaster().master()->metric_entity()->FindOrCreateMetric<Histogram>(
+        &METRIC_handler_latency_yb_tserver_TabletServerService_Read)->TotalCount();
+  }
+
+  // The LISTEN/NOTIFY worker creates this table after the cluster starts. That DDL reads the
+  // master, so it must be over before MasterReadRpcs is compared.
+  Status WaitForNotificationsTable() {
+    return WaitFor([this]() -> Result<bool> {
+      auto conn = ConnectToDB("yb_system");
+      if (!conn.ok()) {
+        return false;
+      }
+      return VERIFY_RESULT(conn->FetchRow<int64_t>(
+          "SELECT COUNT(*) FROM pg_class WHERE relname = 'pg_yb_notifications'")) == 1;
+    }, 60s * kTimeMultiplier, "pg_yb_notifications is created");
+  }
+};
+
+// A catalog cache miss outside a DDL is not sent to the master: on an open connection, and on a
+// new one, whose startup reads are also cache misses.
+TEST_F(PgLocalCatalogReadTest, CacheMissIsNotSentToMaster) {
+  ASSERT_OK(WaitForNotificationsTable());
+  auto ddl_conn = ASSERT_RESULT(Connect());
+  // The copy serves from here on, so conn starts on the copy.
+  ASSERT_OK(CatchUp());
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(ddl_conn.Execute("CREATE TABLE local_catalog_read_t (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(ddl_conn.Execute("INSERT INTO local_catalog_read_t VALUES (1, 10)"));
+  // The copy now holds the CREATE TABLE, and its safe time is after it.
+  ASSERT_OK(CatchUp());
+
+  const auto reads_before = MasterReadRpcs();
+  // conn has never seen the table, so this statement has to read its catalog rows.
+  ASSERT_EQ(
+      ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT v FROM local_catalog_read_t WHERE k = 1")), 10);
+  ASSERT_EQ(MasterReadRpcs(), reads_before);
+
+  auto new_conn = ASSERT_RESULT(Connect());
+  ASSERT_EQ(
+      ASSERT_RESULT(new_conn.FetchRow<int32_t>("SELECT v FROM local_catalog_read_t WHERE k = 1")),
+      10);
+  ASSERT_EQ(MasterReadRpcs(), reads_before);
+
+  // The copy returns the same catalog rows as the master.
+  const std::string catalog_query =
+      "SELECT string_agg(attname || ':' || atttypid::text || ':' || attnum::text, ',' "
+      "ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'local_catalog_read_t'::regclass";
+  const auto copy_rows = ASSERT_RESULT(new_conn.FetchRow<std::string>(catalog_query));
+  ASSERT_EQ(MasterReadRpcs(), reads_before);
+  auto master_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(master_conn.Execute("SET yb_non_ddl_txn_for_sys_tables_allowed = true"));
+  const auto master_rows = ASSERT_RESULT(master_conn.FetchRow<std::string>(catalog_query));
+  ASSERT_GT(MasterReadRpcs(), reads_before);
+  ASSERT_EQ(copy_rows, master_rows);
+
+  // The catalog reads of a DDL go to the master.
+  ASSERT_OK(ddl_conn.Execute("CREATE TABLE local_catalog_ddl_t (k INT PRIMARY KEY)"));
+  ASSERT_OK(CatchUp());
+  const auto reads_before_ddl = MasterReadRpcs();
+  ASSERT_OK(conn.Execute("ALTER TABLE local_catalog_ddl_t ADD COLUMN v INT"));
+  ASSERT_GT(MasterReadRpcs(), reads_before_ddl);
+  ASSERT_OK(CatchUp());
+
+  // A transaction block that ran a DDL reads its uncommitted catalog rows from the master.
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t9 (k INT)"));
+  ASSERT_OK(conn.Fetch("SELECT * FROM t9"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_OK(CatchUp());
+
+  // Two catalog reads of one statement see one state, also when a push lands between them.
+  //
+  // The pushed DDL runs before the statement, and the statement only sleeps between its reads:
+  // a DDL that reaches the backend, or a new statement, makes it take a new catalog snapshot.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_apply) = true;
+  ASSERT_OK(ddl_conn.Execute("CREATE TABLE local_catalog_push_t (k INT PRIMARY KEY)"));
+  auto push = std::async(std::launch::async, [this] { return CatchUp(); });
+  // conn takes the DDL's invalidation messages now, not in the middle of the statement below.
+  ASSERT_OK(conn.Fetch("SELECT 1"));
+  auto counts = std::async(std::launch::async, [&conn] {
+    // The cast keeps the planner off the name index: a read through an index takes a new
+    // catalog snapshot each time.
+    const std::string count =
+        "(SELECT count(*) FROM pg_class WHERE relname::text = 'local_catalog_push_t')";
+    return conn.FetchRow<int64_t, int64_t>(Format(
+        "SELECT a, b FROM (SELECT $0 AS a, pg_sleep($1) AS w, $0 AS b OFFSET 0) q",
+        count, 2 * kTimeMultiplier));
+  });
+  // The first count is read at once. The push lands during the sleep: the copy has the table.
+  SleepFor(500ms * kTimeMultiplier);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_apply) = false;
+  ASSERT_OK(push.get());
+  const auto [before_push, after_push] = ASSERT_RESULT(counts.get());
+  ASSERT_EQ(before_push, 0);
+  ASSERT_EQ(after_push, 0);
+
+  // While the copy cannot serve (rebuilt, no safe time yet), reads go to the master.
+  const auto bootstraps_before = CopyCounter(METRIC_local_catalog_bootstraps, kPgTsIndex);
+  ASSERT_OK(PushToCopy(
+      OpId::Min(), OpId::Min(), /* reseed_required= */ true, /* leader_term= */ 1, kPgTsIndex));
+  ASSERT_OK(WaitFor(
+      [this, bootstraps_before] {
+        return CopyCounter(METRIC_local_catalog_bootstraps, kPgTsIndex) > bootstraps_before;
+      },
+      30s * kTimeMultiplier, "Copy on the Postgres tserver is rebuilt"));
+  ASSERT_OK(WaitForCopyState(CopyState::kOpen, kPgTsIndex));
+  ASSERT_FALSE(Copy(kPgTsIndex).safe_time().is_valid());
+  const auto reads_before_miss = MasterReadRpcs();
+  // new_conn has never seen this table.
+  ASSERT_OK(new_conn.Fetch("SELECT * FROM local_catalog_push_t"));
+  ASSERT_GT(MasterReadRpcs(), reads_before_miss);
+  ASSERT_OK(CatchUp());
+
+  // A REPEATABLE READ transaction keeps its data snapshot across a catalog read from the copy.
+  ASSERT_OK(ddl_conn.Execute("CREATE TABLE local_catalog_rr_t (k INT PRIMARY KEY)"));
+  ASSERT_OK(ddl_conn.Execute("CREATE TABLE local_catalog_rr_w (k INT PRIMARY KEY)"));
+  ASSERT_OK(ddl_conn.Execute("CREATE TABLE local_catalog_rr_cold (k INT PRIMARY KEY)"));
+  // A session sees its own new table only after the push.
+  ASSERT_OK(CatchUp());
+  ASSERT_OK(ddl_conn.Execute("INSERT INTO local_catalog_rr_t SELECT generate_series(1, 10)"));
+  const std::string rr_count = "SELECT count(*) FROM local_catalog_rr_t";
+  ASSERT_OK(conn.Execute("BEGIN ISOLATION LEVEL REPEATABLE READ"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(rr_count)), 10);
+  // Committed after the transaction took its data snapshot.
+  ASSERT_OK(ddl_conn.Execute("INSERT INTO local_catalog_rr_t VALUES (11)"));
+  // The write starts a distributed transaction on the session.
+  ASSERT_OK(conn.Execute("INSERT INTO local_catalog_rr_w VALUES (1)"));
+  const auto reads_before_rr = MasterReadRpcs();
+  // conn has never seen this table: a catalog cache miss inside the transaction.
+  ASSERT_OK(conn.Fetch("SELECT * FROM local_catalog_rr_cold"));
+  ASSERT_EQ(MasterReadRpcs(), reads_before_rr);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(rr_count)), 10);
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(rr_count)), 11);
+
+  // A parallel query: its workers are new backends, and their catalog reads come from the copy.
+  ASSERT_OK(ddl_conn.Execute("CREATE DATABASE local_catalog_cdb COLOCATED = TRUE"));
+  ASSERT_OK(CatchUp());
+  auto cdb_conn = ASSERT_RESULT(ConnectToDB("local_catalog_cdb"));
+  ASSERT_OK(cdb_conn.Execute("CREATE TABLE parallel_t (k INT)"));
+  ASSERT_OK(CatchUp());
+  ASSERT_OK(cdb_conn.Execute("INSERT INTO parallel_t VALUES (generate_series(1, 100))"));
+  ASSERT_OK(cdb_conn.Execute("SET yb_parallel_range_rows to 1"));
+  ASSERT_OK(cdb_conn.Execute("SET yb_enable_base_scans_cost_model to true"));
+  ASSERT_OK(cdb_conn.Execute("SET parallel_setup_cost = 0"));
+  ASSERT_OK(cdb_conn.Execute("SET parallel_tuple_cost = 0"));
+  const auto reads_before_parallel = MasterReadRpcs();
+  const auto plan = ASSERT_RESULT(cdb_conn.FetchAllAsString(
+      "EXPLAIN (ANALYZE, COSTS OFF) SELECT COUNT(*) FROM parallel_t"));
+  ASSERT_STR_CONTAINS(plan, "Workers Launched");
+  ASSERT_STR_NOT_CONTAINS(plan, "Workers Launched: 0");
+  ASSERT_EQ(MasterReadRpcs(), reads_before_parallel);
+}
+
+// A session that read the master because the copy could not serve stays on the master until its
+// connection ends. A new connection reads the copy.
+TEST_F(PgLocalCatalogReadTest, SessionStaysOnMasterAfterCopyCouldNotServe) {
+  ASSERT_OK(WaitForNotificationsTable());
+  auto ddl_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(ddl_conn.Execute("CREATE TABLE local_catalog_stay_a (k INT PRIMARY KEY)"));
+  ASSERT_OK(ddl_conn.Execute("CREATE TABLE local_catalog_stay_b (k INT PRIMARY KEY)"));
+  ASSERT_OK(CatchUp());
+  // The copy serves, so conn starts without a read on the master.
+  auto conn = ASSERT_RESULT(Connect());
+
+  // The copy is rebuilt and has no safe time yet: it cannot serve.
+  const auto bootstraps_before = CopyCounter(METRIC_local_catalog_bootstraps, kPgTsIndex);
+  ASSERT_OK(PushToCopy(
+      OpId::Min(), OpId::Min(), /* reseed_required= */ true, /* leader_term= */ 1, kPgTsIndex));
+  ASSERT_OK(WaitFor(
+      [this, bootstraps_before] {
+        return CopyCounter(METRIC_local_catalog_bootstraps, kPgTsIndex) > bootstraps_before;
+      },
+      30s * kTimeMultiplier, "Copy on the Postgres tserver is rebuilt"));
+  ASSERT_OK(WaitForCopyState(CopyState::kOpen, kPgTsIndex));
+  ASSERT_FALSE(Copy(kPgTsIndex).safe_time().is_valid());
+  auto reads_before = MasterReadRpcs();
+  ASSERT_OK(conn.Fetch("SELECT * FROM local_catalog_stay_a"));
+  ASSERT_GT(MasterReadRpcs(), reads_before);
+
+  // The copy serves again. conn stays on the master.
+  ASSERT_OK(CatchUp());
+  reads_before = MasterReadRpcs();
+  ASSERT_OK(conn.Fetch("SELECT * FROM local_catalog_stay_b"));
+  ASSERT_GT(MasterReadRpcs(), reads_before);
+
+  // A new connection reads the copy.
+  reads_before = MasterReadRpcs();
+  auto new_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(new_conn.Fetch("SELECT * FROM local_catalog_stay_b"));
+  ASSERT_EQ(MasterReadRpcs(), reads_before);
 }
 
 }  // namespace yb::pgwrapper
