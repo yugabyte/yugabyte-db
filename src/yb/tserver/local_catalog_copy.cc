@@ -27,15 +27,19 @@
 
 #include "yb/rpc/lightweight_message.h"
 #include "yb/rpc/rpc_controller.h"
+#include "yb/rpc/sidecars.h"
 
 #include "yb/server/server_base.pb.h"
 #include "yb/server/server_base.proxy.h"
 
 #include "yb/tablet/operations/change_metadata_operation.h"
+#include "yb/tablet/read_result.h"
+#include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_peer.h"
 #include "yb/tablet/write_query.h"
 
 #include "yb/tserver/master_leader_poller.h"
+#include "yb/tserver/pg_client.messages.h"
 #include "yb/tserver/tablet_server.h"
 #include "yb/tserver/tserver.messages.h"
 #include "yb/tserver/ts_tablet_manager.h"
@@ -98,6 +102,13 @@ METRIC_DEFINE_gauge_uint64(server, local_catalog_apply_safe_time_lag_ms,
     "Local catalog apply safe time lag", yb::MetricUnit::kMilliseconds,
     "Milliseconds between the wall clock and the safe time the tserver's local catalog copy "
     "has certified, as of its last push.");
+METRIC_DEFINE_counter(server, local_catalog_reads_served,
+    "Local catalog reads served", yb::MetricUnit::kOperations,
+    "Number of catalog read requests that the tserver's local catalog copy answered.");
+METRIC_DEFINE_counter(server, local_catalog_reads_to_master,
+    "Local catalog reads to master", yb::MetricUnit::kOperations,
+    "Number of catalog read requests outside a DDL that went to the master and not to the "
+    "tserver's local catalog copy.");
 
 using namespace std::literals;
 
@@ -122,7 +133,9 @@ struct LocalCatalogCopy::Metrics {
         apply_batches(METRIC_local_catalog_apply_batches.Instantiate(entity)),
         apply_errors(METRIC_local_catalog_apply_errors.Instantiate(entity)),
         apply_safe_time_lag_ms(
-            METRIC_local_catalog_apply_safe_time_lag_ms.Instantiate(entity, 0)) {}
+            METRIC_local_catalog_apply_safe_time_lag_ms.Instantiate(entity, 0)),
+        reads_served(METRIC_local_catalog_reads_served.Instantiate(entity)),
+        reads_to_master(METRIC_local_catalog_reads_to_master.Instantiate(entity)) {}
 
   scoped_refptr<AtomicGauge<int64_t>> state;
   scoped_refptr<Counter> bootstraps;
@@ -130,6 +143,8 @@ struct LocalCatalogCopy::Metrics {
   scoped_refptr<Counter> apply_batches;
   scoped_refptr<Counter> apply_errors;
   scoped_refptr<AtomicGauge<uint64_t>> apply_safe_time_lag_ms;
+  scoped_refptr<Counter> reads_served;
+  scoped_refptr<Counter> reads_to_master;
 };
 
 LocalCatalogCopy::LocalCatalogCopy(TabletServer* server, TSTabletManager* tablet_manager)
@@ -320,6 +335,84 @@ OpId LocalCatalogCopy::applied_op_id() const {
 HybridTime LocalCatalogCopy::safe_time() const {
   std::lock_guard lock(mutex_);
   return safe_time_;
+}
+
+bool LocalCatalogCopy::CanServeReadsUnlocked() const {
+  if (state_ != LocalCatalogCopyState::kOpen || !peer_ || !safe_time_.is_valid()) {
+    return false;
+  }
+  // The master pushes catalog changes only to tservers that hold the YSQL lease.
+  const auto lease = server_->GetYSQLLeaseInfo();
+  return lease.ok() && lease->IsLiveNow();
+}
+
+HybridTime LocalCatalogCopy::ReadableSafeTime() const {
+  std::lock_guard lock(mutex_);
+  return CanServeReadsUnlocked() ? safe_time_ : HybridTime::kInvalid;
+}
+
+Result<bool> LocalCatalogCopy::TryRead(
+    HybridTime read_time, CoarseTimePoint deadline, const PgPerformRequestMsg& req,
+    rpc::Sidecars& sidecars, PgPerformResponseMsg* resp) {
+  tablet::TabletPeerPtr peer;
+  {
+    std::lock_guard lock(mutex_);
+    // A snapshot that took its time from the clock is ahead of the copy.
+    if (!CanServeReadsUnlocked() || read_time > safe_time_) {
+      return false;
+    }
+    peer = peer_;
+  }
+  const auto tablet = peer->shared_tablet_maybe_null();
+  if (!tablet || req.ops().empty()) {
+    return false;
+  }
+  for (const auto& op : req.ops()) {
+    if (!op.has_read() || !tablet->metadata()->HasTable(op.read().table_id().ToBuffer())) {
+      return false;
+    }
+  }
+  // The copy is a one-voter group, so no other peer can hold a leader lease against it.
+  if (!tablet->SafeTime(tablet::RequireLease::kFalse, read_time, deadline).ok()) {
+    return false;
+  }
+  // Fails for a read time below the copy's history cutoff.
+  const auto read_op = tablet::ScopedReadOperation::Create(
+      tablet.get(), tablet::RequireLease::kFalse, ReadHybridTime::SingleTime(read_time));
+  if (!read_op.ok()) {
+    return false;
+  }
+
+  auto& arena = resp->arena();
+  // A catalog snapshot read is not part of a distributed transaction.
+  const auto& no_txn = *arena.NewArenaObject<TransactionMetadataMsg>();
+  const auto& no_subtxn = *arena.NewArenaObject<SubTransactionMetadataMsg>();
+  const docdb::ReadOperationData read_operation_data = {
+      .deadline = deadline,
+      .read_time = read_op->read_time(),
+  };
+  for (const auto& op : req.ops()) {
+    const auto table_info = VERIFY_RESULT(tablet->metadata()->GetTableInfo(op.read().table_id()));
+    tablet::PgsqlReadRequestResult result(arena, &sidecars.Start());
+    RETURN_NOT_OK(tablet->HandlePgsqlReadRequest(
+        read_operation_data, /* is_explicit_request_read_time= */ true, table_info, op.read(),
+        no_txn, no_subtxn, &result));
+    SCHECK(
+        !result.read_restart_data.is_valid(), IllegalState,
+        "Read restart requested by a local catalog read at a single read time");
+    result.response->set_rows_data_sidecar(narrow_cast<int32_t>(sidecars.Complete()));
+    if (result.response->has_paging_state()) {
+      // As on the master path: the session's read point gives the next page its read time.
+      result.response->mutable_paging_state()->clear_read_time();
+    }
+    resp->mutable_responses()->push_back_ref(result.response);
+  }
+  metrics_->reads_served->Increment();
+  return true;
+}
+
+void LocalCatalogCopy::NoteReadSentToMaster() {
+  metrics_->reads_to_master->Increment();
 }
 
 tablet::TabletPeerPtr LocalCatalogCopy::TEST_tablet_peer() const {

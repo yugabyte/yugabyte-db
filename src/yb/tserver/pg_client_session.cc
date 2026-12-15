@@ -73,6 +73,7 @@
 #include "yb/rpc/sidecars.h"
 #include "yb/rpc/scheduler.h"
 
+#include "yb/tserver/local_catalog_copy.h"
 #include "yb/tserver/pg_client.messages.h"
 #include "yb/tserver/pg_create_table.h"
 #include "yb/tserver/pg_mutation_counter.h"
@@ -116,6 +117,10 @@
 #include "yb/yql/pggate/util/pg_doc_data.h"
 
 using namespace std::chrono_literals;
+
+DEFINE_RUNTIME_bool(log_local_catalog_read_routing, false,
+    "Log, for each catalog read request outside a DDL, if the local catalog copy answered it or "
+    "why it went to the master.");
 
 DEFINE_RUNTIME_bool(report_ysql_ddl_txn_status_to_master, true,
                     "If set, at the end of DDL operation, the TServer will notify the YB-Master "
@@ -3933,6 +3938,123 @@ class PgClientSession::Impl {
     return Status::OK();
   }
 
+  // Whether the copy may answer this request's catalog reads. A DDL backend has catalog rows
+  // that only the master holds.
+  template <class OptionsPB>
+  bool MayReadCatalogFromCopy(
+      const OptionsPB& options, PgClientSessionKind kind, const client::YBTransactionPtr& txn) {
+    if (catalog_read_from_master_) {
+      return false;
+    }
+    // A SERIALIZABLE transaction's catalog reads have no single read time.
+    if ((txn && txn->isolation() == SERIALIZABLE_ISOLATION) || options.ddl_mode() ||
+        options.ddl_use_regular_transaction_block() ||
+        options.yb_non_ddl_txn_for_sys_tables_allowed()) {
+      return false;
+    }
+    // Connection-start reads use the legacy catalog session.
+    return kind == PgClientSessionKind::kLegacyCatalog ||
+           (kind == PgClientSessionKind::kPlain && options.uses_catalog_snapshot());
+  }
+
+  // Whether the request is a catalog read outside a DDL.
+  template <class OptionsPB>
+  bool IsCatalogReadForCopy(const OptionsPB& options) {
+    return !options.ddl_mode() && !options.ddl_use_regular_transaction_block() &&
+           !options.yb_non_ddl_txn_for_sys_tables_allowed() &&
+           !options.use_historical_read_session() &&
+           (options.use_legacy_catalog_session() || options.uses_catalog_snapshot());
+  }
+
+  // Whether the request is a catalog read outside a DDL and the copy can serve reads now.
+  template <class OptionsPB>
+  bool CopyServesCatalogReads(const OptionsPB& options) {
+    auto* copy = context_.tablet_server.local_catalog_copy();
+    if (!copy || catalog_read_from_master_ || !IsCatalogReadForCopy(options)) {
+      return false;
+    }
+    if (!copy->ReadableSafeTime().is_valid()) {
+      catalog_read_from_master_ = true;
+      return false;
+    }
+    return true;
+  }
+
+  // Answers a request of catalog reads from the copy. Returns false when the request must go to
+  // the master.
+  // One line per catalog read request outside a DDL: where it went and why.
+  void LogCatalogReadRouting(const PgPerformRequestMsg& req, const std::string& routing) {
+    if (!FLAGS_log_local_catalog_read_routing && !VLOG_IS_ON(2)) {
+      return;
+    }
+    std::string tables;
+    for (const auto& op : req.ops()) {
+      tables += (op.has_read() ? op.read().table_id() : op.write().table_id()).ToBuffer() + " ";
+    }
+    LOG_WITH_PREFIX(INFO) << "Local catalog read routing: " << routing << "; tables: " << tables;
+  }
+
+  Result<bool> TryServeCatalogReadsLocally(
+      const PerformQueryDataPtr& data, const SetupSessionResult& setup_session_result,
+      CoarseTimePoint deadline) {
+    auto* copy = context_.tablet_server.local_catalog_copy();
+    const auto& options = data->req.options();
+    const auto& session_data = setup_session_result.session_data;
+    const auto kind = setup_session_result.kind;
+    if (!copy || !IsCatalogReadForCopy(options)) {
+      return false;
+    }
+    const auto to_master = [this, copy, &data](const char* reason) {
+      copy->NoteReadSentToMaster();
+      LogCatalogReadRouting(data->req, Format("to master: $0", reason));
+      return false;
+    };
+    if (catalog_read_from_master_) {
+      return to_master("the session stays on the master");
+    }
+    if (!MayReadCatalogFromCopy(options, kind, session_data.transaction)) {
+      return to_master("SERIALIZABLE transaction");
+    }
+    // A request that took the response cache path has to fill its cache entry.
+    if (data->cache_setter) {
+      return to_master("the request took the response cache path");
+    }
+    // The legacy catalog session sends back the read time that its first request got.
+    if (kind != PgClientSessionKind::kLegacyCatalog &&
+        options.read_time_options().has_read_time()) {
+      return to_master("explicit read time");
+    }
+    const auto read_time = session_data.session->read_point()->GetReadTime();
+    if (!read_time) {
+      return to_master("no read time");
+    }
+    const auto served = copy->TryRead(
+        read_time.read, deadline, data->req, data->sidecars, &data->resp);
+    if (served.ok() && !*served) {
+      catalog_read_from_master_ = true;
+      return to_master("the copy cannot serve the request");
+    }
+    if (!served.ok()) {
+      StatusToPB(served.status(), data->resp.mutable_status());
+      data->sidecars.Reset();
+    }
+    if (data->resp.has_catalog_read_time()) {
+      // As on the master path: the next page of a connection-start read keeps this read time.
+      for (auto& op_resp : *data->resp.mutable_responses()) {
+        if (op_resp.has_paging_state()) {
+          *op_resp.mutable_paging_state()->mutable_read_time() = data->resp.catalog_read_time();
+        }
+      }
+    }
+    LogCatalogReadRouting(data->req, Format(
+        "served by the copy at $0, status: $1", read_time.read,
+        served.ok() ? Status::OK() : served.status()));
+    PgResponseCache::EndConnectionPrefetchClaim(data->resp, data->completes_prefetch_token);
+    data->SendResponse();
+    RefreshHistoryRetentionPinFromSharedMemory();
+    return true;
+  }
+
   Status DoPerform(
       const PgTablesQueryResult& tables, const PerformQueryDataPtr& data, CoarseTimePoint deadline,
       rpc::RpcContext* context = nullptr) {
@@ -4003,7 +4125,9 @@ class PgClientSession::Impl {
       prefetch_fill_token_.reset();
     }
 
-    if (options.has_caching_info()) {
+    // While the copy serves catalog reads, they do not go through the response cache.
+    const auto copy_serves = CopyServesCatalogReads(options);
+    if (options.has_caching_info() && !copy_serves) {
       VLOG_WITH_PREFIX(3)
           << "Executing read from response cache for session " << data->req.session_id();
       data->cache_setter = VERIFY_RESULT(response_cache().Get(
@@ -4101,6 +4225,10 @@ class PgClientSession::Impl {
       }
     }
     ADOPT_TRACE(trace.get());
+
+    if (VERIFY_RESULT(TryServeCatalogReadsLocally(data, setup_session_result, deadline))) {
+      return Status::OK();
+    }
 
     data->used_read_time_applier = MakeUsedReadTimeApplier(setup_session_result, data->req);
     // MakeUsedReadTimeApplier has set plain_session_used_read_time_.pending_update, so the next
@@ -4518,8 +4646,19 @@ class PgClientSession::Impl {
         RSTATUS_DCHECK(
           options.uses_catalog_snapshot() || !(txn && txn->isolation() == SERIALIZABLE_ISOLATION),
           IllegalState, "Clamping applies to SERIALIZABLE txns only for catalog snapshot reads.");
-        session.read_point()->SetCurrentReadTime(ClampUncertaintyWindow::kTrue);
-        VLOG_WITH_PREFIX(2) << "Clamping read time to " << session.read_point()->GetReadTime();
+        auto* copy = context_.tablet_server.local_catalog_copy();
+        const auto copy_safe_time = copy && MayReadCatalogFromCopy(options, kind, txn)
+            ? copy->ReadableSafeTime() : HybridTime::kInvalid;
+        if (copy_safe_time.is_valid()) {
+          // The copy holds every catalog change up to its safe time.
+          session.SetReadPoint(ReadHybridTime::SingleTime(copy_safe_time));
+          VLOG_WITH_PREFIX(2) << "Read time from the local catalog copy: " << copy_safe_time
+                              << ", read_time_serial_no: " << read_time_serial_no
+                              << ", session kind: " << kind;
+        } else {
+          session.read_point()->SetCurrentReadTime(ClampUncertaintyWindow::kTrue);
+          VLOG_WITH_PREFIX(2) << "Clamping read time to " << session.read_point()->GetReadTime();
+        }
       }
 
       // After clamping, so a clamped read keeps its empty uncertainty window. A reset read point
@@ -5395,6 +5534,9 @@ class PgClientSession::Impl {
   std::array<SessionData, kPgClientSessionKindMapSize> sessions_;
   uint64_t txn_serial_no_ = 0;
   uint64_t read_time_serial_no_ = 0;
+  // Set when a catalog read that the copy may answer went to the master because the copy could
+  // not serve. The session then stays on the master: the copy can come back with an older state.
+  std::atomic<bool> catalog_read_from_master_{false};
   ReadPointHistory read_point_history_;
   std::optional<uint64_t> saved_priority_;
   TransactionMetadata ddl_txn_metadata_;
