@@ -265,6 +265,12 @@ typedef enum VarReturningType
 
 typedef struct Var
 {
+	/*
+	 * YB: custom_read_write to skip varnullingrels and varreturningtype at
+	 * expression version 15
+	 */
+	pg_node_attr(custom_read_write)
+
 	Expr		xpr;
 
 	/*

@@ -413,7 +413,12 @@ yb_can_pushdown_func(Oid funcid)
 	 * Check for mixed mode whitelist at the end, in case we accidentally
 	 * whitelisted something that is disallowed for a reason above.
 	 */
-	if (result && yb_major_version_upgrade_compatibility == 11)
+	/*
+	 * None of the functions on the list changed or was removed between PG15
+	 * and PG19, so the list for 11 serves 15 too.
+	 */
+	if (result && (yb_major_version_upgrade_compatibility == 11 ||
+				   yb_major_version_upgrade_compatibility == 15))
 	{
 		for (int i = 0; i < yb_funcs_safe_for_mixed_mode_pushdown_count; ++i)
 		{
@@ -509,6 +514,16 @@ yb_pushdown_walker(Node *node, List **colrefs)
 					if (var_expr->vartype == NAMEOID)
 						return true;
 				}
+				else if (yb_major_version_upgrade_compatibility == 15)
+				{
+					/*
+					 * At expression version 15, _outVar() skips the fields
+					 * PG16 and PG18 added, so they must have their defaults.
+					 */
+					if (!bms_is_empty(var_expr->varnullingrels) ||
+						var_expr->varreturningtype != VAR_RETURNING_DEFAULT)
+						return true;
+				}
 				else if (yb_major_version_upgrade_compatibility > 0)
 				{
 					/* YB_UPGRADE: Handle this case for each new PG version. */
@@ -586,13 +601,16 @@ yb_pushdown_walker(Node *node, List **colrefs)
 				if (!yb_enable_saop_pushdown)
 					return true;
 
-				/* ScalarArrayOpExprs changed serialization in PG15. */
+				/*
+				 * ScalarArrayOpExprs changed serialization in PG15, and not
+				 * again by PG19.
+				 */
 				if (yb_major_version_upgrade_compatibility == 11)
 				{
 					if (!yb_mixed_mode_saop_pushdown)
 						return true;
 				}
-				else if (yb_major_version_upgrade_compatibility > 0)
+				else if (yb_major_version_upgrade_compatibility > 15)
 					/* YB_UPGRADE: Handle this case for each new PG version. */
 					Assert(false);
 
@@ -620,10 +638,10 @@ yb_pushdown_walker(Node *node, List **colrefs)
 			{
 				CaseExpr   *case_expr = castNode(CaseExpr, node);
 
-				/* CaseExprs changed serialization in PG15 */
+				/* CaseExprs changed serialization in PG15, and not again by PG19 */
 				if (yb_major_version_upgrade_compatibility == 11)
 					return true;
-				else if (yb_major_version_upgrade_compatibility > 0)
+				else if (yb_major_version_upgrade_compatibility > 15)
 					/* YB_UPGRADE: Handle this case for each new PG version. */
 					Assert(false);
 
@@ -712,6 +730,15 @@ YbCanPushdownExpr(Expr *pg_expr, List **colrefs, Oid relid)
 		 * we handle that, disable pushdown for all system tables.
 		 */
 		if (OidIsValid(relid) && IsCatalogRelationOid(relid))
+			return false;
+	}
+	else if (yb_major_version_upgrade_compatibility == 15)
+	{
+		/*
+		 * System attributes are the same in PG15 and PG19, so unlike 11,
+		 * catalog tables need no exception.
+		 */
+		if (!yb_mixed_mode_expression_pushdown)
 			return false;
 	}
 	else if (yb_major_version_upgrade_compatibility > 0)
