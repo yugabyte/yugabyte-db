@@ -120,8 +120,29 @@ struct ReadOutcome {
   std::vector<DecodedCell> cells;
   std::vector<uint8_t> paging_state;
   uint64_t used_read_time_ht = 0;
+  // Every op of the batch, in op order.
+  std::vector<ReadOutcome> ops;
 };
 
+void DecodeReadOp(const ybthin_read_op_result& op, ReadOutcome* out) {
+  out->n_rows = op.n_rows;
+  out->n_cols = op.n_cols;
+  out->cells.resize(op.n_rows * op.n_cols);
+  for (size_t idx = 0; idx < out->cells.size(); ++idx) {
+    const ybthin_cell& src = op.cells[idx];
+    DecodedCell& dst = out->cells[idx];
+    dst.tag = src.tag;
+    dst.int_value = src.int_value;
+    if (src.bytes && src.bytes_len) {
+      dst.bytes.assign(reinterpret_cast<const char*>(src.bytes), src.bytes_len);
+    }
+  }
+  if (op.paging_state) {
+    out->paging_state.assign(op.paging_state, op.paging_state + op.paging_state_len);
+  }
+}
+
+// Decodes every op of a batch into `ops`; `out` itself carries op 0, for single-op callers.
 void OnReadDone(void* ctx, ybthin_status status, ybthin_read_result* result) {
   auto* promise = static_cast<std::promise<ReadOutcome>*>(ctx);
   ReadOutcome out;
@@ -132,58 +153,12 @@ void OnReadDone(void* ctx, ybthin_status status, ybthin_read_result* result) {
   }
   if (result) {
     out.used_read_time_ht = result->used_read_time_ht;
-    // This test drives a single-op batch, so read results[0].
     if (result->n_ops > 0) {
-      const ybthin_read_op_result& op = result->results[0];
-      out.n_rows = op.n_rows;
-      out.n_cols = op.n_cols;
-      out.cells.resize(op.n_rows * op.n_cols);
-      for (size_t idx = 0; idx < out.cells.size(); ++idx) {
-        const ybthin_cell& src = op.cells[idx];
-        DecodedCell& dst = out.cells[idx];
-        dst.tag = src.tag;
-        dst.int_value = src.int_value;
-        if (src.bytes && src.bytes_len) {
-          dst.bytes.assign(reinterpret_cast<const char*>(src.bytes), src.bytes_len);
-        }
-      }
-      if (op.paging_state) {
-        out.paging_state.assign(op.paging_state, op.paging_state + op.paging_state_len);
-      }
+      DecodeReadOp(result->results[0], &out);
     }
-    ybthin_read_result_free(result);
-  }
-  promise->set_value(std::move(out));
-}
-
-// Bridges an async shim read of a multi-op batch to a future: per op, its column-0 integers and
-// its paging state.
-struct BatchOutcome {
-  ybthin_status_code code = YBTHIN_OTHER;
-  std::string message;
-  std::vector<std::vector<int64_t>> values;
-  std::vector<std::vector<uint8_t>> paging_states;
-};
-
-void OnBatchReadDone(void* ctx, ybthin_status status, ybthin_read_result* result) {
-  auto* promise = static_cast<std::promise<BatchOutcome>*>(ctx);
-  BatchOutcome out;
-  out.code = status.code;
-  if (status.message) {
-    out.message = status.message;
-    ybthin_string_free(status.message);
-  }
-  if (result) {
+    out.ops.resize(result->n_ops);
     for (size_t op_idx = 0; op_idx < result->n_ops; ++op_idx) {
-      const ybthin_read_op_result& op = result->results[op_idx];
-      auto& values = out.values.emplace_back();
-      for (size_t row = 0; row < op.n_rows; ++row) {
-        values.push_back(op.cells[row * op.n_cols].int_value);
-      }
-      auto& paging_state = out.paging_states.emplace_back();
-      if (op.paging_state) {
-        paging_state.assign(op.paging_state, op.paging_state + op.paging_state_len);
-      }
+      DecodeReadOp(result->results[op_idx], &out.ops[op_idx]);
     }
     ybthin_read_result_free(result);
   }
@@ -1508,7 +1483,8 @@ TEST_F(PgThinClientTest, BatchedScansContinueAcrossATabletBoundary) {
   constexpr size_t kNumOps = std::size(kLimits);
   std::vector<std::vector<uint8_t>> paging_states(kNumOps);
   std::vector<std::vector<int64_t>> seen(kNumOps);
-  std::vector<size_t> active = {0, 1};
+  std::vector<size_t> active(kNumOps);
+  std::iota(active.begin(), active.end(), 0);
   for (int round = 1; !active.empty(); ++round) {
     SCOPED_TRACE(Format("round $0", round));
     ASSERT_LT(round, 100) << "paging did not terminate";
@@ -1525,27 +1501,29 @@ TEST_F(PgThinClientTest, BatchedScansContinueAcrossATabletBoundary) {
       op.paging_state_in_len = paging_state.size();
       ops.push_back(op);
     }
-    std::promise<BatchOutcome> promise;
+    std::promise<ReadOutcome> promise;
     auto future = promise.get_future();
     ybthin_read_async(
-        client.get(), ops.data(), ops.size(), /* options= */ nullptr, &OnBatchReadDone, &promise);
+        client.get(), ops.data(), ops.size(), /* options= */ nullptr, &OnReadDone, &promise);
     auto out = future.get();
     ASSERT_EQ(out.code, YBTHIN_OK) << out.message;
-    ASSERT_EQ(out.values.size(), active.size());
+    ASSERT_EQ(out.ops.size(), active.size());
     if (round == 1) {
-      ASSERT_EQ(out.values[0].size(), 10U) << "the first scan should end at the tablet boundary";
-      ASSERT_EQ(out.values[1].size(), kLimits[1]);
-      ASSERT_FALSE(out.paging_states[0].empty());
-      ASSERT_FALSE(out.paging_states[1].empty());
+      ASSERT_EQ(out.ops[0].n_rows, 10U) << "the first scan should end at the tablet boundary";
+      ASSERT_EQ(out.ops[1].n_rows, kLimits[1]);
+      ASSERT_FALSE(out.ops[0].paging_state.empty());
+      ASSERT_FALSE(out.ops[1].paging_state.empty());
       // Written after the batch's snapshot, so neither scan may see it.
       ASSERT_OK(conn.ExecuteFormat("INSERT INTO rs VALUES ($0, $0)", kRowAfter));
     }
     std::vector<size_t> next;
     for (size_t slot = 0; slot < active.size(); ++slot) {
       const auto op_idx = active[slot];
-      auto& values = out.values[slot];
-      seen[op_idx].insert(seen[op_idx].end(), values.begin(), values.end());
-      paging_states[op_idx] = std::move(out.paging_states[slot]);
+      auto& op_out = out.ops[slot];
+      for (const auto& cell : op_out.cells) {
+        seen[op_idx].push_back(cell.int_value);
+      }
+      paging_states[op_idx] = std::move(op_out.paging_state);
       if (!paging_states[op_idx].empty()) {
         next.push_back(op_idx);
       }
