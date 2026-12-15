@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression][coverage-loss] 11 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 \getenv abs_srcdir PG_ABS_SRCDIR
 \set filename :abs_srcdir '/yb_commands/parameterized_query.sql'
 \i :filename
@@ -211,16 +214,38 @@ CREATE UNIQUE INDEX ON test_include (c1) include (c2);
 \d test_include
 DROP INDEX test_include_c1_c2_idx;
 DELETE FROM test_include WHERE c1 = 1 AND c2 = 2;
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE UNIQUE INDEX ON test_include (c1) include (c2);
+RESET yb_enable_cbo;
 \set query ':P SELECT c1, c2 FROM test_include WHERE c1 = 1;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Only Scan -> Seq Scan. Index test_include_c1_c2_idx is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexOnlyScan(test_include test_include_c1_c2_idx) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF) SELECT c1, c2 FROM test_include WHERE c1 = 1;
+--            QUERY PLAN
+--    Seq Scan on test_include
+--      Storage Filter: (c1 = 1)
+--   (2 rows)
+--   SELECT c1, c2 FROM test_include WHERE c1 = 1;
+--    c1 | c2
+--     1 |  1
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 \d test_include
 -- Verify the included column is updated in both the base table and the index. Use WHERE condition
 -- on c1 below to force the scan on the index vs. base table. Select the non-included column c3 in
 -- the other case to force the use of sequential scan on the base table.
 UPDATE test_include SET c2 = 22 WHERE c1 = 2;
 \set query ':P SELECT c1, c2 FROM test_include WHERE c1 > 0 ORDER BY c2;'
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode. An index build above runs with legacy_mode and writes
+-- no reltuples. Without reltuples this statement gives another output with yb_enable_cbo = on.
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 \set query ':P SELECT * FROM test_include ORDER BY c2;'
 \i :run_query
 UPDATE test_include SET c2 = NULL WHERE c1 = 1;
@@ -292,8 +317,12 @@ CREATE DATABASE colocation_test colocation = true;
 \c colocation_test
 CREATE TABLE test_method (r1 int, r2 int, v1 int, v2 int,
   PRIMARY KEY (r1, r2));
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE INDEX ON test_method (r1 NULLS FIRST);
 CREATE INDEX ON test_method (r1 NULLS LAST);
+RESET yb_enable_cbo;
 \d test_method
 \c yugabyte
 DROP DATABASE colocation_test;
@@ -336,23 +365,140 @@ INSERT INTO test_method VALUES
 \set query ':P SELECT * FROM test_method WHERE h1 = 1 AND h2 = 1 ORDER BY r1, r2;'
 \i :run_query
 \set query ':P SELECT * FROM test_method ORDER BY r1, r2;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Seq Scan, Sort -> Incremental Sort, Index Scan.
+-- Suggested hint to keep the legacy plan (not verified): /*+ SeqScan(test_method) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF) SELECT * FROM test_method ORDER BY r1, r2;
+--                                 QUERY PLAN
+--    Incremental Sort
+--      Sort Key: r1, r2
+--      Presorted Key: r1
+--      ->  Index Scan Backward using test_method_r1_r2_idx2 on test_method
+--   (4 rows)
+--   SELECT * FROM test_method ORDER BY r1, r2;
+--    h1 | h2 | r1 | r2 | v1 | v2
+--     1 |  2 |  1 |  1 |  5 | 15
+--     1 |  1 |  1 |  1 |  1 | 11
+--     2 |  0 |  1 |  1 |  9 | 19
+--     1 |  2 |  1 |  2 |  6 | 16
+--     1 |  1 |  1 |  2 |  2 | 12
+--     2 |  1 |  1 |  2 | 10 | 20
+--     1 |  2 |  2 |  1 |  7 | 17
+--     1 |  1 |  2 |  1 |  3 | 13
+--     1 |  2 |  2 |  2 |  8 | 18
+--     1 |  1 |  2 |  2 |  4 | 14
+--   (10 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 \set query ':P SELECT * FROM test_method WHERE v1 > 5 ORDER BY v1, v2;'
 \i :run_query
 \set query ':P SELECT * FROM test_method WHERE h2 = 2 ORDER BY r1, r2;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan output changes with yb_enable_cbo = on. The node types are the same. Join order, conditions or counters differ. Index test_method_h2_r2_r1_idx is no longer used (now test_method_pkey).
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(test_method test_method_h2_r2_r1_idx) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF) SELECT * FROM test_method WHERE h2 = 2 ORDER BY r1, r2;
+--                          QUERY PLAN
+--    Sort
+--      Sort Key: r1, r2
+--      ->  Index Scan using test_method_pkey on test_method
+--            Index Cond: (h2 = 2)
+--   (4 rows)
+--   SELECT * FROM test_method WHERE h2 = 2 ORDER BY r1, r2;
+--    h1 | h2 | r1 | r2 | v1 | v2
+--     1 |  2 |  1 |  1 |  5 | 15
+--     1 |  2 |  1 |  2 |  6 | 16
+--     1 |  2 |  2 |  1 |  7 | 17
+--     1 |  2 |  2 |  2 |  8 | 18
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 \set query ':P SELECT * FROM test_method WHERE h2 = 1 AND h1 = 1 ORDER BY r2 DESC, r1;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: the plan adds Sort. Index test_method_h2_h1_r2_r1_idx is no longer used (now test_method_pkey).
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(test_method test_method_h2_h1_r2_r1_idx) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF) SELECT * FROM test_method WHERE h2 = 1 AND h1 = 1 ORDER BY r2 DESC, r1;
+--                          QUERY PLAN
+--    Sort
+--      Sort Key: r2 DESC, r1
+--      ->  Index Scan using test_method_pkey on test_method
+--            Index Cond: ((h1 = 1) AND (h2 = 1))
+--   (4 rows)
+--   SELECT * FROM test_method WHERE h2 = 1 AND h1 = 1 ORDER BY r2 DESC, r1;
+--    h1 | h2 | r1 | r2 | v1 | v2
+--     1 |  1 |  1 |  2 |  2 | 12
+--     1 |  1 |  2 |  2 |  4 | 14
+--     1 |  1 |  1 |  1 |  1 | 11
+--     1 |  1 |  2 |  1 |  3 | 13
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 \set query ':P SELECT * FROM test_method WHERE h2 = 1 AND h1 = 1 ORDER BY r2, r1;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: the plan adds Sort. Index test_method_h1_h2_r2_r1_idx is no longer used (now test_method_pkey).
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(test_method test_method_h1_h2_r2_r1_idx) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF) SELECT * FROM test_method WHERE h2 = 1 AND h1 = 1 ORDER BY r2, r1;
+--                          QUERY PLAN
+--    Sort
+--      Sort Key: r2, r1
+--      ->  Index Scan using test_method_pkey on test_method
+--            Index Cond: ((h1 = 1) AND (h2 = 1))
+--   (4 rows)
+--   SELECT * FROM test_method WHERE h2 = 1 AND h1 = 1 ORDER BY r2, r1;
+--    h1 | h2 | r1 | r2 | v1 | v2
+--     1 |  1 |  1 |  1 |  1 | 11
+--     1 |  1 |  2 |  1 |  3 | 13
+--     1 |  1 |  1 |  2 |  2 | 12
+--     1 |  1 |  2 |  2 |  4 | 14
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 \set query ':P SELECT * FROM test_method WHERE h2 % 8 = 2 AND h1 = 1 ORDER BY r2, r1;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: the plan adds Sort. Index test_method_h1_expr_r2_r1_idx is no longer used (now test_method_pkey).
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(test_method test_method_h1_expr_r2_r1_idx) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF) SELECT * FROM test_method WHERE h2 % 8 = 2 AND h1 = 1 ORDER BY r2, r1;
+--                          QUERY PLAN
+--    Sort
+--      Sort Key: r2, r1
+--      ->  Index Scan using test_method_pkey on test_method
+--            Index Cond: (h1 = 1)
+--            Storage Filter: ((h2 % 8) = 2)
+--   (5 rows)
+--   SELECT * FROM test_method WHERE h2 % 8 = 2 AND h1 = 1 ORDER BY r2, r1;
+--    h1 | h2 | r1 | r2 | v1 | v2
+--     1 |  2 |  1 |  1 |  5 | 15
+--     1 |  2 |  2 |  1 |  7 | 17
+--     1 |  2 |  1 |  2 |  6 | 16
+--     1 |  2 |  2 |  2 |  8 | 18
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 -- Test update using a hash index
 \set query ':P UPDATE test_method SET v2 = v2 + 10 WHERE h2 = 2;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan output changes with yb_enable_cbo = on. The node types are the same. Join order, conditions or counters differ. Index test_method_h2_r2_r1_idx is no longer used (now test_method_pkey).
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(test_method test_method_h2_r2_r1_idx) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF) UPDATE test_method SET v2 = v2 + 10 WHERE h2 = 2;
+--                          QUERY PLAN
+--    Update on test_method
+--      ->  Index Scan using test_method_pkey on test_method
+--            Index Cond: (h2 = 2)
+--   (3 rows)
+--   UPDATE test_method SET v2 = v2 + 10 WHERE h2 = 2;
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 SELECT * FROM test_method ORDER BY h1, h2;
+-- TODO(#29196): [plan-regression] Row order changes with yb_enable_cbo = on. Suggested fix: add ORDER BY.
+SET yb_enable_cbo = legacy_mode;
 SELECT * FROM test_method ORDER BY r1, r2;
+RESET yb_enable_cbo;
 
 -- Test delete using a unique index
 \set query ':P DELETE FROM test_method WHERE v1 = 5 AND v2 = 25;'
@@ -376,10 +522,28 @@ UPDATE test_method SET h2 = 257 WHERE h2 % 8 = 2 AND h1 = 1;
 INSERT INTO test_method VALUES (1, 10, 2, 2, 8, 100);
 
 -- Test hash with extra parenthesis on a single column
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE INDEX ON test_method ((h2) HASH);
+RESET yb_enable_cbo;
 \d test_method
 \set query ':P SELECT * FROM test_method WHERE h2 = 258;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan output changes with yb_enable_cbo = on. The node types are the same. Join order, conditions or counters differ. Index test_method_h2_idx is no longer used (now test_method_pkey).
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(test_method test_method_h2_idx) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF) SELECT * FROM test_method WHERE h2 = 258;
+--                       QUERY PLAN
+--    Index Scan using test_method_pkey on test_method
+--      Index Cond: (h2 = 258)
+--   (2 rows)
+--   SELECT * FROM test_method WHERE h2 = 258;
+--    h1 | h2  | r1 | r2 | v1 | v2
+--     2 | 258 |  1 |  2 | 10 | 20
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 DROP TABLE test_method;
 
 -- Test more HASH key cases in PRIMARY KEY
@@ -476,13 +640,39 @@ set yb_enable_create_with_table_oid=0;
 CREATE TABLE test_index_nonconcurrently (i INT, t TEXT);
 INSERT INTO test_index_nonconcurrently VALUES (generate_series(1, 10), 'a');
 
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE INDEX NONCONCURRENTLY ON test_index_nonconcurrently (i);
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Only Scan -> Seq Scan. Index test_index_nonconcurrently_i_idx is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexOnlyScan(test_index_nonconcurrently test_index_nonconcurrently_i_idx) */
+-- Output with yb_enable_cbo = on:
+--                  QUERY PLAN
+--    Seq Scan on test_index_nonconcurrently
+--      Storage Filter: (i = 1)
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT i FROM test_index_nonconcurrently WHERE i = 1;
+RESET yb_enable_cbo;
 SELECT * FROM test_index_nonconcurrently WHERE i = 1;
 DROP INDEX test_index_nonconcurrently_i_idx;
 
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE UNIQUE INDEX NONCONCURRENTLY ON test_index_nonconcurrently (i);
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Only Scan -> Seq Scan. Index test_index_nonconcurrently_i_idx is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexOnlyScan(test_index_nonconcurrently test_index_nonconcurrently_i_idx) */
+-- Output with yb_enable_cbo = on:
+--                  QUERY PLAN
+--    Seq Scan on test_index_nonconcurrently
+--      Storage Filter: (i = 1)
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT i FROM test_index_nonconcurrently WHERE i = 1;
+RESET yb_enable_cbo;
 INSERT INTO test_index_nonconcurrently VALUES (1, 'b');
 DROP INDEX test_index_nonconcurrently_i_idx;
 

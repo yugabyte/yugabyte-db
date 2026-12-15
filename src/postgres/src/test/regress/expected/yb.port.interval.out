@@ -1,3 +1,6 @@
+-- YB: TODO(#29196): [plan-regression] 1 statements change with yb_enable_cbo = on.
+-- YB: Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- YB: around a statement once it is fixed.
 --
 -- INTERVAL
 --
@@ -2128,6 +2131,8 @@ SELECT timetz '11:27:42' - interval 'infinity';
 ERROR:  cannot subtract infinite interval from time
 SELECT timetz '11:27:42' - interval '-infinity';
 ERROR:  cannot subtract infinite interval from time
+-- YB: TODO(#29196): [plan-regression] Row order changes with yb_enable_cbo = on. Suggested fix: add ORDER BY.
+SET yb_enable_cbo = legacy_mode;
 SELECT lhst.i lhs,
     rhst.i rhs,
     lhst.i < rhst.i AS lt,
@@ -2148,6 +2153,7 @@ SELECT lhst.i lhs,
  -infinity | @ 1 year 2 days 3 hours | t  | t  | f  | f  | f  | t
 (6 rows)
 
+RESET yb_enable_cbo;
 SELECT i AS interval,
     -i AS um,
     i * 2.0 AS mul,

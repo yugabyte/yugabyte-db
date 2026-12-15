@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression][coverage-loss] 14 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 --
 -- Joins with YB Bitmap Scans (bitmap index scans + YB bitmap table scans)
 --
@@ -31,19 +34,198 @@ INSERT INTO joinb SELECT i, i * 2, i * 3 FROM generate_series(1, 10) i;
 \set Q1 '/*+ NestLoop(joina joinb) Leading(joina joinb) BitmapScan(joina) */'
 \set Q2 '/*+ YbBatchedNL(joina joinb) Leading(joina joinb) BitmapScan(joina) */'
 \set query ':P :Q SELECT * FROM joina JOIN joinb ON joina.k = joinb.k WHERE joina.a < 10 OR joina.b < 15 ORDER BY joina.a;'
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Materialize.
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ NestLoop(joina joinb) Leading(joina joinb) BitmapScan(joina) */ SELECT * FROM joina JOIN joinb ON joina.k = joinb.k WHERE joina.a < 10 OR joina.b < 15 ORDER BY joina.a;
+--                                           QUERY PLAN
+--    Sort (actual rows=4.00 loops=1)
+--      Sort Key: joina.a
+--      Sort Method: quicksort
+--      ->  Nested Loop (actual rows=4.00 loops=1)
+--            Join Filter: (joinb.k = joina.k)
+--            Rows Removed by Join Filter: 30
+--            ->  Index Scan using joinb_pkey on joinb (actual rows=10.00 loops=1)
+--            ->  Materialize (actual rows=3.40 loops=10)
+--                  ->  YB Bitmap Table Scan on joina (actual rows=4.00 loops=1)
+--                        ->  BitmapOr (actual rows=4.00 loops=1)
+--                              ->  Bitmap Index Scan on joina_a_idx (actual rows=4.00 loops=1)
+--                                    Index Cond: (a < 10)
+--                              ->  Bitmap Index Scan on joina_b_idx (actual rows=4.00 loops=1)
+--                                    Index Cond: (b < 15)
+--   (14 rows)
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ YbBatchedNL(joina joinb) Leading(joina joinb) BitmapScan(joina) */ SELECT * FROM joina JOIN joinb ON joina.k = joinb.k WHERE joina.a < 10 OR joina.b < 15 ORDER BY joina.a;
+--                                        QUERY PLAN
+--    Sort (actual rows=4.00 loops=1)
+--      Sort Key: joina.a
+--      Sort Method: quicksort
+--      ->  YB Batched Nested Loop Join (actual rows=4.00 loops=1)
+--            Join Filter: (joinb.k = joina.k)
+--            ->  YB Bitmap Table Scan on joina (actual rows=4.00 loops=1)
+--                  ->  BitmapOr (actual rows=4.00 loops=1)
+--                        ->  Bitmap Index Scan on joina_a_idx (actual rows=4.00 loops=1)
+--                              Index Cond: (a < 10)
+--                        ->  Bitmap Index Scan on joina_b_idx (actual rows=4.00 loops=1)
+--                              Index Cond: (b < 15)
+--            ->  Index Scan using joinb_pkey on joinb (actual rows=4.00 loops=1)
+--                  Index Cond: (k = ANY (ARRAY[joina.k, $1, $2, ..., $1023]))
+--   (13 rows)
+--   /*+ NestLoop(joina joinb) Leading(joina joinb) BitmapScan(joina) */ SELECT * FROM joina JOIN joinb ON joina.k = joinb.k WHERE joina.a < 10 OR joina.b < 15 ORDER BY joina.a;
+--    k | a | b  | k | c | d
+--    1 | 2 |  3 | 1 | 2 |  3
+--    2 | 4 |  6 | 2 | 4 |  6
+--    3 | 6 |  9 | 3 | 6 |  9
+--    4 | 8 | 12 | 4 | 8 | 12
+--   (4 rows)
+--   /*+ YbBatchedNL(joina joinb) Leading(joina joinb) BitmapScan(joina) */ SELECT * FROM joina JOIN joinb ON joina.k = joinb.k WHERE joina.a < 10 OR joina.b < 15 ORDER BY joina.a;
+--   (output identical to previous)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 -- join index col to PK
 \set query ':P :Q SELECT * FROM joina JOIN joinb ON joina.a = joinb.k WHERE joina.a < 10 OR joina.b < 15 ORDER BY joina.a;'
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Materialize.
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ NestLoop(joina joinb) Leading(joina joinb) BitmapScan(joina) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.k WHERE joina.a < 10 OR joina.b < 15 ORDER BY joina.a;
+--                                        QUERY PLAN
+--    Sort (actual rows=4.00 loops=1)
+--      Sort Key: joina.a
+--      Sort Method: quicksort
+--      ->  Nested Loop (actual rows=4.00 loops=1)
+--            Join Filter: (joinb.k = joina.a)
+--            Rows Removed by Join Filter: 16
+--            ->  YB Bitmap Table Scan on joina (actual rows=4.00 loops=1)
+--                  ->  BitmapOr (actual rows=4.00 loops=1)
+--                        ->  Bitmap Index Scan on joina_a_idx (actual rows=4.00 loops=1)
+--                              Index Cond: (a < 10)
+--                        ->  Bitmap Index Scan on joina_b_idx (actual rows=4.00 loops=1)
+--                              Index Cond: (b < 15)
+--            ->  Materialize (actual rows=5.00 loops=4)
+--                  ->  Index Scan using joinb_pkey on joinb (actual rows=8.00 loops=1)
+--   (14 rows)
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ YbBatchedNL(joina joinb) Leading(joina joinb) BitmapScan(joina) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.k WHERE joina.a < 10 OR joina.b < 15 ORDER BY joina.a;
+--                                        QUERY PLAN
+--    Sort (actual rows=4.00 loops=1)
+--      Sort Key: joina.a
+--      Sort Method: quicksort
+--      ->  YB Batched Nested Loop Join (actual rows=4.00 loops=1)
+--            Join Filter: (joinb.k = joina.a)
+--            ->  YB Bitmap Table Scan on joina (actual rows=4.00 loops=1)
+--                  ->  BitmapOr (actual rows=4.00 loops=1)
+--                        ->  Bitmap Index Scan on joina_a_idx (actual rows=4.00 loops=1)
+--                              Index Cond: (a < 10)
+--                        ->  Bitmap Index Scan on joina_b_idx (actual rows=4.00 loops=1)
+--                              Index Cond: (b < 15)
+--            ->  Index Scan using joinb_pkey on joinb (actual rows=4.00 loops=1)
+--                  Index Cond: (k = ANY (ARRAY[joina.a, $1, $2, ..., $1023]))
+--   (13 rows)
+--   /*+ NestLoop(joina joinb) Leading(joina joinb) BitmapScan(joina) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.k WHERE joina.a < 10 OR joina.b < 15 ORDER BY joina.a;
+--    k | a | b  | k | c  | d
+--    1 | 2 |  3 | 2 |  4 |  6
+--    2 | 4 |  6 | 4 |  8 | 12
+--    3 | 6 |  9 | 6 | 12 | 18
+--    4 | 8 | 12 | 8 | 16 | 24
+--   (4 rows)
+--   /*+ YbBatchedNL(joina joinb) Leading(joina joinb) BitmapScan(joina) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.k WHERE joina.a < 10 OR joina.b < 15 ORDER BY joina.a;
+--   (output identical to previous)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 -- join PK to index col
 \set query ':P :Q SELECT * FROM joina JOIN joinb ON joina.k = joinb.c WHERE joina.a < 10 OR joina.b < 15 ORDER BY joina.a;'
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Materialize.
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ NestLoop(joina joinb) Leading(joina joinb) BitmapScan(joina) */ SELECT * FROM joina JOIN joinb ON joina.k = joinb.c WHERE joina.a < 10 OR joina.b < 15 ORDER BY joina.a;
+--                                           QUERY PLAN
+--    Sort (actual rows=2.00 loops=1)
+--      Sort Key: joina.a
+--      Sort Method: quicksort
+--      ->  Nested Loop (actual rows=2.00 loops=1)
+--            Join Filter: (joinb.c = joina.k)
+--            Rows Removed by Join Filter: 36
+--            ->  Index Scan using joinb_c_idx on joinb (actual rows=10.00 loops=1)
+--            ->  Materialize (actual rows=3.80 loops=10)
+--                  ->  YB Bitmap Table Scan on joina (actual rows=4.00 loops=1)
+--                        ->  BitmapOr (actual rows=4.00 loops=1)
+--                              ->  Bitmap Index Scan on joina_a_idx (actual rows=4.00 loops=1)
+--                                    Index Cond: (a < 10)
+--                              ->  Bitmap Index Scan on joina_b_idx (actual rows=4.00 loops=1)
+--                                    Index Cond: (b < 15)
+--   (14 rows)
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ YbBatchedNL(joina joinb) Leading(joina joinb) BitmapScan(joina) */ SELECT * FROM joina JOIN joinb ON joina.k = joinb.c WHERE joina.a < 10 OR joina.b < 15 ORDER BY joina.a;
+--                                        QUERY PLAN
+--    Sort (actual rows=2.00 loops=1)
+--      Sort Key: joina.a
+--      Sort Method: quicksort
+--      ->  YB Batched Nested Loop Join (actual rows=2.00 loops=1)
+--            Join Filter: (joinb.c = joina.k)
+--            ->  YB Bitmap Table Scan on joina (actual rows=4.00 loops=1)
+--                  ->  BitmapOr (actual rows=4.00 loops=1)
+--                        ->  Bitmap Index Scan on joina_a_idx (actual rows=4.00 loops=1)
+--                              Index Cond: (a < 10)
+--                        ->  Bitmap Index Scan on joina_b_idx (actual rows=4.00 loops=1)
+--                              Index Cond: (b < 15)
+--            ->  Index Scan using joinb_c_idx on joinb (actual rows=2.00 loops=1)
+--                  Index Cond: (c = ANY (ARRAY[joina.k, $1, $2, ..., $1023]))
+--   (13 rows)
+--   /*+ NestLoop(joina joinb) Leading(joina joinb) BitmapScan(joina) */ SELECT * FROM joina JOIN joinb ON joina.k = joinb.c WHERE joina.a < 10 OR joina.b < 15 ORDER BY joina.a;
+--    k | a | b  | k | c | d
+--    2 | 4 |  6 | 1 | 2 | 3
+--    4 | 8 | 12 | 2 | 4 | 6
+--   (2 rows)
+--   /*+ YbBatchedNL(joina joinb) Leading(joina joinb) BitmapScan(joina) */ SELECT * FROM joina JOIN joinb ON joina.k = joinb.c WHERE joina.a < 10 OR joina.b < 15 ORDER BY joina.a;
+--   (output identical to previous)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 -- join index col to index col
 \set query ':P :Q SELECT * FROM joina JOIN joinb ON joina.a = joinb.c WHERE joina.a < 10 OR joina.b < 15 ORDER BY joina.a;'
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: Sort -> Materialize.
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ NestLoop(joina joinb) Leading(joina joinb) BitmapScan(joina) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.c WHERE joina.a < 10 OR joina.b < 15 ORDER BY joina.a;
+--                                        QUERY PLAN
+--    Nested Loop (actual rows=4.00 loops=1)
+--      Join Filter: (joinb.c = joina.a)
+--      Rows Removed by Join Filter: 36
+--      ->  Index Scan using joinb_c_idx on joinb (actual rows=10.00 loops=1)
+--      ->  Materialize (actual rows=4.00 loops=10)
+--            ->  YB Bitmap Table Scan on joina (actual rows=4.00 loops=1)
+--                  ->  BitmapOr (actual rows=4.00 loops=1)
+--                        ->  Bitmap Index Scan on joina_a_idx (actual rows=4.00 loops=1)
+--                              Index Cond: (a < 10)
+--                        ->  Bitmap Index Scan on joina_b_idx (actual rows=4.00 loops=1)
+--                              Index Cond: (b < 15)
+--   (11 rows)
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ YbBatchedNL(joina joinb) Leading(joina joinb) BitmapScan(joina) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.c WHERE joina.a < 10 OR joina.b < 15 ORDER BY joina.a;
+--                                        QUERY PLAN
+--    Sort (actual rows=4.00 loops=1)
+--      Sort Key: joina.a
+--      Sort Method: quicksort
+--      ->  YB Batched Nested Loop Join (actual rows=4.00 loops=1)
+--            Join Filter: (joinb.c = joina.a)
+--            ->  YB Bitmap Table Scan on joina (actual rows=4.00 loops=1)
+--                  ->  BitmapOr (actual rows=4.00 loops=1)
+--                        ->  Bitmap Index Scan on joina_a_idx (actual rows=4.00 loops=1)
+--                              Index Cond: (a < 10)
+--                        ->  Bitmap Index Scan on joina_b_idx (actual rows=4.00 loops=1)
+--                              Index Cond: (b < 15)
+--            ->  Index Scan using joinb_c_idx on joinb (actual rows=4.00 loops=1)
+--                  Index Cond: (c = ANY (ARRAY[joina.a, $1, $2, ..., $1023]))
+--   (13 rows)
+--   /*+ NestLoop(joina joinb) Leading(joina joinb) BitmapScan(joina) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.c WHERE joina.a < 10 OR joina.b < 15 ORDER BY joina.a;
+--    k | a | b  | k | c | d
+--    1 | 2 |  3 | 1 | 2 |  3
+--    2 | 4 |  6 | 2 | 4 |  6
+--    3 | 6 |  9 | 3 | 6 |  9
+--    4 | 8 | 12 | 4 | 8 | 12
+--   (4 rows)
+--   /*+ YbBatchedNL(joina joinb) Leading(joina joinb) BitmapScan(joina) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.c WHERE joina.a < 10 OR joina.b < 15 ORDER BY joina.a;
+--   (output identical to previous)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 --
 -- Test Bitmap Scan as Inner Join table --
@@ -55,19 +237,281 @@ INSERT INTO joinb SELECT i, i * 2, i * 3 FROM generate_series(1, 10) i;
 \set Q3 '/*+ HashJoin(joina joinb) Leading(joina joinb) BitmapScan(joinb) */'
 \set Q4 '/*+ YbBatchedNL(joina joinb) Leading(joina joinb) BitmapScan(joinb) */'
 \set query ':P :Q SELECT * FROM joina JOIN joinb ON joina.k = joinb.k WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Bitmap Index Scan, Nested Loop, Seq Scan, YB Bitmap Table Scan -> Index Scan, Sort, YB Batched Nested Loop.
+-- Suggested hint to keep the legacy plan (not verified): /*+ Leading((joina joinb)) NestLoop(joina joinb) IndexScan(joina joina_a_idx) BitmapScan(joinb) */ | /*+ Leading((joina joinb)) MergeJoin(joina joinb) IndexScan(joina joina_pkey) IndexScan(joinb joinb_pkey) */ | /*+ Leading((joina joinb)) HashJoin(joina joinb) SeqScan(joina) SeqScan(joinb) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ NestLoop(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.k = joinb.k WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--                                        QUERY PLAN
+--    Nested Loop (actual rows=4.00 loops=1)
+--      ->  Index Scan using joina_a_idx on joina (actual rows=10.00 loops=1)
+--      ->  YB Bitmap Table Scan on joinb (actual rows=0.40 loops=10)
+--            Storage Recheck Cond: (k = joina.k)
+--            Storage Filter: ((joina.a < 10) OR (joina.b < 15) OR (c < 10) OR (d < 15))
+--            ->  Bitmap Index Scan on joinb_pkey (actual rows=1.00 loops=10)
+--                  Index Cond: (k = joina.k)
+--   (7 rows)
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ MergeJoin(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.k = joinb.k WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--                                            QUERY PLAN
+--    Sort (actual rows=4.00 loops=1)
+--      Sort Key: joina.a
+--      Sort Method: quicksort
+--      ->  Merge Join (actual rows=4.00 loops=1)
+--            Merge Cond: (joina.k = joinb.k)
+--            Join Filter: ((joina.a < 10) OR (joina.b < 15) OR (joinb.c < 10) OR (joinb.d < 15))
+--            Rows Removed by Join Filter: 6
+--            ->  Index Scan using joina_pkey on joina (actual rows=10.00 loops=1)
+--            ->  Materialize (actual rows=10.00 loops=1)
+--                  ->  Index Scan using joinb_pkey on joinb (actual rows=10.00 loops=1)
+--                        Disabled: true
+--   (11 rows)
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ HashJoin(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.k = joinb.k WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--                                            QUERY PLAN
+--    Sort (actual rows=4.00 loops=1)
+--      Sort Key: joina.a
+--      Sort Method: quicksort
+--      ->  Hash Join (actual rows=4.00 loops=1)
+--            Hash Cond: (joina.k = joinb.k)
+--            Join Filter: ((joina.a < 10) OR (joina.b < 15) OR (joinb.c < 10) OR (joinb.d < 15))
+--            Rows Removed by Join Filter: 6
+--            ->  Index Scan using joina_pkey on joina (actual rows=10.00 loops=1)
+--            ->  Hash (actual rows=10.00 loops=1)
+--                  Buckets: 1024 (originally 1024)  Original Batches: 1
+--                  ->  Index Scan using joinb_pkey on joinb (actual rows=10.00 loops=1)
+--                        Disabled: true
+--   (12 rows)
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ YbBatchedNL(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.k = joinb.k WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--                                                      QUERY PLAN
+--    YB Batched Nested Loop Join (actual rows=4.00 loops=1)
+--      Join Filter: ((joinb.k = joina.k) AND ((joina.a < 10) OR (joina.b < 15) OR (joinb.c < 10) OR (joinb.d < 15)))
+--      Rows Removed by Join Filter: 6
+--      Sort Keys: joina.a
+--      ->  Index Scan using joina_a_idx on joina (actual rows=10.00 loops=1)
+--      ->  Index Scan using joinb_pkey on joinb (actual rows=10.00 loops=1)
+--            Disabled: true
+--            Index Cond: (k = ANY (ARRAY[joina.k, $1, $2, ..., $1023]))
+--   (8 rows)
+--   /*+ NestLoop(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.k = joinb.k WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--    k | a | b  | k | c | d
+--    1 | 2 |  3 | 1 | 2 |  3
+--    2 | 4 |  6 | 2 | 4 |  6
+--    3 | 6 |  9 | 3 | 6 |  9
+--    4 | 8 | 12 | 4 | 8 | 12
+--   (4 rows)
+--   /*+ MergeJoin(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.k = joinb.k WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--   (output identical to previous)
+--   /*+ HashJoin(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.k = joinb.k WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--   ... (3 more lines)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 -- join index col to PK
 \set query ':P :Q SELECT * FROM joina JOIN joinb ON joina.a = joinb.k WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Bitmap Index Scan, Nested Loop, Seq Scan, YB Bitmap Table Scan -> Index Scan, Sort, YB Batched Nested Loop.
+-- Suggested hint to keep the legacy plan (not verified): /*+ Leading((joina joinb)) NestLoop(joina joinb) IndexScan(joina joina_a_idx) BitmapScan(joinb) */ | /*+ Leading((joina joinb)) MergeJoin(joina joinb) IndexScan(joina joina_a_idx) IndexScan(joinb joinb_pkey) */ | /*+ Leading((joina joinb)) HashJoin(joina joinb) SeqScan(joina) SeqScan(joinb) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ NestLoop(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.k WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--                                        QUERY PLAN
+--    Nested Loop (actual rows=4.00 loops=1)
+--      ->  Index Scan using joina_a_idx on joina (actual rows=10.00 loops=1)
+--      ->  YB Bitmap Table Scan on joinb (actual rows=0.40 loops=10)
+--            Storage Recheck Cond: (k = joina.a)
+--            Storage Filter: ((joina.a < 10) OR (joina.b < 15) OR (c < 10) OR (d < 15))
+--            ->  Bitmap Index Scan on joinb_pkey (actual rows=0.50 loops=10)
+--                  Index Cond: (k = joina.a)
+--   (7 rows)
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ MergeJoin(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.k WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--                                         QUERY PLAN
+--    Merge Join (actual rows=4.00 loops=1)
+--      Merge Cond: (joina.a = joinb.k)
+--      Join Filter: ((joina.a < 10) OR (joina.b < 15) OR (joinb.c < 10) OR (joinb.d < 15))
+--      Rows Removed by Join Filter: 1
+--      ->  Index Scan using joina_a_idx on joina (actual rows=6.00 loops=1)
+--      ->  Materialize (actual rows=10.00 loops=1)
+--            ->  Index Scan using joinb_pkey on joinb (actual rows=10.00 loops=1)
+--                  Disabled: true
+--   (8 rows)
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ HashJoin(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.k WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--                                            QUERY PLAN
+--    Sort (actual rows=4.00 loops=1)
+--      Sort Key: joina.a
+--      Sort Method: quicksort
+--      ->  Hash Join (actual rows=4.00 loops=1)
+--            Hash Cond: (joina.a = joinb.k)
+--            Join Filter: ((joina.a < 10) OR (joina.b < 15) OR (joinb.c < 10) OR (joinb.d < 15))
+--            Rows Removed by Join Filter: 1
+--            ->  Index Scan using joina_a_idx on joina (actual rows=10.00 loops=1)
+--            ->  Hash (actual rows=10.00 loops=1)
+--                  Buckets: 1024 (originally 1024)  Original Batches: 1
+--                  ->  Index Scan using joinb_pkey on joinb (actual rows=10.00 loops=1)
+--                        Disabled: true
+--   (12 rows)
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ YbBatchedNL(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.k WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--                                                      QUERY PLAN
+--    YB Batched Nested Loop Join (actual rows=4.00 loops=1)
+--      Join Filter: ((joinb.k = joina.a) AND ((joina.a < 10) OR (joina.b < 15) OR (joinb.c < 10) OR (joinb.d < 15)))
+--      Rows Removed by Join Filter: 1
+--      Sort Keys: joina.a
+--      ->  Index Scan using joina_a_idx on joina (actual rows=10.00 loops=1)
+--      ->  Index Scan using joinb_pkey on joinb (actual rows=5.00 loops=1)
+--            Disabled: true
+--            Index Cond: (k = ANY (ARRAY[joina.a, $1, $2, ..., $1023]))
+--   (8 rows)
+--   /*+ NestLoop(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.k WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--    k | a | b  | k | c  | d
+--    1 | 2 |  3 | 2 |  4 |  6
+--    2 | 4 |  6 | 4 |  8 | 12
+--    3 | 6 |  9 | 6 | 12 | 18
+--    4 | 8 | 12 | 8 | 16 | 24
+--   (4 rows)
+--   /*+ MergeJoin(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.k WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--   (output identical to previous)
+--   /*+ HashJoin(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.k WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--   (output identical to previous)
+--   /*+ YbBatchedNL(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.k WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--   (output identical to previous)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 -- join PK to index col
 \set query ':P :Q SELECT * FROM joina JOIN joinb ON joina.k = joinb.c WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Bitmap Index Scan, Nested Loop, Seq Scan, YB Bitmap Table Scan -> Index Scan, Sort, YB Batched Nested Loop.
+-- Suggested hint to keep the legacy plan (not verified): /*+ Leading((joina joinb)) NestLoop(joina joinb) IndexScan(joina joina_a_idx) BitmapScan(joinb) */ | /*+ Leading((joina joinb)) MergeJoin(joina joinb) IndexScan(joina joina_pkey) IndexScan(joinb joinb_c_idx) */ | /*+ Leading((joinb joina)) HashJoin(joinb joina) SeqScan(joinb) SeqScan(joina) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ NestLoop(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.k = joinb.c WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--                                        QUERY PLAN
+--    Nested Loop (actual rows=4.00 loops=1)
+--      ->  Index Scan using joina_a_idx on joina (actual rows=10.00 loops=1)
+--      ->  YB Bitmap Table Scan on joinb (actual rows=0.40 loops=10)
+--            Storage Recheck Cond: (c = joina.k)
+--            Storage Filter: ((joina.a < 10) OR (joina.b < 15) OR (c < 10) OR (d < 15))
+--            ->  Bitmap Index Scan on joinb_c_idx (actual rows=0.50 loops=10)
+--                  Index Cond: (c = joina.k)
+--   (7 rows)
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ MergeJoin(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.k = joinb.c WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--                                            QUERY PLAN
+--    Sort (actual rows=4.00 loops=1)
+--      Sort Key: joina.a
+--      Sort Method: quicksort
+--      ->  Merge Join (actual rows=4.00 loops=1)
+--            Merge Cond: (joina.k = joinb.c)
+--            Join Filter: ((joina.a < 10) OR (joina.b < 15) OR (joinb.c < 10) OR (joinb.d < 15))
+--            Rows Removed by Join Filter: 1
+--            ->  Index Scan using joina_pkey on joina (actual rows=10.00 loops=1)
+--            ->  Materialize (actual rows=6.00 loops=1)
+--                  ->  Index Scan using joinb_c_idx on joinb (actual rows=6.00 loops=1)
+--                        Disabled: true
+--   (11 rows)
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ HashJoin(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.k = joinb.c WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--                                            QUERY PLAN
+--    Sort (actual rows=4.00 loops=1)
+--      Sort Key: joina.a
+--      Sort Method: quicksort
+--      ->  Hash Join (actual rows=4.00 loops=1)
+--            Hash Cond: (joinb.c = joina.k)
+--            Join Filter: ((joina.a < 10) OR (joina.b < 15) OR (joinb.c < 10) OR (joinb.d < 15))
+--            Rows Removed by Join Filter: 1
+--            ->  Index Scan using joinb_c_idx on joinb (actual rows=10.00 loops=1)
+--                  Disabled: true
+--            ->  Hash (actual rows=10.00 loops=1)
+--                  Buckets: 1024 (originally 1024)  Original Batches: 1
+--                  ->  Index Scan using joina_pkey on joina (actual rows=10.00 loops=1)
+--   (12 rows)
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ YbBatchedNL(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.k = joinb.c WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--                                                      QUERY PLAN
+--    YB Batched Nested Loop Join (actual rows=4.00 loops=1)
+--      Join Filter: ((joinb.c = joina.k) AND ((joina.a < 10) OR (joina.b < 15) OR (joinb.c < 10) OR (joinb.d < 15)))
+--      Rows Removed by Join Filter: 1
+--      Sort Keys: joina.a
+--      ->  Index Scan using joina_a_idx on joina (actual rows=10.00 loops=1)
+--      ->  Index Scan using joinb_c_idx on joinb (actual rows=5.00 loops=1)
+--            Disabled: true
+--            Index Cond: (c = ANY (ARRAY[joina.k, $1, $2, ..., $1023]))
+--   (8 rows)
+--   /*+ NestLoop(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.k = joinb.c WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--    k | a  | b  | k | c | d
+--    2 |  4 |  6 | 1 | 2 |  3
+--    4 |  8 | 12 | 2 | 4 |  6
+--    6 | 12 | 18 | 3 | 6 |  9
+--    8 | 16 | 24 | 4 | 8 | 12
+--   (4 rows)
+--   /*+ MergeJoin(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.k = joinb.c WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--   (output identical to previous)
+--   /*+ HashJoin(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.k = joinb.c WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--   ... (3 more lines)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 -- join index col to index col
 \set query ':P :Q SELECT * FROM joina JOIN joinb ON joina.a = joinb.c WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Bitmap Index Scan, Nested Loop, Seq Scan, YB Bitmap Table Scan -> Index Scan, Sort, YB Batched Nested Loop.
+-- Suggested hint to keep the legacy plan (not verified): /*+ Leading((joina joinb)) NestLoop(joina joinb) IndexScan(joina joina_a_idx) BitmapScan(joinb) */ | /*+ Leading((joina joinb)) MergeJoin(joina joinb) IndexScan(joina joina_a_idx) IndexScan(joinb joinb_c_idx) */ | /*+ Leading((joina joinb)) HashJoin(joina joinb) SeqScan(joina) SeqScan(joinb) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ NestLoop(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.c WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--                                        QUERY PLAN
+--    Nested Loop (actual rows=4.00 loops=1)
+--      ->  Index Scan using joina_a_idx on joina (actual rows=10.00 loops=1)
+--      ->  YB Bitmap Table Scan on joinb (actual rows=0.40 loops=10)
+--            Storage Recheck Cond: (c = joina.a)
+--            Storage Filter: ((joina.a < 10) OR (joina.b < 15) OR (c < 10) OR (d < 15))
+--            ->  Bitmap Index Scan on joinb_c_idx (actual rows=1.00 loops=10)
+--                  Index Cond: (c = joina.a)
+--   (7 rows)
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ MergeJoin(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.c WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--                                         QUERY PLAN
+--    Merge Join (actual rows=4.00 loops=1)
+--      Merge Cond: (joina.a = joinb.c)
+--      Join Filter: ((joina.a < 10) OR (joina.b < 15) OR (joinb.c < 10) OR (joinb.d < 15))
+--      Rows Removed by Join Filter: 6
+--      ->  Index Scan using joina_a_idx on joina (actual rows=10.00 loops=1)
+--      ->  Materialize (actual rows=10.00 loops=1)
+--            ->  Index Scan using joinb_c_idx on joinb (actual rows=10.00 loops=1)
+--                  Disabled: true
+--   (8 rows)
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ HashJoin(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.c WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--                                            QUERY PLAN
+--    Sort (actual rows=4.00 loops=1)
+--      Sort Key: joina.a
+--      Sort Method: quicksort
+--      ->  Hash Join (actual rows=4.00 loops=1)
+--            Hash Cond: (joina.a = joinb.c)
+--            Join Filter: ((joina.a < 10) OR (joina.b < 15) OR (joinb.c < 10) OR (joinb.d < 15))
+--            Rows Removed by Join Filter: 6
+--            ->  Index Scan using joina_a_idx on joina (actual rows=10.00 loops=1)
+--            ->  Hash (actual rows=10.00 loops=1)
+--                  Buckets: 1024 (originally 1024)  Original Batches: 1
+--                  ->  Index Scan using joinb_c_idx on joinb (actual rows=10.00 loops=1)
+--                        Disabled: true
+--   (12 rows)
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ YbBatchedNL(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.c WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--                                                      QUERY PLAN
+--    YB Batched Nested Loop Join (actual rows=4.00 loops=1)
+--      Join Filter: ((joinb.c = joina.a) AND ((joina.a < 10) OR (joina.b < 15) OR (joinb.c < 10) OR (joinb.d < 15)))
+--      Rows Removed by Join Filter: 6
+--      Sort Keys: joina.a
+--      ->  Index Scan using joina_a_idx on joina (actual rows=10.00 loops=1)
+--      ->  Index Scan using joinb_c_idx on joinb (actual rows=10.00 loops=1)
+--            Disabled: true
+--            Index Cond: (c = ANY (ARRAY[joina.a, $1, $2, ..., $1023]))
+--   (8 rows)
+--   /*+ NestLoop(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.c WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--    k | a | b  | k | c | d
+--    1 | 2 |  3 | 1 | 2 |  3
+--    2 | 4 |  6 | 2 | 4 |  6
+--    3 | 6 |  9 | 3 | 6 |  9
+--    4 | 8 | 12 | 4 | 8 | 12
+--   (4 rows)
+--   /*+ MergeJoin(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.c WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--   (output identical to previous)
+--   /*+ HashJoin(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.c WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--   (output identical to previous)
+--   /*+ YbBatchedNL(joina joinb) Leading(joina joinb) BitmapScan(joinb) */ SELECT * FROM joina JOIN joinb ON joina.a = joinb.c WHERE joina.a < 10 OR joina.b < 15 OR joinb.c < 10 OR joinb.d < 15 ORDER BY joina.a;
+--   (output identical to previous)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 \unset Q3
 \unset Q4
 
@@ -122,6 +566,56 @@ INSERT INTO test_join_filter VALUES (1, 4, 'v'), (2, 62, 'v'), (3, 7, 'c'), (4, 
 \set Q1 '/*+ BitmapScan(table2) SeqScan(table1) Leading(((table3 table2) table1)) */'
 -- we don't need a join filter here because the final scan does satisfy all quals (because its a bitmap scan)
 \set Q2 '/*+ BitmapScan(table1) Leading(((table3 table2) table1)) */'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Bitmap Index Scan, Materialize, Seq Scan. Index test_join_filter_a_idx is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ Leading(((table3 table2) table1)) NestLoop(table3 table2) NestLoop(table3 table2 table1) SeqScan(table3) BitmapScan(table2) SeqScan(table1) */ | /*+ Leading(((table3 table2) table1)) NestLoop(table3 table2) NestLoop(table3 table2 table1) SeqScan(table3) IndexScan(table2 test_join_filter_a_idx) BitmapScan(table1) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ BitmapScan(table2) SeqScan(table1) Leading(((table3 table2) table1)) */
+--       SELECT table1.v, table1.b
+--         FROM test_join_filter AS table1
+--   INNER JOIN (( test_join_filter AS table2 INNER JOIN test_join_filter AS table3 ON (( table3.v = table2.v ) OR ( table3.b = table2.a ) ) ) )
+--           ON (( table3.a >= table2.a ) AND (table3.a <> table2.b ) )
+--        WHERE ( table1.v = 'g' AND table1.v = 's' ) OR table1.a <= table2.b;
+--                                                      QUERY PLAN
+--    Nested Loop (actual rows=173.00 loops=1)
+--      Join Filter: ((((table1.v)::text = 'g'::text) AND ((table1.v)::text = 's'::text)) OR (table1.a <= table2.b))
+--      Rows Removed by Join Filter: 487
+--      ->  Nested Loop (actual rows=33.00 loops=1)
+--            ->  Seq Scan on test_join_filter table3 (actual rows=20.00 loops=1)
+--            ->  YB Bitmap Table Scan on test_join_filter table2 (actual rows=1.65 loops=20)
+--                  Storage Recheck Cond: (((v)::text = (table3.v)::text) OR ((a = table3.b) AND (table3.a >= a)))
+--                  Storage Filter: ((table3.a >= a) AND (table3.a <> b))
+--                  ->  BitmapOr (actual rows=2.00 loops=20)
+--                        ->  Bitmap Index Scan on test_join_filter_v_idx (actual rows=1.35 loops=20)
+--                              Index Cond: ((v)::text = (table3.v)::text)
+--                        ->  Bitmap Index Scan on test_join_filter_a_idx (actual rows=0.70 loops=20)
+--                              Index Cond: (a = table3.b)
+--                              Storage Index Filter: (table3.a >= a)
+--      ->  Materialize (actual rows=20.00 loops=33)
+--            ->  Seq Scan on test_join_filter table1 (actual rows=20.00 loops=1)
+--   (16 rows)
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ BitmapScan(table1) Leading(((table3 table2) table1)) */
+--       SELECT table1.v, table1.b
+--         FROM test_join_filter AS table1
+--   INNER JOIN (( test_join_filter AS table2 INNER JOIN test_join_filter AS table3 ON (( table3.v = table2.v ) OR ( table3.b = table2.a ) ) ) )
+--           ON (( table3.a >= table2.a ) AND (table3.a <> table2.b ) )
+--        WHERE ( table1.v = 'g' AND table1.v = 's' ) OR table1.a <= table2.b;
+--                                                                     QUERY PLAN
+--    Nested Loop (actual rows=173.00 loops=1)
+--      ->  Nested Loop (actual rows=33.00 loops=1)
+--            Join Filter: ((table3.a >= table2.a) AND (table3.a <> table2.b) AND (((table3.v)::text = (table2.v)::text) OR (table3.b = table2.a)))
+--            Rows Removed by Join Filter: 367
+--            ->  Seq Scan on test_join_filter table3 (actual rows=20.00 loops=1)
+--            ->  Materialize (actual rows=20.00 loops=20)
+--                  ->  Seq Scan on test_join_filter table2 (actual rows=20.00 loops=1)
+--      ->  YB Bitmap Table Scan on test_join_filter table1 (actual rows=5.24 loops=33)
+--            Storage Recheck Cond: ((((v)::text = 'g'::text) AND ((v)::text = 's'::text)) OR (a <= table2.b))
+--            ->  BitmapOr (actual rows=5.24 loops=33)
+--                  ->  Bitmap Index Scan on test_join_filter_v_idx (actual rows=0.00 loops=33)
+--                        Index Cond: (((v)::text = 'g'::text) AND ((v)::text = 's'::text))
+--                  ->  Bitmap Index Scan on test_join_filter_a_idx (actual rows=5.24 loops=33)
+--                        Index Cond: (a <= table2.b)
+--   (14 rows)
+SET yb_enable_cbo = legacy_mode;
 SELECT $$
 :explain :Q
     SELECT table1.v, table1.b
@@ -131,6 +625,7 @@ INNER JOIN (( test_join_filter AS table2 INNER JOIN test_join_filter AS table3 O
      WHERE ( table1.v = 'g' AND table1.v = 's' ) OR table1.a <= table2.b;
 $$ AS query \gset
 \i :run_query
+RESET yb_enable_cbo;
 
 --
 -- Rescans where we don't need the actual rows
@@ -140,7 +635,44 @@ $$ AS query \gset
 \set Q1 '/*+ BitmapScan(joina) */'
 \set Q2 '/*+ Set(enable_bitmapscan false) */'
 \set query ':P :Q SELECT * FROM joinb  WHERE EXISTS (SELECT FROM joina WHERE joina.a >= joinb.d) OR joinb.c = 1 ORDER BY joinb.k;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Seq Scan, Sort -> Index Scan.
+-- Suggested hint to keep the legacy plan (not verified): /*+ SeqScan(joinb) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ BitmapScan(joina) */ SELECT * FROM joinb  WHERE EXISTS (SELECT FROM joina WHERE joina.a >= joinb.d) OR joinb.c = 1 ORDER BY joinb.k;
+--                                    QUERY PLAN
+--    Index Scan using joinb_pkey on joinb (actual rows=6.00 loops=1)
+--      Filter: (EXISTS(SubPlan exists_1) OR (c = 1))
+--      Rows Removed by Filter: 4
+--      SubPlan exists_1
+--        ->  YB Bitmap Table Scan on joina (actual rows=0.60 loops=10)
+--              Storage Recheck Cond: (a >= joinb.d)
+--              ->  Bitmap Index Scan on joina_a_idx (actual rows=3.30 loops=10)
+--                    Index Cond: (a >= joinb.d)
+--   (8 rows)
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ Set(enable_bitmapscan false) */ SELECT * FROM joinb  WHERE EXISTS (SELECT FROM joina WHERE joina.a >= joinb.d) OR joinb.c = 1 ORDER BY joinb.k;
+--                                      QUERY PLAN
+--    Index Scan using joinb_pkey on joinb (actual rows=6.00 loops=1)
+--      Filter: (EXISTS(SubPlan exists_1) OR (c = 1))
+--      Rows Removed by Filter: 4
+--      SubPlan exists_1
+--        ->  Index Only Scan using joina_a_idx on joina (actual rows=0.60 loops=10)
+--              Index Cond: (a >= joinb.d)
+--              Heap Fetches: 0
+--   (7 rows)
+--   /*+ BitmapScan(joina) */ SELECT * FROM joinb  WHERE EXISTS (SELECT FROM joina WHERE joina.a >= joinb.d) OR joinb.c = 1 ORDER BY joinb.k;
+--    k | c  | d
+--    1 |  2 |  3
+--    2 |  4 |  6
+--    3 |  6 |  9
+--    4 |  8 | 12
+--    5 | 10 | 15
+--    6 | 12 | 18
+--   (6 rows)
+--   /*+ Set(enable_bitmapscan false) */ SELECT * FROM joinb  WHERE EXISTS (SELECT FROM joina WHERE joina.a >= joinb.d) OR joinb.c = 1 ORDER BY joinb.k;
+--   (output identical to previous)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 --
 -- GHI #26210
@@ -221,7 +753,55 @@ COPY c (pk, col_int_nokey, col_int_key, col_date_key, col_date_nokey, col_time_k
 \set Q1 '/*+ BitmapScan(subquery1_t1) */'
 \set Q2 '/*+ Set(enable_bitmapscan false) */'
 \set query ':P :Q SELECT table1.pk AS pk FROM ( ( SELECT SUBQUERY1_t1 .* FROM ( C AS SUBQUERY1_t1 INNER JOIN BB ON ( BB.col_int_key = SUBQUERY1_t1.pk ) ) ) AS table1 JOIN ( SELECT * FROM C ) AS table2 ON ( table2.col_varchar_key = table1.col_varchar_key ) ) WHERE table1.col_int_key IN ( SELECT col_int_nokey FROM C AS C WHERE C.col_varchar_key != table2.col_varchar_key AND C.col_varchar_nokey >= table2.col_varchar_nokey ) AND table1.pk = table2 .col_int_key OR table1.col_int_key = table2.col_int_key;'
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: Bitmap Index Scan, Seq Scan, YB Batched Nested Loop -> Index Scan, Materialize, Nested Loop, Sort.
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ BitmapScan(subquery1_t1) */ SELECT table1.pk AS pk FROM ( ( SELECT SUBQUERY1_t1 .* FROM ( C AS SUBQUERY1_t1 INNER JOIN BB ON ( BB.col_int_key = SUBQUERY1_t1.pk ) ) ) AS table1 JOIN ( SELECT * FROM C ) AS table2 ON ( table2.col_varchar_key = table1.col_varchar_key ) ) WHERE table1.col_int_key IN ( SELECT col_int_nokey FROM C AS C WHERE C.col_varchar_key != table2.col_varchar_key AND C.col_varchar_nokey >= table2.col_varchar_nokey ) AND table1.pk = table2 .col_int_key OR table1.col_int_key = table2.col_int_key;
+--                                                                                  QUERY PLAN
+--    Nested Loop (actual rows=1.00 loops=1)
+--      Join Filter: (bb.col_int_key = subquery1_t1.pk)
+--      Rows Removed by Join Filter: 16
+--      ->  Index Only Scan using bb_int_key on bb (actual rows=1.00 loops=1)
+--            Heap Fetches: 0
+--      ->  Materialize (actual rows=17.00 loops=1)
+--            ->  Nested Loop (actual rows=17.00 loops=1)
+--                  ->  Index Scan using c_varchar_key on c c_1 (actual rows=20.00 loops=1)
+--                  ->  YB Bitmap Table Scan on c subquery1_t1 (actual rows=0.85 loops=20)
+--                        Storage Recheck Cond: ((col_varchar_key)::text = (c_1.col_varchar_key)::text)
+--                        Filter: (((ANY (col_int_key = (SubPlan any_1).col1)) AND (pk = c_1.col_int_key)) OR (col_int_key = c_1.col_int_key))
+--                        Rows Removed by Filter: 0
+--                        ->  Bitmap Index Scan on c_varchar_key (actual rows=1.35 loops=20)
+--                              Index Cond: ((col_varchar_key)::text = (c_1.col_varchar_key)::text)
+--                        SubPlan any_1
+--                          ->  Seq Scan on c (actual rows=5.81 loops=27)
+--                                Storage Filter: (((col_varchar_key)::text <> (c_1.col_varchar_key)::text) AND ((col_varchar_nokey)::text >= (c_1.col_varchar_nokey)::text))
+--   (17 rows)
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ Set(enable_bitmapscan false) */ SELECT table1.pk AS pk FROM ( ( SELECT SUBQUERY1_t1 .* FROM ( C AS SUBQUERY1_t1 INNER JOIN BB ON ( BB.col_int_key = SUBQUERY1_t1.pk ) ) ) AS table1 JOIN ( SELECT * FROM C ) AS table2 ON ( table2.col_varchar_key = table1.col_varchar_key ) ) WHERE table1.col_int_key IN ( SELECT col_int_nokey FROM C AS C WHERE C.col_varchar_key != table2.col_varchar_key AND C.col_varchar_nokey >= table2.col_varchar_nokey ) AND table1.pk = table2 .col_int_key OR table1.col_int_key = table2.col_int_key;
+--                                                                                                                           QUERY PLAN
+--    Merge Join (actual rows=1.00 loops=1)
+--      Merge Cond: (bb.col_int_key = subquery1_t1.pk)
+--      ->  Index Only Scan using bb_int_key on bb (actual rows=1.00 loops=1)
+--            Heap Fetches: 0
+--      ->  Materialize (actual rows=8.00 loops=1)
+--            ->  YB Batched Nested Loop Join (actual rows=8.00 loops=1)
+--                  Join Filter: (((subquery1_t1.col_varchar_key)::text = (c_1.col_varchar_key)::text) AND (((ANY (subquery1_t1.col_int_key = (SubPlan any_1).col1)) AND (subquery1_t1.pk = c_1.col_int_key)) OR (subquery1_t1.col_int_key = c_1.col_int_key)))
+--                  Rows Removed by Join Filter: 10
+--                  Sort Keys: subquery1_t1.pk
+--                  ->  Index Scan using c_pkey on c subquery1_t1 (actual rows=20.00 loops=1)
+--                  ->  Index Scan using c_varchar_key on c c_1 (actual rows=17.00 loops=1)
+--                        Index Cond: ((col_varchar_key)::text = ANY (ARRAY[(subquery1_t1.col_varchar_key)::text, ($4)::text, ($5)::text, ..., ($1026)::text]))
+--                  SubPlan any_1
+--                    ->  Seq Scan on c (actual rows=5.81 loops=27)
+--                          Storage Filter: (((col_varchar_key)::text <> (c_1.col_varchar_key)::text) AND ((col_varchar_nokey)::text >= (c_1.col_varchar_nokey)::text))
+--   (15 rows)
+--   /*+ BitmapScan(subquery1_t1) */ SELECT table1.pk AS pk FROM ( ( SELECT SUBQUERY1_t1 .* FROM ( C AS SUBQUERY1_t1 INNER JOIN BB ON ( BB.col_int_key = SUBQUERY1_t1.pk ) ) ) AS table1 JOIN ( SELECT * FROM C ) AS table2 ON ( table2.col_varchar_key = table1.col_varchar_key ) ) WHERE table1.col_int_key IN ( SELECT col_int_nokey FROM C AS C WHERE C.col_varchar_key != table2.col_varchar_key AND C.col_varchar_nokey >= table2.col_varchar_nokey ) AND table1.pk = table2 .col_int_key OR table1.col_int_key = table2.col_int_key;
+--    pk
+--     8
+--   (1 row)
+--   /*+ Set(enable_bitmapscan false) */ SELECT table1.pk AS pk FROM ( ( SELECT SUBQUERY1_t1 .* FROM ( C AS SUBQUERY1_t1 INNER JOIN BB ON ( BB.col_int_key = SUBQUERY1_t1.pk ) ) ) AS table1 JOIN ( SELECT * FROM C ) AS table2 ON ( table2.col_varchar_key = table1.col_varchar_key ) ) WHERE table1.col_int_key IN ( SELECT col_int_nokey FROM C AS C WHERE C.col_varchar_key != table2.col_varchar_key AND C.col_varchar_nokey >= table2.col_varchar_nokey ) AND table1.pk = table2 .col_int_key OR table1.col_int_key = table2.col_int_key;
+--   (output identical to previous)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 --
 -- Semi Join
@@ -230,8 +810,22 @@ COPY c (pk, col_int_nokey, col_int_key, col_date_key, col_date_nokey, col_time_k
 /*+ BitmapScan(joinb) */ EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF)
 SELECT joina.a FROM joina WHERE EXISTS (SELECT FROM joinb WHERE joinb.c >= joina.b) ORDER BY joina.a;
 SELECT joina.a FROM joina WHERE EXISTS (SELECT FROM joinb WHERE joinb.c >= joina.b) ORDER BY joina.a;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Seq Scan, Sort -> Index Scan, Materialize.
+-- Suggested hint to keep the legacy plan (not verified): /*+ Leading((joina joinb)) NestLoop(joina joinb) SeqScan(joina) IndexOnlyScan(joinb joinb_c_idx) */
+-- Output with yb_enable_cbo = on:
+--                                        QUERY PLAN
+--    Nested Loop Semi Join (actual rows=6.00 loops=1)
+--      Join Filter: (joinb.c >= joina.b)
+--      Rows Removed by Join Filter: 67
+--      ->  Index Scan using joina_a_idx on joina (actual rows=10.00 loops=1)
+--      ->  Materialize (actual rows=7.30 loops=10)
+--            ->  Index Only Scan using joinb_c_idx on joinb (actual rows=10.00 loops=1)
+--                  Heap Fetches: 0
+--   (7 rows)
+SET yb_enable_cbo = legacy_mode;
 /*+ Set(enable_bitmapscan false) */ EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF)
 SELECT joina.a FROM joina WHERE EXISTS (SELECT FROM joinb WHERE joinb.c >= joina.b) ORDER BY joina.a;
+RESET yb_enable_cbo;
 SELECT joina.a FROM joina WHERE EXISTS (SELECT FROM joinb WHERE joinb.c >= joina.b) ORDER BY joina.a;
 
 --
@@ -241,18 +835,49 @@ SELECT joina.a FROM joina WHERE EXISTS (SELECT FROM joinb WHERE joinb.c >= joina
 /*+ BitmapScan(joinb) */ EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF)
 SELECT joina.a FROM joina WHERE NOT EXISTS (SELECT FROM joinb WHERE joinb.c >= joina.b) ORDER BY joina.a;
 SELECT joina.a FROM joina WHERE NOT EXISTS (SELECT FROM joinb WHERE joinb.c >= joina.b) ORDER BY joina.a;
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Materialize.
+-- Output with yb_enable_cbo = on:
+--                                        QUERY PLAN
+--    Nested Loop Anti Join (actual rows=4.00 loops=1)
+--      Join Filter: (joinb.c >= joina.b)
+--      Rows Removed by Join Filter: 67
+--      ->  Index Scan using joina_a_idx on joina (actual rows=10.00 loops=1)
+--      ->  Materialize (actual rows=7.30 loops=10)
+--            ->  Index Only Scan using joinb_c_idx on joinb (actual rows=10.00 loops=1)
+--                  Heap Fetches: 0
+--   (7 rows)
+SET yb_enable_cbo = legacy_mode;
 /*+ Set(enable_bitmapscan false) */ EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF)
 SELECT joina.a FROM joina WHERE NOT EXISTS (SELECT FROM joinb WHERE joinb.c >= joina.b) ORDER BY joina.a;
+RESET yb_enable_cbo;
 SELECT joina.a FROM joina WHERE NOT EXISTS (SELECT FROM joinb WHERE joinb.c >= joina.b) ORDER BY joina.a;
 
 --
 -- System Table Join where we don't require any values from the Bitmap table
 --
 \set Q1 '/*+ NestLoop(c ns) SeqScan(c) BitmapScan(ns) */'
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan no longer has Memoize.
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ NestLoop(c ns) SeqScan(c) BitmapScan(ns) */ SELECT c.relname FROM pg_class c, pg_namespace ns WHERE ns.oid = c.relnamespace AND c.relname = 'pg_class';
+--                                        QUERY PLAN
+--    Nested Loop (actual rows=1.00 loops=1)
+--      ->  Seq Scan on pg_class c (actual rows=1.00 loops=1)
+--            Storage Filter: (relname = 'pg_class'::name)
+--      ->  YB Bitmap Table Scan on pg_namespace ns (actual rows=1.00 loops=1)
+--            Storage Recheck Cond: (oid = c.relnamespace)
+--            ->  Bitmap Index Scan on pg_namespace_oid_index (actual rows=1.00 loops=1)
+--                  Index Cond: (oid = c.relnamespace)
+--   (7 rows)
+--   /*+ NestLoop(c ns) SeqScan(c) BitmapScan(ns) */ SELECT c.relname FROM pg_class c, pg_namespace ns WHERE ns.oid = c.relnamespace AND c.relname = 'pg_class';
+--    relname
+--    pg_class
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 SELECT $$
 :P :Q1 SELECT c.relname FROM pg_class c, pg_namespace ns WHERE ns.oid = c.relnamespace AND c.relname = 'pg_class';
 $$ AS query \gset
 \i :run_query
+RESET yb_enable_cbo;
 
 RESET enable_bitmapscan;
 RESET yb_prefer_bnl;

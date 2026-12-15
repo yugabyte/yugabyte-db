@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression][coverage-loss] 20 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 \getenv abs_srcdir PG_ABS_SRCDIR
 \set filename :abs_srcdir '/yb_commands/parameterized_query.sql'
 \i :filename
@@ -90,7 +93,11 @@ INSERT INTO sc_desc VALUES (4, NULL),(2, 20),(3, 30),(1, 10),(4, NULL);
 \i :run_query
 
 CREATE TABLE sc_multi_desc(k int, r int, v int) SPLIT INTO 1 TABLETS;
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE INDEX ON sc_multi_desc(k, r DESC);
+RESET yb_enable_cbo;
 INSERT INTO sc_multi_desc(k, r, v) VALUES (1, 10, 10),(1, 10, 10),(1, NULL, 2),(1, 20, 3);
 -- YB divergence (see usc_multi_asc above): explicit ORDER BY added so the no-PK result is
 -- reproducible; the index still supplies it with no Sort node (shown by the :P EXPLAIN).
@@ -98,9 +105,27 @@ INSERT INTO sc_multi_desc(k, r, v) VALUES (1, 10, 10),(1, 10, 10),(1, NULL, 2),(
 \i :run_query
 
 -- Testing for the case in issue #12481
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE INDEX range_ind ON sc_multi_desc(v ASC, r ASC);
+RESET yb_enable_cbo;
 \set query ':P SELECT v,r FROM sc_multi_desc WHERE v IN (2,4) and r is null;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Only Scan -> Seq Scan. Index range_ind is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexOnlyScan(sc_multi_desc range_ind) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF) SELECT v,r FROM sc_multi_desc WHERE v IN (2,4) and r is null;
+--                                QUERY PLAN
+--    Seq Scan on sc_multi_desc
+--      Storage Filter: ((r IS NULL) AND (v = ANY ('{2,4}'::integer[])))
+--   (2 rows)
+--   SELECT v,r FROM sc_multi_desc WHERE v IN (2,4) and r is null;
+--    v | r
+--    2 |
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 -- Test NULLS last ordering.
 CREATE TABLE sc_desc_nl(h int, r int, v int) SPLIT INTO 1 TABLETS;
@@ -161,8 +186,12 @@ insert into test values(5,5,5,5,5,5,'Ee',5,88);
 insert into test values(6,6,6,6,6,6,'Ff',6,88);
 
 -- Creating indices with included columns
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 create index idx_col3 on test(col3) include (col4,col5,col6);
 create index idx_col5 on test(col5) include (col6,col7);
+RESET yb_enable_cbo;
 -- Ordering is disallowed for included columns
 create index on test(col5) include (col6 hash, col7);
 
@@ -171,85 +200,297 @@ update test set col3=11, col4=11 where pk=1;
 select * from test;
 
 -- testing partial index on where clause
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 create index idx_col9 on test(col9) where col9 = 88;
+RESET yb_enable_cbo;
 update test set col9=199 where pk=2;
 update test set col9=199 where pk=5;
 select * from test;
 \set query ':P select * from test where col9 = 88;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index idx_col9 is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(test idx_col9) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF) select * from test where col9 = 88;
+--             QUERY PLAN
+--    Seq Scan on test
+--      Storage Filter: (col9 = 88)
+--   (2 rows)
+--   select * from test where col9 = 88;
+--    pk | col2 | col3 | col4 | col5 | col6 | col7 | col8 | col9
+--     6 |    6 |    6 |    6 |    6 |    6 | Ff   |    6 |   88
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 \set query ':P select * from test where col9 = 99;'
 \i :run_query
 
 -- testing index on expressions
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 create index idx_col7 ON test(col7);
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index idx_col7 is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(test idx_col7) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF) select * from test where col7 = 'Dd';
+--                 QUERY PLAN
+--    Seq Scan on test
+--      Storage Filter: (col7 = 'Dd'::name)
+--   (2 rows)
+--   select * from test where col7 = 'Dd';
+--    pk | col2 | col3 | col4 | col5 | col6 | col7 | col8 | col9
+--     4 |    4 |    4 |    4 |    4 |    4 | Dd   |    4 |   99
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 SELECT $$
 :P select * from test where col7 = 'Dd';
 $$ AS query \gset
 \i :run_query
+RESET yb_enable_cbo;
 SELECT $$
 :explain select * from test where lower(col7) = 'dd';
 $$ AS query \gset
 :query
 drop index idx_col7;
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 create index idx_col7 ON test(lower(col7));
+RESET yb_enable_cbo;
 update test set col7='DdD' where pk=4;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index idx_col7 is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(test idx_col7) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF) select * from test where lower(col7) = lower('DdD');
+--                         QUERY PLAN
+--    Seq Scan on test
+--      Storage Filter: (lower((col7)::text) = 'ddd'::text)
+--   (2 rows)
+--   select * from test where lower(col7) = lower('DdD');
+--    pk | col2 | col3 | col4 | col5 | col6 | col7 | col8 | col9
+--     4 |    4 |    4 |    4 |    4 |    4 | DdD  |    4 |   99
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 SELECT $$
 :P select * from test where lower(col7) = lower('DdD');
 $$ AS query \gset
 \i :run_query
+RESET yb_enable_cbo;
 select * from test;
 
 -- testing multi-column indices
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 create index idx_col4_idx_col5_idx_col6 on test(col4, col5, col6);
+RESET yb_enable_cbo;
 update test set col4=112 where pk=1;
 \set query ':P SELECT * FROM test WHERE col4 = 112;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index idx_col4_idx_col5_idx_col6 is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(test idx_col4_idx_col5_idx_col6) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF) SELECT * FROM test WHERE col4 = 112;
+--              QUERY PLAN
+--    Seq Scan on test
+--      Storage Filter: (col4 = 112)
+--   (2 rows)
+--   SELECT * FROM test WHERE col4 = 112;
+--    pk | col2 | col3 | col4 | col5 | col6 | col7 | col8 | col9
+--     1 |    1 |   11 |  112 |    1 |    1 | Aa   |    1 |   99
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 update test set col4=222, col5=223 where pk=2;
 \set query ':P SELECT * FROM test WHERE col4 = 222 and col5 = 223;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index idx_col5 is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(test idx_col5) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF) SELECT * FROM test WHERE col4 = 222 and col5 = 223;
+--                       QUERY PLAN
+--    Seq Scan on test
+--      Storage Filter: ((col4 = 222) AND (col5 = 223))
+--   (2 rows)
+--   SELECT * FROM test WHERE col4 = 222 and col5 = 223;
+--    pk | col2 | col3 | col4 | col5 | col6 | col7 | col8 | col9
+--     2 |    2 |    2 |  222 |  223 |    2 | Bb   |    2 |  199
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 update test set col4=232, col5=345, col6=456 where pk=3;
 \set query ':P SELECT * FROM test WHERE col4 = 232 and col5 = 345 and col6 = 456;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index idx_col4_idx_col5_idx_col6 is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(test idx_col4_idx_col5_idx_col6) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF) SELECT * FROM test WHERE col4 = 232 and col5 = 345 and col6 = 456;
+--                                QUERY PLAN
+--    Seq Scan on test
+--      Storage Filter: ((col4 = 232) AND (col5 = 345) AND (col6 = 456))
+--   (2 rows)
+--   SELECT * FROM test WHERE col4 = 232 and col5 = 345 and col6 = 456;
+--    pk | col2 | col3 | col4 | col5 | col6 | col7 | col8 | col9
+--     3 |    3 |    3 |  232 |  345 |  456 | Cc   |    3 |   99
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 \set query ':P SELECT * FROM test WHERE col5 = 345;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index idx_col5 is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(test idx_col5) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF) SELECT * FROM test WHERE col5 = 345;
+--              QUERY PLAN
+--    Seq Scan on test
+--      Storage Filter: (col5 = 345)
+--   (2 rows)
+--   SELECT * FROM test WHERE col5 = 345;
+--    pk | col2 | col3 | col4 | col5 | col6 | col7 | col8 | col9
+--     3 |    3 |    3 |  232 |  345 |  456 | Cc   |    3 |   99
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 update test set col5=444, col6=35 where pk=4;
 \set query ':P SELECT * FROM test WHERE col5 = 444 and col6 = 35;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index idx_col5 is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(test idx_col5) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF) SELECT * FROM test WHERE col5 = 444 and col6 = 35;
+--                       QUERY PLAN
+--    Seq Scan on test
+--      Storage Filter: ((col5 = 444) AND (col6 = 35))
+--   (2 rows)
+--   SELECT * FROM test WHERE col5 = 444 and col6 = 35;
+--    pk | col2 | col3 | col4 | col5 | col6 | col7 | col8 | col9
+--     4 |    4 |    4 |    4 |  444 |   35 | DdD  |    4 |   99
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 update test set col6=5554 where pk=5;
 \set query ':P SELECT * FROM test WHERE col6 = 5554;'
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode. An index build above runs with legacy_mode and writes
+-- no reltuples. Without reltuples this statement gives another output with yb_enable_cbo = on.
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 -- test index only scan with non-target column refs in qual (github issue #9176)
 -- baseline, col5 is in target columns
 \set query ':P SELECT col4, col5 FROM test WHERE col4 = 232 and col5 % 3 = 0;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Only Scan -> Seq Scan. Index idx_col4_idx_col5_idx_col6 is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexOnlyScan(test idx_col4_idx_col5_idx_col6) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF) SELECT col4, col5 FROM test WHERE col4 = 232 and col5 % 3 = 0;
+--                         QUERY PLAN
+--    Seq Scan on test
+--      Storage Filter: ((col4 = 232) AND ((col5 % 3) = 0))
+--   (2 rows)
+--   SELECT col4, col5 FROM test WHERE col4 = 232 and col5 % 3 = 0;
+--    col4 | col5
+--     232 |  345
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 -- same lines are expected without col5 in the target list
 \set query ':P SELECT col4 FROM test WHERE col4 = 232 and col5 % 3 = 0;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Only Scan -> Seq Scan. Index idx_col4_idx_col5_idx_col6 is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexOnlyScan(test idx_col4_idx_col5_idx_col6) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF) SELECT col4 FROM test WHERE col4 = 232 and col5 % 3 = 0;
+--                         QUERY PLAN
+--    Seq Scan on test
+--      Storage Filter: ((col4 = 232) AND ((col5 % 3) = 0))
+--   (2 rows)
+--   SELECT col4 FROM test WHERE col4 = 232 and col5 % 3 = 0;
+--    col4
+--     232
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 -- test index scans where the filter trivially rejects everything and
 -- no request should be sent to DocDB
 \set explain 'EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE)'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index idx_col3 is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(test idx_col3) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM test WHERE col3 = ANY('{}');
+--                       QUERY PLAN
+--    Seq Scan on test (actual rows=0.00 loops=1)
+--      Storage Filter: (col3 = ANY ('{}'::integer[]))
+--   (2 rows)
+--   SELECT * FROM test WHERE col3 = ANY('{}');
+--    pk | col2 | col3 | col4 | col5 | col6 | col7 | col8 | col9
+--   (0 rows)
+SET yb_enable_cbo = legacy_mode;
 SELECT $$
 :P SELECT * FROM test WHERE col3 = ANY('{}');
 $$ AS query \gset
 \i :run_query
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index idx_col3 is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(test idx_col3) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM test WHERE col3 = ANY('{NULL}');
+--                         QUERY PLAN
+--    Seq Scan on test (actual rows=0.00 loops=1)
+--      Storage Filter: (col3 = ANY ('{NULL}'::integer[]))
+--   (2 rows)
+--   SELECT * FROM test WHERE col3 = ANY('{NULL}');
+--    pk | col2 | col3 | col4 | col5 | col6 | col7 | col8 | col9
+--   (0 rows)
+SET yb_enable_cbo = legacy_mode;
 SELECT $$
 :P SELECT * FROM test WHERE col3 = ANY('{NULL}');
 $$ AS query \gset
 \i :run_query
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Only Scan -> Seq Scan. Index idx_col3 is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexOnlyScan(test idx_col3) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT col3 FROM test WHERE col3 = ANY('{NULL}');
+--                         QUERY PLAN
+--    Seq Scan on test (actual rows=0.00 loops=1)
+--      Storage Filter: (col3 = ANY ('{NULL}'::integer[]))
+--   (2 rows)
+--   SELECT col3 FROM test WHERE col3 = ANY('{NULL}');
+--    col3
+--   (0 rows)
+SET yb_enable_cbo = legacy_mode;
 SELECT $$
 :P SELECT col3 FROM test WHERE col3 = ANY('{NULL}');
 $$ AS query \gset
 \i :run_query
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index idx_col3 is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(test idx_col3) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM test WHERE col3 = ANY('{NULL, NULL}');
+--                           QUERY PLAN
+--    Seq Scan on test (actual rows=0.00 loops=1)
+--      Storage Filter: (col3 = ANY ('{NULL,NULL}'::integer[]))
+--   (2 rows)
+--   SELECT * FROM test WHERE col3 = ANY('{NULL, NULL}');
+--    pk | col2 | col3 | col4 | col5 | col6 | col7 | col8 | col9
+--   (0 rows)
+SET yb_enable_cbo = legacy_mode;
 SELECT $$
 :P SELECT * FROM test WHERE col3 = ANY('{NULL, NULL}');
 $$ AS query \gset
 \i :run_query
+RESET yb_enable_cbo;
 
 -- testing update on primary key
 update test set pk=17 where pk=1;
@@ -263,7 +504,16 @@ select * from test;
 
 -- test a query after first connecting
 \c
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index idx_col3 is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(test idx_col3) */
+-- Output with yb_enable_cbo = on:
+--                       QUERY PLAN
+--    Seq Scan on test (actual rows=0.00 loops=1)
+--      Storage Filter: (col3 = ANY ('{}'::integer[]))
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM test WHERE col3 = ANY('{}');
+RESET yb_enable_cbo;
 
 -- test index scan where the column type does not match value type
 CREATE TABLE pk_real(c0 REAL, PRIMARY KEY(c0 asc));
@@ -597,7 +847,29 @@ INSERT INTO null_test VALUES (NULL, 9), (9, NULL), (9,8), (10,9);
 
 \set query ':P :Q1 SELECT * FROM null_test t1 JOIN null_test t2 ON (t1.a, t1.b) >= (t2.a, t2.b);'
 \set Q1 '/*+ Set(enable_material OFF) Leading((t1 t2)) IndexOnlyScan(t1) IndexOnlyScan(t2) */'
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Materialize.
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) /*+ Set(enable_material OFF) Leading((t1 t2)) IndexOnlyScan(t1) IndexOnlyScan(t2) */ SELECT * FROM null_test t1 JOIN null_test t2 ON (t1.a, t1.b) >= (t2.a, t2.b);
+--                                              QUERY PLAN
+--    Nested Loop (actual rows=4.00 loops=1)
+--      Join Filter: (ROW(t1.a, t1.b) >= ROW(t2.a, t2.b))
+--      Rows Removed by Join Filter: 12
+--      ->  Index Only Scan using null_test_a_b_idx on null_test t1 (actual rows=4.00 loops=1)
+--            Heap Fetches: 0
+--      ->  Materialize (actual rows=4.00 loops=4)
+--            ->  Index Only Scan using null_test_a_b_idx on null_test t2 (actual rows=4.00 loops=1)
+--                  Heap Fetches: 0
+--   (8 rows)
+--   /*+ Set(enable_material OFF) Leading((t1 t2)) IndexOnlyScan(t1) IndexOnlyScan(t2) */ SELECT * FROM null_test t1 JOIN null_test t2 ON (t1.a, t1.b) >= (t2.a, t2.b);
+--    a  | b | a  | b
+--     9 | 8 |  9 | 8
+--    10 | 9 |  9 | 8
+--    10 | 9 |  9 |
+--    10 | 9 | 10 | 9
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 \set query ':P :Q1 SELECT * FROM null_test t1 JOIN null_test t2 ON t1.a > t2.a OR (t1.a = t2.a AND t1.b >= t2.b);'
 \i :run_query
 DROP TABLE null_test;
@@ -639,8 +911,24 @@ CREATE TABLE aa (col_varchar_key VARCHAR(1), col_varchar_nokey VARCHAR(1));
 CREATE TABLE bb (col_varchar_key VARCHAR(1), col_varchar_nokey VARCHAR(1));
 INSERT INTO aa VALUES ('g', 'g');
 INSERT INTO bb VALUES ('g', 'g');
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE INDEX bb_varchar_key ON bb (col_varchar_key ASC);
+RESET yb_enable_cbo;
 -- Correlation between two different tables
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Only Scan -> Seq Scan. Index bb_varchar_key is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ SeqScan(table2) */
+-- Output with yb_enable_cbo = on:
+--                                                                               QUERY PLAN
+--    Seq Scan on aa table2
+--      SubPlan expr_1
+--        ->  Finalize Aggregate
+--              ->  Seq Scan on bb subquery_t1
+--                    Storage Filter: (((col_varchar_key)::text <= (table2.col_varchar_nokey)::text) AND ((col_varchar_key)::text <= (table2.col_varchar_nokey)::text))
+--                    Partial Aggregate: true
+--   (6 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT (
   SELECT
     COUNT(*)
@@ -652,6 +940,7 @@ EXPLAIN (COSTS OFF) SELECT (
 ) AS field1
 FROM
   aa AS table2;
+RESET yb_enable_cbo;
 -- Correlation of the same table
 SELECT (
   SELECT
@@ -734,7 +1023,21 @@ create index on t1(k1, k2, v1);
 -- currently used during execution, not just planning.
 SET yb_test_skip_binding_scan_keys = true;
 \set query ':P select v2 from t1 where k1 = 1 and k2 > 0 and v1 IN (1, 2);'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan output changes with yb_enable_cbo = on. The node types are the same. Join order, conditions or counters differ. Index t1_k1_k2_v1_idx is no longer used (now t1_pkey).
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(t1 t1_k1_k2_v1_idx) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF) select v2 from t1 where k1 = 1 and k2 > 0 and v1 IN (1, 2);
+--                               QUERY PLAN
+--    Index Scan using t1_pkey on t1
+--      Index Cond: (k1 = 1)
+--      Storage Filter: ((k2 > 0) AND (v1 = ANY ('{1,2}'::integer[])))
+--   (3 rows)
+--   select v2 from t1 where k1 = 1 and k2 > 0 and v1 IN (1, 2);
+--    v2
+--   (0 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 RESET yb_test_skip_binding_scan_keys;
 drop table t1;
 
@@ -768,7 +1071,26 @@ $$ AS query \gset
 -- GHI #26705 IndexOnlyScan recheck - selecting nothing from the table
 \set Q1 '/*+ IndexOnlyScan(s2) */'
 \set query ':P :Q1 SELECT s1.* FROM simple s1, simple s2 WHERE s2.i < 5;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Seq Scan -> Index Only Scan.
+-- Suggested hint to keep the legacy plan (not verified): /*+ Leading((s1 s2)) NestLoop(s1 s2) SeqScan(s1) IndexOnlyScan(s2 simple_i_i1_idx) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) /*+ IndexOnlyScan(s2) */ SELECT s1.* FROM simple s1, simple s2 WHERE s2.i < 5;
+--                                           QUERY PLAN
+--    Nested Loop (actual rows=1.00 loops=1)
+--      ->  Index Only Scan using simple_i_i1_idx on simple s1 (actual rows=1.00 loops=1)
+--            Heap Fetches: 0
+--      ->  Materialize (actual rows=1.00 loops=1)
+--            ->  Index Only Scan using simple_i_i1_idx on simple s2 (actual rows=1.00 loops=1)
+--                  Index Cond: (i < 5)
+--                  Heap Fetches: 0
+--   (7 rows)
+--   /*+ IndexOnlyScan(s2) */ SELECT s1.* FROM simple s1, simple s2 WHERE s2.i < 5;
+--    i
+--    1
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 -- set a size limit. this indicates the size of the response
 set yb_fetch_row_limit = 0;

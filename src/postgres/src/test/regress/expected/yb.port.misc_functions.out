@@ -1,3 +1,6 @@
+-- YB: TODO(#29196): [plan-regression][coverage-loss] 3 statements change with yb_enable_cbo = on.
+-- YB: Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- YB: around a statement once it is fixed.
 -- directory paths and dlsuffix are passed to us in environment variables
 \getenv libdir PG_LIBDIR
 \getenv dlsuffix PG_DLSUFFIX
@@ -473,6 +476,18 @@ CREATE FUNCTION my_int_eq(int, int) RETURNS bool
   LANGUAGE internal STRICT IMMUTABLE PARALLEL SAFE
   AS $$int4eq$$;
 -- By default, planner does not think that's selective
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Hash, Hash Join, Seq Scan -> Index Scan, YB Batched Nested Loop.
+-- YB: Suggested hint to keep the legacy plan (not verified): /*+ Leading((a b)) HashJoin(a b) SeqScan(a) SeqScan(b) */
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                    QUERY PLAN
+-- YB:    YB Batched Nested Loop Join
+-- YB:      Join Filter: (a.unique1 = b.unique1)
+-- YB:      ->  Seq Scan on tenk1 a
+-- YB:            Filter: my_int_eq(unique2, 42)
+-- YB:      ->  Index Scan using tenk1_unique1 on tenk1 b
+-- YB:            Index Cond: (unique1 = ANY (ARRAY[a.unique1, $1, $2, ..., $1023]))
+-- YB:   (6 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF)
 SELECT * FROM tenk1 a JOIN tenk1 b ON a.unique1 = b.unique1
 WHERE my_int_eq(a.unique2, 42); -- YB: output's a and b are flipped
@@ -486,12 +501,24 @@ WHERE my_int_eq(a.unique2, 42); -- YB: output's a and b are flipped
          ->  Seq Scan on tenk1 b
 (6 rows)
 
+RESET yb_enable_cbo;
 -- With support function that knows it's int4eq, we get a different plan
 CREATE FUNCTION test_support_func(internal)
     RETURNS internal
     AS :'regresslib', 'test_support_func'
     LANGUAGE C STRICT;
 ALTER FUNCTION my_int_eq(int, int) SUPPORT test_support_func;
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Hash, Hash Join, Seq Scan -> Index Scan, Nested Loop.
+-- YB: Suggested hint to keep the legacy plan (not verified): /*+ Leading((a b)) HashJoin(a b) SeqScan(a) SeqScan(b) */
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                      QUERY PLAN
+-- YB:    Nested Loop
+-- YB:      ->  Seq Scan on tenk1 a
+-- YB:            Filter: my_int_eq(unique2, 42)
+-- YB:      ->  Index Scan using tenk1_unique1 on tenk1 b
+-- YB:            Index Cond: (unique1 = a.unique1)
+-- YB:   (5 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF)
 SELECT * FROM tenk1 a JOIN tenk1 b ON a.unique1 = b.unique1
 WHERE my_int_eq(a.unique2, 42); -- YB: TODO: investigate why NestLoop is still higher cost
@@ -505,11 +532,23 @@ WHERE my_int_eq(a.unique2, 42); -- YB: TODO: investigate why NestLoop is still h
          ->  Seq Scan on tenk1 b
 (6 rows)
 
+RESET yb_enable_cbo;
 -- Also test non-default rowcount estimate
 CREATE FUNCTION my_gen_series(int, int) RETURNS SETOF integer
   LANGUAGE internal STRICT IMMUTABLE PARALLEL SAFE
   AS $$generate_series_int4$$
   SUPPORT test_support_func;
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Hash, Hash Join, Seq Scan -> Index Scan, YB Batched Nested Loop.
+-- YB: Suggested hint to keep the legacy plan (not verified): /*+ SeqScan(a) */
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                 QUERY PLAN
+-- YB:    YB Batched Nested Loop Join
+-- YB:      Join Filter: (g.g = a.unique1)
+-- YB:      ->  Function Scan on my_gen_series g
+-- YB:      ->  Index Scan using tenk1_unique1 on tenk1 a
+-- YB:            Index Cond: (unique1 = ANY (ARRAY[g.g, $1, $2, ..., $1023]))
+-- YB:   (5 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF)
 SELECT * FROM tenk1 a JOIN my_gen_series(1,1000) g ON a.unique1 = g;
                QUERY PLAN               
@@ -521,6 +560,7 @@ SELECT * FROM tenk1 a JOIN my_gen_series(1,1000) g ON a.unique1 = g;
          ->  Seq Scan on tenk1 a
 (5 rows)
 
+RESET yb_enable_cbo;
 EXPLAIN (COSTS OFF)
 SELECT * FROM tenk1 a JOIN my_gen_series(1,10) g ON a.unique1 = g;
                               QUERY PLAN                              

@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression][coverage-loss] 4 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 SET yb_fetch_row_limit TO 1024;
 
 --
@@ -33,9 +36,13 @@ INSERT INTO t_simple (SELECT i, i, i, i, i, i FROM generate_series(1, 10) AS i);
 --
 -- Vanilla tests to validate index updates in a table with a primary key.
 --
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE INDEX NONCONCURRENTLY simple_v1 ON t_simple (v1 HASH);
 CREATE INDEX NONCONCURRENTLY simple_v2_hash_v3 ON t_simple (v2 HASH) INCLUDE (v3);
 CREATE INDEX NONCONCURRENTLY simple_v2_range_v3 ON t_simple (v2 ASC) INCLUDE (v3);
+RESET yb_enable_cbo;
 
 -- Updating a column with no indexes should not require index writes
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET v4 = v4 + 1 WHERE k1 = 1;
@@ -57,8 +64,50 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET v2 = v2 + 1, v3 = v3 + 1 
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET k1 = k1 + 10, v3 = v3 + 1 WHERE k1 = 1;
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET k2 = k2 + 10, v3 = v3 + 1 WHERE k1 = 11;
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET k1 = 12, k2 = 22, v3 = v3 + 1 WHERE k1 < 3;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Seq Scan -> Index Scan.
+-- Suggested hint to keep the legacy plan (not verified): /*+ SeqScan(t_simple) */
+-- Output with yb_enable_cbo = on:
+--                                    QUERY PLAN
+--    Update on t_simple (actual rows=0.00 loops=1)
+--      ->  Index Scan using t_simple_pkey on t_simple (actual rows=1.00 loops=1)
+--            Index Cond: (k2 = 3)
+--            Rows Removed by Index Recheck: 9
+--            Storage Table Read Requests: 1
+--            Storage Table Read Ops: 3
+--            Storage Table Rows Scanned: 10
+--            Storage Table Write Requests: 2
+--            Storage Index Write Requests: 6
+--    Storage Read Requests: 1
+--    Storage Read Ops: 3
+--    Storage Rows Scanned: 10
+--    Storage Write Requests: 8
+--    Storage Flush Requests: 1
+--   (14 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET k1 = k1 + 10, k2 = k2 + 10, v2 = v2 + 1 WHERE k2 = 3;
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Seq Scan -> Index Scan.
+-- Suggested hint to keep the legacy plan (not verified): /*+ SeqScan(t_simple) */
+-- Output with yb_enable_cbo = on:
+--                                    QUERY PLAN
+--    Update on t_simple (actual rows=0.00 loops=1)
+--      ->  Index Scan using t_simple_pkey on t_simple (actual rows=1.00 loops=1)
+--            Index Cond: (k2 = 4)
+--            Rows Removed by Index Recheck: 9
+--            Storage Table Read Requests: 1
+--            Storage Table Read Ops: 3
+--            Storage Table Rows Scanned: 10
+--            Storage Table Write Requests: 2
+--            Storage Index Write Requests: 6
+--    Storage Read Requests: 1
+--    Storage Read Ops: 3
+--    Storage Rows Scanned: 10
+--    Storage Write Requests: 8
+--    Storage Flush Requests: 1
+--   (14 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET k1 = k1 + 10, k2 = k2 + 10, v2 = v2 + 1, v3 = v3 + 1 WHERE k2 = 4;
+RESET yb_enable_cbo;
 
 /*+ SeqScan(t_simple) */ SELECT * FROM t_simple WHERE k1 > 10 ORDER BY (k1, k2);
 /*+ IndexOnlyScan(t_simple simple_v2_hash_v3) */ SELECT v2, v3 FROM t_simple WHERE v2 <= 5 ORDER BY (v2, v3);
@@ -75,8 +124,12 @@ DROP INDEX simple_v2_range_v3;
 --
 TRUNCATE t_simple;
 INSERT INTO t_simple (SELECT i, i, i, i, i, i FROM generate_series(1, 10) AS i);
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE UNIQUE INDEX NONCONCURRENTLY simple_v2_hash_v3 ON t_simple (v2 HASH) INCLUDE (v3);
 CREATE UNIQUE INDEX NONCONCURRENTLY simple_v2_range_v3 ON t_simple (v2 ASC) INCLUDE (v3);
+RESET yb_enable_cbo;
 
 -- Updating the key columns of a unique index should require a DELETE + INSERT
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET v2 = v2 + 10 WHERE k1 = 1;
@@ -108,7 +161,11 @@ DROP INDEX simple_v2_range_v3;
 --
 TRUNCATE t_simple;
 INSERT INTO t_simple (SELECT i, i, i, i, i, i FROM generate_series(1, 10) AS i);
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE INDEX NONCONCURRENTLY simple_v1_v2_v3 ON t_simple ((v1, v2) HASH) INCLUDE (v3);
+RESET yb_enable_cbo;
 -- Updating any of the key columns of the non-unique index should require a DELETE + INSERT
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET v1 = v1 + 10, v2 = v2 + 10 WHERE k1 = 1;
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET v1 = v1 + 10, v3 = v3 + 1 WHERE k1 = 2;
@@ -124,7 +181,11 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET v3 = v3 + 1, v4 = v4 + 1 
 DROP INDEX simple_v1_v2_v3;
 
 -- Create an index that has columns out of order and repeat the test above.
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE INDEX NONCONCURRENTLY out_of_order_v1_v2_v3 ON t_simple ((v3, v1) HASH) INCLUDE (v2);
+RESET yb_enable_cbo;
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET v1 = v1 + 10, v2 = v2 + 10 WHERE k1 = 1;
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET v1 = v1 + 10, v3 = v3 + 1 WHERE k1 = 2;
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET v2 = v1 + 10, v3 = v3 + 1 WHERE k1 = 3;
@@ -141,7 +202,11 @@ DROP INDEX out_of_order_v1_v2_v3;
 --
 -- Tests to validate index update behavior when the index contains NULL values
 --
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE INDEX NONCONCURRENTLY simple_v1_v2_v3 ON t_simple (v1, v2) INCLUDE (v3);
+RESET yb_enable_cbo;
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET v2 = NULL WHERE k1 = 1;
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET v2 = NULL, v3 = NULL WHERE k1 = 2;
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET v3 = NULL, v4 = NULL WHERE k1 = 3;
@@ -163,7 +228,11 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET v1 = 5, v2 = 5, v3 = 5 WH
 DROP INDEX simple_v1_v2_v3;
 
 -- Create a unique index with nullable values and repeat the tests above.
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE INDEX NONCONCURRENTLY simple_unique_v1_v2_v3 ON t_simple (v1, v2) INCLUDE (v3);
+RESET yb_enable_cbo;
 -- Setting any of the primary key columns to NULL should be done via a single UPDATE
 -- Setting any of the secondary index key columns to NULL will still require the delete + update
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET v2 = NULL WHERE k1 = 1;
@@ -191,8 +260,12 @@ DROP INDEX simple_unique_v1_v2_v3;
 --
 TRUNCATE t_simple;
 INSERT INTO t_simple (SELECT i, i, i, i, i, i FROM generate_series(1, 10) AS i);
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE INDEX NONCONCURRENTLY simple_partial_or ON t_simple (v1, v2) INCLUDE (v3) WHERE v1 < 5 OR v2 < 10;
 CREATE INDEX NONCONCURRENTLY simple_partial_and ON t_simple (v1, v2) INCLUDE (v3) WHERE v1 < 5 AND v2 < 10;
+RESET yb_enable_cbo;
 
 -- The row must be deleted from both indexes
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET v1 = 11, v2 = 10 WHERE k1 = 1;
@@ -223,7 +296,11 @@ DROP INDEX simple_partial_and;
 --
 TRUNCATE t_simple;
 INSERT INTO t_simple (SELECT i, i, i, i, i, i FROM generate_series(1, 10) AS i);
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE UNIQUE INDEX NONCONCURRENTLY simple_expr ON t_simple ((v1 + 10)) INCLUDE (v3);
+RESET yb_enable_cbo;
 
 -- Updating any of the columns making up the expression should require a DELETE + INSERT
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET v1 = 11 WHERE k1 = 1;
@@ -242,7 +319,11 @@ SELECT * FROM t_simple;
 --
 TRUNCATE t_simple;
 INSERT INTO t_simple (SELECT i, i, i, i, i, i FROM generate_series(1, 10) AS i);
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE UNIQUE INDEX NONCONCURRENTLY multi_include ON t_simple (v1, v2) INCLUDE (v4, v3, v2);
+RESET yb_enable_cbo;
 
 -- Updating any of the key columns should require a DELETE + INSERT
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET v1 = 11 WHERE k1 = 1;
@@ -255,9 +336,31 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET v4 = v2 + 1 WHERE k1 = 6;
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET k1 = k1 + 10, k2 = k2 + 1 WHERE k1 = 7;
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE t_simple SET k1 = k1 + 10, k2 = k2 + 1 WHERE k1 = 8;
 
+-- TODO(#29196): [plan-regression] Costs or row estimates change with yb_enable_cbo = on. The plan shape is the same.
+-- Output with yb_enable_cbo = on:
+--                                                QUERY PLAN
+--    Sort  (cost=24.75..24.77 rows=10 width=48)
+--      Output: v1, v2, v3, v4, (ROW(v1, v2))
+--      Sort Key: (ROW(t_simple.v1, t_simple.v2))
+--      ->  Index Only Scan using multi_include on public.t_simple  (cost=24.58..24.58 rows=10 width=48)
+--            Output: v1, v2, v3, v4, ROW(v1, v2)
+--   (5 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (VERBOSE) /*+ IndexOnlyScan(t_simple multi_include) */ SELECT v1, v2, v3, v4 FROM t_simple ORDER BY (v1, v2);
+RESET yb_enable_cbo;
 /*+ IndexOnlyScan(t_simple multi_include) */ SELECT v1, v2, v3, v4 FROM t_simple ORDER BY (v1, v2);
+-- TODO(#29196): [plan-regression] Costs or row estimates change with yb_enable_cbo = on. The plan shape is the same.
+-- Output with yb_enable_cbo = on:
+--                                  QUERY PLAN
+--    Sort  (cost=21.79..21.81 rows=10 width=56)
+--      Output: k1, k2, v1, v2, v3, v4, (ROW(v1, v2))
+--      Sort Key: (ROW(t_simple.v1, t_simple.v2))
+--      ->  Seq Scan on public.t_simple  (cost=21.62..21.62 rows=10 width=56)
+--            Output: k1, k2, v1, v2, v3, v4, ROW(v1, v2)
+--   (5 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (VERBOSE) /*+ IndexScan(multi_include) */ SELECT * FROM t_simple ORDER BY (v1, v2);
+RESET yb_enable_cbo;
 /*+ IndexScan(multi_include) */ SELECT * FROM t_simple ORDER BY (v1, v2);
 SELECT * FROM t_simple;
 

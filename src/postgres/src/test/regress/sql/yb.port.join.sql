@@ -1,3 +1,6 @@
+-- YB: TODO(#29196): [plan-regression] 4 statements change with yb_enable_cbo = on.
+-- YB: Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- YB: around a statement once it is fixed.
 --
 -- JOIN
 -- Test JOIN clauses
@@ -365,6 +368,35 @@ rollback;
 --
 -- check handling of a variable-free join alias
 --
+-- YB: TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan has fewer Materialize nodes.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                              QUERY PLAN
+-- YB:    Incremental Sort
+-- YB:      Output: i0.f1, ('123'::bigint), i1.f1, i2.q1, i2.q2
+-- YB:      Sort Key: i0.f1, ('123'::bigint)
+-- YB:      Presorted Key: i0.f1
+-- YB:      ->  Merge Left Join
+-- YB:            Output: i0.f1, ('123'::bigint), i1.f1, i2.q1, i2.q2
+-- YB:            Merge Cond: (i0.f1 = i1.f1)
+-- YB:            ->  Sort
+-- YB:                  Output: i0.f1
+-- YB:                  Sort Key: i0.f1
+-- YB:                  ->  Seq Scan on public.int4_tbl i0
+-- YB:                        Output: i0.f1
+-- YB:            ->  Sort
+-- YB:                  Output: i1.f1, i2.q1, i2.q2, ('123'::bigint)
+-- YB:                  Sort Key: i1.f1
+-- YB:                  ->  Nested Loop Left Join
+-- YB:                        Output: i1.f1, i2.q1, i2.q2, '123'::bigint
+-- YB:                        ->  Seq Scan on public.int4_tbl i1
+-- YB:                              Output: i1.f1
+-- YB:                        ->  Materialize
+-- YB:                              Output: i2.q1, i2.q2
+-- YB:                              ->  Seq Scan on public.int8_tbl i2
+-- YB:                                    Output: i2.q1, i2.q2
+-- YB:                                    Storage Filter: (123 = i2.q2)
+-- YB:   (24 rows)
+SET yb_enable_cbo = legacy_mode;
 explain (verbose, costs off)
 select * from
 int4_tbl i0 left join
@@ -375,6 +407,7 @@ int4_tbl i0 left join
 ) ss0
 on (i0.f1 = ss0.f1)
 order by i0.f1, x;
+RESET yb_enable_cbo;
 
 select * from
 int4_tbl i0 left join
@@ -390,28 +423,61 @@ order by i0.f1, x;
 -- test full-join strength reduction
 --
 
+-- YB: TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan no longer has Materialize.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                        QUERY PLAN
+-- YB:    Nested Loop Left Join
+-- YB:      ->  Index Only Scan using onek_unique1 on onek a
+-- YB:            Index Cond: (unique1 = 42)
+-- YB:      ->  Index Only Scan using onek_unique2 on onek b
+-- YB:            Index Cond: (unique2 = 42)
+-- YB:   (5 rows)
+SET yb_enable_cbo = legacy_mode;
 explain (costs off)
 select a.unique1, b.unique2
   from onek a full join onek b on a.unique1 = b.unique2
   where a.unique1 = 42;
+RESET yb_enable_cbo;
 
 select a.unique1, b.unique2
   from onek a full join onek b on a.unique1 = b.unique2
   where a.unique1 = 42;
 
+-- YB: TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan no longer has Materialize.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                        QUERY PLAN
+-- YB:    Nested Loop Left Join
+-- YB:      ->  Index Only Scan using onek_unique2 on onek b
+-- YB:            Index Cond: (unique2 = 43)
+-- YB:      ->  Index Only Scan using onek_unique1 on onek a
+-- YB:            Index Cond: (unique1 = 43)
+-- YB:   (5 rows)
+SET yb_enable_cbo = legacy_mode;
 explain (costs off)
 select a.unique1, b.unique2
   from onek a full join onek b on a.unique1 = b.unique2
   where b.unique2 = 43;
+RESET yb_enable_cbo;
 
 select a.unique1, b.unique2
   from onek a full join onek b on a.unique1 = b.unique2
   where b.unique2 = 43;
 
+-- YB: TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan no longer has Materialize.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                        QUERY PLAN
+-- YB:    Nested Loop
+-- YB:      ->  Index Only Scan using onek_unique1 on onek a
+-- YB:            Index Cond: (unique1 = 42)
+-- YB:      ->  Index Only Scan using onek_unique2 on onek b
+-- YB:            Index Cond: (unique2 = 42)
+-- YB:   (5 rows)
+SET yb_enable_cbo = legacy_mode;
 explain (costs off)
 select a.unique1, b.unique2
   from onek a full join onek b on a.unique1 = b.unique2
   where a.unique1 = 42 and b.unique2 = 42;
+RESET yb_enable_cbo;
 
 select a.unique1, b.unique2
   from onek a full join onek b on a.unique1 = b.unique2

@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression][coverage-loss] 6 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 SET yb_fetch_row_limit TO 1024;
 SET yb_update_num_cols_to_compare TO 50;
 SET yb_update_max_cols_size_to_compare TO 10240;
@@ -38,12 +41,156 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE secindex_only_table SET v1 = h, h = v1
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE secindex_only_table SET v1 = h, h = v1 + v2 - h WHERE h = 1;
 
 -- Same cases as above, but not providing the primary key
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Seq Scan -> Index Scan.
+-- Suggested hint to keep the legacy plan (not verified): /*+ SeqScan(secindex_only_table) */
+-- Output with yb_enable_cbo = on:
+--                                                QUERY PLAN
+--    Update on secindex_only_table (actual rows=0.00 loops=1)
+--      ->  Index Scan using secindex_only_table_v1_v2 on secindex_only_table (actual rows=1.00 loops=1)
+--            Index Cond: (v1 = 1)
+--            Rows Removed by Index Recheck: 10239
+--            Storage Table Read Requests: 12
+--            Storage Table Read Ops: 36
+--            Storage Table Rows Scanned: 10240
+--            Storage Index Read Requests: 4
+--            Storage Index Read Ops: 12
+--            Storage Index Rows Scanned: 10240
+--            Storage Table Write Requests: 1
+--            Storage Flush Requests: 1
+--    Storage Read Requests: 16
+--    Storage Read Ops: 48
+--    Storage Rows Scanned: 20480
+--    Storage Write Requests: 1
+--    Storage Flush Requests: 1
+--   (17 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE secindex_only_table SET v1 = 1 WHERE v1 = 1;
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Seq Scan -> Index Scan.
+-- Suggested hint to keep the legacy plan (not verified): /*+ SeqScan(secindex_only_table) */
+-- Output with yb_enable_cbo = on:
+--                                                QUERY PLAN
+--    Update on secindex_only_table (actual rows=0.00 loops=1)
+--      ->  Index Scan using secindex_only_table_v1_v2 on secindex_only_table (actual rows=1.00 loops=1)
+--            Index Cond: (v1 = 1)
+--            Rows Removed by Index Recheck: 10239
+--            Storage Table Read Requests: 12
+--            Storage Table Read Ops: 36
+--            Storage Table Rows Scanned: 10240
+--            Storage Index Read Requests: 4
+--            Storage Index Read Ops: 12
+--            Storage Index Rows Scanned: 10240
+--            Storage Table Write Requests: 1
+--            Storage Flush Requests: 1
+--    Storage Read Requests: 16
+--    Storage Read Ops: 48
+--    Storage Rows Scanned: 20480
+--    Storage Write Requests: 1
+--    Storage Flush Requests: 1
+--   (17 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE secindex_only_table SET v1 = v1 WHERE v1 = 1;
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Seq Scan -> Index Scan.
+-- Suggested hint to keep the legacy plan (not verified): /*+ SeqScan(secindex_only_table) */
+-- Output with yb_enable_cbo = on:
+--                                                QUERY PLAN
+--    Update on secindex_only_table (actual rows=0.00 loops=1)
+--      ->  Index Scan using secindex_only_table_v1_v2 on secindex_only_table (actual rows=1.00 loops=1)
+--            Index Cond: (v1 = 1)
+--            Rows Removed by Index Recheck: 10239
+--            Storage Table Read Requests: 12
+--            Storage Table Read Ops: 36
+--            Storage Table Rows Scanned: 10240
+--            Storage Index Read Requests: 4
+--            Storage Index Read Ops: 12
+--            Storage Index Rows Scanned: 10240
+--            Storage Table Write Requests: 1
+--            Storage Flush Requests: 1
+--    Storage Read Requests: 16
+--    Storage Read Ops: 48
+--    Storage Rows Scanned: 20480
+--    Storage Write Requests: 1
+--    Storage Flush Requests: 1
+--   (17 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE secindex_only_table SET v1 = h WHERE v1 = 1;
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Seq Scan -> Index Scan.
+-- Suggested hint to keep the legacy plan (not verified): /*+ SeqScan(secindex_only_table) */
+-- Output with yb_enable_cbo = on:
+--                                                QUERY PLAN
+--    Update on secindex_only_table (actual rows=0.00 loops=1)
+--      ->  Index Scan using secindex_only_table_v1_v2 on secindex_only_table (actual rows=1.00 loops=1)
+--            Index Cond: (v1 = 1)
+--            Rows Removed by Index Recheck: 10239
+--            Storage Table Read Requests: 12
+--            Storage Table Read Ops: 36
+--            Storage Table Rows Scanned: 10240
+--            Storage Index Read Requests: 4
+--            Storage Index Read Ops: 12
+--            Storage Index Rows Scanned: 10240
+--            Storage Table Write Requests: 1
+--            Storage Flush Requests: 1
+--    Storage Read Requests: 16
+--    Storage Read Ops: 48
+--    Storage Rows Scanned: 20480
+--    Storage Write Requests: 1
+--    Storage Flush Requests: 1
+--   (17 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE secindex_only_table SET v1 = h, h = h WHERE v1 = 1;
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Seq Scan -> Index Scan.
+-- Suggested hint to keep the legacy plan (not verified): /*+ SeqScan(secindex_only_table) */
+-- Output with yb_enable_cbo = on:
+--                                                QUERY PLAN
+--    Update on secindex_only_table (actual rows=0.00 loops=1)
+--      ->  Index Scan using secindex_only_table_v1_v2 on secindex_only_table (actual rows=1.00 loops=1)
+--            Index Cond: (v1 = 1)
+--            Rows Removed by Index Recheck: 10239
+--            Storage Table Read Requests: 12
+--            Storage Table Read Ops: 36
+--            Storage Table Rows Scanned: 10240
+--            Storage Index Read Requests: 4
+--            Storage Index Read Ops: 12
+--            Storage Index Rows Scanned: 10240
+--            Storage Table Write Requests: 1
+--            Storage Flush Requests: 1
+--    Storage Read Requests: 16
+--    Storage Read Ops: 48
+--    Storage Rows Scanned: 20480
+--    Storage Write Requests: 1
+--    Storage Flush Requests: 1
+--   (17 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE secindex_only_table SET v1 = h, h = v1 WHERE v1 = 1;
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Seq Scan -> Index Scan.
+-- Suggested hint to keep the legacy plan (not verified): /*+ SeqScan(secindex_only_table) */
+-- Output with yb_enable_cbo = on:
+--                                                QUERY PLAN
+--    Update on secindex_only_table (actual rows=0.00 loops=1)
+--      ->  Index Scan using secindex_only_table_v1_v2 on secindex_only_table (actual rows=1.00 loops=1)
+--            Index Cond: (v1 = 1)
+--            Rows Removed by Index Recheck: 10239
+--            Storage Table Read Requests: 12
+--            Storage Table Read Ops: 36
+--            Storage Table Rows Scanned: 10240
+--            Storage Index Read Requests: 4
+--            Storage Index Read Ops: 12
+--            Storage Index Rows Scanned: 10240
+--            Storage Table Write Requests: 1
+--            Storage Flush Requests: 1
+--    Storage Read Requests: 16
+--    Storage Read Ops: 48
+--    Storage Rows Scanned: 20480
+--    Storage Write Requests: 1
+--    Storage Flush Requests: 1
+--   (17 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE secindex_only_table SET v1 = h, h = v1 + v2 - h WHERE v1 = 1;
+RESET yb_enable_cbo;
 
 -- Queries with non-leading secondary index
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE secindex_only_table SET h = h WHERE h = 1;

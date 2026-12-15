@@ -37,6 +37,10 @@ public class TestPgRegressContribPostgresFdw extends BasePgRegressTestPorted {
     // The schedule runs DDL inside a transaction block and its expected output assumes the DDL
     // is part of that transaction, so it needs the new DDL mode in every build type.
     toggleDDLMode(flagMap, /* useLegacy */ false);
+    // TODO(#29196): [plan-regression] Plans in yb.port.postgres_fdw change with yb_enable_cbo = on.
+    // The setting is cluster-wide because postgres_fdw plans the remote query in a loopback
+    // session. A SET in the test does not reach that session. Remove after fixing the test.
+    appendToYsqlPgConf(flagMap, "yb_enable_cbo=legacy_mode");
     return flagMap;
   }
 

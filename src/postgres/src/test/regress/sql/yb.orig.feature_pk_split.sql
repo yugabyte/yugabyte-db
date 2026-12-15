@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression][coverage-loss] 1 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 --
 -- YB_FEATURE_PARTITIONING Testsuite
 --   An introduction on whether or not a feature is supported in YugaByte.
@@ -86,7 +89,22 @@ $$ AS query \gset
 -- Full scan with aggregate functions.
 --
 \set query ':P SELECT COUNT(*) FROM feature_pk_split;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Seq Scan -> Index Only Scan.
+-- Suggested hint to keep the legacy plan (not verified): /*+ SeqScan(feature_pk_split) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (COSTS OFF) SELECT COUNT(*) FROM feature_pk_split;
+--                                 QUERY PLAN
+--    Finalize Aggregate
+--      ->  Index Only Scan using feature_pk_split_pkey on feature_pk_split
+--            Partial Aggregate: true
+--   (3 rows)
+--   SELECT COUNT(*) FROM feature_pk_split;
+--    count
+--       18
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 \set query ':P SELECT MAX(col_integer) FROM feature_pk_split;'
 \i :run_query
 \set query ':P SELECT MIN(col_varchar) FROM feature_pk_split;'

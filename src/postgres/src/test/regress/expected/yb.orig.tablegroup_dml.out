@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression] 1 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 --
 -- Tablegroups
 --
@@ -290,6 +293,13 @@ LINE 1: SELECT * FROM tab_nonkey_nogrp;
                       ^
 -- drop index on tablegrouped table
 DROP INDEX idx_range2;
+-- TODO(#29196): [plan-regression] Costs or row estimates change with yb_enable_cbo = on. The plan shape is the same.
+-- Output with yb_enable_cbo = on:
+--                            QUERY PLAN
+--    Seq Scan on tab_range2  (cost=81.03..81.03 rows=5 width=8)
+--      Storage Filter: (a = 1)
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN SELECT * FROM tab_range2 WHERE a = 1;
                           QUERY PLAN                           
 ---------------------------------------------------------------
@@ -297,6 +307,7 @@ EXPLAIN SELECT * FROM tab_range2 WHERE a = 1;
    Storage Filter: (a = 1)
 (2 rows)
 
+RESET yb_enable_cbo;
 --- drop colocated table with dropped index
 DROP TABLE tab_range2;
 SELECT * FROM tab_range2;

@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression][coverage-loss] 1 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 --
 -- Yugabyte-owned file for testing DML queries that do not fall into more
 -- specific buckets (yb_dml_*.sql).
@@ -123,6 +126,19 @@ DROP TABLE base CASCADE;
 CREATE TABLE gh30373 (id INT PRIMARY KEY);
 INSERT INTO gh30373 VALUES(1);
 BEGIN ISOLATION LEVEL SERIALIZABLE;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan, YB Batched Nested Loop -> Hash, Hash Join, Seq Scan. Index gh30373_pkey is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ Leading((a b)) YbBatchedNL(a b) SeqScan(a) IndexScan(b gh30373_pkey) */
+-- Output with yb_enable_cbo = on:
+--                                                    QUERY PLAN
+--    Update on gh30373 a  (cost=193.96..210.21 rows=0 width=0) (actual rows=0.00 loops=1)
+--      ->  Hash Join  (cost=193.96..210.21 rows=1000 width=96) (actual rows=1.00 loops=1)
+--            Hash Cond: (a.id = b.id)
+--            ->  Seq Scan on gh30373 a  (cost=90.73..90.73 rows=1000 width=64) (actual rows=1.00 loops=1)
+--            ->  Hash  (cost=90.73..90.73 rows=1000 width=36) (actual rows=1.00 loops=1)
+--                  Buckets: 1024 (originally 1024)  Original Batches: 1
+--                  ->  Seq Scan on gh30373 b  (cost=90.73..90.73 rows=1000 width=36) (actual rows=1.00 loops=1)
+--   (7 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (ANALYZE ON) UPDATE gh30373 a SET id = b.id+1 FROM gh30373 b WHERE a.id=b.id;
                                                       QUERY PLAN                                                      
 ----------------------------------------------------------------------------------------------------------------------
@@ -134,6 +150,7 @@ EXPLAIN (ANALYZE ON) UPDATE gh30373 a SET id = b.id+1 FROM gh30373 b WHERE a.id=
                Index Cond: (id = ANY (ARRAY[a.id, $2, $3, ..., $1024]))
 (6 rows)
 
+RESET yb_enable_cbo;
 ROLLBACK;
 -- Test B: yb_enable_upsert_mode + INSERT on table with secondary index
 -- Conflicting INSERT gets duplicate key error; non-conflicting INSERT succeeds.

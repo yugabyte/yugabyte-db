@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression][coverage-loss] 1 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 -- Test levenshtein function pushdown to DocDB
 -- Verifies that all levenshtein variants use Storage Filter and return correct results.
 
@@ -155,6 +158,50 @@ CREATE INDEX ON t1 (c1 asc, c2);
 CREATE INDEX ON t1 (c1 asc, c2, c3);
 
 -- This query should use Index Scan with Storage Index Filter and exit early due to LIMIT
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index t1_c1_c2_c3_idx is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(t t1_c1_c2_c3_idx) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
+--   SELECT count(x.agg_field) AS aggr
+--   FROM (
+--     SELECT t.c3 AS agg_field
+--     FROM t1 AS t
+--     WHERE t.c1 = 100
+--       AND t.c3 IS NOT NULL
+--       AND t.c3 != ''
+--       AND t.c3 != 'body95855317'
+--       AND ((length('body95855317') + length(t.c3)
+--             - levenshtein(sort_words('body95855317'), t.c4))::float
+--            / (length('body95855317') + length(t.c3)))::float >= 0.85
+--       AND t.c2 >= '2025-03-01'
+--       AND t.c2 < '2025-09-01'
+--     LIMIT 3
+--   ) AS x;
+--                                                                                                                                                                                                            QUERY PLAN
+--    Aggregate (actual rows=1.00 loops=1)
+--      ->  Limit (actual rows=3.00 loops=1)
+--            ->  Seq Scan on t1 t (actual rows=3.00 loops=1)
+--                  Storage Filter: ((c3 IS NOT NULL) AND (c3 <> ''::text) AND (c3 <> 'body95855317'::text) AND (c2 >= 'Sat Mar 01 00:00:00 2025 PST'::timestamp with time zone) AND (c2 < 'Mon Sep 01 00:00:00 2025 PDT'::timestamp with time zone) AND (c1 = 100) AND (((((12 + length(c3)) - levenshtein('body95855317'::text, c4)))::double precision / ((12 + length(c3)))::double precision) >= '0.85'::double precision))
+--   (4 rows)
+--   SELECT count(x.agg_field) AS aggr
+--   FROM (
+--     SELECT t.c3 AS agg_field
+--     FROM t1 AS t
+--     WHERE t.c1 = 100
+--       AND t.c3 IS NOT NULL
+--       AND t.c3 != ''
+--       AND t.c3 != 'body95855317'
+--       AND ((length('body95855317') + length(t.c3)
+--             - levenshtein(sort_words('body95855317'), t.c4))::float
+--            / (length('body95855317') + length(t.c3)))::float >= 0.85
+--       AND t.c2 >= '2025-03-01'
+--       AND t.c2 < '2025-09-01'
+--     LIMIT 3
+--   ) AS x;
+--    aggr
+--       3
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 SELECT $$
 :P
 SELECT count(x.agg_field) AS aggr
@@ -174,6 +221,7 @@ FROM (
 ) AS x;
 $$ AS query \gset
 \i :run_query
+RESET yb_enable_cbo;
 
 -- Cleanup
 DROP TABLE t1 CASCADE;

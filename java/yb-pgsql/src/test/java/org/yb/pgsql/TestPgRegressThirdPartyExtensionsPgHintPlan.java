@@ -41,6 +41,10 @@ public class TestPgRegressThirdPartyExtensionsPgHintPlan extends BasePgRegressTe
     // the expected output prints an identifier, so use upstream's default, under
     // which that output was generated.
     appendToYsqlPgConf(flagMap, "compute_query_id=auto");
+    // TODO(#29196): [plan-regression] Plans in base_plan and pg_hint_plan change with
+    // yb_enable_cbo = on. The test files keep their upstream content, so the setting is made
+    // here. Remove after updating the expected output.
+    appendToYsqlPgConf(flagMap, "yb_enable_cbo=legacy_mode");
     return flagMap;
   }
 

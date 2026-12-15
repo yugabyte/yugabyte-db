@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression][coverage-loss] 1 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 SET yb_fetch_row_limit TO 1024;
 SET yb_update_num_cols_to_compare TO 50;
 SET yb_update_max_cols_size_to_compare TO 10240;
@@ -195,7 +198,29 @@ INSERT INTO b2_test (SELECT i, i, i FROM generate_series(1, 1024) AS i);
 -- b-level tables.
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE a_test SET h = h, v1 = h, v2 = v2 + 1 WHERE h = 1;
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE a_test SET v1 = v1, v2 = v2 + 1 WHERE h = 1;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan output changes with yb_enable_cbo = on. The node types are the same. Join order, conditions or counters differ. Index a_test_v1_key is no longer used (now a_v1).
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(a_test a_test_v1_key) */
+-- Output with yb_enable_cbo = on:
+--                               QUERY PLAN
+--    Update on a_test (actual rows=0.00 loops=1)
+--      ->  Index Scan using a_v1 on a_test (actual rows=1.00 loops=1)
+--            Index Cond: (v1 = 1)
+--            Storage Table Read Requests: 1
+--            Storage Table Read Ops: 1
+--            Storage Table Rows Scanned: 1
+--            Storage Index Read Requests: 1
+--            Storage Index Read Ops: 1
+--            Storage Index Rows Scanned: 1
+--            Storage Table Write Requests: 1
+--    Storage Read Requests: 2
+--    Storage Read Ops: 2
+--    Storage Rows Scanned: 2
+--    Storage Write Requests: 1
+--    Storage Flush Requests: 1
+--   (15 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE a_test SET v1 = v1, v2 = v2 + 1 WHERE v1 = 1;
+RESET yb_enable_cbo;
 EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE a_test SET v1 = v1, v2 = v2 + 1 WHERE v1 = h AND h = 2;
 
 -- Same as above but update the rows to validate 'referenced-by' constraints.

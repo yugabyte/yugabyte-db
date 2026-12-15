@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression][coverage-loss] 11 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 --
 -- YB Bitmap Scans (bitmap index scans + YB bitmap table scans)
 --
@@ -12,8 +15,12 @@ SET enable_bitmapscan = true;
 
 CREATE TABLE simple (k INT PRIMARY KEY, ind_a INT, ind_b INT);
 INSERT INTO simple SELECT i, i * 2, i * 3 FROM generate_series(1, 10) i;
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE INDEX ON simple(ind_a ASC);
 CREATE INDEX ON simple(ind_b ASC);
+RESET yb_enable_cbo;
 
 \set explain 'EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF)'
 \set Q1 '/*+ BitmapScan(simple) */'
@@ -104,8 +111,20 @@ RESET yb_test_skip_binding_scan_keys;
 --
 -- #22062: variable not found in subplan target list
 --
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Bitmap Index Scan, YB Bitmap Table Scan -> Materialize, Seq Scan.
+-- Suggested hint to keep the legacy plan (not verified): /*+ Leading((tbl_1 tbl_2)) NestLoop(tbl_1 tbl_2) SeqScan(tbl_1) BitmapScan(tbl_2) */
+-- Output with yb_enable_cbo = on:
+--                                                QUERY PLAN
+--    Nested Loop
+--      Join Filter: ((tbl_1.ind_a = tbl_2.ind_a) OR ((tbl_1.ind_b = tbl_2.ind_a) AND (tbl_1.ind_a = 2)))
+--      ->  Seq Scan on simple tbl_1
+--      ->  Materialize
+--            ->  Seq Scan on simple tbl_2
+--   (5 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) /*+ BitmapScan(simple) */
 SELECT * FROM simple AS tbl_1 JOIN simple AS tbl_2 ON tbl_1.ind_a = tbl_2.ind_a OR (tbl_1.ind_b = tbl_2.ind_a AND tbl_1.ind_a = 2);
+RESET yb_enable_cbo;
 
 --
 -- #22065: test pushdowns on Subplans
@@ -153,7 +172,32 @@ INSERT INTO multi SELECT i, i * 2, i * 3, i * 4 FROM generate_series(1, 1000) i;
 \set explain 'EXPLAIN (ANALYZE, DIST, COSTS OFF, SUMMARY OFF)'
 \set Q1 '/*+ BitmapScan(multi) */'
 \set query ':P :Q1 SELECT * FROM multi WHERE a < 2 OR b > 1997 ORDER BY a;'
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan has fewer Bitmap Index Scan nodes.
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, DIST, COSTS OFF, SUMMARY OFF) /*+ BitmapScan(multi) */ SELECT * FROM multi WHERE a < 2 OR b > 1997 ORDER BY a;
+--                                  QUERY PLAN
+--    Sort (actual rows=3.00 loops=1)
+--      Sort Key: a
+--      Sort Method: quicksort
+--      ->  YB Bitmap Table Scan on multi (actual rows=3.00 loops=1)
+--            Storage Table Read Requests: 1
+--            Storage Table Read Ops: 1
+--            Storage Table Rows Scanned: 3
+--            ->  Bitmap Index Scan on multi_pkey (actual rows=3.00 loops=1)
+--                  Storage Index Filter: ((a < 2) OR (b > 1997))
+--                  Storage Table Read Requests: 1
+--                  Storage Table Read Ops: 1
+--                  Storage Table Rows Scanned: 1000
+--   (12 rows)
+--   /*+ BitmapScan(multi) */ SELECT * FROM multi WHERE a < 2 OR b > 1997 ORDER BY a;
+--     a   |  b   |  c   |  h
+--       1 |    2 |    3 |    4
+--     999 | 1998 | 2997 | 3996
+--    1000 | 2000 | 3000 | 4000
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 \set query ':P :Q1 SELECT * FROM multi WHERE c BETWEEN 10 AND 15 AND a < 30 ORDER BY a;'
 \i :run_query
@@ -167,7 +211,31 @@ INSERT INTO multi SELECT i, i * 2, i * 3, i * 4 FROM generate_series(1, 1000) i;
 \i :run_query
 
 \set query ':P :Q1 SELECT * FROM multi WHERE (a < 3 AND a % 2 = 0) OR (b IN (10, 270, 1800) AND (c < 20 OR c > 2500)) ORDER BY a;'
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan has fewer Bitmap Index Scan nodes.
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ BitmapScan(multi) */ SELECT * FROM multi WHERE (a < 3 AND a % 2 = 0) OR (b IN (10, 270, 1800) AND (c < 20 OR c > 2500)) ORDER BY a;
+--                                                              QUERY PLAN
+--    Sort (actual rows=3.00 loops=1)
+--      Sort Key: a
+--      Sort Method: quicksort
+--      ->  YB Bitmap Table Scan on multi (actual rows=3.00 loops=1)
+--            Storage Filter: (((a < 3) AND ((a % 2) = 0)) OR ((b = ANY ('{10,270,1800}'::integer[])) AND ((c < 20) OR (c > 2500))))
+--            ->  BitmapOr (actual rows=4.00 loops=1)
+--                  ->  Bitmap Index Scan on multi_pkey (actual rows=1.00 loops=1)
+--                        Index Cond: (a < 3)
+--                        Storage Index Filter: ((a % 2) = 0)
+--                  ->  Bitmap Index Scan on multi_pkey (actual rows=3.00 loops=1)
+--                        Index Cond: (b = ANY ('{10,270,1800}'::integer[]))
+--   (11 rows)
+--   /*+ BitmapScan(multi) */ SELECT * FROM multi WHERE (a < 3 AND a % 2 = 0) OR (b IN (10, 270, 1800) AND (c < 20 OR c > 2500)) ORDER BY a;
+--     a  |  b   |  c   |  h
+--      2 |    4 |    6 |    8
+--      5 |   10 |   15 |   20
+--    900 | 1800 | 2700 | 3600
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 --
 -- test limits
@@ -196,33 +264,173 @@ INSERT INTO multi SELECT i, i * 2, i * 3, i * 4 FROM generate_series(1001, 10000
 SET work_mem TO '4MB'; -- does not exceed work_mem
 
 \set query ':explain :Q1 SELECT * FROM multi WHERE a < 5000 OR (b > 0 AND (c < 3000 OR c > 27000)) ORDER BY a;'
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan has fewer Bitmap Index Scan nodes.
+-- Output with yb_enable_cbo = on:
+--                                       QUERY PLAN
+--    Sort (actual rows=5999.00 loops=1)
+--      Sort Key: a
+--      Sort Method: quicksort
+--      ->  YB Bitmap Table Scan on multi (actual rows=5999.00 loops=1)
+--            Storage Filter: ((a < 5000) OR ((b > 0) AND ((c < 3000) OR (c > 27000))))
+--            ->  BitmapOr (actual rows=10000.00 loops=1)
+--                  ->  Bitmap Index Scan on multi_pkey (actual rows=4999.00 loops=1)
+--                        Index Cond: (a < 5000)
+--                  ->  Bitmap Index Scan on multi_pkey (actual rows=10000.00 loops=1)
+--                        Index Cond: (b > 0)
+--   (10 rows)
+SET yb_enable_cbo = legacy_mode;
 :query
+RESET yb_enable_cbo;
 
 SET work_mem TO '4GB'; -- does not exceed very large work_mem
 
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan has fewer Bitmap Index Scan nodes.
+-- Output with yb_enable_cbo = on:
+--                                       QUERY PLAN
+--    Sort (actual rows=5999.00 loops=1)
+--      Sort Key: a
+--      Sort Method: quicksort
+--      ->  YB Bitmap Table Scan on multi (actual rows=5999.00 loops=1)
+--            Storage Filter: ((a < 5000) OR ((b > 0) AND ((c < 3000) OR (c > 27000))))
+--            ->  BitmapOr (actual rows=10000.00 loops=1)
+--                  ->  Bitmap Index Scan on multi_pkey (actual rows=4999.00 loops=1)
+--                        Index Cond: (a < 5000)
+--                  ->  Bitmap Index Scan on multi_pkey (actual rows=10000.00 loops=1)
+--                        Index Cond: (b > 0)
+--   (10 rows)
+SET yb_enable_cbo = legacy_mode;
 :query
+RESET yb_enable_cbo;
 
 SET work_mem TO '100kB';
 -- normal case
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan has fewer Bitmap Index Scan nodes.
+-- Output with yb_enable_cbo = on:
+--   NOTICE:  exceeded work_mem, switching to full table scan
+--                                       QUERY PLAN
+--    Sort (actual rows=5999.00 loops=1)
+--      Sort Key: a
+--      Sort Method: external merge
+--      ->  YB Bitmap Table Scan on multi (actual rows=5999.00 loops=1)
+--            Storage Filter: ((a < 5000) OR ((b > 0) AND ((c < 3000) OR (c > 27000))))
+--            Exceeded work_mem: true
+--            ->  BitmapOr (actual rows=0.00 loops=1)
+--                  ->  Bitmap Index Scan on multi_pkey (actual rows=0.00 loops=1)
+--                        Index Cond: (a < 5000)
+--                  ->  Bitmap Index Scan on multi_pkey (actual rows=0.00 loops=1)
+--                        Index Cond: (b > 0)
+--   (11 rows)
+SET yb_enable_cbo = legacy_mode;
 :query
+RESET yb_enable_cbo;
 
 -- verify remote filters apply to the table scan when we've exceeded work_mem
 -- hint2: verify local filters still apply when pushdown is disabled
 \set Q2 '/*+ BitmapScan(multi) Set(yb_enable_expression_pushdown false) */'
 \set query ':explain :Q SELECT * FROM multi WHERE a < 5000 OR (b > 0 AND (c < 3000 OR c > 27000) AND b % 2 = 0) ORDER BY a;'
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan has fewer Bitmap Index Scan nodes.
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, BUFFERS OFF) /*+ BitmapScan(multi) */ SELECT * FROM multi WHERE a < 5000 OR (b > 0 AND (c < 3000 OR c > 27000) AND b % 2 = 0) ORDER BY a;
+--   NOTICE:  exceeded work_mem, switching to full table scan
+--                                                QUERY PLAN
+--    Sort (actual rows=5999.00 loops=1)
+--      Sort Key: a
+--      Sort Method: external merge
+--      ->  YB Bitmap Table Scan on multi (actual rows=5999.00 loops=1)
+--            Storage Filter: ((a < 5000) OR ((b > 0) AND ((c < 3000) OR (c > 27000)) AND ((b % 2) = 0)))
+--            Exceeded work_mem: true
+--            ->  BitmapOr (actual rows=0.00 loops=1)
+--                  ->  Bitmap Index Scan on multi_pkey (actual rows=0.00 loops=1)
+--                        Index Cond: (a < 5000)
+--                  ->  Bitmap Index Scan on multi_pkey (actual rows=0.00 loops=1)
+--                        Index Cond: (b > 0)
+--                        Storage Index Filter: ((b % 2) = 0)
+--   (12 rows)
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, BUFFERS OFF) /*+ BitmapScan(multi) Set(yb_enable_expression_pushdown false) */ SELECT * FROM multi WHERE a < 5000 OR (b > 0 AND (c < 3000 OR c > 27000) AND b % 2 = 0) ORDER BY a;
+--   NOTICE:  exceeded work_mem, switching to full table scan
+--                                            QUERY PLAN
+--    Sort (actual rows=5999.00 loops=1)
+--      Sort Key: a
+--      Sort Method: external merge
+--      ->  YB Bitmap Table Scan on multi (actual rows=5999.00 loops=1)
+--            Filter: ((a < 5000) OR ((b > 0) AND ((c < 3000) OR (c > 27000)) AND ((b % 2) = 0)))
+--            Rows Removed by Filter: 4001
+--            Exceeded work_mem: true
+--            ->  BitmapOr (actual rows=0.00 loops=1)
+--                  ->  Bitmap Index Scan on multi_pkey (actual rows=0.00 loops=1)
+--                        Index Cond: (a < 5000)
+--                  ->  Bitmap Index Scan on multi_pkey (actual rows=0.00 loops=1)
+--                        Index Cond: (b > 0)
+--   (12 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 -- where the first bitmap index scan exceeds work_mem
 \set query ':explain :Q1 SELECT * FROM multi WHERE a < 5000 OR (b > 0 AND (c < 3000 OR c > 27000)) ORDER BY a;'
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan has fewer Bitmap Index Scan nodes.
+-- Output with yb_enable_cbo = on:
+--   NOTICE:  exceeded work_mem, switching to full table scan
+--                                       QUERY PLAN
+--    Sort (actual rows=5999.00 loops=1)
+--      Sort Key: a
+--      Sort Method: external merge
+--      ->  YB Bitmap Table Scan on multi (actual rows=5999.00 loops=1)
+--            Storage Filter: ((a < 5000) OR ((b > 0) AND ((c < 3000) OR (c > 27000))))
+--            Exceeded work_mem: true
+--            ->  BitmapOr (actual rows=0.00 loops=1)
+--                  ->  Bitmap Index Scan on multi_pkey (actual rows=0.00 loops=1)
+--                        Index Cond: (a < 5000)
+--                  ->  Bitmap Index Scan on multi_pkey (actual rows=0.00 loops=1)
+--                        Index Cond: (b > 0)
+--   (11 rows)
+SET yb_enable_cbo = legacy_mode;
 :query
+RESET yb_enable_cbo;
 
 -- where the second bitmap index scan exceeds work_mem
 \set query ':explain :Q1 SELECT * FROM multi WHERE a < 1000 OR (b > 0 AND (c < 15000 OR c > 27000)) ORDER BY a;'
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan has fewer Bitmap Index Scan nodes.
+-- Output with yb_enable_cbo = on:
+--   NOTICE:  exceeded work_mem, switching to full table scan
+--                                        QUERY PLAN
+--    Sort (actual rows=5999.00 loops=1)
+--      Sort Key: a
+--      Sort Method: external merge
+--      ->  YB Bitmap Table Scan on multi (actual rows=5999.00 loops=1)
+--            Storage Filter: ((a < 1000) OR ((b > 0) AND ((c < 15000) OR (c > 27000))))
+--            Exceeded work_mem: true
+--            ->  BitmapOr (actual rows=0.00 loops=1)
+--                  ->  Bitmap Index Scan on multi_pkey (actual rows=999.00 loops=1)
+--                        Index Cond: (a < 1000)
+--                  ->  Bitmap Index Scan on multi_pkey (actual rows=0.00 loops=1)
+--                        Index Cond: (b > 0)
+--   (11 rows)
+SET yb_enable_cbo = legacy_mode;
 :query
+RESET yb_enable_cbo;
 
 -- where the third bitmap index scan exceeds work_mem
 \set query ':explain :Q1 SELECT * FROM multi WHERE a < 1000 OR (b > 0 AND (c < 3000 OR c > 15000)) ORDER BY a;'
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan has fewer Bitmap Index Scan nodes.
+-- Output with yb_enable_cbo = on:
+--   NOTICE:  exceeded work_mem, switching to full table scan
+--                                       QUERY PLAN
+--    Sort (actual rows=5999.00 loops=1)
+--      Sort Key: a
+--      Sort Method: external merge
+--      ->  YB Bitmap Table Scan on multi (actual rows=5999.00 loops=1)
+--            Storage Filter: ((a < 1000) OR ((b > 0) AND ((c < 3000) OR (c > 15000))))
+--            Exceeded work_mem: true
+--            ->  BitmapOr (actual rows=0.00 loops=1)
+--                  ->  Bitmap Index Scan on multi_pkey (actual rows=999.00 loops=1)
+--                        Index Cond: (a < 1000)
+--                  ->  Bitmap Index Scan on multi_pkey (actual rows=0.00 loops=1)
+--                        Index Cond: (b > 0)
+--   (11 rows)
+SET yb_enable_cbo = legacy_mode;
 :query
+RESET yb_enable_cbo;
 
 -- A bitmap scan does not take a pushed-down LIMIT, so its first page comes
 -- back full.  Exceeding work_mem drops the node to a full table scan, which
@@ -372,7 +580,32 @@ $$ AS query \gset
 \set Q1 '/*+ NestLoop(s t) BitmapScan(t) Set(yb_bnl_batch_size 1) */'
 \set Q2 '/*+ NestLoop(s t) BitmapScan(t) Set(yb_bnl_batch_size 1) Set(yb_enable_expression_pushdown false) */'
 \set query ':explain :Q SELECT s.bigint_col, t.int4_col FROM recheck_test s JOIN recheck_test t ON s.bigint_col = t.int4_col;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Seq Scan -> Index Only Scan.
+-- Suggested hint to keep the legacy plan (not verified): /*+ Leading((s t)) NestLoop(s t) SeqScan(s) BitmapScan(t) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF) /*+ NestLoop(s t) BitmapScan(t) Set(yb_bnl_batch_size 1) */ SELECT s.bigint_col, t.int4_col FROM recheck_test s JOIN recheck_test t ON s.bigint_col = t.int4_col;
+--                                                 QUERY PLAN
+--    Nested Loop (actual rows=7.00 loops=1)
+--      ->  Index Only Scan using recheck_test_bigint_col_idx on recheck_test s (actual rows=9.00 loops=1)
+--            Heap Fetches: 0
+--      ->  YB Bitmap Table Scan on recheck_test t (actual rows=0.78 loops=9)
+--            Storage Recheck Cond: (int4_col = s.bigint_col)
+--            ->  Bitmap Index Scan on recheck_test_int4_col_idx (actual rows=0.78 loops=9)
+--                  Index Cond: (int4_col = s.bigint_col)
+--   (7 rows)
+--   EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF) /*+ NestLoop(s t) BitmapScan(t) Set(yb_bnl_batch_size 1) Set(yb_enable_expression_pushdown false) */ SELECT s.bigint_col, t.int4_col FROM recheck_test s JOIN recheck_test t ON s.bigint_col = t.int4_col;
+--                                                 QUERY PLAN
+--    Nested Loop (actual rows=7.00 loops=1)
+--      ->  Index Only Scan using recheck_test_bigint_col_idx on recheck_test s (actual rows=9.00 loops=1)
+--            Heap Fetches: 0
+--      ->  YB Bitmap Table Scan on recheck_test t (actual rows=0.78 loops=9)
+--            Recheck Cond: (int4_col = s.bigint_col)
+--            ->  Bitmap Index Scan on recheck_test_int4_col_idx (actual rows=0.78 loops=9)
+--                  Index Cond: (int4_col = s.bigint_col)
+--   (7 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 --
 -- #22622: test local recheck of condition for a column that is not a target

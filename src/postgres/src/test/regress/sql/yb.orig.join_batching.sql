@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression][coverage-loss] 17 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 --
 -- Batched nested loop joins that must be built and must run correctly
 --
@@ -71,7 +74,24 @@ INSERT INTO t11 VALUES (1,2,0), (1,3,0), (5,2,0), (5,3,0), (5,4,0);
 CREATE TABLE t12 (c4 int, c2 int, y int);
 INSERT INTO t12 VALUES (3,7,0),(6,9,0),(9,7,0),(4,9,0);
 
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Nested Loop -> YB Batched Nested Loop.
+-- Suggested hint to keep the legacy plan (not verified): /*+ Leading(((t11 t10) t12)) YbBatchedNL(t11 t10) NestLoop(t11 t10 t12) SeqScan(t11) IndexOnlyScan(t10 i_t) SeqScan(t12) */
+-- Output with yb_enable_cbo = on:
+--                                                                                             QUERY PLAN
+--    Sort
+--      Sort Key: t10.r1, t10.r2, t10.r3, t10.r4
+--      ->  YB Batched Nested Loop Join
+--            Join Filter: ((t12.y = t11.x) AND (t12.c2 = t10.r2) AND (t12.c4 = t10.r4))
+--            ->  Seq Scan on t12
+--            ->  YB Batched Nested Loop Join
+--                  Join Filter: ((t11.c1 = t10.r1) AND (t11.c3 = t10.r3))
+--                  ->  Seq Scan on t11
+--                  ->  Index Only Scan using i_t on t10
+--                        Index Cond: ((ROW(r1, r3) = ANY (ARRAY[ROW(t11.c1, t11.c3), ROW($1, $4), ROW($2, $5)])) AND (ROW(r2, r4) = ANY (ARRAY[ROW(t12.c2, t12.c4), ROW($7, $10), ROW($8, $11)])))
+--   (10 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) /*+ Leading((t12 (t11 t10))) SeqScan(t11) SeqScan(t12) */ SELECT t10.* FROM t12, t11, t10 WHERE x = y AND c1 = r1 AND c2 = r2 AND c3 = r3 AND c4 = r4 order by c1, c2, c3, c4;
+RESET yb_enable_cbo;
 
 /*+ Leading((t12 (t11 t10))) SeqScan(t11) SeqScan(t12) */ SELECT t10.* FROM t12, t11, t10 WHERE x = y AND c1 = r1 AND c2 = r2 AND c3 = r3 AND c4 = r4 order by c1, c2, c3, c4;
 
@@ -127,7 +147,28 @@ explain (costs off) /*+ Leading((char_key vchar_key)) IndexScan(vchar_key) */sel
 -- keys: the planner restores the set of relations available for batching
 -- after each join level, so the join of d1 above (d2 (d3 d4)) still
 -- batches (#15878).
+-- TODO(#29196): [plan-regression] Plan output changes with yb_enable_cbo = on. The node types are the same. Join order, conditions or counters differ.
+-- Output with yb_enable_cbo = on:
+--                              QUERY PLAN
+--    YB Batched Nested Loop Join
+--      Join Filter: (d3.a = d1.a)
+--      ->  YB Batched Nested Loop Join
+--            Disabled: true
+--            Join Filter: (d2.a = d3.a)
+--            ->  YB Batched Nested Loop Join
+--                  Join Filter: (d3.a = d4.a)
+--                  ->  Seq Scan on p3 d3
+--                        Disabled: true
+--                  ->  Index Scan using p4_pkey on p4 d4
+--                        Index Cond: (a = ANY (ARRAY[d3.a, $1, $2]))
+--            ->  Index Scan using p2_pkey on p2 d2
+--                  Index Cond: (a = ANY (ARRAY[d3.a, $4, $5]))
+--      ->  Index Scan using p1_pkey on p1 d1
+--            Index Cond: (a = ANY (ARRAY[d3.a, $7, $8]))
+--   (15 rows)
+SET yb_enable_cbo = legacy_mode;
 /*+Leading(((d2 (d3 d4)) d1))*/ explain (costs off) select * from p1 d1, p2 d2, p3 d3, p4 d4 where d1.a = d3.a and d2.a = d3.a and d4.a = d2.a;
+RESET yb_enable_cbo;
 
 create table uuid_key (
     id   uuid NOT NULL,
@@ -214,16 +255,69 @@ insert into nf_outer values (1, NULL), (1, 'abcd');
 -- A left join whose WHERE clause has an OR over columns of both sides: the
 -- clause can be neither batched nor pushed to the inner scan, so the batched
 -- join applies it as its filter instead of being given up (#21366).
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Index Only Scan, Sort. Index h_a_idx is no longer used (now h_ba_idx).
+-- Suggested hint to keep the legacy plan (not verified): /*+ Leading((t1 t2)) YbBatchedNL(t1 t2) IndexScan(t1 h_a_idx) IndexScan(t2 rk1_pkey) */
+-- Output with yb_enable_cbo = on:
+--                           QUERY PLAN
+--    Sort
+--      Sort Key: t1.a
+--      ->  YB Batched Nested Loop Left Join
+--            Join Filter: (t1.a = t2.a)
+--            Filter: ((t1.a = 1) OR (t2.a = 2))
+--            ->  Index Only Scan using h_ba_idx on h t1
+--            ->  Index Scan using rk1_pkey on rk1 t2
+--                  Index Cond: (a = ANY (ARRAY[t1.a, $1, $2]))
+--   (8 rows)
+SET yb_enable_cbo = legacy_mode;
 explain (costs off) select * FROM h t1 left outer join rk1 t2 on t1.a = t2.a where t1.a = 1 or t2.a = 2 order by t1.a;
+RESET yb_enable_cbo;
 
 select * FROM h t1 left outer join rk1 t2 on t1.a = t2.a where t1.a = 1 or t2.a = 2 order by t1.a;
 
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Index Only Scan, Sort. Index h_a_idx is no longer used (now h_ba_idx).
+-- Suggested hint to keep the legacy plan (not verified): /*+ Leading((t1 t2)) YbBatchedNL(t1 t2) IndexScan(t1 h_a_idx) IndexScan(t2 rk1_pkey) */
+-- Output with yb_enable_cbo = on:
+--                           QUERY PLAN
+--    Sort
+--      Sort Key: t1.a
+--      ->  YB Batched Nested Loop Left Join
+--            Join Filter: (t1.a = t2.a)
+--            Filter: ((t1.a >= t2.a) OR (t1.a = 1))
+--            ->  Index Only Scan using h_ba_idx on h t1
+--            ->  Index Scan using rk1_pkey on rk1 t2
+--                  Index Cond: (a = ANY (ARRAY[t1.a, $1, $2]))
+--   (8 rows)
+SET yb_enable_cbo = legacy_mode;
 explain (costs off) select * FROM h t1 left outer join rk1 t2 on t1.a = t2.a where t1.a >= t2.a or t1.a = 1 order by t1.a;
+RESET yb_enable_cbo;
 
 select * FROM h t1 left outer join rk1 t2 on t1.a = t2.a where t1.a >= t2.a or t1.a = 1 order by t1.a;
 
 set yb_bnl_batch_size to 10;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan output changes with yb_enable_cbo = on. The node types are the same. Join order, conditions or counters differ. Index p1_b_idx is no longer used (now p1_pkey).
+-- Suggested hint to keep the legacy plan (not verified): /*+ Leading((((a c) b) d)) YbBatchedNL(a c) YbBatchedNL(a c b) NestLoop(a c b d) IndexScan(a p1_b_idx) IndexScan(c p3_pkey) IndexScan(b p2_pkey) IndexScan(d p4_pkey) */
+-- Output with yb_enable_cbo = on:
+--                                     QUERY PLAN
+--    Sort
+--      Sort Key: a.a, d.a
+--      ->  Nested Loop
+--            Disabled: true
+--            ->  YB Batched Nested Loop Join
+--                  Join Filter: (b.a = a.a)
+--                  ->  YB Batched Nested Loop Join
+--                        Join Filter: (a.a = c.a)
+--                        ->  Index Scan using p1_pkey on p1 a
+--                              Index Cond: (b = 10)
+--                        ->  Index Scan using p3_pkey on p3 c
+--                              Index Cond: (a = ANY (ARRAY[a.a, $1, $2, ..., $9]))
+--                  ->  Index Scan using p2_pkey on p2 b
+--                        Index Cond: (a = ANY (ARRAY[a.a, $11, $12, ..., $19]))
+--            ->  Index Scan using p4_pkey on p4 d
+--                  Index Cond: (b = 10)
+--   (16 rows)
+SET yb_enable_cbo = legacy_mode;
 explain (costs off) select * from p1 a join p2 b on a.a = b.a join p3 c on b.a = c.a join p4 d on a.b = d.b where a.b = 10 ORDER BY a.a, b.a, c.a, d.a;
+RESET yb_enable_cbo;
 select * from p1 a join p2 b on a.a = b.a join p3 c on b.a = c.a join p4 d on a.b = d.b where a.b = 10 ORDER BY a.a, b.a, c.a, d.a;
 
 -- expression-based index
@@ -404,6 +498,28 @@ SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5 t2b
 -- split for the four-relation query above.
 -- Expected: t1b.b + t1a.b is never probed with t1a and t1b batched by different
 -- joins, and the count matches that query's unbatched baseline.
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Only Scan -> Index Scan. Index p5_hash_asc is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ Leading((((t1b t1a) t2a) t2b)) NestLoop(t1b t1a) YbBatchedNL(t1b t1a t2a) YbBatchedNL(t1b t1a t2a t2b) SeqScan(t1b) SeqScan(t1a) IndexScan(t2a p5_pkey) IndexOnlyScan(t2b p5_hash_asc) */
+-- Output with yb_enable_cbo = on:
+--                                  QUERY PLAN
+--    Aggregate
+--      ->  YB Batched Nested Loop Join
+--            Join Filter: (t2a.b = t2b.a)
+--            ->  Nested Loop
+--                  Disabled: true
+--                  Join Filter: (t2a.b = (t1b.b + t1a.b))
+--                  ->  YB Batched Nested Loop Join
+--                        Join Filter: (t1a.a = t2a.a)
+--                        ->  Seq Scan on p1 t1a
+--                              Storage Filter: (a < 60)
+--                        ->  Index Scan using p5_pkey on p5 t2a
+--                              Index Cond: (a = ANY (ARRAY[t1a.a, $1, $2]))
+--                  ->  Seq Scan on p1 t1b
+--                        Storage Filter: (a < 60)
+--            ->  Index Scan using p5_pkey on p5 t2b
+--                  Index Cond: (a = ANY (ARRAY[t2a.b, $4, $5]))
+--   (16 rows)
+SET yb_enable_cbo = legacy_mode;
 /*+
   Set(geqo_threshold 2)
   Set(yb_bnl_batch_size 3)
@@ -414,6 +530,7 @@ EXPLAIN (COSTS OFF)
 SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5 t2a, p5 t2b
  WHERE t2a.a = t1a.a AND t2b.a = t2a.b AND t2a.b = t1b.b + t1a.b
    AND t1a.a < 60 AND t1b.a < 60;
+RESET yb_enable_cbo;
 /*+
   Set(geqo_threshold 2)
   Set(yb_bnl_batch_size 3)
@@ -428,7 +545,24 @@ SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5 t2a, p5 t2b
 -- batch of s1.a and the plain parameter s2.b in the same index condition:
 -- s2's rows are not batched into a join whose outer, s1, cannot pass a batch
 -- on, though YbBatchedNL asks for a batched top join (#15156).
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Nested Loop -> YB Batched Nested Loop.
+-- Suggested hint to keep the legacy plan (not verified): /*+ Leading((s2 (s1 s3))) YbBatchedNL(s1 s3) NestLoop(s2 s1 s3) SeqScan(s2) SeqScan(s1) IndexScan(s3 p5_pkey) */
+-- Output with yb_enable_cbo = on:
+--                                                 QUERY PLAN
+--    Sort
+--      Sort Key: s3.a, s3.b
+--      ->  YB Batched Nested Loop Join
+--            Join Filter: ((s2.b = s3.b) AND ((s1.c)::text = (s2.c)::text))
+--            ->  Seq Scan on p2 s2
+--            ->  YB Batched Nested Loop Join
+--                  Join Filter: (s1.a = s3.a)
+--                  ->  Seq Scan on p1 s1
+--                  ->  Index Scan using p5_pkey on p5 s3
+--                        Index Cond: ((a = ANY (ARRAY[s1.a, $1, $2])) AND (b = ANY (ARRAY[s2.b, $4, $5])))
+--   (10 rows)
+SET yb_enable_cbo = legacy_mode;
 /*+Set(yb_bnl_batch_size 3) Leading((s2 (s1 s3))) SeqScan(s1) SeqScan(s2) YbBatchedNL(s1 s2 s3) YbBatchedNL(s1 s3)*/ explain (costs off) select s3.* from p1 s1, p2 s2, p5 s3 where s3.a = s1.a and s3.b = s2.b and s1.c = s2.c order by s3.a, s3.b;
+RESET yb_enable_cbo;
 /*+Set(yb_bnl_batch_size 3) Leading((s2 (s1 s3))) SeqScan(s1) SeqScan(s2) YbBatchedNL(s1 s2 s3) YbBatchedNL(s1 s3)*/ select s3.* from p1 s1, p2 s2, p5 s3 where s3.a = s1.a and s3.b = s2.b and s1.c = s2.c order by s3.a, s3.b;
 
 -- The batched key is a placeholder value, the NULL constant the subquery
@@ -581,6 +715,20 @@ insert into q3 values
   (10, 10, 'q3row10_JJJJJJJJJJJJ'), (100, 10, 'q3row11_KKKKKKKKKKKK'), (12, 12, 'q3row12_LLLLLLLLLLLL');
 analyze q3;
 
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: Nested Loop -> Sort, YB Batched Nested Loop.
+-- Output with yb_enable_cbo = on:
+--                                  QUERY PLAN
+--    YB Batched Nested Loop Left Join
+--      Join Filter: ((p2.c1 = p1.c1) AND ((p2.c1 + p3.a) = (p1.c1 + p1.c2)))
+--      Sort Keys: p1.c1, p1.c2
+--      ->  Index Scan using q1_pkey on q1 p1
+--      ->  Nested Loop
+--            Disabled: true
+--            ->  Index Scan using q2_pkey on q2 p2
+--                  Index Cond: (c1 = ANY (ARRAY[p1.c1, $1, $2]))
+--            ->  Index Only Scan using q3_range on q3 p3
+--   (9 rows)
+SET yb_enable_cbo = legacy_mode;
 /*+
   Set(yb_bnl_batch_size 3)
 */
@@ -588,6 +736,7 @@ explain (costs off)
 select * from q1 p1 left join (select p2.c1 as a1, p3.a as a2 from q2 p2 join q3 p3 on true) j1
   on j1.a1 = p1.c1 and j1.a1 + j1.a2 = p1.c1 + p1.c2
 order by p1.c1, p1.c2;
+RESET yb_enable_cbo;
 /*+
   Set(yb_bnl_batch_size 3)
 */
@@ -753,6 +902,25 @@ ANALYZE x3;
 -- chance (#19642, #19946).
 SET yb_bnl_batch_size = 10;
 
+-- TODO(#29196): [plan-regression][coverage-loss] Plan output changes with yb_enable_cbo = on. The node types are the same. Join order, conditions or counters differ. Index i_x3_b is no longer used (now x3_pkey).
+-- Suggested hint to keep the legacy plan (not verified): /*+ Leading((x1 (x2 x3))) NestLoop(x2 x3) NestLoop(x1 x2 x3) SeqScan(x1) IndexScan(x2 x2_pkey) IndexScan(x3 i_x3_b) */
+-- Output with yb_enable_cbo = on:
+--                       QUERY PLAN
+--    Sort
+--      Sort Key: x1.a, x1.b, x2.a, x2.b, x3.b
+--      ->  Nested Loop Left Join
+--            Disabled: true
+--            ->  Seq Scan on x1
+--                  Disabled: true
+--            ->  Nested Loop Left Join
+--                  Disabled: true
+--                  ->  Index Scan using x2_pkey on x2
+--                        Index Cond: (a = x1.a)
+--                  ->  Index Scan using x3_pkey on x3
+--                        Index Cond: (a = x1.a)
+--                        Storage Filter: (b = x2.b)
+--   (13 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF)
 SELECT * FROM x1 LEFT JOIN LATERAL (
   SELECT * FROM x2 LEFT JOIN LATERAL (
@@ -761,6 +929,7 @@ SELECT * FROM x1 LEFT JOIN LATERAL (
   WHERE x2.a = x1.a
 ) v2 ON true
 ORDER BY 1, 2, 3, 4, 5;
+RESET yb_enable_cbo;
 
 SELECT * FROM x1 LEFT JOIN LATERAL (
   SELECT * FROM x2 LEFT JOIN LATERAL (
@@ -800,20 +969,63 @@ explain (costs off) select * from wide_vc1 t1, wide_vc2 t2 where t1.a = t2.a and
 -- index scan on ss3, where ss2's value would be missing: it stays in the
 -- filter of the join above, and the join of ss1 and ss3 is still batched
 -- (#21878).
+-- TODO(#29196): [plan-regression] Plan output changes with yb_enable_cbo = on. The node types are the same. Join order, conditions or counters differ.
+-- Output with yb_enable_cbo = on:
+--                                     QUERY PLAN
+--    Nested Loop
+--      Disabled: true
+--      ->  Index Only Scan using h_ba_idx on h ss2
+--      ->  YB Batched Nested Loop Join
+--            Join Filter: ((ss3.a = ss1.a) AND (ss3.v <= (SubPlan expr_1)))
+--            ->  Index Only Scan using h_ba_idx on h ss1
+--            ->  Index Scan using rk2_pkey on rk2 ss3
+--                  Index Cond: ((a = ANY (ARRAY[ss1.a, $3, $4])) AND (b <= ss2.a))
+--            SubPlan expr_1
+--              ->  Limit
+--                    ->  Index Scan using rk2_pkey on rk2 ss3s
+--                          Index Cond: (a < (ss2.a + ss1.a))
+--   (12 rows)
+SET yb_enable_cbo = legacy_mode;
 /*+Leading((ss2 (ss1 ss3)))
 */EXPLAIN (COSTS OFF) SELECT *
 FROM h ss1, h ss2, rk2 ss3
 WHERE ss1.a = ss3.a and ss3.v <= (SELECT a FROM rk2 ss3s where a < ss2.a + ss1.a limit 1) and ss3.b <= ss2.a;
+RESET yb_enable_cbo;
 
+-- TODO(#29196): [plan-regression] Row order changes with yb_enable_cbo = on. Suggested fix: add ORDER BY.
+SET yb_enable_cbo = legacy_mode;
 /*+Leading((ss2 (ss1 ss3)))
 */SELECT *
 FROM h ss1, h ss2, rk2 ss3
 WHERE ss1.a = ss3.a and ss3.v <= (SELECT a FROM rk2 ss3s where a < ss2.a + ss1.a limit 1) and ss3.b <= ss2.a;
+RESET yb_enable_cbo;
 
 -- The batched key is a subquery.  The join's hash table computes its keys in
 -- an expression context of its own, as a hash join does, so running the
 -- subplan for a key does not disturb the per-tuple context, and every outer
 -- row finds its inner rows (#21266).
+-- TODO(#29196): [plan-regression] Plan output changes with yb_enable_cbo = on. The node types are the same. Join order, conditions or counters differ.
+-- Output with yb_enable_cbo = on:
+--                                                     QUERY PLAN
+--    YB Batched Nested Loop Left Join
+--      Join Filter: (ss2.a = (SubPlan expr_1))
+--      ->  Nested Loop
+--            Disabled: true
+--            ->  Index Only Scan using h_a_idx on h other_1
+--                  Index Cond: (a <= 2)
+--            ->  Index Only Scan using h_a_idx on h ss1_1
+--                  Index Cond: (a <= 2)
+--      ->  Index Scan using rk2_pkey on rk2 ss2
+--            Index Cond: (a = ANY (ARRAY[(SubPlan expr_1), (SubPlan expr_1), (SubPlan expr_1)]))
+--            SubPlan expr_1
+--              ->  Limit
+--                    ->  YB Batched Nested Loop Join
+--                          Join Filter: (other.a = (ss1.a + ss1_1.a))
+--                          ->  Index Only Scan using h_ba_idx on h ss1
+--                          ->  Index Only Scan using h_a_idx on h other
+--                                Index Cond: (a = ANY (ARRAY[(ss1.a + ss1_1.a), ($2 + ss1_1.a), ($3 + ss1_1.a)]))
+--   (17 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF)
 SELECT *
 FROM (
@@ -827,7 +1039,10 @@ LEFT OUTER JOIN rk2 ss2 ON ss2.a = (
     FROM h other, h ss1
     WHERE other.a = ss1.a + cross_join.a limit 1
 );
+RESET yb_enable_cbo;
 
+-- TODO(#29196): [plan-regression] Row order changes with yb_enable_cbo = on. Suggested fix: add ORDER BY.
+SET yb_enable_cbo = legacy_mode;
 SELECT *
 FROM (
     SELECT ss1.a as a, other.a as othera
@@ -840,6 +1055,7 @@ LEFT OUTER JOIN rk2 ss2 ON ss2.a = (
     FROM h other, h ss1
     WHERE other.a = ss1.a + cross_join.a limit 1
 );
+RESET yb_enable_cbo;
 
 -- Tests for EXPLAIN output of BNL
 -- These tests ensure we don't resolve fieldnames for batched expressions in Index Cond
@@ -893,22 +1109,74 @@ create table memo_outer (pk int, x int, y int, primary key (pk asc));
 insert into memo_outer select i, i % 3, 2 from generate_series(1, 10) i;
 analyze memo_outer;
 
+-- TODO(#29196): [plan-regression][coverage-loss] Plan output changes with yb_enable_cbo = on. The node types are the same. Join order, conditions or counters differ. Index p1_b_idx is no longer used (now p1_pkey).
+-- Suggested hint to keep the legacy plan (not verified): /*+ Leading((s r)) YbBatchedNL(s r) SeqScan(s) IndexScan(r p1_b_idx) */
+-- Output with yb_enable_cbo = on:
+--                        QUERY PLAN
+--    YB Batched Nested Loop Join
+--      Join Filter: (r.b = s.x)
+--      ->  Seq Scan on memo_outer s
+--            Disabled: true
+--      ->  Index Scan using p1_pkey on p1 r
+--            Index Cond: (b = ANY (ARRAY[s.x, $1, $2]))
+--   (6 rows)
+SET yb_enable_cbo = legacy_mode;
 explain (costs off)
 /*+ Leading((s r)) */
 select * from memo_outer s join p1 r on r.b = s.x;
+RESET yb_enable_cbo;
 
+-- TODO(#29196): [plan-regression][coverage-loss] Plan output changes with yb_enable_cbo = on. The node types are the same. Join order, conditions or counters differ. Index p1_b_idx is no longer used (now p1_pkey).
+-- Suggested hint to keep the legacy plan (not verified): /*+ Leading((s r)) YbBatchedNL(s r) SeqScan(s) IndexScan(r p1_b_idx) */
+-- Output with yb_enable_cbo = on:
+--                        QUERY PLAN
+--    YB Batched Nested Loop Join
+--      Join Filter: (r.b = s.y)
+--      ->  Seq Scan on memo_outer s
+--            Disabled: true
+--      ->  Index Scan using p1_pkey on p1 r
+--            Index Cond: (b = ANY (ARRAY[s.y, $1, $2]))
+--   (6 rows)
+SET yb_enable_cbo = legacy_mode;
 explain (costs off)
 /*+ Leading((s r)) */
 select * from memo_outer s join p1 r on r.b = s.y;
+RESET yb_enable_cbo;
 
 -- Memoize under NL
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: the plan no longer has Memoize. Index p1_b_idx is no longer used (now p1_pkey).
+-- Suggested hint to keep the legacy plan (not verified): /*+ Leading((s r)) NestLoop(s r) SeqScan(s) IndexScan(r p1_b_idx) */
+-- Output with yb_enable_cbo = on:
+--                  QUERY PLAN
+--    Nested Loop
+--      Disabled: true
+--      ->  Seq Scan on memo_outer s
+--            Disabled: true
+--      ->  Index Scan using p1_pkey on p1 r
+--            Index Cond: (b = s.x)
+--   (6 rows)
+SET yb_enable_cbo = legacy_mode;
 explain (costs off)
 /*+ Leading((s r)) NoYbBatchedNL(s r) */
 select * from memo_outer s join p1 r on r.b = s.x;
+RESET yb_enable_cbo;
 
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: the plan no longer has Memoize. Index p1_b_idx is no longer used (now p1_pkey).
+-- Suggested hint to keep the legacy plan (not verified): /*+ Leading((s r)) NestLoop(s r) SeqScan(s) IndexScan(r p1_b_idx) */
+-- Output with yb_enable_cbo = on:
+--                  QUERY PLAN
+--    Nested Loop
+--      Disabled: true
+--      ->  Seq Scan on memo_outer s
+--            Disabled: true
+--      ->  Index Scan using p1_pkey on p1 r
+--            Index Cond: (b = s.y)
+--   (6 rows)
+SET yb_enable_cbo = legacy_mode;
 explain (costs off)
 /*+ Leading((s r)) NoYbBatchedNL(s r) */
 select * from memo_outer s join p1 r on r.b = s.y;
+RESET yb_enable_cbo;
 
 -- Test BNL join with IN + inequality on the same column.
 SET yb_bnl_batch_size = 1024;

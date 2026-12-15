@@ -27,6 +27,15 @@ import com.google.common.collect.ImmutableMap;
 @RunWith(value=YBTestRunner.class)
 public class TestPgRegressAnalyze extends BasePgRegressTest {
 
+  @Override
+  protected Map<String, String> getTServerFlags() {
+    Map<String, String> flagMap = super.getTServerFlags();
+    // (Auto-Analyze #28057) yb.orig.analyze_width_skip lists pg_stats. Auto analyze adds rows for
+    // tables that the test did not analyze.
+    flagMap.put("ysql_enable_auto_analyze", "false");
+    return flagMap;
+  }
+
   @Test
   public void testPgRegressAnalyze() throws Exception {
     runPgRegressTest("yb_analyze_schedule");

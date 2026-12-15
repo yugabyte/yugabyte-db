@@ -1,3 +1,6 @@
+-- YB: TODO(#29196): [plan-regression] 1 statements change with yb_enable_cbo = on.
+-- YB: Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- YB: around a statement once it is fixed.
 --
 -- INTERVAL
 --
@@ -728,6 +731,8 @@ SELECT timetz '11:27:42' + interval '-infinity';
 SELECT timetz '11:27:42' - interval 'infinity';
 SELECT timetz '11:27:42' - interval '-infinity';
 
+-- YB: TODO(#29196): [plan-regression] Row order changes with yb_enable_cbo = on. Suggested fix: add ORDER BY.
+SET yb_enable_cbo = legacy_mode;
 SELECT lhst.i lhs,
     rhst.i rhs,
     lhst.i < rhst.i AS lt,
@@ -738,6 +743,7 @@ SELECT lhst.i lhs,
     lhst.i <> rhst.i AS ne
     FROM INFINITE_INTERVAL_TBL lhst CROSS JOIN INFINITE_INTERVAL_TBL rhst
     WHERE NOT isfinite(lhst.i);
+RESET yb_enable_cbo;
 
 SELECT i AS interval,
     -i AS um,

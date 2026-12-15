@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression][coverage-loss] 3 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 ---
 --- Verify renaming on temp tables
 ---
@@ -114,7 +117,15 @@ SELECT * FROM foo WHERE b = 8;
 UPDATE foo SET b = null WHERE b = 8;
 SELECT * FROM foo WHERE b is null;
 -- Test expression pushdown on column with default value.
+-- TODO(#29196): [plan-regression] Costs or row estimates change with yb_enable_cbo = on. The plan shape is the same.
+-- Output with yb_enable_cbo = on:
+--                                      QUERY PLAN
+--    Seq Scan on foo  (cost=83.10..83.10 rows=5 width=80)
+--      Storage Filter: (d = 'Sun Jan 01 00:00:00 2023'::timestamp without time zone)
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN SELECT * FROM foo WHERE d = '01-01-2023';
+RESET yb_enable_cbo;
 SELECT * FROM foo WHERE b = 6 ORDER BY a;
 -- Verify that we set pg_attribute.atthasmissing and
 -- pg_attribute.attmissingval.
@@ -125,10 +136,34 @@ ALTER TABLE foo ALTER COLUMN b SET DEFAULT 7;
 INSERT INTO foo(a) VALUES (9);
 SELECT * FROM foo ORDER BY a;
 -- Verify that indexes on columns with missing default values work.
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE INDEX ON foo(b);
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Only Scan -> Seq Scan. Index foo_b_idx is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexOnlyScan(foo foo_b_idx) */
+-- Output with yb_enable_cbo = on:
+--                        QUERY PLAN
+--    Seq Scan on foo  (cost=21.54..21.54 rows=1 width=4)
+--      Storage Filter: (b = 6)
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN SELECT b FROM foo WHERE b = 6;
+RESET yb_enable_cbo;
 SELECT b FROM foo WHERE b = 6;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index foo_b_idx is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(foo foo_b_idx) */
+-- Output with yb_enable_cbo = on:
+--                            QUERY PLAN
+--    Sort  (cost=21.57..21.57 rows=1 width=80)
+--      Sort Key: a
+--      ->  Seq Scan on foo  (cost=21.56..21.56 rows=1 width=80)
+--            Storage Filter: (b = 6)
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN SELECT * FROM foo WHERE b = 6 ORDER BY a;
+RESET yb_enable_cbo;
 SELECT * FROM foo WHERE b = 6 ORDER BY a;
 -- Verify that defaults are copied for tables created using CREATE TABLE LIKE
 -- clause.

@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression] 1 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 --
 -- YB tests for materialized views
 --
@@ -76,11 +79,21 @@ INSERT INTO test_yb VALUES (null);
 CREATE UNLOGGED MATERIALIZED VIEW unlogged_mv_yb AS SELECT * FROM test_yb; -- not supported
 ERROR:  materialized views cannot be unlogged
 CREATE MATERIALIZED VIEW mtest_yb AS SELECT * FROM test_yb;
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE UNIQUE INDEX ON mtest_yb(col);
 REFRESH MATERIALIZED VIEW NONCONCURRENTLY mtest_yb;
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression] The error detail shows the first row of the diff table. That row changes with yb_enable_cbo = on, because the scan order changes.
+-- Output with yb_enable_cbo = on:
+--   ERROR:  new data for materialized view "mtest_yb" contains rows with all null values
+--   DETAIL:  Row: ()
+SET yb_enable_cbo = legacy_mode;
 REFRESH MATERIALIZED VIEW CONCURRENTLY mtest_yb; -- should fail
 ERROR:  new data for materialized view "mtest_yb" contains rows with all null values
 DETAIL:  Row: (null)
+RESET yb_enable_cbo;
 CREATE TABLE pg_temp_foo (col int);
 INSERT INTO pg_temp_foo values (1);
 SELECT * FROM pg_temp_foo;

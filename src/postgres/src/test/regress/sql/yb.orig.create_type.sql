@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression] 2 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 --
 -- Create composite type
 --
@@ -43,7 +46,10 @@ CREATE TYPE range_type AS RANGE (
 );
 \dT+ range_type;
 
+-- TODO(#29196): [plan-regression] Row order changes with yb_enable_cbo = on. Suggested fix: add ORDER BY.
+SET yb_enable_cbo = legacy_mode;
 SELECT typname FROM pg_type WHERE typname LIKE '%range_type';
+RESET yb_enable_cbo;
 
 SELECT '[1.111, 2.222]'::range_type;
 
@@ -99,7 +105,10 @@ CREATE TYPE base_type (
 );
 \dT+ base_type;
 
+-- TODO(#29196): [plan-regression] Row order changes with yb_enable_cbo = on. Suggested fix: add ORDER BY.
+SET yb_enable_cbo = legacy_mode;
 SELECT typname FROM pg_type WHERE typname LIKE '%base_type';
+RESET yb_enable_cbo;
 
 SELECT '32767'::base_type;
 

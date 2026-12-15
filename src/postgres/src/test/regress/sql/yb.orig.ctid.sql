@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression][coverage-loss] 3 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 -- hash pk
 create table ybctid_test_hash(k int primary key, v text) split into 1 tablets;
 insert into ybctid_test_hash values (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four');
@@ -92,9 +95,22 @@ explain (costs off)
 /*+ NestLoop(ybctid_test_hash_master ybctid_test_hash) Leading((ybctid_test_hash_master ybctid_test_hash)) */ select k_int, v from ybctid_test_hash_master join ybctid_test_hash on k_data = ybctid_test_hash.ybctid;
 drop table ybctid_test_hash_master;
 select ybctid, k, v from ybctid_test_hash order by ybctid;
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 create index on ybctid_test_hash(v);
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index ybctid_test_hash_v_idx is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(ybctid_test_hash ybctid_test_hash_v_idx) */
+-- Output with yb_enable_cbo = on:
+--                QUERY PLAN
+--    Seq Scan on ybctid_test_hash
+--      Storage Filter: (v = 'one'::text)
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 explain (costs off)
 select ybctid, * from ybctid_test_hash where v = 'one';
+RESET yb_enable_cbo;
 select ybctid, * from ybctid_test_hash where v = 'one';
 drop table ybctid_test_hash;
 -- range pk
@@ -191,9 +207,22 @@ explain (costs off)
 /*+ NestLoop(ybctid_test_range_master ybctid_test_range) Leading((ybctid_test_range_master ybctid_test_range)) */ select k_int, v from ybctid_test_range_master join ybctid_test_range on k_data = ybctid_test_range.ybctid;
 drop table ybctid_test_range_master;
 select ybctid, k, v from ybctid_test_range order by ybctid;
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 create index on ybctid_test_range(v asc);
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index ybctid_test_range_v_idx is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(ybctid_test_range ybctid_test_range_v_idx) */
+-- Output with yb_enable_cbo = on:
+--                QUERY PLAN
+--    Seq Scan on ybctid_test_range
+--      Storage Filter: (v = 'one'::text)
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 explain (costs off)
 select ybctid, * from ybctid_test_range where v = 'one';
+RESET yb_enable_cbo;
 select ybctid, * from ybctid_test_range where v = 'one';
 drop table ybctid_test_range;
 -- hash + range pk
@@ -220,9 +249,22 @@ select k1, k2, k3, v from ybctid_test_hash_range where
     ybctid = '\x0123456789abcdef' or
     ybctid in ('\x47a9014880000001488000000421536f6e65000021', '\x47801748800000024880000003215374776f000021', '\x4783434880000004488000000121536f6e65000021');
 select ybctid, k1, k2, k3, v from ybctid_test_hash_range order by ybctid;
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 create index on ybctid_test_hash_range(v desc);
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index ybctid_test_hash_range_v_idx is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(ybctid_test_hash_range ybctid_test_hash_range_v_idx) */
+-- Output with yb_enable_cbo = on:
+--                QUERY PLAN
+--    Seq Scan on ybctid_test_hash_range
+--      Storage Filter: (v = 'one'::text)
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 explain (costs off)
 select ybctid, * from ybctid_test_hash_range where v = 'one';
+RESET yb_enable_cbo;
 select ybctid, * from ybctid_test_hash_range where v = 'one';
 drop table ybctid_test_hash_range;
 -- no pk, ybctid are random, test can't show them or sort by them
