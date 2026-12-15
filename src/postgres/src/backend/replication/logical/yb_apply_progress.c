@@ -283,3 +283,10 @@ YbDeleteApplyProgress(Oid subid, Oid relid)
 	ExecDropSingleTupleTableSlot(slot);
 	FreeExecutorState(estate);
 }
+
+/* Whether applied transactions are recorded at all; needs a transaction. */
+bool
+YbApplyProgressIsRecorded(void)
+{
+	return yb_progress_relation(false /* warn_if_missing */ ) != NULL;
+}
