@@ -639,6 +639,13 @@ ReadCommand(StringInfo inBuf)
 	if (YbReadReplayedMessage(inBuf, &result, &yb_extended))
 	{
 		doing_extended_query_message = yb_extended;
+
+		/*
+		 * The client is not idle: its statement is still running, so a
+		 * cancel pending now must end it, not be dropped as one received
+		 * while idle.
+		 */
+		DoingCommandRead = false;
 		return result;
 	}
 
@@ -6004,8 +6011,15 @@ PostgresMain(const char *dbname, const char *username)
 		 * query cancels from being misreported as timeouts in case we're
 		 * forgetting a timeout cancel.
 		 */
-		disable_all_timeouts(false);	/* do first to avoid race condition */
-		QueryCancelPending = false;
+		disable_all_timeouts(yb_replay);	/* do first to avoid race condition */
+
+		/*
+		 * YB: a retry's statement is not over; the replay runs it again, so a
+		 * cancel that arrived meanwhile still ends it. The kept timeout
+		 * indicators report a statement timeout as one.
+		 */
+		if (!yb_replay)
+			QueryCancelPending = false;
 		idle_in_transaction_timeout_enabled = false;
 		idle_session_timeout_enabled = false;
 

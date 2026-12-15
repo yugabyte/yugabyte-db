@@ -15,6 +15,7 @@
 
 #include "yb/common/transaction.pb.h"
 
+#include "yb/util/backoff_waiter.h"
 #include "yb/util/flags.h"
 
 #include "yb/yql/pgwrapper/pg_mini_test_base.h"
@@ -26,6 +27,7 @@ DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
 DECLARE_bool(ysql_yb_enable_ddl_savepoint_support);
 DECLARE_bool(ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks);
 DECLARE_int32(ysql_sequence_cache_minval);
+DECLARE_bool(enable_wait_queues);
 
 namespace yb::pgwrapper {
 
@@ -722,6 +724,44 @@ TEST_F(PgTransactionReplayTest, FastPathCallBeforeStatement) {
   ASSERT_STR_CONTAINS(results[0], "injected kAborted");
   ASSERT_STR_CONTAINS(results[0], "a statement other than BEGIN ran earlier");
   ASSERT_EQ(ASSERT_RESULT(setup_conn.FetchRow<int64_t>("SELECT last_value FROM fp_calls")), 1);
+  ASSERT_EQ(ASSERT_RESULT(Attempts(setup_conn)), 1);
+}
+
+// With wait queues off, a retry after a conflict or abort first sleeps for a backoff. A cancel
+// that arrives during that sleep must end the statement: the main loop's error handler and the
+// replay must not drop it. Another session waits until the backend reports the backoff wait
+// event, then cancels it.
+class PgTransactionReplayBackoffTest : public PgTransactionReplayTest {
+ protected:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_wait_queues) = false;
+    PgTransactionReplayTest::SetUp();
+  }
+};
+
+TEST_F(PgTransactionReplayBackoffTest, CancelDuringBackoffNotLost) {
+  auto setup_conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  auto conn = ASSERT_RESULT(ConnectLibpq());
+  // The first backoff is retry_min_backoff, so the sleep lasts until the cancel cuts it short.
+  ASSERT_OK(Exec(conn, "SET retry_min_backoff = 600000"));
+  ASSERT_OK(Exec(conn, "SET retry_max_backoff = 600001"));
+  const auto pid = PQbackendPID(conn.get());
+  ASSERT_EQ(PQsendQuery(conn.get(), "SELECT fail_first_call()"), 1) << PQerrorMessage(conn.get());
+
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        return VERIFY_RESULT(setup_conn.FetchRow<int64_t>(Format(
+            "SELECT COUNT(*) FROM pg_stat_activity WHERE pid = $0 "
+            "AND wait_event = 'YBTxnConflictBackoff'", pid))) == 1;
+      },
+      30s * kTimeMultiplier, "backend sleeps in the retry backoff"));
+  ASSERT_TRUE(ASSERT_RESULT(setup_conn.FetchRow<bool>(
+      Format("SELECT pg_cancel_backend($0)", pid))));
+
+  PGResultPtr res(PQgetResult(conn.get()));
+  ASSERT_EQ(PQresultStatus(res.get()), PGRES_FATAL_ERROR) << PQgetvalue(res.get(), 0, 0);
+  ASSERT_STR_CONTAINS(PQresultErrorMessage(res.get()), "canceling statement due to user request");
+  // The replay did not run the statement again.
   ASSERT_EQ(ASSERT_RESULT(Attempts(setup_conn)), 1);
 }
 

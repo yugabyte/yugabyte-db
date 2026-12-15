@@ -1319,13 +1319,11 @@ yb_perform_retry_on_error(int attempt, ErrorData *edata,
 		!yb_enable_legacy_transaction_restart)
 	{
 		/*
-		 * Back off here, inside the statement, as the in-place restart does: a
-		 * cancel that arrives meanwhile still ends the statement. The main
-		 * loop's error handler clears a pending cancel.
+		 * Back off here, as the in-place restart does. A cancel that arrives
+		 * from now on stays pending across the replay; see ReadCommand.
 		 */
 		if (txn_error_kind != YB_TXN_RESTART_READ)
 			yb_maybe_sleep_on_txn_conflict(attempt);
-		CHECK_FOR_INTERRUPTS();
 
 		/* The main loop's error handler aborts and replays; see YbAbortForReplay. */
 		yb_replay.statement_deadline =
