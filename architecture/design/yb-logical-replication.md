@@ -29,7 +29,9 @@ Goals:
 - Keep the code close enough to upstream that a PostgreSQL major-version merge stays mechanical.
 
 Non-goals:
-- `SEQUENCE` LSN slots on a YugabyteDB publisher ([Alternatives](#alternatives-considered)).
+- `SEQUENCE` LSN slots on a YugabyteDB publisher ([Alternatives](#alternatives-considered)). The
+  subscriber never creates one; one attached with `create_slot = false` is unsupported, not refused.
+- `two_phase = true`: YB has no PREPARE TRANSACTION, so CREATE and ALTER SUBSCRIPTION refuse it.
 - `REPLICA IDENTITY USING INDEX`, on either side (#1124).
 - Conflict reports and counters for a replicated row that already exists (#34102); a conflict
   still fails the apply and retries, as on PG.
@@ -58,7 +60,7 @@ states in `pg_subscription_rel`. Every hand-off compares LSNs.
 | Catalogs and invalidation are node-local; workers learn of `ALTER SUBSCRIPTION` and of each other's `pg_subscription_rel` changes through sinval | Catalogs are cluster-wide, invalidation is driven by catalog version, and a receiver drops another backend's messages unless they pass a filter |
 | One node runs every worker | Every node runs a launcher that sees every subscription |
 | Rows have a `ctid`, and the heap maintains indexes | Rows are addressed by `ybctid`; DocDB row writes don't maintain PostgreSQL secondary indexes |
-| Origin progress is durable through WAL and checkpoints | No local WAL; nothing local records how far a worker applied, and a worker can move to another node |
+| Origin progress is durable through the commit record and checkpoints | No local WAL or checkpoints, so origin progress lives only in memory, and a worker can move to another node |
 | The publisher's LSN is a byte position that every slot shares | A YB slot's LSNs are counters per slot (`SEQUENCE`) or commit hybrid times (`HYBRID_TIME`); only hybrid times mean the same on every slot |
 | A table's sync slot can be named after the node's system identifier | Every YB node has its own `pg_control` |
 
@@ -83,7 +85,7 @@ flowchart LR
     end
     subgraph DOCDB[DocDB]
       UT[(user tables)]
-      PR[(pg_yb_subscription_progress)]
+      PR[(pg_yb_replication_origin_progress)]
       LK{{advisory lock<br/>per subscription}}
       CAT[(pg_subscription,<br/>pg_subscription_rel)]
     end
@@ -92,7 +94,7 @@ flowchart LR
   PGW -- stream --> AW
   YBW -- "stream; keepalive position = restart time" --> AW
   SQLB -- poll --> AW
-  AW -- "rows + progress, one transaction" --> UT
+  AW -- "rows + origin progress, one transaction" --> UT
   AW -- same transaction --> PR
   TS -- "COPY, catch-up" --> UT
   AW -. holds .- LK
@@ -107,7 +109,7 @@ flowchart LR
 | Advisory lock | A session-scoped YB advisory lock keyed on the subscription OID in an internal database. Being cluster-wide is what makes ownership single. |
 | Apply worker | One per subscription across the cluster. Streams or polls from the publisher, applies changes to DocDB, records progress, and drives table sync. |
 | Tablesync workers | One per table being synced, only on the apply worker's node. |
-| `yb_system.pg_yb_subscription_progress` | Durable progress per worker: `(subid, relid) → end_lsn`; `relid = 0` is the apply worker. Created by the master. |
+| `yb_system.pg_yb_replication_origin_progress` | The durable copy of each replication origin's progress: `roident → remote_lsn`. Every apply and tablesync worker has its own origin. Created by the master. |
 | Slot restart time | A hybrid time below which a YB publisher's slot will send no more commits. It keeps moving while the publisher is idle, and is sent as the keepalive position. |
 
 A change's path, end to end:
@@ -122,7 +124,7 @@ sequenceDiagram
   P->>W: INSERT / UPDATE / DELETE
   W->>W: write by ybctid, maintain indexes, buffer
   P->>W: COMMIT (end_lsn = commit_ht + 1)
-  W->>W: upsert progress (subid, 0, end_lsn) into the same buffer
+  W->>W: pre-commit: write the origin's progress (end_lsn) into the same buffer
   W->>D: commit rows and progress together
   W->>P: feedback: flush = end_lsn
 ```
@@ -145,14 +147,14 @@ upstream's LSN logic unchanged against both publisher types: `last_received`, or
 | `end_lsn` (COMMIT) | Where the commit record ends | WAL byte position | `commit_ht + 1` |
 | keepalive position | Nothing that ends at or before it is still to come on the slot | WAL send position | the later of the send position and the slot's restart time, less 1 |
 | `last_received` | Highest position received, from data or a keepalive | as upstream | as upstream |
-| progress row `end_lsn` | `end_lsn` of the last transaction committed locally | durable on YB | durable on YB |
+| origin progress | `end_lsn` of the last transaction committed locally | durable through the commit record | durable through `pg_yb_replication_origin_progress` |
 | `srsublsn` / `relstate_lsn` | A table's sync position | LSN | hybrid time, in LSN form |
 
-Right after connecting, a worker reads the publisher's `version()` and whether it allows LSN
-types, in one query (`YbQueryPublisher`). It refuses to start if it can't read the version,
-because a YB publisher mistaken for PG would fail silently. It creates `HYBRID_TIME` slots, for
-the subscription and for table sync, and refuses to run on a YB slot of any other type, including
-one given with `create_slot = false`.
+Right after connecting, a worker reads the publisher's `version()` (`YbQueryPublisher`). It
+refuses to start if it can't, because a YB publisher mistaken for PG would fail silently. It
+creates `HYBRID_TIME` slots for the subscription and for table sync. A YB publisher that doesn't
+allow LSN types refuses the option with its own error, which names the flag. A slot attached with
+`create_slot = false` is assumed to be `HYBRID_TIME` and isn't checked.
 
 ### Ownership and lifecycle
 
@@ -169,8 +171,7 @@ sequenceDiagram
   else free
     L->>W: start worker
     W->>D: take advisory lock (exclusive, session), 3 tries 1 s apart, else exit
-    W->>D: read progress row → R
-    W->>W: origin := R
+    W->>D: replorigin_session_setup: load origin progress → R
     W->>P: START_REPLICATION from R
     W->>W: apply loop
   end
@@ -181,10 +182,11 @@ sequenceDiagram
   for `yb_subscription_takeover_probe_interval_ms` (60 s), which bounds a takeover.
 - **Lock.** The worker takes the lock itself (`yb_acquire_subscription_lock`), because two
   launchers can both see it free; the loser exits after three attempts.
-- **Origin.** Origin memory is per node and origin IDs are reused, so a worker never trusts the
-  origin it finds. It sets the origin from its durable progress row, advances it in memory at each
-  local commit, and never checkpoints it. `StartupReplicationOrigin` removes any checkpoint file
-  an older binary left, so a rollback can't load stale progress.
+- **Origin.** Origin memory is per node, so a worker never trusts the progress it finds there.
+  `replorigin_session_setup` loads the origin's durable row, or resets progress when there is
+  none. Origin IDs come from `pg_replication_origin`, a cluster-wide catalog, so a row means the
+  same on every node. Origins are never checkpointed: `StartupReplicationOrigin` removes any
+  checkpoint file an older binary left, so a rollback can't load stale progress.
 - **Tablesync locality.** Tablesync workers run only on the owner's node. On a normal or ERROR
   exit, `yb_apply_worker_onexit` stops them *before* releasing the lock; otherwise another node
   could start a second tablesync worker for a table whose first one still held its slot. A signal
@@ -203,7 +205,7 @@ sequenceDiagram
   Note over LB: within takeover_probe_interval
   LB->>D: probe: free
   LB->>B: start
-  B->>D: take lock, read progress row
+  B->>D: take lock, load origin progress
   B->>B: resume after the last committed transaction
 ```
 
@@ -301,55 +303,58 @@ flowchart TD
 
 ### Durable progress and restart
 
-`yb_system.pg_yb_subscription_progress` is an ordinary YSQL table in the internal `yb_system`
-database, keyed by `(subid, relid)` and holding the `end_lsn` of the last transaction committed
-locally. The master creates it in a background task when `ysql_yb_enable_pg_subscription` is set
-(`YsqlManager::SubscriptionProgressBgTask`). Only superusers can read it. Postgres reaches it the
-way LISTEN/NOTIFY reaches `pg_yb_notifications`, through a hand-built relation flagged
-`belongs_to_yb_system_db` (`yb_progress_relation`), so its write is buffered with the applied rows
-instead of costing a round trip.
+Upstream makes a replication origin's progress durable through the commit record and
+checkpoints. YB keeps upstream's origins and gives them a durable copy instead:
+`yb_system.pg_yb_replication_origin_progress`, an ordinary YSQL table in the internal `yb_system`
+database, keyed by `roident` and holding the origin's `remote_lsn`. The master creates it in a
+background task when `ysql_yb_enable_pg_subscription` is set
+(`YsqlManager::ReplicationOriginProgressBgTask`). Postgres reaches it the way LISTEN/NOTIFY
+reaches `pg_yb_notifications`, through a hand-built relation (`yb_origin_progress.c`), so its
+write is buffered with the applied rows instead of costing a round trip. All of this lives in
+`origin.c`; `worker.c` and `tablesync.c` have no exactly-once code of their own.
 
-The row is written from the commit path, inside the transaction being committed
-(`yb_record_applied_xact`), as an upsert, and only when the new position is past the stored one.
-A tablesync worker's row is first written by its copy's transaction (see
-[Table synchronization](#table-synchronization)). The row is deleted with its scope: a tablesync
-worker's row when its table goes READY, the rows of
-tables a REFRESH removes, all rows on DROP, and a table's row when a replicated DDL drops the
-table.
+- **Commit.** A pre-commit transaction callback writes the session origin's `origin_lsn` when it
+  moves forward. Pre-commit runs after the transaction's last write and before
+  `YBCCommitTransaction()`, so the progress commits or aborts with the rows it describes.
+  `RecordTransactionCommit()` runs after the DocDB commit and still advances the in-memory copy.
+- **`replorigin_advance`** with `wal_log` writes the row where upstream writes a WAL record:
+  forward only, unless `go_backward`. Tablesync's advance to S + 1 uses it, inside the copy's
+  transaction.
+- **Load.** `replorigin_session_setup` loads the row, or resets progress when there is none.
+- **Delete.** Creating and dropping an origin delete its row, so DROP SUBSCRIPTION and a table
+  reaching READY clean up through upstream's origin drops.
 
 ```mermaid
 sequenceDiagram
   participant W as apply worker (any node)
   participant D as DocDB
   participant P as publisher
-  W->>D: read progress row → R
+  W->>D: replorigin_session_setup: load origin progress → R
   W->>P: START_REPLICATION from R
-  P-->>P: drop transactions with end_lsn <= R
-  P->>W: BEGIN of a transaction still resent
-  alt final_lsn < R
-    W->>W: skip through the subskiplsn path
-    W->>P: commit still acknowledged
-  else
-    W->>W: apply
-  end
+  P-->>P: drop transactions with commit_lsn < R
+  P->>W: transactions after R
+  W->>D: apply, commit rows and new progress together
 ```
 
-A restarted worker on any node sets its origin to the row's `end_lsn` R before it starts
-streaming, so the walsender drops what was already applied. Whatever still arrives is checked in
-`apply_handle_begin` by `yb_xact_already_applied`: a transaction whose `final_lsn` is below R was
-applied before the restart and is skipped through the `subskiplsn` path, so its commit is still
-acknowledged. The test is the same against both publisher types.
+A restarted worker on any node starts streaming from R, and the walsender drops every transaction
+that commits below it (`yb_decode.c`). A transaction applied before the restart ends at or below
+R, so it commits below R and never comes back: the subscriber needs no check of its own on
+BEGIN. This is upstream's restart path, with a durable origin under it.
 
-Without the progress table (the GUC is on but the gflag isn't, so the master never created it),
-the worker logs a WARNING once per process, records and skips nothing, and apply is
-at-least-once.
+With `yb_enable_pg_subscription` on and no progress table (the master lacks the gflag), writing
+progress is an ERROR that names `ysql_yb_enable_pg_subscription`, and the worker retries until the
+master creates the table. A subscriber never runs without exactly-once. With the setting off,
+origin progress stays in memory, as before.
 
 ### Feedback and an idle publisher
 
 `send_feedback` reports `write` as the last position received, and `flush` and `apply` as the
 `end_lsn` of the last transaction committed locally, as upstream. When nothing is pending,
-upstream reports the received position as flushed too, which on a YB publisher is the keepalive
-position.
+upstream reports the received position as flushed too. To a YB publisher it doesn't: mid-way
+through a transaction the received position is already that transaction's commit hybrid time, and
+the VWAL takes a flush of C as confirming every transaction that commits at or before C
+(`CalculateRestartLSN`). So a YB publisher is told only the end positions of local commits, and,
+with nothing pending, the keepalive position.
 
 Upstream's walsender reports its send position in keepalives, which stays put while the
 publisher is idle. A table waiting to pass a position, such as one in SYNCDONE, would then wait
@@ -400,10 +405,12 @@ stateDiagram-v2
 
 On a YB publisher the snapshot name returned by `CREATE_REPLICATION_SLOT` is a hybrid time S,
 and the COPY reads at exactly S, so it holds every commit with `commit_ht <= S`: in LSN form,
-every commit with `end_lsn <= S + 1`. S + 1 is the tablesync worker's start position, and the
-copy's own transaction writes it as the worker's progress row, so the copy and its position commit
-together. A tablesync worker that restarts after its copy resumes its catch-up from that row,
-never from 0. From there the hand-off is upstream's.
+every commit with `end_lsn <= S + 1`. S + 1 is the tablesync worker's start position. Upstream's
+`replorigin_advance(S + 1)` runs in the copy's transaction and writes the origin's durable row
+there, so the copy and its position commit together. A tablesync worker that restarts after its
+copy loads that row and resumes its catch-up from S + 1, never from 0. From there the hand-off is
+upstream's. (The YB walsender reports `0/2` as every slot's consistent point, so the worker takes
+S from the snapshot name.)
 
 ```mermaid
 sequenceDiagram
@@ -411,9 +418,9 @@ sequenceDiagram
   participant T as tablesync worker
   participant P as publisher
   T->>P: CREATE_REPLICATION_SLOT → snapshot S
-  T->>T: advance origin to S + 1, own transaction
   T->>P: COPY at S
-  T->>T: commit the copy with progress row (subid, relid, S + 1)
+  T->>T: advance origin to S + 1
+  T->>T: commit the copy with the origin's row at S + 1
   T->>T: FINISHEDCOPY, then SYNCWAIT
   A->>T: CATCHUP, target = max(S + 1, last_received)
   T->>P: stream from its slot: commits after S
@@ -435,13 +442,13 @@ sequenceDiagram
 
 ### Apply batching
 
-Without batching, apply makes one waited RPC per row write, index entry, lookup and progress row,
+Without batching, apply makes one waited RPC per row write, index entry, lookup and origin progress write,
 and commits once per remote transaction. With it, a transaction's writes are buffered in pggate;
-consecutive received transactions are grouped into one local REPEATABLE READ transaction with one
-progress row carrying the batch's last `end_lsn`; and the rows that queued UPDATEs and DELETEs
+consecutive received transactions are grouped into one local REPEATABLE READ transaction, whose
+commit writes the origin's progress once, at the batch's last `end_lsn`; and the rows that queued UPDATEs and DELETEs
 need are read in one round trip per run. Tablesync workers buffer but never group. After a
 failure, the first transaction runs unbuffered so a real conflict reports from its change, and
-batches then grow 1, 2, 4, … up to the limit. Batching is off when the progress table is missing.
+batches then grow 1, 2, 4, … up to the limit.
 Detail: [apply-batching](yb-logical-replication-apply-batching.md); what grouping changes versus
 upstream: [apply-batching-semantics](yb-logical-replication-apply-batching-semantics.md).
 
@@ -474,7 +481,7 @@ sequenceDiagram
   loop every poll
     W->>P: read current hybrid time H, then pg_logical_slot_peek_binary_changes
     P->>W: rows from the slot's confirmed position, then H as a last row
-    W->>W: apply, skipping on BEGIN what the progress row covers
+    W->>W: apply, skipping on BEGIN what the origin's progress covers
     W->>P: pg_logical_slot_get_binary_changes up to flush
   end
 ```
@@ -568,22 +575,25 @@ upstream's level and counted.
 
 ### G3. Exactly-once and commit order
 
-Let R be the progress row's `end_lsn`.
+Let R be the durable progress of the worker's replication origin.
 
-**Invariant 3.1: R commits atomically with the rows it describes.** The upsert is in the apply
-transaction's write buffer, so DocDB commits or aborts both. One worker (G1) applies transactions
+**Invariant 3.1: R commits atomically with the rows it describes.** The pre-commit write is in the
+apply transaction's write buffer, so DocDB commits or aborts both. One worker (G1) applies transactions
 in the order the publisher sends them, which is commit order. So after any failure, the rows of
 every transaction with `end_lsn <= R` are committed, and no transaction past R has left a row
 behind.
 
-**Invariant 3.2: R never moves backward.** The upsert writes only a larger position. A skipped
-transaction still commits locally and records its position.
+**Invariant 3.2: R never moves backward.** The pre-commit write and `replorigin_advance` write
+only a larger position; only an explicit `go_backward` advance, as from
+`pg_replication_origin_advance`, lowers it. A skipped transaction still commits locally and records
+its position.
 
 **Invariant 3.3: a position means the same on every slot.** On a `HYBRID_TIME` slot a
 transaction's LSNs are its commit hybrid time, which every slot of the publisher reports alike. So
 R, recorded on one node, in one worker lifetime, against one slot, is a valid start point for any
-later worker on any node, and for a replaced slot. Refusing `SEQUENCE` slots is what makes this
-hold: on one, R would filter the wrong transactions, silently.
+later worker on any node, and for a replaced slot. This holds only on `HYBRID_TIME` slots, which
+is why the subscriber creates no other kind: on a `SEQUENCE` slot, R would filter the wrong
+transactions, silently.
 
 **Invariant 3.4: feedback confirms only what is durable.**
 - `flush` is the `end_lsn` of the last local commit, or the keepalive position when nothing is
@@ -603,20 +613,19 @@ is confirmed. The decoder raises an ERROR if a record ever arrives at or below a
 keepalive reported.
 
 **Argument.** Take any remote transaction T with `end_lsn` E.
-- If the worker stops before T commits locally, T's rows and the row's advance to E abort together
-  (3.1). R < E, so T is neither filtered at START_REPLICATION nor skipped on BEGIN: it is applied
-  after the restart, once.
+- If the worker stops before T commits locally, T's rows and the origin's advance to E abort
+  together (3.1). R < E, so T's commit is not below R and START_REPLICATION doesn't filter it: it
+  is applied after the restart, once.
 - If T committed locally, R ≥ E (3.1, 3.2). Any later worker, on any node and any slot (3.3),
-  starts at R, so the walsender drops T; if T is resent anyway, its `final_lsn` < E ≤ R and the
-  BEGIN check skips it.
+  starts at R, and T commits at E − 1 < R, so the walsender drops it.
 - The publisher never discards a transaction that isn't in DocDB yet (3.4, 3.5), so nothing the
   subscriber still needs is lost.
 
-Order follows: one worker applies in the order received, and every skipped transaction was
+Order follows: one worker applies in the order received, and every dropped transaction was
 committed earlier, in order.
 
 **Invariant 3.6: two owners can't both apply a transaction [inferred].** If a partitioned owner
-outlives its lock (1.1), both workers upsert the same `(subid, 0)` row in every apply transaction.
+outlives its lock (1.1), both workers write the same origin's row in every apply transaction.
 DocDB lets at most one of two overlapping transactions that write the same row commit; the loser
 errors, its worker restarts, and it reads the winner's R.
 
@@ -642,9 +651,9 @@ byte LSNs. On a `SEQUENCE` slot it fails: the two slots' counters are unrelated.
 its position starts at R (G3), so it never answers SYNCWAIT with a position below transactions it
 already skipped as the tablesync worker's.
 
-**Invariant 4.3: a resumed tablesync worker never catches up from below its copy.** Its start
-position S + 1 commits in the same transaction as the copy, so a worker that restarts after
-FINISHEDCOPY reads it back and can't reach SYNCDONE at or below S, which would hand the apply
+**Invariant 4.3: a resumed tablesync worker never catches up from below its copy.** Its origin's
+advance to S + 1 commits in the same transaction as the copy, so a worker that restarts after
+FINISHEDCOPY loads it back and can't reach SYNCDONE at or below S, which would hand the apply
 worker a transaction the copy already holds.
 
 **Invariant 4.4: a copy starts on an empty table,** so a retry neither duplicates rows nor hits a
@@ -656,7 +665,7 @@ subscription, the table and the universe.
 ### G5. Batching, pull mode and DDL keep G3
 
 **Batching.** A batch is a contiguous run of remote transactions committed atomically with one
-progress row, so 3.1 and 3.2 hold per batch and G3's argument is unchanged. While a batch is open
+origin advance, so 3.1 and 3.2 hold per batch and G3's argument is unchanged. While a batch is open
 its transactions are pending, so `flush` stays at the last closed batch, and a keepalive is taken
 only between batches. Grouping does change some apply semantics; the most serious is that an
 UPDATE or DELETE can miss a row that a local session committed after the batch's read point, which
@@ -664,14 +673,14 @@ the missing-row recheck turns into a batch failure. The full list is in
 [apply-batching-semantics](yb-logical-replication-apply-batching-semantics.md).
 
 **Pull mode.** A peek always starts at the slot's confirmed position, so START_REPLICATION's
-filtering isn't available; everything at or below R that comes back is skipped on BEGIN, and G3
-holds with that check alone. `get` consumes only up to `flush`. H is read before the peek, and a
+filtering isn't available; pull mode skips on BEGIN everything that ends at or below R, and G3
+holds with that check alone. This is the one place the subscriber checks R itself. `get` consumes only up to `flush`. H is read before the peek, and a
 peek returns every commit made before it started, so every commit at or before H is in the
 result; a poll cut short by its row limit reports no H.
 
 **DDL replication.** The DDL runs in the apply transaction, so it, the rows around it and the
-progress row commit or roll back together, and a committed DDL is skipped like any transaction at
-or below R. Replayed DDL and table sync don't interleave:
+origin's progress commit or roll back together, and a committed DDL is filtered like any
+transaction below R. Replayed DDL and table sync don't interleave:
 - a copy starts only once the apply worker has passed the copy's snapshot;
 - a DDL runs only when no table that has started its copy is short of READY;
 - catch-up never crosses a DDL.
@@ -683,13 +692,17 @@ the slot's restart point on every reconnect: stable for a resent transaction, bu
 another slot. Supporting them needs a second position tracked beside the LSN (commit hybrid
 times), raw commit times from the publisher (`ysql_yb_use_commit_time_ht_in_replication`) to
 recognize a resent transaction, a slot-type check before every resume, and a full resend on every
-restart. A progress row recorded on one slot also silently dropped a new slot's first
-transactions. `HYBRID_TIME` slots remove all of that and let upstream's LSN logic run unchanged.
-Nothing makes `SEQUENCE` the better choice for a subscriber.
+restart. Progress recorded on one slot also silently dropped a new slot's first transactions.
+`HYBRID_TIME` slots remove all of that and let upstream's LSN logic run unchanged. Nothing makes
+`SEQUENCE` the better choice for a subscriber. Checking a slot attached with
+`create_slot = false` for its type cost a query at every start and an extra setting probe, for a
+slot nothing in the subscriber creates, so it was dropped.
 
-**Keeping progress in the replication origin.** Upstream makes origin progress durable through the
-commit record and checkpoints. YB has neither, and origin state is per node while a subscription
-moves between nodes.
+**A subscriber-owned progress table.** An earlier design had the apply worker upsert
+`(subid, relid) → end_lsn` in its own table and skip resent transactions on BEGIN. It works, but it
+duplicates what upstream's origins already do, adds exactly-once code to `worker.c` and
+`tablesync.c`, and needs its own cleanup on REFRESH and DROP. Persisting the origin instead keeps
+upstream's restart path: START_REPLICATION from the origin's progress, with nothing to skip.
 
 **Keeping progress in a catalog.** A column of `pg_subscription` or `pg_subscription_rel` would be
 written by every apply commit. That makes every apply transaction also write the system catalog,
@@ -737,7 +750,8 @@ The batching, DDL and fast-copy docs each list their own rejected alternatives.
 ## Compatibility
 
 - **Enabling.** Set `yb_enable_pg_subscription` as the gflag `ysql_yb_enable_pg_subscription`, not
-  only through `ysql_pg_conf_csv`: the master reads the gflag to create the progress table.
+  only through `ysql_pg_conf_csv`: the master reads the gflag to create the origin progress
+  table, and without it workers stop with an error.
 - **Subscriber requirements.** Transactional DDL (`ysql_yb_ddl_transaction_block_enabled`) and
   object locking (`enable_object_locking_for_table_locks`), the release defaults. Debug builds
   default both to off, so the tests turn them on. Nothing refuses a subscription without them yet
@@ -762,7 +776,7 @@ Subscriber GUCs, all `PGC_SIGHUP` unless noted:
 
 | Setting | Default | Purpose |
 |---|---|---|
-| `yb_enable_pg_subscription` (gflag `ysql_yb_enable_pg_subscription`) | off | Enables the subscriber; the gflag also makes the master create the progress table |
+| `yb_enable_pg_subscription` (gflag `ysql_yb_enable_pg_subscription`) | off | Enables the subscriber; the gflag also makes the master create the origin progress table |
 | `yb_subscription_reread_interval_ms` | 10000 | Idle re-read of the subscription |
 | `yb_subscription_takeover_probe_interval_ms` | 60000 | How often a launcher re-probes a subscription another node owns |
 | `yb_subscription_use_yboutput` (USERSET; set it in config, not per session) | off | Create slots with `yboutput`; needed for replica identity CHANGE |
@@ -801,7 +815,7 @@ asynchronous apply.
 |---|---|---|
 | G1 ownership, catalog freshness | `TestPgSubscriptionLifecycleMultiNode` (one worker across nodes, tablesync stopped on apply exit, failover, cross-node ALTER, DISABLE and REFRESH, `disable_on_error` keeping another node's ALTER), `TestPgSubscriptionLifecycle`, `…CatalogRefresh` | A partition; a lost lock; a slow-exiting owner |
 | G2 apply path | `TestPgSubscription` (a REPLICA IDENTITY FULL lookup uses the secondary index), `…ApplyChecks`, `…IndexBuild`, `…PartitionUpdate`, `…SecondaryIndex` (an UPDATE writes only the indexes whose columns changed), `…SkipTransaction`, `…SubscriberOnlyColumn`, `…YbOutputChange`, `…CommitTimestamp` (no origin reports for YB rows) | A key-changing UPDATE; TRUNCATE, which needs a PG publisher |
-| G3 exactly-once, feedback | `TestPgSubscriptionApplyProgress` (resend skip, repeated restarts, DROP removes the row), `…HybridTime` (slots are `HYBRID_TIME`, a `SEQUENCE` slot is refused, restart resumes from the row, feedback never passes a transaction being received or the progress row), `…FailoverExactlyOnce` (about 15,000 rows across a node kill, with and without feedback) | Two owners at once (3.6) |
+| G3 exactly-once, feedback | `TestPgSubscriptionApplyProgress` (resent transactions applied once, repeated restarts, DROP removes the origin's row), `…HybridTime` (slots are `HYBRID_TIME`, restart resumes from the origin's progress, feedback never passes a transaction being received or the local commit), `…FailoverExactlyOnce` (about 15,000 rows across a node kill, with and without feedback) | Two owners at once (3.6); a `SEQUENCE` slot attached by hand (unsupported) |
 | P1 keepalive contract | `TestPgReplicationSlot.testHybridTimeKeepaliveCarriesRestartTime` (positions pass the publisher's hybrid time while idle and never go back); C++ `cdcsdk_consumption_consistent_changes-test` (`TestGetConsistentChangesIncludesRestartTime`, `TestMovingRestartTimeForwardWhenNothingToStream`) | — |
 | G4 table sync | `TestPgSubscriptionLifecycle.testTableSyncWithCopyData`, `testTableSyncRetriesAfterCopyFailure`, `…HybridTime` (READY on an idle publisher; a sync that fails after its copy resumes from S + 1 and applies every row once) | Slot names; a restart in SYNCWAIT or CATCHUP; a commit at exactly S, which a test can't arrange (argued in 4.1) |
 | G5 batching, pull mode, DDL | none yet | All three need Java tests |
@@ -826,8 +840,8 @@ Known failing tests:
 3. **A COPY restarts from scratch** whenever its apply worker exits. Fast copy phases 1b (a
    parallel copy by key range) and 2 (a table that already has rows) are design only.
 4. **A REFRESH that removes a syncing table** fails on every node while no apply worker runs.
-5. **The progress row assumes one publisher.** It survives `ALTER SUBSCRIPTION ... CONNECTION` to
-   another cluster, whose positions it is then compared with **[inferred]**.
+5. **Origin progress assumes one publisher.** It survives `ALTER SUBSCRIPTION ... CONNECTION` to
+   another cluster, whose positions it is then compared with, as on PG **[inferred]**.
 6. **A replayed table rewrite applies the table's rows twice.** A YB publisher streams the rows its
    rewrite (`ALTER COLUMN TYPE`) copied as INSERTs in the DDL's transaction, ahead of the queue
    row, and the subscriber's replay of the rewrite copies them again. Needs P2.
@@ -880,11 +894,11 @@ done:
 
 | TAP scenario | Java test |
 |---|---|
-| A subscription creates `HYBRID_TIME` slots; a `SEQUENCE` slot is refused (257, 258) | `TestPgSubscriptionHybridTime.testSlotsAreHybridTime`, `testSequenceSlotIsRefused` |
-| A restarted worker resumes from its progress row (206) | `testRestartResumesFromProgressRow` |
+| A subscription creates `HYBRID_TIME` slots (257, 258) | `TestPgSubscriptionHybridTime.testSlotsAreHybridTime` |
+| A restarted worker resumes from its durable progress (206) | `testRestartResumesFromProgressRow` |
 | Feedback never confirms past a local commit or a transaction being received (257) | `testConfirmedFlushNeverPassesProgress`, `testFeedbackNotPastTransactionBeingReceived` |
 | No row lost or duplicated when the worker moves to another node (206 with extra nodes) | `TestPgSubscriptionFailoverExactlyOnce` |
-| Resent transactions are skipped (204, 232, 235) | `TestPgSubscriptionApplyProgress` |
+| Transactions resent after a restart are applied once (204, 232, 235) | `TestPgSubscriptionApplyProgress` |
 
 Batching (231–239), pull mode (240, 259) and DDL replication (250–256) still rely on TAP and need
 Java tests. The TAP suite itself goes in as a separate change, with a JUnit wrapper
@@ -910,7 +924,7 @@ flowchart LR
 |---|---|---|---|
 | 1 | Apply worker lifecycle | [Ownership and lifecycle](#ownership-and-lifecycle) | PR #40415, in review |
 | 2 | Apply path into YB relations | [Applying a change](#applying-a-change-to-docdb) | PR #40416, in review |
-| 3 | `HYBRID_TIME` positions, durable progress, resend skip | [Positions](#positions), [Durable progress](#durable-progress-and-restart), [Feedback](#feedback-and-an-idle-publisher) | Rebuilt locally, on PR2 |
+| 3 | `HYBRID_TIME` positions, durable origin progress | [Positions](#positions), [Durable progress](#durable-progress-and-restart), [Feedback](#feedback-and-an-idle-publisher) | Rebuilt locally, on PR2 |
 | 4 | Tablesync: slot names, failed copy | [Table synchronization](#table-synchronization) | Code ready, to rebase |
 | 5 | TAP suite and JUnit wrapper | [The TAP suite](#the-tap-suite) | Separate change |
 | 6 | Apply batching | [Apply batching](#apply-batching) | Code ready, to rebase |
