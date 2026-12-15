@@ -21,6 +21,11 @@
 
 DECLARE_bool(yb_enable_read_committed_isolation);
 DECLARE_double(TEST_inject_read_restart_with_probability);
+DECLARE_bool(enable_object_locking_for_table_locks);
+DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
+DECLARE_bool(ysql_yb_enable_ddl_savepoint_support);
+DECLARE_bool(ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks);
+DECLARE_int32(ysql_sequence_cache_minval);
 
 namespace yb::pgwrapper {
 
@@ -100,6 +105,85 @@ TEST_F(PgInjectReadRestartTest, FanOutReadRestart) {
   // No read restart error when one is not expected.
   ASSERT_OK(read_conn.Execute("SET yb_read_after_commit_visibility = relaxed"));
   ASSERT_EQ(ASSERT_RESULT(read_conn.FetchRow<int64_t>(kFanOutQuery)), 10);
+}
+
+// A whole-transaction retry must run the failed statement with a plan that is valid in the new
+// transaction. This test drops the index the statement's plan scans between the two attempts and
+// checks that the retry still returns the right row, as a fresh Bind would by planning a scan of
+// the table.
+//
+// The DDL runs from inside the failed attempt, so no timing is involved: the statement's one-time
+// filter calls drop_index_then_fail_first_call(), which on its first call drops the index through
+// dblink (another session, which commits before dblink_exec returns) and then raises a retryable
+// error (YB001, kAborted). On the retry, the call returns 1 and the scan runs.
+//
+// Table locks are off: with them on, the dblink session's DROP INDEX would wait for this
+// transaction's lock on t while this transaction waits for dblink_exec. The flags that require
+// table locks or DDL transaction blocks go off with them. The sequence cache is 1, so the
+// sequence's last_value counts the attempts. The statement is prepared before the transaction, so
+// the transaction itself creates no prepared statement.
+class PgRetryAfterConcurrentDdlTest : public PgMiniTestBase {
+ protected:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_ddl_transaction_block_enabled) = false;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_object_locking_for_table_locks) = false;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_ddl_savepoint_support) = false;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks) =
+        false;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_sequence_cache_minval) = 1;
+    PgMiniTestBase::SetUp();
+  }
+};
+
+TEST_F(PgRetryAfterConcurrentDdlTest, DropIndexBetweenAttempts) {
+  auto conn = ASSERT_RESULT(Connect());
+  const auto dblink_conn_str = Format(
+      "host=$0 port=$1 user=$2 dbname=yugabyte", pg_host_port().host(), pg_host_port().port(),
+      PGConnSettings::kDefaultUser);
+  ASSERT_OK(conn.Execute("CREATE EXTENSION dblink"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn.Execute("CREATE INDEX t_v_idx ON t (v)"));
+  ASSERT_OK(conn.Execute("INSERT INTO t SELECT i, i FROM generate_series(1, 10) i"));
+  ASSERT_OK(conn.Execute("CREATE SEQUENCE first_call CACHE 1"));
+  // Stable, as in TestPgTransactionRestartCleanup: a volatile function would advance the command
+  // id, and the statement would not be retried.
+  ASSERT_OK(conn.ExecuteFormat(
+      "CREATE FUNCTION drop_index_then_fail_first_call() RETURNS int LANGUAGE plpgsql STABLE AS "
+      "$$$$ BEGIN "
+      "IF nextval('first_call') = 1 THEN "
+      "PERFORM dblink_exec('$0', 'DROP INDEX t_v_idx'); "
+      "RAISE EXCEPTION 'injected kAborted' USING ERRCODE = 'YB001'; "
+      "END IF; "
+      "RETURN 1; END $$$$",
+      dblink_conn_str));
+
+  static constexpr auto kQuery =
+      "SELECT k FROM t WHERE v = $1 AND drop_index_then_fail_first_call() = 1";
+  ASSERT_OK(conn.Execute("SET yb_max_query_layer_retries = 1"));
+  ASSERT_OK(conn.Execute("SET enable_seqscan = off"));
+
+  // Precondition: the plan scans the index, and the function is a one-time filter, so it runs
+  // before the scan.
+  auto plan = ASSERT_RESULT(conn.FetchAllAsString(
+      "EXPLAIN (COSTS OFF) SELECT k FROM t WHERE v = 5 AND drop_index_then_fail_first_call() = 1"));
+  ASSERT_STR_CONTAINS(plan, "t_v_idx");
+  ASSERT_STR_CONTAINS(plan, "One-Time Filter");
+
+  ASSERT_OK(conn.Prepare("q", kQuery));
+  ASSERT_OK(conn.Execute("BEGIN ISOLATION LEVEL REPEATABLE READ"));
+  auto result = conn.FetchPrepared("q", {"5"});
+
+  // Precondition: both attempts ran, and the index was gone before the second one. Checked from
+  // another session, since an error leaves this transaction aborted.
+  auto check_conn = ASSERT_RESULT(Connect());
+  ASSERT_EQ(ASSERT_RESULT(check_conn.FetchRow<int64_t>("SELECT last_value FROM first_call")), 2);
+  ASSERT_EQ(ASSERT_RESULT(check_conn.FetchRow<int64_t>(
+      "SELECT COUNT(*) FROM pg_class WHERE relname = 't_v_idx'")), 0);
+
+  // A fresh Bind would plan a scan of t and return k = 5.
+  ASSERT_OK(result);
+  ASSERT_EQ(ASSERT_RESULT(GetValue<int32_t>(result->get(), 0, 0)), 5);
+  ASSERT_OK(conn.Execute("COMMIT"));
 }
 
 } // namespace yb::pgwrapper

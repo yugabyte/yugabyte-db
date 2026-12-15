@@ -90,6 +90,86 @@ typedef enum YbRetryKind
 static bool yb_open_portal_at_stmt_start = false;
 
 /*
+ * A whole-transaction retry aborts the transaction, which takes the session
+ * back to where the last transaction ended, BEGIN undone too. So the main
+ * loop copies each message it reads, whole, and the copy is emptied only
+ * when a transaction ends, other than by a retry's abort. On a retry the copy
+ * holds exactly the messages that rebuild what the abort undid; the main loop
+ * reads them again, through the same code that read them the first time.
+ *
+ * The replay handles only a transaction whose failing statement is its first
+ * statement other than BEGIN; once that statement has finished, the retry
+ * is refused. So the copy stops growing then, and the statement retry's saved
+ * output position is the right one to drop back to.
+ *
+ * The phases of one transaction, and what moves between them:
+ *
+ *   RECORDING      the copy grows by each message read.
+ *     -> CLOSED     the first statement after BEGIN finishes.
+ *     -> REQUESTED  that statement fails and can be retried: the wrapper
+ *                   rethrows the error.
+ *   CLOSED         nothing more is copied, and a failure is not retried.
+ *   REQUESTED      the error handler skips the error report, aborts
+ *                  (YbAbortForReplay), and moves the copy to the replay
+ *                  queue (YbStartReplay).
+ *     -> REPLAYING
+ *   REPLAYING      ReadCommand returns the queued messages, which run without
+ *                  output and are copied again; the first one to start a
+ *                  transaction applies carry_pending.
+ *     -> RECORDING  the failed statement starts again: its output reaches
+ *                   the client, and it can fail and be retried again.
+ *
+ * Commit, or an abort other than a retry's, returns any phase to an empty
+ * RECORDING.
+ */
+typedef enum YbReplayPhase
+{
+	YB_REPLAY_RECORDING,
+	YB_REPLAY_CLOSED,
+	YB_REPLAY_REQUESTED,
+	YB_REPLAY_REPLAYING,
+} YbReplayPhase;
+
+typedef struct YbReplayState
+{
+	StringInfo	input;			/* the copy; NULL until the first message */
+	StringInfo	replay;			/* during a replay, the copy being read
+								 * again; cursor is the next message */
+	YbReplayPhase phase;
+
+	/*
+	 * Carried from the aborted transaction into the next one, which the
+	 * first replayed message starts. now() must stay the time the client's
+	 * transaction began.
+	 */
+	bool		carry_pending;
+	TimestampTz xact_start_timestamp;
+	bool		is_read_restart;
+	int			attempt;		/* the failed attempt's number */
+} YbReplayState;
+
+/*
+ * Each message in the copy: this header, then the body. ReadCommand returns
+ * a replayed message without SocketBackend, so the copy keeps the two values
+ * SocketBackend set when it read the message the first time.
+ */
+typedef struct YbCopiedMessage
+{
+	int			type;
+	int			len;
+	bool		extended;		/* doing_extended_query_message */
+	bool		batched;		/* YbIsBatchedExecution() */
+} YbCopiedMessage;
+
+static YbReplayState yb_replay;
+
+static bool
+yb_can_replay(void)
+{
+	return yb_replay.input && yb_replay.input->len > 0;
+}
+
+/*
  * Design/rationale for query-layer retries: see the README in this directory.
  */
 static YbRetryKind
@@ -284,6 +364,33 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 								 "a portal or cursor opened by an earlier "
 								 "statement would not survive the "
 								 "transaction restart");
+
+		edata->message = psprintf("%s (%s)", edata->message, retry_err);
+		if (yb_debug_log_internal_restarts)
+			elog(LOG, "%s", retry_err);
+		return YB_RETRY_NONE;
+	}
+
+	if (!yb_enable_legacy_transaction_restart &&
+		retry_kind == YB_RETRY_TRANSACTION && !yb_can_replay())
+	{
+		const char *retry_err = ("query layer retry isn't possible because "
+								 "the transaction's input is not available "
+								 "to replay");
+
+		edata->message = psprintf("%s (%s)", edata->message, retry_err);
+		if (yb_debug_log_internal_restarts)
+			elog(LOG, "%s", retry_err);
+		return YB_RETRY_NONE;
+	}
+
+	if (!yb_enable_legacy_transaction_restart &&
+		retry_kind == YB_RETRY_TRANSACTION &&
+		yb_replay.phase == YB_REPLAY_CLOSED)
+	{
+		const char *retry_err = ("query layer retry isn't possible because "
+								 "a statement other than BEGIN ran earlier "
+								 "in the transaction");
 
 		edata->message = psprintf("%s (%s)", edata->message, retry_err);
 		if (yb_debug_log_internal_restarts)
@@ -896,6 +1003,159 @@ yb_restart_current_stmt(int attempt, bool is_read_restart)
 	}
 }
 
+void
+YbRecordInputMessage(int qtype, StringInfo msg, bool extended)
+{
+	YbCopiedMessage header = {
+		.type = qtype,
+		.len = msg->len,
+		.extended = extended,
+		.batched = YbIsBatchedExecution(),
+	};
+
+	if (whereToSendOutput != DestRemote || qtype == EOF)
+		return;
+
+	/*
+	 * The legacy restart never replays. If the setting is turned off later
+	 * in this transaction, the copy would lack its start, so it is closed.
+	 */
+	if (yb_enable_legacy_transaction_restart)
+	{
+		if (yb_replay.phase == YB_REPLAY_RECORDING)
+			yb_replay.phase = YB_REPLAY_CLOSED;
+		return;
+	}
+
+	if (yb_replay.input == NULL)
+	{
+		MemoryContext oldcontext = MemoryContextSwitchTo(TopMemoryContext);
+
+		yb_replay.input = makeStringInfo();
+		MemoryContextSwitchTo(oldcontext);
+	}
+	/* Only the first statement after BEGIN can be replayed; see above. */
+	if (yb_replay.phase == YB_REPLAY_CLOSED)
+		return;
+	appendBinaryStringInfo(yb_replay.input, (char *) &header, sizeof(header));
+	appendBinaryStringInfo(yb_replay.input, msg->data, msg->len);
+}
+
+/*
+ * The next message a replay runs again, if any; ReadCommand returns it
+ * before it reads the client.
+ */
+bool
+YbReadReplayedMessage(StringInfo inBuf, int *qtype, bool *extended)
+{
+	StringInfo	replay = yb_replay.replay;
+	YbCopiedMessage header;
+
+	if (replay == NULL || replay->cursor == replay->len)
+		return false;
+	memcpy(&header, replay->data + replay->cursor, sizeof(header));
+	replay->cursor += sizeof(header);
+	resetStringInfo(inBuf);
+	appendBinaryStringInfo(inBuf, replay->data + replay->cursor, header.len);
+	replay->cursor += header.len;
+	YbSetIsBatchedExecution(header.batched);
+	*qtype = header.type;
+	*extended = header.extended;
+	return true;
+}
+
+/*
+ * Where the output of the message being run goes, and the ReadyForQuery
+ * before the next one. The client already has the replies to the messages
+ * before the failed one, sent or still in the send buffer, so a replay runs
+ * those with no output.
+ */
+CommandDest
+YbReplayOutputDest(void)
+{
+	return yb_replay.phase == YB_REPLAY_REPLAYING ? DestNone : whereToSendOutput;
+}
+
+void
+YbClearReplayInput(void)
+{
+	if (yb_replay.input)
+		resetStringInfo(yb_replay.input);
+	/* An error during the replay must still end with ReadyForQuery. */
+	yb_replay.phase = YB_REPLAY_RECORDING;
+}
+
+/*
+ * The main loop reads the copied messages again, and copies them again as
+ * it reads them.
+ */
+static void
+yb_prepare_replay(void)
+{
+	YBRestoreOutputBufferPosition();
+
+	/*
+	 * The failed statement is the copy's last message, so an earlier replay
+	 * has handed out all of its messages by now.
+	 */
+	if (yb_replay.replay)
+	{
+		Assert(yb_replay.replay->cursor == yb_replay.replay->len);
+		destroyStringInfo(yb_replay.replay);
+	}
+	yb_replay.replay = yb_replay.input;
+	yb_replay.replay->cursor = 0;
+	yb_replay.input = NULL;		/* YbRecordInputMessage makes a new one */
+}
+
+bool
+YbIsReplayRequested(void)
+{
+	return yb_replay.phase == YB_REPLAY_REQUESTED;
+}
+
+/*
+ * Called by the main loop's error handler in place of its abort: save what
+ * the next transaction carries over, then abort the failed one.
+ */
+void
+YbAbortForReplay(void)
+{
+	if (yb_debug_log_internal_restarts)
+		elog(LOG, "Restarting transaction by abort and replay of its input");
+
+	/* Collect the read point's limits so the retry's reads are capped. */
+	if (yb_replay.is_read_restart)
+		HandleYBStatus(YBCPgRestartReadPoint());
+	YBCPgStashTxnStateForRetry();
+	yb_replay.xact_start_timestamp = GetCurrentTransactionStartTimestamp();
+
+	YbAbortOutOfAnyTransaction(true);
+}
+
+/* Called by the main loop's error handler, after YbAbortForReplay. */
+void
+YbStartReplay(void)
+{
+	Assert(yb_replay.phase == YB_REPLAY_REQUESTED);
+	yb_prepare_replay();
+	yb_replay.phase = YB_REPLAY_REPLAYING;
+	yb_replay.carry_pending = true;
+	if (!yb_replay.is_read_restart)
+		yb_maybe_sleep_on_txn_conflict(yb_replay.attempt);
+}
+
+/* Called when a transaction starts. */
+void
+YbApplyRetryCarryOver(void)
+{
+	if (!yb_replay.carry_pending)
+		return;
+	yb_replay.carry_pending = false;
+	YBCPgApplyStashedTxnStateForRetry();
+	YbSetCurrentTransactionStartTimestamp(yb_replay.xact_start_timestamp);
+}
+
 static void
 yb_restart_transaction(int attempt, bool is_read_restart)
 {
@@ -1002,6 +1262,16 @@ yb_perform_retry_on_error(int attempt, ErrorData *edata,
 	}
 
 	YbIncrementRetryCount(txn_error_kind);
+
+	if (retry_kind == YB_RETRY_TRANSACTION &&
+		!yb_enable_legacy_transaction_restart)
+	{
+		/* The main loop's error handler aborts and replays; see YbAbortForReplay. */
+		yb_replay.is_read_restart = txn_error_kind == YB_TXN_RESTART_READ;
+		yb_replay.attempt = attempt;
+		yb_replay.phase = YB_REPLAY_REQUESTED;
+		ReThrowError(edata);
+	}
 
 	Portal		portal = portal_name ? GetPortalByName(portal_name) : NULL;
 
@@ -1131,6 +1401,11 @@ yb_exec_query_wrapper(MemoryContext exec_context,
 					  const void *functor_context)
 {
 	bool		retry = true;
+	bool		is_begin = yb_is_begin_transaction(retry_data->query.command_tag);
+
+	/* The failed statement, run again by a replay; see YbReplayState. */
+	bool		is_replayed_stmt = (yb_replay.phase == YB_REPLAY_REPLAYING &&
+									!is_begin);
 
 	/*
 	 * Resets the retry counter after each query execution.
@@ -1139,8 +1414,17 @@ yb_exec_query_wrapper(MemoryContext exec_context,
 	 */
 	YbResetRetryCounts();
 
-	if (IsYugaByteEnabled())
+	/*
+	 * The failed statement, run again by a replay, keeps the read limit caps
+	 * and the attempt number its retry carried over, as a statement retried
+	 * in this loop does.
+	 */
+	if (IsYugaByteEnabled() && !is_replayed_stmt)
 		YBCPgResetRetryReadLimitCaps();
+
+	/* Its output reaches the client again; see YbReplayOutputDest. */
+	if (is_replayed_stmt)
+		yb_replay.phase = YB_REPLAY_RECORDING;
 
 	/*
 	 * Reset the flag that tracks whether a non-atomic (in-procedure) COMMIT
@@ -1152,9 +1436,14 @@ yb_exec_query_wrapper(MemoryContext exec_context,
 
 	yb_open_portal_at_stmt_start = YbHasOpenPortal(retry_data->portal_name);
 
-	for (int attempt = 0; retry; ++attempt)
+	for (int attempt = is_replayed_stmt ? yb_replay.attempt + 1 : 0; retry;
+		 ++attempt)
 	{
 		yb_exec_query_wrapper_one_attempt(exec_context, retry_data, functor,
 										  functor_context, attempt, &retry);
 	}
+
+	/* See YbReplayState. */
+	if (!is_begin)
+		yb_replay.phase = YB_REPLAY_CLOSED;
 }

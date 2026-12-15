@@ -91,6 +91,11 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   Status RestartReadPoint(SetupPerformOptionsAccessorTag tag);
   void ResetRetryReadLimitCaps();
   bool IsReadRestartRetryInProgress() const { return read_restart_retry_in_progress_; }
+  // A whole-transaction retry aborts the transaction and starts a new one. These carry the
+  // aborted transaction's priority and read-restart limit caps into the new one, which the
+  // abort would otherwise reset.
+  void StashStateForRetry();
+  void ApplyStashedStateForRetry();
   void SetActiveSubTransactionId(SubTransactionId id);
   Status SetDdlStateInPlainTransaction();
   Status CommitPlainTransaction(const std::optional<PgDdlCommitInfo>& ddl_commit_info);
@@ -310,6 +315,17 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   HybridTime retry_global_limit_cap_;
   google::protobuf::Map<std::string, uint64_t> retry_local_limit_caps_;
   bool read_restart_retry_in_progress_ = false;
+  struct RetryCarryOver {
+    std::optional<uint64_t> priority;
+    HybridTime global_limit_cap;
+    google::protobuf::Map<std::string, uint64_t> local_limit_caps;
+    bool read_restart_retry_in_progress = false;
+    // The deadlock detector aborts the youngest transaction by start time, and the wait queue
+    // orders waiters by it, so the new transaction keeps the aborted one's.
+    int64_t pg_txn_start_us = 0;
+    uint64_t origination_time = 0;
+  };
+  std::optional<RetryCarryOver> retry_carry_over_;
   tserver::ReadTimeManipulation read_time_manipulation_ = tserver::ReadTimeManipulation::NONE;
   bool in_txn_blk_ = false;
   bool read_only_stmt_ = false;

@@ -633,6 +633,14 @@ static int
 ReadCommand(StringInfo inBuf)
 {
 	int			result;
+	bool		yb_extended;
+
+	/* YB: a message a query-layer retry runs again; see yb_retry.c */
+	if (YbReadReplayedMessage(inBuf, &result, &yb_extended))
+	{
+		doing_extended_query_message = yb_extended;
+		return result;
+	}
 
 	if (whereToSendOutput == DestRemote)
 		result = SocketBackend(inBuf);
@@ -1394,9 +1402,10 @@ yb_maybe_start_trace_root_span(const char *query_string, bool is_query_string_re
  * Execute a "simple Query" protocol message.
  */
 static void
-exec_simple_query(const char *query_string, CommandTag yb_command_tag)
+exec_simple_query(const char *query_string, CommandTag yb_command_tag,
+				  CommandDest yb_dest)
 {
-	CommandDest dest = whereToSendOutput;
+	CommandDest dest = yb_dest;
 	MemoryContext oldcontext;
 	List	   *parsetree_list;
 	ListCell   *parsetree_item;
@@ -2106,7 +2115,7 @@ exec_parse_message(const char *query_string,	/* string to execute */
  * Process a "Bind" message to create a portal from a prepared statement
  */
 static void
-exec_bind_message(StringInfo input_message)
+exec_bind_message(StringInfo input_message, CommandDest yb_dest)
 {
 	const char *portal_name;
 	const char *stmt_name;
@@ -2593,7 +2602,7 @@ exec_bind_message(StringInfo input_message)
 	/*
 	 * Send BindComplete.
 	 */
-	if (whereToSendOutput == DestRemote)
+	if (yb_dest == DestRemote)
 		pq_putemptymessage(PqMsg_BindComplete);
 
 	/*
@@ -2635,7 +2644,8 @@ exec_bind_message(StringInfo input_message)
  * Process an "Execute" message for a portal
  */
 static void
-exec_execute_message(const char *portal_name, long max_rows)
+exec_execute_message(const char *portal_name, long max_rows,
+					 CommandDest yb_dest)
 {
 	CommandDest dest;
 	DestReceiver *receiver;
@@ -2657,7 +2667,7 @@ exec_execute_message(const char *portal_name, long max_rows)
 	ListCell   *lc;
 
 	/* Adjust destination to tell printtup.c what to do */
-	dest = whereToSendOutput;
+	dest = yb_dest;
 	if (dest == DestRemote)
 		dest = DestRemoteExecute;
 
@@ -2865,7 +2875,7 @@ exec_execute_message(const char *portal_name, long max_rows)
 	else
 	{
 		/* Portal run not complete, so send PortalSuspended */
-		if (whereToSendOutput == DestRemote)
+		if (yb_dest == DestRemote)
 			pq_putemptymessage(PqMsg_PortalSuspended);
 
 		/*
@@ -3163,7 +3173,7 @@ bind_param_error_callback(void *arg)
  * Process a "Describe" message for a prepared statement
  */
 static void
-exec_describe_statement_message(const char *stmt_name)
+exec_describe_statement_message(const char *stmt_name, CommandDest yb_dest)
 {
 	CachedPlanSource *psrc;
 	uint64		yb_msg_query_id = YbAshGetConstQueryId();
@@ -3218,7 +3228,7 @@ exec_describe_statement_message(const char *stmt_name)
 	if (psrc->raw_parse_tree)
 		YbCheckReadTimeTooOld(psrc->raw_parse_tree->stmt);
 
-	if (whereToSendOutput != DestRemote)
+	if (yb_dest != DestRemote)
 		return;					/* can't actually do anything... */
 
 	{
@@ -3280,7 +3290,7 @@ exec_describe_statement_message(const char *stmt_name)
  * Process a "Describe" message for a portal
  */
 static void
-exec_describe_portal_message(const char *portal_name)
+exec_describe_portal_message(const char *portal_name, CommandDest yb_dest)
 {
 	Portal		portal;
 	uint64		yb_msg_query_id = YbAshGetConstQueryId();
@@ -3315,7 +3325,7 @@ exec_describe_portal_message(const char *portal_name)
 				 errmsg("current transaction is aborted, "
 						"commands ignored until end of transaction block")));
 
-	if (whereToSendOutput != DestRemote)
+	if (yb_dest != DestRemote)
 		return;					/* can't actually do anything... */
 
 	{
@@ -5486,7 +5496,8 @@ yb_exec_simple_query_impl(const void *query_arg)
 {
 	const YBTaggedQueryString *query = query_arg;
 
-	exec_simple_query(query->query_string, query->command_tag);
+	exec_simple_query(query->query_string, query->command_tag,
+					  YbReplayOutputDest());
 }
 
 /*
@@ -5528,7 +5539,8 @@ yb_exec_execute_message_impl(const void *raw_ctx)
 {
 	const YBExecuteMessageFunctorContext *ctx = (const YBExecuteMessageFunctorContext *) (raw_ctx);
 
-	exec_execute_message(ctx->portal_name, ctx->max_rows);
+	exec_execute_message(ctx->portal_name, ctx->max_rows,
+						 YbReplayOutputDest());
 }
 
 /*
@@ -5961,6 +5973,13 @@ PostgresMain(const char *dbname, const char *username)
 	if (sigsetjmp(local_sigjmp_buf, 1) != 0)
 	{
 		/*
+		 * YB: a whole-transaction query-layer retry ends here: abort and
+		 * replay the transaction's messages instead of reporting the error.
+		 * See yb_retry.c.
+		 */
+		bool		yb_replay = YbIsReplayRequested();
+
+		/*
 		 * NOTE: if you are tempted to add more code in this if-block,
 		 * consider the high probability that it should be in
 		 * AbortTransaction() instead.  The only stuff done directly here
@@ -5997,7 +6016,8 @@ PostgresMain(const char *dbname, const char *username)
 		pq_comm_reset();
 
 		/* Report the error to the client and/or server log */
-		EmitErrorReport();
+		if (!yb_replay)
+			EmitErrorReport();
 
 		/*
 		 * If Valgrind noticed something during the erroneous query, print the
@@ -6014,7 +6034,10 @@ PostgresMain(const char *dbname, const char *username)
 		/*
 		 * Abort the current transaction in order to recover.
 		 */
-		AbortCurrentTransaction();
+		if (yb_replay)
+			YbAbortForReplay();
+		else
+			AbortCurrentTransaction();
 
 		if (am_walsender)
 			WalSndErrorCleanup();
@@ -6048,7 +6071,7 @@ PostgresMain(const char *dbname, const char *username)
 		 * skip till next Sync.  This also causes us not to issue
 		 * ReadyForQuery (until we get Sync).
 		 */
-		if (doing_extended_query_message)
+		if (doing_extended_query_message && !yb_replay)
 			ignore_till_sync = true;
 
 		/* We don't have a transaction command open anymore */
@@ -6069,6 +6092,9 @@ PostgresMain(const char *dbname, const char *username)
 
 		/* Now we can allow interrupts again */
 		RESUME_INTERRUPTS();
+
+		if (yb_replay)
+			YbStartReplay();
 	}
 
 	/* We can now handle ereport(ERROR) */
@@ -6273,7 +6299,7 @@ PostgresMain(const char *dbname, const char *username)
 				MyProc->yb_is_ash_metadata_set = false;
 			}
 
-			ReadyForQuery(whereToSendOutput);
+			ReadyForQuery(YbReplayOutputDest());
 			send_ready_for_query = false;
 
 			/*
@@ -6302,6 +6328,8 @@ PostgresMain(const char *dbname, const char *username)
 		 * (3) read a command (loop blocks here)
 		 */
 		firstchar = ReadCommand(&input_message);
+		YbRecordInputMessage(firstchar, &input_message,
+							 doing_extended_query_message);
 
 		/*
 		 * (4) turn off the idle-in-transaction and idle-session timeouts if
@@ -6436,7 +6464,8 @@ PostgresMain(const char *dbname, const char *username)
 					 * YB: Send YbQueryAck packet to ConnMgr so it can keep
 					 * track of unnamed prepared statement deallocation
 					 */
-					if (YbIsClientYsqlConnMgr() && whereToSendOutput == DestRemote)
+					if (YbIsClientYsqlConnMgr() &&
+						YbReplayOutputDest() == DestRemote)
 						pq_putemptymessage('8');
 
 					/* Set statement_timestamp() */
@@ -6572,7 +6601,7 @@ PostgresMain(const char *dbname, const char *username)
 
 						if (FetchPreparedStatement(stmt_name, false) != NULL)
 						{
-							if (whereToSendOutput == DestRemote)
+							if (YbReplayOutputDest() == DestRemote)
 								yb_send_yb_parse_complete(yb_echo, yb_echo_len);
 							break;
 						}
@@ -6602,7 +6631,7 @@ PostgresMain(const char *dbname, const char *username)
 					{
 						exec_parse_message(query_string, stmt_name,
 										   paramTypes, numParams,
-										   whereToSendOutput,
+										   YbReplayOutputDest(),
 										   yb_echo, yb_echo_len);
 					}
 					PG_CATCH();
@@ -6662,7 +6691,7 @@ PostgresMain(const char *dbname, const char *username)
 				 * this message is complex enough that it seems best to put
 				 * the field extraction out-of-line
 				 */
-				exec_bind_message(&input_message);
+				exec_bind_message(&input_message, YbReplayOutputDest());
 
 				/* exec_bind_message does valgrind_report_error_query */
 				break;
@@ -6948,7 +6977,7 @@ PostgresMain(const char *dbname, const char *username)
 					if (yb_skip_close_complete)
 						break;
 
-					if (whereToSendOutput == DestRemote)
+					if (YbReplayOutputDest() == DestRemote)
 						pq_putemptymessage(PqMsg_CloseComplete);
 
 					valgrind_report_error_query("CLOSE message");
@@ -6977,10 +7006,12 @@ PostgresMain(const char *dbname, const char *username)
 					switch (describe_type)
 					{
 						case 'S':
-							exec_describe_statement_message(describe_target);
+							exec_describe_statement_message(describe_target,
+															YbReplayOutputDest());
 							break;
 						case 'P':
-							exec_describe_portal_message(describe_target);
+							exec_describe_portal_message(describe_target,
+														 YbReplayOutputDest());
 							break;
 						default:
 							ereport(ERROR,
@@ -7025,7 +7056,7 @@ PostgresMain(const char *dbname, const char *username)
 				 * boundary (before finish_xact_command output). Conn mgr only.
 				 */
 				if (YbIsClientYsqlConnMgr() &&
-					whereToSendOutput == DestRemote)
+					YbReplayOutputDest() == DestRemote)
 				{
 					pq_putemptymessage('Y');
 					pq_flush();

@@ -13,8 +13,10 @@
 #ifndef YB_RETRY_H
 #define YB_RETRY_H
 
+#include "lib/stringinfo.h"
 #include "nodes/pg_list.h"
 #include "tcop/cmdtag.h"
+#include "tcop/dest.h"
 #include "utils/elog.h"
 #include "utils/palloc.h"
 
@@ -44,6 +46,16 @@ extern void yb_exec_query_wrapper(MemoryContext exec_context,
 								  YBFunctor functor,
 								  const void *functor_context);
 extern YBQueryRetryData *yb_collect_portal_restart_data(const char *portal_name);
+
+/* The copy of the transaction's messages that a retry replays. */
+extern void YbRecordInputMessage(int qtype, StringInfo msg, bool extended);
+extern bool YbReadReplayedMessage(StringInfo inBuf, int *qtype, bool *extended);
+extern void YbClearReplayInput(void);
+extern CommandDest YbReplayOutputDest(void);
+extern bool YbIsReplayRequested(void);
+extern void YbAbortForReplay(void);
+extern void YbStartReplay(void);
+extern void YbApplyRetryCarryOver(void);
 
 /* Set by postgres.c for each simple-protocol message. */
 extern bool yb_is_multi_statement_query;

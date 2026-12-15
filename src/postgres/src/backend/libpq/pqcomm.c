@@ -1426,11 +1426,6 @@ internal_flush(void)
 static pg_noinline int
 internal_flush_buffer(const char *buf, size_t *start, size_t *end)
 {
-	if (PqSendYbNonRestartableData)
-	{
-		YBMarkDataSent();
-	}
-
 	static int	last_reported_send_errno = 0;
 
 	const char *bufptr = buf + *start;
@@ -1492,6 +1487,8 @@ internal_flush_buffer(const char *buf, size_t *start, size_t *end)
 		}
 
 		last_reported_send_errno = 0;	/* reset after any successful send */
+		if (PqSendYbNonRestartableData)
+			YBMarkDataSent();
 		bufptr += r;
 		*start += r;
 	}

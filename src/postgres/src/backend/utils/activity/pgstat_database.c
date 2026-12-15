@@ -292,7 +292,7 @@ pgstat_fetch_stat_dbentry(Oid dboid)
 }
 
 void
-AtEOXact_PgStat_Database(bool isCommit, bool parallel)
+AtEOXact_PgStat_Database(bool isCommit, bool parallel, bool yb_is_retry_abort)
 {
 	/* Don't count parallel worker transaction stats */
 	if (!parallel)
@@ -303,7 +303,7 @@ AtEOXact_PgStat_Database(bool isCommit, bool parallel)
 		 */
 		if (isCommit)
 			pgStatXactCommit++;
-		else
+		else if (!yb_is_retry_abort)
 			pgStatXactRollback++;
 	}
 }

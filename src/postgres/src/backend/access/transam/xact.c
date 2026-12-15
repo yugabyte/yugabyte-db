@@ -78,6 +78,7 @@
 /* YB includes */
 #include "pg_yb_utils.h"
 #include "tcop/tcopprot.h"
+#include "tcop/yb_retry.h"
 #include "yb/yql/pggate/ybc_dist_trace.h"
 #include "yb/yql/pggate/ybc_gflags.h"
 #include "yb/yql/pggate/ybc_pg_typedefs.h"
@@ -359,6 +360,7 @@ static SubXactCallbackItem *SubXact_callbacks = NULL;
 /* local function prototypes */
 static void AssignTransactionId(TransactionState s);
 static void AbortTransaction(void);
+static void YbAbortTransaction(bool yb_is_retry_abort);
 static void AtAbort_Memory(void);
 static void AtCleanup_Memory(void);
 static void AtAbort_ResourceOwner(void);
@@ -2516,6 +2518,7 @@ StartTransaction(void)
 	/* Check for superuser history to determine stickiness of connection */
 	if (YbIsClientYsqlConnMgr() && OidIsValid(s->prevUser))
 		yb_ysql_conn_mgr_superuser_existed = yb_ysql_conn_mgr_superuser_existed || superuser();
+	YbApplyRetryCarryOver();
 	ShowTransactionState("StartTransaction");
 }
 
@@ -2924,7 +2927,8 @@ CommitTransaction(void)
 	AtEOXact_ComboCid();
 	AtEOXact_HashTables(true);
 	AtEOXact_RI(true);
-	AtEOXact_PgStat(true, is_parallel_worker);
+	AtEOXact_PgStat(true, is_parallel_worker, false /* yb_is_retry_abort */ );
+	YbClearReplayInput();
 	AtEOXact_Snapshot(true, false);
 	AtEOXact_ApplyLauncher(true);
 	AtEOXact_LogicalRepWorkers(true);
@@ -3286,6 +3290,13 @@ PrepareTransaction(void)
 static void
 AbortTransaction(void)
 {
+	YbAbortTransaction(false);
+}
+
+/* yb_is_retry_abort: a query-layer retry aborts the transaction to run it again */
+static void
+YbAbortTransaction(bool yb_is_retry_abort)
+{
 	TransactionState s = CurrentTransactionState;
 	TransactionId latestXid;
 	bool		is_parallel_worker;
@@ -3487,7 +3498,9 @@ AbortTransaction(void)
 		AtEOXact_ComboCid();
 		AtEOXact_HashTables(false);
 		AtEOXact_RI(false);
-		AtEOXact_PgStat(false, is_parallel_worker);
+		AtEOXact_PgStat(false, is_parallel_worker, yb_is_retry_abort);
+		if (!yb_is_retry_abort)
+			YbClearReplayInput();
 		AtEOXact_ApplyLauncher(false);
 		AtEOXact_LogicalRepWorkers(false);
 		pgstat_report_xact_timestamp(0);
@@ -5786,6 +5799,12 @@ RollbackAndReleaseCurrentSubTransaction(void)
 void
 AbortOutOfAnyTransaction(void)
 {
+	YbAbortOutOfAnyTransaction(false);
+}
+
+void
+YbAbortOutOfAnyTransaction(bool yb_is_retry_abort)
+{
 	elog(DEBUG2, "YB: AbortOutOfAnyTransaction");
 	TransactionState s = CurrentTransactionState;
 
@@ -5815,7 +5834,7 @@ AbortOutOfAnyTransaction(void)
 					 */
 					if (s->state == TRANS_START)
 						s->state = TRANS_INPROGRESS;
-					AbortTransaction();
+					YbAbortTransaction(yb_is_retry_abort);
 					CleanupTransaction();
 				}
 				break;
@@ -5828,7 +5847,7 @@ AbortOutOfAnyTransaction(void)
 			case TBLOCK_ABORT_PENDING:
 			case TBLOCK_PREPARE:
 				/* In a transaction, so clean up */
-				AbortTransaction();
+				YbAbortTransaction(yb_is_retry_abort);
 				CleanupTransaction();
 				s->blockState = TBLOCK_DEFAULT;
 				break;
@@ -7484,4 +7503,15 @@ YbRegisterTxnRestartCallback(YbTxnRestartCallback callback, void *arg)
 	item->arg = arg;
 	item->next = yb_txn_restart_callbacks;
 	yb_txn_restart_callbacks = item;
+}
+
+/*
+ * YB: a query-layer retry aborts the transaction and starts a new one; the
+ * new one keeps the aborted one's start time.
+ */
+void
+YbSetCurrentTransactionStartTimestamp(TimestampTz xact_ts)
+{
+	xactStartTimestamp = xact_ts;
+	pgstat_report_xact_timestamp(xactStartTimestamp);
 }
