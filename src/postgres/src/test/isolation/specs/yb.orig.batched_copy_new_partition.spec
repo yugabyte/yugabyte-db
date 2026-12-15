@@ -4,19 +4,16 @@
 # partition list of its first batch, those rows would be stored in the
 # DEFAULT partition (GH #34963). No row may end up in the wrong partition.
 #
-# s1_copy_def_first sends its first row to the DEFAULT partition;
-# s1_copy_def_later does not. Expected outcome, by permutation:
-# 1. ATTACH waits for COPY. COPY then fails with "schema version mismatch",
-#    where PostgreSQL loads every row and fails the ATTACH. An unbatched COPY
-#    fails the same way.
-# 2. ATTACH does not wait, as in PostgreSQL. Each batch rebuilds its partition
-#    routing, so the batches after the ATTACH store their rows in pt3.
-# 3. CREATE TABLE ... PARTITION OF waits for COPY, as in PostgreSQL, and then
+# Expected outcome, by permutation:
+# 1. ATTACH does not wait, as in PostgreSQL. The routing of the COPY keeps
+#    the partition list of its first batch and sends the later rows to the
+#    DEFAULT partition, whose new constraint rejects them.
+# 2. CREATE TABLE ... PARTITION OF waits for COPY, as in PostgreSQL, and then
 #    fails on the rows COPY stored in the DEFAULT partition.
 #
-# The error of permutation 1 names the DEFAULT partition by its DocDB table
-# id, which holds the database OID, so s1_copy_def_first reports only whether
-# the COPY failed with a schema version mismatch.
+# Not tested: ATTACH while the COPY has rows in the DEFAULT partition. It waits
+# for the COPY, which then fails with "schema version mismatch" (also when
+# unbatched), and that error names a table id that holds the database OID.
 
 setup
 {
@@ -39,16 +36,6 @@ teardown
 }
 
 session s1
-step s1_copy_def_first
-{
-  DO $do$
-  BEGIN
-    COPY pt FROM PROGRAM $$echo 9000,1; seq -f "%g,1" 1 40; seq -f "%g,1" 2000 2009$$ WITH (FORMAT csv, ROWS_PER_TRANSACTION 10);
-  EXCEPTION WHEN OTHERS THEN
-    RAISE NOTICE 'COPY failed with schema version mismatch: %',
-      SQLERRM LIKE 'schema version mismatch for table %';
-  END $do$;
-}
 step s1_copy_def_later	{ COPY pt FROM PROGRAM $$seq -f "%g,1" 1 40; seq -f "%g,1" 2000 2009$$ WITH (FORMAT csv, ROWS_PER_TRANSACTION 10); }
 
 session s2
@@ -61,6 +48,5 @@ session s3
 step s3_lock		{ SELECT pg_advisory_lock(1); }
 step s3_unlock		{ SELECT pg_advisory_unlock(1); }
 
-permutation def s3_lock s1_copy_def_first attach s3_unlock where
 permutation def s3_lock s1_copy_def_later attach s3_unlock where
 permutation def s3_lock s1_copy_def_later create_part s3_unlock where

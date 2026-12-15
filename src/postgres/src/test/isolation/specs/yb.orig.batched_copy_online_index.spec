@@ -37,11 +37,16 @@ step s1_copy_part	{ COPY pt FROM PROGRAM $$seq -f "%g,1" 1 100; echo x,1; seq -f
 session s2
 step s2_index		{ CREATE INDEX t_b_idx ON t (b); }
 step s2_index_part	{ CREATE INDEX pt_b_idx ON pt (b); }
-step s2_check		{ SELECT yb_index_check('t_b_idx'::regclass), (SELECT count(*) FROM t); }
+step s2_check
+{
+  SELECT yb_index_check('t_b_idx'::regclass);
+  /*+ IndexOnlyScan(t t_b_idx) */ SELECT count(*) FROM t WHERE b = 1;
+}
 step s2_check_part
 {
-  SELECT yb_index_check('pt0_b_idx'::regclass), yb_index_check('pt1_b_idx'::regclass),
-         (SELECT count(*) FROM pt);
+  SELECT yb_index_check('pt0_b_idx'::regclass);
+  SELECT yb_index_check('pt1_b_idx'::regclass);
+  /*+ IndexOnlyScan(pt0 pt0_b_idx) IndexOnlyScan(pt1 pt1_b_idx) */ SELECT count(*) FROM pt WHERE b = 1;
 }
 
 session s3

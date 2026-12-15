@@ -839,12 +839,9 @@ set yb_enable_upsert_mode = true;
 copy upsert_guard_part8 from stdin with (format csv);
 WARNING:  upsert mode disabled for table "upsert_guard_part8_a" because it has secondary indexes, triggers, or foreign key constraints
 HINT:  Consider using INSERT ... ON CONFLICT for true upsert semantics instead.
--- The same in several batches: each batch decides again from what the COPY
--- asked for, so the partition with the index keeps falling back to a normal
--- insert, with a warning in each batch that reaches it.
+-- The same in several batches: the partition with the index falls back to a
+-- normal insert in every batch, with one warning for the whole COPY.
 copy upsert_guard_part8 from stdin with (format csv, rows_per_transaction 2);
-WARNING:  upsert mode disabled for table "upsert_guard_part8_a" because it has secondary indexes, triggers, or foreign key constraints
-HINT:  Consider using INSERT ... ON CONFLICT for true upsert semantics instead.
 WARNING:  upsert mode disabled for table "upsert_guard_part8_a" because it has secondary indexes, triggers, or foreign key constraints
 HINT:  Consider using INSERT ... ON CONFLICT for true upsert semantics instead.
 -- A conflicting row in the partition with the index is a duplicate key error.

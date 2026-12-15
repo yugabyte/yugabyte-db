@@ -660,9 +660,8 @@ copy upsert_guard_part8 from stdin with (format csv);
 4,40
 \.
 
--- The same in several batches: each batch decides again from what the COPY
--- asked for, so the partition with the index keeps falling back to a normal
--- insert, with a warning in each batch that reaches it.
+-- The same in several batches: the partition with the index falls back to a
+-- normal insert in every batch, with one warning for the whole COPY.
 copy upsert_guard_part8 from stdin with (format csv, rows_per_transaction 2);
 5,50
 103,1030
