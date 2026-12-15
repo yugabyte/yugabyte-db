@@ -24,6 +24,9 @@
 #include "storage/lmgr.h"
 #include "utils/lsyscache.h"
 
+/* YB includes */
+#include "pg_yb_utils.h"
+
 static const char *const ConflictTypeNames[] = {
 	[CT_INSERT_EXISTS] = "insert_exists",
 	[CT_UPDATE_ORIGIN_DIFFERS] = "update_origin_differs",
@@ -73,13 +76,22 @@ GetTupleTransactionInfo(TupleTableSlot *localslot, TransactionId *xmin,
 	Assert(!isnull);
 
 	/*
-	 * YB: TODO: a YB row has no xmin (it reads as 0), so with
-	 * track_commit_timestamp on, TransactionIdGetCommitTsData below raises
-	 * "cannot retrieve commit timestamp for transaction 0" and every
-	 * replicated UPDATE/DELETE on a YB relation fails.  Return false for YB
-	 * relations until origin and commit time can be read from the row's CDR
-	 * stamp; until then *_origin_differs is never reported for them.
+	 * YB: a DocDB row has no xmin.  Its slot holds a tuple formed by
+	 * heap_form_tuple, whose datum length header shares storage with t_xmin,
+	 * so the value read above is the tuple's length header, not a
+	 * transaction: looking it up would return the commit time and origin of
+	 * an unrelated local transaction.  Report none, as when
+	 * track_commit_timestamp is off; *_origin_differs is then never reported
+	 * for a YB relation.  Every apply target is one, as temporary relations
+	 * are refused.  TODO: read the origin and commit time from the row's
+	 * DocDB write instead.
 	 */
+	if (IsYugaByteEnabled())
+	{
+		*localorigin = InvalidReplOriginId;
+		*localts = 0;
+		return false;
+	}
 
 	/*
 	 * The commit timestamp data is not available if track_commit_timestamp is
