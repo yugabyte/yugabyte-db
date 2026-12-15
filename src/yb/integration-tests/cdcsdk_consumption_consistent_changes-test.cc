@@ -117,6 +117,66 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestVirtualWAL) {
   ASSERT_NOK(GetConsistentChangesFromCDC(stream_id, kVWALSessionId3));
 }
 
+// GetConsistentChanges carries the slot's restart time.  No record sent after a response commits
+// before that response's restart time, and with nothing to stream and everything acknowledged the
+// restart time moves past the last transaction.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestGetConsistentChangesIncludesRestartTime) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_update_restart_time_interval_secs) = 0;
+  ASSERT_OK(SetUpWithParams(
+      3 /* rf */, 1 /* num_masters */, false /* colocated */,
+      true /* cdc_populate_safepoint_record */));
+  auto table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName, 3));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+  ASSERT_OK(InitVirtualWAL(stream_id, {table.table_id()}, kVWALSessionId1));
+
+  auto resp = ASSERT_RESULT(GetConsistentChangesFromCDC(stream_id, kVWALSessionId1));
+  ASSERT_TRUE(resp.has_restart_time());
+  auto slot_entry = ASSERT_RESULT(ReadSlotEntryFromStateTable(stream_id));
+  ASSERT_EQ(resp.restart_time(), slot_entry->record_id_commit_time.ToUint64());
+  uint64_t restart_time = resp.restart_time();
+
+  ASSERT_OK(WriteRows(0, 10, &test_cluster_));
+  auto pending_resp = ASSERT_RESULT(GetAllPendingTxnsFromVirtualWAL(
+      stream_id, {table.table_id()}, 10 /* expected_dml_records */,
+      false /* init_virtual_wal */, kVWALSessionId1, false /* allow_sending_feedback */));
+  for (const auto& record : pending_resp.records) {
+    if (record.row_message().op() == RowMessage_Op_DDL) {
+      continue;
+    }
+    ASSERT_GE(record.row_message().commit_time(), restart_time) << record.ShortDebugString();
+  }
+  auto commit = pending_resp.records.back();
+  ASSERT_EQ(commit.row_message().op(), RowMessage_Op_COMMIT);
+  const uint64_t last_commit_time = commit.row_message().commit_time();
+  ASSERT_OK(UpdateAndPersistLSN(
+      stream_id, commit.row_message().pg_lsn(), commit.row_message().pg_lsn()));
+
+  // Nothing is written from here on.
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        resp = VERIFY_RESULT(GetConsistentChangesFromCDC(stream_id, kVWALSessionId1));
+        SCHECK(resp.has_restart_time(), IllegalState, "no restart_time");
+        for (const auto& record : resp.cdc_sdk_proto_records()) {
+          SCHECK_GE(record.row_message().commit_time(), restart_time, IllegalState,
+                    record.ShortDebugString());
+        }
+        SCHECK_GE(resp.restart_time(), restart_time, IllegalState, "restart_time went back");
+        restart_time = resp.restart_time();
+        return restart_time > last_commit_time;
+      },
+      MonoDelta::FromSeconds(30 * kTimeMultiplier),
+      "restart_time did not move past the last transaction"));
+  slot_entry = ASSERT_RESULT(ReadSlotEntryFromStateTable(stream_id));
+  ASSERT_EQ(restart_time, slot_entry->record_id_commit_time.ToUint64());
+
+  // The next transaction commits at or after it.
+  ASSERT_OK(WriteRows(10, 11, &test_cluster_));
+  pending_resp = ASSERT_RESULT(GetAllPendingTxnsFromVirtualWAL(
+      stream_id, {table.table_id()}, 1 /* expected_dml_records */,
+      false /* init_virtual_wal */, kVWALSessionId1, false /* allow_sending_feedback */));
+  ASSERT_GE(pending_resp.records.back().row_message().commit_time(), restart_time);
+}
+
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestExplicitCheckpointForSingleShardTxn) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_max_stream_intent_records) = 10;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_vwal_getchanges_resp_max_size_bytes) = 1_KB;
@@ -7971,7 +8031,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestPauseColocatedSlotWithUnpubli
   });
   auto pause_status = WaitFor(
       [&] { return ExecuteYBAdminCommand("pause_replication_slot", {kSlotName, "1"}).ok(); },
-      MonoDelta::FromSeconds(30) * kTimeMultiplier, "Waiting for the slot to pause");
+      MonoDelta::FromSeconds(30 * kTimeMultiplier), "Waiting for the slot to pause");
   consumer.JoinAll();
   ASSERT_OK(pause_status);
 }

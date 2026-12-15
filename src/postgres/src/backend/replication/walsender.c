@@ -4911,9 +4911,27 @@ WalSndKeepalive(bool requestReply, XLogRecPtr writePtr)
 
 	if (IsYugaByteEnabled() &&
 		MyReplicationSlot != NULL &&
-		MyReplicationSlot->yb_lsn_type == CRS_HYBRID_TIME &&
-		yb_keepalive_ptr > 0)
-		yb_keepalive_ptr -= 1;
+		MyReplicationSlot->yb_lsn_type == CRS_HYBRID_TIME)
+	{
+		uint64		yb_restart_time;
+
+		if (yb_keepalive_ptr > 0)
+			yb_keepalive_ptr -= 1;
+
+		/*
+		 * sentPtr stays put while the publisher is idle, but the slot's
+		 * restart time does not.  No record sent later commits before it, and
+		 * on a HYBRID_TIME slot an LSN is a commit hybrid time, so the
+		 * restart time less 1 is a position as well (a record may still
+		 * commit exactly at it): report whichever is later.
+		 */
+		yb_restart_time = YBCGetVirtualWalRestartTime();
+		if (yb_restart_time > 0 && yb_restart_time - 1 > yb_keepalive_ptr)
+		{
+			yb_keepalive_ptr = yb_restart_time - 1;
+			YBCSetLastKeepalivePosition(yb_keepalive_ptr);
+		}
+	}
 
 	/* construct the message... */
 	resetStringInfo(&output_message);
