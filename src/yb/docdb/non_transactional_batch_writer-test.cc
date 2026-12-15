@@ -49,11 +49,11 @@ class CountingVectorIndex : public DocVectorIndex {
   ColumnId column_id() const override { return column_id_; }
   HybridTime hybrid_time() const override { return hybrid_time_; }
   uint64_t split_generation() const override { return 0; }
-  Status Insert(
+  Result<size_t> Insert(
       const DocVectorIndexInsertEntries& entries, const InsertOptions& options) override {
     inserted_entries_ += entries.size();
     ++insert_calls_;
-    return Status::OK();
+    return entries.size();
   }
   size_t inserted_entries() const { return inserted_entries_; }
   size_t insert_calls() const { return insert_calls_; }
@@ -69,6 +69,7 @@ class CountingVectorIndex : public DocVectorIndex {
   const DocVectorIndexContext& context() const override { LOG(FATAL) << "Unexpected call"; }
   const DocVectorIndexMetrics& metrics() const override { LOG(FATAL) << "Unexpected call"; }
   bool HasReverseMapping() const override { LOG(FATAL) << "Unexpected call"; }
+  Result<bool> IsEligibleVector(Slice) const override { LOG(FATAL) << "Unexpected call"; }
   Result<DocVectorIndexViewPtr> CreateImmutableView() override {
     LOG(FATAL) << "Unexpected call";
   }
@@ -80,6 +81,7 @@ class CountingVectorIndex : public DocVectorIndex {
     LOG(FATAL) << "Unexpected call";
   }
   Result<EncodedDistance> Distance(Slice, Slice) override { LOG(FATAL) << "Unexpected call"; }
+  Result<bool> VectorMatches(Slice, Slice) const override { LOG(FATAL) << "Unexpected call"; }
   void EnableAutoCompactions() override { LOG(FATAL) << "Unexpected call"; }
   Status Compact() override { LOG(FATAL) << "Unexpected call"; }
   Status WaitForCompaction() override { LOG(FATAL) << "Unexpected call"; }
@@ -93,10 +95,13 @@ class CountingVectorIndex : public DocVectorIndex {
   storage::FrontierInfo GetFrontiers(storage::FrontierKinds) override {
     LOG(FATAL) << "Unexpected call";
   }
-  storage::FlushAbility GetFlushAbility() override { LOG(FATAL) << "Unexpected call"; }
+  storage::FlushAbility GetFlushAbility(storage::IncludeMemTableWithoutEntries) override {
+    LOG(FATAL) << "Unexpected call";
+  }
   Status GetFlushStatus() const override { LOG(FATAL) << "Unexpected call"; }
   Status CreateCheckpoint(const std::string&) override { LOG(FATAL) << "Unexpected call"; }
   const std::string& ToString() const override { LOG(FATAL) << "Unexpected call"; }
+  void StartDestroy() override { LOG(FATAL) << "Unexpected call"; }
   Status Destroy() override { LOG(FATAL) << "Unexpected call"; }
   Result<size_t> TotalEntries() const override { LOG(FATAL) << "Unexpected call"; }
   uint64_t OnDiskSize() const override { LOG(FATAL) << "Unexpected call"; }

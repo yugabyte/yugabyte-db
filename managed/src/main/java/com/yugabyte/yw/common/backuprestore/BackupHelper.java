@@ -80,6 +80,7 @@ import com.yugabyte.yw.models.configs.data.CustomerConfigStorageGCSData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageS3Data;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.CommonUtils;
+import com.yugabyte.yw.models.helpers.CrossCloudFederationDirections;
 import com.yugabyte.yw.models.helpers.CrossCloudFederationTarget;
 import com.yugabyte.yw.models.helpers.CustomerConfigConsts;
 import com.yugabyte.yw.models.helpers.NodeDetails;
@@ -106,6 +107,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.collections4.Predicate;
+import org.apache.commons.lang3.EnumUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pekko.Done;
 import org.apache.pekko.actor.CoordinatedShutdown;
@@ -557,7 +559,9 @@ public class BackupHelper {
   public void validateStorageConfigOnBackup(CustomerConfig config, Backup backup) {
     StorageUtil storageUtil = storageUtilFactory.getStorageUtil(config.getName());
     List<BackupTableParams> backupParams = backup.getBackupParamsCollection();
-    storageUtil.validateStorageConfigOnBackup(config.getDataObject(), backupParams);
+    CustomerConfigData configData = config.getDataObject();
+    federateGcpIamOnAws(configData, new ConfigIdentity());
+    storageUtil.validateStorageConfigOnBackup(configData, backupParams);
   }
 
   public void validateStorageConfig(CustomerConfig config) throws PlatformServiceException {
@@ -594,6 +598,11 @@ public class BackupHelper {
       if (GCPUtil.isCrossCloudFederationConfig(gcs) && !ybaRunsOn(CloudType.gcp)) {
         stampFederationTarget(gcs, resolveCrossCloudFederationTarget(universe, CloudType.gcp));
       }
+      // After the stamping: a GCP IAM config federated only in memory keeps no audience, so
+      // GCPUtil skips this check rather than call GCS with no identity. YBA federates with an
+      // entry only for its own work on the bucket (applyCrossCloudFederationFromBackup,
+      // applyYbaFederatedIdentity).
+      federateGcpIamOnAws(gcs, new ConfigIdentity());
     } else if (configData instanceof CustomerConfigStorageS3Data) {
       CustomerConfigStorageS3Data s3 = (CustomerConfigStorageS3Data) configData;
       if (AWSUtil.isCrossCloudFederationConfig(s3) && ybaRunsOn(CloudType.aws)) {
@@ -656,6 +665,7 @@ public class BackupHelper {
       @Nullable UUID customerUUID,
       @Nullable Universe universe,
       ConfigIdentity configIdentity) {
+    federateGcpIamOnAws(configData, configIdentity);
     CloudType bucketCloud = federatedBucketCloud(configData);
     if (bucketCloud == null) {
       return true;
@@ -676,14 +686,8 @@ public class BackupHelper {
       return true;
     }
     if (target == null) {
-      // One deletion works it out while the others sharing it wait, up to the time the check takes,
-      // then reuse it instead of repeating the check.
       synchronized (configIdentity) {
-        if (configIdentity.ownCredentials == null) {
-          // Asked only here, as it can take calls to the bucket's cloud.
-          configIdentity.ownCredentials = hasCredentialsOfItsOwn(configData);
-        }
-        if (configIdentity.ownCredentials) {
+        if (hasCredentialsOfItsOwn(configData, configIdentity)) {
           return true;
         }
         if (configData instanceof CustomerConfigStorageGCSData
@@ -854,6 +858,57 @@ public class BackupHelper {
   }
 
   /**
+   * {@link #hasCredentialsOfItsOwn(CustomerConfigData)}, asked once per {@code configIdentity}: one
+   * deletion works it out while the others sharing it wait, up to the time the check takes, then
+   * reuse it instead of repeating the check, which can take calls to the bucket's cloud.
+   */
+  private boolean hasCredentialsOfItsOwn(
+      CustomerConfigData configData, ConfigIdentity configIdentity) {
+    synchronized (configIdentity) {
+      if (configIdentity.ownCredentials == null) {
+        configIdentity.ownCredentials = hasCredentialsOfItsOwn(configData);
+      }
+      return configIdentity.ownCredentials;
+    }
+  }
+
+  /**
+   * Has YBA reach the bucket of a GCS config with GCP IAM, but without the federation flag, as it
+   * reaches that of a federated one, when it runs on AWS with no Google credentials of its own:
+   * turns the flag on, in memory only. Such a config is made on a YBA on GCP, which needs no flag
+   * there. Without this, its HA standby on AWS, once promoted, calls GCS with no identity
+   * ("Anonymous caller"). The backup, restore and deletion paths pass every copy they read the
+   * bucket with through here. An edit of the config does not: CustomerConfigStorageGCSValidator
+   * checks the bucket with YBA's own identity, so on such a YBA the edit is refused until Federated
+   * IAM is turned on for the config. The storage checks before a backup, a restore or a deletion
+   * (applyCrossCloudFederationAudience, validateStorageConfigOnBackup, and the restore's success
+   * marker and file checks) leave the audience blank, so GCPUtil makes no call to GCS for them, as
+   * for any unresolved federation config. The YBC success marker then counts as present, so a
+   * restore takes the YBC path. That is the only path such a config has: yb_backup.py reads GCS
+   * only with a service account key (GCS_CREDENTIALS_JSON), which the config does not have, so it
+   * can neither make nor restore a yb_backup.py backup. The deletion itself
+   * (applyCrossCloudFederationFromBackup) and YBA's own backups (applyYbaFederatedIdentity)
+   * federate with an entry. Only YBA reads the flag, never the DB nodes. A config that also has a
+   * service account key is left as it is, as the flag cannot be turned on for it either (see
+   * CustomerConfigStorageGCSValidator).
+   */
+  private void federateGcpIamOnAws(CustomerConfigData configData, ConfigIdentity configIdentity) {
+    if (!(configData instanceof CustomerConfigStorageGCSData)) {
+      return;
+    }
+    CustomerConfigStorageGCSData gcs = (CustomerConfigStorageGCSData) configData;
+    if (!gcs.useGcpIam
+        || gcs.useCrossCloudFederation
+        || StringUtils.isNotBlank(gcs.gcsCredentialsJson)
+        || !canPresentFederatedIdentity(CloudType.gcp)
+        || hasCredentialsOfItsOwn(configData, configIdentity)) {
+      return;
+    }
+    log.debug("YBA runs on AWS with no Google credentials: federating for a GCP IAM GCS config");
+    gcs.useCrossCloudFederation = true;
+  }
+
+  /**
    * Whether the config's IAM credential source has something on this host, which is not on AWS, to
    * get AWS credentials from, as {@link IAMTemporaryCredentialsProvider#hasCredentialsOffAws} finds
    * by resolving each source once through the SDK. A source that fails on an error the S3 client's
@@ -956,7 +1011,8 @@ public class BackupHelper {
    * before the snapshot existed, then to the customer's providers (see {@link
    * #applyYbaFederatedIdentity}). With YBA on the bucket's cloud the snapshot is ignored and
    * nothing is stamped, so YBA uses its native identity; for a keyless S3 config on confirmed AWS
-   * that means switching it to YBA's IAM role. No-op for a config that is not federated.
+   * that means switching it to YBA's IAM role. No-op for a config that is not federated, except a
+   * GCP IAM GCS config on AWS (see {@link #federateGcpIamOnAws}).
    */
   public void applyCrossCloudFederationFromBackup(
       CustomerConfigStorageData configData, Backup backup) {
@@ -971,6 +1027,7 @@ public class BackupHelper {
    */
   public void applyCrossCloudFederationFromBackup(
       CustomerConfigStorageData configData, Backup backup, ConfigIdentity configIdentity) {
+    federateGcpIamOnAws(configData, configIdentity);
     String snapshotAudience = backup.getBackupInfo().crossCloudFederationAudience;
     String snapshotRoleArn = backup.getBackupInfo().crossCloudFederationRoleArn;
     if (configData instanceof CustomerConfigStorageGCSData
@@ -1253,6 +1310,7 @@ public class BackupHelper {
     precheckStorageConfig(storageConfig, universe, true /* forRestore */, true /* probeNodes */);
     StorageUtil storageUtil = storageUtilFactory.getStorageUtil(storageConfig.getName());
     CustomerConfigData configData = storageConfig.getDataObject();
+    federateGcpIamOnAws(configData, new ConfigIdentity());
     Map<String, String> configLocationMap = storageUtil.getRegionLocationsMap(configData);
     for (YbcBackupResponse successMarker : successMarkers) {
       Map<String, YbcBackupResponse.ResponseCloudStoreSpec.BucketLocation>
@@ -1329,11 +1387,10 @@ public class BackupHelper {
       return;
     }
     if (primaryCluster.userIntent.isFederationConfigured()) {
-      // Enabled on the universe. EditUniverse, AddNodeToUniverse and ReplaceNodeInUniverse then
-      // configure it on the nodes of every cluster they touch by this flag alone, and do not set a
-      // read replica's own, so a read replica's flag does not tell whether its nodes have it. A
-      // read replica added after it was enabled has none (ReadOnlyClusterCreate does not configure
-      // it), but cannot be told apart, so it is left to the YBC check.
+      // Enabled on the universe. EditUniverse, AddNodeToUniverse, ReplaceNodeInUniverse and
+      // ReadOnlyClusterCreate then configure it on the nodes of every cluster they touch. A read
+      // replica added, or a node re-imaged, by an older YBA has none, which is left to the YBC
+      // check. Enabling it on the universe again configures them.
       return;
     }
     // Once the API accepts a universe, it configures every cluster, read replicas included, each
@@ -1354,10 +1411,11 @@ public class BackupHelper {
       }
       for (NodeDetails node : universe.getRunningTserversinCluster(cluster.uuid)) {
         CloudType nodeCloud = nodeCloud(universe, cluster, node, probeNodes);
-        // Only a VM on the other cloud can be federated; a node on the bucket's cloud reaches it
-        // natively, and one whose cloud is unknown is left to the YBC check.
-        if ((nodeCloud == CloudType.aws || nodeCloud == CloudType.gcp)
-            && nodeCloud != bucketCloud) {
+        // Only a node whose cloud can federate to the bucket's cloud needs it; a node on the
+        // bucket's cloud reaches it natively, and one whose cloud is unknown is left to the YBC
+        // check.
+        if (nodeCloud != null
+            && CrossCloudFederationDirections.isSupported(nodeCloud, bucketCloud)) {
           throw new PlatformServiceException(
               BAD_REQUEST,
               String.format(
@@ -1380,12 +1438,12 @@ public class BackupHelper {
 
   /**
    * The cloud a node runs on, or null when it cannot be told. An on-prem node's cloud is recorded
-   * when federation is configured on it; until then it is probed here. An AWS or GCP answer is
-   * recorded the same way, so later prechecks do not probe that node again. Any other answer is
-   * not: a metadata service that was only slow to answer looks the same as a physical machine. For
-   * the same reason a recorded {@code onprem} is not trusted and the node is probed again: {@code
-   * ManageCloudFederation} records whatever its probe answered. Without {@code probe}, a node that
-   * would need a probe is unknown.
+   * when federation is configured on it; until then it is probed here. An answer naming a cloud
+   * that can federate is recorded the same way, so later prechecks do not probe that node again.
+   * Any other answer is not: a metadata service that was only slow to answer looks the same as a
+   * physical machine. For the same reason a recorded {@code onprem} is not trusted and the node is
+   * probed again: {@code ManageCloudFederation} records whatever its probe answered. Without {@code
+   * probe}, a node that would need a probe is unknown.
    */
   @Nullable
   private CloudType nodeCloud(Universe universe, Cluster cluster, NodeDetails node, boolean probe) {
@@ -1394,8 +1452,9 @@ public class BackupHelper {
       return providerCloud;
     }
     String physicalCloud = node.cloudInfo == null ? null : node.cloudInfo.physicalCloud;
-    if (CloudType.aws.name().equals(physicalCloud) || CloudType.gcp.name().equals(physicalCloud)) {
-      return CloudType.valueOf(physicalCloud);
+    CloudType recorded = EnumUtils.getEnum(CloudType.class, physicalCloud);
+    if (recorded != null && CrossCloudFederationDirections.isSource(recorded)) {
+      return recorded;
     }
     if (!probe) {
       return null;
@@ -1405,7 +1464,7 @@ public class BackupHelper {
             universe,
             node,
             confGetter.getConfForScope(universe, UniverseConfKeys.nodeCloudDetectionTimeout));
-    if (detected == CloudType.aws || detected == CloudType.gcp) {
+    if (detected != null && CrossCloudFederationDirections.isSource(detected)) {
       String nodeName = node.nodeName;
       String probedIp = node.cloudInfo.private_ip;
       Universe.saveDetails(
@@ -1928,15 +1987,15 @@ public class BackupHelper {
       UUID universeUUID,
       String fileName,
       boolean checkExistsOnAll) {
+    CustomerConfigData configData = storageConfig.getDataObject();
+    // For a GCP IAM GCS config on AWS this reports the file present without a call to GCS, which
+    // for the YBC success marker is right for it (see federateGcpIamOnAws).
+    federateGcpIamOnAws(configData, new ConfigIdentity());
     try {
       return storageUtilFactory
           .getStorageUtil(storageConfig.getName())
           .checkFileExists(
-              storageConfig.getDataObject(),
-              storagelocationList,
-              fileName,
-              universeUUID,
-              checkExistsOnAll);
+              configData, storagelocationList, fileName, universeUUID, checkExistsOnAll);
     } catch (PlatformServiceException e) {
       // Already a clear error for the user, such as the storage refusing access.
       throw e;

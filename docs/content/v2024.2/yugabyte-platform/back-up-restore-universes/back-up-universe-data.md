@@ -82,9 +82,27 @@ A failed incremental backup, which you can delete, is reported similarly to any 
 
 ## Configure backup performance parameters
 
-You can manage the speed of backup and restore operations by configuring resource throttling.
+During a backup, YB Controller reads node data files from disk and uploads them to backup storage. During a restore, it downloads those files and writes them to disk. You can manage the speed and effect on performance by configuring resource throttling. Each node runs these operations on its own data. The same throttle settings apply to every TServer node in the universe, including read replica nodes, and they stay in effect for later backups and restores.
 
-To configure throttle parameters:
+The allowed values for the parallel and buffer settings depend on the vCPU count of the first TServer node in the primary cluster. YugabyteDB Anywhere takes the vCPU count from that node's instance type, or from the TServer CPU request on Kubernetes universes that use custom resources, and rounds it up to a whole number. The same range applies to every node in the universe, including read replicas.
+
+**Backups**
+
+| Setting | What it limits | Allowed values |
+| :------ | :------------- | :------------- |
+| Number of parallel uploads per node | How many uploads run at the same time on each node | 1 to vCPU count + 1<br>Default is 2 |
+| Number of buffers per upload per node | How many buffers each upload keeps in its pool while it reads data from disk and sends it to backup storage | 1 to vCPU count + 1<br>Default is half the rounded vCPU count, rounded down, + 1 |
+
+**Restores**
+
+| Setting | What it limits | Allowed values |
+| :------ | :------------- | :------------- |
+| Number of parallel downloads per node | How many downloads run at the same time on each node | 1 to vCPU count + 1<br>Default is 2 |
+| Number of buffers per download per node | How many buffers each download keeps in its pool while it receives data and writes it to disk | 1 to vCPU count + 1<br>Default is half the rounded vCPU count, rounded down, + 1 |
+
+Raise the parallel and buffer values when a backup or restore needs to finish sooner and the nodes have CPU, memory, disk, and network to spare. Lower them when backup and restore operations share the disks with a live workload. Incremental backups make this more relevant, because the operations run often.
+
+To configure throttle parameters, do the following:
 
 1. Navigate to the universe and select the **Backups** tab.
 
@@ -92,9 +110,11 @@ To configure throttle parameters:
 
     ![Throttle](/images/yp/backup-restore-throttle.png)
 
-1. For faster backups and restores, enter higher values. For lower impact on database performance, enter lower values.
+1. Set the backup and restore parameters.
 
 1. Click **Save**.
+
+YugabyteDB Anywhere applies the new values to the running nodes.
 
 ## Disable backups for a universe
 

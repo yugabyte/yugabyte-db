@@ -11,12 +11,18 @@
 // under the License.
 //
 
+#include "yb/client/client-test-util.h"
 #include "yb/client/snapshot_test_util.h"
 #include "yb/client/table.h"
+#include "yb/client/yb_table_name.h"
 
+#include "yb/common/schema.h"
+
+#include "yb/docdb/consensus_frontier.h"
 #include "yb/docdb/doc_vector_index.h"
 
 #include "yb/dockv/doc_key.h"
+#include "yb/dockv/doc_vector_id.h"
 
 #include "yb/gutil/strings/util.h"
 
@@ -28,6 +34,7 @@
 #include "yb/qlexpr/index.h"
 
 #include "yb/rocksdb/db.h"
+#include "yb/rocksdb/statistics.h"
 
 #include "yb/tablet/metadata.pb.h"
 #include "yb/tablet/tablet.h"
@@ -44,11 +51,13 @@
 #include "yb/util/metrics.h"
 #include "yb/util/path_util.h"
 #include "yb/util/string_util.h"
+#include "yb/util/strongly_typed_bool.h"
 #include "yb/util/subprocess.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_thread_holder.h"
 
 #include "yb/vector_index/vector_lsm.h"
+#include "yb/vector_index/vector_lsm_metadata.h"
 
 #include "yb/yql/pgwrapper/pg_test_utils.h"
 #include "yb/yql/pgwrapper/pg_vector_index_test_base.h"
@@ -61,10 +70,12 @@ DECLARE_bool(enable_table_owned_vector_reverse_mapping);
 DECLARE_bool(enable_tablet_split_of_tables_with_vector_index);
 DECLARE_bool(vector_index_enable_compactions);
 DECLARE_bool(vector_index_include_into_post_split_compaction);
+DECLARE_bool(vector_index_normalize_cosine_vectors);
 DECLARE_bool(vector_index_delete_list_with_subtransaction);
 DECLARE_bool(vector_index_skip_filter_check);
 DECLARE_bool(vector_index_store_payload);
 DECLARE_bool(ysql_yb_enable_ddl_savepoint_support);
+DECLARE_bool(TEST_pause_issuing_tserver_snapshot_requests);
 DECLARE_bool(TEST_skip_deleting_split_tablets);
 DECLARE_bool(TEST_vector_index_corrupt_inserted_payloads);
 DECLARE_bool(TEST_vector_index_corrupt_inserted_vectors);
@@ -104,6 +115,8 @@ extern std::optional<bool> TEST_vector_index_skip_reverse_mapping_backfill;
 
 namespace yb::pgwrapper {
 
+YB_STRONGLY_TYPED_BOOL(Compact);
+
 class PgVectorIndexUtilTest : public PgVectorIndexSingleServerDumpTestBase {
  protected:
   bool IsColocated() const override {
@@ -125,6 +138,8 @@ class PgVectorIndexUtilTest : public PgVectorIndexSingleServerDumpTestBase {
   static constexpr int64_t kUnappliedInsertRowId = 100;
 
   void TestFastPathVectorDeletion(const std::string& statement);
+
+  void TestIndexCheck();
   void TestUnappliedVectorUpdates();
   void TestCompactionDropsDeletedPayloadVectors(Split split);
   void TestReverseMappingPostSplitCompactionUnappliedInsert(
@@ -958,7 +973,7 @@ TEST_F(PgVectorIndexUtilTest, SstDumpStoredYbctid) {
 
 // Every kind of inconsistency the check reports, injected through the test flags which skip or
 // corrupt the vector index and reverse mapping writes.
-TEST_F(PgVectorIndexUtilTest, IndexCheck) {
+void PgVectorIndexUtilTest::TestIndexCheck() {
   constexpr size_t kNumRows = 5;
   auto conn = ASSERT_RESULT(MakeIndex());
   ASSERT_OK(InsertRows(conn, 1, kNumRows));
@@ -1020,6 +1035,61 @@ TEST_F(PgVectorIndexUtilTest, IndexCheck) {
   ASSERT_FALSE(peers.empty());
   output = ASSERT_RESULT(run_tool({peers.front()->tablet_id(), "unknown_index"}));
   ASSERT_STR_CONTAINS(output, "not checked: Not found");
+}
+
+TEST_F(PgVectorIndexUtilTest, IndexCheck) {
+  TestIndexCheck();
+}
+
+// A cosine index stores the vectors normalized, which still match the row vectors.
+TEST_F(PgVectorIndexUtilTest, IndexCheckCosine) {
+  distance_kind_ = vector_index::DistanceKind::kCosine;
+  TestIndexCheck();
+}
+
+// With vector_index_normalize_cosine_vectors turned off, compaction writes normalized vectors into
+// a chunk without vectors_normalized, as an older binary does after a rollback.
+TEST_F(PgVectorIndexUtilTest, IndexCheckCosineNormalizationOff) {
+  constexpr size_t kNumRows = 10;
+  distance_kind_ = vector_index::DistanceKind::kCosine;
+  auto conn = ASSERT_RESULT(MakeIndex());
+
+  // Flushes the vector indexes, compacts them when asked, and returns the number of their chunks
+  // with VectorLSMChunkPB::vectors_normalized.
+  auto flush_indexes = [this](Compact compact) -> Result<size_t> {
+    RETURN_NOT_OK(WaitForAllIntentsApplied(cluster_.get()));
+    size_t result = 0;
+    for (const auto& peer : ListTabletPeersWithVectorIndexes(
+             cluster_.get(), ListPeersFilter::kLeaders)) {
+      auto tablet = VERIFY_RESULT(peer->shared_tablet());
+      for (const auto& index : *tablet->vector_indexes().List()) {
+        RETURN_NOT_OK(index->Flush());
+        RETURN_NOT_OK(index->WaitForFlush());
+        if (compact) {
+          RETURN_NOT_OK(index->Compact());
+          RETURN_NOT_OK(index->WaitForCompaction());
+        }
+        auto load_result = VERIFY_RESULT(
+            vector_index::VectorLSMMetadataLoad(Env::Default(), index->path()));
+        for (const auto& chunk : load_result.chunks) {
+          result += chunk.vectors_normalized();
+        }
+      }
+    }
+    return result;
+  };
+
+  ASSERT_OK(InsertRows(conn, 1, kNumRows / 2));
+  ASSERT_GT(ASSERT_RESULT(flush_indexes(Compact::kFalse)), 0);
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_normalize_cosine_vectors) = false;
+  // The flag is read when the index is opened.
+  ASSERT_OK(RestartCluster());
+  conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(InsertRows(conn, kNumRows / 2 + 1, kNumRows));
+  ASSERT_EQ(ASSERT_RESULT(flush_indexes(Compact::kTrue)), 0);
+
+  ASSERT_EQ(ASSERT_RESULT(VectorIndexInconsistencies()), "");
 }
 
 // A table created with vector_index_store_payload writes no reverse mapping, so deleted and
@@ -1301,6 +1371,107 @@ TEST_F(PgVectorIndexUtilTest, StoredPayloadTracksVectorDeletions) {
   }
 }
 
+// The payload of a vector stores the hybrid time and write id its row became visible at: the
+// backfill time for a row written before the index, the time of the row in the regular DB
+// otherwise, also after the writes are replayed from the log.
+TEST_F(PgVectorIndexUtilTest, StoredPayloadWriteTime) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+
+  auto conn = ASSERT_RESULT(MakeTable());
+  ASSERT_OK(InsertRows(conn, 1, 2));
+  ASSERT_OK(CreateIndex(conn));
+  ASSERT_OK(WaitNoBackgroundInserts(WaitForIntents::kFalse, 30s * kTimeMultiplier));
+  ASSERT_OK(InsertRows(conn, 3, 3));
+  ASSERT_OK(InsertRows(conn, 4, 4));
+  ASSERT_OK(conn.Execute("UPDATE test SET embedding = '[100, 200, 300]' WHERE id = 3"));
+  // The rows of a transaction share the hybrid time and differ in the write id.
+  ASSERT_OK(InsertRows(conn, 5, 6));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+
+  DisableFlushOnShutdown(*cluster_, true);
+  ASSERT_OK(RestartCluster());
+
+  using RowTimes = std::map<std::string, std::vector<DocHybridTime>>;
+  RowTimes vector_times;
+  for (const auto& index : ListVectorIndexes(cluster_.get())) {
+    ASSERT_OK(index->Flush());
+    ASSERT_OK(index->WaitForFlush());
+    auto view = ASSERT_RESULT(index->CreateImmutableView());
+    auto min_write_time = HybridTime::kMax;
+    ASSERT_OK(view->ForEachVector(make_lw_function(
+        [&vector_times, &min_write_time](const docdb::DocVectorIndexEntry& entry) -> Status {
+      auto payload = VERIFY_RESULT(dockv::DecodeDocVectorIndexPayload(entry.payload));
+      vector_times[payload.ybctid.ToBuffer()].push_back(payload.write_time);
+      min_write_time.MakeAtMost(payload.write_time.hybrid_time());
+      return Status::OK();
+    })));
+
+    // Every chunk with vectors records the earliest of their write times in the manifest.
+    auto metadata = ASSERT_RESULT(
+        vector_index::VectorLSMMetadataLoad(Env::Default(), index->path()));
+    auto min_vector = HybridTime::kMax;
+    for (const auto& chunk : metadata.chunks) {
+      if (chunk.serial_no()) {
+        ASSERT_NE(chunk.min_vector_hybrid_time(), 0) << chunk.ShortDebugString();
+        min_vector.MakeAtMost(HybridTime(chunk.min_vector_hybrid_time()));
+      }
+    }
+    ASSERT_EQ(min_vector, min_write_time);
+  }
+
+  // Times of the packed rows and of the updates of the vector column.
+  RowTimes row_times;
+  for (const auto& peer : ASSERT_RESULT(ListTabletPeersForTableName(cluster_.get(), "test"))) {
+    auto tablet = ASSERT_RESULT(peer->shared_tablet());
+    auto embedding_id = ASSERT_RESULT(tablet->metadata()->schema()->ColumnIdByName("embedding"));
+    std::unique_ptr<rocksdb::Iterator> iter(
+        tablet->regular_db()->NewIterator(rocksdb::ReadOptions()));
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      if (iter->key().starts_with(dockv::KeyEntryTypeAsChar::kVectorIndexMetadata)) {
+        continue;
+      }
+      dockv::SubDocKey key;
+      ASSERT_OK(key.FullyDecodeFrom(iter->key()));
+      const auto& subkeys = key.subkeys();
+      if (subkeys.empty() || (subkeys.size() == 1 && subkeys[0].GetColumnId() == embedding_id)) {
+        row_times[key.doc_key().Encode().ToStringBuffer()].push_back(key.doc_hybrid_time());
+      }
+    }
+    ASSERT_OK(iter->status());
+  }
+
+  std::set<DocHybridTime> backfill_times;
+  std::vector<DocHybridTime> transaction_times;
+  ASSERT_EQ(vector_times.size(), 6);
+  for (auto& [ybctid, times] : vector_times) {
+    dockv::DocKey doc_key;
+    ASSERT_OK(doc_key.FullyDecodeFrom(ybctid));
+    auto id = doc_key.hashed_group().at(0).GetInt64();
+    SCOPED_TRACE(Format("id: $0", id));
+    auto& expected = row_times[ybctid];
+    std::ranges::sort(times);
+    std::ranges::sort(expected);
+    if (id <= 2) {
+      ASSERT_EQ(times.size(), 1);
+      ASSERT_EQ(expected.size(), 1);
+      ASSERT_LT(expected[0], times[0]);
+      backfill_times.insert(times[0]);
+    } else {
+      // The update of row 3 leaves its old vector in the index.
+      ASSERT_EQ(times.size(), id == 3 ? 2 : 1);
+      ASSERT_EQ(AsString(times), AsString(expected));
+      if (id >= 5) {
+        transaction_times.push_back(times[0]);
+      }
+    }
+  }
+  ASSERT_EQ(backfill_times.size(), 1) << AsString(backfill_times);
+  ASSERT_EQ(backfill_times.begin()->write_id(), kMinWriteId);
+  ASSERT_EQ(transaction_times.size(), 2);
+  ASSERT_EQ(transaction_times[0].hybrid_time(), transaction_times[1].hybrid_time());
+  ASSERT_NE(transaction_times[0].write_id(), transaction_times[1].write_id());
+}
+
 // A table without vector indexes takes the single-shard fast path for an autocommit single-row
 // write, which is applied without intents.
 void PgVectorIndexUtilTest::TestFastPathVectorDeletion(const std::string& statement) {
@@ -1328,8 +1499,12 @@ TEST_F(PgVectorIndexUtilTest, StoredPayloadFastPathDelete) {
 
 // A restore to a time uses a later snapshot, whose vector index keeps the vectors replaced after
 // that time, while the regular DB is rolled back. The tablet keeps checking rows after a restart.
+// The restore sets the hybrid time filter of the chunks to its time, so a compaction removes the
+// vectors written after it.
 TEST_F(PgVectorIndexUtilTest, StoredPayloadRestoreToTime) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+  // So the chunks keep the filter until the compaction below.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
 
   client::SnapshotTestUtil snapshot_util;
   snapshot_util.SetProxy(&client_->proxy_cache());
@@ -1355,6 +1530,275 @@ TEST_F(PgVectorIndexUtilTest, StoredPayloadRestoreToTime) {
   // The query waits for the tablet leader, which HasVectorDeletion requires.
   ASSERT_EQ(ASSERT_RESULT(NearestIds(conn, kNumRows)), "[1, 2, 3, 4, 5]");
   ASSERT_TRUE(ASSERT_RESULT(HasVectorDeletion()));
+
+  for (const auto& index : ListVectorIndexes(cluster_.get())) {
+    auto metadata = ASSERT_RESULT(
+        vector_index::VectorLSMMetadataLoad(Env::Default(), index->path()));
+    for (const auto& chunk : metadata.chunks) {
+      if (chunk.serial_no()) {
+        ASSERT_EQ(HybridTime(chunk.hybrid_time_filter()), restore_at) << chunk.ShortDebugString();
+      }
+    }
+    // The vectors of the rows and the vector of the update.
+    ASSERT_EQ(ASSERT_RESULT(index->TotalEntries()), kNumRows + 1);
+    ASSERT_OK(index->Compact());
+    ASSERT_OK(index->WaitForCompaction());
+    ASSERT_EQ(ASSERT_RESULT(index->TotalEntries()), kNumRows);
+  }
+  ASSERT_EQ(ASSERT_RESULT(NearestIds(conn, kNumRows)), "[1, 2, 3, 4, 5]");
+}
+
+// The tablets of a snapshot take their checkpoints after the master picks the snapshot hybrid
+// time, so the vector index storage of the snapshot can have vectors written above it. A restore
+// of the snapshot, without a restore time, relies on the hybrid time filter the snapshot set on
+// its chunks to drop them.
+TEST_F(PgVectorIndexUtilTest, StoredPayloadSnapshotRestore) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+  // So the chunks keep the filter until the compaction below.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+
+  client::SnapshotTestUtil snapshot_util;
+  snapshot_util.SetProxy(&client_->proxy_cache());
+  snapshot_util.SetCluster(cluster_.get());
+
+  constexpr size_t kNumRows = 5;
+  auto conn = ASSERT_RESULT(MakeIndex());
+  ASSERT_OK(InsertRows(conn, 1, kNumRows));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+
+  client::YBTableName db_name(YQL_DATABASE_PGSQL);
+  db_name.set_namespace_id(ASSERT_RESULT(client::GetNamespaceIdByNamespaceName(
+      client_.get(), DbName())));
+  db_name.set_namespace_name(DbName());
+  // The master picks the snapshot hybrid time, and the tablets take their checkpoints only after
+  // the update below.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_issuing_tserver_snapshot_requests) = true;
+  auto snapshot_id = ASSERT_RESULT(snapshot_util.StartSnapshot(db_name));
+  // Above the snapshot hybrid time, so the restore rolls it back, while its vector stays in the
+  // vector index storage of the snapshot.
+  ASSERT_OK(conn.Execute("UPDATE test SET embedding = '[0.5, 1, 1.5]' WHERE id = 1"));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_issuing_tserver_snapshot_requests) = false;
+  ASSERT_OK(snapshot_util.WaitSnapshotDone(snapshot_id));
+  ASSERT_OK(snapshot_util.RestoreSnapshot(snapshot_id));
+
+  ASSERT_OK(RestartCluster());
+  conn = ASSERT_RESULT(Connect());
+  ASSERT_TRUE(ASSERT_RESULT(conn.FetchRow<bool>(Format(
+      "SELECT embedding = '$0' FROM test WHERE id = 1", AsString(Vector(1))))));
+  ASSERT_EQ(ASSERT_RESULT(NearestIds(conn, kNumRows)), "[1, 2, 3, 4, 5]");
+
+  for (const auto& index : ListVectorIndexes(cluster_.get())) {
+    auto metadata = ASSERT_RESULT(
+        vector_index::VectorLSMMetadataLoad(Env::Default(), index->path()));
+    for (const auto& chunk : metadata.chunks) {
+      if (chunk.serial_no()) {
+        ASSERT_NE(chunk.hybrid_time_filter(), 0) << chunk.ShortDebugString();
+      }
+    }
+    // The vectors of the rows and the vector of the update.
+    ASSERT_EQ(ASSERT_RESULT(index->TotalEntries()), kNumRows + 1);
+    ASSERT_OK(index->Compact());
+    ASSERT_OK(index->WaitForCompaction());
+    ASSERT_EQ(ASSERT_RESULT(index->TotalEntries()), kNumRows);
+  }
+  ASSERT_EQ(ASSERT_RESULT(NearestIds(conn, kNumRows)), "[1, 2, 3, 4, 5]");
+}
+
+namespace {
+
+Status WaitForFilteredFilesCompacted(tablet::Tablet& tablet) {
+  return WaitFor([&tablet]() -> Result<bool> {
+    for (const auto& file : tablet.regular_db()->GetLiveFilesMetaData()) {
+      if (file.largest.user_frontier &&
+          down_cast<docdb::ConsensusFrontier&>(*file.largest.user_frontier).HasFilter()) {
+        return false;
+      }
+    }
+    return true;
+  }, 60s * kTimeMultiplier, "Compaction of the hybrid time filtered files");
+}
+
+} // namespace
+
+// A restore to a time keeps the SST files written after it behind a hybrid time filter, here a
+// file the rolled back rows share with restored rows. Until a compaction drops the rolled back
+// entries, an index candidate check steps over them past the candidate's key, so search time grows
+// with the square of the rolled back vectors. The restore triggers that compaction.
+TEST_F(PgVectorIndexUtilTest, RestoreToTimeCompactsFilteredFiles) {
+  client::SnapshotTestUtil snapshot_util;
+  snapshot_util.SetProxy(&client_->proxy_cache());
+  snapshot_util.SetCluster(cluster_.get());
+
+  constexpr size_t kNumRows = 100;
+  constexpr size_t kNumRolledBackRows = 5000;
+  auto conn = ASSERT_RESULT(MakeIndex());
+  // Each snapshot flushes, so the interval leaves the inserts below time to share a file.
+  auto schedule_id = ASSERT_RESULT(snapshot_util.CreateSchedule(
+      nullptr, YQL_DATABASE_PGSQL, DbName(),
+      client::WaitSnapshot::kTrue, 10s * kTimeMultiplier, 60s * kTimeMultiplier));
+  // After the schedule's first snapshot, which flushes, so that the restored rows share a file with
+  // the rolled back ones.
+  ASSERT_OK(InsertRows(conn, 1, kNumRows));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  auto restore_at = cluster_->mini_master(0)->Now();
+  // Closer to the query vector than any of the restored rows, so a search goes through all of them.
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO test SELECT i, ('[' || v || ', ' || v || ', ' || v || ']')::vector "
+      "FROM generate_series($0, $1) i, LATERAL (SELECT i * 0.0001 AS v) t",
+      kNumRows + 1, kNumRows + kNumRolledBackRows));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_OK(cluster_->FlushTablets());
+
+  auto peers = ASSERT_RESULT(
+      ListTabletPeersForTableName(cluster_.get(), "test", ListPeersFilter::kLeaders));
+  ASSERT_EQ(peers.size(), 1);
+  auto tablet = ASSERT_RESULT(peers.front()->shared_tablet());
+  auto shares_file = [&tablet, restore_at] {
+    for (const auto& file : tablet->regular_db()->GetLiveFilesMetaData()) {
+      if (file.smallest.user_frontier && file.largest.user_frontier &&
+          down_cast<docdb::ConsensusFrontier&>(*file.smallest.user_frontier).hybrid_time() <=
+              restore_at &&
+          down_cast<docdb::ConsensusFrontier&>(*file.largest.user_frontier).hybrid_time() >
+              restore_at) {
+        return true;
+      }
+    }
+    return false;
+  };
+  ASSERT_TRUE(shares_file());
+
+  ASSERT_OK(snapshot_util.WaitScheduleSnapshot(schedule_id, cluster_->mini_master(0)->Now()));
+  ASSERT_OK(snapshot_util.RestoreSnapshotSchedule(schedule_id, restore_at));
+  conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(WaitForFilteredFilesCompacted(*tablet));
+
+  // The rolled back rows are closer to the query vector, so they are not found.
+  ASSERT_EQ(ASSERT_RESULT(NearestIds(conn, 3)), "[1, 2, 3]");
+  ASSERT_NE(tablet->regulardb_statistics(), nullptr);
+  auto& statistics = *tablet->regulardb_statistics();
+  auto data_blocks = [&statistics] {
+    return statistics.getTickerCount(rocksdb::BLOCK_CACHE_DATA_HIT) +
+           statistics.getTickerCount(rocksdb::BLOCK_CACHE_DATA_MISS);
+  };
+  constexpr int kNumSearches = 3;
+  auto start_blocks = data_blocks();
+  auto start = MonoTime::Now();
+  for (int i = 0; i != kNumSearches; ++i) {
+    ASSERT_EQ(ASSERT_RESULT(NearestIds(conn, 3)), "[1, 2, 3]");
+  }
+  auto search_time = (MonoTime::Now() - start) / kNumSearches;
+  auto data_blocks_per_search = (data_blocks() - start_blocks) / kNumSearches;
+  LOG(INFO) << "Rolled back rows: " << kNumRolledBackRows
+            << ", data blocks per search: " << data_blocks_per_search
+            << ", time per search: " << search_time;
+  // The rolled back vectors stay in the index, so a search checks each of them, reading about a
+  // block per check. Stepping over the rolled back entries took over ten blocks per check.
+  ASSERT_LT(data_blocks_per_search, 2 * (kNumRows + kNumRolledBackRows));
+}
+
+// A clone as of a time keeps the source's SST files written after it behind a hybrid time filter
+// too. The clone applies a restore, which triggers the compaction.
+TEST_F(PgVectorIndexUtilTest, CloneAsOfTimeCompactsFilteredFiles) {
+  constexpr auto kCloneDb = "clone_db";
+  constexpr size_t kNumRows = 10;
+  constexpr size_t kNumNewerRows = 5000;
+  client::SnapshotTestUtil snapshot_util;
+  snapshot_util.SetProxy(&client_->proxy_cache());
+  snapshot_util.SetCluster(cluster_.get());
+
+  auto conn = ASSERT_RESULT(MakeIndex());
+  ASSERT_OK(InsertRows(conn, 1, kNumRows));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  // Retention must outlive the clone, which takes minutes under sanitizers.
+  ASSERT_RESULT(snapshot_util.CreateSchedule(
+      nullptr, YQL_DATABASE_PGSQL, DbName(), client::WaitSnapshot::kTrue, 10s * kTimeMultiplier,
+      1h));
+
+  const auto clone_time = ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint"));
+  // Closer to the query vector than any of the cloned rows, so a search goes through all of them.
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO test SELECT i, ('[' || v || ', ' || v || ', ' || v || ']')::vector "
+      "FROM generate_series($0, $1) i, LATERAL (SELECT i * 0.0001 AS v) t",
+      kNumRows + 1, kNumRows + kNumNewerRows));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_OK(cluster_->FlushTablets());
+
+  auto admin_conn = ASSERT_RESULT(PgMiniTestBase::Connect());
+  ASSERT_OK(admin_conn.ExecuteFormat(
+      "CREATE DATABASE $0 TEMPLATE $1 AS OF $2", kCloneDb, DbName(), clone_time));
+
+  const auto clone_table_id = ASSERT_RESULT(FindTableId(kCloneDb, "test"));
+  auto peers = ListTableActiveTabletLeadersPeers(cluster_.get(), clone_table_id);
+  ASSERT_EQ(peers.size(), 1);
+  ASSERT_OK(WaitForFilteredFilesCompacted(*ASSERT_RESULT(peers.front()->shared_tablet())));
+
+  auto clone_conn = ASSERT_RESULT(ConnectToDB(kCloneDb));
+  ASSERT_EQ(ASSERT_RESULT(NearestIds(clone_conn, 3)), "[1, 2, 3]");
+}
+
+// A search at a read time before most of the vectors were written, e.g. in a REPEATABLE READ
+// transaction, still finds them in the index and checks each of them. A candidate check must not
+// step over the entries written after the read time past the candidate's key, or search time
+// grows with the square of the newer vectors. Parameter: whether the index stores payloads.
+class PgVectorIndexSearchAtOldReadTimeTest
+    : public PgVectorIndexUtilTest, public testing::WithParamInterface<bool> {
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    , PgVectorIndexSearchAtOldReadTimeTest, testing::Bool(),
+    [](const testing::TestParamInfo<bool>& param_info) -> std::string {
+      return param_info.param ? "StoredPayload" : "ReverseMapping";
+    });
+
+TEST_P(PgVectorIndexSearchAtOldReadTimeTest, SearchAtOldReadTime) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = GetParam();
+  constexpr size_t kNumRows = 10;
+  constexpr size_t kNumNewerRows = 10000;
+  auto conn = ASSERT_RESULT(MakeIndex());
+  ASSERT_OK(InsertRows(conn, 1, kNumRows));
+  // A replaced vector makes the search check its candidates.
+  ASSERT_OK(conn.ExecuteFormat(
+      "UPDATE test SET embedding = '[100, 100, 100]' WHERE id = $0", kNumRows));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+
+  ASSERT_OK(conn.Execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ"));
+  ASSERT_EQ(ASSERT_RESULT(NearestIds(conn, 3)), "[1, 2, 3]");
+  auto writer = ASSERT_RESULT(Connect());
+  // Closer to the query vector than any of the older rows, so a search goes through all of them.
+  ASSERT_OK(writer.ExecuteFormat(
+      "INSERT INTO test SELECT i, ('[' || v || ', ' || v || ', ' || v || ']')::vector "
+      "FROM generate_series($0, $1) i, LATERAL (SELECT i * 0.0001 AS v) t",
+      kNumRows + 1, kNumRows + kNumNewerRows));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_OK(cluster_->FlushTablets());
+
+  auto peers = ASSERT_RESULT(
+      ListTabletPeersForTableName(cluster_.get(), "test", ListPeersFilter::kLeaders));
+  ASSERT_EQ(peers.size(), 1);
+  auto tablet = ASSERT_RESULT(peers.front()->shared_tablet());
+  ASSERT_NE(tablet->regulardb_statistics(), nullptr);
+  auto& statistics = *tablet->regulardb_statistics();
+  auto data_blocks = [&statistics] {
+    return statistics.getTickerCount(rocksdb::BLOCK_CACHE_DATA_HIT) +
+           statistics.getTickerCount(rocksdb::BLOCK_CACHE_DATA_MISS);
+  };
+  constexpr int kNumSearches = 3;
+  auto start_blocks = data_blocks();
+  auto start = MonoTime::Now();
+  for (int i = 0; i != kNumSearches; ++i) {
+    ASSERT_EQ(ASSERT_RESULT(NearestIds(conn, 3)), "[1, 2, 3]");
+  }
+  auto search_time = (MonoTime::Now() - start) / kNumSearches;
+  auto data_blocks_per_search = (data_blocks() - start_blocks) / kNumSearches;
+  ASSERT_OK(conn.Execute("COMMIT"));
+  LOG(INFO) << "Newer rows: " << kNumNewerRows
+            << ", data blocks per search: " << data_blocks_per_search
+            << ", time per search: " << search_time;
+  // A search checks each newer vector, reading about a block per check. Stepping over the newer
+  // entries took over two blocks per check.
+  ASSERT_LT(data_blocks_per_search, 3 * (kNumRows + kNumNewerRows) / 2);
 }
 
 // A committed transaction is visible through its intents until it is applied, while the index

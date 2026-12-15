@@ -44,6 +44,7 @@ public class CertificateHandler {
     // Authorization has already checked that the customer exists and is the caller's.
     Customer customer = Customer.get(cUUID);
     String label = spec.getLabel();
+    CertificateHelper.validateCertLabel(label);
     if (CertificateInfo.get(cUUID, label) != null) {
       throw labelConflict(label);
     }

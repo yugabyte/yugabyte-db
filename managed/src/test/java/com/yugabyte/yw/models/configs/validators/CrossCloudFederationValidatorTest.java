@@ -22,13 +22,14 @@ import org.junit.Test;
 
 /**
  * Federated-IAM target validation on the AWS and GCP providers. On-prem is covered by {@link
- * OnPremValidatorTest}; all three share one implementation, so the point here is that the same
- * payload is judged identically whichever provider carries it.
+ * OnPremValidatorTest}; all three share one implementation, so an entry's format is judged the same
+ * whichever provider carries it, while its target cloud must be one that provider can reach.
  */
 public class CrossCloudFederationValidatorTest extends FakeDBApplication {
 
   private static final String AUDIENCE =
-      "//iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/p/prov";
+      "//iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/p/"
+          + "providers/prov";
   private static final String ROLE_ARN = "arn:aws:iam::123456789012:role/yb-s3-fed-role";
 
   private Customer customer;
@@ -141,6 +142,18 @@ public class CrossCloudFederationValidatorTest extends FakeDBApplication {
     String message =
         validateAndGetMessage(provider, app.injector().instanceOf(AWSProviderValidator.class));
     assertTrue(message, message.contains("Duplicate"));
+  }
+
+  /** A target the provider's own cloud cannot federate to is refused at save, not on each node. */
+  @Test
+  public void testTargetUnreachableFromProviderCloudIsRejected() {
+    Provider provider = awsProvider();
+    AWSCloudInfo info = CloudInfoInterface.get(provider);
+    info.crossCloudFederationTargets =
+        Collections.singletonList(target(CloudType.azu, AUDIENCE, null));
+    String message =
+        validateAndGetMessage(provider, app.injector().instanceOf(AWSProviderValidator.class));
+    assertTrue(message, message.contains("azu on a provider for cloud aws"));
   }
 
   /**

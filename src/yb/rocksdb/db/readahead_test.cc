@@ -13,8 +13,12 @@
 
 #include "yb/rocksdb/db/db_test_util.h"
 
+#include "yb/encryption/header_manager.h"
+#include "yb/encryption/header_manager_impl.h"
+
 #include "yb/rocksdb/env.h"
 
+#include "yb/rocksutil/rocksdb_encrypted_file_factory.h"
 #include "yb/rocksutil/yb_rocksdb_logger.h"
 
 #include "yb/util/compare_util.h"
@@ -66,9 +70,9 @@ inline bool operator==(const ReadaheadStats& lhs, const ReadaheadStats& rhs) {
 
 class TestRandomAccessFile;
 
-class TestEnv : public EnvWrapper {
+class TestFileFactory : public RocksDBFileFactoryWrapper {
  public:
-  explicit TestEnv(Env* target) : EnvWrapper(target) {}
+  explicit TestFileFactory(RocksDBFileFactory* target) : RocksDBFileFactoryWrapper(target) {}
 
   Status NewRandomAccessFile(
       const std::string& f, std::unique_ptr<RandomAccessFile>* r,
@@ -80,11 +84,11 @@ class TestEnv : public EnvWrapper {
     std::lock_guard<std::mutex> l(mutex_);
     auto it = random_access_files_.find(filename);
     if (it == random_access_files_.end()) {
-      LOG(ERROR) << "Filenames in TestEnv:";
+      LOG(ERROR) << "Filenames in TestFileFactory:";
       for (auto file : random_access_files_) {
         LOG(ERROR) << file.first;
       }
-      LOG(FATAL) << "No '" << filename << "' found in TestEnv";
+      LOG(FATAL) << "No '" << filename << "' found in TestFileFactory";
     }
     return it->second;
   }
@@ -96,24 +100,25 @@ class TestEnv : public EnvWrapper {
 
 class TestRandomAccessFile : public yb::RandomAccessFileWrapper {
  public:
-  TestRandomAccessFile(std::unique_ptr<RandomAccessFile> target, TestEnv* env)
-      : RandomAccessFileWrapper(std::move(target)), env_(env) {}
+  TestRandomAccessFile(std::unique_ptr<RandomAccessFile> target, TestFileFactory* file_factory)
+      : RandomAccessFileWrapper(std::move(target)), file_factory_(file_factory) {}
 
   ~TestRandomAccessFile() {
-    env_->OnRandomAccessFileDestroy(this);
+    file_factory_->OnRandomAccessFileDestroy(this);
   }
 
   void ResetInfo() {
     read_count = 0;
     last_read_offset = 0;
     last_read_length = 0;
+    readahead_count = 0;
     last_readahead_offset = 0;
     last_readahead_length = 0;
   }
 
   Status Read(uint64_t offset, size_t n, Slice* result, uint8_t* scratch) const override {
     auto s = target()->Read(offset, n, result, scratch);
-    last_read_offset.store(offset);
+    last_read_offset.store(offset - header_size);
     last_read_length.store(result->size());
     read_count.fetch_add(1);
     LOG(INFO) << "Disk read at: " << offset << " n: " << n << " filename: " << target()->filename();
@@ -124,7 +129,8 @@ class TestRandomAccessFile : public yb::RandomAccessFileWrapper {
     LOG(INFO) << "Readahead call at: " << offset << " length: " << length
               << " filename: " << target()->filename();
     target()->Readahead(offset, length);
-    last_readahead_offset.store(offset);
+    readahead_count.fetch_add(1);
+    last_readahead_offset.store(offset - header_size);
     last_readahead_length.store(length);
   }
 
@@ -136,18 +142,20 @@ class TestRandomAccessFile : public yb::RandomAccessFileWrapper {
     return last_read_offset + last_read_length;
   }
 
-  TestEnv* env_;
+  TestFileFactory* file_factory_;
+  std::atomic<uint64_t> header_size{0};
   mutable std::atomic<uint64_t> read_count;
   mutable std::atomic<uint64_t> last_read_offset;
   mutable std::atomic<size_t> last_read_length;
+  mutable std::atomic<uint64_t> readahead_count;
   mutable std::atomic<size_t> last_readahead_offset;
   mutable std::atomic<size_t> last_readahead_length;
 };
 
-Status TestEnv::NewRandomAccessFile(
+Status TestFileFactory::NewRandomAccessFile(
     const std::string& f, std::unique_ptr<RandomAccessFile>* r,
     const EnvOptions& soptions) {
-  RETURN_NOT_OK(target()->NewRandomAccessFile(f, r, soptions));
+  RETURN_NOT_OK(RocksDBFileFactoryWrapper::NewRandomAccessFile(f, r, soptions));
   auto* file = new TestRandomAccessFile(std::move(*r), this);
   r->reset(file);
   std::lock_guard<std::mutex> l(mutex_);
@@ -155,17 +163,18 @@ Status TestEnv::NewRandomAccessFile(
   return Status::OK();
 }
 
-void TestEnv::OnRandomAccessFileDestroy(TestRandomAccessFile* file) {
+void TestFileFactory::OnRandomAccessFileDestroy(TestRandomAccessFile* file) {
   std::lock_guard<std::mutex> l(mutex_);
   random_access_files_.erase(file->filename());
 }
 
 constexpr auto kMaxSequentialDiskReadsFactorForTests = 3;
 
-class ReadaheadTest : public DBTestBase {
+class ReadaheadTest : public DBTestBase, public testing::WithParamInterface<bool> {
  public:
   ReadaheadTest() :
-      DBTestBase("/readahead_test"), rnd_(301) {
+      DBTestBase("/readahead_test", GetParam()), rnd_(301),
+      file_factory_(Env::DefaultFileFactory()) {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_rocksdb_record_readahead_stats_only_for_data_blocks) =
         true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_iterator_init_readahead_size) = kBlockSize * 4;
@@ -173,7 +182,13 @@ class ReadaheadTest : public DBTestBase {
 
     num_keys_ = static_cast<int>(FLAGS_rocksdb_iterator_max_readahead_size * 10 / kValueSize);
 
-    test_env_ = std::make_unique<TestEnv>(env_);
+    if (GetParam()) {
+      test_env_ = yb::NewRocksDBEncryptedEnv(
+          yb::encryption::DefaultHeaderManager(universe_key_manager_.get()), &file_factory_);
+    } else {
+      test_env_ = Env::NewRocksDBDefaultEnv(
+          std::make_unique<RocksDBFileFactoryWrapper>(&file_factory_));
+    }
 
     BlockBasedTableOptions table_options;
     table_options.block_size = kBlockSize;
@@ -225,6 +240,16 @@ class ReadaheadTest : public DBTestBase {
               << " avg_compressed_data_block_size: " << avg_compressed_data_block_size_
               << " avg_rows_per_block: " << avg_rows_per_block_;
     return Status::OK();
+  }
+
+  Result<TestRandomAccessFile*> GetDataFile() {
+    const auto path = sst_metadata_->DataFilePath();
+    auto* file = file_factory_.GetRandomAccessFile(path);
+    uint64_t logical_size;
+    RETURN_NOT_OK(test_env_->GetFileSize(path, &logical_size));
+    file->header_size = VERIFY_RESULT(file->Size()) - logical_size;
+    SCHECK_EQ(file->header_size > 0, GetParam(), IllegalState, "Unexpected encryption header");
+    return file;
   }
 
   void PurgeBlockCache() {
@@ -283,7 +308,8 @@ class ReadaheadTest : public DBTestBase {
   int num_keys_;
 
   Random rnd_;
-  std::unique_ptr<TestEnv> test_env_;
+  TestFileFactory file_factory_;
+  std::unique_ptr<Env> test_env_;
   std::shared_ptr<BlockBasedTableFactory> table_factory_;
 
   std::optional<LiveFileMetaData> sst_metadata_;
@@ -311,13 +337,15 @@ void AddWholeFileReadaheads(size_t file_size, size_t* readahead_calls, size_t* r
 
 } // namespace
 
-TEST_F(ReadaheadTest, SequentialScan) {
+INSTANTIATE_TEST_CASE_P(EncryptionEnabled, ReadaheadTest, ::testing::Bool());
+
+TEST_P(ReadaheadTest, SequentialScan) {
   Options options = CurrentOptions();
   Reopen(options);
 
   ASSERT_OK(WriteData());
 
-  TestRandomAccessFile* data_file = test_env_->GetRandomAccessFile(sst_metadata_->DataFilePath());
+  TestRandomAccessFile* data_file = ASSERT_RESULT(GetDataFile());
 
   for (auto seq_disk_reads_factor = 0;
        seq_disk_reads_factor < kMaxSequentialDiskReadsFactorForTests; ++seq_disk_reads_factor) {
@@ -401,6 +429,8 @@ TEST_F(ReadaheadTest, SequentialScan) {
         const auto num_readaheads = stats->getTickerCount(Tickers::READAHEAD_CALLS);
         const auto readahead_bytes_read = stats->getTickerCount(Tickers::READAHEAD_BYTES_READ);
 
+        ASSERT_EQ(data_file->readahead_count.load(), num_readaheads);
+
         if (seq_disk_reads_factor <= 1) {
           // If seq_disk_reads_factor > 1, we can have less readahead calls because of skipping
           // more data than was read ahead.
@@ -421,7 +451,7 @@ TEST_F(ReadaheadTest, SequentialScan) {
   }
 }
 
-TEST_F(ReadaheadTest, MixedReadsWith1SeqDiskReadsForReadahead) {
+TEST_P(ReadaheadTest, MixedReadsWith1SeqDiskReadsForReadahead) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_iterator_sequential_disk_reads_for_auto_readahead) = 1;
 
   Options options = CurrentOptions();
@@ -441,7 +471,7 @@ TEST_F(ReadaheadTest, MixedReadsWith1SeqDiskReadsForReadahead) {
     auto* stats = options.statistics.get();
     stats->resetTickersForTest();
 
-    TestRandomAccessFile* data_file = test_env_->GetRandomAccessFile(sst_metadata_->DataFilePath());
+    TestRandomAccessFile* data_file = ASSERT_RESULT(GetDataFile());
 
     auto iter = std::unique_ptr<Iterator>(db_->NewIterator(ReadOptions()));
 
@@ -509,7 +539,7 @@ TEST_F(ReadaheadTest, MixedReadsWith1SeqDiskReadsForReadahead) {
   }
 }
 
-TEST_F(ReadaheadTest, MixedReads) {
+TEST_P(ReadaheadTest, MixedReads) {
   constexpr auto kNumRandomSeeks = 200;
 
   Options options = CurrentOptions();
@@ -517,7 +547,7 @@ TEST_F(ReadaheadTest, MixedReads) {
 
   ASSERT_OK(WriteData());
 
-  TestRandomAccessFile* data_file = test_env_->GetRandomAccessFile(sst_metadata_->DataFilePath());
+  TestRandomAccessFile* data_file = ASSERT_RESULT(GetDataFile());
 
   for (auto seq_disk_reads_factor = 0;
        seq_disk_reads_factor < kMaxSequentialDiskReadsFactorForTests; ++seq_disk_reads_factor) {

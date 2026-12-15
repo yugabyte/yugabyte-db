@@ -56,6 +56,8 @@ public class CheckOCIImageEligibilityTest extends FakeDBApplication {
     when(baseTaskDependencies.getConfGetter())
         .thenReturn(app.injector().instanceOf(RuntimeConfGetter.class));
     imageBundleUtil = mock(ImageBundleUtil.class);
+    when(imageBundleUtil.lookUpAndStoreImageMarketplaceBased(any(), any(), any()))
+        .thenCallRealMethod();
     task = spy(new CheckOCIImageEligibility(baseTaskDependencies, imageBundleUtil));
   }
 

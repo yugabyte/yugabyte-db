@@ -45,15 +45,20 @@ To update your universes to use systemd:
 
 ## Node provisioning
 
-As of v2024.2, [legacy on-premises node provisioning](../../prepare/server-nodes-software/software-on-prem-legacy/) is deprecated. For new nodes, use the `node-agent-provision.sh` script. For more information, refer to [Automatically provision on-premises nodes](../../prepare/server-nodes-software/software-on-prem/).
+On-premises nodes are prepared in one of two ways, depending on the access you grant YugabyteDB Anywhere:
 
-{{< warning title="Legacy provisioning deprecated" >}}
+- **Non-privileged.** You run `node-agent-provision.sh` on the VM. YugabyteDB Anywhere has no SSH credentials. Refer to [Automatic provisioning without privileged access](../../prepare/server-nodes-software/software-on-prem/).
+- **Privileged.** You give YugabyteDB Anywhere an SSH user with passwordless sudo, and it provisions the node when you add the instance. This was formerly called legacy automatic provisioning. Refer to [Automatic provisioning with privileged access](../../prepare/server-nodes-software/software-on-prem-auto/).
 
-Legacy automatic provisioning and fully manual provisioning still work on v2025.2 and later. You can upgrade YugabyteDB Anywhere without moving existing universes off those methods. Assisted manual provisioning has been removed.
+Universes already using either method keep working. You can upgrade YugabyteDB Anywhere without moving them.
 
-{{< /warning >}}
+Nodes you prepared by hand, with no SSH access for YugabyteDB Anywhere and without the script, also keep working. Prepare a new node on that universe the same way the existing nodes were prepared. Mixing hand-prepared and script-provisioned nodes in one universe is discouraged. See [Prepare nodes yourself](../../prepare/server-nodes-software/software-on-prem-manual/).
 
-To move a running on-premises universe to the node agent provisioning script, follow the [node patching](../../manage-deployments/upgrade-nodes/) procedure.
+To move a hand-prepared universe onto the provisioning script, re-run [node-agent-provision.sh](../../prepare/server-nodes-software/software-on-prem/#run-the-provisioning-script) on each node. Moving is optional. A privileged universe stays on privileged access.
+
+Assisted manual provisioning (`provision_instance.py`) is deprecated. The **Instances** page in v2025.1 still shows the command. It was removed from the YugabyteDB Anywhere UI in v2025.2.2.0. See [Assisted manual provisioning](../../configure-yugabyte-platform/on-premises-script/).
+
+For more information, refer to [On-premises provisioning](../../prepare/server-nodes-software/software-on-prem-legacy/).
 
 ### Transparent hugepages
 
@@ -68,7 +73,7 @@ What action you take will depend on the type of provider used to create a univer
 | Provider | Action |
 | :--- | :--- |
 | AWS, Google, Azure | Minimal user action needed.<br><br>For new universes, YBA automatically configures nodes with the correct THP settings.<br><br>For existing universes that lack THP or have THP mis-configured, YugabyteDB Anywhere will automatically configure THP as part any universe task that causes node re-provisioning. For example, upgrading Linux to apply security patches to nodes. |
-| On-premises | Some user action is needed.<br><br>New nodes that you provision using [automatic provisioning](../../prepare/server-nodes-software/software-on-prem/) are automatically configured with the correct THP settings.<br><br>For existing nodes that lack THP or have THP mis-configured, THP settings are automatically configured during node re-provisioning if you follow the procedure for boot disk replacement as described in [Patch and upgrade the system](../../manage-deployments/upgrade-nodes/). You can do this when performing a regular Linux security patch (monthly, quarterly). |
+| On-premises | Some user action is needed.<br><br>New nodes prepared with [privileged access](../../prepare/server-nodes-software/software-on-prem-auto/) or the [provisioning script](../../prepare/server-nodes-software/software-on-prem/) get the correct THP settings.<br><br>For existing nodes that lack THP or have THP mis-configured, THP settings are automatically configured during node re-provisioning if you follow the procedure for boot disk replacement as described in [Patch and upgrade the system](../../manage-deployments/upgrade-nodes/). You can do this when performing a regular Linux security patch (monthly, quarterly). |
 
 ## Node agent
 

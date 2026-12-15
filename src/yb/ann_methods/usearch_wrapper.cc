@@ -133,7 +133,7 @@ class UsearchIndex :
   UsearchIndex(
       const hnsw::BlockCachePtr& block_cache, const HNSWOptions& options,
       const MemTrackerPtr& mem_tracker, vector_index::StoreVectorPayload store_vector_payload)
-      : Base(store_vector_payload),
+      : Base(store_vector_payload, mem_tracker),
         block_cache_(block_cache),
         dimensions_(options.dimensions),
         distance_kind_(options.distance_kind),
@@ -220,9 +220,11 @@ class UsearchIndex :
   }
 
   Result<vector_index::VectorIndexIfPtr<Vector, DistanceResult>> DoSaveIndex(
-      const std::string& path) {
-    VLOG_WITH_FUNC(2) << path << ", size: " << index_.size();
-    return ImportYbHnsw<Vector, DistanceResult>(index_, path, block_cache_, this->payloads());
+      const std::string& path, std::span<const vector_index::VectorLSMDeletion> deletions) {
+    VLOG_WITH_FUNC(2)
+        << path << ", size: " << index_.size() << ", deletions: " << deletions.size();
+    return ImportYbHnsw<Vector, DistanceResult>(
+        index_, path, block_cache_, this->payloads(), deletions);
   }
 
   Status DoLoadIndex(const std::string& path, size_t) {

@@ -76,6 +76,7 @@ enum class TabletServerServiceRpcMethodIndexes;
 YB_STRONGLY_TYPED_BOOL(AllowSplitTablet);
 
 using TSLocalLockManagerPtr = std::shared_ptr<TSLocalLockManager>;
+using TabletServiceImplPtr = std::shared_ptr<TabletServiceImpl>;
 using TransactionManagerProvider = std::function<client::TransactionManager&()>;
 using TransactionPoolProvider = std::function<client::TransactionPool&()>;
 
