@@ -2930,7 +2930,7 @@ CommitTransaction(void)
 	AtEOXact_HashTables(true);
 	AtEOXact_RI(true);
 	AtEOXact_PgStat(true, is_parallel_worker, false /* yb_is_retry_abort */ );
-	YbClearReplayInput();
+	YbClearReplayInput(true /* is_commit */ );
 	AtEOXact_Snapshot(true, false);
 	AtEOXact_ApplyLauncher(true);
 	AtEOXact_LogicalRepWorkers(true);
@@ -3502,7 +3502,7 @@ YbAbortTransaction(bool yb_is_retry_abort)
 		AtEOXact_RI(false);
 		AtEOXact_PgStat(false, is_parallel_worker, yb_is_retry_abort);
 		if (!yb_is_retry_abort)
-			YbClearReplayInput();
+			YbClearReplayInput(false /* is_commit */ );
 		AtEOXact_ApplyLauncher(false);
 		AtEOXact_LogicalRepWorkers(false);
 		pgstat_report_xact_timestamp(0);

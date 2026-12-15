@@ -114,8 +114,11 @@ static bool yb_open_portal_at_stmt_start = false;
  *                  queue (YbStartReplay).
  *     -> REPLAYING
  *   REPLAYING      ReadCommand returns the queued messages, which run without
- *                  output and are copied again; the first one to start a
- *                  transaction applies carry_pending.
+ *                  output and are copied again; every transaction that starts
+ *                  gets the carried state. Besides the replayed one, that can
+ *                  be a catalog refresh's, which the main loop runs between
+ *                  messages outside a transaction; its commit leaves the
+ *                  phase alone.
  *     -> RECORDING  the failed statement starts again: its output reaches
  *                   the client, and it can fail and be retried again.
  *
@@ -138,11 +141,9 @@ typedef struct YbReplayState
 	YbReplayPhase phase;
 
 	/*
-	 * Carried from the aborted transaction into the next one, which the
-	 * first replayed message starts. now() must stay the time the client's
-	 * transaction began.
+	 * Carried from the aborted transaction into the replayed one. now() must
+	 * stay the time the client's transaction began.
 	 */
-	bool		carry_pending;
 	TimestampTz xact_start_timestamp;
 	bool		is_read_restart;
 	int			attempt;		/* the failed attempt's number */
@@ -1082,8 +1083,16 @@ YbReplayOutputDest(void)
 }
 
 void
-YbClearReplayInput(void)
+YbClearReplayInput(bool is_commit)
 {
+	/*
+	 * The replayed transaction can't commit before its failed statement runs
+	 * again, so a commit during a replay is a catalog refresh's, between two
+	 * replayed messages; see YbReplayPhase.
+	 */
+	if (is_commit && yb_replay.phase == YB_REPLAY_REPLAYING)
+		return;
+
 	if (yb_replay.input)
 		resetStringInfo(yb_replay.input);
 	/* An error during the replay must still end with ReadyForQuery. */
@@ -1141,7 +1150,6 @@ YbStartReplay(void)
 	Assert(yb_replay.phase == YB_REPLAY_REQUESTED);
 	yb_prepare_replay();
 	yb_replay.phase = YB_REPLAY_REPLAYING;
-	yb_replay.carry_pending = true;
 	if (!yb_replay.is_read_restart)
 		yb_maybe_sleep_on_txn_conflict(yb_replay.attempt);
 }
@@ -1155,17 +1163,15 @@ YbApplyRetryStartTimestamp(void)
 	 * deadlock detector aborts the youngest transaction by it, and the wait
 	 * queue orders waiters by it, so the new transaction keeps the old one's.
 	 */
-	if (yb_replay.carry_pending)
+	if (yb_replay.phase == YB_REPLAY_REPLAYING)
 		YbSetCurrentTransactionStartTimestamp(yb_replay.xact_start_timestamp);
 }
 
 void
 YbApplyRetryCarryOver(void)
 {
-	if (!yb_replay.carry_pending)
-		return;
-	yb_replay.carry_pending = false;
-	YBCPgApplyStashedTxnStateForRetry();
+	if (yb_replay.phase == YB_REPLAY_REPLAYING)
+		YBCPgApplyStashedTxnStateForRetry();
 }
 
 static void
