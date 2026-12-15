@@ -3,6 +3,11 @@
  */
 
 // Command yba-mcp is a local MCP server (stdio) that runs yba CLI commands for AI clients.
+//
+// FIPS mode is off by default, the same as the bundled CLI (see yba-cli/main.go).
+// GODEBUG=fips140=on turns it on here and, through the CLI env allowlist, in the CLI.
+//
+//go:debug fips140=off
 package main
 
 import (
