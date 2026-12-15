@@ -87,11 +87,11 @@ func (b *Binary) validate() error {
 	if b.ReportedVersion == "" || strings.ContainsAny(b.ReportedVersion, " \t\r\n") {
 		return fmt.Errorf("reported_version %q must be one non-empty word", b.ReportedVersion)
 	}
-	// Catches a version bump that did not update reported_version. Only a letters-only suffix
+	// Catches a version bump that did not update reported_version. Only a lowercase suffix
 	// such as -fips may differ, so 0.165.1-1 and 0.165.1 do not match 0.165.1-10-fips.
 	if !regexp.MustCompile(`^` + regexp.QuoteMeta(b.ReportedVersion) + `(-[a-z]+)?$`).
 		MatchString(b.Version) {
-		return fmt.Errorf("version %s is not reported_version %s plus an optional letters-only"+
+		return fmt.Errorf("version %s is not reported_version %s plus an optional lowercase"+
 			" suffix", b.Version, b.ReportedVersion)
 	}
 	for _, platform := range supportedPlatforms {
@@ -159,11 +159,11 @@ func (b *Binary) Package(goos, goarch string) (string, error) {
 // check only: the installed version is the staged releases/<version> dir, because --version
 // does not show the -fips suffix.
 func (b *Binary) CheckReportedVersion(output string) error {
-	firstLine, _, _ := strings.Cut(strings.TrimSpace(output), "\n")
+	output = strings.TrimSpace(output)
+	firstLine, _, _ := strings.Cut(output, "\n")
 	fields := strings.Fields(firstLine)
 	if len(fields) == 0 || fields[len(fields)-1] != b.ReportedVersion {
-		return fmt.Errorf(
-			"--version output %q does not report %s", strings.TrimSpace(output), b.ReportedVersion)
+		return fmt.Errorf("--version output %q does not report %s", output, b.ReportedVersion)
 	}
 	return nil
 }

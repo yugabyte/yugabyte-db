@@ -5,8 +5,7 @@ schema_version: 1
 binaries:
   otelcol:
     version: 0.165.1-1-fips
-    # What the binary prints for --version. Used only to confirm a swap, never as the
-    # installed version (it drops the -fips suffix).
+    # What the binary prints for --version (no -fips suffix).
     reported_version: 0.165.1-1
     packages:
       linux-amd64: otelcol-unified_0.165.1-1-fips_linux_amd64.tar.gz

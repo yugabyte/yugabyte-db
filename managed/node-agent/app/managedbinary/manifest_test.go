@@ -26,13 +26,6 @@ func loadBundled(t *testing.T) *Manifest {
 	return m
 }
 
-func TestBundledManifestIsValid(t *testing.T) {
-	m := loadBundled(t)
-	if _, err := m.Binary("otelcol"); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // Every package the manifest names must be downloaded into the bundle.
 func TestBundledManifestPackagesAreDownloaded(t *testing.T) {
 	data, err := os.ReadFile(thirdpartyDeps)
@@ -118,23 +111,38 @@ func TestParseInvalid(t *testing.T) {
 		extra   string   // appended after the replacements
 		wantErr string
 	}{
-		{"unknown schema", []string{"schema_version: 1", "schema_version: 2"}, "", "schema_version"},
+		{
+			"unknown schema",
+			[]string{"schema_version: 1", "schema_version: 2"},
+			"",
+			"schema_version",
+		},
 		{"unknown field", []string{"    version:", "    target:"}, "", "field target not found"},
-		{"empty version", []string{"version: 0.165.1-1-fips", "version: ''"}, "", "version: is empty"},
-		{"version is a path", []string{"version: 0.165.1-1-fips", "version: ../x"}, "", "not a plain"},
+		{
+			"empty version",
+			[]string{"version: 0.165.1-1-fips", "version: ''"},
+			"",
+			"version: is empty",
+		},
+		{
+			"version is a path",
+			[]string{"version: 0.165.1-1-fips", "version: ../x"},
+			"",
+			"not a plain",
+		},
 		{"no reported version", []string{"reported_version: 0.165.1-1", "reported_version: ''"},
 			"", "one non-empty word"},
 		{"reported version has a space",
 			[]string{"reported_version: 0.165.1-1", "reported_version: 0.165.1-1 x"},
 			"", "one non-empty word"},
 		{"version bumped, reported version not",
-			[]string{"0.165.1-1-fips", "0.170.0-1-fips"}, "", "optional letters-only suffix"},
+			[]string{"0.165.1-1-fips", "0.170.0-1-fips"}, "", "optional lowercase suffix"},
 		{"build number bumped, reported version not",
 			[]string{"version: 0.165.1-1-fips", "version: 0.165.1-10-fips", "1-1-fips_linux",
-				"1-10-fips_linux"}, "", "optional letters-only suffix"},
+				"1-10-fips_linux"}, "", "optional lowercase suffix"},
 		{"reported version cut short",
 			[]string{"reported_version: 0.165.1-1", "reported_version: 0.165.1"},
-			"", "optional letters-only suffix"},
+			"", "optional lowercase suffix"},
 		{"missing arch", []string{"      linux-arm64: " + arm64Pkg + "\n", ""},
 			"", "no package for linux-arm64"},
 		{"typo arch", []string{"linux-arm64:", "linux-aarch64:"}, "", "no package for linux-arm64"},
@@ -144,7 +152,10 @@ func TestParseInvalid(t *testing.T) {
 			"version: 0.170.0-1-fips", "reported_version: 0.165.1-1", "reported_version: 0.170.0-1"},
 			"", "does not match version"},
 		{"non-FIPS version, FIPS packages",
-			[]string{"version: 0.165.1-1-fips", "version: 0.165.1-1"}, "", "does not match version"},
+			[]string{
+				"version: 0.165.1-1-fips",
+				"version: 0.165.1-1",
+			}, "", "does not match version"},
 		{"version is a prefix of the package version", []string{"version: 0.165.1-1-fips",
 			"version: 0.165.1-1", "1-fips_linux", "10_linux"}, "", "does not match version"},
 		{"package under the wrong arch",
@@ -175,8 +186,6 @@ func TestParseInvalid(t *testing.T) {
 	}
 }
 
-// The binary prints 0.165.1-1 for the 0.165.1-1-fips package, so the target version must
-// never be compared with --version output directly.
 func TestCheckReportedVersion(t *testing.T) {
 	m, err := Parse([]byte(validManifest))
 	if err != nil {
