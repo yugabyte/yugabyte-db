@@ -217,6 +217,7 @@ YbRowBounds
 YbRunWithPrefetcherContext
 YbSample
 YbSampleData
+YbSaopHashState
 YbScanPlan
 YbScanPlanData
 YbSendDirectFn
