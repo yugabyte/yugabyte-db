@@ -23,7 +23,7 @@ import org.junit.Test;
 
 /**
  * Federated-IAM target validation on the AWS, GCP and OCI providers. On-prem is covered by {@link
- * OnPremValidatorTest}. All share one implementation, so an entry's format is judged the same
+ * OnPremValidatorTest}; all four share one implementation, so an entry's format is judged the same
  * whichever provider carries it, while its target cloud must be one that provider can reach.
  */
 public class CrossCloudFederationValidatorTest extends FakeDBApplication {

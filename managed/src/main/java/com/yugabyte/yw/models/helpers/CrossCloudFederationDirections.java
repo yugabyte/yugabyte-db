@@ -12,13 +12,15 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * The (node cloud -> storage cloud) pairs cross-cloud federated IAM can serve. Every check of which
- * clouds can federate reads this; node-agent mirrors it in validateFederationDirection.
+ * The (node cloud -> storage cloud) pairs cross-cloud federated IAM can serve on DB nodes. Every
+ * node-side check of which clouds can federate reads this; node-agent mirrors it in
+ * validateFederationDirection. YBA's own access to a bucket (its host cloud to the bucket's cloud,
+ * BackupHelper.canPresentFederatedIdentity) is a separate check that this list does not cover.
  *
  * <p>An entry here only opens the checks. A new node cloud also needs its CloudProvider value in
  * node-agent's yb.proto and NodeAgentRpcPayload.toProto, and detection in NodeCloudDetector for
  * on-prem nodes. A new storage cloud also needs its credential cases in NodeAgentRpcPayload and in
- * node-agent's configure_cloud_federation.go.
+ * node-agent's configure_cloud_federation.go, and BackupHelper's checks for YBA's own access.
  */
 public final class CrossCloudFederationDirections {
 
@@ -61,15 +63,12 @@ public final class CrossCloudFederationDirections {
   /**
    * The target clouds a provider of {@code providerCloud} may configure. An on-prem provider's
    * nodes may run on any cloud, so it may name any target. A cloud provider's nodes run on its own
-   * cloud, so it may name only what that cloud reaches, plus its own cloud when that is a target,
-   * whose entry only YBA reads.
+   * cloud, so it may name only what that cloud reaches, plus its own cloud, whose entry only YBA
+   * reads.
    */
   public static Set<CloudType> configurableTargets(CloudType providerCloud) {
     if (providerCloud == CloudType.onprem) {
       return ALL_TARGETS;
-    }
-    if (!ALL_TARGETS.contains(providerCloud)) {
-      return supportedTargets(providerCloud);
     }
     return Sets.union(supportedTargets(providerCloud), ImmutableSet.of(providerCloud))
         .immutableCopy();

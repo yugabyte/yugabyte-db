@@ -10929,7 +10929,7 @@
           "type" : "string"
         },
         "baselineDiskLimits" : {
-          "description" : "Baseline disk limits of the instance. An entry with no storage type applies to every storage type.",
+          "description" : "Baseline disk limits of the instance. An entry with no storage type applies to every storage type. Empty when the cloud publishes no limits for the instance type.",
           "items" : {
             "$ref" : "#/definitions/BaselineDiskLimit"
           },
