@@ -55,6 +55,15 @@ static XLogRecPtr last_txn_begin_lsn = InvalidXLogRecPtr;
 /* Commit LSN of the latest transaction filtered by the decoder. */
 static XLogRecPtr last_filtered_commit_lsn = InvalidXLogRecPtr;
 
+/* Latest keepalive position reported from the VWAL's safe time. */
+static uint64 last_keepalive_position_sent = 0;
+
+/* The VWAL's safe time, as adopted; see YBCGetVirtualWalSafeTime(). */
+static uint64 yb_vwal_safe_time = 0;
+
+/* The safe time of cached_records, adopted once all its rows have been read. */
+static uint64 yb_vwal_pending_safe_time = 0;
+
 /*
  * Aborted subtransaction sets (YbcPgAbortedSubtxnSet) of the DocDB
  * transactions being streamed, from the aborted_subtxns map of the
@@ -274,6 +283,9 @@ YBCInitVirtualWal(List *yb_publication_names)
 	last_getconsistentchanges_response_receipt_time = 0;
 	last_txn_begin_lsn = InvalidXLogRecPtr;
 	last_filtered_commit_lsn = InvalidXLogRecPtr;
+	last_keepalive_position_sent = 0;
+	yb_vwal_safe_time = 0;
+	yb_vwal_pending_safe_time = 0;
 
 	needs_publication_table_list_refresh = false;
 	explicit_alter_publication_detected = false;
@@ -751,10 +763,17 @@ YBCReadRecord(List *publication_names)
 
 		AckFilteredOrSkippedTransactions();
 
+		/* Every row of the previous response has been read by now. */
+		yb_vwal_safe_time = Max(yb_vwal_safe_time, yb_vwal_pending_safe_time);
+
 		Assert(CurrentMemoryContext == cached_records_context);
 		YBCGetCDCConsistentChanges(MyReplicationSlot->data.yb_stream_id,
 								   &cached_records);
 		AddAbortedSubtxnSets(cached_records);
+
+		yb_vwal_pending_safe_time = cached_records ? cached_records->safe_time : 0;
+		if (cached_records && cached_records->row_count == 0)
+			yb_vwal_safe_time = Max(yb_vwal_safe_time, yb_vwal_pending_safe_time);
 
 		cached_records_last_sent_row_idx = 0;
 		YbWalSndTotalTimeInYBDecodeMicros = 0;
@@ -804,6 +823,25 @@ YBCReadRecord(List *publication_names)
 	publication_refresh_record.xid = record->xid;
 
 	MemoryContextSwitchTo(caller_context);
+
+	/*
+	 * A keepalive position from the safe time told the client that every
+	 * transaction committing at or before it had been sent.
+	 */
+	if (last_keepalive_position_sent > 0 &&
+		record &&
+		record->commit_time_ht <= last_keepalive_position_sent)
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("record commit time is not greater than last keepalive position"),
+				 errdetail("Record commit_time_ht=%" PRIu64
+						   ", last_keepalive_position_sent=%" PRIu64
+						   ", action=%d, xid=%u, lsn=%" PRIu64,
+						   record->commit_time_ht,
+						   last_keepalive_position_sent,
+						   record->action,
+						   record->xid,
+						   record->lsn)));
 
 	/* record should be non-null, but be conservative and check. */
 	if (record)
@@ -1409,4 +1447,25 @@ ValidateReplicaIdentities(Oid *table_oids, int num_tables)
 							"plugin pgoutput", table_oids[i]),
 					 errhint("Consider using output plugin yboutput instead. ")));
 	}
+}
+
+/*
+ * The VWAL's safe time, as of the last response whose rows have all been read,
+ * or 0 if the VWAL sent none.  Every transaction committing below it has been
+ * read, and the VWAL drops any record arriving later that commits below it; a
+ * record may still commit exactly at it.  A response's safe time also covers
+ * the rows it carries, so it is adopted only once they have been read: when
+ * the next response is fetched, or at once for a response with no rows.
+ */
+uint64
+YBCGetVirtualWalSafeTime(void)
+{
+	return yb_vwal_safe_time;
+}
+
+void
+YBCSetLastKeepalivePosition(uint64 position)
+{
+	if (position > last_keepalive_position_sent)
+		last_keepalive_position_sent = position;
 }
