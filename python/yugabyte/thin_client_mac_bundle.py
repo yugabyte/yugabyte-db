@@ -7,8 +7,9 @@ so the shim can be shipped and loaded from wherever it is unpacked.
 Linux ships the shim as one full-LTO .so. On macOS each library's binds are two-level (scoped to
 the dylib that provides them), so a set of dylibs does not interpose on the host process's own
 copies of protobuf, OpenSSL and the like. The exceptions are symbols looked up through the flat
-namespace (libraries linked with -undefined dynamic_lookup); the check below requires each of
-those to be defined inside the bundle.
+namespace (libraries linked with -undefined dynamic_lookup), which dyld binds to the first loaded
+image that defines them. The check below requires each to be defined inside the bundle; a host
+would still win only if it loaded its own YugabyteDB libraries.
 """
 
 import argparse
@@ -18,7 +19,7 @@ import re
 import shutil
 import sys
 
-from typing import Dict, List, Set
+from typing import Dict, List, Set, Tuple
 
 from yugabyte.build_paths import BuildPaths
 from yugabyte.command_util import run_program
@@ -46,16 +47,21 @@ def load_commands(path: str) -> List[str]:
 
 @functools.lru_cache(maxsize=None)
 def rpaths(path: str) -> List[str]:
+    """LC_RPATH entries as recorded, e.g. for install_name_tool -delete_rpath."""
     lines = run('otool', '-l', path).splitlines()
-    loader_dir = os.path.dirname(os.path.realpath(path))
-    return [lines[i + 2].split()[1].replace('@loader_path', loader_dir)
+    return [lines[i + 2].split()[1]
             for i, line in enumerate(lines) if line.strip() == 'cmd LC_RPATH']
 
 
-def resolve(ref: str, referrer: str) -> str:
+def rpath_dirs(path: str) -> List[str]:
+    loader_dir = os.path.dirname(os.path.realpath(path))
+    return [rpath.replace('@loader_path', loader_dir) for rpath in rpaths(path)]
+
+
+def resolve(ref: str, referrer: str, search_dirs: List[str]) -> str:
     prefix, _, rest = ref.partition('/')
     if prefix == '@rpath':
-        dirs = rpaths(referrer)
+        dirs = search_dirs
     elif prefix == '@loader_path':
         dirs = [os.path.dirname(os.path.realpath(referrer))]
     else:
@@ -68,17 +74,29 @@ def resolve(ref: str, referrer: str) -> str:
 
 
 def collect(seed: str) -> Dict[str, str]:
-    """Bundled file name -> source path, for the seed and its transitive non-system dylibs."""
+    """
+    Bundled file name -> source path, for the seed and its transitive non-system dylibs.
+
+    An @rpath reference is looked up in the shim's own rpaths first, so the whole bundle uses the
+    libc++ the shim links (thirdparty libraries also carry rpaths into the LLVM toolchain's), then
+    as dyld would: the referrer's rpaths, then those of the libraries that loaded it.
+    """
+    seed = os.path.realpath(seed)
+    seed_dirs = rpath_dirs(seed)
     sources: Dict[str, str] = {}
-    pending = [(SHIM_LIB, os.path.realpath(seed))]
+    pending: List[Tuple[str, str, List[str]]] = [(SHIM_LIB, seed, [])]
     while pending:
-        name, src = pending.pop()
+        name, src, loader_dirs = pending.pop()
         if name in sources:
+            if sources[name] != src:
+                raise RuntimeError(f'{name} resolves to both {sources[name]} and {src}')
             continue
         sources[name] = src
+        dirs = rpath_dirs(src) + loader_dirs
         for ref in load_commands(src):
             if not ref.startswith(SYSTEM_PREFIXES):
-                pending.append((os.path.basename(ref), resolve(ref, src)))
+                dep = resolve(ref, src, seed_dirs + dirs)
+                pending.append((os.path.basename(ref), dep, dirs))
     return sources
 
 
