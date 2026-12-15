@@ -251,15 +251,41 @@ TEST_F(PgTransactionReplayTest, BeginReplyNotRepeated) {
   ASSERT_EQ(ASSERT_RESULT(Attempts(conn)), 2);
 }
 
-// A later statement is not replayed: its error reaches the client.
+// A later statement is not replayed: its error reaches the client, and the attempt is not
+// repeated.
 TEST_F(PgTransactionReplayTest, SecondStatementNotReplayed) {
   auto conn = ASSERT_RESULT(ConnectWithFailFirstCall());
   ASSERT_OK(conn.Execute("BEGIN"));
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT 1")), 1);
-  ASSERT_NOK_STR_CONTAINS(
-      conn.FetchRow<int32_t>("SELECT fail_first_call()"),
-      "a statement other than BEGIN ran earlier in the transaction");
+  ASSERT_NOK_STR_CONTAINS(conn.FetchRow<int32_t>("SELECT fail_first_call()"), "injected kAborted");
   ASSERT_OK(conn.Execute("ROLLBACK"));
+  ASSERT_EQ(ASSERT_RESULT(Attempts(conn)), 1);
+}
+
+// The extended protocol: the statement is bound and executed inside the transaction, so the
+// replay runs its Bind and Execute again, silently up to the Execute.
+TEST_F(PgTransactionReplayTest, PreparedStatementInTransaction) {
+  auto conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  ASSERT_OK(conn.Prepare("q", "SELECT fail_first_call()"));
+  ASSERT_OK(conn.Execute("BEGIN"));
+  auto result = ASSERT_RESULT(conn.FetchPrepared("q"));
+  ASSERT_EQ(ASSERT_RESULT(GetValue<int32_t>(result.get(), 0, 0)), 1);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT 2")), 2);
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_EQ(ASSERT_RESULT(Attempts(conn)), 2);
+}
+
+// A replayed message can fail where the original didn't: a named statement prepared inside the
+// transaction survives the abort, so its replayed Parse fails with "already exists". That error
+// is the failed statement's reply; the connection stays in step for the next statements.
+TEST_F(PgTransactionReplayTest, ErrorDuringReplay) {
+  auto conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Prepare("q", "SELECT fail_first_call()"));
+  ASSERT_NOK_STR_CONTAINS(conn.FetchPrepared("q"), "already exists");
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT 2")), 2);
+  ASSERT_EQ(ASSERT_RESULT(Attempts(conn)), 1);
 }
 
 } // namespace yb::pgwrapper

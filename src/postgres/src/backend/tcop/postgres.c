@@ -5977,7 +5977,7 @@ PostgresMain(const char *dbname, const char *username)
 		 * replay the transaction's messages instead of reporting the error.
 		 * See yb_retry.c.
 		 */
-		bool		yb_replay = YbIsReplayRequested();
+		bool		yb_replay = YbTakeReplayRequest();
 
 		/*
 		 * NOTE: if you are tempted to add more code in this if-block,

@@ -360,7 +360,6 @@ static SubXactCallbackItem *SubXact_callbacks = NULL;
 /* local function prototypes */
 static void AssignTransactionId(TransactionState s);
 static void AbortTransaction(void);
-static void YbAbortTransaction(bool yb_is_retry_abort);
 static void AtAbort_Memory(void);
 static void AtCleanup_Memory(void);
 static void AtAbort_ResourceOwner(void);
@@ -2929,7 +2928,7 @@ CommitTransaction(void)
 	AtEOXact_ComboCid();
 	AtEOXact_HashTables(true);
 	AtEOXact_RI(true);
-	AtEOXact_PgStat(true, is_parallel_worker, false /* yb_is_retry_abort */ );
+	AtEOXact_PgStat(true, is_parallel_worker);
 	YbClearReplayInput(true /* is_commit */ );
 	AtEOXact_Snapshot(true, false);
 	AtEOXact_ApplyLauncher(true);
@@ -3292,13 +3291,6 @@ PrepareTransaction(void)
 static void
 AbortTransaction(void)
 {
-	YbAbortTransaction(false);
-}
-
-/* yb_is_retry_abort: a query-layer retry aborts the transaction to run it again */
-static void
-YbAbortTransaction(bool yb_is_retry_abort)
-{
 	TransactionState s = CurrentTransactionState;
 	TransactionId latestXid;
 	bool		is_parallel_worker;
@@ -3500,9 +3492,8 @@ YbAbortTransaction(bool yb_is_retry_abort)
 		AtEOXact_ComboCid();
 		AtEOXact_HashTables(false);
 		AtEOXact_RI(false);
-		AtEOXact_PgStat(false, is_parallel_worker, yb_is_retry_abort);
-		if (!yb_is_retry_abort)
-			YbClearReplayInput(false /* is_commit */ );
+		AtEOXact_PgStat(false, is_parallel_worker);
+		YbClearReplayInput(false /* is_commit */ );
 		AtEOXact_ApplyLauncher(false);
 		AtEOXact_LogicalRepWorkers(false);
 		pgstat_report_xact_timestamp(0);
@@ -5801,12 +5792,6 @@ RollbackAndReleaseCurrentSubTransaction(void)
 void
 AbortOutOfAnyTransaction(void)
 {
-	YbAbortOutOfAnyTransaction(false);
-}
-
-void
-YbAbortOutOfAnyTransaction(bool yb_is_retry_abort)
-{
 	elog(DEBUG2, "YB: AbortOutOfAnyTransaction");
 	TransactionState s = CurrentTransactionState;
 
@@ -5836,7 +5821,7 @@ YbAbortOutOfAnyTransaction(bool yb_is_retry_abort)
 					 */
 					if (s->state == TRANS_START)
 						s->state = TRANS_INPROGRESS;
-					YbAbortTransaction(yb_is_retry_abort);
+					AbortTransaction();
 					CleanupTransaction();
 				}
 				break;
@@ -5849,7 +5834,7 @@ YbAbortOutOfAnyTransaction(bool yb_is_retry_abort)
 			case TBLOCK_ABORT_PENDING:
 			case TBLOCK_PREPARE:
 				/* In a transaction, so clean up */
-				YbAbortTransaction(yb_is_retry_abort);
+				AbortTransaction();
 				CleanupTransaction();
 				s->blockState = TBLOCK_DEFAULT;
 				break;
