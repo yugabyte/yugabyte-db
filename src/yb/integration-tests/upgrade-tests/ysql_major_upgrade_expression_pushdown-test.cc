@@ -272,8 +272,10 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
           } else if (upgrade_compat == "0"
                      && (expr.IsPushable(ts_id) || expr.IsMMPushable(ts_id))) {
             RETURN_NOT_OK(check_filters(conn, prefix, kStorageFilter, expr, ts_id));
-          } else if (upgrade_compat == "11" && mixed_mode_expression_pushdown_
-                     && expr.IsMMPushable(ts_id)) {
+          } else if (mixed_mode_expression_pushdown_ && expr.IsMMPushable(ts_id)
+                     && (upgrade_compat == "11"
+                         // The released PG15 builds push nothing down at 15 (#35884).
+                         || (upgrade_compat == "15" && ts_id == kMixedModeTserverPg15))) {
             RETURN_NOT_OK(check_filters(conn, prefix, kStorageFilter, expr, ts_id));
           } else {
             RETURN_NOT_OK(check_filters(conn, prefix, kLocalFilter, expr, ts_id));
@@ -556,11 +558,13 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
 
     for (const auto &expr : {
         Format("(($0 <-> '(1,1)'::point) < '1'::double precision)", kPointColumn),
-        Format("CASE WHEN ($0 = 1) THEN true ELSE false END", kInt4Column),
         Format("($0 = '1'::name)", kNameColumn)
     }) {
       exprs.push_back(Expression(expr, Behaviour::kPushable));
     }
+    // CaseExpr is the same in PG15 and PG19, so PG19 pushes it down at 15.
+    exprs.push_back(Expression(Format("CASE WHEN ($0 = 1) THEN true ELSE false END", kInt4Column),
+                               Behaviour::kPushable, Behaviour::kMMPushable));
 
     return PushdownCase{
         Format("EXPLAIN $0 SELECT * FROM $1 WHERE", kExplainArgs, kTableName), exprs};
@@ -637,12 +641,12 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
 
     std::vector<Expression> exprs = CreateExpressions();
 
-    for (const auto &expr : {
+    exprs.push_back(Expression(
         Format("(($0 <-> '(1,1)'::point) < '1'::double precision)", kPointColumn),
-        Format("CASE WHEN ($0 = 1) THEN true ELSE false END", kInt4Column),
-    }) {
-      exprs.push_back(Expression(expr, Behaviour::kPushable));
-    }
+        Behaviour::kPushable));
+    // CaseExpr is the same in PG15 and PG19, so PG19 pushes it down at 15.
+    exprs.push_back(Expression(Format("CASE WHEN ($0 = 1) THEN true ELSE false END", kInt4Column),
+                               Behaviour::kPushable, Behaviour::kMMPushable));
 
     return PushdownCase{prefix, exprs};
   }

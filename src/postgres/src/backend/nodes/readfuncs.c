@@ -579,6 +579,39 @@ _readScalarArrayOpExpr(void)
 	READ_DONE();
 }
 
+/*
+ * YB: custom read for Var.  At expression version 15 a PG15 yb-tserver wrote
+ * it, without varnullingrels (PG16) and varreturningtype (PG18); they keep
+ * their defaults, NULL and VAR_RETURNING_DEFAULT.
+ */
+static Var *
+_readVar(void)
+{
+	bool		yb_pg15_format = (GetYbExpressionVersion() == 15);
+
+	READ_LOCALS(Var);
+
+	READ_INT_FIELD(varno);
+	READ_INT_FIELD(varattno);
+	READ_OID_FIELD(vartype);
+	READ_INT_FIELD(vartypmod);
+	READ_OID_FIELD(varcollid);
+	if (!yb_pg15_format)
+	{
+		READ_BITMAPSET_FIELD(varnullingrels);
+	}
+	READ_UINT_FIELD(varlevelsup);
+	if (!yb_pg15_format)
+	{
+		READ_ENUM_FIELD(varreturningtype, VarReturningType);
+	}
+	READ_UINT_FIELD(varnosyn);
+	READ_INT_FIELD(varattnosyn);
+	READ_LOCATION_FIELD(location);
+
+	READ_DONE();
+}
+
 /* YB: custom read for YbUpdateAffectedEntities due to palloc/loop logic */
 static YbUpdateAffectedEntities *
 _readYbUpdateAffectedEntities(void)
