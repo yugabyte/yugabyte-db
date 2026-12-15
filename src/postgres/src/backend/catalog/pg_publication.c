@@ -2065,13 +2065,16 @@ yb_log_unsupported_publication_relations(void)
 		Oid			relid = relForm->oid;
 		Relation	rel;
 
+		if (!is_publishable_class(relid, relForm) ||
+			yb_is_internal_table_to_be_excluded_from_cdc(relid))
+			continue;
+
 		/* NULL if a concurrent DROP TABLE deleted this table. */
 		rel = try_table_open(relid, AccessShareLock);
 		if (rel == NULL)
 			continue;
 
-		if (is_publishable_class(RelationGetRelid(rel), relForm) &&
-			!YBRelationHasPrimaryKey(rel))
+		if (!YBRelationHasPrimaryKey(rel))
 		{
 			ereport(NOTICE,
 					(errmsg("tables without primary key will be skipped")));

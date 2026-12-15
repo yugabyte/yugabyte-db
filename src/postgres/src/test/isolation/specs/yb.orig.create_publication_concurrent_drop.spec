@@ -1,13 +1,16 @@
-# CREATE PUBLICATION ... FOR ALL TABLES racing a DROP TABLE (GH #40386).
+# Creating a FOR ALL TABLES publication, or listing its tables, while a DROP
+# TABLE is in progress (GH #40386).
 #
-# YSQL used to open every table while listing the tables of a FOR ALL TABLES
-# publication. That waited for the dropper's lock and then failed with "could
-# not open relation with OID" once the drop committed.
+# Both used to open every table, which waited for the dropper's lock and then
+# failed with "could not open relation with OID" once the drop committed.
 #
 # With yb_cdcsdk_stream_tables_without_primary_key on (the default), no table
 # is opened, so CREATE PUBLICATION does not wait. With it off, each table is
 # opened to check for a primary key: CREATE PUBLICATION waits for the drop,
 # then skips the dropped table.
+#
+# Listing the tables waits for the drop in both cases, as in upstream, because
+# pg_get_publication_tables() opens each table it returns.
 
 setup
 {
@@ -36,8 +39,13 @@ step s2_pub_tables
 	SELECT tablename FROM pg_publication_tables
 	WHERE pubname = 'p' ORDER BY tablename;
 }
+# Sessions are reused across permutations.
+teardown		{ RESET yb_cdcsdk_stream_tables_without_primary_key; }
 
 permutation s1_begin s1_drop s2_create_pub s1_commit s2_pub_tables
 permutation s1_begin s1_drop s2_create_pub s1_rollback s2_pub_tables
 permutation s2_pk_required s1_begin s1_drop s2_create_pub s1_commit s2_pub_tables
 permutation s2_pk_required s1_begin s1_drop s2_create_pub s1_rollback s2_pub_tables
+
+permutation s2_create_pub s1_begin s1_drop s2_pub_tables s1_commit
+permutation s2_pk_required s2_create_pub s1_begin s1_drop s2_pub_tables s1_commit

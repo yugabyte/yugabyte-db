@@ -69,3 +69,38 @@ t_drop
 t_keep   
 (2 rows)
 
+
+starting permutation: s2_create_pub s1_begin s1_drop s2_pub_tables s1_commit
+step s2_create_pub: CREATE PUBLICATION p FOR ALL TABLES;
+step s1_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step s1_drop: DROP TABLE t_drop;
+step s2_pub_tables: 
+	SELECT tablename FROM pg_publication_tables
+	WHERE pubname = 'p' ORDER BY tablename;
+ <waiting ...>
+step s1_commit: COMMIT;
+step s2_pub_tables: <... completed>
+tablename
+---------
+t_keep   
+t_no_pk  
+(2 rows)
+
+
+starting permutation: s2_pk_required s2_create_pub s1_begin s1_drop s2_pub_tables s1_commit
+step s2_pk_required: SET yb_cdcsdk_stream_tables_without_primary_key = false;
+s2: NOTICE:  tables without primary key will be skipped
+step s2_create_pub: CREATE PUBLICATION p FOR ALL TABLES;
+step s1_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step s1_drop: DROP TABLE t_drop;
+step s2_pub_tables: 
+	SELECT tablename FROM pg_publication_tables
+	WHERE pubname = 'p' ORDER BY tablename;
+ <waiting ...>
+step s1_commit: COMMIT;
+step s2_pub_tables: <... completed>
+tablename
+---------
+t_keep   
+(1 row)
+
