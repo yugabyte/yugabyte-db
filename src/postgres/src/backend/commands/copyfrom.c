@@ -2428,8 +2428,9 @@ YbCommitCopyBatch(void)
 }
 
 /*
- * YB: If the index list of the relation changed since its indexes were
- * opened, open them again and return true.  The upsert decision cached in
+ * YB: If the index list of the relation, or whether one of its indexes is
+ * ready for inserts, changed since its indexes were opened, open them again
+ * and return true.  The upsert decision cached in
  * resultRelInfo is reset, since a new index can make upsert unsafe.
  *
  * The new indexes are opened before the old ones are closed, so that the lock
@@ -2449,11 +2450,19 @@ YbReopenIndicesIfChanged(ResultRelInfo *resultRelInfo, EState *estate)
 	index_oids = RelationGetForm(rel)->relhasindex ?
 		RelationGetIndexList(rel) : NIL;
 	changed = list_length(index_oids) != resultRelInfo->ri_NumIndices;
+	/*
+	 * An online CREATE INDEX adds the index to the list while it is not yet
+	 * ready for inserts, and makes it ready in a later step: reopen then too,
+	 * since the insert path skips an index whose IndexInfo says it is not
+	 * ready.
+	 */
 	for (int i = 0; !changed && i < resultRelInfo->ri_NumIndices; i++)
 	{
-		Oid			oid = RelationGetRelid(resultRelInfo->ri_IndexRelationDescs[i]);
+		Relation	index = resultRelInfo->ri_IndexRelationDescs[i];
 
-		changed = !list_member_oid(index_oids, oid);
+		changed = (!list_member_oid(index_oids, RelationGetRelid(index)) ||
+				   resultRelInfo->ri_IndexRelationInfo[i]->ii_ReadyForInserts !=
+				   index->rd_index->indisready);
 	}
 	list_free(index_oids);
 
