@@ -258,7 +258,8 @@ class CdcUpgradeTest : public UpgradeTestBase {
     auto* ts = cluster_->tablet_server(0);
     auto conn_str = Format(
         "host=$0 port=$1 dbname=$2 user=postgres", ts->bind_host(), ts->ysql_port(), kDbName);
-    // Needed after a PG11 -> PG15 upgrade; 2024.2 doesn't have the GUC.
+    // Needed when the slot reads the publication as of a time before a YSQL major upgrade,
+    // whose finalize dropped the old catalog tables.
     if (ignore_read_time) {
       conn_str += " options='-c yb_ignore_read_time_in_walsender=true'";
     }
