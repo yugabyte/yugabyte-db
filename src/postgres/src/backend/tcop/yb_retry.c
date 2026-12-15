@@ -1462,11 +1462,19 @@ yb_exec_query_wrapper(MemoryContext exec_context,
 										  functor_context, attempt, &retry);
 	}
 
-	/*
-	 * See YbReplayState. A statement whose own transaction already ended
-	 * (an autocommit statement in a Query message, or COMMIT) has emptied
-	 * the copy for the next transaction, which must stay open.
-	 */
-	if (!is_begin && IsTransactionOrTransactionBlock())
+	if (!is_begin)
+		YbReplayStatementFinished();
+}
+
+/*
+ * A statement other than BEGIN finished; see YbReplayState. A statement
+ * whose own transaction already ended (an autocommit statement in a Query
+ * message, or COMMIT) has emptied the copy for the next transaction, which
+ * must stay open.
+ */
+void
+YbReplayStatementFinished(void)
+{
+	if (IsTransactionOrTransactionBlock())
 		yb_replay.phase = YB_REPLAY_CLOSED;
 }

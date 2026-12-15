@@ -389,6 +389,25 @@ TEST_F(PgTransactionReplayTest, FailedAttemptSettingNotLeaked) {
   ASSERT_OK(conn.Execute("COMMIT"));
 }
 
+// A session-level setting (not SET LOCAL) made by the failed attempt: the abort undoes it too,
+// so the retry doesn't see it.
+TEST_F(PgTransactionReplayTest, FailedAttemptSessionSettingNotLeaked) {
+  auto conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION set_then_fail_first_call() RETURNS text LANGUAGE plpgsql STABLE AS $$ "
+      "BEGIN "
+      "IF nextval('attempts') = 1 THEN "
+      "PERFORM set_config('replay.leak', 'failed attempt', false); "
+      "RAISE EXCEPTION 'injected kAborted' USING ERRCODE = 'YB001'; "
+      "END IF; "
+      "RETURN coalesce(current_setting('replay.leak', true), ''); END $$"));
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>("SELECT set_then_fail_first_call()")), "");
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(
+      "SELECT coalesce(current_setting('replay.leak', true), '')")), "");
+}
+
 // BEGIN and the statement in one pipeline: nothing reached the client before the failure. The
 // replay must still answer each message once, in order.
 TEST_F(PgTransactionReplayTest, PipelinedBeginAndStatement) {
@@ -411,6 +430,60 @@ TEST_F(PgTransactionReplayTest, PipelinedSavepointNotLost) {
   ASSERT_STR_CONTAINS(results[2], "injected kAborted");
   ASSERT_EQ(results[3], "aborted");
   ASSERT_EQ(results[4], "aborted");
+  ASSERT_EQ(ASSERT_RESULT(Attempts(setup_conn)), 1);
+}
+
+// A fast-path function call (libpq's PQfn) is a statement other than BEGIN, so a later failure
+// is refused, as after any other statement. A replay would run the call again and send its reply
+// to the client again. The sequence fp_calls counts how many times the call runs.
+TEST_F(PgTransactionReplayTest, FastPathCallBeforeStatement) {
+  auto setup_conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  ASSERT_OK(setup_conn.Execute("CREATE SEQUENCE fp_calls CACHE 1"));
+  ASSERT_OK(setup_conn.Execute(
+      "CREATE FUNCTION fp_call() RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN "
+      "RETURN nextval('fp_calls'); END $$"));
+  const auto fp_call_oid = ASSERT_RESULT(setup_conn.FetchRow<PGOid>(
+      "SELECT 'fp_call'::regproc::oid"));
+
+  const auto conn_str = Format(
+      "host=$0 port=$1 user=$2 dbname=yugabyte", pg_host_port().host(), pg_host_port().port(),
+      PGConnSettings::kDefaultUser);
+  PGConnPtr conn(PQconnectdb(conn_str.c_str()));
+  ASSERT_EQ(PQstatus(conn.get()), CONNECTION_OK) << PQerrorMessage(conn.get());
+  for (const auto* query : {"SET yb_max_query_layer_retries = 1",
+                            "SET default_transaction_isolation = 'repeatable read'", "BEGIN"}) {
+    PGResultPtr res(PQexec(conn.get(), query));
+    ASSERT_EQ(PQresultStatus(res.get()), PGRES_COMMAND_OK) << PQresultErrorMessage(res.get());
+  }
+
+  int fp_result = 0;
+  int fp_result_len = 0;
+  {
+    PGResultPtr res(PQfn(conn.get(), fp_call_oid, &fp_result, &fp_result_len,
+                         /* result_is_int */ 1, /* args */ nullptr, /* nargs */ 0));
+    ASSERT_EQ(PQresultStatus(res.get()), PGRES_COMMAND_OK) << PQresultErrorMessage(res.get());
+  }
+  ASSERT_EQ(fp_result, 1);
+
+  // Collect every result the SELECT produces, so an extra reply from the replay shows up.
+  ASSERT_EQ(PQsendQuery(conn.get(), "SELECT fail_first_call()"), 1) << PQerrorMessage(conn.get());
+  std::vector<std::string> results;
+  while (PGResultPtr res{PQgetResult(conn.get())}) {
+    const auto status = PQresultStatus(res.get());
+    results.push_back(
+        status == PGRES_TUPLES_OK ? std::string(PQgetvalue(res.get(), 0, 0))
+                                  : Format("$0: $1", PQresStatus(status),
+                                           PQresultErrorMessage(res.get())));
+  }
+  {
+    PGResultPtr res(PQexec(conn.get(), "ROLLBACK"));
+    ASSERT_EQ(PQresultStatus(res.get()), PGRES_COMMAND_OK) << PQresultErrorMessage(res.get());
+  }
+
+  ASSERT_EQ(results.size(), 1);
+  ASSERT_STR_CONTAINS(results[0], "injected kAborted");
+  ASSERT_STR_CONTAINS(results[0], "a statement other than BEGIN ran earlier");
+  ASSERT_EQ(ASSERT_RESULT(setup_conn.FetchRow<int64_t>("SELECT last_value FROM fp_calls")), 1);
   ASSERT_EQ(ASSERT_RESULT(Attempts(setup_conn)), 1);
 }
 

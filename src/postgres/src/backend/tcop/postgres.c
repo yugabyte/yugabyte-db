@@ -6897,6 +6897,12 @@ PostgresMain(const char *dbname, const char *username)
 				/* commit the function-invocation transaction */
 				finish_xact_command();
 
+				/*
+				 * YB: the call does not go through the retry wrapper, which
+				 * marks the end of every other statement.
+				 */
+				YbReplayStatementFinished();
+
 				valgrind_report_error_query("fastpath function call");
 
 				send_ready_for_query = true;
