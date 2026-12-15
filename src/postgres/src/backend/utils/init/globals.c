@@ -197,3 +197,4 @@ char        *YbSystemDbName = "yb_system";
 char        *PgYbNotificationsTableName = "pg_yb_notifications";
 char        *PgYbNotificationsPublicationName = "pg_yb_notifications_publication";
 char        *YbNotificationsSlotPrefix = "yb_notifications_";
+char        *PgYbReplicationOriginProgressTableName = "pg_yb_replication_origin_progress";
