@@ -438,13 +438,11 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
     waitForWorkerPid(SUB_NAME);
 
     /*
-     * The initial copy and the tablesync worker's state machine up to
-     * SYNCDONE are covered here.  The final SYNCDONE -> READY transition is
-     * performed by the apply worker based on the publisher's safe_time and
-     * is only reachable with the HT-based state machine (#41064), which
-     * extends this check to state 'r'.
+     * The apply worker moves the table from SYNCDONE to READY once its
+     * position passes the table's.  With the publisher idle, only the
+     * keepalives, which follow the virtual WAL's safe time, move it there.
      */
-    waitForTableState(SUB_NAME, "t", 's');
+    waitForTableState(SUB_NAME, "t", 'r');
 
     try (Statement stmt = subConn.createStatement();
          ResultSet rs = stmt.executeQuery("SELECT count(*) FROM t")) {

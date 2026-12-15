@@ -168,6 +168,13 @@ public class TestPgSubscriptionLifecycleMultiNode
         .connect();
   }
 
+  private static String scalar(Statement stmt, String sql) throws SQLException {
+    try (ResultSet rs = stmt.executeQuery(sql)) {
+      rs.next();
+      return rs.getString(1);
+    }
+  }
+
   private boolean workerAliveOnNode(int tserverIdx) throws Exception {
     try (Connection conn = nodeConn(tserverIdx, SUB_DB)) {
       return workerAlive(conn, SUB_NAME);
@@ -1368,5 +1375,49 @@ public class TestPgSubscriptionLifecycleMultiNode
       ownerStmt.execute(refresh);
     }
     assertEquals("t3 must be removed", null, relState("t3"));
+  }
+
+  /**
+   * A session that sets up an origin loads its persisted progress, replacing what this node's
+   * memory holds.  A drop clears the memory only on the node that runs it, and origin IDs are
+   * reused, so another node can still hold a dropped origin's progress under the new origin's ID.
+   * Without the load, a new subscription there would start from another publisher's position.
+   */
+  @Test
+  public void testOriginSetupReplacesStaleProgress() throws Exception {
+    try (Connection nodeA = nodeConn(0, SUB_DB);
+         Statement stmtA = nodeA.createStatement();
+         Connection nodeB = nodeConn(1, SUB_DB);
+         Statement stmtB = nodeB.createStatement()) {
+      String oldId = scalar(stmtA, "SELECT pg_replication_origin_create('o1')");
+      // The master creates the progress table in the background, and persisting fails until then.
+      TestUtils.waitFor(() -> {
+        try {
+          stmtA.execute("SELECT pg_replication_origin_advance('o1', '1000/0')");
+          return true;
+        } catch (SQLException e) {
+          LOG.info("could not persist o1's progress yet: {}", e.getMessage());
+          return false;
+        }
+      }, CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+      stmtB.execute("SELECT pg_replication_origin_drop('o1')");
+      assertEquals("the new origin reuses the dropped origin's ID", oldId,
+                   scalar(stmtB, "SELECT pg_replication_origin_create('o2')"));
+
+      // Node A may need a moment to see o2 in the catalog.
+      TestUtils.waitFor(() -> {
+        try {
+          stmtA.execute("SELECT pg_replication_origin_session_setup('o2')");
+          return true;
+        } catch (SQLException e) {
+          LOG.info("o2 not visible on node A yet: {}", e.getMessage());
+          return false;
+        }
+      }, CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+      assertEquals("o2's progress on node A", null,
+                   scalar(stmtA, "SELECT pg_replication_origin_session_progress(false)"));
+      stmtA.execute("SELECT pg_replication_origin_session_reset()");
+      stmtA.execute("SELECT pg_replication_origin_drop('o2')");
+    }
   }
 }
