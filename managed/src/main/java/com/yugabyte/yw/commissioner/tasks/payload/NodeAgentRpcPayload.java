@@ -188,7 +188,7 @@ public class NodeAgentRpcPayload {
    * named {@code otelcol-unified}; node-agent renames it to {@code otelcol-contrib} on extract to
    * keep the running process name stable.
    */
-  private String getOtelCollectorPackagePath(Architecture arch) {
+  public static String getOtelCollectorPackagePath(Architecture arch) {
     String architecture = "";
     if (arch.equals(Architecture.x86_64)) {
       architecture = "amd64";
