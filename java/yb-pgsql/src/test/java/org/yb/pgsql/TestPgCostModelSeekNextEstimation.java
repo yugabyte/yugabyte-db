@@ -1731,16 +1731,35 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
       stmt.execute("SET plan_cache_mode = force_generic_plan");
       stmt.execute("PREPARE by_k1(int) AS SELECT v1 FROM t_37603 WHERE k1 = $1");
       stmt.execute("PREPARE by_b_k1(int, int) AS SELECT v1 FROM t_37603 WHERE b = $1 AND k1 = $2");
-      assertEquals(getTopPlanRows(stmt, "EXECUTE by_k1(7)"),
-          getTopPlanRows(stmt, "EXECUTE by_b_k1(" + bucket + ", 7)"), 0);
+      double genericRows = getTopPlanRows(stmt, "EXECUTE by_k1(7)");
+      assertEquals(genericRows, getTopPlanRows(stmt, "EXECUTE by_b_k1(" + bucket + ", 7)"), 0);
+      // A constant bucket is not expected to match.  The k1 parameter can name a row of any
+      // bucket, so the bucket condition is counted.
+      stmt.execute("PREPARE by_const_b_k1(int) AS SELECT v1 FROM t_37603 "
+          + "WHERE b = " + bucket + " AND k1 = $1");
+      assertTrue(getTopPlanRows(stmt, "EXECUTE by_const_b_k1(7)") < genericRows / 2);
       stmt.execute("DEALLOCATE by_k1");
       stmt.execute("DEALLOCATE by_b_k1");
+      stmt.execute("DEALLOCATE by_const_b_k1");
       stmt.execute("RESET plan_cache_mode");
 
-      // The join on k1 implies a join on the bucket columns of the two tables.
-      String join = "SELECT * FROM t_37603 t1 JOIN t_37603 t2 ON t1.k1 = t2.k1 AND t1.k2 = t2.k2";
-      assertEquals(getTopPlanRows(stmt, join),
-          getTopPlanRows(stmt, join + " AND t1.b = t2.b"), 0);
+      // The join on k1 implies a join on the bucket columns of the two tables.  The second
+      // table is a copy, because PG removes a join of a table to itself on its key.
+      stmt.execute("CREATE TABLE t_37603_copy (k1 INT, k2 INT, v1 INT, "
+          + "b INT GENERATED ALWAYS AS (yb_hash_code(k1) % 16) STORED, "
+          + "PRIMARY KEY (k1 ASC, k2 ASC)) WITH (colocation = false)");
+      stmt.execute("INSERT INTO t_37603_copy (k1, k2, v1) SELECT k1, k2, v1 FROM t_37603");
+      stmt.execute("ANALYZE t_37603_copy");
+      String join = "SELECT * FROM t_37603 t1 JOIN %s t2 ON t1.k1 = t2.k1 AND t1.k2 = t2.k2";
+      String copyJoin = String.format(join, "t_37603_copy");
+      assertEquals(getTopPlanRows(stmt, copyJoin),
+          getTopPlanRows(stmt, copyJoin + " AND t1.b = t2.b"), 0);
+      // yb_hash_code gives an int and a bigint of the same value different results.  The
+      // buckets of an int column and of a bigint column do not follow from each other, so the
+      // join on them still filters rows.
+      String bigJoin = String.format(join, "t_37603_big");
+      assertTrue(getTopPlanRows(stmt, bigJoin + " AND t1.b = t2.b")
+          < getTopPlanRows(stmt, bigJoin) / 2);
 
       // A join clause with an OR makes the planner estimate a selectivity early, before it
       // has finished setting up the relation.  The bucket condition must be left out then too.
@@ -1768,6 +1787,18 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
       String k1Scan = "/*+ IndexScan(t_37603 t_37603_k1_b_idx) */ SELECT v1 FROM t_37603 WHERE ";
       assertSameSeeksAndNexts(getPlanNode(stmt, k1Scan + "k1 = 7", NODE_INDEX_SCAN),
           getPlanNode(stmt, k1Scan + bucketEquality, NODE_INDEX_SCAN));
+
+      // A generated column with a constant expression has the same value in every row.  The
+      // planner derives the condition on it.
+      stmt.execute("CREATE TABLE t_37603_const (k INT PRIMARY KEY, v INT, "
+          + "c INT GENERATED ALWAYS AS (42) STORED) WITH (colocation = false)");
+      stmt.execute("CREATE INDEX t_37603_const_idx ON t_37603_const (c ASC, k ASC)");
+      stmt.execute("INSERT INTO t_37603_const (k, v) SELECT s, s FROM generate_series(1, 1000) s");
+      stmt.execute("ANALYZE t_37603_const");
+      assertEquals("((c = 42) AND (k = 5))",
+          getPlanNode(stmt, "/*+ IndexScan(t_37603_const t_37603_const_idx) */ "
+              + "SELECT v FROM t_37603_const WHERE k = 5", NODE_INDEX_SCAN)
+              .get("Index Cond").getAsString());
 
       // With yb_enable_implied_clause_detection off, the bucket condition is counted again.
       stmt.execute("SET yb_enable_implied_clause_detection = false");
@@ -1802,6 +1833,7 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
           + "((yb_hash_code(k1) % 16) ASC, k1 ASC)");
       stmt.execute("CREATE INDEX t_37603_expr_k1_k2_idx ON t_37603 "
           + "((yb_hash_code(k1) % 8) ASC, k1 ASC, k2 ASC)");
+      stmt.execute("CREATE INDEX t_37603_text_k1_idx ON t_37603 ((k1::text) ASC, k1 ASC)");
       stmt.execute("INSERT INTO t_37603 (k1, k2, v1) SELECT s % 100, s / 100, s "
           + "FROM generate_series(0, 9999) s");
       stmt.execute("ANALYZE t_37603");
@@ -1823,10 +1855,11 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
             String.format(query, "t_37603_k1_b_c_idx", conds), NODE_INDEX_SCAN));
       }
 
-      // The dependent key leads the index.
+      // The dependent key leads the index.  It is a generated column, an operator expression
+      // or a cast.
       for (String index : new String[] {
           "t_37603_b_k1_idx", "t_37603_b_k1_k2_idx", "t_37603_expr_k1_idx",
-          "t_37603_expr_k1_k2_idx"}) {
+          "t_37603_expr_k1_k2_idx", "t_37603_text_k1_idx"}) {
         assertSameSeeksAndNexts(plain, getPlanNode(stmt,
             String.format(query, index, "k1 = 7"), NODE_INDEX_SCAN));
       }
@@ -1851,6 +1884,38 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
           getPlanNode(stmt, String.format(query, "t_37603_b_k1_idx", "k1 = 7"), NODE_INDEX_SCAN)
               .get("Estimated Nexts").getAsDouble()
           < plain.get("Estimated Nexts").getAsDouble() * 0.75);
+      stmt.execute("RESET yb_enable_implied_clause_detection");
+    }
+  }
+
+  @Test
+  public void test37603JoinClausesOfOneEquivalenceClass() throws Exception {
+    /*
+     * #37603: the detection leaves out only a condition on a computed expression.  Here no
+     * column is computed.  PG generates x = z and y = z for the index scan from one equivalence
+     * class.  The two conditions are on different key columns and both filter rows, so the
+     * plan costs the same with the detection on and off.
+     */
+    try (Statement stmt = this.connection2.createStatement()) {
+      stmt.execute("CREATE TABLE t_37603 (id INT PRIMARY KEY, x INT, y INT, v INT) "
+          + "WITH (colocation = false)");
+      stmt.execute("CREATE INDEX t_37603_x_y_idx ON t_37603 (x ASC, y ASC)");
+      stmt.execute("INSERT INTO t_37603 SELECT s, s % 100, s % 100, s "
+          + "FROM generate_series(0, 9999) s");
+      stmt.execute("CREATE TABLE t_37603_outer (z INT PRIMARY KEY, w INT) "
+          + "WITH (colocation = false)");
+      stmt.execute("INSERT INTO t_37603_outer SELECT s, s FROM generate_series(0, 99) s");
+      stmt.execute("ANALYZE t_37603, t_37603_outer");
+      String query = "/*+ Leading((t_37603_outer t_37603)) NestLoop(t_37603_outer t_37603) "
+          + "IndexScan(t_37603 t_37603_x_y_idx) Set(yb_bnl_batch_size 1) */ "
+          + "SELECT * FROM t_37603 JOIN t_37603_outer "
+          + "ON t_37603.x = t_37603_outer.z AND t_37603.y = t_37603_outer.z "
+          + "WHERE t_37603_outer.w < 10";
+      assertEquals("((x = t_37603_outer.z) AND (y = t_37603_outer.z))",
+          getPlanNode(stmt, query, NODE_INDEX_SCAN).get("Index Cond").getAsString());
+      Cost cost = getExplainTotalCost(stmt, query);
+      stmt.execute("SET yb_enable_implied_clause_detection = false");
+      assertEquals(0, cost.compareTo(getExplainTotalCost(stmt, query)));
       stmt.execute("RESET yb_enable_implied_clause_detection");
     }
   }

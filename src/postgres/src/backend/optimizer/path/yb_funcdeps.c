@@ -197,8 +197,11 @@ yb_value_domain_size(Node *function)
 
 /*
  * Build the dependency of 'dependent' on the columns that 'function' reads.
- * Return NULL if function reads no column, or reads anything other than a
- * plain column of the relation.
+ * Return NULL if function reads anything other than a plain column of the
+ * relation.
+ *
+ * A function that reads no column gives a dependency without determinants.
+ * The dependent then has the same value in every row.
  */
 static YbFuncDep *
 yb_make_func_dep(Index relid, Node *dependent, Node *function)
@@ -221,9 +224,6 @@ yb_make_func_dep(Index relid, Node *dependent, Node *function)
 		if (!seen)
 			determinants = lappend(determinants, var);
 	}
-	if (determinants == NIL)
-		return NULL;
-
 	fd = palloc0(sizeof(YbFuncDep));
 	fd->relid = relid;
 	fd->dependent = dependent;
@@ -310,7 +310,12 @@ yb_register_func_deps(PlannerInfo *root, RelOptInfo *rel)
 					continue;
 				expr = (Node *) lfirst(expr_lc);
 				expr_lc = lnext(index->indexprs, expr_lc);
-				if (i >= index->nkeycolumns)
+
+				/*
+				 * A condition on a constant index expression would compare
+				 * two constants.  Skip such a key.
+				 */
+				if (i >= index->nkeycolumns || !contain_var_clause(expr))
 					continue;
 				foreach(lc2, deps)
 					found = found ||
@@ -445,12 +450,7 @@ yb_func_dep_of_expr(PlannerInfo *root, Node *expr)
 		varno = var->varno;
 		attnum = var->varattno;
 	}
-	else if (IsA(expr, OpExpr) || IsA(expr, FuncExpr))
-	{
-		if (!bms_get_singleton_member(pull_varnos(root, expr), &varno))
-			return NULL;
-	}
-	else
+	else if (!bms_get_singleton_member(pull_varnos(root, expr), &varno))
 		return NULL;
 
 	rel = yb_table_rel(root, varno);
@@ -566,7 +566,11 @@ yb_const_as_target_type(PlannerInfo *root, OpExpr *op, bool target_is_left,
  * chain such as "z = y AND y = 5" is not followed.
  *
  * The value is a constant or an expression without columns of relid.  Such an
- * expression is not known at plan time, or it comes from other relations.
+ * expression is not known at plan time, or it comes from other relations.  It
+ * is returned in the form that a derived join clause substitutes for target
+ * (see yb_expr_as_var_type).  An expression of a type that cannot stand in
+ * place of target is not used.  yb_hash_code, for one, hashes an int4 and an
+ * int8 of the same value differently.
  *
  * *usable_const is set when the value is a constant.  It is then not null and
  * it can stand in place of target.  A constant is preferred to any other
@@ -619,10 +623,11 @@ yb_bound_value(PlannerInfo *root, Index relid, Node *target,
 		if (!yb_is_equality(rinfo, op->opno, op->inputcollid))
 			continue;
 
-		value = (Node *) list_nth(op->args, target_is_left ? 1 : 0);
-		value = yb_strip_relabel(yb_strip_batched(value));
-		if (IsA(value, Const))
+		value = yb_strip_batched((Node *) list_nth(op->args,
+												   target_is_left ? 1 : 0));
+		if (IsA(yb_strip_relabel(value), Const))
 		{
+			value = yb_strip_relabel(value);
 			if (((Const *) value)->constisnull)
 				continue;
 			if (!IsBinaryCoercible(((Const *) value)->consttype,
@@ -648,6 +653,22 @@ yb_bound_value(PlannerInfo *root, Index relid, Node *target,
 		if (bms_is_member(relid, pull_varnos(root, value)) ||
 			contain_volatile_functions(value))
 			continue;
+
+		/*
+		 * A relabel can hide a value of target's own type.  An example is a
+		 * varchar column that is compared as text.  The function of the
+		 * dependent reads target's own type.
+		 */
+		if (exprType(yb_strip_relabel(value)) == exprType(target))
+			value = yb_strip_relabel(value);
+		if (!IsBinaryCoercible(exprType(value), exprType(target)))
+		{
+			if (!IsA(target, Var) ||
+				!yb_safe_to_substitute_for_var((Expr *) value, (Var *) target))
+				continue;
+			value = (Node *) yb_expr_as_var_type((Expr *) value,
+												 (Var *) target);
+		}
 		if (result == NULL)
 			result = value;
 	}
@@ -812,28 +833,6 @@ yb_is_same_value(PlannerInfo *root, Node *value, Node *other)
 }
 
 /*
- * The EC test of PG (see is_redundant_derived_clause).  Return whether the
- * EC that generated rinfo also generated another clause in kept.
- */
-static bool
-yb_parent_ec_in_kept(RestrictInfo *rinfo, List *kept)
-{
-	ListCell   *lc;
-
-	if (rinfo->parent_ec == NULL)
-		return false;
-	foreach(lc, kept)
-	{
-		Node	   *other = (Node *) lfirst(lc);
-
-		if (other != (Node *) rinfo && IsA(other, RestrictInfo) &&
-			((RestrictInfo *) other)->parent_ec == rinfo->parent_ec)
-			return true;
-	}
-	return false;
-}
-
-/*
  * Return clause with 'value' as argument argno and 'other' as the other
  * argument.  clause is an operator clause or an array comparison.  It is not
  * changed.  argno is 0 for an array comparison.
@@ -903,9 +902,10 @@ yb_side_implied_by(PlannerInfo *root, Node *node, RestrictInfo *rinfo,
 		return (!saop && yb_is_same_value(root, value, other)) ?
 			YB_CLAUSE_IMPLIED : YB_CLAUSE_NOT_IMPLIED;
 
-	/* A value is not known at plan time. */
+	/* A value is not known at plan time.  A constant is not taken to match. */
 	if (!all_const)
-		return YB_CLAUSE_IMPLIED;
+		return IsA(yb_strip_relabel(other), Const) ?
+			YB_CLAUSE_NOT_IMPLIED : YB_CLAUSE_IMPLIED;
 	if (!IsBinaryCoercible(exprType(value), exprType(dependent)))
 		return YB_CLAUSE_NOT_IMPLIED;
 
@@ -938,17 +938,17 @@ yb_side_implied_by(PlannerInfo *root, Node *node, RestrictInfo *rinfo,
  * itself is not used as evidence if it is in kept.
  *
  * node is implied in these cases:
- * - The EC test of PG holds.  node was generated from an EC, and so was
- *   another kept clause (see is_redundant_derived_clause).
  * - node is an equality or an "= ANY" array comparison on a dependent, and
  *   kept binds every determinant.  Three cases follow.
  *   If all the values are constants, the dependent is computed from them.
  *   node is implied if it holds for the result, and refuted if it does not.
  *   A refuted clause is like an EC with two different constants: no row
  *   passes.
- *   If a value is not known at plan time, node is taken as implied.  Such a
- *   value is a parameter or a stable expression.  The query is expected to
- *   pass the matching value for the dependent.
+ *   If a value is not known at plan time, it is a parameter or a stable
+ *   expression.  node is taken as implied if it compares the dependent with
+ *   another such value.  The query is expected to pass the matching value
+ *   for the dependent.  A constant is not expected to match.  "b = 15" keeps
+ *   its selectivity next to "k = $1".
  *   If a value comes from another relation, node must compare the dependent
  *   with the matching value (see yb_is_same_value).  A derived clause does
  *   so by construction.  A comparison with anything else is not implied:
@@ -956,6 +956,14 @@ yb_side_implied_by(PlannerInfo *root, Node *node, RestrictInfo *rinfo,
  *   from.
  * - node is an array comparison that lists every value of the dependent.  It
  *   is implied by any set, even an empty one.
+ *
+ * The EC test of PG (is_redundant_derived_clause) is not one of the cases.
+ * Two clauses from one EC are redundant only when the equalities between the
+ * other members are enforced below them.  PG applies the test to the quals of
+ * a parameterized index scan, where that holds.  It does not hold for a clause
+ * list in general.  A parameterized join has its own join clause and a clause
+ * on the parameter from one EC, and both filter rows.  PG generates no
+ * redundant clause from an EC in the first place.
  */
 static YbImplication
 yb_clause_implied_by(PlannerInfo *root, Node *node, List *kept)
@@ -963,9 +971,6 @@ yb_clause_implied_by(PlannerInfo *root, Node *node, List *kept)
 	RestrictInfo *rinfo;
 	Node	   *clause = yb_bare_clause(node, &rinfo);
 	int			nsides;
-
-	if (rinfo != NULL && yb_parent_ec_in_kept(rinfo, kept))
-		return YB_CLAUSE_IMPLIED;
 
 	/* The dependent can be on either side of an operator clause. */
 	if (is_opclause(clause) && list_length(((OpExpr *) clause)->args) == 2)
@@ -988,6 +993,24 @@ yb_clause_implied_by(PlannerInfo *root, Node *node, List *kept)
 }
 
 /*
+ * Return whether the implication tests run for root.
+ *
+ * The legacy cost model keeps its estimates.  They count every clause.
+ *
+ * A root without a planner context was not built by the planner.  An
+ * extension can build one to call clauselist_selectivity, as hypopg does.
+ * Its range table and relation arrays need not match the relations in the
+ * clauses, so no dependency is looked up for it.
+ */
+static bool
+yb_implication_tests_apply(PlannerInfo *root)
+{
+	return (yb_enable_implied_clause_detection &&
+			yb_enable_base_scans_cost_model &&
+			root != NULL && root->planner_cxt != NULL);
+}
+
+/*
  * yb_equality_pins_dependent
  *	  Is node an equality on 'dependent' whose determinants the clauses in
  *	  'kept' bind?
@@ -995,11 +1018,8 @@ yb_clause_implied_by(PlannerInfo *root, Node *node, List *kept)
  * All rows that pass kept then have the same value of dependent, and node
  * names that value.  So dependent does not split those rows into groups.
  *
- * This is the dependency test of yb_clause_implied_by alone.  The EC test is
- * left out.  A clause that it removes is redundant because its EC produced
- * another clause, and the rows that pass the other clause can still differ in
- * the expression.  An array comparison is left out too.  A list of every
- * value is implied, but it does not pin the expression.
+ * An array comparison does not count.  A list of every value is implied, but
+ * it does not pin the expression.
  */
 bool
 yb_equality_pins_dependent(PlannerInfo *root, Node *node, Node *dependent,
@@ -1008,8 +1028,7 @@ yb_equality_pins_dependent(PlannerInfo *root, Node *node, Node *dependent,
 	RestrictInfo *rinfo;
 	Node	   *clause = yb_bare_clause(node, &rinfo);
 
-	if (!yb_enable_implied_clause_detection ||
-		!yb_enable_base_scans_cost_model || root == NULL)
+	if (!yb_implication_tests_apply(root))
 		return false;
 	if (!is_opclause(clause) || list_length(((OpExpr *) clause)->args) != 2)
 		return false;
@@ -1045,8 +1064,6 @@ yb_equality_pins_dependent(PlannerInfo *root, Node *node, Node *dependent,
  * passes such a list.  refuted can be NULL.
  *
  * clauses itself is returned when nothing is removed.
- *
- * The legacy cost model keeps its estimates.  They count every clause.
  */
 List *
 yb_remove_implied_clauses(PlannerInfo *root, List *clauses, List *context,
@@ -1059,8 +1076,7 @@ yb_remove_implied_clauses(PlannerInfo *root, List *clauses, List *context,
 
 	if (refuted)
 		*refuted = false;
-	if (!yb_enable_implied_clause_detection ||
-		!yb_enable_base_scans_cost_model || root == NULL || clauses == NIL)
+	if (!yb_implication_tests_apply(root) || clauses == NIL)
 		return clauses;
 	if (context == NIL)
 		context = clauses;
