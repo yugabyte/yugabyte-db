@@ -707,11 +707,16 @@ def _iter_section_pieces(section: str) -> Iterator[str]:
     two lists. That is accepted, because the alternative is a worker that runs
     out of memory on input the api-server accepted.
 
-    This changes the number of rows stored, not just their text. The chunk
-    count out of this walk is unchanged, since chunks flush on headings only,
-    but ``split_embed_text`` then cuts each chunk to its estimated-token
-    budget, and the cut rows render as prose rather than as a table, which
-    estimates differently. Every row's text is still present.
+    This changes the number of rows stored, not just their text. In a
+    document with headings, the chunk count out of this walk is unchanged,
+    since chunks flush on headings only, but ``split_embed_text`` then cuts
+    each chunk to its estimated-token budget, and the cut rows render as
+    prose rather than as a table, which estimates differently. With
+    ``split_headingless``, a document with no heading is chunked by its
+    blocks, so any divergence below that changes the blocks (a table's rows
+    turned into a paragraph, one list or paragraph become two) also changes
+    that document's chunk count and chunk text. Every row's text is still
+    present.
 
     No cut is taken where the scanner reports a line as inside a fenced code
     block or an HTML block, including a fence nested in a list item or a
