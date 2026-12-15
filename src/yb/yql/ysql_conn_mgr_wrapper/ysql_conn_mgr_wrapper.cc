@@ -30,6 +30,7 @@
 
 DECLARE_bool(openssl_require_fips);
 DECLARE_bool(enable_ysql_conn_mgr_stats);
+DECLARE_string(ysql_pg_conf_csv);
 DECLARE_int32(ysql_max_connections);
 DECLARE_string(ysql_conn_mgr_warmup_db);
 DECLARE_string(TEST_ysql_conn_mgr_dowarmup_all_pools_mode);
@@ -478,6 +479,12 @@ Status YsqlConnMgrSupervisor::RegisterFlagChangeNotifications() {
     if (tags.contains(FlagTag::kConnMgr)) {
       RETURN_NOT_OK(RegisterReloadConfigCallback(flag.flag_ptr));
     }
+  }
+
+  // Its ssl_* values reach conn mgr through ysql_pg.conf, which PgSupervisor's callback (registered
+  // first, since PG's supervisor starts first) has rewritten by the time ours runs.
+  if (FLAGS_ysql_conn_mgr_full_tls_handshake) {
+    RETURN_NOT_OK(RegisterReloadConfigCallback(&FLAGS_ysql_pg_conf_csv));
   }
 
   return Status::OK();
