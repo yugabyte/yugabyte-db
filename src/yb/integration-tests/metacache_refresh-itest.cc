@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -76,6 +77,7 @@
 #include "yb/util/json_document.h"
 #include "yb/util/jsonwriter.h"
 #include "yb/util/metrics.h"
+#include "yb/util/scope_exit.h"
 #include "yb/rpc/sidecars.h"
 #include "yb/util/sync_point.h"
 #include "yb/tserver/mini_tablet_server.h"
@@ -93,13 +95,14 @@ using yb::client::YBTableType;
 METRIC_DECLARE_histogram(handler_latency_yb_tserver_TabletServerService_Read);
 // DECLARE_bool(TEST_always_return_consensus_info_for_succeeded_rpc);
 DECLARE_bool(TEST_check_broadcast_address);
-DECLARE_int32(blacklist_progress_initial_delay_secs);
 DECLARE_bool(enable_automatic_tablet_splitting);
 DECLARE_bool(enable_metacache_partial_refresh);
-DECLARE_bool(send_blacklisted_tservers_on_heartbeat);
+DECLARE_bool(send_removed_tservers_on_heartbeat);
 DECLARE_bool(ysql_enable_auto_analyze_infra);
 DECLARE_int32(heartbeat_interval_ms);
-DECLARE_int32(retry_failed_replica_ms);
+DECLARE_int32(tserver_unresponsive_timeout_ms);
+DECLARE_uint32(xcluster_guarded_lease_duration_ms);
+DECLARE_uint64(max_clock_skew_usec);
 
 namespace yb {
 
@@ -283,26 +286,21 @@ TEST_F(MetacacheRefreshITest, TestMetacacheNoRefreshFromWrite) {
   ASSERT_FALSE(refresh_succeeded);
 }
 
-// Follower reads must avoid a drained server before shutdown and resume after unblacklisting.
-class BlacklistedTServerMetacacheITest : public pgwrapper::PgMiniTestBase {
+class RemovedTServerMetacacheITest : public pgwrapper::PgMiniTestBase {
  protected:
   struct TestTable {
     std::string name;
     int value;
-    std::string table_id;
   };
 
   void SetUp() override {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_check_broadcast_address) = false;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_send_blacklisted_tservers_on_heartbeat) = true;
-    // The master was just elected; do not sit out the post-failover grace period.
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_blacklist_progress_initial_delay_secs) = 0;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_send_removed_tservers_on_heartbeat) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_unresponsive_timeout_ms) = 5000;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_xcluster_guarded_lease_duration_ms) = 5000;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_heartbeat_interval_ms) = 100;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_automatic_tablet_splitting) = false;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_auto_analyze_infra) = false;
-    // An ordinary failed mark would be retried almost immediately; only a permanent one keeps the
-    // victim out of the replica selection for the rest of the test.
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_retry_failed_replica_ms) = 100;
     PgMiniTestBase::SetUp();
   }
 
@@ -330,30 +328,24 @@ class BlacklistedTServerMetacacheITest : public pgwrapper::PgMiniTestBase {
     return conn->Execute("SET default_transaction_read_only = true");
   }
 
-  // Returns, for every tablet in the client's meta cache that has a replica on ts_uuid, whether
-  // that replica is marked as permanently failed.
-  Result<std::map<TabletId, bool>> PermanentlyFailedReplicasOn(
-      client::YBClient* client, const std::string& ts_uuid) {
+  Result<std::map<TabletId, std::set<std::string>>> CachedReplicaUuids(client::YBClient* client) {
     std::stringstream stream;
     JsonWriter writer(&stream, JsonWriter::COMPACT);
     client->AddMetaCacheInfo(&writer);
     JsonDocument doc;
     auto root = VERIFY_RESULT(doc.Parse(stream.str()));
-    std::map<TabletId, bool> result;
+    std::map<TabletId, std::set<std::string>> result;
     for (const auto& tablet : VERIFY_RESULT(root["tablets"].GetArray())) {
+      auto& uuids = result[VERIFY_RESULT(tablet["tablet_id"].GetString())];
       for (const auto& replica : VERIFY_RESULT(tablet["replicas"].GetArray())) {
-        if (VERIFY_RESULT(replica["permanent_uuid"].GetString()) != ts_uuid) {
-          continue;
-        }
-        result[VERIFY_RESULT(tablet["tablet_id"].GetString())] =
-            VERIFY_RESULT(replica["permanent_failure"].GetBool());
+        uuids.insert(VERIFY_RESULT(replica["permanent_uuid"].GetString()));
       }
     }
     return result;
   }
 };
 
-TEST_F(BlacklistedTServerMetacacheITest, DrainedTServerIsNotRoutedTo) {
+TEST_F(RemovedTServerMetacacheITest, SharedSqlClientInvalidatesUntouchedWarmedTablets) {
   auto* master = ASSERT_RESULT(cluster_->GetLeaderMiniMaster());
   master::MasterClusterClient cluster_client(
       master::MasterClusterProxy(&client_->proxy_cache(), master->bound_rpc_addr()));
@@ -404,7 +396,7 @@ TEST_F(BlacklistedTServerMetacacheITest, DrainedTServerIsNotRoutedTo) {
   std::map<TabletId, TestTable> test_tablets;
   constexpr int kNumTables = 6;
   for (int i = 0; i != kNumTables; ++i) {
-    const auto name = Format("drained_cache_$0", i);
+    const auto name = Format("removed_cache_$0", i);
     ASSERT_OK(conn.ExecuteFormat(
         "CREATE TABLE $0 (k int PRIMARY KEY, v int) SPLIT INTO 1 TABLETS", name));
     ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (1, $1)", name, i));
@@ -413,23 +405,11 @@ TEST_F(BlacklistedTServerMetacacheITest, DrainedTServerIsNotRoutedTo) {
     ASSERT_OK(WaitFor([&]() -> Result<bool> {
       return victim_hosts_follower(table_id, &tablet_id);
     }, timeout, "Victim hosts a follower of the test tablet"));
-    test_tablets.emplace(tablet_id, TestTable{name, i, table_id});
+    test_tablets.emplace(tablet_id, TestTable{name, i});
   }
-  // Leave separate tablets untouched until shutdown and until the victim is back, so each phase
-  // exercises stale cached replicas.
   std::set<TabletId> all_tablets;
-  std::set<TabletId> drained_phase_tablets;
-  std::set<TabletId> shutdown_phase_tablets;
-  std::set<TabletId> held_back_tablets;
   for (const auto& [id, table] : test_tablets) {
     all_tablets.insert(id);
-    if (table.value < kNumTables / 3) {
-      drained_phase_tablets.insert(id);
-    } else if (table.value < 2 * kNumTables / 3) {
-      shutdown_phase_tablets.insert(id);
-    } else {
-      held_back_tablets.insert(id);
-    }
   }
 
   auto victim_reads = METRIC_handler_latency_yb_tserver_TabletServerService_Read.Instantiate(
@@ -447,15 +427,41 @@ TEST_F(BlacklistedTServerMetacacheITest, DrainedTServerIsNotRoutedTo) {
     return Status::OK();
   };
 
-  // Warm the gateway's meta cache: each read goes to the victim, the closest follower. Wait out the
-  // follower read staleness first so the stale snapshot includes the rows inserted above.
-  SleepFor(3s * kTimeMultiplier);
-  for (const auto& tablet_id : all_tablets) {
+  // Warm each tablet through SQL and wait until its inserted row is visible to follower reads.
+  ASSERT_OK(EnableFollowerReads(&conn));
+  for (const auto& [tablet_id, table] : test_tablets) {
     const auto before = victim_reads->TotalCount();
-    ASSERT_OK(read_all({tablet_id}));
+    ASSERT_OK(WaitFor([&]() -> Result<bool> {
+      return VERIFY_RESULT(conn.FetchRow<int64_t>(Format(
+          "SELECT count(*) FROM $0 WHERE k = 1 AND v = $1", table.name, table.value))) == 1;
+    }, timeout, "Inserted row is visible through the victim's follower"));
     ASSERT_GT(victim_reads->TotalCount(), before);
   }
-  const auto reads_before_drain = victim_reads->TotalCount();
+
+  std::mutex mutex;
+  size_t matching_batches = 0;
+  std::set<TabletId> changed_tablets;
+  auto* sync_point = SyncPoint::GetInstance();
+  auto cleanup = ScopeExit([&] {
+    sync_point->DisableProcessing();
+    sync_point->ClearAllCallBacks();
+  });
+  sync_point->SetCallBack("MetaCache::InvalidateTServerReplicas:Done", [&](void* arg) {
+    const auto& data = *static_cast<client::internal::MetaCache::InvalidationTestData*>(arg);
+    if (data.client != gateway_client ||
+        std::find(data.ts_uuids.begin(), data.ts_uuids.end(), victim_uuid) == data.ts_uuids.end()) {
+      return;
+    }
+    std::lock_guard lock(mutex);
+    ASSERT_EQ(data.ts_uuids, std::vector<std::string>{victim_uuid});
+    ++matching_batches;
+    for (const auto& tablet_id : data.changed_tablets) {
+      if (test_tablets.contains(tablet_id)) {
+        changed_tablets.insert(tablet_id);
+      }
+    }
+  });
+  sync_point->EnableProcessing();
 
   // Decommission the victim: add a replacement, blacklist it, and let the load balancer drain it.
   auto replacement_options =
@@ -470,81 +476,53 @@ TEST_F(BlacklistedTServerMetacacheITest, DrainedTServerIsNotRoutedTo) {
         config.server_blacklist(), false) == 0;
   }, timeout, "Evacuate victim replicas"));
 
-  // The heartbeat hint reaches the gateway while the victim is still alive, and marks the cached
-  // victim replica of every tablet the gateway has not touched since.
-  ASSERT_OK(WaitFor([&]() -> Result<bool> {
-    const auto failed = VERIFY_RESULT(PermanentlyFailedReplicasOn(gateway_client, victim_uuid));
-    return std::all_of(all_tablets.begin(), all_tablets.end(), [&](const auto& tablet_id) {
-      auto it = failed.find(tablet_id);
-      return it != failed.end() && it->second;
-    });
-  }, timeout, "Gateway marked the victim's cached replicas as permanently failed"));
-
-  // Reads of the untouched tablets no longer go to the victim, well past retry_failed_replica_ms.
-  for (int i = 0; i != 3; ++i) {
-    ASSERT_OK(read_all(drained_phase_tablets));
-    SleepFor(MonoDelta::FromMilliseconds(5 * FLAGS_retry_failed_replica_ms));
-  }
-  ASSERT_EQ(victim_reads->TotalCount(), reads_before_drain);
-
-  // The first reads of these tablets after drain must exclude the stopped victim, rather than
-  // waiting for a connection timeout and retrying. Check the marks without refreshing the cache.
   victim->Shutdown();
-  {
-    const auto failed = ASSERT_RESULT(PermanentlyFailedReplicasOn(gateway_client, victim_uuid));
-    for (const auto& tablet_id : shutdown_phase_tablets) {
-      auto it = failed.find(tablet_id);
-      ASSERT_TRUE(it != failed.end() && it->second) << tablet_id;
-    }
-  }
-  ASSERT_OK(read_all(shutdown_phase_tablets));
+  const auto lease_timeout = MonoDelta(timeout) +
+      MonoDelta::FromMicroseconds(2 * FLAGS_max_clock_skew_usec);
+  ASSERT_OK(WaitFor([&] {
+    return !victim_desc->IsLive() && !victim_desc->MaybeHasXClusterGuardedLease();
+  }, lease_timeout, "Victim is unresponsive and definitely has no guarded lease"));
+  ASSERT_EQ(victim_desc->LockForRead()->pb.state(), master::SysTabletServerEntryPB::UNRESPONSIVE);
+  ASSERT_TRUE(gateway_desc->IsLive());
 
-  // Revert the decommission: bring the victim back at the same address, take it off the blacklist
-  // and blacklist the replacement instead. That leaves exactly three eligible tservers, so the load
-  // balancer has to put a replica of every tablet back on the victim. It stays leader-blacklisted,
-  // so those replicas are followers and the gateway's follower reads pick it as the closest one.
-  ASSERT_OK(victim->Start(tserver::WaitTabletsBootstrapped::kFalse));
-  auto* replacement = cluster_->mini_tablet_server(cluster_->num_tablet_servers() - 1);
-  auto replacement_desc = ASSERT_RESULT(
-      master->ts_manager().LookupTSByUUID(replacement->server()->permanent_uuid()));
-  config = ASSERT_RESULT(cluster_client.GetMasterClusterConfig());
-  auto* hosts = config.mutable_server_blacklist()->mutable_hosts();
-  hosts->Clear();
-  *hosts->Add() = gateway_desc->GetRegistration().private_rpc_addresses(0);
-  *hosts->Add() = replacement_desc->GetRegistration().private_rpc_addresses(0);
-  ASSERT_OK(cluster_client.ChangeMasterClusterConfig(std::move(config)));
-  for (const auto& [tablet_id, table] : test_tablets) {
-    TabletId readded_tablet_id;
-    ASSERT_OK(WaitFor([&]() -> Result<bool> {
-      return victim_hosts_follower(table.table_id, &readded_tablet_id);
-    }, timeout, "Victim hosts a follower of the test tablet again"));
-    ASSERT_EQ(readded_tablet_id, tablet_id);
+  // These tablets have not been read since warmup. Neither draining nor stopping the victim
+  // should have invalidated their stale replicas before explicit removal.
+  auto cached_before_removal = ASSERT_RESULT(CachedReplicaUuids(gateway_client));
+  for (const auto& tablet_id : all_tablets) {
+    ASSERT_TRUE(cached_before_removal.contains(tablet_id));
+    ASSERT_EQ(cached_before_removal.at(tablet_id).count(victim_uuid), 1);
+  }
+  {
+    std::lock_guard lock(mutex);
+    ASSERT_EQ(matching_batches, 0);
   }
 
-  // The held-back tablets were not touched since the hint, so the gateway still has their victim
-  // replica cached as permanently failed. The first read of each tablet goes to another replica,
-  // whose response carries the Raft config that the gateway's cached config index predates; that
-  // rebuilds the replica list with the victim unmarked, and the second read is routed to it again.
+  ASSERT_OK(cluster_client.RemoveTabletServer(std::string(victim_uuid)));
+  ASSERT_OK(WaitFor([&] {
+    std::lock_guard lock(mutex);
+    return matching_batches == 3;
+  }, timeout, "Gateway applied all three removal hints"));
   {
-    const auto failed = ASSERT_RESULT(PermanentlyFailedReplicasOn(gateway_client, victim_uuid));
-    for (const auto& tablet_id : held_back_tablets) {
-      auto it = failed.find(tablet_id);
-      ASSERT_TRUE(it != failed.end() && it->second) << tablet_id;
-    }
+    std::lock_guard lock(mutex);
+    ASSERT_EQ(changed_tablets, all_tablets);
   }
-  victim_reads = METRIC_handler_latency_yb_tserver_TabletServerService_Read.Instantiate(
-      victim->server()->metric_entity());
-  ASSERT_OK(read_all(all_tablets));
+
+  // Inspect without a lookup or read: ordinary metadata refresh must not hide a missing hint.
+  const auto cached_after_removal = ASSERT_RESULT(CachedReplicaUuids(gateway_client));
   for (const auto& tablet_id : all_tablets) {
-    const auto before = victim_reads->TotalCount();
-    ASSERT_OK(read_all({tablet_id}));
-    ASSERT_GT(victim_reads->TotalCount(), before);
+    ASSERT_TRUE(cached_after_removal.contains(tablet_id));
+    auto expected = cached_before_removal.at(tablet_id);
+    expected.erase(victim_uuid);
+    ASSERT_FALSE(expected.empty());
+    ASSERT_EQ(cached_after_removal.at(tablet_id), expected);
   }
-  const auto failed = ASSERT_RESULT(PermanentlyFailedReplicasOn(gateway_client, victim_uuid));
+  for (int i = 0; i != 3; ++i) {
+    ASSERT_OK(read_all(all_tablets));
+  }
+  const auto refreshed = ASSERT_RESULT(CachedReplicaUuids(gateway_client));
   for (const auto& tablet_id : all_tablets) {
-    auto it = failed.find(tablet_id);
-    ASSERT_TRUE(it != failed.end()) << tablet_id;
-    ASSERT_FALSE(it->second) << tablet_id;
+    ASSERT_TRUE(refreshed.contains(tablet_id));
+    ASSERT_EQ(refreshed.at(tablet_id).count(victim_uuid), 0);
   }
 }
 

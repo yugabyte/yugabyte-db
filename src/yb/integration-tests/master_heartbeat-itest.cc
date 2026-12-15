@@ -11,7 +11,9 @@
 // under the License.
 
 #include <algorithm>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -21,6 +23,7 @@
 #include <gtest/gtest.h>
 
 #include "yb/client/client.h"
+#include "yb/client/meta_cache.h"
 #include "yb/client/table.h"
 #include "yb/client/table_creator.h"
 #include "yb/client/table_handle.h"
@@ -55,20 +58,28 @@
 
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/proxy.h"
+#include "yb/rpc/rpc_context.h"
 #include "yb/rpc/rpc_controller.h"
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_peer.h"
 
+#include "yb/tserver/heartbeater.h"
 #include "yb/tserver/mini_tablet_server.h"
 #include "yb/tserver/tablet_server.h"
 #include "yb/tserver/ts_tablet_manager.h"
 #include "yb/tserver/tserver_types.pb.h"
 #include "yb/tserver/tserver_service.proxy.h"
 
+#include "yb/util/async_util.h"
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/countdown_latch.h"
 #include "yb/util/logging_test_util.h"
 #include "yb/util/metrics.h"
+#include "yb/util/scope_exit.h"
 #include "yb/util/storage_tier.h"
+#include "yb/util/sync_point.h"
+#include "yb/util/test_thread_holder.h"
+#include "yb/util/thread.h"
 #include "yb/util/tostring.h"
 
 #include "yb/yql/pgwrapper/libpq_utils.h"
@@ -77,12 +88,11 @@ using namespace std::literals;
 
 DECLARE_uint64(TEST_delay_sys_catalog_reload_secs);
 DECLARE_int32(blacklist_progress_initial_delay_secs);
-DECLARE_int32(catalog_manager_bg_task_wait_ms);
-DECLARE_uint32(drained_blacklisted_tservers_refresh_interval_ms);
 DECLARE_bool(wait_for_full_tablet_reports_on_blacklist_completion);
 
+DECLARE_bool(allow_encryption_at_rest);
 DECLARE_bool(enable_load_balancing);
-DECLARE_bool(send_blacklisted_tservers_on_heartbeat);
+DECLARE_bool(send_removed_tservers_on_heartbeat);
 DECLARE_int32(heartbeat_interval_ms);
 DECLARE_int32(raft_heartbeat_interval_ms);
 DECLARE_bool(TEST_pause_before_remote_bootstrap);
@@ -162,40 +172,8 @@ master::TabletReportPB MakeTabletReportPBWithNewLeader(
   return report;
 }
 
-// With as_config_change the report advances the committed config index, so the master persists
-// the new config instead of only patching its in-memory replica map.
 master::TabletReportPB MakeTabletReportPBWithNewPeer(
     const std::string& uuid_to_add, const master::TSInformationPB& ts_info_to_add,
-    master::TabletInfo* tablet, bool incremental, int32_t report_seqno,
-    bool as_config_change = false) {
-  master::TabletReportPB report;
-  report.set_is_incremental(incremental);
-  report.set_sequence_number(report_seqno);
-  auto* tablet_report = report.add_updated_tablets();
-  tablet_report->set_tablet_id(tablet->id());
-  auto* consensus = tablet_report->mutable_committed_consensus_state();
-  *consensus = tablet->LockForRead()->pb.committed_consensus_state();
-  if (as_config_change) {
-    consensus->mutable_config()->set_committed_op_index(
-        consensus->config().committed_op_index() + 1);
-  }
-  auto* new_peer = consensus->mutable_config()->add_peers();
-  new_peer->set_permanent_uuid(uuid_to_add);
-  new_peer->set_member_type(consensus::PeerMemberType::VOTER);
-  *new_peer->mutable_last_known_private_addr() =
-      ts_info_to_add.registration().common().private_rpc_addresses();
-  *new_peer->mutable_last_known_broadcast_addr() =
-      ts_info_to_add.registration().common().broadcast_addresses();
-  *new_peer->mutable_cloud_info() = ts_info_to_add.registration().common().cloud_info();
-  tablet_report->set_state(tablet::RaftGroupStatePB::RUNNING);
-  tablet_report->set_tablet_data_state(tablet::TabletDataState::TABLET_DATA_READY);
-  return report;
-}
-
-// Reports a committed config change that evicts uuid_to_remove, with reporter_uuid as the leader
-// of a new term so the master accepts the new leader alongside the new config index.
-master::TabletReportPB MakeTabletReportPBWithoutPeer(
-    const std::string& uuid_to_remove, const std::string& reporter_uuid,
     master::TabletInfo* tablet, bool incremental, int32_t report_seqno) {
   master::TabletReportPB report;
   report.set_is_incremental(incremental);
@@ -204,17 +182,14 @@ master::TabletReportPB MakeTabletReportPBWithoutPeer(
   tablet_report->set_tablet_id(tablet->id());
   auto* consensus = tablet_report->mutable_committed_consensus_state();
   *consensus = tablet->LockForRead()->pb.committed_consensus_state();
-  consensus->set_leader_uuid(reporter_uuid);
-  consensus->set_current_term(consensus->current_term() + 1);
-  auto& raft_config = *consensus->mutable_config();
-  raft_config.set_committed_op_index(raft_config.committed_op_index() + 1);
-  auto* peers = raft_config.mutable_peers();
-  for (int i = 0; i < peers->size(); ++i) {
-    if (peers->Get(i).permanent_uuid() == uuid_to_remove) {
-      peers->DeleteSubrange(i, 1);
-      break;
-    }
-  }
+  auto* new_peer = consensus->mutable_config()->add_peers();
+  new_peer->set_permanent_uuid(uuid_to_add);
+  new_peer->set_member_type(consensus::PeerMemberType::VOTER);
+  *new_peer->mutable_last_known_private_addr() =
+      ts_info_to_add.registration().common().private_rpc_addresses();
+  *new_peer->mutable_last_known_broadcast_addr() =
+      ts_info_to_add.registration().common().broadcast_addresses();
+  *new_peer->mutable_cloud_info() = ts_info_to_add.registration().common().cloud_info();
   tablet_report->set_state(tablet::RaftGroupStatePB::RUNNING);
   tablet_report->set_tablet_data_state(tablet::TabletDataState::TABLET_DATA_READY);
   return report;
@@ -516,10 +491,6 @@ TEST_F(MasterHeartbeatITest, BlacklistCompletionWaitsForTabletReports) {
   // The runtime escape hatch must also work while a live tserver has not reported.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_wait_for_full_tablet_reports_on_blacklist_completion) = false;
   ASSERT_EQ(ASSERT_RESULT(completion()), 100);
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_send_blacklisted_tservers_on_heartbeat) = true;
-  ASSERT_EQ(ASSERT_RESULT(completion()), 0);
-  reloaded_catalog.RefreshDrainedBlacklistedTServers();
-  ASSERT_TRUE(reloaded_catalog.GetDrainedBlacklistedTServers().empty());
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_wait_for_full_tablet_reports_on_blacklist_completion) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_tserver_disable_heartbeat) = false;
   ASSERT_OK(WaitFor([&] { return reloaded_catalog.AreTabletReportsComplete(); },
@@ -528,262 +499,11 @@ TEST_F(MasterHeartbeatITest, BlacklistCompletionWaitsForTabletReports) {
       ASSERT_RESULT(reloaded_catalog.GetTableInfo(table_info->id())->GetTablets())[0];
   ASSERT_TRUE(reloaded_tablet->GetReplicaLocations()->contains(hosting_uuid));
   ASSERT_LT(ASSERT_RESULT(completion()), 100);
-  reloaded_catalog.RefreshDrainedBlacklistedTServers();
-  ASSERT_TRUE(reloaded_catalog.GetDrainedBlacklistedTServers().empty());
 
   // Re-registration clears this bit, but does not discard the reconstructed replica maps.
   hosting_desc = ASSERT_RESULT(mini_master->ts_manager().LookupTSByUUID(hosting_uuid));
   hosting_desc->set_has_tablet_report(false);
   ASSERT_TRUE(reloaded_catalog.AreTabletReportsComplete());
-}
-
-// The heartbeat response names blacklisted tservers that, as far as the master's replica maps know,
-// host no replica of any live tablet, so other tservers can mark their cached replicas failed
-// before the node is taken down. The hint must follow the master's current view (blacklist and
-// replica-map membership, not the tserver's own last reported tablet count), persist while the
-// tserver is unresponsive, and stop once the tserver is removed from the registry.
-TEST_F(MasterHeartbeatITest, BlacklistedTServersWithNoTabletsHint) {
-  // Disable load balancer so the tserver we add doesn't get any tablet replicas.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_unresponsive_timeout_ms) = 2000;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_xcluster_guarded_lease_duration_ms) = 2000;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_send_blacklisted_tservers_on_heartbeat) = true;
-  // The master was just elected; do not sit out the post-failover grace period, and recompute the
-  // drained set on every background tick so the hint tracks the replica maps closely.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_blacklist_progress_initial_delay_secs) = 0;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_drained_blacklisted_tservers_refresh_interval_ms) = 0;
-  CreateTable();
-  ASSERT_OK(mini_cluster_->AddTabletServer());
-  ASSERT_OK(mini_cluster_->WaitForTabletServerCount(4));
-  auto& catalog_mgr = ASSERT_RESULT(mini_cluster_->GetLeaderMiniMaster())->catalog_manager();
-  auto table = table_name();
-  auto table_info = catalog_mgr.GetTableInfoFromNamespaceNameAndTableName(
-      table.namespace_type(), table.namespace_name(), table.table_name());
-  auto tablet = ASSERT_RESULT(table_info->GetTablets())[0];
-  std::set<std::string> tservers_hosting_tablet;
-  for (const auto& [ts, replica] : *tablet->GetReplicaLocations()) {
-    tservers_hosting_tablet.insert(ts);
-  }
-  master::TSDescriptorVector ts_descs = catalog_mgr.GetAllLiveNotBlacklistedTServers();
-  ASSERT_EQ(ts_descs.size(), 4);
-  // hosting_ts stays "alive" through fake heartbeats and reports the config changes below; dead_ts
-  // hosts replicas, stops heartbeating, and is later evicted from its tablets without ever
-  // reporting a lower tablet count; drained_ts hosts nothing.
-  master::TSDescriptorPtr drained_ts;
-  master::TSDescriptorPtr hosting_ts;
-  master::TSDescriptorPtr dead_ts;
-  for (const auto& ts : ts_descs) {
-    if (!tservers_hosting_tablet.contains(ts->permanent_uuid())) {
-      drained_ts = ts;
-    } else if (!hosting_ts) {
-      hosting_ts = ts;
-    } else if (!dead_ts) {
-      dead_ts = ts;
-    }
-  }
-  ASSERT_NE(drained_ts, nullptr);
-  ASSERT_NE(hosting_ts, nullptr);
-  ASSERT_NE(dead_ts, nullptr);
-  ASSERT_GT(dead_ts->num_live_replicas(), 0);
-
-  // Also register a descriptor from a Raft config that never heartbeats. It is a member of the
-  // tablet's config, so it hosts a replica as far as the master knows.
-  const std::string kRaftOnlyUUID = "raft_only_uuid";
-  const auto kRaftOnlyAddr = MakeHostPortPB("localhost", 1000);
-  {
-    master::TSInformationPB ts_info;
-    *ts_info.mutable_registration()->mutable_common()->add_private_rpc_addresses() = kRaftOnlyAddr;
-    *ts_info.mutable_registration()->mutable_common()->add_broadcast_addresses() = kRaftOnlyAddr;
-    *ts_info.mutable_registration()->mutable_common()->mutable_cloud_info() =
-        MakeCloudInfoPB("clouda", "regiona", "zonea");
-    master::TSHeartbeatRequestPB req;
-    *req.mutable_common() = MakeTSToMasterCommonPB(*hosting_ts, hosting_ts->latest_seqno());
-    req.set_universe_uuid(ASSERT_RESULT(catalog_mgr.GetClusterConfig()).universe_uuid());
-    *req.mutable_tablet_report() = MakeTabletReportPBWithNewPeer(
-        kRaftOnlyUUID, ts_info, tablet.get(), /* incremental */ true,
-        hosting_ts->latest_report_seqno() + 1, /* as_config_change */ true);
-    master::TSHeartbeatResponsePB resp;
-    rpc::RpcController rpc;
-    master::MasterHeartbeatProxy master_proxy(
-        proxy_cache_.get(), mini_cluster_->mini_master()->bound_rpc_addr());
-    ASSERT_OK(master_proxy.TSHeartbeat(req, &resp, &rpc));
-    ASSERT_FALSE(resp.has_error());
-    auto raft_only_desc = ASSERT_RESULT(
-        mini_cluster_->mini_master()->master()->ts_manager()->LookupTSByUUID(kRaftOnlyUUID));
-    ASSERT_FALSE(raft_only_desc->LastHeartbeatTime());
-    ASSERT_TRUE(tablet->GetReplicaLocations()->contains(kRaftOnlyUUID));
-  }
-
-  // Now stop all tservers so real heartbeats don't interfere with our fake ones.
-  ShutdownAllTServers(mini_cluster_.get());
-
-  master::MasterHeartbeatProxy master_proxy(
-      proxy_cache_.get(), mini_cluster_->mini_master()->bound_rpc_addr());
-  const auto universe_uuid = ASSERT_RESULT(catalog_mgr.GetClusterConfig()).universe_uuid();
-  // Heartbeat on behalf of the hosting tserver, optionally carrying a tablet report, and return
-  // the hint from the response.
-  auto heartbeat = [&](std::optional<master::TabletReportPB> report = std::nullopt)
-      -> Result<std::set<std::string>> {
-    master::TSHeartbeatRequestPB req;
-    *req.mutable_common() = MakeTSToMasterCommonPB(*hosting_ts, hosting_ts->latest_seqno());
-    req.set_universe_uuid(universe_uuid);
-    req.set_num_live_tablets(1);
-    if (report) {
-      *req.mutable_tablet_report() = std::move(*report);
-    }
-    master::TSHeartbeatResponsePB resp;
-    rpc::RpcController rpc;
-    RETURN_NOT_OK(master_proxy.TSHeartbeat(req, &resp, &rpc));
-    SCHECK(!resp.has_error(), IllegalState, "Heartbeat failed: $0", resp.error().DebugString());
-    return std::set<std::string>(
-        resp.blacklisted_tservers_with_no_tablets().begin(),
-        resp.blacklisted_tservers_with_no_tablets().end());
-  };
-  // The hint lags the replica maps by one background-task tick.
-  auto wait_for_hint = [&](const std::set<std::string>& expected) -> Status {
-    return LoggedWaitFor([&]() -> Result<bool> {
-      return VERIFY_RESULT(heartbeat()) == expected;
-    }, 10s * kTimeMultiplier, Format("Hint becomes $0", expected));
-  };
-  // Evicts uuid from every tablet whose replica map lists it, as the load balancer does once it
-  // has placed replacements elsewhere.
-  auto evict_from_all_tablets = [&](const std::string& uuid) -> Status {
-    for (const auto& table : catalog_mgr.GetTables(master::GetTablesMode::kAll)) {
-      for (const auto& tablet_info : VERIFY_RESULT(table->GetTablets())) {
-        if (!tablet_info->GetReplicaLocations()->contains(uuid)) {
-          continue;
-        }
-        RETURN_NOT_OK(heartbeat(MakeTabletReportPBWithoutPeer(
-            uuid, hosting_ts->permanent_uuid(), tablet_info.get(), /* incremental */ true,
-            hosting_ts->latest_report_seqno() + 1)));
-        SCHECK(!tablet_info->GetReplicaLocations()->contains(uuid), IllegalState,
-               "$0 still listed for tablet $1", uuid, tablet_info->id());
-      }
-    }
-    return Status::OK();
-  };
-
-  // Nothing is blacklisted yet.
-  ASSERT_TRUE(ASSERT_RESULT(heartbeat()).empty());
-
-  master::MasterClusterClient cluster_client(master::MasterClusterProxy(
-      proxy_cache_.get(), mini_cluster_->mini_master()->bound_rpc_addr()));
-  ASSERT_OK(cluster_client.BlacklistHost(
-      HostPortPB(drained_ts->GetRegistration().private_rpc_addresses(0))));
-  ASSERT_OK(cluster_client.BlacklistHost(HostPortPB(kRaftOnlyAddr)));
-
-  // Blacklisted with no replicas: named. The Raft-only descriptor is blacklisted too but is a
-  // member of the tablet's config, so it is not.
-  const std::set<std::string> drained_only{drained_ts->permanent_uuid()};
-  ASSERT_OK(wait_for_hint(drained_only));
-  // Sent again on the next heartbeat, not just once.
-  ASSERT_EQ(ASSERT_RESULT(heartbeat()), drained_only);
-
-  // Hosting a replica again (e.g. taken off the blacklist and re-added, then blacklisted again):
-  // not named until the replica maps drop it again.
-  ASSERT_OK(heartbeat(MakeTabletReportPBWithNewPeer(
-      drained_ts->permanent_uuid(), drained_ts->GetTSInformationPB(), tablet.get(),
-      /* incremental */ true, hosting_ts->latest_report_seqno() + 1,
-      /* as_config_change */ true)));
-  ASSERT_TRUE(tablet->GetReplicaLocations()->contains(drained_ts->permanent_uuid()));
-  ASSERT_OK(wait_for_hint({}));
-  ASSERT_OK(evict_from_all_tablets(drained_ts->permanent_uuid()));
-  ASSERT_OK(wait_for_hint(drained_only));
-
-  // The flag turns it off: the hint stops at once, and the background task drops the cached set
-  // instead of refreshing it. Turning it back on recomputes the set.
-  auto& catalog_mgr_impl = mini_cluster_->mini_master()->catalog_manager_impl();
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_send_blacklisted_tservers_on_heartbeat) = false;
-  ASSERT_TRUE(ASSERT_RESULT(heartbeat()).empty());
-  ASSERT_OK(WaitFor(
-      [&catalog_mgr_impl] { return catalog_mgr_impl.GetDrainedBlacklistedTServers().empty(); },
-      10s * kTimeMultiplier, "Cached drained set dropped while the hint is disabled"));
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_send_blacklisted_tservers_on_heartbeat) = true;
-  ASSERT_OK(wait_for_hint(drained_only));
-
-  // Still named after the drained tserver stops heartbeating and becomes unresponsive: this is the
-  // window in which its address may already black-hole traffic.
-  ASSERT_OK(WaitFor(
-      [&] { return !drained_ts->IsLive() && !drained_ts->MaybeHasXClusterGuardedLease(); },
-      30s * kTimeMultiplier, "Drained tserver is unresponsive with no guarded lease"));
-  ASSERT_EQ(ASSERT_RESULT(heartbeat()), drained_only);
-
-  // A tserver that dies mid-drain never reports a lower tablet count. It is named once the
-  // replica maps no longer list it, which is what the load balancer achieves by moving its
-  // replicas elsewhere.
-  ASSERT_OK(WaitFor([&] { return !dead_ts->IsLive(); }, 30s * kTimeMultiplier,
-                    "Dead tserver is unresponsive"));
-  ASSERT_GT(dead_ts->num_live_replicas(), 0);
-  ASSERT_OK(cluster_client.BlacklistHost(
-      HostPortPB(dead_ts->GetRegistration().private_rpc_addresses(0))));
-  SleepFor(MonoDelta::FromMilliseconds(2 * FLAGS_catalog_manager_bg_task_wait_ms));
-  ASSERT_EQ(ASSERT_RESULT(heartbeat()), drained_only);
-  ASSERT_OK(evict_from_all_tablets(dead_ts->permanent_uuid()));
-  ASSERT_OK(wait_for_hint({drained_ts->permanent_uuid(), dead_ts->permanent_uuid()}));
-
-  // Removing one server from a nonempty blacklist must update the hint even between full scans.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_drained_blacklisted_tservers_refresh_interval_ms) = 3600000;
-  auto config = ASSERT_RESULT(cluster_client.GetMasterClusterConfig());
-  auto* hosts = config.mutable_server_blacklist()->mutable_hosts();
-  hosts->Clear();
-  *hosts->Add() = dead_ts->GetRegistration().private_rpc_addresses(0);
-  *hosts->Add() = kRaftOnlyAddr;
-  ASSERT_OK(cluster_client.ChangeMasterClusterConfig(std::move(config)));
-  ASSERT_OK(wait_for_hint({dead_ts->permanent_uuid()}));
-
-  ASSERT_OK(cluster_client.BlacklistHost(
-      HostPortPB(drained_ts->GetRegistration().private_rpc_addresses(0))));
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_drained_blacklisted_tservers_refresh_interval_ms) = 0;
-  ASSERT_OK(wait_for_hint({drained_ts->permanent_uuid(), dead_ts->permanent_uuid()}));
-
-  // Removal from the registry must also bypass the scan throttle.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_drained_blacklisted_tservers_refresh_interval_ms) = 3600000;
-  ASSERT_OK(cluster_client.RemoveTabletServer(std::string(drained_ts->permanent_uuid())));
-  ASSERT_OK(wait_for_hint({dead_ts->permanent_uuid()}));
-}
-
-// Even an initially empty server must be named before completion permits removing its descriptor.
-TEST_F(MasterHeartbeatITest, LoadMoveCompletionWithNoInitialLoadWaitsForHint) {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_send_blacklisted_tservers_on_heartbeat) = true;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_blacklist_progress_initial_delay_secs) = 0;
-  CreateTable();
-  ASSERT_OK(mini_cluster_->AddTabletServer());
-  ASSERT_OK(mini_cluster_->WaitForTabletServerCount(4));
-  auto* mini_master = ASSERT_RESULT(mini_cluster_->GetLeaderMiniMaster());
-  auto& catalog_mgr = mini_master->catalog_manager_impl();
-  auto table = table_name();
-  auto table_info = catalog_mgr.GetTableInfoFromNamespaceNameAndTableName(
-      table.namespace_type(), table.namespace_name(), table.table_name());
-  auto tablet = ASSERT_RESULT(table_info->GetTablets())[0];
-  master::TSDescriptorPtr drained_ts;
-  for (const auto& ts : mini_master->catalog_manager().GetAllLiveNotBlacklistedTServers()) {
-    if (!tablet->GetReplicaLocations()->contains(ts->permanent_uuid())) {
-      drained_ts = ts;
-    }
-  }
-  ASSERT_NE(drained_ts, nullptr);
-  ASSERT_OK(WaitFor(
-      [&catalog_mgr] { return catalog_mgr.AreTabletReportsComplete(); }, 30s * kTimeMultiplier,
-      "Replica maps trusted"));
-
-  master::MasterClusterClient cluster_client(master::MasterClusterProxy(
-      proxy_cache_.get(), mini_master->bound_rpc_addr()));
-  ASSERT_OK(cluster_client.BlacklistHost(
-      HostPortPB(drained_ts->GetRegistration().private_rpc_addresses(0))));
-  const auto config = ASSERT_RESULT(cluster_client.GetMasterClusterConfig());
-  ASSERT_EQ(config.server_blacklist().initial_replica_load(), 0);
-  master::MasterClusterProxy proxy(proxy_cache_.get(), mini_master->bound_rpc_addr());
-  master::GetLoadMovePercentRequestPB req;
-  master::GetLoadMovePercentResponsePB resp;
-  rpc::RpcController rpc;
-  rpc.set_timeout(30s * kTimeMultiplier);
-  ASSERT_OK(proxy.GetLoadMoveCompletion(req, &resp, &rpc));
-  ASSERT_FALSE(resp.has_error()) << resp.error().DebugString();
-  ASSERT_EQ(resp.percent(), 100);
-  ASSERT_EQ(
-      catalog_mgr.GetDrainedBlacklistedTServers(),
-      std::vector<std::string>{drained_ts->permanent_uuid()});
 }
 
 TEST_F(MasterHeartbeatITest, ZeroLoadCompletionKeepsDefaultBehavior) {
@@ -794,7 +514,7 @@ TEST_F(MasterHeartbeatITest, ZeroLoadCompletionKeepsDefaultBehavior) {
   master::GetLoadMovePercentResponsePB resp;
   rpc::RpcController rpc;
   rpc.set_timeout(1s * kTimeMultiplier);
-  ASSERT_FALSE(FLAGS_send_blacklisted_tservers_on_heartbeat);
+  ASSERT_FALSE(FLAGS_send_removed_tservers_on_heartbeat);
   ASSERT_OK(proxy.GetLoadMoveCompletion(master::GetLoadMovePercentRequestPB(), &resp, &rpc));
   ASSERT_FALSE(resp.has_error()) << resp.DebugString();
   ASSERT_EQ(resp.percent(), 100);
@@ -802,7 +522,7 @@ TEST_F(MasterHeartbeatITest, ZeroLoadCompletionKeepsDefaultBehavior) {
   // A heartbeat wait would time out: zero initial leader load must return immediately with
   // either setting of the new hint flag.
   for (const bool send_hint : {false, true}) {
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_send_blacklisted_tservers_on_heartbeat) = send_hint;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_send_removed_tservers_on_heartbeat) = send_hint;
     resp.Clear();
     rpc.Reset();
     rpc.set_timeout(1s * kTimeMultiplier);
@@ -2083,6 +1803,254 @@ TEST_F_EX(MasterHeartbeatITest, ReplacedTabletLeavesReplicaLoad, ReplacedTabletR
   ASSERT_OK(WaitFor(
       [master]() -> Result<bool> { return master::ReplicaLoadMatchesReplicaMaps(master); },
       kTimeout, "Replaced tablet left the count"));
+}
+
+class RemovedTServerHeartbeatTest : public MasterHeartbeatITest {
+ public:
+  size_t num_tablet_servers() override { return 1; }
+  bool enable_ysql() override { return false; }
+
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_allow_encryption_at_rest) = false;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_master_enable_universe_uuid_heartbeat_check) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_persist_tserver_registry) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_replication_factor) = 1;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_heartbeat_interval_ms) = 100;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_send_removed_tservers_on_heartbeat) = true;
+    MasterHeartbeatITest::SetUp();
+    desc_ = ASSERT_RESULT(mini_cluster_->WaitForTabletServerCount(1, true))[0];
+  }
+
+  master::TSHeartbeatRequestPB Request() {
+    master::TSHeartbeatRequestPB req;
+    *req.mutable_common() = MakeTSToMasterCommonPB(*desc_, std::nullopt);
+    req.set_universe_uuid(CHECK_RESULT(
+        mini_cluster_->mini_master()->catalog_manager().GetClusterConfig()).universe_uuid());
+    return req;
+  }
+
+  Result<master::TSHeartbeatResponsePB> Send(
+      const master::TSHeartbeatRequestPB& req, MonoDelta timeout) {
+    master::MasterHeartbeatProxy proxy(
+        proxy_cache_.get(), mini_cluster_->mini_master()->bound_rpc_addr());
+    rpc::RpcController rpc;
+    rpc.set_timeout(timeout);
+    master::TSHeartbeatResponsePB resp;
+    RETURN_NOT_OK(proxy.TSHeartbeat(req, &resp, &rpc));
+    return resp;
+  }
+
+  Result<master::TSHeartbeatResponsePB> Send(const master::TSHeartbeatRequestPB& req) {
+    return Send(req, 10s * kTimeMultiplier);
+  }
+
+  void TestTimedOutHeartbeat(bool expire_before_take) {
+    const auto* pause_point = expire_before_take
+        ? "MasterHeartbeatService::BeforeRemovedTServers"
+        : "MasterHeartbeatService::RemovedTServersTaken";
+    mini_cluster_->mini_tablet_server(0)->server()->heartbeater()->Shutdown();
+    desc_->EnqueueRemovedTServer("lost");
+    CountDownLatch paused(1), release(1), released(1);
+    std::atomic<bool> first{true};
+    CoarseTimePoint server_deadline;
+    auto* sync_point = SyncPoint::GetInstance();
+    auto cleanup = ScopeExit([&] {
+      sync_point->DisableProcessing();
+      sync_point->ClearAllCallBacks();
+    });
+    sync_point->SetCallBack(pause_point, [&](void* arg) {
+      if (first.exchange(false)) {
+        if (expire_before_take) {
+          server_deadline = static_cast<rpc::RpcContext*>(arg)->GetClientDeadline();
+        } else {
+          ASSERT_EQ(arg, desc_.get());
+        }
+        paused.CountDown();
+        release.Wait();
+        released.CountDown();
+      }
+    });
+    sync_point->EnableProcessing();
+    std::promise<Result<master::TSHeartbeatResponsePB>> result;
+    auto future = result.get_future();
+    const auto req = Request();
+    TestThreadHolder threads;
+    auto unblock = ScopeExit([&] { release.CountDown(); });
+    threads.AddThreadFunctor([&] { result.set_value(Send(req, 1s * kTimeMultiplier)); });
+    ASSERT_TRUE(paused.WaitFor(10s * kTimeMultiplier));
+    desc_->EnqueueRemovedTServer("later");
+    ASSERT_OK(Wait(future, CoarseMonoClock::Now() + 10s * kTimeMultiplier));
+    const auto lost_response = future.get();
+    ASSERT_NOK(lost_response);
+    ASSERT_TRUE(lost_response.status().IsTimedOut());
+    if (expire_before_take) {
+      ASSERT_OK(WaitFor([&] { return CoarseMonoClock::Now() >= server_deadline; },
+                        10s * kTimeMultiplier, "Server heartbeat deadline expires"));
+    }
+    release.CountDown();
+    ASSERT_TRUE(released.WaitFor(10s * kTimeMultiplier));
+    threads.JoinAll();
+    for (int attempt = 0; attempt != 3; ++attempt) {
+      const auto next = ASSERT_RESULT(Send(req));
+      ASSERT_FALSE(next.has_error());
+      std::set<std::string> expected{"later"};
+      if (attempt < (expire_before_take ? 3 : 2)) {
+        expected.insert("lost");
+      }
+      ASSERT_EQ((std::set<std::string>(next.removed_tserver_uuids().begin(),
+                                       next.removed_tserver_uuids().end())), expected);
+    }
+    ASSERT_TRUE(ASSERT_RESULT(Send(req)).removed_tserver_uuids().empty());
+  }
+
+ protected:
+  master::TSDescriptorPtr desc_;
+};
+
+TEST_F(RemovedTServerHeartbeatTest, EarlyRepliesPreserveHintsAndNormalRepliesRepeatThreeTimes) {
+  mini_cluster_->mini_tablet_server(0)->server()->heartbeater()->Shutdown();
+  desc_->EnqueueRemovedTServer("victim-1");
+  desc_->EnqueueRemovedTServer("victim-2");
+  desc_->EnqueueRemovedTServer("victim-1");
+  auto req = Request();
+  req.mutable_common()->mutable_ts_instance()->set_instance_seqno(desc_->latest_seqno() + 1);
+  const auto early = ASSERT_RESULT(Send(req));
+  ASSERT_TRUE(early.needs_reregister());
+  ASSERT_TRUE(early.removed_tserver_uuids().empty());
+
+  req = Request();
+  req.set_universe_uuid(Uuid::Generate().ToString());
+  ASSERT_NOK(Send(req));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_send_removed_tservers_on_heartbeat) = false;
+  for (int attempt = 0; attempt != 3; ++attempt) {
+    const auto normal = ASSERT_RESULT(Send(Request()));
+    ASSERT_FALSE(normal.has_error());
+    ASSERT_FALSE(normal.needs_reregister());
+    ASSERT_EQ((std::set<std::string>(normal.removed_tserver_uuids().begin(),
+                                     normal.removed_tserver_uuids().end())),
+              (std::set<std::string>{"victim-1", "victim-2"}));
+  }
+  const auto next = ASSERT_RESULT(Send(Request()));
+  ASSERT_TRUE(next.removed_tserver_uuids().empty());
+}
+
+TEST_F(RemovedTServerHeartbeatTest, LostReplyIsRetriedAndNewHintsHaveIndependentBudgets) {
+  ASSERT_NO_FATALS(TestTimedOutHeartbeat(/* expire_before_take= */ false));
+}
+
+TEST_F(RemovedTServerHeartbeatTest, ExpiredReplyPreservesAllAttempts) {
+  ASSERT_NO_FATALS(TestTimedOutHeartbeat(/* expire_before_take= */ true));
+}
+
+TEST_F(RemovedTServerHeartbeatTest, DescriptorReplacementLosesPendingHints) {
+  mini_cluster_->mini_tablet_server(0)->server()->heartbeater()->Shutdown();
+  desc_->EnqueueRemovedTServer("victim");
+  const auto uuid = desc_->permanent_uuid();
+  ASSERT_OK(mini_cluster_->mini_master()->Restart(true));
+  auto replacement = ASSERT_RESULT(mini_cluster_->mini_master()->ts_manager().LookupTSByUUID(uuid));
+  ASSERT_NE(replacement.get(), desc_.get());
+  ASSERT_TRUE(replacement->TakeRemovedTServers().empty());
+  ASSERT_EQ(desc_->TakeRemovedTServers(), std::set<std::string>{"victim"});
+}
+
+TEST_F(RemovedTServerHeartbeatTest, ConsumerAcceptsOnlySuccessfulNormalReplies) {
+  auto* server = mini_cluster_->mini_tablet_server(0)->server();
+  auto* shared_client = server->client_future().get();
+  ASSERT_NE(shared_client, nullptr);
+  ASSERT_EQ(server->GetUniverseKeyManager(), nullptr);
+  std::atomic<size_t> responses{0};
+  std::mutex mutex;
+  std::map<std::string, int> received, applied;
+  int64_t polling_thread = 0;
+  auto* sync_point = SyncPoint::GetInstance();
+  auto cleanup = ScopeExit([&] {
+    sync_point->DisableProcessing();
+    sync_point->ClearAllCallBacks();
+  });
+  sync_point->SetCallBack("Heartbeater::HeartbeatResponse", [&](void* arg) {
+    auto& resp = *static_cast<master::TSHeartbeatResponsePB*>(arg);
+    responses.fetch_add(1);
+    if (resp.removed_tserver_uuids().empty()) {
+      return;
+    }
+    std::lock_guard lock(mutex);
+    polling_thread = Thread::CurrentThreadId();
+    ASSERT_EQ(resp.removed_tserver_uuids_size(), 1);
+    const auto& hint = resp.removed_tserver_uuids(0);
+    ++received[hint];
+    if (hint == "error") {
+      resp.mutable_error()->set_code(master::MasterErrorPB::INTERNAL_ERROR);
+      StatusToPB(STATUS(IllegalState, "test heartbeat error"),
+                 resp.mutable_error()->mutable_status());
+    } else if (hint == "non-leader") {
+      resp.set_leader_master(false);
+    } else if (hint == "register") {
+      resp.set_needs_reregister(true);
+    } else if (hint == "handler-error") {
+      // Encryption is disabled, so SetUniverseKeyRegistry rejects this before hint application.
+      resp.mutable_universe_key_registry();
+    } else if (hint == "full-report") {
+      resp.set_needs_full_tablet_report(true);
+    }
+  });
+  sync_point->SetCallBack("MetaCache::InvalidateTServerReplicas:Done", [&](void* arg) {
+    const auto& data = *static_cast<client::internal::MetaCache::InvalidationTestData*>(arg);
+    if (data.client != shared_client) {
+      return;
+    }
+    std::lock_guard lock(mutex);
+    ASSERT_EQ(Thread::CurrentThreadId(), polling_thread);
+    for (const auto& uuid : data.ts_uuids) {
+      ++applied[uuid];
+    }
+  });
+  sync_point->EnableProcessing();
+  for (const auto& hint : {"error", "non-leader", "register", "handler-error", "full-report",
+                           "normal"}) {
+    desc_->EnqueueRemovedTServer(hint);
+    server->heartbeater()->TriggerASAP();
+    ASSERT_OK(WaitFor([&] {
+      std::lock_guard lock(mutex);
+      return received[hint] == 3;
+    }, 10s * kTimeMultiplier, "Receive removal hint"));
+    const auto observed = responses.load();
+    ASSERT_OK(WaitFor([&] { return responses.load() > observed; },
+                      10s * kTimeMultiplier, "Finish handling the preceding response"));
+  }
+  std::lock_guard lock(mutex);
+  for (const auto& [hint, count] : received) {
+    ASSERT_EQ(count, 3) << hint;
+  }
+  ASSERT_EQ(applied, (std::map<std::string, int>{{"full-report", 3}, {"normal", 3}}));
+}
+
+class RemovedTServerConsumerTest : public YBTest {};
+
+TEST_F(RemovedTServerConsumerTest, UnreadyAndNullClientsDropHints) {
+  class ServerWithClientFuture : public tserver::TabletServer {
+   public:
+    ServerWithClientFuture(
+        const tserver::TabletServerOptions& options,
+        const std::shared_future<client::YBClient*>& future)
+        : TabletServer(options), future_(future) {}
+    const std::shared_future<client::YBClient*>& client_future() const override { return future_; }
+   private:
+    std::shared_future<client::YBClient*> future_;
+  };
+  std::promise<client::YBClient*> promise;
+  auto options = ASSERT_RESULT(tserver::TabletServerOptions::CreateTabletServerOptions());
+  ServerWithClientFuture server(options, promise.get_future().share());
+  CountDownLatch completed(1);
+  TestThreadHolder threads;
+  threads.AddThreadFunctor([&] {
+    server.InvalidateTServerReplicas({"victim"});
+    completed.CountDown();
+  });
+  const bool nonblocking = completed.WaitFor(1s * kTimeMultiplier);
+  promise.set_value(nullptr);
+  threads.JoinAll();
+  ASSERT_TRUE(nonblocking);
+  server.InvalidateTServerReplicas({"victim"});
 }
 
 }  // namespace yb::integration_tests

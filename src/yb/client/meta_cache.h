@@ -32,7 +32,6 @@
 // This module is internal to the client and not a public API.
 #pragma once
 
-#include <atomic>
 #include <shared_mutex>
 #include <map>
 #include <string>
@@ -86,6 +85,7 @@ namespace client {
 
 class ClientTest_TestMasterLookupPermits_Test;
 class ClientTest_TestMetacacheRefreshWhenSentToWrongLeader_Test;
+class MetaCacheInvalidationTest;
 class YBClient;
 class YBTable;
 
@@ -167,15 +167,6 @@ class RemoteTabletServer {
 
   std::string TEST_PlacementZone() const;
 
-  // Survives metadata refreshes until a heartbeat releases the tserver from the drained set.
-  bool drained() const {
-    return drained_.load(std::memory_order_acquire);
-  }
-
-  void set_drained(bool drained) {
-    drained_.store(drained, std::memory_order_release);
-  }
-
  private:
   mutable rw_spinlock mutex_;
   const std::string uuid_;
@@ -187,40 +178,25 @@ class RemoteTabletServer {
   ::yb::HostPort proxy_endpoint_;
   const tserver::LocalTabletServer* const local_tserver_ = nullptr;
   scoped_refptr<EventStats> dns_resolve_stats_;
-  std::atomic<bool> drained_{false};
 
   DISALLOW_COPY_AND_ASSIGN(RemoteTabletServer);
 };
-
-YB_STRONGLY_TYPED_BOOL(PermanentFailure);
 
 struct RemoteReplica {
   RemoteTabletServer* ts;
   PeerRole role;
   MonoTime last_failed_time = MonoTime::kUninitialized;
-  // Not retried after retry_failed_replica_ms; cleared only by replacing this replica.
-  bool permanent_failure = false;
   // The state of this replica. Only updated after calling GetTabletStatus.
   tablet::RaftGroupStatePB state = tablet::RaftGroupStatePB::UNKNOWN;
 
-  // Late master or Raft metadata must not resurrect a replica swept by an earlier drain hint.
   RemoteReplica(RemoteTabletServer* ts_, PeerRole role_)
-      : ts(ts_), role(role_) {
-    if (ts_->drained()) {
-      MarkFailed(PermanentFailure::kTrue);
-    }
-  }
+      : ts(ts_), role(role_) {}
 
-  void MarkFailed(PermanentFailure permanent = PermanentFailure::kFalse) {
+  void MarkFailed() {
     last_failed_time = MonoTime::Now();
-    permanent_failure = permanent_failure || permanent;
   }
 
-  // The deferred clear of an expired transient failure must not undo an intervening drain mark.
   void ClearFailed() {
-    if (permanent_failure) {
-      return;
-    }
     last_failed_time = MonoTime::kUninitialized;
   }
 
@@ -325,12 +301,9 @@ class RemoteTablet : public RefCountedThreadSafe<RemoteTablet> {
   // Mark any replicas of this tablet hosted by 'ts' as failed. They will
   // not be returned in future cache lookups.
   //
-  // The provided status is used for logging. A permanent failure is not retried after
-  // retry_failed_replica_ms; see RemoteReplica::permanent_failure.
+  // The provided status is used for logging.
   // Returns true if 'ts' was found among this tablet's replicas, false if not.
-  bool MarkReplicaFailed(
-      RemoteTabletServer *ts, const Status& status,
-      PermanentFailure permanent = PermanentFailure::kFalse);
+  bool MarkReplicaFailed(RemoteTabletServer *ts, const Status& status);
 
   // Return the number of failed replicas for this tablet.
   int GetNumFailedReplicas() const;
@@ -392,6 +365,8 @@ class RemoteTablet : public RefCountedThreadSafe<RemoteTablet> {
   // Mark the specified tablet server as a follower in the cache.
   bool MarkTServerAsFollower(const RemoteTabletServer* server);
 
+  bool RemoveTServerReplicas(const std::unordered_set<RemoteTabletServer*>& servers);
+
   // Return stringified representation of the list of replicas for this tablet.
   std::string ReplicasAsString() const;
 
@@ -423,6 +398,7 @@ class RemoteTablet : public RefCountedThreadSafe<RemoteTablet> {
 
  private:
   FRIEND_TEST(client::ClientTest, TestMetacacheRefreshWhenSentToWrongLeader);
+  friend class client::MetaCacheInvalidationTest;
 
   // Same as ReplicasAsString(), except that the caller must hold mutex_.
   std::string ReplicasAsStringUnlocked() const;
@@ -442,6 +418,8 @@ class RemoteTablet : public RefCountedThreadSafe<RemoteTablet> {
   mutable rw_spinlock mutex_;
   bool stale_;
   bool is_split_ = false;
+  // Preserve nonlocal placement evidence until metadata replaces the replica list.
+  bool has_invalidated_nonlocal_replica_ GUARDED_BY(mutex_) = false;
 
   // The UUID of the current leader replica.
   // Invariant: equal to the UUID of the replica in replicas_ with the role LEADER or "" if there is
@@ -453,8 +431,7 @@ class RemoteTablet : public RefCountedThreadSafe<RemoteTablet> {
   // refreshed when we next try a partial update because of stale leadership or raft config.
   // Written only under mutex_; atomic so it is readable without the lock.
   std::atomic<int64_t> raft_config_opid_index_;
-  // Can be updated only when remote tablet is refreshed after a lookup to master or via a
-  // TabletConsensusInfo piggybacked from a response.
+  // Replaced by master/Raft refresh; advisory removal hints can erase entries in between.
   std::vector<std::shared_ptr<RemoteReplica>> replicas_;
   PartitionListVersion last_known_partition_list_version_ = 0;
 
@@ -668,22 +645,21 @@ class MetaCache : public RefCountedThreadSafe<MetaCache> {
   }
 
   // Mark any replicas of any tablets hosted by 'ts' as failed. They will
-  // not be returned in future cache lookups. Permanent marks require ts to still be drained.
-  void MarkTSFailed(
-      RemoteTabletServer* ts, const Status& status,
-      PermanentFailure permanent = PermanentFailure::kFalse);
+  // not be returned in future cache lookups.
+  void MarkTSFailed(RemoteTabletServer* ts, const Status& status);
 
   // For each tserver UUID in the given list, mark any replicas hosted by that tserver as
   // followers across all cached tablets. Used to proactively demote leaders on
   // leader-blacklisted tservers.
   void MarkTServersAsFollowers(const std::vector<std::string>& ts_uuids);
 
-  // Permanently fail replicas on drained tservers, including those introduced by later metadata.
-  // Release a UUID only when absent from 'drained' and present in 'live': an empty post-failover
-  // hint must not resurrect a dead server. During failover, live UUIDs can be released, allowing
-  // stale metadata to restore routing until hints resume. The local tserver is ignored.
-  void UpdateDrainedTServers(
-      const std::vector<std::string>& drained, const std::vector<std::string>& live);
+  void InvalidateTServerReplicas(const std::vector<std::string>& ts_uuids);
+
+  struct InvalidationTestData {
+    YBClient* client;
+    const std::vector<std::string>& ts_uuids;
+    const std::vector<TabletId>& changed_tablets;
+  };
 
   // Acquire or release a permit to perform a (slow) master lookup.
   //
@@ -736,6 +712,7 @@ class MetaCache : public RefCountedThreadSafe<MetaCache> {
 
   FRIEND_TEST(client::ClientTest, TestMasterLookupPermits);
   FRIEND_TEST(client::ClientTest, TestMetacacheRefreshWhenSentToWrongLeader);
+  friend class client::MetaCacheInvalidationTest;
 
   // Lookup the given tablet by partition_start_key, only consulting local information.
   // Returns true and sets *remote_tablet if successful.
@@ -846,9 +823,6 @@ class MetaCache : public RefCountedThreadSafe<MetaCache> {
   // evict entries from this map until the MetaCache is destructed. So, no need to use
   // shared_ptr, etc.
   TabletServerMap ts_cache_ GUARDED_BY(mutex_);
-
-  // Includes unseen UUIDs and dead servers no longer advertised; mirrored into cached tservers.
-  std::unordered_set<std::string> drained_tserver_uuids_ GUARDED_BY(mutex_);
 
   // Local tablet server.
   RemoteTabletServer* local_tserver_ = nullptr;

@@ -440,6 +440,7 @@ Status RemoteTablet::RefreshFromRaftConfigIfNewer(
     new_replicas.emplace_back(std::make_shared<RemoteReplica>((*tserver).get(), role));
   }
   replicas_ = std::move(new_replicas);
+  has_invalidated_nonlocal_replica_ = false;
   const auto new_opid_index = consensus_state.config().committed_op_index();
   raft_config_opid_index_.store(new_opid_index);
   VLOG(1) << "Raft config refresh succeeded with opid_index: " << new_opid_index
@@ -483,6 +484,7 @@ void RemoteTablet::Refresh(
     ++lookups_without_new_replicas_;
   }
   stale_ = false;
+  has_invalidated_nonlocal_replica_ = false;
   full_refresh_time_.store(MonoTime::Now(), std::memory_order_release);
 }
 
@@ -506,16 +508,14 @@ bool RemoteTablet::is_split() const {
   return is_split_;
 }
 
-bool RemoteTablet::MarkReplicaFailed(
-    RemoteTabletServer *ts, const Status& status, PermanentFailure permanent) {
+bool RemoteTablet::MarkReplicaFailed(RemoteTabletServer *ts, const Status& status) {
   std::lock_guard lock(mutex_);
   VLOG_WITH_PREFIX(2) << "Current remote replicas in meta cache: "
                       << ReplicasAsStringUnlocked() << ". Replica " << ts->ToString()
-                      << " has failed" << (permanent ? " permanently: " : ": ")
-                      << status.ToString();
+                      << " has failed: " << status.ToString();
   for (auto& rep : replicas_) {
     if (rep->ts == ts) {
-      rep->MarkFailed(permanent);
+      rep->MarkFailed();
       return true;
     }
   }
@@ -659,9 +659,8 @@ void RemoteTablet::GetRemoteTabletServers(
                 // Should continue here because otherwise failed state will be cleared.
                 continue;
               }
-            } else if (replica->permanent_failure ||
-                       (MonoTime::Now() - replica->last_failed_time) <
-                           FLAGS_retry_failed_replica_ms * 1ms) {
+            } else if ((MonoTime::Now() - replica->last_failed_time) <
+                       FLAGS_retry_failed_replica_ms * 1ms) {
               continue;
             }
             break;
@@ -702,9 +701,12 @@ void RemoteTablet::GetRemoteTabletServers(
 }
 
 bool RemoteTablet::IsLocalRegion() {
-  auto tservers = GetRemoteTabletServers(internal::IncludeFailedReplicas::kTrue);
-  for (const auto &tserver : tservers) {
-    if (!tserver->IsLocalRegion()) {
+  SharedLock lock(mutex_);
+  if (has_invalidated_nonlocal_replica_) {
+    return false;
+  }
+  for (const auto& replica : replicas_) {
+    if (!replica->ts->IsLocalRegion()) {
       return false;
     }
   }
@@ -739,6 +741,24 @@ bool RemoteTablet::MarkTServerAsFollower(const RemoteTabletServer* server) {
   }
   VLOG_WITH_PREFIX(3) << "Latest replicas: " << ReplicasAsStringUnlocked();
   return found;
+}
+
+bool RemoteTablet::RemoveTServerReplicas(const std::unordered_set<RemoteTabletServer*>& servers) {
+  std::lock_guard lock(mutex_);
+  const auto old_size = replicas_.size();
+  std::erase_if(replicas_, [&](const auto& replica) REQUIRES(mutex_) {
+    if (!servers.contains(replica->ts)) {
+      return false;
+    }
+    if (!replica->ts->IsLocalRegion()) {
+      has_invalidated_nonlocal_replica_ = true;
+    }
+    if (current_leader_uuid_ == replica->ts->permanent_uuid()) {
+      current_leader_uuid_.clear();
+    }
+    return true;
+  });
+  return replicas_.size() != old_size;
 }
 
 std::string RemoteTablet::current_leader_uuid() const {
@@ -794,8 +814,6 @@ void RemoteTablet::AddReplicasAsJson(JsonWriter* writer) const {
       writer->String(PeerRole_Name(replica->role));
       writer->String("failure_status");
       writer->String(replica->Failed() ? "FAILED" : "OK");
-      writer->String("permanent_failure");
-      writer->Bool(replica->permanent_failure);
       writer->String("last_failed_time");
       writer->String(replica->last_failed_time.ToFormattedString());
       writer->String("last_failed_time_in_ns");
@@ -856,9 +874,7 @@ void MetaCache::UpdateTabletServerUnlocked(const master::TSInfoPB& pb) {
   }
 
   VLOG_WITH_PREFIX(1) << "Client caching new TabletServer from Master TSInfo " << permanent_uuid;
-  auto ts = std::make_unique<RemoteTabletServer>(pb);
-  ts->set_drained(drained_tserver_uuids_.contains(permanent_uuid));
-  CHECK(ts_cache_.emplace(permanent_uuid, std::move(ts)).second);
+  CHECK(ts_cache_.emplace(permanent_uuid, std::make_unique<RemoteTabletServer>(pb)).second);
 }
 
 template <class RaftPB>
@@ -875,13 +891,9 @@ template <class RaftPB>
 Status MetaCache::InsertMissingTabletServersFromRaftPeersUnlocked(const RaftPB& raft_config) {
   for (const auto& peer : raft_config.peers()) {
     std::string_view permanent_uuid(peer.permanent_uuid());
-    if (ts_cache_.contains(permanent_uuid)) {
-      continue;
+    if (ts_cache_.emplace(permanent_uuid, std::make_unique<RemoteTabletServer>(peer)).second) {
+      VLOG_WITH_PREFIX(1) << "Client caching new TabletServer from Raft Peer " << permanent_uuid;
     }
-    auto ts = std::make_unique<RemoteTabletServer>(peer);
-    ts->set_drained(drained_tserver_uuids_.contains(std::string(permanent_uuid)));
-    CHECK(ts_cache_.emplace(permanent_uuid, std::move(ts)).second);
-    VLOG_WITH_PREFIX(1) << "Client caching new TabletServer from Raft Peer " << permanent_uuid;
   }
   return Status::OK();
 }
@@ -2549,15 +2561,10 @@ void MetaCache::RefreshTablePartitions(
   });
 }
 
-void MetaCache::MarkTSFailed(
-    RemoteTabletServer* ts, const Status& status, PermanentFailure permanent) {
+void MetaCache::MarkTSFailed(RemoteTabletServer* ts,
+                             const Status& status) {
+  LOG_WITH_PREFIX(INFO) << "Marking tablet server " << ts->ToString() << " as failed.";
   SharedLock<decltype(mutex_)> lock(mutex_);
-  // A newer heartbeat may have released this UUID after the drain sweep was scheduled.
-  if (permanent && !ts->drained()) {
-    return;
-  }
-  LOG_WITH_PREFIX(INFO) << "Marking tablet server " << ts->ToString() << " as "
-                        << (permanent ? "permanently " : "") << "failed.";
 
   Status ts_status = status.CloneAndPrepend("TS failed");
 
@@ -2565,63 +2572,7 @@ void MetaCache::MarkTSFailed(
   for (const auto& tablet : tablets_by_id_) {
     // We just loop on all tablets; if a tablet does not have a replica on this
     // TS, MarkReplicaFailed() returns false and we ignore the return value.
-    tablet.second->MarkReplicaFailed(ts, ts_status, permanent);
-  }
-}
-
-void MetaCache::UpdateDrainedTServers(
-    const std::vector<std::string>& drained, const std::vector<std::string>& live) {
-  std::unordered_set<std::string_view> drained_set;
-  auto no_longer_drained = [&](const std::string& uuid) REQUIRES_SHARED(mutex_) {
-    return drained_tserver_uuids_.contains(uuid) && !drained_set.contains(uuid);
-  };
-  {
-    SharedLock lock(mutex_);
-    if (drained.empty() && drained_tserver_uuids_.empty()) {
-      return;
-    }
-    drained_set.insert(drained.begin(), drained.end());
-    const bool has_new = std::any_of(drained.begin(), drained.end(), [&](const auto& uuid)
-        REQUIRES_SHARED(mutex_) {
-      return (!local_tserver_ || uuid != local_tserver_->permanent_uuid()) &&
-          !drained_tserver_uuids_.contains(uuid);
-    });
-    if (!has_new && (drained_tserver_uuids_.empty() ||
-                    std::none_of(live.begin(), live.end(), no_longer_drained))) {
-      return;
-    }
-  }
-  // Entries are never removed from ts_cache_, so these pointers stay valid after unlocking.
-  std::vector<RemoteTabletServer*> newly_drained;
-  {
-    std::lock_guard lock(mutex_);
-    for (const auto& uuid : drained) {
-      auto it = ts_cache_.find(uuid);
-      if (it != ts_cache_.end() && it->second.get() == local_tserver_) {
-        continue;
-      }
-      if (!drained_tserver_uuids_.insert(uuid).second) {
-        continue;
-      }
-      if (it != ts_cache_.end()) {
-        it->second->set_drained(true);
-        newly_drained.push_back(it->second.get());
-      }
-    }
-    for (const auto& uuid : live) {
-      if (!no_longer_drained(uuid)) {
-        continue;
-      }
-      drained_tserver_uuids_.erase(uuid);
-      if (auto it = ts_cache_.find(uuid); it != ts_cache_.end()) {
-        it->second->set_drained(false);
-      }
-    }
-  }
-  const auto status =
-      STATUS(ServiceUnavailable, "Tablet server is blacklisted and hosts no tablets");
-  for (auto* ts : newly_drained) {
-    MarkTSFailed(ts, status, PermanentFailure::kTrue);
+    tablet.second->MarkReplicaFailed(ts, ts_status);
   }
 }
 
@@ -2639,6 +2590,43 @@ void MetaCache::MarkTServersAsFollowers(const std::vector<std::string>& ts_uuids
     for (const auto& tablet : tablets_by_id_) {
       tablet.second->MarkTServerAsFollower(ts);
     }
+  }
+}
+
+void MetaCache::InvalidateTServerReplicas(const std::vector<std::string>& ts_uuids) {
+  if (ts_uuids.empty()) {
+    return;
+  }
+  const bool collect_tablets = SyncPoint::GetInstance()->IsEnabled();
+  std::vector<TabletId> changed_tablets;
+  size_t affected_tablets = 0;
+  {
+    SharedLock lock(mutex_);
+    // Invokers retain raw server pointers, so ts_cache_ continues to own every server.
+    std::unordered_set<RemoteTabletServer*> servers;
+    for (const auto& uuid : ts_uuids) {
+      auto it = ts_cache_.find(uuid);
+      if (it != ts_cache_.end()) {
+        servers.insert(it->second.get());
+      }
+    }
+    if (!servers.empty()) {
+      for (const auto& [id, tablet] : tablets_by_id_) {
+        if (tablet->RemoveTServerReplicas(servers)) {
+          ++affected_tablets;
+          if (collect_tablets) {
+            changed_tablets.push_back(id);
+          }
+        }
+      }
+    }
+  }
+  LOG_IF_WITH_PREFIX(INFO, affected_tablets > 0)
+      << "Invalidated replicas for removed tservers " << AsString(ts_uuids)
+      << " in " << affected_tablets << " cached tablets";
+  if (collect_tablets) {
+    InvalidationTestData data{client_, ts_uuids, changed_tablets};
+    TEST_SYNC_POINT_CALLBACK("MetaCache::InvalidateTServerReplicas:Done", &data);
   }
 }
 
@@ -2750,7 +2738,7 @@ std::string RemoteReplica::ToString() const {
   return Format("$0 ($1, $2)",
                 ts->permanent_uuid(),
                 PeerRole_Name(role),
-                Failed() ? (permanent_failure ? "PERMANENTLY_FAILED" : "FAILED") : "OK");
+                Failed() ? "FAILED" : "OK");
 }
 
 std::string LookupContext::ToString() const {

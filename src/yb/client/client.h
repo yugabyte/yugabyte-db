@@ -1192,10 +1192,8 @@ class YBClient {
 
   void MarkTServersAsFollowers(const std::vector<std::string>& ts_uuids);
 
-  // Applies drain hints to the shared client's cached replicas. A live tserver absent from the
-  // hint can be used again after a metadata refresh. See MetaCache::UpdateDrainedTServers.
-  void UpdateDrainedTServers(
-      const std::vector<std::string>& drained, const std::vector<std::string>& live);
+  // Erases currently cached replicas; ordinary metadata refresh may restore them.
+  void InvalidateTServerReplicas(const std::vector<std::string>& ts_uuids);
 
   // Uses the TabletConsensusInfo piggybacked from a response to
   // refresh a RemoteTablet in metacache. Returns true if the
@@ -1231,12 +1229,12 @@ class YBClient {
   friend class internal::AsyncRpc;
   friend class internal::TabletInvoker;
   friend class internal::ClientMasterRpcBase;
+  friend class MetaCacheInvalidationTest;
   friend class PlacementInfoTest;
   friend class XClusterClient;
   friend class XClusterRemoteClientHolder;
 
   FRIEND_TEST(ClientTest, TestGetTabletServerBlacklist);
-  FRIEND_TEST(ClientTest, TestDrainedTServerReplicasStayFailedAcrossRefresh);
   FRIEND_TEST(ClientTest, TestMasterDown);
   FRIEND_TEST(ClientTest, TestMasterLookupPermits);
   FRIEND_TEST(ClientTest, MetaCacheIgnoreNonTargetTable);

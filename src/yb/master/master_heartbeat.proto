@@ -413,9 +413,13 @@ message TSHeartbeatResponsePB {
   // of this duration from when the TServer sent the heartbeat request.
   optional uint32 xcluster_guarded_lease_duration_ms = 36;
 
-  // Blacklisted tservers absent from all non-deleted tablets' replica maps. Repeated every
-  // heartbeat while the condition holds so recipients can exclude stale cached replicas.
-  repeated string blacklisted_tservers_with_no_tablets = 38;
+  reserved 38;
+  reserved "blacklisted_tservers_with_no_tablets";
+
+  // Advisory invalidation of cached replicas after explicit tserver removal, repeated for up to
+  // three response attempts without acknowledgment. This is not a membership list or permanent
+  // exclusion; metadata may restore replicas.
+  repeated string removed_tserver_uuids = 39;
 }
 
 service MasterHeartbeat {

@@ -67,6 +67,7 @@
 #include "yb/util/slice.h"
 #include "yb/util/status.h"
 #include "yb/util/status_format.h"
+#include "yb/util/sync_point.h"
 
 using namespace std::literals;
 
@@ -427,6 +428,7 @@ Status HeartbeatPoller::TryHeartbeat() {
     master::TSHeartbeatResponsePB resp;
     RETURN_NOT_OK_PREPEND(proxy_->TSHeartbeat(req, &resp, &rpc),
                           "Failed to send heartbeat");
+    TEST_SYNC_POINT_CALLBACK("Heartbeater::HeartbeatResponse", &resp);
     MonoTime end_time = MonoTime::Now();
     if (!resp.universe_uuid().empty()) {
       RETURN_NOT_OK(server_.ValidateAndMaybeSetUniverseUuid(
@@ -523,18 +525,9 @@ Status HeartbeatPoller::TryHeartbeat() {
       server_.MarkTServersAsFollowers(blacklisted_uuids);
     }
 
-    // A response that asks us to re-register was built before the master knew this instance and
-    // carries none of the per-cluster lists, so it says nothing about who is drained or live.
-    if (!resp.needs_reregister()) {
-      std::vector<std::string> drained_uuids(
-          resp.blacklisted_tservers_with_no_tablets().begin(),
-          resp.blacklisted_tservers_with_no_tablets().end());
-      std::vector<std::string> live_uuids;
-      live_uuids.reserve(resp.tservers_size());
-      for (const auto& ts_info : resp.tservers()) {
-        live_uuids.push_back(ts_info.tserver_instance().permanent_uuid());
-      }
-      server_.UpdateDrainedTServers(drained_uuids, live_uuids);
+    if (!resp.needs_reregister() && !resp.removed_tserver_uuids().empty()) {
+      server_.InvalidateTServerReplicas({
+          resp.removed_tserver_uuids().begin(), resp.removed_tserver_uuids().end()});
     }
 
     // At this point we know resp is a successful heartbeat response from the master so set it as

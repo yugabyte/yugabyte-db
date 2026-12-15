@@ -2999,17 +2999,14 @@ void TabletServer::MarkTServersAsFollowers(const std::vector<std::string>& ts_uu
   client()->MarkTServersAsFollowers(ts_uuids);
 }
 
-void TabletServer::UpdateDrainedTServers(
-    const std::vector<std::string>& drained, const std::vector<std::string>& live) {
-  // Only the shared client routes to this universe's tservers; xCluster consumer clients point at
-  // the source universe, so a hint from the local master does not apply to them. Do not block the
-  // heartbeat thread on a client that is still initializing.
+void TabletServer::InvalidateTServerReplicas(const std::vector<std::string>& ts_uuids) {
+  // xCluster clients cache replicas in source universes; these hints apply to the shared client.
   const auto& future = client_future();
   if (!IsReady(future)) {
     return;
   }
   if (auto* shared_client = future.get()) {
-    shared_client->UpdateDrainedTServers(drained, live);
+    shared_client->InvalidateTServerReplicas(ts_uuids);
   }
 }
 

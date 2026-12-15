@@ -50,6 +50,7 @@
 #include "yb/util/debug/trace_event.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
+#include "yb/util/sync_point.h"
 
 DEFINE_UNKNOWN_int32(tablet_report_limit, 1000,
              "Max Number of tablets to report during a single heartbeat. "
@@ -137,11 +138,6 @@ DEFINE_RUNTIME_uint32(maximum_tablet_leader_lease_expired_secs, 2 * 60,
 DEFINE_RUNTIME_bool(use_create_table_leader_hint, true,
     "Whether the Master should hint which replica for each tablet should "
     "be leader initially on tablet creation.");
-
-DEFINE_RUNTIME_bool(send_blacklisted_tservers_on_heartbeat, false,
-    "When set, the master will send the list of blacklisted tservers that host no tablets "
-    "on the heartbeat response, so tservers can stop routing to their stale cached replicas.");
-TAG_FLAG(send_blacklisted_tservers_on_heartbeat, advanced);
 
 DEFINE_RUNTIME_bool(send_leader_blacklisted_tservers_on_heartbeat, true,
     "When set, the master will send the list of leader-blacklisted tservers with no leaders "
@@ -483,6 +479,7 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
 
 
   int64_t leader_term;
+  TSDescriptorPtr ts_desc;
   {
     // If CatalogManager is not initialized don't even know whether or not we will
     // be a leader (so we can't tell whether or not we can accept tablet reports).
@@ -518,7 +515,7 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
     if (!desc_result.ok()) {
       return;
     }
-    TSDescriptorPtr& ts_desc = *desc_result;
+    ts_desc = *desc_result;
 
     // Correctness requires that this occur after UpdateAndReturnTSDescriptorOrRespond.
     auto fill_status = catalog_manager_->GetXClusterManager()->FillXClusterGuardedInfo(
@@ -629,13 +626,6 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
       }
     }
 
-    // Repeat until removal so lost responses and temporarily unavailable recipients can catch up.
-    if (FLAGS_send_blacklisted_tservers_on_heartbeat) {
-      for (const auto& uuid : catalog_manager_->GetDrainedBlacklistedTServers()) {
-        resp->add_blacklisted_tservers_with_no_tablets(uuid);
-      }
-    }
-
     uint64_t transaction_tables_version = catalog_manager_->GetTransactionTablesVersion();
     resp->set_transaction_tables_version(transaction_tables_version);
 
@@ -657,6 +647,15 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
       return;
     }
     resp->set_leader_master(true);
+
+    TEST_SYNC_POINT_CALLBACK("MasterHeartbeatService::BeforeRemovedTServers", &rpc);
+    // Do not spend attempts on responses already known to be unusable by the recipient.
+    if (rpc.GetClientDeadline() > CoarseMonoClock::Now()) {
+      for (const auto& uuid : ts_desc->TakeRemovedTServers()) {
+        resp->add_removed_tserver_uuids(uuid);
+      }
+      TEST_SYNC_POINT_CALLBACK("MasterHeartbeatService::RemovedTServersTaken", ts_desc.get());
+    }
   }
 
   rpc.RespondSuccess();
