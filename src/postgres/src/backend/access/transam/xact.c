@@ -2246,7 +2246,7 @@ YBStartTransaction(TransactionState s)
 	if (IsYugaByteEnabled())
 	{
 		YbEnableSkipIntentsForNewTransaction();
-		/* YB: a query-layer retry's new transaction keeps the old one's state */
+		/* A query-layer retry's new transaction keeps the old one's state. */
 		YbApplyRetryStartTimestamp();
 		YBInitializeTransaction();
 		YbApplyRetryCarryOver();
@@ -2929,7 +2929,6 @@ CommitTransaction(void)
 	AtEOXact_HashTables(true);
 	AtEOXact_RI(true);
 	AtEOXact_PgStat(true, is_parallel_worker);
-	YbClearReplayInput(true /* is_commit */ );
 	AtEOXact_Snapshot(true, false);
 	AtEOXact_ApplyLauncher(true);
 	AtEOXact_LogicalRepWorkers(true);
@@ -3493,7 +3492,6 @@ AbortTransaction(void)
 		AtEOXact_HashTables(false);
 		AtEOXact_RI(false);
 		AtEOXact_PgStat(false, is_parallel_worker);
-		YbClearReplayInput(false /* is_commit */ );
 		AtEOXact_ApplyLauncher(false);
 		AtEOXact_LogicalRepWorkers(false);
 		pgstat_report_xact_timestamp(0);
@@ -7493,8 +7491,8 @@ YbRegisterTxnRestartCallback(YbTxnRestartCallback callback, void *arg)
 }
 
 /*
- * YB: a query-layer retry aborts the transaction and starts a new one; the
- * new one keeps the aborted one's start time.
+ * A query-layer retry aborts the transaction and starts a new one; the new
+ * one keeps the aborted one's start time.
  */
 void
 YbSetCurrentTransactionStartTimestamp(TimestampTz xact_ts)

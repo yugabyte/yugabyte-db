@@ -120,8 +120,7 @@ TEST_F(PgInjectReadRestartTest, FanOutReadRestart) {
 // Table locks are off: with them on, the dblink session's DROP INDEX would wait for this
 // transaction's lock on t while this transaction waits for dblink_exec. The flags that require
 // table locks or DDL transaction blocks go off with them. The sequence cache is 1, so the
-// sequence's last_value counts the attempts. The statement is prepared before the transaction, so
-// the transaction itself creates no prepared statement.
+// sequence's last_value counts the attempts.
 class PgRetryAfterConcurrentDdlTest : public PgMiniTestBase {
  protected:
   void SetUp() override {
@@ -186,6 +185,37 @@ TEST_F(PgRetryAfterConcurrentDdlTest, DropIndexBetweenAttempts) {
   ASSERT_OK(conn.Execute("COMMIT"));
 }
 
+// A replayed message can fail where the original did not. The failed attempt drops table u, so
+// the replayed Parse of the statement fails. That error is the reply to the client's Execute, and
+// the connection stays in step for the next statements.
+TEST_F(PgRetryAfterConcurrentDdlTest, ErrorDuringReplay) {
+  auto conn = ASSERT_RESULT(Connect());
+  const auto dblink_conn_str = Format(
+      "host=$0 port=$1 user=$2 dbname=yugabyte", pg_host_port().host(), pg_host_port().port(),
+      PGConnSettings::kDefaultUser);
+  ASSERT_OK(conn.Execute("CREATE EXTENSION dblink"));
+  ASSERT_OK(conn.Execute("CREATE TABLE u (k INT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO u VALUES (1)"));
+  ASSERT_OK(conn.Execute("CREATE SEQUENCE first_call CACHE 1"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "CREATE FUNCTION drop_table_then_fail_first_call() RETURNS int LANGUAGE plpgsql STABLE AS "
+      "$$$$ BEGIN "
+      "IF nextval('first_call') = 1 THEN "
+      "PERFORM dblink_exec('$0', 'DROP TABLE u'); "
+      "RAISE EXCEPTION 'injected kAborted' USING ERRCODE = 'YB001'; "
+      "END IF; "
+      "RETURN 1; END $$$$",
+      dblink_conn_str));
+  ASSERT_OK(conn.Execute("SET yb_max_query_layer_retries = 1"));
+
+  ASSERT_OK(conn.Execute("BEGIN ISOLATION LEVEL REPEATABLE READ"));
+  ASSERT_OK(conn.Prepare("q", "SELECT k FROM u WHERE drop_table_then_fail_first_call() = 1"));
+  ASSERT_NOK_STR_CONTAINS(conn.FetchPrepared("q"), "relation \"u\" does not exist");
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT 2")), 2);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT last_value FROM first_call")), 1);
+}
+
 // A whole-transaction retry replays the transaction's messages. These tests check which
 // transactions get replayed: each one fails its statement's first attempt with a retryable error
 // (YB001, kAborted) from fail_first_call(), whose sequence counts the attempts, and expects the
@@ -216,9 +246,9 @@ class PgTransactionReplayTest : public PgMiniTestBase {
     return conn.FetchRow<int64_t>("SELECT last_value FROM attempts");
   }
 
-  // Sends the queries as one libpq pipeline with one Sync, so no reply reaches the client before
-  // the last statement ran. Returns each statement's result, or its error message, in order.
-  Result<std::vector<std::string>> RunPipeline(const std::vector<std::string>& queries) {
+  // A plain libpq connection, for the protocol features PGConn does not offer: pipelines,
+  // flush requests and fast-path calls.
+  Result<PGConnPtr> ConnectLibpq() {
     const auto conn_str = Format(
         "host=$0 port=$1 user=$2 dbname=yugabyte", pg_host_port().host(), pg_host_port().port(),
         PGConnSettings::kDefaultUser);
@@ -226,17 +256,20 @@ class PgTransactionReplayTest : public PgMiniTestBase {
     SCHECK_EQ(PQstatus(conn.get()), CONNECTION_OK, IllegalState, PQerrorMessage(conn.get()));
     for (const auto* setup : {"SET yb_max_query_layer_retries = 1",
                               "SET default_transaction_isolation = 'repeatable read'"}) {
-      PGResultPtr res(PQexec(conn.get(), setup));
-      SCHECK_EQ(PQresultStatus(res.get()), PGRES_COMMAND_OK, IllegalState,
-                PQresultErrorMessage(res.get()));
+      RETURN_NOT_OK(Exec(conn, setup));
     }
-    SCHECK_EQ(PQenterPipelineMode(conn.get()), 1, IllegalState, PQerrorMessage(conn.get()));
-    for (const auto& query : queries) {
-      SCHECK_EQ(PQsendQueryParams(conn.get(), query.c_str(), 0, nullptr, nullptr, nullptr,
-                                  nullptr, 0),
-                1, IllegalState, PQerrorMessage(conn.get()));
-    }
-    SCHECK_EQ(PQpipelineSync(conn.get()), 1, IllegalState, PQerrorMessage(conn.get()));
+    return conn;
+  }
+
+  static Status Exec(PGConnPtr& conn, const char* query) {
+    PGResultPtr res(PQexec(conn.get(), query));
+    SCHECK_EQ(PQresultStatus(res.get()), PGRES_COMMAND_OK, IllegalState,
+              PQresultErrorMessage(res.get()));
+    return Status::OK();
+  }
+
+  // Each result up to the next pipeline Sync: a row's first value, or the status and error.
+  static Result<std::vector<std::string>> ResultsUntilSync(PGConnPtr& conn) {
     std::vector<std::string> results;
     for (;;) {
       PGResultPtr res(PQgetResult(conn.get()));
@@ -246,7 +279,7 @@ class PgTransactionReplayTest : public PgMiniTestBase {
       }
       const auto status = PQresultStatus(res.get());
       if (status == PGRES_PIPELINE_SYNC) {
-        break;
+        return results;
       }
       if (status == PGRES_TUPLES_OK) {
         results.push_back(PQgetvalue(res.get(), 0, 0));
@@ -258,6 +291,20 @@ class PgTransactionReplayTest : public PgMiniTestBase {
         results.push_back(PQresultErrorMessage(res.get()));
       }
     }
+  }
+
+  // Sends the queries as one libpq pipeline with one Sync, so no reply reaches the client before
+  // the last statement ran. Returns each statement's result, or its error message, in order.
+  Result<std::vector<std::string>> RunPipeline(const std::vector<std::string>& queries) {
+    auto conn = VERIFY_RESULT(ConnectLibpq());
+    SCHECK_EQ(PQenterPipelineMode(conn.get()), 1, IllegalState, PQerrorMessage(conn.get()));
+    for (const auto& query : queries) {
+      SCHECK_EQ(PQsendQueryParams(conn.get(), query.c_str(), 0, nullptr, nullptr, nullptr,
+                                  nullptr, 0),
+                1, IllegalState, PQerrorMessage(conn.get()));
+    }
+    SCHECK_EQ(PQpipelineSync(conn.get()), 1, IllegalState, PQerrorMessage(conn.get()));
+    auto results = VERIFY_RESULT(ResultsUntilSync(conn));
     SCHECK_EQ(PQexitPipelineMode(conn.get()), 1, IllegalState, PQerrorMessage(conn.get()));
     return results;
   }
@@ -323,17 +370,33 @@ TEST_F(PgTransactionReplayTest, PreparedStatementInTransaction) {
   ASSERT_EQ(ASSERT_RESULT(Attempts(conn)), 2);
 }
 
-// A replayed message can fail where the original didn't: a named statement prepared inside the
-// transaction survives the abort, so its replayed Parse fails with "already exists". That error
-// is the failed statement's reply; the connection stays in step for the next statements.
-TEST_F(PgTransactionReplayTest, ErrorDuringReplay) {
+// A named statement prepared inside the transaction survives the abort, so the replayed Parse
+// would fail with "already exists"; the replay drops the statement first.
+TEST_F(PgTransactionReplayTest, NamedStatementPreparedInTransaction) {
   auto conn = ASSERT_RESULT(ConnectWithFailFirstCall());
   ASSERT_OK(conn.Execute("BEGIN"));
   ASSERT_OK(conn.Prepare("q", "SELECT fail_first_call()"));
-  ASSERT_NOK_STR_CONTAINS(conn.FetchPrepared("q"), "already exists");
-  ASSERT_OK(conn.Execute("ROLLBACK"));
-  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT 2")), 2);
-  ASSERT_EQ(ASSERT_RESULT(Attempts(conn)), 1);
+  auto result = ASSERT_RESULT(conn.FetchPrepared("q"));
+  ASSERT_EQ(ASSERT_RESULT(GetValue<int32_t>(result.get(), 0, 0)), 1);
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_EQ(ASSERT_RESULT(Attempts(conn)), 2);
+}
+
+// The same with no BEGIN, in the shape pgjdbc uses once it prepares a statement on the server:
+// Parse of a named statement, Bind and Execute under one Sync, so in one implicit transaction.
+TEST_F(PgTransactionReplayTest, NamedStatementPreparedInImplicitTransaction) {
+  auto setup_conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  auto conn = ASSERT_RESULT(ConnectLibpq());
+  ASSERT_EQ(PQenterPipelineMode(conn.get()), 1) << PQerrorMessage(conn.get());
+  ASSERT_EQ(PQsendPrepare(conn.get(), "s1", "SELECT fail_first_call()", 0, nullptr), 1)
+      << PQerrorMessage(conn.get());
+  ASSERT_EQ(PQsendQueryPrepared(conn.get(), "s1", 0, nullptr, nullptr, nullptr, 0), 1)
+      << PQerrorMessage(conn.get());
+  ASSERT_EQ(PQpipelineSync(conn.get()), 1) << PQerrorMessage(conn.get());
+  const auto results = ASSERT_RESULT(ResultsUntilSync(conn));
+  ASSERT_EQ(PQexitPipelineMode(conn.get()), 1) << PQerrorMessage(conn.get());
+  ASSERT_EQ(results, (std::vector<std::string>{"", "1"}));
+  ASSERT_EQ(ASSERT_RESULT(Attempts(setup_conn)), 2);
 }
 
 // #39900: rows the failed attempt wrote to a temporary table are rolled back by the abort, so
@@ -438,16 +501,8 @@ TEST_F(PgTransactionReplayTest, PipelinedSavepointNotLost) {
 // statement starts, so the retry runs. The replay must not send ParseComplete a second time.
 TEST_F(PgTransactionReplayTest, FlushedParseReplyNotRepeated) {
   auto setup_conn = ASSERT_RESULT(ConnectWithFailFirstCall());
-  const auto conn_str = Format(
-      "host=$0 port=$1 user=$2 dbname=yugabyte", pg_host_port().host(), pg_host_port().port(),
-      PGConnSettings::kDefaultUser);
-  PGConnPtr conn(PQconnectdb(conn_str.c_str()));
-  ASSERT_EQ(PQstatus(conn.get()), CONNECTION_OK) << PQerrorMessage(conn.get());
-  for (const auto* query : {"SET yb_max_query_layer_retries = 1",
-                            "SET default_transaction_isolation = 'repeatable read'", "BEGIN"}) {
-    PGResultPtr res(PQexec(conn.get(), query));
-    ASSERT_EQ(PQresultStatus(res.get()), PGRES_COMMAND_OK) << PQresultErrorMessage(res.get());
-  }
+  auto conn = ASSERT_RESULT(ConnectLibpq());
+  ASSERT_OK(Exec(conn, "BEGIN"));
 
   ASSERT_EQ(PQenterPipelineMode(conn.get()), 1) << PQerrorMessage(conn.get());
   ASSERT_EQ(PQsendPrepare(conn.get(), "", "SELECT fail_first_call()", 0, nullptr), 1)
@@ -464,30 +519,93 @@ TEST_F(PgTransactionReplayTest, FlushedParseReplyNotRepeated) {
   ASSERT_EQ(PQsendQueryPrepared(conn.get(), "", 0, nullptr, nullptr, nullptr, 0), 1)
       << PQerrorMessage(conn.get());
   ASSERT_EQ(PQpipelineSync(conn.get()), 1) << PQerrorMessage(conn.get());
-  std::vector<std::string> results;
-  for (;;) {
-    PGResultPtr res(PQgetResult(conn.get()));
-    if (!res) {
-      ASSERT_NE(PQstatus(conn.get()), CONNECTION_BAD) << PQerrorMessage(conn.get());
-      continue;
-    }
-    const auto status = PQresultStatus(res.get());
-    if (status == PGRES_PIPELINE_SYNC) {
-      break;
-    }
-    results.push_back(
-        status == PGRES_TUPLES_OK ? std::string(PQgetvalue(res.get(), 0, 0))
-                                  : Format("$0: $1", PQresStatus(status),
-                                           PQresultErrorMessage(res.get())));
-  }
+  const auto results = ASSERT_RESULT(ResultsUntilSync(conn));
   ASSERT_EQ(PQexitPipelineMode(conn.get()), 1) << PQerrorMessage(conn.get());
-  {
-    PGResultPtr res(PQexec(conn.get(), "COMMIT"));
-    ASSERT_EQ(PQresultStatus(res.get()), PGRES_COMMAND_OK) << PQresultErrorMessage(res.get());
-  }
+  ASSERT_OK(Exec(conn, "COMMIT"));
 
   ASSERT_EQ(results, std::vector<std::string>{"1"});
   ASSERT_EQ(ASSERT_RESULT(Attempts(setup_conn)), 2);
+}
+
+// Messages that never ran are not copied. After an error in a transaction block, the block
+// rejects every statement until ROLLBACK. A replay of the next transaction must not run the
+// rejected INSERT, which would then commit.
+TEST_F(PgTransactionReplayTest, RejectedStatementNotReplayed) {
+  auto conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT)"));
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_NOK_STR_CONTAINS(conn.Execute("SELECT 1 / 0"), "division by zero");
+  ASSERT_NOK_STR_CONTAINS(conn.Execute("INSERT INTO t VALUES (1)"),
+                          "current transaction is aborted");
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT fail_first_call()")), 1);
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT COUNT(*) FROM t")), 0);
+  ASSERT_EQ(ASSERT_RESULT(Attempts(conn)), 2);
+}
+
+// The same for the extended protocol: after an error, the server skips the client's messages up
+// to the next Sync. A replay of the next transaction must not run the skipped INSERT.
+TEST_F(PgTransactionReplayTest, SkippedPipelineStatementNotReplayed) {
+  auto setup_conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  ASSERT_OK(setup_conn.Execute("CREATE TABLE t (k INT)"));
+  auto conn = ASSERT_RESULT(ConnectLibpq());
+  ASSERT_EQ(PQenterPipelineMode(conn.get()), 1) << PQerrorMessage(conn.get());
+  for (const auto* query : {"SELECT 1 / 0", "INSERT INTO t VALUES (1)"}) {
+    ASSERT_EQ(PQsendQueryParams(conn.get(), query, 0, nullptr, nullptr, nullptr, nullptr, 0), 1)
+        << PQerrorMessage(conn.get());
+  }
+  ASSERT_EQ(PQpipelineSync(conn.get()), 1) << PQerrorMessage(conn.get());
+  const auto results = ASSERT_RESULT(ResultsUntilSync(conn));
+  ASSERT_EQ(results.size(), 2);
+  ASSERT_STR_CONTAINS(results[0], "division by zero");
+  ASSERT_EQ(results[1], "aborted");
+  ASSERT_EQ(PQexitPipelineMode(conn.get()), 1) << PQerrorMessage(conn.get());
+
+  ASSERT_OK(Exec(conn, "BEGIN"));
+  {
+    PGResultPtr res(PQexec(conn.get(), "SELECT fail_first_call()"));
+    ASSERT_EQ(PQresultStatus(res.get()), PGRES_TUPLES_OK) << PQresultErrorMessage(res.get());
+  }
+  ASSERT_OK(Exec(conn, "COMMIT"));
+  ASSERT_EQ(ASSERT_RESULT(setup_conn.FetchRow<int64_t>("SELECT COUNT(*) FROM t")), 0);
+  ASSERT_EQ(ASSERT_RESULT(Attempts(setup_conn)), 2);
+}
+
+// A Query message that starts with BEGIN and runs another statement counts as that statement:
+// the client already has the INSERT's RETURNING value, so a replay that inserts a new row under
+// a new value would contradict it. The later failure is refused.
+TEST_F(PgTransactionReplayTest, StatementAfterBeginInOneQueryNotReplayed) {
+  auto setup_conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  ASSERT_OK(setup_conn.Execute("CREATE TABLE t (k BIGINT)"));
+  ASSERT_OK(setup_conn.Execute("CREATE SEQUENCE keys CACHE 1"));
+  auto conn = ASSERT_RESULT(ConnectLibpq());
+  {
+    PGResultPtr res(
+        PQexec(conn.get(), "BEGIN; INSERT INTO t VALUES (nextval('keys')) RETURNING k"));
+    ASSERT_EQ(PQresultStatus(res.get()), PGRES_TUPLES_OK) << PQresultErrorMessage(res.get());
+    ASSERT_STREQ(PQgetvalue(res.get(), 0, 0), "1");
+  }
+  {
+    PGResultPtr res(PQexec(conn.get(), "SELECT fail_first_call()"));
+    ASSERT_EQ(PQresultStatus(res.get()), PGRES_FATAL_ERROR);
+    ASSERT_STR_CONTAINS(PQresultErrorMessage(res.get()),
+                        "a statement other than BEGIN ran earlier");
+  }
+  ASSERT_OK(Exec(conn, "ROLLBACK"));
+  ASSERT_EQ(ASSERT_RESULT(setup_conn.FetchRow<int64_t>("SELECT last_value FROM keys")), 1);
+  ASSERT_EQ(ASSERT_RESULT(Attempts(setup_conn)), 1);
+}
+
+// The legacy in-place restart still retries.
+TEST_F(PgTransactionReplayTest, LegacyRestartRetries) {
+  auto conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  ASSERT_OK(conn.Execute("SET yb_enable_legacy_transaction_restart = on"));
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT fail_first_call()")), 1);
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_EQ(ASSERT_RESULT(Attempts(conn)), 2);
 }
 
 // A fast-path function call (libpq's PQfn) is a statement other than BEGIN, so a later failure
@@ -502,16 +620,8 @@ TEST_F(PgTransactionReplayTest, FastPathCallBeforeStatement) {
   const auto fp_call_oid = ASSERT_RESULT(setup_conn.FetchRow<PGOid>(
       "SELECT 'fp_call'::regproc::oid"));
 
-  const auto conn_str = Format(
-      "host=$0 port=$1 user=$2 dbname=yugabyte", pg_host_port().host(), pg_host_port().port(),
-      PGConnSettings::kDefaultUser);
-  PGConnPtr conn(PQconnectdb(conn_str.c_str()));
-  ASSERT_EQ(PQstatus(conn.get()), CONNECTION_OK) << PQerrorMessage(conn.get());
-  for (const auto* query : {"SET yb_max_query_layer_retries = 1",
-                            "SET default_transaction_isolation = 'repeatable read'", "BEGIN"}) {
-    PGResultPtr res(PQexec(conn.get(), query));
-    ASSERT_EQ(PQresultStatus(res.get()), PGRES_COMMAND_OK) << PQresultErrorMessage(res.get());
-  }
+  auto conn = ASSERT_RESULT(ConnectLibpq());
+  ASSERT_OK(Exec(conn, "BEGIN"));
 
   int fp_result = 0;
   int fp_result_len = 0;
@@ -532,10 +642,7 @@ TEST_F(PgTransactionReplayTest, FastPathCallBeforeStatement) {
                                   : Format("$0: $1", PQresStatus(status),
                                            PQresultErrorMessage(res.get())));
   }
-  {
-    PGResultPtr res(PQexec(conn.get(), "ROLLBACK"));
-    ASSERT_EQ(PQresultStatus(res.get()), PGRES_COMMAND_OK) << PQresultErrorMessage(res.get());
-  }
+  ASSERT_OK(Exec(conn, "ROLLBACK"));
 
   ASSERT_EQ(results.size(), 1);
   ASSERT_STR_CONTAINS(results[0], "injected kAborted");

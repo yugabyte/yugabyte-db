@@ -92,8 +92,8 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
   void ResetRetryReadLimitCaps();
   bool IsReadRestartRetryInProgress() const { return read_restart_retry_in_progress_; }
   // A whole-transaction retry aborts the transaction and starts a new one. These carry the
-  // aborted transaction's priority and read-restart limit caps into the new one, which the
-  // abort would otherwise reset.
+  // aborted transaction's priority, read-restart limit caps, read-restart flag and origination
+  // time into the new one, which the abort would otherwise reset.
   void StashStateForRetry();
   void ApplyStashedStateForRetry();
   void SetActiveSubTransactionId(SubTransactionId id);

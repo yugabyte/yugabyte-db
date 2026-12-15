@@ -50,12 +50,10 @@ extern YBQueryRetryData *yb_collect_portal_restart_data(const char *portal_name)
 /* The copy of the transaction's messages that a retry replays. */
 extern void YbRecordInputMessage(int qtype, StringInfo msg, bool extended);
 extern bool YbReadReplayedMessage(StringInfo inBuf, int *qtype, bool *extended);
-extern void YbClearReplayInput(bool is_commit);
 extern CommandDest YbReplayOutputDest(void);
 extern void YbReplayStatementFinished(void);
 extern bool YbTakeReplayRequest(void);
 extern void YbAbortForReplay(void);
-extern void YbStartReplay(void);
 extern void YbApplyRetryStartTimestamp(void);
 extern void YbApplyRetryCarryOver(void);
 

@@ -6092,9 +6092,6 @@ PostgresMain(const char *dbname, const char *username)
 
 		/* Now we can allow interrupts again */
 		RESUME_INTERRUPTS();
-
-		if (yb_replay)
-			YbStartReplay();
 	}
 
 	/* We can now handle ereport(ERROR) */
