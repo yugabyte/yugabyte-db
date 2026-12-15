@@ -19,6 +19,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/yugabyte/yugabyte-db/managed/yba-mcp/internal/calllog"
 	"github.com/yugabyte/yugabyte-db/managed/yba-mcp/internal/classes"
 	"github.com/yugabyte/yugabyte-db/managed/yba-mcp/internal/manifest"
 	"github.com/yugabyte/yugabyte-db/managed/yba-mcp/internal/runner"
@@ -31,7 +32,7 @@ var Version = "dev"
 
 const usage = `usage:
   yba-mcp serve [--target-file F] [--cli-path P] [--preview] [--call-timeout D]
-                [--max-result N]
+                [--max-result N] [--call-log F] [--rate-limit N]
   yba-mcp targets add <name> <yba-cli config file>
   yba-mcp targets list | remove <name>
   yba-mcp scan --cli-path P --out DIR     (build step: writes the command manifests)
@@ -82,6 +83,9 @@ func serveCmd(args []string) {
 	timeout := fs.Duration("call-timeout", 45*time.Second, "per-call timeout")
 	maxResult := fs.Int("max-result", 40000, "max size of one tool result, in bytes, "+
 		"at least 8000; keep it under the AI client's limit")
+	callLog := fs.String("call-log", calllog.DefaultPath, "local log of every tool call; "+
+		"empty turns it off")
+	rate := fs.Int("rate-limit", 60, "max CLI calls per target per minute; 0 turns it off")
 	_ = fs.Parse(args)
 	if *maxResult < server.MinResult {
 		log.Fatalf("--max-result must be at least %d", server.MinResult)
@@ -111,6 +115,14 @@ func serveCmd(args []string) {
 	// The read limit only protects memory; the result budget is what the model gets.
 	r := runner.New(*cli, *preview, *timeout, 32<<20, 4)
 	s := server.New(Version, man, cf, targets.Registry{Path: *reg}, r, home, *maxResult)
+	s.RateLimit = *rate
+	if *callLog != "" {
+		p, err := targets.ExpandHome(*callLog)
+		if err != nil {
+			log.Fatal(err)
+		}
+		s.CallLog = calllog.New(p)
+	}
 	// On SIGINT or SIGTERM, Run returns, so the deferred cleanup of the help HOME runs.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
