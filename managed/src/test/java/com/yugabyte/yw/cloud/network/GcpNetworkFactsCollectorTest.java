@@ -3,6 +3,7 @@
 package com.yugabyte.yw.cloud.network;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -64,6 +65,7 @@ public class GcpNetworkFactsCollectorTest {
   public void sameNetworkOfTheSameProject() {
     hostIn("proj", "default");
     assertEquals(Reach.ROUTED, reach("proj", "default"));
+    assertTrue(collector.hostRoute(client, "proj", "default", HOST).sameNetwork());
   }
 
   @Test

@@ -79,6 +79,14 @@ public record NetworkFacts(
    * @param inVnet whether the YBA host is in the subnet's Azure VNet or a network peered with it,
    *     which the VirtualNetwork service tag covers
    * @param detail why, for messages
+   * @param sameNetwork whether the YBA host is, or may be, in the subnet's network (AWS VPC, GCP
+   *     network), where it may carry the nodes' security group or network tag
    */
-  public record HostRoute(Reach reach, boolean inVnet, String detail) {}
+  public record HostRoute(Reach reach, boolean inVnet, String detail, boolean sameNetwork) {
+
+    /** A route from a host outside the subnet's network. */
+    public HostRoute(Reach reach, boolean inVnet, String detail) {
+      this(reach, inVnet, detail, false);
+    }
+  }
 }

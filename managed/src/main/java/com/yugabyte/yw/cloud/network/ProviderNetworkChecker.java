@@ -3,6 +3,7 @@
 package com.yugabyte.yw.cloud.network;
 
 import com.yugabyte.yw.cloud.network.IngressRule.Source;
+import com.yugabyte.yw.cloud.network.NetworkFacts.HostRoute;
 import com.yugabyte.yw.cloud.network.NetworkFacts.Reach;
 import com.yugabyte.yw.cloud.network.NetworkFacts.RuleSet;
 import com.yugabyte.yw.cloud.network.NetworkFacts.SubnetFact;
@@ -52,8 +53,18 @@ public final class ProviderNetworkChecker {
    * @param cidr the source addresses
    * @param node whether the source is one of the provider's nodes in the target's network
    * @param inVnet whether the source is in the target's Azure VNet or a VNet peered with it
+   * @param maybeNode whether the source, not known to be a node, may carry the nodes' security
+   *     group or network tag: a rule for the nodes then neither covers nor misses it
+   * @param vnetUnknown whether YBA doesn't know if the Azure VirtualNetwork tag covers the source:
+   *     a rule for the tag then neither covers nor misses it
    */
-  record TrafficSource(Ipv4Cidr cidr, boolean node, boolean inVnet) {}
+  record TrafficSource(
+      Ipv4Cidr cidr, boolean node, boolean inVnet, boolean maybeNode, boolean vnetUnknown) {
+
+    TrafficSource(Ipv4Cidr cidr, boolean node, boolean inVnet) {
+      this(cidr, node, inVnet, false, false);
+    }
+  }
 
   /** Runs the checks; adds what it couldn't decide to {@code warnings}. */
   public static List<ProviderNetworkFinding> check(
@@ -187,8 +198,16 @@ public final class ProviderNetworkChecker {
       List<SubnetFact> subnets, NetworkPorts ports, Ipv4Cidr hostIp, List<String> warnings) {
     Map<String, List<String>> denied = new LinkedHashMap<>();
     for (SubnetFact subnet : distinctById(subnets)) {
-      boolean inVnet = subnet.hostRoute() != null && subnet.hostRoute().inVnet();
-      TrafficSource traffic = new TrafficSource(hostIp, false, inVnet);
+      HostRoute route = subnet.hostRoute();
+      // A host whose route is unknown may be in the VNet, or reached through a gateway or
+      // user-defined routes, whose address spaces the VirtualNetwork tag covers too.
+      TrafficSource traffic =
+          new TrafficSource(
+              hostIp,
+              false,
+              route != null && route.inVnet(),
+              route != null && route.sameNetwork(),
+              route == null || route.reach() == Reach.UNKNOWN);
       for (Map.Entry<String, Integer> port : ports.fromYba().entrySet()) {
         for (RuleSet rules : subnet.ruleSets()) {
           Verdict verdict = evaluate(rules.rules(), port.getValue(), traffic);
@@ -202,7 +221,9 @@ public final class ProviderNetworkChecker {
             warnings.add(
                 String.format(
                     "%s: could not tell whether %s lets the YBA host %s in on TCP port %d (%s),"
-                        + " as a rule's source is another security group or a service account",
+                        + " as YBA can't tell whether a rule's source (another security group, a"
+                        + " service account, the nodes' own group or tag, or the VirtualNetwork"
+                        + " tag) includes the host",
                     rules.field(), rules.name(), hostIp, port.getValue(), port.getKey()));
           }
         }
@@ -243,7 +264,11 @@ public final class ProviderNetworkChecker {
       if (!rule.appliesToPort(port)) {
         continue;
       }
-      boolean unresolved = rule.sourceTokens().contains(Source.UNRESOLVED);
+      Set<Source> tokens = rule.sourceTokens();
+      boolean unresolved =
+          tokens.contains(Source.UNRESOLVED)
+              || (source.maybeNode() && tokens.contains(Source.NODES))
+              || (source.vnetUnknown() && tokens.contains(Source.VNET));
       if (rule.allow()) {
         if (covers(rule, source)) {
           return unresolvedDeny ? Verdict.UNKNOWN : Verdict.ALLOW;

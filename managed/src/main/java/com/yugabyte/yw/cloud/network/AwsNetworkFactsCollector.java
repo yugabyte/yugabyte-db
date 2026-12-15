@@ -137,7 +137,8 @@ public class AwsNetworkFactsCollector implements NetworkFactsCollector {
               List.of(ruleSet),
               hostIp == null
                   ? null
-                  : hostRoute(routeTables.get(zone.getSubnet()), hostIp, hostInVpc),
+                  : inNetwork(
+                      hostRoute(routeTables.get(zone.getSubnet()), hostIp, hostInVpc), hostInVpc),
               false,
               region.getVnetName(),
               Set.of()));
@@ -258,6 +259,11 @@ public class AwsNetworkFactsCollector implements NetworkFactsCollector {
         Reach.NOT_ROUTED,
         false,
         String.format("route table %s has no active route that covers it", table.routeTableId()));
+  }
+
+  /** The route, marked with whether the YBA host is in the subnet's VPC. */
+  private static HostRoute inNetwork(HostRoute route, boolean hostInVpc) {
+    return new HostRoute(route.reach(), route.inVnet(), route.detail(), hostInVpc);
   }
 
   /** Whether the route's target leads out to the internet, which has no private addresses. */

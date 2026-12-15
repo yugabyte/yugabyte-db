@@ -153,7 +153,7 @@ public class GcpNetworkFactsCollector implements NetworkFactsCollector {
       boolean nameOnlyMatch = false;
       if (network.equals(hostNetwork)) {
         if (project.equals(hostProject)) {
-          return new HostRoute(Reach.ROUTED, false, "the YBA host is in network " + network);
+          return new HostRoute(Reach.ROUTED, false, "the YBA host is in network " + network, true);
         }
         nameOnlyMatch = true;
       }
@@ -193,13 +193,15 @@ public class GcpNetworkFactsCollector implements NetworkFactsCollector {
         }
       }
       if (nameOnlyMatch) {
+        // The host may be in the network, with the nodes' tags.
         return new HostRoute(
             Reach.UNKNOWN,
             false,
             String.format(
                 "the YBA host's network is named %s, but YBA could not tell whether it is in"
                     + " project %s or peered with network %s",
-                hostNetwork, project, network));
+                hostNetwork, project, network),
+            true);
       }
       String detail =
           String.format(

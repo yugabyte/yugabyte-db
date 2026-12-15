@@ -335,6 +335,63 @@ public class ProviderNetworkCheckerTest {
   }
 
   @Test
+  public void hostInTheNodesNetworkMayCarryTheirGroup() {
+    // The YBA host is in the nodes' VPC, and may carry the nodes' security group.
+    RuleSet rules = rules(rule(0, true, List.of(), Set.of(Source.NODES)));
+    List<String> warnings = new ArrayList<>();
+    List<ProviderNetworkFinding> findings =
+        check(
+            List.of(
+                subnet(
+                    "network.regions[0].zones[0].subnet_id",
+                    "subnet-a",
+                    "10.0.1.0/24",
+                    rules,
+                    new HostRoute(Reach.ROUTED, false, "local", true))),
+            HOST,
+            warnings);
+    assertEquals(List.of(), findings);
+    assertTrue(warnings.toString(), warnings.stream().anyMatch(w -> w.contains("22 (ssh)")));
+  }
+
+  @Test
+  public void unknownAzureHostRouteMakesTheVnetRuleUnknown() {
+    // The default rules of an NSG: whether the VirtualNetwork tag covers the host is unknown.
+    RuleSet rules =
+        rules(
+            rule(65000, true, List.of(), Set.of(Source.VNET)),
+            rule(65500, false, List.of(), Set.of(Source.ANY)));
+    List<String> warnings = new ArrayList<>();
+    List<ProviderNetworkFinding> findings =
+        check(
+            List.of(
+                subnet(
+                    "network.regions[0].zones[0].subnet",
+                    "db/default",
+                    "10.0.1.0/24",
+                    rules,
+                    new HostRoute(Reach.UNKNOWN, false, "the VNet has a gateway subnet"))),
+            HOST,
+            warnings);
+    assertEquals(List.of(), findings);
+    assertTrue(warnings.toString(), warnings.stream().anyMatch(w -> w.contains("9070")));
+
+    // Outside the VNet and its peers, with no other path: the default rules deny the host.
+    findings =
+        check(
+            List.of(
+                subnet(
+                    "network.regions[0].zones[0].subnet",
+                    "db/default",
+                    "10.0.1.0/24",
+                    rules,
+                    new HostRoute(Reach.NOT_ROUTED, false, "not in VNet db"))),
+            HOST,
+            new ArrayList<>());
+    assertTrue(findings.stream().anyMatch(f -> f.message().contains("9070 (node_agent)")));
+  }
+
+  @Test
   public void hostWithoutRouteIsReportedOnTheSubnet() {
     HostRoute notRouted = new HostRoute(Reach.NOT_ROUTED, false, "route table rtb-1 has no route");
     List<ProviderNetworkFinding> findings =
