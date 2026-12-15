@@ -295,11 +295,12 @@ namespace ysql_conn_mgr_wrapper {
 
 YsqlConnMgrWrapper::YsqlConnMgrWrapper(
     const YsqlConnMgrConf& conf, key_t stat_shm_key, PgProcessStartWaiter pg_start_waiter,
-    bool stats_shm_removed)
+    int stat_shmid, std::shared_ptr<const std::atomic<bool>> stats_shm_removed)
     : conf_(std::move(conf)),
       stat_shm_key_(std::move(stat_shm_key)),
       pg_start_waiter_(std::move(pg_start_waiter)),
-      stats_shm_removed_(stats_shm_removed) {}
+      stat_shmid_(stat_shmid),
+      stats_shm_removed_(std::move(stats_shm_removed)) {}
 
 std::string YsqlConnMgrWrapper::GetYsqlConnMgrExecutablePath() {
   return JoinPathSegments(yb::env_util::GetRootDir("bin"), "bin", "odyssey");
@@ -315,16 +316,11 @@ Status YsqlConnMgrWrapper::MarkStatsSlotsFree() {
     return Status::OK();
   }
 
-  const int shmid = shmget(stat_shm_key_, 0, 0666);
-  if (shmid == -1) {
-    return STATUS_FROM_ERRNO(
-        Format("Unable to find the stats shared memory segment with key $0", stat_shm_key_),
-        errno);
-  }
-  void* addr = shmat(shmid, nullptr, 0);
+  // By id and not by key, so that this can only ever write to this tserver's own segment.
+  void* addr = shmat(stat_shmid_, nullptr, 0);
   if (addr == reinterpret_cast<void*>(-1)) {
     return STATUS_FROM_ERRNO(
-        Format("Unable to attach to the stats shared memory segment with key $0", stat_shm_key_),
+        Format("Unable to attach to the stats shared memory segment with id $0", stat_shmid_),
         errno);
   }
 
@@ -337,10 +333,15 @@ Status YsqlConnMgrWrapper::MarkStatsSlotsFree() {
   return Status::OK();
 }
 
-Status YsqlConnMgrWrapper::Start() {
-  if (stats_shm_removed_) {
+Status YsqlConnMgrWrapper::CheckStatsShmNotRemoved() const {
+  if (*stats_shm_removed_) {
     return STATUS(IllegalState, "The tserver is shutting down and has removed the stats segment");
   }
+  return Status::OK();
+}
+
+Status YsqlConnMgrWrapper::Start() {
+  RETURN_NOT_OK(CheckStatsShmNotRemoved());
 
   // The supervisor gets here only once the previous connection manager process, if any, has
   // exited, so the stats it left behind describe pools that no longer exist. Drop them before
@@ -462,6 +463,9 @@ Status YsqlConnMgrWrapper::Start() {
   }
 #endif
 
+  // Again, as late as possible: the wait for Postgres above can take long enough for the tserver
+  // to start shutting down, and the new process attaches to the segment by key.
+  RETURN_NOT_OK(CheckStatsShmNotRemoved());
   RETURN_NOT_OK(proc_->Start());
 
   LOG(INFO) << "Ysql Connection Manager process running as pid " << proc_->pid();
@@ -488,11 +492,12 @@ YsqlConnMgrSupervisor::YsqlConnMgrSupervisor(
     : ProcessSupervisor(conf.cgroup),
       conf_(conf),
       stat_shm_key_(stat_shm_key),
+      stat_shmid_(stat_shm_key > 0 ? shmget(stat_shm_key, 0, 0666) : -1),
       pg_start_waiter_(std::move(pg_start_waiter)) {}
 
 std::shared_ptr<ProcessWrapper> YsqlConnMgrSupervisor::CreateProcessWrapper() {
   return std::make_shared<YsqlConnMgrWrapper>(
-      conf_, stat_shm_key_, pg_start_waiter_, stats_shm_removed_);
+      conf_, stat_shm_key_, pg_start_waiter_, stat_shmid_, stats_shm_removed_);
 }
 
 void YsqlConnMgrSupervisor::UpdateAndReloadConfig() {

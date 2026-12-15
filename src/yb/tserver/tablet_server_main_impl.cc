@@ -421,9 +421,14 @@ Status StartServices(Services& services) {
 
 Status ShutdownServicesImpl(Services& services) {
   // Done first: whatever stops this process may kill it before the shutdown completes, as
-  // yugabyted does. Processes attached to the segment keep using it until they exit.
+  // yugabyted does. Processes attached to the segment keep using it until they exit. Once it is
+  // removed its key may name the segment of another tserver on the host, so what looks it up by
+  // key on the tserver side is told first.
   if (services.ysql_conn_mgr_supervisor) {
     services.ysql_conn_mgr_supervisor->SetStatsShmRemoved();
+  }
+  if (services.tablet_server) {
+    services.tablet_server->SetYsqlConnMgrStatsShmemKey(0);
   }
   if (services.pg_supervisor) {
     services.pg_supervisor->RemoveYsqlConnManagerStatsShm();
