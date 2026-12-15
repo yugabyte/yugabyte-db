@@ -1859,23 +1859,23 @@ Default: `900` (15 minutes)
 
 The time interval, in seconds, to retain history/older versions of data. Point-in-time reads at a hybrid time prior to this interval might not be allowed after a compaction and return a `Snapshot too old` error. Set this to be greater than the expected maximum duration of any single transaction in your application.
 
-In v2026.2.0 and later, a long-running YSQL statement or transaction can instead pin its snapshot, which holds back history retention for its database beyond this interval. By default, only DDL statements pin. See [History retention for long-running transactions](../../../explore/transactions/history-retention/).
+In v2026.2.0 and later, a long-running YSQL statement or transaction can instead pin its snapshot, which holds back history retention for its database beyond this interval. By default, only DDL statements pin. See [History retention for long-running transactions](../../../additional-features/history-retention/).
 
 ##### --enable_db_history_retention_pins
 
 {{% tags/wrap %}}
-
+{{% tags/feature/t-server %}}
 Default: `true`
 {{% /tags/wrap %}}
 
 Available in v2026.2.0 and later.
 
-Enables [history retention pins](../../../explore/transactions/history-retention/). When `false`, YB-TServers stop reporting pins and stop applying them, and history retention uses only [--timestamp_history_retention_interval_sec](#timestamp-history-retention-interval-sec). Set this flag to the same value on all YB-Masters and YB-TServers.
+Enables [history retention pins](../../../additional-features/history-retention/). When `false`, YB-TServers stop reporting pins and stop applying them, and history retention uses only [--timestamp_history_retention_interval_sec](#timestamp-history-retention-interval-sec). Set this flag to the same value on all YB-Masters and YB-TServers.
 
 ##### --db_history_retention_pin_max_txn_age_sec
 
 {{% tags/wrap %}}
-
+{{% tags/feature/t-server %}}
 Default: `86400` (24 hours)
 {{% /tags/wrap %}}
 
