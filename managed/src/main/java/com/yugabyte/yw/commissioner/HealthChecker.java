@@ -388,6 +388,7 @@ public class HealthChecker {
         if (shouldCollectNodeMetrics
             || checkName.equals(OPENED_FILE_DESCRIPTORS_CHECK)
             || checkName.equals(UNEXPECTED_PROCESSES_CHECK)
+            || checkName.equals(YB_CONTROLLER_PROCESS_COUNT_CHECK)
             || checkName.equals(CLOCK_SYNC_CHECK)
             || checkName.equals(DDL_ATOMICITY_CHECK)
             || checkName.equals(YNP_VERSION_CHECK)) {

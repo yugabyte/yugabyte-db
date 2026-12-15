@@ -59,6 +59,8 @@ public class HealthCheckMetrics {
   public static final String NODE_EXPORTER_CHECK = "Node exporter";
   private static final String YB_CONTROLLER_CHECK = "YB-Controller server check";
   public static final String UNEXPECTED_PROCESSES_CHECK = "Check unexpected masters/tservers";
+  public static final String YB_CONTROLLER_PROCESS_COUNT_CHECK =
+      "YB-Controller process count check";
   public static final String YNP_VERSION_CHECK = "YNP Version";
   private static final String PROCESS_LIMITS_CHECK = "Per-process limits check";
 
