@@ -968,7 +968,8 @@ void AsyncChangeConfigTask::HandleResponse(int attempt) {
       break;
     case TabletServerErrorPB::LEADER_NEEDS_STEP_DOWN:
     case TabletServerErrorPB::NOT_THE_LEADER:
-      if (!retry_on_leader_change_) {
+      if (!leader_change_retry_deadline_.Initialized() ||
+          MonoTime::Now() >= leader_change_retry_deadline_) {
         stop_retrying();
         break;
       }
@@ -1035,6 +1036,21 @@ Status AsyncAddServerTask::PrepareRequest(int attempt) {
 // ============================================================================
 //  Class AsyncRemoveServerTask.
 // ============================================================================
+Status AsyncRemoveServerTask::PickReplica() {
+  if (!expected_leader_uuid_.empty()) {
+    auto leader = tablet_->GetLeader();
+    if (!leader.ok() || (*leader)->permanent_uuid() == change_config_ts_uuid_) {
+      auto expected_leader = master_->ts_manager()->LookupTSByUUID(expected_leader_uuid_);
+      if (expected_leader.ok()) {
+        std::lock_guard l(target_ts_mutex_);
+        target_ts_desc_ = *expected_leader;
+        return Status::OK();
+      }
+    }
+  }
+  return AsyncChangeConfigTask::PickReplica();
+}
+
 Status AsyncRemoveServerTask::PrepareRequest(int attempt) {
   bool found = false;
   for (const RaftPeerPB& peer : cstate_.config().peers()) {
@@ -1154,7 +1170,8 @@ void AsyncTryStepDown::HandleResponse(int attempt) {
   auto task = std::make_shared<AsyncRemoveServerTask>(
       master_, callback_pool_, tablet_, cstate_, change_config_ts_uuid_, epoch(),
       Format("Done stepping down leader. Now removing replica as requested: $0", reason_),
-      retry_window_ms > 0 ? MonoDelta::FromMilliseconds(retry_window_ms) : MonoDelta());
+      retry_window_ms > 0 ? MonoDelta::FromMilliseconds(retry_window_ms) : MonoDelta(),
+      stepdown_failed ? "" : new_leader_uuid_);
   tablet_->table()->AddTask(task);
   Status status = task->Run();
   WARN_NOT_OK(status, "Failed to send new RemoveServer request");

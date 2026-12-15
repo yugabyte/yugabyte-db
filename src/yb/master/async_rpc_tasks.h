@@ -504,9 +504,9 @@ class AsyncChangeConfigTask : public CommonInfoForRaftTask {
   consensus::ChangeConfigRequestPB req_;
   consensus::ChangeConfigResponsePB resp_;
 
-  // Whether NOT_THE_LEADER and LEADER_NEEDS_STEP_DOWN are retried, with the leader picked again,
-  // rather than ending the task.
-  bool retry_on_leader_change_ = false;
+  // If set, NOT_THE_LEADER and LEADER_NEEDS_STEP_DOWN are retried until this time, with the leader
+  // picked again, rather than ending the task. Other errors keep the usual retry limits.
+  MonoTime leader_change_retry_deadline_;
 
  private:
   std::string reason_;
@@ -544,18 +544,21 @@ class AsyncRemoveServerTask : public AsyncChangeConfigTask {
   // An initialized leader_change_retry_window is for a remove sent right after the leader stepped
   // down: the master learns the new leader only from the next tablet reports, so until then the
   // request reaches a peer that is no longer leader, or one still waiting to step down. Those
-  // errors are retried, and the task fails once the window has passed.
+  // errors are retried within the window; after it, they end the task as for any other remove.
+  // A non-empty expected_leader_uuid is the peer the leader stepped down in favor of: the request
+  // goes there while the master still has the stepped-down peer as leader.
   AsyncRemoveServerTask(
       Master* master, ThreadPool* callback_pool, const TabletInfoPtr& tablet,
       const consensus::ConsensusStatePB& cstate, const std::string& change_config_ts_uuid,
       LeaderEpoch epoch, const std::string& reason,
-      MonoDelta leader_change_retry_window = MonoDelta())
+      MonoDelta leader_change_retry_window = MonoDelta(),
+      const std::string& expected_leader_uuid = "")
       : AsyncChangeConfigTask(
             master, callback_pool, tablet, cstate, change_config_ts_uuid, std::move(epoch),
-            reason) {
+            reason),
+        expected_leader_uuid_(expected_leader_uuid) {
     if (leader_change_retry_window.Initialized()) {
-      retry_on_leader_change_ = true;
-      deadline_ = MonoTime::Now() + leader_change_retry_window;
+      leader_change_retry_deadline_ = MonoTime::Now() + leader_change_retry_window;
     }
   }
 
@@ -568,7 +571,11 @@ class AsyncRemoveServerTask : public AsyncChangeConfigTask {
   bool started_by_lb() const override { return true; }
 
  protected:
+  Status PickReplica() override;
   Status PrepareRequest(int attempt) override;
+
+ private:
+  const std::string expected_leader_uuid_;
 };
 
 // Task to step down tablet server leader and optionally to remove it from an overly-replicated
