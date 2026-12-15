@@ -34,6 +34,7 @@
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/plannodes.h"
+#include "optimizer/optimizer.h"
 #include "optimizer/paths.h"
 #include "optimizer/planner.h"
 #include "optimizer/restrictinfo.h"
@@ -642,6 +643,12 @@ ybAppendMergeGapCol(YbSortInfo *sort_info, IndexOptInfo *index,
  * *yb_distinct_nkeys is set to -1 if the truncation cuts into the pathkeys
  * that span the distinct prefix.
  *
+ * The pathkeys have no key for a SAOP stream key column, so a Unique node that
+ * compares the pathkeys that span the distinct prefix takes rows that differ
+ * only in such a column for duplicates.  The query needs those rows when the
+ * column is in the relation's target list, so *yb_distinct_nkeys is set to -1
+ * then as well.
+ *
  * Each index column before the last merge sort column is one of:
  *
  * - A SAOP column, a stream key with its SAOP.
@@ -863,6 +870,35 @@ yb_finalize_merge_scan_info(IndexOptInfo *index, Relids relids,
 
 	if (result == NIL)
 		return NULL;
+
+	if (*yb_distinct_nkeys >= 0)
+	{
+		Bitmapset  *target_attrs = NULL;
+
+		pull_varattnos_min_attr((Node *) index->rel->reltarget->exprs,
+								index->rel->relid, &target_attrs,
+								YBFirstLowInvalidAttributeNumber + 1);
+		foreach(lc, result)
+		{
+			YbMergeScanStreamColInfo *info =
+				lfirst_node(YbMergeScanStreamColInfo, lc);
+			AttrNumber	attno = index->indexkeys[info->indexcol];
+
+			/*
+			 * An expression column (attno 0) is not in the target list.  The
+			 * target list can have the columns under the expression, and the
+			 * distinct prefix has each such column as an index column of its
+			 * own.
+			 */
+			if (bms_is_member(info->indexcol, saop_idxs) && attno != 0 &&
+				bms_is_member(attno - YBFirstLowInvalidAttributeNumber,
+							  target_attrs))
+			{
+				*yb_distinct_nkeys = -1;
+				break;
+			}
+		}
+	}
 
 	merge_scan_info = makeNode(YbMergeScanInfo);
 	merge_scan_info->stream_cols = result;
