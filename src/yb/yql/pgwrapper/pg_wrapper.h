@@ -200,8 +200,13 @@ class PgSupervisor : public ProcessSupervisor {
   // Get the shared memory key to be used by ysql connection manager to publish stats
   key_t GetYsqlConnManagerStatsShmkey();
 
-  // Removes that segment. Processes attached to it keep using it until they exit, but looking it
-  // up by key fails from then on, so call this only when the tserver is shutting down.
+  // The id of that segment, -1 if it was not created. Unlike the key, the id never names the
+  // segment of another tserver, so the tserver itself uses only the id.
+  int GetYsqlConnManagerStatsShmid() const { return ysql_conn_mgr_stats_shmid_; }
+
+  // Removes that segment. Processes attached to it keep using it until they exit. Its key is free
+  // from then on and another tserver on the host may take it, so call this only when the tserver
+  // is shutting down.
   void RemoveYsqlConnManagerStatsShm();
 
  private:
@@ -216,6 +221,7 @@ class PgSupervisor : public ProcessSupervisor {
   PgWrapperContext* server_;
   std::vector<FlagCallbackRegistration> flag_callbacks_ GUARDED_BY(mtx_);
   key_t ysql_conn_mgr_stats_shmem_key_ = 0;
+  int ysql_conn_mgr_stats_shmid_ = -1;
   const bool starts_paused_;
 
   std::string GetProcessName() override {
@@ -227,6 +233,10 @@ class PgSupervisor : public ProcessSupervisor {
 // String-type flags are single-quoted (with internal quotes escaped), unless already quoted.
 // Non-string-type flags are returned as-is.
 std::string FormatPgGFlagValue(const std::string& value, const std::string& type);
+
+// Marks every slot of the Ysql Connection Manager stats segment free. Readers of the segment take
+// a slot for free only if its OIDs are -1.
+Status MarkYsqlConnMgrStatsSlotsFree(int shmid);
 
 }  // namespace pgwrapper
 }  // namespace yb

@@ -86,7 +86,6 @@ class YsqlConnMgrWrapper : public yb::ProcessWrapper {
 
  private:
   std::string GetYsqlConnMgrExecutablePath();
-  Status MarkStatsSlotsFree();
   Status CheckStatsShmNotRemoved() const;
   YsqlConnMgrConf conf_;
   key_t stat_shm_key_;
@@ -103,7 +102,7 @@ class YsqlConnMgrWrapper : public yb::ProcessWrapper {
 class YsqlConnMgrSupervisor : public yb::ProcessSupervisor {
  public:
   YsqlConnMgrSupervisor(
-      const YsqlConnMgrConf& conf, key_t stat_shm_key,
+      const YsqlConnMgrConf& conf, key_t stat_shm_key, int stat_shmid,
       YsqlConnMgrWrapper::PgProcessStartWaiter pg_start_waiter = {});
   ~YsqlConnMgrSupervisor() {}
 
@@ -127,8 +126,8 @@ class YsqlConnMgrSupervisor : public yb::ProcessSupervisor {
 
   YsqlConnMgrConf conf_;
   key_t stat_shm_key_;
-  // Resolved from the key when the tserver starts. The key is certain to name this tserver's
-  // segment only until the tserver removes it; the id names that segment and no other.
+  // The key is certain to name this tserver's segment only until the tserver removes it. The id
+  // names that segment and no other.
   const int stat_shmid_;
   const std::shared_ptr<std::atomic<bool>> stats_shm_removed_ =
       std::make_shared<std::atomic<bool>>(false);

@@ -48,6 +48,11 @@ static inline void od_system_cleanup(od_system_t *system)
 static inline void yb_stats_shmem_cleanup(od_instance_t *instance)
 {
 	char *stats_shm_key = getenv(YSQL_CONN_MGR_SHMEM_KEY_ENV_NAME);
+
+	/*
+	 * YB: A process that has not attached yet has no id for the segment, only
+	 * its key, so it removes nothing.
+	 */
 	if (stats_shm_key == NULL || instance->yb_stats == NULL)
 		return;
 
