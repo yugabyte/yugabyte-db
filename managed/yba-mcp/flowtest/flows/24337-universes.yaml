@@ -1,0 +1,111 @@
+# PLAT-24337: create a VM universe and a Kubernetes universe with TLS, encryption at rest, and
+# YSQL and YCQL auth through yba-mcp. The YSQL and YCQL passwords never go in a flag: they are
+# in AUTH_TEMPLATE, a YAML file with ysql-password and ycql-password keys that the CLI reads
+# with --config-template. Pass the password variable to --secret-env so the scan checks it.
+name: PLAT-24337 universes
+defaults:
+  # Some accounts require cost tags on every VM; set FLOW_USER_TAGS to add yours.
+  USER_TAGS: "yb_task=dev"
+  NUM_NODES: "1"
+  REPLICATION_FACTOR: "1"
+steps:
+  - name: list universes
+    tool: yba_run_read
+    args: {target: "${TARGET}", command: [universe, list], fields: [name, universeUUID]}
+
+  - name: a password flag is refused before the confirmation
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [universe, create]
+      flags: {name: "ft-${RUN_ID}-refused", provider-code: aws, ysql-password: not-a-password}
+    expect: {error: --config-template}
+
+  # VM_PROVIDER_CODE is aws, gcp, or azu. VM_PROVIDER_NAME, ROOT_CA_NAME, and KMS_CONFIG_NAME
+  # are configs that the 24333, 24335, and 24336 flows made.
+  - name: create a VM universe
+    tags: [vm]
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [universe, create]
+      flags:
+        name: "ft-${RUN_ID}-vm"
+        provider-code: "${VM_PROVIDER_CODE}"
+        provider-name: "${VM_PROVIDER_NAME}"
+        regions: "${VM_REGION}"
+        num-nodes: "${NUM_NODES}"
+        replication-factor: "${REPLICATION_FACTOR}"
+        enable-node-to-node-encrypt: true
+        enable-client-to-node-encrypt: true
+        root-ca: "${ROOT_CA_NAME}"
+        encryption-at-rest-kms-config: "${KMS_CONFIG_NAME}"
+        config-template: "${AUTH_TEMPLATE}"
+        user-tags: "${USER_TAGS}"
+    confirm: accept
+    expect:
+      confirm_contains: ["yba universe create", "--name=ft-${RUN_ID}-vm",
+        "--config-template ${AUTH_TEMPLATE} (reads a local file"]
+      not_contains: [password]
+    task: {timeout: 60m, interval: 30s}
+  - name: describe the VM universe
+    tags: [vm]
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [universe, describe]
+      flags: {name: "ft-${RUN_ID}-vm"}
+      fields:
+        - name
+        - universeDetails.clusters.userIntent.enableNodeToNodeEncrypt
+        - universeDetails.clusters.userIntent.enableClientToNodeEncrypt
+        - universeDetails.clusters.userIntent.enableYSQLAuth
+        - universeDetails.clusters.userIntent.enableYCQLAuth
+        - universeDetails.encryptionAtRestConfig.opType
+    expect:
+      contains: ["ft-${RUN_ID}-vm", '"enableNodeToNodeEncrypt": true',
+        '"enableClientToNodeEncrypt": true', '"enableYSQLAuth": true',
+        '"enableYCQLAuth": true', '"opType": "ENABLE"']
+
+  # K8S_PROVIDER_NAME is from the 24333 flow. K8S_ROOT_CA_NAME is a cert-manager or self-signed
+  # cert from the 24335 flow.
+  - name: create a Kubernetes universe
+    tags: [k8s]
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [universe, create]
+      flags:
+        name: "ft-${RUN_ID}-k8s"
+        provider-code: kubernetes
+        provider-name: "${K8S_PROVIDER_NAME}"
+        num-nodes: "${NUM_NODES}"
+        replication-factor: "${REPLICATION_FACTOR}"
+        enable-node-to-node-encrypt: true
+        enable-client-to-node-encrypt: true
+        root-ca: "${K8S_ROOT_CA_NAME}"
+        encryption-at-rest-kms-config: "${KMS_CONFIG_NAME}"
+        config-template: "${AUTH_TEMPLATE}"
+        user-tags: "${USER_TAGS}"
+    confirm: accept
+    expect:
+      confirm_contains: ["yba universe create", "--name=ft-${RUN_ID}-k8s",
+        "--config-template ${AUTH_TEMPLATE} (reads a local file"]
+      not_contains: [password]
+    task: {timeout: 60m, interval: 30s}
+  - name: describe the Kubernetes universe
+    tags: [k8s]
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [universe, describe]
+      flags: {name: "ft-${RUN_ID}-k8s"}
+      fields:
+        - name
+        - universeDetails.clusters.userIntent.enableNodeToNodeEncrypt
+        - universeDetails.clusters.userIntent.enableYSQLAuth
+        - universeDetails.clusters.userIntent.enableYCQLAuth
+        - universeDetails.encryptionAtRestConfig.opType
+    expect:
+      contains: ["ft-${RUN_ID}-k8s", '"enableNodeToNodeEncrypt": true',
+        '"enableYSQLAuth": true', '"enableYCQLAuth": true', '"opType": "ENABLE"']

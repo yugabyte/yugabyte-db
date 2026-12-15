@@ -1,0 +1,106 @@
+# PLAT-24338: back up a universe, add a backup schedule, and restore the backup into a new
+# YSQL database through yba-mcp. UNIVERSE_NAME is a universe from the 24337 flow, and
+# STORAGE_CONFIG_NAME a storage config from the 24334 flow that the universe nodes can reach.
+# YBA refuses to back up a database with no tables, so create one table in YSQL_DB first.
+# KMS_CONFIG_NAME is the universe's KMS config: a restore of an encrypted backup needs it.
+name: PLAT-24338 backup, schedule, restore
+defaults:
+  YSQL_DB: yugabyte
+steps:
+  - name: list backups of the universe
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [backup, list]
+      flags: {universe-names: "${UNIVERSE_NAME}"}
+      fields: [commonBackupInfo.backupUUID, commonBackupInfo.state]
+
+  - name: create a backup
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [backup, create]
+      flags:
+        universe-name: "${UNIVERSE_NAME}"
+        storage-config-name: "${STORAGE_CONFIG_NAME}"
+        table-type: ysql
+        keyspace-info: ["keyspace-name=${YSQL_DB}"]
+    confirm: accept
+    expect:
+      confirm_contains: ["yba backup create", "--universe-name=${UNIVERSE_NAME}"]
+    task: {timeout: 30m}
+  # The newest backup comes first.
+  - name: find the backup location
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [backup, list]
+      flags: {universe-names: "${UNIVERSE_NAME}"}
+      fields:
+        - commonBackupInfo.backupUUID
+        - commonBackupInfo.state
+        - commonBackupInfo.responseList.defaultLocation
+      limit: 1
+    expect: {contains: [Completed]}
+    save:
+      BACKUP_UUID: 0.commonBackupInfo.backupUUID
+      BACKUP_LOCATION: 0.commonBackupInfo.responseList.0.defaultLocation
+  - name: describe the backup
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [backup, describe]
+      flags: {uuid: "${BACKUP_UUID}"}
+      fields: [commonBackupInfo.backupUUID, commonBackupInfo.state]
+    expect: {contains: ["${BACKUP_UUID}", Completed]}
+
+  - name: create a daily backup schedule
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [backup, schedule, create]
+      flags:
+        name: "ft-${RUN_ID}-sched"
+        universe-name: "${UNIVERSE_NAME}"
+        storage-config-name: "${STORAGE_CONFIG_NAME}"
+        table-type: ysql
+        schedule-frequency-in-secs: 86400
+    confirm: accept
+    expect:
+      confirm_contains: ["yba backup schedule create", "--name=ft-${RUN_ID}-sched"]
+    task: {timeout: 30m}
+  - name: describe the backup schedule
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [backup, schedule, describe]
+      flags: {name: "ft-${RUN_ID}-sched", universe-name: "${UNIVERSE_NAME}"}
+      fields: [scheduleName, status]
+    expect: {contains: ["ft-${RUN_ID}-sched"]}
+
+  # A new database name, because a YSQL restore into an existing database fails.
+  - name: restore the backup into a new database
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [backup, restore, create]
+      flags:
+        universe-name: "${UNIVERSE_NAME}"
+        storage-config-name: "${STORAGE_CONFIG_NAME}"
+        kms-config: "${KMS_CONFIG_NAME}"
+        keyspace-info:
+          - "keyspace-name=ft_${RUN_ID}::storage-location=${BACKUP_LOCATION}::backup-type=ysql"
+    confirm: accept
+    expect:
+      confirm_contains: ["yba backup restore create", "keyspace-name=ft_${RUN_ID}"]
+    task: {timeout: 30m}
+  # The newest restore comes first.
+  - name: check the newest restore
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [backup, restore, list]
+      flags: {universe-names: "${UNIVERSE_NAME}"}
+      fields: [restoreUUID, state]
+      limit: 1
+    expect: {contains: [Completed]}

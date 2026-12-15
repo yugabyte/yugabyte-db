@@ -1,0 +1,128 @@
+# PLAT-24335: create the self-signed, custom CA, HashiCorp Vault, and k8s cert-manager
+# certificate configs (encryption in transit) through yba-mcp. Eit creates finish in the
+# call. Give every local file as an absolute path: the confirmation shows the absolute path.
+name: PLAT-24335 certs
+defaults:
+  CUSTOM_CA_ROOT_ON_NODE: /opt/yugabyte/certs/ca.crt
+  CUSTOM_CA_NODE_CERT_ON_NODE: /opt/yugabyte/certs/node.crt
+  CUSTOM_CA_NODE_KEY_ON_NODE: /opt/yugabyte/certs/node.key
+  VAULT_PKI_MOUNT: pki/
+steps:
+  - name: list certs
+    tool: yba_run_read
+    args: {target: "${TARGET}", command: [eit, list], fields: [label, certType]}
+
+  - name: a secret flag is refused before the confirmation
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [eit, hashicorp-vault, create]
+      flags: {name: "ft-${RUN_ID}-refused", role: none, token: not-a-real-token}
+    expect: {error: takes a secret}
+
+  - name: create a self-signed cert
+    tags: [self-signed, local]
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [eit, self-signed, create]
+      flags:
+        name: "ft-${RUN_ID}-ss"
+        root-cert-file-path: "${SELF_SIGNED_ROOT_CERT}"
+        key-file-path: "${SELF_SIGNED_KEY}"
+    confirm: accept
+    expect:
+      contains: [the write ran]
+      confirm_contains: ["yba eit self-signed create",
+        "--root-cert-file-path ${SELF_SIGNED_ROOT_CERT} (reads a local file",
+        "--key-file-path ${SELF_SIGNED_KEY} (reads a local file"]
+  - name: describe the self-signed cert
+    tags: [self-signed, local]
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [eit, describe]
+      flags: {name: "ft-${RUN_ID}-ss"}
+      fields: [label, certType]
+    expect: {contains: ["ft-${RUN_ID}-ss", SelfSigned]}
+
+  - name: create a custom CA cert
+    tags: [custom-ca, local]
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [eit, custom-ca, create]
+      flags:
+        name: "ft-${RUN_ID}-ca"
+        root-cert-file-path: "${CUSTOM_CA_ROOT_CERT}"
+        root-ca-file-path-on-node: "${CUSTOM_CA_ROOT_ON_NODE}"
+        node-cert-file-path-on-node: "${CUSTOM_CA_NODE_CERT_ON_NODE}"
+        node-key-file-path-on-node: "${CUSTOM_CA_NODE_KEY_ON_NODE}"
+    confirm: accept
+    expect:
+      contains: [the write ran]
+      confirm_contains: ["yba eit custom-ca create",
+        "--root-cert-file-path ${CUSTOM_CA_ROOT_CERT} (reads a local file",
+        "--node-key-file-path-on-node ${CUSTOM_CA_NODE_KEY_ON_NODE} (a path on the DB nodes"]
+  - name: describe the custom CA cert
+    tags: [custom-ca, local]
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [eit, describe]
+      flags: {name: "ft-${RUN_ID}-ca"}
+      fields: [label, certType]
+    expect: {contains: ["ft-${RUN_ID}-ca", CustomCertHostPath]}
+
+  # Vault PKI: needs YBA_MCP_VAULT_TOKEN. If YBA_MCP_VAULT_ADDR is set, it must equal
+  # VAULT_ADDR here.
+  - name: create a HashiCorp Vault cert
+    tags: [vault]
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [eit, hashicorp-vault, create]
+      flags:
+        name: "ft-${RUN_ID}-vault"
+        vault-address: "${VAULT_ADDR}"
+        role: "${VAULT_PKI_ROLE}"
+        mount-path: "${VAULT_PKI_MOUNT}"
+    confirm: accept
+    expect:
+      contains: [the write ran]
+      confirm_contains: ["yba eit hashicorp-vault create", "YBA_MCP_VAULT_TOKEN",
+        "VAULT_TOKEN goes to --vault-address ${VAULT_ADDR}"]
+  - name: describe the HashiCorp Vault cert
+    tags: [vault]
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [eit, describe]
+      flags: {name: "ft-${RUN_ID}-vault"}
+      fields: [label, certType]
+    expect: {contains: ["ft-${RUN_ID}-vault", HashicorpVault]}
+
+  # cert-manager: YBA stores only the root cert; the k8s cluster issues the node certs.
+  - name: create a k8s cert-manager cert
+    tags: [cert-manager, local]
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [eit, k8s-cert-manager, create]
+      flags:
+        name: "ft-${RUN_ID}-cm"
+        root-cert-file-path: "${CERT_MANAGER_ROOT_CERT}"
+    confirm: accept
+    expect:
+      contains: [the write ran]
+      confirm_contains: ["yba eit k8s-cert-manager create",
+        "--root-cert-file-path ${CERT_MANAGER_ROOT_CERT} (reads a local file"]
+  - name: describe the k8s cert-manager cert
+    tags: [cert-manager, local]
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [eit, describe]
+      flags: {name: "ft-${RUN_ID}-cm"}
+      fields: [label, certType]
+    expect: {contains: ["ft-${RUN_ID}-cm", K8SCertManager]}
