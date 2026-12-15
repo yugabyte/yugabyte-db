@@ -35,6 +35,7 @@
 #include "utils/portal.h"
 #include "utils/resowner.h"
 #include "utils/snapmgr.h"
+#include "utils/timeout.h"
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"
 #include "yb/yql/pggate/ybc_gflags.h"
@@ -114,11 +115,13 @@ static bool yb_open_portal_at_stmt_start = false;
  *                  turns the copy into the replay queue (YbAbortForReplay).
  *     -> REPLAYING
  *   REPLAYING      ReadCommand returns the queued messages, which run without
- *                  replies and are copied again; every transaction that
- *                  starts gets the carried state, including a catalog
- *                  refresh's, which the main loop runs between messages.
+ *                  replies and are copied again.
  *     -> RECORDING  the failed statement starts again: its output reaches
  *                   the client, and it can fail and be retried again.
+ *
+ * From the abort until the failed statement has run again, every transaction
+ * that starts gets the carried state (see YbReplayState.carrying), including
+ * a catalog refresh's, which the main loop runs between messages.
  *
  * A message read while no transaction is open starts an empty copy, in
  * RECORDING unless a replay is running. So messages that never ran, such as
@@ -147,6 +150,24 @@ typedef struct YbReplayState
 	TimestampTz xact_start_timestamp;
 	bool		is_read_restart;
 	int			attempt;		/* the failed attempt's number */
+
+	/*
+	 * When statement_timeout and transaction_timeout expire for the failed
+	 * statement's transaction, 0 for one that is not running. A replay would
+	 * otherwise start both timers again, so a statement that keeps failing
+	 * could run for many times its timeout; the in-place restart keeps one
+	 * timer of each for all attempts.
+	 */
+	TimestampTz statement_deadline;
+	TimestampTz transaction_deadline;
+
+	/*
+	 * From the retry's abort until the failed statement has run again:
+	 * every transaction that starts meanwhile gets the carried state, and the
+	 * timers keep the deadlines above. That spans the replayed statement's
+	 * own start, which comes after the phase is back to RECORDING.
+	 */
+	bool		carrying;
 } YbReplayState;
 
 /*
@@ -1099,7 +1120,22 @@ YbTakeReplayRequest(void)
 	}
 	if (requested || yb_replay.phase == YB_REPLAY_REPLAYING)
 		yb_replay.phase = YB_REPLAY_RECORDING;
+	if (!requested)
+		yb_replay.carrying = false;
 	return requested;
+}
+
+/* The deadlines the timers keep during a replay; 0 when none applies. */
+TimestampTz
+YbReplayStatementDeadline(void)
+{
+	return yb_replay.carrying ? yb_replay.statement_deadline : 0;
+}
+
+TimestampTz
+YbReplayTransactionDeadline(void)
+{
+	return yb_replay.carrying ? yb_replay.transaction_deadline : 0;
 }
 
 /*
@@ -1149,6 +1185,7 @@ YbAbortForReplay(void)
 	}
 
 	yb_replay.phase = YB_REPLAY_REPLAYING;
+	yb_replay.carrying = true;
 }
 
 /* Called when a transaction starts. */
@@ -1160,14 +1197,14 @@ YbApplyRetryStartTimestamp(void)
 	 * deadlock detector aborts the youngest transaction by it, and the wait
 	 * queue orders waiters by it, so the new transaction keeps the old one's.
 	 */
-	if (yb_replay.phase == YB_REPLAY_REPLAYING)
+	if (yb_replay.carrying)
 		YbSetCurrentTransactionStartTimestamp(yb_replay.xact_start_timestamp);
 }
 
 void
 YbApplyRetryCarryOver(void)
 {
-	if (yb_replay.phase == YB_REPLAY_REPLAYING)
+	if (yb_replay.carrying)
 		YBCPgApplyStashedTxnStateForRetry();
 }
 
@@ -1291,6 +1328,12 @@ yb_perform_retry_on_error(int attempt, ErrorData *edata,
 		CHECK_FOR_INTERRUPTS();
 
 		/* The main loop's error handler aborts and replays; see YbAbortForReplay. */
+		yb_replay.statement_deadline =
+			get_timeout_active(STATEMENT_TIMEOUT) ?
+			get_timeout_finish_time(STATEMENT_TIMEOUT) : 0;
+		yb_replay.transaction_deadline =
+			get_timeout_active(TRANSACTION_TIMEOUT) ?
+			get_timeout_finish_time(TRANSACTION_TIMEOUT) : 0;
 		yb_replay.is_read_restart = txn_error_kind == YB_TXN_RESTART_READ;
 		yb_replay.attempt = attempt;
 		yb_replay.phase = YB_REPLAY_REQUESTED;
@@ -1465,6 +1508,9 @@ yb_exec_query_wrapper(MemoryContext exec_context,
 		yb_exec_query_wrapper_one_attempt(exec_context, retry_data, functor,
 										  functor_context, attempt, &retry);
 	}
+
+	if (is_replayed_stmt)
+		yb_replay.carrying = false;
 
 	/* A Query message such as "BEGIN; INSERT ..." carries BEGIN's tag. */
 	if (!is_begin || yb_is_multi_statement_query)

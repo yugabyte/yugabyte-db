@@ -2511,7 +2511,15 @@ StartTransaction(void)
 
 	/* Schedule transaction timeout */
 	if (TransactionTimeout > 0)
-		enable_timeout_after(TRANSACTION_TIMEOUT, TransactionTimeout);
+	{
+		/* YB: a query-layer retry's replay keeps the transaction's deadline */
+		TimestampTz yb_deadline = YbReplayTransactionDeadline();
+
+		if (yb_deadline)
+			enable_timeout_at(TRANSACTION_TIMEOUT, yb_deadline);
+		else
+			enable_timeout_after(TRANSACTION_TIMEOUT, TransactionTimeout);
+	}
 
 	YBStartTransaction(s);
 

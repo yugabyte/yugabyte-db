@@ -7747,7 +7747,15 @@ enable_statement_timeout(void)
 		&& (StatementTimeout < TransactionTimeout || TransactionTimeout == 0))
 	{
 		if (!get_timeout_active(STATEMENT_TIMEOUT))
-			enable_timeout_after(STATEMENT_TIMEOUT, StatementTimeout);
+		{
+			/* YB: a query-layer retry's replay keeps the statement's deadline */
+			TimestampTz yb_deadline = YbReplayStatementDeadline();
+
+			if (yb_deadline)
+				enable_timeout_at(STATEMENT_TIMEOUT, yb_deadline);
+			else
+				enable_timeout_after(STATEMENT_TIMEOUT, StatementTimeout);
+		}
 	}
 	else
 	{

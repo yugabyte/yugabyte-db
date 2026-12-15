@@ -13,6 +13,7 @@
 #ifndef YB_RETRY_H
 #define YB_RETRY_H
 
+#include "datatype/timestamp.h"
 #include "lib/stringinfo.h"
 #include "nodes/pg_list.h"
 #include "tcop/cmdtag.h"
@@ -53,6 +54,8 @@ extern bool YbReadReplayedMessage(StringInfo inBuf, int *qtype, bool *extended);
 extern CommandDest YbReplayOutputDest(void);
 extern void YbReplayStatementFinished(void);
 extern bool YbTakeReplayRequest(void);
+extern TimestampTz YbReplayStatementDeadline(void);
+extern TimestampTz YbReplayTransactionDeadline(void);
 extern void YbAbortForReplay(void);
 extern void YbApplyRetryStartTimestamp(void);
 extern void YbApplyRetryCarryOver(void);

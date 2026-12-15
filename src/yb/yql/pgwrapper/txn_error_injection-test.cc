@@ -608,6 +608,80 @@ TEST_F(PgTransactionReplayTest, LegacyRestartRetries) {
   ASSERT_EQ(ASSERT_RESULT(Attempts(conn)), 2);
 }
 
+// statement_timeout bounds all attempts together, as with the in-place restart, which keeps one
+// timer for every attempt. Each attempt sleeps for two thirds of the timeout, so one attempt
+// finishes within it and two do not. A replay whose messages each started the timer again would
+// let the second attempt finish.
+TEST_F(PgTransactionReplayTest, StatementTimeoutCoversReplay) {
+  auto conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  const auto attempt_s = 2 * kTimeMultiplier;
+  ASSERT_OK(conn.ExecuteFormat(
+      "CREATE FUNCTION sleep_then_fail_first_call() RETURNS int LANGUAGE plpgsql STABLE AS $$$$ "
+      "DECLARE attempt bigint := nextval('attempts'); "
+      "BEGIN "
+      "PERFORM pg_sleep($0); "
+      "IF attempt = 1 THEN "
+      "RAISE EXCEPTION 'injected kAborted' USING ERRCODE = 'YB001'; "
+      "END IF; "
+      "RETURN 1; END $$$$",
+      attempt_s));
+  ASSERT_OK(conn.ExecuteFormat("SET statement_timeout = $0", attempt_s * 3 / 2 * 1000));
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_NOK_STR_CONTAINS(conn.FetchRow<int32_t>("SELECT sleep_then_fail_first_call()"),
+                          "canceling statement due to statement timeout");
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+  ASSERT_OK(conn.Execute("RESET statement_timeout"));
+  // Precondition: the first attempt failed and the retry started the second one.
+  ASSERT_EQ(ASSERT_RESULT(Attempts(conn)), 2);
+}
+
+// transaction_timeout, like statement_timeout, bounds all attempts together. Its expiry ends the
+// session with a FATAL, which PGConn reports as a closed connection.
+TEST_F(PgTransactionReplayTest, TransactionTimeoutCoversReplay) {
+  auto conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  const auto attempt_s = 2 * kTimeMultiplier;
+  ASSERT_OK(conn.ExecuteFormat(
+      "CREATE FUNCTION sleep_then_fail_first_call() RETURNS int LANGUAGE plpgsql STABLE AS $$$$ "
+      "DECLARE attempt bigint := nextval('attempts'); "
+      "BEGIN "
+      "PERFORM pg_sleep($0); "
+      "IF attempt = 1 THEN "
+      "RAISE EXCEPTION 'injected kAborted' USING ERRCODE = 'YB001'; "
+      "END IF; "
+      "RETURN 1; END $$$$",
+      attempt_s));
+  ASSERT_OK(conn.ExecuteFormat("SET transaction_timeout = $0", attempt_s * 3 / 2 * 1000));
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_NOK_STR_CONTAINS(conn.FetchRow<int32_t>("SELECT sleep_then_fail_first_call()"),
+                          "server closed the connection");
+  auto check_conn = ASSERT_RESULT(Connect());
+  // Precondition: the first attempt failed and the retry started the second one.
+  ASSERT_EQ(ASSERT_RESULT(Attempts(check_conn)), 2);
+}
+
+// A replayed autocommit statement in a Query message starts its transaction after the replay's
+// phase is back to RECORDING; it must still get the carried state. now() shows the start time:
+// the failed attempt saves it in a sequence, which the abort does not roll back.
+TEST_F(PgTransactionReplayTest, AutocommitQueryKeepsStartTime) {
+  auto setup_conn = ASSERT_RESULT(ConnectWithFailFirstCall());
+  ASSERT_OK(setup_conn.Execute("CREATE SEQUENCE first_now"));
+  ASSERT_OK(setup_conn.Execute(
+      "CREATE FUNCTION now_then_fail_first_call() RETURNS bigint LANGUAGE plpgsql STABLE AS $$ "
+      "DECLARE t bigint := (extract(epoch FROM now()) * 1000000)::bigint; "
+      "BEGIN "
+      "IF nextval('attempts') = 1 THEN "
+      "PERFORM setval('first_now', t); "
+      "RAISE EXCEPTION 'injected kAborted' USING ERRCODE = 'YB001'; "
+      "END IF; "
+      "RETURN t; END $$"));
+  auto conn = ASSERT_RESULT(ConnectLibpq());
+  PGResultPtr res(PQexec(conn.get(), "SELECT now_then_fail_first_call()"));
+  ASSERT_EQ(PQresultStatus(res.get()), PGRES_TUPLES_OK) << PQresultErrorMessage(res.get());
+  ASSERT_EQ(std::stoll(PQgetvalue(res.get(), 0, 0)),
+            ASSERT_RESULT(setup_conn.FetchRow<int64_t>("SELECT last_value FROM first_now")));
+  ASSERT_EQ(ASSERT_RESULT(Attempts(setup_conn)), 2);
+}
+
 // A fast-path function call (libpq's PQfn) is a statement other than BEGIN, so a later failure
 // is refused, as after any other statement. A replay would run the call again and send its reply
 // to the client again. The sequence fp_calls counts how many times the call runs.
