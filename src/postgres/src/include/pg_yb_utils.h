@@ -1590,21 +1590,12 @@ uint32_t	YbGetNumberOfDatabases();
  * common.proto was created as a copy of LockWaitPolicy to be passed to the Tserver to help in
  * appropriate conflict-resolution steps for the different row-level lock policies.
  *
- * In isolation level SERIALIZABLE, this function returns WAIT_BLOCK as
- * this is the only policy currently supported for SERIALIZABLE.
+ * In isolation level SERIALIZABLE, LockWaitSkip is turned into LockWaitBlock with a warning,
+ * because SKIP LOCKED is not supported there yet.
  *
- * However, if wait queues aren't enabled in the following cases:
- *  * Isolation level SERIALIZABLE
- *  * The user requested LockWaitBlock in another isolation level
- * this function returns WAIT_ERROR (which actually uses the "Fail on Conflict"
- * conflict management policy instead of "no wait" semantics, as explained in "enum WaitPolicy" in
- * common.proto).
- *
- * Logs a warning:
- * 1. In isolation level SERIALIZABLE for a pg_wait_policy of LockWaitSkip and LockWaitError
- *    because SKIP LOCKED and NOWAIT are not supported yet.
- * 2. In isolation level REPEATABLE READ for a pg_wait_policy of LockWaitError because NOWAIT
- *    is not supported.
+ * If wait queues aren't enabled, LockWaitBlock is turned into LockWaitError (which actually uses
+ * the "Fail on Conflict" conflict management policy instead of "no wait" semantics, as explained
+ * in "enum WaitPolicy" in common.proto).
  */
 LockWaitPolicy YBGetDocDBWaitPolicy(LockWaitPolicy pg_wait_policy);
 
