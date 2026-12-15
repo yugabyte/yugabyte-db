@@ -16,7 +16,7 @@ type: docs
 
 Use **Cluster Load** to see when a universe was idle, busy, or waiting, and which queries contributed.
 
-The chart is built from [Active Session History](../../../launch-and-manage/monitor-and-alert/active-session-history-monitor/) (ASH). The same samples are what {{% support-platform %}} uses for cluster load analysis in a [support bundle](../../troubleshoot/universe-issues/#perf-advisor-metrics).
+The chart is built from [Active Session History](../../../launch-and-manage/monitor-and-alert/active-session-history-monitor/) (ASH). The same samples are what {{% support-platform %}} uses for cluster load analysis in a [support bundle](../../troubleshoot/support-bundles/support-bundle-v1/#perf-advisor-metrics).
 
 ## Before you begin
 
