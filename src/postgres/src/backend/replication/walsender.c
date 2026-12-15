@@ -4922,9 +4922,28 @@ WalSndKeepalive(bool requestReply, XLogRecPtr writePtr)
 
 	if (IsYugaByteEnabled() &&
 		MyReplicationSlot != NULL &&
-		MyReplicationSlot->yb_lsn_type == CRS_HYBRID_TIME &&
-		yb_keepalive_ptr > 0)
-		yb_keepalive_ptr -= 1;
+		MyReplicationSlot->yb_lsn_type == CRS_HYBRID_TIME)
+	{
+		uint64		yb_safe_time;
+
+		if (yb_keepalive_ptr > 0)
+			yb_keepalive_ptr -= 1;
+
+		/*
+		 * sentPtr stays put while the publisher is idle, but the VWAL's safe
+		 * time does not.  Every transaction committing below it has been sent
+		 * and none sent later commits below it, and on a HYBRID_TIME slot an
+		 * LSN is a commit hybrid time, so the safe time less 1 is a position
+		 * as well (a record may still commit exactly at it): report whichever
+		 * is later.
+		 */
+		yb_safe_time = YBCGetVirtualWalSafeTime();
+		if (yb_safe_time > 0 && yb_safe_time - 1 > yb_keepalive_ptr)
+		{
+			yb_keepalive_ptr = yb_safe_time - 1;
+			YBCSetLastKeepalivePosition(yb_keepalive_ptr);
+		}
+	}
 
 	/* construct the message... */
 	resetStringInfo(&output_message);
