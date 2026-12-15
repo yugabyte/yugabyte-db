@@ -25,6 +25,8 @@
 #include "yb/gutil/ref_counted.h"
 #include "yb/gutil/thread_annotations.h"
 
+#include "yb/rpc/rpc_fwd.h"
+
 #include "yb/tablet/tablet_fwd.h"
 
 #include "yb/tserver/local_catalog.pb.h"
@@ -87,11 +89,26 @@ class LocalCatalogCopy {
   // The highest safe time the master has certified that the copy has fully applied.
   HybridTime safe_time() const;
 
+  // The time at which a new catalog snapshot reads the copy: its safe time. Invalid while the
+  // copy cannot serve reads: not open, no safe time yet, or the tserver's YSQL lease is not live.
+  HybridTime ReadableSafeTime() const;
+
+  // Runs the request's reads on the copy at read_time and adds their responses to resp. Returns
+  // false, with resp not changed, when the copy cannot serve them.
+  Result<bool> TryRead(
+      HybridTime read_time, CoarseTimePoint deadline, const PgPerformRequestMsg& req,
+      rpc::Sidecars& sidecars, PgPerformResponseMsg* resp);
+
+  // Counts a catalog read request outside a DDL that went to the master.
+  void NoteReadSentToMaster();
+
   // The copy's tablet peer, once opened.
   tablet::TabletPeerPtr TEST_tablet_peer() const;
 
  private:
   struct Metrics;
+
+  bool CanServeReadsUnlocked() const REQUIRES(mutex_);
 
   void ThreadMain();
 
