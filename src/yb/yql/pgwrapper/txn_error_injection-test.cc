@@ -267,8 +267,9 @@ class PgTransactionReplayTest : public PgMiniTestBase {
 // a new transaction and must still be replayed.
 TEST_F(PgTransactionReplayTest, AutocommitStatementAfterAnother) {
   auto conn = ASSERT_RESULT(ConnectWithFailFirstCall());
-  // Execute sends a Query message; Fetch would use the extended protocol, which commits at Sync.
-  ASSERT_OK(conn.Execute("SELECT 1"));
+  // Execute sends a Query message, which commits inside the message; Fetch would use the
+  // extended protocol, which commits at Sync.
+  ASSERT_OK(conn.Execute("SET application_name = 'replay'"));
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT fail_first_call()")), 1);
   ASSERT_EQ(ASSERT_RESULT(Attempts(conn)), 2);
 }
