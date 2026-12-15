@@ -37,6 +37,8 @@ Non-goals:
 - DDL replication across databases and of global objects (design only,
   [ddl-multi-database](yb-logical-replication-ddl-multi-database.md)).
 - Parallel apply of one subscription.
+- A subscriber without transactional DDL and object locking
+  ([Alternatives](#alternatives-considered)).
 
 ## Background
 
@@ -220,17 +222,25 @@ nodes:
   `SICleanupQueue` resets a lagging logical replication worker rather than drop one of these
   messages. Other lagging backends are not reset: a reset would fail their open transaction,
   while a missed subscription message only leaves a cache entry stale.
-- **Before each transaction.** `begin_replication_step` invalidates the catalog snapshot and
-  checks the shared catalog version, then catches up again if DDL committed in between. A
-  background worker never runs PostgresMain's per-statement check, so without this it would keep
-  writing with a schema from before a subscriber-local ADD COLUMN or TRUNCATE.
+- **Before each transaction.** `begin_replication_step` calls `YbEnsureFreshCatalog`. A background
+  worker never runs PostgresMain's per-statement check, so without this it would keep writing with
+  a schema from before a subscriber-local ADD COLUMN or TRUNCATE. Object locking keeps such DDL
+  from committing while a worker's transaction writes the table: the DDL waits for the worker's
+  relation lock, as on PG.
 
-**Catalog writes** are split by who has to act on them. Writes only the writer's node consumes,
-or that happen inside DDL that already bumps the version, are plain DML
-(`YB_BEGIN_NON_DDL_SYS_TABLE_WRITE`): `pg_subscription_rel` state and the `subskiplsn` reset,
-which must commit with the skipped transaction. Writes other nodes must act on bump the catalog
-version: `DisableSubscription`, so the owner exits through its re-read, and
-`UpdateTwoPhaseState`, because a later worker on any node reads `two_phase`.
+**Catalog writes** are split by who has to act on them. `pg_subscription_rel` state is consumed
+only on the writer's node, so it is plain DML (`YB_BEGIN_NON_DDL_SYS_TABLE_WRITE`), as are writes
+inside DDL that already bumps the version. The workers' writes to `pg_subscription` bump the
+catalog version and join the worker's transaction:
+- `DisableSubscription`, so the owner exits through its re-read;
+- `UpdateTwoPhaseState`, because a later worker on any node reads `two_phase`;
+- the `subskiplsn` reset, which commits with the skipped transaction, so that a row another node
+  cached can't write the old value back.
+
+Each of the three re-reads the row before updating it (`YbFlushSubscriptionCache`). YB writes back
+every column of an updated catalog row, so updating a cached copy would silently undo an
+`ALTER SUBSCRIPTION` that another node committed, where PG would fail with "tuple concurrently
+updated".
 
 **DROP and REFRESH.** `DROP SUBSCRIPTION` requires a disabled subscription, unlike PG: DROP can
 stop workers only on its own node and then drops the slot with WAIT, so it would hang if the owner
@@ -246,7 +256,7 @@ YB implementation for YB relations. The upstream apply code around them is uncha
 ```mermaid
 flowchart TD
   C[change from the publisher] --> K{"relation has a PK, and no<br/>secondary index, old-row trigger,<br/>CHECK or stored generated column?"}
-  K -- yes --> U{"UPDATE that changes the key,<br/>leaves a NOT NULL column unsent,<br/>or targets a partitioned table?"}
+  K -- yes --> U{"UPDATE that changes the key,<br/>leaves a NOT NULL column unsent,<br/>or leaves any column unsent<br/>on a partitioned table?"}
   U -- no --> B["blind write: ybctid from the sent key columns;<br/>DocDB reports rows affected"]
   U -- yes --> R
   K -- no --> R["read the row: PK index, or upstream's rules<br/>(usable index under REPLICA IDENTITY FULL, else seq scan)"]
@@ -265,14 +275,26 @@ flowchart TD
 - **Lookup.** No dirty-snapshot wait and no tuple lock; the primary key is the only index-based
   replica identity.
 - **UPDATE** writes only the columns the publisher sent, so subscriber-only columns keep their
-  values. Secondary index entries are removed and inserted by the apply path itself.
+  values. A partitioned target is read whenever a column is unsent, because NOT NULL is judged
+  from the root while a leaf may be stricter.
+- **Secondary indexes** are maintained by the apply path. An UPDATE of a row it read writes only
+  the indexes whose columns changed, decided as an SQL UPDATE decides it
+  (`YbComputeModifiedColumnsAndSkippableEntities`, `YbExecUpdateIndexTuples`). Old and new values
+  are compared by their stored bytes, as upstream's HOT check (`heap_attr_equals`) does, so a
+  mismatch can only cost an extra index write. The new row is formed as a stored row first,
+  otherwise the 4-byte varlena headers in the message would make every text column compare as
+  changed. A key change deletes and re-inserts every entry.
 - **Conflicts.** A replicated INSERT or UPDATE that hits an existing key fails with DocDB's
   duplicate-key error and retries as on PG.
 - **Error context.** Workers keep the PG error context on DocDB errors
   (`yb_keep_docdb_error_context`), so it names the failing change and carries the finish LSN that
   `ALTER SUBSCRIPTION ... SKIP` needs. SKIP isn't checked against node-local origin progress.
-- **TRUNCATE** (only a PG publisher sends one) runs in DDL mode, joining the apply transaction
-  when DDL in a transaction block is enabled.
+- **TRUNCATE** (only a PG publisher sends one) is a version-bumping DDL that joins the apply
+  transaction.
+- **Commit timestamps.** A YB row has no `xmin`, so upstream's check that reads the local row's
+  commit timestamp (`GetTupleTransactionInfo`, with `track_commit_timestamp` on) finds nothing for
+  a YB table, and `update_origin_differs` and `delete_origin_differs` aren't reported
+  ([limitation 12](#limitations-and-future-work)).
 
 ### Durable progress and restart
 
@@ -509,19 +531,23 @@ apply worker, on its node, and stopped before the lock is released, or by the po
 that a kill causes. Two tablesync workers for one table would both stream from its sync slot.
 
 **Invariant 1.3: a worker acts on the catalog as of its current transaction.** Each transaction
-starts with a fresh catalog snapshot and a version check, and DDL committed in between is caught
-up. A missed invalidation delays a re-read by at most the re-read interval.
+starts from a catalog refreshed to the current version, and object locking keeps subscriber-local
+DDL on a table from committing while the transaction writes it. A catalog row a worker writes is
+re-read first, so the write never undoes another node's ALTER. A missed invalidation delays a
+re-read by at most the re-read interval.
 
 ### G2. A change is applied as upstream would apply it
 
 **Invariant 2.1: applying a change leaves the row and its indexes as upstream would.**
 - A blind write is taken only when no part of the write depends on the stored row: no secondary
   index to maintain, no trigger or constraint that reads the old row, no stored generated column,
-  and, for UPDATE, every NOT NULL column supplied and the key unchanged. Writing the sent columns
+  and, for UPDATE, every NOT NULL column supplied (every column, for a partitioned table) and the
+  key unchanged. Writing the sent columns
   at the `ybctid` derived from the key then produces the same row as upstream's
   read-modify-write.
 - With a read, the apply path deletes the old index entries and inserts the new ones for the
-  columns that changed, which is what heap index maintenance does upstream.
+  indexes whose columns changed, which is what heap index maintenance does upstream. A column
+  counts as changed unless its stored bytes are identical, so an index is never left stale.
 - A key change as delete plus insert in one transaction is equivalent to upstream's UPDATE that
   moves the tuple.
 
@@ -673,6 +699,13 @@ released when its session dies, and every node's launcher can probe it cheaply.
 needs a cross-node signal path; requiring DISABLE first uses the re-read that every owner already
 does.
 
+**Supporting both DDL modes.** Without transactional DDL and object locking, a worker needs a
+separate DDL transaction for TRUNCATE with its own error recovery, a loop that catches up on DDL
+committed between its catalog check and its write, catalog-version reporting so that CREATE INDEX
+waits for it, and the removal of a leftover origin when a copy is retried. Upstream's lock
+assertions also don't hold, because a lock isn't recorded locally. Object locking gives upstream's
+lock semantics, so all of that goes away; it is the release default.
+
 **Tablesync slot names.**
 - No suffix: two subscriber clusters on one publisher routinely have the same subscription and
   table OIDs, so their slots would collide, which is what upstream's suffix prevents.
@@ -693,6 +726,10 @@ The batching, DDL and fast-copy docs each list their own rejected alternatives.
 
 - **Enabling.** Set `yb_enable_pg_subscription` as the gflag `ysql_yb_enable_pg_subscription`, not
   only through `ysql_pg_conf_csv`: the master reads the gflag to create the progress table.
+- **Subscriber requirements.** Transactional DDL (`ysql_yb_ddl_transaction_block_enabled`) and
+  object locking (`enable_object_locking_for_table_locks`), the release defaults. Debug builds
+  default both to off, so the tests turn them on. Nothing refuses a subscription without them yet
+  ([limitation 11](#limitations-and-future-work)).
 - **Publisher requirements.**
   - A YB publisher must allow LSN types (`ysql_yb_allow_replication_slot_lsn_types`, an AutoFlag
     that is on in new clusters).
@@ -748,8 +785,8 @@ asynchronous apply.
 
 | Guarantee | Java tests | Gaps |
 |---|---|---|
-| G1 ownership, catalog freshness | `TestPgSubscriptionLifecycleMultiNode` (one worker across nodes, tablesync stopped on apply exit, failover, cross-node ALTER, DISABLE and REFRESH), `TestPgSubscriptionLifecycle`, `…CatalogRefresh` | A partition; a lost lock; a slow-exiting owner |
-| G2 apply path | `TestPgSubscription`, `…ApplyChecks`, `…IndexBuild`, `…PartitionUpdate`, `…SecondaryIndex`, `…SkipTransaction`, `…SubscriberOnlyColumn`, `…YbOutputChange` | A key-changing UPDATE; TRUNCATE in DDL mode |
+| G1 ownership, catalog freshness | `TestPgSubscriptionLifecycleMultiNode` (one worker across nodes, tablesync stopped on apply exit, failover, cross-node ALTER, DISABLE and REFRESH), `TestPgSubscriptionLifecycle`, `…CatalogRefresh` | A partition; a lost lock; a slow-exiting owner; a `subskiplsn` reset not undoing another node's ALTER (testable only once apply can fail on a YB table) |
+| G2 apply path | `TestPgSubscription` (a REPLICA IDENTITY FULL lookup uses the secondary index), `…ApplyChecks`, `…IndexBuild`, `…PartitionUpdate`, `…SecondaryIndex` (an UPDATE writes only the indexes whose columns changed), `…SkipTransaction`, `…SubscriberOnlyColumn`, `…YbOutputChange` | A key-changing UPDATE; TRUNCATE, which needs a PG publisher; `track_commit_timestamp` on |
 | G3 exactly-once, feedback | `TestPgSubscriptionApplyProgress` (resend skip, repeated restarts, DROP removes the row), `…HybridTime` (slots are `HYBRID_TIME`, a `SEQUENCE` slot is refused, restart resumes from the row, feedback never passes a transaction being received or the progress row), `…FailoverExactlyOnce` (about 15,000 rows across a node kill, with and without feedback) | Two owners at once (3.6) |
 | P1 keepalive contract | `TestPgReplicationSlot`; C++ `cdcsdk_consumption_consistent_changes-test` (safe time monotonicity, `poll_round_complete`) | — |
 | G4 table sync | `TestPgSubscriptionLifecycle.testTableSyncWithCopyData`, `testTableSyncRetriesAfterCopyFailure`, `…HybridTime` (READY on an idle publisher; a sync that fails after its copy resumes from S + 1 and applies every row once) | Slot names; a restart in SYNCWAIT or CATCHUP; a commit at exactly S, which a test can't arrange (argued in 4.1) |
@@ -758,10 +795,6 @@ asynchronous apply.
 The drain benchmark behind the batching numbers is in `src/postgres/src/test/yb_subscription/bench`.
 
 Known failing tests:
-- `TestPgSubscriptionCatalogRefresh` and `…IndexBuild` never start a cluster: they turn off
-  `ysql_yb_ddl_transaction_block_enabled`, and a dependent flag check aborts the master.
-- `TestPgSubscriptionLifecycleMultiNode.testApplyWorkerFailsOverAfterNodeKill` passes its failover
-  check, then the cluster restart hits a tserver shutdown crash.
 - `testCrossNodeRefreshRemovingTables` trips a relcache in-progress assertion in assert builds
   (#39366), so it runs only in release builds until that fix lands.
 
@@ -788,12 +821,20 @@ Known failing tests:
    confirmed only by the next confirmation of a later row, and on an idle publisher the slot holds
    retention until then.
 8. **No conflict reports** for `insert_exists` or `update_exists` (#34102).
-9. **Without DDL in a transaction block**, a TRUNCATE mixed with DML is not applied atomically.
-10. **Takeover after a node dies can take minutes.** A surviving launcher's no-wait probe of the
-    advisory lock blocks until DocDB cleans up the dead node's lock and transaction. On a macOS
-    MiniCluster a survivor took over after about 3 minutes, and sometimes not within 4.
-11. **A concurrent probe reads as owned elsewhere.** If another node's launcher probed at the same
-    moment and then can't start a worker, this node waits a probe interval before trying.
+9. **Takeover after a node dies waits for DocDB** to release the dead session's lock, then for
+   the survivor's next probe, at most `yb_subscription_takeover_probe_interval_ms` (60 s) later.
+   A three-node MiniCluster took over within 20 s of a node kill.
+10. **A concurrent probe reads as owned elsewhere.** If another node's launcher found the lock free
+    at the same moment and keeps failing to start a worker, for example with its worker slots
+    full, this node waits a probe interval before taking over.
+11. **Nothing refuses a subscription without transactional DDL and object locking.** A follow-up
+    makes `yb_enable_pg_subscription` a gflag whose validators require both. During an upgrade,
+    transactions run without global object locking until finalize, which a validator can't see,
+    so the launcher must also refuse to start workers until then.
+12. **No `update_origin_differs` or `delete_origin_differs` reports for YB tables**, until DocDB
+    can give the commit time of a stored row. Today `track_commit_timestamp = on` makes every
+    replicated UPDATE and DELETE to a YB table fail ("cannot retrieve commit timestamp for
+    transaction 0") and retry; the fix makes `GetTupleTransactionInfo` find nothing for a YB row.
 
 ## Miscellaneous
 
