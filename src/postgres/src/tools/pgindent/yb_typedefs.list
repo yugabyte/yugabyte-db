@@ -196,6 +196,7 @@ YbPrefetcherStarterNoCache
 YbPrefetcherStarterWithCache
 YbProbeTime
 YbProcState
+YbPullCmd
 YbPushdownExprs
 YbQdPgssStoreKind
 YbQpmConfiguration

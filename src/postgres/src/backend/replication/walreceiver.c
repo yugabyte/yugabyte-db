@@ -95,6 +95,7 @@ bool		hot_standby_feedback;
 /* libpqwalreceiver connection */
 static WalReceiverConn *wrconn = NULL;
 WalReceiverFunctionsType *WalReceiverFunctions = NULL;
+bool		yb_walrcv_connect_pull = false;	/* YB */
 
 /*
  * These variables are used similarly to openLogFile/SegNo,
