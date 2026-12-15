@@ -12,20 +12,23 @@ those to be defined inside the bundle.
 """
 
 import argparse
+import functools
 import os
 import re
 import shutil
-import subprocess
 import sys
 
 from typing import Dict, List, Set
+
+from yugabyte.build_paths import BuildPaths
+from yugabyte.command_util import run_program
 
 SHIM_LIB = 'libyb_thin_client.dylib'
 SYSTEM_PREFIXES = ('/usr/lib/', '/System/')
 
 
 def run(*cmd: str) -> str:
-    return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+    return run_program(list(cmd)).stdout
 
 
 def install_id(path: str) -> str:
@@ -41,6 +44,7 @@ def load_commands(path: str) -> List[str]:
     return [ref for ref in refs if ref != own_id]
 
 
+@functools.lru_cache(maxsize=None)
 def rpaths(path: str) -> List[str]:
     lines = run('otool', '-l', path).splitlines()
     loader_dir = os.path.dirname(os.path.realpath(path))
@@ -49,18 +53,17 @@ def rpaths(path: str) -> List[str]:
 
 
 def resolve(ref: str, referrer: str) -> str:
-    if ref.startswith('@rpath/'):
-        for rpath in rpaths(referrer):
-            candidate = os.path.join(rpath, ref[len('@rpath/'):])
-            if os.path.exists(candidate):
-                return os.path.realpath(candidate)
-    elif ref.startswith('@loader_path/'):
-        candidate = os.path.join(os.path.dirname(os.path.realpath(referrer)),
-                                 ref[len('@loader_path/'):])
+    prefix, _, rest = ref.partition('/')
+    if prefix == '@rpath':
+        dirs = rpaths(referrer)
+    elif prefix == '@loader_path':
+        dirs = [os.path.dirname(os.path.realpath(referrer))]
+    else:
+        dirs, rest = [''], ref
+    for d in dirs:
+        candidate = os.path.join(d, rest)
         if os.path.exists(candidate):
             return os.path.realpath(candidate)
-    elif os.path.exists(ref):
-        return os.path.realpath(ref)
     raise RuntimeError(f'Cannot resolve {ref}, loaded by {referrer}')
 
 
@@ -79,10 +82,10 @@ def collect(seed: str) -> Dict[str, str]:
     return sources
 
 
-def relocate(path: str) -> None:
+def relocate(path: str, install_name_tool: str) -> None:
     """Point path's id and dependencies at its own directory, and drop build-host rpaths."""
     name = os.path.basename(path)
-    args = ['install_name_tool', '-id', f'@rpath/{name}']
+    args = [install_name_tool, '-id', f'@rpath/{name}']
     for ref in load_commands(path):
         if not ref.startswith(SYSTEM_PREFIXES):
             args += ['-change', ref, f'@loader_path/{os.path.basename(ref)}']
@@ -132,17 +135,17 @@ def main() -> None:
     parser.add_argument('--build-root', required=True,
                         help='Build root holding lib/' + SHIM_LIB)
     parser.add_argument('--output-dir', required=True,
-                        help='Empty directory to write the bundled dylibs to')
+                        help='Directory to write the bundled dylibs to')
     args = parser.parse_args()
 
-    if os.listdir(args.output_dir):
-        raise RuntimeError(f'{args.output_dir} is not empty')
+    # The toolchain's tool, as MacLibraryPackager uses for the server release.
+    install_name_tool = BuildPaths(args.build_root).get_llvm_tool_path('llvm-install-name-tool')
     sources = collect(os.path.join(args.build_root, 'lib', SHIM_LIB))
     for name, src in sources.items():
         dst = os.path.join(args.output_dir, name)
         shutil.copyfile(src, dst)
         os.chmod(dst, 0o755)
-        relocate(dst)
+        relocate(dst, install_name_tool)
     check(args.output_dir, sorted(sources))
     print(f'Bundled {len(sources)} dylibs into {args.output_dir}')
 
@@ -150,5 +153,5 @@ def main() -> None:
 if __name__ == '__main__':
     try:
         main()
-    except (RuntimeError, subprocess.CalledProcessError) as ex:
+    except RuntimeError as ex:
         sys.exit(f'thin_client_mac_bundle: {ex}')
