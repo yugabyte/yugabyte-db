@@ -838,13 +838,19 @@ void FinishRead(ReadCall* read_call) {
   // The batch's snapshot: the time we pinned, or the one the server reports in a paging state. A
   // page that ends at a tablet boundary may carry none, so find it before stamping any op: a
   // continuation stamped with 0 would never share a batch with one stamped with the real time.
-  uint64_t batch_read_ht = call->read_ht;
-  for (int op_idx = 0; batch_read_ht == 0 && op_idx < call->resp.responses_size(); ++op_idx) {
+  // One Perform reads at one time, so every op that reports one reports the same.
+  uint64_t reported_read_ht = 0;
+  for (int op_idx = 0; op_idx < call->resp.responses_size(); ++op_idx) {
     const auto& op = call->resp.responses(op_idx);
-    if (op.has_paging_state() && op.paging_state().read_time().has_read_ht()) {
-      batch_read_ht = op.paging_state().read_time().read_ht();
+    if (!op.has_paging_state() || !op.paging_state().read_time().has_read_ht()) {
+      continue;
     }
+    const uint64_t op_read_ht = op.paging_state().read_time().read_ht();
+    DCHECK(reported_read_ht == 0 || reported_read_ht == op_read_ht)
+        << "ops of one batch reported read times " << reported_read_ht << " and " << op_read_ht;
+    reported_read_ht = op_read_ht;
   }
+  const uint64_t batch_read_ht = call->read_ht != 0 ? call->read_ht : reported_read_ht;
 
   for (size_t op_idx = 0; op_idx < n_ops; ++op_idx) {
     const auto& op = call->resp.responses(static_cast<int>(op_idx));
