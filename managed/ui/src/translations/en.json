@@ -5018,7 +5018,41 @@
           "addGeoPartition": "Add Geo Partition"
         },
         "menuEditPlacement": "Edit Placement",
-        "menuDeleteReadReplica": "Delete Read Replica"
+        "menuDeleteReadReplica": "Delete Read Replica",
+        "addInfrastructureProvider": "Add Infrastructure Provider",
+        "addInfrastructureProviderHelpText": "Improve resilience or migrate workloads across multiple clouds or on-premises infrastructure.",
+        "advanced": "Advanced",
+        "infraProvider": {
+          "title": "Infrastructure Providers",
+          "addNewProvider": "Add New Provider",
+          "maxReached": "You've reached the maximum of {{max}} providers.",
+          "inUse": "In use",
+          "notInUse": "Not in use",
+          "edit": "Edit",
+          "notConfigured": "No {{cloud}} provider configuration is ready.",
+          "addedBanner": "<b>New provider added.</b> <a>Add regions</a> with this provider. For read replicas or geo partition, use <b>Advanced Placement Options</b>.",
+          "addedBannerMany": "<b>New providers added.</b> <a>Add regions</a> with these providers. For read replicas or geo partition, use <b>Advanced Placement Options</b>.",
+          "providerAdded": "New provider added.",
+          "providerRemoved": "Provider removed.",
+          "providerAddPending": "Provider change submitted. Refresh the page once the task finishes to see it.",
+          "providerRegionsLoadFailed": "Couldn't load regions for this universe's providers. Refresh the page to try again.",
+          "removeNotReady": "Removing a provider isn't supported yet: the API is not ready.",
+          "addModal": {
+            "title": "Add Infrastructure Provider",
+            "learnMoreBanner": "Add providers to run your cluster across multiple clouds. Use this to add regions or AZs that are not available on the primary provider, or to migrate to a new cloud. <a>Learn more</a>",
+            "selectProviders": "Select Providers",
+            "configLabel": "{{cloud}} Provider Configuration",
+            "note": "<b>Note:</b> After saving, add regions with this provider. For read replicas or geo partition, use <b>Advanced Placement Options</b>."
+          },
+          "editModal": {
+            "title": "Edit {{cloud}} Provider",
+            "changeConfig": "Change Provider Configuration",
+            "changeConfigHelp": "Select a different {{cloud}} provider configuration to deploy universe nodes.",
+            "configLabel": "{{cloud}} Provider Config",
+            "or": "OR",
+            "removeProvider": "Remove Provider"
+          }
+        }
       },
       "editResilienceAndRegions": {
         "title": "Edit Placement"

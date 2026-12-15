@@ -5,6 +5,11 @@ PRs, commits and review comments for `managed/` are public. They follow
 and security fixes follow its
 [disclosure tiers](../src/AGENTS.md#security-and-customer-sensitive-changes).
 
+## Review guides
+
+Before you write a change, read [REVIEW.md](REVIEW.md) and the guides it links for the files
+you change. Write the change to those rules, and check it against them before you call it done.
+
 ## v2 REST API
 
 The v2 API is defined in OpenAPI and its Play controllers are generated. API clients include

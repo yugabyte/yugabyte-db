@@ -66,3 +66,22 @@ There are two different types of documentation pages: index pages, and content p
 **Index pages** have links to subtopics in a topic. These pages are generally named `_index.html` or `_index.md`, and have `type: indexpage` in their frontmatter.
 
 **Content pages** contain information about topics. These pages are named in the format `my-docs-page.md`, and have `type: docs` in their frontmatter.
+
+## Community-submitted integration guides
+
+Integration guides contributed by the community, and not tested by Yugabyte, must do the following:
+
+1. Add the community tag to the front matter:
+
+    ```yaml
+    tags:
+      feature: community
+    ```
+
+1. Add the community note directly after the front matter:
+
+    ```md
+    {{</* readfile "/stable/integrations/tools/include-community-note.md" */>}}
+    ```
+
+1. List the guide in [Integrations](/stable/integrations/) with Support type "Community", and in the section's landing page (for example, [GUI clients](/stable/integrations/tools/)).

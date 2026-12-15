@@ -14,7 +14,7 @@ import {
   RESILIENCE_FORM_MODE,
   RESILIENCE_TYPE
 } from '../fields/FieldNames';
-import { ENABLE_MULTI_PROVIDER_CREATE, isMultiProvider } from './providerConfigurations';
+import { isMultiProvider } from './providerConfigurations';
 
 /** Form/context map: provider uuid → selected regions (stamped with providerUuid). */
 export type RegionsByProvider = Record<string, Region[]>;
@@ -33,11 +33,12 @@ const emptyPlacementSlice = (): ResilienceAndRegionsProps => ({
  * Guided: PLAT-22500. Expert: PLAT-22501.
  */
 export function isMultiProviderPlacement(
+  enabled: boolean,
   generalSettings?: Pick<GeneralSettingsProps, 'providerConfigurations'> | null,
   formMode?: ResilienceFormMode | null
 ): boolean {
   return (
-    ENABLE_MULTI_PROVIDER_CREATE &&
+    enabled &&
     isMultiProvider(generalSettings) &&
     (formMode == null ||
       formMode === ResilienceFormMode.GUIDED ||
@@ -47,10 +48,11 @@ export function isMultiProviderPlacement(
 
 /** @deprecated Prefer {@link isMultiProviderPlacement} (includes Expert multi). */
 export function isMultiProviderGuided(
+  enabled: boolean,
   generalSettings?: Pick<GeneralSettingsProps, 'providerConfigurations'> | null,
   formMode?: ResilienceFormMode | null
 ): boolean {
-  return isMultiProviderPlacement(generalSettings, formMode);
+  return isMultiProviderPlacement(enabled, generalSettings, formMode);
 }
 
 export function stampRegionProviderUuid(region: Region, providerUuid: string): Region {
