@@ -695,6 +695,93 @@ public class TestPgSubscriptionLifecycleMultiNode
     }
   }
 
+  /** Whether node's apply worker is sleeping in pg_sleep. */
+  private boolean applyWorkerSleepingOnNode(int tserverIdx) throws Exception {
+    try (Connection conn = nodeConn(tserverIdx, SUB_DB);
+         Statement stmt = conn.createStatement();
+         ResultSet rs = stmt.executeQuery(
+             "SELECT 1 FROM pg_stat_activity WHERE wait_event = 'PgSleep' "
+             + "AND pid = " + applyWorkerPid(conn, SUB_NAME))) {
+      return rs.next();
+    }
+  }
+
+  /**
+   * A worker that disables its subscription on an apply error rewrites the
+   * subscription's pg_subscription row, and YB writes back every column of
+   * it, so a stale cached row would undo an ALTER SUBSCRIPTION another node
+   * committed meanwhile.  Here the worker fails right after such an ALTER: a
+   * subscriber trigger holds the failing apply transaction open on an
+   * advisory lock the test holds, and the test releases it as soon as the
+   * ALTER commits.
+   *
+   * This passes with or without DisableSubscription's YbFlushSubscriptionCache:
+   * the ALTER's catalog version reaches every node before its commit returns,
+   * and opening pg_subscription for the update refreshes the worker's catalog
+   * under object locking.  It checks the outcome, whichever provides it.
+   */
+  @Test
+  public void testDisableOnErrorKeepsCrossNodeAlter() throws Exception {
+    final long gate = 4242;
+    createPublishedTable("t");
+    try (Statement sub = subConn.createStatement()) {
+      sub.execute("CREATE FUNCTION fail_after_gate() RETURNS trigger "
+                  + "LANGUAGE plpgsql AS $$BEGIN "
+                  + "PERFORM pg_sleep(2); "
+                  + "PERFORM pg_advisory_lock(" + gate + "); "
+                  + "RAISE EXCEPTION 'apply fails on purpose'; END$$");
+      sub.execute("CREATE TRIGGER t_fail BEFORE INSERT ON t "
+                  + "FOR EACH ROW EXECUTE FUNCTION fail_after_gate()");
+      sub.execute("ALTER TABLE t ENABLE ALWAYS TRIGGER t_fail");
+    }
+    try (Statement pub = pubConn.createStatement()) {
+      pub.execute("CREATE PUBLICATION " + PUB_NAME + " FOR TABLE t");
+    }
+    try (Statement sub = subConn.createStatement()) {
+      sub.execute(createSubscriptionSql(
+          SUB_NAME, PUB_NAME, "copy_data = false, disable_on_error = true"));
+    }
+    TestUtils.waitFor(() -> nodesStreamingForSubscription() == 1,
+                      CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+    int owner = findApplyWorkerNode();
+    int other = otherNode(owner);
+    LOG.info("Apply worker on node {}, ALTER from node {}", owner, other);
+
+    try (Connection gateConn = nodeConn(other, SUB_DB);
+         Statement gateStmt = gateConn.createStatement();
+         Connection alterConn = nodeConn(other, SUB_DB);
+         Statement alterStmt = alterConn.createStatement()) {
+      gateStmt.execute("SELECT pg_advisory_lock(" + gate + ")");
+      try (Statement pub = pubConn.createStatement()) {
+        pub.execute("INSERT INTO t VALUES (1, 'v1')");
+      }
+      // In the trigger the worker has refreshed its catalog for this
+      // transaction; after the sleep it waits for the gate.
+      TestUtils.waitFor(() -> applyWorkerSleepingOnNode(owner),
+                        CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+      TestUtils.waitFor(() -> !applyWorkerSleepingOnNode(owner),
+                        CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+      Thread.sleep(1000);
+
+      alterStmt.execute("ALTER SUBSCRIPTION " + SUB_NAME
+                        + " SET (synchronous_commit = 'local')");
+      gateStmt.execute("SELECT pg_advisory_unlock(" + gate + ")");
+    }
+
+    TestUtils.waitFor(() -> !subscriptionEnabledOnNode(other),
+                      CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+    try (Connection conn = nodeConn(other, SUB_DB);
+         Statement stmt = conn.createStatement();
+         ResultSet rs = stmt.executeQuery(
+             "SELECT subsynccommit FROM pg_subscription WHERE subname = '"
+             + SUB_NAME + "'")) {
+      assertTrue(rs.next());
+      assertEquals("disabling the subscription on error must not undo an ALTER "
+                   + "another node committed meanwhile",
+                   "local", rs.getString(1));
+    }
+  }
+
   /**
    * With more subscriptions than max_logical_replication_workers (default 4),
    * every subscription must still end up with exactly one apply worker.
