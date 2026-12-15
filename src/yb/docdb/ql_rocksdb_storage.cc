@@ -57,7 +57,7 @@ DEFINE_validator(ysql_docdb_blocks_sampling_use_position,
 
 DEFINE_RUNTIME_uint32(ysql_docdb_blocks_sampling_min_sst_index_entries_per_pick, 3,
     "ANALYZE walks a tablet's merged SST index instead of picking sample blocks by position when "
-    "the tablet has fewer than this many SST index entries per pick. 0 always picks by position.");
+    "the tablet has fewer than this many SST index entries per pick. 0 turns off this check.");
 TAG_FLAG(ysql_docdb_blocks_sampling_min_sst_index_entries_per_pick, hidden);
 
 DEFINE_RUNTIME_uint32(ysql_docdb_blocks_sampling_extra_picks_percent, 15,
