@@ -107,6 +107,7 @@ int			max_active_replication_origins = 10;
 
 /* YB includes */
 #include "pg_yb_utils.h"
+#include "replication/yb_origin_progress.h"
 
 /*
  * Replay progress of a single remote node.
@@ -208,6 +209,10 @@ static ReplicationState *session_replication_state = NULL;
 
 /* YB declarations */
 static void YbConnMgrLatchIfReplicationOriginExcluded(void);
+static void yb_replorigin_persist(ReplOriginId node, XLogRecPtr remote_commit,
+								  bool go_backward);
+static void yb_replorigin_session_load(void);
+static void yb_replorigin_xact_callback(XactEvent event, void *arg);
 
 static void
 replorigin_check_prerequisites(bool check_origins, bool recoveryOK)
@@ -385,6 +390,12 @@ replorigin_create(const char *roname)
 					YBMergeDdlTxnState();
 				else
 					YBDecrementDdlNestingLevel();
+
+				/*
+				 * Without transactional DDL a dropped origin's row can
+				 * outlive it, so don't let a reused ID inherit it.
+				 */
+				YbDeleteOriginProgress(roident);
 			}
 
 			CommandCounterIncrement();
@@ -547,6 +558,7 @@ replorigin_drop_by_name(const char *name, bool missing_ok, bool nowait)
 			YBMergeDdlTxnState();
 		else
 			YBDecrementDdlNestingLevel();
+		YbDeleteOriginProgress(roident);
 	}
 
 	ReleaseSysCache(tuple);
@@ -1017,6 +1029,10 @@ replorigin_advance(ReplOriginId node,
 	if (node == DoNotReplicateId)
 		return;
 
+	/* YB: in place of the WAL record below, before taking any LWLock. */
+	if (IsYugaByteEnabled() && wal_log)
+		yb_replorigin_persist(node, remote_commit, go_backward);
+
 	/*
 	 * XXX: For the case where this is called by WAL replay, it'd be more
 	 * efficient to restore into a backend local hashtable and only dump into
@@ -1367,6 +1383,9 @@ replorigin_session_setup(ReplOriginId node, int acquired_by)
 
 	/* probably this one is pointless */
 	ConditionVariableBroadcast(&session_replication_state->origin_cv);
+
+	if (IsYugaByteEnabled() && acquired_by == 0)
+		yb_replorigin_session_load();
 }
 
 /*
@@ -1887,4 +1906,80 @@ YbConnMgrLatchIfReplicationOriginExcluded(void)
 
 	if (yb_conn_mgr_replication_origin_permanent_sticky)
 		yb_ysql_conn_mgr_sticky_replication_origin = true;
+}
+
+/*
+ * YB: persist an origin's progress set with replorigin_advance(), in the
+ * caller's transaction, as PG writes a WAL record for it.
+ */
+static void
+yb_replorigin_persist(ReplOriginId node, XLogRecPtr remote_commit,
+					  bool go_backward)
+{
+	XLogRecPtr	persisted;
+
+	Assert(IsTransactionState());
+
+	if (!go_backward && YbReadOriginProgress(node, &persisted) &&
+		persisted >= remote_commit)
+		return;
+	YbWriteOriginProgress(node, remote_commit);
+}
+
+/*
+ * YB: set the session origin's progress from its persisted copy.  PG restores
+ * it from the checkpoint and the commit records at startup; on YB this node's
+ * memory may instead hold nothing, or the progress of a dropped origin whose ID
+ * was reused (a drop clears it only on the node that runs the drop).  With
+ * nothing persisted, progress is reset, and a logical replication worker
+ * starts from its slot's confirmed position.
+ */
+static void
+yb_replorigin_session_load(void)
+{
+	static bool registered_callback = false;
+	XLogRecPtr	remote_lsn;
+
+	Assert(IsTransactionState());
+
+	if (!registered_callback)
+	{
+		RegisterXactCallback(yb_replorigin_xact_callback, NULL);
+		registered_callback = true;
+	}
+
+	(void) YbReadOriginProgress(session_replication_state->roident,
+								&remote_lsn);
+
+	LWLockAcquire(&session_replication_state->lock, LW_EXCLUSIVE);
+	session_replication_state->remote_lsn = remote_lsn;
+	session_replication_state->local_lsn = InvalidXLogRecPtr;
+	LWLockRelease(&session_replication_state->lock);
+}
+
+/*
+ * YB: persist the session origin's progress in the committing transaction, as
+ * PG records it in the commit record.  RecordTransactionCommit() runs after
+ * DocDB has committed, so it is too late: this runs at pre-commit, after the
+ * transaction's last write and before YBCCommitTransaction(), so that the
+ * progress commits or aborts with the changes it describes.
+ */
+static void
+yb_replorigin_xact_callback(XactEvent event, void *arg)
+{
+	XLogRecPtr	origin_lsn = replorigin_xact_state.origin_lsn;
+	XLogRecPtr	remote_lsn;
+
+	if (event != XACT_EVENT_PRE_COMMIT || session_replication_state == NULL ||
+		replorigin_xact_state.origin != session_replication_state->roident ||
+		!XLogRecPtrIsValid(origin_lsn))
+		return;
+
+	LWLockAcquire(&session_replication_state->lock, LW_SHARED);
+	remote_lsn = session_replication_state->remote_lsn;
+	LWLockRelease(&session_replication_state->lock);
+
+	/* As replorigin_session_advance(), never move it backwards. */
+	if (origin_lsn > remote_lsn)
+		YbWriteOriginProgress(session_replication_state->roident, origin_lsn);
 }

@@ -195,5 +195,6 @@ int			transaction_buffers = 0;
 
 char        *YbSystemDbName = "yb_system";
 char        *PgYbNotificationsTableName = "pg_yb_notifications";
+char        *PgYbReplicationOriginProgressTableName = "pg_yb_replication_origin_progress";
 char        *PgYbNotificationsPublicationName = "pg_yb_notifications_publication";
 char        *YbNotificationsSlotPrefix = "yb_notifications_";

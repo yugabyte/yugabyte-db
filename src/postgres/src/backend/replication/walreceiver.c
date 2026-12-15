@@ -97,6 +97,12 @@ static WalReceiverConn *wrconn = NULL;
 WalReceiverFunctionsType *WalReceiverFunctions = NULL;
 
 /*
+ * YB: set before a logical walrcv_create_slot to ask a YugabyteDB publisher
+ * for a HYBRID_TIME LSN slot; reset by the call.
+ */
+bool		yb_walrcv_create_slot_hybrid_time = false;
+
+/*
  * These variables are used similarly to openLogFile/SegNo,
  * but for walreceiver to write the XLOG. recvFileTLI is the TimeLineID
  * corresponding the filename of recvFile.

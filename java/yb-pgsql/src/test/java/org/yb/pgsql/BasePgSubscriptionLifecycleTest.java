@@ -41,12 +41,16 @@ public abstract class BasePgSubscriptionLifecycleTest extends BasePgSQLTest {
     // Subscriptions assume transactional DDL and object locking, which debug
     // builds leave off by default.
     toggleDDLMode(flagMap, false /* useLegacy */);
-    appendToYsqlPgConf(flagMap, "yb_enable_pg_subscription=true");
+    flagMap.put("ysql_yb_enable_pg_subscription", "true");
     // The production default (60s) only slows the takeover and restart waits
     // in the multi-node suite; probe at the worker's reread cadence instead.
     appendToYsqlPgConf(flagMap,
                        "yb_subscription_takeover_probe_interval_ms=10000");
     flagMap.put("ysql_cdc_active_replication_slot_window_ms", "0");
+    // A HYBRID_TIME slot's keepalives follow its restart time, which an idle
+    // publisher moves at most once per interval (60s by default); tables wait
+    // on it to reach READY.
+    flagMap.put("cdcsdk_update_restart_time_interval_secs", "1");
     flagMap.put("cdc_send_null_before_image_if_not_exists", "true");
     flagMap.put("TEST_dcheck_for_missing_schema_packing", "false");
     // The apply worker takes a cluster-wide advisory lock to exclude workers
@@ -66,6 +70,8 @@ public abstract class BasePgSubscriptionLifecycleTest extends BasePgSQLTest {
     toggleDDLMode(flagMap, false /* useLegacy */);
     flagMap.put("TEST_dcheck_for_missing_schema_packing", "false");
     flagMap.put("ysql_yb_enable_advisory_locks", "true");
+    // The masters create the table the subscriber persists origin progress in.
+    flagMap.put("ysql_yb_enable_pg_subscription", "true");
     return flagMap;
   }
 

@@ -1028,6 +1028,16 @@ libpqrcv_create_slot(WalReceiverConn *conn, const char *slotname,
 			}
 		}
 
+		/*
+		 * YB: a HYBRID_TIME slot numbers its LSNs by commit hybrid time, so a
+		 * position from one slot means the same on any other slot of the
+		 * publisher.  The subscriber's durable progress relies on that.
+		 */
+		if (yb_walrcv_create_slot_hybrid_time)
+			appendStringInfoString(&cmd, use_new_options_syntax ?
+								   ", LSN_TYPE 'HYBRID_TIME'" : " HYBRID_TIME");
+		yb_walrcv_create_slot_hybrid_time = false;
+
 		if (use_new_options_syntax)
 			appendStringInfoChar(&cmd, ')');
 	}

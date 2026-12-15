@@ -1285,6 +1285,9 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 	bool		must_use_password;
 	bool		run_as_owner;
 
+	/* YB declarations */
+	char	   *yb_snapshot_name;
+
 	if (IsYugaByteEnabled())
 		YbExitIfNoApplyWorker();
 
@@ -1338,6 +1341,9 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 				 errmsg("table synchronization worker for subscription \"%s\" could not connect to the publisher: %s",
 						MySubscription->name, err)));
 
+	/* YB: before any position from the publisher is used. */
+	yb_detect_publisher_type();
+
 	Assert(MyLogicalRepWorker->relstate == SUBREL_STATE_INIT ||
 		   MyLogicalRepWorker->relstate == SUBREL_STATE_DATASYNC ||
 		   MyLogicalRepWorker->relstate == SUBREL_STATE_FINISHEDCOPY);
@@ -1376,10 +1382,6 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 		 * time this tablesync was launched.
 		 */
 		originid = replorigin_by_name(originname, false);
-
-		if (IsYugaByteEnabled())
-			yb_reset_origin_progress(originid);
-
 		replorigin_session_setup(originid, 0);
 		replorigin_xact_state.origin = originid;
 		*origin_startpos = replorigin_session_get_progress(false);
@@ -1450,10 +1452,30 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 	 * for the catchup phase after COPY is done, so tell it to use the
 	 * snapshot to make the final data consistent.
 	 */
-	walrcv_create_slot(LogRepWorkerWalRcvConn,
+	yb_walrcv_create_slot_hybrid_time = yb_publisher_is_yb;
+	yb_snapshot_name = walrcv_create_slot(LogRepWorkerWalRcvConn,
 					   slotname, false /* permanent */ , false /* two_phase */ ,
 					   MySubscription->failover,
 					   CRS_USE_SNAPSHOT, origin_startpos);
+
+	/*
+	 * YB: a YugabyteDB publisher names the snapshot by its hybrid time S, and
+	 * the copy holds every transaction that committed at or before S.  On a
+	 * HYBRID_TIME slot a transaction ends at its commit hybrid time + 1, so
+	 * the copy ends at S + 1, as a transaction committed at S would: stream
+	 * from there.  The SYNCDONE position is then at least S + 1, so the apply
+	 * worker's statelsn <= remote_final_lsn never takes a transaction at S,
+	 * which the copy holds; one at S + 1 is not in the copy, and the walsender,
+	 * which skips only commits below the start position, sends it.  A
+	 * PostgreSQL publisher's snapshot name is not a number.
+	 *
+	 * TODO: the YB walsender reports 0/2 as every slot's consistent point.
+	 * Once it reports S + 1 for a HYBRID_TIME slot, as PG reports the point
+	 * its snapshot is consistent at, upstream's origin_startpos is right and
+	 * this can go.
+	 */
+	if (yb_publisher_is_yb && yb_snapshot_name != NULL)
+		*origin_startpos = (XLogRecPtr) strtou64(yb_snapshot_name, NULL, 10) + 1;
 
 	/*
 	 * Advance the origin to the LSN got from walrcv_create_slot and then set
