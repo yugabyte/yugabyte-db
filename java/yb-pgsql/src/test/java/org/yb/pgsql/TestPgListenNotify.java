@@ -110,6 +110,7 @@ public class TestPgListenNotify extends BasePgListenNotifyTest {
     // the retention to 2s.
     flagMap.put("update_min_cdc_indices_interval_secs", "1");
     flagMap.put("update_min_cdc_indices_master_interval_secs", "1");
+    flagMap.put("cdcsdk_retention_barrier_no_revision_interval_secs", "1");
     return flagMap;
   }
 
