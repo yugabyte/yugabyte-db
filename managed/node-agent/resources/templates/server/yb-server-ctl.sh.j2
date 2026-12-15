@@ -114,6 +114,86 @@ wait_pid() {
   done
 }
 
+# Prints the PIDs of this user's yb-controller-server processes, separated by spaces. Matches
+# on argv[0], so it finds a controller wherever it was started from. Skips the --only_bind run
+# of yb-bind_check, which exits on its own.
+list_controller_pids() {
+  local pid pids=""
+  for pid in $(pgrep -u "$(id -u)" -f '^([^ ]*/)?yb-controller-server( |$)' 2>/dev/null || true); do
+    if [[ -r /proc/$pid/cmdline ]] && \
+        ! tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q -- '--only_bind'; then
+      pids="$pids $pid"
+    fi
+  done
+  echo $pids
+}
+
+# Prints those of the given PIDs that are still alive.
+alive_pids() {
+  local pid alive=""
+  for pid in "$@"; do
+    if kill -0 "$pid" 2>/dev/null; then
+      alive="$alive $pid"
+    fi
+  done
+  echo $alive
+}
+
+# arg1: seconds to wait, rest: PIDs. Returns once none of the PIDs is alive or time is up.
+wait_pids() {
+  local end_time=$(($SECONDS + $1))
+  shift
+  while [[ $SECONDS -lt $end_time ]]; do
+    if [[ -z "$(alive_pids "$@")" ]]; then
+      return 0
+    fi
+    print_err_out "Waiting on PIDs: $(alive_pids "$@")"
+    sleep 1
+  done
+  return 0
+}
+
+# Stops every yb-controller-server of this user, not only the one in the PID file: SIGTERM,
+# up to 10 s, then SIGKILL and up to 5 s. A second copy (from a start race, a manual start or
+# an earlier stop that did not finish) would otherwise keep running next to the next start and
+# take part of its traffic. Exits 1 if any controller is still running at the end.
+stop_controllers() {
+  local pids left
+  pids=$(list_controller_pids)
+  if [[ -z $pids ]]; then
+    print_err_out "Process isn't running! Nothing to do"
+    return 0
+  fi
+  print_err_out "Stopping yb-controller PIDs: $pids"
+  kill -TERM $pids 2>/dev/null || true
+  wait_pids 10 $pids
+  left=$(alive_pids $pids)
+  if [[ -n $left ]]; then
+    print_err_out "yb-controller is still running, using SIGKILL on PIDs: $left"
+    kill -KILL $left 2>/dev/null || true
+    wait_pids 5 $left
+  fi
+  left=$(list_controller_pids)
+  if [[ -n $left ]]; then
+    print_err_out "Error: yb-controller still running after SIGKILL, PIDs: $left"
+    exit 1
+  fi
+  return 0
+}
+
+# If a yb-controller-server is already running but the PID file is missing or names a dead
+# process, records the running one in the PID file and exits instead of starting a second one.
+adopt_running_controller() {
+  local pid
+  for pid in $(list_controller_pids); do
+    print_err_out "yb-controller already running with pid $pid, recording it in the PID file"
+    mkdir -p "$daemon_logs_dir"
+    echo "$pid" > "$daemon_pid_file"
+    exit 0
+  done
+  return 0
+}
+
 wait_for_dir_or_exit() {
   local dir_to_check=$1
   local end_time=$(($SECONDS + 10))
@@ -218,13 +298,9 @@ hard_kill_postgres() {
   done
 }
 
-check_systemd_service_status() {
-  if [ "$SYSTEMD_OPTION" == "True" ]; then
-    return 1
-  else
-    return 0
-  fi
-
+# Returns 0 if this node's YB processes are managed by systemd.
+is_systemd_install() {
+  [[ "$(echo "$SYSTEMD_OPTION" | tr '[:upper:]' '[:lower:]')" == "true" ]]
 }
 
 
@@ -290,15 +366,17 @@ case "$daemon" in
     exit 1
 esac
 case "$command" in
-  create|start|stop|status|cron-check)
-    # We just check if yb-master yb-tserver is enabled in systemd mode.
-    check_systemd_service_status()
-    if [ $? -eq 1 ]; then
+  create|start)
+    # Starting a daemon with this script on a systemd node runs a second copy next to the
+    # systemd one (for yb-controller, both used to share its port). Only create and start are
+    # refused, so stop, status and cron-check behave as before for any caller still using them.
+    if is_systemd_install; then
       echo "Systemd installation detected."
       echo "This node uses systemd to manage the yugabyte services."
       echo "Please use systemctl commands instead."
       exit 1
     fi
+  ;;
 esac
 
 daemon_home="{{ yb_home_dir }}/$daemon"
@@ -320,6 +398,20 @@ case "$command" in
       start_mode="with create_cluster option"
     fi
     exit_on_running
+    # Allow one start at a time. Cron runs start every minute, and after a reboot clock-sync.sh
+    # below can wait for minutes; every run that queued behind it used to pass the check above
+    # and launch its own copy of the daemon in the same second.
+    start_lock_file="{{ yb_home_dir }}/.yb-$daemon-start.lock"
+    if command -v flock >/dev/null 2>&1; then
+      exec 9>>"$start_lock_file"
+      if ! flock -n 9; then
+        print_err_out "Another start of yb-$daemon is in progress on `hostname`, skipping"
+        exit 0
+      fi
+    fi
+    if [[ $daemon == controller ]]; then
+      adopt_running_controller
+    fi
     print_err_out "Starting yb-$daemon on `hostname` $start_mode"
 
     # Before starting the process, make sure clock is synchronized.
@@ -329,6 +421,12 @@ case "$command" in
       "$clock_sync_script"
     fi
 
+    # The daemon may have been started while this run waited for clock sync.
+    exit_on_running
+    if [[ $daemon == controller ]]; then
+      adopt_running_controller
+    fi
+
     # yb-server-exec.sh execs the daemon, so $! below is still the daemon's PID.
     launcher=""
     if [[ "$daemon" == "master" || "$daemon" == "tserver" ]]; then
@@ -336,8 +434,9 @@ case "$command" in
     fi
 
     # We need all three file descriptors closed so SSH connections running this do not hang!
+    # 9>&- keeps the start lock out of the daemon, so it is released when this script exits.
     nohup $launcher ${daemon_binary} $create_option --flagfile ${daemon_conf} \
-      >>"$daemon_home/${daemon}.out" 2>>"$daemon_home/${daemon}.err" </dev/null &
+      >>"$daemon_home/${daemon}.out" 2>>"$daemon_home/${daemon}.err" </dev/null 9>&- &
     # Save pid to file after waiting for log dir to show up.
     daemon_pid=$!
     wait_for_dir_or_exit $daemon_logs_dir
@@ -370,6 +469,12 @@ case "$command" in
     daemon_pid=$(cat ${daemon_pid_file} || true)
     rm -f ${daemon_pid_file}
 
+    if [[ $daemon == controller ]]; then
+      stop_controllers
+      echo "Stopped."
+      exit 0
+    fi
+
     if [[ $(check_running "${daemon_pid}") -ne 0 ]]; then
       print_err_out "Process isn't running! Nothing to do"
       exit 0
@@ -378,7 +483,9 @@ case "$command" in
     kill -TERM "$daemon_pid"
     wait_pid "$daemon_pid"
 
-    if [[ $(check_running) -eq 0 ]]; then
+    # Check the saved PID: the PID file is already gone, so check_running without an argument
+    # would always report "not running" and SIGKILL would never be sent.
+    if [[ $(check_running "${daemon_pid}") -eq 0 ]]; then
       print_err_out "yb-$daemon is still running, using SIGKILL"
       kill -KILL "$daemon_pid"
     fi

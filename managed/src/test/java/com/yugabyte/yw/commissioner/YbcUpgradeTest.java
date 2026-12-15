@@ -109,10 +109,10 @@ public class YbcUpgradeTest extends FakeDBApplication {
         .thenReturn(true);
     when(mockYbcManager.getStableYbcVersion()).thenReturn(NEW_YBC_VERSION);
 
-    ShellResponse dummyShellUploadResponse = ShellResponse.create(0, "");
+    // A node with no YBC left after the stop and exactly one after the start.
     lenient()
         .when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList()))
-        .thenReturn(dummyShellUploadResponse);
+        .thenAnswer(inv -> ybcCommandResponse(inv.getArgument(1), "", "1234"));
     lenient().when(mockYbcManager.getYbcPackageTmpLocation(any(), any(), any())).thenReturn("/tmp");
     mockYbcClient = mock(YbcClient.class);
     mockYbcClient2 = mock(YbcClient.class);
@@ -136,6 +136,56 @@ public class YbcUpgradeTest extends FakeDBApplication {
   @After
   public void TearDown() {
     mockedUtil.close();
+  }
+
+  // Answers the YBC process commands of YbcProcessHelper with the given PIDs (still running after
+  // the stop, running after the start). Any other command gets an empty success.
+  private static ShellResponse ybcCommandResponse(
+      List<String> command, String leftAfterStop, String pidsAfterStart) {
+    String cmd = String.join(" ", command);
+    String prefix = ShellResponse.RUN_COMMAND_OUTPUT_PREFIX + "\n";
+    if (cmd.contains("YBC_LEFT:")) {
+      return ShellResponse.create(0, prefix + "YBC_STOPPED:\nYBC_LEFT:" + leftAfterStop);
+    }
+    if (cmd.contains("YBC_PIDS:")) {
+      return ShellResponse.create(0, prefix + "YBC_PIDS:" + pidsAfterStart);
+    }
+    return ShellResponse.create(0, "");
+  }
+
+  private void assertUpgradeFailsWithYbcProcesses(String leftAfterStop, String pidsAfterStart) {
+    when(mockNodeManager.nodeCommand(any(), any())).thenReturn(ShellResponse.create(0, "{}"));
+    lenient()
+        .when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList()))
+        .thenAnswer(inv -> ybcCommandResponse(inv.getArgument(1), leftAfterStop, pidsAfterStart));
+    // A poll would find the new version, as it may when it reaches the new process of a pair.
+    // The upgrade must fail anyway.
+    UpgradeResultResponse upgradeResultResponse =
+        UpgradeResultResponse.newBuilder()
+            .setStatus(ControllerStatus.COMPLETE)
+            .setCurrentYbcVersion(NEW_YBC_VERSION)
+            .build();
+    lenient().when(mockYbcClient.UpgradeResult(any())).thenReturn(upgradeResultResponse);
+    lenient()
+        .when(mockYbcClientService.getNewClient(any(), anyInt(), any()))
+        .thenReturn(mockYbcClient);
+    String oldYbcVersion = defaultUniverse.getUniverseDetails().getYbcSoftwareVersion();
+    ybcUpgrade.scheduleRunner();
+    assertEquals(
+        oldYbcVersion,
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+            .getUniverseDetails()
+            .getYbcSoftwareVersion());
+  }
+
+  @Test
+  public void testUpgradeFailsWhenOldYbcSurvivesStop() {
+    assertUpgradeFailsWithYbcProcesses("4321" /* leftAfterStop */, "1234" /* pidsAfterStart */);
+  }
+
+  @Test
+  public void testUpgradeFailsWhenTwoYbcRunAfterStart() {
+    assertUpgradeFailsWithYbcProcesses("" /* leftAfterStop */, "1234 5678" /* pidsAfterStart */);
   }
 
   @Test

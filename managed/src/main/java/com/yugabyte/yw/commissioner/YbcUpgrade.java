@@ -17,8 +17,10 @@ import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.NodeUniverseManager;
 import com.yugabyte.yw.common.PlatformScheduler;
 import com.yugabyte.yw.common.ShellProcessContext;
+import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
+import com.yugabyte.yw.common.backuprestore.ybc.YbcProcessHelper;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
@@ -505,6 +507,7 @@ public class YbcUpgrade {
               node,
               ybcServerControlParams("stop" /* command */, universe, node, ybcVersion)),
           NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER);
+      stopLeftoverYbcProcesses(universe, node);
       nodeAgentClient.runServerControl(
           nodeAgent,
           nodeAgentRpcPayload.setupServerControlBits(
@@ -512,6 +515,7 @@ public class YbcUpgrade {
               node,
               ybcServerControlParams("start" /* command */, universe, node, ybcVersion)),
           NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER);
+      waitForSingleYbcProcess(universe, node);
     } else {
       nodeManager.nodeCommand(NodeManager.NodeCommandType.Configure, params).processErrors();
       nodeManager
@@ -519,12 +523,37 @@ public class YbcUpgrade {
               NodeManager.NodeCommandType.Control,
               ybcServerControlParams("stop" /* command */, universe, node, ybcVersion))
           .processErrors();
+      stopLeftoverYbcProcesses(universe, node);
       nodeManager
           .nodeCommand(
               NodeManager.NodeCommandType.Control,
               ybcServerControlParams("start" /* command */, universe, node, ybcVersion))
           .processErrors();
+      waitForSingleYbcProcess(universe, node);
     }
+  }
+
+  /**
+   * Stops any yb-controller-server still running after the supervisor's stop: for cron the stop
+   * covers only the PID-file process, for systemd only the unit's cgroup. A leftover old YBC would
+   * otherwise keep running next to the new one, and the version poll and backups would reach
+   * either.
+   */
+  private void stopLeftoverYbcProcesses(Universe universe, NodeDetails node) {
+    ShellResponse response =
+        nodeUniverseManager.runCommand(
+            NodeUniverseContext.of(universe, node, YbcProcessHelper.shellContext()),
+            YbcProcessHelper.killAllCommand());
+    YbcProcessHelper.checkKillAll(node, response);
+  }
+
+  /** Fails unless exactly one yb-controller-server, the new one, runs after the start. */
+  private void waitForSingleYbcProcess(Universe universe, NodeDetails node) {
+    ShellResponse response =
+        nodeUniverseManager.runCommand(
+            NodeUniverseContext.of(universe, node, YbcProcessHelper.shellContext()),
+            YbcProcessHelper.waitForSingleCommand(true /* exactlyOne */));
+    YbcProcessHelper.checkSingle(node, response, true /* exactlyOne */);
   }
 
   private AnsibleClusterServerCtl.Params ybcServerControlParams(

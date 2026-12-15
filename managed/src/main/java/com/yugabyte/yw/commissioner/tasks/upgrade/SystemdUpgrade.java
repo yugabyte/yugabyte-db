@@ -5,14 +5,19 @@ package com.yugabyte.yw.commissioner.tasks.upgrade;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
+import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
+import com.yugabyte.yw.commissioner.tasks.subtasks.RunNodeCommand;
+import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.backuprestore.ybc.YbcProcessHelper;
 import com.yugabyte.yw.forms.SystemdUpgradeParams;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import java.util.List;
+import java.util.function.BiConsumer;
 import javax.inject.Inject;
 
 @Abortable
@@ -69,6 +74,14 @@ public class SystemdUpgrade extends UpgradeTaskBase {
           if (taskParams().isYbcInstalled()) {
             createStopServerTasks(nodes.tserversList, ServerType.CONTROLLER, false)
                 .setSubTaskGroupType(getTaskSubGroupType());
+            // The cron stop only stops the PID-file process. Stop every other yb-controller-server
+            // too (a copy from the cron start race, or one that ignored the stop), so none is left
+            // to run next to the systemd one.
+            createYbcProcessCommandTasks(
+                "StopLeftoverYbcProcesses",
+                nodes.tserversList,
+                YbcProcessHelper.killAllCommand(),
+                YbcProcessHelper::checkKillAll);
           }
           // Rolling Upgrade Systemd
           createRollingUpgradeTaskFlow(
@@ -82,9 +95,42 @@ public class SystemdUpgrade extends UpgradeTaskBase {
                   .build(),
               false);
 
+          if (taskParams().isYbcInstalled()) {
+            // Configure starts YBC under systemd. Fail the upgrade if more than one is running.
+            createYbcProcessCommandTasks(
+                "CheckSingleYbcProcess",
+                nodes.tserversList,
+                YbcProcessHelper.waitForSingleCommand(false /* exactlyOne */),
+                (node, response) ->
+                    YbcProcessHelper.checkSingle(node, response, false /* exactlyOne */));
+          }
+
           // Persist useSystemd changes
           createPersistSystemdUpgradeTask(true).setSubTaskGroupType(getTaskSubGroupType());
         });
+  }
+
+  // Runs a YbcProcessHelper command on each node in its own subtask group. Not
+  // createRunNodeCommandTask: that one puts the group with the prechecks in a prechecks-only run,
+  // and these commands stop processes.
+  private void createYbcProcessCommandTasks(
+      String name,
+      List<NodeDetails> nodes,
+      List<String> command,
+      BiConsumer<NodeDetails, ShellResponse> check) {
+    SubTaskGroup subTaskGroup = createSubTaskGroup(name, getTaskSubGroupType());
+    for (NodeDetails node : nodes) {
+      RunNodeCommand.Params params = new RunNodeCommand.Params();
+      params.setUniverseUUID(taskParams().getUniverseUUID());
+      params.nodeName = node.getNodeName();
+      params.command = command;
+      params.responseConsumer = response -> check.accept(node, response);
+      params.shellContext = YbcProcessHelper.shellContext();
+      RunNodeCommand task = createTask(RunNodeCommand.class);
+      task.initialize(params);
+      subTaskGroup.addSubTask(task);
+    }
+    getRunnableTask().addSubTaskGroup(subTaskGroup);
   }
 
   private void createSystemdUpgradeTasks(List<NodeDetails> nodes, ServerType processType) {
