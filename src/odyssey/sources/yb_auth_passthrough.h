@@ -38,4 +38,7 @@ extern bool yb_is_control_pool(od_route_t *);
 
 extern char *yb_encode_client_cert(od_client_t *, int *arg_len);
 
+extern int yb_check_startup_packet_size(od_client_t *, int argc,
+					kiwi_fe_arg_t *argv);
+
 #endif /* YB_AUTH_PASSTHROUGH_H */

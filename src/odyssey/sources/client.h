@@ -25,14 +25,6 @@ struct od_client_ctl {
 
 #define OD_CLIENT_MAX_PEERLEN 128
 
-/*
- * YB: Largest client certificate (DER) that conn mgr forwards to Postgres.
- * base64 inflates it by roughly 4/3, and the encoded certificate has to share
- * Postgres' 10000 byte startup packet budget (MAX_STARTUP_PACKET_LENGTH) with
- * the user, database and GUC parameters.
- */
-#define YB_CLIENT_CERT_DER_MAX 4096
-
 struct od_client {
 	od_client_state_t state;
 	od_pool_client_type_t type;

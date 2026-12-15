@@ -21,6 +21,21 @@ KIWI_API static inline void yb_kiwi_set_fe_arg(kiwi_fe_arg_t *arg, char *name,
 	arg->len = len;
 }
 
+/*
+ * YB: Size of the startup message body, everything after the length field, that
+ * kiwi_fe_write_startup_message() builds for argv. Postgres compares this to
+ * MAX_STARTUP_PACKET_LENGTH.
+ */
+KIWI_API static inline size_t
+yb_kiwi_fe_startup_message_body_size(int argc, kiwi_fe_arg_t *argv)
+{
+	size_t size = sizeof(uint32_t) + /* version */
+		      sizeof(uint8_t); /* last '\0' */
+	for (int i = 0; i < argc; i++)
+		size += argv[i].len;
+	return size;
+}
+
 KIWI_API static inline machine_msg_t *
 kiwi_fe_write_startup_message(machine_msg_t *msg, int argc, kiwi_fe_arg_t *argv)
 {

@@ -14,6 +14,7 @@
 package org.yb.ysqlconnmgr;
 
 import static org.yb.AssertionWrappers.assertEquals;
+import static org.yb.AssertionWrappers.assertTrue;
 import static org.yb.AssertionWrappers.fail;
 
 import java.io.DataInputStream;
@@ -159,6 +160,51 @@ public class TestMessageSizeLimits extends BaseYsqlConnMgr {
     }
   }
 
+  // The client's own startup packet is within Postgres' 10000 byte limit, but the parameters
+  // the connection manager adds push what it sends to Postgres over it. That used to close the
+  // connection without a reply.
+  @Test
+  public void testStartupPacketOverPostgresLimitAfterConnMgrParams() throws Exception {
+    markClusterNeedsRecreation();
+    for (boolean useAuthBackend : new boolean[] {false, true}) {
+      LOG.info("Running with ysql_conn_mgr_use_auth_backend={}", useAuthBackend);
+      Map<String, String> flags = new HashMap<>();
+      flags.put("ysql_conn_mgr_use_auth_backend", Boolean.toString(useAuthBackend));
+      restartClusterWithAdditionalFlags(Collections.emptyMap(), flags);
+
+      try (Connection bystander = connectBystander()) {
+        // The client packet is 9956 bytes, the connection manager adds at least its reserved
+        // parameters to that.
+        Map<String, String> params = new HashMap<>();
+        params.put("application_name", repeat('x', 9900));
+        try (Socket socket = openSocket()) {
+          DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+          DataInputStream in = new DataInputStream(socket.getInputStream());
+          out.write(PgWireProtocol.buildStartupMessage("yugabyte", "yugabyte", params));
+          out.flush();
+          PgMessage msg = PgWireProtocol.readMessage(in);
+          assertEquals("Expected an ErrorResponse, got " + msg,
+              PgWireProtocol.BE_ERROR_RESPONSE, msg.type);
+          ErrorResponse error = ErrorResponse.parse(msg.body);
+          assertEquals("FATAL", error.severity());
+          assertEquals("54000", error.sqlstate());
+          assertTrue("Unexpected error: " + error,
+              error.message().contains("startup packet too large"));
+        }
+        assertAlive(bystander);
+
+        // A packet that still fits after the connection manager adds its parameters is fine.
+        try (Connection conn = getConnectionBuilder()
+                 .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                 .withPassword(PASSWORD)
+                 .withApplicationName(repeat('x', 9000))
+                 .connect()) {
+          assertAlive(conn);
+        }
+      }
+    }
+  }
+
   // Sends the probe in place of the client's password/SASL response, in both auth modes; the
   // mode is not runtime settable.
   private void forEachAuthMode(byte[] probe, ResponseCheck check) throws Exception {
@@ -199,6 +245,12 @@ public class TestMessageSizeLimits extends BaseYsqlConnMgr {
     socket.setSoTimeout(SOCKET_TIMEOUT_MS);
     socket.connect(miniCluster.getYsqlConnMgrContactPoints().get(0));
     return socket;
+  }
+
+  private static String repeat(char c, int count) {
+    char[] chars = new char[count];
+    Arrays.fill(chars, c);
+    return new String(chars);
   }
 
   private static byte[] header(char type, int len, int bodyBytes) {

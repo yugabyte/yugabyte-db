@@ -81,6 +81,13 @@ static void yb_control_connection_failed(od_server_t *server,
 	server->offline = 1;
 }
 
+/*
+ * Returned by yb_server_write_auth_passthrough_request_pkt() when the startup
+ * packet is too large for Postgres. The client already got a FATAL and the
+ * control backend received nothing, so it is still in sync.
+ */
+#define YB_AUTH_PASSTHROUGH_NOT_SENT 1
+
 static int yb_server_write_auth_passthrough_request_pkt(od_client_t *client,
 						       od_server_t *server,
 						       od_instance_t *instance)
@@ -105,20 +112,6 @@ static int yb_server_write_auth_passthrough_request_pkt(od_client_t *client,
 	char yb_logical_conn_type[2] = "x";
 	yb_logical_conn_type[0] = client->startup.yb_ssl_established ? YB_LOGICAL_ENCRYPTED_CONN :
 						YB_LOGICAL_UNENCRYPTED_CONN;
-
-	msg = yb_kiwi_fe_write_authentication(NULL);
-	/* Send `Auth Passthrough Request` packet. */
-	rc = od_write(&server->io, &msg);
-	if (rc == -1) {
-		yb_control_connection_failed(server, instance);
-		od_frontend_fatal(
-			client, KIWI_PROTOCOL_VIOLATION,
-			"Unable to send auth passthrough request, broken control connection");
-		return -1;
-	}
-	od_debug(
-		&instance->logger, CONTEXT_AUTH_PASSTHROUGH, client, server,
-		"starting Auth Passthrough, sent 'Auth Passthrough Request' packet");
 
 	const int max_default_args = 22;
 	int num_startup_args = client->yb_startup_settings.size;
@@ -209,27 +202,52 @@ static int yb_server_write_auth_passthrough_request_pkt(od_client_t *client,
 				   startup_vars[i].value_len);
 	}
 
-	msg = kiwi_fe_write_startup_message(NULL, argc, argv);
-	free(argv);
-	argv = NULL;
-	if (yb_client_cert != NULL)
-		free(yb_client_cert);
-	if (yb_server_cert_hash != NULL)
-		free(yb_server_cert_hash);
+	/*
+	 * Check before the request packet goes out: once the control backend is
+	 * waiting for a startup packet it can only be unblocked by sending one.
+	 */
+	if (yb_check_startup_packet_size(client, argc, argv) != 0) {
+		rc = YB_AUTH_PASSTHROUGH_NOT_SENT;
+		goto free_args;
+	}
 
-	if (msg == NULL)
-		return -1;
+	msg = yb_kiwi_fe_write_authentication(NULL);
+	/* Send `Auth Passthrough Request` packet. */
+	rc = od_write(&server->io, &msg);
+	if (rc == -1) {
+		yb_control_connection_failed(server, instance);
+		od_frontend_fatal(
+			client, KIWI_PROTOCOL_VIOLATION,
+			"Unable to send auth passthrough request, broken control connection");
+		goto free_args;
+	}
+	od_debug(
+		&instance->logger, CONTEXT_AUTH_PASSTHROUGH, client, server,
+		"starting Auth Passthrough, sent 'Auth Passthrough Request' packet");
+
+	msg = kiwi_fe_write_startup_message(NULL, argc, argv);
+	if (msg == NULL) {
+		rc = -1;
+		goto free_args;
+	}
 	rc = od_write(&server->io, &msg);
 	if (rc == -1) {
 		od_error(&instance->logger, "auth passthrough startup", client,
 			 server, "write error: %s", od_io_error(&server->io));
-		return -1;
+		goto free_args;
 	}
 
 	od_debug(&instance->logger, CONTEXT_AUTH_PASSTHROUGH, client, server,
 		 "forwarded startup packet");
+	rc = 0;
 
-	return 0;
+free_args:
+	free(argv);
+	if (yb_client_cert != NULL)
+		free(yb_client_cert);
+	if (yb_server_cert_hash != NULL)
+		free(yb_server_cert_hash);
+	return rc;
 }
 
 static machine_msg_t *yb_read_auth_pkt_from_server(od_client_t *client,
@@ -528,7 +546,10 @@ static int yb_route_auth_packets(od_server_t *server, od_client_t *client)
 	od_instance_t *instance = server->global->instance;
 	enum YB_CLI_AUTH_STATUS status;
 
-	yb_server_write_auth_passthrough_request_pkt(client, server, instance);
+	if (yb_server_write_auth_passthrough_request_pkt(client, server,
+							 instance) ==
+	    YB_AUTH_PASSTHROUGH_NOT_SENT)
+		return YB_AUTH_PASSTHROUGH_NOT_SENT;
 
 	while (true) {
 		status = yb_forward_auth_pkt_server_to_client(client, server,
@@ -621,6 +642,12 @@ int yb_auth_frontend_passthrough(od_client_t *client, od_server_t *server)
 	assert(!instance->config.yb_use_auth_backend);
 
 	rc = yb_route_auth_packets(server, client);
+	/*
+	 * The control backend was sent nothing and is waiting for the next
+	 * request, so there is nothing to drain and it can go back to the pool.
+	 */
+	if (rc == YB_AUTH_PASSTHROUGH_NOT_SENT)
+		return -1;
 	rc_auth = rc;
 
 	/*
