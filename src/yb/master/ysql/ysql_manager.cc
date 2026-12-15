@@ -76,6 +76,7 @@ DEFINE_test_flag(bool, simulate_catalog_version_refresh_failure, false,
 DEFINE_test_flag(bool, log_catalog_version_cache_events, false,
     "Log cache hit/miss and refresh events for GetYsqlDBCatalogVersion.");
 DECLARE_bool(ysql_yb_enable_listen_notify);
+DECLARE_bool(ysql_yb_enable_pg_subscription);
 
 namespace yb::master {
 
@@ -411,6 +412,12 @@ void YsqlManager::RunBgTasks(const LeaderEpoch& epoch) {
     if (FLAGS_ysql_yb_enable_listen_notify) {
       WARN_NOT_OK(ListenNotifyBgTask(), "Failed to complete LISTEN/NOTIFY background task");
     }
+
+    if (FLAGS_ysql_yb_enable_pg_subscription) {
+      WARN_NOT_OK(
+          ReplicationOriginProgressBgTask(),
+          "Failed to create the replication origin progress table");
+    }
   }
 
   StartDdlPostProcessingFailedVerificationRetriggerIfStopped();
@@ -682,6 +689,43 @@ Status YsqlManager::CreateListenNotifyObjects() {
   return ExecuteStatementsAsync(
       kYbSystemDbName, statements, catalog_manager_, failure_warn_prefix,
       &creating_listen_notify_objects_, &created_listen_notify_objects_);
+}
+
+// The durable copy of each replication origin's progress, which PG keeps in its commit records and
+// checkpoints (yb_origin_progress.c). The columns must match the hand-built relation there. Only
+// superusers can read it: the statements run as the internal postgres user and grant nothing.
+Status YsqlManager::ReplicationOriginProgressBgTask() {
+  DCHECK(FLAGS_enable_ysql);
+
+  if (created_origin_progress_table_.load(std::memory_order_acquire) ||
+      creating_origin_progress_table_.load(std::memory_order_acquire)) {
+    return Status::OK();
+  }
+  if (VERIFY_RESULT(catalog_manager_.GetNumLiveTServersForActiveCluster()) == 0) {
+    return Status::OK();
+  }
+  RETURN_NOT_OK(CreateYbSystemDBIfNeeded());
+  if (!yb_system_db_created_.load(std::memory_order_acquire)) {
+    return Status::OK();
+  }
+
+  std::vector<std::string> statements;
+  // As for the LISTEN/NOTIFY objects: keep yb_system's catalog version independent of when this
+  // runs.
+  statements.emplace_back("SET yb_enable_invalidation_messages = false");
+  statements.emplace_back("SET yb_make_next_ddl_statement_nonincrementing = true");
+  statements.emplace_back(Format(
+      R"(CREATE TABLE IF NOT EXISTS $0 (
+           roident oid NOT NULL,
+           remote_lsn pg_lsn NOT NULL,
+           CONSTRAINT $0_pkey PRIMARY KEY (roident HASH)
+         ) SPLIT INTO 1 TABLETS)",
+      kPgYbReplicationOriginProgressTableName));
+
+  return ExecuteStatementsAsync(
+      kYbSystemDbName, statements, catalog_manager_,
+      "Failed to create the replication origin progress table",
+      &creating_origin_progress_table_, &created_origin_progress_table_);
 }
 
 void YsqlManager::StartDdlPostProcessingFailedVerificationRetriggerIfStopped() {

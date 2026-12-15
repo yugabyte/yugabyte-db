@@ -50,7 +50,7 @@ public abstract class BasePgSubscriptionLifecycleTest extends BasePgSQLTest {
     // Subscriptions assume transactional DDL and object locking, which debug
     // builds leave off by default.
     toggleDDLMode(flagMap, false /* useLegacy */);
-    appendToYsqlPgConf(flagMap, "yb_enable_pg_subscription=true");
+    flagMap.put("ysql_yb_enable_pg_subscription", "true");
     // The production default (60s) only slows the takeover and restart waits
     // in the multi-node suite.
     appendToYsqlPgConf(flagMap,
@@ -77,6 +77,8 @@ public abstract class BasePgSubscriptionLifecycleTest extends BasePgSQLTest {
     flagMap.put("TEST_dcheck_for_missing_schema_packing", "false");
     flagMap.put("ysql_yb_enable_advisory_locks", "true");
     flagMap.put("yb_enable_read_committed_isolation", Boolean.toString(enableReadCommitted()));
+    // The masters create the table the subscriber persists origin progress in.
+    flagMap.put("ysql_yb_enable_pg_subscription", "true");
     return flagMap;
   }
 

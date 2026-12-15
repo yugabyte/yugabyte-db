@@ -4441,6 +4441,10 @@ send_feedback(XLogRecPtr recvpos, bool force, bool requestReply)
 	if (!force && wal_receiver_status_interval <= 0)
 		return;
 
+	/* YB: unlike the check above, this also withholds forced replies. */
+	if (yb_test_subscription_skip_feedback)
+		return;
+
 	/* It's legal to not pass a recvpos */
 	if (recvpos < last_recvpos)
 		recvpos = last_recvpos;
@@ -4448,11 +4452,27 @@ send_feedback(XLogRecPtr recvpos, bool force, bool requestReply)
 	get_flush_position(&writepos, &flushpos, &have_pending_txes);
 
 	/*
-	 * No outstanding transactions to flush, we can report the latest received
-	 * position. This is important for synchronous replication.
+	 * YB: not from a YugabyteDB publisher.  Its records carry their
+	 * transaction's commit hybrid time as the LSN, so mid-transaction the
+	 * received position already names a commit not yet applied, and the
+	 * virtual WAL takes a confirmed flush of C as acknowledging every
+	 * transaction that commits at or before C.  Report only what committed
+	 * here.
+	 *
+	 * TODO: PG acknowledges only commits below the confirmed flush.  Once the
+	 * virtual WAL client does the same on HYBRID_TIME slots
+	 * (CalculateRestartLSN), the received position is safe to report and this
+	 * can go.
 	 */
-	if (!have_pending_txes)
-		flushpos = writepos = recvpos;
+	if (!yb_walrcv_publisher_is_yb)
+	{
+		/*
+		 * No outstanding transactions to flush, we can report the latest received
+		 * position. This is important for synchronous replication.
+		 */
+		if (!have_pending_txes)
+			flushpos = writepos = recvpos;
+	}							/* YB */
 
 	if (writepos < last_writepos)
 		writepos = last_writepos;
@@ -5831,10 +5851,6 @@ run_apply_worker(void)
 	originid = replorigin_by_name(originname, true);
 	if (!OidIsValid(originid))
 		originid = replorigin_create(originname);
-
-	if (IsYugaByteEnabled())
-		yb_reset_origin_progress(originid);
-
 	replorigin_session_setup(originid, 0);
 	replorigin_xact_state.origin = originid;
 	origin_startpos = replorigin_session_get_progress(false);
@@ -6731,17 +6747,4 @@ yb_acquire_subscription_lock(void)
 	LWLockAcquire(LogicalRepWorkerLock, LW_EXCLUSIVE);
 	MyLogicalRepWorker->yb_owns_subscription = true;
 	LWLockRelease(LogicalRepWorkerLock);
-}
-
-/*
- * Discard an origin's in-memory progress before a worker resumes from it.
- * A drop clears it only on the node that ran the drop, and origin IDs are
- * reused, so another node may hold a dropped origin's stale progress.  With no
- * durable progress yet, the worker starts from the slot's confirmed position.
- */
-void
-yb_reset_origin_progress(ReplOriginId originid)
-{
-	replorigin_advance(originid, InvalidXLogRecPtr, InvalidXLogRecPtr,
-					   true /* go backward */ , false /* WAL log */ );
 }
