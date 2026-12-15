@@ -804,6 +804,7 @@ typedef struct {
   YbcPgAbortedSubtxnSet* aborted_subtxn_sets;
   int aborted_subtxn_sets_count;
   void* response;
+  uint64_t safe_time;
 } YbcPgChangeRecordBatch;
 
 typedef struct {
