@@ -32,7 +32,8 @@
 /*
  * YbFuncDep
  *	  An expression of a relation that is computed from other columns of the
- *	  same row.
+ *	  same row.  A generated column with a constant expression has no
+ *	  determinants.
  *
  * The EC fields are valid when ecs_resolved is set.  They are resolved for a
  * base relation once the ECs are final (root->ec_merging_done).  An EC field
