@@ -672,10 +672,6 @@ cost_gather_merge(GatherMergePath *path, PlannerInfo *root,
 	 * Merge has no row to return until that work is done, so that work is
 	 * startup cost, which a Limit pays in full.
 	 *
-	 * When the subpath has to be sorted, the input costs are the Sort's.  A
-	 * Sort's run cost is spread over all of its rows, so its startup cost
-	 * pays for none of them.
-	 *
 	 * What upstream has put in run_cost up to here is the leader's work for
 	 * each row, which is spread over all rows.  What is left of the workers'
 	 * cost after the move is for their later rows.
@@ -684,17 +680,12 @@ cost_gather_merge(GatherMergePath *path, PlannerInfo *root,
 	{
 		Path	   *subpath = path->subpath;
 		double		unread_rows;
-		Cardinality startup_rows = 0;
-		Cost		subpath_even_run_cost = 0;
+		Cardinality startup_rows = yb_path_startup_rows(subpath);
+		Cost		subpath_even_run_cost = yb_path_even_run_cost(subpath);
 		Cost		unread_cost;
 
 		unread_rows = yb_worker_rows_before_leader_reads(root, &path->path,
 														 subpath);
-		if (pathkeys_contained_in(path->path.pathkeys, subpath->pathkeys))
-		{
-			startup_rows = yb_path_startup_rows(subpath);
-			subpath_even_run_cost = yb_path_even_run_cost(subpath);
-		}
 		unread_cost = yb_run_cost_for_rows(input_total_cost -
 										   input_startup_cost,
 										   subpath_even_run_cost,

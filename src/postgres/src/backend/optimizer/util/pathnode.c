@@ -70,6 +70,7 @@ static ParamPathInfo *yb_get_partitioned_parampathinfo(PlannerInfo *root,
 static void yb_adjust_limit_costs_for_startup_rows(Path *subpath,
 												   int64 offset_est,
 												   int64 count_est,
+												   LimitOption limitOption,
 												   Cost *startup_cost,
 												   Cost *total_cost);
 
@@ -4848,6 +4849,7 @@ create_limit_path(PlannerInfo *root, RelOptInfo *rel,
 	 */
 	if (IsYugaByteEnabled())
 		yb_adjust_limit_costs_for_startup_rows(subpath, offset_est, count_est,
+											   limitOption,
 											   &pathnode->path.startup_cost,
 											   &pathnode->path.total_cost);
 
@@ -6019,6 +6021,7 @@ yb_get_partitioned_parampathinfo(PlannerInfo *root, RelOptInfo *rel,
 static void
 yb_adjust_limit_costs_for_startup_rows(Path *subpath,
 									   int64 offset_est, int64 count_est,
+									   LimitOption limitOption,
 									   Cost *startup_cost, Cost *total_cost)
 {
 	double		input_rows = subpath->rows;
@@ -6053,6 +6056,15 @@ yb_adjust_limit_costs_for_startup_rows(Path *subpath,
 		if (limit_rows < count_rows)
 			count_rows = limit_rows;
 	}
+
+	/*
+	 * A Limit WITH TIES reads at least one row past its count to find where
+	 * the ties end, and that row can come from a later response than the
+	 * rows of the count.
+	 */
+	if (limitOption == LIMIT_OPTION_WITH_TIES &&
+		offset_rows + count_rows < input_rows)
+		count_rows += 1;
 
 	/*
 	 * As in adjust_limit_rows_costs(), the startup cost is charged for the
