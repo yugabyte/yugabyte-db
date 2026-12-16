@@ -382,7 +382,7 @@ like(
 	'update target row is missing in tab1_2_2');
 TODO:
 {
-	local $TODO = 'YB: a DELETE is applied write-only, without reading the row, so a missing row raises no delete_missing (issue to file)'
+	local $TODO = 'YB: a DELETE is applied write-only, without reading the row, so a missing row raises no delete_missing (#34102)'
 	  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
 
 like(
@@ -392,7 +392,7 @@ like(
 }
 TODO:
 {
-	local $TODO = 'YB: a DELETE is applied write-only, without reading the row, so a missing row raises no delete_missing (issue to file)'
+	local $TODO = 'YB: a DELETE is applied write-only, without reading the row, so a missing row raises no delete_missing (#34102)'
 	  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
 
 like(
@@ -402,7 +402,7 @@ like(
 }
 TODO:
 {
-	local $TODO = 'YB: a DELETE is applied write-only, without reading the row, so a missing row raises no delete_missing (issue to file)'
+	local $TODO = 'YB: a DELETE is applied write-only, without reading the row, so a missing row raises no delete_missing (#34102)'
 	  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
 
 like(
