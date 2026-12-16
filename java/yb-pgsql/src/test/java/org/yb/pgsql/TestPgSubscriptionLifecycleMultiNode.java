@@ -23,8 +23,12 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.junit.After;
 import org.junit.Before;
@@ -34,6 +38,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.yb.YBTestRunner;
 import org.yb.client.TestUtils;
+import org.yb.minicluster.LogErrorListener;
+import org.yb.minicluster.MiniYBDaemon;
 import org.yb.util.BuildTypeUtil;
 
 /**
@@ -78,6 +84,15 @@ public class TestPgSubscriptionLifecycleMultiNode
   // are paced by wal_retrieve_retry_interval and probe cycles.
   private static final long SLOT_PRESSURE_TIMEOUT_MS =
       BuildTypeUtil.adjustTimeout(240000);
+  // A failed worker is restarted only after wal_retrieve_retry_interval,
+  // which testSkipLsnClearReachesOtherNodes sets to a minute.
+  private static final long SKIP_TIMEOUT_MS =
+      BuildTypeUtil.adjustTimeout(180000);
+  // The apply worker reports a failed transaction's finish LSN only in its
+  // error CONTEXT.
+  private static final Pattern FINISH_LSN = Pattern.compile(
+      "for replication target relation \"public\\.t\" in transaction \\d+, "
+      + "finished at ([0-9A-Fa-f]+/[0-9A-Fa-f]+)");
 
   private Connection pubConn;
   private Connection subConn;
@@ -868,6 +883,141 @@ public class TestPgSubscriptionLifecycleMultiNode
       assertEquals("disabling the subscription on error must not undo an "
                    + "ALTER that committed while the worker waited for it",
                    "local", rs.getString(1));
+    }
+  }
+
+  /**
+   * The apply worker clears subskiplsn once it has skipped the transaction,
+   * and bumps the catalog version doing so.  Without the bump, a session on
+   * another node that has the row cached writes the old subskiplsn back with
+   * its next ALTER SUBSCRIPTION.
+   *
+   * Any other version bump between that session caching the row and its
+   * ALTER would refresh the row by itself.  So the session runs SKIP while
+   * the worker is down between retries, then caches the row with a statement
+   * that reads it and fails; only after that does the worker restart and
+   * clear subskiplsn.
+   */
+  @Test
+  public void testSkipLsnClearReachesOtherNodes() throws Exception {
+    // A failed worker restarts a minute later, on its own node: the other
+    // launchers probe once, find the subscription owned, and leave it.
+    restartWithPgConf("yb_subscription_takeover_probe_interval_ms=3600000",
+                      "wal_retrieve_retry_interval=60s");
+    List<String> finished = collectFinishLsnLines();
+    createSingleTableSubscription(false /* copyData */);
+    TestUtils.waitFor(() -> nodesStreamingForSubscription() == 1,
+                      CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+    int owner = findApplyWorkerNode();
+    int other = otherNode(owner);
+    for (int node = 0; node < NUM_NODES; node++) {
+      if (node != owner) {
+        wakeLauncherOnNode(node);
+      }
+    }
+    Thread.sleep(LOCK_LOSER_SETTLE_MS);
+    assertEquals(1, nodesRunningApplyWorker());
+
+    // The publisher's transaction fails on the subscriber's row 1.  Row 2
+    // shows whether the whole transaction was skipped.
+    try (Statement sub = subConn.createStatement()) {
+      sub.execute("INSERT INTO t VALUES (1, 'local')");
+    }
+    pubConn.setAutoCommit(false);
+    try (Statement pub = pubConn.createStatement()) {
+      pub.execute("INSERT INTO t VALUES (1, 'from-pub')");
+      pub.execute("INSERT INTO t VALUES (2, 'collateral')");
+    }
+    pubConn.commit();
+    pubConn.setAutoCommit(true);
+    TestUtils.waitFor(() -> finishLsn(finished) != null, CROSS_NODE_TIMEOUT_MS,
+                      POLL_INTERVAL_MS);
+    String lsn = finishLsn(finished);
+    LOG.info("Skipping {} from node {}; the worker runs on node {}", lsn, other,
+             owner);
+
+    try (Connection cached = nodeConn(other, SUB_DB);
+         Statement cachedStmt = cached.createStatement()) {
+      cachedStmt.execute("ALTER SUBSCRIPTION " + SUB_NAME + " SKIP (lsn = '"
+                         + lsn + "')");
+      try {
+        cachedStmt.execute("DROP SUBSCRIPTION " + SUB_NAME);
+        fail("DROP SUBSCRIPTION of an enabled subscription must fail");
+      } catch (SQLException e) {
+        assertTrue(e.getMessage(), e.getMessage().contains("while it is enabled"));
+      }
+      assertEquals("the worker must clear subskiplsn only after the row is "
+                   + "cached", lsn, subskiplsn(cached));
+
+      TestUtils.waitFor(() -> "0/0".equals(subskiplsn(subConn)),
+                        SKIP_TIMEOUT_MS, POLL_INTERVAL_MS);
+      assertEquals("the worker must have stayed on its node", owner,
+                   findApplyWorkerNode());
+
+      cachedStmt.execute("ALTER SUBSCRIPTION " + SUB_NAME
+                         + " SET (synchronous_commit = 'local')");
+    }
+    assertEquals("an ALTER on another node must not write back the cleared "
+                 + "subskiplsn", "0/0", subskiplsn(subConn));
+
+    try (Statement pub = pubConn.createStatement()) {
+      pub.execute("INSERT INTO t VALUES (3, 'after-skip')");
+    }
+    TestUtils.waitFor(() -> "1=local 3=after-skip".equals(subscriberRows()),
+                      CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+  }
+
+  /** The subscriber's rows of t as "id=val ...". */
+  private String subscriberRows() throws Exception {
+    try (Statement sub = subConn.createStatement();
+         ResultSet rs = sub.executeQuery(
+             "SELECT string_agg(id || '=' || val, ' ' ORDER BY id) FROM t")) {
+      return rs.next() ? rs.getString(1) : null;
+    }
+  }
+
+  /** Collects the apply worker's finish-LSN CONTEXT lines from every node. */
+  private List<String> collectFinishLsnLines() {
+    List<String> lines = Collections.synchronizedList(new ArrayList<>());
+    for (MiniYBDaemon tserver : miniCluster.getTabletServers().values()) {
+      tserver.getLogPrinter().addErrorListener(new LogErrorListener() {
+        @Override
+        public void handleLine(String line) {
+          if (FINISH_LSN.matcher(line).find()) {
+            lines.add(line);
+          }
+        }
+
+        @Override
+        public void reportErrorsAtEnd() {
+        }
+      });
+    }
+    return lines;
+  }
+
+  /** The finish LSN in the first collected line, or null. */
+  private static String finishLsn(List<String> lines) {
+    synchronized (lines) {
+      for (String line : lines) {
+        Matcher m = FINISH_LSN.matcher(line);
+        if (m.find()) {
+          return m.group(1);
+        }
+      }
+    }
+    return null;
+  }
+
+  /** subskiplsn of SUB_NAME as conn reads it from pg_subscription. */
+  private static String subskiplsn(Connection conn) throws Exception {
+    try (Statement stmt = conn.createStatement();
+         ResultSet rs = stmt.executeQuery(
+             "SELECT CASE WHEN subskiplsn = '0/0'::pg_lsn THEN '0/0' "
+             + "ELSE subskiplsn::text END FROM pg_subscription "
+             + "WHERE subname = '" + SUB_NAME + "'")) {
+      assertTrue(rs.next());
+      return rs.getString(1);
     }
   }
 
