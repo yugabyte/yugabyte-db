@@ -164,7 +164,7 @@ To finalize an upgrade, do the following:
 
 Canary upgrade is not supported on Kubernetes-based universes.
 
-Canary upgrade is available by default in v2026.2 and later. To turn it off for a universe, set the **Enable Canary Upgrade** Universe Runtime Configuration option (config key `yb.upgrade.enable_canary_upgrade`) to false. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/).
+Canary upgrade is available by default in v2026.2 and later.
 
 You perform a canary upgrade on a live universe deployment as follows:
 
