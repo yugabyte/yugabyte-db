@@ -108,7 +108,7 @@ You can configure automatic node agent installation using the following [Runtime
 
 Note that only a Super Admin user can modify Global configuration settings.
 
-If you previously set the `yb.node_agent.client.enabled` provider runtime configuration to false for any provider (to prevent automatic node agent installation), remove that override (reset it to the default) before you upgrade. The upgrade precheck fails if any provider has this key set to false.
+If you previously set the `yb.node_agent.client.enabled` runtime configuration to false for any provider (to prevent automatic node agent installation), you must remove that override (reset it to the default) before you can upgrade.
 
 </details>
 

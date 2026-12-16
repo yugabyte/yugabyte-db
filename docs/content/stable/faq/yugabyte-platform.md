@@ -188,7 +188,7 @@ A node agent does the following when the preflight check command is run:
 
 In YugabyteDB Anywhere v2026.1.1.0 and later, you can't disable node agent. YugabyteDB Anywhere requires node agent on all universe nodes it manages (except universes deployed on Kubernetes), and uses node agent instead of SSH to communicate with those nodes. The `yb.node_agent.client.enabled` provider runtime configuration was removed in v2026.1.1.0.
 
-In earlier versions, you can disable node agents for a provider's universes by setting the `yb.node_agent.client.enabled` [Provider Runtime Configuration](../../yugabyte-platform/administer-yugabyte-platform/manage-runtime-config/) to false. YugabyteDB Anywhere then uses SSH, with the credentials provided during provider creation, to communicate with universe nodes. Before you upgrade to v2026.1.1.0 or later, remove this override; otherwise, the upgrade precheck fails. See [Prepare to upgrade](../../yugabyte-platform/upgrade/prepare-to-upgrade/#node-agent).
+In earlier versions, you can disable node agents for a provider's universes by setting the `yb.node_agent.client.enabled` [Provider Runtime Configuration](../../yugabyte-platform/administer-yugabyte-platform/manage-runtime-config/) to false. YugabyteDB Anywhere then uses SSH, with the credentials provided during provider creation, to communicate with universe nodes. Before you can upgrade to v2026.1.1.0 or later, you must remove this override. See [Prepare to upgrade](../../yugabyte-platform/upgrade/prepare-to-upgrade/#node-agent).
 
 ### How do I change the node agent default port of 9070?
 
