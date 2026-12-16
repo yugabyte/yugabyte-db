@@ -589,6 +589,8 @@ func (s *Server) exec(ctx context.Context, tg targets.Target,
 // as a warning.
 func (s *Server) execWarn(ctx context.Context, tg targets.Target,
 	args []string) (string, string, *mcp.CallToolResult) {
+	// Before the rate limit, so a refused call still logs what it would have run.
+	noteArgs(ctx, args)
 	if s.RateLimit > 0 {
 		if wait, ok := s.limiter.allow(tg.Name, s.RateLimit, s.now()); !ok {
 			return "", "", errResult("rate limit: target %s had %d calls in the last minute. "+
