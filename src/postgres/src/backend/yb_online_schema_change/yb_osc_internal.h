@@ -72,7 +72,20 @@ extern void YbOscValidate(Relation srcRel, Relation dstRel,
 						  Oid transformFnOid);
 extern void YbOscCheckTransformBody(Oid transformFnOid, Relation srcRel,
 									Relation dstRel);
-extern void YbOscEnsureSrcNoForeignKeys(Relation srcRel);
+extern void YbOscEnsureSrcNoIncomingForeignKeys(Relation srcRel);
+
+
+/* ---- yb_osc_constraints.c ---- */
+
+extern void YbOscLockForeignKeyReferencedTables(Oid srcOid);
+
+/*
+ * These take OIDs rather than open Relations because the ALTER TABLE they
+ * issue fails on a table this session holds open (CheckTableNotInUse).
+ * Callers keep their locks but close the relations first.
+ */
+extern void YbOscCarryOverForeignKeys(Oid srcOid, Oid dstOid);
+extern void YbOscDropForeignKeys(Oid relOid);
 
 
 /* ---- yb_osc_catalog.c ---- */
