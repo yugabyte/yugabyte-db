@@ -86,6 +86,9 @@ func serveCmd(args []string) {
 	if *maxResult < server.MinResult {
 		log.Fatalf("--max-result must be at least %d", server.MinResult)
 	}
+	if *timeout <= 0 {
+		log.Fatalf("--call-timeout must be more than 0")
+	}
 	if *cli == "" {
 		*cli = bundledCLI()
 	}
