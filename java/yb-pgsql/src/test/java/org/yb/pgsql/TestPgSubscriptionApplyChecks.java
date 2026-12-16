@@ -21,7 +21,7 @@ import java.util.List;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.yb.YBTestRunner;
+import org.yb.YBParameterizedTestRunner;
 import org.yb.client.TestUtils;
 
 /**
@@ -33,8 +33,12 @@ import org.yb.client.TestUtils;
  * Separate from TestPgSubscription because that class already runs close to the
  * per-class fork timeout.
  */
-@RunWith(value = YBTestRunner.class)
+@RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
+
+  public TestPgSubscriptionApplyChecks(String replicaIdentity) {
+    super(replicaIdentity);
+  }
 
   /**
    * A replicated INSERT that collides with a diverged local row reports the

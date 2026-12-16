@@ -18,7 +18,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.yb.YBTestRunner;
+import org.yb.YBParameterizedTestRunner;
 
 /**
  * A column that exists only on the subscriber must keep its stored value when
@@ -36,11 +36,15 @@ import org.yb.YBTestRunner;
  * agree; a difference between them would mean the fast path is writing columns
  * it was not given values for.
  */
-@RunWith(value = YBTestRunner.class)
+@RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionSubscriberOnlyColumn
     extends BasePgSubscriptionApplyTest {
   private static final Logger LOG =
       LoggerFactory.getLogger(TestPgSubscriptionSubscriberOnlyColumn.class);
+
+  public TestPgSubscriptionSubscriberOnlyColumn(String replicaIdentity) {
+    super(replicaIdentity);
+  }
 
   /** No secondary index, so the apply takes the write-only fast path. */
   private static final String FAST = "t_fast";
@@ -57,9 +61,7 @@ public class TestPgSubscriptionSubscriberOnlyColumn
   public void testUpdatePreservesSubscriberOnlyColumn() throws Exception {
     for (String table : new String[] {FAST, SLOW}) {
       exec(pubConn, "CREATE TABLE " + table + " (a int PRIMARY KEY, b int)");
-      // A YB table's replica identity defaults to CHANGE, which pgoutput
-      // refuses to decode.
-      exec(pubConn, "ALTER TABLE " + table + " REPLICA IDENTITY DEFAULT");
+      exec(pubConn, "ALTER TABLE " + table + " REPLICA IDENTITY " + replicaIdentity);
       exec(pubConn, "INSERT INTO " + table + " VALUES (1, 1)");
 
       // c has no counterpart on the publisher.  Its default is deliberately
@@ -99,7 +101,7 @@ public class TestPgSubscriptionSubscriberOnlyColumn
     final String table = "t_trig";
 
     exec(pubConn, "CREATE TABLE " + table + " (a int PRIMARY KEY, b int)");
-    exec(pubConn, "ALTER TABLE " + table + " REPLICA IDENTITY DEFAULT");
+    exec(pubConn, "ALTER TABLE " + table + " REPLICA IDENTITY " + replicaIdentity);
     exec(pubConn, "INSERT INTO " + table + " VALUES (1, 1)");
 
     exec(subConn, "CREATE TABLE " + table
@@ -135,7 +137,7 @@ public class TestPgSubscriptionSubscriberOnlyColumn
     final String table = "t_gen";
 
     exec(pubConn, "CREATE TABLE " + table + " (a int PRIMARY KEY, b int)");
-    exec(pubConn, "ALTER TABLE " + table + " REPLICA IDENTITY DEFAULT");
+    exec(pubConn, "ALTER TABLE " + table + " REPLICA IDENTITY " + replicaIdentity);
     exec(pubConn, "INSERT INTO " + table + " VALUES (1, 1)");
 
     exec(subConn, "CREATE TABLE " + table + " (a int PRIMARY KEY, b int, "
