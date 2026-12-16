@@ -317,6 +317,48 @@ public class ValidateGFlagsTest extends CommissionerBaseTest {
     assertThat(exception.getMessage(), containsString("Permission denied"));
   }
 
+  // Without node agent the binary's stderr comes after the whole command, on the traceback's last
+  // line. A FATAL first line must still count as a rejection, and the command must not push the
+  // reason past the summary's length cap.
+  @Test
+  public void testSshPreviewFlagAbortIsFlagRejection() throws Exception {
+    setUpSingleNodeUniverse();
+    when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList(), eq(false)))
+        .thenReturn(ShellResponse.create(1, sshFailure(134, PREVIEW_FLAG_ABORT_STDERR)));
+
+    PlatformServiceException exception =
+        assertThrows(PlatformServiceException.class, () -> createCliTask().run());
+
+    assertEquals(BAD_REQUEST, exception.getHttpStatus());
+    assertThat(exception.getMessage(), containsString("GFlags validation failed"));
+    assertThat(
+        exception.getMessage(),
+        containsString(
+            "Flag 'ysql_pack_inserted_value' protects a feature that is currently in preview"));
+    assertThat(exception.getMessage(), not(containsString("placeholder_flag")));
+    assertThat(exception.getMessage(), not(containsString("Traceback")));
+  }
+
+  @Test
+  public void testSshRunFailureReportsBinaryExitCodeAndStderr() throws Exception {
+    setUpSingleNodeUniverse();
+    when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList(), eq(false)))
+        .thenReturn(
+            ShellResponse.create(
+                1,
+                sshFailure(126, "bash: /home/yugabyte/master/bin/yb-master: Permission denied\n")));
+
+    PlatformServiceException exception =
+        assertThrows(PlatformServiceException.class, () -> createCliTask().run());
+
+    assertThat(
+        exception.getMessage(),
+        containsString("Failed to validate gflags in one or more AZs in cluster"));
+    assertThat(exception.getMessage(), containsString("(exit code 126)"));
+    assertThat(exception.getMessage(), containsString("Permission denied"));
+    assertThat(exception.getMessage(), not(containsString("placeholder_flag")));
+  }
+
   // gflags' "ERROR:" line carries the raw value even for a sensitive_info flag.
   @Test
   public void testSensitiveFlagRejectionValueIsRedacted() throws Exception {
@@ -405,6 +447,39 @@ public class ValidateGFlagsTest extends CommissionerBaseTest {
     List<String> cmdFalse = new ArrayList<>();
     ValidateGFlags.appendGflagCliArg(cmdFalse, "enable_feature", "0", boolMeta);
     assertEquals("--noenable_feature", cmdFalse.get(0));
+  }
+
+  private static final String PREVIEW_FLAG_ABORT_STDERR =
+      "F0101 00:00:00.000000 12345 flags.cc:700] Check failed: _s.ok() Bad status: Invalid"
+          + " argument (yb/util/flags/flags.cc:886): Flag 'ysql_pack_inserted_value' protects a"
+          + " feature that is currently in preview.\n"
+          + "*** Check failure stack trace: ***\n";
+
+  // What ShellProcessHandler returns when run_node_action.py's SSH command fails: its log lines
+  // and traceback (stderr), ending in YBOpsRuntimeError's message with the binary's stderr.
+  private static String sshFailure(int exitCode, String binaryStderr) {
+    String command =
+        "/home/yugabyte/tserver/bin/yb-tserver --version --ysql_pack_inserted_value=true"
+            + " --placeholder_flag="
+            + "v".repeat(1200);
+    return "2026-12-16 09:00:00,000 INFO: Using SSH connection to 10.0.0.1:22\n"
+        + "2026-12-16 09:00:00,100 INFO: Executing command "
+        + command
+        + "\n"
+        + "Traceback (most recent call last):\n"
+        + "  File \"/opt/yugabyte/devops/bin/run_node_action.py\", line 82, in"
+        + " handle_run_command\n"
+        + "    output = client.check_exec_command(args.command, **kwargs)\n"
+        + "  File \"/opt/yugabyte/devops/opscli/ybops/utils/remote_shell.py\", line 258, in"
+        + " check_exec_command\n"
+        + "    raise YBOpsRuntimeError('Remote command \\'{}\\' failed with error code {}: {}'"
+        + ".format(\n"
+        + "ybops.common.exceptions.YBOpsRuntimeError: Runtime error: Remote command 'b'"
+        + command
+        + "'' failed with error code "
+        + exitCode
+        + ": "
+        + binaryStderr;
   }
 
   // Output of `yb-tserver --version` with a preview flag missing from allowed_preview_flags_csv.

@@ -34,6 +34,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
@@ -54,6 +55,12 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
   // with a FATAL ("F...") line.
   private static final Pattern GLOG_ERROR_OR_FATAL_LINE =
       Pattern.compile("^[EF]\\d{4} \\d{2}:\\d{2}:\\d{2}\\.\\d{6}");
+
+  // Without node agent, run_node_action.py runs the binary over SSH and fails with a Python
+  // traceback ending in ybops' "Remote command '<command>' failed with error code <N>: <stderr>"
+  // (remote_shell.py), so the binary's first stderr line follows the whole command on one line.
+  private static final Pattern REMOTE_COMMAND_FAILURE =
+      Pattern.compile("Remote command '.*' failed with error code (-?\\d{1,9}): ", Pattern.DOTALL);
 
   private static final int MAX_BINARY_OUTPUT_IN_ERROR = 1000;
 
@@ -634,19 +641,31 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
                   e.getMessage(), taskParams().ybSoftwareVersion, gFlagsValidation));
     }
     if (response.code != 0) {
-      String output =
+      String message = StringUtils.defaultString(response.message);
+      String fullOutput =
           RedactingService.redactSensitiveInfoInString(
-              StringUtils.defaultString(response.message),
-              taskParams().ybSoftwareVersion,
-              gFlagsValidation);
+              message, taskParams().ybSoftwareVersion, gFlagsValidation);
+      // Over SSH, classify and report only the binary's stderr: the command before it can run past
+      // the summary's length cap, and response.code is run_node_action.py's exit code.
+      String output = fullOutput;
+      int exitCode = response.code;
+      Matcher remoteFailure = REMOTE_COMMAND_FAILURE.matcher(message);
+      if (remoteFailure.find()) {
+        exitCode = Integer.parseInt(remoteFailure.group(1));
+        output =
+            RedactingService.redactSensitiveInfoInString(
+                message.substring(remoteFailure.end()),
+                taskParams().ybSoftwareVersion,
+                gFlagsValidation);
+      }
       String summary = summarizeBinaryOutput(output);
       log.warn(
           "{} --version on node {} exited with code {}: {}\nFull output:\n{}",
           cliPath,
           node.nodeName,
-          response.code,
+          exitCode,
           summary,
-          output);
+          fullOutput);
       if (isFlagRejection(output)) {
         serverGFlagsValidationErrors.put(
             serverType.toString(),
@@ -656,7 +675,7 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
             INTERNAL_SERVER_ERROR,
             String.format(
                 "Failed to run %s --version on node '%s' (exit code %d): %s",
-                cliPath, node.nodeName, response.code, summary));
+                cliPath, node.nodeName, exitCode, summary));
       }
     }
     return serverGFlagsValidationErrors;
