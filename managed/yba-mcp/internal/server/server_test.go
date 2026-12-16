@@ -665,6 +665,8 @@ func TestCallLogNeverHoldsSecrets(t *testing.T) {
 	call(t, cs, "yba_run_read", map[string]any{"command": []any{"storage-config", "s3",
 		"create", "--secret-access-key=SEKRET7"}})
 	call(t, cs, "yba_run_read", map[string]any{"command": []any{"universe", "list"},
+		"flags": map[string]any{"secret-access-key=SEKRET8": true, "--token=SEKRET9": ""}})
+	call(t, cs, "yba_run_read", map[string]any{"command": []any{"universe", "list"},
 		"flags": map[string]any{"name": "u1"}})
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -674,8 +676,8 @@ func TestCallLogNeverHoldsSecrets(t *testing.T) {
 		t.Fatalf("the call log holds a secret:\n%s", b)
 	}
 	es := readLog(t, path)
-	if len(es) != 4 {
-		t.Fatalf("want 4 lines, got %d", len(es))
+	if len(es) != 5 {
+		t.Fatalf("want 5 lines, got %d", len(es))
 	}
 	if es[0].Flags["ysql-password"] != notLogged || es[0].Flags["name"] != notLogged ||
 		!es[0].Error || es[0].ExitCode != nil || es[0].Status != calllog.StatusNotRun {
@@ -687,7 +689,10 @@ func TestCallLogNeverHoldsSecrets(t *testing.T) {
 	if got := strings.Join(es[2].Command, " "); got != "storage-config s3 create "+notLogged {
 		t.Errorf("rejected call logs a command word that is not a name: %q", got)
 	}
-	last := es[3]
+	if len(es[3].Flags) != 2 {
+		t.Errorf("rejected call with secrets in flag names: %+v", es[3])
+	}
+	last := es[4]
 	if last.Client != "test" || last.Tool != "yba_run_read" || last.Error ||
 		last.ExitCode == nil || *last.ExitCode != 0 || last.Status != calllog.StatusRan ||
 		strings.Join(last.Command, " ") != "universe list" || last.Flags["name"] != "u1" ||
@@ -750,6 +755,14 @@ func TestCallLogKeepsBuiltFlags(t *testing.T) {
 	e := readLog(t, path)[1]
 	if e.Status != calllog.StatusNotRun || !e.Error || e.Flags["name"] != "u1" {
 		t.Errorf("rate-limited call: %+v", e)
+	}
+	// yba_get_task over the limit also logs the command it would have run.
+	u := "0e5c3b4e-1111-2222-3333-444455556666"
+	call(t, cs, "yba_get_task", map[string]any{"task_uuid": u})
+	e = readLog(t, path)[2]
+	if e.Status != calllog.StatusNotRun || strings.Join(e.Command, " ") != "task describe" ||
+		e.Flags["uuid"] != u {
+		t.Errorf("rate-limited task call: %+v", e)
 	}
 }
 
