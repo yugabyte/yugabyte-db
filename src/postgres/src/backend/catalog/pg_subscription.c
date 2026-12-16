@@ -312,9 +312,9 @@ DisableSubscription(Oid subid)
 							replaces);
 
 	/* YB: cached rows on other nodes must see the disable */
-	YB_BEGIN_VERSION_INCREMENT_SYS_TABLE_WRITE();
+	YB_BEGIN_SYS_TABLE_WRITE(YB_DDL_MODE_VERSION_INCREMENT);
 	CatalogTupleUpdate(rel, &tup->t_self, tup);
-	YB_END_VERSION_INCREMENT_SYS_TABLE_WRITE();
+	YB_END_SYS_TABLE_WRITE();
 
 	heap_freetuple(tup);
 
@@ -387,9 +387,9 @@ AddSubscriptionRelState(Oid subid, Oid relid, char state,
 	tup = heap_form_tuple(RelationGetDescr(rel), values, nulls);
 
 	/* Insert tuple into catalog. */
-	YB_BEGIN_NON_DDL_SYS_TABLE_WRITE();
+	YB_BEGIN_SYS_TABLE_WRITE(YB_DDL_MODE_SILENT_ALTERING);
 	CatalogTupleInsert(rel, tup);
-	YB_END_NON_DDL_SYS_TABLE_WRITE();
+	YB_END_SYS_TABLE_WRITE();
 
 	heap_freetuple(tup);
 
@@ -463,9 +463,9 @@ UpdateSubscriptionRelState(Oid subid, Oid relid, char state,
 							replaces);
 
 	/* Update the catalog. */
-	YB_BEGIN_NON_DDL_SYS_TABLE_WRITE();
+	YB_BEGIN_SYS_TABLE_WRITE(YB_DDL_MODE_SILENT_ALTERING);
 	CatalogTupleUpdate(rel, &tup->t_self, tup);
-	YB_END_NON_DDL_SYS_TABLE_WRITE();
+	YB_END_SYS_TABLE_WRITE();
 
 	/* Cleanup. */
 	table_close(rel, NoLock);
@@ -592,9 +592,9 @@ RemoveSubscriptionRel(Oid subid, Oid relid)
 							 "DROP SUBSCRIPTION ...")));
 		}
 
-		YB_BEGIN_NON_DDL_SYS_TABLE_WRITE();
+		YB_BEGIN_SYS_TABLE_WRITE(YB_DDL_MODE_SILENT_ALTERING);
 		CatalogTupleDelete(rel, tup);
-		YB_END_NON_DDL_SYS_TABLE_WRITE();
+		YB_END_SYS_TABLE_WRITE();
 	}
 	table_endscan(scan);
 

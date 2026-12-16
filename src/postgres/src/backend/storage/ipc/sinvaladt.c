@@ -616,7 +616,7 @@ SIGetDataEntries(SharedInvalidationMessage *data, int datasize)
 }
 
 /*
- * YB: Whether stateP is a logical replication worker that would apply msg, a
+ * Whether stateP is a logical replication worker that would apply msg, a
  * subscription message from another process.  The worker's
  * LocalExecuteInvalidationMessage applies one only for its own database or a
  * shared catalog.

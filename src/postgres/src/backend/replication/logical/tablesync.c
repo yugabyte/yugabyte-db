@@ -132,7 +132,6 @@ List	   *table_states_not_ready = NIL;
 static StringInfo copybuf = NULL;
 
 /* YB declarations */
-static void YbExitIfNoApplyWorker(void);
 pg_noreturn static void YbExitNoApplyWorker(void);
 
 /*
@@ -228,8 +227,9 @@ wait_for_worker_state_change(char expected_state)
 			logicalrep_worker_wakeup_ptr(worker);
 		LWLockRelease(LogicalRepWorkerLock);
 
-		/* YB: no apply worker here means this node does not own it */
-		if (IsYugaByteEnabled() && !worker)
+		/* YB: see YbExitNoApplyWorker */
+		if (IsYugaByteEnabled() &&
+			!yb_logicalrep_owns_subscription(MyLogicalRepWorker->subid))
 			YbExitNoApplyWorker();
 
 		if (!worker)
@@ -1285,8 +1285,10 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 	bool		must_use_password;
 	bool		run_as_owner;
 
-	if (IsYugaByteEnabled())
-		YbExitIfNoApplyWorker();
+	/* YB: see YbExitNoApplyWorker */
+	if (IsYugaByteEnabled() &&
+		!yb_logicalrep_owns_subscription(MyLogicalRepWorker->subid))
+		YbExitNoApplyWorker();
 
 	/* Check the state of the table synchronization. */
 	StartTransactionCommand();
@@ -1742,29 +1744,20 @@ UpdateTwoPhaseState(Oid suboid, char new_state)
 	 * YB: other nodes' cached rows must see the new state, or an ALTER
 	 * SUBSCRIPTION there would write the old one back
 	 */
-	YB_BEGIN_VERSION_INCREMENT_SYS_TABLE_WRITE();
+	YB_BEGIN_SYS_TABLE_WRITE(YB_DDL_MODE_VERSION_INCREMENT);
 	CatalogTupleUpdate(rel, &tup->t_self, tup);
-	YB_END_VERSION_INCREMENT_SYS_TABLE_WRITE();
+	YB_END_SYS_TABLE_WRITE();
 
 	heap_freetuple(tup);
 	table_close(rel, RowExclusiveLock);
 }
 
 /*
- * YB: Exit unless this node owns the subscription.  The apply worker stops its
- * tablesync workers when it exits (yb_apply_worker_onexit in worker.c), so
- * another node can take the subscription over once its lock is free; this
- * catches a tablesync worker that was still starting then.
+ * Called when this node does not own the subscription.  The apply worker
+ * stops its tablesync workers when it exits (yb_apply_worker_onexit in
+ * worker.c), so another node can take the subscription over once its lock is
+ * free; this catches a tablesync worker that was still starting then.
  */
-static void
-YbExitIfNoApplyWorker(void)
-{
-	if (yb_logicalrep_owns_subscription(MyLogicalRepWorker->subid))
-		return;
-
-	YbExitNoApplyWorker();
-}
-
 static void
 YbExitNoApplyWorker(void)
 {

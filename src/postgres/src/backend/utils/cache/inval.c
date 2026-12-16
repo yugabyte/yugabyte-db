@@ -2623,7 +2623,7 @@ YbCheckSharedInvalMessages()
 }
 
 /*
- * YB: Whether a backend applies msg even when another process sent it.
+ * Whether a backend applies msg even when another process sent it.
  * Catalog versions do cross-process invalidation in YB, but
  * pg_subscription_rel writes are DML that bump no version.  A same-node apply
  * worker learns of them (the tablesync -> apply worker handoff), and promptly
@@ -2644,7 +2644,7 @@ YbIsCrossProcessInvalMessage(const SharedInvalidationMessage *msg)
 
 #ifdef USE_ASSERT_CHECKING
 /*
- * YB: Callback for YbAssertSubscriptionInvalsOnly: fail on any invalidation
+ * Callback for YbAssertSubscriptionInvalsOnly: fail on any invalidation
  * message that does not concern pg_subscription or pg_subscription_rel.
  */
 static void
@@ -2654,9 +2654,9 @@ YbAssertSubscriptionInvalMessage(SharedInvalidationMessage *msg)
 }
 
 /*
- * YB: Worker-only assert that the current command queued no invalidation
+ * Worker-only assert that the current command queued no invalidation
  * outside pg_subscription / pg_subscription_rel (see
- * YB_BEGIN_NON_DDL_SYS_TABLE_WRITE).
+ * YB_BEGIN_SYS_TABLE_WRITE).
  */
 void
 YbAssertSubscriptionInvalsOnly(void)
@@ -2669,7 +2669,7 @@ YbAssertSubscriptionInvalsOnly(void)
 #endif
 
 /*
- * YB: PG's handling of lost invalidation messages (flush every catcache and
+ * PG's handling of lost invalidation messages (flush every catcache and
  * relcache entry and run every callback), then move this backend to catalog
  * version, since everything it caches from now on is read fresh.  Safe
  * mid-statement for the reasons given in YbMaybeRefreshCache.

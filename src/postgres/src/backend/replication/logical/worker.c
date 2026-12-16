@@ -6336,9 +6336,9 @@ clear_subscription_skip_lsn(XLogRecPtr finish_lsn)
 		 * YB: other nodes cache the row too, and an ALTER SUBSCRIPTION there
 		 * would write the old subskiplsn back
 		 */
-		YB_BEGIN_VERSION_INCREMENT_SYS_TABLE_WRITE();
+		YB_BEGIN_SYS_TABLE_WRITE(YB_DDL_MODE_VERSION_INCREMENT);
 		CatalogTupleUpdate(rel, &tup->t_self, tup);
-		YB_END_VERSION_INCREMENT_SYS_TABLE_WRITE();
+		YB_END_SYS_TABLE_WRITE();
 
 		if (myskiplsn != finish_lsn)
 			ereport(WARNING,
@@ -6559,7 +6559,7 @@ get_transaction_apply_action(TransactionId xid, ParallelApplyWorkerInfo **winfo)
 }
 
 /*
- * YB: before_shmem_exit callback of an apply worker that took its
+ * before_shmem_exit callback of an apply worker that took its
  * subscription's lock.  Tablesync workers must not outlive it: the SYNCWAIT /
  * CATCHUP handoff lives in this node's shared memory, and once the lock is
  * free another node can take the subscription over and start a second
@@ -6572,39 +6572,12 @@ yb_apply_worker_onexit(int code, Datum arg)
 {
 	YbcAdvisoryLockId lock_id =
 		YbSubscriptionAdvisoryLockId(MyLogicalRepWorker->subid);
-	List	   *workers;
-	List	   *stop_types = NIL;
-	List	   *stop_relids = NIL;
-	ListCell   *lc;
-	ListCell   *lc2;
 	YbcStatus	status;
 
 	/* An ERROR exit can get here holding LWLocks; nothing below needs them. */
 	LWLockReleaseAll();
 
-	/*
-	 * Copy the sync workers' identities under the lock: a slot freed and
-	 * reused after it is released could belong to another subscription.
-	 */
-	LWLockAcquire(LogicalRepWorkerLock, LW_SHARED);
-	workers = logicalrep_workers_find(MyLogicalRepWorker->subid, false, false);
-	foreach(lc, workers)
-	{
-		LogicalRepWorker *w = (LogicalRepWorker *) lfirst(lc);
-
-		if (w->type == WORKERTYPE_TABLESYNC ||
-			w->type == WORKERTYPE_SEQUENCESYNC)
-		{
-			stop_types = lappend_int(stop_types, w->type);
-			stop_relids = lappend_oid(stop_relids, w->relid);
-		}
-	}
-	LWLockRelease(LogicalRepWorkerLock);
-	list_free(workers);
-
-	forboth(lc, stop_types, lc2, stop_relids)
-		logicalrep_worker_stop((LogicalRepWorkerType) lfirst_int(lc),
-							   MyLogicalRepWorker->subid, lfirst_oid(lc2));
+	yb_logicalrep_stop_sync_workers(MyLogicalRepWorker->subid);
 
 	LWLockAcquire(LogicalRepWorkerLock, LW_EXCLUSIVE);
 	MyLogicalRepWorker->yb_owns_subscription = false;
@@ -6626,7 +6599,7 @@ yb_apply_worker_onexit(int code, Datum arg)
 }
 
 /*
- * YB: only the holder of the subscription's advisory lock streams.  Retry
+ * Only the holder of the subscription's advisory lock streams.  Retry
  * briefly, then stand down.
  */
 static void

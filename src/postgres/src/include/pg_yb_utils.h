@@ -1999,8 +1999,15 @@ extern void HandleExplicitRowLockStatus(YbcPgExplicitRowLockStatus status);
 /* YB: classid for replication slot advisory locks. */
 #define ADVISORY_LOCK_CLASSID_REPL_SLOT	2
 
-/* YB: classid for logical replication subscription advisory locks. */
+/* classid for logical replication subscription advisory locks. */
 #define ADVISORY_LOCK_CLASSID_SUBSCRIPTION	3
+
+/*
+ * Tag of an internal advisory lock.  objsubid 2 picks the (int4, int4) key
+ * form: the classid above and a 32-bit key.
+ */
+#define YB_SET_INTERNAL_ADVISORY_LOCKTAG(tag, classid, key) \
+	SET_LOCKTAG_ADVISORY(tag, YB_INTERNAL_ADVISORY_LOCK_DB_OID, classid, key, 2)
 
 extern YbcAdvisoryLockId GetYBAdvisoryLockId(LOCKTAG tag);
 extern YbcAdvisoryLockId YbSubscriptionAdvisoryLockId(Oid subid);
@@ -2018,7 +2025,7 @@ extern bool HandleStatusIgnoreSkipLocking(YbcStatus status);
 #define YB_XCLUSTER_REPLICATED_DDLS_TABLE_NAME	"replicated_ddls"
 
 /*
- * YB: defined in inval.c; in logical replication workers, asserts the
+ * Defined in inval.c; in logical replication workers, asserts the
  * current command queued no invalidation outside pg_subscription /
  * pg_subscription_rel.
  */
@@ -2029,65 +2036,36 @@ extern void YbAssertSubscriptionInvalsOnly(void);
 #endif
 
 /*
- * YB: Run the catalog write between YB_BEGIN_NON_DDL_SYS_TABLE_WRITE() and
- * YB_END_NON_DDL_SYS_TABLE_WRITE() with yb_non_ddl_txn_for_sys_tables_allowed
- * forced on, restoring the previous value even if it throws.  The pair opens
- * and closes a PG_TRY block, so the upstream write between them stays
- * untouched; that code must not return, goto, or break out.
+ * Run a catalog write made outside a DDL statement, such as by a logical
+ * replication worker, as DDL of the given mode.  It joins the enclosing
+ * transaction, so transactional DDL is required (YBAddDdlTxnState asserts
+ * it).
  *
- * The call sites are the pg_subscription_rel writes (AddSubscriptionRelState,
- * UpdateSubscriptionRelState, RemoveSubscriptionRel).  Made by a logical
- * replication worker, their consumers are on the worker's own node and
- * reached by sinval, except ALTER SUBSCRIPTION ... REFRESH, which flushes the
- * cache before reading table states on any node.  Assert
- * builds check the write queued no invalidation for any other catalog
- * (YbAssertSubscriptionInvalsOnly).
- * Rows written by CREATE SUBSCRIPTION are new, so no node has them cached;
- * those of ALTER SUBSCRIPTION ... REFRESH or DROP SUBSCRIPTION reach other
- * nodes with that DDL's catalog version bump.  Worker writes that other nodes
- * must act on are not wrapped; they run as version-bumping DDL
- * (YB_BEGIN_VERSION_INCREMENT_SYS_TABLE_WRITE).
+ * YB_DDL_MODE_VERSION_INCREMENT: other nodes must refresh their cached rows.
+ * For the pg_subscription writes DisableSubscription, UpdateTwoPhaseState and
+ * clear_subscription_skip_lsn.
+ *
+ * YB_DDL_MODE_SILENT_ALTERING: for the pg_subscription_rel writes.  Made by a
+ * worker, their consumers are on its own node and reached by sinval, except
+ * ALTER SUBSCRIPTION ... REFRESH, which flushes its cache before reading
+ * table states.  Made by subscription DDL, they ride on its version bump.
+ *
+ * Assert builds check that a worker's write queued no invalidation for any
+ * other catalog (YbAssertSubscriptionInvalsOnly).
  */
-#define YB_BEGIN_NON_DDL_SYS_TABLE_WRITE() \
+#define YB_BEGIN_SYS_TABLE_WRITE(mode) \
 	do { \
-		volatile bool yb_saved_non_ddl_txn_ = \
-			yb_non_ddl_txn_for_sys_tables_allowed; \
 		if (IsYugaByteEnabled()) \
-			yb_non_ddl_txn_for_sys_tables_allowed = true; \
-		PG_TRY(); \
-		{
+			YBAddDdlTxnState(mode); \
+	} while (0)
 
-#define YB_END_NON_DDL_SYS_TABLE_WRITE() \
-			YbAssertSubscriptionInvalsOnly(); \
-		} \
-		PG_FINALLY(); \
+#define YB_END_SYS_TABLE_WRITE() \
+	do { \
+		if (IsYugaByteEnabled()) \
 		{ \
-			yb_non_ddl_txn_for_sys_tables_allowed = yb_saved_non_ddl_txn_; \
-		} \
-		PG_END_TRY(); \
-	} while (0)
-
-/*
- * YB: Run the catalog write between
- * YB_BEGIN_VERSION_INCREMENT_SYS_TABLE_WRITE() and
- * YB_END_VERSION_INCREMENT_SYS_TABLE_WRITE() as a DDL that bumps the catalog
- * version, so other nodes refresh their cached rows.  For the pg_subscription
- * writes made outside a subscription DDL statement: DisableSubscription,
- * UpdateTwoPhaseState and clear_subscription_skip_lsn.
- *
- * Requires transactional DDL (YBAddDdlTxnStateExtended asserts it): the write
- * runs in the enclosing transaction, and an error aborts both.
- */
-#define YB_BEGIN_VERSION_INCREMENT_SYS_TABLE_WRITE() \
-	do { \
-		if (IsYugaByteEnabled()) \
-			YBAddDdlTxnState(YB_DDL_MODE_VERSION_INCREMENT); \
-	} while (0)
-
-#define YB_END_VERSION_INCREMENT_SYS_TABLE_WRITE() \
-	do { \
-		if (IsYugaByteEnabled()) \
+			YbAssertSubscriptionInvalsOnly(); \
 			YBMergeDdlTxnState(); \
+		} \
 	} while (0)
 
 #endif							/* PG_YB_UTILS_H */

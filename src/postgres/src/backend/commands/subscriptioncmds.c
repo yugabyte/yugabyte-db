@@ -1249,15 +1249,17 @@ AlterSubscription_refresh(Subscription *sub, bool copy_data,
 				 * change till we are done with this refresh operation.
 				 */
 				if (!rel)
+				{
 					rel = table_open(SubscriptionRelRelationId, AccessExclusiveLock);
 
-				/*
-				 * YB: workers on another node update pg_subscription_rel with
-				 * no catalog version bump, and their sinval stays there, so
-				 * this node's cached state can be stale.
-				 */
-				if (IsYugaByteEnabled())
-					CatalogCacheFlushCatalog(SubscriptionRelRelationId);
+					/*
+					 * YB: workers on another node update pg_subscription_rel
+					 * with no catalog version bump, and their sinval stays
+					 * there, so this node's cached state can be stale.
+					 */
+					if (IsYugaByteEnabled())
+						CatalogCacheFlushCatalog(SubscriptionRelRelationId);
+				}
 
 				/* Last known rel state. */
 				state = GetSubscriptionRelState(sub->oid, relid, &statelsn);

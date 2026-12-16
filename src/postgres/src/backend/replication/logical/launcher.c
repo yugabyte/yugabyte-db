@@ -1912,7 +1912,7 @@ pg_stat_get_subscription(PG_FUNCTION_ARGS)
 }
 
 /*
- * YB: Probe (acquire no-wait + release) whether another node's apply worker
+ * Probe (acquire no-wait + release) whether another node's apply worker
  * holds the subscription's advisory lock; true also if the probe itself fails.
  *
  * Another launcher's probe holding the lock at that moment also reads as
@@ -1925,7 +1925,7 @@ YbSubscriptionOwnedElsewhere(Subscription *sub)
 {
 	YbcAdvisoryLockId lock_id = YbSubscriptionAdvisoryLockId(sub->oid);
 	YbcStatus	status;
-	static TimestampTz yb_last_probe_warning = 0;
+	static TimestampTz last_probe_warning = 0;
 
 	status = YBCAcquireAdvisoryLock(lock_id, YB_ADVISORY_LOCK_EXCLUSIVE,
 									false /* wait */ , true /* session */ );
@@ -1956,7 +1956,7 @@ YbSubscriptionOwnedElsewhere(Subscription *sub)
 		return true;			/* a worker on another node holds it */
 	}
 
-	if (TimestampDifferenceExceeds(yb_last_probe_warning,
+	if (TimestampDifferenceExceeds(last_probe_warning,
 								   GetCurrentTimestamp(),
 								   300000 /* 5 min */ ))
 	{
@@ -1966,14 +1966,14 @@ YbSubscriptionOwnedElsewhere(Subscription *sub)
 						   sub->name, YBCStatusMessageBegin(status)),
 				 YBCStatusIsNotSupported(status) ?
 				 errhint("Advisory locks require ysql_yb_enable_advisory_locks.") : 0));
-		yb_last_probe_warning = GetCurrentTimestamp();
+		last_probe_warning = GetCurrentTimestamp();
 	}
 	YBCFreeStatus(status);
 	return true;
 }
 
 /*
- * YB: Whether another node owns sub, probing its advisory lock at most once
+ * Whether another node owns sub, probing its advisory lock at most once
  * per yb_subscription_takeover_probe_interval_ms.  Only "owned elsewhere" is
  * remembered: a new subscription, or one whose lock was free, is probed at
  * once.  Lowers *next_probe to this subscription's next probe time.
@@ -2015,7 +2015,7 @@ YbProbeSubscriptionOwnedElsewhere(Subscription *sub, TimestampTz *next_probe)
 }
 
 /*
- * YB: Remove the probe times of subscriptions this cycle did not probe:
+ * Remove the probe times of subscriptions this cycle did not probe:
  * dropped, disabled, or now run by a worker on this node.  This keeps the
  * table to the subscriptions owned elsewhere, and one that needs a probe again
  * later is probed at once rather than at a stale time.
@@ -2037,7 +2037,7 @@ YbPruneProbeTimes(void)
 }
 
 /*
- * YB: Whether this node owns subscription subid: its apply worker here holds
+ * Whether this node owns subscription subid: its apply worker here holds
  * the subscription's advisory lock.  A slot alone is not enough: a worker
  * that has not reached the lock yet, or lost it and is standing down, has
  * one too.
@@ -2053,4 +2053,27 @@ yb_logicalrep_owns_subscription(Oid subid)
 	owns = worker != NULL && worker->yb_owns_subscription;
 	LWLockRelease(LogicalRepWorkerLock);
 	return owns;
+}
+
+/*
+ * Stop subscription subid's tablesync and sequencesync workers, as
+ * logicalrep_worker_detach stops the parallel apply workers.
+ */
+void
+yb_logicalrep_stop_sync_workers(Oid subid)
+{
+	List	   *workers;
+	ListCell   *lc;
+
+	LWLockAcquire(LogicalRepWorkerLock, LW_SHARED);
+	workers = logicalrep_workers_find(subid, false, false);
+	foreach(lc, workers)
+	{
+		LogicalRepWorker *w = (LogicalRepWorker *) lfirst(lc);
+
+		if (isTableSyncWorker(w) || isSequenceSyncWorker(w))
+			logicalrep_worker_stop_internal(w, SIGTERM);
+	}
+	LWLockRelease(LogicalRepWorkerLock);
+	list_free(workers);
 }
