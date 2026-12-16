@@ -23,7 +23,9 @@ import org.apache.commons.lang3.StringUtils;
  * backup polls reach a process that does not have the task. These commands look for every
  * yb-controller-server of the node's YB user instead.
  *
- * <p>The commands avoid single quotes so they pass unchanged through both node agent and ssh.py.
+ * <p>Each command is {@code bash -c <script>}: node agent and ssh.py join argv with spaces and wrap
+ * an element that contains a space in single quotes, so only the script may contain spaces, and it
+ * must not contain single quotes.
  */
 public final class YbcProcessHelper {
 
@@ -43,6 +45,10 @@ public final class YbcProcessHelper {
 
   private YbcProcessHelper() {}
 
+  private static List<String> bashCommand(String script) {
+    return ImmutableList.of("bash", "-c", script);
+  }
+
   public static ShellProcessContext shellContext() {
     return ShellProcessContext.builder()
         .logCmdOutput(true)
@@ -56,7 +62,7 @@ public final class YbcProcessHelper {
    * and up to 5 s. Run it only after the supervisor's own stop, when no YBC should be running.
    */
   public static List<String> killAllCommand() {
-    return ImmutableList.of(
+    return bashCommand(
         LIST_PIDS_FUNCTION
             + "P=$(ybc_pids | xargs); "
             + "if [ -n \"$P\" ]; then "
@@ -82,7 +88,7 @@ public final class YbcProcessHelper {
    */
   public static List<String> waitForSingleCommand(boolean exactlyOne) {
     String settled = exactlyOne ? "[ \"$N\" -eq 1 ]" : "[ \"$N\" -le 1 ]";
-    return ImmutableList.of(
+    return bashCommand(
         LIST_PIDS_FUNCTION
             + "for i in $(seq 1 12); do "
             + "P=$(ybc_pids | xargs); N=$(echo $P | wc -w); "

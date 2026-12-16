@@ -298,9 +298,15 @@ hard_kill_postgres() {
   done
 }
 
-# Returns 0 if this node's YB processes are managed by systemd.
+# Returns 0 if systemd manages yb-$daemon on this node: its unit, user or root level, is enabled.
+# SYSTEMD_OPTION alone can't tell: node agent renders it true and writes the unit files on cron
+# nodes too, but enables a unit only when it starts it through systemd. Under cron or sudo the user
+# manager's bus has to be found through XDG_RUNTIME_DIR.
 is_systemd_install() {
-  [[ "$(echo "$SYSTEMD_OPTION" | tr '[:upper:]' '[:lower:]')" == "true" ]]
+  [[ "$(echo "$SYSTEMD_OPTION" | tr '[:upper:]' '[:lower:]')" == "true" ]] || return 1
+  XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" \
+    systemctl --user is-enabled --quiet "yb-$daemon.service" 2>/dev/null \
+    || systemctl is-enabled --quiet "yb-$daemon.service" 2>/dev/null
 }
 
 
@@ -487,7 +493,7 @@ case "$command" in
     # would always report "not running" and SIGKILL would never be sent.
     if [[ $(check_running "${daemon_pid}") -eq 0 ]]; then
       print_err_out "yb-$daemon is still running, using SIGKILL"
-      kill -KILL "$daemon_pid"
+      kill -KILL "$daemon_pid" 2>/dev/null || true
     fi
 
     if [[ $daemon == "tserver" ]]; then

@@ -12,6 +12,7 @@ import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import org.junit.Before;
 import org.junit.Test;
 
@@ -29,12 +30,19 @@ public class YbcProcessHelperTest {
     return ShellResponse.create(0, ShellResponse.RUN_COMMAND_OUTPUT_PREFIX + "\n" + lines);
   }
 
+  // node agent and ssh.py join argv with spaces and wrap an element that contains a space in single
+  // quotes, without escaping the ones inside. Only the script after bash -c may contain spaces.
+  private static void assertTransportSafe(List<String> command) {
+    assertEquals(3, command.size());
+    assertEquals(Arrays.asList("bash", "-c"), command.subList(0, 2));
+    assertFalse(command.get(2).contains("'"));
+  }
+
   @Test
-  public void testCommandsHaveNoSingleQuotes() {
-    // ssh.py wraps arguments in single quotes without escaping the ones inside.
-    assertFalse(YbcProcessHelper.killAllCommand().get(0).contains("'"));
-    assertFalse(YbcProcessHelper.waitForSingleCommand(true).get(0).contains("'"));
-    assertFalse(YbcProcessHelper.waitForSingleCommand(false).get(0).contains("'"));
+  public void testCommandsSurviveTransportQuoting() {
+    assertTransportSafe(YbcProcessHelper.killAllCommand());
+    assertTransportSafe(YbcProcessHelper.waitForSingleCommand(true));
+    assertTransportSafe(YbcProcessHelper.waitForSingleCommand(false));
   }
 
   @Test
