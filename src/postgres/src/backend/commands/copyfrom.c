@@ -127,6 +127,9 @@ static void CopyFromBinaryInFunc(CopyFromState cstate, Oid atttypid,
 static void CopyFromBinaryStart(CopyFromState cstate, TupleDesc tupDesc);
 static void CopyFromBinaryEnd(CopyFromState cstate);
 
+/* YB declarations */
+static void YbCommitCopyBatch(bool has_more_tuples);
+
 
 /*
  * COPY FROM routines for built-in formats.
@@ -1740,7 +1743,7 @@ yb_process_more_batches:
 		 * When CopyFrom method is called, we are already inside a transaction block
 		 * and relevant transaction state properties have been previously set.
 		 */
-		YBCommitTransactionIntermediate();
+		YbCommitCopyBatch(has_more_tuples);
 
 		/*
 		 * Update progress of the COPY command as well.
@@ -1766,31 +1769,6 @@ yb_process_more_batches:
 
 	if (has_more_tuples)
 	{
-		if (cstate->opts.batch_size > 0)
-		{
-			/*
-			 * Re-acquire the relation lock(s) for the new transaction. This is
-			 * necessary because when YB performs batched COPY, it commits the
-			 * intermediate transaction, resulting in release of all the object
-			 * locks associated with that transaction.
-			 *
-			 * It still doesn't resolve the problem fully as a ddl could have
-			 * changed the schema and 'cstate' would need to be computed again,
-			 * without which the subsequent batches may fail. Nevertheless,
-			 * acquire locks to gate ddls for the duration of the batch.
-			 *
-			 * TODO(#27120): Once session level object locking is supported, we
-			 * could acquire session locks and skip transactional object locks
-			 * all together, leaving no window for DDLs to come in between
-			 * internal batches of COPY execution.
-			 */
-			LockRelation(resultRelInfo->ri_RelationDesc, RowExclusiveLock);
-			for (int i = 0; i < resultRelInfo->ri_NumIndices; ++i)
-			{
-				LockRelation(resultRelInfo->ri_IndexRelationDescs[i],
-							 RowExclusiveLock);
-			}
-		}
 		goto yb_process_more_batches;
 	}
 
@@ -2351,4 +2329,52 @@ ClosePipeFromProgram(CopyFromState cstate)
 						cstate->filename),
 				 errdetail_internal("%s", wait_result_to_str(pclose_rc))));
 	}
+}
+
+/*
+ * YB: Commit the YB transaction of a batch of a batched COPY.  If more batches
+ * follow, keep the locks it holds.
+ *
+ * DocDB releases a transaction's object locks when it commits, but the local
+ * lock table still shows them as held: a LockAcquire would stop at the local
+ * entry and never reach the tserver.  So carry them across the commit with
+ * session locks, then send them to the tserver directly for the new
+ * transaction, so that a DDL that conflicts with them waits for the whole
+ * COPY.
+ */
+static void
+YbCommitCopyBatch(bool has_more_tuples)
+{
+	if (!has_more_tuples || YBGetObjectLockMode() != YB_OBJECT_LOCK_ENABLED)
+	{
+		YBCommitTransactionIntermediate();
+		return;
+	}
+
+	/*
+	 * A session lock outlives the transaction, and a subtransaction abort
+	 * does not release it: an error caught by a subtransaction would leave
+	 * the session locks taken here held.
+	 *
+	 * Interrupts are held so that a cancel cannot land between the tserver
+	 * granting a session lock and the local lock table recording it, which
+	 * would leave a session lock that no release names.
+	 */
+	HOLD_INTERRUPTS();
+	PG_TRY();
+	{
+		YbHoldTxnObjectLocksForSession();
+		YBCommitTransactionIntermediate();
+		YbReacquireTxnObjectLocks();
+		YbReleaseAllSessionObjectLocks(ERROR);
+	}
+	PG_CATCH();
+	{
+		/* Do not let a failed release replace the original error. */
+		YbReleaseAllSessionObjectLocks(WARNING);
+		RESUME_INTERRUPTS();
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	RESUME_INTERRUPTS();
 }
