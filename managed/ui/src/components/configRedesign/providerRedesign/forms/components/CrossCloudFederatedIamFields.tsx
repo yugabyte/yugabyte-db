@@ -4,7 +4,7 @@
 import { ReactNode } from 'react';
 import clsx from 'clsx';
 import { useDropzone } from 'react-dropzone';
-import { Control, useController, useFormContext, useFormState, useWatch } from 'react-hook-form';
+import { Control, useController, useFormContext, useWatch } from 'react-hook-form';
 import { mixed, string } from 'yup';
 import { Divider, FormHelperText, makeStyles, Typography } from '@material-ui/core';
 import { useQuery } from 'react-query';
@@ -37,7 +37,7 @@ import ExternalLinkIcon from '../../../../../redesign/assets/external-link-small
  */
 export interface CrossCloudFederatedIamFormValues {
   federationGcsEnabled?: boolean;
-  // Read in the browser only for its audience; the file itself is never sent to YBA.
+  // Optional shortcut: read in the browser only for its audience; the file itself is never sent to YBA.
   federationGcsCredentialFile?: File;
   federationGcsAudience?: string;
   federationS3Enabled?: boolean;
@@ -103,8 +103,8 @@ export const FEDERATED_IAM_VALIDATION = {
   federationGcsAudience: string().when('federationGcsEnabled', {
     is: true,
     then: string()
-      .required('Upload the credential configuration file.')
-      .matches(FEDERATION_AUDIENCE_REGEX, 'GCS audience contains unsupported characters.')
+      .required('Audience is required.')
+      .matches(FEDERATION_AUDIENCE_REGEX, 'Audience contains unsupported characters.')
   }),
   federationS3RoleArn: string().when('federationS3Enabled', {
     is: true,
@@ -243,7 +243,7 @@ const useStyles = makeStyles((theme) => ({
     gap: theme.spacing(3)
   },
   gcsCardBody: {
-    gap: theme.spacing(1)
+    gap: theme.spacing(2)
   },
   dropZone: {
     display: 'flex',
@@ -260,10 +260,6 @@ const useStyles = makeStyles((theme) => ({
   },
   dropZoneOr: {
     color: theme.palette.grey[700]
-  },
-  configuredAudience: {
-    color: theme.palette.grey[700],
-    wordBreak: 'break-all'
   },
   setupGuide: {
     display: 'flex',
@@ -367,23 +363,19 @@ const ServiceCard = ({
 
 const GcsCardBody = ({ control, disabled }: { control: Control<any>; disabled: boolean }) => {
   const classes = useStyles();
-  const { setValue, resetField, trigger } = useFormContext();
+  const { setValue, trigger } = useFormContext();
   const { field: fileField, fieldState: fileFieldState } = useController({
     control,
     name: 'federationGcsCredentialFile'
   });
-  const audience = useWatch({ control, name: 'federationGcsAudience' });
-  const { errors } = useFormState({ control, name: 'federationGcsAudience' });
-  const errorMessage = fileFieldState.error?.message ?? errors?.federationGcsAudience?.message;
 
+  // The file is only a shortcut for filling in the audience, so a bad or removed file leaves
+  // whatever audience is already in the field alone.
   const onFileChange = async (file: File | undefined) => {
     fileField.onChange(file);
     const parsed = file ? parseGcsCredentialConfig(await readFileAsText(file)) : undefined;
     if (parsed?.audience) {
       setValue('federationGcsAudience', parsed.audience, { shouldValidate: true });
-    } else {
-      // Back to the audience the provider was saved with (empty on create).
-      resetField('federationGcsAudience');
     }
     // Report a bad file as soon as it is dropped, not only on submit.
     trigger('federationGcsCredentialFile');
@@ -396,16 +388,23 @@ const GcsCardBody = ({ control, disabled }: { control: Control<any>; disabled: b
     disabled
   });
   const file: File | undefined = fileField.value;
+  const fileErrorMessage = fileFieldState.error?.message;
 
   return (
     <>
-      <Typography className={classes.sectionHeading}>Credential configuration file</Typography>
-      {/* Only an audience saved on the provider; once a file is chosen the file is what counts. */}
-      {!file && !!audience && (
-        <Typography className={clsx(classes.text, classes.configuredAudience)}>
-          Configured audience: {audience}
-        </Typography>
-      )}
+      <YBInputField
+        control={control}
+        name="federationGcsAudience"
+        label="Audience"
+        placeholder="//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/pool/providers/provider"
+        helperText="The audience of the workload identity pool provider in Google Cloud."
+        disabled={disabled}
+        fullWidth
+        dataTestId="CrossCloudFederatedIam-federationGcsAudience"
+      />
+      <Typography className={classes.sectionHeading}>
+        Or fill it in from a credential configuration file (optional)
+      </Typography>
       <div
         className={clsx(classes.dropZone, isDragActive && classes.dropZoneActive)}
         {...getRootProps()}
@@ -421,9 +420,20 @@ const GcsCardBody = ({ control, disabled }: { control: Control<any>; disabled: b
         >
           Browse
         </YBButton>
+        {!!file && (
+          <YBButton
+            variant="secondary"
+            onClick={() => onFileChange(undefined)}
+            disabled={disabled}
+            dataTestId="CrossCloudFederatedIam-federationGcsCredentialFile-remove"
+          >
+            Remove file
+          </YBButton>
+        )}
       </div>
-      {/* A bad file and a missing audience are reported on different fields; show whichever applies. */}
-      {!!errorMessage && <FormHelperText error={true}>{errorMessage as string}</FormHelperText>}
+      {!!fileErrorMessage && (
+        <FormHelperText error={true}>{fileErrorMessage as string}</FormHelperText>
+      )}
       <Typography className={classes.text}>
         Download this file from the workload identity pool in Google Cloud. For help,
       </Typography>

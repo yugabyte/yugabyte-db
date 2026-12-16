@@ -90,10 +90,10 @@ describe('CrossCloudFederatedIamFields', () => {
     );
     expect(await screen.findByText('Access to other clouds')).toBeTruthy();
     expect(screen.queryByText('Amazon S3')).toBeNull();
-    expect(screen.queryByText('Credential configuration file')).toBeNull();
+    expect(screen.queryByText('Audience')).toBeNull();
 
     fireEvent.click(screen.getByRole('checkbox'));
-    expect(await screen.findByText('Credential configuration file')).toBeTruthy();
+    expect(await screen.findByText('Audience')).toBeTruthy();
   });
 
   it('shows both clouds in their own panel for on-prem', async () => {
@@ -112,14 +112,16 @@ describe('CrossCloudFederatedIamFields', () => {
     links.forEach((link) => expect(link.closest('a')?.getAttribute('href')).toBe('#'));
   });
 
-  it('shows the saved GCS audience and replaces it from an uploaded file', async () => {
+  it('lets the GCS audience be typed without a file, and a file replaces it', async () => {
     renderWithProviders(
       <Harness
         providerCloud="aws"
         defaultValues={{ federationGcsEnabled: true, federationGcsAudience: 'old-audience' }}
       />
     );
-    expect(await screen.findByText('Configured audience: old-audience')).toBeTruthy();
+    const audienceInput = (await screen.findByDisplayValue('old-audience')) as HTMLInputElement;
+    fireEvent.change(audienceInput, { target: { value: 'typed-audience' } });
+    await waitFor(() => expect(latestValues().federationGcsAudience).toBe('typed-audience'));
 
     const file = new File(
       [JSON.stringify({ type: 'external_account', audience: AUDIENCE })],
@@ -130,7 +132,6 @@ describe('CrossCloudFederatedIamFields', () => {
     fireEvent.change(input, { target: { files: [file] } });
 
     await waitFor(() => expect(latestValues().federationGcsAudience).toBe(AUDIENCE));
-    expect(screen.queryByText(/Configured audience/)).toBeNull();
     expect(screen.getByText('creds.json')).toBeTruthy();
   });
 
@@ -156,5 +157,15 @@ describe('CrossCloudFederatedIamFields', () => {
 
     expect(await screen.findByText(/impersonation is not supported/)).toBeTruthy();
     expect(latestValues().federationGcsAudience).toBeFalsy();
+  });
+
+  it('requires an audience when GCS is turned on', async () => {
+    const schema = object().shape(FEDERATED_IAM_VALIDATION);
+    await expect(
+      schema.validate({ federationGcsEnabled: true, federationGcsAudience: '' })
+    ).rejects.toThrow('Audience is required.');
+    await expect(
+      schema.isValid({ federationGcsEnabled: true, federationGcsAudience: AUDIENCE })
+    ).resolves.toBe(true);
   });
 });
