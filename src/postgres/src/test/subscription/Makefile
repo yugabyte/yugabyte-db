@@ -27,3 +27,7 @@ installcheck:
 
 clean distclean:
 	rm -rf tmp_check
+
+# YB: yb.port.*.pl and yb.orig.*.pl run against YugabyteDB clusters through
+# src/test/yb_subscription, not against the cluster prove_check starts.
+PROVE_TESTS ?= $(patsubst $(srcdir)/%,%,$(filter-out $(srcdir)/t/yb.%,$(wildcard $(srcdir)/t/*.pl)))
