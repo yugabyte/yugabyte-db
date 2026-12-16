@@ -44,8 +44,6 @@ public class TestPgSubscriptionProgressTableMissing extends BasePgSubscriptionAp
         "Set ysql_yb_enable_pg_subscription on the masters as well as the tservers.");
 
     exec(pubConn, "CREATE TABLE t (id INT PRIMARY KEY)");
-    // pgoutput refuses a YB table's default replica identity, CHANGE.
-    exec(pubConn, "ALTER TABLE t REPLICA IDENTITY DEFAULT");
     exec(subConn, "CREATE TABLE t (id INT PRIMARY KEY)");
     createPubSub("t");
     execOnPublisher("INSERT INTO t VALUES (1)");

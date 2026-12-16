@@ -26,16 +26,14 @@ import org.yb.client.TestUtils;
  * Under CHANGE, the publisher sends only the columns that the UPDATE changed,
  * and yboutput marks the others as unchanged ('u').  This is the only way the
  * apply worker can get such a column from a YB publisher.  pgoutput rejects
- * CHANGE, and the subscriber always creates pgoutput slots, so the test creates
- * the slot itself and uses create_slot = false.
+ * CHANGE, which is why the subscriber creates yboutput slots on a YugabyteDB
+ * publisher.
  *
  * An omitted column must keep its stored value.
  */
 @RunWith(value = YBTestRunner.class)
 public class TestPgSubscriptionYbOutputChange
     extends BasePgSubscriptionApplyTest {
-  private static final String SLOT = "yb_change_slot";
-
   /** No secondary index. */
   private static final String PLAIN = "t_plain";
   /** Secondary index on the subscriber. */
@@ -54,15 +52,10 @@ public class TestPgSubscriptionYbOutputChange
       exec(pubConn, "ALTER TABLE " + table + " REPLICA IDENTITY CHANGE");
     }
     exec(pubConn, "CREATE PUBLICATION " + PUB_NAME + " FOR TABLE " + String.join(", ", tables));
-    scalar(pubConn, "SELECT slot_name FROM pg_create_logical_replication_slot('"
-                    + SLOT + "', 'yboutput', yb_lsn_type => 'HYBRID_TIME')");
-    assertEquals("the slot must be using the yboutput plugin", "yboutput",
+    exec(subConn, createSubscriptionSql(SUB_NAME, PUB_NAME, "copy_data = false" + options));
+    assertEquals("the subscriber must create a yboutput slot", "yboutput",
                  scalar(pubConn, "SELECT plugin FROM pg_replication_slots "
-                                 + "WHERE slot_name = '" + SLOT + "'"));
-    exec(subConn, createSubscriptionSql(
-        SUB_NAME, PUB_NAME,
-        "copy_data = false, create_slot = false, slot_name = '" + SLOT + "'"
-        + options));
+                                 + "WHERE slot_name = '" + SUB_NAME + "'"));
     waitForTablesReady(tables.length);
   }
 

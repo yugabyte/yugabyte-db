@@ -270,9 +270,7 @@ public class TestPgSubscriptionLifecycleMultiNode
     try (Statement pub = pubConn.createStatement();
          Statement sub = subConn.createStatement()) {
       pub.execute("CREATE TABLE " + table + " (id INT PRIMARY KEY, val TEXT)");
-      pub.execute("ALTER TABLE " + table + " REPLICA IDENTITY FULL");
       sub.execute("CREATE TABLE " + table + " (id INT PRIMARY KEY, val TEXT)");
-      sub.execute("ALTER TABLE " + table + " REPLICA IDENTITY FULL");
     }
   }
 

@@ -98,8 +98,9 @@ public class TestPgSubscription extends BasePgSubscriptionApplyTest {
 
   /**
    * Without a primary key, the apply worker finds the row with a sequential
-   * scan (RelationFindReplTupleSeq).  Under DEFAULT, such a table has no
-   * replica identity, so the publisher rejects UPDATE and DELETE, as on PG.
+   * scan (RelationFindReplTupleSeq).  Under DEFAULT and CHANGE, such a table has
+   * no replica identity index, so the publisher rejects UPDATE and DELETE, as on
+   * PG.
    */
   @Test
   public void testTableWithoutPrimaryKey() throws Exception {
@@ -111,7 +112,7 @@ public class TestPgSubscription extends BasePgSubscriptionApplyTest {
         "INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, 'y'), (4, 'w'), (5, 'v')");
     waitForRowCount("t", 5);
 
-    if (replicaIdentity.equals("DEFAULT")) {
+    if (!replicaIdentity.equals("FULL")) {
       try (Statement stmt = pubConn.createStatement()) {
         runInvalidQuery(stmt, "UPDATE t SET b = 'z' WHERE a = 2",
                         "does not have a replica identity and publishes updates");
