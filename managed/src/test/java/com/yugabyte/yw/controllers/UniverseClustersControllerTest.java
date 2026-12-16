@@ -19,6 +19,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.test.Helpers.contentAsString;
@@ -251,9 +252,8 @@ public class UniverseClustersControllerTest extends UniverseCreateControllerTest
         Universe.saveDetails(
             universe.getUniverseUUID(),
             u -> {
-              TestUtils.existingProviderInitializer(
-                      u.getUniverseDetails().getPrimaryCluster().userIntent)
-                  .setDeviceInfo(ApiUtils.getDummyDeviceInfo(1, 1));
+              u.getUniverseDetails().getPrimaryCluster().userIntent.deviceInfo =
+                  ApiUtils.getDummyDeviceInfo(1, 1);
             });
     universe =
         Universe.saveDetails(
@@ -304,8 +304,7 @@ public class UniverseClustersControllerTest extends UniverseCreateControllerTest
     Universe universe = setUpUniverseWithReadReplicaGFlags(redaction);
     UniverseDefinitionTaskParams.Cluster readReplica = copyOfReadReplica(universe);
     // The device change makes configure replace every node, so no existing node is left.
-    TestUtils.existingProviderInitializer(readReplica.userIntent)
-        .updateDeviceInfo(deviceInfo -> deviceInfo.volumeSize += 50);
+    readReplica.userIntent.deviceInfo.volumeSize += 50;
     readReplica.userIntent.specificGFlags =
         SpecificGFlags.construct(
             new HashMap<>(Map.of("max_log_size", "100")),
