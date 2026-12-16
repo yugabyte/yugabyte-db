@@ -650,6 +650,8 @@ class ReverseMappingBackfiller : public rocksdb::DirectWriter {
 };
 using ReverseMappingBackfillerPtr = std::unique_ptr<ReverseMappingBackfiller>;
 
+YB_STRONGLY_TYPED_BOOL(WriteReverseMapping);
+
 class VectorIndexBackfillContext {
  public:
   struct ReverseMappingEntry {
@@ -659,7 +661,8 @@ class VectorIndexBackfillContext {
   };
 
   VectorIndexBackfillContext(
-      HybridTime backfill_ht, docdb::DocVectorIndex& index, bool write_reverse_mapping)
+      HybridTime backfill_ht, docdb::DocVectorIndex& index,
+      WriteReverseMapping write_reverse_mapping)
       : backfill_ht_(backfill_ht), index_(index), write_reverse_mapping_(write_reverse_mapping),
         batch_(index.CreateInsertBatch()) {
   }
@@ -707,7 +710,7 @@ class VectorIndexBackfillContext {
  private:
   const HybridTime backfill_ht_;
   docdb::DocVectorIndex& index_;
-  const bool write_reverse_mapping_;
+  const WriteReverseMapping write_reverse_mapping_;
   docdb::DocVectorIndexInsertBatchPtr batch_;
   size_t num_rows_ = 0;
   std::vector<ReverseMappingEntry> reverse_mapping_entries_;
@@ -720,7 +723,7 @@ class VectorIndexBackfillHelper : public VectorIndexBackfillContext {
       HybridTime backfill_ht, OpId op_id, docdb::DocVectorIndex& index,
       ReverseMappingBackfillerPtr reverse_mapping_backfiller)
       : VectorIndexBackfillContext(
-            backfill_ht, index, /* write_reverse_mapping= */ reverse_mapping_backfiller != nullptr),
+            backfill_ht, index, WriteReverseMapping(reverse_mapping_backfiller != nullptr)),
         op_id_(op_id),
         reverse_mapping_backfiller_(std::move(reverse_mapping_backfiller)) {
   }
