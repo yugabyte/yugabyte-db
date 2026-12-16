@@ -77,6 +77,12 @@ ysql_pg_conf_csv={$pg_conf,yb_default_replica_identity=$ri}"
 # down and reports "default port(s) 5433 already in use", leaving one cluster
 # up and one down.  So ask politely, then wait for the port to actually free,
 # then insist.
+# lsof, unlike ss, exists on macOS as well as Linux.
+listening()
+{
+	lsof -nP -iTCP@"$1":5433 -sTCP:LISTEN >/dev/null 2>&1
+}
+
 stop_one()
 {
 	local base_dir=$1 addr=$2 i
@@ -84,7 +90,7 @@ stop_one()
 	"$YUGABYTED" stop --base_dir="$base_dir" >/dev/null 2>&1 || true
 
 	for i in $(seq 1 30); do
-		ss -ltn 2>/dev/null | grep -q "$addr:5433" || return 0
+		listening "$addr" || return 0
 		sleep 1
 	done
 
@@ -92,7 +98,7 @@ stop_one()
 	echo "  $addr:5433 still held after yugabyted stop; killing $base_dir processes"
 	pkill -f "fs_data_dirs=$base_dir/data" 2>/dev/null || true
 	for i in $(seq 1 30); do
-		ss -ltn 2>/dev/null | grep -q "$addr:5433" || return 0
+		listening "$addr" || return 0
 		sleep 1
 	done
 	echo "ERROR: $addr:5433 is still in use; not starting on top of it" >&2
