@@ -111,6 +111,16 @@ public abstract class ProviderFieldsValidator extends BaseBeanValidator {
                 target.targetCloud),
             null);
       }
+      if (StringUtils.isNotBlank(target.ybaAudience)
+          && (target.targetCloud != CloudType.gcp
+              || !CloudInfoInterface.isGcpTargetForOciNodes(provider)
+              || !CrossCloudFederationTarget.isValidGcpAudience(target.ybaAudience))) {
+        throwBeanProviderValidatorError(
+            "FEDERATED_IAM_AUDIENCE",
+            "ybaAudience is only for a gcp target on a provider for OCI nodes, and must name the"
+                + " workload identity pool provider that admits YBA.",
+            null);
+      }
       // Reaching S3 is only possible with a role to assume, so a half-configured entry is an
       // error rather than something to quietly ignore.
       if (target.targetCloud == CloudType.aws

@@ -20,6 +20,7 @@ import com.yugabyte.yw.models.helpers.provider.OCICloudInfo;
 import com.yugabyte.yw.models.helpers.provider.OnPremCloudInfo;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.UUID;
 import org.junit.Before;
 import org.junit.Test;
@@ -201,6 +202,31 @@ public class CrossCloudFederationValidatorTest extends FakeDBApplication {
   public void testOciProviderAcceptsGcpTargetWithIdentityDomain() {
     // The OCI console shows the domain URL with the port, so a pasted value carries it.
     validateOci(true, DOMAIN_URL + ":443", target(CloudType.gcp, AUDIENCE, null));
+  }
+
+  @Test
+  public void testYbaAudienceIsOnlyForAGcpTargetOfOciNodes() {
+    CrossCloudFederationTarget gcs = target(CloudType.gcp, AUDIENCE, null);
+    gcs.ybaAudience = AUDIENCE + "-yba";
+    validateOci(true, DOMAIN_URL, gcs);
+    gcs.ybaAudience = "not an audience!";
+    assertOciRejects("ybaAudience is only for a gcp target", DOMAIN_URL, gcs);
+    CrossCloudFederationTarget s3 = target(CloudType.aws, AUDIENCE, ROLE_ARN);
+    s3.ybaAudience = AUDIENCE + "-yba";
+    assertOciRejects("ybaAudience is only for a gcp target", DOMAIN_URL, s3);
+    // An AWS provider's gcp entry is already usable by YBA, so it has no use for one.
+    CrossCloudFederationTarget onAws = target(CloudType.gcp, AUDIENCE, null);
+    onAws.ybaAudience = AUDIENCE + "-yba";
+    Provider aws = ModelFactory.awsProvider(customer);
+    AWSCloudInfo info = CloudInfoInterface.get(aws);
+    info.enableFederatedIam = true;
+    info.crossCloudFederationTargets = List.of(onAws);
+    assertThrows(
+        PlatformServiceException.class,
+        () ->
+            app.injector()
+                .instanceOf(AWSProviderValidator.class)
+                .validateCrossCloudFederationTargets(aws));
   }
 
   @Test

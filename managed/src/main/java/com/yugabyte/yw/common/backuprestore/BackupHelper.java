@@ -1198,20 +1198,25 @@ public class BackupHelper {
   }
 
   /**
-   * The provider's entry YBA itself can use for {@code targetCloud}, or null. Never a gcp entry
-   * that is for OCI nodes, nor an OCI provider's aws entry: its OIDC audience does not fit the
-   * AWS-based or GCE-based credential YBA builds.
+   * The provider's entry YBA itself can use for {@code targetCloud}, or null. A gcp entry that is
+   * for OCI nodes has an OIDC audience that does not fit the AWS-based credential YBA builds, so
+   * YBA takes its {@code ybaAudience} instead, and nothing when that is unset. Never an OCI
+   * provider's aws entry, for the same reason.
    */
   @Nullable
   private static CrossCloudFederationTarget ybaUsableTarget(
       Provider provider, CloudType targetCloud) {
+    CrossCloudFederationTarget target =
+        CloudInfoInterface.getCrossCloudFederationTarget(provider, targetCloud);
     if (targetCloud == CloudType.gcp && CloudInfoInterface.isGcpTargetForOciNodes(provider)) {
-      return null;
+      return target == null || StringUtils.isBlank(target.ybaAudience)
+          ? null
+          : CrossCloudFederationTarget.of(CloudType.gcp, target.ybaAudience, null);
     }
     if (targetCloud == CloudType.aws && provider.getCloudCode() == CloudType.oci) {
       return null;
     }
-    return CloudInfoInterface.getCrossCloudFederationTarget(provider, targetCloud);
+    return target;
   }
 
   public void validateRestoreOverwrites(

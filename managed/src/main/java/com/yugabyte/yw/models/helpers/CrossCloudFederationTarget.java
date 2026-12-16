@@ -62,6 +62,16 @@ public class CrossCloudFederationTarget {
               + " with no intermediate role.")
   public String roleArn;
 
+  @ApiModelProperty(
+      value =
+          "GCP Workload Identity Federation audience that YBA itself presents to reach the bucket,"
+              + " for work YBA does on it such as deleting backups. Optional, and only for a gcp"
+              + " target that is for nodes on OCI, whose audience YBA cannot use: it must name a"
+              + " provider that admits YBA's own host identity. Without it YBA uses its own"
+              + " credentials for the bucket.",
+      required = false)
+  public String ybaAudience;
+
   /** Convenience factory, used to fold a provider's legacy flat fields into a target. */
   public static CrossCloudFederationTarget of(
       CloudType targetCloud, String audience, String roleArn) {

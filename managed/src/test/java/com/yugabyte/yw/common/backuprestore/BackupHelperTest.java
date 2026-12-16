@@ -1498,6 +1498,12 @@ public class BackupHelperTest extends FakeDBApplication {
     assertEquals(GCS_AUDIENCE, gcsData.crossCloudFederationAudience);
     // ...nor offered for a universe on it, while an AWS provider's still is.
     assertNull(gcpTargetOfferedToYba(oci));
+    // Unless the entry names the audience YBA itself presents, which is then what it is offered.
+    info.crossCloudFederationTargets.get(0).ybaAudience = GCS_AUDIENCE + "-yba";
+    oci.save();
+    CrossCloudFederationTarget offered = gcpTargetOfferedToYba(oci);
+    assertEquals(GCS_AUDIENCE + "-yba", offered.audience);
+    assertNull(offered.ybaAudience);
     Provider aws = Provider.get(testCustomer.getUuid(), "fed-aws", CloudType.aws);
     assertEquals(GCS_AUDIENCE, gcpTargetOfferedToYba(aws).audience);
   }
