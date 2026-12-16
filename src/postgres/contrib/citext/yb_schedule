@@ -1,4 +1,5 @@
 # contrib/citext/yb_schedule
 
+test: yb.port.create_index_acl
 test: yb.port.citext
 test: yb.port.citext_utf8
