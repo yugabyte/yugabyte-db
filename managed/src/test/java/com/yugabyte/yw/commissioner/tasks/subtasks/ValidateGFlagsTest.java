@@ -359,6 +359,89 @@ public class ValidateGFlagsTest extends CommissionerBaseTest {
     assertThat(exception.getMessage(), not(containsString("placeholder_flag")));
   }
 
+  // With yb.security.ssh2_enabled the binary's stderr follows the ssh2 exception's type.
+  @Test
+  public void testSsh2FatalFirstLineIsFlagRejection() throws Exception {
+    setUpSingleNodeUniverse();
+    when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList(), eq(false)))
+        .thenReturn(
+            ShellResponse.create(1, sshFailure(1, "Runtime error: " + PREVIEW_FLAG_ABORT_STDERR)));
+
+    PlatformServiceException exception =
+        assertThrows(PlatformServiceException.class, () -> createCliTask().run());
+
+    assertThat(exception.getMessage(), containsString("GFlags validation failed"));
+    assertThat(exception.getMessage(), containsString("protects a feature"));
+  }
+
+  // run_node_action.py exits before running the binary. Its log level ("ERROR:") must not count as
+  // a rejection, and its reason comes last, past the summary's length cap.
+  @Test
+  public void testSshConnectionFailureIsRunFailureWithReason() throws Exception {
+    setUpSingleNodeUniverse();
+    String output =
+        "2026-12-16 09:00:00,000 INFO: Using SSH connection to 10.0.0.1:22 "
+            + "x".repeat(1200)
+            + "\n"
+            + "2026-12-16 09:00:10,000 ERROR: [app] Failed to establish SSH connection to"
+            + " 10.0.0.1:22 - timed out\n"
+            + "Failed to establish SSH connection to 10.0.0.1:22 - timed out\n";
+    when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList(), eq(false)))
+        .thenReturn(ShellResponse.create(1, output));
+
+    PlatformServiceException exception =
+        assertThrows(PlatformServiceException.class, () -> createCliTask().run());
+
+    assertThat(
+        exception.getMessage(),
+        containsString("Failed to validate gflags in one or more AZs in cluster"));
+    assertThat(exception.getMessage(), not(containsString("Invalid gflags")));
+    assertThat(
+        exception.getMessage(),
+        containsString("Failed to establish SSH connection to 10.0.0.1:22 - timed out"));
+  }
+
+  // A kubectl failure must not be taken for a rejection because a flag value holds "ERROR", and
+  // kubectl's reason, before the traceback, must reach the error.
+  @Test
+  public void testKubectlFailureKeepsKubectlReason() throws Exception {
+    setUpSingleNodeUniverse();
+    when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList(), eq(false)))
+        .thenReturn(
+            ShellResponse.create(
+                1,
+                kubectlFailure(
+                    1,
+                    "error: unable to upgrade connection: container not found"
+                        + " (\"yb-tserver\")\n")));
+
+    PlatformServiceException exception =
+        assertThrows(PlatformServiceException.class, () -> createCliTask().run());
+
+    assertThat(exception.getMessage(), not(containsString("Invalid gflags")));
+    assertThat(exception.getMessage(), containsString("(exit code 1)"));
+    assertThat(exception.getMessage(), containsString("container not found"));
+    assertThat(exception.getMessage(), not(containsString("placeholder_flag")));
+  }
+
+  @Test
+  public void testKubectlValidatorRejection() throws Exception {
+    setUpSingleNodeUniverse();
+    when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList(), eq(false)))
+        .thenReturn(
+            ShellResponse.create(
+                1,
+                kubectlFailure(
+                    1, VALIDATOR_REJECTION_OUTPUT + "command terminated with exit code 1\n")));
+
+    PlatformServiceException exception =
+        assertThrows(PlatformServiceException.class, () -> createCliTask().run());
+
+    assertThat(exception.getMessage(), containsString("GFlags validation failed"));
+    assertThat(exception.getMessage(), containsString("Must be at least 16"));
+    assertThat(exception.getMessage(), not(containsString("placeholder_flag")));
+  }
+
   // The master step rejects a flag and the tserver step in the same AZ throws.
   @Test
   public void testMasterRejectionKeptWhenTserverStepFails() throws Exception {
@@ -412,6 +495,10 @@ public class ValidateGFlagsTest extends CommissionerBaseTest {
     assertTrue(ValidateGFlags.isFlagRejection("ERROR: unknown command line flag 'foo'"));
     assertFalse(
         ValidateGFlags.isFlagRejection("ssh: connect to host 192.0.2.1: Connection refused"));
+    // A Python log level is not gflags' "ERROR:" line.
+    assertFalse(
+        ValidateGFlags.isFlagRejection(
+            "2026-12-16 09:00:10,000 ERROR: [app] Failed to establish SSH connection"));
     assertFalse(ValidateGFlags.isFlagRejection("Foo 12:00:00.1 bar.cc:1] not fatal"));
     // glog INFO and WARNING lines are not rejections.
     assertFalse(
@@ -445,6 +532,11 @@ public class ValidateGFlagsTest extends CommissionerBaseTest {
     assertEquals("(no output)", ValidateGFlags.summarizeBinaryOutput(""));
     String longOutput = "ERROR: " + "x".repeat(5000);
     assertEquals(1000, ValidateGFlags.summarizeBinaryOutput(longOutput).length());
+    // Without ERROR/FATAL lines, the end of the output is kept.
+    String longPlain = "start " + "x".repeat(5000) + " reason at the end";
+    String plainSummary = ValidateGFlags.summarizeBinaryOutput(longPlain);
+    assertEquals(1000, plainSummary.length());
+    assertTrue(plainSummary.endsWith("reason at the end"));
   }
 
   @Test
@@ -501,6 +593,24 @@ public class ValidateGFlagsTest extends CommissionerBaseTest {
         + exitCode
         + ": "
         + binaryStderr;
+  }
+
+  // What ShellProcessHandler returns when run_node_action.py's kubectl exec fails: kubectl's and
+  // the binary's stderr, then the CalledProcessError traceback holding the whole command.
+  private static String kubectlFailure(int exitCode, String stderr) {
+    return "2026-12-16 09:00:00,000 INFO: Running command in pod yb-tserver-0\n"
+        + stderr
+        + "Traceback (most recent call last):\n"
+        + "  File \"/opt/yugabyte/devops/bin/node_client_utils.py\", line 54, in"
+        + " check_exec_command\n"
+        + "    return subprocess.check_output(cmd, env=self.env_config).decode()\n"
+        + "subprocess.CalledProcessError: Command '['kubectl', 'exec', '-n', 'yb', '-c',"
+        + " 'yb-tserver', 'yb-tserver-0', '--', '/home/yugabyte/bin/yb-tserver', '--version',"
+        + " '--ysql_pg_conf_csv=log_min_messages=ERROR', '--placeholder_flag="
+        + "v".repeat(1200)
+        + "']' returned non-zero exit status "
+        + exitCode
+        + ".\n";
   }
 
   // Output of `yb-tserver --version` with a preview flag missing from allowed_preview_flags_csv.

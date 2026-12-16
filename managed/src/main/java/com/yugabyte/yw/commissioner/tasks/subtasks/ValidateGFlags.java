@@ -50,17 +50,30 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
   // prefix OtelCollectorConfigGenerator's glog parser matches). The DB's flag validators give their
   // reason on an ERROR line (e.g. "E0101 00:00:00.000000 12345 common_flags.cc:249] Invalid value
   // '11' for flag 'x': Must be at least 16") before gflags' own "ERROR: failed validation ..."
-  // line,
-  // which names only the flag. The DB's own flag checks (preview flags, delayed validators) abort
-  // with a FATAL ("F...") line.
+  // line, which names only the flag. The DB's own flag checks (preview flags, delayed validators)
+  // abort with a FATAL ("F...") line.
   private static final Pattern GLOG_ERROR_OR_FATAL_LINE =
       Pattern.compile("^[EF]\\d{4} \\d{2}:\\d{2}:\\d{2}\\.\\d{6}");
 
   // Without node agent, run_node_action.py runs the binary over SSH and fails with a Python
   // traceback ending in ybops' "Remote command '<command>' failed with error code <N>: <stderr>"
   // (remote_shell.py), so the binary's first stderr line follows the whole command on one line.
+  // N is the binary's exit code on the paramiko transport. With yb.security.ssh2_enabled, ssh.py
+  // raises first, so N is 1 and the stderr starts with that exception's type.
   private static final Pattern REMOTE_COMMAND_FAILURE =
       Pattern.compile("Remote command '.*' failed with error code (-?\\d{1,9}): ", Pattern.DOTALL);
+
+  private static final Pattern SSH2_STDERR_PREFIX =
+      Pattern.compile("^(?:Custom exit code exception: )?Runtime error: ");
+
+  // On Kubernetes, run_node_action.py runs the binary through kubectl exec
+  // (node_client_utils.py), whose stderr (the binary's included) comes first, followed by a
+  // CalledProcessError traceback ending in "Command '[<command>]' returned non-zero exit status
+  // <N>."
+  private static final Pattern KUBECTL_EXEC_FAILURE =
+      Pattern.compile(
+          "Traceback \\(most recent call last\\):.*returned non-zero exit status (-?\\d{1,9})\\.",
+          Pattern.DOTALL);
 
   private static final int MAX_BINARY_OUTPUT_IN_ERROR = 1000;
 
@@ -639,19 +652,26 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
       String fullOutput =
           RedactingService.redactSensitiveInfoInString(
               message, taskParams().ybSoftwareVersion, gFlagsValidation);
-      // Over SSH, classify and report only the binary's stderr: the command before it can run past
-      // the summary's length cap, and response.code is run_node_action.py's exit code.
-      String output = fullOutput;
+      // Over SSH or kubectl, classify and report only the binary's stderr: the command around it
+      // can run past the summary's length cap, and response.code is run_node_action.py's exit
+      // code.
+      String binaryOutput = null;
       int exitCode = response.code;
       Matcher remoteFailure = REMOTE_COMMAND_FAILURE.matcher(message);
+      Matcher kubectlFailure = KUBECTL_EXEC_FAILURE.matcher(message);
       if (remoteFailure.find()) {
         exitCode = Integer.parseInt(remoteFailure.group(1));
-        output =
-            RedactingService.redactSensitiveInfoInString(
-                message.substring(remoteFailure.end()),
-                taskParams().ybSoftwareVersion,
-                gFlagsValidation);
+        binaryOutput =
+            SSH2_STDERR_PREFIX.matcher(message.substring(remoteFailure.end())).replaceFirst("");
+      } else if (kubectlFailure.find()) {
+        exitCode = Integer.parseInt(kubectlFailure.group(1));
+        binaryOutput = message.substring(0, kubectlFailure.start());
       }
+      String output =
+          binaryOutput == null
+              ? fullOutput
+              : RedactingService.redactSensitiveInfoInString(
+                  binaryOutput, taskParams().ybSoftwareVersion, gFlagsValidation);
       String summary = summarizeBinaryOutput(output);
       log.warn(
           "{} --version on node {} exited with code {}: {}\nFull output:\n{}",
@@ -675,9 +695,13 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
     return serverGFlagsValidationErrors;
   }
 
+  // gflags prints its errors at the start of a line ("ERROR: failed validation ..."). Anywhere
+  // else,
+  // "ERROR" is a Python log level ("... ERROR: Failed to establish SSH connection") or part of a
+  // flag value in a command line, not a rejection.
   private static boolean isDiagnosticLine(String line) {
     String trimmed = line.trim();
-    return trimmed.contains("ERROR") || GLOG_ERROR_OR_FATAL_LINE.matcher(trimmed).find();
+    return trimmed.startsWith("ERROR") || GLOG_ERROR_OR_FATAL_LINE.matcher(trimmed).find();
   }
 
   /** True if the yb-server binary ran and rejected the flags, as opposed to failing to run. */
@@ -688,7 +712,8 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
 
   /**
    * The binary's ERROR/FATAL lines, or the whole output if it has none, kept short enough for a
-   * task error.
+   * task error. The whole output is cut from the front: a script that failed before the binary ran,
+   * such as run_node_action.py when SSH fails, gives its reason last.
    */
   static String summarizeBinaryOutput(String output) {
     String summary =
@@ -697,10 +722,14 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
             .map(String::trim)
             .filter(ValidateGFlags::isDiagnosticLine)
             .collect(Collectors.joining(" "));
-    if (summary.isEmpty()) {
-      summary = StringUtils.defaultIfEmpty(StringUtils.normalizeSpace(output), "(no output)");
+    if (!summary.isEmpty()) {
+      return StringUtils.abbreviate(summary, MAX_BINARY_OUTPUT_IN_ERROR);
     }
-    return StringUtils.abbreviate(summary, MAX_BINARY_OUTPUT_IN_ERROR);
+    summary = StringUtils.defaultIfEmpty(StringUtils.normalizeSpace(output), "(no output)");
+    if (summary.length() <= MAX_BINARY_OUTPUT_IN_ERROR) {
+      return summary;
+    }
+    return "..." + summary.substring(summary.length() - MAX_BINARY_OUTPUT_IN_ERROR + 3);
   }
 
   /**
