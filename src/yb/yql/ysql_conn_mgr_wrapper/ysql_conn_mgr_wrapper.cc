@@ -247,8 +247,10 @@ DEFINE_RUNTIME_CONN_MGR_FLAG(int32, max_client_cert_size, 4096,
     "certificate travels base64 encoded, about 4/3 of this size, inside the startup packet, "
     "which shares Postgres' 10000 byte limit with the user, database and the client's own "
     "startup parameters. A larger certificate is not forwarded: Postgres then sees a client "
-    "that presented none, and the connection manager log states the certificate size. Only "
-    "applies to connections made after the change.");
+    "that presented none, and the connection manager log states the certificate size. Values "
+    "above about 7000 have no further effect: a certificate that large cannot fit in the "
+    "10000 byte limit once encoded, and the login is rejected with 'startup packet too "
+    "large'. Only applies to connections made after the change.");
 
 DEFINE_test_flag(uint32, ysql_conn_mgr_shutdown_delay_ms, 0,
     "Time (in ms) that Ysql Connection Manager waits during SIGINT/SIGTERM shutdown before the "
