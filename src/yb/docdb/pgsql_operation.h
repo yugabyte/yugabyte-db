@@ -118,6 +118,10 @@ class PgsqlWriteOperation :
 
   bool RefuseOnConflict(const DocOperationApplyData& data);
 
+  // See PgsqlWriteRequestPB::self_modified_check. Returns true and fails the operation if the row,
+  // which the caller found, was modified by the writing command or a later one.
+  Result<bool> RefuseSelfModified(const DocOperationApplyData& data);
+
   Status PopulateResultSet(const dockv::PgTableRow* table_row);
 
   // Reading path to operate on.

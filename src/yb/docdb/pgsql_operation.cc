@@ -44,6 +44,7 @@
 #include "yb/docdb/docdb_rocksdb_util.h"
 #include "yb/docdb/docdb_statistics.h"
 #include "yb/docdb/intent_aware_iterator.h"
+#include "yb/docdb/intent_format.h"
 #include "yb/docdb/pgsql_read_request_ybctid_provider.h"
 #include "yb/docdb/pgsql_read_result.h"
 #include "yb/docdb/ql_storage_interface.h"
@@ -575,6 +576,7 @@ class FilteringIterator {
       const dockv::ReaderProjection& projection,
       std::reference_wrapper<const DocReadContext> read_context) {
     RETURN_NOT_OK(InitCommon(request, read_context.get().schema(), projection));
+    InitLockCommandId(data, request);
     // For an index request the table iterator is positioned by tuple id, see FetchTuple.
     iterator_holder_ = VERIFY_RESULT(CreateIterator(
         data, request, projection, read_context, SkipSeek(request.has_index_request())));
@@ -587,6 +589,7 @@ class FilteringIterator {
       std::reference_wrapper<const DocReadContext> read_context,
       const YbctidBounds& bounds) {
     RETURN_NOT_OK(InitCommon(data.request, read_context.get().schema(), projection));
+    InitLockCommandId(data, data.request);
     if (!iterator_holder_) {
       iterator_holder_ = VERIFY_RESULT(CreateYbctidIterator(
           data, projection, read_context, bounds, SkipSeek::kTrue));
@@ -612,7 +615,7 @@ class FilteringIterator {
       if (!VERIFY_RESULT(iterator_holder_->PgFetchNext(table_row))) {
         return false;
       }
-      if (VERIFY_RESULT(MatchFilter(*table_row))) {
+      if (VERIFY_RESULT(MatchFilter(*table_row)) && !VERIFY_RESULT(ModifiedSinceLockCommand())) {
         return true;
       }
     }
@@ -665,11 +668,30 @@ class FilteringIterator {
   }
 
   Result<FetchResult> CheckFilter(const dockv::PgTableRow& row) {
-    return VERIFY_RESULT(MatchFilter(row)) ? FetchResult::Found : FetchResult::FilteredOut;
+    return VERIFY_RESULT(MatchFilter(row)) && !VERIFY_RESULT(ModifiedSinceLockCommand())
+        ? FetchResult::Found : FetchResult::FilteredOut;
+  }
+
+  void InitLockCommandId(const PgsqlReadOperationData& data, const PgsqlReadRequestMsg& request) {
+    lock_data_ = request.has_lock_command_id() ? &data : nullptr;
+    lock_command_id_ = request.lock_command_id();
+  }
+
+  // Whether an intent of the reading transaction recording the lock_command_id of the request or a
+  // later command id modified the current row, see PgsqlReadRequestPB::lock_command_id.
+  Result<bool> ModifiedSinceLockCommand() {
+    if (!lock_data_) {
+      return false;
+    }
+    const auto max_command_id = VERIFY_RESULT(lock_data_->ql_storage.MaxOwnIntentCommandId(
+        iterator_holder_->GetTupleId(), lock_data_->txn_op_context));
+    return max_command_id && *max_command_id >= lock_command_id_;
   }
 
   std::unique_ptr<YQLRowwiseIteratorIf>& iterator_holder_;
   std::optional<DocPgExprExecutor> filter_;
+  const PgsqlReadOperationData* lock_data_ = nullptr;
+  uint32_t lock_command_id_ = 0;
 };
 
 template <typename T>
@@ -1686,6 +1708,9 @@ Status PgsqlWriteOperation::ApplyInsert(const DocOperationApplyData& data, IsUps
         VLOG(4) << "Duplicate row: " << table_row.ToString();
         switch (request_.on_conflict_action()) {
           case PgsqlWriteRequestPB::PGSQL_ON_CONFLICT_NONE:
+            if (VERIFY_RESULT(RefuseSelfModified(data))) {
+              return Status::OK();
+            }
             // Primary key or unique index value found.
             response_->set_status(PgsqlResponsePB::PGSQL_STATUS_DUPLICATE_KEY_ERROR);
             response_->ref_error_message("Duplicate key found in primary key or unique index");
@@ -1886,6 +1911,9 @@ Status PgsqlWriteOperation::ApplyUpdate(const DocOperationApplyData& data) {
     response_->set_skipped(true);
     return Status::OK();
   }
+  if (VERIFY_RESULT(RefuseSelfModified(data))) {
+    return Status::OK();
+  }
   if (RefuseOnConflict(data)) {
     return Status::OK();
   }
@@ -2056,6 +2084,8 @@ Status PgsqlWriteOperation::ApplyDelete(
       return Status::OK();
     }
     num_deleted = 0;
+  } else if (VERIFY_RESULT(RefuseSelfModified(data))) {
+    return Status::OK();
   }
 
   if (RefuseOnConflict(data)) {
@@ -2366,6 +2396,48 @@ bool PgsqlWriteOperation::RefuseOnConflict(const DocOperationApplyData& data) {
   response_->set_status(PgsqlResponsePB::PGSQL_STATUS_CDR_REFUSED);
   response_->ref_error_message(
       "Replication apply conflicts with the row already at this key");
+  return true;
+}
+
+Result<bool> PgsqlWriteOperation::RefuseSelfModified(const DocOperationApplyData& data) {
+  const auto check = request_.self_modified_check();
+  if (check == PgsqlWriteRequestPB::SELF_MODIFIED_CHECK_NONE || !request_.has_command_id() ||
+      doc_read_context_->is_index) {
+    return false;
+  }
+  // pggate never sends two writes to one row in one batch while either checks, so the intents of
+  // every earlier write to the row are in IntentsDB by now.
+  const auto max_command_id = VERIFY_RESULT(MaxOwnIntentCommandId(
+      data.doc_write_batch->doc_db().intents, encoded_doc_key_.as_slice(), txn_op_context_));
+  const auto command_id = request_.command_id();
+  if (!max_command_id || *max_command_id < command_id) {
+    return false;
+  }
+
+  VLOG_WITH_FUNC(4) << "Row " << doc_key_ << " modified by command " << *max_command_id
+                    << ", writing command " << command_id;
+  response_->set_status(PgsqlResponsePB::PGSQL_STATUS_SELF_MODIFIED);
+  // The messages and SQLSTATEs are those of PG's executor, see ExecUpdate, ExecDelete and
+  // ExecOnConflictUpdate.
+  if (check == PgsqlWriteRequestPB::SELF_MODIFIED_CHECK_ON_CONFLICT_UPDATE) {
+    response_->set_pg_error_code(std::to_underlying(YBPgErrorCode::YB_PG_CARDINALITY_VIOLATION));
+    response_->ref_error_message("ON CONFLICT DO UPDATE command cannot affect row a second time");
+  } else if (*max_command_id > command_id) {
+    response_->set_pg_error_code(
+        std::to_underlying(YBPgErrorCode::YB_PG_TRIGGERED_DATA_CHANGE_VIOLATION));
+    response_->ref_error_message(
+        request_.stmt_type() == PgsqlWriteRequestPB::PGSQL_DELETE
+            ? "tuple to be deleted was already modified by an operation triggered by the current "
+              "command"
+            : "tuple to be updated was already modified by an operation triggered by the current "
+              "command");
+  } else {
+    response_->set_pg_error_code(std::to_underlying(YBPgErrorCode::YB_PG_CARDINALITY_VIOLATION));
+    response_->ref_error_message(
+        request_.stmt_type() == PgsqlWriteRequestPB::PGSQL_DELETE
+            ? "DELETE command cannot affect row a second time"
+            : "UPDATE command cannot affect row a second time");
+  }
   return true;
 }
 

@@ -14,6 +14,7 @@
 #pragma once
 
 #include <limits>
+#include <optional>
 #include <string>
 #include <type_traits>
 
@@ -128,6 +129,12 @@ class YQLStorageIf {
       std::reference_wrapper<const DocReadContext> doc_read_context,
       DocDbBlocksSamplingMethod blocks_sampling_method,
       size_t num_blocks_for_sample, BlocksSamplingState* state) const = 0;
+
+  // See docdb::MaxOwnIntentCommandId. Storage without intents has none.
+  virtual Result<std::optional<uint32_t>> MaxOwnIntentCommandId(
+      Slice encoded_doc_key, const TransactionOperationContext& txn_op_context) const {
+    return std::nullopt;
+  }
 
   virtual std::string ToString() const = 0;
 };

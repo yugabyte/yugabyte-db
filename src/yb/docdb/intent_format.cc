@@ -99,6 +99,7 @@ Result<DecodeStrongWriteIntentResult> DecodeStrongWriteIntent(
           *intent_command_id >= *read_command_id) {
         // Written by the reading command or a later one, like a PG tuple with cmin >= curcid.
         result.value_time.Assign(EncodedDocHybridTime::kMin);
+        result.hidden_by_command_id = true;
       } else if (!aborted) {
         result.value_time = decoded_intent_key.doc_ht;
         result.visible_by_command_id = read_command_id && intent_command_id;
@@ -131,6 +132,37 @@ Result<DecodeStrongWriteIntentResult> DecodeStrongWriteIntent(
     }
   } else {
     result.value_time.Assign(EncodedDocHybridTime::kMin);
+  }
+  return result;
+}
+
+Result<std::optional<uint32_t>> MaxOwnIntentCommandId(
+    rocksdb::DB* intents_db, Slice encoded_doc_key,
+    const TransactionOperationContext& txn_op_context) {
+  if (!intents_db || txn_op_context.transaction_id.IsNil()) {
+    return std::nullopt;
+  }
+  // Every intent on the row or on one of its columns starts with the encoded doc key, which a key
+  // of another row never does: an encoded doc key ends with a group end.
+  KeyBytes upper_bound_key(encoded_doc_key);
+  upper_bound_key.AppendKeyEntryType(dockv::KeyEntryType::kMaxByte);
+  const auto upper_bound = upper_bound_key.AsSlice();
+  auto iter = CreateRocksDBIterator(
+      intents_db, &KeyBounds::kNoBounds, BloomFilterOptions::Inactive(), rocksdb::kDefaultQueryId,
+      /* file_filter= */ nullptr, &upper_bound, rocksdb::CacheRestartBlockKeys::kFalse);
+  std::optional<uint32_t> result;
+  for (iter.Seek(encoded_doc_key); VERIFY_RESULT(iter.CheckedValid()); iter.Next()) {
+    if (!iter.key().starts_with(encoded_doc_key)) {
+      break;
+    }
+    // Weak intents and row locks carry no command id, and may carry no write id either.
+    auto decoded = VERIFY_RESULT(dockv::DecodeIntentValue(
+        iter.value(), /* verify_transaction_id_slice= */ nullptr, /* require_write_id= */ false));
+    if (!decoded.command_id || decoded.transaction_id != txn_op_context.transaction_id ||
+        txn_op_context.subtransaction.aborted.Test(decoded.subtransaction_id)) {
+      continue;
+    }
+    result = std::max(result.value_or(0), *decoded.command_id);
   }
   return result;
 }

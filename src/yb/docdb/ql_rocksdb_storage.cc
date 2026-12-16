@@ -26,6 +26,7 @@
 #include "yb/docdb/doc_rowwise_iterator.h"
 #include "yb/docdb/doc_ql_scanspec.h"
 #include "yb/docdb/docdb_statistics.h"
+#include "yb/docdb/intent_format.h"
 
 #include "yb/rocksdb/util/statistics.h"
 
@@ -263,6 +264,11 @@ Status QLRocksDBStorage::GetIterator(
 
   *iter = std::move(doc_iter);
   return Status::OK();
+}
+
+Result<std::optional<uint32_t>> QLRocksDBStorage::MaxOwnIntentCommandId(
+    Slice encoded_doc_key, const TransactionOperationContext& txn_op_context) const {
+  return docdb::MaxOwnIntentCommandId(doc_db_.intents, encoded_doc_key, txn_op_context);
 }
 
 std::string QLRocksDBStorage::ToString() const {

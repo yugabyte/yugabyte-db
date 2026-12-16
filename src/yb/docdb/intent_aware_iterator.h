@@ -31,6 +31,8 @@
 
 namespace yb::docdb {
 
+struct DecodeStrongWriteIntentResult;
+
 YB_DEFINE_ENUM(ResolvedIntentState, (kNoIntent)(kInvalidPrefix)(kValid));
 YB_DEFINE_ENUM(Direction, (kForward)(kBackward));
 YB_DEFINE_ENUM(SeekFilter, (kAll)(kIntentsOnly));
@@ -282,6 +284,8 @@ class IntentAwareIterator final {
   // calling UpdateResolvedIntentSubDocKeyEncoded.
   void ProcessIntent();
 
+  Status CheckOwnIntentOrder(const DecodeStrongWriteIntentResult& decoded);
+
   void UpdateResolvedIntentSubDocKeyEncoded();
 
   // Seeks to the appropriate intent-prefix and returns the associated
@@ -418,6 +422,11 @@ class IntentAwareIterator final {
   EncodedDocHybridTime intent_dht_from_same_txn_{EncodedDocHybridTime::kMin};
   KeyBuffer resolved_intent_sub_doc_key_encoded_;
   dockv::KeyBytes resolved_intent_value_;
+
+  // The SubDocKey (no HT) and the time of the latest intent that the read's command id hid, of the
+  // SubDocKey last seen with such an intent, see CheckOwnIntentOrder.
+  dockv::KeyBytes hidden_own_intent_prefix_;
+  EncodedDocHybridTime hidden_own_intent_time_{EncodedDocHybridTime::kMin};
 
   const bool use_fast_backward_scan_ = false;
 

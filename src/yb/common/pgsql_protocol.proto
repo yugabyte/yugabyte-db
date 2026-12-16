@@ -378,6 +378,20 @@ message PgsqlWriteRequestPB {
   // PG command id of the statement that issued this write; see read_command_id in
   // PgsqlReadRequestPB.
   optional uint32 command_id = 36;
+
+  // Whether an UPDATE or DELETE of a base table row first checks the command ids that the
+  // transaction's own intents on the row record, as heap_update and heap_delete check the cmax of
+  // the tuple. If an intent records command_id or a later one, the write is not applied and fails
+  // with PGSQL_STATUS_SELF_MODIFIED and the SQLSTATE that PG raises for it.
+  enum SelfModifiedCheck {
+    SELF_MODIFIED_CHECK_NONE = 0;
+    // A later command modified the row: 27000. The same command: 21000, which PG never raises for
+    // an UPDATE or DELETE, as it skips the row; the YSQL caller skips such rows before writing.
+    SELF_MODIFIED_CHECK_MODIFY = 1;
+    // The DO UPDATE action of INSERT ... ON CONFLICT: 21000 for the same or a later command.
+    SELF_MODIFIED_CHECK_ON_CONFLICT_UPDATE = 2;
+  }
+  optional SelfModifiedCheck self_modified_check = 37 [default = SELF_MODIFIED_CHECK_NONE];
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -703,6 +717,11 @@ message PgsqlReadRequestPB {
   // whose cmin is below the snapshot's curcid. Intents without a command id fall back to the
   // in_txn_limit of the read time.
   optional uint32 read_command_id = 51;
+
+  // PG command id of a row lock. A row that an intent of the reading transaction recording this
+  // command id or a later one modified is left out of the result, as heap_lock_tuple reports
+  // TM_SelfModified for it and LockRows skips it.
+  optional uint32 lock_command_id = 52;
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -755,6 +774,8 @@ message PgsqlResponsePB {
     PGSQL_STATUS_RESTART_REQUIRED_ERROR = 4;
     PGSQL_STATUS_DUPLICATE_KEY_ERROR = 5;
     PGSQL_STATUS_CDR_REFUSED = 6;
+    // See PgsqlWriteRequestPB::self_modified_check.
+    PGSQL_STATUS_SELF_MODIFIED = 7;
   }
 
   enum PgsqlOnConflictOutcome {

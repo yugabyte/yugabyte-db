@@ -18,6 +18,7 @@
 
 #include "yb/common/doc_hybrid_time.h"
 #include "yb/common/hybrid_time.h"
+#include "yb/common/pgsql_error.h"
 #include "yb/common/transaction.h"
 
 #include "yb/docdb/doc_ql_filefilter.h"
@@ -67,6 +68,15 @@ using dockv::KeyEntryTypeAsChar;
 using dockv::SubDocKey;
 
 namespace {
+
+Status OwnIntentOrderError(Slice intent_prefix) {
+  VLOG(1) << "Own intents out of command id order at " << DebugDumpKeyToStr(intent_prefix);
+  return STATUS(
+      NotSupported,
+      "cannot read a row that a later command of the transaction deleted and an earlier one "
+      "wrote again")
+      .CloneAndAddErrorCode(PgsqlError(YBPgErrorCode::YB_PG_FEATURE_NOT_SUPPORTED));
+}
 
 const char kKeyEntryTypeMaxByte = dockv::KeyEntryTypeAsChar::kMaxByte;
 const char kKeyEntryTypeMinByte = dockv::KeyEntryTypeAsChar::kLowest;
@@ -894,6 +904,9 @@ void IntentAwareIterator::ProcessIntent() {
     return;
   }
   const auto& decoded = *decode_result;
+  if (!HandleStatus(CheckOwnIntentOrder(decoded))) {
+    return;
+  }
   VLOG(4) << "Intent decode: " << DebugIntentKeyToString(intent_iter_->key())
       << " => " << intent_iter_->value().ToDebugHexString() << ", result: " << decoded
       << "; resolved_intent_txn_dht_ = " << resolved_intent_txn_dht_.ToString()
@@ -945,6 +958,39 @@ void IntentAwareIterator::ProcessIntent() {
   resolved_intent_value_.Reset(decoded.intent_value);
   VLOG_WITH_FUNC(4) << "intent_dht_from_same_txn_ = " << intent_dht_from_same_txn_.ToString()
                     << ", resolved_intent_txn_dht_ = " << resolved_intent_txn_dht_.ToString();
+}
+
+// A read with a command id hides the transaction's intents of the reading command and of later
+// ones, and shows those of earlier commands. In PG, a snapshot that sees a version inserted by an
+// earlier command also sees the version that a later command deleted, which happens when a later
+// command, such as one run by a trigger, deletes a row and its command then inserts the key again.
+// DocDB returns one row per key, so it would return only one of the two versions. The intents on
+// a key are then out of command id order: a visible one is newer than a hidden one, which PG allows
+// for no other sequence of writes, as it raises an error for the others. Fail such a read rather
+// than return a wrong result.
+Status IntentAwareIterator::CheckOwnIntentOrder(const DecodeStrongWriteIntentResult& decoded) {
+  if (decoded.hidden_by_command_id) {
+    // Intents on one key come newest first, so a visible newer one is already resolved.
+    if (resolved_intent_state_ == ResolvedIntentState::kValid &&
+        intent_dht_from_same_txn_ > decoded.intent_time &&
+        decoded.intent_prefix.starts_with(resolved_intent_key_prefix_.AsSlice())) {
+      return OwnIntentOrderError(decoded.intent_prefix);
+    }
+    // A key's subkeys come after it, so a visible intent on a column of a row whose deletion is
+    // hidden is checked against this one.
+    if (!decoded.intent_prefix.starts_with(hidden_own_intent_prefix_.AsSlice()) ||
+        hidden_own_intent_prefix_.empty()) {
+      hidden_own_intent_prefix_.Reset(decoded.intent_prefix);
+      hidden_own_intent_time_ = decoded.intent_time;
+    } else if (decoded.intent_time > hidden_own_intent_time_) {
+      hidden_own_intent_time_ = decoded.intent_time;
+    }
+  } else if (decoded.visible_by_command_id && !hidden_own_intent_prefix_.empty() &&
+             decoded.intent_time > hidden_own_intent_time_ &&
+             decoded.intent_prefix.starts_with(hidden_own_intent_prefix_.AsSlice())) {
+    return OwnIntentOrderError(decoded.intent_prefix);
+  }
+  return Status::OK();
 }
 
 void IntentAwareIterator::UpdateResolvedIntentSubDocKeyEncoded() {

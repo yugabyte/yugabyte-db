@@ -58,6 +58,10 @@ struct DecodeStrongWriteIntentResult {
   // decide to be visible; the in_txn_limit of the read time does not apply to it.
   bool visible_by_command_id = false;
 
+  // Set for an intent of the same transaction that the command ids of the intent and the read
+  // hide: one that the reading command or a later one wrote.
+  bool hidden_by_command_id = false;
+
   std::string ToString() const;
 
   // Returns the upper limit for the "value time" of an intent in order for the intent to be visible
@@ -99,6 +103,15 @@ Result<DecodeStrongWriteIntentResult> DecodeStrongWriteIntent(
     const TransactionOperationContext& txn_op_context,
     rocksdb::Iterator* intent_iter,
     TransactionStatusCache* transaction_status_cache);
+
+// The highest YSQL command id that the intents of the transaction of txn_op_context record on the
+// doc key encoded_doc_key or on its subkeys, leaving out the intents of its aborted
+// subtransactions. nullopt if none of them records one, or if txn_op_context has no transaction.
+// The tablet decides by it, as heap_update and heap_delete decide by a tuple's cmax, whether a
+// command of the transaction modified the row already.
+Result<std::optional<uint32_t>> MaxOwnIntentCommandId(
+    rocksdb::DB* intents_db, Slice encoded_doc_key,
+    const TransactionOperationContext& txn_op_context);
 
 // Called before the intents of each pair are enumerated.
 using EnumerateIntentsPairCallback = std::function<void(const LWKeyValuePairPB&)>;

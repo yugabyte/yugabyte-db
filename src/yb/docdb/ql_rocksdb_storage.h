@@ -93,6 +93,9 @@ class QLRocksDBStorage : public YQLStorageIf {
       DocDbBlocksSamplingMethod blocks_sampling_method,
       size_t num_blocks_for_sample, BlocksSamplingState* state) const override;
 
+  Result<std::optional<uint32_t>> MaxOwnIntentCommandId(
+      Slice encoded_doc_key, const TransactionOperationContext& txn_op_context) const override;
+
   std::string ToString() const override;
 
  private:
