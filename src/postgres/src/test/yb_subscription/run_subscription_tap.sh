@@ -26,7 +26,7 @@ export PG_PUBLISHER_CONNSTR="$PG_CONN"
 export PG_PUBLISHER_PSQL_PATH="$PG_PSQL"
 export YB_SUBSCRIBER_CONNSTR="$YB_CONN"
 export YB_YSQLSH_PATH="${YB_YSQLSH_PATH:-$YB_SRC/build/latest/postgres/bin/ysqlsh}"
-export TESTDIR="${TESTDIR:-/tmp/subscription_tap_check}"
+export TESTDIR="${TESTDIR:-${TEST_TMPDIR:-/tmp}/yb_subscription_tap/check}"
 mkdir -p "$TESTDIR"
 
 # The PostgreSQL test modules take their data and log directories from these.
@@ -145,5 +145,5 @@ fi
 
 echo "Running ${#tests[@]} subscription TAP test(s)..."
 cd "$YB_TEST_DIR"
-/usr/bin/prove --exec "$PERL_EXEC" -v "${tests[@]}"
+prove --exec "$PERL_EXEC" -v "${tests[@]}"
 echo "Done."
