@@ -31,6 +31,7 @@
 #include "yb/util/test_thread_holder.h"
 
 DECLARE_string(certs_for_cdc_dir);
+DECLARE_bool(TEST_cdc_inject_replication_index_update_failure);
 DECLARE_bool(TEST_force_automatic_ddl_replication_mode);
 DECLARE_bool(TEST_vector_index_exact);
 DECLARE_bool(TEST_xcluster_drop_bootstrap_producer_response);
@@ -343,6 +344,19 @@ TEST_F(XClusterDBScopedTest, CreateTable) {
 
   // Make sure the other table remains unchanged.
   ASSERT_OK(VerifyWrittenRecords(new_producer_table, new_consumer_table));
+}
+
+// Tests that a table can still be created in a database whose checkpoint failed.
+TEST_F(XClusterDBScopedTest, CreateTableAfterFailedCheckpoint) {
+  MiniClusterOptions opts;
+  opts.num_tablet_servers = 1;
+  ASSERT_OK(InitProducerClusterOnly(opts));
+  ASSERT_OK(CreateYsqlTable(/*idx=*/0, /*num_tablets=*/3, &producer_cluster_));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdc_inject_replication_index_update_failure) = true;
+  ASSERT_NOK_STR_CONTAINS(
+      CheckpointReplicationGroup(), "Simulated error when setting the replication index");
+
+  ASSERT_OK(CreateYsqlTable(/*idx=*/1, /*num_tablets=*/3, &producer_cluster_));
 }
 
 TEST_F(XClusterDBScopedTest, DropTableOnProducerThenConsumer) {
