@@ -884,6 +884,113 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
     }
   }
 
+  /**
+   * Creating a shared relation inserts its array type and constraints, with OIDs that template1
+   * assigns, into every database. A database whose system OIDs are ahead of template1's, because a
+   * migration that acts only in some databases assigned OIDs there, must not end up with two
+   * objects with the same OID.
+   */
+  @Test
+  public void sharedRelOidIsFreeInEveryDb() throws Exception {
+    recreateWithYsqlVersion(YsqlSnapshotVersion.PG15_12);
+    createDbConnections();
+    // The old snapshot has no yb_system, so the bootstrap's CREATE DATABASE runs here. Let it
+    // finish before this test's CREATE DATABASE and the migrations.
+    waitForListenNotifyBootstrap();
+    String dbName = SHARED_ENTITY_PREFIX + "ahead_db";
+    try (Connection conn = template1Cb.connect(); Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE DATABASE " + dbName);
+    }
+    // Move the database's system OIDs ahead of template1's, as ALTER EXTENSION pg_hint_plan UPDATE
+    // in V82 does in the databases that have pg_hint_plan.
+    try (Connection conn = getConnectionBuilder().withDatabase(dbName).connect();
+         Statement stmt = conn.createStatement()) {
+      setSystemRelsModificationGuc(stmt, true);
+      stmt.execute("CREATE VIEW pg_catalog.test_oid_ahead_view"
+          + " WITH (use_initdb_acl = true) AS SELECT 1 AS x");
+      // Make V111, which comes after V109, assign an OID in the database: its ALTER EXTENSION
+      // pg_partman UPDATE recreates a procedure that the database lacks. pg_partman needs a
+      // function that V111 adds, so add it first.
+      stmt.execute("CREATE FUNCTION pg_catalog.yb_pg_partman_check_native_txn_ddl_and_locks()"
+          + " RETURNS boolean LANGUAGE internal"
+          + " AS 'yb_pg_partman_check_native_txn_ddl_and_locks'");
+      stmt.execute("CREATE EXTENSION pg_partman");
+      String proc = "run_analyze(boolean, boolean, text)";
+      stmt.execute("ALTER EXTENSION pg_partman DROP PROCEDURE " + proc);
+      stmt.execute("DROP PROCEDURE " + proc);
+      setAllowNonDdlTxnsGuc(stmt, true);
+      stmt.execute("UPDATE pg_extension SET extversion = '4.7.4' WHERE extname = 'pg_partman'");
+    }
+
+    // The migrations include V109, which creates a shared relation with an array type and a
+    // primary key constraint, and V111.
+    runMigrations(false /* useSingleConnection */);
+
+    for (String db : Arrays.asList("template1", dbName)) {
+      try (Connection conn = getConnectionBuilder().withDatabase(db).connect();
+           Statement stmt = conn.createStatement()) {
+        // List each duplicate OID with the objects that share it, as catalog:name. Every view's
+        // rule is named _RETURN, so name a rule's relation too.
+        List<Row> duplicates = getRowList(stmt, "WITH o AS ("
+            + " SELECT 'pg_class' cat, oid, relname::text nm FROM pg_class UNION ALL"
+            + " SELECT 'pg_type', oid, typname::text FROM pg_type UNION ALL"
+            + " SELECT 'pg_proc', oid, proname::text FROM pg_proc UNION ALL"
+            + " SELECT 'pg_constraint', oid, conname::text FROM pg_constraint UNION ALL"
+            + " SELECT 'pg_rewrite', oid, rulename || ' on ' || ev_class::regclass"
+            + " FROM pg_rewrite)"
+            + " SELECT oid, string_agg(cat || ':' || nm, ', ' ORDER BY cat) FROM o"
+            + " GROUP BY oid HAVING count(*) > 1 ORDER BY oid");
+        assertRows("Duplicate OIDs in " + db, Collections.emptyList(), duplicates);
+      }
+    }
+  }
+
+  /**
+   * V116 updates citext from upstream 1.8, which has no lsm operator class, to 1.8-yb-1.0. Without
+   * that class, the type cache resolves citext to lsm text_ops, so sorting and DISTINCT compare
+   * case-sensitively.
+   */
+  @Test
+  public void citextMigrationAddsLsmOpclass() throws Exception {
+    recreateWithYsqlVersion(YsqlSnapshotVersion.PG15_12);
+    createDbConnections();
+    waitForListenNotifyBootstrap();
+    String dbName = SHARED_ENTITY_PREFIX + "citext_db";
+    try (Connection conn = template1Cb.connect(); Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE DATABASE " + dbName);
+    }
+    String distinctSql = "SELECT count(DISTINCT x)::int FROM unnest('{b,A,a,B}'::citext[]) x";
+    String lsmOpclassSql = "SELECT c.opcname FROM pg_opclass c JOIN pg_am a ON a.oid = c.opcmethod"
+        + " WHERE a.amname = 'lsm' AND c.opcintype = 'citext'::regtype AND c.opcdefault";
+
+    // Upstream 1.8 cannot be installed, so turn 1.8-yb-1.0 into it.
+    try (Connection conn = getConnectionBuilder().withDatabase(dbName).connect();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE EXTENSION citext");
+      stmt.execute("ALTER EXTENSION citext DROP OPERATOR CLASS citext_ops USING lsm");
+      stmt.execute("ALTER EXTENSION citext DROP OPERATOR FAMILY citext_ops USING lsm");
+      stmt.execute("DROP OPERATOR FAMILY citext_ops USING lsm");
+      setSystemRelsModificationGuc(stmt, true);
+      setAllowNonDdlTxnsGuc(stmt, true);
+      stmt.execute("UPDATE pg_extension SET extversion = '1.8' WHERE extname = 'citext'");
+    }
+    try (Connection conn = getConnectionBuilder().withDatabase(dbName).connect();
+         Statement stmt = conn.createStatement()) {
+      assertNoRows(stmt, lsmOpclassSql);
+      assertQuery(stmt, distinctSql, new Row(4));
+    }
+
+    runMigrations(false /* useSingleConnection */);
+
+    try (Connection conn = getConnectionBuilder().withDatabase(dbName).connect();
+         Statement stmt = conn.createStatement()) {
+      assertQuery(stmt, "SELECT extversion FROM pg_extension WHERE extname = 'citext'",
+          new Row("1.8-yb-1.0"));
+      assertQuery(stmt, lsmOpclassSql, new Row("citext_ops"));
+      assertQuery(stmt, distinctSql, new Row(2));
+    }
+  }
+
   @Test
   public void insertOnConflictWithOidsWorks() throws Exception {
     try (Connection conn = customDbCb.connect();
