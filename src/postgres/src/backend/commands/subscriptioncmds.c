@@ -679,6 +679,20 @@ CreateSubscription(ParseState *pstate, CreateSubscriptionStmt *stmt,
 				 errmsg("CREATE SUBSCRIPTION is unavailable"),
 				 errdetail("yb_enable_pg_subscription is false")));
 
+	/*
+	 * YB: the workers rely on transactional DDL, and on cluster-wide object
+	 * locking and invalidation messages to see subscription DDL run on other
+	 * nodes.
+	 */
+	if (IsYugaByteEnabled() &&
+		(!YBIsDdlTransactionBlockEnabled() ||
+		 !YBCUsingObjectLocksGloballyForCurrentTxn() ||
+		 !YbIsInvalidationMessageEnabled()))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("CREATE SUBSCRIPTION is unavailable"),
+				 errdetail("Subscriptions require transactional DDL, cluster-wide object locking and invalidation messages. Cluster-wide object locking is off while disable_global_object_locks is set, and until the upgrade that turns it on is finalized.")));
+
 	Relation	rel;
 	ObjectAddress myself;
 	Oid			subid;

@@ -698,13 +698,27 @@ public class TestPgSubscriptionLifecycleMultiNode
 
   /**
    * Without invalidation messages, subscription DDL run on another node would
-   * never reach the worker, so no apply worker may start.
+   * never reach the worker, so CREATE SUBSCRIPTION refuses and no apply worker
+   * may start.
    */
   @Test
   public void testNoWorkerWithoutInvalidationMessages() throws Exception {
-    // The tserver gflag must stay on with object locking; turn the GUC off
-    // in postgres only.
-    restartWithPgConf("yb_enable_invalidation_messages=false");
+    // Off for the workers only: CREATE SUBSCRIPTION refuses to run without
+    // invalidation messages, and this session was opened before the change.
+    // The tserver gflag must stay on with object locking.
+    try (Statement stmt = subConn.createStatement()) {
+      stmt.execute("ALTER DATABASE " + SUB_DB
+                   + " SET yb_enable_invalidation_messages = false");
+    }
+    // A session opened after the change has them off, and is refused.
+    try (Connection conn = nodeConn(0, SUB_DB);
+         Statement stmt = conn.createStatement()) {
+      runInvalidQuery(stmt,
+                      "CREATE SUBSCRIPTION refused_sub CONNECTION 'host=127.0.0.1 "
+                      + "dbname=" + PUB_DB + "' PUBLICATION " + PUB_NAME
+                      + " WITH (connect = false)",
+                      "CREATE SUBSCRIPTION is unavailable");
+    }
     createSingleTableSubscription(false /* copyData */);
 
     // Launchers keep starting workers (every wal_retrieve_retry_interval,

@@ -6608,19 +6608,26 @@ yb_acquire_subscription_lock(void)
 	YbcAdvisoryLockId lock_id =
 		YbSubscriptionAdvisoryLockId(MySubscription->oid);
 	int			attempts = 0;
+	bool		global_locks;
 
 	/*
 	 * Subscription DDL run on another node reaches this worker only as
 	 * invalidation messages applied by AcceptInvalidationMessages, which
-	 * needs object locking and invalidation messages.  Without them a
-	 * cross-node DISABLE or DROP would go unnoticed.
+	 * needs cluster-wide object locking and invalidation messages.  Without
+	 * them a cross-node DISABLE or DROP would go unnoticed.  A transaction
+	 * latches whether it takes global object locks, hence the transaction.
+	 * The launcher starts the worker again every wal_retrieve_retry_interval,
+	 * so it starts once they are on.
 	 */
-	if (!YbUsingObjectLocksLocally() || !YbIsInvalidationMessageEnabled())
+	StartTransactionCommand();
+	global_locks = YBCUsingObjectLocksGloballyForCurrentTxn();
+	CommitTransactionCommand();
+	if (!global_locks || !YbIsInvalidationMessageEnabled())
 	{
 		ereport(WARNING,
 				(errmsg("logical replication apply worker for subscription \"%s\" is not started",
 						MySubscription->name),
-				 errdetail("Subscriptions require object locking and invalidation messages (ysql_yb_enable_invalidation_messages, in per-database catalog version mode).")));
+				 errdetail("Subscriptions require cluster-wide object locking and invalidation messages (ysql_yb_enable_invalidation_messages, in per-database catalog version mode). Cluster-wide object locking is off while disable_global_object_locks is set, and until the upgrade that turns it on is finalized.")));
 		proc_exit(0);
 	}
 
