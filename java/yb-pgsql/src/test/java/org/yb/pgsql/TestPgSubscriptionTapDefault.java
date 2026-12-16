@@ -12,33 +12,21 @@
 //
 package org.yb.pgsql;
 
-import java.util.List;
-
-import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.junit.runners.Parameterized;
 import org.yb.YBParameterizedTestRunner;
 
 /**
- * Every logical replication subscriber TAP test in src/postgres/src/test/subscription/t, a port in
- * place of its upstream file, one JUnit test per file, between a YugabyteDB publisher and a
- * YugabyteDB subscriber.  A test added there is picked up without a change here.
+ * Every subscriber TAP test (see BasePgSubscriptionTapTest), with the publisher's tables under
+ * REPLICA IDENTITY DEFAULT.  The replica identity upstream's tests are written for.
  */
 @RunWith(value = YBParameterizedTestRunner.class)
-public class TestPgSubscriptionTap extends BasePgSubscriptionTapTest {
-  private final String tapTest;
-
-  public TestPgSubscriptionTap(String tapTest) {
-    this.tapTest = tapTest;
+public class TestPgSubscriptionTapDefault extends BasePgSubscriptionTapTest {
+  public TestPgSubscriptionTapDefault(String tapTest) {
+    super(tapTest);
   }
 
-  @Parameterized.Parameters(name = "{0}")
-  public static List<Object[]> parameters() {
-    return discoverTapTests();
-  }
-
-  @Test
-  public void testTap() throws Exception {
-    runTapTest(tapTest);
+  @Override
+  protected String publisherReplicaIdentity() {
+    return "DEFAULT";
   }
 }
