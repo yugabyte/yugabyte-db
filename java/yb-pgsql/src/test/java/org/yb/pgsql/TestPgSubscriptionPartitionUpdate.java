@@ -14,6 +14,7 @@ package org.yb.pgsql;
 
 import static org.yb.AssertionWrappers.assertEquals;
 
+import java.util.Arrays;
 import java.util.List;
 
 import org.junit.Test;
@@ -145,5 +146,43 @@ public class TestPgSubscriptionPartitionUpdate
     waitForSubscriberValue("SELECT b::text FROM " + TABLE + " WHERE a = 1", "8");
     assertEquals("the routed UPDATE of a missing row must not insert it",
                  "0", scalar(subConn, "SELECT count(*) FROM " + TABLE + " WHERE a = 2"));
+  }
+
+  /**
+   * A partitioned root without a primary key whose partitions have their own:
+   * the root's key can't see a change of the partition's key, so an UPDATE
+   * that changes it, or that moves the row to another partition, must read the
+   * row.  Written blind, a row missing here would be re-created by the insert
+   * half of the change, where PG skips it and reports update_missing.
+   */
+  @Test
+  public void testKeyChangeOfMissingRowUnderPkLessRoot() throws Exception {
+    exec(pubConn, "CREATE TABLE " + TABLE + " (pk int PRIMARY KEY, id int, k int)");
+    exec(pubConn, "ALTER TABLE " + TABLE + " REPLICA IDENTITY FULL");
+    exec(subConn, "CREATE TABLE " + TABLE + " (pk int, id int, k int) "
+                  + "PARTITION BY RANGE (k)");
+    exec(subConn, "ALTER TABLE " + TABLE + " REPLICA IDENTITY FULL");
+    exec(subConn, "CREATE TABLE " + TABLE + "_1 PARTITION OF " + TABLE
+                  + " (PRIMARY KEY (id)) FOR VALUES FROM (0) TO (10)");
+    exec(subConn, "CREATE TABLE " + TABLE + "_2 PARTITION OF " + TABLE
+                  + " (PRIMARY KEY (id)) FOR VALUES FROM (10) TO (20)");
+    createPubSub(TABLE);
+
+    exec(pubConn, "INSERT INTO " + TABLE + " VALUES (1, 1, 1), (2, 2, 2)");
+    waitForRowCount(TABLE, 2);
+    exec(subConn, "DELETE FROM " + TABLE);
+
+    // A change of the partition's key, within the partition.
+    exec(pubConn, "UPDATE " + TABLE + " SET id = 11 WHERE pk = 1");
+    // A change of the partition key, which moves the row.
+    exec(pubConn, "UPDATE " + TABLE + " SET k = 12 WHERE pk = 2");
+    exec(pubConn, "INSERT INTO " + TABLE + " VALUES (3, 3, 3)");
+    waitForRows("SELECT pk FROM " + TABLE + " WHERE pk = 3", Arrays.asList(row("3")));
+
+    assertEquals("an UPDATE of a missing row must not re-create it",
+                 Arrays.asList(row("3")),
+                 fetchRows(subConn, "SELECT pk FROM " + TABLE + " ORDER BY pk"));
+    waitForSubscriberValue("SELECT confl_update_missing FROM pg_stat_subscription_stats "
+                           + "WHERE subname = '" + SUB_NAME + "'", "2");
   }
 }
