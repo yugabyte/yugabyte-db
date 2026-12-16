@@ -359,6 +359,27 @@ public class ValidateGFlagsTest extends CommissionerBaseTest {
     assertThat(exception.getMessage(), not(containsString("placeholder_flag")));
   }
 
+  // The master step rejects a flag and the tserver step in the same AZ throws.
+  @Test
+  public void testMasterRejectionKeptWhenTserverStepFails() throws Exception {
+    UniverseDefinitionTaskParams details = defaultUniverse.getUniverseDetails();
+    details.getPrimaryCluster().userIntent.ybSoftwareVersion = "2025.1.0.0-b168";
+    details.nodeDetailsSet.clear();
+    details.nodeDetailsSet.add(createNode("node-1", az1, true, true));
+    defaultUniverse.setUniverseDetails(details);
+    defaultUniverse.save();
+    when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList(), eq(false)))
+        .thenReturn(ShellResponse.create(1, VALIDATOR_REJECTION_OUTPUT))
+        .thenThrow(new RuntimeException("Connection timed out"));
+
+    PlatformServiceException exception =
+        assertThrows(PlatformServiceException.class, () -> createCliTask().run());
+
+    assertThat(exception.getMessage(), containsString("GFlags validation failed"));
+    assertThat(exception.getMessage(), containsString("Must be at least 16"));
+    assertThat(exception.getMessage(), containsString("Connection timed out"));
+  }
+
   // gflags' "ERROR:" line carries the raw value even for a sensitive_info flag.
   @Test
   public void testSensitiveFlagRejectionValueIsRedacted() throws Exception {

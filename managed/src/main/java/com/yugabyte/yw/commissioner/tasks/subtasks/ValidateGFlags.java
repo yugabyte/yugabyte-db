@@ -288,9 +288,12 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
         new GFlagsValidation.GFlagsValidationErrorsPerAZ();
     gFlagsValidationErrorsPerAZ.azUuid = azUuid;
     gFlagsValidationErrorsPerAZ.clusterUuid = cluster.uuid;
-
-    Map<String, String> masterGFlagsValidationErrors = new HashMap<>();
-    Map<String, String> tserverGFlagsValidationErrors = new HashMap<>();
+    // Added before validating, so a rejection is kept when a later step in this AZ throws.
+    gFlagsValidationErrors.gFlagsValidationErrorsPerAZs.add(gFlagsValidationErrorsPerAZ);
+    Map<String, String> masterGFlagsValidationErrors =
+        gFlagsValidationErrorsPerAZ.masterGFlagsErrors;
+    Map<String, String> tserverGFlagsValidationErrors =
+        gFlagsValidationErrorsPerAZ.tserverGFlagsErrors;
 
     // Used for building gflags
     NodeDetails masterNode =
@@ -383,15 +386,6 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
     if (masterGFlagsForAZ.isEmpty() && tserverGFlagsForAZ.isEmpty()) {
       log.warn("No gflags collected from any nodes in AZ {}", azUuid);
     }
-
-    if (!masterGFlagsValidationErrors.isEmpty()) {
-      gFlagsValidationErrorsPerAZ.masterGFlagsErrors.putAll(masterGFlagsValidationErrors);
-    }
-    if (!tserverGFlagsValidationErrors.isEmpty()) {
-      gFlagsValidationErrorsPerAZ.tserverGFlagsErrors.putAll(tserverGFlagsValidationErrors);
-    }
-
-    gFlagsValidationErrors.gFlagsValidationErrorsPerAZs.add(gFlagsValidationErrorsPerAZ);
   }
 
   private Map<String, String> buildGFlagsForValidation(
