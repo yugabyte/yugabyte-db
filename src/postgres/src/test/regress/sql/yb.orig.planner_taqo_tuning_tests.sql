@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression] 20 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 CREATE DATABASE taqo_tuning_tests with colocation = true;
 \c taqo_tuning_tests
 -- A grace period of 2s is added to every RPC (controlled by gflag 'pg_client_extra_timeout_ms').
@@ -464,17 +467,77 @@ EXPLAIN (COSTS OFF) SELECT * FROM t_range_300k WHERE v2 > 250000;
 -- Query Hash: ca207cbfdfbf4964c434a8bb2914fcf7
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_400k WHERE v2 > 350000;
 -- Query Hash: 53881b165cc5c50447266e009dc54346
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Gather.
+-- Output with yb_enable_cbo = on:
+--                  QUERY PLAN
+--    Gather
+--      Workers Planned: 2
+--      ->  Parallel Seq Scan on t_range_500k
+--            Storage Filter: (v2 > 450000)
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_500k WHERE v2 > 450000;
+RESET yb_enable_cbo;
 -- Query Hash: 0be2581fc7c05d3db604730c17885f72
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Gather.
+-- Output with yb_enable_cbo = on:
+--                  QUERY PLAN
+--    Gather
+--      Workers Planned: 2
+--      ->  Parallel Seq Scan on t_range_600k
+--            Storage Filter: (v2 > 550000)
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_600k WHERE v2 > 550000;
+RESET yb_enable_cbo;
 -- Query Hash: 0483a9a645be16c05b92dc089d9fcc70
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Gather.
+-- Output with yb_enable_cbo = on:
+--                  QUERY PLAN
+--    Gather
+--      Workers Planned: 2
+--      ->  Parallel Seq Scan on t_range_700k
+--            Storage Filter: (v2 > 650000)
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_700k WHERE v2 > 650000;
+RESET yb_enable_cbo;
 -- Query Hash: 711c576a096fc60cbbf3501d43ba0a69
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Gather.
+-- Output with yb_enable_cbo = on:
+--                  QUERY PLAN
+--    Gather
+--      Workers Planned: 2
+--      ->  Parallel Seq Scan on t_range_800k
+--            Storage Filter: (v2 > 750000)
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_800k WHERE v2 > 750000;
+RESET yb_enable_cbo;
 -- Query Hash: 4500bbeaa12888e34ff56ae095ca596c
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Gather.
+-- Output with yb_enable_cbo = on:
+--                  QUERY PLAN
+--    Gather
+--      Workers Planned: 2
+--      ->  Parallel Seq Scan on t_range_900k
+--            Storage Filter: (v2 > 850000)
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_900k WHERE v2 > 850000;
+RESET yb_enable_cbo;
 -- Query Hash: 8db178b6fed52d74c431982c308aa970
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Gather.
+-- Output with yb_enable_cbo = on:
+--                 QUERY PLAN
+--    Gather
+--      Workers Planned: 2
+--      ->  Parallel Seq Scan on t_range_1m
+--            Storage Filter: (v2 > 950000)
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_1m WHERE v2 > 950000;
+RESET yb_enable_cbo;
 -- Query Hash: 3b3c3c56402325a5fd092b3d88a4a44b
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_100k WHERE v2 > 50000 AND v3 < 1000000;
 -- Query Hash: 4e18e9cd252aa256ec82a9278d9cf704
@@ -482,19 +545,89 @@ EXPLAIN (COSTS OFF) SELECT * FROM t_range_200k WHERE v2 > 150000 AND v3 < 100000
 -- Query Hash: efa5fc5ae8601bdb273dd013b041fa5d
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_300k WHERE v2 > 250000 AND v3 < 1000000;
 -- Query Hash: 55e9c7fc37dc7fed69d921a6510bcb9d
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Gather.
+-- Output with yb_enable_cbo = on:
+--                            QUERY PLAN
+--    Gather
+--      Workers Planned: 2
+--      ->  Parallel Seq Scan on t_range_400k
+--            Storage Filter: ((v2 > 350000) AND (v3 < 1000000))
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_400k WHERE v2 > 350000 AND v3 < 1000000;
+RESET yb_enable_cbo;
 -- Query Hash: ac813fd1a5152b25c15b065ae4617bb5
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Gather.
+-- Output with yb_enable_cbo = on:
+--                            QUERY PLAN
+--    Gather
+--      Workers Planned: 2
+--      ->  Parallel Seq Scan on t_range_500k
+--            Storage Filter: ((v2 > 450000) AND (v3 < 1000000))
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_500k WHERE v2 > 450000 AND v3 < 1000000;
+RESET yb_enable_cbo;
 -- Query Hash: 90947514c5132f84726f568d05d60688
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Gather.
+-- Output with yb_enable_cbo = on:
+--                            QUERY PLAN
+--    Gather
+--      Workers Planned: 2
+--      ->  Parallel Seq Scan on t_range_600k
+--            Storage Filter: ((v2 > 550000) AND (v3 < 1000000))
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_600k WHERE v2 > 550000 AND v3 < 1000000;
+RESET yb_enable_cbo;
 -- Query Hash: 927022d1ba8523808ef30b00112a46e6
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Gather.
+-- Output with yb_enable_cbo = on:
+--                            QUERY PLAN
+--    Gather
+--      Workers Planned: 2
+--      ->  Parallel Seq Scan on t_range_700k
+--            Storage Filter: ((v2 > 650000) AND (v3 < 1000000))
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_700k WHERE v2 > 650000 AND v3 < 1000000;
+RESET yb_enable_cbo;
 -- Query Hash: ec58f4f11fdb4404bc9d4a3d4078b5ae
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Gather.
+-- Output with yb_enable_cbo = on:
+--                            QUERY PLAN
+--    Gather
+--      Workers Planned: 2
+--      ->  Parallel Seq Scan on t_range_800k
+--            Storage Filter: ((v2 > 750000) AND (v3 < 1000000))
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_800k WHERE v2 > 750000 AND v3 < 1000000;
+RESET yb_enable_cbo;
 -- Query Hash: 732641e32668a5e274d6c9dafea02fdf
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Gather.
+-- Output with yb_enable_cbo = on:
+--                            QUERY PLAN
+--    Gather
+--      Workers Planned: 2
+--      ->  Parallel Seq Scan on t_range_900k
+--            Storage Filter: ((v2 > 850000) AND (v3 < 1000000))
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_900k WHERE v2 > 850000 AND v3 < 1000000;
+RESET yb_enable_cbo;
 -- Query Hash: 99f734ee2fbbb4cb95c2661da742d47c
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Gather.
+-- Output with yb_enable_cbo = on:
+--                            QUERY PLAN
+--    Gather
+--      Workers Planned: 2
+--      ->  Parallel Seq Scan on t_range_1m
+--            Storage Filter: ((v2 > 950000) AND (v3 < 1000000))
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_1m WHERE v2 > 950000 AND v3 < 1000000;
+RESET yb_enable_cbo;
 -- Query Hash: 914b005e42e071e7544901db91613ae8
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_100k WHERE v2 > 50000 AND v3 < 1000000 AND v4 > 0;
 -- Query Hash: 4445dfd88e004aced6dbd48edec0516a
@@ -502,19 +635,89 @@ EXPLAIN (COSTS OFF) SELECT * FROM t_range_200k WHERE v2 > 150000 AND v3 < 100000
 -- Query Hash: 65e1815681a4f03e0af14dc9fa133eaf
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_300k WHERE v2 > 250000 AND v3 < 1000000 AND v4 > 0;
 -- Query Hash: e179415e1cedf769c687ddf1baf8f4da
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Gather.
+-- Output with yb_enable_cbo = on:
+--                                  QUERY PLAN
+--    Gather
+--      Workers Planned: 2
+--      ->  Parallel Seq Scan on t_range_400k
+--            Storage Filter: ((v2 > 350000) AND (v3 < 1000000) AND (v4 > 0))
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_400k WHERE v2 > 350000 AND v3 < 1000000 AND v4 > 0;
+RESET yb_enable_cbo;
 -- Query Hash: 592389fcf9ecc3a05dae99c370f988ae
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Gather.
+-- Output with yb_enable_cbo = on:
+--                                  QUERY PLAN
+--    Gather
+--      Workers Planned: 2
+--      ->  Parallel Seq Scan on t_range_500k
+--            Storage Filter: ((v2 > 450000) AND (v3 < 1000000) AND (v4 > 0))
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_500k WHERE v2 > 450000 AND v3 < 1000000 AND v4 > 0;
+RESET yb_enable_cbo;
 -- Query Hash: 80ec102ac6323bb89a3e2f90d456dc87
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Gather.
+-- Output with yb_enable_cbo = on:
+--                                  QUERY PLAN
+--    Gather
+--      Workers Planned: 2
+--      ->  Parallel Seq Scan on t_range_600k
+--            Storage Filter: ((v2 > 550000) AND (v3 < 1000000) AND (v4 > 0))
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_600k WHERE v2 > 550000 AND v3 < 1000000 AND v4 > 0;
+RESET yb_enable_cbo;
 -- Query Hash: 3c644840a86173902a9c47d304b923f6
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Gather.
+-- Output with yb_enable_cbo = on:
+--                                  QUERY PLAN
+--    Gather
+--      Workers Planned: 2
+--      ->  Parallel Seq Scan on t_range_700k
+--            Storage Filter: ((v2 > 650000) AND (v3 < 1000000) AND (v4 > 0))
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_700k WHERE v2 > 650000 AND v3 < 1000000 AND v4 > 0;
+RESET yb_enable_cbo;
 -- Query Hash: 55fcbe9f70aa45f7e184178e5cd799ea
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Gather.
+-- Output with yb_enable_cbo = on:
+--                                  QUERY PLAN
+--    Gather
+--      Workers Planned: 2
+--      ->  Parallel Seq Scan on t_range_800k
+--            Storage Filter: ((v2 > 750000) AND (v3 < 1000000) AND (v4 > 0))
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_800k WHERE v2 > 750000 AND v3 < 1000000 AND v4 > 0;
+RESET yb_enable_cbo;
 -- Query Hash: 6536b253b090d114cf2e89c3c9c3cd0c
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Gather.
+-- Output with yb_enable_cbo = on:
+--                                  QUERY PLAN
+--    Gather
+--      Workers Planned: 2
+--      ->  Parallel Seq Scan on t_range_900k
+--            Storage Filter: ((v2 > 850000) AND (v3 < 1000000) AND (v4 > 0))
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_900k WHERE v2 > 850000 AND v3 < 1000000 AND v4 > 0;
+RESET yb_enable_cbo;
 -- Query Hash: 06bff16d48cfda0d3a4d1db810dfb818
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Gather.
+-- Output with yb_enable_cbo = on:
+--                                  QUERY PLAN
+--    Gather
+--      Workers Planned: 2
+--      ->  Parallel Seq Scan on t_range_1m
+--            Storage Filter: ((v2 > 950000) AND (v3 < 1000000) AND (v4 > 0))
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_1m WHERE v2 > 950000 AND v3 < 1000000 AND v4 > 0;
+RESET yb_enable_cbo;
 -- Query Hash: 59e6de5247cc4e29c81c208f9e5a32f3
 EXPLAIN (COSTS OFF) SELECT id FROM t_range_100k;
 -- Query Hash: 955ceeb7eab89c8ca040c661c0965be8

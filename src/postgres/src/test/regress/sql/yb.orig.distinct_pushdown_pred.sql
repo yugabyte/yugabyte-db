@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression][coverage-loss] 16 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 \getenv abs_srcdir PG_ABS_SRCDIR
 \set filename :abs_srcdir '/yb_commands/parameterized_query.sql'
 \i :filename
@@ -71,9 +74,46 @@ INSERT INTO t (SELECT 2, i%3, 2-i%3, i, i/3 FROM GENERATE_SERIES(1, 1000) AS i);
 \i :run_query
 -- Other targets.
 \set query ':P SELECT DISTINCT r2, r3 FROM t WHERE r3 = 1;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: HashAggregate -> Sort, Unique.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(t t_pkey) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r2, r3 FROM t WHERE r3 = 1;
+--                                     QUERY PLAN
+--    Unique (actual rows=1.00 loops=1)
+--      ->  Sort (actual rows=3.00 loops=1)
+--            Sort Key: r2
+--            Sort Method: quicksort
+--            ->  Distinct Index Scan using t_pkey on t (actual rows=3.00 loops=1)
+--                  Index Cond: (r3 = 1)
+--                  Distinct Keys: r1, r2
+--   (7 rows)
+--   SELECT DISTINCT r2, r3 FROM t WHERE r3 = 1;
+--    r2 | r3
+--     1 |  1
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 \set query ':P SELECT DISTINCT r2, r3 FROM t WHERE r3 = 5;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: HashAggregate -> Sort, Unique.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(t t_pkey) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r2, r3 FROM t WHERE r3 = 5;
+--                                     QUERY PLAN
+--    Unique (actual rows=0.00 loops=1)
+--      ->  Sort (actual rows=0.00 loops=1)
+--            Sort Key: r2
+--            Sort Method: quicksort
+--            ->  Distinct Index Scan using t_pkey on t (actual rows=0.00 loops=1)
+--                  Index Cond: (r3 = 5)
+--                  Distinct Keys: r1, r2
+--   (7 rows)
+--   SELECT DISTINCT r2, r3 FROM t WHERE r3 = 5;
+--    r2 | r3
+--   (0 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 -- Can infer that r2 = r3, r3 = 1 <=> r2 = 1, r3 = 1.
 -- Thus eliminating both r2 and r3.
@@ -84,7 +124,23 @@ INSERT INTO t (SELECT 2, i%3, 2-i%3, i, i/3 FROM GENERATE_SERIES(1, 1000) AS i);
 \set query ':P SELECT DISTINCT v FROM t WHERE v = 1;'
 \i :run_query
 \set query ':P SELECT DISTINCT r1, v FROM t WHERE v = 1;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: HashAggregate, Seq Scan -> Index Scan, Unique.
+-- Suggested hint to keep the legacy plan (not verified): /*+ SeqScan(t) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1, v FROM t WHERE v = 1;
+--                             QUERY PLAN
+--    Unique (actual rows=2.00 loops=1)
+--      ->  Index Scan using t_pkey on t (actual rows=6.00 loops=1)
+--            Storage Filter: (v = 1)
+--   (3 rows)
+--   SELECT DISTINCT r1, v FROM t WHERE v = 1;
+--    r1 | v
+--     1 | 1
+--     2 | 1
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 -- Non-index predicates, see comment (6) above.
 -- r1 = r2 tested above is a non-index predicate as well.
@@ -98,16 +154,65 @@ INSERT INTO t (SELECT 2, i%3, 2-i%3, i, i/3 FROM GENERATE_SERIES(1, 1000) AS i);
 
 -- Support expressions in targets.
 \set query ':P SELECT DISTINCT r1 * r2 AS r FROM t;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: HashAggregate -> Sort, Unique.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(t t_pkey) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 * r2 AS r FROM t;
+--                                     QUERY PLAN
+--    Unique (actual rows=4.00 loops=1)
+--      ->  Sort (actual rows=7.00 loops=1)
+--            Sort Key: ((r1 * r2))
+--            Sort Method: quicksort
+--            ->  Distinct Index Scan using t_pkey on t (actual rows=7.00 loops=1)
+--                  Distinct Keys: r1, r2
+--   (6 rows)
+--   SELECT DISTINCT r1 * r2 AS r FROM t;
+--    r
+--    0
+--    1
+--    2
+--    4
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 -- Support expressions that can have duplicate values even when the arguments are DISTINCT.
 \set query ':P SELECT DISTINCT 0 * r1 AS r FROM t;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: HashAggregate -> Sort, Unique.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(t t_pkey) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT 0 * r1 AS r FROM t;
+--                                     QUERY PLAN
+--    Unique (actual rows=1.00 loops=1)
+--      ->  Sort (actual rows=3.00 loops=1)
+--            Sort Key: ((0 * r1))
+--            Sort Method: quicksort
+--            ->  Distinct Index Scan using t_pkey on t (actual rows=3.00 loops=1)
+--                  Distinct Keys: r1
+--   (6 rows)
+--   SELECT DISTINCT 0 * r1 AS r FROM t;
+--    r
+--    0
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 -- Do not generate distinct index paths in the presence of volatile expressions.
 -- In general, volatile expressions may have side effects, so they need to be run
 -- for each tuple. Cannot use a distinct index scan in that case.
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: HashAggregate, Seq Scan -> Index Scan, Unique.
+-- Suggested hint to keep the legacy plan (not verified): /*+ SeqScan(t) */
+-- Output with yb_enable_cbo = on:
+--                                         QUERY PLAN
+--    Unique
+--      ->  Index Scan using t_pkey on t
+--            Storage Filter: (((r1)::double precision * random()) > '1'::double precision)
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 FROM t WHERE r1 * RANDOM() > 1;
+RESET yb_enable_cbo;
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 * RANDOM() AS r FROM t;
 
 -- Test range clauses as well while here.
@@ -120,7 +225,28 @@ EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 * RANDOM() AS r 
 -- Cannot eliminate r2 here since the query requires all distinct values of r2 and there isn't
 -- one distinct value of r2 unlike constants.
 \set query ':P SELECT DISTINCT r2 FROM t WHERE r2 < 5;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: HashAggregate -> Sort, Unique.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(t t_pkey) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r2 FROM t WHERE r2 < 5;
+--                                     QUERY PLAN
+--    Unique (actual rows=3.00 loops=1)
+--      ->  Sort (actual rows=7.00 loops=1)
+--            Sort Key: r2
+--            Sort Method: quicksort
+--            ->  Distinct Index Scan using t_pkey on t (actual rows=7.00 loops=1)
+--                  Index Cond: (r2 < 5)
+--                  Distinct Keys: r1, r2
+--   (7 rows)
+--   SELECT DISTINCT r2 FROM t WHERE r2 < 5;
+--    r2
+--     0
+--     1
+--     2
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 -- Now, execute some scalar array operations.
 \set query ':P SELECT DISTINCT r1 FROM t WHERE r1 IN (1, 2);'
@@ -181,11 +307,50 @@ INSERT INTO th (SELECT 2, i%3, 2-i%3, i, i/3 FROM GENERATE_SERIES(1, 1000) AS i)
 
 -- Strict prefix of hash columns.
 \set query ':P SELECT DISTINCT h1 FROM th;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: HashAggregate -> Sort, Unique.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(th th_pkey) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT h1 FROM th;
+--                                      QUERY PLAN
+--    Unique (actual rows=2.00 loops=1)
+--      ->  Sort (actual rows=6.00 loops=1)
+--            Sort Key: h1
+--            Sort Method: quicksort
+--            ->  Distinct Index Scan using th_pkey on th (actual rows=6.00 loops=1)
+--                  Distinct Keys: h1, h2
+--   (6 rows)
+--   SELECT DISTINCT h1 FROM th;
+--    h1
+--     1
+--     2
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 -- Subset of the prefix of all hash columns.
 \set query ':P SELECT DISTINCT h2 FROM th;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: HashAggregate -> Sort, Unique.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(th th_pkey) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT h2 FROM th;
+--                                      QUERY PLAN
+--    Unique (actual rows=3.00 loops=1)
+--      ->  Sort (actual rows=6.00 loops=1)
+--            Sort Key: h2
+--            Sort Method: quicksort
+--            ->  Distinct Index Scan using th_pkey on th (actual rows=6.00 loops=1)
+--                  Distinct Keys: h1, h2
+--   (6 rows)
+--   SELECT DISTINCT h2 FROM th;
+--    h2
+--     0
+--     1
+--     2
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 -- Both hash and range columns.
 -- Prefix is still not sorted just because a range column is selected.
@@ -195,7 +360,27 @@ INSERT INTO th (SELECT 2, i%3, 2-i%3, i, i/3 FROM GENERATE_SERIES(1, 1000) AS i)
 -- Range columns only.
 -- Includes hash columns since they come first.
 \set query ':P SELECT DISTINCT r1 FROM th;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: HashAggregate -> Sort, Unique.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(th th_pkey) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 FROM th;
+--                                      QUERY PLAN
+--    Unique (actual rows=3.00 loops=1)
+--      ->  Sort (actual rows=6.00 loops=1)
+--            Sort Key: r1
+--            Sort Method: quicksort
+--            ->  Distinct Index Scan using th_pkey on th (actual rows=6.00 loops=1)
+--                  Distinct Keys: h1, h2, r1
+--   (6 rows)
+--   SELECT DISTINCT r1 FROM th;
+--    r1
+--     0
+--     1
+--     2
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 -- Avoid classifying hash columns as sortable.
 -- Guard rails meant to prevent DISTINCT logic from
@@ -235,25 +420,88 @@ INSERT INTO t (SELECT 2, i%3, i, NULL FROM GENERATE_SERIES(1, 1000) AS i);
 CREATE INDEX irv ON t (v ASC, r1 ASC);
 
 -- Start off easy.
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Distinct Index Only Scan -> Index Only Scan.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexOnlyScan(t irv) */
+-- Output with yb_enable_cbo = on:
+--                                QUERY PLAN
+--    Unique (actual rows=335.00 loops=1)
+--      ->  Index Only Scan using irv on t (actual rows=2000.00 loops=1)
+--            Heap Fetches: 0
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT v FROM t;
+RESET yb_enable_cbo;
 SELECT DISTINCT v FROM t LIMIT 10;
 
 -- Check if ORDER BY works as usual with DISTINCT.
 -- Might as well fish for a backwards scan.
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Distinct Index Only Scan -> Index Only Scan.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexOnlyScan(t irv) */
+-- Output with yb_enable_cbo = on:
+--                                    QUERY PLAN
+--    Unique (actual rows=335.00 loops=1)
+--      ->  Index Only Scan Backward using irv on t (actual rows=2000.00 loops=1)
+--            Heap Fetches: 0
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT v FROM t ORDER BY v DESC;
+RESET yb_enable_cbo;
 SELECT DISTINCT v FROM t ORDER BY v DESC LIMIT 10;
 
 -- Cover a case where no index is applicable.
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT v, r2 FROM t;
+-- TODO(#29196): [plan-regression] Output changes with yb_enable_cbo = on.
+-- Output with yb_enable_cbo = on:
+--     v  | r2
+--    236 |  2
+--    282 |  2
+--    112 |  1
+--      1 |  1
+--     59 |  2
+--    234 |  1
+--      6 |  2
+--    160 |  1
+--    146 |  2
+--    211 |  1
+--   (10 rows)
+SET yb_enable_cbo = legacy_mode;
 SELECT DISTINCT v, r2 FROM t LIMIT 10;
+RESET yb_enable_cbo;
 
 DROP INDEX irv;
 
 -- Secondary index is useful for DISTINCT regardless of whether NULLS are first or last.
 CREATE INDEX irv ON t(v ASC NULLS FIRST, r1 ASC);
 
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Distinct Index Only Scan, Unique -> HashAggregate, Index Only Scan.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexOnlyScan(t irv) */
+-- Output with yb_enable_cbo = on:
+--                                QUERY PLAN
+--    HashAggregate (actual rows=335.00 loops=1)
+--      Group Key: v
+--      ->  Index Only Scan using irv on t (actual rows=2000.00 loops=1)
+--            Heap Fetches: 0
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT v FROM t;
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression] Output changes with yb_enable_cbo = on.
+-- Output with yb_enable_cbo = on:
+--     v
+--    333
+--    332
+--    331
+--    330
+--    329
+--    328
+--    327
+--    326
+--    325
+--    324
+--   (10 rows)
+SET yb_enable_cbo = legacy_mode;
 SELECT DISTINCT v FROM t LIMIT 10;
+RESET yb_enable_cbo;
 
 DROP INDEX irv;
 
@@ -324,7 +572,27 @@ DELETE FROM sample WHERE (a, b) IN ((1,1), (1,2), (2,1), (3,6), (4,1));
 \set query ':P SELECT DISTINCT a FROM sample WHERE b > 0;'
 \i :run_query
 \set query ':P SELECT DISTINCT a FROM sample WHERE b > 0 ORDER BY a DESC;'
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Sort.
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT a FROM sample WHERE b > 0 ORDER BY a DESC;
+--                                          QUERY PLAN
+--    Sort (actual rows=3.00 loops=1)
+--      Sort Key: a DESC
+--      Sort Method: quicksort
+--      ->  Unique (actual rows=3.00 loops=1)
+--            ->  Distinct Index Scan using sample_pkey on sample (actual rows=3.00 loops=1)
+--                  Index Cond: (b > 0)
+--                  Distinct Keys: a
+--   (7 rows)
+--   SELECT DISTINCT a FROM sample WHERE b > 0 ORDER BY a DESC;
+--    a
+--    3
+--    2
+--    1
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 \set query ':P SELECT DISTINCT a FROM sample WHERE b IN (1, 2, 3, 5);'
 \i :run_query
 

@@ -40,6 +40,9 @@ public class TestPgRegressProc extends BasePgRegressTest {
     // disabling object locking for this tests (there are other tests where pg_locks is tested for
     // with object locking enabled).
     toggleDDLMode(flagMap, /* useLegacy */ true);
+    // (Auto-Analyze #28057) Auto analyze can run on a table in the middle of a test. The plans
+    // of yb.orig.yb_hash_code then depend on its timing.
+    flagMap.put("ysql_enable_auto_analyze", "false");
     return flagMap;
   }
 

@@ -1,5 +1,10 @@
+-- TODO(#29196): [plan-regression][coverage-loss] 17 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 -- Test for PG_STAT
 -- test FOR LSM idx_scan in pg_stat_user_indexes
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statement below. The idx_scan counters below count the scans of these statements.
+SET yb_enable_cbo = legacy_mode;
 create table maintable(c1 INT, c2 TEXT, PRIMARY KEY(c1));
 insert into maintable (c1, c2) values (4, 'bob');
 create index maintable_idx on maintable (c2) include (c1);
@@ -17,12 +22,18 @@ select pg_sleep(1);
  
 (1 row)
 
+-- TODO(#29196): [plan-regression][coverage-loss] The scan above no longer uses this index with yb_enable_cbo = on, so idx_scan stays the same. Suggested fix: hint the index scan in that statement.
+-- Output with yb_enable_cbo = on:
+--    indexrelname  | idx_scan
+--    maintable_idx |        0
+--   (1 row)
 select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname='maintable_idx';
  indexrelname  | idx_scan 
 ---------------+----------
  maintable_idx |        1
 (1 row)
 
+RESET yb_enable_cbo;
 /*+IndexScan(maintable)*/
 select * from maintable where c2='bob';
  c1 | c2  
@@ -43,6 +54,8 @@ select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname='maint
 (1 row)
 
 -- negative case where we don't use index scan
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statement below. The idx_scan counters below count the scans of these statements.
+SET yb_enable_cbo = legacy_mode;
 /*+SeqScan(maintable)*/
 select * from maintable;
  c1 | c2  
@@ -62,12 +75,18 @@ select pg_sleep(1);
  
 (1 row)
 
+-- TODO(#29196): [plan-regression][coverage-loss] The scan above no longer uses this index with yb_enable_cbo = on, so idx_scan stays the same. Suggested fix: hint the index scan in that statement.
+-- Output with yb_enable_cbo = on:
+--    indexrelname  | idx_scan
+--    maintable_idx |        1
+--   (1 row)
 select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname='maintable_idx';
  indexrelname  | idx_scan 
 ---------------+----------
  maintable_idx |        3
 (1 row)
 
+RESET yb_enable_cbo;
 -- test case for primary key scan
 select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname='maintable_pkey';
   indexrelname  | idx_scan 
@@ -135,6 +154,8 @@ select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname='maint
 (1 row)
 
 -- test for table view
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statement below. The idx_scan counters below count the scans of these statements.
+SET yb_enable_cbo = legacy_mode;
 create view maintable_view as select * from maintable;
 select * from maintable_view where c2='bob';
  c1 | c2  
@@ -148,13 +169,21 @@ select pg_sleep(1);
  
 (1 row)
 
+-- TODO(#29196): [plan-regression][coverage-loss] The scan above no longer uses this index with yb_enable_cbo = on, so idx_scan stays the same. Suggested fix: hint the index scan in that statement.
+-- Output with yb_enable_cbo = on:
+--    indexrelname  | idx_scan
+--    maintable_idx |        2
+--   (1 row)
 select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname='maintable_idx';
  indexrelname  | idx_scan 
 ---------------+----------
  maintable_idx |        5
 (1 row)
 
+RESET yb_enable_cbo;
 -- test for materialized table view
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statement below. The idx_scan counters below count the scans of these statements.
+SET yb_enable_cbo = legacy_mode;
 create materialized view materialized_maintable_view as select * from maintable where c2='bob';
 select * from materialized_maintable_view where c2='bob';
  c1 | c2  
@@ -168,12 +197,18 @@ select pg_sleep(1);
  
 (1 row)
 
+-- TODO(#29196): [plan-regression][coverage-loss] The scan above no longer uses this index with yb_enable_cbo = on, so idx_scan stays the same. Suggested fix: hint the index scan in that statement.
+-- Output with yb_enable_cbo = on:
+--    indexrelname  | idx_scan
+--    maintable_idx |        2
+--   (1 row)
 select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname='maintable_idx';
  indexrelname  | idx_scan 
 ---------------+----------
  maintable_idx |        6
 (1 row)
 
+RESET yb_enable_cbo;
 -- test for refreshing materialized table view
 insert into maintable (c1, c2) values (6, 'sol');
 /*+IndexScan(maintable) IndexScan(materialized_maintable_view)*/
@@ -191,7 +226,11 @@ select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname='maint
 (1 row)
 
 -- test for refreshing materialized table view with index
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 create index materialized_view_idx on materialized_maintable_view (c2) include (c1);
+RESET yb_enable_cbo;
 select pg_sleep(1);
  pg_sleep 
 ----------
@@ -204,6 +243,8 @@ select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname='mater
  materialized_view_idx |        0
 (1 row)
 
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statement below. The idx_scan counters below count the scans of these statements.
+SET yb_enable_cbo = legacy_mode;
 select * from materialized_maintable_view where c2='bob';
  c1 | c2  
 ----+-----
@@ -216,12 +257,18 @@ select pg_sleep(1);
  
 (1 row)
 
+-- TODO(#29196): [plan-regression][coverage-loss] The scan above no longer uses this index with yb_enable_cbo = on, so idx_scan stays the same. Suggested fix: hint the index scan in that statement.
+-- Output with yb_enable_cbo = on:
+--        indexrelname      | idx_scan
+--    materialized_view_idx |        0
+--   (1 row)
 select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname='materialized_view_idx';
      indexrelname      | idx_scan 
 -----------------------+----------
  materialized_view_idx |        1
 (1 row)
 
+RESET yb_enable_cbo;
 refresh materialized view materialized_maintable_view;
 select pg_sleep(1);
  pg_sleep 
@@ -236,6 +283,8 @@ select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname='mater
 (1 row)
 
 -- test for joined table
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statement below. The idx_scan counters below count the scans of these statements.
+SET yb_enable_cbo = legacy_mode;
 create table table2 (c1 INT PRIMARY KEY, c2 TEXT);
 insert into table2 (c1, c2) values (8, 'bob');
 create index table2_index on table2 (c2) include (c1);
@@ -263,6 +312,12 @@ select pg_sleep(1);
  
 (1 row)
 
+-- TODO(#29196): [plan-regression][coverage-loss] The scan above no longer uses this index with yb_enable_cbo = on, so idx_scan stays the same. Suggested fix: hint the index scan in that statement.
+-- Output with yb_enable_cbo = on:
+--    indexrelname  | idx_scan
+--    maintable_idx |        3
+--    table2_index  |        1
+--   (2 rows)
 select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname in ('maintable_idx', 'table2_index') order by (indexrelname);
  indexrelname  | idx_scan 
 ---------------+----------
@@ -270,6 +325,10 @@ select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname in ('m
  table2_index  |        1
 (2 rows)
 
+RESET yb_enable_cbo;
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode. An index build above runs with legacy_mode and writes
+-- no reltuples. Without reltuples this statement gives another output with yb_enable_cbo = on.
+SET yb_enable_cbo = legacy_mode;
 /*+IndexScan(maintable)*/
 explain (costs off) select table2.c1, table2.c2, maintable.c1 from table2, maintable where table2.c2=maintable.c2;
                               QUERY PLAN                               
@@ -301,7 +360,10 @@ select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname in ('m
  table2_index  |        1
 (2 rows)
 
+RESET yb_enable_cbo;
 -- test for multitablet table
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statement below. The idx_scan counters below count the scans of these statements.
+SET yb_enable_cbo = legacy_mode;
 create table multitablet_table (c1 INT PRIMARY KEY, c2 TEXT) split into 3 tablets;
 insert into multitablet_table (c1, c2) values (9, 'caledonia');
 create index multitablet_table_index on multitablet_table (c2) include (c1);
@@ -317,13 +379,21 @@ select pg_sleep(1);
  
 (1 row)
 
+-- TODO(#29196): [plan-regression][coverage-loss] The scan above no longer uses this index with yb_enable_cbo = on, so idx_scan stays the same. Suggested fix: hint the index scan in that statement.
+-- Output with yb_enable_cbo = on:
+--         indexrelname       | idx_scan
+--    multitablet_table_index |        0
+--   (1 row)
 select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname='multitablet_table_index';
       indexrelname       | idx_scan 
 -------------------------+----------
  multitablet_table_index |        1
 (1 row)
 
+RESET yb_enable_cbo;
 -- test for alter table primary key
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statement below. The idx_scan counters below count the scans of these statements.
+SET yb_enable_cbo = legacy_mode;
 create table basic_table (c1 INT, c2 TEXT);
 insert into basic_table (c1, c2) values (6, '9');
 create index basic_table_idx1 on basic_table (c1) include (c2);
@@ -340,6 +410,12 @@ select pg_sleep(1);
  
 (1 row)
 
+-- TODO(#29196): [plan-regression][coverage-loss] The scan above no longer uses this index with yb_enable_cbo = on, so idx_scan stays the same. Suggested fix: hint the index scan in that statement.
+-- Output with yb_enable_cbo = on:
+--      indexrelname   | idx_scan
+--    basic_table_idx1 |        0
+--    basic_table_idx2 |        0
+--   (2 rows)
 select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname ~ 'basic_table_idx.' order by (indexrelname);
    indexrelname   | idx_scan 
 ------------------+----------
@@ -347,6 +423,9 @@ select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname ~ 'bas
  basic_table_idx2 |        0
 (2 rows)
 
+RESET yb_enable_cbo;
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statement below. The idx_scan counters below count the scans of these statements.
+SET yb_enable_cbo = legacy_mode;
 select * from basic_table where c2='9';
  c1 | c2 
 ----+----
@@ -359,6 +438,12 @@ select pg_sleep(1);
  
 (1 row)
 
+-- TODO(#29196): [plan-regression][coverage-loss] The scan above no longer uses this index with yb_enable_cbo = on, so idx_scan stays the same. Suggested fix: hint the index scan in that statement.
+-- Output with yb_enable_cbo = on:
+--      indexrelname   | idx_scan
+--    basic_table_idx1 |        0
+--    basic_table_idx2 |        0
+--   (2 rows)
 select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname ~ 'basic_table_idx.' order by (indexrelname);
    indexrelname   | idx_scan 
 ------------------+----------
@@ -366,10 +451,15 @@ select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname ~ 'bas
  basic_table_idx2 |        1
 (2 rows)
 
+RESET yb_enable_cbo;
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 alter table basic_table add primary key (c1);
 NOTICE:  table rewrite may lead to inconsistencies
 DETAIL:  Concurrent DMLs may not be reflected in the new table.
 HINT:  See https://github.com/yugabyte/yugabyte-db/issues/19860. Set 'ysql_suppress_unsafe_alter_notice' yb-tserver gflag to true to suppress this notice.
+RESET yb_enable_cbo;
 select pg_sleep(1);
  pg_sleep 
 ----------
@@ -384,6 +474,8 @@ select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname ~ 'bas
  basic_table_pkey |        0
 (3 rows)
 
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statement below. The idx_scan counters below count the scans of these statements.
+SET yb_enable_cbo = legacy_mode;
 select * from basic_table where c1=6;
  c1 | c2 
 ----+----
@@ -396,6 +488,13 @@ select pg_sleep(1);
  
 (1 row)
 
+-- TODO(#29196): [plan-regression][coverage-loss] The scan above no longer uses this index with yb_enable_cbo = on, so idx_scan stays the same. Suggested fix: hint the index scan in that statement.
+-- Output with yb_enable_cbo = on:
+--      indexrelname   | idx_scan
+--    basic_table_idx1 |        0
+--    basic_table_idx2 |        0
+--    basic_table_pkey |        0
+--   (3 rows)
 select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname ~ 'basic_table_idx.' or indexrelname='basic_table_pkey' order by (indexrelname);
    indexrelname   | idx_scan 
 ------------------+----------
@@ -404,6 +503,9 @@ select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname ~ 'bas
  basic_table_pkey |        1
 (3 rows)
 
+RESET yb_enable_cbo;
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statement below. The idx_scan counters below count the scans of these statements.
+SET yb_enable_cbo = legacy_mode;
 select * from basic_table where c2='9';
  c1 | c2 
 ----+----
@@ -416,6 +518,13 @@ select pg_sleep(1);
  
 (1 row)
 
+-- TODO(#29196): [plan-regression][coverage-loss] The scan above no longer uses this index with yb_enable_cbo = on, so idx_scan stays the same. Suggested fix: hint the index scan in that statement.
+-- Output with yb_enable_cbo = on:
+--      indexrelname   | idx_scan
+--    basic_table_idx1 |        0
+--    basic_table_idx2 |        0
+--    basic_table_pkey |        0
+--   (3 rows)
 select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname ~ 'basic_table_idx.' or indexrelname='basic_table_pkey' order by (indexrelname);
    indexrelname   | idx_scan 
 ------------------+----------
@@ -424,6 +533,7 @@ select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname ~ 'bas
  basic_table_pkey |        1
 (3 rows)
 
+RESET yb_enable_cbo;
 -- test for temporary table index
 create temporary table temp_table (c1 INT PRIMARY KEY, c2 TEXT);
 insert into temp_table (c1, c2) values (9, 'penguin');
@@ -456,6 +566,8 @@ select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname='temp_
 (1 row)
 
 -- test for partitioned tables
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statement below. The idx_scan counters below count the scans of these statements.
+SET yb_enable_cbo = legacy_mode;
 create table partitioned_table (k INT, v TEXT) partition by range (k);
 create table p1 partition of partitioned_table
   for values from (1) to (3);
@@ -481,6 +593,13 @@ select pg_sleep(1);
  
 (1 row)
 
+-- TODO(#29196): [plan-regression][coverage-loss] The scan above no longer uses this index with yb_enable_cbo = on, so idx_scan stays the same. Suggested fix: hint the index scan in that statement.
+-- Output with yb_enable_cbo = on:
+--    indexrelname | idx_scan
+--    p1_v_k_idx   |        0
+--    p2_v_k_idx   |        0
+--    p3_v_k_idx   |        0
+--   (3 rows)
 select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname ~ 'p._v_k_idx' order by (indexrelname);
  indexrelname | idx_scan 
 --------------+----------
@@ -489,6 +608,9 @@ select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname ~ 'p._
  p3_v_k_idx   |        1
 (3 rows)
 
+RESET yb_enable_cbo;
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statement below. The idx_scan counters below count the scans of these statements.
+SET yb_enable_cbo = legacy_mode;
 drop index if exists partitioned_idx;
 create index p1idx on p1 (v) include (k);
 create index p2idx on p2 (v) include (k);
@@ -507,6 +629,13 @@ select pg_sleep(1);
  
 (1 row)
 
+-- TODO(#29196): [plan-regression][coverage-loss] The scan above no longer uses this index with yb_enable_cbo = on, so idx_scan stays the same. Suggested fix: hint the index scan in that statement.
+-- Output with yb_enable_cbo = on:
+--    indexrelname | idx_scan
+--    p1idx        |        0
+--    p2idx        |        0
+--    p3idx        |        0
+--   (3 rows)
 select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname ~ 'p.idx' order by (indexrelname);
  indexrelname | idx_scan 
 --------------+----------
@@ -515,6 +644,7 @@ select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname ~ 'p.i
  p3idx        |        1
 (3 rows)
 
+RESET yb_enable_cbo;
 -- test for GIN idx_scan increment
 create table pendtest (ts tsvector);
 create index pendtest_idx on pendtest using gin(ts);
@@ -633,6 +763,8 @@ select pg_sleep(3);
 
 \c colocated_db;
 -- TODO: pg_sleep is a workaround, remove it after fixing of #14519
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statement below. The idx_scan counters below count the scans of these statements.
+SET yb_enable_cbo = legacy_mode;
 select pg_sleep(3);
  pg_sleep 
 ----------
@@ -655,6 +787,12 @@ select pg_sleep(1);
  
 (1 row)
 
+-- TODO(#29196): [plan-regression][coverage-loss] The scan above no longer uses this index with yb_enable_cbo = on, so idx_scan stays the same. Suggested fix: hint the index scan in that statement.
+-- Output with yb_enable_cbo = on:
+--         indexrelname       | idx_scan
+--    mycolocatedtable_index1 |        0
+--    mycolocatedtable_index2 |        0
+--   (2 rows)
 select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname ~ 'mycolocatedtable_index.' order by (indexrelname);
       indexrelname       | idx_scan 
 -------------------------+----------
@@ -662,6 +800,9 @@ select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname ~ 'myc
  mycolocatedtable_index2 |        0
 (2 rows)
 
+RESET yb_enable_cbo;
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statement below. The idx_scan counters below count the scans of these statements.
+SET yb_enable_cbo = legacy_mode;
 select * from mycolocatedtable where c3=8;
  c1 | c2 | c3 
 ----+----+----
@@ -674,6 +815,12 @@ select pg_sleep(1);
  
 (1 row)
 
+-- TODO(#29196): [plan-regression][coverage-loss] The scan above no longer uses this index with yb_enable_cbo = on, so idx_scan stays the same. Suggested fix: hint the index scan in that statement.
+-- Output with yb_enable_cbo = on:
+--         indexrelname       | idx_scan
+--    mycolocatedtable_index1 |        0
+--    mycolocatedtable_index2 |        0
+--   (2 rows)
 select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname ~ 'mycolocatedtable_index.' order by (indexrelname);
       indexrelname       | idx_scan 
 -------------------------+----------
@@ -681,9 +828,12 @@ select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname ~ 'myc
  mycolocatedtable_index2 |        1
 (2 rows)
 
+RESET yb_enable_cbo;
 -- test for tablegroup
 create database test_db;
 \c test_db;
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statement below. The idx_scan counters below count the scans of these statements.
+SET yb_enable_cbo = legacy_mode;
 create tablegroup test_tg;
 create table test_t (c1 INT PRIMARY KEY, c2 TEXT, c3 INT) tablegroup test_tg;
 insert into test_t (c1, c2, c3) values (6, '9', 8);
@@ -701,6 +851,12 @@ select pg_sleep(1);
  
 (1 row)
 
+-- TODO(#29196): [plan-regression][coverage-loss] The scan above no longer uses this index with yb_enable_cbo = on, so idx_scan stays the same. Suggested fix: hint the index scan in that statement.
+-- Output with yb_enable_cbo = on:
+--    indexrelname | idx_scan
+--    test_index1  |        0
+--    test_index2  |        0
+--   (2 rows)
 select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname ~ 'test_index.' order by (indexrelname);
  indexrelname | idx_scan 
 --------------+----------
@@ -708,6 +864,9 @@ select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname ~ 'tes
  test_index2  |        0
 (2 rows)
 
+RESET yb_enable_cbo;
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statement below. The idx_scan counters below count the scans of these statements.
+SET yb_enable_cbo = legacy_mode;
 select * from test_t where c3=8;
  c1 | c2 | c3 
 ----+----+----
@@ -720,6 +879,12 @@ select pg_sleep(1);
  
 (1 row)
 
+-- TODO(#29196): [plan-regression][coverage-loss] The scan above no longer uses this index with yb_enable_cbo = on, so idx_scan stays the same. Suggested fix: hint the index scan in that statement.
+-- Output with yb_enable_cbo = on:
+--    indexrelname | idx_scan
+--    test_index1  |        0
+--    test_index2  |        0
+--   (2 rows)
 select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname ~ 'test_index.' order by (indexrelname);
  indexrelname | idx_scan 
 --------------+----------
@@ -727,3 +892,4 @@ select indexrelname,idx_scan from pg_stat_user_indexes where indexrelname ~ 'tes
  test_index2  |        1
 (2 rows)
 
+RESET yb_enable_cbo;

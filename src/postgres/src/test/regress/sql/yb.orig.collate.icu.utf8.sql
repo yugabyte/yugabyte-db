@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression] 2 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 CREATE SCHEMA collate_tests;
 SET search_path = collate_tests;
 SET yb_test_collation = false;
@@ -317,8 +320,24 @@ CREATE INDEX tab5_id_idx ON tab5(id COLLATE "C" asc); -- ok;
 -- No index scan when collation does not match
 CREATE TABLE collate_filter_pushdown (k text COLLATE "C", v text, PRIMARY KEY(k hash));
 INSERT INTO collate_filter_pushdown (SELECT s, s FROM generate_series(1,1000) s);
+-- TODO(#29196): [plan-regression] Costs or row estimates change with yb_enable_cbo = on. The plan shape is the same.
+-- Output with yb_enable_cbo = on:
+--                                                     QUERY PLAN
+--    Index Scan using collate_filter_pushdown_pkey on collate_filter_pushdown  (cost=21.11..21.11 rows=1 width=64)
+--      Index Cond: (k = 'A'::text COLLATE "C")
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN SELECT * from collate_filter_pushdown where k = 'A' COLLATE "C"; -- should push down filter and result in Index scan.
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression] Costs or row estimates change with yb_enable_cbo = on. The plan shape is the same.
+-- Output with yb_enable_cbo = on:
+--                                   QUERY PLAN
+--    Seq Scan on collate_filter_pushdown  (cost=94.26..96.76 rows=1 width=64)
+--      Filter: (k = 'A'::text COLLATE "en_US")
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN SELECT * from collate_filter_pushdown where k = 'A' COLLATE "en_US"; -- should NOT push down filter and result in Seq scan.
+RESET yb_enable_cbo;
 
 -- test collation versions (to ensure that YB behaves as PG, update the logs
 -- when merging with future PG release because it makes error case changes).

@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression] 1 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 -- Create Tablespace API tests
 -- Negative test cases
 -- Create Tablespace should not work if neither LOCATION nor options
@@ -734,6 +737,13 @@ DROP TABLE foo;
 CREATE TABLE foo(id int primary key, val int);
 CREATE UNIQUE INDEX bad ON foo(id) INCLUDE (val) TABLESPACE far;
 CREATE UNIQUE INDEX good ON foo(id) INCLUDE (val) TABLESPACE near;
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: Index Only Scan -> Index Scan. Index good is no longer used (now foo_pkey).
+-- Output with yb_enable_cbo = on:
+--               QUERY PLAN
+--    Index Scan using foo_pkey on foo
+--      Index Cond: (id = 5)
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM foo WHERE id = 5;
             QUERY PLAN             
 -----------------------------------
@@ -741,6 +751,7 @@ EXPLAIN (COSTS OFF) SELECT * FROM foo WHERE id = 5;
    Index Cond: (id = 5)
 (2 rows)
 
+RESET yb_enable_cbo;
 DROP TABLE foo;
 DROP TABLESPACE far;
 DROP TABLESPACE near;

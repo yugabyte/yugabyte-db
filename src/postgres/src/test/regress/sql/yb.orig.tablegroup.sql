@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression] 1 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 --
 -- YB_TABLEGROUP Testsuite: Testing Statments for TABLEGROUP.
 --
@@ -193,7 +196,10 @@ SET default_tablespace = '';
 
 CREATE TABLE tgroup_test6 (col1 int, col2 int) TABLEGROUP grp3;
 \dgr+
+-- TODO(#29196): [plan-regression] Row order changes with yb_enable_cbo = on. Suggested fix: add ORDER BY.
+SET yb_enable_cbo = legacy_mode;
 \dgrt+
+RESET yb_enable_cbo;
 
 --
 -- Interactions with colocated database.

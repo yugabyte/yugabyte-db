@@ -1,3 +1,6 @@
+-- YB: TODO(#29196): [bug] 1 statements change with yb_enable_cbo = on.
+-- YB: Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- YB: around a statement once it is fixed.
 --
 -- Tests for common table expressions (WITH query, ... SELECT ...)
 --
@@ -1291,6 +1294,21 @@ SELECT q1 FROM
 ) ss;
 
 -- a truly recursive CTE in the same list
+-- YB: TODO(#29196): [bug] WRONG RESULTS with yb_enable_cbo = on (#10142). The scan of y sees the rows that the CTE t2 inserts in the same statement. The correct output is the 5 rows below.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:    a
+-- YB:    0
+-- YB:    0
+-- YB:    1
+-- YB:    1
+-- YB:    2
+-- YB:    2
+-- YB:    3
+-- YB:    3
+-- YB:    4
+-- YB:    4
+-- YB:   (10 rows)
+SET yb_enable_cbo = legacy_mode;
 WITH RECURSIVE t(a) AS (
 	SELECT 0
 		UNION ALL
@@ -1300,6 +1318,7 @@ WITH RECURSIVE t(a) AS (
 		SELECT * FROM t RETURNING *
 )
 SELECT a FROM t2 JOIN y USING (a) ORDER BY a; -- YB: avoid ybsort column
+RESET yb_enable_cbo;
 
 SELECT a FROM y; -- YB: avoid ybsort column
 

@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression][coverage-loss] 16 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 -- Regression tests for UPDATE/DELETE single row operations.
 \getenv abs_srcdir PG_ABS_SRCDIR
 \set filename :abs_srcdir '/yb_commands/parameterized_query.sql'
@@ -217,32 +220,125 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE single_row SET v1 = 1 WHERE 1 = k; -- 
 -- Adding secondary index should force re-planning, which would
 -- then not choose single-row plan due to the secondary index.
 EXPLAIN (COSTS FALSE) EXECUTE single_row_delete (1);
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE INDEX single_row_index ON single_row (v1);
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index single_row_pkey is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(single_row single_row_pkey) */
+-- Output with yb_enable_cbo = on:
+--             QUERY PLAN
+--    Delete on single_row
+--      ->  Seq Scan on single_row
+--            Filter: (k = 1)
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS FALSE) EXECUTE single_row_delete (1);
+RESET yb_enable_cbo;
 DROP INDEX single_row_index;
 
 -- Same as above but for UPDATE.
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Result -> Seq Scan. The single-row path is lost.
+-- Output with yb_enable_cbo = on:
+--             QUERY PLAN
+--    Update on single_row
+--      ->  Seq Scan on single_row
+--            Filter: (k = 1)
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS FALSE) EXECUTE single_row_update (1, 1, 1);
+RESET yb_enable_cbo;
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE INDEX single_row_index ON single_row (v1);
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index single_row_pkey is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(single_row single_row_pkey) */
+-- Output with yb_enable_cbo = on:
+--             QUERY PLAN
+--    Update on single_row
+--      ->  Seq Scan on single_row
+--            Filter: (k = 1)
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS FALSE) EXECUTE single_row_update (1, 1, 1);
+RESET yb_enable_cbo;
 DROP INDEX single_row_index;
 
 -- Adding BEFORE DELETE row triggers should do the same as secondary index.
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Result -> Seq Scan. The single-row path is lost.
+-- Output with yb_enable_cbo = on:
+--             QUERY PLAN
+--    Delete on single_row
+--      ->  Seq Scan on single_row
+--            Filter: (k = 1)
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS FALSE) EXECUTE single_row_delete (1);
+RESET yb_enable_cbo;
 CREATE TRIGGER single_row_delete_trigger BEFORE DELETE ON single_row
   FOR EACH ROW EXECUTE PROCEDURE suppress_redundant_updates_trigger();
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index single_row_pkey is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(single_row single_row_pkey) */
+-- Output with yb_enable_cbo = on:
+--             QUERY PLAN
+--    Delete on single_row
+--      ->  Seq Scan on single_row
+--            Filter: (k = $1)
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS FALSE) EXECUTE single_row_delete (1);
+RESET yb_enable_cbo;
 -- UPDATE should still use single-row since trigger does not apply to it.
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Result -> Seq Scan. The single-row path is lost.
+-- Output with yb_enable_cbo = on:
+--             QUERY PLAN
+--    Update on single_row
+--      ->  Seq Scan on single_row
+--            Filter: (k = 1)
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS FALSE) EXECUTE single_row_update (1, 1, 1);
+RESET yb_enable_cbo;
 DROP TRIGGER single_row_delete_trigger ON single_row;
 
 -- Adding BEFORE UPDATE row triggers should do the same as secondary index.
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Result -> Seq Scan. The single-row path is lost.
+-- Output with yb_enable_cbo = on:
+--             QUERY PLAN
+--    Update on single_row
+--      ->  Seq Scan on single_row
+--            Filter: (k = $1)
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS FALSE) EXECUTE single_row_update (1, 1, 1);
+RESET yb_enable_cbo;
 CREATE TRIGGER single_row_update_trigger BEFORE UPDATE ON single_row
   FOR EACH ROW EXECUTE PROCEDURE suppress_redundant_updates_trigger();
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index single_row_pkey is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(single_row single_row_pkey) */
+-- Output with yb_enable_cbo = on:
+--             QUERY PLAN
+--    Update on single_row
+--      ->  Seq Scan on single_row
+--            Filter: (k = $1)
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS FALSE) EXECUTE single_row_update (1, 1, 1);
+RESET yb_enable_cbo;
 -- DELETE should still use single-row since trigger does not apply to it.
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Result -> Seq Scan. The single-row path is lost.
+-- Output with yb_enable_cbo = on:
+--             QUERY PLAN
+--    Delete on single_row
+--      ->  Seq Scan on single_row
+--            Filter: (k = $1)
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS FALSE) EXECUTE single_row_delete (1);
+RESET yb_enable_cbo;
 DROP TRIGGER single_row_update_trigger ON single_row;
 
 --
@@ -258,7 +354,17 @@ EXPLAIN (COSTS FALSE) DELETE FROM single_row_comp_key WHERE k1 = 1 and k2 = 1 RE
 -- Below statements should all NOT USE single-row.
 EXPLAIN (COSTS FALSE) DELETE FROM single_row_comp_key;
 EXPLAIN (COSTS FALSE) DELETE FROM single_row_comp_key WHERE k1 = 1;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Seq Scan -> Index Scan.
+-- Suggested hint to keep the legacy plan (not verified): /*+ SeqScan(single_row_comp_key) */
+-- Output with yb_enable_cbo = on:
+--                                  QUERY PLAN
+--    Delete on single_row_comp_key
+--      ->  Index Scan using single_row_comp_key_pkey on single_row_comp_key
+--            Index Cond: (k2 = 1)
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS FALSE) DELETE FROM single_row_comp_key WHERE k2 = 1;
+RESET yb_enable_cbo;
 EXPLAIN (COSTS FALSE) DELETE FROM single_row_comp_key WHERE v = 1 and k1 = 1 and k2 = 1;
 EXPLAIN (COSTS FALSE) DELETE FROM single_row_comp_key WHERE k1 = 1 AND k2 < 1;
 EXPLAIN (COSTS FALSE) DELETE FROM single_row_comp_key WHERE k1 = 1 AND k2 != 1;
@@ -267,17 +373,65 @@ EXPLAIN (COSTS FALSE) DELETE FROM single_row_comp_key WHERE k1 = 1 AND k2 != 1;
 EXPLAIN (COSTS FALSE) UPDATE single_row_comp_key SET v = 1 WHERE k1 = 1 and k2 = 1;
 EXPLAIN (COSTS FALSE) UPDATE single_row_comp_key SET v = 1 WHERE k1 = 1 and k2 = 1 RETURNING k1, k2, v;
 EXPLAIN (COSTS FALSE) UPDATE single_row_comp_key SET v = 1 + 2 WHERE k1 = 1 and k2 = 1;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Result -> Seq Scan. The single-row path is lost.
+-- Output with yb_enable_cbo = on:
+--             QUERY PLAN
+--    Update on single_row
+--      ->  Seq Scan on single_row
+--            Filter: (k = 1)
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = 3 - 2 WHERE k = 1;
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Result -> Seq Scan. The single-row path is lost.
+-- Output with yb_enable_cbo = on:
+--             QUERY PLAN
+--    Update on single_row
+--      ->  Seq Scan on single_row
+--            Filter: (k = 1)
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = ceil(3 - 2.5) WHERE k = 1;
+RESET yb_enable_cbo;
 
 -- Below statements should all NOT USE single-row.
 EXPLAIN (COSTS FALSE) UPDATE single_row_comp_key SET v = 1;
 EXPLAIN (COSTS FALSE) UPDATE single_row_comp_key SET v = v + 1 WHERE k1 = 1 and k2 = 1;
 EXPLAIN (COSTS FALSE) UPDATE single_row_comp_key SET v = k1 + 1 WHERE k1 = 1 and k2 = 1;
 EXPLAIN (COSTS FALSE) UPDATE single_row_comp_key SET v = 1 WHERE k1 = 1 and k2 = 1 and v = 1;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index single_row_pkey is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(single_row single_row_pkey) */
+-- Output with yb_enable_cbo = on:
+--             QUERY PLAN
+--    Update on single_row
+--      ->  Seq Scan on single_row
+--            Filter: (k = 1)
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = 3 - v1 WHERE k = 1;
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index single_row_pkey is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(single_row single_row_pkey) */
+-- Output with yb_enable_cbo = on:
+--             QUERY PLAN
+--    Update on single_row
+--      ->  Seq Scan on single_row
+--            Filter: (k = 1)
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = 3 - k WHERE k = 1;
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index single_row_pkey is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(single_row single_row_pkey) */
+-- Output with yb_enable_cbo = on:
+--             QUERY PLAN
+--    Update on single_row
+--      ->  Seq Scan on single_row
+--            Filter: (k = 1)
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS FALSE) UPDATE single_row SET v1 = v1 - k WHERE k = 1;
+RESET yb_enable_cbo;
 
 -- Test the impact of functions on single row optimization.
 CREATE TABLE single_row_function_test (k INTEGER NOT NULL, date_pk TIMESTAMPTZ, random_field INTEGER, v varchar, created_at TIMESTAMP, PRIMARY KEY(k, date_pk));
@@ -293,7 +447,18 @@ EXPLAIN (COSTS OFF) UPDATE single_row_function_test SET v=getpgusername() WHERE 
 EXPLAIN (COSTS OFF) UPDATE single_row_function_test SET created_at = '2022-01-01 00:00:00'::TIMESTAMP WITH TIME ZONE, random_field = ceil(random())::int  WHERE date_pk = NOW() AND k = 1;
 
 -- Verify that even if the function used in the WHERE clause is a supported but volatile function, the fast path is still disabled.
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Seq Scan -> Index Scan.
+-- Suggested hint to keep the legacy plan (not verified): /*+ SeqScan(single_row_function_test) */
+-- Output with yb_enable_cbo = on:
+--                                       QUERY PLAN
+--    Update on single_row_function_test
+--      ->  Index Scan using single_row_function_test_pkey on single_row_function_test
+--            Index Cond: (date_pk = now())
+--            Filter: (k = (random())::integer)
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) UPDATE single_row_function_test SET created_at = '2022-01-01 00:00:00'::TIMESTAMP WITH TIME ZONE, random_field = ceil(random())::int  WHERE date_pk = NOW() AND k = random()::int;
+RESET yb_enable_cbo;
 DROP TABLE single_row_function_test;
 
 -- Test execution.

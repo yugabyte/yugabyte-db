@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression][coverage-loss] 1 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 --
 -- Yugabyte-owned test on ybgin index access method for things not covered
 -- elsewhere.
@@ -169,10 +172,32 @@ SELECT $$
 $$ AS query \gset
 \i :run_query
 -- UNION between '@@' selects
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Merge Append, Sort -> Append.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(vectors vectors_v_idx) IndexScan(vectors_1 vectors_v_idx) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (costs off) SELECT * FROM vectors WHERE v @@ 'a' UNION SELECT * FROM vectors WHERE v @@ 'c';
+--                                 QUERY PLAN
+--    Unique
+--      ->  Sort
+--            Sort Key: vectors.i, vectors.v
+--            ->  Append
+--                  ->  Index Scan using vectors_v_idx on vectors
+--                        Index Cond: (v @@ '''a'''::tsquery)
+--                  ->  Index Scan using vectors_v_idx on vectors vectors_1
+--                        Index Cond: (v @@ '''c'''::tsquery)
+--   (8 rows)
+--   SELECT * FROM vectors WHERE v @@ 'a' UNION SELECT * FROM vectors WHERE v @@ 'c';
+--    i |                  v
+--    1 | 'a':1 'bb':2 'ccc':3
+--    2 | 'a':2 'bb':1 'e':3 'i':4 'o':5 'u':6
+--    4 | 'a':1,2,3,4,5,6
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 SELECT $$
 :P SELECT * FROM vectors WHERE v @@ 'a' UNION SELECT * FROM vectors WHERE v @@ 'c';
 $$ AS query \gset
 \i :run_query
+RESET yb_enable_cbo;
 
 --
 -- Complicated query

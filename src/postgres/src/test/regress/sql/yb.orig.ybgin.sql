@@ -31,7 +31,11 @@ INSERT INTO vectors (v) VALUES
     (to_tsvector('simple', 'a bb ccc')),
     (to_tsvector('simple', 'bb a e i o u')),
     (to_tsvector('simple', 'ccd'));
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements in yb.orig.ybgin_misc. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE INDEX ON vectors USING ybgin (v); -- test ambuild
+RESET yb_enable_cbo;
 INSERT INTO vectors (v) VALUES
     (to_tsvector('simple', 'a a a a a a')),
     (to_tsvector('simple', 'cc')); -- test aminsert

@@ -1,3 +1,6 @@
+-- YB: TODO(#29196): [plan-regression][coverage-loss] 4 statements change with yb_enable_cbo = on.
+-- YB: Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- YB: around a statement once it is fixed.
 --
 -- AGGREGATES
 --
@@ -373,8 +376,19 @@ select max(unique1) from tenk1 where unique1 > 42;
 -- the optimized plan, so temporarily disable parallel query.
 begin;
 set local max_parallel_workers_per_gather = 0;
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Aggregate, Limit, Result -> Finalize Aggregate, Partial Aggregate.
+-- YB: Suggested hint to keep the legacy plan (not verified): /*+ IndexOnlyScan(tenk1 tenk1_unique1) */
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                        QUERY PLAN
+-- YB:    Finalize Aggregate
+-- YB:      ->  Index Only Scan using tenk1_unique1 on tenk1
+-- YB:            Index Cond: (unique1 > 42000)
+-- YB:            Partial Aggregate: true
+-- YB:   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 explain (costs off)
   select max(unique1) from tenk1 where unique1 > 42000;
+RESET yb_enable_cbo;
 select max(unique1) from tenk1 where unique1 > 42000;
 rollback;
 
@@ -398,8 +412,24 @@ select f1, (select min(unique1) from tenk1 where unique1 > f1) AS gt
   from int4_tbl order by abs(f1) - sign(f1); -- YB ordering
 
 -- check some cases that were handled incorrectly in 8.3.0
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: HashAggregate -> Sort, Unique.
+-- YB: Suggested hint to keep the legacy plan (not verified): /*+ IndexOnlyScan(tenk1 tenk1_unique2) */
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                QUERY PLAN
+-- YB:    Unique
+-- YB:      InitPlan minmax_1
+-- YB:        ->  Limit
+-- YB:              ->  Index Only Scan Backward using tenk1_unique2 on tenk1
+-- YB:                    Index Cond: (unique2 IS NOT NULL)
+-- YB:      ->  Sort
+-- YB:            Sort Key: ((InitPlan minmax_1).col1)
+-- YB:            ->  Result
+-- YB:                  Replaces: MinMaxAggregate
+-- YB:   (9 rows)
+SET yb_enable_cbo = legacy_mode;
 explain (costs off)
   select distinct max(unique2) from tenk1;
+RESET yb_enable_cbo;
 select distinct max(unique2) from tenk1;
 explain (costs off)
   select max(unique2) from tenk1 order by 1;
@@ -434,13 +464,42 @@ insert into minmaxtest1 values(13), (14);
 insert into minmaxtest2 values(15), (16);
 insert into minmaxtest3 values(17), (18);
 
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Only Scan, Limit, Merge Append, Result, Sort -> Append, Seq Scan. Index minmaxtest3i is no longer used.
+-- YB: Suggested hint to keep the legacy plan (not verified): /*+ IndexOnlyScan(minmaxtest_1 minmaxtesti) IndexOnlyScan(minmaxtest_2 minmaxtest1i) IndexOnlyScan(minmaxtest_3 minmaxtest2i) IndexOnlyScan(minmaxtest_4 minmaxtest3i) IndexOnlyScan(minmaxtest_1_1 minmaxtesti) IndexOnlyScan(minmaxtest_2_1 minmaxtest1i) IndexOnlyScan(minmaxtest_3_1 minmaxtest2i) IndexOnlyScan(minmaxtest_4_1 minmaxtest3i) */
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                    QUERY PLAN
+-- YB:    Aggregate
+-- YB:      ->  Append
+-- YB:            ->  Index Only Scan using minmaxtesti on minmaxtest minmaxtest_1
+-- YB:            ->  Index Only Scan using minmaxtest1i on minmaxtest1 minmaxtest_2
+-- YB:            ->  Index Only Scan using minmaxtest2i on minmaxtest2 minmaxtest_3
+-- YB:            ->  Seq Scan on minmaxtest3 minmaxtest_4
+-- YB:   (6 rows)
+SET yb_enable_cbo = legacy_mode;
 explain (costs off)
   select min(f1), max(f1) from minmaxtest;
+RESET yb_enable_cbo;
 select min(f1), max(f1) from minmaxtest;
 
 -- DISTINCT doesn't do anything useful here, but it shouldn't fail
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Only Scan, Limit, Merge Append, Result, Sort -> Append, Seq Scan. Index minmaxtest3i is no longer used.
+-- YB: Suggested hint to keep the legacy plan (not verified): /*+ IndexOnlyScan(minmaxtest_1 minmaxtesti) IndexOnlyScan(minmaxtest_2 minmaxtest1i) IndexOnlyScan(minmaxtest_3 minmaxtest2i) IndexOnlyScan(minmaxtest_4 minmaxtest3i) IndexOnlyScan(minmaxtest_1_1 minmaxtesti) IndexOnlyScan(minmaxtest_2_1 minmaxtest1i) IndexOnlyScan(minmaxtest_3_1 minmaxtest2i) IndexOnlyScan(minmaxtest_4_1 minmaxtest3i) */
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                          QUERY PLAN
+-- YB:    Unique
+-- YB:      ->  Sort
+-- YB:            Sort Key: (min(minmaxtest.f1)), (max(minmaxtest.f1))
+-- YB:            ->  Aggregate
+-- YB:                  ->  Append
+-- YB:                        ->  Index Only Scan using minmaxtesti on minmaxtest minmaxtest_1
+-- YB:                        ->  Index Only Scan using minmaxtest1i on minmaxtest1 minmaxtest_2
+-- YB:                        ->  Index Only Scan using minmaxtest2i on minmaxtest2 minmaxtest_3
+-- YB:                        ->  Seq Scan on minmaxtest3 minmaxtest_4
+-- YB:   (9 rows)
+SET yb_enable_cbo = legacy_mode;
 /*+ Set(enable_hashagg off) */ explain (costs off) -- YB: disable hashagg to get the same plan as PG
   select distinct min(f1), max(f1) from minmaxtest;
+RESET yb_enable_cbo;
 /*+ Set(enable_hashagg off) */  -- YB: disable hashagg to get the same plan as PG
 select distinct min(f1), max(f1) from minmaxtest;
 

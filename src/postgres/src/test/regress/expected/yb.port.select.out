@@ -1,3 +1,6 @@
+-- YB: TODO(#29196): [plan-regression][coverage-loss] 2 statements change with yb_enable_cbo = on.
+-- YB: Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- YB: around a statement once it is fixed.
 --
 -- SELECT
 --
@@ -821,6 +824,16 @@ select unique2 from onek2 where unique2 = 11 and stringu1 < 'B';
 (1 row)
 
 -- but if it's an update target, must retest anyway
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Bitmap Index Scan, YB Bitmap Table Scan. Index onek2_u2_prtl is no longer used.
+-- YB: Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(onek2 onek2_u2_prtl) */
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                      QUERY PLAN
+-- YB:    LockRows
+-- YB:      ->  YB Bitmap Table Scan on onek2
+-- YB:            ->  Bitmap Index Scan on onek2_u2_prtl
+-- YB:                  Index Cond: (unique2 = 11)
+-- YB:   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 explain (costs off)
 select unique2 from onek2 where unique2 = 11 and stringu1 < 'B' for update;
                    QUERY PLAN                   
@@ -831,6 +844,7 @@ select unique2 from onek2 where unique2 = 11 and stringu1 < 'B' for update;
          Storage Filter: (stringu1 < 'B'::name)
 (4 rows)
 
+RESET yb_enable_cbo;
 select unique2 from onek2 where unique2 = 11 and stringu1 < 'B' for update;
  unique2 
 ---------
@@ -871,6 +885,14 @@ select unique2 from onek2 where unique2 = 11 and stringu1 < 'B';
 
 RESET enable_indexscan;
 -- check multi-index cases too
+-- YB: TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan has fewer Bitmap Index Scan nodes.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                        QUERY PLAN
+-- YB:    YB Bitmap Table Scan on onek2
+-- YB:      Storage Filter: ((unique2 = 11) OR (unique1 = 0))
+-- YB:      ->  Bitmap Index Scan on onek2_u2_prtl
+-- YB:   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 explain (costs off)
 select unique1, unique2 from onek2
   where (unique2 = 11 or unique1 = 0) and stringu1 < 'B';
@@ -885,6 +907,7 @@ select unique1, unique2 from onek2
                Index Cond: (unique1 = 0)
 (7 rows)
 
+RESET yb_enable_cbo;
 select unique1, unique2 from onek2
   where (unique2 = 11 or unique1 = 0) and stringu1 < 'B';
  unique1 | unique2 

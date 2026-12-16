@@ -1,3 +1,6 @@
+-- YB: TODO(#29196): [plan-regression][coverage-loss] 12 statements change with yb_enable_cbo = on.
+-- YB: Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- YB: around a statement once it is fixed.
 --
 -- Test of Row-level security feature
 --
@@ -131,7 +134,25 @@ SELECT * FROM document TABLESAMPLE BERNOULLI(50) REPEATABLE(0)
   WHERE f_leak(dtitle) ORDER BY did;
 
 EXPLAIN (COSTS OFF) SELECT * FROM document WHERE f_leak(dtitle);
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: YB Batched Nested Loop -> Merge Join, Sort.
+-- YB: Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(uaccount uaccount_pkey) SeqScan(document) IndexScan(category category_pkey) */
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                               QUERY PLAN
+-- YB:    Merge Join
+-- YB:      Merge Cond: (document.cid = category.cid)
+-- YB:      InitPlan expr_1
+-- YB:        ->  Index Scan using uaccount_pkey on uaccount
+-- YB:              Index Cond: (pguser = CURRENT_USER)
+-- YB:      ->  Sort
+-- YB:            Sort Key: document.cid
+-- YB:            ->  Seq Scan on document
+-- YB:                  Storage Filter: (dlevel <= (InitPlan expr_1).col1)
+-- YB:                  Filter: f_leak(dtitle)
+-- YB:      ->  Index Scan using category_pkey on category
+-- YB:   (11 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM document NATURAL JOIN category WHERE f_leak(dtitle);
+RESET yb_enable_cbo;
 
 -- viewpoint from regress_rls_dave
 SET SESSION AUTHORIZATION regress_rls_dave;
@@ -139,7 +160,25 @@ SELECT * FROM document WHERE f_leak(dtitle) ORDER BY did;
 SELECT * FROM document NATURAL JOIN category WHERE f_leak(dtitle) ORDER BY did;
 
 EXPLAIN (COSTS OFF) SELECT * FROM document WHERE f_leak(dtitle);
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: YB Batched Nested Loop -> Merge Join, Sort.
+-- YB: Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(uaccount uaccount_pkey) SeqScan(document) IndexScan(category category_pkey) */
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                                       QUERY PLAN
+-- YB:    Merge Join
+-- YB:      Merge Cond: (document.cid = category.cid)
+-- YB:      InitPlan expr_1
+-- YB:        ->  Index Scan using uaccount_pkey on uaccount
+-- YB:              Index Cond: (pguser = CURRENT_USER)
+-- YB:      ->  Sort
+-- YB:            Sort Key: document.cid
+-- YB:            ->  Seq Scan on document
+-- YB:                  Storage Filter: ((cid <> 44) AND (cid <> 44) AND (cid < 50) AND (dlevel <= (InitPlan expr_1).col1))
+-- YB:                  Filter: f_leak(dtitle)
+-- YB:      ->  Index Scan using category_pkey on category
+-- YB:   (11 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM document NATURAL JOIN category WHERE f_leak(dtitle);
+RESET yb_enable_cbo;
 
 -- 44 would technically fail for both p2r and p1r, but we should get an error
 -- back from p1r for this because it sorts first
@@ -619,40 +658,162 @@ UPDATE t1 SET b = b WHERE f_leak(b) RETURNING *;
 UPDATE t1 SET b = b WHERE f_leak(b) RETURNING tableoid::regclass, *, t1;
 
 -- updates with from clause
+-- YB: TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan no longer has Materialize.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                           QUERY PLAN
+-- YB:    Update on t2
+-- YB:      ->  Nested Loop
+-- YB:            ->  Seq Scan on t2
+-- YB:                  Storage Filter: ((a = 3) AND ((a % 2) = 1))
+-- YB:                  Filter: f_leak(b)
+-- YB:            ->  Seq Scan on t3
+-- YB:                  Storage Filter: (a = 2)
+-- YB:                  Filter: f_leak(b)
+-- YB:   (8 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) UPDATE t2 SET b=t2.b FROM t3
 WHERE t2.a = 3 and t3.a = 2 AND f_leak(t2.b) AND f_leak(t3.b);
+RESET yb_enable_cbo;
 
 UPDATE t2 SET b=t2.b FROM t3
 WHERE t2.a = 3 and t3.a = 2 AND f_leak(t2.b) AND f_leak(t3.b);
 
+-- YB: TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan no longer has Materialize.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                              QUERY PLAN
+-- YB:    Update on t1
+-- YB:      Update on t1 t1_1
+-- YB:      Update on t2 t1_2
+-- YB:      Update on t3 t1_3
+-- YB:      ->  Nested Loop
+-- YB:            ->  Seq Scan on t2
+-- YB:                  Storage Filter: ((a = 3) AND ((a % 2) = 1))
+-- YB:                  Filter: f_leak(b)
+-- YB:            ->  Append
+-- YB:                  ->  Seq Scan on t1 t1_1
+-- YB:                        Storage Filter: ((a = 3) AND ((a % 2) = 0))
+-- YB:                        Filter: f_leak(b)
+-- YB:                  ->  Seq Scan on t2 t1_2
+-- YB:                        Storage Filter: ((a = 3) AND ((a % 2) = 0))
+-- YB:                        Filter: f_leak(b)
+-- YB:                  ->  Seq Scan on t3 t1_3
+-- YB:                        Storage Filter: ((a = 3) AND ((a % 2) = 0))
+-- YB:                        Filter: f_leak(b)
+-- YB:   (18 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) UPDATE t1 SET b=t1.b FROM t2
 WHERE t1.a = 3 and t2.a = 3 AND f_leak(t1.b) AND f_leak(t2.b);
+RESET yb_enable_cbo;
 
+-- YB: TODO(#29196): [plan-regression] The join order changes with yb_enable_cbo = on, so f_leak sees a different set of visible rows.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:   NOTICE:  f_leak => cde
+SET yb_enable_cbo = legacy_mode;
 UPDATE t1 SET b=t1.b FROM t2
 WHERE t1.a = 3 and t2.a = 3 AND f_leak(t1.b) AND f_leak(t2.b);
+RESET yb_enable_cbo;
 
+-- YB: TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan no longer has Materialize.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                              QUERY PLAN
+-- YB:    Update on t2
+-- YB:      ->  Nested Loop
+-- YB:            ->  Seq Scan on t2
+-- YB:                  Storage Filter: ((a = 3) AND ((a % 2) = 1))
+-- YB:                  Filter: f_leak(b)
+-- YB:            ->  Append
+-- YB:                  ->  Seq Scan on t1 t1_1
+-- YB:                        Storage Filter: ((a = 3) AND ((a % 2) = 0))
+-- YB:                        Filter: f_leak(b)
+-- YB:                  ->  Seq Scan on t2 t1_2
+-- YB:                        Storage Filter: ((a = 3) AND ((a % 2) = 0))
+-- YB:                        Filter: f_leak(b)
+-- YB:                  ->  Seq Scan on t3 t1_3
+-- YB:                        Storage Filter: ((a = 3) AND ((a % 2) = 0))
+-- YB:                        Filter: f_leak(b)
+-- YB:   (15 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) UPDATE t2 SET b=t2.b FROM t1
 WHERE t1.a = 3 and t2.a = 3 AND f_leak(t1.b) AND f_leak(t2.b);
+RESET yb_enable_cbo;
 
+-- YB: TODO(#29196): [plan-regression] The join order changes with yb_enable_cbo = on, so f_leak sees a different set of visible rows.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:   NOTICE:  f_leak => cde
+SET yb_enable_cbo = legacy_mode;
 UPDATE t2 SET b=t2.b FROM t1
 WHERE t1.a = 3 and t2.a = 3 AND f_leak(t1.b) AND f_leak(t2.b);
+RESET yb_enable_cbo;
 
 -- updates with from clause self join
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Merge Join, Sort -> Nested Loop.
+-- YB: Suggested hint to keep the legacy plan (not verified): /*+ Leading((t2_1 t2_2)) MergeJoin(t2_1 t2_2) SeqScan(t2_1) SeqScan(t2_2) */
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                           QUERY PLAN
+-- YB:    Update on t2 t2_1
+-- YB:      ->  Nested Loop
+-- YB:            Join Filter: (t2_1.b = t2_2.b)
+-- YB:            ->  Seq Scan on t2 t2_1
+-- YB:                  Storage Filter: ((a = 3) AND ((a % 2) = 1))
+-- YB:                  Filter: f_leak(b)
+-- YB:            ->  Seq Scan on t2 t2_2
+-- YB:                  Storage Filter: ((a = 3) AND ((a % 2) = 1))
+-- YB:                  Filter: f_leak(b)
+-- YB:   (9 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) UPDATE t2 t2_1 SET b = t2_2.b FROM t2 t2_2
 WHERE t2_1.a = 3 AND t2_2.a = t2_1.a AND t2_2.b = t2_1.b
 AND f_leak(t2_1.b) AND f_leak(t2_2.b) RETURNING *, t2_1, t2_2;
+RESET yb_enable_cbo;
 
 UPDATE t2 t2_1 SET b = t2_2.b FROM t2 t2_2
 WHERE t2_1.a = 3 AND t2_2.a = t2_1.a AND t2_2.b = t2_1.b
 AND f_leak(t2_1.b) AND f_leak(t2_2.b) RETURNING *, t2_1, t2_2;
 
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Merge Join, Sort -> Materialize, Nested Loop.
+-- YB: Suggested hint to keep the legacy plan (not verified): /*+ MergeJoin(t1_1_1 t1_1_2 t1_1_3 t1_2_1 t1_2_2 t1_2_3) SeqScan(t1_1_1) SeqScan(t1_1_2) SeqScan(t1_1_3) SeqScan(t1_2_1) SeqScan(t1_2_2) SeqScan(t1_2_3) */
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                 QUERY PLAN
+-- YB:    Update on t1 t1_1
+-- YB:      Update on t1 t1_1_1
+-- YB:      Update on t2 t1_1_2
+-- YB:      Update on t3 t1_1_3
+-- YB:      ->  Nested Loop
+-- YB:            Join Filter: (t1_2.b = t1_1.b)
+-- YB:            ->  Append
+-- YB:                  ->  Seq Scan on t1 t1_1_1
+-- YB:                        Storage Filter: ((a = 4) AND ((a % 2) = 0))
+-- YB:                        Filter: f_leak(b)
+-- YB:                  ->  Seq Scan on t2 t1_1_2
+-- YB:                        Storage Filter: ((a = 4) AND ((a % 2) = 0))
+-- YB:                        Filter: f_leak(b)
+-- YB:                  ->  Seq Scan on t3 t1_1_3
+-- YB:                        Storage Filter: ((a = 4) AND ((a % 2) = 0))
+-- YB:                        Filter: f_leak(b)
+-- YB:            ->  Materialize
+-- YB:                  ->  Append
+-- YB:                        ->  Seq Scan on t1 t1_2_1
+-- YB:                              Storage Filter: ((a = 4) AND ((a % 2) = 0))
+-- YB:                              Filter: f_leak(b)
+-- YB:                        ->  Seq Scan on t2 t1_2_2
+-- YB:                              Storage Filter: ((a = 4) AND ((a % 2) = 0))
+-- YB:                              Filter: f_leak(b)
+-- YB:                        ->  Seq Scan on t3 t1_2_3
+-- YB:                              Storage Filter: ((a = 4) AND ((a % 2) = 0))
+-- YB:                              Filter: f_leak(b)
+-- YB:   (27 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) UPDATE t1 t1_1 SET b = t1_2.b FROM t1 t1_2
 WHERE t1_1.a = 4 AND t1_2.a = t1_1.a AND t1_2.b = t1_1.b
 AND f_leak(t1_1.b) AND f_leak(t1_2.b) RETURNING *, t1_1, t1_2;
+RESET yb_enable_cbo;
 
+-- YB: TODO(#29196): [plan-regression] Row order changes with yb_enable_cbo = on. Suggested fix: add ORDER BY.
+SET yb_enable_cbo = legacy_mode;
 UPDATE t1 t1_1 SET b = t1_2.b FROM t1 t1_2
 WHERE t1_1.a = 4 AND t1_2.a = t1_1.a AND t1_2.b = t1_1.b
 AND f_leak(t1_1.b) AND f_leak(t1_2.b) RETURNING *, t1_1, t1_2;
+RESET yb_enable_cbo;
 
 RESET SESSION AUTHORIZATION;
 SET row_security TO OFF;
@@ -1152,10 +1313,38 @@ CREATE TABLE test_qual_pushdown (
 INSERT INTO test_qual_pushdown VALUES ('abc'),('def');
 
 SELECT * FROM y2 JOIN test_qual_pushdown ON (b = abc) WHERE f_leak(abc);
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Merge Join, Sort -> Hash, Hash Join.
+-- YB: Suggested hint to keep the legacy plan (not verified): /*+ Leading((y2 test_qual_pushdown)) MergeJoin(y2 test_qual_pushdown) SeqScan(y2) SeqScan(test_qual_pushdown) */
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                      QUERY PLAN
+-- YB:    Hash Join
+-- YB:      Hash Cond: (test_qual_pushdown.abc = y2.b)
+-- YB:      ->  Seq Scan on test_qual_pushdown
+-- YB:            Filter: f_leak(abc)
+-- YB:      ->  Hash
+-- YB:            ->  Seq Scan on y2
+-- YB:                  Storage Filter: (((a % 4) = 0) OR ((a % 3) = 0) OR ((a % 2) = 0))
+-- YB:   (7 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM y2 JOIN test_qual_pushdown ON (b = abc) WHERE f_leak(abc);
+RESET yb_enable_cbo;
 
 SELECT * FROM y2 JOIN test_qual_pushdown ON (b = abc) WHERE f_leak(b);
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Merge Join, Sort -> Hash, Hash Join.
+-- YB: Suggested hint to keep the legacy plan (not verified): /*+ Leading((y2 test_qual_pushdown)) MergeJoin(y2 test_qual_pushdown) SeqScan(y2) SeqScan(test_qual_pushdown) */
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                      QUERY PLAN
+-- YB:    Hash Join
+-- YB:      Hash Cond: (test_qual_pushdown.abc = y2.b)
+-- YB:      ->  Seq Scan on test_qual_pushdown
+-- YB:      ->  Hash
+-- YB:            ->  Seq Scan on y2
+-- YB:                  Storage Filter: (((a % 4) = 0) OR ((a % 3) = 0) OR ((a % 2) = 0))
+-- YB:                  Filter: f_leak(b)
+-- YB:   (7 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM y2 JOIN test_qual_pushdown ON (b = abc) WHERE f_leak(b);
+RESET yb_enable_cbo;
 
 DROP TABLE test_qual_pushdown;
 

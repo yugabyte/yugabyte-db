@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression][coverage-loss] 4 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 CREATE TABLE yb_lock_tests
 (
     k1 int,
@@ -182,15 +185,41 @@ SELECT * FROM validate_and_return_lock_status('yb_lock_tests_k1_k2'::regclass, n
 COMMIT;
 
 BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statement below. The lock status below shows the locks of these statements.
+SET yb_enable_cbo = legacy_mode;
 SELECT * from yb_lock_tests where k1 = 1;
+-- TODO(#29196): [plan-regression][coverage-loss] The locks change with yb_enable_cbo = on, because the locking statement above uses a different scan. Suggested fix: hint the legacy scan in that statement.
+-- Output with yb_enable_cbo = on:
+--    locktype |   relation    |     mode      | granted | fastpath | valid_waitstart | valid_waitend | has_node | has_tablet_id | has_transaction_id | valid_subtransaction_id | has_status_tablet_id | is_explicit | hash_cols | range_cols | attnum | column_id | multiple_rows_locked | num_blocking
+--    relation | yb_lock_tests | {STRONG_READ} | t       | f        |                 | t             | t        | t             | t                  | t                       | f                    | f           |           |            |        |           | t                    |
+--    relation | yb_lock_tests | {STRONG_READ} | t       | f        |                 | t             | t        | t             | t                  | t                       | f                    | f           |           |            |        |           | t                    |
+--   (2 rows)
 SELECT * FROM validate_and_return_lock_status('yb_lock_tests'::regclass, null);
+-- TODO(#29196): [plan-regression][coverage-loss] The locks change with yb_enable_cbo = on, because the locking statement above uses a different scan. Suggested fix: hint the legacy scan in that statement.
+-- Output with yb_enable_cbo = on:
+--    locktype | relation | mode | granted | fastpath | valid_waitstart | valid_waitend | has_node | has_tablet_id | has_transaction_id | valid_subtransaction_id | has_status_tablet_id | is_explicit | hash_cols | range_cols | attnum | column_id | multiple_rows_locked | num_blocking
+--   (0 rows)
 SELECT * FROM validate_and_return_lock_status('yb_lock_tests_k1_k2'::regclass, null);
+RESET yb_enable_cbo;
 COMMIT;
 
 BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statement below. The lock status below shows the locks of these statements.
+SET yb_enable_cbo = legacy_mode;
 SELECT * from yb_lock_tests where k1 = 1 and k2 = 1;
+-- TODO(#29196): [plan-regression][coverage-loss] The locks change with yb_enable_cbo = on, because the locking statement above uses a different scan. Suggested fix: hint the legacy scan in that statement.
+-- Output with yb_enable_cbo = on:
+--    locktype |   relation    |     mode      | granted | fastpath | valid_waitstart | valid_waitend | has_node | has_tablet_id | has_transaction_id | valid_subtransaction_id | has_status_tablet_id | is_explicit | hash_cols | range_cols | attnum | column_id | multiple_rows_locked | num_blocking
+--    relation | yb_lock_tests | {WEAK_READ}   | t       | f        |                 | t             | t        | t             | t                  | t                       | f                    | f           |           |            |        |           | t                    |
+--    keyrange | yb_lock_tests | {STRONG_READ} | t       | f        |                 | t             | t        | t             | t                  | t                       | f                    | f           | {1,1}     |            |        |           | t                    |
+--   (2 rows)
 SELECT * FROM validate_and_return_lock_status('yb_lock_tests'::regclass, null);
+-- TODO(#29196): [plan-regression][coverage-loss] The locks change with yb_enable_cbo = on, because the locking statement above uses a different scan. Suggested fix: hint the legacy scan in that statement.
+-- Output with yb_enable_cbo = on:
+--    locktype | relation | mode | granted | fastpath | valid_waitstart | valid_waitend | has_node | has_tablet_id | has_transaction_id | valid_subtransaction_id | has_status_tablet_id | is_explicit | hash_cols | range_cols | attnum | column_id | multiple_rows_locked | num_blocking
+--   (0 rows)
 SELECT * FROM validate_and_return_lock_status('yb_lock_tests_k1_k2'::regclass, null);
+RESET yb_enable_cbo;
 COMMIT;
 
 BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE;

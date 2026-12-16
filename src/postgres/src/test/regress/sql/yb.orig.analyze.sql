@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression] 10 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 -- avoid bit-exact output here because operations may not be bit-exact.
 SET extra_float_digits = 0;
 
@@ -27,11 +30,56 @@ ORDER BY
   relname, staattnum;
 
 -- Explain queries without statistics
+-- TODO(#29196): [plan-regression] Costs or row estimates change with yb_enable_cbo = on. The plan shape is the same.
+-- Output with yb_enable_cbo = on:
+--                         QUERY PLAN
+--    Seq Scan on x  (cost=87.15..87.15 rows=1000 width=36)
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN SELECT * FROM x;
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression] Costs or row estimates change with yb_enable_cbo = on. The plan shape is the same.
+-- Output with yb_enable_cbo = on:
+--                         QUERY PLAN
+--    Seq Scan on y  (cost=87.15..87.15 rows=1000 width=36)
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN SELECT * FROM y;
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression] Costs or row estimates change with yb_enable_cbo = on. The plan shape is the same.
+-- Output with yb_enable_cbo = on:
+--                            QUERY PLAN
+--    HashAggregate  (cost=88.89..90.89 rows=200 width=32)
+--      Group Key: b
+--      ->  Seq Scan on y  (cost=86.39..86.39 rows=1000 width=32)
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN SELECT DISTINCT b FROM y;
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: Index Scan, YB Batched Nested Loop -> Hash, Hash Join, Seq Scan. Index y_pkey is no longer used.
+-- Output with yb_enable_cbo = on:
+--                               QUERY PLAN
+--    Hash Join  (cost=186.80..200.55 rows=1000 width=72)
+--      Hash Cond: (x.a = y.a)
+--      ->  Seq Scan on x  (cost=87.15..87.15 rows=1000 width=36)
+--      ->  Hash  (cost=87.15..87.15 rows=1000 width=36)
+--            ->  Seq Scan on y  (cost=87.15..87.15 rows=1000 width=36)
+--   (5 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN SELECT * FROM x, y WHERE x.a = y.a;
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: Index Scan, YB Batched Nested Loop -> Hash, Hash Join, Seq Scan. Index x_pkey is no longer used.
+-- Output with yb_enable_cbo = on:
+--                               QUERY PLAN
+--    Hash Join  (cost=186.80..200.55 rows=1000 width=72)
+--      Hash Cond: (y.a = x.a)
+--      ->  Seq Scan on y  (cost=87.15..87.15 rows=1000 width=36)
+--      ->  Hash  (cost=87.15..87.15 rows=1000 width=36)
+--            ->  Seq Scan on x  (cost=87.15..87.15 rows=1000 width=36)
+--   (5 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN SELECT * FROM y, x WHERE x.a = y.a;
+RESET yb_enable_cbo;
 
 ANALYZE x, y;
 
@@ -51,11 +99,56 @@ ORDER BY
   relname, staattnum;
 
 -- Explain queries with statistics
+-- TODO(#29196): [plan-regression] Costs or row estimates change with yb_enable_cbo = on. The plan shape is the same.
+-- Output with yb_enable_cbo = on:
+--                        QUERY PLAN
+--    Seq Scan on x  (cost=22.75..22.75 rows=25 width=6)
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN SELECT * FROM x;
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression] Costs or row estimates change with yb_enable_cbo = on. The plan shape is the same.
+-- Output with yb_enable_cbo = on:
+--                          QUERY PLAN
+--    Seq Scan on y  (cost=92.72..2294.12 rows=25000 width=8)
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN SELECT * FROM y;
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression] Costs or row estimates change with yb_enable_cbo = on. The plan shape is the same.
+-- Output with yb_enable_cbo = on:
+--                             QUERY PLAN
+--    HashAggregate  (cost=2261.26..2261.28 rows=2 width=4)
+--      Group Key: b
+--      ->  Seq Scan on y  (cost=88.91..2198.76 rows=25000 width=4)
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN SELECT DISTINCT b FROM y;
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression] Costs or row estimates change with yb_enable_cbo = on. The plan shape is the same.
+-- Output with yb_enable_cbo = on:
+--                                  QUERY PLAN
+--    YB Batched Nested Loop Join  (cost=48.74..48.75 rows=25 width=14)
+--      Join Filter: (y.a = x.a)
+--      ->  Seq Scan on x  (cost=22.75..22.75 rows=25 width=6)
+--      ->  Index Scan using y_pkey on y  (cost=26.00..26.00 rows=25 width=8)
+--            Index Cond: (a = ANY (ARRAY[x.a, $1, $2, ..., $1023]))
+--   (5 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN SELECT * FROM x, y WHERE x.a = y.a;
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression] Costs or row estimates change with yb_enable_cbo = on. The plan shape is the same.
+-- Output with yb_enable_cbo = on:
+--                                  QUERY PLAN
+--    YB Batched Nested Loop Join  (cost=48.74..48.75 rows=25 width=14)
+--      Join Filter: (x.a = y.a)
+--      ->  Seq Scan on x  (cost=22.75..22.75 rows=25 width=6)
+--      ->  Index Scan using y_pkey on y  (cost=26.00..26.00 rows=25 width=8)
+--            Index Cond: (a = ANY (ARRAY[x.a, $1, $2, ..., $1023]))
+--   (5 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN SELECT * FROM y, x WHERE x.a = y.a;
+RESET yb_enable_cbo;
 
 -- Modify tables
 INSERT INTO x VALUES (25, 'Z');

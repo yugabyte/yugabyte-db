@@ -223,9 +223,10 @@ std::optional<std::string> FindGUCValue(
   return result;
 }
 
-// Auto analyze flag can have different defaults based on other flags like
-// older (deprecated) auto analyze flags or the cbo flags. In any case, an explict
-// user set flag value should be respected as-is.
+// ysql_enable_auto_analyze defaults to true and ysql_yb_enable_cbo defaults to on. The legacy cost
+// models behave less predictably once ANALYZE has run. Auto analyze is therefore turned off when
+// the user sets a cost model other than on. An explicitly set ysql_enable_auto_analyze is kept.
+// Turning auto analyze off does not remove the statistics already collected.
 void AdjustAutoAnalyzeFlagIfNeeded() {
   // If the auto analyze flag is explictly set, do not change it.
   if (!google::GetCommandLineFlagInfoOrDie("ysql_enable_auto_analyze").is_default) {
@@ -234,45 +235,34 @@ void AdjustAutoAnalyzeFlagIfNeeded() {
     return;
   }
 
-  // When we change ysql_yb_enable_cbo to default on, we need to update the logic here, so adding
-  // a DCHECK to catch this situation.
-  DCHECK(
-      !(google::GetCommandLineFlagInfoOrDie("ysql_yb_enable_cbo").is_default &&
-        FLAGS_ysql_yb_enable_cbo == "on"));
-
-  // If ysql_yb_enable_cbo was explicitly set by user, then ysql_enable_auto_analyze flag is set to
-  // true whenever it is on. The reasoning is that CBO in legacy mode
-  // can have more unpredictable behavior when ANALYZE is run, so we don't want to run ANALYZE
-  // automatically.
-  bool cbo_flag_on = false;
+  bool cbo_flag_not_on = false;
   std::string cbo_reason = "";
   const std::vector<std::string> cbo_on_values = {"on", "true", "1", "yes"};
   if (!google::GetCommandLineFlagInfoOrDie("ysql_yb_enable_cbo").is_default) {
     if (std::find(
             cbo_on_values.begin(), cbo_on_values.end(),
-            yb::ToLowerCase(FLAGS_ysql_yb_enable_cbo)) != cbo_on_values.end()) {
-      cbo_flag_on = true;
+            yb::ToLowerCase(FLAGS_ysql_yb_enable_cbo)) == cbo_on_values.end()) {
+      cbo_flag_not_on = true;
       cbo_reason = "ysql_yb_enable_cbo flag was explicitly set by user to '" +
                    FLAGS_ysql_yb_enable_cbo + "'";
     }
   } else {
-    // If ysql_pg_conf_csv contains yb_enable_cbo=on, then ysql_enable_auto_analyze is set to true.
-    // Note that ysql_pg_conf_csv has lower precedence than user-set ysql_yb_enable_cbo.
+    // ysql_pg_conf_csv has lower precedence than a user-set ysql_yb_enable_cbo.
     std::vector<std::string> user_configs;
     std::optional<std::string> cbo_guc_value;
     if (!FLAGS_ysql_pg_conf_csv.empty() &&
         ReadCSVValues(FLAGS_ysql_pg_conf_csv, &user_configs).ok() &&
         (cbo_guc_value = FindGUCValue("yb_enable_cbo", user_configs)).has_value() &&
-        std::find(cbo_on_values.begin(), cbo_on_values.end(), cbo_guc_value.value()) !=
+        std::find(cbo_on_values.begin(), cbo_on_values.end(), cbo_guc_value.value()) ==
             cbo_on_values.end()) {
-      cbo_flag_on = true;
+      cbo_flag_not_on = true;
       cbo_reason = "yb_enable_cbo was set to " + cbo_guc_value.value() + " in ysql_pg_conf_csv";
     }
   }
 
-  if (cbo_flag_on) {
+  if (cbo_flag_not_on) {
     google::SetCommandLineOptionWithMode(
-      "ysql_enable_auto_analyze", "true", google::SET_FLAG_IF_DEFAULT);
+      "ysql_enable_auto_analyze", "false", google::SET_FLAG_IF_DEFAULT);
     LOG(INFO) << "Flag: ysql_yb_enable_auto_analyze was auto-set to "
               << FLAGS_ysql_enable_auto_analyze << " because " << cbo_reason;
     return;

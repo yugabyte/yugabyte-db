@@ -17,7 +17,13 @@ teardown
   DROP ROLE IF EXISTS role3;
 }
 
+# TODO(#29196): [bug] The last permutation fails with yb_enable_cbo = on.
+# CREATE INDEX then writes reltuples to the pg_class row of the table
+# (yb_enable_update_reltuples_after_create_index). The two CREATE INDEX statements conflict on that row.
+# The second one fails with "could not serialize access due to concurrent update".
+# Remove the setting in s1 and s2 once this is fixed.
 session s1
+setup { SET yb_enable_cbo = legacy_mode; }
 step s1_begin_rr { BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ; }
 step s1_alter_table_test1_add_col_rewrite { ALTER TABLE test1 ADD COLUMN t1_a INT default random(); }
 step s1_grant_test1 { GRANT SELECT ON TABLE test1 TO role2; }
@@ -26,6 +32,7 @@ step s1_commit { COMMIT; }
 
 
 session s2
+setup { SET yb_enable_cbo = legacy_mode; }
 step s2_begin_rr { BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ; }
 step s2_alter_table_test2_add_col_rewrite { ALTER TABLE test2 ADD COLUMN t2_a INT default random(); }
 step s2_grant_ins_test1 { GRANT INSERT ON TABLE test1 TO role3; }

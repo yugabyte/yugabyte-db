@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression][coverage-loss] 1 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 --
 -- Test index scan using both hash code and row comparison filter.
 --
@@ -17,7 +20,34 @@ SELECT * FROM hashcode_rowfilter
 \set filter 'row(i, yb_hash_code(k)) > row(1, yb_hash_code(4))'
 \set query 'SELECT * FROM hashcode_rowfilter WHERE :filter ORDER BY j'
 \set is '/*+IndexScan(hashcode_rowfilter)*/'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Seq Scan -> Index Only Scan.
+-- Suggested hint to keep the legacy plan (not verified): /*+ SeqScan(hashcode_rowfilter) */ | /*+ IndexScan(hashcode_rowfilter hashcode_rowfilter_k_j_i_idx) */
+-- Output with yb_enable_cbo = on:
+--                                      QUERY PLAN
+--    Sort
+--      Sort Key: j
+--      ->  Index Only Scan using hashcode_rowfilter_k_j_i_idx on hashcode_rowfilter
+--            Index Cond: (i >= 1)
+--            Filter: (ROW(i, yb_hash_code(k)) > ROW(1, 40623))
+--   (5 rows)
+--                                   QUERY PLAN
+--    Sort
+--      Sort Key: j
+--      ->  Index Scan using hashcode_rowfilter_k_j_i_idx on hashcode_rowfilter
+--            Index Cond: (i >= 1)
+--            Filter: (ROW(i, yb_hash_code(k)) > ROW(1, 40623))
+--   (5 rows)
+--    i | j | k
+--    2 | 3 | 4
+--    3 | 4 | 5
+--   (2 rows)
+--    i | j | k
+--    2 | 3 | 4
+--    3 | 4 | 5
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 :explain :query; :explain :is :query; :query; :is :query;
+RESET yb_enable_cbo;
 
 --
 -- Test index scan where filter is too large.

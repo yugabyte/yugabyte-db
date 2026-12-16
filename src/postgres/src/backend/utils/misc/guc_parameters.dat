@@ -4205,7 +4205,7 @@
   short_desc => 'Enable YB cost model.',
   flags => 'GUC_EXPLAIN',
   variable => 'yb_enable_cbo',
-  boot_val => 'YB_COST_MODEL_LEGACY',
+  boot_val => 'YB_COST_MODEL_ON',
   options => 'yb_cost_model_options',
   assign_hook => 'assign_yb_enable_cbo',
 },

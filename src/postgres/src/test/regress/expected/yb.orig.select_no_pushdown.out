@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression][coverage-loss] 4 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 -- Test disabled expression pushdown in scans
 SET yb_enable_expression_pushdown to off;
 -- For environment independent output of timestamps
@@ -163,6 +166,15 @@ SELECT * FROM pushdown_test WHERE CASE WHEN i1 % 2 = 0 THEN ts1 < '2021-11-12' W
 (0 rows)
 
 -- Aggregates
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Seq Scan -> Index Only Scan.
+-- Suggested hint to keep the legacy plan (not verified): /*+ SeqScan(pushdown_test) */
+-- Output with yb_enable_cbo = on:
+--                              QUERY PLAN
+--    Finalize Aggregate
+--      ->  Index Only Scan using pushdown_test_pkey on pushdown_test
+--            Partial Aggregate: true
+--   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS FALSE) SELECT count(*) FROM pushdown_test;
            QUERY PLAN            
 ---------------------------------
@@ -171,6 +183,7 @@ EXPLAIN (COSTS FALSE) SELECT count(*) FROM pushdown_test;
          Partial Aggregate: true
 (3 rows)
 
+RESET yb_enable_cbo;
 EXPLAIN (COSTS FALSE) SELECT count(*) FROM pushdown_test WHERE i1 = 1;
            QUERY PLAN            
 ---------------------------------
@@ -243,7 +256,19 @@ SELECT * FROM pushdown_test WHERE t1 = concat('value', i1::text);
 (1 row)
 
 -- Index scan
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE INDEX pushdown_test_i1 ON pushdown_test(i1);
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index pushdown_test_i1 is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(pushdown_test pushdown_test_i1) */
+-- Output with yb_enable_cbo = on:
+--           QUERY PLAN
+--    Seq Scan on pushdown_test
+--      Filter: (i1 = 1)
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS FALSE) SELECT * FROM pushdown_test WHERE i1 = 1;
                      QUERY PLAN                     
 ----------------------------------------------------
@@ -251,6 +276,15 @@ EXPLAIN (COSTS FALSE) SELECT * FROM pushdown_test WHERE i1 = 1;
    Index Cond: (i1 = 1)
 (2 rows)
 
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index pushdown_test_i1 is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(pushdown_test pushdown_test_i1) */
+-- Output with yb_enable_cbo = on:
+--                      QUERY PLAN
+--    Seq Scan on pushdown_test
+--      Filter: ((i1 = 1) AND (t1 = 'value1'::text))
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS FALSE) SELECT * FROM pushdown_test WHERE i1 = 1 AND t1 = 'value1';
                      QUERY PLAN                     
 ----------------------------------------------------
@@ -259,6 +293,7 @@ EXPLAIN (COSTS FALSE) SELECT * FROM pushdown_test WHERE i1 = 1 AND t1 = 'value1'
    Filter: (t1 = 'value1'::text)
 (3 rows)
 
+RESET yb_enable_cbo;
 SELECT * FROM pushdown_test WHERE i1 = 1;
  k | i1 |   t1   |           ts1            |             ts2              |  r1   |     a1      
 ---+----+--------+--------------------------+------------------------------+-------+-------------
@@ -648,6 +683,22 @@ INSERT INTO tlateral1 SELECT i, i % 25, to_char(i % 4, 'FM0000') FROM generate_s
 CREATE TABLE tlateral2 (a int, b int, c varchar);
 INSERT INTO tlateral2 SELECT i % 25, i, to_char(i % 4, 'FM0000') FROM generate_series(0, 599, 3) i;
 ANALYZE tlateral1, tlateral2;
+-- TODO(#29196): [plan-regression] Plan output changes with yb_enable_cbo = on. The node types are the same. Join order, conditions or counters differ.
+-- Output with yb_enable_cbo = on:
+--                                    QUERY PLAN
+--    Sort
+--      Sort Key: t1.a
+--      ->  Nested Loop Left Join
+--            ->  Seq Scan on tlateral1 t1
+--                  Filter: (b = 0)
+--            ->  Hash Join
+--                  Hash Cond: ((t3.b = t2.a) AND ((t3.c)::text = (t2.c)::text))
+--                  ->  Seq Scan on tlateral2 t3
+--                  ->  Hash
+--                        ->  Seq Scan on tlateral1 t2
+--                              Filter: (t1.a = a)
+--   (11 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS FALSE) SELECT * FROM tlateral1 t1 LEFT JOIN LATERAL (SELECT t2.a AS t2a, t2.c AS t2c, t2.b AS t2b, t3.b AS t3b, least(t1.a,t2.a,t3.b) FROM tlateral1 t2 JOIN tlateral2 t3 ON (t2.a = t3.b AND t2.c = t3.c)) ss ON t1.a = ss.t2a WHERE t1.b = 0 ORDER BY t1.a;
                                  QUERY PLAN                                 
 ----------------------------------------------------------------------------
@@ -664,6 +715,7 @@ EXPLAIN (COSTS FALSE) SELECT * FROM tlateral1 t1 LEFT JOIN LATERAL (SELECT t2.a 
                      ->  Seq Scan on tlateral2 t3
 (11 rows)
 
+RESET yb_enable_cbo;
 SELECT * FROM tlateral1 t1 LEFT JOIN LATERAL (SELECT t2.a AS t2a, t2.c AS t2c, t2.b AS t2b, t3.b AS t3b, least(t1.a,t2.a,t3.b) FROM tlateral1 t2 JOIN tlateral2 t3 ON (t2.a = t3.b AND t2.c = t3.c)) ss ON t1.a = ss.t2a WHERE t1.b = 0 ORDER BY t1.a;
   a  | b |  c   | t2a | t2c  | t2b | t3b | least 
 -----+---+------+-----+------+-----+-----+-------

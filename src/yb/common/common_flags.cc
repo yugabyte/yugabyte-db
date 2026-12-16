@@ -464,7 +464,7 @@ DEFINE_RUNTIME_PG_FLAG(int32, yb_test_notify_queue_max_pages, 0,
 DEFINE_RUNTIME_AUTO_bool(ysql_enable_auto_analyze_infra, kLocalPersisted, false, true,
     "Enable the infra required for Auto Analyze");
 
-DEFINE_RUNTIME_bool(ysql_enable_auto_analyze, false,
+DEFINE_RUNTIME_bool(ysql_enable_auto_analyze, true,
     "Enable Auto Analyze to automatically trigger ANALYZE for updating table statistics of tables "
     "which have changed more than a configurable threshold.");
 

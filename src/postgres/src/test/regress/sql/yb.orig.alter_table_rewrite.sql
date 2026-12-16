@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression][coverage-loss] 6 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 --
 -- ALTER TABLE with table rewrite tests.
 --
@@ -27,10 +30,14 @@ INSERT INTO table_rewrite_test1 (a, b, c, e, f, username)
 -- 1. check constraint.
 ALTER TABLE table_rewrite_test1 ADD CONSTRAINT a_check CHECK(a > 0);
 -- 2. indexes.
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE UNIQUE INDEX test_index ON table_rewrite_test1(b)
     TABLESPACE test_tablespace;
 CREATE INDEX test_index2 ON table_rewrite_test1((e * 2))
     TABLESPACE test_tablespace;
+RESET yb_enable_cbo;
 -- 3. foreign key constraint.
 CREATE TABLE table_rewrite_test1_fk2(a int REFERENCES table_rewrite_test1(b));
 -- 4. dependent view.
@@ -59,11 +66,15 @@ GRANT SELECT ON table_rewrite_test1 TO user1;
 CREATE STATISTICS s1(dependencies) ON a, b FROM table_rewrite_test1;
 -- perform several table rewrite operations.
 ALTER TABLE table_rewrite_test1 ADD COLUMN h SERIAL, ADD COLUMN i BIGSERIAL;
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 ALTER TABLE table_rewrite_test1
     ADD COLUMN j timestamp DEFAULT clock_timestamp() NOT NULL,
     DROP CONSTRAINT table_rewrite_test1_pkey;
 ALTER TABLE table_rewrite_test1 ADD PRIMARY KEY(a DESC);
 ALTER TABLE table_rewrite_test1 ALTER c TYPE int USING LENGTH(c);
+RESET yb_enable_cbo;
 -- verify table data.
 SELECT a, b, username, c, d, e, f, g, h, i FROM table_rewrite_test1 ORDER BY a;
 -- verify that we preserved dependent objects.
@@ -71,9 +82,27 @@ SELECT a, b, username, c, d, e, f, g, h, i FROM table_rewrite_test1 ORDER BY a;
 \d test_index;
 \d test_index2;
 SELECT * FROM table_rewrite_test1_view ORDER BY a;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index test_index is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(table_rewrite_test1 test_index) */
+-- Output with yb_enable_cbo = on:
+--                                 QUERY PLAN
+--    Seq Scan on table_rewrite_test1  (cost=21.07..21.07 rows=1 width=72)
+--      Storage Filter: (b = 3)
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN SELECT a, b, username, c, d, e, f, g, h, i FROM table_rewrite_test1 WHERE b = 3;
+RESET yb_enable_cbo;
 SELECT a, b, username, c, d, e, f, g, h, i FROM table_rewrite_test1 WHERE b = 3;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index test_index2 is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(table_rewrite_test1 test_index2) */
+-- Output with yb_enable_cbo = on:
+--                                 QUERY PLAN
+--    Seq Scan on table_rewrite_test1  (cost=21.07..21.07 rows=1 width=72)
+--      Storage Filter: ((e * 2) = 20)
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN SELECT a, b, username, c, d, e, f, g, h, i FROM table_rewrite_test1 WHERE e * 2 = 20;
+RESET yb_enable_cbo;
 SELECT a, b, username, c, d, e, f, g, h, i FROM table_rewrite_test1 WHERE e * 2 = 20;
 -- verify PK constraint.
 INSERT INTO table_rewrite_test1(a, f) VALUES (3, 4); -- should fail.
@@ -110,13 +139,33 @@ DROP USER user1;
 CREATE TABLE test_partitioned(a int, PRIMARY KEY (a ASC), b text) PARTITION BY RANGE (a);
 CREATE TABLE test_partitioned_part1 PARTITION OF test_partitioned FOR VALUES FROM (1) TO (6);
 CREATE TABLE test_partitioned_part2 PARTITION OF test_partitioned FOR VALUES FROM (6) TO (11);
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE INDEX test_partitioned_index ON test_partitioned(b);
+RESET yb_enable_cbo;
 INSERT INTO test_partitioned VALUES(generate_series(1, 10), 'text');
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 ALTER TABLE test_partitioned ADD COLUMN c SERIAL, ALTER COLUMN b TYPE int USING length(b);
 ALTER TABLE test_partitioned DROP CONSTRAINT test_partitioned_pkey;
 ALTER TABLE test_partitioned ADD PRIMARY KEY (a ASC);
+RESET yb_enable_cbo;
 SELECT * FROM test_partitioned;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index test_partitioned_part1_b_idx, test_partitioned_part2_b_idx is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(test_partitioned_1 test_partitioned_part1_b_idx) IndexScan(test_partitioned_2 test_partitioned_part2_b_idx) */
+-- Output with yb_enable_cbo = on:
+--                            QUERY PLAN
+--    Append
+--      ->  Seq Scan on test_partitioned_part1 test_partitioned_1
+--            Storage Filter: (b = 4)
+--      ->  Seq Scan on test_partitioned_part2 test_partitioned_2
+--            Storage Filter: (b = 4)
+--   (5 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM test_partitioned WHERE b = 4;
+RESET yb_enable_cbo;
 SELECT * FROM test_partitioned WHERE b = 4;
 
 -- Test table rewrite on temp tables.
@@ -248,14 +297,38 @@ CREATE TABLE include_pk (id int, v1 int, v2 int);
 INSERT INTO include_pk VALUES (1, 11, 111), (2, 22, 222);
 ALTER TABLE include_pk ADD PRIMARY KEY (id) INCLUDE (v1, v2);
 INSERT INTO include_pk VALUES (3, 11, 111);
+-- TODO(#29196): [plan-regression] Costs or row estimates change with yb_enable_cbo = on. The plan shape is the same.
+-- Output with yb_enable_cbo = on:
+--                                        QUERY PLAN
+--    Index Scan using include_pk_pkey on include_pk  (cost=21.17..21.17 rows=1 width=4)
+--      Index Cond: (id = 2)
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN SELECT v1 FROM include_pk WHERE id = 2;
+RESET yb_enable_cbo;
 SELECT v1 FROM include_pk WHERE id = 2;
 INSERT INTO include_pk VALUES (3, 99, 999); -- should fail.
 SELECT * FROM include_pk ORDER BY id;
+-- TODO(#29196): [plan-regression] Costs or row estimates change with yb_enable_cbo = on. The plan shape is the same.
+-- Output with yb_enable_cbo = on:
+--                                        QUERY PLAN
+--    Index Scan using include_pk_pkey on include_pk  (cost=21.17..21.17 rows=1 width=4)
+--      Index Cond: (id = 3)
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN SELECT v1 FROM include_pk WHERE id = 3;
+RESET yb_enable_cbo;
 SELECT v1 FROM include_pk WHERE id = 3;
 ALTER TABLE include_pk DROP CONSTRAINT include_pk_pkey;
+-- TODO(#29196): [plan-regression] Costs or row estimates change with yb_enable_cbo = on. The plan shape is the same.
+-- Output with yb_enable_cbo = on:
+--                            QUERY PLAN
+--    Seq Scan on include_pk  (cost=81.03..81.03 rows=5 width=4)
+--      Storage Filter: (id = 3)
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN SELECT v1 FROM include_pk WHERE id = 3;
+RESET yb_enable_cbo;
 SELECT v1 FROM include_pk WHERE id = 3;
 -- test pk with UDT.
 CREATE TYPE typeid AS (i int);

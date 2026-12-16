@@ -1,3 +1,6 @@
+-- YB: TODO(#29196): [plan-regression] 3 statements change with yb_enable_cbo = on.
+-- YB: Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- YB: around a statement once it is fixed.
 --
 -- SELECT_DISTINCT_ON
 --
@@ -58,9 +61,21 @@ SET enable_hashagg TO OFF;
 
 -- Ensure we avoid the need to re-sort by reordering the distinctClause
 -- Pathkeys to match the ordering of the input path
+-- YB: TODO(#29196): [plan-regression] Plan output changes with yb_enable_cbo = on. The node types are the same. Join order, conditions or counters differ.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                           QUERY PLAN
+-- YB:    Unique
+-- YB:      ->  Distinct Index Only Scan Backward using distinct_on_tbl_x_y_idx on distinct_on_tbl
+-- YB:            Distinct Keys: x, y
+-- YB:   (3 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF)
 SELECT DISTINCT ON (y, x) x, y FROM distinct_on_tbl;
+RESET yb_enable_cbo;
+-- YB: TODO(#29196): [plan-regression] Row order changes with yb_enable_cbo = on. Suggested fix: add ORDER BY.
+SET yb_enable_cbo = legacy_mode;
 SELECT DISTINCT ON (y, x) x, y FROM distinct_on_tbl;
+RESET yb_enable_cbo;
 
 -- Ensure we leverage incremental-sort by reordering the distinctClause
 -- Pathkeys to partially match the ordering of the input path
@@ -70,8 +85,19 @@ SELECT DISTINCT ON (y, x) x, y FROM (SELECT * FROM distinct_on_tbl ORDER BY x) s
 
 -- Ensure we reorder the distinctClause Pathkeys to match the ordering of the
 -- input path even if there is ORDER BY clause
+-- YB: TODO(#29196): [plan-regression] Plan output changes with yb_enable_cbo = on. The node types are the same. Join order, conditions or counters differ.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                              QUERY PLAN
+-- YB:    Sort
+-- YB:      Sort Key: y
+-- YB:      ->  Unique
+-- YB:            ->  Distinct Index Only Scan Backward using distinct_on_tbl_x_y_idx on distinct_on_tbl
+-- YB:                  Distinct Keys: x, y
+-- YB:   (5 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF)
 SELECT DISTINCT ON (y, x) x, y FROM distinct_on_tbl ORDER BY y;
+RESET yb_enable_cbo;
 SELECT DISTINCT ON (y, x) x, y FROM distinct_on_tbl ORDER BY y;
 
 -- Ensure the resulting pathkey list matches the initial distinctClause Pathkeys

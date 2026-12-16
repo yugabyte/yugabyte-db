@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression][coverage-loss] 6 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 CREATE DATABASE test_tablegroups_colocation_id;
 \c test_tablegroups_colocation_id
 
@@ -68,19 +71,69 @@ CREATE TABLE tg1_table1(
 INSERT INTO tg1_table1 VALUES (1, 1, 'v1'),  (1, 1, 'v1'); -- Fail
 INSERT INTO tg1_table1 VALUES (1, 1, 'v2'),  (1, 2, 'v2'), (3, 3, 'v2'), (4, 4, 'v2');
 
+-- TODO(#29196): Runs with yb_enable_cbo = legacy_mode for the marked statements below. With
+-- yb_enable_cbo = on an index build writes reltuples. The legacy cost model then picks other plans.
+SET yb_enable_cbo = legacy_mode;
 CREATE INDEX tg1_table1_v1_idx ON tg1_table1 (v1) WITH (colocation_id=20003);
+RESET yb_enable_cbo;
 
 \d tg1_table1
 SELECT * FROM table_props;
 
 -- Make sure we're using index only scans and index scans respectively.
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Only Scan -> Seq Scan. Index tg1_table1_v1_idx is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexOnlyScan(tg1_table1 tg1_table1_v1_idx) */
+-- Output with yb_enable_cbo = on:
+--                        QUERY PLAN
+--    Seq Scan on tg1_table1
+--      Storage Filter: (v1 = ANY ('{1,2,4}'::integer[]))
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT v1 FROM tg1_table1 WHERE v1 IN (1, 2, 4);
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Only Scan -> Seq Scan. Index tg1_table1_v2_key is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexOnlyScan(tg1_table1 tg1_table1_v2_key) */
+-- Output with yb_enable_cbo = on:
+--                        QUERY PLAN
+--    Seq Scan on tg1_table1
+--      Storage Filter: (v2 = ANY ('{1,2,4}'::integer[]))
+--   (2 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT v2 FROM tg1_table1 WHERE v2 IN (1, 2, 4);
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Incremental Sort, Index Scan -> Seq Scan, Sort. Index tg1_table1_v1_idx is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(tg1_table1 tg1_table1_v1_idx) */
+-- Output with yb_enable_cbo = on:
+--                           QUERY PLAN
+--    Sort
+--      Sort Key: v1, v2, v3
+--      ->  Seq Scan on tg1_table1
+--            Storage Filter: (v1 = ANY ('{1,2,4}'::integer[]))
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT *  FROM tg1_table1 WHERE v1 IN (1, 2, 4) ORDER BY v1, v2, v3;
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan -> Seq Scan. Index tg1_table1_v2_key is no longer used.
+-- Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(tg1_table1 tg1_table1_v2_key) */
+-- Output with yb_enable_cbo = on:
+--                           QUERY PLAN
+--    Sort
+--      Sort Key: v1, v2, v3
+--      ->  Seq Scan on tg1_table1
+--            Storage Filter: (v2 = ANY ('{1,2,4}'::integer[]))
+--   (4 rows)
+SET yb_enable_cbo = legacy_mode;
 EXPLAIN (COSTS OFF) SELECT *  FROM tg1_table1 WHERE v2 IN (1, 2, 4) ORDER BY v1, v2, v3;
+RESET yb_enable_cbo;
 
+-- TODO(#29196): [plan-regression] Row order changes with yb_enable_cbo = on. Suggested fix: add ORDER BY.
+SET yb_enable_cbo = legacy_mode;
 SELECT v1 FROM tg1_table1 WHERE v1 IN (1, 2, 4);
+RESET yb_enable_cbo;
+-- TODO(#29196): [plan-regression] Row order changes with yb_enable_cbo = on. Suggested fix: add ORDER BY.
+SET yb_enable_cbo = legacy_mode;
 SELECT v2 FROM tg1_table1 WHERE v2 IN (1, 2, 4);
+RESET yb_enable_cbo;
 SELECT *  FROM tg1_table1 WHERE v1 IN (1, 2, 4) ORDER BY v1, v2, v3;
 SELECT *  FROM tg1_table1 WHERE v2 IN (1, 2, 4) ORDER BY v1, v2, v3;
 

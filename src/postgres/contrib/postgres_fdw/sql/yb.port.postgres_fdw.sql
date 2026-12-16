@@ -1,3 +1,5 @@
+-- YB: TODO(#29196): [plan-regression][coverage-loss] 26 statements change with yb_enable_cbo = on. Each one is marked below.
+-- YB: The test class sets yb_enable_cbo = legacy_mode for the whole cluster.
 -- ===================================================================
 -- create FDW objects
 -- ===================================================================
@@ -390,6 +392,22 @@ EXPLAIN (VERBOSE, COSTS OFF)
 SELECT * FROM "S 1"."T 1" a, ft2 b WHERE a."C 1" = 47 AND b.c1 = a.c2;
 
 -- check both safe and unsafe join conditions
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Hash, Hash Join -> Nested Loop.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                                             QUERY PLAN
+-- YB:    Nested Loop
+-- YB:      Output: a.c1, a.c2, a.c3, a.c4, a.c5, a.c6, a.c7, a.c8, b.c1, b.c2, b.c3, b.c4, b.c5, b.c6, b.c7, b.c8
+-- YB:      ->  Foreign Scan on public.ft2 a
+-- YB:            Output: a.c1, a.c2, a.c3, a.c4, a.c5, a.c6, a.c7, a.c8
+-- YB:            Filter: (a.c8 = 'foo'::user_enum)
+-- YB:            Remote Filter: (a.c2 = 6)
+-- YB:            Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE ((c2 = 6)) ORDER BY "C 1" ASC NULLS LAST
+-- YB:      ->  Foreign Scan on public.ft2 b
+-- YB:            Output: b.c1, b.c2, b.c3, b.c4, b.c5, b.c6, b.c7, b.c8
+-- YB:            Filter: ((b.c7)::text = upper((a.c7)::text))
+-- YB:            Remote Filter: (a.c1 = b.c1)
+-- YB:            Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (($1::integer = "C 1"))
+-- YB:   (12 rows)
 EXPLAIN (VERBOSE, COSTS OFF)
   SELECT * FROM ft2 a, ft2 b
   WHERE a.c2 = 6 AND b.c1 = a.c1 AND a.c8 = 'foo' AND b.c7 = upper(a.c7);
@@ -751,6 +769,27 @@ EXPLAIN (VERBOSE, COSTS OFF)
 SELECT t1.c1, t2.c1 FROM ft1 t1 LEFT JOIN ft2 t2 ON (t1.c8 = t2.c8) ORDER BY t1.c1, t2.c1 OFFSET 100 LIMIT 10;
 SELECT t1.c1, t2.c1 FROM ft1 t1 LEFT JOIN ft2 t2 ON (t1.c8 = t2.c8) ORDER BY t1.c1, t2.c1 OFFSET 100 LIMIT 10;
 -- unsafe conditions on one side (c8 has a UDT), not pushed down.
+-- YB: TODO(#29196): [plan-regression] Plan output changes with yb_enable_cbo = on. The node types are the same. Join order, conditions or counters differ.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                                             QUERY PLAN
+-- YB:    Limit
+-- YB:      Output: t1.c1, t2.c1, t1.c3
+-- YB:      ->  Sort
+-- YB:            Output: t1.c1, t2.c1, t1.c3
+-- YB:            Sort Key: t1.c3, t1.c1
+-- YB:            ->  Hash Right Join
+-- YB:                  Output: t1.c1, t2.c1, t1.c3
+-- YB:                  Hash Cond: (t2.c1 = t1.c1)
+-- YB:                  ->  Foreign Scan on public.ft2 t2
+-- YB:                        Output: t2.c1
+-- YB:                        Remote SQL: SELECT "C 1" FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+-- YB:                  ->  Hash
+-- YB:                        Output: t1.c1, t1.c3
+-- YB:                        ->  Foreign Scan on public.ft1 t1
+-- YB:                              Output: t1.c1, t1.c3
+-- YB:                              Filter: (t1.c8 = 'foo'::user_enum)
+-- YB:                              Remote SQL: SELECT "C 1", c3, c8 FROM "S 1"."T 1" ORDER BY c3 ASC NULLS LAST, "C 1" ASC NULLS LAST
+-- YB:   (17 rows)
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT t1.c1, t2.c1 FROM ft1 t1 LEFT JOIN ft2 t2 ON (t1.c1 = t2.c1) WHERE t1.c8 = 'foo' ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10;
 SELECT t1.c1, t2.c1 FROM ft1 t1 LEFT JOIN ft2 t2 ON (t1.c1 = t2.c1) WHERE t1.c8 = 'foo' ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10;
@@ -762,6 +801,30 @@ EXPLAIN (VERBOSE, COSTS OFF)
 SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1) WHERE t1.c8 = t2.c8 ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10;
 SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1) WHERE t1.c8 = t2.c8 ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10;
 -- Aggregate after UNION, for testing setrefs
+-- YB: TODO(#29196): [plan-regression] Plan output changes with yb_enable_cbo = on. The node types are the same. Join order, conditions or counters differ.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                                                                        QUERY PLAN
+-- YB:    Limit
+-- YB:      Output: t1.c1, (avg((t1.c1 + t2.c1)))
+-- YB:      ->  Sort
+-- YB:            Output: t1.c1, (avg((t1.c1 + t2.c1)))
+-- YB:            Sort Key: t1.c1
+-- YB:            ->  HashAggregate
+-- YB:                  Output: t1.c1, avg((t1.c1 + t2.c1))
+-- YB:                  Group Key: t1.c1
+-- YB:                  ->  HashAggregate
+-- YB:                        Output: t1.c1, t2.c1
+-- YB:                        Group Key: t1.c1, t2.c1
+-- YB:                        ->  Append
+-- YB:                              ->  Foreign Scan
+-- YB:                                    Output: t1.c1, t2.c1
+-- YB:                                    Relations: (public.ft1 t1) INNER JOIN (public.ft2 t2)
+-- YB:                                    Remote SQL: SELECT r1."C 1", r2."C 1" FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1")))) ORDER BY r1."C 1" ASC NULLS LAST
+-- YB:                              ->  Foreign Scan
+-- YB:                                    Output: t1_1.c1, t2_1.c1
+-- YB:                                    Relations: (public.ft1 t1_1) INNER JOIN (public.ft2 t2_1)
+-- YB:                                    Remote SQL: SELECT r1."C 1", r2."C 1" FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1")))) ORDER BY r1."C 1" ASC NULLS LAST
+-- YB:   (20 rows)
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT t1c1, avg(t1c1 + t2c1) FROM (SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1) UNION SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1)) AS t (t1c1, t2c1) GROUP BY t1c1 ORDER BY t1c1 OFFSET 100 LIMIT 10;
 SELECT t1c1, avg(t1c1 + t2c1) FROM (SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1) UNION SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1)) AS t (t1c1, t2c1) GROUP BY t1c1 ORDER BY t1c1 OFFSET 100 LIMIT 10;
@@ -780,11 +843,45 @@ SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1 AND CURRENT_USER =
 -- non-Var items in targetlist of the nullable rel of a join preventing
 -- push-down in some cases
 -- unable to push {ft1, ft2}
+-- YB: TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Materialize.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                                           QUERY PLAN
+-- YB:    Nested Loop Left Join
+-- YB:      Output: (13), ft2.c1
+-- YB:      Join Filter: (13 = ft2.c1)
+-- YB:      ->  Foreign Scan on public.ft2
+-- YB:            Output: ft2.c1
+-- YB:            Remote Filter: ((ft2.c1 >= 10) AND (ft2.c1 <= 15))
+-- YB:            Remote SQL: SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" >= 10)) AND (("C 1" <= 15)) ORDER BY "C 1" ASC NULLS LAST
+-- YB:      ->  Materialize
+-- YB:            Output: (13)
+-- YB:            ->  Foreign Scan on public.ft1
+-- YB:                  Output: 13
+-- YB:                  Remote Filter: (ft1.c1 = 13)
+-- YB:                  Remote SQL: SELECT NULL FROM "S 1"."T 1" WHERE (("C 1" = 13))
+-- YB:   (13 rows)
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT q.a, ft2.c1 FROM (SELECT 13 FROM ft1 WHERE c1 = 13) q(a) RIGHT JOIN ft2 ON (q.a = ft2.c1) WHERE ft2.c1 BETWEEN 10 AND 15;
 SELECT q.a, ft2.c1 FROM (SELECT 13 FROM ft1 WHERE c1 = 13) q(a) RIGHT JOIN ft2 ON (q.a = ft2.c1) WHERE ft2.c1 BETWEEN 10 AND 15;
 
 -- ok to push {ft1, ft2} but not {ft1, ft2, ft4}
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Materialize, Nested Loop -> Hash.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                                                                       QUERY PLAN
+-- YB:    Hash Left Join
+-- YB:      Output: ft4.c1, (13), ft1.c1, ft2.c1
+-- YB:      Hash Cond: (ft4.c1 = ft1.c1)
+-- YB:      ->  Foreign Scan on public.ft4
+-- YB:            Output: ft4.c1, ft4.c2, ft4.c3
+-- YB:            Remote Filter: ((ft4.c1 >= 10) AND (ft4.c1 <= 15))
+-- YB:            Remote SQL: SELECT c1 FROM "S 1"."T 3" WHERE ((c1 >= 10)) AND ((c1 <= 15))
+-- YB:      ->  Hash
+-- YB:            Output: ft1.c1, ft2.c1, (13)
+-- YB:            ->  Foreign Scan
+-- YB:                  Output: ft1.c1, ft2.c1, 13
+-- YB:                  Relations: (public.ft1) INNER JOIN (public.ft2)
+-- YB:                  Remote SQL: SELECT r4."C 1", r5."C 1" FROM ("S 1"."T 1" r4 INNER JOIN "S 1"."T 1" r5 ON (((r5."C 1" = 12)) AND ((r4."C 1" = 12)))) ORDER BY r4."C 1" ASC NULLS LAST
+-- YB:   (13 rows)
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT ft4.c1, q.* FROM ft4 LEFT JOIN (SELECT 13, ft1.c1, ft2.c1 FROM ft1 RIGHT JOIN ft2 ON (ft1.c1 = ft2.c1) WHERE ft1.c1 = 12) q(a, b, c) ON (ft4.c1 = q.b) WHERE ft4.c1 BETWEEN 10 AND 15;
 SELECT ft4.c1, q.* FROM ft4 LEFT JOIN (SELECT 13, ft1.c1, ft2.c1 FROM ft1 RIGHT JOIN ft2 ON (ft1.c1 = ft2.c1) WHERE ft1.c1 = 12) q(a, b, c) ON (ft4.c1 = q.b) WHERE ft4.c1 BETWEEN 10 AND 15;
@@ -808,6 +905,51 @@ SELECT * FROM ft1, ft2, ft4, ft5, local_tbl WHERE ft1.c1 = ft2.c1 AND ft1.c2 = f
     AND ft1.c2 = ft5.c1 AND ft1.c2 = local_tbl.c1 AND ft1.c1 < 100 AND ft2.c1 < 100 FOR UPDATE;
 SELECT * FROM ft1, ft2, ft4, ft5, local_tbl WHERE ft1.c1 = ft2.c1 AND ft1.c2 = ft4.c1
     AND ft1.c2 = ft5.c1 AND ft1.c2 = local_tbl.c1 AND ft1.c1 < 100 AND ft2.c1 < 100 FOR UPDATE;
+-- YB: TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Unique.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                                                                                                                                                                                                                                                                                               QUERY PLAN
+-- YB:    LockRows
+-- YB:      Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft4.c1, ft4.c2, ft4.c3, ft5.c1, ft5.c2, ft5.c3, local_tbl.c1, local_tbl.c2, local_tbl.c3, ft1.*, ft4.*, ft5.*, local_tbl.ybctid
+-- YB:      ->  Merge Join
+-- YB:            Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft4.c1, ft4.c2, ft4.c3, ft5.c1, ft5.c2, ft5.c3, local_tbl.c1, local_tbl.c2, local_tbl.c3, ft1.*, ft4.*, ft5.*, local_tbl.ybctid
+-- YB:            Inner Unique: true
+-- YB:            Merge Cond: (ft1.c2 = local_tbl.c1)
+-- YB:            ->  Sort
+-- YB:                  Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft4.c1, ft4.c2, ft4.c3, ft4.*, ft5.c1, ft5.c2, ft5.c3, ft5.*
+-- YB:                  Sort Key: ft1.c2
+-- YB:                  ->  Foreign Scan
+-- YB:                        Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft4.c1, ft4.c2, ft4.c3, ft4.*, ft5.c1, ft5.c2, ft5.c3, ft5.*
+-- YB:                        Relations: ((public.ft1) INNER JOIN (public.ft4)) INNER JOIN (public.ft5)
+-- YB:                        Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8) END, r2.c1, r2.c2, r2.c3, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.c1, r2.c2, r2.c3) END, r3.c1, r3.c2, r3.c3, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.c1, r3.c2, r3.c3) END FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r2 ON (((r1."C 1" = r2.c1)) AND ((r1."C 1" < 100)))) INNER JOIN "S 1"."T 4" r3 ON (((r1."C 1" = r3.c1)) AND ((r3.c1 < 100)))) FOR UPDATE OF r1 FOR UPDATE OF r2 FOR UPDATE OF r3
+-- YB:                        ->  Merge Join
+-- YB:                              Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft4.c1, ft4.c2, ft4.c3, ft4.*, ft5.c1, ft5.c2, ft5.c3, ft5.*
+-- YB:                              Merge Cond: (ft1.c1 = ft5.c1)
+-- YB:                              ->  Merge Join
+-- YB:                                    Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft4.c1, ft4.c2, ft4.c3, ft4.*
+-- YB:                                    Merge Cond: (ft1.c1 = ft4.c1)
+-- YB:                                    ->  Sort
+-- YB:                                          Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*
+-- YB:                                          Sort Key: ft1.c1
+-- YB:                                          ->  Foreign Scan on public.ft1
+-- YB:                                                Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*
+-- YB:                                                Remote Filter: (ft1.c1 < 100)
+-- YB:                                                Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" < 100)) FOR UPDATE
+-- YB:                                    ->  Sort
+-- YB:                                          Output: ft4.c1, ft4.c2, ft4.c3, ft4.*
+-- YB:                                          Sort Key: ft4.c1
+-- YB:                                          ->  Foreign Scan on public.ft4
+-- YB:                                                Output: ft4.c1, ft4.c2, ft4.c3, ft4.*
+-- YB:                                                Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 3" FOR UPDATE
+-- YB:                              ->  Sort
+-- YB:                                    Output: ft5.c1, ft5.c2, ft5.c3, ft5.*
+-- YB:                                    Sort Key: ft5.c1
+-- YB:                                    ->  Foreign Scan on public.ft5
+-- YB:                                          Output: ft5.c1, ft5.c2, ft5.c3, ft5.*
+-- YB:                                          Remote Filter: (ft5.c1 < 100)
+-- YB:                                          Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 4" WHERE ((c1 < 100)) FOR UPDATE
+-- YB:            ->  Index Scan using local_tbl_pkey on public.local_tbl
+-- YB:                  Output: local_tbl.c1, local_tbl.c2, local_tbl.c3, local_tbl.ybctid
+-- YB:   (41 rows)
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT * FROM ft1, ft4, ft5, local_tbl WHERE ft1.c1 = ft4.c1 AND ft1.c1 = ft5.c1
     AND ft1.c2 = local_tbl.c1 AND ft1.c1 < 100 AND ft5.c1 < 100 FOR UPDATE;
@@ -818,6 +960,39 @@ RESET enable_hashjoin;
 
 -- test that add_paths_with_pathkeys_for_rel() arranges for the epq_path to
 -- return columns needed by the parent ForeignScan node
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Hash, Hash Join, Result -> Materialize, Merge Join.
+-- YB: Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(local_tbl local_tbl_pkey) */
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                                                                                                                                                                                                                 QUERY PLAN
+-- YB:    LockRows
+-- YB:      Output: local_tbl.c1, local_tbl.c2, local_tbl.c3, ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, (COALESCE((ft1.c3 || ft2.c3), 'foobar'::text)), local_tbl.ybctid, ft1.*, ft2.*
+-- YB:      ->  Merge Left Join
+-- YB:            Output: local_tbl.c1, local_tbl.c2, local_tbl.c3, ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, (COALESCE((ft1.c3 || ft2.c3), 'foobar'::text)), local_tbl.ybctid, ft1.*, ft2.*
+-- YB:            Merge Cond: (local_tbl.c1 = ft1.c1)
+-- YB:            ->  Index Scan using local_tbl_pkey on public.local_tbl
+-- YB:                  Output: local_tbl.c1, local_tbl.c2, local_tbl.c3, local_tbl.ybctid
+-- YB:            ->  Materialize
+-- YB:                  Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft2.*, (COALESCE((ft1.c3 || ft2.c3), 'foobar'::text))
+-- YB:                  ->  Foreign Scan
+-- YB:                        Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft2.*, COALESCE((ft1.c3 || ft2.c3), 'foobar'::text)
+-- YB:                        Relations: (public.ft1) INNER JOIN (public.ft2)
+-- YB:                        Remote SQL: SELECT r4."C 1", r4.c2, r4.c3, r4.c4, r4.c5, r4.c6, r4.c7, r4.c8, CASE WHEN (r4.*)::text IS NOT NULL THEN ROW(r4."C 1", r4.c2, r4.c3, r4.c4, r4.c5, r4.c6, r4.c7, r4.c8) END, CASE WHEN (r5.*)::text IS NOT NULL THEN ROW(r5."C 1", r5.c2, r5.c3, r5.c4, r5.c5, r5.c6, r5.c7, r5.c8) END, r5.c3 FROM ("S 1"."T 1" r4 INNER JOIN "S 1"."T 1" r5 ON (((r5."C 1" = r4."C 1")) AND ((r4."C 1" < 100)))) ORDER BY r4."C 1" ASC NULLS LAST
+-- YB:                        ->  Merge Join
+-- YB:                              Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*, ft2.*, ft2.c3
+-- YB:                              Merge Cond: (ft1.c1 = ft2.c1)
+-- YB:                              ->  Sort
+-- YB:                                    Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*
+-- YB:                                    Sort Key: ft1.c1
+-- YB:                                    ->  Foreign Scan on public.ft1
+-- YB:                                          Output: ft1.c1, ft1.c2, ft1.c3, ft1.c4, ft1.c5, ft1.c6, ft1.c7, ft1.c8, ft1.*
+-- YB:                                          Remote Filter: (ft1.c1 < 100)
+-- YB:                                          Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" < 100))
+-- YB:                              ->  Materialize
+-- YB:                                    Output: ft2.*, ft2.c1, ft2.c3
+-- YB:                                    ->  Foreign Scan on public.ft2
+-- YB:                                          Output: ft2.*, ft2.c1, ft2.c3
+-- YB:                                          Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+-- YB:   (28 rows)
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT * FROM local_tbl LEFT JOIN (SELECT ft1.*, COALESCE(ft1.c3 || ft2.c3, 'foobar') FROM ft1 INNER JOIN ft2 ON (ft1.c1 = ft2.c1 AND ft1.c1 < 100)) ss ON (local_tbl.c1 = ss.c1) ORDER BY local_tbl.c1 FOR UPDATE OF local_tbl;
 
@@ -943,6 +1118,14 @@ select c2, c2 from ft1 where c2 > 6 group by 1, 2 order by sum(c1);
 select c2, c2 from ft1 where c2 > 6 group by 1, 2 order by sum(c1);
 
 -- Testing HAVING clause shippability
+-- YB: TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan no longer has Sort.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                                                            QUERY PLAN
+-- YB:    Foreign Scan
+-- YB:      Output: c2, (sum(c1))
+-- YB:      Relations: Aggregate on (public.ft2)
+-- YB:      Remote SQL: SELECT c2, sum("C 1") FROM "S 1"."T 1" GROUP BY 1 HAVING ((avg("C 1") < 500::numeric)) AND ((sum("C 1") < 49800)) ORDER BY c2 ASC NULLS LAST
+-- YB:   (4 rows)
 explain (verbose, costs off)
 select c2, sum(c1) from ft2 group by c2 having avg(c1) < 500 and sum(c1) < 49800 order by c2;
 select c2, sum(c1) from ft2 group by c2 having avg(c1) < 500 and sum(c1) < 49800 order by c2;
@@ -1125,6 +1308,14 @@ alter server loopback options (set extensions 'postgres_fdw');
 
 -- Now this will be pushed as sort operator is part of the extension.
 alter server loopback options (add fdw_tuple_cost '0.5');
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: GroupAggregate -> Aggregate.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                                                              QUERY PLAN
+-- YB:    Foreign Scan
+-- YB:      Output: (array_agg(c1 ORDER BY c1 USING <^ NULLS LAST)), c2
+-- YB:      Relations: Aggregate on (public.ft2)
+-- YB:      Remote SQL: SELECT array_agg("C 1" ORDER BY "C 1" USING OPERATOR(public.<^) NULLS LAST), c2 FROM "S 1"."T 1" WHERE (("C 1" < 100)) AND ((c2 = 6)) GROUP BY 2
+-- YB:   (4 rows)
 explain (verbose, costs off)
 select array_agg(c1 order by c1 using operator(public.<^)) from ft2 where c2 = 6 and c1 < 100 group by c2;
 select array_agg(c1 order by c1 using operator(public.<^)) from ft2 where c2 = 6 and c1 < 100 group by c2;
@@ -1192,6 +1383,31 @@ select c2, sum from "S 1"."T 1" t1, lateral (select sum(t2.c1 + t1."C 1") sum fr
 reset enable_hashagg;
 
 -- bug #15613: bad plan for foreign table scan with lateral reference
+-- YB: TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan adds Materialize, Memoize.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                       QUERY PLAN
+-- YB:    Nested Loop
+-- YB:      Output: ref_0.c2, ref_0."C 1", (ref_0.c2), ref_1.c3, ref_0."C 1"
+-- YB:      ->  Nested Loop
+-- YB:            Output: ref_0.c2, ref_0."C 1", ref_1.c3, (ref_0.c2)
+-- YB:            ->  Index Scan using t1_pkey on "S 1"."T 1" ref_0
+-- YB:                  Output: ref_0.c2, ref_0."C 1"
+-- YB:                  Index Cond: (ref_0."C 1" < 10)
+-- YB:            ->  Memoize
+-- YB:                  Output: ref_1.c3, (ref_0.c2)
+-- YB:                  Cache Key: ref_0.c2
+-- YB:                  Cache Mode: binary
+-- YB:                  ->  Foreign Scan on public.ft1 ref_1
+-- YB:                        Output: ref_1.c3, ref_0.c2
+-- YB:                        Remote Filter: (ref_1.c3 = '00001'::text)
+-- YB:                        Remote SQL: SELECT c3 FROM "S 1"."T 1" WHERE ((c3 = '00001'))
+-- YB:      ->  Materialize
+-- YB:            Output: ref_3.c3
+-- YB:            ->  Foreign Scan on public.ft2 ref_3
+-- YB:                  Output: ref_3.c3
+-- YB:                  Remote Filter: (ref_3.c3 = '00001'::text)
+-- YB:                  Remote SQL: SELECT c3 FROM "S 1"."T 1" WHERE ((c3 = '00001'))
+-- YB:   (21 rows)
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT ref_0.c2, subq_1.*
 FROM
@@ -1452,6 +1668,20 @@ explain (verbose, costs off) select * from ft3 where f1 = 'foo';
 explain (verbose, costs off) select * from ft3 where f1 COLLATE "C" = 'foo';
 explain (verbose, costs off) select * from ft3 where f2 = 'foo';
 explain (verbose, costs off) select * from ft3 where f3 = 'foo';
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan output changes with yb_enable_cbo = on. The node types are the same. Join order, conditions or counters differ. Index loct3_f1_key is no longer used (now loct3_f3_key).
+-- YB: Suggested hint to keep the legacy plan (not verified): /*+ IndexScan(l loct3_f1_key) */
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                               QUERY PLAN
+-- YB:    Nested Loop
+-- YB:      Output: f.f1, f.f2, f.f3, l.f1, l.f2, l.f3
+-- YB:      ->  Index Scan using loct3_f3_key on public.loct3 l
+-- YB:            Output: l.f1, l.f2, l.f3
+-- YB:            Storage Filter: (l.f1 = 'foo'::text)
+-- YB:      ->  Foreign Scan on public.ft3 f
+-- YB:            Output: f.f1, f.f2, f.f3
+-- YB:            Remote Filter: ((f.f3)::text = (l.f3)::text)
+-- YB:            Remote SQL: SELECT f1, f2, f3 FROM public.loct3 WHERE ((f3 = $1::character varying(10)))
+-- YB:   (9 rows)
 explain (verbose, costs off) select * from ft3 f, loct3 l
   where f.f3 = l.f3 and l.f1 = 'foo';
 -- can't be sent to remote
@@ -1507,6 +1737,14 @@ SELECT ft2.*, ft4.* FROM ft2 LEFT JOIN
 
 -- Several semi-joins per upper level join
 -- YB note: LIMIT is not pushed down in this and the next two plans; YB's cost estimates don't favor it.
+-- YB: TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan no longer has Limit.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                                                                                                                                                                                                        QUERY PLAN
+-- YB:    Foreign Scan
+-- YB:      Output: ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft4.c1, ft4.c2, ft4.c3
+-- YB:      Relations: ((((public.ft2) INNER JOIN (public.ft4)) SEMI JOIN (public.ft5)) INNER JOIN (public.ft5 ft5_1)) SEMI JOIN (public.ft4 ft4_1)
+-- YB:      Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r6.c1, r6.c2, r6.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r6 ON (((r1.c2 = r6.c1)) AND ((r1."C 1" > 900)))) INNER JOIN "S 1"."T 4" r8 ON (((r1.c2 <= r8.c1)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 3" r9 WHERE ((r8.c1 = r9.c1))) AND EXISTS (SELECT NULL FROM "S 1"."T 4" r7 WHERE ((r6.c1 = r7.c1))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
+-- YB:   (4 rows)
 EXPLAIN (verbose, costs off)
 SELECT ft2.*, ft4.* FROM ft2 INNER JOIN
   (SELECT * FROM ft4 WHERE
@@ -1528,6 +1766,14 @@ SELECT ft2.*, ft4.* FROM ft2 INNER JOIN
   ORDER BY ft2.c1 LIMIT 10;
 
 -- Semi-join below Semi-join
+-- YB: TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan no longer has Limit.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                                                                                                                                             QUERY PLAN
+-- YB:    Foreign Scan
+-- YB:      Output: ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8
+-- YB:      Relations: (public.ft2) SEMI JOIN ((public.ft2 ft2_1) SEMI JOIN (public.ft4))
+-- YB:      Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8 FROM "S 1"."T 1" r1 WHERE ((r1."C 1" > 900)) AND EXISTS (SELECT NULL FROM "S 1"."T 1" r3 WHERE ((r1."C 1" = r3."C 1")) AND EXISTS (SELECT NULL FROM "S 1"."T 3" r4 WHERE ((r3.c2 = r4.c2)))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
+-- YB:   (4 rows)
 EXPLAIN (verbose, costs off)
 SELECT ft2.* FROM ft2 WHERE
   c1 = ANY (
@@ -1543,6 +1789,14 @@ SELECT ft2.* FROM ft2 WHERE
   ORDER BY ft2.c1 LIMIT 10;
 
 -- Upper level relations shouldn't refer EXISTS() subqueries
+-- YB: TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan no longer has Limit.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                                                                                                                                             QUERY PLAN
+-- YB:    Foreign Scan
+-- YB:      Output: ftupper.c1, ftupper.c2, ftupper.c3, ftupper.c4, ftupper.c5, ftupper.c6, ftupper.c7, ftupper.c8
+-- YB:      Relations: (public.ft2 ftupper) SEMI JOIN ((public.ft2) SEMI JOIN (public.ft4))
+-- YB:      Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8 FROM "S 1"."T 1" r1 WHERE ((r1."C 1" > 900)) AND EXISTS (SELECT NULL FROM "S 1"."T 1" r2 WHERE ((r1."C 1" = r2."C 1")) AND EXISTS (SELECT NULL FROM "S 1"."T 3" r3 WHERE ((r2.c2 = r3.c2)))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
+-- YB:   (4 rows)
 EXPLAIN (verbose, costs off)
 SELECT * FROM ft2 ftupper WHERE
    EXISTS (
@@ -1666,6 +1920,33 @@ UPDATE ft2 SET c3 = 'foo'
   WHERE ft2.c1 > 1200 AND ft2.c2 = ft4.c1
   RETURNING ft2, ft2.*, ft4, ft4.*;
 BEGIN;
+-- YB: TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: the plan no longer has Sort.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                                                                                                                                                                                                                         QUERY PLAN
+-- YB:    Update on public.ft2
+-- YB:      Output: old.*, new.*, ft2.*, ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft4.*, ft4.c1, ft4.c2, ft4.c3
+-- YB:      Remote SQL: UPDATE "S 1"."T 1" SET c3 = $2 WHERE ybctid = $1 RETURNING "C 1", c2, c3, c4, c5, c6, c7, c8, ybctid
+-- YB:      ->  Foreign Scan
+-- YB:            Output: 'bar'::text, ft2.ybctid, ft2.*, ft4.*, ft5.*, ft4.c1, ft4.c2, ft4.c3
+-- YB:            Relations: ((public.ft2) INNER JOIN (public.ft4)) INNER JOIN (public.ft5)
+-- YB:            Remote SQL: SELECT r1.ybctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.c1, r2.c2, r2.c3) END, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.c1, r3.c2, r3.c3) END, r2.c1, r2.c2, r2.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r2 ON (((r1.c2 = r2.c1)) AND ((r1."C 1" > 1200)))) INNER JOIN "S 1"."T 4" r3 ON (((r2.c1 = r3.c1)))) FOR UPDATE OF r1
+-- YB:            ->  Nested Loop
+-- YB:                  Output: ft2.ybctid, ft2.*, ft4.*, ft5.*, ft4.c1, ft4.c2, ft4.c3
+-- YB:                  Join Filter: (ft4.c1 = ft5.c1)
+-- YB:                  ->  Nested Loop
+-- YB:                        Output: ft2.ybctid, ft2.*, ft2.c2, ft4.*, ft4.c1, ft4.c2, ft4.c3
+-- YB:                        Join Filter: (ft2.c2 = ft4.c1)
+-- YB:                        ->  Foreign Scan on public.ft2
+-- YB:                              Output: ft2.ybctid, ft2.*, ft2.c2
+-- YB:                              Remote Filter: (ft2.c1 > 1200)
+-- YB:                              Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8, ybctid FROM "S 1"."T 1" WHERE (("C 1" > 1200)) ORDER BY c2 ASC NULLS LAST FOR UPDATE
+-- YB:                        ->  Foreign Scan on public.ft4
+-- YB:                              Output: ft4.*, ft4.c1, ft4.c2, ft4.c3
+-- YB:                              Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 3"
+-- YB:                  ->  Foreign Scan on public.ft5
+-- YB:                        Output: ft5.*, ft5.c1
+-- YB:                        Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 4"
+-- YB:   (23 rows)
   EXPLAIN (verbose, costs off)
   UPDATE ft2 SET c3 = 'bar'
     FROM ft4 INNER JOIN ft5 ON (ft4.c1 = ft5.c1)
@@ -1739,6 +2020,33 @@ UPDATE ft2 SET c3 = 'baz'
   FROM ft4 INNER JOIN ft5 ON (ft4.c1 = ft5.c1)
   WHERE ft2.c1 > 2000 AND ft2.c2 === ft4.c1
   RETURNING ft2.*, ft4.*, ft5.*;
+-- YB: TODO(#29196): [plan-regression] Plan output changes with yb_enable_cbo = on. The node types are the same. Join order, conditions or counters differ.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                                                                                                                                                         QUERY PLAN
+-- YB:    Delete on public.ft2
+-- YB:      Output: ft2.c1, ft2.c2, ft2.c3
+-- YB:      Remote SQL: DELETE FROM "S 1"."T 1" WHERE ybctid = $1 RETURNING "C 1", c2, c3, ybctid
+-- YB:      ->  Foreign Scan
+-- YB:            Output: ft2.ybctid, ft4.*, ft5.*
+-- YB:            Filter: (ft4.c1 === ft5.c1)
+-- YB:            Relations: ((public.ft2) INNER JOIN (public.ft4)) INNER JOIN (public.ft5)
+-- YB:            Remote SQL: SELECT r1.ybctid, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.c1, r2.c2, r2.c3) END, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.c1, r3.c2, r3.c3) END, r2.c1, r3.c1 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r2 ON (((r1.c2 = r2.c1)) AND ((r1."C 1" > 2000)))) INNER JOIN "S 1"."T 4" r3 ON (TRUE)) FOR UPDATE OF r1
+-- YB:            ->  Nested Loop
+-- YB:                  Output: ft2.ybctid, ft4.*, ft5.*, ft4.c1, ft5.c1
+-- YB:                  ->  Nested Loop
+-- YB:                        Output: ft2.ybctid, ft4.*, ft4.c1
+-- YB:                        Join Filter: (ft2.c2 = ft4.c1)
+-- YB:                        ->  Foreign Scan on public.ft2
+-- YB:                              Output: ft2.ybctid, ft2.c2
+-- YB:                              Remote Filter: (ft2.c1 > 2000)
+-- YB:                              Remote SQL: SELECT c2, ybctid FROM "S 1"."T 1" WHERE (("C 1" > 2000)) ORDER BY c2 ASC NULLS LAST FOR UPDATE
+-- YB:                        ->  Foreign Scan on public.ft4
+-- YB:                              Output: ft4.*, ft4.c1
+-- YB:                              Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 3"
+-- YB:                  ->  Foreign Scan on public.ft5
+-- YB:                        Output: ft5.*, ft5.c1
+-- YB:                        Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 4"
+-- YB:   (23 rows)
 EXPLAIN (verbose, costs off)
 DELETE FROM ft2
   USING ft4 INNER JOIN ft5 ON (ft4.c1 === ft5.c1)
@@ -1834,6 +2142,21 @@ ANALYZE remt2;
 SET enable_mergejoin TO false;
 SET enable_hashjoin TO false;
 SET enable_material TO false;
+-- YB: TODO(#29196): [plan-regression] Plan output changes with yb_enable_cbo = on. The node types are the same. Join order, conditions or counters differ.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                           QUERY PLAN
+-- YB:    Update on public.remt2
+-- YB:      Output: remt2.c1, remt2.c2
+-- YB:      Remote SQL: UPDATE public.loct2 SET c2 = $2 WHERE ybctid = $1 RETURNING c1, c2, ybctid
+-- YB:      ->  Nested Loop
+-- YB:            Output: (remt2.c2 || remt2.c2), remt2.ybctid, remt2.*, loct1.ybctid
+-- YB:            Join Filter: (remt2.c1 = loct1.c1)
+-- YB:            ->  Seq Scan on public.loct1
+-- YB:                  Output: loct1.ybctid, loct1.c1
+-- YB:            ->  Foreign Scan on public.remt2
+-- YB:                  Output: remt2.c2, remt2.ybctid, remt2.*, remt2.c1
+-- YB:                  Remote SQL: SELECT c1, c2, ybctid FROM public.loct2 FOR UPDATE
+-- YB:   (11 rows)
 EXPLAIN (VERBOSE, COSTS OFF)
 UPDATE remt2 SET c2 = remt2.c2 || remt2.c2 FROM loct1 WHERE loct1.c1 = remt2.c1 RETURNING remt2.*;
 UPDATE remt2 SET c2 = remt2.c2 || remt2.c2 FROM loct1 WHERE loct1.c1 = remt2.c1 RETURNING remt2.*;
@@ -2664,11 +2987,59 @@ create index i_foo_f1 on foo(f1);
 analyze foo;
 analyze loct1;
 -- inner join; expressions in the clauses appear in the equivalence class list
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan, Materialize, Merge Append -> Append, Seq Scan, Sort. Index i_foo_f1 is no longer used.
+-- YB: Suggested hint to keep the legacy plan (not verified): /*+ Leading((foo_1 loct1)) MergeJoin(foo_1 loct1) IndexScan(foo_1 i_foo_f1) IndexOnlyScan(loct1 i_loct1_f1) */
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                    QUERY PLAN
+-- YB:    Limit
+-- YB:      Output: foo.f1, loct1.f1, foo.f2
+-- YB:      ->  Sort
+-- YB:            Output: foo.f1, loct1.f1, foo.f2
+-- YB:            Sort Key: foo.f2
+-- YB:            ->  Merge Join
+-- YB:                  Output: foo.f1, loct1.f1, foo.f2
+-- YB:                  Merge Cond: (loct1.f1 = foo.f1)
+-- YB:                  ->  Index Only Scan using i_loct1_f1 on public.loct1
+-- YB:                        Output: loct1.f1
+-- YB:                  ->  Sort
+-- YB:                        Output: foo.f1, foo.f2
+-- YB:                        Sort Key: foo.f1
+-- YB:                        ->  Append
+-- YB:                              ->  Seq Scan on public.foo foo_1
+-- YB:                                    Output: foo_1.f1, foo_1.f2
+-- YB:                              ->  Foreign Scan on public.foo2 foo_2
+-- YB:                                    Output: foo_2.f1, foo_2.f2
+-- YB:                                    Remote SQL: SELECT f1, f2 FROM public.loct1
+-- YB:   (19 rows)
 explain (verbose, costs off)
 	select foo.f1, loct1.f1 from foo join loct1 on (foo.f1 = loct1.f1) order by foo.f2 offset 10 limit 10;
 select foo.f1, loct1.f1 from foo join loct1 on (foo.f1 = loct1.f1) order by foo.f2 offset 10 limit 10;
 -- outer join; expressions in the clauses do not appear in equivalence class
 -- list but no output change as compared to the previous query
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan, Materialize, Merge Append -> Append, Seq Scan, Sort. Index i_foo_f1 is no longer used.
+-- YB: Suggested hint to keep the legacy plan (not verified): /*+ Leading((foo_1 loct1)) MergeJoin(foo_1 loct1) IndexScan(foo_1 i_foo_f1) IndexOnlyScan(loct1 i_loct1_f1) */
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                    QUERY PLAN
+-- YB:    Limit
+-- YB:      Output: foo.f1, loct1.f1, foo.f2
+-- YB:      ->  Sort
+-- YB:            Output: foo.f1, loct1.f1, foo.f2
+-- YB:            Sort Key: foo.f2
+-- YB:            ->  Merge Right Join
+-- YB:                  Output: foo.f1, loct1.f1, foo.f2
+-- YB:                  Merge Cond: (loct1.f1 = foo.f1)
+-- YB:                  ->  Index Only Scan using i_loct1_f1 on public.loct1
+-- YB:                        Output: loct1.f1
+-- YB:                  ->  Sort
+-- YB:                        Output: foo.f1, foo.f2
+-- YB:                        Sort Key: foo.f1
+-- YB:                        ->  Append
+-- YB:                              ->  Seq Scan on public.foo foo_1
+-- YB:                                    Output: foo_1.f1, foo_1.f2
+-- YB:                              ->  Foreign Scan on public.foo2 foo_2
+-- YB:                                    Output: foo_2.f1, foo_2.f2
+-- YB:                                    Remote SQL: SELECT f1, f2 FROM public.loct1
+-- YB:   (19 rows)
 explain (verbose, costs off)
 	select foo.f1, loct1.f1 from foo left join loct1 on (foo.f1 = loct1.f1) order by foo.f2 offset 10 limit 10;
 select foo.f1, loct1.f1 from foo left join loct1 on (foo.f1 = loct1.f1) order by foo.f2 offset 10 limit 10;
@@ -3477,6 +3848,17 @@ ANALYZE fprt2_p1;
 ANALYZE fprt2_p2;
 
 -- inner join three tables
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Merge Append -> Append, Sort.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                                QUERY PLAN
+-- YB:    Sort
+-- YB:      Sort Key: t1.a, t3.c
+-- YB:      ->  Append
+-- YB:            ->  Foreign Scan
+-- YB:                  Relations: ((ftprt1_p1 t1_1) INNER JOIN (ftprt2_p1 t2_1)) INNER JOIN (ftprt1_p1 t3_1)
+-- YB:            ->  Foreign Scan
+-- YB:                  Relations: ((ftprt1_p2 t1_2) INNER JOIN (ftprt2_p2 t2_2)) INNER JOIN (ftprt1_p2 t3_2)
+-- YB:   (7 rows)
 EXPLAIN (COSTS OFF)
 SELECT t1.a,t2.b,t3.c FROM fprt1 t1 INNER JOIN fprt2 t2 ON (t1.a = t2.b) INNER JOIN fprt1 t3 ON (t2.b = t3.a) WHERE t1.a % 25 =0 ORDER BY 1,2,3;
 SELECT t1.a,t2.b,t3.c FROM fprt1 t1 INNER JOIN fprt2 t2 ON (t1.a = t2.b) INNER JOIN fprt1 t3 ON (t2.b = t3.a) WHERE t1.a % 25 =0 ORDER BY 1,2,3;
@@ -3497,11 +3879,49 @@ SELECT t1.a,t1.b FROM fprt1 t1, LATERAL (SELECT t2.a, t2.b FROM fprt2 t2 WHERE t
 SELECT t1.a,t1.b FROM fprt1 t1, LATERAL (SELECT t2.a, t2.b FROM fprt2 t2 WHERE t1.a = t2.b AND t1.b = t2.a) q WHERE t1.a%25 = 0 ORDER BY 1,2;
 
 -- with PHVs, partitionwise join selected but no join pushdown
+-- YB: TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: Hash -> Materialize.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                           QUERY PLAN
+-- YB:    Sort
+-- YB:      Sort Key: fprt1.a, fprt2.b
+-- YB:      ->  Append
+-- YB:            ->  Merge Full Join
+-- YB:                  Merge Cond: (fprt1_1.a = fprt2_1.b)
+-- YB:                  ->  Foreign Scan on ftprt1_p1 fprt1_1
+-- YB:                        Remote Filter: ((a % 25) = 0)
+-- YB:                  ->  Materialize
+-- YB:                        ->  Foreign Scan on ftprt2_p1 fprt2_1
+-- YB:                              Remote Filter: ((b % 25) = 0)
+-- YB:            ->  Hash Full Join
+-- YB:                  Hash Cond: (fprt1_2.a = fprt2_2.b)
+-- YB:                  ->  Foreign Scan on ftprt1_p2 fprt1_2
+-- YB:                        Remote Filter: ((a % 25) = 0)
+-- YB:                  ->  Hash
+-- YB:                        ->  Foreign Scan on ftprt2_p2 fprt2_2
+-- YB:                              Remote Filter: ((b % 25) = 0)
+-- YB:   (17 rows)
 EXPLAIN (COSTS OFF)
 SELECT t1.a, t1.phv, t2.b, t2.phv FROM (SELECT 't1_phv' phv, * FROM fprt1 WHERE a % 25 = 0) t1 FULL JOIN (SELECT 't2_phv' phv, * FROM fprt2 WHERE b % 25 = 0) t2 ON (t1.a = t2.b) ORDER BY t1.a, t2.b;
 SELECT t1.a, t1.phv, t2.b, t2.phv FROM (SELECT 't1_phv' phv, * FROM fprt1 WHERE a % 25 = 0) t1 FULL JOIN (SELECT 't2_phv' phv, * FROM fprt2 WHERE b % 25 = 0) t2 ON (t1.a = t2.b) ORDER BY t1.a, t2.b;
 
 -- test FOR UPDATE; partitionwise join does not apply
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Merge Append, Merge Join, Sort -> Append, Nested Loop.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                          QUERY PLAN
+-- YB:    LockRows
+-- YB:      ->  Nested Loop
+-- YB:            Join Filter: (t1.a = t2.b)
+-- YB:            ->  Merge Append
+-- YB:                  Sort Key: t1.a
+-- YB:                  ->  Foreign Scan on ftprt1_p1 t1_1
+-- YB:                        Remote Filter: ((a % 25) = 0)
+-- YB:                  ->  Foreign Scan on ftprt1_p2 t1_2
+-- YB:                        Remote Filter: ((a % 25) = 0)
+-- YB:            ->  Materialize
+-- YB:                  ->  Append
+-- YB:                        ->  Foreign Scan on ftprt2_p1 t2_1
+-- YB:                        ->  Foreign Scan on ftprt2_p2 t2_2
+-- YB:   (13 rows)
 EXPLAIN (COSTS OFF)
 SELECT t1.a, t2.b FROM fprt1 t1 INNER JOIN fprt2 t2 ON (t1.a = t2.b) WHERE t1.a % 25 = 0 ORDER BY 1,2 FOR UPDATE OF t1;
 SELECT t1.a, t2.b FROM fprt1 t1 INNER JOIN fprt2 t2 ON (t1.a = t2.b) WHERE t1.a % 25 = 0 ORDER BY 1,2 FOR UPDATE OF t1;
@@ -4213,6 +4633,30 @@ SET enable_partitionwise_join TO true;
 
 CREATE TABLE join_tbl (a1 int, b1 int, c1 text, a2 int, b2 int, c2 text);
 
+-- YB: TODO(#29196): [plan-regression] Plan output changes with yb_enable_cbo = on. The node types are the same. Join order, conditions or counters differ.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                                                                              QUERY PLAN
+-- YB:    Insert on public.join_tbl
+-- YB:      ->  Append
+-- YB:            ->  Async Foreign Scan
+-- YB:                  Output: t1_1.a, t1_1.b, t1_1.c, t2_1.a, t2_1.b, t2_1.c
+-- YB:                  Relations: (public.async_p1 t1_1) INNER JOIN (public.async_p1 t2_1)
+-- YB:                  Remote SQL: SELECT r5.a, r5.b, r5.c, r8.a, r8.b, r8.c FROM (public.base_tbl1 r5 INNER JOIN public.base_tbl1 r8 ON (((r5.a = r8.a)) AND ((r5.b = r8.b)) AND (((r5.b % 100) = 0))))
+-- YB:            ->  Async Foreign Scan
+-- YB:                  Output: t1_2.a, t1_2.b, t1_2.c, t2_2.a, t2_2.b, t2_2.c
+-- YB:                  Relations: (public.async_p2 t1_2) INNER JOIN (public.async_p2 t2_2)
+-- YB:                  Remote SQL: SELECT r6.a, r6.b, r6.c, r9.a, r9.b, r9.c FROM (public.base_tbl2 r6 INNER JOIN public.base_tbl2 r9 ON (((r6.a = r9.a)) AND ((r6.b = r9.b)) AND (((r6.b % 100) = 0))))
+-- YB:            ->  Hash Join
+-- YB:                  Output: t1_3.a, t1_3.b, t1_3.c, t2_3.a, t2_3.b, t2_3.c
+-- YB:                  Hash Cond: ((t2_3.a = t1_3.a) AND (t2_3.b = t1_3.b))
+-- YB:                  ->  Seq Scan on public.async_p3 t2_3
+-- YB:                        Output: t2_3.a, t2_3.b, t2_3.c
+-- YB:                  ->  Hash
+-- YB:                        Output: t1_3.a, t1_3.b, t1_3.c
+-- YB:                        ->  Seq Scan on public.async_p3 t1_3
+-- YB:                              Output: t1_3.a, t1_3.b, t1_3.c
+-- YB:                              Storage Filter: ((t1_3.b % 100) = 0)
+-- YB:   (20 rows)
 EXPLAIN (VERBOSE, COSTS OFF)
 INSERT INTO join_tbl SELECT * FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0;
 INSERT INTO join_tbl SELECT * FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0;
@@ -4220,6 +4664,30 @@ INSERT INTO join_tbl SELECT * FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AN
 SELECT * FROM join_tbl ORDER BY a1;
 DELETE FROM join_tbl;
 
+-- YB: TODO(#29196): [plan-regression] Plan output changes with yb_enable_cbo = on. The node types are the same. Join order, conditions or counters differ.
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                                                                              QUERY PLAN
+-- YB:    Insert on public.join_tbl
+-- YB:      ->  Append
+-- YB:            ->  Async Foreign Scan
+-- YB:                  Output: t1_1.a, t1_1.b, ('AAA'::text || t1_1.c), t2_1.a, t2_1.b, ('AAA'::text || t2_1.c)
+-- YB:                  Relations: (public.async_p1 t1_1) INNER JOIN (public.async_p1 t2_1)
+-- YB:                  Remote SQL: SELECT r5.a, r5.b, r5.c, r8.a, r8.b, r8.c FROM (public.base_tbl1 r5 INNER JOIN public.base_tbl1 r8 ON (((r5.a = r8.a)) AND ((r5.b = r8.b)) AND (((r5.b % 100) = 0))))
+-- YB:            ->  Async Foreign Scan
+-- YB:                  Output: t1_2.a, t1_2.b, ('AAA'::text || t1_2.c), t2_2.a, t2_2.b, ('AAA'::text || t2_2.c)
+-- YB:                  Relations: (public.async_p2 t1_2) INNER JOIN (public.async_p2 t2_2)
+-- YB:                  Remote SQL: SELECT r6.a, r6.b, r6.c, r9.a, r9.b, r9.c FROM (public.base_tbl2 r6 INNER JOIN public.base_tbl2 r9 ON (((r6.a = r9.a)) AND ((r6.b = r9.b)) AND (((r6.b % 100) = 0))))
+-- YB:            ->  Hash Join
+-- YB:                  Output: t1_3.a, t1_3.b, ('AAA'::text || t1_3.c), t2_3.a, t2_3.b, ('AAA'::text || t2_3.c)
+-- YB:                  Hash Cond: ((t2_3.a = t1_3.a) AND (t2_3.b = t1_3.b))
+-- YB:                  ->  Seq Scan on public.async_p3 t2_3
+-- YB:                        Output: t2_3.a, t2_3.b, t2_3.c
+-- YB:                  ->  Hash
+-- YB:                        Output: t1_3.a, t1_3.b, t1_3.c
+-- YB:                        ->  Seq Scan on public.async_p3 t1_3
+-- YB:                              Output: t1_3.a, t1_3.b, t1_3.c
+-- YB:                              Storage Filter: ((t1_3.b % 100) = 0)
+-- YB:   (20 rows)
 EXPLAIN (VERBOSE, COSTS OFF)
 INSERT INTO join_tbl SELECT t1.a, t1.b, 'AAA' || t1.c, t2.a, t2.b, 'AAA' || t2.c FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0;
 INSERT INTO join_tbl SELECT t1.a, t1.b, 'AAA' || t1.c, t2.a, t2.b, 'AAA' || t2.c FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0;
@@ -4284,8 +4752,45 @@ ANALYZE async_p3;
 ALTER FOREIGN TABLE async_p1 OPTIONS (use_remote_estimate 'true');
 ALTER FOREIGN TABLE async_p2 OPTIONS (use_remote_estimate 'true');
 
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan, Merge Append, Merge Join, Sort -> Append, Nested Loop, Seq Scan. Index async_p3_idx is no longer used.
+-- YB: Suggested hint to keep the legacy plan (not verified): /*+ Leading((async_pt_3 local_tbl)) MergeJoin(async_pt_3 local_tbl) IndexScan(async_pt_3 async_p3_idx) SeqScan(local_tbl) */
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                           QUERY PLAN
+-- YB:    Nested Loop
+-- YB:      Output: local_tbl.a, local_tbl.b, local_tbl.c, async_pt.a, async_pt.b, async_pt.c
+-- YB:      ->  Seq Scan on public.local_tbl
+-- YB:            Output: local_tbl.a, local_tbl.b, local_tbl.c
+-- YB:            Storage Filter: (local_tbl.c = 'bar'::text)
+-- YB:      ->  Append
+-- YB:            ->  Async Foreign Scan on public.async_p1 async_pt_1
+-- YB:                  Output: async_pt_1.a, async_pt_1.b, async_pt_1.c
+-- YB:                  Remote Filter: (async_pt_1.a = local_tbl.a)
+-- YB:                  Remote SQL: SELECT a, b, c FROM public.base_tbl1 WHERE ((a = $1::integer))
+-- YB:            ->  Async Foreign Scan on public.async_p2 async_pt_2
+-- YB:                  Output: async_pt_2.a, async_pt_2.b, async_pt_2.c
+-- YB:                  Remote Filter: (async_pt_2.a = local_tbl.a)
+-- YB:                  Remote SQL: SELECT a, b, c FROM public.base_tbl2 WHERE ((a = $1::integer))
+-- YB:            ->  Seq Scan on public.async_p3 async_pt_3
+-- YB:                  Output: async_pt_3.a, async_pt_3.b, async_pt_3.c
+-- YB:                  Storage Filter: (local_tbl.a = async_pt_3.a)
+-- YB:   (17 rows)
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT * FROM local_tbl, async_pt WHERE local_tbl.a = async_pt.a AND local_tbl.c = 'bar';
+-- YB: TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: Index Scan, Merge Append, Merge Join, Sort -> Append, Nested Loop, Seq Scan. Index async_p3_idx is no longer used.
+-- YB: Suggested hint to keep the legacy plan (not verified): /*+ Leading((async_pt_3 local_tbl)) MergeJoin(async_pt_3 local_tbl) IndexScan(async_pt_3 async_p3_idx) SeqScan(local_tbl) */
+-- YB: Output with yb_enable_cbo = on:
+-- YB:                                       QUERY PLAN
+-- YB:    Nested Loop (actual rows=1.00 loops=1)
+-- YB:      ->  Seq Scan on local_tbl (actual rows=1.00 loops=1)
+-- YB:            Storage Filter: (c = 'bar'::text)
+-- YB:      ->  Append (actual rows=1.00 loops=1)
+-- YB:            ->  Async Foreign Scan on async_p1 async_pt_1 (never executed)
+-- YB:                  Remote Filter: (a = local_tbl.a)
+-- YB:            ->  Async Foreign Scan on async_p2 async_pt_2 (actual rows=1.00 loops=1)
+-- YB:                  Remote Filter: (a = local_tbl.a)
+-- YB:            ->  Seq Scan on async_p3 async_pt_3 (never executed)
+-- YB:                  Storage Filter: (local_tbl.a = a)
+-- YB:   (10 rows)
 EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
 SELECT * FROM local_tbl, async_pt WHERE local_tbl.a = async_pt.a AND local_tbl.c = 'bar';
 SELECT * FROM local_tbl, async_pt WHERE local_tbl.a = async_pt.a AND local_tbl.c = 'bar';

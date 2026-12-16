@@ -1,3 +1,6 @@
+-- TODO(#29196): [plan-regression][coverage-loss] 7 statements change with yb_enable_cbo = on.
+-- Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- around a statement once it is fixed.
 --
 -- test distinct bitmap scans (distinct pushdown is not supported by bitmap scans)
 --
@@ -23,17 +26,104 @@ SET enable_bitmapscan = false;
 \set query ':P SELECT DISTINCT r1, r2 FROM test_distinct WHERE r1 < 2 OR r2 < 3 ORDER BY r1, r2;'
 \i :run_query
 \set query ':P SELECT DISTINCT r1, r2 FROM test_distinct WHERE r1 < 2 OR r2 < 3 OR r3 < 2 ORDER BY r1, r2;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: HashAggregate, Seq Scan, Sort -> Index Scan, Unique.
+-- Suggested hint to keep the legacy plan (not verified): /*+ SeqScan(test_distinct) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) SELECT DISTINCT r1, r2 FROM test_distinct WHERE r1 < 2 OR r2 < 3 OR r3 < 2 ORDER BY r1, r2;
+--                                           QUERY PLAN
+--    Unique (actual rows=6.00 loops=1)
+--      ->  Index Scan using test_distinct_pkey on test_distinct (actual rows=2000.00 loops=1)
+--            Storage Filter: ((r1 < 2) OR (r2 < 3) OR (r3 < 2))
+--   (3 rows)
+--   SELECT DISTINCT r1, r2 FROM test_distinct WHERE r1 < 2 OR r2 < 3 OR r3 < 2 ORDER BY r1, r2;
+--    r1 | r2
+--     1 |  0
+--     1 |  1
+--     1 |  2
+--     2 |  0
+--     2 |  1
+--     2 |  2
+--   (6 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 RESET enable_bitmapscan;
 
 \set Q1 '/*+ BitmapScan(test_distinct) */'
 \set query ':P :Q1 SELECT DISTINCT r1 FROM test_distinct WHERE r1 < 2 ORDER BY r1;'
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: Unique -> HashAggregate.
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ BitmapScan(test_distinct) */ SELECT DISTINCT r1 FROM test_distinct WHERE r1 < 2 ORDER BY r1;
+--                                          QUERY PLAN
+--    Sort (actual rows=1.00 loops=1)
+--      Sort Key: r1
+--      Sort Method: quicksort
+--      ->  HashAggregate (actual rows=1.00 loops=1)
+--            Group Key: r1
+--            ->  YB Bitmap Table Scan on test_distinct (actual rows=1000.00 loops=1)
+--                  ->  Bitmap Index Scan on test_distinct_pkey (actual rows=1000.00 loops=1)
+--                        Index Cond: (r1 < 2)
+--   (8 rows)
+--   /*+ BitmapScan(test_distinct) */ SELECT DISTINCT r1 FROM test_distinct WHERE r1 < 2 ORDER BY r1;
+--    r1
+--     1
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 \set query ':P :Q1 SELECT DISTINCT r1, r2 FROM test_distinct WHERE r1 < 2 OR r2 < 3 ORDER BY r1, r2;'
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: Bitmap Index Scan, Unique -> HashAggregate.
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ BitmapScan(test_distinct) */ SELECT DISTINCT r1, r2 FROM test_distinct WHERE r1 < 2 OR r2 < 3 ORDER BY r1, r2;
+--                                          QUERY PLAN
+--    Sort (actual rows=6.00 loops=1)
+--      Sort Key: r1, r2
+--      Sort Method: quicksort
+--      ->  HashAggregate (actual rows=6.00 loops=1)
+--            Group Key: r1, r2
+--            ->  YB Bitmap Table Scan on test_distinct (actual rows=2000.00 loops=1)
+--                  ->  Bitmap Index Scan on test_distinct_pkey (actual rows=2000.00 loops=1)
+--                        Storage Index Filter: ((r1 < 2) OR (r2 < 3))
+--   (8 rows)
+--   /*+ BitmapScan(test_distinct) */ SELECT DISTINCT r1, r2 FROM test_distinct WHERE r1 < 2 OR r2 < 3 ORDER BY r1, r2;
+--    r1 | r2
+--     1 |  0
+--     1 |  1
+--     1 |  2
+--     2 |  0
+--     2 |  1
+--     2 |  2
+--   (6 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 \set query ':P :Q1 SELECT DISTINCT r1, r2 FROM test_distinct WHERE r1 < 2 OR r2 < 3 OR r3 < 2 ORDER BY r1, r2;'
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: Bitmap Index Scan, Unique -> HashAggregate.
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ BitmapScan(test_distinct) */ SELECT DISTINCT r1, r2 FROM test_distinct WHERE r1 < 2 OR r2 < 3 OR r3 < 2 ORDER BY r1, r2;
+--                                          QUERY PLAN
+--    Sort (actual rows=6.00 loops=1)
+--      Sort Key: r1, r2
+--      Sort Method: quicksort
+--      ->  HashAggregate (actual rows=6.00 loops=1)
+--            Group Key: r1, r2
+--            ->  YB Bitmap Table Scan on test_distinct (actual rows=2000.00 loops=1)
+--                  ->  Bitmap Index Scan on test_distinct_pkey (actual rows=2000.00 loops=1)
+--                        Storage Index Filter: ((r1 < 2) OR (r2 < 3) OR (r3 < 2))
+--   (8 rows)
+--   /*+ BitmapScan(test_distinct) */ SELECT DISTINCT r1, r2 FROM test_distinct WHERE r1 < 2 OR r2 < 3 OR r3 < 2 ORDER BY r1, r2;
+--    r1 | r2
+--     1 |  0
+--     1 |  1
+--     1 |  2
+--     2 |  0
+--     2 |  1
+--     2 |  2
+--   (6 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 SET yb_enable_distinct_pushdown TO false;
 SET enable_bitmapscan = false;
@@ -41,14 +131,77 @@ SET enable_bitmapscan = false;
 \set query ':P SELECT DISTINCT r1 FROM test_distinct WHERE r1 < 2 ORDER BY r1;'
 \i :run_query
 \set query ':P SELECT DISTINCT r1, r2 FROM test_distinct WHERE r1 < 2 OR r2 < 3 ORDER BY r1, r2;'
+-- TODO(#29196): [plan-regression][coverage-loss] Plan changes with yb_enable_cbo = on: HashAggregate, Seq Scan, Sort -> Index Scan, Unique.
+-- Suggested hint to keep the legacy plan (not verified): /*+ SeqScan(test_distinct) */
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) SELECT DISTINCT r1, r2 FROM test_distinct WHERE r1 < 2 OR r2 < 3 ORDER BY r1, r2;
+--                                           QUERY PLAN
+--    Unique (actual rows=6.00 loops=1)
+--      ->  Index Scan using test_distinct_pkey on test_distinct (actual rows=2000.00 loops=1)
+--            Storage Filter: ((r1 < 2) OR (r2 < 3))
+--   (3 rows)
+--   SELECT DISTINCT r1, r2 FROM test_distinct WHERE r1 < 2 OR r2 < 3 ORDER BY r1, r2;
+--    r1 | r2
+--     1 |  0
+--     1 |  1
+--     1 |  2
+--     2 |  0
+--     2 |  1
+--     2 |  2
+--   (6 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 RESET enable_bitmapscan;
 
 \set query ':P :Q1 SELECT DISTINCT r1 FROM test_distinct WHERE r1 < 2 ORDER BY r1;'
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: Unique -> HashAggregate.
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ BitmapScan(test_distinct) */ SELECT DISTINCT r1 FROM test_distinct WHERE r1 < 2 ORDER BY r1;
+--                                          QUERY PLAN
+--    Sort (actual rows=1.00 loops=1)
+--      Sort Key: r1
+--      Sort Method: quicksort
+--      ->  HashAggregate (actual rows=1.00 loops=1)
+--            Group Key: r1
+--            ->  YB Bitmap Table Scan on test_distinct (actual rows=1000.00 loops=1)
+--                  ->  Bitmap Index Scan on test_distinct_pkey (actual rows=1000.00 loops=1)
+--                        Index Cond: (r1 < 2)
+--   (8 rows)
+--   /*+ BitmapScan(test_distinct) */ SELECT DISTINCT r1 FROM test_distinct WHERE r1 < 2 ORDER BY r1;
+--    r1
+--     1
+--   (1 row)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 \set query ':P :Q1 SELECT DISTINCT r1, r2 FROM test_distinct WHERE r1 < 2 OR r2 < 3 ORDER BY r1, r2;'
+-- TODO(#29196): [plan-regression] Plan changes with yb_enable_cbo = on: Bitmap Index Scan, Unique -> HashAggregate.
+-- Output with yb_enable_cbo = on:
+--   EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) /*+ BitmapScan(test_distinct) */ SELECT DISTINCT r1, r2 FROM test_distinct WHERE r1 < 2 OR r2 < 3 ORDER BY r1, r2;
+--                                          QUERY PLAN
+--    Sort (actual rows=6.00 loops=1)
+--      Sort Key: r1, r2
+--      Sort Method: quicksort
+--      ->  HashAggregate (actual rows=6.00 loops=1)
+--            Group Key: r1, r2
+--            ->  YB Bitmap Table Scan on test_distinct (actual rows=2000.00 loops=1)
+--                  ->  Bitmap Index Scan on test_distinct_pkey (actual rows=2000.00 loops=1)
+--                        Storage Index Filter: ((r1 < 2) OR (r2 < 3))
+--   (8 rows)
+--   /*+ BitmapScan(test_distinct) */ SELECT DISTINCT r1, r2 FROM test_distinct WHERE r1 < 2 OR r2 < 3 ORDER BY r1, r2;
+--    r1 | r2
+--     1 |  0
+--     1 |  1
+--     1 |  2
+--     2 |  0
+--     2 |  1
+--     2 |  2
+--   (6 rows)
+SET yb_enable_cbo = legacy_mode;
 \i :run_query
+RESET yb_enable_cbo;
 
 RESET yb_enable_distinct_pushdown;
 DROP TABLE test_distinct;

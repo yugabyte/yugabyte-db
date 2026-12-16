@@ -1,3 +1,6 @@
+-- YB: TODO(#29196): [plan-regression] 1 statements change with yb_enable_cbo = on.
+-- YB: Each one is marked below and runs with yb_enable_cbo = legacy_mode. Remove the SET and RESET
+-- YB: around a statement once it is fixed.
 SET yb_use_hash_splitting_by_default = false; -- YB: TODO: remove this when it is set for ported regress tests by default
 /*
  * 1.test CREATE INDEX
@@ -122,6 +125,8 @@ SELECT indexrelid::regclass, indnatts, indnkeyatts, indisunique, indisprimary, i
  covering   |        4 |           2 | t           | t            | 1 2 3 4 | 9942 9942
 (1 row)
 
+-- YB: TODO(#29196): [plan-regression] Row order changes with yb_enable_cbo = on. Suggested fix: add ORDER BY.
+SET yb_enable_cbo = legacy_mode;
 SELECT pg_get_constraintdef(oid), conname, conkey FROM pg_constraint WHERE conrelid = 'tbl'::regclass::oid;
          pg_get_constraintdef          |     conname     | conkey 
 ---------------------------------------+-----------------+--------
@@ -130,6 +135,7 @@ SELECT pg_get_constraintdef(oid), conname, conkey FROM pg_constraint WHERE conre
  NOT NULL c2                           | tbl_c2_not_null | {2}
 (3 rows)
 
+RESET yb_enable_cbo;
 -- ensure that constraint works
 INSERT INTO tbl SELECT 1, 2, 3*x, box('4,4,4,4') FROM generate_series(1,10) AS x;
 ERROR:  duplicate key value violates unique constraint "covering"
