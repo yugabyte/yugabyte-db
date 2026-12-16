@@ -79,6 +79,8 @@ To understand the impact of collations, see [Collations](../../explore/ysql-lang
 
 ## DDL
 
+For DDL lock waits, slow or failed index builds, and mismatches between the PostgreSQL catalog and DocDB, see [DDL correctness and concurrency issues](../ysql-ddl-correctness-and-concurrency/).
+
 ### Catalog version mismatch: A DDL occurred while processing this query
 
 When executing queries in the YSQL layer, a query may fail with an error similar to the following:

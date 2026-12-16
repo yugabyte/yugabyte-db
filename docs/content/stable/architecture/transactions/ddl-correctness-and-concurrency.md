@@ -76,6 +76,10 @@ If YB-Master fails over during verification, the new YB-Master leader finds the 
 
 For the flags that control DDL atomicity and the verifier, see [DDL atomicity flags](../../../reference/configuration/yb-master/#ddl-atomicity-flags).
 
+{{<lead link="../../../troubleshoot/ysql-ddl-correctness-and-concurrency/#a-ddl-s-verification-doesn-t-finish">}}
+To troubleshoot DDL verification, see [A DDL's verification doesn't finish](../../../troubleshoot/ysql-ddl-correctness-and-concurrency/#a-ddl-s-verification-doesn-t-finish).
+{{</lead>}}
+
 ## DDL in a transaction block
 
 {{<tags/feature/ga>}} [Transactional DDL](../transactional-ddl/) runs a DDL in the transaction block that issued it, as in PostgreSQL:
@@ -100,6 +104,10 @@ After the `ROLLBACK`, `orders` doesn't exist, `customers` has no `tier` column, 
 Without transactional DDL, each DDL commits on its own when it finishes, even inside a transaction block. A later `ROLLBACK` doesn't undo it. In the preceding example, the `ROLLBACK` undoes the `INSERT` and the `UPDATE`. But `orders` and the `tier` column remain.
 
 [DDL atomicity](#atomicity-of-a-single-ddl) also applies to the DDLs in a transaction block. YB-Master records the block's transaction on each DocDB table that the block's DDLs change. The DDL verifier then runs after the block commits or rolls back, as it does for a single DDL.
+
+{{<lead link="../../../troubleshoot/ysql-ddl-correctness-and-concurrency/#end-the-session">}}
+To troubleshoot a transaction block that holds DDL locks, see [End the session](../../../troubleshoot/ysql-ddl-correctness-and-concurrency/#end-the-session).
+{{</lead>}}
 
 ## Isolation: table-level locks
 
@@ -141,6 +149,10 @@ Table-level locks in YSQL differ from PostgreSQL in the following ways:
 - YB-Master holds a DDL's table locks until the [DDL verifier](#atomicity-of-a-single-ddl) finishes. Until then, the DocDB table can differ from the committed catalog. Statements on the changed tables therefore wait, even after the DDL's transaction ends. The held locks include the DDL's `EXCLUSIVE` lock on `pg_yb_catalog_version`, so every other DDL that increments the catalog version also waits. A slow or stuck verification looks like an ordinary lock wait. A DDL that changes no DocDB table, such as `CREATE VIEW`, has nothing to verify. YB-Master releases its locks as soon as its transaction ends.
 - Every node that hosts PostgreSQL sessions needs a live [YSQL lease](../concurrency-control/#ysql-lease-mechanism) from the YB-Master leader. YB-Master sends cluster-wide locks only to nodes with a live lease. A node that loses its lease ends all its PostgreSQL sessions, and it can't serve statements until it gets a lease again. A DDL therefore doesn't wait for a node that YB-Master can't reach, and that node can't run a statement that the DDL's locks should block.
 
+{{<lead link="../../../troubleshoot/ysql-ddl-correctness-and-concurrency/#a-statement-waits-behind-a-ddl">}}
+To troubleshoot statements that wait behind a DDL, see [A statement waits behind a DDL](../../../troubleshoot/ysql-ddl-correctness-and-concurrency/#a-statement-waits-behind-a-ddl).
+{{</lead>}}
+
 ### CREATE INDEX
 
 By default, `CREATE INDEX` builds the index online, as PostgreSQL's `CREATE INDEX CONCURRENTLY` does. Reads and writes on the table continue while it runs. For how the build works, see [Index backfill](../../../explore/ysql-language-features/indexes-constraints/index-backfill/).
@@ -156,6 +168,10 @@ The build isn't online in the following cases:
 - In a transaction block, `CREATE INDEX` runs as `CREATE INDEX NONCONCURRENTLY`. It prints the notice `making create index for table "..." nonconcurrent`.
 - `CREATE INDEX NONCONCURRENTLY` holds a `SHARE` lock for the whole build. This lock blocks writes to the table.
 - On a partitioned table, `CREATE INDEX` builds the index nonconcurrently, without a notice.
+
+{{<lead link="../../../troubleshoot/ysql-ddl-correctness-and-concurrency/#create-index-is-slow-or-fails">}}
+To troubleshoot a slow or failed index build, see [CREATE INDEX is slow or fails](../../../troubleshoot/ysql-ddl-correctness-and-concurrency/#create-index-is-slow-or-fails).
+{{</lead>}}
 
 ## Concurrent DDL
 
@@ -199,6 +215,10 @@ In the last case, a transaction block keeps using the cached definitions of the 
 ![In legacy mode, a running block doesn't see a new trigger](/images/architecture/txn/ddl-legacy-mode-stale-cache.svg)
 
 Two DDLs in the same database also can't run at the same time. See [Concurrent DDL](#concurrent-ddl).
+
+{{<lead link="../../../troubleshoot/ysql-ddl-correctness-and-concurrency/#catalog-cache-consistency">}}
+To troubleshoot errors and stale catalogs in legacy mode, see [Catalog cache consistency](../../../troubleshoot/ysql-ddl-correctness-and-concurrency/#catalog-cache-consistency).
+{{</lead>}}
 
 ### Legacy mode compared with table-level locks
 
