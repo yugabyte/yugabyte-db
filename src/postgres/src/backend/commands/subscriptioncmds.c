@@ -319,6 +319,18 @@ parse_subscription_options(ParseState *pstate, List *stmt_options,
 
 			opts->specified_opts |= SUBOPT_TWOPHASE_COMMIT;
 			opts->twophase = defGetBoolean(defel);
+
+			/*
+			 * YB: applying a PREPARE prepares the transaction here, and YB
+			 * does not support PREPARE TRANSACTION.  Without two_phase, a
+			 * publisher's prepared transaction arrives as an ordinary one
+			 * when it commits.
+			 */
+			if (IsYugaByteEnabled() && opts->twophase)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("\"two_phase\" is not supported in YugabyteDB"),
+						 errhint("Prepared transactions on the publisher are replicated without it, when they commit.")));
 		}
 		else if (IsSet(supported_opts, SUBOPT_DISABLE_ON_ERR) &&
 				 strcmp(defel->defname, "disable_on_error") == 0)
