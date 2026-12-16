@@ -11,7 +11,7 @@ menu:
 type: docs
 ---
 
-YSQL gives DDL the same guarantees as PostgreSQL. A DDL rolls back with its transaction. It takes table locks to isolate it from conflicting DML statements and DDLs, and to run it one after another with them. It becomes visible to other sessions when its transaction commits. Because YSQL stores data in DocDB and caches the catalog on every node, each guarantee depends on a YugabyteDB feature:
+YSQL gives DDL the same guarantees as PostgreSQL. A DDL rolls back with its transaction. It takes table locks, which isolate it from conflicting DML statements and DDLs and make them run one after another. It becomes visible to other sessions when its transaction commits. Because YSQL stores data in DocDB and caches the catalog on every node, each guarantee depends on a YugabyteDB feature:
 
 | Guarantee | What it means for a DDL | Provided by |
 | :-------- | :---------------------- | :---------- |
@@ -31,7 +31,7 @@ Two other features let DDL run alongside other statements:
 | DDL alongside reads and writes | Table-level locks isolate a DDL from reads and writes by making them wait. An online schema change makes them wait only briefly, or not at all. | [Online schema changes](#online-schema-changes) |
 | DDL alongside other DDL | DDLs on unrelated objects in the same database can run at the same time. DDLs in different databases always can. | [Concurrent DDL](#concurrent-ddl) {{<tags/feature/ga>}} |
 
-Table-level locks and transactional DDL are enabled and disabled together: a YB-TServer doesn't start with only one of them enabled. Table-level locks also require invalidation messages (`ysql_yb_enable_invalidation_messages`), which keep the catalog cache consistent. With these features disabled, YSQL uses [legacy mode](#legacy-mode): each DDL runs in its own separate transaction, and there is no transactional DDL. See [Upgrades / feature control](#upgrades--feature-control).
+You enable and disable table-level locks and transactional DDL together. A YB-TServer doesn't start with only one of them enabled. Table-level locks also require invalidation messages (`ysql_yb_enable_invalidation_messages`), which keep the catalog cache consistent. When these features are disabled, YSQL uses [legacy mode](#legacy-mode). Each DDL then runs in its own separate transaction, and there is no transactional DDL. See [Upgrades / feature control](#upgrades--feature-control).
 
 {{< warning title="Prefer online schema changes" >}}
 With table-level locks, reads and writes wait for a conflicting DDL, so a blocking DDL can hold them up for as long as it holds or waits for its lock. Use [online schema changes](#online-schema-changes) where you can.
@@ -108,7 +108,7 @@ After the `ROLLBACK`, `orders` doesn't exist, `customers` has no `tier` column, 
 
 Without transactional DDL, each DDL commits on its own when it finishes, even inside a transaction block. A later `ROLLBACK` doesn't undo it. In the preceding example, the `ROLLBACK` undoes the `INSERT` and the `UPDATE`. But `orders` and the `tier` column remain.
 
-[DDL atomicity](#atomicity-of-a-single-ddl) also applies to the DDLs in a transaction block. YB-Master records the block's transaction on each DocDB table that the block's DDLs change. The DDL verifier then runs after the block commits or rolls back, as it does for a single DDL.
+[DDL atomicity](#atomicity-of-a-single-ddl) also applies to the DDLs in a transaction block. YB-Master records the block's transaction on each DocDB table that the block's DDLs change. After the block commits or rolls back, the DDL verifier runs as it does for a single DDL.
 
 {{<lead link="../../../troubleshoot/ysql-ddl-correctness-and-concurrency/#end-the-session">}}
 To troubleshoot a transaction block that holds DDL locks, see [End the session](../../../troubleshoot/ysql-ddl-correctness-and-concurrency/#end-the-session).
@@ -137,7 +137,7 @@ YSQL takes the same table locks as PostgreSQL, across the cluster. The [table-le
 | `EXCLUSIVE` | `REFRESH MATERIALIZED VIEW CONCURRENTLY` |
 | `ACCESS EXCLUSIVE` | `ALTER TABLE ... ADD`, `DROP`, or `RENAME COLUMN`, `ALTER COLUMN ... SET DEFAULT`, `ALTER TABLE ... RENAME`, `DROP TABLE`, `TRUNCATE`, `REFRESH MATERIALIZED VIEW` |
 
-Every DDL that increments the catalog version also takes an `EXCLUSIVE` lock on the `pg_yb_catalog_version` table when it commits. The lock exists because each DDL is tied to a catalog version: it makes the increments run one at a time, so each DDL reads the latest version before it increments it. The lock is cluster-wide, so these commits run one at a time, in every database. A DDL holds the lock only from its commit until YB-Master releases the DDL's locks.
+Every DDL that increments the catalog version also takes an `EXCLUSIVE` lock on the `pg_yb_catalog_version` table when it commits. Each such DDL is tied to a catalog version. The lock makes the increments run one at a time, so each DDL reads the latest version before it increments it. The lock is cluster-wide, so these commits wait for each other across all databases. A DDL holds the lock from its commit until YB-Master releases the DDL's locks.
 
 Not only DDLs take cluster-wide locks. For example, a transaction that runs `LOCK TABLE t IN SHARE MODE` blocks writes to `t` on every node until it ends.
 
@@ -152,7 +152,7 @@ Table-level locks in YSQL differ from PostgreSQL in the following ways:
 - A lock wait ends after 10 minutes by default (`ysql_client_read_write_timeout_ms`), with a `55P03` error. In PostgreSQL, a lock wait has no limit unless you set `lock_timeout` or `statement_timeout`.
 - `pg_cancel_backend` doesn't interrupt a statement while it waits for a table lock. The cancel takes effect only after the wait ends. In PostgreSQL, a cancel ends the wait at once.
 - YB-Master holds a DDL's table locks until the [DDL verifier](#atomicity-of-a-single-ddl) finishes. Until then, the DocDB table can differ from the committed catalog. Statements on the changed tables therefore wait, even after the DDL's transaction ends. The held locks include the DDL's `EXCLUSIVE` lock on `pg_yb_catalog_version`, so every other DDL that increments the catalog version also waits. A slow or stuck verification looks like an ordinary lock wait. A DDL that changes no DocDB table, such as `CREATE VIEW`, has nothing to verify. YB-Master releases its locks as soon as its transaction ends.
-- Every node that hosts PostgreSQL sessions needs a live [YSQL lease](../concurrency-control/#ysql-lease-mechanism) from the YB-Master leader. YB-Master sends cluster-wide locks only to nodes with a live lease. A node that loses its lease ends all its PostgreSQL sessions, and it can't serve statements until it gets a lease again. A DDL therefore doesn't wait for a node that YB-Master can't reach, and that node can't run a statement that the DDL's locks should block.
+- Every node that hosts PostgreSQL sessions needs a live [YSQL lease](../concurrency-control/#ysql-lease-mechanism) from the YB-Master leader. YB-Master sends cluster-wide locks only to nodes with a live lease. A node that loses its lease ends all its PostgreSQL sessions, and it can't serve statements until it gets a lease again. A DDL therefore doesn't wait for a node that YB-Master can't reach. That node also can't run a statement that the DDL's locks should block.
 
 {{<lead link="../../../troubleshoot/ysql-ddl-correctness-and-concurrency/#a-statement-waits-behind-a-ddl">}}
 To troubleshoot statements that wait behind a DDL, see [A statement waits behind a DDL](../../../troubleshoot/ysql-ddl-correctness-and-concurrency/#a-statement-waits-behind-a-ddl).
@@ -186,7 +186,7 @@ DDLs in different databases run at the same time. Each database has its own cata
 
 Without table-level locks, DDLs in the same database can't run at the same time. Each DDL runs in its own transaction at snapshot isolation, which reads at the time the transaction starts. Each DDL that increments the catalog version updates the same row of `pg_yb_catalog_version`. When two such transactions overlap, the second write to that row conflicts with the first, and one of the DDLs fails. This conflict is the only thing that stops two DDLs from changing related catalog entries at the same time.
 
-{{<tags/feature/ga>}} With table-level locks, table locks order DDLs on related objects, and DDLs on unrelated objects run at the same time. The YB-TServer flag `ysql_enable_concurrent_ddl` (default true) controls this. It works only with table-level locks. When it is false, DDLs in the same database that increment the catalog version run one at a time, even on unrelated objects: each one takes an `EXCLUSIVE` lock on its database, and holds it until its transaction ends. Set the same value on every YB-TServer. A DDL on a node where the flag is true doesn't wait for this lock.
+{{<tags/feature/ga>}} With table-level locks, the YB-TServer flag `ysql_enable_concurrent_ddl` controls DDLs in the same database. When it is true, table locks order DDLs on related objects, and DDLs on unrelated objects run at the same time. When it is false, DDLs that increment the catalog version run one at a time, even on unrelated objects. Each one takes an `EXCLUSIVE` lock on its database, and holds it until its transaction ends. Set the same value on every YB-TServer: a DDL on a node where the flag is true doesn't wait for this lock. The flag has no effect without table-level locks.
 
 ## Catalog cache consistency: invalidation messages and catalog snapshots
 
@@ -367,11 +367,11 @@ The risk is the wait, not the change. A long-running transaction can hold up suc
 
 ## Upgrades / feature control
 
-You can upgrade from a release where table-level locks are disabled. Until you finalize the upgrade, transactions don't take cluster-wide table locks (`SHARE UPDATE EXCLUSIVE` and stronger). The AutoFlag `ysql_yb_enable_global_object_locking_infra` enforces this: it stays false until you finalize the upgrade, when every node runs the new release. DDLs run in their own separate transactions, as without table-level locks.
+You can upgrade from a release where table-level locks are disabled. Until you finalize the upgrade, transactions don't take cluster-wide table locks (`SHARE UPDATE EXCLUSIVE` and stronger). The AutoFlag `ysql_yb_enable_global_object_locking_infra` enforces this. It stays false until you finalize the upgrade, after every node runs the new release. DDLs run in their own separate transactions, as without table-level locks.
 
 Transactions that started before you finalize the upgrade keep running without cluster-wide locks after it. They still take their read and write locks on their own node. A `CREATE INDEX` that uses table-level locks therefore waits for them before it builds the index. For example:
 
-1. Before you finalize the upgrade, a transaction updates a row of table `t`, and doesn't commit. It takes a `ROW EXCLUSIVE` lock on `t`, on its own node only.
+1. Before you finalize the upgrade, a transaction updates a row of table `t` and doesn't commit yet. It takes a `ROW EXCLUSIVE` lock on `t`, on its own node only.
 1. You finalize the upgrade. A new session runs `CREATE INDEX` on `t`, with cluster-wide locks.
 1. Before it builds the index, `CREATE INDEX` asks every node for the transactions that hold a lock that conflicts with `SHARE`. The older transaction holds `ROW EXCLUSIVE` on its node, so `CREATE INDEX` waits for it to end.
 
@@ -385,5 +385,5 @@ To disable table-level locks on a running cluster, use two rolling restarts:
 To enable table-level locks, do the steps in the opposite order.
 
 {{< warning title="Contact support before you change these flags" >}}
-Don't disable or enable table-level locks without [contacting YugabyteDB Support](https://support.yugabyte.com/hc/en-us/requests/new). Don't disable them in one step. If you set `enable_object_locking_for_table_locks` to false directly, then during the rolling restart some nodes take no table locks, while others still do. A `CREATE INDEX` on a node with table-level locks waits only for transactions that hold conflicting locks. It doesn't wait for a transaction on a node without them. If such a transaction writes to the table while the index is built, its rows can be missing from the index. After the first step, no node takes cluster-wide locks, so every `CREATE INDEX` instead waits for every session to reach its catalog version.
+Don't disable or enable table-level locks without [contacting YugabyteDB Support](https://support.yugabyte.com/hc/en-us/requests/new). Don't disable them in one step. If you set `enable_object_locking_for_table_locks` to false directly, some nodes take no table locks during the rolling restart, and others still do. A `CREATE INDEX` on a node with table-level locks waits only for transactions that hold conflicting locks. It doesn't wait for a transaction on a node without them. If such a transaction writes to the table while the index is built, its rows can be missing from the index. After the first step, no node takes cluster-wide locks, so every `CREATE INDEX` instead waits for every session to reach its catalog version.
 {{< /warning >}}
