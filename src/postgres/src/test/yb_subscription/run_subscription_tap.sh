@@ -83,11 +83,11 @@ if [ "$pub_kind" = unreachable ]; then
 	exit 1
 fi
 
-# Require subscription enabled on the subscriber (must start yugabyted with ysql_pg_conf_csv).
+# Require subscription enabled on the subscriber (the ysql_yb_enable_pg_subscription gflag).
 SUB_OK=$("$YB_YSQLSH_PATH" "$YB_CONN" -t -A -c "SELECT current_setting('yb_enable_pg_subscription', true);" 2>/dev/null || echo "off")
 if [ "$SUB_OK" != "on" ]; then
   echo "ERROR: yb_enable_pg_subscription is not 'on' on the subscriber. Start yugabyted with:"
-  echo "  yugabyted start --tserver_flags 'ysql_pg_conf_csv=yb_enable_pg_subscription=on'"
+  echo "  yugabyted start --tserver_flags 'ysql_yb_enable_pg_subscription=true' (or use start_yb_clusters.sh)"
   echo "Then stop and restart the cluster if it was started without this flag."
   exit 1
 fi
