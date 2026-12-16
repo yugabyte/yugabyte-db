@@ -379,16 +379,28 @@ TEST_F(YsqlMajorExtensionUpgradeTest, PgStatMonitor) {
   const std::vector<std::string> expected_error = {
       "In database: yugabyte",
       "  pg_stat_monitor",
+      "  pgrowlocks",
+      "  pgstattuple",
       "Your installation contains extensions that are not compatible",
       "with YSQL major version upgrade. Please uninstall the extensions",
       "using DROP EXTENSION, and reinstall them after the upgrade. A list of",
       "extensions with problems is printed above and in the file:",
   };
   ASSERT_OK(ExecuteStatement(Format("CREATE EXTENSION pg_stat_monitor")));
+  ASSERT_OK(ExecuteStatement("CREATE EXTENSION pgrowlocks"));
+  ASSERT_OK(ExecuteStatement("CREATE EXTENSION pgstattuple"));
   ASSERT_OK(ValidateUpgradeCompatibilityFailure(expected_error));
   ASSERT_OK(ExecuteStatement("DROP EXTENSION pg_stat_monitor"));
+  ASSERT_OK(ExecuteStatement("DROP EXTENSION pgrowlocks"));
+  ASSERT_OK(ExecuteStatement("DROP EXTENSION pgstattuple"));
   ASSERT_OK(UpgradeClusterToCurrentVersion());
   ASSERT_OK(ExecuteStatement(Format("CREATE EXTENSION pg_stat_monitor")));
+  // Unlike pg_stat_monitor, these two can no longer be created.
+  for (const auto* extension : {"pgrowlocks", "pgstattuple"}) {
+    ASSERT_NOK_STR_CONTAINS(
+        ExecuteStatement(Format("CREATE EXTENSION $0", extension)),
+        Format("extension \"$0\" is not available", extension));
+  }
 }
 
 TEST_F(YsqlMajorExtensionUpgradeTest, Anon) {
