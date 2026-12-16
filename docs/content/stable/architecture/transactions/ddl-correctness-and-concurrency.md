@@ -24,13 +24,18 @@ YSQL gives DDL the same guarantees as PostgreSQL. A DDL rolls back with its tran
 The name "transactional DDL" refers only to running DDL in a transaction block. The DDL then commits or rolls back with the block. Isolation comes from table-level locks. Catalog cache consistency comes from invalidation messages and catalog snapshots.
 {{< /warning >}}
 
-Another feature lets DDL run alongside other DDL:
+Two other features let DDL run alongside other statements:
 
 | Concurrency | What it means for a DDL | Provided by |
 | :---------- | :---------------------- | :---------- |
+| DDL alongside reads and writes | Table-level locks isolate a DDL from reads and writes by making them wait. An online schema change makes them wait only briefly, or not at all. | [Online schema changes](#online-schema-changes) |
 | DDL alongside other DDL | DDLs on unrelated objects in the same database can run at the same time. DDLs in different databases always can. | [Concurrent DDL](#concurrent-ddl) {{<tags/feature/ga>}} |
 
 Table-level locks and transactional DDL are enabled and disabled together: a YB-TServer doesn't start with only one of them enabled. Table-level locks also require invalidation messages (`ysql_yb_enable_invalidation_messages`), which keep the catalog cache consistent. With these features disabled, YSQL uses [legacy mode](#legacy-mode): each DDL runs in its own separate transaction, and there is no transactional DDL. See [Upgrades / feature control](#upgrades--feature-control).
+
+{{< warning title="Prefer online schema changes" >}}
+With table-level locks, reads and writes wait for a conflicting DDL, so a blocking DDL can hold them up for as long as it holds or waits for its lock. Use [online schema changes](#online-schema-changes) where you can.
+{{< /warning >}}
 
 ## Atomicity of a single DDL
 
@@ -169,6 +174,8 @@ The build isn't online in the following cases:
 - `CREATE INDEX NONCONCURRENTLY` holds a `SHARE` lock for the whole build. This lock blocks writes to the table.
 - On a partitioned table, `CREATE INDEX` builds the index nonconcurrently, without a notice.
 
+To build an index online in these cases, see [Online schema changes](#online-schema-changes).
+
 {{<lead link="../../../troubleshoot/ysql-ddl-correctness-and-concurrency/#create-index-is-slow-or-fails">}}
 To troubleshoot a slow or failed index build, see [CREATE INDEX is slow or fails](../../../troubleshoot/ysql-ddl-correctness-and-concurrency/#create-index-is-slow-or-fails).
 {{</lead>}}
@@ -236,6 +243,121 @@ A transaction keeps its cache consistent in this way when it takes table locks, 
 - A session while it creates the system catalog (initdb), when the cluster is first created.
 - A session while it preloads catalog tables into its cache, for example when it connects. See [YSQL catalog cache tuning](../../../best-practices-operations/ysql-catalog-cache-tuning-guide/).
 - Parallel workers. A worker can't see DDL that its transaction hasn't committed, so a query that runs after a DDL in the same transaction block runs without parallel workers. See [#36825](https://github.com/yugabyte/yugabyte-db/issues/36825).
+
+## Online schema changes
+
+A DDL that takes an `ACCESS EXCLUSIVE` lock first waits for every running statement on the table to finish. Every statement that arrives after the DDL waits behind it, on every node, until the DDL commits. For a DDL that scans or rewrites a large table, that is the whole scan or rewrite. Where an online form exists, use it.
+
+Online DDLs commit in several phases, each in its own transaction, so they can't run in a [transaction block](#ddl-in-a-transaction-block). In a block, `CREATE INDEX CONCURRENTLY` and `DETACH PARTITION ... CONCURRENTLY` fail, and a plain `CREATE INDEX` runs nonconcurrently.
+
+YSQL follows PostgreSQL, so the same online alternatives apply. The examples use the following tables:
+
+```sql
+CREATE TABLE customers (id int PRIMARY KEY, name text);
+CREATE TABLE orders (
+  id int,
+  customer_id int,
+  qty int,
+  total numeric,
+  created_at date,
+  PRIMARY KEY (id, created_at)
+) PARTITION BY RANGE (created_at);
+CREATE TABLE orders_2025 PARTITION OF orders FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
+CREATE TABLE orders_2026 PARTITION OF orders FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+```
+
+### Create an index
+
+Use `CREATE INDEX CONCURRENTLY`, outside a transaction block. In a transaction block it fails, so a mistake can't turn it into a build that blocks writes.
+
+```sql
+CREATE INDEX CONCURRENTLY customers_name_idx ON customers (name);
+```
+
+### Create an index on a partitioned table
+
+`CREATE INDEX` on a partitioned table isn't online. Instead, create the index on the parent only, build an index on each partition online, and then attach each partition's index. The parent's index becomes valid when every partition has one attached.
+
+```sql
+-- Index on the parent only. It isn't online: it takes a SHARE lock on the parent,
+-- which blocks writes. It builds no index data, so it holds the lock only briefly.
+CREATE INDEX orders_customer_idx ON ONLY orders (customer_id);
+
+-- Build each partition's index online.
+CREATE INDEX CONCURRENTLY orders_2025_customer_idx ON orders_2025 (customer_id);
+CREATE INDEX CONCURRENTLY orders_2026_customer_idx ON orders_2026 (customer_id);
+
+-- Attach each one to the parent's index.
+ALTER INDEX orders_customer_idx ATTACH PARTITION orders_2025_customer_idx;
+ALTER INDEX orders_customer_idx ATTACH PARTITION orders_2026_customer_idx;
+```
+
+### Add a CHECK constraint or a foreign key
+
+Adding a `CHECK` constraint checks every existing row while it holds an `ACCESS EXCLUSIVE` lock, which blocks reads and writes. Adding a foreign key checks every row while it blocks writes on both tables. Instead, add the constraint as `NOT VALID`. This still takes the same lock, but only briefly: it applies the constraint to new writes and checks no existing rows. Then validate it. `VALIDATE CONSTRAINT` checks the existing rows under a `SHARE UPDATE EXCLUSIVE` lock, so reads and writes continue.
+
+```sql
+ALTER TABLE orders_2026 ADD CONSTRAINT total_positive CHECK (total >= 0) NOT VALID;
+ALTER TABLE orders_2026 VALIDATE CONSTRAINT total_positive;
+
+ALTER TABLE orders_2026 ADD CONSTRAINT orders_2026_customer_fk
+  FOREIGN KEY (customer_id) REFERENCES customers (id) NOT VALID;
+ALTER TABLE orders_2026 VALIDATE CONSTRAINT orders_2026_customer_fk;
+```
+
+### Changes that rewrite the table (coming soon)
+
+The following changes rewrite the table, and they hold their lock for the whole rewrite:
+
+- `ADD COLUMN` with a volatile default, such as `gen_random_uuid()`
+- `ALTER COLUMN ... TYPE`, when the new type stores values differently
+- `ADD PRIMARY KEY` and `DROP PRIMARY KEY`
+
+Online forms of these changes are coming soon. They copy the table in the background and then switch to the copy ([#32169](https://github.com/yugabyte/yugabyte-db/issues/32169)). Until then, run these changes when few statements use the table.
+
+### Add a partition
+
+`CREATE TABLE ... PARTITION OF` blocks reads and writes on the parent. Instead, create the table on its own and then attach it. Attaching doesn't block reads and writes on the parent. The attach scans the new table to check that its rows fit the partition's range. If you load data into the table before you attach it, add a `CHECK` constraint that matches the range, so the attach skips this scan.
+
+```sql
+CREATE TABLE orders_2027 (LIKE orders INCLUDING ALL);
+-- Load data into orders_2027 here, if any.
+ALTER TABLE orders_2027 ADD CONSTRAINT orders_2027_range
+  CHECK (created_at >= '2027-01-01' AND created_at < '2028-01-01');
+ALTER TABLE orders ATTACH PARTITION orders_2027
+  FOR VALUES FROM ('2027-01-01') TO ('2028-01-01');
+```
+
+If the parent has a default partition, keep it empty. The attach takes an `ACCESS EXCLUSIVE` lock on the default partition, and scans it to check that none of its rows belong to the new partition. On an empty default partition the scan is short, so the attach holds the lock only briefly.
+
+### Detach a partition
+
+`DETACH PARTITION` blocks reads and writes on the parent. Add `CONCURRENTLY`, which doesn't. `DETACH PARTITION ... CONCURRENTLY` fails if the parent has a default partition, so this change has no online form for such a table.
+
+```sql
+ALTER TABLE orders DETACH PARTITION orders_2025 CONCURRENTLY;
+```
+
+### Refresh a materialized view
+
+`REFRESH MATERIALIZED VIEW` blocks reads of the view until it ends. Add `CONCURRENTLY`, which lets reads of the view continue. A concurrent refresh builds the new contents in a temporary table and compares them with the current rows. It then applies only the differences to the view, as deletes and inserts. The comparison can't handle two identical rows. A unique index on the view guarantees that there are none, so a concurrent refresh requires one. The index must be on columns of the view, with no `WHERE` clause.
+
+```sql
+CREATE MATERIALIZED VIEW customer_totals AS
+  SELECT customer_id, sum(total) AS total FROM orders GROUP BY customer_id;
+CREATE UNIQUE INDEX customer_totals_idx ON customer_totals (customer_id);
+
+REFRESH MATERIALIZED VIEW CONCURRENTLY customer_totals;
+```
+
+### Short changes with no online form
+
+The following changes don't scan or rewrite the table, so they finish quickly. They still take a lock that blocks writes, and some also block reads. Like any DDL, each one first waits for running transactions that hold a conflicting lock. New statements queue behind it while it waits.
+
+- `CREATE TRIGGER`, and `ALTER TABLE ... ENABLE TRIGGER` or `DISABLE TRIGGER`, which block writes
+- `ALTER TABLE ... RENAME`, `RENAME COLUMN`, `DROP COLUMN`, `DROP CONSTRAINT`, `ALTER COLUMN ... SET DEFAULT`, and `DROP DEFAULT`, which block reads and writes
+
+The risk is the wait, not the change. A long-running transaction can hold up such a DDL for up to 10 minutes, the limit on a lock wait. Every statement on the table waits behind the DDL for that time. Set a short `lock_timeout`, such as a few seconds, before you run these DDLs. A DDL that can't get its lock in time then fails, the statements behind it continue, and you can retry the DDL later. See [Bound how long statements wait](../../../troubleshoot/ysql-ddl-correctness-and-concurrency/#bound-how-long-statements-wait).
 
 ## How other features interact with DDL
 
