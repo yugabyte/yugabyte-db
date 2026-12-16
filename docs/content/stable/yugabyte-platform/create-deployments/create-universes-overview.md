@@ -271,28 +271,26 @@ earlyoom is a service that YugabyteDB Anywhere can install on database nodes to 
 
 earlyoom is disabled by default. To have YugabyteDB Anywhere install earlyoom on new universes, set the following [runtime configuration](../../administer-yugabyte-platform/manage-runtime-config/) settings to true:
 
-- Enables Earlyoom Installation on Nodes (`yb.ui.feature_flags.enable_earlyoom`), at Global or Customer scope.
-- Enable earlyoom by default (`yb.node_agent.enable_earlyoom_by_default`), at Global, Customer, or Provider scope.
+- **Enables Earlyoom Installation on Nodes** (`yb.ui.feature_flags.enable_earlyoom`), at Global or Customer scope.
+- **Enable earlyoom by default** (`yb.node_agent.enable_earlyoom_by_default`), at Global, Customer, or Provider scope.
 
 Only a Super Admin can change a global runtime configuration.
 
-YugabyteDB Anywhere then installs and starts earlyoom when it provisions the nodes of universes you create afterward. earlyoom runs with the arguments `-m 5 -r 240 --prefer 'postgres' -K`, so it acts when available memory falls to 5% of the node. For a description of each option, refer to the [earlyoom command line options](https://github.com/yugabyte/earlyoom/tree/yb-master#command-line-options). To use different arguments, contact {{% support-platform %}}. The new arguments apply to universes you create afterward.
+When enabled, YugabyteDB Anywhere installs and starts earlyoom when it provisions the nodes of universes you create. By default, earlyoom acts when available memory falls to 5% of the node. To use different settings, contact {{% support-platform %}}. For a description of earlyoom parameters, refer to the [earlyoom command line options](https://github.com/yugabyte/earlyoom/tree/yb-master#command-line-options).
+
+If a universe uses more than one provider, earlyoom is installed only when every provider resolves **Enable earlyoom by default** to true. Set the settings at Global scope so that every provider inherits them, or set the same value on each provider.
 
 #### Install earlyoom on existing universes
 
 To install earlyoom on an existing universe on AWS, GCP, Azure, or OCI, do the following:
 
 1. Set the two runtime configuration settings described in [Enable earlyoom](#enable-earlyoom) to true.
-1. Set Whether to install and enable earlyoom during OS upgrade (`yb.node_agent.enable_earlyoom_on_os_upgrade`) to true.
+1. Set **Whether to install and enable earlyoom during OS upgrade** (`yb.node_agent.enable_earlyoom_on_os_upgrade`) to true.
 1. [Upgrade the Linux version](../../manage-deployments/upgrade-nodes-csp/#upgrade-linux-version) of the universe. The upgrade installs earlyoom if the universe does not already run it.
-
-#### Universes with multiple providers
-
-If a universe uses more than one provider, earlyoom is installed only when every provider resolves Enable earlyoom by default to true. Set the settings at Global scope so that every provider inherits them, or set the same value on each provider.
 
 #### Disable earlyoom
 
-Setting Enable earlyoom by default to false applies only to universes you create afterward. Universes that already run earlyoom keep running it, including after a Linux version upgrade.
+To disable earlyoom installation, set **Enable earlyoom by default** to false. This only applies to universes you create afterward; universes that already run earlyoom keep running it, including after a Linux version upgrade.
 
 ### YugabyteDB version
 
