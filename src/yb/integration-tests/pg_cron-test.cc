@@ -1101,9 +1101,16 @@ class PgCronCatalogVersionTest : public MiniClusterTestWithClient<ExternalMiniCl
     opts.replication_factor = 1;
     opts.num_masters = 1;
     opts.enable_ysql = true;
+    // Turn object locking off, along with the flags that require it, which release builds turn on
+    // by default, as pg_backends-test does.
     for (auto* flags : {&opts.extra_master_flags, &opts.extra_tserver_flags}) {
-      flags->push_back("--enable_object_locking_for_table_locks=false");
-      flags->push_back("--ysql_yb_ddl_transaction_block_enabled=false");
+      flags->insert(flags->end(), {
+          "--enable_object_locking_for_table_locks=false",
+          "--ysql_yb_ddl_transaction_block_enabled=false",
+          "--ysql_yb_enable_ddl_savepoint_support=false",
+          "--ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks=false",
+          "--ysql_enable_concurrent_ddl=false"
+      });
     }
     opts.extra_master_flags.push_back("--enable_pg_cron=true");
     opts.extra_master_flags.push_back("--ysql_yb_enable_listen_notify=false");
