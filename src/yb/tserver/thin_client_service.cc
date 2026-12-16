@@ -326,7 +326,8 @@ class ThinSession : public ClientSessionBase,
       // Count writes: YSQL still queries these tables for low-frequency async work such as row GC,
       // so auto-analyze needs the mutation counts to keep their stats fresh.
       if (!op->read_only() && !op->table()->IsIndex() && mutation_counter_) {
-        mutation_counter_->Increase(op->table()->id(), 1);
+        mutation_counter_->Increase(
+            op->table()->id(), down_cast<const client::YBPgsqlWriteOp&>(*op).NumRows());
       }
     }
     auto& responses = *query->resp().mutable_responses();

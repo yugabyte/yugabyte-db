@@ -32,6 +32,7 @@
 
 #include "yb/yql/pggate/pg_select_index.h"
 #include "yb/yql/pggate/pg_tools.h"
+#include "yb/yql/pggate/pggate_flags.h"
 
 #include "yb/yql/pggate/util/ybc_guc.h"
 
@@ -42,9 +43,6 @@ DEFINE_RUNTIME_int32(ysql_docdb_blocks_sampling_method,
     yb::DocDbBlocksSamplingMethod::SPLIT_INTERSECTING_BLOCKS_V3,
     "Controls how we define blocks for 1st phase of block-based sampling.");
 TAG_FLAG(ysql_docdb_blocks_sampling_method, hidden);
-
-DECLARE_uint64(rpc_max_message_size);
-DECLARE_double(max_buffer_size_to_rpc_limit_ratio);
 
 namespace yb::pggate {
 
@@ -907,7 +905,7 @@ Status PgSample::SetNextBatchYbctids(const YbcPgExecParameters* exec_params) {
   uint64_t row_limit = exec_params->yb_fetch_row_limit;
   row_limit = row_limit > 0 ? row_limit : INT_MAX;
   uint64_t size_limit = exec_params->yb_fetch_size_limit;
-  uint64_t max_size = FLAGS_rpc_max_message_size * FLAGS_max_buffer_size_to_rpc_limit_ratio;
+  uint64_t max_size = MaxBufferSize();
   if (size_limit == 0 || size_limit > max_size)
     size_limit = max_size;
 

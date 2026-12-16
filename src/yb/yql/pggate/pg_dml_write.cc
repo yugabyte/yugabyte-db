@@ -20,6 +20,8 @@
 #include <string>
 #include <utility>
 
+#include "yb/common/pgsql_utils.h"
+
 #include "yb/dockv/packed_row.h"
 
 #include "yb/gutil/casts.h"
@@ -30,6 +32,7 @@
 #include "yb/util/flags.h"
 
 #include "yb/yql/pggate/pg_tools.h"
+#include "yb/yql/pggate/pggate_flags.h"
 
 #include "catalog/pg_type_d.h"
 
@@ -44,18 +47,27 @@ PgDmlWrite::PgDmlWrite(
     pg_session_->SetTransactionHasWrites();
 }
 
+PgDmlWrite::~PgDmlWrite() {
+  if (packed_) {
+    pg_session_->UnregisterPendingRowsWrite(this);
+  }
+}
+
+Status PgDmlWrite::SendPendingRows() {
+  return Exec();
+}
+
 Status PgDmlWrite::Prepare(
     const PgObjectId& table_id, const YbcPgTableLocalityInfo& locality_info,
     const YbcPgSkipIntentsOptimizationInfo& skip_intents_info) {
   // Setup descriptors for target and bind columns.
   target_ = bind_ = PgTable(VERIFY_RESULT(pg_session_->LoadTable(table_id)));
 
-  auto write_op = ArenaMakeShared<PgsqlWriteOp>(
-      arena_ptr(), &arena(),
-      /* need_transaction= */ transaction_setting_ == YbcPgTransactionSetting::YB_TRANSACTIONAL,
-      locality_info);
-
-  write_req_ = std::shared_ptr<LWPgsqlWriteRequestPB>(write_op, &write_op->write_request());
+  locality_info_ = locality_info;
+  SetWriteOp(NewWriteOp());
+  if (packed_) {
+    pg_session_->RegisterPendingRowsWrite(bind_->relfilenode_id(), this);
+  }
   write_req_->set_stmt_type(stmt_type());
   write_req_->set_client(YQL_CLIENT_PGSQL);
   write_req_->dup_table_id(table_id.GetYbTableId());
@@ -64,9 +76,35 @@ Status PgDmlWrite::Prepare(
   write_req_->set_metrics_capture(pg_session_->metrics().metrics_capture());
   RETURN_NOT_OK(ApplySkipIntentsOptimizationInfo(skip_intents_info, *write_req_));
 
-  doc_op_ = std::make_shared<PgDocWriteOp>(pg_session_, &target_, std::move(write_op));
   PrepareColumns();
   return Status::OK();
+}
+
+PgsqlWriteOpPtr PgDmlWrite::NewWriteOp() {
+  // A packed insert sends its rows in several ops. Each op has its own arena, so the memory of
+  // sent rows is released.
+  auto arena = packed_ ? SharedThreadSafeArena() : arena_ptr();
+  auto* arena_raw = arena.get();
+  return ArenaMakeShared<PgsqlWriteOp>(
+      std::move(arena), arena_raw,
+      /* need_transaction= */ transaction_setting_ == YbcPgTransactionSetting::YB_TRANSACTIONAL,
+      locality_info_);
+}
+
+void PgDmlWrite::SetWriteOp(PgsqlWriteOpPtr write_op) {
+  if (write_time_) {
+    write_op->SetWriteTime(write_time_);
+  }
+  write_req_ = std::shared_ptr<LWPgsqlWriteRequestPB>(write_op, &write_op->write_request());
+  doc_op_ = std::make_shared<PgDocWriteOp>(pg_session_, &target_, std::move(write_op));
+  packed_rows_bytes_ = 0;
+  packed_ybctids_.clear();
+}
+
+bool PgDmlWrite::IsPackedBlockFull() const {
+  const auto num_rows = NumPackedRows(*write_req_);
+  return num_rows >= pg_session_->buffering_settings().max_batch_size ||
+         packed_rows_bytes_ >= MaxBufferSize();
 }
 
 void PgDmlWrite::PrepareColumns() {
@@ -122,6 +160,35 @@ Status PgDmlWrite::DeleteEmptyKeyBinds() {
 }
 
 Status PgDmlWrite::Exec(ForceNonBufferable force_non_bufferable) {
+  if (!packed_) {
+    return DoExec(force_non_bufferable);
+  }
+  // Sending the rows could trigger sending them again, e.g. by sending pending rows before writing
+  // the table.
+  if (write_req_->packed_rows().empty() || sending_packed_rows_) {
+    return Status::OK();
+  }
+
+  // Prepare the op for the next rows before this one is sent. It copies the request without rows.
+  auto next_op = NewWriteOp();
+  {
+    auto& rows = *write_req_->mutable_packed_rows();
+    ArenaVector<Slice> sent_rows(rows.get_allocator());
+    sent_rows.swap(rows);
+    next_op->write_request().CopyFrom(*write_req_);
+    rows.swap(sent_rows);
+  }
+  next_op->write_request().set_stmt_id(reinterpret_cast<uint64_t>(&next_op->write_request()));
+
+  sending_packed_rows_ = true;
+  auto status = DoExec(force_non_bufferable);
+  sending_packed_rows_ = false;
+  RETURN_NOT_OK(status);
+  SetWriteOp(std::move(next_op));
+  return Status::OK();
+}
+
+Status PgDmlWrite::DoExec(ForceNonBufferable force_non_bufferable) {
   // Delete allocated binds that are not associated with a value.
   // YBClient interface enforce us to allocate binds for key columns in their indexing
   // order, so we have to allocate these binds before associating them with values. When the values
@@ -166,6 +233,8 @@ Status PgDmlWrite::Exec(ForceNonBufferable force_non_bufferable) {
 
 Status PgDmlWrite::SetWriteTime(const HybridTime& write_time) {
   SCHECK(doc_op_.get() != nullptr, RuntimeError, "expected doc_op_ to be initialized");
+  // Kept for the ops of later chunks of a packed insert.
+  write_time_ = write_time;
   down_cast<PgDocWriteOp*>(doc_op_.get())->SetWriteTime(write_time);
   return Status::OK();
 }
@@ -494,25 +563,23 @@ Status PgDmlWrite::BindRow(uint64_t ybctid, YbcBindColumn* columns, int count) {
 }
 
 Status PgDmlWrite::BindPackedRow(uint64_t ybctid, YbcBindColumn* columns, int count) {
-  {
-    const auto* type_entity = YBCPgFindTypeEntity(BYTEAOID);
-    uint8_t *value;
-    int64_t bytes = type_entity->datum_fixed_size;
-    type_entity->datum_to_yb(ybctid, &value, &bytes);
-    write_req_->add_dup_packed_rows(Slice(value, bytes));
-  }
+  const auto* type_entity = YBCPgFindTypeEntity(BYTEAOID);
+  uint8_t* ybctid_value;
+  int64_t ybctid_size = type_entity->datum_fixed_size;
+  type_entity->datum_to_yb(ybctid, &ybctid_value, &ybctid_size);
+  Slice ybctid_slice(ybctid_value, ybctid_size);
 
   // The tserver passes its flags to Postgres when starting it, so a promotion of this AutoFlag
   // reaches pggate only on a Postgres restart. Until then rows are packed with V1, which the
   // tserver always accepts.
   if (FLAGS_ysql_use_packed_row_v2) {
-    return AddPackedRow<dockv::RowPackerV2>(columns, count);
+    return AddPackedRow<dockv::RowPackerV2>(ybctid_slice, columns, count);
   }
-  return AddPackedRow<dockv::RowPackerV1>(columns, count);
+  return AddPackedRow<dockv::RowPackerV1>(ybctid_slice, columns, count);
 }
 
 template <class Packer>
-Status PgDmlWrite::AddPackedRow(YbcBindColumn* columns, int count) {
+Status PgDmlWrite::AddPackedRow(Slice ybctid_slice, YbcBindColumn* columns, int count) {
   Packer packer(
       bind_->schema_version(), bind_->schema_packing(), std::numeric_limits<ssize_t>::max(),
       Slice());
@@ -522,9 +589,22 @@ Status PgDmlWrite::AddPackedRow(YbcBindColumn* columns, int count) {
     auto added = VERIFY_RESULT(packer.AddValue(ColumnId(column_desc.id()), packable));
     SCHECK(added, InternalError, "Unexpectedly failed to pack column value");
   }
+  auto packed_row = VERIFY_RESULT(packer.Complete());
 
-  write_req_->add_dup_packed_rows(VERIFY_RESULT(packer.Complete()));
-  return Status::OK();
+  const auto row_bytes = ybctid_slice.size() + packed_row.size();
+  // Send the bound rows first when the row would take the op over the RPC size limit, or when it
+  // repeats a key of the op: the operation buffer cannot handle a key repeated within one op, so
+  // the repeated key goes to the next op and fails as a duplicate key in DocDB.
+  if (packed_rows_bytes_ + row_bytes > MaxBufferSize() ||
+      packed_ybctids_.contains(ybctid_slice)) {
+    RETURN_NOT_OK(Exec());
+  }
+  write_req_->add_dup_packed_rows(ybctid_slice);
+  packed_ybctids_.insert(write_req_->packed_rows().back());
+  write_req_->add_dup_packed_rows(packed_row);
+  packed_rows_bytes_ += row_bytes;
+
+  return IsPackedBlockFull() ? Exec() : Status::OK();
 }
 
 }  // namespace yb::pggate
