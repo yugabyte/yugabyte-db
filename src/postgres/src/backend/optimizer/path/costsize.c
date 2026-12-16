@@ -12774,6 +12774,7 @@ yb_cost_append_for_exec_pruning(PlannerInfo *root, AppendPath *apath)
 {
 	RelOptInfo *rel = apath->path.parent;
 	ParamPathInfo *param_info = apath->path.param_info;
+	List	   *prmquals;
 	List	   *prunequal;
 	int			nvalues;
 	Relids		batchedrelids = YB_PATH_REQ_OUTER_BATCHED(&apath->path);
@@ -12799,10 +12800,10 @@ yb_cost_append_for_exec_pruning(PlannerInfo *root, AppendPath *apath)
 	 * one.  For a batched path, pruning looks up each value of the batch
 	 * when a batched clause takes part in it.
 	 */
+	prmquals = yb_get_append_prmquals(root, &apath->path, batchedrelids);
 	prunequal = list_concat(extract_actual_clauses(rel->baserestrictinfo,
 												   false),
-							yb_get_append_prmquals(root, &apath->path,
-												   batchedrelids));
+							prmquals);
 	nvalues = yb_exec_pruning_num_key_values(root, rel, apath->subpaths,
 											 prunequal);
 	if (nvalues == 0 || (bms_is_empty(batchedrelids) && nvalues != 1))
@@ -12811,16 +12812,17 @@ yb_cost_append_for_exec_pruning(PlannerInfo *root, AppendPath *apath)
 	if (!bms_is_empty(batchedrelids))
 	{
 		/*
-		 * The size of the batch, from the batched clause among them.  Several
-		 * batched clauses are passed as one row comparison, which gives no
-		 * size for a single clause.
+		 * The size of the batch, from the batched clause among the join
+		 * clauses.  Several batched clauses are passed as one row comparison,
+		 * which gives no size for a single clause.
 		 */
 		batch_values = 0;
-		foreach(lc, prunequal)
+		foreach(lc, prmquals)
 		{
 			Node	   *clause = (Node *) lfirst(lc);
 
 			if (is_opclause(clause) &&
+				list_length(((OpExpr *) clause)->args) == 2 &&
 				IsA(get_rightop(clause), YbBatchedExpr))
 				batch_values = yb_batch_expr_size(root, rel->relid,
 												  get_rightop(clause));

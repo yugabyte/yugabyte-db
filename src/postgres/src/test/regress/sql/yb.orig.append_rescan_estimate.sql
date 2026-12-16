@@ -240,7 +240,9 @@ insert into ar.queries values
     (65, 'batched, hash on two columns', '',
      'select * from ar.s s join ar.r_hash2 r on r.a = s.a and r.b = s.b where s.id in (50, 2050)', true),
     (66, 'batched, hash, one column a constant', '',
-     'select * from ar.s s join ar.r_hash2 r on r.b = s.b where r.a = 11 and s.id in (50, 2100)', true);
+     'select * from ar.s s join ar.r_hash2 r on r.b = s.b where r.a = 11 and s.id in (50, 2100)', true),
+    (67, 'batched, range, a prefix operator on the inner table', '',
+     'select * from ar.s s join ar.r_range r on r.k = s.id where ?- lseg(point(0, 0), point(1, r.k / 50 % 2)) and s.id in (50, 2100)', true);
 
 -- Every query runs as a nested loop over an Append.  should return no rows.
 select qid, descr, node_type from ar.check_append_rescan_estimates

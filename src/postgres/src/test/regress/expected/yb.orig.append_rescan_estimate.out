@@ -237,7 +237,9 @@ insert into ar.queries values
     (65, 'batched, hash on two columns', '',
      'select * from ar.s s join ar.r_hash2 r on r.a = s.a and r.b = s.b where s.id in (50, 2050)', true),
     (66, 'batched, hash, one column a constant', '',
-     'select * from ar.s s join ar.r_hash2 r on r.b = s.b where r.a = 11 and s.id in (50, 2100)', true);
+     'select * from ar.s s join ar.r_hash2 r on r.b = s.b where r.a = 11 and s.id in (50, 2100)', true),
+    (67, 'batched, range, a prefix operator on the inner table', '',
+     'select * from ar.s s join ar.r_range r on r.k = s.id where ?- lseg(point(0, 0), point(1, r.k / 50 % 2)) and s.id in (50, 2100)', true);
 -- Every query runs as a nested loop over an Append.  should return no rows.
 select qid, descr, node_type from ar.check_append_rescan_estimates
 where node_type is distinct from 'Append'
@@ -294,29 +296,30 @@ select qid, descr, rescans, act_partitions, cost_ratio, est_rows, act_rows,
        "Cost Estimates", "Row Estimates"
 from ar.check_append_rescan_estimates
 order by qid;
- qid |                  descr                  | rescans | act_partitions | cost_ratio | est_rows | act_rows | Cost Estimates | Row Estimates 
------+-----------------------------------------+---------+----------------+------------+----------+----------+----------------+---------------
-  11 | range                                   |      80 |              1 |       1.00 |        1 |        1 | passed         | passed
-  12 | hash                                    |      80 |              1 |       1.00 |        1 |        1 | passed         | passed
-  13 | hash on two columns                     |      80 |              1 |       1.00 |        1 |        1 | passed         | passed
-  14 | range on two columns                    |      80 |              1 |       1.00 |        1 |        1 | passed         | passed
-  15 | range, another condition on the key     |      80 |              1 |       1.00 |        1 |        1 | passed         | passed
-  21 | list, 500 rows for each key             |      80 |              1 |       1.00 |      500 |      500 | passed         | passed
-  22 | list, partitions of unequal sizes       |       4 |              1 |       1.00 |     2275 |     2275 | passed         | passed
-  23 | list, key computed under a full join    |      80 |              1 |       1.00 |      500 |      500 | passed         | passed
-  31 | partitioned again by the join key       |      80 |              1 |       1.00 |        1 |        1 | passed         | passed
-  32 | partitioned again by another column     |      80 |           1.25 |       4.00 |        5 |        1 | failed         | failed
-  41 | hash on two columns, one of them joined |      80 |              4 |       1.00 |      100 |      100 | passed         | passed
-  42 | list, enable_partition_pruning off      |      80 |              4 |       1.00 |     2000 |      500 | passed         | failed
-  43 | range, inequality on the partition key  |      80 |            2.5 |       1.60 |     1332 |     1975 | failed         | failed
-  44 | range on two columns, one joined        |      80 |              2 |       2.00 |      372 |      100 | failed         | failed
-  51 | range, keys above every partition       |      80 |              0 |            |        1 |        0 | failed         | failed
-  61 | batched, range                          |       1 |              4 |       1.00 |       80 |       80 | passed         | passed
-  62 | batched, range, keys in two partitions  |       1 |              2 |       0.88 |        2 |        2 | passed         | passed
-  63 | batched, range, keys in one partition   |       1 |              1 |       3.47 |        7 |        8 | failed         | passed
-  64 | batched, list, 500 rows for each key    |       1 |              4 |       1.00 |     4000 |     4000 | passed         | passed
-  65 | batched, hash on two columns            |       1 |              4 |       1.00 |        8 |        2 | passed         | failed
-  66 | batched, hash, one column a constant    |       1 |              4 |       1.00 |        4 |        2 | passed         | failed
-(21 rows)
+ qid |                        descr                         | rescans | act_partitions | cost_ratio | est_rows | act_rows | Cost Estimates | Row Estimates 
+-----+------------------------------------------------------+---------+----------------+------------+----------+----------+----------------+---------------
+  11 | range                                                |      80 |              1 |       1.00 |        1 |        1 | passed         | passed
+  12 | hash                                                 |      80 |              1 |       1.00 |        1 |        1 | passed         | passed
+  13 | hash on two columns                                  |      80 |              1 |       1.00 |        1 |        1 | passed         | passed
+  14 | range on two columns                                 |      80 |              1 |       1.00 |        1 |        1 | passed         | passed
+  15 | range, another condition on the key                  |      80 |              1 |       1.00 |        1 |        1 | passed         | passed
+  21 | list, 500 rows for each key                          |      80 |              1 |       1.00 |      500 |      500 | passed         | passed
+  22 | list, partitions of unequal sizes                    |       4 |              1 |       1.00 |     2275 |     2275 | passed         | passed
+  23 | list, key computed under a full join                 |      80 |              1 |       1.00 |      500 |      500 | passed         | passed
+  31 | partitioned again by the join key                    |      80 |              1 |       1.00 |        1 |        1 | passed         | passed
+  32 | partitioned again by another column                  |      80 |           1.25 |       4.00 |        5 |        1 | failed         | failed
+  41 | hash on two columns, one of them joined              |      80 |              4 |       1.00 |      100 |      100 | passed         | passed
+  42 | list, enable_partition_pruning off                   |      80 |              4 |       1.00 |     2000 |      500 | passed         | failed
+  43 | range, inequality on the partition key               |      80 |            2.5 |       1.60 |     1332 |     1975 | failed         | failed
+  44 | range on two columns, one joined                     |      80 |              2 |       2.00 |      372 |      100 | failed         | failed
+  51 | range, keys above every partition                    |      80 |              0 |            |        1 |        0 | failed         | failed
+  61 | batched, range                                       |       1 |              4 |       1.00 |       80 |       80 | passed         | passed
+  62 | batched, range, keys in two partitions               |       1 |              2 |       0.88 |        2 |        2 | passed         | passed
+  63 | batched, range, keys in one partition                |       1 |              1 |       3.47 |        7 |        8 | failed         | passed
+  64 | batched, list, 500 rows for each key                 |       1 |              4 |       1.00 |     4000 |     4000 | passed         | passed
+  65 | batched, hash on two columns                         |       1 |              4 |       1.00 |        8 |        2 | passed         | failed
+  66 | batched, hash, one column a constant                 |       1 |              4 |       1.00 |        4 |        2 | passed         | failed
+  67 | batched, range, a prefix operator on the inner table |       1 |              2 |       0.88 |        1 |        1 | passed         | passed
+(22 rows)
 
 drop schema ar cascade;
