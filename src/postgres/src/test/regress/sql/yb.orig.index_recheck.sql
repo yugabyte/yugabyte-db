@@ -424,6 +424,7 @@ SET yb_unsupported_index_cond_action = recheck;
 
 -- Test Inequality + non-equality SAOP
 :explain_analyze SELECT * FROM t_unsupported_cond WHERE g = 0 AND k >= 0 AND k > ANY ('{2,5}');
+:explain_analyze SELECT * FROM t_unsupported_cond WHERE g = 0 AND k <= 9 AND k < ANY ('{2,5}');
 :explain_analyze SELECT count(*) FROM t_unsupported_cond WHERE g = 0 AND k >= 0 AND k > ANY ('{2,5}');
 :explain_analyze /*+ IndexOnlyScan(t_unsupported_cond t_unsupported_cond_k_idx) */ SELECT k FROM t_unsupported_cond WHERE k >= 0 AND k > ANY ('{2,5}');
 SET yb_enable_bitmapscan = true;
@@ -441,6 +442,7 @@ RESET yb_enable_bitmapscan;
 
 SET yb_enable_advanced_index_cond_fold = off;
 :explain_analyze SELECT * FROM t_unsupported_cond WHERE g = 0 AND k >= 0 AND k > ANY ('{2,5}');
+:explain_analyze SELECT * FROM t_unsupported_cond WHERE g = 0 AND k <= 9 AND k < ANY ('{2,5}');
 RESET yb_enable_advanced_index_cond_fold;
 
 -- Test Inequality + non-equality SAOP in a subquery run for each outer row, with LOG messages shown

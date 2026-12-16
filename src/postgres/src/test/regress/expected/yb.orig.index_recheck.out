@@ -1640,6 +1640,17 @@ SET yb_unsupported_index_cond_action = recheck;
    Storage Table Rows Scanned: 10
 (6 rows)
 
+:explain_analyze SELECT * FROM t_unsupported_cond WHERE g = 0 AND k <= 9 AND k < ANY ('{2,5}');
+                                        QUERY PLAN                                         
+-------------------------------------------------------------------------------------------
+ Index Scan using t_unsupported_cond_pkey on t_unsupported_cond (actual rows=5.00 loops=1)
+   Index Cond: ((g = 0) AND (k <= 9) AND (k < ANY ('{2,5}'::integer[])))
+   Rows Removed by Index Recheck: 5
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 10
+(6 rows)
+
 :explain_analyze SELECT count(*) FROM t_unsupported_cond WHERE g = 0 AND k >= 0 AND k > ANY ('{2,5}');
                                            QUERY PLAN                                            
 -------------------------------------------------------------------------------------------------
@@ -1723,6 +1734,17 @@ SET yb_enable_advanced_index_cond_fold = off;
  Index Scan using t_unsupported_cond_pkey on t_unsupported_cond (actual rows=7.00 loops=1)
    Index Cond: ((g = 0) AND (k >= 0) AND (k > ANY ('{2,5}'::integer[])))
    Rows Removed by Index Recheck: 3
+   Storage Table Read Requests: 1
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 10
+(6 rows)
+
+:explain_analyze SELECT * FROM t_unsupported_cond WHERE g = 0 AND k <= 9 AND k < ANY ('{2,5}');
+                                        QUERY PLAN                                         
+-------------------------------------------------------------------------------------------
+ Index Scan using t_unsupported_cond_pkey on t_unsupported_cond (actual rows=5.00 loops=1)
+   Index Cond: ((g = 0) AND (k <= 9) AND (k < ANY ('{2,5}'::integer[])))
+   Rows Removed by Index Recheck: 5
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
    Storage Table Rows Scanned: 10

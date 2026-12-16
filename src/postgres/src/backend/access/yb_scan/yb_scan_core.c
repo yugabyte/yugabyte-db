@@ -3124,8 +3124,9 @@ ybBindSearchHashCodeScanKeys(YbOpaque ybScan, bool is_for_precheck)
  *
  * - Only the PG recheck evaluates an array condition.  A scan without a plan
  *   node has no PG recheck, so that scan gets the error under either setting.
- * - The recheck setting writes its LOG message at most once per statement, so
- *   that a scan that is rescanned many times does not fill the server log.
+ * - The recheck setting writes its LOG message at most once per statement in
+ *   each process, so that a scan that is rescanned many times does not fill
+ *   the server log.
  * - The error and the message wait for the bind at execution.  A precheck
  *   only asks whether a recheck is needed, and EXPLAIN without ANALYZE has to
  *   be able to show the plan.

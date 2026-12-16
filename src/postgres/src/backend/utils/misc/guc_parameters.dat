@@ -5711,7 +5711,7 @@
 
 { name => 'yb_unsupported_index_cond_action', type => 'enum', context => 'PGC_USERSET', group => 'ERROR_HANDLING_OPTIONS',
   short_desc => 'Sets what an index scan does with an index condition that it cannot bind.',
-  long_desc => 'The planner is expected to keep such a condition out of the index conditions, so one that reaches the scan is a bug. "error" fails the statement. "recheck" leaves the condition to the recheck and writes a message to the server log, at most once per statement. Only non-equality array conditions are covered.',
+  long_desc => 'The planner is expected to keep such a condition out of the index conditions, so one that reaches the scan is a bug. "error" fails the statement. "recheck" leaves the condition to the recheck and writes a message to the server log, at most once per statement in each process. Only non-equality array conditions are covered.',
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'yb_unsupported_index_cond_action',
   boot_val => 'YB_UNSUPPORTED_INDEX_COND_ERROR',
