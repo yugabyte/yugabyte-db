@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"gopkg.in/yaml.v3"
 
 	"github.com/yugabyte/yugabyte-db/managed/yba-mcp/internal/classes"
 	"github.com/yugabyte/yugabyte-db/managed/yba-mcp/internal/manifest"
@@ -64,6 +65,9 @@ func (s *Server) runWrite(ctx context.Context, req *mcp.CallToolRequest,
 	if err := checkSecretEndpoints(p.key, args); err != nil {
 		return errResult("%v. Nothing ran.", err), nil, nil
 	}
+	if err := checkTemplate(p.key, args); err != nil {
+		return errResult("%v. Nothing ran.", err), nil, nil
+	}
 	// The CLI returns at once; the model follows a task with yba_get_task.
 	args = append(args, "--wait=false")
 	noteArgs(ctx, args)
@@ -106,9 +110,13 @@ func (s *Server) runWrite(ctx context.Context, req *mcp.CallToolRequest,
 	case ans.Action != "accept":
 		return errResult("the user cancelled the confirmation. Nothing ran."), nil, nil
 	}
+	// The user saw the template path, not its content, so check the file again now.
+	if err := checkTemplate(p.key, args); err != nil {
+		return errResult("%v. Nothing ran.", err), nil, nil
+	}
 	// Before protocol 2026-07-28 the answer comes inside this call, so a client timeout can
 	// cancel ctx after the POST. The run keeps only the runner's own timeout.
-	out, _, errRes := s.execWarn(context.WithoutCancel(ctx), p.tg, args, true)
+	out, warn, errRes := s.execWarn(context.WithoutCancel(ctx), p.tg, args, true)
 	if errRes != nil {
 		return errRes, nil, nil
 	}
@@ -116,8 +124,66 @@ func (s *Server) runWrite(ctx context.Context, req *mcp.CallToolRequest,
 	if id := taskUUID(out); id != "" {
 		note = fmt.Sprintf("the write started as task %s; follow it with yba_get_task. ", id)
 	}
-	return textResult(false, shape.Fit(out, shape.Request{Note: note, Budget: s.budget})),
-		nil, nil
+	if warn != "" {
+		note += "the CLI warned: " + warn + " "
+	}
+	return textResult(false, fitWrite(out, note, s.budget)), nil, nil
+}
+
+// fitWrite fits the output of a write. A write takes no offset, output_id or fields, so an
+// output over the budget is cut as text, never paged or outlined with a "call again" note.
+func fitWrite(out, note string, budget int) string {
+	if len(out)+len(note) < budget-200 {
+		return shape.Fit(out, shape.Request{Note: note, Budget: budget})
+	}
+	return shape.Fit(out, shape.Request{Note: note + "the output is cut; check the result " +
+		"with a list or describe, and do not run the write again. ", Budget: budget,
+		Text: true})
+}
+
+// templateFileKeys are the keys of a universe create template that make the CLI read a local
+// file that the confirmation does not show.
+var templateFileKeys = []string{"kubernetes-universe-overrides-file-path",
+	"kubernetes-az-overrides-file-path"}
+
+// checkTemplate refuses a universe create whose --config-template names more local files.
+// The CLI reads them and sends their content to YBA, so they must be flags the user sees.
+func checkTemplate(key string, args []string) error {
+	if key != "universe create" {
+		return nil
+	}
+	path := ""
+	for _, a := range args {
+		if name, val, ok := flagArg(a); ok && name == "config-template" {
+			path = val
+		}
+	}
+	if path == "" {
+		return nil
+	}
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".yaml", ".yml", ".json":
+	default:
+		return fmt.Errorf("the config template must be a .yaml, .yml or .json file")
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("cannot read the config template: %v", err)
+	}
+	var top map[string]any
+	if err := yaml.Unmarshal(b, &top); err != nil {
+		return fmt.Errorf("cannot parse the config template: %v", err)
+	}
+	for k := range top {
+		for _, f := range templateFileKeys {
+			// Viper matches keys in any case.
+			if strings.EqualFold(k, f) {
+				return fmt.Errorf("the config template sets %s; pass it as the --%s flag, "+
+					"so the confirmation shows the file", k, f)
+			}
+		}
+	}
+	return nil
 }
 
 // canConfirm reports whether the client can show a form elicitation. A client that lists only

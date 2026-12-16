@@ -127,6 +127,13 @@ fail the call; the server prints it to stderr once.
   elicitation gets an error and nothing runs. The answer applies only to the exact command the
   user saw, once, for 10 minutes. The server adds `--wait=false`. A create that starts a task
   returns it for `yba_get_task`; storage-config and eit creates finish in the call.
+- For `universe create`, the server reads the `--config-template` file before it asks the user,
+  and again after the user accepts. It refuses a template that sets
+  `kubernetes-universe-overrides-file-path` or `kubernetes-az-overrides-file-path`: pass them as
+  flags, so the confirmation shows the files. The template must be a `.yaml`, `.yml` or `.json`
+  file.
+- The result of a write is never paged. Over `--max-result`, it is cut as text with a note not to
+  run the write again. A CLI warning on stderr comes in the note.
 - Where a write sends a secret as is to a host in a flag, the confirmation shows that host on
   its own line, for example `VAULT_TOKEN goes to --vault-address https://...`. This covers
   `--vault-address` of `ear` and `eit hashicorp-vault create`, and `--backup-location` of

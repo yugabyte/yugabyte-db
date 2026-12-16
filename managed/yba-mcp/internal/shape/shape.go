@@ -28,6 +28,9 @@ type Request struct {
 	// OutputID names the CLI output. A result that asks for another call on the same output
 	// (later pages, or an item over the budget) returns it, and the caller passes it back.
 	OutputID string
+	// Text cuts the output as plain text, also when it is JSON, for a caller that cannot
+	// page.
+	Text bool
 }
 
 // Page is the result for an array that did not fit, or for a request with an offset.
@@ -74,7 +77,7 @@ func FitPage(out string, req Request) (string, bool) {
 	var v any
 	dec := json.NewDecoder(strings.NewReader(out))
 	dec.UseNumber()
-	if err := dec.Decode(&v); err != nil || dec.More() {
+	if err := dec.Decode(&v); err != nil || dec.More() || req.Text {
 		if note := strings.TrimSpace(capNote(req.Note)); note != "" {
 			head := "[note: " + note + "]\n"
 			return head + cutText(out, req.Budget-len(head)), false
