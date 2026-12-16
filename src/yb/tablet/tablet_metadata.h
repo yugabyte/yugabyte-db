@@ -689,6 +689,10 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
 
   // Set / get the remote bootstrap / tablet data state.
   void set_tablet_data_state(TabletDataState state);
+
+  // Durably marks the tablet tombstoned without deleting anything, for a caller about to crash.
+  // Whoever next loads the tablet completes the job with DeleteTabletData.
+  Status MarkTombstoned(const OpId& last_logged_opid);
   TabletDataState tablet_data_state() const;
 
   void SetHidden(bool value);

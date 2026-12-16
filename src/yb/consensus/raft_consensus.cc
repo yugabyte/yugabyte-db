@@ -232,6 +232,13 @@ METRIC_DEFINE_gauge_int64(tablet, is_raft_leader,
                           "Keeps track whether tablet is raft leader"
                           "1 indicates that the tablet is raft leader");
 
+METRIC_DEFINE_gauge_int64(tablet, follower_needs_remote_bootstrap,
+                          "Follower cannot catch up by replication",
+                          yb::MetricUnit::kUnits,
+                          "1 when the leader has reported that the log entries this follower "
+                          "needs have been garbage collected, so it can only recover by remote "
+                          "bootstrap. 0 otherwise.");
+
 METRIC_DEFINE_event_stats(
   table, dns_resolve_latency_during_update_raft_config,
   "yb.consensus.RaftConsensus.UpdateRaftConfig DNS Resolve",
@@ -507,6 +514,9 @@ RaftConsensus::RaftConsensus(
           tablet_metric_entity->FindOrCreateMetric<AtomicMillisLag>(&METRIC_follower_lag_ms)),
       is_raft_leader_metric_(tablet_metric_entity->FindOrCreateMetric<AtomicGauge<int64_t>>(
           &METRIC_is_raft_leader, static_cast<int64_t>(0))),
+      follower_needs_remote_bootstrap_metric_(
+          tablet_metric_entity->FindOrCreateMetric<AtomicGauge<int64_t>>(
+              &METRIC_follower_needs_remote_bootstrap, static_cast<int64_t>(0))),
       parent_mem_tracker_(std::move(parent_mem_tracker)),
       table_type_(table_type),
       update_raft_config_dns_latency_(
@@ -1258,6 +1268,7 @@ Status RaftConsensus::BecomeLeaderUnlocked() {
   follower_last_update_time_ms_metric_->UpdateTimestampInMilliseconds(
       std::numeric_limits<int64_t>::max());
   is_raft_leader_metric_->set_value(1);
+  follower_needs_remote_bootstrap_metric_->set_value(0);
 
   // we don't care about this timestamp from leader because it doesn't accept Update requests.
   follower_last_update_received_time_ms_.store(0, std::memory_order_release);
@@ -2274,6 +2285,91 @@ Result<RaftConsensus::UpdateReplicaResult> RaftConsensus::UpdateReplica(
 
   RETURN_NOT_OK(CheckLeaderRequestUnlocked(request_ptr, response, &deduped_req));
 
+  // A request from a leader whose log no longer holds what this replica needs fails the log
+  // matching check (its preceding_id is the leader's last appended op), so the floor is recorded
+  // before the error return below. INVALID_TERM means the sender is not our leader and its floor
+  // means nothing to us.
+  if (request.has_log_floor_index() &&
+      (!response->status().has_error() ||
+       response->status().error().code() != ConsensusErrorPB::INVALID_TERM)) {
+    const auto last_received_index = state_->GetLastReceivedOpIdUnlocked().index;
+    const bool needs_remote_bootstrap = request.log_floor_index() > last_received_index + 1;
+    follower_needs_remote_bootstrap_metric_->set_value(needs_remote_bootstrap ? 1 : 0);
+    if (needs_remote_bootstrap) {
+      YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 60)
+          << "Leader " << request.caller_uuid().ToBuffer()
+          << " has garbage collected the log entries this "
+          << "replica needs: last received index " << last_received_index << ", leader log floor "
+          << request.log_floor_index() << ". This replica cannot catch up by replication and "
+          << "needs a remote bootstrap.";
+      // The callback may discard this replica's data, so only take the word of a voter in the
+      // config this replica has committed.
+      if (needs_remote_bootstrap_clbk_) {
+        const auto now = MonoTime::Now();
+        if (!first_needs_remote_bootstrap_time_) {
+          first_needs_remote_bootstrap_time_ = now;
+          first_needs_remote_bootstrap_floor_ = request.log_floor_index();
+          requests_since_needs_remote_bootstrap_ = 0;
+        }
+        ++requests_since_needs_remote_bootstrap_;
+
+        // What this replica knows about why it fell behind. Everything here is read under the
+        // lock already held.
+        const auto leader_committed = OpId::FromPB(request.committed_op_id());
+        const auto& committed = state_->GetCommittedOpIdUnlocked();
+        YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 60)
+            << "Lagging replica, distance: " << request.log_floor_index() - last_received_index - 1
+            << " entries are no longer in the leader's log, " << leader_committed.index -
+            committed.index << " entries behind the leader's commit. Leader: committed "
+            << leader_committed << ", request preceding op " << OpId::FromPB(request.preceding_id())
+            << ", log floor " << request.log_floor_index() << ". This replica: last received "
+            << state_->GetLastReceivedOpIdUnlocked() << ", committed " << committed;
+        YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 60)
+            << "Lagging replica, receive vs apply: last received "
+            << state_->GetLastReceivedOpIdUnlocked() << ", last received from current leader "
+            << state_->GetLastReceivedOpIdCurLeaderUnlocked() << ", committed " << committed
+            << ", last applied " << state_->GetLastAppliedOpIdUnlocked()
+            << ", last pending operation " << state_->GetLastPendingOperationOpIdUnlocked()
+            << ". Leader's request answered with: "
+            << (response->status().has_error() ? AsString(response->status().error())
+                                               : std::string("no error"));
+        YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 60)
+            << "Lagging replica, history: term " << state_->GetCurrentTermUnlocked()
+            << ", leader term " << request.caller_term() << ", believed leader "
+            << state_->GetLeaderUuidUnlocked() << ". Last append "
+            << (last_append_time_ ? Format("$0 ago", now - last_append_time_)
+                                  : std::string("never since this process started"))
+            << ". First found unable to catch up " << now - first_needs_remote_bootstrap_time_
+            << " ago at leader log floor " << first_needs_remote_bootstrap_floor_
+            << "; the floor has advanced by "
+            << request.log_floor_index() - first_needs_remote_bootstrap_floor_ << " and "
+            << requests_since_needs_remote_bootstrap_ << " requests have been refused since";
+
+        const auto& committed_config = state_->GetCommittedConfigUnlocked();
+        const RaftPeerPB* caller = nullptr;
+        for (const auto& peer : committed_config.peers()) {
+          if (request.caller_uuid() == Slice(peer.permanent_uuid())) {
+            caller = &peer;
+            break;
+          }
+        }
+        if (caller && caller->member_type() == PeerMemberType::VOTER) {
+          needs_remote_bootstrap_clbk_();
+        } else {
+          YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 60)
+              << "Not acting on the log floor from leader " << request.caller_uuid().ToBuffer()
+              << ": "
+              << (caller ? Format("it is a $0, not a VOTER,",
+                                  PeerMemberType_Name(caller->member_type()))
+                         : std::string("it is not"))
+              << " in this replica's committed config: " << committed_config.ShortDebugString();
+        }
+      }
+    } else {
+      first_needs_remote_bootstrap_time_ = MonoTime();
+    }
+  }
+
   if (response->status().has_error()) {
     LOG_WITH_PREFIX(INFO)
         << "Returning from UpdateConsensus because of error: " << AsString(response->status());
@@ -2324,6 +2420,9 @@ Result<RaftConsensus::UpdateReplicaResult> RaftConsensus::UpdateReplica(
   // 3 - Enqueue the writes.
   auto last_from_leader = EnqueueWritesUnlocked(
       deduped_req, WriteEmpty(prev_committed_op_id != deduped_req.committed_op_id));
+  if (!deduped_req.messages.empty()) {
+    last_append_time_ = MonoTime::Now();
+  }
 
   if (PREDICT_FALSE(!deduped_req.messages.empty() &&
                     FLAGS_TEST_delay_update_consensus_before_mark_committed_ms != 0 &&
@@ -2367,6 +2466,8 @@ Result<RaftConsensus::UpdateReplicaResult> RaftConsensus::UpdateReplica(
   }
   follower_last_update_time_ms_metric_->UpdateTimestampInMilliseconds(
       (update_time_ms > 0 ? update_time_ms : clock_->Now().GetPhysicalValueMicros() / 1000));
+  // The leader built this request from its log, so this replica can still be caught up.
+  follower_needs_remote_bootstrap_metric_->set_value(0);
   TRACE("UpdateReplica() finished");
   return result;
 }
