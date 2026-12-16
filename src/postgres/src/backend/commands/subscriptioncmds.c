@@ -1250,13 +1250,13 @@ AlterSubscription_refresh(Subscription *sub, bool copy_data,
 				 */
 				if (!rel)
 				{
-					rel = table_open(SubscriptionRelRelationId, AccessExclusiveLock);
-
 					/*
 					 * YB: workers on another node update pg_subscription_rel
 					 * with no catalog version bump, and their sinval stays
-					 * there, so this node's cached state can be stale.
+					 * there, so this node's cached state can be stale.  Flush
+					 * it once the lock is held.
 					 */
+					rel = table_open(SubscriptionRelRelationId, AccessExclusiveLock);
 					if (IsYugaByteEnabled())
 						CatalogCacheFlushCatalog(SubscriptionRelRelationId);
 				}

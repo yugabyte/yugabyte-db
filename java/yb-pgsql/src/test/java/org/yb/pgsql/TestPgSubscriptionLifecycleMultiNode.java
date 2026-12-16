@@ -707,11 +707,26 @@ public class TestPgSubscriptionLifecycleMultiNode
     restartWithPgConf("yb_enable_invalidation_messages=false");
     createSingleTableSubscription(false /* copyData */);
 
-    // Long enough for the launchers to start workers more than once
-    // (wal_retrieve_retry_interval is 5s).
-    Thread.sleep(2 * LOCK_LOSER_SETTLE_MS);
-    assertEquals("no worker may stream without invalidation messages",
-                 0, nodesStreamingForSubscription());
+    // Launchers keep starting workers (every wal_retrieve_retry_interval,
+    // 5s), each of which must exit at once.  A worker that runs shows the
+    // same pid in two samples; the layer's publisher sends no keepalives, so
+    // received_lsn cannot tell a running worker apart.
+    Thread.sleep(LOCK_LOSER_SETTLE_MS);
+    int[] first = new int[NUM_NODES];
+    for (int node = 0; node < NUM_NODES; node++) {
+      try (Connection conn = nodeConn(node, SUB_DB)) {
+        first[node] = applyWorkerPid(conn, SUB_NAME);
+      }
+    }
+    Thread.sleep(3000);
+    for (int node = 0; node < NUM_NODES; node++) {
+      try (Connection conn = nodeConn(node, SUB_DB)) {
+        int pid = applyWorkerPid(conn, SUB_NAME);
+        assertTrue("no apply worker may keep running without invalidation "
+                   + "messages; node " + node + " pid " + pid,
+                   pid == -1 || pid != first[node]);
+      }
+    }
     assertTrue(subscriptionEnabledOnNode(0));
   }
 
