@@ -12,6 +12,7 @@ menu:
       classes: separator
       hideLink: true
 weight: 670
+showRightNav: true
 type: indexpage
 ---
 
@@ -27,22 +28,33 @@ Use the Live Queries and Slow Queries dashboards to monitor and display current 
 
 Integrate with third-party tools such as Datadog, Dynatrace, OTLP-compatible backends, and Splunk to export database metrics and logs for analysis.
 
-## Advanced Observability
+## Performance Monitoring
 
-Unlock additional insights with the Advanced Observability (available in v2026.1.3.0 and later) add-on. Advanced Observability includes the following additional features:
+Turn on Performance Monitoring on a universe to collect PostgreSQL Statement Statistics (PGSS) and Active Session History (ASH) data in the background, stored locally on the YugabyteDB Anywhere host.
 
-- [Cluster Load](cluster-load/) - See whether a universe was overloaded, and why.
-- [Additional metrics](anywhere-metrics/#advanced-metrics) - Tablet and Master server metrics, filtered by outlier nodes, tables, and databases.
+Performance Monitoring enables the following features:
 
-Advanced Observability requires the [Perf Advisor collector](../troubleshoot/universe-issues/#perf-advisor-collector).
+| Mode | Feature | Description |
+| :--- | :--- | :--- |
+| Basic | [Perf&nbsp;Advisor Collector](../troubleshoot/universe-issues/#perf-advisor-collector) | Include performance metrics in support bundles for anomaly detection and cluster load analysis. |
+| | [Databases](databases/) | View databases and keyspaces, and their tables and tablets. |
+| Advanced Observability<sup>1</sup> | [Cluster Load](cluster-load/) | See whether a universe was overloaded, and why. |
+| | [Databases Advanced](databases/) | Find large or busy databases, tables, and tablets. View size, load, CPU, and top-query data. |
+| | [Advanced Metrics](anywhere-metrics/#advanced-metrics) | Tablet and Master server metrics, filtered by outlier nodes, tables, and databases. |
 
-To enable Advanced Observability for the universe:
+<sup>1</sup>Advanced Observability is a licensed feature. If you do not already have a license, contact {{% support-platform %}}.
 
-1. Open the universe and click **Actions > More > Enable Performance Monitoring**.
+To enable Performance Monitoring:
 
-1. Under **Collection mode**, choose **Advanced observability** and click **Apply Changes**.
+1. On the universe, click **Actions > More > Enable Performance Monitoring**.
+1. Under **Collection mode**, choose **Basic** or **Advanced observability**.
+1. Click **Apply Changes**.
 
-Advanced Observability is a licensed feature. To obtain a license, contact {{% support-platform %}}.
+If Performance Monitoring is already enabled in Basic mode, click **Actions > More > Enable Advanced Observability** to switch to Advanced.
+
+To disable Advanced Observability, click **Actions > More > Disable Advanced Observability**. Disabling Advanced Observability removes **Cluster Load** and **Advanced Metrics**. The **Databases** database, table, and tablet lists stay, without size, load, CPU, or top queries.
+
+To disable Performance Monitoring, click **Actions > More > Disable Performance Monitoring**.
 
 {{<index/block>}}
 

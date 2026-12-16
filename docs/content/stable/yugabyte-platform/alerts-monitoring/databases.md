@@ -16,22 +16,12 @@ Use **Databases** to see which YSQL database or YCQL keyspace is large or busy, 
 
 Select a row to go down a level, from a database to its tables and from a table to its tablets. Use the breadcrumb to go back. Expand a row to see the top queries that touched it.
 
-## Before you begin
+**Databases** is available on universes where [Performance Monitoring](../#performance-monitoring) is enabled. **Databases** displays the following, depending on how you configure Performance Monitoring:
 
-**Databases** is available on a universe where [Performance Monitoring](../../troubleshoot/universe-issues/#perf-advisor-collector) is enabled.
-
-Performance Monitoring has two collection modes:
-
-- **Basic** lists each database, table, and tablet: name, type, schema, partition, leader node, and follower nodes.
-- **Advanced observability** adds size, load, CPU, and the top queries for each row. It also adds [Cluster Load](../cluster-load/) and [Metrics](../anywhere-metrics/#advanced-metrics) on the **Performance** tab. Advanced Observability is a licensed feature. If you do not already have a license, contact {{% support-platform %}}.
-
-On the universe, click **Actions > More > Enable Performance Monitoring**. Under **Collection mode**, choose **Basic** or **Advanced observability**, and click **Apply Changes**.
-
-If Performance Monitoring is already enabled in Basic mode, click **Actions > More > Enable Advanced Observability** to switch to Advanced.
-
-To disable Advanced Observability, click **Actions > More > Disable Advanced Observability**. Disabling Advanced Observability removes **Cluster Load** and **Metrics**. The database, table, and tablet lists stay, without size, load, CPU, or top queries.
-
-To disable Performance Monitoring, click **Actions > More > Disable Performance Monitoring**.
+| Collection mode | What's shown |
+| :--- | :--- |
+| Basic | Lists each database, table, and tablet: name, type, schema, partition, leader node, and follower nodes. |
+| Advanced Observability | Adds size, load, CPU, and the top queries for each row. |
 
 ## Databases
 
@@ -49,11 +39,11 @@ Above the list, **Total Databases** (YSQL) or **Total Keyspaces** (YCQL) counts 
 
 | Column | Description |
 | :--- | :--- |
-| Database Name / Keyspace Name | Name of the database or keyspace. |
-| Size | Latest size on disk in the window (SST files and WAL), summed across nodes. Requires Advanced observability. |
-| # of Connections | Average active sessions in this database over the window, from [Active Session History](../../../launch-and-manage/monitor-and-alert/active-session-history-monitor/), across all wait events. Requires Advanced observability. |
-| Calls/Sec | Calls per second for all statements run in this database, over the window. Requires Advanced observability. |
-| CPU % | Share of the universe's vCPUs used by this database. This is the average number of CPU-active sessions in the database, divided by the total vCPUs across the universe's nodes. YSQL only. Requires Advanced observability. |
+| Database / Keyspace Name | Name of the database or keyspace. |
+| Size | Latest size on disk in the window (SST files and WAL), summed across nodes. Requires Advanced Observability. |
+| # of Connections | Average active sessions in this database over the window, from [Active Session History](../../../launch-and-manage/monitor-and-alert/active-session-history-monitor/), across all wait events. Requires Advanced Observability. |
+| Calls/Sec | Calls per second for all statements run in this database, over the window. Requires Advanced Observability. |
+| CPU % | Share of the universe's vCPUs used by this database. This is the average number of CPU-active sessions in the database, divided by the total vCPUs across the universe's nodes. YSQL only. Requires Advanced Observability. |
 
 YCQL keyspaces have no CPU share. CPU % comes from YSQL activity.
 
@@ -61,14 +51,14 @@ YCQL keyspaces have no CPU share. CPU % comes from YSQL activity.
 
 In the **Databases** list, select a database or keyspace row to list its relations.
 
-Above the list, **Total Relations** counts tables, indexes, and materialized views. With Advanced observability, **Total Size** is their size on disk.
+Above the list, **Total Relations** counts tables, indexes, and materialized views. With Advanced Observability, **Total Size** is their size on disk.
 
 | Column | Description |
 | :--- | :--- |
 | Name | Table, index, or materialized view name. A dropped relation's name is shown in gray; hover over the name to see that it was dropped. |
 | Type | **Table**, **Index**, or **Materialized View**. |
 | Schema | Schema name. YSQL only. |
-| Size | Size on disk. Requires Advanced observability. |
+| Size | Size on disk. Requires Advanced Observability. |
 
 For YSQL, select a relation's name to open its details: columns, indexes, or the materialized view definition. Selecting an index opens its table's details with that index expanded.
 
@@ -76,12 +66,12 @@ For YSQL, select a relation's name to open its details: columns, indexes, or the
 
 In the **Relations** list, select a table row to list its tablets.
 
-Above the list, **Total Tablets** counts the tablets. With Advanced observability, **Total Size** is their size on disk.
+Above the list, **Total Tablets** counts the tablets. With Advanced Observability, **Total Size** is their size on disk.
 
 | Column | Description |
 | :--- | :--- |
 | Tablet ID | Tablet ID. A tablet deleted during the window is marked. Hover over the marker to see when it was deleted. |
-| Size | Size on disk. Requires Advanced observability. |
+| Size | Size on disk. Requires Advanced Observability. |
 | Partition | Key range the tablet covers. |
 | Leader Node | Node hosting the tablet leader. |
 | Follower Nodes | Nodes hosting followers. Further nodes collapse into a **+N** tag. |
