@@ -620,6 +620,12 @@ static const struct config_enum_entry yb_qpm_plan_format_options[] =
 	{NULL, 0, false}
 };
 
+static const struct config_enum_entry yb_unsupported_index_cond_action_options[] = {
+	{"error", YB_UNSUPPORTED_INDEX_COND_ERROR, false},
+	{"recheck", YB_UNSUPPORTED_INDEX_COND_RECHECK, false},
+	{NULL, 0, false}
+};
+
 /*
  * Options for enum values stored in other modules
  */
