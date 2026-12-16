@@ -52,6 +52,7 @@ namespace tserver {
 
 #define PG_CLIENT_SESSION_METHODS \
     (AlterDatabase) \
+    (AlterPublicationAddTables) \
     (AlterTable) \
     (BackfillIndex) \
     (CreateDatabase) \
