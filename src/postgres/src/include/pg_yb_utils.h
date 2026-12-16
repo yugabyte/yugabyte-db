@@ -311,6 +311,12 @@ extern bool YbIsDatabaseColocated(Oid dbid, bool *legacy_colocated_database);
 extern bool YBRelHasOldRowTriggers(Relation rel, CmdType operation);
 
 /*
+ * As above, counting only the triggers that fire under the current
+ * session_replication_role.
+ */
+extern bool YbRelHasFiringOldRowTriggers(Relation rel, CmdType operation);
+
+/*
  * Check if a relation has secondary indices.
  */
 extern bool YBRelHasSecondaryIndices(Relation relation);

@@ -13,6 +13,8 @@
 package org.yb.pgsql;
 
 import static org.yb.AssertionWrappers.assertEquals;
+import static org.yb.AssertionWrappers.assertTrue;
+import java.sql.Connection;
 import java.sql.Statement;
 import java.util.Arrays;
 import java.util.List;
@@ -25,8 +27,8 @@ import org.yb.client.TestUtils;
 /**
  * Apply-path cases that turn on the shape of the target relation rather than on
  * the DML itself: that a conflicting INSERT is reported, the privilege needed
- * to look the row up at all, and the missing-row
- * report the rows-affected count serves.
+ * to look the row up at all, the missing-row report the rows-affected count
+ * serves, and which relations an UPDATE or DELETE must read the row of.
  *
  * Separate from TestPgSubscription because that class already runs close to the
  * per-class fork timeout.
@@ -174,35 +176,123 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
    * row when an UPDATE or a DELETE is applied, so both still take the
    * write-only path.  The predicate is asked per operation rather than "does
    * this relation have any trigger at all", and this is the case that
-   * distinguishes the two.
+   * distinguishes the two: the rows alone can't, so the primary key's scans
+   * must stay flat.
    */
   @Test
   public void testApplyOnTableWithInsertOnlyTrigger() throws Exception {
-    createReplicatedTable("t", stmt -> {
-      stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
-      stmt.execute("CREATE TABLE t_audit (id INT, val TEXT)");
+    for (Connection conn : new Connection[] {pubConn, subConn}) {
+      exec(conn, "CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
+      exec(conn, "CREATE TABLE t_audit (id INT, val TEXT)");
       // Schema-qualified: the apply worker runs with an empty search_path, so an
       // unqualified name in the trigger body would not resolve.
-      stmt.execute("CREATE FUNCTION t_audit_fn() RETURNS TRIGGER AS $$ "
-                   + "BEGIN INSERT INTO public.t_audit VALUES (NEW.id, NEW.val); "
-                   + "RETURN NEW; END; $$ LANGUAGE plpgsql");
-      stmt.execute("CREATE TRIGGER t_ins AFTER INSERT ON t "
-                   + "FOR EACH ROW EXECUTE FUNCTION t_audit_fn()");
+      exec(conn, "CREATE FUNCTION t_audit_fn() RETURNS TRIGGER AS $$ "
+                 + "BEGIN INSERT INTO public.t_audit VALUES (NEW.id, NEW.val); "
+                 + "RETURN NEW; END; $$ LANGUAGE plpgsql");
+      exec(conn, "CREATE TRIGGER t_ins AFTER INSERT ON t "
+                 + "FOR EACH ROW EXECUTE FUNCTION t_audit_fn()");
       // Replicated writes only fire triggers on a subscriber that enables them.
-      stmt.execute("ALTER TABLE t ENABLE ALWAYS TRIGGER t_ins");
-    });
+      exec(conn, "ALTER TABLE t ENABLE ALWAYS TRIGGER t_ins");
+      exec(conn, "ALTER TABLE t REPLICA IDENTITY DEFAULT");
+      createReadControl(conn);
+    }
+    createPubSub("t", READ_CONTROL);
+    keepSessionOffIndexes();
 
     execOnPublisher("INSERT INTO t VALUES (1, 'a'), (2, 'b')");
     waitForRows("SELECT id, val FROM t ORDER BY id",
                 Arrays.asList(row("1", "a"), row("2", "b")));
+    syncOnReadControl("before");
+    long scans = pkeyScans("t");
 
     execOnPublisher("UPDATE t SET val = 'a2' WHERE id = 1");
     execOnPublisher("DELETE FROM t WHERE id = 2");
+    syncOnReadControl("after");
     waitForRows("SELECT id, val FROM t ORDER BY id", Arrays.asList(row("1", "a2")));
 
+    assertEquals("an UPDATE and a DELETE on a table with only an INSERT trigger "
+                 + "must not read the row", scans, pkeyScans("t"));
     // The INSERT trigger fired for the two inserts, and for nothing else.
     assertEquals(Arrays.asList(row("1", "a"), row("2", "b")),
                  fetchRows(subConn, "SELECT id, val FROM t_audit ORDER BY id"));
+  }
+
+  /**
+   * An apply worker runs as session_replication_role = replica, where only
+   * ENABLE REPLICA and ENABLE ALWAYS triggers fire.  A foreign key's triggers
+   * and a default-enabled trigger never fire there, so they need no old row:
+   * an UPDATE or a DELETE on either side of a foreign key, or on a table with
+   * an ordinary trigger, still writes without reading.
+   */
+  @Test
+  public void testNonFiringTriggersKeepWriteOnlyPath() throws Exception {
+    for (Connection conn : new Connection[] {pubConn, subConn}) {
+      exec(conn, "CREATE TABLE p (id INT PRIMARY KEY)");
+      exec(conn, "CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p (id), "
+                 + "val TEXT)");
+      exec(conn, "CREATE TABLE g (id INT PRIMARY KEY, val TEXT)");
+      exec(conn, "CREATE FUNCTION g_noop() RETURNS TRIGGER AS $$ "
+                 + "BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql");
+      exec(conn, "CREATE TRIGGER g_upd AFTER UPDATE OR DELETE ON g "
+                 + "FOR EACH ROW EXECUTE FUNCTION g_noop()");
+      for (String t : new String[] {"p", "c", "g"}) {
+        exec(conn, "ALTER TABLE " + t + " REPLICA IDENTITY DEFAULT");
+      }
+      createReadControl(conn);
+    }
+    createPubSub("p", "c", "g", READ_CONTROL);
+    keepSessionOffIndexes();
+
+    execOnPublisher("INSERT INTO p VALUES (1), (2)");
+    execOnPublisher("INSERT INTO c VALUES (1, 1, 'a')");
+    execOnPublisher("INSERT INTO g VALUES (1, 'a'), (2, 'b')");
+    syncOnReadControl("before");
+    waitForRowCount("g", 2);
+    long[] scans = {pkeyScans("p"), pkeyScans("c"), pkeyScans("g")};
+
+    execOnPublisher("UPDATE c SET val = 'b' WHERE id = 1");
+    execOnPublisher("UPDATE g SET val = 'c' WHERE id = 1");
+    execOnPublisher("DELETE FROM g WHERE id = 2");
+    execOnPublisher("DELETE FROM c WHERE id = 1");
+    execOnPublisher("DELETE FROM p WHERE id = 2");
+    syncOnReadControl("after");
+    waitForRows("SELECT id, val FROM g", Arrays.asList(row("1", "c")));
+    waitForRowCount("c", 0);
+    waitForRowCount("p", 1);
+
+    String[] tables = {"p", "c", "g"};
+    for (int i = 0; i < tables.length; i++) {
+      assertEquals("an UPDATE or DELETE on " + tables[i] + ", whose triggers do not "
+                   + "fire in an apply worker, must not read the row",
+                   scans[i], pkeyScans(tables[i]));
+    }
+  }
+
+  /**
+   * A DELETE evaluates neither CHECK constraints nor stored generated columns,
+   * so a CHECK constraint must not make it read the row.
+   */
+  @Test
+  public void testDeleteOnCheckedTableDoesNotRead() throws Exception {
+    for (Connection conn : new Connection[] {pubConn, subConn}) {
+      exec(conn, "CREATE TABLE k (id INT PRIMARY KEY, val INT CHECK (val > 0))");
+      exec(conn, "ALTER TABLE k REPLICA IDENTITY DEFAULT");
+      createReadControl(conn);
+    }
+    createPubSub("k", READ_CONTROL);
+    keepSessionOffIndexes();
+
+    execOnPublisher("INSERT INTO k VALUES (1, 1), (2, 2)");
+    syncOnReadControl("before");
+    waitForRowCount("k", 2);
+    long scans = pkeyScans("k");
+
+    execOnPublisher("DELETE FROM k WHERE id = 1");
+    syncOnReadControl("after");
+    waitForRows("SELECT id, val FROM k", Arrays.asList(row("2", "2")));
+
+    assertEquals("a DELETE on a table with a CHECK constraint must not read the row",
+                 scans, pkeyScans("k"));
   }
 
   /**
@@ -252,6 +342,60 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
     execOnPublisher("INSERT INTO t VALUES (2, 'b')");
     waitForRowCount("t", 2);
     waitForOriginProgressAbove(first);
+  }
+
+  /**
+   * A table whose replicated UPDATE always reads its row: its ENABLE ALWAYS
+   * AFTER UPDATE trigger needs the old row.  The tables these tests count reads
+   * on use REPLICA IDENTITY DEFAULT, so a read is a lookup through the primary
+   * key, which idx_scan of the key counts.
+   */
+  private static final String READ_CONTROL = "read_ctl";
+
+  private static void createReadControl(Connection conn) throws Exception {
+    exec(conn, "CREATE TABLE " + READ_CONTROL + " (id INT PRIMARY KEY, val TEXT)");
+    exec(conn, "CREATE FUNCTION read_ctl_noop() RETURNS TRIGGER AS $$ "
+               + "BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql");
+    exec(conn, "CREATE TRIGGER read_ctl_upd AFTER UPDATE ON " + READ_CONTROL
+               + " FOR EACH ROW EXECUTE FUNCTION read_ctl_noop()");
+    exec(conn, "ALTER TABLE " + READ_CONTROL + " ENABLE ALWAYS TRIGGER read_ctl_upd");
+    exec(conn, "ALTER TABLE " + READ_CONTROL + " REPLICA IDENTITY DEFAULT");
+  }
+
+  /** Keeps this session's own reads off the indexes, so only the worker counts. */
+  private void keepSessionOffIndexes() throws Exception {
+    exec(subConn, "SET enable_indexscan = off");
+    exec(subConn, "SET enable_indexonlyscan = off");
+    exec(subConn, "SET enable_bitmapscan = off");
+  }
+
+  /** Lookups of table's rows through its primary key on the subscriber. */
+  private long pkeyScans(String table) throws Exception {
+    return Long.parseLong(scalar(subConn, "SELECT idx_scan FROM pg_stat_user_indexes "
+                                          + "WHERE indexrelname = '" + table + "_pkey'"));
+  }
+
+  /**
+   * Replicates an UPDATE of the read control and waits for its primary key
+   * lookup to be counted.  The worker flushes all its stats together, so the
+   * counts of every change replicated before it are final then.  It also checks
+   * that idx_scan counts the worker's primary key lookups at all.
+   */
+  private void syncOnReadControl(String when) throws Exception {
+    if ("0".equals(scalar(subConn, "SELECT count(*) FROM " + READ_CONTROL))) {
+      execOnPublisher("INSERT INTO " + READ_CONTROL + " VALUES (1, 'x')");
+      waitForRowCount(READ_CONTROL, 1);
+    }
+    long before = pkeyScans(READ_CONTROL);
+    execOnPublisher("UPDATE " + READ_CONTROL + " SET val = '" + when + "' WHERE id = 1");
+    long deadline = System.currentTimeMillis() + 30000;
+    long after = before;
+    while (after <= before && System.currentTimeMillis() < deadline) {
+      Thread.sleep(POLL_INTERVAL_MS);
+      after = pkeyScans(READ_CONTROL);
+    }
+    assertTrue("the read control's UPDATE (" + when + ") must be looked up through "
+               + READ_CONTROL + "_pkey: idx_scan stayed at " + before, after > before);
   }
 
   /** Waits until the subscription's origin reports a remote_lsn above lsn. */
