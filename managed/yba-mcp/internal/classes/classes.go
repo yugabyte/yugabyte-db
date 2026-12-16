@@ -180,14 +180,17 @@ var SecretFlags = map[string]string{
 	"client-secret":     "set YBA_MCP_AZURE_CLIENT_SECRET" + inEnvBlock,
 	"sas-token":         "set YBA_MCP_AZURE_STORAGE_SAS_TOKEN" + inEnvBlock,
 	"token":             "set YBA_MCP_VAULT_TOKEN" + inEnvBlock,
-	"secret-id": "Vault AppRole is not supported; set YBA_MCP_VAULT_TOKEN" + inEnvBlock +
-		", and do not pass --role-id",
-	"password":                  "no reference is supported for this command",
-	"refresh-token":             "no reference is supported for this command",
+	"secret-id": "set YBA_MCP_VAULT_TOKEN" + inEnvBlock +
+		", and do not pass --role-id (Vault AppRole is not supported)",
+	"password":                  NoReference,
+	"refresh-token":             NoReference,
 	"ssh-keypair-file-contents": "pass the key file with --ssh-keypair-file-path",
 	"ysql-password":             "put ysql-password in a YAML or JSON file" + inTemplate,
 	"ycql-password":             "put ycql-password in a YAML or JSON file" + inTemplate,
 }
+
+// NoReference is the hint of a secret flag that has no environment variable or file to use.
+const NoReference = "no reference is supported for this command"
 
 const (
 	inEnvBlock = " in the env block of the client config"
