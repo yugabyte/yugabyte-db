@@ -1749,6 +1749,8 @@ YbExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo, EState *estate,
 													 slot, updatedCols);
 		else
 		{
+			/* Only a key change: a row written unread has no secondary index. */
+			Assert(pk_changed);
 			YbReplDeleteIndexTuples(resultRelInfo, oldYbctid, searchslot,
 									estate);
 			recheckIndexes = ExecInsertIndexTuples(resultRelInfo, estate,

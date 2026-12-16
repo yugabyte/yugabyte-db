@@ -296,6 +296,39 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
   }
 
   /**
+   * Row triggers on DELETE and AFTER UPDATE get the stored row as OLD, not the
+   * publisher's.  The subscriber's val differs from the publisher's on purpose,
+   * and DEFAULT identity keeps the lookup on the key alone.
+   */
+  @Test
+  public void testDeleteAndUpdateTriggersSeeStoredOldRow() throws Exception {
+    for (Connection conn : new Connection[] {pubConn, subConn}) {
+      exec(conn, "CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
+      exec(conn, "ALTER TABLE t REPLICA IDENTITY DEFAULT");
+    }
+    createPubSub("t");
+    execOnPublisher("INSERT INTO t VALUES (1, 'pub1'), (2, 'pub2')");
+    waitForRowCount("t", 2);
+
+    exec(subConn, "UPDATE t SET val = 'sub' || id");
+    exec(subConn, "CREATE TABLE t_audit (op TEXT, old_val TEXT, new_val TEXT)");
+    exec(subConn, "CREATE FUNCTION t_audit_fn() RETURNS TRIGGER AS $$ BEGIN "
+                  + "IF TG_OP = 'DELETE' THEN "
+                  + "INSERT INTO public.t_audit VALUES ('D', OLD.val, NULL); "
+                  + "ELSE INSERT INTO public.t_audit VALUES ('U', OLD.val, NEW.val); "
+                  + "END IF; RETURN NULL; END; $$ LANGUAGE plpgsql");
+    exec(subConn, "CREATE TRIGGER t_aud AFTER UPDATE OR DELETE ON t "
+                  + "FOR EACH ROW EXECUTE FUNCTION t_audit_fn()");
+    exec(subConn, "ALTER TABLE t ENABLE ALWAYS TRIGGER t_aud");
+
+    execOnPublisher("UPDATE t SET val = 'new1' WHERE id = 1");
+    execOnPublisher("DELETE FROM t WHERE id = 2");
+    waitForRowCount("t_audit", 2);
+    assertEquals(Arrays.asList(row("D", "sub2", null), row("U", "sub1", "new1")),
+                 fetchRows(subConn, "SELECT op, old_val, new_val FROM t_audit ORDER BY op"));
+  }
+
+  /**
    * As testUpdateOfMissingRowIsReported, for DELETE: the write-only delete
    * learns that the row was absent from its rows-affected count.
    */
