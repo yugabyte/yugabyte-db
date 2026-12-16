@@ -14087,7 +14087,7 @@ Status CatalogManager::GetCurrentConfig(consensus::ConsensusStatePB* cpb) const 
 Result<int64_t> CatalogManager::GetCommittedConfigIndex() const {
   auto tablet_peer = sys_catalog_->tablet_peer();
   SCHECK(tablet_peer, IllegalState, "Node $0 peer not initialized.", master_->fs_manager()->uuid());
-  return VERIFY_RESULT(tablet_peer->GetRaftConsensus())->GetCommittedConfigIndex();
+  return VERIFY_RESULT(tablet_peer->GetRaftConsensus())->GetCachedCommittedConfigOpIndex();
 }
 
 Status CatalogManager::DumpState(std::ostream* out, bool on_disk_dump) const {

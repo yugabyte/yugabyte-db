@@ -194,9 +194,8 @@ class ReplicaState {
   // committed_op_index of the cached committed config. Thread safe and lock free.
   int64_t GetCachedCommittedConfigOpIndex() const;
 
-  // Lock-free reads of this peer's role with the current term, and of the committed config index.
+  // Lock-free read of this peer's role with the current term.
   std::pair<PeerRole, int64_t> GetRoleAndTerm() const;
-  int64_t GetCommittedConfigIndex() const;
 
   // Returns the currently active Raft role.
   PeerRole GetActiveRoleUnlocked() const;

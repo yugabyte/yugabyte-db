@@ -279,32 +279,32 @@ TEST_F(ConsensusMetadataTest, CommittedConfigIndex) {
   {
     std::unique_ptr<ConsensusMetadata> cmeta = ASSERT_RESULT(ConsensusMetadata::Create(
         &fs_manager_, kTabletId, fs_manager_.uuid(), config_, kInitialTerm));
-    ASSERT_EQ(kInvalidOpIdIndex, cmeta->committed_config_index());
+    ASSERT_EQ(kInvalidOpIdIndex, cmeta->GetCachedCommittedConfigOpIndex());
 
     RaftConfigPB config = config_;
     config.set_committed_op_index(7);
     cmeta->set_committed_config(config);
-    ASSERT_EQ(7, cmeta->committed_config_index());
+    ASSERT_EQ(7, cmeta->GetCachedCommittedConfigOpIndex());
 
     // A pending config is not committed.
     cmeta->set_pending_config(config_, OpId(kInitialTerm, 8));
-    ASSERT_EQ(7, cmeta->committed_config_index());
+    ASSERT_EQ(7, cmeta->GetCachedCommittedConfigOpIndex());
     cmeta->clear_pending_config();
-    ASSERT_EQ(7, cmeta->committed_config_index());
+    ASSERT_EQ(7, cmeta->GetCachedCommittedConfigOpIndex());
 
     ConsensusStatePB cstate;
     cstate.set_current_term(kInitialTerm);
     *cstate.mutable_config() = config_;
     cstate.mutable_config()->set_committed_op_index(9);
     cmeta->MergeCommittedConsensusStatePB(cstate);
-    ASSERT_EQ(9, cmeta->committed_config_index());
+    ASSERT_EQ(9, cmeta->GetCachedCommittedConfigOpIndex());
 
     ASSERT_OK(cmeta->Flush());
   }
 
   std::unique_ptr<ConsensusMetadata> cmeta;
   ASSERT_OK(ConsensusMetadata::Load(&fs_manager_, kTabletId, fs_manager_.uuid(), &cmeta));
-  ASSERT_EQ(9, cmeta->committed_config_index());
+  ASSERT_EQ(9, cmeta->GetCachedCommittedConfigOpIndex());
 }
 
 // Ensure that invocations of ToConsensusStatePB() return the expected state
