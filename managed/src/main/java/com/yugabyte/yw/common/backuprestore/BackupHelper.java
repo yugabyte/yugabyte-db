@@ -11,7 +11,6 @@ import static play.mvc.Http.Status.PRECONDITION_FAILED;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.google.auth.oauth2.GoogleCredentials;
 import com.google.common.collect.Lists;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.inject.Inject;
@@ -145,6 +144,7 @@ public class BackupHelper {
   private NodeUniverseManager nodeUniverseManager;
   private NodeCloudDetector nodeCloudDetector;
   private YbcBackupUtil ybcBackupUtil;
+  private GCPUtil gcpUtil;
   private SoftwareUpgradeHelper softwareUpgradeHelper;
   // The cloud YBA runs on: YBA needs no federation to reach a bucket there.
   private final HostCloudDetector hostCloudDetector;
@@ -163,6 +163,7 @@ public class BackupHelper {
       ValidateReplicationInfo validateReplicationInfo,
       NodeUniverseManager nodeUniverseManager,
       YbcBackupUtil ybcBackupUtil,
+      GCPUtil gcpUtil,
       SoftwareUpgradeHelper softwareUpgradeHelper,
       HostCloudDetector hostCloudDetector,
       NodeCloudDetector nodeCloudDetector,
@@ -177,6 +178,7 @@ public class BackupHelper {
     this.nodeUniverseManager = nodeUniverseManager;
     this.nodeCloudDetector = nodeCloudDetector;
     this.ybcBackupUtil = ybcBackupUtil;
+    this.gcpUtil = gcpUtil;
     this.softwareUpgradeHelper = softwareUpgradeHelper;
     this.commissioner = commissioner;
     this.hostCloudDetector = hostCloudDetector;
@@ -854,7 +856,9 @@ public class BackupHelper {
       return StringUtils.isNotBlank(s3.awsAccessKeyId);
     }
     CustomerConfigStorageGCSData gcs = (CustomerConfigStorageGCSData) configData;
-    return gcs.useGcpIam ? hostHasGcpCredentials() : StringUtils.isNotBlank(gcs.gcsCredentialsJson);
+    return gcs.useGcpIam
+        ? gcpUtil.hostHasGcpCredentials()
+        : StringUtils.isNotBlank(gcs.gcsCredentialsJson);
   }
 
   /**
@@ -925,22 +929,6 @@ public class BackupHelper {
     }
     return new IAMTemporaryCredentialsProvider(confGetter)
         .hasCredentialsOffAws(s3, iamCredentialsCheckExecutor);
-  }
-
-  /**
-   * Whether Google's application default credentials, which {@link GCPUtil#getStorageService} uses
-   * for a GCP IAM config, resolve on this host; GCP EAR resolves the host's credentials the same
-   * way. Package-private so tests do not depend on the machine they run on.
-   */
-  boolean hostHasGcpCredentials() {
-    try {
-      GoogleCredentials.getApplicationDefault();
-      return true;
-    } catch (Exception e) {
-      log.info(
-          "Google application default credentials do not resolve on this host: {}", e.getMessage());
-      return false;
-    }
   }
 
   /** Puts a provider's federation entry on the in-memory config; no-op when there is none. */
