@@ -344,6 +344,12 @@ func TestSecretFlagsRejected(t *testing.T) {
 	if s := flagSummary(c); !strings.Contains(s, "--ysql-password (put ysql-password in") {
 		t.Errorf("summary: %q", s)
 	}
+	// A secret with no reference reads as a sentence, not "Ask the user to no reference".
+	_, err = BuildArgs(c, map[string]any{"name": "u1", "password": "pw-SECRET-123"}, "cfg")
+	if err == nil || strings.Contains(err.Error(), "Ask the user to") ||
+		!strings.Contains(err.Error(), "run it in a terminal") {
+		t.Errorf("no-reference secret: %v", err)
+	}
 }
 
 func TestAuthHintOnlyForAuthErrors(t *testing.T) {
