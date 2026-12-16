@@ -36,6 +36,7 @@ $node_publisher->safe_psql('postgres',
 
 $node_publisher->wait_for_catchup('mysub');
 
+# YB: no heap order to fall back on, so order explicitly.
 is( $node_subscriber->safe_psql('postgres', q{SELECT a, b FROM test1 ORDER BY a}),
 	qq(1|one
 2|two),
@@ -53,6 +54,7 @@ $node_publisher->safe_psql('postgres',
 
 $node_publisher->wait_for_catchup('mysub');
 
+# YB: no heap order to fall back on, so order explicitly.
 is( $node_subscriber->safe_psql('postgres', q{SELECT a, b, c FROM test1 ORDER BY a}),
 	qq(1|one|0
 2|two|0
