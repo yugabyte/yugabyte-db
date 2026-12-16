@@ -622,12 +622,12 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
 
   const consensus::RaftPeerPB local_peer_pb_;
 
-  // The atomics state_, error_ and has_consensus_ maintain information about the tablet peer.
+  // The atomics state_, error_ and consensus_obj_state_ maintain information about the tablet peer.
   // While modifying the other fields in tablet peer, state_ is modified last.
   // error_ is set before state_ is set to an error state.
   std::atomic<enum RaftGroupStatePB> state_;
   AtomicUniquePtr<Status> error_;
-  std::atomic<bool> has_consensus_ = {false};
+  std::atomic<TabletObjectState> consensus_obj_state_{TabletObjectState::kUninitialized};
 
   OperationTracker operation_tracker_;
 
@@ -639,6 +639,9 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
   std::atomic<TabletObjectState> tablet_obj_state_{TabletObjectState::kUninitialized};
 
   std::shared_ptr<consensus::RaftConsensus> consensus_ GUARDED_BY(lock_);
+  // Written at most once, before consensus_obj_state_ becomes kAvailable, so a reader that sees a
+  // state other than kUninitialized reads it without lock_.
+  std::weak_ptr<consensus::RaftConsensus> consensus_weak_;
   std::unique_ptr<TabletStatusListener> status_listener_;
   simple_spinlock prepare_replicate_lock_;
 

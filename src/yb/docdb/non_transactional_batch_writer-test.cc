@@ -29,6 +29,7 @@
 #include "yb/util/fast_varint.h"
 
 #include "yb/vector_index/vector_index_fwd.h"
+#include "yb/vector_index/vector_lsm_deletions.h"
 
 namespace yb::docdb {
 
@@ -41,6 +42,15 @@ static const char* kTxnId = "0000000000000001";
 // else is unreachable on this path and fatal if called.
 class CountingVectorIndex : public DocVectorIndex {
  public:
+  struct CountingBatch : public DocVectorIndexInsertBatch {
+    Status Add(Slice value, Slice ybctid, DocHybridTime write_time) override {
+      ++num_entries;
+      return Status::OK();
+    }
+
+    size_t num_entries = 0;
+  };
+
   CountingVectorIndex(Slice table_key_prefix, ColumnId column_id, HybridTime hybrid_time)
       : table_key_prefix_(table_key_prefix.ToBuffer()), column_id_(column_id),
         hybrid_time_(hybrid_time) {}
@@ -49,14 +59,23 @@ class CountingVectorIndex : public DocVectorIndex {
   ColumnId column_id() const override { return column_id_; }
   HybridTime hybrid_time() const override { return hybrid_time_; }
   uint64_t split_generation() const override { return 0; }
+  DocVectorIndexInsertBatchPtr CreateInsertBatch() const override {
+    return std::make_unique<CountingBatch>();
+  }
   Result<size_t> Insert(
-      const DocVectorIndexInsertEntries& entries, const InsertOptions& options) override {
-    inserted_entries_ += entries.size();
+      DocVectorIndexInsertBatch&& batch, const InsertOptions& options) override {
+    auto num_entries = down_cast<CountingBatch&>(batch).num_entries;
+    inserted_entries_ += num_entries;
     ++insert_calls_;
-    return entries.size();
+    deletions_.insert(deletions_.end(), options.deletions.begin(), options.deletions.end());
+    return num_entries;
   }
   size_t inserted_entries() const { return inserted_entries_; }
   size_t insert_calls() const { return insert_calls_; }
+  const vector_index::VectorLSMDeletionList& deletions() const { return deletions_; }
+
+  // An index without the reverse mapping, so the apply also adds the deletions to it.
+  bool HasReverseMapping() const override { return false; }
 
   // Unused on the external-apply vector-feed path, which decides the reverse mapping writes by
   // the table.
@@ -68,7 +87,6 @@ class CountingVectorIndex : public DocVectorIndex {
   const std::string& path() const override { LOG(FATAL) << "Unexpected call"; }
   const DocVectorIndexContext& context() const override { LOG(FATAL) << "Unexpected call"; }
   const DocVectorIndexMetrics& metrics() const override { LOG(FATAL) << "Unexpected call"; }
-  bool HasReverseMapping() const override { LOG(FATAL) << "Unexpected call"; }
   Result<bool> IsEligibleVector(Slice) const override { LOG(FATAL) << "Unexpected call"; }
   Result<DocVectorIndexViewPtr> CreateImmutableView() override {
     LOG(FATAL) << "Unexpected call";
@@ -118,6 +136,7 @@ class CountingVectorIndex : public DocVectorIndex {
   const HybridTime hybrid_time_;
   size_t inserted_entries_ = 0;
   size_t insert_calls_ = 0;
+  vector_index::VectorLSMDeletionList deletions_;
 };
 
 class NonTransactionalBatchWriterTest : public DocDBTestBase {
@@ -637,6 +656,56 @@ SubDocKey(DocKey([], ["r8"]), [HT{ physical: 6000 w: 2 }]) -> "value16"
 SubDocKey(DocKey([], ["r9"]), [HT{ physical: 6000 w: 5 }]) -> "value19"
 SubDocKey(DocKey([], ["r9"]), [HT{ physical: 6000 w: 4 }]) -> "value18"
     )#");
+}
+
+// GH#40625: the deletions of an xCluster target are stored at the local batch hybrid time, both for
+// a plain write and for the external intents of a transaction, while their rows keep the source
+// hybrid time. A source time could be below the deletions cutoff of a past compaction.
+TEST_F(NonTransactionalBatchWriterTest, VectorDeletionsAtBatchHybridTime) {
+  const Uuid involved_tablet = ASSERT_RESULT(Uuid::FromString(kTabletUUID));
+  const auto txn = ASSERT_RESULT(FullyDecodeTransactionId(kTxnId));
+  const auto kSourceHT = 6000_usec_ht;
+  const auto kBatchHT = 9000_usec_ht;
+  const auto vector_id1 = ASSERT_RESULT(vector_index::VectorIdFromString(
+      "10000000-2000-3000-4000-000000000001"));
+  const auto vector_id2 = ASSERT_RESULT(vector_index::VectorIdFromString(
+      "10000000-2000-3000-4000-000000000002"));
+
+  auto index = MakeCountingIndex();
+  auto indexes = std::make_shared<DocVectorIndexes>();
+  indexes->push_back(index);
+  auto send = [&](const docdb::LWKeyValueWriteBatchPB& put_batch) {
+    return SendWriteBatch(
+        put_batch, kSourceHT, kBatchHT, indexes, VectorIndexOnlyStorages(),
+        TableType::PGSQL_TABLE_TYPE, /* can_advance_intents_flush_op_id= */ nullptr,
+        XClusterTargetApplied::kTrue);
+  };
+
+  docdb::LWKeyValueWriteBatchPB put_batch(&arena_);
+  put_batch.dup_delete_vector_ids(vector_id1.AsSlice());
+  ASSERT_OK(send(put_batch));
+
+  // The consumer appends the deleted vector ids of the external intents after their key-value
+  // pairs.
+  put_batch.Clear();
+  auto [key, value] = ProcessExternalIntents(
+      txn, kMinSubTransactionId,
+      {{VectorColumnPath(0), EncodeValue(QLValue::Primitive("vec"))}}, involved_tablet);
+  value.Append(vector_id2.AsSlice());
+  auto* write_pair = put_batch.add_write_pairs();
+  write_pair->dup_key(key.AsSlice());
+  write_pair->dup_value(value.AsSlice());
+  ASSERT_OK(SendWriteBatch(put_batch, kSourceHT, kBatchHT));
+  put_batch.Clear();
+  AddApplyExternalTxn(&put_batch, txn, kSourceHT);
+  ASSERT_OK(send(put_batch));
+
+  const auto& deletions = index->deletions();
+  ASSERT_EQ(deletions.size(), 2) << AsString(deletions);
+  ASSERT_EQ(deletions[0].vector_id, vector_id1);
+  ASSERT_EQ(deletions[0].hybrid_time, kBatchHT);
+  ASSERT_EQ(deletions[1].vector_id, vector_id2);
+  ASSERT_EQ(deletions[1].hybrid_time, kBatchHT);
 }
 
 // GH#31899: the fused external apply honors the vector-index bit of apply_to_storages.

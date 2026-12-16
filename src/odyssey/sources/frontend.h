@@ -7,8 +7,6 @@
  * Scalable PostgreSQL connection pooler.
  */
 
-#define MAX_STARTUP_ATTEMPTS 7
-
 extern int yb_max_query_size;
 extern int yb_wait_timeout;
 
