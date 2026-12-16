@@ -267,12 +267,10 @@ public class TestPgStatActivity extends BaseYsqlConnMgr {
             expected, new InetSocketAddress(serverAddr, serverPort));
     }
 
-    /*
-     * Verifies that inet_server_addr() and inet_server_port() return the
-     * Ysql Conn Mgr address the logical client connected to, not the address
-     * of the socket between Ysql Conn Mgr and the backend, including after
-     * the backend is reused by another logical client.
-     */
+    // Verifies that inet_server_addr() and inet_server_port() return the
+    // Ysql Conn Mgr address the logical client connected to, not the address
+    // of the socket between Ysql Conn Mgr and the backend, including after
+    // the backend is reused by another logical client.
     @Test
     public void testInetServerAddrPort() throws Exception {
         final int tserverIndex = 0;
