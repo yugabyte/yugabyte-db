@@ -556,9 +556,6 @@ static inline od_frontend_status_t od_relay_step(od_relay_t *relay)
 			    yb_machine_tls_read_pending(relay->src->io))
 				machine_cond_signal(relay->src->on_read);
 		}
-
-		if (yb_od_relay_stop_read_if_stuck(relay) == -1)
-			return relay->error_read;
 	}
 
 	if (relay->dst == NULL)
@@ -595,6 +592,10 @@ static inline od_frontend_status_t od_relay_step(od_relay_t *relay)
 				return relay->error_write;
 		}
 	}
+
+	/* After the write attempt, so a relay that just drained is not stopped. */
+	if (yb_od_relay_stop_read_if_stuck(relay) == -1)
+		return relay->error_read;
 
 	return OD_OK;
 }
