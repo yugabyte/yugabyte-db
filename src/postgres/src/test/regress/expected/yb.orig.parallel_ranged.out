@@ -260,13 +260,15 @@ SELECT * FROM pctest1 WHERE k > 950;
 /*+ Parallel(pctest1 2 hard) */
 EXPLAIN (costs off)
 SELECT * FROM pctest1 WHERE d LIKE 'Value_9' ORDER BY k;
-                       QUERY PLAN                        
----------------------------------------------------------
- Gather Merge
-   Workers Planned: 2
-   ->  Parallel Index Scan using pctest1_pkey on pctest1
-         Storage Filter: (d ~~ 'Value_9'::text)
-(4 rows)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Sort
+   Sort Key: k
+   ->  Gather
+         Workers Planned: 2
+         ->  Parallel Index Scan using pctest1_pkey on pctest1
+               Storage Filter: (d ~~ 'Value_9'::text)
+(6 rows)
 
 /*+ Parallel(pctest1 2 hard) */
 SELECT * FROM pctest1 WHERE d LIKE 'Value_9' ORDER BY k;
@@ -286,13 +288,15 @@ SELECT * FROM pctest1 WHERE d LIKE 'Value_9' ORDER BY k;
 /*+ Parallel(pctest1 2 hard) */
 EXPLAIN (costs off)
 SELECT * FROM pctest1 WHERE d LIKE 'Value_9' ORDER BY k DESC;
-                            QUERY PLAN                            
-------------------------------------------------------------------
- Gather Merge
-   Workers Planned: 2
-   ->  Parallel Index Scan Backward using pctest1_pkey on pctest1
-         Storage Filter: (d ~~ 'Value_9'::text)
-(4 rows)
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Sort
+   Sort Key: k DESC
+   ->  Gather
+         Workers Planned: 2
+         ->  Parallel Index Scan Backward using pctest1_pkey on pctest1
+               Storage Filter: (d ~~ 'Value_9'::text)
+(6 rows)
 
 /*+ Parallel(pctest1 2 hard) */
 SELECT * FROM pctest1 WHERE d LIKE 'Value_9' ORDER BY k DESC;
@@ -987,13 +991,15 @@ SELECT * FROM pctest1 WHERE k < 10;
 /*+ Parallel(pctest1 2 hard) */
 EXPLAIN (costs off)
 SELECT * FROM pctest1 WHERE d LIKE 'Value_9' ORDER BY k;
-                       QUERY PLAN                        
----------------------------------------------------------
- Gather Merge
-   Workers Planned: 2
-   ->  Parallel Index Scan using pctest1_pkey on pctest1
-         Storage Filter: (d ~~ 'Value_9'::text)
-(4 rows)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Sort
+   Sort Key: k
+   ->  Gather
+         Workers Planned: 2
+         ->  Parallel Index Scan using pctest1_pkey on pctest1
+               Storage Filter: (d ~~ 'Value_9'::text)
+(6 rows)
 
 /*+ Parallel(pctest1 2 hard) */
 SELECT * FROM pctest1 WHERE d LIKE 'Value_9' ORDER BY k;

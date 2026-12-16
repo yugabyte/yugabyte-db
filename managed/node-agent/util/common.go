@@ -349,6 +349,14 @@ func PexEnvDir() string {
 	return MustGetHomeDirectory() + pexEnvDir
 }
 
+const nodeAgentBinary = "/pkg/bin/node-agent"
+
+// NodeAgentBinaryPath returns the node-agent binary through the pkg symlink, which survives
+// upgrades, unlike os.Executable's versioned path. Use it in systemd units.
+func NodeAgentBinaryPath() string {
+	return MustGetHomeDirectory() + nodeAgentBinary
+}
+
 // ReleaseDir returns the release dir path.
 func ReleaseDir() string {
 	return MustGetHomeDirectory() + releaseDir

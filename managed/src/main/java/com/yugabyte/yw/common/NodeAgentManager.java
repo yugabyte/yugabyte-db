@@ -413,8 +413,7 @@ public class NodeAgentManager {
     // An example from build job is node_agent-2.15.3.0-b1372-darwin-amd64.tar.gz.
     // But software version can also be like 2.17.1.0-PRE_RELEASE instead of the
     // actual build number.
-    Pattern versionPattern = Pattern.compile(Util.YBA_VERSION_REGEX);
-    Matcher matcher = versionPattern.matcher(softwareVersion);
+    Matcher matcher = Util.YBA_VERSION_PATTERN.matcher(softwareVersion);
     if (matcher.find()) {
       String pkgFileFilter =
           String.format(

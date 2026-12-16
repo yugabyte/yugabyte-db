@@ -363,5 +363,10 @@ extern List *yb_batched_clauses(PlannerInfo *root, RelOptInfo *rel,
 								List *clauses, Relids batchedrelids,
 								List *groups);
 extern PGDLLIMPORT double yb_parallel_setup_cost_per_relation;
+extern Cardinality yb_path_startup_rows(Path *path);
+extern Cost yb_path_even_run_cost(Path *path);
+extern Cost yb_run_cost_for_rows(Cost run_cost, Cost even_run_cost,
+								 double path_rows, double startup_rows,
+								 double rows);
 
 #endif							/* COST_H */

@@ -100,10 +100,18 @@ TAG_FLAG(raft_heartbeat_interval_ms, advanced);
 
 DEFINE_UNKNOWN_double(leader_failure_max_missed_heartbeat_periods, 6.0,
               "Maximum heartbeat periods that the leader can fail to heartbeat in before we "
-              "consider the leader to be failed. The total failure timeout in milliseconds is "
-              "raft_heartbeat_interval_ms times leader_failure_max_missed_heartbeat_periods. "
-              "The value passed to this flag may be fractional.");
+              "consider the leader to be failed. The minimum failure timeout in milliseconds is "
+              "raft_heartbeat_interval_ms times leader_failure_max_missed_heartbeat_periods; each "
+              "follower adds a random delay of up to leader_failure_detection_max_jitter_fraction "
+              "times raft_heartbeat_interval_ms. The value passed to this flag may be fractional.");
 TAG_FLAG(leader_failure_max_missed_heartbeat_periods, advanced);
+
+DEFINE_RUNTIME_double(leader_failure_detection_max_jitter_fraction, 0.25,
+    "Maximum random delay a follower adds to the leader failure timeout, as a fraction of "
+    "raft_heartbeat_interval_ms. Spreads out the followers' elections after the leader fails, so "
+    "that their votes don't split. 0 disables the jitter.");
+TAG_FLAG(leader_failure_detection_max_jitter_fraction, advanced);
+DEFINE_validator(leader_failure_detection_max_jitter_fraction, FLAG_GE_VALUE_VALIDATOR(0.0));
 
 DEFINE_UNKNOWN_int32(leader_failure_exp_backoff_max_delta_ms, 20 * 1000,
              "Maximum time to sleep in between leader election retries, in addition to the "
@@ -187,6 +195,7 @@ DEFINE_UNKNOWN_int32(after_stepdown_delay_election_multiplier, 5,
 TAG_FLAG(after_stepdown_delay_election_multiplier, advanced);
 TAG_FLAG(after_stepdown_delay_election_multiplier, hidden);
 
+DECLARE_bool(enable_quiescent_tablets);
 DECLARE_int32(memory_limit_warn_threshold_percentage);
 
 DEFINE_test_flag(int32, inject_delay_leader_change_role_append_secs, 0,
@@ -305,17 +314,14 @@ DEFINE_test_flag(bool, pause_replica_start_before_triggering_pending_operations,
                  "Whether to pause before triggering pending operations in RaftConsensus::Start");
 
 DEFINE_RUNTIME_bool(enable_wal_sync_on_consensus_update, true,
-    "Whether every UpdateConsensus RPC a replica receives, including a heartbeat carrying no "
-    "operations, re-checks this tablet's WAL against --interval_durable_wal_write_ms and starts "
-    "a background fsync if the oldest unsynced entry is older than that. Without it the interval "
-    "is only ever evaluated when the next append arrives, so a tablet that takes one write and "
-    "then goes quiet can leave that write in the page cache indefinitely. The fsync always runs "
-    "in the background, never on the RPC thread. Scope: UpdateConsensus is received by "
-    "followers, not sent by the leader, so this bounds follower WALs only, and it stops firing "
-    "exactly when heartbeats stop arriving. It does not by itself make an acknowledged write "
-    "majority-durable: at RF=3 a commit needs 2 of 3 acks and the leader is normally one of "
-    "them, so a committed entry can have exactly one bounded copy while the leader's stays "
-    "unsynced. The leader's own WAL, RF=1, and a partitioned node get no bound from this flag.");
+    "Whether every UpdateConsensus RPC a follower receives, and every request a leader prepares "
+    "for a peer, including heartbeats carrying no operations, re-checks this tablet's WAL "
+    "against --interval_durable_wal_write_ms and starts a background fsync if the oldest "
+    "unsynced entry is older than that. Without it the interval is only ever evaluated when the "
+    "next append arrives, so a tablet that takes one write and then goes quiet can leave that "
+    "write in the page cache indefinitely. The fsync always runs in the background, never on the "
+    "RPC thread. It stops firing when heartbeats stop, so RF=1 and a partitioned node get no "
+    "bound from this flag.");
 
 namespace yb::consensus {
 
@@ -2327,9 +2333,8 @@ Result<RaftConsensus::UpdateReplicaResult> RaftConsensus::UpdateReplica(
   // 4 - Mark operations as committed
   RETURN_NOT_OK(MarkOperationsAsCommittedUnlocked(request, deduped_req, last_from_leader));
 
-  if (request.has_all_replicated_op_id()) {
-    all_replicated_index_from_leader_.store(
-        request.all_replicated_op_id().index(), std::memory_order_release);
+  if (request.has_all_durable_op_id()) {
+    queue_->SetAllDurableOpIdFromLeader(OpId::FromPB(request.all_durable_op_id()));
   }
 
   // Fill the response with the current state. We will not mutate anymore state until
@@ -2600,6 +2605,9 @@ void RaftConsensus::FillConsensusResponseOKUnlocked(LWConsensusResponsePB* respo
       response->mutable_status()->mutable_last_received_current_leader());
   response->mutable_status()->set_last_committed_idx(state_->GetCommittedOpIdUnlocked().index);
   state_->GetLastAppliedOpIdUnlocked().ToPB(response->mutable_status()->mutable_last_applied());
+  if (FLAGS_enable_quiescent_tablets) {
+    log_->GetLatestDurableOpId().ToPB(response->mutable_status()->mutable_last_durable());
+  }
 }
 
 void RaftConsensus::FillConsensusResponseError(LWConsensusResponsePB* response,
@@ -3679,6 +3687,10 @@ ConsensusStatePB RaftConsensus::GetConsensusStateFromCache() const {
   return state_->GetConsensusStateFromCache();
 }
 
+int64_t RaftConsensus::GetCachedCommittedConfigOpIndex() const {
+  return state_->GetCachedCommittedConfigOpIndex();
+}
+
 RaftConfigPB RaftConsensus::CommittedConfig() const {
   auto lock = state_->LockForRead();
   return state_->GetCommittedConfigUnlocked();
@@ -3934,10 +3946,8 @@ OpId RaftConsensus::GetAllAppliedOpId() {
   return queue_->GetAllAppliedOpId();
 }
 
-int64_t RaftConsensus::GetAllReplicatedIndex() const {
-  return std::max(
-      queue_->GetAllReplicatedOpId().index,
-      all_replicated_index_from_leader_.load(std::memory_order_acquire));
+OpId RaftConsensus::GetAllDurableOpId() const {
+  return queue_->GetAllDurableOpId();
 }
 
 Status RaftConsensus::CheckReadyAsRbsSource() {
@@ -4023,7 +4033,7 @@ void RaftConsensus::SnoozeFailureDetector(AllowLogging allow_logging, MonoDelta 
     }
 
     if (!delta.Initialized()) {
-      delta = MinimumElectionTimeout();
+      delta = RandomizedElectionTimeout();
     }
     failure_detector_->Snooze(delta);
   }
@@ -4034,6 +4044,17 @@ MonoDelta RaftConsensus::MinimumElectionTimeout() const {
       FLAGS_raft_heartbeat_interval_ms;
 
   return MonoDelta::FromMilliseconds(failure_timeout);
+}
+
+MonoDelta RaftConsensus::RandomizedElectionTimeout() const {
+  // Never below MinimumElectionTimeout(): voters withhold their votes for that long after the
+  // last leader message (withhold_votes_until_). The jitter scales with the heartbeat interval
+  // rather than the timeout so that a large leader_failure_max_missed_heartbeat_periods does not
+  // stretch failover further.
+  const auto max_jitter_ms =
+      FLAGS_leader_failure_detection_max_jitter_fraction * FLAGS_raft_heartbeat_interval_ms;
+  const auto jitter_ms = RandomUniformReal(0.0, max_jitter_ms);
+  return MinimumElectionTimeout() + MonoDelta::FromMilliseconds(jitter_ms);
 }
 
 MonoDelta RaftConsensus::LeaderElectionExpBackoffDeltaUnlocked() {
