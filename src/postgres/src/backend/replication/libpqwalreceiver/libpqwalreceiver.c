@@ -999,7 +999,14 @@ libpqrcv_create_slot(WalReceiverConn *conn, const char *slotname,
 
 	if (conn->logical)
 	{
-		appendStringInfoString(&cmd, " LOGICAL pgoutput ");
+		/*
+		 * YB: yboutput is pgoutput that also streams REPLICA IDENTITY CHANGE,
+		 * a YugabyteDB table's default, which pgoutput refuses.
+		 */
+		if (conn->yb_publisher_is_yb)
+			appendStringInfoString(&cmd, " LOGICAL yboutput ");
+		else
+			appendStringInfoString(&cmd, " LOGICAL pgoutput ");
 		if (use_new_options_syntax)
 			appendStringInfoChar(&cmd, '(');
 		if (two_phase)
@@ -1061,9 +1068,10 @@ libpqrcv_create_slot(WalReceiverConn *conn, const char *slotname,
 		 * TODO: the YB walsender creates SEQUENCE slots unless LSN_TYPE says
 		 * otherwise.  Once HYBRID_TIME is its default, and the two other
 		 * TODOs that depend on the publisher type (the snapshot position
-		 * below, send_feedback) are done, publisher detection can go.  Check
-		 * first the other clients that create slots without naming an LSN
-		 * type, such as the YB Debezium connector.
+		 * below, send_feedback) are done, only the output plugin depends on
+		 * publisher detection.  Check first the other clients that create
+		 * slots without naming an LSN type, such as the YB Debezium
+		 * connector.
 		 */
 		if (conn->yb_publisher_is_yb)
 			appendStringInfoString(&cmd, use_new_options_syntax ?

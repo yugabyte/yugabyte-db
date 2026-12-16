@@ -151,7 +151,7 @@ public class TestPgSubscriptionLifecycleMultiNode
     if (pubConn != null && !pubConn.isClosed()) {
       try (Statement stmt = pubConn.createStatement()) {
         stmt.execute("SELECT pg_drop_replication_slot(slot_name) "
-                     + "FROM pg_replication_slots WHERE plugin = 'pgoutput'");
+                     + "FROM pg_replication_slots WHERE plugin IN ('pgoutput', 'yboutput')");
       } catch (Exception e) {
         LOG.warn("slot cleanup failed", e);
       }
@@ -298,9 +298,7 @@ public class TestPgSubscriptionLifecycleMultiNode
     try (Statement pub = pubConn.createStatement();
          Statement sub = subConn.createStatement()) {
       pub.execute("CREATE TABLE " + table + " (id INT PRIMARY KEY, val TEXT)");
-      pub.execute("ALTER TABLE " + table + " REPLICA IDENTITY FULL");
       sub.execute("CREATE TABLE " + table + " (id INT PRIMARY KEY, val TEXT)");
-      sub.execute("ALTER TABLE " + table + " REPLICA IDENTITY FULL");
     }
   }
 
