@@ -262,6 +262,7 @@ DECLARE_uint64(cdc_intent_retention_ms);
 DECLARE_bool(ysql_yb_enable_replication_commands);
 DECLARE_bool(enable_xcluster_auto_flag_validation);
 DECLARE_bool(ysql_yb_enable_replication_slot_consumption);
+DECLARE_bool(ysql_yb_enable_replication_slot_exclusive_lock);
 
 DECLARE_bool(ysql_yb_enable_replica_identity);
 
@@ -5563,8 +5564,10 @@ Status SlotLockLostStatus(uint64_t session_id) {
 }  // namespace
 
 void CDCServiceImpl::SessionTxnLost(uint64_t session_id) {
-  // Same gate as DestroyVirtualWALBatchForCDC, which removes the entry.
-  if (!FLAGS_ysql_yb_enable_replication_slot_consumption) {
+  // DestroyVirtualWALBatchForCDC removes the entry under the same consumption gate. Without the
+  // exclusive-lock flag, the session txn holds no slot lock.
+  if (!FLAGS_ysql_yb_enable_replication_slot_consumption ||
+      !FLAGS_ysql_yb_enable_replication_slot_exclusive_lock) {
     return;
   }
 
