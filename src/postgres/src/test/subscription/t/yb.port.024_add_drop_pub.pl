@@ -96,58 +96,58 @@ SKIP:
 	skip 'a YugabyteDB publisher reads publications only at walsender start', 1
 	  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
 
-	# Ensure that setting a missing publication to the subscription does not
-	# disrupt existing logical replication. Instead, it should log a warning
-	# while allowing replication to continue. Additionally, verify that replication
-	# resumes after the missing publication is created for the publication table.
+# Ensure that setting a missing publication to the subscription does not
+# disrupt existing logical replication. Instead, it should log a warning
+# while allowing replication to continue. Additionally, verify that replication
+# resumes after the missing publication is created for the publication table.
 
-	# Create table on publisher and subscriber
-	$node_publisher->safe_psql('postgres', "CREATE TABLE tab_3 (a int)");
-	$node_subscriber->safe_psql('postgres', "CREATE TABLE tab_3 (a int)");
+# Create table on publisher and subscriber
+$node_publisher->safe_psql('postgres', "CREATE TABLE tab_3 (a int)");
+$node_subscriber->safe_psql('postgres', "CREATE TABLE tab_3 (a int)");
 
-	my $oldpid = $node_publisher->safe_psql('postgres',
-		"SELECT pid FROM pg_stat_replication WHERE application_name = 'tap_sub' AND state = 'streaming';"
-	);
+my $oldpid = $node_publisher->safe_psql('postgres',
+	"SELECT pid FROM pg_stat_replication WHERE application_name = 'tap_sub' AND state = 'streaming';"
+);
 
-	# Set the subscription with a missing publication
-	$node_subscriber->safe_psql('postgres',
-		"ALTER SUBSCRIPTION tap_sub SET PUBLICATION tap_pub_3");
+# Set the subscription with a missing publication
+$node_subscriber->safe_psql('postgres',
+	"ALTER SUBSCRIPTION tap_sub SET PUBLICATION tap_pub_3");
 
-	# Wait for the walsender to restart after altering the subscription
-	$node_publisher->poll_query_until('postgres',
-		"SELECT pid != $oldpid FROM pg_stat_replication WHERE application_name = 'tap_sub' AND state = 'streaming';"
-	  )
-	  or die
-	  "Timed out while waiting for apply worker to restart after altering the subscription";
+# Wait for the walsender to restart after altering the subscription
+$node_publisher->poll_query_until('postgres',
+	"SELECT pid != $oldpid FROM pg_stat_replication WHERE application_name = 'tap_sub' AND state = 'streaming';"
+  )
+  or die
+  "Timed out while waiting for apply worker to restart after altering the subscription";
 
-	my $offset = -s $node_publisher->logfile;
+my $offset = -s $node_publisher->logfile;
 
-	$node_publisher->safe_psql('postgres', "INSERT INTO tab_3 values(1)");
+$node_publisher->safe_psql('postgres', "INSERT INTO tab_3 values(1)");
 
-	# Verify that a warning is logged.
-	$node_publisher->wait_for_log(
-		qr/WARNING: ( [A-Z0-9]+:)? skipped loading publication "tap_pub_3"/,
-		$offset);
+# Verify that a warning is logged.
+$node_publisher->wait_for_log(
+	qr/WARNING: ( [A-Z0-9]+:)? skipped loading publication "tap_pub_3"/,
+	$offset);
 
-	$node_publisher->safe_psql('postgres',
-		"CREATE PUBLICATION tap_pub_3 FOR TABLE tab_3");
+$node_publisher->safe_psql('postgres',
+	"CREATE PUBLICATION tap_pub_3 FOR TABLE tab_3");
 
-	$node_subscriber->safe_psql('postgres',
-		"ALTER SUBSCRIPTION tap_sub REFRESH  PUBLICATION");
+$node_subscriber->safe_psql('postgres',
+	"ALTER SUBSCRIPTION tap_sub REFRESH  PUBLICATION");
 
-	$node_subscriber->wait_for_subscription_sync($node_publisher, 'tap_sub');
+$node_subscriber->wait_for_subscription_sync($node_publisher, 'tap_sub');
 
-	$node_publisher->safe_psql('postgres', "INSERT INTO tab_3 values(2)");
+$node_publisher->safe_psql('postgres', "INSERT INTO tab_3 values(2)");
 
-	$node_publisher->wait_for_catchup('tap_sub');
+$node_publisher->wait_for_catchup('tap_sub');
 
-	# Verify that the insert operation gets replicated to subscriber after
-	# publication is created.
-	$result = $node_subscriber->safe_psql('postgres', "SELECT * FROM tab_3");
-	is( $result, qq(1
-	2),
-		'check that the incremental data is replicated after the publication is created'
-	);
+# Verify that the insert operation gets replicated to subscriber after
+# publication is created.
+$result = $node_subscriber->safe_psql('postgres', "SELECT * FROM tab_3");
+is( $result, qq(1
+2),
+	'check that the incremental data is replicated after the publication is created'
+);
 }
 
 # shutdown

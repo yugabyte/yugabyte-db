@@ -382,33 +382,33 @@ like(
 	'update target row is missing in tab1_2_2');
 TODO:
 {
-	local $TODO = 'YB: a write-only DELETE does not report delete_missing at LOG (restack tracker TODO)'
+	local $TODO = 'YB: a DELETE is applied write-only, without reading the row, so a missing row raises no delete_missing (issue to file)'
 	  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
 
-	like(
-		$logfile,
-		qr/conflict detected on relation "public.tab1_1": conflict=delete_missing.*\n.*DETAIL:.* Could not find the row to be deleted: replica identity \(a\)=\(1\)/,
-		'delete target row is missing in tab1_1');
+like(
+	$logfile,
+	qr/conflict detected on relation "public.tab1_1": conflict=delete_missing.*\n.*DETAIL:.* Could not find the row to be deleted: replica identity \(a\)=\(1\)/,
+	'delete target row is missing in tab1_1');
 }
 TODO:
 {
-	local $TODO = 'YB: a write-only DELETE does not report delete_missing at LOG (restack tracker TODO)'
+	local $TODO = 'YB: a DELETE is applied write-only, without reading the row, so a missing row raises no delete_missing (issue to file)'
 	  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
 
-	like(
-		$logfile,
-		qr/conflict detected on relation "public.tab1_2_2": conflict=delete_missing.*\n.*DETAIL:.* Could not find the row to be deleted: replica identity \(a\)=\(4\)/,
-		'delete target row is missing in tab1_2_2');
+like(
+	$logfile,
+	qr/conflict detected on relation "public.tab1_2_2": conflict=delete_missing.*\n.*DETAIL:.* Could not find the row to be deleted: replica identity \(a\)=\(4\)/,
+	'delete target row is missing in tab1_2_2');
 }
 TODO:
 {
-	local $TODO = 'YB: a write-only DELETE does not report delete_missing at LOG (restack tracker TODO)'
+	local $TODO = 'YB: a DELETE is applied write-only, without reading the row, so a missing row raises no delete_missing (issue to file)'
 	  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
 
-	like(
-		$logfile,
-		qr/conflict detected on relation "public.tab1_def": conflict=delete_missing.*\n.*DETAIL:.* Could not find the row to be deleted: replica identity \(a\)=\(10\)/,
-		'delete target row is missing in tab1_def');
+like(
+	$logfile,
+	qr/conflict detected on relation "public.tab1_def": conflict=delete_missing.*\n.*DETAIL:.* Could not find the row to be deleted: replica identity \(a\)=\(10\)/,
+	'delete target row is missing in tab1_def');
 }
 
 # Tests for replication using root table identity and schema
@@ -541,15 +541,15 @@ $node_publisher->wait_for_catchup('sub2');
 
 TODO:
 {
-	local $TODO = 'YB publisher: rows through a via-root publication of tab2 (see the restack tracker)'
+	local $TODO = 'YB: a YugabyteDB publisher sends no rows through a via-root publication of tab2 (issue to file)'
 	  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
 
-	$result = $node_subscriber1->safe_psql('postgres',
-		"SELECT c, a FROM tab2 ORDER BY 1, 2");
-	is( $result, qq(sub1_tab2|0
-	sub1_tab2|1
-	sub1_tab2|3
-	sub1_tab2|5), 'inserts into tab2 replicated');
+$result = $node_subscriber1->safe_psql('postgres',
+	"SELECT c, a FROM tab2 ORDER BY 1, 2");
+is( $result, qq(sub1_tab2|0
+sub1_tab2|1
+sub1_tab2|3
+sub1_tab2|5), 'inserts into tab2 replicated');
 }
 
 $result = $node_subscriber1->safe_psql('postgres',
@@ -630,15 +630,15 @@ $node_publisher->wait_for_catchup('sub2');
 
 TODO:
 {
-	local $TODO = 'YB publisher: rows through a via-root publication of tab2 (see the restack tracker)'
+	local $TODO = 'YB: a YugabyteDB publisher sends no rows through a via-root publication of tab2 (issue to file)'
 	  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
 
-	$result = $node_subscriber1->safe_psql('postgres',
-		"SELECT c, a FROM tab2 ORDER BY 1, 2");
-	is( $result, qq(sub1_tab2|0
-	sub1_tab2|1
-	sub1_tab2|3
-	sub1_tab2|6), 'update of tab2 replicated');
+$result = $node_subscriber1->safe_psql('postgres',
+	"SELECT c, a FROM tab2 ORDER BY 1, 2");
+is( $result, qq(sub1_tab2|0
+sub1_tab2|1
+sub1_tab2|3
+sub1_tab2|6), 'update of tab2 replicated');
 }
 
 $result = $node_subscriber1->safe_psql('postgres',
@@ -738,54 +738,54 @@ SKIP:
 	skip 'a YugabyteDB publisher does not replicate TRUNCATE (#29674)', 8
 	  if $node_publisher->can('is_yb') && $node_publisher->is_yb;
 
-	# truncate
-	$node_publisher->safe_psql('postgres',
-		"INSERT INTO tab1 VALUES (1), (2), (5)");
-	$node_publisher->safe_psql('postgres',
-		"INSERT INTO tab2 VALUES (1), (2), (5)");
-	# these will NOT be replicated
-	$node_publisher->safe_psql('postgres', "TRUNCATE tab1_2, tab2_1, tab3_1");
+# truncate
+$node_publisher->safe_psql('postgres',
+	"INSERT INTO tab1 VALUES (1), (2), (5)");
+$node_publisher->safe_psql('postgres',
+	"INSERT INTO tab2 VALUES (1), (2), (5)");
+# these will NOT be replicated
+$node_publisher->safe_psql('postgres', "TRUNCATE tab1_2, tab2_1, tab3_1");
 
-	$node_publisher->wait_for_catchup('sub_viaroot');
-	$node_publisher->wait_for_catchup('sub2');
+$node_publisher->wait_for_catchup('sub_viaroot');
+$node_publisher->wait_for_catchup('sub2');
 
-	$result =
-	  $node_subscriber1->safe_psql('postgres', "SELECT a FROM tab2 ORDER BY 1");
-	is( $result, qq(1
-	2
-	5), 'truncate of tab2_1 NOT replicated');
+$result =
+  $node_subscriber1->safe_psql('postgres', "SELECT a FROM tab2 ORDER BY 1");
+is( $result, qq(1
+2
+5), 'truncate of tab2_1 NOT replicated');
 
-	$result =
-	  $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab1 ORDER BY 1");
-	is( $result, qq(1
-	2
-	5), 'truncate of tab1_2 NOT replicated');
+$result =
+  $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab1 ORDER BY 1");
+is( $result, qq(1
+2
+5), 'truncate of tab1_2 NOT replicated');
 
-	$result =
-	  $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab2 ORDER BY 1");
-	is( $result, qq(1
-	2
-	5), 'truncate of tab2_1 NOT replicated');
+$result =
+  $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab2 ORDER BY 1");
+is( $result, qq(1
+2
+5), 'truncate of tab2_1 NOT replicated');
 
-	$node_publisher->safe_psql('postgres', "TRUNCATE tab1, tab2, tab3");
+$node_publisher->safe_psql('postgres', "TRUNCATE tab1, tab2, tab3");
 
-	$node_publisher->wait_for_catchup('sub_viaroot');
-	$node_publisher->wait_for_catchup('sub2');
+$node_publisher->wait_for_catchup('sub_viaroot');
+$node_publisher->wait_for_catchup('sub2');
 
-	$result = $node_subscriber1->safe_psql('postgres', "SELECT a FROM tab2");
-	is($result, qq(), 'truncate of tab2 replicated');
+$result = $node_subscriber1->safe_psql('postgres', "SELECT a FROM tab2");
+is($result, qq(), 'truncate of tab2 replicated');
 
-	$result = $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab1");
-	is($result, qq(), 'truncate of tab1 replicated');
+$result = $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab1");
+is($result, qq(), 'truncate of tab1 replicated');
 
-	$result = $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab2");
-	is($result, qq(), 'truncate of tab2 replicated');
+$result = $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab2");
+is($result, qq(), 'truncate of tab2 replicated');
 
-	$result = $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab3");
-	is($result, qq(), 'truncate of tab3 replicated');
+$result = $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab3");
+is($result, qq(), 'truncate of tab3 replicated');
 
-	$result = $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab3_1");
-	is($result, qq(), 'truncate of tab3_1 replicated');
+$result = $node_subscriber2->safe_psql('postgres', "SELECT a FROM tab3_1");
+is($result, qq(), 'truncate of tab3_1 replicated');
 }
 
 # check that the map to convert tuples from leaf partition to the root
@@ -879,6 +879,7 @@ $node_subscriber2->safe_psql(
 	-- unique index, at both the partitioned table and the partition.
 	CREATE TABLE tab5 (a int NOT NULL, b int, c int, PRIMARY KEY (a)) PARTITION BY LIST (a);
 	CREATE TABLE tab5_1 PARTITION OF tab5 DEFAULT;
+	-- YB: DEFAULT, from the primary key above.
 	ALTER TABLE tab5 REPLICA IDENTITY DEFAULT;
 	ALTER TABLE tab5_1 REPLICA IDENTITY DEFAULT;});
 

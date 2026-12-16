@@ -63,12 +63,13 @@ my ($yb_ret, $yb_stdout, $yb_stderr) = $node_subscriber->psql('postgres',
 );
 like($yb_stderr, qr/because it is not empty/,
 	'initial copy into a table with rows is refused');
-
+# but it will be stuck on data copy as it will fail on constraint
 my $started_query = "SELECT srsubstate = 'd' FROM pg_subscription_rel;";
+# YB: it was refused instead, so there is no copy to wait for.
 
 # remove the conflicting data
 $node_subscriber->safe_psql('postgres', "DELETE FROM tab_rep;");
-
+# YB: created now that the table is empty.
 $node_subscriber->safe_psql('postgres',
 	"CREATE SUBSCRIPTION tap_sub CONNECTION '$publisher_connstr' PUBLICATION tap_pub"
 );

@@ -161,8 +161,8 @@ $node_publisher->wait_for_catchup($appname);
 $result = $node_subscriber->safe_psql('postgres',
 	"SELECT count(x) FROM schema_rf_x.tab_rf_x");
 is($result, qq(7), 'check table tab_rf_x should not be filtered');
-# YB: no heap order to fall back on, so order explicitly.
 $result = $node_subscriber->safe_psql('postgres',
+	# YB: no heap order to fall back on, so order explicitly.
 	"SELECT * FROM public.tab_rf_partition ORDER BY x");
 is( $result, qq(20
 25), 'check table tab_rf_partition should be filtered');
@@ -302,11 +302,9 @@ $node_subscriber->safe_psql('postgres',
 # YB: REPLICA IDENTITY USING INDEX is unsupported, so make the pair a primary
 # key instead - DEFAULT then gives the same identity columns as the publisher's
 # unique index, and apply still finds rows by index rather than by seqscan.
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE tab_rowfilter_toast (a text NOT NULL, b text NOT NULL, PRIMARY KEY (a, b))"
-);
-$node_subscriber->safe_psql('postgres',
-	"ALTER TABLE tab_rowfilter_toast REPLICA IDENTITY DEFAULT");
+$node_subscriber->safe_psql('postgres', qq{
+	CREATE TABLE tab_rowfilter_toast (a text NOT NULL, b text NOT NULL, PRIMARY KEY (a, b));
+	ALTER TABLE tab_rowfilter_toast REPLICA IDENTITY DEFAULT;});
 $node_subscriber->safe_psql('postgres',
 	"CREATE TABLE tab_rowfilter_inherited (a int)");
 $node_subscriber->safe_psql('postgres',
