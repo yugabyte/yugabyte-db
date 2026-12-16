@@ -194,6 +194,7 @@ TabletPeer::TabletPeer(
     MetricRegistry* metric_registry,
     TabletSplitter* tablet_splitter,
     const PersistenceGate* persistence_gate,
+    const YsqlLeaseCheckFunc* ysql_lease_check,
     const std::shared_future<client::YBClient*>& client_future)
     : meta_(meta),
       tablet_id_(meta->raft_group_id()),
@@ -209,6 +210,7 @@ TabletPeer::TabletPeer(
       metric_registry_(metric_registry),
       tablet_splitter_(tablet_splitter),
       persistence_gate_(persistence_gate),
+      ysql_lease_check_(ysql_lease_check),
       client_future_(client_future),
       data_disk_space_checker_(meta->fs_manager()->env(), meta->data_root_dir()) {}
 
@@ -310,7 +312,7 @@ Status TabletPeer::InitTabletPeer(
         raft_notifications_pool,
         retryable_requests,
         multi_raft_manager);
-    has_consensus_.store(true, std::memory_order_release);
+    consensus_weak_ = consensus_;
     consensus = consensus_;
 
     bootstrap_state_manager_ = bootstrap_state_manager;
@@ -333,7 +335,8 @@ Status TabletPeer::InitTabletPeer(
           std::bind_front(&TabletPeer::MinReplayTxnFirstWriteTimeUpdated, this));
     }
 
-    // "Publish" the tablet object right before releasing the lock.
+    // "Publish" the consensus and tablet objects right before releasing the lock.
+    consensus_obj_state_.store(TabletObjectState::kAvailable, std::memory_order_release);
     tablet_obj_state_.store(TabletObjectState::kAvailable, std::memory_order_release);
   }
   // End of lock scope for lock_.
@@ -489,20 +492,57 @@ Status CheckWriteFence(const consensus::LWReplicateMsg& msg) {
       "Write is fenced: ignore_after_hybrid_time $0 is not after $1", fence, hybrid_time);
 }
 
+// Returns the YSQL lease stamp the check must judge, or nullptr if there is none.  Only writes and
+// commits are checked: refusing an abort or apply would wedge a transaction.
+const LWYsqlLeaseStampPB* YsqlLeaseStampToCheck(const consensus::LWReplicateMsg& replicate_msg) {
+  switch (replicate_msg.op_type()) {
+    case consensus::OperationType::WRITE_OP:
+      return replicate_msg.write().has_ysql_lease_stamp()
+          ? &replicate_msg.write().ysql_lease_stamp() : nullptr;
+    case consensus::OperationType::UPDATE_TRANSACTION_OP: {
+      const auto& state = replicate_msg.transaction_state();
+      return state.status() == TransactionStatus::COMMITTED && state.has_ysql_lease_stamp()
+          ? &state.ysql_lease_stamp() : nullptr;
+    }
+    default:
+      return nullptr;
+  }
+}
+
 }  // namespace
+
+Status TabletPeer::CheckYsqlLease(const consensus::LWReplicateMsg& replicate_msg) const {
+  if (!ysql_lease_check_) {
+    return Status::OK();
+  }
+  const auto* stamp = YsqlLeaseStampToCheck(replicate_msg);
+  if (!stamp) {
+    return Status::OK();
+  }
+  auto status = (*ysql_lease_check_)(*stamp);
+  if (!status.ok()) {
+    VLOG_WITH_PREFIX(1) << "Refusing " << consensus::OperationType_Name(replicate_msg.op_type())
+                        << " for its YSQL lease stamp: " << status;
+  }
+  return status;
+}
 
 Status TabletPeer::CheckReplicateAllowed(consensus::LWReplicateMsg& replicate_msg) {
   RETURN_NOT_OK(CheckWriteFence(replicate_msg));
   if (persistence_gate_) {
     RETURN_NOT_OK(persistence_gate_->CheckPersistAllowed(replicate_msg));
   }
-  // Only the persistence gate reads the stamps, so keep them out of the WAL and off the followers.
+  RETURN_NOT_OK(CheckYsqlLease(replicate_msg));
+  // Only the persistence gate and the YSQL lease check read the stamps, so keep them out of the WAL
+  // and off the followers.
   switch (replicate_msg.op_type()) {
     case consensus::OperationType::WRITE_OP:
       replicate_msg.mutable_write()->clear_origination_info();
+      replicate_msg.mutable_write()->clear_ysql_lease_stamp();
       break;
     case consensus::OperationType::UPDATE_TRANSACTION_OP:
       replicate_msg.mutable_transaction_state()->clear_origination_info();
+      replicate_msg.mutable_transaction_state()->clear_ysql_lease_stamp();
       break;
     default:
       break;
@@ -648,7 +688,7 @@ void TabletPeer::CompleteShutdown() {
       bootstrap_state_flusher_.reset();
     }
     // Release mem tracker resources.
-    has_consensus_.store(false, std::memory_order_release);
+    consensus_obj_state_.store(TabletObjectState::kDestroyed, std::memory_order_release);
     // Clear the consensus and destroy it outside the lock.
     consensus_.swap(consensus);
     prepare_thread_.reset();
@@ -768,7 +808,8 @@ Status TabletPeer::WaitUntilConsensusRunning(const MonoDelta& timeout) {
           Format("The tablet is already shutting down or shutdown. State: $0",
                  RaftGroupStatePB_Name(cached_state)));
     }
-    if (cached_state == RUNNING && has_consensus_.load(std::memory_order_acquire) &&
+    if (cached_state == RUNNING &&
+        consensus_obj_state_.load(std::memory_order_acquire) == TabletObjectState::kAvailable &&
         VERIFY_RESULT(GetRaftConsensus())->IsRunning()) {
       break;
     }
@@ -1074,7 +1115,8 @@ Status TabletPeer::EnterQuiescentMode(const OpId& op_id) {
   RETURN_NOT_OK(tablet->Flush(
       FlushMode::kSync, FlushFlags::kAllDbs, rocksdb::FlushReason::kIdle));
   const auto earliest_needed_index = VERIFY_RESULT(tablet->EarliestNeededLogIndex(
-      op_id, [](const std::string&, int64_t, const std::string&) {}));
+      op_id, [](const std::string&, int64_t, const std::string&) {},
+      [this](int64_t index) { return log_->OnDiskSizeRetainedFor(index); }));
   if (earliest_needed_index != std::numeric_limits<int64_t>::max()) {
     return STATUS_FORMAT(TryAgain, "Storage needs log from $0", earliest_needed_index);
   }
@@ -1350,7 +1392,9 @@ Result<log::MinRetainLogIndexInfo> TabletPeer::GetEarliestNeededLogIndex(
   if (tablet_->table_type() != TableType::TRANSACTION_STATUS_TABLE_TYPE) {
     min_index = std::min(
         min_index,
-        VERIFY_RESULT(tablet_->EarliestNeededLogIndex(latest_log_entry_op_id, AddIndexFactor)));
+        VERIFY_RESULT(tablet_->EarliestNeededLogIndex(
+            latest_log_entry_op_id, AddIndexFactor,
+            [this](int64_t index) { return log_->OnDiskSizeRetainedFor(index); })));
   }
 
   if (meta_->IsLazySuperblockFlushEnabled()) {
@@ -1907,14 +1951,19 @@ Result<std::shared_ptr<consensus::Consensus>> TabletPeer::GetConsensus() const {
 }
 
 Result<shared_ptr<consensus::RaftConsensus>> TabletPeer::GetRaftConsensus() const {
-  std::lock_guard lock(lock_);
+  // Lock free: called several times by every read and write. Shutdown can start right after this
+  // returns anyway, so checking it under lock_ would not help the caller.
   // Cannot use NotFound status for the shutting down case as later the status may be extended with
   // TabletServerErrorPB::TABLET_NOT_RUNNING error code, and this combination of the status and
   // the code is not expected and is not considered as a retryable operation at least by yb-client.
   // Refer to https://github.com/yugabyte/yugabyte-db/issues/19033 for the details.
   SCHECK(!IsShutdownStarted(), IllegalState, "Tablet peer $0 is shutting down", LogPrefix());
-  SCHECK(consensus_, IllegalState, "Tablet peer $0 is not started yet", LogPrefix());
-  return consensus_;
+  SCHECK(
+      consensus_obj_state_.load(std::memory_order_acquire) != TabletObjectState::kUninitialized,
+      IllegalState, "Tablet peer $0 is not started yet", LogPrefix());
+  auto consensus = consensus_weak_.lock();
+  SCHECK(consensus, IllegalState, "Tablet peer $0 is shutting down", LogPrefix());
+  return consensus;
 }
 
 shared_ptr<consensus::RaftConsensus> TabletPeer::GetRaftConsensusUnsafe() const {

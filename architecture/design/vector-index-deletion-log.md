@@ -10,11 +10,11 @@ Status: in development, #37982. The feature lands in parts; each section below n
 | S | A chunk save writes its deletions, a compaction keeps the deletions of its inputs | Done |
 | B2 | A compaction drops the deleted vectors, and the deletions it no longer needs | Done |
 | D | The write time of a vector in its payload | Done |
-| E | Restore marks for snapshots and restores to a time | Planned |
-| C | DocDB produces the deletions, after the fix of #36288 | Planned |
+| E | Hybrid time filter of the chunks, for snapshots and restores to a time | Done |
+| C | DocDB produces the deletions, after the fix of #36288 | Done |
 | F | Search decides candidates by their write and deletion times | Planned |
 
-Until C, nothing produces deletions and no index has a deletions cutoff, so the parts before it have no runtime effect.
+Until F, a search still reads the row of every candidate once the tablet has a vector deletion, so the deletions take effect only in compactions.
 
 ## Motivation
 
@@ -24,7 +24,7 @@ The deletion log gives such an index the deletions of its vectors, so compaction
 
 ## Producing deletions
 
-Part C, planned.
+Part C, done.
 
 `PgsqlWriteOperation::FillRemovedVectorId` reads the old vector id of a row a DELETE or UPDATE removes or replaces, and sends it in `delete_vector_ids` for every table. For a table with the reverse mapping the ids become mapping tombstones, as before. For a table without it they become mapping tombstones with nothing behind them, which regular compactions drop, and deletions in every vector index of the tablet without the reverse mapping (`VectorIndexesUpdater::DeleteVectors`): the list does not say which table or column the ids are from.
 
@@ -32,9 +32,9 @@ A deletion is the pair (vector id, hybrid time): the vector is not visible at th
 
 - the commit time, when the intents of a transaction are applied;
 - the batch hybrid time, for a non-transactional write;
-- the local batch hybrid time on an xCluster target, for both of its paths. The source time could be below the cutoff of a past compaction of the target, see below.
+- the local batch hybrid time on an xCluster target, for both of its paths. The source time could be below the cutoff of a past compaction of the target, see below. The rows keep the source times there, so the vectors inserted on a target give their chunk no `min_vector_hybrid_time`, which keeps their deletions.
 
-A DELETE or UPDATE rolled back to a savepoint must produce no deletion, see #36288. This feature has to land after that fix: compaction would otherwise drop the vector of a live row.
+A DELETE or UPDATE rolled back to a savepoint produces no deletion (#36288): the delete list carries its subtransaction, and the apply skips the lists of aborted ones. Compaction would otherwise drop the vector of a live row. Delete lists written before `vector_index_delete_list_with_subtransaction` have no subtransaction and are applied anyway; tables without the reverse mapping are not supported on such releases.
 
 ## Storage
 
@@ -81,7 +81,7 @@ A compaction collects the deletions of its inputs that it keeps, see below, into
 
 ### The cutoff
 
-A compaction removes the vectors deleted at or below its cutoff, `VectorLSMOptions::deletions_cutoff`. Part C provides it from `IndexContext::DeletionsCutoff`: the history cutoff of the tablet, kept at or below `Tablet::SafeTimeBelowRunningTransactions`, the safe time below the start of every transaction not applied yet. So every deletion at or below the cutoff, and every vector write at or below it, is already in the index. It is `kMin`, which removes nothing:
+A compaction removes the vectors deleted at or below its cutoff, `VectorLSMOptions::deletions_cutoff`, which comes from `IndexContext::DeletionsCutoff`: the history cutoff of the tablet, kept at or below `Tablet::SafeTimeBelowRunningTransactions`, the safe time below the start of every transaction not applied yet. So every deletion at or below the cutoff, and every vector write at or below it, is already in the index. It is `kMin`, which removes nothing:
 
 - until the transactions of the tablet are loaded;
 - while the index is being backfilled, since a backfill inserts the vectors of the rows it read later than their deletions.
@@ -123,12 +123,14 @@ An in-place truncate of a colocated table, with `yb_enable_alter_table_rewrite` 
 
 ## Snapshots and restores
 
-Part E, planned.
+Part E, done.
 
-The vector index storage of a transactional snapshot, and the storage a restore to a time uses, are from a later point than the regular DB, which is cut at the snapshot or restore time. `VectorLSMRestoreToTime` brings the storage to that time, at snapshot creation and at restore, without touching the chunk files, which can be hard links: it sets `restore_hybrid_time` of every chunk with a file, in a new manifest file, as the regular DB has a hybrid time filter for its files.
+The vector index storage of a transactional snapshot, and the storage a restore to a time uses, are from a later point than the regular DB, which is cut at the snapshot or restore time. `VectorLSMSetHybridTimeFilter` brings the storage to that time, at snapshot creation and at restore, without touching the chunk files, which can be hard links: it sets `hybrid_time_filter` of every chunk with a file, in a new manifest file, as the regular DB gets a hybrid time filter for its files. A chunk keeps the lowest filter it was given. At restore it runs offline with the op id stamp, before the regular DB gets the restore op id, so a crash replays both.
 
-- Lookups ignore the deletions of the chunk above that time: the rows of the vectors they deleted are back. A compaction drops them from its output.
-- The vectors of the chunk written after it are dead, since their rows are rolled back. Search skips them and compaction removes them. This assumes that the write time of a vector is not above the hybrid time of its row, which backfilled vectors break, see Known gaps.
+- Lookups ignore the deletions of the chunk above that time: the rows of the vectors they deleted are back, and a later deletion of such a vector is in another chunk. A compaction drops them from its output.
+- The vectors of the chunk written after it are dead, since their rows are rolled back. Search skips them and compaction removes them, by the write time DocDB decodes from the payload (`VectorLSMOptions::write_time_extractor`). This assumes that the write time of a vector is not above the hybrid time of its row, which backfilled vectors break, see Known gaps.
+
+The output chunks of a compaction have no hybrid time filter.
 
 `TabletSnapshots::AllowedHistoryCutoff` keeps the history cutoff at or below the times of the scheduled snapshots, as it does for the regular DB, so no compaction removed a vector deleted after such a time.
 
@@ -141,14 +143,14 @@ The vector index storage of a transactional snapshot, and the storage a restore 
 
 ## Known gaps
 
-Of the design as a whole, once all parts land. Setting `vector_index_no_deletions_skip_filter_check` to false makes the search read the row of every candidate again, which works around the gaps of the search, but brings back no vector that a compaction or a restore mark removed.
+Of the design as a whole, once all parts land. Setting `vector_index_no_deletions_skip_filter_check` to false makes the search read the row of every candidate again, which works around the gaps of the search, but brings back no vector that a compaction or a hybrid time filter removed.
 
 - The delete list does not tell tables or columns apart, so an index without the reverse mapping also gets the deletions of the other vector columns of its table and, on a colocated tablet, of the other tables. They match none of its vectors, but take capacity of its mutable chunk, memory and space in its chunk files. The list needs scoping by table and column, through the intents and xCluster, before `vector_index_store_payload` is enabled by default.
 - Vector indexes with xCluster are not supported yet. On a target the deletions are at local hybrid times, while the rows and the write times keep the source hybrid times, so a search, and a restore to a time, compare times of different clocks.
 - An upsert, or the backfill insert of an online schema change, overwrites a row without reading it, so it deletes no vector.
 - `yb-data-patcher` does not shift the write times and the deletion times.
 - A compaction drops the table tombstone of an in-place truncate of a colocated table, after which a search accepts the vectors of the truncated rows.
-- Backfilled vectors carry the hybrid time of the index, which is above their rows, so a snapshot below it, of a tablet that added the index before the snapshot, marks them dead. They are lost after a restore from it, and the index has to be rebuilt.
+- Backfilled vectors carry the hybrid time of the index, which is above their rows, so a snapshot below it, of a tablet that added the index before the snapshot, filters them out. They are lost after a restore from it, and the index has to be rebuilt.
 - The vector index check does not apply the visibility rules of the search.
 - Vectors written before the write time was added have none, and a search accepts them without checking their deletions. During a rolling upgrade a replica on an older release records no deletions. Such indexes have to be recreated.
-- Older releases fail to open a YbHnsw file with deletions, footer flag `0x08`, ignore `restore_hybrid_time`, and fail to decode a payload with a write time beyond its ybctid. `vector_index_store_payload` is experimental and off by default, so no AutoFlag gates the formats; one is needed before the flag is enabled by default.
+- Older releases fail to open a YbHnsw file with deletions, footer flag `0x08`, ignore `hybrid_time_filter`, and fail to decode a payload with a write time beyond its ybctid. `vector_index_store_payload` is experimental and off by default, so no AutoFlag gates the formats; one is needed before the flag is enabled by default.

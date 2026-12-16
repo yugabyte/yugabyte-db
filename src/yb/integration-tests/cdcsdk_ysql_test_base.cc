@@ -1544,10 +1544,12 @@ Status CDCSDKYsqlTest::InitVirtualWAL(
     const xrepl::StreamId& stream_id, const std::vector<TableId> table_ids,
     const uint64_t session_id, const std::unique_ptr<ReplicationSlotHashRange>& slot_hash_range,
     bool include_oid_to_relfilenode, int timeout,
-    const std::vector<uint32_t>& publication_oids, bool pub_all_tables, RetryInit retry) {
+    const std::vector<uint32_t>& publication_oids, bool pub_all_tables, RetryInit retry,
+    uint64_t active_pid) {
   InitVirtualWALForCDCRequestPB init_req;
   init_req.set_stream_id(stream_id.ToString());
   init_req.set_session_id(session_id);
+  init_req.set_active_pid(active_pid);
   for (const auto& table_id : table_ids) {
     init_req.add_table_id(table_id);
   }
@@ -1963,9 +1965,11 @@ Result<int64> CDCSDKYsqlTest::GetChangeRecordCount(
           tablet_ids.erase(find(tablet_ids.begin(), tablet_ids.end(), tablet_ids[i]));
 
           break;
-        } else if (status.IsNotFound() &&
-                   change_resp.error().code() == CDCErrorPB::TABLET_NOT_FOUND) {
-          // "Not leader" (e.g. leader moved mid-read) or tablet not yet on the leader.
+        } else if ((status.IsNotFound() &&
+                    change_resp.error().code() == CDCErrorPB::TABLET_NOT_FOUND) ||
+                   status.IsLeaderNotReadyToServe()) {
+          // "Not leader" (e.g. leader moved mid-read), tablet not yet on the leader, or a new
+          // leader (e.g. after a restart) has not yet replicated its first op.
           LOG(INFO) << "Retrying GetChanges on " << tablet_ids[i] << ": " << status;
           break;
         } else {

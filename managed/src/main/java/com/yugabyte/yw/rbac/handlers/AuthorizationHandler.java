@@ -2,13 +2,11 @@
 package com.yugabyte.yw.rbac.handlers;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.inject.Inject;
 import com.typesafe.config.Config;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfigCache;
-import com.yugabyte.yw.controllers.JWTVerifier;
 import com.yugabyte.yw.controllers.RequestContext;
 import com.yugabyte.yw.controllers.TokenAuthenticator;
 import com.yugabyte.yw.models.Customer;
@@ -28,7 +26,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
-import org.pac4j.core.context.session.SessionStore;
 import play.mvc.Action;
 import play.mvc.Http;
 import play.mvc.Result;
@@ -46,21 +43,13 @@ public class AuthorizationHandler extends Action<AuthzPath> {
 
   private final Config config;
   private final RuntimeConfigCache runtimeConfigCache;
-  private final SessionStore sessionStore;
-  private final JWTVerifier jwtVerifier;
   private final TokenAuthenticator tokenAuthenticator;
 
   @Inject
   public AuthorizationHandler(
-      Config config,
-      SessionStore sessionStore,
-      RuntimeConfigCache runtimeConfigCache,
-      JWTVerifier jwtVerifier,
-      TokenAuthenticator tokenAuthenticator) {
+      Config config, RuntimeConfigCache runtimeConfigCache, TokenAuthenticator tokenAuthenticator) {
     this.config = config;
-    this.sessionStore = sessionStore;
     this.runtimeConfigCache = runtimeConfigCache;
-    this.jwtVerifier = jwtVerifier;
     this.tokenAuthenticator = tokenAuthenticator;
   }
 
@@ -98,7 +87,6 @@ public class AuthorizationHandler extends Action<AuthzPath> {
 
     RequiredPermissionOnResource[] permissionPathList = configuration.value();
 
-    boolean state = true;
     List<RoleBinding> roleBindings = RoleBinding.fetchRoleBindingsForUser(user.getUuid());
     for (RequiredPermissionOnResource permissionPath : permissionPathList) {
       PermissionAttribute attribute = permissionPath.requiredPermission();
@@ -186,14 +174,17 @@ public class AuthorizationHandler extends Action<AuthzPath> {
             Class<? extends Model> modelClass = resource.dbClass();
             Finder<UUID, Model> find = new Finder(modelClass);
 
-            List<Model> modelEntityList =
-                find.query().where().eq(resource.columnName(), resourceUUID).findList();
-            ObjectMapper mapper = new ObjectMapper();
-            if (modelEntityList == null || modelEntityList.isEmpty()) {
+            Model modelEntity =
+                find.query()
+                    .where()
+                    .eq(resource.columnName(), resourceUUID)
+                    .setMaxRows(1)
+                    .findOne();
+
+            if (modelEntity == null) {
               return CompletableFuture.completedFuture(Results.notFound("Entity does not exist."));
             }
-            Model modelEntity = modelEntityList.get(0);
-            JsonNode requestBody = mapper.convertValue(modelEntity, JsonNode.class);
+            JsonNode requestBody = Util.OBJECT_MAPPER.convertValue(modelEntity, JsonNode.class);
 
             String[] pathList = resource.path().split("\\.");
             for (String path : pathList) {

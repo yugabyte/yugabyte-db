@@ -33,6 +33,17 @@ namespace yb::docdb {
 using PgsqlConditionPBPtr = rpc::AnyMessagePtrBase<
     const PgsqlConditionPB*, const LWPgsqlConditionPB*>;
 
+// PgsqlReadRequestPB.encoded_hash_keys split into key components.
+struct HashKeyOptions {
+  // yb_hash_code, then the key columns of the components.
+  std::vector<ColumnId> col_ids;
+  // col_ids.size() components per key, keys in scan order.
+  std::vector<Slice> components;
+
+  static Result<HashKeyOptions> Decode(
+      const LWPgsqlEncodedKeysPB& keys, const Schema& schema, bool is_forward_scan);
+};
+
 // DocDB variant of scanspec.
 class DocPgsqlScanSpec : public qlexpr::YQLScanSpec {
  public:
@@ -64,7 +75,8 @@ class DocPgsqlScanSpec : public qlexpr::YQLScanSpec {
                    bool is_forward_scan = true,
                    const dockv::DocKey& lower_doc_key = DefaultStartDocKey(),
                    const dockv::DocKey& upper_doc_key = DefaultStartDocKey(),
-                   const size_t prefix_length = 0);
+                   const size_t prefix_length = 0,
+                   const HashKeyOptions* hash_key_options = nullptr);
 
   DocPgsqlScanSpec(const Schema& schema,
                    const PgsqlConditionPB* condition);

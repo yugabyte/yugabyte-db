@@ -83,6 +83,7 @@ set(DOCDB_SRCS
         docdb_rocksdb_util.cc
         docdb_statistics.cc
         docdb_util.cc
+        hash_column_list_scan.cc
         hybrid_scan_choices.cc
         intent_aware_iterator.cc
         intent_format.cc

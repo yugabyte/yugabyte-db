@@ -66,8 +66,9 @@ public class WireConn implements AutoCloseable {
   public Pipeline createPipeline() {
     if (tailUnread) {
       throw new IllegalStateException(
-          "The previous pipeline declared allowUnreadTail(), so unread responses are still queued"
-          + " on this connection and would be misread as the new pipeline's");
+          "The previous pipeline left responses unread (allowUnreadTail() or"
+          + " sendWithoutReading()); they are still queued on this connection and would be"
+          + " misread as the new pipeline's");
     }
     return new Pipeline(this);
   }
@@ -192,6 +193,16 @@ public class WireConn implements AutoCloseable {
     } catch (IOException e) {
       LOG.info("Ignoring error while dropping the connection", e);
     }
+  }
+
+  /** Closes the socket with a TCP RST instead of a FIN, as a killed client often does. */
+  public void resetAbruptly() {
+    try {
+      socket.setSoLinger(true, 0);
+    } catch (IOException e) {
+      LOG.info("Ignoring error while setting SO_LINGER", e);
+    }
+    closeAbruptly();
   }
 
   @Override
