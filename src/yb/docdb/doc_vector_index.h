@@ -171,6 +171,7 @@ struct DocVectorIndexMetrics {
   EventStatsPtr filter_checked;
   EventStatsPtr filter_accepted;
   EventStatsPtr filter_removed;
+  EventStatsPtr filter_read_rows;
   EventStatsPtr read_data_us;
   EventStatsPtr read_intents_us;
   EventStatsPtr merge_us;
@@ -216,6 +217,10 @@ class DocVectorIndex {
   // Whether the indexed table writes the reverse mapping, see TableWritesReverseMapping.
   virtual bool HasReverseMapping() const = 0;
 
+  // The deletions of the index, see vector_index::VectorLSM::DeletionsLookup. Only the indexes of
+  // tables which write no reverse mapping have them.
+  virtual std::optional<vector_index::VectorLSMDeletionsLookup> DeletionsLookup() const = 0;
+
   // Whether the vector with the specified value is eligible for the index, see
   // DocVectorIndexInsertEntry::value. Ineligible vectors are not added to the index. E.g. a zero
   // vector is not eligible for a cosine index, as the cosine distance to it is not defined.
@@ -239,9 +244,11 @@ class DocVectorIndex {
   // tenants searches only the tenant of the query, and fails when the query has none.
   // Also returns the vectors tied in distance with the last of options.max_num_results vectors, up
   // to vector_index_max_extra_tied_results of them.
+  // reverse_mapping_reader resolves the ybctids of the found vectors, and is null when the index
+  // stores payloads, see StoresPayload.
   virtual Result<DocVectorIndexSearchResult> Search(
       Slice vector, const vector_index::SearchOptions& options, bool could_have_missing_entries,
-      DocVectorIndexReverseMappingReader& reverse_mapping_reader) = 0;
+      DocVectorIndexReverseMappingReader* reverse_mapping_reader) = 0;
   virtual Result<EncodedDistance> Distance(Slice lhs, Slice rhs) = 0;
 
   // Whether index_vector, from DocVectorIndexEntry::vector, is what the index stores for

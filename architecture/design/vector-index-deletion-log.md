@@ -12,9 +12,7 @@ Status: in development, #37982. The feature lands in parts; each section below n
 | D | The write time of a vector in its payload | Done |
 | E | Hybrid time filter of the chunks, for snapshots and restores to a time | Done |
 | C | DocDB produces the deletions, after the fix of #36288 | Done |
-| F | Search decides candidates by their write and deletion times | Planned |
-
-Until F, a search still reads the row of every candidate once the tablet has a vector deletion, so the deletions take effect only in compactions.
+| F | Search decides candidates by their write and deletion times | Done |
 
 ## Motivation
 
@@ -107,11 +105,11 @@ A search at a time below the cutoff of a past compaction would miss the vectors 
 
 ## Search
 
-Part D for the write time, done; F for the search, planned.
+Part D for the write time and F for the search, done.
 
 The payload of every vector of such an index stores, next to the ybctid, its write time W: the hybrid time at or after which its row is visible. It is the commit time or the batch hybrid time of the write, and the backfill time for a backfilled vector.
 
-`PgsqlVectorFilter` takes the deletions of the index (`DocVectorIndex::DeletionsLookup`) after reading the intents and before the search: an applied deletion is in the index before its intents are removed, and a compaction drops a deletion only together with its vector. Rows with intents are still decided by the intent row path. Any other candidate is visible at the read time R when W <= R and it has no deletion at or below R (`DecideByTimes`). A time is compared with the read limits as a row read would:
+`PgsqlVectorFilter` takes the deletions of the index (`DocVectorIndex::DeletionsLookup`) after reading the intents and before the search: an applied deletion is in the index before its intents are removed, and a compaction drops a deletion only together with its vector. Rows with intents are still decided by the intent row path. Any other candidate is visible at the read time R when W <= R and it has no deletion at or below R (`DeletionsChecker` in `pgsql_vector_filter.cc`). A time is compared with the read limits as a row read would:
 
 - in (R, local limit]: the read restarts;
 - in (local limit, global limit]: the row is read. A row read restarts there for a transaction which wrote its intents at or below the local limit, and the payload has only the commit time;
@@ -152,5 +150,5 @@ Of the design as a whole, once all parts land. Setting `vector_index_no_deletion
 - A compaction drops the table tombstone of an in-place truncate of a colocated table, after which a search accepts the vectors of the truncated rows.
 - Backfilled vectors carry the hybrid time of the index, which is above their rows, so a snapshot below it, of a tablet that added the index before the snapshot, filters them out. They are lost after a restore from it, and the index has to be rebuilt.
 - The vector index check does not apply the visibility rules of the search.
-- Vectors written before the write time was added have none, and a search accepts them without checking their deletions. During a rolling upgrade a replica on an older release records no deletions. Such indexes have to be recreated.
+- Vectors written before the write time was added have none, so a search reads their rows once the tablet has vector deletions, or always on a colocated table. During a rolling upgrade a replica on an older release records no deletions. Such indexes have to be recreated.
 - Older releases fail to open a YbHnsw file with deletions, footer flag `0x08`, ignore `hybrid_time_filter`, and fail to decode a payload with a write time beyond its ybctid. `vector_index_store_payload` is experimental and off by default, so no AutoFlag gates the formats; one is needed before the flag is enabled by default.

@@ -51,6 +51,7 @@
 DECLARE_bool(enable_automatic_tablet_splitting);
 DECLARE_bool(TEST_skip_flush_deactivated_vector_indexes);
 DECLARE_bool(vector_index_enable_compactions);
+DECLARE_bool(vector_index_store_payload);
 DECLARE_bool(TEST_skip_vector_index_stamp_after_restore_reopen);
 DECLARE_int32(timestamp_history_retention_interval_sec);
 DECLARE_int32(TEST_sleep_before_restore_checkpoint_resumes_ops_ms);
@@ -334,6 +335,32 @@ TEST_P(PgVectorIndexSnapshotTest, SnapshotRestoreNonTransactionalWrites) {
 // not at the snapshot's OpIds. See issue #35077.
 TEST_P(PgVectorIndexSnapshotTest, SnapshotRestoreCrashAfterReopen) {
   TestSnapshotRestoreNonTransactionalWrites(CrashAfterRestoreReopen::kTrue);
+}
+
+// An in-place truncate of a colocated table tombstones the table without vector deletions, so a
+// search of an index which stores payloads rejects the vectors written before it by the tombstone
+// time: from the row reads until that time is cached, then from the cache.
+TEST_P(PgVectorIndexColocationOnlyTest, StoredPayloadInPlaceTruncate) {
+  if (!IsColocated()) {
+    GTEST_SKIP() << "Only a colocated table is truncated in place";
+  }
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+
+  constexpr size_t kNumRows = 5;
+  auto conn = ASSERT_RESULT(MakeIndex());
+  ASSERT_OK(InsertRows(conn, 1, kNumRows));
+  ASSERT_OK(conn.Execute("SET yb_enable_alter_table_rewrite = false"));
+  ASSERT_OK(conn.Execute("TRUNCATE test"));
+  ASSERT_OK(InsertRows(conn, 1, 3));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+
+  const auto query = Format(
+      "SELECT id FROM test ORDER BY embedding $0 '[0, 0, 0]' LIMIT $1",
+      pgwrapper::DistanceOpName(distance_kind_), kNumRows);
+  for (int i = 0; i != 2; ++i) {
+    ASSERT_EQ(AsString(ASSERT_RESULT(conn.FetchRows<int64_t>(query))), "[1, 2, 3]")
+        << "Search " << i;
+  }
 }
 
 // Rows a vector index holds only in memory when a snapshot is taken must survive a restore served
