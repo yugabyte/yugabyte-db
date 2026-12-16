@@ -265,6 +265,9 @@ typedef struct YbOscReplayState
 
 	/* GUC nest level of the forced yb_speculatively_execute_pl_statements */
 	int			guc_nest_level;
+
+	/* write command id to restore, see YbSetWriteCommandId */
+	CommandId	prev_write_cid;
 } YbOscReplayState;
 
 /*
@@ -296,6 +299,13 @@ YbOscReplayBegin(YbOscReplayState *replay, Relation srcRel,
 
 	replay->estate->es_output_cid = GetCurrentCommandId(true);
 
+	/*
+	 * A firing nested in a ModifyTable node would otherwise write with that
+	 * node's id, so two replays touching one row would share an id.
+	 */
+	replay->prev_write_cid =
+		YbSetWriteCommandId(replay->estate->es_output_cid);
+
 	replay->src_slot = MakeSingleTupleTableSlot(RelationGetDescr(srcRel),
 											&TTSOpsMinimalTuple);
 	replay->dst_slot = ExecInitExtraTupleSlot(replay->estate,
@@ -323,6 +333,7 @@ YbOscReplayRestoreGucs(YbOscReplayState *replay)
 static void
 YbOscReplayEnd(YbOscReplayState *replay)
 {
+	YbSetWriteCommandId(replay->prev_write_cid);
 	YbOscReplayRestoreGucs(replay);
 	ExecDropSingleTupleTableSlot(replay->src_slot);
 	ExecCloseResultRelations(replay->estate);

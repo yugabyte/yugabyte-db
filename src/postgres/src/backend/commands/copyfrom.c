@@ -692,6 +692,12 @@ CopyFrom(CopyFromState cstate)
 	ExecInitResultRelation(estate, resultRelInfo, 1);
 	estate->yb_es_is_fk_check_disabled = cstate->opts.disable_fk_check;
 
+	/*
+	 * YB: triggers that order writes by command id, such as the online schema
+	 * change trigger, read es_output_cid, which would otherwise be 0.
+	 */
+	estate->es_output_cid = mycid;
+
 	/* Verify the named relation is a valid target for INSERT */
 	CheckValidResultRel(resultRelInfo, CMD_INSERT);
 

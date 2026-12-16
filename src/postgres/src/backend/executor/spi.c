@@ -2738,6 +2738,19 @@ _SPI_execute_plan(SPIPlanPtr plan, const SPIExecuteOptions *options,
 				PushActiveSnapshot(GetTransactionSnapshot());
 				pushed_active_snap = true;
 			}
+			/*
+			 * YB: The statements still need their own command ids: reads see
+			 * the writes of earlier commands by command id, and the tablet
+			 * checks a row's modifications by it.  Copy the existing snapshot,
+			 * which keeps its read point, so that the command counter
+			 * increment below updates the copy's curcid.
+			 */
+			else if (!options->read_only && !allow_nonatomic &&
+					 !pushed_active_snap && ActiveSnapshotSet())
+			{
+				PushCopiedSnapshot(GetActiveSnapshot());
+				pushed_active_snap = true;
+			}
 		}
 
 		foreach(lc2, stmt_list)

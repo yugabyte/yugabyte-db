@@ -2403,6 +2403,13 @@ YBCRestartWriteTransaction()
 	AfterTriggerEndXact(false /* isCommit */ );
 	AfterTriggerBeginXact();
 
+	/*
+	 * The retry runs the statement as the first one of a new transaction, as
+	 * StartTransaction would number it.  The failed attempt's intents are
+	 * gone, so no write keeps a command id from it.
+	 */
+	currentCommandId = FirstCommandId;
+	currentCommandIdUsed = false;
 	YbResetWriteCommandId();
 }
 
