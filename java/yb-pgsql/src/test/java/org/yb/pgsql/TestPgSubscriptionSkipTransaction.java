@@ -23,7 +23,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.yb.YBTestRunner;
+import org.yb.YBParameterizedTestRunner;
 import org.yb.client.TestUtils;
 
 /**
@@ -40,13 +40,17 @@ import org.yb.client.TestUtils;
  * it to be absent is what makes this a test of skipping a transaction rather than
  * of swallowing an error.
  */
-@RunWith(value = YBTestRunner.class)
+@RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionSkipTransaction
     extends BasePgSubscriptionApplyTest {
   private static final Logger LOG =
       LoggerFactory.getLogger(TestPgSubscriptionSkipTransaction.class);
 
   private static final String TABLE = "skiptest";
+
+  public TestPgSubscriptionSkipTransaction(String replicaIdentity) {
+    super(replicaIdentity);
+  }
 
   /**
    * The finish LSN of a failed transaction is only reported in the apply
@@ -89,10 +93,7 @@ public class TestPgSubscriptionSkipTransaction
   @Test
   public void testSkipConflictingTransaction() throws Exception {
     exec(pubConn, "CREATE TABLE " + TABLE + " (i int PRIMARY KEY, t text)");
-    // A YB table's replica identity defaults to CHANGE, which pgoutput refuses
-    // to decode; without this the subscription fails on the very first message
-    // and never reaches the conflict this test is about.
-    exec(pubConn, "ALTER TABLE " + TABLE + " REPLICA IDENTITY DEFAULT");
+    exec(pubConn, "ALTER TABLE " + TABLE + " REPLICA IDENTITY " + replicaIdentity);
     exec(subConn, "CREATE TABLE " + TABLE + " (i int PRIMARY KEY, t text)");
     // disable_on_error so the failed transaction stops the worker cleanly
     // instead of being retried forever, which is what makes SKIP usable.
@@ -169,7 +170,7 @@ public class TestPgSubscriptionSkipTransaction
   @Test
   public void testSkipLsnNotCheckedAgainstNodeLocalProgress() throws Exception {
     exec(pubConn, "CREATE TABLE " + TABLE + " (i int PRIMARY KEY, t text)");
-    exec(pubConn, "ALTER TABLE " + TABLE + " REPLICA IDENTITY DEFAULT");
+    exec(pubConn, "ALTER TABLE " + TABLE + " REPLICA IDENTITY " + replicaIdentity);
     exec(subConn, "CREATE TABLE " + TABLE + " (i int PRIMARY KEY, t text)");
     createPubSubWith("copy_data = false", TABLE);
 
