@@ -3788,6 +3788,15 @@
   boot_val => 'true',
 },
 
+{ name => 'yb_alter_table_concurrently_poll_interval_ms', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
+  short_desc => 'Interval at which ALTER TABLE ... CONCURRENTLY polls the progress of its online schema change job.',
+  flags => 'GUC_UNIT_MS',
+  variable => 'yb_alter_table_concurrently_poll_interval_ms',
+  boot_val => '100',
+  min => '10',
+  max => '60000',
+},
+
 { name => 'yb_alter_type_reuse_expr_and_partial_indexes', type => 'bool', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
   short_desc => 'Skip rebuild of expression and partial indexes when ALTER TABLE ... ALTER COLUMN ... TYPE changes only a column\'s type modifier and does not rewrite the table.',
   long_desc => 'When turned off, such indexes are dropped and rebuilt.',
@@ -4155,6 +4164,12 @@
   variable => 'yb_enable_advisory_locks',
   boot_val => 'true',
   check_hook => 'check_yb_enable_advisory_locks',
+},
+
+{ name => 'yb_enable_alter_table_concurrently', type => 'bool', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
+  short_desc => 'Enable ALTER TABLE ... CONCURRENTLY, which performs table rewrites online through an online schema change job.',
+  variable => 'yb_enable_alter_table_concurrently',
+  boot_val => 'true',
 },
 
 { name => 'yb_enable_alter_table_rewrite', type => 'bool', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
@@ -5005,6 +5020,14 @@
   assign_hook => 'yb_assign_origination_time_override',
 },
 
+{ name => 'yb_osc_keep_old_table', type => 'bool', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Keep the pre-ALTER table of an ALTER TABLE ... CONCURRENTLY as yb_osc_old_<oid> instead of dropping it at cutover.',
+  long_desc => 'Debugging aid; the kept table must be dropped manually.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_osc_keep_old_table',
+  boot_val => 'false',
+},
+
 { name => 'yb_otel_log_throttle_interval_secs', type => 'int', context => 'PGC_SIGHUP', group => 'LOGGING_WHAT',
   short_desc => 'Minimum interval in seconds between two logs of the same OpenTelemetry dropped-span or export-failure message from one backend.',
   long_desc => 'Set through the ysql_yb_otel_log_throttle_interval_secs yb-tserver flag. 0 disables throttling.',
@@ -5484,6 +5507,13 @@
   short_desc => 'When set, the next increment catalog version will fail right before it\'s done. This only works when catalog version is stored in pg_yb_catalog_version.',
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'yb_test_fail_next_inc_catalog_version',
+  boot_val => 'false',
+},
+
+{ name => 'yb_test_fail_osc_cutover', type => 'bool', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'When set, the cutover of an ALTER TABLE ... CONCURRENTLY job fails after its swap.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_test_fail_osc_cutover',
   boot_val => 'false',
 },
 
