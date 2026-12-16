@@ -70,10 +70,12 @@ public class TestLogicalClientSslInfo extends BaseYsqlConnMgr {
   private static final int SSL_CLIENT_DN = 5;
   private static final int SSL_ISSUER_DN = 6;
 
-  /** The three ways a client can reach conn mgr, as far as TLS goes. */
+  /** The ways a client can reach conn mgr, as far as TLS goes. */
   private enum ClientKind {
     // TLS, presenting test_certs' ysql.crt (CN=yugabyte).
     CERT,
+    // TLS, presenting test_certs' ysql_non_ascii.crt, whose subject has a non-ASCII character.
+    CERT_NON_ASCII,
     // TLS without a client certificate.
     TLS,
     // No encryption.
@@ -108,6 +110,12 @@ public class TestLogicalClientSslInfo extends BaseYsqlConnMgr {
             .withSslCert(String.format("%s/ysql.crt", certsDir()))
             .withSslKey(String.format("%s/ysql.key.der", certsDir()))
             .withSslRootCert(String.format("%s/ca.crt", certsDir()));
+      case CERT_NON_ASCII:
+        return builder
+            .withSslMode("require")
+            .withSslCert(String.format("%s/ysql_non_ascii.crt", certsDir()))
+            .withSslKey(String.format("%s/ysql_non_ascii.key.der", certsDir()))
+            .withSslRootCert(String.format("%s/ca.crt", certsDir()));
       case TLS:
         return builder.withSslMode("require");
       default:
@@ -133,7 +141,7 @@ public class TestLogicalClientSslInfo extends BaseYsqlConnMgr {
   /*
    * One backend serves all the clients of the pool, which is what makes this a test of the values
    * being switched on attach: a client must never see the TLS details of the one served before
-   * it. The hba rule lets all three kinds of client in as the same role.
+   * it. The hba rule lets all the kinds of client in as the same role.
    */
   private void restartWithSingleBackend(boolean enableAuthBackend) throws Exception {
     Map<String, String> tserverFlags = new HashMap<>(SINGLE_BACKEND_FLAGS);
@@ -174,7 +182,7 @@ public class TestLogicalClientSslInfo extends BaseYsqlConnMgr {
       }
     }
 
-    // Make sure the reference itself tells the three clients apart.
+    // Make sure the reference itself tells the clients apart.
     List<String> cert = expectedSslInfo.get(ClientKind.CERT);
     assertEquals("t", cert.get(SSL_IS_USED));
     assertTrue("unexpected TLS version: " + cert.get(SSL_VERSION),
@@ -186,6 +194,15 @@ public class TestLogicalClientSslInfo extends BaseYsqlConnMgr {
         cert.get(SSL_CLIENT_DN).contains("CN=yugabyte"));
     assertTrue("unexpected issuer DN: " + cert.get(SSL_ISSUER_DN),
         cert.get(SSL_ISSUER_DN).contains("CN="));
+
+    // The names are base64 encoded on their way through conn mgr so that they are not converted
+    // to the client's encoding, which only matters for a name that is not ASCII.
+    List<String> nonAscii = expectedSslInfo.get(ClientKind.CERT_NON_ASCII);
+    assertEquals("t", nonAscii.get(SSL_CLIENT_CERT_PRESENT));
+    assertTrue("expected a non-ASCII client DN: " + nonAscii.get(SSL_CLIENT_DN),
+        nonAscii.get(SSL_CLIENT_DN).contains("CN=y\u00fcgabyte"));
+    assertTrue("client DN should differ from the ASCII one: " + nonAscii.get(SSL_CLIENT_DN),
+        !nonAscii.get(SSL_CLIENT_DN).equals(cert.get(SSL_CLIENT_DN)));
 
     List<String> tls = expectedSslInfo.get(ClientKind.TLS);
     assertEquals("t", tls.get(SSL_IS_USED));
@@ -199,8 +216,9 @@ public class TestLogicalClientSslInfo extends BaseYsqlConnMgr {
 
     // Covers every switch from one kind of client to another on the shared backend.
     ClientKind[] order = {
-        ClientKind.CERT, ClientKind.TLS, ClientKind.PLAIN, ClientKind.CERT,
-        ClientKind.PLAIN, ClientKind.TLS, ClientKind.CERT,
+        ClientKind.CERT, ClientKind.TLS, ClientKind.PLAIN, ClientKind.CERT_NON_ASCII,
+        ClientKind.CERT, ClientKind.PLAIN, ClientKind.TLS, ClientKind.CERT_NON_ASCII,
+        ClientKind.CERT,
     };
 
     Map<ClientKind, Connection> conns = new HashMap<>();

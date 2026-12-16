@@ -317,15 +317,24 @@ generate_ysql_cert() {
   local dir="$1"
   local prefix="$2"
   local use_intermediate_ca="${3:-false}"
+  local common_name="${4:-yugabyte}"
+
+  # The existing certificates keep their subject exactly as it was encoded before the common name
+  # became a parameter.
+  local utf8_options=""
+  if [[ "$common_name" != "yugabyte" ]]; then
+    utf8_options=$'utf8=yes\nstring_mask=utf8only'
+  fi
 
   cat > "$dir/$prefix.conf" <<-EOT
 [ req ]
 prompt=no
+$utf8_options
 distinguished_name=yugabyte_distinguished_name
 
 [ yugabyte_distinguished_name ]
 organizationName = YugaByte
-commonName = yugabyte
+commonName = $common_name
 EOT
 
   generate_cert "$dir" "$prefix" "$use_intermediate_ca"
@@ -377,6 +386,9 @@ generate_test_certificates() {
   # of ssl_crl_file and ssl_crl_dir can attribute a rejected handshake to revocation alone.
   generate_ysql_cert "$temp_dir/CA1" ysql_revoked
   generate_crl "$temp_dir/CA1" ysql_revoked
+  # A client certificate whose subject is not ASCII, to test that the names reported from it
+  # survive being passed around as text.
+  generate_ysql_cert "$temp_dir/CA1" ysql_non_ascii "false" "yügabyte"
 
   cp "$temp_dir/CA1/ca.crt" \
      "$temp_dir/CA1/ca.crl" \
@@ -388,6 +400,9 @@ generate_test_certificates() {
      "$temp_dir/CA1/ysql_revoked.crt" \
      "$temp_dir/CA1/ysql_revoked.key" \
      "$temp_dir/CA1/ysql_revoked.key.der" \
+     "$temp_dir/CA1/ysql_non_ascii.crt" \
+     "$temp_dir/CA1/ysql_non_ascii.key" \
+     "$temp_dir/CA1/ysql_non_ascii.key.der" \
      "$out_dir/"
 
   # OpenSSL only finds a CRL in a directory under its hashed name, which is what `openssl rehash`
