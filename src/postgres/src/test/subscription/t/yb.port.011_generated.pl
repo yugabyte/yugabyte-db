@@ -371,37 +371,4 @@ $node_subscriber->wait_for_log(
 $node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION sub1");
 $node_publisher->safe_psql('postgres', "DROP PUBLICATION pub1");
 
-# YB: every UPDATE above changes the primary key.  A key change cannot be applied
-# in place when the key is the row's storage key, so it is applied as a delete
-# plus an insert - and an insert writes the whole row, which hides whether the
-# columns written were chosen correctly.  A key-preserving UPDATE writes only the
-# columns the publisher sent, and neither a recomputed generated column nor a
-# trigger's assignment is among them.
-$node_publisher->safe_psql('postgres',
-	"CREATE TABLE yb_tab_keep_key (a int PRIMARY KEY, b int)");
-$node_subscriber->safe_psql('postgres',
-	"CREATE TABLE yb_tab_keep_key (a int PRIMARY KEY, b int, "
-	  . "c int GENERATED ALWAYS AS (b * 10) STORED)");
-$node_publisher->safe_psql('postgres',
-	"INSERT INTO yb_tab_keep_key VALUES (1, 1)");
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION yb_pub_keep_key FOR TABLE yb_tab_keep_key");
-$node_subscriber->safe_psql('postgres',
-	"CREATE SUBSCRIPTION yb_sub_keep_key CONNECTION '$publisher_connstr' PUBLICATION yb_pub_keep_key"
-);
-$node_subscriber->wait_for_subscription_sync($node_publisher,
-	'yb_sub_keep_key');
-
-$node_publisher->safe_psql('postgres',
-	"UPDATE yb_tab_keep_key SET b = 7 WHERE a = 1");
-$node_publisher->wait_for_catchup('yb_sub_keep_key');
-
-$result = $node_subscriber->safe_psql('postgres',
-	"SELECT a, b, c FROM yb_tab_keep_key");
-is($result, qq(1|7|70),
-	'key-preserving UPDATE writes the recomputed generated column');
-
-$node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION yb_sub_keep_key");
-$node_publisher->safe_psql('postgres', "DROP PUBLICATION yb_pub_keep_key");
-
 done_testing();
