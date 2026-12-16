@@ -2640,10 +2640,14 @@ TEST_F(PgLocalCatalogReadTest, CacheMissIsNotSentToMaster) {
   ASSERT_OK(cdb_conn.Execute("SET parallel_setup_cost = 0"));
   ASSERT_OK(cdb_conn.Execute("SET parallel_tuple_cost = 0"));
   const auto reads_before_parallel = MasterReadRpcs();
-  const auto plan = ASSERT_RESULT(cdb_conn.FetchAllAsString(
-      "EXPLAIN (ANALYZE, COSTS OFF) SELECT COUNT(*) FROM parallel_t"));
-  ASSERT_STR_CONTAINS(plan, "Workers Launched");
-  ASSERT_STR_NOT_CONTAINS(plan, "Workers Launched: 0");
+  auto plan = ASSERT_RESULT(cdb_conn.FetchRow<JsonDocument>(
+      "EXPLAIN (ANALYZE, COSTS OFF, FORMAT JSON) SELECT COUNT(*) FROM parallel_t"));
+  // The Gather node is below the node that adds up the workers' counts.
+  auto node = plan.Root()[0]["Plan"];
+  while (ASSERT_RESULT(node["Node Type"].GetString()) != "Gather") {
+    node = node["Plans"][0];
+  }
+  ASSERT_GT(ASSERT_RESULT(node["Workers Launched"].GetInt32()), 0);
   ASSERT_EQ(MasterReadRpcs(), reads_before_parallel);
 
   // The two checks below run on a connection that talks to the tserver through shared memory and
