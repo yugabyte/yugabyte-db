@@ -5,7 +5,6 @@
 package configuration
 
 import (
-	"fmt"
 	"os"
 
 	"github.com/sirupsen/logrus"
@@ -50,11 +49,8 @@ var describeConfigurationAlertCmd = &cobra.Command{
 		alerts := findAlertConfigurationsByName(authAPI, alertName, "Describe")
 
 		if len(alerts) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No alert policies with name: %s found\n", alertName),
-					formatter.RedColor),
-			)
+			logrus.Fatal(formatter.Colorize(
+				noAlertPolicyError(alertName).Error()+"\n", formatter.RedColor))
 		}
 
 		if util.IsOutputType(formatter.TableFormatKey) {

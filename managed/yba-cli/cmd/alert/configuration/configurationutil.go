@@ -75,8 +75,7 @@ func uniqueAlertConfiguration(
 ) (ybaclient.AlertConfiguration, error) {
 	switch len(alerts) {
 	case 0:
-		return ybaclient.AlertConfiguration{},
-			fmt.Errorf("no alert policy with name: %s found", name)
+		return ybaclient.AlertConfiguration{}, noAlertPolicyError(name)
 	case 1:
 		return alerts[0], nil
 	}
@@ -87,6 +86,11 @@ func uniqueAlertConfiguration(
 	return ybaclient.AlertConfiguration{}, fmt.Errorf(
 		"%d alert policies have the name %s, UUIDs: %s",
 		len(alerts), name, strings.Join(uuids, ", "))
+}
+
+// noAlertPolicyError is the "not found" error of every alert policy command.
+func noAlertPolicyError(name string) error {
+	return fmt.Errorf("no alert policy with name: %s found", name)
 }
 
 // findAlertConfigurationByName returns the one alert policy named name, and exits when the
