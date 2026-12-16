@@ -21,6 +21,13 @@ properties:
     type: string
     format: uuid
     readOnly: true
+  aeon_integration_uuid:
+    description: |
+      The Aeon integration that maintains this endpoint. Such an endpoint can only be changed or
+      deleted through its integration. Unset for an endpoint a user configured.
+    type: string
+    format: uuid
+    readOnly: true
   universe_uuids:
     description: Universes currently registered in online mode against this endpoint.
     type: array

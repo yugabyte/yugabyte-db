@@ -9,6 +9,7 @@ import static org.hamcrest.Matchers.notNullValue;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
@@ -32,6 +33,7 @@ import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
 import org.junit.Before;
 import org.junit.Test;
+import play.libs.Json;
 
 /**
  * Covers what {@link PACollectorSync} does with export configs, which is the part that decides how
@@ -85,6 +87,34 @@ public class PACollectorSyncTest extends FakeDBApplication {
       // collector dial the destination, so a quiet tick has to stay quiet.
       sync.initialize(customer);
       assertThat(server.getRequestCount() - baseline, equalTo(2));
+    }
+  }
+
+  /** An Aeon integration's endpoint carries a bearer token, which Perf Advisor knows as TOKEN. */
+  @Test
+  public void testATokenEndpointIsPushedAsTokenCredentials() throws Exception {
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      PACollector collector = registerCollector(server);
+      PerfAdvisorEndpoint endpoint = createEndpoint("aeon-prod");
+      PaEndpointAuth token = new PaEndpointAuth();
+      token.setType(PaEndpointAuthType.TOKEN);
+      token.setPassword("integration-key");
+      endpoint.setCollectionAuth(token);
+      endpoint.setMetricsAuth(token);
+      endpoint.update();
+      registerUniverse(collector, endpoint);
+
+      server.enqueue(new MockResponse().setBody("{}"));
+      server.enqueue(new MockResponse().setBody(EMPTY_LIST));
+      sync.initialize(customer);
+
+      String body = server.takeRequest().getBody().readUtf8();
+      JsonNode spec = Json.parse(body);
+      assertThat(spec.at("/collection/credentials/type").asText(), equalTo("TOKEN"));
+      assertThat(spec.at("/collection/credentials/token").asText(), equalTo("integration-key"));
+      assertThat(spec.at("/metrics/credentials/type").asText(), equalTo("TOKEN"));
+      assertThat(spec.at("/metrics/credentials/token").asText(), equalTo("integration-key"));
     }
   }
 

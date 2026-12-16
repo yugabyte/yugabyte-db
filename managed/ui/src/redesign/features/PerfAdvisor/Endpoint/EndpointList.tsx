@@ -20,6 +20,7 @@ import {
   useDeletePerfAdvisorEndpoint,
   useListPerfAdvisorEndpoints
 } from '../../../../v2/api/perf-advisor-endpoint/perf-advisor-endpoint';
+import { useListAeonIntegrations } from '../../../../v2/api/aeon-integration/aeon-integration';
 import {
   PerfAdvisorEndpoint,
   PerfAdvisorEndpointMetricsType
@@ -42,6 +43,8 @@ interface EndpointRow {
   metricsType: string;
   universeUuids: string[];
   universeNames: string[];
+  /** The Aeon integration that maintains the endpoint, which only it may change. */
+  managedBy: string | null;
   endpoint: PerfAdvisorEndpoint;
 }
 
@@ -68,6 +71,7 @@ export const EndpointList = () => {
   const [deletedEndpoint, setDeletedEndpoint] = useState<PerfAdvisorEndpoint | null>(null);
 
   const { data: endpoints = [], isLoading, isError } = useListPerfAdvisorEndpoints();
+  const { data: aeonIntegrations = [], isLoading: isAeonListLoading } = useListAeonIntegrations();
   const { data: universeList = [], isLoading: isUniverseListLoading } = useQuery(
     universeQueryKey.ALL,
     () => api.fetchUniverseList()
@@ -92,11 +96,14 @@ export const EndpointList = () => {
   if (isError) {
     return <YBErrorIndicator customErrorMessage={t('fetchFailed')} />;
   }
-  if (isLoading || isUniverseListLoading) {
+  if (isLoading || isUniverseListLoading || isAeonListLoading) {
     return <YBLoading />;
   }
 
   const universeNameByUuid = new Map(universeList.map((u) => [u.universeUUID, u.name]));
+  const aeonNameByUuid = new Map(
+    aeonIntegrations.map((integration) => [integration.info?.uuid, integration.spec?.name ?? ''])
+  );
 
   const endpointRows: EndpointRow[] = endpoints.map((endpoint) => ({
     uuid: endpoint.info?.uuid ?? '',
@@ -109,6 +116,10 @@ export const EndpointList = () => {
     universeNames: (endpoint.info?.universe_uuids ?? [])
       .map((uuid) => universeNameByUuid.get(uuid) ?? uuid)
       .sort((a, b) => a.localeCompare(b)),
+    managedBy: endpoint.info?.aeon_integration_uuid
+      ? (aeonNameByUuid.get(endpoint.info.aeon_integration_uuid) ??
+        endpoint.info.aeon_integration_uuid)
+      : null,
     endpoint
   }));
 
@@ -144,32 +155,38 @@ export const EndpointList = () => {
     );
   };
 
-  const formatActions = (_: unknown, row: EndpointRow) => (
-    <Dropdown id="table-actions-dropdown" pullRight onClick={(e) => e.stopPropagation()}>
-      <Dropdown.Toggle noCaret>
-        <img src={EllipsisIcon} alt="more" className="ellipsis-icon" />
-      </Dropdown.Toggle>
-      <Dropdown.Menu>
-        <MenuItem
-          eventKey="1"
-          onSelect={() => openEditDialog(row.endpoint)}
-          data-testid="EndpointList-EditConfiguration"
-        >
-          <YBLabelWithIcon icon="fa fa-pencil">{t('editEndpoint')}</YBLabelWithIcon>
-        </MenuItem>
-        <MenuItem
-          eventKey="2"
-          onSelect={() => setDeletedEndpoint(row.endpoint)}
-          data-testid="EndpointList-DeleteConfiguration"
-          // YBA refuses while a universe still forwards here, so the row says so up front rather
-          // than surfacing it as a failed request.
-          disabled={row.universeUuids.length > 0}
-        >
-          <YBLabelWithIcon icon="fa fa-trash">{t('deleteEndpoint')}</YBLabelWithIcon>
-        </MenuItem>
-      </Dropdown.Menu>
-    </Dropdown>
-  );
+  const formatActions = (_: unknown, row: EndpointRow) =>
+    row.managedBy !== null ? (
+      // Its integration owns it: YBA refuses edits and deletes made here.
+      <YBTooltip title={t('managedByAeon', { name: row.managedBy })}>
+        <i className="fa fa-lock" data-testid="EndpointList-ManagedByAeon" />
+      </YBTooltip>
+    ) : (
+      <Dropdown id="table-actions-dropdown" pullRight onClick={(e) => e.stopPropagation()}>
+        <Dropdown.Toggle noCaret>
+          <img src={EllipsisIcon} alt="more" className="ellipsis-icon" />
+        </Dropdown.Toggle>
+        <Dropdown.Menu>
+          <MenuItem
+            eventKey="1"
+            onSelect={() => openEditDialog(row.endpoint)}
+            data-testid="EndpointList-EditConfiguration"
+          >
+            <YBLabelWithIcon icon="fa fa-pencil">{t('editEndpoint')}</YBLabelWithIcon>
+          </MenuItem>
+          <MenuItem
+            eventKey="2"
+            onSelect={() => setDeletedEndpoint(row.endpoint)}
+            data-testid="EndpointList-DeleteConfiguration"
+            // YBA refuses while a universe still forwards here, so the row says so up front rather
+            // than surfacing it as a failed request.
+            disabled={row.universeUuids.length > 0}
+          >
+            <YBLabelWithIcon icon="fa fa-trash">{t('deleteEndpoint')}</YBLabelWithIcon>
+          </MenuItem>
+        </Dropdown.Menu>
+      </Dropdown>
+    );
 
   const inUseCount = (deletedEndpoint?.info?.universe_uuids ?? []).length;
 
@@ -195,7 +212,13 @@ export const EndpointList = () => {
           <Box mt={4} width="100%" height="100%">
             <YBTable
               data={endpointRows}
-              options={{ onRowClick: (row: EndpointRow) => openEditDialog(row.endpoint) }}
+              options={{
+                onRowClick: (row: EndpointRow) => {
+                  if (row.managedBy === null) {
+                    openEditDialog(row.endpoint);
+                  }
+                }
+              }}
               hover
               pagination
             >

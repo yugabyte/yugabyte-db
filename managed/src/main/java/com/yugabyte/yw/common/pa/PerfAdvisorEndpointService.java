@@ -3,6 +3,7 @@
 package com.yugabyte.yw.common.pa;
 
 import static play.mvc.Http.Status.BAD_REQUEST;
+import static play.mvc.Http.Status.CONFLICT;
 
 import com.yugabyte.yw.common.BeanValidator;
 import com.yugabyte.yw.common.PlatformServiceException;
@@ -108,6 +109,11 @@ public class PerfAdvisorEndpointService {
 
   @Transactional
   public PerfAdvisorEndpoint update(PerfAdvisorEndpoint endpoint) {
+    requireUserManaged(endpoint);
+    return updateInternal(endpoint);
+  }
+
+  private PerfAdvisorEndpoint updateInternal(PerfAdvisorEndpoint endpoint) {
     validate(endpoint);
     endpoint.setUpdateTime(new Date());
     validateAgainstDestination(endpoint);
@@ -121,6 +127,93 @@ public class PerfAdvisorEndpointService {
   @Transactional
   public void delete(UUID customerUuid, UUID uuid) {
     PerfAdvisorEndpoint endpoint = getOrBadRequest(customerUuid, uuid);
+    requireUserManaged(endpoint);
+    deleteInternal(endpoint);
+  }
+
+  /** Refuses a change to an endpoint an Aeon integration maintains through the endpoint API. */
+  public void requireUserManaged(PerfAdvisorEndpoint endpoint) {
+    if (endpoint.getAeonIntegrationUuid() != null) {
+      throw new PlatformServiceException(
+          CONFLICT,
+          "Perf Advisor Endpoint '"
+              + endpoint.getName()
+              + "' is managed by Aeon integration "
+              + endpoint.getAeonIntegrationUuid()
+              + "; change the integration instead");
+    }
+  }
+
+  /**
+   * Creates the endpoint an Aeon integration maintains, probing it like any other: the probe is the
+   * first time a collector presents the integration's key to YBM.
+   */
+  @Transactional
+  public PerfAdvisorEndpoint createManaged(PerfAdvisorEndpoint endpoint) {
+    if (endpoint.getAeonIntegrationUuid() == null) {
+      throw new IllegalArgumentException("Not an Aeon integration's endpoint");
+    }
+    return create(endpoint);
+  }
+
+  /** Updates an Aeon integration's endpoint after the integration changed, probing it first. */
+  @Transactional
+  public PerfAdvisorEndpoint updateManaged(PerfAdvisorEndpoint endpoint) {
+    return updateInternal(endpoint);
+  }
+
+  /**
+   * Gives an Aeon integration's endpoint a new key: stored, then pushed to every collector that
+   * uses it. Not probed: a YBM that cannot be reached right now must not keep a fresh key from
+   * being stored, and the old key stays valid until the caller sees every collector has the new
+   * one.
+   *
+   * @return whether every collector using the endpoint now holds the new key
+   */
+  public boolean replaceManagedCredentials(PerfAdvisorEndpoint endpoint, PaEndpointAuth auth) {
+    endpoint.setMetricsAuth(auth);
+    endpoint.setCollectionAuth(auth);
+    endpoint.setUpdateTime(new Date());
+    endpoint.update();
+    return pushToAllCollectorsUsing(endpoint);
+  }
+
+  /**
+   * Pushes the endpoint to every collector that has a universe using it.
+   *
+   * @return false if any collector could not be reached or refused it
+   */
+  public boolean pushToAllCollectorsUsing(PerfAdvisorEndpoint endpoint) {
+    Map<UUID, PACollector> byUuid =
+        collectors(endpoint.getCustomerUUID()).stream()
+            .collect(Collectors.toMap(PACollector::getUuid, c -> c));
+    boolean all = true;
+    for (UUID collectorUuid : collectorsUsing(endpoint)) {
+      PACollector collector = byUuid.get(collectorUuid);
+      if (collector == null) {
+        continue;
+      }
+      try {
+        push(collector, endpoint);
+      } catch (Exception e) {
+        all = false;
+        log.warn(
+            "Failed to push Perf Advisor Endpoint {} to collector {}",
+            endpoint.getUuid(),
+            collectorUuid,
+            e);
+      }
+    }
+    return all;
+  }
+
+  /** Deletes an Aeon integration's endpoint, refused like any other while universes use it. */
+  @Transactional
+  public void deleteManaged(PerfAdvisorEndpoint endpoint) {
+    deleteInternal(endpoint);
+  }
+
+  private void deleteInternal(PerfAdvisorEndpoint endpoint) {
     List<Universe> inUse = universesUsing(endpoint);
     if (!inUse.isEmpty()) {
       throw new PlatformServiceException(
@@ -132,7 +225,7 @@ public class PerfAdvisorEndpointService {
     }
     // Best effort: with no universe pointing at it no collector should still hold it, and a
     // collector that is down must not block removing a YBA-side record.
-    for (PACollector collector : collectors(customerUuid)) {
+    for (PACollector collector : collectors(endpoint.getCustomerUUID())) {
       try {
         client.deleteExportConfig(collector, endpoint.getUuid());
       } catch (Exception e) {
@@ -259,10 +352,17 @@ public class PerfAdvisorEndpointService {
   private void validate(PerfAdvisorEndpoint endpoint) {
     beanValidator.validate(endpoint);
 
-    if (endpoint.getType() == PerfAdvisorEndpointType.PA_ONLINE) {
+    // A PA_ONLINE endpoint's addresses and key come from its Aeon integration, so only an
+    // integration can make one.
+    if ((endpoint.getType() == PerfAdvisorEndpointType.PA_ONLINE)
+        != (endpoint.getAeonIntegrationUuid() != null)) {
       beanValidator
           .error()
-          .forField("type", "PA_ONLINE endpoints are not supported yet")
+          .forField(
+              "type",
+              endpoint.getType() == PerfAdvisorEndpointType.PA_ONLINE
+                  ? "PA_ONLINE endpoints are created by adding an Aeon integration"
+                  : "an Aeon integration's endpoint must be PA_ONLINE")
           .throwError();
     }
     if (StringUtils.isEmpty(endpoint.getName())) {
@@ -285,6 +385,11 @@ public class PerfAdvisorEndpointService {
   }
 
   private void validateAuth(PaEndpointAuth auth, String field) {
+    if (auth != null
+        && auth.getType() == PaEndpointAuthType.TOKEN
+        && StringUtils.isEmpty(auth.getPassword())) {
+      beanValidator.error().forField(field + ".password", "is required for a token").throwError();
+    }
     if (auth == null || auth.getType() != PaEndpointAuthType.BASIC) {
       return;
     }
@@ -302,9 +407,11 @@ public class PerfAdvisorEndpointService {
     }
     return new PerfAdvisorClient.ExportAuth()
         .setType(
-            auth.getType() == PaEndpointAuthType.BASIC
-                ? PerfAdvisorClient.ExportAuthType.basic
-                : PerfAdvisorClient.ExportAuthType.none)
+            switch (auth.getType()) {
+              case BASIC -> PerfAdvisorClient.ExportAuthType.basic;
+              case TOKEN -> PerfAdvisorClient.ExportAuthType.token;
+              case NONE -> PerfAdvisorClient.ExportAuthType.none;
+            })
         .setUsername(auth.getUsername())
         .setPassword(auth.getPassword());
   }

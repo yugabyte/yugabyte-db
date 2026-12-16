@@ -1,0 +1,71 @@
+title: AeonIntegrationInfo
+description: |
+  AeonIntegrationInfo
+
+  System generated, read-only properties of an Aeon integration. Part of AeonIntegration.
+type: object
+required:
+  - uuid
+properties:
+  uuid:
+    description: UUID of the integration in YugabyteDB Anywhere.
+    type: string
+    format: uuid
+    readOnly: true
+  customer_uuid:
+    description: UUID of the customer that owns the integration.
+    type: string
+    format: uuid
+    readOnly: true
+  ybm_account_id:
+    description: 'YugabyteDB Aeon account, read from the service key.'
+    type: string
+    format: uuid
+    readOnly: true
+  ybm_project_id:
+    description: 'YugabyteDB Aeon project, read from the service key.'
+    type: string
+    format: uuid
+    readOnly: true
+  ybm_integration_id:
+    description: 'The YugabyteDB Anywhere integration in YugabyteDB Aeon, read from the service key.'
+    type: string
+    format: uuid
+    readOnly: true
+  effective_ingest_url:
+    description: 'Where collectors push data to, from ingest_url or derived from ybm_url.'
+    type: string
+    readOnly: true
+  perf_advisor_endpoint_uuid:
+    description: |
+      The Perf Advisor Endpoint the integration maintains. Register a universe in online mode
+      against it to send its Perf Advisor data to YugabyteDB Aeon.
+    type: string
+    format: uuid
+    readOnly: true
+  ingest_keys:
+    description: 'The integration keys YugabyteDB Anywhere holds, oldest first.'
+    type: array
+    items:
+      $ref: "./AeonIngestKeyInfo.yaml"
+    readOnly: true
+  last_error:
+    description: |
+      Why the last attempt to replace or revoke an integration key failed. Unset once one succeeds.
+    type: string
+    readOnly: true
+  last_error_time:
+    description: When last_error happened.
+    type: string
+    format: date-time
+    readOnly: true
+  create_time:
+    description: Creation time.
+    type: string
+    format: date-time
+    readOnly: true
+  update_time:
+    description: Time of the last change.
+    type: string
+    format: date-time
+    readOnly: true
