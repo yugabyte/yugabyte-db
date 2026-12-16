@@ -3,6 +3,7 @@
 package com.yugabyte.yw.commissioner.tasks.subtasks;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -79,5 +80,39 @@ public class ManageCloudFederationSelectTargetTest {
     assertFails("node-1: the cloud it runs on could not be determined", null, false, GCS, S3);
     assertFails(
         "more than one federated target it can use (gcp, gcp)", CloudType.aws, false, GCS, GCS);
+  }
+
+  @Test
+  public void testOnPremNodeOnOciWithoutIdentityDomainIsSkipped() {
+    String domain = "https://idcs-abc123.identity.oraclecloud.com";
+    assertTrue(
+        ManageCloudFederation.skipsOciNodeWithoutIdentityDomain(
+            CloudType.onprem, CloudType.oci, null));
+    assertFalse(
+        ManageCloudFederation.skipsOciNodeWithoutIdentityDomain(
+            CloudType.onprem, CloudType.oci, domain));
+    // An OCI provider's own nodes are never skipped, and neither is an on-prem node elsewhere.
+    assertFalse(
+        ManageCloudFederation.skipsOciNodeWithoutIdentityDomain(
+            CloudType.oci, CloudType.oci, null));
+    assertFalse(
+        ManageCloudFederation.skipsOciNodeWithoutIdentityDomain(
+            CloudType.onprem, CloudType.aws, null));
+  }
+
+  @Test
+  public void testAwsNodeUnderGcpTargetForOciNodesFails() {
+    String message =
+        assertThrows(
+                IllegalStateException.class,
+                () ->
+                    ManageCloudFederation.failIfAwsNodeHasGcpTargetForOciNodes(
+                        "node-1", CloudType.aws, GCS, true))
+            .getMessage();
+    assertTrue(message, message.contains("gcp target is for OCI nodes"));
+    // Allowed: an ordinary gcp target, another source, or another target cloud.
+    ManageCloudFederation.failIfAwsNodeHasGcpTargetForOciNodes("node-1", CloudType.aws, GCS, false);
+    ManageCloudFederation.failIfAwsNodeHasGcpTargetForOciNodes("node-1", CloudType.oci, GCS, true);
+    ManageCloudFederation.failIfAwsNodeHasGcpTargetForOciNodes("node-1", CloudType.aws, S3, true);
   }
 }

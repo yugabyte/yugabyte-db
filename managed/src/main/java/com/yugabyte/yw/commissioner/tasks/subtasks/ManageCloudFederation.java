@@ -100,10 +100,8 @@ public class ManageCloudFederation extends NodeTaskBase {
             ? detectAndPersistPhysicalCloud(universe, node)
             : providerCloud;
     Provider provider = Util.getProviderForNode(node, cluster);
-    if (providerCloud == CloudType.onprem
-        && sourceCloud == CloudType.oci
-        && CloudInfoInterface.getOciIdentityDomainUrl(provider) == null) {
-      // Optional on-prem, so a node on OCI under a provider without it is left unfederated.
+    if (skipsOciNodeWithoutIdentityDomain(
+        providerCloud, sourceCloud, CloudInfoInterface.getOciIdentityDomainUrl(provider))) {
       log.warn(
           "Skipping cloud federation on {}: it runs on OCI but its provider has no OCI identity"
               + " domain URL",
@@ -128,15 +126,11 @@ public class ManageCloudFederation extends NodeTaskBase {
           configuredTargetClouds(taskParams().targets));
       return;
     }
-    if (sourceCloud == CloudType.aws
-        && target.targetCloud == CloudType.gcp
-        && CloudInfoInterface.isGcpTargetForOciNodes(provider)) {
-      throw new IllegalStateException(
-          String.format(
-              "Node %s runs on AWS, but its provider's gcp target is for OCI nodes (the provider"
-                  + " has an OCI identity domain URL). Put AWS nodes under a separate provider.",
-              taskParams().nodeName));
-    }
+    failIfAwsNodeHasGcpTargetForOciNodes(
+        taskParams().nodeName,
+        sourceCloud,
+        target,
+        CloudInfoInterface.isGcpTargetForOciNodes(provider));
     if (sourceCloud == CloudType.oci && !nodeAgent.isOnYbaVersion()) {
       // An older node-agent ignores the OCI source and reports success on credentials that fail.
       throw new IllegalStateException(
@@ -155,6 +149,39 @@ public class ManageCloudFederation extends NodeTaskBase {
         nodeAgentRpcPayload.setupConfigureCloudFederationBits(
             universe, node, taskParams(), sourceCloud, target, nodeAgent),
         NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER);
+  }
+
+  /**
+   * True for an on-prem node found on OCI whose provider has no identity domain URL: that URL is
+   * optional on-prem, so such a node is left unfederated.
+   */
+  static boolean skipsOciNodeWithoutIdentityDomain(
+      CloudType providerCloud,
+      @Nullable CloudType sourceCloud,
+      @Nullable String identityDomainUrl) {
+    return providerCloud == CloudType.onprem
+        && sourceCloud == CloudType.oci
+        && identityDomainUrl == null;
+  }
+
+  /**
+   * A gcp target for OCI nodes carries an OCI OIDC audience, which an AWS node cannot use; failing
+   * beats writing credentials that cannot work.
+   */
+  static void failIfAwsNodeHasGcpTargetForOciNodes(
+      String nodeName,
+      CloudType sourceCloud,
+      CrossCloudFederationTarget target,
+      boolean gcpTargetIsForOciNodes) {
+    if (sourceCloud == CloudType.aws
+        && target.targetCloud == CloudType.gcp
+        && gcpTargetIsForOciNodes) {
+      throw new IllegalStateException(
+          String.format(
+              "Node %s runs on AWS, but its provider's gcp target is for OCI nodes (the provider"
+                  + " has an OCI identity domain URL). Put AWS nodes under a separate provider.",
+              nodeName));
+    }
   }
 
   /**
