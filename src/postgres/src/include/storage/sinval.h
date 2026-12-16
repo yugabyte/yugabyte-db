@@ -184,6 +184,32 @@ typedef struct
 } SharedInvalRelSyncMsg;
 #define YbSharedInvalRelSyncMsgVersion 0
 
+/*
+ * YB: Not an invalidation. A DDL transaction that held global object locks
+ * puts one first in the message list of its catalog version. Such a DDL waited
+ * for every conflicting lock, so a transaction may apply the list in the
+ * middle of its life. A list without one comes from a DDL that took no object
+ * locks (an autonomous DDL): see YbWithholdCatalogInvalidation and
+ * YbCheckUnlockedDdlsAgainstHeldLocks.
+ *
+ * The id is far from upstream's so that a new upstream message type does not
+ * collide with it. The tserver tells a marked list by this first byte
+ * (kYBCLockedDdlInvalMessageId).
+ */
+#define YB_SHAREDINVALLOCKEDDDL_ID	(-100)
+
+typedef struct
+{
+	int8		id;				/* type field --- must be first */
+	int8		yb_version;		/* version of this type (id) of message ---
+								 * must be second */
+	pid_t		yb_sender_pid;	/* ID of a process which sent the message ---
+								 * must be third */
+	bool		full_invalidation;	/* the DDL had too many messages to
+									 * list, invalidate everything */
+} YbSharedInvalLockedDdlMsg;
+#define YbSharedInvalLockedDdlMsgVersion 0
+
 typedef union
 {
 	int8		id;				/* type field --- must be first */
@@ -195,6 +221,9 @@ typedef union
 	SharedInvalRelmapMsg rm;
 	SharedInvalSnapshotMsg sn;
 	SharedInvalRelSyncMsg rs;
+
+	/* YB fields */
+	YbSharedInvalLockedDdlMsg yb_ld;
 } SharedInvalidationMessage;
 
 

@@ -4967,6 +4967,51 @@ YBRefreshCacheWrapperImpl(uint64_t catalog_master_version, bool is_retry,
 				reason = 4;
 		}
 	}
+
+	/*
+	 * A refresh in the middle of a transaction is safe only if every DDL it
+	 * picks up held global object locks, and so waited for this transaction's
+	 * locks. The tserver says whether that holds for the whole range, also
+	 * when it no longer has the messages, so ask it in that case too.
+	 */
+	if (!full_refresh_allowed && reason != 3 && YBCPgUsingObjectLocksLocally())
+	{
+		if (reason == 2)
+			HandleYBStatus(YBCGetTserverCatalogMessageLists(MyDatabaseId,
+															local_catalog_version,
+															num_catalog_versions,
+															&message_lists));
+		if (!message_lists.all_from_locked_ddls)
+		{
+			if (!YBCUsingObjectLocksGloballyForCurrentTxn())
+			{
+				YbWithholdCatalogInvalidation();
+				return false;
+			}
+			YbCheckUnlockedDdlsAgainstHeldLocks(message_lists.num_lists > 0 ?
+												&message_lists : NULL);
+		}
+
+		/*
+		 * The invalidation goes ahead, by messages or by a full invalidation.
+		 * In the legacy mode the entries it drops are reloaded at one catalog
+		 * read time, so pin that time now, with a read of the master's catalog
+		 * version. A newer version there is a DDL that committed after the
+		 * check above, and the reloads would pick up its changes too. Withhold
+		 * then: nothing is invalidated yet.
+		 */
+		if (YBCIsLegacyModeForCatalogOps())
+		{
+			Assert(!YBCUsingObjectLocksGloballyForCurrentTxn());
+			YBCPgResetCatalogReadTime();
+			if (YbGetMasterCatalogVersion() > shared_catalog_version)
+			{
+				YbWithholdCatalogInvalidation();
+				return false;
+			}
+		}
+	}
+
 	if (message_lists.num_lists > 0)
 	{
 		YbResetNeedInvalidateAllTableCache();

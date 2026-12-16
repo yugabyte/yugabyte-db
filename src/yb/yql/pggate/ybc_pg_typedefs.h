@@ -1102,11 +1102,18 @@ typedef struct {
   size_t num_bytes;
 } YbcCatalogMessageList;
 
+// The first byte of a YbcCatalogMessageList from a DDL that held global object locks: the id of
+// the marker message it starts with (YB_SHAREDINVALLOCKEDDDL_ID in sinval.h).
+static const int8_t kYBCLockedDdlInvalMessageId = -100;
+
 // A list of YbcCatalogMessageList associated with a consecutive list of catalog versions
 // for a given database.
 typedef struct {
   YbcCatalogMessageList* message_lists;
   int num_lists;
+  // Whether every catalog version asked for comes from a DDL that held global object locks. Set
+  // also when message_lists is empty.
+  bool all_from_locked_ddls;
 } YbcCatalogMessageLists;
 
 typedef struct {

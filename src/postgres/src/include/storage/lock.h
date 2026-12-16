@@ -476,6 +476,7 @@ extern bool VirtualXactLock(VirtualTransactionId vxid, bool wait);
 
 extern bool YbLockHeldOnObjectBySession(const LOCKTAG *locktag);
 extern bool YbProcHasLockManagerState(PGPROC *proc);
+extern bool YbLockClearedByMe(const LOCKTAG *locktag);
 #ifdef USE_ASSERT_CHECKING
 extern int	YbGetNumTxnLocks();
 #endif

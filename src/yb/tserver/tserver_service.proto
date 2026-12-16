@@ -623,6 +623,9 @@ message GetTserverCatalogMessageListsResponsePB {
   // Error message, if any.
   optional TabletServerErrorPB error = 1;
   repeated TServerDBCatalogMessageListInfo entries = 2;
+  // Whether every catalog version asked for comes from a DDL that held global object locks. Set
+  // also when entries is empty, and false when the tserver does not know.
+  optional bool all_from_locked_ddls = 3;
 }
 
 message TriggerRelcacheInitConnectionRequestPB {

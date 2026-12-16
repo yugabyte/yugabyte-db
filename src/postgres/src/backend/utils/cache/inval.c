@@ -1108,12 +1108,14 @@ YbMaybeRefreshCache(void)
 	 */
 	if (YBCIsSysTablePrefetchingStarted() || yb_refresh_cache_in_progress ||
 		local_catalog_version >= shared_catalog_version ||
-		YbIsCatalogPinnedToReadTime())
+		YbIsCatalogPinnedToReadTime() || YbIsCatalogInvalidationWithheld())
 	{
 		elog(DEBUG2,
-			 "YbMaybeRefreshCache: prefetch_started=%d, shared = %" PRIu64 " local=%" PRIu64 " in_progress=%d pinned_to_read_time=%d",
+			 "YbMaybeRefreshCache: prefetch_started=%d, shared = %" PRIu64 " local=%" PRIu64 " in_progress=%d "
+			 "pinned_to_read_time=%d, invalidation_withheld=%d",
 			 YBCIsSysTablePrefetchingStarted(), shared_catalog_version, local_catalog_version,
-			 yb_refresh_cache_in_progress, YbIsCatalogPinnedToReadTime());
+			 yb_refresh_cache_in_progress, YbIsCatalogPinnedToReadTime(),
+			 YbIsCatalogInvalidationWithheld());
 		return;
 	}
 
@@ -1129,16 +1131,13 @@ YbMaybeRefreshCache(void)
 	yb_refresh_cache_in_progress = true;
 	PG_TRY();
 	{
-		if (YBCIsLegacyModeForCatalogOps())
-			YBCPgResetCatalogReadTime();
-
 		if (YBRefreshCacheUsingInvalMsgs())
 		{
 			elog(DEBUG1,
 				 "AcceptInvalidationMessages: updated via inval msgs to %" PRIu64,
 				 YbGetCatalogCacheVersion());
 		}
-		else if (!am_walsender)
+		else if (!am_walsender && !YbIsCatalogInvalidationWithheld())
 		{
 			/*
 			 * YB: We could not update to this version via inval msgs.
@@ -1544,6 +1543,14 @@ YbLogInvalidationMessages(const SharedInvalidationMessage *msgs, int nmsgs)
 						 msgs[i].rs.dbId,
 						 msgs[i].rs.relid);
 					break;
+				case YB_SHAREDINVALLOCKEDDDL_ID:
+					elog(DEBUG1, "msgs[%d]: id=%d yb_version=%d yb_sender_pid=%d full_invalidation=%d",
+						 i,
+						 msgs[i].id,
+						 msgs[i].yb_ld.yb_version,
+						 msgs[i].yb_ld.yb_sender_pid,
+						 msgs[i].yb_ld.full_invalidation);
+					break;
 			}
 		}
 }
@@ -1583,6 +1590,9 @@ YbCanApplyMessage(const SharedInvalidationMessage *msg)
 			return msg->sn.yb_version == YbSharedInvalSnapshotMsgVersion;
 		case SHAREDINVALRELSYNC_ID:
 			return msg->rs.yb_version == YbSharedInvalRelSyncMsgVersion;
+		case YB_SHAREDINVALLOCKEDDDL_ID:
+			return msg->yb_ld.yb_version == YbSharedInvalLockedDdlMsgVersion &&
+				!msg->yb_ld.full_invalidation;
 		default:
 			/* As of PG19 the above are all the message types. */
 			Assert(false);

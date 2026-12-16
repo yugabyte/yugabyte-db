@@ -5465,6 +5465,32 @@ YbLockHeldOnObjectBySession(const LOCKTAG *locktag)
 	return false;
 }
 
+/*
+ * Whether this backend holds a lock on locktag, in any mode, that was already
+ * clear (MarkLockClear), i.e. acquired before the invalidation messages now
+ * being processed.
+ */
+bool
+YbLockClearedByMe(const LOCKTAG *locktag)
+{
+	LOCALLOCKTAG localtag;
+
+	MemSet(&localtag, 0, sizeof(localtag));
+	localtag.lock = *locktag;
+	for (LOCKMODE lockmode = AccessShareLock; lockmode <= MaxLockMode; lockmode++)
+	{
+		LOCALLOCK  *locallock;
+
+		localtag.mode = lockmode;
+		locallock = (LOCALLOCK *) hash_search(LockMethodLocalHash,
+											  (void *) &localtag,
+											  HASH_FIND, NULL);
+		if (locallock && locallock->nLocks > 0 && locallock->lockCleared)
+			return true;
+	}
+	return false;
+}
+
 #ifdef USE_ASSERT_CHECKING
 int
 YbGetNumTxnLocks()

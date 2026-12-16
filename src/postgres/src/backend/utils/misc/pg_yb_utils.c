@@ -3786,6 +3786,31 @@ YBCommitTransactionContainingDDL()
 			YBC_LOG_INFO("DEBUG: num_committed_pg_txns: %d",
 						 ddl_transaction_state.num_committed_pg_txns);
 
+		/*
+		 * Mark the list as one that a transaction may apply in the middle of
+		 * its life (YB_SHAREDINVALLOCKEDDDL_ID). A NULL list with nmsgs > 0
+		 * had too many messages: the marker then stands in for them and tells
+		 * every reader to invalidate everything, as the NULL list did.
+		 */
+		if (enable_inval_msgs && nmsgs > 0 &&
+			YBCUsingObjectLocksGloballyForCurrentTxn())
+		{
+			int			nlisted = currentInvalMessages ? nmsgs : 0;
+			SharedInvalidationMessage *marked = (SharedInvalidationMessage *)
+				MemoryContextAllocZero(CurTransactionContext,
+									   (nlisted + 1) * sizeof(SharedInvalidationMessage));
+
+			if (nlisted > 0)
+				memcpy(marked + 1, currentInvalMessages,
+					   nlisted * sizeof(SharedInvalidationMessage));
+			marked[0].yb_ld.id = YB_SHAREDINVALLOCKEDDDL_ID;
+			marked[0].yb_ld.yb_version = YbSharedInvalLockedDdlMsgVersion;
+			marked[0].yb_ld.yb_sender_pid = MyProcPid;
+			marked[0].yb_ld.full_invalidation = (nlisted == 0);
+			currentInvalMessages = marked;
+			nmsgs = nlisted + 1;
+		}
+
 		/* Clear yb_sender_pid for unit test to have a stable result. */
 		if (yb_test_inval_message_portability && currentInvalMessages)
 			for (int i = 0; i < nmsgs; ++i)
@@ -10093,6 +10118,9 @@ YbApplyInvalidationMessages(YbcCatalogMessageLists *message_lists)
 		for (SharedInvalidationMessage *msg = invalMessages;
 			 msg < invalMessages + nmsgs; ++msg)
 		{
+			if (msg->id == YB_SHAREDINVALLOCKEDDDL_ID)
+				continue;
+
 			if (msg->id >= SysCacheSize)
 			{
 				/*
@@ -10113,6 +10141,107 @@ YbApplyInvalidationMessages(YbcCatalogMessageLists *message_lists)
 		}
 	}
 	return true;
+}
+
+StaticAssertDecl(YB_SHAREDINVALLOCKEDDDL_ID == kYBCLockedDdlInvalMessageId,
+				 "the tserver tells a marked message list by this id");
+
+static bool
+YbMessageListHasLockedDdlMarker(const YbcCatalogMessageList *msglist)
+{
+	const SharedInvalidationMessage *msgs =
+		(const SharedInvalidationMessage *) msglist->message_list;
+	size_t		nmsgs = msglist->num_bytes / sizeof(SharedInvalidationMessage);
+
+	for (size_t i = 0; i < nmsgs; ++i)
+		if (msgs[i].id == YB_SHAREDINVALLOCKEDDDL_ID)
+			return true;
+	return false;
+}
+
+/*
+ * For a transaction with global object locks that is about to apply
+ * message_lists (NULL if they are not available), some of them from DDLs that
+ * took no object locks and so did not wait for this transaction. Applying such
+ * a DDL to a relation the transaction had already locked could, for one, switch
+ * a reader to a rewritten table that is empty at its snapshot. The transaction
+ * cannot keep its old catalog instead, as one with local locks only does,
+ * because a CatalogSnapshot moves on its own, so it fails.
+ *
+ * A lock that is not yet clear is being acquired now, after the DDL committed,
+ * and needs no check.
+ */
+void
+YbCheckUnlockedDdlsAgainstHeldLocks(YbcCatalogMessageLists *message_lists)
+{
+	Oid			relid = InvalidOid;
+	bool		conflict = message_lists == NULL;
+
+	for (int i = 0; !conflict && i < message_lists->num_lists; ++i)
+	{
+		const YbcCatalogMessageList *msglist = &message_lists->message_lists[i];
+		const SharedInvalidationMessage *msgs =
+			(const SharedInvalidationMessage *) msglist->message_list;
+		size_t		nmsgs = msglist->num_bytes / sizeof(SharedInvalidationMessage);
+
+		if (!msgs || msglist->num_bytes % sizeof(SharedInvalidationMessage) != 0)
+		{
+			conflict = true;
+			break;
+		}
+		if (YbMessageListHasLockedDdlMarker(msglist))
+			continue;
+		for (size_t j = 0; !conflict && j < nmsgs; ++j)
+		{
+			LOCKTAG		tag;
+
+			if (msgs[j].id != SHAREDINVALRELCACHE_ID)
+				continue;
+			relid = msgs[j].rc.relId;
+			SET_LOCKTAG_RELATION(tag, msgs[j].rc.dbId, relid);
+			conflict = !OidIsValid(relid) || YbLockClearedByMe(&tag);
+		}
+	}
+
+	if (conflict)
+		ereport(ERROR,
+				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+				 OidIsValid(relid) ?
+				 errmsg("could not serialize access due to a concurrent DDL on relation %u "
+						"that did not wait for this transaction", relid) :
+				 errmsg("could not serialize access due to a concurrent DDL "
+						"that may not have waited for this transaction")));
+}
+
+/*
+ * A transaction without global object locks found a catalog version from a DDL
+ * that took no object locks, and so did not wait for this transaction. It
+ * applies no invalidation messages until it ends, so the catalog cache entries
+ * it has relied on stay as they are. An entry it loads later may have that
+ * DDL's changes, as before object locking: the catalog read time moves with
+ * each statement.
+ *
+ * Later catalog versions are withheld too, whatever their DDL: versions are
+ * applied in order, and an entry that one of them invalidates would be
+ * reloaded with the withheld DDL's changes.
+ */
+static LocalTransactionId yb_catalog_invalidation_withheld_lxid = InvalidLocalTransactionId;
+
+void
+YbWithholdCatalogInvalidation(void)
+{
+	elog(yb_debug_log_catcache_events ? LOG : DEBUG1,
+		 "withholding catalog invalidation for the rest of the transaction, "
+		 "local catalog version %" PRIu64, YbGetCatalogCacheVersion());
+	yb_catalog_invalidation_withheld_lxid = MyProc->vxid.lxid;
+}
+
+bool
+YbIsCatalogInvalidationWithheld(void)
+{
+	return MyProc &&
+		yb_catalog_invalidation_withheld_lxid != InvalidLocalTransactionId &&
+		yb_catalog_invalidation_withheld_lxid == MyProc->vxid.lxid;
 }
 
 bool
