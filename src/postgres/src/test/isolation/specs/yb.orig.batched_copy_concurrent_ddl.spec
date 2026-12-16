@@ -3,6 +3,7 @@
 # PostgreSQL: the COPY carries its locks across each batch commit (GH #34963).
 #
 # Each permutation:
+# - s3 creates the tables it uses (s3_create_*).
 # - s3 holds advisory lock 1. copy_gate(), a CHECK constraint on each table,
 #   waits for that lock at row 25, so a COPY of 40 rows in batches of 10 stops
 #   in its third batch, after two batch commits.
@@ -29,32 +30,12 @@ setup
     END $$;
   CREATE FUNCTION reject_big_b() RETURNS trigger LANGUAGE plpgsql AS
     $$ BEGIN IF NEW.b > 100 THEN RAISE EXCEPTION 'rejected b=%', NEW.b; END IF; RETURN NEW; END $$;
-  CREATE TABLE p (id int PRIMARY KEY);
-  INSERT INTO p VALUES (1);
-  CREATE TABLE t (k int PRIMARY KEY, b int, CONSTRAINT gate CHECK (copy_gate(k)));
-  CREATE TABLE pt (k int PRIMARY KEY, b int, CONSTRAINT gate CHECK (copy_gate(k))) PARTITION BY RANGE (k);
-  CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (1) TO (1000);
-  CREATE TABLE t2 (k int PRIMARY KEY, b int, CONSTRAINT ck_a CHECK (b < 2000000000),
-                   CONSTRAINT ck_b CHECK (b < 1000), CONSTRAINT a_gate CHECK (copy_gate(k)));
-  CREATE TABLE pf (k int PRIMARY KEY, w int, CONSTRAINT gate CHECK (copy_gate(k))) PARTITION BY RANGE (k);
-  CREATE TABLE pf1 PARTITION OF pf FOR VALUES FROM (1) TO (1000);
-  CREATE TABLE pf2 PARTITION OF pf FOR VALUES FROM (1000) TO (2000);
-  CREATE TABLE c (k int PRIMARY KEY, b int REFERENCES p (id), CONSTRAINT gate CHECK (copy_gate(k)));
-  CREATE SEQUENCE sq;
-  CREATE TABLE ts (k int PRIMARY KEY, b int, s int DEFAULT nextval('sq'), CONSTRAINT gate CHECK (copy_gate(k)));
 }
 
 teardown
 {
-  DROP TABLE t;
-  DROP TABLE pt;
-  DROP TABLE IF EXISTS pt1;
-  DROP TABLE t2;
-  DROP TABLE pf;
-  DROP TABLE ts;
-  DROP TABLE c;
-  DROP SEQUENCE sq;
-  DROP TABLE p;
+  DROP TABLE IF EXISTS t, pt, pt1, t2, pf, ts, c, p;
+  DROP SEQUENCE IF EXISTS sq;
   DROP FUNCTION reject_big_b();
   DROP FUNCTION copy_gate(int);
 }
@@ -95,6 +76,18 @@ step s2_triggers		{ SELECT tgname FROM pg_trigger WHERE tgrelid = 't'::regclass 
 step s2_index_check		{ SELECT yb_index_check('t_b_idx'::regclass); }
 
 session s3
+step s3_create_p		{ CREATE TABLE p (id int PRIMARY KEY); INSERT INTO p VALUES (1); }
+step s3_create_t		{ CREATE TABLE t (k int PRIMARY KEY, b int, CONSTRAINT gate CHECK (copy_gate(k))); }
+step s3_create_t2		{ CREATE TABLE t2 (k int PRIMARY KEY, b int, CONSTRAINT ck_a CHECK (b < 2000000000),
+						  CONSTRAINT ck_b CHECK (b < 1000), CONSTRAINT a_gate CHECK (copy_gate(k))); }
+step s3_create_pf		{ CREATE TABLE pf (k int PRIMARY KEY, w int, CONSTRAINT gate CHECK (copy_gate(k))) PARTITION BY RANGE (k);
+						  CREATE TABLE pf1 PARTITION OF pf FOR VALUES FROM (1) TO (1000);
+						  CREATE TABLE pf2 PARTITION OF pf FOR VALUES FROM (1000) TO (2000); }
+step s3_create_pt		{ CREATE TABLE pt (k int PRIMARY KEY, b int, CONSTRAINT gate CHECK (copy_gate(k))) PARTITION BY RANGE (k);
+						  CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (1) TO (1000); }
+step s3_create_ts		{ CREATE SEQUENCE sq;
+						  CREATE TABLE ts (k int PRIMARY KEY, b int, s int DEFAULT nextval('sq'), CONSTRAINT gate CHECK (copy_gate(k))); }
+step s3_create_c		{ CREATE TABLE c (k int PRIMARY KEY, b int REFERENCES p (id), CONSTRAINT gate CHECK (copy_gate(k))); }
 step s3_lock			{ SELECT pg_advisory_lock(1); }
 step s3_unlock			{ SELECT pg_advisory_unlock(1); }
 step s3_triggers		{ SELECT count(*) FROM pg_trigger WHERE tgrelid = 't'::regclass AND NOT tgisinternal; }
@@ -109,31 +102,31 @@ step s3_pt1_attached	{ SELECT count(*) FROM pg_inherits WHERE inhrelid = 'pt1'::
 step s3_sequence_max	{ SELECT seqmax FROM pg_sequence WHERE seqrelid = 'sq'::regclass; }
 
 # The target table.
-permutation s3_lock s1_copy_t s2_create_trigger(s1_copy_t) s3_triggers s3_unlock s2_triggers s2_counts_t
-permutation s3_lock s1_copy_t s2_add_check(s1_copy_t) s3_constraints s3_unlock s2_constraints s2_counts_t
-permutation s3_lock s1_copy_t_null s2_set_not_null(s1_copy_t_null) s3_not_null s3_unlock s2_not_null s2_counts_t
-permutation s3_lock s1_copy_t s2_add_fk(s1_copy_t) s3_constraints s3_unlock s2_constraints s2_counts_t
-permutation s3_lock s1_copy_t s2_create_index(s1_copy_t) s3_indexes s3_unlock s2_index_check s2_counts_t
-permutation s3_lock s1_copy_t s2_add_column(s1_copy_t) s3_columns s3_unlock s2_counts_t
+permutation s3_create_t s3_lock s1_copy_t s2_create_trigger(s1_copy_t) s3_triggers s3_unlock s2_triggers s2_counts_t
+permutation s3_create_t s3_lock s1_copy_t s2_add_check(s1_copy_t) s3_constraints s3_unlock s2_constraints s2_counts_t
+permutation s3_create_t s3_lock s1_copy_t_null s2_set_not_null(s1_copy_t_null) s3_not_null s3_unlock s2_not_null s2_counts_t
+permutation s3_create_p s3_create_t s3_lock s1_copy_t s2_add_fk(s1_copy_t) s3_constraints s3_unlock s2_constraints s2_counts_t
+permutation s3_create_t s3_lock s1_copy_t s2_create_index(s1_copy_t) s3_indexes s3_unlock s2_index_check s2_counts_t
+permutation s3_create_t s3_lock s1_copy_t s2_add_column(s1_copy_t) s3_columns s3_unlock s2_counts_t
 
 # Dropping one CHECK constraint must not stop COPY from checking the other:
 # rows 26-40 violate ck_b, so COPY fails at row 26. a_gate sorts before ck_a,
 # so a COPY that kept the constraint expressions of its first batch would
 # check ck_b with the expression of ck_a and let those rows in.
-permutation s3_lock s1_copy_t2 s2_drop_check(s1_copy_t2) s3_ck_a s3_unlock s2_count_t2
+permutation s3_create_t2 s3_lock s1_copy_t2 s2_drop_check(s1_copy_t2) s3_ck_a s3_unlock s2_count_t2
 
 # A foreign key added to a partitioned target: rows 26-40 reference no row
 # of p, so ADD FOREIGN KEY must fail once COPY has loaded them. Row 1500 goes
 # to a partition that COPY opens only after the DDL.
-permutation s3_lock s1_copy_pf s2_add_fk_pf(s1_copy_pf) s3_pf_fk s3_unlock s2_pf_result
+permutation s3_create_p s3_create_pf s3_lock s1_copy_pf s2_add_fk_pf(s1_copy_pf) s3_pf_fk s3_unlock s2_pf_result
 
 # A partition of the target table.
-permutation s3_lock s1_copy_pt s2_index_partition(s1_copy_pt) s3_indexes s3_unlock s2_count_pt
-permutation s3_lock s1_copy_pt s2_detach(s1_copy_pt) s3_pt1_attached s3_unlock s2_where_pt1
+permutation s3_create_pt s3_lock s1_copy_pt s2_index_partition(s1_copy_pt) s3_indexes s3_unlock s2_count_pt
+permutation s3_create_pt s3_lock s1_copy_pt s2_detach(s1_copy_pt) s3_pt1_attached s3_unlock s2_where_pt1
 
 # A sequence that a column default of the target table reads.
-permutation s3_lock s1_copy_ts s2_alter_sequence(s1_copy_ts) s3_sequence_max s3_unlock s2_count_ts
+permutation s3_create_ts s3_lock s1_copy_ts s2_alter_sequence(s1_copy_ts) s3_sequence_max s3_unlock s2_count_ts
 
 # The parent table of a foreign key on the target table: the DDL does not wait.
-permutation s3_lock s1_copy_c s2_alter_fk_parent s3_parent_columns s3_unlock s2_count_c
-permutation s3_lock s1_copy_c_unbatched s2_alter_fk_parent s3_parent_columns s3_unlock s2_count_c
+permutation s3_create_p s3_create_c s3_lock s1_copy_c s2_alter_fk_parent s3_parent_columns s3_unlock s2_count_c
+permutation s3_create_p s3_create_c s3_lock s1_copy_c_unbatched s2_alter_fk_parent s3_parent_columns s3_unlock s2_count_c
