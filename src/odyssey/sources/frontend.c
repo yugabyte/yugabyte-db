@@ -309,9 +309,10 @@ static int od_frontend_startup(od_client_t *client)
 	 * FATAL "unsupported frontend protocol 1234.5679" (or 1234.5680), so the
 	 * loop only ends on a StartupMessage or a CancelRequest.
 	 *
-	 * The loop follows upstream odyssey's, which closes the connection on a
-	 * repeated request without the FATAL, and accepts a GSSENCRequest inside
-	 * TLS.
+	 * The loop is upstream odyssey's except where those rules differ:
+	 * upstream closes the connection on a repeated request without the
+	 * FATAL, and answers a GSSENCRequest inside TLS with 'N' instead of
+	 * rejecting it.
 	 */
 	bool ssl_done = false;
 	bool gss_done = false;
