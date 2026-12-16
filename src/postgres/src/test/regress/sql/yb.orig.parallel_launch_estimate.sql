@@ -204,11 +204,14 @@ delete from queries;
 --   1xx: Seq Scan of each partition
 --   2xx: Index Scan of each partition by its primary key, sorted under a
 --        Gather Merge
---   3xx: Index Scan of each partition by a secondary index
+--   3xx: Index Scan of each partition by a secondary index, and YB Bitmap
+--        Table Scan by the same index
 --   4xx: Index Only Scan of each partition by its primary key
 --   5xx: the partitions joined to a table
 --   6xx: the partitions pruned at executor startup, not at plan time: now()
 --        is stable, so the planner cannot evaluate the condition
+--   7xx: the partitions under grouping sets, in a subquery joined to a table
+--   8xx: the smallest key of the partitions, in a subquery joined to a table
 --   1xxx: Seq Scan of each partition of a table of another kind
 --   2xxx: Index Scan by an index of another kind
 insert into queries (qid, query)
@@ -218,7 +221,9 @@ with shapes(qidbase, query) as (
            (300, 'select * from pl.q where v > 0 and k <= ##K##'),
            (400, 'select k from pl.p where k <= ##K##'),
            (500, 'select * from pl.p p, pl.t t where p.k = t.k and p.k <= ##K##'),
-           (600, 'select * from pl.p where k <= ##K## + extract(year from now())::int * 0')
+           (600, 'select * from pl.p where k <= ##K## + extract(year from now())::int * 0'),
+           (700, 'select * from pl.t t, (select k, v, count(*) as c from pl.p where k <= ##K## group by grouping sets ((k), (v))) s where t.k = s.k and t.v = s.v'),
+           (800, 'select * from pl.t t, (select min(k) as m from pl.p where k <= ##K##) s where t.k = s.m')
 ),
 partitions(n) as (
     values (1), (2), (5), (10), (25)
@@ -285,9 +290,41 @@ select * from check_launch_estimates(500, 599);
 -- explained below as 'failed'.
 -- The charge counts every partition in the plan, 25 tables and their primary
 -- keys, whatever the condition leaves.  A worker reads the catalog only for
--- the partitions that are left after the pruning, six reads for each.
+-- the partitions that are left after the pruning, six reads for each.  That
+-- is one fewer than for a partition that plan-time pruning leaves.
 select * from check_launch_estimates(600, 699);
 select format('explain (costs off) %s', query) from queries where qid = 605 \gexec
+
+-- From here on no partition has a parallel scan, so a worker scans each
+-- partition in its plan whole.
+set yb_test_force_parallel = prefer;
+
+-- YB Bitmap Table Scans by a secondary index, one for each partition below a
+-- Parallel Append.  should return only 'passed' rows.
+set enable_seqscan = off;
+set enable_indexscan = off;
+set yb_enable_bitmapscan = on;
+select * from check_launch_estimates(300, 399);
+select format('explain (costs off) %s', query) from queries where qid = 302 \gexec
+reset enable_seqscan;
+reset enable_indexscan;
+reset yb_enable_bitmapscan;
+
+-- A subquery below the Gather.  should return only 'passed' rows.
+-- With these settings pl.t is the only relation that has a parallel scan, and
+-- a Gather below the join would pay parallel_tuple_cost for every row of
+-- pl.t.  The Gather is therefore above the join, and each worker runs the
+-- whole subquery.
+-- The second group is checked from two partitions up: the plan over one
+-- partition has no Merge Append, and the second partition adds eight reads
+-- where each further one adds seven.
+set yb_parallel_range_rows = 1000;
+set yb_enable_parallel_append = off;
+set parallel_tuple_cost = 100;
+select * from check_launch_estimates(700, 799);
+select * from check_launch_estimates(802, 899);
+reset yb_parallel_range_rows;
+reset parallel_tuple_cost;
 
 reset yb_test_force_parallel;
 reset yb_enable_parallel_append;

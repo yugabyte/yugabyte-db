@@ -12264,6 +12264,10 @@ yb_batched_clauses(PlannerInfo *root, RelOptInfo *rel, List *clauses,
  * is a relation of its own: a worker reads about as much of the catalog for
  * the index as for the table.  Only the partitions left after plan-time pruning
  * are in the tree; run-time pruning is not modeled.
+ *
+ * A path that has inputs counts what its inputs count.  The switch has the
+ * path types that can be below a Gather and scan a relation or have an input.
+ * Any other type counts nothing.
  */
 static int
 yb_count_scan_relations(Path *path)
@@ -12317,6 +12321,9 @@ yb_count_scan_relations(Path *path)
 		case T_GroupPath:
 			count = yb_count_scan_relations(((GroupPath *) path)->subpath);
 			break;
+		case T_GroupingSetsPath:
+			count = yb_count_scan_relations(((GroupingSetsPath *) path)->subpath);
+			break;
 		case T_IncrementalSortPath:
 			count = yb_count_scan_relations(((IncrementalSortPath *) path)->spath.subpath);
 			break;
@@ -12328,6 +12335,11 @@ yb_count_scan_relations(Path *path)
 			break;
 		case T_MemoizePath:
 			count = yb_count_scan_relations(((MemoizePath *) path)->subpath);
+			break;
+		case T_MinMaxAggPath:
+			/* one scan for each aggregate, run as an initplan */
+			foreach(lc, ((MinMaxAggPath *) path)->mmaggregates)
+				count += yb_count_scan_relations(lfirst_node(MinMaxAggInfo, lc)->path);
 			break;
 		case T_ProjectSetPath:
 			count = yb_count_scan_relations(((ProjectSetPath *) path)->subpath);
@@ -12391,11 +12403,10 @@ yb_count_bitmap_indexes(Path *bitmapqual)
  * worker repeats the preload this backend did, and its plan's relations are
  * in the caches by then.  The delay follows what is preloaded: the relations,
  * attributes and statistics rows of the database, and the function names
- * when pg_proc is preloaded.  This backend's own preload counted them
- * (YbGetCatalogCachePreloadedRows), and a count, unlike the time the preload
- * took, is the same in every backend of the database.  A cache that was not
- * preloaded counts nothing.  A minimal preload leaves user relations out, so
- * both charges apply.
+ * when pg_proc is preloaded.  This backend's own preload counted them, and a
+ * count, unlike the time the preload took, depends only on what the catalog
+ * held then.  A cache that was not preloaded counts nothing.  A minimal
+ * preload leaves user relations out, so both charges apply.
  *
  * The preload terms are scaled with yb_parallel_setup_cost_per_relation, so
  * that setting it to 0 removes the whole charge.  The workers load

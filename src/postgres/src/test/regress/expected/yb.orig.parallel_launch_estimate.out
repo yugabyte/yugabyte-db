@@ -355,11 +355,14 @@ delete from queries;
 --   1xx: Seq Scan of each partition
 --   2xx: Index Scan of each partition by its primary key, sorted under a
 --        Gather Merge
---   3xx: Index Scan of each partition by a secondary index
+--   3xx: Index Scan of each partition by a secondary index, and YB Bitmap
+--        Table Scan by the same index
 --   4xx: Index Only Scan of each partition by its primary key
 --   5xx: the partitions joined to a table
 --   6xx: the partitions pruned at executor startup, not at plan time: now()
 --        is stable, so the planner cannot evaluate the condition
+--   7xx: the partitions under grouping sets, in a subquery joined to a table
+--   8xx: the smallest key of the partitions, in a subquery joined to a table
 --   1xxx: Seq Scan of each partition of a table of another kind
 --   2xxx: Index Scan by an index of another kind
 insert into queries (qid, query)
@@ -369,7 +372,9 @@ with shapes(qidbase, query) as (
            (300, 'select * from pl.q where v > 0 and k <= ##K##'),
            (400, 'select k from pl.p where k <= ##K##'),
            (500, 'select * from pl.p p, pl.t t where p.k = t.k and p.k <= ##K##'),
-           (600, 'select * from pl.p where k <= ##K## + extract(year from now())::int * 0')
+           (600, 'select * from pl.p where k <= ##K## + extract(year from now())::int * 0'),
+           (700, 'select * from pl.t t, (select k, v, count(*) as c from pl.p where k <= ##K## group by grouping sets ((k), (v))) s where t.k = s.k and t.v = s.v'),
+           (800, 'select * from pl.t t, (select min(k) as m from pl.p where k <= ##K##) s where t.k = s.m')
 ),
 partitions(n) as (
     values (1), (2), (5), (10), (25)
@@ -390,8 +395,8 @@ select 2000 + kid * 10 + n,
 from pl.kinds, (values (1), (2), (5)) as partitions(n)
 where kind in ('expr_index', 'partial_index');
 select * from queries order by qid;
- qid  |                                 query                                  
-------+------------------------------------------------------------------------
+ qid  |                                                                     query                                                                      
+------+------------------------------------------------------------------------------------------------------------------------------------------------
   101 | select * from pl.p where k <= 100
   102 | select * from pl.p where k <= 200
   105 | select * from pl.p where k <= 500
@@ -422,6 +427,16 @@ select * from queries order by qid;
   605 | select * from pl.p where k <= 500 + extract(year from now())::int * 0
   610 | select * from pl.p where k <= 1000 + extract(year from now())::int * 0
   625 | select * from pl.p where k <= 2500 + extract(year from now())::int * 0
+  701 | select * from pl.t t, (select k, v, count(*) as c from pl.p where k <= 100 group by grouping sets ((k), (v))) s where t.k = s.k and t.v = s.v
+  702 | select * from pl.t t, (select k, v, count(*) as c from pl.p where k <= 200 group by grouping sets ((k), (v))) s where t.k = s.k and t.v = s.v
+  705 | select * from pl.t t, (select k, v, count(*) as c from pl.p where k <= 500 group by grouping sets ((k), (v))) s where t.k = s.k and t.v = s.v
+  710 | select * from pl.t t, (select k, v, count(*) as c from pl.p where k <= 1000 group by grouping sets ((k), (v))) s where t.k = s.k and t.v = s.v
+  725 | select * from pl.t t, (select k, v, count(*) as c from pl.p where k <= 2500 group by grouping sets ((k), (v))) s where t.k = s.k and t.v = s.v
+  801 | select * from pl.t t, (select min(k) as m from pl.p where k <= 100) s where t.k = s.m
+  802 | select * from pl.t t, (select min(k) as m from pl.p where k <= 200) s where t.k = s.m
+  805 | select * from pl.t t, (select min(k) as m from pl.p where k <= 500) s where t.k = s.m
+  810 | select * from pl.t t, (select min(k) as m from pl.p where k <= 1000) s where t.k = s.m
+  825 | select * from pl.t t, (select min(k) as m from pl.p where k <= 2500) s where t.k = s.m
  1011 | select * from pl.k_plain where k <= 100
  1012 | select * from pl.k_plain where k <= 200
  1015 | select * from pl.k_plain where k <= 500
@@ -461,7 +476,7 @@ select * from queries order by qid;
  2131 | select * from pl.k_partial_index where v > 0 and k <= 100
  2132 | select * from pl.k_partial_index where v > 0 and k <= 200
  2135 | select * from pl.k_partial_index where v > 0 and k <= 500
-(69 rows)
+(79 rows)
 
 set yb_test_force_parallel = force;
 set yb_enable_parallel_append = on;
@@ -563,7 +578,8 @@ select * from check_launch_estimates(500, 599);
 -- explained below as 'failed'.
 -- The charge counts every partition in the plan, 25 tables and their primary
 -- keys, whatever the condition leaves.  A worker reads the catalog only for
--- the partitions that are left after the pruning, six reads for each.
+-- the partitions that are left after the pruning, six reads for each.  That
+-- is one fewer than for a partition that plan-time pruning leaves.
 select * from check_launch_estimates(600, 699);
  qid | relations | added_relations | added_not_null_tables | added_reads | verdict 
 -----+-----------+-----------------+-----------------------+-------------+---------
@@ -594,6 +610,76 @@ explain (costs off) select * from pl.p where k <= 500 + extract(year from now())
                Index Cond: (k <= (500 + ((EXTRACT(year FROM now()))::integer * 0)))
 (14 rows)
 
+-- From here on no partition has a parallel scan, so a worker scans each
+-- partition in its plan whole.
+set yb_test_force_parallel = prefer;
+-- YB Bitmap Table Scans by a secondary index, one for each partition below a
+-- Parallel Append.  should return only 'passed' rows.
+set enable_seqscan = off;
+set enable_indexscan = off;
+set yb_enable_bitmapscan = on;
+select * from check_launch_estimates(300, 399);
+ qid | relations | added_relations | added_not_null_tables | added_reads | verdict 
+-----+-----------+-----------------+-----------------------+-------------+---------
+ 301 |      2.00 |            0.00 |                     0 |        0.00 | passed
+ 302 |      4.00 |            2.00 |                     0 |        6.00 | passed
+ 305 |     10.00 |            8.00 |                     0 |       24.00 | passed
+ 310 |     20.00 |           18.00 |                     0 |       54.00 | passed
+ 325 |     50.00 |           48.00 |                     0 |      144.00 | passed
+(5 rows)
+
+select format('explain (costs off) %s', query) from queries where qid = 302 \gexec
+explain (costs off) select * from pl.q where v > 0 and k <= 200
+                   QUERY PLAN                    
+-------------------------------------------------
+ Gather
+   Workers Planned: 2
+   ->  Parallel Append
+         ->  YB Bitmap Table Scan on q1 q_1
+               Storage Filter: (k <= 200)
+               ->  Bitmap Index Scan on q1_v_idx
+                     Index Cond: (v > 0)
+         ->  YB Bitmap Table Scan on q2 q_2
+               Storage Filter: (k <= 200)
+               ->  Bitmap Index Scan on q2_v_idx
+                     Index Cond: (v > 0)
+(11 rows)
+
+reset enable_seqscan;
+reset enable_indexscan;
+reset yb_enable_bitmapscan;
+-- A subquery below the Gather.  should return only 'passed' rows.
+-- With these settings pl.t is the only relation that has a parallel scan, and
+-- a Gather below the join would pay parallel_tuple_cost for every row of
+-- pl.t.  The Gather is therefore above the join, and each worker runs the
+-- whole subquery.
+-- The second group is checked from two partitions up: the plan over one
+-- partition has no Merge Append, and the second partition adds eight reads
+-- where each further one adds seven.
+set yb_parallel_range_rows = 1000;
+set yb_enable_parallel_append = off;
+set parallel_tuple_cost = 100;
+select * from check_launch_estimates(700, 799);
+ qid | relations | added_relations | added_not_null_tables | added_reads | verdict 
+-----+-----------+-----------------+-----------------------+-------------+---------
+ 701 |      4.00 |            0.00 |                     0 |        0.00 | passed
+ 702 |      6.00 |            2.00 |                     1 |        7.00 | passed
+ 705 |     12.00 |            8.00 |                     4 |       28.00 | passed
+ 710 |     22.00 |           18.00 |                     9 |       63.00 | passed
+ 725 |     52.00 |           48.00 |                    24 |      168.00 | passed
+(5 rows)
+
+select * from check_launch_estimates(802, 899);
+ qid | relations | added_relations | added_not_null_tables | added_reads | verdict 
+-----+-----------+-----------------+-----------------------+-------------+---------
+ 802 |      6.00 |            0.00 |                     0 |        0.00 | passed
+ 805 |     12.00 |            6.00 |                     3 |       21.00 | passed
+ 810 |     22.00 |           16.00 |                     8 |       56.00 | passed
+ 825 |     52.00 |           46.00 |                    23 |      161.00 | passed
+(4 rows)
+
+reset yb_parallel_range_rows;
+reset parallel_tuple_cost;
 reset yb_test_force_parallel;
 reset yb_enable_parallel_append;
 reset max_parallel_workers_per_gather;

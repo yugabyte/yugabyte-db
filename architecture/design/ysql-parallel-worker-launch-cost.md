@@ -51,18 +51,28 @@ counted by `yb_count_scan_relations()` on the Gather's subpath:
 
 - A Seq Scan counts one relation, the table. An Index Scan or Index Only Scan
   counts two, the table and the index, whichever index it is. A bitmap scan
-  counts the table and each index under it.
+  counts the table and one for each index scan under it. A TID scan and a scan
+  of a foreign table count one.
 - An Append or Merge Append counts the sum of its children, so a partitioned
   table counts once for each partition left after plan-time pruning.
 - A join counts both of its inputs.
-- An aggregate, group, sort, incremental sort, limit, material, memoize,
-  projection, project set, unique or subquery scan path counts what its input
-  counts. Any other path type counts nothing.
+- An aggregate, grouping sets, group, sort, incremental sort, limit, material,
+  memoize, projection, project set, unique or subquery scan path counts what
+  its input counts. A `min()` or `max()` that the planner turned into index
+  scans counts those scans.
+- A scan of anything else, such as a function or a VALUES list, counts
+  nothing.
+- A window aggregate and an INTERSECT or EXCEPT are not in the count, because
+  the planner never puts one below a Gather: a window function is parallel
+  restricted, and the result of an INTERSECT or EXCEPT is not marked parallel
+  safe.
+- The count is by scan: a table or an index that the plan scans twice counts
+  twice (Limits).
 
 Where a new backend preloads its catalog caches
 (`YbCatalogPreloadRequired()`), a worker repeats the preload and the relations
-of its plan are in its caches by then, so a preload term takes the place of
-the per-relation term:
+of its plan are in its caches by then. A preload term is charged, and the
+per-relation term only under a minimal preload:
 
 ```
 startup_cost += parallel_setup_cost
@@ -74,17 +84,18 @@ startup_cost += parallel_setup_cost
 - The four counts are the rows that the planning backend's own preload put in
   its catalog caches: the rows of `pg_class`, `pg_attribute` and
   `pg_statistic`, and the distinct function names of `pg_proc`.
-  `YbPreloadCatalogCache()` records them and
-  `YbGetCatalogCachePreloadedRows()` returns them. A table that the preload
-  settings leave out counts nothing, so the terms follow the gflags without
-  reading them.
+  `YbPreloadCatalogCache()` records them. `YbGetCatalogCachePreloadedRows()`
+  returns the three row counts and `YbGetCatalogCachePreloadedLists()` the
+  number of function names. A table that the preload settings leave out counts
+  nothing, so the terms follow the gflags without reading them.
 - The function names enter squared because the preload of `pg_proc` compares
   each row's name with the names before it (Catalog preloading).
 - The charge uses counts and not the time the backend's preload took. A count
-  is the same in every backend of a database. The time is not: on the laptop
-  on 2026-11-18 a client backend preloaded in 213 to 265 ms and a worker in 62
-  to 71 ms, and a client backend's time differed from one connection to the
-  next.
+  depends only on what the catalog held at the preload, so a worker that
+  preloads the same catalog loads as much. The time depends on the backend as
+  well: on the laptop on 2026-11-18 a client backend preloaded in 213 to 265
+  ms and a worker in 62 to 71 ms, and a client backend's time differed from
+  one connection to the next.
 - The constants are in `cost.h` (`YB_PARALLEL_PRELOAD_COST_*`). They scale
   with `yb_parallel_setup_cost_per_relation`, so setting it to 0 removes the
   whole charge in either case.
@@ -96,9 +107,10 @@ concurrently, so the delay before the first tuple grows less than in proportion
 to the worker count, and the part that does grow with the worker count is not
 charged (Where the model departs from the measurements).
 
-Setting `yb_parallel_setup_cost_per_relation` to 0 removes the charge. The
-parallel regress tests that set `parallel_setup_cost` to 0 to force a parallel
-plan set this GUC to 0 as well. Because the charge is fixed for a given plan,
+Setting `yb_parallel_setup_cost_per_relation` to 0 removes the charge. A test
+that sets `parallel_setup_cost` to 0 to force a parallel plan sets this GUC to
+0 as well where the charge would otherwise change the test's plans. Because
+the charge is fixed for a given plan,
 a binary without the GUC reproduces it for a plan with a single Gather by
 setting `parallel_setup_cost` to `4080 + 60 * relations`.
 
@@ -152,7 +164,17 @@ read. In the same harness on 2026-12-08:
   security policy took a fifth read. A check constraint added none: its row
   comes with the read of the NOT NULL constraints.
 - A partition left after pruning at executor startup made six reads under an
-  Index Scan.
+  Index Scan, one fewer than a partition left after plan-time pruning. Before
+  the merge the two were five and six. Which read the worker saves was not
+  traced.
+
+On 2026-12-16 the test gained scans that a worker runs whole, without a
+parallel variant. A YB Bitmap Table Scan by a secondary index made the reads
+of an Index Scan by that index. So did the Index Scans of a subquery below
+the Gather, under grouping sets and under a `min()` that the planner turned
+into index scans. From one partition to two, the `min()` plan added one read
+more than the partition's seven, and the plan over two or more partitions has
+a Merge Append where the plan over one has none.
 
 The measurements below were not repeated after the merge, and the default
 still prices three reads for every table (Limits).
@@ -313,9 +335,10 @@ within 4 ms of them.
 
 The fixed delay is a property of the database and of what is preloaded, not of
 the plan. A backend preloads the catalog at startup when
-`ysql_catalog_preload_additional_tables` is true or
-`ysql_catalog_preload_additional_table_list` is not empty. The preload
-fetches 18 catalog tables whole, among them `pg_class`, `pg_attribute`,
+`ysql_catalog_preload_additional_tables` is true,
+`ysql_catalog_preload_additional_table_list` is not empty, or
+`ysql_use_relcache_file` is false. Only the first two were measured. The
+preload fetches 18 catalog tables whole, among them `pg_class`, `pg_attribute`,
 `pg_index`, `pg_constraint` and `pg_type`, together with the tables the list
 names. `YBLoadRelations()` then builds a relcache entry for every relation in
 the database. The boolean gflag stands for a list of eight tables, one of
@@ -362,7 +385,7 @@ OID order, a database with no user functions needs 4.5 million comparisons and
 the three additions need 3.2, 12.7 and 34.5 million more. If the comparisons
 are the whole of the functions' delay, one comparison takes 14 to 17 ns; the
 delay was not profiled. At 14 ns the 4.5 million comparisons take 63 ms, and
-in the one-table database the list naming `pg_proc` took 62 to 64 ms longer
+in the one-table database the list naming `pg_proc` took 63 to 64 ms longer
 than the list naming `pg_statistic`.
 
 The preload term of the model comes from these two tables. A database with no
@@ -515,6 +538,12 @@ of the figures shown.
   after plan-time pruning only, and a worker reads the catalog only for the
   partitions left after pruning at executor startup. A plan of 25 partitions
   that keeps one is charged for 25.
+- **The count is by scan.** A table or an index that the plan scans twice is
+  counted twice. A relcache entry is built once, so the second scan should
+  add no read; this was not measured. A scan inside a SubPlan is not counted.
+- **Scans that were not measured.** A TID scan and a scan of a foreign table
+  count one relation each, and a view counts the relations scanned in its
+  place. No test or measurement covers the three.
 - **One zone only.** All nodes of the three-node cluster were in one
   availability zone. A master leader in another zone or region was not
   measured.
@@ -569,8 +598,11 @@ the defaults absorb:
    for example from an ordered scan with a storage filter under a range of
    LIMIT values, whose time is proportional to its scan's startup cost.
 8. Convert `b` to cost units at that ratio. With one Index Scan for each
-   partition, `b` is the delay of a table and an index together, so
-   `YB_DEFAULT_PARALLEL_SETUP_COST_PER_RELATION` is half of it.
+   partition, `b` is the delay of a table and an index together, so half of it
+   is the measured cost of one relation. Compare that half with
+   `YB_DEFAULT_PARALLEL_SETUP_COST_PER_RELATION`. The default is not this
+   figure: it is three catalog reads at `yb_local_roundtrip_cost`, which was a
+   half to a fifth of the measured cost (Limits).
 9. Run `org.yb.pgsql.TestPgRegressPlannerEstimates`. Its
    `yb.orig.parallel_launch_estimate` fails when a worker no longer makes three
    catalog reads for each table and index, and one more for a table with a NOT

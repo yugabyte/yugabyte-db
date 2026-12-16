@@ -42,9 +42,10 @@
  * catalog reads at the local round-trip cost (yb_local_roundtrip_cost), which
  * an entry takes before the reads that a table's constraints, defaults,
  * triggers and policies add.  Charged per relation in Gather and Gather Merge
- * startup_cost, unless a new backend preloads its catalog caches: the preload
- * terms below then take the place of this charge, scaled by
- * yb_parallel_setup_cost_per_relation over this default.
+ * startup_cost.  Where a new backend preloads its catalog caches, the preload
+ * terms below are charged, scaled by yb_parallel_setup_cost_per_relation over
+ * this default, and this charge applies only if the preload is a minimal one,
+ * which leaves user relations out.
  */
 #define YB_DEFAULT_PARALLEL_SETUP_COST_PER_RELATION  60.0
 /*
