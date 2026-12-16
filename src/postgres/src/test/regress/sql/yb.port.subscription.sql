@@ -321,6 +321,7 @@ DROP FUNCTION func;
 CREATE SUBSCRIPTION regress_testsub CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (connect = false, two_phase = foo);
 
 -- now it works
+-- YB Note: fails, two_phase is not supported in YugabyteDB; so does the rest of this block
 CREATE SUBSCRIPTION regress_testsub CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (connect = false, two_phase = true);
 
 \dRs+
@@ -333,6 +334,7 @@ ALTER SUBSCRIPTION regress_testsub SET (slot_name = NONE);
 DROP SUBSCRIPTION regress_testsub;
 
 -- two_phase and streaming are compatible.
+-- YB Note: fails, two_phase is not supported in YugabyteDB; so does the rest of this block
 CREATE SUBSCRIPTION regress_testsub CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (connect = false, streaming = true, two_phase = true);
 
 \dRs+
