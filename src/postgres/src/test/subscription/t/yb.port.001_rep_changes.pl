@@ -100,10 +100,8 @@ $node_subscriber->safe_psql('postgres', "CREATE TABLE tab_no_col()");
 # stream when the slot is created, and never revisits it, so the later "add
 # REPLICA IDENTITY FULL so we can update" would not reach this subscription:
 # the UPDATEs below would be rejected forever and wedge the apply worker.  Set
-# it up front instead.  The TODO blocks below are assertions that fail with a
-# YugabyteDB subscriber; Test::More reports one that passes again.
+# it up front instead.
 my $yb_publisher = $node_publisher->can('is_yb') && $node_publisher->is_yb;
-my $yb_subscriber = $node_subscriber->can('is_yb') && $node_subscriber->is_yb;
 if ($yb_publisher)
 {
 	$node_publisher->safe_psql('postgres',
@@ -348,10 +346,6 @@ $node_publisher->safe_psql('postgres',
 
 $node_publisher->wait_for_catchup('tap_sub');
 
-TODO:
-{
-local $TODO = 'YB: REPLICA IDENTITY FULL updates and subscriber-local values (issue to file)' if $yb_subscriber;
-
 $result = $node_subscriber->safe_psql('postgres',
 	"SELECT count(*), min(a), max(a) FROM tab_full");
 is($result, qq(20|1|100),
@@ -369,7 +363,6 @@ $result = $node_subscriber->safe_psql('postgres',
 is( $result, qq(local|1.1|baz|1
 local|2.2|bar|2),
 	'update works with different column order and subscriber local values');
-}
 
 $result = $node_subscriber->safe_psql('postgres',
 	"SELECT * FROM tab_full_pk ORDER BY a");
@@ -395,10 +388,6 @@ $node_publisher->safe_psql('postgres', "DELETE FROM tab_full_pk WHERE a = 2");
 $node_publisher->wait_for_catchup('tap_sub');
 
 my $logfile = slurp_file($node_subscriber->logfile, $log_location_sub);
-TODO:
-{
-local $TODO = 'YB: update_missing and delete_missing conflicts (issue to file)' if $yb_subscriber;
-
 like(
 	$logfile,
 	qr/conflict detected on relation "public.tab_full_pk": conflict=update_missing.*\n.*DETAIL:.* Could not find the row to be updated: remote row \(1, quux\), replica identity \(a\)=\(1\)/m,
@@ -411,7 +400,6 @@ like(
 	$logfile,
 	qr/conflict detected on relation "public.tab_full_pk": conflict=delete_missing.*\n.*DETAIL:.* Could not find the row to be deleted: replica identity \(a\)=\(2\)/m,
 	'delete target row is missing');
-}
 
 $node_subscriber->append_conf('postgresql.conf',
 	"log_min_messages = warning");
@@ -435,16 +423,11 @@ $node_publisher->safe_psql('postgres',
 
 $node_publisher->wait_for_catchup('tap_sub');
 
-TODO:
-{
-local $TODO = 'YB: an unchanged TOASTed column (issue to file)' if $yb_subscriber;
-
 $result = $node_subscriber->safe_psql('postgres',
 	"SELECT a, length(b), c, d FROM tab_mixed ORDER BY a");
 is( $result, qq(1|3|1.1|local
 2|500000|3.3|local),
 	'update with non-transmitted large column value');
-}
 
 # check behavior with dropped columns
 
@@ -459,16 +442,11 @@ $node_publisher->safe_psql('postgres',
 
 $node_publisher->wait_for_catchup('tap_sub');
 
-TODO:
-{
-local $TODO = 'YB: a column dropped on the publisher (issue to file)' if $yb_subscriber;
-
 $result = $node_subscriber->safe_psql('postgres',
 	"SELECT * FROM tab_mixed ORDER BY a");
 is( $result, qq(local|11.11|baz|1
 local|2.2|bar|2),
 	'update works with dropped publisher column');
-}
 
 $node_subscriber->safe_psql('postgres',
 	"ALTER TABLE tab_mixed DROP COLUMN d");
@@ -478,16 +456,11 @@ $node_publisher->safe_psql('postgres',
 
 $node_publisher->wait_for_catchup('tap_sub');
 
-TODO:
-{
-local $TODO = 'YB: a column dropped on the subscriber (issue to file)' if $yb_subscriber;
-
 $result = $node_subscriber->safe_psql('postgres',
 	"SELECT * FROM tab_mixed ORDER BY a");
 is( $result, qq(11.11|baz|1
 22.22|bar|2),
 	'update works with dropped subscriber column');
-}
 
 # Verify that GUC settings supplied in the CONNECTION string take effect on
 # the publisher's walsender.  We do this by enabling log_statement_stats in

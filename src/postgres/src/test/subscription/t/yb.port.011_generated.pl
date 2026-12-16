@@ -24,6 +24,13 @@ $node_publisher->safe_psql('postgres',
 	"CREATE TABLE tab1 (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED, c int GENERATED ALWAYS AS (a * 3) VIRTUAL)"
 );
 
+# YB: a publisher whose yb_default_replica_identity is FULL makes tab1 FULL,
+# which cannot cover its unpublished generated columns, so its UPDATEs fail.
+$node_publisher->safe_psql('postgres',
+	"ALTER TABLE tab1 REPLICA IDENTITY DEFAULT")
+  if $node_publisher->safe_psql('postgres',
+	"SELECT relreplident FROM pg_class WHERE oid = 'tab1'::regclass") eq 'f';
+
 $node_subscriber->safe_psql('postgres',
 	"CREATE TABLE tab1 (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 22) STORED, c int GENERATED ALWAYS AS (a * 33) VIRTUAL, d int)"
 );
