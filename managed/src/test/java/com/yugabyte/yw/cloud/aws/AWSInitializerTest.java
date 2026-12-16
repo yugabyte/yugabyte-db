@@ -2,11 +2,14 @@ package com.yugabyte.yw.cloud.aws;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Customer;
@@ -112,5 +115,34 @@ public class AWSInitializerTest extends FakeDBApplication {
       // ignore
     }
     assertEquals(null, c6id4x);
+  }
+
+  @Test
+  public void testAWSInitializerM9gInstanceTypes() {
+    mutableConfigFactory
+        .globalRuntimeConf()
+        .setValue("yb.internal.allow_unsupported_instances", "false");
+    // The architecture is stored on the instance type only with VM OS patching.
+    mutableConfigFactory
+        .globalRuntimeConf()
+        .setValue(GlobalConfKeys.enableVMOSPatching.getKey(), "true");
+    awsInitializer = app.injector().instanceOf(AWSInitializer.class);
+    awsInitializer.initialize(customer.getUuid(), defaultProvider.getUuid());
+
+    InstanceType m9gLarge = InstanceType.get(defaultProvider.getUuid(), "m9g.large");
+    assertEquals(2, (int) m9gLarge.getNumCores().doubleValue());
+    assertEquals(8, (int) m9gLarge.getMemSizeGB().doubleValue());
+    // m9g is EBS only, so it has no instance store volumes.
+    assertTrue(m9gLarge.getInstanceTypeDetails().volumeDetailsList.isEmpty());
+    // Graviton5 must be stored as aarch64, or an x86 image bundle would be offered for it.
+    assertEquals(Architecture.aarch64, m9gLarge.getInstanceTypeDetails().arch);
+
+    InstanceType m9g48x = InstanceType.get(defaultProvider.getUuid(), "m9g.48xlarge");
+    assertEquals(192, (int) m9g48x.getNumCores().doubleValue());
+    assertEquals(768, (int) m9g48x.getMemSizeGB().doubleValue());
+    assertEquals(Architecture.aarch64, m9g48x.getInstanceTypeDetails().arch);
+
+    // m9gd (local NVMe) is a separate family and is not in the supported list.
+    assertNull(InstanceType.get(defaultProvider.getUuid(), "m9gd.large"));
   }
 }
