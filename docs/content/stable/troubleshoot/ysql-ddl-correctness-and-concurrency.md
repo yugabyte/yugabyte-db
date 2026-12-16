@@ -170,7 +170,7 @@ These issues concern [CREATE INDEX](../../architecture/transactions/ddl-correctn
 
 ## Catalog cache consistency
 
-These issues concern [catalog cache consistency](../../architecture/transactions/ddl-correctness-and-concurrency/#catalog-cache-consistency-postgresql-catalog-mode): how each session's cached catalog picks up DDL that other sessions commit.
+These issues concern [catalog cache consistency](../../architecture/transactions/ddl-correctness-and-concurrency/#catalog-cache-consistency-invalidation-messages-and-catalog-snapshots): how each session's cached catalog picks up DDL that other sessions commit.
 
 ### Errors without table-level locks
 
@@ -185,10 +185,11 @@ YSQL retries the statement automatically where it can. Otherwise, retry the tran
 
 ### A transaction block doesn't see another session's DDL
 
-Without table-level locks, YSQL uses [legacy mode](../../architecture/transactions/ddl-correctness-and-concurrency/#legacy-mode). A transaction block keeps the catalog that it started with. When another session commits a DDL while the block runs, the block sees it in one of two ways:
+Without table-level locks, YSQL uses [legacy mode](../../architecture/transactions/ddl-correctness-and-concurrency/#legacy-mode). A transaction block keeps the cached definitions of the objects that it already used. When another session commits a DDL while the block runs, the block sees it in one of three ways:
 
 - A [breaking change](../../architecture/transactions/ddl-correctness-and-concurrency/#legacy-mode) in the database makes the block's next statement fail with a `40001` error. A change to the DocDB schema of a table does the same to the block's next statement on that table. See [Errors without table-level locks](#errors-without-table-level-locks).
-- Any other DDL doesn't reach the block until it ends. Statements in the block run as if the DDL hadn't happened, with no error. For example, an `INSERT` doesn't fire a trigger that another session created after the block started.
+- A statement that uses an object that the session hasn't cached yet reads it at the latest catalog, so it sees the DDL.
+- Any other DDL doesn't reach the block until it ends. Statements in the block run as if the DDL hadn't happened, with no error. For example, an `INSERT` into a table that the block already used doesn't fire a trigger that another session created on it after the block started.
 
 To fix this:
 
@@ -203,16 +204,6 @@ To fix this:
 ## Transactional DDL
 
 These issues concern [DDL in a transaction block](../../architecture/transactions/ddl-correctness-and-concurrency/#ddl-in-a-transaction-block).
-
-### A DDL fails and isn't retried
-
-Outside a `READ COMMITTED` transaction block, YSQL doesn't retry a statement that changed the catalog. For why, see [DDL in a transaction block](../../architecture/transactions/ddl-correctness-and-concurrency/#ddl-in-a-transaction-block). YSQL adds the following to the error message:
-
-```output
-query layer retry isn't possible because the statement changed the catalog (for example, it ran DDL), and retrying it would redo that without aborting the failed attempt
-```
-
-Retry the whole transaction from the application.
 
 ### A replication slot fails with transactional DDL
 
