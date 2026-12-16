@@ -348,6 +348,11 @@ func BuildArgs(c *manifest.Command, flags map[string]any, cfg string) ([]string,
 	for _, n := range names {
 		name := strings.TrimLeft(n, "-")
 		if hint, ok := classes.SecretHint(key, name); ok {
+			if hint == classes.NoReference {
+				return nil, fmt.Errorf("flag --%s takes a secret, and secrets never go "+
+					"through the model. %q has no other way to get it, so the user must run "+
+					"it in a terminal", name, key)
+			}
 			return nil, fmt.Errorf("flag --%s takes a secret, and secrets never go through "+
 				"the model. Ask the user to %s, then call again without the flag", name, hint)
 		}
