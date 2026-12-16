@@ -670,12 +670,12 @@ DEFINE_RUNTIME_bool(vector_index_store_payload, false,
     "Whether newly created tables and vector indexes replace the vector reverse mapping "
     "with a payload attached to every vector in the index chunks. The payload carries the ybctid, "
     "so search resolves rows without the reverse mapping, and such a table writes no reverse "
-    "mapping entries at all, neither on insert nor on delete. The value is fixed for a table and "
+    "mapping entries, only the tombstones of deleted vectors. The value is fixed for a table and "
     "for an index when it is created, and indexes of a table that writes no reverse mapping always "
     "store the payload. Creating an index that stores the payload fails on a table that writes the "
-    "reverse mapping without owning it, see enable_table_owned_vector_reverse_mapping. Disabled by "
-    "default, because deleted vectors are not removed yet from the indexes of a table that writes "
-    "no reverse mapping.");
+    "reverse mapping without owning it, see enable_table_owned_vector_reverse_mapping. "
+    "Experimental and disabled by default: searches still read the rows of deleted vectors, and an "
+    "older release fails to open the vector indexes of such a table.");
 
 DEFINE_RUNTIME_uint32(vector_index_tenant_hash_group_and_range_components, 0,
     "Temporary, until the tenant of a vector index can be specified when the index is created, "
