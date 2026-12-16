@@ -23,7 +23,7 @@ import java.util.Map;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.yb.YBTestRunner;
+import org.yb.YBParameterizedTestRunner;
 import org.yb.client.TestUtils;
 
 /**
@@ -38,10 +38,14 @@ import org.yb.client.TestUtils;
  * Progress is kept in yb_system.pg_yb_replication_origin_progress, which the master creates when
  * ysql_yb_enable_pg_subscription is set.
  */
-@RunWith(value = YBTestRunner.class)
+@RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionApplyProgress extends BasePgSubscriptionApplyTest {
   private static final String FILTER_LOG = "YBDecodeCommit: Ignoring txn";
   private static final String PROGRESS_TABLE = "pg_yb_replication_origin_progress";
+
+  public TestPgSubscriptionApplyProgress(String replicaIdentity) {
+    super(replicaIdentity);
+  }
 
   @Override
   protected Map<String, String> getTServerFlags() {
