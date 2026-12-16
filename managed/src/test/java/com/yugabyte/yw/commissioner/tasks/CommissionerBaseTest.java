@@ -165,6 +165,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import kamon.instrumentation.play.GuiceModule;
@@ -183,6 +184,7 @@ import org.yb.WireProtocol.AppStatusPB;
 import org.yb.WireProtocol.AppStatusPB.ErrorCode;
 import org.yb.client.AreNodesSafeToTakeDownResponse;
 import org.yb.client.GetMasterClusterConfigResponse;
+import org.yb.client.LeaderStepDownResponse;
 import org.yb.client.ListLiveTabletServersResponse;
 import org.yb.client.PromoteAutoFlagsResponse;
 import org.yb.client.YBClientApi;
@@ -1093,6 +1095,36 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
     try {
       when(mockClient.areNodesSafeToTakeDown(any(), any(), anyLong()))
           .thenReturn(new AreNodesSafeToTakeDownResponse(null));
+    } catch (Exception e) {
+      throw new RuntimeException(e);
+    }
+  }
+
+  /**
+   * Mocks the master leader of a Kubernetes test universe as {@code leader}, a yb-master-0 pod
+   * address. A master leader stepdown moves leadership to another master pod and back again, so a
+   * stepdown in a master roll completes.
+   */
+  protected void setK8sMasterLeaderMock(YBClientApi mockClient, HostAndPort leader) {
+    String otherHost =
+        leader.getHost().contains("-az-2.")
+            ? leader.getHost().replace("-az-2.", "-az-1.")
+            : leader.getHost().replace("yb-master-0.", "yb-master-1.");
+    HostAndPort other =
+        leader.hasPort()
+            ? HostAndPort.fromParts(otherHost, leader.getPort())
+            : HostAndPort.fromHost(otherHost);
+    AtomicReference<HostAndPort> masterLeader = new AtomicReference<>(leader);
+    try {
+      when(mockClient.getLeaderMasterHostAndPort()).thenAnswer(inv -> masterLeader.get());
+      LeaderStepDownResponse stepDownResponse = mock(LeaderStepDownResponse.class);
+      lenient()
+          .when(mockClient.masterLeaderStepDown())
+          .thenAnswer(
+              inv -> {
+                masterLeader.set(masterLeader.get().equals(leader) ? other : leader);
+                return stepDownResponse;
+              });
     } catch (Exception e) {
       throw new RuntimeException(e);
     }

@@ -1633,6 +1633,16 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       clearLeaderBlacklistIfAvailable(SubTaskGroupType.ConfigureUniverse);
     }
 
+    // With a single master there is nowhere to move leadership.
+    boolean stepDownMasterLeader =
+        serverType == ServerType.MASTER
+            && !isReadOnlyCluster
+            && (edit ? currPlacement : newPlacement)
+                    .masters.values().stream().mapToInt(Integer::intValue).sum()
+                > 1
+            && confGetter.getConfForScope(
+                getUniverse(), UniverseConfKeys.ybUpgradeStepDownMasterLeader);
+
     Map<String, Object> universeOverrides = HelmUtils.convertYamlToMap(universeOverridesStr);
     for (Entry<UUID, Integer> entry : serversToUpdate.entrySet()) {
       UUID azUUID = entry.getKey();
@@ -1711,6 +1721,14 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
           if (!isSkipPrechecks()) {
             createNodePrecheckTasks(
                 node, serverTypes, SubTaskGroupType.ConfigureUniverse, true, softwareVersion);
+          }
+        }
+        if (stepDownMasterLeader) {
+          // Not a check, so it runs even when prechecks are skipped. Without it the pod restart
+          // takes the leader down and the other masters wait out failure detection to elect one.
+          for (NodeDetails node : nodeList) {
+            createMasterLeaderStepdownTask(node.nodeName)
+                .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
           }
         }
         if (!isReadOnlyCluster && !isSkipPrechecks()) {

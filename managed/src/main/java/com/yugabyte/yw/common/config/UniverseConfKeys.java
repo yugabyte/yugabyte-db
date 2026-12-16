@@ -111,6 +111,15 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
               + "leaders extra time to drain. Defaults to 0 (disabled).",
           ConfDataType.DurationType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> ybUpgradeStepDownMasterLeader =
+      new ConfKeyInfo<>(
+          "yb.upgrade.step_down_master_leader",
+          ScopeType.UNIVERSE,
+          "YB Upgrade Step Down Master Leader",
+          "Step the master leader down before its pod is restarted during Kubernetes rolling "
+              + "operations, so leadership moves before the pod goes away",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Integer> ybUpgradeMaxFollowerLagThresholdMs =
       new ConfKeyInfo<>(
           "yb.upgrade.max_follower_lag_threshold_ms",
