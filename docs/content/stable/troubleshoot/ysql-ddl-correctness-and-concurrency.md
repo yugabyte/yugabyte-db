@@ -174,7 +174,7 @@ These issues concern [catalog cache consistency](../../architecture/transactions
 
 ### Errors without table-level locks
 
-Without table-level locks, a DML statement and a DDL don't wait for each other. A running transaction fails with a `40001` error when another session commits a breaking change in the same database, or changes the DocDB schema of a table that the transaction uses. The error is one of the following:
+Without table-level locks, a DML statement and a DDL don't wait for each other. A running transaction fails with a `40001` error when another session commits a breaking change in the same database. When another session changes the DocDB schema of a table, the change aborts the running transactions that wrote to the table. A transaction that only read the table fails at its next request to it. For a breaking change, or a request that fails the schema version check, the error is one of the following:
 
 ```output
 ERROR:  The catalog snapshot used for this transaction has been invalidated
