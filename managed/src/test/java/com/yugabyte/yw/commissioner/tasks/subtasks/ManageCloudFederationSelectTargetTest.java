@@ -53,6 +53,9 @@ public class ManageCloudFederationSelectTargetTest {
     assertEquals(CloudType.gcp, select(CloudType.aws, false, AZURE, GCS));
     assertEquals(CloudType.aws, select(CloudType.gcp, false, AZURE, S3));
     assertEquals(CloudType.gcp, select(CloudType.aws, false, null, GCS));
+    // A node on OCI reaches either, from whichever one its provider carries.
+    assertEquals(CloudType.gcp, select(CloudType.oci, false, GCS));
+    assertEquals(CloudType.aws, select(CloudType.oci, true, S3));
   }
 
   @Test
@@ -80,6 +83,8 @@ public class ManageCloudFederationSelectTargetTest {
     assertFails("node-1: the cloud it runs on could not be determined", null, false, GCS, S3);
     assertFails(
         "more than one federated target it can use (gcp, gcp)", CloudType.aws, false, GCS, GCS);
+    assertFails(
+        "more than one federated target it can use (gcp, aws)", CloudType.oci, true, GCS, S3);
   }
 
   @Test

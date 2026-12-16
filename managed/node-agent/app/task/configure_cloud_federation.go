@@ -213,13 +213,25 @@ func (h *ConfigureCloudFederation) desiredStateHash(ybHome string) (string, erro
 		if err := validateS3Inputs(cfg); err != nil {
 			return "", err
 		}
-		canonical = fmt.Sprintf(
-			"v1|s3|%s|%s|%s|%s",
-			ybHome,
-			cfg.GetRoleArn(),
-			cfg.GetAudience(),
-			cfg.GetProfileName(),
-		)
+		if h.isOciSource() {
+			oci := h.param.GetOciSource()
+			if err := validateOciSourceInputs(oci); err != nil {
+				return "", err
+			}
+			// The audience is not hashed: the token's audience is set by the identity domain, and
+			// the script never reads this one.
+			canonical = fmt.Sprintf("v1|s3-oci|%s|%s|%s|%s|fips=%t",
+				ybHome, cfg.GetRoleArn(), oci.GetIdentityDomainUrl(), cfg.GetProfileName(),
+				ociFipsEnabled())
+		} else {
+			canonical = fmt.Sprintf(
+				"v1|s3|%s|%s|%s|%s",
+				ybHome,
+				cfg.GetRoleArn(),
+				cfg.GetAudience(),
+				cfg.GetProfileName(),
+			)
+		}
 	default:
 		return "", fmt.Errorf("unsupported federation target cloud: %s", h.param.GetTargetCloud())
 	}
@@ -255,8 +267,13 @@ func (h *ConfigureCloudFederation) inSync(ybHome, desiredHash string) bool {
 	case pb.ConfigureCloudFederationInput_AWS:
 		// The credential_process script and the managed ~/.aws/config block are the artifacts YBC
 		// depends on; a hand-removed block must count as drift even when the stamp matches.
-		return federationPathExists(filepath.Join(fedDir, awsCredentialProcessScriptName)) &&
-			awsManagedBlockPresent(filepath.Join(ybHome, ".aws", "config"))
+		if !federationPathExists(filepath.Join(fedDir, awsCredentialProcessScriptName)) ||
+			!awsManagedBlockPresent(filepath.Join(ybHome, ".aws", "config")) {
+			return false
+		}
+		// As for GCS: a token that stopped being refreshed is drift.
+		return !h.isOciSource() ||
+			(ociTokenFresh(filepath.Join(fedDir, ociTokenFileName)) && h.ociRefresherComplete())
 	}
 	return false
 }
@@ -367,7 +384,14 @@ func (h *ConfigureCloudFederation) setup(ctx context.Context, ybHome string) err
 		if err := validateS3Inputs(cfg); err != nil {
 			return err
 		}
-		if err := h.writeS3Artifacts(ctx, ybHome, cfg); err != nil {
+		tokenFile := ""
+		if h.isOciSource() {
+			var err error
+			if tokenFile, err = h.setupOciToken(ctx, fedDir); err != nil {
+				return err
+			}
+		}
+		if err := h.writeS3Artifacts(ctx, ybHome, cfg, tokenFile); err != nil {
 			return err
 		}
 		envCtx = map[string]any{
@@ -544,6 +568,8 @@ var federationDirections = map[federationDirection]bool{
 	{pb.ConfigureCloudFederationInput_GCP, pb.ConfigureCloudFederationInput_AWS}: true,
 	// GCS-on-OCI: the node exchanges its instance principal for an identity-domain JWT.
 	{pb.ConfigureCloudFederationInput_OCI, pb.ConfigureCloudFederationInput_GCP}: true,
+	// S3-on-OCI: the node exchanges the same identity-domain JWT for AWS credentials.
+	{pb.ConfigureCloudFederationInput_OCI, pb.ConfigureCloudFederationInput_AWS}: true,
 }
 
 // validateFederationDirection rejects a pair this node-agent has no artifacts for, rather than
@@ -617,12 +643,14 @@ func awsManagedBlockPresent(awsConfig string) bool {
 }
 
 // writeS3Artifacts renders the credential_process script under the federation dir and installs the
-// managed credential_process profile in ~/.aws/config. Idempotent: the existing managed block is
+// managed credential_process profile in ~/.aws/config. A non-empty tokenFile makes the script read
+// the OCI identity token from there instead of asking the GCE metadata server. Idempotent: the existing managed block is
 // stripped before the new one is appended, so re-running on drift never duplicates it.
 func (h *ConfigureCloudFederation) writeS3Artifacts(
 	ctx context.Context,
 	ybHome string,
 	cfg *pb.S3Config,
+	tokenFile string,
 ) error {
 	fedDir := federationDir(ybHome)
 	scriptPath := filepath.Join(fedDir, awsCredentialProcessScriptName)
@@ -642,8 +670,9 @@ func (h *ConfigureCloudFederation) writeS3Artifacts(
 	if err := module.InstallFile(
 		ctx,
 		map[string]any{
-			"audience": cfg.GetAudience(),
-			"role_arn": cfg.GetRoleArn(),
+			"audience":   cfg.GetAudience(),
+			"role_arn":   cfg.GetRoleArn(),
+			"token_file": tokenFile,
 		},
 		filepath.Join(module.ServerTemplateSubpath, awsCredentialProcessTemplate),
 		scriptPath,

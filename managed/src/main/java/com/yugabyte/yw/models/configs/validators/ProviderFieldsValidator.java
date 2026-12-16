@@ -122,6 +122,24 @@ public abstract class ProviderFieldsValidator extends BaseBeanValidator {
             null);
       }
     }
+    // A cloud provider's nodes all run on its cloud and hold one set of federation artifacts, so
+    // two targets they can reach would fail every node in ManageCloudFederation. An on-prem
+    // provider spans clouds, so each node takes the one its own cloud reaches.
+    if (providerCloud != CloudType.onprem) {
+      long reachable =
+          targets.stream()
+              .filter(t -> CrossCloudFederationDirections.isSupported(providerCloud, t.targetCloud))
+              .count();
+      if (reachable > 1) {
+        throwBeanProviderValidatorError(
+            "FEDERATED_IAM_TARGET_CLOUD",
+            String.format(
+                "Nodes on cloud %s can federate to only one target cloud, but %d are configured."
+                    + " Keep one.",
+                providerCloud, reachable),
+            null);
+      }
+    }
     validateOciIdentityDomainUrl(provider);
   }
 
