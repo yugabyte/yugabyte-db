@@ -31,7 +31,8 @@ extern bool yb_path_contains_parallel_hash(Path *path);
 extern void add_path(RelOptInfo *parent_rel, Path *new_path);
 extern bool add_path_precheck(RelOptInfo *parent_rel,
 							  Cost startup_cost, Cost total_cost,
-							  List *pathkeys, Relids required_outer);
+							  List *pathkeys, Relids required_outer,
+							  bool yb_needs_batched_rels);
 extern void add_partial_path(RelOptInfo *parent_rel, Path *new_path);
 extern bool add_partial_path_precheck(RelOptInfo *parent_rel,
 									  Cost total_cost, List *pathkeys);
@@ -346,6 +347,8 @@ extern RelOptInfo *build_child_join_rel(PlannerInfo *root,
 										SpecialJoinInfo *sjinfo, JoinType jointype);
 
 /* YB */
+extern Relids yb_join_req_outer_batched(Path *outer_path, Path *inner_path,
+										Relids *req_outer_unbatched);
 extern bool yb_has_same_batching_reqs(List *paths);
 extern ParamPathInfo *yb_find_batched_param_path_info(RelOptInfo *rel,
 													  Relids required_outer,
