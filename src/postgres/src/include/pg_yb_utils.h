@@ -171,6 +171,8 @@ extern bool IsYugaByteEnabled();
 extern bool yb_enable_docdb_tracing;
 extern bool yb_enable_pg_subscription;
 extern bool yb_test_subscription_skip_feedback;
+extern bool yb_subscription_apply_buffer_writes;
+extern bool yb_subscription_apply_batch_defer_checks;
 extern bool yb_enable_spi_dist_tracing;
 
 extern bool yb_read_from_followers;
@@ -730,6 +732,15 @@ extern bool yb_disable_parallel_query_in_ddl;
  * INSERT ON CONFLICT batching read batch size.
  */
 extern int	yb_insert_on_conflict_read_batch_size;
+
+/*
+ * Logical replication apply batching: see the GUCs of the same names.
+ */
+extern int	yb_subscription_apply_batch_max_txns;
+extern int	yb_subscription_apply_batch_max_bytes;
+extern int	yb_subscription_apply_batch_max_delay_ms;
+extern int	yb_subscription_apply_batch_max_commit_spread_ms;
+extern int	yb_subscription_apply_prefetch_max_rows;
 
 /*
  * How often a launcher re-probes the advisory lock of a subscription that
