@@ -1984,8 +1984,11 @@ consensus::PostponedApplyPtr TabletPeer::PostponeApply(
     state.pending_applies_done = true;
   }
 
+  // Tablet::Truncate does not delete the saved chunks of the vector indexes, so a chunk saved here
+  // would bring the truncated vectors back.
+  const vector_index::FlushMutableChunk flush(replicate_msg.op_type() != consensus::TRUNCATE_OP);
   if (FLAGS_postpone_storage_ops_until_vector_indexes_drained &&
-      !tablet_->vector_indexes().FlushDrained(&state.vector_index_drain_started)) {
+      !tablet_->vector_indexes().FlushDrained(flush, &state.vector_index_drain_started)) {
     return postponed;
   }
   return nullptr;

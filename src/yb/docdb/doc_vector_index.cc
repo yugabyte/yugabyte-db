@@ -896,8 +896,8 @@ class DocVectorIndexImpl : public DocVectorIndex {
     lsm_.SetInsertsWaitForFreeTasks(value);
   }
 
-  void StartFlushDrain() override {
-    lsm_.StartFlushDrain();
+  void StartFlushDrain(vector_index::FlushMutableChunk flush) override {
+    lsm_.StartFlushDrain(flush);
   }
 
   bool FlushDrained() override {

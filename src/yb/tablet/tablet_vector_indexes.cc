@@ -1411,14 +1411,15 @@ void TabletVectorIndexes::FinishBootstrap() {
   }
 }
 
-bool TabletVectorIndexes::FlushDrained(bool* drain_started) {
+bool TabletVectorIndexes::FlushDrained(
+    vector_index::FlushMutableChunk flush, bool* drain_started) {
   auto list = List();
   if (!list) {
     return true;
   }
   if (!*drain_started) {
     for (const auto& index : *list) {
-      index->StartFlushDrain();
+      index->StartFlushDrain(flush);
     }
     *drain_started = true;
   }

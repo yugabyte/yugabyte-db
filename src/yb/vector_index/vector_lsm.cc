@@ -3270,9 +3270,11 @@ void VectorLSM<Vector, DistanceResult>::WaitForUpdatesQueueEmpty() {
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
-void VectorLSM<Vector, DistanceResult>::StartFlushDrain() {
-  // A failure is left to the flush of the operation itself, which reports it.
-  WARN_NOT_OK(Flush(/* wait= */ false), LogPrefix() + "Start flush drain");
+void VectorLSM<Vector, DistanceResult>::StartFlushDrain(FlushMutableChunk flush) {
+  if (flush) {
+    // A failure is left to the flush of the operation itself, which reports it.
+    WARN_NOT_OK(Flush(/* wait= */ false), LogPrefix() + "Start flush drain");
+  }
   if (insert_registry_) {
     insert_registry_->AdvanceEpoch();
   }

@@ -266,7 +266,9 @@ class VectorLSM {
   // covers inserts and chunks queued after StartFlushDrain, e.g. by a backfill, and tasks of epochs
   // that other flushes advanced since. So it can return false for longer than needed, and the
   // operation's own flush is left with little to wait for. Does not block.
-  void StartFlushDrain();
+  // An operation that discards the storage passes FlushMutableChunk::kFalse: the drain then waits
+  // for the queued inserts, but saves no new chunk.
+  void StartFlushDrain(FlushMutableChunk flush);
   bool FlushDrained();
 
   // Vector LSM starts with background compactions disabled, they must be enabled explicitly

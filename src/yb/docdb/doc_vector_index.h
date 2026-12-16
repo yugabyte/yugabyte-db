@@ -326,7 +326,7 @@ class DocVectorIndex {
   virtual void SetInsertsWaitForFreeTasks(vector_index::WaitForFreeTasks value) = 0;
 
   // See VectorLSM::StartFlushDrain and VectorLSM::FlushDrained.
-  virtual void StartFlushDrain() = 0;
+  virtual void StartFlushDrain(vector_index::FlushMutableChunk flush) = 0;
   virtual bool FlushDrained() = 0;
 
   virtual bool TEST_HasBackgroundInserts() const = 0;

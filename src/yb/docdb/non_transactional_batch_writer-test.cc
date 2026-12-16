@@ -133,7 +133,9 @@ class CountingVectorIndex : public DocVectorIndex {
   void SetInsertsWaitForFreeTasks(vector_index::WaitForFreeTasks) override {
     LOG(FATAL) << "Unexpected call";
   }
-  void StartFlushDrain() override { LOG(FATAL) << "Unexpected call"; }
+  void StartFlushDrain(vector_index::FlushMutableChunk) override {
+    LOG(FATAL) << "Unexpected call";
+  }
   bool FlushDrained() override { LOG(FATAL) << "Unexpected call"; }
   bool TEST_HasBackgroundInserts() const override { LOG(FATAL) << "Unexpected call"; }
   size_t TEST_NextManifestFileNo() const override { LOG(FATAL) << "Unexpected call"; }
