@@ -9,6 +9,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.notNullValue;
 import static play.mvc.Http.Status.BAD_REQUEST;
+import static play.mvc.Http.Status.CONFLICT;
 import static play.mvc.Http.Status.OK;
 import static play.test.Helpers.contentAsString;
 
@@ -18,14 +19,18 @@ import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
+import com.yugabyte.yw.common.pa.PerfAdvisorClient.ExportMetricsType;
 import com.yugabyte.yw.common.pa.PerfAdvisorService;
 import com.yugabyte.yw.common.pa.PerfAdvisorServiceTest;
+import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.PACollector;
 import com.yugabyte.yw.models.PerfAdvisorEndpoint;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
+import com.yugabyte.yw.models.helpers.paendpoint.PerfAdvisorEndpointType;
 import java.io.IOException;
+import java.util.Date;
 import java.util.UUID;
 import okhttp3.HttpUrl;
 import okhttp3.mockwebserver.MockResponse;
@@ -134,8 +139,9 @@ public class PerfAdvisorEndpointApiControllerImpTest extends FakeDBApplication {
     }
   }
 
+  /** Only an Aeon integration makes a PA_ONLINE endpoint: it holds the key and rotates it. */
   @Test
-  public void testPaOnlineTypeIsRejectedUntilItExists() throws IOException {
+  public void testPaOnlineTypeIsRejectedHere() throws IOException {
     try (MockWebServer server = new MockWebServer()) {
       server.start();
       registerCollector(server);
@@ -145,8 +151,53 @@ public class PerfAdvisorEndpointApiControllerImpTest extends FakeDBApplication {
       Result result = assertPlatformException(() -> post(spec));
 
       assertThat(result.status(), equalTo(BAD_REQUEST));
-      assertThat(contentAsString(result), containsString("not supported yet"));
+      assertThat(contentAsString(result), containsString("adding an Aeon integration"));
     }
+  }
+
+  @Test
+  public void testAnEndpointAnAeonIntegrationMaintainsCannotBeChangedHere() {
+    Date now = new Date();
+    AeonIntegration integration = new AeonIntegration();
+    integration.setUuid(UUID.randomUUID());
+    integration.setCustomerUUID(customer.getUuid());
+    integration.setName("aeon-prod");
+    integration.setYbmUrl("https://cloud.example.com");
+    integration.setServiceKey("service-key");
+    integration.setYbmAccountId(UUID.randomUUID());
+    integration.setYbmProjectId(UUID.randomUUID());
+    integration.setYbmIntegrationId(UUID.randomUUID());
+    integration.setCreateTime(now);
+    integration.setUpdateTime(now);
+    integration.save();
+
+    PerfAdvisorEndpoint endpoint = new PerfAdvisorEndpoint();
+    endpoint.generateUUID();
+    endpoint.setCustomerUUID(customer.getUuid());
+    endpoint.setName("aeon-prod");
+    endpoint.setType(PerfAdvisorEndpointType.PA_ONLINE);
+    endpoint.setCollectionEndpoint("https://ingest.cloud.example.com");
+    endpoint.setMetricsEndpoint("https://ingest.cloud.example.com/api/v1/otlp/metrics");
+    endpoint.setMetricsType(ExportMetricsType.otlphttp);
+    endpoint.setAeonIntegrationUuid(integration.getUuid());
+    endpoint.setCreateTime(now);
+    endpoint.setUpdateTime(now);
+    endpoint.save();
+
+    Result edit =
+        assertPlatformException(
+            () ->
+                doRequestWithAuthTokenAndBody(
+                    "PUT", endpointUrl(endpoint.getUuid()), authToken, spec("renamed")));
+    Result delete =
+        assertPlatformException(
+            () -> doRequestWithAuthToken("DELETE", endpointUrl(endpoint.getUuid()), authToken));
+
+    assertThat(edit.status(), equalTo(CONFLICT));
+    assertThat(contentAsString(edit), containsString("Aeon integration"));
+    assertThat(delete.status(), equalTo(CONFLICT));
+    assertThat(
+        PerfAdvisorEndpoint.createQuery().idEq(endpoint.getUuid()).findOne(), notNullValue());
   }
 
   @Test

@@ -22,6 +22,8 @@ servers:
     host_port:
       default: localhost:9000
 tags:
+- name: Aeon Integration
+  description: Connections to YugabyteDB Anywhere integrations in YugabyteDB Aeon
 - name: Authentication
   description: Authentication operations on YBA
 - name: Backup Schedule
@@ -73,6 +75,295 @@ tags:
 - name: YBA Instance
   description: YBA Instance operations
 paths:
+  /customers/{cUUID}/aeon-integrations:
+    parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    get:
+      operationId: listAeonIntegrations
+      summary: List Aeon integrations
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>List the connections to YugabyteDB
+        Anywhere integrations in YugabyteDB Aeon.'
+      tags:
+      - Aeon Integration
+      responses:
+        '200':
+          $ref: '#/components/responses/AeonIntegrationListResp'
+        '400':
+          description: Invalid input
+        '500':
+          description: Server error
+      security:
+      - apiKeyAuth: []
+      x-yba-api-audit:
+        noAudit: true
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    post:
+      operationId: createAeonIntegration
+      summary: Create an Aeon integration
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Connect to a YugabyteDB Anywhere
+        integration in YugabyteDB Aeon with its service key. Mints
+
+        the first integration key, and creates the PA_ONLINE Perf Advisor Endpoint
+        the integration
+
+        maintains, probing it from a collector, so a connection that cannot carry
+        data is an error
+
+        here. Answers 503 when YugabyteDB Aeon cannot be reached.
+
+        '
+      tags:
+      - Aeon Integration
+      requestBody:
+        $ref: '#/components/requestBodies/AeonIntegrationReq'
+      responses:
+        '200':
+          $ref: '#/components/responses/AeonIntegrationResp'
+        '400':
+          description: Invalid input, or YugabyteDB Aeon refused the service key
+        '409':
+          description: YugabyteDB Aeon refused another integration key. Also returned
+            while a request with the same Idempotency-Key is still in progress.
+        '500':
+          description: Server error
+        '503':
+          description: YugabyteDB Aeon cannot be reached
+        '422':
+          description: The Idempotency-Key was already used for a different request
+      security:
+      - apiKeyAuth: []
+      x-yba-api-audit:
+        auditTargetType: AeonIntegration
+        auditTargetId: 'null'
+        auditActionType: CreateAeonIntegration
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: create
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+      x-yba-api-idempotent: true
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+      parameters:
+      - &id001
+        $ref: '#/components/parameters/IdempotencyKey'
+  /customers/{cUUID}/aeon-integrations/{aiUUID}:
+    parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: aiUUID
+      in: path
+      description: Aeon integration UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    get:
+      operationId: getAeonIntegration
+      summary: Get an Aeon integration
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Get one connection to a YugabyteDB
+        Anywhere integration in YugabyteDB Aeon.'
+      tags:
+      - Aeon Integration
+      responses:
+        '200':
+          $ref: '#/components/responses/AeonIntegrationResp'
+        '404':
+          description: Not found
+        '500':
+          description: Server error
+      security:
+      - apiKeyAuth: []
+      x-yba-api-audit:
+        noAudit: true
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    put:
+      operationId: editAeonIntegration
+      summary: Edit an Aeon integration
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Edit an Aeon integration. A new
+        service key must belong to the same YugabyteDB Aeon
+
+        integration. The new settings are checked against YugabyteDB Aeon and the
+        endpoint probed
+
+        before they are stored, then pushed to every collector already using the endpoint.
+
+        '
+      tags:
+      - Aeon Integration
+      requestBody:
+        $ref: '#/components/requestBodies/AeonIntegrationReq'
+      responses:
+        '200':
+          $ref: '#/components/responses/AeonIntegrationResp'
+        '400':
+          description: Invalid input, or YugabyteDB Aeon refused the service key
+        '404':
+          description: Not found
+        '500':
+          description: Server error
+        '503':
+          description: YugabyteDB Aeon cannot be reached
+      security:
+      - apiKeyAuth: []
+      x-yba-api-audit:
+        auditTargetType: AeonIntegration
+        auditTargetId: aiUUID.toString()
+        auditActionType: EditAeonIntegration
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: update
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    delete:
+      operationId: deleteAeonIntegration
+      summary: Delete an Aeon integration
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Disconnect an Aeon integration:
+        delete its Perf Advisor Endpoint and revoke its integration
+
+        keys. Refused with 409 while any universe is registered in online mode against
+        its endpoint,
+
+        and the universes are named in the error.
+
+        '
+      tags:
+      - Aeon Integration
+      responses:
+        '200':
+          description: successful operation
+        '404':
+          description: Not found
+        '409':
+          description: Universes still use the integration's endpoint
+        '500':
+          description: Server error
+      security:
+      - apiKeyAuth: []
+      x-yba-api-audit:
+        auditTargetType: AeonIntegration
+        auditTargetId: aiUUID.toString()
+        auditActionType: DeleteAeonIntegration
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: delete
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+  /customers/{cUUID}/aeon-integrations/{aiUUID}/rotate-key:
+    parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: aiUUID
+      in: path
+      description: Aeon integration UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    post:
+      operationId: rotateAeonIntegrationKey
+      summary: Replace an Aeon integration's integration key
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Mint a new integration key now,
+        push it to every collector using the integration''s endpoint,
+
+        and revoke the old key once they all have it. YugabyteDB Anywhere also does
+        this by itself
+
+        once half of a key''s lifetime has passed. When a collector could not be given
+        the new key,
+
+        the old key is kept and last_error says so.
+
+        '
+      tags:
+      - Aeon Integration
+      responses:
+        '200':
+          $ref: '#/components/responses/AeonIntegrationResp'
+        '400':
+          description: YugabyteDB Aeon refused the service key
+        '404':
+          description: Not found
+        '409':
+          description: YugabyteDB Aeon refused another integration key
+        '500':
+          description: Server error
+        '503':
+          description: YugabyteDB Aeon cannot be reached
+      security:
+      - apiKeyAuth: []
+      x-yba-api-audit:
+        auditTargetType: AeonIntegration
+        auditTargetId: aiUUID.toString()
+        auditActionType: RotateAeonIntegrationKey
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: update
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+      x-yba-no-request-body: true
   /customers/{cUUID}/auth/group-mappings:
     parameters:
     - name: cUUID
@@ -424,8 +715,7 @@ paths:
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
       parameters:
-      - &id001
-        $ref: '#/components/parameters/IdempotencyKey'
+      - *id001
   /customers/{cUUID}/backup-schedules/page:
     parameters:
     - name: cUUID
@@ -2457,6 +2747,8 @@ paths:
           description: Invalid input
         '404':
           description: Not found
+        '409':
+          description: The endpoint is maintained by an Aeon integration
         '500':
           description: Server error
       security:
@@ -2493,6 +2785,8 @@ paths:
           description: Invalid input
         '404':
           description: Not found
+        '409':
+          description: The endpoint is maintained by an Aeon integration
         '500':
           description: Server error
       security:
@@ -6117,6 +6411,202 @@ components:
       in: header
       description: Session token returned by login
   schemas:
+    AeonIntegrationSpec:
+      title: AeonIntegrationSpec
+      description: 'AeonIntegrationSpec
+
+
+        What a user sets on an Aeon integration: a connection to a YugabyteDB Anywhere
+        integration in
+
+        YugabyteDB Aeon. Paste the service key YugabyteDB Aeon showed when the integration
+        or the key was
+
+        created; YugabyteDB Anywhere reads the account, project and integration from
+        it. Part of
+
+        AeonIntegration and AeonIntegrationReq.
+
+        '
+      type: object
+      required:
+      - name
+      - ybm_url
+      properties:
+        name:
+          description: 'Name of the integration, unique per customer. Also the name
+            of the Perf Advisor Endpoint the
+
+            integration maintains, so it must not be taken by another endpoint.
+
+            '
+          type: string
+          example: aeon-prod
+          maxLength: 255
+        ybm_url:
+          description: URL of YugabyteDB Aeon.
+          type: string
+          example: https://cloud.yugabyte.com
+        ingest_url:
+          description: 'URL collectors push data to. Unset to use YugabyteDB Aeon''s
+            ingest endpoint, the host of
+
+            ybm_url with "ingest." in front. Set it to reach YugabyteDB Aeon some
+            other way, such as
+
+            through a private endpoint.
+
+            '
+          type: string
+          example: https://ingest.cloud.yugabyte.com
+        service_key:
+          description: 'The integration''s service key. Required on create. Omit it
+            on an edit to keep the stored key;
+
+            a new key must belong to the same integration. Never returned.
+
+            '
+          type: string
+          format: password
+          writeOnly: true
+    AeonIngestKeyInfo:
+      title: AeonIngestKeyInfo
+      description: 'AeonIngestKeyInfo
+
+
+        An integration key YugabyteDB Anywhere minted with the integration''s service
+        key, which its
+
+        collectors push data to YugabyteDB Aeon with. The key itself is never returned.
+        Part of
+
+        AeonIntegrationInfo.
+
+        '
+      type: object
+      properties:
+        id:
+          description: ID of the key in YugabyteDB Aeon.
+          type: string
+          format: uuid
+          readOnly: true
+        create_time:
+          description: When the key was created.
+          type: string
+          format: date-time
+          readOnly: true
+        expiry_time:
+          description: When YugabyteDB Aeon stops accepting the key.
+          type: string
+          format: date-time
+          readOnly: true
+        current:
+          description: 'Whether collectors are given this key. Any other key is being
+            replaced, and is revoked once
+
+            every collector has the current one.
+
+            '
+          type: boolean
+          readOnly: true
+    AeonIntegrationInfo:
+      title: AeonIntegrationInfo
+      description: 'AeonIntegrationInfo
+
+
+        System generated, read-only properties of an Aeon integration. Part of AeonIntegration.
+
+        '
+      type: object
+      required:
+      - uuid
+      properties:
+        uuid:
+          description: UUID of the integration in YugabyteDB Anywhere.
+          type: string
+          format: uuid
+          readOnly: true
+        customer_uuid:
+          description: UUID of the customer that owns the integration.
+          type: string
+          format: uuid
+          readOnly: true
+        ybm_account_id:
+          description: YugabyteDB Aeon account, read from the service key.
+          type: string
+          format: uuid
+          readOnly: true
+        ybm_project_id:
+          description: YugabyteDB Aeon project, read from the service key.
+          type: string
+          format: uuid
+          readOnly: true
+        ybm_integration_id:
+          description: The YugabyteDB Anywhere integration in YugabyteDB Aeon, read
+            from the service key.
+          type: string
+          format: uuid
+          readOnly: true
+        effective_ingest_url:
+          description: Where collectors push data to, from ingest_url or derived from
+            ybm_url.
+          type: string
+          readOnly: true
+        perf_advisor_endpoint_uuid:
+          description: 'The Perf Advisor Endpoint the integration maintains. Register
+            a universe in online mode
+
+            against it to send its Perf Advisor data to YugabyteDB Aeon.
+
+            '
+          type: string
+          format: uuid
+          readOnly: true
+        ingest_keys:
+          description: The integration keys YugabyteDB Anywhere holds, oldest first.
+          type: array
+          items:
+            $ref: '#/components/schemas/AeonIngestKeyInfo'
+          readOnly: true
+        last_error:
+          description: 'Why the last attempt to replace or revoke an integration key
+            failed. Unset once one succeeds.
+
+            '
+          type: string
+          readOnly: true
+        last_error_time:
+          description: When last_error happened.
+          type: string
+          format: date-time
+          readOnly: true
+        create_time:
+          description: Creation time.
+          type: string
+          format: date-time
+          readOnly: true
+        update_time:
+          description: Time of the last change.
+          type: string
+          format: date-time
+          readOnly: true
+    AeonIntegration:
+      title: AeonIntegration
+      description: 'AeonIntegration
+
+
+        A connection to a YugabyteDB Anywhere integration in YugabyteDB Aeon. Part
+        of AeonIntegrationResp
+
+        and AeonIntegrationListResp.
+
+        '
+      type: object
+      properties:
+        spec:
+          $ref: '#/components/schemas/AeonIntegrationSpec'
+        info:
+          $ref: '#/components/schemas/AeonIntegrationInfo'
     ResourceDefinition:
       title: ResourceDefinition
       description: Resource definition containing the resource type and resource set.
@@ -9175,6 +9665,16 @@ components:
           type: string
           format: uuid
           readOnly: true
+        aeon_integration_uuid:
+          description: 'The Aeon integration that maintains this endpoint. Such an
+            endpoint can only be changed or
+
+            deleted through its integration. Unset for an endpoint a user configured.
+
+            '
+          type: string
+          format: uuid
+          readOnly: true
         universe_uuids:
           description: Universes currently registered in online mode against this
             endpoint.
@@ -9206,10 +9706,10 @@ components:
         differ only in which values are valid, so this selects validation rather than
         the shape of the
 
-        configuration. PA_ONLINE is reserved for the Yugabyte-hosted service and is
-        rejected until that
+        configuration. PA_ONLINE is YugabyteDB Aeon''s Perf Advisor, and an endpoint
+        of that type is
 
-        exists.
+        created by adding an Aeon integration rather than through this API.
 
         '
       type: string
@@ -9249,13 +9749,17 @@ components:
           enum:
           - NONE
           - BASIC
+          - TOKEN
         username:
           description: Username. Required for BASIC.
           type: string
           example: byoc-metrics-writer
         password:
-          description: 'Password. Required for BASIC. Read back masked, and a masked
-            value sent on an edit keeps the
+          description: 'Password. Required for BASIC. For TOKEN, the bearer token,
+            which only an Aeon integration''s
+
+            endpoint carries. Read back masked, and a masked value sent on an edit
+            keeps the
 
             stored password rather than overwriting it.
 
@@ -16030,6 +16534,20 @@ components:
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
   responses:
+    AeonIntegrationListResp:
+      description: List of Aeon integrations
+      content:
+        application/json:
+          schema:
+            type: array
+            items:
+              $ref: '#/components/schemas/AeonIntegration'
+    AeonIntegrationResp:
+      description: Aeon integration
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/AeonIntegration'
     AuthGroupToRolesMappingResp:
       description: OK
       content:
@@ -16351,6 +16869,12 @@ components:
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
   requestBodies:
+    AeonIntegrationReq:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/AeonIntegrationSpec'
     AuthGroupToRolesMappingReq:
       required: true
       content:

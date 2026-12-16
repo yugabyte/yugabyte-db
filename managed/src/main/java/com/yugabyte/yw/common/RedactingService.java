@@ -169,6 +169,8 @@ public class RedactingService {
           .add("$..PASSWORD")
           // Dynatrace API token
           .add("$..apiToken")
+          // YugabyteDB Aeon service key of an Aeon integration
+          .add("$..service_key")
           .build();
 
   // List of json paths to any secret fields we want to redact.
