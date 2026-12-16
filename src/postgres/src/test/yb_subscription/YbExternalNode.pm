@@ -45,9 +45,10 @@ test code works with either Cluster or YbExternalNode.
 
 =cut
 
-# Every external node, so a YugabyteDB publisher's wait_for_catchup can reach
-# the subscriber: apply progress against such a publisher is only observable
-# there, and wait_for_catchup is a method on the publisher.
+# Every external node, so a YugabyteDB publisher's wait_for_catchup can find
+# the subscription it waits for, and through it the slot: wait_for_catchup is
+# a method on the publisher, and names the subscription only by its
+# application_name.
 my @ALL_NODES;
 
 sub new
@@ -677,10 +678,13 @@ sub _yb_find_downstream
 
 # A YugabyteDB publisher has no WAL position to compare: pg_current_wal_lsn() is
 # unsupported, and the LSNs in pg_stat_replication are virtual WAL positions.
-# Hybrid time is the real ordering.  The publisher's safe_time passes T only once
-# every commit at or before T has been streamed, so an applied hybrid time at or
-# past a target read now proves every earlier commit was applied.  $mode has no
-# analogue - there is one notion of apply progress.
+# Hybrid time is the real ordering.  A HYBRID_TIME slot's restart time passes T
+# only once every commit at or before T has been sent and acknowledged, and the
+# subscriber acknowledges a commit only once it has applied it.  So a restart
+# time at or past a target read now proves every earlier commit was applied,
+# checked on the publisher as upstream's wait is.  $mode has no analogue: there
+# is one notion of apply progress.  The restart time moves every
+# cdcsdk_update_restart_time_interval_secs, which the clusters set to 1.
 sub _yb_wait_for_catchup
 {
 	my ($self, $appname) = @_;
@@ -689,33 +693,32 @@ sub _yb_wait_for_catchup
 	croak 'publisher ' . $self->name . ' returned no hybrid time'
 	  unless defined($target) && $target =~ /^\d+$/;
 
-	print "Waiting for subscription \"$subname\" on " . $downstream->name
-	  . " to apply past hybrid time $target\n";
+	# pg_subscription is a shared catalog, so this finds the subscription in
+	# any database, as upstream's application_name match does.
+	my $slot = $downstream->safe_psql('postgres',
+		'SELECT subslotname FROM pg_catalog.pg_subscription WHERE subname = '
+		  . _quote_literal($subname));
+	croak "subscription \"$subname\" on " . $downstream->name . ' has no slot'
+	  unless defined($slot) && $slot ne '';
+	croak "more than one subscription \"$subname\" on " . $downstream->name
+	  if $slot =~ /\n/;
 
-	# relid IS NULL selects the apply worker; a tablesync worker's progress says
-	# nothing about the subscription as a whole.  pid IS NOT NULL keeps only
-	# subscriptions that actually have a running worker: pg_stat_subscription
-	# left-joins pg_subscription, which is a shared catalog, so a same-named
-	# subscription in another database contributes an all-NULL row that would
-	# make bool_and false forever.  count(*) guards the empty case, where
-	# bool_and is NULL and the subscription has not started applying at all.
-	my $query = qq[SELECT count(*) > 0
-	                  AND bool_and(COALESCE(st.yb_last_commit_ht >= $target, false))
-	     FROM pg_catalog.pg_subscription s
-	     JOIN pg_catalog.pg_stat_subscription st ON st.subid = s.oid
-	    WHERE s.subname = ] . _quote_literal($subname) . qq[
-	      AND st.relid IS NULL AND st.pid IS NOT NULL];
-
-	# Query once directly first: safe_psql croaks with the server's own message,
-	# so a subscriber whose pg_stat_subscription has no yb_last_commit_ht fails
-	# immediately instead of after the poll timeout.
-	if ($downstream->safe_psql('postgres', $query) ne 't')
+	print "Waiting for slot \"$slot\" of subscription \"$subname\" on "
+	  . $downstream->name . " to pass hybrid time $target\n";
+	my $query = 'SELECT yb_restart_commit_ht >= ' . $target
+	  . ' FROM pg_catalog.pg_replication_slots WHERE slot_name = ' . _quote_literal($slot);
+	if ($self->poll_query_until('postgres', $query))
 	{
-		$downstream->poll_query_until('postgres', $query)
-		  or croak "timed out waiting for \"$subname\" to apply past hybrid time $target";
+		print "done\n";
+		return;
 	}
-	print "done\n";
-	return;
+
+	my $state = $self->safe_psql('postgres',
+		'SELECT yb_restart_commit_ht || \' \' || confirmed_flush_lsn'
+		  . ' FROM pg_catalog.pg_replication_slots WHERE slot_name = '
+		  . _quote_literal($slot));
+	croak "timed out waiting for slot \"$slot\" to pass hybrid time $target "
+	  . "(restart time, confirmed_flush_lsn: " . ($state eq '' ? 'no such slot' : $state) . ')';
 }
 
 sub wait_for_catchup
