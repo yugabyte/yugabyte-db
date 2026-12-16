@@ -319,4 +319,40 @@ public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTes
 
     waitForRowCount("t", 0);
   }
+
+  /**
+   * A subscriber BEFORE UPDATE trigger that changes the key turns a replicated
+   * UPDATE into a key change, which YB applies as a delete of the old key plus
+   * an insert of the new one: the ybctid is the row's DocDB key.  A YB
+   * publisher never sends a key-changing UPDATE itself, so this is how one
+   * reaches the apply path.  The new row must keep the subscriber-only column,
+   * and the index must move with it.
+   */
+  @Test
+  public void testTriggerKeyChangeMovesRow() throws Exception {
+    exec(pubConn, "CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
+    exec(pubConn, "ALTER TABLE t REPLICA IDENTITY DEFAULT");
+    exec(subConn, "CREATE TABLE t (id INT PRIMARY KEY, val TEXT, extra INT DEFAULT 7)");
+    exec(subConn, "CREATE INDEX t_val ON t (val)");
+    createPubSub("t");
+
+    execOnPublisher("INSERT INTO t VALUES (1, 'a')");
+    waitForRows("SELECT id, val, extra FROM t", Arrays.asList(row("1", "a", "7")));
+    exec(subConn, "UPDATE t SET extra = 42 WHERE id = 1");
+
+    // Created after the local UPDATE, which it would otherwise rekey.
+    exec(subConn, "CREATE FUNCTION t_rekey() RETURNS TRIGGER AS $$ "
+                  + "BEGIN NEW.id := NEW.id + 100; RETURN NEW; END; $$ LANGUAGE plpgsql");
+    exec(subConn, "CREATE TRIGGER t_rekey BEFORE UPDATE ON t "
+                  + "FOR EACH ROW EXECUTE FUNCTION t_rekey()");
+    exec(subConn, "ALTER TABLE t ENABLE ALWAYS TRIGGER t_rekey");
+
+    execOnPublisher("UPDATE t SET val = 'b' WHERE id = 1");
+    waitForRows("SELECT id, val, extra FROM t", Arrays.asList(row("101", "b", "42")));
+
+    exec(subConn, "SET enable_seqscan = off");
+    assertEquals(Arrays.asList(row("101")),
+                 fetchRows(subConn, "SELECT id FROM t WHERE val = 'b'"));
+    assertEquals(0, fetchRows(subConn, "SELECT id FROM t WHERE val = 'a'").size());
+  }
 }
