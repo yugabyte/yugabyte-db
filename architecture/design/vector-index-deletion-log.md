@@ -11,10 +11,10 @@ Status: in development, #37982. The feature lands in parts; each section below n
 | B2 | A compaction drops the deleted vectors, and the deletions it no longer needs | Done |
 | D | The write time of a vector in its payload | Done |
 | E | Hybrid time filter of the chunks, for snapshots and restores to a time | Done |
-| C | DocDB produces the deletions, after the fix of #36288 | Planned |
+| C | DocDB produces the deletions, after the fix of #36288 | Done |
 | F | Search decides candidates by their write and deletion times | Planned |
 
-Until C, nothing produces deletions and no index has a deletions cutoff, so of the parts before it only E has a runtime effect: in indexes that store the payload, the vectors a restore rolls back are dead.
+Until F, a search still reads the row of every candidate once the tablet has a vector deletion, so the deletions take effect only in compactions.
 
 ## Motivation
 
@@ -24,7 +24,7 @@ The deletion log gives such an index the deletions of its vectors, so compaction
 
 ## Producing deletions
 
-Part C, planned.
+Part C, done.
 
 `PgsqlWriteOperation::FillRemovedVectorId` reads the old vector id of a row a DELETE or UPDATE removes or replaces, and sends it in `delete_vector_ids` for every table. For a table with the reverse mapping the ids become mapping tombstones, as before. For a table without it they become mapping tombstones with nothing behind them, which regular compactions drop, and deletions in every vector index of the tablet without the reverse mapping (`VectorIndexesUpdater::DeleteVectors`): the list does not say which table or column the ids are from.
 
@@ -32,9 +32,9 @@ A deletion is the pair (vector id, hybrid time): the vector is not visible at th
 
 - the commit time, when the intents of a transaction are applied;
 - the batch hybrid time, for a non-transactional write;
-- the local batch hybrid time on an xCluster target, for both of its paths. The source time could be below the cutoff of a past compaction of the target, see below.
+- the local batch hybrid time on an xCluster target, for both of its paths. The source time could be below the cutoff of a past compaction of the target, see below. The rows keep the source times there, so the vectors inserted on a target give their chunk no `min_vector_hybrid_time`, which keeps their deletions.
 
-A DELETE or UPDATE rolled back to a savepoint must produce no deletion, see #36288. This feature has to land after that fix: compaction would otherwise drop the vector of a live row.
+A DELETE or UPDATE rolled back to a savepoint produces no deletion (#36288): the delete list carries its subtransaction, and the apply skips the lists of aborted ones. Compaction would otherwise drop the vector of a live row. Delete lists written before `vector_index_delete_list_with_subtransaction` have no subtransaction and are applied anyway; tables without the reverse mapping are not supported on such releases.
 
 ## Storage
 
@@ -81,7 +81,7 @@ A compaction collects the deletions of its inputs that it keeps, see below, into
 
 ### The cutoff
 
-A compaction removes the vectors deleted at or below its cutoff, `VectorLSMOptions::deletions_cutoff`. Part C provides it from `IndexContext::DeletionsCutoff`: the history cutoff of the tablet, kept at or below `Tablet::SafeTimeBelowRunningTransactions`, the safe time below the start of every transaction not applied yet. So every deletion at or below the cutoff, and every vector write at or below it, is already in the index. It is `kMin`, which removes nothing:
+A compaction removes the vectors deleted at or below its cutoff, `VectorLSMOptions::deletions_cutoff`, which comes from `IndexContext::DeletionsCutoff`: the history cutoff of the tablet, kept at or below `Tablet::SafeTimeBelowRunningTransactions`, the safe time below the start of every transaction not applied yet. So every deletion at or below the cutoff, and every vector write at or below it, is already in the index. It is `kMin`, which removes nothing:
 
 - until the transactions of the tablet are loaded;
 - while the index is being backfilled, since a backfill inserts the vectors of the rows it read later than their deletions.
