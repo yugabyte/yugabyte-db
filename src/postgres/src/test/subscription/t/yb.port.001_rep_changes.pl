@@ -41,10 +41,6 @@ $node_publisher->safe_psql('postgres',
 $node_publisher->safe_psql('postgres',
 	"CREATE TABLE tab_include (a int, b text, CONSTRAINT covering PRIMARY KEY(a) INCLUDE(b))"
 );
-# Ensure publisher sends PK as replica identity (explicit DEFAULT; needed for PG-to-YB)
-$node_publisher->safe_psql('postgres', "ALTER TABLE tab_rep REPLICA IDENTITY DEFAULT");
-$node_publisher->safe_psql('postgres', "ALTER TABLE tab_mixed REPLICA IDENTITY DEFAULT");
-$node_publisher->safe_psql('postgres', "ALTER TABLE tab_include REPLICA IDENTITY DEFAULT");
 $node_publisher->safe_psql('postgres',
 	"CREATE TABLE tab_full_pk (a int primary key, b text)");
 $node_publisher->safe_psql('postgres',
@@ -99,31 +95,15 @@ $node_subscriber->safe_psql('postgres',
 # replication of the table without columns
 $node_subscriber->safe_psql('postgres', "CREATE TABLE tab_no_col()");
 
-# On YugabyteDB the default replica identity is CHANGE, but the publisher uses
-# DEFAULT (primary key). Match the publisher so UPDATE/DELETE work.
-$node_subscriber->safe_psql('postgres', "ALTER TABLE tab_rep REPLICA IDENTITY DEFAULT");
-$node_subscriber->safe_psql('postgres', "ALTER TABLE tab_mixed REPLICA IDENTITY DEFAULT");
-$node_subscriber->safe_psql('postgres', "ALTER TABLE tab_include REPLICA IDENTITY DEFAULT");
-
-# Verify replica identity on publisher (must send PK; relreplident d=DEFAULT)
-my $result = $node_publisher->safe_psql('postgres',
-	"SELECT c.relname, c.relreplident::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname IN ('tab_rep', 'tab_mixed', 'tab_include') ORDER BY 1");
-is($result, "tab_include|d\ntab_mixed|d\ntab_rep|d",
-	'publisher tab_rep, tab_mixed, tab_include have REPLICA IDENTITY DEFAULT');
-
-# Verify replica identity on subscriber (relreplident: d=DEFAULT, n=NOTHING, f=FULL)
-$result = $node_subscriber->safe_psql('postgres',
-	"SELECT c.relname, c.relreplident::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname IN ('tab_rep', 'tab_mixed', 'tab_include') ORDER BY 1");
-is($result, "tab_include|d\ntab_mixed|d\ntab_rep|d",
-	'subscriber tab_rep, tab_mixed, tab_include have REPLICA IDENTITY DEFAULT');
-
-# A YugabyteDB publisher records each table's replica identity in the stream when
-# the slot is created, and never revisits it, so the later "add REPLICA IDENTITY
-# FULL so we can update" would not reach this subscription: the UPDATEs below
-# would be rejected forever and wedge the apply worker.  Set it up front instead.
-# tab_full_pk is already FULL above, and the assertions that FULL enables here are
-# the ones still commented out below, so nothing is lost by moving it earlier.
+#
+# YB: a YugabyteDB publisher records each table's replica identity in the
+# stream when the slot is created, and never revisits it, so the later "add
+# REPLICA IDENTITY FULL so we can update" would not reach this subscription:
+# the UPDATEs below would be rejected forever and wedge the apply worker.  Set
+# it up front instead.  The TODO blocks below are assertions that fail with a
+# YugabyteDB subscriber; Test::More reports one that passes again.
 my $yb_publisher = $node_publisher->can('is_yb') && $node_publisher->is_yb;
+my $yb_subscriber = $node_subscriber->can('is_yb') && $node_subscriber->is_yb;
 if ($yb_publisher)
 {
 	$node_publisher->safe_psql('postgres',
@@ -155,7 +135,7 @@ $node_subscriber->wait_for_subscription_sync($node_publisher, 'tap_sub');
 # Reset IO statistics, for the WAL sender check with pg_stat_io.
 $node_publisher->safe_psql('postgres', "SELECT pg_stat_reset_shared('io')");
 
-$result =
+my $result =
   $node_subscriber->safe_psql('postgres', "SELECT count(*) FROM tab_notrep");
 is($result, qq(0), 'check non-replicated table is empty on subscriber');
 
@@ -231,18 +211,18 @@ is($result, qq(2), 'check replicated changes for table having no columns');
 # far enough from the reset done above to not impact the run time.
 #
 # YB: a YugabyteDB walsender reads the virtual WAL from DocDB, not WAL files,
-# so pg_stat_io never counts WAL reads for it.
+# so pg_stat_io never counts WAL reads for it.  Upstream's indentation is kept.
 if (!$yb_publisher)
 {
-	$node_publisher->poll_query_until(
-		'postgres',
-		qq[SELECT sum(reads) > 0
-	       FROM pg_catalog.pg_stat_io
-	       WHERE backend_type = 'walsender'
-	       AND object = 'wal']
-	  )
-	  or die
-	  "Timed out while waiting for the walsender to update its IO statistics";
+$node_publisher->poll_query_until(
+	'postgres',
+	qq[SELECT sum(reads) > 0
+       FROM pg_catalog.pg_stat_io
+       WHERE backend_type = 'walsender'
+       AND object = 'wal']
+  )
+  or die
+  "Timed out while waiting for the walsender to update its IO statistics";
 }
 
 # insert some duplicate rows
@@ -368,26 +348,28 @@ $node_publisher->safe_psql('postgres',
 
 $node_publisher->wait_for_catchup('tap_sub');
 
-# TODO: re-enable when REPLICA IDENTITY FULL + duplicate tuples update is fixed
-# $result = $node_subscriber->safe_psql('postgres',
-#	"SELECT count(*), min(a), max(a) FROM tab_full");
-# is($result, qq(20|1|100),
-#	'update works with REPLICA IDENTITY FULL and duplicate tuples');
+TODO:
+{
+local $TODO = 'YB: REPLICA IDENTITY FULL updates and subscriber-local values (issue to file)' if $yb_subscriber;
 
-# TODO: re-enable when REPLICA IDENTITY FULL update (no-PK) is fixed
-# $result = $node_subscriber->safe_psql('postgres',
-#	"SELECT x FROM tab_full2 ORDER BY 1");
-# is( $result, qq(a
-# bb
-# bb),
-#	'update works with REPLICA IDENTITY FULL and text datums');
+$result = $node_subscriber->safe_psql('postgres',
+	"SELECT count(*), min(a), max(a) FROM tab_full");
+is($result, qq(20|1|100),
+	'update works with REPLICA IDENTITY FULL and duplicate tuples');
 
-# TODO: re-enable when REPLICA IDENTITY FULL update + subscriber local defaults fixed
-# $result = $node_subscriber->safe_psql('postgres',
-#	"SELECT * FROM tab_mixed ORDER BY a");
-# is( $result, qq(local|1.1|baz|1
-# local|2.2|bar|2),
-#	'update works with different column order and subscriber local values');
+$result = $node_subscriber->safe_psql('postgres',
+	"SELECT x FROM tab_full2 ORDER BY 1");
+is( $result, qq(a
+bb
+bb),
+	'update works with REPLICA IDENTITY FULL and text datums');
+
+$result = $node_subscriber->safe_psql('postgres',
+	"SELECT * FROM tab_mixed ORDER BY a");
+is( $result, qq(local|1.1|baz|1
+local|2.2|bar|2),
+	'update works with different column order and subscriber local values');
+}
 
 $result = $node_subscriber->safe_psql('postgres',
 	"SELECT * FROM tab_full_pk ORDER BY a");
@@ -412,19 +394,24 @@ $node_publisher->safe_psql('postgres', "DELETE FROM tab_full_pk WHERE a = 2");
 
 $node_publisher->wait_for_catchup('tap_sub');
 
-# TODO: the ExternalNode logfile is a stub; re-enable when the harness can read
-# the subscriber's postgres log.  PG18+ reports these as update_missing /
-# delete_missing conflicts at LOG.
-my $logfile;
-# $logfile = slurp_file($node_subscriber->logfile, $log_location_sub);
-# like(
-# 	$logfile,
-# 	qr/conflict detected on relation "public.tab_full_pk": conflict=update_missing.*\n.*DETAIL:.* Could not find the row to be updated: remote row \(1, quux\), replica identity \(a\)=\(1\)/m,
-# 	'update target row is missing');
-# like(
-# 	$logfile,
-# 	qr/conflict detected on relation "public.tab_full_pk": conflict=delete_missing.*\n.*DETAIL:.* Could not find the row to be deleted: replica identity \(a\)=\(2\)/m,
-# 	'delete target row is missing');
+my $logfile = slurp_file($node_subscriber->logfile, $log_location_sub);
+TODO:
+{
+local $TODO = 'YB: update_missing and delete_missing conflicts (issue to file)' if $yb_subscriber;
+
+like(
+	$logfile,
+	qr/conflict detected on relation "public.tab_full_pk": conflict=update_missing.*\n.*DETAIL:.* Could not find the row to be updated: remote row \(1, quux\), replica identity \(a\)=\(1\)/m,
+	'update target row is missing');
+like(
+	$logfile,
+	qr/conflict detected on relation "public.tab_full": conflict=update_missing.*\n.*DETAIL:.* Could not find the row to be updated: remote row \(26\), replica identity full \(25\)/m,
+	'update target row is missing');
+like(
+	$logfile,
+	qr/conflict detected on relation "public.tab_full_pk": conflict=delete_missing.*\n.*DETAIL:.* Could not find the row to be deleted: replica identity \(a\)=\(2\)/m,
+	'delete target row is missing');
+}
 
 $node_subscriber->append_conf('postgresql.conf',
 	"log_min_messages = warning");
@@ -446,14 +433,18 @@ is( $result, qq(1|3|1.1|local
 $node_publisher->safe_psql('postgres',
 	"UPDATE tab_mixed SET c = 3.3 WHERE a = 2");
 
-if ($ENV{YB_SUBSCRIBER_CONNSTR}) { sleep(3); } else { $node_publisher->wait_for_catchup('tap_sub'); }
+$node_publisher->wait_for_catchup('tap_sub');
 
-# TODO: re-enable when large (non-transmitted) column is preserved on subscriber
-# $result = $node_subscriber->safe_psql('postgres',
-#	"SELECT a, length(b), c, d FROM tab_mixed ORDER BY a");
-# is( $result, qq(1|3|1.1|local
-# 2|500000|3.3|local),
-#	'update with non-transmitted large column value');
+TODO:
+{
+local $TODO = 'YB: an unchanged TOASTed column (issue to file)' if $yb_subscriber;
+
+$result = $node_subscriber->safe_psql('postgres',
+	"SELECT a, length(b), c, d FROM tab_mixed ORDER BY a");
+is( $result, qq(1|3|1.1|local
+2|500000|3.3|local),
+	'update with non-transmitted large column value');
+}
 
 # check behavior with dropped columns
 
@@ -466,14 +457,18 @@ $node_publisher->safe_psql('postgres', "ALTER TABLE tab_mixed DROP COLUMN b");
 $node_publisher->safe_psql('postgres',
 	"UPDATE tab_mixed SET c = 11.11 WHERE a = 1");
 
-if ($ENV{YB_SUBSCRIBER_CONNSTR}) { sleep(3); } else { $node_publisher->wait_for_catchup('tap_sub'); }
+$node_publisher->wait_for_catchup('tap_sub');
 
-# TODO: re-enable when update preserves subscriber values for dropped publisher column
-# $result = $node_subscriber->safe_psql('postgres',
-#	"SELECT * FROM tab_mixed ORDER BY a");
-# is( $result, qq(local|11.11|baz|1
-# local|2.2|bar|2),
-#	'update works with dropped publisher column');
+TODO:
+{
+local $TODO = 'YB: a column dropped on the publisher (issue to file)' if $yb_subscriber;
+
+$result = $node_subscriber->safe_psql('postgres',
+	"SELECT * FROM tab_mixed ORDER BY a");
+is( $result, qq(local|11.11|baz|1
+local|2.2|bar|2),
+	'update works with dropped publisher column');
+}
 
 $node_subscriber->safe_psql('postgres',
 	"ALTER TABLE tab_mixed DROP COLUMN d");
@@ -481,14 +476,18 @@ $node_subscriber->safe_psql('postgres',
 $node_publisher->safe_psql('postgres',
 	"UPDATE tab_mixed SET c = 22.22 WHERE a = 2");
 
-if ($ENV{YB_SUBSCRIBER_CONNSTR}) { sleep(3); } else { $node_publisher->wait_for_catchup('tap_sub'); }
+$node_publisher->wait_for_catchup('tap_sub');
 
-# TODO: re-enable when update with dropped subscriber column shows correct column mapping
-# $result = $node_subscriber->safe_psql('postgres',
-#	"SELECT * FROM tab_mixed ORDER BY a");
-# is( $result, qq(11.11|baz|1
-# 22.22|bar|2),
-#	'update works with dropped subscriber column');
+TODO:
+{
+local $TODO = 'YB: a column dropped on the subscriber (issue to file)' if $yb_subscriber;
+
+$result = $node_subscriber->safe_psql('postgres',
+	"SELECT * FROM tab_mixed ORDER BY a");
+is( $result, qq(11.11|baz|1
+22.22|bar|2),
+	'update works with dropped subscriber column');
+}
 
 # Verify that GUC settings supplied in the CONNECTION string take effect on
 # the publisher's walsender.  We do this by enabling log_statement_stats in
@@ -520,13 +519,11 @@ my $oldpid = $node_publisher->safe_psql('postgres',
 $node_subscriber->safe_psql('postgres',
 	"ALTER SUBSCRIPTION tap_sub CONNECTION '$publisher_connstr options=''-c log_statement_stats=on'''"
 );
-if ($ENV{YB_SUBSCRIBER_CONNSTR}) { sleep(5); } else {
 $node_publisher->poll_query_until('postgres',
 	"SELECT pid != $oldpid FROM pg_stat_replication WHERE application_name = 'tap_sub' AND state = 'streaming';"
   )
   or die
   "Timed out while waiting for apply to restart after changing CONNECTION";
-}
 
 # Check that the expected QUERY STATISTICS message appears,
 # which shows that log_statement_stats=on from the CONNECTION string
@@ -544,33 +541,27 @@ $oldpid = $node_publisher->safe_psql('postgres',
 $node_subscriber->safe_psql('postgres',
 	"ALTER SUBSCRIPTION tap_sub SET PUBLICATION tap_pub_ins_only WITH (copy_data = false)"
 );
-if ($ENV{YB_SUBSCRIBER_CONNSTR}) { sleep(5); } else {
 $node_publisher->poll_query_until('postgres',
 	"SELECT pid != $oldpid FROM pg_stat_replication WHERE application_name = 'tap_sub' AND state = 'streaming';"
   )
   or die
   "Timed out while waiting for apply to restart after changing PUBLICATION";
-}
 
 $node_publisher->safe_psql('postgres',
 	"INSERT INTO tab_ins SELECT generate_series(1001,1100)");
 $node_publisher->safe_psql('postgres', "DELETE FROM tab_rep");
 
 # Restart the publisher and check the state of the subscriber which
-# should be in a streaming state after catching up.  Skip when using external nodes.
-if (!$ENV{YB_SUBSCRIBER_CONNSTR} && !$ENV{PG_PUBLISHER_CONNSTR}) {
-	$node_publisher->stop('fast');
-	$node_publisher->start;
-	$node_publisher->wait_for_catchup('tap_sub');
-} elsif ($ENV{YB_SUBSCRIBER_CONNSTR}) {
-	sleep(5);
-}
+# should be in a streaming state after catching up.
+$node_publisher->stop('fast');
+$node_publisher->start;
 
-# TODO: re-enable when timing with external subscriber is stable
-# $result = $node_subscriber->safe_psql('postgres',
-#	"SELECT count(*), min(a), max(a) FROM tab_ins");
-# is($result, qq(1152|1|1100),
-#	'check replicated inserts after subscription publication change');
+$node_publisher->wait_for_catchup('tap_sub');
+
+$result = $node_subscriber->safe_psql('postgres',
+	"SELECT count(*), min(a), max(a) FROM tab_ins");
+is($result, qq(1152|1|1100),
+	'check replicated inserts after subscription publication change');
 
 $result = $node_subscriber->safe_psql('postgres',
 	"SELECT count(*), min(a), max(a) FROM tab_rep");
@@ -605,10 +596,16 @@ $node_publisher->safe_psql('postgres', "INSERT INTO tab_notrep VALUES (11)");
 
 $node_publisher->wait_for_catchup('tap_sub');
 
-# TODO: with external publisher logfile may be stub or message missing
-# $logfile = slurp_file($node_publisher->logfile, $log_location_pub);
-# ok($logfile =~ qr/skipped replication of an empty transaction with XID/,
-#	'empty transaction is skipped');
+$logfile = slurp_file($node_publisher->logfile, $log_location_pub);
+TODO:
+{
+local $TODO = 'YB: the publisher log of a skipped empty transaction (issue to file)' if $yb_publisher;
+
+like(
+	$logfile,
+	qr/skipped replication of an empty transaction with XID/,
+	'empty transaction is skipped');
+}
 
 $result =
   $node_subscriber->safe_psql('postgres', "SELECT count(*) FROM tab_notrep");
@@ -618,15 +615,14 @@ $node_publisher->append_conf('postgresql.conf', "log_min_messages = warning");
 $node_publisher->reload;
 
 # note that data are different on provider and subscriber
-# TODO: re-enable when alter publication + external subscriber timing is stable
-# $result = $node_subscriber->safe_psql('postgres',
-#	"SELECT count(*), min(a), max(a) FROM tab_ins");
-# is($result, qq(1052|1|1002),
-#	'check replicated deletes after alter publication');
+$result = $node_subscriber->safe_psql('postgres',
+	"SELECT count(*), min(a), max(a) FROM tab_ins");
+is($result, qq(1052|1|1002),
+	'check replicated deletes after alter publication');
 
-# $result = $node_subscriber->safe_psql('postgres',
-#	"SELECT count(*), min(a), max(a) FROM tab_full");
-# is($result, qq(19|0|100), 'check replicated insert after alter publication');
+$result = $node_subscriber->safe_psql('postgres',
+	"SELECT count(*), min(a), max(a) FROM tab_full");
+is($result, qq(19|0|100), 'check replicated insert after alter publication');
 
 # check restart on rename
 $oldpid = $node_publisher->safe_psql('postgres',
@@ -634,13 +630,11 @@ $oldpid = $node_publisher->safe_psql('postgres',
 );
 $node_subscriber->safe_psql('postgres',
 	"ALTER SUBSCRIPTION tap_sub RENAME TO tap_sub_renamed");
-if ($ENV{YB_SUBSCRIBER_CONNSTR}) { sleep(5); } else {
 $node_publisher->poll_query_until('postgres',
 	"SELECT pid != $oldpid FROM pg_stat_replication WHERE application_name = 'tap_sub_renamed' AND state = 'streaming';"
   )
   or die
   "Timed out while waiting for apply to restart after renaming SUBSCRIPTION";
-}
 
 # check all the cleanup
 $node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION tap_sub_renamed");
@@ -669,28 +663,31 @@ is($result, qq(0), 'check replication origin was dropped on subscriber');
 $node_subscriber->stop('fast');
 $node_publisher->stop('fast');
 
-# CREATE PUBLICATION while wal_level=minimal should succeed, with a WARNING.
-# Skip when using external nodes: we cannot set wal_level on an external publisher.
-if (!$ENV{YB_SUBSCRIBER_CONNSTR} && !$ENV{PG_PUBLISHER_CONNSTR}) {
-	$node_publisher->append_conf(
-		'postgresql.conf', qq(
+#
+# YB: skipped for an external publisher, whose wal_level cannot be changed
+# from here.  Upstream's indentation is kept.
+SKIP:
+{
+skip 'wal_level cannot be changed on an external publisher (YB)', 1
+  if $node_publisher->isa('YbExternalNode');
+# CREATE PUBLICATION while wal_level=minimal should succeed, with a WARNING
+$node_publisher->append_conf(
+	'postgresql.conf', qq(
 wal_level=minimal
 max_wal_senders=0
 ));
-	$node_publisher->start;
-	($result, my $retout, my $reterr) = $node_publisher->psql(
-		'postgres', qq{
+$node_publisher->start;
+($result, my $retout, my $reterr) = $node_publisher->psql(
+	'postgres', qq{
 BEGIN;
 CREATE TABLE skip_wal();
 CREATE PUBLICATION tap_pub2 FOR TABLE skip_wal;
 ROLLBACK;
 });
-	like(
-		$reterr,
-		qr/WARNING:  logical decoding must be enabled to publish logical changes/,
-		'CREATE PUBLICATION while "wal_level=minimal"');
-} else {
-	pass('CREATE PUBLICATION while "wal_level=minimal" (skipped with external nodes)');
+like(
+	$reterr,
+	qr/WARNING:  logical decoding must be enabled to publish logical changes/,
+	'CREATE PUBLICATION while "wal_level=minimal"');
 }
 
 done_testing();

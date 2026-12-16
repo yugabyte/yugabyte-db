@@ -431,8 +431,8 @@ is( $node_subscriber->safe_psql('postgres', "SELECT * FROM tab6 ORDER BY a"),
 2|66||), 'replication with the original primary key');
 
 # YB: on a YugabyteDB publisher the PRIMARY KEY change rewrites the table, and the
-# rewrite re-sends its existing rows as INSERTs, which the subscriber already has
-# (TestPgSubscriptionPublisherRewrite).  The body keeps upstream's indentation.
+# rewrite re-sends its existing rows as INSERTs, which the subscriber already
+# has.  The body keeps upstream's indentation.
 SKIP:
 {
 skip 'a YugabyteDB publisher re-sends rows a table rewrite copies', 1
@@ -517,8 +517,8 @@ is( $node_subscriber->safe_psql('postgres', "SELECT * FROM tab7 ORDER BY a"),
 2|66||), 'replication with the original primary key');
 
 # YB: on a YugabyteDB publisher the PRIMARY KEY change rewrites the table, and the
-# rewrite re-sends its existing rows as INSERTs, which the subscriber already has
-# (TestPgSubscriptionPublisherRewrite).  The body keeps upstream's indentation.
+# rewrite re-sends its existing rows as INSERTs, which the subscriber already
+# has.  The body keeps upstream's indentation.
 SKIP:
 {
 skip 'a YugabyteDB publisher re-sends rows a table rewrite copies', 2
@@ -585,7 +585,7 @@ is( $node_subscriber->safe_psql('postgres', "SELECT * FROM tab7 ORDER BY a"),
 # YB: a YugabyteDB publisher does not support REPLICA IDENTITY USING INDEX
 # (#1124).  Every index named below is its table's primary key, so DEFAULT is
 # the same replica identity.
-my %pub_pkey_ri = map {;
+my %yb_pub_ri = map {;
 	$_ => ($node_publisher->can('is_yb') && $node_publisher->is_yb)
 	  ? 'DEFAULT'
 	  : "USING INDEX ${_}_pkey"
@@ -598,11 +598,11 @@ $node_publisher->safe_psql(
 
 	CREATE TABLE test_part_a_1 PARTITION OF test_part_a FOR VALUES IN (1,2,3,4,5);
 	ALTER TABLE test_part_a_1 ADD PRIMARY KEY (a);
-	ALTER TABLE test_part_a_1 REPLICA IDENTITY $pub_pkey_ri{test_part_a_1};
+	ALTER TABLE test_part_a_1 REPLICA IDENTITY $yb_pub_ri{test_part_a_1};
 
 	CREATE TABLE test_part_a_2 PARTITION OF test_part_a FOR VALUES IN (6,7,8,9,10);
 	ALTER TABLE test_part_a_2 ADD PRIMARY KEY (b);
-	ALTER TABLE test_part_a_2 REPLICA IDENTITY $pub_pkey_ri{test_part_a_2};
+	ALTER TABLE test_part_a_2 REPLICA IDENTITY $yb_pub_ri{test_part_a_2};
 
 	-- initial data, one row in each partition
 	INSERT INTO test_part_a VALUES (1, 3);
@@ -621,7 +621,7 @@ $node_subscriber->safe_psql(
 
 	CREATE TABLE test_part_a_2 PARTITION OF test_part_a FOR VALUES IN (6,7,8,9,10);
 	ALTER TABLE test_part_a_2 ADD PRIMARY KEY (b);
-	ALTER TABLE test_part_a_2 REPLICA IDENTITY DEFAULT;
+	ALTER TABLE test_part_a_2 REPLICA IDENTITY DEFAULT;  -- YB: as above
 ));
 
 # create a publication replicating just the column "a", which is not enough
@@ -669,11 +669,11 @@ $node_publisher->safe_psql(
 
 	CREATE TABLE test_part_b_1 PARTITION OF test_part_b FOR VALUES IN (1,2,3,4,5);
 	ALTER TABLE test_part_b_1 ADD PRIMARY KEY (a);
-	ALTER TABLE test_part_b_1 REPLICA IDENTITY $pub_pkey_ri{test_part_b_1};
+	ALTER TABLE test_part_b_1 REPLICA IDENTITY $yb_pub_ri{test_part_b_1};
 
 	CREATE TABLE test_part_b_2 PARTITION OF test_part_b FOR VALUES IN (6,7,8,9,10);
 	ALTER TABLE test_part_b_2 ADD PRIMARY KEY (b);
-	ALTER TABLE test_part_b_2 REPLICA IDENTITY $pub_pkey_ri{test_part_b_2};
+	ALTER TABLE test_part_b_2 REPLICA IDENTITY $yb_pub_ri{test_part_b_2};
 
 	-- initial data, one row in each partitions
 	INSERT INTO test_part_b VALUES (1, 1);
@@ -692,7 +692,7 @@ $node_subscriber->safe_psql(
 
 	CREATE TABLE test_part_b_2 PARTITION OF test_part_b FOR VALUES IN (6,7,8,9,10);
 	ALTER TABLE test_part_b_2 ADD PRIMARY KEY (b);
-	ALTER TABLE test_part_b_2 REPLICA IDENTITY DEFAULT;
+	ALTER TABLE test_part_b_2 REPLICA IDENTITY DEFAULT;  -- YB: as above
 ));
 
 # create a publication replicating both columns, which is sufficient for
@@ -747,11 +747,11 @@ $node_publisher->safe_psql(
 
 	CREATE TABLE test_part_c_1 PARTITION OF test_part_c FOR VALUES IN (1,3);
 	ALTER TABLE test_part_c_1 ADD PRIMARY KEY (a);
-	ALTER TABLE test_part_c_1 REPLICA IDENTITY $pub_pkey_ri{test_part_c_1};
+	ALTER TABLE test_part_c_1 REPLICA IDENTITY $yb_pub_ri{test_part_c_1};
 
 	CREATE TABLE test_part_c_2 PARTITION OF test_part_c FOR VALUES IN (2,4);
 	ALTER TABLE test_part_c_2 ADD PRIMARY KEY (b);
-	ALTER TABLE test_part_c_2 REPLICA IDENTITY $pub_pkey_ri{test_part_c_2};
+	ALTER TABLE test_part_c_2 REPLICA IDENTITY $yb_pub_ri{test_part_c_2};
 
 	-- initial data, one row for each partition
 	INSERT INTO test_part_c VALUES (1, 3, 5);
@@ -770,7 +770,7 @@ $node_subscriber->safe_psql(
 
 	CREATE TABLE test_part_c_2 PARTITION OF test_part_c FOR VALUES IN (2,4);
 	ALTER TABLE test_part_c_2 ADD PRIMARY KEY (b);
-	ALTER TABLE test_part_c_2 REPLICA IDENTITY DEFAULT;
+	ALTER TABLE test_part_c_2 REPLICA IDENTITY DEFAULT;  -- YB: as above
 ));
 
 # create a publication replicating data through partition root, with a column
@@ -866,7 +866,7 @@ $node_publisher->safe_psql(
 
 	CREATE TABLE test_part_d_1 PARTITION OF test_part_d FOR VALUES IN (1,3);
 	ALTER TABLE test_part_d_1 ADD PRIMARY KEY (a);
-	ALTER TABLE test_part_d_1 REPLICA IDENTITY $pub_pkey_ri{test_part_d_1};
+	ALTER TABLE test_part_d_1 REPLICA IDENTITY $yb_pub_ri{test_part_d_1};
 
 	INSERT INTO test_part_d VALUES (1, 2);
 ));
@@ -884,7 +884,7 @@ $node_subscriber->safe_psql(
 
 	CREATE TABLE test_part_d_2 PARTITION OF test_part_d FOR VALUES IN (2,4);
 	ALTER TABLE test_part_d_2 ADD PRIMARY KEY (a);
-	ALTER TABLE test_part_d_2 REPLICA IDENTITY DEFAULT;
+	ALTER TABLE test_part_d_2 REPLICA IDENTITY DEFAULT;  -- YB: as above
 ));
 
 # create a publication replicating both columns, which is sufficient for
@@ -1064,6 +1064,7 @@ is( $node_subscriber->safe_psql(
 
 $node_publisher->safe_psql(
 	'postgres', qq(
+	-- YB: DROP PUBLICATION takes one name at a time (#880).
 	DROP PUBLICATION pub1;
 	DROP PUBLICATION pub2;
 	DROP PUBLICATION pub3;
