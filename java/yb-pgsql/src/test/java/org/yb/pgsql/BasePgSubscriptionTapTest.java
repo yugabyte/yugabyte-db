@@ -47,10 +47,12 @@ import org.yb.util.EnvAndSysPropertyUtil;
 import org.yb.util.ProcessUtil;
 
 /**
- * Runs the logical replication subscriber TAP tests (src/postgres/src/test/yb_subscription) as
- * JUnit tests, one per .pl file, between two YugabyteDB clusters.
+ * Runs the logical replication subscriber TAP tests (src/postgres/src/test/subscription/t, with
+ * the harness in src/postgres/src/test/yb_subscription) as JUnit tests, one per .pl file, between
+ * two YugabyteDB clusters.  A port, yb.port.NAME.pl, runs in place of upstream's NAME.pl;
+ * yb.orig.*.pl are YugabyteDB's own.
  *
- * The harness (SubscriptionCommon.pm) needs two separate clusters rather than two databases of
+ * The harness (YbSubscriptionCommon.pm) needs two separate clusters rather than two databases of
  * one: both nodes use the database 'postgres', and the publisher and subscriber each get reset
  * as a whole between tests.  The base class's miniCluster is the subscriber; the publisher is a
  * second MiniYBCluster that lives for the whole class.  Both are kept across tests, since the
@@ -276,17 +278,16 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSQLTest {
     }
   }
 
-  /** Every TAP test the shell runner would run: upstream files, with the YB copy winning. */
+  /** Every TAP test the shell runner would run: upstream files, a port in place of its file. */
   protected static List<Object[]> discoverTapTests() {
     TreeSet<String> names = new TreeSet<>();
-    for (File dir : new File[] {new File(PG_TAP_DIR, "t"), new File(YB_TAP_DIR, "t")}) {
-      File[] files = dir.listFiles((d, n) -> n.endsWith(".pl"));
-      if (files == null) {
-        throw new IllegalStateException("No TAP tests found in " + dir);
-      }
-      for (File f : files) {
-        names.add(f.getName().replaceFirst("\\.pl$", ""));
-      }
+    File dir = new File(PG_TAP_DIR, "t");
+    File[] files = dir.listFiles((d, n) -> n.endsWith(".pl") && !n.startsWith("yb.port."));
+    if (files == null) {
+      throw new IllegalStateException("No TAP tests found in " + dir);
+    }
+    for (File f : files) {
+      names.add(f.getName().replaceFirst("\\.pl$", ""));
     }
     List<Object[]> params = new ArrayList<>();
     for (String name : names) {
@@ -296,8 +297,8 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSQLTest {
   }
 
   private static File resolveTapFile(String name) {
-    File yb = new File(YB_TAP_DIR, "t/" + name + ".pl");
-    return yb.exists() ? yb : new File(PG_TAP_DIR, "t/" + name + ".pl");
+    File port = new File(PG_TAP_DIR, "t/yb.port." + name + ".pl");
+    return port.exists() ? port : new File(PG_TAP_DIR, "t/" + name + ".pl");
   }
 
   private static String connstr(MiniYBCluster cluster) {
@@ -376,7 +377,7 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSQLTest {
     cmd.add("-I" + new File(PG_TAP_DIR.getParentFile(), "perl"));
     cmd.add("-I" + YB_TAP_DIR);
     // -M runs before the script body, so Cluster->new() is patched before the test calls it.
-    cmd.add("-MSubscriptionCommon");
+    cmd.add("-MYbSubscriptionCommon");
     cmd.add(tapFile.getPath());
 
     ProcessBuilder pb = new ProcessBuilder(cmd).directory(YB_TAP_DIR).redirectErrorStream(true);
