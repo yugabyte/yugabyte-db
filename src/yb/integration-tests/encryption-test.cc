@@ -33,6 +33,7 @@
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/random_util.h"
+#include "yb/util/scope_exit.h"
 #include "yb/util/status_log.h"
 #include "yb/util/stol_utils.h"
 #include "yb/util/string_util.h"
