@@ -126,6 +126,8 @@
 
 /* YB includes */
 #include "pg_yb_utils.h"
+#include "utils/uuid.h"
+#include "yb/yql/pggate/ybc_pggate.h"
 
 List	   *table_states_not_ready = NIL;
 
@@ -133,6 +135,7 @@ static StringInfo copybuf = NULL;
 
 /* YB declarations */
 pg_noreturn static void YbExitNoApplyWorker(void);
+static const char *yb_universe_uuid_hex(void);
 
 /*
  * Wait until the relation sync state is set in the catalog to the expected
@@ -1257,6 +1260,40 @@ void
 ReplicationSlotNameForTablesync(Oid suboid, Oid relid,
 								char *syncslotname, Size szslot)
 {
+	/*
+	 * YB: every node has its own system identifier, and the slot is looked up
+	 * again by name from whichever node resumes the sync or drops the
+	 * subscription.  The universe UUID is what the nodes share.  With it the
+	 * name is at most 62 characters, which still fits a slot name.
+	 */
+	if (IsYugaByteEnabled())
+	{
+		const char *uuid = yb_universe_uuid_hex();
+
+		if (uuid == NULL)
+		{
+			/* MyLogicalRepWorker is unset in a backend running DDL. */
+			if (MyLogicalRepWorker != NULL && am_tablesync_worker())
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("could not determine the universe UUID, which names the tablesync slot"),
+						 errhint("The universe UUID is assigned once the AutoFlag master_enable_universe_uuid_heartbeat_check is promoted.")));
+
+			/*
+			 * No tablesync worker could have created a slot, so a name that
+			 * no worker uses makes the caller's drop (missing_ok) a no-op.
+			 */
+			ereport(WARNING,
+					(errmsg("could not determine the name of the tablesync slot of table %u",
+							relid),
+					 errdetail("A slot left on the publisher must be dropped there.")));
+			uuid = "";
+		}
+		snprintf(syncslotname, szslot, "pg_%u_sync_%u_%s", suboid, relid,
+				 uuid);
+		return;
+	}
+
 	snprintf(syncslotname, szslot, "pg_%u_sync_%u_" UINT64_FORMAT, suboid,
 			 relid, GetSystemIdentifier());
 }
@@ -1765,4 +1802,41 @@ YbExitNoApplyWorker(void)
 			(errmsg("logical replication table synchronization worker for subscription %u, table %u will stop because this node no longer runs the subscription's apply worker",
 					MyLogicalRepWorker->subid, MyLogicalRepWorker->relid)));
 	proc_exit(0);
+}
+
+/*
+ * YB: The universe UUID without its dashes, so that it can be part of a
+ * replication slot name, or NULL if the cluster has none yet: the master
+ * assigns it once the AutoFlag master_enable_universe_uuid_heartbeat_check is
+ * promoted.  It never changes once set, so it is fetched once per process.
+ */
+static const char *
+yb_universe_uuid_hex(void)
+{
+	static char hex[2 * UUID_LEN + 1] = "";
+
+	if (hex[0] == '\0')
+	{
+		YbcServerDescriptor *servers = NULL;
+		size_t		nservers = 0;
+		char		buf[sizeof(hex)];
+		size_t		len = 0;
+		const char *c;
+
+		HandleYBStatus(YBCGetTabletServerHosts(&servers, &nservers));
+		for (c = nservers > 0 ? servers[0].universe_uuid : ""; *c; c++)
+		{
+			if (*c == '-')
+				continue;
+			if (len == sizeof(buf) - 1 ||
+				!((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'f')))
+				return NULL;
+			buf[len++] = *c;
+		}
+		if (len != 2 * UUID_LEN)
+			return NULL;
+		buf[len] = '\0';
+		strlcpy(hex, buf, sizeof(hex));
+	}
+	return hex;
 }
