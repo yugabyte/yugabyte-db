@@ -1,85 +1,69 @@
 #!/bin/bash
-# Start the two YugabyteDB clusters the harness replicates between, in one of the
-# two configurations the suite is characterised under.  Both need a restart to
-# change, since every setting here is either a gflag or PGC_POSTMASTER.
+# Start the two YugabyteDB clusters the harness replicates between, with the
+# publisher's tables defaulting to the given replica identity.  Every setting
+# here is a gflag or PGC_POSTMASTER, so changing one needs a restart.
 #
-#   ./start_yb_clusters.sh pgoutput   # publisher tables default to DEFAULT
-#   ./start_yb_clusters.sh yboutput   # publisher defaults to CHANGE, subscriber
-#                                     # creates its slots with yboutput
+#   ./start_yb_clusters.sh [CHANGE|DEFAULT|FULL]   # default DEFAULT
 #
-# pgoutput is the configuration a PostgreSQL subscriber could also reach.
-# yboutput is YugabyteDB's own default replica identity end to end, and needs
-# the yb_subscription_use_yboutput build.  See the README for why each flag is
-# here; every one of them fails as a hang rather than an error.
+# The flags are BasePgSubscriptionLifecycleTest's and BasePgSubscriptionTapTest's,
+# which are the source of truth: keep this script in step with them.
 set -e
 
-MODE="${1:-pgoutput}"
-case "$MODE" in
-  pgoutput|yboutput) ;;
-  *) echo "usage: $0 [pgoutput|yboutput]" >&2; exit 1 ;;
+PUB_RI="${1:-DEFAULT}"
+case "$PUB_RI" in
+  CHANGE|DEFAULT|FULL) ;;
+  *) echo "usage: $0 [CHANGE|DEFAULT|FULL]" >&2; exit 1 ;;
 esac
 
 YB_SRC="${YB_SRC_ROOT:-$(cd "$(dirname "$0")/../../../../.." && pwd)}"
 YUGABYTED="$YB_SRC/bin/yugabyted"
-PUB_DIR="${PUB_BASE_DIR:-/tmp/yb_subscription_tap/ybpub}"
-SUB_DIR="${SUB_BASE_DIR:-/tmp/yb_subscription_tap/ybsub}"
+TAP_DIR="${TEST_TMPDIR:-/tmp}/yb_subscription_tap"
+PUB_DIR="${PUB_BASE_DIR:-$TAP_DIR/ybpub}"
+SUB_DIR="${SUB_BASE_DIR:-$TAP_DIR/ybsub}"
 PUB_ADDR=127.0.0.1
 SUB_ADDR=127.0.0.2
 
-# The publisher's replica identity is the variable under test.  It must be the
-# gflag, not only the GUC: the master builds the stream's replica-identity map
-# from the DocDB schema, which comes from the gflag, while pg_class comes from
-# the GUC.  Setting only the GUC leaves pg_class disagreeing with the stream.
-if [ "$MODE" = yboutput ]; then
-  PUB_RI=CHANGE
-  SUB_EXTRA=",yb_subscription_use_yboutput=on"
-else
-  PUB_RI=DEFAULT
-  SUB_EXTRA=""
-fi
+# Subscriptions need transactional DDL, which comes with object locking and
+# concurrent DDL (the flag validators tie them together on masters and tservers
+# alike), and advisory locks, which the apply worker takes to exclude workers on
+# other nodes.
+master_flags="master_auto_run_initdb=true,\
+TEST_dcheck_for_missing_schema_packing=false,\
+ysql_yb_enable_pg_subscription=true,\
+ysql_yb_enable_advisory_locks=true,\
+ysql_yb_ddl_transaction_block_enabled=true,\
+enable_object_locking_for_table_locks=true"
 
-# cdc_enable_intra_transactional_before_image lets a publisher build the before
-# image of a row its own uncommitted transaction wrote; without it 015_stream and
-# 016_stream_subxact never get past "Failed to get the beforeimage".
-#
-# DDL inside a transaction block is on by default in release builds and off in
-# debug ones.  Turn it on so a debug build runs the mode that ships: with it off,
-# 017_stream_ddl and 019_stream_subxact_ddl_abort abort on the publisher before
-# anything is replicated.  It comes with object locking for table locks and
-# concurrent DDL, which the flag validators tie to it on the master as well as
-# the tserver, so these are release's defaults as one set.
-ddl_flags="ysql_yb_ddl_transaction_block_enabled=true,\
+# The replica identity is the gflag, not only the GUC: the master builds a
+# stream's replica identities from the DocDB schema, which follows the gflag,
+# while pg_class follows the GUC.  A HYBRID_TIME slot's restart time, which
+# wait_for_catchup polls, moves once per cdcsdk_update_restart_time_interval_secs.
+tserver_flags="ysql_yb_enable_pg_subscription=true,\
+TEST_dcheck_for_missing_schema_packing=false,\
+ysql_yb_enable_advisory_locks=true,\
+ysql_yb_ddl_transaction_block_enabled=true,\
 enable_object_locking_for_table_locks=true,\
-ysql_enable_concurrent_ddl=true,\
-ysql_yb_enable_ddl_savepoint_support=true"
-#
-# Auto-analyze is off: the tests drop and recreate their databases, and a
-# DROP DATABASE waits on a ProcSignalBarrier that auto-analyze backends stuck
-# connecting to that database never absorb, so the reset hangs.
-#
-# max_logical_replication_workers must be >= 6 for 010_truncate.  wal_sender_timeout
-# is what paces wait_for_catchup, which waits on a keepalive.
-common_conf="yb_enable_pg_subscription=on,max_logical_replication_workers=6,\
-yb_enable_replication_slot_exclusive_lock=on,wal_sender_timeout=6s,yb_enable_cbo=on"
+allowed_preview_flags_csv=ysql_yb_enable_replication_slot_exclusive_lock,\
+ysql_yb_enable_replication_slot_exclusive_lock=true,\
+ysql_cdc_active_replication_slot_window_ms=0,\
+cdcsdk_update_restart_time_interval_secs=1,\
+cdc_send_null_before_image_if_not_exists=true,\
+cdc_enable_intra_transactional_before_image=true,\
+ysql_enable_auto_analyze=false,\
+ysql_num_shards_per_tserver=1"
+
+pg_conf="yb_subscription_takeover_probe_interval_ms=10000,\
+max_logical_replication_workers=6,wal_sender_timeout=6s,yb_enable_cbo=on"
 
 start_one()
 {
-	local base_dir=$1 addr=$2 ri=$3 extra=$4
+	local base_dir=$1 addr=$2 ri=$3
 	"$YUGABYTED" start \
 		--base_dir="$base_dir" \
 		--advertise_address="$addr" \
-		--master_flags "master_auto_run_initdb=true,TEST_dcheck_for_missing_schema_packing=false,\
-ysql_yb_enable_pg_subscription=true,$ddl_flags" \
-		--tserver_flags "ysql_yb_enable_replication_commands=true,\
-ysql_yb_enable_pg_subscription=true,\
-ysql_yb_use_commit_time_ht_in_replication=true,\
-ysql_yb_default_replica_identity=$ri,\
-TEST_dcheck_for_missing_schema_packing=false,\
-cdc_enable_intra_transactional_before_image=true,\
-ysql_enable_auto_analyze=false,\
-$ddl_flags,\
-ysql_num_shards_per_tserver=1,\
-ysql_pg_conf_csv={$common_conf,yb_default_replica_identity=$ri$extra}"
+		--master_flags "$master_flags" \
+		--tserver_flags "$tserver_flags,ysql_yb_default_replica_identity=$ri,\
+ysql_pg_conf_csv={$pg_conf,yb_default_replica_identity=$ri}"
 }
 
 # "yugabyted stop" cannot be trusted here: it dies with
@@ -116,12 +100,12 @@ stop_one "$PUB_DIR" "$PUB_ADDR"
 stop_one "$SUB_DIR" "$SUB_ADDR"
 
 echo "Starting publisher ($PUB_ADDR), replica identity $PUB_RI..."
-start_one "$PUB_DIR" "$PUB_ADDR" "$PUB_RI" ""
+start_one "$PUB_DIR" "$PUB_ADDR" "$PUB_RI"
 
 # The subscriber's own tables' replica identity does not affect apply, so it is
-# held at DEFAULT in both modes to keep the publisher the only variable.
-echo "Starting subscriber ($SUB_ADDR)${SUB_EXTRA:+, $SUB_EXTRA}..."
-start_one "$SUB_DIR" "$SUB_ADDR" DEFAULT "$SUB_EXTRA"
+# held at DEFAULT to keep the publisher the only variable.
+echo "Starting subscriber ($SUB_ADDR)..."
+start_one "$SUB_DIR" "$SUB_ADDR" DEFAULT
 
 echo
 YSQLSH="$YB_SRC/build/latest/postgres/bin/ysqlsh"
@@ -151,8 +135,4 @@ echo "Verifying the settings actually took effect:"
 	-c "SELECT 'publisher yb_default_replica_identity=' || current_setting('yb_default_replica_identity')"
 "$YSQLSH" "host=$SUB_ADDR port=5433 user=yugabyte dbname=postgres" -t -A \
 	-c "SELECT 'subscriber yb_enable_pg_subscription=' || current_setting('yb_enable_pg_subscription')"
-if [ "$MODE" = yboutput ]; then
-	"$YSQLSH" "host=$SUB_ADDR port=5433 user=yugabyte dbname=postgres" -t -A \
-		-c "SELECT 'subscriber yb_subscription_use_yboutput=' || current_setting('yb_subscription_use_yboutput')"
-fi
 echo "Done."

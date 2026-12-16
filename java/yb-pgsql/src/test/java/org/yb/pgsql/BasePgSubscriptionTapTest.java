@@ -59,12 +59,12 @@ import org.yb.util.ProcessUtil;
  * harness resets them itself, and recreated only after a failure so one broken test does not
  * leave state for the next.
  *
- * Both clusters get the flags start_yb_clusters.sh gives them in its pgoutput mode; see the
- * yb_subscription README for why each one is needed.  The two flag sets are the same apart from
- * the replica identity, so either cluster can publish and subscribe: 030_origin and 100_bugs put
- * nodes that do both on each of them.
+ * Both clusters get BasePgSubscriptionLifecycleTest's subscription flags, which
+ * start_yb_clusters.sh copies, plus the few the TAP tests need on top.  The two flag sets are
+ * the same apart from the replica identity, so either cluster can publish and subscribe:
+ * 030_origin and 100_bugs put nodes that do both on each of them.
  */
-public abstract class BasePgSubscriptionTapTest extends BasePgSQLTest {
+public abstract class BasePgSubscriptionTapTest extends BasePgSubscriptionLifecycleTest {
   private static final Logger LOG = LoggerFactory.getLogger(BasePgSubscriptionTapTest.class);
 
   protected static final File YB_TAP_DIR =
@@ -146,18 +146,6 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSQLTest {
   }
 
   @Override
-  protected Map<String, String> getMasterFlags() {
-    Map<String, String> flagMap = super.getMasterFlags();
-    flagMap.put("TEST_dcheck_for_missing_schema_packing", "false");
-    flagMap.put("ysql_yb_enable_pg_subscription", "true");
-    flagMap.put("ysql_yb_publish_ddl_queue", "true");
-    flagMap.put("ysql_yb_allow_replication_slot_lsn_types", "true");
-    flagMap.put("ysql_yb_enable_advisory_locks", "true");
-    putYugabytedDefaults(flagMap);
-    return flagMap;
-  }
-
-  @Override
   protected Map<String, String> getTServerFlags() {
     return tserverFlags("subscriber", "DEFAULT", extraSubscriberPgConf());
   }
@@ -165,23 +153,25 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSQLTest {
   private Map<String, String> tserverFlags(String role, String replicaIdentity,
                                            List<String> extraPgConf) {
     Map<String, String> flagMap = super.getTServerFlags();
-    flagMap.put("ysql_yb_enable_replication_commands", "true");
-    flagMap.put("ysql_yb_enable_pg_subscription", "true");
-    flagMap.put("ysql_yb_publish_ddl_queue", "true");
-    flagMap.put("ysql_yb_use_commit_time_ht_in_replication", "true");
-    flagMap.put("ysql_yb_allow_replication_slot_lsn_types", "true");
-    flagMap.put("ysql_yb_enable_advisory_locks", "true");
+    // The gflag, not only the GUC: the master builds a stream's replica identities from the
+    // DocDB schema, which follows the gflag, while pg_class follows the GUC.
     flagMap.put("ysql_yb_default_replica_identity", replicaIdentity);
-    flagMap.put("TEST_dcheck_for_missing_schema_packing", "false");
-    flagMap.put("cdc_enable_intra_transactional_before_image", "true");
-    flagMap.put("ysql_enable_auto_analyze", "false");
-    putYugabytedDefaults(flagMap);
-    appendToYsqlPgConf(flagMap, "yb_enable_pg_subscription=on");
-    appendToYsqlPgConf(flagMap, "max_logical_replication_workers=6");
-    appendToYsqlPgConf(flagMap, "yb_enable_replication_slot_exclusive_lock=on");
-    appendToYsqlPgConf(flagMap, "wal_sender_timeout=6s");
-    appendToYsqlPgConf(flagMap, "yb_enable_cbo=on");
     appendToYsqlPgConf(flagMap, "yb_default_replica_identity=" + replicaIdentity);
+    // The tests drop and recreate their databases, and DROP DATABASE waits on a
+    // ProcSignalBarrier that an auto-analyze backend connecting to it never absorbs.
+    flagMap.put("ysql_enable_auto_analyze", "false");
+    // 015_stream and 016_stream_subxact update rows their own transaction inserted.
+    flagMap.put("cdc_enable_intra_transactional_before_image", "true");
+    // yugabyted's planner, which the suite is characterised under.
+    appendToYsqlPgConf(flagMap, "yb_enable_cbo=on");
+    // 010_truncate asks for 6 with append_conf, which cannot change a running server.
+    appendToYsqlPgConf(flagMap, "max_logical_replication_workers=6");
+    // Tests drop and recreate subscriptions often; a walsender whose subscriber went away
+    // holds its slot until this runs out.
+    appendToYsqlPgConf(flagMap, "wal_sender_timeout=6s");
+    // wait_for_catchup waits for the subscription slot's restart time, which moves once per
+    // this interval (60s by default).
+    flagMap.put("cdcsdk_update_restart_time_interval_secs", "1");
     // Tests read the servers' logs through pg_current_logfile(), which is empty unless the
     // logging collector is on.  The tserver turns it on only when it logs to files itself, and
     // MiniCluster's --logtostderr comes last on the command line, so turn it on here instead.
@@ -195,19 +185,6 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSQLTest {
       appendToYsqlPgConf(flagMap, conf);
     }
     return flagMap;
-  }
-
-  // Defaults the suite is characterized with under start_yb_clusters.sh that a MiniCluster does
-  // not have.  Transactional DDL is on by default in release builds and off in debug ones; the
-  // flag validators tie these four together on masters and tservers alike.
-  private static void putYugabytedDefaults(Map<String, String> flagMap) {
-    // yugabyted turns read committed on.  Without it 207's triggers poll for gate rows that the
-    // worker's REPEATABLE READ snapshot never sees.
-    flagMap.put("yb_enable_read_committed_isolation", "true");
-    flagMap.put("ysql_yb_ddl_transaction_block_enabled", "true");
-    flagMap.put("enable_object_locking_for_table_locks", "true");
-    flagMap.put("ysql_enable_concurrent_ddl", "true");
-    flagMap.put("ysql_yb_enable_ddl_savepoint_support", "true");
   }
 
   @Before
