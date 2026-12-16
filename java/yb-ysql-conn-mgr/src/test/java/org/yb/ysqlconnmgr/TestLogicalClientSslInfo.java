@@ -149,17 +149,17 @@ public class TestLogicalClientSslInfo extends BaseYsqlConnMgr {
 
   @Test
   public void testSslInfoMatchesDirectConnectionAuthBackend() throws Exception {
-    runSslInfoMatchesDirectConnection(true);
+    restartWithSingleBackend(true /* enableAuthBackend */);
+    runSslInfoMatchesDirectConnection();
   }
 
   @Test
   public void testSslInfoMatchesDirectConnectionAuthPassthrough() throws Exception {
-    runSslInfoMatchesDirectConnection(false);
+    restartWithSingleBackend(false /* enableAuthBackend */);
+    runSslInfoMatchesDirectConnection();
   }
 
-  private void runSslInfoMatchesDirectConnection(boolean enableAuthBackend) throws Exception {
-    restartWithSingleBackend(enableAuthBackend);
-
+  private void runSslInfoMatchesDirectConnection() throws Exception {
     // What each kind of client sees when it connects to PostgreSQL directly.
     Map<ClientKind, List<String>> expectedSslInfo = new HashMap<>();
     Map<ClientKind, List<String>> expectedPgStatSsl = new HashMap<>();
