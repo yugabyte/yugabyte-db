@@ -930,6 +930,7 @@ def _iter_chunks(body: str, split_headingless: bool = False) -> Iterator[ParsedC
     units:            list[_Unit] = []
     leading_codes:    list[CodeBlock] = []
     leading_tables:   list[TableBlock] = []
+    leading_links:    list[str] = []
 
     def recording() -> bool:
         return split_headingless and not heading_stack
@@ -989,6 +990,7 @@ def _iter_chunks(body: str, split_headingless: bool = False) -> Iterator[ParsedC
             units.clear()
             leading_codes.clear()
             leading_tables.clear()
+            leading_links.clear()
 
         elif ntype == "block_code":
             lang = (node.get("attrs") or {}).get("info") or ""
@@ -1015,8 +1017,8 @@ def _iter_chunks(body: str, split_headingless: bool = False) -> Iterator[ParsedC
             if recording():
                 if current_text[-1]:
                     units.append(_Unit(current_text[-1], links=links))
-                elif units:
-                    units[-1].links.extend(links)
+                else:
+                    (units[-1].links if units else leading_links).extend(links)
 
     if not recording() or not units:
         # A document with code blocks but no text stays one chunk.
@@ -1029,6 +1031,7 @@ def _iter_chunks(body: str, split_headingless: bool = False) -> Iterator[ParsedC
     for text, codes, tables, links in _split_headingless(units):
         if first:
             codes, tables = leading_codes + codes, leading_tables + tables
+            links = leading_links + links
             first = False
         yield ParsedChunk(
             heading_path  = [],

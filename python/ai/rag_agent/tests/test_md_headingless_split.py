@@ -105,6 +105,12 @@ class TestHeadinglessSplit:
         out = chunks(f"{filler}\n\nSee [docs](https://example.com/a).\n", split=True)
         assert [c.links for c in out] == [[], ["https://example.com/a"]]
 
+    def test_links_before_any_text_go_with_the_first_chunk(self):
+        filler = " ".join(["filler"] * 50)
+        out = chunks(f"[](https://example.com/a)\n\n{filler}\n\n{filler}\n", split=True)
+        assert len(out) == 2
+        assert [c.links for c in out] == [["https://example.com/a"], []]
+
     def test_stream_and_parse_agree(self):
         text = transcript()
         _, streamed = stream_markdown(text, split_headingless=True)
