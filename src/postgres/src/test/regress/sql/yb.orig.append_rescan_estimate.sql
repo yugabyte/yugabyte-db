@@ -240,7 +240,7 @@ order by qid;
 -- 51: no partition holds a key of the outer rows, so no partition runs.  The
 -- Append is costed as one partition and one row for each rescan, because the
 -- estimate does not compare the outer rows' values with the partition bounds
--- (#35742).
+-- (#34914).
 select qid, descr, rescans, act_partitions, cost_ratio, est_rows, act_rows,
        "Cost Estimates", "Row Estimates"
 from ar.check_append_rescan_estimates

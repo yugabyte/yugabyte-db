@@ -33,7 +33,9 @@
 --   256-row outer   the batched nested loop.
 --   1024-row outer  the merge join, which makes 7 requests where the batched
 --                   nested loop makes 3 or 4 (#35742).
--- 611-613 and 652 fail until the batched nested loop's cost is fixed (#34914).
+-- 652 fails until the batched nested loop is costed for the partitions that a
+-- batch reaches (#35742), and 611-613 until the cost follows where the outer
+-- rows' keys are (#34914).
 --
 -- Join on b.  Both nested loops read every partition, for each outer row or
 -- for the batch, and both are costed for every partition.  The planner
