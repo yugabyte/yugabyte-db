@@ -1716,9 +1716,9 @@ UpdateTwoPhaseState(Oid suboid, char new_state)
 
 	rel = table_open(SubscriptionRelationId, RowExclusiveLock);
 
-	/* YB: read the row as committed now (see YbFlushSubscriptionCache) */
+	/* YB: lock before reading the row (see YbLockSubscriptionForUpdate) */
 	if (IsYugaByteEnabled())
-		YbFlushSubscriptionCache();
+		YbLockSubscriptionForUpdate(suboid);
 
 	tup = SearchSysCacheCopy1(SUBSCRIPTIONOID, ObjectIdGetDatum(suboid));
 	if (!HeapTupleIsValid(tup))
@@ -1738,7 +1738,10 @@ UpdateTwoPhaseState(Oid suboid, char new_state)
 	tup = heap_modify_tuple(tup, RelationGetDescr(rel),
 							values, nulls, replaces);
 
-	/* YB: the pending->enabled move must reach other nodes */
+	/*
+	 * YB: other nodes' cached rows must see the new state, or an ALTER
+	 * SUBSCRIPTION there would write the old one back
+	 */
 	YB_BEGIN_VERSION_INCREMENT_SYS_TABLE_WRITE();
 	CatalogTupleUpdate(rel, &tup->t_self, tup);
 	YB_END_VERSION_INCREMENT_SYS_TABLE_WRITE();

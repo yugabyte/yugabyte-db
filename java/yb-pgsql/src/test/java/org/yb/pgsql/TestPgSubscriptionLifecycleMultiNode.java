@@ -695,6 +695,89 @@ public class TestPgSubscriptionLifecycleMultiNode
     }
   }
 
+  /** Whether the worker with this pid on node waits for a lock. */
+  private boolean waitingForLock(int tserverIdx, int pid) throws Exception {
+    try (Connection conn = nodeConn(tserverIdx, SUB_DB);
+         Statement stmt = conn.createStatement();
+         ResultSet rs = stmt.executeQuery(
+             "SELECT 1 FROM pg_stat_activity WHERE pid = " + pid
+             + " AND wait_event_type = 'Lock'")) {
+      return rs.next();
+    }
+  }
+
+  /**
+   * A worker that disables its subscription on an apply error rewrites the
+   * whole pg_subscription row.  An ALTER SUBSCRIPTION on another node that is
+   * still open when the worker gets there must survive: the worker has to
+   * read the row only after the ALTER commits.  Under object locking only
+   * the subscription's object lock orders the two writes, so the worker must
+   * take it before reading the row (YbLockSubscriptionForUpdate).
+   */
+  @Test
+  public void testDisableOnErrorKeepsConcurrentAlter() throws Exception {
+    createPublishedTable("t");
+    try (Statement pub = pubConn.createStatement()) {
+      pub.execute("CREATE PUBLICATION " + PUB_NAME + " FOR TABLE t");
+    }
+    try (Statement sub = subConn.createStatement()) {
+      sub.execute(createSubscriptionSql(
+          SUB_NAME, PUB_NAME, "copy_data = false, disable_on_error = true"));
+    }
+    TestUtils.waitFor(() -> nodesStreamingForSubscription() == 1,
+                      CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+    int owner = findApplyWorkerNode();
+    int other = otherNode(owner);
+    int pid;
+    try (Connection conn = nodeConn(owner, SUB_DB)) {
+      pid = applyWorkerPid(conn, SUB_NAME);
+    }
+    LOG.info("Apply worker {} on node {}, ALTER from node {}", pid, owner,
+             other);
+
+    // The apply of the next row fails in logicalrep_rel_open, as in
+    // testDisableOnErrorSeenByAllNodes.
+    try (Statement sub = subConn.createStatement()) {
+      sub.execute("DROP TABLE t");
+    }
+
+    try (Connection alterConn = nodeConn(other, SUB_DB);
+         Statement alterStmt = alterConn.createStatement()) {
+      alterConn.setAutoCommit(false);
+      alterStmt.execute("ALTER SUBSCRIPTION " + SUB_NAME
+                        + " SET (synchronous_commit = 'local')");
+
+      try (Statement pub = pubConn.createStatement()) {
+        pub.execute("INSERT INTO t VALUES (1, 'v1')");
+      }
+
+      // The worker now waits in DisableSubscription for the subscription
+      // lock the open ALTER holds.  If this node does not report the wait,
+      // a fixed settle works too: the worker stays blocked until COMMIT.
+      try {
+        TestUtils.waitFor(() -> waitingForLock(owner, pid),
+                          BuildTypeUtil.adjustTimeout(15000), POLL_INTERVAL_MS);
+      } catch (Exception e) {
+        LOG.info("No lock wait reported for worker {}; continuing", pid);
+      }
+
+      alterConn.commit();
+    }
+
+    TestUtils.waitFor(() -> !subscriptionEnabledOnNode(other),
+                      CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+    try (Connection conn = nodeConn(other, SUB_DB);
+         Statement stmt = conn.createStatement();
+         ResultSet rs = stmt.executeQuery(
+             "SELECT subsynccommit FROM pg_subscription WHERE subname = '"
+             + SUB_NAME + "'")) {
+      assertTrue(rs.next());
+      assertEquals("disabling the subscription on error must not undo an "
+                   + "ALTER that committed while the worker waited for it",
+                   "local", rs.getString(1));
+    }
+  }
+
   /**
    * With more subscriptions than max_logical_replication_workers (default 4),
    * every subscription must still end up with exactly one apply worker.

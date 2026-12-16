@@ -11748,17 +11748,17 @@ YbResetCatalogReadState(void)
 }
 
 /*
- * Drop this backend's cached pg_subscription rows and catalog read point, so
- * the next lookup reads the row as committed now.  Call it before a
- * read-modify-write of a pg_subscription row outside subscription DDL.  YB
- * writes back every column of an updated catalog row, so writing a stale
- * cached row would silently undo an ALTER SUBSCRIPTION that another node
- * committed after this backend cached the row.  PG fails with "tuple
- * concurrently updated" there instead.
+ * Take subscription subid's lock before reading its pg_subscription row for a
+ * read-modify-write outside subscription DDL.  YB writes back every column of
+ * an updated catalog row, and under object locking a catalog write gets no
+ * write-write conflict check; the object lock is what orders it after a
+ * concurrent ALTER SUBSCRIPTION.  A row read before the lock would undo an
+ * ALTER that commits while this waits.  Acquiring the lock also applies that
+ * ALTER's invalidations (LockSharedObject calls AcceptInvalidationMessages),
+ * so the read sees it.
  */
 void
-YbFlushSubscriptionCache(void)
+YbLockSubscriptionForUpdate(Oid subid)
 {
-	YbResetCatalogReadState();
-	CatalogCacheFlushCatalog(SubscriptionRelationId);
+	LockSharedObject(SubscriptionRelationId, subid, 0, AccessShareLock);
 }

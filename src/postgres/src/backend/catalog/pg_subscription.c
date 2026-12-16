@@ -284,9 +284,9 @@ DisableSubscription(Oid subid)
 	/* Look up the subscription in the catalog */
 	rel = table_open(SubscriptionRelationId, RowExclusiveLock);
 
-	/* YB: read the row as committed now (see YbFlushSubscriptionCache) */
+	/* YB: lock before reading the row (see YbLockSubscriptionForUpdate) */
 	if (IsYugaByteEnabled())
-		YbFlushSubscriptionCache();
+		YbLockSubscriptionForUpdate(subid);
 
 	tup = SearchSysCacheCopy1(SUBSCRIPTIONOID, ObjectIdGetDatum(subid));
 

@@ -2018,7 +2018,7 @@ extern YbcAdvisoryLockId GetYBAdvisoryLockId(LOCKTAG tag);
 extern YbcAdvisoryLockId YbSubscriptionAdvisoryLockId(Oid subid);
 extern void YbEnsureFreshCatalog(void);
 extern void YbResetCatalogReadState(void);
-extern void YbFlushSubscriptionCache(void);
+extern void YbLockSubscriptionForUpdate(Oid subid);
 extern bool HandleStatusIgnoreSkipLocking(YbcStatus status);
 
 /*

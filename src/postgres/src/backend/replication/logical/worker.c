@@ -6339,10 +6339,6 @@ clear_subscription_skip_lsn(XLogRecPtr finish_lsn)
 
 	rel = table_open(SubscriptionRelationId, RowExclusiveLock);
 
-	/* YB: read the row as committed now (see YbFlushSubscriptionCache) */
-	if (IsYugaByteEnabled())
-		YbFlushSubscriptionCache();
-
 	/* Fetch the existing tuple. */
 	tup = SearchSysCacheCopy1(SUBSCRIPTIONOID,
 							  ObjectIdGetDatum(MySubscription->oid));
