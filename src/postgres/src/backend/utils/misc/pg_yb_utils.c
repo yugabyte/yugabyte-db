@@ -101,7 +101,6 @@
 #include "executor/execdesc.h"
 #include "executor/spi.h"
 #include "executor/ybExpr.h"
-#include "executor/ybRowModification.h"
 #include "fmgr.h"
 #include "foreign/foreign.h"
 #include "funcapi.h"
@@ -1019,6 +1018,10 @@ static CommandId yb_write_command_id = InvalidCommandId;
 /* yb_write_command_id when each open subtransaction started. */
 static List *yb_subxact_write_command_ids = NIL;
 
+/* See YbSetWriteOnConflictUpdate and YbSetWriteOnConflictInsert. */
+static CommandId yb_on_conflict_update_command_id = InvalidCommandId;
+static CommandId yb_on_conflict_insert_command_id = InvalidCommandId;
+
 /*
  * Also called when YSQL restarts a transaction after a read restart or a
  * conflict: the error skipped the callers that would restore the command id,
@@ -1030,6 +1033,8 @@ YbResetWriteCommandId(void)
 {
 	yb_write_command_id = InvalidCommandId;
 	yb_subxact_write_command_ids = NIL;
+	yb_on_conflict_update_command_id = InvalidCommandId;
+	yb_on_conflict_insert_command_id = InvalidCommandId;
 }
 
 static void
@@ -1060,8 +1065,12 @@ YbWriteCommandIdSubXactCallback(SubXactEvent event, SubTransactionId mySubid,
 			{
 				/* An error skipped the callers that would restore it. */
 				if (event == SUBXACT_EVENT_ABORT_SUB)
+				{
 					yb_write_command_id =
 						(CommandId) llast_oid(yb_subxact_write_command_ids);
+					yb_on_conflict_update_command_id = InvalidCommandId;
+					yb_on_conflict_insert_command_id = InvalidCommandId;
+				}
 				yb_subxact_write_command_ids =
 					list_delete_last(yb_subxact_write_command_ids);
 			}
@@ -1100,6 +1109,59 @@ YbGetWriteCommandId()
 	if (yb_write_command_id != InvalidCommandId)
 		return yb_write_command_id;
 	return GetCurrentCommandId(true);
+}
+
+/*
+ * Marks the writes of the ModifyTable node with the given es_output_cid as
+ * the DO UPDATE action of INSERT ... ON CONFLICT, until called again with
+ * InvalidCommandId.  The writes of the commands that its triggers run record
+ * other command ids, so they are not marked.
+ */
+void
+YbSetWriteOnConflictUpdate(CommandId command_id)
+{
+	yb_on_conflict_update_command_id = command_id;
+}
+
+/*
+ * Marks the inserts of proposed rows of the INSERT ... ON CONFLICT DO UPDATE
+ * node with the given es_output_cid, until called again with
+ * InvalidCommandId: the tablet reports a duplicate of a row that the same or
+ * a later command wrote as the arbiter check would have.
+ */
+void
+YbSetWriteOnConflictInsert(CommandId command_id)
+{
+	yb_on_conflict_insert_command_id = command_id;
+}
+
+/*
+ * Which check the tablet makes before applying an UPDATE or DELETE, see
+ * PgsqlWriteRequestPB::SelfModifiedCheck.  heap_update and heap_delete
+ * compare the tuple's cmax with the writing command id: a row modified by the
+ * same command is skipped by the executor, which YB does before writing (see
+ * ybRowModification.c), and one modified by a later command, which only a
+ * command that a trigger or a function of the writing node runs can be,
+ * raises an error.  The tablet checks for the latter only once the counter has
+ * moved past the node's command id, so that a plain UPDATE or DELETE costs it
+ * nothing.  ExecOnConflictUpdate fails on a row that the same or a later
+ * command wrote, which the tablet checks for always, for the update and for
+ * the insert of a proposed row.
+ */
+static int
+YbGetWriteSelfModifiedCheck(bool is_insert)
+{
+	if (yb_write_command_id == InvalidCommandId)
+		return YB_SELF_MODIFIED_CHECK_NONE;
+	if (is_insert)
+		return (yb_write_command_id == yb_on_conflict_insert_command_id ?
+				YB_SELF_MODIFIED_CHECK_ON_CONFLICT_UPDATE :
+				YB_SELF_MODIFIED_CHECK_NONE);
+	if (yb_write_command_id == yb_on_conflict_update_command_id)
+		return YB_SELF_MODIFIED_CHECK_ON_CONFLICT_UPDATE;
+	if (GetCurrentCommandId(false) > yb_write_command_id)
+		return YB_SELF_MODIFIED_CHECK_MODIFY;
+	return YB_SELF_MODIFIED_CHECK_NONE;
 }
 
 /*
@@ -1310,6 +1372,7 @@ YBInitPostgresBackend(const char *program_name, const YbcPgInitPostgresInfo *ini
 			.HasProcessableAbortInterrupt = &YBHasProcessableAbortInterrupt,
 			.IsInParallelMode = &IsInParallelMode,
 			.GetWriteCommandId = &YbGetWriteCommandId,
+			.GetWriteSelfModifiedCheck = &YbGetWriteSelfModifiedCheck,
 		};
 
 		ash_config.metadata = &MyProc->yb_ash_metadata;
@@ -1353,7 +1416,6 @@ YBInitPostgresBackend(const char *program_name, const YbcPgInitPostgresInfo *ini
 
 		RegisterXactCallback(YbWriteCommandIdXactCallback, NULL);
 		RegisterSubXactCallback(YbWriteCommandIdSubXactCallback, NULL);
-		YbInitRowModifications();
 
 		/*
 		 * Initialize OpenTelemetry batch span processor for distributed
@@ -11695,6 +11757,22 @@ YBCMakeStatusErrorData(YbcStatus status)
 	return result;
 }
 
+/*
+ * The tablet raises PG's errors for a row that a command modified already
+ * (see YbGetWriteSelfModifiedCheck), with PG's messages: add PG's hints.
+ */
+static void
+YbSelfModifiedErrorHint(uint32_t pg_err_code, const char *msg)
+{
+	if (pg_err_code == ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION)
+		errhint("Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.");
+	else if (pg_err_code == ERRCODE_CARDINALITY_VIOLATION && msg &&
+			 strncmp(msg, "ON CONFLICT DO UPDATE", strlen("ON CONFLICT DO UPDATE")) == 0)
+		errhint("Ensure that no rows proposed for insertion within the same command have duplicate constrained values.");
+	else if (pg_err_code == ERRCODE_CARDINALITY_VIOLATION)
+		errhint("Ensure that not more than one source row matches any one target row.");
+}
+
 void
 HandleYBStatusAtErrorLevelImpl(YbcStatus status, int elevel, const char *text_domain,
 							   const char *filename, int lineno, const char *funcname)
@@ -11726,6 +11804,7 @@ HandleYBStatusAtErrorLevelImpl(YbcStatus status, int elevel, const char *text_do
 		YBCFreeStatus(status);
 		yb_errapply_yb_status(&status_data, 1);
 		errcode(pg_err_code);
+		YbSelfModifiedErrorHint(pg_err_code, status_data.msg.fmt);
 		errhidecontext(true);
 		if (yb_debug_log_docdb_error_backtrace)
 			errbacktrace();

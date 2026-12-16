@@ -1931,6 +1931,8 @@ extern bool YBHasSkippedIntentsWrite();
 
 extern CommandId YbSetWriteCommandId(CommandId command_id);
 extern void YbResetWriteCommandId(void);
+extern void YbSetWriteOnConflictUpdate(CommandId command_id);
+extern void YbSetWriteOnConflictInsert(CommandId command_id);
 
 /*
  * Returns true if 'relid' is a foreign table whose foreign server has

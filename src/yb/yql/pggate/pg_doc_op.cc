@@ -1450,8 +1450,14 @@ void PgDocReadOp::SetReadCommandId() {
   auto& req = read_op_->read_request();
   if (!yb_enable_command_id_infra) {
     req.clear_read_command_id();
-  } else if (exec_params_.has_read_command_id) {
+    req.clear_lock_command_id();
+    return;
+  }
+  if (exec_params_.has_read_command_id) {
     req.set_read_command_id(exec_params_.read_command_id);
+  }
+  if (exec_params_.has_lock_command_id) {
+    req.set_lock_command_id(exec_params_.lock_command_id);
   }
 }
 

@@ -1,8 +1,8 @@
 /*-------------------------------------------------------------------------
  *
  * ybRowModification.h
- *	  Command ids of the YB rows a statement modifies, YB's counterpart of
- *	  the cmax of a heap tuple.
+ *	  The YB rows that a statement modified, so that the statement skips a
+ *	  row it reaches again, as heap_update and heap_delete let it.
  *
  * Copyright (c) YugabyteDB, Inc.
  *
@@ -37,9 +37,7 @@ typedef enum YbRowModificationKind
 	YB_ROW_DELETED,				/* deleted the row, or moved it to a new key */
 } YbRowModificationKind;
 
-extern void YbInitRowModifications(void);
 extern void YbBeginRowModifications(ModifyTableState *mtstate);
-extern void YbEndRowModifications(ModifyTableState *mtstate);
 extern void YbSetRowModificationKey(ModifyTableState *mtstate, Relation rel,
 									TupleTableSlot *planSlot,
 									TupleTableSlot *keySlot);
@@ -52,13 +50,9 @@ extern TM_Result YbGetRowModificationResult(EState *estate, Relation rel,
 extern bool YbCheckTupleForTrigger(EState *estate, Relation rel,
 								   HeapTuple trigtuple, TM_Result *tmresult,
 								   TM_FailureData *tmfd);
-extern void YbCheckOnConflictRowNotModified(EState *estate, Relation rel,
-											Datum ybctid);
 extern bool YbIsRowDeletedByCommand(EState *estate, Relation rel,
 									TupleTableSlot *slot);
-extern void YbBeginLockRows(void);
-extern void YbEndLockRows(void);
-extern bool YbIsLockedRowModified(EState *estate, Relation rel, Datum ybctid);
-extern void YbResetRowModifications(void);
+extern bool YbIsRowModifiedByCommand(EState *estate, Relation rel,
+									 Datum ybctid);
 
 #endif							/* YB_ROW_MODIFICATION_H */

@@ -497,17 +497,18 @@ SET enable_mergejoin = off;
 SET yb_bnl_batch_size = 1;
 EXPLAIN (COSTS OFF) UPDATE sm_shift t SET k = t.k - 1
   FROM (SELECT k FROM sm_shift_src ORDER BY ord OFFSET 0) s WHERE t.k = s.k;
-                        QUERY PLAN                        
-----------------------------------------------------------
+                    QUERY PLAN                    
+--------------------------------------------------
  Update on sm_shift t
    ->  Nested Loop
+         Join Filter: (t.k = s.k)
          ->  Subquery Scan on s
                ->  Sort
                      Sort Key: sm_shift_src.ord
                      ->  Seq Scan on sm_shift_src
-         ->  Index Scan using sm_shift_pkey on sm_shift t
-               Index Cond: (k = s.k)
-(8 rows)
+         ->  Materialize
+               ->  Seq Scan on sm_shift t
+(9 rows)
 
 UPDATE sm_shift t SET k = t.k - 1
   FROM (SELECT k FROM sm_shift_src ORDER BY ord OFFSET 0) s WHERE t.k = s.k;
@@ -588,50 +589,15 @@ FETCH ALL FROM sm_lock_cur4;
 (1 row)
 
 ROLLBACK;
--- Nodes that cannot modify a row again record nothing: the main node of a
--- statement whose writable CTE targets another table, partitioned or not, and
--- a node that runs after a FOR UPDATE cursor was closed in a rolled back
--- subtransaction.
+-- A statement whose writable CTE targets another table needs no tracking.
 CREATE TABLE sm_archive (k int PRIMARY KEY, v int);
 BEGIN;
 WITH d AS (DELETE FROM sm_lock WHERE k > 25 RETURNING *)
 INSERT INTO sm_archive SELECT * FROM d;
-SELECT count(*) FROM pg_backend_memory_contexts
-  WHERE name = 'YbRowModifications';
+SELECT count(*) FROM sm_archive;
  count 
 -------
-     0
-(1 row)
-
-ROLLBACK;
-BEGIN;
-WITH a AS (INSERT INTO sm_archive VALUES (1, 1) RETURNING k)
-UPDATE sm_part SET v = v + 1;
-SELECT count(*) FROM pg_backend_memory_contexts
-  WHERE name = 'YbRowModifications';
- count 
--------
-     0
-(1 row)
-
-ROLLBACK;
-BEGIN;
-DECLARE sm_lock_cur5 CURSOR FOR SELECT k FROM sm_lock WHERE k = 2 FOR UPDATE;
-FETCH sm_lock_cur5;
- k 
----
- 2
-(1 row)
-
-SAVEPOINT s;
-CLOSE sm_lock_cur5;
-ROLLBACK TO s;
-UPDATE sm_lock SET v = v + 1 WHERE k = 1;
-SELECT count(*) FROM pg_backend_memory_contexts
-  WHERE name = 'YbRowModifications';
- count 
--------
-     0
+     5
 (1 row)
 
 ROLLBACK;
@@ -666,10 +632,108 @@ SELECT * FROM sm_small ORDER BY k;
 
 RESET enable_mergejoin;
 RESET enable_nestloop;
+-- A later command's change to a row is reported at that row, before an error
+-- that a later row of the statement raises, as in PostgreSQL.
+CREATE TABLE sm_order (k int, v int, PRIMARY KEY (k ASC));
+INSERT INTO sm_order VALUES (1, 0), (2, 0);
+CREATE FUNCTION sm_order_bump(int) RETURNS int LANGUAGE sql VOLATILE AS
+  $$ UPDATE sm_order SET v = v + 1 WHERE k = $1 RETURNING v $$;
+DO $$
+BEGIN
+  UPDATE sm_order SET v = CASE WHEN k = 1 THEN sm_order_bump(1) ELSE 1 / (k - 2) END;
+EXCEPTION WHEN division_by_zero THEN
+  RAISE NOTICE 'caught division_by_zero';
+END $$;
+ERROR:  tuple to be updated was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+CONTEXT:  SQL statement "UPDATE sm_order SET v = CASE WHEN k = 1 THEN sm_order_bump(1) ELSE 1 / (k - 2) END"
+PL/pgSQL function inline_code_block line 3 at SQL statement
+SELECT * FROM sm_order ORDER BY k;
+ k | v 
+---+---
+ 1 | 0
+ 2 | 0
+(2 rows)
+
+-- Statements of a speculatively executed PL block each get a command id, so
+-- each sees the one before it.
+SET yb_speculatively_execute_pl_statements = on;
+BEGIN ISOLATION LEVEL READ COMMITTED;
+DO $$
+BEGIN
+  UPDATE sm_order SET v = 10 WHERE k = 1;
+  UPDATE sm_order SET v = v + 1 WHERE k = 1;
+  DELETE FROM sm_order WHERE k = 2;
+  INSERT INTO sm_order VALUES (2, 20);
+  UPDATE sm_order SET v = v + 1 WHERE k = 2;
+END $$;
+SELECT * FROM sm_order ORDER BY k;
+ k | v  
+---+----
+ 1 | 11
+ 2 | 21
+(2 rows)
+
+COMMIT;
+RESET yb_speculatively_execute_pl_statements;
+-- Batched ON CONFLICT DO UPDATE checks later rows against the key the update
+-- gave a partial or expression arbiter (#38170).
+CREATE TABLE sm_ioc_part (id int PRIMARY KEY, k int, active bool);
+CREATE UNIQUE INDEX ON sm_ioc_part (k) WHERE active;
+INSERT INTO sm_ioc_part VALUES (1, 10, true);
+INSERT INTO sm_ioc_part VALUES (2, 10, true), (3, 10, true)
+  ON CONFLICT (k) WHERE active DO UPDATE SET active = false;
+SELECT * FROM sm_ioc_part ORDER BY id;
+ id | k  | active 
+----+----+--------
+  1 | 10 | f
+  3 | 10 | t
+(2 rows)
+
+CREATE TABLE sm_ioc_expr (id int PRIMARY KEY, email text);
+CREATE UNIQUE INDEX ON sm_ioc_expr ((lower(email)));
+INSERT INTO sm_ioc_expr VALUES (1, 'A@x');
+INSERT INTO sm_ioc_expr VALUES (2, 'a@X'), (3, 'MOVED@x')
+  ON CONFLICT ((lower(email))) DO UPDATE SET email = 'moved@x';
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
+SELECT * FROM sm_ioc_expr ORDER BY id;
+ id | email 
+----+-------
+  1 | A@x
+(1 row)
+
+-- A cursor returns the version of a row from when it was opened, after later
+-- commands deleted and inserted the row again or updated it.
+CREATE TABLE sm_versions (k int PRIMARY KEY, v int);
+BEGIN;
+INSERT INTO sm_versions VALUES (1, 1);
+DECLARE sm_versions_cur CURSOR FOR SELECT * FROM sm_versions;
+DELETE FROM sm_versions WHERE k = 1;
+INSERT INTO sm_versions VALUES (1, 2);
+FETCH ALL FROM sm_versions_cur;
+ k | v 
+---+---
+ 1 | 1
+(1 row)
+
+ROLLBACK;
+BEGIN;
+INSERT INTO sm_versions VALUES (1, 1);
+DECLARE sm_versions_cur CURSOR FOR SELECT * FROM sm_versions;
+UPDATE sm_versions SET v = 2 WHERE k = 1;
+FETCH ALL FROM sm_versions_cur;
+ k | v 
+---+---
+ 1 | 1
+(1 row)
+
+ROLLBACK;
 DROP TABLE sm_target, sm_src, sm_inh, sm_trig, sm_parent, sm_child, sm_cte,
   sm_bt, sm_ioc, sm_single, sm_part, sm_lock, sm_small, sm_many, sm_shift,
-  sm_shift_src, sm_archive CASCADE;
+  sm_shift_src, sm_archive, sm_order, sm_ioc_part, sm_ioc_expr,
+  sm_versions CASCADE;
 NOTICE:  drop cascades to table sm_inh_child
 DROP FUNCTION sm_log(), sm_log_transition(), sm_skip_large(), sm_bt_touch(),
   sm_bump(int), sm_bt_touch_and_fail(), sm_single_bump(int), sm_ioc_pre(),
-  sm_lock_loop(), sm_reinsert();
+  sm_lock_loop(), sm_reinsert(), sm_order_bump(int);

@@ -25,10 +25,15 @@
 
 #include "access/sysattr.h"
 #include "access/yb_lockrows.h"
+#include "access/yb_target.h"
 #include "executor/executor.h"
 #include "pg_yb_utils.h"
 #include "utils/rel.h"
 #include "utils/relcache.h"
+
+static TM_Result YbLockTupleNow(Relation relation, Datum ybctid,
+								const YbcPgExplicitRowLockParams *lock_params,
+								EState *estate, bool skip_modified);
 
 /*
  * The return value of this function depends on whether we are batching or not.
@@ -63,6 +68,35 @@ YBCLockTuple(Relation relation, Datum ybctid, RowMarkType mode,
 		return TM_Ok;
 	}
 
+	return YbLockTupleNow(relation, ybctid, &lock_params, estate, false);
+}
+
+/*
+ * Locks the row as YBCLockTuple does, unless the locking command, the
+ * es_output_cid of estate, or a later command of the transaction updated or
+ * deleted it, which heap_lock_tuple reports as TM_SelfModified.  The tablet
+ * decides, see PgsqlReadRequestPB::lock_command_id, so the lock is not
+ * batched: a batched lock reports TM_Ok before the tablet answers.
+ */
+TM_Result
+YbLockTupleUnlessModified(Relation relation, Datum ybctid, RowMarkType mode,
+						  LockWaitPolicy pg_wait_policy, EState *estate)
+{
+	const YbcPgExplicitRowLockParams lock_params = {
+		.rowmark = mode,
+		.pg_wait_policy = pg_wait_policy,
+		.docdb_wait_policy = YBGetDocDBWaitPolicy(pg_wait_policy)
+	};
+
+	return YbLockTupleNow(relation, ybctid, &lock_params, estate, true);
+}
+
+static TM_Result
+YbLockTupleNow(Relation relation, Datum ybctid,
+			   const YbcPgExplicitRowLockParams *lock_params, EState *estate,
+			   bool skip_modified)
+{
+	const Oid	relfile_oid = YbGetRelfileNodeId(relation);
 	YbcPgStatement ybc_stmt = YbNewSelect(relation, NULL /* prepare_params */ );
 
 	/* Bind ybctid to identify the current row. */
@@ -73,11 +107,18 @@ YBCLockTuple(Relation relation, Datum ybctid, RowMarkType mode,
 	YbcPgExecParameters exec_params = {0};
 
 	exec_params.plan_limit = 1;
-	exec_params.rowmark = lock_params.rowmark;
-	exec_params.pg_wait_policy = lock_params.pg_wait_policy;
-	exec_params.docdb_wait_policy = lock_params.docdb_wait_policy;
+	exec_params.rowmark = lock_params->rowmark;
+	exec_params.pg_wait_policy = lock_params->pg_wait_policy;
+	exec_params.docdb_wait_policy = lock_params->docdb_wait_policy;
 	exec_params.stmt_in_txn_limit_ht_for_reads =
 		estate->yb_exec_params.stmt_in_txn_limit_ht_for_reads;
+	if (skip_modified)
+	{
+		/* A fetch without targets reports no data even for a locked row. */
+		YbDmlAppendTargetSystem(YBTupleIdAttributeNumber, ybc_stmt);
+		exec_params.has_lock_command_id = true;
+		exec_params.lock_command_id = estate->es_output_cid;
+	}
 
 	TM_Result	res = TM_Ok;
 	bool		has_data = false;
@@ -87,14 +128,16 @@ YBCLockTuple(Relation relation, Datum ybctid, RowMarkType mode,
 
 	HandleYBStatus(YBCPgExecSelect(ybc_stmt, &exec_params));
 	YbcStatus status = YBCPgDmlFetch(ybc_stmt, 0, (uint64_t *) values, nulls, &syscols, &has_data);
-	if (!status)
+	if (!status && skip_modified && !has_data)
+		res = TM_SelfModified;
+	else if (!status)
 		YBCPgAddIntoForeignKeyReferenceCache(relfile_oid, ybctid);
 	else
 	{
 		const uint32_t err_code = YBCStatusPgsqlError(status);
 		elog(DEBUG2, "Error when trying to lock row. "
 			 "pg_wait_policy=%d docdb_wait_policy=%d message=%s err_code=%d",
-			 lock_params.pg_wait_policy, lock_params.docdb_wait_policy,
+			 lock_params->pg_wait_policy, lock_params->docdb_wait_policy,
 			 YBCStatusMessageBegin(status), err_code);
 
 		switch(err_code)

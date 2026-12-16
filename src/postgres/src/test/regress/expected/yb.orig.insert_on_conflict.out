@@ -396,8 +396,10 @@ INSERT INTO t_multiple VALUES ('a', 1), ('b', 2) ON CONFLICT (c) WHERE n % 2 = 0
 -- first ('b', 2): not found in the indexes.
 -- Result: inserted into main table and indexes.
 -- second ('b', 2): found in the indexes, and contains same index key as the first row.
--- Result: not inserted.
+-- Result: error, the command cannot affect the row a second time.
 INSERT INTO t_multiple VALUES ('b', 2), ('b', 2) ON CONFLICT (c) WHERE n % 2 = 0 DO UPDATE SET n = EXCLUDED.n + 3;
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
 SELECT * FROM t_multiple WHERE n % 2 = 0 ORDER BY c, n;
  c | n 
 ---+---
@@ -410,8 +412,7 @@ SELECT * FROM t_multiple ORDER BY c, n;
  a | 1
  a | 1
  b | 5
- b | 5
-(5 rows)
+(4 rows)
 
 DROP TABLE t_multiple;
 --- Multiple unique indexes but single arbiter index
@@ -458,14 +459,10 @@ ROLLBACK;
 -- Same with DO UPDATE.
 BEGIN;
 INSERT INTO ab_tab VALUES (12, 0), (112, 0), (99, 99), (100, 12), (77, 0), (78, -1) ON CONFLICT (((a + b) % 100)) DO UPDATE SET b = 1010 + EXCLUDED.b;
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
 SELECT * FROM ab_tab WHERE a < 1 OR a > 10 ORDER BY a, b;
-  a  |  b   
------+------
-  77 | 1009
-  99 |   99
- 112 | 1022
-(3 rows)
-
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
 ROLLBACK;
 -- Reset.
 DROP INDEX expr_idx;
@@ -692,28 +689,31 @@ SELECT * FROM ab_tab2;
 (1 row)
 
 INSERT INTO ab_tab2 VALUES (null, 6), (null, 7) ON CONFLICT (a) DO UPDATE SET b = EXCLUDED.b;
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
 SELECT * FROM ab_tab2 ORDER BY a, b;
  a | b 
 ---+---
-   | 7
+   | 3
 (1 row)
 
 INSERT INTO ab_tab2 VALUES (null, 8), (null, 9) ON CONFLICT (a) DO UPDATE SET a = EXCLUDED.b;
 SELECT * FROM ab_tab2 ORDER BY a, b;
  a | b 
 ---+---
- 8 | 7
+ 8 | 3
    | 9
 (2 rows)
 
 INSERT INTO ab_tab2 VALUES (null, 10), (null, 11), (null, 12) ON CONFLICT (a) DO UPDATE SET a = EXCLUDED.b;
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
 SELECT * FROM ab_tab2 ORDER BY a, b;
- a  | b  
-----+----
-  8 |  7
- 10 |  9
- 12 | 11
-(3 rows)
+ a | b 
+---+---
+ 8 | 3
+   | 9
+(2 rows)
 
 DROP TABLE ab_tab2;
 -- Index key attributes > 1
@@ -750,10 +750,12 @@ SELECT * FROM ioc_defaults;
 (1 row)
 
 INSERT INTO ioc_defaults VALUES (3), (4) ON CONFLICT (b, c) DO UPDATE SET a = EXCLUDED.a;
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
 SELECT * FROM ioc_defaults ORDER BY a;
  a | b  | c 
 ---+----+---
- 4 | 42 |  
+ 2 | 42 |  
 (1 row)
 
 DROP INDEX ioc_defaults_bc_idx;
@@ -981,6 +983,8 @@ CREATE TABLE ioc (i int, PRIMARY KEY (i ASC));
 BEGIN;
 -- INSERT i=1, UPDATE i=1 to 21
 INSERT INTO ioc VALUES (1), (1) ON CONFLICT (i) DO UPDATE SET i = EXCLUDED.i + 20;
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
 ROLLBACK;
 INSERT INTO ioc VALUES (1);
 BEGIN;
@@ -997,6 +1001,8 @@ ROLLBACK;
 BEGIN;
 -- INSERT i=20, UPDATE i=20 to 40
 INSERT INTO ioc VALUES (20), (20) ON CONFLICT (i) DO UPDATE SET i = EXCLUDED.i + 20;
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
 ROLLBACK;
 BEGIN;
 -- INSERT i=20, UPDATE i=1 to 20
@@ -1006,6 +1012,8 @@ ROLLBACK;
 BEGIN;
 -- UPDATE i=1 to 20, UPDATE i=20 to 20
 INSERT INTO ioc VALUES (1), (20) ON CONFLICT (i) DO UPDATE SET i = 20;
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
 ROLLBACK;
 -- Reset.
 DROP TABLE ioc;
@@ -1014,6 +1022,8 @@ CREATE TABLE ioc (i TEXT, j INT UNIQUE);
 BEGIN;
 -- INSERT j=1, UPDATE j=1 to 21
 INSERT INTO ioc VALUES ('row-1', 1), ('row-2', 1) ON CONFLICT (j) DO UPDATE SET j = EXCLUDED.j + 20;
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
 ROLLBACK;
 INSERT INTO ioc VALUES ('row-1', 1);
 BEGIN;
@@ -1030,6 +1040,8 @@ ROLLBACK;
 BEGIN;
 -- INSERT j=20, UPDATE j=20 to 40
 INSERT INTO ioc VALUES ('row-2', 20), ('row-2', 20) ON CONFLICT (j) DO UPDATE SET j = EXCLUDED.j + 20;
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
 ROLLBACK;
 BEGIN;
 -- INSERT j=20, UPDATE j=1 to 20
@@ -1039,6 +1051,8 @@ ROLLBACK;
 BEGIN;
 -- UPDATE j=1 to 20, UPDATE j=20 to 20
 INSERT INTO ioc VALUES ('row-2', 1), ('row-3', 20) ON CONFLICT (j) DO UPDATE SET j = 20;
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
 ROLLBACK;
 -- Reset.
 DROP TABLE ioc;
@@ -1058,11 +1072,15 @@ SELECT * FROM texts ORDER BY t;
 CREATE TABLE table_unmodified_pk (i INT PRIMARY KEY, j INT);
 INSERT INTO table_unmodified_pk VALUES (1, 1);
 INSERT INTO table_unmodified_pk AS old VALUES (1, 1), (1, 4) ON CONFLICT (i) DO UPDATE SET j = old.j + 1;
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
 --- UPDATE SET unmodified secondary index
 CREATE TABLE table_skip_index (i INT UNIQUE, j INT);
 INSERT INTO table_skip_index VALUES (1, 1);
 SET yb_enable_inplace_index_update TO true;
 INSERT INTO table_skip_index AS old VALUES (1, 1), (1, 4) ON CONFLICT (i) DO UPDATE SET j = old.j + 1;
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
 RESET yb_enable_inplace_index_update;
 --- ON CONFLICT DO UPDATE YbExecDoUpdateIndexTuple
 CREATE TABLE index_update (a int PRIMARY KEY, b int);

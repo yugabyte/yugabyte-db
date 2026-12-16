@@ -143,7 +143,7 @@ YbLogicalClientVersionType
 YbLsmBuildState
 YbMergeScanInfo
 YbMergeScanStreamColInfo
-YbModificationRecord
+YbModifiedRow
 YbNLBatchStatus
 YbNLBucketInfo
 YbNameToOidMapEntry
@@ -215,7 +215,6 @@ YbRemovedAclKind
 YbResetBatchFn_t
 YbRowBounds
 YbRowKey
-YbRowModification
 YbRowModificationKind
 YbRunWithPrefetcherContext
 YbSample
@@ -239,7 +238,6 @@ YbStatementType
 YbStatusErrorData
 YbStatusErrorDataErrorLocation
 YbStatusErrorDataFormatText
-YbSubXactDepth
 YbSubstConstsContext
 YbSubstituteContext
 YbSysCatalogModificationAspect
@@ -399,6 +397,7 @@ YbcReplicationSlotDescriptor
 YbcReplicationSlotHashRange
 YbcRpczEntry
 YbcSamplingAlgorithmEnum
+YbcSelfModifiedCheck
 YbcServerDescriptor
 YbcSliceSet
 YbcSliceVector

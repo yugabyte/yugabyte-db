@@ -313,7 +313,10 @@ class PgOperationBuffer::Impl {
     uint64_t stmt_type_mask = (1u << stmt_type);
 
     bool is_index_row_rewrite_optimization_allowed = false;
-    if (PREDICT_TRUE(FLAGS_ysql_optimize_index_row_rewrites)) {
+    // A write that checks the command ids of the row's intents must see the intent of the DELETE,
+    // which it would not in the same RPC.
+    if (PREDICT_TRUE(FLAGS_ysql_optimize_index_row_rewrites) &&
+        write_request.self_modified_check() == PgsqlWriteRequestPB::SELF_MODIFIED_CHECK_NONE) {
       switch (stmt_type) {
         case PgsqlWriteRequestPB::PGSQL_INSERT:
         case PgsqlWriteRequestPB::PGSQL_UPDATE:

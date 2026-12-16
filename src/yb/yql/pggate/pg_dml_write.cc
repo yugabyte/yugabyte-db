@@ -118,6 +118,13 @@ Status PgDmlWrite::DeleteEmptyKeyBinds() {
   return Status::OK();
 }
 
+static_assert(std::to_underlying(YB_SELF_MODIFIED_CHECK_NONE) ==
+              PgsqlWriteRequestPB::SELF_MODIFIED_CHECK_NONE);
+static_assert(std::to_underlying(YB_SELF_MODIFIED_CHECK_MODIFY) ==
+              PgsqlWriteRequestPB::SELF_MODIFIED_CHECK_MODIFY);
+static_assert(std::to_underlying(YB_SELF_MODIFIED_CHECK_ON_CONFLICT_UPDATE) ==
+              PgsqlWriteRequestPB::SELF_MODIFIED_CHECK_ON_CONFLICT_UPDATE);
+
 Status PgDmlWrite::Exec(ForceNonBufferable force_non_bufferable) {
   // Delete allocated binds that are not associated with a value.
   // YBClient interface enforce us to allocate binds for key columns in their indexing
@@ -135,7 +142,26 @@ Status PgDmlWrite::Exec(ForceNonBufferable force_non_bufferable) {
   }
 
   if (transaction_setting_ != YB_NON_TRANSACTIONAL && yb_enable_command_id_infra) {
-    write_req_->set_command_id(YBCGetPgCallbacks()->GetWriteCommandId());
+    const auto* callbacks = YBCGetPgCallbacks();
+    write_req_->set_command_id(callbacks->GetWriteCommandId());
+    const auto stmt_type = write_req_->stmt_type();
+    const auto check = static_cast<PgsqlWriteRequestPB::SelfModifiedCheck>(
+        callbacks->GetWriteSelfModifiedCheck(stmt_type == PgsqlWriteRequestPB::PGSQL_INSERT));
+    if (stmt_type == PgsqlWriteRequestPB::PGSQL_INSERT) {
+      // An ON CONFLICT DO UPDATE insert can find a row that another node of the command wrote after
+      // the batched arbiter read, which PG's arbiter check would have found: 21000, not 23505.
+      if (check == PgsqlWriteRequestPB::SELF_MODIFIED_CHECK_ON_CONFLICT_UPDATE) {
+        write_req_->set_self_modified_check(check);
+      }
+    } else if (stmt_type == PgsqlWriteRequestPB::PGSQL_UPDATE ||
+               stmt_type == PgsqlWriteRequestPB::PGSQL_DELETE) {
+      write_req_->set_self_modified_check(check);
+      // A later command may have modified the row. PG raises the error at the row, before anything
+      // else the statement does can raise another one, so do not buffer the write.
+      if (check == PgsqlWriteRequestPB::SELF_MODIFIED_CHECK_MODIFY) {
+        force_non_bufferable = ForceNonBufferable::kTrue;
+      }
+    }
   }
 
   // Initialize doc operator.

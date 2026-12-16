@@ -31,7 +31,6 @@
 
 /* YB includes */
 #include "access/yb_lockrows.h"
-#include "executor/ybRowModification.h"
 #include "yb/yql/pggate/ybc_gflags.h"
 
 static bool
@@ -89,13 +88,31 @@ YbFetchTupleSlot(Tuplestorestate *store, TupleTableSlot *minimal_slot, TupleTabl
 }
 
 /*
- * Whether the executing command or a later one modified a row that the slot
- * would lock, which heap_lock_tuple reports as TM_SelfModified.
+ * Whether the locking command or a later one of the transaction can have
+ * updated or deleted a row that the node locks, which heap_lock_tuple reports
+ * as TM_SelfModified so that the row is skipped: the statement's writable CTEs
+ * run with the locking command id, and a later command exists once the
+ * counter has moved past it, as in a trigger or for a FOR UPDATE cursor that
+ * later statements of the transaction modify the rows of.
+ */
+static bool
+YbLockMaySkipModifiedRows(EState *estate)
+{
+	return (estate->es_plannedstmt->hasModifyingCTE ||
+			GetCurrentCommandId(false) > estate->es_output_cid);
+}
+
+/*
+ * Whether the locking command or a later one modified a row that the slot
+ * would lock, for a transaction that locks rows with its reads.
  */
 static bool
 YbIsLockedSlotModified(LockRowsState *node, TupleTableSlot *slot)
 {
 	ListCell   *lc;
+
+	if (!YbLockMaySkipModifiedRows(node->ps.state))
+		return false;
 
 	foreach(lc, node->lr_arowMarks)
 	{
@@ -114,7 +131,9 @@ YbIsLockedSlotModified(LockRowsState *node, TupleTableSlot *slot)
 
 		datum = ExecGetJunkAttribute(slot, aerm->ctidAttNo, &isNull);
 		if (!isNull &&
-			YbIsLockedRowModified(node->ps.state, erm->relation, datum))
+			YbLockTupleUnlessModified(erm->relation, datum, erm->markType,
+									  erm->waitPolicy,
+									  node->ps.state) == TM_SelfModified)
 			return true;
 	}
 	return false;
@@ -289,9 +308,11 @@ lnext:
 		Assert(IsYBBackedRelation(erm->relation) == yb_mode);
 		if (yb_mode)
 		{
-			/* Where heap_lock_tuple reports TM_SelfModified */
-			if (YbIsLockedRowModified(estate, erm->relation, datum))
-				test = TM_SelfModified;
+			if (!YbGetSkipIntentsOptimizationInfoWrite(erm->relation).skip_intents &&
+				YbLockMaySkipModifiedRows(estate))
+				test = YbLockTupleUnlessModified(erm->relation, datum,
+												 erm->markType,
+												 erm->waitPolicy, estate);
 			else if (!YbGetSkipIntentsOptimizationInfoWrite(erm->relation).skip_intents)
 				test = YBCLockTuple(erm->relation, datum, erm->markType, erm->waitPolicy, estate,
 									handle);
@@ -610,7 +631,6 @@ ExecInitLockRows(LockRows *node, EState *estate, int eflags)
 	if (row_lock_for_yb_rel_found)
 	{
 		yb_info->are_row_marks_for_yb_rels = true;
-		YbBeginLockRows();
 
 		/*
 		 * YB: Evaluate whether the plan can use SKIP LOCKED read-ahead based on
@@ -655,8 +675,6 @@ ExecInitLockRows(LockRows *node, EState *estate, int eflags)
 void
 ExecEndLockRows(LockRowsState *node)
 {
-	if (node->yb_info.are_row_marks_for_yb_rels)
-		YbEndLockRows();
 	YbReleaseBufferedTuplestore(node);
 	/* We may have shut down EPQ already, but no harm in another call */
 	EvalPlanQualEnd(&node->lr_epqstate);

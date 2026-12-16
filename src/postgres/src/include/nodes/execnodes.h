@@ -789,6 +789,9 @@ typedef struct EState
 	bool yb_read_ahead_allowed;
 
 	bool		yb_dist_trace_has_node_spans;
+
+	/* YB: rows that the statement modified, see ybRowModification.c */
+	HTAB	   *yb_modified_rows;
 } EState;
 
 /*
@@ -1497,7 +1500,6 @@ typedef struct ModifyTableState
 
 	/* YB: see ybRowModification.c */
 	bool		yb_track_row_modifications;
-	bool		yb_modifying_rows;
 } ModifyTableState;
 
 /* ----------------

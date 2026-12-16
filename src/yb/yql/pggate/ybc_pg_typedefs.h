@@ -308,6 +308,13 @@ typedef struct YbcPgExecOutParamValue {
 #endif
 } YbcPgExecOutParamValue;
 
+// Values of PgsqlWriteRequestPB::SelfModifiedCheck.
+typedef enum {
+  YB_SELF_MODIFIED_CHECK_NONE = 0,
+  YB_SELF_MODIFIED_CHECK_MODIFY = 1,
+  YB_SELF_MODIFIED_CHECK_ON_CONFLICT_UPDATE = 2,
+} YbcSelfModifiedCheck;
+
 // Value of a rowmark field when no row mark is set.  A sentinel outside
 // RowMarkType is needed because 0 is a valid value (ROW_MARK_EXCLUSIVE).
 #define YBC_NO_ROW_MARK (-1)
@@ -341,6 +348,9 @@ typedef struct YbcPgExecParameters {
   // The snapshot's curcid, which reads send as PgsqlReadRequestPB::read_command_id.
   bool has_read_command_id = false;
   uint32_t read_command_id = 0;
+  // The command id of a row lock, which reads send as PgsqlReadRequestPB::lock_command_id.
+  bool has_lock_command_id = false;
+  uint32_t lock_command_id = 0;
 #else
   uint64_t plan_limit;
   uint64_t vector_limit;
@@ -361,6 +371,8 @@ typedef struct YbcPgExecParameters {
   int yb_fetch_size_limit;
   bool has_read_command_id;
   uint32_t read_command_id;
+  bool has_lock_command_id;
+  uint32_t lock_command_id;
   int yb_index_check;
 #endif
 } YbcPgExecParameters;
@@ -420,6 +432,10 @@ typedef struct {
   bool (*IsInParallelMode)();
   /* The PG command id that the current write records, see PgsqlWriteRequestPB::command_id. */
   uint32_t (*GetWriteCommandId)();
+  /*
+   * The PgsqlWriteRequestPB::SelfModifiedCheck that the current write asks the tablet for.
+   */
+  int (*GetWriteSelfModifiedCheck)(bool is_insert);
 } YbcPgCallbacks;
 
 typedef struct {

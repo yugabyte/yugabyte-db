@@ -151,7 +151,7 @@ INSERT INTO t_multiple VALUES ('a', 1), ('b', 2) ON CONFLICT (c) WHERE n % 2 = 0
 -- first ('b', 2): not found in the indexes.
 -- Result: inserted into main table and indexes.
 -- second ('b', 2): found in the indexes, and contains same index key as the first row.
--- Result: not inserted.
+-- Result: error, the command cannot affect the row a second time.
 INSERT INTO t_multiple VALUES ('b', 2), ('b', 2) ON CONFLICT (c) WHERE n % 2 = 0 DO UPDATE SET n = EXCLUDED.n + 3;
 SELECT * FROM t_multiple WHERE n % 2 = 0 ORDER BY c, n;
 SELECT * FROM t_multiple ORDER BY c, n;

@@ -47,4 +47,8 @@ struct EState;
 extern TM_Result YBCLockTuple(Relation relation, Datum ybctid, RowMarkType mode,
 							  LockWaitPolicy wait_policy, struct EState *estate,
 							  YbcIsExplicitlyLockedRowSkippedCheckHandleOptional *handle);
+extern TM_Result YbLockTupleUnlessModified(Relation relation, Datum ybctid,
+										   RowMarkType mode,
+										   LockWaitPolicy wait_policy,
+										   struct EState *estate);
 extern void YBCFlushTupleLocks(void);

@@ -1300,8 +1300,17 @@ YbExecInsertAct(ModifyTableContext *context,
 					 * locked and released in this call.
 					 * TODO(Mikhail) Verify the YugaByte transaction support works properly for on-conflict.
 					 */
+					/*
+					 * The arbiter check above may have missed a row that
+					 * another node of this command wrote after the batched
+					 * read; the tablet reports it as the arbiter would have.
+					 */
+					if (onconflict == ONCONFLICT_UPDATE)
+						YbSetWriteOnConflictInsert(estate->es_output_cid);
 					YBCHeapInsert(resultRelInfo, slot, blockInsertStmt, estate,
 								  ONCONFLICT_NONE);
+					if (onconflict == ONCONFLICT_UPDATE)
+						YbSetWriteOnConflictInsert(InvalidCommandId);
 				}
 
 				/*
@@ -3135,6 +3144,7 @@ ExecOnConflictUpdate(ModifyTableContext *context,
 	ExprState  *onConflictSetWhere = resultRelInfo->ri_onConflict->oc_WhereClause;
 	HeapTuple	ybOldTuple = NULL;
 	bool		ybShouldFree = false;
+	CommandId	ybLockCommandId = InvalidCommandId;
 	TupleTableSlot *existing = resultRelInfo->ri_onConflict->oc_Existing;
 	TM_FailureData tmfd;
 	LockTupleMode lockmode;
@@ -3302,10 +3312,21 @@ yb_skip_transaction_control_check:
 											false, &ybShouldFree);
 		ExecStoreHeapTuple(ybOldTuple, existing, false /* shouldFree */ );
 		TABLETUPLE_YBCTID(context->planSlot) = HEAPTUPLE_YBCTID(ybOldTuple);
-		/* What table_tuple_lock finds invisible above */
-		YbCheckOnConflictRowNotModified(context->estate, relation,
-										HEAPTUPLE_YBCTID(ybOldTuple));
+
+		/*
+		 * Where table_tuple_lock above finds the row invisible.  A row that
+		 * another node of the command modifies only while the DO UPDATE
+		 * projection runs is skipped later instead, as heap_update reports
+		 * it as TM_SelfModified.
+		 */
+		if (YbIsRowModifiedByCommand(context->estate, relation,
+									 HEAPTUPLE_YBCTID(ybOldTuple)))
+			ereport(ERROR,
+					(errcode(ERRCODE_CARDINALITY_VIOLATION),
+					 errmsg("ON CONFLICT DO UPDATE command cannot affect row a second time"),
+					 errhint("Ensure that no rows proposed for insertion within the same command have duplicate constrained values.")));
 	}
+	ybLockCommandId = GetCurrentCommandId(false);
 
 	/*
 	 * Make tuple and any needed join variables available to ExecQual and
@@ -3363,11 +3384,25 @@ yb_skip_transaction_control_check:
 
 	ItemPointer ybTid = IsYBRelation(relation) ? NULL : conflictTid;
 
+	/*
+	 * YB: table_tuple_lock above finds the row invisible if this command or a
+	 * later one wrote it.  The tablet makes that check when it applies the
+	 * update, unless a later command ran in the projection: then it cannot
+	 * tell whether that command modified the row before the lock, and checks
+	 * as for any update.
+	 */
+	if (IsYBRelation(relation) &&
+		GetCurrentCommandId(false) == ybLockCommandId)
+		YbSetWriteOnConflictUpdate(context->estate->es_output_cid);
+
 	/* Execute UPDATE with projection */
 	*returning = ExecUpdate(context, resultRelInfo,
 							ybTid, ybOldTuple,
 							resultRelInfo->ri_onConflict->oc_ProjSlot,
 							canSetTag);
+
+	if (IsYBRelation(relation))
+		YbSetWriteOnConflictUpdate(InvalidCommandId);
 
 	if (ybShouldFree)
 		pfree(ybOldTuple);
@@ -4768,9 +4803,6 @@ ExecModifyTable(PlanState *pstate)
 
 	node->mt_done = true;
 
-	/* YB: This node modifies no more rows. */
-	YbEndRowModifications(node);
-
 	return NULL;
 }
 
@@ -5465,9 +5497,6 @@ ExecEndModifyTable(ModifyTableState *node)
 	if (node->yb_ioc_state)
 		YbFreeInsertOnConflictBatchState(node->yb_ioc_state);
 
-	/* YB: in case the node did not get to its last row */
-	YbEndRowModifications(node);
-
 	/*
 	 * Allow any FDWs to shut down
 	 */
@@ -5882,6 +5911,13 @@ YbExecCheckIndexConstraints(EState *estate,
 		return ExecCheckIndexConstraints(resultRelInfo, slot, estate,
 										 conflictTid, arbiterIndexes,
 										 ybConflictSlot);
+
+	/*
+	 * The partial index predicates and expression keys are of the tuple under
+	 * test, which in the DO UPDATE phase is the updated row, not the proposed
+	 * row that the context last held.
+	 */
+	GetPerTupleExprContext(estate)->ecxt_scantuple = slot;
 
 	for (i = 0; i < numIndices; i++)
 	{
