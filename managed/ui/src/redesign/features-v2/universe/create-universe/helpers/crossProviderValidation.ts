@@ -35,7 +35,7 @@ export interface ProviderCapacity {
   volume?: number | null;
   iops?: number | null;
   throughput?: number | null;
-  /** Draft value differs from the committed value in this modal session. */
+  /** Draft value differs from the baseline captured at the provider's first interaction in this modal session. */
   edited?: Partial<Record<CapacityGroup, boolean>>;
 }
 
@@ -123,7 +123,7 @@ export const allowedRange = (peers: ProviderCapacity[], field: CapacityField): R
 export interface BannerRow {
   uuid: string;
   code: string;
-  /** "=" row when true, "≠" when false. */
+  /** "=" row when true, "!=" when false. */
   match: boolean;
   values: Partial<Record<CapacityField, number | null>>;
 }
@@ -203,7 +203,3 @@ export const buildInlineMessage = (
   const ranges = Object.fromEntries(fields.map((f) => [f, allowedRange(editedPeers, f)]));
   return { kind: 'hint', peers: editedPeers, ranges };
 };
-
-/** True when every group passes: the provider set can be saved. */
-export const isCrossProviderValid = (providers: ProviderCapacity[]): boolean =>
-  buildBanner(providers) === null;

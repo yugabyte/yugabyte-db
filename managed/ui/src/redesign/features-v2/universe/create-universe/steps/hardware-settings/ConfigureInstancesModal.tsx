@@ -69,16 +69,27 @@ export function ConfigureInstancesModal({
   const [catalog, setCatalog] = useState<InstanceCatalog>({});
   // Unsaved values of the provider being edited, so checks update as the user types.
   const [live, setLive] = useState<InstanceSettingProps>();
-  // Like the other create-universe steps, errors show only after the first Next click.
+  // Like the other create-universe steps, the banner shows only after the first blocked Next
+  // click; inline messages are live.
   const [submitted, setSubmitted] = useState(false);
-  // Providers the user has interacted with; autofilled defaults must not count as edits.
+  // Providers the user has interacted with. The ref is updated synchronously so the form's change
+  // callback (which fires in the same event) sees it; the state only triggers a re-render.
+  const touchedRef = useRef(new Set<string>());
   const [touched, setTouched] = useState<Set<string>>(new Set());
+  // Each provider's values just before its first interaction (including what the form autofilled
+  // on mount), so autofill alone is not an edit.
+  // shortcut: values the form rewrites in response to an edit (a new instance type's default
+  // volume) still count as edited; compare per group against the autofilled value if that matters.
+  const baselineRef = useRef<Record<string, InstanceSettingProps>>({});
 
   // Seed draft only when the modal opens so parent re-renders don't wipe in-progress edits.
   useEffect(() => {
     if (!open) {
       setSeeded(false);
       setSubmitted(false);
+      setLive(undefined);
+      touchedRef.current = new Set();
+      baselineRef.current = {};
       setTouched(new Set());
       return;
     }
@@ -106,19 +117,21 @@ export function ConfigureInstancesModal({
         toProviderCapacity(
           provider,
           provider.uuid === current?.uuid && live ? live : draft[provider.uuid],
-          touched.has(provider.uuid)
-            ? (initialByProvider[provider.uuid] ?? defaultInstanceSettings())
-            : undefined,
+          touched.has(provider.uuid) ? baselineRef.current[provider.uuid] : undefined,
           catalog,
           master
         )
       ),
-    [providers, current?.uuid, live, draft, initialByProvider, catalog, master, touched]
+    [providers, current?.uuid, live, draft, catalog, master, touched]
   );
-  const banner = useMemo(
-    () => (submitted ? buildBanner(capacities) : null),
-    [submitted, capacities]
-  );
+  const mismatch = useMemo(() => buildBanner(capacities), [capacities]);
+  // There is no Back button, so only providers from this step onwards can still be changed.
+  const blocked =
+    !!mismatch &&
+    mismatch.rows.some(
+      (row) => !row.match && providers.slice(stepIndex).some((p) => p.uuid === row.uuid)
+    );
+  const banner = submitted ? mismatch : null;
 
   const handleValidated = (data: InstanceSettingProps) => {
     if (!current) return;
@@ -129,15 +142,25 @@ export function ConfigureInstancesModal({
       onClose();
       return;
     }
+    setLive(undefined);
     setStepIndex((idx) => idx + 1);
   };
 
   const markTouched = () => {
-    if (current && !touched.has(current.uuid)) setTouched(new Set(touched).add(current.uuid));
+    if (!current || touchedRef.current.has(current.uuid)) return;
+    touchedRef.current.add(current.uuid);
+    setTouched(new Set(touchedRef.current));
+  };
+
+  const handleValuesChange = (values: InstanceSettingProps) => {
+    setLive(values);
+    if (current && !touchedRef.current.has(current.uuid)) {
+      baselineRef.current[current.uuid] = values;
+    }
   };
 
   const handlePrimary = () => {
-    if (buildBanner(capacities)) {
+    if (blocked) {
       setSubmitted(true);
       return;
     }
@@ -167,7 +190,7 @@ export function ConfigureInstancesModal({
       submitLabel={isLast ? tCommon('save') : tCommon('next')}
       cancelLabel={tCommon('cancel')}
       buttonProps={{
-        primary: { dataTestId: 'configure-instances-modal-next', disabled: !!banner }
+        primary: { dataTestId: 'configure-instances-modal-next', disabled: submitted && blocked }
       }}
     >
       <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2, pb: 1 }}>
@@ -308,7 +331,9 @@ export function ConfigureInstancesModal({
               key={provider.uuid}
               provider={provider}
               regions={regionsByProvider[provider.uuid] ?? []}
-              cpuArch={draft[current.uuid]?.arch ?? null}
+              cpuArch={
+                (provider.uuid === current.uuid && live ? live : draft[provider.uuid])?.arch ?? null
+              }
               onLoaded={(uuid: string, types: InstanceType[]) =>
                 setCatalog((prev) => (prev[uuid] === types ? prev : { ...prev, [uuid]: types }))
               }
@@ -342,7 +367,7 @@ export function ConfigureInstancesModal({
                 regionsOverride={regionsByProvider[current.uuid] ?? []}
                 formDefaults={draft[current.uuid] ?? defaultInstanceSettings()}
                 onValidated={handleValidated}
-                onValuesChange={setLive}
+                onValuesChange={handleValuesChange}
               />
             </CrossProviderContext.Provider>
           </Box>

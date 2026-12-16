@@ -12,6 +12,7 @@ import {
 import { useGetZones } from '../fields/instance-type/InstanceTypeFieldHelper';
 import { useRuntimeConfigValues } from './utils';
 import { ArchitectureType } from './constants';
+import { CloudType } from '@app/redesign/features/universe/universe-form/utils/dto';
 import { ProviderType } from '../steps/general-settings/dtos';
 import { InstanceSettingProps } from '../steps/hardware-settings/dtos';
 import {
@@ -77,13 +78,14 @@ type Device = InstanceSettingProps['deviceInfo'] | undefined;
 const sameDevice = (a: Device, b: Device) => totalVolumeGb(a) === totalVolumeGb(b);
 
 /**
- * Reduce one provider's settings to comparable numbers. `committed` is the saved value used to
- * decide which groups were edited this session (omit it to treat nothing as edited).
+ * Reduce one provider's settings to comparable numbers. `baseline` is the form's values just before
+ * the user first touched this provider (autofill included); groups that differ from it count as
+ * edited. Omit it to treat nothing as edited.
  */
 export const toProviderCapacity = (
   provider: ProviderType,
   settings: InstanceSettingProps | undefined,
-  committed: InstanceSettingProps | undefined,
+  baseline: InstanceSettingProps | undefined,
   catalog: InstanceCatalog,
   master: boolean
 ): ProviderCapacity => {
@@ -100,8 +102,8 @@ export const toProviderCapacity = (
     };
   };
   const now = pick(settings);
-  const before = committed ? pick(committed) : undefined;
-  const edited = committed
+  const before = baseline ? pick(baseline) : undefined;
+  const edited = baseline
     ? {
         instance:
           now.code !== before?.code || now.cores !== before?.cores || now.ram !== before?.ram,
@@ -110,21 +112,28 @@ export const toProviderCapacity = (
         throughput: now.device?.throughput !== before?.device?.throughput
       }
     : {};
+  // GCP master IOPS/throughput follow the tserver value and have no control in the master form, so a
+  // value the user can't see or change must not fail the check.
+  const ioHidden = master && provider.code === CloudType.gcp;
   return {
     uuid: provider.uuid,
     code: provider.code,
     cores: now.cores,
     ram: now.ram,
     volume: totalVolumeGb(now.device),
-    iops: now.device?.diskIops ?? null,
-    throughput: now.device?.throughput ?? null,
+    iops: ioHidden ? null : (now.device?.diskIops ?? null),
+    throughput: ioHidden ? null : (now.device?.throughput ?? null),
     edited
   };
 };
 
-const formatRange = (r: Range) => (r.min === r.max ? `${r.min}` : `${r.min}–${r.max}`);
+const formatRange = (r: Range) => (r.min === r.max ? `${r.min}` : `${r.min}\u2013${r.max}`);
 
 const KEY = 'createUniverseV2.instanceSettings.multiProvider.crossProvider';
+
+// An unknown value (e.g. instance type missing from the loaded catalog) must not render as blank.
+const withPlaceholders = (values: Record<string, number | null | undefined>) =>
+  Object.fromEntries(Object.entries(values).map(([k, v]) => [k, v ?? '?']));
 
 export const CrossProviderBanner = ({ banner }: { banner: Banner | null }) => {
   const { t } = useTranslation();
@@ -162,10 +171,12 @@ export const CrossProviderBanner = ({ banner }: { banner: Banner | null }) => {
             {banner.rows.map((row) => (
               <Box key={row.uuid} sx={{ fontWeight: row.match ? 400 : 600 }}>
                 <Box component="span" sx={{ display: 'inline-block', width: '16px' }}>
-                  {row.match ? '=' : '≠'}
+                  {row.match ? '=' : '\u2260'}
                 </Box>
-                {providerName(row.code)} {'—'}{' '}
-                {banner.groups.map((group) => t(`${KEY}.value.${group}`, row.values)).join(', ')}
+                {providerName(row.code)} {'\u2014'}{' '}
+                {banner.groups
+                  .map((group) => t(`${KEY}.value.${group}`, withPlaceholders(row.values)))
+                  .join(', ')}
               </Box>
             ))}
           </Box>
@@ -184,15 +195,21 @@ export interface CrossProviderContextValue {
 
 export const CrossProviderContext = createContext<CrossProviderContextValue | null>(null);
 
+type DeviceKey = keyof NonNullable<InstanceSettingProps['deviceInfo']>;
+
+/** What "Undo this change" restores per group; device groups restore only their own sub-fields. */
 const UNDO_FIELDS = (
   master: boolean
-): Record<CapacityGroup, Array<keyof InstanceSettingProps>> => ({
-  instance: master
-    ? ['masterInstanceType', 'masterDeviceInfo', 'masterK8SNodeResourceSpec']
-    : ['instanceType', 'deviceInfo', 'tserverK8SNodeResourceSpec'],
-  volume: [master ? 'masterDeviceInfo' : 'deviceInfo'],
-  iops: [master ? 'masterDeviceInfo' : 'deviceInfo'],
-  throughput: [master ? 'masterDeviceInfo' : 'deviceInfo']
+): Record<CapacityGroup, { fields: Array<keyof InstanceSettingProps>; device: DeviceKey[] }> => ({
+  instance: {
+    fields: master
+      ? ['masterInstanceType', 'masterK8SNodeResourceSpec']
+      : ['instanceType', 'tserverK8SNodeResourceSpec'],
+    device: []
+  },
+  volume: { fields: [], device: ['numVolumes', 'volumeSize'] },
+  iops: { fields: [], device: ['diskIops'] },
+  throughput: { fields: [], device: ['throughput'] }
 });
 
 const InlineLine = ({
@@ -206,7 +223,7 @@ const InlineLine = ({
 }) => {
   const { t } = useTranslation();
   const ctx = useContext(CrossProviderContext);
-  const { setValue } = useFormContext<InstanceSettingProps>();
+  const { setValue, getValues } = useFormContext<InstanceSettingProps>();
   const peers = message.peers.map((p) => providerName(p.code)).join(t(`${KEY}.inline.and`));
   const range = GROUP_FIELDS[group]
     .map((f: CapacityField) => {
@@ -220,9 +237,21 @@ const InlineLine = ({
   const showUndo = message.kind === 'odd' && !!ctx?.committed;
 
   const undo = () => {
-    UNDO_FIELDS(master)[group].forEach((field) =>
-      setValue(field, ctx!.committed![field] as never, { shouldValidate: true, shouldDirty: true })
+    const saved = ctx!.committed!;
+    const { fields, device } = UNDO_FIELDS(master)[group];
+    fields.forEach((field) =>
+      setValue(field, saved[field] as never, { shouldValidate: true, shouldDirty: true })
     );
+    if (!device.length) return;
+    const deviceField = master ? 'masterDeviceInfo' : 'deviceInfo';
+    const savedDevice = saved[deviceField];
+    if (!savedDevice) return;
+    // Keep the other device fields the user changed (volume vs IOPS vs throughput are separate groups).
+    const restored = Object.fromEntries(device.map((key) => [key, savedDevice[key]]));
+    setValue(deviceField, { ...getValues(deviceField), ...restored } as never, {
+      shouldValidate: true,
+      shouldDirty: true
+    });
   };
 
   return (
@@ -246,9 +275,13 @@ const InlineLine = ({
         ) : (
           <>
             {message.kind === 'odd' && <div>{t(tr('odd'), { peers })}</div>}
-            {range && message.kind === 'hint' && (
-              <Trans i18nKey={tr('hint')} values={{ range, peers }} components={{ b: <b /> }} />
-            )}
+            {message.kind === 'hint' &&
+              (range ? (
+                <Trans i18nKey={tr('hint')} values={{ range, peers }} components={{ b: <b /> }} />
+              ) : (
+                // Peers leave no common range: say only that this provider is out of band with them.
+                <div>{t(tr('odd'), { peers })}</div>
+              ))}
             {range && message.kind === 'odd' && (
               <div>
                 <Trans

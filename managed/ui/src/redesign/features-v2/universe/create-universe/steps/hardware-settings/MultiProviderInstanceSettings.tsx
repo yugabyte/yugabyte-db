@@ -114,6 +114,12 @@ export const MultiProviderInstanceSettings = forwardRef<StepsRef>((_, forwardRef
     useDedicatedNodes
   );
 
+  const crossProviderBanner = (master: boolean) =>
+    buildBanner(
+      providers.map((provider) =>
+        toProviderCapacity(provider, instanceByProvider[provider.uuid], undefined, catalog, master)
+      )
+    );
   const azByProvider = Object.fromEntries(
     Object.entries(nodesByProvider).map(([uuid, slice]) => [uuid, slice.availabilityZones])
   );
@@ -143,6 +149,11 @@ export const MultiProviderInstanceSettings = forwardRef<StepsRef>((_, forwardRef
   const keepMasterSame = providers.every(
     (provider) => instanceByProvider[provider.uuid]?.keepMasterTserverSame ?? true
   );
+  // Master fields are ignored (and their banner hidden) while keep-same is on, even if stale.
+  // shortcut: cores/RAM are unchecked for a provider whose catalog hasn't loaded yet, not awaited.
+  const crossProviderValid =
+    !crossProviderBanner(false) &&
+    !(useDedicatedNodes && !keepMasterSame && crossProviderBanner(true));
   const setKeepMasterSame = (checked: boolean) =>
     saveInstanceByProvider(
       Object.fromEntries(
@@ -161,7 +172,7 @@ export const MultiProviderInstanceSettings = forwardRef<StepsRef>((_, forwardRef
     forwardRef,
     () => ({
       onNext: async () => {
-        if (!allReady) return false;
+        if (!allReady || !crossProviderValid) return false;
         moveToNextPage();
         return true;
       },
@@ -175,6 +186,7 @@ export const MultiProviderInstanceSettings = forwardRef<StepsRef>((_, forwardRef
     }),
     [
       allReady,
+      crossProviderValid,
       moveToNextPage,
       moveToPreviousPage,
       setActiveStep,
@@ -323,17 +335,7 @@ export const MultiProviderInstanceSettings = forwardRef<StepsRef>((_, forwardRef
     viewMode: Extract<InstanceSettingsViewMode, 'tserverOnly' | 'masterOnly'>,
     showMaster: boolean
   ) => {
-    const banner = buildBanner(
-      providers.map((provider) =>
-        toProviderCapacity(
-          provider,
-          instanceByProvider[provider.uuid],
-          undefined,
-          catalog,
-          viewMode === 'masterOnly'
-        )
-      )
-    );
+    const banner = crossProviderBanner(viewMode === 'masterOnly');
     return (
       <>
         {banner ? (

@@ -38,7 +38,7 @@ describe('crossProviderValidation', () => {
     expect(allowedRange([p('azu'), p('gcp')], 'volume')).toEqual({ min: 190, max: 210 });
   });
 
-  it('builds one banner with = / ≠ in AWS, Azure, GCP order', () => {
+  it('builds one banner with match / mismatch rows in AWS, Azure, GCP order', () => {
     const banner = buildBanner([p('gcp'), p('aws', { cores: 8, ram: 32 }), p('azu')]);
     expect(banner?.groups).toEqual(['instance']);
     expect(banner?.rows.map((r) => [r.code, r.match])).toEqual([
@@ -55,7 +55,7 @@ describe('crossProviderValidation', () => {
     expect(banner?.rows.map((r) => r.match)).toEqual([false, true, true]);
   });
 
-  it('marks every provider ≠ when no two agree across the failing fields', () => {
+  it('marks every provider as a mismatch when no two agree across the failing fields', () => {
     const banner = buildBanner([
       p('aws', { cores: 8, ram: 32, volume: 300 }),
       p('azu', { volume: 200 }),
