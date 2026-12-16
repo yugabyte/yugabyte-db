@@ -23,7 +23,7 @@ Before OIDC can be used for YSQL authentication:
 
 - The role must already exist in the database and have the `LOGIN` privilege.
 - The external IdP must be configured to issue tokens for your clients.
-- You need the token issuer, the audience, the provider's JSON Web Key Set (JWKS), and the claim that identifies the user.
+- You need the token issuer, the audience, the provider's JSON Web Key Set (JWKS) or the JWKS URL, and the claim that identifies the user.
 
 ## Configure a JWT rule
 
@@ -34,7 +34,7 @@ A `jwt` rule requires `jwt_audiences`, `jwt_issuers`, and either `jwt_jwks_url` 
 | Option | Required | Description |
 | :----- | :------- | :---------- |
 | `jwt_jwks_url` | One of URL or path | URL of the provider's JWKS. YugabyteDB fetches this URL on each login, so a signing-key rotation takes effect on the next login. |
-| `jwt_jwks_path` | One of URL or path | Path of a file that contains the JWKS. Use this when the nodes cannot reach the provider. If you set both options, YugabyteDB uses `jwt_jwks_url`. |
+| `jwt_jwks_path` | One of URL or path | Path of a file that contains the JWKS. Use `jwt_jwks_url` where possible. Use this option when the nodes cannot reach the identity provider (IdP). When both options are set, YugabyteDB uses `jwt_jwks_url`. |
 | `jwt_issuers` | Yes | Comma-separated list of accepted issuers. A token is accepted only when its issuer claim equals one of these values. Match the issuer string exactly, including the scheme and a trailing slash when the provider sends one. For more information, see the [issuer claim](https://openid.net/specs/openid-connect-core-1_0.html#IDToken) in the OpenID Connect Core specification. |
 | `jwt_audiences` | Yes | Comma-separated list of accepted audiences. A token is accepted only when its audience claim equals one of these values. |
 | `jwt_matching_claim_key` | No | Claim that carries the IdP identity (for example, `sub`, `email`, `groups`, or `roles`). The default is `sub`. |
