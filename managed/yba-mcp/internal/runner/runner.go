@@ -82,6 +82,10 @@ func (r *Runner) Run(ctx context.Context, home string, args []string) (Result, e
 		res.ExitCode = ee.ExitCode()
 		return res, nil
 	}
+	if errors.Is(err, exec.ErrWaitDelay) {
+		// The CLI exited 0, but a child it left kept stdout or stderr open past WaitDelay.
+		return res, nil
+	}
 	return res, err
 }
 
