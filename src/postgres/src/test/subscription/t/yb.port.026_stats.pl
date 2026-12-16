@@ -43,6 +43,7 @@ sub create_sub_pub_w_errors
 	CREATE TABLE $table_name(a int);
 	ALTER TABLE $table_name REPLICA IDENTITY FULL;
 	INSERT INTO $table_name VALUES (1);
+	-- YB: no sequence; see the top.
 	COMMIT;
 	]);
 	$node_subscriber->safe_psql(
@@ -50,6 +51,7 @@ sub create_sub_pub_w_errors
 		qq[
 	BEGIN;
 	CREATE TABLE $table_name(a int primary key);
+	-- YB: the row goes in after CREATE SUBSCRIPTION, and no sequence.
 	COMMIT;
 	]);
 
@@ -62,20 +64,22 @@ sub create_sub_pub_w_errors
 		$db,
 		qq[
 	CREATE PUBLICATION $pub_name FOR TABLE $table_name;
+	-- YB: no sequence publication.
 	]);
 
 	# Create subscription. The tablesync for table on subscription will enter into
 	# infinite error loop due to violating the unique constraint. The sequencesync
 	# will also fail due to different sequence increment values on publisher and
 	# subscriber.
-	#
-	# YB: CREATE SUBSCRIPTION refuses a table that holds rows, so the row is
-	# inserted after it and before the workers start.  The tablesync worker
-	# then fails on the same rule instead of on the unique constraint.
 	my $sub_name = $table_name . '_sub';
 	$node_subscriber->safe_psql($db,
+		# YB: CREATE SUBSCRIPTION refuses a table that holds rows, so the row
+		# is inserted after it and before the workers start.  The tablesync
+		# worker then fails on the same rule instead of on the unique
+		# constraint.
 		qq(CREATE SUBSCRIPTION $sub_name CONNECTION '$publisher_connstr' PUBLICATION $pub_name WITH (enabled = false))
 	);
+	# YB: the row that makes the copy fail; see above.
 	$node_subscriber->safe_psql($db, qq(INSERT INTO $table_name VALUES (1)));
 	$node_subscriber->safe_psql($db, qq(ALTER SUBSCRIPTION $sub_name ENABLE));
 
@@ -86,10 +90,13 @@ sub create_sub_pub_w_errors
 		$db,
 		qq[
 	SELECT count(1) = 1 FROM pg_stat_subscription_stats
+	-- YB: no sequencesync.
 	WHERE subname = '$sub_name' AND sync_table_error_count > 0
 	])
 	  or die
 	  qq(Timed out while waiting for sequencesync errors and tablesync errors for subscription '$sub_name');
+
+	# YB: no sequence to wait for.
 
 	# Truncate test_tab1 so that tablesync worker can continue.
 	$node_subscriber->safe_psql($db, qq(TRUNCATE $table_name));
@@ -118,6 +125,7 @@ sub create_sub_pub_w_errors
 	$node_subscriber->poll_query_until(
 		$db,
 		qq[
+	-- YB: no conflict counters.
 	SELECT apply_error_count > 0
 	FROM pg_stat_subscription_stats
 	WHERE subname = '$sub_name'
@@ -131,6 +139,8 @@ sub create_sub_pub_w_errors
 	# Delete data from the test table on the publisher. This delete operation
 	# should be skipped on the subscriber since the table is already empty.
 	$node_publisher->safe_psql($db, qq(DELETE FROM $table_name;));
+
+	# YB: no delete_missing conflict to wait for.
 
 	return ($pub_name, $sub_name);
 }
@@ -156,11 +166,14 @@ my ($pub1_name, $sub1_name) =
 is( $node_subscriber->safe_psql(
 		$db,
 		qq(SELECT apply_error_count > 0,
+	-- YB: no sync_seq_error_count.
 	sync_table_error_count > 0,
+	-- YB: no confl_insert_exists or confl_delete_missing.
 	stats_reset IS NULL
 	FROM pg_stat_subscription_stats
 	WHERE subname = '$sub1_name')
 	),
+	# YB: three columns, not six.
 	qq(t|t|t),
 	qq(Check that apply errors, sequencesync errors, tablesync errors, and conflicts are > 0 and stats_reset is NULL for subscription '$sub1_name'.)
 );
@@ -175,11 +188,14 @@ $node_subscriber->safe_psql($db,
 is( $node_subscriber->safe_psql(
 		$db,
 		qq(SELECT apply_error_count = 0,
+	-- YB: no sync_seq_error_count.
 	sync_table_error_count = 0,
+	-- YB: no confl_insert_exists or confl_delete_missing.
 	stats_reset IS NOT NULL
 	FROM pg_stat_subscription_stats
 	WHERE subname = '$sub1_name')
 	),
+	# YB: three columns, not six.
 	qq(t|t|t),
 	qq(Confirm that apply errors, sequencesync errors, tablesync errors, and conflicts are 0 and stats_reset is not NULL after reset for subscription '$sub1_name'.)
 );
@@ -217,11 +233,14 @@ my ($pub2_name, $sub2_name) =
 is( $node_subscriber->safe_psql(
 		$db,
 		qq(SELECT apply_error_count > 0,
+	-- YB: no sync_seq_error_count.
 	sync_table_error_count > 0,
+	-- YB: no confl_insert_exists or confl_delete_missing.
 	stats_reset IS NULL
 	FROM pg_stat_subscription_stats
 	WHERE subname = '$sub2_name')
 	),
+	# YB: three columns, not six.
 	qq(t|t|t),
 	qq(Confirm that apply errors, sequencesync errors, tablesync errors, and conflicts are > 0 and stats_reset is NULL for sub '$sub2_name'.)
 );
@@ -235,11 +254,14 @@ $node_subscriber->safe_psql($db,
 is( $node_subscriber->safe_psql(
 		$db,
 		qq(SELECT apply_error_count = 0,
+	-- YB: no sync_seq_error_count.
 	sync_table_error_count = 0,
+	-- YB: no confl_insert_exists or confl_delete_missing.
 	stats_reset IS NOT NULL
 	FROM pg_stat_subscription_stats
 	WHERE subname = '$sub1_name')
 	),
+	# YB: three columns, not six.
 	qq(t|t|t),
 	qq(Confirm that apply errors, sequencesync errors, tablesync errors, and conflicts are 0 and stats_reset is not NULL for sub '$sub1_name' after reset.)
 );
@@ -247,11 +269,14 @@ is( $node_subscriber->safe_psql(
 is( $node_subscriber->safe_psql(
 		$db,
 		qq(SELECT apply_error_count = 0,
+	-- YB: no sync_seq_error_count.
 	sync_table_error_count = 0,
+	-- YB: no confl_insert_exists or confl_delete_missing.
 	stats_reset IS NOT NULL
 	FROM pg_stat_subscription_stats
 	WHERE subname = '$sub2_name')
 	),
+	# YB: three columns, not six.
 	qq(t|t|t),
 	qq(Confirm that apply errors, sequencesync errors, tablesync errors, errors, and conflicts are 0 and stats_reset is not NULL for sub '$sub2_name' after reset.)
 );
