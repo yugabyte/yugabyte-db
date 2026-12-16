@@ -86,6 +86,11 @@ message TransactionStatePB {
   // tablet's leader clears it once the persistence gate has passed the commit, so it never reaches
   // the WAL or any follower.
   optional OriginationInfoPB origination_info = 17;
+
+  // Set on the COMMITTED request of a transaction issued on behalf of a YSQL backend.  The status
+  // tablet's leader clears it once the YSQL lease check has passed the commit, so it never reaches
+  // the WAL or any follower.
+  optional YsqlLeaseStampPB ysql_lease_stamp = 19;
 }
 
 message TruncatePB {
@@ -126,6 +131,10 @@ message WritePB {
   // Source commit time of the transaction being applied, as a HybridTime, travelling with
   // xrepl_origin_id.
   optional fixed64 xrepl_source_write_ht = 26;
+
+  // Copied from WriteRequestPB.ysql_lease_stamp for the YSQL lease check.  Leader-only: cleared
+  // once the check has passed the write, so it never reaches the WAL or any follower.
+  optional YsqlLeaseStampPB ysql_lease_stamp = 27;
 }
 
 message ChangeMetadataRequestPB {

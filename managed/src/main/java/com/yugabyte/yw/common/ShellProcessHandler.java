@@ -24,12 +24,19 @@ import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.logging.LogUtil;
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.SequenceInputStream;
 import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.Arrays;
+import java.util.Deque;
+import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -53,6 +60,11 @@ import play.libs.Json;
 public class ShellProcessHandler {
 
   private static final Duration DESTROY_GRACE_TIMEOUT = Duration.ofMinutes(5);
+  // How long to wait before reading output kept in memory again when a pass found none. A process
+  // that fills a pipe (64 KB) waits until it is read, and one writing fast fills it in well under
+  // a millisecond, so the wait starts short after output was read and doubles while none comes.
+  private static final long MIN_OUTPUT_POLL_MS = 1;
+  private static final long MAX_OUTPUT_POLL_MS = 20;
 
   private final Config appConfig;
   private final RuntimeConfGetter confGetter;
@@ -173,17 +185,26 @@ public class ShellProcessHandler {
             : context.getDescription();
     response.description = description;
 
+    // Sensitive output is kept in memory, so that no shell_process file holds it, unless that is
+    // turned off. Either way this handler logs none of it: a line of it, such as query text, can
+    // contain "[app]".
+    boolean sensitiveOutput = context.isSensitiveOutput();
+    boolean outputInMemory =
+        sensitiveOutput
+            && confGetter.getGlobalConf(GlobalConfKeys.keepSensitiveShellOutputInMemory);
     File tempOutputFile = null;
     File tempErrorFile = null;
     long startMs = 0;
     Process process = null;
     UUID processUUID = context.getUuid() != null ? context.getUuid() : UUID.randomUUID();
     try {
-      Pair<File, File> logFiles = shellLogsManager.createFilesForProcess(processUUID);
-      tempOutputFile = logFiles.getLeft();
-      tempErrorFile = logFiles.getRight();
-      pb.redirectOutput(tempOutputFile);
-      pb.redirectError(tempErrorFile);
+      if (!outputInMemory) {
+        Pair<File, File> logFiles = shellLogsManager.createFilesForProcess(processUUID);
+        tempOutputFile = logFiles.getLeft();
+        tempErrorFile = logFiles.getRight();
+        pb.redirectOutput(tempOutputFile);
+        pb.redirectError(tempErrorFile);
+      }
       startMs = System.currentTimeMillis();
       String logMsg = String.format("Starting proc (abbrev cmd) - %s", response.description);
       if (context.isTraceLogging()) {
@@ -198,9 +219,11 @@ public class ShellProcessHandler {
                 + fullCommand;
       }
       logMsg =
-          String.format(
-              "Starting proc (full cmd) - %s - logging stdout=%s, stderr=%s",
-              fullCommand, tempOutputFile.getAbsolutePath(), tempErrorFile.getAbsolutePath());
+          outputInMemory
+              ? String.format("Starting proc (full cmd) - %s - output kept in memory", fullCommand)
+              : String.format(
+                  "Starting proc (full cmd) - %s - logging stdout=%s, stderr=%s",
+                  fullCommand, tempOutputFile.getAbsolutePath(), tempErrorFile.getAbsolutePath());
       if (context.isTraceLogging()) {
         log.trace(logMsg);
       } else {
@@ -215,13 +238,30 @@ public class ShellProcessHandler {
       if (context.getUuid() != null) {
         Util.setPID(context.getUuid(), process);
       }
-      boolean timedOut =
-          waitForProcessExit(process, description, tempOutputFile, tempErrorFile, endTimeMs);
-      // We will only read last 20MB of process stderr file.
+      // We only read the last yb.logs.max_msg_size of stderr.
       // stdout has `data` so we wont limit that.
-      boolean logCmdOutput = context.isLogCmdOutput();
-      try (BufferedReader outputStream = getLastNReader(tempOutputFile, Long.MAX_VALUE);
-          BufferedReader errorStream = getLastNReader(tempErrorFile, getMaxLogMsgSize())) {
+      OutputCollector outputCollector = null;
+      OutputCollector errorCollector = null;
+      boolean timedOut;
+      if (outputInMemory) {
+        outputCollector = new OutputCollector(process.getInputStream(), Long.MAX_VALUE);
+        errorCollector = new OutputCollector(process.getErrorStream(), getMaxLogMsgSize());
+        timedOut =
+            waitForProcessExit(process, description, outputCollector, errorCollector, endTimeMs);
+      } else {
+        timedOut =
+            waitForProcessExit(
+                process, description, tempOutputFile, tempErrorFile, !sensitiveOutput, endTimeMs);
+      }
+      boolean logCmdOutput = context.isLogCmdOutput() && !sensitiveOutput;
+      try (BufferedReader outputStream =
+              outputInMemory
+                  ? outputCollector.getReader()
+                  : getLastNReader(tempOutputFile, Long.MAX_VALUE);
+          BufferedReader errorStream =
+              outputInMemory
+                  ? errorCollector.getReader()
+                  : getLastNReader(tempErrorFile, getMaxLogMsgSize())) {
         if (logCmdOutput) {
           log.debug("Proc stdout for '{}' :", response.description);
         }
@@ -397,7 +437,12 @@ public class ShellProcessHandler {
   // Returns true if the process was aborted because it exceeded endTimeMs, false if it exited on
   // its own.
   private static boolean waitForProcessExit(
-      Process process, String description, File outFile, File errFile, long endTimeMs)
+      Process process,
+      String description,
+      File outFile,
+      File errFile,
+      boolean logAppLines,
+      long endTimeMs)
       throws IOException, InterruptedException {
     boolean timedOut = false;
     try (FileInputStream outputInputStream = new FileInputStream(outFile);
@@ -409,8 +454,8 @@ public class ShellProcessHandler {
       while (!waitFor(process, Duration.ofSeconds(1), Duration.ofMillis(500))) {
         // read a limited number of lines so that we don't
         // get stuck infinitely without getting to the time check
-        tailStream(outputStream, 10000 /*maxLines*/);
-        tailStream(errorStream, 10000 /*maxLines*/);
+        tailStream(outputStream, 10000 /*maxLines*/, logAppLines);
+        tailStream(errorStream, 10000 /*maxLines*/, logAppLines);
         if (endTimeMs > 0 && (System.currentTimeMillis() >= endTimeMs)) {
           log.warn("Aborting command {} forcibly because it took too long", description);
           timedOut = true;
@@ -419,17 +464,58 @@ public class ShellProcessHandler {
         }
       }
       // check for any remaining lines
-      tailStream(outputStream);
-      tailStream(errorStream);
+      tailStream(outputStream, logAppLines);
+      tailStream(errorStream, logAppLines);
     }
     return timedOut;
   }
 
-  private static void tailStream(BufferedReader br) throws IOException {
-    tailStream(br, 0 /*maxLines*/);
+  // Same as above for output kept in memory, which is read as it is written so that the process
+  // doesn't block on a full pipe. Its "[app]" lines are not logged.
+  private static boolean waitForProcessExit(
+      Process process,
+      String description,
+      OutputCollector outCollector,
+      OutputCollector errCollector,
+      long endTimeMs)
+      throws IOException, InterruptedException {
+    long pollMs = MIN_OUTPUT_POLL_MS;
+    while (true) {
+      boolean read = outCollector.readAvailable() | errCollector.readAvailable();
+      if (!process.isAlive()) {
+        readRest(outCollector, errCollector);
+        return false;
+      }
+      if (endTimeMs > 0 && System.currentTimeMillis() >= endTimeMs) {
+        log.warn("Aborting command {} forcibly because it took too long", description);
+        destroyForcibly(process, description, true /* keepPipes */);
+        readRest(outCollector, errCollector);
+        return true;
+      }
+      if (read) {
+        pollMs = MIN_OUTPUT_POLL_MS;
+      } else {
+        process.waitFor(pollMs, TimeUnit.MILLISECONDS);
+        pollMs = Math.min(pollMs * 2, MAX_OUTPUT_POLL_MS);
+      }
+    }
   }
 
-  private static void tailStream(BufferedReader br, long maxLines) throws IOException {
+  // Called once the process has exited. All it wrote is in the pipes now, or in the copy of them
+  // the JDK keeps when it closes them, so reading what is available gets all of it. Nothing waits
+  // for the pipes to close: until the JDK closes them, a process that outlived the command can hold
+  // them open. Once the JDK has closed them, what is left is that copy, so this ends.
+  private static void readRest(OutputCollector outCollector, OutputCollector errCollector)
+      throws IOException {
+    while (outCollector.readAvailable() | errCollector.readAvailable()) {}
+  }
+
+  private static void tailStream(BufferedReader br, boolean logAppLines) throws IOException {
+    tailStream(br, 0 /*maxLines*/, logAppLines);
+  }
+
+  private static void tailStream(BufferedReader br, long maxLines, boolean logAppLines)
+      throws IOException {
 
     String line;
     long count = 0;
@@ -438,7 +524,7 @@ public class ShellProcessHandler {
     // of logging, it is ok to log partial lines.
     while ((line = br.readLine()) != null) {
       line = line.trim();
-      if (line.contains("[app]")) {
+      if (logAppLines && line.contains("[app]")) {
         log.info(line);
       }
       count++;
@@ -457,15 +543,101 @@ public class ShellProcessHandler {
   }
 
   private static void destroyForcibly(Process process, String description) {
+    destroyForcibly(process, description, false /* keepPipes */);
+  }
+
+  // keepPipes kills the process through its handle, which leaves its stdout and stderr pipes open
+  // so that what it wrote before it was killed can still be read; Process.destroyForcibly closes
+  // them.
+  private static void destroyForcibly(Process process, String description, boolean keepPipes) {
     // Kill the descendants (e.g. the grep/awk/zcat stages of a shell pipeline) before the
     // parent.
     process.descendants().forEach(ProcessHandle::destroyForcibly);
-    process.destroyForcibly();
+    if (keepPipes) {
+      process.toHandle().destroyForcibly();
+    } else {
+      process.destroyForcibly();
+    }
     try {
       process.waitFor(DESTROY_GRACE_TIMEOUT.getSeconds(), TimeUnit.SECONDS);
       log.info("Process was succesfully forcibly terminated '{}'", description);
     } catch (InterruptedException ie) {
       log.warn("Ignoring problem with forcible process termination '{}'", description, ie);
+    }
+  }
+
+  /**
+   * Collects a process's stdout or stderr in memory, keeping only the last maxBytes, as
+   * getLastNReader does for files. It reads only what the stream has available, so that a read
+   * never blocks.
+   */
+  @VisibleForTesting
+  static class OutputCollector {
+    private final InputStream stream;
+    private final long maxBytes;
+    private final byte[] buffer = new byte[65536];
+    // Kept as the chunks read, so that the output, which can be many MB, is never copied to grow
+    // a buffer, and the start of it is dropped a chunk at a time.
+    private final Deque<byte[]> chunks = new ArrayDeque<>();
+    private long size;
+    private long skippedBytes;
+
+    OutputCollector(InputStream stream, long maxBytes) {
+      this.stream = stream;
+      this.maxBytes = maxBytes;
+    }
+
+    /**
+     * Reads at most one buffer of what is available, so that a process that keeps the pipe full
+     * doesn't keep the caller from its timeout check. Returns whether anything was read.
+     */
+    boolean readAvailable() throws IOException {
+      int available = stream.available();
+      if (available <= 0) {
+        return false;
+      }
+      int n = stream.read(buffer, 0, Math.min(available, buffer.length));
+      if (n <= 0) {
+        return false;
+      }
+      append(Arrays.copyOf(buffer, n));
+      return true;
+    }
+
+    private void append(byte[] chunk) {
+      chunks.addLast(chunk);
+      size += chunk.length;
+      while (chunks.size() > 1 && size - chunks.getFirst().length >= maxBytes) {
+        byte[] dropped = chunks.removeFirst();
+        size -= dropped.length;
+        skippedBytes += dropped.length;
+      }
+    }
+
+    /** Called once the process has exited and its output has been read. Closes the stream. */
+    BufferedReader getReader() throws IOException {
+      stream.close();
+      long skip = Math.max(0, size - maxBytes);
+      if (skippedBytes + skip > 0) {
+        log.warn("Skipped first {} bytes because max_msg_size= {}", skippedBytes + skip, maxBytes);
+      }
+      // Each chunk is released once the reader has moved past it, so that the chunks are not all
+      // held next to the String the caller builds from them.
+      Enumeration<InputStream> rest =
+          new Enumeration<>() {
+            @Override
+            public boolean hasMoreElements() {
+              return !chunks.isEmpty();
+            }
+
+            @Override
+            public InputStream nextElement() {
+              return new ByteArrayInputStream(chunks.removeFirst());
+            }
+          };
+      InputStream in = new SequenceInputStream(rest);
+      in.skipNBytes(skip);
+      return new BufferedReader(new InputStreamReader(in));
     }
   }
 

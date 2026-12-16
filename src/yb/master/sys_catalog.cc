@@ -631,7 +631,7 @@ void SysCatalogTable::SetupTabletPeer(const scoped_refptr<tablet::RaftGroupMetad
       metadata->fs_manager()->uuid(),
       Bind(&SysCatalogTable::SysCatalogStateChanged, Unretained(this), metadata->raft_group_id()),
       metric_registry_, /*tablet_splitter=*/nullptr, persistence_gate_.get(),
-      master_->client_future());
+      /*ysql_lease_check=*/nullptr, master_->client_future());
 
   leader_cb_term_ = -1;
   std::atomic_store(&tablet_peer_, tablet_peer);
