@@ -199,6 +199,7 @@ set(MASTER_SRCS
 )
 
 set(MASTER_DEPS
+  cdc_flags
   yb_common
   tablet
   server_common
