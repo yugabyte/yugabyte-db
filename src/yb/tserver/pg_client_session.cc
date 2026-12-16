@@ -4294,9 +4294,9 @@ class PgClientSession::Impl {
       txn->SetLogPrefixTag(kTxnLogPrefixTag, id_);
       txn->SetYsqlLeaseEpoch(YsqlLeaseEpochToStamp());
       txn->InitPgSessionRequestVersion();
-      // This txn owns the session's replication slot lock. If the coordinator expires it, the
-      // lock is gone while the walsender still streams the slot, so have the CDC service reject
-      // the session's streaming calls. There is no CDC service on master.
+      // This txn owns the session's replication slot lock. If the transaction coordinator expires
+      // it, the lock is gone while the walsender still streams the slot, so have the CDC service
+      // reject the session's streaming calls.
       if (auto cdc_service = context_.tablet_server.GetCDCService()) {
         txn->RemoteAbortCallback(
             [weak_cdc_service = std::weak_ptr(cdc_service), session_id = id_] {
