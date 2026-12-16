@@ -69,6 +69,8 @@ DECLARE_bool(enable_cdc_state_table_caching);
 DECLARE_bool(ysql_yb_enable_listen_notify);
 DECLARE_bool(enable_collect_cdc_metrics);
 DECLARE_int32(TEST_slowdown_alter_table_rpcs_ms);
+DECLARE_bool(TEST_disable_wal_retention_time);
+DECLARE_int32(log_min_segments_to_retain);
 
 namespace yb {
 
@@ -14248,6 +14250,145 @@ TEST_F(CDCSDKYsqlTest, TestGetChangesHandlesLogCloseDuringRead) {
   SyncPoint::GetInstance()->DisableProcessing();
 
   ASSERT_TRUE(cdc_error_received);
+}
+
+namespace {
+
+CDCSDKCheckpointPB MakeCheckpoint(const OpId& op_id) {
+  CDCSDKCheckpointPB checkpoint;
+  checkpoint.set_term(op_id.term);
+  checkpoint.set_index(op_id.index);
+  return checkpoint;
+}
+
+// Rolls the active WAL segment over and returns the last op of the newest closed segment.
+Result<OpId> RollOverAndGetLastClosedOpId(log::Log* log) {
+  RETURN_NOT_OK(log->AllocateSegmentAndRollOver());
+  log::SegmentSequence segments;
+  RETURN_NOT_OK(log->GetSegmentsSnapshot(&segments));
+  int64_t last_closed_op_index = -1;
+  for (const auto& segment : segments) {
+    if (segment->HasFooter()) {
+      last_closed_op_index = segment->footer().max_replicate_index();
+    }
+  }
+  return log->LookupOpId(last_closed_op_index);
+}
+
+auto CountInserts(const GetChangesResponsePB& change_resp) {
+  return std::count_if(
+      change_resp.cdc_sdk_proto_records().begin(), change_resp.cdc_sdk_proto_records().end(),
+      [](const auto& record) { return record.row_message().op() == RowMessage::INSERT; });
+}
+
+}  // namespace
+
+// With log_min_segments_to_retain=1, GC can delete every closed WAL segment. GetChanges from a
+// checkpoint in a deleted segment must return CHECKPOINT_TOO_OLD when the ops after it are gone,
+// and those ops when they are still in the WAL, never UNKNOWN_ERROR.
+TEST_F(CDCSDKYsqlTest, TestGetChangesAfterGCOfAllClosedWalSegments) {
+  ASSERT_OK(SetUpWithParams(1 /* rf */, 1 /* num_masters */, false /* colocated */));
+  auto table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName));
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
+  ASSERT_OK(test_client()->GetTablets(table, 0, &tablets, nullptr));
+  ASSERT_EQ(tablets.size(), 1);
+  auto stream_id = ASSERT_RESULT(CreateDBStream(CDCCheckpointType::IMPLICIT));
+  auto set_resp = ASSERT_RESULT(SetCDCCheckpoint(stream_id, tablets));
+  ASSERT_FALSE(set_resp.has_error());
+
+  auto tablet_peer = ASSERT_RESULT(
+      test_cluster()->GetTabletManager(0)->GetServingTablet(tablets[0].tablet_id()));
+  auto* log = tablet_peer->log();
+
+  // Rows 0-9 go to a segment that is then closed, rows 10-19 to the active segment.
+  ASSERT_OK(WriteRows(0 /* start */, 1 /* end */, &test_cluster_));
+  const auto early_op_id = log->GetLatestEntryOpId();
+  ASSERT_OK(WriteRows(1 /* start */, 10 /* end */, &test_cluster_));
+  const auto last_closed_op_id = ASSERT_RESULT(RollOverAndGetLastClosedOpId(log));
+  ASSERT_OK(WriteRows(10 /* start */, 20 /* end */, &test_cluster_));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_log_retention_by_op_idx) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_wal_retention_time) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_min_segments_to_retain) = 1;
+  int num_gced = 0;
+  ASSERT_OK(log->TEST_GC(std::numeric_limits<int64_t>::max(), &num_gced));
+  log::SegmentSequence segments;
+  ASSERT_OK(log->GetSegmentsSnapshot(&segments));
+  ASSERT_EQ(segments.size(), 1);
+  // Make the reads below go to the WAL files rather than the log cache.
+  ASSERT_RESULT(tablet_peer->GetRaftConsensus())->EvictLogCache(
+      std::numeric_limits<size_t>::max());
+
+  // The ops after early_op_id were in the deleted segment.
+  GetChangesRequestPB change_req;
+  PrepareChangeRequest(&change_req, stream_id, tablets, MakeCheckpoint(early_op_id));
+  GetChangesResponsePB change_resp;
+  RpcController rpc;
+  rpc.set_timeout(MonoDelta::FromSeconds(kRpcTimeout));
+  ASSERT_OK(cdc_proxy_->GetChanges(change_req, &change_resp, &rpc));
+  ASSERT_TRUE(change_resp.has_error()) << change_resp.ShortDebugString();
+  ASSERT_EQ(change_resp.error().code(), CDCErrorPB::CHECKPOINT_TOO_OLD)
+      << change_resp.ShortDebugString();
+
+  // The ops after last_closed_op_id are all in the active segment.
+  auto checkpoint = MakeCheckpoint(last_closed_op_id);
+  change_resp = ASSERT_RESULT(GetChangesFromCDCWithoutRetry(stream_id, tablets, &checkpoint));
+  ASSERT_EQ(CountInserts(change_resp), 10) << change_resp.ShortDebugString();
+}
+
+// A segment can be GCed between the lookup of the checkpoint's segment and the read of its footer.
+// GetChanges must then fall back to the full read and return the ops that are still in the WAL.
+TEST_F(CDCSDKYsqlTest, TestGetChangesWhenSegmentGCedBeforeFooterRead) {
+  ASSERT_OK(SetUpWithParams(1 /* rf */, 1 /* num_masters */, false /* colocated */));
+  auto table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName));
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
+  ASSERT_OK(test_client()->GetTablets(table, 0, &tablets, nullptr));
+  ASSERT_EQ(tablets.size(), 1);
+  auto stream_id = ASSERT_RESULT(CreateDBStream(CDCCheckpointType::IMPLICIT));
+  auto set_resp = ASSERT_RESULT(SetCDCCheckpoint(stream_id, tablets));
+  ASSERT_FALSE(set_resp.has_error());
+
+  auto tablet_peer = ASSERT_RESULT(
+      test_cluster()->GetTabletManager(0)->GetServingTablet(tablets[0].tablet_id()));
+  auto* log = tablet_peer->log();
+
+  // Rows 0-9 and 10-19 go to two closed segments, followed by an empty active segment, so GC with
+  // the default log_min_segments_to_retain=2 deletes only the first one.
+  ASSERT_OK(WriteRows(0 /* start */, 10 /* end */, &test_cluster_));
+  const auto checkpoint_op_id = ASSERT_RESULT(RollOverAndGetLastClosedOpId(log));
+  ASSERT_OK(WriteRows(10 /* start */, 20 /* end */, &test_cluster_));
+  ASSERT_OK(log->AllocateSegmentAndRollOver());
+
+  // Park GetChanges after it has found the checkpoint's segment, delete that segment, then let
+  // GetChanges read its footer.
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"LogCache::GetMaxReplicateIndexFromSegmentFooter::Entered",
+        "TestGetChangesWhenSegmentGCedBeforeFooterRead::GC"},
+       {"TestGetChangesWhenSegmentGCedBeforeFooterRead::GCDone",
+        "LogCache::GetMaxReplicateIndexFromSegmentFooter::BeforeRead"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  GetChangesResponsePB change_resp;
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([&] {
+    auto checkpoint = MakeCheckpoint(checkpoint_op_id);
+    change_resp = ASSERT_RESULT(GetChangesFromCDCWithoutRetry(stream_id, tablets, &checkpoint));
+  });
+
+  TEST_SYNC_POINT("TestGetChangesWhenSegmentGCedBeforeFooterRead::GC");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_log_retention_by_op_idx) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_wal_retention_time) = true;
+  int num_gced = 0;
+  // Check the GC result only after GCDone, or a failed check would leave GetChanges parked.
+  const auto gc_status = log->TEST_GC(std::numeric_limits<int64_t>::max(), &num_gced);
+  TEST_SYNC_POINT("TestGetChangesWhenSegmentGCedBeforeFooterRead::GCDone");
+
+  thread_holder.JoinAll();
+  SyncPoint::GetInstance()->DisableProcessing();
+
+  ASSERT_OK(gc_status);
+  ASSERT_EQ(num_gced, 1);
+  ASSERT_EQ(CountInserts(change_resp), 10) << change_resp.ShortDebugString();
 }
 
 TEST_F(CDCSDKYsqlTest, TestPopulationOfDroppedTableListInStreamMetadata) {
