@@ -172,6 +172,19 @@ func errorDetail(r tokenResponse) string {
 	return ": " + detail
 }
 
+// ExpiresAt returns the expiry in the token's exp claim. The signature is not verified.
+func ExpiresAt(token string) (time.Time, error) {
+	claims, err := util.ExtractClaims(context.Background(), nil, token)
+	if err != nil {
+		return time.Time{}, errors.New("not a JWT")
+	}
+	exp, err := claims.GetExpirationTime()
+	if err != nil || exp == nil {
+		return time.Time{}, errors.New("the token has no exp claim")
+	}
+	return exp.Time, nil
+}
+
 // RequireLifetime returns an error when token expires within min of now. The signature is not
 // verified: the value only decides whether to proceed.
 func RequireLifetime(token string, min time.Duration, now time.Time) error {

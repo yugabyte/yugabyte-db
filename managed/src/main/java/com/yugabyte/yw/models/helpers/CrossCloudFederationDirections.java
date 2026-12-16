@@ -46,6 +46,15 @@ public final class CrossCloudFederationDirections {
     return supportedTargets(source).contains(target);
   }
 
+  /**
+   * Whether a node on {@code source} keeps its identity token in a file a refresher rewrites, so
+   * that the token can go stale. Add a source here when its refresher lands; YBA then checks the
+   * file before a backup.
+   */
+  public static boolean writesTokenFile(CloudType source) {
+    return source == CloudType.oci;
+  }
+
   /** Whether {@code cloud} can be the source of any federation direction. */
   public static boolean isSource(CloudType cloud) {
     return DIRECTIONS.containsKey(cloud);
