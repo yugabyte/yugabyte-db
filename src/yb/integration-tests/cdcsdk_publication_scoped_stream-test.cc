@@ -37,6 +37,7 @@
 DECLARE_bool(TEST_cdcsdk_enable_publication_scoped_replication_slots);
 DECLARE_bool(TEST_cdcsdk_fail_publication_ddl_catalog_check);
 DECLARE_int32(TEST_cdcsdk_publication_ddl_delay_before_awaiting_commit_ms);
+DECLARE_bool(TEST_hang_on_namespace_transition);
 DECLARE_uint32(cdcsdk_publication_dropped_tables_cleanup_interval_secs);
 DECLARE_uint32(cdcsdk_slot_active_time_update_interval_secs);
 DECLARE_bool(report_ysql_ddl_txn_status_to_master);
@@ -1518,6 +1519,141 @@ TEST_F(CDCSDKYsqlTest, TestAlterPublicationAddColocatedTableOnTabletInStream) {
       MonoDelta::FromSeconds(60 * kTimeMultiplier), "Waiting for t2's row"));
   ASSERT_EQ(inserts_per_table["t1"], kNumT1Rows);
   ASSERT_EQ(inserts_per_table["t2"], 1);
+}
+
+// DROP DATABASE deletes the database's publication DDL records. Without the stream drop, as on a
+// version that didn't drop streams, the drop leaves the record to its poller, which deletes it once
+// the DDL's transaction ends and the poller finds the database dropped.
+TEST_F(CDCSDKYsqlTest, TestDropDatabaseDeletesPublicationDdlRecords) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = 100;
+  // So that a DDL in a transaction block keeps its record until the block ends.
+  ToggleDDLMode(/* use_legacy = */ false);
+  ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */, false));
+
+  // In each database, keep the record of pub_<db> with a transaction that stays open.
+  std::vector<pgwrapper::PGConn> conns;
+  for (const auto* db : {"db1", "db2"}) {
+    ASSERT_OK(CreateDatabase(&test_cluster_, db));
+    ASSERT_RESULT(CreateTable(&test_cluster_, db, "test1"));
+    ASSERT_RESULT(CreateTable(&test_cluster_, db, "test2"));
+    auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(db));
+    ASSERT_OK(conn.ExecuteFormat("CREATE PUBLICATION pub_$0 FOR TABLE test1", db));
+    ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
+        Format("rs_$0", db), CDCSDKSnapshotOption::EXPORT_SNAPSHOT,
+        false /* verify_snapshot_name */, db, "pgoutput", Format("pub_$0", db)));
+    ASSERT_OK(conn.Execute("BEGIN"));
+    ASSERT_OK(conn.ExecuteFormat("ALTER PUBLICATION pub_$0 ADD TABLE test2", db));
+    conns.push_back(std::move(conn));
+  }
+  // PG refuses DROP DATABASE while these sessions use the databases, so call the master directly.
+
+  // The drop deletes db1's record after it drops db1's streams.
+  StringWaiterLogSink db1_record_deleted("pub_db1 of the dropped database");
+  ASSERT_OK(test_client()->DeleteNamespace("db1", YQL_DATABASE_PGSQL));
+  ASSERT_TRUE(db1_record_deleted.IsEventOccurred());
+
+  // Without the stream drop, the drop skips db2's record. With the commit report off and the
+  // catalog check failing, only the poller's check of the database can delete it.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_disable_stream_drop_during_db_drop) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_report_ysql_ddl_txn_status_to_master) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_fail_publication_ddl_catalog_check) = true;
+  StringWaiterLogSink db2_record_deleted_by_drop("pub_db2 of the dropped database");
+  StringWaiterLogSink db2_found_dropped_by_poller("pub_db2 is dropped");
+  ASSERT_OK(test_client()->DeleteNamespace("db2", YQL_DATABASE_PGSQL));
+  ASSERT_FALSE(db2_record_deleted_by_drop.IsEventOccurred());
+  // Closing the sessions aborts the DDLs' transactions, which lets the poller check the catalog.
+  conns.clear();
+  ASSERT_OK(db2_found_dropped_by_poller.WaitFor(MonoDelta::FromSeconds(30 * kTimeMultiplier)));
+  // The poller logs before its callback deletes the record.
+  SleepFor(MonoDelta::FromSeconds(1 * kTimeMultiplier));
+
+  StringWaiterLogSink record_loaded("Loaded publication DDL record");
+  ASSERT_OK(test_cluster()->mini_master()->Restart());
+  ASSERT_OK(
+      test_cluster()->mini_master()->master()->WaitUntilCatalogManagerIsLeaderAndReadyForTests());
+  ASSERT_FALSE(record_loaded.IsEventOccurred());
+}
+
+// A publication DDL that runs while its database is dropped. One that reaches the master after the
+// database is marked DELETING is refused. One whose RPC added its record before that fails once the
+// drop has deleted the record, and doesn't save the record again.
+TEST_F(CDCSDKYsqlTest, TestPublicationDdlDuringDropDatabase) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = 100;
+  ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */, false));
+
+  const std::string db = "db1";
+  ASSERT_OK(CreateDatabase(&test_cluster_, db));
+  for (const auto* table : {"test1", "test2", "test3"}) {
+    ASSERT_RESULT(CreateTable(&test_cluster_, db, table));
+  }
+  auto conn1 = ASSERT_RESULT(test_cluster_.ConnectToDB(db));
+  auto conn2 = ASSERT_RESULT(test_cluster_.ConnectToDB(db));
+  ASSERT_OK(conn1.Execute("CREATE PUBLICATION pub1 FOR TABLE test1"));
+  ASSERT_OK(conn1.Execute("CREATE PUBLICATION pub2 FOR TABLE test1"));
+  ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
+      "rs1", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */, db,
+      "pgoutput", "pub1"));
+
+  // Hold pub1's ALTER in its master RPC, after the RPC saved its record, until db1 is dropped.
+  CountDownLatch rpc_paused(1);
+  CountDownLatch db_dropped(1);
+  SyncPoint::GetInstance()->SetCallBack(
+      "AlterPublicationModifyTables::BeforeAwaitingCommit", [&rpc_paused, &db_dropped](void*) {
+        rpc_paused.CountDown();
+        db_dropped.Wait();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  TestThreadHolder thread_holder;
+  // Declared after thread_holder, so that on an early return it releases the threads before they
+  // are joined.
+  auto release = ScopeExit([&db_dropped] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_hang_on_namespace_transition) = false;
+    db_dropped.CountDown();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  Status alter_status;
+  thread_holder.AddThreadFunctor([&conn1, &alter_status] {
+    alter_status = conn1.Execute("ALTER PUBLICATION pub1 ADD TABLE test2");
+  });
+  ASSERT_TRUE(rpc_paused.WaitFor(MonoDelta::FromSeconds(60 * kTimeMultiplier)));
+
+  // Mark db1 DELETING and hold the drop before it deletes anything. PG refuses DROP DATABASE while
+  // other sessions use the database, so call the master directly.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_hang_on_namespace_transition) = true;
+  StringWaiterLogSink drop_paused("Pausing due to flag TEST_hang_on_namespace_transition");
+  Status drop_status;
+  CountDownLatch drop_done(1);
+  thread_holder.AddThreadFunctor([this, &db, &drop_status, &drop_done] {
+    drop_status = test_client()->DeleteNamespace(db, YQL_DATABASE_PGSQL);
+    drop_done.CountDown();
+  });
+  ASSERT_OK(drop_paused.WaitFor(MonoDelta::FromSeconds(30 * kTimeMultiplier)));
+
+  const auto refused = conn2.Execute("ALTER PUBLICATION pub2 ADD TABLE test3");
+  ASSERT_NOK(refused);
+  ASSERT_STR_CONTAINS(refused.ToString(), "is not running (state: DELETING)");
+
+  // The drop deletes pub1's record, which the held RPC added before db1 was marked DELETING.
+  StringWaiterLogSink record_deleted("pub1 of the dropped database");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_hang_on_namespace_transition) = false;
+  ASSERT_TRUE(drop_done.WaitFor(MonoDelta::FromSeconds(60 * kTimeMultiplier)));
+  ASSERT_OK(drop_status);
+  ASSERT_TRUE(record_deleted.IsEventOccurred());
+
+  // The held RPC fails at its next save instead of saving the record again.
+  db_dropped.CountDown();
+  thread_holder.JoinAll();
+  ASSERT_NOK(alter_status);
+  ASSERT_STR_CONTAINS(alter_status.ToString(), "probably because its database is being dropped");
+
+  StringWaiterLogSink record_loaded("Loaded publication DDL record");
+  ASSERT_OK(test_cluster()->mini_master()->Restart());
+  ASSERT_OK(
+      test_cluster()->mini_master()->master()->WaitUntilCatalogManagerIsLeaderAndReadyForTests());
+  ASSERT_FALSE(record_loaded.IsEventOccurred());
 }
 
 }  // namespace cdc

@@ -1699,14 +1699,25 @@ void CatalogManager::ScheduleVerifyPublicationDdl(
                           << " has no usable transaction: " << transaction.status();
     return;
   }
-  auto when_done = [this, state, epoch](Result<bool> committed) {
-    if (!committed.ok()) {
+  auto when_done = [this, state, epoch](Result<PublicationDdlOutcome> outcome) {
+    if (!outcome.ok()) {
       // Usually the commit/abort report resolved the record first and the task stopped.
       VLOG(1) << "Verification of publication DDL " << state->id()
-              << " ended without an outcome: " << committed.status();
+              << " ended without an outcome: " << outcome.status();
       return;
     }
-    const auto s = ResolvePublicationDdlState(state, *committed, epoch);
+    const auto s = [&]() -> Status {
+      switch (*outcome) {
+        case PublicationDdlOutcome::kCommitted:
+          return ResolvePublicationDdlState(state, /* committed= */ true, epoch);
+        case PublicationDdlOutcome::kAborted:
+          return ResolvePublicationDdlState(state, /* committed= */ false, epoch);
+        case PublicationDdlOutcome::kDatabaseDropped:
+          // The database's streams are dropped too, so there is nothing to apply or undo.
+          return DeletePublicationDdlState(state, epoch);
+      }
+      FATAL_INVALID_ENUM_VALUE(PublicationDdlOutcome, *outcome);
+    }();
     if (!s.ok()) {
       LOG(WARNING) << "Failed to resolve publication DDL " << state->id() << ", retrying: " << s;
       ScheduleVerifyPublicationDdl(state, epoch);

@@ -2312,6 +2312,13 @@ Status CatalogManager::AlterPublicationModifyTables(
   {
     LockGuard lock(mutex_);
 
+    const auto ns = VERIFY_RESULT(FindNamespaceByIdUnlocked(namespace_id));
+    const auto ns_state = ns->state();
+    SCHECK_FORMAT(
+        ns_state == SysNamespaceEntryPB::RUNNING, IllegalState,
+        "Database $0 of publication $1 is not running (state: $2)", ns->name(), publication_name,
+        SysNamespaceEntryPB::State_Name(ns_state));
+
     SCHECK_FORMAT(
         !cdcsdk_publications_with_slot_creation_.contains(publication_id), TryAgain,
         "A replication slot bound to publication $0 is being created", publication_name);
@@ -2417,6 +2424,13 @@ Status CatalogManager::AlterPublicationModifyTables(
 
   {
     auto l = ddl_state->LockForWrite();
+    // If the record was deleted since it was put in the map, most likely by DROP DATABASE, then
+    // don't write it back.
+    SCHECK_FORMAT(
+        !ddl_state->deleted(), IllegalState,
+        "The DDL record of publication $0 was deleted, probably because its database is being "
+        "dropped",
+        publication_name);
     l.mutable_data()->pb = std::move(ddl_state_pb);
     RETURN_NOT_OK(sys_catalog_->Upsert(epoch, ddl_state));
     l.Commit();
@@ -3987,13 +4001,58 @@ Status CatalogManager::DeletePublicationDdlState(
   {
     auto l = state->LockForWrite();
     RETURN_NOT_OK(sys_catalog_->Delete(epoch, state));
+    state->SetDeleted();
     l.Commit();
   }
-  state->SetDeleted();
   LockGuard lock(ddl_txn_verifier_mutex_);
   if (const auto it = cdcsdk_publication_ddl_state_map_.find(state->publication_id());
       it != cdcsdk_publication_ddl_state_map_.end() && it->second == state) {
     cdcsdk_publication_ddl_state_map_.erase(it);
+  }
+  return Status::OK();
+}
+
+Status CatalogManager::DeleteAllPublicationDdlStatesOfNamespace(
+    const NamespaceId& namespace_id, const LeaderEpoch& epoch) {
+  std::vector<std::shared_ptr<CdcsdkPublicationDdlStateInfo>> states;
+  {
+    // Waits for a publication DDL RPC that saw the namespace RUNNING to put its record in the map.
+    SharedLock lock(mutex_);
+    states = GetAllPublicationDdlStates();
+  }
+  // A cleanup record is never saved, and the cleanup that added it removes it.
+  std::erase_if(states, [&namespace_id](const auto& state) {
+    return state->is_publication_table_cleanup_record() || !state->IsOfNamespace(namespace_id);
+  });
+  if (states.empty()) {
+    return Status::OK();
+  }
+
+  // Several records are locked at once, so lock them in id order.
+  std::sort(states.begin(), states.end(), [](const auto& lhs, const auto& rhs) {
+    return lhs->id() < rhs->id();
+  });
+  std::vector<CdcsdkPublicationDdlStateInfo::WriteLock> locks;
+  locks.reserve(states.size());
+  for (const auto& state : states) {
+    LOG_WITH_FUNC(INFO) << "Deleting publication DDL record " << state->id()
+                        << " of the dropped database";
+    locks.push_back(state->LockForWrite());
+  }
+  // One write for all the records, so either all of them are deleted or none is.
+  RETURN_NOT_OK(sys_catalog_->Delete(epoch, states));
+  // Commit in the reverse order of locking.
+  for (size_t i = states.size(); i > 0; --i) {
+    states[i - 1]->SetDeleted();
+    locks[i - 1].Commit();
+  }
+
+  LockGuard lock(ddl_txn_verifier_mutex_);
+  for (const auto& state : states) {
+    if (const auto it = cdcsdk_publication_ddl_state_map_.find(state->publication_id());
+        it != cdcsdk_publication_ddl_state_map_.end() && it->second == state) {
+      cdcsdk_publication_ddl_state_map_.erase(it);
+    }
   }
   return Status::OK();
 }
@@ -4466,7 +4525,8 @@ Status CatalogManager::DeletePendingCleanupOfPublicationDroppedTables(
 Status CatalogManager::MarkPublicationDdlStateAborted(
     const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, const LeaderEpoch& epoch) {
   auto l = state->LockForWrite();
-  if (l->pb.state() == SysCdcsdkPublicationDdlStateEntryPB::ABORTED) {
+  // A deleted record, e.g. one deleted by DROP DATABASE, has nothing left to abort.
+  if (state->deleted() || l->pb.state() == SysCdcsdkPublicationDdlStateEntryPB::ABORTED) {
     return Status::OK();
   }
   l.mutable_data()->pb.set_state(SysCdcsdkPublicationDdlStateEntryPB::ABORTED);
@@ -4493,6 +4553,11 @@ Status CatalogManager::MarkPublicationDdlStateAwaitingCommit(
       !state->txn_aborted_while_in_progress(), Aborted,
       "The transaction of publication DDL $0 was aborted while the DDL was being applied",
       state->id());
+  SCHECK_FORMAT(
+      !state->deleted(), IllegalState,
+      "The DDL record of publication $0 was deleted, probably because its database is being "
+      "dropped",
+      l->pb.publication_name());
   l.mutable_data()->pb.set_state(SysCdcsdkPublicationDdlStateEntryPB::AWAITING_COMMIT);
   RETURN_NOT_OK(sys_catalog_->Upsert(epoch, state));
   l.Commit();

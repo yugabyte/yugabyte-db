@@ -943,7 +943,8 @@ void TableSchemaVerificationTask::PerformAbort() {
 
 PublicationVerificationTask::PublicationVerificationTask(
     CatalogManager& catalog_manager, std::shared_ptr<CdcsdkPublicationDdlStateInfo> ddl_state,
-    const TransactionMetadata& transaction, std::function<void(Result<bool>)> complete_callback,
+    const TransactionMetadata& transaction,
+    std::function<void(Result<PublicationDdlOutcome>)> complete_callback,
     SysCatalogTable* sys_catalog, std::shared_future<client::YBClient*> client_future,
     rpc::Messenger& messenger, const LeaderEpoch& epoch)
     : MultiStepCatalogEntityTask(
@@ -960,15 +961,24 @@ PublicationVerificationTask::PublicationVerificationTask(
                           complete_callback = std::move(complete_callback)](const Status& status) {
     if (!status.ok()) {
       complete_callback(status);
-    } else {
-      complete_callback(committed_);
+      return;
     }
+    if (!outcome_) {
+      const auto s = STATUS_FORMAT(
+          IllegalState, "Verification of publication DDL $0 completed without an outcome",
+          ddl_state_->id());
+      LOG(DFATAL) << s;
+      complete_callback(s);
+      return;
+    }
+    complete_callback(*outcome_);
   };
 }
 
 void PublicationVerificationTask::CreateAndStartTask(
     CatalogManager& catalog_manager, std::shared_ptr<CdcsdkPublicationDdlStateInfo> ddl_state,
-    const TransactionMetadata& transaction, std::function<void(Result<bool>)> complete_callback,
+    const TransactionMetadata& transaction,
+    std::function<void(Result<PublicationDdlOutcome>)> complete_callback,
     SysCatalogTable* sys_catalog, std::shared_future<client::YBClient*> client_future,
     rpc::Messenger& messenger, const LeaderEpoch& epoch) {
   auto task = std::make_shared<PublicationVerificationTask>(
@@ -1005,27 +1015,49 @@ void PublicationVerificationTask::FinishPollTransaction(bool /*aborted*/) {
 }
 
 Status PublicationVerificationTask::CheckPublication() {
-  const auto committed = ReadOutcomeFromCatalog();
-  if (!committed.ok()) {
+  const auto outcome = ReadOutcomeFromCatalog();
+  if (!outcome.ok()) {
+    // The read fails for good once DROP DATABASE has deleted the catalog tables.
+    if (IsDatabaseDropped()) {
+      LOG(INFO) << "The database of publication DDL " << ddl_state_->id() << " is dropped";
+      outcome_ = PublicationDdlOutcome::kDatabaseDropped;
+      Complete();
+      return Status::OK();
+    }
     // Ending the task would leave the record unresolved until the next leader change, since
     // nothing else starts a poller. ValidateRunnable stops the retries once the record is resolved
     // or the leader changes.
     YB_LOG_EVERY_N_SECS(WARNING, 10) << "Catalog check of publication DDL " << ddl_state_->id()
-                                     << " failed, retrying: " << committed.status();
+                                     << " failed, retrying: " << outcome.status();
     ScheduleNextStepWithDelay(
         std::bind(&PublicationVerificationTask::CheckPublication, this), "CheckPublication",
         MonoDelta::FromSeconds(1));
     return Status::OK();
   }
 
-  committed_ = *committed;
+  outcome_ = *outcome;
   LOG(INFO) << "The transaction of publication DDL " << ddl_state_->id() << " has finished, "
-            << (committed_ ? "committed" : "aborted") << " according to the catalog";
+            << (*outcome == PublicationDdlOutcome::kCommitted ? "committed" : "aborted")
+            << " according to the catalog";
   Complete();
   return Status::OK();
 }
 
-Result<bool> PublicationVerificationTask::ReadOutcomeFromCatalog() {
+bool PublicationVerificationTask::IsDatabaseDropped() const {
+  // Copied first: the record's lock must not be held while FindNamespaceById takes mutex_.
+  const auto namespace_id = ddl_state_->LockForRead()->pb.namespace_id();
+  const auto ns = catalog_manager_.FindNamespaceById(namespace_id);
+  // A new leader doesn't load a dropped database.
+  if (!ns.ok()) {
+    return ns.status().IsNotFound();
+  }
+  // DELETING is enough, since the drop always finishes once DELETING is saved. FAILED is not: the
+  // drop runs again, and that run deletes the record.
+  const auto state = (*ns)->state();
+  return state == SysNamespaceEntryPB::DELETING || state == SysNamespaceEntryPB::DELETED;
+}
+
+Result<PublicationDdlOutcome> PublicationVerificationTask::ReadOutcomeFromCatalog() {
   SCHECK(
       !FLAGS_TEST_cdcsdk_fail_publication_ddl_catalog_check, IllegalState,
       "Injected failure of the publication DDL catalog check");
@@ -1045,7 +1077,7 @@ Result<bool> PublicationVerificationTask::ReadOutcomeFromCatalog() {
         return oid_and_info.second.pub_name == pb.publication_name();
       });
   if (publication == publications.end()) {
-    return false;
+    return PublicationDdlOutcome::kAborted;
   }
   const PgOid publication_oid = publication->first;
   // The RPC refuses a DDL with no tables to add or drop.
@@ -1076,9 +1108,12 @@ Result<bool> PublicationVerificationTask::ReadOutcomeFromCatalog() {
   };
   // A committed DDL left its added tables in the publication and its dropped tables out of it.
   if (VERIFY_RESULT(any_table(pb.table_id_to_add(), /* should_be_member= */ true))) {
-    return true;
+    return PublicationDdlOutcome::kCommitted;
   }
-  return any_table(pb.table_id_to_drop(), /* should_be_member= */ false);
+  if (VERIFY_RESULT(any_table(pb.table_id_to_drop(), /* should_be_member= */ false))) {
+    return PublicationDdlOutcome::kCommitted;
+  }
+  return PublicationDdlOutcome::kAborted;
 }
 
 void PublicationVerificationTask::TaskCompleted(const Status& status) {

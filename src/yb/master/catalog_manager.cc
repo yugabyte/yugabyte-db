@@ -11060,6 +11060,11 @@ void CatalogManager::DeleteYsqlDatabaseAsync(
     TRACE("Dropping all CDCSDK streams for the YSQL database");
     auto s = DropAllCDCSDKStreams(database->id());
     WARN_NOT_OK(s, "DropAllCDCSDKStreams failed");
+    if (s.ok()) {
+      TRACE("Deleting all publication DDL records of the YSQL database");
+      s = DeleteAllPublicationDdlStatesOfNamespace(database->id(), epoch);
+      WARN_NOT_OK(s, "Failed to delete the publication DDL records of the database");
+    }
 
     if (!s.ok()) {
       if (s.IsIllegalState() && s.message().ToBuffer() == "Failing for TESTING") {

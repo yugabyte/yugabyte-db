@@ -3517,6 +3517,12 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, const LeaderEpoch& epoch)
       EXCLUDES(ddl_txn_verifier_mutex_);
 
+  // Called by DROP DATABASE after it drops the database's streams. A record is used to apply or
+  // undo its DDL's changes to those streams, so once they are dropped, it is no longer needed.
+  Status DeleteAllPublicationDdlStatesOfNamespace(
+      const NamespaceId& namespace_id, const LeaderEpoch& epoch)
+      EXCLUDES(mutex_, ddl_txn_verifier_mutex_);
+
   // Called when a publication DDL that added tables commits. Saves the time on each table when it
   // was added to the publication, skipping tables dropped since. Does nothing when no replication
   // slot is bound to the publication. Safe to call again for the same DDL.

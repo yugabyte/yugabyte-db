@@ -1260,6 +1260,13 @@ class CdcsdkPublicationDdlStateInfo
 
   const TransactionId& transaction_id() const { return transaction_id_; }
 
+  // Whether the record is for a publication of 'namespace_id'. Read from the id, since the
+  // metadata of a record that its RPC hasn't saved yet is empty. The prefix is exact: YSQL
+  // namespace ids all have the same length.
+  bool IsOfNamespace(const NamespaceId& namespace_id) const {
+    return publication_id_.ToString().starts_with(namespace_id);
+  }
+
   // Checks if this is an in-memory record that locks the publication while tables are removed from
   // its slots. Two places add one:
   // - the cleanup of tables dropped from the publication (see
