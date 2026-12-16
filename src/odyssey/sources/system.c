@@ -763,48 +763,39 @@ void od_system_config_reload(od_system_t *system)
 				       "(NULL)" :
 				       server->config->host,
 			       server->config->port);
-		} else if (od_tls_opts_copy(server->config->tls_opts,
-					    listen_config->tls_opts) !=
-			   OK_RESPONSE) {
-			od_error(&instance->logger, "reload-config", NULL, NULL,
-				 "failed to reload tls options for %s:%d",
-				 server->config->host == NULL ?
-					 "(NULL)" :
-					 server->config->host,
-				 server->config->port);
-		} else {
-			od_log(&instance->logger, "reload-config", NULL, NULL,
-			       "reloaded tls options for %s:%d",
-			       server->config->host == NULL ?
-				       "(NULL)" :
-				       server->config->host,
-			       server->config->port);
+			continue;
 		}
 
-		if (server->config->tls_opts->tls_mode !=
-		    OD_CONFIG_TLS_DISABLE) {
-			machine_tls_t *tls = od_tls_frontend(server->config);
-
-			/*
-			 * YB: like the postmaster on SIGHUP, keep the previous
-			 * context if be_tls_init() rejects the new settings. A
-			 * rejected context is not cached, so freeing tls is safe.
-			 */
+		/*
+		 * YB: build the new context from the options just read, like the
+		 * postmaster on SIGHUP, and keep the previous one if be_tls_init()
+		 * rejects them (a rejected context is not cached, so freeing tls is
+		 * safe). The live listener config is not rewritten except for
+		 * tls_mode, as before: workers read it without synchronization.
+		 */
+		od_config_tls_t new_mode = listen_config->tls_opts->tls_mode;
+		if (new_mode != OD_CONFIG_TLS_DISABLE) {
 			char yb_err[512];
+			machine_tls_t *tls = od_tls_frontend(listen_config);
 			if (tls != NULL &&
 			    yb_machine_tls_validate_server_context(
 				    tls, yb_err, sizeof(yb_err)) == -1) {
-				od_error(&instance->logger, "reload-config",
-					 NULL, NULL,
+				od_error(&instance->logger, "reload-config", NULL, NULL,
 					 "could not create SSL context: %s, keeping previous tls settings",
 					 yb_err);
 				machine_tls_free(tls);
 				tls = NULL;
 			}
-			if (tls != NULL) {
-				server->tls = tls;
-			}
+			if (tls == NULL)
+				continue;
+			server->tls = tls;
 		}
+		server->config->tls_opts->tls_mode = new_mode;
+		od_log(&instance->logger, "reload-config", NULL, NULL,
+		       "reloaded tls options for %s:%d",
+		       server->config->host == NULL ? "(NULL)" :
+						      server->config->host,
+		       server->config->port);
 	}
 
 	od_config_free(&config);

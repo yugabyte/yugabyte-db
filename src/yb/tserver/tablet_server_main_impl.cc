@@ -159,7 +159,8 @@ Result<std::unique_ptr<ysql_conn_mgr_wrapper::YsqlConnMgrSupervisor>> CreateYsql
   auto ysql_conn_mgr_supervisor = std::make_unique<ysql_conn_mgr_wrapper::YsqlConnMgrSupervisor>(
       ysql_conn_mgr_conf, conn_mgr_shmem_key, [pg_supervisor = &pg_supervisor](MonoDelta timeout) {
         return pg_supervisor->WaitForProcessStartAfterLastRestart(timeout);
-      });
+      },
+      [pg_supervisor = &pg_supervisor] { return pg_supervisor->UpdateAndReloadConfig(); });
   if (start_paused) {
     RETURN_NOT_OK(ysql_conn_mgr_supervisor->InitPaused());
   } else {
