@@ -912,6 +912,14 @@ Java tests. The TAP suite itself goes in as a separate change, with a JUnit wrap
 (`TestPgSubscriptionTap`) that runs each `.pl` file as one test case, so its results reach CI as
 compatibility evidence rather than as any layer's regress tests.
 
+**Future work on the harness.**
+- `ExternalNode` hand-copies `psql`, `safe_psql`, `background_psql`, `poll_query_until` and the
+  wait helpers from `PostgreSQL::Test::Cluster`. TODO: subclass `PostgreSQL::Test::Cluster` and
+  override only the connection string, host and port, `installed_command` (`psql` → `ysqlsh`),
+  `init`, `start` and `stop` (as no-ops), `config` and `wait_for_catchup`.
+- Each test node is a database on a shared cluster, so the harness suffixes database names per node
+  and rewrites test SQL to use them. TODO: one cluster per test node, which removes both.
+
 ## Appendix: implementation plan
 
 ```mermaid
