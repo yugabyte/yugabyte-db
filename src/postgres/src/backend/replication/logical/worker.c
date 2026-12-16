@@ -6903,6 +6903,16 @@ YbReplUpdateNeedsLocalRow(LogicalRepRelMapEntry *rel, bool has_oldtup,
 	if (has_oldtup && YbReplUpdateChangesKey(rel, oldtup, newtup))
 		return true;
 
+	/*
+	 * A partition can have a primary key when its partitioned root has none.
+	 * The root's key then can't see a change of the partition's key, nor a
+	 * move to another partition.
+	 */
+	if (has_oldtup &&
+		rel->localrel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE &&
+		bms_is_empty(YBGetTablePrimaryKeyBms(rel->localrel)))
+		return true;
+
 	/* The slot carries every column, so any write of it is complete. */
 	if (!any_unsupplied)
 		return false;
@@ -6917,8 +6927,9 @@ YbReplUpdateNeedsLocalRow(LogicalRepRelMapEntry *rel, bool has_oldtup,
  * write, addressing it by the key-derived ybctid?
  *
  * Nothing may need the row's current values: no secondary indexes (old entries
- * are keyed by old values), no triggers needing the old tuple for this
- * operation, no check constraints or stored generated columns (unsent columns).
+ * are keyed by old values), no trigger that fires in an apply worker and needs
+ * the old tuple for this operation, and for an UPDATE no check constraints or
+ * stored generated columns (unsent columns); a DELETE evaluates neither.
  * Whether the change itself needs the row is YbReplUpdateNeedsLocalRow's call;
  * DELETE passes false, having no new row to write.
  *
@@ -6932,8 +6943,9 @@ YbApplyCanSkipLocalFetch(Relation localrel, bool needs_local_row,
 {
 	return !needs_local_row &&
 		!YBRelHasSecondaryIndices(localrel) &&
-		!YBRelHasOldRowTriggers(localrel, operation) &&
-		(localrel->rd_att->constr == NULL ||
+		!YbRelHasFiringOldRowTriggers(localrel, operation) &&
+		(operation != CMD_UPDATE ||
+		 localrel->rd_att->constr == NULL ||
 		 (localrel->rd_att->constr->num_check == 0 &&
 		  !localrel->rd_att->constr->has_generated_stored));
 }
