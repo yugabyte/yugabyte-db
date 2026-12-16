@@ -27,8 +27,12 @@ namespace yb::vector_index {
 // reference functions, up to rounding: squared L2, 1 - inner product, 1 - cosine similarity.
 using FloatDistanceFunction = float (*)(const void* lhs, const void* rhs, const void* dimensions);
 
-// The implementation for the best instruction set this CPU supports.
+// The implementation picked for this CPU, or the one forced by
+// vector_index_float_distance_implementation.
 FloatDistanceFunction GetFloatDistanceFunction(DistanceKind kind);
+
+// What GetFloatDistanceFunction returns when vector_index_float_distance_implementation is forced.
+FloatDistanceFunction TEST_PickFloatDistanceFunction(std::string_view forced, DistanceKind kind);
 
 // Every implementation of kind this CPU can run, named by instruction set.
 std::vector<std::pair<std::string_view, FloatDistanceFunction>> TEST_FloatDistanceImplementations(

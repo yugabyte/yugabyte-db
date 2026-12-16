@@ -13,15 +13,53 @@
 
 #include "yb/vector_index/float_distance.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 
 #if defined(__x86_64__)
 #include <immintrin.h>
 #endif
 
+#include <boost/algorithm/string/predicate.hpp>
+
 #include "yb/gutil/port.h"
 
+#include "yb/util/flag_validators.h"
+#include "yb/util/flags.h"
 #include "yb/util/logging.h"
+#include "yb/util/tostring.h"
+
+namespace yb::vector_index {
+namespace {
+
+constexpr std::string_view kBaseline = "baseline";
+constexpr std::string_view kAvx = "AVX";
+constexpr std::string_view kAvx2 = "AVX2";
+constexpr std::string_view kAvx512 = "AVX-512";
+constexpr std::string_view kAvx512IceLake = "AVX-512 Ice Lake";
+constexpr std::string_view kSve = "SVE";
+
+constexpr std::array kImplementationNames = {
+    kBaseline, kAvx, kAvx2, kAvx512, kAvx512IceLake, kSve};
+
+bool IsImplementationName(std::string_view name) {
+  return std::ranges::any_of(kImplementationNames, [name](std::string_view known) {
+    return boost::iequals(known, name);
+  });
+}
+
+} // namespace
+} // namespace yb::vector_index
+
+DEFINE_NON_RUNTIME_string(vector_index_float_distance_implementation, "",
+    "Float distance functions to use instead of the ones picked for this CPU, case-insensitive: "
+    "baseline, AVX, AVX2, AVX-512, AVX-512 Ice Lake or SVE. Empty picks them by CPU.");
+TAG_FLAG(vector_index_float_distance_implementation, advanced);
+DEFINE_validator(vector_index_float_distance_implementation,
+    FLAG_COND_VALIDATOR(
+        _value.empty() || yb::vector_index::IsImplementationName(_value),
+        "Must be empty or one of: " << yb::AsString(yb::vector_index::kImplementationNames)));
 
 // Baseline, AVX and SVE: one loop per metric, compiled for each instruction set. vectorize(enable)
 // lets clang reorder the float sums, so it splits them across several vector accumulators.
@@ -102,15 +140,6 @@ ATTRIBUTE_ALWAYS_INLINE inline float InnerProductLoop(VectorPair v) {
   return 1 - sum;
 }
 
-// Same as distance::DistanceCosine: 0 for two zero vectors, 1 for one. The norms are taken
-// separately, since a2 * b2 overflows or underflows for huge or tiny vectors.
-ATTRIBUTE_ALWAYS_INLINE inline float CosineFromSums(float ab, float a2, float b2) {
-  if (a2 == 0 || b2 == 0) {
-    return a2 == b2 ? 0 : 1;
-  }
-  return 1 - ab / (std::sqrt(a2) * std::sqrt(b2));
-}
-
 ATTRIBUTE_ALWAYS_INLINE inline float CosineLoop(VectorPair v) {
   YB_FUSE_MULTIPLY_ADD
   float ab = 0;
@@ -122,7 +151,7 @@ ATTRIBUTE_ALWAYS_INLINE inline float CosineLoop(VectorPair v) {
     a2 += v.lhs[i] * v.lhs[i];
     b2 += v.rhs[i] * v.rhs[i];
   }
-  return CosineFromSums(ab, a2, b2);
+  return distance::CosineFromSums(ab, a2, b2);
 }
 
 struct Functions {
@@ -131,8 +160,10 @@ struct Functions {
   FloatDistanceFunction cosine;
 };
 
-// Defines L2Squared, InnerProduct and Cosine from the loops above, compiled with attributes.
-#define YB_DEFINE_FLOAT_DISTANCE_LOOPS(attributes) \
+// Defines namespace name with L2Squared, InnerProduct and Cosine from the loops above, compiled
+// with attributes.
+#define YB_DEFINE_FLOAT_DISTANCE_LOOP_FUNCTIONS(name, attributes) \
+  namespace name { \
   attributes float L2Squared(const void* lhs, const void* rhs, const void* n) { \
     return L2SquaredLoop(VectorPair::FromArgs(lhs, rhs, n)); \
   } \
@@ -141,31 +172,15 @@ struct Functions {
   } \
   attributes float Cosine(const void* lhs, const void* rhs, const void* n) { \
     return CosineLoop(VectorPair::FromArgs(lhs, rhs, n)); \
-  }
-
-namespace baseline {
-
-YB_DEFINE_FLOAT_DISTANCE_LOOPS()
-
-constexpr Functions kFunctions {
-  .l2_squared = &L2Squared,
-  .inner_product = &InnerProduct,
-  .cosine = &Cosine,
-};
-
-} // namespace baseline
-
-#if YB_FLOAT_DISTANCE_X86 || YB_FLOAT_DISTANCE_SVE
-#define YB_DEFINE_FLOAT_DISTANCE_LOOP_FUNCTIONS(name, attributes) \
-  namespace name { \
-  YB_DEFINE_FLOAT_DISTANCE_LOOPS(attributes) \
+  } \
   constexpr Functions kFunctions { \
     .l2_squared = &L2Squared, \
     .inner_product = &InnerProduct, \
     .cosine = &Cosine, \
   }; \
-  }
-#endif
+  } // namespace name
+
+YB_DEFINE_FLOAT_DISTANCE_LOOP_FUNCTIONS(baseline, )
 
 #if YB_FLOAT_DISTANCE_SVE
 YB_DEFINE_FLOAT_DISTANCE_LOOP_FUNCTIONS(sve, __attribute__((target("sve"))))
@@ -264,7 +279,7 @@ struct LoopShape {
   constexpr Functions kFunctions { \
     .l2_squared = &L2Squared, \
     .inner_product = &InnerProduct, \
-    .cosine = &CosineWithShape<Ops::kCosine, &CosineFromSums>, \
+    .cosine = &CosineWithShape<Ops::kCosine, &distance::CosineFromSums<float>>, \
   };
 
 namespace avx2 {
@@ -368,8 +383,9 @@ YB_AVX512_TARGET ATTRIBUTE_ALWAYS_INLINE inline double Rsqrt(double x) {
 }
 
 YB_AVX512_TARGET inline float CosineFromSumsRsqrt(float ab, float a2, float b2) {
-  if (a2 == 0 || b2 == 0) {
-    return a2 == b2 ? 0 : 1;
+  // Rsqrt(inf) is NaN: rsqrt14 of inf is 0, and the Newton step multiplies that 0 by inf.
+  if (a2 == 0 || b2 == 0 || std::isinf(a2) || std::isinf(b2)) {
+    return distance::CosineFromSums(ab, a2, b2);
   }
   return static_cast<float>(1 - ab * Rsqrt(a2) * Rsqrt(b2));
 }
@@ -390,7 +406,6 @@ constexpr Functions kIceLakeFunctions {
 #undef YB_AVX2_TARGET
 #undef YB_DEFINE_SIMD_FLOAT_DISTANCES
 #undef YB_DEFINE_FLOAT_DISTANCE_LOOP_FUNCTIONS
-#undef YB_DEFINE_FLOAT_DISTANCE_LOOPS
 #undef YB_VECTORIZE_FLOAT_SUM
 #undef YB_FUSE_MULTIPLY_ADD
 
@@ -400,7 +415,7 @@ struct Implementation {
 };
 
 // The implementations this CPU runs, the preferred first. Baseline is the build's target: SSE4.2
-// on x86, NEON on ARM.
+// on x86 (the build passes -mno-avx after -march=ivybridge), NEON on ARM.
 std::vector<Implementation> DetectImplementations() {
   std::vector<Implementation> result;
   auto add = [&result](std::string_view name, const Functions& functions, bool runs) {
@@ -409,24 +424,24 @@ std::vector<Implementation> DetectImplementations() {
     }
   };
 #if YB_FLOAT_DISTANCE_X86
-  const bool avx512 = __builtin_cpu_supports("avx512f");
+  const bool has_avx512 = __builtin_cpu_supports("avx512f");
   const bool ice_lake =
       __builtin_cpu_is("icelake-server") || __builtin_cpu_is("icelake-client");
-  add("AVX-512 Ice Lake", avx512::kIceLakeFunctions, avx512 && ice_lake);
-  add("AVX-512", avx512::kFunctions, avx512);
-  add("AVX-512 Ice Lake", avx512::kIceLakeFunctions, avx512 && !ice_lake);
-  add("AVX2", avx2::kFunctions, __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"));
-  add("AVX", avx::kFunctions, __builtin_cpu_supports("avx"));
-  add("baseline", baseline::kFunctions, true);
+  add(kAvx512IceLake, avx512::kIceLakeFunctions, has_avx512 && ice_lake);
+  add(kAvx512, avx512::kFunctions, has_avx512);
+  add(kAvx512IceLake, avx512::kIceLakeFunctions, has_avx512 && !ice_lake);
+  add(kAvx2, avx2::kFunctions, __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"));
+  add(kAvx, avx::kFunctions, __builtin_cpu_supports("avx"));
+  add(kBaseline, baseline::kFunctions, true);
 #elif YB_FLOAT_DISTANCE_SVE
   // With 128-bit vectors (Graviton4) SVE gains nothing over NEON and was 1% slower.
-  const bool sve = getauxval(AT_HWCAP) & HWCAP_SVE;
-  const bool wide_sve = sve && (prctl(PR_SVE_GET_VL) & PR_SVE_VL_LEN_MASK) > 16;
-  add("SVE", sve::kFunctions, wide_sve);
-  add("baseline", baseline::kFunctions, true);
-  add("SVE", sve::kFunctions, sve && !wide_sve);
+  const bool has_sve = getauxval(AT_HWCAP) & HWCAP_SVE;
+  const bool wide_sve = has_sve && (prctl(PR_SVE_GET_VL) & PR_SVE_VL_LEN_MASK) > 16;
+  add(kSve, sve::kFunctions, wide_sve);
+  add(kBaseline, baseline::kFunctions, true);
+  add(kSve, sve::kFunctions, has_sve && !wide_sve);
 #else
-  add("baseline", baseline::kFunctions, true);
+  add(kBaseline, baseline::kFunctions, true);
 #endif
   return result;
 }
@@ -436,9 +451,27 @@ const std::vector<Implementation>& Implementations() {
   return result;
 }
 
+// The implementation named forced, or the preferred one if it is empty or not for this CPU.
+const Implementation& PickImplementation(std::string_view forced) {
+  const auto& implementations = Implementations();
+  const auto& preferred = implementations.front();
+  if (forced.empty()) {
+    return preferred;
+  }
+  auto it = std::ranges::find_if(implementations, [forced](const auto& implementation) {
+    return boost::iequals(implementation.name, forced);
+  });
+  if (it != implementations.end()) {
+    return *it;
+  }
+  LOG(WARNING) << "Float distance implementation " << forced
+               << " is not supported by this CPU, using " << preferred.name;
+  return preferred;
+}
+
 const Functions& Best() {
   static const Functions& result = []() -> const Functions& {
-    const auto& best = Implementations().front();
+    const auto& best = PickImplementation(FLAGS_vector_index_float_distance_implementation);
     LOG(INFO) << "Float distance functions: " << best.name;
     return *best.functions;
   }();
@@ -461,6 +494,10 @@ FloatDistanceFunction Select(const Functions& functions, DistanceKind kind) {
 
 FloatDistanceFunction GetFloatDistanceFunction(DistanceKind kind) {
   return Select(Best(), kind);
+}
+
+FloatDistanceFunction TEST_PickFloatDistanceFunction(std::string_view forced, DistanceKind kind) {
+  return Select(*PickImplementation(forced).functions, kind);
 }
 
 std::vector<std::pair<std::string_view, FloatDistanceFunction>> TEST_FloatDistanceImplementations(

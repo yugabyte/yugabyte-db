@@ -15,11 +15,14 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "yb/vector_index/distance.h"
 #include "yb/vector_index/float_distance.h"
 
+#include "yb/util/flags.h"
 #include "yb/util/random_util.h"
 #include "yb/util/test_util.h"
 
@@ -114,8 +117,40 @@ TEST_F(DistanceTest, FloatDistanceFunctions) {
           << isa << ", " << AsString(kind);
       ASSERT_EQ(function(zero.data(), one.data(), &dimensions), reference(zero, one))
           << isa << ", " << AsString(kind);
+      // Its squared norm overflows float.
+      FloatVector huge(8);
+      huge[0] = 1e20;
+      ASSERT_EQ(function(huge.data(), one.data(), &dimensions), reference(huge, one))
+          << isa << ", " << AsString(kind);
     }
   }
+}
+
+TEST_F(DistanceTest, ForcedFloatDistanceImplementation) {
+  // The kind with a separate function in every implementation.
+  constexpr auto kKind = DistanceKind::kCosine;
+  const auto implementations = TEST_FloatDistanceImplementations(kKind);
+  const auto preferred = implementations.front().second;
+  auto find = [&implementations](std::string_view name) {
+    return std::ranges::find(
+        implementations, name, [](const auto& implementation) { return implementation.first; });
+  };
+  ASSERT_EQ(TEST_PickFloatDistanceFunction("", kKind), preferred);
+  ASSERT_NE(find("baseline"), implementations.end());
+  ASSERT_EQ(TEST_PickFloatDistanceFunction("BASELINE", kKind), find("baseline")->second);
+  // No CPU runs both, so at least one falls back to the preferred implementation.
+  for (const std::string name : {"AVX2", "SVE"}) {
+    auto it = find(name);
+    ASSERT_EQ(
+        TEST_PickFloatDistanceFunction(name, kKind),
+        it != implementations.end() ? it->second : preferred) << name;
+  }
+
+  const std::string kFlag = "vector_index_float_distance_implementation";
+  for (const std::string value : {"", "baseline", "avx-512 ICE lake", "sve"}) {
+    ASSERT_OK(flags_internal::ValidateFlagValue(kFlag, value));
+  }
+  ASSERT_NOK(flags_internal::ValidateFlagValue(kFlag, "AVX512"));
 }
 
 }  // namespace yb::vector_index

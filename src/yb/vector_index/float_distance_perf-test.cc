@@ -166,6 +166,8 @@ constexpr size_t kEf = 128;
 
 TEST(FloatDistancePerfTest, Search) {
   size_t dimensions = FLAGS_float_distance_bench_dimensions;
+  // hnswlib's SIMD16Ext functions skip the last dimensions % 16 coordinates.
+  ASSERT_EQ(dimensions % 16, 0) << "float_distance_bench_dimensions must be a multiple of 16";
   const size_t num_vectors = FLAGS_float_distance_bench_vectors;
   const size_t num_queries = FLAGS_float_distance_bench_queries;
   const size_t num_threads = FLAGS_float_distance_bench_threads;
@@ -212,8 +214,8 @@ TEST(FloatDistancePerfTest, Search) {
       index.addPoint(data.data() + v * dimensions, v);
     }
 
-    // Distance calls of all queries, counted single-threaded. Equal counts mean the searches
-    // visited the same vectors.
+    // Distance calls of all queries, counted single-threaded. Rounding differences between the
+    // functions may change the search path, and with it the count.
     std::vector<size_t> calls;
     auto* const space_param = index.dist_func_param_;
     for (const auto& candidate : candidates) {
@@ -224,6 +226,10 @@ TEST(FloatDistancePerfTest, Search) {
         index.searchKnn(query(i), kK, /* isIdAllowed= */ nullptr, kEf);
       }
       calls.push_back(param.calls);
+      LOG_IF(WARNING, param.calls != calls.front())
+          << candidate.library << " " << candidate.isa << " made " << param.calls
+          << " distance calls, " << candidates.front().library << " "
+          << candidates.front().isa << " made " << calls.front();
     }
     index.dist_func_param_ = space_param;
 
