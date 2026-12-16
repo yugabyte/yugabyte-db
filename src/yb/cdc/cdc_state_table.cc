@@ -179,6 +179,11 @@ void SerializeEntry(
           get_map_value_pb(), kCDCSDKActivePid, AsString(*entry.active_pid));
     }
 
+    if (entry.vwal_instance_id) {
+      client::AddMapEntryToColumn(
+          get_map_value_pb(), kCDCSDKVWALInstanceId, *entry.vwal_instance_id);
+    }
+
     if (entry.pub_refresh_times) {
       client::AddMapEntryToColumn(
           get_map_value_pb(), kCDCSDKPubRefreshTimes, AsString(*entry.pub_refresh_times));
@@ -249,6 +254,11 @@ void SerializeEntry(
           AsString(*entry.active_pid));
     }
 
+    if (entry.vwal_instance_id) {
+      client::UpdateMapUpsertKeyValue(
+          req, cdc_table->ColumnId(kCdcData), kCDCSDKVWALInstanceId, *entry.vwal_instance_id);
+    }
+
     if (entry.pub_refresh_times) {
       client::UpdateMapUpsertKeyValue(
           req, cdc_table->ColumnId(kCdcData), kCDCSDKPubRefreshTimes,
@@ -272,6 +282,19 @@ void SerializeEntry(
           req, cdc_table->ColumnId(kCdcData), kCDCSDKEndHashRange, AsString(*entry.end_hash_range));
     }
   }
+}
+
+// Adds data[key] = value as an operand of and_condition.
+template <class ConditionPB>
+void AddDataEntryCondition(
+    const client::TableHandle* cdc_table,
+    const CDCStateTable::DataEntryCondition& data_entry_condition, ConditionPB* and_condition) {
+  auto* condition = and_condition->add_operands()->mutable_condition();
+  condition->set_op(QL_OP_EQUAL);
+  auto* data_entry = condition->add_operands()->mutable_subscripted_col();
+  data_entry->set_column_id(cdc_table->ColumnId(kCdcData));
+  SetStringValue(*data_entry->add_subscript_args()->mutable_value(), data_entry_condition.key);
+  SetStringValue(*condition->add_operands()->mutable_value(), data_entry_condition.value);
 }
 
 Status DeserializeColumn(
@@ -335,6 +358,8 @@ Status DeserializeColumn(
     if (active_pid_result) {
       entry->active_pid = *active_pid_result;
     }
+
+    entry->vwal_instance_id = GetValueFromMap(map_value, kCDCSDKVWALInstanceId);
 
     entry->pub_refresh_times = GetValueFromMap(map_value, kCDCSDKPubRefreshTimes);
 
@@ -485,6 +510,10 @@ std::string CDCStateTableEntry::ToString() const {
     result += Format(", ActivePid: $0", *active_pid);
   }
 
+  if (vwal_instance_id) {
+    result += Format(", VWALInstanceId: $0", *vwal_instance_id);
+  }
+
   return result;
 }
 
@@ -579,7 +608,8 @@ template <class CDCEntry>
 Status CDCStateTable::WriteEntriesAsync(
     const std::vector<CDCEntry>& entries, QLWriteRequestPB::QLStmtType statement_type,
     StdStatusCallback callback, QLOperator condition_op, const bool replace_full_map,
-    const std::vector<std::string>& keys_to_delete) {
+    const std::vector<std::string>& keys_to_delete,
+    const std::vector<DataEntryCondition>& data_entry_conditions) {
   if (entries.empty()) {
     callback(Status::OK());
     return Status::OK();
@@ -596,7 +626,18 @@ Status CDCStateTable::WriteEntriesAsync(
 
     SerializeEntry(entry, cdc_table.get(), req, replace_full_map);
 
-    if (condition_op != QL_OP_NOOP) {
+    if (!data_entry_conditions.empty()) {
+      auto* condition = req->mutable_if_expr()->mutable_condition();
+      condition->set_op(QL_OP_AND);
+      if (condition_op != QL_OP_NOOP) {
+        condition->add_operands()->mutable_condition()->set_op(condition_op);
+      }
+      for (const auto& data_entry_condition : data_entry_conditions) {
+        AddDataEntryCondition(cdc_table.get(), data_entry_condition, condition);
+      }
+      // The condition is evaluated on the columns that the write reads.
+      req->mutable_column_refs()->add_ids(cdc_table->ColumnId(kCdcData));
+    } else if (condition_op != QL_OP_NOOP) {
       auto* condition = req->mutable_if_expr()->mutable_condition();
       condition->set_op(condition_op);
     }
@@ -638,12 +679,13 @@ template <class CDCEntry>
 Status CDCStateTable::WriteEntries(
     const std::vector<CDCEntry>& entries, QLWriteRequestPB::QLStmtType statement_type,
     QLOperator condition_op, const bool replace_full_map,
-    const std::vector<std::string>& keys_to_delete) {
+    const std::vector<std::string>& keys_to_delete,
+    const std::vector<DataEntryCondition>& data_entry_conditions) {
   // TODO(async_flush): https://github.com/yugabyte/yugabyte-db/issues/12173
   Synchronizer sync;
   RETURN_NOT_OK(WriteEntriesAsync<CDCEntry>(
       entries, statement_type, sync.AsStdStatusCallback(), condition_op, replace_full_map,
-      keys_to_delete));
+      keys_to_delete, data_entry_conditions));
   return sync.Wait();
 }
 
@@ -678,6 +720,16 @@ Status CDCStateTable::UpsertEntries(
   VLOG_WITH_FUNC(1) << yb::ToString(entries);
   return WriteEntries(
       entries, QLWriteRequestPB::QL_STMT_UPDATE, QL_OP_NOOP, replace_full_map, keys_to_delete);
+}
+
+Status CDCStateTable::UpdateEntriesIfDataEntriesEqual(
+    const std::vector<CDCStateTableEntry>& entries,
+    const std::vector<DataEntryCondition>& data_entry_conditions) {
+  VLOG_WITH_FUNC(1) << AsString(entries) << ", data_entry_conditions: "
+                    << AsString(data_entry_conditions);
+  return WriteEntries(
+      entries, QLWriteRequestPB::QL_STMT_UPDATE, QL_OP_EXISTS, /*replace_full_map=*/false,
+      /*keys_to_delete=*/{}, data_entry_conditions);
 }
 
 Status CDCStateTable::DeleteEntries(const std::vector<CDCStateTableKey>& entry_keys) {
