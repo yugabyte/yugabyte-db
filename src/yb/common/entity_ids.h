@@ -80,6 +80,12 @@ inline constexpr std::array<uint32_t, 5> kLogicalReplicationCatalogTableOids = {
     kPgClassTableOid, kPgEnumTableOid, kPgPublicationRelOid, kPgReplicationOriginOid,
     kPgPublicationOid};
 
+// Catalog tables, among kLogicalReplicationCatalogTableOids, that a stream gets only when it is
+// created, each gated by its own AutoFlag. Adding one to an existing stream would change the
+// records, and so the LSNs, its slot's virtual WAL holds.
+inline constexpr std::array<uint32_t, 1> kCatalogTableOidsAddedOnlyAtStreamCreation = {
+    kPgEnumTableOid};
+
 // Catalog tables that logical replication also polls when
 // ysql_yb_enable_replication_slot_transactional_ddl is on.
 inline constexpr std::array<uint32_t, 3> kTxnDdlCatalogTableOids = {

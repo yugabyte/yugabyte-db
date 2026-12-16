@@ -103,6 +103,13 @@ DEFINE_test_flag(bool, hang_wait_replication_drain, false,
 DEFINE_RUNTIME_AUTO_bool(cdc_enable_postgres_replica_identity, kLocalPersisted, false, true,
     "Enable new record types in CDC streams");
 
+// The sys catalog tablet sends a stream the rows of every table in its metadata, and a tserver on
+// an older version doesn't expect pg_enum rows. Only streams created with this flag on get pg_enum:
+// adding it to a running slot would change which records its virtual WAL holds, and so the LSNs.
+DEFINE_RUNTIME_AUTO_bool(cdcsdk_poll_pg_enum_for_logical_replication, kLocalPersisted, false, true,
+    "When set, pg_enum is added to the catalog tables of new logical replication streams, so that "
+    "they stream the enum labels changed by ALTER TYPE ... ADD VALUE / RENAME VALUE.");
+
 DEPRECATE_FLAG(bool, enable_backfilling_cdc_stream_with_replication_slot, "08_2026");
 
 DEFINE_test_flag(bool, xcluster_fail_setup_stream_update, false, "Fail UpdateCDCStream RPC call");
@@ -368,11 +375,26 @@ class CDCStreamLoader : public Visitor<PersistentCDCStreamInfo> {
           FLAGS_enable_table_rewrite_for_cdcsdk_table && metadata.has_stream_creation_time() &&
           !stream->IsDynamicTableAdditionDisabled() &&
           catalog_manager_->IsCdcLogicalReplicationStream(*stream));
+      const bool detect_publication_changes_implicitly =
+          metadata.has_detect_publication_changes_implicitly() &&
+          metadata.detect_publication_changes_implicitly();
       auto eligible_tables_info = catalog_manager_->FindAllTablesForCDCSDK(
           metadata.namespace_id(), metadata.allow_tables_without_primary_key(),
-          metadata.has_detect_publication_changes_implicitly() &&
-              metadata.detect_publication_changes_implicitly(),
-          include_hidden_tables, HybridTime::FromMicros(metadata.stream_creation_time()));
+          detect_publication_changes_implicitly, include_hidden_tables,
+          HybridTime::FromMicros(metadata.stream_creation_time()));
+      // A stream lacking one of kCatalogTableOidsAddedOnlyAtStreamCreation didn't get it at
+      // creation, and must not get it later.
+      if (detect_publication_changes_implicitly) {
+        const auto database_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(metadata.namespace_id()));
+        for (const auto table_oid : kCatalogTableOidsAddedOnlyAtStreamCreation) {
+          const auto table_id = GetPgsqlTableId(database_oid, table_oid);
+          if (std::ranges::find(metadata.table_id(), table_id) == metadata.table_id().end()) {
+            std::erase_if(eligible_tables_info, [&](const TableInfoPtr& table_info) {
+              return table_info->id() == table_id;
+            });
+          }
+        }
+      }
       // A publication bound stream's tables are the publication's members, which the master does
       // not track: the stream gets them from PG at creation. So unless its publication is FOR ALL
       // TABLES (where every eligible table is a member) the only eligible tables for it are its
@@ -721,11 +743,29 @@ const char* SkipReason(PrepareSlotForTxnDdlResult result) {
   FATAL_INVALID_ENUM_VALUE(PrepareSlotForTxnDdlResult, result);
 }
 
+// Whether a new stream gets 'table_oid', one of kCatalogTableOidsAddedOnlyAtStreamCreation.
+bool IsCatalogTableAddedToNewStreams(uint32_t table_oid) {
+  switch (table_oid) {
+    case kPgEnumTableOid:
+      return FLAGS_cdcsdk_poll_pg_enum_for_logical_replication;
+  }
+  LOG(DFATAL) << "Catalog table " << table_oid
+              << " isn't in kCatalogTableOidsAddedOnlyAtStreamCreation";
+  return false;
+}
+
+// An existing stream never gets a table of kCatalogTableOidsAddedOnlyAtStreamCreation.
 Result<std::vector<TableId>> GetCatalogTableIdsPolledByLogicalReplication(
-    const NamespaceId& namespace_id) {
-  return GetLogicalReplicationCatalogTableIds(
-      VERIFY_RESULT(GetPgsqlDatabaseOid(namespace_id)),
-      FLAGS_ysql_yb_enable_replication_slot_transactional_ddl);
+    const NamespaceId& namespace_id, bool new_stream) {
+  const auto database_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(namespace_id));
+  auto table_ids = GetLogicalReplicationCatalogTableIds(
+      database_oid, FLAGS_ysql_yb_enable_replication_slot_transactional_ddl);
+  for (const auto table_oid : kCatalogTableOidsAddedOnlyAtStreamCreation) {
+    if (!new_stream || !IsCatalogTableAddedToNewStreams(table_oid)) {
+      std::erase(table_ids, GetPgsqlTableId(database_oid, table_oid));
+    }
+  }
+  return table_ids;
 }
 
 ReplicationSlotName MakeGrpcSlotName(const xrepl::StreamId& stream_id) {
@@ -1365,15 +1405,11 @@ Status CatalogManager::CreateNewCDCStreamForNamespace(
   }
 
   if (detect_publication_changes_implicitly) {
-    auto catalog_table_ids =
-        VERIFY_RESULT(GetCatalogTableIdsPolledByLogicalReplication(namespace_id));
+    auto catalog_table_ids = VERIFY_RESULT(
+        GetCatalogTableIdsPolledByLogicalReplication(namespace_id, /* new_stream = */ true));
     table_ids.insert(table_ids.end(), catalog_table_ids.begin(), catalog_table_ids.end());
-    VLOG_WITH_FUNC(1) << "Added the catalog tables pg_class, pg_enum"
-                      << (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl
-                              ? ", pg_attribute, pg_namespace, pg_publication_rel_prpubid_index"
-                              : "")
-                      << ", pg_publication_rel, pg_replication_origin and pg_publication to the "
-                      << "stream metadata tables list.";
+    VLOG_WITH_FUNC(1) << "Added the catalog tables " << AsString(catalog_table_ids)
+                      << " to the stream metadata tables list.";
   }
 
   VLOG_WITH_FUNC(1) << Format("Creating CDCSDK stream for $0 tables", table_ids.size());
@@ -7128,8 +7164,8 @@ Result<PrepareSlotForTxnDdlResult> CatalogManager::PrepareStreamForTransactional
       return PrepareSlotForTxnDdlResult::kNotificationSlot;
     }
   }
-  const auto catalog_table_ids =
-      VERIFY_RESULT(GetCatalogTableIdsPolledByLogicalReplication(stream->namespace_id()));
+  const auto catalog_table_ids = VERIFY_RESULT(GetCatalogTableIdsPolledByLogicalReplication(
+      stream->namespace_id(), /* new_stream = */ false));
 
   const auto check_state = [](const auto& l) -> std::optional<PrepareSlotForTxnDdlResult> {
     if (l->started_deleting() || l->is_deleting_metadata()) {

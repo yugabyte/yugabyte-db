@@ -32,6 +32,7 @@
 #include "yb/util/test_thread_holder.h"
 #include "yb/yql/pgwrapper/logical_replication_test_utils.h"
 
+DECLARE_bool(cdcsdk_poll_pg_enum_for_logical_replication);
 DECLARE_bool(TEST_disable_wal_retention_time);
 DECLARE_int32(log_min_segments_to_retain);
 DECLARE_bool(ysql_yb_enable_ddl_savepoint_support);
@@ -8095,6 +8096,37 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestStreamEnumLabelAfterRenameInT
       conn_str, kSlotName, kPubName, std::to_string(kLastId),
       MonoDelta::FromSeconds(60) * kTimeMultiplier, &inserted_rows));
   ASSERT_EQ(inserted_rows, (std::vector<std::string>{"1,sad", Format("$0,blue", kLastId)}));
+}
+
+// Only a stream created with cdcsdk_poll_pg_enum_for_logical_replication on gets pg_enum. The
+// master must not add it to an older stream when it reloads the streams, as that would change the
+// records, and so the LSNs, the older slot's virtual WAL holds.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestPgEnumAddedOnlyToNewStreams) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_poll_pg_enum_for_logical_replication) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = 100;
+  ASSERT_OK(SetUpWithParams(1, 1, false /* colocated */, true));
+  const auto old_stream_id =
+      ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot("old_slot"));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_poll_pg_enum_for_logical_replication) = true;
+  ASSERT_OK(test_cluster_.mini_cluster_->mini_master()->Restart());
+  ASSERT_OK(test_cluster_.mini_cluster_->WaitForAllTabletServers());
+  const auto new_stream_id =
+      ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot("new_slot"));
+  // Give the master background task the time to add any table it found missing on reload.
+  SleepFor(MonoDelta::FromSeconds(5 * kTimeMultiplier));
+
+  auto has_pg_enum = [this](const xrepl::StreamId& stream_id) -> Result<bool> {
+    const auto resp = VERIFY_RESULT(GetDBStreamInfo(stream_id));
+    for (const auto& table_info : resp.table_info()) {
+      if (VERIFY_RESULT(GetPgsqlTableOid(table_info.table_id())) == kPgEnumTableOid) {
+        return true;
+      }
+    }
+    return false;
+  };
+  ASSERT_FALSE(ASSERT_RESULT(has_pg_enum(old_stream_id)));
+  ASSERT_TRUE(ASSERT_RESULT(has_pg_enum(new_stream_id)));
 }
 
 // Releasing a paused slot lets it stream as a pub-refresh slot again. A paused slot whose catalog
