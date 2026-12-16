@@ -2683,6 +2683,10 @@ Status DBImpl::CompactFilesImpl(
       compact_options, input_files, output_level, version->storage_info(),
       *cfd->GetLatestMutableCFOptions(), output_path_id);
   if (!c) {
+    bg_compaction_scheduled_--;
+    if (bg_compaction_scheduled_ == 0) {
+      YB_PROFILE(bg_cv_.SignalAll());
+    }
     return STATUS(Aborted, "Another Level 0 compaction is running or nothing to compact");
   }
   c->SetInputVersion(version);
@@ -2694,6 +2698,9 @@ Status DBImpl::CompactFilesImpl(
       snapshots_.GetAll(&earliest_write_conflict_snapshot);
 
   assert(is_snapshot_supported_ || snapshots_.empty());
+  // Listeners track the files of the DB from the compaction events, e.g. the tablet's SST stats, so
+  // CompactFiles reports its compaction like the background ones.
+  CompactionJobStats compaction_job_stats;
   CompactionJob compaction_job(
       job_context->job_id, c.get(), db_options_, env_options_, versions_.get(),
       &shutting_down_, log_buffer, directories_.GetDbDir(),
@@ -2701,19 +2708,7 @@ Status DBImpl::CompactFilesImpl(
       snapshot_seqs, earliest_write_conflict_snapshot, pending_outputs_.get(), table_cache_,
       &event_logger_, c->mutable_cf_options()->paranoid_file_checks,
       c->mutable_cf_options()->compaction_measure_io_stats, dbname_,
-      nullptr);  // Here we pass a nullptr for CompactionJobStats because
-                 // CompactFiles does not trigger OnCompactionCompleted(),
-                 // which is the only place where CompactionJobStats is
-                 // returned.  The idea of not triggering OnCompationCompleted()
-                 // is that CompactFiles runs in the caller thread, so the user
-                 // should always know when it completes.  As a result, it makes
-                 // less sense to notify the users something they should already
-                 // know.
-                 //
-                 // In the future, if we would like to add CompactionJobStats
-                 // support for CompactFiles, we should have CompactFiles API
-                 // pass a pointer of CompactionJobStats as the out-value
-                 // instead of using EventListener.
+      &compaction_job_stats);
 
   // Creating a compaction influences the compaction score because the score
   // takes running compactions into account (by skipping files that are already
@@ -2744,6 +2739,8 @@ Status DBImpl::CompactFilesImpl(
           c->column_family_data(), job_context, *c->mutable_cf_options(),
           FlushReason::kPostCompactFiles);
     }
+    NotifyOnCompactionCompleted(
+        c->column_family_data(), c.get(), status, compaction_job_stats, job_context->job_id);
     c->ReleaseCompactionFiles(s);
   }
 
