@@ -6,7 +6,7 @@ Status: prototype behind `raft_enable_dormant_tablets` (default off).
 
 The steady-state load of a tserver grows with the number of tablets it hosts, even when they are idle. Every tablet leader sends UpdateConsensus to each follower every `raft_heartbeat_interval_ms` (500 ms), and each follower replies. With RF3 and 1000 leaders per tserver, that is 4000 heartbeats per second sent and 4000 received by every tserver. Each one costs a timer, an RPC, and on both sides the per-tablet consensus work: `PeerMessageQueue::RequestForPeer`, `TabletPeer::PreparePeerRequest`, `RaftConsensus::Update` under the replica state lock, `ResponseFromPeer`, and the lease and safe time recomputation.
 
-Measured on master with `idle_raft_load-itest` (release, RF3, 1000 replicas per tserver, 56 vCPU): 0.35 cores per tserver, 1334 UpdateConsensus/s and 31.7k voluntary context switches/s. Per-RPC and thread-hop costs dominate: reactors 36%, the `-high-pri` pool 21% (Raft logic itself 6-10%), `LongOperationTracker` wakeups 13%, per-Peer heartbeat timers 13%. `MultiRaftHeartbeatBatcher` cuts it to 0.12 cores.
+Measured on master with `idle_raft_load-itest` (release, RF3, 1000 replicas per tserver, 56 vCPU): 35% of a core per tserver, 1334 UpdateConsensus/s and 31.7k voluntary context switches/s. Per-RPC and thread-hop costs dominate: reactors 36%, the `-high-pri` pool 21% (Raft logic itself 6-10%), `LongOperationTracker` wakeups 13%, per-Peer heartbeat timers 13%. `MultiRaftHeartbeatBatcher` cuts it to 0.12 cores.
 
 ## What a heartbeat does
 
@@ -60,6 +60,8 @@ Request:
 - `propagated_safe_time` = `min(now, majority ht lease of each tablet in the heartbeat)`.
 
 Response: B's instance seqno, `propagated_hybrid_time`, and the tablets A must wake.
+
+B lists a tablet whose replica stopped being a dormant follower of A: it shut down, moved to a newer term (a vote request, or its own election once A's grants stop), or became leader. It also lists a tablet A adds that it does not hold with that term, and every tablet while dormancy is off on B. A cannot see these events, and its ack of a heartbeat grants leases for every tablet the response does not list, so without the list A would count a lease from a replica that is gone or in a newer term.
 
 A lost response must not lose state, because B may have processed the request. So A resends its changes, and B resends each wake report, until `acked_seq_no` covers the heartbeat that carried them. Applying a change twice is harmless: an add only confirms an unconfirmed entry of the same term, and a remove only erases a confirmed entry of the same term. A records leases only from a response it received, and never in a tablet listed in it.
 
@@ -152,7 +154,7 @@ Nothing is persisted. For now the `dormant` flag in `ConsensusRequestPB` and the
 ## Plan
 
 1. Benchmark (`idle_raft_load-itest`), done. It also gives the A/B.
-2. Prototype of this design behind `raft_enable_dormant_tablets`. Same benchmark: 26 ms/s CPU per tserver instead of 350, 2.2k voluntary context switches/s instead of 31.7k, no UpdateConsensus, no leader changes.
+2. Prototype of this design behind `raft_enable_dormant_tablets`. Same benchmark: 2.6% of a core per tserver instead of 35%, 2.2k voluntary context switches/s instead of 31.7k, no UpdateConsensus, no leader changes.
 3. The tests in [Test plan](#test-plan).
 4. An AutoFlag of class `kLocalVolatile` instead of the gflag. Then remove `MultiRaftHeartbeatBatcher`.
 5. Follow-up: support `enable_history_cutoff_propagation`.
