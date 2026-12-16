@@ -94,9 +94,14 @@ class YsqlConnMgrWrapper : public yb::ProcessWrapper {
 // and restarting if needed.
 class YsqlConnMgrSupervisor : public yb::ProcessSupervisor {
  public:
+  // pg_conf_rewriter rewrites ysql_pg.conf from the current ysql_pg_conf_csv; see
+  // RegisterFlagChangeNotifications.
+  using PgConfRewriter = std::function<Status()>;
+
   YsqlConnMgrSupervisor(
       const YsqlConnMgrConf& conf, key_t stat_shm_key,
-      YsqlConnMgrWrapper::PgProcessStartWaiter pg_start_waiter = {});
+      YsqlConnMgrWrapper::PgProcessStartWaiter pg_start_waiter = {},
+      PgConfRewriter pg_conf_rewriter = {});
   ~YsqlConnMgrSupervisor() {}
 
 
@@ -115,6 +120,7 @@ class YsqlConnMgrSupervisor : public yb::ProcessSupervisor {
   YsqlConnMgrConf conf_;
   key_t stat_shm_key_;
   YsqlConnMgrWrapper::PgProcessStartWaiter pg_start_waiter_;
+  PgConfRewriter pg_conf_rewriter_;
   std::vector<FlagCallbackRegistration> flag_callbacks_ GUARDED_BY(mtx_);
   std::string GetProcessName() override {
     return "Ysql Connection Manager";

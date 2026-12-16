@@ -442,11 +442,12 @@ Status YsqlConnMgrWrapper::UpdateAndReloadConfig() {
 
 YsqlConnMgrSupervisor::YsqlConnMgrSupervisor(
     const YsqlConnMgrConf& conf, key_t stat_shm_key,
-    YsqlConnMgrWrapper::PgProcessStartWaiter pg_start_waiter)
+    YsqlConnMgrWrapper::PgProcessStartWaiter pg_start_waiter, PgConfRewriter pg_conf_rewriter)
     : ProcessSupervisor(conf.cgroup),
       conf_(conf),
       stat_shm_key_(stat_shm_key),
-      pg_start_waiter_(std::move(pg_start_waiter)) {}
+      pg_start_waiter_(std::move(pg_start_waiter)),
+      pg_conf_rewriter_(std::move(pg_conf_rewriter)) {}
 
 std::shared_ptr<ProcessWrapper> YsqlConnMgrSupervisor::CreateProcessWrapper() {
   return std::make_shared<YsqlConnMgrWrapper>(conf_, stat_shm_key_, pg_start_waiter_);
@@ -482,10 +483,20 @@ Status YsqlConnMgrSupervisor::RegisterFlagChangeNotifications() {
     }
   }
 
-  // Its ssl_* values reach conn mgr through ysql_pg.conf, which PgSupervisor's callback (registered
-  // first, since PG's supervisor starts first) has rewritten by the time ours runs.
+  // The ssl_* values reach conn mgr through ysql_pg.conf. PgSupervisor's callback on the same flag
+  // may run before or after ours: a paused conn mgr registers before PG, and PgSupervisor
+  // re-registers on every PG restart. So rewrite the file here rather than rely on the order.
   if (FLAGS_ysql_conn_mgr_full_tls_handshake) {
-    RETURN_NOT_OK(RegisterReloadConfigCallback(&FLAGS_ysql_pg_conf_csv));
+    flag_callbacks_.emplace_back(VERIFY_RESULT(RegisterFlagUpdateCallback(
+        &FLAGS_ysql_pg_conf_csv, "ReloadConnMgrConfig", [this] {
+          if (pg_conf_rewriter_) {
+            const Status status = pg_conf_rewriter_();
+            if (!status.ok()) {
+              LOG(WARNING) << "Failed to rewrite ysql_pg.conf for conn mgr: " << status;
+            }
+          }
+          UpdateAndReloadConfig();
+        })));
   }
 
   return Status::OK();
