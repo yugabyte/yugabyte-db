@@ -146,6 +146,9 @@ static void ReportSlotConnectionError(List *rstates, Oid subid, char *slotname, 
 static void CheckAlterSubOption(Subscription *sub, const char *option,
 								bool slot_needs_update, bool isTopLevel);
 
+/* YB declarations */
+static void yb_warn_of_partial_copy(Oid relid, char state);
+
 
 /*
  * Common option parsing function for CREATE and ALTER SUBSCRIPTION commands.
@@ -1026,6 +1029,11 @@ CreateSubscription(ParseState *pstate, CreateSubscriptionStmt *stmt,
 				CheckSubscriptionTargetRel(relid, pubrelinfo->relkind,
 										   rv->schemaname, rv->relname);
 				has_tables |= (relkind != RELKIND_SEQUENCE);
+
+				if (IsYugaByteEnabled() && relkind != RELKIND_SEQUENCE)
+					yb_logicalrep_check_copy_target(relid, subid,
+													opts.copy_data);
+
 				AddSubscriptionRelState(subid, relid, relation_state,
 										InvalidXLogRecPtr, true);
 			}
@@ -1233,6 +1241,10 @@ AlterSubscription_refresh(Subscription *sub, bool copy_data,
 				!bsearch(&relid, subseq_local_oids,
 						 seq_count, sizeof(Oid), oid_cmp))
 			{
+				if (IsYugaByteEnabled() && relkind != RELKIND_SEQUENCE)
+					yb_logicalrep_check_copy_target(relid, sub->oid,
+													copy_data);
+
 				AddSubscriptionRelState(sub->oid, relid,
 										copy_data ? SUBREL_STATE_INIT : SUBREL_STATE_READY,
 										InvalidXLogRecPtr, true);
@@ -1379,6 +1391,16 @@ AlterSubscription_refresh(Subscription *sub, bool copy_data,
 										get_rel_name(relid),
 										sub->name));
 			}
+		}
+
+		/*
+		 * YB: warn once the removed tables' sync workers have stopped, so
+		 * that no batch commits after the check.
+		 */
+		if (IsYugaByteEnabled())
+		{
+			foreach_ptr(SubRemoveRels, yb_rel, sub_remove_rels)
+				yb_warn_of_partial_copy(yb_rel->relid, yb_rel->state);
 		}
 
 		/*
@@ -2698,6 +2720,9 @@ DropSubscription(DropSubscriptionStmt *stmt, bool isTopLevel)
 		if (!OidIsValid(relid))
 			continue;
 
+		if (IsYugaByteEnabled())
+			yb_warn_of_partial_copy(relid, rstate->state);
+
 		/*
 		 * Drop the tablesync's origin tracking if exists.
 		 *
@@ -3802,4 +3827,19 @@ defGetStreamingMode(DefElem *def)
 			 errmsg("%s requires a Boolean value or \"parallel\"",
 					def->defname)));
 	return LOGICALREP_STREAM_OFF;	/* keep compiler quiet */
+}
+
+/*
+ * YB: A table leaving its subscription in DATASYNC keeps the rows its copy
+ * had written; only a retry of that copy would have removed them.
+ */
+static void
+yb_warn_of_partial_copy(Oid relid, char state)
+{
+	if (state == SUBREL_STATE_DATASYNC && yb_logicalrep_table_has_rows(relid))
+		ereport(WARNING,
+				(errmsg("table \"%s.%s\" keeps the rows of an unfinished initial copy",
+						get_namespace_name(get_rel_namespace(relid)),
+						get_rel_name(relid)),
+				 errhint("Truncate the table before copying into it again.")));
 }
