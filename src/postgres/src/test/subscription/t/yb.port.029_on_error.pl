@@ -107,7 +107,6 @@ $node_subscriber->safe_psql(
 	'postgres',
 	qq[
 CREATE TABLE tbl (i INT PRIMARY KEY, t BYTEA);
-INSERT INTO tbl VALUES (1, NULL);
 ]);
 
 # Create a pub/sub to set up logical replication. This tests that the
@@ -116,9 +115,16 @@ INSERT INTO tbl VALUES (1, NULL);
 my $publisher_connstr = $node_publisher->connstr . ' dbname=postgres';
 $node_publisher->safe_psql('postgres',
 	"CREATE PUBLICATION pub FOR TABLE tbl");
+#
+# YB: CREATE SUBSCRIPTION refuses a table that holds rows, so the row is
+# inserted after it and before the workers start.  The tablesync worker then
+# fails on the same rule instead of on the unique constraint.  The subscriber
+# refuses two_phase, so it is left out.
 $node_subscriber->safe_psql('postgres',
-	"CREATE SUBSCRIPTION sub CONNECTION '$publisher_connstr' PUBLICATION pub WITH (disable_on_error = true, streaming = on, two_phase = on)"
+	"CREATE SUBSCRIPTION sub CONNECTION '$publisher_connstr' PUBLICATION pub WITH (disable_on_error = true, streaming = on, enabled = false)"
 );
+$node_subscriber->safe_psql('postgres', "INSERT INTO tbl VALUES (1, NULL)");
+$node_subscriber->safe_psql('postgres', "ALTER SUBSCRIPTION sub ENABLE");
 
 # Initial synchronization failure causes the subscription to be disabled.
 $node_subscriber->poll_query_until('postgres',
@@ -155,14 +161,13 @@ test_skip_lsn($node_publisher, $node_subscriber,
 # Test for PREPARE and COMMIT PREPARED. Insert the same data to tbl and
 # PREPARE the transaction, raising an error. Then skip the transaction.
 #
-# YB: skipped.  The subscriber cannot apply a PREPARE, so the skip never
-# completes.  The next block expects 4 rows, so replicate this block's row as
-# a plain insert instead.
+# YB: skipped, since the subscriber refuses two_phase.  The next block expects
+# 4 rows, so replicate this block's row as a plain insert instead.
 SKIP:
 {
 	$node_publisher->safe_psql('postgres', "INSERT INTO tbl VALUES (3, NULL)");
 	$node_publisher->wait_for_catchup('sub');
-	skip 'the YugabyteDB subscriber does not support PREPARE TRANSACTION', 1;
+	skip 'the YugabyteDB subscriber refuses two_phase', 1;
 
 	$node_publisher->safe_psql(
 		'postgres',
