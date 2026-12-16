@@ -1681,6 +1681,16 @@ void Tablet::CleanupIntentFiles() {
       "Submit cleanup intent files failed");
 }
 
+Result<HybridTime> Tablet::SafeTimeBelowRunningTransactions() {
+  auto result = VERIFY_RESULT(SafeTime(RequireLease::kFalse));
+  if (auto* participant = transaction_participant()) {
+    auto min_running_ht = participant->MinRunningHybridTime();
+    SCHECK_NE(min_running_ht, HybridTime::kInvalid, TryAgain, "Transactions are not loaded yet");
+    result.MakeAtMost(min_running_ht.Decremented());
+  }
+  return result;
+}
+
 HybridTime Tablet::GetMinStartHTRunningTxnsForCDCProducer() const {
   HybridTime min_start_ht_running_txns = HybridTime::kInvalid;
   if (PREDICT_FALSE(FLAGS_TEST_simulate_load_txn_for_cdc)) {
