@@ -7383,6 +7383,156 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestSysCatalogBarriersWithoutGRPC
                                   /* add_dummy_grpc_slot_entry */ false);
 }
 
+// A table created in a gRPC stream's database gets cdc_state rows for that stream with
+// cdc_sdk_safe_time 0 until the stream first reads it. CDCMasterBgTask must keep refreshing the sys
+// catalog barriers meanwhile, or they are released as stale and a logical replication slot in
+// another database fails on a later catalog transaction whose intents are gone.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestSysCatalogBarriersAfterTableCreatedInGRPCDb) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_update_min_cdc_indices_master_interval_secs) = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_min_replicated_index_considered_stale_secs_master) = 10;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_retention_barrier_no_revision_interval_secs) = 0;
+
+  ASSERT_OK(SetUpWithParams(
+      1 /* rf */, 1 /* num_masters */, false /* colocated */,
+      true /* cdc_populate_safepoint_record */));
+
+  // A gRPC stream on its own database. Nothing consumes it.
+  const std::string grpc_ns_name = "grpc_ns";
+  ASSERT_OK(CreateDatabase(&test_cluster_, grpc_ns_name));
+  auto grpc_table_1 = ASSERT_RESULT(CreateTable(&test_cluster_, grpc_ns_name, "grpc_table_1"));
+  auto grpc_stream_id = ASSERT_RESULT(CreateConsistentSnapshotStream(
+      CDCSDKSnapshotOption::NOEXPORT_SNAPSHOT, CDCCheckpointType::EXPLICIT, CDCRecordType::CHANGE,
+      grpc_ns_name));
+
+  // A logical replication slot on the test database. It polls the sys catalog tablet.
+  auto table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (1, 1)", kTableName));
+  ASSERT_OK(GetAllPendingTxnsFromVirtualWAL(
+      stream_id, {table.table_id()}, 1 /* expected_dml_records */, true /* init_virtual_wal */));
+
+  auto grpc_table_2 = ASSERT_RESULT(CreateTable(&test_cluster_, grpc_ns_name, "grpc_table_2"));
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
+  ASSERT_OK(test_client()->GetTablets(grpc_table_2, 0, &tablets, nullptr));
+  ASSERT_EQ(tablets.size(), 1);
+  auto cdc_state_table = MakeCDCStateTable(test_client());
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        auto entry = VERIFY_RESULT(cdc_state_table.TryFetchEntry(
+            {tablets[0].tablet_id(), grpc_stream_id},
+            CDCStateTableEntrySelector().IncludeCDCSDKSafeTime()));
+        return entry.has_value();
+      },
+      MonoDelta::FromSeconds(30 * kTimeMultiplier),
+      "Timed out waiting for the new table to be added to the gRPC stream"));
+
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (2, 2)", kTableName));
+  ASSERT_OK(GetAllPendingTxnsFromVirtualWAL(
+      stream_id, {table.table_id()}, 1 /* expected_dml_records */, false /* init_virtual_wal */));
+
+  // Long enough for the stale barrier reset to release barriers that are not being refreshed.
+  SleepFor(
+      MonoDelta::FromSeconds(
+          3 * FLAGS_cdc_min_replicated_index_considered_stale_secs_master * kTimeMultiplier));
+  auto sys_catalog_peer =
+      ASSERT_RESULT(test_cluster_.mini_cluster_->GetLeaderMiniMaster())->tablet_peer();
+  ASSERT_LT(sys_catalog_peer->get_cdc_min_replicated_index(), OpId::Max().index);
+  ASSERT_LT(sys_catalog_peer->cdc_sdk_min_checkpoint_op_id(), OpId::Max());
+
+  auto get_grpc_restart_time = [&]() -> Result<HybridTime> {
+    auto slot_entry = VERIFY_RESULT(cdc_state_table.TryFetchEntry(
+        {kCDCSDKSlotEntryTabletId, grpc_stream_id},
+        CDCStateTableEntrySelector().IncludeRecordIdCommitTime()));
+    SCHECK(
+        slot_entry.has_value() && slot_entry->record_id_commit_time.has_value(), NotFound,
+        "Slot entry of the gRPC stream not found");
+    return HybridTime(*slot_entry->record_id_commit_time);
+  };
+
+  // While grpc_table_2 is still unpolled, both streams consume. The gRPC stream's restart time and
+  // all the sys catalog barriers must move forward.
+  auto wal_barrier = sys_catalog_peer->get_cdc_min_replicated_index();
+  auto intent_barrier = sys_catalog_peer->cdc_sdk_min_checkpoint_op_id();
+  auto history_barrier = sys_catalog_peer->get_cdc_sdk_safe_time();
+  auto grpc_restart_time = ASSERT_RESULT(get_grpc_restart_time());
+
+  auto grpc_conn = ASSERT_RESULT(test_cluster_.ConnectToDB(grpc_ns_name));
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> grpc_table_1_tablets;
+  ASSERT_OK(test_client()->GetTablets(grpc_table_1, 0, &grpc_table_1_tablets, nullptr));
+  CDCSDKCheckpointPB explicit_checkpoint;
+  // The second call carries the snapshot_time of the first response, which moves the safe time.
+  for (int i = 1; i <= 2; i++) {
+    ASSERT_OK(grpc_conn.ExecuteFormat("INSERT INTO grpc_table_1 VALUES ($0, $0)", i));
+    auto change_resp = ASSERT_RESULT(GetChangesFromCDCWithExplictCheckpoint(
+        grpc_stream_id, grpc_table_1_tablets, &explicit_checkpoint, &explicit_checkpoint));
+    ASSERT_FALSE(change_resp.has_error());
+    explicit_checkpoint = change_resp.cdc_sdk_checkpoint();
+    explicit_checkpoint.set_snapshot_time(change_resp.safe_hybrid_time());
+  }
+
+  // ANALYZE updates the catalog in a transaction that the slot reads from the sys catalog tablet.
+  ASSERT_OK(conn.ExecuteFormat("ANALYZE $0", kTableName));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (3, 3)", kTableName));
+  ASSERT_OK(GetAllPendingTxnsFromVirtualWAL(
+      stream_id, {table.table_id()}, 1 /* expected_dml_records */, false /* init_virtual_wal */));
+
+  // The slot tells a tablet how far it has acknowledged only in its next read of that tablet, so it
+  // keeps reading while we wait.
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        RETURN_NOT_OK(ResultToStatus(GetConsistentChangesFromCDC(stream_id)));
+        return VERIFY_RESULT(get_grpc_restart_time()) > grpc_restart_time &&
+               sys_catalog_peer->get_cdc_min_replicated_index() > wal_barrier &&
+               sys_catalog_peer->cdc_sdk_min_checkpoint_op_id() > intent_barrier &&
+               sys_catalog_peer->get_cdc_sdk_safe_time() > history_barrier;
+      },
+      MonoDelta::FromSeconds(30 * kTimeMultiplier),
+      "Timed out waiting for the sys catalog barriers to move forward"));
+  auto grpc_table_1_safe_time = ASSERT_RESULT(GetSafeHybridTimeFromCdcStateTable(
+      grpc_stream_id, grpc_table_1_tablets[0].tablet_id(), test_client()));
+  grpc_restart_time = ASSERT_RESULT(get_grpc_restart_time());
+  ASSERT_EQ(grpc_restart_time, HybridTime(static_cast<uint64_t>(grpc_table_1_safe_time)));
+
+  // Split grpc_table_2's tablet while it is still unpolled. Its children get checkpoint 0.0 and
+  // safe time 0, below the gRPC stream's restart time. The restart time must stay, the history
+  // barrier must hold at it, and the WAL and intent barriers must keep moving forward. Cleanup is
+  // turned off, or the children would be removed as expired.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_cleanup_of_expired_table_entries) = false;
+  ASSERT_OK(grpc_conn.Execute(
+      "INSERT INTO grpc_table_2 SELECT i, i FROM generate_series(1, 100) AS i"));
+  WaitUntilSplitIsSuccesful(tablets[0].tablet_id(), grpc_table_2);
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> children;
+  ASSERT_OK(test_client()->GetTablets(grpc_table_2, 0, &children, nullptr));
+  ASSERT_EQ(children.size(), 2);
+  for (const auto& child : children) {
+    auto entry = ASSERT_RESULT(cdc_state_table.TryFetchEntry(
+        {child.tablet_id(), grpc_stream_id},
+        CDCStateTableEntrySelector().IncludeCheckpoint().IncludeCDCSDKSafeTime()));
+    ASSERT_TRUE(entry.has_value() && entry->checkpoint && entry->cdc_sdk_safe_time);
+    ASSERT_EQ(*entry->checkpoint, OpId::Min());
+    ASSERT_EQ(*entry->cdc_sdk_safe_time, 0U);
+  }
+
+  wal_barrier = sys_catalog_peer->get_cdc_min_replicated_index();
+  intent_barrier = sys_catalog_peer->cdc_sdk_min_checkpoint_op_id();
+  ASSERT_OK(conn.ExecuteFormat("ANALYZE $0", kTableName));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (4, 4)", kTableName));
+  ASSERT_OK(GetAllPendingTxnsFromVirtualWAL(
+      stream_id, {table.table_id()}, 1 /* expected_dml_records */, false /* init_virtual_wal */));
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        RETURN_NOT_OK(ResultToStatus(GetConsistentChangesFromCDC(stream_id)));
+        return sys_catalog_peer->get_cdc_min_replicated_index() > wal_barrier &&
+               sys_catalog_peer->cdc_sdk_min_checkpoint_op_id() > intent_barrier &&
+               sys_catalog_peer->get_cdc_sdk_safe_time() == grpc_restart_time;
+      },
+      MonoDelta::FromSeconds(30 * kTimeMultiplier),
+      "Timed out waiting for the sys catalog barriers to move forward after the split"));
+  ASSERT_EQ(ASSERT_RESULT(get_grpc_restart_time()), grpc_restart_time);
+}
+
 // Test that retention barriers for the sys catalog tablet are propagated to all master peers
 // (including followers) and survive master leader failovers.
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestRetentionBarriersPropagateToFollowerMasters) {
