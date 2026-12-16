@@ -1044,6 +1044,11 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
     LOG_WITH_PREFIX(WARNING) << "Could not update restart time for stream id: " << stream_id_
                  << ", because: " << s.ToString();
   }
+
+  if (last_persisted_record_id_commit_time_.is_valid()) {
+    resp->set_restart_time(last_persisted_record_id_commit_time_.ToUint64());
+  }
+
   std::ostringstream oss;
   if (resp->cdc_sdk_proto_records_size() == 0) {
     oss.clear();
