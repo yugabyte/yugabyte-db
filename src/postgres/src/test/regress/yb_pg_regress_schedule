@@ -1,4 +1,4 @@
-# src/test/regress/yb_pg_regress_upstream_misc_schedule
+# src/test/regress/yb_pg_regress_schedule
 #
 ####################################################################################################
 # This suite runs upstream PostgreSQL regress tests that no other yb_*_schedule runs.  Tests with

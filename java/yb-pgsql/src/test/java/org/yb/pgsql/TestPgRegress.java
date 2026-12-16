@@ -20,7 +20,7 @@ import org.yb.YBTestRunner;
  * Runs upstream PostgreSQL regress tests scheduled under their upstream names.
  */
 @RunWith(value=YBTestRunner.class)
-public class TestPgRegressUpstreamMisc extends BasePgRegressTestPorted {
+public class TestPgRegress extends BasePgRegressTestPorted {
   @Override
   public int getTestMethodTimeoutSec() {
     return 1800;
@@ -28,6 +28,6 @@ public class TestPgRegressUpstreamMisc extends BasePgRegressTestPorted {
 
   @Test
   public void schedule() throws Exception {
-    runPgRegressTest("yb_pg_regress_upstream_misc_schedule");
+    runPgRegressTest("yb_pg_regress_schedule");
   }
 }
