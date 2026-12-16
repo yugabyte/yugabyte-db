@@ -6823,7 +6823,7 @@ yb_acquire_subscription_lock(void)
 }
 
 /*
- * YB: discard an origin's in-memory progress before a worker resumes from it.
+ * Discard an origin's in-memory progress before a worker resumes from it.
  * A drop clears it only on the node that ran the drop, and origin IDs are
  * reused, so another node may hold a dropped origin's stale progress.  With no
  * durable progress yet, the worker starts from the slot's confirmed position.
@@ -6836,9 +6836,11 @@ yb_reset_origin_progress(ReplOriginId originid)
 }
 
 /*
- * YB: does this UPDATE change the primary key?  Compared as replicated values,
+ * Does this UPDATE change the primary key?  Compared as replicated values,
  * not stored ones, so it can be decided before the lookup; a spurious
- * difference only costs a read.
+ * difference only costs a read.  The apply re-tests the change on the slots
+ * (YbReplPrimaryKeyChanged), since a BEFORE ROW trigger can change the key
+ * after the read.
  */
 static bool
 YbReplUpdateChangesKey(LogicalRepRelMapEntry *rel,
@@ -6877,7 +6879,7 @@ YbReplUpdateChangesKey(LogicalRepRelMapEntry *rel,
 }
 
 /*
- * YB: must this UPDATE read the local row, or can it write blind?
+ * Must this UPDATE read the local row, or can it write blind?
  *
  * A key change must.  It is applied as delete plus insert, which written blind
  * would insert the new row even when the old one is missing here, where PG
@@ -6924,7 +6926,7 @@ YbReplUpdateNeedsLocalRow(LogicalRepRelMapEntry *rel, bool has_oldtup,
 }
 
 /*
- * YB: can the apply of an UPDATE/DELETE skip reading the local row and just
+ * Can the apply of an UPDATE/DELETE skip reading the local row and just
  * write, addressing it by the key-derived ybctid?
  *
  * Nothing may need the row's current values: no secondary indexes (old entries
@@ -6952,7 +6954,7 @@ YbApplyCanSkipLocalFetch(Relation localrel, bool needs_local_row,
 }
 
 /*
- * YB: report an UPDATE whose write found no row, as the not-found branch of
+ * Report an UPDATE whose write found no row, as the not-found branch of
  * the caller does.  On YB no deleted row remains to tell update_deleted apart.
  */
 static void

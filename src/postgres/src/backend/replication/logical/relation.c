@@ -314,13 +314,7 @@ logicalrep_rel_mark_updatable(LogicalRepRelMapEntry *entry)
 	LogicalRepRelation *remoterel = &entry->remoterel;
 	int			i;
 
-	/*
-	 * YB: RelationGetIndexAttrBitmap indexes the bitmap from
-	 * YBGetFirstLowInvalidAttributeNumber, which differs from
-	 * FirstLowInvalidHeapAttributeNumber for YB relations, so convert back
-	 * with the same base - otherwise every membership test below lands on the
-	 * neighbouring column and the relation is wrongly deemed not updatable.
-	 */
+	/* YB: attribute bitmaps start at YBGetFirstLowInvalidAttributeNumber */
 	AttrNumber	yb_attr_offset =
 		YBGetFirstLowInvalidAttributeNumber(entry->localrel);
 
