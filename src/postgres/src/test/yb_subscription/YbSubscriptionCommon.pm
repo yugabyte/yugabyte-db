@@ -6,9 +6,9 @@
 # instead of starting one with initdb/pg_ctl.
 # When PG_PUBLISHER_CONNSTR is set, the publisher is an existing Postgres
 # (e.g. started by setup_pg_publisher.sh or a C++ test) instead of initdb/pg_ctl.
-# This module patches Cluster->new() to return ExternalNode for those names.
+# This module patches Cluster->new() to return YbExternalNode for those names.
 
-package SubscriptionCommon;
+package YbSubscriptionCommon;
 
 use strict;
 use warnings;
@@ -304,7 +304,7 @@ sub _reset_conf
 	  $role eq 'pub' ? $ENV{PG_PUBLISHER_CONNSTR} : $ENV{YB_SUBSCRIBER_CONNSTR};
 	return unless $connstr;
 
-	my $node = PostgreSQL::Test::ExternalNode->new($connstr, "${role}_confreset",
+	my $node = YbExternalNode->new($connstr, "${role}_confreset",
 		psql_path => _psql_path($role));
 	$node->reset_conf;
 	return;
@@ -334,7 +334,9 @@ my %YB_PUBLISHER_UNSUPPORTED = (
 	'025_rep_changes_for_schema.pl' => 'publications FOR TABLES IN SCHEMA',
 	'038_walsnd_shutdown_timeout.pl' => 'a physical standby');
 
+# A port runs as t/yb.port.NAME.pl; the tables below use upstream's NAME.pl.
 my ($TEST_FILE) = $0 =~ m{([^/]+)$};
+$TEST_FILE =~ s/^yb\.port\.// if defined $TEST_FILE;
 {
 	my $test = $TEST_FILE;
 	my $reason;
@@ -383,7 +385,7 @@ _reset_conf('sub')         if $ENV{YB_SUBSCRIBER_CONNSTR};
 
 # Load Cluster first so we can override its new()
 use PostgreSQL::Test::Cluster;
-use PostgreSQL::Test::ExternalNode;
+use YbExternalNode;
 
 my $orig_cluster_new = \&PostgreSQL::Test::Cluster::new;
 
@@ -399,7 +401,7 @@ no warnings 'redefine';
 			# The extra databases are only reset when a test actually asks for
 			# the node, so single-node tests do not pay for them.
 			_reset_db($role, $TEST_DB . $suffix) if $suffix ne '';
-			return PostgreSQL::Test::ExternalNode->new(
+			return YbExternalNode->new(
 				_base_connstr($role), $name,
 				psql_path => _psql_path($role),
 				db_suffix => $suffix);

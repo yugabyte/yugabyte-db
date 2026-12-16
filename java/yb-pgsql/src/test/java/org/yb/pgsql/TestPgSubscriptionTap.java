@@ -20,10 +20,9 @@ import org.junit.runners.Parameterized;
 import org.yb.YBParameterizedTestRunner;
 
 /**
- * Every logical replication subscriber TAP test (yb_subscription/t, plus the upstream
- * subscription/t files it does not override), one JUnit test per file, between a YugabyteDB
- * publisher and a YugabyteDB subscriber.  A test added under either t/ directory is picked up
- * without a change here.
+ * Every logical replication subscriber TAP test in src/postgres/src/test/subscription/t, a port in
+ * place of its upstream file, one JUnit test per file, between a YugabyteDB publisher and a
+ * YugabyteDB subscriber.  A test added there is picked up without a change here.
  */
 @RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionTap extends BasePgSubscriptionTapTest {
