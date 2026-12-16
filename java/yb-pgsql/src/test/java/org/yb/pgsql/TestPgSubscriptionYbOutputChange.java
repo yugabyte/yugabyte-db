@@ -19,6 +19,7 @@ import org.junit.runner.RunWith;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.yb.YBTestRunner;
+import org.yb.client.TestUtils;
 
 /**
  * Applying an UPDATE that omits columns, under REPLICA IDENTITY CHANGE decoded
@@ -147,5 +148,74 @@ public class TestPgSubscriptionYbOutputChange
                    scalar(subConn, "SELECT c::text FROM " + table
                                    + " WHERE a = 1"));
     }
+  }
+
+  /**
+   * Publishes table under REPLICA IDENTITY CHANGE and subscribes to it through
+   * a yboutput slot made by hand, as testOmittedColumnKeepsStoredValue does.
+   */
+  private void subscribeUnderChange(String table, String options) throws Exception {
+    exec(pubConn, "ALTER TABLE " + table + " REPLICA IDENTITY CHANGE");
+    exec(pubConn, "CREATE PUBLICATION " + PUB_NAME + " FOR TABLE " + table);
+    scalar(pubConn, "SELECT slot_name FROM pg_create_logical_replication_slot('"
+                    + SLOT + "', 'yboutput')");
+    exec(subConn, createSubscriptionSql(
+        SUB_NAME, PUB_NAME,
+        "copy_data = false, create_slot = false, slot_name = '" + SLOT + "'"
+        + options));
+    waitForTablesReady(1);
+  }
+
+  /** Waits until b of row 1 is want, or the apply has failed; returns b. */
+  private String waitForBOrApplyError(String table, String want) throws Exception {
+    String query = "SELECT b::text FROM " + table + " WHERE a = 1";
+    TestUtils.waitFor(() -> want.equals(scalar(subConn, query)) || applyErrorCount() > 0,
+                      TIMEOUT_MS, POLL_INTERVAL_MS);
+    return scalar(subConn, query);
+  }
+
+  /**
+   * An omitted column that is NOT NULL on the subscriber: the row must be read,
+   * or the slot's NULL for it fails the NOT NULL check, though the write would
+   * have kept the stored value.
+   */
+  @Test
+  public void testOmittedNotNullColumnKeepsStoredValue() throws Exception {
+    exec(pubConn, "CREATE TABLE " + FAST + " (a int PRIMARY KEY, b int, c int)");
+    exec(pubConn, "INSERT INTO " + FAST + " VALUES (1, 1, 42)");
+    exec(subConn, "CREATE TABLE " + FAST + " (a int PRIMARY KEY, b int, c int NOT NULL)");
+    exec(subConn, "INSERT INTO " + FAST + " VALUES (1, 1, 99)");
+    subscribeUnderChange(FAST, "");
+
+    exec(pubConn, "UPDATE " + FAST + " SET b = 7 WHERE a = 1");
+    assertEquals("the UPDATE must apply", "7", waitForBOrApplyError(FAST, "7"));
+    assertEquals("the omitted NOT NULL column must keep its stored value", "99",
+                 scalar(subConn, "SELECT c::text FROM " + FAST + " WHERE a = 1"));
+  }
+
+  /**
+   * A subscriber CHECK over an omitted column must see the stored value, so the
+   * row must be read.  Here it fails the UPDATE, as it would on PG; checked
+   * against the slot's NULL it would pass.
+   */
+  @Test
+  public void testCheckSeesStoredValueOfOmittedColumn() throws Exception {
+    exec(pubConn, "CREATE TABLE " + FAST + " (a int PRIMARY KEY, b int, c int)");
+    exec(pubConn, "INSERT INTO " + FAST + " VALUES (1, 1, 5)");
+    exec(subConn, "CREATE TABLE " + FAST + " (a int PRIMARY KEY, b int, c int, "
+                  + "CHECK (b < c))");
+    exec(subConn, "INSERT INTO " + FAST + " VALUES (1, 1, 5)");
+    subscribeUnderChange(FAST, ", disable_on_error = true");
+
+    exec(pubConn, "UPDATE " + FAST + " SET b = 10 WHERE a = 1");
+    String enabled = "SELECT subenabled::text FROM pg_subscription "
+                     + "WHERE subname = '" + SUB_NAME + "'";
+    String b = "SELECT b::text FROM " + FAST + " WHERE a = 1";
+    TestUtils.waitFor(() -> "false".equals(scalar(subConn, enabled))
+                            || "10".equals(scalar(subConn, b)),
+                      TIMEOUT_MS, POLL_INTERVAL_MS);
+    assertEquals("the CHECK must have rejected the UPDATE", "1", scalar(subConn, b));
+    assertEquals("the rejected UPDATE must disable the subscription", "false",
+                 scalar(subConn, enabled));
   }
 }
