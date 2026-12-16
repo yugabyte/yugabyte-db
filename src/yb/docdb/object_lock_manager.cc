@@ -187,6 +187,8 @@ struct TrackedTransactionLockEntry {
   TabletId status_tablet GUARDED_BY(mutex);
   TxnBlockedTableLockRequests was_a_blocker GUARDED_BY(mutex) = TxnBlockedTableLockRequests::kFalse;
   std::vector<std::function<void()>> release_all_callbacks GUARDED_BY(mutex);
+
+  std::atomic<bool> has_shared_locks_{false};
 };
 
 using TrackedTxnLockEntryPtr = std::shared_ptr<TrackedTransactionLockEntry>;
@@ -459,6 +461,24 @@ class ObjectLockManagerImpl {
   LockStateMap TEST_GetLockStateMapForTxn(TransactionId txn) const;
   TabletId TEST_GetStatusTabletForTxn(TransactionId txn) const;
 
+  std::vector<TransactionId> TransactionsWithoutSharedLocks() EXCLUDES(global_mutex_) {
+    std::lock_guard lock(global_mutex_);
+    return txn_locks_
+        | std::views::filter([](const auto& entry) {
+            return !entry.second->has_shared_locks_.load(std::memory_order_acquire);
+          })
+        | std::views::keys
+        | std::ranges::to<std::vector>();
+  }
+
+  bool CheckTransactionsKnown(std::span<const TransactionId> txn_ids)
+      EXCLUDES(global_mutex_) {
+    std::lock_guard lock(global_mutex_);
+    return std::ranges::all_of(txn_ids, [this](TransactionId txn_id) REQUIRES(global_mutex_) {
+      return txn_locks_.contains(txn_id);
+    });
+  }
+
  private:
   friend struct WaiterEntry;
 
@@ -721,6 +741,7 @@ void ObjectLockManagerImpl::ConsumePendingSharedLockRequestUnlocked(
   if (transaction_entry->status_tablet.empty()) {
     transaction_entry->status_tablet = std::move(request.status_tablet);
   }
+  transaction_entry->has_shared_locks_.store(true, std::memory_order_release);
   DoLockSingleEntryWithoutConflictCheck(lock_entry, transaction_entry, request.owner);
 }
 
@@ -957,6 +978,7 @@ void ObjectLockManagerImpl::DoLock(
     if (!is_retry) {
       transaction_entry->status_tablet = data.status_tablet;
     }
+    bool has_shared_locks = false;
     while (it != data.key_to_lock.lock_batch.end()) {
       // Ignore conflicts with self.
       auto& existing_state = existing_states[it - data.key_to_lock.lock_batch.begin()];
@@ -973,8 +995,12 @@ void ObjectLockManagerImpl::DoLock(
             "Failure in submitting task to register waiters with deadlock detector");
         return;
       }
+      has_shared_locks = has_shared_locks || IntentTypeReadOnly(it->intent_types);
       ++it;
       is_retry = IsLockRetry::kFalse;
+    }
+    if (has_shared_locks) {
+      transaction_entry->has_shared_locks_.store(true, std::memory_order_release);
     }
   }
   TRACE("Acquired a lock batch of $0 keys", data.key_to_lock.lock_batch.size());
@@ -1773,6 +1799,14 @@ void ObjectLockManager::PopulateObjectLockWaiterBlockers(
 
 void ObjectLockManager::UpdateStatusTablet(TransactionId txn_id, const TabletId& status_tablet) {
   impl_->UpdateStatusTablet(txn_id, status_tablet);
+}
+
+std::vector<TransactionId> ObjectLockManager::TransactionsWithoutSharedLocks() {
+  return impl_->TransactionsWithoutSharedLocks();
+}
+
+bool ObjectLockManager::CheckTransactionsKnown(std::span<const TransactionId> txn_ids) {
+  return impl_->CheckTransactionsKnown(txn_ids);
 }
 
 size_t ObjectLockManager::TEST_GrantedLocksSize() {

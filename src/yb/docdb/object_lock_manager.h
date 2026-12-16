@@ -123,6 +123,9 @@ class ObjectLockManager {
 
   void UpdateStatusTablet(TransactionId txn_id, const TabletId& status_tablet);
 
+  std::vector<TransactionId> TransactionsWithoutSharedLocks();
+  bool CheckTransactionsKnown(std::span<const TransactionId> txn_ids);
+
   size_t TEST_GrantedLocksSize();
   size_t TEST_WaitingLocksSize();
   std::unordered_map<ObjectLockPrefix, LockState> TEST_GetLockStateMapForTxn(

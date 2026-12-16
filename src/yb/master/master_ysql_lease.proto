@@ -27,6 +27,7 @@ message RefreshYsqlLeaseRequestPB {
   // Unset if the tserver doesn't think it has a live lease.
   optional uint64 current_lease_epoch = 2;
   optional uint64 local_request_send_time_ms = 3;
+  repeated bytes staleness_check_transactions = 4;
 }
 
 message RefreshYsqlLeaseInfoPB {

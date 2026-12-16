@@ -1560,7 +1560,7 @@ std::string DdlLogEntry::id() const {
 
 Result<std::variant<ObjectLockInfo::WriteLock, SysObjectLockEntryPB::LeaseInfoPB>>
 ObjectLockInfo::RefreshYsqlOperationLease(
-    const RefreshYsqlLeaseRequestPB& req, MonoDelta lease_ttl) {
+    const RefreshYsqlLeaseRequestPB& req, MonoDelta lease_ttl, ForceNewLease force_new_lease) {
   auto l = LockForWrite();
   auto& current_lease_info = l->pb.lease_info();
   if (req.instance().instance_seqno() < current_lease_info.instance_seqno()) {
@@ -1583,7 +1583,8 @@ ObjectLockInfo::RefreshYsqlOperationLease(
     // So we cannot safely reduce the lease deadline, only extend it.
     ysql_lease_deadline_ = std::max(ysql_lease_deadline_, MonoTime::Now() + lease_ttl);
   }
-  if (l->pb.lease_info().live_lease() &&
+  if (!force_new_lease &&
+      l->pb.lease_info().live_lease() &&
       l->pb.lease_info().instance_seqno() == req.instance().instance_seqno() &&
       // Only extend the current lease if the tserver thinks it still has a live lease.
       req.current_lease_epoch() == current_lease_info.lease_epoch()) {
