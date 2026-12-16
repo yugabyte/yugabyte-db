@@ -331,6 +331,7 @@ my %YB_UNSUPPORTED = (
 # partly depends on one skips just that part in its copy in t/ (013, 028).
 my %YB_PUBLISHER_UNSUPPORTED = (
 	'010_truncate.pl'               => 'replicating TRUNCATE (#29674)',
+	'020_messages.pl'               => 'logical decoding messages (#33188)',
 	'025_rep_changes_for_schema.pl' => 'publications FOR TABLES IN SCHEMA',
 	'038_walsnd_shutdown_timeout.pl' => 'a physical standby');
 
