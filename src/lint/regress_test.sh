@@ -75,14 +75,16 @@ if [[ "$1" != *.out ]]; then
 fi
 
 if ! [[ "$1" =~ (expected/[^/]+\.out|specs/[^/]+\.spec|sql/[^/]+\.sql|\
-pg_partman/test/.*\.sql)$ ]]; then
+pg_partman/test/.*\.sql|t/[^/]+\.pl)$ ]]; then
   echo 'error:bad_regress_test_file_extension:'\
 "${1##*/} has unexpected extension:1:$(head -1 "$1")"
 fi
 
 # Check that the test exists in a schedule.  pg_partman uses pg_prove instead
-# of pg_regress schedules, so exempt it.
-if [[ "$1" != src/postgres/third-party-extensions/pg_partman/* ]]; then
+# of pg_regress schedules, and TAP tests (t/*.pl) are found by name, so exempt
+# them.
+if [[ "$1" != src/postgres/third-party-extensions/pg_partman/* &&
+      "$1" != */t/*.pl ]]; then
   schedules_dir=${1%/*}
   while [[ "$schedules_dir" == */* ]] &&
         [ -z "$(find "$schedules_dir" -name '*schedule')" ]; do
@@ -164,6 +166,11 @@ if [[ "$1" =~ /yb.port.[^/]+$ ]]; then
 'and this line does not have "yb" in it.'"$suffix:$line"
                 done
           done
+      ;;
+    *.pl)
+      # TAP tests get a hunk-level marker rule: wrapping upstream lines in a
+      # SKIP or TODO block adds braces that cannot each carry "yb".
+      "${BASH_SOURCE%/*}"/yb_ported_tap_test.pl "$1" "$pg_orig_test"
       ;;
     *.out)
       # For output files, it is hard to add "yb" to output lines, so use a
