@@ -83,3 +83,6 @@ extern bool YbIsValueOutOfRange(Oid col_typid, Oid val_typid, Datum val);
 extern bool YbIsScanCompatible(Oid column_typid, Oid value_typid,
 							   bool is_value_scalar, Datum value);
 extern bool YbCanBindSearchArray(StrategyNumber strategy);
+
+/* GUC: let the planner skip the YbCanBindSearchArray() check during tests */
+extern bool yb_test_plan_unsupported_index_cond;

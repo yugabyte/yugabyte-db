@@ -4150,6 +4150,7 @@ match_saopclause_to_indexcol(PlannerInfo *root,
 		!contain_volatile_functions(rightop))
 	{
 		if (index->relam == LSM_AM_OID &&
+			!yb_test_plan_unsupported_index_cond &&
 			!YbCanBindSearchArray(get_op_opfamily_strategy(expr_op, opfamily)))
 			return NULL;
 
@@ -4406,6 +4407,7 @@ match_orclause_to_indexcol(PlannerInfo *root,
 			 * function, so make the same check here.
 			 */
 			if (index->relam == LSM_AM_OID &&
+				!yb_test_plan_unsupported_index_cond &&
 				!YbCanBindSearchArray(get_op_opfamily_strategy(matchOpno,
 															   index->opfamily[indexcol])))
 				break;

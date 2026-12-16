@@ -267,6 +267,7 @@ YbTupleCacheKeyExtractor
 YbTxnError
 YbTxnRestartCallback
 YbTxnRestartCallbackItem
+YbUnsupportedIndexCondAction
 YbUpdateAffectedEntities
 YbUpdateRelationCacheState
 YbUserIdAndSecContext

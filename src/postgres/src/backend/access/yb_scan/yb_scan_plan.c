@@ -31,6 +31,9 @@
 #include "access/yb_scan_plan.h"
 #include "catalog/pg_type.h"
 
+/* GUC variable */
+bool		yb_test_plan_unsupported_index_cond = false;
+
 /* Return true if typid is one of the Object Identifier Types */
 static bool
 YbIsOidType(Oid typid)

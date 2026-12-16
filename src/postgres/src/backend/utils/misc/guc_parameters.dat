@@ -5578,6 +5578,13 @@
   max => 'INT_MAX',
 },
 
+{ name => 'yb_test_plan_unsupported_index_cond', type => 'bool', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'For testing, let the planner make an index condition of an array condition that a YB index scan cannot bind.',
+  flags => 'GUC_NOT_IN_SAMPLE | GUC_EXPLAIN',
+  variable => 'yb_test_plan_unsupported_index_cond',
+  boot_val => 'false',
+},
+
 { name => 'yb_test_planner_custom_plan_threshold', type => 'int', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
   short_desc => 'The number of times to force custom plan generation for prepared statements before considering a generic plan.',
   variable => 'yb_test_planner_custom_plan_threshold',
@@ -5700,6 +5707,15 @@
   max => '1.0',
   check_hook => 'check_transaction_priority_upper_bound',
   assign_hook => 'YBCAssignTransactionPriorityUpperBound',
+},
+
+{ name => 'yb_unsupported_index_cond_action', type => 'enum', context => 'PGC_USERSET', group => 'ERROR_HANDLING_OPTIONS',
+  short_desc => 'Sets what an index scan does with an index condition that it cannot bind.',
+  long_desc => 'The planner is expected to keep such a condition out of the index conditions, so one that reaches the scan is a bug. "error" fails the statement. "recheck" leaves the condition to the recheck and writes a message to the server log, at most once per statement. Only non-equality array conditions are covered.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_unsupported_index_cond_action',
+  boot_val => 'YB_UNSUPPORTED_INDEX_COND_ERROR',
+  options => 'yb_unsupported_index_cond_action_options',
 },
 
 { name => 'yb_update_max_cols_size_to_compare', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
