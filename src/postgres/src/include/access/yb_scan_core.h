@@ -54,15 +54,6 @@
 extern bool yb_test_skip_binding_scan_keys;
 extern bool yb_enable_advanced_index_cond_fold;
 
-/* GUC: what a scan does with an index condition that it cannot bind */
-typedef enum YbUnsupportedIndexCondAction
-{
-	YB_UNSUPPORTED_INDEX_COND_ERROR,
-	YB_UNSUPPORTED_INDEX_COND_RECHECK,
-} YbUnsupportedIndexCondAction;
-
-extern int	yb_unsupported_index_cond_action;
-
 /*
  * YbOpaqueData contains variables that are used throughout
  * the life of the scan statement.  The companion structure

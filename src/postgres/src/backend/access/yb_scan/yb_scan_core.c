@@ -32,7 +32,6 @@
 #include "access/htup_details.h"
 #include "access/nbtree.h"
 #include "access/sysattr.h"
-#include "access/xact.h"
 #include "access/yb_cost.h"
 #include "access/yb_parallel_scan.h"
 #include "access/yb_scan_core.h"
@@ -54,9 +53,6 @@
 #include "utils/snapmgr.h"
 #include "utils/sortsupport.h"
 #include "utils/typcache.h"
-
-/* GUC variable */
-int			yb_unsupported_index_cond_action = YB_UNSUPPORTED_INDEX_COND_ERROR;
 
 typedef struct YbAttnumBmsState
 {
@@ -908,17 +904,6 @@ static bool
 YbIsRowHeader(ScanKey key)
 {
 	return key->sk_flags & SK_ROW_HEADER;
-}
-
-/*
- * Is this an index condition that the scan cannot bind and that the planner
- * is expected to keep out of the index conditions?
- * ybApplyUnsupportedIndexCondAction() decides what the scan does with one.
- */
-static bool
-YbIsUnsupportedIndexCond(ScanKey key)
-{
-	return YbIsSearchArray(key) && !YbCanBindSearchArray(key->sk_strategy);
 }
 
 static bool
@@ -2291,12 +2276,6 @@ ybBindOrdinaryScanKeys(YbOpaque ybScan, YbScanPlan scan_plan, Scan *scan,
 				continue;
 			}
 
-			if (YbIsUnsupportedIndexCond(key))
-			{
-				ybScan->needs_recheck = true;
-				continue;
-			}
-
 			if (!YbCheckScanTypes(ybScan, scan_plan, i))
 			{
 				ybScan->needs_recheck = true;
@@ -2738,12 +2717,6 @@ ybBindOrdinaryScanKeys(YbOpaque ybScan, YbScanPlan scan_plan, Scan *scan,
 			continue;
 		}
 
-		if (YbIsUnsupportedIndexCond(key))
-		{
-			ybScan->needs_recheck = true;
-			continue;
-		}
-
 		/*
 		 * Assign key offsets. Where n is the number of keys, and i is the
 		 * clause's index in the list (i < n):
@@ -3117,54 +3090,27 @@ ybBindSearchHashCodeScanKeys(YbOpaque ybScan, bool is_for_precheck)
 }
 
 /*
- * Apply yb_unsupported_index_cond_action to the scan keys that
- * YbIsUnsupportedIndexCond() reports.  The error setting fails the statement.
- * The recheck setting marks the scan as needing a recheck, and
- * ybBindOrdinaryScanKeys() skips the key.
- *
- * - Only the PG recheck evaluates an array condition.  A scan without a plan
- *   node has no PG recheck, so that scan gets the error under either setting.
- * - The recheck setting writes its LOG message at most once per statement in
- *   each process, so that a scan that is rescanned many times does not fill
- *   the server log.
- * - The error and the message wait for the bind at execution.  A precheck
- *   only asks whether a recheck is needed, and EXPLAIN without ANALYZE has to
- *   be able to show the plan.
+ * Raise an error if a scan key is an array condition that
+ * YbCanBindSearchArray() refuses.  ybBindOrdinaryScanKeys() chooses how to
+ * bind a key from the key's strategy, so it would read the array of such a
+ * condition as a single value.  A key that fails here means that the planner
+ * made an index condition without asking YbCanBindSearchArray().  An error
+ * gets that planner bug reported, where leaving the condition to the recheck
+ * would hide it behind a slower query.
  */
 static void
-ybApplyUnsupportedIndexCondAction(YbOpaque ybScan, Scan *scan,
-								  bool is_for_precheck)
+ybRejectUnsupportedSearchArrayKeys(YbOpaque ybScan)
 {
-	static TimestampTz last_logged_stmt_start = 0;
-
 	for (int i = 0; i < ybScan->nkeys; i++)
 	{
-		if (!YbIsUnsupportedIndexCond(ybScan->keys[i]))
-			continue;
+		ScanKey		key = ybScan->keys[i];
 
-		ybScan->needs_recheck = true;
-
-		if (is_for_precheck)
-			continue;
-
-		if (!scan ||
-			yb_unsupported_index_cond_action == YB_UNSUPPORTED_INDEX_COND_ERROR)
+		if (YbIsSearchArray(key) && !YbCanBindSearchArray(key->sk_strategy))
 			ereport(ERROR,
 					(errcode(ERRCODE_INTERNAL_ERROR),
 					 errmsg("index scan cannot apply a non-equality array condition"),
 					 errdetail("The chosen query plan is not executable as declared. This is a bug."),
-					 scan ? errhint("As a workaround, leave the condition to the recheck with \"SET yb_unsupported_index_cond_action = recheck\".") : 0));
-
-		if (last_logged_stmt_start != GetCurrentStatementStartTimestamp())
-		{
-			last_logged_stmt_start = GetCurrentStatementStartTimestamp();
-			ereport(LOG,
-					(errmsg("index scan on \"%s\" left a non-equality array condition to the recheck",
-							RelationGetRelationName(ybScan->index ?
-													ybScan->index :
-													ybScan->table)),
-					 errdetail("The chosen query plan is not executable as declared. This is a bug.")));
-		}
+					 errhint("As a workaround, disable index scans with \"SET enable_indexscan = off\", \"SET enable_indexonlyscan = off\" and \"SET enable_bitmapscan = off\".")));
 	}
 }
 
@@ -3215,7 +3161,13 @@ ybBindScanKeys(YbOpaque ybScan, YbScanPlan scan_plan, Scan *scan,
 		return true;
 	}
 
-	ybApplyUnsupportedIndexCondAction(ybScan, scan, is_for_precheck);
+	/*
+	 * A precheck only asks whether a recheck is needed, and EXPLAIN without
+	 * ANALYZE has to be able to show the plan, so the error waits for the
+	 * bind at execution.
+	 */
+	if (!is_for_precheck)
+		ybRejectUnsupportedSearchArrayKeys(ybScan);
 
 	if (!ybBindOrdinaryScanKeys(ybScan, scan_plan, scan, is_for_precheck))
 	{
