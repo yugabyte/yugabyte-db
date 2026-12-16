@@ -57,6 +57,10 @@ In this mode, xCluster replication operates at the YSQL database granularity. Th
 
 For information on monitoring xCluster replication, refer to [Monitor xCluster](../../../../launch-and-manage/monitor-and-alert/xcluster-monitor/).
 
+## Verify data
+
+To confirm that the target holds the same rows as the source, run [verify_xcluster_group](../../../../admin/yb-admin/#verify-xcluster-group) on the target. It exits with status 0 only when every table it verifies matches.
+
 ## Add a database to a replication group
 
 {{% readfile "includes/transactional-add-db.md" %}}

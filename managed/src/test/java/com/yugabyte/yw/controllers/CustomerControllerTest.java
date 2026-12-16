@@ -249,6 +249,35 @@ public class CustomerControllerTest extends FakeDBApplication {
   }
 
   @Test
+  public void testCustomerGETDoesNotLeakFeaturesAcrossCustomers() {
+    mutableConfigFactory.globalRuntimeConf().setValue("yb.rbac.use_new_authz", "false");
+    // Both users share the cached ReadOnly feature set, which the GET merges customer features
+    // into.
+    customer.upsertFeatures(Json.parse("{\"foo\": \"bar\"}"));
+    user.setRole(Role.ReadOnly);
+    user.save();
+    Customer otherCustomer = ModelFactory.testCustomer("tc2", "Other Customer");
+    Users otherUser = ModelFactory.testUser(otherCustomer, "other@customer.com", Role.ReadOnly);
+
+    Result result =
+        route(
+            fakeRequest("GET", baseRoute + customer.getUuid())
+                .cookie(Http.Cookie.builder("authToken", user.createAuthToken()).build()));
+    assertEquals(OK, result.status());
+    assertThat(
+        Json.parse(contentAsString(result)).get("features").get("foo").asText(), equalTo("bar"));
+
+    result =
+        route(
+            fakeRequest("GET", baseRoute + otherCustomer.getUuid())
+                .cookie(Http.Cookie.builder("authToken", otherUser.createAuthToken()).build()));
+    assertEquals(OK, result.status());
+    JsonNode otherFeatures = Json.parse(contentAsString(result)).get("features");
+    assertFalse(otherFeatures.has("foo"));
+    assertThat(otherFeatures.get("main").get("stats").asText(), equalTo("hidden"));
+  }
+
+  @Test
   public void testCustomerPUTWithValidParams() {
     String authToken = user.createAuthToken();
     Http.Cookie validCookie = Http.Cookie.builder("authToken", authToken).build();

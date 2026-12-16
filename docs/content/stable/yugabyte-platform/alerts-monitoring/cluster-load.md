@@ -20,13 +20,13 @@ The chart is built from [Active Session History](../../../launch-and-manage/moni
 
 ## Before you begin
 
-Cluster Load is part of Advanced Observability, which is a licensed feature. If you do not already have a license, contact {{% support-platform %}}.
+Cluster Load is part of [Advanced Observability](../#advanced-observability), which is a licensed feature. If you do not already have a license, contact {{% support-platform %}}.
 
 To enable Advanced Observability for the universe:
 
 1. Open the universe and click **Actions > More > Enable Performance Monitoring**.
 
-1. Choose **Advanced** and click **Apply changes**.
+1. Under **Collection mode**, choose **Advanced observability** and click **Apply Changes**.
 
 Advanced Observability also provides additional metrics, and the size, load, and top queries on [Databases](../databases/). See [Advanced metrics](../../alerts-monitoring/anywhere-metrics/#advanced-metrics).
 

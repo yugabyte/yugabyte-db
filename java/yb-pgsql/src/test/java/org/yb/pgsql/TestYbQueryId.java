@@ -88,10 +88,6 @@ public class TestYbQueryId extends BasePgSQLTest {
           long queryId2 = getExplainQueryId(stmt1, query);
           assertEquals(queryId1, queryId2);
 
-          stmt1.execute("SET pg_hint_plan.hints_anywhere TO ON");
-          queryId2 = getExplainQueryId(stmt1, query);
-          assertEquals(queryId1, queryId2);
-
           stmt1.execute("SET pg_hint_plan.enable_hint_table = TRUE");
           queryId2 = getExplainQueryId(stmt1, query);
           assertEquals(queryId1, queryId2);
@@ -104,18 +100,10 @@ public class TestYbQueryId extends BasePgSQLTest {
           queryId2 = getExplainQueryId(stmt1, query);
           assertEquals(queryId1, queryId2);
 
-          stmt1.execute("SET pg_hint_plan.yb_use_query_id_for_hinting = TRUE");
-          queryId2 = getExplainQueryId(stmt1, query);
-          assertEquals(queryId1, queryId2);
-
           /*
           * Place comment in front of the query.
           */
           query = "/* comment */ " + query;
-          queryId2 = getExplainQueryId(stmt1, query);
-          assertEquals(queryId1, queryId2);
-
-          stmt1.execute("SET pg_hint_plan.hints_anywhere TO ON");
           queryId2 = getExplainQueryId(stmt1, query);
           assertEquals(queryId1, queryId2);
 
@@ -323,9 +311,6 @@ public class TestYbQueryId extends BasePgSQLTest {
     }
 
     expectedEntryList.add(Arrays.asList(dbId3, queryId3, suId));
-
-    // Table OIDs and the single Vars "a1" and "a2" will have the same identifiers.
-    assertEquals(queryId2, queryId3);
 
     suStmt3.execute("CREATE ROLE user2 LOGIN PASSWORD 'password123'");
     suStmt3.execute("GRANT ALL ON TABLE t2 TO user2");

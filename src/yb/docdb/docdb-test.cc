@@ -386,6 +386,15 @@ class DocDBCdrRepackTest : public DocDBTestQl {
     FullyCompactHistoryBefore(10000_usec_ht);
   }
 
+  // The dump does not show the intent doc hybrid time, so it is read from the stored value.
+  Result<bool> FirstValueHasIntentDocHt() {
+    std::unique_ptr<rocksdb::Iterator> iter(rocksdb()->NewIterator(rocksdb::ReadOptions()));
+    iter->SeekToFirst();
+    SCHECK(VERIFY_RESULT(iter->CheckedValid()), IllegalState, "No entries");
+    auto value = iter->value();
+    return value.TryConsumeByte(dockv::KeyEntryTypeAsChar::kHybridTime);
+  }
+
   // Compaction repacks a row to the latest schema version, which the base fixture always reports
   // as 0. Raising it makes a row packed at an older version get repacked.
   Result<CompactionSchemaInfo> CotablePacking(
@@ -648,10 +657,10 @@ SubDocKey(DocKey([], ["r1"]), [HT{ physical: 3000 }]) -> { }; ttl: 1000.000s; \
       )#");
 }
 
-// A row applied from a distributed transaction starts with its intent's hybrid time, which reads
-// use for read restarts. It is not a ValueControlFields field, so restamping has to carry it
-// separately.
-TEST_F(DocDBCdrRepackTest, RestampingKeepsTheIntentDocHt) {
+// A row applied from a distributed transaction starts with its intent's hybrid time. Reads use it
+// to avoid read restarts on recent rows; at or below the history cutoff no read needs it, so
+// compaction drops it there, as it does for values that are not packed (#4535).
+TEST_F(DocDBCdrRepackTest, RepackDropsTheIntentDocHt) {
   google::FlagSaver flag_saver;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_cdr_metadata) = true;
 
@@ -664,15 +673,28 @@ TEST_F(DocDBCdrRepackTest, RestampingKeepsTheIntentDocHt) {
 SubDocKey(DocKey([], ["r1"]), [HT{ physical: 3000 }]) -> { }; cdr source origin: 7; \
     cdr source write ht: { physical: 3500 }
       )#");
+  ASSERT_FALSE(ASSERT_RESULT(FirstValueHasIntentDocHt()));
+}
 
-  // The dump does not show the intent doc hybrid time, so read it from the stored value.
-  std::unique_ptr<rocksdb::Iterator> iter(rocksdb()->NewIterator(rocksdb::ReadOptions()));
-  iter->SeekToFirst();
-  ASSERT_TRUE(ASSERT_RESULT(iter->CheckedValid()));
-  auto value = iter->value();
-  ASSERT_TRUE(value.TryConsumeByte(dockv::KeyEntryTypeAsChar::kHybridTime))
-      << value.ToDebugHexString();
-  ASSERT_TRUE(value.starts_with(intent_doc_ht.AsSlice())) << value.ToDebugHexString();
+// Same for a packed row that compaction writes back without repacking it. Above the history cutoff
+// the row is left as it is.
+TEST_F(DocDBCdrRepackTest, CompactionDropsTheIntentDocHtBelowHistoryCutoff) {
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_cdr_metadata) = true;
+
+  const EncodedDocHybridTime intent_doc_ht(2900_usec_ht, 0 /* write_id */);
+  WritePackedRow(3000_usec_ht, kOrigin, ValueControlFields::kMaxTtl, intent_doc_ht);
+  ASSERT_OK(FlushRocksDbAndWait(rocksdb::FlushReason::kTestOnly));
+
+  FullyCompactHistoryBefore(2000_usec_ht);
+  ASSERT_TRUE(ASSERT_RESULT(FirstValueHasIntentDocHt()));
+
+  Repack();
+  ASSERT_DOC_DB_DEBUG_DUMP_STR_EQ(R"#(
+SubDocKey(DocKey([], ["r1"]), [HT{ physical: 3000 }]) -> { }; cdr source origin: 42; \
+    cdr source write ht: { physical: 2500 }
+      )#");
+  ASSERT_FALSE(ASSERT_RESULT(FirstValueHasIntentDocHt()));
 }
 
 // A locally written row repacks to exactly what it repacked to before this change.

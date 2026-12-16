@@ -84,6 +84,10 @@ import {
   VM_PATCHING_RUNTIME_CONFIG,
   isImgBundleSupportedByProvider
 } from '../../configRedesign/providerRedesign/components/linuxVersionCatalog/LinuxVersionUtils';
+import {
+  hasUpgradableProvider,
+  isMultiProviderUniverse
+} from '../../configRedesign/providerRedesign/components/linuxVersionCatalog/multiProviderUpgrade';
 import { DrConfigList } from '../../xcluster/disasterRecovery/DrConfigList';
 import { InstallNodeAgentModal } from '../../../redesign/features/universe/universe-actions/install-node-agent/InstallNodeAgentModal';
 import { UpdateNodeAgentModal } from '../../../redesign/features/universe/universe-actions/update-node-agent/UpdateNodeAgentModal';
@@ -531,9 +535,8 @@ class UniverseDetail extends Component {
     //universe state to determine upgrade state of universe
     const upgradeState = universe?.currentUniverse?.data?.universeDetails?.softwareUpgradeState;
 
-    const primaryCluster = getPrimaryCluster(
-      universe?.currentUniverse?.data?.universeDetails?.clusters
-    );
+    const universeClusters = universe?.currentUniverse?.data?.universeDetails?.clusters;
+    const primaryCluster = getPrimaryCluster(universeClusters);
     const useSystemd = primaryCluster?.userIntent?.useSystemd;
     const isYSQLEnabledInUniverse = primaryCluster?.userIntent?.enableYSQL;
     const isYCQLEnabledInUniverse = primaryCluster?.userIntent?.enableYCQL;
@@ -550,6 +553,15 @@ class UniverseDetail extends Component {
 
     const providerUUID = primaryCluster?.userIntent?.provider;
     const provider = providers.data.find((provider) => provider.uuid === providerUUID);
+    // A multi-provider universe has no single provider: offer the action when any of its providers
+    // is one the modal can upgrade.
+    const isLinuxUpgradeSupportedByProvider = isMultiProviderUniverse(universeClusters)
+      ? hasUpgradableProvider(
+          universeClusters,
+          providers.data,
+          universe?.currentUniverse?.data?.universeDetails?.nodeDetailsSet
+        )
+      : isImgBundleSupportedByProvider(provider);
     const isProviderNodeAgentEnabled = provider?.details?.enableNodeAgent;
     // Shown even when the provider has federation off: the modal then explains that the provider
     // must be configured first, and a configured universe can still be disabled.
@@ -1256,7 +1268,7 @@ class UniverseDetail extends Component {
                   )}
                   {!universePaused &&
                     isOsPatchingEnabled &&
-                    isImgBundleSupportedByProvider(provider) && (
+                    isLinuxUpgradeSupportedByProvider && (
                       <RbacValidator
                         isControl
                         accessRequiredOn={{

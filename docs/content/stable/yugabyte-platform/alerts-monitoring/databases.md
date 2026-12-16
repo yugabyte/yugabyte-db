@@ -25,7 +25,7 @@ Performance Monitoring has two collection modes:
 - **Basic** lists each database, table, and tablet: name, type, schema, partition, leader node, and follower nodes.
 - **Advanced observability** adds size, load, CPU, and the top queries for each row. It also adds [Cluster Load](../cluster-load/) and [Metrics](../anywhere-metrics/#advanced-metrics) on the **Performance** tab. Advanced Observability is a licensed feature. If you do not already have a license, contact {{% support-platform %}}.
 
-On the universe, click **Actions > More > Enable Performance Monitoring**, choose **Basic** or **Advanced**, and click **Apply changes**.
+On the universe, click **Actions > More > Enable Performance Monitoring**. Under **Collection mode**, choose **Basic** or **Advanced observability**, and click **Apply Changes**.
 
 If Performance Monitoring is already enabled in Basic mode, click **Actions > More > Enable Advanced Observability** to switch to Advanced.
 
