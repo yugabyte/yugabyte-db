@@ -1681,18 +1681,7 @@ YbExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo, EState *estate,
 	updatedCols = ExecGetUpdatedCols(resultRelInfo, estate);
 
 	/*
-	 * YB: the bitmap was fixed from the message, but a BEFORE ROW UPDATE trigger
-	 * or ExecComputeStoredGenerated can have changed the slot since.  Both run
-	 * only on the fetched-row path, so every slot value is the row's true value.
-	 */
-	whole_row = ((resultRelInfo->ri_TrigDesc &&
-				  resultRelInfo->ri_TrigDesc->trig_update_before_row) ||
-				 (rel->rd_att->constr &&
-				  rel->rd_att->constr->has_generated_stored));
-	updatedCols = YbReplUpdatedCols(rel, updatedCols, whole_row);
-
-	/*
-	 * YB: a zero ybctid encodes "nothing read this row"; derive it from the key
+	 * A zero ybctid encodes "nothing read this row"; derive it from the key
 	 * columns then.  The old index entries are keyed by this ybctid, so capture
 	 * it from searchslot before the write, never from the new tuple.
 	 */
@@ -1702,19 +1691,33 @@ YbExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo, EState *estate,
 			YBCComputeYBTupleIdFromSlot(rel, searchslot);
 	oldYbctid = TABLETUPLE_YBCTID(searchslot);
 
+	/*
+	 * The bitmap was fixed from the message, but a BEFORE ROW UPDATE trigger or
+	 * ExecComputeStoredGenerated can have changed the slot since.  Only a read
+	 * row's slot is written whole: every value in it is the row's true value,
+	 * where an unread row's slot has NULL for every unsent column.  A blind
+	 * write is allowed only when neither of them runs.
+	 */
+	whole_row = target_tuple_fetched &&
+		((resultRelInfo->ri_TrigDesc &&
+		  resultRelInfo->ri_TrigDesc->trig_update_before_row) ||
+		 (rel->rd_att->constr &&
+		  rel->rd_att->constr->has_generated_stored));
+	updatedCols = YbReplUpdatedCols(rel, updatedCols, whole_row);
+
 	pk_changed = YbReplPrimaryKeyChanged(rel, searchslot, slot);
 	if (pk_changed)
 	{
 		/*
-		 * YB: the ybctid is the row's DocDB key, so a key change cannot be
-		 * applied in place - delete plus insert, as ExecUpdateAct routes it.
-		 * The row was read to detect the change, so it exists.
-		 *
-		 * TODO: no Java test covers this branch.  A subscriber BEFORE UPDATE
-		 * trigger that changes the key reaches it from a YB publisher, but the
-		 * delete plus insert does not behave as upstream's in-place UPDATE
-		 * there.  Document that difference, then add the test.
+		 * The ybctid is the row's DocDB key, so a key change cannot be applied
+		 * in place - delete plus insert, as ExecUpdateAct routes it.  Neither
+		 * half checks that the row exists, so it must have been read: written
+		 * blind, the insert would re-create a row missing here, where PG skips
+		 * the change.  YbReplUpdateNeedsLocalRow makes every key change read.
 		 */
+		if (!target_tuple_fetched)
+			elog(ERROR, "key-changing UPDATE of an unread row in \"%s\"",
+				 RelationGetRelationName(rel));
 		YBCExecuteUpdateReplace(rel, searchslot, slot, estate);
 	}
 	else
