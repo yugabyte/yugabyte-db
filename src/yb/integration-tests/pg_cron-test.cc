@@ -1091,7 +1091,7 @@ constexpr auto kCurrentCatalogVersionSql =
     " WHERE db_oid = (SELECT oid FROM pg_database WHERE datname = current_database()))";
 
 // A single node whose cron database does not exist at startup, for checking which pg_cron
-// backends the DDL wait for backends' catalog versions counts.
+// backends CREATE INDEX's wait for backends' catalog versions counts.
 class PgCronCatalogVersionTest : public MiniClusterTestWithClient<ExternalMiniCluster> {
  public:
   void SetUp() override {
@@ -1159,7 +1159,11 @@ class PgCronCatalogVersionTest : public MiniClusterTestWithClient<ExternalMiniCl
   }
 
   // Holds client connections in every pg_stat slot used so far, so that a process starting now
-  // gets a slot that no client has used.
+  // gets a slot that no client has used. This matters only on PG15 (2026.2 and older), where
+  // clients and background workers share pg_stat slots: there a job worker in a client's old slot
+  // would inherit has_version = true and be counted even without its own has_version setting.
+  // On PG17 and later, a background worker's slot is its PGPROC's index, and background workers
+  // take PGPROCs from their own free list, so the job worker never gets a client's slot.
   Result<std::vector<pgwrapper::PGConn>> HoldUsedSlots() {
     std::vector<pgwrapper::PGConn> conns;
     for (int i = 0; i < 20; ++i) {
@@ -1194,9 +1198,16 @@ class PgCronCatalogVersionTest : public MiniClusterTestWithClient<ExternalMiniCl
 // Clients that disconnect normally leave their pg_stat slots marked as holding a catalog snapshot.
 // The clients connect one at a time over several launcher restarts, so that every low slot is used
 // by a client even if a failing launcher attempt holds it briefly. Once the database is created,
-// the launcher connects in one of those slots. It holds no catalog snapshot while idle, so a DDL
-// in the cron database must not wait for it.
-TEST_F(PgCronCatalogVersionTest, LauncherInReusedSlotIsNotLagging) {
+// the launcher connects in one of those slots. It holds no catalog snapshot while idle, so
+// CREATE INDEX in the cron database must not wait for it.
+//
+// The slot reuse happens only on PG15 (2026.2 and older), where a process takes the lowest free
+// slot whether it is a client or a background worker. On PG17 and later, background workers take
+// PGPROCs, and so pg_stat slots, from their own free list, so the launcher never gets a client's
+// slot: there the test only checks that the launcher is not counted, and passes without the fix.
+// The test does not assert that the launcher got a client's slot; on PG15, it fails without the
+// fix only if it did.
+TEST_F(PgCronCatalogVersionTest, CreateIndexDoesNotWaitForIdleLauncher) {
   {
     std::vector<pgwrapper::PGConn> conns;
     for (int i = 0; i < 10; ++i) {
@@ -1230,9 +1241,9 @@ TEST_F(PgCronCatalogVersionTest, LauncherInReusedSlotIsNotLagging) {
   ASSERT_OK(s);
 }
 
-// A job worker holds the catalog snapshot it started the job with, so a DDL must wait for the job
-// to finish. The worker connects in a slot that no client has used.
-TEST_F(PgCronCatalogVersionTest, JobWorkerTransactionIsLagging) {
+// A job worker holds the catalog snapshot it started the job with, so CREATE INDEX must wait for
+// the job to finish. The worker connects in a slot that no client has used (see HoldUsedSlots).
+TEST_F(PgCronCatalogVersionTest, CreateIndexWaitsForJobWorker) {
   auto cron_conn = ASSERT_RESULT(SetUpCronDatabase());
   auto slot_holders = ASSERT_RESULT(HoldUsedSlots());
 
@@ -1251,7 +1262,7 @@ TEST_F(PgCronCatalogVersionTest, JobWorkerTransactionIsLagging) {
 
 // A job that calls a procedure which commits runs several transactions in one job, as a client runs
 // them in one message. The worker must be counted for the whole job, with no gap at the commits.
-TEST_F(PgCronCatalogVersionTest, JobWorkerProcedureIsLaggingAcrossCommits) {
+TEST_F(PgCronCatalogVersionTest, CreateIndexWaitsForJobWorkerAcrossCommits) {
   auto cron_conn = ASSERT_RESULT(SetUpCronDatabase());
   ASSERT_OK(cron_conn.Execute(
       "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN "
