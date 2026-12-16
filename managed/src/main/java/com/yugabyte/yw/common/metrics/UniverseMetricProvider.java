@@ -529,7 +529,8 @@ public class UniverseMetricProvider implements MetricsProvider {
 
   /**
    * Baseline disk throughput (in bytes/s) and IOPS of the node's instance type, for the node's
-   * storage type. A value is left out when its limit is unknown, so the node never alerts on it.
+   * storage type. A value is left out when its limit is unknown or not positive, so the node never
+   * alerts on it.
    */
   @VisibleForTesting
   List<Metric> createBaselineDiskMetrics(
@@ -552,6 +553,14 @@ public class UniverseMetricProvider implements MetricsProvider {
     if (instanceTypeCode == null || providerUuid == null || deviceInfo == null) {
       return Collections.emptyList();
     }
+    // Instance-store data disks have no storage type, so the lookup below would fall back to the
+    // AWS entry with no storage type, which is the EBS-optimized baseline. That baseline doesn't
+    // limit local NVMe, and the alerts sum I/O across every device, so leave these nodes out.
+    if (deviceInfo.storageType == null
+        && UniverseDefinitionTaskParams.hasEphemeralStorage(
+            cluster.userIntent.providerType, instanceTypeCode, deviceInfo)) {
+      return Collections.emptyList();
+    }
     InstanceTypeKey key = InstanceTypeKey.create(instanceTypeCode, providerUuid);
     if (!instanceTypeMap.containsKey(key)) {
       instanceTypeMap.put(key, InstanceType.get(providerUuid, instanceTypeCode));
@@ -566,7 +575,7 @@ public class UniverseMetricProvider implements MetricsProvider {
       return Collections.emptyList();
     }
     List<Metric> metrics = new ArrayList<>();
-    if (baseline.throughputMBps != null) {
+    if (baseline.throughputMBps != null && baseline.throughputMBps > 0) {
       metrics.add(
           createNodeMetric(
                   customer,
@@ -579,7 +588,7 @@ public class UniverseMetricProvider implements MetricsProvider {
                   baseline.throughputMBps * 1_000_000)
               .setLabel(KnownAlertLabels.INSTANCE_TYPE, instanceTypeCode));
     }
-    if (baseline.iops != null) {
+    if (baseline.iops != null && baseline.iops > 0) {
       metrics.add(
           createNodeMetric(
                   customer,

@@ -27,7 +27,7 @@ import java.util.stream.Collectors;
 import org.apache.commons.io.IOUtils;
 import org.junit.Test;
 
-public class V486__Node_Disk_Baseline_AlertsTest extends FakeDBApplication {
+public class V488__Node_Disk_Baseline_AlertsTest extends FakeDBApplication {
 
   @Test
   public void testConfigurationsPerCustomerWithDefinitionsOnVmUniversesOnly() throws Exception {
@@ -53,10 +53,10 @@ public class V486__Node_Disk_Baseline_AlertsTest extends FakeDBApplication {
   private static void runMigration() throws Exception {
     String sql =
         IOUtils.toString(
-            V486__Node_Disk_Baseline_AlertsTest.class
+            V488__Node_Disk_Baseline_AlertsTest.class
                 .getClassLoader()
                 .getResourceAsStream(
-                    "db/migration/default_/postgres/V486__Node_Disk_Baseline_Alerts.sql"),
+                    "db/migration/default_/postgres/V488__Node_Disk_Baseline_Alerts.sql"),
             StandardCharsets.UTF_8);
     try (Connection connection = DB.getDefault().dataSource().getConnection();
         Statement statement = connection.createStatement()) {

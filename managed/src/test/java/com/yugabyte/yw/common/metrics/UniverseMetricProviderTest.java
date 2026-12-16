@@ -267,6 +267,40 @@ public class UniverseMetricProviderTest extends FakeDBApplication {
   }
 
   @Test
+  public void testBaselineDiskMetricsSkippedForAwsInstanceStore() {
+    Customer customer = ModelFactory.testCustomer();
+    Provider provider = ModelFactory.awsProvider(customer);
+    // The no-storage-type entry is the EBS-optimized baseline, which doesn't limit local NVMe.
+    upsertInstanceType(provider, "i3.2xlarge", baseline(null, 212.5, 12000));
+    upsertInstanceType(provider, "m5d.2xlarge", baseline(null, 287.5, 12000));
+    Universe instanceStore =
+        createUniverse(
+            customer, ApiUtils.getDummyUserIntent(deviceInfo(null), provider, "i3.2xlarge"));
+    assertTrue(
+        baselineMetrics(customer, instanceStore, anyNode(instanceStore, n -> true)).isEmpty());
+
+    // An instance type with local disks that runs on EBS still gets the EBS baseline.
+    Universe ebs =
+        createUniverse(
+            customer,
+            ApiUtils.getDummyUserIntent(deviceInfo(StorageType.GP3), provider, "m5d.2xlarge"));
+    assertEquals(2, baselineMetrics(customer, ebs, anyNode(ebs, n -> true)).size());
+  }
+
+  @Test
+  public void testBaselineDiskMetricsSkipsNonPositiveValues() {
+    Customer customer = ModelFactory.testCustomer();
+    Provider provider = ModelFactory.awsProvider(customer);
+    upsertInstanceType(provider, "m5.2xlarge", baseline(null, 0.0, -1));
+    Universe universe =
+        createUniverse(
+            customer,
+            ApiUtils.getDummyUserIntent(deviceInfo(StorageType.GP3), provider, "m5.2xlarge"));
+
+    assertTrue(baselineMetrics(customer, universe, anyNode(universe, n -> true)).isEmpty());
+  }
+
+  @Test
   public void testBaselineDiskMetricsDedicatedMasterUsesMasterInstanceType() {
     Customer customer = ModelFactory.testCustomer();
     Provider provider = ModelFactory.awsProvider(customer);
