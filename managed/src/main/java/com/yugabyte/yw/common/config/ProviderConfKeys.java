@@ -674,7 +674,8 @@ public class ProviderConfKeys extends RuntimeConfigKeysModule {
           "Store the baseline disk IOPS and throughput of each instance type. They are looked up"
               + " when instance types are refreshed, and again on universe creation for types that"
               + " have none. On AWS and Azure this makes extra cloud API calls, which can slow down"
-              + " refresh and universe creation. GCP makes no API calls.",
+              + " refresh. On AWS a refresh fails if the lookup fails, turn this off to skip it. On"
+              + " universe creation they run in the background. GCP makes no API calls.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
 }
