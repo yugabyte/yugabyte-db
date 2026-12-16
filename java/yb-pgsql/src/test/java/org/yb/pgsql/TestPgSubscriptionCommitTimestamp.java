@@ -24,7 +24,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.yb.YBTestRunner;
+import org.yb.YBParameterizedTestRunner;
 import org.yb.client.TestUtils;
 
 /**
@@ -45,10 +45,14 @@ import org.yb.client.TestUtils;
  * In a class of its own because the setting can only be changed at server
  * start.
  */
-@RunWith(value = YBTestRunner.class)
+@RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionCommitTimestamp extends BasePgSubscriptionApplyTest {
   private static final Logger LOG =
       LoggerFactory.getLogger(TestPgSubscriptionCommitTimestamp.class);
+
+  public TestPgSubscriptionCommitTimestamp(String replicaIdentity) {
+    super(replicaIdentity);
+  }
 
   /**
    * Smallest transaction number this test aims at: the tuple of an (int, text)
