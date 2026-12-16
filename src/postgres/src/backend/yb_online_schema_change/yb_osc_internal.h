@@ -22,7 +22,9 @@
 
 #include "commands/trigger.h"
 #include "nodes/pg_list.h"
+#include "storage/lockdefs.h"
 #include "utils/rel.h"
+#include "yb/yql/pggate/ybc_pg_typedefs.h"
 
 /* Values stored in pg_yb_online_schema_change.status. */
 #define YB_OSC_STATUS_ACTIVE			"active"
@@ -43,6 +45,10 @@ extern char *YbOscBuildColumnList(Relation rel);
 extern void	 YbOscRenameTable(Relation rel, const char *newName);
 
 extern Oid	YbOscTransformOwner(Oid transformOid);
+
+extern List *YbOscHierarchyNodes(Oid rootOid, LOCKMODE lockmode);
+extern List *YbOscHierarchyLeaves(List *nodes);
+extern YbcPgOid *YbOscRelfileNodeArray(List *oids);
 
 extern List *YbOscGetKeyWitnessAttnums(Relation srcRel, Relation dstRel);
 
@@ -71,7 +77,7 @@ extern void YbOscForceSpeculativePl(void);
 extern void YbOscValidate(Relation srcRel, Relation dstRel,
 						  Oid transformFnOid);
 extern void YbOscCheckTransformBody(Oid transformFnOid, Relation srcRel,
-									Relation dstRel);
+									Relation dstRel, List *dstNodes);
 extern void YbOscEnsureSrcNoIncomingForeignKeys(Relation srcRel);
 
 
