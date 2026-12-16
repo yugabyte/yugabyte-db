@@ -528,6 +528,17 @@ func TestGetTaskFieldsAndWarning(t *testing.T) {
 	}
 }
 
+// A CLI warning on a read that worked reaches the model as a note.
+func TestReadWarning(t *testing.T) {
+	cs := session(t, `echo 'partial result: 1 region failed' >&2; echo '[{"name":"u1"}]'`)
+	out, isErr := call(t, cs, "yba_run_read", map[string]any{
+		"command": []any{"universe", "list"}})
+	if isErr || !strings.Contains(out, `"u1"`) ||
+		!strings.Contains(out, "the CLI warned: partial result: 1 region failed") {
+		t.Errorf("read:\n%s", out)
+	}
+}
+
 // Item 0 over the budget: the note asks for offset 0 with the output_id, and that call must
 // reuse the output, not run the CLI again.
 func TestOversizedFirstItemReusesOutput(t *testing.T) {

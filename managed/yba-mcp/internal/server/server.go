@@ -413,17 +413,20 @@ func (s *Server) runRead(ctx context.Context, _ *mcp.CallToolRequest,
 	if in.OutputID != "" {
 		reuse = ck + "\x00" + in.OutputID
 	}
-	out, at, reused, errRes := s.cachedExec(ctx, tg, args, reuse)
+	out, warn, at, reused, errRes := s.cachedExec(ctx, tg, args, reuse)
 	if errRes != nil {
 		return errRes, nil, nil
 	}
 	note := ""
+	if warn != "" {
+		note = "the CLI warned: " + warn + " "
+	}
 	if reused {
 		note = fmt.Sprintf("this reuses the CLI output from %ds ago; leave out output_id "+
 			"for fresh data. ", int(time.Since(at).Seconds()))
 	} else if in.Offset > 0 || in.OutputID != "" {
-		note = "the CLI ran again for this page, so items may have moved since the earlier " +
-			"call. "
+		note += "the CLI ran again for this page, so items may have moved since the " +
+			"earlier call. "
 	}
 	id := outputID(out)
 	text, more := shape.FitPage(out, shape.Request{Fields: in.Fields, Offset: in.Offset,
@@ -455,9 +458,9 @@ func outputID(out string) string {
 
 // cachedExec runs the CLI, or returns the cached output under key from the last minute when
 // key is set, with the time it was stored. A call with no output_id has no key and always runs
-// the CLI.
+// the CLI. A run that worked also returns the CLI warning on stderr, if any.
 func (s *Server) cachedExec(ctx context.Context, tg targets.Target, args []string,
-	key string) (string, time.Time, bool, *mcp.CallToolResult) {
+	key string) (string, string, time.Time, bool, *mcp.CallToolResult) {
 	now := time.Now()
 	s.mu.Lock()
 	for k, c := range s.cache {
@@ -468,10 +471,10 @@ func (s *Server) cachedExec(ctx context.Context, tg targets.Target, args []strin
 	c, ok := s.cache[key]
 	s.mu.Unlock()
 	if key != "" && ok {
-		return c.out, c.at, true, nil
+		return c.out, "", c.at, true, nil
 	}
-	out, errRes := s.exec(ctx, tg, args)
-	return out, time.Time{}, false, errRes
+	out, warn, errRes := s.execWarn(ctx, tg, args)
+	return out, warn, time.Time{}, false, errRes
 }
 
 // store keeps out for calls with its output_id. The minute starts when the CLI has returned.
