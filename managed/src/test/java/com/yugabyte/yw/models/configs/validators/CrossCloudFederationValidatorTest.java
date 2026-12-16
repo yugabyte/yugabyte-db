@@ -204,12 +204,17 @@ public class CrossCloudFederationValidatorTest extends FakeDBApplication {
   }
 
   @Test
+  public void testOciProviderAcceptsAwsTargetWithRole() {
+    validateOci(true, DOMAIN_URL, target(CloudType.aws, AUDIENCE, ROLE_ARN));
+    assertOciRejects(
+        "role ARN for the aws target", DOMAIN_URL, target(CloudType.aws, AUDIENCE, null));
+  }
+
+  @Test
   public void testOciProviderRejectsWhatItsNodesCannotUse() {
     CrossCloudFederationTarget gcs = target(CloudType.gcp, AUDIENCE, null);
     assertOciRejects(
-        "aws on a provider for cloud oci. Supported: [gcp, oci]",
-        DOMAIN_URL,
-        target(CloudType.aws, AUDIENCE, ROLE_ARN));
+        "azu on a provider for cloud oci.", DOMAIN_URL, target(CloudType.azu, AUDIENCE, null));
     assertOciRejects("no OCI identity domain URL is set", null, gcs);
     assertOciRejects("must be an https URL", DOMAIN_URL + "/oauth2/v1/token", gcs);
     assertOciRejects("no target is configured", DOMAIN_URL);

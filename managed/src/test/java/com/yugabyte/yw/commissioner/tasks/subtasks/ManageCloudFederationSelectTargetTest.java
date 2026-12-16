@@ -52,6 +52,7 @@ public class ManageCloudFederationSelectTargetTest {
     assertEquals(CloudType.gcp, select(CloudType.aws, false, AZURE, GCS));
     assertEquals(CloudType.aws, select(CloudType.gcp, false, AZURE, S3));
     assertEquals(CloudType.gcp, select(CloudType.aws, false, null, GCS));
+    assertEquals(CloudType.aws, select(CloudType.oci, true, S3));
   }
 
   @Test

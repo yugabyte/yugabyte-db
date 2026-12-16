@@ -50,7 +50,8 @@ public class CrossCloudFederationTarget {
       value =
           "Token audience. For a gcp target this is the GCP Workload Identity Federation audience"
               + " (//iam.googleapis.com/projects/.../providers/...); for an aws target it is the"
-              + " audience requested for the node's web-identity token.",
+              + " audience requested for the node's web-identity token, unused on a node running"
+              + " on OCI, whose identity domain sets the token's audience.",
       required = true)
   public String audience;
 
